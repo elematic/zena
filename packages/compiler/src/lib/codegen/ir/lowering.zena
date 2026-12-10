@@ -2827,6 +2827,10 @@ export final class FunctionLowerer {
       this.#bail('constructor declaration shape');
     }
 
+    // What no initializer's expression made is the class's: the
+    // verifier reports a failed call of a superclass's value phase
+    // there.
+    this.b.sourceNode = classDecl;
     let entry = this.b.newBlock();
     let params = new Array<i32>();
     for (let vt in sig.params) {
@@ -2834,6 +2838,9 @@ export final class FunctionLowerer {
       params.push(this.b.blockParam(entry, vt));
     }
     this.b.switchTo(entry);
+    if (!ct.isCaseClass) {
+      this.#nameForwardedParameters(ct, params);
+    }
 
     let level = if (ct.isCaseClass) {
       this.#synthCaseLevel(ct, structType, cdOpt, params)
@@ -2842,11 +2849,56 @@ export final class FunctionLowerer {
     };
     if (this.ctorPhase == 1) {
       this.#emitCtorInitReturn(level);
-      return this.b.finish();
+    } else {
+      let inst = this.#allocateInstance(level);
+      this.b.ret(inst);
     }
-    let inst = this.#allocateInstance(level);
-    this.b.ret(inst);
-    return this.b.finish();
+    let body = this.b.finish();
+    let sink = this.wasm.loweredBodySink;
+    if (sink != null) {
+      // As `lower` hands over a declared constructor's (#1627).
+      sink.receive(this.func, body.clone());
+    }
+    return body;
+  }
+
+  /**
+   * Names the parameters of a constructor the compiler makes for a
+   * class that declares none after the parameters of the nearest
+   * superclass constructor that is declared, since it forwards them
+   * there (`#synthDefaultLevel`). A report on a call it makes then
+   * names the arguments as the source does.
+   */
+  #nameForwardedParameters(ct: ClassType, params: GrowableArray<i32>): void {
+    if (this.b.body.sources == null) {
+      return;
+    }
+    var above = ct.superType;
+    while (above != null) {
+      let ancestor = above;
+      above = ancestor.superType;
+      if (ancestor.isMixinIntermediate) {
+        continue;
+      }
+      let key = getClassMethodKey(getClassKey(ancestor), '<constructor>');
+      let ctor = this.wasm.classMethodMap.get(key) ?? null;
+      if (ctor == null) {
+        return;
+      }
+      let node = ctor.node;
+      if (node is MethodDefinition) {
+        if (node.params.length != params.length) {
+          return;
+        }
+        for (var i = 0; i < params.length; i += 1) {
+          let variable = ctor.model.resolveDeclaration(node.params[i].name);
+          if (variable != null) {
+            this.#cx().nameValue(params[i], variable);
+          }
+        }
+        return;
+      }
+    }
   }
 
   #synthDefaultLevel(ct: ClassType, structType: WasmStruct,
