@@ -807,13 +807,34 @@ export let tests = suite('zena-lang:verifier', () => {
     // Every file verified, the class's among them.
     let both = await verified('constructors-client.zena');
     isTrue(resultFor(both, 'borrowedScale').verdict == Verdict.Proved);
-    // The file that uses the class alone: of the class only what it
-    // declares is used, and its constructor's `requires` is no
-    // declaration about its objects.
+    // Only the client file is verified, as if `Meter` were in another
+    // package. The verifier then does not read `Meter`'s constructor
+    // to learn what every `Meter` holds, so the clause is not proved.
     let alone = await verify(
       'constructors-client.zena', (path) => path.endsWith('constructors-client.zena')
     );
     isTrue(resultFor(alone, 'borrowedScale').verdict == Verdict.NotProved);
+  });
+
+  test("a field set by another file's constructor is known only from the constructor's clauses", async () => {
+    // Both files are verified. The verifier looks at how each
+    // constructor stores its parameter, and all three clauses are
+    // proved.
+    let both = await verified('constructors-client.zena');
+    isTrue(resultFor(both, 'gaugeLevel').verdict == Verdict.Proved);
+    isTrue(resultFor(both, 'markAt').verdict == Verdict.Proved);
+    isTrue(resultFor(both, 'pinAt').verdict == Verdict.Proved);
+    // Only the client file is verified, as if the classes were in
+    // another package. The verifier does not look at how `Gauge`'s and
+    // `Mark`'s constructors store the parameter, so those two clauses
+    // are not proved. `Pin`'s constructor has an `ensures`, so the
+    // third clause is proved.
+    let alone = await verify(
+      'constructors-client.zena', (path) => path.endsWith('constructors-client.zena')
+    );
+    isTrue(resultFor(alone, 'gaugeLevel').verdict == Verdict.NotProved, 'gaugeLevel');
+    isTrue(resultFor(alone, 'markAt').verdict == Verdict.NotProved, 'markAt');
+    isTrue(resultFor(alone, 'pinAt').verdict == Verdict.Proved, 'pinAt');
   });
 
   test('a call forgets the fields its callee may write, and no others', async () => {
