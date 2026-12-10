@@ -184,14 +184,16 @@ export function main(): i32 {
 ## Compiling to Wasm
 
 ```bash
-zena build main.zena -o main.wasm --dce
+zena build main.zena -o main.wasm
 ```
 
-`--dce` turns on dead-code elimination, which drops unused code _and types_ from
-the output. Inspect the result with `wasm-tools`:
+Unused code _and types_ are dropped from the output by default. Pass `-O 2`
+before `build` (`zena -O 2 build ...`) for full optimization, or emit text
+format directly to inspect the output:
 
 ```bash
-wasm-tools print main.wasm | head -40
+zena build main.zena -o main.wat
+head -40 main.wat
 ```
 
 You'll see your classes as Wasm GC struct types and your functions as Wasm
@@ -200,6 +202,6 @@ point of the language; [WebAssembly](/guide/web-assembly/) walks through it.
 
 ## Next
 
-- [Values and variables](/guide/values-and-variables/)
+- [Variables](/guide/variables/)
 - [Functions](/guide/functions/)
 - [Control flow and matching](/guide/control-flow/)

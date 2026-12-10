@@ -1,9 +1,9 @@
 # Tools
 
-One command, `zena`, holds the compiler, test runner, formatter, linter,
-documentation extractor, language server and package manager.
-`zena --help` and `zena <command> --help` are the reference; this page is
-the orientation.
+One command, `zena`, holds the compiler, test runner, static verifier,
+formatter, linter, documentation extractor, language server and package
+manager. `zena --help` and `zena <command> --help` are the reference; this
+page is the orientation.
 
 Install: `curl -fsSL https://zena-lang.dev/install.sh | sh` (macOS and
 Linux) or `irm https://zena-lang.dev/install.ps1 | iex` (Windows). In a
@@ -11,18 +11,19 @@ checkout of the Zena repository the command is `./target/release/zena`.
 
 ## Commands
 
-| Command                                  | What it does                                                                                        |
-| :--------------------------------------- | :-------------------------------------------------------------------------------------------------- |
-| `zena run file.zena [args]`              | Compile, through a cache, and run. Options go before the file; what follows it goes to the program  |
-| `zena build file.zena -o out.wasm`       | Compile. `-o out.wat` writes text. `-t` picks the target                                            |
-| `zena check [paths]`                     | Type-check files or directories without emitting. With no path, the current package. `-t`, `--time` |
-| `zena test [paths] [-f substring]`       | Run `*_test.zena` files in parallel. With no path, the package's tests                              |
-| `zena fmt -w files` / `zena fmt --check` | Format in place, or list files that are not formatted. Read its diff: see "Formatting"              |
-| `zena lint paths` / `zena lint --fix`    | Report idiom findings as `path:line:column: message [rule]`, or rewrite. `--list-rules` lists them  |
-| `zena doc dir [-o api.json]`             | A package's public API as JSON                                                                      |
-| `zena pkg …`                             | `init`, `add`, `update`, `fetch`, `publish` and the rest of package management                      |
-| `zena lsp`                               | A language server on stdin and stdout                                                               |
-| `zena bench suite.json`                  | Run a benchmark suite                                                                               |
+| Command                                  | What it does                                                                                                |
+| :--------------------------------------- | :---------------------------------------------------------------------------------------------------------- |
+| `zena run file.zena [args]`              | Compile, through a cache, and run. Options go before the file; what follows it goes to the program          |
+| `zena build file.zena -o out.wasm`       | Compile (`-o out.wat` writes text; `-t` picks the target), or `zena build [target]` for zebra build targets |
+| `zena check [paths]`                     | Type-check files or directories without emitting. With no path, the current package. `-t`, `--time`         |
+| `zena test [paths] [-f substring]`       | Run `*_test.zena` files in parallel. With no path, the package's tests                                      |
+| `zena verify [paths]`                    | Ask the static verifier whether `ensures` and `invariant` clauses can fail. With no path, the package       |
+| `zena fmt -w files` / `zena fmt --check` | Format in place, or list files that are not formatted. Read its diff: see "Formatting"                      |
+| `zena lint paths` / `zena lint --fix`    | Report idiom findings as `path:line:column: message [rule]`, or rewrite. `--list-rules` lists them          |
+| `zena doc dir [-o api.json]`             | A package's public API as JSON                                                                              |
+| `zena pkg …`                             | `init`, `add`, `update`, `fetch`, `link`, `unlink`, `links`, `publish` and the rest of package management   |
+| `zena lsp`                               | A language server on stdin and stdout                                                                       |
+| `zena bench suite.json`                  | Run a benchmark suite                                                                                       |
 
 Global options go before the command: `zena -g run …` names functions in
 backtraces and turns on `debug` contract clauses, and `zena -O 2 build …`

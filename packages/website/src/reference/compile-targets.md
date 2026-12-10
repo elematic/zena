@@ -3,8 +3,9 @@ title: 'Compile Targets'
 description: 'Reference for Zena compile targets, capability flags, host contracts, and standard library availability.'
 ---
 
-Selected via `--target <name>` or `-t <name>` on `zena build`. When `--target`
-is omitted, the compiler uses `zena-component`.
+Selected via `--target <name>` or `-t <name>` on `zena build`, `zena check`,
+`zena verify`, and `zena doc`. When `--target` is omitted, the compiler uses
+`zena-component`.
 
 ## Target matrix and capability flags
 

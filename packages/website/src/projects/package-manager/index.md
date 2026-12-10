@@ -65,8 +65,8 @@ nobody holds a shared password or long-lived publishing key for a package:
 
 ```sh
 # Create a scope and publish a release
-zena pkg scope create acme
-zena pkg publish --scope acme
+zena pkg scope create acme --yes
+zena pkg publish --scope acme --yes
 
 # Add a scoped dependency to a workspace and fetch pinned archives
 zena pkg add acme:router
