@@ -216,7 +216,7 @@ Point(x: f64, y: f64)`), and **extension classes** that allow you to add new
 | **Array literal**         | `[1, 2, 3]`                             | `[1, 2, 3]` _(immutable)_, `fixed([1, 2, 3])`, `growable([1, 2, 3])` |
 | **Type assertion**        | `x as string` _(erased at runtime)_     | `x as String` _(checked downcast)_                                   |
 | **Type test**             | `x instanceof MyClass`                  | `x is MyClass` _(also `x is Array<i32>`)_                            |
-| **Multi-value return**    | `return [val, true];` _(heap array)_    | `return (val, true);` _(unboxed stack tuple)_                        |
+| **Multi-value return**    | `return [true, val];` _(heap array)_    | `return (true, val);` _(unboxed stack tuple)_                        |
 | **Pre/post-conditions**   | Manual `if (...) throw` checks          | `requires (x > 0)` / `ensures (result >= 0)`                         |
 | **Resource disposal**     | `using res = getResource();`            | `using let res = getResource();`                                     |
 
