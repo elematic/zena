@@ -529,23 +529,29 @@ answer the checker's four questions, so the two can be set side by
 side. `packages/verifier/dev/effects.zena` does that for the functions
 written in the files it is given, each compiled as a library is. For
 six packages of this repository (`sat`, `smt`, `markdown`, `terminal`,
-`changes`, `semver`), 832 functions:
+`changes`, `semver`), 811 functions:
 
 | Question                  | Both say the same | Only the bound says yes | Only the checker says yes |
 | :------------------------ | :---------------- | :---------------------- | :------------------------ |
-| Does it change something? | 693               | 139                     | 0                         |
-| Is it anything but pure?  | 721               | 111                     | 0                         |
+| Does it change something? | 683               | 128                     | 0                         |
+| Is it anything but pure?  | 702               | 109                     | 0                         |
 
 The bound never calls a function read-only that the checker says
 changes something. Where it is stricter, the first cause it gives is
 one of four:
 
-| Functions | What the bound sees                                                                      | Why the checker does not                                                                  |
-| :-------- | :--------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------- |
-| 91        | Making an `Error` captures a stack trace, by a call of a function value or of the host   | It excuses `Error`'s constructor by name                                                  |
-| 27        | A call of a method that a client's class can override                                    | It takes the overrides the compilation holds                                              |
-| 17        | A call of a constructor or an accessor the compiler makes, whose body is not handed over | It reads the declaration                                                                  |
-| 4         | A write to an array held by an object the function made, as `push` on a new list is      | It follows what a new object holds ([The unit analyses](#the-unit-analyses), "Ownership") |
+| Functions | What the bound sees                                                                    | Why the checker does not                                                                                                                     |
+| :-------- | :------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------- |
+| 92        | Making an `Error` captures a stack trace, by a call of a function value or of the host | It excuses `Error`'s constructor by name                                                                                                     |
+| 23        | A call of a method that a client's class can override                                  | It takes the overrides the compilation holds                                                                                                 |
+| 12        | A write to an array held by an object the function made, as `push` on a new list is    | It follows what a new object holds ([The unit analyses](#the-unit-analyses), "Ownership")                                                    |
+| 1         | Hashing a string, which keeps the hash in a field of the string                        | `hashCode` changes nothing by the language's rule ([pure-functions.md](./pure-functions.md), "Members that are read-only without saying so") |
+
+The bound reads the bodies the compiler makes as well as the ones it
+lowers from source: a case class's `==` and `hashCode`, field
+accessors, the string helpers and the rest ([ir.md](./ir.md), §4.2).
+The last row's write is in one of them, the helper that hashes a
+string.
 
 So before the read-only rule can rest on ZIR
 ([Read-only bodies](#read-only-bodies)), three things are needed, and
@@ -554,9 +560,10 @@ one is a decision:
 - a way to say that a host function, or a function value, changes
   nothing a program can see
   ([Open questions](#open-questions), "Host functions");
-- the bodies the compiler makes handed to the verifier, or a summary of
-  each;
-- the ownership analysis.
+- the ownership analysis;
+- a way to say that a field holds only a value computed from the rest
+  of its object, as a string's hash does, so that filling it changes
+  nothing a program can see.
 
 The second row is the difference the design is about: a package's
 client can override the method, and only a declaration can promise

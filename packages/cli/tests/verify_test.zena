@@ -49,6 +49,39 @@ export function twiceIsEven(n: i32): i32
 `;
 }
 
+/**
+ * A library whose clauses hold only if calls of two functions the
+ * compiler writes change no field: the getter of `level`, and `Cell`'s
+ * `==`.
+ */
+let MADE_BODIES = `export final class Meter {
+  var(#level) level: i32 = 0;
+  var total: i32 = 0;
+}
+
+export class Cell(row: i32, column: i32)
+
+export function totalPastGetter(meter: Meter): i32
+  ensures (result == meter.total)
+{
+  let total = meter.total;
+  if (meter.level > 0) {
+    return total;
+  }
+  return total;
+}
+
+export function totalPastEquality(meter: Meter, a: Cell, b: Cell): i32
+  ensures (result == meter.total)
+{
+  let total = meter.total;
+  if (a == b) {
+    return total;
+  }
+  return total;
+}
+`;
+
 async function workspace(scratch: Scratch): Future<void> {
   await write(scratch.at('ws/zena-package.json'), '{"name": "verify", "version": "0.1.0"}\n');
 }
@@ -187,6 +220,23 @@ class Counter {
       );
       isTrue(result.stdout.contains("'ensures (result != by - 1)' is proved."), described(result));
       isTrue(result.stdout.contains('2 clauses in 1 file: 1 proved, 1 fault'), described(result));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('reads the functions the compiler writes, as a getter and a case class == are', async (ctx) => {
+    let scratch = await Scratch.create('verify');
+    try {
+      await workspace(scratch);
+      await write(scratch.at('ws/src/meter.zena'), MADE_BODIES);
+      let zena = zenaIn(scratch, 'ws');
+
+      // Read without its body, a call could write any field, and
+      // `meter.total` after it would be unknown.
+      let result = await zena.run(['verify', 'src/meter.zena']);
+      equal(result.exitCode, 0, described(result));
+      isTrue(result.stdout.contains('2 clauses in 1 file: 2 proved, 0 faults'), described(result));
     } finally {
       await scratch.remove();
     }

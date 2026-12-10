@@ -476,8 +476,21 @@ in. So is the body of each constructor the compiler makes, and of its
 value phase: a case class's own constructor, the one of a class that
 declares none, and the one a subclass that declares none gets, which
 passes its arguments on to the superclass's value phase with an
-ordinary `call`. A `gen` or `async` body is handed over before the split rewrites it,
-so `yield_` and `await_` are still there. Nothing is emitted. In a
+ordinary `call`. So are the other bodies the compiler makes with no
+source of their own (`handOverMade` in `ir/lowering.zena`): a case
+class's `==` and `hashCode`, `==` and hashing on records and tuples,
+the `==` of values whose class is not known, field accessors,
+interface trampolines, closure wrappers, forwarders and trampolines,
+function adaptations, the string helpers, and the module's start
+function. Four kinds are not handed over: a host import's wrapper, whose
+behavior is the host's; the state machine a `gen` or `async` split
+makes; an intrinsic's function and a vtable slot's stub, each of which
+only traps, since a call of the one is lowered in place and the other is
+never called, and a verifier that read them would conclude that a call
+never returns; and `get_string_literal`, which the verifier reads as
+changing nothing (`WasmFunction.isInertHelper`). A `gen` or `async`
+body is handed over before the split rewrites it, so `yield_` and
+`await_` are still there. Nothing is emitted. In a
 compile with `LibraryRoots`, the public generics are lowered at stand-in
 classes for their type parameters, and a body whose lowering depends on
 what a type argument is beyond its recorded operations is not handed
@@ -491,7 +504,9 @@ instead, with the construct and what it does in the source's terms
   lowered when the instruction was made, a contract clause for its
   check, and the function's declaration for its prologue and returns.
   A constructor the compiler makes has no declaration of its own, and
-  its class's declaration stands in for it.
+  its class's declaration stands in for it. The other bodies the
+  compiler makes have null where they have no node, which is almost
+  everywhere. Every instruction has an entry.
   The builder records it in `#newInst` from `IrBuilder.sourceNode`,
   which statement and expression lowering set and restore.
 - `names`, by value: the source variables the value belongs to. A
