@@ -5,7 +5,7 @@
  * codegen-utils).
  */
 import {
-  ClassDeclaration, DeclareFunction, EnumDeclaration, ExportAllDeclaration, ExportFromDeclaration, IdentifierPattern, Node, VariableDeclaration, FunctionDeclaration,
+  ArrayPattern, AsPattern, AssignmentPattern, BindingPattern, ClassDeclaration, DeclareFunction, EnumDeclaration, ExportAllDeclaration, ExportFromDeclaration, IdentifierPattern, Node, RecordPattern, RestPattern, TuplePattern, VariableDeclaration, FunctionDeclaration,
 } from '../ast.zena';
 import {
   ArrayType, ClassType, FunctionType, InterfaceType, Type,
@@ -131,15 +131,64 @@ export function findDeclaration(wasm: WasmModule, sym: Symbol, expectedType: Typ
 }
 
 
+function collectPatternExports(unit: CompilationUnit, pattern: Node, result: HashMap<String, Symbol>): void {
+  match (pattern) {
+    case BindingPattern {pattern as inner}: {
+      collectPatternExports(unit, inner as Node, result);
+    }
+    case IdentifierPattern as ip: {
+      if (ip.name != "_") {
+        let sym = unit.model.resolveDeclaration(ip);
+        if (sym != null) {
+          result[ip.name] = sym;
+        }
+      }
+    }
+    case RecordPattern {properties, rest}: {
+      for (let prop in properties) {
+        collectPatternExports(unit, prop.value, result);
+      }
+      if (rest != null) {
+        collectPatternExports(unit, rest, result);
+      }
+    }
+    case TuplePattern {elements}: {
+      for (let el in elements) {
+        if (el != null) {
+          collectPatternExports(unit, el, result);
+        }
+      }
+    }
+    case ArrayPattern {elements}: {
+      for (let el in elements) {
+        if (el != null) {
+          collectPatternExports(unit, el, result);
+        }
+      }
+    }
+    case RestPattern {pattern as inner}: {
+      collectPatternExports(unit, inner, result);
+    }
+    case AsPattern {pattern as inner, name}: {
+      let sym = unit.model.resolveDeclaration(name);
+      if (sym != null) {
+        result[name.name] = sym;
+      }
+      collectPatternExports(unit, inner, result);
+    }
+    case AssignmentPattern {left}: {
+      collectPatternExports(unit, left, result);
+    }
+    case _: {}
+  }
+}
+
 export function collectValueExports(program: Program, unit: CompilationUnit, result: HashMap<String, Symbol>): void {
   for (let stmt in unit.ast.body) {
     match (stmt) {
       case VariableDeclaration {pattern, exported}: {
-        if (exported && pattern is IdentifierPattern) {
-          let sym = unit.model.resolveDeclaration(pattern);
-          if (sym != null) {
-            result[pattern.name] = sym;
-          }
+        if (exported) {
+          collectPatternExports(unit, pattern as Node, result);
         }
       }
       case FunctionDeclaration {name as namePat, exported}: {

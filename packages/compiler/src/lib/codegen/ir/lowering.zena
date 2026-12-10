@@ -2711,11 +2711,6 @@ export final class FunctionLowerer {
         }
       }
     }
-    for (let g in this.wasm.globals) {
-      if (g.namespaceImport != null) {
-        this.#lowerNamespaceImportInit(g);
-      }
-    }
     let prog = this.wasm.program;
     if (prog != null) {
       for (let unit in prog.units) {
@@ -2729,14 +2724,26 @@ export final class FunctionLowerer {
         }
       }
     }
-    this.b.retVoid();
+    if (this.#cx().reachable) {
+      this.b.retVoid();
+    }
     return this.b.finish();
   }
 
-  /** One unit's non-literal global initializers, streaming's order. */
+  /** One unit's namespace imports and non-literal global initializers, streaming's order. */
   #lowerUnitGlobalInits(unit: CompilationUnit): void {
     let {model} = unit;
+    // Build this unit's namespace-import objects after its dependencies'
+    // globals have initialized and before this unit's own globals run.
+    for (let g in this.wasm.globals) {
+      if (g.namespaceImport != null && g.model === model) {
+        this.#lowerNamespaceImportInit(g);
+      }
+    }
     for (let stmt in unit.ast.body) {
+      if (!this.#cx().reachable) {
+        return;
+      }
       if (stmt is VariableDeclaration) {
         if (stmt.pattern is IdentifierPattern) {
           let sym = model.resolveDeclaration(stmt.pattern);
@@ -2748,6 +2755,8 @@ export final class FunctionLowerer {
               }
             }
           }
+        } else {
+          this.#lowerDestructuredGlobalInit(stmt, model);
         }
       } else if (stmt is ClassDeclaration) {
         for (let member in stmt.body) {
@@ -2797,6 +2806,54 @@ export final class FunctionLowerer {
     }
     this.b.emitVoid(IrOp.global_set, value,
         this.b.addRef(new IrRefGlobal(g)));
+  }
+
+  /**
+   * Lowers a destructured top-level `VariableDeclaration` once under its
+   * own model, stores each reached binding into its Wasm global, and
+   * clears the temporary local env entries so later globals read via
+   * `global_get`.
+   */
+  #lowerDestructuredGlobalInit(vd: VariableDeclaration, model: SemanticModel): void {
+    let saved = this.func.model;
+    this.func.model = model;
+    let syms = new Array<SymbolId>();
+    this.#collectPatternBindSyms(vd.pattern as Node, syms);
+    var hasReachedGlobal = false;
+    for (let symId in syms) {
+      if (this.wasm.globalMap.has(symId)) {
+        hasReachedGlobal = true;
+        break;
+      }
+    }
+    if (!hasReachedGlobal) {
+      this.func.model = saved;
+      return;
+    }
+    try {
+      this.#lowerVariableDeclaration(vd);
+    } catch (e) {
+      this.func.model = saved;
+      throw e
+    }
+    this.func.model = saved;
+    for (let symId in syms) {
+      if (this.#cx().reachable) {
+        if (let (true, g) = this.wasm.globalMap.get(symId)) {
+          if (let (true, val) = this.#cx().env.get(symId)) {
+            if (val != NO_VALUE) {
+              if (!isValSubtype(this.#valueType(val), g.type)) {
+                this.#failConformance(val, g.type, 'global init type');
+              }
+              this.b.emitVoid(IrOp.global_set, val,
+                  this.b.addRef(new IrRefGlobal(g)));
+            }
+          }
+        }
+      }
+      this.#cx().env.delete(symId);
+      this.#cx().symbols.delete(symId);
+    }
   }
 
   lowerSynthesizedConstructor(): IrBody {

@@ -1,0 +1,63 @@
+// @mode: run
+// @result: 1
+// @invoke: main
+
+class Point(x: i32, y: i32)
+
+var pairCalls = 0;
+function makePair(): inline (i32, i32) {
+  pairCalls += 1;
+  return (10, 20);
+}
+
+// 1. Record destructuring (issue #1665)
+let rec = {x: 1, y: 2};
+let {x, y} = rec;
+
+// 2. Subsequent global reading earlier destructured globals
+let sumXY = x + y;
+
+// 3. Record renaming, optional default, and rest
+type Opts = {a: i32, b?: i32, c: i32};
+let opts: Opts = {a: 5, c: 7};
+let {a as optA, b = 100, ...optRest} = opts;
+
+// 4. Nested record and tuple destructuring
+let nested = {p: (3, 4), q: {label: 'hi'}};
+let {p: (nx, ny), q: {label}} = nested;
+
+// 5. Inline tuple destructuring (must evaluate initializer once)
+let (p1, p2) = makePair();
+
+// 6. Array destructuring with rest
+let [arr0, arr1, ...arrRest] = [10, 20, 30, 40];
+
+// 7. Class instance destructuring
+let {x as ptX, y as ptY} = new Point(6, 8);
+
+// 8. Mutable global destructuring
+var {mx, my} = {mx: 1, my: 2};
+function bumpMx(): i32 {
+  mx += 10;
+  return mx;
+}
+let afterBump = bumpMx();
+let readMxAfterBump = mx;
+
+// 9. Closure-valued destructured global
+let {inc} = {inc: (n: i32) => n + 1};
+
+export function main(): i32 {
+  if (x != 1 || y != 2) { return 10; }
+  if (sumXY != 3) { return 11; }
+  if (optA != 5 || b != 100 || optRest.c != 7) { return 12; }
+  if (nx != 3 || ny != 4 || label != 'hi') { return 13; }
+  if (p1 != 10 || p2 != 20 || pairCalls != 1) { return 14; }
+  if (arr0 != 10 || arr1 != 20 || arrRest.length != 2 || arrRest[0] != 30 || arrRest[1] != 40) { return 15; }
+  if (ptX != 6 || ptY != 8) { return 16; }
+  if (afterBump != 11 || readMxAfterBump != 11 || my != 2) { return 17; }
+  my += 5;
+  if (my != 7) { return 18; }
+  if (inc(41) != 42) { return 19; }
+  return 1;
+}

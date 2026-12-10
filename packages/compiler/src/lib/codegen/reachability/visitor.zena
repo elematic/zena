@@ -15,7 +15,7 @@ import {
   isBigIntLiteralRaw, isScopedType, scopedInner, soleNonNullMember, internFunctionType, forInLowersToIndexLoop,
   isIterableRangeClass, holdsOwner, typeContainsScoped, erasedType } from '../../types.zena';
 import {
-  Node, decoratorStringArg, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, StringLiteral, SuperInitializer, TemplateLiteral, UnaryExpression,
+  Node, decoratorStringArg, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, AssignmentPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, StringLiteral, SuperInitializer, TemplateLiteral, UnaryExpression,
 } from '../../ast.zena';
 import {
   WasmStruct, WasmField, WasmGlobal, WasmFunction, RecordDispatchInfo, TypeTestSite,
@@ -4329,29 +4329,122 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           moduleModel);
     } else {
       // Global Variable
-      if (varDecl.pattern is IdentifierPattern && varDecl.init != null) {
-        let ident = varDecl.pattern as IdentifierPattern;
-        let expr = varDecl.init;
-        let nodeType = moduleModel.getNodeType(ident);
-        let isMutable = true;
+      if (varDecl.init != null) {
+        if (varDecl.pattern is IdentifierPattern) {
+          let ident = varDecl.pattern as IdentifierPattern;
+          let expr = varDecl.init;
+          let nodeType = moduleModel.getNodeType(ident);
+          let isMutable = true;
 
-        let vType = typeToValType(this.pass.wasm, nodeType as Type);
+          let vType = typeToValType(this.pass.wasm, nodeType as Type);
 
+          let sym = moduleModel.resolveDeclaration(ident);
+          if (sym != null && !this.pass.wasm.globalMap.has(sym.id)) {
+            let name = `${ident.name}_${i32ToString(sym.id as i32)}`;
+            let wasmGlobal = new WasmGlobal(name, ident.name, vType, isMutable, expr, null, moduleModel);
+            wasmGlobal.symbolId = sym.id;
+            wasmGlobal.isLetBinding = varDecl.kind == 'let';
+            this.pass.wasm.globals.push(wasmGlobal);
+            this.pass.wasm.globalMap[sym.id] = wasmGlobal;
+
+            let isEntry = this.pass.program.entryPoint != null && moduleModel.sourcePath == (this.pass.program.entryPoint as CompilationUnit).ast.path;
+            if (varDecl.exported && isEntry) {
+              this.pass.wasm.exportGlobalMap[ident.name as ExportGlobalKey] = wasmGlobal;
+            }
+          }
+        } else {
+          this.#discoverDestructuredGlobal(varDecl.pattern as Node, symId, varDecl, moduleModel);
+        }
+      }
+    }
+  }
+
+  /**
+   * Registers the Wasm global for the binding matching `symId` inside a
+   * destructured top-level `VariableDeclaration`.
+   */
+  #discoverDestructuredGlobal(
+      pattern: Node, symId: SymbolId, varDecl: VariableDeclaration,
+      moduleModel: SemanticModel): void {
+    match (pattern) {
+      case BindingPattern {pattern as inner}: {
+        this.#discoverDestructuredGlobal(inner as Node, symId, varDecl, moduleModel);
+      }
+      case IdentifierPattern as ident: {
+        if (ident.name == "_") { return; }
         let sym = moduleModel.resolveDeclaration(ident);
-        if (sym != null) {
-          let name = `${ident.name}_${i32ToString(sym.id as i32)}`;
-          let wasmGlobal = new WasmGlobal(name, ident.name, vType, isMutable, expr, null, moduleModel);
-          wasmGlobal.symbolId = sym.id;
-          wasmGlobal.isLetBinding = varDecl.kind == 'let';
-          this.pass.wasm.globals.push(wasmGlobal);
-          this.pass.wasm.globalMap[sym.id] = wasmGlobal;
-
-          let isEntry = this.pass.program.entryPoint != null && moduleModel.sourcePath == (this.pass.program.entryPoint as CompilationUnit).ast.path;
-          if (varDecl.exported && isEntry) {
-            this.pass.wasm.exportGlobalMap[ident.name as ExportGlobalKey] = wasmGlobal;
+        if (sym != null && sym.id == symId) {
+          this.#registerDestructuredGlobal(ident.name, ident as Node, sym, varDecl, moduleModel);
+        }
+      }
+      case AsPattern {pattern as inner, name}: {
+        let sym = moduleModel.resolveDeclaration(name);
+        if (sym != null && sym.id == symId) {
+          this.#registerDestructuredGlobal(name.name, name as Node, sym, varDecl, moduleModel);
+        }
+        this.#discoverDestructuredGlobal(inner, symId, varDecl, moduleModel);
+      }
+      case RecordPattern {properties, rest}: {
+        for (let prop in properties) {
+          this.#discoverDestructuredGlobal(prop.value, symId, varDecl, moduleModel);
+        }
+        if (rest != null) {
+          this.#discoverDestructuredGlobal(rest, symId, varDecl, moduleModel);
+        }
+      }
+      case TuplePattern {elements}: {
+        for (let el in elements) {
+          if (el != null) {
+            this.#discoverDestructuredGlobal(el, symId, varDecl, moduleModel);
           }
         }
       }
+      case ArrayPattern {elements}: {
+        for (let el in elements) {
+          if (el != null) {
+            this.#discoverDestructuredGlobal(el, symId, varDecl, moduleModel);
+          }
+        }
+      }
+      case RestPattern {pattern as inner}: {
+        this.#discoverDestructuredGlobal(inner, symId, varDecl, moduleModel);
+      }
+      case AssignmentPattern {left}: {
+        this.#discoverDestructuredGlobal(left, symId, varDecl, moduleModel);
+      }
+      case _: {}
+    }
+  }
+
+  #registerDestructuredGlobal(
+      bindingName: String, bindingNode: Node, sym: Symbol,
+      varDecl: VariableDeclaration, moduleModel: SemanticModel): void {
+    if (this.pass.wasm.globalMap.has(sym.id)) {
+      return;
+    }
+    var nodeType = moduleModel.getBindingType(sym);
+    if (nodeType == null) {
+      nodeType = moduleModel.getNodeType(bindingNode);
+    }
+    if (nodeType == null) {
+      return;
+    }
+    this.pass.typeLowerer.discoverType(nodeType, moduleModel);
+    let vType = typeToValType(this.pass.wasm, nodeType);
+    if (vType is ValTypeVoid) {
+      return;
+    }
+    let name = `${bindingName}_${i32ToString(sym.id as i32)}`;
+    let wasmGlobal = new WasmGlobal(name, bindingName, vType, true, null, null, moduleModel);
+    wasmGlobal.symbolId = sym.id;
+    wasmGlobal.isLetBinding = varDecl.kind == 'let';
+    wasmGlobal.isDestructuredInit = true;
+    this.pass.wasm.globals.push(wasmGlobal);
+    this.pass.wasm.globalMap[sym.id] = wasmGlobal;
+
+    let isEntry = this.pass.program.entryPoint != null && moduleModel.sourcePath == (this.pass.program.entryPoint as CompilationUnit).ast.path;
+    if (varDecl.exported && isEntry) {
+      this.pass.wasm.exportGlobalMap[bindingName as ExportGlobalKey] = wasmGlobal;
     }
   }
 
