@@ -463,7 +463,8 @@ Subcommands (`./target/release/zena <subcommand>`):
   call. A first version: it knows integer arithmetic, branches, loops
   by their invariants and by the bounds it finds for their counters,
   calls by their callees' clauses, and by the
-  callee's body where the clause asked about is not proved without it
+  callee's body where the clause asked about is not proved without it,
+  a call inside a callee's `requires` included
   (a call through an interface by the interface method's clauses), two
   calls of a function that changes nothing as one result when their
   arguments and the state it reads are the same, the integer and

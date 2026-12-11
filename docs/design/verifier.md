@@ -684,27 +684,23 @@ The verifier asks no second question in three cases:
   answer. A later question has the first one's formulas and more, and
   the verifier does not spend the limit again on a clause the solver
   could not settle.
-- The clause is a callee's `requires`, and its condition contains a
-  call, as in `function takesSmall(n: i32) requires (isSmall(n))`, or
-  another operation that the verifier has no formula for. The
-  verifier does not read the body of a call inside a callee's clause
+- The clause is a callee's `requires`, and its condition has a value
+  that no body gives. One kind is the result of a call whose callee's
+  body may not be read, such as a function of another package:
+  `packages/verifier` calls the methods of `Terms`, of `packages/smt`,
+  and most of them have `requires (this.sort(a) == this.sort(b))` or
+  the like. The other kind is an operation that the verifier has no
+  formula for, such as a comparison of floats. "What is built, and
+  what it costs" below has how many clauses of two packages are of
+  this kind.
+
+  A call in a callee's `requires` whose callee's body may be read is
+  not of this kind. For `function takesSmall(n: i32) requires
+(isSmall(n))`, the second question about the clause at
+  `takesSmall(double(2))` reads the body of `double`, which gives the
+  argument, and the body of `isSmall`
   ([Pure functions in conditions](#pure-functions-in-conditions),
-  "Unfolding"). At `takesSmall(double(2))` the body of `double` says
-  that the argument is 4, and `isSmall(4)` is still an unknown value.
-  So the body of `double` is not read for this clause. "What is
-  built, and what it costs" below has how many clauses of two packages
-  are of this kind.
-
-  One such clause does get a second question: one whose call has the
-  result of a call written in the function being verified
-  ([The same call gives the same result](#the-same-call-gives-the-same-result)).
-  After `let small = isSmall(4);`, the `isSmall(4)` in the clause is
-  that call, and reading the body of `isSmall` for it proves the
-  clause.
-
-  A clause of the function being verified is not of this kind. The
-  call in `ensures (isSmall(result))` is one of that function's own
-  calls, and the body of `isSmall` is read for it as for any other.
+  "Unfolding").
 
 **What reading a body gives.** The verifier turns the callee's body
 into formulas as it does the body of the function being verified, with
@@ -961,29 +957,43 @@ is still open
 ([Open questions](#open-questions), "Reading a callee's body").
 
 In `packages/smt` the first questions prove 38 of 205 clauses and
-leave 167. 110 of the 167 are a callee's `requires` whose condition
-calls a function, such as `requires (this.sort(term).isBitVector)`,
-where the function being verified has no call with the same result.
-Those 110 get no second question. 44 clauses get one, two of them
-because their failure is certain. The last 13 get none for one of the
-other two reasons above. 19 of the 44 get a third question. In
-`packages/verifier` the first questions prove 30 of 290 clauses and
-leave 260. 217 of the 260 are a `requires` of that kind. 34 clauses
-get a second question, none of them for a failure that is certain,
-and 13 of the 34 get a third.
+leave 167. 154 of the 167 get a second question, two of them because
+their failure is certain, and 65 of the 154 get a third. One of the
+167 is a callee's `requires` with a value that no body gives, and the
+last 12 get no second question for one of the other two reasons
+above. In `packages/verifier` the first questions prove 30 of 289
+clauses and leave 259. 203 of the 259 are a `requires` with a value
+that no body gives: nearly all are what a method of `Terms` requires,
+and `packages/smt` is another package. 47 clauses get a second
+question, none of them for a failure that is certain, and 25 of the
+47 get a third.
 
-In `packages/smt` the second questions take about 50% as long as the
-first questions, and the third questions about 40% as long as the
-first. In `packages/verifier` the second questions take about 17% as
-long as the first, and the third questions about 8% as long as the
-first. Before the rule for a `requires` whose condition calls a
-function, every clause that depends on a call whose body may be read
-got a second question, and those questions took between 1.3 and 2
-times as long as the first questions.
+Most of the second questions in `packages/smt` are about a callee's
+`requires` whose condition calls a function, such as
+`requires (this.sort(term).isBitVector)`, and read the body of that
+function
+([Pure functions in conditions](#pure-functions-in-conditions),
+"Unfolding"). They are what the further questions cost there. The
+second questions take about 2.8 times as long as the first questions,
+and the third questions about 1.7 times as long. `zena verify` on the
+package takes 4.0 seconds, and took 1.65 seconds when no body was read
+for a call in a callee's clause. In `packages/verifier` the second
+questions take about 26% as long as the first, and the third
+questions about 24% as long. The command takes 43 seconds there, and
+took 38.5.
 
-A second question proves three clauses of `packages/smt`. Each is
-what `Sort.bitVector` requires of its argument, at a call such as the
-one in `Terms.concat`:
+The second questions prove 13 clauses of `packages/smt` and the third
+questions four. Ten of the 17 are a `requires` that calls one
+function, at a call whose argument the function being verified just
+tested with another function. `Rewriter.#isValue` returns
+`terms.isConstant(term) && terms.constantValue(term) == value`, and
+`constantValue` has `requires (this.kind(term) == TermKind.Constant)`.
+The bodies of `isConstant` and `kind` say that the first operand of
+the `&&` is that condition. Four more are in `Terms.unsignedGreater`
+and the three methods like it, which are in
+[Unfolding](#unfolding). The last three are what `Sort.bitVector`
+requires of its argument, at a call such as the one in
+`Terms.concat`:
 
 ```zena
 concat(high: Term, low: Term): Term
@@ -1003,8 +1013,8 @@ The lower limit comes from the bodies of `Terms.sort`,
 `Sort.isBitVector` and `Terms.width`, which the second question reads:
 a term whose sort is a bit-vector has a width of at least 1.
 
-One clause of the two packages is proved by a third question, in
-`Translator.#bindParameters` in the verifier's own source:
+One clause of `packages/verifier` is proved by a third question, in
+`Translator.#bindParameters`:
 
 ```zena
 let width = termWidth(type);
@@ -1203,10 +1213,66 @@ call's result unknown. Whether the body of a function of another
 package may be unfolded is open ([Open questions](#open-questions),
 "Reading a callee's body").
 
-As built, a call in a clause of the function being verified is
-unfolded: it is an instruction of that function like any other call.
-A call in a callee's clause is not, and its result is an unknown that
-only the rule above says anything of.
+As built, two kinds of call in a clause are unfolded. A call in a
+clause of the function being verified is an instruction of that
+function like any other call. A call in a callee's `requires` is
+unfolded where the clause is asked about, at each call of the callee:
+
+```zena
+function isSmall(n: i32): boolean {
+  return n < 10;
+}
+
+function takesSmall(n: i32): i32
+  requires (isSmall(n))
+{
+  return n;
+}
+```
+
+At `takesSmall(3)` the first question has an unknown for the result
+of `isSmall(3)` and does not prove the clause. The second question
+reads the body of `isSmall` for the call in the clause, and proves it.
+`takesSmall(30)` is then reported as failing every time. The levels
+count as they do in code
+([Reading a callee's body](#reading-a-callees-body)): a call in the
+clause is of the level of the call of `takesSmall`, and a call inside
+the body of `isSmall` is one level further down.
+
+Unfolding matters most where two calls differ only in how they are
+written. In `packages/smt`:
+
+```zena
+unsignedGreater(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
+  return this.unsignedLess(b, a);
+}
+```
+
+`unsignedLess` has the same clause, so the call requires
+`#sameWidth(b, a)`. That is another call than `#sameWidth(a, b)`: the
+arguments are other terms. The body of `#sameWidth`, read for both
+calls, says that the two give one result.
+
+When a clause needs the body of a function that a callee's `requires`
+calls, the verifier reads that function's body at every such call of
+it in the function being verified, and not only at the call the clause
+depends on. A function often makes many calls whose clauses call the
+same few functions. Read one call at a time, each of those clauses
+would need its own copy of the function's formulas and its own solver.
+
+Four things are not built:
+
+- A call in a callee's `ensures` is not unfolded. Its result is an
+  unknown that only the rule above says anything of.
+- Whether a function called in a condition is pure is not checked. A
+  call that writes is read as a call in code is.
+- The rule for recursive functions below. The language has no
+  `decreases` clause yet, and a recursive function is unfolded like
+  any other, down to the two levels.
+- A failure in the code after `takesSmall(n)` is not reported as
+  certain when it rests on what the body of `isSmall` says of `n`.
+  The path past the call has what the unfolded body says. The facts
+  that decide whether a failure is certain do not have it yet.
 
 A function called in a condition has to be pure. A recursive one has
 one more rule, which the next paragraph states. The reason for it: in
@@ -2652,8 +2718,8 @@ rules were considered:
   - **The number of levels.** Two is the first guess. `make(3)` in
     that section needs two. It would need three if `Counter` had a
     superclass whose constructor stored `count`. In the two packages
-    measured, the third questions prove one clause, and take between
-    50% and 60% as long as the second questions.
+    measured, the third questions prove five clauses, and take between
+    60% and 90% as long as the second questions.
   - **Whether an unmarked clause gets the further questions.** An
     unmarked clause that is not proved is no fault, because the
     program checks it when it runs, and a package has many of them.

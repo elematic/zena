@@ -145,12 +145,13 @@ export final class ClauseCheck {
   callSite: SourceLocation | null;
   /**
    * For a callee's `requires` asked about at a call: whether its
-   * condition has a value that the translation of the clause did not
-   * know, which is most often the result of a call inside the clause,
-   * as in `requires (isSmall(n))`. The value is an unknown of this
-   * clause alone. No body read for the calls of the function being
-   * verified makes it known, at either level, so `Verifier` asks no
-   * further question about such a clause.
+   * condition has a value that no body read here makes known. That is
+   * an unknown which the translation of the clause made and which
+   * belongs to no call that it kept (`ReadableCall`): the result of a
+   * call whose callee's body may not be read, such as a function of
+   * another package, or of an operation with no term, such as a
+   * comparison of floats. `Verifier` asks no further question about
+   * such a clause.
    */
   var hasUnknownOfItsOwn = false;
 
@@ -216,19 +217,59 @@ export final class FieldRead {
 export let LEVELS = 2;
 
 /**
+ * One step of the way to a call (`ReadableCall.path`): a call
+ * instruction of a body. A step that is not the last also says where
+ * the next step's call is: in the body of this call's callee, or, with
+ * `intoClauses`, in a `requires` of that callee, which is read for
+ * every call of it.
+ */
+export final class CallStep {
+  inst: i32;
+  intoClauses: boolean;
+
+  new(this.inst, this.intoClauses = false);
+}
+
+/**
+ * The level of the call that `path` leads to (`LEVELS`): how many
+ * bodies are between the body being verified and the call, and one
+ * more. A callee's `requires` is no body of its own. A call in what
+ * `takesSmall` requires is of the level of the call of `takesSmall`.
+ */
+export function levelOf(path: GrowableArray<CallStep>): i32 {
+  var level = 0;
+  for (let step in path) {
+    if (!step.intoClauses) {
+      level += 1;
+    }
+  }
+  return level;
+}
+
+/** Whether the call that `path` leads to is in a callee's `requires`, or in a body read from one. */
+export function isInClauses(path: GrowableArray<CallStep>): boolean {
+  for (let step in path) {
+    if (step.intoClauses) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * A call whose callee's body may be read (docs/design/verifier.md,
  * "Reading a callee's body"), in a translation that did not read it:
- * a call in the body being verified, or a call in a callee's body that
- * the translation did read.
+ * a call in the body being verified, a call in a callee's body that
+ * the translation did read, or a call in a callee's `requires`.
  */
 export final class ReadableCall {
   /**
-   * The way to the call, as instructions: a call of the body being
-   * verified, then a call of that call's callee's body, and so on to
-   * the call itself. All but the last are calls whose callees' bodies
-   * the translation read.
+   * The way to the call: a call of the body being verified, then a
+   * call of that call's callee, and so on to the call itself. Each
+   * step but the last is a call whose callee's body the translation
+   * read, or one whose callee's `requires` holds the next step's call.
    */
-  path: GrowableArray<i32>;
+  path: GrowableArray<CallStep>;
   /**
    * The unknowns the translation made for the call: its result, and
    * each field, module variable and array's elements the callee may
@@ -236,17 +277,21 @@ export final class ReadableCall {
    * on the call.
    */
   unknowns: GrowableArray<Term>;
+  /** The function called. */
+  callee: WasmFunction;
 
-  new(this.path, this.unknowns);
+  new(this.path, this.unknowns, this.callee);
 }
 
 /**
  * The calls whose callees' bodies a translation of a body reads: calls
  * of the body, by instruction, and for each the calls of its callee's
- * body that are read too.
+ * body that are read too. Also, for a call of the body, the calls in
+ * its callee's `requires` whose callees' bodies are read.
  */
 export final class Reading {
   #calls = new HashMap<i32, Reading>();
+  #clauses = new HashMap<i32, Reading>();
 
   /**
    * For the call `inst` of the body: the calls read in the body of its
@@ -257,20 +302,32 @@ export final class Reading {
   }
 
   /**
+   * For the call `inst` of the body: the calls read in what its callee
+   * requires, or null when none is.
+   */
+  ofClauses(inst: i32): Reading | null {
+    return this.#clauses.get(inst) ?? null;
+  }
+
+  /**
    * Reads the callee's body at the call `path` leads to
    * (`ReadableCall.path`), and at each call on the way. Returns whether
    * the call was not read before.
    */
-  add(path: GrowableArray<i32>): boolean {
+  add(path: GrowableArray<CallStep>): boolean {
     var reading = this;
     var isNew = false;
-    for (let inst in path) {
-      let known = reading.of(inst);
+    for (let step in path) {
+      let known = if (step.intoClauses) reading.ofClauses(step.inst) else reading.of(step.inst);
       if (known != null) {
         reading = known;
       } else {
         let made = new Reading();
-        reading.#calls[inst] = made;
+        if (step.intoClauses) {
+          reading.#clauses[step.inst] = made;
+        } else {
+          reading.#calls[step.inst] = made;
+        }
         reading = made;
         isNew = true;
       }
@@ -280,11 +337,17 @@ export final class Reading {
 
   /** Whether `other` reads the same calls. */
   equals(other: Reading): boolean {
-    if (this.#calls.size != other.#calls.size) {
+    if (this.#calls.size != other.#calls.size || this.#clauses.size != other.#clauses.size) {
       return false;
     }
     for (let {key, value} in this.#calls) {
       let theirs = other.of(key);
+      if (theirs == null || !value.equals(theirs)) {
+        return false;
+      }
+    }
+    for (let {key, value} in this.#clauses) {
+      let theirs = other.ofClauses(key);
       if (theirs == null || !value.equals(theirs)) {
         return false;
       }
@@ -297,6 +360,9 @@ export final class Reading {
     let copy = new Reading();
     for (let {key, value} in this.#calls) {
       copy.#calls[key] = value.copy();
+    }
+    for (let {key, value} in this.#clauses) {
+      copy.#clauses[key] = value.copy();
     }
     return copy;
   }
@@ -950,13 +1016,16 @@ function calleeIn(body: IrBody, inst: i32) {
   return if (reference is IrRefFunc) reference.target else null;
 }
 
-/** `path` with the call `inst` after it (`ReadableCall.path`). */
-function pathTo(path: GrowableArray<i32>, inst: i32) {
-  let longer = new GrowableArray<i32>();
-  for (let call in path) {
-    longer.push(call);
+/**
+ * `path` with the call `inst` after it (`ReadableCall.path`). With
+ * `intoClauses`, the way to what the callee of `inst` requires.
+ */
+function pathTo(path: GrowableArray<CallStep>, inst: i32, intoClauses: boolean = false) {
+  let longer = new GrowableArray<CallStep>();
+  for (let step in path) {
+    longer.push(step);
   }
-  longer.push(inst);
+  longer.push(new CallStep(inst, intoClauses));
   return longer;
 }
 
@@ -1047,8 +1116,10 @@ final class ClauseFormula {
   holds: Term;
   /** The condition alone. */
   condition: Term;
+  /** What the walk had granted when it got to the check (`Translator.#grant`). */
+  granted: Term;
 
-  new(this.reached, this.holds, this.condition);
+  new(this.reached, this.holds, this.condition, this.granted);
 }
 
 /**
@@ -1486,10 +1557,20 @@ final class Translator {
    * The way from the body being verified to this body
    * (`ReadableCall.path`): empty for the body being verified, and for a
    * callee's body that is read for a call (`readForCall`), the calls
-   * down to that call. Null for any other view, which keeps no call
+   * down to that call. For a callee's clauses read at a call
+   * (`readClausesFor`), the calls down to that call, the last one with
+   * `intoClauses`. Null for any other view, which keeps no call
    * (`Translation.readable`).
    */
-  var #path: GrowableArray<i32> | null;
+  var #path: GrowableArray<CallStep> | null;
+  /**
+   * In the translation of a callee's clauses for a call
+   * (`readClausesFor`): the bodies of the compile. A call inside a
+   * `requires` of the callee is read from them, or kept, as a call of
+   * the body being verified is. `#bodies` is null in such a
+   * translation, so it reads no clauses of the callee's own callees.
+   */
+  var #bodiesForRequires: HashMap<WasmFunction, IrBody> | null = null;
   /**
    * While a call that may be read is translated without reading it:
    * the unknowns made for it so far (`ReadableCall.unknowns`).
@@ -1543,7 +1624,7 @@ final class Translator {
       #sites = new Sites(body),
       #fills = view?.fills ?? new GrowableArray<Fill>(),
       #sameResults = view?.sameResults ?? new SameResults(),
-      #path = if (view == null) new GrowableArray<i32>() else null,
+      #path = if (view == null) new GrowableArray<CallStep>() else null,
       #supposedOfObjects = this.#terms.booleanConstant(true),
       #granted = this.#terms.booleanConstant(true),
       #supposed = this.#terms.booleanConstant(true),
@@ -1644,9 +1725,41 @@ final class Translator {
    * `returned`, `returnedValues` and `stateAtReturn`. `path` is the way
    * from the body being verified to the call (`ReadableCall.path`).
    */
-  readForCall(path: GrowableArray<i32>): void {
+  readForCall(path: GrowableArray<CallStep>): void {
     this.#isRead = true;
     this.#path = path;
+  }
+
+  /**
+   * Makes this the translation of a callee's clauses for a call
+   * (`#readClauses`) that also reads, from `bodies`, the callee's body
+   * of a call inside a `requires` where `#reading` names the call, and
+   * keeps such a call otherwise (`kept`). `path` is the way from the
+   * body being verified to those clauses.
+   */
+  readClausesFor(path: GrowableArray<CallStep>, bodies: HashMap<WasmFunction, IrBody>): void {
+    this.#path = path;
+    this.#bodiesForRequires = bodies;
+  }
+
+  /**
+   * Whether `inst` is an instruction of a `requires` check of the
+   * body: one from the first instruction of the condition to the
+   * check's `br_if`.
+   */
+  #isInRequires(inst: i32): boolean {
+    let sources = this.#body.sources;
+    if (sources == null) {
+      return false;
+    }
+    for (let record in sources.clauses) {
+      if (
+        record.clause.kind == ContractKind.Requires && inst >= record.first && inst <= record.check
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -1670,7 +1783,7 @@ final class Translator {
     // which may be after the call was translated. A call with several
     // results has them in its `mv_get` instructions.
     for (let call in this.#readableCalls) {
-      let inst = call.path[call.path.length - 1];
+      let inst = call.path[call.path.length - 1].inst;
       this.#keepResult(call, inst);
       if (let (true, projections) = this.#projections.get(inst)) {
         for (let projection in projections) {
@@ -2317,7 +2430,7 @@ final class Translator {
           throw new Error(`the check %${inst} has no first instruction`);
         }
       }
-      this.#formulas[inst] = new ClauseFormula(began, holds, isTrue);
+      this.#formulas[inst] = new ClauseFormula(began, holds, isTrue, this.#granted);
       if (clause.kind == ContractKind.Requires) {
         // Every caller proves a `static requires`. That takes in the
         // constructor the compiler makes for a subclass that declares
@@ -2461,9 +2574,11 @@ final class Translator {
             this.#collectState(read, false, inner);
           }
           if (withCallees) {
+            // With the state of the bodies read for the calls in what
+            // the callee requires (`Reading.ofClauses`).
             let calleeBody = this.#bodyWithClauses(callee);
             if (calleeBody != null) {
-              this.#collectState(calleeBody, false, null);
+              this.#collectState(calleeBody, false, reading?.ofClauses(inst));
             }
           }
         }
@@ -2475,7 +2590,7 @@ final class Translator {
       for (let site in sources.calls) {
         let calleeBody = this.#bodyWithClauses(this.#openCallee(site));
         if (calleeBody != null) {
-          this.#collectState(calleeBody, false, null);
+          this.#collectState(calleeBody, false, reading?.ofClauses(site.last));
         }
       }
       for (let site in sources.interfaceCalls) {
@@ -2483,7 +2598,7 @@ final class Translator {
         if (declared != null) {
           let calleeBody = this.#bodyWithClauses(declared);
           if (calleeBody != null) {
-            this.#collectState(calleeBody, false, null);
+            this.#collectState(calleeBody, false, reading?.ofClauses(site.last));
           }
         }
       }
@@ -3771,12 +3886,16 @@ final class Translator {
     let callee = this.#calleeOf(inst);
     let readable = if (callee == null) null else this.#readableBody(callee);
     let inner = this.#reading?.of(inst);
-    // A call is kept in the body being verified, and in a callee's
-    // body that is read for a call, down to the last level. No other
-    // view keeps one: a callee's clauses are read with no body.
+    // A call is read or kept in the body being verified, and in a
+    // callee's body that is read for a call, down to the last level.
+    // In a callee's clauses read at a call, only a call inside a
+    // `requires` is: the callee's own statements are translated there
+    // too, and nothing is taken from them. No other view keeps a call.
     let path = this.#path;
-    let isRead = readable != null && inner != null && path != null;
-    let isKept = readable != null && !isRead && path != null && path.length < LEVELS;
+    let mayRead = readable != null && path != null &&
+      (this.#bodiesForRequires == null || this.#isInRequires(inst));
+    let isRead = mayRead && inner != null;
+    let isKept = mayRead && !isRead && path != null && levelOf(path) < LEVELS;
     // What the call's result depends on, taken before anything is
     // forgotten: the state is the one the callee starts in.
     let inputs = if (callee == null) null else this.#inputsOf(callee, inst);
@@ -3786,8 +3905,8 @@ final class Translator {
     this.#forgetHeap(this.#boundOf(inst), inst);
     let madeForCall = this.#madeForCall;
     this.#madeForCall = null;
-    if (isKept && madeForCall != null && path != null) {
-      this.#readableCalls.push(new ReadableCall(pathTo(path, inst), madeForCall));
+    if (isKept && madeForCall != null && path != null && callee != null) {
+      this.#readableCalls.push(new ReadableCall(pathTo(path, inst), madeForCall, callee));
     }
     if (callee == null) {
       return reached;
@@ -3796,7 +3915,7 @@ final class Translator {
     // that get to the call, and nothing this call grants is true of
     // those.
     let grantedBefore = this.#granted;
-    let bodyReturned = if (readable != null && inner != null && path != null) {
+    let bodyReturned = if (isRead && readable != null && inner != null && path != null) {
       this.#readBody(inst, callee, readable, inner, pathTo(path, inst), heapBefore, reached)
     } else {
       terms.booleanConstant(true)
@@ -4082,8 +4201,44 @@ final class Translator {
     // their bounds: a call in a clause forgets what its callee may
     // write and no more, so that two calls in one condition can each
     // be a call written in this body (`#inputsOf`).
-    let seen = new Translator(calleeBody, null, view, this.#bounds);
-    seen.run();
+    //
+    // A call inside a `requires` of the callee is the exception: its
+    // callee's body is read where `#reading` names the call, and the
+    // call is kept otherwise, as a call written in this body is
+    // (`readClausesFor`). `takesSmall` has `requires (isSmall(n))`,
+    // and at `takesSmall(3)` the body of `isSmall` says that the
+    // condition is true.
+    let seen = new Translator(
+      calleeBody,
+      null,
+      view,
+      this.#bounds,
+      false,
+      this.#declared,
+      null,
+      this.#reading?.ofClauses(inst),
+    );
+    let path = this.#path;
+    let bodies = this.#bodies;
+    if (path != null && bodies != null) {
+      seen.readClausesFor(pathTo(path, inst, true), bodies);
+    }
+    let read = seen.run();
+    let bodiesRead = this.#result.bodiesRead;
+    for (let name in read.bodiesRead) {
+      if (!bodiesRead.contains(name)) {
+        bodiesRead.push(name);
+      }
+    }
+    // The unknowns of the calls that the view kept. A body read for
+    // such a call may make one known.
+    let ofKept = new HashSet<i32>();
+    for (let call in seen.kept()) {
+      this.#result.readable.push(call);
+      for (let unknown in call.unknowns) {
+        ofKept.add(unknown as i32);
+      }
+    }
     // What the view supposed of the objects its clauses read is true of
     // every run that gets to the call, and a question about a
     // `requires` rests on it: without it the question could be avoided
@@ -4093,36 +4248,53 @@ final class Translator {
     let grantedAtCall = terms.and(grantedBefore, ofObjects);
 
     var after = returned;
+    // Whether the callee runs every `requires` read so far.
+    var isRun = true;
     for (let record in calleeSources.clauses) {
       let clause = record.clause;
       if (let (true, formula) = seen.formulaOf(record.check)) {
         if (clause.kind == ContractKind.Requires) {
           let isChecked = clause.mode == ContractMode.Checked;
+          isRun = isRun && isChecked;
           let established = if (isChecked) {
             terms.booleanConstant(true)
           } else {
             this.#unknown(`proved %${record.check} at %${inst}`, Sort.boolean(), -1)
           };
           let questions = new GrowableArray<Question>();
+          // What the view granted on its way to the check is true of a
+          // run that gets to the call. With a body read for a call in
+          // the condition, that is what the body granted, and that the
+          // call's result is the one every call with its inputs has.
+          // Without those a failure of `takesSmall(30)` could be
+          // avoided by another value for that result.
           questions.push(
             new Question(
               Stage.AtCall,
               terms.and(reached, terms.and(formula.reached, terms.not(formula.holds))),
               new GrowableArray<Term>(),
-              grantedAtCall,
+              terms.and(grantedAtCall, terms.implies(reached, formula.granted)),
             )
           );
           let check = new ClauseCheck(clause, questions, established, displayName(callee), callSite);
           for (let variable in terms.variablesIn(formula.condition)) {
-            if (ofView.has(variable as i32)) {
+            if (ofView.has(variable as i32) && !ofKept.has(variable as i32)) {
               check.hasUnknownOfItsOwn = true;
             }
           }
           this.#result.checks.push(check);
           if (supposes) {
+            // A run that is past the call got to each check that the
+            // callee runs, by the view's path to it. The path has what
+            // a body read for a call in the condition says: that the
+            // call returned, and that its result is the one every call
+            // with its inputs has. A check after a `requires` that the
+            // callee does not run is on a path that supposes that
+            // clause, which a caller may only do once it is proved.
+            let held = if (isRun) terms.and(formula.reached, formula.holds) else formula.holds;
             after = terms.and(
               after,
-              if (isChecked) formula.holds else terms.implies(established, formula.holds),
+              if (isChecked) held else terms.implies(established, formula.holds),
             );
           }
         } else if (
@@ -4166,7 +4338,7 @@ final class Translator {
    * calls.
    */
   #readableBody(callee: WasmFunction): IrBody | null {
-    let bodies = this.#bodies;
+    let bodies = this.#bodies ?? this.#bodiesForRequires;
     if (
       bodies == null || callee.isClauseOnly || !returnsAtOnce(callee) || !this.#isVerified(callee)
     ) {
@@ -4218,7 +4390,7 @@ final class Translator {
     callee: WasmFunction,
     calleeBody: IrBody,
     reading: Reading,
-    path: GrowableArray<i32>,
+    path: GrowableArray<CallStep>,
     heapBefore: State,
     reached: Term,
   ): Term {
@@ -4261,7 +4433,14 @@ final class Translator {
       this.#sameResults,
     );
     let seen = new Translator(
-      calleeBody, this.#bodies, view, this.#bounds, false, this.#declared, null, reading
+      calleeBody,
+      this.#bodies ?? this.#bodiesForRequires,
+      view,
+      this.#bounds,
+      false,
+      this.#declared,
+      null,
+      reading,
     );
     seen.readForCall(path);
     let read = seen.run();

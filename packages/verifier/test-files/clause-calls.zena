@@ -1,0 +1,162 @@
+// A call in a callee's `requires`, whose callee's body the verifier
+// reads as it does for a call written in the function being verified.
+// Verified by test/verify_test.zena. docs/design/verifier.md, "Pure
+// functions in conditions", is the design.
+
+function isSmall(n: i32): boolean {
+  return n < 10;
+}
+
+function takesSmall(n: i32): i32
+  requires (isSmall(n))
+{
+  return n;
+}
+
+// True. No call of `isSmall` is written here, so the body of `isSmall`
+// is read for the call in the clause.
+export function smallThree(): i32 {
+  return takesSmall(3);
+}
+
+// Fails every time.
+export function smallThirty(): i32 {
+  return takesSmall(30);
+}
+
+function double(n: i32): i32 {
+  return n + n;
+}
+
+// True. Two bodies are read: the one of `double` for the argument, and
+// the one of `isSmall` for the call in the clause.
+export function smallDouble(): i32 {
+  return takesSmall(double(2));
+}
+
+function sameBand(a: i32, b: i32): boolean {
+  return (a >> 4) == (b >> 4);
+}
+
+function lessInBand(a: i32, b: i32): boolean
+  requires (sameBand(a, b))
+{
+  return a < b;
+}
+
+// True. The call requires `sameBand(b, a)`, and this function has
+// `sameBand(a, b)`. Those are two calls, and the body of `sameBand`,
+// read for both, says they give one result.
+export function greaterInBand(a: i32, b: i32): boolean
+  requires (sameBand(a, b))
+{
+  return lessInBand(b, a);
+}
+
+function isTiny(n: i32): boolean {
+  return isSmall(n) && n > 0;
+}
+
+function takesTiny(n: i32): i32
+  requires (isTiny(n))
+{
+  return n;
+}
+
+// True. The call of `isSmall` is in the body of `isTiny`, which is read
+// for the call in the clause: a call of the second level.
+export function tinyThree(): i32 {
+  return takesTiny(3);
+}
+
+function isMinute(n: i32): boolean {
+  return isTiny(n) && n < 3;
+}
+
+function takesMinute(n: i32): i32
+  requires (isMinute(n))
+{
+  return n;
+}
+
+// True, and not proved: the call of `isSmall` is of the third level.
+export function minuteTwo(): i32 {
+  return takesMinute(2);
+}
+
+class Gate {
+  var #isOpen: boolean;
+
+  new(isOpen: boolean) : #isOpen = isOpen;
+
+  isOpen(): boolean {
+    return this.#isOpen;
+  }
+
+  close(): void {
+    this.#isOpen = false;
+  }
+
+  pass(): i32
+    requires (this.isOpen())
+  {
+    return 1;
+  }
+}
+
+// True. The constructor's function says what the field holds, and the
+// body of `isOpen` that the clause's call reads the field.
+export function passNew(): i32 {
+  let gate = new Gate(true);
+  return gate.pass();
+}
+
+// False.
+export function passClosed(): i32 {
+  let gate = new Gate(true);
+  gate.close();
+  return gate.pass();
+}
+
+function positive(n: i32): boolean {
+  if (n <= 0) {
+    throw new Error('not positive');
+  }
+  return true;
+}
+
+function takesPositive(n: i32): i32
+  static requires (positive(n))
+{
+  return n;
+}
+
+// True: `positive(1)` returns true.
+export function positiveOne(): i32 {
+  return takesPositive(1);
+}
+
+// False. `positive(0)` throws, so the condition has no value, and no
+// build runs a `static` clause.
+export function positiveZero(): i32 {
+  return takesPositive(0);
+}
+
+function takesBelowHalf(ratio: f64, n: i32): i32
+  requires (ratio < 0.5 && n == 4)
+{
+  return n;
+}
+
+// True, and not proved. The verifier has no term for a comparison of
+// floats, and no body says what that comparison gives. So the clause
+// gets no second question, and the body of `double` is not read.
+export function halfDouble(): i32 {
+  return takesBelowHalf(0.25, double(2));
+}
+
+export function main(): i32 {
+  return smallThree() + smallThirty() + smallDouble() + (if (greaterInBand(18, 17)) 1 else 0) +
+    tinyThree() + minuteTwo() + passNew() + passClosed() + positiveOne() + positiveZero() +
+    halfDouble();
+}

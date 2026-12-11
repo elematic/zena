@@ -33,6 +33,8 @@ import {
   Stage,
   Translation,
   displayName,
+  isInClauses,
+  levelOf,
   translate
 } from './translate.zena';
 import {Term, TermKind, Terms} from 'zena-lang:smt';
@@ -433,7 +435,7 @@ function dependedOn(translation: Translation, index: i32, level: i32, proved: Pr
   for (let question in translation.checks[index].questions) {
     let isUsed = partsOutside(terms, question.fails, translation.callFacts, notSupposed);
     for (let call in translation.readable) {
-      if (call.path.length > level || calls.contains(call)) {
+      if (levelOf(call.path) > level || calls.contains(call)) {
         continue;
       }
       for (let unknown in call.unknowns) {
@@ -922,8 +924,36 @@ export final class Verifier implements LoweredBodySink {
       };
       var isMore = false;
       for (let call in more) {
-        if (call.path.length <= level && reading.add(call.path)) {
+        // A failure that is certain is asked about again with the
+        // calls read that the failing run makes on its way to the
+        // check. A call in a callee's `requires` is left as it was:
+        // what its body says is not granted past the call
+        // (`Translator.#readClauses`), so reading it could only make
+        // the failure one that the body's unknowns avoid.
+        if (readsAll && isInClauses(call.path)) {
+          continue;
+        }
+        if (levelOf(call.path) <= level && reading.add(call.path)) {
           isMore = true;
+        }
+        if (readsAll || !isInClauses(call.path)) {
+          continue;
+        }
+        // The body of a function that a callee's `requires` calls is
+        // read for every such call of the function at once. Many calls
+        // of a function have clauses that call the same few functions:
+        // `requires (this.sort(a) == this.sort(b))`, at each call in a
+        // body. Each of those clauses depends on its own call of
+        // `sort`. Read one at a time, each clause would get a
+        // translation and a solver of its own. Read together, the
+        // clauses that depend on the same functions share one.
+        for (let other in asked.translation.readable) {
+          if (
+            other.callee === call.callee && isInClauses(other.path) &&
+            levelOf(other.path) <= level && reading.add(other.path)
+          ) {
+            isMore = true;
+          }
         }
       }
       if (!isMore) {

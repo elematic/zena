@@ -904,17 +904,8 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(wrong.bodiesRead.contains('fillTo'));
   });
 
-  test('a clause that calls a function gets no second question at a call', async () => {
+  test('a call in a clause of the function being verified is read as any call of it', async () => {
     let verifier = await verified('bodies.zena');
-    // What `takesSmall` requires is `isSmall(n)`, which is not known
-    // whatever is read for `double(2)`, the argument.
-    let calls = callResults(verifier, 'smallDouble');
-    equal(calls.length, 1);
-    isTrue(calls[0].verdict == Verdict.NotProved);
-    isFalse(calls[0].canFail);
-    equal(calls[0].bodiesRead.length, 0);
-    // A call in a clause of the function being verified is one of that
-    // function's own calls, and its body is read.
     let own = resultFor(verifier, 'smallFour');
     isTrue(own.verdict == Verdict.Proved);
     isTrue(own.bodiesRead.contains('isSmall'));
@@ -1934,5 +1925,58 @@ export let tests = suite('zena-lang:verifier', () => {
     let capped = resultFor(verifier, 'cappedStill');
     isTrue(capped.verdict == Verdict.NotProved);
     isFalse(capped.canFail);
+  });
+
+  test("a body is read for a call in a callee's `requires`", async () => {
+    let verifier = await verified('clause-calls.zena');
+    let three = callResults(verifier, 'smallThree');
+    equal(three.length, 1);
+    isTrue(three[0].verdict == Verdict.Proved, three[0].describe());
+    isTrue(three[0].bodiesRead.contains('isSmall'));
+    // With the body read, the failure is one for every run.
+    let thirty = callResults(verifier, 'smallThirty');
+    isTrue(thirty[0].verdict == Verdict.NotProved && thirty[0].canFail, thirty[0].describe());
+    // The argument's body and the clause's.
+    let doubled = callResults(verifier, 'smallDouble');
+    isTrue(doubled[0].verdict == Verdict.Proved, doubled[0].describe());
+    isTrue(doubled[0].bodiesRead.contains('double'));
+    isTrue(doubled[0].bodiesRead.contains('isSmall'));
+    // Two calls with the arguments the other way round.
+    let greater = callResults(verifier, 'greaterInBand');
+    equal(greater.length, 1);
+    isTrue(greater[0].verdict == Verdict.Proved, greater[0].describe());
+    // A method that reads a field.
+    isTrue(callResults(verifier, 'passNew')[0].verdict == Verdict.Proved);
+    let closed = callResults(verifier, 'passClosed');
+    isTrue(closed[closed.length - 1].verdict == Verdict.NotProved);
+  });
+
+  test("a call in a callee's `requires` is read down to the second level", async () => {
+    let verifier = await verified('clause-calls.zena');
+    let tiny = callResults(verifier, 'tinyThree');
+    isTrue(tiny[0].verdict == Verdict.Proved, tiny[0].describe());
+    isTrue(tiny[0].bodiesRead.contains('isTiny'));
+    isTrue(tiny[0].bodiesRead.contains('isSmall'));
+    let minute = callResults(verifier, 'minuteTwo');
+    isTrue(minute[0].verdict == Verdict.NotProved);
+    isFalse(minute[0].canFail);
+  });
+
+  test("a `static requires` that calls a function needs the call to return", async () => {
+    let verifier = await verified('clause-calls.zena');
+    let one = callResults(verifier, 'positiveOne');
+    isTrue(one[0].verdict == Verdict.Proved, one[0].describe());
+    let zero = callResults(verifier, 'positiveZero');
+    isTrue(zero[0].verdict == Verdict.NotProved);
+    isTrue(zero[0].isFault);
+  });
+
+  test("a `requires` with a value that no body gives gets no second question", async () => {
+    let verifier = await verified('clause-calls.zena');
+    let calls = callResults(verifier, 'halfDouble');
+    equal(calls.length, 1);
+    isTrue(calls[0].verdict == Verdict.NotProved);
+    isFalse(calls[0].canFail);
+    equal(calls[0].bodiesRead.length, 0);
   });
 });
