@@ -90,6 +90,10 @@ enum Command {
         #[arg(long = "dir", value_name = "HOST[::GUEST]")]
         dirs: Vec<String>,
 
+        /// Allowlisted host (`host` or `host:port`) for top-level `wasi:http/client` requests (repeatable).
+        #[arg(long = "allow-http-host", value_name = "HOST")]
+        allow_http_hosts: Vec<String>,
+
         /// Extra arguments passed to the application component.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -139,6 +143,10 @@ enum Command {
         /// Directory to pre-open for the component, as HOST or HOST::GUEST.
         #[arg(long = "dir", value_name = "HOST[::GUEST]")]
         dirs: Vec<String>,
+
+        /// Allowlisted host (`host` or `host:port`) for top-level `wasi:http/client` requests (repeatable).
+        #[arg(long = "allow-http-host", value_name = "HOST")]
+        allow_http_hosts: Vec<String>,
 
         /// Extra arguments passed to the application component.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -197,6 +205,10 @@ enum Command {
         /// Directory to pre-open for the component, as HOST or HOST::GUEST.
         #[arg(long = "dir", value_name = "HOST[::GUEST]")]
         dirs: Vec<String>,
+
+        /// Allowlisted host (`host` or `host:port`) for top-level `wasi:http/client` requests (repeatable).
+        #[arg(long = "allow-http-host", value_name = "HOST")]
+        allow_http_hosts: Vec<String>,
 
         /// Extra arguments passed to the application component.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -335,6 +347,11 @@ struct Cli {
     #[arg(long = "dir", value_name = "HOST[::GUEST]")]
     dirs: Vec<String>,
 
+    /// Allowlisted host (`host` or `host:port`) for top-level `wasi:http/client`
+    /// requests (repeatable; fail-closed when omitted).
+    #[arg(long = "allow-http-host", value_name = "HOST")]
+    allow_http_hosts: Vec<String>,
+
     /// The .wasm component file to run
     file: Option<String>,
 
@@ -459,6 +476,7 @@ fn configure_engine(debug: bool) -> Result<Engine> {
     Ok(Engine::new(&config)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_driver_session(
     engine: &Engine,
     app: &str,
@@ -468,6 +486,7 @@ fn load_driver_session(
     font_dir: Option<&str>,
     allow_wasm: bool,
     dirs: &[String],
+    allowed_http_hosts: &[String],
     args: &[String],
     debug: bool,
     width: u32,
@@ -497,6 +516,7 @@ fn load_driver_session(
     let capabilities = zenafx::loader::Capabilities {
         allow_wasm,
         dirs: dir_mappings,
+        allowed_http_hosts: allowed_http_hosts.to_vec(),
         args: app_args,
         debug,
         ..Default::default()
@@ -571,6 +591,7 @@ fn main() -> Result<()> {
                 perf_json,
                 allow_wasm,
                 dirs,
+                allow_http_hosts,
                 args,
             } => {
                 let engine = zenafx::loader::engine(false)?;
@@ -583,6 +604,7 @@ fn main() -> Result<()> {
                     font_dir.as_deref(),
                     allow_wasm,
                     &dirs,
+                    &allow_http_hosts,
                     &args,
                     false,
                     width,
@@ -653,6 +675,7 @@ fn main() -> Result<()> {
                 font_dir,
                 allow_wasm,
                 dirs,
+                allow_http_hosts,
                 args,
             } => {
                 let engine = zenafx::loader::engine(false)?;
@@ -665,6 +688,7 @@ fn main() -> Result<()> {
                     font_dir.as_deref(),
                     allow_wasm,
                     &dirs,
+                    &allow_http_hosts,
                     &args,
                     false,
                     width,
@@ -688,6 +712,7 @@ fn main() -> Result<()> {
                 perf_json,
                 allow_wasm,
                 dirs,
+                allow_http_hosts,
                 args,
             } => {
                 let engine = zenafx::loader::engine(false)?;
@@ -700,6 +725,7 @@ fn main() -> Result<()> {
                     font_dir.as_deref(),
                     allow_wasm,
                     &dirs,
+                    &allow_http_hosts,
                     &args,
                     false,
                     width,
@@ -768,6 +794,7 @@ fn main() -> Result<()> {
             allow_wasm: cli.allow_wasm,
             allow_pty: cli.allow_pty,
             dirs,
+            allowed_http_hosts: cli.allow_http_hosts.clone(),
             args: app_args,
             debug: cli.debug,
         };
@@ -838,6 +865,7 @@ fn main() -> Result<()> {
                 .iter()
                 .map(|d| zena_runtime::DirMapping::parse(d))
                 .collect(),
+            allowed_http_hosts: cli.allow_http_hosts.clone(),
             args: app_args,
             debug: cli.debug,
         };
@@ -934,6 +962,7 @@ fn main() -> Result<()> {
             allow_wasm: cli.allow_wasm,
             allow_pty: cli.allow_pty,
             dirs,
+            allowed_http_hosts: cli.allow_http_hosts.clone(),
             args: app_args,
             debug: cli.debug,
         };

@@ -17,6 +17,7 @@ use wasmtime::component::{ComponentType, Lift, Linker, Lower};
 use wasmtime::{Engine, Store, StoreContextMut};
 
 use super::devtools::{DevToolsDockMode, InspectSubscribers, SceneDevToolsController, ViewportTelemetry};
+use super::http::{ScopedHttpHooks, add_http_to_linker};
 use super::link::{
     Capabilities, UiHostState, add_capabilities_to_linker, add_devtools_to_linker,
     add_host_to_linker, build_component_state,
@@ -871,6 +872,7 @@ pub fn run_test_component(
     let mut linker: Linker<UiHostState> = Linker::new(engine);
     add_host_to_linker(&mut linker)?;
     add_capabilities_to_linker(&mut linker, &capabilities)?;
+    add_http_to_linker(&mut linker)?;
     add_driver_to_linker(&mut linker, driver.clone())?;
     add_devtools_to_linker(&mut linker)?;
 
@@ -941,11 +943,22 @@ fn frame_perf_to_driver(p: FramePerf) -> DriverFrameMetrics {
 
 struct DriverComponentState {
     runtime: ComponentState,
+    http_hooks: ScopedHttpHooks,
 }
 
 impl WasiView for DriverComponentState {
     fn ctx(&mut self) -> WasiCtxView<'_> {
         self.runtime.ctx()
+    }
+}
+
+impl wasmtime_wasi_http::WasiHttpView for DriverComponentState {
+    fn http(&mut self) -> wasmtime_wasi_http::WasiHttpCtxView<'_> {
+        wasmtime_wasi_http::WasiHttpCtxView {
+            ctx: &mut self.runtime.http,
+            table: &mut self.runtime.table,
+            hooks: &mut self.http_hooks,
+        }
     }
 }
 
@@ -1396,13 +1409,18 @@ pub fn run_driver_component(
         )
     })?;
     let runtime = build_component_state(engine, &capabilities)?;
-    let state = DriverComponentState { runtime };
+    let http_hooks = ScopedHttpHooks::new(&capabilities.allowed_http_hosts);
+    let state = DriverComponentState {
+        runtime,
+        http_hooks,
+    };
 
     let shared_session = Arc::new(Mutex::new(Some(session)));
     let exit_code = Arc::new(AtomicI32::new(0));
 
     let mut linker: Linker<DriverComponentState> = Linker::new(engine);
     add_session_driver_to_linker(&mut linker, shared_session.clone(), exit_code.clone())?;
+    add_http_to_linker(&mut linker)?;
     if !capabilities.dirs.is_empty() {
         wasmtime_wasi::p3::filesystem::add_to_linker(&mut linker)?;
     }

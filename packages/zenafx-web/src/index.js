@@ -20,6 +20,7 @@ export {
 export {
   HttpServerRegistry,
   WasiHttpHost,
+  isHttpHostAllowed,
   parseLoopbackPort,
   createWorkerHttpBridge,
 } from './wasi-http.js';

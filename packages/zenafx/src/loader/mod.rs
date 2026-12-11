@@ -32,6 +32,7 @@
 pub mod devtools;
 pub mod driver_host;
 pub mod embed;
+pub mod http;
 pub mod link;
 pub mod listeners;
 pub mod platform;
@@ -66,6 +67,7 @@ use embed::{
     ChannelState, EmbedHost, EmbeddedAppHandle, MAX_EMBED_DEPTH, MountOptions,
     cached_microapp_wasm_path, embed_memory_limit, persist_cached_microapp, sha256_hex,
 };
+use http::add_http_to_linker;
 use link::{
     BrowserHost, UiHostState, add_browser_to_linker, add_capabilities_to_linker,
     add_devtools_to_linker, add_embedded_channel_to_linker, add_host_to_linker,
@@ -263,6 +265,7 @@ impl SharedHost {
             self.watchers.clone(),
             runtime,
         )
+        .with_allowed_http_hosts(&capabilities.allowed_http_hosts)
         .with_perf_counters(
             self.app_gc_heap_bytes.clone(),
             self.guest_wit_calls_frame.clone(),
@@ -1392,6 +1395,12 @@ fn run_component(
     }
     if has_channel {
         add_embedded_channel_to_linker(&mut linker)?;
+    } else if !grant_browser && !has_devtools {
+        // Only top-level application components may import `wasi:http/*`
+        // (backed by fail-closed `ScopedHttpHooks`). Embedded micro-apps
+        // (`has_channel`), browser chrome, and DevTools stay strictly
+        // zero-network-capability.
+        add_http_to_linker(&mut linker)?;
     }
 
     let entries = state.guest_entries.clone();

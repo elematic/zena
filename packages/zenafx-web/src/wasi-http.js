@@ -222,6 +222,103 @@ export function parseLoopbackPort(authority, scheme = 'http') {
 }
 
 /**
+ * Parse an HTTP authority or allowlist entry (`host`, `host:port`, `[::1]`, or
+ * `[::1]:port`) into `{host, port}` where `host` is lowercased and unbracketed.
+ * Rejects empty strings, wildcards, schemes, paths, and userinfo.
+ *
+ * @param {string} raw
+ * @returns {{host: string, port: number | null} | null}
+ */
+function parseHostAuthority(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || /[*/?#@\s]/.test(trimmed)) {
+    return null;
+  }
+  let host = '';
+  let portStr = null;
+  if (trimmed.startsWith('[')) {
+    const close = trimmed.indexOf(']');
+    if (close <= 1) return null;
+    host = trimmed.slice(1, close).toLowerCase();
+    const rest = trimmed.slice(close + 1);
+    if (rest.length > 0) {
+      if (!rest.startsWith(':')) return null;
+      portStr = rest.slice(1);
+    }
+  } else {
+    const firstColon = trimmed.indexOf(':');
+    const lastColon = trimmed.lastIndexOf(':');
+    if (firstColon !== lastColon) {
+      // Bare IPv6 address without brackets (e.g. `::1`).
+      host = trimmed.toLowerCase();
+    } else if (firstColon !== -1) {
+      host = trimmed.slice(0, firstColon).toLowerCase();
+      portStr = trimmed.slice(firstColon + 1);
+    } else {
+      host = trimmed.toLowerCase();
+    }
+  }
+  if (host.length === 0) return null;
+  let port = null;
+  if (portStr !== null) {
+    if (!/^\d+$/.test(portStr)) return null;
+    const n = Number(portStr);
+    if (!Number.isInteger(n) || n <= 0 || n > 65535) return null;
+    port = n;
+  }
+  return {host, port};
+}
+
+/**
+ * Fail-closed allowlist check for `wasi:http/client@0.3.0`.
+ *
+ * Returns `true` only when `allowedHosts` is non-empty and contains an exact
+ * host match (case-insensitive) for `authority`. Entries without a port match
+ * any port on that host; entries with `:port` require the exact effective port.
+ *
+ * @param {string} authority
+ * @param {string} [scheme]
+ * @param {string[] | null | undefined} [allowedHosts]
+ * @returns {boolean}
+ */
+export function isHttpHostAllowed(
+  authority,
+  scheme = 'http',
+  allowedHosts = [],
+) {
+  if (!Array.isArray(allowedHosts) || allowedHosts.length === 0) {
+    return false;
+  }
+  const req = parseHostAuthority(authority);
+  if (!req) return false;
+  const normalizedScheme = String(scheme ?? '').toLowerCase();
+  const effectivePort =
+    req.port ??
+    (normalizedScheme === 'https'
+      ? 443
+      : normalizedScheme === 'http'
+        ? 80
+        : null);
+  for (const rawEntry of allowedHosts) {
+    const entry = parseHostAuthority(rawEntry);
+    if (!entry) continue;
+    if (entry.host !== req.host) continue;
+    if (entry.port === null || entry.port === effectivePort) {
+      return true;
+    }
+  }
+  return false;
+}
+
+class HttpRequestDeniedError extends Error {
+  constructor(authority) {
+    super(`HTTP request denied for non-allowlisted host '${authority}'`);
+    this.httpDenied = true;
+  }
+}
+
+/**
  * Host implementation of `wasi:http/types@0.3.0`, `wasi:http/client@0.3.0`,
  * and `zena:host/http-server@1.0.0` attached to one `CmAsyncRuntime`.
  */
@@ -238,6 +335,8 @@ export class WasiHttpHost {
   #clientBridge;
   /** @type {boolean} */
   #allowExternalFetch;
+  /** @type {string[] | null} */
+  #allowedHosts;
   /** @type {Set<any>} */
   #ownedServers = new Set();
 
@@ -249,6 +348,7 @@ export class WasiHttpHost {
    *   unbindPort?: ((port: number) => void) | null,
    *   clientSend?: ((req: SerializedHttpRequest) => Promise<SerializedHttpResponse>) | null,
    *   allowExternalFetch?: boolean,
+   *   allowedHosts?: string[] | null,
    * }} [options]
    */
   constructor(cm, options = {}) {
@@ -258,6 +358,10 @@ export class WasiHttpHost {
     this.#unbindBridge = options.unbindPort ?? null;
     this.#clientBridge = options.clientSend ?? null;
     this.#allowExternalFetch = Boolean(options.allowExternalFetch);
+    this.#allowedHosts =
+      options.allowedHosts === undefined || options.allowedHosts === null
+        ? null
+        : options.allowedHosts.map(String);
   }
 
   /**
@@ -1052,6 +1156,16 @@ export class WasiHttpHost {
 
   clientImports() {
     const cm = this.#cm;
+    const writeDenied = (resultsPtr) => {
+      const view = new DataView(cm.memory.buffer);
+      const p = resultsPtr >>> 0;
+      // result<response, error-code> (align 8):
+      // +0: result tag=1 (err)
+      // +8: error-code tag=15 (HTTP-request-denied, no payload)
+      view.setUint8(p, 1);
+      view.setUint8(p + 8, 15);
+    };
+
     const writeErr = (resultsPtr, message) => {
       const {ptr, len} = cm.writeString(message);
       const view = new DataView(cm.memory.buffer);
@@ -1105,6 +1219,13 @@ export class WasiHttpHost {
             body,
           };
 
+          if (
+            this.#allowedHosts !== null &&
+            !isHttpHostAllowed(authority, scheme, this.#allowedHosts)
+          ) {
+            throw new HttpRequestDeniedError(authority);
+          }
+
           const loopbackPort = parseLoopbackPort(authority, scheme);
           if (loopbackPort !== null && this.#registry?.has(loopbackPort)) {
             return await this.#registry.dispatch(loopbackPort, serialized);
@@ -1146,6 +1267,10 @@ export class WasiHttpHost {
 
         return cm.startSubtask(promise, (ok, val) => {
           if (!ok) {
+            if (val && typeof val === 'object' && val.httpDenied) {
+              writeDenied(resultsPtr);
+              return;
+            }
             const msg = val instanceof Error ? val.message : String(val);
             writeErr(resultsPtr, msg);
             return;
