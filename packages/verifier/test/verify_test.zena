@@ -472,6 +472,39 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'countByTwos', 'static ensures').verdict == Verdict.NotProved);
   });
 
+  test('a clause that no build runs is proved only where its condition has a value', async () => {
+    let verifier = await verified('static.zena');
+    // The division in the clause of `share` has no value for 0.
+    let none = callResults(verifier, 'sharedByNone');
+    equal(none.length, 1);
+    isTrue(none[0].verdict == Verdict.NotProved);
+    isTrue(none[0].isFault);
+    let two = callResults(verifier, 'sharedByTwo');
+    equal(two.length, 1);
+    isTrue(two[0].verdict == Verdict.Proved);
+    // The body of `share` goes on as its callers proved: the division
+    // had a value.
+    isTrue(resultFor(verifier, 'share').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'echoed', 'static ensures').verdict == Verdict.NotProved);
+    // A `debug` clause is not run in a release build, so what follows
+    // it does not rest on the division in it.
+    isTrue(resultFor(verifier, 'afterDebug').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'afterDebugLoop').verdict == Verdict.NotProved);
+    // An `old(e)` of such a clause is not computed either.
+    isTrue(resultFor(verifier, 'afterOld').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'afterOld', 'static ensures').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'oldOfTwo', 'static ensures').verdict == Verdict.Proved);
+    // What is true whether or not the condition is computed is still
+    // supposed: that a length is not negative, what a callee ensures.
+    isTrue(resultFor(verifier, 'lengthIsNatural', 'static ensures').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'halfIsBounded', 'static ensures').verdict == Verdict.Proved);
+    // A call in the condition that throws leaves it without a value,
+    // which the body of the callee shows.
+    let thrown = resultFor(verifier, 'alwaysPositive', 'static ensures');
+    isTrue(thrown.verdict == Verdict.NotProved);
+    isTrue(thrown.isFault);
+  });
+
   test('a checked clause is a fault only when it is shown to fail', async () => {
     let verifier = await verified('ensures.zena');
     // A real run breaks the clause: the program would stop at its check.

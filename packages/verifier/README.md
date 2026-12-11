@@ -124,7 +124,26 @@ What it calls a fault depends on the clause:
   proved, also when the verifier fails to prove it only for want of
   knowing something. A `static requires` is the exception inside its
   own function: the body supposes it, and proving it is each caller's
-  part, which the verifier does not do yet.
+  part, which the verifier asks about at each call.
+- **A `static` or `debug` clause is proved only where its condition
+  has a value.** The condition `div(total, n) >= 0` has none when `n`
+  is 0, and `values[i] > 0` has none when `i` is not an index. A build
+  that runs a clause stops there. A build that does not run it goes
+  on, so for these clauses the verifier also has to show that the
+  condition can be computed. Suppose `share(total: i32, n: i32)` has
+  `static requires (div(total, n) >= 0)`:
+
+  ```text
+  sharedByNone: the call of 'share': 'static requires (div(total, n) >= 0)' is not proved. It always fails.
+  ```
+
+  "Fails" in such a report means that the condition is false or has no
+  value. In the same way, the code after a `debug` clause is verified
+  without supposing that the clause's condition could be computed.
+  Only what can stop the computing has to be shown: a division, an
+  index, a reference that may be null, a call that may throw. That a
+  length is not negative, or that a call kept what its callee ensures,
+  is used as in any other proof.
 
 The command prints the faults and exits with 1 when there is one. An
 unmarked or `debug` clause it could neither prove nor show to fail is

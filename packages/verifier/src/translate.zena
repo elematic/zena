@@ -38,8 +38,10 @@ import {
   NodeId,
   SourceLocation,
   SuperInitializer,
-  ThisExpression
+  ThisExpression,
+  isOldCallee
 } from 'compiler/ast';
+import {walk} from 'compiler/visitor';
 import {ClassType, MethodInfo, typeToString} from 'compiler/types';
 import {
   IrBody,
@@ -1023,12 +1025,53 @@ function returnsAtOnce(func: WasmFunction): boolean {
   return true;
 }
 
-/** A clause's check in a body: when execution reaches it, and when its condition holds. */
+/**
+ * A clause's check in a body, as the two formulas a question about the
+ * clause is made of: the clause can fail when `reached` is true and
+ * `holds` is false.
+ *
+ * For an unmarked clause, `reached` is "execution gets to the check"
+ * and `holds` is the condition. The program computes the condition
+ * when it runs, so a run in which that computing traps or throws stops
+ * there, and does not fail the clause.
+ *
+ * No build runs a `static` clause, and a release build runs no `debug`
+ * one. Nothing then stops a run for which the condition has no value:
+ * for `static requires (div(total, n) >= 0)`, a call with `n` 0 goes
+ * on into the body. So for those clauses `reached` is "execution gets
+ * to where the condition's computing starts", and `holds` is "the
+ * computing gets to its end, and the condition is true".
+ */
 final class ClauseFormula {
   reached: Term;
   holds: Term;
+  /** The condition alone. */
+  condition: Term;
 
-  new(this.reached, this.holds);
+  new(this.reached, this.holds, this.condition);
+}
+
+/**
+ * One `old(e)` of an `ensures` that the program may not run. Lowering
+ * computes `e` when the function is entered (`IrOldValue`). A build
+ * that does not run the clause does not compute `e` either, so the
+ * path past those instructions goes on from where they start, and
+ * that their computing gets to its end is part of what the clause has
+ * to hold (`ClauseFormula`).
+ */
+final class OldValue {
+  /** The `br_if` of the clause's check. */
+  check: i32;
+  /** Whether the walk got to the first instruction of `e`, and the path to it. */
+  var hasBegun = false;
+  var began: Term;
+  /** Whether the walk got past the last instruction of `e`, and the path to there. */
+  var isDone = false;
+  var done: Term;
+  /** The facts supposed while `e` was computed (`Translator.#supposed`). */
+  var supposed: Term;
+
+  new(this.check, unset: Term) : began = unset, done = unset, supposed = unset;
 }
 
 /** What an integer instruction computes, whatever its width. */
@@ -1150,9 +1193,12 @@ final class Loop {
 final class InvariantCheck {
   /** The loop's header: for a clause, as lowering recorded it (`IrClauseCheck.header`). */
   header: i32;
-  /** True when execution reaches the check, in a turn of the loop. */
+  /**
+   * True when execution reaches the check, in a turn of the loop, and
+   * true when the condition holds there. For a clause that the program
+   * may not run, the two are as `ClauseFormula` has them.
+   */
   reached: Term;
-  /** True when the condition holds there. */
   holds: Term;
   /** The questions of the clause's `ClauseCheck`, to fill. */
   questions: GrowableArray<Question>;
@@ -1237,6 +1283,26 @@ final class Translator {
   #view: CalleeView | null;
   /** The formulas of each recorded clause check, by its `br_if`. */
   #formulas = new HashMap<i32, ClauseFormula>();
+  /**
+   * By the first instruction of a clause check (`IrClauseCheck.first`):
+   * the check's `br_if`.
+   */
+  #clauseStarts = new HashMap<i32, i32>();
+  /**
+   * By a clause check's `br_if`: the formula for "execution gets to the
+   * check's first instruction", once the walk has got there.
+   */
+  #clauseBegan = new HashMap<i32, Term>();
+  /**
+   * The `old(e)` values of the clauses that the program may not run
+   * (`OldValue`): by the first instruction of `e`, by its last, by the
+   * block whose parameter is the value of `e` when no instruction is,
+   * and by the `br_if` of the clause's check.
+   */
+  #oldStarts = new HashMap<i32, OldValue>();
+  #oldEnds = new HashMap<i32, OldValue>();
+  #oldEndBlocks = new HashMap<i32, OldValue>();
+  #oldsOf = new HashMap<i32, GrowableArray<OldValue>>();
 
   /** By value: its term as a bit-vector, for the values that have one. */
   #bits = new HashMap<i32, Term>();
@@ -1345,6 +1411,23 @@ final class Translator {
   var #block = 0;
   /** What has been granted so far in the walk (`#grant`). */
   var #granted: Term;
+  /**
+   * The facts of `#granted` that are true whether or not the code they
+   * are about runs: that a length is not negative, that a new object
+   * is none of the older ones, what a callee ensures of a call that
+   * returned. One fact of `#granted` is not such a fact: that a call
+   * whose body was read returned (`#translateCall`). One fact here is
+   * not in `#granted`: that a value whose type has no null is not null
+   * (`#pastNullCheck`).
+   *
+   * A question about a clause that the program may not run supposes
+   * these (`ClauseFormula`). The clause has to hold whatever its
+   * condition's computing meets, and what it meets includes these
+   * facts. `#supposedInClause` holds the ones kept since the walk got
+   * to the first instruction of a clause's check or of an `old(e)`.
+   */
+  var #supposed: Term;
+  var #supposedInClause: Term;
   /** Whether the body's first parameter is a method's `this`. */
   #hasReceiver: boolean;
   /**
@@ -1462,7 +1545,9 @@ final class Translator {
       #sameResults = view?.sameResults ?? new SameResults(),
       #path = if (view == null) new GrowableArray<i32>() else null,
       #supposedOfObjects = this.#terms.booleanConstant(true),
-      #granted = this.#terms.booleanConstant(true);
+      #granted = this.#terms.booleanConstant(true),
+      #supposed = this.#terms.booleanConstant(true),
+      #supposedInClause = this.#terms.booleanConstant(true);
 
   /**
    * `reached` narrowed by `fact`, where `fact` is true of every run that
@@ -1488,8 +1573,24 @@ final class Translator {
     if (this.#keepsFacts) {
       this.#callFacts().add(fact as i32);
     }
-    this.#granted = terms.and(this.#granted, terms.implies(reached, fact));
+    this.#keepSupposed(terms.implies(reached, fact));
     return terms.and(reached, fact);
+  }
+
+  /**
+   * Keeps `fact`, which is true of every run whether or not the code
+   * it is about runs (`#supposed`), with what was granted.
+   */
+  #keepSupposed(fact: Term): void {
+    this.#granted = this.#terms.and(this.#granted, fact);
+    this.#suppose(fact);
+  }
+
+  /** Keeps `fact` as `#keepSupposed` does, without granting it. */
+  #suppose(fact: Term): void {
+    let terms = this.#terms;
+    this.#supposed = terms.and(this.#supposed, fact);
+    this.#supposedInClause = terms.and(this.#supposedInClause, fact);
   }
 
   /** The `Translation.callFacts` of the body being verified: a view's is the one it was handed. */
@@ -1682,6 +1783,11 @@ final class Translator {
     return this.#granted;
   }
 
+  /** The granted facts that are true whether or not their code runs (`#supposed`). */
+  supposed(): Term {
+    return this.#supposed;
+  }
+
   run(): Translation {
     let body = this.#body;
     for (var block = 0; block < body.blocks.length; block += 1) {
@@ -1848,14 +1954,74 @@ final class Translator {
     if (sources == null) {
       return;
     }
+    // Each `old(e)` of an `ensures` that the program may not run, by
+    // its node. Lowering looks for them the same way (`#lowerOldValues`).
+    let owners = new HashMap<NodeId, i32>();
     for (let record in sources.clauses) {
       this.#clauseChecks[record.check] = record;
+      this.#clauseStarts[record.first] = record.check;
       for (let successor in body.successors(record.check)) {
         if (successor.target != record.passes) {
           this.#isFailure[successor.target] = true;
         }
       }
+      let clause = record.clause;
+      if (clause.kind == ContractKind.Ensures && clause.mode != ContractMode.Checked) {
+        walk(
+          clause.condition,
+          (node) => {
+            if (node is FunctionExpression) {
+              return false;
+            }
+            if (node is CallExpression && isOldCallee(node.callee) && node.args.length == 1) {
+              owners[node.id] = record.check;
+              return false;
+            }
+            return true;
+          },
+          (node) => {},
+        );
+      }
     }
+    let unset = this.#terms.booleanConstant(true);
+    for (let record in sources.olds) {
+      // An `e` that made no instruction has a value from before
+      // `first`, such as a parameter, and nothing to compute.
+      if (record.value < record.first) {
+        continue;
+      }
+      if (let (true, check) = owners.get(record.call.id)) {
+        let old = new OldValue(check, unset);
+        this.#oldStarts[record.first] = old;
+        if (body.op(record.value) == IrOp.param) {
+          this.#oldEndBlocks[body.instBlock[record.value]] = old;
+        } else {
+          this.#oldEnds[record.value] = old;
+        }
+        if (let (true, known) = this.#oldsOf.get(check)) {
+          known.push(old);
+        } else {
+          let known = new GrowableArray<OldValue>();
+          known.push(old);
+          this.#oldsOf[check] = known;
+        }
+      }
+    }
+  }
+
+  /**
+   * The path past the instructions of an `old(e)` that the program may
+   * not run, where `reached` is the path to the end of them: the path
+   * to where they start.
+   */
+  #pastOld(old: OldValue, reached: Term): Term {
+    if (!old.hasBegun) {
+      throw new Error(`an old value of the check %${old.check} ends before it starts`);
+    }
+    old.isDone = true;
+    old.done = reached;
+    old.supposed = this.#supposedInClause;
+    return this.#terms.and(old.began, old.supposed);
   }
 
   // ---------------------------------------------------------------------
@@ -1893,9 +2059,21 @@ final class Translator {
       reached = this.#proposeLoopFacts(this.#loopOf(block), reached);
     }
     this.#supposedMade.clear();
+    if (let (true, old) = this.#oldEndBlocks.get(block)) {
+      reached = this.#pastOld(old, reached);
+    }
     let sites = this.#sites;
     for (let inst in body.blocks[block].insts) {
       let op = body.op(inst);
+      if (let (true, check) = this.#clauseStarts.get(inst)) {
+        this.#clauseBegan[check] = reached;
+        this.#supposedInClause = terms.booleanConstant(true);
+      }
+      if (let (true, old) = this.#oldStarts.get(inst)) {
+        old.hasBegun = true;
+        old.began = reached;
+        this.#supposedInClause = terms.booleanConstant(true);
+      }
       // An open operation's instructions are another program's to
       // choose (`Sites`). None gets a term, so its result is an unknown
       // where something reads it, and a branch among them is taken
@@ -1935,6 +2113,9 @@ final class Translator {
       }
       if (let (true, read) = this.#recordReads.get(inst)) {
         this.#translateRecordRead(read);
+      }
+      if (let (true, old) = this.#oldEnds.get(inst)) {
+        reached = this.#pastOld(old, reached);
       }
     }
   }
@@ -2099,18 +2280,56 @@ final class Translator {
       // ir.md has the passing edge first. Read it from the record all
       // the same, since everything proved here turns on it.
       let failsWhenTrue = taken.target != record.passes;
-      let holds = if (failsWhenTrue) terms.not(condition) else condition;
+      let isTrue = if (failsWhenTrue) terms.not(condition) else condition;
       let passing = if (failsWhenTrue) other else taken;
       let isChecked = clause.mode == ContractMode.Checked;
-      this.#formulas[inst] = new ClauseFormula(reached, holds);
+      // For a clause that the program may not run, the question is
+      // asked of every run that gets to where the condition's computing
+      // starts, and the clause holds when that computing gets to the
+      // `br_if` with the condition true (`ClauseFormula`). `reached` is
+      // the path to the `br_if`: it leaves out the runs in which a
+      // division in the condition has a zero divisor, or a call in it
+      // does not return.
+      var began = reached;
+      var holds = isTrue;
+      if (!isChecked) {
+        if (let (true, start) = this.#clauseBegan.get(inst)) {
+          // The facts supposed while the condition was computed are
+          // true whether or not it is computed (`#supposed`), so they
+          // are no part of what has to be shown. That a length is not
+          // negative is one.
+          began = terms.and(start, this.#supposedInClause);
+          holds = terms.and(reached, isTrue);
+          // The computing of each `old(e)` in the condition has to get
+          // to its end as well (`OldValue`).
+          if (let (true, olds) = this.#oldsOf.get(inst)) {
+            for (let old in olds) {
+              if (!old.isDone) {
+                throw new Error(`an old value of the check %${inst} has no end`);
+              }
+              began = terms.and(began, old.supposed);
+              holds = terms.and(old.done, holds);
+            }
+          }
+        } else {
+          // The walk gets to a check's first instruction before its
+          // `br_if` (ir.md, "Clause checks").
+          throw new Error(`the check %${inst} has no first instruction`);
+        }
+      }
+      this.#formulas[inst] = new ClauseFormula(began, holds, isTrue);
       if (clause.kind == ContractKind.Requires) {
         // Every caller proves a `static requires`. That takes in the
         // constructor the compiler makes for a subclass that declares
         // none: its call of this constructor is in a body the verifier
-        // is handed, and is asked about like any call.
+        // is handed, and is asked about like any call. What a caller
+        // proves is that the condition has a value and is true, so the
+        // body goes on from the `br_if`. A `debug requires` is not
+        // supposed, and the body goes on from where the computing of
+        // its condition would have started.
         let isSupposed = isChecked || clause.mode == ContractMode.Static;
         this.#addEdge(
-          passing.target, if (isSupposed) terms.and(reached, holds) else reached, passing.argStart
+          passing.target, if (isSupposed) terms.and(began, holds) else began, passing.argStart
         );
         return;
       }
@@ -2127,7 +2346,7 @@ final class Translator {
         questions.push(
           new Question(
             Stage.AtCheck,
-            terms.and(reached, terms.not(holds)),
+            terms.and(began, terms.not(holds)),
             new GrowableArray<Term>(),
             this.#granted,
           )
@@ -2136,15 +2355,15 @@ final class Translator {
         // An invariant gets its questions when the loop's edges are all
         // known.
         this.#invariants.push(
-          new InvariantCheck(record.header, reached, holds, questions, this.#granted)
+          new InvariantCheck(record.header, began, holds, questions, this.#granted)
         );
       }
       this.#addEdge(
         passing.target,
         if (isChecked) {
-          terms.and(reached, holds)
+          terms.and(began, holds)
         } else {
-          terms.and(reached, terms.implies(established, holds))
+          terms.and(began, terms.implies(established, holds))
         },
         passing.argStart,
       );
@@ -3870,7 +4089,7 @@ final class Translator {
     // `requires` rests on it: without it the question could be avoided
     // by an object no constructor made.
     let ofObjects = terms.implies(reached, seen.supposedOfObjects());
-    this.#granted = terms.and(this.#granted, ofObjects);
+    this.#keepSupposed(ofObjects);
     let grantedAtCall = terms.and(grantedBefore, ofObjects);
 
     var after = returned;
@@ -3894,7 +4113,7 @@ final class Translator {
             )
           );
           let check = new ClauseCheck(clause, questions, established, displayName(callee), callSite);
-          for (let variable in terms.variablesIn(formula.holds)) {
+          for (let variable in terms.variablesIn(formula.condition)) {
             if (ofView.has(variable as i32)) {
               check.hasUnknownOfItsOwn = true;
             }
@@ -4055,7 +4274,12 @@ final class Translator {
         bodiesRead.push(inner);
       }
     }
+    // The body's two lists stay two lists here. What it granted of its
+    // own calls having returned is not true whether or not the code
+    // runs, and what it supposed of values that cannot be null is not
+    // granted (`#supposed`).
     this.#granted = terms.and(this.#granted, terms.implies(reached, seen.granted()));
+    this.#suppose(terms.implies(reached, seen.supposed()));
     // A call with one result is its value. A call with several has an
     // `mv_get` for each, which comes after the call
     // (`#translateProjection`).
@@ -4393,13 +4617,17 @@ final class Translator {
       return reached;
     }
     if (op == IrOp.ref_as_non_null || op == IrOp.ref_cast) {
-      // The same object under another type. A cast that fails traps,
-      // which is not modelled: the path goes on, with the reference.
+      // The same object under another type. A cast that fails because
+      // the object is of another class traps, which is not modelled:
+      // the path goes on, with the reference. Both instructions trap
+      // on null when their result's type has no null, and that is
+      // modelled: everything that reads the result takes it to be an
+      // object (`#pastNullCheck`).
       if (this.#isReference(a) && this.#isReference(inst)) {
         let object = this.#referenceOf(a);
         this.#references[inst] = object;
-        if (op == IrOp.ref_as_non_null) {
-          return terms.and(reached, terms.distinct(object, this.#noObject()));
+        if (op == IrOp.ref_as_non_null || body.resultType(inst) is ValTypeRef) {
+          return this.#pastNullCheck(reached, a, object);
         }
       }
       return reached;
@@ -4522,14 +4750,43 @@ final class Translator {
    * number, so past it the array is not null and the index is in
    * bounds.
    */
-  #pastElementAccess(reached: Term, array: Term, index: Term): Term {
+  #pastElementAccess(reached: Term, value: i32, array: Term, index: Term): Term {
     let terms = this.#terms;
     let length = terms.select(this.#lengthsArray(), array);
     let after = terms.and(
-      terms.and(reached, terms.distinct(array, this.#noObject())),
-      terms.unsignedLess(index, length),
+      this.#pastNullCheck(reached, value, array), terms.unsignedLess(index, length)
     );
     return this.#grantLength(after, length);
+  }
+
+  /**
+   * `reached` past an instruction that traps when the value `value`,
+   * whose term is `object`, is null.
+   *
+   * The path is narrowed: a run with null stops here. A value whose
+   * type has no null is never null, which WebAssembly's validation
+   * holds every instruction to. For such a value "it is not null" is
+   * also true whether or not the instruction runs, and it is kept with
+   * the facts of that kind (`#supposed`).
+   *
+   * That matters for a clause that the program may not run
+   * (`ClauseFormula`), which is proved only where its condition can be
+   * computed. `static ensures (values.length >= 0)` reads the length
+   * of a parameter of type `FixedArray<i32>`, and that read cannot
+   * trap.
+   *
+   * The fact is not granted (`#grant`), though it is true of every
+   * run. Granted, it makes more failures certain ("When a failure is a
+   * real one" in CONTEXT.md), which changes what `zena verify` reports
+   * as a fault, and that is left for a change of its own.
+   */
+  #pastNullCheck(reached: Term, value: i32, object: Term): Term {
+    let terms = this.#terms;
+    let isObject = terms.distinct(object, this.#noObject());
+    if (this.#body.resultType(value) is ValTypeRef) {
+      this.#suppose(terms.implies(reached, isObject));
+    }
+    return terms.and(reached, isObject);
   }
 
   /**
@@ -4561,7 +4818,7 @@ final class Translator {
     this.#bits[inst] = length;
     // A read through null traps, so past it the array is not null.
     return this.#grantLength(
-      terms.and(reached, terms.distinct(reference, this.#noObject())), length
+      this.#pastNullCheck(reached, array, reference), length
     );
   }
 
@@ -4607,7 +4864,7 @@ final class Translator {
         }
       }
     }
-    let after = this.#pastElementAccess(reached, reference, position);
+    let after = this.#pastElementAccess(reached, array, reference, position);
     return if (type == null) after else this.#grantFills(after, type, position);
   }
 
@@ -4643,7 +4900,7 @@ final class Translator {
         this.#unknownElements(number, this.#block)
       };
     }
-    return this.#pastElementAccess(reached, reference, position);
+    return this.#pastElementAccess(reached, array, reference, position);
   }
 
   /**
@@ -4818,7 +5075,7 @@ final class Translator {
         }
       }
     }
-    let after = terms.and(reached, terms.distinct(object, this.#noObject()));
+    let after = this.#pastNullCheck(reached, receiver, object);
     let owner = ownerOf(body, inst);
     return if (owner == null) after else this.#supposeMade(after, object, owner);
   }
@@ -5129,7 +5386,7 @@ final class Translator {
         };
       }
     }
-    return terms.and(reached, terms.distinct(object, this.#noObject()));
+    return this.#pastNullCheck(reached, receiver, object);
   }
 
   /**
