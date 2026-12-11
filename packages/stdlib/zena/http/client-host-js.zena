@@ -1,0 +1,248 @@
+/**
+ * JavaScript host HTTP client transport (`zena-js` target), backed by
+ * `@zena-lang/runtime`'s `web` imports.
+ */
+
+import {HashMap} from 'zena:collections';
+import {pending} from 'zena:js';
+import {Disposable, Own} from 'zena:core';
+import {
+  Stream,
+  StreamLimitError,
+  StreamWriter,
+  readAllBytes,
+} from 'zena:stream';
+import {ClientRequest} from './client-types.zena';
+
+distinct type JsResponse = anyref;
+distinct type JsRequestInit = anyref;
+distinct type JsBytes = anyref;
+distinct type JsHeaders = anyref;
+
+@external('web', 'fetch_start')
+declare function __fetch_start(handle: i32, url: String, len: i32, init: JsRequestInit | null): void;
+
+@external('web', 'request_init')
+declare function __request_init(): JsRequestInit;
+
+@external('web', 'request_method')
+declare function __request_method(init: JsRequestInit, method: String, len: i32): void;
+
+@external('web', 'request_header')
+declare function __request_header(init: JsRequestInit, name: String, nameLen: i32, value: String, valueLen: i32): void;
+
+@external('web', 'request_body_text')
+declare function __request_body_text(init: JsRequestInit, body: String, len: i32): void;
+
+@external('web', 'request_body_bytes')
+declare function __request_body_bytes(init: JsRequestInit, len: i32): JsBytes;
+
+@external('web', 'bytes_set')
+declare function __bytes_set(bytes: JsBytes, index: i32, value: i32): void;
+
+@external('web', 'response_status')
+declare function __response_status(response: JsResponse): i32;
+
+@external('web', 'response_text')
+declare function __response_text(handle: i32, response: JsResponse): void;
+
+@external('web', 'response_bytes')
+declare function __response_bytes(handle: i32, response: JsResponse): void;
+
+@external('web', 'bytes_length')
+declare function __bytes_length(bytes: JsBytes): i32;
+
+@external('web', 'bytes_get')
+declare function __bytes_get(bytes: JsBytes, index: i32): i32;
+
+@external('web', 'response_header')
+declare function __response_header(response: JsResponse, name: String, len: i32): String | null;
+
+@external('web', 'response_headers')
+declare function __response_headers(response: JsResponse): JsHeaders;
+
+@external('web', 'headers_length')
+declare function __headers_length(headers: JsHeaders): i32;
+
+@external('web', 'headers_name')
+declare function __headers_name(headers: JsHeaders, index: i32): String;
+
+@external('web', 'headers_value')
+declare function __headers_value(headers: JsHeaders, index: i32): String;
+
+/**
+ * Host-backed HTTP response wrapping a JS `Response` reference.
+ */
+export resource class HostResponse {
+  status: i32;
+  #response: JsResponse;
+  var #headers: HashMap<String, GrowableArray<String>> | null = null;
+
+  new(this.status, response: JsResponse) : #response = response {}
+
+  #ensureHeaders(): HashMap<String, GrowableArray<String>> {
+    let cached = this.#headers;
+    if (cached != null) {
+      return cached;
+    }
+    let map = new HashMap<String, GrowableArray<String>>();
+    let raw = __response_headers(this.#response);
+    let len = __headers_length(raw);
+    for (var i = 0; i < len; i += 1) {
+      let key = __headers_name(raw, i).asciiLowerCase();
+      let val = __headers_value(raw, i);
+      if (let (true, existing) = map.get(key)) {
+        existing.push(val);
+      } else {
+        let list = new GrowableArray<String>(1);
+        list.push(val);
+        map[key] = list;
+      }
+    }
+    this.#headers = map;
+    return map;
+  }
+
+  header(name: String): String | null {
+    return __response_header(this.#response, name, name.length);
+  }
+
+  getHeaders(name: String): Array<String> {
+    let headers = this.#ensureHeaders();
+    if (let (true, values) = headers.get(name.asciiLowerCase())) {
+      return values;
+    }
+    return new GrowableArray<String>(0);
+  }
+
+  hasHeader(name: String): boolean {
+    return __response_header(this.#response, name, name.length) != null;
+  }
+
+  headerNames(): Array<String> {
+    let headers = this.#ensureHeaders();
+    let names = new GrowableArray<String>(headers.size);
+    for (let entry in headers) {
+      names.push(entry.key);
+    }
+    return names;
+  }
+
+  forEachHeader(fn: (name: String, value: String) => void): void {
+    let headers = this.#ensureHeaders();
+    for (let entry in headers) {
+      let name = entry.key;
+      let values = entry.value;
+      var i = 0;
+      while (i < values.length) {
+        fn(name, values[i]);
+        i += 1;
+      }
+    }
+  }
+
+  text(this: Own<this>, limit: i64 = -1 as i64): Future<String> {
+    let p = pending<String>();
+    __response_text(p.handle, this.#response);
+    return if (limit < 0 as i64) p.future else textWithin(p.future, limit);
+  }
+
+  async bytes(this: Own<this>, limit: i64 = -1 as i64): Future<FixedArray<u8>> {
+    let p = pending<anyref>();
+    __response_bytes(p.handle, this.#response);
+    let bytes = await bytesOf(p.future);
+    if (limit >= 0 as i64 && bytes.length as i64 > limit) {
+      throw new StreamLimitError(limit);
+    }
+    return bytes;
+  }
+
+  body(this: Own<this>): Stream<u8> {
+    let writer = new StreamWriter<u8>();
+    let stream = writer.stream;
+    let p = pending<anyref>();
+    __response_bytes(p.handle, this.#response);
+    pumpJsBytes(p.future, writer);
+    return stream;
+  }
+
+  [Disposable.dispose](this: Own<this>): void {}
+}
+
+async function pumpJsBytes(raw: Future<anyref>, writer: StreamWriter<u8>): Future<void> {
+  try {
+    let bytes = await bytesOf(raw);
+    if (bytes.length > 0) {
+      await writer.writeAll(bytes);
+    };
+  } finally {
+    writer.close();
+  };
+}
+
+async function textWithin(text: Future<String>, limit: i64): Future<String> {
+  let value = await text;
+  if (value.length as i64 > limit) {
+    throw new StreamLimitError(limit);
+  }
+  return value;
+}
+
+async function bytesOf(raw: Future<anyref>): Future<FixedArray<u8>> {
+  let bytes = await raw as JsBytes;
+  let len = __bytes_length(bytes);
+  let out = new FixedArray<u8>(len, 0 as u8);
+  for (var i = 0; i < len; i += 1) {
+    out[i] = __bytes_get(bytes, i) as u8;
+  }
+  return out;
+}
+
+async function buildInit(request: ClientRequest): Future<JsRequestInit | null> {
+  var jsInit: JsRequestInit | null = null;
+  let ensure = (): JsRequestInit => {
+    let existing = jsInit;
+    if (existing != null) {
+      return existing;
+    }
+    let created = __request_init();
+    jsInit = created;
+    return created;
+  };
+  if (request.method != 'GET') {
+    __request_method(ensure(), request.method, request.method.length);
+  }
+  request.forEachHeader(
+    (name, value) => {
+      __request_header(ensure(), name, name.length, value, value.length);
+    }
+  );
+  let body = request.body;
+  if (body is String) {
+    __request_body_text(ensure(), body, body.length);
+  } else if (body is FixedArray<u8>) {
+    let len = body.length;
+    let raw = __request_body_bytes(ensure(), len);
+    for (var i = 0; i < len; i += 1) {
+      __bytes_set(raw, i, body[i] as i32);
+    }
+  } else if (body is Stream<u8>) {
+    let bytes = await readAllBytes(body);
+    let len = bytes.length;
+    let raw = __request_body_bytes(ensure(), len);
+    for (var i = 0; i < len; i += 1) {
+      __bytes_set(raw, i, bytes[i] as i32);
+    }
+  }
+  return jsInit;
+}
+
+/** Sends `request` over the JS host `fetch()` import. */
+export async function hostSend(request: ClientRequest): Future<Own<HostResponse>> {
+  let href = request.url.href;
+  let init = await buildInit(request);
+  let p = pending<anyref>();
+  __fetch_start(p.handle, href, href.length, init);
+  let response = await p.future as JsResponse;
+  return new HostResponse(__response_status(response), response);
+}
