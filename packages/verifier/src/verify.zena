@@ -25,8 +25,11 @@ import {columnAt, lineAt} from 'compiler/line-index';
 import {Answer, SmtSolver, signed} from 'zena-lang:smt';
 import {
   ClauseCheck,
+  LEVELS,
   NamedValue,
   Question,
+  ReadableCall,
+  Reading,
   Stage,
   Translation,
   displayName,
@@ -316,11 +319,13 @@ final class Waiting {
  */
 final class Asked {
   translation: Translation;
+  /** The calls whose callees' bodies the translation read. */
+  reading: Reading;
   solver: SmtSolver;
   /** The variables that say a clause is proved (`ClauseCheck.established`). */
   marks = new GrowableArray<Term>();
 
-  new(this.translation) : solver = new SmtSolver(translation.terms) {
+  new(this.translation, this.reading) : solver = new SmtSolver(translation.terms) {
     for (let check in translation.checks) {
       if (!translation.terms.isConstant(check.established)) {
         this.marks.push(check.established);
@@ -330,9 +335,10 @@ final class Asked {
 }
 
 /**
- * The calls, by instruction, that check number `index` of `translation`
- * depends on, among those whose callees' bodies may be read and were
- * not: a question of the check uses an unknown made for the call.
+ * The calls that check number `index` of `translation` depends on,
+ * among those whose callees' bodies may be read and were not, down to
+ * `level` (1 for the calls of the body being verified): a question of
+ * the check uses an unknown made for the call.
  *
  * A formula uses an unknown when the unknown is a part of it outside
  * `Translation.callFacts`. Those facts name a call's result on every
@@ -341,8 +347,8 @@ final class Asked {
  * alone depends on the call that made `b`, and not on the one that
  * made `a`.
  */
-function dependedOn(translation: Translation, index: i32) {
-  let calls = new GrowableArray<i32>();
+function dependedOn(translation: Translation, index: i32, level: i32) {
+  let calls = new GrowableArray<ReadableCall>();
   if (translation.readable.length == 0) {
     return calls;
   }
@@ -350,12 +356,12 @@ function dependedOn(translation: Translation, index: i32) {
   for (let question in translation.checks[index].questions) {
     let isUsed = partsOutside(terms, question.fails, translation.callFacts);
     for (let call in translation.readable) {
-      if (calls.contains(call.inst)) {
+      if (call.path.length > level || calls.contains(call)) {
         continue;
       }
       for (let unknown in call.unknowns) {
         if ((unknown as i32) < isUsed.length && isUsed[unknown as i32]) {
-          calls.push(call.inst);
+          calls.push(call);
           break;
         }
       }
@@ -559,19 +565,27 @@ export final class Verifier implements LoweredBodySink {
    * When a round proves none, each clause still not proved gets a
    * second question, from a translation that reads the bodies of the
    * calls its questions depend on (`#reading`;
-   * docs/design/verifier.md, "Reading a callee's body"). A clause gets
-   * none when the solver reached its limit on the first question, or
-   * when it is a callee's `requires` whose condition has a value that
-   * no body read here makes known (`ClauseCheck.hasUnknownOfItsOwn`).
-   * A clause whose failure is certain depends on no call, and its
-   * second question reads every call that may be read: a body says
-   * for which arguments its call returns, and the first answer may
-   * have arguments for which a call before the clause throws. A
-   * clause the second question proves may be what another clause's
-   * first question needs, so the rounds start again.
+   * docs/design/verifier.md, "Reading a callee's body"). When that
+   * does not prove the clause either, the clause gets a third
+   * question, from a translation that also reads the bodies of the
+   * calls inside those bodies, where the question depends on them:
+   * one more question for each level, up to `LEVELS`. A question is
+   * asked only when its translation reads a body that the one before
+   * did not.
+   *
+   * A clause gets no further question when the solver reached its
+   * limit on the last one, or when it is a callee's `requires` whose
+   * condition has a value that no body read here makes known
+   * (`ClauseCheck.hasUnknownOfItsOwn`). A clause whose failure is
+   * certain depends on no call, and its next question reads every
+   * call of the level that may be read: a body says for which
+   * arguments its call returns, and the last answer may have
+   * arguments for which a call before the clause throws. A clause
+   * that a later question proves may be what another clause's first
+   * question needs, so the rounds start again.
    */
   #verify(subject: Waiting, bounds: WriteBounds, constructors: Constructors): void {
-    let first = new Asked(this.#translate(subject, bounds, constructors, null));
+    let first = new Asked(this.#translate(subject, bounds, constructors, null), new Reading());
     let checks = first.translation.checks;
     if (checks.length == 0) {
       return;
@@ -587,9 +601,9 @@ export final class Verifier implements LoweredBodySink {
     for (let check in checks) {
       found.push(null);
     }
-    // The translations that read bodies, by the calls whose callees
-    // they read: clauses that depend on the same calls share one.
-    let readings = new HashMap<String, Asked>();
+    // The translations that read bodies. Clauses that depend on the
+    // same calls share one (`#readingOf`).
+    let readings = new GrowableArray<Asked>();
     var hasNews = true;
     while (hasNews) {
       hasNews = false;
@@ -608,34 +622,43 @@ export final class Verifier implements LoweredBodySink {
         continue;
       }
       for (var index = 0; index < checks.length; index += 1) {
-        let before = found[index];
-        if (proved[index] || before == null || before.verdict != Verdict.NotProved) {
+        let start = found[index];
+        if (proved[index] || start == null) {
           continue;
         }
-        // A failure that is certain depends on no unknown, so on no
-        // call. A body can still undo it: the translation follows a
-        // call as if it returns, and a body says for which arguments
-        // it does. So the question is asked with every call read.
-        let isCertain = before.isExact;
-        if (!isCertain && checks[index].hasUnknownOfItsOwn) {
-          continue;
-        }
-        let second = this.#reading(
-          first, index, readings, subject, bounds, constructors, isCertain
-        );
-        if (second == null) {
-          continue;
-        }
-        let result = this.#askIn(second, index, subject.name, proved, results);
-        result.bodiesRead = second.translation.bodiesRead;
-        if (result.verdict == Verdict.Proved) {
-          proved[index] = true;
-          found[index] = result;
-          hasNews = true;
-        } else if (result.verdict == Verdict.NotProved) {
-          // The failure as it is with the bodies read. When the solver
-          // reaches its limit here, the first question's answer stays.
-          found[index] = result;
+        // The last question about the clause: its answer, and the
+        // translation it was asked of.
+        var before = start;
+        var asked = first;
+        for (var level = 1; level <= LEVELS && before.verdict == Verdict.NotProved; level += 1) {
+          // A failure that is certain depends on no unknown, so on no
+          // call. A body can still undo it: the translation follows a
+          // call as if it returns, and a body says for which arguments
+          // it does. So the question is asked with every call read.
+          let isCertain = before.isExact;
+          if (!isCertain && checks[index].hasUnknownOfItsOwn) {
+            break;
+          }
+          let next = this.#reading(
+            asked, index, level, isCertain, readings, first, subject, bounds, constructors
+          );
+          if (next == null) {
+            break;
+          }
+          let result = this.#askIn(next, index, subject.name, proved, results);
+          result.bodiesRead = next.translation.bodiesRead;
+          if (result.verdict == Verdict.Proved) {
+            proved[index] = true;
+            hasNews = true;
+          }
+          if (result.verdict != Verdict.GaveUp) {
+            // The proof, or the failure as it is with the bodies read.
+            // When the solver reaches its limit here, the answer of the
+            // question before stays.
+            found[index] = result;
+          }
+          before = result;
+          asked = next;
         }
       }
     }
@@ -647,7 +670,7 @@ export final class Verifier implements LoweredBodySink {
   }
 
   #translate(
-    subject: Waiting, bounds: WriteBounds, constructors: Constructors, reading: HashSet<i32> | null,
+    subject: Waiting, bounds: WriteBounds, constructors: Constructors, reading: Reading | null,
   ): Translation {
     return translate(
       subject.body, this.#bodies, bounds, subject.hasReceiver, this.#declared, constructors, reading
@@ -684,9 +707,11 @@ export final class Verifier implements LoweredBodySink {
   }
 
   /**
-   * The translation of `subject`'s body that reads the bodies of the
-   * calls that check number `index` depends on, or null when it depends
-   * on no call whose callee's body may be read.
+   * The translation of `subject`'s body that reads what `from` read,
+   * and the bodies of the calls, down to `level`, that check number
+   * `index` depends on. Null when that is no more than `from` read:
+   * the check depends on no call, down to that level, whose callee's
+   * body may be read and was not.
    *
    * A check depends on a call when a question of it has one of the
    * unknowns the translation made for the call
@@ -696,67 +721,72 @@ export final class Verifier implements LoweredBodySink {
    * field it is in. So the calls are looked for again in each
    * translation, until one reads every call the check depends on.
    *
-   * With `readsAll`, the translation reads every call that may be
-   * read, whether or not the check depends on it.
+   * With `readsAll`, the translation reads every call down to `level`
+   * that may be read, whether or not the check depends on it. A call
+   * of the second level is listed only by a translation that reads
+   * the call above it, so these too are looked for in each
+   * translation.
    */
   #reading(
-    first: Asked,
+    from: Asked,
     index: i32,
-    readings: HashMap<String, Asked>,
+    level: i32,
+    readsAll: boolean,
+    readings: GrowableArray<Asked>,
+    first: Asked,
     subject: Waiting,
     bounds: WriteBounds,
     constructors: Constructors,
-    readsAll: boolean,
   ): Asked | null {
-    let calls = new HashSet<i32>();
-    var asked = first;
-    if (readsAll && first.translation.readable.length > 0) {
-      for (let call in first.translation.readable) {
-        calls.add(call.inst);
-      }
-      asked = this.#readingOf(calls, first, index, readings, subject, bounds, constructors);
-    }
+    let reading = from.reading.copy();
+    var asked = from;
     while (true) {
-      let more = dependedOn(asked.translation, index);
-      if (more.length == 0) {
+      let more = if (readsAll) {
+        asked.translation.readable
+      } else {
+        dependedOn(asked.translation, index, level)
+      };
+      var isMore = false;
+      for (let call in more) {
+        if (call.path.length <= level && reading.add(call.path)) {
+          isMore = true;
+        }
+      }
+      if (!isMore) {
         break;
       }
-      for (let inst in more) {
-        calls.add(inst);
-      }
-      asked = this.#readingOf(calls, first, index, readings, subject, bounds, constructors);
+      asked = this.#readingOf(reading, first, index, readings, subject, bounds, constructors);
     }
-    return if (calls.size == 0) null else asked;
+    return if (asked === from) null else asked;
   }
 
   /**
    * The translation of `subject`'s body that reads the callees' bodies
-   * at `calls`, from `readings` when an earlier clause asked for the
-   * same calls.
+   * that `reading` names, from `readings` when an earlier clause asked
+   * for the same ones.
    */
   #readingOf(
-    calls: HashSet<i32>,
+    reading: Reading,
     first: Asked,
     index: i32,
-    readings: HashMap<String, Asked>,
+    readings: GrowableArray<Asked>,
     subject: Waiting,
     bounds: WriteBounds,
     constructors: Constructors,
   ): Asked {
-    // The first translation reads no body, so it lists every call
-    // that may be read, in one order.
-    var key = '';
-    for (let call in first.translation.readable) {
-      if (calls.has(call.inst)) {
-        key = `${key}${call.inst},`;
+    var asked = first;
+    var isKnown = false;
+    for (let known in readings) {
+      if (!isKnown && known.reading.equals(reading)) {
+        asked = known;
+        isKnown = true;
       }
     }
-    var asked = first;
-    if (let (true, known) = readings.get(key)) {
-      asked = known;
-    } else {
-      asked = new Asked(this.#translate(subject, bounds, constructors, calls));
-      readings[key] = asked;
+    if (!isKnown) {
+      // The caller goes on adding to `reading`.
+      let kept = reading.copy();
+      asked = new Asked(this.#translate(subject, bounds, constructors, kept), kept);
+      readings.push(asked);
     }
     let theirs = asked.translation.checks;
     let ours = first.translation.checks;

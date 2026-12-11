@@ -300,9 +300,9 @@ export function madeIsAnother(other: Tally): i32
   return if (made === other) 1 else 0;
 }
 
-// True, and not proved yet: the `new` is a call inside the body of
-// `makeTally`, which is one level further down than the verifier
-// reads.
+// The `new` is a call inside the body of `makeTally`: the second level.
+// The second question reads the body of `makeTally` and does not prove
+// the clause, and the third reads the constructor's function too.
 export function madeCount(): i32
   ensures (result == 1)
 {
@@ -313,12 +313,61 @@ function quadruple(n: i32): i32 {
   return double(double(n));
 }
 
-// True, and not proved yet: the calls of `double` are inside the body
-// of `quadruple`.
+// The two calls of `double` are inside the body of `quadruple`.
 export function quadrupleOfThree(): i32
   ensures (result == 12)
 {
   return quadruple(3);
+}
+
+function secondOf(n: i32): i32 {
+  let unused = makeTally(1);
+  return double(n);
+}
+
+// Two calls inside the body of `secondOf`, and the clause uses the
+// result of the second alone.
+export function secondInside(): i32
+  ensures (result == 4)
+{
+  return secondOf(2);
+}
+
+function addThree(tally: Tally): void {
+  tally.add(1);
+  tally.add(2);
+}
+
+// What a body of the second level leaves in a field.
+export function addedThree(tally: Tally): void
+  requires (tally.count == 0)
+  ensures (tally.count == 3)
+{
+  addThree(tally);
+}
+
+function relayed(n: i32): void {
+  mustBePositive(n);
+}
+
+// As `afterMust`, with the call that throws one level further down.
+// The second question reads the body of `relayed`, in which the call
+// of `mustBePositive` is followed as if it returns, so the failure for
+// a negative `n` is still certain. The third question reads the body
+// of `mustBePositive` too.
+export function afterRelayed(n: i32): i32
+  ensures (result > 0)
+{
+  relayed(n);
+  return n;
+}
+
+// False for every `n` the call returns for, with both bodies read.
+export function afterRelayedWrong(n: i32): i32
+  ensures (result <= 0)
+{
+  relayed(n);
+  return n;
 }
 
 function countDown(n: i32): i32 {
@@ -335,8 +384,17 @@ export function countDownFromZero(): i32
   return countDown(0);
 }
 
-// True, and not proved: for 2 the body calls itself, and that call is
-// known by its clauses, of which there are none.
+// For 1 the body calls itself once, and that call is of the second
+// level.
+export function countDownFromOne(): i32
+  ensures (result == 0)
+{
+  return countDown(1);
+}
+
+// True, and not proved: for 2 the body calls itself twice, and the
+// second of those calls is one level further down than the verifier
+// reads. It is known by its clauses, of which there are none.
 export function countDownFromTwo(): i32
   ensures (result == 0)
 {
@@ -370,6 +428,31 @@ export function lastDouble(turns: i32): i32
   return last;
 }
 
+// A call inside a loop, with the calls inside its callee's body read.
+export function lastQuadruple(turns: i32): i32
+  ensures (result == 12)
+{
+  var last = quadruple(3);
+  for (var turn = 0; turn < turns; turn += 1) invariant (last == 12) {
+    last = quadruple(3);
+  }
+  return last;
+}
+
+// Each turn's object is made two levels down, by the constructor's
+// function, which stores `count`. So the loop writes `count`, though
+// the write bound of `makeTally` names no field: no caller had the
+// object before the call.
+export function lastMade(turns: i32): i32
+  ensures (result == 6)
+{
+  var last = makeTally(6);
+  for (var turn = 0; turn < turns; turn += 1) invariant (last.count == 6) {
+    last = makeTally(6);
+  }
+  return last.count;
+}
+
 function second<T>(first: T, n: i32): i32 {
   return n;
 }
@@ -400,10 +483,12 @@ export function main(): i32 {
   let grid = new Grid(3, 4);
   let tally = new Tally(0);
   addTwice(tally);
+  addedThree(new Tally(0));
   return doubleOfThree() + doubleWrong() + halfIsSmaller(4) + halfOfSix() + secondCall() +
     area(grid) + totalAfter() + afterChecked(1) + madeIsAnother(tally) + madeCount() +
     countDownFromZero() + countDownFromTwo() + sumToTwo() + lastDouble(2) + secondOfPair() +
     sameFuture() + madeThenKept() + filledWrong() + otherKept() + otherKeptToo() + smallDouble() +
     quadrupleOfThree() + afterMust(1) + smallFour() + afterPositive(1) + madeThenKeptWhen(true) +
-    afterMustWrong(1) + afterMustSeven(1);
+    afterMustWrong(1) + afterMustSeven(1) + secondInside() + afterRelayed(1) +
+    afterRelayedWrong(1) + countDownFromOne() + lastQuadruple(2) + lastMade(2);
 }

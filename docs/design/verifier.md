@@ -336,10 +336,10 @@ may read the callee's body, as the next section says.
 
 ### Reading a callee's body
 
-This section is built in part. The verifier reads a callee's body for
-the calls that can run only one function, one level deep. "What is
-built, and what it costs" below says which of those calls it reads
-and which it does not. For the second level the section is a design.
+What this section describes is built, for the calls that can run only
+one function, two levels deep ("Levels" below says what a level is).
+"What is built, and what it costs" below says which
+of those calls the verifier reads and which it does not.
 
 In this section a _question_ is one request to the solver about one
 clause: can the clause fail? A clause is _proved_ when the solver
@@ -601,12 +601,85 @@ When a proof needs a fact from further down, the author writes it as
 an `ensures` on one of the functions in between. The callers of that
 function then have the fact without reading further.
 
+The third question follows the rules of the second. It reads the body
+of a call of level two only where the second question depends on that
+call: the formulas of the second question have in them a value that
+is unknown because that body was not read. The one exception is again
+a clause whose failure is certain after the second question: its
+third question reads the body of every call of both levels that may
+be read. In the example below, `relayed` calls `mustBePositive`,
+which throws unless `n > 0`.
+
+```zena
+function relayed(n: i32): void {
+  mustBePositive(n);
+}
+
+function afterRelayed(n: i32): i32
+  ensures (result > 0)
+{
+  relayed(n);
+  return n;
+}
+```
+
+The second question reads the body of `relayed`. It does not read the
+body of `mustBePositive` for the call inside `relayed`, so it takes
+that call to return, and its answer is still a negative `n`. The
+third question reads the body of `mustBePositive` and proves the
+clause.
+
+The verifier asks no third question when there is no call whose body
+the third question would read and the second did not. It asks none
+either when the solver reached its limit on the second question.
+
+The reading also ends at level two when a function calls itself.
+`countDown(n)` returns 0 when `n <= 0` and otherwise returns
+`countDown(n - 1)`. Suppose another function has a clause that says
+`countDown(1) == 0`. The call written in that function is level one,
+and the call inside its body, `countDown(0)`, is level two. The third
+question reads the body for both calls and proves the clause. A
+clause that says `countDown(2) == 0` is not proved. There
+`countDown(0)` is a call of level three, so its body is not read, and
+the verifier does not know what it returns.
+
+Reading a body also makes a callee's own unmarked `ensures` clause
+tell the caller more, when the clause's condition calls a function.
+Where the callee is known by its clauses alone, the verifier does not
+know what the call in the condition returns, so the clause tells the
+caller nothing
+([Pure functions in conditions](#pure-functions-in-conditions)). But
+the program checks an unmarked clause when it runs, with instructions
+in the function's own body ([Assumptions](#assumptions)). When the
+verifier reads the body, it finds those instructions, the call in the
+condition among them. That call is then a call of level two like any
+other in the body, and the third question may read its body.
+
+For example, `Scored` extends `Tally`, which declares `var count`,
+and `Scored`'s constructor has `ensures (this.count >= 0)`. A read of
+an inherited `var` field through the subclass is a call of an accessor
+that the compiler makes for the field, so this condition calls a
+function. Another function returns `new Scored(1, 2).count` and has
+`ensures (result >= 0)`. The second question about that clause reads
+the constructor's function. The call of the accessor is in that
+function, and the second question does not know what it returns. The
+third question reads the accessor's body for that call, and that
+proves the clause. `zena verify` does not ask the third question
+here yet. The compiler records that accessor as a function of another
+file than the one `Scored` is in, so the verifier takes the accessor
+for a function outside the files being verified and does not read its
+body ([#1610](https://github.com/elematic/zena/issues/1610)). The
+verifier's tests show the proof by counting every file of the compile
+as a file being verified.
+
 **What keeps the cost down:**
 
 1. No body is read for a clause that the callees' clauses prove.
 2. Only the bodies of the calls that the question depends on are
-   read. The one exception is a clause whose failure is certain,
-   whose second question reads every call of its function.
+   read. The one exception is a clause whose failure is certain. Its
+   second question reads the body of every call written in the
+   clause's function that may be read, and its third question also
+   the body of every such call inside those bodies.
 3. No body is read for a callee's `requires` whose condition contains
    a call.
 4. The number of levels is fixed.
@@ -660,37 +733,47 @@ package, where the person who edits `double` is the person who runs
 `zena verify` and sees the report, and where `--verbose` shows which
 bodies each proof read.
 
-**What is built, and what it costs.** The first level is built, for
-the calls that "Which calls" above allows
-(`packages/verifier/CONTEXT.md`, "How a callee's body is read"). The
-second level is not built.
+**What is built, and what it costs.** Both levels are built, for the
+calls that "Which calls" above allows (`packages/verifier/CONTEXT.md`,
+"How a callee's body is read").
 
-Of those calls, two kinds are not read: a call of an `async` function
-and a call of a generator. Such a call returns a `Future` or an
-iterator before the statements of the body run. So the value that the
-body returns is not the value of the call.
+Of those calls, three kinds are not read. Two are a call of an `async`
+function and a call of a generator. Such a call returns a `Future` or
+an iterator before the statements of the body run. So the value that
+the body returns is not the value of the call. The third is a call of
+the function that the compiler makes from a superclass's initializer
+list, which "Constructors" below describes.
 
-A clause gets its second question whatever its marker: `static`,
-`debug` or none. Whether an unmarked clause should get one is still
-open
+A clause gets its second and third question whatever its marker:
+`static`, `debug` or none. Whether an unmarked clause should get them
+is still open
 ([Open questions](#open-questions), "Reading a callee's body").
 
 In `packages/smt` the first questions leave 199 of 205 clauses not
 proved. 172 of the 199 depend on a call whose body may be read. 147 of
 the 172 are a callee's `requires` whose condition calls a function,
 such as `requires (this.sort(term).isBitVector)`, and get no second
-question. The other 25 get one. In `packages/verifier` the first
-questions leave 262 of 278 clauses not proved, and 183 of the 262
-depend on a call whose body may be read. 174 of the 183 are a
-`requires` of that kind, and 9 get a second question. The second
-questions take about 30% as long as the first questions in
-`packages/smt`, and about 12% as long in `packages/verifier`. Without
-the rule for a `requires` whose condition calls a function, all 172
-and all 183 got a second question, and those took between 1.3 and 2
-times as long as the first questions.
+question. The other 25 get one. Two more clauses get one because
+their failure is certain: they are among the clauses that depend on
+no such call. So 25 and 2 clauses get a second question, and 10 of
+them get a third. In
+`packages/verifier` the first questions leave 262 of 278 clauses not
+proved, and 183 of the 262 depend on a call whose body may be read.
+174 of the 183 are a `requires` of that kind. The other 9 get a second
+question, and no clause gets one for a failure that is certain. 8 of
+the 9 get a third.
 
-No clause of the two packages is proved by a second question. Their
-clauses need more than the first level gives. One example is in the
+In `packages/smt` the second questions take about 34% as long as the
+first questions, and the third questions about 20% as long as the
+first. In `packages/verifier` the second questions take about 8% as
+long as the first, and the third questions about 4% as long as the
+first. Without the rule for a
+`requires` whose condition calls a function, all 172 and all 183 got
+a second question, and those took between 1.3 and 2 times as long as
+the first questions.
+
+No clause of the two packages is proved by a second question. One
+clause is proved by a third, in `Translator.#bindParameters` in the
 verifier's own source:
 
 ```zena
@@ -707,7 +790,13 @@ body of `termWidth` returns the result of `integerWidth(type)`, a call
 inside it, so reading the body of `termWidth` says nothing about the
 number. The body of `integerWidth` says that the number is 32, 64 or
 0, and the `continue` leaves 32 or 64, which the clause allows.
-Reading the body of `integerWidth` is the second level.
+Reading the body of `integerWidth` is the second level. The proof
+read the bodies of six functions. Two are `termWidth` and
+`integerWidth`. The other four are functions that `#bindParameters`
+calls before it gets to the last line above, such as
+`Translator.#isGiven` in the condition of an `if` around that line.
+The question has the results of those calls in it, so it depends on
+them, though the proof would hold without them.
 
 **Constructors.** `new Counter(3)` is a call that can run one function
 only, so everything above applies to it.
@@ -727,9 +816,22 @@ For a class with a superclass, the function does not hold the
 superclass's part. The compiler makes two more functions from the
 superclass's constructor, one for its initializer list and one for
 the statements of its body, and the subclass's function calls them.
-Those calls are one level further down. Until the second level is
-built, the verifier knows them by their clauses and by what they may
-write ([What a call may write](#what-a-call-may-write)).
+Those calls are one level further down, so the third question is the
+first that can read them.
+
+The function for the statements of the superclass's constructor body
+is read like any other. The function for the superclass's initializer
+list is not read yet. That function returns one value for each field
+of the superclass, and the verifier cannot yet read a body that
+returns several values. Past a call of that function the verifier
+supposes the `requires` clauses of the superclass's constructor,
+which the function checks, and forgets what the function may write
+([What a call may write](#what-a-call-may-write)). So what a
+superclass's initializer list gives a field is not known to a caller
+of the subclass's constructor, unless an `ensures` of the superclass's
+constructor says it. The function for the statements of the body
+checks those `ensures` clauses, so the verifier has them at its call
+without reading it.
 
 **What other verifiers do.**
 
@@ -2143,10 +2245,12 @@ rules were considered:
   method modifies, say) would keep most facts.
 - **Reading a callee's body.** Three things in
   [Reading a callee's body](#reading-a-callees-body) wait for
-  measurements on real packages, once the second level is built:
+  measurements on more packages than the two measured there:
   - **The number of levels.** Two is the first guess. `make(3)` in
     that section needs two. It would need three if `Counter` had a
-    superclass whose constructor stored `count`.
+    superclass whose constructor stored `count`. In the two packages
+    measured, the third questions prove one clause, and take between
+    50% and 60% as long as the second questions.
   - **Whether an unmarked clause gets the further questions.** An
     unmarked clause that is not proved is no fault, because the
     program checks it when it runs, and a package has many of them.
@@ -2477,8 +2581,9 @@ rules were considered:
 11. Model fields and `Sequence`, and with them the clauses of the
     standard collections; bounded quantifiers over arrays.
 12. Reading a callee's body for a clause that is not proved without
-    it: every call that can run only one function, at one level,
-    which is built; then the second level.
+    it: every call that can run only one function, at two levels,
+    which is built; then the function made from a superclass's
+    initializer list, which returns several values.
 
 Steps 1 and 2 need nothing from the compiler. Steps 3 and 9 depend on
 work in the compiler's lowering.

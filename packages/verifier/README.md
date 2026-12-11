@@ -269,12 +269,28 @@ export function quarter(n: i32): i32
   those calls may throw for those arguments. With `--verbose` the
   command names each body that a proof read.
 
+  When the clause is still not proved, the verifier also reads the
+  bodies of the calls inside the bodies it read, by the same rules.
+  Suppose `quadruple(n)` returns `double(double(n))`, and
+  `quadrupleOfThree()` returns `quadruple(3)` and has
+  `ensures (result == 12)`. The body of `quadruple` says nothing
+  about the result of the calls of `double` inside it, so the
+  verifier reads the body of `double` for them:
+
+  ```text
+  quadrupleOfThree: 'ensures (result == 12)' is proved. The proof read the body of 'quadruple' and 'double'.
+  ```
+
   What reading a body does not give:
-  - A call inside the body is known by its clauses alone. Suppose
-    `quadruple(n)` returns `double(double(n))`. A clause that says
-    `quadruple(3) == 12` is not proved: the calls of `double` are
-    inside the body of `quadruple`, one call further down than the
-    verifier reads.
+  - The reading ends at the calls inside a callee's body. A call
+    inside the body of `double` would be known by its clauses alone:
+    it is one call further down than the verifier reads. Suppose
+    `countDown(n)` returns 0 when `n <= 0`, and otherwise returns
+    `countDown(n - 1)`. A clause that says `countDown(1) == 0` is
+    proved, and one that says `countDown(2) == 0` is not:
+    `countDown(2)` calls `countDown(1)`, which calls `countDown(0)`.
+    The verifier reads the body for the first two calls and not for
+    the third, so it does not know what `countDown(0)` returns.
   - A loop in the body is known by its invariants. A function that
     computes its result in a loop needs an `ensures` to tell its
     callers about the result.
@@ -597,10 +613,12 @@ report says when that may be the case.
   `async` function or a generator. A callee's `debug ensures` is not
   supposed either: a release build does not check it, and a caller is
   not told whether it was proved.
-- **What a call inside a callee's body returns.** The verifier reads
-  the bodies of the calls written in the function it is verifying, and
-  no body further down. Reading one more level is designed and not
-  built (docs/design/verifier.md, "Reading a callee's body").
+- **What a call returns, beyond what its callee ensures, where the
+  call is three calls down.** The verifier reads the bodies of the
+  calls written in the function it is verifying, and the bodies of the
+  calls inside those bodies. A call inside the body of one of those
+  inner calls is the third call down, and its body is not read
+  (docs/design/verifier.md, "Reading a callee's body").
 - **What a call inside a callee's clause returns.** Suppose
   `takesSmall(n)` has `requires (isSmall(n))`. At a call of
   `takesSmall` the result of `isSmall(n)` is unknown, so the clause is
@@ -620,16 +638,36 @@ report says when that may be the case.
   reports the clause as failing for that `n`. The report is wrong,
   since the call throws for that `n`. Once `mustBePositive` has
   `ensures (n > 0)`, the clause is proved either way.
-- **What a superclass's constructor does to a new object of a
-  subclass.** The superclass's initializer list and constructor body
-  are functions of their own, which the subclass's constructor calls,
-  and a call inside a constructor that is read is known by its
-  clauses. So after `new` of a subclass, a `var` field that the
-  superclass's constructor body may assign is not known. For what a
-  caller should know of such a field, and of any field of a class of
-  another package, write an `ensures` on the constructor. A
-  constructor of an extension class cannot have an `ensures` yet
-  (#933).
+- **What a superclass's initializer list gives a `var` field of a new
+  object of a subclass.** The compiler makes two functions from the
+  superclass's constructor, one for its initializer list and one for
+  the statements of its body, and the subclass's constructor calls
+  both. The verifier may read the body of the second, by the rules
+  for a call inside a body that it reads. It cannot read the body of
+  the first yet: that function returns one value for each field, and
+  the verifier cannot yet read a body that returns several values.
+  Suppose `Floor` has the field `var level: i32`, the
+  constructor
+  `new(start: i32) : level = start { if (this.level < 0) { this.level = 0; } }`
+  and a method `reading()` that returns `this.level`, and `Raised`
+  extends `Floor`. Then `new Raised(start).reading() >= 0` is proved,
+  from the statements of the constructor's body.
+  `new Raised(3).reading() == 3` is true and is not proved: that
+  `level` started as 3 is not known. For what a caller should know of
+  such a field, write an `ensures` on the constructor of the class
+  that declares the field, here `Floor`. For a field of a class of
+  another package, the `ensures` on its constructor is all a caller
+  knows. A constructor of an extension class cannot have an `ensures`
+  yet (#933).
+- **An inherited `var` field read on the subclass.** The example
+  above reads `level` in a method of `Floor`. A read through the
+  subclass, such as `new Raised(3).level`, is a call of an accessor
+  that the compiler makes for `Raised`, and `zena verify` does not
+  read that accessor's body yet (#1610). So the value of such a read
+  is not known. That is also so when the subclass's constructor has
+  `ensures (this.level >= 0)`, because that condition calls the
+  accessor too. Until that is fixed, read the field in a method of
+  the class that declares it, as `reading()` does.
 
 - **What a superclass's constructor is given by a subclass's.** An
   object of a subclass has what the superclass's constructor requires

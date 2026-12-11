@@ -1192,7 +1192,7 @@ would say nothing about the value those reads give, and
 - **Methods read by their bodies.** A caller of `grid.size()` knows
   the result only by the `ensures` of `size`, because the verifier
   knows a call by the callee's clauses. verifier.md ("Reading a
-  callee's body") has the design, not built, by which the verifier
+  callee's body") has the design, which is built, by which the verifier
   reads the body of `size` when the clauses are not enough: `Grid` is
   `final`, so the call can run only that body. A caller in `Grid`'s
   package then needs no `ensures` on `size`. A caller in another
