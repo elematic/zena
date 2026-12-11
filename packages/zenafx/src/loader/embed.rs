@@ -29,7 +29,28 @@ use super::link::{HostNode, UiHostState};
 pub const MAX_EMBED_DEPTH: u8 = 8;
 
 /// Default memory cap (linear memory + GC heap) per embedded child store.
-pub const DEFAULT_EMBED_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+///
+/// Wasmtime's copying GC uses two equal semi-spaces (leaving half the cap as
+/// usable semi-space) and lazily commits virtual pages, keeping resident memory
+/// low for small UI micro-apps while giving compute-heavy zero-capability
+/// workers (such as embedded compilers) sufficient GC headroom.
+pub const DEFAULT_EMBED_MEMORY_LIMIT: usize = 512 * 1024 * 1024;
+
+/// Parse a `ZENAFX_EMBED_MEMORY_LIMIT_MB` value in MiB into bytes.
+fn parse_embed_memory_limit_mb(raw: &str) -> Option<usize> {
+    let mb = raw.trim().parse::<usize>().ok()?;
+    (mb > 0).then(|| mb.saturating_mul(1024 * 1024))
+}
+
+/// Effective memory cap in bytes for embedded child stores, honoring
+/// `ZENAFX_EMBED_MEMORY_LIMIT_MB` when set to a positive integer.
+pub fn embed_memory_limit() -> usize {
+    std::env::var("ZENAFX_EMBED_MEMORY_LIMIT_MB")
+        .ok()
+        .as_deref()
+        .and_then(parse_embed_memory_limit_mb)
+        .unwrap_or(DEFAULT_EMBED_MEMORY_LIMIT)
+}
 
 /// Marker type for `zenafx:host/embed@0.1.0`'s `embedded-app` resource.
 pub struct HostEmbeddedApp;
@@ -598,4 +619,19 @@ pub fn add_embed_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embed_memory_limit_defaults_to_512_mib_and_parses_mb_override() {
+        assert_eq!(DEFAULT_EMBED_MEMORY_LIMIT, 512 * 1024 * 1024);
+        assert_eq!(parse_embed_memory_limit_mb("256"), Some(256 * 1024 * 1024));
+        assert_eq!(parse_embed_memory_limit_mb(" 1024 "), Some(1024 * 1024 * 1024));
+        assert_eq!(parse_embed_memory_limit_mb("0"), None);
+        assert_eq!(parse_embed_memory_limit_mb("-8"), None);
+        assert_eq!(parse_embed_memory_limit_mb("abc"), None);
+    }
 }
