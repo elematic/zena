@@ -3,6 +3,18 @@
 use anyhow::Result;
 use wasmtime::{Collector, Config, Engine, Inlining, Store};
 
+/// Maximum Wasm operand/call stack size per store (4 MiB).
+///
+/// Wasmtime's default 512 KiB can be exhausted by deep recursive passes on
+/// `aarch64` (Apple Silicon), where Cranelift stack frames are larger than
+/// on `x86_64`.
+pub const DEFAULT_MAX_WASM_STACK: usize = 4 * 1024 * 1024;
+
+/// Async fiber stack size for Wasmtime `run_concurrent` / `instantiate_async`
+/// calls (8 MiB). Must exceed [`DEFAULT_MAX_WASM_STACK`] with headroom for
+/// Rust host frames.
+pub const DEFAULT_ASYNC_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 /// The core-wasm part of the wasmtime `Config` every Zena host uses;
 /// [`component_config`] adds the Component Model on top, and `zenafx`
 /// adds its own component and graphics settings.
@@ -30,6 +42,8 @@ pub fn config(debug: bool) -> Config {
     config.compiler_inlining(if debug { Inlining::No } else { Inlining::Yes });
     config.wasm_wide_arithmetic(true);
     config.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
+    config.max_wasm_stack(DEFAULT_MAX_WASM_STACK);
+    config.async_stack_size(DEFAULT_ASYNC_STACK_SIZE);
     if std::env::var("ZENA_PROFILE").is_ok() {
         config.profiler(wasmtime::ProfilingStrategy::PerfMap);
     } else if !cfg!(windows) {
@@ -255,10 +269,28 @@ mod tests {
 
     #[test]
     fn host_configs_build_engines() -> Result<()> {
+        assert_eq!(DEFAULT_MAX_WASM_STACK, 4 * 1024 * 1024);
+        assert_eq!(DEFAULT_ASYNC_STACK_SIZE, 8 * 1024 * 1024);
+        assert!(DEFAULT_MAX_WASM_STACK < DEFAULT_ASYNC_STACK_SIZE);
         Engine::new(&config(false))?;
         Engine::new(&config(true))?;
         Engine::new(&component_config(false))?;
         Engine::new(&component_config(true))?;
+        Ok(())
+    }
+
+    #[test]
+    fn stack_settings_stay_cwasm_compatible() -> Result<()> {
+        // Stack sizes are runtime-only limits, so artifacts precompiled with
+        // default wasmtime stack settings deserialize on our raised-stack
+        // engine (and vice versa) without forcing a recompile.
+        let mut legacy = component_config(false);
+        legacy.max_wasm_stack(512 * 1024);
+        legacy.async_stack_size(2 * 1024 * 1024);
+        let legacy_engine = Engine::new(&legacy)?;
+        let current_engine = Engine::new(&component_config(false))?;
+        let precompiled = legacy_engine.precompile_module(b"(module)")?;
+        let _module = unsafe { wasmtime::Module::deserialize(&current_engine, &precompiled)? };
         Ok(())
     }
 
