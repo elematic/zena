@@ -1879,6 +1879,49 @@ an unbounded quantifier or a value that exists only for proofs
 ([Two kinds of condition](#two-kinds-of-condition)), and one that can
 be run may cost a pass over an array at every call.
 
+A condition can have no value. `div(total, n) >= 0` has none when `n`
+is 0, `values[i] > 0` has none when `i` is not an index of `values`,
+and a condition that calls a function has none when the call throws.
+What that means for a proof depends on whether the program computes
+the condition:
+
+- A build that runs a clause computes its condition, and the run stops
+  where the computing traps or throws. No run goes on past the clause
+  without a value for it. So an unmarked clause is proved when the
+  condition is true in every run that gets a value for it.
+- No build runs a `static` clause, and a release build runs no `debug`
+  one. A call of `share(total: i32, n: i32)`, which has
+  `static requires (div(total, n) >= 0)`, with `n` 0 goes on into the
+  body of `share`. So a `static` or `debug` clause is proved only when
+  the verifier shows two things: that the computing of the condition
+  gets to its end, and that the condition is true. `share(10, 0)` is
+  reported as a call that does not meet the clause.
+
+The body of `share` may then use both: past the clause, `n` is not 0.
+A `debug requires` is different: the body is not verified with it
+supposed, and in a release build nothing computes it. So the code
+after it is verified without anything that the computing of its
+condition would show. The same holds for the code after a `debug` or
+`static` clause that is not proved, and for an `old(e)` in such a
+clause: no build that leaves out the clause computes `e` when the
+function is entered.
+
+Only what can stop the computing has to be shown: a divisor that may
+be 0, an index that may be out of bounds, a reference that may be
+null, a call that may throw. A fact that is true whether or not the
+condition is computed is used as it is in any other proof. An array's
+length is not negative. A value whose type has no null is not null. A
+call that returns keeps what its callee ensures. So
+`static ensures (values.length >= 0)` is proved for a parameter
+`values: FixedArray<i32>`: the read of the length cannot trap, and no
+length is negative.
+
+As built, "the computing gets to its end" covers a division, an array
+read, a read through a reference whose type allows null, and a call
+whose body the verifier reads. A call whose body is not read is taken
+to return, as everywhere else. A cast that fails because the object
+is of another class is not modelled anywhere yet.
+
 ### What a build proves
 
 Every build proves the `static` conditions of the functions it

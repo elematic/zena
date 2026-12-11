@@ -92,6 +92,78 @@ the records (`#readClauseChecks`):
   is never assumed: a release build does not check it, and the
   function's own body cannot prove it.
 
+**A clause that the program may not run has to have a value**
+(`ClauseFormula`, `#translateBranch`). An instruction that traps
+narrows the path past it ("How a body becomes formulas"), and so does
+a call whose body is read. For an unmarked clause that is right: the
+program computes the condition, and a run stops where the computing
+traps. No build computes the condition of a `static` clause, and a
+release build computes no `debug` one. `test-files/static.zena` has
+`share`, with `static requires (div(total, n) >= 0)`: a call with `n`
+0 goes on into the body. So for a `static` or `debug` clause:
+
+- **The question is asked of the path to the check's first
+  instruction** (`IrClauseCheck.first`, kept in `#clauseBegan`), and
+  the clause holds when the path gets to the `br_if` with the
+  condition true. `sharedByNone` calls `share(10, 0)`, and the clause
+  is reported there as failing every time. With the path to the
+  `br_if` in the question, no run with `n` 0 gets to the check, and
+  the clause is proved.
+- **The path past a clause that is not supposed goes on from the
+  first instruction**, without what the condition's instructions
+  narrowed. `afterDebug` has `debug requires (div(10, n) > 0)` and
+  `ensures (result != 0)`, which is false in a release build.
+  `afterDebugLoop` is the same for an invariant.
+- **A `static requires` is supposed with its path**: every caller
+  proved that the computing gets to the `br_if`, so `share` is proved
+  to return a number that is not 0.
+- **An `old(e)` of such an `ensures` is handled the same way**
+  (`OldValue`). Lowering computes `e` at the function's entry
+  (`IrSources.olds`). The path past those instructions goes on from
+  where they start (`#pastOld`), and that their computing gets to its
+  end is part of what the clause has to hold. `afterOld` is the
+  fixture's. Lowering records an `old(e)` by its node and not by its
+  clause, so `#readClauseChecks` finds the clause by walking each
+  condition as lowering does.
+
+- **The question supposes every fact that is true whether or not the
+  condition is computed** (`#supposed`). Only what can stop the
+  computing has to be shown. Everything that `#grant` keeps is such a
+  fact ("When a failure is a real one"): a length is not negative, a
+  new object is none of the older ones, a call that returned kept its
+  callee's `ensures`. `lengthIsNatural` has
+  `static ensures (values.length >= 0)` and `halfIsBounded` has
+  `static ensures (half(n) <= 1000)`, where `half` ensures that. Both
+  were not proved while the question had only the path to the check's
+  first instruction. The facts wanted are the ones kept since that
+  instruction (`#supposedInClause`), and for an `old(e)` the ones kept
+  while `e` was computed (`OldValue.supposed`): the path to the first
+  instruction has the earlier ones already.
+- **That a call whose body was read returned is granted and is not
+  such a fact** (`#keepSupposed`, `#readBody`). `alwaysPositive` has
+  `static ensures (positive(n))`, and `positive` throws unless
+  `n > 0`. With the fact supposed, the clause is proved by reading the
+  body of `positive`.
+- **A value whose type has no null is not null**
+  (`#pastNullCheck`), which WebAssembly's validation holds every
+  instruction to. A read of a field, a length or an element still
+  narrows the path by "the reference is not null". For a value of
+  such a type that is also supposed, and `lengthIsNatural` needs it:
+  `values` is a parameter of type `FixedArray<i32>`. The fact is not
+  granted, though it is true of every run: granting it is left for a
+  change of its own. Granted, a failure past a read of `this.#field`
+  can no longer be avoided by a null `this`, so more failures are
+  certain. `zena verify` then reports three more faults on
+  `packages/smt` and on this package, each in a private method that
+  hands a width on to a callee which requires a range for it.
+- **A `ref_as_non_null`, and a `ref_cast` to a type without null,
+  narrow the path by "the reference is not null"**, as the
+  instructions trap otherwise. A cast that fails because the object
+  is of another class is still not modelled.
+
+A call in a condition whose body is not read is taken to return, as a
+call anywhere is.
+
 `Verifier` then asks the solver each question of a check. A clause is
 proved when every one is `Unsatisfiable`, and the first one with an
 answer is the failure reported.

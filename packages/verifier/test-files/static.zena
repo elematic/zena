@@ -1,6 +1,8 @@
 // `static` clauses, verified by test/verify_test.zena. No build checks
 // one when the program runs, so each has to be proved.
 
+import {div} from 'zena:math';
+
 export function clamp(n: i32, hi: i32): i32
   requires (hi >= 0)
   static ensures (result >= 0 && result <= hi)
@@ -73,7 +75,112 @@ export function countByTwos(limit: i32): i32
   return i;
 }
 
+// The condition divides by `n`, so it has no value when `n` is 0. No
+// build runs a `static` clause, so nothing stops a call with 0.
+function share(total: i32, n: i32): i32
+  static requires (div(total, n) >= 0)
+  ensures (n != 0)
+{
+  return n;
+}
+
+// False: `share(10, 0)` returns, and its `ensures` then fails. The
+// clause of `share` has to be reported here as not proved.
+export function sharedByNone(): i32 {
+  return share(10, 0);
+}
+
+// With 2 the condition has a value, and it is true.
+export function sharedByTwo(): i32 {
+  return share(10, 2);
+}
+
+// False as a claim about every call: for `n` = 0 the condition has no
+// value.
+export function echoed(n: i32): i32
+  static ensures (div(0, result) == 0)
+{
+  return n;
+}
+
+// False: a release build does not run the `debug` clause, so
+// `afterDebug(0)` gets to its `ensures` with 0.
+export function afterDebug(n: i32): i32
+  debug requires (div(10, n) > 0)
+  ensures (result != 0)
+{
+  return n;
+}
+
+// The same for a `debug` clause that is checked on the way: what
+// follows it may not rest on its division.
+export function afterDebugLoop(n: i32): i32
+  ensures (n != 0)
+{
+  var i = 0;
+  while (i < 1) debug invariant (div(10, n) != 11) {
+    i += 1;
+  }
+  return i;
+}
+
+// The same for a division inside `old(...)`, which is computed when the
+// function is entered.
+export function afterOld(n: i32): i32
+  static ensures (old(div(10, n)) != 11)
+  ensures (n != 0)
+{
+  return n;
+}
+
+// True: the divisor is not 0, so the `old` value can be computed.
+export function oldOfTwo(n: i32): i32
+  requires (n == 2)
+  static ensures (old(div(10, n)) == 5)
+{
+  return n;
+}
+
+// True. That a length is not negative is a fact of every array, which
+// the verifier supposes where the condition reads the length. It is
+// nothing the condition's computing has to get past.
+export function lengthIsNatural(values: FixedArray<i32>): i32
+  static ensures (values.length >= 0)
+{
+  return 0;
+}
+
+function half(n: i32): i32
+  ensures (result <= 1000)
+{
+  return if (n > 2000) 1000 else n >> 1;
+}
+
+// True. What `half` ensures is a fact of every call of it that returns.
+export function halfIsBounded(n: i32): i32
+  static ensures (half(n) <= 1000)
+{
+  return 0;
+}
+
+function positive(n: i32): boolean {
+  if (n <= 0) {
+    throw new Error('not positive');
+  }
+  return true;
+}
+
+// False for `n` = 0 and below: the call in the condition throws, so
+// the condition has no value.
+export function alwaysPositive(n: i32): i32
+  static ensures (positive(n))
+{
+  return n;
+}
+
 export function main(): i32 {
   return clamp(5, 3) + next(1) + nextBelowLimit(1) + twiceIsEven(2) + countExactly(3) +
-    countByTwos(4);
+    countByTwos(4) + sharedByNone() + sharedByTwo() + echoed(1) + afterDebug(1) +
+    afterDebugLoop(1) + afterOld(1) + oldOfTwo(2) + lengthIsNatural(new FixedArray<i32>(1, 0)) +
+    halfIsBounded(1) + alwaysPositive(1);
 }
