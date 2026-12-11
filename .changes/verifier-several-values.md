@@ -1,0 +1,6 @@
+## verifier
+
+### Added
+
+- The verifier reads the body of a function that returns several values, under the conditions that hold for any other function: the clause is not proved without the body, the call can run that function and no other, and the function is in a file being verified. Suppose `function bothOf(n: i32): inline (i32, i32) { return (n, n + 1); }`. For a function whose body is `let (low, high) = bothOf(3); return low + high;`, `ensures (result == 7)` is now proved, and the proof reads the body of `bothOf`. A function that returns `inline (true, T) | (false, _)` is read the same way.
+- After a `new` of a subclass that is written in the function being verified, the verifier knows what the initializer list of each class above the subclass gave a field, for classes in the files being verified. Suppose `Floor` has the field `var level: i32`, the constructor `new(start: i32) : level = start { if (this.level < 0) { this.level = 0; } }` and a method `reading()` that returns `this.level`, and `Raised` extends `Floor` with `new(start: i32) : super(start) {}`. Then `new Raised(3).reading() == 3` is now proved. That holds where a method of the class that declares the field reads it: a read through the subclass, `new Raised(3).level`, is not known yet (#1610).

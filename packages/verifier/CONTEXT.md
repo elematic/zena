@@ -586,14 +586,17 @@ for each rule about any other call.
     call's value, two calls of an `async` function that returns 3
     would both have the value 3, and so would be the same `Future`.
     `sameFuture` is the false clause that would then be proved.
-  - Every return in the body is a plain `ret` (`returnsPlainly`):
-    `#readBody` does not follow a tail call or a return of several
-    values. `<ctor-init>`, the function that the compiler makes from
-    a superclass's initializer list, returns one value for each
-    field. The function of a subclass's constructor calls it, and
-    this check refuses it until `#readBody` follows such a return.
-    `raisedIsThree` in `fields.zena` is the true clause that is not
-    proved because of this check.
+  - No return anywhere in the body is a tail call (`returnsPlainly`).
+    `ret_call` and `ret_call_ref` are the instructions for one: each
+    calls another function and returns what that call returns. No
+    instruction of the body has that result as its value, so
+    `#readBody` has nothing to hand the caller, and does not read
+    such a body. Lowering writes a tail call only in the functions
+    the compiler makes to pass a call on (an interface's trampoline,
+    the wrapper of a closure or of a decorated accessor), so this
+    refuses no function written in source. `#readBody` reads a body
+    whose returns are `ret` or `ret_multi` instructions. A
+    `ret_multi` returns a list of values.
 
   `zena verify` verifies the files of one package, so a function of
   another package is not read. A function's contract is its parameters
@@ -685,14 +688,39 @@ for each rule about any other call.
   thing differs (`Translator.readForCall`). The `Translator` for
   clauses is told that execution reaches the callee's return block,
   and does not work out how. The `Translator` that reads the body
-  follows the body's own paths, and at each `ret` instruction it
-  keeps a `Return`: the formula for "execution got here", the value
-  returned, and what each field holds there.
-- **The caller takes three things from those `Return`s.** The call's
-  value is the value returned (`returnedValue`). Each field and module
-  variable that the caller keeps track of holds what it held at the
-  return (`stateAtReturn`). "The call returned" is "execution got to
-  one of the `ret` instructions" (`returned`).
+  follows the body's own paths, and at each `ret` or `ret_multi`
+  instruction it keeps a `Return`: the formula for "execution got
+  here", the values returned (`valuesReturnedAt`), and what each
+  field holds there.
+- **The caller takes three things from those `Return`s.** The first
+  is the values returned (`returnedValues`): for a body whose returns
+  are `ret` instructions, the call's one value, and for a body whose
+  returns are `ret_multi` instructions, a list (next point). A body
+  can have several returns, so the value at each position is an
+  `ifThenElse` over the returns' formulas: the value of the return
+  that execution got to. Each
+  field and module variable that the caller keeps track of holds what
+  it held at the return (`stateAtReturn`). "The call returned" is
+  "execution got to one of those `ret` or `ret_multi` instructions"
+  (`returned`).
+- **A call of a function whose returns are `ret_multi` instructions
+  has no value of its own.** The caller reads each value with an
+  `mv_get` instruction, which names the call and the position of the
+  value in the list returned. `bothOf(n)` returns `(n, n + 1)` with a
+  `ret_multi`, and in `sumOfBoth` two `mv_get` instructions follow
+  the call. When the body is read, `#readBody` keeps the terms of
+  the values returned in a map whose key is the call's instruction
+  (`#returnedAt`). `#translateProjection` then gives each `mv_get`
+  of that call the term at the position that the `mv_get` names.
+  `sumOfBoth`, `halfOfEight` and `sumOfBothTwice` in
+  `bodies.zena` are proved that way, and `sumOfBothWrong` is a
+  failure that is certain. When the body is not read, an `mv_get`
+  has no term. Its value is then one new variable, made the first
+  time something reads it, as for any instruction without a term.
+  That variable is listed with the call (`#projections`,
+  `#keepResult`). So a clause that reads one of the values depends
+  on the call, and gets a further question that reads the callee's
+  body.
 - **The callee's clauses are still read** (`#readClauses`), after the
   body. Each `ensures` is then a formula about the value and the
   fields that the body gave. The caller supposes it, the same as when
@@ -791,13 +819,29 @@ for each rule about any other call.
   translation lists has that variable, because the body of `addThree`
   was read. So the question would depend on no call, and `addedThree`
   would get no third question.
-- **A superclass's initializers and constructor body are functions
-  the subclass's function calls** (`<ctor-init>`, `<ctor-body>`).
-  Where the body being verified has the `new` of the subclass, those
-  two calls are of the second level. `<ctor-body>` is read like any
-  other function: `raisedReading` is proved from what the statements
-  of `Floor`'s constructor body leave in `level`. `<ctor-init>` is
-  not read (`returnsPlainly`). A call that dispatches is never read,
+- **The initializer list and the constructor body of each class
+  above a subclass are functions that the subclass's function
+  calls** (`<ctor-init>`, `<ctor-body>`). A class's `<ctor-init>`
+  checks the constructor's `requires` and returns a list of values
+  with a `ret_multi`, also when the list has one value: one
+  for each field that the class declares, then the arguments of its
+  `super(...)` call. A class has a `<ctor-body>` only when its
+  constructor has a statement in its body or an `ensures`. The
+  subclass's function calls the `<ctor-init>` of every class above it
+  itself, the nearest first. It hands the nearest one the arguments
+  of its own `super(...)` call, and each one after that the
+  `super(...)` arguments that the one before returned. It then makes
+  the object with one `struct_new` and calls each `<ctor-body>`, the
+  topmost class's first. Because the subclass's function makes all of
+  those calls itself, they are all of the second level where the body
+  being verified has the `new` of the subclass, however many classes
+  are above the subclass. Both kinds of function are read like any
+  other. `raisedReading` is proved from what the
+  statements of `Floor`'s constructor body leave in `level`, and
+  `raisedIsThree` from what `Floor.<ctor-init>` returns for `level`.
+  `Lowest` extends `Lower`, which extends `Floor`: the proof of
+  `lowestIsThree` reads `Lower.<ctor-init>` and `Floor.<ctor-init>`.
+  A call that dispatches is never read,
   at either level. In `fields.zena`, the body of `Shape`'s
   constructor calls `describe`, and the subclass `Tagged` overrides
   `describe` to assign its field `count`. `taggedCount` says that
@@ -822,7 +866,10 @@ for each rule about any other call.
   prove it. The compiler records that accessor as a function of
   `zena:core/stringable.zena` and not of the file `Scored` is in
   (#1610; `dev/dump.zena` prints the file of each function), so
-  `#isVerified` refuses it and its body is not read.
+  `#isVerified` refuses it and its body is not read. The accessor of
+  an inherited field without `var` is recorded the same way
+  (`Lowest.get#step`), which is why `lowestStep` reads `step` through
+  `Lower.stepped()`, a method of the class that declares the field.
 - **The statements of a constructor's body are in its function.**
   `Doubled`'s body doubles a field with `var`, and the function has
   the instruction that assigns the field (`struct_set`).
@@ -962,9 +1009,16 @@ point below.
   (`#madeNew` in the view). They were there before it was. So a field
   without `var` does not hold its own object (`linkIsAnother`).
 
-Not done: the relation between a subclass's `super(...)` arguments
-and the superclass's fields (the value comes back through `mv.get`,
-which has no term), and output that says what each proof used,
+Not done in this view: that a superclass's field of a subclass's
+object holds what the subclass's `super(...)` call passed for it.
+`#pastAllocation` translates the subclass's function with every call
+known by its callee's clauses. So the value that the call of
+`<ctor-init>` returns for a superclass's field, which the function
+reads with an `mv_get`, is a new variable. That limits only what is
+supposed of an object that a function was handed. A function whose
+own body has the `new` of the subclass learns what `<ctor-init>`
+returned from its third question ("How a callee's body is read").
+Also not done: output that says what each proof used,
 constructors included (docs/design/verifier.md, "Open questions",
 "What a proof used").
 

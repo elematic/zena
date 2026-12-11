@@ -819,14 +819,44 @@ function isCall(op: IrOp) {
 
 /**
  * A return of a body that is read for a call: the formula for getting
- * to it, the value handed back (-1 for none), and the heap there.
+ * to it, the values handed back, and the heap there. A `ret` hands back
+ * one value or none, and a `ret_multi` one for each result of the
+ * function.
  */
 final class Return {
   reached: Term;
-  value: i32;
+  values: GrowableArray<i32>;
   heap: FixedArray<Term>;
 
-  new(this.reached, this.value, this.heap);
+  new(this.reached, this.values, this.heap);
+}
+
+/** The values the `ret` or `ret_multi` instruction `inst` of `body` hands back. */
+function valuesReturnedAt(body: IrBody, inst: i32) {
+  let values = new GrowableArray<i32>();
+  let a = body.a[inst];
+  if (body.op(inst) == IrOp.ret) {
+    if (a >= 0) {
+      values.push(a);
+    }
+    return values;
+  }
+  // A `ret_multi`'s operands are `[count, value…]`.
+  for (let index in 0..body.extra[a]) {
+    values.push(body.extra[a + 1 + index]);
+  }
+  return values;
+}
+
+/**
+ * The values a body that was read returned for a call, one for each
+ * result of the callee (`Translator.returnedValues`). `isKnown[index]`
+ * says whether `terms[index]` is one: a result with no term, such as a
+ * float, has none.
+ */
+final class ReturnedValues {
+  terms = new GrowableArray<Term>();
+  isKnown = new GrowableArray<boolean>();
 }
 
 /** The function the `call` instruction `inst` of `body` calls, when the call names one. */
@@ -847,15 +877,14 @@ function pathTo(path: GrowableArray<i32>, inst: i32) {
 
 /**
  * Whether every way `body` hands control back to its caller is a `ret`
- * of at most one value, which is what a translation that reads the
- * body for a call follows. A tail call and a return of several values
- * are not followed yet.
+ * or a `ret_multi`, which is what a translation that reads the body
+ * for a call follows. A tail call is not followed yet.
  */
 function returnsPlainly(body: IrBody): boolean {
   for (let block in body.blocks) {
     for (let inst in block.insts) {
       let op = body.op(inst);
-      if (op == IrOp.ret_multi || op == IrOp.ret_call || op == IrOp.ret_call_ref) {
+      if (op == IrOp.ret_call || op == IrOp.ret_call_ref) {
         return false;
       }
     }
@@ -1239,6 +1268,17 @@ final class Translator {
    */
   #readableCalls = new GrowableArray<ReadableCall>();
   /**
+   * For a call with several results: the `mv_get` instructions that
+   * each take one of them, by the call's instruction.
+   */
+  #projections = new HashMap<i32, GrowableArray<i32>>();
+  /**
+   * For a call whose callee's body was read: the values the body
+   * returned, by the call's instruction. An `mv_get` of the call takes
+   * its value from here (`#translateProjection`).
+   */
+  #returnedAt = new HashMap<i32, ReturnedValues>();
+  /**
    * Whether this is the translation of a callee's body that is read
    * for a call (`readForCall`), and the returns the walk reached.
    */
@@ -1344,7 +1384,7 @@ final class Translator {
   /**
    * Makes this the translation of a callee's body that is read for a
    * call (`#readBody`): `run` keeps each return the walk reaches, for
-   * `returned`, `returnedValue` and `stateAtReturn`. `path` is the way
+   * `returned`, `returnedValues` and `stateAtReturn`. `path` is the way
    * from the body being verified to the call (`ReadableCall.path`).
    */
   readForCall(path: GrowableArray<i32>): void {
@@ -1355,7 +1395,7 @@ final class Translator {
   /**
    * The calls of the body that was read, and of the bodies read at
    * calls of it, whose callees' bodies may be read and were not
-   * (`Translation.readable`). Asked for after `returnedValue`: a call's
+   * (`Translation.readable`). Asked for after `returnedValues`: a call's
    * result gets its unknown where something first reads it, which may
    * be the caller taking the value returned.
    */
@@ -1364,21 +1404,35 @@ final class Translator {
     return this.#result.readable;
   }
 
-  /** Moves the calls of this body that were kept to `Translation.readable`, each with its result's term. */
+  /**
+   * Moves the calls of this body that were kept to
+   * `Translation.readable`, each with the terms of its results.
+   */
   #keepReadable(): void {
     // A call's result gets its unknown where something first reads it,
-    // which may be after the call was translated.
+    // which may be after the call was translated. A call with several
+    // results has them in its `mv_get` instructions.
     for (let call in this.#readableCalls) {
       let inst = call.path[call.path.length - 1];
-      if (let (true, result) = this.#bits.get(inst)) {
-        call.unknowns.push(result);
-      }
-      if (let (true, result) = this.#references.get(inst)) {
-        call.unknowns.push(result);
+      this.#keepResult(call, inst);
+      if (let (true, projections) = this.#projections.get(inst)) {
+        for (let projection in projections) {
+          this.#keepResult(call, projection);
+        }
       }
       this.#result.readable.push(call);
     }
     this.#readableCalls.clear();
+  }
+
+  /** Adds the term of `value`, a result of `call`, to the call's unknowns, when it has one. */
+  #keepResult(call: ReadableCall, value: i32): void {
+    if (let (true, result) = this.#bits.get(value)) {
+      call.unknowns.push(result);
+    }
+    if (let (true, result) = this.#references.get(value)) {
+      call.unknowns.push(result);
+    }
   }
 
   /**
@@ -1395,26 +1449,51 @@ final class Translator {
   }
 
   /**
-   * The value the body returned: that of the return that was reached.
-   * Nothing when the body returns no value, or one with no term.
+   * The values the body returned: for each result of the function,
+   * that of the return that was reached. Empty when the walk reached
+   * no return, or when the body returns no value. A result is not
+   * known when one of the returns hands back a value with no term.
    */
-  returnedValue(): inline (true, Term) | (false, _) {
+  returnedValues(): ReturnedValues {
     let terms = this.#terms;
     let body = this.#body;
     let returns = this.#returns;
+    let values = new ReturnedValues();
     if (returns.length == 0) {
-      return (false, _);
+      return values;
     }
+    // Every return of a function hands back as many values as the
+    // function has results. One that does not is not read as a result.
+    var count = returns[0].values.length;
     for (let exit in returns) {
-      if (exit.value < 0 || termWidth(body.resultType(exit.value)) == 0) {
-        return (false, _);
+      if (exit.values.length < count) {
+        count = exit.values.length;
       }
     }
-    var value = this.#termOf(returns[0].value);
-    for (var index = 1; index < returns.length; index += 1) {
-      value = terms.ifThenElse(returns[index].reached, this.#termOf(returns[index].value), value);
+    let none = terms.booleanConstant(false);
+    for (let result in 0..count) {
+      var isKnown = true;
+      for (let exit in returns) {
+        let value = exit.values[result];
+        if (value < 0 || termWidth(body.resultType(value)) == 0) {
+          isKnown = false;
+        }
+      }
+      if (!isKnown) {
+        values.terms.push(none);
+        values.isKnown.push(false);
+        continue;
+      }
+      var value = this.#termOf(returns[0].values[result]);
+      for (var index = 1; index < returns.length; index += 1) {
+        value = terms.ifThenElse(
+          returns[index].reached, this.#termOf(returns[index].values[result]), value
+        );
+      }
+      values.terms.push(value);
+      values.isKnown.push(true);
     }
-    return (true, value);
+    return values;
   }
 
   /**
@@ -1685,8 +1764,8 @@ final class Translator {
         // A return, a throw and `unreachable` have no successors, and
         // the path ends there. A body read for a call hands its caller
         // what a return was reached with.
-        if (this.#isRead && op == IrOp.ret) {
-          this.#returns.push(new Return(reached, body.a[inst], this.#heap));
+        if (this.#isRead && (op == IrOp.ret || op == IrOp.ret_multi)) {
+          this.#returns.push(new Return(reached, valuesReturnedAt(body, inst), this.#heap));
         }
         this.#translateUnknownBranch(inst, reached);
       } else if (!isSet) {
@@ -3222,7 +3301,9 @@ final class Translator {
    * its returns are reached by the edges of its own blocks, and are not
    * taken as given. From that translation this body takes:
    *
-   * - the call's value: the value of the return that was reached;
+   * - the call's value: the value of the return that was reached. A
+   *   callee with several results hands back one value for each, and
+   *   each `mv_get` of the call takes its own (`#translateProjection`);
    * - the heap after the call: for each mutable field, module variable
    *   and array type both translations have a term for, what the body
    *   left there. Anything else stays as the callee's bound left it
@@ -3303,15 +3384,13 @@ final class Translator {
       }
     }
     this.#granted = terms.and(this.#granted, terms.implies(reached, seen.granted()));
-    if (let (true, value) = seen.returnedValue()) {
-      let width = termWidth(body.resultType(inst));
-      if (width != 0 && width == terms.width(value)) {
-        if (this.#isReference(inst)) {
-          this.#references[inst] = value;
-        } else {
-          this.#bits[inst] = value;
-        }
-      }
+    // A call with one result is its value. A call with several has an
+    // `mv_get` for each, which comes after the call
+    // (`#translateProjection`).
+    let returnedValues = seen.returnedValues();
+    this.#returnedAt[inst] = returnedValues;
+    if (returnedValues.terms.length == 1 && returnedValues.isKnown[0]) {
+      this.#takeValue(inst, returnedValues.terms[0]);
     }
     for (let call in seen.kept()) {
       this.#result.readable.push(call);
@@ -3539,6 +3618,10 @@ final class Translator {
     let a = body.a[inst];
     if (op == IrOp.call) {
       return this.#translateCall(inst, reached);
+    }
+    if (op == IrOp.mv_get) {
+      this.#translateProjection(inst);
+      return reached;
     }
     if (op == IrOp.const_i32) {
       this.#bits[inst] = terms.bitVectorConstant(a as i64, 32);
@@ -4543,6 +4626,50 @@ final class Translator {
 
   #isReference(value: i32): boolean {
     return isReferenceType(this.#body.resultType(value));
+  }
+
+  /**
+   * Makes `term` the term of `value`, when `value` is an integer or a
+   * reference of the term's width. Any other value keeps what it had.
+   */
+  #takeValue(value: i32, term: Term): void {
+    let width = termWidth(this.#body.resultType(value));
+    if (width == 0 || width != this.#terms.width(term)) {
+      return;
+    }
+    if (this.#isReference(value)) {
+      this.#references[value] = term;
+    } else {
+      this.#bits[value] = term;
+    }
+  }
+
+  /**
+   * An `mv_get`: one result of an instruction that has several. For a
+   * call whose callee's body was read, the result is the value the body
+   * returned (`#returnedAt`). For any other producer it is an unknown,
+   * made where something reads it.
+   *
+   * The instruction is also noted for its call (`#projections`): where
+   * the call may be read and was not, a question that uses one of its
+   * results depends on the call (`#keepReadable`).
+   */
+  #translateProjection(inst: i32): void {
+    let body = this.#body;
+    let producer = body.a[inst];
+    let index = body.b[inst];
+    if (let (true, projections) = this.#projections.get(producer)) {
+      projections.push(inst);
+    } else {
+      let projections = new GrowableArray<i32>();
+      projections.push(inst);
+      this.#projections[producer] = projections;
+    }
+    if (let (true, returned) = this.#returnedAt.get(producer)) {
+      if (index >= 0 && index < returned.terms.length && returned.isKnown[index]) {
+        this.#takeValue(inst, returned.terms[index]);
+      }
+    }
   }
 
   /** The reference that is no object. */

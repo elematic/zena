@@ -261,6 +261,9 @@ export function quarter(n: i32): i32
   - The function is not `async` and not a generator. A call of one
     returns before the body's statements run.
 
+  A function that returns several values, such as one declared to
+  return `inline (i32, i32)`, is read like any other.
+
   It reads the body only for a clause that it does not prove without
   the body, and only when the clause uses what the call returns or
   what the call may have written. There is one exception. Before the
@@ -459,6 +462,31 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   can undo the proof, and `zena verify` then reports the clause of
   `six` as not proved.
 
+  The function that the compiler makes for a subclass's constructor
+  does not contain the initializer lists and the body statements of
+  the constructors of the classes above the subclass. The compiler
+  makes two functions from each of those constructors, one for its
+  initializer list and one for the statements of its body, and the
+  subclass's function calls them. The verifier reads them by the
+  rules for a call inside a body that it reads. So it reads them
+  where the `new` of the subclass is written in the function being
+  verified, and not where the `new` is inside a function that it
+  calls. Suppose `Floor` has the field `var level: i32`, the
+  constructor
+  `new(start: i32) : level = start { if (this.level < 0) { this.level = 0; } }`
+  and a method `reading()` that returns `this.level`, and `Raised`
+  extends `Floor` with `new(start: i32) : super(start) {}`. The
+  function `raisedIsThree` returns `new Raised(3).reading()` and has
+  `ensures (result == 3)`. `zena verify --verbose` prints:
+
+  ```text
+  raisedIsThree: 'ensures (result == 3)' is proved. The proof read the body of 'Raised.<constructor>', 'Floor.<ctor-init>', 'Floor.<ctor-body>' and 'Floor.reading'.
+  ```
+
+  `Floor.<ctor-init>` is the function that the compiler made from
+  `Floor`'s initializer list, and `Floor.<ctor-body>` the one it made
+  from the statements of `Floor`'s constructor body.
+
   For a class of another package the verifier does not read the
   constructor. That package may change what its constructor stores in
   a release that changes none of the constructor's parameters or
@@ -638,33 +666,19 @@ report says when that may be the case.
   reports the clause as failing for that `n`. The report is wrong,
   since the call throws for that `n`. Once `mustBePositive` has
   `ensures (n > 0)`, the clause is proved either way.
-- **What a superclass's initializer list gives a `var` field of a new
-  object of a subclass.** The compiler makes two functions from the
-  superclass's constructor, one for its initializer list and one for
-  the statements of its body, and the subclass's constructor calls
-  both. The verifier may read the body of the second, by the rules
-  for a call inside a body that it reads. It cannot read the body of
-  the first yet: that function returns one value for each field, and
-  the verifier cannot yet read a body that returns several values.
-  Suppose `Floor` has the field `var level: i32`, the
-  constructor
-  `new(start: i32) : level = start { if (this.level < 0) { this.level = 0; } }`
-  and a method `reading()` that returns `this.level`, and `Raised`
-  extends `Floor`. Then `new Raised(start).reading() >= 0` is proved,
-  from the statements of the constructor's body.
-  `new Raised(3).reading() == 3` is true and is not proved: that
-  `level` started as 3 is not known. For what a caller should know of
-  such a field, write an `ensures` on the constructor of the class
-  that declares the field, here `Floor`. For a field of a class of
-  another package, the `ensures` on its constructor is all a caller
-  knows. A constructor of an extension class cannot have an `ensures`
-  yet (#933).
-- **An inherited `var` field read on the subclass.** The example
-  above reads `level` in a method of `Floor`. A read through the
-  subclass, such as `new Raised(3).level`, is a call of an accessor
-  that the compiler makes for `Raised`, and `zena verify` does not
-  read that accessor's body yet (#1610). So the value of such a read
-  is not known. That is also so when the subclass's constructor has
+- **What a constructor of a class of another package leaves in a
+  field**, beyond what the constructor's `ensures` clauses say. The
+  author of that package says what a caller should know of such a
+  field with an `ensures` on the constructor. One kind of constructor
+  cannot have an `ensures` yet: the constructor of an extension class
+  (#933).
+- **An inherited field read through the subclass.** Suppose `Raised`
+  extends `Floor`, and `Floor` declares the field `level` and a
+  method `reading()` that returns `this.level`. For a `Raised`, the
+  read `raised.level` is a call of an accessor that the compiler
+  makes for `Raised`, and `zena verify` does not read that accessor's
+  body yet (#1610). So the value of such a read is not known. That is
+  also so when `Raised`'s constructor has
   `ensures (this.level >= 0)`, because that condition calls the
   accessor too. Until that is fixed, read the field in a method of
   the class that declares it, as `reading()` does.

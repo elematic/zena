@@ -657,9 +657,9 @@ other in the body, and the third question may read its body.
 
 For example, `Scored` extends `Tally`, which declares `var count`,
 and `Scored`'s constructor has `ensures (this.count >= 0)`. A read of
-an inherited `var` field through the subclass is a call of an accessor
-that the compiler makes for the field, so this condition calls a
-function. Another function returns `new Scored(1, 2).count` and has
+an inherited field through the subclass, with `var` or without, is a
+call of an accessor that the compiler makes for the subclass, so this
+condition calls a function. Another function returns `new Scored(1, 2).count` and has
 `ensures (result >= 0)`. The second question about that clause reads
 the constructor's function. The call of the accessor is in that
 function, and the second question does not know what it returns. The
@@ -737,12 +737,26 @@ bodies each proof read.
 calls that "Which calls" above allows (`packages/verifier/CONTEXT.md`,
 "How a callee's body is read").
 
-Of those calls, three kinds are not read. Two are a call of an `async`
-function and a call of a generator. Such a call returns a `Future` or
-an iterator before the statements of the body run. So the value that
-the body returns is not the value of the call. The third is a call of
-the function that the compiler makes from a superclass's initializer
-list, which "Constructors" below describes.
+Of those calls, two kinds that a programmer can write are not read: a
+call of an `async` function and a call of a generator. Such a call
+returns a `Future` or an iterator before the statements of the body
+run. So the value that the body returns is not the value of the call.
+
+One more kind is not read, and no function written in source is of
+that kind. The compiler makes small functions that only pass a call
+on to another function, such as the function behind a closure. Such a
+function returns with a tail call: it calls the other function and
+returns what that call returns. The verifier does not read the body
+of a function that returns that way.
+
+A function that returns several values is read like any other. One
+that is declared to return `inline (i32, i32)` is such a function, and
+so is the function that the compiler makes from a superclass's
+initializer list, which "Constructors" below describes. Suppose
+`bothOf(n)` is declared to return `inline (i32, i32)` and its body is
+`return (n, n + 1);`. After `let (low, high) = bothOf(3);`, where the
+body of `bothOf` is read for the call, the verifier knows that `low`
+is 3 and `high` is 4.
 
 A clause gets its second and third question whatever its marker:
 `static`, `debug` or none. Whether an unmarked clause should get them
@@ -814,24 +828,65 @@ field.
 
 For a class with a superclass, the function does not hold the
 superclass's part. The compiler makes two more functions from the
-superclass's constructor, one for its initializer list and one for
-the statements of its body, and the subclass's function calls them.
-Those calls are one level further down, so the third question is the
-first that can read them.
+constructor of each class above: one for its initializer list and one
+for the statements of its body. Call the first the class's
+initializer function and the second its body function. In a report
+their names are `Floor.<ctor-init>` and `Floor.<ctor-body>` for a
+class `Floor`. An initializer function checks the constructor's
+`requires` clauses and returns a list of values: what the initializer
+list gives each field that the class declares, and then the arguments
+of its `super(...)` call, when the class has a superclass of its own.
+In the compiler's output it is a function that returns several
+values, also when the list has one value. A body function runs the
+statements of the constructor's body and then checks the
+constructor's `ensures` clauses. The compiler makes one only for a
+constructor that has a statement in its body or an `ensures` clause.
 
-The function for the statements of the superclass's constructor body
-is read like any other. The function for the superclass's initializer
-list is not read yet. That function returns one value for each field
-of the superclass, and the verifier cannot yet read a body that
-returns several values. Past a call of that function the verifier
-supposes the `requires` clauses of the superclass's constructor,
-which the function checks, and forgets what the function may write
-([What a call may write](#what-a-call-may-write)). So what a
-superclass's initializer list gives a field is not known to a caller
-of the subclass's constructor, unless an `ensures` of the superclass's
-constructor says it. The function for the statements of the body
-checks those `ensures` clauses, so the verifier has them at its call
-without reading it.
+The subclass's function calls those functions itself, for every class
+above it. Suppose `Lowest` extends `Lower`, which extends `Floor`.
+The function of `Lowest`'s constructor computes the values of
+`Lowest`'s own fields. It calls `Lower`'s initializer function, which
+returns the values of `Lower`'s fields and the arguments of `Lower`'s
+`super(...)` call. It hands those arguments to `Floor`'s initializer
+function, which returns the values of `Floor`'s fields. It makes the
+object from all of those values. Then it calls the body functions,
+`Floor`'s first and `Lower`'s after it. All of those calls are
+instructions of the function of `Lowest`'s constructor, however many
+classes are above `Lowest`. So for a function in which `new Lowest(1)`
+is written, the `new` is a call of level one and each of those calls
+is of level two, and the third question is the first that can read
+them.
+
+Both kinds of function are read like any other. Suppose `Floor` has
+the field `var level: i32`, a method `reading()` that returns
+`this.level`, and the constructor
+
+```zena
+new(start: i32) : level = start {
+  if (this.level < 0) {
+    this.level = 0;
+  }
+}
+```
+
+and `Raised` extends `Floor` with `new(start: i32) : super(start) {}`.
+A function returns `new Raised(3).reading()` and has
+`ensures (result == 3)`. The second question about that clause reads
+the function of `Raised`'s constructor, in which the value for
+`level` is what a call of `Floor`'s initializer function returned.
+The third question reads the body of that initializer function, which
+returns its argument, 3. It also reads `Floor`'s body function, whose
+statements do not assign `level` when it holds 3. The clause is
+proved.
+
+The body of an initializer function or of a body function is not read
+for a call of level three, which is what its call is when the `new`
+of the subclass is itself inside a callee's body. It is also not read
+when the class that the function was made from is in another
+package. Such a call is known the way any call whose body is not read
+is known: past it the verifier supposes the clauses that the function
+checks, and forgets what the function may write
+([What a call may write](#what-a-call-may-write)).
 
 **What other verifiers do.**
 
@@ -2582,8 +2637,7 @@ rules were considered:
     standard collections; bounded quantifiers over arrays.
 12. Reading a callee's body for a clause that is not proved without
     it: every call that can run only one function, at two levels,
-    which is built; then the function made from a superclass's
-    initializer list, which returns several values.
+    which is built.
 
 Steps 1 and 2 need nothing from the compiler. Steps 3 and 9 depend on
 work in the compiler's lowering.

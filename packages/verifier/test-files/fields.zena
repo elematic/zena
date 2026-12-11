@@ -411,9 +411,9 @@ export function raisedReading(start: i32): i32
   return new Raised(start).reading();
 }
 
-// True, and not proved yet. `Floor`'s initializer list is a function
-// too, and it returns several values, which the verifier does not
-// follow. So what the list gave `level` is not known.
+// `Floor`'s initializer list is a function too. It returns a value for
+// each field that `Floor` declares, and `Raised`'s constructor calls
+// it. Its body says that the list gave `level` the argument.
 export function raisedIsThree(): i32
   ensures (result == 3)
 {
@@ -635,6 +635,48 @@ export function boxedN(): i32
   return new Boxed(21).n;
 }
 
+// False every time: the initializer list gave `level` 3, and the
+// statements of the constructor's body leave a 3 alone.
+export function raisedIsFour(): i32
+  ensures (result == 4)
+{
+  return new Raised(3).reading();
+}
+
+class Lower extends Floor {
+  step: i32;
+
+  new(start: i32) : step = start + 1, super(start + 2) {}
+
+  stepped(): i32 {
+    return this.step;
+  }
+}
+
+final class Lowest extends Lower {
+  new(start: i32) : super(start) {}
+}
+
+// `Lowest`'s constructor calls the function of `Lower`'s initializer
+// list, which returns what the list gives `step` and the argument for
+// `Floor`'s constructor, and then the function of `Floor`'s list
+// itself. So both calls are of the second level, however many classes
+// are in between.
+export function lowestIsThree(): i32
+  ensures (result == 3)
+{
+  return new Lowest(1).reading();
+}
+
+// The same for a field that `Lower` declares. The field is read in a
+// method of `Lower`: a read through `Lowest` is a call of an accessor
+// that `zena verify` does not read yet (#1610).
+export function lowestStep(): i32
+  ensures (result == 2)
+{
+  return new Lowest(1).stepped();
+}
+
 export function main(): i32 {
   let counter = new Counter(0, 10);
   counter.increment();
@@ -651,5 +693,6 @@ export function main(): i32 {
     clampedSmall(1) + talliedCount(1) + emptyCount() + scoredCount(1, 2) + scoredBonus(1, 2) +
     scaledWidth() + twiceFirst() + twiceSecond() + boxedN() + probeCount() + doubledIsSix() +
     lastDoubled(2) + scaledIsSix() + wrappedWidth() + madeAndWrong(1) + secondOfTwo() +
-    labelledN() + raisedReading(1) + raisedIsThree();
+    labelledN() + raisedReading(1) + raisedIsThree() + raisedIsFour() + lowestIsThree() +
+    lowestStep();
 }
