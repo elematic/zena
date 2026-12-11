@@ -159,6 +159,24 @@ export final class ClauseCheck {
   );
 }
 
+/**
+ * A fact about a loop's variables that the translation proposes and no
+ * clause states: that a variable is never below the value it entered
+ * the loop with, say (`Translator.#proposeLoopFacts`). It is asked about
+ * as a written invariant is, by induction over the loop's turns, and
+ * the formulas past the loop's header suppose it only where
+ * `established` is true. A caller that has proved the fact asks its
+ * later questions with that variable supposed true. No proof rests on
+ * a fact that is not proved, so a proposal that is wrong costs its
+ * questions and nothing else (`Verifier.#settleLoopFacts`).
+ */
+export final class LoopFact {
+  questions: GrowableArray<Question>;
+  established: Term;
+
+  new(this.questions, this.established);
+}
+
 /** A value of the body that a source variable names, for reports. */
 export final class NamedValue {
   name: String;
@@ -305,6 +323,12 @@ export final class Translation {
    */
   bodiesRead = new GrowableArray<String>();
   checks = new GrowableArray<ClauseCheck>();
+  /**
+   * The facts about loops that the translation proposes. Every
+   * translation of a body has the same ones in the same order, as it
+   * has the same checks: they are read off the body's instructions.
+   */
+  loopFacts = new GrowableArray<LoopFact>();
   named = new GrowableArray<NamedValue>();
   /** The reference parameters that source variables name, for reports. */
   objects = new GrowableArray<NamedValue>();
@@ -1058,10 +1082,14 @@ final class Loop {
   new(this.header, this.isMember);
 }
 
-/** Where a body checks a loop's invariant, kept until every edge of the loop is known. */
+/**
+ * Where a body checks a loop's invariant, kept until every edge of the
+ * loop is known. A fact that the translation proposes for a loop
+ * (`LoopFact`) is kept the same way, as a check at the start of the
+ * loop's header.
+ */
 final class InvariantCheck {
-  clause: ContractClause;
-  /** The loop's header, as lowering recorded it (`IrClauseCheck.header`). */
+  /** The loop's header: for a clause, as lowering recorded it (`IrClauseCheck.header`). */
   header: i32;
   /** True when execution reaches the check, in a turn of the loop. */
   reached: Term;
@@ -1072,7 +1100,68 @@ final class InvariantCheck {
   /** What was granted when the walk reached the check (`Question.granted`). */
   granted: Term;
 
-  new(this.clause, this.header, this.reached, this.holds, this.questions, this.granted);
+  new(this.header, this.reached, this.holds, this.questions, this.granted);
+}
+
+/**
+ * The most facts proposed for one loop. When a clause needs the facts
+ * of its body, each fact costs a question for every edge into its
+ * loop's header, in each round (`Verifier.#settleLoopFacts`).
+ */
+let MAX_LOOP_FACTS = 16;
+
+/**
+ * How the turns of a loop change one of its variables, as far as the
+ * instructions show (`Translator.#stepOf`).
+ */
+enum Step {
+  /** No turn changes it. */
+  Same,
+  /** A turn adds a constant above zero, or leaves it alone. */
+  Up,
+  /** A turn subtracts a constant above zero, or leaves it alone. */
+  Down,
+  /** Anything else. */
+  Unknown,
+}
+
+/** The step of a variable that takes `a` on one way through a turn and `b` on another, or `a` and then `b`. */
+function bothSteps(a: Step, b: Step) {
+  if (a == b || b == Step.Same) {
+    return a;
+  }
+  if (a == Step.Same) {
+    return b;
+  }
+  return Step.Unknown;
+}
+
+/**
+ * A condition proposed for a loop (`Translator.#loopCandidates`): the
+ * loop's variable `variable`, a parameter of its header, is not above a
+ * bound, or not below it. The bound is a constant, or the instruction
+ * `bound` of a block outside the loop.
+ */
+final class Candidate {
+  variable: i32;
+  /** The instruction that computes the bound, or -1 for a constant. */
+  bound: i32;
+  isConstant: boolean;
+  constant: i64;
+  /** Whether the variable is not above the bound. Otherwise it is not below it. */
+  isUpper: boolean;
+  /** Whether the two are compared as signed numbers. */
+  isSigned: boolean;
+
+  new(this.variable, this.bound, this.isConstant, this.constant, this.isUpper, this.isSigned);
+
+  isSameAs(other: Candidate): boolean {
+    return this.variable == other.variable && this.bound == other.bound &&
+      this.isConstant == other.isConstant &&
+      this.constant == other.constant &&
+      this.isUpper == other.isUpper &&
+      this.isSigned == other.isSigned;
+  }
 }
 
 final class Translator {
@@ -1733,6 +1822,9 @@ final class Translator {
     }
     this.#bindParameters(block);
     this.#enterHeap(block);
+    if (this.#isLoopHeader[block] && this.#view == null) {
+      reached = this.#proposeLoopFacts(this.#loopOf(block), reached);
+    }
     this.#supposedMade.clear();
     let sites = this.#sites;
     for (let inst in body.blocks[block].insts) {
@@ -1977,7 +2069,7 @@ final class Translator {
         // An invariant gets its questions when the loop's edges are all
         // known.
         this.#invariants.push(
-          new InvariantCheck(clause, record.header, reached, holds, questions, this.#granted)
+          new InvariantCheck(record.header, reached, holds, questions, this.#granted)
         );
       }
       this.#addEdge(
@@ -2768,6 +2860,355 @@ final class Translator {
     let loop = new Loop(header, isMember);
     this.#loops[header] = loop;
     return loop;
+  }
+
+  /**
+   * Proposes facts about the variables of `loop`, at the start of its
+   * header, and returns the formula for going on from there: `reached`,
+   * and each fact where its own variable says it is proved
+   * (`LoopFact.established`).
+   *
+   * A fact is a condition over the header's parameters, which stand for
+   * the loop's variables at the start of any turn. It gets its
+   * questions with the written invariants (`#askAboutInvariants`), as a
+   * check at the start of the header, and nothing rests on it until
+   * every one of them has no answer. So what is proposed here decides
+   * what the verifier can prove without a written invariant, and never
+   * whether a proof is sound.
+   *
+   * Only the body being verified gets them. The loops of a callee's
+   * body that is read keep unknown variables: the questions would have
+   * to be asked for each call of it.
+   */
+  #proposeLoopFacts(loop: Loop, reached: Term): Term {
+    let terms = this.#terms;
+    var supposing = reached;
+    for (let candidate in this.#loopCandidates(loop)) {
+      let holds = this.#candidateTerm(candidate);
+      // A variable made for a question (block -1) is the same in every
+      // turn of a loop: whether a fact is proved does not change.
+      let number = this.#result.loopFacts.length;
+      let established = this.#unknown(`found ${number}`, Sort.boolean(), -1);
+      let questions = new GrowableArray<Question>();
+      this.#result.loopFacts.push(new LoopFact(questions, established));
+      // The check is at `reached`, the header's formula with no fact
+      // in it, and not at `supposing`. A fact's question about a turn
+      // rewrites the check for the turn's end (`#afterEdge`). With
+      // `supposing` it would then suppose the other facts at the
+      // turn's end, and the facts are proved together
+      // (`Verifier.#settleLoopFacts`): two false ones could each be
+      // proved from the other.
+      this.#invariants.push(
+        new InvariantCheck(loop.header, reached, holds, questions, this.#granted)
+      );
+      supposing = terms.and(supposing, terms.implies(established, holds));
+    }
+    return supposing;
+  }
+
+  /**
+   * The conditions proposed for `loop`, each over one of its header's
+   * integer parameters. Which ones a variable gets depends on how the
+   * loop's turns change it (`#stepOf`):
+   *
+   * - A variable that a turn adds a constant above zero to, or leaves
+   *   alone, is not below the value it had when the loop was entered.
+   *   For each comparison in the loop between it and a value that no
+   *   turn changes, a constant or a value from outside the loop, it is
+   *   not above that value, signed or unsigned as the comparison is. A
+   *   loop that goes on while `i < limit` and adds one keeps
+   *   `i <= limit`, when it began with it.
+   * - A variable that a turn subtracts such a constant from, or leaves
+   *   alone, gets the same two with "below" and "above" exchanged.
+   * - A variable that no turn changes gets all four, and any other
+   *   variable none.
+   *
+   * The conditions about the value at entry are only for a loop that
+   * one edge enters: with several, the value differs by edge.
+   *
+   * What is left out is what a turn would break, as far as the
+   * instructions show. The verifier first asks about a clause with
+   * every condition proposed here supposed (`Verifier.#askIn`). A
+   * condition that is false cuts paths off, and a clause on such a path
+   * then looks proved until the conditions are asked about, which costs
+   * the solver a run of a whole turn for each one that fails.
+   *
+   * They are read off the instructions, and two are the same one by
+   * their instructions and not by their terms. A value from outside the
+   * loop can be a call's result, whose term differs between a
+   * translation that reads the callee's body and one that does not. So
+   * every translation of the body proposes the same conditions in the
+   * same order (`Translation.loopFacts`), at most `MAX_LOOP_FACTS` for
+   * a loop.
+   */
+  #loopCandidates(loop: Loop): GrowableArray<Candidate> {
+    let body = this.#body;
+    let found = new GrowableArray<Candidate>();
+    let parameters = body.blocks[loop.header].params;
+    // The loop's variables that are integers.
+    let variables = new HashSet<i32>();
+    for (let parameter in parameters) {
+      let type = body.resultType(parameter);
+      if (integerWidth(type) != 0 && !isReferenceType(type)) {
+        variables.add(parameter);
+      }
+    }
+    if (variables.size == 0) {
+      return found;
+    }
+    let steps = new HashMap<i32, Step>();
+    for (let index in 0..parameters.length) {
+      let parameter = parameters[index];
+      if (!variables.has(parameter)) {
+        continue;
+      }
+      let step = this.#stepOf(loop, index);
+      steps[parameter] = step;
+      if (loop.entryEdgeCount == 1 && step != Step.Unknown) {
+        let entered = body.extra[this.#edgeArguments[loop.header][0] + index];
+        if (step != Step.Down) {
+          this.#addCandidate(found, loop, parameter, entered, false, true);
+        }
+        if (step != Step.Up) {
+          this.#addCandidate(found, loop, parameter, entered, true, true);
+        }
+      }
+    }
+    for (let block in 0..body.blocks.length) {
+      if (!loop.isMember[block]) {
+        continue;
+      }
+      for (let inst in body.blocks[block].insts) {
+        let operation = operationOf(body.op(inst));
+        let isSigned = operation == Operation.LessSigned ||
+          operation == Operation.LessOrEqualSigned || operation == Operation.GreaterSigned ||
+          operation == Operation.GreaterOrEqualSigned;
+        let isUnsigned = operation == Operation.LessUnsigned ||
+          operation == Operation.LessOrEqualUnsigned || operation == Operation.GreaterUnsigned ||
+          operation == Operation.GreaterOrEqualUnsigned;
+        if (!isSigned && !isUnsigned) {
+          continue;
+        }
+        let a = body.a[inst];
+        let b = body.b[inst];
+        var variable = -1;
+        var other = -1;
+        if (variables.has(a)) {
+          variable = a;
+          other = b;
+        } else if (variables.has(b)) {
+          variable = b;
+          other = a;
+        } else {
+          continue;
+        }
+        let step = steps[variable];
+        if (step == Step.Unknown) {
+          continue;
+        }
+        if (step != Step.Down) {
+          this.#addCandidate(found, loop, variable, other, true, isSigned);
+        }
+        if (step != Step.Up) {
+          this.#addCandidate(found, loop, variable, other, false, isSigned);
+        }
+      }
+    }
+    return found;
+  }
+
+  /**
+   * How the turns of `loop` change the header's parameter number
+   * `index`: the steps of the arguments that the edges back to the
+   * header hand it, taken together.
+   */
+  #stepOf(loop: Loop, index: i32): Step {
+    let body = this.#body;
+    let parameter = body.blocks[loop.header].params[index];
+    let known = new HashMap<i32, Step>();
+    var step = Step.Same;
+    for (let block in 0..body.blocks.length) {
+      if (!loop.isMember[block]) {
+        continue;
+      }
+      for (let successor in body.successors(this.#terminatorOf(block))) {
+        if (successor.target == loop.header) {
+          let argument = body.extra[successor.argStart + index];
+          step = bothSteps(step, this.#stepTo(loop, parameter, argument, known));
+        }
+      }
+    }
+    return step;
+  }
+
+  /**
+   * How `value` differs from `parameter`, a parameter of `loop`'s
+   * header, in the turn that computes it: the parameter itself, a
+   * constant added to or subtracted from such a value, or a parameter
+   * of another block of the loop whose every argument is such a value.
+   * Anything else is `Step.Unknown`.
+   *
+   * `known` has the values looked at, and a value still being looked at
+   * is in it as `Step.Same`. A variable that a loop inside this one
+   * changes is a parameter of that loop's header, which is one of its
+   * own arguments' sources. Counting it as unchanged there gives the
+   * step of the other arguments, which is the step of the whole.
+   */
+  #stepTo(loop: Loop, parameter: i32, value: i32, known: HashMap<i32, Step>): Step {
+    if (value == parameter) {
+      return Step.Same;
+    }
+    if (let (true, step) = known.get(value)) {
+      return step;
+    }
+    known[value] = Step.Same;
+    let step = this.#stepComputed(loop, parameter, value, known);
+    known[value] = step;
+    return step;
+  }
+
+  #stepComputed(loop: Loop, parameter: i32, value: i32, known: HashMap<i32, Step>): Step {
+    let body = this.#body;
+    let block = this.#definingBlock[value];
+    if (!loop.isMember[block]) {
+      return Step.Unknown;
+    }
+    let parameters = body.blocks[block].params;
+    for (let index in 0..parameters.length) {
+      if (parameters[index] != value) {
+        continue;
+      }
+      if (block == loop.header) {
+        // Another variable of the loop.
+        return Step.Unknown;
+      }
+      var step = Step.Same;
+      for (let source in 0..body.blocks.length) {
+        if (!loop.isMember[source]) {
+          continue;
+        }
+        for (let successor in body.successors(this.#terminatorOf(source))) {
+          if (successor.target == block) {
+            let argument = body.extra[successor.argStart + index];
+            step = bothSteps(step, this.#stepTo(loop, parameter, argument, known));
+          }
+        }
+      }
+      return step;
+    }
+    let operation = operationOf(body.op(value));
+    if (operation != Operation.Add && operation != Operation.Subtract) {
+      return Step.Unknown;
+    }
+    let a = body.a[value];
+    let b = body.b[value];
+    var from = a;
+    var constant: i64 = 0;
+    if (let (true, right) = this.#constantOf(b)) {
+      constant = if (operation == Operation.Add) right else 0 - right;
+    } else if (operation == Operation.Add) {
+      if (let (true, left) = this.#constantOf(a)) {
+        from = b;
+        constant = left;
+      } else {
+        return Step.Unknown;
+      }
+    } else {
+      return Step.Unknown;
+    }
+    let before = this.#stepTo(loop, parameter, from, known);
+    if (constant == 0) {
+      return before;
+    }
+    return bothSteps(before, if (constant > 0) Step.Up else Step.Down);
+  }
+
+  /** The constant that the instruction `value` is, when it is one. */
+  #constantOf(value: i32): inline (true, i64) | (false, _) {
+    let body = this.#body;
+    let op = body.op(value);
+    if (op == IrOp.const_i32) {
+      return (true, body.a[value] as i64);
+    }
+    if (op == IrOp.const_i64) {
+      return (true, body.constI64[body.a[value]]);
+    }
+    return (false, _);
+  }
+
+  /**
+   * Adds to the conditions proposed for `loop` that its variable
+   * `variable` is not above the value `bound`, or not below it. Nothing
+   * is added when a turn of the loop can change `bound`, when the
+   * condition is there already, or when the loop has enough.
+   *
+   * No turn changes a constant, or an integer that a block outside the
+   * loop computes.
+   */
+  #addCandidate(
+    found: GrowableArray<Candidate>,
+    loop: Loop,
+    variable: i32,
+    bound: i32,
+    isUpper: boolean,
+    isSigned: boolean,
+  ): void {
+    let body = this.#body;
+    var isConstant = false;
+    var constant: i64 = 0;
+    if (let (true, value) = this.#constantOf(bound)) {
+      isConstant = true;
+      constant = value;
+    } else {
+      let type = body.resultType(bound);
+      if (
+        loop.isMember[this.#definingBlock[bound]] || integerWidth(type) == 0 ||
+        isReferenceType(type)
+      ) {
+        return;
+      }
+    }
+    // Two instructions for one constant are one bound.
+    let candidate = new Candidate(
+      variable, if (isConstant) -1 else bound, isConstant, constant, isUpper, isSigned
+    );
+    if (found.length >= MAX_LOOP_FACTS) {
+      return;
+    }
+    for (let other in found) {
+      if (other.isSameAs(candidate)) {
+        return;
+      }
+    }
+    found.push(candidate);
+  }
+
+  /**
+   * The condition `candidate` as a term. A constant written in the loop
+   * is an instruction of one of its blocks, which the walk has not
+   * reached when the loop's header is translated, so a constant's term
+   * is made here.
+   */
+  #candidateTerm(candidate: Candidate): Term {
+    let terms = this.#terms;
+    let variable = this.#bitsOf(candidate.variable);
+    let bound = if (candidate.isConstant) {
+      terms.bitVectorConstant(candidate.constant, this.#widthOf(candidate.variable))
+    } else {
+      this.#bitsOf(candidate.bound)
+    };
+    if (candidate.isSigned) {
+      return if (candidate.isUpper) {
+        terms.signedLessOrEqual(variable, bound)
+      } else {
+        terms.signedGreaterOrEqual(variable, bound)
+      };
+    }
+    return if (candidate.isUpper) {
+      terms.unsignedLessOrEqual(variable, bound)
+    } else {
+      terms.unsignedGreaterOrEqual(variable, bound)
+    };
   }
 
   /**

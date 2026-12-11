@@ -268,12 +268,70 @@ export let tests = suite('zena-lang:verifier', () => {
   });
 
   test('what a loop leaves in a variable is not', async () => {
-    let verifier = await verified('ensures.zena');
-    let result = resultFor(verifier, 'countExactly');
+    // What relates two variables of a loop is not among the conditions
+    // the verifier proposes for it.
+    let verifier = await verified('loops.zena');
+    let result = resultFor(verifier, 'sumOfOnesFound');
     isTrue(result.verdict == Verdict.NotProved);
     // The clause is true. The report says the example may not be real.
     isFalse(result.isExact);
     isTrue(result.describe().contains('what a loop leaves in its variables'));
+  });
+
+  test('a bound that a loop keeps is found without an invariant', async () => {
+    // `i <= limit`, from the loop's own test.
+    isTrue(resultFor(await verified('ensures.zena'), 'countExactly').verdict == Verdict.Proved);
+    let verifier = await verified('loops.zena');
+    isTrue(resultFor(verifier, 'countFound').verdict == Verdict.Proved);
+    // `i >= 0`, for a counter that goes down to the 0 it is compared
+    // with.
+    isTrue(resultFor(verifier, 'countDownFound').verdict == Verdict.Proved);
+  });
+
+  test('a bound that a loop does not keep is not relied on', async () => {
+    let verifier = await verified('loops.zena');
+    // A turn that adds 2 does not keep `i <= limit`.
+    let byTwos = resultFor(verifier, 'countByTwosFound');
+    isTrue(byTwos.verdict == Verdict.NotProved);
+    isFalse(byTwos.isExact);
+    // Nothing requires `limit >= 0`, so `i <= limit` is false when the
+    // loop begins.
+    isTrue(resultFor(verifier, 'fromZeroFound').verdict == Verdict.NotProved);
+  });
+
+  test('a counter is not below the value it began with', async () => {
+    let verifier = await verified('loops.zena');
+    // In a `while` loop, a `for` loop and a loop over a range, the
+    // callee requires `index >= 0` of the counter.
+    for (let caller in ['indexesFound', 'forIndexesFound', 'rangeIndexesFound']) {
+      let calls = callResults(verifier, caller);
+      equal(calls.length, 1);
+      isTrue(calls[0].verdict == Verdict.Proved, caller);
+    }
+    // The inner loop's question about `row` rests on what the outer
+    // loop keeps of it.
+    let nested = callResults(verifier, 'nestedFound');
+    equal(nested.length, 2);
+    isTrue(nested[0].verdict == Verdict.Proved);
+    isTrue(nested[1].verdict == Verdict.Proved);
+  });
+
+  test('a fact of a loop that rests on a fact of a loop inside it is proved', async () => {
+    // The outer loop's turn ends with the inner loop's `tally`. The
+    // facts of both loops are asked about with each other supposed.
+    isTrue(resultFor(await verified('loops.zena'), 'tallyFound').verdict == Verdict.Proved);
+  });
+
+  test('the facts proposed for a loop are read off its instructions', async () => {
+    let translations = new Translations();
+    await lower('loops.zena', translations);
+    // A turn adds 1 to `i`. So `i` is not below the 0 it began with,
+    // and not above the `limit` that the loop's test compares it with.
+    equal(translations.byName['countFound'].loopFacts.length, 2);
+    // `sum` and `i` each get the first, and `i` the second.
+    equal(translations.byName['sumOfOnesFound'].loopFacts.length, 3);
+    // No loop, no facts.
+    equal(translations.byName['takesIndex'].loopFacts.length, 0);
   });
 
   test('an invariant that holds on entry and after every turn is proved', async () => {

@@ -286,7 +286,8 @@ verifier treats them as unknown values at the header and assumes the
 loop's invariants about them. It proves the `static` invariants on the
 edge that enters the loop and on each edge that branches back.
 Everything a loop does to its variables is therefore known only
-through its invariants:
+through its invariants, written or found by the verifier
+([Loop facts the verifier finds](#loop-facts-the-verifier-finds)):
 
 ```zena
 function countTo(limit: i32): i32
@@ -305,10 +306,15 @@ After the loop the verifier knows `i <= limit` from the invariant and
 `!(i < limit)` from the exit, which give `i == limit`. Without the
 invariant it would know only the second.
 
-A range loop needs no invariant for its index: in the body of
-`for (let i in lo..hi)` the verifier assumes `lo <= i && i < hi`. The
-same can hold for a loop over an array, where lowering makes it a
-count from zero to the array's length and not a call of an iterator.
+The index of a range loop needs no written invariant. In the body of
+`for (let i in lo..hi)` the verifier knows `i < hi` from the loop's
+test. The verifier guesses `lo <= i`, as for any counter, and proves
+the guess when a clause needs it
+([Loop facts the verifier finds](#loop-facts-the-verifier-finds)).
+Another way is not built: the verifier could assume
+`lo <= i && i < hi` without a proof, because the compiler made the
+loop. The same assumption would serve a loop over an array, where
+lowering turns the loop into a count from zero to the array's length.
 Where termination is checked ([Termination](#termination)), a loop
 the compiler made as a count needs no `decreases` either: the count
 ends.
@@ -317,6 +323,190 @@ A loop forgets only what it may change. A variable the loop does not
 assign is no parameter of the header, so it keeps its value, and a
 field keeps what is known of it unless the loop's body, or a function
 called in it, may write the field.
+
+### Loop facts the verifier finds
+
+Look at `countTo` above. A reader sees at once that `i` never passes
+`limit`: `i` starts at 0, and the loop adds 1 only while `i < limit`.
+The verifier sees this too. With the `invariant` clause removed, the
+`ensures` of `countTo` is still proved. This section describes what
+is built.
+
+#### What the verifier guesses
+
+A counter is a loop variable that only goes one way. Every assignment
+to the variable inside the loop adds a positive constant, or every
+assignment subtracts one. For a counter that goes up, the verifier
+makes two kinds of guess:
+
+- The counter never drops below its starting value. In `countTo`, `i`
+  starts at 0, so the guess is `i >= 0`.
+- The counter never passes a limit that the loop tests the counter
+  against. `countTo` tests `i < limit`, and the loop never changes
+  `limit`, so the guess is `i <= limit`. The guess is `<=` and not
+  `<` because the loop ends with `i` equal to `limit`.
+
+For a counter that goes down, the guesses are mirrored. For
+`var i = n; while (i > 0) { i -= 1; }` the guesses are `i <= n` and
+`i >= 0`.
+
+The verifier makes these guesses by looking at the loop's
+instructions. The solver is not involved yet.
+
+Some details:
+
+- An assignment in a nested loop counts as an assignment in the outer
+  loop too.
+- The test can be anywhere in the loop, not only at its top, and can
+  use `<`, `<=`, `>` or `>=`.
+- The limit has to be a constant or a value computed before the loop.
+- As built, the verifier guesses the starting-value bound only when
+  the ZIR enters the loop from one place.
+
+#### Why a guess needs a proof
+
+A guess can be wrong:
+
+- `i <= limit` is wrong when the loop adds 2 each time round: `i` can
+  step over `limit`.
+- `i <= limit` is wrong at the start if `limit` can be negative.
+- `i >= 0` is wrong for `while (true) { i += 1; }`: the addition
+  wraps past the largest `i32`.
+
+So the solver has to prove each guess, the same way the solver proves
+a written invariant. A _turn_ is one run of the loop's body. The
+verifier asks two questions:
+
+1. Can the guess be false when the loop starts?
+2. If the guess is true when a turn starts, can the guess be false
+   when the turn ends?
+
+A `continue` gives a turn a second way to end, and the verifier asks
+question 2 for each way. If the solver finds a counterexample to
+either question, or gives up, the verifier drops the guess. Nothing
+ever relies on a dropped guess. So a wrong guess wastes some time and
+cannot make a false clause look proved.
+
+#### Guesses that depend on each other
+
+One guess can be true only because another guess is true:
+
+```zena
+var tally = 0;
+for (let row in 0..rows) {
+  for (let column in 0..columns) {
+    if (tally < 1000) {
+      tally += 1;
+    }
+  }
+}
+```
+
+`tally` is a counter of both loops, because the only assignment to
+`tally` adds 1. For the outer loop the verifier guesses `tally >= 0`.
+For the inner loop the verifier guesses that `tally` never drops
+below the value `tally` had when the inner loop started. The outer
+guess is only true because the inner guess is true. (The `if` keeps
+the addition from wrapping. Without the `if`, both guesses would be
+wrong.)
+
+The verifier does not try to work out which guess depends on which.
+The verifier proves all the guesses of a function together, in
+rounds:
+
+1. Ask the two questions about every guess. In each question the
+   solver may assume all the guesses, with one restriction that the
+   next heading explains.
+2. Drop every guess that got a counterexample.
+3. If step 2 dropped a guess, go back to step 1 with the guesses that
+   remain. Some of them may have relied on a dropped guess.
+
+When a round drops nothing, the remaining guesses are proved.
+
+#### Why assuming unproved guesses is safe
+
+This looks circular. Guess A is proved by assuming guess B, and guess
+B by assuming guess A. Two false guesses could prop each other up.
+
+The restriction prevents that. A question may assume the guesses at
+earlier moments only, and never at the moment the question asks
+about.
+
+Take the question "can `tally >= 0` be false when a turn of the outer
+loop ends?" The solver may assume `tally >= 0` when that turn started.
+The solver may also assume the inner loop's guess whenever the inner
+loop was at its top during the turn. The solver may assume nothing
+about the end of the turn. The end of the turn is what the question
+asks about.
+
+The solver does not follow the loop turn by turn. The solver looks at
+one turn, and considers every value the variables could have at the
+earlier moments, as long as the guesses hold there.
+
+Now suppose a remaining guess is false at some moment in a real run
+of the program. Look at the first moment in that run where any
+remaining guess is false. Every remaining guess was true at every
+earlier moment of the run. So the run's own values are among the
+values the solver considered for the question about this moment, and
+with the run's values the guess is false. The run is a counterexample
+to that question. But the last round found no counterexample to any
+question. So there is no such moment, and every remaining guess is
+true in every run.
+
+#### When the verifier proves the guesses
+
+Most clauses need no guess. Proving every guess of every function
+with an unproved clause was measured on `packages/verifier`. The
+verifier proved 59 guesses, no clause's result changed, and the run
+took 38 seconds in place of 28. So the verifier proves the guesses
+only when a clause needs them. For each clause:
+
+1. Ask whether the clause can fail, assuming every guess without a
+   proof. If the solver finds a counterexample, the verifier reports
+   the clause as not proved, and never looks at the guesses. Extra
+   assumptions can only hide a counterexample, so a counterexample
+   found with them is also a counterexample without them.
+2. If step 1 finds no counterexample, the clause is not proved yet,
+   because the guesses are not proved. Ask again with no guesses. If
+   there is still no counterexample, the clause is proved and the
+   guesses did not matter.
+3. Otherwise the guesses decide. Prove the guesses in rounds, as
+   above. Then ask about the clause one last time, assuming only the
+   proved guesses.
+
+If the solver gives up in step 1, the verifier goes on to step 2. If
+the solver gives up in step 2, the verifier goes on to step 3.
+
+Step 3 proves the guesses at most once per function. Afterwards every
+guess is proved or dropped, and the questions about the function's
+other clauses assume the proved guesses from the start.
+
+Step 1 comes before step 2 because most clauses today are not proved:
+270 of the 287 in `packages/verifier`. Before guesses existed, an
+unproved clause cost one question. An unproved clause usually still
+costs one, because step 1 finds the counterexample. A clause that is
+proved without guesses now costs two questions. On
+`packages/verifier` the difference does not show: the run takes 28
+seconds either way.
+
+A report does not mention guesses, neither the proved ones nor the
+dropped ones.
+
+#### What the verifier does not find
+
+These still need a written `invariant`:
+
+- a relation between two loop variables, such as `sum == i`;
+- a bound on a variable that the loop changes by something other than
+  a constant, even when the bound is true;
+- a bound by a value that the loop computes again each turn, such as
+  `items.length` read in the loop's test;
+- anything about a loop inside a callee's body, when the verifier
+  reads that body ([Reading a callee's body](#reading-a-callees-body)).
+
+[Interval analysis](#interval-analysis) is another way to find a
+counter's bounds. [Open questions](#open-questions) has the choice
+between interval analysis and guesses.
 
 ### Calls
 
@@ -1457,6 +1647,11 @@ such as `lo <= hi`, is beyond it and goes to the solver. Domains that
 track such relations exist, and are a later step if the solver's share
 of the work turns out to be large.
 
+Interval analysis is not built. Interval analysis would have given
+the solver loop invariants. The verifier gets a counter's bounds
+another way:
+[it guesses them, and the solver proves the guesses](#loop-facts-the-verifier-finds).
+
 ## The solver
 
 The solver is written in Zena and is part of the compiler. It decides
@@ -2333,6 +2528,39 @@ rules were considered:
     body only for a proof that needs it, and only inside the body's
     own package. So no use for the mark is known yet.
 
+- **How loop facts are found.** This document planned
+  [interval analysis](#interval-analysis) for a counter's bounds.
+  What is built is
+  [guesses that the solver has to prove](#loop-facts-the-verifier-finds).
+  The two differ in three ways:
+  - **Trust.** The verifier would believe a range from interval
+    analysis without a proof. A bug in the analysis could then prove
+    a false clause ([What is trusted](#what-is-trusted)). A wrong
+    guess is dropped, so a bug in guessing only loses a proof.
+  - **What a fact can say.** A range compares a value with constants.
+    A guess can compare two values. `countTo` needs `i <= limit`, and
+    a range cannot say `i <= limit`.
+  - **Cost.** Interval analysis is one pass over a function, with no
+    solver. Proving guesses takes solver time, so the verifier proves
+    guesses only when a clause needs them.
+
+  Interval analysis would still be the cheaper way to prove a clause
+  that compares a value with a constant. The open choice: keep the
+  guesses, replace the guesses with interval analysis, or have both.
+  Three smaller things are open too:
+  - **What to guess.** Today the verifier guesses bounds for
+    counters. The next candidates are a bound by an array's length
+    read in the loop's test, and "these two counters are equal".
+  - **Whether a report names the guesses a proof used.** Today a
+    report does not. "What a proof used" below is the wider question.
+  - **Whether a tool should write a proved guess into the source as
+    an `invariant` clause.**
+    [Clauses written by a tool](#clauses-written-by-a-tool) proposes
+    such a tool for facts that another package relies on. No other
+    package relies on a loop's guess. The only reason to write one
+    into the source would be so that a reader of the function sees
+    the bound.
+
 - **What a proof used.** To prove a clause, the verifier supposes
   other things: the function's own `requires`, the `ensures` of each
   function the body calls, a loop's invariant, the clauses of the
@@ -2613,7 +2841,10 @@ rules were considered:
    data. A read of mutable state is an unknown value. `static`
    conditions still affect nothing a build generates.
 5. Interval analysis over ZIR, as a prover before the solver and as a
-   source of loop invariants for it.
+   source of loop invariants for it. Interval analysis is not built.
+   For loop invariants something else is built: the verifier guesses
+   the bounds of a loop's counters, and the solver proves the guesses
+   ([Loop facts the verifier finds](#loop-facts-the-verifier-finds)).
 6. Casts to refinements as obligations, and predicates as assumptions,
    once refinement types exist.
 7. Mutable state: arrays and unknown functions in the solver; field

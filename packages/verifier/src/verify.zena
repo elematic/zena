@@ -324,6 +324,8 @@ final class Asked {
   solver: SmtSolver;
   /** The variables that say a clause is proved (`ClauseCheck.established`). */
   marks = new GrowableArray<Term>();
+  /** The variables that say a fact proposed for a loop is proved (`LoopFact.established`). */
+  factMarks = new GrowableArray<Term>();
 
   new(this.translation, this.reading) : solver = new SmtSolver(translation.terms) {
     for (let check in translation.checks) {
@@ -331,6 +333,68 @@ final class Asked {
         this.marks.push(check.established);
       }
     }
+    for (let fact in translation.loopFacts) {
+      this.factMarks.push(fact.established);
+    }
+  }
+}
+
+/**
+ * What a function's body has proved so far: its clauses, by their
+ * places in `Translation.checks`, and the facts proposed for its loops,
+ * by their places in `Translation.loopFacts`. Every translation of the
+ * body has both lists in the same order, so what one translation's
+ * questions proved, the questions of another may suppose.
+ */
+final class Proved {
+  checks: FixedArray<boolean>;
+  loopFacts: FixedArray<boolean>;
+  /**
+   * The facts that were asked about and not proved. A fact in neither
+   * list has not been asked about (`Verifier.#settleLoopFacts`).
+   */
+  failedLoopFacts: FixedArray<boolean>;
+
+  new(translation: Translation)
+    : checks = new FixedArray<boolean>(translation.checks.length, false),
+      loopFacts = new FixedArray<boolean>(translation.loopFacts.length, false),
+      failedLoopFacts = new FixedArray<boolean>(translation.loopFacts.length, false);
+
+  /**
+   * The variables of `translation` for the facts that have not been
+   * asked about. A first question about a clause supposes them, to
+   * find out whether the facts matter to the clause.
+   */
+  openIn(translation: Translation): GrowableArray<Term> {
+    let open = new GrowableArray<Term>();
+    for (let index in 0..translation.loopFacts.length) {
+      if (!this.loopFacts[index] && !this.failedLoopFacts[index]) {
+        open.push(translation.loopFacts[index].established);
+      }
+    }
+    return open;
+  }
+
+  /**
+   * What a question asked of `translation` may suppose: that each
+   * clause and each loop's fact proved so far holds where the body
+   * relies on it. A clause the program checks needs no such
+   * supposition, since the formulas past its check have it built in.
+   */
+  supposedIn(translation: Translation): GrowableArray<Term> {
+    let supposed = new GrowableArray<Term>();
+    let checks = translation.checks;
+    for (let index in 0..checks.length) {
+      if (this.checks[index] && !translation.terms.isConstant(checks[index].established)) {
+        supposed.push(checks[index].established);
+      }
+    }
+    for (let index in 0..translation.loopFacts.length) {
+      if (this.loopFacts[index]) {
+        supposed.push(translation.loopFacts[index].established);
+      }
+    }
+    return supposed;
   }
 }
 
@@ -346,15 +410,28 @@ final class Asked {
  * `b` is new says it is not `a`. A clause that reads a field of `b`
  * alone depends on the call that made `b`, and not on the one that
  * made `a`.
+ *
+ * A fact proposed for a loop that `proved` does not have is left out
+ * too. A loop's header has "the fact is proved, or else nothing" for
+ * each fact, and a fact can name a call's result: that the loop's
+ * variable is not below the value it began with, when a call gave that
+ * value. Until the fact is proved nothing rests on it, so a clause past
+ * the loop does not depend on the call for it.
  */
-function dependedOn(translation: Translation, index: i32, level: i32) {
+function dependedOn(translation: Translation, index: i32, level: i32, proved: Proved) {
   let calls = new GrowableArray<ReadableCall>();
   if (translation.readable.length == 0) {
     return calls;
   }
   let terms = translation.terms;
+  let notSupposed = new HashSet<i32>();
+  for (let number in 0..translation.loopFacts.length) {
+    if (!proved.loopFacts[number]) {
+      notSupposed.add(translation.loopFacts[number].established as i32);
+    }
+  }
   for (let question in translation.checks[index].questions) {
-    let isUsed = partsOutside(terms, question.fails, translation.callFacts);
+    let isUsed = partsOutside(terms, question.fails, translation.callFacts, notSupposed);
     for (let call in translation.readable) {
       if (call.path.length > level || calls.contains(call)) {
         continue;
@@ -385,8 +462,20 @@ function dependedOn(translation: Translation, index: i32, level: i32) {
  * it. There the term is entered. A fact that is the whole of a path's
  * formula is no side of an "and" and is entered too, which reads a
  * body that was not needed and loses no proof.
+ *
+ * `notSupposed` has boolean variables that nothing supposes true. An
+ * "or" with "not" one of them as a side says nothing while the
+ * variable is false, and is not entered, wherever it is: a question
+ * about a turn of a loop has such a term rewritten for the turn
+ * (`Translator.#afterEdge`), which is another term with the same
+ * variable.
  */
-function partsOutside(terms: Terms, term: Term, skipped: HashSet<i32>): FixedArray<boolean> {
+function partsOutside(
+  terms: Terms,
+  term: Term,
+  skipped: HashSet<i32>,
+  notSupposed: HashSet<i32>,
+): FixedArray<boolean> {
   let limit = (term as i32) + 1;
   let isPart = new FixedArray<boolean>(limit, false);
   isPart[limit - 1] = true;
@@ -396,6 +485,13 @@ function partsOutside(terms: Terms, term: Term, skipped: HashSet<i32>): FixedArr
     }
     let part = number as Term;
     let count = terms.argumentCount(part);
+    if (
+      terms.kind(part) == TermKind.Or &&
+      (isNotOneOf(terms, terms.first(part), notSupposed) ||
+        isNotOneOf(terms, terms.second(part), notSupposed))
+    ) {
+      continue;
+    }
     let skips = terms.kind(part) == TermKind.And;
     if (count >= 1) {
       let first = terms.first(part) as i32;
@@ -414,6 +510,11 @@ function partsOutside(terms: Terms, term: Term, skipped: HashSet<i32>): FixedArr
     }
   }
   return isPart;
+}
+
+/** Whether `term` is "not" of a term whose number is in `variables`. */
+function isNotOneOf(terms: Terms, term: Term, variables: HashSet<i32>): boolean {
+  return terms.kind(term) == TermKind.Not && variables.has(terms.first(term) as i32);
 }
 
 /** A function the verifier could not read, and why. */
@@ -583,6 +684,9 @@ export final class Verifier implements LoweredBodySink {
    * arguments for which a call before the clause throws. A clause
    * that a later question proves may be what another clause's first
    * question needs, so the rounds start again.
+   *
+   * Each question, of whichever translation, also takes in the facts
+   * that the translation proposed for the body's loops (`#askIn`).
    */
   #verify(subject: Waiting, bounds: WriteBounds, constructors: Constructors): void {
     let first = new Asked(this.#translate(subject, bounds, constructors, null), new Reading());
@@ -596,7 +700,7 @@ export final class Verifier implements LoweredBodySink {
         results += 1;
       }
     }
-    let proved = new FixedArray<boolean>(checks.length, false);
+    let proved = new Proved(first.translation);
     let found = new GrowableArray<ClauseResult | null>();
     for (let check in checks) {
       found.push(null);
@@ -608,13 +712,13 @@ export final class Verifier implements LoweredBodySink {
     while (hasNews) {
       hasNews = false;
       for (var index = 0; index < checks.length; index += 1) {
-        if (proved[index]) {
+        if (proved.checks[index]) {
           continue;
         }
         let result = this.#askIn(first, index, subject.name, proved, results);
         found[index] = result;
         if (result.verdict == Verdict.Proved) {
-          proved[index] = true;
+          proved.checks[index] = true;
           hasNews = true;
         }
       }
@@ -623,7 +727,7 @@ export final class Verifier implements LoweredBodySink {
       }
       for (var index = 0; index < checks.length; index += 1) {
         let start = found[index];
-        if (proved[index] || start == null) {
+        if (proved.checks[index] || start == null) {
           continue;
         }
         // The last question about the clause: its answer, and the
@@ -640,7 +744,7 @@ export final class Verifier implements LoweredBodySink {
             break;
           }
           let next = this.#reading(
-            asked, index, level, isCertain, readings, first, subject, bounds, constructors
+            asked, index, level, isCertain, readings, first, proved, subject, bounds, constructors
           );
           if (next == null) {
             break;
@@ -648,7 +752,7 @@ export final class Verifier implements LoweredBodySink {
           let result = this.#askIn(next, index, subject.name, proved, results);
           result.bodiesRead = next.translation.bodiesRead;
           if (result.verdict == Verdict.Proved) {
-            proved[index] = true;
+            proved.checks[index] = true;
             hasNews = true;
           }
           if (result.verdict != Verdict.GaveUp) {
@@ -684,26 +788,95 @@ export final class Verifier implements LoweredBodySink {
    * and every translation of a body has the same checks in the same
    * order, so the clauses proved are kept by number.
    */
-  #askIn(
-    asked: Asked, index: i32, name: String, proved: FixedArray<boolean>, results: i32,
-  ): ClauseResult {
+  #askIn(asked: Asked, index: i32, name: String, proved: Proved, results: i32): ClauseResult {
     let translation = asked.translation;
-    let terms = translation.terms;
-    let checks = translation.checks;
-    // What the question may suppose: that each clause proved so far
-    // holds past its check. A clause the program checks needs no such
-    // supposition, since the formulas past its check have it built in.
-    let supposed = new GrowableArray<Term>();
-    for (var other = 0; other < checks.length; other += 1) {
-      if (proved[other] && !terms.isConstant(checks[other].established)) {
-        supposed.push(checks[other].established);
+    let check = translation.checks[index];
+    let none = new GrowableArray<Term>();
+    // The facts proposed for the body's loops are supposed before they
+    // are asked about. A failure found that way is a failure without
+    // them too: its values make the facts true, and nothing else was
+    // added. So a clause that the facts do not help costs no question
+    // about them.
+    let open = proved.openIn(translation);
+    var result = this.#ask(
+      name, check, translation, asked, proved.supposedIn(translation), open, results
+    );
+    if (open.length > 0 && result.verdict != Verdict.NotProved) {
+      // Proved, with facts supposed that are not proved. Without them?
+      let without = this.#ask(
+        name, check, translation, asked, proved.supposedIn(translation), none, results
+      );
+      if (without.verdict == Verdict.Proved || !this.#settleLoopFacts(asked, proved)) {
+        // The facts were not needed, or none of them is true.
+        result = without;
+      } else {
+        result = this.#ask(
+          name, check, translation, asked, proved.supposedIn(translation), none, results
+        );
       }
     }
-    let check = checks[index];
-    let result = this.#ask(name, check, translation, asked.solver, supposed, asked.marks, results);
     result.callee = check.callee;
     result.callSite = check.callSite;
     return result;
+  }
+
+  /**
+   * Asks about every fact that the translation proposed for the body's
+   * loops (`Translation.loopFacts`) and that has not been asked about,
+   * and returns whether one was proved. Each is then proved or not,
+   * for every translation of the body, so this runs once for a body.
+   *
+   * The facts are proved together. Each fact's questions are asked
+   * with every fact still in the running supposed, and a fact with a
+   * question that has an answer is out. That goes on until a round
+   * puts none out. The facts left are then all true. Take the first
+   * time in a run that execution arrives at a loop's header with one
+   * of them false. The question for the edge it arrived by supposes
+   * the facts only of earlier arrivals, at this header and at others,
+   * and they were true then. So the question has an answer, and the
+   * fact was put out.
+   *
+   * The facts are asked of the translation whose clause needed them.
+   * A fact is about the values of a loop's variables in a run, so
+   * another translation of the body may suppose it, by its place in
+   * the list.
+   */
+  #settleLoopFacts(asked: Asked, proved: Proved): boolean {
+    let translation = asked.translation;
+    let facts = translation.loopFacts;
+    var isOut = true;
+    while (isOut) {
+      isOut = false;
+      for (let index in 0..facts.length) {
+        if (proved.loopFacts[index] || proved.failedLoopFacts[index]) {
+          continue;
+        }
+        let supposed = proved.supposedIn(translation);
+        for (let open in proved.openIn(translation)) {
+          supposed.push(open);
+        }
+        for (let question in facts[index].questions) {
+          let terms = new GrowableArray<Term>();
+          terms.push(question.fails);
+          for (let term in supposed) {
+            terms.push(term);
+          }
+          if (asked.solver.check(assumptionsOf(terms), this.conflictBudget) != Answer.Unsatisfiable) {
+            proved.failedLoopFacts[index] = true;
+            isOut = true;
+            break;
+          }
+        }
+      }
+    }
+    var hasProved = false;
+    for (let index in 0..facts.length) {
+      if (!proved.failedLoopFacts[index] && !proved.loopFacts[index]) {
+        proved.loopFacts[index] = true;
+        hasProved = true;
+      }
+    }
+    return hasProved;
   }
 
   /**
@@ -734,6 +907,7 @@ export final class Verifier implements LoweredBodySink {
     readsAll: boolean,
     readings: GrowableArray<Asked>,
     first: Asked,
+    proved: Proved,
     subject: Waiting,
     bounds: WriteBounds,
     constructors: Constructors,
@@ -744,7 +918,7 @@ export final class Verifier implements LoweredBodySink {
       let more = if (readsAll) {
         asked.translation.readable
       } else {
-        dependedOn(asked.translation, index, level)
+        dependedOn(asked.translation, index, level, proved)
       };
       var isMore = false;
       for (let call in more) {
@@ -793,6 +967,11 @@ export final class Verifier implements LoweredBodySink {
     if (theirs.length != ours.length || theirs[index].clause !== ours[index].clause) {
       throw new Error('a translation that reads bodies has other checks than the one that reads none');
     }
+    if (asked.translation.loopFacts.length != first.translation.loopFacts.length) {
+      throw new Error(
+        'a translation that reads bodies proposes other facts for loops than the one that reads none'
+      );
+    }
     return asked;
   }
 
@@ -800,17 +979,24 @@ export final class Verifier implements LoweredBodySink {
    * Asks the solver a clause's questions, supposing `supposed`. The
    * clause is proved when no question has an answer. The first answer
    * found is the one reported.
+   *
+   * `open` has the variables of the facts proposed for loops that are
+   * supposed too, though not proved. A proof with any is no proof yet
+   * (`#askIn`). A failure is one: the facts only leave runs out.
+   * Whether the failure is certain is asked without them (`#isReal`).
    */
   #ask(
     name: String,
     check: ClauseCheck,
     translation: Translation,
-    solver: SmtSolver,
+    from: Asked,
     supposed: GrowableArray<Term>,
-    marks: GrowableArray<Term>,
+    open: GrowableArray<Term>,
     results: i32,
   ): ClauseResult {
     let terms = translation.terms;
+    let solver = from.solver;
+    let marks = from.marks;
     var verdict = Verdict.Proved;
     var failed: Question | null = null;
     let asked = new GrowableArray<Term>();
@@ -818,6 +1004,9 @@ export final class Verifier implements LoweredBodySink {
       asked.clear();
       asked.push(question.fails);
       for (let term in supposed) {
+        asked.push(term);
+      }
+      for (let term in open) {
         asked.push(term);
       }
       let answer = solver.check(assumptionsOf(asked), this.conflictBudget);
@@ -899,6 +1088,7 @@ export final class Verifier implements LoweredBodySink {
     for (let variable in variables) {
       if (
         !translation.arguments.contains(variable) && !marks.contains(variable) &&
+        !from.factMarks.contains(variable) &&
         !translation.callState.contains(variable)
       ) {
         restsOnCallState = false;
@@ -924,7 +1114,7 @@ export final class Verifier implements LoweredBodySink {
     }
     // Last, since its question replaces the answer the values above
     // were read from.
-    let isExact = this.#isReal(failed, translation, solver, supposed, marks);
+    let isExact = this.#isReal(failed, translation, from, supposed);
     let result = new ClauseResult(
       name, check.clause, verdict, example, isExact, failed.stage, turnStart
     );
@@ -951,23 +1141,32 @@ export final class Verifier implements LoweredBodySink {
    *
    * A clause's mark is not an unknown of the run and is held too: with
    * it true or false, the values are ones the body computes.
+   *
+   * The variable of a fact proposed for a loop is held false unless
+   * the fact is proved, and then it is in `supposed`. With the
+   * variable false the fact says nothing, and the values just found
+   * still break the clause: the fact was one more condition on them.
    */
   #isReal(
     question: Question,
     translation: Translation,
-    solver: SmtSolver,
+    from: Asked,
     supposed: GrowableArray<Term>,
-    marks: GrowableArray<Term>,
   ): boolean {
     let terms = translation.terms;
+    let solver = from.solver;
     let asked = new GrowableArray<Term>();
     var hasUnknowns = false;
     for (let variable in terms.variablesIn(question.fails)) {
       if (translation.arguments.contains(variable)) {
         let value = terms.bitVectorConstant(solver.value(variable), terms.width(variable));
         asked.push(terms.equal(variable, value));
-      } else if (marks.contains(variable)) {
+      } else if (from.marks.contains(variable)) {
         asked.push(if (solver.isTrue(variable)) variable else terms.not(variable));
+      } else if (from.factMarks.contains(variable)) {
+        if (!supposed.contains(variable)) {
+          asked.push(terms.not(variable));
+        }
       } else {
         hasUnknowns = true;
       }

@@ -103,6 +103,10 @@ proved are asked about again while a round proves one. Nothing is
 circular in that: a clause joins the supposed ones only after its own
 proof, which used only clauses proved before it.
 
+The first question about a clause also supposes the facts that the
+translation proposed for the body's loops, which no clause states.
+"Facts proposed for a loop" says when a proof may rest on one.
+
 ## When a failure is a real one
 
 A question with an answer gives values that break the clause. Those
@@ -165,7 +169,10 @@ What it rests on:
   is rewritten for an edge and whose facts are not.
 - **A clause's mark is held at the answer's value**, like an argument.
   With it true the path supposes the clause, and a run in which the
-  clause is false is then no run of that path.
+  clause is false is then no run of that path. A fact proposed for a
+  loop has a boolean variable of the same kind
+  (`LoopFact.established`). In this second question it is held false
+  unless the fact is proved ("Facts proposed for a loop").
 - **"Gets to the check" is part of the claim.** The translation follows
   a call as if it returns and does not model a cast that fails. A run
   in which a callee throws before the check does not fail the clause.
@@ -1226,8 +1233,10 @@ replaced by that edge's arguments (`Terms.substitute`).
   holds when the loop begins (`Stage.OnEntry`).
 - For an edge that comes back, it asks whether a turn keeps it
   (`Stage.AfterTurn`). The edge's own formula says how the turn went.
-  What is supposed of the turn's start is this invariant, and the
-  loop's other invariants where the program checks them.
+  What is supposed of the turn's start is this invariant, the loop's
+  other invariants where the program checks them, and the facts
+  proposed for the loop that the question supposes ("Facts proposed
+  for a loop").
 
 Four things this rests on:
 
@@ -1249,6 +1258,133 @@ Four things this rests on:
   need not return the same in this turn. Left shared, a proof could rest
   on the two being equal. `test/verify_test.zena` checks this on
   `sampled`.
+
+## Facts proposed for a loop
+
+docs/design/verifier.md, "Loop facts the verifier finds", is the
+design, and has the argument for why the facts proved are true. Its
+words differ from this file's. A fact here is a guess there, an
+answer is a counterexample, to suppose is to assume, the header is
+the top of the loop, and a parameter of the header is a loop
+variable. A fact that the verifier has given up on is "out" here and
+"dropped" there. The functions of
+`test-files/loops.zena` whose names end in `Found` are the fixtures.
+
+- **The translation proposes conditions for each loop of the body
+  being verified** (`#proposeLoopFacts`, `#loopCandidates`), when it
+  translates the loop's header. Each is a bound on one integer
+  parameter of the header: the parameter is not below a value, or it
+  is not above one. The value is of two kinds. One is the argument
+  that the edge into the loop hands the parameter, for a loop that
+  exactly one edge enters. The other is what a `<`, `<=`, `>` or `>=`
+  instruction of the loop compares the parameter with, when that is a
+  constant or is computed outside the loop. A `Translator` that reads
+  a callee's body proposes none.
+- **Which bounds a parameter gets depends on its step** (`#stepOf`,
+  `Step`). The step says what the arguments are that the edges back
+  to the header hand the parameter `i`. It is `Step.Up` when each is
+  made from `i` by adding constants above zero: `i` itself, such a
+  value plus a constant above zero, or a parameter of another block
+  of the loop whose own arguments are such values. That block is the
+  join after `if (c) { i += 1; }`, or the header of a loop inside
+  this one, whose parameter counts as `i` itself while its own
+  arguments are looked at (`#stepTo`). `Step.Down` is the same with
+  constants subtracted. A parameter that goes up gets "not below the value at
+  entry" and "not above the value compared with", and one that goes
+  down the other two. A parameter whose every argument is `i` itself
+  (`Step.Same`) is changed by no turn, and gets all four. A parameter
+  with any other argument has `Step.Unknown` and gets no bound. That
+  leaves out conditions that a turn would break, and some true ones,
+  such as a lower bound for a variable that a turn adds a positive
+  variable to. No proof rests on the step being right: every
+  condition is proved by the solver.
+- **Each condition is a `LoopFact`** in `Translation.loopFacts`, with
+  a boolean variable (`established`) and the questions of an
+  invariant ("How an invariant is proved"): one for each edge into
+  the header. The questions are made from an `InvariantCheck`, as an
+  invariant's are. The header's formula is the "and" of "execution reaches
+  here" and, for each fact, "`established` is false, or the condition
+  holds". Every block of the loop gets its formula from the header's.
+  So a fact says nothing in a question until its variable is supposed
+  true, and is supposed at the start of every turn once it is.
+- **Every translation of a body has the same facts in the same
+  order.** A body is translated once with no callee's body read, and
+  again for each set of callees' bodies that a clause needs read
+  ("How a callee's body is read"). `Verifier` records the facts proved by
+  their places in the list (`Proved.loopFacts`), as it does the
+  clauses, so the lists have to agree. `#loopCandidates` proposes no
+  condition twice for a loop, and it tells that two are the same from
+  their instructions (`Candidate.isSameAs`), not from their terms.
+  Two bounds can be the results of two calls. A translation that
+  reads the callees' bodies can have one term for both where the
+  first translation has two. If two conditions were the same when
+  their terms are, that translation would propose one condition
+  fewer. `#readingOf` throws when two translations have lists of
+  different lengths.
+- **`Verifier.#askIn` first asks about a clause with the facts
+  supposed that are neither proved nor out** (`Proved.openIn`),
+  besides the proved ones, in whichever translation it asks. Before
+  `#settleLoopFacts` has run for the body, that is every fact, and
+  afterwards none. An answer to the question is an answer to the same
+  question without those facts: supposing a fact only takes runs
+  away. With no answer, the question is asked again without those
+  facts. Only when that has an answer does
+  `#settleLoopFacts` ask about the facts, and the clause is asked
+  about a last time with the ones proved.
+- **The facts are proved together** (`#settleLoopFacts`), in rounds.
+  In a round each fact's questions are asked with every fact that is
+  not out supposed, the fact itself among them. A fact with a
+  question that has an answer, or one that the solver reaches its
+  limit on, is out (`Proved.failedLoopFacts`). The questions of
+  another fact may have supposed it, so another round follows. The
+  rounds end with one that puts none out, and the facts that are not
+  out are then proved. `tallyFound` needs facts to be supposed before
+  they are proved: the outer loop's fact rests on the inner loop's,
+  which comes after it in the list.
+- **A fact's own questions suppose no fact at the arrival they are
+  about.** A question about a turn has the header in it twice. The
+  turn's start is in the formula of the edge that comes back, which
+  comes from the header's formula and so has every fact. The arrival
+  at the turn's end is the check's `reached`, its formula for
+  "execution gets to the check", rewritten for the edge
+  (`#afterEdge`). The `reached` of a fact's `InvariantCheck` is the
+  header's formula before any fact is added to it. Were it the
+  formula with the facts, a question about one fact after a turn
+  would suppose the other facts after that turn, and two false facts
+  could each be proved from the other.
+- **`#settleLoopFacts` runs once for a body.** After it every fact is
+  proved or out, so no later question supposes a fact that is not
+  proved. Both outcomes hold for every translation of the body. A
+  fact that is proved is true of every run, whichever translation
+  proved it. A fact that is out stays out: it is not asked about
+  again in a translation that reads more bodies. It might be proved
+  there, so a proof can be lost. No example of one is known.
+- **Whether a failure is certain is asked without the facts that are
+  not proved** (`#isReal`, "When a failure is a real one"). The
+  variable of such a fact is held false in that question. Supposed
+  true, the fact would be one more condition for getting to the
+  check. Values of the loop's variables that break the fact would
+  then not get to the check, and would count as avoiding the failure.
+  No fixture's verdict rests on this.
+- **A fact that is not proved does not decide which bodies are
+  read** (`dependedOn`, `partsOutside` with `notSupposed`). A clause
+  depends on a call when a question's formula has a variable made for
+  the call ("How a callee's body is read"). A fact can name a call's
+  result: `i >= start()` for a loop that begins at `start()`. The
+  fact is part of the formula of every block past the header, so
+  every clause past the loop has the call's variable in its question.
+  If that counted, each of them would read the body of `start`. So
+  `partsOutside`, which looks through a question's formulas for such
+  variables, does not go into a fact that is not proved. Once the
+  fact is proved, a clause past the loop does depend on the call.
+  This rule changes which bodies are read and no fixture's verdict.
+
+What it costs, measured on this package: nothing that shows in the
+time of `zena verify`, which is 28 seconds with the facts and without
+them. A clause that is proved without the facts gets two questions
+where it got one. Asking about every fact of every function with an
+unproved clause took 38 seconds, and the verdict of no clause of the
+package depended on a fact.
 
 ## Rules that keep it sound
 

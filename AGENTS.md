@@ -461,7 +461,8 @@ Subcommands (`./target/release/zena <subcommand>`):
   it check it: `--verbose` prints those and the proved ones. A callee's
   `requires` is asked about at each call of it, and reported at the
   call. A first version: it knows integer arithmetic, branches, loops
-  by their invariants, calls by their callees' clauses, and by the
+  by their invariants and by the bounds it finds for their counters,
+  calls by their callees' clauses, and by the
   callee's body where the clause asked about is not proved without it
   (a call through an interface by the interface method's clauses), the
   integer and
