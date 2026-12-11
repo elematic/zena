@@ -63,8 +63,8 @@ use crate::ui::text::TextEngine;
 use crate::ui::types::{Color, Command, FrameEvent, Size};
 use devtools::DevToolsHost;
 use embed::{
-    ChannelState, DEFAULT_EMBED_MEMORY_LIMIT, EmbedHost, EmbeddedAppHandle, MAX_EMBED_DEPTH,
-    MountOptions, cached_microapp_wasm_path, persist_cached_microapp, sha256_hex,
+    ChannelState, EmbedHost, EmbeddedAppHandle, MAX_EMBED_DEPTH, MountOptions,
+    cached_microapp_wasm_path, embed_memory_limit, persist_cached_microapp, sha256_hex,
 };
 use link::{
     BrowserHost, UiHostState, add_browser_to_linker, add_capabilities_to_linker,
@@ -419,7 +419,7 @@ impl EmbedController {
         let zero_caps = Capabilities::default();
         let child_embed: Arc<dyn EmbedHost> = Arc::new(self.child_controller());
         let limits = wasmtime::StoreLimitsBuilder::new()
-            .memory_size(DEFAULT_EMBED_MEMORY_LIMIT)
+            .memory_size(embed_memory_limit())
             .build();
         let state = self
             .shared
