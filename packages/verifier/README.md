@@ -185,6 +185,60 @@ The turn it shows begins with the invariant true and nothing else known,
 so the loop may never get there. When it cannot, the invariant is true
 and says too little to be proved: it needs another condition.
 
+That invariant need not be written. The verifier looks for the bounds
+of a loop's counters itself, and proves the same function without it:
+
+```zena
+export function countFound(limit: i32): i32
+  requires (limit >= 0)
+  ensures (result == limit)
+{
+  var i = 0;
+  while (i < limit) {
+    i += 1;
+  }
+  return i;
+}
+```
+
+```
+countFound: 'ensures (result == limit)' is proved.
+```
+
+- **What the verifier proposes.** A turn of this loop adds a constant
+  above zero to `i`. For a variable that every turn adds such a
+  constant to, or leaves alone, the verifier proposes conditions of
+  two kinds. The variable is not below the value it had when the loop
+  was entered, which is `i >= 0` here. And for each `<`, `<=`, `>` or
+  `>=` in the loop that compares the variable with a value that no
+  turn changes, the variable is not above that value, which is
+  `i <= limit` here. A variable that every turn subtracts such a
+  constant from, or leaves alone, gets the same conditions with
+  "below" and "above" exchanged.
+- **A proposed condition is proved before a proof relies on it**, by
+  induction, as a written invariant is. With `i += 2` in `countFound`
+  the verifier still proposes `i <= limit`. A turn that begins with
+  that condition true can end with it false, so it is not proved, and
+  `ensures (result == limit)` is reported as not proved.
+- **A callee's `requires (index >= 0)` is proved at a call that
+  passes a counter**, when the counter goes up and starts at 0 or
+  above. The counter can be that of a `while` loop, of a `for` loop
+  or of `for (let i in 0..n)`.
+- **The verifier tries to prove the proposed conditions of a
+  function only when one of the function's clauses needs them.**
+  [The design](../../docs/design/verifier.md#loop-facts-the-verifier-finds)
+  says how it finds that out. Verifying this package takes the same
+  28 seconds with the conditions as without them.
+- **A report does not mention the proposed conditions**: not the
+  ones a proof rests on, and not the ones that were not proved.
+
+An `invariant` is still needed for what the verifier does not find: a
+condition that relates two variables of a loop, such as `sum == i`; a
+bound on a variable that a turn changes by anything other than a
+constant; a bound by a value that the loop computes again in each
+turn, such as `items.length` read in the loop's test; and anything
+about a loop in a callee's body that the verifier reads.
+
 A direct call is known by its callee's clauses. A clause that those do
 not prove may be proved from the callee's body, which a point of the
 list below describes. First the clauses:
@@ -294,9 +348,11 @@ export function quarter(n: i32): i32
     `countDown(2)` calls `countDown(1)`, which calls `countDown(0)`.
     The verifier reads the body for the first two calls and not for
     the third, so it does not know what `countDown(0)` returns.
-  - A loop in the body is known by its invariants. A function that
-    computes its result in a loop needs an `ensures` to tell its
-    callers about the result.
+  - A loop in the body is known by its invariants. The verifier
+    proposes bounds only for the loops of the function it is
+    verifying, and not for the loops of a callee's body that it
+    reads. A function that computes its result in a loop needs an
+    `ensures` to tell its callers about the result.
   - For a callee's `requires` whose condition calls a function, such
     as `requires (isSmall(n))`, the verifier reads no body. It does
     not know what a call inside a callee's clause returns, whichever
@@ -628,9 +684,11 @@ Each of these is a value the verifier treats as unknown, so a clause
 that depends on one is reported as not proved even when it is true. The
 report says when that may be the case.
 
-- **What a loop leaves in its variables**, beyond its invariants. After
-  a loop, a variable the loop changes can be anything its unmarked
-  invariants and its own test allow: after `while (i < n)`, `i >= n`.
+- **What a loop leaves in its variables**, beyond its invariants and
+  the bounds the verifier proved for its counters. After a loop, a
+  variable the loop changes can be anything that its unmarked
+  invariants, those bounds and its own test allow: after
+  `while (i < n)`, the test gives `i >= n`.
   An unmarked invariant is relied on whether or not it was proved,
   because the program checks it. A `debug` or `static` one is relied on
   once it is proved, and not before.

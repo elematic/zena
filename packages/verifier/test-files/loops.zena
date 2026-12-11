@@ -104,9 +104,155 @@ export function countByTwosWithDebugInvariant(limit: i32): i32
   return i;
 }
 
+// No invariant is written. The verifier proposes `i <= limit`, from the
+// loop's own test, and proves it as it would a written one.
+export function countFound(limit: i32): i32
+  requires (limit >= 0)
+  ensures (result == limit)
+{
+  var i = 0;
+  while (i < limit) {
+    i += 1;
+  }
+  return i;
+}
+
+// A counter that goes down is never below the 0 it is compared with.
+export function countDownFound(start: i32): i32
+  requires (start >= 0)
+  ensures (result == 0)
+{
+  var i = start;
+  while (i > 0) {
+    i -= 1;
+  }
+  return i;
+}
+
+// False for an odd `limit`. `i <= limit` is proposed here too, and a
+// turn does not keep it, so nothing rests on it.
+export function countByTwosFound(limit: i32): i32
+  requires (limit >= 0 && limit < 1000)
+  ensures (result == limit)
+{
+  var i = 0;
+  while (i < limit) {
+    i += 2;
+  }
+  return i;
+}
+
+// False for a negative `limit`: the loop makes no turn, and `i <= limit`
+// is false when the loop begins.
+export function fromZeroFound(limit: i32): i32
+  ensures (result == limit)
+{
+  var i = 0;
+  while (i < limit) {
+    i += 1;
+  }
+  return i;
+}
+
+function takesIndex(index: i32): i32
+  requires (index >= 0)
+{
+  return index;
+}
+
+// The counter is not below the 0 it began with, which is what the
+// callee requires at each call.
+export function indexesFound(limit: i32): i32 {
+  var last = 0;
+  var i = 0;
+  while (i < limit) {
+    last = takesIndex(i);
+    i += 1;
+  }
+  return last;
+}
+
+// The same for a `for` loop, whose update comes back to the header as
+// a `while` loop's last statement does.
+export function forIndexesFound(limit: i32): i32 {
+  var last = 0;
+  for (var i = 0; i < limit; i += 1) {
+    last = takesIndex(i);
+  }
+  return last;
+}
+
+// The same for a loop over a range.
+export function rangeIndexesFound(limit: i32): i32 {
+  var last = 0;
+  for (let i in 0..limit) {
+    last = takesIndex(i);
+  }
+  return last;
+}
+
+// In the inner loop `row` is a value from outside, and what the outer
+// loop keeps of it holds there.
+export function nestedFound(rows: i32, columns: i32): i32 {
+  var last = 0;
+  var row = 0;
+  while (row < rows) {
+    var column = 0;
+    while (column < columns) {
+      last = takesIndex(row) + takesIndex(column);
+      column += 1;
+    }
+    row += 1;
+  }
+  return last;
+}
+
+// The inner loop changes `tally`, a variable of both loops. That a
+// turn of the outer loop keeps `tally >= 0` rests on the inner loop
+// not taking `tally` below the value it began with. The two facts are
+// proved together.
+export function tallyFound(rows: i32, columns: i32): i32
+  ensures (result >= 0)
+{
+  var tally = 0;
+  for (let row in 0..rows) {
+    for (let column in 0..columns) {
+      if (tally < 1000) {
+        tally += 1;
+      }
+    }
+  }
+  return tally;
+}
+
+// What relates two variables of a loop is not proposed. This clause is
+// true, and needs `invariant (sum == i)` written, as `sumOfOnes` has.
+export function sumOfOnesFound(count: i32): i32
+  requires (count >= 0)
+  ensures (result == count)
+{
+  var i = 0;
+  var sum = 0;
+  while (i < count) {
+    sum += 1;
+    i += 1;
+  }
+  return sum;
+}
+
 export function main(): i32 {
   return countExactly(3) + sumOfOnes(3) + countByTwos(4) + startsTooHigh(3) + sampled(2) +
     quotient(7, 2) +
     countWithDebugInvariant(3) +
-    countByTwosWithDebugInvariant(4);
+    countByTwosWithDebugInvariant(4) +
+    countFound(3) +
+    countDownFound(3) +
+    countByTwosFound(4) +
+    fromZeroFound(3) +
+    indexesFound(3) +
+    forIndexesFound(3) +
+    rangeIndexesFound(3) +
+    nestedFound(2, 2) +
+    tallyFound(2, 2) +
+    sumOfOnesFound(3);
 }
