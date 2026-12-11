@@ -1075,23 +1075,28 @@ export let tests = suite('zena-lang:verifier', () => {
       isTrue(resultFor(verifier, name).verdict == Verdict.Proved, name);
     }
     // An inherited `var` field read on the subclass is a call of an
-    // accessor the compiler makes (#1610). `Scored`'s constructor
-    // checks its `ensures (this.count >= 0)` before it returns, and
-    // that condition calls the accessor. So the proof reads the
-    // constructor's function, and the accessor's body inside it.
+    // accessor the compiler makes (#1610). The condition of `Scored`'s
+    // `ensures (this.count >= 0)` calls the accessor, and so does the
+    // read in `scoredCount`: two calls with one result, and no body
+    // read.
     let scored = resultFor(verifier, 'scoredCount');
     isTrue(scored.verdict == Verdict.Proved, scored.describe());
-    equalText(namesOf(scored.bodiesRead), 'Scored.<constructor>, Scored.get#count');
-    // That is so in this test, which verifies every file of the
-    // compile. When fields.zena alone is verified, as `zena verify`
-    // does, the accessor is no function of that file: the compiler
-    // records it in a file of the standard library (#1610). So its
-    // body is not read and the clause is not proved. When that is
-    // fixed this is proved.
+    equal(scored.bodiesRead.length, 0);
+    // So it is when fields.zena alone is verified, as `zena verify`
+    // does. The accessor is then no function of a file being verified:
+    // the compiler records it in a file of the standard library
+    // (#1610). Its body may not be read, and is not needed.
     let alone = await verify('fields.zena', (path) => path.endsWith('fields.zena'));
     let scoredAlone = resultFor(alone, 'scoredCount');
-    isTrue(scoredAlone.verdict == Verdict.NotProved, scoredAlone.describe());
+    isTrue(scoredAlone.verdict == Verdict.Proved, scoredAlone.describe());
     equal(scoredAlone.bodiesRead.length, 0);
+    // A clause that calls a function says nothing of the number it is
+    // about. The constructor's function checks the clause before it
+    // returns, so the proof reads that function, and the body of
+    // `isLow` inside it.
+    let graded = resultFor(verifier, 'gradedIsLow');
+    isTrue(graded.verdict == Verdict.Proved, graded.describe());
+    equalText(namesOf(graded.bodiesRead), 'Graded.<constructor>, isLow');
     // The clause may be about an array a field holds.
     let arrays = await verified('arrays.zena');
     isTrue(resultFor(arrays, 'gridCells').verdict == Verdict.Proved, 'gridCells');
@@ -1827,5 +1832,74 @@ export let tests = suite('zena-lang:verifier', () => {
     let leaky = resultFor(verifier, 'Leaky.level');
     isTrue(leaky.verdict == Verdict.NotProved);
     equal(leaky.line, 8);
+  });
+
+  test('two calls with the same arguments and state give the same result', async () => {
+    let verifier = await verified('same-calls.zena');
+    // The call in the body and the call in the callee's clause.
+    let checked = callResults(verifier, 'smallChecked');
+    equal(checked.length, 1);
+    isTrue(checked[0].verdict == Verdict.Proved);
+    equal(checked[0].bodiesRead.length, 0);
+    // Another argument.
+    isTrue(callResults(verifier, 'otherChecked')[0].verdict == Verdict.NotProved);
+    // A method that reads a field, which nothing writes in between.
+    isTrue(callResults(verifier, 'addWhenOpen')[0].verdict == Verdict.Proved);
+    isTrue(callResults(verifier, 'addWhileOpen')[0].verdict == Verdict.Proved);
+    // A module variable.
+    isTrue(callResults(verifier, 'underThenTaken')[0].verdict == Verdict.Proved);
+  });
+
+  test('a write in between makes it another call', async () => {
+    let verifier = await verified('same-calls.zena');
+    let twice = callResults(verifier, 'addTwice');
+    equal(twice.length, 2);
+    isTrue(twice[0].verdict == Verdict.Proved);
+    isTrue(twice[1].verdict == Verdict.NotProved);
+    // Through a reference that may be the same object.
+    isTrue(callResults(verifier, 'addAfterOther')[0].verdict == Verdict.NotProved);
+    // By a turn of a loop.
+    isTrue(callResults(verifier, 'addInLoop')[0].verdict == Verdict.NotProved);
+    // Of a module variable.
+    isTrue(callResults(verifier, 'underThenLowered')[0].verdict == Verdict.NotProved);
+  });
+
+  test('only a function that changes nothing and reads known state gives the same result', async () => {
+    let verifier = await verified('same-calls.zena');
+    // It writes.
+    isTrue(resultFor(verifier, 'sameTicket').verdict == Verdict.NotProved);
+    // It calls the host.
+    isTrue(resultFor(verifier, 'lateTwice').verdict == Verdict.NotProved);
+    // It returns an object it made.
+    isTrue(resultFor(verifier, 'sameTally').verdict == Verdict.NotProved);
+    // It goes on after a callee threw, and that callee read a module
+    // variable on its way to the `throw`.
+    isTrue(resultFor(verifier, 'sameCode').verdict == Verdict.NotProved);
+  });
+
+  test('a body that is read says the same of every call with that result', async () => {
+    let verifier = await verified('same-calls.zena');
+    // The body is read for the call written in the function, and the
+    // clause's call has the same result.
+    let three = callResults(verifier, 'smallThree');
+    equal(three.length, 1);
+    isTrue(three[0].verdict == Verdict.Proved);
+    isTrue(three[0].bodiesRead.contains('isSmall'));
+    let thirty = callResults(verifier, 'smallThirty');
+    isTrue(thirty[0].verdict == Verdict.NotProved);
+    isTrue(thirty[0].canFail);
+    // A call three calls down, whose body is never read.
+    isTrue(resultFor(verifier, 'agrees').verdict == Verdict.Proved);
+  });
+
+  test("a call in a constructor's clause is the same call later", async () => {
+    let verifier = await verified('same-calls.zena');
+    // `isSmall` reads nothing, so what the constructor checked holds.
+    isTrue(resultFor(verifier, 'portIsSmall').verdict == Verdict.Proved);
+    // `underThreshold` reads a module variable, which may have changed
+    // since.
+    let capped = resultFor(verifier, 'cappedStill');
+    isTrue(capped.verdict == Verdict.NotProved);
+    isFalse(capped.canFail);
   });
 });

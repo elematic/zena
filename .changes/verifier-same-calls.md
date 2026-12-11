@@ -1,0 +1,5 @@
+## verifier
+
+### Added
+
+- Two calls of a function that changes nothing now give the same result, when their arguments are the same and nothing that the function reads was written between them. Suppose `takesSmall(n)` has `requires (isSmall(n))`, and a caller's body is `if (!isSmall(n)) { return 0; } return takesSmall(n);`. What `takesSmall` requires is now proved at that call, and the body of `isSmall` is not read: the call in the `if` and the call in the clause are one call. The function needs no marker. The verifier finds in its body that it assigns nothing a caller can see, that it does not suspend, and which fields, module variables and array elements it reads. The result has to be one integer or boolean. An assignment or a call between the two calls that may write something the function reads makes them two calls, and the verifier does not work out that two different expressions are equal. When the verifier reads the body for one of the two calls, what the body says holds for the other call too.

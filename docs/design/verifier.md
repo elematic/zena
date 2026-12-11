@@ -686,14 +686,21 @@ The verifier asks no second question in three cases:
   could not settle.
 - The clause is a callee's `requires`, and its condition contains a
   call, as in `function takesSmall(n: i32) requires (isSmall(n))`, or
-  another operation that the verifier has no formula for. Until
-  [Pure functions in conditions](#pure-functions-in-conditions) is
-  built, the verifier does not know what a call inside a callee's
-  clause returns. At `takesSmall(double(2))` the body of `double` says
+  another operation that the verifier has no formula for. The
+  verifier does not read the body of a call inside a callee's clause
+  ([Pure functions in conditions](#pure-functions-in-conditions),
+  "Unfolding"). At `takesSmall(double(2))` the body of `double` says
   that the argument is 4, and `isSmall(4)` is still an unknown value.
   So the body of `double` is not read for this clause. "What is
   built, and what it costs" below has how many clauses of two packages
   are of this kind.
+
+  One such clause does get a second question: one whose call has the
+  result of a call written in the function being verified
+  ([The same call gives the same result](#the-same-call-gives-the-same-result)).
+  After `let small = isSmall(4);`, the `isSmall(4)` in the clause is
+  that call, and reading the body of `isSmall` for it proves the
+  clause.
 
   A clause of the function being verified is not of this kind. The
   call in `ensures (isSmall(result))` is one of that function's own
@@ -953,32 +960,51 @@ A clause gets its second and third question whatever its marker:
 is still open
 ([Open questions](#open-questions), "Reading a callee's body").
 
-In `packages/smt` the first questions leave 199 of 205 clauses not
-proved. 172 of the 199 depend on a call whose body may be read. 147 of
-the 172 are a callee's `requires` whose condition calls a function,
-such as `requires (this.sort(term).isBitVector)`, and get no second
-question. The other 25 get one. Two more clauses get one because
-their failure is certain: they are among the clauses that depend on
-no such call. So 25 and 2 clauses get a second question, and 10 of
-them get a third. In
-`packages/verifier` the first questions leave 262 of 278 clauses not
-proved, and 183 of the 262 depend on a call whose body may be read.
-174 of the 183 are a `requires` of that kind. The other 9 get a second
-question, and no clause gets one for a failure that is certain. 8 of
-the 9 get a third.
+In `packages/smt` the first questions prove 38 of 205 clauses and
+leave 167. 110 of the 167 are a callee's `requires` whose condition
+calls a function, such as `requires (this.sort(term).isBitVector)`,
+where the function being verified has no call with the same result.
+Those 110 get no second question. 44 clauses get one, two of them
+because their failure is certain. The last 13 get none for one of the
+other two reasons above. 19 of the 44 get a third question. In
+`packages/verifier` the first questions prove 30 of 290 clauses and
+leave 260. 217 of the 260 are a `requires` of that kind. 34 clauses
+get a second question, none of them for a failure that is certain,
+and 13 of the 34 get a third.
 
-In `packages/smt` the second questions take about 34% as long as the
-first questions, and the third questions about 20% as long as the
-first. In `packages/verifier` the second questions take about 8% as
-long as the first, and the third questions about 4% as long as the
-first. Without the rule for a
-`requires` whose condition calls a function, all 172 and all 183 got
-a second question, and those took between 1.3 and 2 times as long as
-the first questions.
+In `packages/smt` the second questions take about 50% as long as the
+first questions, and the third questions about 40% as long as the
+first. In `packages/verifier` the second questions take about 17% as
+long as the first, and the third questions about 8% as long as the
+first. Before the rule for a `requires` whose condition calls a
+function, every clause that depends on a call whose body may be read
+got a second question, and those questions took between 1.3 and 2
+times as long as the first questions.
 
-No clause of the two packages is proved by a second question. One
-clause is proved by a third, in `Translator.#bindParameters` in the
-verifier's own source:
+A second question proves three clauses of `packages/smt`. Each is
+what `Sort.bitVector` requires of its argument, at a call such as the
+one in `Terms.concat`:
+
+```zena
+concat(high: Term, low: Term): Term
+  requires (this.sort(high).isBitVector && this.sort(low).isBitVector)
+  requires (this.width(high) + this.width(low) <= MAX_WIDTH)
+{
+  let sort = Sort.bitVector(this.width(high) + this.width(low));
+  // ...
+}
+```
+
+`Sort.bitVector` requires `width >= 1 && width <= MAX_WIDTH`. The
+second `requires` of `concat` gives the upper limit, because the two
+calls of `width` in it are the two calls in the body
+([The same call gives the same result](#the-same-call-gives-the-same-result)).
+The lower limit comes from the bodies of `Terms.sort`,
+`Sort.isBitVector` and `Terms.width`, which the second question reads:
+a term whose sort is a bit-vector has a width of at least 1.
+
+One clause of the two packages is proved by a third question, in
+`Translator.#bindParameters` in the verifier's own source:
 
 ```zena
 let width = termWidth(type);
@@ -1095,14 +1121,92 @@ checks, and forgets what the function may write
 
 A condition often calls a function: `static requires (isPort(n))`. The
 function has no clause that says what it computes, and its meaning is
-its body. The verifier reads the body, with the call's arguments in
-place of the parameters. The call is inside a clause, and the rules
-of [Reading a callee's body](#reading-a-callees-body) apply to it as
-to a call in code: the body is read when the clause is not proved
-with the call's result unknown. This document calls reading the body
-of a function in a condition _unfolding_. Whether the body of a
-function of another package may be unfolded is open
-([Open questions](#open-questions), "Reading a callee's body").
+its body. The verifier can know such a call in two ways. Without
+reading the body, it knows that the call has the result of another
+call with the same arguments in the same state. And it can read the
+body.
+
+#### The same call gives the same result
+
+Before any body is read, one thing is already known about a function
+that changes nothing: called again with the same arguments, while what
+it reads is unchanged, it returns the same value.
+
+```zena
+if (terms.kind(term) == TermKind.Variable) {
+  return terms.variableNumber(term);
+}
+```
+
+`variableNumber` has `requires (this.kind(term) == TermKind.Variable)`.
+The `if` already called `kind(term)`, and nothing was written between
+that call and the call of `variableNumber`. So the `kind(term)` in the
+clause has the result the `if` tested, and the clause is proved. The
+body of `kind` is not read. This is built.
+
+The verifier gives two calls one unknown for their result when all of
+this holds:
+
+- Both call the same function, and the call can run only that
+  function ([Reading a callee's body](#reading-a-callees-body), "Which
+  calls").
+- The function writes nothing a caller can see and never suspends.
+- On every path to a return, the function reads only fields, module
+  variables and array elements that the verifier keeps track of. A
+  call of a host function, a call through a function value and a read
+  of linear memory are none of those.
+- The function returns one integer or boolean. A function that returns
+  an object may make a new one each time.
+- The arguments are the same, and each field, module variable and
+  array type that the function reads holds the same at both calls.
+
+What a function writes and reads comes from its write bound
+([What a call may write](#what-a-call-may-write)), which now also has
+what the function reads on a path that returns. A read on the way to
+a `throw` does not count: an index out of bounds makes an error that
+records a stack trace, and the host function for that would otherwise
+make almost every function read everything.
+
+"The same" is decided without the solver. The verifier keeps one term
+for each distinct formula, so two arguments are the same when they are
+one term, and a field holds the same at two calls when no write to it,
+through any reference, lies between them. So `f(a)` and `f(b)` are two
+unknowns even where `a == b` is known. Unknown functions in the solver
+([The solver](#the-solver), "Parts") would say that the two are equal,
+and are not built.
+
+The two calls can be anywhere the verifier translates a call: in the
+function being verified, in a callee's clause, in a body that is read,
+or in the constructor that made an object
+([Facts across a package boundary](#facts-across-a-package-boundary),
+"From a class's constructors"). A constructor with
+`requires (isPort(n))` that stores `n` in a field without `var` says
+that `isPort(port.n)` holds of every object, when `isPort` reads
+nothing that can change.
+
+When a clause is not proved this way and the body of one of the calls
+is read, what the body returns is said of every call with that
+result.
+
+Like a write bound, what a function reads comes from its body, in
+another package as much as in this one ([Open questions](#open-questions),
+"Proofs that depend on a dependency's bodies").
+
+#### Unfolding
+
+The verifier reads the body of a function called in a condition, with
+the call's arguments in place of the parameters. This document calls
+that _unfolding_. The call is inside a clause, and the rules of
+[Reading a callee's body](#reading-a-callees-body) apply to it as to a
+call in code: the body is read when the clause is not proved with the
+call's result unknown. Whether the body of a function of another
+package may be unfolded is open ([Open questions](#open-questions),
+"Reading a callee's body").
+
+As built, a call in a clause of the function being verified is
+unfolded: it is an instruction of that function like any other call.
+A call in a callee's clause is not, and its result is an unknown that
+only the rule above says anything of.
 
 A function called in a condition has to be pure. A recursive one has
 one more rule, which the next paragraph states. The reason for it: in
@@ -1111,9 +1215,9 @@ returns, and a call that never returns breaks no clause. A condition
 has to have a value, and a call that never returns gives it none.
 
 A recursive pure function is unfolded only if it has a `decreases`
-clause ([Termination](#termination)). Without one the verifier treats
-a call as an unknown function of its arguments: two calls with equal
-arguments are equal, and nothing else is known.
+clause ([Termination](#termination)). Without one a call of it is
+known only as a call that is not unfolded is: by the result it shares
+with the same call made elsewhere.
 
 Unfolding a recursive function has to stop somewhere. The verifier
 unfolds a fixed number of levels, and below that the call is the
@@ -2269,7 +2373,13 @@ build relies on proofs, an error in one of these produces wrong code:
 - that no array has 2^31 elements or more. An array's length is an
   `i32` to a program, and the verifier takes it for one that is not
   negative. WebAssembly allows a longer array, and no runtime Zena runs
-  on makes one: an `i8` array of that length is two gigabytes.
+  on makes one: an `i8` array of that length is two gigabytes;
+- that a float operation gives the same bits each time it is given
+  the same bits. WebAssembly lets the bits of a NaN that an operation
+  makes differ from one execution to the next, and a function can
+  return those bits as an integer. The verifier takes two calls of
+  such a function to return the same integer
+  ([The same call gives the same result](#the-same-call-gives-the-same-result)).
 
 The damage a wrong proof can do is bounded by WebAssembly's own type
 checks. Narrowing a reference still compiles to a cast or a null check

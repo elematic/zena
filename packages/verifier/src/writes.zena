@@ -294,6 +294,14 @@ export final class StateSet {
   #globalCauses = new GrowableArray<Cause>();
   /** Of which arrays the elements are in the set, when it is not everything. */
   elements = new Places();
+  /**
+   * The types of the arrays whose elements are in the set, and whether
+   * some array's type was not known. An array type whose elements can be
+   * assigned has no subtype, so an array of one of these types is of no
+   * other.
+   */
+  #elementTypes = new GrowableArray<WasmArray>();
+  var(#hasUnknownElementType) hasUnknownElementType = false;
   /** Why linear memory is in the set, or null when it is not. */
   var(#memoryCause) memoryCause: Cause | null = null;
 
@@ -302,6 +310,40 @@ export final class StateSet {
     get {
       return this.#allCause != null;
     }
+  }
+
+  /** Whether nothing is in the set. */
+  isEmpty: boolean {
+    get {
+      return this.#allCause == null && this.#fields.length == 0 && this.#globals.length == 0 &&
+        this.elements.firstCause == null && this.#memoryCause == null;
+    }
+  }
+
+  /** The types of the arrays whose elements are in the set, when every one is known. */
+  elementTypes: GrowableArray<WasmArray> {
+    get {
+      return this.#elementTypes;
+    }
+  }
+
+  /**
+   * Adds the type of an array whose elements are in the set, or null
+   * for an array whose type is not known. Returns whether the set grew.
+   */
+  addElementType(type: WasmArray | null): boolean {
+    if (type == null) {
+      let grew = !this.#hasUnknownElementType;
+      this.#hasUnknownElementType = true;
+      return grew;
+    }
+    for (let known in this.#elementTypes) {
+      if (known === type) {
+        return false;
+      }
+    }
+    this.#elementTypes.push(type);
+    return true;
   }
 
   /** The fields, when the set is not everything. */
@@ -489,6 +531,13 @@ export final class WriteBound {
    */
   reads = new StateSet();
   /**
+   * What it may read of that state in a call that returns. A read in a
+   * block that cannot reach a return is left out, as a write there is
+   * left out of `returning`: one on the way to a `throw`, such as what
+   * making the error reads.
+   */
+  readsReturning = new StateSet();
+  /**
    * Why the function may suspend, or start something that does, or null
    * when it does not: an `await` or a `yield`, in it or in a function
    * it calls. Other code runs before the rest of its body does.
@@ -499,6 +548,32 @@ export final class WriteBound {
   callsLeaving = new GrowableArray<CallSite>();
   /** Whether the body catches an exception anywhere. */
   var catches = false;
+
+  /**
+   * The state that the integers a call returns depend on, besides the
+   * call's arguments, or null when they may depend on more. With a set
+   * here, two calls return the same integers when their arguments are
+   * the same and everything in the set holds at the second call what
+   * it held at the first.
+   *
+   * That is so for a function that writes nothing a caller can see,
+   * never suspends, and whose reads on the way to a return are all
+   * known: no read of linear memory, and no code that is not at hand,
+   * which makes a set everything. What such a function computes, it
+   * computes from its arguments, from state that never changes, from
+   * the objects it makes, and from what it reads here. An object it
+   * returns is another object each time, so this says nothing of a
+   * reference.
+   */
+  resultDependsOn: StateSet | null {
+    get {
+      let read = this.readsReturning;
+      if (!this.returning.isEmpty || this.suspends != null || read.isAll || read.hasMemory) {
+        return null;
+      }
+      return read;
+    }
+  }
 }
 
 /** The bounds of the functions of one compile. */
@@ -557,6 +632,10 @@ export final class WriteBounds {
           if (this.#take(bound.returning, written, call, key)) {
             grew = true;
           }
+          let read = if (bound.catches) callee?.reads ?? null else callee?.readsReturning ?? null;
+          if (this.#take(bound.readsReturning, read, call, key)) {
+            grew = true;
+          }
         }
       }
     }
@@ -593,6 +672,16 @@ export final class WriteBounds {
       return into.addAll(new Cause(caller, call.inst, all));
     }
     var grew = takePlaces(into.elements, from.elements, call, caller);
+    // The types are taken whole: an array the caller made and handed
+    // over is left out of the places, and its type is not.
+    if (from.hasUnknownElementType && into.addElementType(null)) {
+      grew = true;
+    }
+    for (let type in from.elementTypes) {
+      if (into.addElementType(type)) {
+        grew = true;
+      }
+    }
     let memory = from.memoryCause;
     if (memory != null && !into.hasMemory) {
       into.addMemory(new Cause(caller, call.inst, memory));
@@ -686,8 +775,12 @@ function ownAccesses(func: WasmFunction, body: IrBody): WriteBound {
   // block can reach a return.
   let always = [bound.leaving];
   let whenReturning = [bound.leaving, bound.returning];
+  // So does a read.
+  let readAlways = [bound.reads];
+  let readWhenReturning = [bound.reads, bound.readsReturning];
   for (var block = 0; block < body.blocks.length; block += 1) {
     let written = if (returns[block]) whenReturning else always;
+    let read = if (returns[block]) readWhenReturning else readAlways;
     for (let inst in body.blocks[block].insts) {
       let op = body.op(inst);
       if (op == IrOp.try_br) {
@@ -702,9 +795,14 @@ function ownAccesses(func: WasmFunction, body: IrBody): WriteBound {
           for (let set in written) {
             set.addAll(cause);
           }
-          bound.reads.addAll(cause);
+          for (let set in read) {
+            set.addAll(cause);
+          }
         } else if (sites.endsARead(inst)) {
-          bound.reads.addAll(new Cause(func, inst, null));
+          let cause = new Cause(func, inst, null);
+          for (let set in read) {
+            set.addAll(cause);
+          }
         }
       } else if (op == IrOp.await_ || op == IrOp.yield_) {
         if (bound.suspends == null) {
@@ -724,12 +822,13 @@ function ownAccesses(func: WasmFunction, body: IrBody): WriteBound {
         }
       } else if (op == IrOp.struct_get) {
         let field = fieldOf(body, inst);
-        if (field == null) {
-          bound.reads.addAll(new Cause(func, inst, null));
-        } else if (field.isMutable) {
-          addField(
-            bound.reads, field, originOf(body, kinds, body.a[inst]), new Cause(func, inst, null)
-          );
+        let cause = new Cause(func, inst, null);
+        for (let set in read) {
+          if (field == null) {
+            set.addAll(cause);
+          } else if (field.isMutable) {
+            addField(set, field, originOf(body, kinds, body.a[inst]), cause);
+          }
         }
       } else if (op == IrOp.global_set) {
         let global = globalOf(body, inst);
@@ -743,39 +842,51 @@ function ownAccesses(func: WasmFunction, body: IrBody): WriteBound {
         }
       } else if (op == IrOp.global_get) {
         let global = globalOf(body, inst);
-        if (global == null) {
-          bound.reads.addAll(new Cause(func, inst, null));
-        } else if (canChange(global)) {
-          bound.reads.addGlobal(global, new Cause(func, inst, null));
+        let cause = new Cause(func, inst, null);
+        for (let set in read) {
+          if (global == null) {
+            set.addAll(cause);
+          } else if (canChange(global)) {
+            set.addGlobal(global, cause);
+          }
         }
       } else if (op == IrOp.array_set || op == IrOp.array_copy) {
         // The first operand is the array written. A copy's are
         // `[dest, destOffset, source, sourceOffset, length]`.
         let start = body.a[inst];
         let cause = new Cause(func, inst, null);
-        let origin = originOf(body, kinds, body.extra[start]);
         for (let set in written) {
-          addPlace(set.elements, origin, cause);
+          addElements(set, body, kinds, body.extra[start], cause);
         }
         if (op == IrOp.array_copy) {
-          addElementRead(bound.reads, body, kinds, body.extra[start + 2], cause);
+          for (let set in read) {
+            addElementRead(set, body, kinds, body.extra[start + 2], cause);
+          }
         }
       } else if (op == IrOp.array_get || op == IrOp.array_get_u || op == IrOp.array_get_s) {
-        addElementRead(bound.reads, body, kinds, body.a[inst], new Cause(func, inst, null));
+        let cause = new Cause(func, inst, null);
+        for (let set in read) {
+          addElementRead(set, body, kinds, body.a[inst], cause);
+        }
       } else if (writesMemory(op)) {
         let cause = new Cause(func, inst, null);
         for (let set in written) {
           set.addMemory(cause);
         }
       } else if (readsMemory(op)) {
-        bound.reads.addMemory(new Cause(func, inst, null));
+        let cause = new Cause(func, inst, null);
+        for (let set in read) {
+          set.addMemory(cause);
+        }
       } else if (op == IrOp.call_ref || op == IrOp.ret_call_ref) {
         // What runs is not known.
         let cause = new Cause(func, inst, null);
         for (let set in written) {
           set.addAll(cause);
         }
-        bound.reads.addAll(cause);
+        for (let set in read) {
+          set.addAll(cause);
+        }
       } else if (op == IrOp.call || op == IrOp.ret_call) {
         let reference = body.refTable[body.b[inst]];
         if (reference is IrRefFunc) {
@@ -796,7 +907,9 @@ function ownAccesses(func: WasmFunction, body: IrBody): WriteBound {
           for (let set in written) {
             set.addAll(cause);
           }
-          bound.reads.addAll(cause);
+          for (let set in read) {
+            set.addAll(cause);
+          }
         }
       }
     }
@@ -838,7 +951,33 @@ export function canChange(global: WasmGlobal): boolean {
 function addElementRead(
   reads: StateSet, body: IrBody, kinds: FixedArray<i32>, array: i32, cause: Cause,
 ): void {
-  let type = body.resultType(array);
+  // An array whose type is not known may be one that can change.
+  let type = arrayTypeOf(body, array);
+  if (type != null && !type.isMutable) {
+    return;
+  }
+  addElements(reads, body, kinds, array, cause);
+}
+
+/**
+ * Adds the elements of `array`, a value of `body`, to `into`: of which
+ * array (`originOf`), and of which type. An array the body made adds
+ * nothing.
+ */
+function addElements(
+  into: StateSet, body: IrBody, kinds: FixedArray<i32>, array: i32, cause: Cause,
+): void {
+  let origin = originOf(body, kinds, array);
+  if (origin == NEW_OBJECT) {
+    return;
+  }
+  addPlace(into.elements, origin, cause);
+  into.addElementType(arrayTypeOf(body, array));
+}
+
+/** The array type of a value that is an array, or null when its type does not say which. */
+export function arrayTypeOf(body: IrBody, value: i32): WasmArray | null {
+  let type = body.resultType(value);
   let target = if (type is ValTypeRef) {
     type.target
   } else if (type is ValTypeRefNull) {
@@ -846,11 +985,7 @@ function addElementRead(
   } else {
     null
   };
-  // An array whose type is not known may be one that can change.
-  if (target is WasmArray && !target.isMutable) {
-    return;
-  }
-  addPlace(reads.elements, originOf(body, kinds, array), cause);
+  return if (target is WasmArray) target else null;
 }
 
 function writesMemory(op: IrOp): boolean {

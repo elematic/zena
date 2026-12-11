@@ -464,8 +464,9 @@ Subcommands (`./target/release/zena <subcommand>`):
   by their invariants and by the bounds it finds for their counters,
   calls by their callees' clauses, and by the
   callee's body where the clause asked about is not proved without it
-  (a call through an interface by the interface method's clauses), the
-  integer and
+  (a call through an interface by the interface method's clauses), two
+  calls of a function that changes nothing as one result when their
+  arguments and the state it reads are the same, the integer and
   reference fields of objects and of records, what a class's
   constructors give every object of the class, module variables, and
   the lengths and elements of arrays (see the package's README).
