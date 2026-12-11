@@ -866,6 +866,94 @@ let codeEditorTests = suite(
         host.unmount();
       }
     );
+
+    test(
+      'CodeEditor click places caret on clicked line/column both unscrolled and scrolled',
+      async () => {
+        var lines = '';
+        for (var i = 1; i <= 40; i += 1) {
+          if (i > 1) {
+            lines = lines + '\n';
+          }
+          let num = if (i < 10) `0${i}` else `${i}`;
+          lines = lines + `let line_${num} = "value_${num}";`;
+        }
+        var latestValue = lines;
+        let editor = new CodeEditor(
+          lines,
+          some(SyntaxLanguage.Zena),
+          [],
+          '',
+          true,
+          false,
+          true,
+          2,
+          (v) => {
+            latestValue = v;
+          },
+          null,
+          false,
+          false,
+          false,
+          'Multi-line code editor',
+          null,
+          Style { height: px(220.0) }
+        );
+        let root = new WrapView(
+          () => @ui Box {
+            style: pageStyle,
+
+            $(editor)
+          }
+        );
+        let host = await TestHost.mount(
+          root,
+          { width: 680 as u32, height: 320 as u32 }
+        );
+
+        let codeRect = host.getByText('let line_01', false);
+        // Click around line 4 (0-based line 3) in the middle of the line.
+        await host.click(codeRect.x + 120.0, codeRect.y + 62.0);
+        await host.settle();
+        let unscrolledCaret = editor.selections.primary.focus;
+        let unscrolledPos = editor.document.lines.lineColAt(unscrolledCaret);
+        isTrue(
+          unscrolledPos.line == 3 && unscrolledPos.col >= 8 && unscrolledPos.col <= 22,
+          `expected unscrolled click on line 3 col 8..22, got line ${unscrolledPos.line} col ${unscrolledPos.col} (offset ${unscrolledCaret})`
+        );
+
+        // Type a marker and confirm it inserts into line 4 (not offset 0).
+        await host.typeText('/*HIT*/');
+        await host.settle();
+        isTrue(
+          editor.document.lines.lineSlice(3).contains('/*HIT*/')
+            && !latestValue.startsWith('/*HIT*/'),
+          `expected typed text on line 4, got line 3="${editor.document.lines.lineSlice(3)}"`
+        );
+
+        // Scroll down ~300px (~20 lines) and click the exact same viewport point.
+        await host.wheel(codeRect.x + 120.0, codeRect.y + 62.0, 0.0, 300.0);
+        await host.settle();
+        await host.click(codeRect.x + 120.0, codeRect.y + 62.0);
+        await host.settle();
+        let scrolledCaret = editor.selections.primary.focus;
+        let scrolledPos = editor.document.lines.lineColAt(scrolledCaret);
+        isTrue(
+          scrolledPos.line >= 18 && scrolledPos.col >= 8,
+          `expected scrolled click to land on line >= 18 col >= 8, got line ${scrolledPos.line} col ${scrolledPos.col} (offset ${scrolledCaret})`
+        );
+
+        // Type another marker at the scrolled caret and verify it lands on that scrolled line.
+        await host.typeText('/*SCROLLED*/');
+        await host.settle();
+        isTrue(
+          editor.document.lines.lineSlice(scrolledPos.line).contains('/*SCROLLED*/'),
+          `expected scrolled edit on line ${scrolledPos.line}, got "${editor.document.lines.lineSlice(scrolledPos.line)}"`
+        );
+
+        host.unmount();
+      }
+    );
   }
 );
 

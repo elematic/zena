@@ -7,6 +7,7 @@
 
 import {Option, StringBuilder, none, some} from 'zena:core';
 import {State, signal, untrack} from 'zena:signals';
+import {HostAttribute, StyleKeyHost} from 'zenafx:host/style';
 import {
   CodeDocument,
   DeleteStep,
@@ -396,6 +397,9 @@ let codePlaceholderStyle = Style {
 /** BFS index of the code `Text` node inside `CodeTextSurface`. */
 let CODE_TEXT_BFS = 1 as u32;
 
+/** BFS index of the scrollable code container inside `CodeEditor`. */
+let CODE_SCROLL_BFS = 2 as u32;
+
 /**
  * Isolated single-node text surface so `CODE_TEXT_BFS` is always `1`, regardless
  * of whether the parent renders a line-number gutter or placeholder.
@@ -409,10 +413,14 @@ final class CodeTextSurface extends View {
   @signal var wordWrap: boolean;
   #isEditable: boolean;
 
-  new(text: String, spans: Array<TextSpan>, decorations: Array<RangeDecoration>, carets: Array<TextCaret>, isDisabled: boolean, wordWrap: boolean, isEditable: boolean = false) : text = text, spans = spans, decorations = decorations, carets = carets, isDisabled = isDisabled, wordWrap = wordWrap, #isEditable = isEditable, super() {}
+  new(this.text: String, this.spans: Array<TextSpan>, this.decorations: Array<RangeDecoration>, this.carets: Array<TextCaret>, this.isDisabled: boolean, this.wordWrap: boolean, this.#isEditable: boolean = false) : super() {}
 
   indexAt(x: f32, y: f32): i32 {
     return this.textIndexAt(CODE_TEXT_BFS, x, y) as i32;
+  }
+
+  select(anchor: i32, focus: i32): void {
+    this.selectAt(CODE_TEXT_BFS, anchor, focus);
   }
 
   caretRectAt(offset: i32): Option<Rect> {
@@ -424,38 +432,43 @@ final class CodeTextSurface extends View {
   }
 
   build(): TemplateInstance {
-    let textNode = if (this.#isEditable) {
-      @ui Text(
-        $(this.text)
-      ) {
-        editable: true,
-        style: $(Style {
-          ...codeTextStyle,
-          whiteSpace: if (this.wordWrap) WhiteSpace.Normal else WhiteSpace.NoWrap
-        }),
-        tags: $(buildStateTags(this.isDisabled)),
-        spans: $(this.spans),
-        decorations: $(this.decorations),
-        carets: $(this.carets)
+    // Keep `Text` as a direct static child at `CODE_TEXT_BFS = 1` (never inside
+    // a dynamic `$(...)` slot) so `textIndexAt`, `textCaretRect`, `textMoveLine`,
+    // and `selectAt` target the shaped text node directly.
+    if (this.#isEditable) {
+      return @ui Box {
+        style: Style { align: Align.Stretch, shrink: 0.0 },
+
+        Text(
+          $(this.text)
+        ) {
+          editable: true,
+          style: $(Style {
+            ...codeTextStyle,
+            whiteSpace: if (this.wordWrap) WhiteSpace.Normal else WhiteSpace.NoWrap
+          }),
+          tags: $(buildStateTags(this.isDisabled)),
+          spans: $(this.spans),
+          decorations: $(this.decorations),
+          carets: $(this.carets)
+        }
       };
-    } else {
-      @ui Text(
-        $(this.text)
-      ) {
-        style: $(Style {
-          ...codeTextStyle,
-          whiteSpace: if (this.wordWrap) WhiteSpace.Normal else WhiteSpace.NoWrap
-        }),
-        tags: $(buildStateTags(this.isDisabled)),
-        spans: $(this.spans),
-        decorations: $(this.decorations),
-        carets: $(this.carets)
-      };
-    };
+    }
     return @ui Box {
       style: Style { align: Align.Stretch, shrink: 0.0 },
 
-      $(textNode)
+      Text(
+        $(this.text)
+      ) {
+        style: $(Style {
+          ...codeTextStyle,
+          whiteSpace: if (this.wordWrap) WhiteSpace.Normal else WhiteSpace.NoWrap
+        }),
+        tags: $(buildStateTags(this.isDisabled)),
+        spans: $(this.spans),
+        decorations: $(this.decorations),
+        carets: $(this.carets)
+      }
     };
   }
 }
@@ -634,6 +647,11 @@ export class CodeEditor extends View {
   var #onContextMenu: ((x: f32, y: f32) => void) | null;
   var #dragAnchor: i32 = 0;
   var #dragging: boolean = false;
+  var #viewportWidth: f32 = 0.0;
+  var #viewportHeight: f32 = 0.0;
+  var #scrollX: f32 = 0.0;
+  var #scrollY: f32 = 0.0;
+  var #scrollReachY: f32 = 0.0;
   #surface = new CodeTextSurface('', [], [], [], false, false, true);
 
   new(value: String = '', language: Option<SyntaxLanguage> = some(
@@ -669,6 +687,14 @@ export class CodeEditor extends View {
           this.#text = this.#doc.text;
           this.#selections = this.#doc.selections;
           this.#lineCount = this.#doc.lineCount;
+          if (nextVal.isEmpty) {
+            this.#scrollX = 0.0;
+            this.#scrollY = 0.0;
+            let node = this.hostNode();
+            if (node != null) {
+              node.setScroll(CODE_SCROLL_BFS, 0.0, 0.0);
+            }
+          }
           this.#syncSurface();
         }
       );
@@ -860,6 +886,13 @@ export class CodeEditor extends View {
         this.#syncSurface();
       }
     );
+    this.watchSize(
+      CODE_SCROLL_BFS,
+      (w, h) => {
+        this.#viewportWidth = w;
+        this.#viewportHeight = h;
+      }
+    );
   }
 
   #buildCarets(): Array<TextCaret> {
@@ -926,7 +959,64 @@ export class CodeEditor extends View {
         schg(nextSel);
       }
     }
+    if (this.#isFocused) {
+      let primary = nextSel.primary;
+      this.#surface.select(primary.anchor, primary.focus);
+    }
     this.#syncSurface();
+    this.#revealCaret();
+  }
+
+  #revealCaret(): void {
+    untrack(
+      () => {
+        if (this.#viewportHeight <= 0.0 && this.#viewportWidth <= 0.0) {
+          return;
+        }
+        let focusOff = this.#selections.primary.focus;
+        if (let (true, rect) = this.#surface.caretRectAt(focusOff)) {
+          if (rect.height <= 0.0) {
+            return;
+          }
+          var nextX = this.#scrollX;
+          var nextY = this.#scrollY;
+          if (this.#viewportHeight > 0.0) {
+            let topPad: f32 = 8.0;
+            let botPad: f32 = 10.0;
+            if (rect.y < nextY + topPad) {
+              nextY = if (rect.y > topPad) rect.y - topPad else 0.0;
+            } else if (rect.y + rect.height
+              > nextY + this.#viewportHeight - botPad) {
+              nextY = rect.y + rect.height - this.#viewportHeight + botPad;
+            }
+            if (nextY < 0.0) {
+              nextY = 0.0;
+            }
+          }
+          if (this.#viewportWidth > 0.0 && !this.#wordWrap) {
+            let leftPad: f32 = 12.0;
+            let rightPad: f32 = 16.0;
+            if (rect.x < nextX + leftPad) {
+              nextX = if (rect.x > leftPad) rect.x - leftPad else 0.0;
+            } else if (rect.x + rect.width
+              > nextX + this.#viewportWidth - rightPad) {
+              nextX = rect.x + rect.width - this.#viewportWidth + rightPad;
+            }
+            if (nextX < 0.0) {
+              nextX = 0.0;
+            }
+          }
+          if (nextX != this.#scrollX || nextY != this.#scrollY) {
+            this.#scrollX = nextX;
+            this.#scrollY = nextY;
+            let node = this.hostNode();
+            if (node != null) {
+              node.setScroll(CODE_SCROLL_BFS, nextX, nextY);
+            }
+          }
+        }
+      }
+    );
   }
 
   #onKey(event: KeyEvent): KeyAnswer {
@@ -1103,7 +1193,7 @@ export class CodeEditor extends View {
 
   build(): TemplateInstance {
     let effDisabled = this.#effectiveDisabled();
-    return @ui Box {
+    let inst = @ui Box {
       style: $(this.#outerStyle()),
       focusable: true,
       semantics: $(this.#semantics()),
@@ -1149,7 +1239,11 @@ export class CodeEditor extends View {
             return Answer.Pass;
           }
           this.focusAt(0 as u32);
-          let idx = this.#surface.indexAt(e.x, e.y);
+          this.#isFocused = true;
+          let idx = this.#surface.indexAt(
+            e.x + this.#scrollX,
+            e.y + this.#scrollY
+          );
           let prevSel = this.#doc.selections;
           if (e.modifiers.alt) {
             this.#doc.addCursorAt(idx);
@@ -1173,7 +1267,10 @@ export class CodeEditor extends View {
           if (!this.#dragging || this.#effectiveDisabled()) {
             return;
           }
-          let idx = this.#surface.indexAt(e.x, e.y);
+          let idx = this.#surface.indexAt(
+            e.x + this.#scrollX,
+            e.y + this.#scrollY
+          );
           let prevSel = this.#doc.selections;
           this.#doc.setSelections(
             SelectionSet.single(new SelectionRange(this.#dragAnchor, idx, none))
@@ -1193,5 +1290,28 @@ export class CodeEditor extends View {
         ) { style: codePlaceholderStyle }
       }
     };
+    inst.watchScroll(
+      CODE_SCROLL_BFS,
+      (y, reach) => {
+        untrack(
+          () => {
+            this.#scrollY = y;
+            this.#scrollReachY = reach;
+          }
+        );
+      }
+    );
+    inst.watchNumber(
+      CODE_SCROLL_BFS,
+      new StyleKeyHost(HostAttribute.ScrollX),
+      (x) => {
+        untrack(
+          () => {
+            this.#scrollX = x;
+          }
+        );
+      }
+    );
+    return inst;
   }
 }
