@@ -1,6 +1,6 @@
 ---
 name: cold-read
-description: Have a reader with no context list the sentences of a text it cannot follow. Use before opening a pull request whose description or documentation explains a design, before asking for review of a design document, and when a person says some prose is hard to read.
+description: Have a reader with no context list the sentences of a design document it cannot follow. Use when a person says a design document is hard to read, or when you are unsure of a new one. Not for pull request descriptions or commit messages.
 ---
 
 # Read a text cold
@@ -10,10 +10,20 @@ it does not show which sentences leave that out. A reader who has only
 the text does. `docs/writing-style.md`, "Clarity", has an example of
 such a sentence.
 
-1. Collect what a reviewer will read into files: the pull request's
-   title and description, and the added prose of the diff
-   (`git diff <base> <branch>` to a file). Prose is Markdown, comments,
-   change files and test names.
+The goal is sentences that a person understands the first time
+(`docs/writing-style.md`, "Clarity"). A cold read is one way to find
+the sentences that miss it. It is not the goal: a text does not have
+to explain itself in full to a stranger, and a text that passes can
+still be written in sentences nobody would say.
+
+This is for a design document. A pull request's description and a
+commit message are for a reviewer who knows the project and has the
+diff. They are not read cold (`docs/writing-style.md`, "Commit
+messages and PR descriptions").
+
+1. Collect the document's new prose into a file: the document itself,
+   or for a change to one, the added lines of
+   `git diff <base> <branch> -- docs/design/`.
 2. Start a new agent that has none of your conversation. Tell it:
 
    - who it is: a programmer who knows the language and the general
@@ -35,9 +45,14 @@ such a sentence.
    Do not tell it what the text is meant to say. A reader that knows
    reads the meaning in.
 
-3. Fix every sentence it reports. A wrong guess is a sentence that says
-   something else than you meant. A right guess after three readings
-   still counts. Where one word is reported with two meanings, pick one
-   meaning and use another word for the other, everywhere.
-4. When the fixes changed much, run it again on the new text with a new
-   agent. The first one now knows what the text means.
+3. Rewrite each sentence it could not follow as you would say it to a
+   colleague. A wrong guess is a sentence that says something else than
+   you meant. Where one word is reported with two meanings, pick one
+   meaning and use another word for the other, everywhere. Do not
+   answer a finding by adding a definition, a glossary or background,
+   unless the document is missing something its own readers need. A
+   plainer or shorter sentence is the usual fix, and some findings need
+   none.
+4. When the fixes rewrote an argument, run it once more on the new text
+   with a new agent. The first one now knows what the text means. Stop
+   after the second read: fix what it reports and go on.

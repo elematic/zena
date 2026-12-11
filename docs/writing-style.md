@@ -104,8 +104,28 @@ sentence has none of the three. Written out, with the case first:
 > report then says "is proved" and lists neither constructor. If someone
 > edits one of the two constructors, the other still proves the clause.
 
+A sentence can name everything and still be hard, because it hangs one
+clause off another and leaves the reader to sort out what each "that",
+"which" and "it" points back to:
+
+> It also proposes that the variable is not above each value that no
+> turn changes and that the loop compares the variable with.
+
+Nobody would say that aloud. Said the way one would say it to a
+colleague:
+
+> Suppose the loop tests `i < limit`, and no turn changes `limit`. The
+> verifier then also proposes `i <= limit`.
+
 The rules that follow:
 
+- Write what you would say to a colleague across the table. The goal is
+  a sentence that a person understands the first time, and no more than
+  that: not a sentence that defines every word for a stranger.
+- Go easy on "it", "that", "which", "this" and "the thing" as stand-ins
+  for something said earlier. Each one sends the reader back to look
+  for a noun. When a sentence has two of them, or a "which" inside a
+  "that", say the noun again or make two sentences.
 - One idea per sentence. If a sentence needs a second reading, split it.
 - Give every verb its subject and its object, and write each as the
   thing it is: "names neither" → "the report lists neither
@@ -123,11 +143,17 @@ The rules that follow:
 
 This applies to review comments and discussion as much as to documents.
 
-Rereading your own text does not find these sentences, because you know
-what each word refers to. Before asking a person to read a description
-or a document that explains a design, follow the `cold-read` skill
+Rereading your own text often misses these sentences, because you
+know what each word refers to. Reading the text aloud, or imagining
+saying it, finds most of them. For a new or much changed design
+document there is also the `cold-read` skill
 (`.claude/skills/cold-read/SKILL.md`): a reader with no context lists
-the sentences it cannot follow, and you fix them.
+the sentences it cannot follow. Use it when a person says a document is
+hard to follow, or when you are unsure of one. Its findings are a way
+to find hard sentences, and the fix is a plainer sentence, not more
+explanation. A pull request's description is not read that way: it is
+short and written for a reviewer who knows the project ("Commit
+messages and PR descriptions").
 
 ## Self-contained documents
 
@@ -181,6 +207,19 @@ context is missing.
 - Say what was done, concisely. A short title (scope tags like
   `[compiler]` are fine), then a body only if the change needs
   explanation beyond the diff.
+- Write for the reviewer, who knows the project and has the diff. A
+  description has what the reviewer cannot get from the diff: what
+  changes for a user, in a sentence or one example; what the reviewer
+  has to decide; and what was measured, if anything was. It defines no
+  terms and explains no background.
+- Do not repeat a document. When the change adds or edits a design
+  document, a README or a `CONTEXT.md`, the description points to the
+  section and says in two or three sentences what it holds. How the
+  change works, why it is correct and what each test covers belong in
+  those files and in the tests.
+- As a guide, a title fits in about 70 characters and a description in
+  about 2,500. A description several times that long is a document:
+  move the text to where documents go.
 - Describe the change, not the process. Leave out how the work unfolded
   ("after investigating...", "first tried...").
 - Refer to work by what it does, never by plan step or roadmap label —
