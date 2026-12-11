@@ -908,10 +908,44 @@ export let tests = suite('zena-lang:verifier', () => {
     let raised = resultFor(verifier, 'raisedReading');
     isTrue(raised.verdict == Verdict.Proved, raised.describe());
     isTrue(raised.bodiesRead.contains('Floor.<ctor-body>'), namesOf(raised.bodiesRead));
-    // The function of the superclass's initializer list returns
-    // several values, and is not read. This clause is true.
+  });
+
+  test("a superclass's initializer list is read two levels down", async () => {
+    let verifier = await verified('fields.zena');
+    // The function of the superclass's initializer list returns one
+    // value for each field, and the subclass's constructor stores them.
     let three = resultFor(verifier, 'raisedIsThree');
-    isTrue(three.verdict == Verdict.NotProved && !three.canFail, three.describe());
+    isTrue(three.verdict == Verdict.Proved, three.describe());
+    isTrue(three.bodiesRead.contains('Floor.<ctor-init>'), namesOf(three.bodiesRead));
+    let four = resultFor(verifier, 'raisedIsFour');
+    isTrue(four.verdict == Verdict.NotProved && four.isExact, four.describe());
+    // The subclass's constructor calls the function of the initializer
+    // list of every class above it, so none is further down.
+    let lowest = resultFor(verifier, 'lowestIsThree');
+    isTrue(lowest.verdict == Verdict.Proved, lowest.describe());
+    isTrue(lowest.bodiesRead.contains('Lower.<ctor-init>'), namesOf(lowest.bodiesRead));
+    isTrue(lowest.bodiesRead.contains('Floor.<ctor-init>'), namesOf(lowest.bodiesRead));
+    // A function of an initializer list returns a value for each field
+    // its class declares, before the arguments for the class above.
+    let step = resultFor(verifier, 'lowestStep');
+    isTrue(step.verdict == Verdict.Proved, step.describe());
+    isTrue(step.bodiesRead.contains('Lower.<ctor-init>'), namesOf(step.bodiesRead));
+  });
+
+  test('a body that returns several values is read', async () => {
+    let verifier = await verified('bodies.zena');
+    let sum = resultFor(verifier, 'sumOfBoth');
+    isTrue(sum.verdict == Verdict.Proved, sum.describe());
+    equalText(namesOf(sum.bodiesRead), 'bothOf');
+    let wrong = resultFor(verifier, 'sumOfBothWrong');
+    isTrue(wrong.verdict == Verdict.NotProved && wrong.isExact, wrong.describe());
+    let half = resultFor(verifier, 'halfOfEight');
+    isTrue(half.verdict == Verdict.Proved, half.describe());
+    equalText(namesOf(half.bodiesRead), 'halfOfEven');
+    // The values come from a call inside a body that is read.
+    let twice = resultFor(verifier, 'sumOfBothTwice');
+    isTrue(twice.verdict == Verdict.Proved, twice.describe());
+    equalText(namesOf(twice.bodiesRead), 'bothOfTwice, bothOf');
   });
 
   test('a loop writes what the bodies read at a call inside it write, two levels down', async () => {
