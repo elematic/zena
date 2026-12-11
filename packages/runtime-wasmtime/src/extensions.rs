@@ -2657,7 +2657,10 @@ impl ComponentState {
         self.extensions.push(None);
         let (tx, loaded) = oneshot::channel();
         let (calls, calls_rx) = mpsc::unbounded_channel();
-        std::thread::spawn(move || serve(request, calls, calls_rx, tx));
+        std::thread::Builder::new()
+            .stack_size(crate::engine::DEFAULT_ASYNC_STACK_SIZE)
+            .spawn(move || serve(request, calls, calls_rx, tx))
+            .map_err(|e| format_err!("failed to spawn extension thread: {e}"))?;
         Ok(Ok(Pending { index, loaded }))
     }
 

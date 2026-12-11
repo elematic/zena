@@ -36,6 +36,21 @@ final class EmitFrame {
   new(this.blockId, this.isLoop);
 }
 
+enum EmitWorkKind {
+  DoTree,
+  DoBranch,
+  CloseFrame,
+  EmitElse
+}
+
+final class EmitWork {
+  kind: EmitWorkKind;
+  block: i32;
+  succ: IrSuccessor | null;
+  flushReturn: boolean;
+  new(this.kind, this.block, this.succ, this.flushReturn);
+}
+
 export final class ZirFunctionEmitter {
   wasm: WasmModule;
   emitter: WasmEmitter;
@@ -1144,7 +1159,32 @@ export final class ZirFunctionEmitter {
     }
   }
 
-  #doTree(x: i32): void {
+  #doTree(root: i32): void {
+    // Explicit LIFO continuation stack so emitting arbitrarily long
+    // chains of merge blocks / sequential branches / loop exits uses
+    // O(1) wasm call stack instead of recursing O(N) frames.
+    let work = growable([new EmitWork(EmitWorkKind.DoTree, root, null, false)]);
+    while (work.length > 0) {
+      let item = work.pop();
+      if (item.kind == EmitWorkKind.DoTree) {
+        this.#emitTreeNode(item.block, work);
+      } else if (item.kind == EmitWorkKind.DoBranch) {
+        this.#emitBranch(item.block, item.succ as IrSuccessor, work);
+      } else if (item.kind == EmitWorkKind.CloseFrame) {
+        if (item.flushReturn) {
+          this.#flushPendingReturn();
+        }
+        this.#scopeClosed();
+        this.emitter.emitEnd();
+        this.frames.pop();
+      } else {
+        this.#scopeElse();
+        this.emitter.emitElse();
+      }
+    }
+  }
+
+  #emitTreeNode(x: i32, work: GrowableArray<EmitWork>): void {
     if (this.cfg.isLoopHeader(x)) {
       // Dominator children OUTSIDE the natural loop are its exits:
       // they emit AFTER the loop `end`, behind labeled blocks, so a
@@ -1161,20 +1201,20 @@ export final class ZirFunctionEmitter {
         b += 1;
       }
       inLoop[x] = true;
-      let work = new Array<i32>();
+      let flood = new Array<i32>();
       for (var pK = 0; pK < this.cfg.predCount(x); pK += 1) {
         let p = this.cfg.pred(x, pK);
         if (this.cfg.rpoIndex[p] >= this.cfg.rpoIndex[x]) {
-          work.push(p);
+          flood.push(p);
         }
       }
-      while (work.length > 0) {
-        let m = work.pop();
+      while (flood.length > 0) {
+        let m = flood.pop();
         if (!inLoop[m]) {
           inLoop[m] = true;
           for (var qK = 0; qK < this.cfg.predCount(m); qK += 1) {
             let q = this.cfg.pred(m, qK);
-            work.push(q);
+            flood.push(q);
           }
         }
       }
@@ -1188,7 +1228,28 @@ export final class ZirFunctionEmitter {
           inLoopMerge.push(c);
         }
       }
-      this.#loopWithExits(x, inLoopMerge, exits, exits.length);
+      // Open one labeled block per loop exit (outermost = latest in RPO),
+      // pushing unwind actions in LIFO order so each exit emits after its
+      // block's `end`.
+      var eIdx = exits.length - 1;
+      while (eIdx >= 0) {
+        let y = exits[eIdx];
+        this.#flushPendingReturn();
+        this.#prologue = false;
+        this.frames.push(new EmitFrame(y, false));
+        this.#scopeOpened();
+        this.emitter.emitBlock(new ValTypeVoid());
+        work.push(new EmitWork(EmitWorkKind.DoTree, y, null, false));
+        work.push(new EmitWork(EmitWorkKind.CloseFrame, -1, null, false));
+        eIdx -= 1;
+      }
+      this.#flushPendingReturn();
+      this.#prologue = false;
+      this.frames.push(new EmitFrame(x, true));
+      this.#scopeOpened();
+      this.emitter.emitLoop(new ValTypeVoid());
+      work.push(new EmitWork(EmitWorkKind.CloseFrame, -1, null, true));
+      this.#emitNodeWithin(x, inLoopMerge, work);
     } else {
       let mergeChildren = new Array<i32>();
       for (var cK = 0; cK < this.cfg.domChildCount(x); cK += 1) {
@@ -1197,44 +1258,12 @@ export final class ZirFunctionEmitter {
           mergeChildren.push(c);
         }
       }
-      this.#nodeWithin(x, mergeChildren, mergeChildren.length);
+      this.#emitNodeWithin(x, mergeChildren, work);
     }
   }
 
-  /**
-   * Opens one labeled block per loop exit (outermost = latest in RPO,
-   * mirroring #nodeWithin), emits the loop inside them, then each
-   * exit's subtree after its block's end.
-   */
-  #loopWithExits(x: i32, inLoopMerge: GrowableArray<i32>, exits: GrowableArray<i32>,
-      count: i32): void {
-    if (count > 0) {
-      let y = exits[count - 1];
-      this.#flushPendingReturn();
-      this.#prologue = false;
-      this.frames.push(new EmitFrame(y, false));
-      this.#scopeOpened();
-      this.emitter.emitBlock(new ValTypeVoid());
-      this.#loopWithExits(x, inLoopMerge, exits, count - 1);
-      this.#scopeClosed();
-      this.emitter.emitEnd();
-      this.frames.pop();
-      this.#doTree(y);
-      return;
-    }
-    this.#flushPendingReturn();
-    this.#prologue = false;
-      this.frames.push(new EmitFrame(x, true));
-    this.#scopeOpened();
-    this.emitter.emitLoop(new ValTypeVoid());
-    this.#nodeWithin(x, inLoopMerge, inLoopMerge.length);
-    this.#flushPendingReturn();
-    this.#scopeClosed();
-    this.emitter.emitEnd();
-    this.frames.pop();
-  }
-
-  #nodeWithin(x: i32, mergeChildren: GrowableArray<i32>, count: i32): void {
+  #emitNodeWithin(x: i32, mergeChildren: GrowableArray<i32>,
+      work: GrowableArray<EmitWork>): void {
     // The node's own instructions emit BEFORE any merge-child wrapper
     // opens: a basic block has no branches, so the labels are only
     // needed from the terminator on. Hoisting matters for locals — a
@@ -1270,33 +1299,26 @@ export final class ZirFunctionEmitter {
       this.#emitInst(blk.insts[j]);
       j += 1;
     }
-    this.#wrapMerges(x, mergeChildren, count, tailStart);
-  }
-
-  #wrapMerges(x: i32, mergeChildren: GrowableArray<i32>, count: i32,
-      tailStart: i32): void {
-    if (count > 0) {
-      let y = mergeChildren[count - 1];
+    // Open merge-child blocks from outermost (latest in RPO) to innermost,
+    // scheduling each block's close and subtree emission on the LIFO stack.
+    var mIdx = mergeChildren.length - 1;
+    while (mIdx >= 0) {
+      let y = mergeChildren[mIdx];
       this.#flushPendingReturn();
       this.#prologue = false;
       this.frames.push(new EmitFrame(y, false));
       this.#scopeOpened();
       this.emitter.emitBlock(new ValTypeVoid());
-      this.#wrapMerges(x, mergeChildren, count - 1, tailStart);
-      this.#flushPendingReturn();
-      this.#scopeClosed();
-      this.emitter.emitEnd();
-      this.frames.pop();
-      this.#doTree(y);
-      return;
+      work.push(new EmitWork(EmitWorkKind.DoTree, y, null, false));
+      work.push(new EmitWork(EmitWorkKind.CloseFrame, -1, null, true));
+      mIdx -= 1;
     }
-    let blk = this.body.blocks[x];
-    var j = tailStart;
-    while (j < blk.insts.length - 1) {
-      this.#emitInst(blk.insts[j]);
-      j += 1;
+    var tj = tailStart;
+    while (tj < blk.insts.length - 1) {
+      this.#emitInst(blk.insts[tj]);
+      tj += 1;
     }
-    this.#emitTerminator(blk.insts[blk.insts.length - 1], x);
+    this.#emitTerminator(blk.insts[blk.insts.length - 1], x, work);
   }
 
   /** Writes a deferred outermost `return` because something follows it. */
@@ -1307,7 +1329,7 @@ export final class ZirFunctionEmitter {
     }
   }
 
-  #emitTerminator(inst: i32, from: i32): void {
+  #emitTerminator(inst: i32, from: i32, work: GrowableArray<EmitWork>): void {
     this.#flushPendingReturn();
     let {body} = this;
     let op = body.op(inst);
@@ -1405,7 +1427,7 @@ export final class ZirFunctionEmitter {
     }
     let succs = body.successors(inst);
     if (op == IrOp.br) {
-      this.#doBranch(from, succs[0]);
+      work.push(new EmitWork(EmitWorkKind.DoBranch, from, succs[0], false));
       return;
     }
     if (op == IrOp.try_br) {
@@ -1441,6 +1463,8 @@ export final class ZirFunctionEmitter {
         this.frames.push(new EmitFrame(join, false));
         this.#scopeOpened();
         this.emitter.emitBlock(new ValTypeVoid());
+        work.push(new EmitWork(EmitWorkKind.DoTree, join, null, false));
+        work.push(new EmitWork(EmitWorkKind.CloseFrame, -1, null, true));
       }
       // block $catch { try_table (catch tag -> $catch) { body } }
       // catch-path...   Exits from the body br straight to their
@@ -1455,21 +1479,10 @@ export final class ZirFunctionEmitter {
           ref.target.index, 0);
       this.#prologue = false;
       this.frames.push(new EmitFrame(-1, false));
-      this.#doBranch(from, succs[0]);
-      this.#scopeClosed();
-      this.emitter.emitEnd();
-      this.frames.pop();
-      this.#scopeClosed();
-      this.emitter.emitEnd();
-      this.frames.pop();
-      this.#doBranch(from, succs[1]);
-      if (hoistJoin) {
-        this.#flushPendingReturn();
-        this.#scopeClosed();
-        this.emitter.emitEnd();
-        this.frames.pop();
-        this.#doTree(join);
-      }
+      work.push(new EmitWork(EmitWorkKind.DoBranch, from, succs[1], false));
+      work.push(new EmitWork(EmitWorkKind.CloseFrame, -1, null, false));
+      work.push(new EmitWork(EmitWorkKind.CloseFrame, -1, null, false));
+      work.push(new EmitWork(EmitWorkKind.DoBranch, from, succs[0], false));
       return;
     }
     if (op == IrOp.br_if) {
@@ -1481,7 +1494,7 @@ export final class ZirFunctionEmitter {
       if (d0 >= 0 && this.#edgeHasNoMoves(succs[0])) {
         this.#pushValue(body.a[inst]);
         this.emitter.emitBrIf(d0);
-        this.#doBranch(from, succs[1]);
+        work.push(new EmitWork(EmitWorkKind.DoBranch, from, succs[1], false));
         return;
       }
       let d1 = this.#findDepth(succs[1].target);
@@ -1489,7 +1502,7 @@ export final class ZirFunctionEmitter {
         this.#pushValue(body.a[inst]);
         this.emitter.emitI32Eqz();
         this.emitter.emitBrIf(d1);
-        this.#doBranch(from, succs[0]);
+        work.push(new EmitWork(EmitWorkKind.DoBranch, from, succs[0], false));
         return;
       }
       this.#pushValue(body.a[inst]);
@@ -1497,19 +1510,16 @@ export final class ZirFunctionEmitter {
       this.emitter.emitIf(new ValTypeVoid());
       this.#prologue = false;
       this.frames.push(new EmitFrame(-1, false));
-      this.#doBranch(from, succs[0]);
-      this.#scopeElse();
-      this.emitter.emitElse();
-      this.#doBranch(from, succs[1]);
-      this.#scopeClosed();
-      this.emitter.emitEnd();
-      this.frames.pop();
+      work.push(new EmitWork(EmitWorkKind.CloseFrame, -1, null, false));
+      work.push(new EmitWork(EmitWorkKind.DoBranch, from, succs[1], false));
+      work.push(new EmitWork(EmitWorkKind.EmitElse, -1, null, false));
+      work.push(new EmitWork(EmitWorkKind.DoBranch, from, succs[0], false));
       return;
     }
     throw new Error('zir emit: unsupported terminator ' + irOpName(op));
   }
 
-  #doBranch(from: i32, s: IrSuccessor): void {
+  #emitBranch(from: i32, s: IrSuccessor, work: GrowableArray<EmitWork>): void {
     this.#flushPendingReturn();
     this.#copyArgs(s);
     // Anything with an open frame (loop headers, merge nodes, loop
@@ -1525,7 +1535,7 @@ export final class ZirFunctionEmitter {
           i32ToString(s.target));
     }
     // Single forward predecessor: place the target's subtree right here.
-    this.#doTree(s.target);
+    work.push(new EmitWork(EmitWorkKind.DoTree, s.target, null, false));
   }
 
   /** True when the edge's copies all coalesced away (no move plan). */

@@ -1455,29 +1455,32 @@ fn spawn_batch_run(
     let same_as_caller = config.debug == grant.debug;
     let engine = state.engine.clone();
     let (tx, rx) = tokio::sync::watch::channel(None);
-    std::thread::spawn(move || {
-        let finished = match refused {
-            Some(message) => RunFinished::failed(message),
-            None => {
-                // A time limit needs the engine whose code checks the
-                // epoch. Without one, the run shares its caller's
-                // engine, unless it asked for a different debug
-                // setting.
-                let engine = if config.timeout.is_some() {
-                    crate::engine::interruptible_component_engine(config.debug)
-                } else if same_as_caller {
-                    Ok(engine)
-                } else {
-                    crate::engine::shared_component_engine(config.debug)
-                };
-                match engine {
-                    Ok(engine) => run(&engine, &config),
-                    Err(e) => RunFinished::failed(format!("{e:#}")),
+    std::thread::Builder::new()
+        .stack_size(crate::engine::DEFAULT_ASYNC_STACK_SIZE)
+        .spawn(move || {
+            let finished = match refused {
+                Some(message) => RunFinished::failed(message),
+                None => {
+                    // A time limit needs the engine whose code checks the
+                    // epoch. Without one, the run shares its caller's
+                    // engine, unless it asked for a different debug
+                    // setting.
+                    let engine = if config.timeout.is_some() {
+                        crate::engine::interruptible_component_engine(config.debug)
+                    } else if same_as_caller {
+                        Ok(engine)
+                    } else {
+                        crate::engine::shared_component_engine(config.debug)
+                    };
+                    match engine {
+                        Ok(engine) => run(&engine, &config),
+                        Err(e) => RunFinished::failed(format!("{e:#}")),
+                    }
                 }
-            }
-        };
-        let _ = tx.send(Some(finished));
-    });
+            };
+            let _ = tx.send(Some(finished));
+        })
+        .context("failed to spawn run thread")?;
     state
         .table
         .push(RunState { rx })
@@ -2187,27 +2190,30 @@ fn start_session(
     let thread_stop_flag = Arc::clone(&stop_flag);
     let thread_vt = virtual_terminal.clone();
 
-    std::thread::spawn(move || {
-        let finished = match refused {
-            Some(message) => SessionFinished::failed(message),
-            None => match crate::engine::interruptible_component_engine(config.debug) {
-                Ok(engine) => run_session(
-                    &engine,
-                    config,
-                    child_stdin,
-                    child_stdout,
-                    child_stderr,
-                    thread_stop_flag,
-                    stop_rx,
-                ),
-                Err(e) => SessionFinished::failed(format!("{e:#}")),
-            },
-        };
-        if let Some(vt) = thread_vt {
-            vt.close();
-        }
-        let _ = result_tx.send(Some(finished));
-    });
+    std::thread::Builder::new()
+        .stack_size(crate::engine::DEFAULT_ASYNC_STACK_SIZE)
+        .spawn(move || {
+            let finished = match refused {
+                Some(message) => SessionFinished::failed(message),
+                None => match crate::engine::interruptible_component_engine(config.debug) {
+                    Ok(engine) => run_session(
+                        &engine,
+                        config,
+                        child_stdin,
+                        child_stdout,
+                        child_stderr,
+                        thread_stop_flag,
+                        stop_rx,
+                    ),
+                    Err(e) => SessionFinished::failed(format!("{e:#}")),
+                },
+            };
+            if let Some(vt) = thread_vt {
+                vt.close();
+            }
+            let _ = result_tx.send(Some(finished));
+        })
+        .context("failed to spawn interactive session thread")?;
 
     state
         .table

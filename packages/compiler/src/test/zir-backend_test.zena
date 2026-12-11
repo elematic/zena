@@ -1,4 +1,4 @@
-import { dedentRaw, growable } from 'zena:core';
+import { dedentRaw, growable, StringBuilder } from 'zena:core';
 import { suite, test, TestContext } from 'zena:test';
 import { equal, isTrue, fail } from 'zena:assert';
 import { WatGenerator } from '../lib/codegen/wat-generator.zena';
@@ -2729,5 +2729,29 @@ export let tests = suite('zir backend', () => {
       'async generator step body was not emitted');
     isTrue(!wat.contains('$Some') && !wat.contains('$None'),
       'tuple-Option async gen should not instantiate Some or None classes');
+  });
+
+  test('emits 600+ sequential merge blocks and conditional globals in O(1) call stack', async (ctx) => {
+    // Regression test for ZirFunctionEmitter.#wrapMerges O(N) wasm call-stack
+    // exhaustion on large modules / long chains of sequential branches and
+    // module-level initializers (especially on arm64 with larger frames).
+    let sb = new StringBuilder();
+    sb.append('var flag = 1;\n');
+    for (let g in 0..300) {
+      sb.append(`let g${g}: i32 = if (flag > 0) ${g} else ${g + 1};\n`);
+    }
+    sb.append('export function manyBranches(x: i32): i32 {\n');
+    sb.append('  var acc = x;\n');
+    for (let i in 0..600) {
+      sb.append('  if ((acc & 1) == 0) { acc += 1; } else { acc += 2; }\n');
+    }
+    sb.append('  return acc + g0 + g299;\n');
+    sb.append('}\n');
+
+    let wat = await compileWithZirAt(sb.toString(), 0);
+    isTrue(wat.contains('$manyBranches'),
+      'manyBranches function was not emitted');
+    isTrue(wat.contains('$__start'),
+      'module start initializer was not emitted');
   });
 });
