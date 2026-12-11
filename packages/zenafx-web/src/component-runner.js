@@ -21,6 +21,7 @@ import {CmAsyncRuntime} from './cm-async.js';
 import {parseZenaFxComponent} from './component-parser.js';
 import {PlatformModule} from './platform-runtime.js';
 import {WasiFilesystemHost} from './wasi-fs.js';
+import {WasiHttpHost} from './wasi-http.js';
 import {WasmHost} from './wasm-host.js';
 
 const DEFAULT_ANSWER = {
@@ -101,6 +102,8 @@ export class ZenaFxComponentRunner {
   #cm;
   /** @type {WasiFilesystemHost | null} */
   #fsHost = null;
+  /** @type {WasiHttpHost} */
+  #httpHost;
   /** @type {WasmHost | null} */
   #wasmHost = null;
   /** @type {boolean} */
@@ -148,6 +151,9 @@ export class ZenaFxComponentRunner {
    *   fs?: any,
    *   args?: string[],
    *   env?: Record<string, string> | Map<string, string> | Array<[string, string]>,
+   *   allowedHttpHosts?: string[],
+   *   httpRegistry?: import('./wasi-http.js').HttpServerRegistry | null,
+   *   httpClientSend?: ((req: any) => Promise<any>) | null,
    *   workerFactory?: (() => any) | null,
    *   useWorker?: boolean,
    * }} [options]
@@ -192,6 +198,15 @@ export class ZenaFxComponentRunner {
     if (mounts.length > 0) {
       this.#fsHost = new WasiFilesystemHost(this.#cm, mounts);
     }
+    const allowedHttpHosts = Array.isArray(options.allowedHttpHosts)
+      ? options.allowedHttpHosts.map(String)
+      : [];
+    this.#httpHost = new WasiHttpHost(this.#cm, {
+      registry: options.httpRegistry ?? null,
+      clientSend: options.httpClientSend ?? null,
+      allowExternalFetch: allowedHttpHosts.length > 0,
+      allowedHosts: allowedHttpHosts,
+    });
     if (this.#allowWasm) {
       this.#wasmHost = new WasmHost(this.#cm, {
         fsHost: this.#fsHost,
@@ -325,6 +340,8 @@ export class ZenaFxComponentRunner {
       'zenafx:host/embed@0.1.0': this.#embedImports(),
       'wasi:clocks/monotonic-clock@0.3.0': this.#clockImports(),
       'wasi:clocks/system-clock@0.3.0': this.#systemClockImports(),
+      'wasi:http/types@0.3.0': this.#httpHost.typesImports(),
+      'wasi:http/client@0.3.0': this.#httpHost.clientImports(),
       'zena:host/stack-trace@1.0.0': this.#stackTraceImports(),
       'wasi:cli/stdout@0.3.0': this.#outputImports((bytes) => {
         if (this.#onStdout) {
@@ -360,6 +377,8 @@ export class ZenaFxComponentRunner {
           if (this.#platform?.dropNode(handle)) {
             this.#afterSceneMutation();
           }
+        } else {
+          this.#httpHost.onResourceDrop(name, handle);
         }
       },
     };
@@ -1592,6 +1611,7 @@ export class ZenaFxComponentRunner {
   dispose() {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#httpHost.dispose();
     this.#wasmHost?.dispose();
     this.#cm.dispose();
     for (const answered of [...this.#allPendingAnswers]) {

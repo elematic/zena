@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use super::devtools::{DevToolsDockMode, DevToolsHost};
 use super::embed::{ChannelState, EmbedHost, EmbeddedApps, add_channel_to_linker, add_embed_to_linker};
+use super::http::ScopedHttpHooks;
 use super::listeners::{DeliveryRecord, HostReply, KeyDeliveryRecord, Listeners, Replies};
 use super::platform::{
     BindingUpdate, PlatformNodeMetrics, PlatformNodeSummary, PlatformOverlayAnchor,
@@ -109,6 +110,10 @@ pub struct Capabilities {
     pub allow_pty: bool,
     /// Host directories to pre-open for the component (`HOST` or `HOST::GUEST`).
     pub dirs: Vec<DirMapping>,
+    /// Allowlisted hosts (`host` or `host:port`) that top-level apps may
+    /// contact over `wasi:http/client@0.3.0`. Empty by default (fail-closed);
+    /// never granted to embedded micro-apps mounted via `zenafx:host/embed`.
+    pub allowed_http_hosts: Vec<String>,
     /// Arguments exposed via `wasi:cli/environment.get-arguments`.
     pub args: Vec<String>,
     /// Compile child components with debug (no-inlining) settings.
@@ -211,11 +216,24 @@ pub struct UiHostState {
     /// `filesystem`, `random`) and, when granted, `zena:wasm/*` /
     /// `zena:host/wasm`.
     pub runtime: ComponentState,
+    /// Fail-closed, host-allowlisted `wasi:http/client@0.3.0` hooks (bound only
+    /// for top-level apps; never linked for embedded micro-apps).
+    pub http_hooks: ScopedHttpHooks,
 }
 
 impl WasiView for UiHostState {
     fn ctx(&mut self) -> WasiCtxView<'_> {
         self.runtime.ctx()
+    }
+}
+
+impl wasmtime_wasi_http::WasiHttpView for UiHostState {
+    fn http(&mut self) -> wasmtime_wasi_http::WasiHttpCtxView<'_> {
+        wasmtime_wasi_http::WasiHttpCtxView {
+            ctx: &mut self.runtime.http,
+            table: &mut self.runtime.table,
+            hooks: &mut self.http_hooks,
+        }
     }
 }
 
@@ -246,6 +264,7 @@ impl UiHostState {
             app_gc_heap_bytes: Arc::new(AtomicU64::new(0)),
             wit_calls_frame: Arc::new(AtomicU32::new(0)),
             runtime,
+            http_hooks: ScopedHttpHooks::deny_all(),
         })
     }
 
@@ -287,7 +306,14 @@ impl UiHostState {
             app_gc_heap_bytes: Arc::new(AtomicU64::new(0)),
             wit_calls_frame: Arc::new(AtomicU32::new(0)),
             runtime,
+            http_hooks: ScopedHttpHooks::deny_all(),
         }
+    }
+
+    /// Configure the fail-closed `wasi:http/client@0.3.0` host allowlist.
+    pub fn with_allowed_http_hosts(mut self, allowed_hosts: &[String]) -> Self {
+        self.http_hooks = ScopedHttpHooks::new(allowed_hosts);
+        self
     }
 
     /// Attach shared per-frame observability counters.
