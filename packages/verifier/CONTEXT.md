@@ -1166,6 +1166,10 @@ its function calls and every body has to be at hand.
   that reports a failed clause, whose call of the runtime would
   otherwise make every function with a clause write everything.
   `leaving` is what it may have written when it returns or throws.
+  A block inside a `try` can reach a return through the catch block,
+  by an exception that no edge shows, so `blocksThatReturn` counts an
+  edge from each block of a `try` to its catch block. The fixture's
+  `afterItsOwnThrow` is a false clause that is proved without it.
 - **A function that catches takes its callees' `leaving` sets.** It
   goes on, and returns, after a callee wrote and then threw. The
   fixture's `afterACatch` is a false clause that is proved without
