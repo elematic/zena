@@ -471,10 +471,12 @@ What this rests on:
 - **A `static ensures` is supposed without knowing it was proved.** It
   is the callee's obligation, and the callee's own verification reports
   it. A build cannot have an unproved one.
-- **A view reads no body of a callee of its own.** A call inside a
-  callee's clause is known there by its callee's write bound, and its
-  result is an unknown, or the result of an earlier call with the same
-  arguments and state ("Calls with the same result").
+- **A view reads no clauses of a callee of its own.** A call inside
+  a callee's clause is known there by its callee's write bound, and
+  its result is an unknown, or the result of an earlier call with the
+  same arguments and state ("Calls with the same result"). For a call
+  inside a `requires`, the callee's body is read where a question
+  needs it ("Calls in a callee's `requires`").
 - **A constructor's clause is about the object it made, which is not
   the return block's parameter.** In a constructor's body `this` is
   the value of its `struct_new`, and the clauses in the return block
@@ -592,29 +594,24 @@ for each rule about any other call.
   `clampedValue` is proved by the constructor's `ensures` and reads no
   body. `madeAndWrong` fails whatever the new object holds. Its second
   question is the one for a failure that is certain, two points below.
-- **A callee's `requires` whose condition contains a call gets no
-  second question** (`ClauseCheck.hasUnknownOfItsOwn`). `takesSmall`
-  has `requires (isSmall(n))`. The `Translator` that translates a
-  callee's clauses for a call reads no body ("How a call is read"), so
-  it makes a new variable for the result of `isSmall(n)`, and no other
-  formula mentions that variable. At `takesSmall(double(2))` the body
-  of `double` gives the argument, and the condition is still that
-  variable. `#readClauses` collects the variables that this
-  `Translator` makes for one call, and sets `hasUnknownOfItsOwn` on a
-  `requires` whose condition has one of them. An instruction that the
-  translation has no term for, such as a comparison of floats, gets
-  such a variable too, so the rule also covers a condition with one of
-  those. A field read gets none: its value is an element of the
-  caller's array for the field. A call in the condition that has the
-  result of an earlier call gets none either ("Calls with the same
-  result"): after `let small = isSmall(4);`, what `takesSmall(4)`
-  requires is the value of `small`, and its second question reads the
-  body of `isSmall` (`smallThree` in `same-calls.zena`). 110 of the
-  167 clauses of `packages/smt` that the first questions leave are of
-  this kind, and 217 of 260 in this package. The call in `smallDouble`
-  is the fixture's. `smallFour` has `ensures (isSmall(result))`: there
-  the call of `isSmall` is an instruction of the function being
-  verified, and its body is read like any other.
+- **A callee's `requires` with a value that no body gives gets no
+  second question** (`ClauseCheck.hasUnknownOfItsOwn`).
+  `#readClauses` collects the variables that the `Translator` of a
+  callee's clauses makes for one call, and sets the flag on a
+  `requires` whose condition has one that belongs to no call which
+  that `Translator` kept ("Calls in a callee's `requires`"). One kind
+  is the result of a call whose callee's body may not be read
+  (`#readableBody`), such as a function of another package. The other
+  is an instruction that the translation has no term for, such as a
+  comparison of floats. `takesBelowHalf` in `clause-calls.zena` has
+  `requires (ratio < 0.5 && n == 4)`, and at
+  `takesBelowHalf(0.25, double(2))` the body of `double` is not read:
+  the comparison of floats stays unknown whatever `n` is. A field
+  read gets no such variable: its value is an element of the caller's
+  array for the field. 203 of the 259 clauses of this package that
+  the first questions leave are of this kind, nearly all of them what
+  a method of `Terms`, of `packages/smt`, requires. One of 167 is in
+  `packages/smt`.
 - **A failure that is certain gets a second question that reads
   every call which may be read** (`Verifier.#reading` with
   `readsAll`). Such a
@@ -704,11 +701,11 @@ for each rule about any other call.
   call it lists the variables it made because it did not read the
   body: one for the call's result, and one for each field or module
   variable whose value `#forgetHeap` dropped because the callee may
-  write it. A call is named by the way to it (`ReadableCall.path`):
-  a call instruction of the body being verified, and for a call of
-  the second level, after it the call instruction of that callee's
-  body. A call of the second level is listed only by a translation
-  that read the body it is in.
+  write it. A call is named by the way to it (`ReadableCall.path`, a
+  list of `CallStep`s): a call instruction of the body being
+  verified, and for a call of the second level, after it the call
+  instruction of that callee's body. A call of the second level is
+  listed only by a translation that read the body it is in.
 - **Which calls a translation reads is a `Reading`**: the calls of
   the body being verified whose callees' bodies are read, and for
   each of them the calls of its callee's body that are read too.
@@ -1076,10 +1073,7 @@ below.
   can tell the two apart.
 - **The `Translator` that finds no earlier call makes the variable as
   it would without the table** (`#bitsOf`). The variable then belongs
-  to the block of that call, as before. A variable that the
-  `Translator` of a callee's clauses makes this way still sets
-  `hasUnknownOfItsOwn` on a `requires`. One that it finds in the
-  table does not, so that clause can get a second question.
+  to the block of that call, as before.
 - **When a body is read for a call, the body's value is granted to
   equal the shared variable** (`hasAgreement` in `#translateCall`).
   What the body says of the call is then said of every call with that
@@ -1092,6 +1086,89 @@ Two calls with the same list give the same bits for a float only if
 the machine's arithmetic gives the same NaN each time
 (docs/design/verifier.md, "What is trusted"). A float is no argument
 here, and a callee can still compute with one inside.
+
+## Calls in a callee's `requires`
+
+docs/design/verifier.md, "Unfolding", is the design.
+`test-files/clause-calls.zena` has a clause for each point below.
+`takesSmall` there has `requires (isSmall(n))`, and `isSmall(n)`
+returns `n < 10`.
+
+- **A call inside a callee's `requires` is read or kept as a call of
+  the body being verified is** (`Translator.readClausesFor`,
+  `#translateCall`). The `Translator` of a callee's clauses
+  (`#readClauses`) is given the bodies of the compile
+  (`#bodiesForRequires`) and the part of the `Reading` for the
+  clauses of its call (`Reading.ofClauses`). Where the `Reading`
+  names a call inside a `requires`, another `Translator` reads the
+  callee's body (`#readBody`). Otherwise the call is kept with the
+  variables made for it, and `#readClauses` adds it to the caller's
+  `Translation.readable`. `smallThree` returns `takesSmall(3)`. Its
+  second question reads the body of `isSmall` and proves what
+  `takesSmall` requires.
+- **Only a call inside a `requires` check is read or kept**
+  (`#isInRequires`): an instruction from the first of the check's
+  condition to its `br_if`. The `Translator` of the clauses
+  translates the callee's own statements too, and takes nothing from
+  them. A call in an `ensures` is not read.
+- **A step of the way to a call says whether the next step is in the
+  callee's body or in its clauses** (`CallStep.intoClauses`). The way
+  to the call of `isSmall` in `smallThree` is two steps: the call of
+  `takesSmall`, into its clauses, and the call of `isSmall`.
+- **Clauses are no level** (`levelOf`). The call of `isSmall` there
+  is of the first level, as the call of `takesSmall` is. `isTiny`
+  calls `isSmall`. At `takesTiny(3)`, which requires `isTiny(n)`, the
+  call of `isSmall` is of the second level, and the third question
+  proves the clause (`tinyThree`). In `minuteTwo` the same call is
+  one level further down and is not read.
+- **The question about a `requires` takes what the `Translator` of
+  the clauses had granted when it got to the check**
+  (`ClauseFormula.granted`). With a body read for a call in the
+  condition, that includes that the body returned, and that its value
+  is the one every call with those inputs has ("Calls with the same
+  result"). Without those facts, `takesSmall(30)` would not be a
+  failure that is certain: the second question of `#isReal` could
+  avoid it with another value for the shared result (`smallThirty`).
+- **Past the call, the path has the path to each check that the
+  callee runs**, and not only the condition (`isRun` in
+  `#readClauses`). That path has what a body read for a call in the
+  condition says: that the call returned, and the fact about the
+  shared result. Without it, reading the body would tell the code
+  past the call less than the unknown result did: a later call with
+  the same inputs has the shared result, and only that fact ties it
+  to the body's value. A check that comes after a `static` or `debug`
+  `requires` is on a path that supposes that clause, so for such a
+  check the caller takes the condition alone, as before.
+- **What a body read in a `requires` granted is not granted past the
+  call.** So a failure past the call that rests on such a body is
+  not reported as certain. For the same reason the question for a
+  failure that is certain (`readsAll` in `Verifier.#reading`) leaves
+  these calls unread: reading one could only make the failure one
+  that the body's unknowns avoid.
+- **A `static requires` needs the call in it to return.** The
+  question about such a clause is asked of the path to the check's
+  first instruction ("How a clause is found"), and that a body which
+  was read returned is nothing it supposes. `positive(n)` throws
+  unless `n > 0`. `takesPositive` has `static requires (positive(n))`:
+  `positiveOne` is proved, and `positiveZero` is a fault.
+- **The body of a function is read at every call of it in a callee's
+  `requires` at once** (`Verifier.#reading`, `ReadableCall.callee`).
+  A clause depends on its own call in its own condition. Many calls
+  in one body have clauses that call the same few functions, as
+  `requires (this.sort(a) == this.sort(b))` at each call of a method
+  of `Terms`. Read one call at a time, each clause would get a
+  translation and a solver of its own. With this rule, clauses that
+  need the same functions share one. `SmtSolver.#readAssignment` in
+  `packages/smt` has 17 clauses, and makes 30 translations with the
+  rule and 41 without.
+- **`#collectState` numbers the state of the bodies read in a
+  callee's `requires`** (`Reading.ofClauses`), as it does for a body
+  read at a call. `Gate.isOpen` reads a field, and `passNew` and
+  `passClosed` are the fixture's.
+
+What it costs is in docs/design/verifier.md, "What is built, and what
+it costs": `zena verify` on `packages/smt` proves 55 clauses where it
+proved 41, and takes 4.0 seconds where it took 1.65.
 
 ## What a constructor says of every object
 

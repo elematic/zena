@@ -372,12 +372,19 @@ export function quarter(n: i32): i32
     verifying, and not for the loops of a callee's body that it
     reads. A function that computes its result in a loop needs an
     `ensures` to tell its callers about the result.
-  - For a callee's `requires` whose condition calls a function, such
-    as `requires (isSmall(n))`, the verifier reads no body. It does
-    not know what a call inside a callee's clause returns, whichever
-    bodies it reads for the other calls of the function, such as the
-    ones that compute the arguments. The next point has the one
-    exception.
+  - A call inside a callee's `requires` is read the same way. Suppose
+    `takesSmall(n)` has `requires (isSmall(n))`, and `isSmall(n)`
+    returns `n < 10`:
+
+    ```text
+    smallThree: the call of 'takesSmall': 'requires (isSmall(n))' is proved. The proof read the body of 'isSmall'.
+    smallThirty: the call of 'takesSmall': 'requires (isSmall(n))' is not proved. It always fails.
+    ```
+
+    The call of `isSmall` counts as a call written where `takesSmall`
+    is called, so a call inside the body of `isSmall` is still read,
+    and a call inside the body of that one is not. A call inside a
+    callee's `ensures` is not read.
 
 - **Two calls of a function that changes nothing give the same
   result**, when their arguments are the same and nothing that the
@@ -782,18 +789,17 @@ report says when that may be the case.
   calls inside those bodies. A call inside the body of one of those
   inner calls is the third call down, and its body is not read
   (docs/design/verifier.md, "Reading a callee's body").
-- **What a call inside a callee's clause returns.** Suppose
-  `takesSmall(n)` has `requires (isSmall(n))`. At a call of
-  `takesSmall` the result of `isSmall(n)` is unknown, so the clause is
-  proved there only when it holds whatever `isSmall` returns, and
-  holds so without a callee's body: no body is read for such a clause
-  (docs/design/verifier.md, "Pure functions in conditions"). The
-  exception is a call that the function being verified also makes
-  itself, with the same arguments and state: the two calls return the
-  same value ("What it proves today"). A call in
-  a clause of the function being verified is different. For
-  `ensures (isSmall(result))` the verifier may read the body of
-  `isSmall`, as for any call written in that function.
+- **What a call inside a callee's clause returns, where the body of
+  the function called may not be read.** Suppose `takesSmall(n)` has
+  `requires (isSmall(n))`, and `isSmall` is a function of another
+  package. At a call of `takesSmall` the result of `isSmall(n)` is
+  unknown, so the clause is proved there only when the function being
+  verified also calls `isSmall` itself, with the same arguments and
+  state: the two calls return the same value ("What it proves
+  today"). No further question is asked about such a clause
+  (docs/design/verifier.md, "Pure functions in conditions"). The same
+  holds for a call inside a callee's `ensures`, whose body is never
+  read.
 - **That a call throws, where the callee's body is not read.** Suppose
   `mustBePositive(n)` throws unless `n > 0`, returns nothing, and has
   no clause. For a function whose body is
