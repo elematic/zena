@@ -145,8 +145,8 @@ export final class ClauseCheck {
    * know, which is most often the result of a call inside the clause,
    * as in `requires (isSmall(n))`. The value is an unknown of this
    * clause alone. No body read for the calls of the function being
-   * verified makes it known, so `Verifier` asks no second question
-   * about such a clause.
+   * verified makes it known, at either level, so `Verifier` asks no
+   * further question about such a clause.
    */
   var hasUnknownOfItsOwn = false;
 
@@ -185,13 +185,28 @@ export final class FieldRead {
 }
 
 /**
- * A call in the body being verified whose callee's body may be read
- * (docs/design/verifier.md, "Reading a callee's body"), in a
- * translation that did not read it.
+ * How many levels of calls a translation reads the callees' bodies of
+ * (docs/design/verifier.md, "Reading a callee's body", "Levels"). The
+ * calls written in the body being verified are the first level, and the
+ * calls in the bodies of their callees the second. A call further down
+ * is known by its callee's clauses and write bound.
+ */
+export let LEVELS = 2;
+
+/**
+ * A call whose callee's body may be read (docs/design/verifier.md,
+ * "Reading a callee's body"), in a translation that did not read it:
+ * a call in the body being verified, or a call in a callee's body that
+ * the translation did read.
  */
 export final class ReadableCall {
-  /** The call's instruction. */
-  inst: i32;
+  /**
+   * The way to the call, as instructions: a call of the body being
+   * verified, then a call of that call's callee's body, and so on to
+   * the call itself. All but the last are calls whose callees' bodies
+   * the translation read.
+   */
+  path: GrowableArray<i32>;
   /**
    * The unknowns the translation made for the call: its result, and
    * each field, module variable and array's elements the callee may
@@ -200,15 +215,78 @@ export final class ReadableCall {
    */
   unknowns: GrowableArray<Term>;
 
-  new(this.inst, this.unknowns);
+  new(this.path, this.unknowns);
+}
+
+/**
+ * The calls whose callees' bodies a translation of a body reads: calls
+ * of the body, by instruction, and for each the calls of its callee's
+ * body that are read too.
+ */
+export final class Reading {
+  #calls = new HashMap<i32, Reading>();
+
+  /**
+   * For the call `inst` of the body: the calls read in the body of its
+   * callee, or null when that body is not read.
+   */
+  of(inst: i32): Reading | null {
+    return this.#calls.get(inst) ?? null;
+  }
+
+  /**
+   * Reads the callee's body at the call `path` leads to
+   * (`ReadableCall.path`), and at each call on the way. Returns whether
+   * the call was not read before.
+   */
+  add(path: GrowableArray<i32>): boolean {
+    var reading = this;
+    var isNew = false;
+    for (let inst in path) {
+      let known = reading.of(inst);
+      if (known != null) {
+        reading = known;
+      } else {
+        let made = new Reading();
+        reading.#calls[inst] = made;
+        reading = made;
+        isNew = true;
+      }
+    }
+    return isNew;
+  }
+
+  /** Whether `other` reads the same calls. */
+  equals(other: Reading): boolean {
+    if (this.#calls.size != other.#calls.size) {
+      return false;
+    }
+    for (let {key, value} in this.#calls) {
+      let theirs = other.of(key);
+      if (theirs == null || !value.equals(theirs)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** A `Reading` of the same calls, which adding to does not change this one. */
+  copy(): Reading {
+    let copy = new Reading();
+    for (let {key, value} in this.#calls) {
+      copy.#calls[key] = value.copy();
+    }
+    return copy;
+  }
 }
 
 /** What `translate` makes of one body. */
 export final class Translation {
   terms: Terms;
   /**
-   * The calls whose callees' bodies may be read and were not, in the
-   * order of the walk.
+   * The calls whose callees' bodies may be read and were not: those of
+   * the body being verified, and those of each callee's body that was
+   * read, down to the last level (`LEVELS`).
    */
   readable = new GrowableArray<ReadableCall>();
   /**
@@ -221,7 +299,10 @@ export final class Translation {
    * unknowns outside these terms.
    */
   callFacts = new HashSet<i32>();
-  /** The functions whose bodies were read at a call, each by its name and once. */
+  /**
+   * The functions whose bodies were read at a call, at any level, each
+   * by its name and once.
+   */
   bodiesRead = new GrowableArray<String>();
   checks = new GrowableArray<ClauseCheck>();
   named = new GrowableArray<NamedValue>();
@@ -310,13 +391,13 @@ export function displayName(func: WasmFunction): String {
  * (`./constructors.zena`). With it an object whose field is read is
  * supposed to have been made by one of its class's constructors.
  *
- * `reading` holds calls of `body`, by instruction, taken from the
- * `Translation.readable` of an earlier translation of it. At each, the
- * callee's body is read: the call's result and what the call leaves in
- * the fields are what that body computes, where they were unknowns
- * (docs/design/verifier.md, "Reading a callee's body"). The checks of
- * the translation are the same ones in the same order whatever is
- * read.
+ * `reading` holds calls taken from the `Translation.readable` of
+ * earlier translations of `body`: calls of `body`, and calls of the
+ * bodies of their callees. At each, the callee's body is read: the
+ * call's result and what the call leaves in the fields are what that
+ * body computes, where they were unknowns (docs/design/verifier.md,
+ * "Reading a callee's body"). The checks of the translation are the
+ * same ones in the same order whatever is read.
  */
 export function translate(
   body: IrBody,
@@ -325,7 +406,7 @@ export function translate(
   hasReceiver: boolean = false,
   declared: HashMap<NodeId, WasmFunction> | null = null,
   constructors: Constructors | null = null,
-  reading: HashSet<i32> | null = null,
+  reading: Reading | null = null,
 ): Translation {
   return new Translator(
     body, bodies, null, bounds, hasReceiver, declared, constructors, reading
@@ -341,6 +422,13 @@ export function translate(
 final class ByIdentity<K, V> {
   #keys = new GrowableArray<K>();
   #values = new GrowableArray<V>();
+
+  /** The keys that have a value, in the order they were given one. */
+  keys: GrowableArray<K> {
+    get {
+      return this.#keys;
+    }
+  }
 
   get(key: K): inline (true, V) | (false, _) {
     for (var index = 0; index < this.#keys.length; index += 1) {
@@ -741,6 +829,22 @@ final class Return {
   new(this.reached, this.value, this.heap);
 }
 
+/** The function the `call` instruction `inst` of `body` calls, when the call names one. */
+function calleeIn(body: IrBody, inst: i32) {
+  let reference = body.refTable[body.b[inst]];
+  return if (reference is IrRefFunc) reference.target else null;
+}
+
+/** `path` with the call `inst` after it (`ReadableCall.path`). */
+function pathTo(path: GrowableArray<i32>, inst: i32) {
+  let longer = new GrowableArray<i32>();
+  for (let call in path) {
+    longer.push(call);
+  }
+  longer.push(inst);
+  return longer;
+}
+
 /**
  * Whether every way `body` hands control back to its caller is a `ret`
  * of at most one value, which is what a translation that reads the
@@ -1106,10 +1210,19 @@ final class Translator {
   var #isPastWatched = false;
 
   /**
-   * The calls of this body, by instruction, whose callees' bodies are
-   * read (`#readBody`), or null to read none.
+   * The calls of this body whose callees' bodies are read
+   * (`#readBody`), each with the calls read in that body, or null to
+   * read none.
    */
-  #reading: HashSet<i32> | null;
+  #reading: Reading | null;
+  /**
+   * The way from the body being verified to this body
+   * (`ReadableCall.path`): empty for the body being verified, and for a
+   * callee's body that is read for a call (`readForCall`), the calls
+   * down to that call. Null for any other view, which keeps no call
+   * (`Translation.readable`).
+   */
+  var #path: GrowableArray<i32> | null;
   /**
    * While a call that may be read is translated without reading it:
    * the unknowns made for it so far (`ReadableCall.unknowns`).
@@ -1120,7 +1233,10 @@ final class Translator {
    * each fact granted is kept in `Translation.callFacts`.
    */
   var #keepsFacts = false;
-  /** The calls kept for `Translation.readable`, whose results' terms `run` adds last. */
+  /**
+   * The calls of this body kept for `Translation.readable`, whose
+   * results' terms `#keepReadable` adds last.
+   */
   #readableCalls = new GrowableArray<ReadableCall>();
   /**
    * Whether this is the translation of a callee's body that is read
@@ -1148,6 +1264,7 @@ final class Translator {
       #definingBlock = new FixedArray<i32>(body.instCount(), 0),
       #sites = new Sites(body),
       #fills = view?.fills ?? new GrowableArray<Fill>(),
+      #path = if (view == null) new GrowableArray<i32>() else null,
       #supposedOfObjects = this.#terms.booleanConstant(true),
       #granted = this.#terms.booleanConstant(true);
 
@@ -1227,10 +1344,41 @@ final class Translator {
   /**
    * Makes this the translation of a callee's body that is read for a
    * call (`#readBody`): `run` keeps each return the walk reaches, for
-   * `returned`, `returnedValue` and `stateAtReturn`.
+   * `returned`, `returnedValue` and `stateAtReturn`. `path` is the way
+   * from the body being verified to the call (`ReadableCall.path`).
    */
-  readForCall(): void {
+  readForCall(path: GrowableArray<i32>): void {
     this.#isRead = true;
+    this.#path = path;
+  }
+
+  /**
+   * The calls of the body that was read, and of the bodies read at
+   * calls of it, whose callees' bodies may be read and were not
+   * (`Translation.readable`). Asked for after `returnedValue`: a call's
+   * result gets its unknown where something first reads it, which may
+   * be the caller taking the value returned.
+   */
+  kept(): GrowableArray<ReadableCall> {
+    this.#keepReadable();
+    return this.#result.readable;
+  }
+
+  /** Moves the calls of this body that were kept to `Translation.readable`, each with its result's term. */
+  #keepReadable(): void {
+    // A call's result gets its unknown where something first reads it,
+    // which may be after the call was translated.
+    for (let call in this.#readableCalls) {
+      let inst = call.path[call.path.length - 1];
+      if (let (true, result) = this.#bits.get(inst)) {
+        call.unknowns.push(result);
+      }
+      if (let (true, result) = this.#references.get(inst)) {
+        call.unknowns.push(result);
+      }
+      this.#result.readable.push(call);
+    }
+    this.#readableCalls.clear();
   }
 
   /**
@@ -1314,7 +1462,26 @@ final class Translator {
         this.#definingBlock[inst] = block;
       }
     }
-    this.#collectState(body, true);
+    this.#collectState(body, true, this.#reading);
+    let view = this.#view;
+    if (this.#isRead && view != null) {
+      // A body that is read hands its caller the state at its return
+      // (`stateAtReturn`), so it numbers everything the caller does,
+      // named in this body or not. A call in this body that may write
+      // a field then gets an unknown for the field here, which says
+      // that a question about the field depends on that call
+      // (`ReadableCall.unknowns`). `addedThree` in the fixture reads a
+      // field that the body of `addThree` never names.
+      for (let field in view.heapBefore.fields.keys) {
+        this.#addField(field);
+      }
+      for (let global in view.heapBefore.globals.keys) {
+        this.#addGlobal(global);
+      }
+      for (let array in view.heapBefore.elements.keys) {
+        this.#addArray(array);
+      }
+    }
     this.#readClauseChecks();
     let sources = body.sources;
     if (sources != null) {
@@ -1342,34 +1509,23 @@ final class Translator {
     }
     this.#askAboutInvariants();
     this.#collectNames();
-    // A call's result gets its unknown where something first reads it,
-    // which may be after the call was translated.
-    for (let call in this.#readableCalls) {
-      if (let (true, result) = this.#bits.get(call.inst)) {
-        call.unknowns.push(result);
-      }
-      if (let (true, result) = this.#references.get(call.inst)) {
-        call.unknowns.push(result);
-      }
-      this.#result.readable.push(call);
-    }
+    this.#keepReadable();
     return this.#result;
   }
 
   /** A new variable for a value that `block` computes, or for a question when `block` is -1. */
   #unknown(name: String, sort: Sort, block: i32): Term {
     let view = this.#view;
+    var variable = 0 as Term;
     if (view != null) {
       // Whatever a callee's view does not know is an unknown of the
       // caller's, of the block that holds the call.
-      return view.makeUnknown(name, sort);
+      variable = view.makeUnknown(name, sort);
+    } else {
+      this.#variableBlocks.push(block);
+      variable = this.#terms.variable(name, sort);
     }
-    this.#variableBlocks.push(block);
-    let variable = this.#terms.variable(name, sort);
-    let madeForCall = this.#madeForCall;
-    if (madeForCall != null) {
-      madeForCall.push(variable);
-    }
+    this.#madeForCall?.push(variable);
     return variable;
   }
 
@@ -1799,8 +1955,13 @@ final class Translator {
    * this translation reads at a call: a clause may be about a field or
    * a module variable this body never names, and two calls have to
    * agree on its term.
+   *
+   * `reading` holds the calls of `body` whose callees' bodies are read
+   * (`#readBody`). The state of each such body is numbered too, and so
+   * on down: a body that is read leaves its caller what it wrote to
+   * the fields it names.
    */
-  #collectState(body: IrBody, withCallees: boolean): void {
+  #collectState(body: IrBody, withCallees: boolean, reading: Reading | null): void {
     for (let block in body.blocks) {
       for (let inst in block.insts) {
         let op = body.op(inst);
@@ -1834,21 +1995,17 @@ final class Translator {
           // (`#arrayConstructed`).
           this.#addArray(arrayTypeOf(body, inst));
         }
-        if (op == IrOp.call && withCallees) {
-          let callee = this.#calleeOf(inst);
-          if (callee != null) {
-            // A body that is read at the call (`#readBody`) leaves its
-            // caller what it wrote to the fields it names.
-            let reading = this.#reading;
-            if (reading != null && reading.has(inst)) {
-              let read = this.#readableBody(callee);
-              if (read != null) {
-                this.#collectState(read, false);
-              }
-            }
+        let callee = if (op == IrOp.call) calleeIn(body, inst) else null;
+        if (callee != null) {
+          let inner = reading?.of(inst);
+          let read = if (inner == null) null else this.#readableBody(callee);
+          if (read != null) {
+            this.#collectState(read, false, inner);
+          }
+          if (withCallees) {
             let calleeBody = this.#bodyWithClauses(callee);
             if (calleeBody != null) {
-              this.#collectState(calleeBody, false);
+              this.#collectState(calleeBody, false, null);
             }
           }
         }
@@ -1860,7 +2017,7 @@ final class Translator {
       for (let site in sources.calls) {
         let calleeBody = this.#bodyWithClauses(this.#openCallee(site));
         if (calleeBody != null) {
-          this.#collectState(calleeBody, false);
+          this.#collectState(calleeBody, false, null);
         }
       }
       for (let site in sources.interfaceCalls) {
@@ -1868,7 +2025,7 @@ final class Translator {
         if (declared != null) {
           let calleeBody = this.#bodyWithClauses(declared);
           if (calleeBody != null) {
-            this.#collectState(calleeBody, false);
+            this.#collectState(calleeBody, false, null);
           }
         }
       }
@@ -2175,7 +2332,7 @@ final class Translator {
         continue;
       }
       for (let inst in body.blocks[block].insts) {
-        if (!this.#noteWrites(body, this.#sites, inst, written, true)) {
+        if (!this.#noteWrites(body, this.#sites, inst, written, true, this.#reading)) {
           return new FixedArray<boolean>(count, true);
         }
       }
@@ -2189,14 +2346,21 @@ final class Translator {
    * be anything. `sites` are the open operations of `body`.
    *
    * `body` is this translation's own with `isOwn`. Otherwise it is the
-   * body of a callee that is read at a call of this body (`#readBody`):
-   * the heap after such a call is what the callee's body left, which
-   * differs from the heap before in more places than the callee's bound
-   * names. The bound leaves out an object the callee made, and the heap
-   * has what the callee stored in that object's fields.
+   * body of a callee that is read at a call (`#readBody`), of this body
+   * or of a body read for one of its calls: the heap after such a call
+   * is what the callee's body left, which differs from the heap before
+   * in more places than the callee's bound names. The bound leaves out
+   * an object the callee made, and the heap has what the callee stored
+   * in that object's fields. `reading` holds the calls of `body` whose
+   * callees' bodies are read.
    */
   #noteWrites(
-    body: IrBody, sites: Sites, inst: i32, written: FixedArray<boolean>, isOwn: boolean,
+    body: IrBody,
+    sites: Sites,
+    inst: i32,
+    written: FixedArray<boolean>,
+    isOwn: boolean,
+    reading: Reading | null,
   ): boolean {
     let fields = this.#fields;
     let globals = this.#globals;
@@ -2207,19 +2371,15 @@ final class Translator {
       // a call may write anything.
       return !sites.endsAWrite(inst);
     }
-    if (op == IrOp.call && isOwn) {
-      let reading = this.#reading;
-      let callee = this.#calleeOf(inst);
-      if (reading != null && reading.has(inst) && callee != null) {
-        let read = this.#readableBody(callee);
-        if (read != null) {
-          let readSites = new Sites(read);
-          for (let block in read.blocks) {
-            for (let inner in block.insts) {
-              if (!this.#noteWrites(read, readSites, inner, written, false)) {
-                return false;
-              }
-            }
+    let callee = if (op == IrOp.call) calleeIn(body, inst) else null;
+    let inner = reading?.of(inst);
+    let read = if (callee != null && inner != null) this.#readableBody(callee) else null;
+    if (read != null) {
+      let readSites = new Sites(read);
+      for (let block in read.blocks) {
+        for (let below in block.insts) {
+          if (!this.#noteWrites(read, readSites, below, written, false, inner)) {
+            return false;
           }
         }
       }
@@ -2438,8 +2598,7 @@ final class Translator {
 
   /** The function a `call` of this body calls, when the call names one. */
   #calleeOf(inst: i32): WasmFunction | null {
-    let reference = this.#body.refTable[this.#body.b[inst]];
-    return if (reference is IrRefFunc) reference.target else null;
+    return calleeIn(this.#body, inst);
   }
 
   /**
@@ -2676,7 +2835,8 @@ final class Translator {
    * read (`#readBody`) before the clauses are, and the clauses are then
    * said of what the body computes. Otherwise the call is kept
    * (`Translation.readable`) with the unknowns made for it, so that
-   * `verify.zena` can tell which questions depend on it.
+   * `verify.zena` can tell which questions depend on it. A call in a
+   * body at the last level (`LEVELS`) is neither read nor kept.
    */
   #translateCall(inst: i32, reached: Term): Term {
     let body = this.#body;
@@ -2687,19 +2847,21 @@ final class Translator {
     let heapBefore = this.#stateNow();
     let callee = this.#calleeOf(inst);
     let readable = if (callee == null) null else this.#readableBody(callee);
-    let reading = this.#reading;
-    let isRead = readable != null && reading != null && reading.has(inst);
-    // A view's calls are not kept: only the calls written in the body
-    // being verified are read.
-    let isKept = readable != null && !isRead && this.#view == null;
+    let inner = this.#reading?.of(inst);
+    // A call is kept in the body being verified, and in a callee's
+    // body that is read for a call, down to the last level. No other
+    // view keeps one: a callee's clauses are read with no body.
+    let path = this.#path;
+    let isRead = readable != null && inner != null && path != null;
+    let isKept = readable != null && !isRead && path != null && path.length < LEVELS;
     if (isKept) {
       this.#madeForCall = new GrowableArray<Term>();
     }
     this.#forgetHeap(this.#boundOf(inst), inst);
     let madeForCall = this.#madeForCall;
     this.#madeForCall = null;
-    if (isKept && madeForCall != null) {
-      this.#readableCalls.push(new ReadableCall(inst, madeForCall));
+    if (isKept && madeForCall != null && path != null) {
+      this.#readableCalls.push(new ReadableCall(pathTo(path, inst), madeForCall));
     }
     if (callee == null) {
       return reached;
@@ -2708,8 +2870,8 @@ final class Translator {
     // that get to the call, and nothing this call grants is true of
     // those.
     let grantedBefore = this.#granted;
-    let bodyReturned = if (isRead && readable != null) {
-      this.#readBody(inst, callee, readable, heapBefore, reached)
+    let bodyReturned = if (readable != null && inner != null && path != null) {
+      this.#readBody(inst, callee, readable, inner, pathTo(path, inst), heapBefore, reached)
     } else {
       terms.booleanConstant(true)
     };
@@ -3072,12 +3234,22 @@ final class Translator {
    * - what the body granted (`#grant`), as facts of a run that got to
    *   the call.
    *
-   * A call inside the body is known by its callee's clauses and write
-   * bound, a loop by its invariants, and an unknown of the body is an
-   * unknown of this body's block that holds the call, as for any view.
+   * A call inside the body is read in turn where `reading` names it,
+   * and is otherwise known by its callee's clauses and write bound. The
+   * calls that could have been read and were not are kept with this
+   * body's own (`Translation.readable`). `path` is the way from the
+   * body being verified to the call `inst`. A loop is known by its
+   * invariants, and an unknown of the body is an unknown of this
+   * body's block that holds the call, as for any view.
    */
   #readBody(
-    inst: i32, callee: WasmFunction, calleeBody: IrBody, heapBefore: State, reached: Term,
+    inst: i32,
+    callee: WasmFunction,
+    calleeBody: IrBody,
+    reading: Reading,
+    path: GrowableArray<i32>,
+    heapBefore: State,
+    reached: Term,
   ): Term {
     let body = this.#body;
     let terms = this.#terms;
@@ -3116,11 +3288,19 @@ final class Translator {
       this.#callFacts(),
       this.#olderReferences(),
     );
-    let seen = new Translator(calleeBody, this.#bodies, view, this.#bounds, false, this.#declared);
-    seen.readForCall();
-    seen.run();
-    if (!this.#result.bodiesRead.contains(name)) {
-      this.#result.bodiesRead.push(name);
+    let seen = new Translator(
+      calleeBody, this.#bodies, view, this.#bounds, false, this.#declared, null, reading
+    );
+    seen.readForCall(path);
+    let read = seen.run();
+    let bodiesRead = this.#result.bodiesRead;
+    if (!bodiesRead.contains(name)) {
+      bodiesRead.push(name);
+    }
+    for (let inner in read.bodiesRead) {
+      if (!bodiesRead.contains(inner)) {
+        bodiesRead.push(inner);
+      }
     }
     this.#granted = terms.and(this.#granted, terms.implies(reached, seen.granted()));
     if (let (true, value) = seen.returnedValue()) {
@@ -3132,6 +3312,9 @@ final class Translator {
           this.#bits[inst] = value;
         }
       }
+    }
+    for (let call in seen.kept()) {
+      this.#result.readable.push(call);
     }
     let state = seen.stateAtReturn();
     let written = this.#boundOf(inst);

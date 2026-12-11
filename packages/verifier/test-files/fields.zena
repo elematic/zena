@@ -360,9 +360,14 @@ export function emptyCount(): i32
   return new Tally.empty().count;
 }
 
-// True, and not proved: a read of an inherited `var` field on the
-// subclass is a call of an accessor the verifier has no body for
-// (#1610), here and in the constructor's clause.
+// True. A read of an inherited `var` field on the subclass is a call
+// of an accessor the compiler makes, here and in the constructor's
+// clause. `zena verify` does not prove the clause: the compiler
+// records the accessor in another file than this one, so its body is
+// not read (#1610). The tests also verify this file with every file of the
+// compile counted as verified. There the clause is proved, from the
+// constructor's function, which checks its `ensures` before it
+// returns, with the accessor's body read inside it: the second level.
 export function scoredCount(start: i32, bonus: i32): i32
   ensures (result >= 0)
 {
@@ -373,6 +378,46 @@ export function scoredBonus(start: i32, bonus: i32): i32
   ensures (result < 16)
 {
   return new Scored(start, bonus).bonus;
+}
+
+// A superclass whose constructor has a body and no `ensures`.
+class Floor {
+  var level: i32;
+
+  new(start: i32) : level = start {
+    if (this.level < 0) {
+      this.level = 0;
+    }
+  }
+
+  // No class overrides this method, so a call of it runs this body,
+  // which reads the field itself.
+  reading(): i32 {
+    return this.level;
+  }
+}
+
+final class Raised extends Floor {
+  new(start: i32) : super(start) {}
+}
+
+// The statements of `Floor`'s constructor body are a function that
+// `Raised`'s constructor calls, so that call is of the second level.
+// Its body leaves `level` at least zero, whatever the initializer list
+// gave the field.
+export function raisedReading(start: i32): i32
+  ensures (result >= 0)
+{
+  return new Raised(start).reading();
+}
+
+// True, and not proved yet. `Floor`'s initializer list is a function
+// too, and it returns several values, which the verifier does not
+// follow. So what the list gave `level` is not known.
+export function raisedIsThree(): i32
+  ensures (result == 3)
+{
+  return new Raised(3).reading();
 }
 
 // A new object is none of the objects there were, so a write to it
@@ -606,5 +651,5 @@ export function main(): i32 {
     clampedSmall(1) + talliedCount(1) + emptyCount() + scoredCount(1, 2) + scoredBonus(1, 2) +
     scaledWidth() + twiceFirst() + twiceSecond() + boxedN() + probeCount() + doubledIsSix() +
     lastDoubled(2) + scaledIsSix() + wrappedWidth() + madeAndWrong(1) + secondOfTwo() +
-    labelledN();
+    labelledN() + raisedReading(1) + raisedIsThree();
 }

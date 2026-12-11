@@ -32,7 +32,8 @@ use the language as it is now.
   `zena verify` command, which runs a `Verifier` over the files it is
   given and prints the results.
 - `dev/dump.zena`: prints the ZIR the verifier receives for a file,
-  with the variable names of its values. Start here when the translation
+  with the variable names of its values and the file the compiler
+  records each function in. Start here when the translation
   of a function looks wrong.
 - `dev/effects.zena`: prints what each function of the files it is
   given does to the program's state, beside the checker's answer.
@@ -491,9 +492,11 @@ and `#heap` holds each one's array where the walk has got to.
 ## How a callee's body is read
 
 docs/design/verifier.md, "Reading a callee's body", is the design.
-What is built is its first level, for every call that can run only
-one function. The first level is the calls written in the function
-being verified. A call inside a callee's body is the second level.
+What is built is two levels (`LEVELS` in `src/translate.zena`), for
+every call that can run only one function. The first level is the
+calls written in the function being verified. A call inside the body
+of one of their callees is the second level, and a call inside the
+body of a callee of the second level is known by its clauses.
 `test-files/fields.zena` has a clause for each rule below that
 decides a verdict about a `new`, and `test-files/bodies.zena` has one
 for each rule about any other call.
@@ -528,7 +531,8 @@ for each rule about any other call.
   the call of `isSmall` is an instruction of the function being
   verified, and its body is read like any other.
 - **A failure that is certain gets a second question that reads
-  every call which may be read** (`#reading` with `readsAll`). Such a
+  every call which may be read** (`Verifier.#reading` with
+  `readsAll`). Such a
   failure has no unknown in its answer, so it depends on no call. A
   body can still undo it, by saying for which arguments its call
   returns. `mustBePositive(n)` throws unless `n > 0`, returns nothing
@@ -541,6 +545,28 @@ for each rule about any other call.
   its answer replaces the first one. `afterPositive` calls a callee
   that has `ensures (n > 0)`, which is what a callee that may not be
   read needs: there the first answer stands.
+- **A clause that the second question does not prove gets a third,
+  which reads calls of the second level** (the loop over `level` in
+  `#verify`). The second question's translation reads bodies for
+  calls of the first level, and lists the calls inside those bodies
+  that it could have read (`Translation.readable`, next points). The
+  third question is to the second what the second is to the first.
+  Its translation reads the body of each call that the second
+  question depends on, of the first level or of the second. When the
+  second answer is a failure that is certain, it reads the body of
+  every call of both levels that may be read. No third question is
+  asked when its translation would read no body that the second
+  question's did not, and none after a question on which the solver
+  reached its limit of steps (`Verdict.GaveUp`). `madeCount` returns
+  `makeTally(1).count`, where the `new` is inside the body of
+  `makeTally`. It and `quadrupleOfThree` are proved by the third
+  question. The proof of `secondInside` reads the body for one of the
+  two calls inside `secondOf`. In `afterRelayed` the call that
+  throws is inside the body of `relayed`: the second answer is still
+  a negative `n`, and the third question proves the clause.
+  `countDownFromOne` is proved, and `countDownFromTwo` is not: there
+  `countDown(0)` is a call of the third level, whose body is not
+  read.
 - **`#readableBody` says whether a call's callee may be read.** The
   callee is the function a `call` instruction names, so the call runs
   that function and no other. A call that dispatches is a `call_ref`,
@@ -562,11 +588,12 @@ for each rule about any other call.
     `sameFuture` is the false clause that would then be proved.
   - Every return in the body is a plain `ret` (`returnsPlainly`):
     `#readBody` does not follow a tail call or a return of several
-    values. No function that a call of the first level names returns
-    that way today. A superclass's `<ctor-init>` returns several
-    values, and it is called from inside a constructor, so the check
-    will refuse it once the second level is built, until `#readBody`
-    follows such a return.
+    values. `<ctor-init>`, the function that the compiler makes from
+    a superclass's initializer list, returns one value for each
+    field. The function of a subclass's constructor calls it, and
+    this check refuses it until `#readBody` follows such a return.
+    `raisedIsThree` in `fields.zena` is the true clause that is not
+    proved because of this check.
 
   `zena verify` verifies the files of one package, so a function of
   another package is not read. A function's contract is its parameters
@@ -583,13 +610,24 @@ for each rule about any other call.
   constructor
   of `FixedArray`, which `zena verify` on a package never reads.
 
-- **The first translation lists each call whose callee's body it
-  could have read** (`Translation.readable`). The translation gives
+- **A translation lists each call whose callee's body it could have
+  read and did not** (`Translation.readable`). The translation gives
   the solver a variable for each value it does not know. With each
   call it lists the variables it made because it did not read the
   body: one for the call's result, and one for each field or module
   variable whose value `#forgetHeap` dropped because the callee may
-  write it.
+  write it. A call is named by the way to it (`ReadableCall.path`):
+  a call instruction of the body being verified, and for a call of
+  the second level, after it the call instruction of that callee's
+  body. A call of the second level is listed only by a translation
+  that read the body it is in.
+- **Which calls a translation reads is a `Reading`**: the calls of
+  the body being verified whose callees' bodies are read, and for
+  each of them the calls of its callee's body that are read too.
+  `Verifier` keeps each translation it made for a body with its
+  solver and its `Reading` (an `Asked`). Two clauses that need the
+  same `Reading` share one `Asked`: `#readingOf` looks for a kept one
+  before it translates the body again.
 - **A clause depends on a call when a formula of one of its questions
   has one of those variables in it** (`dependedOn` in
   `src/verify.zena`). An `ensures` has one question, and an invariant
@@ -631,11 +669,14 @@ for each rule about any other call.
   uses the result of the outer `new` alone. Once `Wrapped`'s function
   is read, the formulas say that the field `inner` holds the result
   of the inner `new`, so the question uses that result too. So
-  `#reading` translates the body again with one more callee read, and
+  `Verifier.#reading` translates the body again with one more callee read, and
   looks again, until a translation reads every call the clause
   depends on. Only then is the solver asked: a clause gets one second
   question. Clauses that depend on the same calls share a translation
-  and its solver.
+  and its solver. For the second question, that method looks for
+  the calls that the clause depends on among the calls of the first
+  level only, and for the third among the calls of both (`dependedOn`
+  with `level`).
 - **A callee's body is read by a second `Translator`** (`#readBody`).
   It is set up like the `Translator` that reads a callee's clauses
   ("How a call is read"): it writes into the caller's `Terms`, the
@@ -713,17 +754,75 @@ for each rule about any other call.
     caller goes on with the elements the body left, or with the ones
     before the call when the bound says the callee writes no element
     of that type.
-- **A call inside a body that is read is known by its callee's
-  clauses and write bound** ("What a call may write"). The
-  `Translator` that reads a body reads no body for the calls in it. A
-  superclass's initializers and constructor body are functions the
-  subclass's function calls (`<ctor-init>`, `<ctor-body>`), so they
-  are one level further down. In the fixture, the body of `Shape`'s
+- **A call inside a body that is read is translated the same way as
+  a call written in the body being verified** (`#translateCall`). The
+  `Translator` that reads a body knows the way from the body being
+  verified to its own (`Translator.#path`) and which calls of its
+  body are read (`Translator.#reading`, the part of the `Reading`
+  under its call). Where the `Reading` names a call, a third
+  `Translator` reads that callee's body, set up as the second was.
+  Otherwise the call is known by its callee's clauses and write bound
+  ("What a call may write"), and is listed with the variables made
+  for it (`Translation.readable`). One `Translator` lists no call and
+  reads none: the one that reads a body for a call of the second
+  level, which is the last (`LEVELS`). The `Translator` of a callee's
+  clauses lists none either. The three rules of the point "A body
+  that is read never tells the caller less" hold at every level. An
+  object made in a body two levels down is none of the references
+  that the body one level down had when it made its call, and none
+  that the body being verified had when it made its own. Each
+  `Translator` keeps a list of facts that no run goes on without
+  (`#grant`, "When a failure is a real one"). The list of a
+  `Translator` that reads a body is added to the list of the
+  `Translator` of the body that has the call, at each level.
+- **The `Translator` that reads a body keeps track of every field,
+  module variable and array type that its caller keeps track of**,
+  whether or not the body's own instructions name them. A
+  `Translator` keeps track of a field by giving it a number before
+  the walk. `#collectState` numbers the fields that the body's
+  instructions name ("How fields are read"). For a body that is read,
+  `run` then numbers what else `CalleeView.heapBefore` has. `addThree(tally)` calls `tally.add(1)`
+  and `tally.add(2)`, and no instruction of its body names `count`.
+  The caller's clause reads `count`. Because the `Translator` of
+  `addThree` keeps track of `count`, each call of `add` gets a
+  variable for what it left there, and the question depends on those
+  calls. Without that, `count` after the call would be what the write
+  bound of `addThree` gives, a new variable. No call that the
+  translation lists has that variable, because the body of `addThree`
+  was read. So the question would depend on no call, and `addedThree`
+  would get no third question.
+- **A superclass's initializers and constructor body are functions
+  the subclass's function calls** (`<ctor-init>`, `<ctor-body>`).
+  Where the body being verified has the `new` of the subclass, those
+  two calls are of the second level. `<ctor-body>` is read like any
+  other function: `raisedReading` is proved from what the statements
+  of `Floor`'s constructor body leave in `level`. `<ctor-init>` is
+  not read (`returnsPlainly`). A call that dispatches is never read,
+  at either level. In `fields.zena`, the body of `Shape`'s
   constructor calls `describe`, and the subclass `Tagged` overrides
   `describe` to assign its field `count`. `taggedCount` says that
   `count` still holds what `new Tagged(3, 5, 7)` gave it, which is
   false. It is reported as not proved. It would be proved if the call
-  of `Shape`'s `<ctor-body>` were taken to write nothing.
+  of `describe` inside `Shape`'s `<ctor-body>` were taken to write
+  nothing.
+- **A body that is read has the checks of its function's unmarked
+  clauses in it**, on the way to its `ret` ("How a clause is found").
+  After such a check the translation supposes the condition, so past
+  the call the caller's formulas have the condition as the body's
+  instructions compute it. That is more than the callee's clauses
+  give when a condition contains a call. For the `Translator` of the
+  clauses, the call's result is a variable that no other formula
+  mentions. In the body, the call in the condition is a call of the
+  second level, which the third question may read. `Scored`'s
+  constructor has `ensures (this.count >= 0)`, where `count` is
+  inherited, so the read is a call of the accessor
+  `Scored.get#count`. In a test that counts every file of the
+  compile as verified (`verified(file)`), `scoredCount` is proved
+  that way. `zena verify` does not
+  prove it. The compiler records that accessor as a function of
+  `zena:core/stringable.zena` and not of the file `Scored` is in
+  (#1610; `dev/dump.zena` prints the file of each function), so
+  `#isVerified` refuses it and its body is not read.
 - **The statements of a constructor's body are in its function.**
   `Doubled`'s body doubles a field with `var`, and the function has
   the instruction that assigns the field (`struct_set`).
@@ -742,15 +841,19 @@ for each rule about any other call.
   into those fields: `lastDoubled` makes a `Doubled` in each turn, and
   the constructor's function assigns `value`. So for such a call
   `#noteWrites` also lists the fields that the callee's instructions
-  store into.
+  store into, and those of the callees read inside that body, down
+  the `Reading`. `lastMade` makes its object two levels down.
+  `#collectState` goes through the nested calls of the `Reading` in
+  the same way: it also numbers each field that an instruction names
+  in a body that is read.
 - **Every translation of a body has the same list of checks**
   (`Translation.checks`, one `ClauseCheck` for each clause the body
   checks), in the same order, whatever bodies it reads. Each
   translation has its own boolean variable per check for "this clause
   is proved" (`ClauseCheck.established`), so one translation's
   variable means nothing in another. `Verifier` therefore records the
-  clauses proved by their position in the list (`#askIn`). `#reading`
-  compares the check at the clause's position in a translation that
+  clauses proved by their position in the list (`#askIn`).
+  `Verifier.#readingOf` compares the check at the clause's position in a translation that
   reads bodies with the check at that position in the first
   translation, and throws when the two are for different clauses.
 - **A result says which bodies its question read**

@@ -128,6 +128,15 @@ function callResults(verifier: Verifier, caller: String) {
   return calls;
 }
 
+/** `names` in their order, with ', ' between them. */
+function namesOf(names: GrowableArray<String>) {
+  var text = '';
+  for (let name in names) {
+    text = if (text == '') name else `${text}, ${name}`;
+  }
+  return text;
+}
+
 /** The value `name` has in a result's example. */
 function exampleValue(result: ClauseResult, name: String) {
   return valueIn(result.example, name);
@@ -846,17 +855,72 @@ export let tests = suite('zena-lang:verifier', () => {
     let verifier = await verified('bodies.zena');
     // The path that returns without a call of its own.
     isTrue(resultFor(verifier, 'countDownFromZero').verdict == Verdict.Proved);
-    // A call inside the body is known by its clauses. These clauses
-    // are true, and are not proved.
+    // A call two levels down from a body that is read is known by its
+    // clauses, and a loop by its invariants. `countDownFromTwo` and
+    // `sumToTwo` are true, and are not proved.
     var wrongly = '';
-    let limited = ['countDownFromTwo', 'madeCount', 'quadrupleOfThree', 'sumToTwo', 'sameFuture'];
-    for (let name in limited) {
+    for (let name in ['countDownFromTwo', 'sumToTwo', 'sameFuture']) {
       let result = resultFor(verifier, name);
       if (result.verdict != Verdict.NotProved || result.canFail) {
         wrongly = `${wrongly} ${name}`;
       }
     }
     equalText(wrongly, '');
+  });
+
+  test('a call inside a body that is read is read where the second question proves nothing', async () => {
+    let verifier = await verified('bodies.zena');
+    // A clause the second question proves reads nothing further down.
+    let double = resultFor(verifier, 'doubleOfThree');
+    equal(double.bodiesRead.length, 1);
+    // The `new` inside `makeTally`, and the calls inside `quadruple`.
+    let made = resultFor(verifier, 'madeCount');
+    isTrue(made.verdict == Verdict.Proved, made.describe());
+    equalText(namesOf(made.bodiesRead), 'makeTally, Tally.<constructor>');
+    let quadruple = resultFor(verifier, 'quadrupleOfThree');
+    isTrue(quadruple.verdict == Verdict.Proved, quadruple.describe());
+    equalText(namesOf(quadruple.bodiesRead), 'quadruple, double');
+    // Only the calls inside the body that the question depends on.
+    let second = resultFor(verifier, 'secondInside');
+    isTrue(second.verdict == Verdict.Proved, second.describe());
+    equalText(namesOf(second.bodiesRead), 'secondOf, double');
+    // A field that a body of the second level assigns.
+    let added = resultFor(verifier, 'addedThree');
+    isTrue(added.verdict == Verdict.Proved, added.describe());
+    equalText(namesOf(added.bodiesRead), 'addThree, Tally.add');
+    // A function that calls itself is read like any other, and the
+    // reading ends at the second level.
+    isTrue(resultFor(verifier, 'countDownFromOne').verdict == Verdict.Proved);
+  });
+
+  test('a call that throws two levels down undoes a failure that is certain', async () => {
+    let verifier = await verified('bodies.zena');
+    let result = resultFor(verifier, 'afterRelayed');
+    isTrue(result.verdict == Verdict.Proved, result.describe());
+    equalText(namesOf(result.bodiesRead), 'relayed, mustBePositive');
+    let wrong = resultFor(verifier, 'afterRelayedWrong');
+    isTrue(wrong.verdict == Verdict.NotProved && wrong.isExact, wrong.describe());
+    isTrue(exampleValue(wrong, 'n') > 0, wrong.describe());
+  });
+
+  test("the statements of a superclass's constructor body are read two levels down", async () => {
+    let verifier = await verified('fields.zena');
+    let raised = resultFor(verifier, 'raisedReading');
+    isTrue(raised.verdict == Verdict.Proved, raised.describe());
+    isTrue(raised.bodiesRead.contains('Floor.<ctor-body>'), namesOf(raised.bodiesRead));
+    // The function of the superclass's initializer list returns
+    // several values, and is not read. This clause is true.
+    let three = resultFor(verifier, 'raisedIsThree');
+    isTrue(three.verdict == Verdict.NotProved && !three.canFail, three.describe());
+  });
+
+  test('a loop writes what the bodies read at a call inside it write, two levels down', async () => {
+    let verifier = await verified('bodies.zena');
+    for (let name in ['lastQuadruple', 'lastMade']) {
+      let kept = resultFor(verifier, name, 'invariant');
+      isTrue(kept.verdict == Verdict.Proved, kept.describe());
+      isTrue(resultFor(verifier, name).verdict == Verdict.Proved, name);
+    }
   });
 
   test('a failure that is certain is asked about again with the bodies read', async () => {
@@ -904,26 +968,41 @@ export let tests = suite('zena-lang:verifier', () => {
     let verifier = await verified('fields.zena');
     // The constructor proves its clauses in its own body.
     for (let clause in ['ensures (this.value >= 0)', 'ensures (this.uses', 'debug ensures']) {
-      isTrue(resultFor(verifier, 'Clamped.<constructor>', clause).verdict == Verdict.Proved);
+      isTrue(resultFor(verifier, 'Clamped.<constructor>', clause).verdict == Verdict.Proved, clause);
     }
     // A caller of `new` supposes them of the object it gets: of a field
     // the initializer list computes, and of a mutable one.
-    isTrue(resultFor(verifier, 'clampedValue').verdict == Verdict.Proved);
-    isTrue(resultFor(verifier, 'clampedUses').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'clampedValue').verdict == Verdict.Proved, 'clampedValue');
+    isTrue(resultFor(verifier, 'clampedUses').verdict == Verdict.Proved, 'clampedUses');
     // A `debug` clause is not supposed. What the initializer list gives
     // a field is known all the same, from the constructor's function.
-    isTrue(resultFor(verifier, 'clampedSmall').verdict == Verdict.Proved);
-    isTrue(resultFor(verifier, 'probeCount').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'clampedSmall').verdict == Verdict.Proved, 'clampedSmall');
+    isTrue(resultFor(verifier, 'probeCount').verdict == Verdict.Proved, 'probeCount');
     // A constructor with a body, a named one, and a subclass's.
     for (let name in ['talliedCount', 'emptyCount', 'scoredBonus']) {
       isTrue(resultFor(verifier, name).verdict == Verdict.Proved, name);
     }
-    // An inherited `var` field read on the subclass is a call with no
-    // body (#1610). When that is fixed this is proved.
-    isTrue(resultFor(verifier, 'scoredCount').verdict == Verdict.NotProved);
+    // An inherited `var` field read on the subclass is a call of an
+    // accessor the compiler makes (#1610). `Scored`'s constructor
+    // checks its `ensures (this.count >= 0)` before it returns, and
+    // that condition calls the accessor. So the proof reads the
+    // constructor's function, and the accessor's body inside it.
+    let scored = resultFor(verifier, 'scoredCount');
+    isTrue(scored.verdict == Verdict.Proved, scored.describe());
+    equalText(namesOf(scored.bodiesRead), 'Scored.<constructor>, Scored.get#count');
+    // That is so in this test, which verifies every file of the
+    // compile. When fields.zena alone is verified, as `zena verify`
+    // does, the accessor is no function of that file: the compiler
+    // records it in a file of the standard library (#1610). So its
+    // body is not read and the clause is not proved. When that is
+    // fixed this is proved.
+    let alone = await verify('fields.zena', (path) => path.endsWith('fields.zena'));
+    let scoredAlone = resultFor(alone, 'scoredCount');
+    isTrue(scoredAlone.verdict == Verdict.NotProved, scoredAlone.describe());
+    equal(scoredAlone.bodiesRead.length, 0);
     // The clause may be about an array a field holds.
     let arrays = await verified('arrays.zena');
-    isTrue(resultFor(arrays, 'gridCells').verdict == Verdict.Proved);
+    isTrue(resultFor(arrays, 'gridCells').verdict == Verdict.Proved, 'gridCells');
   });
 
   test('an object has what the constructors of its class give every object', async () => {
