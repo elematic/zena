@@ -398,9 +398,53 @@ export function checkAndRegisterInterfaceAdaptation(ctx: CheckerContext, node: N
   // boxed targets repack to the matching arm struct and reachability roots
   // `:dispose` for any owned element dropped into a `_` hole.
   recordBooleanTupleAdaptation(ctx, node, effectiveSource, declaredTgt);
+  recordTupleAdaptation(ctx, node, effectiveSource, effectiveTarget, sourceIsNullable);
   if (sourceType is FunctionType && effectiveTarget is FunctionType) {
     rootBooleanTupleReturnDeps(ctx, sourceType.returnType, effectiveTarget.returnType);
   }
+}
+
+/**
+ * Records a tuple used as a tuple of another type when some element has
+ * to be packed into an interface or repacked into another one, so that
+ * codegen copies the tuple and converts those elements (#1132). The
+ * other elements of such a tuple, and every element of a tuple that
+ * needs no packing, are cast: a tuple's struct holds each class-typed
+ * element at a class its group shares (#1137).
+ */
+function recordTupleAdaptation(ctx: CheckerContext, node: Node, source: Type, target: Type,
+    sourceNullable: boolean): void {
+  let s = baseType(source);
+  let t = baseType(unwrapAliases(subtractNullFromType(target)));
+  if (s is TupleT && t is TupleT && tupleElementsPack(s, t) && isAssignableTo(ctx, s, t)) {
+    ctx.model.setTupleAdaptation(node, s, t, sourceNullable);
+  }
+}
+
+/**
+ * Whether a tuple of type `s` used as one of type `t` has an element
+ * that is packed into an interface or repacked into another, directly
+ * or in a nested tuple.
+ */
+function tupleElementsPack(s: TupleT, t: TupleT): boolean {
+  if (s.elementTypes.length != t.elementTypes.length || typesEqual(s, t)) {
+    return false;
+  }
+  for (var i = 0; i < s.elementTypes.length; i += 1) {
+    let se = baseType(unwrapAliases(subtractNullFromType(s.elementTypes[i])));
+    let te = baseType(unwrapAliases(subtractNullFromType(t.elementTypes[i])));
+    if (te is InterfaceType) {
+      if (se is ClassType || se is TypeParameterType) {
+        return true;
+      }
+      if (se is InterfaceType && !typesEqual(se, te)) {
+        return true;
+      }
+    } else if (se is TupleT && te is TupleT && tupleElementsPack(se, te)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

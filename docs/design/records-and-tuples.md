@@ -225,8 +225,20 @@ or one across families) copies the elements into the wanted tuple
 (`LoweringContext.copyTuple`), each conformed to its slot. That covers
 nested and nullable tuples, and tuples have no identity, so the copy
 can't be observed. `is`, `as` and narrowing on such a tuple go element by
-element. An element that becomes an interface value needs a pack that
-the copy can't make from wasm types alone (#1132).
+element.
+
+An element that becomes an interface value (`(Bird, i32)` as
+`(Named, i32)`) needs a pack, which wasm types alone don't call for: a
+class instance and an interface's fat pointer are different values. So
+the checker records a `TupleAdaptation` on the expression wherever some
+element, directly or in a nested tuple, is packed from a class into an
+interface or repacked from one interface into another. Reachability
+demands each class-interface pair it packs, in both body walks, and
+lowering's adaptation hook copies the tuple: packed elements are packed,
+nested tuples are copied the same way, the rest conformed, and a nullable
+tuple or element goes through a null guard (#1132). An immutable array
+can't widen that way, since there is no one value to copy, so the checker
+rejects `ImmutableArray<(Bird, i32)>` as `ImmutableArray<(Named, i32)>`.
 
 Inside other types a tuple keeps the usual variance, and sharing is
 what makes that free:

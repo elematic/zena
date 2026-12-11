@@ -1,16 +1,31 @@
 // @mode: run
-// @skip: a tuple element that converts from a class to an interface fails to lower with "call argument type" (#1132)
-// @result: 4
+// @result: 53
 // A tuple stands for a tuple whose element is an interface the
-// element's class implements.
+// element's class implements. The element is packed into the
+// interface when the tuple is copied: as an argument, a binding, a
+// return value, an assignment, inside a nested tuple, and in a
+// nullable tuple or element (#1132).
 
 interface Named {
   name(): String;
 }
 
-class Bird implements Named {
+interface Tagged extends Named {
+  tag(): i32;
+}
+
+class Bird implements Tagged {
   name(): String {
     return 'bird';
+  }
+  tag(): i32 {
+    return 7;
+  }
+}
+
+class Robin extends Bird {
+  name(): String {
+    return 'robin';
   }
 }
 
@@ -18,7 +33,73 @@ function named(t: (Named, i32)): String {
   return t[0].name();
 }
 
-export let main = (): i32 => {
+function widened(t: (Bird, i32)): (Named, i32) {
+  return t;
+}
+
+function upcast(t: (Tagged, i32)): (Named, i32) {
+  return t;
+}
+
+function nestedLength(t: (i32, (Named, i32))): i32 {
+  return t[1][0].name().length + t[1][1];
+}
+
+function maybeLength(t: (Named, i32) | null): i32 {
+  if (t == null) {
+    return 0;
+  }
+  return t[0].name().length;
+}
+
+function optionalLength(t: (Named | null, i32)): i32 {
+  let n = t[0];
+  if (n == null) {
+    return 0;
+  }
+  return n.name().length;
+}
+
+function genericName<T extends Named>(t: (T, i32)): String {
+  let n: (Named, i32) = t;
+  return n[0].name();
+}
+
+export function main(): i32 {
   let bird: (Bird, i32) = (new Bird(), 1);
-  return named(bird).length;
-};
+  var total = named(bird).length; // 4
+
+  let bound: (Named, i32) = bird;
+  total += bound[0].name().length + bound[1]; // +5 = 9
+
+  total += widened(bird)[0].name().length; // +4 = 13
+
+  let tagged: (Tagged, i32) = (new Bird(), 3);
+  total += upcast(tagged)[0].name().length; // +4 = 17
+
+  let inner: (i32, (Bird, i32)) = (2, bird);
+  total += nestedLength(inner); // +5 = 22
+
+  let some: (Bird, i32) | null = bird;
+  let none: (Bird, i32) | null = null;
+  total += maybeLength(some) + maybeLength(none); // +4 = 26
+
+  let present: (Bird | null, i32) = (new Bird(), 1);
+  let absent: (Bird | null, i32) = (null, 1);
+  total += optionalLength(present) + optionalLength(absent); // +4 = 30
+
+  let robin: (Robin, i32) = (new Robin(), 1);
+  total += named(robin).length; // +5 = 35
+
+  var assigned: (Named, i32) = (new Bird(), 0);
+  assigned = robin;
+  total += assigned[0].name().length; // +5 = 40
+
+  total += genericName(bird).length; // +4 = 44
+
+  let cast = bird as (Named, i32);
+  total += cast[0].name().length + cast[1]; // +5 = 49
+
+  total += named((new Bird(), 2)).length; // +4 = 53
+  return total;
+}

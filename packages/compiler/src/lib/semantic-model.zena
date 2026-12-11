@@ -275,6 +275,9 @@ export final class ModelIndex {
     let iaKeys = model.interfaceAdaptations.map.keys();
     for (let k in iaKeys) { this.#claim(model, k); }
 
+    let taKeys = model.tupleAdaptations.map.keys();
+    for (let k in taKeys) { this.#claim(model, k); }
+
     let baKeys = model.boxAdaptations.map.keys();
     for (let k in baKeys) { this.#claim(model, k); }
 
@@ -412,6 +415,25 @@ export final class InterfaceAdaptation {
   sourceNullable: boolean;
 
   new(this.source, this.target, this.sourceNullable = false);
+}
+
+/**
+ * A tuple used as a tuple of another type whose elements need more than
+ * a cast: an element packed from a class into an interface, or repacked
+ * from one interface into another, directly or in a nested tuple
+ * (`(Bird, i32)` passed as `(Named, i32)`). Codegen builds a tuple of
+ * the target type from the source's elements (#1132).
+ */
+export final class TupleAdaptation {
+  source: TupleType;
+  target: TupleType;
+  /**
+   * The adapted expression can be null (`(C, i32) | null` flowing into
+   * `(I, i32) | null`), so the copy runs under a null guard.
+   */
+  sourceNullable: boolean;
+
+  new(this.source, this.target, this.sourceNullable);
 }
 
 /**
@@ -721,6 +743,7 @@ export final class SemanticModel {
    * Map from node.id → InterfaceAdaptation for implicit interface fat pointer adaptation.
    */
   #interfaceAdaptations = new NodeMap<InterfaceAdaptation>();
+  #tupleAdaptations = new NodeMap<TupleAdaptation>();
   #resolvedOverloads = new NodeMap<FunctionType>();
   #resolvedCompoundOperators = new NodeMap<FunctionType>();
   /**
@@ -809,6 +832,12 @@ export final class SemanticModel {
         new InterfaceAdaptation(source, target, sourceNullable);
   }
 
+  setTupleAdaptation(node: Node, source: TupleType, target: TupleType,
+      sourceNullable: boolean): void {
+    this.#tupleAdaptations[node] =
+        new TupleAdaptation(source, target, sourceNullable);
+  }
+
   /**
    * The overload the checker selected for a call or index expression,
    * recorded ONLY when the callee had overloads. Codegen must consume
@@ -884,6 +913,25 @@ export final class SemanticModel {
       let owner = (this.index as ModelIndex).ownerOfNode(node.id);
       if (owner != null && owner != this) {
         return owner.getInterfaceAdaptationDirect(node);
+      }
+    }
+    return null;
+  }
+
+  getTupleAdaptationDirect(node: Node): TupleAdaptation | null {
+    if (let (true, t) = this.#tupleAdaptations.get(node)) {
+      return t;
+    }
+    return null;
+  }
+
+  getTupleAdaptation(node: Node): TupleAdaptation | null {
+    let t = this.getTupleAdaptationDirect(node);
+    if (t != null) return t;
+    if (this.index != null) {
+      let owner = (this.index as ModelIndex).ownerOfNode(node.id);
+      if (owner != null && owner != this) {
+        return owner.getTupleAdaptationDirect(node);
       }
     }
     return null;
@@ -1811,6 +1859,7 @@ export final class SemanticModel {
   recordUnionAdaptations: NodeMap<RecordUnionAdaptation> { get { return this.#recordUnionAdaptations; } }
   booleanTupleAdaptations: NodeMap<BooleanTupleAdaptation> { get { return this.#booleanTupleAdaptations; } }
   interfaceAdaptations: NodeMap<InterfaceAdaptation> { get { return this.#interfaceAdaptations; } }
+  tupleAdaptations: NodeMap<TupleAdaptation> { get { return this.#tupleAdaptations; } }
   boxAdaptations: NodeMap<BoxAdaptation> { get { return this.#boxAdaptations; } }
   uiLowerings: NodeMap<UiLowering> { get { return this.#uiLowerings; } }
   functionAdaptations: NodeMap<FunctionAdaptation> { get { return this.#functionAdaptations; } }

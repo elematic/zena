@@ -6738,6 +6738,7 @@ export final class FunctionLowerer {
     if (btaOpt != null && btaOpt.boxedTarget) {
       v = this.#applyBooleanTupleAdaptation(btaOpt, v);
     }
+    v = this.#applyTupleAdaptation(expr, v);
     v = this.#applyInterfaceAdaptation(expr, v);
     let faOpt = this.func.model.getFunctionAdaptation(expr);
     if (faOpt != null) {
@@ -7131,6 +7132,122 @@ export final class FunctionLowerer {
 
   #packInterface(value: i32, ct: ClassType, it: InterfaceType): i32 {
     return this.#cx().packInterface(value, ct, it);
+  }
+
+  /**
+   * A tuple used as a tuple of another type, where some element is
+   * packed into an interface or repacked into another (#1132): a new
+   * tuple of the target type, built from the source's elements. A cast
+   * cannot do it, since a class instance and an interface's fat pointer
+   * are different values.
+   */
+  #applyTupleAdaptation(expr: Expression, value: i32): i32 {
+    let ta = this.func.model.getTupleAdaptation(expr);
+    if (ta == null) {
+      return value;
+    }
+    if (value < 0 || this.b.body.typeId[value] < 0) {
+      this.#bail('tuple adaptation without value');
+    }
+    let source = substituteTypeParamsInFunctionContext(this.wasm, this.func, ta.source);
+    let target = substituteTypeParamsInFunctionContext(this.wasm, this.func, ta.target);
+    if (!(source is TupleType) || !(target is TupleType)) {
+      return this.#bailValue('tuple adaptation shape');
+    }
+    return this.#adaptTuple(value, source, target, ta.sourceNullable);
+  }
+
+  /**
+   * `value`, a tuple of type `source` (or null, when `nullable`), as a
+   * tuple of type `target`. A null passes through as a null of the
+   * target's struct.
+   */
+  #adaptTuple(value: i32, source: TupleType, target: TupleType, nullable: boolean): i32 {
+    let sourceVt = typeToValTypeWithSub(this.wasm, source, this.func);
+    if (!nullable) {
+      let held = this.#cx().conformToSlot(value, sourceVt, 'tuple adaptation source');
+      return this.#copyAdaptedTuple(held, source, target);
+    }
+    let isNull = this.b.emit(
+        IrOp.ref_is_null, new ValTypeI32() as ValType, value, -1);
+    let nullB = this.b.newBlock();
+    let copyB = this.b.newBlock();
+    let mergeB = this.b.newBlock();
+    this.b.brIf(isNull, nullB, this.#noArgs(), copyB, this.#noArgs());
+
+    this.b.switchTo(copyB);
+    let held = this.#cx().conformToSlot(this.#strippedNonNull(value), sourceVt,
+        'tuple adaptation source');
+    let copied = this.#copyAdaptedTuple(held, source, target);
+    let copiedVt = this.#valueType(copied);
+    if (!(copiedVt is ValTypeRef)) {
+      return this.#bailValue('nullable tuple adaptation result');
+    }
+    let mergedVt = new ValTypeRefNull(copiedVt.target) as ValType;
+    let resultParam = this.b.blockParam(mergeB, mergedVt);
+    this.b.br(mergeB, this.#oneArg(copied));
+
+    this.b.switchTo(nullB);
+    this.b.br(mergeB, this.#oneArg(this.#nullDefault(mergedVt)));
+
+    this.b.switchTo(mergeB);
+    this.#cx().reachable = true;
+    return resultParam;
+  }
+
+  /**
+   * A tuple of type `target` built from the elements of `value`, a
+   * non-null tuple of type `source` held at its own struct: each
+   * element packed, repacked or adapted the way the pair of element
+   * types asks, then conformed to the target's field.
+   */
+  #copyAdaptedTuple(value: i32, source: TupleType, target: TupleType): i32 {
+    let cx = this.#cx();
+    let from = refTargetOf(this.#valueType(value));
+    let to = refTargetOf(typeToValTypeWithSub(this.wasm, target, this.func));
+    if (!(from is WasmStruct) || !(to is WasmStruct) ||
+        source.elementTypes.length != target.elementTypes.length) {
+      return this.#bailValue('tuple adaptation struct');
+    }
+    let elements = new Array<i32>();
+    for (var i = 0; i < to.fields.length; i += 1) {
+      let name = to.fields[i].name as String;
+      let fromIndex = from.fieldIndexByName(name);
+      var elementIndex = -1;
+      for (var j = 0; j < target.elementTypes.length; j += 1) {
+        if (i32ToString(j) == name) {
+          elementIndex = j;
+        }
+      }
+      if (fromIndex < 0 || elementIndex < 0 ||
+          elementIndex >= source.elementTypes.length) {
+        return this.#bailValue('tuple adaptation field');
+      }
+      var element = this.b.emit(IrOp.struct_get, from.fields[fromIndex].type, value,
+          this.b.addRef(new IrRefField(from, name)));
+      let sourceElement = source.elementTypes[elementIndex];
+      let targetElement = target.elementTypes[elementIndex];
+      let elementNullable = isNullableType(sourceElement);
+      let s = getNonNullableType(baseType(unwrapAliases(sourceElement)));
+      let t = getNonNullableType(baseType(unwrapAliases(targetElement)));
+      if (s is ClassType && t is InterfaceType) {
+        let classVt = typeToValTypeWithSub(this.wasm, sourceElement, this.func);
+        let instance = cx.conformToSlot(element, classVt, 'tuple adaptation element');
+        element = if (elementNullable) this.#packInterfaceNullable(instance, s, t)
+            else this.#packInterface(instance, s, t);
+      } else if (s is InterfaceType && t is InterfaceType &&
+          getInterfaceKey(s) != getInterfaceKey(t)) {
+        let ifaceVt = typeToValTypeWithSub(this.wasm, sourceElement, this.func);
+        let held = cx.conformToSlot(element, ifaceVt, 'tuple adaptation element');
+        element = if (elementNullable) this.#repackInterfaceNullable(held, s, t)
+            else cx.repackInterface(held, s, t);
+      } else if (s is TupleType && t is TupleType) {
+        element = this.#adaptTuple(element, s, t, elementNullable);
+      }
+      elements.push(cx.conformToSlot(element, to.fields[i].type, 'tuple adaptation element'));
+    }
+    return this.b.emit(IrOp.struct_new, new ValTypeRef(to) as ValType,
+        this.b.pushArgList(elements), this.b.addRef(new IrRefType(to)));
   }
 
   /**

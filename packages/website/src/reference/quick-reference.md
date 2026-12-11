@@ -1430,6 +1430,8 @@ test each element:
 ```zena
 let wider: (Animal, i32) = (new Bird(), 1); // ✅
 wider is (Bird, i32); // true: the first element is a Bird
+let pair: (Bird, i32) = (new Bird(), 1);
+let named: (Named, i32) = pair; // ✅ copied, Bird wrapped as a Named
 ```
 
 A union of tuples needs a literal at the start of each tuple to tell them

@@ -5329,9 +5329,20 @@ wider as (Bird, i32);   // a (Bird, i32); traps when an element is not
 narrows the tuple like any other value. A tuple keeps this variance inside
 other types: a function returning `(Bird, i32)` is a function returning
 `(Animal, i32)`, one taking `(Animal, i32)` is one taking `(Bird, i32)`,
-and an immutable array of the one is an immutable array of the other. An
-element that would become an interface value (`(Bird, i32)` as
-`(Named, i32)`) is not supported yet (#1132).
+and an immutable array of the one is an immutable array of the other.
+
+An element can also stand for an interface its class implements, or for
+an interface its interface extends:
+
+```zena
+let named: (Named, i32) = pair;  // ✅ when Bird implements Named
+```
+
+The compiler then copies the tuple and wraps that element as an
+interface value, so passing the tuple costs an allocation for the copy
+and one for each such element. An immutable array of `(Bird, i32)` is not
+an immutable array of `(Named, i32)`, since each element would need a
+copy.
 
 #### Tuple Element Narrowing
 

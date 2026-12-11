@@ -756,7 +756,8 @@ function isInstantiationSite(n: Node, model: SemanticModel): boolean {
       return true;
     }
   }
-  if (n is Expression && model.getInterfaceAdaptation(n) != null) {
+  if (n is Expression && (model.getInterfaceAdaptation(n) != null ||
+      model.getTupleAdaptation(n) != null)) {
     return true;
   }
   return model.getRecordAdaptation(n) != null ||
@@ -1157,6 +1158,46 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
    * tuple's function, or a class's `hashCode`.
    */
   /**
+   * Demands what the tuple adaptation recorded on `n` packs (#1132):
+   * each element packed from a class into an interface needs the pair's
+   * class-interface vtable, and each repacked from one interface into
+   * another needs both interfaces. Both walks run this, since the
+   * checker's dependency records do not carry node-level adaptations.
+   */
+  #registerTupleAdaptation(n: Node, model: SemanticModel,
+      resolveType: (t: Type) => Type): void {
+    if (!(n is Expression)) {
+      return;
+    }
+    let adaptation = model.getTupleAdaptation(n);
+    if (adaptation == null) {
+      return;
+    }
+    let source = resolveType(adaptation.source);
+    let target = resolveType(adaptation.target);
+    if (source is TupleType && target is TupleType) {
+      this.pass.typeLowerer.discoverType(target, model);
+      this.#demandTuplePacks(source, target, model);
+    }
+  }
+
+  #demandTuplePacks(source: TupleType, target: TupleType, model: SemanticModel): void {
+    let n = source.elementTypes.length;
+    for (var i = 0; i < n && i < target.elementTypes.length; i += 1) {
+      let s = getNonNullableType(baseType(unwrapAliases(source.elementTypes[i])));
+      let t = getNonNullableType(baseType(unwrapAliases(target.elementTypes[i])));
+      if (s is ClassType && t is InterfaceType) {
+        this.pass.demandPackPair(s, t);
+      } else if (s is InterfaceType && t is InterfaceType) {
+        this.pass.typeLowerer.discoverType(s, model);
+        this.pass.typeLowerer.discoverType(t, model);
+      } else if (s is TupleType && t is TupleType) {
+        this.#demandTuplePacks(s, t, model);
+      }
+    }
+  }
+
+  /**
    * Registers the adapted record dispatches and existential conversions
    * recorded on `n`. Both `discoverNodeTypes` and `registerInstantiations`
    * run this: checker dependency records carry symbols only, and record
@@ -1542,6 +1583,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         }
       }
       this.#registerRecordAdaptations(n, model, resolveType);
+      this.#registerTupleAdaptation(n, model, resolveType);
       // Cast/test targets and local binding types are the types a
       // BODY names without any signature or dependency record naming
       // them — a lowered `as` is a ref.cast to the target's struct,
@@ -3509,6 +3551,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         }
       }
       this.#registerRecordAdaptations(n, model, resolveType);
+      this.#registerTupleAdaptation(n, model, resolveType);
       if (n is Expression) {
         let ifaceAdaptation = model.getInterfaceAdaptation(n);
         if (ifaceAdaptation != null) {
