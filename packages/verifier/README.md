@@ -357,7 +357,65 @@ export function quarter(n: i32): i32
     as `requires (isSmall(n))`, the verifier reads no body. It does
     not know what a call inside a callee's clause returns, whichever
     bodies it reads for the other calls of the function, such as the
-    ones that compute the arguments.
+    ones that compute the arguments. The next point has the one
+    exception.
+
+- **Two calls of a function that changes nothing give the same
+  result**, when their arguments are the same and nothing that the
+  function reads was written between them. `takesSmall` requires
+  `isSmall(n)`, and the caller tests `isSmall(n)` first:
+
+  ```zena
+  function isSmall(n: i32): boolean {
+    return n < 10;
+  }
+
+  function takesSmall(n: i32): i32 requires (isSmall(n)) {
+    return n;
+  }
+
+  export function smallChecked(n: i32): i32 {
+    if (!isSmall(n)) {
+      return 0;
+    }
+    return takesSmall(n);
+  }
+  ```
+
+  ```text
+  smallChecked: the call of 'takesSmall': 'requires (isSmall(n))' is proved.
+  ```
+
+  The verifier does not read the body of `isSmall` for this. It needs
+  only that the call in the `if` and the call in the clause return
+  the same value. Four things have to hold:
+  - The function assigns no field, module variable or array element
+    that a caller can see, and neither does a function it calls. It
+    is not `async` and not a generator.
+  - Everything it reads is a field, a module variable or an array
+    element. A function that calls a host function, or a function
+    value, may read anything.
+  - It returns one integer or boolean. A function that returns an
+    object may make a new one each time.
+  - The two calls have the same arguments, and no assignment or call
+    between them may have written a field, module variable or array
+    type that the function reads. Suppose `ledger.isOpen()` reads the
+    field `#count`. After `other.bump()`, which assigns `#count`,
+    `ledger.isOpen()` is another call, because `other` may be
+    `ledger`.
+
+  "The same arguments" means the same value in the source: the same
+  variable, or the same expression of the same values. The verifier
+  does not work out that two different expressions are equal.
+
+  The verifier finds all of this in the function's body, and the
+  function needs no marker. So an edit that makes `isSmall` count its
+  calls in a module variable undoes the proof above.
+
+  When the verifier reads the body for one of the two calls, what the
+  body says holds for the other call too. After
+  `let small = isSmall(3);`, what `takesSmall(3)` requires is proved,
+  and the proof reads the body of `isSmall`.
 
 - **A call through an interface is known by the clauses of the
   interface's method**, and a call of an abstract method by the
@@ -710,7 +768,10 @@ report says when that may be the case.
   `takesSmall` the result of `isSmall(n)` is unknown, so the clause is
   proved there only when it holds whatever `isSmall` returns, and
   holds so without a callee's body: no body is read for such a clause
-  (docs/design/verifier.md, "Pure functions in conditions"). A call in
+  (docs/design/verifier.md, "Pure functions in conditions"). The
+  exception is a call that the function being verified also makes
+  itself, with the same arguments and state: the two calls return the
+  same value ("What it proves today"). A call in
   a clause of the function being verified is different. For
   `ensures (isSmall(result))` the verifier may read the body of
   `isSmall`, as for any call written in that function.

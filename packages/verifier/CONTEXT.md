@@ -399,8 +399,10 @@ What this rests on:
 - **A `static ensures` is supposed without knowing it was proved.** It
   is the callee's obligation, and the callee's own verification reports
   it. A build cannot have an unproved one.
-- **A view sees no callees of its own.** A call inside a callee's
-  clause is an unknown there.
+- **A view reads no body of a callee of its own.** A call inside a
+  callee's clause is known there by its callee's write bound, and its
+  result is an unknown, or the result of an earlier call with the same
+  arguments and state ("Calls with the same result").
 - **A constructor's clause is about the object it made, which is not
   the return block's parameter.** In a constructor's body `this` is
   the value of its `struct_new`, and the clauses in the return block
@@ -531,10 +533,14 @@ for each rule about any other call.
   translation has no term for, such as a comparison of floats, gets
   such a variable too, so the rule also covers a condition with one of
   those. A field read gets none: its value is an element of the
-  caller's array for the field. 147 of the 172 clauses of
-  `packages/smt` that depend on a call that may be read are of this
-  kind, and 174 of 183 in this package. The call in `smallDouble` is
-  the fixture's. `smallFour` has `ensures (isSmall(result))`: there
+  caller's array for the field. A call in the condition that has the
+  result of an earlier call gets none either ("Calls with the same
+  result"): after `let small = isSmall(4);`, what `takesSmall(4)`
+  requires is the value of `small`, and its second question reads the
+  body of `isSmall` (`smallThree` in `same-calls.zena`). 110 of the
+  167 clauses of `packages/smt` that the first questions leave are of
+  this kind, and 217 of 260 in this package. The call in `smallDouble`
+  is the fixture's. `smallFour` has `ensures (isSmall(result))`: there
   the call of `isSmall` is an instruction of the function being
   verified, and its body is read like any other.
 - **A failure that is certain gets a second question that reads
@@ -864,19 +870,24 @@ for each rule about any other call.
   give when a condition contains a call. For the `Translator` of the
   clauses, the call's result is a variable that no other formula
   mentions. In the body, the call in the condition is a call of the
-  second level, which the third question may read. `Scored`'s
-  constructor has `ensures (this.count >= 0)`, where `count` is
-  inherited, so the read is a call of the accessor
-  `Scored.get#count`. In a test that counts every file of the
-  compile as verified (`verified(file)`), `scoredCount` is proved
-  that way. `zena verify` does not
-  prove it. The compiler records that accessor as a function of
-  `zena:core/stringable.zena` and not of the file `Scored` is in
-  (#1610; `dev/dump.zena` prints the file of each function), so
-  `#isVerified` refuses it and its body is not read. The accessor of
-  an inherited field without `var` is recorded the same way
-  (`Lowest.get#step`), which is why `lowestStep` reads `step` through
-  `Lower.stepped()`, a method of the class that declares the field.
+  second level, which the third question may read. `Graded`'s
+  constructor has `ensures (isLow(this.grade))`, and `gradedIsLow`
+  is proved that way: its proof reads the constructor's function and
+  the body of `isLow`.
+
+  A read of an inherited field on a subclass is a call too, of an
+  accessor that the compiler makes (`Scored.get#count`), and
+  `zena verify` does not read that accessor's body. The compiler
+  records the accessor as a function of `zena:core/stringable.zena`
+  and not of the file `Scored` is in (#1610; `dev/dump.zena` prints
+  the file of each function), so `#isVerified` refuses it.
+  `scoredCount` needs no body: the accessor call in the constructor's
+  `ensures (this.count >= 0)` and the accessor call in `scoredCount`
+  have one result ("Calls with the same result"). `lowestStep` has no
+  clause that names the accessor `Lowest.get#step`, so it reads
+  `step` through `Lower.stepped()`, a method of the class that
+  declares the field.
+
 - **The statements of a constructor's body are in its function.**
   `Doubled`'s body doubles a field with `var`, and the function has
   the instruction that assigns the field (`struct_set`).
@@ -913,6 +924,102 @@ for each rule about any other call.
 - **A result says which bodies its question read**
   (`ClauseResult.bodiesRead`), and `ClauseResult.describe` prints them
   after "is proved". A proof that read a body rests on it.
+
+## Calls with the same result
+
+docs/design/verifier.md, "The same call gives the same result", is
+the design. `test-files/same-calls.zena` has a clause for each point
+below.
+
+- **Two direct calls of one function get one variable for their
+  result** when the callee changes nothing and both calls have the
+  same arguments and see the same state (`SameResults`,
+  `#translateCall`). `smallChecked` tests `isSmall(n)` and then calls
+  `takesSmall(n)`, which has `requires (isSmall(n))`. The call in the
+  body and the call in the clause get one variable, so the clause is
+  proved, and no body is read.
+- **A call is kept by a list of terms** (`#inputsOf`): the terms of
+  its arguments, then the term that the heap holds for each field,
+  module variable and array type that the callee may read. `Terms`
+  keeps one term for each distinct formula, so two calls with the
+  same list have the same arguments and see the same state. The
+  solver is not asked whether two arguments are equal. Two arguments
+  that are equal in every run and are two terms make two calls.
+- **`WriteBound.resultDependsOn` says for which callees.** It is null
+  when the callee may write something that a caller sees
+  (`returning`), may suspend, or may read linear memory or state that
+  is not known. `sameTicket` calls a function that assigns a module
+  variable, and its clause is false. `lateTwice` calls one that calls
+  a host function, and its clause is not known. Each would be proved
+  without the rule. A
+  body made of a method's clauses says nothing of what an
+  implementation reads, so `#stateOfResult` gives null for one.
+- **Only a call that returns one integer is kept.** A function that
+  returns an object may make a new one each time (`sameTally`).
+- **What the callee reads is `WriteBound.readsReturning`**: the reads
+  of the blocks that can reach a return, with each callee's
+  `readsReturning`. `WriteBound.reads` would not do. A read of an
+  array's element has a path on which the index is out of bounds and
+  a host function is called for the stack trace, so `reads` is "any
+  state" for nearly every function. A function that catches takes its
+  callees' whole `reads`: it goes on after a callee read something and
+  then threw. `sameCode` is the false clause that is proved without
+  that.
+- **A write between two calls makes them two calls.** The write
+  changes the heap's term for the field, so the two lists differ:
+  `addTwice`, `addAfterOther`, where the other object may be the same
+  one, and `underThenLowered` for a module variable. A field's term
+  is the array for every object, so a write to that field of any
+  object counts. A loop's header gives a new variable to everything
+  the loop may write, so a call before a loop and a call in it are
+  two calls when a turn writes what the callee reads (`addInLoop`),
+  and two calls in one turn can be one (`addWhileOpen`).
+- **`#collectState` numbers the state that each callee's result
+  depends on** (`#addStateOfResult`), whether or not an instruction of
+  the body names it. The heap then has a term for it, and a write to
+  it by any callee is seen. `#inputsOf` gives null where some of that
+  state has no place in the heap, such as the elements of an array
+  whose type is not known.
+- **One table is shared by the `Translator` of the body being
+  verified and every `Translator` made for it**
+  (`CalleeView.sameResults`): for a callee's clauses, for a body that
+  is read, and for a constructor's function read for "made by a
+  constructor". So a call three calls down, where no body is read,
+  can be a call written in the function being verified (`agrees`).
+  `portIsSmall` is proved from the constructor's
+  `requires (isSmall(n))`. `cappedStill` is not: the constructor's
+  view starts from unknown state ("What a constructor says of every
+  object"), so the module variable that `underThreshold` read then is
+  another term.
+- **The `Translator` of a callee's clauses and the one of a
+  constructor's function are given the write bounds.** A call in a
+  clause then forgets only what its callee may write. Without the
+  bounds it forgot every mutable field, and the second call in
+  `requires (a.isOpen() && b.isOpen())` would see another state than
+  any call in the caller.
+- **An argument whose term stands for two values is not used**
+  (`SameResults.twoValued`). A fat pointer has the term of the object
+  in it ("Records, and calls through an interface"), so one term can
+  be the pointer at one call and the object at another, and a callee
+  can tell the two apart.
+- **The `Translator` that finds no earlier call makes the variable as
+  it would without the table** (`#bitsOf`). The variable then belongs
+  to the block of that call, as before. A variable that the
+  `Translator` of a callee's clauses makes this way still sets
+  `hasUnknownOfItsOwn` on a `requires`. One that it finds in the
+  table does not, so that clause can get a second question.
+- **When a body is read for a call, the body's value is granted to
+  equal the shared variable** (`hasAgreement` in `#translateCall`).
+  What the body says of the call is then said of every call with that
+  result. In `smallThree` the body of `isSmall` is read for
+  `let small = isSmall(3);`, and that proves what `takesSmall(3)`
+  requires. `smallThirty` is the same with 30, and is reported as
+  failing every time.
+
+Two calls with the same list give the same bits for a float only if
+the machine's arithmetic gives the same NaN each time
+(docs/design/verifier.md, "What is trusted"). A float is no argument
+here, and a callee can still compute with one inside.
 
 ## What a constructor says of every object
 
@@ -1188,7 +1295,8 @@ its function calls and every body has to be at hand.
 A bound holds more than the verifier's formulas use, for
 `src/effects.zena`, which reads a bound as the four facts the
 checker's purity analysis keeps (docs/design/unit-analysis.md,
-"Effects on ZIR beside the checker's"). Nothing rests on them yet.
+"Effects on ZIR beside the checker's"). One of them is used in
+proofs: `readsReturning`, for calls with the same result.
 
 - **A set also holds the elements of arrays and linear memory**
   (`StateSet.elements`, `memoryCause`). Elements are kept with of
@@ -1200,6 +1308,19 @@ checker's purity analysis keeps (docs/design/unit-analysis.md,
   lets one be assigned. It follows callees as the writes do. A read of
   an open member, and a call through an interface of a member that
   promises to change nothing, may read anything (`Sites.endsARead`).
+- **`WriteBound.readsReturning` is what it may read on a path that
+  returns**: the reads of the blocks that can reach a return
+  (`blocksThatReturn`), with each callee's `readsReturning`, or the
+  callee's whole `reads` in a function that catches.
+  `resultDependsOn` gives it for a function whose calls can share a
+  result ("Calls with the same result"). Leaving a read out of it
+  lets a write between two calls go unseen, and a false clause is
+  then proved.
+- **A set also holds the types of the arrays whose elements are in
+  it** (`StateSet.elementTypes`, and `hasUnknownElementType` for an
+  array whose type the instruction does not give). The heap has the
+  elements of an array type as one term, so that is what a call's
+  result is kept by.
 - **`WriteBound.suspends`** is set by an `await_` or a `yield_`, in the
   body or in a callee.
 - **Everything in a set has its `Cause`**: the instruction that put it

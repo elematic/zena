@@ -362,16 +362,35 @@ export function emptyCount(): i32
 
 // True. A read of an inherited `var` field on the subclass is a call
 // of an accessor the compiler makes, here and in the constructor's
-// clause. `zena verify` does not prove the clause: the compiler
-// records the accessor in another file than this one, so its body is
-// not read (#1610). The tests also verify this file with every file of the
-// compile counted as verified. There the clause is proved, from the
-// constructor's function, which checks its `ensures` before it
-// returns, with the accessor's body read inside it: the second level.
+// clause. The accessor changes nothing, and nothing is written between
+// the constructor's return and the read here, so the two calls have
+// one result and no body is read.
 export function scoredCount(start: i32, bonus: i32): i32
   ensures (result >= 0)
 {
   return new Scored(start, bonus).count;
+}
+
+function isLow(n: i32): boolean {
+  return n < 10;
+}
+
+final class Graded {
+  var grade: i32;
+
+  new(grade: i32)
+    ensures (isLow(this.grade))
+    : grade = grade {}
+}
+
+// True. The constructor's clause calls `isLow`, which says nothing of
+// the number until its body is read. The constructor's function checks
+// the clause before it returns, and the body of `isLow` is read inside
+// it: the second level.
+export function gradedIsLow(grade: i32): i32
+  ensures (result < 10)
+{
+  return new Graded(grade).grade;
 }
 
 export function scoredBonus(start: i32, bonus: i32): i32

@@ -71,7 +71,9 @@ import {Sort, Term, TermKind, Terms} from 'zena-lang:smt';
 import {
   Constructors, Maker, VTABLE_FIELD, isConstructorFunction, ownerOf, structOf,
 } from './constructors.zena';
-import {SiteKind, Sites, StateSet, WriteBounds, canChange, fieldOf, globalOf} from './writes.zena';
+import {
+  SiteKind, Sites, StateSet, WriteBounds, arrayTypeOf, canChange, fieldOf, globalOf,
+} from './writes.zena';
 
 /**
  * How many bits the bit-vector that stands for a reference has. Nothing
@@ -492,6 +494,73 @@ final class State {
 }
 
 /**
+ * The results of the calls, in one body's translation and the views
+ * made for it, that give the same result whenever they are made with
+ * the same arguments in the same state
+ * (docs/design/verifier.md, "Pure functions in conditions").
+ *
+ * A call is kept by what its result depends on (`Translator.#inputsOf`):
+ * the terms of its arguments, then the terms of what the callee reads.
+ * `Terms` keeps one term for each distinct formula, so two calls with
+ * the same list are calls with the same arguments in the same state,
+ * and they get one term for their result.
+ */
+final class SameResults {
+  #calls = new HashMap<WasmFunction, GrowableArray<KeptCall>>();
+  /**
+   * The terms that stand for two values: an object, and a fat pointer
+   * with that object in it (`iface_pack`, `iface_instance`). A callee
+   * may tell the two apart, so a call with such an argument is not
+   * kept.
+   */
+  twoValued = new HashSet<i32>();
+
+  /** The result of an earlier call of `callee` with these inputs. */
+  find(callee: WasmFunction, inputs: GrowableArray<Term>): inline (true, Term) | (false, _) {
+    if (let (true, known) = this.#calls.get(callee)) {
+      for (let call in known) {
+        if (sameTerms(call.inputs, inputs)) {
+          return (true, call.result);
+        }
+      }
+    }
+    return (false, _);
+  }
+
+  /** Keeps `result` as what a call of `callee` with these inputs returns. */
+  keep(callee: WasmFunction, inputs: GrowableArray<Term>, result: Term): void {
+    let call = new KeptCall(inputs, result);
+    if (let (true, known) = this.#calls.get(callee)) {
+      known.push(call);
+    } else {
+      let known = new GrowableArray<KeptCall>();
+      known.push(call);
+      this.#calls[callee] = known;
+    }
+  }
+}
+
+/** A call in `SameResults`: what its result depends on, and the result's term. */
+final class KeptCall {
+  inputs: GrowableArray<Term>;
+  result: Term;
+
+  new(this.inputs, this.result);
+}
+
+function sameTerms(a: GrowableArray<Term>, b: GrowableArray<Term>): boolean {
+  if (a.length != b.length) {
+    return false;
+  }
+  for (var index = 0; index < a.length; index += 1) {
+    if (a[index] != b[index]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * How a callee's body is translated for a call of it: into the caller's
  * terms, with the callee's entry parameters standing for the call's
  * arguments and the value its returns hand over standing for the call's
@@ -555,6 +624,8 @@ final class CalleeView {
    * got some of its references.
    */
   older: GrowableArray<Term>;
+  /** The `SameResults` of the body being verified, which every view of it shares. */
+  sameResults: SameResults;
 
   new(
     this.terms,
@@ -574,20 +645,8 @@ final class CalleeView {
     this.isVerified,
     this.callFacts,
     this.older,
+    this.sameResults,
   );
-}
-
-/** The array type of a value that is an array, or null for any other value. */
-function arrayTypeOf(body: IrBody, value: i32): WasmArray | null {
-  let type = body.resultType(value);
-  let target = if (type is ValTypeRef) {
-    type.target
-  } else if (type is ValTypeRefNull) {
-    type.target
-  } else {
-    null
-  };
-  return if (target is WasmArray) target else null;
 }
 
 /** The array type an `array_new`, `array_new_fixed` or `array_new_data` makes, or null when it is not known. */
@@ -1294,6 +1353,13 @@ final class Translator {
    * read an element of an array the caller made.
    */
   #fills: GrowableArray<Fill>;
+  /**
+   * The calls so far whose results a later call with the same inputs
+   * has too. A view has the table of the body it is for: a call in a
+   * callee's clause is the call written in the caller when the two
+   * have the same arguments and state.
+   */
+  #sameResults: SameResults;
 
   /**
    * The functions that make each class's objects, or null to suppose
@@ -1393,6 +1459,7 @@ final class Translator {
       #definingBlock = new FixedArray<i32>(body.instCount(), 0),
       #sites = new Sites(body),
       #fills = view?.fills ?? new GrowableArray<Fill>(),
+      #sameResults = view?.sameResults ?? new SameResults(),
       #path = if (view == null) new GrowableArray<i32>() else null,
       #supposedOfObjects = this.#terms.booleanConstant(true),
       #granted = this.#terms.booleanConstant(true);
@@ -2168,6 +2235,7 @@ final class Translator {
         }
         let callee = if (op == IrOp.call) calleeIn(body, inst) else null;
         if (callee != null) {
+          this.#addStateOfResult(callee);
           let inner = reading?.of(inst);
           let read = if (inner == null) null else this.#readableBody(callee);
           if (read != null) {
@@ -2201,6 +2269,122 @@ final class Translator {
         }
       }
     }
+  }
+
+  /**
+   * The state that the integers a call of `callee` returns depend on
+   * besides its arguments (`WriteBound.resultDependsOn`), or null when
+   * they may depend on more.
+   */
+  #stateOfResult(callee: WasmFunction): StateSet | null {
+    let bounds = this.#bounds;
+    // A body made of a method's clauses says nothing of what an
+    // implementation reads.
+    if (bounds == null || callee.isClauseOnly) {
+      return null;
+    }
+    if (let (true, bound) = bounds.of(callee)) {
+      return bound.resultDependsOn;
+    }
+    return null;
+  }
+
+  /**
+   * Numbers the state that the result of a call of `callee` depends on.
+   * Two calls give the same result only when that state is the same at
+   * both (`#inputsOf`), so the heap has to have a place for each part
+   * of it: a write between the calls is then seen, whatever makes it.
+   */
+  #addStateOfResult(callee: WasmFunction): void {
+    let state = this.#stateOfResult(callee);
+    if (state == null) {
+      return;
+    }
+    for (let places in state.fields) {
+      this.#addField(places.field);
+    }
+    for (let global in state.globals) {
+      this.#addGlobal(global);
+    }
+    for (let array in state.elementTypes) {
+      this.#addArray(array);
+    }
+  }
+
+  /**
+   * What the result of the call `inst` of `callee` depends on, as
+   * terms: the call's arguments, then what each field, module variable
+   * and array type that the callee reads holds where the walk has got
+   * to. Another call of `callee` with the same list returns the same
+   * value (`SameResults`). Null when that cannot be said of this call:
+   *
+   * - The call returns no integer, or several values. A function that
+   *   returns an object may return a new one each time.
+   * - The callee's result may depend on more than its arguments and
+   *   state it reads (`#stateOfResult`).
+   * - An argument has no term, such as a float.
+   * - An argument's term stands for a fat pointer and for the object
+   *   in it (`SameResults.twoValued`).
+   * - Some state the callee reads has no place in the heap: a field or
+   *   an array's elements of a type the translation has no terms for,
+   *   or an array whose type is not known. A write to it would then
+   *   not be seen.
+   *
+   * A field's term is the array of every object's field, so a write to
+   * the field of any object between two calls makes them two calls,
+   * though the callee may read it of one object only.
+   */
+  #inputsOf(callee: WasmFunction, inst: i32): GrowableArray<Term> | null {
+    let body = this.#body;
+    if (this.#widthOf(inst) == 0) {
+      return null;
+    }
+    let state = this.#stateOfResult(callee);
+    if (state == null) {
+      return null;
+    }
+    let twoValued = this.#sameResults.twoValued;
+    let inputs = new GrowableArray<Term>();
+    // A call's operands are `[count, argument…]`.
+    let start = body.a[inst];
+    for (var index = 0; index < body.extra[start]; index += 1) {
+      let argument = body.extra[start + 1 + index];
+      if (termWidth(body.resultType(argument)) == 0) {
+        return null;
+      }
+      let term = this.#termOf(argument);
+      if (this.#isReference(argument) && twoValued.has(term as i32)) {
+        return null;
+      }
+      inputs.push(term);
+    }
+    for (let places in state.fields) {
+      if (let (true, number) = this.#fieldNumbers.get(places.field)) {
+        inputs.push(this.#heap[number]);
+      } else {
+        return null;
+      }
+    }
+    for (let global in state.globals) {
+      if (let (true, number) = this.#globalNumbers.get(global)) {
+        inputs.push(this.#heap[this.#slotOf(number)]);
+      } else {
+        return null;
+      }
+    }
+    if (state.elements.firstCause != null) {
+      if (state.hasUnknownElementType) {
+        return null;
+      }
+      for (let array in state.elementTypes) {
+        if (let (true, number) = this.#arrayNumbers.get(array)) {
+          inputs.push(this.#heap[this.#elementSlotOf(number)]);
+        } else {
+          return null;
+        }
+      }
+    }
+    return inputs;
   }
 
   #addField(field: WasmField): void {
@@ -3374,6 +3558,9 @@ final class Translator {
     let path = this.#path;
     let isRead = readable != null && inner != null && path != null;
     let isKept = readable != null && !isRead && path != null && path.length < LEVELS;
+    // What the call's result depends on, taken before anything is
+    // forgotten: the state is the one the callee starts in.
+    let inputs = if (callee == null) null else this.#inputsOf(callee, inst);
     if (isKept) {
       this.#madeForCall = new GrowableArray<Term>();
     }
@@ -3395,6 +3582,31 @@ final class Translator {
     } else {
       terms.booleanConstant(true)
     };
+    // The result is the one an earlier call with the same inputs has
+    // (`SameResults`), and a later call with them has this one's. Where
+    // the body was read the result has a term already, and that the
+    // two are equal is a fact of every run past the call, granted
+    // below.
+    var agrees = terms.booleanConstant(true);
+    var hasAgreement = false;
+    if (inputs != null) {
+      let results = this.#sameResults;
+      if (let (true, computed) = this.#bits.get(inst)) {
+        var shared = computed;
+        if (let (true, earlier) = results.find(callee, inputs)) {
+          shared = earlier;
+        } else {
+          shared = this.#unknown(`%${inst}`, Sort.bitVector(this.#widthOf(inst)), this.#block);
+          results.keep(callee, inputs, shared);
+        }
+        agrees = terms.equal(computed, shared);
+        hasAgreement = true;
+      } else if (let (true, earlier) = results.find(callee, inputs)) {
+        this.#bits[inst] = earlier;
+      } else {
+        results.keep(callee, inputs, this.#bitsOf(inst));
+      }
+    }
     // What a call that is kept grants from here on is what the call
     // says of its own result (`Translation.callFacts`).
     this.#keepsFacts = isKept;
@@ -3439,7 +3651,20 @@ final class Translator {
     // the other values of those unknowns from counting as a way to
     // avoid the failure.
     this.#granted = terms.and(this.#granted, terms.implies(after, bodyReturned));
-    return terms.and(after, bodyReturned);
+    let past = terms.and(after, bodyReturned);
+    if (!hasAgreement) {
+      return past;
+    }
+    // What the body returned is what every call with these inputs
+    // returns. Without this, reading the body would tell less than
+    // leaving it unread: a call in a callee's clause with the same
+    // inputs would no longer have this call's result (`smallThree` in
+    // the fixture). It is a fact about the call's own result, which
+    // says nothing of which calls a question depends on (`callFacts`).
+    this.#keepsFacts = true;
+    let agreed = this.#grant(past, agrees);
+    this.#keepsFacts = false;
+    return agreed;
   }
 
   /**
@@ -3632,8 +3857,13 @@ final class Translator {
       (func) => this.#isVerified(func),
       this.#callFacts(),
       new GrowableArray<Term>(),
+      this.#sameResults,
     );
-    let seen = new Translator(calleeBody, null, view);
+    // The view reads no clauses of the callee's own callees, and has
+    // their bounds: a call in a clause forgets what its callee may
+    // write and no more, so that two calls in one condition can each
+    // be a call written in this body (`#inputsOf`).
+    let seen = new Translator(calleeBody, null, view, this.#bounds);
     seen.run();
     // What the view supposed of the objects its clauses read is true of
     // every run that gets to the call, and a question about a
@@ -3809,6 +4039,7 @@ final class Translator {
       (func) => this.#isVerified(func),
       this.#callFacts(),
       this.#olderReferences(),
+      this.#sameResults,
     );
     let seen = new Translator(
       calleeBody, this.#bodies, view, this.#bounds, false, this.#declared, null, reading
@@ -4151,7 +4382,10 @@ final class Translator {
       // back out (ir.md). So a record read through the pointer finds
       // what the record's struct was made with.
       if (this.#isReference(a) && this.#isReference(inst)) {
-        this.#references[inst] = this.#referenceOf(a);
+        let object = this.#referenceOf(a);
+        this.#references[inst] = object;
+        // The term now stands for the pointer and for the object.
+        this.#sameResults.twoValued.add(object as i32);
         if (op == IrOp.iface_pack) {
           this.#packed.add(inst);
         }
@@ -4779,8 +5013,9 @@ final class Translator {
       (func) => this.#isVerified(func),
       this.#callFacts(),
       new GrowableArray<Term>(),
+      this.#sameResults,
     );
-    let seen = new Translator(maker.body, bodies, view);
+    let seen = new Translator(maker.body, bodies, view, this.#bounds);
     seen.watch(maker.allocation);
     seen.run();
     return seen.pastWatched() ?? terms.booleanConstant(false);

@@ -1,0 +1,271 @@
+// Two calls of a function that changes nothing give the same result
+// when the arguments are the same and nothing the function reads was
+// written in between. Verified by test/verify_test.zena.
+// docs/design/verifier.md, "Pure functions in conditions", is the
+// design.
+
+function isSmall(n: i32): boolean {
+  return n < 10;
+}
+
+function takesSmall(n: i32): i32
+  requires (isSmall(n))
+{
+  return n;
+}
+
+// The call in this body and the call in the clause of `takesSmall`
+// have the same argument, and `isSmall` reads nothing. No body is read.
+export function smallChecked(n: i32): i32 {
+  if (!isSmall(n)) {
+    return 0;
+  }
+  return takesSmall(n);
+}
+
+// Another argument is another call.
+export function otherChecked(n: i32, other: i32): i32 {
+  if (!isSmall(n)) {
+    return 0;
+  }
+  return takesSmall(other);
+}
+
+// Not proved without a body, and the clause's call is the call written
+// here. So the body of `isSmall` is read for the call written here,
+// and what it says is said of the clause's call too.
+export function smallThree(): i32 {
+  let small = isSmall(3);
+  return takesSmall(3);
+}
+
+// False, and reported.
+export function smallThirty(): i32 {
+  let small = isSmall(30);
+  return takesSmall(30);
+}
+
+final class Ledger {
+  var #count: i32 = 0;
+  #limit: i32;
+
+  new(limit: i32) : #limit = limit;
+
+  isOpen(): boolean {
+    return this.#count < this.#limit;
+  }
+
+  add(): void
+    requires (this.isOpen())
+  {
+    this.#count += 1;
+  }
+
+  bump(): void {
+    this.#count += 1;
+  }
+}
+
+// `isOpen` reads `#count`, and nothing writes it between the two calls.
+export function addWhenOpen(ledger: Ledger): void {
+  if (ledger.isOpen()) {
+    ledger.add();
+  }
+}
+
+// The first `add` writes `#count`, so the second one's clause is
+// another call. It fails when one more entry fills the ledger.
+export function addTwice(ledger: Ledger): void {
+  if (ledger.isOpen()) {
+    ledger.add();
+    ledger.add();
+  }
+}
+
+// `other` may be `ledger`.
+export function addAfterOther(ledger: Ledger, other: Ledger): void {
+  if (ledger.isOpen()) {
+    other.bump();
+    ledger.add();
+  }
+}
+
+// In each turn the two calls see the same ledger.
+export function addWhileOpen(ledger: Ledger, n: i32): void {
+  for (var i = 0; i < n; i += 1) {
+    if (ledger.isOpen()) {
+      ledger.add();
+    }
+  }
+}
+
+// A turn writes `#count`, so what `isOpen` gave before the loop says
+// nothing in it.
+export function addInLoop(ledger: Ledger, n: i32): void {
+  if (!ledger.isOpen()) {
+    return;
+  }
+  for (var i = 0; i < n; i += 1) {
+    ledger.add();
+  }
+}
+
+var threshold = 10;
+
+function underThreshold(n: i32): boolean {
+  return n < threshold;
+}
+
+function takesUnder(n: i32): i32
+  requires (underThreshold(n))
+{
+  return n;
+}
+
+export function underThenTaken(n: i32): i32 {
+  if (!underThreshold(n)) {
+    return 0;
+  }
+  return takesUnder(n);
+}
+
+// The module variable `underThreshold` reads is assigned in between.
+export function underThenLowered(n: i32): i32 {
+  if (!underThreshold(n)) {
+    return 0;
+  }
+  threshold = 0;
+  return takesUnder(n);
+}
+
+var ticket = 0;
+
+function nextTicket(): i32 {
+  ticket += 1;
+  return ticket;
+}
+
+// False: a function that writes gives another result each time.
+export function sameTicket(): boolean
+  ensures (result)
+{
+  return nextTicket() == nextTicket();
+}
+
+@external("env", "now")
+declare function hostNow(): i32;
+
+function isLate(n: i32): boolean {
+  return n < hostNow();
+}
+
+// Not known: what the host function reads is not known.
+export function lateTwice(n: i32): boolean
+  ensures (result)
+{
+  return isLate(n) == isLate(n);
+}
+
+final class Tally {
+  count: i32;
+
+  new(this.count);
+}
+
+function tallyOf(n: i32): Tally {
+  return new Tally(n);
+}
+
+// False: each call makes an object.
+export function sameTally(): boolean
+  ensures (result)
+{
+  return tallyOf(1) === tallyOf(1);
+}
+
+class GateError extends Error {
+  code: i32;
+
+  new(this.code) : super('gate');
+}
+
+var gate = 0;
+
+function report(): void {
+  throw new GateError(gate);
+}
+
+// `report` never returns, and this function goes on after it threw.
+// So what it returns rests on what `report` read on the way to its
+// `throw`.
+function gateCode(): i32 {
+  try {
+    report();
+    return 0;
+  } catch (e) {
+    if (e is GateError) {
+      return (e as GateError).code;
+    }
+    return -1;
+  }
+}
+
+// False.
+export function sameCode(): boolean
+  ensures (result)
+{
+  let first = gateCode();
+  gate += 1;
+  return first == gateCode();
+}
+
+function smallAsNumber(n: i32): i32 {
+  return if (isSmall(n)) 1 else 0;
+}
+
+function smallOnceMore(n: i32): i32 {
+  return smallAsNumber(n);
+}
+
+// The call of `isSmall` in `smallAsNumber` is three calls down, where
+// no body is read. It is the call written here.
+export function agrees(n: i32): boolean
+  ensures (result)
+{
+  let small = if (isSmall(n)) 1 else 0;
+  return small == smallOnceMore(n);
+}
+
+final class Port {
+  n: i32;
+
+  new(this.n) requires (isSmall(n));
+}
+
+// Every `Port` was made by the constructor, which checked `isSmall` of
+// what is now `port.n`.
+export function portIsSmall(port: Port): boolean
+  ensures (result)
+{
+  return isSmall(port.n);
+}
+
+final class Capped {
+  n: i32;
+
+  new(this.n) requires (underThreshold(n));
+}
+
+// Not known: `threshold` may have been assigned since the object was
+// made.
+export function cappedStill(capped: Capped): boolean
+  ensures (result)
+{
+  return underThreshold(capped.n);
+}
+
+// A program's compile has a class's constructor only when something
+// makes an object of the class.
+export function main(): i32 {
+  return new Port(1).n + new Capped(1).n;
+}
