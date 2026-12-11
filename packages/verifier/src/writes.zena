@@ -921,6 +921,12 @@ function originOf(body: IrBody, kinds: FixedArray<i32>, value: i32): i32 {
  * By block: whether some path from the block ends in a return. A block
  * that only leads to a throw or a trap, as the block that reports a
  * failed clause does, writes nothing a caller goes on after.
+ *
+ * A block inside a `try` can also leave by an exception, from any of
+ * its instructions, to the block that catches. No edge says so, so one
+ * is counted from each block of the `try` to its catch block. Without
+ * it a write followed by a `throw` that the function catches would be
+ * a write on no path to a return (`afterItsOwnThrow` in the fixture).
  */
 function blocksThatReturn(body: IrBody): FixedArray<boolean> {
   let count = body.blocks.length;
@@ -943,8 +949,17 @@ function blocksThatReturn(body: IrBody): FixedArray<boolean> {
       returns[block] = true;
       waiting.push(block);
     }
-    for (let successor in body.successors(terminator)) {
+    let successors = body.successors(terminator);
+    for (let successor in successors) {
       predecessors[successor.target].push(block);
+    }
+    if (op == IrOp.try_br) {
+      // A `try_br` goes to the first block of the `try`, and names the
+      // catch block second.
+      let catches = successors[1].target;
+      for (let inside in blocksOfTry(body, terminator, successors[0].target)) {
+        predecessors[catches].push(inside);
+      }
     }
   }
   while (waiting.length > 0) {
@@ -957,4 +972,37 @@ function blocksThatReturn(body: IrBody): FixedArray<boolean> {
     }
   }
   return returns;
+}
+
+/**
+ * The blocks an exception can leave to the catch block of the `try`
+ * that the `try_br` instruction `entry` begins: those reachable from
+ * `first`, the first block of the `try`, without going through the
+ * block where the `try` ends (`IrBody.tryJoin`). A `try` with no such
+ * block recorded is taken to reach as far as its edges do, which
+ * counts too many blocks and never too few.
+ */
+function blocksOfTry(body: IrBody, entry: i32, first: i32): GrowableArray<i32> {
+  let end = body.tryJoin.get(entry) ?? -1;
+  let inside = new GrowableArray<i32>();
+  if (first == end) {
+    return inside;
+  }
+  let seen = new FixedArray<boolean>(body.blocks.length, false);
+  seen[first] = true;
+  inside.push(first);
+  for (var next = 0; next < inside.length; next += 1) {
+    let insts = body.blocks[inside[next]].insts;
+    if (insts.length == 0) {
+      continue;
+    }
+    for (let successor in body.successors(insts[insts.length - 1])) {
+      let target = successor.target;
+      if (target != end && !seen[target]) {
+        seen[target] = true;
+        inside.push(target);
+      }
+    }
+  }
+  return inside;
 }
