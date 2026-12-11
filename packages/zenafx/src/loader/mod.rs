@@ -86,6 +86,22 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often `load` looks to see whether the component is ready.
 const INSTALL_POLL: Duration = Duration::from_millis(1);
 
+/// Maximum Wasm operand/call stack size per ZenaFX component store.
+///
+/// Wasmtime defaults to 512 KiB, which recursive compiler passes inside
+/// embedded components (such as `compiler.wasm`) can exhaust on `aarch64`
+/// (macOS Apple Silicon) due to larger Cranelift stack frames.
+pub const COMPONENT_MAX_WASM_STACK: usize = 4 * 1024 * 1024;
+
+/// Async fiber stack size for Wasmtime `run_concurrent` / `instantiate_async`
+/// calls. Must exceed [`COMPONENT_MAX_WASM_STACK`] with headroom for Rust host
+/// frames.
+pub const COMPONENT_ASYNC_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+/// OS thread stack size for component worker threads (`zenafx-component`,
+/// `zenafx-chrome`, `zenafx-microapp`).
+pub const COMPONENT_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 static ENGINE_RELEASE: OnceLock<Engine> = OnceLock::new();
 static ENGINE_DEBUG: OnceLock<Engine> = OnceLock::new();
 
@@ -122,6 +138,8 @@ pub fn engine(debug: bool) -> Result<Engine> {
     }
     let mut config: Config = zena_runtime::engine::component_config(debug);
     config.concurrency_support(true);
+    config.max_wasm_stack(COMPONENT_MAX_WASM_STACK);
+    config.async_stack_size(COMPONENT_ASYNC_STACK_SIZE);
     let created =
         Engine::new(&config).map_err(|e| anyhow!("could not create the wasmtime engine: {e}"))?;
     Ok(cell.get_or_init(|| created).clone())
@@ -258,12 +276,21 @@ impl SharedHost {
 /// `Store` (closing its listener streams and freeing detached host nodes).
 struct ComponentHandle {
     stop: Option<oneshot::Sender<()>>,
+    cancelled: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ComponentHandle {
     fn signal_stop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
         self.stop.take();
+    }
+
+    /// Signal stop and detach the worker thread handle so closing a child
+    /// component never blocks the caller component's event loop on `join()`.
+    fn detach_stop(&mut self) {
+        self.signal_stop();
+        let _ = self.thread.take();
     }
 }
 
@@ -363,6 +390,13 @@ struct EmbedController {
     depth: u8,
 }
 
+/// Deferred compilation/load source handled on the embedded component's own
+/// worker thread so `mount-bytes` / `mount-cached` never block the caller UI.
+enum EmbedSource {
+    Bytes(Vec<u8>),
+    Cached(PathBuf),
+}
+
 impl EmbedController {
     fn new(
         engine: Engine,
@@ -388,10 +422,13 @@ impl EmbedController {
         }
     }
 
-    fn mount_component(
+    /// Spawn an embedded component on its own `"zenafx-microapp"` OS thread
+    /// without blocking the caller component's store thread on Cranelift
+    /// compilation, `.cwasm` deserialization, or `ready()`.
+    fn mount_async(
         &self,
         viewport: u32,
-        component: Component,
+        source: EmbedSource,
         display: String,
         options: MountOptions,
     ) -> std::result::Result<Arc<EmbeddedAppHandle>, String> {
@@ -429,15 +466,69 @@ impl EmbedController {
             .with_channel(Arc::clone(&channel))
             .with_store_limits(limits);
 
-        let handle = spawn_component(
-            &self.engine,
-            component,
-            display,
-            state,
-            false,
-            zero_caps,
-        )
-        .map_err(|e| format!("{e}"))?;
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let thread_cancelled = Arc::clone(&cancelled);
+        let engine = self.engine.clone();
+        let thread_channel = Arc::clone(&channel);
+
+        let thread = std::thread::Builder::new()
+            .name("zenafx-microapp".into())
+            .stack_size(COMPONENT_THREAD_STACK_SIZE)
+            .spawn(move || {
+                if thread_cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let component = match source {
+                    EmbedSource::Bytes(wasm) => {
+                        let digest = sha256_hex(&wasm);
+                        match persist_cached_microapp(&digest, &wasm) {
+                            Some(path) => {
+                                let res = load_component_cached(&engine, &path)
+                                    .map_err(|e| anyhow!("Could not compile {display}: {e}"));
+                                if res.is_err() {
+                                    let _ = std::fs::remove_file(&path);
+                                }
+                                res
+                            }
+                            None => Component::from_binary(&engine, &wasm)
+                                .map_err(|e| anyhow!("Could not compile {display}: {e}")),
+                        }
+                    }
+                    EmbedSource::Cached(path) => load_component_cached(&engine, &path)
+                        .map_err(|e| anyhow!("Could not load cached {display}: {e}")),
+                };
+                if thread_cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                match component {
+                    Ok(component) => {
+                        if let Err(e) = run_component(
+                            &engine,
+                            component,
+                            state,
+                            &display,
+                            false,
+                            &zero_caps,
+                            stop_rx,
+                        ) {
+                            log::error!("{display} stopped: {e:?}");
+                            thread_channel.report_trapped(format!("{e:#}"));
+                        }
+                    }
+                    Err(e) => {
+                        log::error!("{display} failed to load: {e:?}");
+                        thread_channel.report_trapped(format!("{e:#}"));
+                    }
+                }
+            })
+            .map_err(|e| format!("could not start embedded component thread: {e}"))?;
+
+        let handle = ComponentHandle {
+            stop: Some(stop_tx),
+            cancelled,
+            thread: Some(thread),
+        };
 
         self.embedded_apps
             .lock()
@@ -446,11 +537,13 @@ impl EmbedController {
 
         let registry = Arc::clone(&self.embedded_apps);
         let stop_cb = Box::new(move || {
-            let removed = registry
+            if let Some(mut removed) = registry
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&embed_id);
-            drop(removed);
+                .remove(&embed_id)
+            {
+                removed.detach_stop();
+            }
         });
 
         Ok(Arc::new(EmbeddedAppHandle::new(
@@ -471,18 +564,16 @@ impl EmbedHost for EmbedController {
         wasm: Vec<u8>,
         options: MountOptions,
     ) -> std::result::Result<Arc<EmbeddedAppHandle>, String> {
-        let digest = sha256_hex(&wasm);
         let display = options
             .title
             .clone()
-            .unwrap_or_else(|| format!("microapp:{:.12}", digest));
-        let component = match persist_cached_microapp(&digest, &wasm) {
-            Some(path) => load_component_cached(&self.engine, &path)
-                .map_err(|e| format!("Could not compile {display}: {e}"))?,
-            None => Component::from_binary(&self.engine, &wasm)
-                .map_err(|e| format!("Could not compile {display}: {e}"))?,
-        };
-        self.mount_component(viewport, component, display, options)
+            .unwrap_or_else(|| "microapp".to_owned());
+        if wasm.len() < 8 || &wasm[..4] != b"\0asm" {
+            return Err(format!(
+                "Could not compile {display}: invalid WebAssembly binary header"
+            ));
+        }
+        self.mount_async(viewport, EmbedSource::Bytes(wasm), display, options)
     }
 
     fn has_cached(&self, sha256: &str) -> bool {
@@ -504,9 +595,7 @@ impl EmbedHost for EmbedController {
             .title
             .clone()
             .unwrap_or_else(|| format!("microapp:{:.12}", sha256));
-        let component = load_component_cached(&self.engine, &path)
-            .map_err(|e| format!("Could not load cached {display}: {e}"))?;
-        self.mount_component(viewport, component, display, options)
+        self.mount_async(viewport, EmbedSource::Cached(path), display, options)
     }
 }
 
@@ -1202,6 +1291,7 @@ fn spawn_component(
     };
     let thread = std::thread::Builder::new()
         .name(thread_name.into())
+        .stack_size(COMPONENT_THREAD_STACK_SIZE)
         .spawn(move || {
             if let Err(e) = run_component(
                 &engine,
@@ -1223,6 +1313,7 @@ fn spawn_component(
 
     let mut handle = ComponentHandle {
         stop: Some(stop_tx),
+        cancelled: Arc::new(AtomicBool::new(false)),
         thread: Some(thread),
     };
 
@@ -2085,5 +2176,143 @@ mod tests {
             let _ = PlatformRuntime::from_component(&a, &first).expect("instantiate first");
             let _ = PlatformRuntime::from_component(&b, &second).expect("instantiate second");
         }
+    }
+
+    #[test]
+    fn component_stack_limits_provide_arm64_headroom() {
+        assert_eq!(COMPONENT_MAX_WASM_STACK, 4 * 1024 * 1024);
+        assert_eq!(COMPONENT_ASYNC_STACK_SIZE, 8 * 1024 * 1024);
+        assert_eq!(COMPONENT_THREAD_STACK_SIZE, 8 * 1024 * 1024);
+        assert!(COMPONENT_MAX_WASM_STACK < COMPONENT_ASYNC_STACK_SIZE);
+        let _ = engine(false).expect("release engine with raised stack limits");
+    }
+
+    #[test]
+    fn embed_mount_bytes_rejects_invalid_header_and_surfaces_async_compile_error() {
+        let eng = engine(false).expect("engine");
+        let mut rt = PlatformRuntime::load_default(&eng).expect("platform.wasm");
+        let root = rt.root().expect("root node");
+        let shared = SharedHost::new(rt);
+        let embedded_apps = Arc::new(Mutex::new(HashMap::new()));
+        let controller = EmbedController::new(eng, shared, embedded_apps);
+
+        let err = controller
+            .mount_bytes(
+                root,
+                b"not-wasm".to_vec(),
+                MountOptions {
+                    init_data: vec![],
+                    title: Some("bad-header".to_owned()),
+                },
+            )
+            .err()
+            .expect("invalid header should fail synchronously");
+        assert!(
+            err.contains("invalid WebAssembly binary header"),
+            "unexpected error: {err}"
+        );
+
+        // Valid `\0asm` magic followed by a corrupt body: `mount_bytes` must
+        // return promptly and surface the compile error through `wait()`.
+        let started = std::time::Instant::now();
+        let handle = controller
+            .mount_bytes(
+                root,
+                vec![0x00, 0x61, 0x73, 0x6d, 0xff, 0xff, 0xff, 0xff, 0xde, 0xad],
+                MountOptions {
+                    init_data: vec![],
+                    title: Some("corrupt-worker".to_owned()),
+                },
+            )
+            .expect("mount_bytes should return handle immediately");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "mount_bytes blocked for {:?}",
+            started.elapsed()
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let exit = runtime.block_on(async {
+            let mut rx = handle.exit_watcher();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(exit) = rx.borrow_and_update().clone() {
+                        return exit;
+                    }
+                    rx.changed().await.expect("exit watch open");
+                }
+            })
+            .await
+            .expect("worker trap exit reported")
+        });
+        assert_eq!(exit.kind, embed::EmbedExitKind::Trapped);
+        assert!(
+            exit.message.contains("corrupt-worker"),
+            "expected worker label & compile error in message, got: {}",
+            exit.message
+        );
+    }
+
+    #[test]
+    fn embed_close_does_not_block_on_busy_worker_thread() {
+        let embedded_apps: Arc<Mutex<HashMap<u32, ComponentHandle>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let release = Arc::new(AtomicBool::new(false));
+        let release_worker = Arc::clone(&release);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (stop_tx, _stop_rx) = oneshot::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !release_worker.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        embedded_apps.lock().unwrap().insert(
+            1,
+            ComponentHandle {
+                stop: Some(stop_tx),
+                cancelled: Arc::clone(&cancelled),
+                thread: Some(worker),
+            },
+        );
+
+        let (incoming_tx, incoming_rx) = unbounded_channel::<Vec<u8>>();
+        let (outgoing_tx, outgoing_rx) = unbounded_channel::<Vec<u8>>();
+        let (exit_tx, exit_rx) = tokio::sync::watch::channel(None);
+        let channel = Arc::new(ChannelState::new(
+            vec![],
+            incoming_rx,
+            outgoing_tx,
+            Arc::new(AtomicBool::new(false)),
+            exit_tx,
+        ));
+        let registry = Arc::clone(&embedded_apps);
+        let stop_cb = Box::new(move || {
+            if let Some(mut removed) = registry.lock().unwrap().remove(&1) {
+                removed.detach_stop();
+            }
+        });
+        let handle = EmbeddedAppHandle::new(1, incoming_tx, outgoing_rx, exit_rx, channel, stop_cb);
+
+        let started = std::time::Instant::now();
+        handle.close();
+        let elapsed = started.elapsed();
+        release.store(true, Ordering::Release);
+
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "close() blocked caller thread for {elapsed:?}"
+        );
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(embedded_apps.lock().unwrap().is_empty());
+        let exit = handle
+            .exit_watcher()
+            .borrow()
+            .clone()
+            .expect("close should report Closed exit");
+        assert_eq!(exit.kind, embed::EmbedExitKind::Closed);
     }
 }
