@@ -10,6 +10,7 @@
  * for file I/O.
  */
 
+import { Completer } from 'zena:async';
 import { Set, HashMap } from 'zena:collections';
 import {
   Module, ImportDeclaration, ExportAllDeclaration, ExportFromDeclaration, Statement, makeNodeIdGenerator, IdGenerator, NodeId,
@@ -191,6 +192,32 @@ export class SourceFileGraph(
  *   let entry = await loader.load("/path/to/main.zena");
  *   let graph = loader.computeGraph([entry]);
  */
+/**
+ * Maximum number of `CompilerHost.readFile` calls allowed in flight at once.
+ *
+ * Keeps open file descriptors well below macOS's default soft limit
+ * (`ulimit -n 256`) while still overlapping reads for multi-import libraries
+ * and cache refreshes.
+ */
+export let DEFAULT_MAX_CONCURRENT_READS = 16;
+
+class ReadWaiter(path: String, completer: Completer<void>) {
+  var cancelled = false;
+}
+
+/**
+ * Reports whether a host read error looks like a transient OS descriptor or
+ * I/O failure rather than a missing file.
+ */
+function isTransientReadError(error: Error) {
+  let msg = error.message;
+  return msg.contains("EMFILE") ||
+    msg.contains("ENFILE") ||
+    msg.contains("too many open files") ||
+    msg.contains("Too many open files") ||
+    msg.contains("I/O error");
+}
+
 /** A fresh identifier table with the keywords already in it. */
 function primedTable() {
   let table = new StringTable(4096);
@@ -201,16 +228,22 @@ function primedTable() {
 export class LibraryLoader {
   #host: CompilerHost;
   #resolver: ModuleResolver;
-  #cache: HashMap<String, SourceFile>;
+  #cache: HashMap<String, SourceFile> = new Map<String, SourceFile>();
 
   /**
-   * The reads in flight, by path. A library's imports are all read at
-   * once and parsed in source order, so a read is started when its
-   * importer is parsed and finished when its turn comes; two importers
-   * of one file share its read. Cleared when a load starts: a read a
-   * failed load left here would serve the next load stale text.
+   * The reads in flight or queued, by path. A library's imports are queued
+   * together (up to `#maxConcurrentReads` active host reads at once) and
+   * parsed in source order, so two importers of one file share its read.
+   * Cleared when a load starts: a read a failed load left here would serve
+   * the next load stale text.
    */
   #pending = new Map<String, Future<String>>();
+  #maxConcurrentReads: i32;
+  var #inFlightReads = 0;
+  var #draining = 0;
+  #readWaiters = new Array<ReadWaiter>();
+  var #waiterHead = 0;
+  #drainWaiters = new Array<Completer<void>>();
 
   /**
    * Node ids must be unique across every file this loader has parsed —
@@ -257,8 +290,13 @@ export class LibraryLoader {
    */
   #recover: boolean;
 
-  new(host: CompilerHost, resolver: ModuleResolver, recover: boolean = false)
-    : #host = host, #resolver = resolver, #recover = recover, #cache = new Map<String, SourceFile>();
+  new(
+    this.#host,
+    this.#resolver,
+    this.#recover = false,
+    maxConcurrentReads: i32 = DEFAULT_MAX_CONCURRENT_READS
+  )
+    : #maxConcurrentReads = if (maxConcurrentReads > 0) maxConcurrentReads else 1;
 
   /**
    * Load a library by its canonical path.
@@ -281,9 +319,9 @@ export class LibraryLoader {
       this.#cache.delete(path);
     }
 
-    this.#pending.clear();
+    this.#resetPending();
     let tLoad = performance.start("load");
-    let source = await this.#host.readFile(path);
+    let source = await this.#readThroughSlot(path);
     this.loadTime = this.loadTime + performance.end(tLoad);
     return await this.#register(path, source, version, null);
   }
@@ -414,12 +452,138 @@ export class LibraryLoader {
     }
   }
 
-  /** Starts reading `path` unless a read of it is already in flight. */
+  /** Cancels any unstarted queued prefetches and clears `#pending`. */
+  #resetPending(): void {
+    this.#pending.clear();
+    for (var i = this.#waiterHead; i < this.#readWaiters.length; i += 1) {
+      let waiter = this.#readWaiters[i];
+      waiter.cancelled = true;
+      waiter.completer.complete();
+    }
+    this.#readWaiters.clear();
+    this.#waiterHead = 0;
+  }
+
+  /**
+   * Waits for an available host-read slot. Returns `false` if this queued
+   * prefetch was cancelled by `#resetPending()` before starting.
+   */
+  async #acquireReadSlot(path: String): Future<boolean> {
+    if (this.#draining == 0 && this.#inFlightReads < this.#maxConcurrentReads) {
+      this.#inFlightReads += 1;
+      return true;
+    }
+    let waiter = new ReadWaiter(path, new Completer<void>());
+    this.#readWaiters.push(waiter);
+    await waiter.completer.future;
+    return !waiter.cancelled;
+  }
+
+  /** Moves an unstarted queued waiter for `path` to the front of the queue. */
+  #promoteReadWaiter(path: String): void {
+    let head = this.#waiterHead;
+    if (head >= this.#readWaiters.length || this.#readWaiters[head].path == path) {
+      return;
+    }
+    for (var i = head + 1; i < this.#readWaiters.length; i += 1) {
+      if (this.#readWaiters[i].path == path) {
+        let target = this.#readWaiters[i];
+        for (var j = i; j > head; j -= 1) {
+          this.#readWaiters[j] = this.#readWaiters[j - 1];
+        }
+        this.#readWaiters[head] = target;
+        return;
+      }
+    }
+  }
+
+  #notifyDrained(): void {
+    if (this.#inFlightReads != 0 || this.#drainWaiters.length == 0) {
+      return;
+    }
+    let waiters = new Array<Completer<void>>(this.#drainWaiters.length);
+    for (let w in this.#drainWaiters) {
+      waiters.push(w);
+    }
+    this.#drainWaiters.clear();
+    for (let w in waiters) {
+      w.complete();
+    }
+  }
+
+  #pumpReadWaiters(): void {
+    while (
+      this.#draining == 0 &&
+      this.#inFlightReads < this.#maxConcurrentReads &&
+      this.#waiterHead < this.#readWaiters.length
+    ) {
+      let next = this.#readWaiters[this.#waiterHead];
+      this.#waiterHead += 1;
+      if (this.#waiterHead == this.#readWaiters.length) {
+        this.#readWaiters.clear();
+        this.#waiterHead = 0;
+      }
+      if (!next.cancelled) {
+        this.#inFlightReads += 1;
+        next.completer.complete();
+      }
+    }
+  }
+
+  #releaseReadSlot(): void {
+    this.#inFlightReads -= 1;
+    this.#notifyDrained();
+    this.#pumpReadWaiters();
+  }
+
+  async #drainInFlightReads(): Future<void> {
+    if (this.#inFlightReads == 0) {
+      return;
+    }
+    let done = new Completer<void>();
+    this.#drainWaiters.push(done);
+    await done.future;
+  }
+
+  async #readThroughSlot(path: String): Future<String> {
+    let acquired = await this.#acquireReadSlot(path);
+    if (!acquired) {
+      return "";
+    }
+    try {
+      return await this.#host.readFile(path);
+    } finally {
+      this.#releaseReadSlot();
+    }
+  }
+
+  /**
+   * Drains all other in-flight reads to free OS file descriptors and retries
+   * `path` alone once.
+   */
+  async #retryAfterDrain(path: String): Future<String> {
+    this.#draining += 1;
+    try {
+      await this.#drainInFlightReads();
+      this.#inFlightReads += 1;
+      try {
+        return await this.#host.readFile(path);
+      } finally {
+        this.#inFlightReads -= 1;
+      }
+    } finally {
+      this.#draining -= 1;
+      this.#notifyDrained();
+      this.#pumpReadWaiters();
+    }
+  }
+
+  /** Starts reading `path` unless a read of it is already in flight or queued. */
   #startRead(path: String): void {
     if (this.#pending.has(path)) {
       return;
     }
-    this.#pending[path] = this.#host.readFile(path);
+    this.#pending[path] = this.#readThroughSlot(path);
   }
 
   /**
@@ -428,11 +592,22 @@ export class LibraryLoader {
    */
   async #finishRead(path: String): Future<String | null> {
     this.#startRead(path);
+    this.#promoteReadWaiter(path);
     let read = this.#pending[path];
     this.#pending.delete(path);
     try {
       return await read;
     } catch (e) {
+      if (isTransientReadError(e)) {
+        try {
+          return await this.#retryAfterDrain(path);
+        } catch (retryError) {
+          if (isTransientReadError(retryError)) {
+            throw retryError;
+          }
+          return null;
+        }
+      }
       return null;
     }
   }
@@ -495,8 +670,9 @@ export class LibraryLoader {
     }
 
     // Phase 1: Detect changed files and remove from cache. Every file
-    // is read at once, and compared in order.
-    this.#pending.clear();
+    // is queued for reading (bounded by `#maxConcurrentReads`) and
+    // compared in order.
+    this.#resetPending();
     let userPaths = new Array<String>();
     for (let path in paths) {
       if (!this.#cache[path].isStdlib) {

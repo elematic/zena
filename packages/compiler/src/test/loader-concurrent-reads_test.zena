@@ -5,10 +5,12 @@
 import { suite, test, TestContext } from 'zena:test';
 import { equal, isTrue } from 'zena:assert';
 import { Completer, scheduleMicrotask } from 'zena:async';
-import { bytesEqual } from 'zena:core';
+import { bytesEqual, StringBuilder, growable } from 'zena:core';
 import {
   createCompiler, checkCompilation, CompilerHost, CompilationResult, Compiler
 } from '../lib/compiler.zena';
+import { DEFAULT_MAX_CONCURRENT_READS, LibraryLoader, SourceFile } from '../lib/library-loader.zena';
+import { ModuleResolver, PackageConfig } from '../lib/module-resolver.zena';
 import { loadWorkspace } from '../lib/package-manifest.zena';
 import { DiagnosticSeverity } from '../lib/diagnostics.zena';
 import { BinaryGenerator } from '../lib/codegen/binary-generator.zena';
@@ -142,4 +144,150 @@ export let tests = suite('concurrent reads', () => {
     isTrue(bytesEqual(plainBytes, heldBytes),
       `the emitted module differs (${plainBytes.length} bytes vs ${heldBytes.length})`);
   });
+
+  test('bounds concurrent readFile calls across 60+ fan-out imports while preserving source order', async (ctx) => {
+    let files = new Map<String, String>();
+    let entrySrc = new StringBuilder();
+    for (var i = 0; i < 64; i += 1) {
+      entrySrc.append(`import { v${i} } from './mod_${i}.zena';\n`);
+      files[`/fanout/mod_${i}.zena`] =
+        `import { leaf_${i} } from './leaf_${i}.zena';\nexport let v${i} = leaf_${i};\n`;
+      files[`/fanout/leaf_${i}.zena`] = `export let leaf_${i} = ${i};\n`;
+    }
+    entrySrc.append('export let total = v0 + v63;\n');
+    files['/fanout/main.zena'] = entrySrc.toString();
+
+    let host = new FanoutHost(files);
+    let resolver = new ModuleResolver(new Map<String, PackageConfig>(), 'host');
+    let loader = new LibraryLoader(host, resolver);
+    let root = await loader.load('/fanout/main.zena');
+
+    isTrue(host.maxOutstanding > 1,
+      `expected overlapping reads, got maxOutstanding=${host.maxOutstanding}`);
+    isTrue(host.maxOutstanding <= DEFAULT_MAX_CONCURRENT_READS,
+      `expected maxOutstanding <= ${DEFAULT_MAX_CONCURRENT_READS}, got ${host.maxOutstanding}`);
+
+    // Verify deterministic source order & identical node IDs against sequential reads.
+    let seqHost = new FanoutHost(files, false);
+    let seqLoader = new LibraryLoader(seqHost, new ModuleResolver(new Map<String, PackageConfig>(), 'host'), false, 1);
+    let seqRoot = await seqLoader.load('/fanout/main.zena');
+
+    let boundedEntries = growable<SourceFile>([root]);
+    let seqEntries = growable<SourceFile>([seqRoot]);
+    let boundedGraph = loader.computeGraph(boundedEntries);
+    let seqGraph = seqLoader.computeGraph(seqEntries);
+    equal(boundedGraph.files.length, 129);
+    equal(boundedGraph.files.length, seqGraph.files.length);
+    for (var i = 0; i < boundedGraph.files.length; i += 1) {
+      equal(boundedGraph.files[i].path, seqGraph.files[i].path);
+      let bIds = new Array<NodeId>();
+      let sIds = new Array<NodeId>();
+      walkEnter(boundedGraph.files[i].ast, (n) => { bIds.push(n.id); });
+      walkEnter(seqGraph.files[i].ast, (n) => { sIds.push(n.id); });
+      equal(bIds.length, sIds.length);
+      for (var j = 0; j < bIds.length; j += 1) {
+        isTrue(bIds[j] == sIds[j], `file ${i} node ${j} id mismatch`);
+      }
+    }
+  });
+
+  test('missing dependency still resolves as null while transient EMFILE retries and persistent EMFILE throws', async (ctx) => {
+    // 1. Missing dependency returns null without throwing out of load().
+    let missingFiles: HashMap<String, String> = {
+      '/miss/main.zena' => "import { x } from './nope.zena';\nexport let y = x;\n",
+    };
+    let missingHost = new FanoutHost(missingFiles, false);
+    let missingLoader = new LibraryLoader(missingHost, new ModuleResolver(new Map<String, PackageConfig>(), 'host'));
+    let missingRoot = await missingLoader.load('/miss/main.zena');
+    equal(missingRoot.path, '/miss/main.zena');
+    isTrue(!missingLoader.has('/miss/nope.zena'));
+
+    // 2. Single transient EMFILE error recovers via drain-and-retry.
+    let retryFiles: HashMap<String, String> = {
+      '/retry/main.zena' => "import { a } from './a.zena';\nimport { b } from './b.zena';\nexport let c = a + b;\n",
+      '/retry/a.zena' => 'export let a = 1;\n',
+      '/retry/b.zena' => 'export let b = 2;\n',
+    };
+    let retryHost = new FanoutHost(retryFiles, true);
+    retryHost.failOnceWithEmfile['/retry/b.zena'] = true;
+    let retryLoader = new LibraryLoader(retryHost, new ModuleResolver(new Map<String, PackageConfig>(), 'host'));
+    let retryRoot = await retryLoader.load('/retry/main.zena');
+    isTrue(retryLoader.has('/retry/a.zena'));
+    isTrue(retryLoader.has('/retry/b.zena'));
+    equal(retryRoot.path, '/retry/main.zena');
+
+    // 3. Persistent EMFILE propagates instead of being silently swallowed as missing file.
+    let failHost = new FanoutHost(retryFiles, false);
+    failHost.alwaysFailWithEmfile['/retry/b.zena'] = true;
+    let failLoader = new LibraryLoader(failHost, new ModuleResolver(new Map<String, PackageConfig>(), 'host'));
+    var threw = false;
+    var errMsg = '';
+    try {
+      await failLoader.load('/retry/main.zena');
+    } catch (e) {
+      threw = true;
+      errMsg = e.message;
+    }
+    isTrue(threw, 'expected persistent EMFILE to propagate');
+    isTrue(errMsg.contains('EMFILE'), `expected EMFILE in error message, got: ${errMsg}`);
+  });
 });
+
+class FanoutHost implements CompilerHost {
+  #files: Map<String, String>;
+  #deferReverse: boolean;
+  failOnceWithEmfile = new Map<String, boolean>();
+  alwaysFailWithEmfile = new Map<String, boolean>();
+  var #held = new Array<Completer<void>>();
+  var #outstanding = 0;
+  var maxOutstanding = 0;
+  var #releaseScheduled = false;
+
+  new(this.#files, this.#deferReverse = true);
+
+  async readFile(path: String): Future<String> {
+    this.#outstanding += 1;
+    if (this.#outstanding > this.maxOutstanding) {
+      this.maxOutstanding = this.#outstanding;
+    }
+    try {
+      if (this.#deferReverse) {
+        let gate = new Completer<void>();
+        this.#held.push(gate);
+        if (!this.#releaseScheduled) {
+          this.#releaseScheduled = true;
+          scheduleMicrotask(() => {
+            this.#release();
+          });
+        }
+        await gate.future;
+      }
+      if (this.alwaysFailWithEmfile.has(path)) {
+        throw new Error(`EMFILE: too many open files, open '${path}'`);
+      }
+      if (this.failOnceWithEmfile.has(path)) {
+        this.failOnceWithEmfile.delete(path);
+        throw new Error(`EMFILE: too many open files, open '${path}'`);
+      }
+      if (let (true, content) = this.#files.get(path)) {
+        return content;
+      }
+      throw new Error(`no such file or directory: ${path}`);
+    } finally {
+      this.#outstanding -= 1;
+    }
+  }
+
+  async listDir(path: String): Future<Array<String> | null> {
+    return null;
+  }
+
+  #release(): void {
+    this.#releaseScheduled = false;
+    let held = this.#held;
+    this.#held = new Array<Completer<void>>();
+    for (var i = held.length - 1; i >= 0; i -= 1) {
+      held[i].complete();
+    }
+  }
+}
