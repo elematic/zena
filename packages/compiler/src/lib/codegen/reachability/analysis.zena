@@ -9,7 +9,7 @@ import {
   ownershipHandleOf, OwnershipHandle, soleNonNullMember, MemberTable, instantiateClassType,
 } from '../../types.zena';
 import {
-  Node, ClassDeclaration, InterfaceDeclaration, MixinDeclaration, MethodDefinition, AccessorDeclaration, FieldDefinition, VariableDeclaration, FunctionDeclaration, DeclareFunction, ImportDeclaration, IdentifierPattern, FunctionExpression, SealedVariant, SourceLocation, Module, Identifier, SymbolPropertyName, MemberExpression, CallExpression, ExportAllDeclaration, ExportFromDeclaration, IdGenerator, ShieldedStatement, TryExpression, MethodSignature, ContractClause, makeNodeIdGenerator,
+  Node, ClassDeclaration, InterfaceDeclaration, MixinDeclaration, MethodDefinition, AccessorDeclaration, FieldDefinition, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, DeclareFunction, ImportDeclaration, IdentifierPattern, FunctionExpression, SealedVariant, SourceLocation, Module, Identifier, SymbolPropertyName, MemberExpression, CallExpression, ExportAllDeclaration, ExportFromDeclaration, IdGenerator, ShieldedStatement, TryExpression, MethodSignature, ContractClause, makeNodeIdGenerator,
 } from '../../ast.zena';
 import { capturedInCell } from '../../analysis/capture.zena';
 import { Set, HashMap, HashSet } from 'zena:collections';
@@ -1566,9 +1566,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
 
         var declName = "";
         if (decl is VariableDeclaration) {
-          let isFunction = decl.init is FunctionExpression;
-          isExported = rootsExports &&
-              (decl.exported || (isEntry && !isFunction) || rootsEverything);
+          isExported = rootsExports && (decl.exported || rootsEverything);
           if (decl.pattern is IdentifierPattern) {
             declName = (decl.pattern as IdentifierPattern).name;
           }
@@ -1581,6 +1579,9 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
           if (isEntry && declName == "main") {
             isMain = true;
           }
+        } else if (decl is ModuleAccessorDeclaration) {
+          isExported = rootsExports && (decl.exported || rootsEverything);
+          declName = decl.name.name;
         } else if (decl is DeclareFunction) {
           isExported = rootsExports && decl.exported;
           declName = decl.name.name;
@@ -1618,6 +1619,11 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
               }
             } else if (declType == null && decl is FunctionDeclaration) {
               declType = model.getNodeType(decl.func);
+            } else if (declType == null && decl is ModuleAccessorDeclaration) {
+              let sym = model.resolveDeclaration(decl as Node);
+              if (sym != null) {
+                declType = model.getBindingType(sym);
+              }
             }
             if (declType != null &&
                 this.#typeMentionsString(declType, 0)) {
@@ -2216,6 +2222,12 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
 
     for (let g in this.wasm.globals) {
       this.markValTypeReached(g.type);
+      if (g.lazyGetter != null) {
+        this.forceReachFunction(g.lazyGetter as WasmFunction);
+      }
+      if (g.lazyDestructuredInitFunc != null) {
+        this.forceReachFunction(g.lazyDestructuredInitFunc as WasmFunction);
+      }
       let {initVTable} = g;
       if (initVTable != null) {
         let vtableInit = initVTable;
@@ -2223,6 +2235,18 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         for (let func in vtableInit.funcs) {
           this.markFunctionReached(func);
         }
+      }
+    }
+    for (let k in this.wasm.moduleAccessorGetters.keys()) {
+      this.forceReachFunction(this.wasm.moduleAccessorGetters[k]);
+    }
+    for (let k in this.wasm.moduleAccessorSetters.keys()) {
+      this.forceReachFunction(this.wasm.moduleAccessorSetters[k]);
+    }
+    for (let k in this.wasm.exportMap.keys()) {
+      let ef = this.wasm.exportMap[k];
+      if (ef.isGlobalAccessorExport) {
+        this.forceReachFunction(ef);
       }
     }
 
@@ -2236,6 +2260,26 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
 
     this.ensureAllHelperFunctionsReached();
     this.processQueues();
+    for (let g in this.wasm.globals) {
+      if (g.lazyGetter != null) {
+        this.forceReachFunction(g.lazyGetter as WasmFunction);
+      }
+      if (g.lazyDestructuredInitFunc != null) {
+        this.forceReachFunction(g.lazyDestructuredInitFunc as WasmFunction);
+      }
+    }
+    for (let k in this.wasm.moduleAccessorGetters.keys()) {
+      this.forceReachFunction(this.wasm.moduleAccessorGetters[k]);
+    }
+    for (let k in this.wasm.moduleAccessorSetters.keys()) {
+      this.forceReachFunction(this.wasm.moduleAccessorSetters[k]);
+    }
+    for (let k in this.wasm.exportMap.keys()) {
+      let ef = this.wasm.exportMap[k];
+      if (ef.isGlobalAccessorExport) {
+        this.forceReachFunction(ef);
+      }
+    }
     this.#checkNoPrunedSlotDispatched();
     this.#checkNoLateInterfaceSlot();
 
@@ -6033,6 +6077,8 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
                   if (decl.init is FunctionExpression) {
                     funcExpr = decl.init;
                   }
+                } else if (decl is ModuleAccessorDeclaration) {
+                  visitor.discoverModuleAccessorDeclaration(symId, decl, model);
                 } else if (decl is DeclareFunction) {
                   visitor.discoverDeclareFunction(decl, model);
                 }

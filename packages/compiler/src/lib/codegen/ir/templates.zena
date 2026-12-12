@@ -86,12 +86,29 @@ function lowerBoxedTemplateValue(cx: LoweringContext, sub: Expression, ba: BoxAd
 export function lowerStringLiteral(cx: LoweringContext, lit: StringLiteral): i32 {
   if (targetUsesJsStrings(cx.wasm.target)) {
     let gw = cx.wasm.getImportedStringWrapperGlobal(lit.value, cx.func.model);
-    let ref = cx.b.addRef(new IrRefGlobal(gw));
-    let get = cx.b.emit(IrOp.global_get, gw.type, -1, ref);
+    let rawG = cx.wasm.importedStringGlobals[lit.value];
     let sKey = getClassKey(cx.wasm.stringClass as ClassType);
     let info = cx.wasm.classInfos[sKey];
     let nonNullVt = new ValTypeRef(info.structType) as ValType;
-    return cx.b.emit(IrOp.ref_as_non_null, nonNullVt, get, -1);
+    let initBlock = cx.b.newBlock();
+    let hitBlock = cx.b.newBlock();
+    let doneBlock = cx.b.newBlock();
+    let resParam = cx.b.blockParam(doneBlock, nonNullVt);
+    let cur = cx.b.emit(IrOp.global_get, gw.type, -1, cx.b.addRef(new IrRefGlobal(gw)));
+    let isNull = cx.b.emit(IrOp.ref_is_null, new ValTypeI32(), cur, -1);
+    cx.b.brIf(isNull, initBlock, noValues(), hitBlock, noValues());
+    cx.b.switchTo(hitBlock);
+    let nonNull = cx.b.emit(IrOp.ref_as_non_null, nonNullVt, cur, -1);
+    cx.b.br(doneBlock, oneValue(nonNull));
+    cx.b.switchTo(initBlock);
+    let ctorKey = getClassMethodKey(sKey, "<constructor>.#fromHandle");
+    let ctor = cx.wasm.classMethodMap[ctorKey];
+    let rawExt = cx.b.emit(IrOp.global_get, rawG.type, -1, cx.b.addRef(new IrRefGlobal(rawG)));
+    let strInst = cx.b.callFunc(cx.b.addRef(new IrRefFunc(ctor)), oneValue(rawExt), ctor.signature.returns[0]);
+    cx.b.emitVoid(IrOp.global_set, strInst, cx.b.addRef(new IrRefGlobal(gw)));
+    cx.b.br(doneBlock, oneValue(cx.reassertNonNull(strInst, nonNullVt)));
+    cx.b.switchTo(doneBlock);
+    return resParam;
   }
   let litId = if (let (true, id) = cx.wasm.stringLiteralIds.get(lit.value)) id else -1;
   if (litId < 0) {

@@ -4,7 +4,7 @@ import {
   BlockStatement, BreakStatement, CallExpression, ClassDeclaration,
   ContinueStatement, DeclareFunction, EnumDeclaration, ExportAllDeclaration,
   ExportFromDeclaration, Expression, ExpressionStatement, ForInStatement,
-  ForStatement, FunctionDeclaration, Identifier, IdentifierPattern,
+  ForStatement, FunctionDeclaration, Identifier, IdentifierPattern, ModuleAccessorDeclaration, SetterInfo,
   IfStatement, ImportDeclaration, InterfaceDeclaration, LetPatternCondition,
   MemberExpression, MixinDeclaration, Node, NullLiteral, Pattern,
   ReturnStatement, ShieldedStatement, SourceLocation, Statement,
@@ -27,7 +27,7 @@ import { adaptToExpected, checkAndRegisterInterfaceAdaptation } from './adaptati
 import { boxedFormOf, isInlineType, resolveTypeAnnotation } from './annotations.zena';
 import { forwardedInlineTypeOf } from './inline.zena';
 import { checkClassBodies, registerClassDeclaration } from './classes.zena';
-import { CheckerContext, lookupBindingTypeInDeps } from './context.zena';
+import { BodyContext, CheckerContext, lookupBindingTypeInDeps } from './context.zena';
 import { checkLoopInvariants } from './contracts.zena';
 import {
   checkDeclareFunction, checkEnumDeclaration,
@@ -142,6 +142,52 @@ export function checkStatement(ctx: CheckerContext, stmt: Statement): void {
         }
       } else {
         bindPattern(ctx, namePat as Pattern, funcType);
+      }
+    }
+    case ModuleAccessorDeclaration as acc: {
+      let sym = ctx.model.resolveDeclaration(acc as Node);
+      let existingType = if (sym != null) ctx.model.getBindingTypeDirect(sym) else null;
+      let accType = existingType ?? resolveTypeAnnotation(ctx, acc.typeAnnotation);
+      if (sym != null && existingType == null) {
+        ctx.declareBinding(sym, accType);
+      }
+      let {getter} = acc;
+      if (getter != null) {
+        if (!acc.isMutating) {
+          ctx.model.addReadOnlyObligation(new ReadOnlyObligation(
+            acc, `The getter '${acc.name.name}'`
+          ));
+        }
+        ctx.enterScope();
+        let body = new BodyContext();
+        body.returnType = accType;
+        let prevBody = ctx.enterBody(body);
+        let prevFlowState = ctx.enterBodyFlow(false);
+        for (let s in getter.body) {
+          checkStatement(ctx, s);
+        }
+        ctx.exitBodyFlow(prevFlowState);
+        ctx.exitBody(prevBody);
+        ctx.exitScope();
+      }
+      let {setter} = acc;
+      if (setter != null) {
+        let si = setter;
+        ctx.enterScope();
+        let paramInfo = ctx.model.resolveDeclaration(si.param);
+        if (paramInfo != null) {
+          ctx.declareBinding(paramInfo, accType);
+        }
+        let body = new BodyContext();
+        body.returnType = new VoidType();
+        let prevBody = ctx.enterBody(body);
+        let prevFlowState = ctx.enterBodyFlow(false);
+        for (let s in si.body.body) {
+          checkStatement(ctx, s);
+        }
+        ctx.exitBodyFlow(prevFlowState);
+        ctx.exitBody(prevBody);
+        ctx.exitScope();
       }
     }
     case ExpressionStatement {expression}: {
@@ -605,24 +651,6 @@ case _: {
             if (importedName == "*") {
               // It's a namespace import: import * as ns from 'mod'
               // We construct a RecordType populated with all value exports of the dependency.
-              // The record is materialized eagerly in __start, so any
-              // value originating across a cycle back edge would be
-              // read before its initializer runs — reject those
-              // (docs/design/import-cycles.md).
-              let laterForNs = ctx.cyclicLaterPaths;
-              if (laterForNs != null) {
-                for (let expKey in depMod.keys()) {
-                  if (let (true, exp) = depMod.get(expKey)) {
-                    if (exp.isValue() &&
-                        laterForNs.has(exp.resolveTarget().modulePath)) {
-                      ctx.error(
-                        "Cyclic namespace import: '" + expKey +
-                          "' originates in a module that has not initialized yet",
-                        DiagnosticCode.CyclicImport, spec.loc);
-                    }
-                  }
-                }
-              }
               let properties = new Map<String, Type>();
               for (let expKey in depMod.keys()) {
                 if (let (true, exp) = depMod.get(expKey)) {

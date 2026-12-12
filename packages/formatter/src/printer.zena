@@ -12,7 +12,7 @@ import { isIdentifierStart } from 'compiler/tokenizer';
 import {
   Comment, Node, Module, // Expressions
   Expression, Identifier, NumberLiteral, StringLiteral, BooleanLiteral, NullLiteral, TemplateLiteral, TaggedTemplateExpression, BinaryExpression, UnaryExpression, AssignmentExpression, AsExpression, IsExpression, RangeExpression, PipelineExpression, PipePlaceholder, FunctionExpression, CallExpression, MemberExpression, IndexExpression, ThisExpression, SuperExpression, NewExpression, ArrayLiteral, RecordLiteral, MapLiteral, TupleLiteral, MatchExpression, IfExpression, ThrowExpression, TryExpression, AwaitExpression, NodeLiteral, BindingExpression, DecoratedExpression, // Statements
-  Statement, VariableDeclaration, UsingStatement, ShieldedStatement, FunctionDeclaration, ExpressionStatement, BlockStatement, ReturnStatement, YieldStatement, BreakStatement, ContinueStatement, IfStatement, WhileStatement, ForStatement, ForInStatement, ClassDeclaration, InterfaceDeclaration, EnumDeclaration, MixinDeclaration, TypeAliasDeclaration, Decorator, ImportDeclaration, ExportAllDeclaration, ExportFromDeclaration, DeclareFunction, SymbolDeclaration, isSymbolFieldDeclaration, // Patterns
+  Statement, VariableDeclaration, UsingStatement, ShieldedStatement, FunctionDeclaration, ModuleAccessorDeclaration, ExpressionStatement, BlockStatement, ReturnStatement, YieldStatement, BreakStatement, ContinueStatement, IfStatement, WhileStatement, ForStatement, ForInStatement, ClassDeclaration, InterfaceDeclaration, EnumDeclaration, MixinDeclaration, TypeAliasDeclaration, Decorator, ImportDeclaration, ExportAllDeclaration, ExportFromDeclaration, DeclareFunction, SymbolDeclaration, isSymbolFieldDeclaration, // Patterns
   Pattern, BindingPattern, IdentifierPattern, RecordPattern, TuplePattern, ArrayPattern, RestPattern, AsPattern, ClassPattern, LogicalPattern, AssignmentPattern, AbsencePattern, LiteralPattern, // Type Annotations
   TypeAnnotation, NamedTypeAnnotation, UnionTypeAnnotation, NullableTypeAnnotation, FunctionTypeAnnotation, LiteralTypeAnnotation, RecordTypeAnnotation, TupleTypeAnnotation, InlineTypeAnnotation, ThisTypeAnnotation, // Direct Node variants
   TemplateElement, PropertyAssignment, SpreadElement, MapEntry, BindingProperty, LetPatternCondition, TypeParameter, Parameter, CaseClassParam, SealedVariant, FieldDefinition, MethodDefinition, AccessorDeclaration, SetterInfo, ConditionalConstraint, ConditionalBlock, FieldInitializer, SuperInitializer, MethodSignature, AccessorSignature, CatchClause, PropertySignature, ImportSpecifier, SymbolPropertyName, ContractClause, ContractMode, contractKeyword, contractModifier,
@@ -430,6 +430,7 @@ function printStatementInner(stmt: Statement): Doc {
   case UsingStatement {}: printUsingStatement(stmt)
   case ShieldedStatement {body}: concat(docs2(text('shielded '), printBlockStatement(body)))
   case FunctionDeclaration {}: printFunctionDeclaration(stmt)
+  case ModuleAccessorDeclaration {}: printModuleAccessorDeclaration(stmt)
   case ExpressionStatement {expression}: concat(docs2(printExpression(expression), text(';')))
   case BlockStatement {}: printBlockStatement(stmt)
   case ReturnStatement {}: printReturnStatement(stmt)
@@ -1164,6 +1165,36 @@ function printAccessorDeclaration(acc: AccessorDeclaration): Doc {
       accessors.push(concat(docs2(
           text(`set(${param.name}) `), printBlockStatement(body))));
     }
+  }
+  parts.push(indent(concat(docs2(hardline, concat(accessors)))));
+  parts.push(hardline);
+  parts.push(text('}'));
+  return concat(parts);
+}
+
+function printModuleAccessorDeclaration(acc: ModuleAccessorDeclaration): Doc {
+  let parts = new Array<Doc>();
+  if (acc.exported) { parts.push(text('export ')); }
+  parts.push(text(acc.name.name));
+  parts.push(text(': '));
+  parts.push(printTypeAnnotation(acc.typeAnnotation));
+  parts.push(text(' {'));
+  let accessors = new Array<Doc>();
+  if (acc.getter != null) {
+    accessors.push(concat(docs2(
+        text(if (acc.isMutating) 'mutating get ' else 'get '),
+        printBlockStatement(acc.getter as BlockStatement))));
+  }
+  if (acc.setter != null) {
+    let setter = acc.setter as SetterInfo;
+    if (acc.getter != null) {
+      accessors.push(hardline);
+      if (hasBlankLineBetweenNodes(acc.getter as Node, setter as Node)) {
+        accessors.push(hardline);
+      }
+    }
+    accessors.push(concat(docs2(
+        text(`set(${setter.param.name}) `), printBlockStatement(setter.body))));
   }
   parts.push(indent(concat(docs2(hardline, concat(accessors)))));
   parts.push(hardline);

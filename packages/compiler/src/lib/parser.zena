@@ -30,6 +30,7 @@ import {
   UsingStatement,
   ShieldedStatement,
   FunctionDeclaration,
+  ModuleAccessorDeclaration,
   ExpressionStatement,
   BlockStatement,
   ReturnStatement,
@@ -173,6 +174,7 @@ function isModuleDeclaration(stmt: Statement): boolean {
   return match (stmt) {
     case VariableDeclaration {}: true
     case FunctionDeclaration {}: true
+    case ModuleAccessorDeclaration {}: true
     case ClassDeclaration {}: true
     case InterfaceDeclaration {}: true
     case EnumDeclaration {}: true
@@ -978,6 +980,19 @@ export final class Parser {
     if (this.#check(TokenType.Symbol) && this.#peek2().kind == TokenType.Identifier) {
       this.#advance(); // consume 'symbol'
       return this.#parseSymbolDeclaration(exported, startToken);
+    }
+
+    // Top-level accessor declarations: `export? name: Type { get { ... } set(v) { ... } }`
+    if ((topLevel || exported) && this.#isIdentifier() && this.#peek2().kind == TokenType.Colon) {
+      let name = this.#parseIdentifier();
+      this.#consume(TokenType.Colon, "Expected ':' after accessor name");
+      let typeAnnotation = this.#parseTypeAnnotation();
+      let acc = this.#parseAccessorBlock(
+        name, typeAnnotation, false, false, new Array<Decorator>(0), startToken);
+      let setter: SetterInfo | null = if (acc.setter != null) { acc.setter as SetterInfo } else { null };
+      return new ModuleAccessorDeclaration(
+        name, typeAnnotation, acc.getter, acc.isMutating,
+        setter, exported, this.#makeLocation(startToken));
     }
     
     // Control flow

@@ -1,6 +1,7 @@
 import { Set, HashMap, HashSet } from 'zena:collections';
 import {
-  Node, Expression, NodeId, ImportSpecifier, FunctionExpression, MethodDefinition, DeclareFunction, VariableDeclaration, FunctionDeclaration, IdentifierPattern,
+  Node, Expression, NodeId, ImportSpecifier, FunctionExpression, MethodDefinition, DeclareFunction, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, IdentifierPattern,
+  NumberLiteral, BooleanLiteral, NullLiteral, UnaryExpression, AsExpression, NewExpression, Identifier,
   ContractClause, ContractKind, ContractMode, InterfaceDeclaration, MethodSignature,
   AccessorSignature, AccessorDeclaration, ClassDeclaration,
 } from '../ast.zena';
@@ -9,13 +10,13 @@ import { SymbolId, noSymbolId } from '../scope/symbol.zena';
 import { ByteBuffer, growable, i32ToString } from 'zena:core';
 import {
   ValType, ValTypeVoid, ValTypeStructRef, ValTypeRefNull, ValTypeRef, ValTypeEqRef,
-  ValTypeAnyRef, ValTypeI8, WasmType, valTypeEquals, ValTypeExternRef, ValTypeRefExtern, ValTypeI32,
-  ValTypeNullRef, isNullableAnyRef,
+  ValTypeAnyRef, ValTypeI8, WasmType, valTypeEquals, ValTypeExternRef, ValTypeRefExtern, ValTypeI32, ValTypeI64,
+  ValTypeNullRef, isNullableAnyRef, isRefValType,
   valTypeToOpcode, nextWasmTypeUid, refTargetOf, sameHeapType
 } from './wasm.zena';
 import { NodeMap } from '../node-map.zena';
 import {
-  ClassType, FunctionType, InterfaceType, NullType, TupleType, Type, TypeAliasType, TypeInterner,
+  ClassType, FieldInfo, FunctionType, InterfaceType, NullType, TupleType, Type, TypeAliasType, TypeInterner,
   TypeParameterType, UnionType,
   TypeListTable,
 } from '../types.zena';
@@ -791,6 +792,20 @@ export final class WasmFunction implements Hashable {
    * ir/component-adapters.zena rather than in any source file.
    */
   var isComponentAdapter: boolean = false;
+  /** Lazy initializer / getter function synthesized for a non-const global. */
+  var lazyGlobal: WasmGlobal | null = null;
+  /** Shared lazy init function for a destructured top-level `let`/`var`. */
+  var lazyDestructuredDecl: VariableDeclaration | null = null;
+  var lazyDestructuredFlag: WasmGlobal | null = null;
+  /** Synthesized `get:<name>` wrapper for a Wasm-const exported global. */
+  var globalExportGetterTarget: WasmGlobal | null = null;
+  /** Synthesized `set:<name>` wrapper for a mutable exported `var`. */
+  var globalExportSetterTarget: WasmGlobal | null = null;
+  /** Top-level `ModuleAccessorDeclaration` getter or setter function. */
+  var moduleAccessorDecl: ModuleAccessorDeclaration | null = null;
+  var isModuleAccessorSetter: boolean = false;
+  /** Exported as `get:<name>` / `set:<name>` at the core Wasm boundary (skipped by WIT component export lifting). */
+  var isGlobalAccessorExport: boolean = false;
   /**
    * Set on body-less functions that exist only to occupy a vtable
    * slot. A class's vtable struct declares one exactly-typed funcref
@@ -1181,6 +1196,14 @@ export final class WasmGlobal {
    * initializer is not a literal.
    */
   var isLetBinding: boolean = false;
+  /** Lazy getter function when this global is not initialized as a Wasm constant expression. */
+  var lazyGetter: WasmFunction | null = null;
+  /** Companion `i32` init-state global (`0` = uninit, `1` = init) when `ref.is_null` cannot serve as sentinel. */
+  var lazyInitFlag: WasmGlobal | null = null;
+  /** Shared init function for a destructured top-level declaration. */
+  var lazyDestructuredInitFunc: WasmFunction | null = null;
+  /** The Zena-level value type returned by reads (non-nullable even when backing `type` is nullable). */
+  var zenaValType: ValType;
   model: SemanticModel;
   new(
     this.name,
@@ -1190,7 +1213,8 @@ export final class WasmGlobal {
     this.initExpr,
     this.initVTable,
     this.model
-  ) : type = if (isMutable || (initExpr == null && initVTable == null)) {
+  ) : zenaValType = type,
+      type = if (isMutable || (initExpr == null && initVTable == null)) {
         match (type) {
           case ValTypeRef {target}: new ValTypeRefNull(target)
           case ValTypeRefExtern: new ValTypeExternRef()
@@ -1199,6 +1223,80 @@ export final class WasmGlobal {
       } else {
         type
       } {}
+}
+
+/**
+ * If `expr` is a zero-arg `new C()` for a fieldless class with no custom
+ * constructor, superclass, or mixins, returns `C` so the global can be emitted
+ * directly as an immutable `(struct.new $C)` Wasm constant expression.
+ */
+export function singletonClassOfConstNew(expr: Expression | null, nodeType: Type | null): ClassType | null {
+  if (expr == null || !(expr is NewExpression)) {
+    return null;
+  }
+  let ne = expr;
+  if (ne.args.length != 0 || !(ne.callee is Identifier)) {
+    return null;
+  }
+  if (nodeType == null || !(nodeType is ClassType)) {
+    return null;
+  }
+  let ct = nodeType;
+  if (ct.superType != null || ct.constructorType != null || ct.mixins.length > 0) {
+    return null;
+  }
+  for (let k in ct.members.keys()) {
+    if (ct.members[k] is FieldInfo) {
+      return null;
+    }
+  }
+  return ct;
+}
+
+/**
+ * Unwrap `as`-casts and unary `-` around a numeric literal for constant global
+ * emission. Returns `(isNegated, innerExpr)`.
+ */
+export function unwrapConstGlobalExpr(expr: Expression): inline (boolean, Expression) {
+  var cur = expr;
+  var negated = false;
+  while (true) {
+    if (cur is AsExpression) {
+      cur = cur.expression;
+    } else if (cur is UnaryExpression && cur.operator == '-') {
+      negated = !negated;
+      cur = cur.argument;
+    } else {
+      break;
+    }
+  }
+  return (negated, cur);
+}
+
+/**
+ * Whether `expr` can be emitted directly as a WebAssembly constant expression
+ * in the global section, avoiding lazy initialization.
+ */
+export function isWasmConstGlobalInit(expr: Expression | null, globalType: ValType): boolean {
+  if (expr == null) {
+    return true;
+  }
+  let (negated, inner) = unwrapConstGlobalExpr(expr);
+  return match (inner) {
+    case NumberLiteral {raw}: {
+      if (isRefValType(globalType)) {
+        false
+      } else if (globalType is ValTypeI32 || globalType is ValTypeI64) {
+        let isHex = raw.startsWith('0x') || raw.startsWith('0X');
+        isHex || (!raw.contains('.') && !raw.contains('e') && !raw.contains('E'))
+      } else {
+        true
+      }
+    }
+    case BooleanLiteral {}: !negated
+    case NullLiteral {}: !negated
+    case _: false
+  };
 }
 
 export final class RecordDispatchInfo {
@@ -1908,6 +2006,74 @@ export final class WasmModule {
   var errorClass: ClassType | null = null;
   exportMap = new Map<ExportKey, WasmFunction>();
   exportGlobalMap = new Map<ExportGlobalKey, WasmGlobal>();
+  moduleAccessorGetters = new Map<SymbolId, WasmFunction>();
+  moduleAccessorSetters = new Map<SymbolId, WasmFunction>();
+  destructuredInitFuncs = new Map<i32, WasmFunction>();
+  destructuredInitFlags = new Map<i32, WasmGlobal>();
+
+  /**
+   * Ensure `g` has a synthesized lazy getter (and companion init flag when
+   * `ref.is_null` cannot serve as the uninitialized sentinel).
+   */
+  ensureLazyGlobalGetter(g: WasmGlobal, isNullableZena: boolean): WasmFunction {
+    if (g.lazyGetter != null) {
+      return g.lazyGetter as WasmFunction;
+    }
+    let canUseNullSentinel =
+        (g.isLetBinding || g.namespaceImport != null) &&
+        !g.isDestructuredInit &&
+        !isNullableZena &&
+        (g.type is ValTypeRefNull || g.type is ValTypeExternRef) &&
+        (g.zenaValType is ValTypeRef || g.zenaValType is ValTypeRefExtern);
+    if (!canUseNullSentinel && !g.isDestructuredInit) {
+      let flag = new WasmGlobal(
+          g.name + "$init", g.zenaName + "$init", new ValTypeI32(), true, null, null, g.model);
+      this.globals.push(flag);
+      g.lazyInitFlag = flag;
+    }
+    let sig = this.getSignature(new Array<ValType>(), growable<ValType>([g.zenaValType]));
+    let getter = new WasmFunction(sig, null, g.model);
+    getter.name = g.name + "$get";
+    getter.lazyGlobal = g;
+    this.addFunction(getter);
+    g.lazyGetter = getter;
+    return getter;
+  }
+
+  /**
+   * Export a module-level variable as `get:<exportName>` (and `set:<exportName>`
+   * when writable) at the Wasm boundary.
+   */
+  ensureGlobalExportAccessors(exportName: String, g: WasmGlobal, isWritable: boolean): void {
+    let getKey = ("get:" + exportName) as ExportKey;
+    if (!this.exportMap.has(getKey)) {
+      if (g.lazyGetter != null) {
+        let gf = g.lazyGetter as WasmFunction;
+        gf.isGlobalAccessorExport = true;
+        this.exportMap[getKey] = gf;
+      } else {
+        let sig = this.getSignature(new Array<ValType>(), growable<ValType>([g.zenaValType]));
+        let gf = new WasmFunction(sig, null, g.model);
+        gf.name = "get:" + exportName;
+        gf.globalExportGetterTarget = g;
+        gf.isGlobalAccessorExport = true;
+        this.addFunction(gf);
+        this.exportMap[getKey] = gf;
+      }
+    }
+    if (isWritable) {
+      let setKey = ("set:" + exportName) as ExportKey;
+      if (!this.exportMap.has(setKey)) {
+        let sig = this.getSignature(growable<ValType>([g.zenaValType]), new Array<ValType>());
+        let sf = new WasmFunction(sig, null, g.model);
+        sf.name = "set:" + exportName;
+        sf.globalExportSetterTarget = g;
+        sf.isGlobalAccessorExport = true;
+        this.addFunction(sf);
+        this.exportMap[setKey] = sf;
+      }
+    }
+  }
   classInfos = new Map<ClassKey, ClassCodegenInfo>();
   /**
    * Vtable method-name lists for specialized classes, keyed by class key.

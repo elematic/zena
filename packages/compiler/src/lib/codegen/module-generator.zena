@@ -7,7 +7,7 @@ import {
 } from './wasm.zena';
 import { simdInstruction } from '../simd.zena';
 import {
-  WasmModule, WasmFunction, WasmSignature, WasmExport, WasmGlobal, WasmStruct, VTableInit, WasmArray, StringLiteralLocation,
+  WasmModule, WasmFunction, WasmSignature, WasmExport, WasmGlobal, WasmStruct, VTableInit, WasmArray, StringLiteralLocation, unwrapConstGlobalExpr, isWasmConstGlobalInit,
 } from './wasm-module.zena';
 import { ByteBuffer, growable } from 'zena:core';
 import { HashMap } from 'zena:collections';
@@ -25,7 +25,7 @@ import { getClassKey, getInterfaceKey, sortStringsByLengthDescending, parseFloat
 import { ClassType, TypeInterner, markTypes } from '../types.zena';
 import { Program } from '../program.zena';
 import {
-  NumberLiteral, StringLiteral, BooleanLiteral, EnumDeclaration, ImportDeclaration, Module,
+  NumberLiteral, StringLiteral, BooleanLiteral, NullLiteral, EnumDeclaration, ImportDeclaration, Module,
   VariableDeclaration, IdentifierPattern, FunctionDeclaration,
 } from '../ast.zena';
 import { isWebUiProtocolLibrary } from '../stdlib-manifest.zena';
@@ -639,40 +639,9 @@ export final class ModuleGenerator {
       }
     }
     
-    var needsStartFunction = (stringClass != null && wasm.stringLiterals.size > 0 && !targetUsesJsStrings(this.target)) ||
-        (targetUsesJsStrings(this.target) && wasm.importedStringGlobals.size > 0);
-    for (let g in wasm.globals) {
-      // A namespace-import object is built in __start (one closure
-      // pair per exported function, exported globals by value), but it
-      // carries no initExpr to say so. It got a start function for
-      // free while some stdlib global always had a non-literal
-      // initializer; once a library unit is only walked when something
-      // reaches it, that stopped being true and the object stayed
-      // null.
-      if (g.namespaceImport != null || g.isDestructuredInit) {
-        needsStartFunction = true;
-      }
-      let {initExpr} = g;
-      if (initExpr != null) {
-        let isLiteral = match (initExpr) {
-          case NumberLiteral: !isRefValType(g.type)
-          case BooleanLiteral: true
-          case _: false
-        };
-        if (!isLiteral) {
-          needsStartFunction = true;
-        }
-      }
-    }
-    
-    if (needsStartFunction) {
-      let startSig = wasm.getSignature(new Array<ValType>(), new Array<ValType>());
-      let firstModel = this.program.units[0].model;
-      let startFunc = new WasmFunction(startSig, null, firstModel);
-      startFunc.name = "__start";
-      wasm.addFunction(startFunc);
-      wasm.startFunction = startFunc;
-    }
+    // All module globals, static fields, namespace imports, and string literal
+    // caches initialize either as Wasm constant expressions or lazily on first
+    // read, so no synthetic `__start` function is needed.
 
     if (targetUsesJsStrings(this.target)) {
       let firstModel = this.program.units[0].model;
@@ -1358,32 +1327,31 @@ export final class ModuleGenerator {
       
       var emitted = false;
       let {initExpr} = g;
-      if (initExpr != null) {
-        match (initExpr) {
+      if (initExpr != null && isWasmConstGlobalInit(initExpr, g.type)) {
+        let (negated, inner) = unwrapConstGlobalExpr(initExpr);
+        match (inner) {
           case NumberLiteral {raw}: {
              let {type} = g;
              if (!isRefValType(type)) {
-               // A literal initializer is baked into the global's own const
-               // expression, so it is re-parsed from the raw source text here.
-               // That text can be hex, and a parser that does not know it
-               // would quietly hand back 0 — the constant would simply be
-               // wrong at runtime with nothing failing to compile.
+               let text = if (negated) '-' + raw else raw;
                if (type is ValTypeI32 ) {
-                  let (ok, val) = parseI32WithHex(raw);
+                  let (ok, val) = parseI32WithHex(text);
                   if (!ok) {
-                    throw new Error('global initializer is not a valid i32 literal: ' + raw);
+                    throw new Error('global initializer is not a valid i32 literal: ' + text);
                   }
                   this.emitter.emitI32Const(val);
                } else if (type is ValTypeI64 ) {
-                  let (ok, val) = parseI64OrU64Literal(raw);
+                  let (ok, val) = parseI64OrU64Literal(text);
                   if (!ok) {
-                    throw new Error('global initializer is not a valid i64 literal: ' + raw);
+                    throw new Error('global initializer is not a valid i64 literal: ' + text);
                   }
                   this.emitter.emitI64Const(val);
                } else if (type is ValTypeF64 ) {
-                  this.emitter.emitF64Const(parseFloatLiteral(raw));
+                  let f = parseFloatLiteral(raw);
+                  this.emitter.emitF64Const(if (negated) -f else f);
                } else if (type is ValTypeF32 ) {
-                  this.emitter.emitF32Const(parseFloatLiteral(raw)); // f32 requires casting
+                  let f = parseFloatLiteral(raw);
+                  this.emitter.emitF32Const(if (negated) -f else f);
                } else {
                   this.emitter.emitI32Const(0);
                }
@@ -1392,6 +1360,10 @@ export final class ModuleGenerator {
           }
           case BooleanLiteral {value}: {
             this.emitter.emitBooleanConst(value);
+            emitted = true;
+          }
+          case NullLiteral {}: {
+            this.emitDefaultValue(g.type);
             emitted = true;
           }
           case _: {}
