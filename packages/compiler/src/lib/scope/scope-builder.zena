@@ -13,7 +13,7 @@ import {
   SuperExpression, NewExpression, ArrayLiteral, RecordLiteral, MapLiteral, MapEntry,
   TupleLiteral, MatchExpression, IfExpression, ThrowExpression, TryExpression, AwaitExpression, NodeLiteral, BindingExpression, DecoratedExpression, ShieldedStatement,
   // Statements
-  VariableDeclaration, UsingStatement, FunctionDeclaration, ExpressionStatement, BlockStatement,
+  VariableDeclaration, UsingStatement, FunctionDeclaration, ModuleAccessorDeclaration, ExpressionStatement, BlockStatement,
   ReturnStatement, YieldStatement, BreakStatement, ContinueStatement, IfStatement,
   WhileStatement, ForStatement, ForInStatement, ClassDeclaration,
   InterfaceDeclaration, EnumDeclaration, MixinDeclaration, TypeAliasDeclaration,
@@ -661,6 +661,17 @@ export final class ScopeBuilder {
           this.#exports[name.name] = sym;
         }
       }
+      case ModuleAccessorDeclaration {name, setter, exported}: {
+        let ok = this.#current.declare(name.name, setter != null, stmt, this.#modulePath);
+        if (!ok) {
+          this.#duplicateDeclarations.push(new UnresolvedName(name.name, stmt));
+        }
+        let sym = this.#current.getLocal(name.name) as Symbol;
+        this.#symbols.record(stmt, sym);
+        if (exported) {
+          this.#exports[name.name] = sym;
+        }
+      }
       case SymbolDeclaration {name, exported}: {
         // TODO: declare() then record() is such a common pattern that we
         // should probably unify it into a helper method like
@@ -699,6 +710,7 @@ export final class ScopeBuilder {
             if (!this.#current.has(name)) {
               this.#current.declare(name, kind == "var", pat, this.#modulePath);
               let sym = this.#current.getLocal(name) as Symbol;
+              sym.hasFullSignature = typeAnnotation != null;
               this.#symbols.record(pat, sym);
               this.#allVariables.push(sym);
               if (exported) {
@@ -749,6 +761,23 @@ export final class ScopeBuilder {
         let sym = this.#current.getLocal(namePat.name) as Symbol;
         if (sym.declaration === namePat) {
           this.#allVariables.push(sym);
+        }
+      }
+      case ModuleAccessorDeclaration {typeAnnotation, getter, setter}: {
+        this.#processTypeAnnotation(typeAnnotation);
+        if (getter != null) {
+          this.#enterScope(ScopeKind.Function);
+          this.#processNode(getter);
+          this.#exitScope();
+        }
+        if (setter != null) {
+          let si = setter;
+          let {param} = si;
+          this.#enterScope(ScopeKind.Function);
+          this.#current.declare(param.name, false, param, this.#modulePath);
+          this.#symbols.record(param, this.#current.getLocal(param.name) as Symbol);
+          this.#processNode(si.body);
+          this.#exitScope();
         }
       }
       case ExpressionStatement {expression}: {
