@@ -402,6 +402,13 @@ const readDefinitions = (host: TemplateHost): ElementDefinition[] => {
   if (!hasElements(exports)) {
     return [];
   }
+  // Module-level globals initialize lazily on first read, so invoke exported
+  // element-definition getters to populate the registry before reading it.
+  for (const [name, fn] of Object.entries(host.exports)) {
+    if (name.startsWith('get:') && typeof fn === 'function') {
+      (fn as () => unknown)();
+    }
+  }
   const definitions: ElementDefinition[] = [];
   const count = exports.webui_element_count();
   for (let i = 0; i < count; i++) {

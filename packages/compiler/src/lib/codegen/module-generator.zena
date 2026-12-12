@@ -26,7 +26,7 @@ import { ClassType, TypeInterner, markTypes } from '../types.zena';
 import { Program } from '../program.zena';
 import {
   NumberLiteral, StringLiteral, BooleanLiteral, NullLiteral, EnumDeclaration, ImportDeclaration, Module,
-  VariableDeclaration, IdentifierPattern, FunctionDeclaration,
+  VariableDeclaration, IdentifierPattern, FunctionDeclaration, ModuleAccessorDeclaration,
 } from '../ast.zena';
 import { isWebUiProtocolLibrary } from '../stdlib-manifest.zena';
 import { Symbol } from '../scope/symbol.zena';
@@ -274,9 +274,53 @@ export final class ModuleGenerator {
     let memoryImported =
         targetEmitsComponent(this.target) && wasm.hasMemory;
     let exports = new Array<WasmExport>();
+    let accessorExports = new Array<WasmExport>();
     for (let k in wasm.exportMap.keys()) {
       let f = wasm.exportMap[k];
-      exports.push(new WasmExport(k as String, f));
+      if (f.isGlobalAccessorExport) {
+        accessorExports.push(new WasmExport(k as String, f));
+      } else {
+        exports.push(new WasmExport(k as String, f));
+      }
+    }
+    // Emit global and accessor exports in source declaration order.
+    if (accessorExports.length > 1) {
+      let order = new Map<String, i32>();
+      let entry = this.program.entryPoint;
+      if (entry != null) {
+        var idx = 0;
+        for (let stmt in entry.ast.body) {
+          if (stmt is VariableDeclaration && stmt.exported) {
+            let pat = stmt.pattern;
+            if (pat is IdentifierPattern) {
+              let n = pat.name;
+              order['get:' + n] = idx * 2;
+              order['set:' + n] = idx * 2 + 1;
+              idx += 1;
+            }
+          } else if (stmt is ModuleAccessorDeclaration && stmt.exported) {
+            let n = stmt.name.name;
+            order['get:' + n] = idx * 2;
+            order['set:' + n] = idx * 2 + 1;
+            idx += 1;
+          }
+        }
+      }
+      var i = 1;
+      while (i < accessorExports.length) {
+        let cur = accessorExports[i];
+        let curKey = order.get(cur.name) ?? 2147483647;
+        var j = i - 1;
+        while (j >= 0 && (order.get(accessorExports[j].name) ?? 2147483647) > curKey) {
+          accessorExports[j + 1] = accessorExports[j];
+          j -= 1;
+        }
+        accessorExports[j + 1] = cur;
+        i += 1;
+      }
+    }
+    for (let exp in accessorExports) {
+      exports.push(exp);
     }
 
     // Export synthesized runtime string helpers if present
