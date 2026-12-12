@@ -81,6 +81,9 @@ export declare function waitableJoin(waitable: Waitable, set: WaitableSet): void
 @external("canon", "waitable-set.wait")
 export declare function waitableSetWait(set: i32, ptr: i32): i32;
 
+@external("canon", "subtask.cancel")
+declare function subtaskCancel(subtask: Waitable): i32;
+
 @external("canon", "subtask.drop")
 declare function subtaskDrop(subtask: Waitable): void;
 
@@ -346,9 +349,10 @@ export function awaitPacked(packed: i32): Future<void> {
 }
 
 /**
- * Stop waiting on a packed subtask if it has not yet completed. Used
- * when an awaiting frame is cancelled, so the task's waitable set does
- * not stay alive for a timer nothing awaits.
+ * Cancel and drop a packed subtask if it has not yet completed. Used
+ * when an awaiting frame is cancelled, so the host aborts the in-flight
+ * work (such as a timer) and releases the subtask handle from the
+ * store's handle table.
  */
 export function cancelPacked(packed: i32): void {
   if ((packed & STATE_MASK) == STATE_RETURNED) {
@@ -357,6 +361,8 @@ export function cancelPacked(packed: i32): void {
   let subtask = (packed >> 4) as Waitable;
   if (release(subtask) != null) {
     waitableJoin(subtask, 0 as WaitableSet);
+    subtaskCancel(subtask);
+    subtaskDrop(subtask);
   }
 }
 
