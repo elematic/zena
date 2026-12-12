@@ -146,6 +146,36 @@ export function overTheLimit(): i32 {
   return counter.count;
 }
 
+function digit(n: i32): i32
+  requires (n >= 0 && n < 10)
+{
+  return n;
+}
+
+// The call of `digit` comes after a read of `this.base`, and `this` is
+// of a type without null, so the read cannot stop a run. The call
+// fails for every `n` out of the range, whatever object `this` is.
+final class Offset {
+  let base: i32;
+
+  new(this.base);
+
+  shifted(n: i32): i32 {
+    return this.base + digit(n);
+  }
+}
+
+// The same for a parameter of a type without null.
+export function shiftedBy(offset: Offset, n: i32): i32 {
+  return offset.base + digit(n);
+}
+
+// `offset` may be null here, and the cast then stops the run before
+// the call: no failure of the call is certain.
+export function shiftedOr(offset: Offset | null, n: i32): i32 {
+  return (offset as Offset).base + digit(n);
+}
+
 // A constructor's body runs after its fields are set, and may write a
 // mutable one. An immutable one is as it was given.
 final class Doubled {
@@ -713,5 +743,5 @@ export function main(): i32 {
     scaledWidth() + twiceFirst() + twiceSecond() + boxedN() + probeCount() + doubledIsSix() +
     lastDoubled(2) + scaledIsSix() + wrappedWidth() + madeAndWrong(1) + secondOfTwo() +
     labelledN() + raisedReading(1) + raisedIsThree() + raisedIsFour() + lowestIsThree() +
-    lowestStep();
+    lowestStep() + new Offset(1).shifted(2) + shiftedBy(new Offset(1), 2) + shiftedOr(null, 2);
 }
