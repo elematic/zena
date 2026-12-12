@@ -69,7 +69,7 @@ import {constantOf} from 'compiler/codegen/verification';
 import {
   WasmArray, WasmField, WasmFunction, WasmGlobal, WasmStruct,
 } from 'compiler/codegen/wasm-module';
-import {Sort, Term, TermKind, Terms} from 'zena-lang:smt';
+import {MAX_WIDTH, Sort, Term, TermKind, Terms} from 'zena-lang:smt';
 import {
   Constructors, Maker, VTABLE_FIELD, isConstructorFunction, ownerOf, structOf,
 } from './constructors.zena';
@@ -2773,7 +2773,7 @@ final class Translator {
   }
 
   /** The sort of an array type's elements: from a reference and an index to an element. */
-  #elementsSort(width: i32): Sort {
+  #elementsSort(width: i32): Sort requires (width >= 1 && width <= MAX_WIDTH) {
     return Sort.array(Sort.bitVector(ELEMENT_KEY_WIDTH), Sort.bitVector(width));
   }
 
@@ -4945,25 +4945,24 @@ final class Translator {
    * The path is narrowed: a run with null stops here. A value whose
    * type has no null is never null, which WebAssembly's validation
    * holds every instruction to. For such a value "it is not null" is
-   * also true whether or not the instruction runs, and it is kept with
-   * the facts of that kind (`#supposed`).
+   * true of every run, whether or not the instruction runs, so it is
+   * granted (`#grant`) and kept with the facts that a clause's
+   * question supposes (`#supposed`).
    *
-   * That matters for a clause that the program may not run
-   * (`ClauseFormula`), which is proved only where its condition can be
-   * computed. `static ensures (values.length >= 0)` reads the length
+   * Two things rest on it. A clause that the program may not run
+   * (`ClauseFormula`) is proved only where its condition can be
+   * computed: `static ensures (values.length >= 0)` reads the length
    * of a parameter of type `FixedArray<i32>`, and that read cannot
-   * trap.
-   *
-   * The fact is not granted (`#grant`), though it is true of every
-   * run. Granted, it makes more failures certain ("When a failure is a
-   * real one" in CONTEXT.md), which changes what `zena verify` reports
-   * as a fault, and that is left for a change of its own.
+   * trap. And a failure past a read of `this.field` is certain when
+   * it is the same whatever object `this` is ("When a failure is a
+   * real one" in CONTEXT.md): without the fact, a null `this` would
+   * count as a way to avoid it.
    */
   #pastNullCheck(reached: Term, value: i32, object: Term): Term {
     let terms = this.#terms;
     let isObject = terms.distinct(object, this.#noObject());
     if (this.#body.resultType(value) is ValTypeRef) {
-      this.#suppose(terms.implies(reached, isObject));
+      this.#keepSupposed(terms.implies(reached, isObject));
     }
     return terms.and(reached, isObject);
   }
@@ -5695,7 +5694,7 @@ final class Translator {
   }
 
   /** A machine takes a shift's amount modulo the width; a term does not. */
-  #shiftAmount(amount: Term, width: i32): Term {
+  #shiftAmount(amount: Term, width: i32): Term requires (width >= 1 && width <= MAX_WIDTH) {
     return this.#terms.bitAnd(amount, this.#terms.bitVectorConstant((width - 1) as i64, width));
   }
 

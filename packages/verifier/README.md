@@ -762,6 +762,25 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   takesFromAnother: the call of 'Slot.take': 'requires (this.#held != 0 && this.#lent == 0)' is not proved. It fails when the function is called with slot.#held = 0, slot.#lent = 1. Nothing the verifier knows rules that out.
   ```
 
+- **A failure that is the same whatever an object holds is a fault.**
+  Reading a field of `this`, or of a parameter whose type has no
+  `null`, cannot stop a run. So a method that hands an argument on to
+  a callee which requires a range for it is reported, also when it
+  reads a field first:
+
+  ```zena
+  #zero(width: i32): Term {
+    return this.#terms.bitVectorConstant(0, width);
+  }
+  ```
+
+  ```
+  Rewriter.#zero: the call of 'Terms.bitVectorConstant': 'requires (width >= 1 && width <= MAX_WIDTH)' is not proved. It fails for width = -2147483519.
+  ```
+
+  The method needs the `requires` itself. Each call of it is then asked
+  about in turn.
+
 ## What it does not know
 
 Each of these is a value the verifier treats as unknown, so a clause

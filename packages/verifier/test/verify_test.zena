@@ -649,6 +649,35 @@ export let tests = suite('zena-lang:verifier', () => {
     );
   });
 
+  test('a read through a reference of a type without null cannot stop a run', async () => {
+    let verifier = await verified('fields.zena');
+    // The call comes after a read of a field of `this`, or of a
+    // parameter, and neither can be null: the call fails for the `n` of
+    // the report whatever the object is.
+    for (let caller in ['Offset.shifted', 'shiftedBy']) {
+      var count = 0;
+      for (let result in verifier.results) {
+        let isNamed = result.functionName == caller || result.functionName.endsWith(`.${caller}`);
+        if (!isNamed || result.callee != 'digit') {
+          continue;
+        }
+        count += 1;
+        isTrue(result.verdict == Verdict.NotProved, result.describe());
+        isTrue(result.isExact, result.describe());
+        isTrue(result.isFault, result.describe());
+        let n = exampleValue(result, 'n');
+        isTrue(n < 0 || n >= 10);
+      }
+      equal(count, 1);
+    }
+    // A reference that may be null is cast first, and the cast stops a
+    // run with null. No failure of the call past it is certain.
+    let nullable = callResults(verifier, 'shiftedOr');
+    equal(nullable.length, 1);
+    isTrue(nullable[0].verdict == Verdict.NotProved);
+    isFalse(nullable[0].isExact, nullable[0].describe());
+  });
+
   test('a report says which parameters have to be one object', async () => {
     let verifier = await verified('fields.zena');
     // The write through `counter` changes `other.count` only when the

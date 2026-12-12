@@ -149,13 +149,8 @@ release build computes no `debug` one. `test-files/static.zena` has
   instruction to. A read of a field, a length or an element still
   narrows the path by "the reference is not null". For a value of
   such a type that is also supposed, and `lengthIsNatural` needs it:
-  `values` is a parameter of type `FixedArray<i32>`. The fact is not
-  granted, though it is true of every run: granting it is left for a
-  change of its own. Granted, a failure past a read of `this.#field`
-  can no longer be avoided by a null `this`, so more failures are
-  certain. `zena verify` then reports three more faults on
-  `packages/smt` and on this package, each in a private method that
-  hands a width on to a callee which requires a range for it.
+  `values` is a parameter of type `FixedArray<i32>`. The fact is
+  granted too ("When a failure is a real one").
 - **A `ref_as_non_null`, and a `ref_cast` to a type without null,
   narrow the path by "the reference is not null"**, as the
   instructions trap otherwise. A cast that fails because the object
@@ -208,6 +203,13 @@ past a point, and each question takes what was granted before it
   callee's body is read");
 - a call that returned kept each `ensures` the translation supposes
   (`#readClauses`);
+- a value whose type has no null is not null, where an instruction
+  reads through it (`#pastNullCheck`). In `test-files/fields.zena`,
+  `Offset.shifted(n)` returns `this.base + digit(n)`, and `digit`
+  requires a range for `n`. The call comes after the read of
+  `this.base`. Without the fact, a null `this` would avoid the
+  failure, and the call would not be a fault. `shiftedOr` casts a
+  reference that may be null, and there the failure is not certain;
 - an object whose field was read was made by a constructor of its
   class (`#supposeMade`). A view's facts of this kind are handed to
   the body the view is for (`supposedOfObjects`), and a question about
