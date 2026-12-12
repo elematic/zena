@@ -1,0 +1,101 @@
+/**
+ * In-memory bridge from a `zena:http/server` `App` to a `zena:http/client`
+ * `HttpClient` / `VirtualHttpClient` handler, with no sockets or WASI calls.
+ */
+
+import { HashMap } from 'zena:collections';
+import { Own, growable } from 'zena:core';
+import { Stream, bytesStream, textStream } from 'zena:stream';
+import { App } from './app.zena';
+import { Request } from './request.zena';
+import { Response } from './response.zena';
+import { HTMLPartial, htmlStream } from './html.zena';
+import {
+  ClientBody, ClientRequest, ClientResponse, VirtualHttpClient
+} from './client.zena';
+
+function bodyStreamOf(body: ClientBody): Stream<u8> | null {
+  if (body is Stream<u8>) {
+    return body;
+  }
+  if (body is String) {
+    return textStream(body);
+  }
+  if (body is FixedArray<u8>) {
+    return bytesStream(body);
+  }
+  return null;
+}
+
+/**
+ * Wraps `app` as a `VirtualHttpClient` request handler, dispatching each
+ * `ClientRequest` directly through `app.handleRequest` in memory.
+ */
+export function appHandler(
+  app: App
+): (req: ClientRequest) => Future<Own<ClientResponse>> {
+  return async (clientRequest: ClientRequest): Future<Own<ClientResponse>> => {
+    let requestHeaders = new HashMap<String, GrowableArray<String>>();
+    clientRequest.forEachHeader((name, value) => {
+      let key = name.asciiLowerCase();
+      if (let (true, existing) = requestHeaders.get(key)) {
+        existing.push(value);
+      } else {
+        requestHeaders[key] = growable([value]);
+      }
+    });
+    let serverRequest = new Request(
+      clientRequest.url,
+      clientRequest.method,
+      requestHeaders,
+      bodyStreamOf(clientRequest.body)
+    );
+    let serverResponse = new Response();
+    await app.handleRequest(serverRequest, serverResponse);
+
+    let outHeaders = new GrowableArray<(String, String)>();
+    var hasContentType = false;
+    let contentType = serverResponse.contentTypeHeader;
+    if (contentType != null) {
+      outHeaders.push(('content-type', contentType));
+      hasContentType = true;
+    }
+    serverResponse.forEachHeader((name, value) => {
+      if (name == 'content-type') {
+        hasContentType = true;
+      }
+      outHeaders.push((name, value));
+    });
+
+    let body = serverResponse.body;
+    var clientBody: ClientBody = null;
+    if (body is String) {
+      if (!hasContentType) {
+        outHeaders.push(('content-type', 'text/plain; charset=utf-8'));
+      }
+      clientBody = body;
+    } else if (body is FixedArray<u8>) {
+      if (!hasContentType) {
+        outHeaders.push(('content-type', 'application/octet-stream'));
+      }
+      clientBody = body;
+    } else if (body is Stream<u8>) {
+      clientBody = body;
+    } else if (body is HTMLPartial) {
+      if (!hasContentType) {
+        outHeaders.push(('content-type', 'text/html; charset=utf-8'));
+      }
+      clientBody = htmlStream(body);
+    }
+
+    return new ClientResponse(serverResponse.statusCode, clientBody, outHeaders);
+  };
+}
+
+/**
+ * Creates a `VirtualHttpClient` backed by `app`, recording all requests and
+ * dispatching them in memory through `appHandler(app)`.
+ */
+export function appClient(app: App): VirtualHttpClient {
+  return new VirtualHttpClient().onRequest(appHandler(app));
+}

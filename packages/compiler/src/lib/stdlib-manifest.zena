@@ -194,19 +194,23 @@ export function buildStdlibConfig(stdlibRoot: String): PackageConfig {
   };
   exports["web-elements/host.zena"] = new ModuleExport(elementsHostVirtual, null, true);
 
-  // Virtual module: fetch → HTTP requests. `zena-js` goes through
-  // `@zena-lang/runtime`'s `fetch()` import; the component targets speak
-  // wasi:http through the bindings synthesized from the stdlib's WIT.
-  let fetchVirtual: HashMap<String, String> = {
-    "zena-js" => "fetch/host.zena",
-    "component" => "fetch/component.zena",
-    "zena-component" => "fetch/component.zena",
-  };
-  exports["fetch"] = new ModuleExport(fetchVirtual);
+  // Module: fetch → thin facade over `zena:http/client`.
+  exports["fetch"] = new ModuleExport(null, "fetch/index.zena");
 
-  // Module: http → HTTP server and client support, Express-like App and WASI
-  // HTTP handler.
+  // Module: http → HTTP server and client support (`zena:http/server` and
+  // `zena:http/client`, re-exported together from `zena:http`).
   exports["http"] = new ModuleExport(null, "http/index.zena");
+  exports["http/client"] = new ModuleExport(null, "http/client.zena");
+  exports["http/server"] = new ModuleExport(null, "http/server-index.zena");
+  let httpClientTransportVirtual: HashMap<String, String> = {
+    "core" => "http/client-transport-none.zena",
+    "js" => "http/client-transport-none.zena",
+    "zena-js" => "http/client-transport-js.zena",
+    "component" => "http/client-transport-wasi.zena",
+    "zena-component" => "http/client-transport-wasi.zena",
+  };
+  exports["http/client-transport.zena"] =
+      new ModuleExport(httpClientTransportVirtual, null, true);
   // Module: crypto → SHA-256, HMAC, HKDF and ECDSA, implemented in private
   // files under crypto/.
   exports["crypto"] = new ModuleExport(null, "crypto/index.zena");
