@@ -138,7 +138,7 @@ function currentReads() {
  * (docs/design/cancellation.md, "The cancel capability").
  */
 export class AsyncScope {
-  #parent: AsyncScope | null;
+  var #parent: AsyncScope | null;
   #reads: ReadObserver | null;
   var #cancelled: boolean = false;
   #children = new Array<AsyncScope>();
@@ -167,10 +167,33 @@ export class AsyncScope {
 
   #joinParent(): void {
     let p = this.#parent;
-    if (p != null) {
-      let parent = p;
-      parent.#children.push(this);
-      this.#cancelled = parent.#cancelled;
+    if (p == null) {
+      return;
+    }
+    if (rootScope != null && p == rootScope) {
+      // The root scope never cancels, so registering children on it
+      // would only retain them forever.
+      this.#parent = null;
+      return;
+    }
+    if (p.#cancelled) {
+      this.#cancelled = true;
+      this.#parent = null;
+      return;
+    }
+    p.#children.push(this);
+  }
+
+  #removeChild(child: AsyncScope): void {
+    let len = this.#children.length;
+    for (let i in 0..len) {
+      if (this.#children[i] == child) {
+        let last = this.#children.pop();
+        if (i < this.#children.length) {
+          this.#children[i] = last;
+        }
+        return;
+      }
     }
   }
 
@@ -206,12 +229,19 @@ export class AsyncScope {
       return;
     }
     this.#cancelled = true;
+    let p = this.#parent;
+    if (p != null) {
+      this.#parent = null;
+      p.#removeChild(this);
+    }
     // Wake every registered task, so a parked frame runs its next
     // checkpoint and observes the cancellation.
     while (this.#tasks.length > 0) {
       scheduleTask(this.#tasks.pop());
     }
-    for (let child in this.#children) {
+    while (this.#children.length > 0) {
+      let child = this.#children.pop();
+      child.#parent = null;
       child.[cancelScope]();
     }
   }

@@ -7,7 +7,7 @@ import {Completer, TaskGroup, drainMicrotasks} from 'zena:async';
 import {
   Op, TimeoutError, timeout, deadline, retry, fallback, hedge,
 } from 'zena:task';
-import { monotonic, milliseconds } from 'zena:time';
+import { monotonic, milliseconds, sleep } from 'zena:time';
 
 var log = '';
 var altRan = false;
@@ -169,5 +169,41 @@ export let tests = suite('task ops', () => {
     equal(await op(), 9);
     equal(calls, 2);
     equal(log, 'C');
+  });
+
+  test('timeout releases subtask handles across more than the store limit', async () => {
+    // Wasmtime's default store handle limit is 100,000. Exceeding it
+    // verifies that cancelled sleep subtasks are cancelled and dropped
+    // rather than leaked in the handle table.
+    let op = timeout(milliseconds(10000), () => Future.of(1));
+    var sum = 0;
+    for (let i in 0..100500) {
+      sum += await op();
+    }
+    equal(sum, 100500);
+  });
+
+  test('timeout inside a long-lived TaskGroup cleans up child scopes', async () => {
+    let group = new TaskGroup();
+    let total = await group.spawn(async (): Future<i32> => {
+      let op = timeout(milliseconds(10000), () => Future.of(1));
+      var sum = 0;
+      for (let i in 0..2000) {
+        sum += await op();
+      }
+      return sum;
+    });
+    equal(total, 2000);
+    group.cancel();
+    await group.join();
+  });
+
+  test('sleep in an already-cancelled TaskGroup cleans up its subtask', async () => {
+    let group = new TaskGroup();
+    group.cancel();
+    for (let i in 0..100) {
+      group.spawn(() => sleep(milliseconds(10000)));
+    }
+    await group.join();
   });
 });

@@ -55,14 +55,15 @@ export function sleep(d: Duration): Future<void> {
 /**
  * Waits for a host `wait-for` of `d`. When the waiting frame is
  * cancelled, as the loser of `zena:task`'s `timeout` is, the `finally`
- * runs on the cancellation's unwind and unjoins the subtask, so the
- * task does not wait for it before exiting.
+ * runs on the cancellation's unwind, cancelling and dropping the host
+ * subtask so neither the timer nor its handle outlives the frame.
  */
 async function sleepFor(d: Duration): Future<void> {
   let ns = d as i64;
   let packed = waitFor(ns as u64);
+  let done = awaitPacked(packed);
   try {
-    await awaitPacked(packed);
+    await done;
   } finally {
     cancelPacked(packed);
   }
