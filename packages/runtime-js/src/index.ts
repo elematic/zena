@@ -1046,6 +1046,18 @@ export function createWebHost(
         const value = (response as Response).headers.get(name);
         return value !== null ? writeZena(value) : null;
       },
+      response_headers: (response: unknown): [string, string][] => {
+        const entries: [string, string][] = [];
+        (response as Response).headers.forEach((value, name) => {
+          entries.push([name, value]);
+        });
+        return entries;
+      },
+      headers_length: (headers: [string, string][]): number => headers.length,
+      headers_name: (headers: [string, string][], index: number): unknown =>
+        writeZena(headers[index][0]),
+      headers_value: (headers: [string, string][], index: number): unknown =>
+        writeZena(headers[index][1]),
       response_text: hostAsync.wrap(
         (response: unknown) => (response as Response).text(),
         'string',

@@ -1,0 +1,316 @@
+/**
+ * Tests for `zena:http/client` (`ClientRequest`, `ClientResponse`, `HttpClient`,
+ * `VirtualHttpClient`, `HostHttpClient`, `fetch`) and `zena:http`'s in-memory
+ * `appHandler` / `appClient` bridge.
+ */
+
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isNull, isTrue} from 'zena:assert';
+import {HashMap} from 'zena:collections';
+import {StreamLimitError, StreamWriter, readAllText} from 'zena:stream';
+import {URL} from 'zena:url';
+import {
+  ClientRequest,
+  ClientResponse,
+  HttpClient,
+  VirtualHttpClient,
+  defaultClient,
+  fetch,
+  fetchWith,
+} from 'zena:http/client';
+import {App, HttpError, Router, Server, html} from 'zena:http/server';
+import {appClient, appHandler} from 'zena:http';
+
+export let tests = suite(
+  'zena:http/client',
+  () => {
+    test(
+      'ClientRequest parses URL, uppercases method, and handles multi-value headers',
+      () => {
+        let req = new ClientRequest(
+          'https://api.example.com/v1/items?limit=10',
+          {
+            method: 'post',
+            headers: [
+              ('Authorization', 'Bearer tok'),
+              ('X-Tag', 'one'),
+              ('x-tag', 'two')
+            ],
+            body: '{"name":"zena"}'
+          }
+        );
+
+        equal(req.method, 'POST');
+        equal(req.url.pathname, '/v1/items');
+        equal(req.url.search, '?limit=10');
+        equal(req.header('authorization') as String, 'Bearer tok');
+        equal(req.header('AUTHORIZATION') as String, 'Bearer tok');
+        isTrue(req.hasHeader('X-Tag'));
+        isFalse(req.hasHeader('x-missing'));
+        isNull(req.header('x-missing'));
+
+        let tags = req.getHeaders('x-tag');
+        equal(tags.length, 2);
+        equal(tags[0], 'one');
+        equal(tags[1], 'two');
+
+        req.setHeader('X-Tag', 'replaced');
+        equal(req.getHeaders('x-tag').length, 1);
+        equal(req.header('x-tag') as String, 'replaced');
+
+        req.appendHeader('x-tag', 'extra');
+        equal(req.getHeaders('x-tag').length, 2);
+
+        var visited = 0;
+        req.forEachHeader(
+          (name, value) => {
+            visited += 1;
+          }
+        );
+        equal(visited, 3);
+        equal(req.headerNames().length, 2);
+        equal(req.body as String, '{"name":"zena"}');
+      }
+    );
+
+    test(
+      'ClientRequest rejects invalid URL strings',
+      () => {
+        var threw = false;
+        try {
+          let _ = new ClientRequest('not a valid url');
+        } catch (e) {
+          threw = true;
+        };
+        isTrue(threw);
+      }
+    );
+
+    test(
+      'ClientResponse supports text, bytes, stream, json, headers, and limits',
+      async () => {
+        let jsonRes = new ClientResponse.json(
+          201,
+          '{"ok":true}',
+          [('X-Trace', 'abc'), ('Set-Cookie', 'a=1'), ('set-cookie', 'b=2')]
+        );
+        equal(jsonRes.status, 201);
+        isTrue(jsonRes.ok);
+        equal(jsonRes.header('content-type') as String, 'application/json');
+        equal(jsonRes.header('x-trace') as String, 'abc');
+        equal(jsonRes.getHeaders('set-cookie').length, 2);
+        equal(jsonRes.headerNames().length, 3);
+        equal(await jsonRes.text(), '{"ok":true}');
+
+        let errRes = new ClientResponse(404, 'nope');
+        isFalse(errRes.ok);
+        equal(await errRes.text(), 'nope');
+
+        // Byte body + limit enforcement
+        let raw = new FixedArray<u8>(5, 65 as u8); // "AAAAA"
+        let overLimit = new ClientResponse(200, raw);
+        var limitHit = 0 as i64;
+        try {
+          await overLimit.bytes(3 as i64);
+        } catch (e) {
+          if (e is StreamLimitError) {
+            limitHit = e.limit;
+          };
+        };
+        equal(limitHit, 3 as i64);
+
+        // Streaming body via body(): Stream<u8>
+        let writer = new StreamWriter<u8>();
+        let stream = writer.stream;
+        let streamRes = new ClientResponse(200, stream);
+        let writeTask = async () => {
+          await writer.writeAll('hello '.toBytes());
+          await writer.writeAll('stream'.toBytes());
+          writer.close();
+        };
+        writeTask();
+        let outStream = streamRes.body();
+        equal(await readAllText(outStream), 'hello stream');
+      }
+    );
+
+    test(
+      'VirtualHttpClient serves queued responses, records requests, and runs handlers',
+      async () => {
+        let mock = new VirtualHttpClient()
+          .enqueueJson(200, '{"step":1}', [('X-Req', '1')])
+          .enqueue(204)
+          .onRequestSync(
+            (req) => new ClientResponse(
+              200,
+              `dynamic:${req.method}:${req.url.pathname}`
+            )
+          );
+
+        let r1 = await fetchWith(
+          mock,
+          'https://example.com/first',
+          {
+            method: 'POST',
+            headers: [('X-Api-Key', 'secret')],
+            body: 'payload'
+          }
+        );
+        equal(r1.status, 200);
+        equal(r1.header('content-type') as String, 'application/json');
+        equal(r1.header('x-req') as String, '1');
+        equal(await r1.text(), '{"step":1}');
+
+        let r2 = await mock.send(
+          new ClientRequest('https://example.com/second', { method: 'DELETE' })
+        );
+        equal(r2.status, 204);
+        equal(await r2.text(), '');
+
+        let r3 = await fetchWith(mock, 'https://example.com/third');
+        equal(r3.status, 200);
+        equal(await r3.text(), 'dynamic:GET:/third');
+
+        equal(mock.requests.length, 3);
+        equal(mock.requests[0].method, 'POST');
+        equal(mock.requests[0].header('x-api-key') as String, 'secret');
+        equal(mock.requests[1].method, 'DELETE');
+        equal(mock.requests[2].url.pathname, '/third');
+
+        mock.reset();
+        equal(mock.requests.length, 0);
+      }
+    );
+
+    test(
+      'VirtualHttpClient throws when empty with no handler',
+      async () => {
+        let mock = new VirtualHttpClient();
+        var threw = false;
+        try {
+          await fetchWith(mock, 'https://example.com/unhandled');
+        } catch (e) {
+          threw = true;
+        };
+        isTrue(threw);
+      }
+    );
+
+    test(
+      'appClient dispatches directly to a zena:http/server App in memory',
+      async () => {
+        let app = new App();
+        let router = new Router();
+
+        router.get(
+          '/hello',
+          async (req, res, next) => {
+            res.setHeader('X-Greeting', 'hi');
+            res.appendHeader('Set-Cookie', 'c1=v1');
+            res.appendHeader('Set-Cookie', 'c2=v2');
+            res.body = 'Hello from App';
+          }
+        );
+
+        router.post(
+          '/echo',
+          async (req, res, next) => {
+            let auth = req.getHeader('authorization') ?? 'none';
+            let text = await req.text();
+            res.statusCode = 201;
+            res.type = 'application/json';
+            res.body = `{"auth":"${auth}","body":"${text}"}`;
+          }
+        );
+
+        router.get(
+          '/page',
+          async (req, res, next) => {
+            res.body = html`<p>${'Zena'}</p>`;
+          }
+        );
+
+        router.get(
+          '/boom',
+          async (req, res, next) => {
+            throw new HttpError(418, 'I am a teapot');
+          }
+        );
+
+        app.use(router.routes());
+
+        let client = appClient(app);
+
+        let r1 = await fetchWith(client, 'http://virtual.local/hello');
+        equal(r1.status, 200);
+        equal(r1.header('x-greeting') as String, 'hi');
+        equal(r1.header('content-type') as String, 'text/plain; charset=utf-8');
+        equal(r1.getHeaders('set-cookie').length, 2);
+        equal(await r1.text(), 'Hello from App');
+
+        let r2 = await fetchWith(
+          client,
+          'http://virtual.local/echo',
+          {
+            method: 'POST',
+            headers: [('Authorization', 'Bearer xyz')],
+            body: 'ping'
+          }
+        );
+        equal(r2.status, 201);
+        equal(r2.header('content-type') as String, 'application/json');
+        equal(await r2.text(), '{"auth":"Bearer xyz","body":"ping"}');
+
+        let r3 = await fetchWith(client, 'http://virtual.local/page');
+        equal(r3.status, 200);
+        equal(r3.header('content-type') as String, 'text/html; charset=utf-8');
+        equal(await r3.text(), '<p>Zena</p>');
+
+        let r4 = await fetchWith(client, 'http://virtual.local/boom');
+        equal(r4.status, 418);
+        equal(await r4.text(), 'I am a teapot');
+
+        equal(client.requests.length, 4);
+      }
+    );
+
+    test(
+      'HostHttpClient exposes all headers and streaming body over WASI',
+      async () => {
+        let app = new App();
+        app.use(
+          async (req, res, next) => {
+            res.setHeader('X-One', 'alpha');
+            res.appendHeader('X-Multi', 'first');
+            res.appendHeader('X-Multi', 'second');
+            res.body = 'streamed-over-wasi';
+          }
+        );
+        let server = new Server(app, 0 as u16);
+        server.start();
+        let url = `http://127.0.0.1:${server.port as i32}/test`;
+
+        let res = await fetchWith(defaultClient(), url);
+        equal(res.status, 200);
+        equal(res.header('x-one') as String, 'alpha');
+        let multi = res.getHeaders('x-multi');
+        equal(multi.length, 2);
+        equal(multi[0], 'first');
+        equal(multi[1], 'second');
+
+        let seen = new HashMap<String, String>();
+        res.forEachHeader(
+          (name, value) => {
+            seen[name] = value;
+          }
+        );
+        isTrue(seen.has('x-one'));
+        isTrue(seen.has('x-multi'));
+
+        let stream = res.body();
+        equal(await readAllText(stream), 'streamed-over-wasi');
+        server.close();
+      }
+    );
+  }
+);

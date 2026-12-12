@@ -1,0 +1,195 @@
+/**
+ * WASI 0.3 HTTP client transport (`wasi:http/client@0.3.0`) for `component`
+ * and `zena-component` targets.
+ */
+
+import { HashMap } from 'zena:collections';
+import { Completer, release } from 'zena:async';
+import { Disposable, Option, Own, Result, unit } from 'zena:core';
+import { Stream, bytesStream, readAllBytes, readAllText, textStream } from 'zena:stream';
+import {
+  Fields, Method, MethodConnect, MethodDelete, MethodGet, MethodHead,
+  MethodOptions, MethodOther, MethodPatch, MethodPost, MethodPut,
+  MethodTrace, Request as WireRequest, Response as WireResponse, ErrorCode, Scheme,
+  SchemeHTTP, SchemeHTTPS, SchemeOther, ErrorCodeDNSError,
+  ErrorCodeDNSTimeout, ErrorCodeDestinationNotFound,
+  ErrorCodeDestinationUnavailable, ErrorCodeConnectionRefused,
+  ErrorCodeConnectionTimeout, ErrorCodeConnectionTerminated,
+  ErrorCodeHTTPRequestURIInvalid, ErrorCodeInternalError, ErrorCodeDestinationIPProhibited
+} from 'wasi:http/types';
+import { send } from 'wasi:http/client';
+import { ClientRequest, appendHeaderEntry } from './client-types.zena';
+
+/**
+ * Transport-backed HTTP response wrapping `Own<wasi:http/types.Response>`.
+ */
+export resource class TransportResponse {
+  status: i32;
+  var #wire: Own<WireResponse> | null;
+
+  new(this.status, this.#wire);
+
+  header(name: String): String | null {
+    let wire = this.#wire;
+    if (wire == null) {
+      return null;
+    }
+    let values = wire.getHeaders().get(name);
+    return if (values.length == 0) null else String.fromBytes(values[0]);
+  }
+
+  hasHeader(name: String): boolean {
+    let wire = this.#wire;
+    if (wire == null) {
+      return false;
+    }
+    return wire.getHeaders().has(name);
+  }
+
+  copyHeaders(): HashMap<String, GrowableArray<String>> {
+    let headers = new HashMap<String, GrowableArray<String>>();
+    let wire = this.#wire;
+    if (wire != null) {
+      for (let (fieldName, fieldValueBytes) in wire.getHeaders().copyAll()) {
+        appendHeaderEntry(headers, fieldName, String.fromBytes(fieldValueBytes));
+      }
+    }
+    return headers;
+  }
+
+  async text(this: Own<this>, limit: i64 = -1 as i64): Future<String> {
+    let received = new Completer<Result<void, ErrorCode>>();
+    let text = await readAllText(this.#consumeBody(received.future), limit);
+    received.complete((true, unit()));
+    return text;
+  }
+
+  async bytes(this: Own<this>, limit: i64 = -1 as i64): Future<FixedArray<u8>> {
+    let received = new Completer<Result<void, ErrorCode>>();
+    let bytes = await readAllBytes(this.#consumeBody(received.future), limit);
+    received.complete((true, unit()));
+    return bytes;
+  }
+
+  body(this: Own<this>): Stream<u8> {
+    let received = Future.of<Result<void, ErrorCode>>((true, unit()));
+    return this.#consumeBody(received);
+  }
+
+  #consumeBody(this: Own<this>, received: Future<Result<void, ErrorCode>>): Stream<u8> {
+    let wire = this.#wire;
+    if (wire == null) {
+      throw new Error('zena:http: the response body has already been read');
+    }
+    let (body, trailers) = WireResponse.consumeBody(wire, received);
+    return body;
+  }
+
+  [Disposable.dispose](this: Own<this>): void {}
+}
+
+/** Sends `request` over `wasi:http/client`. */
+export async function transportSend(request: ClientRequest): Future<Own<TransportResponse>> {
+  let wireRequest = requestFor(request);
+  let sent = await send(wireRequest);
+  let wire = match (sent) {
+    case (true, let value): value
+    case (false, let error): throw new Error(`zena:http: ${describe(error)}: ${request.url.href}`)
+  };
+  let status = wire.getStatusCode() as i32;
+  return new TransportResponse(status, wire);
+}
+
+function requestFor(req: ClientRequest): Own<WireRequest> {
+  let target = req.url;
+  let fields = Fields.create();
+  req.forEachHeader((name, value) => {
+    if (let (false, err) = fields.append(name, value.toBytes())) {
+      throw new Error(`zena:http: invalid header: ${name}`);
+    }
+  });
+  var contents: Option<Stream<u8>> = none;
+  let body = req.body;
+  if (body != null) {
+    var bodyLength = -1;
+    if (body is String) {
+      bodyLength = body.length;
+      contents = some(textStream(body));
+    } else if (body is FixedArray<u8>) {
+      bodyLength = body.length;
+      contents = some(bytesStream(body));
+    } else if (body is Stream<u8>) {
+      contents = some(body);
+    }
+    if (bodyLength >= 0 && !fields.has('content-length')) {
+      if (let (false, err) = fields.append('content-length', `${bodyLength}`.toBytes())) {
+        throw new Error('zena:http: invalid header: content-length');
+      }
+    }
+  }
+  let trailers = Future.of<Result<Option<Own<Fields>>, ErrorCode>>((true, none));
+  let (request, transmitted) =
+      WireRequest.new_(fields, contents, trailers, none);
+  transmitted.[release]();
+  request.setMethod(methodOf(req.method));
+  request.setScheme(some(schemeOf(target.protocol)));
+  request.setAuthority(some(target.host()));
+  var path = target.pathname;
+  if (path == '') {
+    path = '/';
+  }
+  request.setPathWithQuery(some(path + target.search));
+  return request;
+}
+
+function methodOf(method: String): Method {
+  let upper = method.asciiUpperCase();
+  if (upper == 'GET') return new MethodGet();
+  if (upper == 'HEAD') return new MethodHead();
+  if (upper == 'POST') return new MethodPost();
+  if (upper == 'PUT') return new MethodPut();
+  if (upper == 'DELETE') return new MethodDelete();
+  if (upper == 'CONNECT') return new MethodConnect();
+  if (upper == 'OPTIONS') return new MethodOptions();
+  if (upper == 'TRACE') return new MethodTrace();
+  if (upper == 'PATCH') return new MethodPatch();
+  return new MethodOther(method);
+}
+
+function schemeOf(protocol: String): Scheme {
+  if (protocol == 'http:') {
+    return new SchemeHTTP();
+  }
+  if (protocol == 'https:') {
+    return new SchemeHTTPS();
+  }
+  return new SchemeOther(protocol.sliceBytes(0, protocol.length - 1));
+}
+
+function describe(code: ErrorCode): String {
+  if (code is ErrorCodeDNSError || code is ErrorCodeDNSTimeout ||
+      code is ErrorCodeDestinationNotFound) {
+    return 'the host could not be resolved';
+  }
+  if (code is ErrorCodeDestinationUnavailable ||
+      code is ErrorCodeConnectionRefused ||
+      code is ErrorCodeConnectionTimeout) {
+    return 'the server could not be reached';
+  }
+  if (code is ErrorCodeDestinationIPProhibited) {
+    return 'the host prohibits connecting to that address';
+  }
+  if (code is ErrorCodeConnectionTerminated) {
+    return 'the connection was closed before a response arrived';
+  }
+  if (code is ErrorCodeHTTPRequestURIInvalid) {
+    return 'the server rejected the request URI';
+  }
+  if (code is ErrorCodeInternalError) {
+    if (let (true, detail) = code.value) {
+      return 'the host reported: ' + detail;
+    }
+    return 'the host reported an internal error';
+  }
+  return 'the request failed';
+}

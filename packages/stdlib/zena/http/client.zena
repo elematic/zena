@@ -1,0 +1,406 @@
+/**
+ * HTTP client abstraction, target transport, and deterministic virtual client.
+ *
+ * Provides the mockable `HttpClient` interface, `ClientRequest` and
+ * `ClientResponse` types, an in-memory `VirtualHttpClient`, a target-backed
+ * `HostHttpClient` (`defaultClient`), and `fetch` / `fetchWith`.
+ *
+ * ## Examples
+ *
+ * ```zena
+ * import { fetchWith, HttpClient, VirtualHttpClient, defaultClient } from 'zena:http/client';
+ *
+ * async function loadStatus(client: HttpClient = defaultClient()): Future<String> {
+ *   let res = await fetchWith(client, 'https://example.com/status');
+ *   return await res.text();
+ * }
+ *
+ * let mock = new VirtualHttpClient().enqueueJson(200, '{"ok":true}');
+ * let text = await loadStatus(mock);
+ * ```
+ */
+
+import { HashMap } from 'zena:collections';
+import { Disposable, Own } from 'zena:core';
+import {
+  Stream, StreamLimitError, StreamWriter, bytesStream, readAllBytes,
+  readAllText, textStream
+} from 'zena:stream';
+import { URL } from 'zena:url';
+import {
+  ClientBody, ClientRequest, RequestInit, buildHeadersMap,
+  forEachHeaderEntry, getHeaderValue, getHeaderValues, headerNamesOf
+} from './client-types.zena';
+import { TransportResponse, transportSend } from './client-transport.zena';
+
+export { ClientBody, ClientRequest, RequestInit } from './client-types.zena';
+
+function emptyStream() {
+  let writer = new StreamWriter<u8>();
+  writer.close();
+  return writer.stream;
+}
+
+function withJsonContentType(headers: Array<(String, String)> | null) {
+  let out = new GrowableArray<(String, String)>();
+  var hasContentType = false;
+  if (headers != null) {
+    for (let (name, value) in headers) {
+      if (name.asciiLowerCase() == 'content-type') {
+        hasContentType = true;
+      }
+      out.push((name, value));
+    }
+  }
+  if (!hasContentType) {
+    out.push(('content-type', 'application/json'));
+  }
+  return out;
+}
+
+/**
+ * An HTTP client response: status, headers, and a consumable body.
+ *
+ * A resource class, held as `Own<ClientResponse>`. Reading the body consumes
+ * the response (`text`, `bytes`, `body`), so it is read at most once. Read
+ * `status`, `ok`, and any headers you need first. A response dropped unread
+ * releases its underlying transport handle or stops its body stream.
+ */
+export resource class ClientResponse {
+  /** The HTTP status code. */
+  status: i32;
+  var #transport: Own<TransportResponse> | null = null;
+  var #headers: HashMap<String, GrowableArray<String>> | null = null;
+  var #body: ClientBody = null;
+
+  /**
+   * Constructs an in-memory `ClientResponse` with `status`, optional `body`,
+   * and optional `(name, value)` header pairs.
+   */
+  new(
+    this.status,
+    this.#body = null,
+    headers: Array<(String, String)> | null = null
+  ) : #headers = buildHeadersMap(headers);
+
+  /**
+   * Constructs an in-memory JSON `ClientResponse` with
+   * `Content-Type: application/json` (unless already provided in `headers`).
+   */
+  new json(
+    this.status,
+    jsonBody: String,
+    headers: Array<(String, String)> | null = null
+  ) : #headers = buildHeadersMap(withJsonContentType(headers)),
+      #body = jsonBody;
+
+  /** Constructs a `ClientResponse` backed by a target transport response. */
+  new fromTransport(transport: Own<TransportResponse>)
+    : status = transport.status,
+      #transport = transport;
+
+  #ensureHeaders(): HashMap<String, GrowableArray<String>> {
+    let cached = this.#headers;
+    if (cached != null) {
+      return cached;
+    }
+    let transport = this.#transport;
+    let headers = if (transport != null) transport.copyHeaders()
+        else new HashMap<String, GrowableArray<String>>();
+    this.#headers = headers;
+    return headers;
+  }
+
+  /** True for a 2xx status, matching the web's `Response.ok`. */
+  ok: boolean {
+    get {
+      return this.status >= 200 && this.status < 300;
+    }
+  }
+
+  /**
+   * The first value of the response header `name`, or null when absent.
+   * Header lookup is case-insensitive.
+   */
+  header(name: String): String | null {
+    let cached = this.#headers;
+    if (cached != null) {
+      return getHeaderValue(cached, name);
+    }
+    let transport = this.#transport;
+    if (transport != null) {
+      return transport.header(name);
+    }
+    return null;
+  }
+
+  /** Returns all values of the response header `name`. */
+  getHeaders(name: String): Array<String> {
+    return getHeaderValues(this.#ensureHeaders(), name);
+  }
+
+  /** Returns true if the response header `name` is present. */
+  hasHeader(name: String): boolean {
+    let cached = this.#headers;
+    if (cached != null) {
+      return cached.has(name.asciiLowerCase());
+    }
+    let transport = this.#transport;
+    if (transport != null) {
+      return transport.hasHeader(name);
+    }
+    return false;
+  }
+
+  /** Returns all lowercase header names present on this response. */
+  headerNames(): Array<String> {
+    return headerNamesOf(this.#ensureHeaders());
+  }
+
+  /** Calls `fn(name, value)` for each header entry on this response. */
+  forEachHeader(fn: (name: String, value: String) => void): void {
+    forEachHeaderEntry(this.#ensureHeaders(), fn);
+  }
+
+  /**
+   * The response body, decoded as UTF-8 text. Consumes the response.
+   * With `limit >= 0`, a body longer than `limit` bytes fails with
+   * `StreamLimitError`.
+   */
+  async text(this: Own<this>, limit: i64 = -1 as i64): Future<String> {
+    let transport = this.#transport;
+    if (transport != null) {
+      return await transport.text(limit);
+    }
+    let b = this.#body;
+    this.#body = null;
+    if (b is String) {
+      if (limit >= (0 as i64) && (b.length as i64) > limit) {
+        throw new StreamLimitError(limit);
+      }
+      return b;
+    }
+    if (b is FixedArray<u8>) {
+      if (limit >= (0 as i64) && (b.length as i64) > limit) {
+        throw new StreamLimitError(limit);
+      }
+      return String.fromBytes(b);
+    }
+    if (b is Stream<u8>) {
+      return await readAllText(b, limit);
+    }
+    return '';
+  }
+
+  /**
+   * The response body's bytes, read up to `limit` as `text` reads.
+   * Consumes the response.
+   */
+  async bytes(this: Own<this>, limit: i64 = -1 as i64): Future<FixedArray<u8>> {
+    let transport = this.#transport;
+    if (transport != null) {
+      return await transport.bytes(limit);
+    }
+    let b = this.#body;
+    this.#body = null;
+    if (b is FixedArray<u8>) {
+      if (limit >= (0 as i64) && (b.length as i64) > limit) {
+        throw new StreamLimitError(limit);
+      }
+      return b;
+    }
+    if (b is String) {
+      let encoded = b.toBytes();
+      if (limit >= (0 as i64) && (encoded.length as i64) > limit) {
+        throw new StreamLimitError(limit);
+      }
+      return encoded;
+    }
+    if (b is Stream<u8>) {
+      return await readAllBytes(b, limit);
+    }
+    return new FixedArray<u8>(0, 0 as u8);
+  }
+
+  /** The response body as a byte stream. Consumes the response. */
+  body(this: Own<this>): Stream<u8> {
+    let transport = this.#transport;
+    if (transport != null) {
+      return transport.body();
+    }
+    let b = this.#body;
+    this.#body = null;
+    if (b is Stream<u8>) {
+      return b;
+    }
+    if (b is String) {
+      return textStream(b);
+    }
+    if (b is FixedArray<u8>) {
+      return bytesStream(b);
+    }
+    return emptyStream();
+  }
+
+  [Disposable.dispose](this: Own<this>): void {
+    let b = this.#body;
+    if (b is Stream<u8>) {
+      this.#body = null;
+      b.stop();
+    }
+  }
+}
+
+/**
+ * Injectable HTTP client interface.
+ *
+ * Implement this interface for custom transports (mocking, retries,
+ * authentication, logging, Service Workers, WebRTC, or in-memory routing).
+ */
+export interface HttpClient {
+  send(request: ClientRequest): Future<Own<ClientResponse>>;
+}
+
+/**
+ * HTTP client backed by the target's native transport (`wasi:http/client` on
+ * component targets, host `fetch()` on `zena-js`).
+ */
+export class HostHttpClient implements HttpClient {
+  async send(request: ClientRequest): Future<Own<ClientResponse>> {
+    let response = await transportSend(request);
+    return new ClientResponse.fromTransport(response);
+  }
+}
+
+var cachedDefaultClient: HostHttpClient | null = null;
+
+/**
+ * Returns the default host-backed `HttpClient` (created lazily so programs
+ * that only use `VirtualHttpClient` do not import host HTTP capabilities).
+ */
+export function defaultClient(): HttpClient {
+  let existing = cachedDefaultClient;
+  if (existing != null) {
+    return existing;
+  }
+  let created = new HostHttpClient();
+  cachedDefaultClient = created;
+  return created;
+}
+
+/**
+ * Sends an HTTP request to `url` using `client` and returns the
+ * `ClientResponse`. Unlike `fetch`, this does not reference `defaultClient`,
+ * so builds using only `VirtualHttpClient` stay free of host HTTP imports.
+ */
+export async function fetchWith(
+  client: HttpClient,
+  url: String | URL,
+  init: RequestInit = {}
+): Future<Own<ClientResponse>> {
+  let req = new ClientRequest(url, init);
+  return await client.send(req);
+}
+
+/**
+ * Sends an HTTP request to `url` using `defaultClient()` and returns the
+ * `ClientResponse`.
+ */
+export async function fetch(
+  url: String | URL,
+  init: RequestInit = {}
+): Future<Own<ClientResponse>> {
+  return await fetchWith(defaultClient(), url, init);
+}
+
+/** Queued response descriptor stored inside `VirtualHttpClient`. */
+class QueuedResponse(
+  status: i32,
+  body: ClientBody,
+  headers: Array<(String, String)> | null
+)
+
+/**
+ * Deterministic in-memory `HttpClient` for unit tests, offline demos, and
+ * in-process server dispatch.
+ *
+ * Records every sent `ClientRequest` in `requests`. Serves queued responses in
+ * FIFO order first, then falls back to an installed async or sync request
+ * handler if present.
+ */
+export class VirtualHttpClient implements HttpClient {
+  /** Every `ClientRequest` passed to `send()`, in call order. */
+  requests = new GrowableArray<ClientRequest>();
+  #queue = new GrowableArray<QueuedResponse>();
+  var #cursor = 0;
+  var #asyncHandler: ((req: ClientRequest) => Future<Own<ClientResponse>>) | null = null;
+  var #syncHandler: ((req: ClientRequest) => Own<ClientResponse>) | null = null;
+
+  /** Queues an in-memory response to be returned in FIFO order. */
+  enqueue(
+    status: i32,
+    body: ClientBody = null,
+    headers: Array<(String, String)> | null = null
+  ): VirtualHttpClient {
+    this.#queue.push(new QueuedResponse(status, body, headers));
+    return this;
+  }
+
+  /**
+   * Queues a JSON response with `Content-Type: application/json` (unless
+   * already present in `headers`).
+   */
+  enqueueJson(
+    status: i32,
+    jsonBody: String,
+    headers: Array<(String, String)> | null = null
+  ): VirtualHttpClient {
+    this.#queue.push(new QueuedResponse(status, jsonBody, withJsonContentType(headers)));
+    return this;
+  }
+
+  /** Installs an async handler invoked when the response queue is empty. */
+  onRequest(
+    handler: (req: ClientRequest) => Future<Own<ClientResponse>>
+  ): VirtualHttpClient {
+    this.#asyncHandler = handler;
+    this.#syncHandler = null;
+    return this;
+  }
+
+  /** Installs a synchronous handler invoked when the response queue is empty. */
+  onRequestSync(
+    handler: (req: ClientRequest) => Own<ClientResponse>
+  ): VirtualHttpClient {
+    this.#syncHandler = handler;
+    this.#asyncHandler = null;
+    return this;
+  }
+
+  /** Clears recorded requests and any remaining queued responses. */
+  reset(): void {
+    this.requests.clear();
+    this.#queue.clear();
+    this.#cursor = 0;
+  }
+
+  async send(request: ClientRequest): Future<Own<ClientResponse>> {
+    this.requests.push(request);
+    if (this.#cursor < this.#queue.length) {
+      let item = this.#queue[this.#cursor];
+      this.#cursor += 1;
+      return new ClientResponse(item.status, item.body, item.headers);
+    }
+    let asyncHandler = this.#asyncHandler;
+    if (asyncHandler != null) {
+      return await asyncHandler(request);
+    }
+    let syncHandler = this.#syncHandler;
+    if (syncHandler != null) {
+      return syncHandler(request);
+    }
+    throw new Error(
+      `VirtualHttpClient: no queued response or handler for ${request.method} ${request.url.href}`
+    );
+  }
+}
