@@ -625,6 +625,17 @@ export class CmAsyncRuntime {
         return ev.event;
       };
     }
+    if (name === 'subtask.cancel') {
+      return (subtask) => {
+        const rec = this.#subtasks.get(subtask);
+        if (rec) {
+          rec.cancelled = true;
+          if (rec.timer) clearTimeout(rec.timer);
+          if (rec.onCancel) rec.onCancel();
+        }
+        return 4; // RETURN_CANCELLED
+      };
+    }
     if (name === 'subtask.drop') {
       return (subtask) => {
         const rec = this.#subtasks.get(subtask);
