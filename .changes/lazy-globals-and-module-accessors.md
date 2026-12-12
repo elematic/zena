@@ -23,3 +23,9 @@
 ### Added
 
 - Document symbol outline support for top-level module accessor declarations.
+
+## wasm-web-ui
+
+### Changed
+
+- `readDefinitions` invokes exported `get:` element-definition getters before querying `webui_element_count()`, matching lazy-by-default module globals.
