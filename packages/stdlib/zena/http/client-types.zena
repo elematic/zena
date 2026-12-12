@@ -1,12 +1,16 @@
 /**
- * Shared HTTP client request types.
+ * Shared HTTP client request types and case-insensitive header helpers.
  *
  * Portable across every compilation target with no host or WASI imports.
  */
 
-import {HashMap} from 'zena:collections';
-import {Stream} from 'zena:stream';
-import {URL} from 'zena:url';
+import { HashMap } from 'zena:collections';
+import { growable } from 'zena:core';
+import { Stream } from 'zena:stream';
+import { URL } from 'zena:url';
+
+/** Shared empty string array returned when a header or header map is empty. */
+export let emptyStrings: ImmutableArray<String> = [];
 
 /**
  * Valid body representations for an HTTP client request or response.
@@ -22,8 +26,95 @@ export type RequestInit = {
   /** Request headers as `(name, value)` pairs, appended in order. */
   headers?: Array<(String, String)>,
   /** The request body, as UTF-8 text, bytes, a byte stream, or none when null or absent. */
-  body?: ClientBody
+  body?: ClientBody,
 };
+
+/** Appends `(name, value)` to a lowercase-keyed header map. */
+export function appendHeaderEntry(
+  headers: HashMap<String, GrowableArray<String>>,
+  name: String,
+  value: String
+): void {
+  let key = name.asciiLowerCase();
+  if (let (true, existing) = headers.get(key)) {
+    existing.push(value);
+  } else {
+    headers[key] = growable([value]);
+  }
+}
+
+/** Replaces all values for `name` in a lowercase-keyed header map. */
+export function setHeaderEntry(
+  headers: HashMap<String, GrowableArray<String>>,
+  name: String,
+  value: String
+): void {
+  headers[name.asciiLowerCase()] = growable([value]);
+}
+
+/** Builds a lowercase-keyed header map from `(name, value)` pairs. */
+export function buildHeadersMap(
+  pairs: Array<(String, String)> | null
+): HashMap<String, GrowableArray<String>> {
+  let headers = new HashMap<String, GrowableArray<String>>();
+  if (pairs != null) {
+    for (let (name, value) in pairs) {
+      appendHeaderEntry(headers, name, value);
+    }
+  }
+  return headers;
+}
+
+/** Returns the first value of `name` (case-insensitive), or null if absent. */
+export function getHeaderValue(
+  headers: HashMap<String, GrowableArray<String>>,
+  name: String
+): String | null {
+  if (let (true, values) = headers.get(name.asciiLowerCase())) {
+    if (values.length > 0) {
+      return values[0];
+    }
+  }
+  return null;
+}
+
+/** Returns all values of `name` (case-insensitive), or an empty array. */
+export function getHeaderValues(
+  headers: HashMap<String, GrowableArray<String>>,
+  name: String
+): Array<String> {
+  if (let (true, values) = headers.get(name.asciiLowerCase())) {
+    return values;
+  }
+  return emptyStrings;
+}
+
+/** Returns all lowercase header names present in `headers`. */
+export function headerNamesOf(
+  headers: HashMap<String, GrowableArray<String>>
+): Array<String> {
+  if (headers.size == 0) {
+    return emptyStrings;
+  }
+  let names = new GrowableArray<String>(headers.size);
+  for (let entry in headers) {
+    names.push(entry.key);
+  }
+  return names;
+}
+
+/** Calls `fn(name, value)` for every entry in `headers`. */
+export function forEachHeaderEntry(
+  headers: HashMap<String, GrowableArray<String>>,
+  fn: (name: String, value: String) => void
+): void {
+  for (let entry in headers) {
+    let name = entry.key;
+    for (let value in entry.value) {
+      fn(name, value);
+    }
+  }
+}
 
 function parseRequestUrl(url: String | URL) {
   if (url is URL) {
@@ -48,13 +139,14 @@ export class ClientRequest {
   method: String;
   /** The target URL. */
   url: URL;
-  #headers: HashMap<String, GrowableArray<String>> = new HashMap<String, GrowableArray<String>>();
+  #headers = new HashMap<String, GrowableArray<String>>();
   /** The request body, or null when the request has none. */
   var body: ClientBody;
 
-  new(url: String | URL, init: RequestInit = {}) : url = parseRequestUrl(
-    url
-  ), method = (if (let {method} = init) method else 'GET').asciiUpperCase(), body = if (let {body} = init) body else null {
+  new(url: String | URL, init: RequestInit = {})
+    : url = parseRequestUrl(url),
+      method = (if (let {method} = init) method else 'GET').asciiUpperCase(),
+      body = if (let {body} = init) body else null {
     if (let {headers} = init) {
       for (let (name, value) in headers) {
         this.appendHeader(name, value);
@@ -67,22 +159,12 @@ export class ClientRequest {
    * Header lookup is case-insensitive.
    */
   header(name: String): String | null {
-    let key = name.asciiLowerCase();
-    if (let (true, values) = this.#headers.get(key)) {
-      if (values.length > 0) {
-        return values[0];
-      }
-    }
-    return null;
+    return getHeaderValue(this.#headers, name);
   }
 
   /** Returns all values of the header `name`. */
   getHeaders(name: String): Array<String> {
-    let key = name.asciiLowerCase();
-    if (let (true, values) = this.#headers.get(key)) {
-      return values;
-    }
-    return new GrowableArray<String>(0);
+    return getHeaderValues(this.#headers, name);
   }
 
   /** Returns true if the header `name` is present. */
@@ -92,43 +174,21 @@ export class ClientRequest {
 
   /** Returns all lowercase header names present on this request. */
   headerNames(): Array<String> {
-    let names = new GrowableArray<String>(this.#headers.size);
-    for (let entry in this.#headers) {
-      names.push(entry.key);
-    }
-    return names;
+    return headerNamesOf(this.#headers);
   }
 
   /** Calls `fn(name, value)` for each header entry on this request. */
   forEachHeader(fn: (name: String, value: String) => void): void {
-    for (let entry in this.#headers) {
-      let name = entry.key;
-      let values = entry.value;
-      var i = 0;
-      while (i < values.length) {
-        fn(name, values[i]);
-        i += 1;
-      }
-    }
+    forEachHeaderEntry(this.#headers, fn);
   }
 
   /** Sets the header `name` to `value`, replacing any previous values. */
   setHeader(name: String, value: String): void {
-    let key = name.asciiLowerCase();
-    let values = new GrowableArray<String>(1);
-    values.push(value);
-    this.#headers[key] = values;
+    setHeaderEntry(this.#headers, name, value);
   }
 
   /** Appends `value` to the header `name` without removing previous values. */
   appendHeader(name: String, value: String): void {
-    let key = name.asciiLowerCase();
-    if (let (true, existing) = this.#headers.get(key)) {
-      existing.push(value);
-    } else {
-      let values = new GrowableArray<String>(1);
-      values.push(value);
-      this.#headers[key] = values;
-    }
+    appendHeaderEntry(this.#headers, name, value);
   }
 }

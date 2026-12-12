@@ -1,17 +1,17 @@
 /**
- * HTTP client abstraction, host transport, and deterministic virtual client.
+ * HTTP client abstraction, target transport, and deterministic virtual client.
  *
  * Provides the mockable `HttpClient` interface, `ClientRequest` and
  * `ClientResponse` types, an in-memory `VirtualHttpClient`, a target-backed
- * `HostHttpClient` (`defaultClient`), and the `fetch` convenience function.
+ * `HostHttpClient` (`defaultClient`), and `fetch` / `fetchWith`.
  *
  * ## Examples
  *
  * ```zena
- * import { fetch, HttpClient, VirtualHttpClient, defaultClient } from 'zena:http/client';
+ * import { fetchWith, HttpClient, VirtualHttpClient, defaultClient } from 'zena:http/client';
  *
- * async function loadStatus(client: HttpClient = defaultClient): Future<String> {
- *   let res = await fetch('https://example.com/status', {}, client);
+ * async function loadStatus(client: HttpClient = defaultClient()): Future<String> {
+ *   let res = await fetchWith(client, 'https://example.com/status');
  *   return await res.text();
  * }
  *
@@ -20,22 +20,20 @@
  * ```
  */
 
-import {HashMap} from 'zena:collections';
-import {Disposable, Own} from 'zena:core';
+import { HashMap } from 'zena:collections';
+import { Disposable, Own } from 'zena:core';
 import {
-  Stream,
-  StreamLimitError,
-  StreamWriter,
-  bytesStream,
-  readAllBytes,
-  readAllText,
-  textStream,
+  Stream, StreamLimitError, StreamWriter, bytesStream, readAllBytes,
+  readAllText, textStream
 } from 'zena:stream';
-import {URL} from 'zena:url';
-import {ClientBody, ClientRequest, RequestInit} from './client-types.zena';
-import {HostResponse, hostSend} from './client-host.zena';
+import { URL } from 'zena:url';
+import {
+  ClientBody, ClientRequest, RequestInit, buildHeadersMap,
+  forEachHeaderEntry, getHeaderValue, getHeaderValues, headerNamesOf
+} from './client-types.zena';
+import { TransportResponse, transportSend } from './client-transport.zena';
 
-export {ClientBody, ClientRequest, RequestInit} from './client-types.zena';
+export { ClientBody, ClientRequest, RequestInit } from './client-types.zena';
 
 function emptyStream() {
   let writer = new StreamWriter<u8>();
@@ -43,35 +41,18 @@ function emptyStream() {
   return writer.stream;
 }
 
-function buildHeadersMap(headers: Array<(String, String)> | null) {
-  let map = new HashMap<String, GrowableArray<String>>();
-  if (headers != null) {
-    for (let (name, value) in headers) {
-      let key = name.asciiLowerCase();
-      if (let (true, existing) = map.get(key)) {
-        existing.push(value);
-      } else {
-        let list = new GrowableArray<String>(1);
-        list.push(value);
-        map[key] = list;
-      }
-    }
-  }
-  return map;
-}
-
-function withJsonContentType(headers: Array<(String, String)> | null): Array<(String, String)> {
+function withJsonContentType(headers: Array<(String, String)> | null) {
   let out = new GrowableArray<(String, String)>();
-  var hasCt = false;
+  var hasContentType = false;
   if (headers != null) {
     for (let (name, value) in headers) {
       if (name.asciiLowerCase() == 'content-type') {
-        hasCt = true;
+        hasContentType = true;
       }
       out.push((name, value));
     }
   }
-  if (!hasCt) {
+  if (!hasContentType) {
     out.push(('content-type', 'application/json'));
   }
   return out;
@@ -83,33 +64,52 @@ function withJsonContentType(headers: Array<(String, String)> | null): Array<(St
  * A resource class, held as `Own<ClientResponse>`. Reading the body consumes
  * the response (`text`, `bytes`, `body`), so it is read at most once. Read
  * `status`, `ok`, and any headers you need first. A response dropped unread
- * releases its underlying host handle or stops its body stream.
+ * releases its underlying transport handle or stops its body stream.
  */
 export resource class ClientResponse {
   /** The HTTP status code. */
   status: i32;
-  var #host: Own<HostResponse> | null = null;
-  #headers: HashMap<String, GrowableArray<String>> | null = null;
+  var #transport: Own<TransportResponse> | null = null;
+  var #headers: HashMap<String, GrowableArray<String>> | null = null;
   var #body: ClientBody = null;
 
   /**
    * Constructs an in-memory `ClientResponse` with `status`, optional `body`,
    * and optional `(name, value)` header pairs.
    */
-  new(this.status, this.#body = null, headers: Array<(String, String)> | null = null) : #headers = buildHeadersMap(
-    headers
-  ) {}
+  new(
+    this.status,
+    this.#body = null,
+    headers: Array<(String, String)> | null = null
+  ) : #headers = buildHeadersMap(headers);
 
   /**
    * Constructs an in-memory JSON `ClientResponse` with
    * `Content-Type: application/json` (unless already provided in `headers`).
    */
-  new json(this.status, jsonBody: String, headers: Array<(String, String)> | null = null) : #headers = buildHeadersMap(
-    withJsonContentType(headers)
-  ), #body = jsonBody {}
+  new json(
+    this.status,
+    jsonBody: String,
+    headers: Array<(String, String)> | null = null
+  ) : #headers = buildHeadersMap(withJsonContentType(headers)),
+      #body = jsonBody;
 
-  /** Constructs a `ClientResponse` backed by a host transport response. */
-  new fromHost(host: Own<HostResponse>) : status = host.status, #host = host {}
+  /** Constructs a `ClientResponse` backed by a target transport response. */
+  new fromTransport(transport: Own<TransportResponse>)
+    : status = transport.status,
+      #transport = transport;
+
+  #ensureHeaders(): HashMap<String, GrowableArray<String>> {
+    let cached = this.#headers;
+    if (cached != null) {
+      return cached;
+    }
+    let transport = this.#transport;
+    let headers = if (transport != null) transport.copyHeaders()
+        else new HashMap<String, GrowableArray<String>>();
+    this.#headers = headers;
+    return headers;
+  }
 
   /** True for a 2xx status, matching the web's `Response.ok`. */
   ok: boolean {
@@ -123,86 +123,43 @@ export resource class ClientResponse {
    * Header lookup is case-insensitive.
    */
   header(name: String): String | null {
-    let host = this.#host;
-    if (host != null) {
-      return host.header(name);
+    let cached = this.#headers;
+    if (cached != null) {
+      return getHeaderValue(cached, name);
     }
-    let headers = this.#headers;
-    if (headers != null) {
-      if (let (true, values) = headers.get(name.asciiLowerCase())) {
-        if (values.length > 0) {
-          return values[0];
-        }
-      }
+    let transport = this.#transport;
+    if (transport != null) {
+      return transport.header(name);
     }
     return null;
   }
 
   /** Returns all values of the response header `name`. */
   getHeaders(name: String): Array<String> {
-    let host = this.#host;
-    if (host != null) {
-      return host.getHeaders(name);
-    }
-    let headers = this.#headers;
-    if (headers != null) {
-      if (let (true, values) = headers.get(name.asciiLowerCase())) {
-        return values;
-      }
-    }
-    return new GrowableArray<String>(0);
+    return getHeaderValues(this.#ensureHeaders(), name);
   }
 
   /** Returns true if the response header `name` is present. */
   hasHeader(name: String): boolean {
-    let host = this.#host;
-    if (host != null) {
-      return host.hasHeader(name);
+    let cached = this.#headers;
+    if (cached != null) {
+      return cached.has(name.asciiLowerCase());
     }
-    let headers = this.#headers;
-    if (headers != null) {
-      return headers.has(name.asciiLowerCase());
+    let transport = this.#transport;
+    if (transport != null) {
+      return transport.hasHeader(name);
     }
     return false;
   }
 
   /** Returns all lowercase header names present on this response. */
   headerNames(): Array<String> {
-    let host = this.#host;
-    if (host != null) {
-      return host.headerNames();
-    }
-    let headers = this.#headers;
-    if (headers == null) {
-      return new GrowableArray<String>(0);
-    }
-    let names = new GrowableArray<String>(headers.size);
-    for (let entry in headers) {
-      names.push(entry.key);
-    }
-    return names;
+    return headerNamesOf(this.#ensureHeaders());
   }
 
   /** Calls `fn(name, value)` for each header entry on this response. */
   forEachHeader(fn: (name: String, value: String) => void): void {
-    let host = this.#host;
-    if (host != null) {
-      host.forEachHeader(fn);
-      return;
-    }
-    let headers = this.#headers;
-    if (headers == null) {
-      return;
-    }
-    for (let entry in headers) {
-      let name = entry.key;
-      let values = entry.value;
-      var i = 0;
-      while (i < values.length) {
-        fn(name, values[i]);
-        i += 1;
-      }
-    }
+    forEachHeaderEntry(this.#ensureHeaders(), fn);
   }
 
   /**
@@ -211,20 +168,20 @@ export resource class ClientResponse {
    * `StreamLimitError`.
    */
   async text(this: Own<this>, limit: i64 = -1 as i64): Future<String> {
-    let host = this.#host;
-    if (host != null) {
-      return await host.text(limit);
+    let transport = this.#transport;
+    if (transport != null) {
+      return await transport.text(limit);
     }
     let b = this.#body;
     this.#body = null;
     if (b is String) {
-      if (limit >= 0 as i64 && b.length as i64 > limit) {
+      if (limit >= (0 as i64) && (b.length as i64) > limit) {
         throw new StreamLimitError(limit);
       }
       return b;
     }
     if (b is FixedArray<u8>) {
-      if (limit >= 0 as i64 && b.length as i64 > limit) {
+      if (limit >= (0 as i64) && (b.length as i64) > limit) {
         throw new StreamLimitError(limit);
       }
       return String.fromBytes(b);
@@ -240,21 +197,21 @@ export resource class ClientResponse {
    * Consumes the response.
    */
   async bytes(this: Own<this>, limit: i64 = -1 as i64): Future<FixedArray<u8>> {
-    let host = this.#host;
-    if (host != null) {
-      return await host.bytes(limit);
+    let transport = this.#transport;
+    if (transport != null) {
+      return await transport.bytes(limit);
     }
     let b = this.#body;
     this.#body = null;
     if (b is FixedArray<u8>) {
-      if (limit >= 0 as i64 && b.length as i64 > limit) {
+      if (limit >= (0 as i64) && (b.length as i64) > limit) {
         throw new StreamLimitError(limit);
       }
       return b;
     }
     if (b is String) {
       let encoded = b.toBytes();
-      if (limit >= 0 as i64 && encoded.length as i64 > limit) {
+      if (limit >= (0 as i64) && (encoded.length as i64) > limit) {
         throw new StreamLimitError(limit);
       }
       return encoded;
@@ -267,9 +224,9 @@ export resource class ClientResponse {
 
   /** The response body as a byte stream. Consumes the response. */
   body(this: Own<this>): Stream<u8> {
-    let host = this.#host;
-    if (host != null) {
-      return host.body();
+    let transport = this.#transport;
+    if (transport != null) {
+      return transport.body();
     }
     let b = this.#body;
     this.#body = null;
@@ -305,13 +262,13 @@ export interface HttpClient {
 }
 
 /**
- * HTTP client backed by the target host (`wasi:http/client` on component
- * targets, host `fetch()` on `zena-js`).
+ * HTTP client backed by the target's native transport (`wasi:http/client` on
+ * component targets, host `fetch()` on `zena-js`).
  */
 export class HostHttpClient implements HttpClient {
   async send(request: ClientRequest): Future<Own<ClientResponse>> {
-    let hostResp = await hostSend(request);
-    return new ClientResponse.fromHost(hostResp);
+    let response = await transportSend(request);
+    return new ClientResponse.fromTransport(response);
   }
 }
 
@@ -336,7 +293,11 @@ export function defaultClient(): HttpClient {
  * `ClientResponse`. Unlike `fetch`, this does not reference `defaultClient`,
  * so builds using only `VirtualHttpClient` stay free of host HTTP imports.
  */
-export async function fetchWith(client: HttpClient, url: String | URL, init: RequestInit = {}): Future<Own<ClientResponse>> {
+export async function fetchWith(
+  client: HttpClient,
+  url: String | URL,
+  init: RequestInit = {}
+): Future<Own<ClientResponse>> {
   let req = new ClientRequest(url, init);
   return await client.send(req);
 }
@@ -345,12 +306,19 @@ export async function fetchWith(client: HttpClient, url: String | URL, init: Req
  * Sends an HTTP request to `url` using `defaultClient()` and returns the
  * `ClientResponse`.
  */
-export async function fetch(url: String | URL, init: RequestInit = {}): Future<Own<ClientResponse>> {
+export async function fetch(
+  url: String | URL,
+  init: RequestInit = {}
+): Future<Own<ClientResponse>> {
   return await fetchWith(defaultClient(), url, init);
 }
 
 /** Queued response descriptor stored inside `VirtualHttpClient`. */
-class QueuedResponse(status: i32, body: ClientBody, headers: Array<(String, String)> | null)
+class QueuedResponse(
+  status: i32,
+  body: ClientBody,
+  headers: Array<(String, String)> | null
+)
 
 /**
  * Deterministic in-memory `HttpClient` for unit tests, offline demos, and
@@ -369,7 +337,11 @@ export class VirtualHttpClient implements HttpClient {
   var #syncHandler: ((req: ClientRequest) => Own<ClientResponse>) | null = null;
 
   /** Queues an in-memory response to be returned in FIFO order. */
-  enqueue(status: i32, body: ClientBody = null, headers: Array<(String, String)> | null = null): VirtualHttpClient {
+  enqueue(
+    status: i32,
+    body: ClientBody = null,
+    headers: Array<(String, String)> | null = null
+  ): VirtualHttpClient {
     this.#queue.push(new QueuedResponse(status, body, headers));
     return this;
   }
@@ -378,22 +350,28 @@ export class VirtualHttpClient implements HttpClient {
    * Queues a JSON response with `Content-Type: application/json` (unless
    * already present in `headers`).
    */
-  enqueueJson(status: i32, jsonBody: String, headers: Array<(String, String)> | null = null): VirtualHttpClient {
-    this.#queue.push(
-      new QueuedResponse(status, jsonBody, withJsonContentType(headers))
-    );
+  enqueueJson(
+    status: i32,
+    jsonBody: String,
+    headers: Array<(String, String)> | null = null
+  ): VirtualHttpClient {
+    this.#queue.push(new QueuedResponse(status, jsonBody, withJsonContentType(headers)));
     return this;
   }
 
   /** Installs an async handler invoked when the response queue is empty. */
-  onRequest(handler: (req: ClientRequest) => Future<Own<ClientResponse>>): VirtualHttpClient {
+  onRequest(
+    handler: (req: ClientRequest) => Future<Own<ClientResponse>>
+  ): VirtualHttpClient {
     this.#asyncHandler = handler;
     this.#syncHandler = null;
     return this;
   }
 
   /** Installs a synchronous handler invoked when the response queue is empty. */
-  onRequestSync(handler: (req: ClientRequest) => Own<ClientResponse>): VirtualHttpClient {
+  onRequestSync(
+    handler: (req: ClientRequest) => Own<ClientResponse>
+  ): VirtualHttpClient {
     this.#syncHandler = handler;
     this.#asyncHandler = null;
     return this;

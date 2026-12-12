@@ -3,115 +3,42 @@
  * and `zena-component` targets.
  */
 
-import {HashMap} from 'zena:collections';
-import {Completer, release} from 'zena:async';
-import {Disposable, Option, Own, Result, unit} from 'zena:core';
+import { HashMap } from 'zena:collections';
+import { Completer, release } from 'zena:async';
+import { Disposable, Option, Own, Result, unit } from 'zena:core';
+import { Stream, bytesStream, readAllBytes, readAllText, textStream } from 'zena:stream';
 import {
-  Stream,
-  bytesStream,
-  readAllBytes,
-  readAllText,
-  textStream,
-} from 'zena:stream';
-import {
-  Fields,
-  Method,
-  MethodConnect,
-  MethodDelete,
-  MethodGet,
-  MethodHead,
-  MethodOptions,
-  MethodOther,
-  MethodPatch,
-  MethodPost,
-  MethodPut,
-  MethodTrace,
-  Request as WireRequest,
-  Response as WireResponse,
-  ErrorCode,
-  Scheme,
-  SchemeHTTP,
-  SchemeHTTPS,
-  SchemeOther,
-  ErrorCodeDNSError,
-  ErrorCodeDNSTimeout,
-  ErrorCodeDestinationNotFound,
-  ErrorCodeDestinationUnavailable,
-  ErrorCodeConnectionRefused,
-  ErrorCodeConnectionTimeout,
-  ErrorCodeConnectionTerminated,
-  ErrorCodeHTTPRequestURIInvalid,
-  ErrorCodeInternalError,
-  ErrorCodeDestinationIPProhibited,
+  Fields, Method, MethodConnect, MethodDelete, MethodGet, MethodHead,
+  MethodOptions, MethodOther, MethodPatch, MethodPost, MethodPut,
+  MethodTrace, Request as WireRequest, Response as WireResponse, ErrorCode, Scheme,
+  SchemeHTTP, SchemeHTTPS, SchemeOther, ErrorCodeDNSError,
+  ErrorCodeDNSTimeout, ErrorCodeDestinationNotFound,
+  ErrorCodeDestinationUnavailable, ErrorCodeConnectionRefused,
+  ErrorCodeConnectionTimeout, ErrorCodeConnectionTerminated,
+  ErrorCodeHTTPRequestURIInvalid, ErrorCodeInternalError, ErrorCodeDestinationIPProhibited
 } from 'wasi:http/types';
-import {send} from 'wasi:http/client';
-import {ClientRequest} from './client-types.zena';
+import { send } from 'wasi:http/client';
+import { ClientRequest, appendHeaderEntry } from './client-types.zena';
 
 /**
- * Host-backed HTTP response wrapping `Own<wasi:http/types.Response>`.
+ * Transport-backed HTTP response wrapping `Own<wasi:http/types.Response>`.
  */
-export resource class HostResponse {
+export resource class TransportResponse {
   status: i32;
   var #wire: Own<WireResponse> | null;
-  var #headers: HashMap<String, GrowableArray<String>> | null = null;
 
-  new(this.status, this.#wire: Own<WireResponse>) {}
-
-  #ensureHeaders(): HashMap<String, GrowableArray<String>> {
-    let cached = this.#headers;
-    if (cached != null) {
-      return cached;
-    }
-    let map = new HashMap<String, GrowableArray<String>>();
-    let wire = this.#wire;
-    if (wire != null) {
-      let fields = wire.getHeaders();
-      for (let (fieldName, fieldValueBytes) in fields.copyAll()) {
-        let key = fieldName.asciiLowerCase();
-        let val = String.fromBytes(fieldValueBytes);
-        if (let (true, existing) = map.get(key)) {
-          existing.push(val);
-        } else {
-          let list = new GrowableArray<String>(1);
-          list.push(val);
-          map[key] = list;
-        }
-      }
-    }
-    this.#headers = map;
-    return map;
-  }
+  new(this.status, this.#wire);
 
   header(name: String): String | null {
-    let cached = this.#headers;
-    if (cached != null) {
-      if (let (true, values) = cached.get(name.asciiLowerCase())) {
-        return if (values.length > 0) values[0] else null;
-      }
-      return null;
-    }
     let wire = this.#wire;
     if (wire == null) {
       return null;
     }
-    let headers = wire.getHeaders();
-    let values = headers.get(name);
+    let values = wire.getHeaders().get(name);
     return if (values.length == 0) null else String.fromBytes(values[0]);
   }
 
-  getHeaders(name: String): Array<String> {
-    let headers = this.#ensureHeaders();
-    if (let (true, values) = headers.get(name.asciiLowerCase())) {
-      return values;
-    }
-    return new GrowableArray<String>(0);
-  }
-
   hasHeader(name: String): boolean {
-    let cached = this.#headers;
-    if (cached != null) {
-      return cached.has(name.asciiLowerCase());
-    }
     let wire = this.#wire;
     if (wire == null) {
       return false;
@@ -119,26 +46,15 @@ export resource class HostResponse {
     return wire.getHeaders().has(name);
   }
 
-  headerNames(): Array<String> {
-    let headers = this.#ensureHeaders();
-    let names = new GrowableArray<String>(headers.size);
-    for (let entry in headers) {
-      names.push(entry.key);
-    }
-    return names;
-  }
-
-  forEachHeader(fn: (name: String, value: String) => void): void {
-    let headers = this.#ensureHeaders();
-    for (let entry in headers) {
-      let name = entry.key;
-      let values = entry.value;
-      var i = 0;
-      while (i < values.length) {
-        fn(name, values[i]);
-        i += 1;
+  copyHeaders(): HashMap<String, GrowableArray<String>> {
+    let headers = new HashMap<String, GrowableArray<String>>();
+    let wire = this.#wire;
+    if (wire != null) {
+      for (let (fieldName, fieldValueBytes) in wire.getHeaders().copyAll()) {
+        appendHeaderEntry(headers, fieldName, String.fromBytes(fieldValueBytes));
       }
     }
+    return headers;
   }
 
   async text(this: Own<this>, limit: i64 = -1 as i64): Future<String> {
@@ -173,29 +89,25 @@ export resource class HostResponse {
 }
 
 /** Sends `request` over `wasi:http/client`. */
-export async function hostSend(request: ClientRequest): Future<Own<HostResponse>> {
-  let wireReq = requestFor(request);
-  let sent = await send(wireReq);
+export async function transportSend(request: ClientRequest): Future<Own<TransportResponse>> {
+  let wireRequest = requestFor(request);
+  let sent = await send(wireRequest);
   let wire = match (sent) {
     case (true, let value): value
-    case (false, let error): throw new Error(
-      `zena:http: ${describe(error)}: ${request.url.href}`
-    )
+    case (false, let error): throw new Error(`zena:http: ${describe(error)}: ${request.url.href}`)
   };
   let status = wire.getStatusCode() as i32;
-  return new HostResponse(status, wire);
+  return new TransportResponse(status, wire);
 }
 
 function requestFor(req: ClientRequest): Own<WireRequest> {
   let target = req.url;
   let fields = Fields.create();
-  req.forEachHeader(
-    (name, value) => {
-      if (let (false, err) = fields.append(name, value.toBytes())) {
-        throw new Error(`zena:http: invalid header: ${name}`);
-      }
+  req.forEachHeader((name, value) => {
+    if (let (false, err) = fields.append(name, value.toBytes())) {
+      throw new Error(`zena:http: invalid header: ${name}`);
     }
-  );
+  });
   var contents: Option<Stream<u8>> = none;
   let body = req.body;
   if (body != null) {
@@ -210,23 +122,14 @@ function requestFor(req: ClientRequest): Own<WireRequest> {
       contents = some(body);
     }
     if (bodyLength >= 0 && !fields.has('content-length')) {
-      if (let (false, err) = fields.append(
-        'content-length',
-        `${bodyLength}`.toBytes()
-      )) {
+      if (let (false, err) = fields.append('content-length', `${bodyLength}`.toBytes())) {
         throw new Error('zena:http: invalid header: content-length');
       }
     }
   }
-  let trailers = Future.of<Result<Option<Own<Fields>>, ErrorCode>>(
-    (true, none)
-  );
-  let (request, transmitted) = WireRequest.new_(
-    fields,
-    contents,
-    trailers,
-    none
-  );
+  let trailers = Future.of<Result<Option<Own<Fields>>, ErrorCode>>((true, none));
+  let (request, transmitted) =
+      WireRequest.new_(fields, contents, trailers, none);
   transmitted.[release]();
   request.setMethod(methodOf(req.method));
   request.setScheme(some(schemeOf(target.protocol)));
@@ -264,14 +167,13 @@ function schemeOf(protocol: String): Scheme {
 }
 
 function describe(code: ErrorCode): String {
-  if (code is ErrorCodeDNSError
-    || code is ErrorCodeDNSTimeout
-    || code is ErrorCodeDestinationNotFound) {
+  if (code is ErrorCodeDNSError || code is ErrorCodeDNSTimeout ||
+      code is ErrorCodeDestinationNotFound) {
     return 'the host could not be resolved';
   }
-  if (code is ErrorCodeDestinationUnavailable
-    || code is ErrorCodeConnectionRefused
-    || code is ErrorCodeConnectionTimeout) {
+  if (code is ErrorCodeDestinationUnavailable ||
+      code is ErrorCodeConnectionRefused ||
+      code is ErrorCodeConnectionTimeout) {
     return 'the server could not be reached';
   }
   if (code is ErrorCodeDestinationIPProhibited) {

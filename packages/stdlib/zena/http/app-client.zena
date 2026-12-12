@@ -3,18 +3,15 @@
  * `HttpClient` / `VirtualHttpClient` handler, with no sockets or WASI calls.
  */
 
-import {HashMap} from 'zena:collections';
-import {Own} from 'zena:core';
-import {Stream, bytesStream, textStream} from 'zena:stream';
-import {App} from './app.zena';
-import {Request} from './request.zena';
-import {Response} from './response.zena';
-import {HTMLPartial, htmlStream} from './html.zena';
+import { HashMap } from 'zena:collections';
+import { Own, growable } from 'zena:core';
+import { Stream, bytesStream, textStream } from 'zena:stream';
+import { App } from './app.zena';
+import { Request } from './request.zena';
+import { Response } from './response.zena';
+import { HTMLPartial, htmlStream } from './html.zena';
 import {
-  ClientBody,
-  ClientRequest,
-  ClientResponse,
-  VirtualHttpClient,
+  ClientBody, ClientRequest, ClientResponse, VirtualHttpClient
 } from './client.zena';
 
 function bodyStreamOf(body: ClientBody): Stream<u8> | null {
@@ -34,68 +31,64 @@ function bodyStreamOf(body: ClientBody): Stream<u8> | null {
  * Wraps `app` as a `VirtualHttpClient` request handler, dispatching each
  * `ClientRequest` directly through `app.handleRequest` in memory.
  */
-export function appHandler(app: App): (req: ClientRequest) => Future<Own<ClientResponse>> {
-  return async (clientReq: ClientRequest): Future<Own<ClientResponse>> => {
-    let reqHeaders = new HashMap<String, GrowableArray<String>>();
-    clientReq.forEachHeader(
-      (name, value) => {
-        let key = name.asciiLowerCase();
-        if (let (true, existing) = reqHeaders.get(key)) {
-          existing.push(value);
-        } else {
-          let list = new GrowableArray<String>(1);
-          list.push(value);
-          reqHeaders[key] = list;
-        }
+export function appHandler(
+  app: App
+): (req: ClientRequest) => Future<Own<ClientResponse>> {
+  return async (clientRequest: ClientRequest): Future<Own<ClientResponse>> => {
+    let requestHeaders = new HashMap<String, GrowableArray<String>>();
+    clientRequest.forEachHeader((name, value) => {
+      let key = name.asciiLowerCase();
+      if (let (true, existing) = requestHeaders.get(key)) {
+        existing.push(value);
+      } else {
+        requestHeaders[key] = growable([value]);
       }
+    });
+    let serverRequest = new Request(
+      clientRequest.url,
+      clientRequest.method,
+      requestHeaders,
+      bodyStreamOf(clientRequest.body)
     );
-    let serverReq = new Request(
-      clientReq.url,
-      clientReq.method,
-      reqHeaders,
-      bodyStreamOf(clientReq.body)
-    );
-    let serverRes = new Response();
-    await app.handleRequest(serverReq, serverRes);
+    let serverResponse = new Response();
+    await app.handleRequest(serverRequest, serverResponse);
 
     let outHeaders = new GrowableArray<(String, String)>();
-    var hasCt = false;
-    let ct = serverRes.contentTypeHeader;
-    if (ct != null) {
-      outHeaders.push(('content-type', ct));
-      hasCt = true;
+    var hasContentType = false;
+    let contentType = serverResponse.contentTypeHeader;
+    if (contentType != null) {
+      outHeaders.push(('content-type', contentType));
+      hasContentType = true;
     }
-    serverRes.forEachHeader(
-      (name, value) => {
-        if (name == 'content-type') {
-          hasCt = true;
-        }
-        outHeaders.push((name, value));
+    serverResponse.forEachHeader((name, value) => {
+      if (name == 'content-type') {
+        hasContentType = true;
       }
-    );
+      outHeaders.push((name, value));
+    });
 
-    let body = serverRes.body;
+    let body = serverResponse.body;
     var clientBody: ClientBody = null;
     if (body is String) {
-      if (!hasCt) {
+      if (!hasContentType) {
         outHeaders.push(('content-type', 'text/plain; charset=utf-8'));
       }
       clientBody = body;
     } else if (body is FixedArray<u8>) {
-      if (!hasCt) {
+      if (!hasContentType) {
         outHeaders.push(('content-type', 'application/octet-stream'));
       }
       clientBody = body;
     } else if (body is Stream<u8>) {
       clientBody = body;
     } else if (body is HTMLPartial) {
-      if (!hasCt) {
+      if (!hasContentType) {
         outHeaders.push(('content-type', 'text/html; charset=utf-8'));
       }
       clientBody = htmlStream(body);
     }
 
-    return new ClientResponse(serverRes.statusCode, clientBody, outHeaders);
+    return new ClientResponse(serverResponse.statusCode, clientBody, outHeaders);
   };
 }
 
