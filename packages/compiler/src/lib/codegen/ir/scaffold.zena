@@ -296,6 +296,21 @@ function synthStringFromShared(wasm: WasmModule, func: WasmFunction) {
   }
   let b = new IrBuilder();
   let params = entryOf(b, func);
+  let initBlock = b.newBlock();
+  let useBlock = b.newBlock();
+  let curShared = b.emit(IrOp.global_get, shared.type, -1,
+      b.addRef(new IrRefGlobal(shared)));
+  let isNull = b.emit(IrOp.ref_is_null, new ValTypeI32(), curShared, -1);
+  b.brIf(isNull, initBlock, new Array<i32>(), useBlock, new Array<i32>());
+  b.switchTo(initBlock);
+  let byteArr = wasm.getByteArrayType();
+  let zero = i32c(b, 0);
+  let len = i32c(b, wasm.sharedStringsLength);
+  let bytes = b.arrayNewData(zero, len, wasm.sharedStringsDataIdx,
+      b.addRef(new IrRefType(byteArr)), new ValTypeRef(byteArr) as ValType);
+  b.emitVoid(IrOp.global_set, bytes, b.addRef(new IrRefGlobal(shared)));
+  b.br(useBlock, new Array<i32>());
+  b.switchTo(useBlock);
   let args = new Array<i32>();
   for (let f in lay.st.fields) {
     let fname = if (f.name != null) f.name as String else '';

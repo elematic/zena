@@ -2,11 +2,11 @@ import {
   Referrer, ReachabilityContext, SpecializerInterface,
 } from './context.zena';
 import { SemanticModel, memberKeyOf } from '../../semantic-model.zena';
-import { Type, ClassType, InterfaceType, FunctionType, TypeParameterType, VoidType, BooleanType, I32Type, MethodInfo, FieldInfo, FunctionDeclInfo, AnyRefType, RecordType, releaseMemberOf, synthesizedRelease } from '../../types.zena';
+import { Type, ClassType, InterfaceType, FunctionType, TypeParameterType, VoidType, BooleanType, I32Type, MethodInfo, FieldInfo, FunctionDeclInfo, AnyRefType, RecordType, releaseMemberOf, synthesizedRelease, isNullableType } from '../../types.zena';
 import {
   Node, ClassDeclaration, FieldDefinition, MethodDefinition, hasEnsuresClause, AccessorDeclaration, SetterInfo, VariableDeclaration, FunctionDeclaration, IdentifierPattern, Decorator, decoratorStringArg, Identifier, SymbolPropertyName, MemberExpression, TypeParameter, SealedVariant, InterfaceDeclaration, Expression, MixinDeclaration, BlockStatement, SuperInitializer, isSymbolFieldDeclaration,
 } from '../../ast.zena';
-import { WasmStruct, WasmField, WasmGlobal, WasmFunction, ClassCodegenInfo } from '../wasm-module.zena';
+import { WasmStruct, WasmField, WasmGlobal, WasmFunction, ClassCodegenInfo, isWasmConstGlobalInit, singletonClassOfConstNew } from '../wasm-module.zena';
 import {
   ValType, ValTypeVoid, ValTypeI32, ValTypeRefNull, ValTypeAnyRef, ValTypeRef, ValTypeStructRef, ValTypeFuncRef,
 } from '../wasm.zena';
@@ -133,8 +133,22 @@ export final class Specializer implements SpecializerInterface {
       };
       let vType = typeToValType(this.pass.wasm, fType as Type);
       let initExp: Expression | null = if (member.value != null) { member.value as Expression } else { null };
-      this.pass.wasm.globals.push(
-          new WasmGlobal(name, fieldName, vType, true, initExp, null, model));
+      let isConstInit = isWasmConstGlobalInit(initExp, vType);
+      let isVar = member.mutability == 'var';
+      let singletonCt = if (!isVar && !isConstInit) singletonClassOfConstNew(initExp, fType) else null;
+      let wg = new WasmGlobal(
+          name, fieldName, vType, isVar || (!isConstInit && singletonCt == null),
+          if (singletonCt != null) null else initExp, null, model);
+      wg.isLetBinding = !isVar;
+      if (singletonCt != null) {
+        this.instantiateClassType(singletonCt, model);
+        wg.initSingletonStruct = singletonCt;
+        wg.type = vType;
+      }
+      this.pass.wasm.globals.push(wg);
+      if (!isConstInit && singletonCt == null) {
+        this.pass.wasm.ensureLazyGlobalGetter(wg, fType != null && isNullableType(fType));
+      }
     }
   }
 

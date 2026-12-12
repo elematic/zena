@@ -14,7 +14,7 @@ import { findDeclaration, collectValueExports, isArrayIntrinsic } from '../looku
  * variable assigned anywhere in the loop.
  */
 import {
-  Node, Statement, Expression, FunctionExpression, BlockStatement, UsingStatement, ShieldedStatement, ReturnStatement, YieldStatement, BreakStatement, ContinueStatement, IfStatement, WhileStatement, ExpressionStatement, VariableDeclaration, BinaryExpression, UnaryExpression, AssignmentExpression, Identifier, NumberLiteral, BooleanLiteral, IdentifierPattern, BindingPattern, CallExpression, IfExpression, AsExpression, ForStatement, ForInStatement, IndexExpression, TemplateLiteral, NullLiteral, StringLiteral, NewExpression, MemberExpression, MethodDefinition, ThisExpression, Parameter, ClassDeclaration, MixinDeclaration, FieldDefinition, FieldInitializer, SuperInitializer, TypeAnnotation, AccessorDeclaration, SetterInfo, MatchExpression, LiteralPattern, TupleLiteral, EnumDeclaration, getMemberPropertyName, IsExpression, RangeExpression, PipelineExpression, PipePlaceholder, SuperExpression, ArrayLiteral, RecordLiteral, MapLiteral, ThrowExpression, TryExpression, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ImportDeclaration, ImportSpecifier, Module, SpreadElement, LetPatternCondition, TuplePattern, ArrayPattern, RestPattern, PropertyAssignment, SealedVariant, RecordPattern, BindingProperty, AwaitExpression, SymbolPropertyName, ContractClause, ContractKind, isOldCallee, MethodSignature,
+  Node, Statement, Expression, FunctionExpression, BlockStatement, UsingStatement, ShieldedStatement, ReturnStatement, YieldStatement, BreakStatement, ContinueStatement, IfStatement, WhileStatement, ExpressionStatement, VariableDeclaration, BinaryExpression, UnaryExpression, AssignmentExpression, Identifier, NumberLiteral, BooleanLiteral, IdentifierPattern, BindingPattern, CallExpression, IfExpression, AsExpression, ForStatement, ForInStatement, IndexExpression, TemplateLiteral, NullLiteral, StringLiteral, NewExpression, MemberExpression, MethodDefinition, ThisExpression, Parameter, ClassDeclaration, MixinDeclaration, FieldDefinition, FieldInitializer, SuperInitializer, TypeAnnotation, AccessorDeclaration, ModuleAccessorDeclaration, SetterInfo, MatchExpression, LiteralPattern, TupleLiteral, EnumDeclaration, getMemberPropertyName, IsExpression, RangeExpression, PipelineExpression, PipePlaceholder, SuperExpression, ArrayLiteral, RecordLiteral, MapLiteral, ThrowExpression, TryExpression, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ImportDeclaration, ImportSpecifier, Module, SpreadElement, LetPatternCondition, TuplePattern, ArrayPattern, RestPattern, PropertyAssignment, SealedVariant, RecordPattern, BindingProperty, AwaitExpression, SymbolPropertyName, ContractClause, ContractKind, isOldCallee, MethodSignature,
   hasOptionalChainStep, isMethodCallStep, isOptionalPostfixStep, postfixStepTarget, samePostfixChain,
 } from '../../ast.zena';
 import {
@@ -1359,6 +1359,29 @@ function lowerFunctionOrThrow(wasm: WasmModule, func: WasmFunction): IrBody {
       let lowerer = new FunctionLowerer(wasm, func);
       return handOverMade(wasm, func, lowerer.lowerStart());
     }
+    if (func.lazyGlobal != null) {
+      let lowerer = new FunctionLowerer(wasm, func);
+      return handOverMade(wasm, func, lowerer.lowerLazyGlobalGetter(func.lazyGlobal as WasmGlobal));
+    }
+    if (func.lazyDestructuredDecl != null) {
+      let lowerer = new FunctionLowerer(wasm, func);
+      return handOverMade(wasm, func, lowerer.lowerLazyDestructuredInit(
+          func.lazyDestructuredDecl as VariableDeclaration,
+          func.lazyDestructuredFlag as WasmGlobal));
+    }
+    if (func.globalExportGetterTarget != null) {
+      let lowerer = new FunctionLowerer(wasm, func);
+      return handOverMade(wasm, func, lowerer.lowerGlobalExportGetter(func.globalExportGetterTarget as WasmGlobal));
+    }
+    if (func.globalExportSetterTarget != null) {
+      let lowerer = new FunctionLowerer(wasm, func);
+      return handOverMade(wasm, func, lowerer.lowerGlobalExportSetter(func.globalExportSetterTarget as WasmGlobal));
+    }
+    if (func.moduleAccessorDecl != null) {
+      let lowerer = new FunctionLowerer(wasm, func);
+      return handOverMade(wasm, func, lowerer.lowerModuleAccessor(
+          func.moduleAccessorDecl as ModuleAccessorDeclaration, func.isModuleAccessorSetter));
+    }
     // Named module-scaffold helpers ($stringCreate & co.): fixed
     // shapes synthesized instruction-for-instruction from streaming's
     // generators.
@@ -2627,7 +2650,7 @@ export final class FunctionLowerer {
    * by value, then the record's fat pointer with the shape's vtable —
    * streaming's __start shape, field for field.
    */
-  #lowerNamespaceImportInit(g: WasmGlobal): void {
+  #lowerNamespaceImportInit(g: WasmGlobal): i32 {
     let spec = g.namespaceImport as ImportSpecifier;
     let moduleModel = g.model;
     let parentNode = moduleModel.getParent(spec);
@@ -2683,9 +2706,18 @@ export final class FunctionLowerer {
               new ValTypeRef(closureStruct) as ValType,
               this.b.pushArgList(this.#twoValues(funcVal, nullCtx)),
               this.b.addRef(new IrRefType(closureStruct)));
+        } else if (let (true, getter) = this.wasm.moduleAccessorGetters.get(sym.id)) {
+          value = this.b.callFunc(this.b.addRef(new IrRefFunc(getter)),
+              this.#noArgs(), getter.signature.returns[0]);
         } else if (let (true, tg) = this.wasm.globalMap.get(sym.id)) {
-          value = this.b.emit(IrOp.global_get, tg.type, -1,
-              this.b.addRef(new IrRefGlobal(tg)));
+          if (tg.lazyGetter != null) {
+            let lg = tg.lazyGetter as WasmFunction;
+            value = this.b.callFunc(this.b.addRef(new IrRefFunc(lg)),
+                this.#noArgs(), lg.signature.returns[0]);
+          } else {
+            value = this.b.emit(IrOp.global_get, tg.type, -1,
+                this.b.addRef(new IrRefGlobal(tg)));
+          }
         } else {
           value = this.b.emit(IrOp.ref_null, field.type, -1, -1);
         }
@@ -2703,6 +2735,171 @@ export final class FunctionLowerer {
         this.b.addRef(new IrRefGlobal(dispatch.vtableGlobal)));
     this.b.emitVoid(IrOp.global_set, packed,
         this.b.addRef(new IrRefGlobal(g)));
+    return packed;
+  }
+
+  /**
+   * Lazy initializer/getter for a module-level global, static field,
+   * destructured global binding, or namespace import.
+   */
+  lowerLazyGlobalGetter(g: WasmGlobal): IrBody {
+    let entry = this.b.newBlock();
+    this.b.switchTo(entry);
+    let retVt = this.func.signature.returns[0];
+
+    if (g.isDestructuredInit) {
+      let flag = g.lazyInitFlag as WasmGlobal;
+      let initFn = g.lazyDestructuredInitFunc as WasmFunction;
+      let initBlock = this.b.newBlock();
+      let doneBlock = this.b.newBlock();
+      let flagVal = this.b.emit(IrOp.global_get, flag.type, -1,
+          this.b.addRef(new IrRefGlobal(flag)));
+      let isUninit = this.b.emit(IrOp.i32_eqz, new ValTypeI32(), flagVal, -1);
+      this.b.brIf(isUninit, initBlock, this.#noArgs(), doneBlock, this.#noArgs());
+      this.b.switchTo(initBlock);
+      this.b.callFunc(this.b.addRef(new IrRefFunc(initFn)), this.#noArgs(), null);
+      this.b.br(doneBlock, this.#noArgs());
+      this.b.switchTo(doneBlock);
+      let raw = this.b.emit(IrOp.global_get, g.type, -1,
+          this.b.addRef(new IrRefGlobal(g)));
+      this.b.ret(this.#reassertNonNull(raw, retVt));
+      return this.b.finish();
+    }
+
+    if (g.lazyInitFlag == null) {
+      // Non-null reference sentinel: null means uninitialized.
+      let initBlock = this.b.newBlock();
+      let hitBlock = this.b.newBlock();
+      let doneBlock = this.b.newBlock();
+      let resParam = this.b.blockParam(doneBlock, retVt);
+
+      let cur = this.b.emit(IrOp.global_get, g.type, -1,
+          this.b.addRef(new IrRefGlobal(g)));
+      let isNull = this.b.emit(IrOp.ref_is_null, new ValTypeI32(), cur, -1);
+      this.b.brIf(isNull, initBlock, this.#noArgs(), hitBlock, this.#noArgs());
+
+      this.b.switchTo(hitBlock);
+      let nonNull = this.#reassertNonNull(cur, retVt);
+      this.b.br(doneBlock, this.#oneArg(nonNull));
+
+      this.b.switchTo(initBlock);
+      this.#cx().reachable = true;
+      var computed = -1;
+      if (g.namespaceImport != null) {
+        computed = this.#lowerNamespaceImportInit(g);
+      } else {
+        computed = this.#lowerExpressionCtx(g.initExpr as Expression, retVt);
+        if (this.#cx().reachable) {
+          if (!isValSubtype(this.#valueType(computed), g.type)) {
+            this.#failConformance(computed, g.type, 'lazy global init type');
+          }
+          this.b.emitVoid(IrOp.global_set, computed,
+              this.b.addRef(new IrRefGlobal(g)));
+        }
+      }
+      if (this.#cx().reachable) {
+        this.b.br(doneBlock, this.#oneArg(this.#reassertNonNull(computed, retVt)));
+      }
+
+      this.b.switchTo(doneBlock);
+      this.b.ret(resParam);
+      return this.b.finish();
+    }
+
+    // Companion i32 init flag: 0 = uninitialized, 1 = initialized.
+    let flag = g.lazyInitFlag as WasmGlobal;
+    let initBlock = this.b.newBlock();
+    let doneBlock = this.b.newBlock();
+    let flagVal = this.b.emit(IrOp.global_get, flag.type, -1,
+        this.b.addRef(new IrRefGlobal(flag)));
+    let isUninit = this.b.emit(IrOp.i32_eqz, new ValTypeI32(), flagVal, -1);
+    this.b.brIf(isUninit, initBlock, this.#noArgs(), doneBlock, this.#noArgs());
+
+    this.b.switchTo(initBlock);
+    this.#cx().reachable = true;
+    let computed = this.#lowerExpressionCtx(g.initExpr as Expression, g.type);
+    if (this.#cx().reachable) {
+      if (!isValSubtype(this.#valueType(computed), g.type)) {
+        this.#failConformance(computed, g.type, 'lazy global init type');
+      }
+      this.b.emitVoid(IrOp.global_set, computed,
+          this.b.addRef(new IrRefGlobal(g)));
+      let one = this.b.constI32(1, new ValTypeI32());
+      this.b.emitVoid(IrOp.global_set, one,
+          this.b.addRef(new IrRefGlobal(flag)));
+      this.b.br(doneBlock, this.#noArgs());
+    }
+
+    this.b.switchTo(doneBlock);
+    let raw = this.b.emit(IrOp.global_get, g.type, -1,
+        this.b.addRef(new IrRefGlobal(g)));
+    this.b.ret(this.#reassertNonNull(raw, retVt));
+    return this.b.finish();
+  }
+
+  /** Shared lazy initializer for a destructured top-level `let`/`var`. */
+  lowerLazyDestructuredInit(vd: VariableDeclaration, flag: WasmGlobal): IrBody {
+    let entry = this.b.newBlock();
+    this.b.switchTo(entry);
+    let one = this.b.constI32(1, new ValTypeI32());
+    this.b.emitVoid(IrOp.global_set, one, this.b.addRef(new IrRefGlobal(flag)));
+    this.#lowerDestructuredGlobalInit(vd, this.func.model);
+    if (this.#cx().reachable) {
+      this.b.retVoid();
+    }
+    return this.b.finish();
+  }
+
+  /** Synthesized `get:<name>` export wrapper for a Wasm-const global. */
+  lowerGlobalExportGetter(g: WasmGlobal): IrBody {
+    let entry = this.b.newBlock();
+    this.b.switchTo(entry);
+    let retVt = this.func.signature.returns[0];
+    let raw = this.b.emit(IrOp.global_get, g.type, -1,
+        this.b.addRef(new IrRefGlobal(g)));
+    this.b.ret(this.#reassertNonNull(raw, retVt));
+    return this.b.finish();
+  }
+
+  /** Synthesized `set:<name>` export wrapper for a mutable `export var`. */
+  lowerGlobalExportSetter(g: WasmGlobal): IrBody {
+    let entry = this.b.newBlock();
+    this.b.switchTo(entry);
+    let paramVal = this.b.blockParam(entry, this.func.signature.params[0]);
+    this.b.emitVoid(IrOp.global_set, paramVal,
+        this.b.addRef(new IrRefGlobal(g)));
+    if (g.lazyInitFlag != null) {
+      let one = this.b.constI32(1, new ValTypeI32());
+      this.b.emitVoid(IrOp.global_set, one,
+          this.b.addRef(new IrRefGlobal(g.lazyInitFlag as WasmGlobal)));
+    }
+    this.b.retVoid();
+    return this.b.finish();
+  }
+
+  /** Top-level `ModuleAccessorDeclaration` getter or setter body. */
+  lowerModuleAccessor(acc: ModuleAccessorDeclaration, isSetter: boolean): IrBody {
+    let entry = this.b.newBlock();
+    this.b.switchTo(entry);
+    if (!isSetter) {
+      let body = acc.getter as BlockStatement;
+      this.#lowerStatement(body as Statement);
+      if (this.#cx().reachable) {
+        this.b.unreachable();
+      }
+      return this.b.finish();
+    }
+    let si = acc.setter as SetterInfo;
+    let paramVal = this.b.blockParam(entry, this.func.signature.params[0]);
+    let paramSym = this.func.model.resolveDeclaration(si.param);
+    if (paramSym != null) {
+      this.#cx().env[paramSym.id] = paramVal;
+    }
+    this.#lowerStatement(si.body as Statement);
+    if (this.#cx().reachable) {
+      this.b.retVoid();
+    }
+    return this.b.finish();
   }
 
   lowerStart(): IrBody {
@@ -8702,10 +8899,20 @@ export final class FunctionLowerer {
         // NO_VALUE here keeps it away from #valueType.
         return NO_VALUE;
       }
-      // Module-level globals read via global.get; the checked type of
-      // the identifier reasserts non-nullness where the global's wasm
-      // type is a nullable ref.
+      // Top-level module accessor getter.
+      if (let (true, getter) = this.wasm.moduleAccessorGetters.get(resolved.id)) {
+        let call = this.b.callFunc(this.b.addRef(new IrRefFunc(getter)),
+            this.#noArgs(), getter.signature.returns[0]);
+        return this.#reassertNonNull(call, this.#exprValType(ident));
+      }
+      // Module-level globals read via lazy getter (when non-const) or direct global.get.
       if (let (true, g) = this.wasm.globalMap.get(resolved.id)) {
+        if (g.lazyGetter != null) {
+          let lg = g.lazyGetter as WasmFunction;
+          let call = this.b.callFunc(this.b.addRef(new IrRefFunc(lg)),
+              this.#noArgs(), lg.signature.returns[0]);
+          return this.#reassertNonNull(call, this.#exprValType(ident));
+        }
         let globalRef = this.b.addRef(new IrRefGlobal(g));
         let raw = this.b.emit(IrOp.global_get, g.type, -1, globalRef);
         return this.#reassertNonNull(raw, this.#exprValType(ident));
@@ -10088,8 +10295,14 @@ export final class FunctionLowerer {
     if (assign.operator == null) {
       value = this.#lowerExpressionCtx(assign.value, g.type);
     } else {
-      let current = this.b.emit(IrOp.global_get, g.type, -1,
-          this.b.addRef(new IrRefGlobal(g)));
+      let current = if (g.lazyGetter != null) {
+        let lg = g.lazyGetter as WasmFunction;
+        this.b.callFunc(this.b.addRef(new IrRefFunc(lg)),
+            this.#noArgs(), lg.signature.returns[0])
+      } else {
+        this.b.emit(IrOp.global_get, g.type, -1,
+            this.b.addRef(new IrRefGlobal(g)))
+      };
       value = this.#combineCompound(current, assign, member as Expression);
     }
     if (!isValSubtype(this.#valueType(value), g.type)) {
@@ -10097,6 +10310,11 @@ export final class FunctionLowerer {
     }
     this.b.emitVoid(IrOp.global_set, value,
         this.b.addRef(new IrRefGlobal(g)));
+    if (g.lazyInitFlag != null) {
+      let one = this.b.constI32(1, new ValTypeI32());
+      this.b.emitVoid(IrOp.global_set, one,
+          this.b.addRef(new IrRefGlobal(g.lazyInitFlag as WasmGlobal)));
+    }
     return value;
   }
 
@@ -10139,14 +10357,21 @@ export final class FunctionLowerer {
     if (g == null) {
       this.#bail('static member not found');
     }
-    let raw = this.b.emit(IrOp.global_get, g.type, -1,
-        this.b.addRef(new IrRefGlobal(g)));
+    let raw = if (g.lazyGetter != null) {
+      let lg = g.lazyGetter as WasmFunction;
+      this.b.callFunc(this.b.addRef(new IrRefFunc(lg)),
+          this.#noArgs(), lg.signature.returns[0])
+    } else {
+      this.b.emit(IrOp.global_get, g.type, -1,
+          this.b.addRef(new IrRefGlobal(g)))
+    };
+    let rawVt = this.#valueType(raw);
     let want = this.#exprValType(member);
-    if (valTypeEquals(g.type, want)) {
+    if (valTypeEquals(rawVt, want)) {
       return this.#reassertNonNull(raw, want);
     }
-    if (isRefValType(want) && isRefValType(g.type)) {
-      if (isValSubtype(g.type, want)) {
+    if (isRefValType(want) && isRefValType(rawVt)) {
+      if (isValSubtype(rawVt, want)) {
         return this.#reassertNonNull(raw, want);
       }
       return this.b.emit(IrOp.ref_cast, want, raw, this.b.internType(want));
@@ -12145,8 +12370,14 @@ export final class FunctionLowerer {
     if (assign.operator == null) {
       value = this.#lowerExpressionCtx(assign.value, g.type);
     } else {
-      let readRef = this.b.addRef(new IrRefGlobal(g));
-      let current = this.b.emit(IrOp.global_get, g.type, -1, readRef);
+      let current = if (g.lazyGetter != null) {
+        let lg = g.lazyGetter as WasmFunction;
+        this.b.callFunc(this.b.addRef(new IrRefFunc(lg)),
+            this.#noArgs(), lg.signature.returns[0])
+      } else {
+        let readRef = this.b.addRef(new IrRefGlobal(g));
+        this.b.emit(IrOp.global_get, g.type, -1, readRef)
+      };
       value = this.#combineCompound(current, assign, assign.left);
     }
     if (!isValSubtype(this.#valueType(value), g.type)) {
@@ -12154,6 +12385,29 @@ export final class FunctionLowerer {
     }
     let writeRef = this.b.addRef(new IrRefGlobal(g));
     this.b.emitVoid(IrOp.global_set, value, writeRef);
+    if (g.lazyInitFlag != null) {
+      let one = this.b.constI32(1, new ValTypeI32());
+      this.b.emitVoid(IrOp.global_set, one,
+          this.b.addRef(new IrRefGlobal(g.lazyInitFlag as WasmGlobal)));
+    }
+    return value;
+  }
+
+  #lowerModuleAccessorAssign(assign: AssignmentExpression, symId: SymbolId, setter: WasmFunction): i32 {
+    let paramVt = setter.signature.params[0];
+    var value = -1;
+    if (assign.operator == null) {
+      value = this.#lowerExpressionCtx(assign.value, paramVt);
+    } else {
+      let getter = this.wasm.moduleAccessorGetters[symId];
+      let current = this.b.callFunc(this.b.addRef(new IrRefFunc(getter)),
+          this.#noArgs(), getter.signature.returns[0]);
+      value = this.#combineCompound(current, assign, assign.left);
+    }
+    if (!isValSubtype(this.#valueType(value), paramVt)) {
+      this.#failConformance(value, paramVt, 'module accessor write type');
+    }
+    this.b.callFunc(this.b.addRef(new IrRefFunc(setter)), this.#oneArg(value), null);
     return value;
   }
 
@@ -13366,6 +13620,9 @@ export final class FunctionLowerer {
     }
     let resolved = sym.resolveTarget();
     if (!this.#cx().env.has(resolved.id)) {
+      if (let (true, setter) = this.wasm.moduleAccessorSetters.get(resolved.id)) {
+        return this.#lowerModuleAccessorAssign(assign, resolved.id, setter);
+      }
       if (let (true, g) = this.wasm.globalMap.get(resolved.id)) {
         return this.#lowerGlobalAssign(assign, g);
       }

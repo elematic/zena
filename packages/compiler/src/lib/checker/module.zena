@@ -3,11 +3,11 @@ import { growable } from 'zena:core';
 import {
   AccessorDeclaration, ArrayPattern, AsPattern, AssignmentPattern,
   BindingPattern, ClassDeclaration, DeclareFunction, EnumDeclaration, ExportAllDeclaration,
-  ExportFromDeclaration, FunctionDeclaration, FunctionExpression,
+  ExportFromDeclaration, FunctionDeclaration, FunctionExpression, ModuleAccessorDeclaration,
   IdentifierPattern, ImportDeclaration, InterfaceDeclaration,
   MixinDeclaration, Module, Node, Pattern, RecordPattern, RestPattern,
   SetterInfo, SourceLocation, Statement, SymbolDeclaration, TuplePattern,
-  TypeAliasDeclaration, VariableDeclaration
+  TypeAliasDeclaration, TypeAnnotation, VariableDeclaration
 } from '../ast.zena';
 import {
   AnyRefType, ArrayType, ExternRefType, FunctionType, I32Type, Type,
@@ -18,6 +18,7 @@ import { Diagnostic, DiagnosticCode } from '../diagnostics.zena';
 import { Symbol, SymbolId } from '../scope/symbol.zena';
 import { ModuleExports, ScopeResult } from '../scope/scope-builder.zena';
 import { nowMs, performance } from '../time.zena';
+import { resolveTypeAnnotation } from './annotations.zena';
 import {
   checkClassBodies, checkDeferredClassMember, registerClassDeclaration
 } from './classes.zena';
@@ -253,10 +254,15 @@ export function checkCyclicImportRules(
     return;
   }
   if (!origin.isFunctionBinding) {
-    ctx.error(
-      "Cyclic import of value '" + importedName +
-        "': module-level bindings cannot cross an import cycle (the exporting module's initializers have not run)",
-      DiagnosticCode.CyclicImport, spec.loc);
+    // Module-level values are initialized lazily on first read, so there is no
+    // eager init-order hazard across cycle back edges; only an unannotated
+    // binding inside a re-checked cycle needs an explicit type annotation.
+    if (!origin.hasFullSignature && originRechecked) {
+      ctx.error(
+        "Cyclic import of value '" + importedName +
+          "': a value crossing an import cycle needs an explicit type annotation",
+        DiagnosticCode.CyclicImport, spec.loc);
+    }
   } else if (!origin.hasFullSignature && originRechecked) {
     ctx.error(
       "Cyclic import of '" + importedName +
@@ -365,6 +371,26 @@ function checkTopLevelStatement(
         ctx.exitSymbolReferrer(symId);
       } else {
         checkStatement(ctx, fd);
+      }
+    }
+    case ModuleAccessorDeclaration as acc: {
+      let sym = ctx.model.resolveDeclaration(acc as Node);
+      if (deferred != null) {
+        let d = deferred;
+        if (sym != null) { d.addGlobal(sym.id, stmt); }
+        d.addGlobalNode(acc as Node, stmt);
+        if (acc.setter != null) {
+          d.addGlobalNode(acc.setter as Node, stmt);
+        }
+        return;
+      }
+      if (sym != null) {
+        let symId = sym.id;
+        ctx.enterSymbolReferrer(symId);
+        checkStatement(ctx, acc);
+        ctx.exitSymbolReferrer(symId);
+      } else {
+        checkStatement(ctx, acc);
       }
     }
     // Everything else: variable declarations, expression statements, etc.
@@ -685,6 +711,25 @@ export function beginModule(
         registerTypeAliasDeclaration(ctx, ta);
       }
       case DeclareFunction as df: { checkDeclareFunction(ctx, df); }
+      case ModuleAccessorDeclaration as acc: {
+        let sym = ctx.model.resolveDeclaration(acc as Node);
+        if (sym != null) {
+          let accType = resolveTypeAnnotation(ctx, acc.typeAnnotation);
+          ctx.declareBinding(sym, accType);
+        }
+      }
+      case VariableDeclaration as vd: {
+        let recheck = ctx.cyclicRecheckPaths;
+        if (recheck != null && recheck.has(ast.path) && vd.typeAnnotation != null) {
+          if (let IdentifierPattern {} = vd.pattern) {
+            let sym = ctx.model.resolveDeclaration(vd.pattern);
+            if (sym != null && !sym.isFunctionBinding) {
+              let varType = resolveTypeAnnotation(ctx, vd.typeAnnotation as TypeAnnotation);
+              ctx.declareBinding(sym, varType);
+            }
+          }
+        }
+      }
       case SymbolDeclaration {}: {} // Phase 0.
       case _: {} // Non-declaration statements handled in Phase 2.
     }
@@ -701,6 +746,12 @@ export function beginModule(
         let sym = ctx.model.resolveDeclaration(fd.name as Node);
         if (sym != null) {
           ctx.model.addDeclaredGlobal(sym.id, fd);
+        }
+      }
+      case ModuleAccessorDeclaration as acc: {
+        let sym = ctx.model.resolveDeclaration(acc as Node);
+        if (sym != null) {
+          ctx.model.addDeclaredGlobal(sym.id, acc);
         }
       }
       case VariableDeclaration as vd: {

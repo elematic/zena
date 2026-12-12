@@ -6,7 +6,7 @@ import {
   BinaryExpression, BlockStatement, BooleanLiteral, CallExpression,
   CatchClause, Expression, ExpressionStatement, FunctionExpression,
   Identifier, IfExpression, IndexExpression, IsExpression,
-  LetPatternCondition, MapLiteral, MatchExpression, MemberExpression,
+  LetPatternCondition, MapLiteral, MatchExpression, MemberExpression, ModuleAccessorDeclaration,
   NamedTypeAnnotation, NewExpression, Node, NullLiteral, NumberLiteral, PipePlaceholder,
   PipelineExpression, PropertyAssignment, RangeExpression, RecordLiteral,
   SourceLocation, SpreadElement, StringLiteral, SuperExpression,
@@ -261,6 +261,18 @@ function checkExpressionInner(
     // Resolve through the scope pass's ReferenceMap → Symbol → binding type.
     let resolved = ctx.resolveIdentifier(expr);
     if (resolved != null) {
+      let idSym = ctx.model.resolve(expr);
+      if (idSym != null && !ctx.isMoveCheckSuppressed(expr.id as i32)) {
+        if (let ModuleAccessorDeclaration {getter} = idSym.resolveTarget().declaration) {
+          if (getter == null) {
+            ctx.error(
+              `Cannot read write-only accessor '${name}'.`,
+              DiagnosticCode.InvalidAssignment,
+              loc
+            );
+          }
+        }
+      }
       // An owned binding is dead after a move on any path to here, and
       // a scoped binding after the consumption that moved it.
       if (ownershipHandleOf(resolved) == OwnershipHandle.Own || isScopedValueType(resolved) ||
@@ -364,11 +376,29 @@ function checkExpressionInner(
       );
       return new ErrorType();
     }
-    // Check for assignment to immutable let binding
+    // Check for assignment to immutable let binding or read-only accessor
     if (let Identifier {name} = left) {
       let info = ctx.model.resolve(left);
       if (info != null) {
-        if (!info.isMutable) {
+        let targetSym = info.resolveTarget();
+        if (let ModuleAccessorDeclaration {getter, setter} = targetSym.declaration) {
+          if (setter == null) {
+            ctx.error(
+              `Cannot assign to read-only accessor '${name}'.`,
+              DiagnosticCode.InvalidAssignment,
+              loc
+            );
+            return new ErrorType();
+          }
+          if (operator != null && getter == null) {
+            ctx.error(
+              `Cannot read write-only accessor '${name}'.`,
+              DiagnosticCode.InvalidAssignment,
+              loc
+            );
+            return new ErrorType();
+          }
+        } else if (!targetSym.isMutable) {
           ctx.error(
             `Cannot assign to immutable variable '${name}'.`,
             DiagnosticCode.InvalidAssignment,
@@ -376,7 +406,7 @@ function checkExpressionInner(
           );
           return new ErrorType();
         }
-        let target = info.resolveTarget().id;
+        let target = targetSym.id;
         let assignmentId = expr.id as i32;
         if (let (true, last) = ctx.model.lastAssignment.get(target)) {
           if (last < assignmentId) {

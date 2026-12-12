@@ -18,7 +18,7 @@ import {
   AwaitExpression, CallExpression, MemberExpression, IndexExpression,
   ThisExpression, SuperExpression, NewExpression, ArrayLiteral, RecordLiteral,
   MapLiteral, TupleLiteral, MatchExpression, IfExpression, ThrowExpression,
-  TryExpression, VariableDeclaration, FunctionDeclaration, UsingStatement,
+  TryExpression, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, UsingStatement,
   ShieldedStatement, ExpressionStatement, BlockStatement, ReturnStatement,
   YieldStatement, BreakStatement, ContinueStatement, IfStatement,
   WhileStatement, ForStatement, ForInStatement, ClassDeclaration,
@@ -631,7 +631,7 @@ export final class PurityAnalysis {
         return BindingKind.Declaration;
       }
       if (node is Parameter || node is FunctionExpression || node is MethodDefinition ||
-          node is BlockStatement || node is AccessorDeclaration || node is SetterInfo ||
+          node is BlockStatement || node is AccessorDeclaration || node is ModuleAccessorDeclaration || node is SetterInfo ||
           node is CatchClause || node is MatchCase || node is LetPatternCondition ||
           node is ForInStatement || node is ForStatement) {
         return BindingKind.Local;
@@ -672,6 +672,10 @@ export final class PurityAnalysis {
     }
     let binding = found.resolveTarget();
     let owner = this.#ownerOf(binding, frame.model);
+    if (let ModuleAccessorDeclaration {} = binding.declaration) {
+      mergeVerdict(frame.verdict, this.verdictOf(binding.declaration as Node, owner));
+      return;
+    }
     if (this.#bindingKind(binding, owner) != BindingKind.ModuleVariable) {
       return;
     }
@@ -1599,6 +1603,15 @@ export final class PurityAnalysis {
       if (getter == null) {
         this.#declared(getterFrame, declaration.decorators, declaration.loc);
       } else {
+        this.#visit(getterFrame, getter);
+      }
+      return;
+    }
+    if (declaration is ModuleAccessorDeclaration) {
+      this.#askForBody(model, declaration);
+      let getterFrame = new Frame(model, verdict, false);
+      let getter = declaration.getter;
+      if (getter != null) {
         this.#visit(getterFrame, getter);
       }
       return;

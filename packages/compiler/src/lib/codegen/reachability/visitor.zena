@@ -13,12 +13,12 @@ import { SemanticModel, memberKeyOf, accessKeyOf } from '../../semantic-model.ze
 import {
   Type, ClassType, InterfaceType, FunctionType, TypeParameterType, RecordType, TupleType, InlineTupleType, HoleType, InlineRecordType, UnionType, TypeAliasType, EnumType, ArrayType, NullType, I32Type, U64Type, MethodInfo, FieldInfo, instantiateClassType, instantiateInterfaceType, ThisType, baseType, ErasedType, AnyRefType,
   isBigIntLiteralRaw, isScopedType, scopedInner, soleNonNullMember, internFunctionType, forInLowersToIndexLoop,
-  isIterableRangeClass, holdsOwner, typeContainsScoped, erasedType } from '../../types.zena';
+  isIterableRangeClass, holdsOwner, typeContainsScoped, erasedType, isNullableType } from '../../types.zena';
 import {
-  Node, decoratorStringArg, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, AssignmentPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, StringLiteral, SuperInitializer, TemplateLiteral, UnaryExpression,
+  Node, decoratorStringArg, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, AssignmentPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, StringLiteral, SuperInitializer, TemplateLiteral, UnaryExpression,
 } from '../../ast.zena';
 import {
-  WasmStruct, WasmField, WasmGlobal, WasmFunction, RecordDispatchInfo, TypeTestSite,
+  WasmStruct, WasmField, WasmGlobal, WasmFunction, RecordDispatchInfo, TypeTestSite, isWasmConstGlobalInit, singletonClassOfConstNew,
 } from '../wasm-module.zena';
 import {
   ValType, ValTypeVoid, ValTypeRefNull, ValTypeAnyRef, ValTypeEqRef, ValTypeStructRef, ValTypeRef, ValTypeI32, ValTypeI64, ValTypeF32, ValTypeF64, ValTypeExternRef, ValTypeRefExtern, isRefValType,
@@ -4334,22 +4334,34 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           let ident = varDecl.pattern as IdentifierPattern;
           let expr = varDecl.init;
           let nodeType = moduleModel.getNodeType(ident);
-          let isMutable = true;
-
           let vType = typeToValType(this.pass.wasm, nodeType as Type);
+          let isConstInit = isWasmConstGlobalInit(expr, vType);
+          let isLet = varDecl.kind == 'let';
+          let singletonCt = if (isLet && !isConstInit) singletonClassOfConstNew(expr, nodeType) else null;
+          let isMutable = !isLet || (!isConstInit && singletonCt == null);
 
           let sym = moduleModel.resolveDeclaration(ident);
           if (sym != null && !this.pass.wasm.globalMap.has(sym.id)) {
             let name = `${ident.name}_${i32ToString(sym.id as i32)}`;
-            let wasmGlobal = new WasmGlobal(name, ident.name, vType, isMutable, expr, null, moduleModel);
+            let wasmGlobal = new WasmGlobal(
+                name, ident.name, vType, isMutable,
+                if (singletonCt != null) null else expr, null, moduleModel);
             wasmGlobal.symbolId = sym.id;
-            wasmGlobal.isLetBinding = varDecl.kind == 'let';
+            wasmGlobal.isLetBinding = isLet;
+            if (singletonCt != null) {
+              this.pass.specializer.instantiateClassType(singletonCt, moduleModel);
+              wasmGlobal.initSingletonStruct = singletonCt;
+              wasmGlobal.type = vType;
+            }
             this.pass.wasm.globals.push(wasmGlobal);
             this.pass.wasm.globalMap[sym.id] = wasmGlobal;
+            if (!isConstInit && singletonCt == null) {
+              this.pass.wasm.ensureLazyGlobalGetter(wasmGlobal, isNullableType(nodeType as Type));
+            }
 
             let isEntry = this.pass.program.entryPoint != null && moduleModel.sourcePath == (this.pass.program.entryPoint as CompilationUnit).ast.path;
             if (varDecl.exported && isEntry) {
-              this.pass.wasm.exportGlobalMap[ident.name as ExportGlobalKey] = wasmGlobal;
+              this.pass.wasm.ensureGlobalExportAccessors(ident.name, wasmGlobal, !isLet);
             }
           }
         } else {
@@ -4435,16 +4447,88 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       return;
     }
     let name = `${bindingName}_${i32ToString(sym.id as i32)}`;
+    let isLet = varDecl.kind == 'let';
     let wasmGlobal = new WasmGlobal(name, bindingName, vType, true, null, null, moduleModel);
     wasmGlobal.symbolId = sym.id;
-    wasmGlobal.isLetBinding = varDecl.kind == 'let';
+    wasmGlobal.isLetBinding = isLet;
     wasmGlobal.isDestructuredInit = true;
     this.pass.wasm.globals.push(wasmGlobal);
     this.pass.wasm.globalMap[sym.id] = wasmGlobal;
 
+    let declId = varDecl.id as i32;
+    let flag = if (let (true, existing) = this.pass.wasm.destructuredInitFlags.get(declId)) {
+      existing
+    } else {
+      let f = new WasmGlobal(
+          `destruct_${i32ToString(declId)}$init`, `destruct_${i32ToString(declId)}$init`,
+          new ValTypeI32(), true, null, null, moduleModel);
+      this.pass.wasm.globals.push(f);
+      this.pass.wasm.destructuredInitFlags[declId] = f;
+      f
+    };
+    let initFunc = if (let (true, existing) = this.pass.wasm.destructuredInitFuncs.get(declId)) {
+      existing
+    } else {
+      let sig = this.pass.wasm.getSignature(new Array<ValType>(), new Array<ValType>());
+      let fn = new WasmFunction(sig, null, moduleModel);
+      fn.name = `destruct_${i32ToString(declId)}$init_fn`;
+      fn.lazyDestructuredDecl = varDecl;
+      fn.lazyDestructuredFlag = flag;
+      this.pass.wasm.addFunction(fn);
+      this.pass.wasm.destructuredInitFuncs[declId] = fn;
+      fn
+    };
+    wasmGlobal.lazyInitFlag = flag;
+    wasmGlobal.lazyDestructuredInitFunc = initFunc;
+    this.pass.wasm.ensureLazyGlobalGetter(wasmGlobal, isNullableType(nodeType));
+
     let isEntry = this.pass.program.entryPoint != null && moduleModel.sourcePath == (this.pass.program.entryPoint as CompilationUnit).ast.path;
     if (varDecl.exported && isEntry) {
-      this.pass.wasm.exportGlobalMap[bindingName as ExportGlobalKey] = wasmGlobal;
+      this.pass.wasm.ensureGlobalExportAccessors(bindingName, wasmGlobal, !isLet);
+    }
+  }
+
+  discoverModuleAccessorDeclaration(symId: SymbolId, acc: ModuleAccessorDeclaration, moduleModel: SemanticModel): void {
+    let deferredDecl = moduleModel.deferredBodies;
+    if (deferredDecl != null) {
+      deferredDecl.checkGlobalBody(symId);
+    }
+    let sym = moduleModel.resolveDeclaration(acc as Node);
+    if (sym == null) {
+      return;
+    }
+    let accType = moduleModel.getBindingType(sym);
+    if (accType == null) {
+      return;
+    }
+    this.pass.typeLowerer.discoverType(accType, moduleModel);
+    let vType = typeToValType(this.pass.wasm, accType);
+    let isEntry = this.pass.program.entryPoint != null && moduleModel.sourcePath == (this.pass.program.entryPoint as CompilationUnit).ast.path;
+    if (acc.getter != null && !this.pass.wasm.moduleAccessorGetters.has(symId)) {
+      let sig = this.pass.wasm.getSignature(new Array<ValType>(), growable<ValType>([vType]));
+      let gf = new WasmFunction(sig, null, moduleModel);
+      gf.name = `${acc.name.name}_${i32ToString(symId as i32)}$get`;
+      gf.moduleAccessorDecl = acc;
+      gf.isModuleAccessorSetter = false;
+      this.pass.wasm.addFunction(gf);
+      this.pass.wasm.moduleAccessorGetters[symId] = gf;
+      if (acc.exported && isEntry) {
+        gf.isGlobalAccessorExport = true;
+        this.pass.wasm.exportMap[("get:" + acc.name.name) as ExportKey] = gf;
+      }
+    }
+    if (acc.setter != null && !this.pass.wasm.moduleAccessorSetters.has(symId)) {
+      let sig = this.pass.wasm.getSignature(growable<ValType>([vType]), new Array<ValType>());
+      let sf = new WasmFunction(sig, null, moduleModel);
+      sf.name = `${acc.name.name}_${i32ToString(symId as i32)}$set`;
+      sf.moduleAccessorDecl = acc;
+      sf.isModuleAccessorSetter = true;
+      this.pass.wasm.addFunction(sf);
+      this.pass.wasm.moduleAccessorSetters[symId] = sf;
+      if (acc.exported && isEntry) {
+        sf.isGlobalAccessorExport = true;
+        this.pass.wasm.exportMap[("set:" + acc.name.name) as ExportKey] = sf;
+      }
     }
   }
 
@@ -4559,6 +4643,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
             wasmGlobal.namespaceImport = spec;
             this.pass.wasm.globals.push(wasmGlobal);
             this.pass.wasm.globalMap[sym.id] = wasmGlobal;
+            this.pass.wasm.ensureLazyGlobalGetter(wasmGlobal, false);
 
             // Mark exported functions in target module as reference taken so they are emitted in Wasm element section
             let parentNode = moduleModel.getParent(spec);

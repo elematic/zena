@@ -1,0 +1,88 @@
+// @mode: run
+// @result: 100
+
+var initLog = 0;
+
+function boom(): i32 {
+  throw new Error('unused global must never initialize');
+}
+
+// Unused non-const global: never initialized, dropped by reachability.
+let unusedTrap = boom();
+
+function makeLazyLet(): i32 {
+  initLog += 1;
+  return 20;
+}
+
+let lazyLet = makeLazyLet();
+
+function makeSkippedVar(): i32 {
+  initLog += 1000;
+  return 999;
+}
+
+var skippedVar = makeSkippedVar();
+
+function makeCompoundVar(): i32 {
+  initLog += 10;
+  return 30;
+}
+
+var compoundVar = makeCompoundVar();
+
+function makePair(): inline (i32, i32) {
+  initLog += 100;
+  return (15, 25);
+}
+
+let (pairA, pairB) = makePair();
+
+class Boxed {
+  static let computed: i32 = makeStatic();
+}
+
+function makeStatic(): i32 {
+  initLog += 10000;
+  return 10;
+}
+
+export function main(): i32 {
+  // Nothing has initialized yet!
+  if (initLog != 0) {
+    return -1;
+  }
+
+  // Writing a lazy var before first read skips its initializer.
+  skippedVar = 5;
+  if (initLog != 0 || skippedVar != 5) {
+    return -2;
+  }
+
+  // Reading lazyLet twice initializes it only once.
+  let a = lazyLet;
+  let b = lazyLet;
+  if (a != 20 || b != 20 || initLog != 1) {
+    return -3;
+  }
+
+  // Compound assignment on a lazy var initializes it first.
+  compoundVar += 5;
+  if (compoundVar != 35 || initLog != 11) {
+    return -4;
+  }
+
+  // Destructured lazy globals run their initializer once across all bindings.
+  let p = pairA + pairB;
+  if (p != 40 || initLog != 111) {
+    return -5;
+  }
+
+  // Lazy static field initializes on first read.
+  let s = Boxed.computed + Boxed.computed;
+  if (s != 20 || initLog != 10111) {
+    return -6;
+  }
+
+  return a + skippedVar + compoundVar + pairA + pairB;
+}
