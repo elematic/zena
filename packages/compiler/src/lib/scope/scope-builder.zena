@@ -977,13 +977,22 @@ export final class ScopeBuilder {
           }
         }
       }
-      case TypeAliasDeclaration {typeParameters, typeAnnotation}: {
+      case TypeAliasDeclaration {typeParameters, typeAnnotation, predicate}: {
         this.#enterScope(ScopeKind.Block);
         if (typeParameters != null) {
           this.#declareTypeParameters(typeParameters);
         }
         if (typeAnnotation != null) {
           this.#processTypeAnnotation(typeAnnotation);
+        }
+        if (predicate != null) {
+          // `self` is a name only in the condition, and the clause is
+          // what declares it, as an `ensures` clause declares `result`.
+          this.#enterScope(ScopeKind.Block);
+          this.#current.declare('self', false, predicate, this.#modulePath);
+          this.#symbols.record(predicate, this.#current.getLocal('self') as Symbol);
+          this.#processExpression(predicate.condition);
+          this.#exitScope();
         }
         this.#exitScope();
       }

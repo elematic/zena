@@ -1,0 +1,66 @@
+// @mode: check
+
+// A type alias with a `where` clause is a refinement: the values of the
+// type before `where` that the condition holds for. `self` is the value.
+
+import {div} from 'zena:math';
+
+let MAX_WIDTH = 64;
+
+enum Level {
+  Low,
+  Mid,
+  High,
+}
+
+distinct type Meters = f64;
+
+type Positive = i32 where (self > 0);
+type Width = i32 where (self >= 1 && self <= MAX_WIDTH);
+type Percent = f64 where (self >= 0.0 && self <= 100.0);
+type Byte = i64 where (self >= 0 && self < 256);
+type Yes = boolean where (self);
+type NonEmpty = String where (self != '');
+type Raised = Level where (self != Level.Low);
+export type Depth = Meters where ((self as f64) >= 0.0);
+
+// A refinement of a refinement: `self` is a `Positive`.
+type Even = Positive where (isEven(self as i32));
+
+// The condition can call a function that changes nothing and reads
+// nothing that can change.
+function isEven(n: i32): boolean {
+  return div(n, 2) * 2 == n;
+}
+
+// `self` is a name only in the condition.
+let self = 3;
+type Small = i32 where (self < 10);
+let three: i32 = self;
+
+// A refinement is a type like any other in an annotation.
+function half(n: Positive): i32 {
+  return div(n as i32, 2);
+}
+
+class Column {
+  width: Width;
+  new(this.width);
+}
+
+// A value that has the type already, or has it when it is not `null`,
+// can be cast or tested: nothing new is made.
+function same(n: NonEmpty, m: NonEmpty | null, o: NonEmpty | null): NonEmpty {
+  if (m is NonEmpty) {
+    return m;
+  }
+  if (o != null) {
+    return o as NonEmpty;
+  }
+  return n as NonEmpty;
+}
+
+// A cast to the type before `where` is the cast out of a distinct type.
+function length(s: NonEmpty): i32 {
+  return (s as String).utf8.length;
+}

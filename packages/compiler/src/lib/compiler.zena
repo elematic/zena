@@ -1534,13 +1534,18 @@ function checkPurityObligations(checked: GrowableArray<CheckResult>, state: Shar
       let verdict = analysis.verdictOfExpression(
         obligation.expression, model, obligation.inEnsures
       );
-      let reason = verdict.changesBecause;
+      let reason = if (obligation.mustBePure) verdict.notPureBecause else verdict.changesBecause;
       if (reason == null) { continue; }
       let loc = reason.loc ?? obligation.expression.loc;
       let span: SourceSpan | null = if (loc != null) { spanOf(loc, model.sourcePath) } else { null };
+      let rule = if (obligation.mustBePure) {
+        'can change nothing and read nothing that can change'
+      } else {
+        'cannot have effects'
+      };
       let diagnostic = new Diagnostic(
         DiagnosticCode.ImpureExpression,
-        `${obligation.subject} cannot have effects: it ${reason.render()}.`,
+        `${obligation.subject} ${rule}: it ${reason.render()}.`,
         DiagnosticSeverity.Error, span
       );
       diagnostics.push(diagnostic);

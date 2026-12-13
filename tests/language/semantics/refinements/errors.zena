@@ -1,0 +1,47 @@
+// @mode: check
+
+// What a `where` clause cannot be written on, and what its condition
+// cannot do.
+
+var limit = 10;
+
+class Counter {
+  var count: i32 = 0;
+}
+
+type Positive = i32 where (self > 0);
+
+// The condition is a boolean.
+type Odd = i32 where (self + 1); // @error: Condition must be a boolean type, got 'i32'.
+
+// `self` has the type before `where`.
+type Short = String where (self < 3); // @error: Type mismatch in operator '<': expected 'String', got 'i32'.
+
+// A condition cannot assign.
+type Counted = i32 where ((limit = self) > 0); // @error: A 'where' condition cannot assign.
+
+// Bases that wait for a later step.
+type Pair = (i32, i32) where (self[0] <= self[1]); // @error: A 'where' clause on '[i32, i32]' is not supported yet
+type Busy = Counter where (self.count > 0); // @error: A 'where' clause on 'Counter' is not supported yet
+type Some<T> = T where (true); // @error: A type with a 'where' clause cannot have type parameters yet.
+
+// A refinement is distinct already, and `opaque` is for its base.
+distinct type Twice = i32 where (self > 0); // @error: A type with a 'where' clause is distinct already: remove 'distinct' from 'Twice'.
+opaque type Hidden = i32 where (self > 0); // @error: An 'opaque' type cannot have a 'where' clause. Declare 'Hidden' over an opaque type instead.
+
+function local(n: i32): i32 {
+  type Above = i32 where (self > n); // @error: A type with a 'where' clause is declared at the top level of a library.
+  return n;
+}
+
+// Nothing is a `Positive` without a check of the condition, and no cast
+// or test compiles to that check yet.
+function make(n: i32): i32 {
+  let a: Positive = 5; // @error: Type mismatch: 'i32' is not assignable to 'Positive'.
+  let b = n as Positive; // @error: A cast to 'Positive', a type with a 'where' clause, is not supported yet.
+  if (n is Positive) { // @error: A test for 'Positive', a type with a 'where' clause, is not supported yet.
+    return 1;
+  }
+  let c = [n] as ImmutableArray<Positive>; // @error: A cast to 'Positive', a type with a 'where' clause, is not supported yet.
+  return 0;
+}

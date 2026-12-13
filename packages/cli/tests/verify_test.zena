@@ -142,6 +142,27 @@ export let tests = suite('zena verify', () => {
     }
   });
 
+  test("a refinement type's where clause is not a clause of a function", async (ctx) => {
+    let scratch = await Scratch.create('verify');
+    try {
+      await workspace(scratch);
+      await write(
+        scratch.at('ws/src/next.zena'),
+        `export type Positive = i32 where (self > 0);\n\n${PROVED}`,
+      );
+      let zena = zenaIn(scratch, 'ws');
+
+      // The clause is in no function's body. It is asked about where a
+      // value is cast to the type, and no cast compiles to a check yet.
+      let result = await zena.run(['verify', '--verbose', 'src']);
+      equal(result.exitCode, 0, described(result));
+      isFalse(result.stdout.contains('where'), described(result));
+      isTrue(result.stdout.contains('1 clause in 1 file: 1 proved, 0 faults'), described(result));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
   test('a checked clause it can neither prove nor break is no fault', async (ctx) => {
     let scratch = await Scratch.create('verify');
     try {

@@ -422,8 +422,10 @@ export function isValidCast(sourceType: Type, targetType: Type): boolean {
 }
 
 /**
- * Find an opaque alias reachable from `t` that was declared somewhere other
- * than `currentFile`, or null if there is none.
+ * Find an alias reachable from `t` whose values a cast here may not make,
+ * or null if there is none: an opaque alias that was declared somewhere
+ * other than `currentFile`, or a refinement (an alias with a `where`
+ * clause), whose values must meet its condition.
  *
  * The search is not limited to the head of the type: `Array<i32> as
  * Array<Token>` forges just as effectively as `0 as Token`, because distinct
@@ -440,62 +442,73 @@ export function isValidCast(sourceType: Type, targetType: Type): boolean {
  * a cast target deep enough to exhaust the budget is not something anyone
  * writes deliberately. Running out of budget reports "no opaque type found",
  * which errs toward accepting the cast rather than rejecting valid code.
+ *
+ * With a null `currentFile` only refinements are looked for.
  */
-function findForeignOpaque(t: Type, currentFile: String, depth: i32): TypeAliasType | null {
+function findGuardedAlias(t: Type, currentFile: String | null, depth: i32): TypeAliasType | null {
   if (depth <= 0) { return null; }
   let next = depth - 1;
   return match (t) {
     case TypeAliasType as alias: {
-      if (alias.isOpaque && alias.declaringModule != currentFile) {
+      if (alias.predicate != null ||
+          (alias.isOpaque && currentFile != null && alias.declaringModule != currentFile)) {
         return alias;
       }
       // `resolving` means the checker is mid-way through computing this
       // alias's target; reading it now would recurse forever.
       if (alias.resolving) { return null; }
       alias.resolving = true;
-      let inArgs = findForeignOpaqueInList(alias.typeArguments, currentFile, next);
+      let inArgs = findGuardedAliasInList(alias.typeArguments, currentFile, next);
       if (inArgs != null) {
         alias.resolving = false;
         return inArgs;
       }
-      let res = findForeignOpaque(alias.target, currentFile, next);
+      let res = findGuardedAlias(alias.target, currentFile, next);
       alias.resolving = false;
       res
     }
-    case ArrayType {elementType}: findForeignOpaque(elementType, currentFile, next)
-    case TupleT {elementTypes}: findForeignOpaqueInList(elementTypes, currentFile, next)
-    case InlineTupleT {elementTypes}: findForeignOpaqueInList(elementTypes, currentFile, next)
-    case UnionT {types}: findForeignOpaqueInList(types, currentFile, next)
+    case ArrayType {elementType}: findGuardedAlias(elementType, currentFile, next)
+    case TupleT {elementTypes}: findGuardedAliasInList(elementTypes, currentFile, next)
+    case InlineTupleT {elementTypes}: findGuardedAliasInList(elementTypes, currentFile, next)
+    case UnionT {types}: findGuardedAliasInList(types, currentFile, next)
     case RecordT as rec: {
       for (let key in rec.properties.keys()) {
         if (let (true, propType) = rec.properties.get(key)) {
-          let found = findForeignOpaque(propType, currentFile, next);
+          let found = findGuardedAlias(propType, currentFile, next);
           if (found != null) { return found; }
         }
       }
       null
     }
     case FunctionType as fn: {
-      let inParams = findForeignOpaqueInList(fn.parameters, currentFile, next);
+      let inParams = findGuardedAliasInList(fn.parameters, currentFile, next);
       if (inParams != null) { return inParams; }
-      findForeignOpaque(fn.returnType, currentFile, next)
+      findGuardedAlias(fn.returnType, currentFile, next)
     }
-    case ClassType as ct: findForeignOpaqueInList(ct.typeArguments, currentFile, next)
-    case InterfaceType as it: findForeignOpaqueInList(it.typeArguments, currentFile, next)
-    case MixinType as mt: findForeignOpaqueInList(mt.typeArguments, currentFile, next)
+    case ClassType as ct: findGuardedAliasInList(ct.typeArguments, currentFile, next)
+    case InterfaceType as it: findGuardedAliasInList(it.typeArguments, currentFile, next)
+    case MixinType as mt: findGuardedAliasInList(mt.typeArguments, currentFile, next)
     case _: null
   };
 }
 
-/** The first foreign opaque type in `types`, or null. A null list scans as empty. */
-function findForeignOpaqueInList(
+/**
+ * The first refinement that `t` mentions, or null: the type itself, or
+ * one in an element, field, parameter, result or type argument of it.
+ */
+export function refinementIn(t: Type): TypeAliasType | null {
+  return findGuardedAlias(t, null, 16);
+}
+
+/** The first guarded alias in `types`, or null. A null list scans as empty. */
+function findGuardedAliasInList(
   types: Array<Type> | null,
-  currentFile: String,
+  currentFile: String | null,
   depth: i32
 ): TypeAliasType | null {
   if (types == null) { return null; }
   for (let t in types) {
-    let found = findForeignOpaque(t, currentFile, depth);
+    let found = findGuardedAlias(t, currentFile, depth);
     if (found != null) { return found; }
   }
   return null;
@@ -516,18 +529,37 @@ function findForeignOpaqueInList(
  *
  * Casting *out* of an opaque type (`pw as String`) is deliberately allowed:
  * the restriction is on forging values, not on reading them.
+ *
+ * A refinement, `type Positive = i32 where (self > 0)`, is guarded the
+ * same way and for every file: a cast that would make a `Positive` has
+ * to check the condition, and no cast compiles to that check yet
+ * (docs/design/refinement-types.md, "Implementation steps"). Until one
+ * does, such a cast is an error, so no value of a refinement type
+ * exists that its condition was not checked for.
  */
-export function checkOpaqueCast(
+export function checkGuardedCast(
   ctx: CheckerContext,
   sourceType: Type,
   targetType: Type,
   loc: SourceLocation | null
 ): void {
-  let alias = findForeignOpaque(targetType, ctx.filePath, 16);
+  let alias = findGuardedAlias(targetType, ctx.filePath, 16);
   if (alias == null) { return; }
   // A forward-assignable cast is a no-op: the value already has the target
   // type, so nothing is minted.
   if (isAssignableTo(ctx, sourceType, targetType)) {
+    return;
+  }
+  if (alias.predicate != null) {
+    // Taking `null` away is the one narrowing that needs no check of
+    // the condition: what is left already has the type.
+    if (!isAssignableTo(ctx, subtractNullFromType(sourceType), targetType)) {
+      ctx.error(
+        `A cast to '${alias.name}', a type with a 'where' clause, is not supported yet.`,
+        DiagnosticCode.InvalidCast,
+        loc
+      );
+    }
     return;
   }
   // The other legal shape is *narrowing* — `Handle | null` to `Handle` — where
@@ -568,7 +600,7 @@ export function checkOpaqueCast(
  * assignability is unaffected, and forging an opaque value is caught by
  * `checkOpaqueCast`, which is a separate check keyed on the declaring module.
  *
- * `depth` bounds the walk for the same reason `findForeignOpaque` bounds its
+ * `depth` bounds the walk for the same reason `findGuardedAlias` bounds its
  * own: an alias may be recursive, and `resolving` marks one whose `target` is
  * mid-computation and must not be read.
  */
