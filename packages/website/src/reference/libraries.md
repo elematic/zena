@@ -35,7 +35,7 @@ once during compilation.
 
 A library consists of a sequence of top-level declarations:
 
-- Library variables (`let` and `var`)
+- Library variables (`let` and `var`) and library-level accessors (`get` / `set`)
 - Functions (`function` declarations and arrow variable bindings)
 - Nominal classes (`class`, `case class`, `sealed class`)
 - Interfaces (`interface`)
@@ -69,7 +69,7 @@ Top-level `function` declarations can never capture local lexical scopes. They
 reside at the library level and can access library variables and other top-level
 functions directly.
 
-### Variable exports and live bindings
+### Variable exports, accessors, and live bindings
 
 Exported variables can be declared immutable with `let` or mutable with `var`:
 
@@ -77,24 +77,33 @@ Exported variables can be declared immutable with `let` or mutable with `var`:
 export let appVersion = "1.0.0";
 export var requestCount = 0;
 
+var internalCount = 0;
+export readonlyCount: i32 {
+  get { return internalCount; }
+}
+
 export function recordRequest(): void {
   requestCount += 1;
+  internalCount += 1;
 }
 ```
 
-- **Live bindings**: Named exports are live bindings. When an exporting library
-  mutates an exported `var`, any importing library observes the updated value on
-  subsequent reads.
-- **Read-only to importers**: An imported variable is always read-only in the
-  importing library. An importer cannot reassign an imported binding; attempting
-  to assign to it is a compile-time error. Only the declaring library can reassign
-  its own mutable variables.
+- **Live bindings:** Named exports are live bindings. When a library updates an
+  exported `var`, every importer observes the new value on subsequent reads.
+- **Writable `export var`:** Importers can assign directly to an imported
+  `export var` or an exported top-level accessor that declares a `set` clause.
+  `export let` bindings and getter-only accessors remain read-only to importers.
+  To expose state that only the declaring library can mutate, keep a private
+  `var` and export a getter-only accessor.
+- **Core Wasm exports:** At the core WebAssembly boundary, exported entry-point
+  variables and accessors are exported as functions named `get:<name>` and (when
+  writable) `set:<name>`.
 
 ## Entry points and main()
 
-An executable Zena program defines an exported entry function named `main`. When
-executed by a WebAssembly host or test runner, library initialization runs first,
-followed by `main()`.
+An executable Zena program defines an exported entry function named `main`.
+Library variables initialize lazily on first read rather than running in a
+module startup function before `main()`.
 
 Like any function, `main` can return `void` or a value:
 

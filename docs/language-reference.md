@@ -980,6 +980,60 @@ let x = t[i];         // ❌ Error - var is not compile-time known
 This distinction also applies to type narrowing: `let` indices allow narrowing
 to be tracked through tuple element access.
 
+### Library-Level Variables and Lazy Initialization
+
+Library-level `let` and `var` initializers evaluate **lazily on first read**, not
+when the module starts:
+
+- A library variable whose value is never read is never initialized and is
+  dropped from the compiled WebAssembly module.
+- A non-constant `let` initializer runs once on the first read and caches its
+  result.
+- A non-constant `var` written before its first read skips its initializer. A
+  compound assignment (`+=`, etc.) reads first, so it runs the initializer
+  before updating the variable.
+- Constant initializers (numeric, boolean, `null`, and fieldless zero-argument
+  `new C()` singletons) compile directly to WebAssembly constant globals with no
+  runtime check.
+- Destructured library declarations (`let (a, b) = makePair();`) run their
+  initializer once on the first read of any of their bindings.
+
+Class `static` fields follow the same lazy-by-default rule.
+
+### Library-Level Accessors
+
+A library can declare top-level getters and setters using the same block syntax
+as class accessors:
+
+```zena
+var rawCount = 0;
+
+export count: i32 {
+  get {
+    return rawCount;
+  }
+  set(v) {
+    rawCount = if (v < 0) 0 else v;
+  }
+}
+
+export nextId: i32 {
+  mutating get {
+    rawCount += 1;
+    return rawCount;
+  }
+}
+```
+
+- An explicit type annotation is required, so library-level accessors can be
+  referenced before their declaration and across import cycles.
+- A getter is checked as read-only unless marked `mutating get`.
+- Writing to a getter-only accessor or reading a setter-only accessor is a
+  compile-time error.
+- Because a getter can return a different value on repeated reads, flow
+  narrowing does not narrow a library-level accessor across reads (unlike a
+  library `let`).
+
 ## 4. Functions
 
 Zena has two ways to write a function: **arrow functions**, which are
@@ -5885,8 +5939,9 @@ are in [decorators.md](design/decorators.md).
 ### Library Bodies
 
 A library body contains **declarations only**: `import`, `let`, `var`,
-`function`, `class`, `interface`, `mixin`, `decorator`, `enum`, `type`,
-`symbol`, `declare`, and their `export` forms. A statement at the top level
+library-level accessors (`name: Type { get ... set(v) ... }`), `function`,
+`class`, `interface`, `mixin`, `decorator`, `enum`, `type`, `symbol`, `declare`,
+and their `export` forms. A statement at the top level
 is a syntax error — the grammar in §15 says `Library ::= Declaration*`:
 
 ```zena
@@ -5902,11 +5957,10 @@ export function main(): i32 {
 }
 ```
 
-Nothing in a library body runs on its own, so a statement there would never
-execute. The rule also keeps importing a library free of side effects, which
-is what lets the compiler drop an unused library from a build. Variable
-initializers are the remaining exception: `let x = f();` runs `f` when the
-module starts.
+Nothing in a library body runs on module instantiation: library variable
+initializers evaluate lazily on first read, so importing a library has no
+startup side effects and unused libraries and variables are dropped from the
+build.
 
 ### Imports
 
@@ -5948,12 +6002,25 @@ Since namespace variables are compiled as standard structural records:
 
 ### Exports
 
-Top-level declarations (variables, functions, classes) can be exported using the
-`export` keyword. This exposes them to other libraries or the host environment.
+Top-level declarations (variables, accessors, functions, classes) can be
+exported using the `export` keyword. This exposes them to other libraries or the
+host environment.
 
 ```zena
 // Export a function
-export let add = (a: i32, b: i32) => a + b;
+export function add(a: i32, b: i32): i32 {
+  return a + b;
+}
+
+// Exported variables: `let` is read-only to importers, `var` is writable
+export let version = '1.0.0';
+export var requestCount = 0;
+
+// Exported getter-only accessor for internally mutable, externally read-only state
+var secretCount = 0;
+export total: i32 {
+  get { return secretCount; }
+}
 
 // Export a class
 export class Point {
@@ -5962,6 +6029,14 @@ export class Point {
   new(this.x, this.y);
 }
 ```
+
+- **`export let`** bindings are read-only everywhere.
+- **`export var`** bindings and exported accessors with a `set` clause are live
+  and writable from importing libraries (`requestCount += 1`). To expose state
+  that only the declaring library can mutate, keep a private `var` and export a
+  getter-only accessor.
+- At the core WebAssembly boundary, exported entry-point variables and accessors
+  are exported as functions named `get:<name>` and (when writable) `set:<name>`.
 
 ### Imports (Host Interop)
 

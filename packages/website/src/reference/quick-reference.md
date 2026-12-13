@@ -121,7 +121,18 @@ Mark declarations with `export` to make them available to other libraries and th
 host environment:
 
 ```zena
-export let add = (a: i32, b: i32) => a + b;
+export function add(a: i32, b: i32): i32 {
+  return a + b;
+}
+
+export let version = '1.0.0';  // Read-only everywhere
+export var count = 0;          // Writable by importers too
+
+// Internally mutable, externally read-only via a top-level getter
+var internal = 0;
+export total: i32 {
+  get { return internal; }
+}
 
 export class Point {
   x: i32;
@@ -130,8 +141,13 @@ export class Point {
 }
 
 // Private (not exported)
-let helper = (x: i32) => x * 2;
+function helper(x: i32): i32 {
+  return x * 2;
+}
 ```
+
+At the core WebAssembly boundary, exported variables and accessors are exported
+as functions named `get:<name>` and (when writable) `set:<name>`.
 
 ## Variables
 
@@ -160,6 +176,43 @@ let y = 1; // Inferred as i32
 let s: String = 'hello'; // Explicit String type
 var maybeName: String?; // Mutable nullable variable; defaults to null
 ```
+
+### Lazy Library Variables
+
+Library-level `let` and `var` initializers (and class `static` fields) evaluate
+lazily on first read rather than at module startup:
+
+- Unused library variables never initialize and are dropped from the build.
+- A non-constant `let` runs its initializer once on first read and caches the
+  value.
+- Assigning to a lazy `var` before its first read skips its initializer.
+- Constant literals and fieldless zero-arg `new C()` singletons compile directly
+  to WebAssembly constant globals.
+
+### Library-Level Accessors
+
+Top-level getters and setters use the same syntax as class accessors:
+
+```zena
+var raw = 0;
+
+export clamped: i32 {
+  get { return raw; }
+  set(v) {
+    raw = if (v < 0) 0 else if (v > 100) 100 else v;
+  }
+}
+
+export nextId: i32 {
+  mutating get {
+    raw += 1;
+    return raw;
+  }
+}
+```
+
+A getter is read-only unless marked `mutating get`, and top-level accessors
+require an explicit type annotation.
 
 ## Primitive Types
 

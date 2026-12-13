@@ -27,6 +27,67 @@ export function main() {
 
 </figure>
 
+<figure id="example-lazy-globals-and-accessors" category="Basics">
+<figcaption>Lazy Globals &amp; Accessors</figcaption>
+
+```zena
+// Library-level variables evaluate lazily on first read — never at startup.
+var initCount = 0;
+
+function loadAnswer(): i32 {
+  initCount += 1;
+  console.log('Computing answer...');
+  return 42;
+}
+
+// Never read, so its initializer never runs and the global is dropped:
+let unused = loadAnswer();
+
+// Runs once on the first read, then caches the result:
+let answer = loadAnswer();
+
+// Writing a lazy `var` before reading skips its initializer:
+var override = loadAnswer();
+
+// Top-level getters and setters intercept reads and writes,
+// using the same block syntax as class accessors:
+var rawVolume = 50;
+
+volume: i32 {
+  get {
+    return rawVolume;
+  }
+  set(v) {
+    rawVolume = if (v < 0) 0 else if (v > 100) 100 else v;
+  }
+}
+
+nextId: i32 {
+  mutating get {
+    rawVolume += 1;
+    return rawVolume;
+  }
+}
+
+export function main() {
+  console.log(`before any read: initCount = ${initCount}`);
+
+  override = 7;
+  console.log(`after writing override: initCount = ${initCount}, override = ${override}`);
+
+  console.log(`first read of answer: ${answer} (initCount = ${initCount})`);
+  console.log(`second read of answer: ${answer} (initCount = ${initCount})`);
+
+  volume = 150;
+  console.log(`clamped volume: ${volume}`);
+  volume = -10;
+  console.log(`clamped volume: ${volume}`);
+  console.log(`mutating getter nextId: ${nextId}, ${nextId}`);
+}
+```
+
+</figure>
+
 <figure id="example-tail-calls" category="Basics">
 <figcaption>Tail Calls</figcaption>
 
