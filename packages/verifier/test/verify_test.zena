@@ -6,8 +6,8 @@ import {Node} from 'compiler/ast';
 import {IrBody, LoweredBodySink} from 'compiler/codegen/ir/ir';
 import {WasmFunction} from 'compiler/codegen/wasm-module';
 import {
-  Cause, ClauseResult, ExampleValue, Stage, Translation, Verdict, Verifier, WriteBounds,
-  describeCause, displayName, effectsOf, translate,
+  Boundary, Cause, ClauseResult, ExampleValue, Stage, Translation, Verdict, Verifier,
+  WriteBounds, describeCause, displayName, effectsOf, translate,
 } from 'zena-lang:verifier';
 
 /** What the verifier found in each file asked about so far. A file is compiled once. */
@@ -41,8 +41,8 @@ async function verify(
  * library, with no program around it: a class it exports that is not
  * final is one a client can extend.
  */
-async function verifiedAsLibrary(file: String): Future<Verifier> {
-  let key = `library ${file}`;
+async function verifiedAsLibrary(file: String, hasBoundary: boolean = false): Future<Verifier> {
+  let key = if (hasBoundary) `bounded ${file}` else `library ${file}`;
   if (let (true, verifier) = found.get(key)) {
     return verifier;
   }
@@ -60,11 +60,24 @@ async function verifiedAsLibrary(file: String): Future<Verifier> {
   verifier.includes = (compiled) => compiled == path;
   let libraries = new GrowableArray<String>();
   libraries.push(path);
-  if (await session.compileLibrariesForVerification(libraries, verifier) == null) {
+  let check = await session.compileLibrariesForVerification(libraries, verifier);
+  if (check == null) {
     throw new Error(`${file} did not compile as a library`);
+  }
+  if (hasBoundary) {
+    verifier.boundary = new Boundary(check.program(), check.libraries);
   }
   found[key] = verifier;
   return verifier;
+}
+
+/**
+ * What the verifier finds in a file of `test-files` as `zena verify`
+ * on the file does: the functions it does not export, and its `#`
+ * methods, are private (`Boundary`).
+ */
+async function verifiedWithBoundary(file: String): Future<Verifier> {
+  return await verifiedAsLibrary(file, true);
 }
 
 /** Hands `sink` the bodies of a file of `test-files`. */
@@ -2007,5 +2020,133 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(calls[0].verdict == Verdict.NotProved);
     isFalse(calls[0].canFail);
     equal(calls[0].bodiesRead.length, 0);
+  });
+
+  test('a failure in a private function is no fault when no call leads to it', async () => {
+    let verifier = await verifiedWithBoundary('private.zena');
+    for (let skipped in verifier.skipped) {
+      throw new Error(`${skipped.functionName} was not read: ${skipped.reason}`);
+    }
+    // Every call passes a digit: a constant, or a value an `if` tested.
+    let kept = callResults(verifier, 'keptDigit');
+    equal(kept.length, 1);
+    isTrue(kept[0].canFail, kept[0].describe());
+    isTrue(kept[0].isUnreached, kept[0].describe());
+    isFalse(kept[0].isFault);
+    isTrue(
+      kept[0].describe().endsWith("No call of 'keptDigit' is shown to lead to that."),
+      kept[0].describe(),
+    );
+    // The caller requires what the private function needs.
+    isFalse(callResults(verifier, 'checkedDigit')[0].isFault);
+    // The caller passes what a field holds, so the failure is not
+    // certain there.
+    let field = callResults(verifier, 'fieldDigit');
+    isTrue(field[0].isUnreached, field[0].describe());
+    // A method whose name starts with `#`.
+    let scaled = callResults(verifier, 'Meter.#scaled');
+    isTrue(scaled[0].canFail && scaled[0].isUnreached, scaled[0].describe());
+    // The clause that fails is the private function's own.
+    let negated = resultFor(verifier, 'negated');
+    isTrue(negated.canFail && negated.isUnreached, negated.describe());
+    // A function that calls itself, with a digit whenever it gets there.
+    let counted = callResults(verifier, 'countDown');
+    isTrue(counted[0].canFail && counted[0].isUnreached, counted[0].describe());
+  });
+
+  test('a failure in a private function is a fault when a call leads to it', async () => {
+    let verifier = await verifiedWithBoundary('private.zena');
+    // A constant that breaks the clause.
+    let broken = callResults(verifier, 'brokenDigit');
+    isTrue(broken[0].isFault, broken[0].describe());
+    equalText(broken[0].reachedFrom ?? '', 'callsWithTen');
+    equalText(
+      broken[0].describe(),
+      "brokenDigit: the call of 'digit': 'requires (n >= 0 && n <= 9)' is not proved. " +
+      'The call at packages/verifier/test-files/private.zena:37:10, ' +
+      "in 'callsWithTen', always leads to the failure.",
+    );
+    // The caller's own parameter, which code outside chooses. The
+    // report names a value of it, and no value of the private
+    // function's parameter.
+    let passed = callResults(verifier, 'passedDigit');
+    isTrue(passed[0].isFault, passed[0].describe());
+    equalText(passed[0].reachedFrom ?? '', 'passesOn');
+    equal(passed[0].reachedWith.length, 1);
+    equalText(passed[0].reachedWith[0].name, 'n');
+    let value = passed[0].reachedWith[0].value;
+    isTrue(value < 0 as i64 || value > 9 as i64, passed[0].describe());
+    isTrue(
+      passed[0].describe().endsWith(
+        `in 'passesOn', leads to the failure when 'passesOn' is called with n = ${value}.`
+      ),
+      passed[0].describe(),
+    );
+    let negated = resultFor(verifier, 'negatedToo');
+    isTrue(negated.isFault, negated.describe());
+    equalText(negated.reachedFrom ?? '', 'negatesFive');
+    let scaled = callResults(verifier, 'Gauge.#scaled');
+    isTrue(scaled[0].isFault, scaled[0].describe());
+    equalText(scaled[0].reachedFrom ?? '', 'Gauge.reset');
+    // In a class that a client can extend, and in a static method.
+    let open = callResults(verifier, 'Dial.#scaled');
+    isTrue(open[0].isFault, open[0].describe());
+    equalText(open[0].reachedFrom ?? '', 'Dial.turn');
+    let kept = callResults(verifier, 'Dial.#kept');
+    isTrue(kept[0].canFail && kept[0].isUnreached, kept[0].describe());
+    let fixed = callResults(verifier, 'Scale.#fixed');
+    isTrue(fixed[0].isFault, fixed[0].describe());
+    equalText(fixed[0].reachedFrom ?? '', 'Scale.top');
+  });
+
+  test('a failure in a private function is followed two calls up', async () => {
+    let verifier = await verifiedWithBoundary('private.zena');
+    // The function between is private, and its caller passes 9, which
+    // it makes 10.
+    let inner = callResults(verifier, 'innerDigit');
+    isTrue(inner[0].isFault, inner[0].describe());
+    equalText(inner[0].reachedFrom ?? '', 'outerWithNine');
+    isFalse(inner[0].isReachedFromPrivate);
+    let fine = callResults(verifier, 'innerFine');
+    isTrue(fine[0].canFail && fine[0].isUnreached, fine[0].describe());
+    // Still certain in a private function two calls up: a fault, and
+    // the report says where the verifier stopped.
+    let deep = callResults(verifier, 'deepDigit');
+    isTrue(deep[0].isFault, deep[0].describe());
+    equalText(deep[0].reachedFrom ?? '', 'deepTop');
+    isTrue(deep[0].isReachedFromPrivate);
+    isTrue(
+      deep[0].describe().endsWith(
+        "'deepTop' is private too, and the verifier does not look at the calls of it."
+      ),
+      deep[0].describe(),
+    );
+  });
+
+  test('a failure stays a fault where the calls of the function cannot be looked at', async () => {
+    let verifier = await verifiedWithBoundary('private.zena');
+    // An exported function.
+    let open = callResults(verifier, 'openDigit');
+    isTrue(open[0].isFault && open[0].reachedFrom == null, open[0].describe());
+    // A function used as a value.
+    let mapped = callResults(verifier, 'mappedDigit');
+    isTrue(mapped[0].isFault && mapped[0].reachedFrom == null, mapped[0].describe());
+    // An `async` function, whose body is not read at a call.
+    let later = callResults(verifier, 'laterDigit');
+    isTrue(later[0].isFault && later[0].reachedFrom == null, later[0].describe());
+    // A `static` clause has to be proved, whatever the calls pass.
+    let inside = resultFor(verifier, 'staticInside', 'static ensures');
+    isTrue(inside.isFault && !inside.isUnreached, inside.describe());
+    // A function that a module variable's initializer calls: start
+    // code is not handed to the verifier.
+    let start = await verifiedWithBoundary('private-start.zena');
+    let seed = callResults(start, 'seedDigit');
+    isTrue(seed[0].isFault && seed[0].reachedFrom == null, seed[0].describe());
+  });
+
+  test('without a boundary no function is private', async () => {
+    let verifier = await verifiedAsLibrary('private.zena');
+    let kept = callResults(verifier, 'keptDigit');
+    isTrue(kept[0].isFault && !kept[0].isUnreached, kept[0].describe());
   });
 });

@@ -19,11 +19,12 @@
 
 import {HashMap, HashSet} from 'zena:collections';
 import {ContractClause, ContractMode, Node, NodeId, SourceLocation} from 'compiler/ast';
-import {IrBody, LoweredBodySink} from 'compiler/codegen/ir/ir';
+import {IrBody, IrOp, LoweredBodySink} from 'compiler/codegen/ir/ir';
 import {WasmFunction} from 'compiler/codegen/wasm-module';
 import {columnAt, lineAt} from 'compiler/line-index';
 import {Answer, SmtSolver, signed} from 'zena-lang:smt';
 import {
+  CallStep,
   ClauseCheck,
   LEVELS,
   NamedValue,
@@ -32,12 +33,14 @@ import {
   Reading,
   Stage,
   Translation,
+  calleeIn,
   displayName,
   isInClauses,
   levelOf,
   translate
 } from './translate.zena';
 import {Term, TermKind, Terms} from 'zena-lang:smt';
+import {Boundary} from './boundary.zena';
 import {Constructors} from './constructors.zena';
 import {WriteBounds} from './writes.zena';
 
@@ -116,6 +119,31 @@ export final class ClauseResult {
    * undo the proof.
    */
   var bodiesRead = new GrowableArray<String>();
+  /**
+   * For a failure that is certain, of an unmarked or `debug` clause, in
+   * a private function (docs/design/verifier.md, "Failures in a private
+   * function"): whether every call of the function was looked at and
+   * none is shown to lead to the failure. The failure is then no fault.
+   */
+  var isUnreached = false;
+  /**
+   * For such a failure that a call leads to: the function the call is
+   * written in, and where. That function is not private, or it is
+   * `isReachedFromPrivate`.
+   */
+  var reachedFrom: String | null = null;
+  var reachedAt: SourceLocation | null = null;
+  /**
+   * With `reachedFrom`: arguments of that function with which the call
+   * leads to the failure. `example` holds arguments of the private
+   * function, which no call may pass.
+   */
+  var reachedWith = new GrowableArray<ExampleValue>();
+  /**
+   * Whether `reachedFrom` is private too. It is then two calls up from
+   * the failure, and its own calls are not looked at.
+   */
+  var isReachedFromPrivate = false;
 
   new(
     this.functionName,
@@ -149,11 +177,48 @@ export final class ClauseResult {
     }
   }
 
-  /** Whether the result is a fault in the program: a clause that can fail, or an obligation not proved. */
+  /**
+   * Whether the result is a fault in the program: a clause that can
+   * fail, or an obligation not proved. A failure in a private function
+   * that no call is shown to lead to is not one (`isUnreached`).
+   */
   isFault: boolean {
     get {
-      return this.canFail || (this.isObligation && this.verdict != Verdict.Proved);
+      return (this.canFail && !this.isUnreached) ||
+        (this.isObligation && this.verdict != Verdict.Proved);
     }
+  }
+
+  /**
+   * For a failure in a private function that a call leads to: the
+   * sentences about that call, and null for any other result.
+   */
+  #reached(): String | null {
+    let from = this.reachedFrom;
+    if (from == null) {
+      return null;
+    }
+    let at = this.reachedAt;
+    let call = if (at == null) {
+      `A call in '${from}'`
+    } else {
+      `The call at ${at.path}:${lineAt(at.path, at.start)}:${columnAt(at.path, at.start)}, in '${from}',`
+    };
+    var values = '';
+    for (let entry in this.reachedWith) {
+      values = listed(values, entry);
+    }
+    let how = if (values.isEmpty) {
+      'always leads to the failure'
+    } else {
+      `leads to the failure when '${from}' is called with ${values}`
+    };
+    let limit = if (this.isReachedFromPrivate) {
+      ` '${from}' is private too, and the verifier does not look at the calls of it.`
+    } else {
+      ''
+    };
+    return `${call} ${how}.${limit}`;
   }
 
   /**
@@ -233,11 +298,20 @@ export final class ClauseResult {
     }
     let place = if (this.stage == Stage.OnEntry) ' when the loop is entered' else '';
     if (this.isExact) {
+      let reached = this.#reached();
+      if (reached != null) {
+        return `${subject} is not proved. ${reached}`;
+      }
       // With no argument to name, the failure is every run's: nothing
       // the function is handed and nothing it calls can avoid it.
       let how = if (values.isEmpty) 'always fails' else 'fails';
       let given = if (values.isEmpty) '' else ` for ${values}`;
-      return `${subject} is not proved. It ${how}${place}${given}${result}.`;
+      let unreached = if (this.isUnreached) {
+        ` No call of '${this.functionName}' is shown to lead to that.`
+      } else {
+        ''
+      };
+      return `${subject} is not proved. It ${how}${place}${given}${result}.${unreached}`;
     }
     var state = '';
     for (let group in this.sameObjects) {
@@ -306,12 +380,135 @@ function assumptionsOf(list: GrowableArray<Term>) {
 
 /** A body handed over and not yet verified. */
 final class Waiting {
+  func: WasmFunction;
   name: String;
   body: IrBody;
   /** Whether the body is a method's, with `this` as its first parameter. */
   hasReceiver: boolean;
 
-  new(this.name, this.body, this.hasReceiver);
+  new(this.func, this.name, this.body, this.hasReceiver);
+}
+
+/**
+ * Which check a question is about, in every translation of one body:
+ * a check of the body itself, by its place in `Translation.checks`, or
+ * a check of a callee's body that the translation reads
+ * (`Translation.inner`), by the way to the call and the check's place
+ * in that body's list.
+ */
+final class CheckPlace {
+  /** The way to the call whose callee's body has the check, or null for a check of the body itself. */
+  path: GrowableArray<CallStep> | null;
+  index: i32;
+
+  new(this.path, this.index);
+
+  /**
+   * The check in `translation`, or null when `translation` did not
+   * read the callee's body at the call.
+   */
+  checkIn(translation: Translation): ClauseCheck | null {
+    let path = this.path;
+    if (path == null) {
+      return translation.checks[this.index];
+    }
+    for (let inner in translation.inner) {
+      if (inner.index == this.index && isSameWay(inner.path, path)) {
+        return inner.check;
+      }
+    }
+    return null;
+  }
+}
+
+function isSameWay(a: GrowableArray<CallStep>, b: GrowableArray<CallStep>): boolean {
+  if (a.length != b.length) {
+    return false;
+  }
+  for (let index in 0..a.length) {
+    if (a[index].inst != b[index].inst || a[index].intoClauses != b[index].intoClauses) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** A direct call of a function: the function the call is written in, the call's instruction, and where it is. */
+final class CallerSite {
+  caller: WasmFunction;
+  inst: i32;
+  at: SourceLocation | null;
+
+  new(this.caller, this.inst, this.at);
+}
+
+/**
+ * The direct calls in the bodies handed over, by the function called,
+ * and the functions that a body names some other way: as a value, or
+ * in a tail call. Every call of a function that is in the first list
+ * alone is a `call` instruction of one of the bodies.
+ */
+final class Calls {
+  #sites = new HashMap<WasmFunction, GrowableArray<CallerSite>>();
+  #namedOtherwise = new HashSet<WasmFunction>();
+
+  /** `order` has the functions of `bodies` in the order they were handed over. */
+  new(order: GrowableArray<WasmFunction>, bodies: HashMap<WasmFunction, IrBody>) {
+    for (let caller in order) {
+      if (let (true, body) = bodies.get(caller)) {
+        let nodes = body.sources?.nodes;
+        for (let block in body.blocks) {
+          for (let inst in block.insts) {
+            let op = body.op(inst);
+            if (op != IrOp.call && op != IrOp.ret_call && op != IrOp.ref_func) {
+              continue;
+            }
+            let target = calleeIn(body, inst);
+            if (target == null) {
+              continue;
+            }
+            if (op != IrOp.call) {
+              this.#namedOtherwise.add(target);
+              // A function is used as a value through its trampoline,
+              // where it has one.
+              let wrapped = target.closureTrampolineTarget;
+              if (wrapped != null) {
+                this.#namedOtherwise.add(wrapped);
+              }
+              continue;
+            }
+            let at = if (nodes == null || inst >= nodes.length) null else nodes[inst]?.loc ?? null;
+            let site = new CallerSite(caller, inst, at);
+            if (let (true, known) = this.#sites.get(target)) {
+              known.push(site);
+            } else {
+              let known = new GrowableArray<CallerSite>();
+              known.push(site);
+              this.#sites[target] = known;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /** The calls of `func`, or null when not every call of it is a `call` instruction of a body. */
+  of(func: WasmFunction): GrowableArray<CallerSite> | null {
+    if (this.#namedOtherwise.has(func)) {
+      return null;
+    }
+    return this.#sites.get(func) ?? new GrowableArray<CallerSite>();
+  }
+}
+
+/** What `Verifier.#verify` found out about a body, kept for the questions asked from its callers. */
+final class Verified {
+  subject: Waiting;
+  proved: Proved;
+  /** The result for each check of the body, by the check's place in `Translation.checks`. */
+  results: GrowableArray<ClauseResult | null>;
+
+  new(this.subject, this.proved, this.results);
 }
 
 /**
@@ -401,7 +598,7 @@ final class Proved {
 }
 
 /**
- * The calls that check number `index` of `translation` depends on,
+ * The calls that `check`, a check of `translation`, depends on,
  * among those whose callees' bodies may be read and were not, down to
  * `level` (1 for the calls of the body being verified): a question of
  * the check uses an unknown made for the call.
@@ -420,7 +617,7 @@ final class Proved {
  * value. Until the fact is proved nothing rests on it, so a clause past
  * the loop does not depend on the call for it.
  */
-function dependedOn(translation: Translation, index: i32, level: i32, proved: Proved) {
+function dependedOn(translation: Translation, check: ClauseCheck, level: i32, proved: Proved) {
   let calls = new GrowableArray<ReadableCall>();
   if (translation.readable.length == 0) {
     return calls;
@@ -432,7 +629,7 @@ function dependedOn(translation: Translation, index: i32, level: i32, proved: Pr
       notSupposed.add(translation.loopFacts[number].established as i32);
     }
   }
-  for (let question in translation.checks[index].questions) {
+  for (let question in check.questions) {
     let isUsed = partsOutside(terms, question.fails, translation.callFacts, notSupposed);
     for (let call in translation.readable) {
       if (levelOf(call.path) > level || calls.contains(call)) {
@@ -555,8 +752,19 @@ export final class Verifier implements LoweredBodySink {
    * without a body, which a call that names the declaration is read by.
    */
   #declared = new HashMap<NodeId, WasmFunction>();
+  /** The functions of `#bodies`, in the order they were handed over. */
+  #order = new GrowableArray<WasmFunction>();
   /** The bodies still to verify. */
   #waiting = new GrowableArray<Waiting>();
+  /** What was found out about each body verified so far that checks a clause. */
+  #verified = new HashMap<WasmFunction, Verified>();
+  /**
+   * Which functions are private to the code being verified. With it, a
+   * failure in a private function is a fault only when a call leads to
+   * it (`#settlePrivate`). Null treats no function as private. Set it
+   * before asking for `results`.
+   */
+  var boundary: Boundary | null = null;
   /** How many conflicts the solver may have on one clause before giving up. */
   conflictBudget: i64;
   /**
@@ -609,6 +817,9 @@ export final class Verifier implements LoweredBodySink {
   receive(func: WasmFunction, body: IrBody): void {
     // Kept whether or not its own clauses are verified: a function that
     // is verified may call it.
+    if (!this.#bodies.has(func)) {
+      this.#order.push(func);
+    }
     this.#bodies[func] = body;
     // A body made only of a declaration's clauses is read at the calls
     // that name the declaration, and has nothing of its own to prove:
@@ -631,7 +842,7 @@ export final class Verifier implements LoweredBodySink {
       }
     }
     this.#waiting.push(
-      new Waiting(displayName(func), body, func.classType != null && !func.isStatic)
+      new Waiting(func, displayName(func), body, func.classType != null && !func.isStatic)
     );
   }
 
@@ -653,7 +864,203 @@ export final class Verifier implements LoweredBodySink {
         this.#skipped.push(new Skipped(subject.name, error.message));
       }
     }
+    let boundary = this.boundary;
+    if (boundary != null) {
+      this.#settlePrivate(waiting, boundary, bounds, constructors);
+    }
     waiting.clear();
+  }
+
+  /**
+   * Decides, for each failure that is certain in a private function of
+   * `waiting`, whether a call leads to it
+   * (docs/design/verifier.md, "Failures in a private function").
+   *
+   * A private function has no `requires` for the arguments it fails
+   * with, and code outside cannot call it. So the failure is a fault
+   * only when a call that the verifier can see leads to it: the
+   * failure is certain in the function that has the call too, once the
+   * private function's body is read at the call (`#askAt`). When
+   * that function is private as well, its calls are looked at in the
+   * same way, with both bodies read. That is as far up as it goes: a
+   * failure that is still certain in a private function two calls up
+   * is a fault, and the function needs a `requires`.
+   *
+   * Only an unmarked or `debug` clause is looked at. A `static` clause
+   * has to be proved for every argument the function's `requires`
+   * allows.
+   */
+  #settlePrivate(
+    waiting: GrowableArray<Waiting>,
+    boundary: Boundary,
+    bounds: WriteBounds,
+    constructors: Constructors,
+  ): void {
+    let subjects = new HashMap<WasmFunction, Waiting>();
+    for (let subject in waiting) {
+      subjects[subject.func] = subject;
+    }
+    let calls = new Calls(this.#order, this.#bodies);
+    // The calls of `func` when it is private and each of them is in a
+    // body that is verified here, and null otherwise.
+    let callsOf = (func: WasmFunction): GrowableArray<CallerSite> | null => {
+      if (!boundary.isPrivate(func)) {
+        return null;
+      }
+      let sites = calls.of(func);
+      if (sites != null) {
+        for (let site in sites) {
+          if (!subjects.has(site.caller)) {
+            return null;
+          }
+        }
+      }
+      return sites;
+    };
+    for (let subject in waiting) {
+      let found = this.#verified.get(subject.func) ?? null;
+      let sites = callsOf(subject.func);
+      if (found == null || sites == null) {
+        continue;
+      }
+      for (let index in 0..found.results.length) {
+        let result = found.results[index];
+        if (result == null || !result.canFail || result.isObligation) {
+          continue;
+        }
+        try {
+          this.#settle(
+            result, subject.func, index, sites, callsOf, subjects, bounds, constructors
+          );
+        } catch (error) {
+          this.#skipped.push(new Skipped(subject.name, error.message));
+        }
+      }
+    }
+  }
+
+  /**
+   * Says of `result`, a failure that is certain of check number `index`
+   * of the private function `func`, whether one of `sites`, the calls
+   * of `func`, leads to it.
+   */
+  #settle(
+    result: ClauseResult,
+    func: WasmFunction,
+    index: i32,
+    sites: GrowableArray<CallerSite>,
+    callsOf: (func: WasmFunction) => GrowableArray<CallerSite> | null,
+    subjects: HashMap<WasmFunction, Waiting>,
+    bounds: WriteBounds,
+    constructors: Constructors,
+  ): void {
+    for (let site in sites) {
+      let way = new GrowableArray<CallerSite>();
+      way.push(site);
+      let here = this.#askAt(way, index, result.clause, subjects, bounds, constructors);
+      if (here == null) {
+        // The failure stays the fault it is for a function that is not
+        // private.
+        return;
+      }
+      if (!here.canFail) {
+        continue;
+      }
+      let above = callsOf(site.caller);
+      if (above == null) {
+        result.reachedFrom = displayName(site.caller);
+        result.reachedAt = site.at;
+        result.reachedWith = here.example;
+        return;
+      }
+      // The caller is private too, so the calls of it are looked at.
+      for (let outer in above) {
+        let longer = new GrowableArray<CallerSite>();
+        longer.push(outer);
+        longer.push(site);
+        let there = this.#askAt(longer, index, result.clause, subjects, bounds, constructors);
+        if (there == null) {
+          return;
+        }
+        if (there.canFail) {
+          result.reachedFrom = displayName(outer.caller);
+          result.reachedAt = outer.at;
+          result.reachedWith = there.example;
+          result.isReachedFromPrivate = callsOf(outer.caller) != null;
+          return;
+        }
+      }
+    }
+    result.isUnreached = true;
+  }
+
+  /**
+   * What is found about a check when it is asked about in the function
+   * that the first call of `way` is written in: the failure is certain
+   * there too when the result's `canFail` is true. Null when the
+   * question cannot be asked. `way` is a call of that
+   * function's body, then a call of that call's callee, and so on to
+   * the call of the function whose body has the check. The check is
+   * number `index` of that body's, and is of `clause`.
+   *
+   * The caller's body is translated with the callee's body read at
+   * each call of `way`, and the check is asked about as a check of the
+   * caller (`InnerCheck`): can a run of the caller get to the check
+   * with the clause false? An answer is asked about again as a clause
+   * of the caller's own is (`#verify`), with the bodies read of the
+   * calls it depends on, and for one that is certain, of every call.
+   */
+  #askAt(
+    way: GrowableArray<CallerSite>,
+    index: i32,
+    clause: ContractClause,
+    subjects: HashMap<WasmFunction, Waiting>,
+    bounds: WriteBounds,
+    constructors: Constructors,
+  ): ClauseResult | null {
+    let subject = subjects.get(way[0].caller) ?? null;
+    if (subject == null) {
+      return null;
+    }
+    let path = new GrowableArray<CallStep>();
+    for (let site in way) {
+      path.push(new CallStep(site.inst));
+    }
+    let place = new CheckPlace(path, index);
+    let reading = new Reading();
+    reading.add(path);
+    let start = new Asked(this.#translate(subject, bounds, constructors, reading), reading);
+    let readings = new GrowableArray<Asked>();
+    readings.push(start);
+    let known = this.#verified.get(subject.func) ?? null;
+    let proved = known?.proved ?? new Proved(start.translation);
+    let check = place.checkIn(start.translation);
+    // An invariant of a body that is read has no question.
+    if (check == null || check.clause !== clause || check.questions.length == 0) {
+      return null;
+    }
+    var result = this.#askIn(start, check, subject.name, proved, 0);
+    var before = result;
+    var asked = start;
+    for (var level = 1; level <= LEVELS && before.verdict == Verdict.NotProved; level += 1) {
+      let next = this.#reading(
+        asked, place, level, before.isExact, readings, start, proved, subject, bounds, constructors
+      );
+      if (next == null) {
+        break;
+      }
+      let again = place.checkIn(next.translation);
+      if (again == null || again.questions.length == 0) {
+        return null;
+      }
+      let answer = this.#askIn(next, again, subject.name, proved, 0);
+      if (answer.verdict != Verdict.GaveUp) {
+        result = answer;
+      }
+      before = answer;
+      asked = next;
+    }
+    return result;
   }
 
   /**
@@ -717,7 +1124,7 @@ export final class Verifier implements LoweredBodySink {
         if (proved.checks[index]) {
           continue;
         }
-        let result = this.#askIn(first, index, subject.name, proved, results);
+        let result = this.#askIn(first, checks[index], subject.name, proved, results);
         found[index] = result;
         if (result.verdict == Verdict.Proved) {
           proved.checks[index] = true;
@@ -732,6 +1139,7 @@ export final class Verifier implements LoweredBodySink {
         if (proved.checks[index] || start == null) {
           continue;
         }
+        let place = new CheckPlace(null, index);
         // The last question about the clause: its answer, and the
         // translation it was asked of.
         var before = start;
@@ -746,12 +1154,14 @@ export final class Verifier implements LoweredBodySink {
             break;
           }
           let next = this.#reading(
-            asked, index, level, isCertain, readings, first, proved, subject, bounds, constructors
+            asked, place, level, isCertain, readings, first, proved, subject, bounds, constructors
           );
           if (next == null) {
             break;
           }
-          let result = this.#askIn(next, index, subject.name, proved, results);
+          let result = this.#askIn(
+            next, next.translation.checks[index], subject.name, proved, results
+          );
           result.bodiesRead = next.translation.bodiesRead;
           if (result.verdict == Verdict.Proved) {
             proved.checks[index] = true;
@@ -773,6 +1183,7 @@ export final class Verifier implements LoweredBodySink {
         this.#results.push(result);
       }
     }
+    this.#verified[subject.func] = new Verified(subject, proved, found);
   }
 
   #translate(
@@ -784,15 +1195,16 @@ export final class Verifier implements LoweredBodySink {
   }
 
   /**
-   * Asks about check number `index` of the translation `asked`,
-   * supposing each clause that `proved` marks. A translation has its own
+   * Asks about `check`, a check of the translation `asked`, supposing
+   * each clause that `proved` marks. A translation has its own
    * variable for "this clause is proved" (`ClauseCheck.established`),
    * and every translation of a body has the same checks in the same
    * order, so the clauses proved are kept by number.
    */
-  #askIn(asked: Asked, index: i32, name: String, proved: Proved, results: i32): ClauseResult {
+  #askIn(
+    asked: Asked, check: ClauseCheck, name: String, proved: Proved, results: i32,
+  ): ClauseResult {
     let translation = asked.translation;
-    let check = translation.checks[index];
     let none = new GrowableArray<Term>();
     // The facts proposed for the body's loops are supposed before they
     // are asked about. A failure found that way is a failure without
@@ -883,8 +1295,8 @@ export final class Verifier implements LoweredBodySink {
 
   /**
    * The translation of `subject`'s body that reads what `from` read,
-   * and the bodies of the calls, down to `level`, that check number
-   * `index` depends on. Null when that is no more than `from` read:
+   * and the bodies of the calls, down to `level`, that the check at
+   * `place` depends on. Null when that is no more than `from` read:
    * the check depends on no call, down to that level, whose callee's
    * body may be read and was not.
    *
@@ -904,7 +1316,7 @@ export final class Verifier implements LoweredBodySink {
    */
   #reading(
     from: Asked,
-    index: i32,
+    place: CheckPlace,
     level: i32,
     readsAll: boolean,
     readings: GrowableArray<Asked>,
@@ -917,10 +1329,14 @@ export final class Verifier implements LoweredBodySink {
     let reading = from.reading.copy();
     var asked = from;
     while (true) {
+      let check = place.checkIn(asked.translation);
+      if (check == null) {
+        break;
+      }
       let more = if (readsAll) {
         asked.translation.readable
       } else {
-        dependedOn(asked.translation, index, level, proved)
+        dependedOn(asked.translation, check, level, proved)
       };
       var isMore = false;
       for (let call in more) {
@@ -959,7 +1375,7 @@ export final class Verifier implements LoweredBodySink {
       if (!isMore) {
         break;
       }
-      asked = this.#readingOf(reading, first, index, readings, subject, bounds, constructors);
+      asked = this.#readingOf(reading, first, place, readings, subject, bounds, constructors);
     }
     return if (asked === from) null else asked;
   }
@@ -972,7 +1388,7 @@ export final class Verifier implements LoweredBodySink {
   #readingOf(
     reading: Reading,
     first: Asked,
-    index: i32,
+    place: CheckPlace,
     readings: GrowableArray<Asked>,
     subject: Waiting,
     bounds: WriteBounds,
@@ -994,7 +1410,9 @@ export final class Verifier implements LoweredBodySink {
     }
     let theirs = asked.translation.checks;
     let ours = first.translation.checks;
-    if (theirs.length != ours.length || theirs[index].clause !== ours[index].clause) {
+    let isOther = place.path == null && theirs.length == ours.length &&
+      theirs[place.index].clause !== ours[place.index].clause;
+    if (theirs.length != ours.length || isOther) {
       throw new Error('a translation that reads bodies has other checks than the one that reads none');
     }
     if (asked.translation.loopFacts.length != first.translation.loopFacts.length) {

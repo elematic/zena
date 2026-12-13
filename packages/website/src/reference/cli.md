@@ -134,6 +134,10 @@ zena verify [paths...] [options]
   API.
 - Exits `1` when a clause is shown to fail, or when a `static` clause cannot be
   proved.
+- A clause shown to fail in a private function counts only when a call leads to
+  the failure. Private is a top-level function that the package's public
+  libraries (or the named files) do not export, and a method, getter or setter
+  whose name starts with `#`.
 
 | Flag                    | Description                                                                                                |
 | :---------------------- | :--------------------------------------------------------------------------------------------------------- |

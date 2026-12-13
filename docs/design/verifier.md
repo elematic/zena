@@ -110,7 +110,11 @@ whether, with the same arguments, any values of what it does not know
 would avoid it. When none would, the failure is every run's with those
 arguments, and is a fault. That covers a function that misuses an
 object it made itself, where what the object holds is known from its
-constructor and from what the calls on it ensure.
+constructor and from what the calls on it ensure. For a private
+function, such as a method whose name starts with `#`, one more thing
+has to hold: the verifier finds a call of the function that leads to
+the failure
+([Failures in a private function](#failures-in-a-private-function)).
 
 ## Assumptions
 
@@ -2044,6 +2048,256 @@ compile's own classes outside a recorded operation, that is not yet a
 proof for every program that uses the package (library-proofs.md,
 "Open operations").
 
+### Failures in a private function
+
+A failure inside a private function is a fault only when a call leads
+to it. This section says which functions are private, how the
+verifier looks for such a call, and what it reports. It is built:
+`Boundary` (`packages/verifier/src/boundary.zena`) says which
+functions are private, and `Verifier.#settlePrivate`
+(`packages/verifier/src/verify.zena`) looks at their calls.
+
+`zena verify` verifies each function by itself, for every argument
+that the function's `requires` clauses allow. That is right for a
+function that any code can call. For a helper that only the code
+being verified calls, verifying it by itself finds failures for
+arguments that no call may ever pass:
+
+```zena
+final class Rewriter {
+  #terms: Terms;
+
+  new(this.#terms);
+
+  #zero(width: i32): Term {
+    return this.#terms.bitVectorConstant(0, width);
+  }
+
+  #clear(a: Term): Term {
+    return this.#zero(this.#terms.width(a));
+  }
+}
+```
+
+`bitVectorConstant` has `requires (width >= 1 && width <= 64)`.
+Verified by itself, `#zero` breaks that clause when `width` is 0,
+whatever `this.#terms` holds. Without the rule of this section,
+`zena verify` reports the call inside `#zero` as a fault. But `#zero`
+is called only inside `Rewriter`, and the one call there passes
+`this.#terms.width(a)`. Nothing shows that this value is ever 0. To
+get rid of the report, the author would have to give `#zero` the same
+`requires` that `bitVectorConstant` has. No caller needs to be told
+that: no other code can call `#zero`.
+
+**The edge.** The code that `zena verify` verifies has an edge, a
+list of libraries. A library is one source file.
+
+- For `zena verify` run in a package, the edge is the package's
+  public libraries: the ones that the `exports` of its manifest
+  names.
+- For `zena verify <paths>`, the edge is the named files.
+
+Code outside can call a top-level function by name only when a
+library at the edge exports it. A library exports a function that it
+declares with `export`, and one that it re-exports from another
+library. The rule below is the same for a package and for named
+files. Only the list of libraries at the edge differs.
+
+**Which functions are private.** A function is _private_ when it is
+one of these two kinds:
+
+- a top-level function that no library at the edge exports. In a
+  package this takes in a function that an internal library exports
+  for the package's other libraries;
+- a method, getter or setter whose name starts with `#`.
+
+Every call of a private function is written in the code being
+verified, so the verifier can find them all. Four kinds of function
+are of one of those two kinds and are still not private:
+
+- **A function that is used as a value.** A function that is passed
+  as an argument, or kept in a variable, can be called by any code
+  that gets hold of the value.
+- **A function that the initializer of a module variable or of a
+  static field mentions.** The initializers run in the program's
+  start code. The verifier is not handed the start code, so it cannot
+  look at a call written there.
+- **A function with a call that the verifier cannot ask about**,
+  such as a call in a clause of a method without a body.
+- **A constructor**, also a named one whose name starts with `#`
+  (`new #fromBytes(...)`). The compiler lowers a constructor to
+  several functions, and the constructor of a subclass calls them
+  too. The rule does not follow those calls. Whether it should is an
+  [open question](#open-questions).
+
+A method without `#` is not private either, also when no library at
+the edge exports its class. Code outside can hold an object of the
+class through an interface, a superclass or a type that the compiler
+infers, and can call the method on the object without naming the
+class. This is an [open question](#open-questions) too.
+
+**The rule.** Take a failure inside a private function that would be
+a fault in a function that is not private
+([Obligations](#obligations)), of an unmarked or `debug` clause. It
+is a fault only when the verifier finds a call that _leads to_ the
+failure: the failure is certain in the function that has the call
+too, once the verifier reads the body of the private function at the
+call. The steps below say how the verifier looks, and how far. The
+clause can be the private function's own `ensures`, or the `requires`
+of a function that it calls, as in `#zero`.
+
+**How the verifier decides.** In these steps a failure is _certain
+in a function_ when the function has arguments with which every run
+that gets to the clause's check fails it. What a field holds and
+what a call returns are values that the verifier does not know, and
+the failure has to be the same for every value of them
+([Obligations](#obligations)). A function with no parameters has one
+set of arguments, the empty one.
+
+1. The verifier verifies the private function by itself, as it does
+   every function. The next steps are only for a clause whose failure
+   is certain in the private function, as the failure in `#zero` is
+   for `width` 0. For every other clause nothing changes.
+2. The verifier takes each call of the private function in turn. It
+   translates the function that has the call once more, this time
+   with the private function's body read at that call
+   ([Reading a callee's body](#reading-a-callees-body)). The check
+   inside the private function is then one of the calling function's
+   own checks, and the verifier finds out whether its failure is
+   certain in the calling function. Only that one check is looked
+   at: the calling function's own clauses are not reported again.
+   A call at which the solver reaches its limit is not shown to lead
+   to the failure.
+   - In `#clear` the argument is `this.#terms.width(a)`, and the
+     verifier does not know its value. The check fails for some
+     values of it and holds for others. So the failure is not certain
+     in `#clear`, and this call leads to no fault.
+   - Suppose `Rewriter` also had a method `reset(): Term` that returns
+     `this.#zero(0)`. The check fails in every run of `reset` that
+     gets to it, so the failure is certain in `reset`. `reset` is not
+     private, so the failure is a fault.
+   - Suppose `Rewriter` had a method `sized(width: i32): Term` that
+     returns `this.#zero(width)`. The failure is certain in `sized`,
+     for `width` 0. `sized` is not private, and any code may call
+     `sized(0)`, so the failure is a fault. With
+     `requires (width >= 1 && width <= 64)` on `sized`, 0 is no
+     argument that `sized` allows, and the fault is gone.
+3. Where the failure is certain in a calling function that is private
+   too, the verifier does step 2 for the calls of that function, with
+   both bodies read. `reset` and `sized` are one call up from
+   `#zero`. A function that calls a private function which calls
+   `#zero` is two calls up. The verifier stops there, because two
+   bodies inside one another is as deep as it reads. If the failure
+   is certain in a function two calls up and that function is private
+   as well, the failure is a fault, and the report says where the
+   verifier stopped. A `requires` on one of the private functions on
+   the way then says what the calls have to pass, and the verifier
+   asks about that clause at each call.
+
+A private function that nothing calls therefore has no fault of this
+kind.
+
+**Where the failure stays a fault.** In two cases the verifier cannot
+ask whether a call leads to the failure. The failure is then a fault,
+as in a function that is not private, and a `requires` on the private
+function is how to say what its calls pass.
+
+- The body of the private function may not be read at a call
+  ([Reading a callee's body](#reading-a-callees-body)), as for an
+  `async` function.
+- The clause is the invariant of a loop in the private function. A
+  body that is read at a call has no question for an invariant.
+
+**What the verifier misses.** In these cases a call leads to a
+failure, and `zena verify` still reports no fault:
+
+- The call is written in a function that has no body in the compile,
+  such as a generic method ([`zena verify`](#zena-verify)). The
+  verifier does not see that call.
+- The call is written in a test of the package. A test can import an
+  internal library and call what the library exports. `zena verify`
+  does not verify tests.
+
+A program that runs the clause still stops at its check.
+
+**What the report says.** A fault is reported at the check inside the
+private function. The report names the call that leads to the
+failure and the function the call is written in:
+
+```
+src/rewriter.zena:7:12: Rewriter.#zero: the call of 'Terms.bitVectorConstant': 'requires (width >= 1 && width <= 64)' is not proved. The call at src/rewriter.zena:15:17, in 'Rewriter.reset', always leads to the failure.
+```
+
+Where the failure needs an argument of the calling function, the
+report gives one. This is the report for `sized`:
+
+```
+... is not proved. The call at src/rewriter.zena:19:17, in 'Rewriter.sized', leads to the failure when 'Rewriter.sized' is called with width = 0.
+```
+
+For a fault at the limit of step 3, the report adds a sentence:
+`'Rewriter.#inner' is private too, and the verifier does not look at
+the calls of it.`
+
+When the verifier finds no call that leads to the failure, the
+failure is no fault. `--verbose` prints the failure with the
+arguments of the private function that break the clause, and the
+reason:
+
+```
+src/rewriter.zena:7:12: Rewriter.#zero: the call of 'Terms.bitVectorConstant': 'requires (width >= 1 && width <= 64)' is not proved. It fails for width = 0. No call of 'Rewriter.#zero' is shown to lead to that.
+```
+
+**What does not change.**
+
+- **No proof changes.** A program checks its unmarked clauses when it
+  runs, and nothing rests on a `debug` clause that is not proved. The
+  rule decides only which failures `zena verify` calls faults.
+- **A function that is not private** is verified for every argument:
+  a function that a library at the edge exports, a method without
+  `#`, a constructor, and a function used as a value. The verifier
+  cannot see every call of it. A `requires` on such a function is how
+  its callers learn what they have to pass.
+- **A private function with a `requires`** is treated as any
+  function with one. At each call of the function, the verifier asks
+  whether the call meets the clause.
+- **A `static` clause inside a private function** still has to be
+  proved in the function by itself. Proving it at each call instead
+  is an [open question](#open-questions).
+
+**What it costs.** Nothing for a private function with no failure
+that is certain in it. For one that has such a failure, the calling
+function is translated once more for each call. `packages/smt` and
+`packages/verifier` have five private functions with such a failure.
+Each of them used to have a `requires` that repeated its callee's.
+Without those clauses `zena verify` reports no fault in either
+package, and takes as long as it did with them: 4.3 seconds for
+`packages/smt` and 46 for `packages/verifier`.
+
+**Alternatives.**
+
+- **Require the `requires`.** This is what the verifier did before
+  the rule. Each of those five functions had a `requires` that
+  repeated its callee's.
+- **Never report a failure inside a private function.** Then the
+  call `this.#zero(0)` in `reset` is reported nowhere. Verified by
+  itself, `reset` has no check that fails: `#zero` has no `requires`
+  for the verifier to ask about at the call.
+- **No fault for a failure that is still certain in a private
+  function two calls up.** A call further up that leads to the
+  failure would then be reported nowhere. The cost of the fault is
+  one `requires`, in code where a value is passed down through three
+  private functions, one calling the next.
+- **Call a function private only when its own library does not
+  export it.** The edge would then be each file. A package's internal
+  libraries export functions for each other, and each of those would
+  need the `requires`. The verifier knows which libraries are at the
+  edge either way.
+- **Have a tool write the `requires`.**
+  [Clauses written by a tool](#clauses-written-by-a-tool) is for a
+  package's public API, where another package needs the clause. On a
+  private function the clause would be read by no one.
+
 ### Cost, the cache and parallel proofs
 
 Most conditions cost little. The first verifier proves or breaks
@@ -2123,7 +2377,11 @@ A package is _verified_ when `zena verify`, run in it, finds no fault:
 
 - every `static` clause of the functions its public API reaches is
   proved;
-- no clause of those functions, of any kind, is shown to fail.
+- no clause of those functions, of any kind, is shown to fail. An
+  unmarked or `debug` clause inside a private function is shown to
+  fail only when the verifier finds a call of the function that
+  leads to the failure
+  ([Failures in a private function](#failures-in-a-private-function)).
 
 It is not a claim that every clause is proved. A clause the program
 checks may be left unproved, and the program then checks it.
@@ -3033,6 +3291,36 @@ rules were considered:
   See "Finer write bounds" above. A `modifies` clause on every open
   method of a package's API is the other end, and more to write than
   the language asks for anywhere else.
+- **A `static` clause inside a private function.**
+  [Failures in a private function](#failures-in-a-private-function)
+  is about unmarked and `debug` clauses. A `static` clause could be
+  handled the same way. Suppose `bitVectorConstant` there had a
+  `static requires` for the width. Today `#zero` needs a
+  `static requires` of its own that says the same, and the verifier
+  proves that clause at each call of `#zero`. The verifier could
+  instead read the body of `#zero` at each call of it, and prove
+  what `bitVectorConstant` requires there. The clause would count as
+  proved when it is proved at every call. That proves it for every
+  run, because every run gets into `#zero` through one of those
+  calls. The verifier would have to see every call of
+  `#zero`. It does not see a call written in a generic method, which
+  has no body in a compile of libraries
+  ([`zena verify`](#zena-verify)). It is not decided.
+- **Methods and constructors that only their own package can call.**
+  The rule for a private function
+  ([Failures in a private function](#failures-in-a-private-function))
+  covers a top-level function that the package does not export, and
+  a member whose name starts with `#`. Two more kinds of function can
+  be called only inside the package. One is a method without `#` of a
+  class that the package does not export. For those the verifier
+  would have to find every call through an interface or through an
+  overridden method that can run the method, and to know that no
+  object of the class gets to code outside. The other is a
+  constructor: one whose name starts with `#`, and any constructor of
+  such a class. A `new` runs the functions that the compiler lowers
+  the constructor to, and so does the constructor of each subclass,
+  so the verifier would have to follow those calls. Whether the rule
+  should cover either kind is open.
 - **Class invariants.** [class-invariants.md](./class-invariants.md)
   designs the ones over state that cannot change: proved at each
   constructor, and assumed of every object of the class. A condition
