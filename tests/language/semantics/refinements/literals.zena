@@ -1,0 +1,83 @@
+// @mode: check
+
+// A literal where a refinement type is expected is of that type when the
+// `where` condition is true for it, which the checker evaluates.
+
+let MAX_WIDTH = 64;
+let LOWEST = -10;
+let SEPARATOR = ',';
+let ENABLED = true;
+
+type Positive = i32 where (self > 0);
+type Even = Positive where (self % 2 == 0);
+type Width = i32 where (self >= 1 && self <= MAX_WIDTH);
+type Byte = u8 where (self != 255);
+type Big = i64 where (self > 4000000000);
+type Offset = i32 where (self >= LOWEST && -self >= LOWEST);
+type Scaled = i32 where (self * 2 + 1 < 100 || self == 1000);
+type NonEmpty = String where (self != '');
+type Field = String where (self != SEPARATOR);
+type Yes = boolean where (self);
+type On = boolean where (self == ENABLED && !(self != true));
+
+function half(p: Positive): i32 {
+  return p >> 1;
+}
+
+function accepted(): i32 {
+  let p: Positive = 5;
+  let e: Even = 6;
+  let w: Width = 64;
+  let b: Byte = 254;
+  let big: Big = 4000000001;
+  let low: Offset = -10;
+  let high: Offset = 10;
+  let s: Scaled = 49;
+  let special: Scaled = 1000;
+  let name: NonEmpty = 'a';
+  let field: Field = 'a,b';
+  let y: Yes = true;
+  let on: On = true;
+  var q: Positive = 1;
+  q = 2;
+  let maybe: NonEmpty | null = 'x';
+  let list: ImmutableArray<Positive> = [1, 2, 3];
+  let record: {n: Positive, name: NonEmpty} = {n: 5, name: 'n'};
+  return half(5) + p + e + w + (big as i32) + low + high + s + special +
+      name.utf8.length + field.utf8.length + q + list.length + record.n +
+      (if (y && on && maybe != null && b < 255) 1 else 0);
+}
+
+function returned(): Positive {
+  return 7;
+}
+
+function withDefault(n: Positive = 1): i32 {
+  return n;
+}
+
+function rejected(): i32 {
+  let p: Positive = 0; // @error: 0 is not of type 'Positive': Positive requires (self > 0).
+  let n: Positive = -5; // @error: -5 is not of type 'Positive': Positive requires (self > 0).
+  let e: Even = 7; // @error: 7 is not of type 'Even': Even requires (self % 2 == 0).
+  let under: Even = -2; // @error: -2 is not of type 'Positive': Positive requires (self > 0).
+  let w: Width = 65; // @error: 65 is not of type 'Width': Width requires (self >= 1 && self <= MAX_WIDTH).
+  let b: Byte = 255; // @error: 255 is not of type 'Byte': Byte requires (self != 255).
+  let big: Big = 5; // @error: 5 is not of type 'Big': Big requires (self > 4000000000).
+  let low: Offset = -11; // @error: -11 is not of type 'Offset'
+  let s: Scaled = 50; // @error: 50 is not of type 'Scaled'
+  let name: NonEmpty = ''; // @error: '' is not of type 'NonEmpty': NonEmpty requires (self != '').
+  let field: Field = ','; // @error: ',' is not of type 'Field'
+  let y: Yes = false; // @error: false is not of type 'Yes': Yes requires (self).
+  let outOfRange: Byte = 300; // @error: Integer literal 300 is out of range for type 'u8'.
+  let wrongKind: Positive = 'a'; // @error: Type mismatch: 'String' is not assignable to 'Positive'.
+  return half(0); // @error: 0 is not of type 'Positive': Positive requires (self > 0).
+}
+
+function returnedWrong(): Positive {
+  return 0; // @error: 0 is not of type 'Positive'
+}
+
+function defaultWrong(n: Positive = 0): i32 { // @error: 0 is not of type 'Positive'
+  return n;
+}

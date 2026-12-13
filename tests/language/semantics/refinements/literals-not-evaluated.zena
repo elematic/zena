@@ -1,0 +1,45 @@
+// @mode: check
+
+// A `where` condition the checker does not evaluate is an error at the
+// literal: accepting the literal would make a value that the condition
+// was never checked for.
+
+let TYPED: i32 = 10;
+let COMPUTED = 5 + 5;
+
+function isEven(n: i32): boolean {
+  return n % 2 == 0;
+}
+
+type ByCall = i32 where (isEven(self));
+type ByDivision = i32 where (self / 2 > 1.0);
+type ByFloat = f64 where (self > 0.5);
+type ByTyped = i32 where (self < TYPED);
+type ByComputed = i32 where (self < COMPUTED);
+type ByMember = String where (self.utf8.length > 0);
+type ByOverflow = i32 where (self * 1000000 > 0);
+type ByLiteralOverflow = i64 where (self > 2000000000 + 2000000000);
+type ByUnsigned = u32 where (self > 5 - 10);
+type ByHex = i32 where (self != 0xFF);
+type ByZero = i32 where (self % 0 == 0);
+
+function notEvaluated(): i32 {
+  let a: ByCall = 2; // @error: Cannot tell at compile time whether 2 is of type 'ByCall': a 'where' condition with a call is not evaluated for a literal.
+  let b: ByDivision = 4; // @error: a 'where' condition with the operator '/' is not evaluated
+  let c: ByFloat = 1.0; // @error: a 'where' condition with a floating-point number is not evaluated
+  let d: ByTyped = 1; // @error: a 'where' condition with a read of 'TYPED' is not evaluated
+  let e: ByComputed = 1; // @error: a 'where' condition with a read of 'COMPUTED' is not evaluated
+  let f: ByMember = 'a'; // @error: a 'where' condition with a member access is not evaluated
+  let g: ByOverflow = 5000; // @error: a 'where' condition with arithmetic that leaves the range of 'i32' is not evaluated
+  let h: ByLiteralOverflow = 5; // @error: a 'where' condition with arithmetic that leaves the range of 'i32' is not evaluated
+  let i: ByUnsigned = 7; // @error: a 'where' condition with a number outside the range of 'u32' is not evaluated
+  let j: ByHex = 1; // @error: a 'where' condition with a literal that is not decimal is not evaluated
+  let k: ByZero = 1; // @error: a 'where' condition with a remainder by zero is not evaluated
+  let hex: ByCall = 0x10; // @error: a 'where' condition with a literal that is not decimal is not evaluated
+  return 0;
+}
+
+// The small case is evaluated: only a result that would wrap is not.
+function evaluated(): ByOverflow {
+  return 5;
+}

@@ -1,11 +1,13 @@
 # Refinement types
 
-Status: **Partly built.** The declaration is built, and a value of a
-refinement type is usable as a value of its base: step 1 and the first
-part of step 2 of [Implementation steps](#implementation-steps). No
-program can make a value of a refinement type yet, since a cast to one
-and a test for one are errors until they compile to a check of the
-predicate (the rest of step 2).
+Status: **Partly built.** The declaration is built, a value of a
+refinement type is usable as a value of its base, and a literal is
+checked against the predicate at compile time: step 1, the first part of
+step 2 and the literals of step 4 of
+[Implementation steps](#implementation-steps). A literal is the only
+source of a refinement's values so far, since a cast to one and a test
+for one are errors until they compile to a check of the predicate (the
+rest of step 2).
 
 A refinement type is a type plus a predicate its values satisfy:
 
@@ -139,9 +141,10 @@ A value takes on a refinement in three ways:
   names the type and its predicate, `Positive requires (self > 0)`. The
   cast is the one place the check runs.
 - **A literal.** `let p: Positive = 5;` is accepted when the checker can
-  evaluate the predicate on the literal. The first version evaluates
-  comparisons and arithmetic on numeric and string literals and refuses
-  anything else, with the cast as the way out: `expensive() as Positive`.
+  evaluate the predicate on the literal and it is true. The first
+  version evaluates comparisons and arithmetic on integer, string and
+  boolean literals and refuses anything else, with the cast as the way
+  out: `expensive() as Positive`.
 - **A type test.** `if (x is Positive) { ... }` evaluates the predicate
   and narrows `x` to `Positive` on the true branch, as `is` narrows to a
   class. The predicate is a boolean expression, so a type test on a
@@ -286,13 +289,62 @@ at the declaration, naming the path.
   to `R` on the true branch and does nothing on the false branch. A
   `requires (x is R)` narrows `x` to `R` in the body, as any `requires`
   narrows. A `match` arm `case R:` is the same test.
-- **Literals**: a numeric or string literal in a position typed `R`
-  has `R`'s predicate evaluated on it at compile time when the predicate
-  is built from comparisons, `&&`, `||`, `!` and arithmetic on `self`
-  and literals, and `self.length` on a string literal. Otherwise the
-  literal is an error there, and `as R` is the explicit form.
+- **Literals**: a number, string or boolean literal in a position typed
+  `R` has `R`'s predicate evaluated on it at compile time, and the
+  predicates of the refinements under `R` first. A predicate that is
+  false is an error at the literal, `0 is not of type 'Positive':
+Positive requires (self > 0).` A predicate the evaluator gives up on is
+  an error there too, and `as R` is the explicit form. See
+  [The literal evaluator](#the-literal-evaluator).
 - **Contextual typing** of literals carries through: `let p: Positive =
-5` and `half(5)` both type `5` as `Positive`.
+5` and `half(5)` both type `5` as `Positive`, and so does a literal in
+  an array or a record whose expected type has `Positive` in that place.
+  A literal argument to an overloaded function is typed by the overload
+  the call selects. Where one overload takes `Positive` and another
+  `i32`, a literal selects the `i32` one, and a value of type `Positive`
+  the other.
+
+### The literal evaluator
+
+The evaluator computes what the program would compute for the literal,
+or gives up. It never guesses: accepting a literal that the predicate
+was not evaluated for would make a value of the type that nothing
+checked.
+
+It evaluates:
+
+- `self`, which is the literal;
+- integer, string and boolean literals;
+- a top-level `let` with no type annotation whose initializer is a
+  literal, in this library or imported, so that `self <= MAX_WIDTH`
+  works with `let MAX_WIDTH = 64;`. The scope pass records such an
+  initializer for the checker to find;
+- `!`, unary `-`, `&&` and `||` (the right operand only when the
+  program would run it), the comparisons, `==`, `!=`, `+`, `-`, `*` and
+  `%`.
+
+It gives up on everything else: a call, a member access (`self.length`
+included), a cast, a floating-point number, `/`, a hexadecimal, binary
+or octal literal (a bit pattern, whose value depends on its type), and
+a `let` with a type annotation or a computed initializer.
+
+It also gives up where the program's arithmetic would wrap. An integer
+has the type the checker gives it, and a result outside that type's
+range is not evaluated:
+
+```zena
+type Small = i32 where (self * 1000000 > 0);
+
+let a: Small = 5;    // accepted: 5000000 > 0
+let b: Small = 5000; // error: the product leaves the range of i32
+```
+
+At run time `5000 * 1000000` wraps to a negative `i32`, so the
+predicate is false for `5000`. The evaluator does not model the wrap.
+It refuses, and the error says why. Arithmetic on two literals, as in
+`self > 5 - 10`, has to fit `i32` whatever type its context gives it,
+since a result that fits `i32` is the same number in every integer
+type.
 
 ## Running
 
@@ -432,12 +484,13 @@ are either foreign or taken. `self` is contextual inside `where` only.
 
 ## Open questions
 
-- **The literal evaluator.** How much of a predicate the checker
-  evaluates on literals. Comparisons and arithmetic on numeric literals
-  cover `Positive`, `Percent` and ranges; `String` methods beyond
-  `length` likely do not pay for themselves. For a `static` refinement
-  this subset is also the whole predicate language until the verifier
-  widens it.
+- **The literal evaluator.** How much more of a predicate the checker
+  should evaluate on literals. What is built covers `Positive`,
+  `Percent`, `Width` and ranges. Not built: floating-point numbers
+  (the evaluator would have to round as the program does, at `f32` as
+  well), a string's length, and calls to pure functions. For a
+  `static` refinement this subset is also the whole predicate language
+  until the verifier widens it.
 - **Narrowing from a predicate's own text.** `if (x > 0)` could narrow
   `x` to `Positive` without a cast if the checker matched the condition
   against the predicate. It is a small verifier, and the real one
@@ -490,7 +543,11 @@ are either foreign or taken. `self` is contextual inside `where` only.
 3. Narrowing from `is R`, in `if`, `requires` and `match`.
 4. Literals: the evaluator for numeric and string predicates, and
    contextual typing. With it, `static type`: the predicate restricted
-   to the evaluator's subset.
+   to the evaluator's subset. **The evaluator and contextual typing are
+   built** (`checker/refinement-literals.zena`, called from
+   `checkExpression`), for integers, strings and booleans. `static
+type` is not, and neither is a literal as the operand of a cast
+   (`8080 as Port`), which waits for the cast.
 5. Records, tuples and immutable classes as bases; generic refinements.
 6. The formatter, the language reference and the website.
 

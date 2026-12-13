@@ -1,0 +1,503 @@
+/**
+ * A literal where a refinement type is expected
+ * (docs/design/refinement-types.md, "Introduction"): `let p: Positive =
+ * 5;` is accepted when the `where` condition of `Positive` is true for
+ * `5`, which is decided here, at compile time.
+ *
+ * The evaluator computes what the program would compute, or gives up.
+ * It knows integers, strings and booleans; `self`; literals; a `let`
+ * whose initializer is a literal; `!`, unary `-`, `&&`, `||`, the
+ * comparisons, `==`, `!=`, `+`, `-`, `*` and `%`. It gives up on
+ * anything else, and on arithmetic whose result leaves the range of its
+ * type, where the program's result would wrap. Giving up is an error at
+ * the literal: accepting a literal that the condition was not evaluated
+ * for would make a value of the type that was never checked.
+ */
+import {
+  AsExpression, BinaryExpression, BooleanLiteral, CallExpression,
+  Expression, Identifier, MemberExpression, NumberLiteral, StringLiteral,
+  UnaryExpression
+} from '../ast.zena';
+import { DiagnosticCode } from '../diagnostics.zena';
+import { Symbol } from '../scope/symbol.zena';
+import { SemanticModel } from '../semantic-model.zena';
+import {
+  ErrorType, I16Type, I32Type, I64Type, I8Type, Type, TypeAliasType,
+  U16Type, U32Type, U64Type, U8Type, UnionType, baseType,
+  integerLiteralMagnitude, integerLiteralRadix, isBigIntLiteralRaw,
+  isIntegerType, promoteNumeric, typeToString
+} from '../types.zena';
+import { CheckerContext } from './context.zena';
+import { isAssignableTo } from './relations.zena';
+import { subtractNullFromType } from './unions.zena';
+
+enum ConstantKind { Integer, Boolean, Text }
+
+/** A value the evaluator has computed. */
+final class Constant {
+  kind: ConstantKind;
+  /** The value of an `Integer`. */
+  integer: i64;
+  /** The value of a `Boolean`. */
+  truth: boolean;
+  /** The value of a `Text`. */
+  text: String;
+  /**
+   * The type of an `Integer`. Null for an integer literal that has not
+   * met a typed operand yet: it takes the type of the first one it
+   * meets, as the checker types a literal from the operand beside it.
+   */
+  type: Type | null;
+
+  new(this.kind, this.integer, this.truth, this.text, this.type);
+}
+
+function integerOf(value: i64, type: Type | null) {
+  return new Constant(ConstantKind.Integer, value, false, '', type);
+}
+
+function truthOf(value: boolean) {
+  return new Constant(ConstantKind.Boolean, 0, value, '', null);
+}
+
+function textOf(value: String) {
+  return new Constant(ConstantKind.Text, 0, false, value, null);
+}
+
+/** Two values this size or smaller add and subtract without leaving i64. */
+let ADD_LIMIT: i64 = 4611686018427387904;
+
+/** Two values this size or smaller multiply without leaving i64. */
+let MULTIPLY_LIMIT: i64 = 2147483648;
+
+function within(value: i64, limit: i64) {
+  return value >= -limit && value <= limit;
+}
+
+/** Whether `value` is a value of the integer type `t`. */
+function fitsInteger(value: i64, t: Type): boolean {
+  return match (baseType(t)) {
+    case I8Type: value >= -128 && value <= 127
+    case U8Type: value >= 0 && value <= 255
+    case I16Type: value >= -32768 && value <= 32767
+    case U16Type: value >= 0 && value <= 65535
+    case I32Type: value >= -2147483648 && value <= 2147483647
+    case U32Type: value >= 0 && value <= 4294967295
+    case I64Type: true
+    // A u64 above i64's range is not held here: the literal that would
+    // make one is refused where it is read.
+    case U64Type: value >= 0
+    case _: false
+  };
+}
+
+/** Evaluates `where` conditions for one literal. */
+final class WhereEvaluator {
+  ctx: CheckerContext;
+  /** The literal's value, which `self` stands for. */
+  var value: Constant | null = null;
+  /** The symbol of `self` in the condition being evaluated. */
+  var selfSymbol: Symbol | null = null;
+  /**
+   * The model of the library that declares the condition being
+   * evaluated, which is where the condition's names are resolved.
+   */
+  var model: SemanticModel;
+  /**
+   * What stopped the evaluation, as the words after "a 'where'
+   * condition with". Empty while nothing has.
+   */
+  var stopped: String = '';
+  /** Whether the literal is an integer outside its type's range. */
+  var outOfRange = false;
+
+  new(this.ctx) : model = ctx.model;
+
+  #stop(reason: String): Constant | null {
+    if (this.stopped == '') {
+      this.stopped = reason;
+    }
+    return null;
+  }
+
+  /**
+   * The value of `literal`, a literal written where `base` is expected.
+   * `outOfRange` is set, and the answer is null, for an integer that is
+   * not a value of `base`: the checker has reported that already.
+   */
+  literalValue(literal: Expression, base: Type): Constant | null {
+    let written = this.#written(literal);
+    if (written == null || written.kind != ConstantKind.Integer) {
+      return written;
+    }
+    if (isIntegerType(base) && !fitsInteger(written.integer, base)) {
+      this.outOfRange = true;
+      return null;
+    }
+    return this.#adopt(written, base);
+  }
+
+  /** The value of a literal, an integer without a type yet. */
+  #written(literal: Expression): Constant | null {
+    if (let UnaryExpression {operator, argument} = literal) {
+      if (operator == "-" && argument is NumberLiteral) {
+        return this.#integerLiteral(argument.raw, true);
+      }
+    }
+    return this.evaluate(literal);
+  }
+
+  evaluate(e: Expression): Constant | null {
+    if (e is NumberLiteral) {
+      return this.#integerLiteral(e.raw, false);
+    }
+    if (e is StringLiteral) {
+      return textOf(e.value);
+    }
+    if (e is BooleanLiteral) {
+      return truthOf(e.value);
+    }
+    if (e is Identifier) {
+      return this.#identifier(e);
+    }
+    if (e is UnaryExpression) {
+      return this.#unary(e.operator, e.argument);
+    }
+    if (e is BinaryExpression) {
+      return this.#binary(e.operator, e.left, e.right);
+    }
+    if (e is CallExpression) {
+      return this.#stop('a call');
+    }
+    if (e is MemberExpression) {
+      return this.#stop('a member access');
+    }
+    if (e is AsExpression) {
+      return this.#stop('a cast');
+    }
+    return this.#stop('an expression that is not a literal, a name or an operator');
+  }
+
+  /** An integer literal, with no type yet. */
+  #integerLiteral(raw: String, negative: boolean): Constant | null {
+    if (raw.contains('.')) {
+      return this.#stop('a floating-point number');
+    }
+    if (isBigIntLiteralRaw(raw)) {
+      return this.#stop('a BigInt');
+    }
+    // A hexadecimal, binary or octal literal is a bit pattern, and
+    // which number it is depends on its type.
+    let (radix, _) = integerLiteralRadix(raw);
+    if (radix != 10) {
+      return this.#stop('a literal that is not decimal');
+    }
+    if (let (true, magnitude) = integerLiteralMagnitude(raw)) {
+      if (magnitude <= (9223372036854775807 as u64)) {
+        let value = magnitude as i64;
+        return integerOf(if (negative) -value else value, null);
+      }
+    }
+    return this.#stop('a number outside the range of i64');
+  }
+
+  /** `literal`, an integer with no type yet, as a value of `t`. */
+  #adopt(literal: Constant, t: Type): Constant | null {
+    if (!isIntegerType(t)) {
+      return this.#stop('a floating-point number');
+    }
+    if (!fitsInteger(literal.integer, t)) {
+      return this.#stop(`a number outside the range of '${typeToString(t)}'`);
+    }
+    return integerOf(literal.integer, t);
+  }
+
+  #identifier(identifier: Identifier): Constant | null {
+    let named = this.model.resolveDirect(identifier);
+    if (named == null) {
+      return this.#stop(`a read of '${identifier.name}'`);
+    }
+    let target = named.resolveTarget();
+    let self = this.selfSymbol;
+    if (self != null && target === self) {
+      return this.value;
+    }
+    // An imported `let` is recorded in the library that declares it.
+    let home = this.ctx.modelOfLibrary(target.modulePath);
+    let init = if (home != null) home.literalInitializerOf(target) else null;
+    if (init == null) {
+      return this.#stop(`a read of '${identifier.name}'`);
+    }
+    let written = this.#written(init);
+    if (written == null || written.kind != ConstantKind.Integer) {
+      return written;
+    }
+    // A `let` with no annotation has the type its literal has with no
+    // context, which for an integer is i32.
+    return this.#adopt(written, new I32Type());
+  }
+
+  #unary(operator: String, argument: Expression): Constant | null {
+    if (operator == "-" && argument is NumberLiteral) {
+      return this.#integerLiteral(argument.raw, true);
+    }
+    let operand = this.evaluate(argument);
+    if (operand == null) {
+      return null;
+    }
+    if (operator == "!" && operand.kind == ConstantKind.Boolean) {
+      return truthOf(!operand.truth);
+    }
+    if (operator == "-" && operand.kind == ConstantKind.Integer) {
+      return this.#arithmetic("-", integerOf(0, operand.type), operand);
+    }
+    return this.#stop(`the operator '${operator}'`);
+  }
+
+  #binary(operator: String, left: Expression, right: Expression): Constant | null {
+    let l = this.evaluate(left);
+    if (l == null) {
+      return null;
+    }
+    if (operator == "&&" || operator == "||") {
+      if (l.kind != ConstantKind.Boolean) {
+        return this.#stop(`the operator '${operator}'`);
+      }
+      // The right operand is not run when the left one decides.
+      if ((operator == "&&") != l.truth) {
+        return l;
+      }
+      let r = this.evaluate(right);
+      if (r != null && r.kind != ConstantKind.Boolean) {
+        return this.#stop(`the operator '${operator}'`);
+      }
+      return r;
+    }
+    let r = this.evaluate(right);
+    if (r == null) {
+      return null;
+    }
+    if (l.kind == ConstantKind.Integer && r.kind == ConstantKind.Integer) {
+      return this.#integers(operator, l, r);
+    }
+    if (operator == "==" || operator == "!=") {
+      var same = false;
+      if (l.kind == ConstantKind.Boolean && r.kind == ConstantKind.Boolean) {
+        same = l.truth == r.truth;
+      } else if (l.kind == ConstantKind.Text && r.kind == ConstantKind.Text) {
+        same = l.text == r.text;
+      } else {
+        return this.#stop(`the operator '${operator}'`);
+      }
+      return truthOf(same == (operator == "=="));
+    }
+    return this.#stop(`the operator '${operator}'`);
+  }
+
+  /** An operator on two integers. */
+  #integers(operator: String, left: Constant, right: Constant): Constant | null {
+    // A literal beside a typed operand takes its type.
+    var l = left;
+    var r = right;
+    let leftType = left.type;
+    let rightType = right.type;
+    if (leftType == null && rightType != null) {
+      let adopted = this.#adopt(left, rightType);
+      if (adopted == null) {
+        return null;
+      }
+      l = adopted;
+    } else if (leftType != null && rightType == null) {
+      let adopted = this.#adopt(right, leftType);
+      if (adopted == null) {
+        return null;
+      }
+      r = adopted;
+    }
+    let x = l.integer;
+    let y = r.integer;
+    if (operator == "==") { return truthOf(x == y); }
+    if (operator == "!=") { return truthOf(x != y); }
+    if (operator == "<") { return truthOf(x < y); }
+    if (operator == "<=") { return truthOf(x <= y); }
+    if (operator == ">") { return truthOf(x > y); }
+    if (operator == ">=") { return truthOf(x >= y); }
+    return this.#arithmetic(operator, l, r);
+  }
+
+  /**
+   * `left operator right` for `+`, `-`, `*` and `%`, where both
+   * operands have a type or neither has.
+   */
+  #arithmetic(operator: String, left: Constant, right: Constant): Constant | null {
+    var resultType: Type | null = null;
+    let leftType = left.type;
+    let rightType = right.type;
+    if (leftType != null && rightType != null) {
+      // The type the program computes in: `u8 + u8` is a `u32`.
+      let promoted = promoteNumeric(leftType, rightType);
+      if (promoted == null || !isIntegerType(promoted)) {
+        return this.#stop(`the operator '${operator}'`);
+      }
+      resultType = promoted;
+    }
+    let x = left.integer;
+    let y = right.integer;
+    var value: i64 = 0;
+    if (operator == "+" || operator == "-") {
+      if (!within(x, ADD_LIMIT) || !within(y, ADD_LIMIT)) {
+        return this.#stop('arithmetic that leaves the range of i64');
+      }
+      value = if (operator == "+") x + y else x - y;
+    } else if (operator == "*") {
+      if (!within(x, MULTIPLY_LIMIT) || !within(y, MULTIPLY_LIMIT)) {
+        return this.#stop('arithmetic that leaves the range of i64');
+      }
+      value = x * y;
+    } else if (operator == "%") {
+      if (y == 0) {
+        return this.#stop('a remainder by zero');
+      }
+      value = x % y;
+    } else {
+      return this.#stop(`the operator '${operator}'`);
+    }
+    // Two literals are computed in the type their context gives them,
+    // which is not known here. `i32` is the smallest type that can be,
+    // and a result that fits it is the same number in every other.
+    let computedIn = resultType ?? new I32Type();
+    if (!fitsInteger(value, computedIn)) {
+      return this.#stop(`arithmetic that leaves the range of '${typeToString(computedIn)}'`);
+    }
+    return integerOf(value, resultType);
+  }
+}
+
+/** Whether `e` is a number, string or boolean literal, `-5` included. */
+function isLiteral(e: Expression): boolean {
+  if (e is NumberLiteral || e is StringLiteral || e is BooleanLiteral) {
+    return true;
+  }
+  if (let UnaryExpression {operator, argument} = e) {
+    return operator == "-" && argument is NumberLiteral;
+  }
+  return false;
+}
+
+/** `literal` as it is written, for a message. */
+function literalText(literal: Expression) {
+  if (literal is NumberLiteral) {
+    return literal.raw;
+  }
+  if (literal is StringLiteral) {
+    return `'${literal.value}'`;
+  }
+  if (literal is BooleanLiteral) {
+    return if (literal.value) 'true' else 'false';
+  }
+  if (let UnaryExpression {argument} = literal) {
+    if (argument is NumberLiteral) {
+      return '-' + argument.raw;
+    }
+  }
+  return 'The literal';
+}
+
+/**
+ * The refinement type that `e` is checked against as a literal: `e` is
+ * a literal, and `expectedType` is a refinement type, or one and
+ * `null`. Null otherwise.
+ */
+export function refinementExpectedOfLiteral(
+  e: Expression,
+  expectedType: Type | null
+): TypeAliasType | null {
+  if (expectedType == null || !isLiteral(e)) {
+    return null;
+  }
+  let wanted = if (expectedType is UnionType) subtractNullFromType(expectedType) else expectedType;
+  if (wanted is TypeAliasType && wanted.predicate != null) {
+    return wanted;
+  }
+  return null;
+}
+
+/**
+ * The type of `literal` where `refinement` is expected. `literalType`
+ * is its type where the type before `where` is expected. The answer is
+ * `refinement` when every `where` condition from that type up to
+ * `refinement` is true for the literal. A condition that is false, or
+ * that the evaluator gives up on, is reported, and the answer is an
+ * error type. A literal of another type altogether (`'a'` for a
+ * `Positive`) is answered with `literalType`, for the caller to report
+ * as it reports any mismatch.
+ */
+export function typeLiteralAsRefinement(
+  ctx: CheckerContext,
+  literal: Expression,
+  literalType: Type,
+  refinement: TypeAliasType
+): Type {
+  if (literalType is ErrorType) {
+    return literalType;
+  }
+  // The refinements from `refinement` down to the first type that is
+  // not one, which is the type the literal is written in.
+  let refinements = new GrowableArray<TypeAliasType>();
+  var base: Type = refinement;
+  while (base is TypeAliasType) {
+    let alias = base;
+    if (alias.predicate == null) {
+      break;
+    }
+    refinements.push(alias);
+    base = alias.target;
+  }
+  if (!isAssignableTo(ctx, literalType, base)) {
+    return literalType;
+  }
+  let shown = literalText(literal);
+  let evaluator = new WhereEvaluator(ctx);
+  let value = evaluator.literalValue(literal, base);
+  if (evaluator.outOfRange) {
+    return new ErrorType();
+  }
+  evaluator.value = value;
+  // The condition nearest the base first, as a cast would check them.
+  var i = refinements.length - 1;
+  while (i >= 0) {
+    let alias = refinements[i];
+    let clause = alias.predicate;
+    i -= 1;
+    if (clause == null) {
+      continue;
+    }
+    var result: Constant | null = null;
+    if (value != null) {
+      // A refinement type of another library has its condition's names
+      // in that library's model.
+      let declaring = ctx.modelOfLibrary(alias.declaringModule);
+      evaluator.model = declaring ?? ctx.model;
+      evaluator.selfSymbol = evaluator.model.resolveDirect(clause);
+      result = evaluator.evaluate(clause.condition);
+    }
+    if (result == null || result.kind != ConstantKind.Boolean) {
+      let reason = if (evaluator.stopped == '') 'a result that is not a boolean' else evaluator.stopped;
+      ctx.error(
+        `Cannot tell at compile time whether ${shown} is of type '${alias.name}': a 'where' condition with ${reason} is not evaluated for a literal.`,
+        DiagnosticCode.TypeMismatch,
+        literal.loc
+      );
+      return new ErrorType();
+    }
+    if (!result.truth) {
+      ctx.error(
+        `${shown} is not of type '${alias.name}': ${clause.text}.`,
+        DiagnosticCode.TypeMismatch,
+        literal.loc
+      );
+      return new ErrorType();
+    }
+  }
+  return refinement;
+}

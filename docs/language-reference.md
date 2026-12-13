@@ -612,6 +612,93 @@ let toRef = <T>(v: T): anyref => v as anyref;
 toRef(7);                  // traps
 ```
 
+### Refinement Types
+
+A **refinement type** is a type together with a condition its values satisfy.
+The condition is written in a `where` clause, with `self` standing for the
+value:
+
+```zena
+let MAX_WIDTH = 64;
+
+type Positive = i32 where (self > 0);
+type Width = i32 where (self >= 1 && self <= MAX_WIDTH);
+type NonEmpty = String where (self != '');
+```
+
+Refinement types are in progress. What is described here works today; a cast
+to a refinement type (`n as Positive`) and a test for one (`n is Positive`),
+which check the condition when the program runs, are not built yet, so a
+literal is the only source of a refinement's values.
+
+The type before `where` is a number, a boolean, a `String` or an enum, or a
+distinct type or a refinement type over one of those. A refinement type is
+declared at the top level of a library, is distinct already (`distinct` and
+`opaque` are not written on it), and is erased at run time as a distinct type
+is.
+
+The condition is a boolean expression that changes nothing and reads nothing
+that can change: it can read `self`, literals and immutable `let`s, and call
+functions that do the same.
+
+#### Using a value
+
+A value of a refinement type is a value of the type before `where`. It is
+assignable to that type, and operators, conditions, `for` loops, ranges,
+patterns and members read it as that type:
+
+```zena
+function half(p: Positive): i32 {
+  return p >> 1;
+}
+
+function shout(name: NonEmpty): String {
+  return name + '!';
+}
+```
+
+The result of an operator is the type before `where`, never the refinement:
+`p - 1` is an `i32`, since it can be zero.
+
+```zena
+function double(p: Positive): Positive {
+  return p * 2; // Error: 'i32' is not assignable to 'Positive'
+}
+```
+
+An expression that selects one of its operands keeps the refinement when
+every operand it can select has it: `if (c) p else q`, a `match`, `a ?? b`
+and `a || b`. `a && b` gives the type before `where`.
+
+#### Literals
+
+Nothing is assignable to a refinement type but a value of it, with one
+exception. A number, string or boolean literal written where a refinement
+type is expected has the condition evaluated at compile time:
+
+```zena
+let p: Positive = 5;       // OK
+let w: Width = 64;         // OK: reads MAX_WIDTH
+half(10);                  // OK
+let z: Positive = 0;       // Error: 0 is not of type 'Positive':
+                           //        Positive requires (self > 0).
+```
+
+The compiler evaluates `self`, integer, string and boolean literals, a
+top-level `let` whose initializer is a literal and which has no type
+annotation, `!`, unary `-`, `&&`, `||`, the comparisons, `==`, `!=`, `+`,
+`-`, `*` and `%`. A condition with anything else (a call, a member access, a
+floating-point number, `/`, arithmetic that would overflow) cannot be
+evaluated, and a literal for such a type is an error:
+
+```zena
+type Even = i32 where (isEven(self));
+
+let e: Even = 2; // Error: Cannot tell at compile time whether 2 is of type
+                 // 'Even': a 'where' condition with a call is not
+                 // evaluated for a literal.
+```
+
 ### Function Types
 
 Function types describe the signature of a function. They are written using
