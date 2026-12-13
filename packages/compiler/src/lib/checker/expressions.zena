@@ -25,7 +25,7 @@ import {
   instantiateTypeAliasType, isBigIntLiteralRaw, isBooleanLike, isIntegerType, isNumericType,
   isScopedType, isSecondClass, ownershipHandleInner, ownershipHandleOf,
   promoteNumeric, scopedInner, soleNonNullMember, typeCarriesOwner,
-  typeContainsTypeParameter, typeToString, isAffineValue, isNullableType, isScopedValueType, unwrapAliases
+  typeContainsTypeParameter, typeToString, isAffineValue, isNullableType, isScopedValueType, refinementBase, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown, isWellKnown, wellKnownName } from '../well-known.zena';
@@ -318,7 +318,7 @@ function checkExpressionInner(
       }
     }
 
-    let argType = checkExpression(ctx, argument, expectedType);
+    let argType = checkOperand(ctx, argument, expectedType);
 
     if (operator == "-") {
       if (isNumericType(argType)) {
@@ -1838,22 +1838,22 @@ function checkExpressionInner(
       let eExpr = end;
       if ((isContextTypedNumber(sExpr) && !isContextTypedNumber(eExpr)) ||
           (isIntLiteralExpr(sExpr) && !isIntLiteralExpr(eExpr))) {
-        let et = checkExpression(ctx, eExpr, numericContextualBound);
+        let et = checkOperand(ctx, eExpr,numericContextualBound);
         endType = et;
         let stContext = if (isNumericType(et)) et else numericContextualBound;
-        let st = checkExpression(ctx, sExpr, stContext);
+        let st = checkOperand(ctx, sExpr,stContext);
         startType = st;
       } else {
-        let st = checkExpression(ctx, sExpr, numericContextualBound);
+        let st = checkOperand(ctx, sExpr,numericContextualBound);
         startType = st;
         let etContext = if (isNumericType(st)) st else numericContextualBound;
-        let et = checkExpression(ctx, eExpr, etContext);
+        let et = checkOperand(ctx, eExpr,etContext);
         endType = et;
       }
     } else if (start != null) {
-      startType = checkExpression(ctx, start, numericContextualBound);
+      startType = checkOperand(ctx, start, numericContextualBound);
     } else if (end != null) {
-      endType = checkExpression(ctx, end, numericContextualBound);
+      endType = checkOperand(ctx, end, numericContextualBound);
     }
 
     if (startType != null) {
@@ -2338,6 +2338,31 @@ function resolveBinaryClassMember(
   return selectedRes.returnType;
 }
 
+/**
+ * Checks an operand of a built-in operation (an operator, a range
+ * bound, the iterable of a `for`) and answers the type the operation
+ * works on. A value of a refinement type is read as the type before
+ * `where`, so the operator rules see `i32` for a `Positive`, and the
+ * result is never a refinement.
+ *
+ * The operand's node is given that type too. Lowering chooses an
+ * instruction from an operand's node type, and has never met an alias
+ * there: a transparent alias is resolved where it is written, and a
+ * `distinct` type has no built-in operators but `==`.
+ */
+export function checkOperand(
+  ctx: CheckerContext,
+  operand: Expression,
+  expectedType: Type | null
+): Type {
+  let written = checkExpression(ctx, operand, expectedType);
+  let read = refinementBase(written);
+  if (read !== written) {
+    ctx.setNodeType(operand, read);
+  }
+  return read;
+}
+
 function checkBinaryExpression(
   ctx: CheckerContext,
   expectedType: Type | null,
@@ -2363,7 +2388,10 @@ function checkBinaryExpression(
     let rightType = checkExpression(ctx, right, null);
     ctx.mergeFlow(preRight, ctx.currentFlow);
     // && returns the type of the right operand (if left is truthy).
-    return rightType;
+    // Never a refinement, though: when the left operand is false the
+    // result is that `false`, which the right operand's `where` was
+    // not checked for.
+    return refinementBase(rightType);
   }
   if (operator == "||") {
     let leftType = checkExpression(ctx, left, null);
@@ -2408,7 +2436,7 @@ function checkBinaryExpression(
         }
       }
     } else {
-      leftType = checkExpression(ctx, left, contextualType);
+      leftType = checkOperand(ctx, left, contextualType);
       if (!isNumericOrNumericTypeParam(leftType)) {
         let leftClass = unwrapAliases(leftType);
         if (leftClass is ClassType && leftClass.members.has(operator) &&
@@ -2417,9 +2445,9 @@ function checkBinaryExpression(
           return resolveBinaryClassMember(
               ctx, leftClass, operator, operator, right, null, node, isCompound, false, loc);
         }
-        rightType = checkExpression(ctx, right, contextualType);
+        rightType = checkOperand(ctx, right, contextualType);
       } else {
-        rightType = checkExpression(ctx, right, leftType);
+        rightType = checkOperand(ctx, right, leftType);
       }
     }
 
@@ -2479,7 +2507,7 @@ function checkBinaryExpression(
     var leftType: Type = new ErrorType();
     var rightType: Type = new ErrorType();
     if (!isContextTypedNumber(left)) {
-      leftType = checkExpression(ctx, left, null);
+      leftType = checkOperand(ctx, left, null);
       let leftClass = unwrapAliases(leftType);
       if (leftClass is ClassType) {
         if (leftClass.members.has(operator) && leftClass.members[operator] is MethodInfo &&
@@ -2498,7 +2526,7 @@ function checkBinaryExpression(
       } else {
         null
       };
-      rightType = checkExpression(ctx, right, rightCtx);
+      rightType = checkOperand(ctx, right, rightCtx);
     } else if (!isContextTypedNumber(right)) {
       let (litType, otherType) = checkLiteralBeside(ctx, left, right, null, true);
       leftType = litType;
@@ -2517,13 +2545,13 @@ function checkBinaryExpression(
         }
       }
     } else {
-      rightType = checkExpression(ctx, right, null);
+      rightType = checkOperand(ctx, right, null);
       let contextualType: Type | null = if (isNumericType(rightType)) {
         rightType
       } else {
         null
       };
-      leftType = checkExpression(ctx, left, contextualType);
+      leftType = checkOperand(ctx, left, contextualType);
     }
 
     if (!isNumericType(leftType) || !isNumericType(rightType)) {
@@ -2562,7 +2590,7 @@ function checkBinaryExpression(
       leftType = literalType;
       rightType = otherType;
     } else {
-      leftType = checkExpression(ctx, left, null);
+      leftType = checkOperand(ctx, left, null);
       let rightContext: Type | null = if (isNumericType(leftType)) {
         leftType
       } else if (allowBigIntEq) {
@@ -2570,7 +2598,7 @@ function checkBinaryExpression(
       } else {
         null
       };
-      rightType = checkExpression(ctx, right, rightContext);
+      rightType = checkOperand(ctx, right, rightContext);
     }
     // Identity is not observable on records and tuples: they are
     // values, and the compiler is free to copy or dissolve them (width
@@ -2715,7 +2743,7 @@ function checkBinaryExpression(
       precheckedRightType = otherType;
     } else {
       let leftCtx = if (expectedType != null && isIntegerType(expectedType)) expectedType else contextualBigInt;
-      leftType = checkExpression(ctx, left, leftCtx);
+      leftType = checkOperand(ctx, left, leftCtx);
     }
     if (!isIntegerType(leftType)) {
       let leftClass = unwrapAliases(leftType);
@@ -2736,7 +2764,7 @@ function checkBinaryExpression(
       return leftType;
     }
 
-    let rightType = precheckedRightType ?? checkExpression(ctx, right, leftType);
+    let rightType = precheckedRightType ?? checkOperand(ctx, right, leftType);
     if (!isIntegerType(rightType)) {
       ctx.error(
         "Operator '" + operator + "' cannot be applied to type '" +

@@ -3380,13 +3380,23 @@ export function ownershipHandleOf(t: Type): OwnershipHandle {
  * operator and an alias still being resolved stop the walk, since a
  * distinct alias is a nominal type of its own, an operator's target is
  * a placeholder, and a self-referential alias would spin.
+ *
+ * A refinement (an alias with a `where` clause) is peeled too, though
+ * it is distinct. This function answers what a value of `t` can be
+ * read as, and a value of `Positive` is an `i32`: its operators and
+ * members are `i32`'s. What may be given the type `Positive` is not
+ * asked here. `isAssignableTo`, `typesEqual` and the cast rules look
+ * at the alias itself (docs/design/refinement-types.md, "Values and
+ * subtyping").
  */
 export function unwrapAliases(t: Type): Type {
   var curr = t;
   var hops = 0;
   while (curr is TypeAliasType && hops < 32) {
     let ta = curr;
-    if (ta.isDistinct || ta.intrinsicName != null || ta.resolving) { break; }
+    if ((ta.isDistinct && ta.predicate == null) || ta.intrinsicName != null || ta.resolving) {
+      break;
+    }
     curr = ta.target;
     hops += 1;
   }
@@ -3394,6 +3404,27 @@ export function unwrapAliases(t: Type): Type {
   // held does it differ (docs/design/inline-parameters.md).
   if (let InlineRecordType {record} = curr) {
     return record;
+  }
+  return curr;
+}
+
+/**
+ * The type before `where` when `t` is a refinement, and `t` itself
+ * otherwise: `i32` for `Positive`, and for a refinement of a
+ * refinement the first type under them that is not one. A built-in
+ * operator works on this type, so `p + 1` with `p: Positive` adds two
+ * `i32`s and gives an `i32`, never a `Positive`.
+ */
+export function refinementBase(t: Type): Type {
+  var curr = t;
+  var hops = 0;
+  while (curr is TypeAliasType && hops < 32) {
+    let ta = curr;
+    if (ta.predicate == null) {
+      break;
+    }
+    curr = ta.target;
+    hops += 1;
   }
   return curr;
 }
@@ -4020,10 +4051,11 @@ export function numericTypeName(t: Type): String {
 }
 
 /**
- * Check if a type is a boolean or boolean literal.
+ * Whether a value of `t` can be a condition: a boolean, a boolean
+ * literal, a refinement of one, or a union of those.
  */
 export function isBooleanLike(t: Type): boolean {
-  return match (t) {
+  return match (refinementBase(t)) {
   case BooleanType: true
   case BoolLiteralType {}: true
   case UnionType {types}: {

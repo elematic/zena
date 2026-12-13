@@ -1,0 +1,164 @@
+// @mode: check
+
+// A value of a refinement type is a value of the type before `where`:
+// it is assignable to that type, and operators and members on it are
+// that type's. The result of an operator is never a refinement.
+
+enum Color { Red, Green, Blue }
+
+type Positive = i32 where (self > 0);
+type Even = Positive where (self % 2 == 0);
+type Big = i64 where (self > 1000000);
+type Yes = boolean where (self);
+type NonEmpty = String where (self != '');
+type Warm = Color where (self != Color.Blue);
+
+function takesI32(n: i32): i32 {
+  return n;
+}
+
+function assignable(p: Positive, e: Even, s: NonEmpty): i32 {
+  let n: i32 = p;
+  let q: Positive = e;
+  let m: i32 = e;
+  let t: String = s;
+  return takesI32(p) + takesI32(e) + n + m + q + t.utf8.length;
+}
+
+function returned(p: Positive): i32 {
+  return p;
+}
+
+function arithmetic(p: Positive, q: Positive, e: Even): i32 {
+  let a: i32 = p + 1;
+  let b: i32 = 1 + p;
+  let c: i32 = p - q;
+  let d: i32 = p * e;
+  let f: i32 = -p;
+  let g: i32 = p % 2;
+  let h: f32 = p / q;
+  let i: i32 = p >> 1;
+  let j: i32 = p & e;
+  let k: i32 = 1 | p;
+  return a + b + c + d + f + g + (h as i32) + i + j + k;
+}
+
+function compound(p: Positive): i32 {
+  var total = 0;
+  total += p;
+  total *= p;
+  return total;
+}
+
+function compared(p: Positive, q: Positive, e: Even, big: Big): boolean {
+  return p > 0 && 0 < p && p < q && p <= e && p == 3 && 3 != p && p == q &&
+      big > 5 && big == 2000000 && big > p;
+}
+
+function widened(p: Positive, big: Big): i64 {
+  return big + p;
+}
+
+function converted(p: Positive, big: Big): f64 {
+  return (p as f64) + (big as f64) + ((big as i32) as f64);
+}
+
+function conditions(y: Yes, p: Positive): i32 {
+  if (y) {
+    return 1;
+  }
+  if (!y && p > 1) {
+    return 2;
+  }
+  let either = if (y || p == 1) 3 else 4;
+  return match (y) {
+    case true: either
+    case false: 5
+  };
+}
+
+function strings(s: NonEmpty, t: NonEmpty, p: Positive): String {
+  let joined: String = s + t;
+  let same = s == t || s == 'a' || 'a' != s;
+  var count = 0;
+  for (let grapheme in s) {
+    count += 1;
+  }
+  return `${s}:${joined}:${p}:${same}:${count}:${s.utf8.length}`;
+}
+
+function enums(w: Warm): i32 {
+  if (w == Color.Red) {
+    return 1;
+  }
+  return match (w) {
+    case Color.Red: 1
+    case Color.Green: 2
+    case Color.Blue: 3
+  };
+}
+
+function matched(p: Positive): i32 {
+  return match (p) {
+    case 1: 10
+    case 2: 20
+    case _: 0
+  };
+}
+
+function ranged(p: Positive, xs: FixedArray<i32>): i32 {
+  var total = 0;
+  for (let i in 0..p) {
+    total += xs[i];
+  }
+  return total + xs[p];
+}
+
+function nullable(m: NonEmpty | null): i32 {
+  if (m == null) {
+    return 0;
+  }
+  let t: String = m ?? 'none';
+  return m.utf8.length + t.utf8.length;
+}
+
+function elements(xs: ImmutableArray<Positive>, ys: FixedArray<Positive>): i32 {
+  var total = 0;
+  for (let p in xs) {
+    total += p;
+  }
+  let first: i32 = ys[0];
+  ys[1] = ys[0];
+  return total + first;
+}
+
+function inRecord(r: {n: Positive}, pair: (Positive, NonEmpty)): i32 {
+  let {n} = r;
+  let (p, s) = pair;
+  let m: i32 = r.n;
+  return n + m + p + s.utf8.length;
+}
+
+// An expression that selects one of its operands keeps the refinement
+// when every operand it can select has it.
+function selected(c: boolean, p: Positive, q: Positive, m: NonEmpty | null, s: NonEmpty, y: Yes, z: Yes): Positive {
+  let either: Positive = if (c) p else q;
+  let matched: Positive = match (c) {
+    case true: p
+    case false: q
+  };
+  let present: NonEmpty = m ?? s;
+  let one: Yes = y || z;
+  var best = p;
+  best = q;
+  return if (present == s && one) either else if (c) matched else best;
+}
+
+function identity<T>(value: T): T {
+  return value;
+}
+
+function throughGeneric(p: Positive): Positive {
+  // The type argument is the refinement, so the result is one.
+  return identity(p);
+}
