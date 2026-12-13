@@ -65,9 +65,9 @@ import {
 } from './patterns.zena';
 import { awaitedFutureValueType, extractFutureValueType, protocolPayloadType } from './protocols.zena';
 import {
-  ClosedRelation, checkOpaqueCast, checkTypeParameterCast, closedRelation,
+  ClosedRelation, checkGuardedCast, checkTypeParameterCast, closedRelation,
   expectedArrayElementType, isAssignableTo, isBoxablePrimitive,
-  isPrimitiveRepresentation,
+  isPrimitiveRepresentation, refinementIn,
   isReferenceRepresentation, isReferenceType, isValidCast,
   isValuePrimitive, isWellKnownClassType, isWellKnownInterfaceType,
   operandText, representationOf, typesEqual
@@ -1076,7 +1076,7 @@ function checkExpressionInner(
     // Only when the cast is otherwise well-formed: a cast already rejected as
     // impossible does not also need to be reported as a forge.
     if (validCast) {
-      checkOpaqueCast(ctx, sourceType, targetType, loc);
+      checkGuardedCast(ctx, sourceType, targetType, loc);
       checkTypeParameterCast(ctx, sourceType, targetType, loc);
     }
     checkAndRegisterInterfaceAdaptation(ctx, expr, sourceType, targetType);
@@ -1085,6 +1085,17 @@ function checkExpressionInner(
   case IsExpression {expression, typeAnnotation, loc}: {
     let operandType = checkExpression(ctx, expression, null);
     let targetType = resolveTypeTestTarget(ctx, typeAnnotation, operandType);
+    // A test for a refinement has to evaluate its condition, and none
+    // compiles to that yet (docs/design/refinement-types.md,
+    // "Implementation steps"). A value that already has the type, or
+    // has it when it is not `null`, needs no test of the condition.
+    let refinement = refinementIn(targetType);
+    if (refinement != null &&
+        !isAssignableTo(ctx, subtractNullFromType(operandType), targetType)) {
+      ctx.error(
+        `A test for '${refinement.name}', a type with a 'where' clause, is not supported yet.`,
+        DiagnosticCode.TypeMismatch, loc);
+    }
     // On closed record and tuple types the answer is the types'. A
     // nullable operand is still a null test.
     if (!isNullableType(operandType)) {

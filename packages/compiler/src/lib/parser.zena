@@ -5478,13 +5478,28 @@ export final class Parser {
     };
     
     var typeAnnotation: TypeAnnotation | null = null;
+    var predicate: ContractClause | null = null;
     if (!isDeclare) {
       this.#consume(TokenType.Equals, "Expected '=' after type alias name");
       typeAnnotation = this.#parseTypeAnnotation();
+      // `where` is a word only here: a type is never followed by a name,
+      // so nothing named `where` is disturbed.
+      if (this.#isNameAt(0, 'where')) {
+        let whereToken = this.#peek();
+        this.#advance();
+        let open = this.#consume(TokenType.LParen,
+            "Expected '(' after 'where': the condition is written in parentheses, as in 'where (self > 0)'");
+        let condition = this.#parseExpression();
+        this.#consume(TokenType.RParen, "Expected ')' after the 'where' condition");
+        let loc = this.#makeLocation(whereToken);
+        let written = this.#source.sliceBytes(open.start, loc.end);
+        predicate = new ContractClause(ContractKind.Where, condition, ContractMode.Checked,
+            `${name.name} requires ${written}`, loc);
+      }
     }
     this.#consume(TokenType.Semi, "Expected ';' after type alias declaration");
-    
-    return new TypeAliasDeclaration(name, typeParameters, typeAnnotation, exported, isDistinct, isOpaque, decorators ?? new Array<Decorator>(0), this.#makeLocation(startToken));
+
+    return new TypeAliasDeclaration(name, typeParameters, typeAnnotation, predicate, exported, isDistinct, isOpaque, decorators ?? new Array<Decorator>(0), this.#makeLocation(startToken));
   }
 }
 

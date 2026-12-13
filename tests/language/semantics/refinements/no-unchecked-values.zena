@@ -1,0 +1,37 @@
+// @mode: check
+
+// Nothing gives a value of a refinement type that its condition was not
+// checked for. Until a cast compiles to that check, nothing gives one at
+// all: a refinement is a distinct type, so an operator on it is an error
+// where it would give its type before `where` once the type is assignable
+// to that.
+
+type Positive = i32 where (self > 0);
+type NonEmpty = String where (self != '');
+
+function difference(a: Positive, b: Positive): Positive {
+  return a - b; // @error: Type mismatch: cannot apply operator '-' to Positive and Positive
+}
+
+function negated(a: Positive): Positive {
+  return -a; // @error: Unary '-' requires a numeric type, got 'Positive'.
+}
+
+function joined(a: NonEmpty, b: NonEmpty): NonEmpty {
+  return a + b; // @error: Type mismatch: cannot apply operator '+' to NonEmpty and NonEmpty
+}
+
+function matched(n: i32): i32 {
+  return match (n) {
+    case Positive as p: 1 // @error: 'Positive' names a type, but only classes can be matched by name.
+    case _: 0 // @error: Unreachable case.
+  };
+}
+
+function filled(n: i32): FixedArray<Positive> {
+  return new FixedArray<Positive>(3, n); // @error: Type mismatch: argument 'i32' is not assignable to parameter 'Positive'.
+}
+
+function listed(n: i32): ImmutableArray<Positive> {
+  return [n]; // @error: Type mismatch: cannot return 'ImmutableArray<i32>' from function expecting 'ImmutableArray<Positive>'.
+}

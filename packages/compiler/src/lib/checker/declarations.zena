@@ -2,20 +2,22 @@ import { isValidIntrinsic } from '../intrinsics.zena';
 import { HashSet, Set } from 'zena:collections';
 import { growable } from 'zena:core';
 import {
-  AccessorDeclaration, AccessorSignature, BlockStatement, DeclareFunction,
-  Decorator, EnumDeclaration, Expression, FieldDefinition, Identifier,
-  InterfaceDeclaration, MethodDefinition, MethodSignature, MixinDeclaration,
+  AccessorDeclaration, AccessorSignature, BlockStatement, ContractClause,
+  DeclareFunction, Decorator, EnumDeclaration, Expression, FieldDefinition,
+  Identifier, InterfaceDeclaration, MethodDefinition, MethodSignature,
+  MixinDeclaration, Module,
   Node, NumberLiteral, PropertySignature, SetterInfo, SourceLocation,
   StringLiteral, SymbolDeclaration, TypeAliasDeclaration, TypeAnnotation,
   TypeParameter, UnaryExpression, decoratorStringArg,
   isSymbolFieldDeclaration, syntacticMemberName
 } from '../ast.zena';
 import {
-  AnyRefType, ClassType, EnumType, ErrorType, FieldInfo, FunctionDeclInfo,
+  AnyRefType, BooleanType, ClassType, EnumType, ErrorType, FieldInfo,
+  FunctionDeclInfo,
   FunctionType, HoleType, I32Type, InterfaceType, MethodInfo, MixinType,
   RecordType as RecordT, Type, TypeAliasType, TypeParameterType, VoidType,
   baseType, copyRecursiveAliasKeys, instantiateInterfaceType,
-  isBigIntLiteralRaw, typeToString
+  isBigIntLiteralRaw, isNumericType, typeToString
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { noSymbolId } from '../scope/symbol.zena';
@@ -28,7 +30,7 @@ import {
 } from './classes.zena';
 import { BodyContext, CheckerContext, newEnumType } from './context.zena';
 import {
-  checkEnsuresClauses, checkRequiresClauses
+  checkEnsuresClauses, checkRequiresClauses, checkWhereClause
 } from './contracts.zena';
 import { checkExpression } from './expressions.zena';
 import { selfTypeOfClass } from './generics.zena';
@@ -40,7 +42,7 @@ import { prescanPendingFunctions } from './module.zena';
 import { branchDefinitelyExits } from './narrowing.zena';
 import { registerOwnParamCandidates } from './ownership.zena';
 import { bindPattern } from './patterns.zena';
-import { isAssignableTo } from './relations.zena';
+import { isAssignableTo, isWellKnownClassType } from './relations.zena';
 import { checkStatement } from './statements.zena';
 
 /**
@@ -102,6 +104,7 @@ export function registerTypeAliasDeclaration(ctx: CheckerContext, ta: TypeAliasD
   // rest the declaration determines, the operator a decorated alias
   // names included, or `Awaited<T>` would read as an ordinary alias of
   // its placeholder.
+  alias.predicate = ta.predicate;
   alias.intrinsicName = null;
   for (let dec in ta.decorators) {
     if (dec.name == 'intrinsic' && dec.args.length == 1) {
@@ -136,11 +139,88 @@ export function registerTypeAliasDeclaration(ctx: CheckerContext, ta: TypeAliasD
 // ============================================================================
 // Type Alias Declaration
 // ============================================================================
+
+/**
+ * Whether a refinement can have `t` as its base today: a number, a
+ * boolean, a `String` or an enum, or a distinct type or a refinement
+ * over one. No value of these can change, so a condition over one reads
+ * nothing that can. Records, tuples and classes wait for the rule about
+ * which of their fields a condition may read
+ * (docs/design/refinement-types.md, "Implementation steps").
+ */
+function isRefinableBase(ctx: CheckerContext, t: Type): boolean {
+  var current = t;
+  var hops = 0;
+  while (current is TypeAliasType && hops < 32) {
+    let alias = current;
+    if (alias.intrinsicName != null || alias.resolving || alias.typeArguments != null) {
+      return false;
+    }
+    current = alias.target;
+    hops += 1;
+  }
+  if (current is EnumType || current is BooleanType || isNumericType(current)) {
+    return true;
+  }
+  return current is ClassType && isWellKnownClassType(ctx, current, WellKnown.StringClass);
+}
+
+/**
+ * Checks a refinement, `type Positive = i32 where (self > 0)`: what it
+ * can be declared over, and its `where` clause.
+ */
+function checkRefinement(
+  ctx: CheckerContext,
+  ta: TypeAliasDeclaration,
+  alias: TypeAliasType,
+  clause: ContractClause
+) {
+  let name = ta.name.name;
+  if (ta.isOpaque) {
+    ctx.error(`An 'opaque' type cannot have a 'where' clause. Declare '${name}' over an opaque type instead.`,
+        DiagnosticCode.TypeMismatch, clause.loc);
+    return;
+  }
+  if (ta.isDistinct) {
+    ctx.error(`A type with a 'where' clause is distinct already: remove 'distinct' from '${name}'.`,
+        DiagnosticCode.TypeMismatch, clause.loc);
+    return;
+  }
+  if (ta.typeParameters != null) {
+    ctx.error(`A type with a 'where' clause cannot have type parameters yet.`,
+        DiagnosticCode.TypeMismatch, clause.loc);
+    return;
+  }
+  // A condition inside a function could read the function's variables,
+  // and two calls would then give one type two meanings.
+  if (!(ctx.model.getParent(ta) is Module)) {
+    ctx.error(`A type with a 'where' clause is declared at the top level of a library.`,
+        DiagnosticCode.TypeMismatch, clause.loc);
+    return;
+  }
+  let base = alias.target;
+  // An error type has been reported where it arose.
+  if (base is ErrorType) { return; }
+  if (!isRefinableBase(ctx, base)) {
+    ctx.error(
+      `A 'where' clause on '${typeToString(base)}' is not supported yet: the type before 'where' is a ` +
+      "number, a boolean, a String or an enum, or a distinct type or a type with a 'where' clause over one.",
+      DiagnosticCode.TypeMismatch, clause.loc);
+    return;
+  }
+  checkWhereClause(ctx, clause, base);
+}
+
 export function checkTypeAliasDeclaration(ctx: CheckerContext, ta: TypeAliasDeclaration): void {
-  ctx.declaredTypeOf(ta);
+  let declared = ctx.declaredTypeOf(ta);
   if (ta.typeAnnotation != null) {
     // Decorators on an ordinary alias never parse ("Expected 'declare'
-    // after decorator"), so a body means there is nothing to validate.
+    // after decorator"), so a body leaves only a `where` clause to
+    // validate.
+    let {predicate} = ta;
+    if (predicate != null && declared is TypeAliasType) {
+      checkRefinement(ctx, ta, declared, predicate);
+    }
     return;
   }
   // The bodyless form declares a builtin type operator, and is

@@ -1,6 +1,7 @@
 /**
  * The rules for contract clauses (docs/design/contracts.md): `requires`
- * and `ensures` on a function, `invariant` on a loop.
+ * and `ensures` on a function, `invariant` on a loop, and the `where`
+ * clause of a refinement type (docs/design/refinement-types.md).
  *
  * A clause's condition is an ordinary boolean expression. What differs
  * between the kinds is where on the flow graph the condition is checked,
@@ -66,11 +67,32 @@ function checkCondition(ctx: CheckerContext, clause: ContractClause) {
   // A `static` condition is never run, so it can stand for a fact only
   // if evaluating it would change nothing. That depends on the bodies
   // of what it calls, and is settled when every module is checked.
-  if (clause.mode == ContractMode.Static && !(conditionType is ErrorType)) {
+  if (conditionType is ErrorType) { return; }
+  if (clause.kind == ContractKind.Where) {
+    // A value keeps its refinement type for as long as it lives, so the
+    // condition has to give the answer it gave at the cast every time.
+    ctx.model.addPurityObligation(new PurityObligation(
+      condition, "A 'where' condition", false, true
+    ));
+  } else if (clause.mode == ContractMode.Static) {
     ctx.model.addPurityObligation(new PurityObligation(
       condition, `A 'static ${keyword}' condition`, clause.kind == ContractKind.Ensures
     ));
   }
+}
+
+/**
+ * Checks the `where` clause of a refinement type, in which `self` is a
+ * value of `baseType` (docs/design/refinement-types.md). The clause
+ * rules apply, and the condition must also be pure, which is settled
+ * with the other purity obligations.
+ */
+export function checkWhereClause(ctx: CheckerContext, clause: ContractClause, baseType: Type): void {
+  let selfSymbol = ctx.model.resolveDeclaration(clause);
+  if (selfSymbol != null) {
+    ctx.declareBinding(selfSymbol, baseType);
+  }
+  checkCondition(ctx, clause);
 }
 
 /**

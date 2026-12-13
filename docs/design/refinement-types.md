@@ -1,6 +1,9 @@
 # Refinement types
 
-Status: **Proposed**
+Status: **Partly built.** The declaration is built: step 1 of
+[Implementation steps](#implementation-steps). No program can make a
+value of a refinement type yet, since a cast to one and a test for one
+are errors until they compile to a check of the predicate (step 2).
 
 A refinement type is a type plus a predicate its values satisfy:
 
@@ -76,6 +79,12 @@ type Sorted = (i32, i32) where (self[0] <= self[1]);
   `type NonEmptyList<T> = ImmutableArray<T> where (self.length > 0)`.
 - A refinement can refine a refinement, a distinct type or an opaque
   type, and the predicate then adds to what the base already says.
+- A refinement is declared at the top level of a library. Inside a
+  function the predicate could read the function's variables, and the
+  type would then mean something different in each call.
+- `distinct` and `opaque` are not written on a refinement. It is
+  distinct already ([Identity](#identity)). A refinement that only its
+  own file can cast to is a refinement of an opaque type.
 
 Refinements are declared, and named. An anonymous refinement in an
 annotation (`n: i32 where (self > 0)`) is left out of this design; the
@@ -427,6 +436,14 @@ are either foreign or taken. `self` is contextual inside `where` only.
 1. The declaration: `type R = Base where (…)`, parsed, with `self`
    bound, the predicate checked as a clause condition, and the
    stability rule for the base and the paths the predicate reads.
+   **Built**, for a base that is a number, a boolean, a `String` or an
+   enum, or a distinct type or a refinement over one. The predicate is
+   a contract clause of its own kind (`ContractKind.Where`), so that a
+   cast can compile to the check a clause compiles to. The stability
+   rule is the purity analysis's (pure-functions.md): the predicate
+   must be pure, which means that it changes nothing and reads no
+   variable, field or element that can change, in itself or in what it
+   calls. The formatter prints the clause.
 2. Subtyping to the base; `as R` as a checked cast compiled through the
    clause check; `is R` as a test; erasure to the base in codegen.
 3. Narrowing from `is R`, in `if`, `requires` and `match`.

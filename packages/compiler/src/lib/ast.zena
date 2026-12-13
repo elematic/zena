@@ -466,6 +466,13 @@ export sealed class Statement extends Node {
     /** Null for `declare type` — the bodyless form a builtin type
      * operator uses, where no body could be honest. */
     typeAnnotation: TypeAnnotation | null,
+    /**
+     * The `where` clause of a refinement,
+     * `type Positive = i32 where (self > 0)`, in whose condition `self`
+     * is a value of `typeAnnotation`'s type. Null for any other alias.
+     * See docs/design/refinement-types.md.
+     */
+    predicate: ContractClause | null,
     exported: boolean,
     isDistinct: boolean,
     isOpaque: boolean,
@@ -914,6 +921,11 @@ export enum ContractKind {
   Ensures,
   /** `invariant (c)`: holds each time a loop is about to test its condition. */
   Invariant,
+  /**
+   * `where (c)` after a type alias's type: holds for every value of the
+   * refinement type; `self` names the value.
+   */
+  Where,
 }
 
 /** The keyword a clause of `kind` is written with. */
@@ -922,6 +934,7 @@ export function contractKeyword(kind: ContractKind): String {
     case ContractKind.Requires: 'requires'
     case ContractKind.Ensures: 'ensures'
     case ContractKind.Invariant: 'invariant'
+    case ContractKind.Where: 'where'
   };
 }
 
@@ -971,7 +984,11 @@ export final class ContractClause(
   kind: ContractKind,
   condition: Expression,
   mode: ContractMode,
-  /** The clause as written, `requires (n > 0)`, for the failure's message. */
+  /**
+   * The clause as written, `requires (n > 0)`, for the failure's message.
+   * A `where` clause's text names its type, `Positive requires (self > 0)`:
+   * the failure is of a cast, which is not written beside the clause.
+   */
   text: String,
   loc: SourceLocation | null) extends Node
 
