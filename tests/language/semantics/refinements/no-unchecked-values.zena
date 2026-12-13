@@ -1,24 +1,124 @@
 // @mode: check
 
 // Nothing gives a value of a refinement type that its condition was not
-// checked for. Until a cast compiles to that check, nothing gives one at
-// all: a refinement is a distinct type, so an operator on it is an error
-// where it would give its type before `where` once the type is assignable
-// to that.
+// checked for. A refinement is assignable to the type before `where`,
+// and nothing is assignable the other way: not that type, not a literal,
+// and not the result of an operator on two values of the refinement.
+
+enum Color { Red, Green, Blue }
 
 type Positive = i32 where (self > 0);
 type NonEmpty = String where (self != '');
+type Yes = boolean where (self);
+type Warm = Color where (self != Color.Blue);
+
+function half(n: Positive): i32 {
+  return n >> 1;
+}
+
+function fromBase(n: i32): Positive {
+  return n; // @error: Type mismatch
+}
+
+function fromLiteral(): Positive {
+  let p: Positive = 5; // @error: Type mismatch: 'i32' is not assignable to 'Positive'.
+  return p;
+}
+
+function literalArgument(): i32 {
+  return half(5); // @error: Type mismatch
+}
+
+function fromStringLiteral(): NonEmpty {
+  return 'a'; // @error: Type mismatch
+}
+
+function fromBooleanLiteral(): Yes {
+  return true; // @error: Type mismatch
+}
+
+function fromEnumMember(): Warm {
+  return Color.Red; // @error: Type mismatch
+}
+
+function fromNot(y: Yes): Yes {
+  return !y; // @error: Type mismatch
+}
+
+function fromAnd(b: boolean, y: Yes): Yes {
+  // `false && y` is `false`.
+  return b && y; // @error: Type mismatch
+}
+
+function fromEither(y: Yes, b: boolean): Yes {
+  return y || b; // @error: Type mismatch
+}
+
+function fromRange(): i32 {
+  var total = 0;
+  for (let i in 0..3) {
+    let p: Positive = i; // @error: Type mismatch
+    total += p;
+  }
+  return total;
+}
+
+function fromArrow(): i32 {
+  let make: (n: i32) => Positive = (n) => n; // @error: Type mismatch
+  return make(1);
+}
+
+function identity<T>(value: T): T {
+  return value;
+}
+
+function fromInferredResult(): Positive {
+  let p: Positive = identity(5); // @error: Type mismatch
+  return p;
+}
+
+function fromInferredArguments(): FixedArray<Positive> {
+  let xs: FixedArray<Positive> = new FixedArray(3, 1); // @error: Type mismatch
+  return xs;
+}
 
 function difference(a: Positive, b: Positive): Positive {
-  return a - b; // @error: Type mismatch: cannot apply operator '-' to Positive and Positive
+  return a - b; // @error: Type mismatch
 }
 
 function negated(a: Positive): Positive {
-  return -a; // @error: Unary '-' requires a numeric type, got 'Positive'.
+  return -a; // @error: Type mismatch
 }
 
 function joined(a: NonEmpty, b: NonEmpty): NonEmpty {
-  return a + b; // @error: Type mismatch: cannot apply operator '+' to NonEmpty and NonEmpty
+  return a + b; // @error: Type mismatch
+}
+
+function eitherOne(n: i32, p: Positive): Positive {
+  return if (n > 0) p else n; // @error: Type mismatch
+}
+
+function assigned(p: Positive): Positive {
+  var q: Positive = p;
+  q += 1; // @error: Type mismatch
+  q = 3; // @error: Type mismatch
+  return q;
+}
+
+function inRecord(): {n: Positive} {
+  return {n: 5}; // @error: Type mismatch
+}
+
+function withDefault(n: Positive = 1): i32 { // @error: Type mismatch
+  return n;
+}
+
+function pick<T>(a: T, b: T): T {
+  return a;
+}
+
+function picked(p: Positive): Positive {
+  return pick(p, 3); // @error: Type mismatch
 }
 
 function matched(n: i32): i32 {
@@ -32,6 +132,16 @@ function filled(n: i32): FixedArray<Positive> {
   return new FixedArray<Positive>(3, n); // @error: Type mismatch: argument 'i32' is not assignable to parameter 'Positive'.
 }
 
-function listed(n: i32): ImmutableArray<Positive> {
-  return [n]; // @error: Type mismatch: cannot return 'ImmutableArray<i32>' from function expecting 'ImmutableArray<Positive>'.
+function listed(n: i32, p: Positive): ImmutableArray<Positive> {
+  return [p, n]; // @error: Type mismatch
+}
+
+function widened(xs: ImmutableArray<i32>): ImmutableArray<Positive> {
+  return xs; // @error: Type mismatch
+}
+
+function narrowedArray(xs: FixedArray<Positive>): FixedArray<i32> {
+  // An array that can be written is not an array of the type before
+  // `where`: a write through it would store a value that was not checked.
+  return xs; // @error: Type mismatch
 }

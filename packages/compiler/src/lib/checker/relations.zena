@@ -1123,11 +1123,18 @@ export function isAssignableTo(ctx: CheckerContext, source: Type, target: Type):
           return false;
         }
         case TypeAliasType as tgtAlias: {
-          if (tgtAlias.isDistinct) {
-            return sameAliasDeclaration(source, tgtAlias) && isAssignableTo(ctx, source.target, tgtAlias.target);
+          if (tgtAlias.isDistinct && sameAliasDeclaration(source, tgtAlias) &&
+              isAssignableTo(ctx, source.target, tgtAlias.target)) {
+            return true;
           }
         }
         case _: {}
+      }
+      // A refinement is a value of the type before its `where`, and of
+      // whatever that is assignable to. Nothing here goes the other
+      // way: a target that is a refinement is refused below.
+      if (source.predicate != null) {
+        return isAssignableTo(ctx, source.target, target);
       }
       return false;
     }

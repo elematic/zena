@@ -1,9 +1,11 @@
 # Refinement types
 
-Status: **Partly built.** The declaration is built: step 1 of
-[Implementation steps](#implementation-steps). No program can make a
-value of a refinement type yet, since a cast to one and a test for one
-are errors until they compile to a check of the predicate (step 2).
+Status: **Partly built.** The declaration is built, and a value of a
+refinement type is usable as a value of its base: step 1 and the first
+part of step 2 of [Implementation steps](#implementation-steps). No
+program can make a value of a refinement type yet, since a cast to one
+and a test for one are errors until they compile to a check of the
+predicate (the rest of step 2).
 
 A refinement type is a type plus a predicate its values satisfy:
 
@@ -101,6 +103,32 @@ arithmetic and gives an `i32`.
 
 The other direction needs evidence. An `i32` is not a `Positive` until
 something shows it satisfies the predicate.
+
+A built-in operation reads its operand as the base, and its result is
+never a refinement:
+
+```zena
+function double(p: Positive): Positive {
+  return p * 2; // error: 'i32' is not assignable to 'Positive'
+}
+```
+
+`p * 2` multiplies two `i32`s. The product happens to be positive
+here, and the checker does not know that: `p - 1` has the same types
+and can be zero. The operations are the arithmetic, comparison,
+equality and bitwise operators, unary `-` and `!`, a condition, the
+bounds of a range, the iterable of a `for`, and a literal pattern in a
+`match`. A member of a refinement's value is the base's member, so
+`name.utf8.length` works on a `String` refinement.
+
+An expression that selects one of its operands keeps a refinement when
+every operand it can select has it: `if (c) p else q`, a `match`,
+`a ?? b` and `a || b`. `a && b` does not, because its value is `a`'s
+`false` when `a` is false.
+
+A `var` initialized with a refinement's value has the refinement's
+type, as a `let` has, so `var n = p; n += 1;` is an error and
+`var n: i32 = p;` is the way to count from `p`.
 
 ### Introduction
 
@@ -415,6 +443,12 @@ are either foreign or taken. `self` is contextual inside `where` only.
   against the predicate. It is a small verifier, and the real one
   subsumes it; the question is whether a syntactic version is worth
   having first.
+- **A `var` from a refinement's value.** `var n = p;` gives `n` the
+  type `Positive`, so `n += 1` is an error. A `var` already widens a
+  literal type to its base (`var x = true` is a `boolean`), and it
+  could widen a refinement the same way. Against it: `var best = p;`
+  followed by `best = q;` keeps the refinement today, and would lose
+  it.
 - **Refinements in patterns.** `case Positive:` is a type test. Whether
   a refinement can also appear inside a record or tuple pattern
   (`case {lo: Positive}`) is open.
@@ -446,6 +480,13 @@ are either foreign or taken. `self` is contextual inside `where` only.
    calls. The formatter prints the clause.
 2. Subtyping to the base; `as R` as a checked cast compiled through the
    clause check; `is R` as a test; erasure to the base in codegen.
+   **Subtyping to the base and erasure are built.** Assignability has
+   the one-directional rule, and the checker gives each operand of a
+   built-in operation its base type (`checkOperand`), on the operand's
+   node as well, so that lowering compiles `p + 1` as it compiles an
+   `i32` addition and needed no change. The cast and the test are
+   still errors: they wait for the lowering of a clause check at a
+   cast.
 3. Narrowing from `is R`, in `if`, `requires` and `match`.
 4. Literals: the evaluator for numeric and string predicates, and
    contextual typing. With it, `static type`: the predicate restricted

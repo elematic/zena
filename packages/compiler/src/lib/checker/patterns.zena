@@ -7,7 +7,7 @@ import {
   StringLiteral, TuplePattern
 } from '../ast.zena';
 import {
-  ArrayType, BoolLiteralType, BooleanType, ClassType, ErrorType, FieldInfo, FunctionType, HoleType, InlineTupleType as InlineTupleT, InterfaceType, NeverType, NumLiteralType, RecordType as RecordT, StringLiteralType, TupleType as TupleT, Type, TypeAliasType, TypeParameterType, UnionType as UnionT, UnknownType, baseType, instantiateClassType, instantiateInterfaceType, isBigIntLiteralRaw, isNumericType, sameNumericLiteralRaw, typeToString, unwrapAliases
+  ArrayType, BoolLiteralType, BooleanType, ClassType, ErrorType, FieldInfo, FunctionType, HoleType, InlineTupleType as InlineTupleT, InterfaceType, NeverType, NumLiteralType, RecordType as RecordT, StringLiteralType, TupleType as TupleT, Type, TypeAliasType, TypeParameterType, UnionType as UnionT, UnknownType, baseType, instantiateClassType, instantiateInterfaceType, isBigIntLiteralRaw, isNumericType, refinementBase, sameNumericLiteralRaw, typeToString, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown, isWellKnown } from '../well-known.zena';
@@ -1459,18 +1459,23 @@ export function checkPattern(ctx: CheckerContext, pattern: Node, expectedType: T
         }
       }
     }
+    // A literal pattern compares the matched value with the literal,
+    // and a value of a refinement type is compared as the type before
+    // `where`: `case 1` matches a `Positive` as it matches an `i32`.
     case LiteralPattern {value}: {
-      let litType = checkExpression(ctx, value, expectedType);
+      let comparedAs = refinementBase(expectedType);
+      let litType = checkExpression(ctx, value, comparedAs);
       if (value is NumberLiteral) {
-        checkNumberPatternCompatible(ctx, value, litType, expectedType);
+        checkNumberPatternCompatible(ctx, value, litType, comparedAs);
       }
     }
     case MemberExpression as me: {
       checkExpression(ctx, me as Expression, expectedType);
     }
     case NumberLiteral as lit: {
-      let litType = checkExpression(ctx, lit as Expression, expectedType);
-      checkNumberPatternCompatible(ctx, lit, litType, expectedType);
+      let comparedAs = refinementBase(expectedType);
+      let litType = checkExpression(ctx, lit as Expression, comparedAs);
+      checkNumberPatternCompatible(ctx, lit, litType, comparedAs);
     }
     case StringLiteral as lit: {
       checkExpression(ctx, lit as Expression, expectedType);
