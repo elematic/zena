@@ -538,6 +538,22 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(await verified('loops.zena'), 'startsTooHigh', 'invariant').isFault);
   });
 
+  test('a cast to a refinement type is a clause of the function that has it', async () => {
+    let verifier = await verified('casts.zena');
+    // The cast is the check: one that can fail is no fault.
+    let checked = resultFor(verifier, 'checked', 'Positive requires');
+    isTrue(checked.isCast);
+    isTrue(checked.verdict == Verdict.NotProved);
+    isFalse(checked.isFault, checked.describe());
+    // The test before the cast proves it.
+    isTrue(resultFor(verifier, 'guarded', 'Positive requires').verdict == Verdict.Proved);
+    // The program checks the condition, so what follows may rest on it.
+    isTrue(resultFor(verifier, 'afterCast').verdict == Verdict.Proved);
+    // A test for the type is its condition, on the branch where it is true.
+    isTrue(resultFor(verifier, 'tested').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'testedWrong').isFault);
+  });
+
   test('a result knows where its clause is written', async () => {
     let result = resultFor(await verified('ensures.zena'), 'next');
     equal(result.path, 'packages/verifier/test-files/ensures.zena');

@@ -120,6 +120,12 @@ What it calls a fault depends on the clause:
   not know, such as what an object the function was handed holds or
   what a call returns, shows nothing: the clause has to fail whatever
   those are.
+- **A cast to a refinement type** (`n as Positive`, with
+  `type Positive = i32 where (self > 0)`) checks the type's `where`
+  condition where the cast is written, and the verifier asks about the
+  condition there. A cast that can fail is no fault: a cast is how a
+  program asks whether a value passes. `--verbose` lists each cast as
+  proved or not, and past a cast the condition is known.
 - **A `static` clause** is never checked, so it is a fault unless it is
   proved, also when the verifier fails to prove it only for want of
   knowing something. A `static requires` is the exception inside its

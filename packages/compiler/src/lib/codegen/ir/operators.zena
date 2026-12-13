@@ -39,6 +39,7 @@ import {
   lowerClassEquality, lowerErasedEq, lowerExtensionEquality, lowerInlineEq, lowerValueEq,
 } from './equality.zena';
 import { valueEqOperand } from '../value-equality.zena';
+import { lowerRefinementChecks } from './contracts.zena';
 import { lowerNullishCoalesce } from './control-flow.zena';
 import { lowerBigIntLiteral } from './templates.zena';
 import { exactLiteralFields, isTupleTag, lowerExpr, lowerIntoSlots, tupleTagTest } from './lowering.zena';
@@ -1062,6 +1063,19 @@ function checkedTupleCast(cx: LoweringContext, expr: AsExpression, value: i32,
 }
 
 export function lowerAs(cx: LoweringContext, expr: AsExpression): i32 {
+  let value = lowerAsValue(cx, expr);
+  // A cast to a refinement type is its operand, checked: the `where`
+  // clauses the checker recorded for it run with `self` standing for
+  // the value (docs/design/refinement-types.md, "Running").
+  let clauses = cx.func.model.refinementChecksOf(expr);
+  if (clauses != null && cx.reachable && value >= 0) {
+    lowerRefinementChecks(cx, clauses, value);
+  }
+  return value;
+}
+
+/** The value of the cast `expr`, before any check of a `where` clause. */
+function lowerAsValue(cx: LoweringContext, expr: AsExpression): i32 {
   // A cast to `void` reads back a slot that holds nothing: `slot as T`
   // with a `WithDefault<T>` slot at `T = void`. Its operand still runs.
   let target = cx.substitutedNodeType(expr);

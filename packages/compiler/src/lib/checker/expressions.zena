@@ -68,7 +68,7 @@ import { refinementExpectedOfLiteral, typeLiteralAsRefinement } from './refineme
 import {
   ClosedRelation, checkGuardedCast, checkTypeParameterCast, closedRelation,
   expectedArrayElementType, isAssignableTo, isBoxablePrimitive,
-  isPrimitiveRepresentation, refinementIn,
+  isPrimitiveRepresentation, refinementCastError, refinementChecksFor, refinementIn,
   isReferenceRepresentation, isReferenceType, isValidCast,
   isValuePrimitive, isWellKnownClassType, isWellKnownInterfaceType,
   operandText, representationOf, typesEqual
@@ -159,7 +159,7 @@ export function checkExpression(ctx: CheckerContext, expr: Expression, expectedT
       ctx, expr, if (literalOf != null) refinementBase(literalOf) else innerExpected,
       isChainRoot || inChainInterior);
   if (literalOf != null) {
-    t = typeLiteralAsRefinement(ctx, expr, t, literalOf);
+    t = typeLiteralAsRefinement(ctx, expr, t, literalOf, false);
   }
   if (isChainRoot) {
     let shortCircuits = ctx.chainShortCircuits;
@@ -1050,11 +1050,25 @@ function checkExpressionInner(
       // reinterprets an i32, it does not range-check a u32 literal.
       var castContext: Type | null = null;
       if (isReferenceType(representationOf(targetType))) {
-        castContext = targetType;
+        // The operand of a cast to a refinement type is a value of the
+        // type before `where`, which the cast then checks.
+        castContext = refinementBase(targetType);
       }
-      // A literal cast to a primitive is measured against the cast's
-      // width (see `castLiteralTarget`).
-      if (castContext == null && isContextTypedNumber(expression) && isNumericType(targetType)) {
+      let literalOf = if (targetType is TypeAliasType) {
+        refinementExpectedOfLiteral(expression, targetType)
+      } else {
+        null
+      };
+      if (literalOf != null) {
+        // A literal cast to a refinement type, `8080 as Port`: the
+        // `where` conditions are evaluated for it here where they can
+        // be. One that is false is an error, and when all are true the
+        // literal already has the type, so the cast checks nothing.
+        // Conditions that cannot be evaluated are left to the cast's
+        // check.
+        sourceType = checkExpression(ctx, expression, refinementBase(literalOf));
+        sourceType = typeLiteralAsRefinement(ctx, expression, sourceType, literalOf, true);
+      } else if (castContext == null && isContextTypedNumber(expression) && isNumericType(targetType)) {
         let previous = ctx.castLiteralTarget;
         ctx.setCastLiteralTarget(targetType);
         sourceType = checkExpression(ctx, expression, null);
@@ -1116,7 +1130,15 @@ function checkExpressionInner(
     // Only when the cast is otherwise well-formed: a cast already rejected as
     // impossible does not also need to be reported as a forge.
     if (validCast) {
-      checkGuardedCast(ctx, sourceType, targetType, loc);
+      // A cast to a refinement type from a type under it checks the
+      // `where` conditions between the two, which lowering reads from
+      // the model.
+      let checks = refinementChecksFor(ctx, sourceType, targetType);
+      if (checks != null) {
+        ctx.model.setRefinementChecks(expr, checks);
+      } else {
+        checkGuardedCast(ctx, sourceType, targetType, loc);
+      }
       checkTypeParameterCast(ctx, sourceType, targetType, loc);
     }
     checkAndRegisterInterfaceAdaptation(ctx, expr, sourceType, targetType);
@@ -1125,16 +1147,21 @@ function checkExpressionInner(
   case IsExpression {expression, typeAnnotation, loc}: {
     let operandType = checkExpression(ctx, expression, null);
     let targetType = resolveTypeTestTarget(ctx, typeAnnotation, operandType);
-    // A test for a refinement has to evaluate its condition, and none
-    // compiles to that yet (docs/design/refinement-types.md,
-    // "Implementation steps"). A value that already has the type, or
-    // has it when it is not `null`, needs no test of the condition.
-    let refinement = refinementIn(targetType);
-    if (refinement != null &&
-        !isAssignableTo(ctx, subtractNullFromType(operandType), targetType)) {
-      ctx.error(
-        `A test for '${refinement.name}', a type with a 'where' clause, is not supported yet.`,
-        DiagnosticCode.TypeMismatch, loc);
+    // A test for a refinement type evaluates the `where` conditions
+    // between the operand's type and it, which lowering reads from the
+    // model. A value that already has the type, or has it when it is
+    // not `null`, needs no test of a condition. Any other test would
+    // answer without evaluating one.
+    let checks = refinementChecksFor(ctx, operandType, targetType);
+    if (checks != null) {
+      ctx.model.setRefinementChecks(expr, checks);
+    } else {
+      let refinement = refinementIn(targetType);
+      if (refinement != null &&
+          !isAssignableTo(ctx, subtractNullFromType(operandType), targetType)) {
+        ctx.error(refinementCastError(operandType, targetType, refinement, 'test'),
+            DiagnosticCode.TypeMismatch, loc);
+      }
     }
     // On closed record and tuple types the answer is the types'. A
     // nullable operand is still a null test.

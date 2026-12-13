@@ -83,6 +83,12 @@ the records (`#readClauseChecks`):
   every block is translated (next section);
 - after an unmarked clause the condition is assumed, because the program
   checks it when it runs;
+- a cast to a refinement type is such a check, of the type's `where`
+  clause (`ContractKind.Where`), in the function that has the cast.
+  Its result is never a fault (`ClauseResult.isCast`): the cast is how
+  the program asks whether the value passes. `test-files/casts.zena`
+  has the cases. A result is still placed at the type's `where`
+  clause, not at the cast;
 - after any other `ensures` or `invariant` the condition is assumed
   where the clause's own boolean variable is true
   (`ClauseCheck.established`), and that variable says "this clause is

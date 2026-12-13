@@ -1,0 +1,83 @@
+// @mode: run
+// @result: 110
+// A cast to a refinement type checks the `where` condition and gives
+// its operand, and a test for one evaluates the condition.
+
+let MAX_WIDTH = 64;
+
+type Positive = i32 where (self > 0);
+type Even = Positive where (self % 2 == 0);
+type Width = i32 where (self >= 1 && self <= MAX_WIDTH);
+type NonEmpty = String where (self != '');
+type Big = i64 where (self > 4000000000);
+
+// Only the condition calls this function.
+function isOdd(n: i32): boolean {
+  return n % 2 == 1;
+}
+
+type Odd = i32 where (isOdd(self));
+
+function odd(n: i32): Odd {
+  return n as Odd;
+}
+
+function half(p: Positive): i32 {
+  return p >> 1;
+}
+
+function halfOf(n: i32): i32 {
+  return half(n as Positive);
+}
+
+// From an `i32` both conditions are checked, from a `Positive` only
+// `Even`'s.
+function evenFrom(n: i32): Even {
+  return n as Even;
+}
+
+function evenFromPositive(p: Positive): Even {
+  return p as Even;
+}
+
+function count(n: i32): i32 {
+  var found = 0;
+  for (let i in -3..10) {
+    if (i is Even) {
+      found += 1;
+    }
+  }
+  return found + (if (n is Positive) 10 else 0) + (if (n is Width) 0 else 20);
+}
+
+function first(names: ImmutableArray<String>): NonEmpty {
+  // The cast is the argument of a call, inside a loop.
+  for (let name in names) {
+    if (name is NonEmpty) {
+      return name as NonEmpty;
+    }
+  }
+  return 'none';
+}
+
+class Sizes<T> {
+  var total: i32 = 0;
+
+  // A cast inside a method of a generic class, which is lowered once
+  // for several classes.
+  add(item: T, size: i32): Positive {
+    this.total += size;
+    return this.total as Positive;
+  }
+}
+
+export function main(): i32 {
+  let sizes = new Sizes<String>();
+  sizes.add('a', 2);
+  let wide = new Sizes<i64>();
+  let big = 5000000000 as Big;
+  // 5 + 4 + 6 + (4 + 10 + 20) + 5 + 3 + 7 + 43 + 3
+  return halfOf(10) + evenFrom(4) + evenFromPositive(6 as Positive) + count(100) +
+      first(['', '', 'third']).utf8.length + sizes.add('b', 1) + wide.add(big, 7) +
+      ((big - 4999999957) as i32) + odd(3);
+}

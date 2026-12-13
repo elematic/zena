@@ -314,6 +314,20 @@ after slot pruning, lays out `TypeInfo`, `VTableBase`, `Object` and
 initializers' `global.get`s point backwards. A program that tests no
 interface emits none of it. See `docs/design/interface-type-tests.md`.
 
+## A Refinement's Condition Is Reached From Its Casts
+
+`n as Positive` and `n is Positive` run the `where` condition of
+`Positive`, which lowering compiles where the cast or the test is
+written. The condition is in no function's body, and it may be in
+another library than the cast. So the visitor, at each cast and test
+that the checker recorded conditions on (`noteRefinementChecks`),
+follows the dependencies the checker recorded for the condition, which
+is how a function the condition calls is reached, and walks the
+condition for the types it uses. The checker records those
+dependencies under the clause's node (`checkRefinement`), because the
+walk of a body finds callees through dependency records and not
+through the nodes it visits.
+
 ## A Library Compile Declares Stand-ins
 
 The verifier's compile of a package (`libraryRoots`) lowers each public

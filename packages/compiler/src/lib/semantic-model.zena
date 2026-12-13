@@ -42,7 +42,7 @@ import {
 } from './types.zena';
 import { Diagnostic } from './diagnostics.zena';
 import {
-  Node, NodeId, Expression, BlockStatement, ClassDeclaration, InterfaceDeclaration, MixinDeclaration, EnumDeclaration, IdGenerator, syntacticMemberName, MemberExpression, getMemberPropertyName,
+  Node, NodeId, ContractClause, Expression, BlockStatement, ClassDeclaration, InterfaceDeclaration, MixinDeclaration, EnumDeclaration, IdGenerator, syntacticMemberName, MemberExpression, getMemberPropertyName,
 } from './ast.zena';
 import { Symbol, SymbolId } from './scope/symbol.zena';
 import { SymbolMap } from './scope/scope-builder.zena';
@@ -1451,6 +1451,39 @@ export final class SemanticModel {
     if (owner != null && owner != this) {
       if (let (true, sources) = owner.#inheritedContracts.get(method)) {
         return sources;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * For a cast to a refinement type, `n as Even`, and a test for one,
+   * `n is Even`: the `where` clauses the cast checks or the test
+   * evaluates, the one nearest the type before `where` first
+   * (docs/design/refinement-types.md, "Running"). They are the clauses
+   * between the operand's type and the target, so a cast of an `i32`
+   * to `Even` has `Positive`'s and then `Even`'s, and a cast of a
+   * `Positive` has `Even`'s alone.
+   */
+  #refinementChecks = new NodeMap<GrowableArray<ContractClause>>();
+
+  setRefinementChecks(node: Node, clauses: GrowableArray<ContractClause>): void {
+    this.#refinementChecks[node] = clauses;
+  }
+
+  /**
+   * The clauses the cast or test `node` checks, or null when it checks
+   * none. Asked of another library's model, it answers from the model
+   * of the node's own library.
+   */
+  refinementChecksOf(node: Node): GrowableArray<ContractClause> | null {
+    if (let (true, clauses) = this.#refinementChecks.get(node)) {
+      return clauses;
+    }
+    let owner = this.index?.ownerOfNode(node.id);
+    if (owner != null && owner != this) {
+      if (let (true, clauses) = owner.#refinementChecks.get(node)) {
+        return clauses;
       }
     }
     return null;

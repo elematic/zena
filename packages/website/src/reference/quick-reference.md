@@ -1242,8 +1242,8 @@ let x = m + s;  // ❌ Error: type mismatch
 
 ### Refinement Types
 
-A type with a condition its values satisfy. In progress: a literal is checked
-at compile time, and casts (`n as Positive`) are not built yet.
+A type with a condition its values satisfy. A literal is checked at compile
+time, a cast checks when the program runs, and `is` tests and narrows.
 
 ```zena
 type Positive = i32 where (self > 0);
@@ -1252,6 +1252,17 @@ let p: Positive = 5;   // ✅ the condition is evaluated for the literal
 let z: Positive = 0;   // ❌ Error: 0 is not of type 'Positive'
 
 let n: i32 = p + 1;    // a Positive is an i32; operators give i32
+
+function check(n: i32): Positive {
+  return n as Positive; // throws ContractError when n <= 0
+}
+
+function halfOrZero(n: i32): i32 {
+  if (n is Positive) {
+    return n >> 1;      // n is a Positive here
+  }
+  return 0;
+}
 ```
 
 ### Union Types
