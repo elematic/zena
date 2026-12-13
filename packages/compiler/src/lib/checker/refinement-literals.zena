@@ -431,12 +431,18 @@ export function refinementExpectedOfLiteral(
  * error type. A literal of another type altogether (`'a'` for a
  * `Positive`) is answered with `literalType`, for the caller to report
  * as it reports any mismatch.
+ *
+ * `inCast` says the literal is the operand of a cast to `refinement`.
+ * A condition the evaluator gives up on is then no error, since the
+ * cast checks it when the program runs, and the answer is
+ * `literalType`.
  */
 export function typeLiteralAsRefinement(
   ctx: CheckerContext,
   literal: Expression,
   literalType: Type,
-  refinement: TypeAliasType
+  refinement: TypeAliasType,
+  inCast: boolean
 ): Type {
   if (literalType is ErrorType) {
     return literalType;
@@ -482,6 +488,9 @@ export function typeLiteralAsRefinement(
       result = evaluator.evaluate(clause.condition);
     }
     if (result == null || result.kind != ConstantKind.Boolean) {
+      if (inCast) {
+        return literalType;
+      }
       let reason = if (evaluator.stopped == '') 'a result that is not a boolean' else evaluator.stopped;
       ctx.error(
         `Cannot tell at compile time whether ${shown} is of type '${alias.name}': a 'where' condition with ${reason} is not evaluated for a literal.`,

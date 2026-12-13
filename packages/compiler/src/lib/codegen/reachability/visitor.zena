@@ -1413,6 +1413,37 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
   }
 
   /**
+   * What a cast to a refinement type, or a test for one, runs
+   * (`lowerRefinementChecks`, `lowerRefinementTest`): the `where`
+   * conditions the checker recorded for it, which belong to type
+   * declarations no walk visits, and for a cast the message and the
+   * function of each failing check. Both body walks come here, since
+   * the checker's dependency records for the body hold nothing of a
+   * condition written in the type's declaration. The checker records
+   * what a condition refers to against its clause, in the library that
+   * declares the type, and that record is followed here as a body's
+   * is, with the walk that finds what records do not hold. A program
+   * that declares a refinement type and never casts to it reaches none
+   * of this.
+   */
+  noteRefinementChecks(n: Node, model: SemanticModel,
+      resolveType: (t: Type) => Type): void {
+    if (!(n is AsExpression) && !(n is IsExpression)) { return; }
+    let clauses = model.refinementChecksOf(n);
+    if (clauses == null) { return; }
+    for (let clause in clauses) {
+      if (n is AsExpression) {
+        this.noteContractClause(clause);
+      }
+      let declaring = model.index?.ownerOfNode(clause.id) ?? model;
+      if (let (true, deps) = declaring.nodeDependencies.get(clause.id as i32)) {
+        this.pass.traverseDependencies(deps, declaring, null, null, null);
+      }
+      this.discoverNodeTypes(clause.condition, declaring, resolveType);
+    }
+  }
+
+  /**
    * What a store into a `scoped T` field calls at this specialization
    * (emitScopedFieldReplace): the release of an owner it replaces, or
    * the function a store over a `Scoped<T>` calls. Both body walks come
@@ -1608,6 +1639,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         }
       }
       this.noteTypeTestSites(n, model, resolveType);
+      this.noteRefinementChecks(n, model, resolveType);
       if (n is VariableDeclaration) {
         let t = model.getNodeType(n.pattern);
         if (t != null) {
@@ -3360,6 +3392,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         }
       }
       this.noteTypeTestSites(n, model, resolveType);
+      this.noteRefinementChecks(n, model, resolveType);
       if (n is StringLiteral) {
         this.noteStringLiteral(n.value);
       }

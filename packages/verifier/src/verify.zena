@@ -18,7 +18,9 @@
  */
 
 import {HashMap, HashSet} from 'zena:collections';
-import {ContractClause, ContractMode, Node, NodeId, SourceLocation} from 'compiler/ast';
+import {
+  ContractClause, ContractKind, ContractMode, Node, NodeId, SourceLocation,
+} from 'compiler/ast';
 import {IrBody, IrOp, LoweredBodySink} from 'compiler/codegen/ir/ir';
 import {WasmFunction} from 'compiler/codegen/wasm-module';
 import {columnAt, lineAt} from 'compiler/line-index';
@@ -178,12 +180,29 @@ export final class ClauseResult {
   }
 
   /**
+   * Whether the clause is the `where` condition of a refinement type,
+   * which a cast to the type checks where the cast is written
+   * (docs/design/refinement-types.md, "Running").
+   */
+  isCast: boolean {
+    get {
+      return this.clause.kind == ContractKind.Where;
+    }
+  }
+
+  /**
    * Whether the result is a fault in the program: a clause that can
    * fail, or an obligation not proved. A failure in a private function
-   * that no call is shown to lead to is not one (`isUnreached`).
+   * that no call is shown to lead to is not one (`isUnreached`), and
+   * neither is a cast that can fail: a cast is how a program asks
+   * whether a value passes the condition, so a value that does not is
+   * what the cast is there to stop.
    */
   isFault: boolean {
     get {
+      if (this.isCast) {
+        return false;
+      }
       return (this.canFail && !this.isUnreached) ||
         (this.isObligation && this.verdict != Verdict.Proved);
     }
@@ -274,6 +293,9 @@ export final class ClauseResult {
     }
     if (this.verdict == Verdict.GaveUp) {
       return `${subject} is not proved within the limit.`;
+    }
+    if (this.isCast) {
+      return `${subject} is not proved, so the cast checks it when the program runs.`;
     }
     var values = '';
     var result = '';
@@ -925,7 +947,7 @@ export final class Verifier implements LoweredBodySink {
       }
       for (let index in 0..found.results.length) {
         let result = found.results[index];
-        if (result == null || !result.canFail || result.isObligation) {
+        if (result == null || !result.canFail || result.isObligation || result.isCast) {
           continue;
         }
         try {

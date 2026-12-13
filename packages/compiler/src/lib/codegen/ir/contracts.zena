@@ -1,6 +1,8 @@
 /**
  * Contract clauses (docs/design/contracts.md): the check a `requires`
- * or `invariant` clause runs.
+ * or `invariant` clause runs, and the check and the test of a
+ * refinement type's `where` clause at a cast and an `is`
+ * (docs/design/refinement-types.md).
  *
  * A check evaluates the clause's condition and, when it is false, calls
  * the standard library's `$contractFailed` with a message naming the
@@ -12,6 +14,7 @@
  * included, and records each (`IrSources.clauses`).
  */
 import { ContractClause, StringLiteral, contractFailureMessage } from '../../ast.zena';
+import { ValTypeI32 } from '../wasm.zena';
 import { IrClauseCheck, IrRefFunc } from './ir.zena';
 import { lowerExpr } from './lowering.zena';
 import { LoweringContext, noValues, oneValue } from './lowering-context.zena';
@@ -65,6 +68,78 @@ function lowerCheck(cx: LoweringContext, clause: ContractClause, header: i32): v
   cx.b.unreachable();
 
   cx.b.switchTo(holds);
+}
+
+/**
+ * Emits the checks of a cast to a refinement type
+ * (docs/design/refinement-types.md, "Running"): each of `clauses`, the
+ * `where` clauses the checker recorded for the cast
+ * (`SemanticModel.refinementChecksOf`), with `self` standing for
+ * `value`, the cast's operand. Each is the check a function's clause
+ * compiles to, and is recorded as one.
+ */
+export function lowerRefinementChecks(cx: LoweringContext,
+    clauses: GrowableArray<ContractClause>, value: i32): void {
+  for (let clause in clauses) {
+    if (!cx.reachable) { return; }
+    bindSelf(cx, clause, value);
+    lowerContractClause(cx, clause);
+  }
+}
+
+/**
+ * The answer of a test for a refinement type, as an i32: whether every
+ * one of `clauses`, the `where` clauses the checker recorded for the
+ * test, is true with `self` standing for `value`. A condition is
+ * evaluated only when those before it were true, since it is written
+ * for values of the type they describe.
+ */
+export function lowerRefinementTest(cx: LoweringContext,
+    clauses: GrowableArray<ContractClause>, value: i32): i32 {
+  let i32Vt = new ValTypeI32();
+  // The block every condition's answer arrives at, and its parameter,
+  // the test's answer. Made at the first answer: a condition that never
+  // gives one leaves nothing to join.
+  var merge = -1;
+  var answer = -1;
+  for (var i = 0; i < clauses.length; i += 1) {
+    let clause = clauses[i];
+    bindSelf(cx, clause, value);
+    let outer = cx.b.sourceNode;
+    cx.b.sourceNode = clause;
+    let holds = lowerExpr(cx, clause.condition, null);
+    cx.b.sourceNode = outer;
+    if (!cx.reachable) { break; }
+    if (clauses.length == 1) {
+      return holds;
+    }
+    if (merge < 0) {
+      merge = cx.b.newBlock();
+      answer = cx.b.blockParam(merge, i32Vt);
+    }
+    if (i == clauses.length - 1) {
+      cx.b.br(merge, oneValue(holds));
+    } else {
+      let next = cx.b.newBlock();
+      cx.b.brIf(holds, next, noValues(), merge, oneValue(cx.b.constI32(0, i32Vt)));
+      cx.b.switchTo(next);
+    }
+  }
+  if (merge < 0) {
+    return -1;
+  }
+  cx.b.switchTo(merge);
+  cx.reachable = true;
+  return answer;
+}
+
+/** Binds `self` in `clause`, a refinement type's `where` clause, to `value`. */
+function bindSelf(cx: LoweringContext, clause: ContractClause, value: i32): void {
+  let self = cx.func.model.resolveDeclaration(clause);
+  if (self == null) {
+    cx.fail('refinement type: self has no symbol');
+  }
+  cx.bindPatternSym(self, value);
 }
 
 /**

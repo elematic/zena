@@ -1,0 +1,84 @@
+// @mode: check
+
+// A cast to a refinement type, and a test for one, take a value of a
+// type under it: the type before `where`, or the type before the
+// `where` of that one. Any other cast that would make a value of a
+// refinement type is an error, since it would not check the condition.
+
+enum Color { Red, Green, Blue }
+
+distinct type Id = i32;
+
+type Positive = i32 where (self > 0);
+type Even = Positive where (self % 2 == 0);
+type Odd = i32 where (self % 2 == 1);
+type NonEmpty = String where (self != '');
+type Yes = boolean where (self);
+type Warm = Color where (self != Color.Blue);
+type Known = Id where ((self as i32) != 0);
+type ByCall = i32 where (isSmall(self));
+
+function isSmall(n: i32): boolean {
+  return n < 10;
+}
+
+function accepted(n: i32, p: Positive, o: Odd, s: String, b: boolean, c: Color, id: Id): i32 {
+  let fromBase: Positive = n as Positive;
+  let twoSteps: Even = n as Even;
+  let oneStep: Even = p as Even;
+  // From another refinement of the same type, through that type.
+  let across: Even = o as Even;
+  let name: NonEmpty = s as NonEmpty;
+  let yes: Yes = b as Yes;
+  let warm: Warm = c as Warm;
+  let known: Known = id as Known;
+  let computed: Positive = (n + 1) as Positive;
+  // A literal whose condition the checker evaluates has the type
+  // already, and one it cannot evaluate is checked when the program
+  // runs.
+  let literal: Positive = 5 as Positive;
+  let called: ByCall = 5 as ByCall;
+  var count = 0;
+  if (n is Positive) { count += 1; }
+  if (n is Even) { count += 1; }
+  if (p is Even) { count += 1; }
+  if (s is NonEmpty) { count += 1; }
+  if (!(c is Warm)) { count += 1; }
+  return fromBase + twoSteps + oneStep + across + name.utf8.length + count +
+      (if (yes) 1 else 0) + (if (warm == Color.Red) 1 else 0) + (known as i32) +
+      computed + literal + called;
+}
+
+function rejected(n: i32, wide: i64, f: f64, maybe: String | null, xs: ImmutableArray<i32>,
+    id: Id): i32 {
+  let zero = 0 as Positive; // @error: 0 is not of type 'Positive': Positive requires (self > 0).
+  let odd = 3 as Even; // @error: 3 is not of type 'Even': Even requires (self % 2 == 0).
+  let empty = '' as NonEmpty; // @error: '' is not of type 'NonEmpty': NonEmpty requires (self != '').
+  // The value is of no type under the refinement.
+  let fromWide = wide as Positive; // @error: Cannot cast 'i64' to 'Positive': the 'where' condition of 'Positive' is about a value of type 'i32'. Cast the value to 'i32' first.
+  let fromFloat = f as Positive; // @error: Cannot cast 'f64' to 'Positive'
+  let fromNullable = maybe as NonEmpty; // @error: Cannot cast 'String?' to 'NonEmpty': the 'where' condition of 'NonEmpty' is about a value of type 'String'. Cast the value to 'String' first.
+  let fromI32 = n as Known; // @error: Cannot cast 'i32' to 'Known': the 'where' condition of 'Known' is about a value of type 'Id'. Cast the value to 'Id' first.
+  if (wide is Positive) { // @error: Cannot test 'i64' for 'Positive'
+    return 1;
+  }
+  // The refinement is inside the target type.
+  let all = xs as ImmutableArray<Positive>; // @error: Cannot cast to 'ImmutableArray<Positive>': the cast would not check the 'where' condition of 'Positive'.
+  if (xs is ImmutableArray<Positive>) { // @error: Cannot test for 'ImmutableArray<Positive>': the test would not evaluate the 'where' condition of 'Positive'.
+    return 2;
+  }
+  return 0;
+}
+
+// A type parameter is not a way around the check.
+function launder<T>(n: i32): T {
+  return n as T; // @error: Cannot cast type 'i32' to type parameter 'T'.
+}
+
+function narrowed(n: i32): i32 {
+  if (n is Positive) {
+    let p: Positive = n;
+    return p;
+  }
+  return 0;
+}

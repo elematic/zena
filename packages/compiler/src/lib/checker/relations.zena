@@ -1,5 +1,5 @@
 import { growable } from 'zena:core';
-import { Expression, Identifier, SourceLocation } from '../ast.zena';
+import { ContractClause, Expression, Identifier, SourceLocation } from '../ast.zena';
 import {
   AnyRefType, ArrayType, BoolLiteralType, BooleanType, ClassType, EnumType,
   EqRefType, ErasedType, ErrorType, ExternRefType, F32Type, F64Type,
@@ -500,6 +500,129 @@ export function refinementIn(t: Type): TypeAliasType | null {
   return findGuardedAlias(t, null, 16);
 }
 
+/**
+ * Whether `narrowed` says that a value passed a `where` condition
+ * which `declared` does not promise: `Positive` for a variable
+ * declared `i32`, and `NonEmpty` for one declared `String | null`. A
+ * `NonEmpty | null` narrowed to `NonEmpty` gains nothing, because
+ * every value the variable can hold has passed the condition already.
+ * A null `declared` is a type the caller does not know, and any
+ * refinement in `narrowed` is then a gain.
+ *
+ * A narrowing to a class or away from `null` is checked again where
+ * the value is read. A refinement is erased, so nothing checks this
+ * one again, and the checker has to know that the value cannot have
+ * changed (docs/design/refinement-types.md, "Narrowing").
+ */
+export function gainsRefinement(
+  ctx: CheckerContext,
+  declared: Type | null,
+  narrowed: Type
+): boolean {
+  if (refinementIn(narrowed) == null) { return false; }
+  if (declared == null) { return true; }
+  if (let UnionT {types} = narrowed) {
+    for (let member in types) {
+      if (memberGainsRefinement(ctx, declared, member)) { return true; }
+    }
+    return false;
+  }
+  return memberGainsRefinement(ctx, declared, narrowed);
+}
+
+function memberGainsRefinement(ctx: CheckerContext, declared: Type, member: Type) {
+  if (refinementIn(member) == null) { return false; }
+  if (let UnionT {types} = declared) {
+    for (let declaredMember in types) {
+      if (isAssignableTo(ctx, declaredMember, member)) { return false; }
+    }
+    return true;
+  }
+  return !isAssignableTo(ctx, declared, member);
+}
+
+/**
+ * The `where` clauses that a cast of a `sourceType` value to
+ * `targetType` checks, and that a test of one for `targetType`
+ * evaluates, the one nearest the type before `where` first
+ * (docs/design/refinement-types.md, "Running"). `targetType` is a
+ * refinement type, and `sourceType` a type under it: the type before
+ * its `where`, or the type before the `where` of that one, and so on
+ * down. So a cast of an `i32` to `Even`, a refinement of `Positive`,
+ * has `Positive`'s clause and then `Even`'s, and a cast of a
+ * `Positive` has `Even`'s alone.
+ *
+ * Null for any other pair: a target that is no refinement type, a
+ * source that already has the target's type, and a source that is of
+ * no type under the target, which has to be cast to one first.
+ */
+export function refinementChecksFor(
+  ctx: CheckerContext,
+  sourceType: Type,
+  targetType: Type
+): GrowableArray<ContractClause> | null {
+  if (!(targetType is TypeAliasType) || targetType.predicate == null ||
+      sourceType is ErrorType || isAssignableTo(ctx, sourceType, targetType)) {
+    return null;
+  }
+  // The clauses from the target down, so far.
+  let above = new GrowableArray<ContractClause>();
+  var level: Type = targetType;
+  var hops = 0;
+  while (level is TypeAliasType && hops < 32) {
+    let alias = level;
+    hops += 1;
+    let clause = alias.predicate;
+    if (clause == null) {
+      // A plain alias in the chain names the type under it.
+      if (alias.isDistinct) { break; }
+      level = alias.target;
+      continue;
+    }
+    above.push(clause);
+    level = alias.target;
+    if (isAssignableTo(ctx, sourceType, level)) {
+      let checks = new GrowableArray<ContractClause>();
+      var i = above.length - 1;
+      while (i >= 0) {
+        checks.push(above[i]);
+        i -= 1;
+      }
+      return checks;
+    }
+  }
+  return null;
+}
+
+/**
+ * The message for a cast to, or a test for (`what` is `'cast'` or
+ * `'test'`), a type that mentions `refinement` where the `where`
+ * condition would not be checked: `refinement` is inside the target
+ * type, or the operand is of no type under it.
+ */
+export function refinementCastError(
+  sourceType: Type,
+  targetType: Type,
+  refinement: TypeAliasType,
+  what: String
+): String {
+  let isCast = what == 'cast';
+  if (targetType === refinement) {
+    let under = typeToString(refinement.target);
+    let start = if (isCast) {
+      `Cannot cast '${typeToString(sourceType)}' to '${refinement.name}'`
+    } else {
+      `Cannot test '${typeToString(sourceType)}' for '${refinement.name}'`
+    };
+    return `${start}: the 'where' condition of '${refinement.name}' is about a value of type '${under}'. ` +
+        `Cast the value to '${under}' first.`;
+  }
+  if (isCast) {
+    return `Cannot cast to '${typeToString(targetType)}': the cast would not check the 'where' condition of '${refinement.name}'.`;
+  }
+  return `Cannot test for '${typeToString(targetType)}': the test would not evaluate the 'where' condition of '${refinement.name}'.`;
+}
+
 /** The first guarded alias in `types`, or null. A null list scans as empty. */
 function findGuardedAliasInList(
   types: Array<Type> | null,
@@ -532,10 +655,11 @@ function findGuardedAliasInList(
  *
  * A refinement, `type Positive = i32 where (self > 0)`, is guarded the
  * same way and for every file: a cast that would make a `Positive` has
- * to check the condition, and no cast compiles to that check yet
- * (docs/design/refinement-types.md, "Implementation steps"). Until one
- * does, such a cast is an error, so no value of a refinement type
- * exists that its condition was not checked for.
+ * to check the condition. The caller records the casts that do
+ * (`refinementChecksFor`: the target is the refinement type and the
+ * operand a value of a type under it) and does not come here for them.
+ * Any other cast that would make one is an error, so no value of a
+ * refinement type exists that its condition was not checked for.
  */
 export function checkGuardedCast(
   ctx: CheckerContext,
@@ -554,11 +678,8 @@ export function checkGuardedCast(
     // Taking `null` away is the one narrowing that needs no check of
     // the condition: what is left already has the type.
     if (!isAssignableTo(ctx, subtractNullFromType(sourceType), targetType)) {
-      ctx.error(
-        `A cast to '${alias.name}', a type with a 'where' clause, is not supported yet.`,
-        DiagnosticCode.InvalidCast,
-        loc
-      );
+      ctx.error(refinementCastError(sourceType, targetType, alias, 'cast'),
+          DiagnosticCode.InvalidCast, loc);
     }
     return;
   }

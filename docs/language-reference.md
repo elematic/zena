@@ -626,10 +626,9 @@ type Width = i32 where (self >= 1 && self <= MAX_WIDTH);
 type NonEmpty = String where (self != '');
 ```
 
-Refinement types are in progress. What is described here works today; a cast
-to a refinement type (`n as Positive`) and a test for one (`n is Positive`),
-which check the condition when the program runs, are not built yet, so a
-literal is the only source of a refinement's values.
+Refinement types are in progress. What is described here works today. Not
+built yet: a `match` arm for a refinement type (`case Positive:`), and a
+record, tuple or class as the type before `where`.
 
 The type before `where` is a number, a boolean, a `String` or an enum, or a
 distinct type or a refinement type over one of those. A refinement type is
@@ -670,11 +669,57 @@ An expression that selects one of its operands keeps the refinement when
 every operand it can select has it: `if (c) p else q`, a `match`, `a ?? b`
 and `a || b`. `a && b` gives the type before `where`.
 
+#### Casts and tests
+
+Nothing is assignable to a refinement type but a value of it. A cast checks
+the condition when the program runs, and a cast that fails throws a
+`ContractError` whose message names the type and its condition:
+
+```zena
+function parsePort(n: i32): Positive {
+  return n as Positive; // throws when n <= 0:
+                        // Positive requires (self > 0) does not hold
+}
+```
+
+`x is Positive` evaluates the condition and gives a boolean. Where the test
+is true, `x` has the type `Positive`, as after a test for a class:
+
+```zena
+function halfOrZero(n: i32): i32 {
+  if (n is Positive) {
+    return half(n);
+  }
+  return 0;
+}
+```
+
+The value cast or tested has the type before `where`. With a refinement of a
+refinement, `type Even = Positive where (self % 2 == 0)`, a cast of an `i32`
+to `Even` checks the condition of `Positive` and then the condition of
+`Even`, and a cast of a `Positive` checks the condition of `Even` alone. A
+value of any other type is cast to the type before `where` first:
+`(wide as i32) as Positive`.
+
+A `where` condition cannot itself cast to a refinement type or test for one.
+
+Nothing checks the condition again where a narrowed value is read, so a test
+narrows only what cannot have changed since:
+
+- a `let` or a parameter, in the function with the test and in the closures
+  written where the test holds;
+- a `var`, until it is assigned, in the function that declares it;
+- a field declared without `var`, read through one of those
+  (`reading.size`), under the same rule as the variable it is read through.
+
+A `var` is not narrowed to a refinement type inside a closure, when a closure
+assigns it, or when it is declared at the top level of a library. Copy it to
+a `let` and test the `let`.
+
 #### Literals
 
-Nothing is assignable to a refinement type but a value of it, with one
-exception. A number, string or boolean literal written where a refinement
-type is expected has the condition evaluated at compile time:
+A number, string or boolean literal written where a refinement type is
+expected needs no cast. Its condition is evaluated at compile time:
 
 ```zena
 let p: Positive = 5;       // OK
@@ -698,6 +743,11 @@ let e: Even = 2; // Error: Cannot tell at compile time whether 2 is of type
                  // 'Even': a 'where' condition with a call is not
                  // evaluated for a literal.
 ```
+
+A literal that is cast is evaluated the same way where it can be: `5 as
+Positive` has no check when the program runs, and `0 as Positive` is an error.
+Where the condition cannot be evaluated, as in `2 as Even` here, the cast
+checks it when the program runs.
 
 ### Function Types
 

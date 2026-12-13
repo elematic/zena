@@ -9,8 +9,8 @@
  */
 import { HashSet } from 'zena:collections';
 import {
-  AssignmentExpression, AwaitExpression, CallExpression, ContractClause,
-  ContractKind, ContractMode, Expression, Identifier, Node, Parameter,
+  AsExpression, AssignmentExpression, AwaitExpression, CallExpression, ContractClause,
+  ContractKind, ContractMode, Expression, Identifier, IsExpression, Node, Parameter,
   ThisExpression, contractKeyword, isOldCallee,
 } from '../ast.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
@@ -93,6 +93,18 @@ export function checkWhereClause(ctx: CheckerContext, clause: ContractClause, ba
     ctx.declareBinding(selfSymbol, baseType);
   }
   checkCondition(ctx, clause);
+  // A cast's check is compiled where the cast is, with the condition's
+  // own casts inside it. Two refinement types whose conditions cast to
+  // each other would never finish compiling, so a condition casts to
+  // none.
+  walkEnter(clause.condition, (n) => {
+    if (!(n is AsExpression) && !(n is IsExpression)) { return; }
+    if (ctx.model.refinementChecksOf(n) != null) {
+      ctx.error(
+        "A 'where' condition cannot cast to or test for a type with a 'where' clause.",
+        DiagnosticCode.InvalidCast, (n as Expression).loc);
+    }
+  });
 }
 
 /**

@@ -1,0 +1,56 @@
+// @mode: run
+// @result: 31
+// A test for a refinement type narrows the value it tests, so the
+// value is passed on without a cast.
+
+type Positive = i32 where (self > 0);
+type Even = Positive where (self % 2 == 0);
+
+function half(p: Positive): i32 {
+  return p >> 1;
+}
+
+function halfOrZero(n: i32): i32 {
+  if (n is Positive) {
+    return half(n);
+  }
+  return 0;
+}
+
+function kind(n: i32): i32 {
+  if (n is Positive) {
+    if (n is Even) {
+      return 2;
+    }
+    return 1;
+  }
+  return 0;
+}
+
+function sumOfHalves(start: i32): i32 {
+  var n = start;
+  var total = 0;
+  while (n is Positive) {
+    total += half(n);
+    n = n - 1;
+  }
+  return total;
+}
+
+function required(n: i32): i32
+  requires (n is Positive)
+{
+  return half(n);
+}
+
+export function main(): i32 {
+  // 5 + 0 + (2 + 1 + 0) + (3 + 2 + 2 + 1 + 1 + 0) + 4 + 10
+  var total = halfOrZero(10) + halfOrZero(-4) + kind(8) + kind(7) + kind(-8) +
+      sumOfHalves(6) + required(8);
+  try {
+    total += required(0);
+  } catch (e) {
+    total += 10;
+  }
+  return total;
+}

@@ -1,13 +1,11 @@
 # Refinement types
 
 Status: **Partly built.** The declaration is built, a value of a
-refinement type is usable as a value of its base, and a literal is
-checked against the predicate at compile time: step 1, the first part of
-step 2 and the literals of step 4 of
-[Implementation steps](#implementation-steps). A literal is the only
-source of a refinement's values so far, since a cast to one and a test
-for one are errors until they compile to a check of the predicate (the
-rest of step 2).
+refinement type is usable as a value of its base, a cast checks the
+predicate and a test evaluates it and narrows, and a literal is checked
+against the predicate at compile time: steps 1 and 2, step 3 but for
+`match`, and the literals of step 4 of
+[Implementation steps](#implementation-steps).
 
 A refinement type is a type plus a predicate its values satisfy:
 
@@ -281,14 +279,32 @@ at the declaration, naming the path.
 - **Subtyping**: a refinement is assignable to its base, and to every
   type the base is assignable to. Nothing is assignable to a
   refinement without a cast, a passing literal, or a narrowing.
-- **Casts**: `x as R` is accepted from `R`'s base, from any refinement
-  of that base (through the base), and from a supertype of the base
-  (which also checks the base's own cast). `r as Base` is a no-op and
-  the lint reports it as unnecessary, as it does for an upcast.
+- **Casts**: `x as R` is accepted from `R`'s base and from any
+  refinement of that base (through the base). Where the base is itself
+  a refinement, `type Even = Positive where (…)`, a cast is also
+  accepted from the base of that one, and checks both predicates, the
+  one nearest the plain type first: `n as Even` checks `Positive`'s and
+  then `Even`'s. A value of any other type is cast to the base first,
+  `(wide as i32) as Positive`, and the error says so. A cast from a
+  supertype of the base (`anyValue as NonEmpty`) is not built: it would
+  be the cast to the base and then the check. `r as Base` is a no-op
+  and the lint reports it as unnecessary, as it does for an upcast. A
+  cast whose target only mentions a refinement
+  (`xs as ImmutableArray<Positive>`) is an error, since it would check
+  nothing.
+- **Tests**: `x is R` takes the same operands and evaluates the same
+  predicates, stopping at the first that is false.
+- **No cast or test in a predicate.** A predicate cannot cast to a
+  refinement or test for one. The checks of a cast are compiled where
+  the cast is written, and a predicate that casts would make that
+  recursive. A predicate over a refinement already has its base's
+  predicate: `type Even = Positive where (…)`.
 - **Narrowing**: `x is R` narrows a binding or an immutable member path
   to `R` on the true branch and does nothing on the false branch. A
   `requires (x is R)` narrows `x` to `R` in the body, as any `requires`
-  narrows. A `match` arm `case R:` is the same test.
+  narrows. A `match` arm `case R:` is the same test, and is not built.
+  [Narrowing a variable that can change](#narrowing-a-variable-that-can-change)
+  says which bindings.
 - **Literals**: a number, string or boolean literal in a position typed
   `R` has `R`'s predicate evaluated on it at compile time, and the
   predicates of the refinements under `R` first. A predicate that is
@@ -303,6 +319,74 @@ Positive requires (self > 0).` A predicate the evaluator gives up on is
   the call selects. Where one overload takes `Positive` and another
   `i32`, a literal selects the `i32` one, and a value of type `Positive`
   the other.
+
+### Narrowing a variable that can change
+
+A narrowing to a class, or away from `null`, is checked again where the
+narrowed value is read: the read casts, and a value that changed in
+between traps there. The checker relies on that. A closure, for
+example, reads a `var` with the type it had where the closure was
+written, though the closure may run after the variable is assigned.
+
+A refinement is erased, so nothing checks it again at a read. The
+narrowing has to be right by itself:
+
+```zena
+var n = start;
+if (n is Positive) {
+  let later = () => half(n); // Error: n is an i32 here
+  n = 0;
+  later();
+}
+```
+
+So a `var` is narrowed to a refinement only where it cannot have
+changed since the test, which is in the function that declares it,
+when no closure assigns it. An assignment in that function is in the
+flow graph and ends the narrowing, and nothing else can assign the
+variable. In the other places the variable keeps its declared type:
+
+- **In a closure.** The closure runs later. That holds for a test
+  inside the closure too: the function that declares the variable can
+  assign it while the closure waits at an `await`.
+- **A variable that a closure assigns.** Any call may run that closure.
+- **A `var` at the top level of a library.** Any call may assign it.
+
+A member path follows the variable it starts at: `reading.size`, with
+`size` a field without `var`, narrows where `reading` would.
+
+A `let` and a parameter cannot change, so they narrow everywhere, in
+closures too.
+
+The closure that assigns the variable can be written after the read.
+It can then run before the read only if a loop takes the program back:
+
+```zena
+var reset = () => {};
+for (let i in 0..3) {
+  if (n is Positive) {
+    reset();
+    total += half(n);
+  }
+  reset = () => { n = 0; }; // Error
+}
+```
+
+The checker has typed the read by the time it gets to the closure, so
+the error is at the closure: `This closure assigns 'n', which the loop
+it is in reads as 'Positive'.` It is reported only when the read and
+the closure are in one loop that was opened after the variable was
+declared. A variable declared in the loop is a new variable on each
+pass.
+
+The same rule covers the other way a `var` gets a refinement from the
+flow: a variable declared `String | null` and assigned a `NonEmpty`
+reads as `NonEmpty` until it is assigned again. A variable declared
+`NonEmpty | null` and narrowed to `NonEmpty` gains nothing that needs
+the rule, since every value it can hold passed the predicate.
+
+Kotlin's smart casts have the same limits for a `var`, for the same
+reason.
 
 ### The literal evaluator
 
@@ -429,6 +513,14 @@ and they are the whole list:
 3. **An unmarked clause**, when asked: as a cast, show it and delete its
    check.
 
+What is built of the first: a cast's check is a clause check of the
+function the cast is in, and `zena verify` asks about it as it asks
+about an `ensures`. A cast that is not proved is no fault, whatever
+values fail it, because the cast is how a program asks whether a value
+passes. Past the cast the predicate is supposed, as past any clause
+the program checks. A proved cast still has its check, because a build
+does not run the verifier yet.
+
 Every call in a body contributes an assumption and nothing else: its
 arguments' types are what the callee requires, and its result's type is
 what the callee ensures. That is the modular verification SPARK and
@@ -537,17 +629,31 @@ are either foreign or taken. `self` is contextual inside `where` only.
    the one-directional rule, and the checker gives each operand of a
    built-in operation its base type (`checkOperand`), on the operand's
    node as well, so that lowering compiles `p + 1` as it compiles an
-   `i32` addition and needed no change. The cast and the test are
-   still errors: they wait for the lowering of a clause check at a
-   cast.
-3. Narrowing from `is R`, in `if`, `requires` and `match`.
+   `i32` addition and needed no change. **The cast and the test are
+   built.** The checker records on the cast or the test which
+   predicates it runs (`refinementChecksFor` in
+   `checker/relations.zena`, `SemanticModel.refinementChecksOf`).
+   Lowering compiles each as a clause check with `self` bound to the
+   operand (`lowerRefinementChecks` and `lowerRefinementTest` in
+   `codegen/ir/contracts.zena`), and records a cast's check with the
+   function's other clause checks, which is how the verifier sees it.
+   Reachability follows what a predicate calls from each cast and test
+   that is reached (`noteRefinementChecks`), since a predicate is in no
+   function's body.
+3. Narrowing from `is R`, in `if`, `requires` and `match`. **Built but
+   for `match`.** The flow graph narrowed on `is` already. What was
+   added is the rule for a `var`
+   ([Narrowing a variable that can change](#narrowing-a-variable-that-can-change);
+   `#keepsRefinement` in `checker/context.zena`).
 4. Literals: the evaluator for numeric and string predicates, and
    contextual typing. With it, `static type`: the predicate restricted
    to the evaluator's subset. **The evaluator and contextual typing are
    built** (`checker/refinement-literals.zena`, called from
-   `checkExpression`), for integers, strings and booleans. `static
-type` is not, and neither is a literal as the operand of a cast
-   (`8080 as Port`), which waits for the cast.
+   `checkExpression`), for integers, strings and booleans, and for a
+   literal as the operand of a cast: `8080 as Port` has no check at
+   run time, `70000 as Port` is an error, and a literal whose predicate
+   the evaluator gives up on keeps the cast's check. `static type` is
+   not built.
 5. Records, tuples and immutable classes as bases; generic refinements.
 6. The formatter, the language reference and the website.
 

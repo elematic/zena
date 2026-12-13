@@ -19,7 +19,7 @@ import {
   TypeAliasType, TypeId, TypeInterner, TypeParameterType, U16Type, U32Type,
   U64Type, U8Type, UnionType as UnionT, V128Type, VoidType,
   copyRecursiveAliasKeys, declaringModuleOf, makeTypeIdGenerator,
-  mentionsTypeParams, releaseMemberOf, unwrapAliases
+  mentionsTypeParams, releaseMemberOf, typeToString, unwrapAliases
 } from '../types.zena';
 import {
   ClosureDependency, EdgeDrop, ModelIndex, SemanticModel, SymbolDependencies
@@ -40,7 +40,7 @@ import {
   OwnDropCandidate, ScopedConsumeCandidate, classifyOwnUses,
   computeOwnIntervals
 } from './ownership.zena';
-import { isAssignableTo, typesEqual } from './relations.zena';
+import { gainsRefinement, isAssignableTo, typesEqual } from './relations.zena';
 import { subtractNullFromType } from './unions.zena';
 
 export function lookupBindingTypeInDeps(ctx: CheckerContext, sym: Symbol): Type | null {
@@ -339,6 +339,20 @@ final class FlowSubject {
 }
 
 /**
+ * A read of a `var` as a refinement type, inside a loop that was
+ * opened after the variable was declared. A closure written later in
+ * that loop can run before the read does on the next pass, so one that
+ * assigns the variable is an error (`rejectAssigningClosure`).
+ */
+final class RefinedRead {
+  /** The loop, by the set of symbols declared in it. */
+  loop: HashSet<i32>;
+  /** The refinement type the variable was read as, for the message. */
+  typeName: String;
+  new(this.loop, this.typeName);
+}
+
+/**
  * The context of one function, method, accessor or constructor body:
  * what a `return`, `yield` or `await` in it is checked against, and
  * what `this` is. Every body checker builds one, installs it with
@@ -562,6 +576,15 @@ export final class CheckerContext {
   /** The symbols whose own path, with no member, is in `#everNarrowedPaths`. */
   #everNarrowedRoots = new Set<i32>();
   #everAssignedSymbols = new Set<i32>();
+
+  /** The bindings declared with `var`, by symbol id. */
+  #mutableBindings = new Set<i32>();
+
+  /** The FlowStart id of the library's own body. */
+  var #libraryFlowStart: i32 = -1;
+
+  /** The reads recorded for `rejectAssigningClosure`, by symbol id. */
+  #refinedReads = new Map<i32, GrowableArray<RefinedRead>>();
 
   /**
    * Bindings some move consumed, anywhere. Implicit drop skips them: a
@@ -1070,6 +1093,7 @@ export final class CheckerContext {
     moduleStart.id = this.newFlowId();
     this.#currentFlow = moduleStart;
     this.#currentFlowStart = moduleStart;
+    this.#libraryFlowStart = moduleStart.id;
 
     // Wire the scope pass's maps into the SemanticModel
     // so consumers have a single object for all queries.
@@ -1172,6 +1196,7 @@ export final class CheckerContext {
   declareBinding(info: Symbol, t: Type): void {
     this.model.setBindingType(info, t);
     this.#bindingBodyStart[info.id as i32] = this.#currentFlowStart.id;
+    if (info.isMutable) { this.#mutableBindings.add(info.id as i32); }
     // A binding declared while a loop is open is fresh every iteration,
     // which exempts its moves from the back-edge rule in exitFlowLoop.
     for (let declared in this.#flowLoopDeclared) {
@@ -3509,7 +3534,75 @@ export final class CheckerContext {
         !isInterfaceNarrowing(declared, r)) {
       return declared;
     }
+    if (si.isMutable && !this.#keepsRefinement(id, declared, r)) {
+      return declared;
+    }
     return r;
+  }
+
+  /**
+   * Whether a `var` may be read as `narrowed` here, where `narrowed`
+   * may say that the value passed a `where` condition its declared
+   * type does not promise. `root` is the variable, or the first name
+   * of a member path, whose declared type the caller does not know.
+   *
+   * Nothing checks a refinement again at the read, so the variable
+   * must not have changed since the test. That holds in the body that
+   * declares the variable, for a variable no closure assigns: an
+   * assignment in the body is in the flow graph, and nothing else can
+   * assign it. It does not hold in a closure, which runs later; for a
+   * variable of the library, which any call can assign; or for a
+   * variable that a closure assigns, since a call may run that
+   * closure. There the variable keeps its declared type.
+   */
+  #keepsRefinement(root: i32, declared: Type | null, narrowed: Type): boolean {
+    if (!gainsRefinement(this, declared, narrowed)) { return true; }
+    if (let (true, body) = this.#bindingBodyStart.get(root)) {
+      if (body != this.#currentFlowStart.id || body == this.#libraryFlowStart) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+    if (this.model.mutablyCapturedSymbols.has(root as SymbolId)) { return false; }
+    // A closure that assigns the variable may be written further down.
+    // It can run before this read only if both are in one loop, which
+    // was opened after the variable was declared.
+    for (let loop in this.#flowLoopDeclared) {
+      if (!loop.has(root)) {
+        let read = new RefinedRead(loop, typeToString(narrowed));
+        if (let (true, reads) = this.#refinedReads.get(root)) {
+          reads.push(read);
+        } else {
+          this.#refinedReads[root] = growable([read]);
+        }
+        break;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Reports a closure that assigns `captured` in a loop where the
+   * variable was read as a refinement type above the closure: on the
+   * loop's next pass the closure can have run before that read. Called
+   * for each variable a closure assigns, once the closure is checked.
+   */
+  rejectAssigningClosure(captured: Symbol, closure: FunctionExpression): void {
+    if (let (true, reads) = this.#refinedReads.get(captured.id as i32)) {
+      for (let read in reads) {
+        for (let open in this.#flowLoopDeclared) {
+          if (open === read.loop) {
+            this.error(
+              `This closure assigns '${captured.name}', which the loop it is in reads as '${read.typeName}'. A variable that a closure assigns is not narrowed to a type with a 'where' clause: copy it to a 'let' before the test.`,
+              DiagnosticCode.TypeMismatch,
+              closure.loc
+            );
+            return;
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -3636,6 +3729,11 @@ export final class CheckerContext {
     // Identity via uid: Type equality is structural, and any ErrorType
     // would otherwise look like the veto marker.
     if (r.uid == this.#pathVeto.uid) { return null; }
+    let root = subject.root as i32;
+    if (root >= 0 && this.#mutableBindings.has(root) &&
+        !this.#keepsRefinement(root, null, r)) {
+      return null;
+    }
     return r;
   }
 

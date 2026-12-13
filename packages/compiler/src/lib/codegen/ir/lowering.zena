@@ -60,7 +60,7 @@ import {
 } from './async.zena';
 import { lowerComponentAdapter } from './component-adapters.zena';
 import { walk } from '../../visitor.zena';
-import { lowerContractClause } from './contracts.zena';
+import { lowerContractClause, lowerRefinementTest } from './contracts.zena';
 import { lowerIntrinsic } from './intrinsics.zena';
 import {
   ExplodedRecord, InlineVar, LetCondBinds, LoweringContext, MergeState, ResultSlots,
@@ -8499,6 +8499,17 @@ export final class FunctionLowerer {
    * for effects). Mirrors streaming's IsExpression codegen.
    */
   #lowerIs(isExpr: IsExpression): i32 {
+    // A test for a refinement type evaluates the `where` clauses the
+    // checker recorded for it. The operand is a value of a type under
+    // the refinement, so there is nothing else to test.
+    let clauses = this.func.model.refinementChecksOf(isExpr);
+    if (clauses != null) {
+      let operand = this.#lowerExpression(isExpr.expression);
+      if (!this.#cx().reachable) {
+        return NO_VALUE;
+      }
+      return lowerRefinementTest(this.#cx(), clauses, operand);
+    }
     let sourceType = this.#substitutedNodeType(isExpr.expression);
     if (sourceType == null) {
       this.#bail('untyped is source');

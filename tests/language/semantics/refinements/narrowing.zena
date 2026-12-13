@@ -1,0 +1,279 @@
+// @mode: check
+
+// A test for a refinement type narrows what it tests where the test is
+// true, as a test for a class does. Where it is false the value has
+// the type it had.
+
+type Positive = i32 where (self > 0);
+type Even = Positive where (self % 2 == 0);
+type NonEmpty = String where (self != '');
+
+class Reading {
+  let size: i32;
+  var count: i32 = 0;
+  new(this.size);
+}
+
+function half(p: Positive): i32 {
+  return p >> 1;
+}
+
+function inIf(n: i32): i32 {
+  if (n is Positive) {
+    return half(n);
+  }
+  return 0;
+}
+
+function inElse(n: i32): i32 {
+  if (n is Positive) {
+    return 1;
+  } else {
+    let still: i32 = n;
+    return half(n); // @error: Type mismatch
+  }
+}
+
+function afterReturn(n: i32): i32 {
+  if (!(n is Positive)) {
+    return 0;
+  }
+  return half(n);
+}
+
+function inAnd(n: i32): boolean {
+  return n is Positive && half(n) > 2;
+}
+
+function inOr(n: i32): boolean {
+  return n is Positive || half(n) > 2; // @error: Type mismatch
+}
+
+function twice(n: i32): i32 {
+  if (n is Positive) {
+    if (n is Even) {
+      let e: Even = n;
+      return e;
+    }
+    let p: Positive = n;
+    return p;
+  }
+  return 0;
+}
+
+function conditional(n: i32): i32 {
+  return if (n is Positive) half(n) else 0;
+}
+
+function required(n: i32): i32
+  requires (n is Positive)
+{
+  return half(n);
+}
+
+function named(s: String): NonEmpty {
+  if (s is NonEmpty) {
+    return s;
+  }
+  return 'none';
+}
+
+// An assignment ends the narrowing.
+function reassigned(start: i32): i32 {
+  var n = start;
+  if (n is Positive) {
+    n = n - 10;
+    return half(n); // @error: Type mismatch
+  }
+  return 0;
+}
+
+function inLoop(start: i32): i32 {
+  var n = start;
+  var total = 0;
+  while (n is Positive) {
+    total += half(n);
+    n = n - 1;
+  }
+  return total;
+}
+
+// A field that cannot be assigned narrows, and one that can does not.
+function fields(reading: Reading): i32 {
+  if (reading.size is Positive) {
+    return half(reading.size);
+  }
+  if (reading.count is Positive) {
+    return half(reading.count); // @error: Type mismatch
+  }
+  return 0;
+}
+
+// Nothing checks a refinement again where a narrowed value is read, so
+// a `var` is narrowed to one only where it cannot have changed since
+// the test.
+
+// A closure reads a `let` or a parameter with the type it had where
+// the closure was written: neither can change.
+function capturedParameter(n: i32): i32 {
+  if (n is Positive) {
+    let later = () => half(n);
+    return later();
+  }
+  return 0;
+}
+
+// A `var` can change before the closure runs, so the closure reads it
+// with its declared type.
+function captured(start: i32): i32 {
+  var n = start;
+  if (n is Positive) {
+    let later = () => half(n); // @error: Type mismatch
+    n = 0;
+    return later();
+  }
+  return 0;
+}
+
+// A closure's own variable narrows inside the closure.
+function insideClosure(start: i32): i32 {
+  let run = () => {
+    var n = start;
+    if (n is Positive) {
+      return half(n);
+    }
+    return 0;
+  };
+  return run();
+}
+
+// A test in a closure does not narrow a variable from outside it: the
+// function that declares the variable can assign it while the closure
+// waits.
+function testedInClosure(start: i32): i32 {
+  var n = start;
+  let run = () => {
+    if (n is Positive) {
+      return half(n); // @error: Type mismatch
+    }
+    return 0;
+  };
+  n = 0;
+  return run();
+}
+
+// A variable that a closure assigns can change at any call.
+function assignedByClosure(start: i32): i32 {
+  var n = start;
+  let reset = () => { n = 0; };
+  if (n is Positive) {
+    reset();
+    return half(n); // @error: Type mismatch
+  }
+  return 0;
+}
+
+// A closure written after the read cannot have run before it,
+function assignedLater(start: i32): i32 {
+  var n = start;
+  var total = 0;
+  if (n is Positive) {
+    total = half(n);
+  }
+  let reset = () => { n = 0; };
+  reset();
+  return total + n;
+}
+
+// unless a loop takes the program back to the read.
+function assignedLaterInLoop(start: i32): i32 {
+  var n = start;
+  var total = 0;
+  var reset = () => {};
+  for (let i in 0..3) {
+    if (n is Positive) {
+      reset();
+      total += half(n);
+    }
+    reset = () => { n = 0; }; // @error: This closure assigns 'n', which the loop it is in reads as 'Positive'
+  }
+  return total;
+}
+
+// A variable declared in the loop is a new one on each pass.
+function declaredInLoop(start: i32): i32 {
+  var total = 0;
+  var reset = () => {};
+  for (let i in 0..3) {
+    var n = start + i;
+    if (n is Positive) {
+      reset();
+      total += half(n);
+    }
+    reset = () => { n = 0; };
+  }
+  return total;
+}
+
+// A field of a `var` follows the variable.
+function fieldOfVariable(first: Reading, second: Reading): i32 {
+  var reading = first;
+  if (reading.size is Positive) {
+    let now = half(reading.size);
+    let later = () => half(reading.size); // @error: Type mismatch
+    reading = second;
+    return now + later();
+  }
+  return 0;
+}
+
+// An assignment narrows a variable of a union type, with the same
+// limits.
+function assignedValue(text: NonEmpty): i32 {
+  var s: String | null = null;
+  s = text;
+  let now: NonEmpty = s;
+  let later = () => {
+    let then: NonEmpty = s; // @error: Type mismatch
+    return 0;
+  };
+  s = null;
+  return later();
+}
+
+var limit = 10;
+
+function lower(): void {
+  limit = 0;
+}
+
+// So can a variable of the library.
+function moduleVariable(): i32 {
+  if (limit is Positive) {
+    lower();
+    return half(limit); // @error: Type mismatch
+  }
+  return 0;
+}
+
+class Gauge {
+  var level: i32 = 0;
+  reading: i32 {
+    get { return this.level; }
+  }
+}
+
+// A getter is computed at each read.
+function getter(gauge: Gauge): i32 {
+  if (gauge.reading is Positive) {
+    return half(gauge.reading); // @error: Type mismatch
+  }
+  return 0;
+}
+
+function element(xs: FixedArray<i32>): i32 {
+  if (xs[0] is Positive) {
+    return half(xs[0]); // @error: Type mismatch
+  }
+  return 0;
+}
