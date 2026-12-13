@@ -204,3 +204,61 @@ cursor += 1;
 Destructuring patterns in variable declarations must be irrefutable. Conditional
 patterns that may fail to match use `if (let ...)` or `match` expressions. See
 [Destructuring](/reference/destructuring/) for full pattern matching details.
+
+## Library-level initialization
+
+Library-level `let` and `var` declarations (and class `static` fields) evaluate
+their initializers lazily on first read rather than when the WebAssembly module
+is instantiated:
+
+```zena
+function loadDefaultConfig(): Config {
+  return new Config(8080);
+}
+
+// Runs `loadDefaultConfig()` on the first read of `defaultConfig`, then caches it.
+let defaultConfig = loadDefaultConfig();
+```
+
+- **Unused variables do not run:** If nothing reads a library variable, its
+  initializer never executes and the variable is dropped from the binary.
+- **Write before read on `var`:** Assigning directly to a lazy `var` before it
+  is ever read skips its initializer. Compound assignment (`+=`, etc.) reads the
+  variable first, so it triggers initialization before updating it.
+- **Constant promotion:** Numeric, boolean, and `null` literals, as well as
+  fieldless zero-argument `new C()` singletons, compile directly to WebAssembly
+  constant globals with no runtime check.
+- **Destructured library declarations:** `let (a, b) = computePair();` evaluates
+  `computePair()` once on the first read of either `a` or `b`.
+
+## Library-level accessors
+
+A library can declare top-level getters and setters using the same block syntax
+as class accessors:
+
+```zena
+var rawLevel = 0;
+
+export logLevel: i32 {
+  get {
+    return rawLevel;
+  }
+  set(v) {
+    rawLevel = if (v < 0) 0 else if (v > 5) 5 else v;
+  }
+}
+
+export nextRequestId: i32 {
+  mutating get {
+    rawLevel += 1;
+    return rawLevel;
+  }
+}
+```
+
+- Top-level accessors require an explicit type annotation.
+- A getter is checked as read-only unless declared `mutating get`.
+- Writing to a getter-only accessor or reading a setter-only accessor is a
+  compile-time error.
+- Unlike a library `let`, a top-level getter is not narrowed across repeated
+  reads because each read can return a different value.

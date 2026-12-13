@@ -228,9 +228,12 @@ better. Check your diff against this table before you finish.
   never `=>`. An optional parameter has a default
   (`name: String? = null`), never `?`. There are no rest parameters.
 - **Libraries.** A library body holds declarations only: code runs from
-  `main`, or from a function something calls. Nothing is global except the
-  prelude (`console`, `String`, `Error`, `Option`, `Future`, the array
-  types, `Map`, `Box`, ranges). Everything else is imported.
+  `main`, or from a function something calls. Library variables initialize
+  lazily on first read (never at module startup), `export var` is writable by
+  importers, and top-level getters/setters use the same syntax as class
+  accessors (`export total: i32 { get { return …; } }`). Nothing is global
+  except the prelude (`console`, `String`, `Error`, `Option`, `Future`, the
+  array types, `Map`, `Box`, ranges). Everything else is imported.
 - **Classes.** A field without `var` cannot be assigned anywhere, the
   constructor's body included: `new(x: i32) { this.x = x; }` is an error.
   Write `new(this.x);` or `new(x: i32) : x = x;`, with `super(…)` last in

@@ -11,33 +11,29 @@ implementation in both compilers.
    `b.zena` imports from `a.zena`, directly or through any chain of
    imports and re-exports.
 
-2. **Evaluation order** (module-level initializers, i.e. `__start`):
-   depth-first post-order over the import graph from the entry module —
-   a module's dependencies initialize before it, except that a
-   dependency reached through a cycle's back edge does not re-enter.
-   This matches the ECMAScript module evaluation order, and it is the
-   order both loaders already produce.
+2. **Lazy initialization:** module-level `let`/`var` initializers evaluate
+   lazily on first read rather than in a synthesized `__start` function.
+   There is no eager module evaluation order at instantiation time.
 
 3. **Back edges and origins.** An import edge is a _back edge_ when the
-   exporting module runs later in evaluation order than the importer.
-   Rules classify each imported name by the module its declaration
-   _originates_ in, looking through re-export hops. Two properties
-   matter:
-   - the origin runs **later** in evaluation order → its module-level
-     initializers have not run when the importer initializes;
-   - the origin is **re-checked** (it sits inside a cycle, see
-     Implementation) → anything derived from checking it — inferred
-     signatures, transparent alias targets, generic instantiations — is
-     computed twice and can differ between passes. Nominal type
-     _identity_ is exempt: it is pinned per declaration, not per pass.
+   exporting module finishes checking later than the importer. Rules classify
+   each imported name by the module its declaration _originates_ in, looking
+   through re-export hops. Because values initialize lazily, the remaining
+   constraint is whether the origin is **re-checked** (it sits inside a cycle,
+   see Implementation): anything derived from checking it — inferred
+   signatures, inferred variable types, transparent alias targets, generic
+   instantiations — is computed twice and can differ between passes. Nominal
+   type _identity_ is exempt: it is pinned per declaration, not per pass.
 
 4. **What may cross.** Per imported name:
-   - **Values** (module-level `let`/`var` bindings): rejected whenever
-     the origin runs later — a read would observe the wasm default
-     (null/zero) before the initializer runs, a soundness hole for
-     non-null types and the class of bug JS answers with TDZ
-     exceptions. This includes namespace imports (`import * as ns`),
-     whose record is materialized eagerly in `__start`.
+   - **Values** (module-level `let`/`var` bindings and top-level accessors):
+     fine, if explicitly typed (or always for top-level accessors, which
+     require a type annotation). Because module variables initialize lazily on
+     first read, reading an imported binding across a cycle back edge does not
+     observe an uninitialized default. An _unannotated_ `let`/`var` is
+     rejected when its origin is re-checked, for the same reason as an
+     unannotated function. Namespace imports (`import * as ns`) also
+     materialize lazily on first read.
    - **Functions**: fine, if fully annotated (every parameter and the
      return type written out, or a function-typed binding annotation) —
      a call site needs only the signature, and an explicit signature is

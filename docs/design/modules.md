@@ -175,17 +175,25 @@ Zena distinguishes between immutable and mutable exports, which has significant 
 
 #### Mutating Globals
 
-Imports are **read-only bindings**. You cannot reassign an imported symbol directly.
+Exported `var` bindings and exported top-level accessors with a `set` clause
+are writable by importing libraries (matching Dart and class fields).
+Exported `let` bindings and getter-only accessors remain read-only:
 
 ```zena
-import {someVar} from './mod.zena';
-someVar = 10; // Error: Cannot assign to imported binding.
+import {someVar, readonlyTotal} from './mod.zena';
+someVar = 10;       // OK if `someVar` is `export var` or has a `set`
+readonlyTotal = 10; // Error: Cannot assign to read-only accessor 'readonlyTotal'.
 ```
 
-To support mutable shared state, the exporting module must either:
+To expose state that only the declaring library can mutate, keep a private
+`var` and export a getter-only top-level accessor:
 
-1.  Export a setter function (`export const setSomeVar = (v) => ...`).
-2.  Export a mutable container object.
+```zena
+var internalCount = 0;
+export count: i32 {
+  get { return internalCount; }
+}
+```
 
 ## Implementation Plan
 
