@@ -69,7 +69,7 @@ import {constantOf} from 'compiler/codegen/verification';
 import {
   WasmArray, WasmField, WasmFunction, WasmGlobal, WasmStruct,
 } from 'compiler/codegen/wasm-module';
-import {MAX_WIDTH, Sort, Term, TermKind, Terms} from 'zena-lang:smt';
+import {Sort, Term, TermKind, Terms} from 'zena-lang:smt';
 import {
   Constructors, Maker, VTABLE_FIELD, isConstructorFunction, ownerOf, structOf,
 } from './constructors.zena';
@@ -368,6 +368,32 @@ export final class Reading {
   }
 }
 
+/**
+ * A check of a callee's body that a translation read for a call
+ * (`Translator.#readBody`), as a check of the body being verified: can
+ * a run of that body get to the call, and then to the check with the
+ * clause false?
+ *
+ * `Verifier` asks about one for a failure in a private function
+ * (docs/design/verifier.md, "Failures in a private function").
+ */
+export final class InnerCheck {
+  /** The way to the call whose callee's body has the check (`ReadableCall.path`). */
+  path: GrowableArray<CallStep>;
+  /** The function whose body has the check. */
+  callee: WasmFunction;
+  /** The check's place in the `Translation.checks` of that body. */
+  index: i32;
+  /**
+   * The check, with each question made one about the body being
+   * verified. An invariant has no question here: its questions are
+   * made only for the body it is written in.
+   */
+  check: ClauseCheck;
+
+  new(this.path, this.callee, this.index, this.check);
+}
+
 /** What `translate` makes of one body. */
 export final class Translation {
   terms: Terms;
@@ -393,6 +419,11 @@ export final class Translation {
    */
   bodiesRead = new GrowableArray<String>();
   checks = new GrowableArray<ClauseCheck>();
+  /**
+   * The checks of the callees' bodies that were read, at every level,
+   * each as a check of this body.
+   */
+  inner = new GrowableArray<InnerCheck>();
   /**
    * The facts about loops that the translation proposes. Every
    * translation of a body has the same ones in the same order, as it
@@ -1010,8 +1041,12 @@ final class ReturnedValues {
   isKnown = new GrowableArray<boolean>();
 }
 
-/** The function the `call` instruction `inst` of `body` calls, when the call names one. */
-function calleeIn(body: IrBody, inst: i32) {
+/**
+ * The function that the instruction `inst` of `body` names: the one a
+ * `call` or a `ret_call` calls, or the one a `ref_func` makes a value
+ * of. Null for a reference to anything else.
+ */
+export function calleeIn(body: IrBody, inst: i32) {
   let reference = body.refTable[body.b[inst]];
   return if (reference is IrRefFunc) reference.target else null;
 }
@@ -2773,7 +2808,7 @@ final class Translator {
   }
 
   /** The sort of an array type's elements: from a reference and an index to an element. */
-  #elementsSort(width: i32): Sort requires (width >= 1 && width <= MAX_WIDTH) {
+  #elementsSort(width: i32): Sort {
     return Sort.array(Sort.bitVector(ELEMENT_KEY_WIDTH), Sort.bitVector(width));
   }
 
@@ -4412,6 +4447,9 @@ final class Translator {
     }
     let block = this.#block;
     let name = displayName(callee);
+    // What was granted when the walk reached the call, for the questions
+    // about the body's own checks (`InnerCheck`).
+    let grantedBefore = this.#granted;
     let view = new CalleeView(
       terms,
       bound,
@@ -4452,6 +4490,26 @@ final class Translator {
       if (!bodiesRead.contains(inner)) {
         bodiesRead.push(inner);
       }
+    }
+    // The body's checks, and those of the bodies read inside it, as
+    // checks of this body.
+    let checks = this.#result.inner;
+    for (let index in 0..read.checks.length) {
+      checks.push(
+        new InnerCheck(
+          path, callee, index, this.#checkAtCall(read.checks[index], reached, grantedBefore)
+        )
+      );
+    }
+    for (let deeper in read.inner) {
+      checks.push(
+        new InnerCheck(
+          deeper.path,
+          deeper.callee,
+          deeper.index,
+          this.#checkAtCall(deeper.check, reached, grantedBefore),
+        )
+      );
     }
     // The body's two lists stay two lists here. What it granted of its
     // own calls having returned is not true whether or not the code
@@ -4500,6 +4558,33 @@ final class Translator {
       }
     }
     return seen.returned();
+  }
+
+  /**
+   * `check`, a check of a callee's body that was read for a call which
+   * execution reaches by `reached`, as a check of this body. The body
+   * was translated from its entry, so each of its questions is true
+   * for values with which a run that is in the body fails the clause.
+   * As a question of this body, the run also has to get to the call.
+   * What it may take as granted is what this body had granted at the
+   * call, `granted`, and for a run that gets to the call, what the
+   * callee's body had granted at the check. A callee's `requires` is
+   * asked about at a call in the same way (`#readClauses`).
+   */
+  #checkAtCall(check: ClauseCheck, reached: Term, granted: Term): ClauseCheck {
+    let terms = this.#terms;
+    let questions = new GrowableArray<Question>();
+    for (let question in check.questions) {
+      questions.push(
+        new Question(
+          question.stage,
+          terms.and(reached, question.fails),
+          question.turnStart,
+          terms.and(granted, terms.implies(reached, question.granted)),
+        )
+      );
+    }
+    return new ClauseCheck(check.clause, questions, check.established, check.callee, check.callSite);
   }
 
   /**
@@ -5694,7 +5779,7 @@ final class Translator {
   }
 
   /** A machine takes a shift's amount modulo the width; a term does not. */
-  #shiftAmount(amount: Term, width: i32): Term requires (width >= 1 && width <= MAX_WIDTH) {
+  #shiftAmount(amount: Term, width: i32): Term {
     return this.#terms.bitAnd(amount, this.#terms.bitVectorConstant((width - 1) as i64, width));
   }
 

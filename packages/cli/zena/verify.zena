@@ -19,6 +19,12 @@
  * print too: the proved ones, and the ones the verifier could neither
  * prove nor show to fail.
  *
+ * A clause shown to fail in a private function is a fault only when a
+ * call leads to the failure (docs/design/verifier.md, "Failures in a
+ * private function"). Private is a function that the named files, or
+ * the package's public libraries, do not export, and a member whose
+ * name starts with `#`.
+ *
  * A generic function or class is verified with a stand-in class for
  * each type parameter, which a client's class takes the place of. Some
  * functions have no body in a compile of libraries: a method of a mixin
@@ -42,7 +48,7 @@ import { columnAt, lineAt } from 'compiler/line-index';
 import { Program } from 'compiler/program';
 import { collectZenaFiles } from 'lint/files';
 import { DiskFiles, readWorkspace } from 'package-manager/workspace';
-import { MissingClause, Verdict, Verifier, clausesWithoutBody } from 'zena-lang:verifier';
+import { Boundary, MissingClause, Verdict, Verifier, clausesWithoutBody } from 'zena-lang:verifier';
 import { packageCacheDir } from './compile.zena';
 import {
   Options, repoRelative, resolveUserPath, stdlibDir, userCwd, workspaceRoot,
@@ -97,7 +103,10 @@ export async function verifyCommand(args: ParsedArgs, options: Options): Future<
     console.log(`${counted(files.length, 'file')}: did not compile`);
     return 1;
   }
-  return report(verifier, check.program(), files, false, listAll);
+  let program = check.program();
+  // Code outside the named files can call what they export.
+  verifier.boundary = new Boundary(program, check.libraries);
+  return report(verifier, program, files, false, listAll);
 }
 
 /**
@@ -140,6 +149,8 @@ async function verifyPackage(target: String, listAll: boolean): Future<i32> {
     return 1;
   }
   let program = checks[0].program();
+  // Code outside the package can call what its public libraries export.
+  verifier.boundary = new Boundary(program, checks[0].libraries);
   let files = new Array<String>();
   for (let unit in program.units) {
     if (isOwn(unit.ast.path)) {

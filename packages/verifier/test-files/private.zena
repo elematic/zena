@@ -1,0 +1,243 @@
+// Failures in a private function, verified by test/verify_test.zena.
+// docs/design/verifier.md, "Failures in a private function", is the
+// design. The file is verified as a library: the functions it does not
+// export, and the `#` methods, are the private ones.
+
+// Has a clause on its parameter. Each private function below calls it
+// without a `requires` of its own, so each fails for `n` 10 when it is
+// verified by itself.
+export function digit(n: i32): i32
+  requires (n >= 0 && n <= 9)
+{
+  return n;
+}
+
+function keptDigit(n: i32): i32 {
+  return digit(n) + 1;
+}
+
+// Both calls of `keptDigit` pass a digit, so its failure is no fault.
+export function callsWithThree(): i32 {
+  return keptDigit(3);
+}
+
+export function callsGuarded(n: i32): i32 {
+  if (n >= 0 && n <= 9) {
+    return keptDigit(n);
+  }
+  return 0;
+}
+
+function brokenDigit(n: i32): i32 {
+  return digit(n) + 1;
+}
+
+// Passes 10, so the failure in `brokenDigit` is a fault.
+export function callsWithTen(): i32 {
+  return brokenDigit(10);
+}
+
+function passedDigit(n: i32): i32 {
+  return digit(n) + 1;
+}
+
+// Passes its own parameter, which a caller outside can make 10.
+export function passesOn(n: i32): i32 {
+  return passedDigit(n);
+}
+
+function checkedDigit(n: i32): i32 {
+  return digit(n) + 1;
+}
+
+// Passes its own parameter, and requires it to be a digit.
+export function passesOnChecked(n: i32): i32
+  requires (n >= 0 && n <= 9)
+{
+  return checkedDigit(n);
+}
+
+final class Box {
+  var value: i32;
+
+  new(this.value);
+}
+
+function fieldDigit(n: i32): i32 {
+  return digit(n) + 1;
+}
+
+// Passes what a field holds, which the verifier does not know. The
+// failure is not certain here, so it is no fault.
+export function passesField(box: Box): i32 {
+  return fieldDigit(box.value);
+}
+
+function innerDigit(n: i32): i32 {
+  return digit(n) + 1;
+}
+
+function middleDigit(n: i32): i32 {
+  return innerDigit(n + 1);
+}
+
+// Two calls up from the failure: `middleDigit(9)` passes 10 on.
+export function outerWithNine(): i32 {
+  return middleDigit(9);
+}
+
+function innerFine(n: i32): i32 {
+  return digit(n) + 1;
+}
+
+function middleFine(n: i32): i32 {
+  return innerFine(n + 1);
+}
+
+// The same shape, with a digit all the way down.
+export function outerWithThree(): i32 {
+  return middleFine(3);
+}
+
+function deepDigit(n: i32): i32 {
+  return digit(n) + 1;
+}
+
+function deepMiddle(n: i32): i32 {
+  return deepDigit(n);
+}
+
+function deepTop(n: i32): i32 {
+  return deepMiddle(n);
+}
+
+// Three private functions pass `n` on. The verifier looks two calls up
+// from the failure and no further, so `deepDigit` needs a `requires`,
+// though the one call from outside passes a digit.
+export function deepEntry(): i32 {
+  return deepTop(3);
+}
+
+function negated(n: i32): i32
+  ensures (result >= 0)
+{
+  return 0 - n;
+}
+
+// The failing clause is the private function's own `ensures`.
+export function negatesZero(): i32 {
+  return negated(0);
+}
+
+function negatedToo(n: i32): i32
+  ensures (result >= 0)
+{
+  return 0 - n;
+}
+
+export function negatesFive(): i32 {
+  return negatedToo(5);
+}
+
+function countDown(n: i32): i32 {
+  let last = digit(n);
+  if (n == 0) {
+    return last;
+  }
+  return countDown(n - 1);
+}
+
+// `countDown` calls itself, with a digit whenever it gets that far.
+export function countsFromFive(): i32 {
+  return countDown(5);
+}
+
+function mappedDigit(n: i32): i32 {
+  return digit(n) + 1;
+}
+
+// A function used as a value is not private: its calls cannot be listed.
+export function appliesToThree(): i32 {
+  let mapped = mappedDigit;
+  return mapped(3);
+}
+
+async function laterDigit(n: i32): Future<i32> {
+  return digit(n) + 1;
+}
+
+// The body of an `async` function is not read at a call, so the
+// failure stays a fault.
+export async function awaitsThree(): Future<i32> {
+  return await laterDigit(3);
+}
+
+function staticInside(n: i32): i32
+  static ensures (result >= 0)
+{
+  return n;
+}
+
+// A `static` clause in a private function still has to be proved for
+// every argument, whatever the calls pass.
+export function staticCalls(): i32 {
+  return staticInside(3);
+}
+
+// Not private: the failure is a fault, as before.
+export function openDigit(n: i32): i32 {
+  return digit(n) + 1;
+}
+
+export final class Meter {
+  #scaled(n: i32): i32 {
+    return digit(n) + 1;
+  }
+
+  read(): i32 {
+    return this.#scaled(4);
+  }
+}
+
+export final class Gauge {
+  #scaled(n: i32): i32 {
+    return digit(n) + 1;
+  }
+
+  reset(): i32 {
+    return this.#scaled(10);
+  }
+}
+
+// A class that a client can extend. A subclass cannot override a `#`
+// method, so the calls inside the class are still every call. `turn`
+// is a method that a subclass can override, and that changes nothing
+// about the call written in this one.
+export class Dial {
+  #scaled(n: i32): i32 {
+    return digit(n) + 1;
+  }
+
+  #kept(n: i32): i32 {
+    return digit(n) + 1;
+  }
+
+  turn(): i32 {
+    return this.#scaled(10);
+  }
+
+  hold(): i32 {
+    return this.#kept(4);
+  }
+}
+
+// A static method whose name starts with `#`.
+export final class Scale {
+  static #fixed(n: i32): i32 {
+    return digit(n) + 1;
+  }
+
+  static top(): i32 {
+    return Scale.#fixed(10);
+  }
+}

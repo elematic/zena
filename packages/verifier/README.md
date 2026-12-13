@@ -769,17 +769,46 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   reads a field first:
 
   ```zena
-  #zero(width: i32): Term {
+  zero(width: i32): Term {
     return this.#terms.bitVectorConstant(0, width);
   }
   ```
 
   ```
-  Rewriter.#zero: the call of 'Terms.bitVectorConstant': 'requires (width >= 1 && width <= MAX_WIDTH)' is not proved. It fails for width = -2147483519.
+  Rewriter.zero: the call of 'Terms.bitVectorConstant': 'requires (width >= 1 && width <= MAX_WIDTH)' is not proved. It fails for width = -2147483519.
   ```
 
   The method needs the `requires` itself. Each call of it is then asked
   about in turn.
+
+- **In a private function, such a failure is a fault only when a call
+  leads to it.** Private is a top-level function that the package's
+  public libraries do not export (for `zena verify <paths>`, the named
+  files), and a method, getter or setter whose name starts with `#`.
+  Code outside cannot call one, so the verifier looks at each call of
+  it, with the function's body read at the call. Named `#zero`, the
+  method above needs no `requires` while no call passes a width that
+  breaks the clause, and `--verbose` prints:
+
+  ```
+  Rewriter.#zero: the call of 'Terms.bitVectorConstant': 'requires (width >= 1 && width <= MAX_WIDTH)' is not proved. It fails for width = -2147483519. No call of 'Rewriter.#zero' is shown to lead to that.
+  ```
+
+  A method `reset()` that returns `this.#zero(0)` makes it a fault,
+  reported with the call:
+
+  ```
+  Rewriter.#zero: the call of 'Terms.bitVectorConstant': 'requires (width >= 1 && width <= MAX_WIDTH)' is not proved. The call at src/rewriter.zena:15:17, in 'Rewriter.reset', always leads to the failure.
+  ```
+
+  The verifier follows a private caller one more call up. A failure
+  that is still certain in a private function two calls up is a fault,
+  and so is one whose function's body is not read at a call (an
+  `async` function) or whose clause is a loop's invariant: there a
+  `requires` on the private function says what its calls pass. A
+  `static` clause has to be proved in the function by itself. A
+  constructor is not private, and neither is a function that is used
+  as a value or that a module variable's initializer calls.
 
 ## What it does not know
 

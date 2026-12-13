@@ -198,9 +198,10 @@ export let tests = suite('zena verify', () => {
     let scratch = await Scratch.create('verify');
     try {
       await workspace(scratch);
-      // Nothing exports or calls `next`, and a class's method is not
-      // called either.
-      await write(scratch.at('ws/src/hidden.zena'), `function next(n: i32): i32
+      // Nothing calls `next` or a class's method. `next` is exported:
+      // the clause of a function that nothing exports or calls is no
+      // fault (the test of private functions below).
+      await write(scratch.at('ws/src/hidden.zena'), `export function next(n: i32): i32
   ensures (result > n)
 {
   return n + 1;
@@ -506,6 +507,79 @@ export function unused(n: i32): i32
             "The proof read the body of 'half'.",
         ),
         described(verbose),
+      );
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('a failure in a private function is a fault only when a call leads to it', async (ctx) => {
+    let scratch = await Scratch.create('verify');
+    try {
+      await write(
+        scratch.at('ws/zena-package.json'),
+        '{"name": "verify", "version": "0.1.0", "exports": {"main": {}}}\n',
+      );
+      await write(scratch.at('ws/src/main.zena'), `import { digit, tenth } from './internal.zena';
+
+export function third(): i32 {
+  return digit(3);
+}
+
+export function broken(): i32 {
+  return tenth(10);
+}
+`);
+      // The package does not export \`digit\` and \`tenth\`, so its own
+      // calls of them are the only ones. \`unusedDigit\` has none.
+      await write(scratch.at('ws/src/internal.zena'), `function small(n: i32): i32
+  requires (n >= 0 && n <= 9)
+{
+  return n;
+}
+
+export function digit(n: i32): i32 {
+  return small(n) + 1;
+}
+
+export function tenth(n: i32): i32 {
+  return small(n) + 1;
+}
+
+function unusedDigit(n: i32): i32 {
+  return small(n) + 1;
+}
+`);
+      let zena = zenaIn(scratch, 'ws');
+
+      let result = await zena.run(['verify', '--verbose']);
+      equal(result.exitCode, 1, described(result));
+      isTrue(
+        result.stdout.contains(
+          "src/internal.zena:12:10: tenth: the call of 'small': 'requires (n >= 0 && n <= 9)' " +
+            'is not proved. The call at ',
+        ),
+        described(result),
+      );
+      // The compiler reads a public library as `./src/main.zena`.
+      isTrue(
+        result.stdout.contains("src/main.zena:8:10, in 'broken', always leads to the failure."),
+        described(result),
+      );
+      isTrue(
+        result.stdout.contains("No call of 'digit' is shown to lead to that."),
+        described(result),
+      );
+      isTrue(result.stdout.contains('1 fault,'), described(result));
+
+      // With the file named, code outside it can call what it exports.
+      // Nothing can call \`unusedDigit\`.
+      let named = await zena.run(['verify', '--verbose', 'src/internal.zena']);
+      equal(named.exitCode, 1, described(named));
+      isTrue(named.stdout.contains('2 faults,'), described(named));
+      isTrue(
+        named.stdout.contains("No call of 'unusedDigit' is shown to lead to that."),
+        described(named),
       );
     } finally {
       await scratch.remove();

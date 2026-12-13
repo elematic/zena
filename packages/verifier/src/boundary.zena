@@ -1,0 +1,141 @@
+/**
+ * Which functions are private to the code being verified
+ * (docs/design/verifier.md, "Failures in a private function").
+ *
+ * The code being verified has an edge: a package's public libraries, or
+ * the files `zena verify` was given. Code outside can call a function
+ * by name only when a library at the edge exports it. A function that
+ * no such library exports, and a method whose name starts with `#`, is
+ * called only by code the verifier is handed, so `Verifier` can look at
+ * each call of it.
+ */
+
+import {HashMap, HashSet} from 'zena:collections';
+import {
+  ClassDeclaration, FieldDefinition, FunctionDeclaration, FunctionExpression, Identifier,
+  MemberExpression, Node, NodeId, VariableDeclaration,
+} from 'compiler/ast';
+import {collectValueExports, isPrivateMember} from 'compiler/codegen/verification';
+import {WasmFunction} from 'compiler/codegen/wasm-module';
+import {Program} from 'compiler/program';
+import {Symbol} from 'compiler/scope/symbol';
+import {walk} from 'compiler/visitor';
+
+/** The edge of the code being verified, and the functions inside it that code outside cannot call. */
+export final class Boundary {
+  /** The name of every top-level `function` of the program, by its function expression. */
+  #declared = new HashMap<NodeId, String>();
+  /** The function expressions of the functions that code outside can call by name. */
+  #named = new HashSet<NodeId>();
+  /**
+   * The names that the initializer of a module variable or of a static
+   * field mentions. Such an initializer runs in the program's start
+   * code, which the verifier is not handed, so a call there is one it
+   * cannot look at.
+   */
+  #inStartCode = new HashSet<String>();
+
+  /**
+   * `roots` are the libraries at the edge, by the paths the compiler
+   * read them by: a package's public libraries
+   * (`LibraryCheck.libraries`), or the files being verified. What a
+   * root library exports from another library counts as its own.
+   */
+  new(program: Program, roots: GrowableArray<String>) {
+    for (let unit in program.units) {
+      for (let statement in unit.ast.body) {
+        if (statement is FunctionDeclaration) {
+          this.#declared[statement.func.id] = statement.name.name;
+        } else if (statement is VariableDeclaration) {
+          this.#noteStartCode(statement.init);
+        } else if (statement is ClassDeclaration) {
+          for (let member in statement.body) {
+            if (member is FieldDefinition && member.isStatic) {
+              let value = member.value;
+              if (value != null) {
+                this.#noteStartCode(value);
+              }
+            }
+          }
+        }
+      }
+    }
+    for (let path in roots) {
+      if (let (true, unit) = program.unitsByPath.get(path)) {
+        let exports = new HashMap<String, Symbol>();
+        collectValueExports(program, unit, exports);
+        for (let {value} in exports) {
+          let target = value.resolveTarget();
+          if (let (true, declaring) = program.unitsByPath.get(target.modulePath)) {
+            if (let (true, declaration) = declaring.model.globalDeclarations.get(target.id)) {
+              if (declaration is FunctionDeclaration) {
+                // The model keeps one declaration of an overloaded
+                // function. The others have its name.
+                for (let statement in declaring.ast.body) {
+                  if (
+                    statement is FunctionDeclaration &&
+                    statement.name.name == declaration.name.name
+                  ) {
+                    this.#named.add(statement.func.id);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /** Keeps the names `initializer` mentions outside the functions written in it. */
+  #noteStartCode(initializer: Node): void {
+    walk(
+      initializer,
+      (node) => {
+        if (node is FunctionExpression) {
+          // A function's body runs when the function is called, and the
+          // verifier is handed it.
+          return false;
+        }
+        if (node is Identifier) {
+          this.#inStartCode.add(node.name);
+        } else if (node is MemberExpression) {
+          // A method by its name, and an accessor by the names the
+          // compiler gives its functions.
+          let name = node.property.name;
+          this.#inStartCode.add(name);
+          this.#inStartCode.add(`get#${name}`);
+          this.#inStartCode.add(`set#${name}`);
+        }
+        return true;
+      },
+      (node) => {},
+    );
+  }
+
+  /**
+   * Whether `func` is one that code outside cannot call, and that no
+   * start code mentions: a top-level `function` that no library at the
+   * edge exports, or a method, getter or setter whose name starts with
+   * `#`.
+   *
+   * A method without `#` of a class that no library exports is not
+   * private here. Code outside can hold an object of the class, through
+   * an interface, a superclass or a type it infers, and call the
+   * method on it. A constructor is not private either.
+   */
+  isPrivate(func: WasmFunction): boolean {
+    if (func.classType != null) {
+      let name = func.methodName;
+      return name != null && isPrivateMember(name) && !this.#inStartCode.has(name);
+    }
+    let node = func.node;
+    if (node == null || this.#named.has(node.id)) {
+      return false;
+    }
+    if (let (true, name) = this.#declared.get(node.id)) {
+      return !this.#inStartCode.has(name);
+    }
+    return false;
+  }
+}

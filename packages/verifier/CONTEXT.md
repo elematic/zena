@@ -26,6 +26,8 @@ use the language as it is now.
   facts of the checker's purity analysis, and `describeCause`.
 - `src/coverage.zena`: `clausesWithoutBody`, the clauses that are in the
   source of the files verified and in no body the verifier was handed.
+- `src/boundary.zena`: `Boundary`, which functions code outside the
+  files verified cannot call.
 - `src/main.zena`: the main library, which re-exports the others.
 - `test-files/`: Zena programs the tests verify.
 - `packages/cli/zena/verify.zena`, outside this package: the
@@ -253,6 +255,65 @@ What it rests on:
   That was so for a failure about the arguments alone too. A call
   whose body is read is followed the same way: that its body got to a
   return is granted ("How a callee's body is read").
+
+## Failures in a private function
+
+docs/design/verifier.md, "Failures in a private function", is the
+design. `test-files/private.zena` has a function for each point
+below, and `test-files/private-start.zena` the one about start code.
+
+- **`Boundary` says which functions are private**
+  (`src/boundary.zena`). It is made from the `Program` and the
+  libraries at the edge (`LibraryCheck.libraries`), and set on the
+  verifier after the compile (`Verifier.boundary`). Without one no
+  function is private, which is how most tests run. A top-level
+  function is private when no library at the edge exports it, and a
+  member when its name starts with `#`. A constructor is never
+  private, and neither is a function whose name the initializer of a
+  module variable or of a static field mentions: the verifier is not
+  handed start code. `Boundary` keeps those by name, so another
+  function with the same name is not private either, which is safe.
+- **`Calls` lists the calls of each function** (`src/verify.zena`),
+  from the `call` instructions of the bodies handed over. A function
+  that a `ref_func` or a `ret_call` names has no list: it is used as
+  a value, or tail-called, and is treated as not private.
+- **A body that is read hands its checks to the caller**
+  (`InnerCheck`, `Translation.inner`, `#checkAtCall`). `#readBody`
+  keeps each check of the body it read, and each one that the body
+  itself kept from a body read inside it. The questions are rewritten
+  for the caller: the failure is "execution gets to the call, and
+  the check fails in the body", and what the question takes as
+  granted is what the caller had granted before the call, with what
+  the body granted where the call is reached. A check is found again
+  by the way to its body and its number in that body's list
+  (`CheckPlace`).
+- **`Verifier.#settlePrivate` runs after every function is
+  verified.** For each failure that is certain
+  (`ClauseResult.canFail`) of an unmarked or `debug` clause in a
+  private function, `#settle` goes through the calls. `#askAt`
+  translates the caller with the private body read at the call,
+  finds the inner check, and asks about it as `#verify` asks about a
+  clause of the caller's own: a first question, then one for each
+  level with the bodies read that the answer depends on.
+- **The failure is a fault when it is certain at a call in a
+  function that is not private**, or in a private function two calls
+  up (`isReachedFromPrivate`). The result then has the caller, the
+  call's place and the caller's arguments (`reachedFrom`,
+  `reachedAt`, `reachedWith`), and the report shows those and not
+  the private function's own example, which no call may pass. With
+  no such call the result is `isUnreached`, and `isFault` is false.
+- **Where the question cannot be asked, the result is left as it
+  is**, a fault: the body is not read at a call (`#readableBody`),
+  or the check is an invariant's. A view of a body returns before
+  the questions of its invariants are made, so the inner check has
+  none.
+- **A call at which the solver reaches its limit does not lead to
+  the failure.** Only a failure that is certain counts.
+- **The marks of a read body's `static` and `debug` clauses are
+  unknowns of the caller.** `Proved` is kept by the caller's own
+  checks, so a clause of the private function that is proved there
+  is not supposed in the question. The question can then only find
+  fewer failures certain.
 
 ## What a report shows
 

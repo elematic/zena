@@ -460,7 +460,9 @@ Subcommands (`./target/release/zena <subcommand>`):
   it can neither prove nor break is no fault, since the builds that run
   it check it: `--verbose` prints those and the proved ones. A callee's
   `requires` is asked about at each call of it, and reported at the
-  call. A first version: it knows integer arithmetic, branches, loops
+  call. A failure in a private function (one the package or the named
+  files do not export, or a `#` member) is a fault only when a call
+  leads to it. A first version: it knows integer arithmetic, branches, loops
   by their invariants and by the bounds it finds for their counters,
   calls by their callees' clauses, and by the
   callee's body where the clause asked about is not proved without it,
