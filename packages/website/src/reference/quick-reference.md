@@ -1187,6 +1187,20 @@ let s: Seconds = 5 as Seconds;
 let x = m + s;  // ❌ Error: type mismatch
 ```
 
+### Refinement Types
+
+A type with a condition its values satisfy. In progress: a literal is checked
+at compile time, and casts (`n as Positive`) are not built yet.
+
+```zena
+type Positive = i32 where (self > 0);
+
+let p: Positive = 5;   // ✅ the condition is evaluated for the literal
+let z: Positive = 0;   // ❌ Error: 0 is not of type 'Positive'
+
+let n: i32 = p + 1;    // a Positive is an i32; operators give i32
+```
+
 ### Union Types
 
 Union types represent values that can be one of several types. All types in a

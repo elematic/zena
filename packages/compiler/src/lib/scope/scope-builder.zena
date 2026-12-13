@@ -65,7 +65,21 @@ export final class UnresolvedName(
 )
 
 /**
- * Maps nodes to their resolved symbols. Keyed by source offset for efficient 
+ * Whether `init` is a number, string or boolean literal, or a number
+ * literal with a minus sign.
+ */
+function isLiteralInitializer(init: Expression): boolean {
+  if (init is NumberLiteral || init is StringLiteral || init is BooleanLiteral) {
+    return true;
+  }
+  if (let UnaryExpression {operator, argument} = init) {
+    return operator == "-" && argument is NumberLiteral;
+  }
+  return false;
+}
+
+/**
+ * Maps nodes to their resolved symbols. Keyed by source offset for efficient
  * position-based lookup (useful for LSP jump-to-definition).
  *
  * To follow through imports: if `getByNode(node).declaration` is an
@@ -115,6 +129,36 @@ export final class SymbolMap {
     getByNode(node: Node): Symbol | null {
       if (let (true, info) = this.#byNode.get(node)) {
         return info;
+      }
+      return null;
+    }
+
+    /**
+     * The literals that a library's top-level `let`s without a type
+     * annotation are initialized with (`64` for `let MAX_WIDTH = 64;`),
+     * by the variable's symbol. The checker reads one where it evaluates
+     * a refinement's `where` condition for a literal
+     * (checker/refinement-literals.zena). Made on the first record: most
+     * libraries have none.
+     */
+    var #literalInitializers: HashMap<SymbolId, Expression> | null = null;
+
+    recordLiteralInitializer(variable: Symbol, init: Expression): void {
+      var recorded = this.#literalInitializers;
+      if (recorded == null) {
+        recorded = new HashMap<SymbolId, Expression>();
+        this.#literalInitializers = recorded;
+      }
+      recorded[variable.id] = init;
+    }
+
+    /** The literal `variable` was initialized with, when it is such a `let`. */
+    literalInitializerOf(variable: Symbol): Expression | null {
+      let recorded = this.#literalInitializers;
+      if (recorded != null) {
+        if (let (true, init) = recorded.get(variable.id)) {
+          return init;
+        }
       }
       return null;
     }
@@ -703,6 +747,10 @@ export final class ScopeBuilder {
               this.#allVariables.push(sym);
               if (exported) {
                 this.#exports[name] = sym;
+              }
+              if (kind == "let" && typeAnnotation == null &&
+                  this.#current.scopeKind == ScopeKind.Module && isLiteralInitializer(init)) {
+                this.#symbols.recordLiteralInitializer(sym, init);
               }
             } else {
               // Predeclared by this statement, or declared before it, which

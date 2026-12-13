@@ -64,6 +64,7 @@ import {
   checkPattern, collectPatternInstantiations, getTuplePatternElementTypes, narrowTypeByPattern
 } from './patterns.zena';
 import { awaitedFutureValueType, extractFutureValueType, protocolPayloadType } from './protocols.zena';
+import { refinementExpectedOfLiteral, typeLiteralAsRefinement } from './refinement-literals.zena';
 import {
   ClosedRelation, checkGuardedCast, checkTypeParameterCast, closedRelation,
   expectedArrayElementType, isAssignableTo, isBoxablePrimitive,
@@ -150,7 +151,16 @@ export function checkExpression(ctx: CheckerContext, expr: Expression, expectedT
   } else {
     rawExpected
   };
-  var t = checkExpressionInner(ctx, expr, innerExpected, isChainRoot || inChainInterior);
+  // A literal where a refinement type is expected is typed as the type
+  // before `where`, and is then of the refinement type when its `where`
+  // condition is true for it.
+  let literalOf = refinementExpectedOfLiteral(expr, innerExpected);
+  var t = checkExpressionInner(
+      ctx, expr, if (literalOf != null) refinementBase(literalOf) else innerExpected,
+      isChainRoot || inChainInterior);
+  if (literalOf != null) {
+    t = typeLiteralAsRefinement(ctx, expr, t, literalOf);
+  }
   if (isChainRoot) {
     let shortCircuits = ctx.chainShortCircuits;
     ctx.chainShortCircuits = savedChainShortCircuits;
