@@ -205,6 +205,52 @@ Per the proposal's binary specification:
   - `0xFB 34 <typeidx:u32>` — `ref.get_desc $x`
   - `0xFB 35`–`38` — `ref.cast_desc_eq` / `br_on_cast_desc_eq[_fail]` (Phase 4)
 
+## Measurements (Phase 2)
+
+Measured on Node.js v26.14.0 (V8 14.6.202.34-node.58) with
+`--expose-gc --experimental-wasm-custom-descriptors` using
+`benchmarks/custom-descriptors/bench-v8.mjs` (2026-12-14).
+
+### Binary Size (`lsp.wasm`, `-O2 -t zena-js`)
+
+| Section   |      Baseline | Custom Descriptors |             Delta |
+| --------- | ------------: | -----------------: | ----------------: |
+| `type`    |        96,969 |             97,494 |     +525 (+0.54%) |
+| `global`  |        46,998 |             47,121 |     +123 (+0.26%) |
+| `code`    |     2,881,744 |          2,880,482 |   -1,262 (-0.04%) |
+| **Total** | **3,202,472** |      **3,201,858** | **-614 (-0.02%)** |
+| **Gzip**  | **1,334,156** |      **1,334,471** | **+315 (+0.02%)** |
+
+Adding `(descriptor ...)` and `(describes ...)` clauses to the self-hosted
+compiler's type section costs 525 bytes (+0.54%), offset by 1,262 fewer bytes
+in the code section from eliminating vtable downcasts. Type-section field
+duplication did not appear on this module.
+
+### V8 Compile Time, Compiler Macro-Benchmark, and Heap
+
+| Metric                                                  | Baseline | Custom Descriptors |              Delta |
+| ------------------------------------------------------- | -------: | -----------------: | -----------------: |
+| `lsp.wasm` V8 compile (median 15)                       |  1.92 ms |            1.92 ms |      +0.3% (1.00x) |
+| `lsp.wasm` cold check incl. stdlib (isolated, median 3) | 140.2 ms |           135.2 ms |      -3.5% (1.04x) |
+| `lsp.wasm` `compileToWasm` (isolated, median 7)         |  20.2 ms |            20.4 ms |      +1.4% (0.99x) |
+| `lsp.wasm` live V8 heap (isolated, post-GC)             | 28.27 MB |           27.86 MB |   -430 KB (-1.45%) |
+| `virtual-dispatch.zena` live heap (400k objects)        | 15.35 MB |           12.29 MB | -3.20 MB (-19.89%) |
+| `virtual-dispatch.zena` 10M virtual calls               |  8.52 ms |            8.48 ms |      -0.5% (1.00x) |
+| `virtual-dispatch.zena` allocate 400k objects (cold)    | 22.35 ms |           30.07 ms |     +34.5% (0.74x) |
+| `iface-test-anyref-many` (24 implementers, median 15)   |  1.51 ms |            1.42 ms |      -6.1% (1.06x) |
+
+Two findings stand out for V8 feedback:
+
+1. **Per-object heap savings**: On `virtual-dispatch.zena` (400,000 live 1–2
+   field objects), dropping field 0 (`<vtable>`) saved 3,200,000 bytes
+   (8.0 bytes/object, -19.89% heap). On `lsp.wasm` at `-O2`, Zena's
+   closed-world dead-field elimination already removes `<vtable>` from most
+   classes, so custom descriptors apply only to genuinely polymorphic
+   hierarchies and save 430 KB (-1.45%) of live heap.
+2. **Cold `struct.new_desc` allocation overhead**: Allocating 400,000 objects
+   in a single un-warmed call took 30.07 ms with `struct.new_desc` vs 22.35 ms
+   with `struct.new` (+34.5%), despite allocating 20% fewer bytes.
+
 ## Phased Plan
 
 ### Phase 1: Core Custom Descriptors (Vtables in RTT Header)
