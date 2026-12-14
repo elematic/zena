@@ -351,6 +351,9 @@ variable. In the other places the variable keeps its declared type:
   assign it while the closure waits at an `await`.
 - **A variable that a closure assigns.** Any call may run that closure.
 - **A `var` at the top level of a library.** Any call may assign it.
+  That holds where the variable is imported too: an `export var` can
+  be assigned by its own library and by every library that imports
+  it. An imported `let` narrows.
 
 A member path follows the variable it starts at: `reading.size`, with
 `size` a field without `var`, narrows where `reading` would.

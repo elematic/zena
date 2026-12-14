@@ -1,0 +1,55 @@
+// @mode: check
+
+// A test for a refinement type does not narrow a variable or an
+// accessor of another library: any call can change what the next read
+// gives, and nothing checks the condition again at that read.
+
+import { Positive, current, fixed, level, limit, lower } from './state.zena';
+
+function half(p: Positive): i32 {
+  return p >> 1;
+}
+
+function importedVariable(): i32 {
+  if (limit is Positive) {
+    lower();
+    return half(limit); // @error: Type mismatch
+  }
+  return 0;
+}
+
+function importedAccessor(): i32 {
+  if (level is Positive) {
+    lower();
+    return half(level); // @error: Type mismatch
+  }
+  return 0;
+}
+
+// A field without `var` follows the variable it is read through.
+function importedField(): i32 {
+  if (current.size is Positive) {
+    lower();
+    return half(current.size); // @error: Type mismatch
+  }
+  return 0;
+}
+
+// An imported `let` cannot change.
+function importedLet(): i32 {
+  if (fixed.size is Positive) {
+    lower();
+    return half(fixed.size);
+  }
+  return 0;
+}
+
+// A copy in a `let` narrows.
+function copied(): i32 {
+  let now = limit;
+  if (now is Positive) {
+    lower();
+    return half(now);
+  }
+  return 0;
+}

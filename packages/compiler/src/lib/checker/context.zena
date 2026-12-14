@@ -7,7 +7,7 @@ import {
 } from '../analysis/flow.zena';
 import {
   ClassDeclaration, DeclareFunction, EnumDeclaration, Expression,
-  FunctionExpression, Identifier, InterfaceDeclaration, MixinDeclaration,
+  FunctionExpression, Identifier, ImportSpecifier, InterfaceDeclaration, MixinDeclaration,
   Node, NodeId, Parameter, SealedVariant, SourceLocation, StringLiteral,
   TypeAliasDeclaration, TypeAnnotation, TypeParameter, decoratorStringArg,
   makeNodeIdGenerator
@@ -1256,6 +1256,11 @@ export final class CheckerContext {
     // field's accessors and their wrappers only for decorators that do.
     if (resolvedSym.isDecoratorContext) {
       resolvedSym.decoratorContextUsed = true;
+    }
+    // A member path that starts at an imported name asks by the
+    // import's id whether the name can change (`flowTypeOfPath`).
+    if (resolvedSym.id != info.id && this.#canChange(info)) {
+      this.#mutableBindings.add(info.id as i32);
     }
 
     // The binding's declared type, refined by the flow graph: the
@@ -3538,10 +3543,22 @@ export final class CheckerContext {
         !isInterfaceNarrowing(declared, r)) {
       return declared;
     }
-    if (si.isMutable && !this.#keepsRefinement(id, declared, r)) {
+    if (this.#canChange(si) && !this.#keepsRefinement(id, declared, r)) {
       return declared;
     }
     return r;
+  }
+
+  /**
+   * Whether the binding can be assigned: a `var`, or a name imported
+   * for a `var` of another library, which that library and every
+   * importer can assign. An import that cannot be followed to what it
+   * names counts as one.
+   */
+  #canChange(si: Symbol): boolean {
+    if (si.isMutable) { return true; }
+    let target = si.resolveTarget();
+    return target.isMutable || target.declaration is ImportSpecifier;
   }
 
   /**
