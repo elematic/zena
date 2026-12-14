@@ -1,0 +1,70 @@
+// Polymorphic virtual-dispatch and heap-density benchmark for Custom Descriptors.
+// Holds a live array of 200,000 small objects across 4 subclasses of `Node`
+// (1-2 i32 fields each) so every instance retains its vtable at -O2, then runs
+// repeated virtual calls over the array.
+
+class Node {
+  value: i32;
+  new(this.value);
+  eval(): i32 {
+    return this.value;
+  }
+}
+
+class AddOne extends Node {
+  new(value: i32) : super(value);
+  eval(): i32 {
+    return this.value + 1;
+  }
+}
+
+class Double extends Node {
+  scale: i32;
+  new(value: i32, this.scale) : super(value);
+  eval(): i32 {
+    return this.value * this.scale;
+  }
+}
+
+class Offset extends Node {
+  delta: i32;
+  new(value: i32, this.delta) : super(value);
+  eval(): i32 {
+    return this.value - this.delta;
+  }
+}
+
+var retained: FixedArray<Node> | null = null;
+
+export function allocate(count: i32): i32 {
+  let arr = new FixedArray<Node>(count, new Node(0));
+  for (var i = 0; i < count; i += 1) {
+    let kind = i & 3;
+    if (kind == 0) {
+      arr[i] = new Node(i);
+    } else if (kind == 1) {
+      arr[i] = new AddOne(i);
+    } else if (kind == 2) {
+      arr[i] = new Double(i, 2);
+    } else {
+      arr[i] = new Offset(i, 3);
+    }
+  }
+  retained = arr;
+  return arr.length;
+}
+
+export function dispatch(rounds: i32): i32 {
+  let arr = retained;
+  if (arr == null) {
+    return -1;
+  }
+  let len = arr.length;
+  var acc = 0;
+  for (var r = 0; r < rounds; r += 1) {
+    for (var i = 0; i < len; i += 1) {
+      acc += arr[i].eval();
+    }
+  }
+  return acc;
+}
