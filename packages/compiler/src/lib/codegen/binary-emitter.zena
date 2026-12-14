@@ -1,4 +1,4 @@
-import { ValTypeRef, ValTypeRefNull, ValTypeRefExtern } from './wasm.zena';
+import { ValTypeRef, ValTypeRefNull, ValTypeExactRef, ValTypeExactRefNull, ValTypeRefExtern } from './wasm.zena';
 import { ByteBuffer, Encoding } from 'zena:core';
 import { WasmEmitter, ImportItem } from './wasm-emitter.zena';
 import {
@@ -50,6 +50,22 @@ export function emitValType(buffer: ByteBuffer, type: ValType) {
       }
       buffer.writeByte(0x63);
       buffer.writeSLEB128(ref.target.index);
+    }
+    case ValTypeExactRef as ref: {
+      if (ref.target.index < 0) {
+        throw new Error("Invalid WasmType index < 0 for ValTypeExactRef");
+      }
+      buffer.writeByte(0x64);
+      buffer.writeByte(0x62);
+      buffer.writeULEB128(ref.target.index);
+    }
+    case ValTypeExactRefNull as ref: {
+      if (ref.target.index < 0) {
+        throw new Error("Invalid WasmType index < 0 for ValTypeExactRefNull");
+      }
+      buffer.writeByte(0x63);
+      buffer.writeByte(0x62);
+      buffer.writeULEB128(ref.target.index);
     }
     case ValTypeRefExtern: {
       buffer.writeByte(0x64);
@@ -238,7 +254,7 @@ export final class BinaryEmitter implements WasmEmitter {
   emitFunctionTypeEnd(): void {}
 
   emitStructTypeStart(index: i32, name: String | null, superTypeIndex: i32,
-      isFinal: boolean): void {
+      isFinal: boolean, descriptorIndex: i32, describesIndex: i32): void {
     if (this.currentSection == null) {
       return;
     }
@@ -246,18 +262,29 @@ export final class BinaryEmitter implements WasmEmitter {
       this.#typeNameIndices.push(index);
       this.#typeNames.push(name);
     }
+    let sec = this.currentSection as ByteBuffer;
     // 0x4F is `sub final`, 0x50 the open `sub`. Final is the default
     // here because almost every struct is a leaf, and it is what keeps
     // a cast against one inline in wasmtime (struct-finality.md).
-    (this.currentSection as ByteBuffer).writeByte(if (isFinal) 0x4F else 0x50);
+    sec.writeByte(if (isFinal) 0x4F else 0x50);
     if (superTypeIndex >= 0) {
-      (this.currentSection as ByteBuffer).writeULEB128(1); // 1 supertype
-      (this.currentSection as ByteBuffer).writeULEB128(superTypeIndex); // index of supertype
+      sec.writeULEB128(1); // 1 supertype
+      sec.writeULEB128(superTypeIndex); // index of supertype
     } else {
-      (this.currentSection as ByteBuffer).writeULEB128(0); // 0 supertypes
+      sec.writeULEB128(0); // 0 supertypes
+    }
+    // Custom descriptor clauses sit between `subtype` and `comptype`,
+    // with `describes` (0x4C) outside `descriptor` (0x4D).
+    if (describesIndex >= 0) {
+      sec.writeByte(0x4C);
+      sec.writeULEB128(describesIndex);
+    }
+    if (descriptorIndex >= 0) {
+      sec.writeByte(0x4D);
+      sec.writeULEB128(descriptorIndex);
     }
     // 0x5F is the type form for struct in Wasm GC
-    (this.currentSection as ByteBuffer).writeByte(0x5F);
+    sec.writeByte(0x5F);
   }
 
   emitStructTypeFieldsStart(count: i32): void {
@@ -740,6 +767,27 @@ export final class BinaryEmitter implements WasmEmitter {
     let b = this.currentBuffer as ByteBuffer;
     b.writeByte(Opcode.gc_prefix as i32);
     b.writeULEB128(GcOpcode.struct_new_default as i32);
+    b.writeULEB128(typeIndex);
+  }
+
+  emitStructNewDesc(typeIndex: i32): void {
+    let b = this.currentBuffer as ByteBuffer;
+    b.writeByte(Opcode.gc_prefix as i32);
+    b.writeULEB128(GcOpcode.struct_new_desc as i32);
+    b.writeULEB128(typeIndex);
+  }
+
+  emitStructNewDefaultDesc(typeIndex: i32): void {
+    let b = this.currentBuffer as ByteBuffer;
+    b.writeByte(Opcode.gc_prefix as i32);
+    b.writeULEB128(GcOpcode.struct_new_default_desc as i32);
+    b.writeULEB128(typeIndex);
+  }
+
+  emitRefGetDesc(typeIndex: i32): void {
+    let b = this.currentBuffer as ByteBuffer;
+    b.writeByte(Opcode.gc_prefix as i32);
+    b.writeULEB128(GcOpcode.ref_get_desc as i32);
     b.writeULEB128(typeIndex);
   }
 

@@ -1,0 +1,72 @@
+/**
+ * `customDescriptors` lowers surviving class `<vtable>` fields into
+ * WebAssembly Custom Descriptors (`docs/design/custom-descriptors.md`).
+ * Asserts the emitted WAT shape, rec-group pairing, exact vtable globals,
+ * `struct.new_desc`/`ref.get_desc` emission, and component-target refusal.
+ */
+
+import { suite, test, TestContext } from 'zena:test';
+import { equal, isTrue, isFalse } from 'zena:assert';
+import { readFile } from 'zena:fs';
+import { compileFile } from '../lib/compile-file.zena';
+import { stdlibRoot } from './test-utils.zena';
+
+let entry = 'packages/compiler/test-files/custom-descriptors.zena';
+
+async function emitWat(customDescriptors: boolean): Future<String> {
+  let outPath = `packages/compiler/out/custom-descriptors-test-${customDescriptors}.wat`;
+  equal(
+    await compileFile({
+      entry,
+      outPath,
+      target: 'core',
+      stdlibRoot,
+      customDescriptors,
+    }),
+    0,
+  );
+  return await readFile(outPath);
+}
+
+export let tests = suite('custom descriptors', () => {
+  test('pairs virtual hierarchies with descriptor/describes and leaves plain structs untouched', async (ctx) => {
+    let text = await emitWat(true);
+
+    // Virtual hierarchy types carry descriptor/describes clauses.
+    isTrue(text.contains('(type $Animal (;0;) (sub (descriptor 1) (struct (field i32))))'));
+    isTrue(text.contains('(type $Animal_VTable (;1;) (sub (describes 0) (struct'));
+    isTrue(text.contains('(sub final 0 (descriptor '));
+    isTrue(text.contains('(sub final 1 (describes '));
+
+    // PlainPoint has no virtual dispatch; deadfields strips its vtable and it stays a plain struct.
+    isTrue(text.contains('(type $PlainPoint (;') && !text.contains('$PlainPoint_VTable'));
+
+    // Vtable globals have exact reference types, allocations use struct.new_desc,
+    // and dispatch uses ref.get_desc.
+    isTrue(text.contains('(global (ref (exact '));
+    isTrue(text.contains('struct.new_desc '));
+    isTrue(text.contains('ref.get_desc '));
+  });
+
+  test('off by default emits standard WasmGC structs without descriptors', async (ctx) => {
+    let text = await emitWat(false);
+    isFalse(text.contains('(descriptor '));
+    isFalse(text.contains('(describes '));
+    isFalse(text.contains('struct.new_desc '));
+    isFalse(text.contains('ref.get_desc '));
+  });
+
+  test('--custom-descriptors is refused on a target that emits a component', async (ctx) => {
+    let outPath = 'packages/compiler/out/custom-descriptors-component.wat';
+    equal(
+      await compileFile({
+        entry,
+        outPath,
+        target: 'zena-component',
+        stdlibRoot,
+        customDescriptors: true,
+      }),
+      1,
+    );
+  });
+});

@@ -9,7 +9,7 @@ import { SemanticModel, memberKeyOf } from '../semantic-model.zena';
 import { SymbolId, noSymbolId } from '../scope/symbol.zena';
 import { ByteBuffer, growable, i32ToString } from 'zena:core';
 import {
-  ValType, ValTypeVoid, ValTypeStructRef, ValTypeRefNull, ValTypeRef, ValTypeEqRef,
+  ValType, ValTypeVoid, ValTypeStructRef, ValTypeRefNull, ValTypeRef, ValTypeExactRef, ValTypeExactRefNull, ValTypeEqRef,
   ValTypeAnyRef, ValTypeI8, WasmType, valTypeEquals, ValTypeExternRef, ValTypeRefExtern, ValTypeI32, ValTypeI64,
   ValTypeNullRef, isNullableAnyRef, isRefValType,
   valTypeToOpcode, nextWasmTypeUid, refTargetOf, sameHeapType
@@ -421,6 +421,10 @@ final class DeclaredClass(declaration: ClassDeclaration, model: SemanticModel)
 
 export final class WasmStruct extends WasmType {
   var superStruct: WasmStruct | null = null;
+  /** Custom descriptor struct for this struct (`(descriptor $d)`), or null. */
+  var descriptor: WasmStruct | null = null;
+  /** Struct this custom descriptor describes (`(describes $s)`), or null. */
+  var describes: WasmStruct | null = null;
   var classType: ClassType | null = null;
   /** For an interface's fat pointer struct, the interface. */
   var interfaceType: InterfaceType | null = null;
@@ -1444,7 +1448,7 @@ function hasFieldsOf(s: RecordDispatchInfo, t: RecordDispatchInfo): boolean {
 }
 
 /** The three slots after an existential table's getters, in order. */
-function existentialSlots(wasm: WasmModule): GrowableArray<WasmField> {
+function existentialSlots(wasm: WasmModule) {
   let structRef = new ValTypeStructRef() as ValType;
   let underlyingSig = wasm.getSignature(growable<ValType>([structRef]), growable<ValType>([structRef]));
   let i32Sig = wasm.getSignature(growable<ValType>([structRef]), growable<ValType>([new ValTypeI32()]));
@@ -2204,7 +2208,7 @@ export final class WasmModule {
     if (prog == null) { return null; }
     for (let unit in prog.units) {
       let owner = stdlibLibraryOf(unit.ast.path);
-      if (owner == null || !stdlibLibraryAnswers(owner as String, library)) {
+      if (owner == null || !stdlibLibraryAnswers(owner, library)) {
         continue;
       }
       let found = this.#findStdlibFuncIn(unit, key, exportName);
@@ -3192,7 +3196,7 @@ export final class WasmModule {
       }
 
       let outName = outFields[i].name;
-      if (outName != null && isPresentWordName(outName as String)) {
+      if (outName != null && isPresentWordName(outName)) {
         // The target's mask derives per bit from the source shape:
         // constant 1 for fields the source holds unconditionally,
         // constant 0 for fields it lacks, the source's own bit where
@@ -3220,7 +3224,7 @@ export final class WasmModule {
         var word = 0;
         let wordCount = presentWordCount(outOptionalNames.length);
         for (var w = 0; w < wordCount; w += 1) {
-          if (presentWordName(w) == (outName as String)) { word = w; }
+          if (presentWordName(w) == (outName)) { word = w; }
         }
         getterFunc.getterMaskSpec = spec;
         getterFunc.getterMaskWord = word;
@@ -3229,7 +3233,7 @@ export final class WasmModule {
         var outOptional = false;
         if (outName != null) {
           for (let optName in outOptionalNames) {
-            if (optName == (outName as String)) { outOptional = true; }
+            if (optName == (outName)) { outOptional = true; }
           }
         }
         if (outOptional) {
@@ -3380,7 +3384,7 @@ export final class WasmModule {
     // an index loop visits those too.
     for (let t in this.types) {
       if (t is WasmArray) {
-        let arr = t as WasmArray;
+        let arr = t;
         if (!arr.isMutable && arr.superArray == null) {
           arr.superArray = this.#immutableArraySuper(arr.elementType);
         }
@@ -3399,7 +3403,7 @@ export final class WasmModule {
   #immutableArraySuper(elementType: ValType): WasmArray | null {
     if (let ValTypeRefNull {target} = elementType) {
       if (target is WasmStruct) {
-        let sup = (target as WasmStruct).superStruct;
+        let sup = target.superStruct;
         if (sup != null) {
           return this.getArray(new ValTypeRefNull(sup), false);
         }
@@ -3804,14 +3808,9 @@ export final class WasmModule {
     }
     let adjacency = new Array<GrowableArray<i32>>();
     let pushRef = (list: GrowableArray<i32>, vt: ValType) => {
-      match (vt) {
-        case ValTypeRef {target}: {
-          if (let (true, p) = posOf.get(target)) { list.push(p); }
-        }
-        case ValTypeRefNull {target}: {
-          if (let (true, p) = posOf.get(target)) { list.push(p); }
-        }
-        case _: {}
+      let target = refTargetOf(vt);
+      if (target != null) {
+        if (let (true, p) = posOf.get(target)) { list.push(p); }
       }
     };
     for (var i = 0; i < typeCount; i += 1) {
@@ -3820,6 +3819,16 @@ export final class WasmModule {
       if (t is WasmStruct) {
         if (t.superStruct != null) {
           if (let (true, p) = posOf.get(t.superStruct as WasmStruct)) {
+            list.push(p);
+          }
+        }
+        if (t.descriptor != null) {
+          if (let (true, p) = posOf.get(t.descriptor as WasmStruct)) {
+            list.push(p);
+          }
+        }
+        if (t.describes != null) {
+          if (let (true, p) = posOf.get(t.describes as WasmStruct)) {
             list.push(p);
           }
         }
@@ -3942,63 +3951,66 @@ export final class WasmModule {
         mi += 1;
       }
 
-      // WebAssembly GC requires that supertypes be defined before subtypes
-      // even within a recursive type group. If any member has a supertype
-      // that is also in this group, topologically sort members so that
-      // all supertypes precede their subtypes, breaking ties by first-seen order.
+      // WebAssembly GC requires supertypes to precede subtypes, and
+      // Custom Descriptors requires a described struct to precede its
+      // `describes` descriptor, even within a recursive type group.
+      // Topologically sort members so both constraints hold, breaking
+      // ties by first-seen order.
       if (members.length > 1) {
         let memberSet = new Map<i32, boolean>();
         for (let m in members) {
           memberSet[m] = true;
         }
-        // A subtype must follow its supertype within a group, and an
-        // array has one as a struct does (WasmArray.superArray).
         let superOf = (t: WasmType): WasmType | null => {
-          if (t is WasmStruct) { return (t as WasmStruct).superStruct; }
-          if (t is WasmArray) { return (t as WasmArray).superArray; }
+          if (t is WasmStruct) { return t.superStruct; }
+          if (t is WasmArray) { return t.superArray; }
           return null;
         };
-        var hasIntraGroupSubtype = false;
-        for (let m in members) {
-          let t = uniqueTypes[m];
-          if (superOf(t) != null) {
-            let s = superOf(t) as WasmType;
-            if (s != null) {
-              if (let (true, sp) = posOf.get(s)) {
-                if (let (true, _present) = memberSet.get(sp)) {
-                  hasIntraGroupSubtype = true;
-                  break;
-                }
-              }
+        let describesOf = (t: WasmType): WasmType | null => {
+          if (t is WasmStruct) { return t.describes; }
+          return null;
+        };
+        let hasInGroup = (dep: WasmType | null): i32 => {
+          if (dep == null) { return -1; }
+          if (let (true, sp) = posOf.get(dep)) {
+            if (let (true, _present) = memberSet.get(sp)) {
+              return sp;
             }
           }
+          return -1;
+        };
+        var hasIntraGroupOrder = false;
+        for (let m in members) {
+          let t = uniqueTypes[m];
+          if (hasInGroup(superOf(t)) >= 0 || hasInGroup(describesOf(t)) >= 0) {
+            hasIntraGroupOrder = true;
+            break;
+          }
         }
-        if (hasIntraGroupSubtype) {
+        if (hasIntraGroupOrder) {
           let childrenOf = new Map<i32, GrowableArray<i32>>();
           let inDegree = new Map<i32, i32>();
           for (let m in members) {
             inDegree[m] = 0;
           }
+          let addEdge = (prereq: i32, dependent: i32) => {
+            inDegree[dependent] = inDegree[dependent] + 1;
+            if (let (true, existing) = childrenOf.get(prereq)) {
+              existing.push(dependent);
+            } else {
+              let arr = growable<i32>([dependent]);
+              childrenOf[prereq] = arr;
+            }
+          };
           for (let m in members) {
             let t = uniqueTypes[m];
-            if (superOf(t) != null) {
-              let s = superOf(t) as WasmType;
-              if (s != null) {
-                if (let (true, sp) = posOf.get(s)) {
-                  if (let (true, _present) = memberSet.get(sp)) {
-                    inDegree[m] = 1;
-                    var ch: GrowableArray<i32> | null = null;
-                    if (let (true, existing) = childrenOf.get(sp)) {
-                      ch = existing;
-                    } else {
-                      let arr = new Array<i32>();
-                      childrenOf[sp] = arr;
-                      ch = arr;
-                    }
-                    (ch as GrowableArray<i32>).push(m);
-                  }
-                }
-              }
+            let sp = hasInGroup(superOf(t));
+            let dp = hasInGroup(describesOf(t));
+            if (sp >= 0) {
+              addEdge(sp, m);
+            }
+            if (dp >= 0 && dp != sp) {
+              addEdge(dp, m);
             }
           }
           let ready = new Array<i32>();
@@ -4083,6 +4095,14 @@ export final class WasmModule {
             parts.push("n");
             encodeTarget(target);
           }
+          case ValTypeExactRef {target}: {
+            parts.push("er");
+            encodeTarget(target);
+          }
+          case ValTypeExactRefNull {target}: {
+            parts.push("en");
+            encodeTarget(target);
+          }
           case _: {
             parts.push(i32ToString(valTypeToOpcode(vt)));
           }
@@ -4095,6 +4115,14 @@ export final class WasmModule {
           parts.push("S");
           if (t.superStruct != null) {
             encodeTarget(t.superStruct as WasmStruct);
+          }
+          if (t.describes != null) {
+            parts.push("<");
+            encodeTarget(t.describes as WasmStruct);
+          }
+          if (t.descriptor != null) {
+            parts.push(">");
+            encodeTarget(t.descriptor as WasmStruct);
           }
           parts.push("[");
           for (let f in t.fields) {

@@ -1,0 +1,257 @@
+/**
+ * Custom descriptors lowering (docs/design/custom-descriptors.md):
+ * converts class structs that retain a `<vtable>` field at index 0 into
+ * WebAssembly Custom Descriptor pairs `(descriptor $VTable)` /
+ * `(describes $Class)`.
+ *
+ * Runs in `ModuleGenerator.compile` after `eliminateDeadFields` and
+ * before `pruneTypes` and `layoutTypes`. Classes whose `<vtable>` was
+ * already deleted by dead-field elimination stay plain structs.
+ */
+import { HashMap, HashSet } from 'zena:collections';
+import {
+  IrBody, IrOp, IrRefField, IrRefGlobal, IrRefType,
+} from './ir.zena';
+import {
+  WasmModule, WasmStruct, WasmField, WasmGlobal, ClassCodegenInfo,
+} from '../wasm-module.zena';
+import {
+  ValType, ValTypeRef, ValTypeRefNull, ValTypeExactRef, refTargetOf,
+} from '../wasm.zena';
+import { growable } from 'zena:core';
+
+/**
+ * Lowers surviving `<vtable>` fields to custom descriptors across `wasm`
+ * and `bodies`. Returns the number of struct/descriptor pairs created.
+ */
+export function lowerCustomDescriptors(
+  wasm: WasmModule,
+  bodies: GrowableArray<IrBody>
+): i32 {
+  let structToInfo = new HashMap<WasmStruct, ClassCodegenInfo>();
+  for (let entry in wasm.classInfos) {
+    let info = entry.value;
+    if (!structToInfo.has(info.structType)) {
+      structToInfo[info.structType] = info;
+    }
+  }
+
+  // Pair every class struct that still has `<vtable>` at field 0.
+  let paired = new HashSet<WasmStruct>();
+  var pairCount = 0;
+
+  for (let t in wasm.types) {
+    if (!(t is WasmStruct)) {
+      continue;
+    }
+    let s = t;
+    if (paired.has(s)) {
+      continue;
+    }
+    if (let (true, info) = structToInfo.get(s)) {
+      let vstOpt = info.vtableStructType;
+      if (vstOpt == null || !hasVtableField0(s)) {
+        continue;
+      }
+      let vst = vstOpt;
+      s.descriptor = vst;
+      vst.describes = s;
+      paired.add(s);
+      pairCount += 1;
+
+      if (info.vtableGlobal != null) {
+        let vtg = info.vtableGlobal as WasmGlobal;
+        vtg.type = new ValTypeExactRef(vst);
+      }
+    }
+  }
+
+  // Handle `Object` and `VTableBase` for open-world interface type tests.
+  // The complete-square rule requires that if a paired root vtable extends
+  // `VTableBase`, then its described root struct must extend `Object`
+  // (the struct `VTableBase` describes).
+  let vtableBaseOpt = wasm.vtableBaseStruct;
+  if (vtableBaseOpt != null) {
+    let vtableBase = vtableBaseOpt;
+    let rootsUnderVtableBase = new Array<WasmStruct>();
+    for (let t in wasm.types) {
+      if (!(t is WasmStruct)) {
+        continue;
+      }
+      let s = t;
+      if (!paired.has(s) || s.superStruct != null) {
+        continue;
+      }
+      let desc = s.descriptor as WasmStruct;
+      if (desc.superStruct === vtableBase) {
+        rootsUnderVtableBase.push(s);
+      }
+    }
+    if (rootsUnderVtableBase.length > 0 || wasm.objectStruct != null) {
+      var objOpt = wasm.objectStruct;
+      if (objOpt == null) {
+        let created = new WasmStruct("Object", new Array<WasmField>());
+        wasm.types.push(created);
+        wasm.objectStruct = created;
+        objOpt = created;
+      }
+      let obj = objOpt;
+      obj.descriptor = vtableBase;
+      vtableBase.describes = obj;
+      paired.add(obj);
+      pairCount += 1;
+      for (let root in rootsUnderVtableBase) {
+        root.superStruct = obj;
+      }
+    }
+  }
+
+  if (pairCount == 0) {
+    return 0;
+  }
+
+  // Strip field 0 (`<vtable>`) from every paired struct.
+  for (let t in wasm.types) {
+    if (!(t is WasmStruct)) {
+      continue;
+    }
+    let s = t;
+    if (!paired.has(s) || !hasVtableField0(s)) {
+      continue;
+    }
+    let keep = growable<boolean>([false]);
+    for (var i = 1; i < s.fields.length; i += 1) {
+      keep.push(true);
+    }
+    s.retainFields(keep);
+  }
+
+  // Rewrite ZIR bodies:
+  //   - `global_get` of a paired vtable global -> exact ref result type
+  //   - `struct_new $S (vt, fields...)` -> `struct_new_desc $S (fields..., vt)`
+  //   - `struct_get $S.<vtable> recv` -> `ref_get_desc $S recv`
+  //   - fold redundant `ref_as_non_null` and `ref_cast` on `ref_get_desc`
+  for (let body in bodies) {
+    rewriteBody(body, paired);
+  }
+
+  return pairCount;
+}
+
+function hasVtableField0(s: WasmStruct): boolean {
+  if (s.fields.length == 0) {
+    return false;
+  }
+  let name = s.fields[0].name;
+  return name != null && name == '<vtable>';
+}
+
+function isStructSubtypeOf(sub: WasmStruct, target: WasmStruct): boolean {
+  var curr: WasmStruct | null = sub;
+  while (curr != null) {
+    if (curr === target) {
+      return true;
+    }
+    curr = curr.superStruct;
+  }
+  return false;
+}
+
+function rewriteBody(
+  body: IrBody,
+  paired: HashSet<WasmStruct>
+): void {
+  let count = body.instCount();
+  let descOfInst = new HashMap<i32, WasmStruct>();
+
+  for (var inst = 0; inst < count; inst += 1) {
+    let op = body.op(inst);
+    if (op == IrOp.global_get) {
+      let ref = body.refTable[body.b[inst]];
+      if (ref is IrRefGlobal && ref.target.type is ValTypeExactRef) {
+        body.typeTable.push(ref.target.type);
+        body.typeId[inst] = body.typeTable.length - 1;
+      }
+    } else if (op == IrOp.struct_new) {
+      let ref = body.refTable[body.b[inst]];
+      if (ref is IrRefType && ref.target is WasmStruct) {
+        let s = ref.target as WasmStruct;
+        if (paired.has(s)) {
+          let argsIdx = body.a[inst];
+          let argc = body.extra[argsIdx];
+          if (argc < 1) {
+            throw new Error('custom descriptors: struct_new missing <vtable> operand');
+          }
+          // Move operand 0 (`<vtable>`) to the final operand slot,
+          // matching `struct.new_desc`'s stack order `[fields..., desc]`.
+          let descOpnd = body.extra[argsIdx + 1];
+          for (var k = 1; k < argc; k += 1) {
+            body.extra[argsIdx + k] = body.extra[argsIdx + k + 1];
+          }
+          body.extra[argsIdx + argc] = descOpnd;
+          body.opcode[inst] = IrOp.struct_new_desc as i32;
+        }
+      }
+    } else if (op == IrOp.struct_get) {
+      let ref = body.refTable[body.b[inst]];
+      if (ref is IrRefField && ref.fieldName == '<vtable>' && paired.has(ref.owner)) {
+        let desc = ref.owner.descriptor as WasmStruct;
+        body.opcode[inst] = IrOp.ref_get_desc as i32;
+        body.refTable.push(new IrRefType(ref.owner));
+        body.b[inst] = body.refTable.length - 1;
+        body.typeTable.push(new ValTypeRef(desc));
+        body.typeId[inst] = body.typeTable.length - 1;
+        descOfInst[inst] = desc;
+      }
+    }
+  }
+
+  if (descOfInst.size == 0) {
+    return;
+  }
+
+  // `ref.get_desc $S` already returns a non-null `(ref $S.vtable)`.
+  // Fold any immediately following `ref_as_non_null` or `ref_cast` to
+  // `$S.vtable` (or a supertype of it).
+  let replacements = new HashMap<i32, i32>();
+  for (var inst = 0; inst < count; inst += 1) {
+    let op = body.op(inst);
+    if (op == IrOp.ref_as_non_null) {
+      let src = body.a[inst];
+      if (descOfInst.has(src)) {
+        replacements[inst] = src;
+        body.opcode[inst] = IrOp.nop as i32;
+        body.typeId[inst] = -1;
+        body.a[inst] = -1;
+        body.b[inst] = -1;
+      }
+    } else if (op == IrOp.ref_cast) {
+      let src = body.a[inst];
+      if (let (true, desc) = descOfInst.get(src)) {
+        let targetVt = body.typeTable[body.b[inst]];
+        let target = refTargetOf(targetVt);
+        if (target != null && target is WasmStruct &&
+            isStructSubtypeOf(desc, target)) {
+          replacements[inst] = src;
+          body.opcode[inst] = IrOp.nop as i32;
+          body.typeId[inst] = -1;
+          body.a[inst] = -1;
+          body.b[inst] = -1;
+        }
+      }
+    }
+  }
+
+  if (replacements.size > 0) {
+    let resolve = (id: i32) => {
+      var cur = id;
+      while (let (true, next) = replacements.get(cur)) {
+        cur = next;
+      }
+      return cur;
+    };
+    for (var inst = 0; inst < count; inst += 1) {
+      body.rewriteValueOperands(inst, resolve);
+    }
+  }
+}
