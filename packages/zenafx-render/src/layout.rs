@@ -54,7 +54,13 @@ pub fn measure_text(text: &mut TextEngine, run: u32, query: MeasureRequest) -> M
         (None, Available::MaxContent) => None,
         (None, Available::MinContent) => text.content_widths(run).map(|(min, _)| min),
     };
-    text.measure_run(run, width)
+    let mut measured = text.measure_run(run, width);
+    // Ceil the width handed to Taffy so integer pixel rounding and flex
+    // distribution cannot round a text leaf narrower than Parley's fractional
+    // line advance and spuriously wrap single-line text during horizontal
+    // window resizes.
+    measured.width = measured.width.ceil();
+    measured
 }
 
 /// Where a solve put one node, and how far its content runs past it.
@@ -1284,5 +1290,87 @@ mod tests {
         assert!(measured_20 > 0);
         assert_eq!(p2[3].rect, p1[3].rect);
         assert_eq!(p2[4].rect.width, 75.0);
+    }
+
+    #[test]
+    fn horizontal_resize_never_spuriously_wraps_single_line_text_in_flex_row() {
+        let mut text = TextEngine::new();
+        let run = text.register_run(
+            "Lattice Workspace",
+            &TextStyle {
+                size: 14.0,
+                weight: 700,
+                ..TextStyle::default()
+            },
+        );
+        let one_line_h = text.measure_run(run, None).height;
+        assert!(one_line_h > 0.0);
+
+        for width in 700..760 {
+            let nodes = vec![
+                // 0: Toolbar row
+                Node {
+                    own_box: OwnBox {
+                        width: Length::Px(width as f32),
+                        height: Length::Px(44.0),
+                        ..OwnBox::default()
+                    },
+                    content: Content::Box(Flex {
+                        axis: Axis::Row,
+                        align_items: Align::Center,
+                        gap: 8.0,
+                        ..Flex::default()
+                    }),
+                    first_child: 1,
+                    child_count: 3,
+                },
+                // 1: Leading icon box
+                Node {
+                    own_box: OwnBox {
+                        width: Length::Px(24.0),
+                        height: Length::Px(24.0),
+                        shrink: 0.0,
+                        ..OwnBox::default()
+                    },
+                    content: Content::Box(Flex::default()),
+                    first_child: 0,
+                    child_count: 0,
+                },
+                // 2: Brand title with default WhiteSpace::Normal and shrink: 0.0
+                Node {
+                    own_box: OwnBox {
+                        shrink: 0.0,
+                        ..OwnBox::default()
+                    },
+                    content: Content::Text(run),
+                    first_child: 0,
+                    child_count: 0,
+                },
+                // 3: Spacer absorbing remaining horizontal width
+                Node {
+                    own_box: OwnBox {
+                        grow: 1.0,
+                        ..OwnBox::default()
+                    },
+                    content: Content::Box(Flex::default()),
+                    first_child: 0,
+                    child_count: 0,
+                },
+            ];
+
+            let rects = solve(
+                &nodes,
+                Size {
+                    width: width as f32,
+                    height: 44.0,
+                },
+                &mut text,
+            );
+            assert!(
+                rects[2].height <= one_line_h + 1.0,
+                "single-line text wrapped at viewport width {width}: rect={:?}, one_line_h={one_line_h}",
+                rects[2]
+            );
+        }
     }
 }
