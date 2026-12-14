@@ -56,6 +56,8 @@ export final class CompileRequest {
   var importedStringConstants: String | null = null;
   /** Group imports by module and type; see `CompileFileOptions.compactImports`. */
   var compactImports = false;
+  /** Lower class vtables into Custom Descriptors; see `CompileFileOptions.customDescriptors`. */
+  var customDescriptors = false;
   /** Compile a test suite, giving it a `main` that runs `tests`. */
   var testMode = false;
   /** Print the compiler's phase timings. */
@@ -134,6 +136,7 @@ export async function compileBatch(
       req.extensionWits = template.extensionWits;
       req.importedStringConstants = template.importedStringConstants;
       req.compactImports = template.compactImports;
+      req.customDescriptors = template.customDescriptors;
       req.testMode = template.testMode;
       req.time = template.time;
       await compileWith(compiler, req, options, out, quiet);
@@ -148,6 +151,7 @@ export async function compileBatch(
   firstReq.extensionWits = template.extensionWits;
   firstReq.importedStringConstants = template.importedStringConstants;
   firstReq.compactImports = template.compactImports;
+  firstReq.customDescriptors = template.customDescriptors;
   firstReq.testMode = template.testMode;
   firstReq.time = template.time;
   let session = await openCompileSession(
@@ -367,6 +371,7 @@ async function compileFileOptions(
     optLevel,
     runtimeMemoryPath: runtimeMemory,
     compactImports: request.compactImports,
+    customDescriptors: request.customDescriptors,
   };
   let stringConstants = request.importedStringConstants;
   return if (stringConstants == null) {
@@ -425,6 +430,9 @@ async function compileWith(
   }
   if (request.compactImports) {
     args.push('--compact-imports');
+  }
+  if (request.customDescriptors) {
+    args.push('--custom-descriptors');
   }
   let outDir = dirname(out.value);
   // Flags reach the compiler as environment variables: the checked-in
@@ -761,6 +769,7 @@ async function cacheKey(
   }
   sb.append(`strings=${request.importedStringConstants ?? ''}\n`);
   sb.append(`compact=${request.compactImports}\n`);
+  sb.append(`customDescriptors=${request.customDescriptors || envSet('ZENA_CUSTOM_DESCRIPTORS')}\n`);
   sb.append(`wide=${envSet('ZENA_WIDE_ARITHMETIC')}\n`);
   sb.append('compiler=');
   sb.append(compilerHash);
@@ -914,7 +923,7 @@ export async function compilerFingerprint(
     resolveUserPath(getEnv('ZENA_COMPILER_WASM') ?? defaultCli).value;
   let stdlibRoot = stdlibDir().value;
   let flagsKey =
-    `debug=${options.debug} opt=${optLevelText(options)} wide=${envSet('ZENA_WIDE_ARITHMETIC')}`;
+    `debug=${options.debug} opt=${optLevelText(options)} wide=${envSet('ZENA_WIDE_ARITHMETIC')} desc=${envSet('ZENA_CUSTOM_DESCRIPTORS')}`;
 
   let globOpts = new GlobOptions();
   globOpts.cwd = stdlibDir();

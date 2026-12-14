@@ -67,6 +67,7 @@ import { runJumpThreading } from './ir/thread.zena';
 import { runSpecialize } from './ir/specialize.zena';
 import { pruneTypes } from './ir/typeprune.zena';
 import { eliminateDeadFields, removeEmptyCalls } from './ir/deadfields.zena';
+import { lowerCustomDescriptors } from './ir/custom-descriptors.zena';
 import { eliminateDeadSlots } from './ir/deadslots.zena';
 import { printIr } from './ir/printer.zena';
 import { IrCfg } from './ir/cfg.zena';
@@ -156,6 +157,14 @@ export final class ModuleGenerator {
    * and no engine ships them.
    */
   var compactImports = false;
+
+  /**
+   * Lower class vtables into WebAssembly Custom Descriptors
+   * (`docs/design/custom-descriptors.md`). Off by default: V8 reads them
+   * behind `--experimental-wasm-custom-descriptors`, and wasmtime does
+   * not implement the proposal yet.
+   */
+  var customDescriptors = false;
 
   /**
    * Make the bodies of a generic class's methods from one template per
@@ -432,7 +441,7 @@ export final class ModuleGenerator {
     for (let asyncExport in wasm.componentAsyncExports) {
       let adapterName = asyncExport.adapter.name;
       if (adapterName != null) {
-        exports.push(new WasmExport(adapterName as String,
+        exports.push(new WasmExport(adapterName,
             asyncExport.adapter));
       }
     }
@@ -1165,6 +1174,17 @@ export final class ModuleGenerator {
       }
     }
 
+    // Custom descriptors lowering (docs/design/custom-descriptors.md):
+    // pairs class structs that retained `<vtable>` with their vtable
+    // structs as `(descriptor ...)` / `(describes ...)`, strips field 0,
+    // and rewrites allocations and vtable loads to `struct.new_desc` and
+    // `ref.get_desc`.
+    let customDescriptorPairs = if (this.customDescriptors) {
+      lowerCustomDescriptors(wasm, bodies)
+    } else {
+      0
+    };
+
     // With the dead functions and globals gone, the types only they
     // named go too. Emission reads type indices off the objects, so
     // this has to run before the type section is emitted. The groups
@@ -1174,6 +1194,8 @@ export final class ModuleGenerator {
     var zirTypesRemoved = 0;
     if (this.optLevel >= 1) {
       zirTypesRemoved = pruneTypes(wasm, bodies);
+      wasm.layoutTypes();
+    } else if (customDescriptorPairs > 0) {
       wasm.layoutTypes();
     }
 
@@ -1211,18 +1233,33 @@ export final class ModuleGenerator {
     for (let t in wasm.types) {
       var superIndex = -1;
       if (t is WasmStruct) {
-        let sup = (t as WasmStruct).superStruct;
+        let sup = t.superStruct;
         if (sup != null) {
-          superIndex = (sup as WasmStruct).index;
+          superIndex = sup.index;
         }
       } else if (t is WasmArray) {
-        let sup = (t as WasmArray).superArray;
+        let sup = t.superArray;
         if (sup != null) {
-          superIndex = (sup as WasmArray).index;
+          superIndex = sup.index;
         }
       }
       if (superIndex >= 0) {
         isExtended[superIndex] = true;
+      }
+    }
+    // Custom descriptor pairs must have matching finality (both open or
+    // both final). Unify across each `(S, S.descriptor)` pair.
+    for (let t in wasm.types) {
+      if (t is WasmStruct) {
+        let desc = t.descriptor;
+        if (desc != null) {
+          let sIdx = t.index;
+          let dIdx = desc.index;
+          if (sIdx >= 0 && dIdx >= 0 && (isExtended[sIdx] || isExtended[dIdx])) {
+            isExtended[sIdx] = true;
+            isExtended[dIdx] = true;
+          }
+        }
       }
     }
 
@@ -1248,8 +1285,14 @@ export final class ModuleGenerator {
         let superIdx =
           if (t.superStruct != null) (t.superStruct as WasmStruct).index 
           else -1;
+        let descIdx =
+          if (t.descriptor != null) (t.descriptor as WasmStruct).index
+          else -1;
+        let describesIdx =
+          if (t.describes != null) (t.describes as WasmStruct).index
+          else -1;
         this.emitter.emitStructTypeStart(idx, t.name, superIdx,
-            !isExtended[idx]);
+            !isExtended[idx], descIdx, describesIdx);
         
         this.emitter.emitStructTypeFieldsStart(t.fields.length);
         for (let field in t.fields) {
@@ -1437,7 +1480,7 @@ export final class ModuleGenerator {
         if (vtableInit.shapeTag >= 0) {
           this.emitter.emitI32Const(vtableInit.shapeTag);
         }
-        let stored = (if (slots == null) 0 else slots.length) +
+        let stored = (slots?.length ?? 0) +
             vtableInit.funcs.length + (if (vtableInit.shapeTag >= 0) 1 else 0);
         if (stored != vtableInit.structType.fields.length) {
           throw new Error(`vtable initializer of ${g.name} stores ${i32ToString(stored)} values for ${i32ToString(vtableInit.structType.fields.length)} fields`);
@@ -1468,7 +1511,15 @@ export final class ModuleGenerator {
             this.emitDefaultValue(field.type);
           }
         }
-        this.emitter.emitStructNew(structType.index);
+        if (structType.descriptor != null) {
+          if (vtableGlobalOpt == null) {
+            throw new Error("Singleton descriptor not found for class: " + cType.name);
+          }
+          this.emitter.emitGlobalGet(vtableGlobalOpt.index);
+          this.emitter.emitStructNewDesc(structType.index);
+        } else {
+          this.emitter.emitStructNew(structType.index);
+        }
         emitted = true;
       } else if (g.initArraySize >= 0) {
         this.emitter.emitI32Const(g.initArraySize);

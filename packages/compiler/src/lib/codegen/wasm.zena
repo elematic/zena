@@ -81,6 +81,8 @@ export sealed class ValType {
   case ValTypeOptRef
   case ValTypeRef(target: WasmType)
   case ValTypeRefNull(target: WasmType)
+  case ValTypeExactRef(target: WasmType)
+  case ValTypeExactRefNull(target: WasmType)
   case ValTypeI8
   case ValTypeI16
 }
@@ -93,18 +95,20 @@ export sealed class ValType {
 export sealed class ImportDesc implements Hashable {
   operator ==(other: ImportDesc): boolean {
     return match (this) {
-      case FuncImport {typeIndex}: match (other) {
-        case FuncImport {typeIndex as otherIndex}: typeIndex == otherIndex
-        case _: false
+      case FuncImport {typeIndex}: if (let FuncImport {typeIndex as otherIndex} = other) {
+        typeIndex == otherIndex
+      } else {
+        false
       }
-      case GlobalImport {type, isMutable}: match (other) {
-        case GlobalImport {type as otherType, isMutable as otherMutable}:
-            isMutable == otherMutable && sameValTypeBytes(type, otherType)
-        case _: false
+      case GlobalImport {type, isMutable}: if (let GlobalImport {type as otherType, isMutable as otherMutable} = other) {
+        isMutable == otherMutable && sameValTypeBytes(type, otherType)
+      } else {
+        false
       }
-      case MemoryImport {minPages}: match (other) {
-        case MemoryImport {minPages as otherPages}: minPages == otherPages
-        case _: false
+      case MemoryImport {minPages}: if (let MemoryImport {minPages as otherPages} = other) {
+        minPages == otherPages
+      } else {
+        false
       }
     };
   }
@@ -129,8 +133,10 @@ function sameValTypeBytes(a: ValType, b: ValType): boolean {
     return false;
   }
   return match (a) {
-    case ValTypeRef {target}: target == (b as ValTypeRef).target
-    case ValTypeRefNull {target}: target == (b as ValTypeRefNull).target
+    case ValTypeRef {target}: b is ValTypeRef && target == b.target
+    case ValTypeRefNull {target}: b is ValTypeRefNull && target == b.target
+    case ValTypeExactRef {target}: b is ValTypeExactRef && target == b.target
+    case ValTypeExactRefNull {target}: b is ValTypeExactRefNull && target == b.target
     case _: true
   };
 }
@@ -139,6 +145,8 @@ function refTargetIndex(type: ValType): i32 {
   return match (type) {
     case ValTypeRef {target}: target.index
     case ValTypeRefNull {target}: target.index
+    case ValTypeExactRef {target}: target.index
+    case ValTypeExactRefNull {target}: target.index
     case _: 0
   };
 }
@@ -162,6 +170,8 @@ export function valTypeToOpcode(type: ValType): i32 {
   case ValTypeOptRef: 0x6C
   case ValTypeRef: 0x64
   case ValTypeRefNull: 0x63
+  case ValTypeExactRef: 0x64
+  case ValTypeExactRefNull: 0x63
   case ValTypeI8: 0x78
   case ValTypeI16: 0x77
 };
@@ -190,11 +200,29 @@ export function valTypeEquals(a: ValType, b: ValType): boolean {
     case ValTypeRef as ta: match (b) {
       case ValTypeRef as tb: sameHeapType(ta.target, tb.target)
       case ValTypeRefNull as tb: sameHeapType(ta.target, tb.target)
+      case ValTypeExactRef as tb: sameHeapType(ta.target, tb.target)
+      case ValTypeExactRefNull as tb: sameHeapType(ta.target, tb.target)
       case _: false
     }
     case ValTypeRefNull as ta: match (b) {
       case ValTypeRef as tb: sameHeapType(ta.target, tb.target)
       case ValTypeRefNull as tb: sameHeapType(ta.target, tb.target)
+      case ValTypeExactRef as tb: sameHeapType(ta.target, tb.target)
+      case ValTypeExactRefNull as tb: sameHeapType(ta.target, tb.target)
+      case _: false
+    }
+    case ValTypeExactRef as ta: match (b) {
+      case ValTypeRef as tb: sameHeapType(ta.target, tb.target)
+      case ValTypeRefNull as tb: sameHeapType(ta.target, tb.target)
+      case ValTypeExactRef as tb: sameHeapType(ta.target, tb.target)
+      case ValTypeExactRefNull as tb: sameHeapType(ta.target, tb.target)
+      case _: false
+    }
+    case ValTypeExactRefNull as ta: match (b) {
+      case ValTypeRef as tb: sameHeapType(ta.target, tb.target)
+      case ValTypeRefNull as tb: sameHeapType(ta.target, tb.target)
+      case ValTypeExactRef as tb: sameHeapType(ta.target, tb.target)
+      case ValTypeExactRefNull as tb: sameHeapType(ta.target, tb.target)
       case _: false
     }
     case ValTypeRefExtern: match (b) {
@@ -228,6 +256,24 @@ export function isWasmSubtype(sub: ValType, superType: ValType): boolean {
     case ValTypeAnyRef: true
     case _: false
   }
+  case ValTypeExactRef as ta: match (superType) {
+    case ValTypeExactRef as tb: sameHeapType(ta.target, tb.target)
+    case ValTypeExactRefNull as tb: sameHeapType(ta.target, tb.target)
+    case ValTypeRef as tb: sameHeapType(ta.target, tb.target)
+    case ValTypeRefNull as tb: sameHeapType(ta.target, tb.target)
+    case ValTypeEqRef: true
+    case ValTypeStructRef: true
+    case ValTypeAnyRef: true
+    case _: false
+  }
+  case ValTypeExactRefNull as ta: match (superType) {
+    case ValTypeExactRefNull as tb: sameHeapType(ta.target, tb.target)
+    case ValTypeRefNull as tb: sameHeapType(ta.target, tb.target)
+    case ValTypeEqRef: true
+    case ValTypeStructRef: true
+    case ValTypeAnyRef: true
+    case _: false
+  }
   case ValTypeNullRef: isNullableAnyRef(superType)
   case ValTypeRefExtern: match (superType) {
     case ValTypeRefExtern: true
@@ -243,6 +289,7 @@ export function isWasmSubtype(sub: ValType, superType: ValType): boolean {
 export function isNullableAnyRef(vt: ValType): boolean {
   return match (vt) {
     case ValTypeRefNull: true
+    case ValTypeExactRefNull: true
     case ValTypeAnyRef: true
     case ValTypeEqRef: true
     case ValTypeStructRef: true
@@ -259,6 +306,8 @@ export function refTargetOf(vt: ValType): WasmType | null {
   return match (vt) {
     case ValTypeRef as r: r.target
     case ValTypeRefNull as rn: rn.target
+    case ValTypeExactRef as er: er.target
+    case ValTypeExactRefNull as ern: ern.target
     case _: null
   };
 }
@@ -273,6 +322,8 @@ export function isRefValType(vt: ValType): boolean {
   return match (vt) {
     case ValTypeRef: true
     case ValTypeRefNull: true
+    case ValTypeExactRef: true
+    case ValTypeExactRefNull: true
     case ValTypeAnyRef: true
     case ValTypeEqRef: true
     case ValTypeStructRef: true
@@ -328,6 +379,9 @@ export enum GcOpcode {
   ref_i31 = 0x1C,
   i31_get_s = 0x1D,
   i31_get_u = 0x1E,
+  struct_new_desc = 0x20,
+  struct_new_default_desc = 0x21,
+  ref_get_desc = 0x22,
 }
 
 export enum Opcode {

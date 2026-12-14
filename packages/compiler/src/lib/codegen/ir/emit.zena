@@ -19,7 +19,7 @@
  *    residual moves are ordered so no source is clobbered before it is
  *    read, with a per-param temp breaking genuine cycles (param swaps).
  */
-import { ValType, ValTypeVoid, ValTypeRef, ValTypeRefNull, ValTypeRefExtern, ValTypeExternRef, ValTypeAnyRef, ValTypeEqRef, ValTypeStructRef, ValTypeNullRef, WasmType, heapTypeToSigned, HeapType, valTypeEquals } from '../wasm.zena';
+import { ValType, ValTypeVoid, ValTypeRef, ValTypeRefNull, ValTypeExactRef, ValTypeExactRefNull, ValTypeRefExtern, ValTypeExternRef, ValTypeAnyRef, ValTypeEqRef, ValTypeStructRef, ValTypeNullRef, WasmType, heapTypeToSigned, HeapType, valTypeEquals } from '../wasm.zena';
 import { WasmModule, WasmFunction, WasmSignature, WasmArray } from '../wasm-module.zena';
 import { WasmEmitter } from '../wasm-emitter.zena';
 import {
@@ -974,14 +974,14 @@ export final class ZirFunctionEmitter {
     }
     return op == IrOp.ref_cast || op == IrOp.ref_as_non_null ||
         op == IrOp.ref_test || op == IrOp.ref_eq || op == IrOp.ref_is_null ||
-        op == IrOp.struct_get || op == IrOp.struct_set ||
+        op == IrOp.struct_get || op == IrOp.ref_get_desc || op == IrOp.struct_set ||
         op == IrOp.array_get || op == IrOp.array_get_u ||
         op == IrOp.array_get_s ||
         op == IrOp.array_len || op == IrOp.array_set ||
         op == IrOp.call ||
         // call_ref is OFF the list: its decode order is callee-first
         // but wasm pushes the callee funcref LAST, after the args.
-        op == IrOp.struct_new || op == IrOp.array_new_fixed ||
+        op == IrOp.struct_new || op == IrOp.struct_new_desc || op == IrOp.array_new_fixed ||
         op == IrOp.global_set || op == IrOp.var_set ||
         op == IrOp.iface_instance ||
         op == IrOp.iface_vtable ||
@@ -1018,6 +1018,7 @@ export final class ZirFunctionEmitter {
   #localTypeFor(vt: ValType): ValType {
     return match (vt) {
       case ValTypeRef as r: new ValTypeRefNull(r.target)
+      case ValTypeExactRef as r: new ValTypeExactRefNull(r.target)
       case ValTypeRefExtern: new ValTypeExternRef()
       case _: vt
     };
@@ -1026,7 +1027,7 @@ export final class ZirFunctionEmitter {
   /** True if the value's IR type is non-null but its local is nullable. */
   #storedNullable(inst: i32): boolean {
     let rt = this.body.resultType(inst);
-    if (!(rt is ValTypeRef) && !(rt is ValTypeRefExtern)) {
+    if (!(rt is ValTypeRef) && !(rt is ValTypeExactRef) && !(rt is ValTypeRefExtern)) {
       return false;
     }
     let l = this.localOf[inst];
@@ -1037,7 +1038,7 @@ export final class ZirFunctionEmitter {
       return false;
     }
     let lt = this.localTypes[l - this.func.signature.params.length];
-    return lt is ValTypeRefNull || lt is ValTypeExternRef;
+    return lt is ValTypeRefNull || lt is ValTypeExactRefNull || lt is ValTypeExternRef;
   }
 
   /** Loads a value at its declared IR type. */
@@ -1675,6 +1676,11 @@ export final class ZirFunctionEmitter {
         this.emitter.emitStructNewDefault(this.#typeIndexOf(inst));
       }
       case IrOp.struct_new: { this.#emitStructNewInst(inst); }
+      case IrOp.struct_new_desc: { this.#emitStructNewDescInst(inst); }
+      case IrOp.ref_get_desc: {
+        this.#pushValue(body.a[inst]);
+        this.emitter.emitRefGetDesc(this.#typeIndexOf(inst));
+      }
       case IrOp.struct_get: {
         this.#pushValue(body.a[inst]);
         let field = this.#fieldRef(body.b[inst]);
@@ -1909,6 +1915,16 @@ export final class ZirFunctionEmitter {
       this.#pushValue(body.extra[argsIdx + 1 + k]);
     }
     this.emitter.emitStructNew(this.#typeIndexOf(inst));
+  }
+
+  #emitStructNewDescInst(inst: i32): void {
+    let {body} = this;
+    let argsIdx = body.a[inst];
+    let argc = body.extra[argsIdx];
+    for (var k = 0; k < argc; k += 1) {
+      this.#pushValue(body.extra[argsIdx + 1 + k]);
+    }
+    this.emitter.emitStructNewDesc(this.#typeIndexOf(inst));
   }
 
   #emitRefNullInst(inst: i32): void {

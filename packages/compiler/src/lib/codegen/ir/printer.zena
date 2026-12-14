@@ -10,7 +10,7 @@
  *   }
  */
 import { StringBuilder } from 'zena:core';
-import { ValType, ValTypeVoid, ValTypeFunc, ValTypeI32, ValTypeI64, ValTypeF32, ValTypeF64, ValTypeV128, ValTypeFuncRef, ValTypeExternRef, ValTypeRefExtern, ValTypeAnyRef, ValTypeEqRef, ValTypeStructRef, ValTypeNullRef, ValTypeOptRef, ValTypeRef, ValTypeRefNull, ValTypeI8, ValTypeI16 } from '../wasm.zena';
+import { ValType, ValTypeVoid, ValTypeFunc, ValTypeI32, ValTypeI64, ValTypeF32, ValTypeF64, ValTypeV128, ValTypeFuncRef, ValTypeExternRef, ValTypeRefExtern, ValTypeAnyRef, ValTypeEqRef, ValTypeStructRef, ValTypeNullRef, ValTypeOptRef, ValTypeRef, ValTypeRefNull, ValTypeExactRef, ValTypeExactRefNull, ValTypeI8, ValTypeI16 } from '../wasm.zena';
 import { WasmType } from '../wasm.zena';
 import { WasmStruct } from '../wasm-module.zena';
 import { IrBody, IrOp, IrRef, IrRefFunc, IrRefGlobal, IrRefTag, IrRefType, IrRefField, IrRefClassInterface, IrRefStringLit, irOpName, isSimdOp, simdExtraOperandCount } from './ir.zena';
@@ -35,6 +35,8 @@ function typeName(t: ValType) {
     case ValTypeOptRef: 'optref'
     case ValTypeRef as r: `(ref ${wasmTypeName(r.target)})`
     case ValTypeRefNull as r: `(ref null ${wasmTypeName(r.target)})`
+    case ValTypeExactRef as r: `(ref (exact ${wasmTypeName(r.target)}))`
+    case ValTypeExactRefNull as r: `(ref null (exact ${wasmTypeName(r.target)}))`
     case ValTypeI8: 'i8'
     case ValTypeI16: 'i16'
   };
@@ -162,7 +164,7 @@ export final class IrPrinter {
       this.sb.append(', ').append(typeName(body.typeTable[bv]));
       return;
     }
-    if (op == IrOp.struct_get ||
+    if (op == IrOp.struct_get || op == IrOp.ref_get_desc ||
         op == IrOp.iface_pack) {
       this.#value(av);
       this.sb.append(', ').append(refName(body.refTable[bv]));
@@ -189,7 +191,7 @@ export final class IrPrinter {
       this.sb.append(', ').append(refName(body.refTable[bv]));
       return;
     }
-    if (op == IrOp.struct_new) {
+    if (op == IrOp.struct_new || op == IrOp.struct_new_desc) {
       this.sb.append(' ').append(refName(body.refTable[bv]));
       this.#argList(av + 1, body.extra[av]);
       return;

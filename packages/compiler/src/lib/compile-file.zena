@@ -108,6 +108,12 @@ export type CompileFileOptions = {
    * core module.
    */
   compactImports?: boolean,
+  /**
+   * Lower class vtables into WebAssembly Custom Descriptors
+   * (`ModuleGenerator.customDescriptors`). Only on a target that emits a
+   * core module.
+   */
+  customDescriptors?: boolean,
   /** Emit a name section, so traps name functions. */
   debugNames?: boolean,
   warnUnnecessaryCasts?: boolean,
@@ -483,6 +489,7 @@ export async function openCompileSession(options: CompileFileOptions): Future<Co
     packageCache = "",
     testMode = false,
     compactImports = false,
+    customDescriptors = false,
     warnUnnecessaryCasts = false,
   } = options;
   // Read with `??` rather than a destructuring default: a default in a
@@ -538,6 +545,13 @@ export async function openCompileSession(options: CompileFileOptions): Future<Co
   if (compactImports && targetEmitsComponent(target)) {
     console.error("Error: --compact-imports writes a core module's imports " +
         `in an encoding wasmtime does not read, and the target is '${target}', ` +
+        "which emits a component.");
+    return null;
+  }
+  if ((customDescriptors || getEnv("ZENA_CUSTOM_DESCRIPTORS") != null) &&
+      targetEmitsComponent(target)) {
+    console.error("Error: --custom-descriptors emits the Custom Descriptors proposal, " +
+        `which wasmtime does not read, and the target is '${target}', ` +
         "which emits a component.");
     return null;
   }
@@ -1087,6 +1101,7 @@ export final class CompileSession {
       time = false,
       debugNames = false,
       compactImports = false,
+      customDescriptors = false,
       progress = false,
       witPath = "",
       worldName = "",
@@ -1116,6 +1131,8 @@ export final class CompileSession {
       // instructions instead of the sequences that mean the same thing.
       // Opt-in because V8 does not implement the proposal yet.
       let wideArithmetic = getEnv("ZENA_WIDE_ARITHMETIC") != null;
+      let useCustomDescriptors =
+          customDescriptors || getEnv("ZENA_CUSTOM_DESCRIPTORS") != null;
 
       // Template lowering (docs/design/template-zir.md) is on unless
       // ZENA_TEMPLATES=0; ZENA_TEMPLATE_CHECK=1 lowers every templated
@@ -1151,6 +1168,7 @@ export final class CompileSession {
         watOnly.debugContracts = debugContracts;
         watOnly.importedStringConstants = importedStringConstants;
         watOnly.compactImports = compactImports;
+        watOnly.customDescriptors = useCustomDescriptors;
         watOnly.templates = templates;
         watOnly.templateCheck = templateCheck;
         watOnly.interner = interner;
@@ -1168,6 +1186,7 @@ export final class CompileSession {
       generator.debugContracts = debugContracts;
       generator.importedStringConstants = importedStringConstants;
       generator.compactImports = compactImports;
+      generator.customDescriptors = useCustomDescriptors;
       generator.templates = templates;
       generator.templateCheck = templateCheck;
       generator.propagate = getEnv("ZENA_PROPAGATE") != "0";
@@ -1208,6 +1227,7 @@ export final class CompileSession {
         watGenerator.debugContracts = debugContracts;
         watGenerator.importedStringConstants = importedStringConstants;
         watGenerator.compactImports = compactImports;
+        watGenerator.customDescriptors = useCustomDescriptors;
         watGenerator.importEncoder = importEncoder;
         let watString = watGenerator.generate(program);
         await writeFile(outPath + ".wat", watString);

@@ -1,4 +1,4 @@
-import { ValTypeVoid, ValTypeFunc, ValTypeStructRef, ValTypeNullRef, ValTypeI32, ValTypeF32, ValTypeF64, ValTypeI64, ValTypeI8, ValTypeI16, ValTypeV128, ValTypeOptRef, ValTypeAnyRef, ValTypeFuncRef, ValTypeExternRef, ValTypeRefExtern, ValTypeEqRef, ValTypeRef, ValTypeRefNull } from './wasm.zena';
+import { ValTypeVoid, ValTypeFunc, ValTypeStructRef, ValTypeNullRef, ValTypeI32, ValTypeF32, ValTypeF64, ValTypeI64, ValTypeI8, ValTypeI16, ValTypeV128, ValTypeOptRef, ValTypeAnyRef, ValTypeFuncRef, ValTypeExternRef, ValTypeRefExtern, ValTypeEqRef, ValTypeRef, ValTypeRefNull, ValTypeExactRef, ValTypeExactRefNull } from './wasm.zena';
 import { StringBuilder, ByteBuffer } from 'zena:core';
 import { WasmEmitter, ImportItem } from './wasm-emitter.zena';
 import { ValType, ImportDesc, FuncImport, GlobalImport, MemoryImport } from "./wasm.zena";
@@ -87,7 +87,7 @@ export final class WatEmitter implements WasmEmitter {
   }
 
   emitStructTypeStart(index: i32, name: String | null, superTypeIndex: i32,
-      isFinal: boolean): void {
+      isFinal: boolean, descriptorIndex: i32, describesIndex: i32): void {
     this.indent();
     if (name != null) {
       this.sb.append('(type $').append(name).append(' (;').append(i32ToString(index)).append(';) ');
@@ -110,6 +110,12 @@ export final class WatEmitter implements WasmEmitter {
       if (superTypeIndex >= 0) {
         this.sb.append(i32ToString(superTypeIndex)).append(' ');
       }
+    }
+    if (describesIndex >= 0) {
+      this.sb.append('(describes ').append(i32ToString(describesIndex)).append(') ');
+    }
+    if (descriptorIndex >= 0) {
+      this.sb.append('(descriptor ').append(i32ToString(descriptorIndex)).append(') ');
     }
     this.sb.append('(struct');
   }
@@ -538,6 +544,21 @@ export final class WatEmitter implements WasmEmitter {
   emitStructNewDefault(typeIndex: i32): void {
     this.indent();
     this.sb.append('struct.new_default ').append(i32ToString(typeIndex)).append('\n');
+  }
+
+  emitStructNewDesc(typeIndex: i32): void {
+    this.indent();
+    this.sb.append('struct.new_desc ').append(i32ToString(typeIndex)).append('\n');
+  }
+
+  emitStructNewDefaultDesc(typeIndex: i32): void {
+    this.indent();
+    this.sb.append('struct.new_default_desc ').append(i32ToString(typeIndex)).append('\n');
+  }
+
+  emitRefGetDesc(typeIndex: i32): void {
+    this.indent();
+    this.sb.append('ref.get_desc ').append(i32ToString(typeIndex)).append('\n');
   }
 
   emitStructGet(typeIndex: i32, fieldIndex: i32): void {
@@ -971,6 +992,8 @@ function getTypeName(t: ValType): String {
     case ValTypeOptRef: 'optref'
     case ValTypeRef as r: `(ref ${i32ToString(r.target.index)})`
     case ValTypeRefNull as r: `(ref null ${i32ToString(r.target.index)})`
+    case ValTypeExactRef as r: `(ref (exact ${i32ToString(r.target.index)}))`
+    case ValTypeExactRefNull as r: `(ref null (exact ${i32ToString(r.target.index)}))`
     case ValTypeI8: 'i8'
     case ValTypeI16: 'i16'
   };
