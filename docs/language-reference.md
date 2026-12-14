@@ -713,8 +713,9 @@ narrows only what cannot have changed since:
   (`reading.size`), under the same rule as the variable it is read through.
 
 A `var` is not narrowed to a refinement type inside a closure, when a closure
-assigns it, or when it is declared at the top level of a library. Copy it to
-a `let` and test the `let`.
+assigns it, or when it is declared at the top level of a library, in this
+library or in the one it is imported from. Copy it to a `let` and test the
+`let`.
 
 #### Literals
 

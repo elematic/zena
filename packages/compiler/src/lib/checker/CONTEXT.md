@@ -90,8 +90,9 @@ closure reads a `var` with the type it had where the closure was
 written. A refinement type is erased, so nothing checks a narrowing to
 one again. `#keepsRefinement` therefore gives a `var` its declared
 type wherever the variable can have changed since the test: in a
-closure, when a closure assigns it, and at the top level of a library
-(`docs/design/refinement-types.md`, "Narrowing a variable that can
+closure, when a closure assigns it, and at the top level of a library,
+an imported `export var` included (`#canChange`;
+`docs/design/refinement-types.md`, "Narrowing a variable that can
 change"). A new way to narrow has to go through the same rule.
 
 ## Well-known types
