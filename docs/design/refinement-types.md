@@ -126,6 +126,22 @@ every operand it can select has it: `if (c) p else q`, a `match`,
 `a ?? b` and `a || b`. `a && b` does not, because its value is `a`'s
 `false` when `a` is false.
 
+Where one operand is a refinement's value and another is a value of a
+type it refines, the expression has that type: `if (c) p else 0` is an
+`i32`. A function that returns `p` on one path and 0 on another
+returns an `i32` for the same reason, and the annotation
+`Positive | i32` means `i32`. Two refinements of one type that do not
+refine each other stay a union, `Positive | Small`, which is assignable
+to `i32` and to neither refinement.
+
+Such a union does not become `i32`. A value of type `Positive | Small`
+is known to pass one of the two conditions, and -5 passes neither, so
+an `i32` is not assignable to the union. No cast or test goes to the
+union either: `n as (Positive | Small)` and `n is (Positive | Small)`
+are errors, because they would have to run each member's condition in
+turn. Code that wants that writes it: `if (n is Positive) { ... }` and
+then `if (n is Small) { ... }` each give a value of the union.
+
 A `var` initialized with a refinement's value has the refinement's
 type, as a `let` has, so `var n = p; n += 1;` is an error and
 `var n: i32 = p;` is the way to count from `p`.

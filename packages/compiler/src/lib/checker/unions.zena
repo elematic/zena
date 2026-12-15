@@ -165,6 +165,45 @@ function foldClassesIntoSupertypes(members: GrowableArray<Type>, ctx: CheckerCon
   return kept;
 }
 
+/**
+ * A refinement member of a union is absorbed by a member it refines:
+ * `Positive | i32` is `i32`, and `Even | Positive` is `Positive` when
+ * `Even` is `Positive where (...)`. Every value of the refinement is a
+ * value of the other member. Without this, a function that returns a
+ * `Positive` on one path and an `i32` on another has a type that no
+ * operator takes. Two refinements of one type stay a union.
+ */
+function foldRefinementsIntoBases(members: GrowableArray<Type>) {
+  var hasRefinement = false;
+  for (let member in members) {
+    if (member is TypeAliasType && member.predicate != null) {
+      hasRefinement = true;
+    }
+  }
+  if (!hasRefinement || members.length < 2) {
+    return members;
+  }
+  let kept = new Array<Type>();
+  for (let member in members) {
+    var absorbed = false;
+    var level = member;
+    var hops = 0;
+    while (level is TypeAliasType && hops < 32 && !absorbed) {
+      let alias = level;
+      if (alias.predicate == null) {
+        break;
+      }
+      level = alias.target;
+      hops += 1;
+      absorbed = containsType(members, level);
+    }
+    if (!absorbed) {
+      kept.push(member);
+    }
+  }
+  return kept;
+}
+
 export function createUnionType(types: Array<Type>, ctx: CheckerContext | null = null, loc: SourceLocation | null = null): Type {
   var deduped = new Array<Type>();
   var hasBoolean = false;
@@ -211,6 +250,7 @@ export function createUnionType(types: Array<Type>, ctx: CheckerContext | null =
 
   deduped = mergeHandleMembers(deduped, ctx, loc);
   deduped = foldClassesIntoSupertypes(deduped, ctx);
+  deduped = foldRefinementsIntoBases(deduped);
 
   if (deduped.length == 0) { return new NeverType(); }
   if (deduped.length == 1) { return deduped[0]; }
