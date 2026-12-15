@@ -241,19 +241,27 @@ countFound: 'ensures (result == limit)' is proved.
   `i <= limit` here. A variable that every turn subtracts such a
   constant from, or leaves alone, gets the same conditions with
   "below" and "above" exchanged.
-- **A value that the loop computes again in each turn can be one that
-  no turn changes.** In `while (i < values.length)` the loop reads the
-  length each time round, and the length of a `FixedArray` or an
-  `ImmutableArray` never changes. So the verifier proposes
-  `i <= values.length` as it proposes `i <= limit`. The same holds for
-  a field without `var`, for a module `let` given a literal, and for a
-  sum, a difference or a product of such values, constants and values
-  from before the loop: `while (i < this.items.length - 1)` gives
-  `i <= this.items.length - 1`. `lengthFound`, `belowLastFound` and the
-  methods of `Shelf` in `test-files/loops.zena` return such counters.
-  A loop that assigns the variable holding the array gets no such
-  condition, and neither does a limit read from a field with `var` or
-  returned by a call, such as the `length` of a `GrowableArray`.
+- **The limit can be a value that the loop computes again in each
+  turn.** In `while (i < values.length)` the loop reads the length
+  each time round. The verifier proposes `i <= values.length` as it
+  proposes `i <= limit`. The same holds for a field, for a module
+  variable, and for a sum, a difference or a product of such values,
+  constants and values from before the loop:
+  `while (i < this.items.length - 1)` gives
+  `i <= this.items.length - 1`. `lengthFound`, `belowLastFound`,
+  `quotaFound` and the methods of `Shelf` in `test-files/loops.zena`
+  return such counters.
+- **The condition is about what the limit holds at the top of each
+  turn.** For a field with `var`, as in `while (i < this.used)`, the
+  verifier proposes `i <= this.used` without looking at whether the
+  loop assigns `used`. The proof of the condition settles that. A
+  loop that lowers `used` in each turn breaks the condition, and it is
+  dropped (`Shelf.drainedFound`). A loop can also assign `used` and
+  keep the condition (`Shelf.raisedFound`).
+- **A limit that reads another variable of the loop gets no
+  condition**, as in `while (i < current.length)` where the loop
+  assigns `current`. Neither does a limit that a call returns, such as
+  the `length` of a `GrowableArray`.
 - **A proposed condition is proved before a proof relies on it**, by
   induction, as a written invariant is. With `i += 2` in `countFound`
   the verifier still proposes `i <= limit`. A turn that begins with
