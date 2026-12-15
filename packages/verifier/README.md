@@ -127,6 +127,12 @@ What it calls a fault depends on the clause:
   program asks whether a value passes. `--verbose` lists each cast as
   proved or not, at the line of the cast, and past a cast the condition
   is known.
+- **A parameter of a refinement type** passes the type's condition, and
+  the function's body is verified with that known: in
+  `function half(n: Positive)`, `n > 0` holds as if the function
+  required it. Nothing is asked at a call, because the type checker
+  accepts only a `Positive` there. A result, a field or an array's
+  element of a refinement type is not yet known to pass the condition.
 - **A `static` clause** is never checked, so it is a fault unless it is
   proved, also when the verifier fails to prove it only for want of
   knowing something. A `static requires` is the exception inside its

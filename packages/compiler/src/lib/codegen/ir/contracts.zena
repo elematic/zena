@@ -101,6 +101,26 @@ export function lowerRefinementChecks(cx: LoweringContext, cast: AsExpression,
 }
 
 /**
+ * In the verifier's compile, what the type of a parameter says of it
+ * (docs/design/refinement-types.md, "The verifier's obligations"):
+ * each of `clauses`, the `where` conditions of the parameter's
+ * refinement type, with `self` standing for `value`, the parameter. A
+ * value of the type passed the conditions when it was made, and the
+ * program does not compute them again here, so a build emits nothing
+ * for a parameter. Each is recorded as a check with no cast
+ * (`IrClauseCheck.cast` is null), which the verifier reads as a fact
+ * of the body and asks nothing about.
+ */
+export function lowerParameterRefinement(cx: LoweringContext,
+    clauses: GrowableArray<ContractClause>, value: i32): void {
+  for (let clause in clauses) {
+    if (!cx.reachable) { return; }
+    bindSelf(cx, clause, value);
+    lowerClause(cx, clause, -1, null);
+  }
+}
+
+/**
  * The answer of a test for a refinement type, as an i32: whether every
  * one of `clauses`, the `where` clauses the checker recorded for the
  * test, is true with `self` standing for `value`. A condition is

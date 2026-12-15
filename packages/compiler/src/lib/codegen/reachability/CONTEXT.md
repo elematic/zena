@@ -328,6 +328,12 @@ dependencies under the clause's node (`checkRefinement`), because the
 walk of a body finds callees through dependency records and not
 through the nodes it visits.
 
+In the verifier's compile a parameter of a refinement type runs the
+conditions too, at its function's entry (`lowerParameterRefinement`),
+and `noteRefinementChecks` does the same for each `Parameter` of a
+body that is walked. A `Parameter` is a site of
+`registerInstantiations` in that compile only.
+
 ## A Library Compile Declares Stand-ins
 
 The verifier's compile of a package (`libraryRoots`) lowers each public

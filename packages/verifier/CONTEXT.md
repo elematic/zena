@@ -90,6 +90,22 @@ the records (`#readClauseChecks`):
   has the cases. The clause is written at the type, so lowering
   records the cast with the check (`IrClauseCheck.cast`), and the
   result is placed at the cast (`ClauseCheck.site`);
+- a `where` clause's check with no cast is what the type of a
+  parameter says. In this compile alone, lowering emits the conditions
+  of each parameter of a refinement type at the function's entry
+  (`lowerParameterRefinement`). Such a check is no `ClauseCheck` and
+  gets no question: the path past it has its condition
+  (`#translateBranch`), as the path past an unmarked `requires` has,
+  since a value has the type only after a cast, a test or the checker
+  found that it passes, and the condition reads nothing that can
+  change. The condition is not granted ("When a failure is a real
+  one"). `Digit`'s condition calls `isBelowTen`. Where that body is
+  not read, a granted condition would make the call's unknown result
+  true for any argument, and `belowTen` would be a fault for
+  `n = 18`, which is no `Digit`. A call in the condition is a call of
+  the body, so a clause that rests on the condition can have the
+  callee's body read. `test-files/refinement-parameters.zena` has the
+  cases. What the condition rests on at a call from a host is #1727;
 - after any other `ensures` or `invariant` the condition is assumed
   where the clause's own boolean variable is true
   (`ClauseCheck.established`), and that variable says "this clause is

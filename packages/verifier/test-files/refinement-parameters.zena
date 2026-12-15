@@ -1,0 +1,88 @@
+// Parameters of a refinement type, verified by test/verify_test.zena.
+// A value of the type passed the type's `where` condition when it was
+// made, by a cast, a test or a literal. So the body of a function may
+// rest on the condition for each of its parameters of the type.
+
+import { div } from 'zena:math';
+import { Digit } from './refinement-declared.zena';
+
+type Positive = i32 where (self > 0);
+type Small = Positive where (self < 100);
+
+/** True of every `Positive`. Nothing in the body says so but the parameter's type. */
+export function isPositive(n: Positive): boolean
+  ensures (result)
+{
+  return n > 0;
+}
+
+/** The divisor is not zero and the quotient is not negative, both from the type. */
+export function half(n: Positive): i32
+  ensures (result >= 0)
+{
+  return div(100, n);
+}
+
+/** False for 1, which is a `Positive`. */
+export function aboveOne(n: Positive): boolean
+  ensures (result)
+{
+  return n > 1;
+}
+
+/** A refinement of a refinement type has the conditions of both. */
+export function inRange(n: Small): boolean
+  ensures (result)
+{
+  return n > 0 && n < 100;
+}
+
+function needsPositive(n: i32)
+  requires (n > 0)
+{
+  return n;
+}
+
+/** What the callee requires of its argument is what the parameter's type says. */
+export function passesOn(n: Positive): i32 {
+  return needsPositive(n);
+}
+
+/** The type of one parameter says nothing of another. */
+export function passesOther(n: Positive, m: i32): i32 {
+  return needsPositive(m);
+}
+
+final class Step {
+  size: Positive;
+
+  /** A constructor's parameter, which has the type of its field. */
+  new(this.size)
+    ensures (this.size > 0);
+
+  /** A method's parameter. */
+  isForward(by: Positive): boolean
+    ensures (result)
+  {
+    return by >= 1;
+  }
+}
+
+/**
+ * The type is declared in another file, where its condition calls a
+ * function that nothing else calls. The clause is what that function's
+ * body computes, and the proof reads the body.
+ */
+export function belowTen(n: Digit): boolean
+  ensures (result)
+{
+  return n < 10;
+}
+
+export function main(): i32 {
+  let step = new Step(2);
+  // A parameter of a function that is not declared at the top level.
+  let twice = (n: Positive) => n + n;
+  let count = if (isPositive(1) && aboveOne(2) && inRange(3) && step.isForward(4)) 1 else 0;
+  return count + passesOn(5) + passesOther(6, 7) + step.size + twice(8);
+}

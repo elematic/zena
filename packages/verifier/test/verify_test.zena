@@ -636,6 +636,51 @@ export let tests = suite('zena-lang:verifier', () => {
     equal(names, ' n result');
   });
 
+  test('a parameter of a refinement type passes the type\'s condition', async () => {
+    let verifier = await verified('refinement-parameters.zena');
+    // `n: Positive`, and nothing else, says `n > 0`.
+    isTrue(resultFor(verifier, 'isPositive').verdict == Verdict.Proved);
+    let half = resultFor(verifier, 'half');
+    isTrue(half.verdict == Verdict.Proved, half.describe());
+    // The conditions of a refinement type and of the one it refines.
+    isTrue(resultFor(verifier, 'inRange').verdict == Verdict.Proved);
+    // A constructor's parameter, and a method's.
+    isTrue(resultFor(verifier, '<constructor>').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'isForward').verdict == Verdict.Proved);
+    // The example that breaks a clause is a value of the type.
+    let aboveOne = resultFor(verifier, 'aboveOne');
+    isTrue(aboveOne.isFault, aboveOne.describe());
+    equal(exampleValue(aboveOne, 'n'), 1 as i64);
+    // What a callee requires of an argument that is such a parameter.
+    let passesOn = callResults(verifier, 'passesOn');
+    equal(passesOn.length, 1);
+    isTrue(passesOn[0].verdict == Verdict.Proved);
+    // The other parameter has no such type.
+    let passesOther = callResults(verifier, 'passesOther');
+    equal(passesOther.length, 1);
+    isTrue(passesOther[0].verdict == Verdict.NotProved);
+    // A condition that calls a function: the proof reads its body.
+    let belowTen = resultFor(verifier, 'belowTen');
+    isTrue(belowTen.verdict == Verdict.Proved, belowTen.describe());
+    equal(belowTen.bodiesRead.length, 1);
+    equal(belowTen.bodiesRead[0], 'isBelowTen');
+    // With the type's file not verified, the body is not read, and what
+    // the condition's call returns is unknown. An argument that breaks
+    // the clause is then not known to be a value of the type, so the
+    // failure is no fault.
+    let alone = await verify(
+      'refinement-parameters.zena', (path) => path.endsWith('refinement-parameters.zena')
+    );
+    let unread = resultFor(alone, 'belowTen');
+    isTrue(unread.verdict == Verdict.NotProved, unread.describe());
+    isFalse(unread.isFault, unread.describe());
+    // Nothing is asked about the type's condition: the file has no cast,
+    // and no result is about a `where` clause.
+    for (let result in verifier.results) {
+      isFalse(result.isCast, result.describe());
+    }
+  });
+
   test('a result knows where its clause is written', async () => {
     let result = resultFor(await verified('ensures.zena'), 'next');
     equal(result.path, 'packages/verifier/test-files/ensures.zena');
