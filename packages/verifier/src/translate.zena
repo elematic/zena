@@ -1353,31 +1353,65 @@ function bothSteps(a: Step, b: Step) {
 }
 
 /**
+ * How many instructions deep the bound of a `Candidate` may be:
+ * `this.items.length - 1` is three deep.
+ */
+let MAX_BOUND_DEPTH = 6;
+
+/**
  * A condition proposed for a loop (`Translator.#loopCandidates`): the
  * loop's variable `variable`, a parameter of its header, is not above a
- * bound, or not below it. The bound is a constant, or the instruction
- * `bound` of a block outside the loop.
+ * bound, or not below it. The bound is the value of the instruction
+ * `bound`, which no turn of the loop changes
+ * (`Translator.#isUnchanging`).
  */
+/**
+ * What the bounds proposed for a loop read (`Translator.#unchanging`)
+ * that something is known about. A bound's instructions come after the
+ * loop's header, and what is known about a length or an object is
+ * granted where an instruction reads it. The condition `i <= limit` has
+ * to hold when the loop is entered, so the header grants the same
+ * (`Translator.#proposeLoopFacts`).
+ */
+final class BoundReads {
+  /** The term of each array's length, which is not negative. */
+  lengths = new GrowableArray<Term>();
+  /**
+   * Each object whose field is read through a value whose type has no
+   * null, with the struct of the read: a constructor made it.
+   */
+  objects = new GrowableArray<ReadObject>();
+
+  addAll(other: BoundReads): void {
+    for (let length in other.lengths) {
+      if (!this.lengths.contains(length)) {
+        this.lengths.push(length);
+      }
+    }
+    for (let read in other.objects) {
+      this.objects.push(read);
+    }
+  }
+}
+
+final class ReadObject {
+  object: Term;
+  struct: WasmStruct;
+
+  new(this.object, this.struct);
+}
+
 final class Candidate {
   variable: i32;
-  /** The instruction that computes the bound, or -1 for a constant. */
   bound: i32;
-  isConstant: boolean;
-  constant: i64;
+  /** The bound's value at the start of a turn (`Translator.#unchanging`). */
+  limit: Term;
   /** Whether the variable is not above the bound. Otherwise it is not below it. */
   isUpper: boolean;
   /** Whether the two are compared as signed numbers. */
   isSigned: boolean;
 
-  new(this.variable, this.bound, this.isConstant, this.constant, this.isUpper, this.isSigned);
-
-  isSameAs(other: Candidate): boolean {
-    return this.variable == other.variable && this.bound == other.bound &&
-      this.isConstant == other.isConstant &&
-      this.constant == other.constant &&
-      this.isUpper == other.isUpper &&
-      this.isSigned == other.isSigned;
-  }
+  new(this.variable, this.bound, this.limit, this.isUpper, this.isSigned);
 }
 
 final class Translator {
@@ -3440,10 +3474,26 @@ final class Translator {
    * body that is read keep unknown variables: the questions would have
    * to be asked for each call of it.
    */
-  #proposeLoopFacts(loop: Loop, reached: Term): Term {
+  #proposeLoopFacts(loop: Loop, header: Term): Term {
     let terms = this.#terms;
+    let reads = new BoundReads();
+    let candidates = this.#loopCandidates(loop, reads);
+    // A length is not negative (`#grantLength`), and a constructor made
+    // an object (`#supposeMade`). Both are granted where an instruction
+    // reads the length or a field of the object, and the loop's test,
+    // which reads them, comes after the header. `i <= values.length` is
+    // true when the loop is entered with `i` 0 only with the first
+    // known, and `i <= this.slots` only with what the constructor
+    // requires of `slots`.
+    var reached = header;
+    for (let length in reads.lengths) {
+      reached = this.#grantLength(reached, length);
+    }
+    for (let read in reads.objects) {
+      reached = this.#supposeMade(reached, read.object, read.struct);
+    }
     var supposing = reached;
-    for (let candidate in this.#loopCandidates(loop)) {
+    for (let candidate in candidates) {
       let holds = this.#candidateTerm(candidate);
       // A variable made for a question (block -1) is the same in every
       // turn of a loop: whether a fact is proved does not change.
@@ -3474,10 +3524,10 @@ final class Translator {
    * - A variable that a turn adds a constant above zero to, or leaves
    *   alone, is not below the value it had when the loop was entered.
    *   For each comparison in the loop between it and a value that no
-   *   turn changes, a constant or a value from outside the loop, it is
-   *   not above that value, signed or unsigned as the comparison is. A
-   *   loop that goes on while `i < limit` and adds one keeps
-   *   `i <= limit`, when it began with it.
+   *   turn changes (`#unchanging`), it is not above that value, signed
+   *   or unsigned as the comparison is. A loop that goes on while
+   *   `i < limit` and adds one keeps `i <= limit`, when it began with
+   *   it.
    * - A variable that a turn subtracts such a constant from, or leaves
    *   alone, gets the same two with "below" and "above" exchanged.
    * - A variable that no turn changes gets all four, and any other
@@ -3500,8 +3550,11 @@ final class Translator {
    * every translation of the body proposes the same conditions in the
    * same order (`Translation.loopFacts`), at most `MAX_LOOP_FACTS` for
    * a loop.
+   *
+   * `reads` gets what the bounds read that the header grants facts
+   * about.
    */
-  #loopCandidates(loop: Loop): GrowableArray<Candidate> {
+  #loopCandidates(loop: Loop, reads: BoundReads): GrowableArray<Candidate> {
     let body = this.#body;
     let found = new GrowableArray<Candidate>();
     let parameters = body.blocks[loop.header].params;
@@ -3527,10 +3580,10 @@ final class Translator {
       if (loop.entryEdgeCount == 1 && step != Step.Unknown) {
         let entered = body.extra[this.#edgeArguments[loop.header][0] + index];
         if (step != Step.Down) {
-          this.#addCandidate(found, loop, parameter, entered, false, true);
+          this.#addCandidate(found, reads, loop, parameter, entered, false, true);
         }
         if (step != Step.Up) {
-          this.#addCandidate(found, loop, parameter, entered, true, true);
+          this.#addCandidate(found, reads, loop, parameter, entered, true, true);
         }
       }
     }
@@ -3567,10 +3620,10 @@ final class Translator {
           continue;
         }
         if (step != Step.Down) {
-          this.#addCandidate(found, loop, variable, other, true, isSigned);
+          this.#addCandidate(found, reads, loop, variable, other, true, isSigned);
         }
         if (step != Step.Up) {
-          this.#addCandidate(found, loop, variable, other, false, isSigned);
+          this.#addCandidate(found, reads, loop, variable, other, false, isSigned);
         }
       }
     }
@@ -3702,61 +3755,206 @@ final class Translator {
    * is added when a turn of the loop can change `bound`, when the
    * condition is there already, or when the loop has enough.
    *
-   * No turn changes a constant, or an integer that a block outside the
-   * loop computes.
+   * `reads` gets what the bound reads, when the condition is added.
    */
   #addCandidate(
     found: GrowableArray<Candidate>,
+    reads: BoundReads,
     loop: Loop,
     variable: i32,
     bound: i32,
     isUpper: boolean,
     isSigned: boolean,
   ): void {
-    let body = this.#body;
-    var isConstant = false;
-    var constant: i64 = 0;
-    if (let (true, value) = this.#constantOf(bound)) {
-      isConstant = true;
-      constant = value;
-    } else {
-      let type = body.resultType(bound);
+    let type = this.#body.resultType(bound);
+    if (found.length >= MAX_LOOP_FACTS || integerWidth(type) == 0 || isReferenceType(type)) {
+      return;
+    }
+    for (let other in found) {
       if (
-        loop.isMember[this.#definingBlock[bound]] || integerWidth(type) == 0 ||
-        isReferenceType(type)
+        other.variable == variable && other.isUpper == isUpper && other.isSigned == isSigned &&
+        this.#isSameValue(loop, other.bound, bound, 0)
       ) {
         return;
       }
     }
-    // Two instructions for one constant are one bound.
-    let candidate = new Candidate(
-      variable, if (isConstant) -1 else bound, isConstant, constant, isUpper, isSigned
-    );
-    if (found.length >= MAX_LOOP_FACTS) {
-      return;
+    let read = new BoundReads();
+    if (let (true, limit) = this.#unchanging(loop, bound, 0, read)) {
+      found.push(new Candidate(variable, bound, limit, isUpper, isSigned));
+      reads.addAll(read);
     }
-    for (let other in found) {
-      if (other.isSameAs(candidate)) {
-        return;
-      }
-    }
-    found.push(candidate);
   }
 
   /**
-   * The condition `candidate` as a term. A constant written in the loop
-   * is an instruction of one of its blocks, which the walk has not
-   * reached when the loop's header is translated, so a constant's term
-   * is made here.
+   * The value of the instruction `value` at the start of a turn of
+   * `loop`, when no turn changes that value, as far as the instructions
+   * show. Such a value is one of these:
+   *
+   * - a constant;
+   * - a value that a block outside the loop computes;
+   * - the length of an array that is such a value;
+   * - a field without `var` of an object that is such a value, or a
+   *   module variable that cannot change (`canChange`);
+   * - a sum, a difference or a product of two such values.
+   *
+   * So the test `i < this.items.length - 1`, which the loop computes
+   * again in each turn, gives the bound `this.items.length - 1` when
+   * `items` has no `var`.
+   *
+   * The walk has not reached the loop's instructions when the header is
+   * translated, so they have no terms yet, and the term is made here
+   * from the header's heap. It is the term that the walk makes for the
+   * instruction later: an array's lengths and a field without `var` are
+   * one array for the whole body.
+   *
+   * A value that is not of these kinds gets no bound. No proof rests on
+   * that: a condition with any bound is proved before it is used. A
+   * field with `var` is left out though a loop that does not assign it
+   * leaves it alone. Which fields a loop may assign depends on which
+   * callees' bodies the translation reads (`#loopWrites`), and every
+   * translation of a body has to propose the same conditions.
+   *
+   * `reads` gets each length and each object that is read.
    */
+  #unchanging(
+    loop: Loop, value: i32, depth: i32, reads: BoundReads,
+  ): inline (true, Term) | (false, _) {
+    let body = this.#body;
+    let terms = this.#terms;
+    let type = body.resultType(value);
+    let width = termWidth(type);
+    if (width == 0) {
+      return (false, _);
+    }
+    if (let (true, constant) = this.#constantOf(value)) {
+      return (true, terms.bitVectorConstant(constant, width));
+    }
+    if (!loop.isMember[this.#definingBlock[value]]) {
+      return (true, this.#termOf(value));
+    }
+    // An open operation's instructions get no terms (`Sites`).
+    if (depth >= MAX_BOUND_DEPTH || this.#sites.kinds[value] != SiteKind.None) {
+      return (false, _);
+    }
+    let op = body.op(value);
+    if (op == IrOp.array_len) {
+      let array = body.a[value];
+      if (this.#isReference(array)) {
+        if (let (true, reference) = this.#unchanging(loop, array, depth + 1, reads)) {
+          let length = terms.select(this.#lengthsArray(), reference);
+          reads.lengths.push(length);
+          return (true, length);
+        }
+      }
+      return (false, _);
+    }
+    if (op == IrOp.struct_get) {
+      let receiver = body.a[value];
+      let field = fieldOf(body, value);
+      if (
+        field == null || field.isMutable || width != termWidth(field.type) ||
+        !this.#isReference(receiver)
+      ) {
+        return (false, _);
+      }
+      if (let (true, number) = this.#fieldNumbers.get(field)) {
+        if (let (true, object) = this.#unchanging(loop, receiver, depth + 1, reads)) {
+          let owner = ownerOf(body, value);
+          if (owner != null && body.resultType(receiver) is ValTypeRef) {
+            reads.objects.push(new ReadObject(object, owner));
+          }
+          return (true, terms.select(this.#heap[number], object));
+        }
+      }
+      return (false, _);
+    }
+    if (op == IrOp.global_get) {
+      let global = globalOf(body, value);
+      if (global == null || canChange(global) || width != termWidth(global.type)) {
+        return (false, _);
+      }
+      return (true, this.#immutableGlobal(global));
+    }
+    let operation = operationOf(op);
+    if (
+      operation != Operation.Add && operation != Operation.Subtract &&
+      operation != Operation.Multiply
+    ) {
+      return (false, _);
+    }
+    if (let (true, a) = this.#unchanging(loop, body.a[value], depth + 1, reads)) {
+      if (let (true, b) = this.#unchanging(loop, body.b[value], depth + 1, reads)) {
+        return (
+          true,
+          if (operation == Operation.Add) {
+            terms.add(a, b)
+          } else if (operation == Operation.Subtract) {
+            terms.subtract(a, b)
+          } else {
+            terms.multiply(a, b)
+          },
+        );
+      }
+    }
+    return (false, _);
+  }
+
+  /**
+   * Whether the instructions `a` and `b` are one bound for `loop`: one
+   * instruction, two constants that are equal, or two instructions of
+   * the loop that compute a value in the same way from operands that
+   * are one bound. The test `i < values.length` and an
+   * `if (i < values.length)` in the loop's body read the length with
+   * two instructions, and give one condition.
+   *
+   * This is asked of the instructions and not of their terms, so that
+   * every translation of a body proposes the same conditions
+   * (`#loopCandidates`).
+   */
+  #isSameValue(loop: Loop, a: i32, b: i32, depth: i32): boolean {
+    if (a == b) {
+      return true;
+    }
+    let body = this.#body;
+    if (let (true, left) = this.#constantOf(a)) {
+      if (let (true, right) = this.#constantOf(b)) {
+        return left == right && this.#widthOf(a) == this.#widthOf(b);
+      }
+      return false;
+    }
+    let op = body.op(a);
+    if (
+      depth >= MAX_BOUND_DEPTH || op != body.op(b) || !loop.isMember[this.#definingBlock[a]] ||
+      !loop.isMember[this.#definingBlock[b]]
+    ) {
+      return false;
+    }
+    if (op == IrOp.array_len) {
+      return this.#isSameValue(loop, body.a[a], body.a[b], depth + 1);
+    }
+    if (op == IrOp.struct_get) {
+      let field = fieldOf(body, a);
+      return field != null && field === fieldOf(body, b) &&
+        this.#isSameValue(loop, body.a[a], body.a[b], depth + 1);
+    }
+    if (op == IrOp.global_get) {
+      let global = globalOf(body, a);
+      return global != null && global === globalOf(body, b);
+    }
+    let operation = operationOf(op);
+    return (
+        operation == Operation.Add || operation == Operation.Subtract ||
+        operation == Operation.Multiply
+      ) &&
+      this.#isSameValue(loop, body.a[a], body.a[b], depth + 1) &&
+      this.#isSameValue(loop, body.b[a], body.b[b], depth + 1);
+  }
+
+  /** The condition `candidate` as a term. */
   #candidateTerm(candidate: Candidate): Term {
     let terms = this.#terms;
     let variable = this.#bitsOf(candidate.variable);
-    let bound = if (candidate.isConstant) {
-      terms.bitVectorConstant(candidate.constant, this.#widthOf(candidate.variable))
-    } else {
-      this.#bitsOf(candidate.bound)
-    };
+    let bound = candidate.limit;
     if (candidate.isSigned) {
       return if (candidate.isUpper) {
         terms.signedLessOrEqual(variable, bound)
@@ -5073,6 +5271,11 @@ final class Translator {
     );
   }
 
+  /** The length of the array that the value `array` is. */
+  #lengthOf(array: i32): Term requires (this.#isReference(array)) {
+    return this.#terms.select(this.#lengthsArray(), this.#referenceOf(array));
+  }
+
   /**
    * An array's length: the element at the array of the array of lengths,
    * which nothing changes.
@@ -5082,9 +5285,8 @@ final class Translator {
     if (!this.#isReference(array)) {
       return reached;
     }
-    let terms = this.#terms;
     let reference = this.#referenceOf(array);
-    let length = terms.select(this.#lengthsArray(), reference);
+    let length = this.#lengthOf(array);
     this.#bits[inst] = length;
     // A read through null traps, so past it the array is not null.
     return this.#grantLength(

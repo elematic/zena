@@ -240,7 +240,134 @@ export function sumOfOnesFound(count: i32): i32
   return sum;
 }
 
+// The loop's test reads the length again in each turn. No turn changes
+// the length of an array, so `i <= values.length` is proposed as
+// `i <= limit` is in `countFound`.
+export function lengthFound(values: FixedArray<i32>): i32
+  ensures (result == values.length)
+{
+  var i = 0;
+  while (i < values.length) {
+    i += 1;
+  }
+  return i;
+}
+
+// The same for a `for` loop.
+export function forLengthFound(values: FixedArray<i32>): i32
+  ensures (result == values.length)
+{
+  var i = 0;
+  for (; i < values.length; i += 1) {}
+  return i;
+}
+
+// A turn can make `values` another array, so its length is not a value
+// that no turn changes. The clause is false: with `other` the longer
+// array, `i` ends at `other.length`.
+export function otherLengthFound(values: FixedArray<i32>, other: FixedArray<i32>): i32
+  ensures (result == values.length)
+{
+  var current = values;
+  var i = 0;
+  while (i < current.length) {
+    current = other;
+    i += 1;
+  }
+  return i;
+}
+
+// The bound is any value that no turn changes, however the loop
+// computes it. Here the test computes `values.length - 1` in each turn.
+export function belowLastFound(values: FixedArray<i32>): i32
+  requires (values.length > 0)
+  ensures (result == values.length - 1)
+{
+  var i = 0;
+  while (i < values.length - 1) {
+    i += 1;
+  }
+  return i;
+}
+
+let LIMIT = 10;
+
+// A module variable that cannot change.
+export function limitFound(): i32
+  ensures (result == LIMIT)
+{
+  var i = 0;
+  while (i < LIMIT) {
+    i += 1;
+  }
+  return i;
+}
+
+final class Shelf {
+  slots: i32;
+  items: FixedArray<i32>;
+  var used: i32;
+
+  new(this.slots, this.items, this.used) requires (slots >= 0);
+
+  use(): void {
+    this.used += 1;
+  }
+
+  // A field without `var`. That it is not negative is known from the
+  // constructor, where the loop's test reads the field.
+  slotsFound(): i32
+    ensures (result == this.slots)
+  {
+    var i = 0;
+    while (i < this.slots) {
+      i += 1;
+    }
+    return i;
+  }
+
+  // The length of an array in a field without `var`, and a product.
+  twiceItemsFound(): i32
+    requires (this.items.length < 1000)
+    ensures (result == this.items.length * 2)
+  {
+    var i = 0;
+    while (i < this.items.length * 2) {
+      i += 1;
+    }
+    return i;
+  }
+
+  // A field with `var` is no bound, though this loop does not assign
+  // it. The clause is true, and needs `invariant (i <= this.used)`.
+  usedFound(): i32
+    requires (this.used >= 0)
+    ensures (result == this.used)
+  {
+    var i = 0;
+    while (i < this.used) {
+      i += 1;
+    }
+    return i;
+  }
+
+  // A turn changes `step`, so `this.slots - step` is no bound. The
+  // clause is false for a shelf of three slots: `i` ends at 2.
+  steppedFound(): i32
+    ensures (result == this.slots)
+  {
+    var i = 0;
+    var step = 0;
+    while (i < this.slots - step) {
+      i += 1;
+      step = 1;
+    }
+    return i;
+  }
+}
+
 export function main(): i32 {
+  let shelf = new Shelf(3, new FixedArray<i32>(2, 0), 1);
   return countExactly(3) + sumOfOnes(3) + countByTwos(4) + startsTooHigh(3) + sampled(2) +
     quotient(7, 2) +
     countWithDebugInvariant(3) +
@@ -254,5 +381,14 @@ export function main(): i32 {
     rangeIndexesFound(3) +
     nestedFound(2, 2) +
     tallyFound(2, 2) +
-    sumOfOnesFound(3);
+    sumOfOnesFound(3) +
+    lengthFound(new FixedArray<i32>(3, 0)) +
+    forLengthFound(new FixedArray<i32>(3, 0)) +
+    otherLengthFound(new FixedArray<i32>(3, 0), new FixedArray<i32>(4, 0)) +
+    belowLastFound(new FixedArray<i32>(3, 0)) +
+    limitFound() +
+    shelf.slotsFound() +
+    shelf.twiceItemsFound() +
+    shelf.usedFound() +
+    shelf.steppedFound();
 }
