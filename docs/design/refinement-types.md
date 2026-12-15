@@ -288,7 +288,9 @@ at the declaration, naming the path.
   `(wide as i32) as Positive`, and the error says so. A cast from a
   supertype of the base (`anyValue as NonEmpty`) is not built: it would
   be the cast to the base and then the check. `r as Base` is a no-op
-  and the lint reports it as unnecessary, as it does for an upcast. A
+  and the lint reports it as unnecessary, as it does for an upcast. It
+  does not report `8080 as Port` or `let port: Port = 8080`, where the
+  cast or the annotation is what gives the literal the type. A
   cast whose target only mentions a refinement
   (`xs as ImmutableArray<Positive>`) is an error, since it would check
   nothing.
