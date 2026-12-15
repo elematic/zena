@@ -69,6 +69,12 @@ export interface ZenaImports {
    */
   importedStringConstants?: string;
   /**
+   * Enable the `wasm:js-prototypes` builtin (`js-prototypes`) when compiling
+   * modules built with `--js-prototypes`. Exported class constructors are
+   * attached to `instance.exports` as well as `createImports().constructors`.
+   */
+  jsPrototypes?: boolean;
+  /**
    * Promise-returning host functions, exposed to Zena as async imports
    * (async.md §4, Level 2). Keyed by import module, then by name.
    *
@@ -1203,6 +1209,8 @@ export interface ZenaImportObject {
   attach(exports: WebAssembly.Exports): void;
   /** The last Error `env.captureStackTrace` made, which `toError` reports. */
   readonly lastError: Error | null;
+  /** Constructors populated by `wasm:js-prototypes` `configureAll` (`env.constructors`). */
+  readonly constructors: Record<string, unknown>;
 }
 
 /**
@@ -1226,7 +1234,15 @@ export function createImports(userImports: ZenaImports = {}): ZenaImportObject {
   let lastCapturedError: Error | null = null;
 
   let writeString: ((s: string) => unknown) | null = null;
+  const constructors: Record<string, unknown> = {};
+  const protos = new Proxy(
+    {},
+    {
+      get: () => ({}),
+    },
+  );
   const envImports = {
+    constructors,
     getStackTrace: () => {
       if (!writeString && instanceExports) {
         try {
@@ -1298,6 +1314,7 @@ export function createImports(userImports: ZenaImports = {}): ZenaImportObject {
   const promiseHost = createPromiseHost(() => instanceExports, pending);
   const defaultImports: Record<string, Record<string, unknown>> = {
     env: envImports,
+    protos,
     console: createConsoleImports(() => instanceExports),
     time: timeHost.imports,
     js: promiseHost.imports,
@@ -1319,6 +1336,7 @@ export function createImports(userImports: ZenaImports = {}): ZenaImportObject {
     web: _web,
     // Read by `instantiate` when it compiles; not an import module.
     importedStringConstants: _importedStringConstants,
+    jsPrototypes: _jsPrototypes,
     ...plainUserImports
   } = userImports;
   const imports: Record<string, Record<string, unknown>> = {
@@ -1384,6 +1402,7 @@ export function createImports(userImports: ZenaImports = {}): ZenaImportObject {
     get lastError() {
       return lastCapturedError;
     },
+    constructors,
   };
 }
 
@@ -1450,6 +1469,11 @@ export async function instantiate(
         wrapped[key] = value;
       }
     }
+    for (const [key, value] of Object.entries(zena.constructors)) {
+      if (!(key in wrapped)) {
+        wrapped[key] = value;
+      }
+    }
     return wrapped as WebAssembly.Exports;
   };
 
@@ -1469,8 +1493,12 @@ export async function instantiate(
     return instance;
   }
 
+  const builtins = userImports.jsPrototypes
+    ? ['js-string', 'js-prototypes']
+    : ['js-string'];
   const module = await WebAssembly.compile(wasm, {
     ...compileOptions,
+    builtins,
     importedStringConstants: userImports.importedStringConstants ?? '_',
   });
   const instance = await WebAssembly.instantiate(module, zena.imports);

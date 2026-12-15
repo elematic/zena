@@ -68,6 +68,7 @@ import { runSpecialize } from './ir/specialize.zena';
 import { pruneTypes } from './ir/typeprune.zena';
 import { eliminateDeadFields, removeEmptyCalls } from './ir/deadfields.zena';
 import { lowerCustomDescriptors } from './ir/custom-descriptors.zena';
+import { addJsPrototypeHarvestRoots, lowerJsPrototypes } from './ir/js-prototypes.zena';
 import { eliminateDeadSlots } from './ir/deadslots.zena';
 import { printIr } from './ir/printer.zena';
 import { IrCfg } from './ir/cfg.zena';
@@ -165,6 +166,12 @@ export final class ModuleGenerator {
    * not implement the proposal yet.
    */
   var customDescriptors = false;
+
+  /**
+   * Expose entry-module exported classes as JS classes with prototypes via
+   * `wasm:js-prototypes` (`configureAll`). Implies `customDescriptors`.
+   */
+  var jsPrototypes = false;
 
   /**
    * Make the bodies of a generic class's methods from one template per
@@ -507,6 +514,10 @@ export final class ModuleGenerator {
     wasm.target = this.target;
     wasm.program = this.program;
     wasm.wideArithmetic = this.wideArithmetic;
+    wasm.jsPrototypes = this.jsPrototypes;
+    if (this.jsPrototypes) {
+      this.customDescriptors = true;
+    }
     wasm.debugContracts = this.debugContracts;
     wasm.importedStringConstants = this.importedStringConstants;
     let sink = this.loweredBodySink;
@@ -973,6 +984,9 @@ export final class ModuleGenerator {
     for (let e in functionExports) {
       roots.push(e.func);
     }
+    if (this.jsPrototypes) {
+      addJsPrototypeHarvestRoots(wasm, roots);
+    }
     if (this.optLevel >= 2) {
       let tLoop = performance.start("codegen-optimize-loop");
       let devirtCx = new DevirtContext(wasm, bodies);
@@ -1184,6 +1198,11 @@ export final class ModuleGenerator {
     } else {
       0
     };
+    let jsPrototypeCount = if (this.jsPrototypes) {
+      lowerJsPrototypes(wasm, bodies)
+    } else {
+      0
+    };
 
     // With the dead functions and globals gone, the types only they
     // named go too. Emission reads type indices off the objects, so
@@ -1195,7 +1214,7 @@ export final class ModuleGenerator {
     if (this.optLevel >= 1) {
       zirTypesRemoved = pruneTypes(wasm, bodies);
       wasm.layoutTypes();
-    } else if (customDescriptorPairs > 0) {
+    } else if (customDescriptorPairs > 0 || jsPrototypeCount > 0) {
       wasm.layoutTypes();
     }
 
