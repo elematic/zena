@@ -439,10 +439,94 @@ final class Shelf {
     }
     return i;
   }
+
+  capacity(): i32
+    ensures (result >= 0)
+  {
+    return this.slots;
+  }
+
+  count(): i32 {
+    return this.slots;
+  }
+
+  // What a call returns is the bound. `capacity` ensures that its
+  // result is not negative, so `i <= this.capacity()` is true when the
+  // loop begins.
+  capacityFound(): i32
+    ensures (result == this.capacity())
+  {
+    var i = 0;
+    while (i < this.capacity()) {
+      i += 1;
+    }
+    return i;
+  }
+
+  // `count` says nothing of its result. Its body would show that the
+  // result is not negative, but a condition is asked about before any
+  // body is read, and one that is dropped stays dropped. The clause is
+  // true and not proved.
+  countedFound(): i32
+    ensures (result == this.count())
+  {
+    var i = 0;
+    while (i < this.count()) {
+      i += 1;
+    }
+    return i;
+  }
+}
+
+// The length of a `GrowableArray` is what a getter returns. No turn
+// writes what the getter reads, so its call returns the same in every
+// turn, and that is the bound. Nothing says that the getter's result is
+// not negative, so the function requires it: `i <= values.length` is
+// otherwise not known to be true when the loop begins.
+export function growableFound(values: GrowableArray<i32>): i32
+  requires (values.length >= 0)
+  ensures (result == values.length)
+{
+  var i = 0;
+  while (i < values.length) {
+    i += 1;
+  }
+  return i;
+}
+
+// A turn appends to another array, which may be the same one, so the
+// getter's result is not known to be the same in the next turn. The
+// clause is true and not proved.
+export function copiedFound(values: GrowableArray<i32>, copy: GrowableArray<i32>): i32
+  ensures (result == values.length)
+{
+  var i = 0;
+  while (i < values.length) {
+    copy.push(i);
+    i += 1;
+  }
+  return i;
+}
+
+// A turn removes an element, so the getter returns another length in
+// the next turn. The clause is false: with three elements `i` ends at
+// 2 and the length at 1.
+export function poppedFound(values: GrowableArray<i32>): i32
+  requires (values.length >= 0)
+  ensures (result == values.length)
+{
+  var i = 0;
+  while (i < values.length) {
+    values.pop();
+    i += 1;
+  }
+  return i;
 }
 
 export function main(): i32 {
   let shelf = new Shelf(3, new FixedArray<i32>(2, 0), 1);
+  let grown = new GrowableArray<i32>();
+  grown.push(1);
   return countExactly(3) + sumOfOnes(3) + countByTwos(4) + startsTooHigh(3) + sampled(2) +
     quotient(7, 2) +
     countWithDebugInvariant(3) +
@@ -470,5 +554,10 @@ export function main(): i32 {
     shelf.raisedFound(2) +
     shelf.drainedFound() +
     shelf.otherUsedFound(shelf) +
-    spentFound();
+    spentFound() +
+    growableFound(grown) +
+    copiedFound(grown, new GrowableArray<i32>()) +
+    poppedFound(grown) +
+    shelf.capacityFound() +
+    shelf.countedFound();
 }

@@ -1291,6 +1291,8 @@ final class Loop {
   heapSlots = new GrowableArray<i32>();
   /** How many of the header's edges enter the loop. The others come back to it. */
   var entryEdgeCount = 0;
+  /** A block outside the loop with an edge to the header, or -1 before one is translated. */
+  var enteredFrom = -1;
 
   new(this.header, this.isMember);
 }
@@ -2436,6 +2438,12 @@ final class Translator {
     this.#edgeConditions[target].push(condition);
     this.#edgeArguments[target].push(argumentStart);
     this.#edgeHeaps[target].push(if (forgets) this.#forgottenHeap() else this.#heap);
+    if (this.#isLoopHeader[target]) {
+      let loop = this.#loopOf(target);
+      if (!loop.isMember[this.#block]) {
+        loop.enteredFrom = this.#block;
+      }
+    }
   }
 
   /**
@@ -2767,33 +2775,42 @@ final class Translator {
       }
       inputs.push(term);
     }
+    return if (this.#addStateTo(inputs, state)) inputs else null;
+  }
+
+  /**
+   * Adds to `inputs` what each field, module variable and array type of
+   * `state` holds where the walk has got to. False when some of the
+   * state has no place in the heap, and `inputs` is then of no use.
+   */
+  #addStateTo(inputs: GrowableArray<Term>, state: StateSet): boolean {
     for (let places in state.fields) {
       if (let (true, number) = this.#fieldNumbers.get(places.field)) {
         inputs.push(this.#heap[number]);
       } else {
-        return null;
+        return false;
       }
     }
     for (let global in state.globals) {
       if (let (true, number) = this.#globalNumbers.get(global)) {
         inputs.push(this.#heap[this.#slotOf(number)]);
       } else {
-        return null;
+        return false;
       }
     }
     if (state.elements.firstCause != null) {
       if (state.hasUnknownElementType) {
-        return null;
+        return false;
       }
       for (let array in state.elementTypes) {
         if (let (true, number) = this.#arrayNumbers.get(array)) {
           inputs.push(this.#heap[this.#elementSlotOf(number)]);
         } else {
-          return null;
+          return false;
         }
       }
     }
-    return inputs;
+    return true;
   }
 
   #addField(field: WasmField): void {
@@ -3882,6 +3899,9 @@ final class Translator {
       }
       return (false, _);
     }
+    if (op == IrOp.call) {
+      return this.#resultAtHeader(loop, value, depth, reads);
+    }
     let operation = operationOf(op);
     if (
       operation != Operation.Add && operation != Operation.Subtract &&
@@ -3904,6 +3924,82 @@ final class Translator {
       }
     }
     return (false, _);
+  }
+
+  /**
+   * What the call `inst`, an instruction of `loop`, would return if it
+   * were made at the top of the loop, for a callee whose calls with the
+   * same arguments and state have one result (`SameResults`).
+   *
+   * The term is the one a call with these inputs has in the table, and
+   * a new variable when there is none. The call's own instruction finds
+   * that variable when the walk gets to it with the same inputs, which
+   * is when nothing between the header and the call writes what the
+   * callee reads.
+   *
+   * The variable is made as one of the block the loop is entered from
+   * when no input has a variable of the loop in it. A question about
+   * the end of a turn then leaves it as it is (`#afterEdge`): the call
+   * has the same inputs at the top of every turn, so it returns the
+   * same there. With an input that a turn can change, such as the array
+   * of a field that the loop may write, the variable is one of the
+   * header, and stands for another value in each turn.
+   *
+   * Whether there is a term is read off the instructions and the
+   * callee, so that every translation of a body proposes the same
+   * conditions (`#loopCandidates`). Where the inputs cannot be listed,
+   * the term is a variable of the header that nothing else has.
+   */
+  #resultAtHeader(
+    loop: Loop, inst: i32, depth: i32, reads: BoundReads,
+  ): inline (true, Term) | (false, _) {
+    let body = this.#body;
+    let terms = this.#terms;
+    let callee = this.#calleeOf(inst);
+    let width = this.#widthOf(inst);
+    if (callee == null || width == 0 || this.#isReference(inst)) {
+      return (false, _);
+    }
+    let state = this.#stateOfResult(callee);
+    if (state == null) {
+      return (false, _);
+    }
+    let results = this.#sameResults;
+    let inputs = new GrowableArray<Term>();
+    var isListed = true;
+    // A call's operands are `[count, argument…]`.
+    let start = body.a[inst];
+    for (var index = 0; index < body.extra[start]; index += 1) {
+      let argument = body.extra[start + 1 + index];
+      if (let (true, term) = this.#unchanging(loop, argument, depth + 1, reads)) {
+        if (this.#isReference(argument) && results.twoValued.has(term as i32)) {
+          isListed = false;
+        }
+        inputs.push(term);
+      } else {
+        return (false, _);
+      }
+    }
+    isListed = isListed && this.#addStateTo(inputs, state);
+    let name = `%${inst} at %${loop.header}`;
+    if (!isListed) {
+      return (true, this.#unknown(name, Sort.bitVector(width), loop.header));
+    }
+    if (let (true, earlier) = results.find(callee, inputs)) {
+      return (true, earlier);
+    }
+    var block = loop.enteredFrom;
+    for (let input in inputs) {
+      for (let variable in terms.variablesIn(input)) {
+        let made = this.#variableBlocks[terms.variableNumber(variable)];
+        if (made >= 0 && loop.isMember[made]) {
+          block = loop.header;
+        }
+      }
+    }
+    let result = this.#unknown(name, Sort.bitVector(width), block);
+    results.keep(callee, inputs, result);
+    return (true, result);
   }
 
   /**
@@ -3947,6 +4043,21 @@ final class Translator {
     if (op == IrOp.global_get) {
       let global = globalOf(body, a);
       return global != null && global === globalOf(body, b);
+    }
+    if (op == IrOp.call) {
+      let callee = this.#calleeOf(a);
+      let start = body.a[a];
+      let otherStart = body.a[b];
+      let count = body.extra[start];
+      if (callee == null || callee !== this.#calleeOf(b) || count != body.extra[otherStart]) {
+        return false;
+      }
+      for (var index = 1; index <= count; index += 1) {
+        if (!this.#isSameValue(loop, body.extra[start + index], body.extra[otherStart + index], depth + 1)) {
+          return false;
+        }
+      }
+      return true;
     }
     let operation = operationOf(op);
     return (
