@@ -58,6 +58,8 @@ export final class CompileRequest {
   var compactImports = false;
   /** Lower class vtables into Custom Descriptors; see `CompileFileOptions.customDescriptors`. */
   var customDescriptors = false;
+  /** Expose exported classes as JS classes via `wasm:js-prototypes`; see `CompileFileOptions.jsPrototypes`. */
+  var jsPrototypes = false;
   /** Compile a test suite, giving it a `main` that runs `tests`. */
   var testMode = false;
   /** Print the compiler's phase timings. */
@@ -137,6 +139,7 @@ export async function compileBatch(
       req.importedStringConstants = template.importedStringConstants;
       req.compactImports = template.compactImports;
       req.customDescriptors = template.customDescriptors;
+      req.jsPrototypes = template.jsPrototypes;
       req.testMode = template.testMode;
       req.time = template.time;
       await compileWith(compiler, req, options, out, quiet);
@@ -152,6 +155,7 @@ export async function compileBatch(
   firstReq.importedStringConstants = template.importedStringConstants;
   firstReq.compactImports = template.compactImports;
   firstReq.customDescriptors = template.customDescriptors;
+  firstReq.jsPrototypes = template.jsPrototypes;
   firstReq.testMode = template.testMode;
   firstReq.time = template.time;
   let session = await openCompileSession(
@@ -372,6 +376,7 @@ async function compileFileOptions(
     runtimeMemoryPath: runtimeMemory,
     compactImports: request.compactImports,
     customDescriptors: request.customDescriptors,
+    jsPrototypes: request.jsPrototypes,
   };
   let stringConstants = request.importedStringConstants;
   return if (stringConstants == null) {
@@ -433,6 +438,9 @@ async function compileWith(
   }
   if (request.customDescriptors) {
     args.push('--custom-descriptors');
+  }
+  if (request.jsPrototypes) {
+    args.push('--js-prototypes');
   }
   let outDir = dirname(out.value);
   // Flags reach the compiler as environment variables: the checked-in
@@ -770,6 +778,7 @@ async function cacheKey(
   sb.append(`strings=${request.importedStringConstants ?? ''}\n`);
   sb.append(`compact=${request.compactImports}\n`);
   sb.append(`customDescriptors=${request.customDescriptors || envSet('ZENA_CUSTOM_DESCRIPTORS')}\n`);
+  sb.append(`jsPrototypes=${request.jsPrototypes || envSet('ZENA_JS_PROTOTYPES')}\n`);
   sb.append(`wide=${envSet('ZENA_WIDE_ARITHMETIC')}\n`);
   sb.append('compiler=');
   sb.append(compilerHash);
@@ -923,7 +932,7 @@ export async function compilerFingerprint(
     resolveUserPath(getEnv('ZENA_COMPILER_WASM') ?? defaultCli).value;
   let stdlibRoot = stdlibDir().value;
   let flagsKey =
-    `debug=${options.debug} opt=${optLevelText(options)} wide=${envSet('ZENA_WIDE_ARITHMETIC')} desc=${envSet('ZENA_CUSTOM_DESCRIPTORS')}`;
+    `debug=${options.debug} opt=${optLevelText(options)} wide=${envSet('ZENA_WIDE_ARITHMETIC')} desc=${envSet('ZENA_CUSTOM_DESCRIPTORS')} jsproto=${envSet('ZENA_JS_PROTOTYPES')}`;
 
   let globOpts = new GlobOptions();
   globOpts.cwd = stdlibDir();

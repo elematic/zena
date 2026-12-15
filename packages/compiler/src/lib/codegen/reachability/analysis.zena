@@ -1557,6 +1557,20 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       if (isRootLibrary) {
         this.#rootLibraryClasses(unit, rootsEverything);
         this.#rootReexports(unit);
+      } else if (isEntry && this.wasm.jsPrototypes) {
+        for (let stmt in unit.ast.body) {
+          if (stmt is ClassDeclaration && stmt.exported && !stmt.isExtension) {
+            let tps = stmt.typeParameters;
+            if (tps != null && tps.length > 0) {
+              continue;
+            }
+            let ct = this.getClassDeclType(stmt, model);
+            if (ct != null) {
+              this.#rootClass(stmt, model, false);
+              this.wasm.jsExportedClasses.push(ct);
+            }
+          }
+        }
       }
       let gKeys = model.globalDeclarations.keys();
       for (let id in gKeys) {

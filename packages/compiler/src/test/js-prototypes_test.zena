@@ -1,0 +1,71 @@
+/**
+ * `jsPrototypes` exposes entry-module exported classes as JavaScript classes
+ * with prototypes via `wasm:js-prototypes` (`configureAll`).
+ */
+
+import { suite, test } from 'zena:test';
+import { equal, isTrue } from 'zena:assert';
+import { readFile } from 'zena:fs';
+import { compileFile } from '../lib/compile-file.zena';
+import { stdlibRoot } from './test-utils.zena';
+
+let entry = 'examples/js-prototypes/shapes.zena';
+
+export let tests = suite('js prototypes', () => {
+  test('emits prototype descriptors, imports, and configureAll start call', async (ctx) => {
+    let outPath = 'packages/compiler/out/js-prototypes-test.wat';
+    equal(
+      await compileFile({
+        entry,
+        outPath,
+        target: 'zena-js',
+        stdlibRoot,
+        jsPrototypes: true,
+      }),
+      0,
+    );
+    let text = await readFile(outPath);
+
+    // Custom descriptor clauses and exact vtable globals.
+    isTrue(text.contains('(descriptor '));
+    isTrue(text.contains('(describes '));
+    isTrue(text.contains('(global (ref (exact '));
+    isTrue(text.contains('struct.new_desc '));
+
+    // Prototype imports, constructors global, and wasm:js-prototypes builtin.
+    isTrue(text.contains('(import "protos" "Point" (global '));
+    isTrue(text.contains('(import "protos" "Counter" (global '));
+    isTrue(text.contains('(import "protos" "Shape" (global '));
+    isTrue(text.contains('(import "protos" "Circle" (global '));
+    isTrue(text.contains('(import "protos" "Rectangle" (global '));
+    isTrue(text.contains('(import "env" "constructors" (global externref))'));
+    isTrue(text.contains('(import "wasm:js-prototypes" "configureAll"'));
+    isTrue(text.contains('(start '));
+    isTrue(text.contains('call $configureAll'));
+  });
+
+  test('--js-prototypes is refused on non-JS targets', async (ctx) => {
+    let coreOut = 'packages/compiler/out/js-prototypes-core.wat';
+    equal(
+      await compileFile({
+        entry,
+        outPath: coreOut,
+        target: 'core',
+        stdlibRoot,
+        jsPrototypes: true,
+      }),
+      1,
+    );
+    let compOut = 'packages/compiler/out/js-prototypes-component.wat';
+    equal(
+      await compileFile({
+        entry,
+        outPath: compOut,
+        target: 'zena-component',
+        stdlibRoot,
+        jsPrototypes: true,
+      }),
+      1,
+    );
+  });
+});

@@ -35,6 +35,7 @@
 import { HashMap, HashSet } from 'zena:collections';
 import { IrBody, IrOp, IrRefField, IrRefFunc, IrRefType } from './ir.zena';
 import { WasmModule, WasmStruct, WasmField, WasmFunction } from '../wasm-module.zena';
+import { getClassKey } from '../codegen-utils.zena';
 import { ValTypeRef, ValTypeRefNull } from '../wasm.zena';
 
 /**
@@ -55,6 +56,24 @@ export function eliminateDeadFields(
 
   // Which declared fields some body reads, by declaring struct.
   let read = new HashMap<WasmStruct, GrowableArray<boolean>>();
+  // Classes exported with `--js-prototypes` keep their `<vtable>`
+  // descriptor and public fields so JS prototypes and synthesized field
+  // accessors can reach them.
+  if (wasm.jsPrototypes) {
+    for (let ct in wasm.jsExportedClasses) {
+      if (let (true, info) = wasm.classInfos.get(getClassKey(ct))) {
+        let s = info.structType;
+        for (var i = 0; i < s.fields.length; i += 1) {
+          let fname = s.fields[i].name;
+          if (fname == '<vtable>' ||
+              (fname != null && !fname.contains('#') && !fname.startsWith('<'))) {
+            let declaring = declaringStruct(s, i);
+            readsOf(read, declaring)[i] = true;
+          }
+        }
+      }
+    }
+  }
   // An interface type test reads `<vtable>` through `Object`, the
   // supertype of the hierarchies it can answer for; that read keeps
   // field 0 of every struct below `Object`.

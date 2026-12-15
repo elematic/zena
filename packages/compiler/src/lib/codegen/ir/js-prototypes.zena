@@ -1,0 +1,741 @@
+/**
+ * JavaScript prototype interop via `wasm:js-prototypes` (`configureAll`).
+ *
+ * Runs in `ModuleGenerator.compile` immediately after `lowerCustomDescriptors`
+ * when `--js-prototypes` is enabled on `--target js` or `--target zena-js`.
+ *
+ * For each exported class in the entry library (plus its physical superclasses
+ * so prototype chains work), this pass:
+ *   1. Prepends `<proto>: externref` as field 0 of every descriptor in the
+ *      class's hierarchy and fills it from an imported `protos.<Name>` global.
+ *   2. Synthesizes Wasm getter (and for mutable `var` fields, setter) functions
+ *      for public own fields that do not already declare an accessor.
+ *   3. Encodes `configureAll`'s configuration stream as a passive data segment
+ *      and calls `wasm:js-prototypes.configureAll` from the module start
+ *      function to wire constructors, methods, getters, setters, static
+ *      members, and prototype parent links onto `env.constructors`.
+ */
+import { ByteBuffer, growable, i32ToString } from 'zena:core';
+import { HashMap, HashSet } from 'zena:collections';
+import { ClassType } from '../../types.zena';
+import { SemanticModel } from '../../semantic-model.zena';
+import { getClassKey } from '../codegen-utils.zena';
+import { writeWasmString } from '../binary-emitter.zena';
+import {
+  WasmModule, WasmStruct, WasmField, WasmFunction, WasmGlobal, VTableInit,
+} from '../wasm-module.zena';
+import {
+  ValType, ValTypeI32, ValTypeExternRef, ValTypeRefExtern, ValTypeFuncRef,
+  ValTypeRef, ValTypeRefNull, refTargetOf,
+} from '../wasm.zena';
+import {
+  IrBody, IrOp, IrRefField, IrRefFunc, IrRefGlobal, IrRefType,
+} from './ir.zena';
+import { IrBuilder } from './builder.zena';
+
+/** Method kind byte in `wasm:js-prototypes` `configureAll`'s data grammar. */
+enum JsMethodKind {
+  Method = 0,
+  Getter = 1,
+  Setter = 2,
+}
+
+final class JsMethodEntry(kind: JsMethodKind, name: String, func: WasmFunction)
+
+/**
+ * Roots all JS-callable members of `wasm.jsExportedClasses` (and their
+ * superclasses) so `pruneUnreached` keeps them alive until `lowerJsPrototypes`
+ * references them in `configureAll`.
+ */
+export function addJsPrototypeHarvestRoots(
+  wasm: WasmModule,
+  roots: GrowableArray<WasmFunction>
+): void {
+  if (!wasm.jsPrototypes || wasm.jsExportedClasses.length == 0) {
+    return;
+  }
+  let classKeys = new HashSet<String>();
+  for (let ct in wasm.jsExportedClasses) {
+    var cur: ClassType | null = ct;
+    while (cur != null) {
+      let c = cur;
+      if (!c.isExtension) {
+        classKeys.add(getClassKey(c) as String);
+      }
+      cur = c.superType;
+    }
+  }
+  let seen = new HashSet<i32>();
+  for (let f in roots) {
+    seen.add(f.index);
+  }
+  for (let f in wasm.functions) {
+    let ct = f.classType;
+    if (ct == null) {
+      continue;
+    }
+    if (!classKeys.has(getClassKey(ct) as String)) {
+      continue;
+    }
+    if (isJsExportableClassFunc(f)) {
+      f.isReferenceTaken = true;
+      if (!seen.has(f.index)) {
+        seen.add(f.index);
+        roots.push(f);
+      }
+    }
+  }
+}
+
+/**
+ * Lowers `wasm.jsExportedClasses` into Custom Descriptor prototypes and emits
+ * the `wasm:js-prototypes.configureAll` start-function call. Returns the
+ * number of prototypes configured.
+ */
+export function lowerJsPrototypes(
+  wasm: WasmModule,
+  bodies: GrowableArray<IrBody>
+): i32 {
+  if (wasm.jsExportedClasses.length == 0) {
+    return 0;
+  }
+
+  // 1. Collect classes in topological order (parent before child) so each
+  // `parentidx` in `configureAll` refers to an earlier protoconfig.
+  let protoClasses = new Array<ClassType>();
+  let protoStructs = new Array<WasmStruct>();
+  let protoIndexOf = new HashMap<WasmStruct, i32>();
+  let exportedStructs = new HashSet<WasmStruct>();
+
+  for (let ct in wasm.jsExportedClasses) {
+    if (let (true, info) = wasm.classInfos.get(getClassKey(ct))) {
+      exportedStructs.add(info.structType);
+    }
+    let chain = new Array<ClassType>();
+    var cur: ClassType | null = ct;
+    while (cur != null) {
+      let c = cur;
+      if (!c.isExtension) {
+        chain.push(c);
+      }
+      cur = c.superType;
+    }
+    var i = chain.length - 1;
+    while (i >= 0) {
+      let c = chain[i];
+      if (let (true, info) = wasm.classInfos.get(getClassKey(c))) {
+        let s = info.structType;
+        if (!protoIndexOf.has(s) && s.descriptor != null) {
+          protoIndexOf[s] = protoClasses.length;
+          protoClasses.push(c);
+          protoStructs.push(s);
+        }
+      }
+      i -= 1;
+    }
+  }
+
+  if (protoClasses.length == 0) {
+    return 0;
+  }
+
+  let entryModel = wasm.functions[0].model;
+  let wasLocked = wasm.isLayoutLocked;
+  wasm.isLayoutLocked = false;
+
+  // 2. Find every descriptor hierarchy touched by `protoClasses` and prepend
+  // `<proto>: externref` as field 0 of every descriptor struct in those
+  // hierarchies. Non-exported sibling classes in the same hierarchy store
+  // null; exported classes store their imported `protos.<Name>` global.
+  let rootDescs = new HashSet<WasmStruct>();
+  for (let s in protoStructs) {
+    var d = s.descriptor as WasmStruct;
+    while (d.superStruct != null) {
+      d = d.superStruct as WasmStruct;
+    }
+    rootDescs.add(d);
+  }
+
+  let descsWithProto = new HashSet<WasmStruct>();
+  let protoField = new WasmField('<proto>', new ValTypeExternRef(), false);
+  for (let t in wasm.types) {
+    if (!(t is WasmStruct)) {
+      continue;
+    }
+    var root = t;
+    while (root.superStruct != null) {
+      root = root.superStruct as WasmStruct;
+    }
+    if (rootDescs.has(root)) {
+      descsWithProto.add(t);
+      prependField(t, protoField);
+    }
+  }
+
+  // Import one `(ref extern)` prototype global per class in `protoClasses`.
+  let protoGlobals = new Array<WasmGlobal>();
+  let protoGlobalByDesc = new HashMap<WasmStruct, WasmGlobal>();
+  let usedImportNames = new HashSet<String>();
+  for (var pi = 0; pi < protoClasses.length; pi += 1) {
+    let ct = protoClasses[pi];
+    let s = protoStructs[pi];
+    var importName = ct.name;
+    if (usedImportNames.has(importName)) {
+      importName = `${ct.name}_${i32ToString(pi)}`;
+    }
+    usedImportNames.add(importName);
+    let g = new WasmGlobal(
+      `js_proto_${importName}`,
+      importName,
+      new ValTypeRefExtern(),
+      false,
+      null,
+      null,
+      entryModel,
+    );
+    g.importModule = 'protos';
+    g.importName = importName;
+    wasm.globalImports.push(g);
+    protoGlobals.push(g);
+    protoGlobalByDesc[s.descriptor as WasmStruct] = g;
+  }
+
+  // Prepend the prototype global (or null) to every vtable global initializer
+  // whose struct gained `<proto>` at field 0.
+  for (let g in wasm.globals) {
+    let init = g.initVTable;
+    if (init == null || !descsWithProto.has(init.structType)) {
+      continue;
+    }
+    var protoG: WasmGlobal | null = null;
+    if (let (true, pg) = protoGlobalByDesc.get(init.structType)) {
+      protoG = pg;
+    }
+    let nextSlots = growable<WasmGlobal | null>([protoG]);
+    let oldSlots = init.slotGlobals;
+    if (oldSlots != null) {
+      for (let slot in oldSlots) {
+        nextSlots.push(slot);
+      }
+    }
+    init.slotGlobals = nextSlots;
+  }
+
+  // 3. Index surviving class functions by class struct for fast lookup.
+  let ctorByStruct = new HashMap<WasmStruct, WasmFunction>();
+  let staticByStruct = new HashMap<WasmStruct, GrowableArray<JsMethodEntry>>();
+  let instanceByStruct = new HashMap<WasmStruct, GrowableArray<JsMethodEntry>>();
+
+  for (let f in wasm.functions) {
+    let ct = f.classType;
+    if (ct == null || !isJsExportableClassFunc(f)) {
+      continue;
+    }
+    if (let (true, info) = wasm.classInfos.get(getClassKey(ct))) {
+      let s = info.structType;
+      if (!protoIndexOf.has(s)) {
+        continue;
+      }
+      let mname = f.methodName as String;
+      if (mname == '<constructor>') {
+        ctorByStruct[s] = f;
+        continue;
+      }
+      let entry = classifyMethod(mname, f);
+      if (entry == null) {
+        continue;
+      }
+      let bucket = if (f.isStatic) {
+        entriesOf(staticByStruct, s)
+      } else {
+        entriesOf(instanceByStruct, s)
+      };
+      bucket.push(entry);
+    }
+  }
+
+  // 4. Synthesize public own-field getters (and setters for mutable fields)
+  // when no explicit accessor with that name exists.
+  for (var pi = 0; pi < protoClasses.length; pi += 1) {
+    let s = protoStructs[pi];
+    let superCount = if (s.superStruct != null) {
+      (s.superStruct as WasmStruct).fields.length
+    } else {
+      0
+    };
+    let existingGetters = new HashSet<String>();
+    let existingSetters = new HashSet<String>();
+    if (let (true, list) = instanceByStruct.get(s)) {
+      for (let e in list) {
+        if (e.kind == JsMethodKind.Getter) {
+          existingGetters.add(e.name);
+        } else if (e.kind == JsMethodKind.Setter) {
+          existingSetters.add(e.name);
+        }
+      }
+    }
+    for (var fi = superCount; fi < s.fields.length; fi += 1) {
+      let field = s.fields[fi];
+      let fname = field.name;
+      if (fname == null || fname.startsWith('<') || fname.contains('#')) {
+        continue;
+      }
+      let list = entriesOf(instanceByStruct, s);
+      if (!existingGetters.has(fname)) {
+        let gf = synthesizeFieldGetter(wasm, bodies, s, field, fname, entryModel);
+        list.push(new JsMethodEntry(JsMethodKind.Getter, fname, gf));
+      }
+      if (field.isMutable && !existingSetters.has(fname)) {
+        let sf = synthesizeFieldSetter(wasm, bodies, s, field, fname, entryModel);
+        list.push(new JsMethodEntry(JsMethodKind.Setter, fname, sf));
+      }
+    }
+  }
+
+  // 5. Encode `configureAll` data stream and collect the matching function list.
+  // V8 14.6's `protoconfig` grammar:
+  //   vec(constructorconfig) (size 0 or 1)
+  //   vec(methodconfig)
+  //   parentidx:s32 (-1 for no parent)
+  let strAdapter = findJsStringLayout(wasm);
+  let configData = new ByteBuffer();
+  let configFuncs = new Array<WasmFunction>();
+  configData.writeULEB128(protoClasses.length);
+
+  for (var pi = 0; pi < protoClasses.length; pi += 1) {
+    let ct = protoClasses[pi];
+    let s = protoStructs[pi];
+    let parentIdx = if (s.superStruct != null) {
+      if (let (true, idx) = protoIndexOf.get(s.superStruct as WasmStruct)) {
+        idx
+      } else {
+        -1
+      }
+    } else {
+      -1
+    };
+
+    var ctor: WasmFunction | null = null;
+    if (exportedStructs.has(s)) {
+      if (let (true, cf) = ctorByStruct.get(s)) {
+        ctor = cf;
+      }
+    }
+    if (ctor != null) {
+      configData.writeULEB128(1); // 1 constructorconfig
+      writeWasmString(configData, ct.name);
+      let adaptedCtor = adaptForJsBoundary(wasm, bodies, ctor, strAdapter, entryModel);
+      adaptedCtor.isReferenceTaken = true;
+      configFuncs.push(adaptedCtor);
+      let statics = if (let (true, list) = staticByStruct.get(s)) {
+        list
+      } else {
+        new Array<JsMethodEntry>()
+      };
+      configData.writeULEB128(statics.length);
+      for (let st in statics) {
+        configData.writeByte(st.kind as i32);
+        writeWasmString(configData, st.name);
+        let adaptedSt = adaptForJsBoundary(wasm, bodies, st.func, strAdapter, entryModel);
+        adaptedSt.isReferenceTaken = true;
+        configFuncs.push(adaptedSt);
+      }
+    } else {
+      configData.writeULEB128(0); // 0 constructorconfigs
+    }
+
+    let methods = if (let (true, list) = instanceByStruct.get(s)) {
+      list
+    } else {
+      new Array<JsMethodEntry>()
+    };
+    configData.writeULEB128(methods.length);
+    for (let m in methods) {
+      configData.writeByte(m.kind as i32);
+      writeWasmString(configData, m.name);
+      let adaptedM = adaptForJsBoundary(wasm, bodies, m.func, strAdapter, entryModel);
+      adaptedM.isReferenceTaken = true;
+      configFuncs.push(adaptedM);
+    }
+
+    configData.writeSLEB128(parentIdx);
+  }
+
+  let dataIdx = wasm.addData(configData);
+
+  // 6. Import `env.constructors` and `wasm:js-prototypes.configureAll`, and
+  // wire `$configureJsPrototypes` into the module start function.
+  let protosArrType = wasm.getArray(new ValTypeExternRef(), true);
+  let funcsArrType = wasm.getArray(new ValTypeFuncRef(), true);
+  let dataArrType = wasm.getByteArrayType();
+
+  let configureAllSig = wasm.getSignature(
+    growable<ValType>([
+      new ValTypeRefNull(protosArrType),
+      new ValTypeRefNull(funcsArrType),
+      new ValTypeRefNull(dataArrType),
+      new ValTypeExternRef(),
+    ]),
+    new Array<ValType>(),
+  );
+  let startSig = wasm.getSignature(new Array<ValType>(), new Array<ValType>());
+  // Ensure every cached or newly interned type is present in `wasm.types`
+  // before `layoutTypes()` deduplicates and assigns indices.
+  wasm.types.push(protosArrType);
+  wasm.types.push(funcsArrType);
+  wasm.types.push(dataArrType);
+  wasm.types.push(configureAllSig);
+  wasm.types.push(startSig);
+  let configureAllImport = new WasmFunction(configureAllSig, null, entryModel);
+  configureAllImport.name = 'configureAll';
+  configureAllImport.importModule = 'wasm:js-prototypes';
+  configureAllImport.importName = 'configureAll';
+  wasm.functionImports.push(configureAllImport);
+
+  let constructorsGlobal = new WasmGlobal(
+    'js_constructors',
+    'constructors',
+    new ValTypeExternRef(),
+    false,
+    null,
+    null,
+    entryModel,
+  );
+  constructorsGlobal.importModule = 'env';
+  constructorsGlobal.importName = 'constructors';
+  wasm.globalImports.push(constructorsGlobal);
+
+  let prevStart = wasm.startFunction;
+  let startFn = new WasmFunction(startSig, null, entryModel);
+  startFn.name = '$configureJsPrototypes';
+  let b = new IrBuilder();
+  let entry = b.newBlock();
+  b.switchTo(entry);
+
+  // Build prototypes array via `array.new_fixed`.
+  let protoVals = new Array<i32>();
+  for (let pg in protoGlobals) {
+    protoVals.push(
+      b.emit(IrOp.global_get, pg.type, -1, b.addRef(new IrRefGlobal(pg))),
+    );
+  }
+  let protosArr = b.emit(
+    IrOp.array_new_fixed,
+    new ValTypeRef(protosArrType),
+    b.pushArgList(protoVals),
+    b.addRef(new IrRefType(protosArrType)),
+  );
+
+  // Build functions array via `array.new_fixed`.
+  let funcVals = new Array<i32>();
+  for (let fn in configFuncs) {
+    funcVals.push(
+      b.emit(IrOp.ref_func, new ValTypeFuncRef(), -1, b.addRef(new IrRefFunc(fn))),
+    );
+  }
+  let funcsArr = b.emit(
+    IrOp.array_new_fixed,
+    new ValTypeRef(funcsArrType),
+    b.pushArgList(funcVals),
+    b.addRef(new IrRefType(funcsArrType)),
+  );
+
+  // Build config data byte array via `array.new_data`.
+  let zero = b.constI32(0, new ValTypeI32());
+  let len = b.constI32(configData.length, new ValTypeI32());
+  let dataArr = b.arrayNewData(
+    zero,
+    len,
+    dataIdx,
+    b.addRef(new IrRefType(dataArrType)),
+    new ValTypeRef(dataArrType),
+  );
+
+  let ctorsVal = b.emit(
+    IrOp.global_get,
+    new ValTypeExternRef(),
+    -1,
+    b.addRef(new IrRefGlobal(constructorsGlobal)),
+  );
+  let callArgs = growable<i32>([protosArr, funcsArr, dataArr, ctorsVal]);
+  b.callFunc(b.addRef(new IrRefFunc(configureAllImport)), callArgs, null);
+
+  if (prevStart != null) {
+    b.callFunc(b.addRef(new IrRefFunc(prevStart)), new Array<i32>(), null);
+  }
+  b.ret(-1);
+
+  wasm.functions.push(startFn);
+  bodies.push(b.body);
+  wasm.startFunction = startFn;
+  wasm.isLayoutLocked = wasLocked;
+  wasm.layoutTypes();
+  wasm.bindIndices();
+
+  return protoClasses.length;
+}
+
+function isJsExportableClassFunc(f: WasmFunction): boolean {
+  let mname = f.methodName;
+  if (mname == null) {
+    return false;
+  }
+  if (f.isVtableSlotStub || f.interfaceTrampolineTarget != null ||
+      f.closureWrapperTarget != null || f.isFunctionAdaptation) {
+    return false;
+  }
+  if (f.signature.returns.length > 1) {
+    return false;
+  }
+  if (mname == '<constructor>') {
+    return true;
+  }
+  if (mname.startsWith('get#') || mname.startsWith('set#')) {
+    let bare = mname.sliceBytes(4, mname.length);
+    return bare.length > 0 && !bare.startsWith('#') && !bare.contains(':');
+  }
+  if (mname.startsWith('<') || mname.startsWith('#') ||
+      mname.startsWith('operator ') || mname.contains(':') ||
+      mname.contains('[') || mname.contains(' ')) {
+    return false;
+  }
+  return !(mname == '==' || mname == '!=' || mname == '+' || mname == '-' ||
+      mname == '*' || mname == '/' || mname == '%' || mname == '<' ||
+      mname == '>' || mname == '<=' || mname == '>=');
+}
+
+function classifyMethod(mname: String, f: WasmFunction): JsMethodEntry | null {
+  if (mname.startsWith('get#')) {
+    return new JsMethodEntry(JsMethodKind.Getter, mname.sliceBytes(4, mname.length), f);
+  }
+  if (mname.startsWith('set#')) {
+    return new JsMethodEntry(JsMethodKind.Setter, mname.sliceBytes(4, mname.length), f);
+  }
+  return new JsMethodEntry(JsMethodKind.Method, mname, f);
+}
+
+function entriesOf(
+  map: HashMap<WasmStruct, GrowableArray<JsMethodEntry>>,
+  s: WasmStruct
+): GrowableArray<JsMethodEntry> {
+  if (let (true, existing) = map.get(s)) {
+    return existing;
+  }
+  let fresh = new Array<JsMethodEntry>();
+  map[s] = fresh;
+  return fresh;
+}
+
+function prependField(s: WasmStruct, field: WasmField): void {
+  let next = growable<WasmField>([field]);
+  for (let f in s.fields) {
+    next.push(f);
+  }
+  s.fields.clear();
+  for (let f in next) {
+    s.fields.push(f);
+  }
+}
+
+function synthesizeFieldGetter(
+  wasm: WasmModule,
+  bodies: GrowableArray<IrBody>,
+  s: WasmStruct,
+  field: WasmField,
+  fname: String,
+  model: SemanticModel
+): WasmFunction {
+  let recvType: ValType = new ValTypeRef(s);
+  let sig = wasm.getSignature(
+    growable<ValType>([recvType]),
+    growable<ValType>([field.type]),
+  );
+  wasm.types.push(sig);
+  let fn = new WasmFunction(sig, null, model);
+  fn.name = `${s.name ?? 'Class'}.get#${fname}`;
+  fn.isReferenceTaken = true;
+  let b = new IrBuilder();
+  let entry = b.newBlock();
+  b.switchTo(entry);
+  let recv = b.blockParam(entry, recvType);
+  let val = b.emit(IrOp.struct_get, field.type, recv, b.addRef(new IrRefField(s, fname)));
+  b.ret(val);
+  wasm.functions.push(fn);
+  bodies.push(b.body);
+  return fn;
+}
+
+function synthesizeFieldSetter(
+  wasm: WasmModule,
+  bodies: GrowableArray<IrBody>,
+  s: WasmStruct,
+  field: WasmField,
+  fname: String,
+  model: SemanticModel
+): WasmFunction {
+  let recvType: ValType = new ValTypeRef(s);
+  let sig = wasm.getSignature(
+    growable<ValType>([recvType, field.type]),
+    new Array<ValType>(),
+  );
+  wasm.types.push(sig);
+  let fn = new WasmFunction(sig, null, model);
+  fn.name = `${s.name ?? 'Class'}.set#${fname}`;
+  fn.isReferenceTaken = true;
+  let b = new IrBuilder();
+  let entry = b.newBlock();
+  b.switchTo(entry);
+  let recv = b.blockParam(entry, recvType);
+  let val = b.blockParam(entry, field.type);
+  let pairIdx = b.pushExtra(growable<i32>([recv, val]));
+  b.emitVoid(IrOp.struct_set, pairIdx, b.addRef(new IrRefField(s, fname)));
+  b.ret(-1);
+  wasm.functions.push(fn);
+  bodies.push(b.body);
+  return fn;
+}
+
+final class JsStringLayout(
+  structType: WasmStruct,
+  vtableGlobal: WasmGlobal | null,
+  handleField: String,
+  handleType: ValType
+)
+
+function findJsStringLayout(wasm: WasmModule): JsStringLayout | null {
+  let sc = wasm.stringClass;
+  if (sc == null) {
+    return null;
+  }
+  if (let (true, info) = wasm.classInfos.get(getClassKey(sc))) {
+    let s = info.structType;
+    for (let f in s.fields) {
+      if ((f.type is ValTypeExternRef || f.type is ValTypeRefExtern) && f.name != null) {
+        return new JsStringLayout(s, info.vtableGlobal, f.name as String, f.type);
+      }
+    }
+  }
+  return null;
+}
+
+function isStringRef(vt: ValType, strLayout: JsStringLayout) {
+  let target = refTargetOf(vt);
+  return target != null && target === strLayout.structType && vt is ValTypeRef;
+}
+
+/**
+ * Wraps a JS-prototype function when any parameter or return value is Zena's
+ * JS-backed `String` struct, converting between `externref` at the JS boundary
+ * and `(ref $String)` inside Wasm with zero JS glue.
+ */
+function adaptForJsBoundary(
+  wasm: WasmModule,
+  bodies: GrowableArray<IrBody>,
+  fn: WasmFunction,
+  strLayout: JsStringLayout | null,
+  model: SemanticModel
+): WasmFunction {
+  if (strLayout == null) {
+    return fn;
+  }
+  let sig = fn.signature;
+  var needsWrap = false;
+  for (let p in sig.params) {
+    if (isStringRef(p, strLayout)) {
+      needsWrap = true;
+    }
+  }
+  if (sig.returns.length == 1 && isStringRef(sig.returns[0], strLayout)) {
+    needsWrap = true;
+  }
+  if (!needsWrap) {
+    return fn;
+  }
+
+  let newParams = new Array<ValType>();
+  for (let p in sig.params) {
+    if (isStringRef(p, strLayout)) {
+      newParams.push(new ValTypeExternRef());
+    } else {
+      newParams.push(p);
+    }
+  }
+  let unwrapRet = sig.returns.length == 1 && isStringRef(sig.returns[0], strLayout);
+  let newReturns = new Array<ValType>();
+  if (unwrapRet) {
+    newReturns.push(new ValTypeExternRef());
+  } else if (sig.returns.length == 1) {
+    newReturns.push(sig.returns[0]);
+  }
+  let wrapSig = wasm.getSignature(newParams, newReturns);
+  wasm.types.push(wrapSig);
+
+  let wrapper = new WasmFunction(wrapSig, null, model);
+  wrapper.name = `${fn.name ?? 'fn'}$js`;
+  wrapper.isReferenceTaken = true;
+
+  let b = new IrBuilder();
+  let entry = b.newBlock();
+  b.switchTo(entry);
+
+  let callArgs = new Array<i32>();
+  for (var i = 0; i < newParams.length; i += 1) {
+    let pVal = b.blockParam(entry, newParams[i]);
+    if (isStringRef(sig.params[i], strLayout)) {
+      // Wrap incoming JS `externref` into a `$String` struct.
+      let fields = new Array<i32>();
+      for (let f in strLayout.structType.fields) {
+        if (f.name != null && (f.name as String) == strLayout.handleField) {
+          if (f.type is ValTypeRefExtern) {
+            fields.push(b.emit(IrOp.ref_as_non_null, f.type, pVal, -1));
+          } else {
+            fields.push(pVal);
+          }
+        } else if (f.type is ValTypeI32) {
+          fields.push(b.constI32(0, new ValTypeI32()));
+        } else {
+          throw new Error(`js-prototypes: unexpected String field ${f.name ?? '?'}`);
+        }
+      }
+      if (strLayout.structType.descriptor != null && strLayout.vtableGlobal != null) {
+        let vtg = strLayout.vtableGlobal as WasmGlobal;
+        fields.push(b.emit(IrOp.global_get, vtg.type, -1, b.addRef(new IrRefGlobal(vtg))));
+        callArgs.push(b.emit(
+          IrOp.struct_new_desc,
+          new ValTypeRef(strLayout.structType),
+          b.pushArgList(fields),
+          b.addRef(new IrRefType(strLayout.structType)),
+        ));
+      } else {
+        callArgs.push(b.emit(
+          IrOp.struct_new,
+          new ValTypeRef(strLayout.structType),
+          b.pushArgList(fields),
+          b.addRef(new IrRefType(strLayout.structType)),
+        ));
+      }
+    } else {
+      callArgs.push(pVal);
+    }
+  }
+
+  let retType = if (sig.returns.length == 1) sig.returns[0] else null;
+  let res = b.callFunc(b.addRef(new IrRefFunc(fn)), callArgs, retType);
+  if (unwrapRet) {
+    let handle = b.emit(
+      IrOp.struct_get,
+      strLayout.handleType,
+      res,
+      b.addRef(new IrRefField(strLayout.structType, strLayout.handleField)),
+    );
+    b.ret(handle);
+  } else if (retType != null) {
+    b.ret(res);
+  } else {
+    b.ret(-1);
+  }
+
+  wasm.functions.push(wrapper);
+  bodies.push(b.body);
+  return wrapper;
+}

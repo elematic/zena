@@ -114,6 +114,12 @@ export type CompileFileOptions = {
    * core module.
    */
   customDescriptors?: boolean,
+  /**
+   * Export entry-module classes as JS classes with prototypes via
+   * `wasm:js-prototypes` (`configureAll`). Implies `customDescriptors`.
+   * Only on `--target js` or `--target zena-js`.
+   */
+  jsPrototypes?: boolean,
   /** Emit a name section, so traps name functions. */
   debugNames?: boolean,
   warnUnnecessaryCasts?: boolean,
@@ -490,6 +496,7 @@ export async function openCompileSession(options: CompileFileOptions): Future<Co
     testMode = false,
     compactImports = false,
     customDescriptors = false,
+    jsPrototypes = false,
     warnUnnecessaryCasts = false,
   } = options;
   // Read with `??` rather than a destructuring default: a default in a
@@ -553,6 +560,13 @@ export async function openCompileSession(options: CompileFileOptions): Future<Co
     console.error("Error: --custom-descriptors emits the Custom Descriptors proposal, " +
         `which wasmtime does not read, and the target is '${target}', ` +
         "which emits a component.");
+    return null;
+  }
+  if ((jsPrototypes || getEnv("ZENA_JS_PROTOTYPES") != null) &&
+      !targetUsesJsStrings(target)) {
+    console.error("Error: --js-prototypes emits JavaScript prototype descriptors " +
+        `via wasm:js-prototypes, and the target is '${target}'. ` +
+        "Use --target js or --target zena-js.");
     return null;
   }
 
@@ -1102,6 +1116,7 @@ export final class CompileSession {
       debugNames = false,
       compactImports = false,
       customDescriptors = false,
+      jsPrototypes = false,
       progress = false,
       witPath = "",
       worldName = "",
@@ -1131,8 +1146,11 @@ export final class CompileSession {
       // instructions instead of the sequences that mean the same thing.
       // Opt-in because V8 does not implement the proposal yet.
       let wideArithmetic = getEnv("ZENA_WIDE_ARITHMETIC") != null;
+      let useJsPrototypes =
+          jsPrototypes || getEnv("ZENA_JS_PROTOTYPES") != null;
       let useCustomDescriptors =
-          customDescriptors || getEnv("ZENA_CUSTOM_DESCRIPTORS") != null;
+          customDescriptors || useJsPrototypes ||
+          getEnv("ZENA_CUSTOM_DESCRIPTORS") != null;
 
       // Template lowering (docs/design/template-zir.md) is on unless
       // ZENA_TEMPLATES=0; ZENA_TEMPLATE_CHECK=1 lowers every templated
@@ -1169,6 +1187,7 @@ export final class CompileSession {
         watOnly.importedStringConstants = importedStringConstants;
         watOnly.compactImports = compactImports;
         watOnly.customDescriptors = useCustomDescriptors;
+        watOnly.jsPrototypes = useJsPrototypes;
         watOnly.templates = templates;
         watOnly.templateCheck = templateCheck;
         watOnly.interner = interner;
@@ -1187,6 +1206,7 @@ export final class CompileSession {
       generator.importedStringConstants = importedStringConstants;
       generator.compactImports = compactImports;
       generator.customDescriptors = useCustomDescriptors;
+      generator.jsPrototypes = useJsPrototypes;
       generator.templates = templates;
       generator.templateCheck = templateCheck;
       generator.propagate = getEnv("ZENA_PROPAGATE") != "0";
@@ -1228,6 +1248,7 @@ export final class CompileSession {
         watGenerator.importedStringConstants = importedStringConstants;
         watGenerator.compactImports = compactImports;
         watGenerator.customDescriptors = useCustomDescriptors;
+        watGenerator.jsPrototypes = useJsPrototypes;
         watGenerator.importEncoder = importEncoder;
         let watString = watGenerator.generate(program);
         await writeFile(outPath + ".wat", watString);
