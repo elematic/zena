@@ -363,29 +363,47 @@ Some details:
   loop too.
 - The test can be anywhere in the loop, not only at its top, and can
   use `<`, `<=`, `>` or `>=`.
-- The limit has to be a value that no turn of the loop changes. The
-  verifier takes these for such values:
+- The limit can be any value that the verifier can write down at the
+  top of the loop, before a turn has run:
   - a constant, and a value computed before the loop;
-  - the length of a `FixedArray` or an `ImmutableArray`, a field
-    without `var`, and a module `let` given a literal, each of which
-    never changes;
+  - the length of a `FixedArray` or an `ImmutableArray`;
+  - a field of an object, and a module variable;
   - a sum, a difference or a product of such values.
 
   The loop may compute the limit again in each turn. In
   `while (i < this.items.length - 1)` the test reads `this.items` and
-  its length and subtracts 1 each time round. `items` is a field
-  without `var`, so the guess is `i <= this.items.length - 1`. When
-  the loop assigns a variable that the limit reads, as
-  `while (i < current.length) { current = other; ... }` does, the
-  verifier makes no such guess.
+  its length and subtracts 1 each time round. The guess is
+  `i <= this.items.length - 1`.
+
+- The guess is about what the limit is at the top of each turn. The
+  verifier does not look at whether a turn changes the limit. The
+  proof of the guess settles that
+  ([Why a guess needs a proof](#why-a-guess-needs-a-proof)). For
+  `while (i < this.used)`, where `used` is a field with `var`, the
+  guess is `i <= this.used`:
+  - When no turn assigns `used`, the guess is proved as it is for a
+    limit that cannot change.
+  - `while (i < this.used) { this.used -= 1; i += 1; }` breaks the
+    guess in its first turn. The solver finds that, and the guess is
+    dropped.
+  - A loop can assign `used` and keep the guess. One that sets `used`
+    to `i + 1` wherever `used` is not above `i` does.
+
+- A limit that reads another loop variable gets no guess. In
+  `while (i < current.length) { current = other; ... }` the limit
+  reads `current`, which the loop assigns. The guess would be a
+  relation between two loop variables
+  ([What the verifier does not find](#what-the-verifier-does-not-find)).
 
 - The guess has to be true when the loop begins with `i` at 0, so the
   limit must be known not to be negative there. For the length of an
-  array that is always known. For a field it is known when every
-  constructor of the class requires it, as
+  array that is always known. For a field without `var` it is known
+  when every constructor of the class requires it, as
   `new(this.slots) requires (slots >= 0)` does
   ([class-invariants.md](class-invariants.md), "Facts from
-  constructors").
+  constructors"). For a field with `var` nothing says it unless the
+  function does, with `requires (this.used >= 0)` or by what the
+  function assigned before the loop.
 - As built, the verifier guesses the starting-value bound only when
   the ZIR enters the loop from one place.
 
@@ -522,23 +540,16 @@ dropped ones.
 
 These still need a written `invariant`:
 
-- a relation between two loop variables, such as `sum == i`;
+- a relation between two loop variables, such as `sum == i`, or
+  `low <= high` in a loop that moves both;
 - a bound on a variable that the loop changes by something other than
   a constant, even when the bound is true;
-- a bound by a value that the loop reads from state that can change,
-  also when the loop does not change it:
-  - a field with `var`, as in `while (i < this.used)`;
-  - the result of a call. The length of a `GrowableArray` is one: the
-    loop's test calls the getter `length` in each turn, and the getter
-    reads a field that an append changes.
-
-  The verifier could guess from both when no turn writes what the
-  limit reads. It knows which fields a call may write
-  ([What a call may write](#what-a-call-may-write)), and that two
-  calls with the same arguments
-  and state give one result
-  ([The same call gives the same result](#the-same-call-gives-the-same-result)).
-  That is not built;
+- a bound by the result of a call. The length of a `GrowableArray` is
+  one: the loop's test calls the getter `length` in each turn. The
+  verifier knows that two calls with the same arguments and state
+  give one result
+  ([The same call gives the same result](#the-same-call-gives-the-same-result)),
+  and could guess from that. That is not built;
 
 - anything about a loop inside a callee's body, when the verifier
   reads that body ([Reading a callee's body](#reading-a-callees-body)).
@@ -3061,9 +3072,9 @@ rules were considered:
   guesses, replace the guesses with interval analysis, or have both.
   Three smaller things are open too:
   - **What to guess.** Today the verifier guesses bounds for
-    counters. The next candidates are a bound by a field with `var` or
-    a getter's result that no turn changes, such as the length of a
-    `GrowableArray`, and "these two counters are equal".
+    counters. The next candidates are a bound by a getter's result,
+    such as the length of a `GrowableArray`, a bound by another loop
+    variable, and "these two counters are equal".
   - **Whether a report names the guesses a proof used.** Today a
     report does not. "What a proof used" below is the wider question.
   - **Whether a tool should write a proved guess into the source as

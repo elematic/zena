@@ -303,6 +303,35 @@ export function limitFound(): i32
   return i;
 }
 
+var quota = 10;
+
+// A module variable that can change, and that no turn assigns.
+export function quotaFound(): i32
+  requires (quota >= 0)
+  ensures (result == quota)
+{
+  var i = 0;
+  while (i < quota) {
+    i += 1;
+  }
+  return i;
+}
+
+// A turn lowers the module variable, so `i <= quota` does not last a
+// turn. The clause is false for a quota of 3: `i` ends at 2 and the
+// quota at 1.
+export function spentFound(): i32
+  requires (quota >= 0)
+  ensures (result == quota)
+{
+  var i = 0;
+  while (i < quota) {
+    quota -= 1;
+    i += 1;
+  }
+  return i;
+}
+
 final class Shelf {
   slots: i32;
   items: FixedArray<i32>;
@@ -338,14 +367,60 @@ final class Shelf {
     return i;
   }
 
-  // A field with `var` is no bound, though this loop does not assign
-  // it. The clause is true, and needs `invariant (i <= this.used)`.
+  // A field with `var` that no turn assigns. The bound is what the
+  // field holds at the top of the loop.
   usedFound(): i32
     requires (this.used >= 0)
     ensures (result == this.used)
   {
     var i = 0;
     while (i < this.used) {
+      i += 1;
+    }
+    return i;
+  }
+
+  // A turn lowers the field, so `i <= this.used` does not last a turn.
+  // The clause is false for a shelf with three used: `i` ends at 2 and
+  // the field at 1.
+  drainedFound(): i32
+    requires (this.used >= 0)
+    ensures (result == this.used)
+  {
+    var i = 0;
+    while (i < this.used) {
+      this.used -= 1;
+      i += 1;
+    }
+    return i;
+  }
+
+  // A turn assigns the field of another shelf, which may be this one.
+  // The clause is then false: with three used, `i` ends at 1 and the
+  // field at 0.
+  otherUsedFound(other: Shelf): i32
+    requires (this.used >= 0)
+    ensures (result == this.used)
+  {
+    var i = 0;
+    while (i < this.used) {
+      other.used = 0;
+      i += 1;
+    }
+    return i;
+  }
+
+  // A turn assigns the field and keeps `i <= this.used`: the field is
+  // raised to the counter where it is below it.
+  raisedFound(turns: i32): i32
+    requires (this.used >= 0)
+    ensures (result <= this.used)
+  {
+    var i = 0;
+    while (i < turns) {
+      if (this.used <= i) {
+        this.used = i + 1;
+      }
       i += 1;
     }
     return i;
@@ -390,5 +465,10 @@ export function main(): i32 {
     shelf.slotsFound() +
     shelf.twiceItemsFound() +
     shelf.usedFound() +
-    shelf.steppedFound();
+    shelf.steppedFound() +
+    quotaFound() +
+    shelf.raisedFound(2) +
+    shelf.drainedFound() +
+    shelf.otherUsedFound(shelf) +
+    spentFound();
 }

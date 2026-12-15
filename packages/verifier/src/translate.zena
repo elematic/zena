@@ -1359,14 +1359,7 @@ function bothSteps(a: Step, b: Step) {
 let MAX_BOUND_DEPTH = 6;
 
 /**
- * A condition proposed for a loop (`Translator.#loopCandidates`): the
- * loop's variable `variable`, a parameter of its header, is not above a
- * bound, or not below it. The bound is the value of the instruction
- * `bound`, which no turn of the loop changes
- * (`Translator.#isUnchanging`).
- */
-/**
- * What the bounds proposed for a loop read (`Translator.#unchanging`)
+ * What the bounds proposed for a loop read (`Translator.#atTop`)
  * that something is known about. A bound's instructions come after the
  * loop's header, and what is known about a length or an object is
  * granted where an instruction reads it. The condition `i <= limit` has
@@ -1401,10 +1394,16 @@ final class ReadObject {
   new(this.object, this.struct);
 }
 
+/**
+ * A condition proposed for a loop (`Translator.#loopCandidates`): the
+ * loop's variable `variable`, a parameter of its header, is not above a
+ * bound, or not below it. The bound is what the instruction `bound`
+ * computes, taken at the top of the loop.
+ */
 final class Candidate {
   variable: i32;
   bound: i32;
-  /** The bound's value at the start of a turn (`Translator.#unchanging`). */
+  /** The bound's value at the top of a turn (`Translator.#atTop`). */
   limit: Term;
   /** Whether the variable is not above the bound. Otherwise it is not below it. */
   isUpper: boolean;
@@ -3523,9 +3522,9 @@ final class Translator {
    *
    * - A variable that a turn adds a constant above zero to, or leaves
    *   alone, is not below the value it had when the loop was entered.
-   *   For each comparison in the loop between it and a value that no
-   *   turn changes (`#unchanging`), it is not above that value, signed
-   *   or unsigned as the comparison is. A loop that goes on while
+   *   For each comparison in the loop between it and a value that has
+   *   a term at the top of the loop (`#atTop`), it is not above that
+   *   value, signed or unsigned as the comparison is. A loop that goes on while
    *   `i < limit` and adds one keeps `i <= limit`, when it began with
    *   it.
    * - A variable that a turn subtracts such a constant from, or leaves
@@ -3752,8 +3751,9 @@ final class Translator {
   /**
    * Adds to the conditions proposed for `loop` that its variable
    * `variable` is not above the value `bound`, or not below it. Nothing
-   * is added when a turn of the loop can change `bound`, when the
-   * condition is there already, or when the loop has enough.
+   * is added when `bound` has no term at the top of the loop
+   * (`#atTop`), when the condition is there already, or when the loop
+   * has enough.
    *
    * `reads` gets what the bound reads, when the condition is added.
    */
@@ -3779,44 +3779,48 @@ final class Translator {
       }
     }
     let read = new BoundReads();
-    if (let (true, limit) = this.#unchanging(loop, bound, 0, read)) {
+    if (let (true, limit) = this.#atTop(loop, bound, 0, read)) {
       found.push(new Candidate(variable, bound, limit, isUpper, isSigned));
       reads.addAll(read);
     }
   }
 
   /**
-   * The value of the instruction `value` at the start of a turn of
-   * `loop`, when no turn changes that value, as far as the instructions
-   * show. Such a value is one of these:
+   * What the instruction `value` of `loop` would compute at the top of
+   * the loop, before a turn has run any of its instructions. There is
+   * such a term when the instruction computes its value from the state
+   * alone, and from no variable of the loop:
    *
    * - a constant;
    * - a value that a block outside the loop computes;
    * - the length of an array that is such a value;
-   * - a field without `var` of an object that is such a value, or a
-   *   module variable that cannot change (`canChange`);
+   * - a field of an object that is such a value, or a module variable;
    * - a sum, a difference or a product of two such values.
    *
    * So the test `i < this.items.length - 1`, which the loop computes
-   * again in each turn, gives the bound `this.items.length - 1` when
-   * `items` has no `var`.
+   * again in each turn, gives the bound `this.items.length - 1`.
    *
    * The walk has not reached the loop's instructions when the header is
    * translated, so they have no terms yet, and the term is made here
-   * from the header's heap. It is the term that the walk makes for the
-   * instruction later: an array's lengths and a field without `var` are
-   * one array for the whole body.
+   * from the header's heap. For a length, a field without `var` and a
+   * module variable that cannot change, it is the term that the walk
+   * makes for the instruction later, since those have one array or one
+   * value for the whole body. For a field with `var` it is what the
+   * field holds at the top of a turn. The loop's test reads the same
+   * unless an instruction before it in the turn assigns the field.
    *
-   * A value that is not of these kinds gets no bound. No proof rests on
-   * that: a condition with any bound is proved before it is used. A
-   * field with `var` is left out though a loop that does not assign it
-   * leaves it alone. Which fields a loop may assign depends on which
-   * callees' bodies the translation reads (`#loopWrites`), and every
-   * translation of a body has to propose the same conditions.
+   * Whether a turn changes the value is not looked at here. The
+   * condition `i <= this.used` is about what `used` holds at the top of
+   * each turn, and the solver is asked whether a turn keeps it, as for
+   * every condition. A loop that assigns `used` can keep it or break
+   * it. Looking for the loop's writes here would also be wrong: which
+   * fields a loop may write depends on which callees' bodies the
+   * translation reads (`#loopWrites`), and every translation of a body
+   * has to propose the same conditions.
    *
    * `reads` gets each length and each object that is read.
    */
-  #unchanging(
+  #atTop(
     loop: Loop, value: i32, depth: i32, reads: BoundReads,
   ): inline (true, Term) | (false, _) {
     let body = this.#body;
@@ -3840,7 +3844,7 @@ final class Translator {
     if (op == IrOp.array_len) {
       let array = body.a[value];
       if (this.#isReference(array)) {
-        if (let (true, reference) = this.#unchanging(loop, array, depth + 1, reads)) {
+        if (let (true, reference) = this.#atTop(loop, array, depth + 1, reads)) {
           let length = terms.select(this.#lengthsArray(), reference);
           reads.lengths.push(length);
           return (true, length);
@@ -3851,14 +3855,11 @@ final class Translator {
     if (op == IrOp.struct_get) {
       let receiver = body.a[value];
       let field = fieldOf(body, value);
-      if (
-        field == null || field.isMutable || width != termWidth(field.type) ||
-        !this.#isReference(receiver)
-      ) {
+      if (field == null || width != termWidth(field.type) || !this.#isReference(receiver)) {
         return (false, _);
       }
       if (let (true, number) = this.#fieldNumbers.get(field)) {
-        if (let (true, object) = this.#unchanging(loop, receiver, depth + 1, reads)) {
+        if (let (true, object) = this.#atTop(loop, receiver, depth + 1, reads)) {
           let owner = ownerOf(body, value);
           if (owner != null && body.resultType(receiver) is ValTypeRef) {
             reads.objects.push(new ReadObject(object, owner));
@@ -3870,10 +3871,16 @@ final class Translator {
     }
     if (op == IrOp.global_get) {
       let global = globalOf(body, value);
-      if (global == null || canChange(global) || width != termWidth(global.type)) {
+      if (global == null || width != termWidth(global.type)) {
         return (false, _);
       }
-      return (true, this.#immutableGlobal(global));
+      if (!canChange(global)) {
+        return (true, this.#immutableGlobal(global));
+      }
+      if (let (true, number) = this.#globalNumbers.get(global)) {
+        return (true, this.#heap[this.#slotOf(number)]);
+      }
+      return (false, _);
     }
     let operation = operationOf(op);
     if (
@@ -3882,8 +3889,8 @@ final class Translator {
     ) {
       return (false, _);
     }
-    if (let (true, a) = this.#unchanging(loop, body.a[value], depth + 1, reads)) {
-      if (let (true, b) = this.#unchanging(loop, body.b[value], depth + 1, reads)) {
+    if (let (true, a) = this.#atTop(loop, body.a[value], depth + 1, reads)) {
+      if (let (true, b) = this.#atTop(loop, body.b[value], depth + 1, reads)) {
         return (
           true,
           if (operation == Operation.Add) {
