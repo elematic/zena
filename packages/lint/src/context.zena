@@ -488,6 +488,11 @@ export final class RuleContext {
     return unwrapAliases(t);
   }
 
+  /** Whether the type is a refinement type (`type Port = i32 where (…)`). */
+  isRefinement(t: Type | null): boolean {
+    return t is TypeAliasType && t.predicate != null;
+  }
+
   /** Whether the type is one of the wasm value types rather than a reference. */
   isPrimitive(t: Type | null): boolean {
     if (t == null) {
@@ -539,7 +544,10 @@ export final class RuleContext {
    */
   isContextuallyTyped(expr: Node): boolean {
     return match (expr) {
-      case NumberLiteral {raw}: !isBigIntLiteralRaw(raw)
+      case NumberLiteral {raw}: !isBigIntLiteralRaw(raw) || this.isRefinement(this.typeOf(expr))
+      // A string literal is a `String` unless a refinement type is
+      // expected: `let host: NonEmpty = 'localhost'`.
+      case StringLiteral {}: this.isRefinement(this.typeOf(expr))
       case BooleanLiteral {}: true
       case NullLiteral {}: true
       case ArrayLiteral {}: true

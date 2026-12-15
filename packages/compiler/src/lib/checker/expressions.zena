@@ -1034,6 +1034,9 @@ function checkExpressionInner(
   case AsExpression {expression, typeAnnotation, loc}: {
     var targetType: Type = new ErrorType();
     var sourceType: Type = new ErrorType();
+    // `8080 as Port`: the literal has the refinement type only because
+    // of the cast, so the cast is not reported as unnecessary.
+    var typesLiteral = false;
     if (bareGenericClassFor(ctx, typeAnnotation) != null) {
       // Bare generic class (`result as Ok`, `opt as Some`): check the
       // operand first so its type can supply the class's type arguments.
@@ -1066,6 +1069,7 @@ function checkExpressionInner(
         // literal already has the type, so the cast checks nothing.
         // Conditions that cannot be evaluated are left to the cast's
         // check.
+        typesLiteral = true;
         sourceType = checkExpression(ctx, expression, refinementBase(literalOf));
         sourceType = typeLiteralAsRefinement(ctx, expression, sourceType, literalOf, true);
       } else if (castContext == null && isContextTypedNumber(expression) && isNumericType(targetType)) {
@@ -1084,7 +1088,7 @@ function checkExpressionInner(
     } else {
       false
     };
-    let warnCast = (!isNarrowed || isAutoCasted) && !(expression is ThisExpression);
+    let warnCast = (!isNarrowed || isAutoCasted) && !(expression is ThisExpression) && !typesLiteral;
     if (ctx.warnUnnecessaryCasts && warnCast && typesEqual(sourceType, targetType)) {
       ctx.warning(`Unnecessary cast: expression is already of type '${typeToString(targetType)}'.`, DiagnosticCode.UnnecessaryCast, loc);
     }

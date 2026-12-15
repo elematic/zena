@@ -327,6 +327,39 @@ let tests = suite('lint', () => {
     `, 'unnecessary-annotation');
   });
 
+  test('an annotation that makes a literal a refinement type is kept', async (t) => {
+    // Without it, `host` is a `String` and `port` an `i32`, and nothing
+    // checks the literals against the `where` conditions.
+    let source = dedentRaw`
+      type Port = i32 where (self > 0 && self < 65536);
+      type NonEmpty = String where (self != '');
+      function stored(): NonEmpty | null {
+        return null;
+      }
+      export function run(): i32 {
+        let host: NonEmpty = 'localhost';
+        var port: Port = 80;
+        let name: NonEmpty = stored() ?? 'none';
+        port = 443;
+        return host.length + port + name.length;
+      }
+    `;
+    await check(t, source, source, 'unnecessary-annotation');
+  });
+
+  test('a cast of a literal to a refinement type is kept', async (t) => {
+    let source = dedentRaw`
+      type Port = i32 where (self > 0 && self < 65536);
+      type NonEmpty = String where (self != '');
+      export function run(): i32 {
+        let host = 'localhost' as NonEmpty;
+        let port = 80 as Port;
+        return host.length + port;
+      }
+    `;
+    await check(t, source, source, 'unnecessary-cast');
+  });
+
   test('callback parameters typed by the callee lose their annotations', async (t) => {
     await check(t, dedentRaw`
       export function run(): i32 {
