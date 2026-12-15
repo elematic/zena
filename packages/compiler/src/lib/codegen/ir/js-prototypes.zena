@@ -293,7 +293,12 @@ export function lowerJsPrototypes(
   }
 
   // 5. Encode `configureAll` data stream and collect the matching function list.
-  // V8 14.6's `protoconfig` grammar:
+  // Experimental spec drift note: the Custom Descriptors Overview recently
+  // moved `parentidx` to the start of `protoconfig` and renamed the builtin
+  // module to `wasm:js/prototypes`, while V8 14.6 / Node 26 still implements
+  // the earlier `wasm:js-prototypes` name and `parentidx`-last layout below.
+  // Both cannot be emitted at once because the engine rejects the other; update
+  // this layout and the import name together once V8/Node catches up.
   //   vec(constructorconfig) (size 0 or 1)
   //   vec(methodconfig)
   //   parentidx:s32 (-1 for no parent)
@@ -388,6 +393,10 @@ export function lowerJsPrototypes(
   wasm.types.push(startSig);
   let configureAllImport = new WasmFunction(configureAllSig, null, entryModel);
   configureAllImport.name = 'configureAll';
+  // V8 14.6 / Node 26 implements `wasm:js-prototypes` (the spec recently
+  // renamed this to `wasm:js/prototypes`). Update alongside `runtime-js` once
+  // V8/Node catches up — emitting both is not possible since the unrecognized
+  // import fails instantiation.
   configureAllImport.importModule = 'wasm:js-prototypes';
   configureAllImport.importName = 'configureAll';
   wasm.functionImports.push(configureAllImport);
