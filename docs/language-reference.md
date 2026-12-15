@@ -755,6 +755,30 @@ Positive` has no check when the program runs, and `0 as Positive` is an error.
 Where the condition cannot be evaluated, as in `2 as Even` here, the cast
 checks it when the program runs.
 
+#### Exports and external functions
+
+The host of a program, such as the JavaScript that calls its exports, sees
+the type before `where` and is held to no condition. So by default a build
+fails when a refinement type is in a signature the host sees: a parameter or
+the result of an exported function of the library the build starts from, the
+type of an exported variable there, or a parameter or the result of an
+`@external` function.
+
+```zena
+export function half(n: Positive): i32 { // Error in `zena build`
+  return n >> 1;
+}
+
+export function half(n: i32): i32 {      // OK: the cast checks what the
+  return (n as Positive) >> 1;           // host passed
+}
+```
+
+A library that programs import can export a function that takes a
+`Positive`: the rule is about the library a build starts from.
+`zena build --host-refinements trust` builds the program as written, which
+then relies on the host for the condition.
+
 ### Function Types
 
 Function types describe the signature of a function. They are written using

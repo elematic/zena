@@ -5,7 +5,9 @@ refinement type is usable as a value of its base, a cast checks the
 predicate and a test evaluates it and narrows, and a literal is checked
 against the predicate at compile time: steps 1 and 2, step 3 but for
 `match`, and the literals of step 4 of
-[Implementation steps](#implementation-steps).
+[Implementation steps](#implementation-steps). A build refuses a
+refinement type in a signature the host sees, or trusts the host when
+told to ([The host](#the-host)).
 
 A refinement type is a type plus a predicate its values satisfy:
 
@@ -518,6 +520,91 @@ proof is possible, and so that a `static` clause may speak of the type.
 A `debug` modifier on a refinement is not in this design. A type whose
 casts are skipped in some builds is a claim the type system would then
 rely on without evidence, in exactly the builds that run.
+
+### The host
+
+A program's host is the code outside its module: the JavaScript that
+instantiates the module, or the runtime that calls a component's
+exports. The compiler does not check the host, and a refinement type is
+erased, so the host sees the base type.
+
+```zena
+type Positive = i32 where (self > 0);
+
+export function half(n: Positive): i32 {
+  return n >> 1;
+}
+
+@external("env", "count")
+declare function count(): Positive;
+```
+
+A JavaScript host can call `half(-4)`, and the host's `count` can
+return `-4`. Either way a value that fails the predicate has the type
+`Positive`, and no cast ran. The body of `half` and the callers of
+`count` rest on the predicate, and so does any proof the verifier makes
+about them.
+
+A value crosses to or from the host in three kinds of signature:
+
+- the parameters and the result of an exported function of the entry
+  library, which is the library a build starts from, and of its `main`;
+- the type of an exported variable or accessor of the entry library;
+- the parameters and the result of an `@external` function, in
+  whichever library declares it.
+
+The exports of any other library are not the host's. Only the entry
+library's exports become exports of the module, and a library is right
+to export `half` to the programs that import it.
+
+A build chooses what to do about a refinement type in such a signature,
+with the option `--host-refinements` of `zena build` and `zena run`:
+
+- **`refuse`**, the default. The build fails, with an error where the
+  type is written. The author writes the base type in the signature and
+  casts inside, `n as Positive`, which puts the check where the value
+  arrives.
+- **`trust`**. The build goes on, and the program rests on the host
+  passing and returning only values that the predicates hold for. A
+  program already rests on the host for everything else an `@external`
+  declaration says.
+- **`check`**. The compiler runs the predicate where the value crosses,
+  as a cast written there would. **Not built.** It needs a wrapper
+  around each such export and import, and for a callback a wrapper
+  around the function value.
+
+What is decided about the rule:
+
+- **A build asks, and a check does not.** A check alone has no host.
+  An editor checks each open library as if it were an entry library, so
+  an error from the type checker would appear on `half` in a library
+  that only programs import. `zena build` and `zena run` report the
+  error. `zena check`, `zena lint` and the language service do not.
+  The rule is `refinementsAtHostBoundary` in
+  `packages/compiler/src/lib/analysis/host-boundary.zena`, which the
+  build driver calls after the check.
+- **A refinement anywhere in the signature counts**, inside another
+  type too: an element of an array, a field of a record, a parameter or
+  the result of a callback. A callback is why the rule does not stop at
+  parameters. An `@external` function that takes
+  `(n: Positive) => void` hands the host a function, and the host calls
+  the function with any `i32`.
+- **A generic function is passed over.** The module never exports one.
+
+The alternative to "anywhere" is to refuse a refinement only where the
+host supplies the value: a parameter of an export, the result of an
+external function, and the reverse inside each callback type. The
+result of `half` could then be a `Positive`. That is sound and accepts
+more programs. It is not what is built, because the rule would have to
+be explained by direction, and the fix it saves is writing the base
+type as the result.
+
+Not covered by `refuse` yet, and so the same as `trust` today:
+
+- the methods and fields of a class that the entry library exports,
+  which the host can call when the build makes exported classes into
+  JavaScript classes (`--js-prototypes`);
+- a resource of a component's world, whose methods the host calls.
 
 ## The verifier's obligations
 

@@ -26,7 +26,9 @@ import { migrateWorkspaceToZebra } from 'zebra/zebra-config';
 import { benchCommand } from './bench-run.zena';
 import { CliBuildStepRunner } from './build-run.zena';
 import { checkCommand } from './check.zena';
-import { CompileFailure, CompileRequest, compileBatch, compileTo } from './compile.zena';
+import {
+  CompileFailure, CompileRequest, compileBatch, compileTo, readHostRefinements
+} from './compile.zena';
 import { Options, repoRelative, resolveUserPath, userCwd } from './env.zena';
 import { runCommand } from './run.zena';
 import { lspCommand } from './lsp.zena';
@@ -44,6 +46,9 @@ function describe() {
     help: 'Compile even if the cache has an answer',
   };
   let time = {type: OptionType.Flag, help: "Print the compiler's phase timings"};
+  let hostRefinements = {
+    help: 'A refinement type in a signature the host sees: refuse (default) or trust',
+  };
   return new ArgParser({
     name: 'zena',
     help: 'The Zena compiler and toolchain',
@@ -93,6 +98,7 @@ function describe() {
             type: OptionType.Flag,
             help: 'Expose exported classes as JS classes via wasm:js-prototypes (experimental: V8 only, implies --custom-descriptors)',
           },
+          'host-refinements' => hostRefinements,
           'jobs' => {
             abbr: 'j',
             help: 'Maximum concurrent target scripts to run',
@@ -151,6 +157,7 @@ function describe() {
         options: {
           'help' => help,
           'invoke' => {help: 'The exported function to call'},
+          'host-refinements' => hostRefinements,
           'dir' => {
             type: OptionType.MultiString,
             help: 'Pre-open a directory, as HOST or HOST::GUEST',
@@ -707,6 +714,9 @@ async function buildBatch(args: ParsedArgs, options: Options): Future<i32> {
   template.compactImports = args.getFlag('compact-imports');
   template.customDescriptors = args.getFlag('custom-descriptors');
   template.jsPrototypes = args.getFlag('js-prototypes');
+  if (!readHostRefinements(args, template)) {
+    return 2;
+  }
   await compileBatch(pairs, template, options);
   return 0;
 }
@@ -753,6 +763,9 @@ async function buildFile(
   request.compactImports = args.getFlag('compact-imports');
   request.customDescriptors = args.getFlag('custom-descriptors');
   request.jsPrototypes = args.getFlag('js-prototypes');
+  if (!readHostRefinements(args, request)) {
+    return 2;
+  }
   await compileTo(request, options, resolveUserPath(output));
   return 0;
 }

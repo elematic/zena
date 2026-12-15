@@ -1263,6 +1263,13 @@ function halfOrZero(n: i32): i32 {
   }
   return 0;
 }
+
+// ❌ Error in `zena build`: the host that calls an export is not held to
+// the condition. Take an i32 and cast, or build with
+// `--host-refinements trust`.
+export function half(n: Positive): i32 {
+  return n >> 1;
+}
 ```
 
 ### Union Types

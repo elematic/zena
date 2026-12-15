@@ -19,6 +19,8 @@ import {
   Diagnostic, DiagnosticSeverity, formatDiagnostic,
 } from '../lib/diagnostics.zena';
 import { Compiler, createCompiler, checkCompilation, ProgramCheckResult } from '../lib/compiler.zena';
+import { refinementsAtHostBoundary } from '../lib/analysis/host-boundary.zena';
+import { CompilationUnit, Program } from '../lib/program.zena';
 import { CompilerHost } from '../lib/library-loader.zena';
 import { loadWorkspace } from '../lib/package-manifest.zena';
 import { Discovery, TestFile, registerSuites } from './portable-harness.zena';
@@ -195,6 +197,26 @@ async function runSemanticTest(f: TestFile) {
       for (let diag in checkResult.results[file.path].diagnostics) {
         diagnostics.push(diag);
       }
+    }
+  }
+
+  // A check has no host, so what a build refuses at the host boundary
+  // is asked for by the tests that are about it
+  // (`@hostRefinements: refuse`), as a build asks after its check.
+  if (f.directive('hostRefinements') == 'refuse') {
+    let units = new Array<CompilationUnit>();
+    var entryUnit: CompilationUnit | null = null;
+    for (let file in result.files) {
+      if (checkResult.results.has(file.path)) {
+        let unit = {ast: file.ast, model: checkResult.results[file.path].model};
+        units.push(unit);
+        if (file.path == result.entry.path) {
+          entryUnit = unit;
+        }
+      }
+    }
+    for (let diag in refinementsAtHostBoundary(new Program(units, entryUnit))) {
+      diagnostics.push(diag);
     }
   }
 
