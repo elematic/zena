@@ -301,6 +301,32 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'countDownFound').verdict == Verdict.Proved);
   });
 
+  test('an array\'s length is a bound that no turn changes', async () => {
+    let verifier = await verified('loops.zena');
+    // The loop's test reads `values.length` in each turn, and `values`
+    // comes from outside the loop.
+    isTrue(resultFor(verifier, 'lengthFound').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'forLengthFound').verdict == Verdict.Proved);
+    // A turn assigns the variable that holds the array.
+    isTrue(resultFor(verifier, 'otherLengthFound').verdict == Verdict.NotProved);
+  });
+
+  test('a value that the loop computes from what no turn changes is a bound', async () => {
+    let verifier = await verified('loops.zena');
+    // `values.length - 1`, a module `let`, a field without `var`, and
+    // twice the length of an array in such a field.
+    isTrue(resultFor(verifier, 'belowLastFound').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'limitFound').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'Shelf.slotsFound').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'Shelf.twiceItemsFound').verdict == Verdict.Proved);
+    // A field with `var` is not proposed.
+    let used = resultFor(verifier, 'Shelf.usedFound');
+    isTrue(used.verdict == Verdict.NotProved);
+    isFalse(used.isExact);
+    // A turn changes one operand of the difference.
+    isTrue(resultFor(verifier, 'Shelf.steppedFound').verdict == Verdict.NotProved);
+  });
+
   test('a bound that a loop does not keep is not relied on', async () => {
     let verifier = await verified('loops.zena');
     // A turn that adds 2 does not keep `i <= limit`.

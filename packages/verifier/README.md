@@ -241,6 +241,19 @@ countFound: 'ensures (result == limit)' is proved.
   `i <= limit` here. A variable that every turn subtracts such a
   constant from, or leaves alone, gets the same conditions with
   "below" and "above" exchanged.
+- **A value that the loop computes again in each turn can be one that
+  no turn changes.** In `while (i < values.length)` the loop reads the
+  length each time round, and the length of a `FixedArray` or an
+  `ImmutableArray` never changes. So the verifier proposes
+  `i <= values.length` as it proposes `i <= limit`. The same holds for
+  a field without `var`, for a module `let` given a literal, and for a
+  sum, a difference or a product of such values, constants and values
+  from before the loop: `while (i < this.items.length - 1)` gives
+  `i <= this.items.length - 1`. `lengthFound`, `belowLastFound` and the
+  methods of `Shelf` in `test-files/loops.zena` return such counters.
+  A loop that assigns the variable holding the array gets no such
+  condition, and neither does a limit read from a field with `var` or
+  returned by a call, such as the `length` of a `GrowableArray`.
 - **A proposed condition is proved before a proof relies on it**, by
   induction, as a written invariant is. With `i += 2` in `countFound`
   the verifier still proposes `i <= limit`. A turn that begins with
@@ -262,7 +275,8 @@ An `invariant` is still needed for what the verifier does not find: a
 condition that relates two variables of a loop, such as `sum == i`; a
 bound on a variable that a turn changes by anything other than a
 constant; a bound by a value that the loop computes again in each
-turn, such as `items.length` read in the loop's test; and anything
+turn, such as the `length` of a `GrowableArray` read in the loop's
+test, which is a call of a getter; and anything
 about a loop in a callee's body that the verifier reads.
 
 A direct call is known by its callee's clauses. A clause that those do

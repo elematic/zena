@@ -1621,9 +1621,42 @@ variable. A fact that the verifier has given up on is "out" here and
   is not above one. The value is of two kinds. One is the argument
   that the edge into the loop hands the parameter, for a loop that
   exactly one edge enters. The other is what a `<`, `<=`, `>` or `>=`
-  instruction of the loop compares the parameter with, when that is a
-  constant or is computed outside the loop. A `Translator` that reads
-  a callee's body proposes none.
+  instruction of the loop compares the parameter with, when no turn
+  changes that value (next point). A `Translator` that reads a
+  callee's body proposes none.
+- **`#unchanging` says which values no turn changes, and makes the
+  term of one.** Such a value is a constant, a value that a block
+  outside the loop computes, or an instruction of the loop that reads
+  only what never changes: the length of an array ("How arrays are
+  read"), a field without `var`, a module variable that cannot change
+  (`canChange`), and a sum, a difference or a product, each of such
+  values. So the test `i < this.items.length - 1`, which the loop
+  computes in each turn, gives `i <= this.items.length - 1`. The
+  instructions are in blocks that the walk has not reached when the
+  header is translated, so `#unchanging` makes the term from the
+  header's heap. It is the term the walk makes for the instruction
+  later: the lengths, and a field without `var`, are one array for the
+  whole body. `lengthFound`, `forLengthFound`, `belowLastFound`,
+  `limitFound`, `Shelf.slotsFound` and `Shelf.twiceItemsFound` are the
+  fixtures. In `otherLengthFound` a turn assigns the variable that
+  holds the array, so the array is a parameter of the header, and in
+  `Shelf.steppedFound` one operand of the difference is. Nothing is
+  proposed for either.
+- **A field with `var` is not such a value**, also in a loop that does
+  not assign it (`Shelf.usedFound`). Which fields a loop may write
+  depends on which callees' bodies the translation reads
+  (`#loopWrites`), and every translation has to propose the same
+  conditions (below). The result of a call is not one either, so the
+  `length` of a `GrowableArray` gives no bound.
+- **The header grants what is known of a bound's reads**
+  (`BoundReads`, `#proposeLoopFacts`): a length is not negative
+  (`#grantLength`), and an object whose field is read through a type
+  without null was made by a constructor (`#supposeMade`). Both are
+  otherwise granted where an instruction reads the length or the
+  field, which is after the header. Without them `i <= values.length`
+  and `i <= this.slots` are not known to be true when the loop is
+  entered with `i` 0. `Shelf.slotsFound` needs the second:
+  `Shelf`'s constructor requires `slots >= 0`.
 - **Which bounds a parameter gets depends on its step** (`#stepOf`,
   `Step`). The step says what the arguments are that the edges back
   to the header hand the parameter `i`. It is `Step.Up` when each is
@@ -1658,7 +1691,7 @@ variable. A fact that the verifier has given up on is "out" here and
   their places in the list (`Proved.loopFacts`), as it does the
   clauses, so the lists have to agree. `#loopCandidates` proposes no
   condition twice for a loop, and it tells that two are the same from
-  their instructions (`Candidate.isSameAs`), not from their terms.
+  their instructions (`#isSameValue`), not from their terms.
   Two bounds can be the results of two calls. A translation that
   reads the callees' bodies can have one term for both where the
   first translation has two. If two conditions were the same when
