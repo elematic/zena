@@ -548,7 +548,8 @@ arguments' types are what the callee requires, and its result's type is
 what the callee ensures. That is the modular verification SPARK and
 Liquid Haskell do, and refinement types are why it is modular.
 
-What is built of the assumptions is a function's parameters:
+The assumptions are built for a function's parameters and for every
+value of a refinement type that a body reads:
 
 ```zena
 function half(n: Positive): i32
@@ -556,29 +557,73 @@ function half(n: Positive): i32
 {
   return div(100, n);
 }
+
+function share(server: Server, source: Source): i32
+  ensures (result >= 0)
+{
+  return div(source.next(), server.port);
+}
 ```
 
-The verifier proves the clause from `n > 0`, as if `half` had
+The verifier proves the first clause from `n > 0`, as if `half` had
 `requires (n > 0)`. No caller is asked anything, since the checker
-already refused a call that passes a plain `i32`. In the verifier's
-compile, lowering emits the predicate of each such parameter at the
-function's entry and records it as a clause check with no cast
-(`lowerParameterRefinement`). The verifier asks nothing about a check
-of that kind, and supposes its predicate in the body as it supposes a
-`requires` that the program checks. A build emits nothing for a
-parameter. The predicates are the ones of the parameter's
-declared type: for `type Even = Positive where (…)`, both.
+already refused a call that passes a plain `i32`. It proves the second
+from the types of `source.next()` and `server.port`, both `Positive`:
+nothing else says what a call through an interface returns, or what a
+record that the function was handed holds.
 
-Not built: a function's result, a field, an array's element and a local
-variable of a refinement type. The verifier knows that such a value
-passes the predicate only where a cast or a parameter says so. A
-parameter declared with a type parameter, `value: T`, is not known to
-pass a predicate either, when a caller's `T` is a refinement.
+In the verifier's compile, lowering emits the predicate of each such
+parameter at the function's entry, and the predicate of each such
+value where the expression that gives it is lowered, and records each
+as a clause check of that parameter or expression
+(`lowerRefinementFact`, `IrClauseCheck.subject`). The verifier
+asks nothing about a check of that kind, and supposes its predicate
+from there on as it supposes a `requires` that the program checks. A
+build emits nothing. The predicates are the ones of the declared type:
+for `type Even = Positive where (…)`, both.
 
-The fact about a parameter rests on every value of the type having
-passed the predicate. An argument from outside the program has not: a
-host can call an exported function with any value of the base type
-(#1727).
+A value gets the fact where it is read, whatever gave it: a call's
+result, a field, an element of an array, a variable of the library,
+the value of an `if` or a `match`, a name that a pattern bound. Four
+kinds of expression are left out, because their value is known to pass
+without a fact. A literal was evaluated by the checker. A cast ran the
+predicate just before. An assignment's value is the value assigned. A
+parameter that cannot be assigned got its fact at the function's
+entry. A `var` gets the fact at each read: it may be a loop's
+variable, and the verifier knows nothing of a loop's variable at the
+start of a turn but what an invariant says.
+
+The type is the one the checker found for the expression. For an
+operand of a built-in operation that is not the node's type any more
+([Values and subtyping](#values-and-subtyping)): `server.port + 1`
+reads `server.port` as an `i32`, and its node says `i32`. The checker
+keeps the refinement type beside the node for the verifier's compile
+(`SemanticModel.valueTypeOf`).
+
+No fact is emitted while a fact's own predicate is lowered. A
+predicate can call a function whose result has the predicate's type,
+as in `type Capped = i32 where (self <= cap())` with
+`cap(): Capped`, and the fact for that result would be the predicate
+again without end.
+
+Nothing is to prove where a value of a refinement type is stored or
+returned. The checker refuses `this.port = n` and `return n` for an
+`n` that is a plain `i32`, so every value that reaches a field, an
+element or a `return` of the type came from a cast, a test, a literal
+or another value of the type. That rule is what the facts rest on.
+
+Not built: a value declared with a type parameter, `value: T`, is not
+known to pass a predicate when a caller's `T` is a refinement. A
+generic body is lowered once for every `T` with the same
+representation, and its `T` is no refinement type. The caller has the
+fact for what a generic function returns to it: `ports[i]` is a
+`Positive` where `ports` is a `FixedArray<Positive>`.
+
+The facts rest on every value of the type having passed the predicate.
+Two things can break that today. An argument from outside the program
+has not passed it: a host can call an exported function with any value
+of the base type (#1727). And a cast to a type parameter, `x as T`,
+runs no predicate when `T` is a refinement (#1734).
 
 The theory is wasm's: `i32` arithmetic wraps, so the solver reasons in
 bit-vectors, and answers questions about the code that runs.

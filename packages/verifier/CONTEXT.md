@@ -88,12 +88,22 @@ the records (`#readClauseChecks`):
   Its result is never a fault (`ClauseResult.isCast`): the cast is how
   the program asks whether the value passes. `test-files/casts.zena`
   has the cases. The clause is written at the type, so lowering
-  records the cast with the check (`IrClauseCheck.cast`), and the
-  result is placed at the cast (`ClauseCheck.site`);
-- a `where` clause's check with no cast is what the type of a
-  parameter says. In this compile alone, lowering emits the conditions
-  of each parameter of a refinement type at the function's entry
-  (`lowerParameterRefinement`). Such a check is no `ClauseCheck` and
+  records the cast with the check, as what the condition is checked of
+  (`IrClauseCheck.subject`), and the result is placed at the cast
+  (`ClauseCheck.site`);
+- a `where` clause's check of anything but a cast is what a refinement
+  type says of a value (`IrClauseCheck.isFact`): its subject is a
+  parameter or an expression. In this compile alone, lowering emits
+  the conditions of
+  each parameter of a refinement type at the function's entry, and of
+  each value of one after the expression that gives it: a call, a
+  read of a field, an element or a variable, an `if`
+  (`lowerRefinementFact`; refinement-types.md, "The verifier's
+  obligations", says which expressions are left out). So a fact can
+  sit anywhere in a body, a loop's header included, between the
+  header's parameters and the loop's test.
+  `test-files/refinement-values.zena` has the cases, `countToPort`
+  the one for a header. Such a check is no `ClauseCheck` and
   gets no question: the path past it has its condition
   (`#translateBranch`), as the path past an unmarked `requires` has,
   since a value has the type only after a cast, a test or the checker

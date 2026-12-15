@@ -681,6 +681,44 @@ export let tests = suite('zena-lang:verifier', () => {
     }
   });
 
+  test('a value of a refinement type passes the type\'s condition where it is read', async () => {
+    let verifier = await verified('refinement-values.zena');
+    // A call's result, also as an operand, whose node has the type
+    // before `where`.
+    isTrue(resultFor(verifier, 'fromCall').verdict == Verdict.Proved);
+    let asOperand = resultFor(verifier, 'callAsOperand');
+    isTrue(asOperand.verdict == Verdict.Proved, asOperand.describe());
+    // A record's field, a field with `var` after a call, an element, a
+    // variable of the file, and a name bound by a pattern.
+    for (let name in ['fromField', 'fromVarField', 'fromElement', 'fromVariable', 'fromPattern']) {
+      let result = resultFor(verifier, name);
+      isTrue(result.verdict == Verdict.Proved, result.describe());
+    }
+    // A `var` that a loop assigns, and the value of an `if`.
+    isTrue(resultFor(verifier, 'fromLoop').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'fromIf').verdict == Verdict.Proved);
+    // A fact in a loop's header leaves the loop's own facts found.
+    let counted = resultFor(verifier, 'countToPort');
+    isTrue(counted.verdict == Verdict.Proved, counted.describe());
+    // A condition that calls a function of its own type.
+    isTrue(resultFor(verifier, 'underCap').verdict == Verdict.Proved);
+    // The type says no more than its condition, and nothing of a value
+    // of another type.
+    let aboveOne = resultFor(verifier, 'callAboveOne');
+    isTrue(aboveOne.verdict == Verdict.NotProved, aboveOne.describe());
+    isFalse(aboveOne.isFault, aboveOne.describe());
+    isTrue(resultFor(verifier, 'fromName').verdict == Verdict.NotProved);
+    // Nothing is asked about a fact: the only results about a `where`
+    // clause are the file's two casts.
+    var casts = 0;
+    for (let result in verifier.results) {
+      if (result.isCast) {
+        casts += 1;
+      }
+    }
+    equal(casts, 2);
+  });
+
   test('a result knows where its clause is written', async () => {
     let result = resultFor(await verified('ensures.zena'), 'next');
     equal(result.path, 'packages/verifier/test-files/ensures.zena');

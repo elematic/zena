@@ -3393,10 +3393,11 @@ rules were considered:
    ([Loop facts the verifier finds](#loop-facts-the-verifier-finds)).
 6. Casts to refinements as obligations, and predicates as assumptions.
    Built: a cast is a clause check of the function it is in, and the
-   predicate of a parameter's refinement type is a fact in the
-   function's body. Not built: the predicate of a result, a field, an
-   element or a local variable (refinement-types.md, "The verifier's
-   obligations").
+   predicate of a refinement type is a fact in a function's body, for
+   each parameter of the type and for each value of it that the body
+   reads: a call's result, a field, an element, a variable. Not built:
+   the predicate for a value declared with a type parameter
+   (refinement-types.md, "The verifier's obligations").
 7. Mutable state: arrays and unknown functions in the solver; field
    maps, module variables, the set of fields and module variables a
    function may write, and `await` in the verifier; then new objects

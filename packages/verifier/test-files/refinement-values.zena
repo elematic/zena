@@ -1,0 +1,164 @@
+// Values of a refinement type that a body reads, verified by
+// test/verify_test.zena. A value of the type passed the type's `where`
+// condition when it was made, wherever the body gets it from: a call's
+// result, a field, an element, a variable of the file, a name that a
+// pattern binds. So the body may rest on the condition at each read.
+
+import { div } from 'zena:math';
+
+type Positive = i32 where (self > 0);
+type Server = {name: String, port: Positive};
+
+interface Source {
+  next(): Positive;
+}
+
+final class Counter implements Source {
+  var count: Positive = 1;
+
+  next(): Positive {
+    let after = this.count + 1;
+    if (after is Positive) {
+      this.count = after;
+    }
+    return this.count;
+  }
+}
+
+var limit: Positive = 10;
+
+export function setLimit(n: Positive): void {
+  limit = n;
+}
+
+/** The result of a call through an interface, which has no body to read. */
+export function fromCall(source: Source): boolean
+  ensures (result)
+{
+  return source.next() > 0;
+}
+
+/** The result used as an operand: the divisor is not zero. */
+export function callAsOperand(source: Source): i32
+  ensures (result >= 0)
+{
+  return div(100, source.next());
+}
+
+/** False when the source answers 1, which is a `Positive`. */
+export function callAboveOne(source: Source): boolean
+  ensures (result)
+{
+  return source.next() > 1;
+}
+
+/** A field of a record. */
+export function fromField(server: Server): boolean
+  ensures (result)
+{
+  return server.port > 0;
+}
+
+/** A field with `var`, which any call may have written. */
+export function fromVarField(counter: Counter): boolean
+  ensures (result)
+{
+  counter.next();
+  return counter.count > 0;
+}
+
+/** An element of an array. */
+export function fromElement(ports: FixedArray<Positive>, i: i32): boolean
+  requires (i >= 0 && i < ports.length)
+  ensures (result)
+{
+  return ports[i] > 0;
+}
+
+/** A variable of the file that another function writes. */
+export function fromVariable(): boolean
+  ensures (result)
+{
+  return limit > 0;
+}
+
+/** A name bound by a pattern. */
+export function fromPattern(server: Server): boolean
+  ensures (result)
+{
+  let {port} = server;
+  return port > 0;
+}
+
+/** A `var` that a loop assigns: each value assigned was a `Positive`. */
+export function fromLoop(source: Source, turns: i32): boolean
+  ensures (result)
+{
+  var last: Positive = 1;
+  var i = 0;
+  while (i < turns) {
+    last = source.next();
+    i += 1;
+  }
+  return last > 0;
+}
+
+/** The value of an `if` whose arms are both of the type. */
+export function fromIf(source: Source, server: Server, first: boolean): boolean
+  ensures (result)
+{
+  let chosen = if (first) source.next() else server.port;
+  return chosen > 0;
+}
+
+/**
+ * A loop whose condition reads a value of the type. The fact sits
+ * between the loop's header and its test, and the bounds the verifier
+ * finds for `i` still hold: `i` ends at the port, which is above 0.
+ */
+export function countToPort(server: Server): i32
+  ensures (result > 0)
+{
+  var i = 0;
+  while (i < server.port) {
+    i += 1;
+  }
+  return i;
+}
+
+type Capped = i32 where (self <= cap());
+
+/**
+ * A condition that calls a function whose result has the condition's
+ * own type. The fact for that result is not the condition once more.
+ */
+function cap(): Capped {
+  return 100 as Capped;
+}
+
+/** Nothing is known of what `cap` returns but that it is a `Capped`. */
+export function underCap(n: Capped): boolean
+  ensures (result)
+{
+  return n <= cap();
+}
+
+/** A field of another type says nothing of the kind. */
+export function fromName(server: Server): boolean
+  ensures (result)
+{
+  return server.name != '';
+}
+
+export function main(): i32 {
+  let counter = new Counter();
+  let server: Server = {name: 'local', port: 80};
+  let ports = new FixedArray<Positive>(2, 1);
+  setLimit(20);
+  let all = fromCall(counter) && callAboveOne(counter) && fromField(server) &&
+      fromVarField(counter) && fromElement(ports, 0) && fromVariable() &&
+      fromPattern(server) && fromLoop(counter, 3) && fromIf(counter, server, true) &&
+      fromName(server) && underCap(7 as Capped);
+  let count = if (all) 1 else 0;
+  return count + callAsOperand(counter) + countToPort(server);
+}

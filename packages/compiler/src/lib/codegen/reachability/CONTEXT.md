@@ -329,10 +329,14 @@ walk of a body finds callees through dependency records and not
 through the nodes it visits.
 
 In the verifier's compile a parameter of a refinement type runs the
-conditions too, at its function's entry (`lowerParameterRefinement`),
-and `noteRefinementChecks` does the same for each `Parameter` of a
-body that is walked. A `Parameter` is a site of
-`registerInstantiations` in that compile only.
+conditions too, at its function's entry, and so does each value of
+one where a body reads it (`lowerRefinementFact`).
+`noteRefinementChecks` does the same for each `Parameter` of a body
+that is walked and for each node whose value the checker gave a
+refinement type (`SemanticModel.valueTypeOf`). Both are sites of
+`registerInstantiations` in that compile only. A condition is reached
+once for the whole compile (`#factConditions`), since lowering emits
+it at many reads.
 
 ## A Library Compile Declares Stand-ins
 
