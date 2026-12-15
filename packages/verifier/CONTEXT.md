@@ -1621,33 +1621,46 @@ variable. A fact that the verifier has given up on is "out" here and
   is not above one. The value is of two kinds. One is the argument
   that the edge into the loop hands the parameter, for a loop that
   exactly one edge enters. The other is what a `<`, `<=`, `>` or `>=`
-  instruction of the loop compares the parameter with, when no turn
-  changes that value (next point). A `Translator` that reads a
+  instruction of the loop compares the parameter with, when that
+  value has a term at the top of the loop (next point). A `Translator` that reads a
   callee's body proposes none.
-- **`#unchanging` says which values no turn changes, and makes the
-  term of one.** Such a value is a constant, a value that a block
-  outside the loop computes, or an instruction of the loop that reads
-  only what never changes: the length of an array ("How arrays are
-  read"), a field without `var`, a module variable that cannot change
-  (`canChange`), and a sum, a difference or a product, each of such
+- **`#atTop` makes the term of what an instruction of the loop would
+  compute at the top of the loop**, where it computes its value from
+  the state alone: a constant, a value that a block outside the loop
+  computes, the length of an array ("How arrays are read"), a field, a
+  module variable, and a sum, a difference or a product, each of such
   values. So the test `i < this.items.length - 1`, which the loop
   computes in each turn, gives `i <= this.items.length - 1`. The
   instructions are in blocks that the walk has not reached when the
-  header is translated, so `#unchanging` makes the term from the
-  header's heap. It is the term the walk makes for the instruction
-  later: the lengths, and a field without `var`, are one array for the
-  whole body. `lengthFound`, `forLengthFound`, `belowLastFound`,
+  header is translated, so `#atTop` makes the term from the header's
+  heap. `lengthFound`, `forLengthFound`, `belowLastFound`,
   `limitFound`, `Shelf.slotsFound` and `Shelf.twiceItemsFound` are the
   fixtures. In `otherLengthFound` a turn assigns the variable that
   holds the array, so the array is a parameter of the header, and in
   `Shelf.steppedFound` one operand of the difference is. Nothing is
-  proposed for either.
-- **A field with `var` is not such a value**, also in a loop that does
-  not assign it (`Shelf.usedFound`). Which fields a loop may write
-  depends on which callees' bodies the translation reads
-  (`#loopWrites`), and every translation has to propose the same
-  conditions (below). The result of a call is not one either, so the
+  proposed for either. The result of a call has no such term, so the
   `length` of a `GrowableArray` gives no bound.
+- **Whether a turn changes the bound is not looked at.** For a field
+  with `var`, the term is what the field holds at the top of a turn:
+  an element of the header's array for the field, which is a new
+  variable when the loop may write the field ("How fields are read").
+  The condition is then about each turn's start, and the solver says
+  whether a turn keeps it. `Shelf.usedFound` and `quotaFound` have a
+  loop that leaves the bound alone. `Shelf.raisedFound` has one that
+  assigns the field and keeps the condition. In `Shelf.drainedFound`,
+  `spentFound` and `Shelf.otherUsedFound` a turn breaks the
+  condition, and the clause of each is false. A turn of
+  `Shelf.calledFound`, `Shelf.keptFound` and `Shelf.callbackFound`
+  calls code that can assign the field, through `this`, through a
+  module variable that holds the shelf, or from a function value. A
+  turn of `awaitedFound` awaits, and another task can assign the field
+  while the function is suspended. In each the header's array for the
+  field is a new variable and the edge back brings another, so the
+  condition is not proved. Looking for the loop's
+  writes in `#atTop` would also be wrong: which fields a loop may
+  write depends on which callees' bodies the translation reads
+  (`#loopWrites`), and every translation has to propose the same
+  conditions (below).
 - **The header grants what is known of a bound's reads**
   (`BoundReads`, `#proposeLoopFacts`): a length is not negative
   (`#grantLength`), and an object whose field is read through a type

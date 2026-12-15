@@ -319,12 +319,39 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'limitFound').verdict == Verdict.Proved);
     isTrue(resultFor(verifier, 'Shelf.slotsFound').verdict == Verdict.Proved);
     isTrue(resultFor(verifier, 'Shelf.twiceItemsFound').verdict == Verdict.Proved);
-    // A field with `var` is not proposed.
-    let used = resultFor(verifier, 'Shelf.usedFound');
-    isTrue(used.verdict == Verdict.NotProved);
-    isFalse(used.isExact);
     // A turn changes one operand of the difference.
     isTrue(resultFor(verifier, 'Shelf.steppedFound').verdict == Verdict.NotProved);
+  });
+
+  test('a bound read from state that can change is what it holds at the top', async () => {
+    let verifier = await verified('loops.zena');
+    // A field with `var` and a module `var` that no turn assigns.
+    isTrue(resultFor(verifier, 'Shelf.usedFound').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'quotaFound').verdict == Verdict.Proved);
+    // A turn assigns the field and keeps the bound.
+    isTrue(resultFor(verifier, 'Shelf.raisedFound').verdict == Verdict.Proved);
+    // A turn lowers the field or the module variable, and the clause
+    // is false.
+    for (let name in ['Shelf.drainedFound', 'spentFound']) {
+      let result = resultFor(verifier, name);
+      isTrue(result.verdict == Verdict.NotProved);
+      isFalse(result.isExact);
+    }
+    // A turn assigns the field of an object that may be this one.
+    isTrue(resultFor(verifier, 'Shelf.otherUsedFound').verdict == Verdict.NotProved);
+  });
+
+  test('a bound is not kept past code that can assign it from elsewhere', async () => {
+    let verifier = await verified('loops.zena');
+    // A turn calls a method of the shelf, a function that reaches the
+    // shelf through a module variable, or a function value.
+    for (let name in ['Shelf.calledFound', 'Shelf.keptFound', 'Shelf.callbackFound']) {
+      isTrue(resultFor(verifier, name).verdict == Verdict.NotProved);
+    }
+    // A turn awaits, and another task can assign the field meanwhile.
+    isTrue(resultFor(verifier, 'awaitedFound').verdict == Verdict.NotProved);
+    // With the `await` before the loop, the bound holds.
+    isTrue(resultFor(verifier, 'awaitedBeforeFound').verdict == Verdict.Proved);
   });
 
   test('a bound that a loop does not keep is not relied on', async () => {
