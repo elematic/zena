@@ -1,0 +1,184 @@
+/**
+ * Refinement types where a value crosses to the host
+ * (docs/design/refinement-types.md, "The host").
+ *
+ * A refinement type is erased: a `Positive` is an `i32` in the module.
+ * Inside a program every `Positive` got its type from a literal the
+ * checker evaluated, a cast or a test that ran the `where` condition.
+ * A host is held to none of that. It calls an exported function of the
+ * entry library with any `i32`, and returns any `i32` from an external
+ * function.
+ *
+ * So this is a rule of a build, and of its entry library. A check
+ * alone has no host: an editor checks each open library as an entry,
+ * and a library may well export a function that takes a `Positive` to
+ * the programs that import it. The driver that goes on to emit a
+ * module asks here after the check.
+ */
+
+import {
+  DeclareFunction, FunctionDeclaration, IdentifierPattern,
+  ModuleAccessorDeclaration, Parameter, SourceLocation,
+  VariableDeclaration,
+} from '../ast.zena';
+import { refinementIn } from '../checker/relations.zena';
+import {
+  Diagnostic, DiagnosticCode, DiagnosticSeverity, SourceSpan, spanOf,
+} from '../diagnostics.zena';
+import { CompilationUnit, Program } from '../program.zena';
+import { SemanticModel } from '../semantic-model.zena';
+import { FunctionType, Type, refinementBase, typeToString } from '../types.zena';
+
+/** What a build does about a refinement type in a signature the host sees. */
+export enum HostRefinements {
+  /** The build fails. */
+  Refuse,
+  /**
+   * The build goes on, and the program rests on the host passing and
+   * returning only values that the `where` conditions hold for.
+   */
+  Trust,
+}
+
+/** The behavior that `--host-refinements` names, or nothing for another word. */
+export function parseHostRefinements(text: String): inline (true, HostRefinements) | (false, _) {
+  if (text == 'refuse') { return (true, HostRefinements.Refuse); }
+  if (text == 'trust') { return (true, HostRefinements.Trust); }
+  return (false, _);
+}
+
+/**
+ * An error for each refinement type in a signature the host sees:
+ *
+ * - a parameter or the result of an exported function of the entry
+ *   library, and of its `main`;
+ * - the type of an exported variable or accessor of the entry library;
+ * - a parameter or the result of an `@external` function, in whichever
+ *   library declares it.
+ *
+ * A refinement inside the type counts: an element of an array, a
+ * field of a record, a parameter or the result of a callback. A
+ * generic function is passed over, since the host is never handed one.
+ */
+export function refinementsAtHostBoundary(program: Program): GrowableArray<Diagnostic> {
+  let found = new GrowableArray<Diagnostic>();
+  let entry = program.entryPoint;
+  for (let unit in program.units) {
+    let isEntry = entry != null && unit.ast.path == entry.ast.path;
+    for (let statement in unit.ast.body) {
+      if (statement is DeclareFunction) {
+        if (statement.externalModule != null) {
+          checkExternal(found, unit, statement);
+        }
+      } else if (!isEntry) {
+        continue;
+      } else if (statement is FunctionDeclaration) {
+        if (statement.exported || statement.name.name == 'main') {
+          checkFunction(found, unit, statement);
+        }
+      } else if (statement is VariableDeclaration) {
+        if (statement.exported) {
+          checkVariable(found, unit, statement);
+        }
+      } else if (statement is ModuleAccessorDeclaration) {
+        if (statement.exported) {
+          checkAccessor(found, unit, statement);
+        }
+      }
+    }
+  }
+  return found;
+}
+
+function checkFunction(found: GrowableArray<Diagnostic>, unit: CompilationUnit, declaration: FunctionDeclaration) {
+  let {func} = declaration;
+  let typeParameters = func.typeParameters;
+  if (typeParameters != null && typeParameters.length > 0) { return; }
+  let declared = unit.model.getNodeType(declaration) ?? unit.model.getNodeType(func);
+  if (declared is FunctionType) {
+    let returnLoc = func.returnType?.loc ?? declaration.name.loc;
+    checkSignature(found, unit.model, `Exported function '${declaration.name.name}'`,
+        declared, func.params, returnLoc);
+  }
+}
+
+function checkExternal(found: GrowableArray<Diagnostic>, unit: CompilationUnit, declaration: DeclareFunction) {
+  let {model} = unit;
+  var declared = model.getNodeType(declaration);
+  if (declared == null) {
+    let binding = model.resolveDeclaration(declaration);
+    if (binding != null) {
+      declared = model.getBindingType(binding);
+    }
+  }
+  if (declared is FunctionType) {
+    checkSignature(found, model, `External function '${declaration.name.name}'`,
+        declared, declaration.params, declaration.returnType.loc);
+  }
+}
+
+function checkVariable(found: GrowableArray<Diagnostic>, unit: CompilationUnit, declaration: VariableDeclaration) {
+  let {model} = unit;
+  let {pattern} = declaration;
+  if (!(pattern is IdentifierPattern)) { return; }
+  let declared = model.getNodeType(declaration) ?? model.getNodeType(pattern) ??
+      model.getNodeType(declaration.init);
+  if (declared == null) { return; }
+  if (declared is FunctionType) {
+    let typeParameters = declared.typeParameters;
+    if (typeParameters != null && typeParameters.length > 0) { return; }
+  }
+  report(found, model, `Exported variable '${pattern.name}'`, 'type', declared,
+      declaration.typeAnnotation?.loc ?? pattern.loc);
+}
+
+function checkAccessor(found: GrowableArray<Diagnostic>, unit: CompilationUnit, declaration: ModuleAccessorDeclaration) {
+  let {model} = unit;
+  let binding = model.resolveDeclaration(declaration);
+  if (binding == null) { return; }
+  let declared = model.getBindingType(binding);
+  if (declared == null) { return; }
+  report(found, model, `Exported accessor '${declaration.name.name}'`, 'type', declared,
+      declaration.typeAnnotation.loc);
+}
+
+/** Reports each parameter of `declared` and its result, where each is written. */
+function checkSignature(
+  found: GrowableArray<Diagnostic>,
+  model: SemanticModel,
+  subject: String,
+  declared: FunctionType,
+  parameters: GrowableArray<Parameter>,
+  returnLoc: SourceLocation | null
+) {
+  for (var i = 0; i < declared.parameters.length; i += 1) {
+    let loc: SourceLocation | null = if (i < parameters.length) {
+      parameters[i].typeAnnotation?.loc ?? parameters[i].loc
+    } else {
+      null
+    };
+    report(found, model, subject, 'signature', declared.parameters[i], loc);
+  }
+  report(found, model, subject, 'signature', declared.returnType, returnLoc);
+}
+
+function report(
+  found: GrowableArray<Diagnostic>,
+  model: SemanticModel,
+  subject: String,
+  place: String,
+  declared: Type,
+  loc: SourceLocation | null
+) {
+  let refinement = refinementIn(declared);
+  if (refinement == null) { return; }
+  let span: SourceSpan | null = if (loc != null) { spanOf(loc, model.sourcePath) } else { null };
+  let base = typeToString(refinementBase(refinement));
+  found.push(new Diagnostic(
+    DiagnosticCode.HostRefinement,
+    `${subject} has the refinement type '${refinement.name}' in its ${place}, ` +
+        `and a host is not held to a 'where' condition. Use '${base}', or ` +
+        `compile with '--host-refinements trust'.`,
+    DiagnosticSeverity.Error, span
+  ));
+}

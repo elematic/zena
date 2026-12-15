@@ -1,0 +1,92 @@
+// @mode: check
+// @hostRefinements: refuse
+
+// A host calls an exported function of the entry library with whatever
+// value it has, and returns whatever it likes from an external
+// function. Nothing runs a `where` condition there, so by default a
+// refinement type cannot be in such a signature
+// (docs/design/refinement-types.md, "The host").
+
+type Positive = i32 where (self > 0);
+type Even = Positive where ((self as i32) % 2 == 0);
+export type Small = i32 where (self < 10);
+
+// @error: Exported function 'half' has the refinement type 'Positive' in its signature
+export function half(n: Positive): i32 {
+  return n;
+}
+
+// A result is refused too: the rule is about the signature.
+// @error: Exported function 'one' has the refinement type 'Positive' in its signature
+export function one(): Positive {
+  return 1;
+}
+
+// Each parameter is reported where it is written.
+export function sum(
+  // @error: Exported function 'sum' has the refinement type 'Positive' in its signature
+  a: Positive,
+  plain: i32,
+  // @error: Exported function 'sum' has the refinement type 'Small' in its signature
+  b: Small,
+): i32 {
+  return a + plain + b;
+}
+
+// Inside another type: an element, and a callback's parameter and result.
+// @error: Exported function 'first' has the refinement type 'Positive' in its signature
+export function first(values: FixedArray<Positive>): i32 {
+  return values[0];
+}
+
+// @error: Exported function 'apply' has the refinement type 'Even' in its signature
+export function apply(f: (n: i32) => Even): i32 {
+  return f(2);
+}
+
+// The message names the type to use instead, under every `where`.
+// @error: Use 'i32', or compile with '--host-refinements trust'.
+export function halfEven(n: Even): i32 {
+  return n;
+}
+
+// @error: Exported variable 'limit' has the refinement type 'Positive' in its type
+export var limit: Positive = 10;
+
+// @error: Exported variable 'floor' has the refinement type 'Positive' in its type
+export let floor: Positive = 1;
+
+@external("env", "count")
+// @error: External function 'hostCount' has the refinement type 'Positive' in its signature
+declare function hostCount(): Positive;
+
+// An external function is the host's wherever it is declared, exported
+// or not.
+@external("env", "take")
+// @error: External function 'hostTake' has the refinement type 'Small' in its signature
+declare function hostTake(n: Small): void;
+
+// What no host sees is accepted: a function that is not exported, a
+// generic one, which is never exported to the host, and the body of an
+// exported function.
+function inner(n: Positive) {
+  return n;
+}
+
+export function pick<T>(value: T, n: Positive): T {
+  return value;
+}
+
+export function checked(n: i32): i32 {
+  if (n is Positive) {
+    return inner(n);
+  }
+  return 0;
+}
+
+let held: Positive = 3;
+
+export function main(): i32 {
+  limit = 20;
+  return checked(held) + hostCount() + half(4);
+}

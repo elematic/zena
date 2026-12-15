@@ -17,6 +17,7 @@
  */
 
 import { now } from 'wasi:clocks/system-clock';
+import { ParsedArgs } from 'zena:args';
 import { Future } from 'zena:async';
 import { getEnv } from 'zena:cli';
 import { HashMap, HashSet } from 'zena:collections';
@@ -30,8 +31,8 @@ import { AbsolutePath, basename, dirname, extname } from 'zena:path';
 import { randomBytes } from 'zena:random';
 import { runModule } from 'zena:wasm';
 import {
-  CompileFileOptions, CompileSession, compileFile, defaultOptLevel, defaultTarget,
-  openCompileSession, parseOptLevel
+  CompileFileOptions, CompileSession, HostRefinements, compileFile, defaultOptLevel,
+  defaultTarget, openCompileSession, parseHostRefinements, parseOptLevel
 } from 'compiler/compile-file';
 import { targetEmitsComponent } from 'compiler/targets';
 import { resolveGitCommonDir } from 'zebra/disk-cache';
@@ -60,12 +61,31 @@ export final class CompileRequest {
   var customDescriptors = false;
   /** Expose exported classes as JS classes via `wasm:js-prototypes`; see `CompileFileOptions.jsPrototypes`. */
   var jsPrototypes = false;
+  /** A refinement type in a signature the host sees; see `CompileFileOptions.hostRefinements`. */
+  var hostRefinements = HostRefinements.Refuse;
   /** Compile a test suite, giving it a `main` that runs `tests`. */
   var testMode = false;
   /** Print the compiler's phase timings. */
   var time = false;
 
   new(this.source);
+}
+
+/**
+ * Sets what `request` does about refinement types at the host from
+ * `--host-refinements`. Returns false, with the error printed, when the
+ * option's value names no behavior.
+ */
+export function readHostRefinements(args: ParsedArgs, request: CompileRequest): boolean {
+  if (let (true, value) = args.getOption('host-refinements')) {
+    if (let (true, parsed) = parseHostRefinements(value)) {
+      request.hostRefinements = parsed;
+    } else {
+      console.error(`Error: invalid --host-refinements '${value}' (expected refuse or trust)`);
+      return false;
+    }
+  }
+  return true;
 }
 
 /** A compile that failed. Its diagnostics have already been printed. */
@@ -140,6 +160,7 @@ export async function compileBatch(
       req.compactImports = template.compactImports;
       req.customDescriptors = template.customDescriptors;
       req.jsPrototypes = template.jsPrototypes;
+      req.hostRefinements = template.hostRefinements;
       req.testMode = template.testMode;
       req.time = template.time;
       await compileWith(compiler, req, options, out, quiet);
@@ -156,6 +177,7 @@ export async function compileBatch(
   firstReq.compactImports = template.compactImports;
   firstReq.customDescriptors = template.customDescriptors;
   firstReq.jsPrototypes = template.jsPrototypes;
+  firstReq.hostRefinements = template.hostRefinements;
   firstReq.testMode = template.testMode;
   firstReq.time = template.time;
   let session = await openCompileSession(
@@ -377,6 +399,7 @@ async function compileFileOptions(
     compactImports: request.compactImports,
     customDescriptors: request.customDescriptors,
     jsPrototypes: request.jsPrototypes,
+    hostRefinements: request.hostRefinements,
   };
   let stringConstants = request.importedStringConstants;
   return if (stringConstants == null) {
@@ -441,6 +464,12 @@ async function compileWith(
   }
   if (request.jsPrototypes) {
     args.push('--js-prototypes');
+  }
+  // Only when it is not the default: a compiler built before the option
+  // would read it as the input file.
+  if (request.hostRefinements == HostRefinements.Trust) {
+    args.push('--host-refinements');
+    args.push('trust');
   }
   let outDir = dirname(out.value);
   // Flags reach the compiler as environment variables: the checked-in
@@ -779,6 +808,7 @@ async function cacheKey(
   sb.append(`compact=${request.compactImports}\n`);
   sb.append(`customDescriptors=${request.customDescriptors || envSet('ZENA_CUSTOM_DESCRIPTORS')}\n`);
   sb.append(`jsPrototypes=${request.jsPrototypes || envSet('ZENA_JS_PROTOTYPES')}\n`);
+  sb.append(`hostRefinements=${request.hostRefinements == HostRefinements.Trust}\n`);
   sb.append(`wide=${envSet('ZENA_WIDE_ARITHMETIC')}\n`);
   sb.append('compiler=');
   sb.append(compilerHash);

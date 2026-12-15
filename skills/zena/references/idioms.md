@@ -444,6 +444,11 @@ it is assigned. A `var` that a closure assigns, or one declared at the top
 level of a library, is not narrowed to a refinement type: copy it to a `let`
 and test the `let`.
 
+A host is not held to a `where` condition, so a build refuses a refinement
+type in a signature the host sees: an exported function or variable of the
+library the build starts from, or an `@external` function. Take the base type
+there and cast inside, as `mustBePort` does.
+
 ## `using`
 
 Replaces `try { … } finally { x.close(); }`. The value is released on every

@@ -457,6 +457,35 @@ function halfLimit(): i32 {
 }
 ```
 
+### Exports and external functions
+
+The host of a program, such as the JavaScript that calls its exports, sees
+the type before `where` and is held to no condition. So by default a build
+fails when a refinement type is in a signature the host sees: a parameter or
+the result of an exported function of the file the build starts from, the
+type of an exported variable there, or a parameter or the result of an
+`@external` function.
+
+```zena
+export function half(n: Positive): i32 { // Error in `zena build`
+  return n >> 1;
+}
+```
+
+Take the type before `where` and cast, so that the program checks what the
+host passed:
+
+```zena
+export function half(n: i32): i32 {
+  return (n as Positive) >> 1;
+}
+```
+
+A file that other files import can export a function that takes a
+`Positive`: the rule is about the file a build starts from.
+`zena build --host-refinements trust` builds the program as written, and the
+program then relies on the host for the condition.
+
 ## Conversions and casting
 
 Values are converted between distinct types and their underlying types using the

@@ -428,6 +428,11 @@ Subcommands (`./target/release/zena <subcommand>`):
     reordering them to do so. Experimental: V8 reads it behind
     `--experimental-wasm-compact-imports`, and wasmtime does not, so
     component targets reject it.
+  - `--host-refinements <refuse|trust>`: What a build does about a
+    refinement type in a signature the host sees (an export of the entry
+    library, an `@external` function). `refuse`, the default, is an
+    error; `trust` builds the program as written
+    (`docs/design/refinement-types.md`, "The host").
   - `--time`: Print compiler phase timings.
   - Global flags before subcommand: `-g` / `--debug` (emit WASM name section,
     disable inlining on run, and compile `debug` contract clauses),
@@ -438,7 +443,8 @@ Subcommands (`./target/release/zena <subcommand>`):
 - **`run <file.zena|file.wasm> [-- args...]`** or **`run <target> [-- args...]`**:
   Compile (through the `.zena` compile cache) and run a `.zena`, `.wasm`, or
   `.wat` file (`--dir HOST[::GUEST]`, `--allow-spawn`, `--allow-extensions`,
-  `--invoke <fn>`, `--no-cache`, `--time` go before the file; everything after
+  `--invoke <fn>`, `--host-refinements <refuse|trust>`, `--no-cache`, `--time`
+  go before the file; everything after
   it is passed to the program). When the argument is a script or `<path>:<script>`
   target (`zena run test`, `zena run check`, `zena run ./packages/zebra:test`),
   run that target with `zebra` (`-j`, `-w`, `-f` / `--force`, `--no-cache`, `-v`,

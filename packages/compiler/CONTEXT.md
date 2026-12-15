@@ -87,6 +87,20 @@ its constructor. Without the table such a call is an effect.
 `tests/language/semantics/contracts/static-*.zena` and `readonly.zena`
 are the programs.
 
+## A Rule Only a Build Asks
+
+`src/lib/analysis/host-boundary.zena` (`refinementsAtHostBoundary`)
+reports a refinement type in a signature the host sees: an export of the
+entry library, or an `@external` function
+([refinement-types.md](../../docs/design/refinement-types.md), "The
+host"). `CompileSession.compile` calls it after the check, unless
+`CompileFileOptions.hostRefinements` is `Trust`. It is not part of
+`checkCompilation`, because whether a library is the entry of a build is
+not something a check knows: the language service checks every open
+library as an entry, and a library that programs import is right to
+export a function that takes a refinement type. So `zena check`,
+`zena lint`, `zena verify` and the editor do not report it.
+
 ## WebAssembly Code Generation
 
 Code generation separates semantic discovery from lowering and emission

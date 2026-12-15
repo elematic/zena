@@ -1,0 +1,70 @@
+/**
+ * `--host-refinements`: what `zena build` and `zena run` do about a
+ * refinement type in a signature the host sees
+ * (docs/design/refinement-types.md, "The host").
+ */
+
+import {suite, test} from 'zena:test';
+import {equal, isTrue} from 'zena:assert';
+import {MAIN, Scratch, ZenaCommand, described, write} from './cli-support.zena';
+
+let PROGRAM = `type Positive = i32 where (self > 0);
+
+export function half(n: Positive): i32 {
+  return n;
+}
+
+${MAIN} {
+  return half(4) - 4;
+}
+`;
+
+let REFUSED = "Exported function 'half' has the refinement type 'Positive' in its signature";
+
+export let tests = suite('zena build --host-refinements', () => {
+  test('a build refuses a refinement type in an export unless told to trust the host', async (ctx) => {
+    let scratch = await Scratch.create('host-refinements');
+    try {
+      let source = scratch.at('boundary.zena');
+      await write(source, PROGRAM);
+      let out = scratch.at('boundary.wasm');
+      let zena = new ZenaCommand('.', scratch.host('cache'));
+
+      let refused = await zena.run(['build', source, '-o', out]);
+      isTrue(!refused.succeeded(), described(refused));
+      isTrue(refused.stderr.contains(REFUSED), described(refused));
+
+      let named = await zena.run(['build', source, '-o', out, '--host-refinements', 'refuse']);
+      isTrue(!named.succeeded(), described(named));
+      isTrue(named.stderr.contains(REFUSED), described(named));
+
+      let trusted = await zena.run(['build', source, '-o', out, '--host-refinements', 'trust']);
+      isTrue(trusted.succeeded(), described(trusted));
+
+      let unknown = await zena.run(['build', source, '-o', out, '--host-refinements', 'maybe']);
+      equal(unknown.exitCode, 2, described(unknown));
+      isTrue(unknown.stderr.contains('expected refuse or trust'), described(unknown));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('zena run takes the option too, and each choice is cached apart', async (ctx) => {
+    let scratch = await Scratch.create('host-refinements-run');
+    try {
+      let source = scratch.at('boundary.zena');
+      await write(source, PROGRAM);
+      let zena = new ZenaCommand('.', scratch.host('cache'));
+
+      let trusted = await zena.run(['run', '--host-refinements', 'trust', source]);
+      isTrue(trusted.succeeded(), described(trusted));
+
+      // The module that the run above cached is not the answer to this one.
+      let refused = await zena.run(['run', source]);
+      isTrue(!refused.succeeded(), described(refused));
+      isTrue(refused.stderr.contains(REFUSED), described(refused));
+    } finally {
+      await scratch.remove();
+    }
+  });
+});
