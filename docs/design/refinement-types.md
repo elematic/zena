@@ -659,7 +659,11 @@ are either foreign or taken. `self` is contextual inside `where` only.
    the evaluator gives up on keeps the cast's check. `static type` is
    not built.
 5. Records, tuples and immutable classes as bases; generic refinements.
-6. The formatter, the language reference and the website.
+6. The formatter, the language reference and the website. **Built for
+   what the steps above built**: the formatter prints the clause, and
+   the language reference, the website's page on type declarations, its
+   quick reference and the skill for agents (`skills/zena`) describe
+   the declaration, casts, tests, narrowing and literals.
 
 Each step lands with portable tests; the first two are enough to write
 `Positive` and use it across a program.

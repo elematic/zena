@@ -42,6 +42,8 @@ with.
 | `let c: i32 = a / b;` with two `i32`s                | `'f32' is not assignable to 'i32'`                                                                          | `div(a, b)` from `zena:math`                                  |
 | `a + b` with an `i32` and a `u32`                    | `cannot apply operator '+' to i32 and u32`                                                                  | Cast one side: `(a as u32) + b`                               |
 | `let small: i32 = big;` from an `i64`                | `'i64' is not assignable to 'i32'`                                                                          | `big as i32`. Widening (`i32` to `i64` or `f64`) is implicit  |
+| `let p: Port = n;`, `Port` a refinement of `i32`     | `'i32' is not assignable to 'Port'`                                                                         | `n as Port`, which checks and throws, or `if (n is Port)`     |
+| `case Port: …` in a `match`, `Port` a refinement     | `'Port' names a type, but only classes can be matched by name.`                                             | `if (n is Port)`: a `match` arm for one is not built yet      |
 | `n as i64 - 1`                                       | `Expected ';' … (got '-')`                                                                                  | `(n as i64) - 1`                                              |
 | `'n=' + n`                                           | `Type mismatch in operator '+': expected 'String', got 'i32'.`                                              | `` `n=${n}` ``                                                |
 | `throw 'bad';`                                       | `Thrown value must be an instance of Error, got 'String'.`                                                  | `throw new Error('bad');`                                     |
@@ -93,7 +95,7 @@ again with `zena -g run …` to get function names.
 | `wasm trap: out of bounds array access` | An index past the end of an array                                                                                                   |
 | `wasm trap: null reference`             | A `null` cast with `as T` and then used                                                                                             |
 | `wasm trap: cast failure`               | `x as T` where `x` is not a `T`. Test with `is` first                                                                               |
-| `thrown Wasm exception`                 | An `Error` nobody caught: a `throw`, `map[k]` for a missing key (`KeyNotFoundError`), or a failed contract clause (`ContractError`) |
+| `thrown Wasm exception`                 | An uncaught `Error`: `throw`, `map[k]` for a missing key (`KeyNotFoundError`), a failed clause or refinement cast (`ContractError`) |
 
 `thrown Wasm exception` does not print the error's message. To see it,
 catch the error in `main` and log `e.message`, or reproduce the failure in
