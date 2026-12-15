@@ -667,7 +667,9 @@ function double(p: Positive): Positive {
 
 An expression that selects one of its operands keeps the refinement when
 every operand it can select has it: `if (c) p else q`, a `match`, `a ?? b`
-and `a || b`. `a && b` gives the type before `where`.
+and `a || b`. `a && b` gives the type before `where`. When one operand is a
+`Positive` and another an `i32`, the expression is an `i32`, and so is a
+function that returns one on each path: `Positive | i32` is `i32`.
 
 #### Casts and tests
 

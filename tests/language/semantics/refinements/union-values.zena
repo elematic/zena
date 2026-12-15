@@ -1,0 +1,48 @@
+// @mode: check
+// A union of two refinement types holds a value that is known to pass
+// one of them. Nothing puts an unchecked value in it: the union is not
+// its members' base type, and no cast or test runs each member's
+// condition in turn.
+
+type Positive = i32 where (self > 0);
+type Small = i32 where (self < 10);
+type Either = Positive | Small;
+
+export function fromBase(n: i32): i32 {
+  let either: Either = n; // @error: Type mismatch: 'i32' is not assignable to 'Positive | Small'.
+  return either;
+}
+
+export function fromCast(n: i32): i32 {
+  // @error: Cannot cast to 'Positive | Small': the cast would not check the 'where' condition of 'Positive'.
+  // @error: Cannot use union type 'Positive | Small' as cast target. Cast to each type separately.
+  let either = n as Either;
+  return either;
+}
+
+export function fromTest(n: i32): i32 {
+  // @error: Cannot test for 'Positive | Small': the test would not evaluate the 'where' condition of 'Positive'.
+  if (n is Either) {
+    return n;
+  }
+  return 0;
+}
+
+// A literal is no member's value either, also one that would pass.
+export function fromLiteral(): i32 {
+  let either: Either = 5; // @error: Type mismatch: 'i32' is not assignable to 'Positive | Small'.
+  return either;
+}
+
+// Code that tests each member itself gets a value of the union.
+export function fromMembers(n: i32): i32 {
+  if (n is Positive) {
+    let either: Either = n;
+    return either;
+  }
+  if (n is Small) {
+    let either: Either = n;
+    return either;
+  }
+  return 0;
+}

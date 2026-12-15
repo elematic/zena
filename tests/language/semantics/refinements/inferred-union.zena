@@ -1,0 +1,70 @@
+// @mode: check
+
+// A refinement and a type it refines join to that type: a function
+// that returns a `Positive` on one path and an `i32` on another
+// returns an `i32`, and so does an `if` expression with one of each.
+// Two refinements of one type stay a union, which is assignable to
+// that type and to neither refinement.
+
+type Positive = i32 where (self > 0);
+type Even = Positive where (self % 2 == 0);
+type Small = i32 where (self < 10);
+
+let ONE: Positive = 1;
+let TWO: Even = 2;
+let THREE: Small = 3;
+
+function oneOrZero(flag: boolean) {
+  if (flag) {
+    return ONE;
+  }
+  return 0;
+}
+
+function chosen(flag: boolean, n: i32) {
+  return if (flag) ONE else n;
+}
+
+function used(flag: boolean): i32 {
+  let a: i32 = oneOrZero(flag);
+  let b: i32 = chosen(flag, 5);
+  return a + b + oneOrZero(flag) * 2 - chosen(flag, 1);
+}
+
+// `Even` refines `Positive`, so the two join to `Positive`.
+function twoOrOne(flag: boolean) {
+  return if (flag) TWO else ONE;
+}
+
+// All three join to `i32`.
+function anyOf(which: i32, n: i32) {
+  return match (which) {
+    case 0: TWO
+    case 1: ONE
+    case _: n
+  };
+}
+
+function refinements(flag: boolean): i32 {
+  let p: Positive = twoOrOne(flag);
+  let e: Even = twoOrOne(flag); // @error: Type mismatch: 'Positive' is not assignable to 'Even'.
+  return p + anyOf(1, 2) + e;
+}
+
+// `Positive` and `Small` refine `i32`, and neither refines the other.
+function oneOrThree(flag: boolean) {
+  return if (flag) ONE else THREE;
+}
+
+function unrelated(flag: boolean): i32 {
+  let n: i32 = oneOrThree(flag);
+  let p: Positive = oneOrThree(flag); // @error: Type mismatch: 'Positive | Small' is not assignable to 'Positive'.
+  return n + p;
+}
+
+// An annotation is folded the same way.
+function annotated(n: Positive | i32, m: Even | Positive, k: i32 | Even | Positive): i32 {
+  let p: Positive = m;
+  let q: Positive = k; // @error: Type mismatch: 'i32' is not assignable to 'Positive'.
+  return n * 2 + p + q + k;
+}
