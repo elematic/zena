@@ -1493,6 +1493,10 @@ export async function instantiate(
     return instance;
   }
 
+  // V8 14.6 / Node 26 implements the `js-prototypes` builtin name for
+  // `wasm:js-prototypes` (the proposal recently renamed this to
+  // `js/prototypes` / `wasm:js/prototypes`). Update alongside `js-prototypes.zena`
+  // once V8/Node catches up.
   const builtins = userImports.jsPrototypes
     ? ['js-string', 'js-prototypes']
     : ['js-string'];
