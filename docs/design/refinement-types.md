@@ -632,7 +632,8 @@ are either foreign or taken. `self` is contextual inside `where` only.
 
 - **The literal evaluator.** How much more of a predicate the checker
   should evaluate on literals. What is built covers `Positive`,
-  `Percent`, `Width` and ranges. Not built: floating-point numbers
+  `Percent`, ranges, and `Width`, the width of a bit-vector in
+  `packages/smt/src/sort.zena`. Not built: floating-point numbers
   (the evaluator would have to round as the program does, at `f32` as
   well), a string's length, and calls to pure functions. For a
   `static` refinement this subset is also the whole predicate language

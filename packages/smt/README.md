@@ -29,6 +29,12 @@ boolean, a bit-vector of 1 to 64 bits, or an array of bit-vectors
 ([Arrays](#arrays)). Building the same term twice gives the same
 `Term`.
 
+A width is a `Width`, an `i32` from 1 to 64
+(`type Width = i32 where (self >= 1 && self <= MAX_WIDTH)`). A literal
+such as the 32 above is checked when the program is compiled. A width
+that is computed needs a cast, which checks it when the program runs:
+`Sort.bitVector((bits * 2) as Width)`.
+
 | Kind                 | Methods of `Terms`                                                                                    |
 | -------------------- | ----------------------------------------------------------------------------------------------------- |
 | Constants, variables | `booleanConstant`, `bitVectorConstant`, `variable`                                                    |

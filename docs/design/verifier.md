@@ -1032,8 +1032,15 @@ questions take about 26% as long as the first, and the third
 questions about 24% as long. The command takes 43 seconds there, and
 took 38.5.
 
-The second questions prove 13 clauses of `packages/smt` and the third
-questions four. Ten of the 17 are a `requires` that calls one
+Those counts were taken while a bit-vector's width was an `i32` with
+`requires (width >= 1 && width <= MAX_WIDTH)` on each function that
+takes one. The width now has the refinement type `Width`
+([refinement-types.md](refinement-types.md)), so those clauses are
+gone: `packages/smt` has 179 clauses, of which the first questions
+prove 36, and `packages/verifier` has 265, of which they prove 15.
+
+The second questions prove 12 clauses of `packages/smt` and the third
+questions four. Ten of the 16 are a `requires` that calls one
 function, at a call whose argument the function being verified just
 tested with another function. `Rewriter.#isValue` returns
 `terms.isConstant(term) && terms.constantValue(term) == value`, and
@@ -1041,8 +1048,8 @@ tested with another function. `Rewriter.#isValue` returns
 The bodies of `isConstant` and `kind` say that the first operand of
 the `&&` is that condition. Four more are in `Terms.unsignedGreater`
 and the three methods like it, which are in
-[Unfolding](#unfolding). The last three are what `Sort.bitVector`
-requires of its argument, at a call such as the one in
+[Unfolding](#unfolding). The last two are casts to `Width`, which is
+`i32 where (self >= 1 && self <= MAX_WIDTH)`, such as the one in
 `Terms.concat`:
 
 ```zena
@@ -1050,43 +1057,28 @@ concat(high: Term, low: Term): Term
   requires (this.sort(high).isBitVector && this.sort(low).isBitVector)
   requires (this.width(high) + this.width(low) <= MAX_WIDTH)
 {
-  let sort = Sort.bitVector(this.width(high) + this.width(low));
+  let sort = Sort.bitVector((this.width(high) + this.width(low)) as Width);
   // ...
 }
 ```
 
-`Sort.bitVector` requires `width >= 1 && width <= MAX_WIDTH`. The
-second `requires` of `concat` gives the upper limit, because the two
-calls of `width` in it are the two calls in the body
+The second `requires` of `concat` gives the upper limit, because the
+two calls of `width` in it are the two calls in the body
 ([The same call gives the same result](#the-same-call-gives-the-same-result)).
 The lower limit comes from the bodies of `Terms.sort`,
 `Sort.isBitVector` and `Terms.width`, which the second question reads:
-a term whose sort is a bit-vector has a width of at least 1.
+a term whose sort is a bit-vector has a width of at least 1. The cast
+is proved to pass, and the program still runs its check
+([refinement-types.md](refinement-types.md), "The verifier's
+obligations").
 
-One clause of `packages/verifier` is proved by a third question, in
-`Translator.#bindParameters`:
-
-```zena
-let width = termWidth(type);
-if (width == 0) {
-  continue;
-}
-// ...
-let variable = this.#unknown(name, Sort.bitVector(width), block);
-```
-
-`Sort.bitVector` requires `width >= 1 && width <= MAX_WIDTH`. The
-body of `termWidth` returns the result of `integerWidth(type)`, a call
-inside it, so reading the body of `termWidth` says nothing about the
-number. The body of `integerWidth` says that the number is 32, 64 or
-0, and the `continue` leaves 32 or 64, which the clause allows.
-Reading the body of `integerWidth` is the second level. The proof
-read the bodies of six functions. Two are `termWidth` and
-`integerWidth`. The other four are functions that `#bindParameters`
-calls before it gets to the last line above, such as
-`Translator.#isGiven` in the condition of an `if` around that line.
-The question has the results of those calls in it, so it depends on
-them, though the proof would hold without them.
+No clause of `packages/verifier` is proved by a second or third
+question. Nearly all of its clauses are what a method of `Terms`
+requires of a term's sort, and the verifier does not read the bodies
+of another package. A width there is tested with `is Width` where it
+may be 0, the width `termWidth` gives a type that is no integer, and
+the test narrows the variable, so the call of `Sort.bitVector` past
+the test has nothing to prove.
 
 **Constructors.** `new Counter(3)` is a call that can run one function
 only, so everything above applies to it.
@@ -2125,8 +2117,8 @@ final class Rewriter {
 }
 ```
 
-`bitVectorConstant` has `requires (width >= 1 && width <= 64)`.
-Verified by itself, `#zero` breaks that clause when `width` is 0,
+In this example `bitVectorConstant` takes its width as an `i32` and
+has `requires (width >= 1 && width <= 64)`. Verified by itself, `#zero` breaks that clause when `width` is 0,
 whatever `this.#terms` holds. Without the rule of this section,
 `zena verify` reports the call inside `#zero` as a fault. But `#zero`
 is called only inside `Rewriter`, and the one call there passes
@@ -3022,7 +3014,7 @@ rules were considered:
   - **The number of levels.** Two is the first guess. `make(3)` in
     that section needs two. It would need three if `Counter` had a
     superclass whose constructor stored `count`. In the two packages
-    measured, the third questions prove five clauses, and take between
+    measured, the third questions prove four clauses, and take between
     60% and 90% as long as the second questions.
   - **Whether an unmarked clause gets the further questions.** An
     unmarked clause that is not proved is no fault, because the

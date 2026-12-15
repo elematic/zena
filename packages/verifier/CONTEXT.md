@@ -694,10 +694,11 @@ for each rule about any other call.
   `takesBelowHalf(0.25, double(2))` the body of `double` is not read:
   the comparison of floats stays unknown whatever `n` is. A field
   read gets no such variable: its value is an element of the caller's
-  array for the field. 203 of the 259 clauses of this package that
-  the first questions leave are of this kind, nearly all of them what
-  a method of `Terms`, of `packages/smt`, requires. One of 167 is in
-  `packages/smt`.
+  array for the field. Most of the clauses of this package that the
+  first questions leave are of this kind, nearly all of them what a
+  method of `Terms`, of `packages/smt`, requires. `packages/smt` has
+  hardly any (docs/design/verifier.md, "What is built, and what it
+  costs", has the counts).
 - **A failure that is certain gets a second question that reads
   every call which may be read** (`Verifier.#reading` with
   `readsAll`). Such a
@@ -1253,8 +1254,8 @@ returns `n < 10`.
   `passClosed` are the fixture's.
 
 What it costs is in docs/design/verifier.md, "What is built, and what
-it costs": `zena verify` on `packages/smt` proves 55 clauses where it
-proved 41, and takes 4.0 seconds where it took 1.65.
+it costs": with the rule, `zena verify` on `packages/smt` proved 14
+clauses more, and took 4.0 seconds where it took 1.65.
 
 ## What a constructor says of every object
 

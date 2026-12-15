@@ -13,7 +13,7 @@
  */
 
 import {div} from 'zena:math';
-import {maskOf} from './sort.zena';
+import {Width, maskOf} from './sort.zena';
 import {Term, TermKind, Terms} from './term.zena';
 
 /** An array's value: the elements that were given one, by index. Every other element is 0. */
@@ -57,7 +57,7 @@ export final class Evaluation {
     while (this.#variableValues.length <= number) {
       this.#variableValues.push(0);
     }
-    this.#variableValues[number] = value & maskOf(terms.sort(variable).bitCount);
+    this.#variableValues[number] = value & maskOf(terms.sort(variable).bitCount as Width);
     if (variable.index < this.#computed) {
       this.#computed = variable.index;
     }
@@ -187,7 +187,10 @@ export final class Evaluation {
     }
     // An `IfThenElse` of two arrays is the number of the one chosen,
     // which the case below gives it.
+    // An array has no bits and no mask, and no case below that reads
+    // either is an array's.
     let bits = if (sort.isArray) 0 else sort.bitCount;
+    let mask: i64 = if (sort.isArray) 0 else maskOf(bits as Width);
     return match (kind) {
       case TermKind.Not: a ^ 1
       case TermKind.And: a & b
@@ -195,25 +198,25 @@ export final class Evaluation {
       case TermKind.Xor: a ^ b
       case TermKind.Equal: truth(a == b)
       case TermKind.IfThenElse: if (a != 0) b else c
-      case TermKind.BitNot: a ^ maskOf(bits)
+      case TermKind.BitNot: a ^ mask
       case TermKind.BitAnd: a & b
       case TermKind.BitOr: a | b
       case TermKind.BitXor: a ^ b
-      case TermKind.Negate: (0 - a) & maskOf(bits)
-      case TermKind.Add: (a + b) & maskOf(bits)
-      case TermKind.Subtract: (a - b) & maskOf(bits)
-      case TermKind.Multiply: (a * b) & maskOf(bits)
-      case TermKind.UnsignedDivide: unsignedQuotient(a, b, bits)
+      case TermKind.Negate: (0 - a) & mask
+      case TermKind.Add: (a + b) & mask
+      case TermKind.Subtract: (a - b) & mask
+      case TermKind.Multiply: (a * b) & mask
+      case TermKind.UnsignedDivide: unsignedQuotient(a, b, mask)
       case TermKind.UnsignedRemainder: unsignedRemainder(a, b)
-      case TermKind.SignedDivide: signedQuotient(signed(a, bits), signed(b, bits)) & maskOf(bits)
-      case TermKind.SignedRemainder: signedRemainder(signed(a, bits), signed(b, bits)) & maskOf(bits)
-      case TermKind.ShiftLeft: if (shiftsEverythingOut(b, bits)) 0 else (a << b) & maskOf(bits)
+      case TermKind.SignedDivide: signedQuotient(signed(a, bits), signed(b, bits)) & mask
+      case TermKind.SignedRemainder: signedRemainder(signed(a, bits), signed(b, bits)) & mask
+      case TermKind.ShiftLeft: if (shiftsEverythingOut(b, bits)) 0 else (a << b) & mask
       case TermKind.LogicalShiftRight: if (shiftsEverythingOut(b, bits)) 0 else a >>> b
-      case TermKind.ArithmeticShiftRight: shiftedRightSigned(signed(a, bits), b, bits) & maskOf(bits)
+      case TermKind.ArithmeticShiftRight: shiftedRightSigned(signed(a, bits), b, bits) & mask
       case TermKind.Concat: (a << (terms.width(terms.second(term)) as i64)) | b
-      case TermKind.Extract: (a >>> (terms.extractLow(term) as i64)) & maskOf(bits)
+      case TermKind.Extract: (a >>> (terms.extractLow(term) as i64)) & mask
       case TermKind.ZeroExtend: a
-      case TermKind.SignExtend: signed(a, terms.width(first)) & maskOf(bits)
+      case TermKind.SignExtend: signed(a, terms.width(first)) & mask
       case TermKind.UnsignedLess: truth((a as u64) < (b as u64))
       case TermKind.UnsignedLessOrEqual: truth((a as u64) <= (b as u64))
       case TermKind.SignedLess: truth(signed(a, terms.width(first)) < signed(b, terms.width(first)))
@@ -228,10 +231,10 @@ function truth(holds: boolean): i64 {
   return if (holds) 1 else 0;
 }
 
-/** `a` divided by `b`, both unsigned, and all ones of `bits` bits when `b` is zero. */
-function unsignedQuotient(a: i64, b: i64, bits: i32): i64 {
+/** `a` divided by `b`, both unsigned, and `mask`, all ones of the term's bits, when `b` is zero. */
+function unsignedQuotient(a: i64, b: i64, mask: i64): i64 {
   if (b == 0) {
-    return maskOf(bits);
+    return mask;
   }
   return div(a as u64, b as u64) as i64;
 }
