@@ -548,6 +548,38 @@ arguments' types are what the callee requires, and its result's type is
 what the callee ensures. That is the modular verification SPARK and
 Liquid Haskell do, and refinement types are why it is modular.
 
+What is built of the assumptions is a function's parameters:
+
+```zena
+function half(n: Positive): i32
+  ensures (result >= 0)
+{
+  return div(100, n);
+}
+```
+
+The verifier proves the clause from `n > 0`, as if `half` had
+`requires (n > 0)`. No caller is asked anything, since the checker
+already refused a call that passes a plain `i32`. In the verifier's
+compile, lowering emits the predicate of each such parameter at the
+function's entry and records it as a clause check with no cast
+(`lowerParameterRefinement`). The verifier asks nothing about a check
+of that kind, and supposes its predicate in the body as it supposes a
+`requires` that the program checks. A build emits nothing for a
+parameter. The predicates are the ones of the parameter's
+declared type: for `type Even = Positive where (…)`, both.
+
+Not built: a function's result, a field, an array's element and a local
+variable of a refinement type. The verifier knows that such a value
+passes the predicate only where a cast or a parameter says so. A
+parameter declared with a type parameter, `value: T`, is not known to
+pass a predicate either, when a caller's `T` is a refinement.
+
+The fact about a parameter rests on every value of the type having
+passed the predicate. An argument from outside the program has not: a
+host can call an exported function with any value of the base type
+(#1727).
+
 The theory is wasm's: `i32` arithmetic wraps, so the solver reasons in
 bit-vectors, and answers questions about the code that runs.
 [verifier.md](./verifier.md) is the verifier's design.

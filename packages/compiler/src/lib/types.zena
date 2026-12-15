@@ -3429,6 +3429,40 @@ export function refinementBase(t: Type): Type {
   return curr;
 }
 
+/**
+ * The `where` conditions that every value of the type `t` passed, in
+ * the order a cast checks them: for a refinement of a refinement, the
+ * condition nearest the type before `where` first. A plain alias names
+ * the type under it. Empty when `t` is not a refinement type or an
+ * alias of one. A distinct type over a refinement type has none: a
+ * cast to it checks nothing.
+ */
+export function refinementConditions(t: Type): GrowableArray<ContractClause> {
+  let above = new GrowableArray<ContractClause>();
+  var level = t;
+  var hops = 0;
+  while (level is TypeAliasType && hops < 32) {
+    let alias = level;
+    hops += 1;
+    let clause = alias.predicate;
+    if (clause == null) {
+      if (alias.isDistinct) {
+        break;
+      }
+    } else {
+      above.push(clause);
+    }
+    level = alias.target;
+  }
+  let conditions = new GrowableArray<ContractClause>();
+  var i = above.length - 1;
+  while (i >= 0) {
+    conditions.push(above[i]);
+    i -= 1;
+  }
+  return conditions;
+}
+
 /** Whether `t` is `null` or a union with a `null` member. */
 export function isNullableType(t: Type): boolean {
   return match (t) {

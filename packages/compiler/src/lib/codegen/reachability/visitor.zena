@@ -13,9 +13,10 @@ import { SemanticModel, memberKeyOf, accessKeyOf } from '../../semantic-model.ze
 import {
   Type, ClassType, InterfaceType, FunctionType, TypeParameterType, RecordType, TupleType, InlineTupleType, HoleType, InlineRecordType, UnionType, TypeAliasType, EnumType, ArrayType, NullType, I32Type, U64Type, MethodInfo, FieldInfo, instantiateClassType, instantiateInterfaceType, ThisType, baseType, ErasedType, AnyRefType,
   isBigIntLiteralRaw, isScopedType, scopedInner, soleNonNullMember, internFunctionType, forInLowersToIndexLoop,
-  isIterableRangeClass, holdsOwner, typeContainsScoped, erasedType, isNullableType } from '../../types.zena';
+  isIterableRangeClass, holdsOwner, typeContainsScoped, erasedType, isNullableType,
+  refinementConditions } from '../../types.zena';
 import {
-  Node, decoratorStringArg, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, AssignmentPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, StringLiteral, SuperInitializer, TemplateLiteral, UnaryExpression,
+  Node, Parameter, decoratorStringArg, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, AssignmentPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, StringLiteral, SuperInitializer, TemplateLiteral, UnaryExpression,
 } from '../../ast.zena';
 import {
   WasmStruct, WasmField, WasmGlobal, WasmFunction, RecordDispatchInfo, TypeTestSite, isWasmConstGlobalInit, singletonClassOfConstNew,
@@ -1424,10 +1425,16 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
    * declares the type, and that record is followed here as a body's
    * is, with the walk that finds what records do not hold. A program
    * that declares a refinement type and never casts to it reaches none
-   * of this.
+   * of this, in a build. The verifier's compile also runs the
+   * conditions for each parameter of the type
+   * (`#noteParameterRefinement`).
    */
   noteRefinementChecks(n: Node, model: SemanticModel,
       resolveType: (t: Type) => Type): void {
+    if (n is Parameter) {
+      this.#noteParameterRefinement(n, model, resolveType);
+      return;
+    }
     if (!(n is AsExpression) && !(n is IsExpression)) { return; }
     let clauses = model.refinementChecksOf(n);
     if (clauses == null) { return; }
@@ -1435,12 +1442,36 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       if (n is AsExpression) {
         this.noteContractClause(clause);
       }
-      let declaring = model.index?.ownerOfNode(clause.id) ?? model;
-      if (let (true, deps) = declaring.nodeDependencies.get(clause.id as i32)) {
-        this.pass.traverseDependencies(deps, declaring, null, null, null);
-      }
-      this.discoverNodeTypes(clause.condition, declaring, resolveType);
+      this.#reachRefinementCondition(clause, model, resolveType);
     }
+  }
+
+  /**
+   * In the verifier's compile, what a parameter of a refinement type
+   * runs at its function's entry (`lowerParameterRefinement`): the
+   * `where` conditions of the parameter's declared type, each a check
+   * as a cast's is. A build lowers none of this.
+   */
+  #noteParameterRefinement(parameter: Parameter, model: SemanticModel,
+      resolveType: (t: Type) => Type): void {
+    if (!this.pass.wasm.lowersEveryClause) { return; }
+    let sym = model.resolveDeclaration(parameter.name);
+    if (sym == null) { return; }
+    let declared = model.getBindingType(sym);
+    if (declared == null) { return; }
+    for (let clause in refinementConditions(declared)) {
+      this.noteContractClause(clause);
+      this.#reachRefinementCondition(clause, model, resolveType);
+    }
+  }
+
+  #reachRefinementCondition(clause: ContractClause, model: SemanticModel,
+      resolveType: (t: Type) => Type): void {
+    let declaring = model.index?.ownerOfNode(clause.id) ?? model;
+    if (let (true, deps) = declaring.nodeDependencies.get(clause.id as i32)) {
+      this.pass.traverseDependencies(deps, declaring, null, null, null);
+    }
+    this.discoverNodeTypes(clause.condition, declaring, resolveType);
   }
 
   /**
@@ -1920,8 +1951,11 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
     }
     let nodes = new Array<Node>();
+    // The verifier's compile checks a parameter of a refinement type at
+    // its function's entry (noteRefinementChecks).
+    let checksParameters = this.pass.wasm.lowersEveryClause;
     walkEnter(root, (n) => {
-      if (isInstantiationSite(n, model)) {
+      if (isInstantiationSite(n, model) || (checksParameters && n is Parameter)) {
         nodes.push(n);
         visit(n);
       }

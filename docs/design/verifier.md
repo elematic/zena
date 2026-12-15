@@ -3399,8 +3399,12 @@ rules were considered:
    For loop invariants something else is built: the verifier guesses
    the bounds of a loop's counters, and the solver proves the guesses
    ([Loop facts the verifier finds](#loop-facts-the-verifier-finds)).
-6. Casts to refinements as obligations, and predicates as assumptions,
-   once refinement types exist.
+6. Casts to refinements as obligations, and predicates as assumptions.
+   Built: a cast is a clause check of the function it is in, and the
+   predicate of a parameter's refinement type is a fact in the
+   function's body. Not built: the predicate of a result, a field, an
+   element or a local variable (refinement-types.md, "The verifier's
+   obligations").
 7. Mutable state: arrays and unknown functions in the solver; field
    maps, module variables, the set of fields and module variables a
    function may write, and `await` in the verifier; then new objects

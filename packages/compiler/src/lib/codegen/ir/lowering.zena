@@ -21,6 +21,7 @@ import {
   Type, VoidType, NeverType, ClassType, InterfaceType, FunctionType, FieldInfo, MethodInfo, ArrayType, InlineTupleType, InlineRecordType, TypeAliasType, TupleType, RecordType, EnumType, TypeParameterType, UnionType, baseType, isVoidOrNeverType, isRefType, AnyRefType, EqRefType, arrayElementType, isSignedNarrowIntType, typeToString,
   ownershipHandleOf, OwnershipHandle, soleNonNullMember, NullType, BoolLiteralType, BooleanType, NumLiteralType, HoleType, isIntegerType, isNullableType, holdsOwner,
   typeContainsTypeParameter, representsRestricted, parseTupleIndexLiteral, sameNumericLiteralRaw,
+  refinementConditions,
 } from '../../types.zena';
 import {
   TemplateAbandon, TemplateFamilies, TemplateRecorder, internedCopy, memberProvidedIn, vtableSlotIn,
@@ -60,7 +61,7 @@ import {
 } from './async.zena';
 import { lowerComponentAdapter } from './component-adapters.zena';
 import { walk } from '../../visitor.zena';
-import { lowerContractClause, lowerRefinementTest } from './contracts.zena';
+import { lowerContractClause, lowerParameterRefinement, lowerRefinementTest } from './contracts.zena';
 import { lowerIntrinsic } from './intrinsics.zena';
 import {
   ExplodedRecord, InlineVar, LetCondBinds, LoweringContext, MergeState, ResultSlots,
@@ -2236,6 +2237,20 @@ export final class FunctionLowerer {
     // without a body"), before a parameter moves into a cell.
     if (node is MethodDefinition && !node.isStatic && !node.isConstructor) {
       contracts = this.#withInheritedContracts(node, contracts, entryValues);
+    }
+    // In the verifier's compile, the `where` conditions of each
+    // parameter of a refinement type, ahead of the function's own
+    // clauses, which may rest on them.
+    if (this.wasm.lowersEveryClause) {
+      for (var i = 0; i < params.length; i += 1) {
+        let value = entryValues[i];
+        let sym = this.func.model.resolveDeclaration(params[i].name);
+        if (value == NO_VALUE || sym == null) { continue; }
+        let declared = this.func.model.getBindingType(sym);
+        if (declared != null) {
+          lowerParameterRefinement(this.#cx(), refinementConditions(declared), value);
+        }
+      }
     }
     // Celled parameters (captured and mutated through a closure) move
     // into their heap cells before any body code runs.

@@ -2468,6 +2468,24 @@ final class Translator {
       let failsWhenTrue = taken.target != record.passes;
       let isTrue = if (failsWhenTrue) terms.not(condition) else condition;
       let passing = if (failsWhenTrue) other else taken;
+      if (clause.kind == ContractKind.Where && record.cast == null) {
+        // The condition of a parameter's refinement type, which
+        // lowering emits at the function's entry in this compile
+        // alone. No build runs it there: a value has the type because
+        // a cast or the checker found that it passes, and the
+        // condition reads nothing that can change. So nothing is asked
+        // about it, and the path goes on with it true, as past a
+        // `requires` that the program checks. It is not granted: with
+        // a call in the condition whose body is not read, a granted
+        // condition would make the call's unknown result true for
+        // whatever argument an answer has, and a failure for an
+        // argument that is no value of the type would count as
+        // certain. A call in the condition is a call of this body, so
+        // a clause that rests on the condition can have its callee's
+        // body read.
+        this.#addEdge(passing.target, terms.and(reached, isTrue), passing.argStart);
+        return;
+      }
       let isChecked = clause.mode == ContractMode.Checked;
       // For a clause that the program may not run, the question is
       // asked of every run that gets to where the condition's computing

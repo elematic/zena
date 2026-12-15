@@ -479,8 +479,9 @@ Subcommands (`./target/release/zena <subcommand>`):
   calls of a function that changes nothing as one result when their
   arguments and the state it reads are the same, the integer and
   reference fields of objects and of records, what a class's
-  constructors give every object of the class, module variables, and
-  the lengths and elements of arrays (see the package's README).
+  constructors give every object of the class, module variables, the
+  lengths and elements of arrays, and the condition of a parameter's
+  refinement type (see the package's README).
 - **`pkg <command>`**: The package commands, under one noun.
   - **`pkg init [dir] [--name <name>] [--scope <scope>]`**: Make the
     current directory, or `dir` (made if need be), a package: write its
