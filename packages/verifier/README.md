@@ -125,7 +125,8 @@ What it calls a fault depends on the clause:
   condition where the cast is written, and the verifier asks about the
   condition there. A cast that can fail is no fault: a cast is how a
   program asks whether a value passes. `--verbose` lists each cast as
-  proved or not, and past a cast the condition is known.
+  proved or not, at the line of the cast, and past a cast the condition
+  is known.
 - **A `static` clause** is never checked, so it is a fault unless it is
   proved, also when the verifier fails to prove it only for want of
   knowing something. A `static requires` is the exception inside its

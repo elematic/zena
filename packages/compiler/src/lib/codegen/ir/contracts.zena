@@ -13,7 +13,9 @@
  * The verifier's compile lowers every clause as a check, `static` ones
  * included, and records each (`IrSources.clauses`).
  */
-import { ContractClause, StringLiteral, contractFailureMessage } from '../../ast.zena';
+import {
+  AsExpression, ContractClause, StringLiteral, contractFailureMessage,
+} from '../../ast.zena';
 import { ValTypeI32 } from '../wasm.zena';
 import { IrClauseCheck, IrRefFunc } from './ir.zena';
 import { lowerExpr } from './lowering.zena';
@@ -27,6 +29,15 @@ import { lowerStringLiteral } from './templates.zena';
  */
 export function lowerContractClause(cx: LoweringContext, clause: ContractClause,
     header: i32 = -1): void {
+  lowerClause(cx, clause, header, null);
+}
+
+/**
+ * `lowerContractClause`, for a function's or a loop's clause, where
+ * `cast` is null, and for the `where` clause that the cast `cast` runs.
+ */
+function lowerClause(cx: LoweringContext, clause: ContractClause, header: i32,
+    cast: AsExpression | null): void {
   // A `debug` clause in a build that leaves them out emits nothing.
   if (!cx.wasm.runsContractClause(clause)) { return; }
   if (!cx.reachable) { return; }
@@ -36,12 +47,13 @@ export function lowerContractClause(cx: LoweringContext, clause: ContractClause,
   // value of the interface.
   let outerThis = cx.thisAsInterface;
   cx.thisAsInterface = cx.interfaceClauses.get(clause) ?? null;
-  lowerCheck(cx, clause, header);
+  lowerCheck(cx, clause, header, cast);
   cx.thisAsInterface = outerThis;
   cx.b.sourceNode = outer;
 }
 
-function lowerCheck(cx: LoweringContext, clause: ContractClause, header: i32): void {
+function lowerCheck(cx: LoweringContext, clause: ContractClause, header: i32,
+    cast: AsExpression | null): void {
   let first = cx.b.body.instCount();
   let condition = lowerExpr(cx, clause.condition, null);
   if (!cx.reachable) { return; }
@@ -52,7 +64,7 @@ function lowerCheck(cx: LoweringContext, clause: ContractClause, header: i32): v
   let {sources} = cx.b.body;
   if (sources != null) {
     sources.clauses.push(new IrClauseCheck(clause, first, condition,
-        cx.b.body.instCount() - 1, holds, header));
+        cx.b.body.instCount() - 1, holds, header, cast));
   }
 
   cx.b.switchTo(fails);
@@ -75,15 +87,16 @@ function lowerCheck(cx: LoweringContext, clause: ContractClause, header: i32): v
  * (docs/design/refinement-types.md, "Running"): each of `clauses`, the
  * `where` clauses the checker recorded for the cast
  * (`SemanticModel.refinementChecksOf`), with `self` standing for
- * `value`, the cast's operand. Each is the check a function's clause
- * compiles to, and is recorded as one.
+ * `value`, the operand of the cast `cast`. Each is the check a
+ * function's clause compiles to, and is recorded as one, with the cast
+ * (`IrClauseCheck.cast`).
  */
-export function lowerRefinementChecks(cx: LoweringContext,
+export function lowerRefinementChecks(cx: LoweringContext, cast: AsExpression,
     clauses: GrowableArray<ContractClause>, value: i32): void {
   for (let clause in clauses) {
     if (!cx.reachable) { return; }
     bindSelf(cx, clause, value);
-    lowerContractClause(cx, clause);
+    lowerClause(cx, clause, -1, cast);
   }
 }
 

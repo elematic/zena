@@ -554,6 +554,35 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'testedWrong').isFault);
   });
 
+  test('the result about a cast is placed at the cast', async () => {
+    let verifier = await verified('casts.zena');
+    // The clause is written once, at the type. A function with two
+    // casts has two results, and each says which cast it is about.
+    let lines = new GrowableArray<i32>();
+    for (let result in verifier.results) {
+      if (result.functionName == 'twice') {
+        isTrue(result.isCast);
+        equal(result.path, 'packages/verifier/test-files/casts.zena');
+        lines.push(result.line);
+      }
+    }
+    equal(lines.length, 2);
+    equal(lines[0], 51);
+    equal(lines[1], 52);
+    equal(resultFor(verifier, 'checked', 'Positive requires').line, 10);
+  });
+
+  test('an example does not list the `self` of a `where` clause', async () => {
+    // `n is Positive` computes the condition with `self` standing for
+    // `n`. The function has no variable `self`.
+    let wrong = resultFor(await verified('casts.zena'), 'testedWrong');
+    var names = '';
+    for (let entry in wrong.example) {
+      names = `${names} ${entry.name}`;
+    }
+    equal(names, ' n result');
+  });
+
   test('a result knows where its clause is written', async () => {
     let result = resultFor(await verified('ensures.zena'), 'next');
     equal(result.path, 'packages/verifier/test-files/ensures.zena');

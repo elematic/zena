@@ -138,11 +138,16 @@ export final class ClauseCheck {
    */
   established: Term;
   /**
-   * For a callee's `requires` asked about at a call: the function called,
-   * and where the call is written. Null for a clause of the body itself.
+   * For a callee's `requires` asked about at a call: the function
+   * called. Null for a clause of the body itself.
    */
   callee: String | null;
-  callSite: SourceLocation | null;
+  /**
+   * Where the check is, when that is not where the clause is written:
+   * the call, for a callee's `requires`, and the cast, for the `where`
+   * clause of a refinement type (`IrClauseCheck.cast`). Null otherwise.
+   */
+  site: SourceLocation | null;
   /**
    * For a callee's `requires` asked about at a call: whether its
    * condition has a value that no body read here makes known. That is
@@ -160,7 +165,7 @@ export final class ClauseCheck {
     this.questions,
     this.established,
     this.callee = null,
-    this.callSite = null,
+    this.site = null,
   );
 }
 
@@ -2489,7 +2494,9 @@ final class Translator {
         this.#unknown(`proved %${inst}`, Sort.boolean(), -1)
       };
       let questions = new GrowableArray<Question>();
-      this.#result.checks.push(new ClauseCheck(clause, questions, established));
+      this.#result.checks.push(
+        new ClauseCheck(clause, questions, established, null, record.cast?.loc ?? null)
+      );
       if (clause.kind == ContractKind.Ensures) {
         questions.push(
           new Question(
@@ -4584,7 +4591,7 @@ final class Translator {
         )
       );
     }
-    return new ClauseCheck(check.clause, questions, check.established, check.callee, check.callSite);
+    return new ClauseCheck(check.clause, questions, check.established, check.callee, check.site);
   }
 
   /**
@@ -5926,6 +5933,13 @@ final class Translator {
       if (let (true, variables) = sources.names.get(value)) {
         if (let (true, term) = this.#bits.get(value)) {
           for (let variable in variables) {
+            // A cast to a refinement type, and a test for one, compute
+            // the type's `where` condition with `self` bound to their
+            // operand. `self` is no variable of the function.
+            let declaration = variable.declaration;
+            if (declaration is ContractClause && declaration.kind == ContractKind.Where) {
+              continue;
+            }
             this.#result.named.push(
               new NamedValue(variable.name, term, parameters.contains(value))
             );

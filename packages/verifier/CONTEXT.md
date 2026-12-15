@@ -87,8 +87,9 @@ the records (`#readClauseChecks`):
   clause (`ContractKind.Where`), in the function that has the cast.
   Its result is never a fault (`ClauseResult.isCast`): the cast is how
   the program asks whether the value passes. `test-files/casts.zena`
-  has the cases. A result is still placed at the type's `where`
-  clause, not at the cast;
+  has the cases. The clause is written at the type, so lowering
+  records the cast with the check (`IrClauseCheck.cast`), and the
+  result is placed at the cast (`ClauseCheck.site`);
 - after any other `ensures` or `invariant` the condition is assumed
   where the clause's own boolean variable is true
   (`ClauseCheck.established`), and that variable says "this clause is
