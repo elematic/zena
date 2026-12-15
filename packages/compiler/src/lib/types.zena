@@ -1120,6 +1120,37 @@ export final class RecordType(
 }
 
 /**
+ * The names of a record type's fields, sorted.
+ *
+ * A key for a record type lists its fields in this order. A record
+ * type's fields are a hash map, and the order a hash map iterates in
+ * depends on the order its entries were added in wherever two names
+ * fall in one bucket. The compiler makes several copies of one record
+ * type, such as the declared one, an erased one and a substituted one,
+ * and adds each copy's fields in its own order. Listed in the map's
+ * order, two copies of `CompileFileOptions` got two keys, and the
+ * class `Future<CompileFileOptions>` registered under one was looked
+ * up under the other
+ * (tests/language/execution/records/record-key-field-order.zena).
+ */
+export function sortedFieldNames(rec: RecordType): GrowableArray<String> {
+  let names = new GrowableArray<String>();
+  for (let name in rec.properties.keys()) {
+    names.push(name);
+  }
+  for (var i = 1; i < names.length; i += 1) {
+    let name = names[i];
+    var j = i - 1;
+    while (j >= 0 && names[j].compareTo(name) > 0) {
+      names[j + 1] = names[j];
+      j -= 1;
+    }
+    names[j + 1] = name;
+  }
+  return names;
+}
+
+/**
  * What a declaration says about a function beyond its signature: the
  * parameters' names, symbols, initializers and optionality, and the
  * `final`/`abstract` modifiers. One per declaration (or per function
@@ -2587,7 +2618,7 @@ function instantiationKeyOf(t: Type): String {
   case RecordType as rec: {
     var s = "{";
     var first = true;
-    for (let key in rec.properties.keys()) {
+    for (let key in sortedFieldNames(rec)) {
       if (!first) { s = s + ","; }
       first = false;
       s = `${s}${key}:${instantiationKeyOf(rec.properties[key])}`;
