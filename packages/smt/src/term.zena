@@ -14,7 +14,7 @@
  * ```
  */
 
-import {MAX_WIDTH, Sort, maskOf} from './sort.zena';
+import {MAX_WIDTH, Sort, Width, maskOf} from './sort.zena';
 
 /**
  * A term of a `Terms`: its number there, counted from 0 in the order the
@@ -149,8 +149,8 @@ export final class Terms {
   }
 
   /** The width of a bit-vector term. */
-  width(term: Term): i32 requires (this.sort(term).isBitVector) {
-    return this.#sorts[term as i32] as i32;
+  width(term: Term): Width requires (this.sort(term).isBitVector) {
+    return (this.#sorts[term as i32] as i32) as Width;
   }
 
   first(term: Term): Term {
@@ -227,7 +227,7 @@ export final class Terms {
   }
 
   /** The bit-vector of `width` bits whose bits are the low bits of `value`. */
-  bitVectorConstant(value: i64, width: i32): Term requires (width >= 1 && width <= MAX_WIDTH) {
+  bitVectorConstant(value: i64, width: Width): Term {
     return this.#intern(
       TermKind.Constant, Sort.bitVector(width), NONE, NONE, NONE, value & maskOf(width)
     );
@@ -394,7 +394,7 @@ export final class Terms {
     requires (this.sort(high).isBitVector && this.sort(low).isBitVector)
     requires (this.width(high) + this.width(low) <= MAX_WIDTH)
   {
-    let sort = Sort.bitVector(this.width(high) + this.width(low));
+    let sort = Sort.bitVector((this.width(high) + this.width(low)) as Width);
     return this.#intern(TermKind.Concat, sort, high as i32, low as i32, NONE, 0);
   }
 
@@ -403,13 +403,14 @@ export final class Terms {
     requires (this.sort(a).isBitVector)
     requires (0 <= low && low <= high && high < this.width(a))
   {
-    return this.#intern(TermKind.Extract, Sort.bitVector(high - low + 1), a as i32, high, low, 0);
+    let sort = Sort.bitVector((high - low + 1) as Width);
+    return this.#intern(TermKind.Extract, sort, a as i32, high, low, 0);
   }
 
   /** `a` widened to `width` bits with zeros. */
-  zeroExtend(a: Term, width: i32): Term
+  zeroExtend(a: Term, width: Width): Term
     requires (this.sort(a).isBitVector)
-    requires (width >= this.width(a) && width <= MAX_WIDTH)
+    requires (width >= this.width(a))
   {
     if (width == this.width(a)) {
       return a;
@@ -418,9 +419,9 @@ export final class Terms {
   }
 
   /** `a` widened to `width` bits with copies of its highest bit. */
-  signExtend(a: Term, width: i32): Term
+  signExtend(a: Term, width: Width): Term
     requires (this.sort(a).isBitVector)
-    requires (width >= this.width(a) && width <= MAX_WIDTH)
+    requires (width >= this.width(a))
   {
     if (width == this.width(a)) {
       return a;

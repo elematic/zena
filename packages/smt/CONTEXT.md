@@ -155,6 +155,16 @@ A bit-vector is at most 64 bits, because a value is an `i64` in
 `Terms`, `Evaluation` and `SmtSolver.value`. Wider values would need
 constants and values as arrays of words.
 
+A width has the refinement type `Width` (`src/sort.zena`), an `i32`
+from 1 to `MAX_WIDTH`, so no function requires that range of a width
+it takes. Where a width is computed, cast it with `as Width`, which
+checks the range when the program runs: `Terms.concat` and
+`Terms.extract` do, and their `requires` clauses are what make the
+casts pass. `Sort.width` and `Terms.width` return a `Width` through
+such a cast, which stops the program for a sort that is no
+bit-vector. `Sort.bitCount` stays an `i32`: an array has no such
+number, so `Evaluation` casts it once it knows the term is no array.
+
 ## Testing
 
 - `test/solver_test.zena`: identities that have to be valid, claims that

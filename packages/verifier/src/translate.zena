@@ -69,7 +69,7 @@ import {constantOf} from 'compiler/codegen/verification';
 import {
   WasmArray, WasmField, WasmFunction, WasmGlobal, WasmStruct,
 } from 'compiler/codegen/wasm-module';
-import {Sort, Term, TermKind, Terms} from 'zena-lang:smt';
+import {Sort, Term, TermKind, Terms, Width} from 'zena-lang:smt';
 import {
   Constructors, Maker, VTABLE_FIELD, isConstructorFunction, ownerOf, structOf,
 } from './constructors.zena';
@@ -83,7 +83,7 @@ import {
  * references in it has the same answers over any set of more than n
  * values, so 32 bits lose nothing.
  */
-let REFERENCE_WIDTH = 32;
+let REFERENCE_WIDTH: Width = 32;
 
 /** The point in a function's run that a question about a clause is asked of. */
 export enum Stage {
@@ -697,11 +697,11 @@ final class CalleeView {
   /** The caller's array of the arrays' lengths. */
   lengths: () => Term;
   /** The caller's array of the elements, of a width, of arrays whose elements never change. */
-  immutableElements: (width: i32) => Term;
+  immutableElements: (width: Width) => Term;
   /** The arrays the caller made with one value at every index, up to the call. */
   fills: GrowableArray<Fill>;
   /** The caller's array of the records' fields of a name and a width. */
-  record: (key: String, width: i32) => Term;
+  record: (key: String, width: Width) => Term;
   /**
    * Hands the caller a field read of the callee's clauses, for the
    * caller's report: the read's source node, in the callee, and its
@@ -769,7 +769,7 @@ function arrayMadeBy(body: IrBody, inst: i32): WasmArray | null {
  * How many bits a key of an array's elements has: the array's
  * reference above the element's index.
  */
-let ELEMENT_KEY_WIDTH = 64;
+let ELEMENT_KEY_WIDTH: Width = 64;
 
 /** 32 or 64 for an integer type, and 0 for any other. */
 function integerWidth(type: ValType | null): i32 {
@@ -793,8 +793,16 @@ function isReferenceType(type: ValType | null) {
  * How wide the term of a value of the type is: an integer's width, a
  * reference's, or 0 for a type the translation has no terms for.
  */
-function termWidth(type: ValType | null) {
+function termWidth(type: ValType | null): i32 {
   return if (isReferenceType(type)) REFERENCE_WIDTH else integerWidth(type);
+}
+
+/**
+ * How wide the term of a value of the type is, for a type that the
+ * translation has terms for. The cast stops the program for any other.
+ */
+function widthOfTerm(type: ValType | null) {
+  return termWidth(type) as Width;
 }
 
 /** 32 or 64 for a value of `body` of an integer type, and 0 for any other. */
@@ -2320,7 +2328,7 @@ final class Translator {
     let body = this.#body;
     let type = body.resultType(site.result);
     let width = termWidth(type);
-    if (width == 0 || !this.#isReference(site.record)) {
+    if (!(width is Width) || !this.#isReference(site.record)) {
       return;
     }
     let value = this.#terms.select(
@@ -2339,7 +2347,7 @@ final class Translator {
    * `width` bits wide. Two record types can give one name two types, so
    * the width is part of what names the array.
    */
-  #recordArray(key: String, width: i32): Term {
+  #recordArray(key: String, width: Width): Term {
     let view = this.#view;
     if (view != null) {
       return view.record(key, width);
@@ -2381,7 +2389,7 @@ final class Translator {
       let parameter = parameters[index];
       let type = body.resultType(parameter);
       let width = termWidth(type);
-      if (width == 0) {
+      if (!(width is Width)) {
         continue;
       }
       // An integer and a reference are kept apart: only an integer is a
@@ -2866,7 +2874,7 @@ final class Translator {
   }
 
   /** The sort of an array type's elements: from a reference and an index to an element. */
-  #elementsSort(width: i32): Sort {
+  #elementsSort(width: Width): Sort {
     return Sort.array(Sort.bitVector(ELEMENT_KEY_WIDTH), Sort.bitVector(width));
   }
 
@@ -2903,7 +2911,7 @@ final class Translator {
    * change. Nothing stores into it, so one array per width does for
    * every such array type and for the whole body.
    */
-  #immutableElementsOf(width: i32): Term {
+  #immutableElementsOf(width: Width): Term {
     let view = this.#view;
     if (view != null) {
       return view.immutableElements(width);
@@ -2920,7 +2928,7 @@ final class Translator {
   /** A new unknown array for the elements of a mutable array type, as `block` leaves it. */
   #unknownElements(number: i32, block: i32): Term {
     return this.#unknown(
-      `elements/${number}`, this.#elementsSort(termWidth(this.#arrays[number].elementType)), block
+      `elements/${number}`, this.#elementsSort(widthOfTerm(this.#arrays[number].elementType)), block
     );
   }
 
@@ -2933,7 +2941,7 @@ final class Translator {
     if (let (true, known) = this.#immutableGlobals.get(global)) {
       return known;
     }
-    let width = termWidth(global.type);
+    let width = widthOfTerm(global.type);
     if (let (true, constant) = constantOf(global)) {
       // A module `let` given a literal: the literal.
       let value = this.#terms.bitVectorConstant(constant, width);
@@ -2951,14 +2959,14 @@ final class Translator {
   #unknownGlobal(number: i32, block: i32): Term {
     let global = this.#globals[number];
     return this.#unknown(
-      `module variable ${global.zenaName}`, Sort.bitVector(termWidth(global.type)), block
+      `module variable ${global.zenaName}`, Sort.bitVector(widthOfTerm(global.type)), block
     );
   }
 
   /** The sort of a field's array: from reference to the field's values. */
   #arraySort(field: WasmField): Sort {
     return Sort.array(
-      Sort.bitVector(REFERENCE_WIDTH), Sort.bitVector(termWidth(field.type))
+      Sort.bitVector(REFERENCE_WIDTH), Sort.bitVector(widthOfTerm(field.type))
     );
   }
 
@@ -3325,7 +3333,7 @@ final class Translator {
       }
       let value = this.#unknown(
         `field ${field.name ?? '?'} of %${argument} after %${call}`,
-        Sort.bitVector(termWidth(field.type)),
+        Sort.bitVector(widthOfTerm(field.type)),
         this.#block,
       );
       array = terms.store(array, this.#referenceOf(argument), value);
@@ -3845,7 +3853,7 @@ final class Translator {
     let terms = this.#terms;
     let type = body.resultType(value);
     let width = termWidth(type);
-    if (width == 0) {
+    if (!(width is Width)) {
       return (false, _);
     }
     if (let (true, constant) = this.#constantOf(value)) {
@@ -4199,7 +4207,9 @@ final class Translator {
         if (let (true, earlier) = results.find(callee, inputs)) {
           shared = earlier;
         } else {
-          shared = this.#unknown(`%${inst}`, Sort.bitVector(this.#widthOf(inst)), this.#block);
+          shared = this.#unknown(
+            `%${inst}`, Sort.bitVector(this.#widthOf(inst) as Width), this.#block
+          );
           results.keep(callee, inputs, shared);
         }
         agrees = terms.equal(computed, shared);
@@ -4955,7 +4965,7 @@ final class Translator {
    */
   #noteFill(made: Term, value: i32, type: WasmArray): void {
     let width = termWidth(type.elementType);
-    if (width == 0 || termWidth(this.#body.resultType(value)) != width) {
+    if (!(width is Width) || termWidth(this.#body.resultType(value)) != width) {
       return;
     }
     if (let (true, elements) = this.#elementsOf(type, width)) {
@@ -5325,7 +5335,7 @@ final class Translator {
    * assigned, and otherwise the one array of the elements that never
    * change. Nothing for a type with no place in the heap.
    */
-  #elementsOf(array: WasmArray, width: i32): inline (true, Term) | (false, _) {
+  #elementsOf(array: WasmArray, width: Width): inline (true, Term) | (false, _) {
     if (!array.isMutable) {
       return (true, this.#immutableElementsOf(width));
     }
@@ -5351,7 +5361,7 @@ final class Translator {
     let type = arrayTypeOf(body, array);
     let resultType = body.resultType(inst);
     let width = termWidth(resultType);
-    if (type != null && width != 0 && width == termWidth(type.elementType)) {
+    if (type != null && width is Width && width == termWidth(type.elementType)) {
       if (let (true, elements) = this.#elementsOf(type, width)) {
         let value = this.#terms.select(elements, this.#elementKey(reference, position));
         if (isReferenceType(resultType)) {
@@ -5464,7 +5474,7 @@ final class Translator {
       return after;
     }
     let width = termWidth(type.elementType);
-    if (width == 0) {
+    if (!(width is Width)) {
       return after;
     }
     for (var index = 0; index < count; index += 1) {
@@ -5999,7 +6009,7 @@ final class Translator {
         let name = field.name;
         let argument = body.extra[start + 1 + index];
         let width = termWidth(field.type);
-        if (name == null || field.isMutable || width == 0 ||
+        if (name == null || field.isMutable || !(width is Width) ||
             termWidth(body.resultType(argument)) != width) {
           continue;
         }
@@ -6013,7 +6023,7 @@ final class Translator {
   }
 
   /** A machine takes a shift's amount modulo the width; a term does not. */
-  #shiftAmount(amount: Term, width: i32): Term {
+  #shiftAmount(amount: Term, width: Width): Term {
     return this.#terms.bitAnd(amount, this.#terms.bitVectorConstant((width - 1) as i64, width));
   }
 
@@ -6036,7 +6046,7 @@ final class Translator {
       return known;
     }
     let width = this.#widthOf(value);
-    if (width == 0) {
+    if (!(width is Width)) {
       throw new Error(`the verifier has no integer for %${value}`);
     }
     if (let (true, truth) = this.#truths.get(value)) {

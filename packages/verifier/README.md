@@ -801,7 +801,8 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   Reading a field of `this`, or of a parameter whose type has no
   `null`, cannot stop a run. So a method that hands an argument on to
   a callee which requires a range for it is reported, also when it
-  reads a field first:
+  reads a field first. Here `bitVectorConstant` takes an `i32` and has
+  `requires (width >= 1 && width <= MAX_WIDTH)`:
 
   ```zena
   zero(width: i32): Term {
