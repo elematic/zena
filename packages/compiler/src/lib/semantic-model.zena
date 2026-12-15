@@ -1490,6 +1490,39 @@ export final class SemanticModel {
   }
 
   /**
+   * The refinement type of an operand of a built-in operation. The
+   * checker gives such an operand's node the type before `where`
+   * (`checkOperand`), which is what lowering picks an instruction
+   * from, so the node no longer says that `server.port` in
+   * `server.port + 1` is a `Port`. The verifier's compile reads it
+   * here (`valueTypeOf`).
+   */
+  #refinementOperands = new NodeMap<Type>();
+
+  setRefinementOperand(node: Node, written: Type): void {
+    this.#refinementOperands[node] = written;
+  }
+
+  /**
+   * The type the checker found for the value of `node`: its node type,
+   * or for an operand whose node was given the type before `where`,
+   * the refinement type it had. Asked of another library's model, it
+   * answers from the model of the node's own library.
+   */
+  valueTypeOf(node: Node): Type | null {
+    if (let (true, written) = this.#refinementOperands.get(node)) {
+      return written;
+    }
+    let owner = this.index?.ownerOfNode(node.id);
+    if (owner != null && owner != this) {
+      if (let (true, written) = owner.#refinementOperands.get(node)) {
+        return written;
+      }
+    }
+    return this.getNodeType(node);
+  }
+
+  /**
    * The affine fields a consuming method's body moved out, keyed by
    * its MethodDefinition: dispose glue skips them
    * (ownership.md §Affine fields).

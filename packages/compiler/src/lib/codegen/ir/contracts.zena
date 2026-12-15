@@ -14,7 +14,7 @@
  * included, and records each (`IrSources.clauses`).
  */
 import {
-  AsExpression, ContractClause, StringLiteral, contractFailureMessage,
+  AsExpression, ContractClause, Expression, Parameter, StringLiteral, contractFailureMessage,
 } from '../../ast.zena';
 import { ValTypeI32 } from '../wasm.zena';
 import { IrClauseCheck, IrRefFunc } from './ir.zena';
@@ -34,10 +34,11 @@ export function lowerContractClause(cx: LoweringContext, clause: ContractClause,
 
 /**
  * `lowerContractClause`, for a function's or a loop's clause, where
- * `cast` is null, and for the `where` clause that the cast `cast` runs.
+ * `subject` is null, and for a `where` clause, where `subject` is what
+ * the condition is checked of (`IrClauseCheck.subject`).
  */
 function lowerClause(cx: LoweringContext, clause: ContractClause, header: i32,
-    cast: AsExpression | null): void {
+    subject: Parameter | Expression | null): void {
   // A `debug` clause in a build that leaves them out emits nothing.
   if (!cx.wasm.runsContractClause(clause)) { return; }
   if (!cx.reachable) { return; }
@@ -47,13 +48,13 @@ function lowerClause(cx: LoweringContext, clause: ContractClause, header: i32,
   // value of the interface.
   let outerThis = cx.thisAsInterface;
   cx.thisAsInterface = cx.interfaceClauses.get(clause) ?? null;
-  lowerCheck(cx, clause, header, cast);
+  lowerCheck(cx, clause, header, subject);
   cx.thisAsInterface = outerThis;
   cx.b.sourceNode = outer;
 }
 
 function lowerCheck(cx: LoweringContext, clause: ContractClause, header: i32,
-    cast: AsExpression | null): void {
+    subject: Parameter | Expression | null): void {
   let first = cx.b.body.instCount();
   let condition = lowerExpr(cx, clause.condition, null);
   if (!cx.reachable) { return; }
@@ -64,7 +65,7 @@ function lowerCheck(cx: LoweringContext, clause: ContractClause, header: i32,
   let {sources} = cx.b.body;
   if (sources != null) {
     sources.clauses.push(new IrClauseCheck(clause, first, condition,
-        cx.b.body.instCount() - 1, holds, header, cast));
+        cx.b.body.instCount() - 1, holds, header, subject));
   }
 
   cx.b.switchTo(fails);
@@ -89,7 +90,7 @@ function lowerCheck(cx: LoweringContext, clause: ContractClause, header: i32,
  * (`SemanticModel.refinementChecksOf`), with `self` standing for
  * `value`, the operand of the cast `cast`. Each is the check a
  * function's clause compiles to, and is recorded as one, with the cast
- * (`IrClauseCheck.cast`).
+ * as what it is checked of (`IrClauseCheck.subject`).
  */
 export function lowerRefinementChecks(cx: LoweringContext, cast: AsExpression,
     clauses: GrowableArray<ContractClause>, value: i32): void {
@@ -101,23 +102,36 @@ export function lowerRefinementChecks(cx: LoweringContext, cast: AsExpression,
 }
 
 /**
- * In the verifier's compile, what the type of a parameter says of it
- * (docs/design/refinement-types.md, "The verifier's obligations"):
- * each of `clauses`, the `where` conditions of the parameter's
- * refinement type, with `self` standing for `value`, the parameter. A
- * value of the type passed the conditions when it was made, and the
- * program does not compute them again here, so a build emits nothing
- * for a parameter. Each is recorded as a check with no cast
- * (`IrClauseCheck.cast` is null), which the verifier reads as a fact
- * of the body and asks nothing about.
+ * In the verifier's compile, what a refinement type says of a value
+ * that has it (docs/design/refinement-types.md, "The verifier's
+ * obligations"): each of `clauses`, the `where` conditions of the
+ * type, with `self` standing for `value`. The value is that of
+ * `subject`: a parameter, at its function's entry, or an expression of
+ * the type, which gave it just before: a call, a read of a field, an
+ * element or a variable. A value of the type passed the conditions
+ * when it was made, and the program does not compute them again here,
+ * so a build emits nothing. Each is recorded as a check of `subject`
+ * (`IrClauseCheck.subject`), which the verifier reads as a fact of the
+ * body and asks nothing about (`IrClauseCheck.isFact`).
+ *
+ * Nothing is emitted while another fact's condition is lowered
+ * (`LoweringContext.inRefinementFact`).
  */
-export function lowerParameterRefinement(cx: LoweringContext,
+export function lowerRefinementFact(cx: LoweringContext, subject: Parameter | Expression,
     clauses: GrowableArray<ContractClause>, value: i32): void {
-  for (let clause in clauses) {
-    if (!cx.reachable) { return; }
-    bindSelf(cx, clause, value);
-    lowerClause(cx, clause, -1, null);
+  if (subject is AsExpression) {
+    // A cast's check is the program's own, and a question
+    // (`lowerRefinementChecks`).
+    cx.fail('refinement fact: the subject is a cast');
   }
+  if (cx.inRefinementFact) { return; }
+  cx.inRefinementFact = true;
+  for (let clause in clauses) {
+    if (!cx.reachable) { break; }
+    bindSelf(cx, clause, value);
+    lowerClause(cx, clause, -1, subject);
+  }
+  cx.inRefinementFact = false;
 }
 
 /**

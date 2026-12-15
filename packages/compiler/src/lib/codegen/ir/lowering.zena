@@ -61,7 +61,7 @@ import {
 } from './async.zena';
 import { lowerComponentAdapter } from './component-adapters.zena';
 import { walk } from '../../visitor.zena';
-import { lowerContractClause, lowerParameterRefinement, lowerRefinementTest } from './contracts.zena';
+import { lowerContractClause, lowerRefinementFact, lowerRefinementTest } from './contracts.zena';
 import { lowerIntrinsic } from './intrinsics.zena';
 import {
   ExplodedRecord, InlineVar, LetCondBinds, LoweringContext, MergeState, ResultSlots,
@@ -2248,7 +2248,7 @@ export final class FunctionLowerer {
         if (value == NO_VALUE || sym == null) { continue; }
         let declared = this.func.model.getBindingType(sym);
         if (declared != null) {
-          lowerParameterRefinement(this.#cx(), refinementConditions(declared), value);
+          lowerRefinementFact(this.#cx(), params[i], refinementConditions(declared), value);
         }
       }
     }
@@ -7708,7 +7708,55 @@ export final class FunctionLowerer {
     this.b.sourceNode = expr;
     let value = this.#lowerExpressionAt(expr);
     this.b.sourceNode = outer;
+    if (this.wasm.lowersEveryClause && value != NO_VALUE) {
+      this.#lowerValueRefinement(expr, value);
+    }
     return value;
+  }
+
+  /**
+   * In the verifier's compile, what the type of `expr` says of
+   * `value`, the value it gave: for a refinement type, the type's
+   * `where` conditions, as facts (`lowerRefinementFact`). A build
+   * emits nothing here.
+   *
+   * The type is the one the checker found (`valueTypeOf`), which for
+   * an operand of a built-in operation is no longer the node's. In a
+   * generic body a value of type `T` has no such type, whatever `T`
+   * is in the specialization being lowered.
+   *
+   * Left out are the expressions whose value is known to pass
+   * already: a literal, which the checker evaluated the conditions
+   * for; a cast, which ran them just before; an assignment, whose
+   * value is the one assigned; and a name that cannot change and got
+   * the fact where it was bound, which is a parameter (at the
+   * function's entry) and `self` or `result` in a clause. Any other
+   * name gets it at each read: a `var` may be a loop's variable,
+   * which the verifier knows nothing of at the start of a turn, and
+   * a name bound by a pattern was given no fact there.
+   */
+  #lowerValueRefinement(expr: Expression, value: i32): void {
+    let cx = this.#cx();
+    if (!cx.reachable || cx.inRefinementFact) { return; }
+    if (expr is NumberLiteral || expr is StringLiteral || expr is BooleanLiteral ||
+        expr is AsExpression || expr is AssignmentExpression) {
+      return;
+    }
+    if (expr is Identifier) {
+      let sym = this.func.model.resolve(expr);
+      if (sym != null) {
+        let {isMutable, declaration} = sym.resolveTarget();
+        if (!isMutable && (declaration is Parameter || declaration is ContractClause)) {
+          return;
+        }
+      }
+    }
+    let written = this.func.model.valueTypeOf(expr);
+    if (!(written is TypeAliasType)) { return; }
+    let conditions = refinementConditions(written);
+    if (conditions.length > 0) {
+      lowerRefinementFact(cx, expr, conditions, value);
+    }
   }
 
   #lowerExpressionAt(expr: Expression): i32 {

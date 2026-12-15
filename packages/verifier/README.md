@@ -131,8 +131,12 @@ What it calls a fault depends on the clause:
   the function's body is verified with that known: in
   `function half(n: Positive)`, `n > 0` holds as if the function
   required it. Nothing is asked at a call, because the type checker
-  accepts only a `Positive` there. A result, a field or an array's
-  element of a refinement type is not yet known to pass the condition.
+  accepts only a `Positive` there.
+- **A value of a refinement type that a body reads** passes the
+  condition too: what a call returns, a field, an array's element, a
+  variable. With `port: Positive` in a record, `server.port > 0` holds
+  wherever the record came from. A value declared with a type
+  parameter, `value: T`, is not known to pass a condition.
 - **A `static` clause** is never checked, so it is a fault unless it is
   proved, also when the verifier fails to prove it only for want of
   knowing something. A `static requires` is the exception inside its
