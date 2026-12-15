@@ -1,0 +1,52 @@
+// @mode: run
+// @hostRefinements: check
+// @result: 24
+
+// With `--host-refinements check` an exported function runs the `where`
+// condition of each parameter whose type is a refinement type, and so
+// does the setter of an exported accessor
+// (docs/design/refinement-types.md, "The host"). The program's own
+// calls reach the same functions with values that pass, so nothing
+// here stops it. What a failing value from the host does is in
+// `packages/compiler/src-ts/scripts/external-functions-test.ts`.
+
+type Positive = i32 where (self > 0);
+type Even = Positive where (self % 2 == 0);
+
+export function half(n: Positive): i32 {
+  return n;
+}
+
+export function halfEven(n: Even): i32 {
+  return n;
+}
+
+// A captured parameter moves into a cell after its check.
+export function counter(start: Positive): i32 {
+  var current: i32 = start;
+  let step = () => {
+    current += start;
+  };
+  step();
+  return current;
+}
+
+export var limit: Positive = 10;
+
+var held = 1;
+
+export stored: Positive {
+  get {
+    return held as Positive;
+  }
+  set(value) {
+    held = value;
+  }
+}
+
+export function main(): i32 {
+  stored = 5;
+  limit = 7;
+  let first: Positive = 4;
+  return half(first) + halfEven(2) + counter(3) + limit + stored;
+}

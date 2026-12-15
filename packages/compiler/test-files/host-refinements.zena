@@ -1,0 +1,68 @@
+// What a host can hand a module whose signatures have refinement
+// types: `scripts/external-functions-test.js` builds this with
+// `--host-refinements check` and with `trust`, and calls each export
+// with a value that fails the type's `where` condition.
+
+type Positive = i32 where (self > 0);
+type Even = Positive where (self % 2 == 0);
+
+// An argument from the host.
+export function half(n: Positive): i32 {
+  return n;
+}
+
+// Two conditions: the one nearest the base runs first.
+export function halfEven(n: Even): i32 {
+  return n;
+}
+
+// A record parameter beside the checked one. Without the check, the
+// compiler would move this body to a function that takes the record's
+// fields (docs/design/argument-explosion.md).
+export function scaled(by: Positive, size: {width: i32, height: i32}): i32 {
+  return by * (size.width + size.height);
+}
+
+export function scaledByTwo(): i32 {
+  return scaled(2, {width: 3, height: 4});
+}
+
+// A record for the host to pass back to `scaled`.
+export function size(): {width: i32, height: i32} {
+  return {width: 3, height: 4};
+}
+
+// The host writes this through its `set:` export.
+export var limit: Positive = 10;
+
+var held = 1;
+
+// The setter is one function for the host and for the program.
+export stored: Positive {
+  get {
+    return held as Positive;
+  }
+  set(value) {
+    held = value;
+  }
+}
+
+// A result from the host.
+@external("env", "count")
+declare function hostCount(): Positive;
+
+export function counted(): i32 {
+  return hostCount();
+}
+
+// The same external function as a value.
+export function countedTwice(): i32 {
+  let count = hostCount;
+  return count() + count();
+}
+
+// The program's own calls pass the checks.
+export function main(): i32 {
+  stored = 5;
+  return half(4) + halfEven(2) + limit + stored;
+}

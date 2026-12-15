@@ -899,6 +899,27 @@ export final class WasmFunction implements Hashable {
   var interfaceTrampolineSlot: String | null = null;
   /** The target imported function for an external reference wrapper. */
   var importWrapperTarget: WasmFunction | null = null;
+  /**
+   * In a build that checks the host (`WasmModule.checksHostRefinements`):
+   * whether this function, which the host can call, runs the `where`
+   * conditions of each of its parameters whose type is a refinement
+   * type, at its entry. Set on an exported function of the entry
+   * library, its `main`, and the setter of an exported accessor.
+   */
+  var checksHostArguments: boolean = false;
+  /**
+   * In such a build, the `where` conditions a made function runs on
+   * the value the host handed over: the one parameter of the `set:`
+   * export of a variable (`globalExportSetterTarget`), or the result
+   * of the external function that `hostCheckedImport` names.
+   */
+  var hostConditions: GrowableArray<ContractClause> | null = null;
+  /**
+   * The function this one calls and then checks the result of: what
+   * the program calls in place of an external function whose result
+   * has a refinement type, in a build that checks the host.
+   */
+  var hostCheckedImport: WasmFunction | null = null;
   var intrinsic: String | null = null;
 
   var isReached: boolean = false;
@@ -1693,6 +1714,16 @@ export final class WasmModule {
    * registers what the other emits a call to.
    */
   var debugContracts: boolean = false;
+
+  /**
+   * Whether the module holds the host to refinement types
+   * (`--host-refinements check`; docs/design/refinement-types.md, "The
+   * host"): it runs a type's `where` conditions on each value of the
+   * type that the host hands it. Reachability marks the functions that
+   * do (`WasmFunction.checksHostArguments`, `hostConditions`), and
+   * lowering emits the checks.
+   */
+  var checksHostRefinements: boolean = false;
 
   /**
    * Receives each body lowering makes from source, with its `sources`,

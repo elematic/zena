@@ -42,7 +42,7 @@ zena build [target] [options]
 | `--extension-wit <path>`      | An extension's WIT; checks the world's views of its interfaces against it (repeatable).  |
 | `--imported-string-constants` | Module name string literals are imported from on `js` or `zena-js` (default `_`).        |
 | `--compact-imports`           | Group core-module imports by module and type (compact import section proposal).          |
-| `--host-refinements <mode>`   | A refinement type in a signature the host sees: `refuse` (default) or `trust`.           |
+| `--host-refinements <mode>`   | A refinement type in a signature the host sees: `refuse` (default), `check` or `trust`.  |
 | `--time`                      | Print the compiler's phase timings.                                                      |
 | `--no-cache`                  | Compile even if the cache has an answer.                                                 |
 | `--batch`                     | Compile multiple `(entry, output)` pairs on one compiler session.                        |
@@ -94,7 +94,7 @@ zena run [options] <file.zena|file.wasm|target> [args...]
 | `--dir <mapping>`    | Pre-open a directory as `HOST` or `HOST::GUEST` (repeatable).             |
 | `--allow-spawn`      | Allow the program to spawn processes and run WebAssembly modules.         |
 | `--allow-extensions` | Allow the program to load WebAssembly components as extensions.           |
-| `--host-refinements` | As for `build`: `refuse` (default) or `trust`.                            |
+| `--host-refinements` | As for `build`: `refuse` (default), `check` or `trust`.                   |
 | `--time`             | Print the compiler's phase timings.                                       |
 | `--no-cache`         | Compile even if the cache has an answer.                                  |
 | `-j`, `--jobs <n>`   | Maximum concurrent target scripts to run (when running a package script). |

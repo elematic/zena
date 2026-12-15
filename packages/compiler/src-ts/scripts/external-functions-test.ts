@@ -46,6 +46,86 @@ test('external function import and call from Node.js', async () => {
   assert.equal(callCount, 1);
 });
 
+/**
+ * `test-files/host-refinements.zena` built with `--host-refinements`
+ * `behavior`, and instantiated with an external function that returns
+ * `count.value`.
+ */
+const hostRefinements = async (behavior: string, count: {value: number}) => {
+  const zenaFile = join(pkgDir, 'test-files', 'host-refinements.zena');
+  const wasmFile = join(pkgDir, 'test', `host-refinements-${behavior}.wasm`);
+  execSync(`mkdir -p "${dirname(wasmFile)}"`);
+  execSync(
+    `"${join(repoRoot, 'target', 'release', 'zena')}" build "${zenaFile}" --target core --host-refinements ${behavior} -o "${wasmFile}"`,
+    {stdio: 'pipe', cwd: repoRoot},
+  );
+  const {instance} = await WebAssembly.instantiate(readFileSync(wasmFile), {
+    env: {count: () => count.value},
+  });
+  return instance.exports as Record<string, Function> & {
+    __zena_exception: WebAssembly.Tag;
+  };
+};
+
+test('--host-refinements check holds the host to a refinement type', async () => {
+  const count = {value: 3};
+  const exports = await hostRefinements('check', count);
+  // A failed check throws as a failed cast does.
+  const failsCheck = (call: () => unknown) =>
+    assert.throws(
+      call,
+      (err) =>
+        err instanceof WebAssembly.Exception &&
+        err.is(exports.__zena_exception),
+    );
+
+  // The program's own calls pass every check.
+  assert.equal(exports.main(), 21);
+
+  // An argument of an exported function.
+  assert.equal(exports.half(4), 4);
+  failsCheck(() => exports.half(-4));
+  // A refinement of a refinement runs both conditions.
+  assert.equal(exports.halfEven(4), 4);
+  failsCheck(() => exports.halfEven(3));
+  failsCheck(() => exports.halfEven(-2));
+
+  // A function with a record parameter keeps the check in its body.
+  assert.equal(exports.scaledByTwo(), 14);
+  assert.equal(exports.scaled(2, exports.size()), 14);
+  failsCheck(() => exports.scaled(-2, exports.size()));
+
+  // A write to an exported variable: a value that fails is not stored.
+  exports['set:limit'](7);
+  assert.equal(exports['get:limit'](), 7);
+  failsCheck(() => exports['set:limit'](0));
+  assert.equal(exports['get:limit'](), 7);
+
+  // The setter of an exported accessor.
+  exports['set:stored'](9);
+  assert.equal(exports['get:stored'](), 9);
+  failsCheck(() => exports['set:stored'](0));
+  assert.equal(exports['get:stored'](), 9);
+
+  // The result of an external function, called directly and as a value.
+  assert.equal(exports.counted(), 3);
+  assert.equal(exports.countedTwice(), 6);
+  count.value = -1;
+  failsCheck(() => exports.counted());
+  failsCheck(() => exports.countedTwice());
+});
+
+test('--host-refinements trust runs no condition for the host', async () => {
+  const count = {value: -1};
+  const exports = await hostRefinements('trust', count);
+  assert.equal(exports.half(-4), -4);
+  assert.equal(exports.halfEven(3), 3);
+  exports['set:limit'](0);
+  assert.equal(exports['get:limit'](), 0);
+  exports['set:stored'](0);
+  assert.equal(exports.counted(), -1);
+});
+
 test('return string with zero runtime imports in Node.js (target js)', async () => {
   const zenaFile = join(pkgDir, 'test-files', 'console-log-and-return.zena');
   const wasmPureJsFile = join(

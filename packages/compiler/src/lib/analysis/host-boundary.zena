@@ -27,12 +27,22 @@ import {
 } from '../diagnostics.zena';
 import { CompilationUnit, Program } from '../program.zena';
 import { SemanticModel } from '../semantic-model.zena';
-import { FunctionType, Type, refinementBase, typeToString } from '../types.zena';
+import {
+  FunctionType, Type, refinementBase, refinementConditions, typeToString,
+} from '../types.zena';
 
 /** What a build does about a refinement type in a signature the host sees. */
 export enum HostRefinements {
   /** The build fails. */
   Refuse,
+  /**
+   * The module runs the `where` conditions of each value the host
+   * hands it, where the value's type is the refinement type itself: an
+   * argument of an exported function, the result of an external
+   * function, a value written to an exported variable. A refinement
+   * type inside another type still fails the build.
+   */
+  Check,
   /**
    * The build goes on, and the program rests on the host passing and
    * returning only values that the `where` conditions hold for.
@@ -43,8 +53,18 @@ export enum HostRefinements {
 /** The behavior that `--host-refinements` names, or nothing for another word. */
 export function parseHostRefinements(text: String): inline (true, HostRefinements) | (false, _) {
   if (text == 'refuse') { return (true, HostRefinements.Refuse); }
+  if (text == 'check') { return (true, HostRefinements.Check); }
   if (text == 'trust') { return (true, HostRefinements.Trust); }
   return (false, _);
+}
+
+/** The word that `--host-refinements` names `behavior` by. */
+export function hostRefinementsName(behavior: HostRefinements): String {
+  return match (behavior) {
+    case HostRefinements.Refuse: 'refuse'
+    case HostRefinements.Check: 'check'
+    case HostRefinements.Trust: 'trust'
+  };
 }
 
 /**
@@ -59,9 +79,19 @@ export function parseHostRefinements(text: String): inline (true, HostRefinement
  * A refinement inside the type counts: an element of an array, a
  * field of a record, a parameter or the result of a callback. A
  * generic function is passed over, since the host is never handed one.
+ *
+ * With `behavior` `Check`, the errors are only those for a refinement
+ * type inside another type. A value whose type is the refinement type
+ * itself is checked by the module where the host hands it over, and
+ * needs nothing where the module hands it to the host. Nothing in the
+ * module can check inside a `Box<Positive>`: a `Positive` is an `i32`
+ * there, so the host can pass the same object to an export that takes
+ * a `Box<i32>` and stores -1.
  */
-export function refinementsAtHostBoundary(program: Program): GrowableArray<Diagnostic> {
-  let found = new GrowableArray<Diagnostic>();
+export function refinementsAtHostBoundary(program: Program,
+    behavior: HostRefinements = HostRefinements.Refuse): GrowableArray<Diagnostic> {
+  let found = new Findings(behavior == HostRefinements.Check);
+  if (behavior == HostRefinements.Trust) { return found.list; }
   let entry = program.entryPoint;
   for (let unit in program.units) {
     let isEntry = entry != null && unit.ast.path == entry.ast.path;
@@ -87,10 +117,10 @@ export function refinementsAtHostBoundary(program: Program): GrowableArray<Diagn
       }
     }
   }
-  return found;
+  return found.list;
 }
 
-function checkFunction(found: GrowableArray<Diagnostic>, unit: CompilationUnit, declaration: FunctionDeclaration) {
+function checkFunction(found: Findings,unit: CompilationUnit, declaration: FunctionDeclaration) {
   let {func} = declaration;
   let typeParameters = func.typeParameters;
   if (typeParameters != null && typeParameters.length > 0) { return; }
@@ -102,7 +132,7 @@ function checkFunction(found: GrowableArray<Diagnostic>, unit: CompilationUnit, 
   }
 }
 
-function checkExternal(found: GrowableArray<Diagnostic>, unit: CompilationUnit, declaration: DeclareFunction) {
+function checkExternal(found: Findings,unit: CompilationUnit, declaration: DeclareFunction) {
   let {model} = unit;
   var declared = model.getNodeType(declaration);
   if (declared == null) {
@@ -117,7 +147,7 @@ function checkExternal(found: GrowableArray<Diagnostic>, unit: CompilationUnit, 
   }
 }
 
-function checkVariable(found: GrowableArray<Diagnostic>, unit: CompilationUnit, declaration: VariableDeclaration) {
+function checkVariable(found: Findings,unit: CompilationUnit, declaration: VariableDeclaration) {
   let {model} = unit;
   let {pattern} = declaration;
   if (!(pattern is IdentifierPattern)) { return; }
@@ -132,7 +162,7 @@ function checkVariable(found: GrowableArray<Diagnostic>, unit: CompilationUnit, 
       declaration.typeAnnotation?.loc ?? pattern.loc);
 }
 
-function checkAccessor(found: GrowableArray<Diagnostic>, unit: CompilationUnit, declaration: ModuleAccessorDeclaration) {
+function checkAccessor(found: Findings,unit: CompilationUnit, declaration: ModuleAccessorDeclaration) {
   let {model} = unit;
   let binding = model.resolveDeclaration(declaration);
   if (binding == null) { return; }
@@ -144,7 +174,7 @@ function checkAccessor(found: GrowableArray<Diagnostic>, unit: CompilationUnit, 
 
 /** Reports each parameter of `declared` and its result, where each is written. */
 function checkSignature(
-  found: GrowableArray<Diagnostic>,
+  found: Findings,
   model: SemanticModel,
   subject: String,
   declared: FunctionType,
@@ -163,7 +193,7 @@ function checkSignature(
 }
 
 function report(
-  found: GrowableArray<Diagnostic>,
+  found: Findings,
   model: SemanticModel,
   subject: String,
   place: String,
@@ -174,11 +204,34 @@ function report(
   if (refinement == null) { return; }
   let span: SourceSpan | null = if (loc != null) { spanOf(loc, model.sourcePath) } else { null };
   let base = typeToString(refinementBase(refinement));
-  found.push(new Diagnostic(
+  if (!found.checks) {
+    found.list.push(new Diagnostic(
+      DiagnosticCode.HostRefinement,
+      `${subject} has the refinement type '${refinement.name}' in its ${place}, ` +
+          `and a host is not held to a 'where' condition. Use '${base}', or ` +
+          `compile with '--host-refinements check' or '--host-refinements trust'.`,
+      DiagnosticSeverity.Error, span
+    ));
+    return;
+  }
+  // The type is the refinement type itself, or a plain alias of it:
+  // the module checks the value where the host hands it over.
+  if (refinementConditions(declared).length > 0) { return; }
+  found.list.push(new Diagnostic(
     DiagnosticCode.HostRefinement,
-    `${subject} has the refinement type '${refinement.name}' in its ${place}, ` +
-        `and a host is not held to a 'where' condition. Use '${base}', or ` +
-        `compile with '--host-refinements trust'.`,
+    `${subject} has the refinement type '${refinement.name}' inside ` +
+        `'${typeToString(declared)}' in its ${place}, and '--host-refinements check' ` +
+        `checks only a value whose type is the refinement type itself. Use '${base}' ` +
+        `there, or compile with '--host-refinements trust'.`,
     DiagnosticSeverity.Error, span
   ));
+}
+
+/** The errors found so far, and which behavior they are found for. */
+class Findings {
+  list = new GrowableArray<Diagnostic>();
+  /** Whether the build is one that checks (`HostRefinements.Check`). */
+  checks: boolean;
+
+  new(this.checks);
 }
