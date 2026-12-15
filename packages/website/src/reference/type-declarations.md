@@ -1,6 +1,6 @@
 ---
 title: 'Type Declarations'
-description: 'Declaring type aliases, structural types, generic aliases, distinct types, and opaque types in Zena.'
+description: 'Declaring type aliases, structural types, generic aliases, distinct types, opaque types, and refinement types in Zena.'
 ---
 
 In Zena, non-class types are declared using type declaration statements. Zena
@@ -19,6 +19,9 @@ i32;`).
 - **Opaque types** (`opaque type`): Define encapsulated distinct types whose
   underlying representation is hidden outside their declaring file, preventing
   external code from forging values via casting.
+- **Refinement types** (`type … where (…)`): Define a type with a condition
+  that every value of it satisfies, checked where a value gets the type
+  (`type Positive = i32 where (self > 0);`).
 
 ## Defining types with type
 
@@ -311,6 +314,148 @@ declaring file, consumers may:
 
 Because `opaque` implies `distinct`, opaque types also enjoy zero runtime
 overhead and erase directly to their backing representation.
+
+## Refinement types with where
+
+A refinement type is a type together with a condition that every value of it
+satisfies. The condition follows `where`, in parentheses, with `self` standing
+for the value:
+
+```zena
+let MAX_WIDTH = 64;
+
+type Positive = i32 where (self > 0);
+type Width = i32 where (self >= 1 && self <= MAX_WIDTH);
+type NonEmpty = String where (self != '');
+```
+
+A function that takes a `Positive` does not check its argument: the type says
+the check was already made. The check happens once, where a value gets the
+type.
+
+The type before `where` is a number, a boolean, a `String` or an enum, or a
+distinct type or a refinement type over one of those. A refinement type is
+declared at the top level of a file. It is distinct already, so `distinct` and
+`opaque` are not written on it, and it is erased at run time as a distinct
+type is.
+
+The condition is a boolean expression that changes nothing and reads nothing
+that can change. It can read `self`, literals and `let`s declared at the top
+level, and call functions that do the same.
+
+Refinement types are in progress. A `match` arm for a refinement type
+(`case Positive:`) and a record, tuple or class before `where` are not built
+yet.
+
+### Making a value
+
+A value gets a refinement type in one of three ways.
+
+**A literal** written where the type is expected is checked at compile time:
+
+```zena
+let p: Positive = 5;  // Valid
+let w: Width = 64;    // Valid: the condition reads MAX_WIDTH
+let z: Positive = 0;  // Compile error: 0 is not of type 'Positive': Positive requires (self > 0).
+```
+
+The compiler evaluates integer, string and boolean literals, top-level `let`s
+initialized with a literal, comparisons, `&&`, `||`, `!`, `+`, `-`, `*` and
+`%`. A literal for a type whose condition has anything else, such as a call,
+is a compile error: cast it instead.
+
+**A cast** checks the condition when the program runs, and throws a
+`ContractError` when it is false:
+
+```zena
+function toPositive(n: i32): Positive {
+  return n as Positive; // throws when n <= 0:
+                        // Positive requires (self > 0) does not hold
+}
+```
+
+**A test** with `is` evaluates the condition and gives a boolean. Where the
+test is true, the value has the refinement type:
+
+```zena
+function halfOrZero(n: i32): i32 {
+  if (n is Positive) {
+    return half(n); // n is a Positive here
+  }
+  return 0;
+}
+```
+
+Nothing else is assignable to a refinement type:
+
+```zena
+let n: i32 = 5;
+let p: Positive = n; // Compile error: Type mismatch: 'i32' is not assignable to 'Positive'.
+```
+
+### Using a value
+
+A value of a refinement type is a value of the type before `where`, with no
+cast. It is assignable to that type, and operators, conditions, loops,
+patterns, template literals and members read it as that type:
+
+```zena
+function half(p: Positive): i32 {
+  return p >> 1;
+}
+
+function shout(name: NonEmpty): String {
+  return name + '!';
+}
+```
+
+The result of an operator is the type before `where`, never the refinement
+type. `p - 1` is an `i32`, since it can be zero:
+
+```zena
+function double(p: Positive): Positive {
+  return p * 2; // Compile error: Type mismatch: 'i32' is not assignable to 'Positive'.
+}
+```
+
+### Refining a refinement type
+
+The type before `where` can itself be a refinement type. A value of the new
+type satisfies both conditions:
+
+```zena
+type Even = Positive where (self % 2 == 0);
+```
+
+A cast of an `i32` to `Even` checks the condition of `Positive` and then the
+condition of `Even`. A cast of a `Positive` checks the condition of `Even`
+alone. An `Even` is assignable to `Positive` and to `i32`.
+
+### Tests and variables that change
+
+A class type narrowed by `is` is checked again where the value is read. A
+refinement type is erased, so nothing checks its condition again. A test
+therefore narrows only what cannot have changed since the test:
+
+- a `let` or a parameter;
+- a `var`, until it is assigned, in the function that declares it;
+- a field declared without `var`, read through one of those.
+
+A `var` is not narrowed to a refinement type inside a closure, when a closure
+assigns it, or when it is declared at the top level of a file. Copy it to a
+`let` and test the `let`:
+
+```zena
+var limit = 10;
+
+function halfLimit(): i32 {
+  let current = limit;
+  if (current is Positive) {
+    return half(current);
+  }
+  return 0;
+}
+```
 
 ## Conversions and casting
 

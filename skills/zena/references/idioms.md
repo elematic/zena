@@ -389,6 +389,61 @@ export function main(): i32 {
 }
 ```
 
+## Refinement types
+
+Replaces the same range check at the top of every function that takes a
+value, and a comment such as "always positive" on a field. A refinement type
+is a type with a condition that every value of it satisfies, written with
+`self` for the value. The value is checked once, where it gets the type: a
+literal at compile time, a cast when the program runs, and an `is` test
+wherever the program has to handle both answers. After that the type says
+the check was done.
+
+Like a distinct type, a refinement type is erased at run time. Unlike one,
+its value is used as the base type without a cast, and an operator's result
+is the base type: `port + 1` is an `i32`. The base is a number, a boolean, a
+`String` or an enum.
+
+```zena
+type Port = i32 where (self > 0 && self < 65536);
+type NonEmpty = String where (self != '');
+
+type Server = {host: NonEmpty, port: Port};
+
+// A literal is checked at compile time. `port: 0` is an error here.
+let fallback: Server = {host: 'localhost', port: 8080};
+
+// Input is tested. Where the test is true, `n` is a Port.
+function parsePort(n: i32): inline (true, Port) | (false, _) {
+  if (n is Port) {
+    return (true, n);
+  }
+  return (false, _);
+}
+
+// A cast checks the condition, and throws a ContractError when it is false:
+// "Port requires (self > 0 && self < 65536) does not hold".
+function mustBePort(n: i32): Port {
+  return n as Port;
+}
+
+// No check here: the parameter's type says the caller made it.
+function describe(server: Server): String {
+  return `${server.host}:${server.port}`;
+}
+
+export function main(): i32 {
+  let port = parsePort(443) ?? fallback.port;
+  console.log(describe({host: 'example.com', port: port}));
+  return port + mustBePort(80);
+}
+```
+
+A test narrows a `let`, a parameter, and a `var` of the same function until
+it is assigned. A `var` that a closure assigns, or one declared at the top
+level of a library, is not narrowed to a refinement type: copy it to a `let`
+and test the `let`.
+
 ## `using`
 
 Replaces `try { … } finally { x.close(); }`. The value is released on every
