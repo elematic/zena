@@ -1,0 +1,29 @@
+// @mode: check
+// A literal index is checked against the parameter of an index operator
+// when that is a refinement type, as a literal argument of a call is.
+
+import {HashMap} from 'zena:collections';
+
+type Port = i32 where (self > 0 && self < 65536);
+type NonEmpty = String where (self != '');
+
+function accepted(names: HashMap<Port, String>, counts: HashMap<NonEmpty, i32>): i32 {
+  names[80] = 'http';
+  counts['a'] = 1;
+  let name = names[443];
+  return counts['a'] + name.utf8.length;
+}
+
+function rejected(names: HashMap<Port, String>, counts: HashMap<NonEmpty, i32>, n: i32): i32 {
+  names[0] = 'none'; // @error: 0 is not of type 'Port': Port requires (self > 0 && self < 65536).
+  let name = names[70000]; // @error: 70000 is not of type 'Port'
+  counts[''] = 1; // @error: '' is not of type 'NonEmpty'
+  // An index that is no literal has to have the type already.
+  names[n] = 'n'; // @error: 'HashMap' cannot be indexed by 'i32'; 'operator []=' expects 'Port'.
+  return counts[''] + name.utf8.length; // @error: '' is not of type 'NonEmpty'
+}
+
+// A value of a refinement type in a template literal is no error.
+function shown(port: Port, host: NonEmpty): String {
+  return `${host}:${port}`;
+}
