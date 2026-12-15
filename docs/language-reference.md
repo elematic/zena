@@ -644,7 +644,7 @@ functions that do the same.
 
 A value of a refinement type is a value of the type before `where`. It is
 assignable to that type, and operators, conditions, `for` loops, ranges,
-patterns and members read it as that type:
+patterns, template literals and members read it as that type:
 
 ```zena
 function half(p: Positive): i32 {
@@ -720,12 +720,15 @@ library or in the one it is imported from. Copy it to a `let` and test the
 #### Literals
 
 A number, string or boolean literal written where a refinement type is
-expected needs no cast. Its condition is evaluated at compile time:
+expected needs no cast: as a variable's value, an argument, a returned value,
+a field of a record, an element of an array, or the index of a collection
+whose key is a refinement type. Its condition is evaluated at compile time:
 
 ```zena
 let p: Positive = 5;       // OK
 let w: Width = 64;         // OK: reads MAX_WIDTH
 half(10);                  // OK
+names[80] = 'http';        // OK, with names: HashMap<Positive, String>
 let z: Positive = 0;       // Error: 0 is not of type 'Positive':
                            //        Positive requires (self > 0).
 ```

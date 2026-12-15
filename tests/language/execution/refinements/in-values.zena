@@ -1,0 +1,68 @@
+// @mode: run
+// @stdout: example.com:443 523 two 443 7 3 b 81
+// A refinement type where a value is stored or carried: a record's
+// field, an inline tuple that `??` unwraps, an array's element, a map's
+// key and value, an index, and a type argument. Each is read as the
+// type before `where`.
+
+import {HashMap} from 'zena:collections';
+
+type Port = i32 where (self > 0 && self < 65536);
+type NonEmpty = String where (self != '');
+type Index = i32 where (self >= 0);
+
+type Server = {host: NonEmpty, port: Port};
+
+let fallback: Server = {host: 'localhost', port: 8080};
+
+function parsePort(n: i32): inline (true, Port) | (false, _) {
+  if (n is Port) {
+    return (true, n);
+  }
+  return (false, _);
+}
+
+function mustBePort(n: i32): Port {
+  return n as Port;
+}
+
+function describe(server: Server): String {
+  return `${server.host}:${server.port}`;
+}
+
+function first<T>(items: Array<T>): T {
+  return items[0];
+}
+
+function largest(ports: Array<Port>): Port {
+  var best = ports[0];
+  for (let port in ports) {
+    if (port > best) {
+      best = port;
+    }
+  }
+  return best;
+}
+
+export function main(): void {
+  let port = parsePort(443) ?? fallback.port;
+  let missing = parsePort(0) ?? fallback.port;
+  let total = port + mustBePort(80);
+
+  let names = new HashMap<Port, NonEmpty>();
+  names[80] = 'one';
+  names[port] = 'two';
+  let name: NonEmpty = names.get(port) ?? 'none';
+
+  let ports: Array<Port> = [80, 443, 22];
+  let letters = ['a', 'b', 'c'];
+  let at: Index = 1;
+  let counts = new HashMap<NonEmpty, Index>();
+  counts[name] = 7;
+  let boxed = new Box<Port>(81);
+
+  console.log(
+    `${describe({host: 'example.com', port: port})} ${total + missing - 8080} ${name} ` +
+      `${largest(ports)} ${counts[name]} ${ports.length} ${letters[at]} ${first([boxed.value])}`
+  );
+}

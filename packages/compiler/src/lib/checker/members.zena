@@ -26,6 +26,7 @@ import {
   rejectConsumingThroughNonOwner, rejectFirstClassOnlyAccess, tupleElementRead
 } from './ownership.zena';
 import { argumentAdaptsToParameter } from './literals.zena';
+import { refinementExpectedOfLiteral } from './refinement-literals.zena';
 import { isAssignableTo, isBoxablePrimitive, typesEqual } from './relations.zena';
 import { createUnionType, stripNull, subtractNullFromType } from './unions.zena';
 
@@ -1588,7 +1589,8 @@ export function checkIndexWrite(
   }
   let setterFt = setter;
   let candidates = overloadCandidates(setterFt);
-  let indexType = checkExpression(ctx, target.index, null);
+  let indexType = literalIndexType(ctx, target.index, candidates, ownerParams, ownerArgs) ??
+      checkExpression(ctx, target.index, null);
   // The index alone narrows the candidates. When one is left, its value
   // parameter is the context the value is checked in, as a call's
   // parameter is for its argument.
@@ -1673,6 +1675,36 @@ export function resolveArrayBackingClass(
   return null;
 }
 
+/**
+ * The type of `index` where it is a literal and the index operator's
+ * one signature takes a refinement type: the type's `where` conditions
+ * are evaluated for the literal, as for a literal argument of a call
+ * (docs/design/refinement-types.md, "The literal evaluator"), so that
+ * `names[80]` reads a `HashMap<Port, String>`. Null for any other
+ * index, and for an operator with overloads, which is selected from the
+ * type the index has by itself.
+ */
+function literalIndexType(
+  ctx: CheckerContext,
+  index: Expression,
+  candidates: GrowableArray<FunctionType>,
+  typeParams: Array<TypeParameterType> | null,
+  typeArgs: Array<Type> | null
+): Type | null {
+  if (candidates.length != 1) {
+    return null;
+  }
+  let resolved = substituteTypeParams(typeParams, typeArgs, candidates[0]) as FunctionType;
+  if (resolved.parameters.length == 0) {
+    return null;
+  }
+  let indexParam = resolved.parameters[0];
+  if (refinementExpectedOfLiteral(index, indexParam) == null) {
+    return null;
+  }
+  return checkExpression(ctx, index, indexParam);
+}
+
 /** An index expression as a message shows it: a literal's digits. */
 function indexText(index: Expression) {
   return if (let NumberLiteral {raw} = index) raw else "expression";
@@ -1693,12 +1725,14 @@ function selectIndexRead(
   indexMethod: FunctionType,
   typeParams: Array<TypeParameterType> | null,
   typeArgs: Array<Type> | null,
-  indexType: Type,
+  checkedIndexType: Type,
   index: Expression,
   node: Node | null,
   loc: SourceLocation | null
 ): Type {
   let candidates = overloadCandidates(indexMethod);
+  let indexType = literalIndexType(ctx, index, candidates, typeParams, typeArgs) ??
+      checkedIndexType;
   let applicableRaw = new Array<FunctionType>();
   let applicableRes = new Array<FunctionType>();
   collectApplicableOperatorOverloads(
