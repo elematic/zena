@@ -93,8 +93,12 @@ are the programs.
 reports a refinement type in a signature the host sees: an export of the
 entry library, or an `@external` function
 ([refinement-types.md](../../docs/design/refinement-types.md), "The
-host"). `CompileSession.compile` calls it after the check, unless
-`CompileFileOptions.hostRefinements` is `Trust`. It is not part of
+host"). `CompileSession.compile` calls it after the check, with
+`CompileFileOptions.hostRefinements`: `Refuse` reports every such type,
+`Check` only one inside another type, `Trust` none. Under `Check` the
+module runs the conditions where the host hands a value in
+(`WasmModule.checksHostRefinements`; the reachability and ZIR notes say
+where). It is not part of
 `checkCompilation`, because whether a library is the entry of a build is
 not something a check knows: the language service checks every open
 library as an entry, and a library that programs import is right to

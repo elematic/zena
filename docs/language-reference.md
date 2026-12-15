@@ -776,8 +776,19 @@ export function half(n: i32): i32 {      // OK: the cast checks what the
 
 A library that programs import can export a function that takes a
 `Positive`: the rule is about the library a build starts from.
-`zena build --host-refinements trust` builds the program as written, which
-then relies on the host for the condition.
+`--host-refinements` on `zena build` and `zena run` chooses what a build does
+instead:
+
+- `check` builds the first `half`, and the program checks each value the host
+  hands it: an argument of an exported function, a value written to an
+  exported variable or accessor, the result of an `@external` function.
+  `half(-4)` from the host throws as the cast would. The check of an argument
+  is at the entry of the function, so the program's own calls of `half` run
+  it too. The type has to be the refinement type itself: a
+  `FixedArray<Positive>` or a function type that names `Positive` in such a
+  signature is still an error.
+- `trust` builds the program as written, which then relies on the host for
+  the condition.
 
 ### Function Types
 

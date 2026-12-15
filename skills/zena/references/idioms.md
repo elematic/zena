@@ -447,7 +447,9 @@ and test the `let`.
 A host is not held to a `where` condition, so a build refuses a refinement
 type in a signature the host sees: an exported function or variable of the
 library the build starts from, or an `@external` function. Take the base type
-there and cast inside, as `mustBePort` does.
+there and cast inside, as `mustBePort` does. Or build with
+`--host-refinements check`, and the program checks each value the host hands
+it for a parameter, variable or result whose type is the refinement type.
 
 ## `using`
 

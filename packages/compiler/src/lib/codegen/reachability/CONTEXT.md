@@ -338,6 +338,27 @@ refinement type (`SemanticModel.valueTypeOf`). Both are sites of
 once for the whole compile (`#factConditions`), since lowering emits
 it at many reads.
 
+A build with `--host-refinements check`
+(`WasmModule.checksHostRefinements`) runs the conditions on each value
+the host hands in, and the visitor is what decides where
+(`#hostConditions`, which also reaches the conditions):
+
+- An exported function of the entry library, or an exported setter,
+  with a parameter of a refinement type is marked
+  `checksHostArguments`, and lowering checks the parameter at the
+  function's entry. The export is the function the program calls, so
+  argument explosion leaves a marked function alone: a core would take
+  the body, and the check with it, away from the function the host
+  calls.
+- The `set:` export of an exported variable gets the conditions as
+  `hostConditions`.
+- An `@external` function with a refinement type as its result gets a
+  function made around the import (`<name>$checked`,
+  `hostCheckedImport`), which takes the import's place in
+  `functionMap`. Calls and function values of the external function
+  resolve through `functionMap`, so every one of them runs the check.
+  `markFunctionReached` reaches the import from the made function.
+
 ## A Library Compile Declares Stand-ins
 
 The verifier's compile of a package (`libraryRoots`) lowers each public

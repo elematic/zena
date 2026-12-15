@@ -1500,6 +1500,33 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     }
   }
 
+  /**
+   * In a build that checks the host
+   * (`WasmModule.checksHostRefinements`), the `where` conditions that
+   * the module runs on a value of the type `declared` which the host
+   * hands it, reached as a cast's are. Empty in any other build, and
+   * when `declared` is no refinement type.
+   */
+  #hostConditions(declared: Type | null, model: SemanticModel): GrowableArray<ContractClause> {
+    if (declared == null || !this.pass.wasm.checksHostRefinements) {
+      return new GrowableArray<ContractClause>();
+    }
+    this.#reachFactConditions(declared, model, (t) => t);
+    return refinementConditions(declared);
+  }
+
+  /**
+   * The `set:` export of a variable of the type `declared` checks what
+   * the host writes, in a build that checks the host.
+   */
+  #checkHostWrites(exportName: String, declared: Type | null, model: SemanticModel): void {
+    let conditions = this.#hostConditions(declared, model);
+    if (conditions.length == 0) { return; }
+    if (let (true, setter) = this.pass.wasm.exportMap.get(`set:${exportName}` as ExportKey)) {
+      setter.hostConditions = conditions;
+    }
+  }
+
   #reachRefinementCondition(clause: ContractClause, model: SemanticModel,
       resolveType: (t: Type) => Type): void {
     let declaring = model.index?.ownerOfNode(clause.id) ?? model;
@@ -4510,6 +4537,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
             let isEntry = this.pass.program.entryPoint != null && moduleModel.sourcePath == (this.pass.program.entryPoint as CompilationUnit).ast.path;
             if (varDecl.exported && isEntry) {
               this.pass.wasm.ensureGlobalExportAccessors(ident.name, wasmGlobal, !isLet);
+              this.#checkHostWrites(ident.name, nodeType, moduleModel);
             }
           }
         } else {
@@ -4633,6 +4661,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     let isEntry = this.pass.program.entryPoint != null && moduleModel.sourcePath == (this.pass.program.entryPoint as CompilationUnit).ast.path;
     if (varDecl.exported && isEntry) {
       this.pass.wasm.ensureGlobalExportAccessors(bindingName, wasmGlobal, !isLet);
+      this.#checkHostWrites(bindingName, nodeType, moduleModel);
     }
   }
 
@@ -4676,6 +4705,9 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       if (acc.exported && isEntry) {
         sf.isGlobalAccessorExport = true;
         this.pass.wasm.exportMap[("set:" + acc.name.name) as ExportKey] = sf;
+        // The program's own writes call this function too, and pass
+        // the check.
+        sf.checksHostArguments = this.#hostConditions(accType, moduleModel).length > 0;
       }
     }
   }
@@ -4761,6 +4793,16 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           if ((exported || pattern.name == "main") && isEntry) {
             let exportName = if (isOverloaded && wasmFunc.name != null) (wasmFunc.name as String) else pattern.name;
             this.pass.wasm.exportMap[exportName as ExportKey] = wasmFunc;
+            // The host calls the function the program calls, so the
+            // check of a parameter is in the function's body
+            // (`#lowerBody`), and a call inside the program runs it too.
+            for (let parameter in funcExpr.params) {
+              let declared = moduleModel.resolveDeclaration(parameter.name);
+              if (declared != null &&
+                  this.#hostConditions(moduleModel.getBindingType(declared), moduleModel).length > 0) {
+                wasmFunc.checksHostArguments = true;
+              }
+            }
           }
           if (this.pass.currentReachable) {
             this.pass.markFunctionReached(wasmFunc);
@@ -5059,7 +5101,22 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         this.pass.wasm.functionImports.push(wasmFunc);
         this.pass.wasm.functionMap[sym.id] = wasmFunc;
       }
-      
+
+      // In a build that checks the host, the program calls a function
+      // that calls this one and runs the `where` conditions on what the
+      // host returned (`lowerCheckedImport`). Function values and
+      // direct calls both find it in `functionMap`.
+      let conditions = this.#hostConditions(funcType.returnType, moduleModel);
+      if (conditions.length > 0 && returns.length == 1) {
+        let checked = new WasmFunction(
+            this.pass.wasm.getSignature(params, returns), null, moduleModel);
+        checked.name = decl.name.name + "$checked";
+        checked.hostCheckedImport = this.pass.wasm.functionMap[sym.id];
+        checked.hostConditions = conditions;
+        this.pass.wasm.addFunction(checked);
+        this.pass.wasm.functionMap[sym.id] = checked;
+      }
+
       let finalFunc = this.pass.wasm.functionMap[sym.id];
       if (this.pass.currentReachable) {
         this.pass.markFunctionReached(finalFunc);

@@ -61,7 +61,9 @@ import {
 } from './async.zena';
 import { lowerComponentAdapter } from './component-adapters.zena';
 import { walk } from '../../visitor.zena';
-import { lowerContractClause, lowerRefinementFact, lowerRefinementTest } from './contracts.zena';
+import {
+  lowerContractClause, lowerHostRefinementChecks, lowerRefinementFact, lowerRefinementTest,
+} from './contracts.zena';
 import { lowerIntrinsic } from './intrinsics.zena';
 import {
   ExplodedRecord, InlineVar, LetCondBinds, LoweringContext, MergeState, ResultSlots,
@@ -1378,6 +1380,12 @@ function lowerFunctionOrThrow(wasm: WasmModule, func: WasmFunction): IrBody {
       let lowerer = new FunctionLowerer(wasm, func);
       return handOverMade(wasm, func, lowerer.lowerGlobalExportSetter(func.globalExportSetterTarget as WasmGlobal));
     }
+    if (func.hostCheckedImport != null) {
+      let lowerer = new FunctionLowerer(wasm, func);
+      return handOverMade(wasm, func, lowerer.lowerCheckedImport(
+          func.hostCheckedImport as WasmFunction,
+          func.hostConditions as GrowableArray<ContractClause>));
+    }
     if (func.moduleAccessorDecl != null) {
       let lowerer = new FunctionLowerer(wasm, func);
       return handOverMade(wasm, func, lowerer.lowerModuleAccessor(
@@ -2241,13 +2249,19 @@ export final class FunctionLowerer {
     // In the verifier's compile, the `where` conditions of each
     // parameter of a refinement type, ahead of the function's own
     // clauses, which may rest on them.
-    if (this.wasm.lowersEveryClause) {
+    // A function the host can call, in a build that checks the host,
+    // runs the same conditions as checks of what it was handed.
+    let checksHost = this.func.checksHostArguments && !this.wasm.lowersEveryClause;
+    if (this.wasm.lowersEveryClause || checksHost) {
       for (var i = 0; i < params.length; i += 1) {
         let value = entryValues[i];
         let sym = this.func.model.resolveDeclaration(params[i].name);
         if (value == NO_VALUE || sym == null) { continue; }
         let declared = this.func.model.getBindingType(sym);
-        if (declared != null) {
+        if (declared == null) { continue; }
+        if (checksHost) {
+          lowerHostRefinementChecks(this.#cx(), params[i], refinementConditions(declared), value);
+        } else {
           lowerRefinementFact(this.#cx(), params[i], refinementConditions(declared), value);
         }
       }
@@ -2881,6 +2895,12 @@ export final class FunctionLowerer {
     let entry = this.b.newBlock();
     this.b.switchTo(entry);
     let paramVal = this.b.blockParam(entry, this.func.signature.params[0]);
+    // Only the host calls this function. In a build that checks the
+    // host, a value that fails the variable's type is never stored.
+    let {hostConditions} = this.func;
+    if (hostConditions != null) {
+      lowerHostRefinementChecks(this.#cx(), null, hostConditions, paramVal);
+    }
     this.b.emitVoid(IrOp.global_set, paramVal,
         this.b.addRef(new IrRefGlobal(g)));
     if (g.lazyInitFlag != null) {
@@ -2889,6 +2909,29 @@ export final class FunctionLowerer {
           this.b.addRef(new IrRefGlobal(g.lazyInitFlag as WasmGlobal)));
     }
     this.b.retVoid();
+    return this.b.finish();
+  }
+
+  /**
+   * What the program calls in place of an external function whose
+   * result has a refinement type, in a build that checks the host
+   * (docs/design/refinement-types.md, "The host"): a call of `target`
+   * with the arguments as they came, then the `where` conditions of
+   * the result's type on what the host returned.
+   */
+  lowerCheckedImport(target: WasmFunction, conditions: GrowableArray<ContractClause>): IrBody {
+    let entry = this.b.newBlock();
+    let args = new Array<i32>();
+    for (let vt in this.func.signature.params) {
+      args.push(this.b.blockParam(entry, vt));
+    }
+    this.b.switchTo(entry);
+    let result = this.b.callFunc(this.b.addRef(new IrRefFunc(target)), args,
+        this.func.signature.returns[0]);
+    lowerHostRefinementChecks(this.#cx(), null, conditions, result);
+    if (this.#cx().reachable) {
+      this.b.ret(result);
+    }
     return this.b.finish();
   }
 
@@ -2909,6 +2952,15 @@ export final class FunctionLowerer {
     let paramSym = this.func.model.resolveDeclaration(si.param);
     if (paramSym != null) {
       this.#cx().env[paramSym.id] = paramVal;
+    }
+    // The setter of an exported accessor, in a build that checks the
+    // host: the host calls this function with any value of the base.
+    if (this.func.checksHostArguments) {
+      let accessor = this.func.model.resolveDeclaration(acc);
+      let declared = if (accessor != null) this.func.model.getBindingType(accessor) else null;
+      if (declared != null) {
+        lowerHostRefinementChecks(this.#cx(), null, refinementConditions(declared), paramVal);
+      }
     }
     this.#lowerStatement(si.body as Statement);
     if (this.#cx().reachable) {

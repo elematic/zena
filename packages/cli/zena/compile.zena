@@ -32,7 +32,7 @@ import { randomBytes } from 'zena:random';
 import { runModule } from 'zena:wasm';
 import {
   CompileFileOptions, CompileSession, HostRefinements, compileFile, defaultOptLevel,
-  defaultTarget, openCompileSession, parseHostRefinements, parseOptLevel
+  defaultTarget, hostRefinementsName, openCompileSession, parseHostRefinements, parseOptLevel
 } from 'compiler/compile-file';
 import { targetEmitsComponent } from 'compiler/targets';
 import { resolveGitCommonDir } from 'zebra/disk-cache';
@@ -81,7 +81,7 @@ export function readHostRefinements(args: ParsedArgs, request: CompileRequest): 
     if (let (true, parsed) = parseHostRefinements(value)) {
       request.hostRefinements = parsed;
     } else {
-      console.error(`Error: invalid --host-refinements '${value}' (expected refuse or trust)`);
+      console.error(`Error: invalid --host-refinements '${value}' (expected refuse, check or trust)`);
       return false;
     }
   }
@@ -467,9 +467,9 @@ async function compileWith(
   }
   // Only when it is not the default: a compiler built before the option
   // would read it as the input file.
-  if (request.hostRefinements == HostRefinements.Trust) {
+  if (request.hostRefinements != HostRefinements.Refuse) {
     args.push('--host-refinements');
-    args.push('trust');
+    args.push(hostRefinementsName(request.hostRefinements));
   }
   let outDir = dirname(out.value);
   // Flags reach the compiler as environment variables: the checked-in
@@ -808,7 +808,7 @@ async function cacheKey(
   sb.append(`compact=${request.compactImports}\n`);
   sb.append(`customDescriptors=${request.customDescriptors || envSet('ZENA_CUSTOM_DESCRIPTORS')}\n`);
   sb.append(`jsPrototypes=${request.jsPrototypes || envSet('ZENA_JS_PROTOTYPES')}\n`);
-  sb.append(`hostRefinements=${request.hostRefinements == HostRefinements.Trust}\n`);
+  sb.append(`hostRefinements=${hostRefinementsName(request.hostRefinements)}\n`);
   sb.append(`wide=${envSet('ZENA_WIDE_ARITHMETIC')}\n`);
   sb.append('compiler=');
   sb.append(compilerHash);

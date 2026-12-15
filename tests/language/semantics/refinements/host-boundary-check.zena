@@ -1,0 +1,75 @@
+// @mode: check
+// @hostRefinements: check
+
+// With `--host-refinements check` the module runs a refinement type's
+// `where` condition on each value of the type that the host hands it
+// (docs/design/refinement-types.md, "The host"). So a parameter, a
+// result or a variable whose type is the refinement type itself is
+// accepted. A refinement type inside another type is still an error:
+// nothing at the boundary can check the elements of an array the host
+// passes.
+
+type Positive = i32 where (self > 0);
+type Even = Positive where ((self as i32) % 2 == 0);
+type Count = Positive;
+type NonEmpty = String where (self != '');
+
+// The host passes `n`, and the function checks it at its entry.
+export function half(n: Positive): i32 {
+  return n;
+}
+
+// A refinement of a refinement, and a plain alias of one.
+export function halfEven(n: Even, count: Count): i32 {
+  return n + count;
+}
+
+// The module hands a result to the host, which needs no check.
+export function one(): Positive {
+  return 1;
+}
+
+// The `set:` export checks what the host writes.
+export var limit: Positive = 10;
+
+export let floor: Positive = 1;
+
+// The result of an external function is checked after each call, and
+// an argument is the module's own value.
+@external("env", "count")
+declare function hostCount(): Positive;
+
+@external("env", "take")
+declare function hostTake(n: Positive): void;
+
+// Inside another type.
+// @error: Exported function 'first' has the refinement type 'Positive' inside 'FixedArray<Positive>' in its signature, and '--host-refinements check' checks only a value whose type is the refinement type itself. Use 'i32' there, or compile with '--host-refinements trust'.
+export function first(values: FixedArray<Positive>): i32 {
+  return values[0];
+}
+
+// A callback's result comes from the host, and its type is a function
+// type.
+// @error: Exported function 'apply' has the refinement type 'Even' inside
+export function apply(f: (n: i32) => Even): i32 {
+  return f(2);
+}
+
+// @error: Exported function 'all' has the refinement type 'Positive' inside
+export function all(): FixedArray<Positive> {
+  return new FixedArray<Positive>(1, 1);
+}
+
+// @error: Exported variable 'label' has the refinement type 'NonEmpty' inside
+export var label: NonEmpty | null = null;
+
+@external("env", "counts")
+// @error: External function 'hostCounts' has the refinement type 'Positive' inside
+declare function hostCounts(): FixedArray<Positive>;
+
+export function main(): i32 {
+  limit = 20;
+  label = 'steps';
+  hostTake(3);
+  return half(4) + hostCount();
+}

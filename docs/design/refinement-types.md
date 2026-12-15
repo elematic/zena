@@ -568,10 +568,59 @@ with the option `--host-refinements` of `zena build` and `zena run`:
   passing and returning only values that the predicates hold for. A
   program already rests on the host for everything else an `@external`
   declaration says.
-- **`check`**. The compiler runs the predicate where the value crosses,
-  as a cast written there would. **Not built.** It needs a wrapper
-  around each such export and import, and for a callback a wrapper
-  around the function value.
+- **`check`**. The module runs the predicate on each value the host
+  hands it, as a cast written there would. A value that fails stops the
+  call with the cast's error, `Positive requires (self > 0)`. A
+  refinement type inside another type is still an error, as under
+  `refuse`.
+
+Under `check`, with the example above, `half(-4)` from the host throws
+before the body of `half` runs, and a call of `count` throws when the
+host returned `-4`. Where the check is, for each kind of signature:
+
+| The host hands over                     | The check is                                      |
+| --------------------------------------- | ------------------------------------------------- |
+| An argument of an exported function     | at the entry of the function                      |
+| A value written to an `export var`      | in the variable's `set:` export, before the store |
+| A value written to an exported accessor | at the entry of the setter                        |
+| The result of an `@external` function   | after the call, in a function made for it         |
+
+A value the module hands to the host needs no check: the result of an
+exported function, an argument of an external function, a variable the
+host reads.
+
+Three things follow from how exports are compiled:
+
+- **The program's own calls run the check too.** The function the host
+  calls is the function the program calls, so the check of an argument
+  is in the function's body. A call from inside the program passes it,
+  and costs the comparison. The alternative is a second function for the
+  host that checks and then calls the first. It was not built because
+  every other step that reads the module's exports, the component
+  adapters among them, would have to learn which of the two is which.
+- **An exported function with such a check is not split by argument
+  explosion** (argument-explosion.md), which would move its body, and
+  the check with it, into a function the host does not call.
+- **The program calls the made function for an external function**,
+  directly and as a function value, so no call reaches the import
+  without the check.
+
+Only a value whose type is the refinement type itself, or a plain alias
+of it, is checked. A refinement type inside another type is an error
+under `check`, in both directions:
+
+```zena
+export function first(values: FixedArray<Positive>): i32 { … }  // error
+export function all(): FixedArray<Positive> { … }               // error
+```
+
+Checking `values` at the entry would be a walk of the array, and it
+would not be enough. A `Positive` is an `i32` in the module, so
+`FixedArray<Positive>` and `FixedArray<i32>` are one type there. The
+host can keep the array that `all` returned, pass it to another export
+that takes a `FixedArray<i32>` and stores -1, and the program then
+reads a `Positive` that is -1. A callback is refused for the reason
+given below for `refuse`.
 
 What is decided about the rule:
 
@@ -583,8 +632,8 @@ What is decided about the rule:
   The rule is `refinementsAtHostBoundary` in
   `packages/compiler/src/lib/analysis/host-boundary.zena`, which the
   build driver calls after the check.
-- **A refinement anywhere in the signature counts**, inside another
-  type too: an element of an array, a field of a record, a parameter or
+- **Under `refuse`, a refinement anywhere in the signature counts**,
+  inside another type too: an element of an array, a field of a record, a parameter or
   the result of a callback. A callback is why the rule does not stop at
   parameters. An `@external` function that takes
   `(n: Positive) => void` hands the host a function, and the host calls
@@ -595,11 +644,12 @@ The alternative to "anywhere" is to refuse a refinement only where the
 host supplies the value: a parameter of an export, the result of an
 external function, and the reverse inside each callback type. The
 result of `half` could then be a `Positive`. That is sound and accepts
-more programs. It is not what is built, because the rule would have to
-be explained by direction, and the fix it saves is writing the base
-type as the result.
+more programs. It is not what `refuse` does, because the rule would
+have to be explained by direction, and the fix it saves is writing the
+base type as the result. `check` does accept a `Positive` result.
 
-Not covered by `refuse` yet, and so the same as `trust` today:
+Not covered by `refuse` or `check` yet, and so the same as `trust`
+today:
 
 - the methods and fields of a class that the entry library exports,
   which the host can call when the build makes exported classes into

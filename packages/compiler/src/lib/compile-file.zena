@@ -54,7 +54,9 @@ import { directoryNames } from './fs-host.zena';
 import { HashMap } from 'zena:collections';
 
 export { defaultTarget } from './targets.zena';
-export { HostRefinements, parseHostRefinements } from './analysis/host-boundary.zena';
+export {
+  HostRefinements, hostRefinementsName, parseHostRefinements,
+} from './analysis/host-boundary.zena';
 
 /**
  * "-O" levels: 0, 1, 2, and s (size — the loop with budgets down,
@@ -124,7 +126,9 @@ export type CompileFileOptions = {
   jsPrototypes?: boolean,
   /**
    * What a build does about a refinement type in a signature the host
-   * sees (`analysis/host-boundary.zena`). It refuses when absent.
+   * sees (`analysis/host-boundary.zena`): refuse it, have the module
+   * check the values the host hands it, or trust the host. It refuses
+   * when absent.
    */
   hostRefinements?: HostRefinements,
   /** Emit a name section, so traps name functions. */
@@ -1149,10 +1153,10 @@ export final class CompileSession {
       if (let {hostRefinements as given} = options) {
         hostRefinements = given;
       }
-      if (hostRefinements == HostRefinements.Refuse &&
-          this.#printDiagnostics(refinementsAtHostBoundary(program))) {
+      if (this.#printDiagnostics(refinementsAtHostBoundary(program, hostRefinements))) {
         return 1;
       }
+      let checksHostRefinements = hostRefinements == HostRefinements.Check;
       let tCodegen = performance.start("codegen");
 
       // Every compile goes AST -> ZIR -> wasm; a lowering bail is a
@@ -1201,6 +1205,7 @@ export final class CompileSession {
         let watOnly = new WatGenerator(target, zirStats, optLevel);
         watOnly.wideArithmetic = wideArithmetic;
         watOnly.debugContracts = debugContracts;
+        watOnly.checksHostRefinements = checksHostRefinements;
         watOnly.importedStringConstants = importedStringConstants;
         watOnly.compactImports = compactImports;
         watOnly.customDescriptors = useCustomDescriptors;
@@ -1220,6 +1225,7 @@ export final class CompileSession {
       let generator = new BinaryGenerator(target, zirStats, debugNames, optLevel);
       generator.wideArithmetic = wideArithmetic;
       generator.debugContracts = debugContracts;
+      generator.checksHostRefinements = checksHostRefinements;
       generator.importedStringConstants = importedStringConstants;
       generator.compactImports = compactImports;
       generator.customDescriptors = useCustomDescriptors;
@@ -1262,6 +1268,7 @@ export final class CompileSession {
       if (getEnv("ZENA_EMIT_WAT") != null) {
         let watGenerator = new WatGenerator(target, false, optLevel);
         watGenerator.debugContracts = debugContracts;
+        watGenerator.checksHostRefinements = checksHostRefinements;
         watGenerator.importedStringConstants = importedStringConstants;
         watGenerator.compactImports = compactImports;
         watGenerator.customDescriptors = useCustomDescriptors;
