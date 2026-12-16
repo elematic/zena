@@ -25,17 +25,20 @@
 
 import {HashMap, HashSet} from 'zena:collections';
 import {
+  AsExpression,
   BlockStatement,
   CallExpression,
   ContractClause,
   ContractKind,
   ContractMode,
+  Expression,
   FunctionExpression,
   Identifier,
   MemberExpression,
   MethodDefinition,
   Node,
   NodeId,
+  Parameter,
   SourceLocation,
   SuperInitializer,
   ThisExpression,
@@ -860,6 +863,22 @@ function rootIn(roots: HashMap<String, String> | null, name: String): String | n
   return null;
 }
 
+/**
+ * How the source names the value that a `where` clause is checked of
+ * (`IrClauseCheck.subject`): a parameter by its name, and a cast or any
+ * other expression by its path of names. Null for a value with no such
+ * name, such as a call's result.
+ */
+function subjectName(subject: Parameter | Expression | null): String | null {
+  if (subject is Parameter) {
+    return if (subject.pattern == null && !subject.isThisParam) subject.name.name else null;
+  }
+  if (subject is AsExpression) {
+    return pathOf(subject.expression);
+  }
+  return pathOf(subject);
+}
+
 /** Whether a constructor is declared without a body, or with an empty one. */
 function hasNoBody(declaration: MethodDefinition) {
   let body = declaration.body;
@@ -1441,6 +1460,8 @@ final class Translator {
    * the check's `br_if`.
    */
   #clauseStarts = new HashMap<i32, i32>();
+  /** The checks of a refinement type's `where` clause (`#whereCheckAt`). */
+  #whereChecks = new GrowableArray<IrClauseCheck>();
   /**
    * By a clause check's `br_if`: the formula for "execution gets to the
    * check's first instruction", once the walk has got there.
@@ -2161,6 +2182,9 @@ final class Translator {
         }
       }
       let clause = record.clause;
+      if (clause.kind == ContractKind.Where) {
+        this.#whereChecks.push(record);
+      }
       if (clause.kind == ContractKind.Ensures && clause.mode != ContractMode.Checked) {
         walk(
           clause.condition,
@@ -2339,7 +2363,7 @@ final class Translator {
       this.#references[site.result] = value;
     } else {
       this.#bits[site.result] = value;
-      this.#noteReadAt(site.access, value);
+      this.#noteReadAt(site.access, value, site.last);
     }
   }
 
@@ -5798,12 +5822,43 @@ final class Translator {
     if (sources == null || inst >= sources.nodes.length) {
       return;
     }
-    this.#noteReadAt(sources.nodes[inst], value);
+    this.#noteReadAt(sources.nodes[inst], value, inst);
   }
 
-  /** `#noteRead` for a read whose source node is `node`. */
-  #noteReadAt(node: Node | null, value: Term): void {
+  /**
+   * The check of a refinement type's `where` clause that `inst` is an
+   * instruction of: one from the first instruction of the check's
+   * condition to its `br_if`. Null for any other instruction.
+   */
+  #whereCheckAt(inst: i32): IrClauseCheck | null {
+    for (let record in this.#whereChecks) {
+      if (inst >= record.first && inst <= record.check) {
+        return record;
+      }
+    }
+    return null;
+  }
+
+  /** `#noteRead` for a read whose source node is `node`, and which `inst` is an instruction of. */
+  #noteReadAt(node: Node | null, value: Term, inst: i32): void {
     if (!(node is MemberExpression)) {
+      return;
+    }
+    let where = this.#whereCheckAt(inst);
+    if (where != null) {
+      // A read in the condition of a refinement type is written with
+      // the condition's name for the value, `self.lo`. A report names
+      // the value as the body does, `range.lo`, and leaves out a read
+      // of a value with no name. A callee's own checks of its
+      // parameters' types are no part of a caller's report.
+      let subject = subjectName(where.subject);
+      if (subject == null || this.#view != null) {
+        return;
+      }
+      let text = pathOf(node, {'self' => subject});
+      if (text != null) {
+        this.#keepRead(text, value);
+      }
       return;
     }
     let view = this.#view;

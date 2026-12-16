@@ -1,0 +1,57 @@
+// Refinement types over a record and over a tuple, verified by
+// test/verify_test.zena. The type's `where` condition reads the value's
+// fields or elements, and the body of a function may rest on the condition
+// for each of its parameters of the type.
+
+type Range = {lo: i32, hi: i32} where (self.lo <= self.hi);
+type Ordered = (i32, i32) where (self[0] <= self[1]);
+
+/** True of every `Range`. Nothing in the body says so but the parameter's type. */
+export function inOrder(range: Range): boolean
+  ensures (result)
+{
+  return range.lo <= range.hi;
+}
+
+/** Not negative, computed in 64 bits. */
+export function width(range: Range): i64
+  ensures (result >= 0)
+{
+  return (range.hi as i64) - (range.lo as i64);
+}
+
+/** In 32 bits the difference can overflow: `lo` far below zero, `hi` far above. */
+export function narrowWidth(range: Range): i32
+  ensures (result >= 0)
+{
+  return range.hi - range.lo;
+}
+
+/** False for a range of one value, which is a `Range`. */
+export function wide(range: Range): boolean
+  ensures (result)
+{
+  return range.hi > range.lo;
+}
+
+/** The same for a tuple's elements. */
+export function ordered(pair: Ordered): boolean
+  ensures (result)
+{
+  return pair[0] <= pair[1];
+}
+
+/** A plain record has no such condition. */
+export function plainInOrder(range: {lo: i32, hi: i32}): boolean
+  ensures (result)
+{
+  return range.lo <= range.hi;
+}
+
+export function main(): i32 {
+  let range = {lo: 1, hi: 4} as Range;
+  let pair = (2, 5) as Ordered;
+  let checks = inOrder(range) && wide(range) && ordered(pair) && plainInOrder({lo: 0, hi: 1});
+  let count = if (checks) 1 else 0;
+  return (width(range) as i32) + narrowWidth(range) + count;
+}

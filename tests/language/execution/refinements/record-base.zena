@@ -1,0 +1,192 @@
+// @mode: run
+// @result: 0
+// A record or a tuple as the type before `where`.
+
+type Range = {lo: i32, hi: i32} where (self.lo <= self.hi);
+type Ordered = (i32, i32) where (self[0] <= self[1]);
+
+function width(range: Range): i32 {
+  return range.hi - range.lo;
+}
+
+function spread(pair: Ordered): i32 {
+  let (first, second) = pair;
+  return second - first;
+}
+
+function rangeOr(lo: i32, hi: i32, fallback: Range): Range {
+  let made = {lo: lo, hi: hi};
+  if (made is Range) {
+    return made;
+  }
+  return fallback;
+}
+
+function orderedOr(first: i32, second: i32, fallback: Ordered): Ordered {
+  let made = (first, second);
+  return match (made) {
+    case Ordered: made
+    case _: fallback
+  };
+}
+
+function tryRange(lo: i32, hi: i32): i32 {
+  return try {
+    width({lo: lo, hi: hi} as Range)
+  } catch (e) {
+    -1
+  };
+}
+
+// A record with more fields is cast to the record before `where`
+// first, which copies the two fields.
+type Tagged = {lo: i32, hi: i32, tag: i32};
+
+function castTagged(tagged: Tagged): i32 {
+  return try {
+    let range = (tagged as {lo: i32, hi: i32}) as Range;
+    width(range)
+  } catch (e) {
+    -1
+  };
+}
+
+// Through a field of another record, and nested conditions.
+type Point = {x: i32, y: i32};
+type Line = {from: Point, to: Point} where (self.from.x <= self.to.x);
+
+function run(line: Line): i32 {
+  return line.to.x - line.from.x;
+}
+
+function runOf(from: Point, to: Point): i32 {
+  let line = {from: from, to: to};
+  return match (line) {
+    case Line as ordered: run(ordered)
+    case _: -1
+  };
+}
+
+// A record pattern reads a value of the type as the record.
+function startsAtZero(range: Range): boolean {
+  return match (range) {
+    case {lo: 0}: true
+    case _: false
+  };
+}
+
+// A refinement of a refinement.
+type Wide = Range where (self.hi - self.lo >= 10);
+
+function isWide(lo: i32, hi: i32): boolean {
+  let made = {lo: lo, hi: hi};
+  return made is Wide;
+}
+
+// A value that may be `null`, an array of values of the type, and a
+// record with an optional field.
+function widthOrZero(range: Range | null): i32 {
+  if (range != null) {
+    return width(range);
+  }
+  return 0;
+}
+
+function totalWidth(ranges: ImmutableArray<Range>): i32 {
+  var total = 0;
+  for (let range in ranges) {
+    total += width(range);
+  }
+  return total;
+}
+
+type Step = {from: i32, by?: i32} where (self.from >= 0);
+
+function stepOf(step: Step): i32 {
+  let {from, by = 1} = step;
+  return from + by;
+}
+
+function stepFrom(from: i32): i32 {
+  let plain: {from: i32, by?: i32} = {from: from};
+  if (plain is Step) {
+    return stepOf(plain);
+  }
+  return -1;
+}
+
+// A tuple whose element is an interface. A tuple with the element's
+// class is copied to become one, so it is cast to that tuple first.
+interface Named {
+  name(): String;
+}
+
+class Bird implements Named {
+  name(): String {
+    return 'bird';
+  }
+}
+
+type Scored = (Named, i32) where (self[1] > 0);
+
+function scoreOf(bird: Bird, score: i32): i32 {
+  let held: (Named, i32) = (bird, score);
+  if (held is Scored) {
+    return if (held[0].name() == 'bird') held[1] else 0;
+  }
+  return -1;
+}
+
+// A tuple with a record in it.
+type Spanned = ({lo: i32, hi: i32}, i32) where (self[0].lo <= self[0].hi);
+
+function spanOf(lo: i32, hi: i32): i32 {
+  let pair = ({lo: lo, hi: hi}, 1);
+  if (pair is Spanned) {
+    return pair[0].hi - pair[0].lo + pair[1];
+  }
+  return -1;
+}
+
+export function main(): i32 {
+  let unit = {lo: 0, hi: 1} as Range;
+  let pair = (0, 1) as Ordered;
+  var total = 0;
+  // 7 + 1
+  total += width(rangeOr(3, 10, unit)) + width(rangeOr(10, 3, unit));
+  // 4 + 1
+  total += spread(orderedOr(1, 5, pair)) + spread(orderedOr(5, 1, pair));
+  // 2 + -1
+  total += tryRange(1, 3) + tryRange(3, 1);
+  // A value of the type is a value of the record: fields, a pattern,
+  // `==`, and a function that takes the record.
+  let {lo, hi} = unit;
+  total += lo + hi;
+  if (unit == {lo: 0, hi: 1}) {
+    total += 100;
+  }
+  let plain: {lo: i32, hi: i32} = unit;
+  total += plain.hi;
+  // 116 so far.
+  // 4 + -1
+  total += castTagged({lo: 1, hi: 5, tag: 9}) + castTagged({lo: 5, hi: 1, tag: 9});
+  // An index reads a value of the tuple type as the tuple.
+  total += pair[1];
+  // 3 + -1
+  total += runOf({x: 1, y: 0}, {x: 4, y: 0}) + runOf({x: 4, y: 0}, {x: 1, y: 0});
+  if (startsAtZero(unit) && !startsAtZero({lo: 2, hi: 3} as Range)) {
+    total += 1000;
+  }
+  if (isWide(0, 10) && !isWide(0, 9) && !isWide(10, 0)) {
+    total += 2000;
+  }
+  // 1 + 0 + 2
+  total += widthOrZero(unit) + widthOrZero(null) + totalWidth([unit, unit]);
+  // 4 + -1 + 7
+  total += stepFrom(3) + stepFrom(-3) + stepOf({from: 2, by: 5} as Step);
+  // 6 + -1
+  total += scoreOf(new Bird(), 6) + scoreOf(new Bird(), 0);
+  // 5 + -1
+  total += spanOf(1, 5) + spanOf(5, 1);
+  return total - 3144;
+}

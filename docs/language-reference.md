@@ -624,13 +624,16 @@ let MAX_WIDTH = 64;
 type Positive = i32 where (self > 0);
 type Width = i32 where (self >= 1 && self <= MAX_WIDTH);
 type NonEmpty = String where (self != '');
+type Range = {lo: i32, hi: i32} where (self.lo <= self.hi);
+type Ordered = (i32, i32) where (self[0] <= self[1]);
 ```
 
 Refinement types are in progress. What is described here works today. Not
-built yet: a record, tuple or class as the type before `where`.
+built yet: a class or an array as the type before `where`.
 
-The type before `where` is a number, a boolean, a `String` or an enum, or a
-distinct type or a refinement type over one of those. A refinement type is
+The type before `where` is a number, a boolean, a `String`, an enum, a record
+type that names all its fields or a tuple that is not `inline`, or a distinct
+type or a refinement type over one of those. A refinement type is
 declared at the top level of a library, is distinct already (`distinct` and
 `opaque` are not written on it), and is erased at run time as a distinct type
 is.
@@ -652,6 +655,16 @@ function half(p: Positive): i32 {
 
 function shout(name: NonEmpty): String {
   return name + '!';
+}
+```
+
+A value of a refinement type over a record or a tuple is read as the record
+or the tuple: `range.lo`, `pair[0]`, `let {lo, hi} = range;`,
+`let (first, second) = pair;` and `==`.
+
+```zena
+function width(range: Range): i32 {
+  return range.hi - range.lo;
 }
 ```
 
@@ -728,6 +741,21 @@ to `Even` checks the condition of `Positive` and then the condition of
 `Even`, and a cast of a `Positive` checks the condition of `Even` alone. A
 value of any other type is cast to the type before `where` first:
 `(wide as i32) as Positive`.
+
+That holds for a record with more fields too. A record type is closed, so a
+cast to a record type with fewer fields makes a new record, and the condition
+is checked on that one:
+
+```zena
+function rangeOf(tagged: {lo: i32, hi: i32, tag: i32}): Range {
+  return (tagged as {lo: i32, hi: i32}) as Range;
+  // `tagged as Range` is an error: Cast the value to '{ hi: i32, lo: i32 }' first.
+}
+```
+
+A record or tuple literal is not checked at compile time. `{lo: 0, hi: 1}` is
+a `Range` after a cast, `{lo: 0, hi: 1} as Range`, and so is a copy with a
+field replaced, `{...range, hi: 9} as Range`.
 
 A `where` condition cannot itself cast to a refinement type or test for one.
 

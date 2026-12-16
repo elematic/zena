@@ -3,8 +3,8 @@
 Status: **Partly built.** The declaration is built, a value of a
 refinement type is usable as a value of its base, a cast checks the
 predicate and a test evaluates it and narrows, and a literal is checked
-against the predicate at compile time: steps 1, 2 and 3, and the
-literals of step 4 of
+against the predicate at compile time: steps 1, 2 and 3, the literals
+of step 4 and the records and tuples of step 5 of
 [Implementation steps](#implementation-steps). A build refuses a
 refinement type in a signature the host sees, or trusts the host when
 told to ([The host](#the-host)).
@@ -221,7 +221,12 @@ immutable in everything the predicate reads.
 - **Records and tuples**: immutable, so always. The predicate reads
   fields and elements, through any depth of records and tuples:
   `type Line = {from: Point, to: Point} where (self.from.x <= self.to.x)`.
-  A field of a mutable type is the exception below.
+  A field of a mutable type is the exception below. Built for a record
+  type that names all its fields and for a tuple that is not `inline`.
+  A value of such a type is read as the record or the tuple: its
+  fields, an index, a destructuring pattern, `==`. Not built: a record
+  type with `...`, which stands for many record types, and an `inline`
+  tuple ([Open questions](#open-questions)).
 - **Classes**: a class value is a reference, and the object it names may
   change. A predicate over it is stable only if everything it reads is
   stable: fields declared immutable (the default), whose types are
@@ -303,7 +308,14 @@ at the declaration, naming the path.
   accepted from the base of that one, and checks both predicates, the
   one nearest the plain type first: `n as Even` checks `Positive`'s and
   then `Even`'s. A value of any other type is cast to the base first,
-  `(wide as i32) as Positive`, and the error says so. A cast from a
+  `(wide as i32) as Positive`, and the error says so. That includes a
+  value that is copied to become a value of the base. A record type is
+  closed, so a `{lo: i32, hi: i32, tag: i32}` is no `{lo: i32, hi: i32}`,
+  and a cast to the narrower type makes a new record with those two
+  fields. A tuple `(Bird, i32)` becomes a `(Named, i32)` by a copy that
+  packs the element into the interface. The predicate is compiled for
+  a value of the base, so it can run only on the copy:
+  `(tagged as {lo: i32, hi: i32}) as Range`. A cast from a
   supertype of the base (`anyValue as NonEmpty`) is not built: it would
   be the cast to the base and then the check. `r as Base` is a no-op
   and the lint reports it as unnecessary, as it does for an upcast. It
@@ -344,7 +356,11 @@ at the declaration, naming the path.
   false is an error at the literal, `0 is not of type 'Positive':
 Positive requires (self > 0).` A predicate the evaluator gives up on is
   an error there too, and `as R` is the explicit form. See
-  [The literal evaluator](#the-literal-evaluator).
+  [The literal evaluator](#the-literal-evaluator). A record or tuple
+  literal is not evaluated: `{lo: 0, hi: 1}` is a `Range` only after
+  `as Range`, which runs the predicate. A copy with a field replaced,
+  `{...range, hi: 0}`, is a new record of the base type for the same
+  reason.
 - **Contextual typing** of literals carries through: `let p: Positive =
 5` and `half(5)` both type `5` as `Positive`, and so does a literal in
   an array or a record whose expected type has `Positive` in that place.
@@ -722,6 +738,13 @@ from the types of `source.next()` and `server.port`, both `Positive`:
 nothing else says what a call through an interface returns, or what a
 record that the function was handed holds.
 
+A predicate over a record or a tuple is a fact about the value's
+fields or elements. With `range: Range`, the verifier proves
+`ensures (result)` for `return range.lo <= range.hi;`. It does not
+prove `ensures (result >= 0)` for `return range.hi - range.lo;`, and
+is right: with `lo` far below zero and `hi` far above, the difference
+overflows an `i32`.
+
 In the verifier's compile, lowering emits the predicate of each such
 parameter at the function's entry, and the predicate of each such
 value where the expression that gives it is lowered, and records each
@@ -860,15 +883,28 @@ are either foreign or taken. `self` is contextual inside `where` only.
   a representation; whether `type Sorted = inline (i32, i32) where (…)`
   keeps the inline representation, or whether `inline` applies to a
   refinement of a tuple, follows the rules in inline-parameters.md and
-  is not yet written down.
+  is not yet written down. Such a type is an error today.
+- **A record type with `...`.** `{lo: i32, ...}` stands for every
+  record type with a field `lo`, and a value of it is held with the
+  fields of whichever of those it was made as. A predicate over it
+  would be compiled once for each. Such a type before `where` is an
+  error today.
+- **A cast from a record with more fields.** `tagged as Range` could
+  mean the copy and then the check, as the two casts written out do.
+  It is an error today, which keeps the copy visible. The same
+  question for a tuple whose element is packed into an interface.
+- **A record literal where a refinement is expected.**
+  `let unit: Range = {lo: 0, hi: 1};` could be evaluated at compile
+  time, as a number literal is, once the evaluator reads fields.
 
 ## Implementation steps
 
 1. The declaration: `type R = Base where (…)`, parsed, with `self`
    bound, the predicate checked as a clause condition, and the
    stability rule for the base and the paths the predicate reads.
-   **Built**, for a base that is a number, a boolean, a `String` or an
-   enum, or a distinct type or a refinement over one. The predicate is
+   **Built**, for a base that is a number, a boolean, a `String`, an
+   enum, a record or a tuple (step 5), or a distinct type or a
+   refinement over one. The predicate is
    a contract clause of its own kind (`ContractKind.Where`), so that a
    cast can compile to the check a clause compiles to. The stability
    rule is the purity analysis's (pure-functions.md): the predicate
@@ -911,6 +947,18 @@ are either foreign or taken. `self` is contextual inside `where` only.
    the evaluator gives up on keeps the cast's check. `static type` is
    not built.
 5. Records, tuples and immutable classes as bases; generic refinements.
+   **Records and tuples are built**: a record type that names all its
+   fields and a tuple that is not `inline`
+   (`isRefinableBase` in `checker/declarations.zena`). Lowering needed
+   no change, since a record's or a tuple's refinement is erased to the
+   record or the tuple. What the checker added is that a pattern and an
+   index read such a value as its base, and that a cast, a test or a
+   `match` arm runs a predicate only on a value held as the base
+   (`isReadAs` in `checker/relations.zena`). The adaptation that copies
+   a wider record or packs a tuple's elements is applied after the
+   cast's own lowering, so the predicate would otherwise read the value
+   before the copy. Classes, the array types and generic refinements
+   are not built.
 6. The formatter, the language reference and the website. **Built for
    what the steps above built**: the formatter prints the clause, and
    the language reference, the website's page on type declarations, its

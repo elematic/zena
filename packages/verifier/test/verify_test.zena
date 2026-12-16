@@ -681,6 +681,35 @@ export let tests = suite('zena-lang:verifier', () => {
     }
   });
 
+  test('a refinement type over a record or a tuple gives its condition', async () => {
+    let verifier = await verified('refinement-records.zena');
+    // `range: Range`, and nothing else, says `range.lo <= range.hi`.
+    for (let name in ['inOrder', 'width', 'ordered']) {
+      let result = resultFor(verifier, name);
+      isTrue(result.verdict == Verdict.Proved, result.describe());
+    }
+    // In 32 bits `hi - lo` can overflow, and a plain record has no
+    // condition.
+    isTrue(resultFor(verifier, 'narrowWidth').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'plainInOrder').verdict == Verdict.NotProved);
+    // The example that breaks a clause is a value of the type, and the
+    // reads in the type's condition are reported under the parameter's
+    // name, once.
+    let wide = resultFor(verifier, 'wide');
+    isTrue(wide.verdict == Verdict.NotProved, wide.describe());
+    equal(wide.atCall.length, 2);
+    equal(valueIn(wide.atCall, 'range.lo'), valueIn(wide.atCall, 'range.hi'));
+    // The casts in `main` are of literals that pass.
+    var casts = 0;
+    for (let result in verifier.results) {
+      if (result.isCast) {
+        isTrue(result.verdict == Verdict.Proved, result.describe());
+        casts += 1;
+      }
+    }
+    equal(casts, 2);
+  });
+
   test('a value of a refinement type passes the type\'s condition where it is read', async () => {
     let verifier = await verified('refinement-values.zena');
     // A call's result, also as an operand, whose node has the type

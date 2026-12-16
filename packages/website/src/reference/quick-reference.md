@@ -1272,6 +1272,12 @@ function sign(n: i32): i32 {
   };
 }
 
+// Over a record or a tuple, the condition reads fields or elements.
+type Range = {lo: i32, hi: i32} where (self.lo <= self.hi);
+
+let unit = {lo: 0, hi: 1} as Range; // a record literal is cast, not checked at compile time
+let size = unit.hi - unit.lo;       // a Range is read as the record
+
 // ❌ Error in `zena build`: the host that calls an export is not held to
 // the condition. Take an i32 and cast, or build with
 // `--host-refinements check`, which checks what the host passes.
