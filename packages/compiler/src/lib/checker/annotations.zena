@@ -19,9 +19,10 @@ import {
   mentionsTypeParams, recursiveAliasKey, typeToString, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
+import { StrongComponents } from '../strong-components.zena';
 import { CheckerContext } from './context.zena';
 import {
-  applyAndCheckTypeArguments, satisfiesTypeConstraint, substituteTypeParams
+  anyTypeParamHasDefault, applyAndCheckTypeArguments, satisfiesTypeConstraint, substituteTypeParams
 } from './generics.zena';
 import {
   rejectAffineStructuralMember, rejectConcreteSecondClassStorage,
@@ -625,11 +626,58 @@ function isBodyOf(parent: Node, child: Node): boolean {
 }
 
 /**
+ * Only references in defaults count towards a cycle. A bound may refer
+ * back to the parameter it bounds. The order contains just the defaults:
+ * all other arguments are in place before substitution starts.
+ */
+function orderDefaults(ctx: CheckerContext, declared: GrowableArray<TypeParameter>,
+    params: GrowableArray<TypeParameterType>) {
+  let edges = new GrowableArray<GrowableArray<i32>>(params.length);
+  let order = new GrowableArray<i32>();
+  let probe = new FixedArray<TypeParameterType>(1, params[0]);
+  for (let param in params) {
+    let dependencies = new GrowableArray<i32>();
+    edges.push(dependencies);
+    let {defaultType} = param;
+    if (defaultType == null) { continue; }
+    param.defaultOrder = order;
+    for (let j in 0..params.length) {
+      probe[0] = params[j];
+      if (mentionsTypeParams(defaultType, probe)) {
+        params[j].defaultOrder = order;
+        dependencies.push(j);
+      }
+    }
+  }
+  for (let group in new StrongComponents(edges).components) {
+    var first = group[0];
+    if (params[first].defaultType == null) { continue; }
+    let cyclic = group.length > 1 || edges[first].contains(first);
+    for (let i in group) {
+      order.push(i);
+      if (cyclic) {
+        // No member has a usable default. Checking one against a bound
+        // would report a second error about an arbitrary member.
+        params[i].defaultType = new ErrorType();
+        if (i < first) { first = i; }
+      }
+    }
+    if (cyclic) {
+      ctx.errorOnceAt(
+        `Default type for '${params[first].name}' has a circular dependency.`,
+        DiagnosticCode.TypeMismatch,
+        declared[first].defaultType?.loc
+      );
+    }
+  }
+}
+
+/**
  * The canonical `TypeParameterType`s a declaration's type parameters
  * stand for, each declared in the current type scope. Every parameter
- * is created before any bound resolves, so a bound may name a parameter
- * declared after it; a default may only refer to earlier parameters so
- * left-to-right substitution never leaves an unbound type parameter. A
+ * is created before any bound or default resolves, so both bounds and
+ * acyclic defaults may name parameters declared after them; circular
+ * default dependencies are rejected and replaced with `ErrorType`. A
  * bound names a class, not a value, so a resource class is spellable in
  * one, as in an extends clause. Null for a declaration with no parameters.
  */
@@ -640,7 +688,7 @@ export function resolveTypeParameters(
   if (declared == null || declared.length == 0) {
     return null;
   }
-  let params = new Array<TypeParameterType>(declared.length);
+  let params = new GrowableArray<TypeParameterType>(declared.length);
   for (let tp in declared) {
     let tpType = ctx.getOrCreateTypeParameter(tp, null, null);
     ctx.declareTypeName(tp.name, tpType);
@@ -658,44 +706,30 @@ export function resolveTypeParameters(
       }
     }
   }
-  for (var i = 0; i < declared.length; i += 1) {
-    let tp = declared[i];
-    let defaultAnn = tp.defaultType;
+  for (let i in 0..declared.length) {
+    let defaultAnn = declared[i].defaultType;
     if (defaultAnn != null) {
-      let resolved = resolveTypeAnnotation(ctx, defaultAnn, false);
-      let forbidden = new Array<TypeParameterType>(params.length - i);
-      for (var k = i; k < params.length; k += 1) {
-        forbidden.push(params[k]);
-      }
-      if (mentionsTypeParams(resolved, forbidden)) {
-        ctx.error(
-          `Default type for '${tp.name}' can only refer to earlier type parameters.`,
+      params[i].defaultType = resolveTypeAnnotation(ctx, defaultAnn, false);
+    }
+  }
+  if (!anyTypeParamHasDefault(params)) { return params; }
+  orderDefaults(ctx, declared, params);
+  for (let i in 0..declared.length) {
+    let defaultAnn = declared[i].defaultType;
+    let {defaultType, constraint} = params[i];
+    if (defaultAnn != null && defaultType != null && !(defaultType is ErrorType) && constraint != null) {
+      let expectedConstraint = substituteTypeParams(
+        growable<TypeParameterType>([params[i]]),
+        growable<Type>([defaultType]),
+        constraint
+      );
+      if (!satisfiesTypeConstraint(ctx, defaultType, expectedConstraint)) {
+        ctx.errorOnceAt(
+          `Type '${typeToString(defaultType)}' does not satisfy constraint '${typeToString(expectedConstraint)}' for type parameter '${declared[i].name}'.`,
           DiagnosticCode.TypeMismatch,
           defaultAnn.loc
         );
         params[i].defaultType = new ErrorType();
-      } else {
-        let {constraint} = params[i];
-        if (constraint != null) {
-          let expectedConstraint = substituteTypeParams(
-            growable<TypeParameterType>([params[i]]),
-            growable<Type>([resolved]),
-            constraint
-          );
-          if (!satisfiesTypeConstraint(ctx, resolved, expectedConstraint)) {
-            ctx.error(
-              "Type '" + typeToString(resolved) + "' does not satisfy constraint '" +
-                typeToString(expectedConstraint) + "' for type parameter '" + tp.name + "'.",
-              DiagnosticCode.TypeMismatch,
-              defaultAnn.loc
-            );
-            params[i].defaultType = new ErrorType();
-          } else {
-            params[i].defaultType = resolved;
-          }
-        } else {
-          params[i].defaultType = resolved;
-        }
       }
     }
   }

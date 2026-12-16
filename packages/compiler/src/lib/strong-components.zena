@@ -1,0 +1,58 @@
+/**
+ * Tarjan's algorithm on a graph whose vertices are positions in a list.
+ * An edge points to a dependency, so each component follows all the
+ * components it depends on. A singleton is cyclic only with a self-edge.
+ */
+export final class StrongComponents {
+  components = new GrowableArray<GrowableArray<i32>>();
+  #edges: GrowableArray<GrowableArray<i32>>;
+  #index: FixedArray<i32>;
+  #low: FixedArray<i32>;
+  #onStack: FixedArray<boolean>;
+  #stack = new GrowableArray<i32>();
+  var #next = 0;
+
+  new(edges: GrowableArray<GrowableArray<i32>>) : #edges = edges, #index = new FixedArray<i32>(
+    edges.length,
+    -1
+  ), #low = new FixedArray<i32>(
+    edges.length,
+    0
+  ), #onStack = new FixedArray<boolean>(edges.length, false) {
+    for (let i in 0..edges.length) {
+      if (this.#index[i] == -1) {
+        this.#connect(i);
+      }
+    }
+  }
+
+  #connect(v: i32): void {
+    this.#index[v] = this.#next;
+    this.#low[v] = this.#next;
+    this.#next += 1;
+    this.#stack.push(v);
+    this.#onStack[v] = true;
+    for (let w in this.#edges[v]) {
+      if (this.#index[w] == -1) {
+        this.#connect(w);
+        if (this.#low[w] < this.#low[v]) {
+          this.#low[v] = this.#low[w];
+        }
+      } else if (this.#onStack[w] && this.#index[w] < this.#low[v]) {
+        this.#low[v] = this.#index[w];
+      }
+    }
+    if (this.#low[v] == this.#index[v]) {
+      let component = new GrowableArray<i32>();
+      while (true) {
+        let w = this.#stack.pop();
+        this.#onStack[w] = false;
+        component.push(w);
+        if (w == v) {
+          break;
+        }
+      }
+      this.components.push(component);
+    }
+  }
+}

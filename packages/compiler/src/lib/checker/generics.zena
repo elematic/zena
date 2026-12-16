@@ -126,6 +126,7 @@ export function substituteTypeParams(
             anyTpChanged = true;
           }
           let clone = new TypeParameterType(tp.name, subConstraint, subDefault);
+          clone.defaultOrder = tp.defaultOrder;
           clone.isScoped = tp.isScoped;
           clone.isRecordRow = tp.isRecordRow;
           clone.isTupleRow = tp.isTupleRow;
@@ -380,25 +381,70 @@ export function anyTypeParamHasDefault(typeParams: Array<TypeParameterType>): bo
 }
 
 /**
- * Build the type-argument array for an inferred generic call or `new`,
- * resolving defaults in declaration order so a default can refer to
- * earlier inferred or defaulted type arguments.
+ * An explicit call supplies a prefix. Inference can supply any subset.
+ * Put all of those arguments in place before substituting any default:
+ * in `<A = B, B = String>`, an inferred B wins over String even for A.
  */
-export function resolveInferredTypeArguments(
+function fillTypeArguments(
+  ctx: CheckerContext,
   typeParams: Array<TypeParameterType>,
-  inferred: HashMap<TypeParameterType, Type>
-): GrowableArray<Type> {
-  let typeArgs = new Array<Type>(typeParams.length);
-  for (let typeParam in typeParams) {
-    let {defaultType} = typeParam;
-    typeArgs.push(if (let (true, inferredType) = inferred.get(typeParam)) {
-      inferredType;
-    } else if (defaultType != null) {
-      substituteTypeParams(typeParams, typeArgs, defaultType);
+  typeArgs: GrowableArray<Type>,
+  loc: SourceLocation | null,
+  inferred: HashMap<TypeParameterType, Type> | null
+) {
+  let provided = typeArgs.length;
+  var order: GrowableArray<i32> | null = null;
+  for (let i in provided..typeParams.length) {
+    let param = typeParams[i];
+    let arg = if (inferred != null) inferred.get(param) ?? null else null;
+    if (arg != null && (!(arg is ErrorType) || param.defaultType != null)) {
+      typeArgs.push(arg);
+      continue;
+    }
+    if (param.defaultType != null) {
+      // No default reads this position until its turn in the order.
+      typeArgs.push(param);
+      order = param.defaultOrder;
     } else {
-      new ErrorType() as Type;
-    });
+      if (inferred == null) {
+        ctx.errorOnceAt(
+          `Expected ${typeParams.length} type arguments, but got ${provided}.`,
+          DiagnosticCode.ArgumentCountMismatch,
+          loc
+        );
+      } else if (param.defaultOrder != null && !ctx.inArgumentPrepass) {
+        // An error type from the first pass can come back as context
+        // on the second. It still cannot supply a default's argument.
+        ctx.errorOnceAt(
+          `Cannot infer type argument '${param.name}'. Write the type arguments explicitly.`,
+          DiagnosticCode.GenericTypeArgumentMismatch,
+          loc
+        );
+      }
+      typeArgs.push(new ErrorType());
+    }
   }
+  if (order != null) {
+    for (let i in order) {
+      let param = typeParams[i];
+      if (i < provided || (inferred != null && inferred.has(param))) { continue; }
+      let {defaultType} = param;
+      if (defaultType != null) {
+        typeArgs[i] = substituteTypeParams(typeParams, typeArgs, defaultType);
+      }
+    }
+  }
+}
+
+/** Arguments for a generic call or `new`, after argument and result inference. */
+export function resolveInferredTypeArguments(
+  ctx: CheckerContext,
+  typeParams: Array<TypeParameterType>,
+  inferred: HashMap<TypeParameterType, Type>,
+  loc: SourceLocation | null
+): GrowableArray<Type> {
+  let typeArgs = new GrowableArray<Type>(typeParams.length);
+  fillTypeArguments(ctx, typeParams, typeArgs, loc, inferred);
   return typeArgs;
 }
 
@@ -544,23 +590,8 @@ export function applyAndCheckTypeArguments(
   /** The type annotation that instantiates, or null for a call. */
   site: Node | null = null
 ): void {
-  // Apply defaults if type arguments are missing
-  for (var i = typeArgs.length; i < typeParams.length; i += 1) {
-    let param = typeParams[i];
-    let {defaultType} = param;
-    if (defaultType != null) {
-      typeArgs.push(substituteTypeParams(typeParams, typeArgs, defaultType));
-    } else {
-      ctx.error(
-        `Expected ${typeParams.length} type arguments, but got ${i}.`,
-        DiagnosticCode.ArgumentCountMismatch,
-        loc
-      );
-      while (typeArgs.length < typeParams.length) {
-        typeArgs.push(new ErrorType());
-      }
-      break;
-    }
+  if (typeArgs.length < typeParams.length) {
+    fillTypeArguments(ctx, typeParams, typeArgs, loc, null);
   }
 
   if (typeArgs.length > typeParams.length) {
@@ -1071,7 +1102,7 @@ export function instantiateGenericClass(
 
   // Build typeArguments array from inferred map, applying defaults for
   // parameters left unset by arguments and context.
-  let typeArgs = resolveInferredTypeArguments(typeParams, inferred);
+  let typeArgs = resolveInferredTypeArguments(ctx, typeParams, inferred, loc);
 
   // Check constraints before instantiating.
   applyAndCheckTypeArguments(ctx, typeParams, typeArgs, loc);
@@ -1766,6 +1797,8 @@ function inferConstructorTypeArgs(
   inferred: HashMap<TypeParameterType, Type>
 ): void {
   let deferred = new Array<i32>();
+  let wasPrepass = ctx.inArgumentPrepass;
+  ctx.inArgumentPrepass = true;
   ctx.pushInferenceTypeParams(typeParams);
   var ai = 0;
   while (ai < args.length && ai < params.length) {
@@ -1795,6 +1828,7 @@ function inferConstructorTypeArgs(
     if (unsolved.length > 0) { ctx.popInferenceTypeParams(); }
     inferTypeArg(params[idx], inferredArgumentType(argType), inferred);
   }
+  ctx.inArgumentPrepass = wasPrepass;
 }
 
 export function instantiateGenericInterface(
@@ -1833,7 +1867,7 @@ export function instantiateGenericInterface(
     inferTypeArgsFromContext(selfTypeOfInterface(it) as Type, subtractNullFromType(expectedType), inferred);
   }
 
-  let typeArgs = resolveInferredTypeArguments(typeParams, inferred);
+  let typeArgs = resolveInferredTypeArguments(ctx, typeParams, inferred, loc);
   applyAndCheckTypeArguments(ctx, typeParams, typeArgs, loc);
   rejectSecondClassTypeArguments(ctx, typeParams, typeArgs, loc);
   return instantiateInterfaceType(it, typeArgs);

@@ -26,6 +26,7 @@ import {
   makeCompilerTarget
 } from './compiler-target.zena';
 import { Program, CompilationUnit } from './program.zena';
+import { StrongComponents } from './strong-components.zena';
 import { PackageConfig } from './module-resolver.zena';
 import {
   CompilerHost, SourceFile, moduleStatements
@@ -1403,70 +1404,18 @@ function checkFile(
  * pass: the files are in evaluation (post-)order, so every member of a
  * cycle precedes every module outside it that imports from it.
  */
-final class ImportComponents {
-  #files: GrowableArray<SourceFile>;
-  #pathIndex: HashMap<String, i32>;
-  #index = new Array<i32>();
-  #low = new Array<i32>();
-  #onStack = new Array<boolean>();
-  #stack = new Array<i32>();
-  var #next = 0;
-  components = new Array<GrowableArray<i32>>();
-
-  new(files: GrowableArray<SourceFile>, pathIndex: HashMap<String, i32>)
-    : #files = files, #pathIndex = pathIndex {
-    var i = 0;
-    while (i < files.length) {
-      this.#index.push(-1);
-      this.#low.push(0);
-      this.#onStack.push(false);
-      i += 1;
-    }
-    i = 0;
-    while (i < files.length) {
-      if (this.#index[i] == -1) {
-        this.#connect(i);
+function importComponents(files: GrowableArray<SourceFile>, pathIndex: HashMap<String, i32>) {
+  let edges = new GrowableArray<GrowableArray<i32>>(files.length);
+  for (let file in files) {
+    let imports = new GrowableArray<i32>();
+    for (let spec in file.imports.keys()) {
+      if (let (true, index) = pathIndex.get(file.imports[spec])) {
+        imports.push(index);
       }
-      i += 1;
     }
+    edges.push(imports);
   }
-
-  #connect(v: i32): void {
-    this.#index[v] = this.#next;
-    this.#low[v] = this.#next;
-    this.#next += 1;
-    this.#stack.push(v);
-    this.#onStack[v] = true;
-    let file = this.#files[v];
-    let iter = file.imports.keys();
-    for (let spec in iter) {
-      let depPath = file.imports[spec];
-      if (!this.#pathIndex.has(depPath)) {
-        continue;
-      }
-      let w = this.#pathIndex[depPath];
-      if (this.#index[w] == -1) {
-        this.#connect(w);
-        if (this.#low[w] < this.#low[v]) {
-          this.#low[v] = this.#low[w];
-        }
-      } else if (this.#onStack[w]) {
-        if (this.#index[w] < this.#low[v]) {
-          this.#low[v] = this.#index[w];
-        }
-      }
-    }
-    if (this.#low[v] == this.#index[v]) {
-      let component = new Array<i32>();
-      var w = -1;
-      while (w != v) {
-        w = this.#stack.pop();
-        this.#onStack[w] = false;
-        component.push(w);
-      }
-      this.components.push(component);
-    }
-  }
+  return new StrongComponents(edges).components;
 }
 
 /** Takes the diagnostics reported under `code` out of `diagnostics`. */
@@ -1782,8 +1731,7 @@ function checkFiles(
       pi = pi + 1;
     }
     let recheck = new Set<String>();
-    let finder = new ImportComponents(result.files, pathIndex);
-    for (let component in finder.components) {
+    for (let component in importComponents(result.files, pathIndex)) {
       if (component.length < 2) {
         continue;
       }

@@ -369,8 +369,10 @@ subclass's `Base` type arguments.
 In a generic call or `new` expression without explicit type arguments, arguments
 infer type parameters first, the expected return type fills what remains unset,
 and defaults apply last; explicit calls may also omit trailing defaulted
-arguments. For `<T, U = T>`, if `T` is `String` and `U` is unset, then `U`
-defaults to `String`. Defaults can refer only to earlier type parameters.
+arguments. A default can name an earlier or later parameter. With
+`<A = B, B = String>`, `A` defaults to the type inferred for `B`, or to
+`String` if `B` also takes its default. A cycle such as `<A = B, B = A>`
+is an error.
 
 ### Constrained Generics
 

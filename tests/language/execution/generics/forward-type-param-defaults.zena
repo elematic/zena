@@ -1,0 +1,82 @@
+// @mode: run
+// @result: 0
+
+final class Tag<T>(label: String)
+
+function startBatch<Pending = T, T = String>(first: T): (T, GrowableArray<Pending>) {
+  return (first, new GrowableArray<Pending>());
+}
+
+function forwardInferred<Out = T, T>(value: T, label: String): Tag<Out> {
+  return new Tag<Out>(label);
+}
+
+function forwardChain<A = B, B = C, C = String>(label: String): (Tag<A>, Tag<B>, Tag<C>) {
+  return (new Tag<A>(label), new Tag<B>(label), new Tag<C>(label));
+}
+
+final class ForwardHolder<Out = T, T> {
+  value: T;
+  new(this.value);
+}
+
+final class Wrapper<X> {
+  wrap<Out = (X, T), T>(value: T, label: String): Tag<Out> {
+    return new Tag<Out>(label);
+  }
+}
+
+interface ForwardStore<Out = K, K = i32> {
+  new(key: K): ForwardStoreImpl<Out, K> {
+    return new ForwardStoreImpl<Out, K>(key);
+  }
+  key: K;
+}
+
+final class ForwardStoreImpl<Out = K, K = i32> implements ForwardStore<Out, K> {
+  key: K;
+  new(this.key);
+}
+
+function readStringTag(t: Tag<String>) { return t.label; }
+function readIntTag(t: Tag<i32>) { return t.label; }
+function readPairTag(t: Tag<(String, i32)>) { return t.label; }
+function readIntHolder(h: ForwardHolder<i32, i32>) { return h.value; }
+function readStringHolder(h: ForwardHolder<String, String>) { return h.value; }
+function readStore(s: ForwardStore<String, String>) { return s.key; }
+
+export function main(): i32 {
+  let t1 = forwardInferred('sample', 'ok');
+  if (readStringTag(t1) != 'ok') { return 1; }
+
+  let (tA, tB, tC) = forwardChain('chain');
+  if (readStringTag(tA) != 'chain' || readStringTag(tB) != 'chain' || readStringTag(tC) != 'chain') {
+    return 2;
+  }
+
+  let (pA, pB, pC) = forwardChain<i32>('partial');
+  if (readIntTag(pA) != 'partial' || readStringTag(pB) != 'partial' || readStringTag(pC) != 'partial') {
+    return 3;
+  }
+
+  let h1 = new ForwardHolder(42);
+  if (readIntHolder(h1) != 42) { return 4; }
+  let h2 = new ForwardHolder('box');
+  if (readStringHolder(h2) != 'box') { return 5; }
+
+  let wrapped = new Wrapper<String>().wrap(7, 'pair');
+  if (readPairTag(wrapped) != 'pair') { return 6; }
+
+  let store = new ForwardStore('k');
+  if (readStore(store) != 'k') { return 7; }
+
+  let (first, pending) = startBatch(41);
+  pending.push(first + 1);
+  if (pending[0] != 42) { return 8; }
+
+  let (heading, counts) = startBatch<i32>('counts');
+  counts.push(42);
+  if (heading != 'counts' || counts[0] != 42) { return 9; }
+
+  return 0;
+}

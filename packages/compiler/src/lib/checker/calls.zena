@@ -641,6 +641,8 @@ function checkCallExpressionInner(
       // closure arguments 2^depth times.
       let preArgsFlow = ctx.currentFlow;
       let argTypes = new Array<Type>();
+      let wasPrepass = ctx.inArgumentPrepass;
+      ctx.inArgumentPrepass = true;
       let inferringArgs = typeArguments == null && ftTypeParams != null && ftTypeParams.length > 0;
       if (inferringArgs) {
         ctx.pushInferenceTypeParams(ftTypeParams as Array<TypeParameterType>);
@@ -709,6 +711,7 @@ function checkCallExpressionInner(
       if (inferringArgs) {
         ctx.popInferenceTypeParams();
       }
+      ctx.inArgumentPrepass = wasPrepass;
       ctx.setFlow(preArgsFlow);
 
       // Overload resolution
@@ -839,9 +842,7 @@ function checkCallExpressionInner(
             if (expectedType != null) {
               inferCallReturnTypeArgs(ctx, effectiveFt.returnType, expectedType, inferred);
             }
-            // Resolve defaults in declaration order so they can refer to
-            // earlier inferred or defaulted arguments.
-            let typeArgs = resolveInferredTypeArguments(typeParams, inferred);
+            let typeArgs = resolveInferredTypeArguments(ctx, typeParams, inferred, loc);
             // Same check as the explicit-argument branch above. A parameter
             // with neither an inferred type nor a default is an ErrorType
             // here, which satisfies every constraint, so an inference failure

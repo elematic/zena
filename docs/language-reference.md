@@ -1582,13 +1582,28 @@ the call infers `T` as `String`. This also applies through intermediate classes.
 
 In a generic call or `new` expression without explicit type arguments, arguments
 infer type parameters first, the expected return type fills any parameters still
-unset, and declared defaults fill what remains. Explicit calls may also omit
-trailing type arguments that have defaults. For example, with
-`<T, Out extends T = T>`, if the call infers `T` as `String` and leaves `Out`
-unset, `Out` defaults to `String`. Defaults can refer to earlier type
-parameters, not to themselves or later parameters, and must satisfy their
-declared constraints at the declaration site. Both inferred and defaulted
-arguments must satisfy their constraints at the call site.
+unset, and declared defaults fill what remains. With explicit type arguments,
+only trailing arguments with defaults may be omitted.
+
+A default can refer to an earlier or later parameter. For example, the type
+of the pending items can default to the type of the first item, yet come
+first in the list so a caller can specify it alone:
+
+```zena
+function startBatch<Pending = T, T = String>(first: T): (T, GrowableArray<Pending>) {
+  return (first, new GrowableArray<Pending>());
+}
+
+let (first, pending) = startBatch(41);          // T and Pending are i32
+let (heading, counts) = startBatch<i32>('n');  // Pending is i32, T defaults to String
+```
+
+Defaults apply in dependency order: in `<A = B, B = String>`, `A` takes
+the inferred or defaulted type of `B`. A cycle such as `<A = B, B = A>` is
+an error at the declaration. A call must supply or infer each parameter
+that a default refers to if that parameter has no default of its own.
+Defaults must satisfy their constraints at the declaration. Both inferred
+and defaulted arguments must satisfy their constraints at the call.
 
 ### Argument Adaptation
 

@@ -7,6 +7,4 @@
   `Out extends R | I = R | I` uses the types inferred for `R` and `I`.
 - Explicit partial type arguments on unconstrained generic calls now apply
   defaults for omitted trailing type parameters.
-- Type parameter defaults that reference themselves or later type parameters
-  are now rejected at declaration time instead of leaking unbound type
-  parameters.
+- The compiler reports a cycle in type parameter defaults at the declaration.

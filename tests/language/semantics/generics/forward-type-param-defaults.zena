@@ -1,0 +1,169 @@
+// @mode: check
+
+final class Witness<T> {}
+final class Reader {}
+final class Other {}
+
+// Forward reference to an inferred later type parameter (verified without result context).
+function forwardInferred<Out = T, T>(value: T): Witness<Out> {
+  return new Witness<Out>();
+}
+
+let f1 = forwardInferred('ok');
+let f2 = forwardInferred(42);
+let checkF1: Witness<String> = f1;
+let checkF2: Witness<i32> = f2;
+let fBad: Witness<i32> = f1; // @error: Type mismatch
+
+// Multi-hop forward default chain (both inferred and explicit partial).
+function forwardChain<A = B, B = C, C = String>(): (Witness<A>, Witness<B>, Witness<C>) {
+  return (new Witness<A>(), new Witness<B>(), new Witness<C>());
+}
+
+let (cA, cB, cC) = forwardChain();
+let checkCA: Witness<String> = cA;
+let checkCB: Witness<String> = cB;
+let checkCC: Witness<String> = cC;
+
+let (pA, pB, pC) = forwardChain<i32>();
+let checkPA: Witness<i32> = pA;
+let checkPB: Witness<String> = pB;
+let checkPC: Witness<String> = pC;
+
+// An inferred or explicit argument replaces its default before other
+// defaults use it. A and C both depend on B.
+function diamond<A = (B, C), B = D, C = B, D = String>(value: B): Witness<A> {
+  return new Witness<A>();
+}
+
+let inferred = diamond(42);
+let checkDiamond: Witness<(i32, i32)> = inferred;
+let override: Witness<Other> = diamond(42);
+let partial = forwardChain<String, i32>();
+let checkPartial: (Witness<String>, Witness<i32>, Witness<String>) = partial;
+
+// Forward default referencing a constrained later type parameter.
+function boundedForward<Out extends Reader = T, T extends Reader>(value: T): Witness<Out> {
+  return new Witness<Out>();
+}
+
+let bfGood = boundedForward(new Reader());
+let checkBF: Witness<Reader> = bfGood;
+function badForwardDefault<Out extends Reader = T, T extends Other>(): void {} // @error: Type 'T' does not satisfy constraint 'Reader' for type parameter 'Out'.
+
+// Forward default on a generic method of a generic class.
+final class Wrapper<X> {
+  wrap<Out = (X, T), T>(value: T): Witness<Out> {
+    return new Witness<Out>();
+  }
+
+  empty<Out = (X, T), T = i32>(): Witness<Out> {
+    return new Witness<Out>();
+  }
+}
+
+let wrapped = new Wrapper<String>().wrap(42);
+let checkWrapped: Witness<(String, i32)> = wrapped;
+let empty = new Wrapper<String>().empty();
+let checkEmpty: Witness<(String, i32)> = empty;
+
+// Forward defaults on classes (annotations, `new`, and partial explicit args).
+class ForwardBox<A = B, B = String> {}
+
+let fb1 = new ForwardBox();
+let checkFB1: ForwardBox<String, String> = fb1;
+let fb2: ForwardBox = new ForwardBox<String, String>();
+let fb3: ForwardBox<i32> = new ForwardBox<i32, String>();
+
+class ForwardInferredClass<Out = T, T> {
+  value: T;
+  new(this.value);
+}
+
+let fic = new ForwardInferredClass(42);
+let checkFIC: ForwardInferredClass<i32, i32> = fic;
+
+// Forward defaults on interfaces and interface constructors.
+interface ForwardStore<Out = K, K = i32> {
+  new(key: K): ForwardStoreImpl<Out, K> {
+    return new ForwardStoreImpl<Out, K>(key);
+  }
+  key: K;
+}
+
+class ForwardStoreImpl<Out = K, K = i32> implements ForwardStore<Out, K> {
+  key: K;
+  new(this.key);
+}
+
+let fs = new ForwardStore('k');
+let checkFS: ForwardStore<String, String> = fs;
+
+// Forward defaults on type aliases.
+type ForwardPair<A = B, B = i32> = (A, B);
+let fp1: ForwardPair = (1, 2);
+let fp2: ForwardPair<String> = ('a', 2);
+
+// Self, 2-cycle, 3-cycle, into-cycle, and constrained-cycle dependencies.
+function selfCycle<T = T>(): Witness<T> { // @error: Default type for 'T' has a circular dependency.
+  return new Witness<T>();
+}
+
+function twoCycle<A = B, B = A>(): Witness<A> { // @error: Default type for 'A' has a circular dependency.
+  return new Witness<A>();
+}
+
+function threeCycle<A = Witness<C>, B = A, C = B>(): Witness<A> { // @error: Default type for 'A' has a circular dependency.
+  return new Witness<A>();
+}
+
+// `Lead` depends on a cycle (`A <-> B`) without being part of it: only `A` reports the cycle.
+function leadIntoCycle<Lead = A, A = B, B = A>(): Witness<Lead> { // @error: Default type for 'A' has a circular dependency.
+  return new Witness<Lead>();
+}
+
+// A constrained cycle participant must not emit a cascading constraint error.
+function constrainedCycle<A = B, B extends Reader = A>(): Witness<A> { // @error: Default type for 'A' has a circular dependency.
+  return new Witness<A>();
+}
+
+class CyclicClass<A = B, B = A> {} // @error: Default type for 'A' has a circular dependency.
+
+// A declaration error is enough for a cyclic default.
+let afterCycle = twoCycle();
+let afterLead = leadIntoCycle();
+
+// A missing argument must be diagnosed before codegen specializes the call.
+function openForward<Out = T, T>(): Witness<Out> {
+  return new Witness<Out>();
+}
+
+function openEarlier<T, Out = T>(): Witness<Out> {
+  return new Witness<Out>();
+}
+
+let afterOpen = openForward(); // @error: Cannot infer type argument 'T'
+let afterEarlier = openEarlier(); // @error: Cannot infer type argument 'T'
+let missingExplicit = openForward<String>(); // @error: Expected 2 type arguments, but got 1.
+
+class OpenBox<A = B, B = T, T> {}
+let openBox = new OpenBox(); // @error: Cannot infer type argument 'T'
+let missingRequired = new OpenBox<i32>(); // @error: Expected 3 type arguments, but got 1.
+let closed: OpenBox<i32, String, String> = new OpenBox();
+
+// The first pass over the second argument has no expected type. The
+// first argument supplies it when the call checks its arguments again.
+function choose<X>(first: X, second: X): X { return second; }
+function make<Out = T, T>(): Witness<T> { return new Witness<T>(); }
+let nested = choose(new Witness<String>(), make());
+let nestedBox = choose(closed, new OpenBox());
+class Choice<X>(first: X, second: X)
+let nestedNew = new Choice(new Witness<String>(), make());
+function take<X>(value: X): void {}
+let unresolved = take(openForward()); // @error: Cannot infer type argument 'T'
+let unresolvedResult = take(make()); // @error: Cannot infer type argument 'T'
+let unresolvedBox = take(new OpenBox()); // @error: Cannot infer type argument 'T'
+
+// A deferred closure gets only one check, even when its result is open.
+function fromCallback<X>(f: () => X): X { return f(); }
+let unresolvedCallback = fromCallback(() => openForward()); // @error: Cannot infer type argument 'T'
