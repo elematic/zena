@@ -1,0 +1,104 @@
+// @mode: run
+// @result: 1058
+// A `match` arm that names a refinement type tests the type's `where`
+// conditions, as `n is Positive` does.
+
+type Positive = i32 where (self > 0);
+type Even = Positive where (self % 2 == 0);
+type NonEmpty = String where (self != '');
+
+function half(n: Positive): i32 {
+  return n >> 1;
+}
+
+// The arm narrows the matched variable.
+function halfOrZero(n: i32): i32 {
+  return match (n) {
+    case Positive: half(n)
+    case _: 0
+  };
+}
+
+// The first arm that passes is taken, and `as` binds the value with
+// the arm's type.
+function kind(n: i32): i32 {
+  return match (n) {
+    case Even as even: half(even) + 100
+    case Positive as positive: half(positive) + 200
+    case 0: 300
+    case _: 400
+  };
+}
+
+// Inside a tuple pattern and a record pattern.
+function both(pair: (i32, i32)): i32 {
+  return match (pair) {
+    case (Positive as a, Positive as b): half(a) + half(b)
+    case _: -1
+  };
+}
+
+function named(server: {name: String, port: i32}): i32 {
+  return match (server) {
+    case {name: NonEmpty, port: Positive as port}: half(port)
+    case _: -1
+  };
+}
+
+// A guard after the test reads the narrowed variable.
+function guarded(n: i32): i32 {
+  return match (n) {
+    case Positive if half(n) > 4: 1
+    case _: 0
+  };
+}
+
+// A condition that calls a function nothing else calls.
+function below(n: i32, limit: i32): boolean {
+  return n < limit;
+}
+
+type Small = i32 where (below(self, 10));
+
+function small(n: i32): i32 {
+  return match (n) {
+    case Small: 1
+    case _: 0
+  };
+}
+
+// A value that already has the type passes with no test.
+function alreadyPositive(p: Positive): i32 {
+  return match (p) {
+    case Positive as same: half(same)
+  };
+}
+
+// A test for a refinement of the value's own type runs that
+// refinement's condition.
+function evenOrOdd(p: Positive): i32 {
+  return match (p) {
+    case Even: 0
+    case _: 1
+  };
+}
+
+export function main(): i32 {
+  var total = 0;
+  // 4 + 0 + 0
+  total += halfOrZero(8) + halfOrZero(0) + halfOrZero(-8);
+  // 104 + 203 + 300 + 400
+  total += kind(8) + kind(7) + kind(0) + kind(-2);
+  // 3 + -1
+  total += both((4, 2)) + both((4, 0));
+  // 40 + -1 + -1
+  total += named({name: 'a', port: 80}) + named({name: '', port: 80}) +
+    named({name: 'a', port: 0});
+  // 1 + 0 + 0
+  total += guarded(10) + guarded(8) + guarded(-10);
+  // 1 + 0
+  total += small(3) + small(30);
+  // 4 + 0 + 1
+  total += alreadyPositive(9) + evenOrOdd(4) + evenOrOdd(5);
+  return total;
+}

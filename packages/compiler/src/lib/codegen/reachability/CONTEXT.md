@@ -326,7 +326,9 @@ is how a function the condition calls is reached, and walks the
 condition for the types it uses. The checker records those
 dependencies under the clause's node (`checkRefinement`), because the
 walk of a body finds callees through dependency records and not
-through the nodes it visits.
+through the nodes it visits. A pattern's name that tests for a
+refinement type (`case Positive:`) is such a test, and
+`#noteTypeTestPattern` reaches its conditions the same way.
 
 In the verifier's compile a parameter of a refinement type runs the
 conditions too, at its function's entry, and so does each value of

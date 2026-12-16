@@ -7,7 +7,7 @@ import {
   NullLiteral, NumberLiteral, RecordPattern, StringLiteral
 } from '../ast.zena';
 import {
-  BoolLiteralType, BooleanType, ClassType, EnumType, InterfaceType, NeverType, NullType, NumLiteralType, RecordType as RecordT, StringLiteralType, Type, UnionType as UnionT, VoidType, baseType, isBooleanLike, sameInterfaceDeclaration, typeToString, unwrapAliases
+  BoolLiteralType, BooleanType, ClassType, EnumType, InterfaceType, NeverType, NullType, NumLiteralType, RecordType as RecordT, StringLiteralType, Type, UnionType as UnionT, VoidType, baseType, isBooleanLike, refinementConditions, sameInterfaceDeclaration, typeToString, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { adaptArmToContext, adaptJoinedArm, armValueNode } from './adaptation.zena';
@@ -279,6 +279,16 @@ function subtractPatternFromType(ctx: CheckerContext, t: Type, pattern: Node): T
       }
       // Check if this identifier names a sealed variant (unit variant pattern).
       let resolved = patternTestedType(ctx, pattern, name);
+      if (resolved != null && refinementConditions(resolved).length > 0) {
+        // `case Positive:` tests the `where` conditions, so it matches
+        // some values of the type before `where` and not others, and
+        // takes nothing away from what is left to match. Only a value
+        // that already has the refinement type always passes.
+        if (isAssignableTo(ctx, t, resolved)) {
+          return new NeverType();
+        }
+        return t;
+      }
       if (resolved != null) {
         match (resolved) {
           case ClassType as patClass: {

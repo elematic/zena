@@ -1,14 +1,102 @@
 // @mode: check
-// A `match` arm that tests for a refinement type is not built yet
-// (docs/design/refinement-types.md, "Implementation steps", step 3).
-// Until it is, the arm is an error, and `if (n is Positive)` is the
-// test.
+// A `match` arm that names a refinement type is a test of the type's
+// `where` conditions (docs/design/refinement-types.md, "Semantics").
 
 type Positive = i32 where (self > 0);
+type Even = Positive where (self % 2 == 0);
+type NonEmpty = String where (self != '');
 
-function sign(n: i32): i32 {
+function half(n: Positive): i32 {
+  return n >> 1;
+}
+
+// The arm narrows the matched variable, and an arm after it is
+// reached: the test takes no value of `i32` away for good.
+function halfOrZero(n: i32): i32 {
   return match (n) {
-    case Positive: 1 // @error: 'Positive' names a type, but only classes can be matched by name.
+    case Positive: half(n)
+    case _: 0
+  };
+}
+
+// `as` binds the value with the refinement type.
+function bound(n: i32): i32 {
+  return match (n) {
+    case Even as even: half(even)
+    case Positive as positive: half(positive)
+    case _: 0
+  };
+}
+
+// A value that already has the type always passes, so nothing is left
+// for a later arm.
+function always(p: Positive): i32 {
+  return match (p) {
+    case Positive: 1
     case _: 0 // @error: Unreachable case.
+  };
+}
+
+// A test for a refinement of the value's own type.
+function evenOrOdd(p: Positive): i32 {
+  return match (p) {
+    case Even: 0
+    case _: 1
+  };
+}
+
+// The condition of `Positive` is about an `i32`.
+function wrongBase(s: String): i32 {
+  return match (s) {
+    case Positive: 1 // @error: Cannot test 'String' for 'Positive': the 'where' condition of 'Positive' is about a value of type 'i32'. Cast the value to 'i32' first.
+    case _: 0
+  };
+}
+
+// A value of a type parameter is not known to be an `i32`.
+function generic<T>(value: T): i32 {
+  return match (value) {
+    case Positive: 1 // @error: Cannot test 'T' for 'Positive': the 'where' condition of 'Positive' is about a value of type 'i32'. Cast the value to 'i32' first.
+    case _: 0
+  };
+}
+
+// Outside the arm the variable has its declared type.
+function outside(n: i32): i32 {
+  let sign = match (n) {
+    case Positive: 1
+    case _: 0
+  };
+  return half(n) + sign; // @error: Type mismatch: argument 'i32' is not assignable to parameter 'Positive'.
+}
+
+// The other arms do not get the type.
+function otherArm(n: i32): i32 {
+  return match (n) {
+    case Positive: 1
+    case _: half(n) // @error: Type mismatch: argument 'i32' is not assignable to parameter 'Positive'.
+  };
+}
+
+// A `var` that a closure assigns keeps its declared type in the arm
+// ("Narrowing a variable that can change").
+function changed(start: i32): i32 {
+  var n = start;
+  let lower = () => {
+    n = -1;
+  };
+  return match (n) {
+    case Positive: {
+      lower();
+      half(n) // @error: Type mismatch: argument 'i32' is not assignable to parameter 'Positive'.
+    }
+    case _: 0
+  };
+}
+
+function inRecord(server: {name: String, port: i32}): i32 {
+  return match (server) {
+    case {name: NonEmpty, port: Positive as port}: half(port)
+    case _: 0
   };
 }
