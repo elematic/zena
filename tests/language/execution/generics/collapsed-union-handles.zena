@@ -1,0 +1,111 @@
+// @mode: run
+// @result: 0
+// Ownership-handle unions normalize during generic substitution so
+// generic containers and functions agree on the Wasm struct type and
+// release owned union members through dynamic dispatch.
+import {Own, Borrow, Unmanaged, Disposable} from 'zena:core';
+
+var disposed = 0;
+
+resource class FileR {
+  tag: String;
+  new(this.tag);
+
+  [Disposable.dispose](this: Own<this>): void {
+    disposed += 1;
+  }
+}
+
+resource class SockR {
+  tag: String;
+  new(this.tag);
+
+  [Disposable.dispose](this: Own<this>): void {
+    disposed += 10;
+  }
+}
+
+final class ScopedBox<scoped R>(text: String)
+
+final class FirstClassBox<R>(text: String)
+
+final class Present<scoped T>(label: String, value: T)
+
+function readOwn<scoped Rest extends Own<FileR | SockR>>(
+  box: ScopedBox<Own<FileR> | Rest>
+): String {
+  return box.text;
+}
+
+function readOwnInner<Rest extends anyref>(
+  box: ScopedBox<Own<FileR> | Own<Rest>>
+): String {
+  return box.text;
+}
+
+function readBorrow<scoped Rest extends Borrow<FileR | SockR>>(
+  value: Borrow<FileR> | Rest
+): String {
+  return if (value is Borrow<FileR>) value.tag else 'sock';
+}
+
+function readUnmanaged<Rest extends Unmanaged<FileR | SockR>>(
+  box: FirstClassBox<Unmanaged<FileR> | Rest>
+): String {
+  return box.text;
+}
+
+function takePresent<scoped Rest extends Own<FileR | SockR>>(
+  p: Present<Own<FileR> | Rest>
+): String {
+  return p.label;
+}
+
+function mkEither(isFile: boolean): Own<FileR | SockR> {
+  return if (isFile) new FileR('f1') else new SockR('s1');
+}
+
+export function main(): i32 {
+  if (readOwn<never>(new ScopedBox<Own<FileR>>('own-one')) != 'own-one') { return 1; }
+  if (readOwn<Own<FileR>>(new ScopedBox<Own<FileR>>('own-one')) != 'own-one') { return 2; }
+  if (readOwn<Own<SockR>>(new ScopedBox<Own<FileR | SockR>>('own-both')) != 'own-both') { return 3; }
+  if (readOwn<Own<FileR | SockR>>(new ScopedBox<Own<FileR | SockR>>('own-both')) != 'own-both') { return 4; }
+
+  if (readOwnInner<never>(new ScopedBox<Own<FileR>>('inner-one')) != 'inner-one') { return 5; }
+  if (readOwnInner<FileR>(new ScopedBox<Own<FileR>>('inner-one')) != 'inner-one') { return 6; }
+  if (readOwnInner<SockR>(new ScopedBox<Own<FileR | SockR>>('inner-both')) != 'inner-both') { return 7; }
+
+  let f = new FileR('f');
+  let s = new SockR('s');
+  let bs: Borrow<SockR> = s;
+  if (readBorrow<never>(f) != 'f') { return 8; }
+  if (readBorrow<Borrow<FileR>>(f) != 'f') { return 9; }
+  if (readBorrow<Borrow<SockR>>(bs) != 'sock') { return 10; }
+
+  let unmOne = new FirstClassBox<Unmanaged<FileR>>('unm-one');
+  let unmBoth = new FirstClassBox<Unmanaged<FileR | SockR>>('unm-both');
+  if (readUnmanaged<never>(unmOne) != 'unm-one') { return 11; }
+  if (readUnmanaged<Unmanaged<FileR>>(unmOne) != 'unm-one') { return 12; }
+  if (readUnmanaged<Unmanaged<SockR>>(unmBoth) != 'unm-both') { return 13; }
+  if (readUnmanaged<Unmanaged<FileR | SockR>>(unmBoth) != 'unm-both') { return 14; }
+
+  // Passing a `Present<Own<FileR | SockR>>` into `Present<Own<FileR> | Rest>`
+  // at `Rest = Own<SockR>` must use the same struct and dispose the inner
+  // resource when `takePresent` returns.
+  disposed = 0;
+  let pf = new Present<Own<FileR | SockR>>('file', mkEither(true));
+  if (takePresent<Own<SockR>>(pf) != 'file') { return 15; }
+  if (disposed != 1) { return 16; }
+
+  disposed = 0;
+  let ps = new Present<Own<FileR | SockR>>('sock', mkEither(false));
+  if (takePresent<Own<SockR>>(ps) != 'sock') { return 17; }
+  if (disposed != 10) { return 18; }
+
+  disposed = 0;
+  let p1 = new Present<Own<FileR>>('solo', new FileR('f2'));
+  if (takePresent<never>(p1) != 'solo') { return 19; }
+  if (disposed != 1) { return 20; }
+
+  return 0;
+}
