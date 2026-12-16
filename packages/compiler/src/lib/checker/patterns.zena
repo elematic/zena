@@ -7,7 +7,7 @@ import {
   StringLiteral, TuplePattern
 } from '../ast.zena';
 import {
-  ArrayType, BoolLiteralType, BooleanType, ClassType, ErrorType, FieldInfo, FunctionType, HoleType, InlineTupleType as InlineTupleT, InterfaceType, NeverType, NumLiteralType, RecordType as RecordT, StringLiteralType, TupleType as TupleT, Type, TypeAliasType, TypeParameterType, UnionType as UnionT, UnknownType, baseType, instantiateClassType, instantiateInterfaceType, isBigIntLiteralRaw, isNumericType, refinementBase, sameNumericLiteralRaw, typeToString, unwrapAliases
+  ArrayType, BoolLiteralType, BooleanType, ClassType, ErrorType, FieldInfo, FunctionType, HoleType, InlineTupleType as InlineTupleT, InterfaceType, NeverType, NumLiteralType, RecordType as RecordT, StringLiteralType, TupleType as TupleT, Type, TypeAliasType, TypeParameterType, UnionType as UnionT, UnknownType, baseType, instantiateClassType, instantiateInterfaceType, isBigIntLiteralRaw, isNumericType, refinementBase, refinementConditions, sameNumericLiteralRaw, typeToString, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown, isWellKnown } from '../well-known.zena';
@@ -21,7 +21,9 @@ import {
 import { displayMemberName, recordPatternMatchedType, recordRestType } from './members.zena';
 import { rejectConcreteSecondClassStorage } from './ownership.zena';
 import { syncElementType } from './protocols.zena';
-import { fixedArrayType, isAssignableTo } from './relations.zena';
+import {
+  fixedArrayType, isAssignableTo, refinementCastError, refinementChecksFor
+} from './relations.zena';
 import { createUnionType, widenType } from './unions.zena';
 
 export function isRefutableDeclarationPattern(pattern: Pattern): boolean {
@@ -947,6 +949,51 @@ function collectPatternNameCandidates(t: Type, out: GrowableArray<String>): void
 }
 
 /**
+ * Checks the bare name `ident` in a pattern when it names a refinement
+ * type, `named`, and returns whether it does. `case Positive:` is the
+ * test that `n is Positive` is: it evaluates the `where` conditions
+ * between the matched value's type and the refinement type, which are
+ * recorded on the name for lowering (`refinementChecksFor`). A matched
+ * value that already has the type passes with no test. A value of a
+ * type that is not under the refinement type cannot be tested, as with
+ * `is`.
+ */
+function checkRefinementPattern(
+  ctx: CheckerContext,
+  ident: Identifier,
+  named: Type,
+  matched: Type
+): boolean {
+  if (refinementConditions(named).length == 0) {
+    return false;
+  }
+  // A plain alias of a refinement type names that type.
+  var level = named;
+  var hops = 0;
+  while (level is TypeAliasType && hops < 32) {
+    let alias = level;
+    if (alias.predicate != null) {
+      break;
+    }
+    level = alias.target;
+    hops += 1;
+  }
+  let refinement = level;
+  let checks = refinementChecksFor(ctx, matched, refinement);
+  if (checks != null) {
+    ctx.model.setRefinementChecks(ident, checks);
+  } else if (refinement is TypeAliasType && !(matched is ErrorType) &&
+      !isAssignableTo(ctx, matched, refinement)) {
+    ctx.error(
+      refinementCastError(matched, refinement, refinement, 'test'),
+      DiagnosticCode.InvalidPattern,
+      ident.loc
+    );
+  }
+  return true;
+}
+
+/**
  * The diagnostic for a bare identifier in a pattern that names no class.
  * Suggests the closest variant of the scrutinee when there is a near miss —
  * this error exists to catch mistyped variant names, so the suggestion is the
@@ -1441,6 +1488,9 @@ export function checkPattern(ctx: CheckerContext, pattern: Node, expectedType: T
             case ErrorType: { isVariant = true; }
             case _: {}
           }
+        }
+        if (resolvedType != null && !isVariant) {
+          isVariant = checkRefinementPattern(ctx, ident, resolvedType, expectedType);
         }
         if (!isVariant) {
           ctx.error(

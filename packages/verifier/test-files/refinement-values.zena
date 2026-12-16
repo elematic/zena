@@ -150,6 +150,34 @@ export function fromName(server: Server): boolean
   return server.name != '';
 }
 
+/**
+ * A `match` arm that tests for the type. The arm is entered only where
+ * the condition held, so `taken` is 1 only for an `n` above 0.
+ */
+export function fromArm(n: i32): boolean
+  ensures (result)
+{
+  let taken = match (n) {
+    case Positive: 1
+    case _: 0
+  };
+  return taken == 0 || n > 0;
+}
+
+/**
+ * The arm reads `n` as a `Positive`. After the `match`, `n` is any
+ * `i32` again: the clause is false for 0.
+ */
+export function pastArm(n: i32): boolean
+  ensures (result)
+{
+  let doubled = match (n) {
+    case Positive as positive: positive + positive
+    case _: 0
+  };
+  return n > 0 || doubled > 0;
+}
+
 export function main(): i32 {
   let counter = new Counter();
   let server: Server = {name: 'local', port: 80};
@@ -158,7 +186,7 @@ export function main(): i32 {
   let all = fromCall(counter) && callAboveOne(counter) && fromField(server) &&
       fromVarField(counter) && fromElement(ports, 0) && fromVariable() &&
       fromPattern(server) && fromLoop(counter, 3) && fromIf(counter, server, true) &&
-      fromName(server) && underCap(7 as Capped);
+      fromName(server) && underCap(7 as Capped) && fromArm(3) && pastArm(3);
   let count = if (all) 1 else 0;
   return count + callAsOperand(counter) + countToPort(server);
 }

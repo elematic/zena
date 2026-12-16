@@ -343,9 +343,8 @@ The condition is a boolean expression that changes nothing and reads nothing
 that can change. It can read `self`, literals and `let`s declared at the top
 level, and call functions that do the same.
 
-Refinement types are in progress. A `match` arm for a refinement type
-(`case Positive:`) and a record, tuple or class before `where` are not built
-yet.
+Refinement types are in progress. A record, tuple or class before `where` is
+not built yet.
 
 ### Making a value
 
@@ -385,6 +384,29 @@ function halfOrZero(n: i32): i32 {
   return 0;
 }
 ```
+
+A `match` arm that names the type is the same test. The matched variable has
+the type in the arm, `as` binds the value with the type, and the pattern can
+be inside a tuple or record pattern:
+
+```zena
+function halfOrZero(n: i32): i32 {
+  return match (n) {
+    case Positive: half(n) // n is a Positive here
+    case _: 0
+  };
+}
+
+function halfPort(server: {name: String, port: i32}): i32 {
+  return match (server) {
+    case {port: Positive as port}: half(port)
+    case _: 0
+  };
+}
+```
+
+Such an arm does not cover the type it tests, so a `match` over an `i32`
+still needs an arm for the values that fail the condition.
 
 Nothing else is assignable to a refinement type:
 
