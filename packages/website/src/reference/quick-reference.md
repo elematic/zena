@@ -1243,7 +1243,8 @@ let x = m + s;  // ❌ Error: type mismatch
 ### Refinement Types
 
 A type with a condition its values satisfy. A literal is checked at compile
-time, a cast checks when the program runs, and `is` tests and narrows.
+time, a cast checks when the program runs, and `is` or a `match` arm tests
+and narrows.
 
 ```zena
 type Positive = i32 where (self > 0);
@@ -1262,6 +1263,13 @@ function halfOrZero(n: i32): i32 {
     return n >> 1;      // n is a Positive here
   }
   return 0;
+}
+
+function sign(n: i32): i32 {
+  return match (n) {
+    case Positive: 1    // taken where n > 0; n is a Positive here
+    case _: 0
+  };
 }
 
 // ❌ Error in `zena build`: the host that calls an export is not held to

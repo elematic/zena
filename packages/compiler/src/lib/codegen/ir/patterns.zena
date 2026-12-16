@@ -36,6 +36,7 @@ import {
   LoweringContext, StandInAbandon, ZirUnsupported, noValues, oneValue, twoValues,
   typeParameterNameOf,
 } from './lowering-context.zena';
+import { lowerRefinementTest } from './contracts.zena';
 import { lowerBigIntLiteral, lowerStringLiteral } from './templates.zena';
 import { bindTupleWithRest, inlineMembersMatching, lowerExpr, readClassMember, recordRestValue, repackRecordUnion, tupleRestIndexOf, unboxTuples } from './lowering.zena';
 
@@ -531,7 +532,10 @@ export let patternRefutable = (cx: LoweringContext, pattern: Node): boolean => {
         false
       } else {
         let t = cx.func.model.getNodeType(pattern);
-        t is ClassType || t is InterfaceType
+        // A class, an interface, or a refinement type whose `where`
+        // conditions the checker recorded for the test.
+        t is ClassType || t is InterfaceType ||
+          cx.func.model.refinementChecksOf(pattern) != null
       }
     }
     case AsPattern as ap: patternRefutable(cx, ap.pattern)
@@ -737,10 +741,20 @@ export let lowerPatternTest = (cx: LoweringContext, pattern: Node,
       if (ident.name != "_") {
         // `case Foo:` where Foo names a class or interface is a type test;
         // any other identifier is an irrefutable binding (mirrors
-        // streaming's check emitter).
-        let patType = cx.substitutedNodeType(pattern);
-        if (patType != null) {
-          lowerNamedTypeTest(cx, patType, value, failB);
+        // streaming's check emitter). `case Positive:` where Positive
+        // names a refinement type runs the `where` conditions the
+        // checker recorded on the name, as `n is Positive` does.
+        let clauses = cx.func.model.refinementChecksOf(pattern);
+        if (clauses != null) {
+          let holds = lowerRefinementTest(cx, clauses, value);
+          if (cx.reachable) {
+            branchUnless(cx, holds, failB);
+          }
+        } else {
+          let patType = cx.substitutedNodeType(pattern);
+          if (patType != null) {
+            lowerNamedTypeTest(cx, patType, value, failB);
+          }
         }
       }
     }

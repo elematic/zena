@@ -627,8 +627,7 @@ type NonEmpty = String where (self != '');
 ```
 
 Refinement types are in progress. What is described here works today. Not
-built yet: a `match` arm for a refinement type (`case Positive:`), and a
-record, tuple or class as the type before `where`.
+built yet: a record, tuple or class as the type before `where`.
 
 The type before `where` is a number, a boolean, a `String` or an enum, or a
 distinct type or a refinement type over one of those. A refinement type is
@@ -695,6 +694,33 @@ function halfOrZero(n: i32): i32 {
   return 0;
 }
 ```
+
+A `match` arm that names a refinement type is the same test. The arm is taken
+where the condition holds, the matched variable has the type in the arm, and
+`as` binds the value with the type. The pattern can also be inside a tuple or
+record pattern:
+
+```zena
+function halfOrZero(n: i32): i32 {
+  return match (n) {
+    case Positive: half(n)
+    case _: 0
+  };
+}
+
+function halfPort(server: {name: String, port: i32}): i32 {
+  return match (server) {
+    case {port: Positive as port}: half(port)
+    case _: 0
+  };
+}
+```
+
+Such an arm does not cover the type it tests: a `match` over an `i32` needs an
+arm for the values that fail the condition. Only when the matched value
+already has the refinement type does the arm always pass, and an arm after it
+is then unreachable. A `let` condition has no such test, since a name in one
+binds a variable: write `if (n is Positive)`.
 
 The value cast or tested has the type before `where`. With a refinement of a
 refinement, `type Even = Positive where (self % 2 == 0)`, a cast of an `i32`

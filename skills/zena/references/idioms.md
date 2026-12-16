@@ -439,6 +439,11 @@ export function main(): i32 {
 }
 ```
 
+A `match` arm that names the type is the same test:
+`match (n) { case Port: … case _: … }` takes the first arm where the
+condition holds, with `n` a `Port` in it. The arm does not cover `i32`, so
+the `match` needs an arm for the rest.
+
 A test narrows a `let`, a parameter, and a `var` of the same function until
 it is assigned. A `var` that a closure assigns, or one declared at the top
 level of a library, is not narrowed to a refinement type: copy it to a `let`

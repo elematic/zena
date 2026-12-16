@@ -3,8 +3,8 @@
 Status: **Partly built.** The declaration is built, a value of a
 refinement type is usable as a value of its base, a cast checks the
 predicate and a test evaluates it and narrows, and a literal is checked
-against the predicate at compile time: steps 1 and 2, step 3 but for
-`match`, and the literals of step 4 of
+against the predicate at compile time: steps 1, 2 and 3, and the
+literals of step 4 of
 [Implementation steps](#implementation-steps). A build refuses a
 refinement type in a signature the host sees, or trusts the host when
 told to ([The host](#the-host)).
@@ -322,9 +322,22 @@ at the declaration, naming the path.
 - **Narrowing**: `x is R` narrows a binding or an immutable member path
   to `R` on the true branch and does nothing on the false branch. A
   `requires (x is R)` narrows `x` to `R` in the body, as any `requires`
-  narrows. A `match` arm `case R:` is the same test, and is not built.
+  narrows.
   [Narrowing a variable that can change](#narrowing-a-variable-that-can-change)
   says which bindings.
+- **`match` arms**: `case R:` is the test `x is R` is, of the value
+  matched. The arm is taken where the predicates hold, the matched
+  binding is narrowed to `R` in the arm under the rule for `is`, and
+  `case R as r:` binds the value as an `R`. The same pattern inside a
+  tuple or record pattern tests that element or field:
+  `case {port: Port as port}:`. The test takes nothing away from what
+  the arms after it have to cover, since some values of the base fail
+  it: `match (n) { case Positive: … }` over an `i32` still needs an arm
+  for the rest. The exception is a value that already has the type
+  `R`, which always passes, so an arm after `case R:` is then
+  unreachable. A value whose type is not under `R` cannot be tested,
+  as with `is`. In a `let` condition a name binds a variable, so there
+  is no test there: write `if (x is R)`.
 - **Literals**: a number, string or boolean literal in a position typed
   `R` has `R`'s predicate evaluated on it at compile time, and the
   predicates of the refinements under `R` first. A predicate that is
@@ -831,9 +844,11 @@ are either foreign or taken. `self` is contextual inside `where` only.
   could widen a refinement the same way. Against it: `var best = p;`
   followed by `best = q;` keeps the refinement today, and would lose
   it.
-- **Refinements in patterns.** `case Positive:` is a type test. Whether
-  a refinement can also appear inside a record or tuple pattern
-  (`case {lo: Positive}`) is open.
+- **Refinements inside patterns.** `case {lo: Positive}:` tests the
+  field, because a pattern inside a record or tuple pattern is checked
+  and compiled as a pattern at the top is. Whether that should stay is
+  open: it follows from how patterns are compiled, and no case for or
+  against it has been made.
 - **Pure methods.** Allowing a class method in a predicate needs the
   compiler to know it reads nothing mutable. Purity as
   [pure-functions.md](./pure-functions.md) infers it is that notion,
@@ -877,11 +892,15 @@ are either foreign or taken. `self` is contextual inside `where` only.
    Reachability follows what a predicate calls from each cast and test
    that is reached (`noteRefinementChecks`), since a predicate is in no
    function's body.
-3. Narrowing from `is R`, in `if`, `requires` and `match`. **Built but
-   for `match`.** The flow graph narrowed on `is` already. What was
-   added is the rule for a `var`
+3. Narrowing from `is R`, in `if`, `requires` and `match`. **Built.**
+   The flow graph narrowed on `is` already. What was added is the rule
+   for a `var`
    ([Narrowing a variable that can change](#narrowing-a-variable-that-can-change);
-   `#keepsRefinement` in `checker/context.zena`).
+   `#keepsRefinement` in `checker/context.zena`). For a `match` arm the
+   checker records the predicates on the pattern's name, as it does on
+   a test (`checkRefinementPattern` in `checker/patterns.zena`), and
+   lowering compiles the pattern's test from them (`lowerPatternTest`
+   in `codegen/ir/patterns.zena`).
 4. Literals: the evaluator for numeric and string predicates, and
    contextual typing. With it, `static type`: the predicate restricted
    to the evaluator's subset. **The evaluator and contextual typing are
