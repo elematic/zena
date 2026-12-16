@@ -1,0 +1,63 @@
+// Host-side WIT view matching packages/watproto/wit/search.wit, verified at
+// build time with `--extension-wit ../wit/search.wit`.
+package watproto:search@0.1.0;
+
+interface extractor {
+  record text-field {
+    name: string,
+    text: string,
+    weight: f32,
+  }
+
+  record facet {
+    name: string,
+    value: string,
+  }
+
+  record backlink {
+    kind: string,
+    target: string,
+  }
+
+  record search-doc {
+    id: string,
+    uri: string,
+    repo: string,
+    collection: string,
+    rkey: string,
+    title: string,
+    fields: list<text-field>,
+    facets: list<facet>,
+    backlinks: list<backlink>,
+    payload-json: string,
+  }
+
+  record extract-op {
+    kind: string,
+    repo: string,
+    collection: string,
+    rkey: string,
+    cid: option<string>,
+    value-cbor: option<list<u8>>,
+  }
+
+  record extract-result {
+    upserts: list<search-doc>,
+    deletes: list<string>,
+  }
+
+  resource extractor {
+    collections: func() -> result<list<string>, string>;
+    extract: async func(ops: list<extract-op>) -> result<result<extract-result, string>, string>;
+    attach: static func(extension: u32) -> own<extractor>;
+  }
+}
+
+world search-host {
+  import wasi:cli/environment@0.3.0;
+  import wasi:cli/stdout@0.3.0;
+  import wasi:cli/stderr@0.3.0;
+  import zena:host/extensions@1.0.0;
+  import extractor;
+  export main: async func();
+}

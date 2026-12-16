@@ -1,0 +1,47 @@
+// Sample watproto:appview/appview-indexer Wasm component: indexes
+// `dev.lattice.pkg.profile` records into the host-provided `index-store`.
+import {Future} from 'zena:async';
+import {Result} from 'zena:core';
+import {decodeCbor} from 'atproto/cbor';
+import {MapValue, stringField} from 'atproto/data';
+import {Row, deleteRow, putRow} from 'watproto:appview/index-store';
+import {CommitEvent} from 'watproto:appview/indexer';
+
+export function collections(): Array<String> {
+  return ['dev.lattice.pkg.profile'];
+}
+
+export async function ingest(events: Array<CommitEvent>): Future<Result<u64, String>> {
+  var lastSeq: u64 = 0 as u64;
+  for (let event in events) {
+    for (let op in event.ops) {
+      if (op.collection != 'dev.lattice.pkg.profile') {
+        continue;
+      }
+      if (op.kind == 'delete') {
+        let delRes = await deleteRow('profiles', event.repo);
+        if (delRes is (false, String)) {
+          return (false, delRes[1]);
+        }
+        continue;
+      }
+      let raw = op.valueCbor;
+      if (raw is (false, _)) {
+        continue;
+      }
+      let val = decodeCbor((raw as (true, FixedArray<u8>))[1]);
+      if (!(val is MapValue)) {
+        continue;
+      }
+      let name = stringField(val, 'name') ?? op.rkey;
+      let desc = stringField(val, 'description') ?? '';
+      let payload = `{"did":"${event.repo}","name":"${name}","description":"${desc}"}`.toBytes();
+      let putRes = await putRow('profiles', new Row(event.repo, name.asciiLowerCase(), payload));
+      if (putRes is (false, String)) {
+        return (false, putRes[1]);
+      }
+    }
+    lastSeq = event.seq;
+  }
+  return (true, lastSeq);
+}

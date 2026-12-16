@@ -119,7 +119,7 @@ export final class InProcessPds implements PdsClient {
   // The limits the PDS sets on a managed account's blobs, as its
   // `uploadBlob` route checks them.
   async uploadBlob(did: String, mimeType: String, bytes: FixedArray<u8>): Future<BlobRef> {
-    await this.#account(did);
+    let account = await this.#account(did);
     let limits = this.#pds.managedLimits;
     let type = limits.blobType(mimeType);
     if (type == null) {
@@ -128,6 +128,7 @@ export final class InProcessPds implements PdsClient {
     if ((bytes.length as i64) > limits.maxBlobSize) {
       throw new RepositoryError('BlobTooLarge', `the blob is larger than ${limits.maxBlobSize} bytes`);
     }
+    await this.#pds.checkBlobPolicies(account, type, bytes.length as i64);
     let cid = Cid.forBlob(bytes);
     await this.#pds.storage.store(did).putBlob(cid, new StoredBlob(type, bytes));
     return new BlobRef(cid, type, bytes.length as i64);

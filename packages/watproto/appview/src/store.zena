@@ -1,0 +1,141 @@
+/**
+ * Scoped key-value and sorted range-index storage for `watproto/appview`
+ * plugins (`watproto:appview/index-store@0.1.0`).
+ */
+
+import {Future} from 'zena:async';
+import {HashMap} from 'zena:collections';
+
+/** One row stored in an AppView index table. */
+export final class IndexRow {
+  key: String;
+  sortKey: String;
+  payload: FixedArray<u8>;
+
+  new(this.key, this.sortKey, this.payload);
+}
+
+/** Storage backend for AppView secondary indexes. */
+export interface IndexStore {
+  putRow(table: String, row: IndexRow): Future<void>;
+  getRow(table: String, key: String): Future<IndexRow | null>;
+  deleteRow(table: String, key: String): Future<void>;
+  queryRange(table: String, prefix: String, cursor: String | null, limit: i32)
+      : Future<(GrowableArray<IndexRow>, String | null)>;
+}
+
+/**
+ * Wraps an `IndexStore` so every table access is isolated to `namespace`.
+ */
+export final class ScopedIndexStore implements IndexStore {
+  #inner: IndexStore;
+  #prefix: String;
+
+  new(this.#inner, namespace: String) : #prefix = `${namespace}:`;
+
+  async putRow(table: String, row: IndexRow): Future<void> {
+    await this.#inner.putRow(`${this.#prefix}${table}`, row);
+  }
+
+  async getRow(table: String, key: String): Future<IndexRow | null> {
+    return await this.#inner.getRow(`${this.#prefix}${table}`, key);
+  }
+
+  async deleteRow(table: String, key: String): Future<void> {
+    await this.#inner.deleteRow(`${this.#prefix}${table}`, key);
+  }
+
+  async queryRange(table: String, prefix: String, cursor: String | null, limit: i32)
+      : Future<(GrowableArray<IndexRow>, String | null)> {
+    return await this.#inner.queryRange(`${this.#prefix}${table}`, prefix, cursor, limit);
+  }
+}
+
+/** In-memory multi-table `IndexStore` for tests and local development. */
+export final class MemoryIndexStore implements IndexStore {
+  #tables = new HashMap<String, HashMap<String, IndexRow>>();
+
+  #table(name: String): HashMap<String, IndexRow> {
+    if (let (true, existing) = this.#tables.get(name)) {
+      return existing;
+    }
+    let created = new HashMap<String, IndexRow>();
+    this.#tables[name] = created;
+    return created;
+  }
+
+  async putRow(table: String, row: IndexRow): Future<void> {
+    this.#table(table)[row.key] = row;
+  }
+
+  async getRow(table: String, key: String): Future<IndexRow | null> {
+    if (let (true, t) = this.#tables.get(table)) {
+      if (let (true, row) = t.get(key)) {
+        return row;
+      }
+    }
+    return null;
+  }
+
+  async deleteRow(table: String, key: String): Future<void> {
+    if (let (true, t) = this.#tables.get(table)) {
+      t.delete(key);
+    }
+  }
+
+  async queryRange(table: String, prefix: String, cursor: String | null, limit: i32)
+      : Future<(GrowableArray<IndexRow>, String | null)> {
+    let matched = new GrowableArray<IndexRow>();
+    if (let (true, t) = this.#tables.get(table)) {
+      for (let {value} in t) {
+        if (prefix.length == 0 || value.sortKey.startsWith(prefix) || value.key.startsWith(prefix)) {
+          matched.push(value);
+        }
+      }
+    }
+    sortRows(matched);
+    let maxRows = if (limit <= 0) 50 else limit;
+    let page = new GrowableArray<IndexRow>();
+    var nextCursor: String | null = null;
+    for (let row in matched) {
+      let rowToken = cursorToken(row);
+      if (cursor != null && compareAscii(rowToken, cursor) <= 0) {
+        continue;
+      }
+      if (page.length < maxRows) {
+        page.push(row);
+      } else {
+        nextCursor = cursorToken(page[page.length - 1]);
+        break;
+      }
+    }
+    return (page, nextCursor);
+  }
+}
+
+function cursorToken(row: IndexRow): String {
+  return `${row.sortKey}\n${row.key}`;
+}
+
+function sortRows(rows: GrowableArray<IndexRow>): void {
+  for (var i = 1; i < rows.length; i += 1) {
+    let current = rows[i];
+    var j = i - 1;
+    while (j >= 0 && compareAscii(cursorToken(current), cursorToken(rows[j])) < 0) {
+      rows[j + 1] = rows[j];
+      j -= 1;
+    }
+    rows[j + 1] = current;
+  }
+}
+
+function compareAscii(a: String, b: String): i32 {
+  let minLen = if (a.length < b.length) a.length else b.length;
+  for (var i = 0; i < minLen; i += 1) {
+    let diff = a.getByteAt(i) - b.getByteAt(i);
+    if (diff != 0) {
+      return diff;
+    }
+  }
+  return a.length - b.length;
+}

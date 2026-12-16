@@ -1,0 +1,37 @@
+/**
+ * Tests for Wasm `watproto:pds` extensions loaded via `zena:extensions` and
+ * `CommitLog` commit event sequencing.
+ */
+import {suite, test} from 'zena:test';
+import {equal, isTrue} from 'zena:assert';
+import {checkExtension} from 'zena:extensions';
+import {RunOutcome, runModule} from 'zena:wasm';
+
+let fixtures = 'packages/watproto/pds/test/fixtures';
+
+export let tests = suite('pds/extensions', () => {
+  test('policy-ext.wasm satisfies watproto:pds/policy-extension', () => {
+    let problems = checkExtension(
+        `${fixtures}/policy-ext.wasm`,
+        'packages/watproto/wit/pds.wit',
+        'policy-extension');
+    equal(problems.length, 0, if (problems.length > 0) problems[0] else '');
+  });
+
+  test('PDS enforces write and blob policies through a compiled Wasm extension', async () => {
+    let result = await runModule(`${fixtures}/pds-ext-host.wasm`, {
+      args: ['pds-ext-host'],
+      dirs: [{from: '.', to: '.'}],
+      grantExtensions: true,
+    });
+    equal(result.outcome, RunOutcome.Returned, `${result.message}\n${result.stderr}`);
+    let lines = result.stdout.trim().split('\n');
+    equal(lines[0], 'create-release:ok:seq=1');
+    equal(lines[1], 'disallowed-collection:InvalidCollection');
+    equal(lines[2], 'mutate-release:ImmutableRelease');
+    equal(lines[3], 'delete-release:ImmutableRelease');
+    equal(lines[4], 'wasm-blob:ok');
+    equal(lines[5], 'disallowed-blob:DisallowedMimeType');
+    equal(lines[6], 'commit-log:count=1:kind=create:collection=dev.lattice.pkg.release');
+  });
+});

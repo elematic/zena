@@ -1,0 +1,130 @@
+// Host-side WIT view matching packages/watproto/wit/pds.wit, verified at build
+// time with `--extension-wit ../wit/pds.wit`.
+package watproto:pds@0.1.0;
+
+interface repo-read {
+  record record-data {
+    repo: string,
+    collection: string,
+    rkey: string,
+    cid: string,
+    value-cbor: list<u8>,
+  }
+
+  resource repo-read {
+    get-record: async func(
+      repo: string,
+      collection: string,
+      rkey: string,
+    ) -> result<option<record-data>, string>;
+
+    list-records: async func(
+      repo: string,
+      collection: string,
+      cursor: option<string>,
+      limit: u32,
+    ) -> result<tuple<list<record-data>, option<string>>, string>;
+  }
+}
+
+interface kv-store {
+  record kv-entry {
+    key: string,
+    value: list<u8>,
+  }
+
+  resource kv-store {
+    get: async func(key: string) -> result<option<list<u8>>, string>;
+    put: async func(key: string, value: list<u8>) -> result<_, string>;
+    delete: async func(key: string) -> result<_, string>;
+    scan: async func(prefix: string, limit: u32) -> result<list<kv-entry>, string>;
+  }
+}
+
+interface write-policy {
+  record xrpc-error {
+    status: u16,
+    name: string,
+    message: string,
+  }
+
+  record write-op {
+    kind: string,
+    collection: string,
+    rkey: string,
+    cid: option<string>,
+    value-cbor: option<list<u8>>,
+  }
+
+  record blob-op {
+    mime-type: string,
+    size: u64,
+  }
+
+  resource write-policy {
+    check-write: async func(
+      account: string,
+      actor: string,
+      op: write-op,
+    ) -> result<result<_, xrpc-error>, string>;
+
+    check-blob: async func(
+      account: string,
+      actor: string,
+      blob: blob-op,
+    ) -> result<result<_, xrpc-error>, string>;
+
+    attach: static func(extension: u32) -> own<write-policy>;
+  }
+}
+
+interface commit-listener {
+  record commit-op {
+    kind: string,
+    collection: string,
+    rkey: string,
+    cid: option<string>,
+    value-cbor: option<list<u8>>,
+  }
+
+  record commit-event {
+    seq: u64,
+    repo: string,
+    rev: string,
+    commit-cid: string,
+    time: string,
+    ops: list<commit-op>,
+  }
+
+  resource commit-listener {
+    on-commit: async func(event: commit-event) -> result<result<_, string>, string>;
+    attach: static func(extension: u32) -> own<commit-listener>;
+  }
+}
+
+interface plugins {
+  use repo-read.{repo-read};
+  use kv-store.{kv-store};
+
+  resource host-extension {
+    repo-read: func() -> own<repo-read>;
+    kv-store: func() -> own<kv-store>;
+    create: static func(token: u32) -> own<host-extension>;
+  }
+}
+
+world pds-host {
+  import wasi:cli/environment@0.3.0;
+  import wasi:cli/stdout@0.3.0;
+  import wasi:cli/stderr@0.3.0;
+  import wasi:clocks/monotonic-clock@0.3.0;
+  import wasi:clocks/system-clock@0.3.0;
+  import wasi:random/random@0.3.0;
+  import zena:host/extensions@1.0.0;
+  import write-policy;
+  import commit-listener;
+  export repo-read;
+  export kv-store;
+  export plugins;
+  export main: async func();
+}

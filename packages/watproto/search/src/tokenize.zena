@@ -1,0 +1,73 @@
+/**
+ * Identifier-aware tokenizer for full-text search over prose, package names,
+ * WIT symbols, and AT Protocol NSIDs.
+ *
+ * Splits on punctuation and whitespace, lowercases ASCII letters, and splits
+ * camelCase boundaries (for example, `BurndownChart` emits both `burndown` and
+ * `chart`).
+ */
+
+function isAsciiUpper(b: i32) {
+  return b >= 65 && b <= 90;
+}
+
+function isAsciiLower(b: i32) {
+  return b >= 97 && b <= 122;
+}
+
+function isAsciiDigit(b: i32) {
+  return b >= 48 && b <= 57;
+}
+
+function isWordByte(b: i32) {
+  return isAsciiUpper(b) || isAsciiLower(b) || isAsciiDigit(b) || b >= 128;
+}
+
+/** Tokenizes `text` into lowercase searchable terms. */
+export function tokenize(text: String): GrowableArray<String> {
+  let out = new GrowableArray<String>();
+  let len = text.length;
+  var i = 0;
+  while (i < len) {
+    while (i < len && !isWordByte(text.getByteAt(i))) {
+      i += 1;
+    }
+    if (i >= len) {
+      break;
+    }
+    let start = i;
+    while (i < len && isWordByte(text.getByteAt(i))) {
+      i += 1;
+    }
+    let raw = text.sliceBytes(start, i);
+    let lower = raw.asciiLowerCase();
+    if (lower.length > 0) {
+      out.push(lower);
+    }
+    // Emit camelCase sub-tokens when a word mixes case (e.g. `BurndownChart`).
+    var segStart = start;
+    var emittedSub = false;
+    for (var j = start + 1; j < i; j += 1) {
+      let prev = text.getByteAt(j - 1);
+      let curr = text.getByteAt(j);
+      let nextIsLower = j + 1 < i && isAsciiLower(text.getByteAt(j + 1));
+      let boundary = (isAsciiLower(prev) && isAsciiUpper(curr))
+          || (isAsciiUpper(prev) && isAsciiUpper(curr) && nextIsLower);
+      if (boundary) {
+        let part = text.sliceBytes(segStart, j).asciiLowerCase();
+        if (part.length > 0 && part != lower) {
+          out.push(part);
+          emittedSub = true;
+        }
+        segStart = j;
+      }
+    }
+    if (emittedSub && segStart < i) {
+      let tail = text.sliceBytes(segStart, i).asciiLowerCase();
+      if (tail.length > 0 && tail != lower) {
+        out.push(tail);
+      }
+    }
+  }
+  return out;
+}

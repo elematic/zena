@@ -1,0 +1,141 @@
+/**
+ * Pluggable write policies and commit event logs for `Pds`.
+ *
+ * A `WritePolicy` intercepts record writes and blob uploads before they commit,
+ * matching `watproto:pds/write-policy@0.1.0` so policies can be implemented
+ * either directly or by wrapping a compiled Wasm component loaded through
+ * `zena:extensions`.
+ *
+ * `CommitLog` attaches to `Pds.onCommit` and records sequenced `CommitEvent`s
+ * (including raw DAG-CBOR record payloads) for live listeners and cursor-based
+ * polling by AppViews and search indexers.
+ */
+
+import {Future} from 'zena:async';
+import {formatTimestamp} from 'zena:time';
+import {Cid} from 'atproto/cid';
+import {tidMicros} from 'atproto/tid';
+import {Account, Head, RecordChange, Storage} from './storage.zena';
+
+/** One write operation presented to a `WritePolicy`. */
+export final class PolicyWriteOp {
+  /** `"create"`, `"update"`, or `"delete"`. */
+  kind: String;
+  collection: String;
+  rkey: String;
+  cid: String | null;
+  valueCbor: FixedArray<u8> | null;
+
+  new(this.kind, this.collection, this.rkey, this.cid, this.valueCbor);
+}
+
+/** One blob upload presented to a `WritePolicy`. */
+export final class PolicyBlobOp {
+  mimeType: String;
+  size: i64;
+
+  new(this.mimeType, this.size);
+}
+
+/**
+ * Policy checked before a write commits or a blob is stored. Implementations
+ * throw `RepositoryError` to refuse an operation.
+ */
+export interface WritePolicy {
+  checkWrite(account: String, actor: String, op: PolicyWriteOp): Future<void>;
+  checkBlob(account: String, actor: String, blob: PolicyBlobOp): Future<void>;
+}
+
+/** One committed record operation inside a `CommitEvent`. */
+export final class CommitOp {
+  /** `"create"`, `"update"`, or `"delete"`. */
+  kind: String;
+  collection: String;
+  rkey: String;
+  cid: String | null;
+  valueCbor: FixedArray<u8> | null;
+
+  new(this.kind, this.collection, this.rkey, this.cid, this.valueCbor);
+}
+
+/** A sequenced commit emitted after a repository write commits. */
+export final class CommitEvent {
+  seq: u64;
+  repo: String;
+  rev: String;
+  commitCid: String;
+  time: String;
+  ops: FixedArray<CommitOp>;
+
+  new(this.seq, this.repo, this.rev, this.commitCid, this.time, this.ops);
+}
+
+/** Callback invoked when `CommitLog` appends a new `CommitEvent`. */
+export type CommitEventListener = (event: CommitEvent) => Future<void>;
+
+/**
+ * In-memory sequenced log of committed repository events. Attaches to a `Pds`
+ * via `attach` and serves both live subscribers and cursor-based polling.
+ */
+export final class CommitLog {
+  #storage: Storage;
+  #events = new GrowableArray<CommitEvent>();
+  #subscribers = new GrowableArray<CommitEventListener>();
+  var #seq: u64 = 0 as u64;
+
+  new(this.#storage);
+
+  /** Latest sequence number recorded, or 0 before any commits. */
+  lastSeq: u64 {
+    get { return this.#seq; }
+  }
+
+  /** Registers a live listener invoked after each recorded commit event. */
+  onEvent(listener: CommitEventListener): void {
+    this.#subscribers.push(listener);
+  }
+
+  /**
+   * Returns up to `limit` events with `seq > cursor`, in ascending sequence
+   * order.
+   */
+  poll(cursor: u64, limit: i32 = 100): GrowableArray<CommitEvent> {
+    let result = new GrowableArray<CommitEvent>();
+    for (let event in this.#events) {
+      if (event.seq > cursor) {
+        result.push(event);
+        if (result.length >= limit) {
+          break;
+        }
+      }
+    }
+    return result;
+  }
+
+  /** Handles one `Pds.onCommit` notification and notifies subscribers. */
+  async recordCommit(account: Account, head: Head, changes: GrowableArray<RecordChange>): Future<void> {
+    if (changes.length == 0) {
+      return;
+    }
+    let store = this.#storage.store(account.did);
+    let ops = new FixedArray<CommitOp>(changes.length, new CommitOp('delete', '', '', null, null));
+    for (var i = 0; i < changes.length; i += 1) {
+      let change = changes[i];
+      let cid = change.cid;
+      if (cid != null) {
+        let block = await store.getBlock(cid);
+        let kind = if (change.existed) 'update' else 'create';
+        ops[i] = new CommitOp(kind, change.collection, change.rkey, cid.toString(), block);
+      } else {
+        ops[i] = new CommitOp('delete', change.collection, change.rkey, null, null);
+      }
+    }
+    this.#seq += 1 as u64;
+    let time = formatTimestamp(tidMicros(head.rev) * (1000 as i64));
+    let event = new CommitEvent(this.#seq, account.did, head.rev, head.cid.toString(), time, ops);
+    this.#events.push(event);
+    for (let sub in this.#subscribers) {
+      await sub(event);
+    }
+  }
+}

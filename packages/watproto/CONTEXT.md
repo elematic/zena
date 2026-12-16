@@ -5,7 +5,10 @@
 Read the nearest sub-package `CONTEXT.md` or `DEVELOPMENT.md` before editing:
 
 - [`packages/watproto/atproto/DEVELOPMENT.md`](./atproto/DEVELOPMENT.md) — core AT Protocol libraries (`zena-lang:atproto`: DAG-CBOR, CID, CAR, MST, crypto, identity, PLC, OAuth, XRPC).
-- [`packages/watproto/pds/CONTEXT.md`](./pds/CONTEXT.md) — the PDS (`pds`), ported from `pds.js`, and its managed accounts.
+- [`packages/watproto/wit/CONTEXT.md`](./wit/CONTEXT.md) — shared `watproto:*` extension-side WIT interfaces (`pds.wit`, `appview.wit`, `search.wit`).
+- [`packages/watproto/pds/CONTEXT.md`](./pds/CONTEXT.md) — the PDS (`pds`), ported from `pds.js`, managed accounts, and `watproto:pds` Wasm policy extensions.
+- [`packages/watproto/appview/CONTEXT.md`](./appview/CONTEXT.md) — reusable AppView host (`watproto-appview`) for `watproto:appview` indexer, XRPC, and deriver Wasm plugins.
+- [`packages/watproto/search/CONTEXT.md`](./search/CONTEXT.md) — local-first BM25, facet, and backlink search host (`watproto-search`) for `watproto:search` Wasm extractors.
 
 ## Adding a new sub-package
 

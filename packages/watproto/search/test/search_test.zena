@@ -1,0 +1,105 @@
+/**
+ * Tests for `watproto/search`: tokenizer, BM25 ranking, facets, backlinks,
+ * and compiled `watproto:search/extractor` Wasm plugin execution.
+ */
+import {suite, test} from 'zena:test';
+import {equal, isTrue} from 'zena:assert';
+import {checkExtension} from 'zena:extensions';
+import {RunOutcome, runModule} from 'zena:wasm';
+import {Backlink, Facet, FacetFilter, SearchDoc, SearchIndex, SearchQuery, TextField} from '../src/index.zena';
+import {tokenize} from '../src/tokenize.zena';
+
+let fixtures = 'packages/watproto/search/test/fixtures';
+
+export let tests = suite('watproto/search', () => {
+  test('tokenizer handles camelCase, kebab-case, and NSIDs', () => {
+    let tokens = tokenize('BurndownChart dev.lattice.pkg/my-widget');
+    isTrue(tokens.contains('burndownchart'), 'full lowercased word');
+    isTrue(tokens.contains('burndown'), 'camelCase head');
+    isTrue(tokens.contains('chart'), 'camelCase tail');
+    isTrue(tokens.contains('lattice'), 'dotted segment');
+    isTrue(tokens.contains('widget'), 'hyphenated segment');
+  });
+
+  test('BM25 ranks matching documents, filters facets, and tracks backlinks', () => {
+    let index = new SearchIndex();
+    index.upsert(new SearchDoc(
+      'pkg:telemetry',
+      'at://did:plc:a/dev.lattice.pkg.profile/self',
+      'did:plc:a',
+      'dev.lattice.pkg.profile',
+      'self',
+      'House Telemetry',
+      [new TextField('description', 'Solar and grid power monitor widget', 1.5)],
+      [new Facet('capability', 'UiRender'), new Facet('tier', 'Tier4')],
+      [],
+      '{"name":"house-telemetry"}'
+    ));
+    index.upsert(new SearchDoc(
+      'pkg:telemetry-fork',
+      'at://did:plc:b/dev.lattice.pkg.profile/self',
+      'did:plc:b',
+      'dev.lattice.pkg.profile',
+      'self',
+      'House Telemetry CSV',
+      [new TextField('description', 'Fork of solar monitor adding CSV export', 1.5)],
+      [new Facet('capability', 'UiRender'), new Facet('tier', 'Tier4')],
+      [new Backlink('fork', 'did:plc:a')],
+      '{"name":"house-telemetry-csv"}'
+    ));
+    index.upsert(new SearchDoc(
+      'pkg:calendar',
+      'at://did:plc:c/dev.lattice.pkg.profile/self',
+      'did:plc:c',
+      'dev.lattice.pkg.profile',
+      'self',
+      'Family Calendar',
+      [new TextField('description', 'Shared calendar with reminders', 1.5)],
+      [new Facet('capability', 'HttpScoped'), new Facet('tier', 'Tier2')],
+      [],
+      '{"name":"family-calendar"}'
+    ));
+
+    equal(index.size, 3);
+    let csv = index.search(new SearchQuery('solar csv'));
+    equal(csv.total, 2);
+    equal(csv.hits[0].doc.id, 'pkg:telemetry-fork');
+
+    let uiOnly = index.search(new SearchQuery('', [new FacetFilter('capability', 'UiRender')]));
+    equal(uiOnly.total, 2);
+
+    let forks = index.backlinks('fork', 'did:plc:a');
+    equal(forks.length, 1);
+    equal(forks[0].id, 'pkg:telemetry-fork');
+
+    let counts = index.facetCounts('capability');
+    equal(counts['UiRender'], 2);
+    equal(counts['HttpScoped'], 1);
+
+    isTrue(index.remove('pkg:telemetry-fork'));
+    equal(index.size, 2);
+    equal(index.backlinks('fork', 'did:plc:a').length, 0);
+  });
+
+  test('sample-extractor.wasm satisfies watproto:search/search-extractor', () => {
+    let problems = checkExtension(
+        `${fixtures}/sample-extractor.wasm`,
+        'packages/watproto/wit/search.wit',
+        'search-extractor');
+    equal(problems.length, 0, if (problems.length > 0) problems[0] else '');
+  });
+
+  test('search host runs compiled Wasm extractor via zena:extensions', async () => {
+    let result = await runModule(`${fixtures}/search-host.wasm`, {
+      args: ['search-host'],
+      dirs: [{from: '.', to: '.'}],
+      grantExtensions: true,
+    });
+    equal(result.outcome, RunOutcome.Returned, `${result.message}\n${result.stderr}`);
+    let lines = result.stdout.trim().split('\n');
+    equal(lines[0], 'collections:dev.lattice.pkg.profile');
+    equal(lines[1], 'search-top:BurndownDark:total=2');
+    equal(lines[2], 'facet-viz:total=2');
+    equal(lines[3], 'forks:1:BurndownDark');
+  });
+});

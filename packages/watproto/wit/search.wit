@@ -1,0 +1,59 @@
+// Extension-side WIT interfaces for Wasm-extensible AT Protocol search indexing.
+// Designed in docs/design/atproto/infrastructure.md.
+package watproto:search@0.1.0;
+
+interface extractor {
+  record text-field {
+    name: string,
+    text: string,
+    weight: f32,
+  }
+
+  record facet {
+    name: string,
+    value: string,
+  }
+
+  record backlink {
+    kind: string,
+    target: string,
+  }
+
+  record search-doc {
+    id: string,
+    uri: string,
+    repo: string,
+    collection: string,
+    rkey: string,
+    title: string,
+    fields: list<text-field>,
+    facets: list<facet>,
+    backlinks: list<backlink>,
+    payload-json: string,
+  }
+
+  record extract-op {
+    /// "create", "update", or "delete".
+    kind: string,
+    repo: string,
+    collection: string,
+    rkey: string,
+    cid: option<string>,
+    value-cbor: option<list<u8>>,
+  }
+
+  record extract-result {
+    upserts: list<search-doc>,
+    deletes: list<string>,
+  }
+
+  /// Collections (exact NSID or trailing-dot prefix) this extractor handles.
+  collections: func() -> list<string>;
+
+  /// Convert repository write operations into search index upserts and deletes.
+  extract: async func(ops: list<extract-op>) -> result<extract-result, string>;
+}
+
+world search-extractor {
+  export extractor;
+}

@@ -1,0 +1,444 @@
+/**
+ * Local-first BM25, facet, and backlink search index.
+ *
+ * Documents match `watproto:search/extractor@0.1.0`: each carries weighted
+ * text fields, exact/prefix facets, typed backlinks (such as `fork` or
+ * `depends`), and an opaque JSON payload returned alongside hits.
+ */
+
+import {HashMap, HashSet} from 'zena:collections';
+import {log} from 'zena:math';
+import {tokenize} from './tokenize.zena';
+
+/** A weighted searchable text field inside a `SearchDoc`. */
+export final class TextField {
+  name: String;
+  text: String;
+  weight: f64;
+
+  new(this.name, this.text, this.weight = 1.0);
+}
+
+/** A filterable key-value facet attached to a `SearchDoc`. */
+export final class Facet {
+  name: String;
+  value: String;
+
+  new(this.name, this.value);
+}
+
+/** A typed outgoing link from a `SearchDoc` (for example, `fork` -> upstream DID). */
+export final class Backlink {
+  kind: String;
+  target: String;
+
+  new(this.kind, this.target);
+}
+
+/** One indexed document. */
+export final class SearchDoc {
+  id: String;
+  uri: String;
+  repo: String;
+  collection: String;
+  rkey: String;
+  title: String;
+  fields: Array<TextField>;
+  facets: Array<Facet>;
+  backlinks: Array<Backlink>;
+  payloadJson: String;
+
+  new(this.id, this.uri, this.repo, this.collection, this.rkey, this.title,
+      this.fields, this.facets, this.backlinks, this.payloadJson = '{}');
+}
+
+/** A facet predicate in a `SearchQuery`. */
+export final class FacetFilter {
+  name: String;
+  value: String;
+  /** When true, matches any facet value starting with `value`. */
+  prefix: boolean;
+
+  new(this.name, this.value, this.prefix = false);
+}
+
+/** Parameters for `SearchIndex.search`. */
+export final class SearchQuery {
+  text: String;
+  facets: Array<FacetFilter>;
+  collection: String | null;
+  limit: i32;
+  offset: i32;
+
+  new(this.text, this.facets = [], this.collection = null, this.limit = 20, this.offset = 0);
+}
+
+/** One ranked search result. */
+export final class SearchHit {
+  doc: SearchDoc;
+  score: f64;
+
+  new(this.doc, this.score);
+}
+
+/** A page of ranked search hits and the total number of matching documents. */
+export final class SearchResponse {
+  hits: GrowableArray<SearchHit>;
+  total: i32;
+
+  new(this.hits, this.total);
+}
+
+/** Internal per-document indexed term counts and weighted length. */
+final class IndexedEntry {
+  doc: SearchDoc;
+  /** Weighted term frequency per normalized token. */
+  terms: HashMap<String, f64>;
+  /** Sum of weighted token counts across all fields. */
+  weightedLength: f64;
+  titleLower: String;
+  idLower: String;
+
+  new(this.doc, this.terms, this.weightedLength, this.titleLower, this.idLower);
+}
+
+let BM25_K1 = 1.2;
+let BM25_B = 0.75;
+
+function backlinkKey(kind: String, target: String) {
+  return `${kind}\n${target}`;
+}
+
+function facetKey(name: String, value: String) {
+  return `${name}\n${value}`;
+}
+
+/**
+ * In-memory BM25 full-text, facet, and backlink search index.
+ */
+export final class SearchIndex {
+  #entries = new HashMap<String, IndexedEntry>();
+  /** token -> set of doc IDs containing that token. */
+  #postings = new HashMap<String, HashSet<String>>();
+  /** `kind\0target` -> set of doc IDs linking to that target. */
+  #backlinks = new HashMap<String, HashSet<String>>();
+  /** `name\0value` -> set of doc IDs carrying that facet. */
+  #facets = new HashMap<String, HashSet<String>>();
+  var #totalWeightedLength: f64 = 0.0;
+
+  /** Number of indexed documents. */
+  size: i32 {
+    get { return this.#entries.size; }
+  }
+
+  /** Returns the document with `id`, or null. */
+  get(id: String): SearchDoc | null {
+    if (let (true, entry) = this.#entries.get(id)) {
+      return entry.doc;
+    }
+    return null;
+  }
+
+  /** Inserts or replaces `doc` in the index. */
+  upsert(doc: SearchDoc): void {
+    if (this.#entries.has(doc.id)) {
+      this.remove(doc.id);
+    }
+    let terms = new HashMap<String, f64>();
+    var weightedLength = 0.0;
+    // Always index the title with weight 2.5 if not already covered by fields.
+    for (let token in tokenize(doc.title)) {
+      let prev = terms.get(token) ?? 0.0;
+      terms[token] = prev + 2.5;
+      weightedLength += 2.5;
+    }
+    for (let field in doc.fields) {
+      let weight = if (field.weight > 0.0) field.weight else 1.0;
+      for (let token in tokenize(field.text)) {
+        let prev = terms.get(token) ?? 0.0;
+        terms[token] = prev + weight;
+        weightedLength += weight;
+      }
+    }
+    let entry = new IndexedEntry(doc, terms, weightedLength, doc.title.asciiLowerCase(), doc.id.asciiLowerCase());
+    this.#entries[doc.id] = entry;
+    this.#totalWeightedLength += weightedLength;
+
+    for (let token in terms.keys()) {
+      var bucket: HashSet<String> | null = null;
+      if (let (true, existing) = this.#postings.get(token)) {
+        bucket = existing;
+      } else {
+        let created = new HashSet<String>();
+        this.#postings[token] = created;
+        bucket = created;
+      }
+      bucket.add(doc.id);
+    }
+
+    for (let f in doc.facets) {
+      let fk = facetKey(f.name, f.value);
+      var bucket: HashSet<String> | null = null;
+      if (let (true, existing) = this.#facets.get(fk)) {
+        bucket = existing;
+      } else {
+        let created = new HashSet<String>();
+        this.#facets[fk] = created;
+        bucket = created;
+      }
+      bucket.add(doc.id);
+    }
+
+    for (let bl in doc.backlinks) {
+      let bk = backlinkKey(bl.kind, bl.target);
+      var bucket: HashSet<String> | null = null;
+      if (let (true, existing) = this.#backlinks.get(bk)) {
+        bucket = existing;
+      } else {
+        let created = new HashSet<String>();
+        this.#backlinks[bk] = created;
+        bucket = created;
+      }
+      bucket.add(doc.id);
+    }
+  }
+
+  /** Removes the document with `id`. Returns true if it was present. */
+  remove(id: String): boolean {
+    let found = this.#entries.get(id);
+    if (found is (false, _)) {
+      return false;
+    }
+    let entry = (found as (true, IndexedEntry))[1];
+    this.#entries.delete(id);
+    this.#totalWeightedLength -= entry.weightedLength;
+    if (this.#totalWeightedLength < 0.0) {
+      this.#totalWeightedLength = 0.0;
+    }
+
+    for (let token in entry.terms.keys()) {
+      if (let (true, bucket) = this.#postings.get(token)) {
+        bucket.delete(id);
+        if (bucket.size == 0) {
+          this.#postings.delete(token);
+        }
+      }
+    }
+    for (let f in entry.doc.facets) {
+      let fk = facetKey(f.name, f.value);
+      if (let (true, bucket) = this.#facets.get(fk)) {
+        bucket.delete(id);
+        if (bucket.size == 0) {
+          this.#facets.delete(fk);
+        }
+      }
+    }
+    for (let bl in entry.doc.backlinks) {
+      let bk = backlinkKey(bl.kind, bl.target);
+      if (let (true, bucket) = this.#backlinks.get(bk)) {
+        bucket.delete(id);
+        if (bucket.size == 0) {
+          this.#backlinks.delete(bk);
+        }
+      }
+    }
+    return true;
+  }
+
+  /** Returns documents carrying a backlink `(kind, target)`. */
+  backlinks(kind: String, target: String, limit: i32 = 50): GrowableArray<SearchDoc> {
+    let out = new GrowableArray<SearchDoc>();
+    let bk = backlinkKey(kind, target);
+    if (let (true, bucket) = this.#backlinks.get(bk)) {
+      for (let id in bucket) {
+        if (let (true, entry) = this.#entries.get(id)) {
+          out.push(entry.doc);
+          if (out.length >= limit) {
+            break;
+          }
+        }
+      }
+    }
+    sortDocsById(out);
+    return out;
+  }
+
+  /** Counts how many indexed documents have each value for facet `name`. */
+  facetCounts(name: String): HashMap<String, i32> {
+    let counts = new HashMap<String, i32>();
+    let prefix = `${name}\n`;
+    for (let {key, value} in this.#facets) {
+      if (key.startsWith(prefix)) {
+        let facetVal = key.sliceBytes(prefix.length, key.length);
+        counts[facetVal] = value.size;
+      }
+    }
+    return counts;
+  }
+
+  /** Searches indexed documents by BM25 text relevance and facet filters. */
+  search(query: SearchQuery): SearchResponse {
+    let totalDocs = this.#entries.size;
+    if (totalDocs == 0) {
+      return new SearchResponse(new GrowableArray<SearchHit>(), 0);
+    }
+    let trimmed = query.text.trim();
+    let qTokens = tokenize(trimmed);
+    let qLower = trimmed.asciiLowerCase();
+    let hasText = qTokens.length > 0;
+    let avgDl = if (this.#totalWeightedLength > 0.0) this.#totalWeightedLength / (totalDocs as f64) else 1.0;
+
+    // Collect candidate doc IDs.
+    let candidates = new HashSet<String>();
+    if (!hasText) {
+      for (let id in this.#entries.keys()) {
+        candidates.add(id);
+      }
+    } else {
+      for (let token in qTokens) {
+        if (let (true, bucket) = this.#postings.get(token)) {
+          for (let id in bucket) {
+            candidates.add(id);
+          }
+        }
+        // Prefix scan over vocabulary for partial identifiers (e.g. `burn` -> `burndown`).
+        if (token.length >= 2) {
+          for (let {key, value} in this.#postings) {
+            if (key != token && key.startsWith(token)) {
+              for (let id in value) {
+                candidates.add(id);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    let scored = new GrowableArray<SearchHit>();
+    let n = totalDocs as f64;
+    for (let id in candidates) {
+      let found = this.#entries.get(id);
+      if (found is (false, _)) {
+        continue;
+      }
+      let entry = (found as (true, IndexedEntry))[1];
+      let col = query.collection;
+      if (col != null && entry.doc.collection != col) {
+        continue;
+      }
+      if (!matchesFacets(entry.doc, query.facets)) {
+        continue;
+      }
+      var score = 0.0;
+      if (!hasText) {
+        score = 1.0;
+      } else {
+        for (let token in qTokens) {
+          if (let (true, tf) = entry.terms.get(token)) {
+            let df = if (let (true, b) = this.#postings.get(token)) b.size as f64 else 1.0;
+            let idf = log((n - df + 0.5) / (df + 0.5) + 1.0);
+            let denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (entry.weightedLength / avgDl));
+            score += idf * ((tf * (BM25_K1 + 1.0)) / denom);
+          } else if (token.length >= 2) {
+            // Partial prefix match against document terms.
+            for (let {key, value} in entry.terms) {
+              if (key.startsWith(token)) {
+                score += 0.5;
+                break;
+              }
+            }
+          }
+        }
+        if (qLower.length > 0) {
+          if (entry.titleLower == qLower || entry.idLower == qLower) {
+            score += 5.0;
+          } else if (entry.titleLower.contains(qLower)) {
+            score += 1.5;
+          }
+        }
+      }
+      if (score > 0.0) {
+        scored.push(new SearchHit(entry.doc, score));
+      }
+    }
+
+    sortHits(scored);
+    let total = scored.length;
+    let start = if (query.offset < 0) 0 else query.offset;
+    let maxHits = if (query.limit <= 0) 20 else query.limit;
+    let page = new GrowableArray<SearchHit>();
+    for (var i = start; i < total && page.length < maxHits; i += 1) {
+      page.push(scored[i]);
+    }
+    return new SearchResponse(page, total);
+  }
+}
+
+function matchesFacets(doc: SearchDoc, filters: Array<FacetFilter>): boolean {
+  for (let filter in filters) {
+    var matched = false;
+    for (let f in doc.facets) {
+      if (f.name == filter.name) {
+        if (filter.prefix) {
+          if (f.value.startsWith(filter.value)) {
+            matched = true;
+            break;
+          }
+        } else if (f.value == filter.value) {
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (!matched) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Insertion sort descending by score, tie-breaking ascending by doc ID. */
+function sortHits(hits: GrowableArray<SearchHit>): void {
+  for (var i = 1; i < hits.length; i += 1) {
+    let key = hits[i];
+    var j = i - 1;
+    while (j >= 0 && hitComesBefore(key, hits[j])) {
+      hits[j + 1] = hits[j];
+      j -= 1;
+    }
+    hits[j + 1] = key;
+  }
+}
+
+function hitComesBefore(a: SearchHit, b: SearchHit): boolean {
+  if (a.score > b.score) {
+    return true;
+  }
+  if (a.score < b.score) {
+    return false;
+  }
+  return compareAscii(a.doc.id, b.doc.id) < 0;
+}
+
+function sortDocsById(docs: GrowableArray<SearchDoc>): void {
+  for (var i = 1; i < docs.length; i += 1) {
+    let key = docs[i];
+    var j = i - 1;
+    while (j >= 0 && compareAscii(key.id, docs[j].id) < 0) {
+      docs[j + 1] = docs[j];
+      j -= 1;
+    }
+    docs[j + 1] = key;
+  }
+}
+
+function compareAscii(a: String, b: String): i32 {
+  let minLen = if (a.length < b.length) a.length else b.length;
+  for (var i = 0; i < minLen; i += 1) {
+    let diff = a.getByteAt(i) - b.getByteAt(i);
+    if (diff != 0) {
+      return diff;
+    }
+  }
+  return a.length - b.length;
+}

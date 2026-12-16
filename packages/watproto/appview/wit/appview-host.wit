@@ -1,0 +1,177 @@
+// Host-side WIT view matching packages/watproto/wit/appview.wit, verified at
+// build time with `--extension-wit ../wit/appview.wit`.
+package watproto:appview@0.1.0;
+
+interface index-store {
+  record row {
+    key: string,
+    sort-key: string,
+    payload: list<u8>,
+  }
+
+  resource index-store {
+    put-row: async func(table: string, row: row) -> result<_, string>;
+    get-row: async func(table: string, key: string) -> result<option<row>, string>;
+    delete-row: async func(table: string, key: string) -> result<_, string>;
+    query-range: async func(
+      table: string,
+      prefix: string,
+      cursor: option<string>,
+      limit: u32,
+    ) -> result<tuple<list<row>, option<string>>, string>;
+  }
+}
+
+interface repo-read {
+  record record-data {
+    repo: string,
+    collection: string,
+    rkey: string,
+    cid: string,
+    value-cbor: list<u8>,
+  }
+
+  record blob-data {
+    mime-type: string,
+    bytes: list<u8>,
+  }
+
+  resource repo-read {
+    get-record: async func(
+      repo: string,
+      collection: string,
+      rkey: string,
+    ) -> result<option<record-data>, string>;
+
+    list-records: async func(
+      repo: string,
+      collection: string,
+      cursor: option<string>,
+      limit: u32,
+    ) -> result<tuple<list<record-data>, option<string>>, string>;
+
+    get-blob: async func(
+      repo: string,
+      cid: string,
+    ) -> result<option<blob-data>, string>;
+  }
+}
+
+interface indexer {
+  record commit-op {
+    kind: string,
+    collection: string,
+    rkey: string,
+    cid: option<string>,
+    value-cbor: option<list<u8>>,
+  }
+
+  record commit-event {
+    seq: u64,
+    repo: string,
+    rev: string,
+    commit-cid: string,
+    time: string,
+    ops: list<commit-op>,
+  }
+
+  resource indexer {
+    collections: func() -> result<list<string>, string>;
+    ingest: async func(events: list<commit-event>) -> result<result<u64, string>, string>;
+    attach: static func(extension: u32) -> own<indexer>;
+  }
+}
+
+interface xrpc-handler {
+  record xrpc-param {
+    name: string,
+    value: string,
+  }
+
+  record xrpc-request {
+    method: string,
+    caller: option<string>,
+    params: list<xrpc-param>,
+    body: option<list<u8>>,
+    content-type: option<string>,
+  }
+
+  record xrpc-response {
+    status: u16,
+    content-type: string,
+    body: list<u8>,
+  }
+
+  record xrpc-error {
+    status: u16,
+    name: string,
+    message: string,
+  }
+
+  resource xrpc-handler {
+    methods: func() -> result<list<string>, string>;
+    handle: async func(req: xrpc-request) -> result<result<xrpc-response, xrpc-error>, string>;
+    attach: static func(extension: u32) -> own<xrpc-handler>;
+  }
+}
+
+interface deriver {
+  record derive-input {
+    repo: string,
+    collection: string,
+    rkey: string,
+    cid: string,
+    value-cbor: list<u8>,
+    format-version: string,
+  }
+
+  record derived-artifact {
+    content-type: string,
+    body: list<u8>,
+  }
+
+  resource deriver {
+    collections: func() -> result<list<string>, string>;
+    derive: async func(input: derive-input) -> result<result<option<derived-artifact>, string>, string>;
+    attach: static func(extension: u32) -> own<deriver>;
+  }
+}
+
+interface plugins {
+  use index-store.{index-store};
+  use repo-read.{repo-read};
+
+  resource appview-indexer {
+    index-store: func() -> own<index-store>;
+    repo-read: func() -> own<repo-read>;
+    create: static func(token: u32) -> own<appview-indexer>;
+  }
+
+  resource appview-xrpc {
+    index-store: func() -> own<index-store>;
+    repo-read: func() -> own<repo-read>;
+    create: static func(token: u32) -> own<appview-xrpc>;
+  }
+
+  resource appview-deriver {
+    repo-read: func() -> own<repo-read>;
+    create: static func(token: u32) -> own<appview-deriver>;
+  }
+}
+
+world appview-host {
+  import wasi:cli/environment@0.3.0;
+  import wasi:cli/stdout@0.3.0;
+  import wasi:cli/stderr@0.3.0;
+  import wasi:clocks/monotonic-clock@0.3.0;
+  import wasi:clocks/system-clock@0.3.0;
+  import wasi:random/random@0.3.0;
+  import zena:host/extensions@1.0.0;
+  import indexer;
+  import xrpc-handler;
+  import deriver;
+  export index-store;
+  export repo-read;
+  export plugins;
+  export main: async func();
+}

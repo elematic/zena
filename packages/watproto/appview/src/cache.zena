@@ -1,0 +1,145 @@
+/**
+ * Record, blob, and derived-artifact caches for `watproto/appview`.
+ */
+
+import {Future} from 'zena:async';
+import {HashMap} from 'zena:collections';
+import {Cid} from 'atproto/cid';
+import {Pds} from 'pds/pds';
+
+/** A cached repository record with raw DAG-CBOR bytes. */
+export final class CachedRecord {
+  repo: String;
+  collection: String;
+  rkey: String;
+  cid: String;
+  valueCbor: FixedArray<u8>;
+
+  new(this.repo, this.collection, this.rkey, this.cid, this.valueCbor);
+}
+
+/** A cached blob payload. */
+export final class CachedBlob {
+  mimeType: String;
+  bytes: FixedArray<u8>;
+
+  new(this.mimeType, this.bytes);
+}
+
+/** A cached derived artifact produced by an `appview-deriver` plugin. */
+export final class DerivedArtifact {
+  contentType: String;
+  body: FixedArray<u8>;
+
+  new(this.contentType, this.body);
+}
+
+/**
+ * Content-addressed cache of derived artifacts keyed by
+ * `(pluginId, recordCid, formatVersion)`.
+ */
+export final class DerivedCache {
+  #entries = new HashMap<String, DerivedArtifact>();
+
+  size: i32 {
+    get { return this.#entries.size; }
+  }
+
+  #key(pluginId: String, recordCid: String, formatVersion: String): String {
+    return `${pluginId}\n${recordCid}\n${formatVersion}`;
+  }
+
+  get(pluginId: String, recordCid: String, formatVersion: String): DerivedArtifact | null {
+    if (let (true, found) = this.#entries.get(this.#key(pluginId, recordCid, formatVersion))) {
+      return found;
+    }
+    return null;
+  }
+
+  put(pluginId: String, recordCid: String, formatVersion: String, artifact: DerivedArtifact): void {
+    this.#entries[this.#key(pluginId, recordCid, formatVersion)] = artifact;
+  }
+}
+
+/**
+ * Reads records and blobs from an optional in-process `Pds` and caches them in
+ * memory so AppView plugins avoid redundant origin reads.
+ */
+export final class RecordCache {
+  #pds: Pds | null;
+  #records = new HashMap<String, CachedRecord>();
+
+  new(this.#pds = null);
+
+  #recordKey(repo: String, collection: String, rkey: String): String {
+    return `${repo}/${collection}/${rkey}`;
+  }
+
+  /** Inserts or updates a record directly in the cache (for example, on commit). */
+  putRecord(record: CachedRecord): void {
+    this.#records[this.#recordKey(record.repo, record.collection, record.rkey)] = record;
+  }
+
+  /** Removes a deleted record from the cache. */
+  deleteRecord(repo: String, collection: String, rkey: String): void {
+    this.#records.delete(this.#recordKey(repo, collection, rkey));
+  }
+
+  async getRecord(repo: String, collection: String, rkey: String): Future<CachedRecord | null> {
+    let key = this.#recordKey(repo, collection, rkey);
+    if (let (true, cached) = this.#records.get(key)) {
+      return cached;
+    }
+    let pds = this.#pds;
+    if (pds == null) {
+      return null;
+    }
+    let store = pds.storage.store(repo);
+    let cid = await store.getRecord(collection, rkey);
+    if (cid == null) {
+      return null;
+    }
+    let bytes = await store.getBlock(cid);
+    if (bytes == null) {
+      return null;
+    }
+    let rec = new CachedRecord(repo, collection, rkey, cid.toString(), bytes);
+    this.#records[key] = rec;
+    return rec;
+  }
+
+  async listRecords(repo: String, collection: String, cursor: String | null, limit: i32)
+      : Future<(GrowableArray<CachedRecord>, String | null)> {
+    let out = new GrowableArray<CachedRecord>();
+    let pds = this.#pds;
+    if (pds != null) {
+      let maxRows = if (limit <= 0) 50 else limit;
+      let store = pds.storage.store(repo);
+      let page = await store.listRecords(collection, cursor, maxRows, false);
+      for (let entry in page) {
+        let bytes = await store.getBlock(entry.cid);
+        if (bytes != null) {
+          let rec = new CachedRecord(repo, collection, entry.rkey, entry.cid.toString(), bytes);
+          this.#records[this.#recordKey(repo, collection, entry.rkey)] = rec;
+          out.push(rec);
+        }
+      }
+      let next = if (page.length == maxRows) page[page.length - 1].rkey else null;
+      return (out, next);
+    }
+    return (out, null);
+  }
+
+  async getBlob(repo: String, cidText: String): Future<CachedBlob | null> {
+    let pds = this.#pds;
+    if (pds == null) {
+      return null;
+    }
+    let cid = Cid.parse(cidText);
+    let stored = await pds.storage.store(repo).getBlob(cid);
+    if (stored == null) {
+      return null;
+    }
+    return new CachedBlob(stored.mimeType, stored.bytes);
+  }
+}

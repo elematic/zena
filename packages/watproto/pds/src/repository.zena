@@ -28,6 +28,7 @@ import {MstNode, buildMst, compareKeys, decodeNode} from 'atproto/mst';
 import {decodeCommit, signCommit} from 'atproto/repo';
 import {isValidNsid, isValidRecordKey} from 'atproto/syntax';
 import {TidClock, tidMicros} from 'atproto/tid';
+import {PolicyWriteOp, WritePolicy} from './policy.zena';
 import {Account, AccountStore, Head, RecordChange, RecordEntry, sortRecordEntries} from './storage.zena';
 
 /** How many times a write is tried while other writes keep moving the head. */
@@ -38,7 +39,7 @@ export class RepositoryError extends Error {
   /** Such as `InvalidRequest` or `RecordNotFound`. */
   error: String;
 
-  new(error: String, message: String) : error = error, super(message);
+  new(this.error, message: String) : super(message);
 }
 
 /**
@@ -69,11 +70,12 @@ export final class Repository {
   #listeners: GrowableArray<CommitListener>;
   /** Which collections the account may hold beyond what its kind allows, or null for any its kind does. */
   #allows: ((collection: String) => boolean) | null;
+  #policies: GrowableArray<WritePolicy>;
 
-  new(account: Account, store: AccountStore, clock: TidClock,
-      listeners: GrowableArray<CommitListener> = new GrowableArray<CommitListener>(),
-      allows: ((collection: String) => boolean) | null = null)
-      : #account = account, #store = store, #clock = clock, #listeners = listeners, #allows = allows;
+  new(this.#account, this.#store, this.#clock,
+      this.#listeners = new GrowableArray<CommitListener>(),
+      this.#allows = null,
+      this.#policies = new GrowableArray<WritePolicy>());
 
   /**
    * Writes the repository's first commit, of an empty tree, unless it has
@@ -99,11 +101,12 @@ export final class Repository {
    * exists, or updates or deletes one that does not; nothing is written
    * then.
    */
-  async applyWrites(writes: Array<Write>, nowMicros: i64): Future<Head> {
+  async applyWrites(writes: Array<Write>, nowMicros: i64, actor: String | null = null): Future<Head> {
+    let who = actor ?? this.#account.manager ?? this.#account.did;
     for (var attempt = 0; attempt < COMMIT_ATTEMPTS; attempt += 1) {
       let previous = await this.#store.getHead();
       let blocks = new BlockMap();
-      let changes = await this.#changes(writes, blocks);
+      let changes = await this.#changes(writes, blocks, who);
       let head = await this.#commit(previous, blocks, changes, nowMicros);
       if (head != null) {
         for (let listener in this.#listeners) {
@@ -119,7 +122,7 @@ export final class Repository {
    * The changes `writes` make to the record index, checked against it, with
    * each new record's block added to `blocks`.
    */
-  async #changes(writes: Array<Write>, blocks: BlockMap): Future<GrowableArray<RecordChange>> {
+  async #changes(writes: Array<Write>, blocks: BlockMap, actor: String): Future<GrowableArray<RecordChange>> {
     let changes = new GrowableArray<RecordChange>();
     // A record created and then deleted in the same batch, say, is checked
     // against the batch's own earlier writes.
@@ -151,25 +154,36 @@ export final class Repository {
           if (exists) {
             throw new RepositoryError('InvalidRequest', `${key} already exists`);
           }
-          changes.push(new RecordChange(collection, rkey, addRecord(blocks, collection, record)));
+          let cid = addRecord(blocks, collection, record);
+          await this.#checkPolicies(actor, new PolicyWriteOp('create', collection, rkey, cid.toString(), blocks.get(cid)));
+          changes.push(new RecordChange(collection, rkey, cid, false));
           pending[key] = true;
         }
         case UpdateRecord {record}: {
           if (!exists) {
             throw new RepositoryError('RecordNotFound', `${key} does not exist`);
           }
-          changes.push(new RecordChange(collection, rkey, addRecord(blocks, collection, record)));
+          let cid = addRecord(blocks, collection, record);
+          await this.#checkPolicies(actor, new PolicyWriteOp('update', collection, rkey, cid.toString(), blocks.get(cid)));
+          changes.push(new RecordChange(collection, rkey, cid, true));
         }
         case DeleteRecord {}: {
           if (!exists) {
             throw new RepositoryError('RecordNotFound', `${key} does not exist`);
           }
-          changes.push(new RecordChange(collection, rkey, null));
+          await this.#checkPolicies(actor, new PolicyWriteOp('delete', collection, rkey, current?.toString(), null));
+          changes.push(new RecordChange(collection, rkey, null, true));
           pending[key] = false;
         }
       }
     }
     return changes;
+  }
+
+  async #checkPolicies(actor: String, op: PolicyWriteOp): Future<void> {
+    for (let policy in this.#policies) {
+      await policy.checkWrite(this.#account.did, actor, op);
+    }
   }
 
   /**

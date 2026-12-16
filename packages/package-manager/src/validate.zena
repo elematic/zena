@@ -24,7 +24,7 @@ import {IdentityResolver} from 'atproto/identity';
 import {SourceFile, unpackSource} from './archive.zena';
 import {PublishedFiles} from './files.zena';
 import {Manifest, readManifest} from './manifest.zena';
-import {Dependency, Release, SOURCE, isValidLicenseExpression} from './records.zena';
+import {COMPONENT, Dependency, Release, SOURCE, isValidLicenseExpression} from './records.zena';
 import {Version} from 'zena-lang:semver';
 import {listVersions} from './registry.zena';
 import {Versions} from './resolve.zena';
@@ -33,12 +33,18 @@ import {MANIFEST} from './workspace.zena';
 /** The MIME type of a source archive, a CAR file. */
 export let SOURCE_MIME_TYPE = 'application/vnd.ipld.car';
 
+/** The MIME type of a WebAssembly component or core module. */
+export let COMPONENT_MIME_TYPE = 'application/wasm';
+
+/** The MIME type of a component's WIT text blob. */
+export let WIT_MIME_TYPE = 'text/plain';
+
 /**
  * The MIME types an artifact's blobs have: a source archive, a component
  * or core module, a component's WIT, and the parts of a large artifact
  * (package-manager.md, "Large artifacts").
  */
-export let ARTIFACT_MIME_TYPES: Array<String> = [SOURCE_MIME_TYPE, 'application/wasm', 'text/plain',
+export let ARTIFACT_MIME_TYPES: Array<String> = [SOURCE_MIME_TYPE, COMPONENT_MIME_TYPE, WIT_MIME_TYPE,
     'application/octet-stream'];
 
 /**
@@ -276,4 +282,82 @@ export async function validateRelease(release: Release, did: String, source: Fix
     problems.push(problem);
   }
   return problems;
+}
+
+/**
+ * The problems with `release`'s `component` artifact against its Wasm binary
+ * `binary` and optional WIT text bytes `witText`, without requiring a Zena
+ * `source` archive.
+ */
+export function checkComponent(release: Release, binary: FixedArray<u8>,
+    witText: FixedArray<u8> | null = null): GrowableArray<String> {
+  let problems = new GrowableArray<String>();
+  let version = release.version.toString();
+  let artifact = release.artifact(COMPONENT);
+  if (artifact == null) {
+    problems.push(`release ${version} has no component artifact`);
+    return problems;
+  }
+  if (artifact.size != binary.length as i64) {
+    problems.push(`the component artifact is ${artifact.size} bytes, but the binary is ${binary.length}`);
+  }
+  if (!Cid.forBlob(binary).equals(artifact.cid)) {
+    problems.push(`the binary is not the component artifact ${artifact.cid.toString()}`);
+  }
+  let blob = artifact.blob;
+  if (blob != null && blob.mimeType != COMPONENT_MIME_TYPE) {
+    problems.push(`the component artifact is ${blob.mimeType}, not ${COMPONENT_MIME_TYPE}`);
+  }
+  if (!isWasmComponentHeader(binary)) {
+    problems.push(`the component binary does not begin with a WebAssembly component header`);
+  }
+  let world = artifact.world;
+  if (world == null || world.trim() == '') {
+    problems.push(`release ${version}'s component artifact names no WIT world`);
+  }
+  let wit = artifact.wit;
+  if (wit == null) {
+    problems.push(`release ${version}'s component artifact has no WIT blob`);
+  } else if (witText != null) {
+    let bytes = witText;
+    if (wit.size != bytes.length as i64) {
+      problems.push(`the component WIT blob is ${wit.size} bytes, but the WIT text is ${bytes.length}`);
+    }
+    if (!Cid.forBlob(bytes).equals(wit.cid)) {
+      problems.push(`the WIT text does not match ${wit.cid.toString()}`);
+    }
+    if (wit.mimeType != WIT_MIME_TYPE) {
+      problems.push(`the component WIT blob is ${wit.mimeType}, not ${WIT_MIME_TYPE}`);
+    }
+  }
+  return problems;
+}
+
+/**
+ * Validates a component-only release (no Zena `source` archive required):
+ * checks its `component` artifact and all declared dependencies.
+ */
+export async function validateComponentRelease(release: Release, binary: FixedArray<u8>,
+    witText: FixedArray<u8> | null, resolver: IdentityResolver,
+    explain: boolean = true): Future<GrowableArray<String>> {
+  let problems = checkComponent(release, binary, witText);
+  for (let problem in await checkDependencies(release.dependencies, resolver, explain)) {
+    problems.push(problem);
+  }
+  return problems;
+}
+
+/** Whether `bytes` begins with `\0asm` and the Component Model version/layer (`0d 00 01 00`). */
+function isWasmComponentHeader(bytes: FixedArray<u8>): boolean {
+  if (bytes.length < 8) {
+    return false;
+  }
+  return bytes[0] == (0x00 as u8)
+      && bytes[1] == (0x61 as u8)
+      && bytes[2] == (0x73 as u8)
+      && bytes[3] == (0x6d as u8)
+      && bytes[4] == (0x0d as u8)
+      && bytes[5] == (0x00 as u8)
+      && bytes[6] == (0x01 as u8)
+      && bytes[7] == (0x00 as u8);
 }

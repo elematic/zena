@@ -42,6 +42,9 @@ const NOT_LINTED = [
   // how a constructor is written: a field given by an initializer or by
   // a `this.` parameter, a constructor with a clause and nothing else.
   /^packages\/verifier\/test-files\//,
+  // Component-model extension fixtures compiled with `--wit` and `--world`;
+  // `zena lint` cannot resolve their WIT imports without a world.
+  /^packages\/watproto\/[^/]+\/test\/fixtures\//,
 ];
 const SUBJECT = /^(\[[a-z0-9][a-z0-9.-]*\])+ \S/;
 

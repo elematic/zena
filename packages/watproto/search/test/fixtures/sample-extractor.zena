@@ -1,0 +1,57 @@
+// Sample watproto:search/extractor Wasm component that extracts searchable
+// documents, facets, and backlinks from raw DAG-CBOR AT Protocol records.
+import {Future} from 'zena:async';
+import {Result} from 'zena:core';
+import {decodeCbor} from 'atproto/cbor';
+import {MapValue, stringField} from 'atproto/data';
+import {
+  Backlink, ExtractOp, ExtractResult, Facet, SearchDoc, TextField,
+} from 'watproto:search/extractor';
+
+export function collections(): Array<String> {
+  return ['dev.lattice.pkg.profile'];
+}
+
+export async function extract(ops: Array<ExtractOp>): Future<Result<ExtractResult, String>> {
+  let upserts = new GrowableArray<SearchDoc>();
+  let deletes = new GrowableArray<String>();
+  for (let op in ops) {
+    let docId = `${op.repo}/${op.collection}/${op.rkey}`;
+    if (op.kind == 'delete') {
+      deletes.push(docId);
+      continue;
+    }
+    let raw = op.valueCbor;
+    if (raw is (false, _)) {
+      continue;
+    }
+    let val = decodeCbor((raw as (true, FixedArray<u8>))[1]);
+    if (!(val is MapValue)) {
+      continue;
+    }
+    let name = stringField(val, 'name') ?? op.rkey;
+    let desc = stringField(val, 'description') ?? '';
+    let category = stringField(val, 'category') ?? '';
+    let forkedFrom = stringField(val, 'forkedFromDid');
+
+    let fields = new GrowableArray<TextField>();
+    fields.push(new TextField('name', name, 3.0 as f32));
+    if (desc.length > 0) {
+      fields.push(new TextField('description', desc, 1.5 as f32));
+    }
+
+    let facets = new GrowableArray<Facet>();
+    if (category.length > 0) {
+      facets.push(new Facet('category', category));
+    }
+
+    let backlinks = new GrowableArray<Backlink>();
+    if (forkedFrom != null) {
+      backlinks.push(new Backlink('fork', forkedFrom as String));
+    }
+
+    let uri = `at://${op.repo}/${op.collection}/${op.rkey}`;
+    upserts.push(new SearchDoc(docId, uri, op.repo, op.collection, op.rkey, name, fields, facets, backlinks, '{}'));
+  }
+  return (true, new ExtractResult(upserts, deletes));
+}

@@ -1,0 +1,154 @@
+// Extension-side WIT interfaces for Wasm-extensible AT Protocol AppViews.
+// Designed in docs/design/atproto/infrastructure.md.
+//
+// Uses batched list<commit-event> and list<u8> payloads so plugins run under
+// zena:extensions today; streaming variants can be added once stream<T>
+// bridging lands in zena-runtime.
+package watproto:appview@0.1.0;
+
+interface index-store {
+  record row {
+    key: string,
+    sort-key: string,
+    payload: list<u8>,
+  }
+
+  put-row: async func(table: string, row: row) -> result<_, string>;
+  get-row: async func(table: string, key: string) -> result<option<row>, string>;
+  delete-row: async func(table: string, key: string) -> result<_, string>;
+  query-range: async func(
+    table: string,
+    prefix: string,
+    cursor: option<string>,
+    limit: u32,
+  ) -> result<tuple<list<row>, option<string>>, string>;
+}
+
+interface repo-read {
+  record record-data {
+    repo: string,
+    collection: string,
+    rkey: string,
+    cid: string,
+    value-cbor: list<u8>,
+  }
+
+  record blob-data {
+    mime-type: string,
+    bytes: list<u8>,
+  }
+
+  get-record: async func(
+    repo: string,
+    collection: string,
+    rkey: string,
+  ) -> result<option<record-data>, string>;
+
+  list-records: async func(
+    repo: string,
+    collection: string,
+    cursor: option<string>,
+    limit: u32,
+  ) -> result<tuple<list<record-data>, option<string>>, string>;
+
+  get-blob: async func(
+    repo: string,
+    cid: string,
+  ) -> result<option<blob-data>, string>;
+}
+
+interface indexer {
+  record commit-op {
+    /// "create", "update", or "delete".
+    kind: string,
+    collection: string,
+    rkey: string,
+    cid: option<string>,
+    value-cbor: option<list<u8>>,
+  }
+
+  record commit-event {
+    seq: u64,
+    repo: string,
+    rev: string,
+    commit-cid: string,
+    time: string,
+    ops: list<commit-op>,
+  }
+
+  /// Collections (exact NSID or trailing-dot prefix) this indexer handles.
+  collections: func() -> list<string>;
+
+  /// Process a batch of commit events, returning the last processed seq.
+  ingest: async func(events: list<commit-event>) -> result<u64, string>;
+}
+
+interface xrpc-handler {
+  record xrpc-param {
+    name: string,
+    value: string,
+  }
+
+  record xrpc-request {
+    method: string,
+    caller: option<string>,
+    params: list<xrpc-param>,
+    body: option<list<u8>>,
+    content-type: option<string>,
+  }
+
+  record xrpc-response {
+    status: u16,
+    content-type: string,
+    body: list<u8>,
+  }
+
+  record xrpc-error {
+    status: u16,
+    name: string,
+    message: string,
+  }
+
+  /// XRPC method NSIDs this handler serves.
+  methods: func() -> list<string>;
+
+  handle: async func(req: xrpc-request) -> result<xrpc-response, xrpc-error>;
+}
+
+interface deriver {
+  record derive-input {
+    repo: string,
+    collection: string,
+    rkey: string,
+    cid: string,
+    value-cbor: list<u8>,
+    format-version: string,
+  }
+
+  record derived-artifact {
+    content-type: string,
+    body: list<u8>,
+  }
+
+  /// Collections this deriver produces derived artifacts for.
+  collections: func() -> list<string>;
+
+  derive: async func(input: derive-input) -> result<option<derived-artifact>, string>;
+}
+
+world appview-indexer {
+  import index-store;
+  import repo-read;
+  export indexer;
+}
+
+world appview-xrpc {
+  import index-store;
+  import repo-read;
+  export xrpc-handler;
+}
+
+world appview-deriver {
+  import repo-read;
+  export deriver;
+}
