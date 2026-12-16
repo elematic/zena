@@ -1,0 +1,38 @@
+// Sample watproto:appview/appview-xrpc Wasm component: serves
+// `dev.lattice.registry.listProfiles` by querying the host's `index-store`.
+import {Future} from 'zena:async';
+import {Option, Result, none} from 'zena:core';
+import {StringBuilder} from 'zena:core';
+import {Row, queryRange} from 'watproto:appview/index-store';
+import {XrpcError, XrpcRequest, XrpcResponse} from 'watproto:appview/xrpc-handler';
+
+export function methods(): Array<String> {
+  return ['dev.lattice.registry.listProfiles'];
+}
+
+export async function handle(req: XrpcRequest): Future<Result<XrpcResponse, XrpcError>> {
+  if (req.method != 'dev.lattice.registry.listProfiles') {
+    return (false, new XrpcError(404 as u16, 'MethodNotImplemented', `unknown method ${req.method}`));
+  }
+  var prefix = '';
+  for (let p in req.params) {
+    if (p.name == 'prefix') {
+      prefix = p.value;
+    }
+  }
+  let res = await queryRange('profiles', prefix, none, 50 as u32);
+  if (res is (false, String)) {
+    return (false, new XrpcError(500 as u16, 'StoreError', res[1]));
+  }
+  let (rows, _) = (res as (true, (Array<Row>, Option<String>)))[1];
+  let sb = new StringBuilder();
+  sb.append('{"profiles":[');
+  for (var i = 0; i < rows.length; i += 1) {
+    if (i > 0) {
+      sb.append(',');
+    }
+    sb.append(String.fromBytes(rows[i].payload as ByteArray));
+  }
+  sb.append(']}');
+  return (true, new XrpcResponse(200 as u16, 'application/json', sb.toString().toBytes()));
+}

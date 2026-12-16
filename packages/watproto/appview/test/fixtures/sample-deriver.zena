@@ -1,0 +1,28 @@
+// Sample watproto:appview/appview-deriver Wasm component: derives a plain-text
+// summary card from a `dev.lattice.pkg.profile` record using `repo-read`.
+import {Future} from 'zena:async';
+import {Option, Result, none, some} from 'zena:core';
+import {decodeCbor} from 'atproto/cbor';
+import {MapValue, stringField} from 'atproto/data';
+import {getRecord} from 'watproto:appview/repo-read';
+import {DeriveInput, DerivedArtifact} from 'watproto:appview/deriver';
+
+export function collections(): Array<String> {
+  return ['dev.lattice.pkg.profile'];
+}
+
+export async function derive(input: DeriveInput): Future<Result<Option<DerivedArtifact>, String>> {
+  // Confirm `repo-read` callback reaches the host's record cache.
+  let fetched = await getRecord(input.repo, input.collection, input.rkey);
+  if (fetched is (false, String)) {
+    return (false, fetched[1]);
+  }
+  let val = decodeCbor(input.valueCbor);
+  if (!(val is MapValue)) {
+    return (true, none);
+  }
+  let name = stringField(val, 'name') ?? input.rkey;
+  let desc = stringField(val, 'description') ?? '';
+  let text = `# ${name} (${input.formatVersion})\n${desc}`;
+  return (true, some(new DerivedArtifact('text/markdown', text.toBytes())));
+}

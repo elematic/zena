@@ -1,0 +1,91 @@
+/**
+ * Reusable AT Protocol AppView host container and routing helpers.
+ */
+
+import {Future} from 'zena:async';
+import {HashMap} from 'zena:collections';
+import {Pds} from 'pds/pds';
+import {CommitEvent} from 'pds/policy';
+import {CachedRecord, DerivedCache, RecordCache} from './cache.zena';
+import {IndexStore, MemoryIndexStore, ScopedIndexStore} from './store.zena';
+
+/**
+ * Returns true if `collection` matches any pattern in `patterns`.
+ * A pattern ending in `.` matches as a prefix; otherwise it matches exactly.
+ */
+export function collectionMatches(patterns: Array<String>, collection: String): boolean {
+  for (let pattern in patterns) {
+    if (pattern == '*' || pattern == collection) {
+      return true;
+    }
+    if (pattern.endsWith('.') && collection.startsWith(pattern)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Filters `events` to only ops whose collection matches `patterns`.
+ */
+export function filterCommitEvents(events: Array<CommitEvent>, patterns: Array<String>): GrowableArray<CommitEvent> {
+  let out = new GrowableArray<CommitEvent>();
+  for (let event in events) {
+    var matched = false;
+    for (let op in event.ops) {
+      if (collectionMatches(patterns, op.collection)) {
+        matched = true;
+        break;
+      }
+    }
+    if (matched) {
+      out.push(event);
+    }
+  }
+  return out;
+}
+
+/**
+ * Core AppView host state shared across indexer, XRPC, and deriver plugins.
+ */
+export final class AppViewHost {
+  indexStore: IndexStore;
+  records: RecordCache;
+  derived = new DerivedCache();
+  #cursors = new HashMap<String, u64>();
+
+  new(this.indexStore = new MemoryIndexStore(), pds: Pds | null = null)
+      : records = new RecordCache(pds);
+
+  /** Returns an isolated `IndexStore` scoped to `pluginId`. */
+  scopedStore(pluginId: String): ScopedIndexStore {
+    return new ScopedIndexStore(this.indexStore, pluginId);
+  }
+
+  /** Last ingested commit sequence number for `pluginId`, or 0. */
+  cursorOf(pluginId: String): u64 {
+    return this.#cursors.get(pluginId) ?? (0 as u64);
+  }
+
+  /** Updates the ingested commit cursor for `pluginId`. */
+  setCursor(pluginId: String, seq: u64): void {
+    this.#cursors[pluginId] = seq;
+  }
+
+  /** Updates the in-memory record cache from committed events. */
+  applyCommitToCache(event: CommitEvent): void {
+    for (let op in event.ops) {
+      if (op.kind == 'delete') {
+        this.records.deleteRecord(event.repo, op.collection, op.rkey);
+      } else if (op.cid != null && op.valueCbor != null) {
+        this.records.putRecord(new CachedRecord(
+          event.repo,
+          op.collection,
+          op.rkey,
+          op.cid as String,
+          op.valueCbor as FixedArray<u8>
+        ));
+      }
+    }
+  }
+}

@@ -10,9 +10,12 @@ import {HashMap} from 'zena:collections';
 import {Cid} from 'atproto/cid';
 import {BlobRef} from 'atproto/data';
 import {packSource} from 'package-manager/archive';
-import {Artifact, Dependency, Release, SOURCE, Retraction} from 'package-manager/records';
+import {Artifact, COMPONENT, Dependency, Release, SOURCE, Retraction} from 'package-manager/records';
 import {FakeAccount, FakePds} from 'package-manager/testing/fake-pds';
-import {SOURCE_MIME_TYPE, checkDependencies, checkSource, validateRelease} from 'package-manager/validate';
+import {
+  COMPONENT_MIME_TYPE, SOURCE_MIME_TYPE, WIT_MIME_TYPE, checkComponent, checkDependencies, checkSource,
+  validateComponentRelease, validateRelease
+} from 'package-manager/validate';
 import {Range, Version} from 'zena-lang:semver';
 
 let PACKAGE = 'did:plc:routerrouterrouterrouter';
@@ -221,6 +224,40 @@ export let tests = suite('package-manager/validate', () => {
     nowhere.push(new Dependency('did:plc:nowherenowherenowherenow', Range.parse('1.0.0'), 'nowhere'));
     let unknown = await checkDependencies(nowhere, resolver, false);
     isTrue(has(unknown, 'its DID does not resolve') && !has(unknown, 'http'), lines(unknown));
+    pds.close();
+  });
+
+  test('validates component-only releases without requiring a Zena source archive', async (ctx): Future<void> => {
+    let wasmHeader = new FixedArray<u8>(8, 0 as u8);
+    wasmHeader[0] = 0x00 as u8;
+    wasmHeader[1] = 0x61 as u8;
+    wasmHeader[2] = 0x73 as u8;
+    wasmHeader[3] = 0x6d as u8;
+    wasmHeader[4] = 0x0d as u8;
+    wasmHeader[5] = 0x00 as u8;
+    wasmHeader[6] = 0x01 as u8;
+    wasmHeader[7] = 0x00 as u8;
+    let witBytes = 'package test:chart@0.1.0;\nworld chart {}\n'.toBytes();
+    let wasmBlob = new BlobRef(Cid.forBlob(wasmHeader), COMPONENT_MIME_TYPE, wasmHeader.length as i64);
+    let witBlob = new BlobRef(Cid.forBlob(witBytes), WIT_MIME_TYPE, witBytes.length as i64);
+    let componentRelease = new Release(
+      Version.parse('0.1.0'),
+      '2026-12-16T00:00:00.000Z',
+      new FixedArray<Artifact>(1, Artifact.whole(COMPONENT, wasmBlob, 'test:chart/chart@0.1.0', witBlob)),
+      new FixedArray<Dependency>(0, new Dependency('', Range.parse('0.0.0'), '')),
+      Version.parse('0.1.0')
+    );
+
+    equal(checkComponent(componentRelease, wasmHeader, witBytes).length, 0);
+
+    let badBytes = 'not-wasm!!'.toBytes();
+    let problems = checkComponent(componentRelease, badBytes, witBytes);
+    isTrue(has(problems, 'component header') && has(problems, 'not the component artifact'), lines(problems));
+
+    let pds = new FakePds();
+    pds.start();
+    let resolver = pds.resolver();
+    equal((await validateComponentRelease(componentRelease, wasmHeader, witBytes, resolver)).length, 0);
     pds.close();
   });
 });

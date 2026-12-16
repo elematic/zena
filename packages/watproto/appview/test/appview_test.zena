@@ -1,0 +1,79 @@
+/**
+ * Tests for `watproto/appview`: scoped index storage, derived artifact cache,
+ * collection matching, and compiled Wasm indexer/XRPC/deriver plugins via
+ * `zena:extensions`.
+ */
+import {suite, test} from 'zena:test';
+import {equal, isNull, isTrue} from 'zena:assert';
+import {checkExtension} from 'zena:extensions';
+import {RunOutcome, runModule} from 'zena:wasm';
+import {DerivedArtifact, DerivedCache} from '../src/cache.zena';
+import {collectionMatches} from '../src/host.zena';
+import {IndexRow, MemoryIndexStore, ScopedIndexStore} from '../src/store.zena';
+
+let fixtures = 'packages/watproto/appview/test/fixtures';
+
+export let tests = suite('watproto/appview', () => {
+  test('ScopedIndexStore isolates tables per plugin and supports prefix + cursor pagination', async () => {
+    let base = new MemoryIndexStore();
+    let a = new ScopedIndexStore(base, 'plugin-a');
+    let b = new ScopedIndexStore(base, 'plugin-b');
+
+    await a.putRow('pkgs', new IndexRow('k1', 'alpha', '1'.toBytes()));
+    await a.putRow('pkgs', new IndexRow('k2', 'alpha-two', '2'.toBytes()));
+    await a.putRow('pkgs', new IndexRow('k3', 'beta', '3'.toBytes()));
+    await b.putRow('pkgs', new IndexRow('k1', 'alpha', 'other'.toBytes()));
+
+    let rowB = await b.getRow('pkgs', 'k1');
+    isTrue(rowB != null, 'plugin-b row present');
+    equal(String.fromBytes((rowB as IndexRow).payload as ByteArray), 'other');
+
+    let (page1, cursor1) = await a.queryRange('pkgs', 'alpha', null, 1);
+    equal(page1.length, 1);
+    equal(page1[0].key, 'k1');
+    isTrue(cursor1 != null, 'next cursor returned');
+
+    let (page2, cursor2) = await a.queryRange('pkgs', 'alpha', cursor1, 5);
+    equal(page2.length, 1);
+    equal(page2[0].key, 'k2');
+    isNull(cursor2);
+  });
+
+  test('DerivedCache keys by plugin, CID, and format version', () => {
+    let cache = new DerivedCache();
+    cache.put('wit-docs', 'bafy1', 'v1', new DerivedArtifact('text/markdown', 'hi'.toBytes()));
+    isTrue(cache.get('wit-docs', 'bafy1', 'v1') != null);
+    isNull(cache.get('wit-docs', 'bafy1', 'v2'));
+    isNull(cache.get('other', 'bafy1', 'v1'));
+    equal(cache.size, 1);
+  });
+
+  test('collectionMatches supports exact NSIDs, trailing-dot prefixes, and wildcard', () => {
+    isTrue(collectionMatches(['dev.lattice.pkg.'], 'dev.lattice.pkg.release'));
+    isTrue(!collectionMatches(['dev.lattice.pkg.'], 'dev.zena-lang.package.release'));
+    isTrue(collectionMatches(['dev.lattice.pkg.profile'], 'dev.lattice.pkg.profile'));
+    isTrue(collectionMatches(['*'], 'anything.here'));
+  });
+
+  test('all three AppView Wasm plugin fixtures satisfy watproto:appview worlds', () => {
+    let idxProblems = checkExtension(`${fixtures}/sample-indexer.wasm`, 'packages/watproto/wit/appview.wit', 'appview-indexer');
+    equal(idxProblems.length, 0, if (idxProblems.length > 0) idxProblems[0] else '');
+    let xrpcProblems = checkExtension(`${fixtures}/sample-xrpc.wasm`, 'packages/watproto/wit/appview.wit', 'appview-xrpc');
+    equal(xrpcProblems.length, 0, if (xrpcProblems.length > 0) xrpcProblems[0] else '');
+    let derProblems = checkExtension(`${fixtures}/sample-deriver.wasm`, 'packages/watproto/wit/appview.wit', 'appview-deriver');
+    equal(derProblems.length, 0, if (derProblems.length > 0) derProblems[0] else '');
+  });
+
+  test('AppView host runs indexer, XRPC, and deriver Wasm plugins via zena:extensions', async () => {
+    let result = await runModule(`${fixtures}/appview-host.wasm`, {
+      args: ['appview-host'],
+      dirs: [{from: '.', to: '.'}],
+      grantExtensions: true,
+    });
+    equal(result.outcome, RunOutcome.Returned, `${result.message}\n${result.stderr}`);
+    let lines = result.stdout.trim().split('\n');
+    equal(lines[0], 'ingested:seq=2');
+    equal(lines[1], 'xrpc:200:{"profiles":[{"did":"did:plc:pkg1","name":"Burndown","description":"Sprint chart"}]}');
+    equal(lines[2], 'derived:text/markdown:# Burndown (v1)|Sprint chart');
+  });
+});

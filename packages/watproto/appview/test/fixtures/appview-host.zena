@@ -1,0 +1,273 @@
+// Host component exercising compiled appview-indexer, appview-xrpc, and
+// appview-deriver Wasm plugins via `zena:extensions` against `Pds` + `AppViewHost`.
+import {Future} from 'zena:async';
+import {Disposable, Option, Result, join, none, some, unit} from 'zena:core';
+import {Extension, fromProgram, loadExtension} from 'zena:extensions';
+import {KeyType} from 'atproto/didkey';
+import {StringValue, newMap} from 'atproto/data';
+import {Pds} from 'pds/pds';
+import {InProcessPds} from 'pds/pds-client';
+import {CreateRecord} from 'pds/repository';
+import {AccountKind, MemoryStorage, SigningKey} from 'pds/storage';
+import {
+  DeriveInput, DerivedArtifact as WitDerivedArtifact, Deriver as WitDeriver,
+} from 'watproto:appview/deriver';
+import {Row as WitRow} from 'watproto:appview/index-store';
+import {
+  CommitEvent as WitCommitEvent, CommitOp as WitCommitOp, Indexer as WitIndexer,
+} from 'watproto:appview/indexer';
+import {BlobData as WitBlobData, RecordData as WitRecordData} from 'watproto:appview/repo-read';
+import {
+  XrpcError, XrpcHandler as WitXrpcHandler, XrpcParam, XrpcRequest, XrpcResponse,
+} from 'watproto:appview/xrpc-handler';
+import {DerivedArtifact} from '../../src/cache.zena';
+import {AppViewHost} from '../../src/host.zena';
+import {IndexRow, IndexStore as HostIndexStore, MemoryIndexStore} from '../../src/store.zena';
+
+export class IndexStore implements Disposable {
+  #store: HostIndexStore;
+
+  new(store: HostIndexStore) : #store = store;
+
+  async putRow(table: String, row: WitRow): Future<Result<void, String>> {
+    await this.#store.putRow(table, new IndexRow(row.key, row.sortKey, row.payload));
+    return (true, unit());
+  }
+
+  async getRow(table: String, key: String): Future<Result<Option<WitRow>, String>> {
+    let found = await this.#store.getRow(table, key);
+    if (found == null) {
+      return (true, none);
+    }
+    let row = found as IndexRow;
+    return (true, some(new WitRow(row.key, row.sortKey, row.payload)));
+  }
+
+  async deleteRow(table: String, key: String): Future<Result<void, String>> {
+    await this.#store.deleteRow(table, key);
+    return (true, unit());
+  }
+
+  async queryRange(table: String, prefix: String, cursor: Option<String>, limit: u32)
+      : Future<Result<(Array<WitRow>, Option<String>), String>> {
+    let cursorVal: String | null = if (cursor is (true, String)) cursor[1] else null;
+    let (rows, next) = await this.#store.queryRange(table, prefix, cursorVal, limit as i32);
+    let out = new GrowableArray<WitRow>();
+    for (let r in rows) {
+      out.push(new WitRow(r.key, r.sortKey, r.payload));
+    }
+    let nextOpt: Option<String> = if (next != null) some(next as String) else none;
+    return (true, (out, nextOpt));
+  }
+
+  [Disposable.dispose](): void {}
+}
+
+export class RepoRead implements Disposable {
+  #host: AppViewHost;
+
+  new(host: AppViewHost) : #host = host;
+
+  async getRecord(repo: String, collection: String, rkey: String): Future<Result<Option<WitRecordData>, String>> {
+    let rec = await this.#host.records.getRecord(repo, collection, rkey);
+    if (rec == null) {
+      return (true, none);
+    }
+    return (true, some(new WitRecordData(rec.repo, rec.collection, rec.rkey, rec.cid, rec.valueCbor)));
+  }
+
+  async listRecords(repo: String, collection: String, cursor: Option<String>, limit: u32)
+      : Future<Result<(Array<WitRecordData>, Option<String>), String>> {
+    let cursorVal: String | null = if (cursor is (true, String)) cursor[1] else null;
+    let (recs, next) = await this.#host.records.listRecords(repo, collection, cursorVal, limit as i32);
+    let out = new GrowableArray<WitRecordData>();
+    for (let rec in recs) {
+      out.push(new WitRecordData(rec.repo, rec.collection, rec.rkey, rec.cid, rec.valueCbor));
+    }
+    let nextOpt: Option<String> = if (next != null) some(next as String) else none;
+    return (true, (out, nextOpt));
+  }
+
+  async getBlob(repo: String, cid: String): Future<Result<Option<WitBlobData>, String>> {
+    let blob = await this.#host.records.getBlob(repo, cid);
+    if (blob == null) {
+      return (true, none);
+    }
+    return (true, some(new WitBlobData(blob.mimeType, blob.bytes)));
+  }
+
+  [Disposable.dispose](): void {}
+}
+
+export class AppviewIndexer implements Disposable {
+  #host: AppViewHost;
+  #namespace: String;
+
+  new(host: AppViewHost, namespace: String) : #host = host, #namespace = namespace;
+
+  indexStore(): IndexStore {
+    return new IndexStore(this.#host.scopedStore(this.#namespace));
+  }
+
+  repoRead(): RepoRead {
+    return new RepoRead(this.#host);
+  }
+
+  [Disposable.dispose](): void {}
+}
+
+export class AppviewXrpc implements Disposable {
+  #host: AppViewHost;
+  #namespace: String;
+
+  new(host: AppViewHost, namespace: String) : #host = host, #namespace = namespace;
+
+  indexStore(): IndexStore {
+    return new IndexStore(this.#host.scopedStore(this.#namespace));
+  }
+
+  repoRead(): RepoRead {
+    return new RepoRead(this.#host);
+  }
+
+  [Disposable.dispose](): void {}
+}
+
+export class AppviewDeriver implements Disposable {
+  #host: AppViewHost;
+
+  new(host: AppViewHost) : #host = host;
+
+  repoRead(): RepoRead {
+    return new RepoRead(this.#host);
+  }
+
+  [Disposable.dispose](): void {}
+}
+
+let fixtures = 'packages/watproto/appview/test/fixtures';
+
+function profileRecord(name: String, desc: String) {
+  let m = newMap();
+  m.entries['$type'] = new StringValue('dev.lattice.pkg.profile');
+  m.entries['name'] = new StringValue(name);
+  m.entries['description'] = new StringValue(desc);
+  return m;
+}
+
+export async function main(): Future<void> {
+  let pds = new Pds(new MemoryStorage());
+  pds.managedLimits.collections = ['dev.lattice.pkg.'];
+  let log = pds.attachCommitLog();
+  let host = new AppViewHost(new MemoryIndexStore(), pds);
+
+  let bindings = [
+    fromProgram('watproto:appview/index-store@0.1.0'),
+    fromProgram('watproto:appview/repo-read@0.1.0'),
+  ];
+  let idxLoaded = await loadExtension(`${fixtures}/sample-indexer.wasm`, bindings, {
+    plugin: new AppviewIndexer(host, 'lattice-reg'),
+    kind: 'appview-indexer',
+  });
+  if (idxLoaded is (false, String)) {
+    console.log(`idx-load-err:${idxLoaded[1]}`);
+    return;
+  }
+  let xrpcLoaded = await loadExtension(`${fixtures}/sample-xrpc.wasm`, bindings, {
+    plugin: new AppviewXrpc(host, 'lattice-reg'),
+    kind: 'appview-xrpc',
+  });
+  if (xrpcLoaded is (false, String)) {
+    console.log(`xrpc-load-err:${xrpcLoaded[1]}`);
+    return;
+  }
+  let derLoaded = await loadExtension(
+    `${fixtures}/sample-deriver.wasm`,
+    [fromProgram('watproto:appview/repo-read@0.1.0')],
+    {
+      plugin: new AppviewDeriver(host),
+      kind: 'appview-deriver',
+    }
+  );
+  if (derLoaded is (false, String)) {
+    console.log(`der-load-err:${derLoaded[1]}`);
+    return;
+  }
+
+  let idxExt = (idxLoaded as (true, Extension))[1];
+  let xrpcExt = (xrpcLoaded as (true, Extension))[1];
+  let derExt = (derLoaded as (true, Extension))[1];
+
+  let indexer = WitIndexer.attach(idxExt.handle);
+  let xrpc = WitXrpcHandler.attach(xrpcExt.handle);
+  let deriver = WitDeriver.attach(derExt.handle);
+
+  // Create two managed package accounts and write profiles to PDS.
+  let k1 = new SigningKey(KeyType.Secp256k1, new FixedArray<u8>(32, 1 as u8));
+  let k2 = new SigningKey(KeyType.Secp256k1, new FixedArray<u8>(32, 2 as u8));
+  await pds.createAccount('did:plc:pkg1', 'burndown.lattice.test', k1, 1000 as i64, AccountKind.Person, 'did:web:reg.test');
+  await pds.createAccount('did:plc:pkg2', 'calendar.lattice.test', k2, 1001 as i64, AccountKind.Person, 'did:web:reg.test');
+  let client = new InProcessPds(pds, 'did:web:reg.test');
+  await client.applyWrites('did:plc:pkg1', [new CreateRecord('dev.lattice.pkg.profile', 'self', profileRecord('Burndown', 'Sprint chart'))]);
+  await client.applyWrites('did:plc:pkg2', [new CreateRecord('dev.lattice.pkg.profile', 'self', profileRecord('Calendar', 'Family events'))]);
+
+  // Feed committed events into the Wasm indexer plugin.
+  let events = log.poll(0 as u64, 10);
+  let witEvents = new GrowableArray<WitCommitEvent>();
+  for (let ev in events) {
+    host.applyCommitToCache(ev);
+    let witOps = new GrowableArray<WitCommitOp>();
+    for (let op in ev.ops) {
+      let cidOpt: Option<String> = if (op.cid != null) some(op.cid as String) else none;
+      let cborOpt: Option<FixedArray<u8>> = if (op.valueCbor != null) some(op.valueCbor as FixedArray<u8>) else none;
+      witOps.push(new WitCommitOp(op.kind, op.collection, op.rkey, cidOpt, cborOpt));
+    }
+    witEvents.push(new WitCommitEvent(ev.seq, ev.repo, ev.rev, ev.commitCid, ev.time, witOps));
+  }
+
+  let ingested = await indexer.ingest(witEvents);
+  if (ingested is (true, Result<u64, String>)) {
+    let seqRes = ingested[1];
+    if (seqRes is (true, u64)) {
+      host.setCursor('lattice-reg', seqRes[1]);
+      console.log(`ingested:seq=${seqRes[1]}`);
+    }
+  }
+
+  // Call the Wasm XRPC handler plugin.
+  let req = new XrpcRequest('dev.lattice.registry.listProfiles', none, [new XrpcParam('prefix', 'burn')], none, none);
+  let handled = await xrpc.handle(req);
+  if (handled is (true, Result<XrpcResponse, XrpcError>)) {
+    let respRes = handled[1];
+    if (respRes is (true, XrpcResponse)) {
+      let resp = respRes[1];
+      console.log(`xrpc:${resp.status}:${String.fromBytes(resp.body as ByteArray)}`);
+    }
+  }
+
+  // Call the Wasm deriver plugin and cache its derived artifact.
+  let rec = await host.records.getRecord('did:plc:pkg1', 'dev.lattice.pkg.profile', 'self');
+  if (rec != null) {
+    let input = new DeriveInput(rec.repo, rec.collection, rec.rkey, rec.cid, rec.valueCbor, 'v1');
+    let derived = await deriver.derive(input);
+    if (derived is (true, Result<Option<WitDerivedArtifact>, String>)) {
+      let optRes = derived[1];
+      if (optRes is (true, Option<WitDerivedArtifact>)) {
+        let opt = optRes[1];
+        if (opt is (true, WitDerivedArtifact)) {
+          let art = opt[1];
+          host.derived.put('sample-deriver', rec.cid, 'v1', new DerivedArtifact(art.contentType, art.body));
+          let cached = host.derived.get('sample-deriver', rec.cid, 'v1');
+          if (cached != null) {
+            let bodyText = join(String.fromBytes(cached.body as ByteArray).split('\n'), '|');
+            console.log(`derived:${cached.contentType}:${bodyText}`);
+          }
+        }
+      }
+    }
+  }
+
+  idxExt.drop();
+  xrpcExt.drop();
+  derExt.drop();
+}

@@ -1,0 +1,112 @@
+// Extension-side WIT interfaces for Wasm-extensible AT Protocol PDSes.
+// Designed in docs/design/atproto/infrastructure.md and docs/design/pds-extensions.md.
+//
+// Interfaces keep their data types self-contained so extensions import only
+// capabilities they call, with no extra type-only interface imports under
+// zena:extensions. Records cross boundaries as raw DAG-CBOR bytes.
+package watproto:pds@0.1.0;
+
+interface repo-read {
+  record record-data {
+    repo: string,
+    collection: string,
+    rkey: string,
+    cid: string,
+    value-cbor: list<u8>,
+  }
+
+  get-record: async func(
+    repo: string,
+    collection: string,
+    rkey: string,
+  ) -> result<option<record-data>, string>;
+
+  list-records: async func(
+    repo: string,
+    collection: string,
+    cursor: option<string>,
+    limit: u32,
+  ) -> result<tuple<list<record-data>, option<string>>, string>;
+}
+
+interface kv-store {
+  record kv-entry {
+    key: string,
+    value: list<u8>,
+  }
+
+  get: async func(key: string) -> result<option<list<u8>>, string>;
+  put: async func(key: string, value: list<u8>) -> result<_, string>;
+  delete: async func(key: string) -> result<_, string>;
+  scan: async func(prefix: string, limit: u32) -> result<list<kv-entry>, string>;
+}
+
+interface write-policy {
+  record xrpc-error {
+    status: u16,
+    name: string,
+    message: string,
+  }
+
+  record write-op {
+    /// "create", "update", or "delete".
+    kind: string,
+    collection: string,
+    rkey: string,
+    cid: option<string>,
+    value-cbor: option<list<u8>>,
+  }
+
+  record blob-op {
+    mime-type: string,
+    size: u64,
+  }
+
+  check-write: async func(
+    account: string,
+    actor: string,
+    op: write-op,
+  ) -> result<_, xrpc-error>;
+
+  check-blob: async func(
+    account: string,
+    actor: string,
+    blob: blob-op,
+  ) -> result<_, xrpc-error>;
+}
+
+interface commit-listener {
+  record commit-op {
+    /// "create", "update", or "delete".
+    kind: string,
+    collection: string,
+    rkey: string,
+    cid: option<string>,
+    value-cbor: option<list<u8>>,
+  }
+
+  record commit-event {
+    seq: u64,
+    repo: string,
+    rev: string,
+    commit-cid: string,
+    time: string,
+    ops: list<commit-op>,
+  }
+
+  on-commit: async func(event: commit-event) -> result<_, string>;
+}
+
+/// Pure write-policy extension with no host callbacks.
+world policy-extension {
+  export write-policy;
+}
+
+/// Stateful host extension with scoped repository reads, KV storage, write
+/// policy checks, and post-commit notifications.
+world host-extension {
+  import repo-read;
+  import kv-store;
+  export write-policy;
+  export commit-listener;
+}

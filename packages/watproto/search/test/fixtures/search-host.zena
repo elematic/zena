@@ -1,0 +1,91 @@
+// Host component exercising a compiled watproto:search/extractor Wasm
+// component through `zena:extensions` and indexing results in `SearchIndex`.
+import {Future} from 'zena:async';
+import {Option, Result, none, some} from 'zena:core';
+import {Extension, loadExtension} from 'zena:extensions';
+import {encodeCbor} from 'atproto/cbor';
+import {StringValue, newMap} from 'atproto/data';
+import {
+  ExtractOp, ExtractResult, Extractor as WitExtractor,
+} from 'watproto:search/extractor';
+import {
+  Backlink, Facet, FacetFilter, SearchDoc, SearchIndex, SearchQuery, TextField,
+} from '../../src/index.zena';
+
+function profileCbor(name: String, desc: String, category: String, forkedFromDid: String | null = null): FixedArray<u8> {
+  let m = newMap();
+  m.entries['$type'] = new StringValue('dev.lattice.pkg.profile');
+  m.entries['name'] = new StringValue(name);
+  m.entries['description'] = new StringValue(desc);
+  m.entries['category'] = new StringValue(category);
+  if (forkedFromDid != null) {
+    m.entries['forkedFromDid'] = new StringValue(forkedFromDid as String);
+  }
+  return encodeCbor(m);
+}
+
+export async function main(): Future<void> {
+  let loaded = await loadExtension('packages/watproto/search/test/fixtures/sample-extractor.wasm', []);
+  if (loaded is (false, String)) {
+    console.log(`load-error:${loaded[1]}`);
+    return;
+  }
+  let ext = (loaded as (true, Extension))[1];
+  let extractor = WitExtractor.attach(ext.handle);
+
+  let colsRes = extractor.collections();
+  if (colsRes is (false, String)) {
+    console.log(`cols-error:${colsRes[1]}`);
+    return;
+  }
+  let cols = (colsRes as (true, Array<String>))[1];
+  console.log(`collections:${cols[0]}`);
+
+  let ops = [
+    new ExtractOp('create', 'did:plc:chart1', 'dev.lattice.pkg.profile', 'self',
+        some('bafy1'), some(profileCbor('BurndownChart', 'Interactive sprint burndown widget', 'viz'))),
+    new ExtractOp('create', 'did:plc:chart2', 'dev.lattice.pkg.profile', 'self',
+        some('bafy2'), some(profileCbor('BurndownDark', 'Burndown fork with dark palette', 'viz', 'did:plc:chart1'))),
+    new ExtractOp('create', 'did:plc:cal1', 'dev.lattice.pkg.profile', 'self',
+        some('bafy3'), some(profileCbor('HouseholdCalendar', 'Shared family calendar', 'productivity'))),
+  ];
+
+  let res = await extractor.extract(ops);
+  if (res is (false, String)) {
+    console.log(`extract-call-error:${res[1]}`);
+    return;
+  }
+  let inner = (res as (true, Result<ExtractResult, String>))[1];
+  if (inner is (false, String)) {
+    console.log(`extract-error:${inner[1]}`);
+    return;
+  }
+  let extracted = (inner as (true, ExtractResult))[1];
+  let index = new SearchIndex();
+  for (let d in extracted.upserts) {
+    let fields = new GrowableArray<TextField>();
+    for (let f in d.fields) {
+      fields.push(new TextField(f.name, f.text, f.weight as f64));
+    }
+    let facets = new GrowableArray<Facet>();
+    for (let f in d.facets) {
+      facets.push(new Facet(f.name, f.value));
+    }
+    let backlinks = new GrowableArray<Backlink>();
+    for (let b in d.backlinks) {
+      backlinks.push(new Backlink(b.kind, b.target));
+    }
+    index.upsert(new SearchDoc(d.id, d.uri, d.repo, d.collection, d.rkey, d.title, fields, facets, backlinks, d.payloadJson));
+  }
+
+  let hits = index.search(new SearchQuery('burndown dark'));
+  console.log(`search-top:${hits.hits[0].doc.title}:total=${hits.total}`);
+
+  let vizHits = index.search(new SearchQuery('', [new FacetFilter('category', 'viz')]));
+  console.log(`facet-viz:total=${vizHits.total}`);
+
+  let forks = index.backlinks('fork', 'did:plc:chart1');
+  console.log(`forks:${forks.length}:${forks[0].title}`);
+
+  ext.drop();
+}

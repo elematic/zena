@@ -1,0 +1,23 @@
+// Example watproto:pds/policy-extension Wasm component used by PDS extension
+// tests: restricts writes to `dev.lattice.pkg.` collections, makes release
+// records immutable once created, and limits blobs to Wasm and plain text.
+import {Future} from 'zena:async';
+import {Result, unit} from 'zena:core';
+import {BlobOp, WriteOp, XrpcError} from 'watproto:pds/write-policy';
+
+export async function checkWrite(account: String, actor: String, op: WriteOp): Future<Result<void, XrpcError>> {
+  if (!op.collection.startsWith('dev.lattice.pkg.')) {
+    return (false, new XrpcError(400 as u16, 'InvalidCollection', `${op.collection} is not allowed by lattice policy`));
+  }
+  if (op.collection == 'dev.lattice.pkg.release' && op.kind != 'create') {
+    return (false, new XrpcError(403 as u16, 'ImmutableRelease', `release ${op.rkey} cannot be ${op.kind}d`));
+  }
+  return (true, unit());
+}
+
+export async function checkBlob(account: String, actor: String, blob: BlobOp): Future<Result<void, XrpcError>> {
+  if (blob.mimeType != 'application/wasm' && blob.mimeType != 'text/plain') {
+    return (false, new XrpcError(400 as u16, 'DisallowedMimeType', `blob type ${blob.mimeType} is not allowed`));
+  }
+  return (true, unit());
+}

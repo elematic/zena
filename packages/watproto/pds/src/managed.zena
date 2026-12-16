@@ -27,26 +27,40 @@ import {SERVER_CREATE_ACCOUNT, SERVER_RESERVE_SIGNING_KEY} from 'atproto/methods
 import {PublicKey, formatDidKey} from 'atproto/didkey';
 import {PlcError, PlcOperation, didOfGenesis} from 'atproto/plc';
 import {ReplayGuard, ServiceAuthError, SigningKeyLookup, serviceAuthIssuer, verifyServiceAuth} from 'atproto/service-auth';
-import {ARTIFACT_MIME_TYPES} from 'package-manager/validate';
 import {SessionError} from './sessions.zena';
 import {Account} from './storage.zena';
 
 /**
+ * Default MIME types a managed account's blobs may have: CAR archives,
+ * WebAssembly binaries, plain text (such as WIT), and raw binary parts.
+ */
+export let DEFAULT_MANAGED_BLOB_TYPES: Array<String> = [
+  'application/vnd.ipld.car',
+  'application/wasm',
+  'text/plain',
+  'application/octet-stream',
+];
+
+/**
  * What the PDS lets a managed account hold, whoever writes it: its
  * operator's limits against abuse, since it creates such an account on an
- * App View's word (package-manager.md, "Managed accounts"). By default,
- * the records and artifacts of Zena packages.
+ * App View's word (package-manager.md, "Managed accounts"). Defaults to
+ * `dev.zena-lang.` collections; operators or extensions can configure any
+ * collection prefix or attach a `WritePolicy`.
  */
 export final class ManagedLimits {
-  /** The NSID prefixes a record's collection must start with. */
+  /** The NSID prefixes a record's collection must start with. Empty allows any collection. */
   var collections: Array<String> = ['dev.zena-lang.'];
   /** The MIME types a blob may have. */
-  var blobTypes: Array<String> = ARTIFACT_MIME_TYPES;
+  var blobTypes: Array<String> = DEFAULT_MANAGED_BLOB_TYPES;
   /** The largest blob, in bytes. */
   var maxBlobSize: i64 = (50 * 1024 * 1024) as i64;
 
   /** Whether a managed account may hold records of `collection`. */
   allowsCollection(collection: String): boolean {
+    if (this.collections.length == 0) {
+      return true;
+    }
     for (let prefix in this.collections) {
       if (collection.startsWith(prefix)) {
         return true;

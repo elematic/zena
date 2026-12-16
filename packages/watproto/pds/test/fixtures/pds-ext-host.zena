@@ -1,0 +1,184 @@
+// Host component exercising a compiled watproto:pds/policy-extension Wasm
+// component through `zena:extensions`, wired into `Pds.addWritePolicy`.
+import {Future} from 'zena:async';
+import {Disposable, Option, Result, none, some, unit} from 'zena:core';
+import {Extension, loadExtension} from 'zena:extensions';
+import {KeyType} from 'atproto/didkey';
+import {StringValue, newMap} from 'atproto/data';
+import {
+  CommitListener as WitCommitListener,
+} from 'watproto:pds/commit-listener';
+import {
+  BlobOp as WitBlobOp, WriteOp as WitWriteOp, WritePolicy as WitWritePolicy, XrpcError,
+} from 'watproto:pds/write-policy';
+import {KvEntry} from 'watproto:pds/kv-store';
+import {RecordData} from 'watproto:pds/repo-read';
+import {Pds} from '../../src/pds.zena';
+import {InProcessPds} from '../../src/pds-client.zena';
+import {PolicyBlobOp, PolicyWriteOp, WritePolicy} from '../../src/policy.zena';
+import {CreateRecord, DeleteRecord, RepositoryError, UpdateRecord} from '../../src/repository.zena';
+import {AccountKind, MemoryStorage, SigningKey} from '../../src/storage.zena';
+
+// Served resources required by `world pds-host` (used by stateful host-extension plugins).
+export class RepoRead implements Disposable {
+  async getRecord(repo: String, collection: String, rkey: String): Future<Result<Option<RecordData>, String>> {
+    return (true, none);
+  }
+
+  async listRecords(repo: String, collection: String, cursor: Option<String>, limit: u32)
+      : Future<Result<(Array<RecordData>, Option<String>), String>> {
+    return (true, ([], none));
+  }
+
+  [Disposable.dispose](): void {}
+}
+
+export class KvStore implements Disposable {
+  async get(key: String): Future<Result<Option<FixedArray<u8>>, String>> {
+    return (true, none);
+  }
+
+  async put(key: String, value: FixedArray<u8>): Future<Result<void, String>> {
+    return (true, unit());
+  }
+
+  async delete(key: String): Future<Result<void, String>> {
+    return (true, unit());
+  }
+
+  async scan(prefix: String, limit: u32): Future<Result<Array<KvEntry>, String>> {
+    return (true, []);
+  }
+
+  [Disposable.dispose](): void {}
+}
+
+export class HostExtension implements Disposable {
+  repoRead(): RepoRead {
+    return new RepoRead();
+  }
+
+  kvStore(): KvStore {
+    return new KvStore();
+  }
+
+  [Disposable.dispose](): void {}
+}
+
+/** Wraps a loaded `watproto:pds/write-policy` Wasm extension as a `Pds` `WritePolicy`. */
+final class WasmWritePolicy implements WritePolicy {
+  #policy: WitWritePolicy;
+
+  new(ext: Extension) : #policy = WitWritePolicy.attach(ext.handle);
+
+  async checkWrite(account: String, actor: String, op: PolicyWriteOp): Future<void> {
+    let cidOpt: Option<String> = if (op.cid != null) some(op.cid as String) else none;
+    let cborOpt: Option<FixedArray<u8>> = if (op.valueCbor != null) some(op.valueCbor as FixedArray<u8>) else none;
+    let witOp = new WitWriteOp(op.kind, op.collection, op.rkey, cidOpt, cborOpt);
+    let called = await this.#policy.checkWrite(account, actor, witOp);
+    if (called is (false, String)) {
+      throw new RepositoryError('ExtensionFailed', called[1]);
+    }
+    let verdict = (called as (true, Result<void, XrpcError>))[1];
+    if (verdict is (false, XrpcError)) {
+      let err = verdict[1];
+      throw new RepositoryError(err.name, err.message);
+    }
+  }
+
+  async checkBlob(account: String, actor: String, blob: PolicyBlobOp): Future<void> {
+    let witBlob = new WitBlobOp(blob.mimeType, blob.size as u64);
+    let called = await this.#policy.checkBlob(account, actor, witBlob);
+    if (called is (false, String)) {
+      throw new RepositoryError('ExtensionFailed', called[1]);
+    }
+    let verdict = (called as (true, Result<void, XrpcError>))[1];
+    if (verdict is (false, XrpcError)) {
+      let err = verdict[1];
+      throw new RepositoryError(err.name, err.message);
+    }
+  }
+}
+
+function record(collection: String, name: String) {
+  let map = newMap();
+  map.entries['$type'] = new StringValue(collection);
+  map.entries['name'] = new StringValue(name);
+  return map;
+}
+
+export async function main(): Future<void> {
+  let loaded = await loadExtension('packages/watproto/pds/test/fixtures/policy-ext.wasm', []);
+  if (loaded is (false, String)) {
+    console.log(`load-error:${loaded[1]}`);
+    return;
+  }
+  let ext = (loaded as (true, Extension))[1];
+  let pds = new Pds(new MemoryStorage());
+  pds.managedLimits.collections = [];
+  pds.addWritePolicy(new WasmWritePolicy(ext));
+  let log = pds.attachCommitLog();
+
+  let key = new SigningKey(KeyType.Secp256k1, new FixedArray<u8>(32, 7 as u8));
+  let did = 'did:plc:pkgtest1';
+  await pds.createAccount(did, 'chart.lattice.test', key, 1000 as i64, AccountKind.Person, 'did:web:lattice.test');
+  let client = new InProcessPds(pds, 'did:web:lattice.test');
+
+  // 1. Allowed collection create succeeds and records a CommitEvent.
+  await client.applyWrites(did, [new CreateRecord('dev.lattice.pkg.release', '1.0.0', record('dev.lattice.pkg.release', 'chart'))]);
+  console.log(`create-release:ok:seq=${log.lastSeq}`);
+
+  // 2. Disallowed collection is rejected by the Wasm policy extension.
+  try {
+    await client.applyWrites(did, [new CreateRecord('app.bsky.feed.post', 'r1', record('app.bsky.feed.post', 'spam'))]);
+    console.log('disallowed-collection:unexpected-ok');
+  } catch (e) {
+    if (e is RepositoryError) {
+      console.log(`disallowed-collection:${e.error}`);
+    } else {
+      throw e;
+    }
+  }
+
+  // 3. Updating an existing release is rejected as immutable.
+  try {
+    await client.applyWrites(did, [new UpdateRecord('dev.lattice.pkg.release', '1.0.0', record('dev.lattice.pkg.release', 'mutated'), null)]);
+    console.log('mutate-release:unexpected-ok');
+  } catch (e) {
+    if (e is RepositoryError) {
+      console.log(`mutate-release:${e.error}`);
+    } else {
+      throw e;
+    }
+  }
+
+  // 4. Deleting a release is also rejected as immutable.
+  try {
+    await client.applyWrites(did, [new DeleteRecord('dev.lattice.pkg.release', '1.0.0', null)]);
+    console.log('delete-release:unexpected-ok');
+  } catch (e) {
+    if (e is RepositoryError) {
+      console.log(`delete-release:${e.error}`);
+    } else {
+      throw e;
+    }
+  }
+
+  // 5. Allowed blob succeeds; disallowed blob MIME type is rejected by the Wasm policy extension.
+  await client.uploadBlob(did, 'application/wasm', new FixedArray<u8>(4, 0 as u8));
+  console.log('wasm-blob:ok');
+  try {
+    await client.uploadBlob(did, 'application/octet-stream', new FixedArray<u8>(4, 1 as u8));
+    console.log('disallowed-blob:unexpected-ok');
+  } catch (e) {
+    if (e is RepositoryError) {
+      console.log(`disallowed-blob:${e.error}`);
+    } else {
+      throw e;
+    }
+  }
+
+  let events = log.poll(0 as u64, 10);
+  console.log(`commit-log:count=${events.length}:kind=${events[0].ops[0].kind}:collection=${events[0].ops[0].collection}`);
+  ext.drop();
+}
