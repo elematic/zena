@@ -2135,7 +2135,7 @@ function collectUnionMembers(types: Array<Type>, out: GrowableArray<Type>): bool
  * Flattens nested unions recursively, drops `never`, deduplicates equal
  * members, and drops boolean literals when `boolean` is present.
  */
-function flattenUnionMembers(types: Array<Type>) {
+export function flattenUnionMembers(types: Array<Type>): GrowableArray<Type> {
   let deduped = new GrowableArray<Type>(types.length);
   let hasBoolean = collectUnionMembers(types, deduped);
   if (!hasBoolean) {
@@ -2151,28 +2151,31 @@ function flattenUnionMembers(types: Array<Type>) {
 }
 
 /**
- * The members shared by substitution and the checker's union rule.
- * `Own<A> | Own<B>` is `Own<A | B>`: the handle is erased and the
- * obligation is the same. At a source join the checker must check the
- * inner union too, so it supplies `combineInner`.
+ * Whether `members` holds at least two ownership-handle wrappers that
+ * `mergeHandleMembers` may need to combine. Callers check this first to
+ * avoid allocating a `combineInner` closure on unions without handles.
  */
-export function unionMembers(
-  types: Array<Type>,
-  interner: TypeInterner | null,
-  combineInner: ((inners: GrowableArray<Type>) => Type) | null = null
-): GrowableArray<Type> {
-  let members = flattenUnionMembers(types);
+export function hasMergeableHandles(members: Array<Type>): boolean {
   var mergeable = 0;
   for (let m in members) {
     if (ownershipHandleInner(m) != null) {
       mergeable += 1;
-      if (mergeable == 2) { break; }
+      if (mergeable == 2) { return true; }
     }
   }
-  if (mergeable < 2) {
-    return members;
-  }
+  return false;
+}
 
+/**
+ * Merge same-handle ownership wrappers in `members`: `Own<A> | Own<B>`
+ * becomes `Own<A | B>`. The handle is erased and the obligation is the
+ * same. Each handle stays at its first position because member order is
+ * part of the union's key.
+ */
+export function mergeHandleMembers(
+  members: GrowableArray<Type>,
+  combineInner: (inners: GrowableArray<Type>) => Type
+): GrowableArray<Type> {
   let groups = new HashMap<OwnershipHandle, GrowableArray<Type>>();
   for (let m in members) {
     let inner = ownershipHandleInner(m);
@@ -2185,8 +2188,6 @@ export function unionMembers(
     }
   }
 
-  // Keep each handle at its first position. The order is part of the
-  // union's key, so iterating the groups instead would change the type.
   let result = new GrowableArray<Type>();
   for (let m in members) {
     if (ownershipHandleInner(m) == null) {
@@ -2200,8 +2201,7 @@ export function unionMembers(
         result.push(m);
       } else {
         let alias = m as TypeAliasType;
-        let mergedInner = if (combineInner != null) combineInner(inners)
-            else normalizeUnionType(inners, interner);
+        let mergedInner = combineInner(inners);
         let mergedArgs = growable<Type>([mergedInner]);
         result.push(new TypeAliasType(
           alias.name, alias.typeParameters, mergedInner, true, mergedArgs,
@@ -2252,16 +2252,25 @@ export function foldRefinementsIntoBases(members: GrowableArray<Type>): Growable
 }
 
 /**
- * Substitution can turn `Box<Reader | Rest>` into `Box<Reader>`. A raw
- * union here would give the field read and its caller different Wasm
- * structs. Only the checker can absorb a class into an interface: it
- * must also arrange to pack the value at the join.
+ * Normalize a union after substitution: flatten nested unions, drop
+ * `never`, deduplicate equal members, merge same-handle ownership
+ * wrappers, and fold refinements into their bases.
+ *
+ * Class-to-supertype folding (both interfaces and superclasses) stays
+ * in `createUnionType` in the checker, which uses `isAssignableTo` and
+ * adapts values packed into an interface at the join.
  */
 export function normalizeUnionType(
   types: Array<Type>,
   interner: TypeInterner | null = null
 ): Type {
-  let deduped = foldRefinementsIntoBases(unionMembers(types, interner));
+  let flat = flattenUnionMembers(types);
+  let merged = if (hasMergeableHandles(flat)) {
+    mergeHandleMembers(flat, (inners) => normalizeUnionType(inners, interner))
+  } else {
+    flat
+  };
+  let deduped = foldRefinementsIntoBases(merged);
   if (deduped.length == 0) { return neverSingleton; }
   if (deduped.length == 1) { return deduped[0]; }
   return if (interner != null) interner.union(deduped) else new UnionType(deduped);

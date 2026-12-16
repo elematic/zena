@@ -6,8 +6,9 @@ import {
   I32Type, InlineTupleType as InlineTupleT, InterfaceType, NeverType,
   NullType, NumLiteralType, StringLiteralType, TupleType as TupleT, Type,
   TypeParameterType, UnionType as UnionT, UnknownType, V128Type, VoidType, baseType,
-  foldRefinementsIntoBases, integerLiteralMagnitude, isBigIntLiteralRaw, isIntegerType,
-  isNumericType, normalizeUnionType, typeToString, typesEqual, unionMembers, unwrapAliases
+  flattenUnionMembers, foldRefinementsIntoBases, hasMergeableHandles, integerLiteralMagnitude,
+  isBigIntLiteralRaw, isIntegerType, isNumericType, mergeHandleMembers, normalizeUnionType,
+  typeToString, typesEqual, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown } from '../well-known.zena';
@@ -80,7 +81,12 @@ export function createUnionType(types: Array<Type>, ctx: CheckerContext | null =
   if (ctx == null) {
     return normalizeUnionType(types);
   }
-  let members = unionMembers(types, ctx.interner, (inners) => createUnionType(inners, ctx, loc));
+  let flat = flattenUnionMembers(types);
+  let members = if (hasMergeableHandles(flat)) {
+    mergeHandleMembers(flat, (inners) => createUnionType(inners, ctx, loc))
+  } else {
+    flat
+  };
   let deduped = foldRefinementsIntoBases(foldClassesIntoSupertypes(members, ctx));
 
   if (deduped.length == 0) { return new NeverType(); }

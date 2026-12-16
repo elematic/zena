@@ -1,0 +1,81 @@
+// @mode: check
+// Ownership-handle unions merge and collapse identically during generic
+// substitution: `Own<FileR> | Rest` at `Rest = Own<SockR>` normalizes to
+// `Own<FileR | SockR>`, and at `never` or `Own<FileR>` to `Own<FileR>`.
+// Distinct handle kinds (`Own` vs `Borrow`) stay separate.
+import {Own, Borrow, Unmanaged, Disposable} from 'zena:core';
+
+resource class FileR {
+  [Disposable.dispose](this: Own<this>): void {}
+}
+
+resource class SockR {
+  [Disposable.dispose](this: Own<this>): void {}
+}
+
+final class ScopedBox<scoped R>(text: String)
+
+final class FirstClassBox<R>(text: String)
+
+function readOwn<scoped Rest extends Own<FileR | SockR>>(
+  box: ScopedBox<Own<FileR> | Rest>
+): String {
+  return box.text;
+}
+
+function readOwnInner<Rest extends anyref>(
+  box: ScopedBox<Own<FileR> | Own<Rest>>
+): String {
+  return box.text;
+}
+
+function readBorrow<scoped Rest extends Borrow<FileR | SockR>>(
+  x: Borrow<FileR> | Rest
+): Borrow<FileR> | Rest {
+  return x;
+}
+
+function readUnmanaged<Rest extends Unmanaged<FileR | SockR>>(
+  box: FirstClassBox<Unmanaged<FileR> | Rest>
+): String {
+  return box.text;
+}
+
+function readMixed<scoped Rest extends Own<FileR | SockR> | Borrow<SockR>>(
+  x: Own<FileR> | Rest
+): Own<FileR> | Rest {
+  return x;
+}
+
+export function testValid(): void {
+  readOwn<never>(new ScopedBox<Own<FileR>>('one'));
+  readOwn<Own<FileR>>(new ScopedBox<Own<FileR>>('one'));
+  readOwn<Own<SockR>>(new ScopedBox<Own<FileR | SockR>>('both'));
+  readOwn<Own<FileR | SockR>>(new ScopedBox<Own<FileR | SockR>>('both'));
+
+  readOwnInner<never>(new ScopedBox<Own<FileR>>('one'));
+  readOwnInner<FileR>(new ScopedBox<Own<FileR>>('one'));
+  readOwnInner<SockR>(new ScopedBox<Own<FileR | SockR>>('both'));
+
+  let f = new FileR();
+  let s = new SockR();
+  let bs: Borrow<SockR> = s;
+  let b1: Borrow<FileR> = readBorrow<never>(f);
+  let b2: Borrow<FileR> = readBorrow<Borrow<FileR>>(f);
+  let b3: Borrow<FileR | SockR> = readBorrow<Borrow<SockR>>(bs);
+
+  let unmOne = new FirstClassBox<Unmanaged<FileR>>('one');
+  let unmBoth = new FirstClassBox<Unmanaged<FileR | SockR>>('both');
+  readUnmanaged<never>(unmOne);
+  readUnmanaged<Unmanaged<FileR>>(unmOne);
+  readUnmanaged<Unmanaged<SockR>>(unmBoth);
+  readUnmanaged<Unmanaged<FileR | SockR>>(unmBoth);
+}
+
+export function testDistinctHandleUnionRejected(): void {
+  let ownOne = new ScopedBox<Own<FileR>>('one');
+  // @error: not assignable
+  readOwn<Own<SockR>>(ownOne);
+  // @error: not assignable
+  let mixed: Own<FileR | SockR> = readMixed<Borrow<SockR>>(new FileR());
+}
