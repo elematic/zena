@@ -371,6 +371,15 @@ the arguments (`example`), a failure's result holds:
   name: `this.#held` in `take`'s clause is `slot.#held` at
   `slot.take()`. An argument with no name of its own, such as one read
   out of a field, gives its reads no spelling, and they are not kept.
+- **A read in a refinement type's condition is written with the
+  value's name** (`#whereCheckAt`, `subjectName`). The condition of
+  `type Range = {lo: i32, hi: i32} where (self.lo <= self.hi)` reads
+  `self.lo`. For a parameter `range: Range` the report says
+  `range.lo`, which is also what a read in the body is called, so the
+  field is listed once. A value with no name, such as a call's result,
+  gives its reads no spelling. `test-files/refinement-records.zena`
+  has the cases: `wide` is the report, and `narrowWidth` is a clause
+  that the condition does not prove, because `hi - lo` can overflow.
 - **Which parameters have to be one object** (`sameObjects`). The
   solver makes two references equal as freely as not. So after an
   answer, `Verifier.#ask` looks for another with every object

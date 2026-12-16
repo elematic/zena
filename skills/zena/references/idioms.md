@@ -402,7 +402,10 @@ the check was done.
 Like a distinct type, a refinement type is erased at run time. Unlike one,
 its value is used as the base type without a cast, and an operator's result
 is the base type: `port + 1` is an `i32`. The base is a number, a boolean, a
-`String` or an enum.
+`String`, an enum, a record or a tuple:
+`type Range = {lo: i32, hi: i32} where (self.lo <= self.hi)`. A record or
+tuple literal is not checked at compile time, so it is cast:
+`{lo: 0, hi: 1} as Range`.
 
 ```zena
 type Port = i32 where (self > 0 && self < 65536);

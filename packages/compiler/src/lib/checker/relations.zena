@@ -542,6 +542,92 @@ function memberGainsRefinement(ctx: CheckerContext, declared: Type, member: Type
 }
 
 /**
+ * Whether a record of type `s` is laid out as one of type `t` is: the
+ * same fields, each present or optional in both, of types assignable
+ * both ways. Where this is false, a record of type `s` used as a `t`
+ * is copied to the shape of `t`.
+ */
+export function sameRecordShape(ctx: CheckerContext, s: RecordT, t: RecordT): boolean {
+  // A row stands for fields each specialization fills in differently,
+  // so `{x: i32, ...R}` and `{x: i32}` differ though both name only
+  // `x`. So do an existential and a closed type naming the same fields:
+  // one is a pack or projection of the other.
+  if (s.properties.size != t.properties.size || s.row !== t.row ||
+      s.isExistential != t.isExistential) {
+    return false;
+  }
+  for (let key in s.properties.keys()) {
+    if (!t.properties.has(key)) { return false; }
+    let sourceField = s.properties[key];
+    let targetField = t.properties[key];
+    if (!isAssignableTo(ctx, sourceField, targetField) ||
+        !isAssignableTo(ctx, targetField, sourceField)) {
+      return false;
+    }
+    // A presence difference changes the layout: the type with optional
+    // fields carries a mask slot.
+    if (s.isOptional(key) != t.isOptional(key)) { return false; }
+  }
+  return true;
+}
+
+/**
+ * Whether a tuple of type `s` used as one of type `t` has an element
+ * that is packed into an interface or repacked into another, directly
+ * or in a nested tuple.
+ */
+export function tupleElementsPack(s: TupleT, t: TupleT): boolean {
+  if (s.elementTypes.length != t.elementTypes.length || typesEqual(s, t)) {
+    return false;
+  }
+  for (var i = 0; i < s.elementTypes.length; i += 1) {
+    let se = baseType(unwrapAliases(subtractNullFromType(s.elementTypes[i])));
+    let te = baseType(unwrapAliases(subtractNullFromType(t.elementTypes[i])));
+    if (te is InterfaceType) {
+      if (se is ClassType || se is TypeParameterType) {
+        return true;
+      }
+      if (se is InterfaceType && !typesEqual(se, te)) {
+        return true;
+      }
+    } else if (se is TupleT && te is TupleT && tupleElementsPack(se, te)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether a value of type `source` can be read as a `base` without a
+ * conversion, for a `source` assignable to `base`. A `where` condition
+ * is compiled for a value of the type before `where`, so a cast or a
+ * test runs it only on a value held as one. A record with other fields
+ * is copied to the record type it is used as, and so is a tuple whose
+ * elements are packed into interfaces or are such records:
+ * `tagged as Range` would run the condition of `Range` on a record
+ * that is not laid out as a `Range`'s base is.
+ */
+function isReadAs(ctx: CheckerContext, source: Type, base: Type): boolean {
+  let s = baseType(unwrapAliases(subtractNullFromType(source)));
+  let t = baseType(unwrapAliases(subtractNullFromType(base)));
+  if (t is RecordT) {
+    return s is RecordT && sameRecordShape(ctx, s, t);
+  }
+  if (t is TupleT) {
+    if (!(s is TupleT) || s.elementTypes.length != t.elementTypes.length ||
+        tupleElementsPack(s, t)) {
+      return false;
+    }
+    for (var i = 0; i < s.elementTypes.length; i += 1) {
+      if (!isReadAs(ctx, s.elementTypes[i], t.elementTypes[i])) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
  * The `where` clauses that a cast of a `sourceType` value to
  * `targetType` checks, and that a test of one for `targetType`
  * evaluates, the one nearest the type before `where` first
@@ -582,6 +668,8 @@ export function refinementChecksFor(
     above.push(clause);
     level = alias.target;
     if (isAssignableTo(ctx, sourceType, level)) {
+      // A value that is converted to be a `level` is cast to it first.
+      if (!isReadAs(ctx, sourceType, level)) { return null; }
       let checks = new GrowableArray<ContractClause>();
       var i = above.length - 1;
       while (i >= 0) {

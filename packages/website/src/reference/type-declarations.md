@@ -327,14 +327,17 @@ let MAX_WIDTH = 64;
 type Positive = i32 where (self > 0);
 type Width = i32 where (self >= 1 && self <= MAX_WIDTH);
 type NonEmpty = String where (self != '');
+type Range = {lo: i32, hi: i32} where (self.lo <= self.hi);
+type Ordered = (i32, i32) where (self[0] <= self[1]);
 ```
 
 A function that takes a `Positive` does not check its argument: the type says
 the check was already made. The check happens once, where a value gets the
 type.
 
-The type before `where` is a number, a boolean, a `String` or an enum, or a
-distinct type or a refinement type over one of those. A refinement type is
+The type before `where` is a number, a boolean, a `String`, an enum, a record
+type that names all its fields or a tuple that is not `inline`, or a distinct
+type or a refinement type over one of those. A refinement type is
 declared at the top level of a file. It is distinct already, so `distinct` and
 `opaque` are not written on it, and it is erased at run time as a distinct
 type is.
@@ -343,8 +346,8 @@ The condition is a boolean expression that changes nothing and reads nothing
 that can change. It can read `self`, literals and `let`s declared at the top
 level, and call functions that do the same.
 
-Refinement types are in progress. A record, tuple or class before `where` is
-not built yet.
+Refinement types are in progress. A class or an array before `where` is not
+built yet.
 
 ### Making a value
 
@@ -361,7 +364,8 @@ let z: Positive = 0;  // Compile error: 0 is not of type 'Positive': Positive re
 The compiler evaluates integer, string and boolean literals, top-level `let`s
 initialized with a literal, comparisons, `&&`, `||`, `!`, `+`, `-`, `*` and
 `%`. A literal for a type whose condition has anything else, such as a call,
-is a compile error: cast it instead.
+is a compile error: cast it instead. A record or tuple literal is not checked
+at compile time either, so it is cast: `{lo: 0, hi: 1} as Range`.
 
 **A cast** checks the condition when the program runs, and throws a
 `ContractError` when it is false:
@@ -415,6 +419,17 @@ let n: i32 = 5;
 let p: Positive = n; // Compile error: Type mismatch: 'i32' is not assignable to 'Positive'.
 ```
 
+The value that is cast or tested has the type before `where`. A record with
+more fields does not: a record type is closed, and a cast to a record type
+with fewer fields makes a new record. So that cast is written first, and the
+condition is checked on the new record:
+
+```zena
+function rangeOf(tagged: {lo: i32, hi: i32, tag: i32}): Range {
+  return (tagged as {lo: i32, hi: i32}) as Range;
+}
+```
+
 ### Using a value
 
 A value of a refinement type is a value of the type before `where`, with no
@@ -428,6 +443,16 @@ function half(p: Positive): i32 {
 
 function shout(name: NonEmpty): String {
   return name + '!';
+}
+```
+
+A value of a refinement type over a record or a tuple is read as the record or
+the tuple, with its fields, an index, a destructuring pattern and `==`:
+
+```zena
+function width(range: Range): i32 {
+  let {lo, hi} = range;
+  return hi - lo;
 }
 ```
 

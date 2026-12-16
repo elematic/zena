@@ -1,0 +1,102 @@
+// @mode: check
+// A record or a tuple as the type before `where`
+// (docs/design/refinement-types.md, "Which types can be refined").
+
+type Range = {lo: i32, hi: i32} where (self.lo <= self.hi);
+type Ordered = (i32, i32) where (self[0] <= self[1]);
+
+function width(range: Range): i32 {
+  return range.hi - range.lo;
+}
+
+// A value of the type is a value of the record.
+function asRecord(range: Range): {lo: i32, hi: i32} {
+  return range;
+}
+
+function fields(range: Range, pair: Ordered): i32 {
+  let {lo, hi} = range;
+  let (first, second) = pair;
+  return lo + hi + first + second + pair[0];
+}
+
+// A record is not a value of the type without a cast or a test, and a
+// record literal is not checked at compile time.
+function fromLiteral(): i32 {
+  let range: Range = {lo: 0, hi: 1}; // @error: Type mismatch: '{ hi: i32, lo: i32 }' is not assignable to 'Range'.
+  return width(range);
+}
+
+function fromRecord(record: {lo: i32, hi: i32}): i32 {
+  return width(record); // @error: Type mismatch: argument '{ hi: i32, lo: i32 }' is not assignable to parameter 'Range'.
+}
+
+function fromTuple(pair: (i32, i32)): Ordered {
+  return pair; // @error: Type mismatch: cannot return '[i32, i32]' from function expecting 'Ordered'.
+}
+
+// A copy with a field replaced is a new record, which was not checked.
+function replaced(range: Range): Range {
+  return {...range, hi: 0}; // @error: Type mismatch: cannot return '{ hi: i32, lo: i32 }' from function expecting 'Range'.
+}
+
+// The cast and the test take a record with the fields.
+function casts(record: {lo: i32, hi: i32}, other: {lo: i32}): i32 {
+  let range = record as Range;
+  let wrong = other as Range; // @error: Cannot cast '{ lo: i32 }' to 'Range': a closed record never has fields its type does not name.
+  return width(range) + width(wrong);
+}
+
+// A record with more fields is copied when it is used as the record
+// before `where`, so it is cast to that record first.
+type Tagged = {lo: i32, hi: i32, tag: i32};
+
+function fromTagged(tagged: Tagged): i32 {
+  let range = (tagged as {lo: i32, hi: i32}) as Range;
+  let direct = tagged as Range; // @error: Cannot cast '{ tag: i32, hi: i32, lo: i32 }' to 'Range': the 'where' condition of 'Range' is about a value of type '{ hi: i32, lo: i32 }'. Cast the value to '{ hi: i32, lo: i32 }' first.
+  if (tagged is Range) { // @error: 'tagged' is never a 'Range': a value of type '{ tag: i32, hi: i32, lo: i32 }' has exactly its type's fields.
+    return 0;
+  }
+  return width(range) + width(direct);
+}
+
+function matchTagged(tagged: Tagged): i32 {
+  return match (tagged) {
+    case Range: 1 // @error: Cannot test '{ tag: i32, hi: i32, lo: i32 }' for 'Range': the 'where' condition of 'Range' is about a value of type '{ hi: i32, lo: i32 }'. Cast the value to '{ hi: i32, lo: i32 }' first.
+    case _: 0
+  };
+}
+
+// A tuple whose element is packed into an interface is copied too.
+interface Named {
+  name(): String;
+}
+
+class Bird implements Named {
+  name(): String {
+    return 'bird';
+  }
+}
+
+type Scored = (Named, i32) where (self[1] > 0);
+
+function fromBird(pair: (Bird, i32), held: (Named, i32)): i32 {
+  let scored = held as Scored;
+  let direct = pair as Scored; // @error: Cannot cast '[Bird, i32]' to 'Scored': the 'where' condition of 'Scored' is about a value of type '[Named, i32]'. Cast the value to '[Named, i32]' first.
+  if (pair is Scored) { // @error: Cannot test '[Bird, i32]' for 'Scored': the 'where' condition of 'Scored' is about a value of type '[Named, i32]'. Cast the value to '[Named, i32]' first.
+    return 0;
+  }
+  return scored[1] + direct[1];
+}
+
+// So is a tuple whose element is a record with more fields.
+type Spanned = ({lo: i32, hi: i32}, i32) where (self[0].lo <= self[0].hi);
+
+function fromWide(wide: (Tagged, i32)): i32 {
+  let spanned = wide as Spanned; // @error: Cannot cast '[{ tag: i32, hi: i32, lo: i32 }, i32]' to 'Spanned': the 'where' condition of 'Spanned' is about a value of type '[{ hi: i32, lo: i32 }, i32]'. Cast the value to '[{ hi: i32, lo: i32 }, i32]' first.
+  return spanned[1];
+}
+
+// Not built: a record with fields it does not name, and an inline tuple.
+type Open = {lo: i32, ...} where (self.lo > 0); // @error: A 'where' clause on '{ lo: i32, ... }' is not supported yet
+type Flat = inline (i32, i32) where (self[0] <= self[1]); // @error: A 'where' clause on '(i32, i32)' is not supported yet

@@ -15,7 +15,7 @@ import {
   AnyRefType, BooleanType, ClassType, EnumType, ErrorType, FieldInfo,
   FunctionDeclInfo,
   FunctionType, HoleType, I32Type, InterfaceType, MethodInfo, MixinType,
-  RecordType as RecordT, Type, TypeAliasType, TypeParameterType, VoidType,
+  RecordType as RecordT, TupleType, Type, TypeAliasType, TypeParameterType, VoidType,
   baseType, copyRecursiveAliasKeys, instantiateInterfaceType,
   isBigIntLiteralRaw, isNumericType, typeToString
 } from '../types.zena';
@@ -162,6 +162,14 @@ function isRefinableBase(ctx: CheckerContext, t: Type): boolean {
   if (current is EnumType || current is BooleanType || isNumericType(current)) {
     return true;
   }
+  // A record or a tuple never changes. One with a row or with fields it
+  // does not name stands for many types, and is left for later.
+  if (let RecordT {row, isExistential} = current) {
+    return row == null && !isExistential;
+  }
+  if (let TupleType {row} = current) {
+    return row == null;
+  }
   return current is ClassType && isWellKnownClassType(ctx, current, WellKnown.StringClass);
 }
 
@@ -204,7 +212,8 @@ function checkRefinement(
   if (!isRefinableBase(ctx, base)) {
     ctx.error(
       `A 'where' clause on '${typeToString(base)}' is not supported yet: the type before 'where' is a ` +
-      "number, a boolean, a String or an enum, or a distinct type or a type with a 'where' clause over one.",
+      "number, a boolean, a String, an enum, a record that names all its fields or a tuple that is not " +
+      "inline, or a distinct type or a type with a 'where' clause over one.",
       DiagnosticCode.TypeMismatch, clause.loc);
     return;
   }

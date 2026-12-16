@@ -8,7 +8,9 @@ import { WellKnown } from '../well-known.zena';
 import { CheckerContext } from './context.zena';
 import { tryInstantiateGenericFunction } from './generics.zena';
 import { recordUnionMembersOf } from './members.zena';
-import { isAssignableTo, isWellKnownClassType, typesEqual } from './relations.zena';
+import {
+  isAssignableTo, isWellKnownClassType, sameRecordShape, tupleElementsPack, typesEqual
+} from './relations.zena';
 import { subtractNullFromType } from './unions.zena';
 import { growable } from 'zena:core';
 
@@ -335,34 +337,7 @@ export function checkAndRegisterInterfaceAdaptation(ctx: CheckerContext, node: N
   let nonNullSrc = unwrapAliases(subtractNullFromType(sourceType));
   let nonNullTgt = unwrapAliases(subtractNullFromType(effectiveTarget));
   if (nonNullSrc is RecordT && nonNullTgt is RecordT) {
-    // A row stands for fields each specialization fills in differently,
-    // so `{x: i32, ...R}` to `{x: i32}` adapts though both name only `x`.
-    // So does an existential to or from a closed type naming the same
-    // fields: one is a pack or projection of the other.
-    var needsAdaptation = nonNullSrc.properties.size != nonNullTgt.properties.size ||
-        nonNullSrc.row !== nonNullTgt.row ||
-        nonNullSrc.isExistential != nonNullTgt.isExistential;
-    if (!needsAdaptation) {
-      let keys = nonNullSrc.properties.keys();
-      for (let key in keys) {
-        if (nonNullTgt.properties.has(key)) {
-          let t1 = nonNullSrc.properties[key];
-          let t2 = nonNullTgt.properties[key];
-          if (!isAssignableTo(ctx, t1, t2) || !isAssignableTo(ctx, t2, t1)) {
-            needsAdaptation = true;
-          }
-          // Same field set and types, but a presence difference still
-          // changes the layout (the target carries a mask slot for its
-          // optional fields).
-          if (nonNullSrc.isOptional(key) != nonNullTgt.isOptional(key)) {
-            needsAdaptation = true;
-          }
-        } else {
-          needsAdaptation = true;
-        }
-      }
-    }
-    if (needsAdaptation) {
+    if (!sameRecordShape(ctx, nonNullSrc, nonNullTgt)) {
       if (ctx.warnUnnecessaryCasts && ctx.model.getRecordAdaptationDirect(node) == null) {
         ctx.warning("Record is copied to the shape '" + typeToString(nonNullTgt) +
             "': an allocation here.",
@@ -419,32 +394,6 @@ function recordTupleAdaptation(ctx: CheckerContext, node: Node, source: Type, ta
   if (s is TupleT && t is TupleT && tupleElementsPack(s, t) && isAssignableTo(ctx, s, t)) {
     ctx.model.setTupleAdaptation(node, s, t, sourceNullable);
   }
-}
-
-/**
- * Whether a tuple of type `s` used as one of type `t` has an element
- * that is packed into an interface or repacked into another, directly
- * or in a nested tuple.
- */
-function tupleElementsPack(s: TupleT, t: TupleT): boolean {
-  if (s.elementTypes.length != t.elementTypes.length || typesEqual(s, t)) {
-    return false;
-  }
-  for (var i = 0; i < s.elementTypes.length; i += 1) {
-    let se = baseType(unwrapAliases(subtractNullFromType(s.elementTypes[i])));
-    let te = baseType(unwrapAliases(subtractNullFromType(t.elementTypes[i])));
-    if (te is InterfaceType) {
-      if (se is ClassType || se is TypeParameterType) {
-        return true;
-      }
-      if (se is InterfaceType && !typesEqual(se, te)) {
-        return true;
-      }
-    } else if (se is TupleT && te is TupleT && tupleElementsPack(se, te)) {
-      return true;
-    }
-  }
-  return false;
 }
 
 /**

@@ -1124,8 +1124,9 @@ function checkExpressionInner(
     // A closed record or tuple never has fields or elements its type
     // does not name, so a cast to a type naming more cannot succeed. One
     // to a type naming fewer projects (the conversion recorded below).
-    if (validCast &&
-        closedRelation(ctx, subtractNullFromType(sourceType), targetType) == ClosedRelation.Never) {
+    let neverHolds = validCast &&
+        closedRelation(ctx, subtractNullFromType(sourceType), targetType) == ClosedRelation.Never;
+    if (neverHolds) {
       let why = if (baseType(targetType) is TupleT) "a tuple has exactly its type's elements"
           else "a closed record never has fields its type does not name";
       ctx.error(`Cannot cast '${typeToString(sourceType)}' to '${typeToString(targetType)}': ${why}.`,
@@ -1133,7 +1134,7 @@ function checkExpressionInner(
     }
     // Only when the cast is otherwise well-formed: a cast already rejected as
     // impossible does not also need to be reported as a forge.
-    if (validCast) {
+    if (validCast && !neverHolds) {
       // A cast to a refinement type from a type under it checks the
       // `where` conditions between the two, which lowering reads from
       // the model.
@@ -1156,10 +1157,15 @@ function checkExpressionInner(
     // model. A value that already has the type, or has it when it is
     // not `null`, needs no test of a condition. Any other test would
     // answer without evaluating one.
+    // On closed record and tuple types the answer is the types'. A
+    // nullable operand is still a null test.
+    let closed = if (isNullableType(operandType)) ClosedRelation.Runtime
+        else closedRelation(ctx, operandType, targetType);
+    let neverHolds = closed == ClosedRelation.Never || closed == ClosedRelation.Projection;
     let checks = refinementChecksFor(ctx, operandType, targetType);
     if (checks != null) {
       ctx.model.setRefinementChecks(expr, checks);
-    } else {
+    } else if (!neverHolds) {
       let refinement = refinementIn(targetType);
       if (refinement != null &&
           !isAssignableTo(ctx, subtractNullFromType(operandType), targetType)) {
@@ -1167,22 +1173,14 @@ function checkExpressionInner(
             DiagnosticCode.TypeMismatch, loc);
       }
     }
-    // On closed record and tuple types the answer is the types'. A
-    // nullable operand is still a null test.
-    if (!isNullableType(operandType)) {
-      match (closedRelation(ctx, operandType, targetType)) {
-        case ClosedRelation.Same: {
-          if (ctx.warnUnnecessaryCasts) {
-            ctx.warning(`${operandText(expression)} is always a '${typeToString(targetType)}': the test can go.`,
-                DiagnosticCode.UnnecessaryCast, loc);
-          }
-        }
-        case ClosedRelation.Never | ClosedRelation.Projection: {
-          ctx.error(`${operandText(expression)} is never a '${typeToString(targetType)}': a value of type '${typeToString(operandType)}' has exactly its type's fields.`,
-              DiagnosticCode.TypeMismatch, loc);
-        }
-        case _: {}
-      }
+    if (neverHolds) {
+      ctx.error(`${operandText(expression)} is never a '${typeToString(targetType)}': a value of type '${typeToString(operandType)}' has exactly its type's fields.`,
+          DiagnosticCode.TypeMismatch, loc);
+    } else if (closed == ClosedRelation.Same && checks == null && ctx.warnUnnecessaryCasts) {
+      // A record with the fields of a refinement type's record is still
+      // tested for the type's condition.
+      ctx.warning(`${operandText(expression)} is always a '${typeToString(targetType)}': the test can go.`,
+          DiagnosticCode.UnnecessaryCast, loc);
     }
     checkTupleUnionTest(ctx, operandType, targetType, loc);
     noteTupleTest(ctx, operandType, targetType);
