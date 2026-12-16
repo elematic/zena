@@ -9,7 +9,7 @@ import {
   RecordType, TupleType, MixinType, ErasedType, erasedType, countCodegenFunctionType,
   countCodegenSubstitution, classShapeStamp, interfaceShapeStamp, internFunctionType, mergeRow, mergeTupleRow,
   copyRecursiveAliasKeys, hasRecursiveAliasKeys, scopedFieldNames, typeContainsTypeParameter,
-  instantiateTypeAliasType } from '../types.zena';
+  instantiateTypeAliasType, normalizeUnionType } from '../types.zena';
 import { 
   WasmModule, WasmStruct, WasmField, WasmSignature, WasmFunction, RecordDispatchInfo,
   sortWasmFields, WasmArray
@@ -643,7 +643,7 @@ function substituteTypeParamsInCodegenInner(
       if (!typesChanged) {
         return t;
       }
-      wasm.interner.union(newTypes)
+      normalizeUnionType(newTypes, wasm.interner)
     }
     case RecordType as rec: {
       var propsChanged = false;
@@ -1593,7 +1593,7 @@ export function substituteThisTypeInCodegen(receiverType: Type, t: Type): Type {
         substituted.push(sub);
       }
       if (!changed) { return t; }
-      return new UnionType(substituted);
+      return normalizeUnionType(substituted);
     }
     case ArrayType {elementType, elementsMutable}: {
       let sub = substituteThisTypeInCodegen(receiverType, elementType);
@@ -3876,11 +3876,11 @@ export function mapMixinThisInType(ct: ClassType, type: Type): Type {
       }
     }
     case UnionType {types}: {
-      let newTypes = new Array<Type>();
+      let newTypes = new GrowableArray<Type>(types.length);
       for (let ut in types) {
         newTypes.push(mapMixinThisInType(ct, ut));
       }
-      new UnionType(newTypes) as Type
+      normalizeUnionType(newTypes)
     }
     case ArrayType {elementType, elementsMutable}: {
       new ArrayType(mapMixinThisInType(ct, elementType), elementsMutable) as Type

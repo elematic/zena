@@ -1,0 +1,169 @@
+// @mode: run
+// @result: 0
+
+final class Reader {
+  name: String;
+  new(this.name);
+}
+
+final class Writer {
+  name: String;
+  new(this.name);
+}
+
+final class Box<R> {
+  text: String;
+  new(this.text);
+}
+
+type NonEmpty = String where (self != '');
+
+final class StringHolder<Rest extends anyref> {
+  box: Box<String | Rest>;
+  new(this.box);
+}
+
+class Base<R> {
+  text: String;
+  new(this.text);
+}
+
+class Derived<Rest extends anyref> extends Base<Reader | Rest> {
+  new(text: String) : super(text);
+}
+
+interface Readable<R> {
+  label(): String;
+}
+
+class Impl<Rest extends anyref> implements Readable<Reader | Rest> {
+  text: String;
+  new(this.text);
+
+  label(): String {
+    return this.text;
+  }
+}
+
+final class Holder<Rest extends anyref> {
+  box: Box<Reader | Rest>;
+  new(this.box);
+  new from(this.box);
+}
+
+extension class BoxView<Rest extends anyref> on Box<Reader | Rest> {
+  peek(): String {
+    return (this as Box<Reader | Rest>).text;
+  }
+}
+
+interface Echo {
+  echo<T>(other: this | Echo): String;
+}
+
+final class EchoImpl implements Echo {
+  tag: String;
+  new(this.tag);
+
+  echo<T>(other: EchoImpl | Echo): String {
+    return this.tag;
+  }
+}
+
+function read<Rest extends anyref>(box: Box<Reader | Rest>) {
+  return box.text;
+}
+
+function readString<Rest extends anyref>(box: Box<NonEmpty | Rest>) {
+  return box.text;
+}
+
+function readChained<Rest extends anyref>(box: Box<Reader | Rest>) {
+  return read<Rest>(box);
+}
+
+function castToReaderBox<Rest extends anyref>(box: Box<Reader | Rest>) {
+  return (box as anyref) as Box<Reader>;
+}
+
+function readAwaited(box: Box<Awaited<Future<Reader | Writer> | Future<Reader>>>) {
+  return box.text;
+}
+
+function pair<A extends anyref, B extends anyref>(a: A, b: B, box: Box<A | B>) {
+  return box.text;
+}
+
+function callPair(
+  fn: (a: Reader, b: Reader, box: Box<Reader>) => String,
+  box: Box<Reader>
+) {
+  return fn(new Reader('a'), new Reader('b'), box);
+}
+
+function readEmpty<A extends anyref, B extends anyref>(box: Box<A | B>) {
+  return box.text;
+}
+
+function unwrapReader<Rest extends anyref>(value: Reader | Rest) {
+  return if (value is Reader) value.name else 'other';
+}
+
+function isReaderBox(value: anyref) {
+  return value is Box<Reader>;
+}
+
+export function main(): i32 {
+  let reader = new Box<Reader>('disk');
+  if (read<never>(reader) != 'disk') { return 1; }
+  if (read<Reader>(reader) != 'disk') { return 2; }
+
+  let both = new Box<Reader | Writer>('both');
+  if (read<Reader | Writer>(both) != 'both') { return 3; }
+  if (!isReaderBox(reader) || isReaderBox(both)) { return 4; }
+
+  let empty = new Box<never>('empty');
+  if (readEmpty<never, never>(empty) != 'empty') { return 5; }
+
+  let h1 = new Holder<never>(reader);
+  if (h1.box.text != 'disk') { return 6; }
+  let h2 = new Holder<Reader>.from(reader);
+  if (h2.box.text != 'disk') { return 7; }
+  let h3 = new Holder<Reader | Writer>(both);
+  if (h3.box.text != 'both') { return 8; }
+
+  let d1: Base<Reader> = new Derived<never>('sub-never');
+  if (d1.text != 'sub-never') { return 9; }
+  let d2: Base<Reader> = new Derived<Reader>('sub-dup');
+  if (d2.text != 'sub-dup') { return 10; }
+  let d3: Base<Reader | Writer> = new Derived<Reader | Writer>('sub-nested');
+  if (d3.text != 'sub-nested') { return 11; }
+
+  let r1: Readable<Reader> = new Impl<never>('impl-never');
+  if (r1.label() != 'impl-never') { return 12; }
+  let r2: Readable<Reader | Writer> = new Impl<Reader | Writer>('impl-nested');
+  if (r2.label() != 'impl-nested') { return 13; }
+
+  if (callPair(pair, reader) != 'disk') { return 14; }
+
+  if (unwrapReader<never>(new Reader('direct')) != 'direct') { return 15; }
+
+  if (readChained<never>(reader) != 'disk') { return 16; }
+  if (readChained<Reader | Writer>(both) != 'both') { return 17; }
+  if (castToReaderBox<never>(reader).text != 'disk') { return 18; }
+
+  let view = reader as BoxView<never>;
+  if (view.peek() != 'disk') { return 19; }
+
+  if (readAwaited(both) != 'both') { return 20; }
+
+  let echo: Echo = new EchoImpl('ping');
+  if (echo.echo<i32>(echo) != 'ping') { return 21; }
+
+  let textBox = new Box<String>('refined');
+  if (readString<String>(textBox) != 'refined') { return 22; }
+  let sh = new StringHolder<NonEmpty>(textBox);
+  if (sh.box.text != 'refined') { return 23; }
+
+  return 0;
+}

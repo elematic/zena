@@ -1,0 +1,97 @@
+// @mode: check
+
+final class Reader {}
+final class Writer {}
+
+final class Box<R> {
+  text: String;
+  new(this.text);
+}
+
+type NonEmpty = String where (self != '');
+
+final class StringHolder<Rest extends anyref> {
+  box: Box<String | Rest>;
+  new(this.box);
+}
+
+class Base<R> {
+  text: String;
+  new(this.text);
+}
+
+class Derived<Rest extends anyref> extends Base<Reader | Rest> {
+  new(text: String) : super(text);
+}
+
+interface Readable<R> {
+  label(): String;
+}
+
+class Impl<Rest extends anyref> implements Readable<Reader | Rest> {
+  label(): String {
+    return 'ok';
+  }
+}
+
+final class Holder<Rest extends anyref> {
+  box: Box<Reader | Rest>;
+  new(this.box);
+}
+
+extension class BoxView<Rest extends anyref> on Box<Reader | Rest> {
+  peek(): String {
+    return (this as Box<Reader | Rest>).text;
+  }
+}
+
+function pair<A extends anyref, B extends anyref>(a: A, b: B, box: Box<A | B>): String {
+  return box.text;
+}
+
+function checkAwaited(box: Box<Awaited<Future<Reader | Writer> | Future<Reader>>>): Box<Reader | Writer> {
+  return box;
+}
+
+export function testValid(): void {
+  let reader = new Box<Reader>('disk');
+  let both = new Box<Reader | Writer>('both');
+
+  let h1 = new Holder<never>(reader);
+  let h2 = new Holder<Reader>(reader);
+  let h3 = new Holder<Reader | Writer>(both);
+
+  let b1: Base<Reader> = new Derived<never>('a');
+  let b2: Base<Reader> = new Derived<Reader>('b');
+  let b3: Base<Reader | Writer> = new Derived<Reader | Writer>('c');
+
+  let r1: Readable<Reader> = new Impl<never>();
+  let r2: Readable<Reader> = new Impl<Reader>();
+  let r3: Readable<Reader | Writer> = new Impl<Reader | Writer>();
+
+  let view = reader as BoxView<never>;
+  view.peek();
+  checkAwaited(both);
+  let textBox = new Box<String>('refined');
+  let sh = new StringHolder<NonEmpty>(textBox);
+  let fn: (a: Reader, b: Reader, box: Box<Reader>) => String = pair;
+  fn(new Reader(), new Reader(), reader);
+  sh.box;
+  h1.box;
+  h2.box;
+  h3.box;
+  b1.text;
+  b2.text;
+  b3.text;
+  r1.label();
+  r2.label();
+  r3.label();
+}
+
+export function testDistinctUnionRejected(): void {
+  let reader = new Box<Reader>('disk');
+  // @error: not assignable
+  let _: Box<Reader | Writer> = reader;
+  // @error: not assignable
+  let bad = new Holder<Writer>(reader);
+}

@@ -11,7 +11,8 @@ import {
   inlineOf, instantiateClassType, instantiateFunctionType,
   instantiateInterfaceType, instantiateMixinType, instantiateTypeAliasType,
   internFunctionType, isOwnershipWrapper, mentionsTypeParams, mergeRow,
-  mergeTupleRow, ownershipHandleInner, typeContainsTypeParameter, typeToString, unwrapAliases
+  mergeTupleRow, normalizeUnionType, ownershipHandleInner, sameInterfaceDeclaration,
+  typeContainsTypeParameter, typeToString, typesEqual, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown, isWellKnown } from '../well-known.zena';
@@ -19,8 +20,8 @@ import { boxedFormOf, isInRowSignature, resolveExplicitTypeArgument } from './an
 import { CheckerContext } from './context.zena';
 import { checkExpression } from './expressions.zena';
 import { rejectSecondClassTypeArguments } from './ownership.zena';
-import { isAssignableTo, typesEqual } from './relations.zena';
-import { createUnionType, subtractNullFromType, tupleWithSameTag } from './unions.zena';
+import { isAssignableTo } from './relations.zena';
+import { subtractNullFromType, tupleWithSameTag } from './unions.zena';
 
 /**
  * Substitute type parameters with their corresponding type arguments.
@@ -57,7 +58,7 @@ export function substituteTypeParams(
       for (let t in types) {
         substituted.push(substituteTypeParams(typeParams, typeArgs, t));
       }
-      return createUnionType(substituted);
+      return normalizeUnionType(substituted);
     }
     case ArrayType {elementType, elementsMutable}: {
       let subElem = substituteTypeParams(typeParams, typeArgs, elementType);
@@ -322,7 +323,7 @@ export function substituteThisType(receiverType: Type, t: Type): Type {
       for (let type in types) {
         substituted.push(substituteThisType(receiverType, type));
       }
-      return createUnionType(substituted);
+      return normalizeUnionType(substituted);
     }
     case TypeAliasType as alias: {
       // `Own<this>` and its siblings: an alias instantiated at `this`
@@ -1278,11 +1279,6 @@ function inferTypeArgsPairwise(
     inferTypeArg(fromArgs[i], toArgs[i], inferred);
     i += 1;
   }
-}
-
-/** Whether `a` and `b` are instantiations of one interface declaration. */
-export function sameInterfaceDeclaration(a: InterfaceType, b: InterfaceType): boolean {
-  return (a.genericSource ?? a).id == (b.genericSource ?? b).id;
 }
 
 /**
