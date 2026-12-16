@@ -2,27 +2,27 @@ import { growable } from 'zena:core';
 import { ContractClause, Expression, Identifier, SourceLocation } from '../ast.zena';
 import {
   AnyRefType, ArrayType, BoolLiteralType, BooleanType, ClassType, EnumType,
-  EqRefType, ErasedType, ErrorType, ExternRefType, F32Type, F64Type,
+  EqRefType, ErrorType, ExternRefType, F32Type, F64Type,
   FunctionType, HoleType, I16Type, I32Type, I64Type, I8Type, InlineParamType, InlineRecordType,
   InlineTupleType as InlineTupleT, InterfaceType, MixinType, NeverType,
   NullType, NumLiteralType, OwnershipHandle, RecordType as RecordT, StringLiteralType,
-  SymbolType, ThisType, TupleType as TupleT, Type, TypeAliasType,
+  TupleType as TupleT, Type, TypeAliasType,
   TypeParameterType, U16Type, U32Type, U64Type, U8Type, UnionType as UnionT,
-  UnknownType, V128Type, VoidType, baseType, isFloatType, isFutureClassType,
-  isNumericType, isOwnershipWrapper, isScopedType, ownershipHandleInner,
-  ownershipHandleOf, sameNumericLiteralRaw, scopedInner, typeContainsScoped, typeContainsTypeParameter, typeToString, isNullableType, unwrapAliases
+  UnknownType, V128Type, baseType, isFloatType, isFutureClassType, isNullableType,
+  isNumericType, isOwnershipWrapper, isScopedType, isTransparentAlias, ownershipHandleInner,
+  ownershipHandleOf, sameAliasDeclaration, scopedInner, typeContainsScoped,
+  typeContainsTypeParameter, typeToString, typesEqual, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown } from '../well-known.zena';
 import { isInlineType } from './annotations.zena';
 import { inlineParamsMatch } from './inline.zena';
 import { CheckerContext } from './context.zena';
-import { sameInterfaceDeclaration, satisfiesConditionalConstraints, substituteTypeParams, tryInstantiateGenericFunction } from './generics.zena';
+import { satisfiesConditionalConstraints, substituteTypeParams, tryInstantiateGenericFunction } from './generics.zena';
 import { subtractNullFromType } from './unions.zena';
 
-/**
- * Check if `source` is assignable to `target`.
- */
+export { typesEqual } from '../types.zena';
+
 /**
  * Whether a ClassType is a well-known standard library class, by identity
  * (type id comparison). Works for both uninstantiated and instantiated
@@ -1654,44 +1654,6 @@ function booleanTupleAssignableToUnion(ctx: CheckerContext, source: Type,
 }
 
 /**
- * Check if two type arrays (tuple elements) are structurally equal.
-
- */
-function tupleElementsEqual(ea: Array<Type>, eb: Array<Type>): boolean {
-  if (ea.length != eb.length) {
-    return false;
-  }
-  for (var i = 0; i < ea.length; i += 1) {
-    if (!typesEqual(ea[i], eb[i])) {
-      return false;
-    }
-  }
-  return true;
-}
-
-/**
- * Check if two types are structurally equal.
- */
-/**
- * Whether two alias types come from one `type` declaration: the same
- * name in the same module. A synthesized alias has no module and
- * matches by name alone.
- */
-export function sameAliasDeclaration(a: TypeAliasType, b: TypeAliasType): boolean {
-  return a.name == b.name && a.declaringModule == b.declaringModule;
-}
-
-/**
- * Whether `ta` stands for its target: not `distinct`, which names a
- * nominal type of its own, and not a type operator (`Awaited<T>`),
- * whose placeholder target is its operand and which compares
- * nominally (issue #522).
- */
-export function isTransparentAlias(ta: TypeAliasType): boolean {
-  return !ta.isDistinct && ta.intrinsicName == null;
-}
-
-/**
  * The interfaces `ct` implements, at its type arguments — including any
  * conditional conformances whose `when` constraints hold for `ct`. An
  * instantiation built before its source registered an implements list
@@ -1731,204 +1693,4 @@ export function implementedInterfaces(ctx: CheckerContext, ct: ClassType): Growa
     }
   }
   return result;
-}
-
-/** Whether two argument lists are equal member by member; two absent
- * lists are, and an absent one and a present one are not. */
-function typeArgumentsEqual(argsA: Array<Type> | null, argsB: Array<Type> | null): boolean {
-  if (argsA == null && argsB == null) { return true; }
-  if (argsA == null || argsB == null) { return false; }
-  if (argsA.length != argsB.length) { return false; }
-  for (var i = 0; i < argsA.length; i += 1) {
-    if (!typesEqual(argsA[i], argsB[i])) { return false; }
-  }
-  return true;
-}
-
-export function typesEqual(a: Type, b: Type): boolean {
-  if (a === b) { return true; }
-  if (a is TypeAliasType && !(b is TypeAliasType)) {
-    let ta = a;
-    if (isTransparentAlias(ta) && !ta.resolving) {
-      ta.resolving = true;
-      let eq = typesEqual(ta.target, b);
-      ta.resolving = false;
-      return eq;
-    }
-  }
-  if (b is TypeAliasType && !(a is TypeAliasType)) {
-    let tb = b;
-    if (isTransparentAlias(tb) && !tb.resolving) {
-      tb.resolving = true;
-      let eq = typesEqual(a, tb.target);
-      tb.resolving = false;
-      return eq;
-    }
-  }
-  // For now, use a simple structural comparison based on type kind.
-  // Identity-based comparison will come with interning.
-  return match (a) {
-    case I32Type: b is I32Type
-    case U32Type: b is U32Type
-    case I64Type: b is I64Type
-    case U64Type: b is U64Type
-    case F32Type: b is F32Type
-    case F64Type: b is F64Type
-    case U8Type: b is U8Type
-    case U16Type: b is U16Type
-    case I8Type: b is I8Type
-    case I16Type: b is I16Type
-    case V128Type: b is V128Type
-    case BooleanType: b is BooleanType
-    case VoidType: b is VoidType
-    case NullType: b is NullType
-    case NeverType: b is NeverType
-    case HoleType: b is HoleType
-    case ErrorType: b is ErrorType
-    case UnknownType: b is UnknownType
-    case AnyRefType: b is AnyRefType
-    // Codegen-internal (types.zena): the checker never builds one, but
-    // the match is exhaustive over Type.
-    case ErasedType: b is ErasedType
-    case EqRefType: b is EqRefType
-    case ExternRefType: b is ExternRefType
-    case BoolLiteralType {value as va}: {
-      if (let BoolLiteralType {value as vb} = b) va == vb else false
-    }
-    case StringLiteralType {value as va}: {
-      if (let StringLiteralType {value as vb} = b) va == vb else false
-    }
-    case NumLiteralType {raw as va}: {
-      if (let NumLiteralType {raw as vb} = b) sameNumericLiteralRaw(va, vb) else false
-    }
-    // A nominal type is equal to another instantiation of its own
-    // declaration at equal arguments.
-    case ClassType as ca: {
-      match (b) {
-        case ClassType as cb: {
-          (ca.genericSource ?? ca).id == (cb.genericSource ?? cb).id &&
-              typeArgumentsEqual(ca.typeArguments, cb.typeArguments)
-        }
-        case _: false
-      }
-    }
-    case InterfaceType as ia: {
-      match (b) {
-        case InterfaceType as ib: {
-          sameInterfaceDeclaration(ia, ib) &&
-              typeArgumentsEqual(ia.typeArguments, ib.typeArguments)
-        }
-        case _: false
-      }
-    }
-    // One object per declaration (getOrCreateTypeParameter), so two
-    // parameters are the same parameter only when they are the same
-    // object; a `T` of one function is not a `T` of another.
-    case TypeParameterType: false
-    case ArrayType {elementType as ea, elementsMutable as ma}: {
-      if (let ArrayType {elementType as eb, elementsMutable as mb} = b) {
-        ma == mb && typesEqual(ea, eb)
-      } else {
-        false
-      }
-    }
-    case TupleT {elementTypes as ea, row as rowA, rowIndex as indexA}: {
-      if (let TupleT {elementTypes as eb, row as rowB, rowIndex as indexB} = b) {
-        rowA === rowB && (rowA == null || indexA == indexB) &&
-          tupleElementsEqual(ea, eb)
-      } else {
-        false
-      }
-    }
-    case InlineTupleT {elementTypes as ea}: {
-      if (let InlineTupleT {elementTypes as eb} = b) {
-        tupleElementsEqual(ea, eb)
-      } else {
-        false
-      }
-    }
-    case InlineParamType {param as pa}: {
-      if (let InlineParamType {param as pb} = b) typesEqual(pa, pb) else false
-    }
-    case InlineRecordType {record as ra}: {
-      if (let InlineRecordType {record as rb} = b) typesEqual(ra, rb) else false
-    }
-    case FunctionType as fa: {
-      match (b) {
-        case FunctionType as fb: {
-          if (fa.parameters.length != fb.parameters.length) { return false; }
-          if (!typesEqual(fa.returnType, fb.returnType)) { return false; }
-          for (var i = 0; i < fa.parameters.length; i += 1) {
-            if (!typesEqual(fa.parameters[i], fb.parameters[i])) { return false; }
-          }
-          true
-        }
-        case _: false
-      }
-    }
-    case UnionT {types as ua}: {
-      if (let UnionT {types as ub} = b) {
-        if (ua.length != ub.length) { return false; }
-        for (var i = 0; i < ua.length; i += 1) {
-          if (!typesEqual(ua[i], ub[i])) { return false; }
-        }
-        true
-      } else {
-        false
-      }
-    }
-    case RecordT as ra: {
-      match (b) {
-        case RecordT as rb: {
-          let pa = ra.properties;
-          let pb = rb.properties;
-          if (pa.size != pb.size || ra.row !== rb.row || ra.isExistential != rb.isExistential) { return false; }
-          let keys = pa.keys();
-          for (let key in keys) {
-            if (!pb.has(key)) { return false; }
-            if (!typesEqual(pa[key], pb[key])) { return false; }
-            if (ra.isOptional(key) != rb.isOptional(key)) { return false; }
-          }
-          true
-        }
-        case _: false
-      }
-    }
-    case MixinType as ma: {
-      match (b) {
-        case MixinType as mb: {
-          (ma.genericSource ?? ma) === (mb.genericSource ?? mb) &&
-              typeArgumentsEqual(ma.typeArguments, mb.typeArguments)
-        }
-        case _: false
-      }
-    }
-    case SymbolType as sa: {
-      match (b) {
-        case SymbolType as sb: sa.id == sb.id
-        case _: false
-      }
-    }
-    case ThisType: b is ThisType
-    case TypeAliasType as ta: {
-      // An instantiation is a fresh object, so two aliases are the same
-      // declaration by name and declaring module, as an enum is; two
-      // modules' `Id` aliases are two aliases.
-      match (b) {
-        case TypeAliasType as tb: {
-          sameAliasDeclaration(ta, tb) &&
-              typeArgumentsEqual(ta.typeArguments, tb.typeArguments)
-        }
-        case _: false
-      }
-    }
-    case EnumType as ea: {
-      // One canonical object per declaration, so identity (above) is
-      // the usual answer; the name is what survives a re-parse.
-      match (b) {
-        case EnumType as eb: ea.name == eb.name && ea.declaringModule == eb.declaringModule
-        case _: false
-      }
-    }
-  };
 }

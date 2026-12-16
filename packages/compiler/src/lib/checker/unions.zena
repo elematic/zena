@@ -3,26 +3,16 @@ import { growable } from 'zena:core';
 import { BooleanLiteral, Expression, NumberLiteral, SourceLocation } from '../ast.zena';
 import {
   BoolLiteralType, BooleanType, ClassType, ErrorType, F64Type, HoleType,
-  I32Type, InlineRecordType, InlineTupleType as InlineTupleT, InterfaceType, NeverType,
+  I32Type, InlineTupleType as InlineTupleT, InterfaceType, NeverType,
   NullType, NumLiteralType, StringLiteralType, TupleType as TupleT, Type,
-  TypeAliasType, TypeParameterType, UnionType as UnionT, UnknownType, V128Type, VoidType, baseType,
-  integerLiteralMagnitude, isBigIntLiteralRaw, isIntegerType, isNumericType, isOwnershipWrapper,
-  ownershipHandleInner, typeToString, unwrapAliases
+  TypeParameterType, UnionType as UnionT, UnknownType, V128Type, VoidType, baseType,
+  foldRefinementsIntoBases, integerLiteralMagnitude, isBigIntLiteralRaw, isIntegerType,
+  isNumericType, normalizeUnionType, typeToString, typesEqual, unionMembers, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown } from '../well-known.zena';
 import { CheckerContext } from './context.zena';
-import { isAssignableTo, representationOf, typesEqual, unconstrainedTypeParamOf } from './relations.zena';
-
-/**
- * Check if an array of types already contains a type equal to target.
- */
-function containsType(types: Array<Type>, target: Type): boolean {
-  for (let member in types) {
-    if (typesEqual(member, target)) { return true; }
-  }
-  return false;
-}
+import { isAssignableTo, representationOf, unconstrainedTypeParamOf } from './relations.zena';
 
 /**
  * Combines the arm types of a `match` or `try` into the type of the
@@ -49,93 +39,14 @@ export function combineArmTypes(types: Array<Type>, ctx: CheckerContext | null =
 }
 
 /**
- * Create a union type, flattening nested unions and deduplicating.
- */
-/**
- * Same-handle members of a union merge: `Own<A> | Own<B>` is
- * `Own<A | B>`. The handles are erased, so the two spellings denote
- * the same values carrying the same obligation, and one canonical form
- * keeps every downstream consumer — release, drop candidacy,
- * assignability — single-path. Other members (null above all) ride
- * alongside, and handles of different names never merge: their arms
- * carry different obligations.
- */
-function mergeHandleMembers(
-  members: GrowableArray<Type>,
-  ctx: CheckerContext | null,
-  loc: SourceLocation | null
-) {
-  var mergeable = 0;
-  for (let m in members) {
-    if (isOwnershipWrapper(m) && ownershipHandleInner(m) != null) {
-      mergeable += 1;
-    }
-  }
-  if (mergeable < 2) {
-    let out = new Array<Type>();
-    for (let m in members) {
-      out.push(m);
-    }
-    return out;
-  }
-
-  // Group the handle members' inner types by handle name.
-  let names = new Array<String>();
-  let inners = new Array<GrowableArray<Type>>();
-  for (let m in members) {
-    if (isOwnershipWrapper(m) && ownershipHandleInner(m) != null) {
-      let alias = m as TypeAliasType;
-      var idx = -1;
-      for (var i = 0; i < names.length; i += 1) {
-        if (names[i] == alias.name) { idx = i; }
-      }
-      if (idx == -1) {
-        names.push(alias.name);
-        inners.push(new Array<Type>());
-        idx = names.length - 1;
-      }
-      inners[idx].push(ownershipHandleInner(m) as Type);
-    }
-  }
-
-  // Rebuild in member order: each handle name appears once, at its
-  // first position, wrapping the union of its inners.
-  let emitted = new Set<String>();
-  let result = new Array<Type>();
-  for (let m in members) {
-    if (isOwnershipWrapper(m) && ownershipHandleInner(m) != null) {
-      let alias = m as TypeAliasType;
-      if (emitted.has(alias.name)) { continue; }
-      emitted.add(alias.name);
-      var idx = 0;
-      for (var i = 0; i < names.length; i += 1) {
-        if (names[i] == alias.name) { idx = i; }
-      }
-      if (inners[idx].length == 1) {
-        result.push(m);
-      } else {
-        let mergedInner = createUnionType(inners[idx], ctx, loc);
-        let mergedArgs = growable<Type>([mergedInner]);
-        result.push(new TypeAliasType(
-          alias.name, alias.typeParameters, mergedInner, true, mergedArgs,
-          alias.isOpaque, alias.declaringModule));
-      }
-    } else {
-      result.push(m);
-    }
-  }
-  return result;
-}
-
-/**
  * A class member of a union is absorbed by a superclass or interface
  * member it is assignable to: `Circle | Shape` is `Shape`, and
  * `HashMap<K, V> | Map<K, V>` is `Map<K, V>`. The arm that produced a
  * class absorbed into an interface is adapted where the join is typed
  * (`adaptJoinedArm` / `adaptToExpected`).
  */
-function foldClassesIntoSupertypes(members: GrowableArray<Type>, ctx: CheckerContext | null) {
-  if (ctx == null || members.length < 2) { return members; }
+function foldClassesIntoSupertypes(members: GrowableArray<Type>, ctx: CheckerContext) {
+  if (members.length < 2) { return members; }
   var hasClass = false;
   var hasSuperCandidate = false;
   var classCount = 0;
@@ -165,186 +76,104 @@ function foldClassesIntoSupertypes(members: GrowableArray<Type>, ctx: CheckerCon
   return kept;
 }
 
-/**
- * A refinement member of a union is absorbed by a member it refines:
- * `Positive | i32` is `i32`, and `Even | Positive` is `Positive` when
- * `Even` is `Positive where (...)`. Every value of the refinement is a
- * value of the other member. Without this, a function that returns a
- * `Positive` on one path and an `i32` on another has a type that no
- * operator takes. Two refinements of one type stay a union.
- */
-function foldRefinementsIntoBases(members: GrowableArray<Type>) {
-  var hasRefinement = false;
-  for (let member in members) {
-    if (member is TypeAliasType && member.predicate != null) {
-      hasRefinement = true;
-    }
-  }
-  if (!hasRefinement || members.length < 2) {
-    return members;
-  }
-  let kept = new Array<Type>();
-  for (let member in members) {
-    var absorbed = false;
-    var level = member;
-    var hops = 0;
-    while (level is TypeAliasType && hops < 32 && !absorbed) {
-      let alias = level;
-      if (alias.predicate == null) {
-        break;
-      }
-      level = alias.target;
-      hops += 1;
-      absorbed = containsType(members, level);
-    }
-    if (!absorbed) {
-      kept.push(member);
-    }
-  }
-  return kept;
-}
-
 export function createUnionType(types: Array<Type>, ctx: CheckerContext | null = null, loc: SourceLocation | null = null): Type {
-  var deduped = new Array<Type>();
-  var hasBoolean = false;
-
-  // Flatten nested unions and collect types
-  for (let type in types) {
-    match (type) {
-      case UnionT {types as inner}: {
-        for (let innerType in inner) {
-          if (innerType is BooleanType) { hasBoolean = true; }
-          if (!containsType(deduped, innerType)) { deduped.push(innerType); }
-        }
-      }
-      case NeverType: {}
-      case BooleanType: {
-        hasBoolean = true;
-        if (!containsType(deduped, type)) { deduped.push(type); }
-      }
-      case _: {
-        if (!containsType(deduped, type)) { deduped.push(type); }
-      }
-    }
+  if (ctx == null) {
+    return normalizeUnionType(types);
   }
-
-  // If the union contains boolean, remove BoolLiteralTypes.
-  if (hasBoolean) {
-    let withoutLits = new Array<Type>();
-    for (let t in deduped) {
-      if (!(t is BoolLiteralType)) {
-        withoutLits.push(t);
-      }
-    }
-    deduped = withoutLits;
-  }
-
-  // Compact NumberLiteralTypes if NumberType exists
-  let hasNum = false;
-  for (let t in deduped) {
-    if (isNumericType(t)) {
-       // Wait, we don't have a single NumberType, but many numeric types like f64.
-       // However, we mainly care about boolean for this bug.
-    }
-  }
-
-  deduped = mergeHandleMembers(deduped, ctx, loc);
-  deduped = foldClassesIntoSupertypes(deduped, ctx);
-  deduped = foldRefinementsIntoBases(deduped);
+  let members = unionMembers(types, ctx.interner, (inners) => createUnionType(inners, ctx, loc));
+  let deduped = foldRefinementsIntoBases(foldClassesIntoSupertypes(members, ctx));
 
   if (deduped.length == 0) { return new NeverType(); }
   if (deduped.length == 1) { return deduped[0]; }
 
-  if (ctx != null) {
-    var hasPrimitive = false;
-    var hasReference = false;
-    var hasInlineTuple = false;
-    var hasErrorMember = false;
-    var represented = 0;
-    let primitiveBases = new Array<String>();
-    let unconstrained = new Array<String>();
+  var hasPrimitive = false;
+  var hasReference = false;
+  var hasInlineTuple = false;
+  var hasErrorMember = false;
+  var represented = 0;
+  let primitiveBases = new Array<String>();
+  let unconstrained = new Array<String>();
 
-    // A type parameter not constrained to references may be bound to a
-    // primitive, so no other member is guaranteed to share its
-    // representation (types.md §"Unbounded Type Parameters in Unions").
-    for (let t in deduped) {
-      if (t is ErrorType) {
-        hasErrorMember = true;
-      }
-      if (!(t is VoidType || t is NeverType || t is ErrorType || t is UnknownType || t is HoleType)) {
-        represented += 1;
-      }
-      let param = unconstrainedTypeParamOf(t);
-      if (param != null && !unconstrained.contains(param.name)) {
-        unconstrained.push(param.name);
-      }
+  // A type parameter not constrained to references may be bound to a
+  // primitive, so no other member is guaranteed to share its
+  // representation (types.md §"Unbounded Type Parameters in Unions").
+  for (let t in deduped) {
+    if (t is ErrorType) {
+      hasErrorMember = true;
     }
-
-    for (let t in deduped) {
-      if (t is InlineTupleT) {
-        hasInlineTuple = true;
-      }
-      // An enum or a distinct alias is carried as the type it wraps, so an
-      // integer enum is numeric here while a string enum is a reference.
-      let repr = representationOf(t);
-      let baseName: String | null = if (isNumericType(repr)) {
-        typeToString(baseType(repr))
-      } else if (repr is BooleanType || repr is BoolLiteralType) {
-        "boolean"
-      } else if (repr is V128Type) {
-        "v128"
-      } else {
-        null
-      };
-
-      if (baseName != null) {
-        hasPrimitive = true;
-        var found = false;
-        for (let primitiveBase in primitiveBases) {
-          if (primitiveBase == baseName) {
-            found = true;
-            break;
-          }
-        }
-        if (!found) {
-          primitiveBases.push(baseName);
-        }
-      } else if (t is VoidType || t is NeverType || t is ErrorType || t is UnknownType || t is HoleType || t is InlineTupleT) {
-        // Neither primitive nor reference.
-      } else {
-        hasReference = true;
-      }      
+    if (!(t is VoidType || t is NeverType || t is ErrorType || t is UnknownType || t is HoleType)) {
+      represented += 1;
     }
-
-    if (unconstrained.length > 0 && represented > 1) {
-      if (!hasErrorMember) {
-        var names = "";
-        for (let n in unconstrained) {
-          names = if (names.length == 0) `'${n}'` else `${names}, '${n}'`;
-        }
-        let first = unconstrained[0];
-        let which = if (unconstrained.length == 1) `Type parameter ${names} is` else `Type parameters ${names} are`;
-        ctx.errorOnceAt(
-          `${which} not constrained to references, so ${if (unconstrained.length == 1) "it" else "they"} may be ` +
-          "bound to a primitive, which cannot be in a union with other types. " +
-          `Constrain it ('${first} extends anyref'), or keep a slot that may be empty as ` +
-          `'WithDefault<${first}>'.`,
-          DiagnosticCode.TypeMismatch,
-          loc
-        );
-      }
-    } else if (hasInlineTuple && (hasPrimitive || hasReference)) {
-      ctx.errorOnceAt("cannot mix inline tuple types with other representations", DiagnosticCode.TypeMismatch, loc);
-    } else if (hasPrimitive && hasReference) {
-      ctx.errorOnceAt("Union types cannot mix primitive types with reference types", DiagnosticCode.TypeMismatch, loc);
-    } else if (primitiveBases.length > 1) {
-      ctx.errorOnceAt("Union types cannot mix primitives of different base types", DiagnosticCode.TypeMismatch, loc);
-    } else {
-      checkTupleUnionMembers(ctx, deduped, loc);
+    let param = unconstrainedTypeParamOf(t);
+    if (param != null && !unconstrained.contains(param.name)) {
+      unconstrained.push(param.name);
     }
   }
 
-  return if (ctx != null) ctx.interner.union(deduped) else new UnionT(deduped);
+  for (let t in deduped) {
+    if (t is InlineTupleT) {
+      hasInlineTuple = true;
+    }
+    // An enum or a distinct alias is carried as the type it wraps, so an
+    // integer enum is numeric here while a string enum is a reference.
+    let repr = representationOf(t);
+    let baseName: String | null = if (isNumericType(repr)) {
+      typeToString(baseType(repr))
+    } else if (repr is BooleanType || repr is BoolLiteralType) {
+      "boolean"
+    } else if (repr is V128Type) {
+      "v128"
+    } else {
+      null
+    };
+
+    if (baseName != null) {
+      hasPrimitive = true;
+      var found = false;
+      for (let primitiveBase in primitiveBases) {
+        if (primitiveBase == baseName) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        primitiveBases.push(baseName);
+      }
+    } else if (t is VoidType || t is NeverType || t is ErrorType || t is UnknownType || t is HoleType || t is InlineTupleT) {
+      // Neither primitive nor reference.
+    } else {
+      hasReference = true;
+    }
+  }
+
+  if (unconstrained.length > 0 && represented > 1) {
+    if (!hasErrorMember) {
+      var names = "";
+      for (let n in unconstrained) {
+        names = if (names.length == 0) `'${n}'` else `${names}, '${n}'`;
+      }
+      let first = unconstrained[0];
+      let which = if (unconstrained.length == 1) `Type parameter ${names} is` else `Type parameters ${names} are`;
+      ctx.errorOnceAt(
+        `${which} not constrained to references, so ${if (unconstrained.length == 1) "it" else "they"} may be ` +
+        "bound to a primitive, which cannot be in a union with other types. " +
+        `Constrain it ('${first} extends anyref'), or keep a slot that may be empty as ` +
+        `'WithDefault<${first}>'.`,
+        DiagnosticCode.TypeMismatch,
+        loc
+      );
+    }
+  } else if (hasInlineTuple && (hasPrimitive || hasReference)) {
+    ctx.errorOnceAt("cannot mix inline tuple types with other representations", DiagnosticCode.TypeMismatch, loc);
+  } else if (hasPrimitive && hasReference) {
+    ctx.errorOnceAt("Union types cannot mix primitive types with reference types", DiagnosticCode.TypeMismatch, loc);
+  } else if (primitiveBases.length > 1) {
+    ctx.errorOnceAt("Union types cannot mix primitives of different base types", DiagnosticCode.TypeMismatch, loc);
+  } else {
+    checkTupleUnionMembers(ctx, deduped, loc);
+  }
+
+  return ctx.interner.union(deduped);
 }
 
 /**

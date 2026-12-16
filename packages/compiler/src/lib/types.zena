@@ -8,7 +8,8 @@
  * - Sealed hierarchy enables exhaustive pattern matching.
  * - Primitive types are singletons (created once in TypeContext).
  * - Complex types (Class, Interface) are mutable classes built incrementally.
- * - Type identity is used for equality (interned generic instantiations).
+ * - Equal types can be distinct objects after substitution. `typesEqual`
+ *   compares their structure and the declarations of nominal types.
  * - The AST is never mutated — types live in the SemanticModel side table.
  */
 import { StringBuilder, IterableUtils, growable } from 'zena:core';
@@ -1900,7 +1901,371 @@ export final class TypeInterner {
   }
 }
 
+/**
+ * Whether two alias types come from one `type` declaration: the same
+ * name in the same library. A synthesized alias has no library and
+ * matches by name alone.
+ */
+export function sameAliasDeclaration(a: TypeAliasType, b: TypeAliasType): boolean {
+  return a.name == b.name && a.declaringModule == b.declaringModule;
+}
 
+/**
+ * Whether `ta` stands for its target: not `distinct`, which names a
+ * nominal type of its own, and not a type operator (`Awaited<T>`),
+ * whose placeholder target is its operand and which compares
+ * nominally (issue #522).
+ */
+export function isTransparentAlias(ta: TypeAliasType): boolean {
+  return !ta.isDistinct && ta.intrinsicName == null;
+}
+
+/** Whether `a` and `b` are instantiations of one interface declaration. */
+export function sameInterfaceDeclaration(a: InterfaceType, b: InterfaceType): boolean {
+  return (a.genericSource ?? a).id == (b.genericSource ?? b).id;
+}
+
+/** An absent argument list differs from a present, empty one. */
+function typeListsEqual(a: Array<Type> | null, b: Array<Type> | null): boolean {
+  if (a == null) { return b == null; }
+  if (b == null || a.length != b.length) { return false; }
+  for (let i in 0..a.length) {
+    if (!typesEqual(a[i], b[i])) { return false; }
+  }
+  return true;
+}
+
+/**
+ * The same equality for checking a type and choosing the members of a
+ * union after substitution. Nominal types must also name the same
+ * declaration. Union member order matters to the specialization key.
+ */
+export function typesEqual(a: Type, b: Type): boolean {
+  if (a === b) { return true; }
+  if (a is TypeAliasType && !(b is TypeAliasType)) {
+    let ta = a;
+    if (isTransparentAlias(ta) && !ta.resolving) {
+      ta.resolving = true;
+      let eq = typesEqual(ta.target, b);
+      ta.resolving = false;
+      return eq;
+    }
+  }
+  if (b is TypeAliasType && !(a is TypeAliasType)) {
+    let tb = b;
+    if (isTransparentAlias(tb) && !tb.resolving) {
+      tb.resolving = true;
+      let eq = typesEqual(a, tb.target);
+      tb.resolving = false;
+      return eq;
+    }
+  }
+  return match (a) {
+    case I32Type: b is I32Type
+    case U32Type: b is U32Type
+    case I64Type: b is I64Type
+    case U64Type: b is U64Type
+    case F32Type: b is F32Type
+    case F64Type: b is F64Type
+    case U8Type: b is U8Type
+    case U16Type: b is U16Type
+    case I8Type: b is I8Type
+    case I16Type: b is I16Type
+    case V128Type: b is V128Type
+    case BooleanType: b is BooleanType
+    case VoidType: b is VoidType
+    case NullType: b is NullType
+    case NeverType: b is NeverType
+    case HoleType: b is HoleType
+    case ErrorType: b is ErrorType
+    case UnknownType: b is UnknownType
+    case AnyRefType: b is AnyRefType
+    case ErasedType: b is ErasedType
+    case EqRefType: b is EqRefType
+    case ExternRefType: b is ExternRefType
+    case BoolLiteralType {value as va}: {
+      if (let BoolLiteralType {value as vb} = b) va == vb else false
+    }
+    case StringLiteralType {value as va}: {
+      if (let StringLiteralType {value as vb} = b) va == vb else false
+    }
+    case NumLiteralType {raw as va}: {
+      if (let NumLiteralType {raw as vb} = b) sameNumericLiteralRaw(va, vb) else false
+    }
+    case ClassType as ca: {
+      match (b) {
+        case ClassType as cb: {
+          (ca.genericSource ?? ca).id == (cb.genericSource ?? cb).id &&
+              typeListsEqual(ca.typeArguments, cb.typeArguments)
+        }
+        case _: false
+      }
+    }
+    case InterfaceType as ia: {
+      match (b) {
+        case InterfaceType as ib: {
+          sameInterfaceDeclaration(ia, ib) && typeListsEqual(ia.typeArguments, ib.typeArguments)
+        }
+        case _: false
+      }
+    }
+    // One object per declaration. Two parameters named T are the same
+    // only if the identity check above succeeded.
+    case TypeParameterType: false
+    case ArrayType {elementType as ea, elementsMutable as ma}: {
+      if (let ArrayType {elementType as eb, elementsMutable as mb} = b) {
+        ma == mb && typesEqual(ea, eb)
+      } else {
+        false
+      }
+    }
+    case TupleType {elementTypes as ea, row as rowA, rowIndex as indexA}: {
+      if (let TupleType {elementTypes as eb, row as rowB, rowIndex as indexB} = b) {
+        rowA === rowB && (rowA == null || indexA == indexB) &&
+          typeListsEqual(ea, eb)
+      } else {
+        false
+      }
+    }
+    case InlineTupleType {elementTypes as ea}: {
+      if (let InlineTupleType {elementTypes as eb} = b) {
+        typeListsEqual(ea, eb)
+      } else {
+        false
+      }
+    }
+    case InlineParamType {param as pa}: {
+      if (let InlineParamType {param as pb} = b) typesEqual(pa, pb) else false
+    }
+    case InlineRecordType {record as ra}: {
+      if (let InlineRecordType {record as rb} = b) typesEqual(ra, rb) else false
+    }
+    case FunctionType as fa: {
+      match (b) {
+        case FunctionType as fb: {
+          if (fa.parameters.length != fb.parameters.length) { return false; }
+          if (!typesEqual(fa.returnType, fb.returnType)) { return false; }
+          typeListsEqual(fa.parameters, fb.parameters)
+        }
+        case _: false
+      }
+    }
+    case UnionType {types as ua}: {
+      if (let UnionType {types as ub} = b) typeListsEqual(ua, ub) else false
+    }
+    case RecordType as ra: {
+      match (b) {
+        case RecordType as rb: {
+          let pa = ra.properties;
+          let pb = rb.properties;
+          if (pa.size != pb.size || ra.row !== rb.row || ra.isExistential != rb.isExistential) { return false; }
+          let keys = pa.keys();
+          for (let key in keys) {
+            if (!pb.has(key)) { return false; }
+            if (!typesEqual(pa[key], pb[key])) { return false; }
+            if (ra.isOptional(key) != rb.isOptional(key)) { return false; }
+          }
+          true
+        }
+        case _: false
+      }
+    }
+    case MixinType as ma: {
+      match (b) {
+        case MixinType as mb: {
+          (ma.genericSource ?? ma) === (mb.genericSource ?? mb) &&
+              typeListsEqual(ma.typeArguments, mb.typeArguments)
+        }
+        case _: false
+      }
+    }
+    case SymbolType as sa: {
+      match (b) {
+        case SymbolType as sb: sa.id == sb.id
+        case _: false
+      }
+    }
+    case ThisType: b is ThisType
+    case TypeAliasType as ta: {
+      match (b) {
+        case TypeAliasType as tb: {
+          sameAliasDeclaration(ta, tb) &&
+              typeListsEqual(ta.typeArguments, tb.typeArguments)
+        }
+        case _: false
+      }
+    }
+    case EnumType as ea: {
+      // Name and declaring library survive a re-parse.
+      match (b) {
+        case EnumType as eb: ea.name == eb.name && ea.declaringModule == eb.declaringModule
+        case _: false
+      }
+    }
+  };
+}
+
+function unionContainsType(types: GrowableArray<Type>, target: Type): boolean {
+  for (let member in types) {
+    if (typesEqual(member, target)) { return true; }
+  }
+  return false;
+}
+
+function collectUnionMembers(types: Array<Type>, out: GrowableArray<Type>): boolean {
+  var hasBoolean = false;
+  for (let t in types) {
+    match (t) {
+      case UnionType {types as inner}: {
+        if (collectUnionMembers(inner, out)) {
+          hasBoolean = true;
+        }
+      }
+      case NeverType: {}
+      case _: {
+        if (t is BooleanType) { hasBoolean = true; }
+        if (!unionContainsType(out, t)) { out.push(t); }
+      }
+    }
+  }
+  return hasBoolean;
+}
+
+/**
+ * Flattens nested unions recursively, drops `never`, deduplicates equal
+ * members, and drops boolean literals when `boolean` is present.
+ */
+function flattenUnionMembers(types: Array<Type>) {
+  let deduped = new GrowableArray<Type>(types.length);
+  let hasBoolean = collectUnionMembers(types, deduped);
+  if (!hasBoolean) {
+    return deduped;
+  }
+  let withoutLits = new GrowableArray<Type>();
+  for (let t in deduped) {
+    if (!(t is BoolLiteralType)) {
+      withoutLits.push(t);
+    }
+  }
+  return withoutLits;
+}
+
+/**
+ * The members shared by substitution and the checker's union rule.
+ * `Own<A> | Own<B>` is `Own<A | B>`: the handle is erased and the
+ * obligation is the same. At a source join the checker must check the
+ * inner union too, so it supplies `combineInner`.
+ */
+export function unionMembers(
+  types: Array<Type>,
+  interner: TypeInterner | null,
+  combineInner: ((inners: GrowableArray<Type>) => Type) | null = null
+): GrowableArray<Type> {
+  let members = flattenUnionMembers(types);
+  var mergeable = 0;
+  for (let m in members) {
+    if (ownershipHandleInner(m) != null) {
+      mergeable += 1;
+      if (mergeable == 2) { break; }
+    }
+  }
+  if (mergeable < 2) {
+    return members;
+  }
+
+  let groups = new HashMap<OwnershipHandle, GrowableArray<Type>>();
+  for (let m in members) {
+    let inner = ownershipHandleInner(m);
+    if (inner == null) { continue; }
+    let handle = ownershipHandleOf(m);
+    if (let (true, group) = groups.get(handle)) {
+      group.push(inner);
+    } else {
+      groups[handle] = growable<Type>([inner]);
+    }
+  }
+
+  // Keep each handle at its first position. The order is part of the
+  // union's key, so iterating the groups instead would change the type.
+  let result = new GrowableArray<Type>();
+  for (let m in members) {
+    if (ownershipHandleInner(m) == null) {
+      result.push(m);
+      continue;
+    }
+    let handle = ownershipHandleOf(m);
+    if (let (true, inners) = groups.get(handle)) {
+      groups.delete(handle);
+      if (inners.length == 1) {
+        result.push(m);
+      } else {
+        let alias = m as TypeAliasType;
+        let mergedInner = if (combineInner != null) combineInner(inners)
+            else normalizeUnionType(inners, interner);
+        let mergedArgs = growable<Type>([mergedInner]);
+        result.push(new TypeAliasType(
+          alias.name, alias.typeParameters, mergedInner, true, mergedArgs,
+          alias.isOpaque, alias.declaringModule));
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * A refinement member of a union is absorbed by a member it refines:
+ * `Positive | i32` is `i32`, and `Even | Positive` is `Positive` when
+ * `Even` is `Positive where (...)`. Every value of the refinement is a
+ * value of the other member. Without this, a function that returns a
+ * `Positive` on one path and an `i32` on another has a type that no
+ * operator takes. Two refinements of one type stay a union.
+ */
+export function foldRefinementsIntoBases(members: GrowableArray<Type>): GrowableArray<Type> {
+  var hasRefinement = false;
+  for (let member in members) {
+    if (member is TypeAliasType && member.predicate != null) {
+      hasRefinement = true;
+    }
+  }
+  if (!hasRefinement || members.length < 2) {
+    return members;
+  }
+  let kept = new GrowableArray<Type>();
+  for (let member in members) {
+    var absorbed = false;
+    var level = member;
+    var hops = 0;
+    while (level is TypeAliasType && hops < 32 && !absorbed) {
+      let alias = level;
+      if (alias.predicate == null) {
+        break;
+      }
+      level = alias.target;
+      hops += 1;
+      absorbed = unionContainsType(members, level);
+    }
+    if (!absorbed) {
+      kept.push(member);
+    }
+  }
+  return kept;
+}
+
+/**
+ * Substitution can turn `Box<Reader | Rest>` into `Box<Reader>`. A raw
+ * union here would give the field read and its caller different Wasm
+ * structs. Only the checker can absorb a class into an interface: it
+ * must also arrange to pack the value at the join.
+ */
+export function normalizeUnionType(
+  types: Array<Type>,
+  interner: TypeInterner | null = null
+): Type {
+  let deduped = foldRefinementsIntoBases(unionMembers(types, interner));
+  if (deduped.length == 0) { return neverSingleton; }
+  if (deduped.length == 1) { return deduped[0]; }
+  return if (interner != null) interner.union(deduped) else new UnionType(deduped);
+}
 
 /**
  * A number that changes whenever any input of `substituteInType`'s
@@ -2119,12 +2484,12 @@ function substituteInType(
       if (sub is RecordType) new InlineRecordType(sub) as Type else t
     }
     case UnionType {types}: {
-      let newTypes = new Array<Type>();
+      let newTypes = new GrowableArray<Type>(types.length);
       for (let ut in types) {
         let sub = substituteInType(ut, typeParameters, typeArguments);
         newTypes.push((sub ?? ut));
       }
-      new UnionType(toGrowable(newTypes))
+      normalizeUnionType(newTypes)
     }
     case RecordType as rec: {
       let newProps = new Map<String, Type>();
@@ -3741,24 +4106,11 @@ export function awaitedTypeOf(t: Type): Type {
     return arm;
   };
   if (t is UnionType) {
-    let mapped = new Array<Type>();
+    let mapped = new GrowableArray<Type>(t.types.length);
     for (let arm in t.types) {
-      let next = unwrapArm(arm);
-      var seen = false;
-      for (let existing in mapped) {
-        if (instantiationKeyOf(existing) == instantiationKeyOf(next)) {
-          seen = true;
-          break;
-        }
-      }
-      if (!seen) {
-        mapped.push(next);
-      }
+      mapped.push(unwrapArm(arm));
     }
-    if (mapped.length == 1) {
-      return mapped[0];
-    }
-    return new UnionType(mapped);
+    return normalizeUnionType(mapped);
   }
   return unwrapArm(t);
 }
