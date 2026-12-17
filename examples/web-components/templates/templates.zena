@@ -1,0 +1,148 @@
+import { Borrow } from 'zena:core';
+import { nodeToInput } from 'wasm:js/cast';
+import { Event } from 'wasm:js/global';
+import { document } from 'wasm:js/scope';
+import { html, render, TemplateResult } from './lit.zena';
+
+export { EventListener } from './lit.zena';
+
+final class Todo {
+  id: i32;
+  label: String;
+  var done = false;
+
+  new(this.id, this.label);
+}
+
+var count = 0;
+var draft = '';
+var nextTodoId = 1;
+let todos = new Array<Todo>();
+
+function counterState(): String {
+  if (count > 0) { return 'positive'; }
+  if (count < 0) { return 'negative'; }
+  return 'zero';
+}
+
+function counterBadge(): String {
+  if (count == 0) { return 'neutral'; }
+  if (count > 0) { return `+${count}`; }
+  return `${count}`;
+}
+
+function todoSummary(): String {
+  if (todos.length == 1) { return '1 todo'; }
+  return `${todos.length} todos`;
+}
+
+function decrement(): void {
+  count -= 1;
+  update();
+}
+
+function increment(): void {
+  count += 1;
+  update();
+}
+
+function resetCount(): void {
+  count = 0;
+  update();
+}
+
+function onDraftInput(ev: Borrow<Event>): void {
+  if (let (true, target) = ev.target) {
+    draft = nodeToInput(target).value;
+  }
+}
+
+function onAddTodo(ev: Borrow<Event>): void {
+  ev.preventDefault();
+  let label = draft.trim();
+  if (label.length > 0) {
+    todos.push(new Todo(nextTodoId, label));
+    nextTodoId += 1;
+    draft = '';
+    update();
+  }
+}
+
+function clearTodos(): void {
+  todos.clear();
+  update();
+}
+
+function toggleTodo(todo: Todo): void {
+  todo.done = !todo.done;
+  update();
+}
+
+function renderCounter(): TemplateResult {
+  return html`
+    <section class="card">
+      <h2>Counter</h2>
+      <div class="controls">
+        <button type="button" @click=${decrement}>-1</button>
+        <button type="button" @click=${increment}>+1</button>
+        <button type="button" @click=${resetCount}>Reset</button>
+      </div>
+      <div class="counter-readout">
+        <span class="counter-value" data-state=${counterState()}>${count}</span>
+        <span class="badge">${counterBadge()}</span>
+      </div>
+    </section>
+  `;
+}
+
+function renderTodos(): TemplateResult {
+  return html`
+    <section class="card">
+      <div class="card-header">
+        <h2>Todos</h2>
+        <span class="muted">${todoSummary()}</span>
+      </div>
+      <div class="controls">
+        <form class="todo-form" @submit=${onAddTodo}>
+          <input
+            type="text"
+            placeholder="Add a todo..."
+            .value=${draft}
+            @input=${onDraftInput}
+          />
+          <button type="submit">Add</button>
+        </form>
+        <button type="button" @click=${clearTodos}>Clear all</button>
+      </div>
+      <p class="muted" ?hidden=${todos.length > 0}>No todos yet. Add one above.</p>
+      <ul class="item-list">
+        ${todos.map((todo) => html`
+          <li
+            class=${if (todo.done) { 'item-row done' } else { 'item-row' }}
+            @click=${() => toggleTodo(todo)}
+          >
+            <span class="item-index">#${todo.id}</span>
+            <span class="item-label">${todo.label}</span>
+          </li>
+        `)}
+      </ul>
+    </section>
+  `;
+}
+
+function appView(): TemplateResult {
+  return html`
+    ${renderCounter()}
+    ${renderTodos()}
+  `;
+}
+
+function update(): void {
+  if (let (true, root) = document().getElementById('app')) {
+    render(appView(), root);
+  }
+}
+
+export function init(): void {
+  update();
+}

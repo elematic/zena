@@ -1,0 +1,94 @@
+// Full multi-interface Web Platform WIT layout following JS-Reference.md and
+// component-web-bindings (`wasm:js/global`, `wasm:js/scope`, `wasm:js/console`).
+//
+// Requires a host whose component binary decoder supports instance types
+// (`0x42`), `get()`/`set()` accessors, and `@external-id`.
+package wasm:js;
+
+interface console {
+  log: func(msg: string);
+  warn: func(msg: string);
+  error: func(msg: string);
+}
+
+interface global {
+  resource error {
+    to-string: func() -> string;
+  }
+
+  resource DOM-token-list {
+    length: get() -> u32;
+    item: func(index: u32) -> option<string>;
+    contains: func(token: string) -> bool;
+    toggle: func(token: string) -> result<bool, error>;
+    @external-id("add")
+    add-one: func(token: string) -> result<_, error>;
+    @external-id("add")
+    add-two: func(token1: string, token2: string) -> result<_, error>;
+    @external-id("remove")
+    remove-one: func(token: string) -> result<_, error>;
+  }
+
+  resource element {
+    tag-name: get() -> string;
+    id: get() -> string;
+    id: set(value: string);
+    class-name: get() -> string;
+    class-name: set(value: string);
+    class-list: get() -> DOM-token-list;
+    text-content: get() -> option<string>;
+    text-content: set(value: option<string>);
+    child-element-count: get() -> u32;
+    first-element-child: get() -> option<element>;
+    next-element-sibling: get() -> option<element>;
+    get-attribute: func(qualified-name: string) -> option<string>;
+    set-attribute: func(qualified-name: string, value: string) -> result<_, error>;
+    remove-attribute: func(qualified-name: string);
+    query-selector: func(selectors: string) -> result<option<element>, error>;
+    append-child: func(child: borrow<element>) -> result<element, error>;
+    remove: func();
+  }
+
+  resource HTML-element {
+    tag-name: get() -> string;
+    id: get() -> string;
+    id: set(value: string);
+    class-list: get() -> DOM-token-list;
+    text-content: get() -> option<string>;
+    text-content: set(value: option<string>);
+    child-element-count: get() -> u32;
+    first-element-child: get() -> option<element>;
+    query-selector: func(selectors: string) -> result<option<element>, error>;
+    append-child: func(child: borrow<element>) -> result<element, error>;
+  }
+
+  resource document {
+    title: get() -> string;
+    title: set(value: string);
+    body: get() -> option<HTML-element>;
+    create-element: func(local-name: string) -> result<element, error>;
+    get-element-by-id: func(element-id: string) -> option<element>;
+    query-selector: func(selectors: string) -> result<option<element>, error>;
+  }
+
+  resource performance {
+    now: func() -> f64;
+  }
+}
+
+interface scope {
+  use global.{document as document-type, performance as performance-type};
+
+  document: get() -> document-type;
+  performance: get() -> performance-type;
+}
+
+world hello-dom-interfaces {
+  import global;
+  @external-id("wasm:js/global")
+  import scope: scope;
+  @external-id("wasm:js/global/console")
+  import console: console;
+
+  export run: func();
+}

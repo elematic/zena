@@ -1,0 +1,118 @@
+// Flat world-level Web Platform WIT bindings for Firefox Nightly's current
+// Component Model prototype (which supports world-level resource/function
+// imports without 0x42 instance types).
+//
+// - `hello-dom` and `dom-app` use plain method names paired with `web-host.js`,
+//   matching the binary subset used by eqrion.github.io/component-demos.
+// - `hello-dom-native` uses `get()`/`set()` accessors and `@external-id`
+//   directly against `globalThis` with no JS shim (still flat world-level,
+//   with no 0x42 instance types).
+//
+// See `web-interfaces.wit` for the multi-interface `wasm:js/global` + `scope`
+// + `console` layout from JS-Reference.md.
+package wasm:js;
+
+world hello-dom {
+  resource dom-token-list {
+    add: func(token: string);
+  }
+
+  resource element {
+    get-class-list: func() -> dom-token-list;
+    set-text-content: func(value: string);
+  }
+
+  resource html-element {
+    append: func(node: borrow<element>);
+    append-child: func(child: borrow<element>) -> element;
+  }
+
+  resource document {
+    get-body: func() -> option<html-element>;
+    create-element: func(local-name: string) -> element;
+  }
+
+  resource window {
+    get-document: func() -> document;
+  }
+
+  import log: func(msg: string);
+  import get-window: func() -> window;
+
+  export run: func();
+}
+
+world dom-app {
+  resource dom-token-list {
+    add: func(token: string);
+    remove: func(token: string);
+  }
+
+  resource element {
+    get-class-list: func() -> dom-token-list;
+    set-id: func(value: string);
+    set-class-name: func(value: string);
+    set-text-content: func(value: string);
+    get-child-element-count: func() -> u32;
+    get-first-element-child: func() -> option<element>;
+    get-attribute: func(qualified-name: string) -> option<string>;
+    set-attribute: func(qualified-name: string, value: string);
+    remove-attribute: func(qualified-name: string);
+    append: func(node: borrow<element>);
+    append-child: func(child: borrow<element>) -> element;
+    remove: func();
+  }
+
+  resource html-element {
+    append: func(node: borrow<element>);
+    append-child: func(child: borrow<element>) -> element;
+  }
+
+  resource document {
+    set-title: func(value: string);
+    get-body: func() -> option<html-element>;
+    create-element: func(local-name: string) -> element;
+    get-element-by-id: func(element-id: string) -> option<element>;
+  }
+
+  resource window {
+    get-document: func() -> document;
+  }
+
+  import log: func(msg: string);
+  import get-window: func() -> window;
+
+  export mount: func();
+  export increment: func();
+  export decrement: func();
+  export add-item: func(label: string);
+  export clear-items: func();
+}
+
+world hello-dom-native {
+  resource DOM-token-list {
+    @external-id("add")
+    add-two: func(token1: string, token2: string);
+  }
+
+  resource element {
+    class-list: get() -> DOM-token-list;
+    text-content: get() -> option<string>;
+    text-content: set(value: option<string>);
+  }
+
+  resource HTML-element {
+    append: func(node: borrow<element>);
+    append-child: func(child: borrow<element>) -> element;
+  }
+
+  resource document {
+    body: get() -> option<HTML-element>;
+    create-element: func(local-name: string) -> element;
+  }
+
+  @external-id("document")
+  import global-document: get() -> document;
+
+  export run: func();
+}

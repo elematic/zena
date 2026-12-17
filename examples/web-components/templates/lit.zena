@@ -1,0 +1,620 @@
+// Minimal lit-html-style template library running directly on Firefox's
+// Component Model DOM bindings (`<template>`, `innerHTML`, `importNode`,
+// `TreeWalker`, `wasm:js/callbacks`, and `wasm:js/cast`) with zero JS glue.
+
+import {
+  Borrow, Disposable, Own, StringBuilder, TemplateStringsArray, Unmanaged,
+  adopt, disown,
+} from 'zena:core';
+import { EventListener as CallbackEventListener } from 'wasm:js/callbacks';
+import {
+  Comment, DocumentFragment, Element, Event, HTMLInputElement, HTMLTemplateElement, Node,
+} from 'wasm:js/global';
+import { fragmentToNode, nodeToComment, nodeToElement, nodeToInput } from 'wasm:js/cast';
+import { document } from 'wasm:js/scope';
+
+// ============================================================================
+// Callback table for `wasm:js/callbacks`
+// ============================================================================
+
+export type Listener = (ev: Borrow<Event>) => void;
+
+let handlers = new GrowableArray<Listener | null>();
+
+export final class EventListener implements Disposable {
+  #id: i32;
+
+  new(rep: u64) : #id = rep as i32;
+
+  call(ev: Own<Event>): void {
+    handlers[this.#id]?(ev);
+  }
+
+  [Disposable.dispose](): void {
+    handlers[this.#id] = null;
+  }
+}
+
+// ============================================================================
+// Public template API
+// ============================================================================
+
+export type TemplateValue =
+  String
+  | Box<i32>
+  | Box<boolean>
+  | Listener
+  | TemplateResult
+  | Array<TemplateResult>
+  | null;
+
+export final class TemplateResult {
+  strings: TemplateStringsArray;
+  values: FixedArray<TemplateValue>;
+
+  new(this.strings, this.values);
+}
+
+export function html(
+  strings: TemplateStringsArray,
+  values: FixedArray<TemplateValue>,
+): TemplateResult {
+  return new TemplateResult(strings, values);
+}
+
+// ============================================================================
+// Template compilation (cached by `TemplateStringsArray` identity)
+// ============================================================================
+
+enum PartKind {
+  Child,
+  Attr,
+  BoolAttr,
+  Prop,
+  Event,
+}
+
+final class PartSpec {
+  kind: PartKind;
+  name: String;
+  valueIndex: i32;
+  var nodeIndex: i32 = -1;
+
+  new(this.kind, this.name, this.valueIndex);
+}
+
+final class CompiledTemplate {
+  strings: TemplateStringsArray;
+  template: Unmanaged<HTMLTemplateElement>;
+  parts: GrowableArray<PartSpec>;
+
+  new(this.strings, this.template, this.parts);
+}
+
+let templateCache = new GrowableArray<CompiledTemplate>();
+
+function isTagStartByte(b: i32): boolean {
+  return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 47; // A-Z, a-z, '/'
+}
+
+function isAttrNameByte(b: i32): boolean {
+  return (
+    (b >= 65 && b <= 90) ||
+    (b >= 97 && b <= 122) ||
+    (b >= 48 && b <= 57) ||
+    b == 45 || // '-'
+    b == 95 || // '_'
+    b == 64 || // '@'
+    b == 63 || // '?'
+    b == 46    // '.'
+  );
+}
+
+function compileTemplate(strings: TemplateStringsArray): CompiledTemplate {
+  for (let cached in templateCache) {
+    if (cached.strings == strings) {
+      return cached;
+    }
+  }
+
+  let htmlBuf = new StringBuilder();
+  let specs = new GrowableArray<PartSpec>();
+  var inTag = false;
+  var inQuote = 0;
+  var stripLeadingQuote = 0;
+
+  for (var i = 0; i < strings.length; i += 1) {
+    var chunk = strings[i];
+    if (stripLeadingQuote != 0 && chunk.length > 0 && chunk.getByteAt(0) == stripLeadingQuote) {
+      chunk = chunk.sliceBytes(1, chunk.length);
+    }
+    stripLeadingQuote = 0;
+
+    // Scan `chunk` to know whether the hole following it sits inside a start tag.
+    for (var j = 0; j < chunk.length; j += 1) {
+      let b = chunk.getByteAt(j);
+      if (!inTag) {
+        if (b == 60 && j + 1 < chunk.length && isTagStartByte(chunk.getByteAt(j + 1))) {
+          inTag = true;
+        }
+      } else if (inQuote != 0) {
+        if (b == inQuote) {
+          inQuote = 0;
+        }
+      } else if (b == 34 || b == 39) {
+        inQuote = b;
+      } else if (b == 62) {
+        inTag = false;
+      }
+    }
+
+    if (i == strings.length - 1) {
+      htmlBuf.append(chunk);
+      break;
+    }
+
+    if (!inTag) {
+      htmlBuf.append(chunk);
+      htmlBuf.append('<!--z-->');
+      specs.push(new PartSpec(PartKind.Child, '', i));
+      continue;
+    }
+
+    // Inside a tag: parse `name=` (or `name="`) immediately preceding `${...}`.
+    var end = chunk.length;
+    if (end > 0 && (chunk.getByteAt(end - 1) == 34 || chunk.getByteAt(end - 1) == 39)) {
+      let q = chunk.getByteAt(end - 1);
+      if (inQuote == q) {
+        inQuote = 0;
+        stripLeadingQuote = q;
+      }
+      end -= 1;
+    }
+    while (end > 0 && chunk.getByteAt(end - 1) == 32) {
+      end -= 1;
+    }
+    if (end > 0 && chunk.getByteAt(end - 1) == 61) { // '='
+      end -= 1;
+    }
+    while (end > 0 && chunk.getByteAt(end - 1) == 32) {
+      end -= 1;
+    }
+    let nameEnd = end;
+    while (end > 0 && isAttrNameByte(chunk.getByteAt(end - 1))) {
+      end -= 1;
+    }
+    let rawName = chunk.sliceBytes(end, nameEnd);
+    var kind = PartKind.Attr;
+    var attrName = rawName;
+    if (rawName.length > 0) {
+      let first = rawName.getByteAt(0);
+      if (first == 64) { // '@'
+        kind = PartKind.Event;
+        attrName = rawName.sliceBytes(1, rawName.length);
+      } else if (first == 63) { // '?'
+        kind = PartKind.BoolAttr;
+        attrName = rawName.sliceBytes(1, rawName.length);
+      } else if (first == 46) { // '.'
+        kind = PartKind.Prop;
+        attrName = rawName.sliceBytes(1, rawName.length);
+      }
+    }
+    htmlBuf.append(chunk.sliceBytes(0, end));
+    htmlBuf.append(`data-z-${i}=""`);
+    specs.push(new PartSpec(kind, attrName, i));
+  }
+
+  let doc = document();
+  let tpl = doc.createTemplate('template');
+  tpl.innerHTML = htmlBuf.toString();
+
+  // Walk `template.content` once via TreeWalker (`SHOW_ELEMENT | SHOW_COMMENT` = 129)
+  // to record each part's node index and strip temporary marker attributes.
+  let contentNode = fragmentToNode(tpl.content);
+  let walker = doc.createTreeWalker(contentNode, 129);
+  var nodeIndex = 0;
+  var nextChildSpec = 0;
+
+  while (let (true, node) = walker.nextNode()) {
+    let ntype = node.nodeType;
+    if (ntype == 8) { // Comment
+      if (let (true, val) = node.nodeValue) {
+        if (val == 'z') {
+          while (nextChildSpec < specs.length && specs[nextChildSpec].kind != PartKind.Child) {
+            nextChildSpec += 1;
+          }
+          if (nextChildSpec < specs.length) {
+            specs[nextChildSpec].nodeIndex = nodeIndex;
+            nextChildSpec += 1;
+          }
+        }
+      }
+    } else if (ntype == 1) { // Element
+      let el = nodeToElement(node);
+      for (let spec in specs) {
+        if (spec.kind != PartKind.Child && spec.nodeIndex < 0) {
+          let marker = `data-z-${spec.valueIndex}`;
+          if (el.hasAttribute(marker)) {
+            spec.nodeIndex = nodeIndex;
+            el.removeAttribute(marker);
+          }
+        }
+      }
+    }
+    nodeIndex += 1;
+  }
+
+  let compiled = new CompiledTemplate(strings, disown(tpl), specs);
+  templateCache.push(compiled);
+  return compiled;
+}
+
+// ============================================================================
+// Live DOM parts
+// ============================================================================
+
+var nextMarkerId = 1;
+
+interface Part {
+  commit(value: TemplateValue): void;
+  release(): void;
+}
+
+final class AttrPart implements Part {
+  var #el: Unmanaged<Element> | null;
+  #name: String;
+  var #last: String | null = null;
+
+  new(el: Own<Element>, this.#name) : #el = disown(el);
+
+  commit(value: TemplateValue): void {
+    let el = this.#el;
+    if (el == null) { return; }
+    let next = valueToString(value);
+    if (this.#last != next) {
+      this.#last = next;
+      el.setAttribute(this.#name, next);
+    }
+  }
+
+  release(): void {
+    let el = this.#el;
+    if (el != null) {
+      this.#el = null;
+      let _ = adopt(el);
+    }
+  }
+}
+
+final class BoolAttrPart implements Part {
+  var #el: Unmanaged<Element> | null;
+  #name: String;
+  var #hasLast = false;
+  var #last = false;
+
+  new(el: Own<Element>, this.#name) : #el = disown(el);
+
+  commit(value: TemplateValue): void {
+    let el = this.#el;
+    if (el == null) { return; }
+    let next = match (value) {
+      case Box<boolean> as b: b.value
+      case null: false
+      case _: true
+    };
+    if (!this.#hasLast || this.#last != next) {
+      this.#hasLast = true;
+      this.#last = next;
+      if (next) {
+        el.setAttribute(this.#name, '');
+      } else {
+        el.removeAttribute(this.#name);
+      }
+    }
+  }
+
+  release(): void {
+    let el = this.#el;
+    if (el != null) {
+      this.#el = null;
+      let _ = adopt(el);
+    }
+  }
+}
+
+final class InputValuePart implements Part {
+  var #input: Unmanaged<HTMLInputElement> | null;
+  var #last: String | null = null;
+
+  new(input: Own<HTMLInputElement>) : #input = disown(input);
+
+  commit(value: TemplateValue): void {
+    let input = this.#input;
+    if (input == null) { return; }
+    let next = valueToString(value);
+    if (this.#last != next || input.value != next) {
+      this.#last = next;
+      input.value = next;
+    }
+  }
+
+  release(): void {
+    let input = this.#input;
+    if (input != null) {
+      this.#input = null;
+      let _ = adopt(input);
+    }
+  }
+}
+
+final class EventPart implements Part {
+  #slot: i32;
+
+  new(el: Borrow<Element>, eventName: String) : #slot = handlers.length {
+    let id = this.#slot as u64;
+    handlers.push(null);
+    el.addEventListener(eventName, CallbackEventListener.create(id));
+  }
+
+  commit(value: TemplateValue): void {
+    handlers[this.#slot] = match (value) {
+      case String: null
+      case Box<i32>: null
+      case Box<boolean>: null
+      case TemplateResult: null
+      case Array<TemplateResult>: null
+      case null: null
+      case let fn: fn
+    };
+  }
+
+  release(): void {
+    handlers[this.#slot] = null;
+  }
+}
+
+final class ChildPart implements Part {
+  var #startNode: Unmanaged<Comment> | null;
+  var #endNode: Unmanaged<Comment> | null;
+  #endMarker: String;
+  var #textNode: Unmanaged<Node> | null = null;
+  var #lastText: String | null = null;
+  var #instance: TemplateInstance | null = null;
+  var #itemParts: GrowableArray<ChildPart> | null = null;
+
+  new(startNode: Own<Comment>, endNode: Own<Comment>, this.#endMarker)
+    : #startNode = disown(startNode), #endNode = disown(endNode);
+
+  #clear(): void {
+    let tn = this.#textNode;
+    if (tn != null) {
+      this.#textNode = null;
+      let _ = adopt(tn);
+    }
+    this.#lastText = null;
+    let inst = this.#instance;
+    if (inst != null) {
+      this.#instance = null;
+      inst.release();
+    }
+    let items = this.#itemParts;
+    if (items != null) {
+      this.#itemParts = null;
+      for (let item in items) {
+        item.destroy();
+      }
+    }
+    let start = this.#startNode;
+    let end = this.#endNode;
+    if (start != null && end != null) {
+      if (let (true, parent) = end.parentNode) {
+        while (let (true, next) = start.nextSibling) {
+          if (next.nodeType == 8) {
+            if (let (true, val) = next.nodeValue) {
+              if (val == this.#endMarker) {
+                break;
+              }
+            }
+          }
+          parent.removeChild(next);
+        }
+      }
+    }
+  }
+
+  release(): void {
+    this.#clear();
+    let start = this.#startNode;
+    if (start != null) {
+      this.#startNode = null;
+      let _ = adopt(start);
+    }
+    let end = this.#endNode;
+    if (end != null) {
+      this.#endNode = null;
+      let _ = adopt(end);
+    }
+  }
+
+  destroy(): void {
+    this.#clear();
+    let start = this.#startNode;
+    if (start != null) {
+      start.remove();
+    }
+    let end = this.#endNode;
+    if (end != null) {
+      end.remove();
+    }
+    this.release();
+  }
+
+  commit(value: TemplateValue): void {
+    let end = this.#endNode;
+    if (end == null) { return; }
+    match (value) {
+      case null: {
+        this.#clear();
+      }
+      case TemplateResult as result: {
+        let existing = this.#instance;
+        if (existing != null && existing.strings == result.strings) {
+          existing.update(result.values);
+          return;
+        }
+        this.#clear();
+        let (frag, inst) = instantiate(compileTemplate(result.strings));
+        inst.update(result.values);
+        end.beforeFragment(frag);
+        this.#instance = inst;
+      }
+      case Array<TemplateResult> as items: {
+        if (this.#itemParts == null) {
+          this.#clear();
+          this.#itemParts = new GrowableArray<ChildPart>();
+        }
+        let parts = this.#itemParts as GrowableArray<ChildPart>;
+        for (var i = 0; i < items.length; i += 1) {
+          if (i < parts.length) {
+            parts[i].commit(items[i]);
+          } else {
+            let doc = document();
+            let marker = `e${nextMarkerId}`;
+            nextMarkerId += 1;
+            let start = doc.createComment('s');
+            let itemEnd = doc.createComment(marker);
+            end.beforeComment(start);
+            end.beforeComment(itemEnd);
+            let itemPart = new ChildPart(start, itemEnd, marker);
+            itemPart.commit(items[i]);
+            parts.push(itemPart);
+          }
+        }
+        while (parts.length > items.length) {
+          parts.pop().destroy();
+        }
+      }
+      case _: {
+        let text = valueToString(value);
+        let tn = this.#textNode;
+        if (tn != null) {
+          if (this.#lastText != text) {
+            this.#lastText = text;
+            tn.nodeValue = some(text);
+          }
+          return;
+        }
+        this.#clear();
+        let newText = document().createTextNode(text);
+        end.before(newText);
+        this.#textNode = disown(newText);
+        this.#lastText = text;
+      }
+    }
+  }
+}
+
+final class TemplateInstance {
+  strings: TemplateStringsArray;
+  #parts: GrowableArray<Part>;
+
+  new(this.strings, this.#parts);
+
+  update(values: FixedArray<TemplateValue>): void {
+    for (var i = 0; i < this.#parts.length; i += 1) {
+      this.#parts[i].commit(values[i]);
+    }
+  }
+
+  release(): void {
+    for (let part in this.#parts) {
+      part.release();
+    }
+    this.#parts.clear();
+  }
+}
+
+function valueToString(value: TemplateValue): String {
+  return match (value) {
+    case String as s: s
+    case Box<i32> as n: i32ToString(n.value)
+    case Box<boolean> as b: if (b.value) { 'true' } else { 'false' }
+    case _: ''
+  };
+}
+
+function instantiate(compiled: CompiledTemplate): (Own<DocumentFragment>, TemplateInstance) {
+  let doc = document();
+  let frag = doc.importNode(compiled.template.content, true);
+  let parts = new GrowableArray<Part>();
+
+  if (compiled.parts.length > 0) {
+    let walker = doc.createTreeWalker(fragmentToNode(frag), 129);
+    var nodeIndex = 0;
+    var partCursor = 0;
+
+    while (partCursor < compiled.parts.length) {
+      if (let (true, node) = walker.nextNode()) {
+        if (compiled.parts[partCursor].nodeIndex == nodeIndex) {
+          if (compiled.parts[partCursor].kind == PartKind.Child) {
+            let marker = `e${nextMarkerId}`;
+            nextMarkerId += 1;
+            let endComment = nodeToComment(node);
+            endComment.nodeValue = some(marker);
+            let start = doc.createComment('s');
+            endComment.beforeComment(start);
+            parts.push(new ChildPart(start, endComment, marker));
+            partCursor += 1;
+          } else {
+            while (
+              partCursor < compiled.parts.length &&
+              compiled.parts[partCursor].nodeIndex == nodeIndex
+            ) {
+              let spec = compiled.parts[partCursor];
+              if (spec.kind == PartKind.Event) {
+                parts.push(new EventPart(nodeToElement(node), spec.name));
+              } else if (spec.kind == PartKind.BoolAttr) {
+                parts.push(new BoolAttrPart(nodeToElement(node), spec.name));
+              } else if (spec.kind == PartKind.Prop) {
+                parts.push(new InputValuePart(nodeToInput(node)));
+              } else {
+                parts.push(new AttrPart(nodeToElement(node), spec.name));
+              }
+              partCursor += 1;
+            }
+          }
+        }
+        nodeIndex += 1;
+      } else {
+        break;
+      }
+    }
+  }
+
+  return (frag, new TemplateInstance(compiled.strings, parts));
+}
+
+// ============================================================================
+// Top-level render()
+// ============================================================================
+
+let rootParts = new Map<String, ChildPart>();
+
+export function render(result: TemplateResult, container: Borrow<Element>): void {
+  let key = container.id;
+  if (let (true, existing) = rootParts.get(key)) {
+    existing.commit(result);
+    return;
+  }
+  container.textContent = some('');
+  let doc = document();
+  let marker = `e${nextMarkerId}`;
+  nextMarkerId += 1;
+  let start = doc.createComment('s');
+  let end = doc.createComment(marker);
+  container.appendComment(start);
+  container.appendComment(end);
+  let root = new ChildPart(start, end, marker);
+  rootParts[key] = root;
+  root.commit(result);
+}
