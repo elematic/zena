@@ -2011,4 +2011,181 @@ world only {
     isFalse(tupleWrapSrc.contains('Some'),
       `export wrapper must not mention Some:\n${tupleWrapSrc}`);
   });
+
+  test('synthesizes resource get/set accessors and world-level function imports', async () => {
+    let host = new MockHost();
+    host.addFile('/mem/wit/web.wit', `
+      package wasm:js;
+      interface global {
+        resource error {
+          message: get() -> string;
+        }
+        resource element {
+          id: get() -> string;
+          id: set(value: string);
+          text-content: get() -> option<string>;
+          text-content: set(value: option<string>) -> result<_, error>;
+        }
+      }
+      interface scope {
+        use global.{element};
+        root: get() -> element;
+      }
+      world app {
+        import log: func(msg: string);
+        import global;
+        @external-id("wasm:js/global")
+        import scope: scope;
+        export run: func();
+      }
+    `);
+    let globalSrc = await synthesizeWitModule(host, 'wit:/mem/wit#wasm:js/global');
+    isTrue(globalSrc.contains('[method][get]element.id'),
+      `getter extern missing:\n${globalSrc}`);
+    isTrue(globalSrc.contains('[method][set]element.id'),
+      `void setter extern missing:\n${globalSrc}`);
+    isTrue(globalSrc.contains('id: String {\n    get { return this.#witGetId(); }\n    set(value) { this.#witSetId(value); }\n  }'),
+      `paired property getter/setter missing:\n${globalSrc}`);
+    isTrue(globalSrc.contains('textContent: Option<String> {\n    get { return this.#witGetTextContent(); }\n  }'),
+      `readonly property getter missing:\n${globalSrc}`);
+    isTrue(globalSrc.contains('export resource class Element {'),
+      `wasm:js resource should render as resource class:\n${globalSrc}`);
+    isTrue(globalSrc.contains('setTextContent(value: Option<String>): inline Result<void, Own<Error>>'),
+      `fallible setter method missing:\n${globalSrc}`);
+
+    let scopeSrc = await synthesizeWitModule(host, 'wit:/mem/wit#wasm:js/scope');
+    isTrue(scopeSrc.contains('"[get]root"'),
+      `interface getter extern missing:\n${scopeSrc}`);
+    isTrue(scopeSrc.contains('export function root(): Own<Element>'),
+      `interface getter wrapper missing:\n${scopeSrc}`);
+
+    let worldSrc = await synthesizeWitModule(host, 'wit:/mem/wit#wasm:js/app');
+    isTrue(worldSrc.contains('@external("world:wasm:js/app", "log")'),
+      `world func extern missing:\n${worldSrc}`);
+    isTrue(worldSrc.contains('export function log(msg: String): void'),
+      `world func wrapper missing:\n${worldSrc}`);
+  });
+
+  test('compiles hello-js world-level import and web.wit DOM demo end to end', async () => {
+    let compileExample = async (entryPath: String, witPath: String,
+        worldName: String, ns: String): Future<ByteArray> => {
+      let host = new PlainHost();
+      let pkgs = await testPackages(host);
+      let pkg = new PackageConfig('', null);
+      pkg.witRoot = witPath;
+      pkgs[ns] = pkg;
+      let c = createCompiler(host, {stdlibRoot, packages: pkgs});
+      let witSource = await readFile(witPath);
+      let generator = new BinaryGenerator('component', false);
+      let program = await programFor(c, entryPath, 'component', witSource, worldName);
+      generator.runtimeMemoryModule = await compileComponentRuntimeModule(c, stdlibRoot);
+      generator.importEncoder = makeImportEncoder(witSource, worldName, await packagesWit());
+      return generator.generate(program).toByteArray();
+    };
+
+    let helloBytes = await compileExample(
+        'examples/web-components/hello-js/hello-js.zena',
+        'examples/web-components/hello-js/hello-js.wit', 'hello', 'example');
+    equal(helloBytes[4], 0x0d, 'hello-js emits a component');
+    isTrue(containsName(sectionPayload(helloBytes, 10), 'log'),
+      'hello-js should import world function log');
+    isTrue(containsName(sectionPayload(helloBytes, 11), 'run'),
+      'hello-js should export run');
+
+    let domBytes = await compileExample(
+        'examples/web-components/hello-dom/hello-dom.zena',
+        'examples/web-components/web.wit', 'hello-dom', 'wasm');
+    equal(domBytes[4], 0x0d, 'hello-dom emits a component');
+    isTrue(containsName(domBytes, 'get-window'),
+      'hello-dom should import world function get-window');
+    isTrue(containsName(domBytes, '[method]document.get-body'),
+      'hello-dom should import world resource method document.get-body');
+    isTrue(containsName(sectionPayload(domBytes, 11), 'run'),
+      'hello-dom should export run');
+
+    let compileWithSharedWebWit = async (
+      entryPath: String,
+      worldWitPath: String,
+      worldName: String
+    ): Future<ByteArray> => {
+      let host = new PlainHost();
+      let pkgs = await testPackages(host);
+      let pkg = new PackageConfig('', null);
+      pkg.witRoot = 'examples/web-components/web-platform.wit';
+      pkgs['wasm'] = pkg;
+      let c = createCompiler(host, {stdlibRoot, packages: pkgs});
+      let worldWit = await readFile(worldWitPath);
+      let webWit = await readFile('examples/web-components/web-platform.wit');
+      let witSource = `${worldWit}\n${webWit}`;
+      let generator = new BinaryGenerator('component', false);
+      let program = await programFor(c, entryPath, 'component', witSource, worldName);
+      generator.runtimeMemoryModule = await compileComponentRuntimeModule(c, stdlibRoot);
+      generator.importEncoder = makeImportEncoder(witSource, worldName, await packagesWit());
+      return generator.generate(program).toByteArray();
+    };
+
+    let nativeBytes = await compileWithSharedWebWit(
+        'examples/web-components/hello-dom-native/hello-dom-native.zena',
+        'examples/web-components/hello-dom-native/world.wit', 'hello-dom');
+    equal(nativeBytes[4], 0x0d, 'hello-dom-native emits a component');
+    isTrue(containsName(nativeBytes, '[method][get]document.body'),
+      'hello-dom-native should import document.body getter');
+    isTrue(containsName(nativeBytes, 'wasm:js/global'),
+      'hello-dom-native should import wasm:js/global');
+    isTrue(!containsName(nativeBytes, 'wasm:js/callbacks'),
+      'hello-dom-native must prune unused wasm:js/callbacks from shared web.wit');
+    isTrue(!containsName(nativeBytes, 'HTML-input-element'),
+      'hello-dom-native must prune unused HTML-input-element from shared web.wit');
+    isTrue(containsName(sectionPayload(nativeBytes, 11), 'run'),
+      'hello-dom-native should export run');
+
+    let zeroJsBytes = await compileWithSharedWebWit(
+        'examples/web-components/zero-js/zero-js.zena',
+        'examples/web-components/zero-js/world.wit', 'simple-app');
+    equal(zeroJsBytes[4], 0x0d, 'zero-js emits a component');
+    isTrue(containsName(zeroJsBytes, 'wasm:js/callbacks'),
+      'zero-js should import wasm:js/callbacks');
+    isTrue(containsName(zeroJsBytes, 'wasm:js/global'),
+      'zero-js should import wasm:js/global');
+    isTrue(containsName(zeroJsBytes, 'wasm:js/global/console'),
+      'zero-js should import wasm:js/global/console');
+    isTrue(containsName(zeroJsBytes, 'HTML-input-element'),
+      'zero-js should import HTML-input-element for the todo input');
+    isTrue(containsName(zeroJsBytes, '[constructor]event-listener'),
+      'zero-js should export [constructor]event-listener');
+    isTrue(containsName(zeroJsBytes, '[method]event-listener.call'),
+      'zero-js should export [method]event-listener.call');
+    isTrue(containsName(zeroJsBytes, 'wasm:js/init'),
+      'zero-js should export wasm:js/init');
+    isTrue(!containsName(zeroJsBytes, 'waitable-set.new'),
+      'synchronous zero-js component must not pull in the async WASI driver');
+
+    let helloZeroJsBytes = await compileWithSharedWebWit(
+        'examples/web-components/hello-dom-zero-js/hello-dom-zero-js.zena',
+        'examples/web-components/hello-dom-zero-js/world.wit', 'hello-dom');
+    equal(helloZeroJsBytes[4], 0x0d, 'hello-dom-zero-js emits a component');
+    isTrue(containsName(helloZeroJsBytes, 'wasm:js/global'),
+      'hello-dom-zero-js should import wasm:js/global');
+    isTrue(!containsName(helloZeroJsBytes, 'wasm:js/callbacks'),
+      'hello-dom-zero-js must prune unused wasm:js/callbacks from shared web.wit');
+    isTrue(containsName(helloZeroJsBytes, 'wasm:js/init'),
+      'hello-dom-zero-js should export wasm:js/init');
+    isTrue(!containsName(helloZeroJsBytes, 'waitable-set.new'),
+      'hello-dom-zero-js must not pull in the async WASI driver');
+
+    let templatesBytes = await compileWithSharedWebWit(
+        'examples/web-components/templates/templates.zena',
+        'examples/web-components/templates/world.wit', 'templates');
+    equal(templatesBytes[4], 0x0d, 'templates emits a component');
+    isTrue(containsName(templatesBytes, 'wasm:js/cast'),
+      'templates should import wasm:js/cast');
+    isTrue(containsName(templatesBytes, 'HTML-template-element'),
+      'templates should import HTML-template-element');
+    isTrue(containsName(templatesBytes, '[method]document.import-node'),
+      'templates should import document.importNode');
+    isTrue(containsName(templatesBytes, 'wasm:js/init'),
+      'templates should export wasm:js/init');
+    isTrue(!containsName(templatesBytes, 'waitable-set.new'),
+      'templates must not pull in the async WASI driver');
+  });
 });

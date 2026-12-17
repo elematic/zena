@@ -1,0 +1,248 @@
+import { Borrow, Disposable, Own } from 'zena:core';
+import { EventListener as CallbackEventListener } from 'wasm:js/callbacks';
+import { Element, Event } from 'wasm:js/global';
+import { document } from 'wasm:js/scope';
+import { log } from 'wasm:js/console';
+
+// Callback table backing the `wasm:js/callbacks` convention.
+// Constructing `CallbackEventListener.create(id)` tells the host to
+// instantiate our exported `EventListener` and wrap `.call` as a JS listener.
+let handlers = new Array<((ev: Borrow<Event>) => void) | null>();
+
+export final class EventListener implements Disposable {
+  #id: i32;
+
+  new(rep: u64) : #id = rep as i32;
+
+  call(ev: Own<Event>): void {
+    handlers[this.#id]?(ev);
+  }
+
+  [Disposable.dispose](): void {
+    handlers[this.#id] = null;
+  }
+}
+
+function listener(handler: (ev: Borrow<Event>) => void): Own<CallbackEventListener> {
+  let id = handlers.length as u64;
+  handlers.push(handler);
+  return CallbackEventListener.create(id);
+}
+
+var count = 0;
+var nextTodoId = 1;
+
+function makeButton(label: String, onClick: (ev: Borrow<Event>) => void): Own<Element> {
+  let btn = document().createElement('button');
+  btn.setAttribute('type', 'button');
+  btn.textContent = some(label);
+  btn.addEventListener('click', listener(onClick));
+  return btn;
+}
+
+function updateCounterDisplay(): void {
+  let doc = document();
+  if (let (true, el) = doc.getElementById('counter-value')) {
+    el.textContent = some(`${count}`);
+    el.setAttribute('data-state', if (count > 0) {
+      'positive'
+    } else if (count < 0) {
+      'negative'
+    } else {
+      'zero'
+    });
+  }
+  if (let (true, el) = doc.getElementById('counter-badge')) {
+    el.textContent = some(if (count == 0) {
+      'neutral'
+    } else if (count > 0) {
+      `+${count}`
+    } else {
+      `${count}`
+    });
+  }
+}
+
+function updateTodoCount(): void {
+  let doc = document();
+  var total: u32 = 0;
+  if (let (true, listEl) = doc.getElementById('todo-list')) {
+    total = listEl.childElementCount;
+  }
+  if (let (true, summaryEl) = doc.getElementById('todo-count')) {
+    summaryEl.textContent = some(if (total == 1) {
+      '1 todo'
+    } else {
+      `${total} todos`
+    });
+  }
+  if (let (true, noteEl) = doc.getElementById('empty-note')) {
+    if (total == 0) {
+      noteEl.removeAttribute('hidden');
+    } else {
+      noteEl.setAttribute('hidden', '');
+    }
+  }
+}
+
+function appendTodo(label: String): void {
+  let doc = document();
+  if (let (true, listEl) = doc.getElementById('todo-list')) {
+    let item = doc.createElement('li');
+    let todoNum = nextTodoId;
+    nextTodoId += 1;
+    let todoId = `todo-${todoNum}`;
+    item.id = todoId;
+    item.className = 'item-row';
+
+    let tag = doc.createElement('span');
+    tag.className = 'item-index';
+    tag.textContent = some(`#${todoNum}`);
+    item.append(tag);
+
+    let text = doc.createElement('span');
+    text.className = 'item-label';
+    text.textContent = some(label);
+    item.append(text);
+
+    item.addEventListener('click', listener(() => {
+      if (let (true, rowEl) = document().getElementById(todoId)) {
+        let done = rowEl.classList.toggle('done');
+        log(`Todo #${todoNum} done=${done}`);
+      }
+    }));
+
+    listEl.append(item);
+  }
+  updateTodoCount();
+}
+
+function clearTodos(): void {
+  if (let (true, listEl) = document().getElementById('todo-list')) {
+    while (let (true, childEl) = listEl.firstElementChild) {
+      childEl.remove();
+    }
+  }
+  updateTodoCount();
+}
+
+export function init(): void {
+  let doc = document();
+  doc.title = 'Simple App';
+
+  if (let (true, rootEl) = doc.getElementById('app')) {
+    rootEl.textContent = some('');
+
+    // Counter card
+    let card = doc.createElement('section');
+    card.className = 'card';
+
+    let h2 = doc.createElement('h2');
+    h2.textContent = some('Counter');
+    card.append(h2);
+
+    let controls = doc.createElement('div');
+    controls.className = 'controls';
+
+    controls.append(makeButton('-1', () => {
+      count -= 1;
+      updateCounterDisplay();
+    }));
+    controls.append(makeButton('+1', () => {
+      count += 1;
+      updateCounterDisplay();
+    }));
+    controls.append(makeButton('Reset', () => {
+      count = 0;
+      updateCounterDisplay();
+    }));
+
+    card.append(controls);
+
+    let readout = doc.createElement('div');
+    readout.className = 'counter-readout';
+
+    let valueEl = doc.createElement('span');
+    valueEl.id = 'counter-value';
+    valueEl.className = 'counter-value';
+    readout.append(valueEl);
+
+    let badgeEl = doc.createElement('span');
+    badgeEl.id = 'counter-badge';
+    badgeEl.className = 'badge';
+    readout.append(badgeEl);
+
+    card.append(readout);
+    rootEl.append(card);
+
+    // Todos card
+    let todoCard = doc.createElement('section');
+    todoCard.className = 'card';
+
+    let headerRow = doc.createElement('div');
+    headerRow.className = 'card-header';
+
+    let todoHeading = doc.createElement('h2');
+    todoHeading.textContent = some('Todos');
+    headerRow.append(todoHeading);
+
+    let countEl = doc.createElement('span');
+    countEl.id = 'todo-count';
+    countEl.className = 'muted';
+    headerRow.append(countEl);
+
+    todoCard.append(headerRow);
+
+    let todoControls = doc.createElement('div');
+    todoControls.className = 'controls';
+
+    let form = doc.createElement('form');
+    form.className = 'todo-form';
+
+    let input = doc.createInput('input');
+    input.id = 'todo-input';
+    input.type_ = 'text';
+    input.placeholder = 'Add a todo...';
+    form.appendInput(input);
+
+    let addBtn = doc.createElement('button');
+    addBtn.setAttribute('type', 'submit');
+    addBtn.textContent = some('Add');
+    form.append(addBtn);
+
+    form.addEventListener('submit', listener((ev) => {
+      ev.preventDefault();
+      if (let (true, inputEl) = document().getInputById('todo-input')) {
+        let label = inputEl.value.trim();
+        if (label.length > 0) {
+          appendTodo(label);
+          inputEl.value = '';
+          inputEl.focus();
+        }
+      }
+    }));
+
+    todoControls.append(form);
+    todoControls.append(makeButton('Clear all', () => {
+      clearTodos();
+    }));
+
+    todoCard.append(todoControls);
+
+    let emptyEl = doc.createElement('p');
+    emptyEl.id = 'empty-note';
+    emptyEl.className = 'muted';
+    emptyEl.textContent = some('No todos yet. Add one above.');
+    todoCard.append(emptyEl);
+
+    let ul = doc.createElement('ul');
+    ul.id = 'todo-list';
+    ul.className = 'item-list';
+    todoCard.append(ul);
+
+    rootEl.append(todoCard);
+  }
+
+  updateCounterDisplay();
+  updateTodoCount();
+}

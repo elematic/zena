@@ -1,0 +1,97 @@
+package wasm:js;
+
+interface callbacks {
+  resource event-listener {
+    constructor(rep: u64);
+  }
+}
+
+interface global {
+  use callbacks.{event-listener};
+
+  resource event {
+    %type: get() -> string;
+    prevent-default: func();
+  }
+
+  resource DOM-token-list {
+    add: func(token: string);
+    remove: func(token: string);
+    toggle: func(token: string) -> bool;
+  }
+
+  resource HTML-input-element {
+    id: get() -> string;
+    id: set(value: string);
+    %type: get() -> string;
+    %type: set(value: string);
+    placeholder: get() -> string;
+    placeholder: set(value: string);
+    value: get() -> string;
+    value: set(value: string);
+    focus: func();
+  }
+
+  resource element {
+    id: get() -> string;
+    id: set(value: string);
+    class-name: get() -> string;
+    class-name: set(value: string);
+    class-list: get() -> DOM-token-list;
+    text-content: get() -> option<string>;
+    text-content: set(value: option<string>);
+    child-element-count: get() -> u32;
+    first-element-child: get() -> option<element>;
+    set-attribute: func(qualified-name: string, value: string);
+    remove-attribute: func(qualified-name: string);
+    append: func(node: borrow<element>);
+    @external-id("append")
+    append-input: func(node: borrow<HTML-input-element>);
+    remove: func();
+    add-event-listener: func(%type: string, listener: borrow<event-listener>);
+  }
+
+  resource HTML-element {
+    append: func(node: borrow<element>);
+  }
+
+  resource document {
+    title: get() -> string;
+    title: set(value: string);
+    body: get() -> option<HTML-element>;
+    create-element: func(local-name: string) -> element;
+    @external-id("createElement")
+    create-input: func(local-name: string) -> HTML-input-element;
+    get-element-by-id: func(element-id: string) -> option<element>;
+    @external-id("getElementById")
+    get-input-by-id: func(element-id: string) -> option<HTML-input-element>;
+  }
+}
+
+interface scope {
+  use global.{document as document-type};
+  document: get() -> document-type;
+}
+
+interface console {
+  log: func(msg: string);
+}
+
+world zero-js {
+  import callbacks;
+  import global;
+  @external-id("wasm:js/global")
+  import scope;
+  @external-id("wasm:js/global/console")
+  import console;
+
+  use global.{event};
+
+  export resource event-listener {
+    constructor(rep: u64);
+    call: func(event: event);
+  }
+
+  @external-id("wasm:js/init")
+  export init: func();
+}
