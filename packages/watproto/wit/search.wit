@@ -1,59 +1,106 @@
-// Extension-side WIT interfaces for Wasm-extensible AT Protocol search indexing.
+// Extension-side WIT contract for Wasm-extensible AT Protocol search indexing.
 // Designed in docs/design/atproto/infrastructure.md.
+//
+// How this file is used:
+// - An application compiles a pure extractor component against the
+//   `search-extractor` world. The extractor decodes application-specific
+//   DAG-CBOR records and projects them into generic `search-doc` records
+//   (weighted text fields, filterable facets, and directed backlinks).
+// - The search host loads the extractor via `zena:host/extensions` using the
+//   host-side view in `packages/watproto/search/wit/search-host.wit`, checked
+//   at build time with `--extension-wit ../wit/search.wit`, and applies the
+//   returned upserts and deletes to its search index (for example, BM25).
 package watproto:search@0.1.0;
 
+/// Pure record-to-search-document projection exported by search extractors.
+/// Extractors have no host imports; they only transform incoming repository
+/// operations into index mutations.
 interface extractor {
+  /// A named text field contributing to full-text relevance scoring.
   record text-field {
+    /// Logical field name (for example, `"title"`, `"description"`, `"wit"`).
     name: string,
+    /// Raw text to tokenize and index.
     text: string,
+    /// Relative BM25 field boost weight (for example, `3.0` for titles, `1.0` for body).
     weight: f32,
   }
 
+  /// A structured key/value tag used for exact or prefix facet filtering.
   record facet {
+    /// Facet dimension (for example, `"kind"`, `"tag"`, or `"forkOf"`).
     name: string,
+    /// Facet value (for example, `"component"`, `"blueprint"`, or a DID).
     value: string,
   }
 
+  /// A directed relationship from this document to another entity (such as a
+  /// fork pointing to its upstream DID) indexed for reverse lookup.
   record backlink {
+    /// Relationship kind (for example, `"fork"` or `"source"`).
     kind: string,
+    /// Target identifier (for example, an upstream package DID or AT-URI).
     target: string,
   }
 
+  /// Normalized document stored in the host search index.
   record search-doc {
+    /// Stable document ID used as the upsert/delete key (often the AT-URI or DID).
     id: string,
+    /// Canonical AT-URI of the source record or package.
     uri: string,
+    /// Repository DID that owns the source record.
     repo: string,
+    /// Lexicon NSID of the source record's collection.
     collection: string,
+    /// Record key within `collection`.
     rkey: string,
+    /// Primary display title (also used for exact/substring title boosts).
     title: string,
+    /// Weighted full-text fields to tokenize and score.
     fields: list<text-field>,
+    /// Filterable facets attached to this document.
     facets: list<facet>,
+    /// Directed backlinks indexed for reverse-lookup queries.
     backlinks: list<backlink>,
+    /// Opaque JSON summary returned verbatim with search hits.
     payload-json: string,
   }
 
+  /// One repository mutation forwarded to the extractor for indexing.
   record extract-op {
-    /// "create", "update", or "delete".
+    /// Operation kind: `"create"`, `"update"`, or `"delete"`.
     kind: string,
+    /// Repository DID that produced the mutation.
     repo: string,
+    /// Lexicon NSID of the affected collection.
     collection: string,
+    /// Affected record key within `collection`.
     rkey: string,
+    /// CID of the record for creates/updates; `none` for deletes.
     cid: option<string>,
+    /// Raw DAG-CBOR bytes of the record; `none` for deletes.
     value-cbor: option<list<u8>>,
   }
 
+  /// Batch of search-index mutations produced from a batch of `extract-op`s.
   record extract-result {
+    /// Documents to insert or replace in the search index (keyed by `search-doc.id`).
     upserts: list<search-doc>,
+    /// Document IDs to remove from the search index.
     deletes: list<string>,
   }
 
-  /// Collections (exact NSID or trailing-dot prefix) this extractor handles.
+  /// Collections this extractor handles. Each entry is an exact NSID or a
+  /// trailing-dot prefix (for example, `dev.lattice.pkg.`).
   collections: func() -> list<string>;
 
-  /// Convert repository write operations into search index upserts and deletes.
+  /// Project a batch of repository write operations into search index upserts
+  /// and deletes.
   extract: async func(ops: list<extract-op>) -> result<extract-result, string>;
 }
 
+/// Pure plugin world for search document extractors with no host callbacks.
 world search-extractor {
   export extractor;
 }

@@ -1,8 +1,21 @@
-// Host-side WIT view matching packages/watproto/wit/pds.wit, verified at build
-// time with `--extension-wit ../wit/pds.wit`.
+// Host-side WIT view matching `packages/watproto/wit/pds.wit`, verified at
+// build time with `--extension-wit ../wit/pds.wit`.
+//
+// In `zena:extensions`, the host component compiles against this inverted view:
+// - Interfaces the extension exports (`write-policy`, `commit-listener`) appear
+//   as imported resources with `attach(extension: u32)` to bind a loaded Wasm
+//   extension instance; their methods add an outer `result<..., string>` so
+//   extension traps return an error instead of crashing the host.
+// - Interfaces the extension imports (`repo-read`, `kv-store`) appear as
+//   exported resources implemented by the host.
+// - `plugins` exports per-world factory resources (`host-extension`) that the
+//   runtime invokes when instantiating a stateful extension to obtain its
+//   scoped `repo-read` and `kv-store` handles.
 package watproto:pds@0.1.0;
 
+/// Host-served read-only repository capability exposed to PDS extensions.
 interface repo-read {
+  /// Stored record serialized as raw DAG-CBOR bytes.
   record record-data {
     repo: string,
     collection: string,
@@ -11,13 +24,16 @@ interface repo-read {
     value-cbor: list<u8>,
   }
 
+  /// Scoped repository reader instance provided by the PDS host.
   resource repo-read {
+    /// Fetch a single record by `(repo, collection, rkey)`.
     get-record: async func(
       repo: string,
       collection: string,
       rkey: string,
     ) -> result<option<record-data>, string>;
 
+    /// List records in `(repo, collection)` with cursor pagination.
     list-records: async func(
       repo: string,
       collection: string,
@@ -27,12 +43,15 @@ interface repo-read {
   }
 }
 
+/// Host-served private KV storage capability exposed to stateful PDS extensions.
 interface kv-store {
+  /// A key/value pair returned by `scan`.
   record kv-entry {
     key: string,
     value: list<u8>,
   }
 
+  /// Private KV store instance scoped to one extension instance.
   resource kv-store {
     get: async func(key: string) -> result<option<list<u8>>, string>;
     put: async func(key: string, value: list<u8>) -> result<_, string>;
@@ -41,6 +60,7 @@ interface kv-store {
   }
 }
 
+/// Host-side client handle for calling a loaded extension's `write-policy` export.
 interface write-policy {
   record xrpc-error {
     status: u16,
@@ -61,6 +81,8 @@ interface write-policy {
     size: u64,
   }
 
+  /// Bound handle to an extension's `write-policy` export.
+  /// Outer `result` captures extension traps; inner `result` is the policy decision.
   resource write-policy {
     check-write: async func(
       account: string,
@@ -74,10 +96,12 @@ interface write-policy {
       blob: blob-op,
     ) -> result<result<_, xrpc-error>, string>;
 
+    /// Bind this interface to an extension handle returned by `zena:host/extensions`.
     attach: static func(extension: u32) -> own<write-policy>;
   }
 }
 
+/// Host-side client handle for calling a loaded extension's `commit-listener` export.
 interface commit-listener {
   record commit-op {
     kind: string,
@@ -96,16 +120,21 @@ interface commit-listener {
     ops: list<commit-op>,
   }
 
+  /// Bound handle to an extension's `commit-listener` export.
   resource commit-listener {
     on-commit: async func(event: commit-event) -> result<result<_, string>, string>;
+    /// Bind this interface to an extension handle returned by `zena:host/extensions`.
     attach: static func(extension: u32) -> own<commit-listener>;
   }
 }
 
+/// Capability factory exported by the PDS host for `zena:extensions` instantiation.
 interface plugins {
   use repo-read.{repo-read};
   use kv-store.{kv-store};
 
+  /// Per-instance capability bundle constructed by the host when instantiating
+  /// a `host-extension` component (`token` identifies the host's launch context).
   resource host-extension {
     repo-read: func() -> own<repo-read>;
     kv-store: func() -> own<kv-store>;
@@ -113,6 +142,7 @@ interface plugins {
   }
 }
 
+/// World compiled for a PDS host component that loads Wasm policy and commit extensions.
 world pds-host {
   import wasi:cli/environment@0.3.0;
   import wasi:cli/stdout@0.3.0;

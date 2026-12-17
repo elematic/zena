@@ -1,7 +1,18 @@
-// Host-side WIT view matching packages/watproto/wit/appview.wit, verified at
+// Host-side WIT view matching `packages/watproto/wit/appview.wit`, verified at
 // build time with `--extension-wit ../wit/appview.wit`.
+//
+// In `zena:extensions`, the AppView host compiles against this inverted view:
+// - Plugin exports (`indexer`, `xrpc-handler`, `deriver`) are imported as
+//   resources with `attach(extension: u32)` and an outer `result<..., string>`
+//   to isolate plugin traps from the host.
+// - Plugin imports (`index-store`, `repo-read`) are exported as host-served
+//   capability resources.
+// - `plugins` exports one factory resource per AppView plugin world
+//   (`appview-indexer`, `appview-xrpc`, `appview-deriver`) to supply scoped
+//   capabilities when the runtime instantiates each plugin.
 package watproto:appview@0.1.0;
 
+/// Host-served ordered table store exposed to AppView indexers and XRPC handlers.
 interface index-store {
   record row {
     key: string,
@@ -9,6 +20,7 @@ interface index-store {
     payload: list<u8>,
   }
 
+  /// Scoped index-store capability handle provided by the AppView host.
   resource index-store {
     put-row: async func(table: string, row: row) -> result<_, string>;
     get-row: async func(table: string, key: string) -> result<option<row>, string>;
@@ -22,6 +34,7 @@ interface index-store {
   }
 }
 
+/// Host-served read-only repository and blob access exposed to AppView plugins.
 interface repo-read {
   record record-data {
     repo: string,
@@ -36,6 +49,7 @@ interface repo-read {
     bytes: list<u8>,
   }
 
+  /// Scoped repository reader capability handle provided by the AppView host.
   resource repo-read {
     get-record: async func(
       repo: string,
@@ -57,6 +71,7 @@ interface repo-read {
   }
 }
 
+/// Host-side client handle for calling a loaded `appview-indexer` plugin.
 interface indexer {
   record commit-op {
     kind: string,
@@ -75,13 +90,16 @@ interface indexer {
     ops: list<commit-op>,
   }
 
+  /// Bound handle to an indexer plugin's `indexer` export.
   resource indexer {
     collections: func() -> result<list<string>, string>;
     ingest: async func(events: list<commit-event>) -> result<result<u64, string>, string>;
+    /// Bind this interface to an extension handle returned by `zena:host/extensions`.
     attach: static func(extension: u32) -> own<indexer>;
   }
 }
 
+/// Host-side client handle for calling a loaded `appview-xrpc` plugin.
 interface xrpc-handler {
   record xrpc-param {
     name: string,
@@ -108,13 +126,16 @@ interface xrpc-handler {
     message: string,
   }
 
+  /// Bound handle to an XRPC plugin's `xrpc-handler` export.
   resource xrpc-handler {
     methods: func() -> result<list<string>, string>;
     handle: async func(req: xrpc-request) -> result<result<xrpc-response, xrpc-error>, string>;
+    /// Bind this interface to an extension handle returned by `zena:host/extensions`.
     attach: static func(extension: u32) -> own<xrpc-handler>;
   }
 }
 
+/// Host-side client handle for calling a loaded `appview-deriver` plugin.
 interface deriver {
   record derive-input {
     repo: string,
@@ -130,35 +151,43 @@ interface deriver {
     body: list<u8>,
   }
 
+  /// Bound handle to a deriver plugin's `deriver` export.
   resource deriver {
     collections: func() -> result<list<string>, string>;
     derive: async func(input: derive-input) -> result<result<option<derived-artifact>, string>, string>;
+    /// Bind this interface to an extension handle returned by `zena:host/extensions`.
     attach: static func(extension: u32) -> own<deriver>;
   }
 }
 
+/// Capability factories exported by the AppView host for `zena:extensions` instantiation.
 interface plugins {
   use index-store.{index-store};
   use repo-read.{repo-read};
 
+  /// Capability bundle for an `appview-indexer` plugin instance.
   resource appview-indexer {
     index-store: func() -> own<index-store>;
     repo-read: func() -> own<repo-read>;
     create: static func(token: u32) -> own<appview-indexer>;
   }
 
+  /// Capability bundle for an `appview-xrpc` plugin instance.
   resource appview-xrpc {
     index-store: func() -> own<index-store>;
     repo-read: func() -> own<repo-read>;
     create: static func(token: u32) -> own<appview-xrpc>;
   }
 
+  /// Capability bundle for an `appview-deriver` plugin instance.
   resource appview-deriver {
     repo-read: func() -> own<repo-read>;
     create: static func(token: u32) -> own<appview-deriver>;
   }
 }
 
+/// World compiled for an AppView host component that loads indexer, XRPC, and
+/// deriver plugins.
 world appview-host {
   import wasi:cli/environment@0.3.0;
   import wasi:cli/stdout@0.3.0;
