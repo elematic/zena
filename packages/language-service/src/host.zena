@@ -6,7 +6,7 @@
 import { CompilerHost, buildStdlibConfig } from 'compiler/compiler';
 import { ModuleExport, PackageConfig, stdlibIdToRelativeFile } from 'compiler/module-resolver';
 import { withBuiltinPackages } from 'compiler/package-manifest';
-import { isWitModulePath, synthesizeWitModule } from 'compiler/wit-module-synth';
+import { isWitModulePath, synthesizeWitModule, declaredPackageNamespaces } from 'compiler/wit-module-synth';
 import { readWitSource } from 'compiler/wit-source';
 
 /**
@@ -52,7 +52,11 @@ export class DocumentHost implements CompilerHost {
   #stdlibExports: HashMap<String, ModuleExport> | null;
   #readFile: FileReader;
   #listDir: DirReader | null;
+  #basePackages: Map<String, PackageConfig>;
   #packages: Map<String, PackageConfig>;
+  #openWitDocs = new Map<String, String>();
+  var(#witError) witError: String | null = null;
+  var(#witErrorFile) witErrorFile: String | null = null;
   var #packagesWitLoaded = false;
   var #packagesWit = '';
 
@@ -66,7 +70,109 @@ export class DocumentHost implements CompilerHost {
       #stdlibExports = buildStdlibConfig(trimTrailingSlash(stdlibRoot)).exports,
       #readFile = readFile,
       #listDir = listDir,
+      #basePackages = DocumentHost.#clonePackages(packages),
       #packages = packages ?? new Map<String, PackageConfig>();
+
+  static #clonePackages(packages: Map<String, PackageConfig> | null): Map<String, PackageConfig> {
+    let copy = new Map<String, PackageConfig>();
+    if (packages != null) {
+      for (let key in packages.keys()) {
+        copy[key] = packages[key];
+      }
+    }
+    return copy;
+  }
+
+  /**
+   * Whether `source` is already backed by open `.wit` documents (either exact
+   * match on one document or every declared package namespace is already
+   * registered from open `.wit` files).
+   */
+  hasOpenWitSource(source: String): boolean {
+    for (let witPath in this.#openWitDocs.keys()) {
+      if (this.#openWitDocs[witPath] == source) {
+        return true;
+      }
+    }
+    if (this.#openWitDocs.size == 0) {
+      return false;
+    }
+    try {
+      for (let namespace in declaredPackageNamespaces(source)) {
+        if (namespace == 'wasi' || namespace == 'zena') {
+          continue;
+        }
+        if (!this.#packages.has(namespace)) {
+          return false;
+        }
+      }
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /**
+   * Registers or updates an open `.wit` document and rebuilds dynamic WIT
+   * package mappings. Returns true if the document changed.
+   */
+  setWitDocument(path: String, source: String): boolean {
+    let normalized = normalizePath(path);
+    if (let (true, existing) = this.#openWitDocs.get(normalized)) {
+      if (existing == source) {
+        return false;
+      }
+    }
+    this.#openWitDocs[normalized] = source;
+    this.#rebuildWitPackages();
+    return true;
+  }
+
+  /**
+   * Removes an open `.wit` document and rebuilds dynamic WIT package mappings.
+   * Returns true if the document was present.
+   */
+  deleteWitDocument(path: String): boolean {
+    let normalized = normalizePath(path);
+    if (!this.#openWitDocs.has(normalized)) {
+      return false;
+    }
+    this.#openWitDocs.delete(normalized);
+    this.#rebuildWitPackages();
+    return true;
+  }
+
+  #rebuildWitPackages(): void {
+    this.#packages.clear();
+    for (let key in this.#basePackages.keys()) {
+      this.#packages[key] = this.#basePackages[key];
+    }
+    this.#witError = null;
+    this.#witErrorFile = null;
+    for (let witPath in this.#openWitDocs.keys()) {
+      let witSource = this.#openWitDocs[witPath];
+      try {
+        for (let namespace in declaredPackageNamespaces(witSource)) {
+          if (
+            namespace == 'wasi' ||
+            namespace == 'zena' ||
+            this.#basePackages.has(namespace) ||
+            this.#packages.has(namespace)
+          ) {
+            continue;
+          }
+          let declared = new PackageConfig('', null);
+          declared.witRoot = witPath;
+          this.#packages[namespace] = declared;
+        }
+      } catch (e) {
+        if (this.#witError == null) {
+          this.#witError = if (e is Error) { e.message } else { 'Failed to parse WIT document' };
+          this.#witErrorFile = witPath;
+        }
+      }
+    }
+  }
 
   stdlibRoot: String {
     get { return this.#stdlibRoot; }
@@ -141,7 +247,11 @@ export class DocumentHost implements CompilerHost {
       return this.#packagesWit;
     }
     this.#packagesWitLoaded = true;
-    let allPackages = withBuiltinPackages(this.#stdlibRoot, this.#packages);
+    // Only include base workspace + builtin (`wasi`, `zena`) WIT roots here.
+    // Open `.wit` files are already parsed as the declared world or directly
+    // via `synthesizeWitModule`'s `witRootOf`, so including them again here
+    // would duplicate their declarations.
+    let allPackages = withBuiltinPackages(this.#stdlibRoot, this.#basePackages);
     allPackages['zena'] = buildStdlibConfig(this.#stdlibRoot);
     let witPackages = new Array<String>();
     for (let packageName in allPackages.keys()) {

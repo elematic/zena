@@ -143,25 +143,27 @@ function withService(
 
 const openDocPaths = new Set<string>();
 
-const isZenaFile = (path: string): boolean =>
-  path.endsWith('.zena') || !/\.[a-z0-9]+$/i.test(path);
+const isCompilerDoc = (path: string): boolean =>
+  path.endsWith('.zena') ||
+  path.endsWith('.wit') ||
+  !/\.[a-z0-9]+$/i.test(path);
 
 function syncFiles(
   service: ZenaCompiler,
   files?: Record<string, string>,
 ): void {
   if (files) {
-    const zenaEntries = Object.entries(files).filter(([path]) =>
-      isZenaFile(path),
+    const entries = Object.entries(files).filter(([path]) =>
+      isCompilerDoc(path),
     );
-    const currentKeys = new Set(zenaEntries.map(([path]) => path));
+    const currentKeys = new Set(entries.map(([path]) => path));
     for (const oldPath of openDocPaths) {
       if (!currentKeys.has(oldPath)) {
         service.closeDocument(oldPath);
         openDocPaths.delete(oldPath);
       }
     }
-    for (const [path, source] of zenaEntries) {
+    for (const [path, source] of entries) {
       service.openDocument(path, source);
       openDocPaths.add(path);
     }
