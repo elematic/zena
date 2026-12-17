@@ -17,7 +17,7 @@ import { StringBuilder } from 'zena:core';
 import { Span } from './token.zena';
 import { LexError } from './lexer.zena';
 import {
-  Ast, AstItem, AstItemTag, InterfaceDef, PackageName, ParseError
+  Ast, AstItem, AstItemTag, InterfaceDef, WorldDef, PackageName, ParseError
 } from './parser.zena';
 import { ResolveError } from './resolver.zena';
 
@@ -278,6 +278,52 @@ export function findInterfaceOrNull(
   }
   if (matches > 1) {
     throw new Error("WIT interface '" + namespace + ":" + interfacePath +
+        "' is declared more than once (differing versions?) — pin one.");
+  }
+  return found;
+}
+
+/** One world of a parsed document, with its package's name. */
+export final class FoundWorld {
+  def: WorldDef;
+  packageName: PackageName;
+  new(this.def, this.packageName);
+}
+
+/**
+ * The world `namespace:worldPath` (`pkg/world`) in `ast`, from the
+ * main package or a nested one, or null when absent.
+ */
+export function findWorldOrNull(
+  ast: Ast,
+  namespace: String,
+  worldPath: String
+): FoundWorld | null {
+  var found: FoundWorld | null = null;
+  var matches = 0;
+  let consider = (pkg: PackageName | null, items: Array<AstItem>) => {
+    if (pkg == null) {
+      return;
+    }
+    let p = pkg;
+    for (let item in items) {
+      if (item.tag != AstItemTag.World) {
+        continue;
+      }
+      let def = item.worldDef as WorldDef;
+      let path = `${p.name.name}/${def.name.name}`;
+      if (p.namespace.name == namespace && path == worldPath) {
+        found = new FoundWorld(def, p);
+        matches += 1;
+      }
+    }
+  };
+  consider(ast.packageName, ast.items);
+  for (let nested in ast.nestedPackages) {
+    consider(nested.name, nested.items);
+  }
+  if (matches > 1) {
+    throw new Error("WIT world '" + namespace + ":" + worldPath +
         "' is declared more than once (differing versions?) — pin one.");
   }
   return found;

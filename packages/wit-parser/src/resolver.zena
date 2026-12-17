@@ -24,7 +24,7 @@ import {
   Type, TypeTag, Field, Case, EnumCaseDef, FlagDef, NamedFunc, Func, Param,
   ResourceFunc, ResourceFuncTag, Id, PackageName, ToplevelUse, NestedPackage,
   Export, Import, ExternKind, ExternKindTag, Include, IncludeName, UseName,
-  Docs, Attribute, AttributeTag
+  Docs, Attribute, AttributeTag, FuncAccessor, exportedFuncName
 } from './parser.zena';
 
 // ============================================================================
@@ -719,7 +719,8 @@ export class Resolver {
       } else if (item.tag == InterfaceItemTag.Func) {
         let f = item.func as NamedFunc;
         let itemGated = isGated(f.docs);
-        this.#defineWithGating(f.name.name, SymbolKind.Func, f.name.span, itemGated);
+        let symName = exportedFuncName(f.name.name, f.func.accessor);
+        this.#defineWithGating(symName, SymbolKind.Func, f.name.span, itemGated);
       }
     }
 
@@ -782,7 +783,8 @@ export class Resolver {
     for (let item in world.items) {
       if (item.tag == WorldItemTag.TypeDef) {
         let td = item.typeDef as TypeDef;
-        this.#define(td.name.name, SymbolKind.Type, td.name.span);
+        let kind = if (td.tag == TypeDefTag.Resource) SymbolKind.Resource else SymbolKind.Type;
+        this.#define(td.name.name, kind, td.name.span);
         this.#currentScope().types.push(td);
       }
     }
@@ -961,7 +963,13 @@ export class Resolver {
       return (kind.name as Id).name;
     }
     if (kind.tag == ExternKindTag.Path) {
+      if (kind.name != null) {
+        return (kind.name as Id).name;
+      }
       return (kind.path as UsePath).getName().name;
+    }
+    if (kind.tag == ExternKindTag.Resource) {
+      return (kind.typeDef as TypeDef).name.name;
     }
     return null;
   }
@@ -979,8 +987,10 @@ export class Resolver {
   #resolveExternKind(kind: ExternKind, isImport: boolean, symbols: GrowableArray<SymbolEntry>, worldName: String): void {
     if (kind.tag == ExternKindTag.Func) {
       let funcName = kind.name as Id;
+      let funcDef = kind.funcDef as Func;
+      let symName = exportedFuncName(funcName.name, funcDef.accessor);
       // Check for duplicates in this category (imports or exports)
-      let existing = findSymbolInList(symbols, funcName.name);
+      let existing = findSymbolInList(symbols, symName);
       if (existing != null) {
         let e = existing;
         // Skip conflict check if both are gated
@@ -993,7 +1003,7 @@ export class Resolver {
         }
       }
       // Check for conflicts with type definitions in the world
-      let typeSym = this.#findSymbol(funcName.name);
+      let typeSym = this.#findSymbol(symName);
       if (typeSym != null) {
         let ts = typeSym;
         if (ts.kind == SymbolKind.Type) {
@@ -1006,12 +1016,12 @@ export class Resolver {
       }
       // Mark as gated if in gated context
       if (this.#inGatedContext) {
-        symbols.push(SymbolEntry.gated(funcName.name, SymbolKind.Func, funcName.span));
+        symbols.push(SymbolEntry.gated(symName, SymbolKind.Func, funcName.span));
       } else {
-        symbols.push(new SymbolEntry(funcName.name, SymbolKind.Func, funcName.span));
+        symbols.push(new SymbolEntry(symName, SymbolKind.Func, funcName.span));
       }
       // Resolve the function type
-      this.#resolveFunc(kind.funcDef as Func);
+      this.#resolveFunc(funcDef);
     } else if (kind.tag == ExternKindTag.Interface) {
       let ifaceName = kind.name as Id;
       // Check for duplicates
@@ -1042,9 +1052,10 @@ export class Resolver {
       this.#popScope();
     } else if (kind.tag == ExternKindTag.Path) {
       let path = kind.path as UsePath;
-      // For path imports, use the full path as the unique identifier
-      let fullPath = getFullPath(path);
-      let pathName = path.getName();
+      // Aliased path imports (`import alias: path;`) use the alias as
+      // the unique identifier; plain path imports use the full path.
+      let fullPath = if (kind.name != null) (kind.name as Id).name else getFullPath(path);
+      let pathName = if (kind.name != null) kind.name as Id else path.getName();
       // Check for duplicates using the full path
       let existing = findSymbolInList(symbols, fullPath);
       if (existing != null) {
@@ -1069,6 +1080,30 @@ export class Resolver {
         // Validate path references an interface, not a world (invalid-world-import)
         this.#validatePathIsInterface(path, isImport);
       }
+    } else if (kind.tag == ExternKindTag.Resource) {
+      let td = kind.typeDef as TypeDef;
+      let resName = td.name;
+      let existing = findSymbolInList(symbols, resName.name);
+      if (existing != null) {
+        let e = existing;
+        if (!(e.isGated && this.#inGatedContext)) {
+          let direction = if (isImport) "import" else "export";
+          throw new ResolveError(
+            `${direction} \`${resName.name}\` conflicts with prior ${direction} of same name`,
+            resName.span
+          );
+        }
+      }
+      if (this.#inGatedContext) {
+        symbols.push(SymbolEntry.gated(resName.name, SymbolKind.Resource, resName.span));
+      } else {
+        symbols.push(new SymbolEntry(resName.name, SymbolKind.Resource, resName.span));
+      }
+      this.#pushScope();
+      this.#define(resName.name, SymbolKind.Resource, resName.span);
+      this.#currentScope().types.push(td);
+      this.#resolveTypeDef(td);
+      this.#popScope();
     }
   }
 
@@ -1237,11 +1272,11 @@ export class Resolver {
           throw new ResolveError("duplicate constructors", rf.func.name.span);
         }
       } else {
-        // Method or static - check for duplicate names
-        let name = rf.func.name.name;
+        // Method or static - check for duplicate names (getters and setters have distinct exported names)
+        let name = exportedFuncName(rf.func.name.name, rf.func.func.accessor);
         let existing = findSymbolInList(methodNames, name);
         if (existing != null) {
-          throw new ResolveError(`duplicate function name \`${name}\``, rf.func.name.span);
+          throw new ResolveError(`duplicate function name \`${rf.func.name.name}\``, rf.func.name.span);
         }
         methodNames.push(new SymbolEntry(name, SymbolKind.Func, rf.func.name.span));
       }
