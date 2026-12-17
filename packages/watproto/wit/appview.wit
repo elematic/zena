@@ -1,21 +1,47 @@
-// Extension-side WIT interfaces for Wasm-extensible AT Protocol AppViews.
+// Extension-side WIT contract for Wasm-extensible AT Protocol AppViews.
 // Designed in docs/design/atproto/infrastructure.md.
 //
-// Uses batched list<commit-event> and list<u8> payloads so plugins run under
-// zena:extensions today; streaming variants can be added once stream<T>
-// bridging lands in zena-runtime.
+// How this file is used:
+// - An application splits its AppView logic into up to three focused plugin
+//   components, each compiled against one world below:
+//     * `appview-indexer`: consumes repository commit batches and materializes
+//       queryable rows into `index-store`.
+//     * `appview-xrpc`: serves read-only XRPC queries by reading `index-store`
+//       and `repo-read`.
+//     * `appview-deriver`: builds cached derived artifacts (for example,
+//       tarballs, manifests, or rendered docs) from source records.
+// - The AppView host loads these components via `zena:host/extensions` using
+//   the host-side view in `packages/watproto/appview/wit/appview-host.wit`,
+//   checked at build time with `--extension-wit ../wit/appview.wit`.
+//
+// Payloads are batched (`list<commit-event>`, `list<u8>`) so plugins run under
+// `zena:extensions` today; streaming variants can be added once `stream<T>`
+// bridging lands in `zena-runtime`.
 package watproto:appview@0.1.0;
 
+/// Ordered, table-partitioned key-value store provided by the AppView host.
+/// Indexer plugins write materialized views here; XRPC handler plugins read
+/// from the same tables to serve queries.
 interface index-store {
+  /// A single materialized row in an index table.
   record row {
+    /// Primary key uniquely identifying the row within `table`.
     key: string,
+    /// Secondary ordering key used by `query-range` prefix scans and cursors.
     sort-key: string,
+    /// Opaque application-defined row payload (for example, JSON or CBOR).
     payload: list<u8>,
   }
 
+  /// Insert or replace `row` (keyed by `row.key`) in `table`.
   put-row: async func(table: string, row: row) -> result<_, string>;
+  /// Fetch a single row by primary `key` from `table`, or `ok(none)` if absent.
   get-row: async func(table: string, key: string) -> result<option<row>, string>;
+  /// Remove the row with primary `key` from `table` if present.
   delete-row: async func(table: string, key: string) -> result<_, string>;
+  /// Scan rows in `table` whose `sort-key` starts with `prefix`, ordered by
+  /// `(sort-key, key)`. Pass the returned cursor to fetch the next page;
+  /// `none` marks the end of the range.
   query-range: async func(
     table: string,
     prefix: string,
@@ -24,26 +50,40 @@ interface index-store {
   ) -> result<tuple<list<row>, option<string>>, string>;
 }
 
+/// Read-only access to upstream AT Protocol repositories and blobs.
+/// Provided by the AppView host (backed by a local PDS or remote XRPC fetch)
+/// so indexers, XRPC handlers, and derivers can inspect source records.
 interface repo-read {
+  /// A repository record serialized as raw DAG-CBOR bytes.
   record record-data {
+    /// Repository DID.
     repo: string,
+    /// Lexicon NSID of the record's collection.
     collection: string,
+    /// Record key within `collection`.
     rkey: string,
+    /// Content identifier (CID string) of the record.
     cid: string,
+    /// Raw DAG-CBOR encoding of the record value.
     value-cbor: list<u8>,
   }
 
+  /// Raw binary blob fetched from a repository.
   record blob-data {
+    /// MIME type associated with the blob.
     mime-type: string,
+    /// Raw blob bytes.
     bytes: list<u8>,
   }
 
+  /// Fetch a single record by `(repo, collection, rkey)`, or `ok(none)` if absent.
   get-record: async func(
     repo: string,
     collection: string,
     rkey: string,
   ) -> result<option<record-data>, string>;
 
+  /// List records in `(repo, collection)` with cursor pagination.
   list-records: async func(
     repo: string,
     collection: string,
@@ -51,103 +91,162 @@ interface repo-read {
     limit: u32,
   ) -> result<tuple<list<record-data>, option<string>>, string>;
 
+  /// Fetch a blob by `(repo, cid)`, or `ok(none)` if absent.
   get-blob: async func(
     repo: string,
     cid: string,
   ) -> result<option<blob-data>, string>;
 }
 
+/// Commit-stream consumer exported by AppView indexer plugins.
+/// The host queries `collections()` at startup to route matching commit events
+/// into `ingest(...)` in sequence order.
 interface indexer {
+  /// One record mutation inside a repository commit.
   record commit-op {
-    /// "create", "update", or "delete".
+    /// Operation kind: `"create"`, `"update"`, or `"delete"`.
     kind: string,
+    /// Lexicon NSID of the affected collection.
     collection: string,
+    /// Affected record key within `collection`.
     rkey: string,
+    /// CID of the committed record; `none` for deletes.
     cid: option<string>,
+    /// Raw DAG-CBOR bytes of the committed record; `none` for deletes.
     value-cbor: option<list<u8>>,
   }
 
+  /// A repository commit delivered from the firehose or local PDS commit log.
   record commit-event {
+    /// Monotonic sequence number in the event stream.
     seq: u64,
+    /// Repository DID that produced the commit.
     repo: string,
+    /// TID revision string of the commit.
     rev: string,
+    /// CID string of the commit block.
     commit-cid: string,
+    /// ISO-8601 UTC timestamp of the commit.
     time: string,
+    /// Ordered list of mutations in this commit.
     ops: list<commit-op>,
   }
 
-  /// Collections (exact NSID or trailing-dot prefix) this indexer handles.
+  /// Collections this indexer subscribes to. Each entry is either an exact
+  /// NSID (for example, `dev.lattice.pkg.profile`) or a trailing-dot prefix
+  /// (for example, `dev.lattice.pkg.`).
   collections: func() -> list<string>;
 
-  /// Process a batch of commit events, returning the last processed seq.
+  /// Process a batch of commit events and update `index-store`.
+  /// Returns the highest `seq` successfully processed so the host can advance
+  /// the indexer's checkpoint.
   ingest: async func(events: list<commit-event>) -> result<u64, string>;
 }
 
+/// Query handler exported by AppView XRPC plugins.
+/// The host queries `methods()` at startup and dispatches matching HTTP XRPC
+/// requests to `handle(...)`.
 interface xrpc-handler {
+  /// One query-string parameter from an incoming XRPC request.
   record xrpc-param {
     name: string,
     value: string,
   }
 
+  /// Decoded XRPC request forwarded by the AppView host.
   record xrpc-request {
+    /// Target XRPC method NSID (for example, `dev.lattice.registry.inspect`).
     method: string,
+    /// Authenticated caller DID, or `none` for unauthenticated requests.
     caller: option<string>,
+    /// Query-string parameters in request order.
     params: list<xrpc-param>,
+    /// Optional request body bytes (for XRPC procedures).
     body: option<list<u8>>,
+    /// Content-Type header of `body`, if present.
     content-type: option<string>,
   }
 
+  /// Successful XRPC response returned to the HTTP layer.
   record xrpc-response {
+    /// HTTP status code (typically 200).
     status: u16,
+    /// Response Content-Type header (for example, `application/json`).
     content-type: string,
+    /// Raw response body bytes.
     body: list<u8>,
   }
 
+  /// Structured XRPC error returned to the HTTP layer.
   record xrpc-error {
+    /// HTTP status code (for example, 400 or 404).
     status: u16,
+    /// XRPC error identifier (for example, `NotFound` or `InvalidRequest`).
     name: string,
+    /// Human-readable error message.
     message: string,
   }
 
-  /// XRPC method NSIDs this handler serves.
+  /// XRPC method NSIDs this plugin serves.
   methods: func() -> list<string>;
 
+  /// Execute one XRPC request using `index-store` and `repo-read`.
   handle: async func(req: xrpc-request) -> result<xrpc-response, xrpc-error>;
 }
 
+/// On-demand artifact builder exported by AppView deriver plugins.
+/// The host caches outputs by `(repo, collection, rkey, cid, format-version)`
+/// and invokes `derive` on cache misses.
 interface deriver {
+  /// Source record and cache-version metadata passed to `derive`.
   record derive-input {
+    /// Repository DID owning the source record.
     repo: string,
+    /// Lexicon NSID of the source record's collection.
     collection: string,
+    /// Record key within `collection`.
     rkey: string,
+    /// CID of the source record (part of the host cache key).
     cid: string,
+    /// Raw DAG-CBOR bytes of the source record.
     value-cbor: list<u8>,
+    /// Version tag bumped by the host to invalidate cached artifacts.
     format-version: string,
   }
 
+  /// Cacheable derived artifact returned by `derive`.
   record derived-artifact {
+    /// MIME type of `body`.
     content-type: string,
+    /// Raw artifact bytes.
     body: list<u8>,
   }
 
-  /// Collections this deriver produces derived artifacts for.
+  /// Collections (exact NSID or trailing-dot prefix) this deriver handles.
   collections: func() -> list<string>;
 
+  /// Produce a derived artifact for `input`, or `ok(none)` if this record does
+  /// not yield an artifact.
   derive: async func(input: derive-input) -> result<option<derived-artifact>, string>;
 }
 
+/// Plugin world for AppView commit indexers that materialize rows into `index-store`.
 world appview-indexer {
   import index-store;
   import repo-read;
   export indexer;
 }
 
+/// Plugin world for AppView XRPC handlers that answer queries from `index-store`
+/// and `repo-read`.
 world appview-xrpc {
   import index-store;
   import repo-read;
   export xrpc-handler;
 }
 
+/// Plugin world for stateless AppView derivers that transform records (and any
+/// referenced blobs/records via `repo-read`) into cacheable artifacts.
 world appview-deriver {
   import repo-read;
   export deriver;

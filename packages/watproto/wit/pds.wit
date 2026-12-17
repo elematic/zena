@@ -1,26 +1,50 @@
-// Extension-side WIT interfaces for Wasm-extensible AT Protocol PDSes.
-// Designed in docs/design/atproto/infrastructure.md and docs/design/pds-extensions.md.
+// Extension-side WIT contract for Wasm-extensible AT Protocol PDSes.
+// Designed in docs/design/atproto/infrastructure.md and
+// docs/design/pds-extensions.md.
 //
-// Interfaces keep their data types self-contained so extensions import only
-// capabilities they call, with no extra type-only interface imports under
-// zena:extensions. Records cross boundaries as raw DAG-CBOR bytes.
+// How this file is used:
+// - An extension author compiles a Wasm component against one of the worlds
+//   below (`policy-extension` or `host-extension`), implementing the exported
+//   interface(s) and calling any imported host capabilities.
+// - A PDS host loads the compiled extension via `zena:host/extensions` using
+//   the matching host-side view in `packages/watproto/pds/wit/pds-host.wit`,
+//   checked at build time with `--extension-wit ../wit/pds.wit`.
+//
+// Records cross component boundaries as raw DAG-CBOR bytes so the PDS stays
+// independent of Lexicon schemas. Each interface repeats its own record types
+// rather than importing a shared types interface so extensions import only
+// the host capabilities they actually call.
 package watproto:pds@0.1.0;
 
+/// Read-only access to repositories stored on the host PDS.
+/// Imported by extensions that need to inspect existing records during write
+/// validation or post-commit reactions.
 interface repo-read {
+  /// A stored repository record serialized as raw DAG-CBOR bytes.
   record record-data {
+    /// Repository DID (for example, `did:plc:...`).
     repo: string,
+    /// Lexicon NSID of the record's collection.
     collection: string,
+    /// Record key within `collection`.
     rkey: string,
+    /// Content identifier (CID string) of the stored record.
     cid: string,
+    /// Raw DAG-CBOR encoding of the record value.
     value-cbor: list<u8>,
   }
 
+  /// Fetch a single record by `(repo, collection, rkey)`.
+  /// Returns `ok(none)` when no record exists at that path.
   get-record: async func(
     repo: string,
     collection: string,
     rkey: string,
   ) -> result<option<record-data>, string>;
 
+  /// List records in `(repo, collection)` in rkey order.
+  /// Pass the returned cursor into the next call to continue pagination;
+  /// `none` indicates the final page.
   list-records: async func(
     repo: string,
     collection: string,
@@ -29,45 +53,73 @@ interface repo-read {
   ) -> result<tuple<list<record-data>, option<string>>, string>;
 }
 
+/// Private key-value store scoped to a single extension instance.
+/// Imported by stateful extensions to track rate limits, quotas, or derived
+/// bookkeeping without sharing storage with other extensions.
 interface kv-store {
+  /// A single key/value pair returned by `scan`.
   record kv-entry {
     key: string,
     value: list<u8>,
   }
 
+  /// Read the value stored under `key`, or `ok(none)` if absent.
   get: async func(key: string) -> result<option<list<u8>>, string>;
+  /// Insert or overwrite `key` with `value`.
   put: async func(key: string, value: list<u8>) -> result<_, string>;
+  /// Delete `key` if present.
   delete: async func(key: string) -> result<_, string>;
+  /// Return up to `limit` entries whose keys start with `prefix`, sorted by key.
   scan: async func(prefix: string, limit: u32) -> result<list<kv-entry>, string>;
 }
 
+/// Pre-commit validation gate exported by PDS policy extensions.
+/// The PDS calls `check-write` before applying any repository mutation and
+/// `check-blob` before storing an uploaded blob. Returning `err(xrpc-error)`
+/// aborts the request and surfaces that error to the XRPC client.
 interface write-policy {
+  /// Structured XRPC error returned to the caller when a write or blob is rejected.
   record xrpc-error {
+    /// HTTP status code (for example, 400, 403, or 422).
     status: u16,
+    /// XRPC error identifier (for example, `InvalidRecord` or `PolicyDenied`).
     name: string,
+    /// Human-readable reason for the rejection.
     message: string,
   }
 
+  /// A pending repository mutation to validate before commit.
   record write-op {
-    /// "create", "update", or "delete".
+    /// Operation kind: `"create"`, `"update"`, or `"delete"`.
     kind: string,
+    /// Lexicon NSID of the target collection.
     collection: string,
+    /// Target record key within `collection`.
     rkey: string,
+    /// CID of the new record for creates/updates; `none` for deletes.
     cid: option<string>,
+    /// Raw DAG-CBOR bytes of the new record; `none` for deletes.
     value-cbor: option<list<u8>>,
   }
 
+  /// Metadata for a blob upload to validate before persistence.
   record blob-op {
+    /// Declared MIME type (for example, `application/wasm`).
     mime-type: string,
+    /// Blob size in bytes.
     size: u64,
   }
 
+  /// Validate a repository write on `account` initiated by `actor` (both DIDs).
+  /// Return `ok(_)` to allow the write or `err(xrpc-error)` to reject it.
   check-write: async func(
     account: string,
     actor: string,
     op: write-op,
   ) -> result<_, xrpc-error>;
 
+  /// Validate a blob upload for `account` initiated by `actor` (both DIDs).
+  /// Return `ok(_)` to allow the upload or `err(xrpc-error)` to reject it.
   check-blob: async func(
     account: string,
     actor: string,
@@ -75,35 +127,55 @@ interface write-policy {
   ) -> result<_, xrpc-error>;
 }
 
+/// Post-commit notification hook exported by PDS extensions.
+/// Invoked by the PDS after a commit has been persisted to the repository.
 interface commit-listener {
+  /// One applied mutation inside a committed repository event.
   record commit-op {
-    /// "create", "update", or "delete".
+    /// Operation kind: `"create"`, `"update"`, or `"delete"`.
     kind: string,
+    /// Lexicon NSID of the affected collection.
     collection: string,
+    /// Affected record key within `collection`.
     rkey: string,
+    /// CID of the committed record; `none` for deletes.
     cid: option<string>,
+    /// Raw DAG-CBOR bytes of the committed record; `none` for deletes.
     value-cbor: option<list<u8>>,
   }
 
+  /// Summary of a persisted repository commit.
   record commit-event {
+    /// Monotonic sequence number assigned by the host commit log.
     seq: u64,
+    /// Repository DID whose commit log emitted this event.
     repo: string,
+    /// TID revision string of the commit.
     rev: string,
+    /// CID string of the signed commit block.
     commit-cid: string,
+    /// ISO-8601 UTC timestamp when the commit was recorded.
     time: string,
+    /// Ordered list of record mutations included in the commit.
     ops: list<commit-op>,
   }
 
+  /// Handle a persisted commit event.
+  /// Errors are logged by the host and do not roll back the committed write.
   on-commit: async func(event: commit-event) -> result<_, string>;
 }
 
 /// Pure write-policy extension with no host callbacks.
+/// Target this world when validation depends only on the incoming write or
+/// blob metadata (for example, schema validation or MIME-type restrictions).
 world policy-extension {
   export write-policy;
 }
 
-/// Stateful host extension with scoped repository reads, KV storage, write
-/// policy checks, and post-commit notifications.
+/// Stateful PDS extension with scoped repository reads, private KV storage,
+/// write-policy enforcement, and post-commit notifications.
+/// Target this world when validation or side effects need existing repo state
+/// or extension-local persistence.
 world host-extension {
   import repo-read;
   import kv-store;
