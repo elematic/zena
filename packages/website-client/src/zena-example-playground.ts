@@ -1,4 +1,4 @@
-import type {ZenaPlayground} from '@zena-lang/playground';
+import type {OptLevel, SampleFile, ZenaPlayground} from '@zena-lang/playground';
 import '@radica/ui/components/icon-button/icon-button.js';
 import '@radica/bootstrap-icons/icons/layout-sidebar.svg.js';
 import {BehaviorElement} from './light-element.js';
@@ -19,9 +19,14 @@ interface ExampleItem {
   showingSolution?: boolean;
   allowUnused?: boolean;
   preview?: boolean;
+  component?: boolean;
+  worldName?: string;
+  optLevel?: OptLevel;
   server?: boolean;
   zenafx?: boolean;
   terminal?: boolean;
+  hiddenFiles?: Set<string>;
+  selectedFile?: string;
 }
 
 function unindent(text: string): string {
@@ -163,6 +168,16 @@ export class ZenaExamplePlayground extends BehaviorElement {
         figure.hasAttribute('allow-unused-variables') ||
         figure.hasAttribute('no-unused-warnings');
       const preview = figure.hasAttribute('preview');
+      const component = figure.hasAttribute('component');
+      const worldName = figure.getAttribute('world-name') || undefined;
+      const rawOptLevel =
+        figure.getAttribute('opt-level') ?? this.getAttribute('opt-level');
+      const parsedOptLevel =
+        rawOptLevel !== null ? Number(rawOptLevel) : undefined;
+      const optLevel: OptLevel | undefined =
+        parsedOptLevel === 0 || parsedOptLevel === 1 || parsedOptLevel === 2
+          ? parsedOptLevel
+          : undefined;
       const server = figure.hasAttribute('server');
       const zenafx = figure.hasAttribute('zenafx');
       const terminal = figure.hasAttribute('terminal');
@@ -173,6 +188,8 @@ export class ZenaExamplePlayground extends BehaviorElement {
 
       const files: Record<string, string> = {};
       const solutionFiles: Record<string, string> = {};
+      const hiddenFiles = new Set<string>();
+      let selectedFile: string | undefined;
       if (sampleScripts.length > 0) {
         for (let sIdx = 0; sIdx < sampleScripts.length; sIdx++) {
           const script = sampleScripts[sIdx];
@@ -188,6 +205,12 @@ export class ZenaExamplePlayground extends BehaviorElement {
             solutionFiles[filename] = content;
           } else {
             files[filename] = content;
+            if (script.hasAttribute('hidden')) {
+              hiddenFiles.add(filename);
+            }
+            if (script.hasAttribute('selected')) {
+              selectedFile = filename;
+            }
           }
         }
       } else {
@@ -221,9 +244,14 @@ export class ZenaExamplePlayground extends BehaviorElement {
           Object.keys(solutionFiles).length > 0 ? solutionFiles : undefined,
         allowUnused,
         preview,
+        component,
+        worldName,
+        optLevel,
         server,
         zenafx,
         terminal,
+        hiddenFiles: hiddenFiles.size > 0 ? hiddenFiles : undefined,
+        selectedFile,
       };
     });
 
@@ -591,6 +619,21 @@ export class ZenaExamplePlayground extends BehaviorElement {
       solutionBtn.classList.toggle('is-active', showing);
     };
 
+    const toPlaygroundFiles = (
+      example: ExampleItem,
+      fileMap: Record<string, string>,
+    ): Record<string, string> | SampleFile[] => {
+      if (!example.hiddenFiles?.size && !example.selectedFile) {
+        return {...fileMap};
+      }
+      return Object.entries(fileMap).map(([name, content]) => ({
+        name,
+        content,
+        hidden: example.hiddenFiles?.has(name) || undefined,
+        selected: example.selectedFile === name || undefined,
+      }));
+    };
+
     const selectExample = (index: number, updateUrl = false) => {
       if (index < 0 || index >= this.examples.length) return;
       this.activeIndex = index;
@@ -629,10 +672,18 @@ export class ZenaExamplePlayground extends BehaviorElement {
           syncSolutionButton(activeExample);
         }
         playground.preview = !!activeExample.preview;
+        playground.component = !!activeExample.component;
+        playground.worldName = activeExample.worldName ?? '';
+        if (activeExample.optLevel !== undefined) {
+          playground.optLevel = activeExample.optLevel;
+        }
         playground.server = !!activeExample.server;
         playground.zenafx = !!activeExample.zenafx;
         playground.terminal = !!activeExample.terminal;
-        playground.files = {...activeExample.currentFiles};
+        playground.files = toPlaygroundFiles(
+          activeExample,
+          activeExample.currentFiles,
+        );
         playground.allowUnusedVariables = !!activeExample.allowUnused;
         playground.clearConsole();
 
@@ -731,7 +782,10 @@ export class ZenaExamplePlayground extends BehaviorElement {
           saveFiles(currentExample.id, restored);
         }
         syncSolutionButton(currentExample);
-        playground.files = {...currentExample.currentFiles};
+        playground.files = toPlaygroundFiles(
+          currentExample,
+          currentExample.currentFiles,
+        );
         playground.clearConsole();
       },
       {signal},
@@ -747,7 +801,10 @@ export class ZenaExamplePlayground extends BehaviorElement {
         currentExample.savedUserFiles = undefined;
         currentExample.currentFiles = {...currentExample.files};
         syncSolutionButton(currentExample);
-        playground.files = {...currentExample.files};
+        playground.files = toPlaygroundFiles(
+          currentExample,
+          currentExample.files,
+        );
         playground.clearConsole();
       },
       {signal},

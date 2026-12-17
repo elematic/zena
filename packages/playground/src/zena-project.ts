@@ -73,6 +73,7 @@ const extensionToMimeType = (filename: string): string | undefined => {
       return 'image/vnd.microsoft.icon';
     case 'txt':
     case 'zena':
+    case 'wit':
       return 'text/plain; charset=utf-8';
     default:
       return undefined;
@@ -192,6 +193,14 @@ export class ZenaProject extends LitElement {
   /** Whether this project uses a web preview iframe instead of running `main()`. */
   @property({type: Boolean})
   preview = false;
+
+  /** Whether preview `.wasm` builds compile as WebAssembly components (`target: 'component'`). */
+  @property({type: Boolean})
+  component = false;
+
+  /** Optional WIT world name when the project's `.wit` file declares multiple worlds. */
+  @property({type: String, attribute: 'world-name'})
+  worldName = '';
 
   /** Whether this project compiles and renders a ZenaFX UI component. */
   @property({type: Boolean})
@@ -316,7 +325,10 @@ export class ZenaProject extends LitElement {
 
   override updated(changedProperties: PropertyValues) {
     super.updated(changedProperties);
-    if (changedProperties.has('optLevel')) {
+    if (
+      changedProperties.has('optLevel') ||
+      changedProperties.has('worldName')
+    ) {
       this.compiledWasmCache.clear();
       this.lastCompileStats = undefined;
       this.#dispatchStatusChanged();
@@ -335,6 +347,7 @@ export class ZenaProject extends LitElement {
       this.workerInitialized &&
       (changedProperties.has('zenafx') ||
         changedProperties.has('server') ||
+        changedProperties.has('component') ||
         changedProperties.has('zenafxBaseUrl'))
     ) {
       this.stopServer();
@@ -499,6 +512,8 @@ export class ZenaProject extends LitElement {
           filename = i === 0 ? 'main.zena' : `module_${i}.zena`;
         } else if (type === 'sample/json') {
           filename = 'config.json';
+        } else if (type === 'sample/wit') {
+          filename = 'world.wit';
         } else {
           filename = `file_${i}`;
         }
@@ -611,6 +626,8 @@ export class ZenaProject extends LitElement {
         ).href;
       } else if (this.server) {
         initRequest.target = 'zena-component';
+      } else if (this.component || this.getWitSource() !== undefined) {
+        initRequest.target = 'component';
       }
       this.worker.postMessage(initRequest);
     } catch (err) {
@@ -826,6 +843,7 @@ export class ZenaProject extends LitElement {
     if (
       this.preview ||
       filename.endsWith('.zena') ||
+      filename.endsWith('.wit') ||
       !/\.[a-z0-9]+$/i.test(filename)
     ) {
       this.scheduleCheck(CHECK_DEBOUNCE_MS, false);
@@ -1019,12 +1037,22 @@ export class ZenaProject extends LitElement {
   }
 
   /**
-   * Returns a project-supplied `.wit` document if one exists, or
+   * Returns the project's combined `.wit` source (with any file declaring a
+   * `world` first, followed by library `.wit` files such as `web.wit`), or
    * {@link DEFAULT_ZENAFX_WIT} when in ZenaFX mode.
    */
   getWitSource(): string | undefined {
-    const witFile = this._files.find((f) => f.name.endsWith('.wit'));
-    if (witFile) return witFile.content;
+    const witFiles = this._files.filter((f) => f.name.endsWith('.wit'));
+    if (witFiles.length === 1) return witFiles[0].content;
+    if (witFiles.length > 1) {
+      const hasWorld = (content: string) =>
+        /(?:^|\n)\s*world\s+/m.test(content);
+      const worlds = witFiles.filter((f) => hasWorld(f.content));
+      const libs = witFiles.filter((f) => !hasWorld(f.content));
+      return (
+        [...worlds, ...libs].map((f) => f.content.trimEnd()).join('\n\n') + '\n'
+      );
+    }
     return this.zenafx ? DEFAULT_ZENAFX_WIT : undefined;
   }
 
@@ -1039,10 +1067,16 @@ export class ZenaProject extends LitElement {
     const entry = filename ?? this.getEntryFile();
     if (!entry) return null;
     const target =
-      options?.target ?? (this.zenafx ? 'component' : 'zena-component');
+      options?.target ??
+      (this.zenafx || this.component || this.getWitSource() !== undefined
+        ? 'component'
+        : 'zena-component');
     const witSource =
-      options?.witSource ?? (this.zenafx ? this.getWitSource() : undefined);
-    const worldName = options?.worldName ?? (witSource ? 'app' : undefined);
+      options?.witSource ??
+      (this.zenafx || this.component ? this.getWitSource() : undefined);
+    const worldName =
+      options?.worldName ??
+      (this.worldName || (witSource && this.zenafx ? 'app' : undefined));
     const cacheKey = `${target}::${worldName ?? ''}::O${this.optLevel}::${entry}`;
     const cached = this.compiledWasmCache.get(cacheKey);
     if (cached !== undefined) {
@@ -1133,7 +1167,15 @@ export class ZenaProject extends LitElement {
     if (cleanName.endsWith('.wasm')) {
       const zenaName = cleanName.slice(0, -'.wasm'.length) + '.zena';
       if (this._fileMap[zenaName] !== undefined) {
-        const wasm = await this.compileFile(zenaName);
+        const witSource = this.getWitSource();
+        const wasm =
+          this.component || witSource !== undefined
+            ? await this.compileComponent(zenaName, {
+                target: 'component',
+                witSource,
+                worldName: this.worldName,
+              })
+            : await this.compileFile(zenaName);
         if (wasm !== null) {
           return {
             name: cleanName,

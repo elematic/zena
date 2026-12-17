@@ -2,7 +2,7 @@ import {html, css, nothing, type PropertyValues} from 'lit';
 import {customElement, property, query} from 'lit/decorators.js';
 import {compilerWasmUrl} from '@zena-lang/compiler';
 import {PlaygroundConnectedElement} from './connected-element.js';
-import type {OptLevel} from './types.js';
+import type {OptLevel, SampleFile} from './types.js';
 import {ZenaProject} from './zena-project.js';
 import './zena-project.js';
 import './zena-tab-bar.js';
@@ -338,9 +338,9 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
   @property({type: Boolean, attribute: 'show-theme-selector'})
   showThemeSelector = false;
 
-  /** Initial Zena source files mapping filenames to code strings. */
+  /** Initial Zena source files mapping filenames to code strings (or SampleFile array). */
   @property({type: Object})
-  files?: Record<string, string>;
+  files?: Record<string, string> | SampleFile[];
 
   /** Initial Zena source code (single file option). */
   @property({type: String})
@@ -377,6 +377,14 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
   /** Whether to show a sandboxed live web preview iframe in the output pane. */
   @property({type: Boolean, reflect: true})
   preview = false;
+
+  /** Whether preview `.wasm` builds compile as WebAssembly components (`target: 'component'`). */
+  @property({type: Boolean, reflect: true})
+  component = false;
+
+  /** Optional WIT world name when the project's `.wit` file declares multiple worlds. */
+  @property({type: String, attribute: 'world-name'})
+  worldName = '';
 
   /** Whether to compile and render a ZenaFX UI component on a canvas preview. */
   @property({type: Boolean, reflect: true})
@@ -456,6 +464,12 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
     if (target) {
       if (changedProperties.has('preview')) {
         target.preview = this.preview;
+      }
+      if (changedProperties.has('component')) {
+        target.component = this.component;
+      }
+      if (changedProperties.has('worldName')) {
+        target.worldName = this.worldName;
       }
       if (changedProperties.has('zenafx')) {
         target.zenafx = this.zenafx;
@@ -825,6 +839,8 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
                 .optLevel=${this.optLevel}
                 ?allow-unused-variables=${this.allowUnusedVariables}
                 ?preview=${this.preview}
+                ?component=${this.component}
+                .worldName=${this.worldName}
                 ?zenafx=${this.zenafx}
                 ?server=${this.server}
                 .zenafxBaseUrl=${this.zenafxBaseUrl}

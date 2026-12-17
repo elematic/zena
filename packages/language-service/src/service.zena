@@ -361,9 +361,15 @@ export class LanguageService {
   openDocument(path: String, source: String): void {
     let normalized = normalizePath(path);
     let key = this.#keyOf(path);
-    let existingSource = this.#findLoadedSource(key);
     this.#host.setDocument(path, source);
     this.#host.setDocument(normalized, source);
+    if (normalized.endsWith('.wit')) {
+      if (this.#host.setWitDocument(normalized, source)) {
+        this.#resetCompiler();
+      }
+      return;
+    }
+    let existingSource = this.#findLoadedSource(key);
     if (key.startsWith('zena:')) {
       if (existingSource != null && existingSource != source) {
         this.#dirtyStdlib[key] = true;
@@ -386,6 +392,12 @@ export class LanguageService {
     let key = this.#keyOf(path);
     this.#host.deleteDocument(path);
     this.#host.deleteDocument(normalized);
+    if (normalized.endsWith('.wit')) {
+      if (this.#host.deleteWitDocument(normalized)) {
+        this.#resetCompiler();
+      }
+      return;
+    }
     this.#entryTargets.delete(key);
     for (let tName in this.#states.keys()) {
       let st = this.#states[tName];
@@ -495,6 +507,18 @@ export class LanguageService {
     try {
       this.openDocument(path, source);
       let normalized = normalizePath(path);
+      if (this.#host.witError != null) {
+        let witFile = this.#host.witErrorFile ?? normalized;
+        let loc = new SourceSpan(witFile, 0, 1, 1, 1);
+        return growable<Diagnostic>([
+          new Diagnostic(
+            DiagnosticCode.UnexpectedToken,
+            this.#host.witError as String,
+            DiagnosticSeverity.Error,
+            loc,
+          ),
+        ]);
+      }
       let entry = this.#keyOf(path);
       let result = await this.#compiler.compile({entry, target});
 
@@ -573,6 +597,16 @@ export class LanguageService {
     let turn = await this.#takeTurn();
     try {
       this.openDocument(path, source);
+      if (witSource != '') {
+        if (!this.#host.hasOpenWitSource(witSource)) {
+          this.openDocument('/__declared__.wit', witSource);
+        }
+      } else {
+        this.closeDocument('/__declared__.wit');
+      }
+      if (this.#host.witError != null) {
+        return null;
+      }
       let packagesWit = await this.#host.ensurePackagesWit();
       let declaredWit = witSource;
       let declaredWorld = worldName;
