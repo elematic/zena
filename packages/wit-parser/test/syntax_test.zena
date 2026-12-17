@@ -483,4 +483,70 @@ export let tests = suite('WIT syntax', () => {
     `);
     isNotNull(interfaceNamed(ast, 'consumer'));
   });
+
+  test('parses @external-id, get/set accessors, and aliased world imports', () => {
+    let ast = parse(`
+      package wasm:js;
+
+      interface global {
+        get: func(set: u32) -> u32;
+        @external-id("document")
+        global-document: get() -> string;
+        resource element {
+          get: func() -> u32;
+          id: get() -> string;
+          id: set(value: string);
+          @external-id("add")
+          add-one: func(token: string);
+        }
+      }
+
+      interface console {
+        log: func(msg: string);
+      }
+
+      world app {
+        import global;
+        @external-id("wasm:js/global/console")
+        import console: console;
+        @external-id("wasm:js/init")
+        export initialize: func();
+      }
+    `);
+    isNotNull(interfaceNamed(ast, 'global'));
+    isNotNull(worldNamed(ast, 'app'));
+  });
+
+  test('parses and resolves world-level export resource with world use', () => {
+    let ast = parse(`
+      package wasm:js;
+
+      interface callbacks {
+        resource event-listener {
+          constructor(rep: u64);
+        }
+      }
+
+      interface global {
+        use callbacks.{event-listener};
+        resource event {
+          %type: get() -> string;
+        }
+      }
+
+      world zero-js {
+        import callbacks;
+        import global;
+        use global.{event};
+        export resource event-listener {
+          constructor(rep: u64);
+          call: func(event: event);
+        }
+        @external-id("wasm:js/init")
+        export init: func();
+      }
+    `);
+    isNotNull(interfaceNamed(ast, 'callbacks'));
+    isNotNull(worldNamed(ast, 'zero-js'));
+  });
 });

@@ -49,11 +49,12 @@ import { ByteBuffer } from 'zena:core';
 import {
   Ast, AstItem, AstItemTag, InterfaceDef, WorldDef, InterfaceItem,
   InterfaceItemTag, TypeDef, TypeDefTag, Type, TypeTag, NamedFunc, Func,
-  ResourceFunc, ResourceFuncTag, Use, UsePath, UsePathTag,
+  ResourceFunc, ResourceFuncTag, Use, UseName, UsePath, UsePathTag,
   IdUsePath, PackageUsePath,
   PackageName, WorldItem, WorldItemTag, Import, Export, ExternKind,
   ExternKindTag, Id, Include, Field, Case, EnumCaseDef, FlagDef, Parser,
-  Docs, AttributeTag,
+  Docs, AttributeTag, FuncAccessor, externalIdOf, exportedFuncName,
+  exportedResourceFuncName,
 } from './parser.zena';
 
 /** A failure to encode: a construct the encoder cannot express yet. */
@@ -149,10 +150,34 @@ function writeName(buf: ByteBuffer, name: String) {
   }
 }
 
-/** An import or export name: the plain-name discriminant, then the name. */
-function writeExternName(buf: ByteBuffer, name: String) {
-  buf.writeByte(0x00);
+/**
+ * An import or export name, optionally carrying `implements` and/or
+ * `external-id` attributes (`0x02` `nameattributes` per Binary.md).
+ */
+function writeExternName(
+  buf: ByteBuffer,
+  name: String,
+  implementsName: String | null = null,
+  externalId: String | null = null
+) {
+  if (implementsName == null && externalId == null) {
+    buf.writeByte(0x00);
+    writeName(buf, name);
+    return;
+  }
+  buf.writeByte(0x02);
   writeName(buf, name);
+  let count = (if (implementsName != null) 1 else 0) +
+      (if (externalId != null) 1 else 0);
+  buf.writeULEB128(count);
+  if (implementsName != null) {
+    buf.writeByte(0x00); // attribute: implements
+    writeName(buf, implementsName);
+  }
+  if (externalId != null) {
+    buf.writeByte(0x02); // attribute: external-id
+    writeName(buf, externalId);
+  }
 }
 
 function primOpcodeOf(tag: TypeTag): i32 {
@@ -355,6 +380,10 @@ export final class EncodedWorld {
   var instanceCount = 0;
   /** How many component-level functions the pieces imported. */
   var funcImportCount = 0;
+  /** Each world-level imported function's component-level func index, by exported name. */
+  funcImportIndices = new HashMap<String, i32>();
+  /** Each world-level imported type/resource's component-level type index, by name. */
+  worldTypeIndices = new HashMap<String, i32>();
   /**
    * Each imported interface's component-level instance index, by its
    * qualified name. Interfaces are imported in dependency order, not
@@ -380,6 +409,18 @@ export final class ComponentTypeEncoder {
    * that uses the type.
    */
   #aliasedTypes = new HashMap<String, i32>();
+  /** World-level `use`d type names → component-level type index. */
+  #worldUsedTypes = new HashMap<String, i32>();
+  /** Component-level type indices of world-level `use`d or defined resources. */
+  #worldResourceIndices = new HashMap<i32, boolean>();
+  /** World-level `export resource` names → exported alias type index. */
+  #worldExportedResources = new HashMap<String, i32>();
+  /**
+   * Optional per-interface member allow-list (qualified interface name →
+   * reached function export names and type/resource names). When present for
+   * an interface, only the transitive closure of those members is emitted.
+   */
+  var #reachedMembers: HashMap<String, HashMap<String, boolean>> | null = null;
 
   new(ast: Ast) : #ast = ast {
     this.#registerPackage(ast.packageName, ast.items);
@@ -417,28 +458,141 @@ export final class ComponentTypeEncoder {
    * out the ones the world exports. World-level function imports are
    * encoded either way.
    */
-  encodeWorld(worldName: String, only: GrowableArray<String> | null = null): EncodedWorld {
+  /** Component-level type index of a world-level imported type/resource. */
+  worldTypeIndex(name: String): i32 {
+    if (let (true, index) = this.#result.worldTypeIndices.get(name)) {
+      return index;
+    }
+    throw new EncodeError(`world declares no imported type '${name}'`);
+  }
+
+  encodeWorld(
+    worldName: String,
+    only: GrowableArray<String> | null = null,
+    reachedMembers: HashMap<String, HashMap<String, boolean>> | null = null
+  ): EncodedWorld {
+    this.#reachedMembers = reachedMembers;
+    if (reachedMembers != null) {
+      this.#propagateReachedMembers(reachedMembers);
+    }
     let world = this.#findWorld(worldName);
-    for (let item in expandedWorldItems(this.#ast, world)) {
+    let items = expandedWorldItems(this.#ast, world);
+    let worldScope = new Scope();
+    worldScope.atComponentLevel = true;
+    let worldResources = new GrowableArray<TypeDef>();
+
+    // Register all world-level type definitions first so forward
+    // references between resources, types, and functions resolve cleanly.
+    for (let item in items) {
+      if (item.tag == WorldItemTag.TypeDef) {
+        let td = item.typeDef as TypeDef;
+        worldScope.pending[td.name.name] = td;
+      }
+    }
+    // Import all world-level resource types up front (matching
+    // wit-component's ordering so mutual references across methods work).
+    for (let item in items) {
+      if (item.tag == WorldItemTag.TypeDef) {
+        let td = item.typeDef as TypeDef;
+        if (td.tag == TypeDefTag.Resource) {
+          worldScope.typeCount = this.#result.typeCount;
+          this.#encodeWorldTypeDef(worldScope, td);
+          worldResources.push(td);
+        }
+      }
+    }
+
+    for (let item in items) {
       if (item.tag == WorldItemTag.Import) {
-        let kind = (item.importItem as Import).kind;
+        let imp = item.importItem as Import;
+        let kind = imp.kind;
         if (only != null && kind.tag != ExternKindTag.Func &&
             !only.contains(this.#importName(kind))) {
           continue;
         }
-        this.#encodeWorldImport(kind);
+        worldScope.typeCount = this.#result.typeCount;
+        this.#encodeWorldImport(imp, worldScope);
       } else if (item.tag == WorldItemTag.Export) {
-        this.#result.skippedExports.push(externName(
-            (item.exportItem as Export).kind));
+        let exp = item.exportItem as Export;
+        let kind = exp.kind;
+        if (kind.tag == ExternKindTag.Resource) {
+          let td = kind.typeDef as TypeDef;
+          let resName = td.name.name;
+          let extId = externalIdOf(exp.docs) ?? externalIdOf(td.docs);
+          let slot = this.#result.dtorSlots.length;
+          this.#result.dtorSlots.push(new DtorSlot(`world:${worldName}`, resName));
+          let body = new ByteBuffer();
+          body.writeByte(0x3f); // resource
+          body.writeByte(0x7f); // rep: i32
+          body.writeByte(0x01); // a destructor:
+          body.writeULEB128(slot);
+          worldScope.typeCount = this.#result.typeCount;
+          let innerIdx = this.#declareType(worldScope, body);
+          this.#result.worldTypeIndices[resName] = innerIdx;
+          this.#worldResourceIndices[innerIdx] = true;
+          // Export the resource type at component level; its exported type
+          // alias index is what `[constructor]`/`[method]` lifts reference.
+          let expBuf = new ByteBuffer();
+          expBuf.writeULEB128(1);
+          writeExternName(expBuf, resName, null, extId);
+          expBuf.writeByte(0x03); // sort: type
+          expBuf.writeULEB128(innerIdx);
+          expBuf.writeByte(0x00); // no ascribed type
+          this.#result.pieces.push(new SectionPiece(sectionExport, expBuf));
+          let exportedIdx = this.#result.typeCount;
+          this.#result.typeCount += 1;
+          this.#worldExportedResources[resName] = exportedIdx;
+          this.#worldResourceIndices[exportedIdx] = true;
+        } else {
+          this.#result.skippedExports.push(externName(kind));
+        }
       } else if (item.tag == WorldItemTag.Use) {
-        throw new EncodeError("world-level `use` is not encodable yet");
+        let u = item.use as Use;
+        let source = this.#resolveInterface(u.from, this.#ast.packageName);
+        this.#importInterface(source);
+        for (let n in u.names) {
+          let componentIndex =
+              this.#usedTypeIndex(new UseHop(source.qualifiedName, n.name.name));
+          let asName = n.asName;
+          let localName = asName?.name ?? n.name.name;
+          worldScope.named[localName] = componentIndex;
+          this.#worldUsedTypes[localName] = componentIndex;
+          if (this.#isResource(source, n.name.name)) {
+            worldScope.resourceIndices[componentIndex] = true;
+            this.#worldResourceIndices[componentIndex] = true;
+          }
+        }
       } else if (item.tag == WorldItemTag.TypeDef) {
-        throw new EncodeError(
-            "world-level type definitions are not encodable yet");
+        let td = item.typeDef as TypeDef;
+        if (td.tag != TypeDefTag.Resource && worldScope.pending.has(td.name.name)) {
+          worldScope.typeCount = this.#result.typeCount;
+          this.#encodeWorldTypeDef(worldScope, td);
+        }
       } else {
         throw new EncodeError("world `include` is not encodable yet");
       }
     }
+
+    // Emit world-level resource constructors, methods, and statics
+    // (non-setters before setters so `[get]` precedes `[set]`).
+    for (let td in worldResources) {
+      let resName = td.name.name;
+      let resIdx = worldScope.named[resName];
+      let setters = new GrowableArray<ResourceFunc>();
+      for (let rf in td.resourceFuncs as GrowableArray<ResourceFunc>) {
+        if (rf.func.func.accessor == FuncAccessor.Set) {
+          setters.push(rf);
+        } else {
+          worldScope.typeCount = this.#result.typeCount;
+          this.#importWorldResourceFunc(worldScope, rf, resName, resIdx);
+        }
+      }
+      for (let rf in setters) {
+        worldScope.typeCount = this.#result.typeCount;
+        this.#importWorldResourceFunc(worldScope, rf, resName, resIdx);
+      }
+    }
+
     if (only != null) {
       for (let name in only) {
         let reg = this.#findRegistered(name);
@@ -450,6 +604,114 @@ export final class ComponentTypeEncoder {
     return this.#result;
   }
 
+  /** Encode a world-level `TypeDef` as a component-level type import. */
+  #encodeWorldTypeDef(scope: Scope, td: TypeDef): void {
+    let name = td.name.name;
+    let extId = externalIdOf(td.docs);
+    scope.pending.delete(name);
+    if (td.tag == TypeDefTag.Resource) {
+      let imp = new ByteBuffer();
+      imp.writeULEB128(1);
+      writeExternName(imp, name, null, extId);
+      imp.writeByte(0x03); // externdesc: type
+      imp.writeByte(0x01); // typebound: sub resource
+      this.#result.pieces.push(new SectionPiece(sectionImport, imp));
+      let resourceIndex = this.#result.typeCount;
+      this.#result.typeCount += 1;
+      scope.typeCount = this.#result.typeCount;
+      scope.named[name] = resourceIndex;
+      scope.resourceIndices[resourceIndex] = true;
+      this.#result.worldTypeIndices[name] = resourceIndex;
+      this.#worldResourceIndices[resourceIndex] = true;
+      return;
+    }
+    var code = 0;
+    var isResource = false;
+    if (td.tag == TypeDefTag.Record || td.tag == TypeDefTag.Variant ||
+        td.tag == TypeDefTag.Enum || td.tag == TypeDefTag.Flags) {
+      code = this.#encodeTypeBody(scope, td);
+    } else {
+      let target = td.aliasType as Type;
+      if (target.tag == TypeTag.Name) {
+        code = this.#namedIndex(scope, (target.name as Id).name);
+        isResource = scope.resourceIndices.has(code);
+      } else {
+        let encoded = this.#encodeType(scope, target);
+        if (encoded < 0) {
+          let body = new ByteBuffer();
+          body.writeByte(0 - encoded);
+          code = this.#declareType(scope, body);
+        } else {
+          code = encoded;
+        }
+      }
+    }
+    let imp = new ByteBuffer();
+    imp.writeULEB128(1);
+    writeExternName(imp, name, null, extId);
+    imp.writeByte(0x03); // externdesc: type
+    imp.writeByte(0x00); // typebound: eq
+    imp.writeULEB128(code);
+    this.#result.pieces.push(new SectionPiece(sectionImport, imp));
+    let imported = this.#result.typeCount;
+    this.#result.typeCount += 1;
+    scope.typeCount = this.#result.typeCount;
+    scope.named[name] = imported;
+    if (isResource) {
+      scope.resourceIndices[imported] = true;
+    }
+    this.#result.worldTypeIndices[name] = imported;
+  }
+
+  /** Import a world-level resource's constructor, method, or static function. */
+  #importWorldResourceFunc(
+    scope: Scope,
+    rf: ResourceFunc,
+    resourceName: String,
+    resourceIndex: i32
+  ): void {
+    let extId = externalIdOf(rf.func.docs);
+    let exportName = exportedResourceFuncName(rf, resourceName);
+    var typeIndex = 0;
+    if (rf.tag == ResourceFuncTag.Constructor) {
+      let func = rf.func.func;
+      let resultCode = if (func.result != null) {
+        this.#encodeType(scope, func.result as Type)
+      } else {
+        this.#handleType(scope, 0x69, resourceIndex)
+      };
+      let paramCodes = new GrowableArray<i32>();
+      for (let p in func.params) {
+        paramCodes.push(this.#encodeType(scope, p.type));
+      }
+      let body = new ByteBuffer();
+      body.writeByte(0x40);
+      body.writeULEB128(func.params.length);
+      for (var i = 0; i < func.params.length; i += 1) {
+        writeName(body, func.params[i].name.name);
+        writeValType(body, paramCodes[i]);
+      }
+      body.writeByte(0x00);
+      writeValType(body, resultCode);
+      typeIndex = this.#declareType(scope, body);
+    } else if (rf.tag == ResourceFuncTag.Method) {
+      let borrowIndex = this.#handleType(scope, 0x68, resourceIndex);
+      typeIndex = this.#encodeFuncType(
+          scope, rf.func.func, borrowIndex, rf.func.func.isAsync);
+    } else {
+      typeIndex = this.#encodeFuncType(
+          scope, rf.func.func, -1, rf.func.func.isAsync);
+    }
+    let imp = new ByteBuffer();
+    imp.writeULEB128(1);
+    writeExternName(imp, exportName, null, extId);
+    imp.writeByte(0x01); // externdesc: func
+    imp.writeULEB128(typeIndex);
+    this.#result.pieces.push(new SectionPiece(sectionImport, imp));
+    this.#result.funcImportIndices[exportName] = this.#result.funcImportCount;
+    this.#result.funcImportCount += 1;
+  }
+
   /** The name a world's interface import is known by: qualified for a
    * path, plain for an inline interface. */
   #importName(kind: ExternKind): String {
@@ -459,37 +721,49 @@ export final class ComponentTypeEncoder {
     return (kind.name as Id).name;
   }
 
-  #encodeWorldImport(kind: ExternKind): void {
+  #encodeWorldImport(imp: Import, worldScope: Scope): void {
+    let kind = imp.kind;
+    let extId = externalIdOf(imp.docs);
     if (kind.tag == ExternKindTag.Path) {
-      this.#importInterface(this.#resolveInterface(kind.path as UsePath));
+      let reg = this.#resolveInterface(kind.path as UsePath);
+      if (kind.name != null) {
+        this.#importInterface(reg, (kind.name as Id).name, reg.qualifiedName, extId);
+      } else {
+        this.#importInterface(reg, null, null, extId);
+      }
     } else if (kind.tag == ExternKindTag.Func) {
-      this.#importWorldFunc((kind.name as Id).name, kind.funcDef as Func);
+      let func = kind.funcDef as Func;
+      let name = exportedFuncName((kind.name as Id).name, func.accessor);
+      this.#importWorldFunc(worldScope, name, func, extId);
     } else {
       // An inline interface: the same encoding, imported under the
       // plain name its declaration gave it.
       this.#importNamedInterface(new RegisteredInterface(
-          (kind.name as Id).name, kind.items as GrowableArray<InterfaceItem>));
+          (kind.name as Id).name, kind.items as GrowableArray<InterfaceItem>),
+          null, null, extId);
     }
   }
 
   /**
    * A world-level function import: its types live at component level,
    * each in a type section of its own, then the import names the
-   * functype. Only structural types can appear here — a named type
-   * would have arrived through world-level `use` or a world type
-   * definition, both rejected before this runs.
+   * functype. Shares `scope` with world-level type definitions.
    */
-  #importWorldFunc(name: String, func: Func): void {
-    let scope = new Scope();
-    scope.atComponentLevel = true;
+  #importWorldFunc(
+    scope: Scope,
+    name: String,
+    func: Func,
+    externalId: String | null = null
+  ): void {
     scope.typeCount = this.#result.typeCount;
     let funcType = this.#encodeFuncType(scope, func, -1, func.isAsync);
     let imp = new ByteBuffer();
     imp.writeULEB128(1);
-    writeExternName(imp, name);
+    writeExternName(imp, name, null, externalId);
     imp.writeByte(0x01); // externdesc: func
     imp.writeULEB128(funcType);
     this.#result.pieces.push(new SectionPiece(sectionImport, imp));
+    this.#result.funcImportIndices[name] = this.#result.funcImportCount;
     this.#result.funcImportCount += 1;
   }
 
@@ -516,22 +790,200 @@ export final class ComponentTypeEncoder {
         "dependencies are not resolvable yet");
   }
 
-  #importInterface(reg: RegisteredInterface): void {
-    if (this.#instanceIndex.has(reg.qualifiedName)) {
+  #importInterface(
+    reg: RegisteredInterface,
+    importName: String | null = null,
+    implementsName: String | null = null,
+    externalId: String | null = null
+  ): void {
+    let key = reg.qualifiedName;
+    if (importName == null && this.#instanceIndex.has(key)) {
       return;
     }
+    let effective = this.#pruneInterface(reg);
     // Dependencies first: an `alias export` can only name an instance
     // that is already imported.
-    for (let item in reg.items) {
+    for (let item in effective.items) {
       if (item.tag == InterfaceItemTag.Use) {
         this.#importInterface(this.#resolveInterface(
-            (item.use as Use).from, reg.packageName));
+            (item.use as Use).from, effective.packageName));
       }
     }
-    this.#importNamedInterface(reg);
+    this.#importNamedInterface(effective, importName, implementsName, externalId);
   }
 
-  #importNamedInterface(reg: RegisteredInterface): void {
+  #addReached(set: HashMap<String, boolean>, name: String): boolean {
+    if (set.has(name)) { return false; }
+    set[name] = true;
+    return true;
+  }
+
+  #collectTypeNames(t: Type, out: HashMap<String, boolean>): boolean {
+    var changed = false;
+    if (t.tag == TypeTag.Name) {
+      if (this.#addReached(out, (t.name as Id).name)) { changed = true; }
+      return changed;
+    }
+    if (t.inner != null) {
+      if (this.#collectTypeNames(t.inner as Type, out)) { changed = true; }
+    }
+    if (t.okType != null) {
+      if (this.#collectTypeNames(t.okType as Type, out)) { changed = true; }
+    }
+    if (t.errType != null) {
+      if (this.#collectTypeNames(t.errType as Type, out)) { changed = true; }
+    }
+    if (t.keyType != null) {
+      if (this.#collectTypeNames(t.keyType as Type, out)) { changed = true; }
+    }
+    if (t.valueType != null) {
+      if (this.#collectTypeNames(t.valueType as Type, out)) { changed = true; }
+    }
+    if (t.types != null) {
+      for (let m in t.types as GrowableArray<Type>) {
+        if (this.#collectTypeNames(m, out)) { changed = true; }
+      }
+    }
+    return changed;
+  }
+
+  #collectFuncNames(f: Func, out: HashMap<String, boolean>): boolean {
+    var changed = false;
+    for (let p in f.params) {
+      if (this.#collectTypeNames(p.type, out)) { changed = true; }
+    }
+    if (f.result != null) {
+      if (this.#collectTypeNames(f.result as Type, out)) { changed = true; }
+    }
+    return changed;
+  }
+
+  /**
+   * Computes the transitive closure of reached types, resource methods,
+   * paired `[get]` accessors, and cross-interface `use` dependencies across
+   * all interfaces present in `reachedMembers`.
+   */
+  #propagateReachedMembers(
+    reachedMembers: HashMap<String, HashMap<String, boolean>>
+  ): void {
+    var changed = true;
+    while (changed) {
+      changed = false;
+      for (let reg in this.#interfaces) {
+        if (let (true, reached) = reachedMembers.get(reg.qualifiedName)) {
+          for (let item in reg.items) {
+            if (item.tag == InterfaceItemTag.Func) {
+              let nf = item.func as NamedFunc;
+              let expName = exportedFuncName(nf.name.name, nf.func.accessor);
+              if (reached.has(expName)) {
+                if (nf.func.accessor == FuncAccessor.Set) {
+                  let getName = exportedFuncName(nf.name.name, FuncAccessor.Get);
+                  if (this.#addReached(reached, getName)) { changed = true; }
+                }
+                if (this.#collectFuncNames(nf.func, reached)) { changed = true; }
+              }
+            } else if (item.tag == InterfaceItemTag.TypeDef) {
+              let td = item.typeDef as TypeDef;
+              if (td.tag == TypeDefTag.Resource) {
+                let resName = td.name.name;
+                for (let rf in td.resourceFuncs as GrowableArray<ResourceFunc>) {
+                  let expName = exportedResourceFuncName(rf, resName);
+                  if (reached.has(expName)) {
+                    if (this.#addReached(reached, resName)) { changed = true; }
+                    if (rf.func.func.accessor == FuncAccessor.Set) {
+                      let scopePrefix = if (rf.tag == ResourceFuncTag.Method) "[method]" else "[static]";
+                      let getName = `${scopePrefix}[get]${resName}.${rf.func.name.name}`;
+                      if (this.#addReached(reached, getName)) { changed = true; }
+                    }
+                    if (this.#collectFuncNames(rf.func.func, reached)) { changed = true; }
+                  }
+                }
+              } else if (reached.has(td.name.name)) {
+                if (td.aliasType != null) {
+                  if (this.#collectTypeNames(td.aliasType as Type, reached)) { changed = true; }
+                }
+                if (td.fields != null) {
+                  for (let field in td.fields as GrowableArray<Field>) {
+                    if (this.#collectTypeNames(field.type, reached)) { changed = true; }
+                  }
+                }
+                if (td.cases != null) {
+                  for (let c in td.cases as GrowableArray<Case>) {
+                    if (c.type != null) {
+                      if (this.#collectTypeNames(c.type as Type, reached)) { changed = true; }
+                    }
+                  }
+                }
+              }
+            } else if (item.tag == InterfaceItemTag.Use) {
+              let u = item.use as Use;
+              let target = this.#resolveInterface(u.from, reg.packageName);
+              for (let n in u.names) {
+                let localName = n.asName?.name ?? n.name.name;
+                if (reached.has(localName)) {
+                  if (let (true, targetReached) = reachedMembers.get(target.qualifiedName)) {
+                    if (this.#addReached(targetReached, n.name.name)) { changed = true; }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  #pruneInterface(reg: RegisteredInterface): RegisteredInterface {
+    let map = this.#reachedMembers;
+    if (map == null) { return reg; }
+    if (let (true, reached) = map.get(reg.qualifiedName)) {
+      let kept = new GrowableArray<InterfaceItem>();
+      for (let item in reg.items) {
+        if (item.tag == InterfaceItemTag.Use) {
+          let u = item.use as Use;
+          let keptNames = new GrowableArray<UseName>();
+          for (let n in u.names) {
+            let localName = n.asName?.name ?? n.name.name;
+            if (reached.has(localName)) {
+              keptNames.push(n);
+            }
+          }
+          if (keptNames.length > 0) {
+            kept.push(InterfaceItem.fromUse(new Use(u.docs, u.from, keptNames)));
+          }
+        } else if (item.tag == InterfaceItemTag.TypeDef) {
+          let td = item.typeDef as TypeDef;
+          if (!reached.has(td.name.name)) { continue; }
+          if (td.tag == TypeDefTag.Resource) {
+            let resName = td.name.name;
+            let keptFuncs = new GrowableArray<ResourceFunc>();
+            for (let rf in td.resourceFuncs as GrowableArray<ResourceFunc>) {
+              if (reached.has(exportedResourceFuncName(rf, resName))) {
+                keptFuncs.push(rf);
+              }
+            }
+            kept.push(InterfaceItem.fromTypeDef(TypeDef.resource(td.docs, td.name, keptFuncs)));
+          } else {
+            kept.push(item);
+          }
+        } else {
+          let nf = item.func as NamedFunc;
+          if (reached.has(exportedFuncName(nf.name.name, nf.func.accessor))) {
+            kept.push(item);
+          }
+        }
+      }
+      return new RegisteredInterface(reg.qualifiedName, kept, reg.packageName);
+    }
+    return reg;
+  }
+
+  #importNamedInterface(
+    reg: RegisteredInterface,
+    importName: String | null = null,
+    implementsName: String | null = null,
+    externalId: String | null = null
+  ): void {
     let scope = new Scope();
     for (let item in reg.items) {
       if (item.tag == InterfaceItemTag.TypeDef) {
@@ -539,9 +991,14 @@ export final class ComponentTypeEncoder {
         scope.pending[td.name.name] = td;
       }
     }
+    let isCastImport = (externalId ?? importName ?? reg.qualifiedName) == "wasm:js/cast";
+    // Emit uses, type defs, and non-setter functions first, then
+    // setters so `[get]` always precedes `[set]` in the binary
+    // (Binary.md requires `[get]` before `[set]` in a scope).
+    let deferredSetters = new GrowableArray<NamedFunc>();
     for (let item in reg.items) {
       if (item.tag == InterfaceItemTag.Use) {
-        this.#encodeUse(scope, item.use as Use, reg.packageName);
+        this.#encodeUse(scope, item.use as Use, reg.packageName, !isCastImport);
       } else if (item.tag == InterfaceItemTag.TypeDef) {
         let td = item.typeDef as TypeDef;
         // Unless a reference already encoded it.
@@ -549,8 +1006,16 @@ export final class ComponentTypeEncoder {
           this.#encodeTypeDef(scope, td);
         }
       } else {
-        this.#encodeInterfaceFunc(scope, item.func as NamedFunc, "", -1);
+        let nf = item.func as NamedFunc;
+        if (nf.func.accessor == FuncAccessor.Set) {
+          deferredSetters.push(nf);
+        } else {
+          this.#encodeInterfaceFunc(scope, nf, "", -1);
+        }
       }
+    }
+    for (let nf in deferredSetters) {
+      this.#encodeInterfaceFunc(scope, nf, "", -1);
     }
 
     let types = new ByteBuffer();
@@ -564,13 +1029,17 @@ export final class ComponentTypeEncoder {
 
     let imp = new ByteBuffer();
     imp.writeULEB128(1);
-    writeExternName(imp, reg.qualifiedName);
+    writeExternName(imp, importName ?? reg.qualifiedName, implementsName, externalId);
     imp.writeByte(0x05); // externdesc: instance
     imp.writeULEB128(instanceTypeIndex);
     this.#result.pieces.push(new SectionPiece(sectionImport, imp));
     this.#instanceIndex[reg.qualifiedName] = this.#result.instanceCount;
     this.#result.instanceIndices[reg.qualifiedName] =
         this.#result.instanceCount;
+    if (importName != null) {
+      this.#result.instanceIndices[importName] =
+          this.#result.instanceCount;
+    }
     this.#result.instanceCount += 1;
   }
 
@@ -583,7 +1052,8 @@ export final class ComponentTypeEncoder {
   #encodeUse(
     scope: Scope,
     use: Use,
-    contextPackage: PackageName | null
+    contextPackage: PackageName | null,
+    reexport: boolean = true
   ): void {
     let source = this.#resolveInterface(use.from, contextPackage);
     for (let n in use.names) {
@@ -600,10 +1070,14 @@ export final class ComponentTypeEncoder {
 
       let asName = n.asName;
       let localName = asName?.name ?? n.name.name;
-      let exported = this.#exportType(scope, localName, inner);
-      scope.named[localName] = exported;
+      let bound = if (reexport) {
+        this.#exportType(scope, localName, inner)
+      } else {
+        inner
+      };
+      scope.named[localName] = bound;
       if (this.#isResource(source, n.name.name)) {
-        scope.resourceIndices[exported] = true;
+        scope.resourceIndices[bound] = true;
       }
     }
   }
@@ -1136,22 +1610,67 @@ export final class ComponentTypeEncoder {
 
   /**
    * The component-level function type of the world's function export
-   * `exportName`, for the lift of the core function implementing it.
-   * Its types are structural, like a world-level import's: a named
-   * type would need world-level `use` encoding.
+   * `exportName` (or an exported resource's constructor/method/static),
+   * for the lift of the core function implementing it.
    */
   encodeWorldExportFuncType(worldName: String, exportName: String): i32 {
     let world = this.#findWorld(worldName);
-    for (let item in expandedWorldItems(this.#ast, world)) {
-      if (item.tag != WorldItemTag.Export) { continue; }
-      let kind = (item.exportItem as Export).kind;
-      if (kind.tag != ExternKindTag.Func) { continue; }
-      if ((kind.name as Id).name != exportName) { continue; }
-      let func = kind.funcDef as Func;
+    let makeScope = () => {
       let scope = new Scope();
       scope.atComponentLevel = true;
       scope.typeCount = this.#result.typeCount;
-      return this.#encodeFuncType(scope, func, -1, func.isAsync);
+      for (let k in this.#result.worldTypeIndices.keys()) {
+        let idx = this.#result.worldTypeIndices[k];
+        scope.named[k] = idx;
+        if (this.#worldResourceIndices.has(idx)) {
+          scope.resourceIndices[idx] = true;
+        }
+      }
+      for (let k in this.#worldUsedTypes.keys()) {
+        let idx = this.#worldUsedTypes[k];
+        scope.named[k] = idx;
+        if (this.#worldResourceIndices.has(idx)) {
+          scope.resourceIndices[idx] = true;
+        }
+      }
+      for (let k in this.#worldExportedResources.keys()) {
+        let idx = this.#worldExportedResources[k];
+        scope.named[k] = idx;
+        scope.resourceIndices[idx] = true;
+      }
+      return scope;
+    };
+    for (let item in expandedWorldItems(this.#ast, world)) {
+      if (item.tag != WorldItemTag.Export) { continue; }
+      let kind = (item.exportItem as Export).kind;
+      if (kind.tag == ExternKindTag.Func) {
+        let func = kind.funcDef as Func;
+        if (exportedFuncName((kind.name as Id).name, func.accessor) != exportName) {
+          continue;
+        }
+        let scope = makeScope();
+        return this.#encodeFuncType(scope, func, -1, func.isAsync);
+      } else if (kind.tag == ExternKindTag.Resource) {
+        let td = kind.typeDef as TypeDef;
+        let resName = td.name.name;
+        for (let rf in td.resourceFuncs as GrowableArray<ResourceFunc>) {
+          if (exportedResourceFuncName(rf, resName) != exportName) { continue; }
+          let scope = makeScope();
+          let resIdx = this.#worldExportedResources[resName];
+          if (rf.tag == ResourceFuncTag.Constructor) {
+            if (rf.func.func.result == null) {
+              return this.#constructorFuncType(scope, rf.func.func, resIdx);
+            }
+            return this.#encodeFuncType(scope, rf.func.func, -1, rf.func.func.isAsync);
+          }
+          if (rf.tag == ResourceFuncTag.Method) {
+            let borrowIndex = this.#handleType(scope, 0x68, resIdx);
+            return this.#encodeFuncType(scope, rf.func.func, borrowIndex,
+                rf.func.func.isAsync);
+          }
+          return this.#encodeFuncType(scope, rf.func.func, -1, rf.func.func.isAsync);
+        }
+      }
     }
     throw new EncodeError("world '" + worldName +
         "' exports no function named '" + exportName + "'");
@@ -1227,9 +1746,14 @@ export final class ComponentTypeEncoder {
   }
 
   /** Export local type `index` under `name`; the export's own index. */
-  #exportType(scope: Scope, name: String, index: i32): i32 {
+  #exportType(
+    scope: Scope,
+    name: String,
+    index: i32,
+    externalId: String | null = null
+  ): i32 {
     scope.decls.writeByte(0x04); // instancedecl: export
-    writeExternName(scope.decls, name);
+    writeExternName(scope.decls, name, null, externalId);
     scope.decls.writeByte(0x03); // externdesc: type
     scope.decls.writeByte(0x00); // typebound: eq
     scope.decls.writeULEB128(index);
@@ -1262,12 +1786,13 @@ export final class ComponentTypeEncoder {
 
   #encodeTypeDef(scope: Scope, td: TypeDef): void {
     let name = td.name.name;
+    let extId = externalIdOf(td.docs);
     scope.pending.delete(name);
     if (td.tag == TypeDefTag.Resource) {
       // A resource has no structure to declare — the export itself is
       // the declaration, and `sub resource` is its bound.
       scope.decls.writeByte(0x04);
-      writeExternName(scope.decls, name);
+      writeExternName(scope.decls, name, null, extId);
       scope.decls.writeByte(0x03);
       scope.decls.writeByte(0x01); // typebound: sub resource
       scope.declCount += 1;
@@ -1275,7 +1800,17 @@ export final class ComponentTypeEncoder {
       scope.typeCount += 1;
       scope.named[name] = resourceIndex;
       scope.resourceIndices[resourceIndex] = true;
+      // Emit non-setter resource functions before setters so `[get]`
+      // always precedes `[set]` in the binary.
+      let setters = new GrowableArray<ResourceFunc>();
       for (let rf in td.resourceFuncs as GrowableArray<ResourceFunc>) {
+        if (rf.func.func.accessor == FuncAccessor.Set) {
+          setters.push(rf);
+        } else {
+          this.#encodeResourceFunc(scope, rf, name, resourceIndex);
+        }
+      }
+      for (let rf in setters) {
         this.#encodeResourceFunc(scope, rf, name, resourceIndex);
       }
       return;
@@ -1306,14 +1841,14 @@ export final class ComponentTypeEncoder {
           code = encoded;
         }
       }
-      let exportedAlias = this.#exportType(scope, name, code);
+      let exportedAlias = this.#exportType(scope, name, code, extId);
       scope.named[name] = exportedAlias;
       if (isResource) {
         scope.resourceIndices[exportedAlias] = true;
       }
       return;
     }
-    scope.named[name] = this.#exportType(scope, name, code);
+    scope.named[name] = this.#exportType(scope, name, code, extId);
   }
 
   /** The declared index of a record, variant, enum or flags body in
@@ -1554,9 +2089,14 @@ export final class ComponentTypeEncoder {
     return this.#declareType(scope, body);
   }
 
-  #exportFunc(scope: Scope, name: String, typeIndex: i32): void {
+  #exportFunc(
+    scope: Scope,
+    name: String,
+    typeIndex: i32,
+    externalId: String | null = null
+  ): void {
     scope.decls.writeByte(0x04);
-    writeExternName(scope.decls, name);
+    writeExternName(scope.decls, name, null, externalId);
     scope.decls.writeByte(0x01); // externdesc: func
     scope.decls.writeULEB128(typeIndex);
     scope.declCount += 1;
@@ -1570,7 +2110,12 @@ export final class ComponentTypeEncoder {
   ): void {
     let typeIndex =
         this.#encodeFuncType(scope, nf.func, selfBorrow, nf.func.isAsync);
-    this.#exportFunc(scope, exportPrefix + nf.name.name, typeIndex);
+    let exportName = if (exportPrefix == "") {
+      exportedFuncName(nf.name.name, nf.func.accessor)
+    } else {
+      exportPrefix + nf.name.name
+    };
+    this.#exportFunc(scope, exportName, typeIndex, externalIdOf(nf.docs));
   }
 
   #encodeResourceFunc(
@@ -1579,11 +2124,16 @@ export final class ComponentTypeEncoder {
     resourceName: String,
     resourceIndex: i32
   ): void {
+    let extId = externalIdOf(rf.func.docs);
     if (rf.tag == ResourceFuncTag.Constructor) {
-      // A constructor's declared result is nothing; its real one is
-      // `own` of the resource it builds.
-      let ownIndex = this.#handleType(scope, 0x69, resourceIndex);
       let func = rf.func.func;
+      // A constructor with no explicit return type returns `own<R>`;
+      // with one (e.g. `-> result<R, error>`), encode that result type.
+      let resultCode = if (func.result != null) {
+        this.#encodeType(scope, func.result as Type)
+      } else {
+        this.#handleType(scope, 0x69, resourceIndex)
+      };
       let paramCodes = new GrowableArray<i32>();
       for (let p in func.params) {
         paramCodes.push(this.#encodeType(scope, p.type));
@@ -1596,16 +2146,16 @@ export final class ComponentTypeEncoder {
         writeValType(body, paramCodes[i]);
       }
       body.writeByte(0x00);
-      writeValType(body, ownIndex);
+      writeValType(body, resultCode);
       let typeIndex = this.#declareType(scope, body);
-      this.#exportFunc(scope, "[constructor]" + resourceName, typeIndex);
+      this.#exportFunc(scope, "[constructor]" + resourceName, typeIndex, extId);
     } else if (rf.tag == ResourceFuncTag.Method) {
       let borrowIndex = this.#handleType(scope, 0x68, resourceIndex);
-      this.#encodeInterfaceFunc(scope, rf.func,
-          `[method]${resourceName}.`, borrowIndex);
+      let typeIndex = this.#encodeFuncType(scope, rf.func.func, borrowIndex, rf.func.func.isAsync);
+      this.#exportFunc(scope, exportedResourceFuncName(rf, resourceName), typeIndex, extId);
     } else {
-      this.#encodeInterfaceFunc(scope, rf.func,
-          `[static]${resourceName}.`, -1);
+      let typeIndex = this.#encodeFuncType(scope, rf.func.func, -1, rf.func.func.isAsync);
+      this.#exportFunc(scope, exportedResourceFuncName(rf, resourceName), typeIndex, extId);
     }
   }
 
@@ -1619,9 +2169,13 @@ export final class ComponentTypeEncoder {
       return nestedNamed(name);
     }
     if (let (true, td) = scope.pending.get(name)) {
-      // Declared later in the interface: encode it now, first use
+      // Declared later in the interface/world: encode it now, first use
       // being the encoding order.
-      this.#encodeTypeDef(scope, td);
+      if (scope.atComponentLevel) {
+        this.#encodeWorldTypeDef(scope, td);
+      } else {
+        this.#encodeTypeDef(scope, td);
+      }
       return scope.named[name];
     }
     let source = scope.aliasSource;
@@ -2095,26 +2649,48 @@ export function worldFuncFlatMeta(
   worldName: String,
   exportName: String
 ): WitFuncMeta | null {
-  let interfaces = new GrowableArray<FlatIface>();
-  for (let item in ast.items) {
-    if (item.tag == AstItemTag.Interface) {
-      let def = item.interfaceDef as InterfaceDef;
-      interfaces.push(new FlatIface(
-          qualifiedInterfaceName(ast.packageName, def.name.name),
-          def.items));
-    }
-  }
-  let owner = new FlatIface("", new GrowableArray<InterfaceItem>());
+  let interfaces = registeredFlatIfaces(ast);
   for (let item in ast.items) {
     if (item.tag != AstItemTag.World) { continue; }
     let def = item.worldDef as WorldDef;
     if (def.name.name != worldName) { continue; }
-    for (let wi in expandedWorldItems(ast, def)) {
+    let worldItems = expandedWorldItems(ast, def);
+    let ownerItems = new GrowableArray<InterfaceItem>();
+    for (let wi in worldItems) {
+      if (wi.tag == WorldItemTag.TypeDef) {
+        ownerItems.push(InterfaceItem.fromTypeDef(wi.typeDef as TypeDef));
+      } else if (wi.tag == WorldItemTag.Use) {
+        ownerItems.push(InterfaceItem.fromUse(wi.use as Use));
+      } else if (wi.tag == WorldItemTag.Export) {
+        let kind = (wi.exportItem as Export).kind;
+        if (kind.tag == ExternKindTag.Resource) {
+          ownerItems.push(InterfaceItem.fromTypeDef(kind.typeDef as TypeDef));
+        }
+      }
+    }
+    let owner = new FlatIface(
+        qualifiedInterfaceName(ast.packageName, def.name.name), ownerItems);
+    for (let wi in worldItems) {
       if (wi.tag != WorldItemTag.Export) { continue; }
       let kind = (wi.exportItem as Export).kind;
-      if (kind.tag != ExternKindTag.Func) { continue; }
-      if ((kind.name as Id).name != exportName) { continue; }
-      return exportMetaOf(interfaces, owner, kind.funcDef as Func);
+      if (kind.tag == ExternKindTag.Func) {
+        let func = kind.funcDef as Func;
+        if (exportedFuncName((kind.name as Id).name, func.accessor) == exportName) {
+          return exportMetaOf(interfaces, owner, func);
+        }
+      } else if (kind.tag == ExternKindTag.Resource) {
+        let td = kind.typeDef as TypeDef;
+        let resName = td.name.name;
+        for (let rf in td.resourceFuncs as GrowableArray<ResourceFunc>) {
+          if (exportedResourceFuncName(rf, resName) != exportName) { continue; }
+          let selfParams = if (rf.tag == ResourceFuncTag.Method) 1 else 0;
+          let meta = exportMetaOf(interfaces, owner, rf.func.func, selfParams);
+          if (rf.tag == ResourceFuncTag.Constructor && rf.func.func.result == null) {
+            meta.resultFlatCount = 1;
+          }
+          return meta;
+        }
+      }
     }
   }
   return null;
@@ -2136,7 +2712,7 @@ export function interfaceExportFlatMeta(
     for (let item in iface.items) {
       if (item.tag != InterfaceItemTag.Func) { continue; }
       let nf = item.func as NamedFunc;
-      if (nf.name.name == funcName) {
+      if (exportedFuncName(nf.name.name, nf.func.accessor) == funcName) {
         return exportMetaOf(interfaces, iface, nf.func);
       }
     }
@@ -2147,10 +2723,62 @@ export function interfaceExportFlatMeta(
       let rf = found.rf;
       let selfParams = if (rf.tag == ResourceFuncTag.Method) 1 else 0;
       let meta = exportMetaOf(interfaces, iface, rf.func.func, selfParams);
-      if (rf.tag == ResourceFuncTag.Constructor) {
+      if (rf.tag == ResourceFuncTag.Constructor && rf.func.func.result == null) {
         meta.resultFlatCount = 1; // the own handle
       }
       return meta;
+    }
+  }
+  return null;
+}
+
+/**
+ * The flattening of a world-level imported function `fieldName`, or
+ * null when `worldName` declares no such function import.
+ */
+export function worldImportFuncFlatMeta(
+  ast: Ast,
+  worldName: String,
+  fieldName: String
+): WitFuncMeta | null {
+  let interfaces = registeredFlatIfaces(ast);
+  for (let item in ast.items) {
+    if (item.tag != AstItemTag.World) { continue; }
+    let def = item.worldDef as WorldDef;
+    if (def.name.name != worldName) { continue; }
+    let worldItems = expandedWorldItems(ast, def);
+    let ownerItems = new GrowableArray<InterfaceItem>();
+    for (let wi in worldItems) {
+      if (wi.tag == WorldItemTag.TypeDef) {
+        ownerItems.push(InterfaceItem.fromTypeDef(wi.typeDef as TypeDef));
+      }
+    }
+    let owner = new FlatIface("", ownerItems);
+    for (let wi in worldItems) {
+      if (wi.tag == WorldItemTag.Import) {
+        let kind = (wi.importItem as Import).kind;
+        if (kind.tag != ExternKindTag.Func) { continue; }
+        let func = kind.funcDef as Func;
+        if (exportedFuncName((kind.name as Id).name, func.accessor) != fieldName) {
+          continue;
+        }
+        return funcMetaOf(interfaces, owner, func, 0);
+      } else if (wi.tag == WorldItemTag.TypeDef) {
+        let td = wi.typeDef as TypeDef;
+        if (td.tag != TypeDefTag.Resource) { continue; }
+        let resourceName = td.name.name;
+        for (let rf in td.resourceFuncs as GrowableArray<ResourceFunc>) {
+          if (exportedResourceFuncName(rf, resourceName) != fieldName) {
+            continue;
+          }
+          let selfParams = if (rf.tag == ResourceFuncTag.Method) 1 else 0;
+          let meta = funcMetaOf(interfaces, owner, rf.func.func, selfParams);
+          if (rf.tag == ResourceFuncTag.Constructor && rf.func.func.result == null) {
+            meta.resultFlatCount = 1; // the own handle
+          }
+          return meta;
+        }
+      }
     }
   }
   return null;
@@ -2175,13 +2803,7 @@ function resourceFuncNamed(items: Array<InterfaceItem>,
     if (td.tag != TypeDefTag.Resource) { continue; }
     let resourceName = td.name.name;
     for (let rf in td.resourceFuncs as GrowableArray<ResourceFunc>) {
-      let exported = if (rf.tag == ResourceFuncTag.Constructor) {
-        "[constructor]" + resourceName
-      } else if (rf.tag == ResourceFuncTag.Method) {
-        `[method]${resourceName}.${rf.func.name.name}`
-      } else {
-        `[static]${resourceName}.${rf.func.name.name}`
-      };
+      let exported = exportedResourceFuncName(rf, resourceName);
       if (exported == fieldName) {
         return new NamedResourceFunc(resourceName, rf);
       }
@@ -2216,7 +2838,7 @@ export function funcFlatMeta(
     for (let item in iface.items) {
       if (item.tag == InterfaceItemTag.Func) {
         let nf = item.func as NamedFunc;
-        if (nf.name.name == fieldName) {
+        if (exportedFuncName(nf.name.name, nf.func.accessor) == fieldName) {
           return funcMetaOf(interfaces, iface, nf.func, 0);
         }
       } else if (item.tag == InterfaceItemTag.TypeDef) {
@@ -2224,20 +2846,12 @@ export function funcFlatMeta(
         if (td.tag != TypeDefTag.Resource) { continue; }
         let resourceName = td.name.name;
         for (let rf in td.resourceFuncs as GrowableArray<ResourceFunc>) {
-          var exported = "";
-          var selfParams = 0;
-          if (rf.tag == ResourceFuncTag.Constructor) {
-            exported = "[constructor]" + resourceName;
-          } else if (rf.tag == ResourceFuncTag.Method) {
-            exported = `[method]${resourceName}.${rf.func.name.name}`;
-            selfParams = 1;
-          } else {
-            exported = `[static]${resourceName}.${rf.func.name.name}`;
-          }
+          let exported = exportedResourceFuncName(rf, resourceName);
+          let selfParams = if (rf.tag == ResourceFuncTag.Method) 1 else 0;
           if (exported != fieldName) { continue; }
           let meta =
               funcMetaOf(interfaces, iface, rf.func.func, selfParams);
-          if (rf.tag == ResourceFuncTag.Constructor) {
+          if (rf.tag == ResourceFuncTag.Constructor && rf.func.func.result == null) {
             meta.resultFlatCount = 1; // the own handle
           }
           return meta;

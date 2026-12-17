@@ -166,6 +166,11 @@ export class Lexer {
       return this.#single(TokenType.Slash);
     }
 
+    // String literal ("...")
+    if (b == 34) {  // "
+      return this.#lexString(start);
+    }
+
     // %identifier (explicit identifier)
     if (b == 37) {  // %
       this.#advance();
@@ -420,5 +425,30 @@ export class Lexer {
     }
 
     return new Token(TokenType.Integer, new Span(start, this.#reader.position));
+  }
+
+  /** Lex a double-quoted string literal ("..."). */
+  #lexString(start: i32): Token {
+    this.#advance(); // opening '"'
+    while (!this.#isEof()) {
+      let c = this.#peek();
+      if (c == 34) { // '"'
+        this.#advance();
+        return new Token(TokenType.StringLiteral, new Span(start, this.#reader.position));
+      }
+      if (c == 92) { // '\'
+        this.#advance();
+        if (this.#isEof()) {
+          throw new LexError("unterminated string literal", new Span(start, this.#reader.position));
+        }
+        this.#advance();
+        continue;
+      }
+      if (c == 10 || c == 13) {
+        throw new LexError("unterminated string literal", new Span(start, this.#reader.position));
+      }
+      this.#advance();
+    }
+    throw new LexError("unterminated string literal", new Span(start, this.#reader.position));
   }
 }

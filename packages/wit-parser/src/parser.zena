@@ -119,12 +119,14 @@ export class Docs {
 
 /**
  * Tag for Attribute kinds.
- * WIT supports: @since(version = x.y.z), @unstable(feature = name), @deprecated(version = x.y.z)
+ * WIT supports: @since(version = x.y.z), @unstable(feature = name),
+ * @deprecated(version = x.y.z), @external-id("...")
  */
 export enum AttributeTag {
   Since,
   Unstable,
   Deprecated,
+  ExternalId,
 }
 
 /**
@@ -137,6 +139,8 @@ export class Attribute {
   var version: String | null = null;
   /** For @unstable: the feature name */
   var feature: Id | null = null;
+  /** For @external-id: the external identifier string */
+  var externalId: String | null = null;
 
   new(tag: AttributeTag, span: Span) : tag = tag, span = span;
 
@@ -157,6 +161,26 @@ export class Attribute {
     a.version = version;
     return a;
   }
+
+  static externalId(id: String, span: Span): Attribute {
+    let a = new Attribute(AttributeTag.ExternalId, span);
+    a.externalId = id;
+    return a;
+  }
+}
+
+/** The `@external-id("...")` value on `docs`, or null if absent. */
+export function externalIdOf(docs: Docs): String | null {
+  let attrs = docs.attributes;
+  if (attrs == null) {
+    return null;
+  }
+  for (let attr in attrs) {
+    if (attr.tag == AttributeTag.ExternalId) {
+      return attr.externalId;
+    }
+  }
+  return null;
 }
 
 /**
@@ -437,15 +461,53 @@ export class Param {
 }
 
 /**
+ * Accessor kind for WIT property getter/setter sugar (`get(...)` / `set(...)`).
+ */
+export enum FuncAccessor {
+  None,
+  Get,
+  Set,
+}
+
+/**
  * A function signature.
  */
 export class Func {
   var span: Span;
   var isAsync = false;
+  var accessor = FuncAccessor.None;
   var params = new GrowableArray<Param>();
   var result: Type | null = null;
 
   new(span: Span) : span = span;
+}
+
+/** The component-level name of a free/interface function, with `[get]`/`[set]`. */
+export function exportedFuncName(name: String, accessor: FuncAccessor): String {
+  if (accessor == FuncAccessor.Get) {
+    return "[get]" + name;
+  }
+  if (accessor == FuncAccessor.Set) {
+    return "[set]" + name;
+  }
+  return name;
+}
+
+/** The component-level name of a resource function, with `[get]`/`[set]`. */
+export function exportedResourceFuncName(rf: ResourceFunc, resourceName: String): String {
+  if (rf.tag == ResourceFuncTag.Constructor) {
+    return "[constructor]" + resourceName;
+  }
+  let acc = rf.func.func.accessor;
+  let accPrefix = if (acc == FuncAccessor.Get) {
+    "[get]"
+  } else if (acc == FuncAccessor.Set) {
+    "[set]"
+  } else {
+    ""
+  };
+  let scopePrefix = if (rf.tag == ResourceFuncTag.Method) "[method]" else "[static]";
+  return `${scopePrefix}${accPrefix}${resourceName}.${rf.func.name.name}`;
 }
 
 /**
@@ -708,19 +770,21 @@ export enum ExternKindTag {
   Interface,  // import/export an inline interface
   Path,       // import/export a path reference
   Func,       // import/export a function
+  Resource,   // export resource <name> { ... }
 }
 
 /**
  * The kind of an import or export.
  */
 export sealed class ExternKind {
-  case InterfaceExtern, PathExtern, FuncExtern
+  case InterfaceExtern, PathExtern, FuncExtern, ResourceExtern
 
   var tag: ExternKindTag;
-  var name: Id | null = null;           // For Interface and Func
+  var name: Id | null = null;           // For Interface, Func, Resource
   var items: GrowableArray<InterfaceItem> | null = null;  // For Interface
   var path: UsePath | null = null;      // For Path
   var funcDef: Func | null = null;      // For Func
+  var typeDef: TypeDef | null = null;   // For Resource
 
   new(this.tag);
 
@@ -732,8 +796,18 @@ export sealed class ExternKind {
     return new PathExtern(path);
   }
 
+  static aliasedPath(name: Id, path: UsePath): ExternKind {
+    let ext = new PathExtern(path);
+    ext.name = name;
+    return ext;
+  }
+
   static makeFunc(name: Id, f: Func): ExternKind {
     return new FuncExtern(name, f);
+  }
+
+  static resource(td: TypeDef): ExternKind {
+    return new ResourceExtern(td);
   }
 }
 
@@ -754,6 +828,13 @@ export final class FuncExtern extends ExternKind {
   new(name: Id, funcDef: Func) : super(ExternKindTag.Func) {
     this.name = name;
     this.funcDef = funcDef;
+  }
+}
+
+export final class ResourceExtern extends ExternKind {
+  new(typeDef: TypeDef) : super(ExternKindTag.Resource) {
+    this.name = typeDef.name;
+    this.typeDef = typeDef;
   }
 }
 
@@ -1233,8 +1314,42 @@ export class Parser {
       let endSpan = this.#expect(TokenType.RightParen).span;
       return Attribute.deprecated(version, new Span(startSpan.start, endSpan.end));
     }
+
+    if (nameStr == "external-id") {
+      // @external-id("...")
+      let strTok = this.#expect(TokenType.StringLiteral);
+      let id = this.#parseStringLiteral(strTok);
+      let endSpan = this.#expect(TokenType.RightParen).span;
+      return Attribute.externalId(id, new Span(startSpan.start, endSpan.end));
+    }
     
-    throw new ParseError("unknown attribute: expected `since`, `unstable`, or `deprecated`", name.span);
+    throw new ParseError("unknown attribute: expected `since`, `unstable`, `deprecated`, or `external-id`", name.span);
+  }
+
+  /** Decode a double-quoted string literal token into its unescaped string. */
+  #parseStringLiteral(tok: Token): String {
+    let raw = this.#text(tok.span);
+    let sb = new StringBuilder();
+    var i = 1;
+    let end = raw.length - 1;
+    while (i < end) {
+      let b = raw.getByteAt(i);
+      if (b == 92 && i + 1 < end) { // '\'
+        let next = raw.getByteAt(i + 1);
+        if (next == 34) { sb.appendByte(34); }       // \"
+        else if (next == 92) { sb.appendByte(92); }  // \\
+        else if (next == 110) { sb.appendByte(10); } // \n
+        else if (next == 114) { sb.appendByte(13); } // \r
+        else if (next == 116) { sb.appendByte(9); }  // \t
+        else if (next == 48) { sb.appendByte(0); }   // \0
+        else { sb.appendByte(next); }
+        i += 2;
+      } else {
+        sb.appendByte(b);
+        i += 1;
+      }
+    }
+    return sb.toString();
   }
 
   /** Parse a version string like 1.0.0 or 1.0.0-alpha.1+build */
@@ -1350,7 +1465,10 @@ export class Parser {
    */
   #parsePackagePath(id: Id): UsePath {
     let pkgName = this.#parseId();
-    
+    return this.#parsePackagePathAfterName(id, pkgName);
+  }
+
+  #parsePackagePathAfterName(id: Id, pkgName: Id): UsePath {
     var version: String | null = null;
     var versionSpan: Span | null = null;
     if (this.#eat(TokenType.At)) {
@@ -1589,13 +1707,37 @@ export class Parser {
   // Function Parsing
   // --------------------------------------------------------------------------
 
-  /** Parse a function signature: func(params) -> result */
+  /** True when the current token starts a `get(...)` or `set(...)` accessor. */
+  #isAccessorStart(): boolean {
+    if (!this.#check(TokenType.Id)) {
+      return false;
+    }
+    let text = this.#text(this.#current.span);
+    if (text != "get" && text != "set") {
+      return false;
+    }
+    return this.#peekAhead().type == TokenType.LeftParen;
+  }
+
+  /** Parse a function signature: [async] func(params) -> result, get() -> result, or set(v: T) */
   #parseFunc(): Func {
     let isAsync = this.#eat(TokenType.Async);
-    let startToken = this.#expect(TokenType.Func);
+    var accessor = FuncAccessor.None;
+    let startToken = if (!isAsync && this.#isAccessorStart()) {
+      let tok = this.#advance();
+      accessor = if (this.#text(tok.span) == "get") {
+        FuncAccessor.Get
+      } else {
+        FuncAccessor.Set
+      };
+      tok
+    } else {
+      this.#expect(TokenType.Func)
+    };
     
     let func = new Func(startToken.span);
     func.isAsync = isAsync;
+    func.accessor = accessor;
     
     // Parameters
     this.#expect(TokenType.LeftParen);
@@ -1923,6 +2065,10 @@ export class Parser {
     // export ...
     if (token.type == TokenType.Export) {
       this.#advance();
+      if (this.#check(TokenType.Resource)) {
+        let td = this.#parseTypeDef(docs);
+        return WorldItem.fromExport(new Export(docs, ExternKind.resource(td)));
+      }
       let kind = this.#parseExternKind();
       return WorldItem.fromExport(new Export(docs, kind));
     }
@@ -1971,16 +2117,29 @@ export class Parser {
           return ExternKind.iface(id, items);
         }
         
-        // name: [async] func(...)
-        if (this.#check(TokenType.Func) || this.#check(TokenType.Async)) {
+        // name: [async] func(...) or name: get(...) or name: set(...)
+        if (this.#check(TokenType.Func) || this.#check(TokenType.Async) ||
+            this.#isAccessorStart()) {
           let func = this.#parseFunc();
           this.#expectSemicolon();
           return ExternKind.makeFunc(id, func);
         }
         
-        let path = this.#parsePackagePath(id);
+        // Either a package path `ns:pkg/iface` or an aliased interface
+        // `alias: iface;` / `alias: ns:pkg/iface;`.
+        let second = this.#parseId();
+        if (this.#check(TokenType.Slash) || this.#check(TokenType.At)) {
+          let path = this.#parsePackagePathAfterName(id, second);
+          this.#expectSemicolon();
+          return ExternKind.fromPath(path);
+        }
+        if (this.#eat(TokenType.Colon)) {
+          let path = this.#parsePackagePath(second);
+          this.#expectSemicolon();
+          return ExternKind.aliasedPath(id, path);
+        }
         this.#expectSemicolon();
-        return ExternKind.fromPath(path);
+        return ExternKind.aliasedPath(id, UsePath.fromId(second));
       }
       
       // Just a simple identifier path (local interface reference)
