@@ -94,6 +94,10 @@ export final class EncodedImports {
   pieces = new Array<EncodedImportPiece>();
   var typeCount = 0;
   var instanceCount = 0;
+  /** How many world-level functions the encoder imported. */
+  var funcImportCount = 0;
+  /** Each world-level imported function's component-level func index, by exported name. */
+  funcImportIndices = new Map<String, i32>();
   /** The program's resources, in destructor-slot order. */
   dtorSlots = new Array<ResourceDtorSlot>();
   /** The exported interfaces realized as nested components, by the
@@ -430,6 +434,8 @@ export final class ComponentExportFunc {
    * exported under that name; the declared world assigns it.
    */
   var instanceName = "";
+  /** Optional `@external-id("...")` attribute for this export, or empty. */
+  var externalId = "";
 
   new(this.coreName, this.exportName, this.signature,
       this.callbackCoreName = "");
@@ -562,12 +568,24 @@ function writeName(buffer: ByteBuffer, name: String) {
 }
 
 /**
- * An import or export name: a `0x00` discriminant (the name carries no
- * `implements` clause) followed by the name itself.
+ * An import or export name, optionally carrying an `@external-id`
+ * attribute (`0x02` `nameattributes` per Binary.md).
  */
-function writeExternName(buffer: ByteBuffer, name: String) {
-  buffer.writeByte(0x00);
+function writeExternName(
+  buffer: ByteBuffer,
+  name: String,
+  externalId: String = ""
+) {
+  if (externalId == "") {
+    buffer.writeByte(0x00);
+    writeName(buffer, name);
+    return;
+  }
+  buffer.writeByte(0x02);
   writeName(buffer, name);
+  buffer.writeULEB128(1);
+  buffer.writeByte(0x02); // attribute: external-id
+  writeName(buffer, externalId);
 }
 
 /**
@@ -973,7 +991,7 @@ export function emitComponent(
   } else {
     shapeEncoded as EncodedImports
   };
-  if (groups.length > 0 && encoded.instanceCount == 0) {
+  if (groups.length > 0 && encoded.instanceCount == 0 && encoded.funcImportCount == 0) {
     throw new Error(
       "This component imports interfaces, and the shape carries no " +
       "encoding for them — buildComponentShape encodes them as its " +
@@ -1101,33 +1119,55 @@ export function emitComponent(
     throw new Error(`the WIT encoder imported no instance named '${name}'`);
   };
 
-  if (groups.length > 0) {
-    // --- alias: each imported function out of its instance ----------------
-    let aliases = new ByteBuffer();
-    var aliasCount = 0;
-    for (let group in groups) {
+  let isWorldGroup = (name: String) => name.startsWith("world:");
+  var aliasCount = 0;
+  var lowerCount = 0;
+  for (let group in groups) {
+    lowerCount += group.funcs.length;
+    if (!isWorldGroup(group.name)) {
       aliasCount += group.funcs.length;
     }
-    aliases.writeULEB128(aliasCount);
-    for (var i = 0; i < groups.length; i += 1) {
-      for (let f in groups[i].funcs) {
-        aliases.writeByte(0x01); // sort: func
-        aliases.writeByte(0x00); // target: instance export
-        aliases.writeULEB128(instanceIndexOf(groups[i].name));
-        writeName(aliases, f.fieldName);
+  }
+
+  if (groups.length > 0) {
+    // --- alias: each imported interface function out of its instance ------
+    if (aliasCount > 0) {
+      let aliases = new ByteBuffer();
+      aliases.writeULEB128(aliasCount);
+      for (var i = 0; i < groups.length; i += 1) {
+        if (isWorldGroup(groups[i].name)) { continue; }
+        for (let f in groups[i].funcs) {
+          aliases.writeByte(0x01); // sort: func
+          aliases.writeByte(0x00); // target: instance export
+          aliases.writeULEB128(instanceIndexOf(groups[i].name));
+          writeName(aliases, f.fieldName);
+        }
       }
+      writeSection(out, ComponentSectionId.Alias as i32, aliases);
     }
-    writeSection(out, ComponentSectionId.Alias as i32, aliases);
 
     // --- canon: lower each imported function ------------------------------
     let lowers = new ByteBuffer();
-    lowers.writeULEB128(aliasCount);
-    var funcIndex = 0;
+    lowers.writeULEB128(lowerCount);
+    var aliasedFuncIndex = encoded.funcImportCount;
     for (let group in groups) {
+      let worldGroup = isWorldGroup(group.name);
       for (let f in group.funcs) {
+        let compFuncIdx = if (worldGroup) {
+          if (let (true, idx) = encoded.funcImportIndices.get(f.fieldName)) {
+            idx
+          } else {
+            throw new Error(
+                `the WIT encoder imported no world function named '${f.fieldName}'`);
+          }
+        } else {
+          let idx = aliasedFuncIndex;
+          aliasedFuncIndex += 1;
+          idx
+        };
         lowers.writeByte(0x01); // canon lower
         lowers.writeByte(0x00);
-        lowers.writeULEB128(funcIndex);
+        lowers.writeULEB128(compFuncIdx);
         var optionCount = 0;
         if (f.lowerAsync) { optionCount += 1; }
         if (f.needsMemoryLower) { optionCount += 2; }
@@ -1142,7 +1182,6 @@ export function emitComponent(
           lowers.writeByte(0x04); // realloc
           lowers.writeULEB128(earlyReallocCoreFunc);
         }
-        funcIndex += 1;
       }
     }
     writeSection(out, ComponentSectionId.Canon as i32, lowers);
@@ -1626,10 +1665,7 @@ export function emitComponent(
   // component instance exported under the interface's name, so the host
   // finds `handle` inside `wasi:http/handler@0.3.0`; the instances take
   // the indices after the imported ones.
-  var firstExportFunc = 0;
-  for (let group in groups) {
-    firstExportFunc += group.funcs.length;
-  }
+  let firstExportFunc = encoded.funcImportCount + aliasCount;
   let instanceNames = new Array<String>();
   for (let e in shape.exports) {
     if (e.instanceName == "") { continue; }
@@ -1702,7 +1738,7 @@ export function emitComponent(
       for (var i = 0; i < shape.exports.length; i += 1) {
         let e = shape.exports[i];
         if (e.instanceName != name) { continue; }
-        writeExternName(instances, e.exportName);
+        writeExternName(instances, e.exportName, e.externalId);
         instances.writeByte(0x01); // sort: func
         instances.writeULEB128(firstExportFunc + i);
       }
@@ -1718,7 +1754,7 @@ export function emitComponent(
   for (var i = 0; i < shape.exports.length; i += 1) {
     let e = shape.exports[i];
     if (e.instanceName != "") { continue; }
-    writeExternName(exports, e.exportName);
+    writeExternName(exports, e.exportName, e.externalId);
     exports.writeByte(0x01); // sort: func
     exports.writeULEB128(firstExportFunc + i);
     exports.writeByte(0x00); // no ascribed type

@@ -23,14 +23,15 @@ import { StringBuilder } from 'zena:core';
 import { parse, parseSyntax, resolve } from 'zena-lang:wit-parser';
 import {
   ComponentTypeEncoder, EncodedWorld, funcFlatMeta, worldFuncFlatMeta,
-  interfaceExportFlatMeta, WitFuncMeta, expandedWorldItems,
-  worldNames, qualifiedInterfaceName, NestedExport
+  worldImportFuncFlatMeta, interfaceExportFlatMeta, WitFuncMeta,
+  expandedWorldItems, worldNames, qualifiedInterfaceName, NestedExport
 } from 'zena-lang:wit-parser/component-encoder';
 import {
   Ast, AstItemTag, WorldDef, WorldItemTag, Import, Export, ExternKind,
   ExternKindTag, UsePath, UsePathTag, Id, Func, Type, TypeTag, PackageName,
   AstItem, InterfaceDef, InterfaceItem, InterfaceItemTag, NamedFunc, TypeDef, TypeDefTag,
-  ResourceFunc, ResourceFuncTag, NestedPackage, Docs, Use
+  ResourceFunc, ResourceFuncTag, NestedPackage, Docs, Use,
+  exportedFuncName, exportedResourceFuncName, externalIdOf
 } from 'zena-lang:wit-parser/parser';
 import {
   ComponentShape, ComponentImportFunc, ComponentExportFunc,
@@ -418,6 +419,16 @@ function canonTypeInterface(canonType: String): String {
   };
 }
 
+/** The type name after `#` in a canon builtin's type, or "" when absent. */
+function canonTypeMember(canonType: String) {
+  for (var i = 0; i < canonType.length; i += 1) {
+    if (canonType.getByteAt(i) == 35) { // '#'
+      return canonType.sliceBytes(i + 1, canonType.length);
+    }
+  }
+  return "";
+}
+
 /** Copy every entry of `from` into `into`. */
 function copyIndices(from: HashMap<String, i32>,
     into: HashMap<String, i32>): void {
@@ -464,7 +475,11 @@ function resolveCanonTypes(
     if (indices.has(canonType)) { continue; }
     if (canonType.startsWith("resource:")) {
       let (iface, name) = split(canonType, 9, "resource:<interface>#<name>");
-      indices[canonType] = encoder.aliasResourceType(iface, name);
+      if (iface.startsWith("world:")) {
+        indices[canonType] = encoder.worldTypeIndex(name);
+      } else {
+        indices[canonType] = encoder.aliasResourceType(iface, name);
+      }
     } else if (canonType.startsWith("future:")) {
       let (iface, payload) =
           split(canonType, 7, "future:<interface>#<payload>");
@@ -489,6 +504,11 @@ function mirrorEncodedWorld(world: EncodedWorld): EncodedImports {
   }
   out.typeCount = world.typeCount;
   out.instanceCount = world.instanceCount;
+  out.funcImportCount = world.funcImportCount;
+  let funcNames = world.funcImportIndices.keys();
+  for (let fn in funcNames) {
+    out.funcImportIndices[fn] = world.funcImportIndices[fn];
+  }
   for (let slot in world.dtorSlots) {
     out.dtorSlots.push(new ResourceDtorSlot(slot.qualified, slot.name));
   }
@@ -625,7 +645,8 @@ final class DeclaredExport {
   name: String;
   func: Func;
   instanceName: String;
-  new(this.name, this.func, this.instanceName = "");
+  externalId: String;
+  new(this.name, this.func, this.instanceName = "", this.externalId = "");
 }
 
 /**
@@ -655,6 +676,12 @@ final class DeclaredWorldEncoder implements ImportTypeEncoder {
    * then the ones they and its exports `use` types from.
    */
   #importedInterfaces = new Array<String>();
+  /** The world's top-level function imports, by exported name. */
+  #importedWorldFuncs = new Array<String>();
+  /** Interfaces referenced by world-level `use` statements. */
+  #worldUsedInterfaces = new Array<String>();
+  /** `(qualifiedInterface, typeName)` pairs from world-level `use` statements. */
+  #worldUsedTypeRefs = new Array<(String, String)>();
   /** The world's exported interfaces, by qualified name. */
   #exportedInterfaces = new Array<String>();
   /** The world's function exports, in declaration order. */
@@ -693,10 +720,35 @@ final class DeclaredWorldEncoder implements ImportTypeEncoder {
         if (wi.tag == WorldItemTag.Import) {
           this.#collectImport((wi.importItem as Import).kind);
         } else if (wi.tag == WorldItemTag.Export) {
-          this.#collectExport((wi.exportItem as Export).kind);
+          let exp = wi.exportItem as Export;
+          this.#collectExport(exp.kind, externalIdOf(exp.docs) ?? "");
+        } else if (wi.tag == WorldItemTag.Use) {
+          let u = wi.use as Use;
+          let from = u.from;
+          let qualified = if (from.tag == UsePathTag.Id) {
+            qualifiedInterfaceName(this.#ast.packageName, (from.id as Id).name)
+          } else {
+            qualifiedInterfaceName(from.packageId, (from.name as Id).name)
+          };
+          if (!this.#importedInterfaces.contains(qualified)) {
+            this.#importedInterfaces.push(qualified);
+          }
+          if (!this.#worldUsedInterfaces.contains(qualified)) {
+            this.#worldUsedInterfaces.push(qualified);
+          }
+          for (let n in u.names) {
+            this.#worldUsedTypeRefs.push((qualified, n.name.name));
+          }
+        } else if (wi.tag == WorldItemTag.TypeDef) {
+          let td = wi.typeDef as TypeDef;
+          if (td.tag == TypeDefTag.Resource) {
+            let resourceName = td.name.name;
+            for (let rf in td.resourceFuncs as GrowableArray<ResourceFunc>) {
+              this.#importedWorldFuncs.push(
+                  exportedResourceFuncName(rf, resourceName));
+            }
+          }
         }
-        // use / typedef fail in the encoder with their own messages;
-        // collecting nothing here keeps that the one error.
       }
     }
     if (!found) {
@@ -772,17 +824,31 @@ final class DeclaredWorldEncoder implements ImportTypeEncoder {
     } else if (kind.tag == ExternKindTag.Interface) {
       // An inline interface imports under its plain name.
       this.#importedInterfaces.push((kind.name as Id).name);
+    } else if (kind.tag == ExternKindTag.Func) {
+      let func = kind.funcDef as Func;
+      this.#importedWorldFuncs.push(
+          exportedFuncName((kind.name as Id).name, func.accessor));
     }
-    // A world-level function import is legal WIT and is encoded, but a
-    // program has no way to bind one yet — `@external` names an
-    // interface and a field — so it is import surface the program
-    // simply does not call.
   }
 
-  #collectExport(kind: ExternKind): void {
+  #collectExport(kind: ExternKind, externalId: String = ""): void {
     if (kind.tag == ExternKindTag.Func) {
+      let func = kind.funcDef as Func;
       this.#declaredExports.push(
-          new DeclaredExport((kind.name as Id).name, kind.funcDef as Func));
+          new DeclaredExport(
+              exportedFuncName((kind.name as Id).name, func.accessor),
+              func, "", externalId));
+      return;
+    }
+    if (kind.tag == ExternKindTag.Resource) {
+      let td = kind.typeDef as TypeDef;
+      let resourceName = td.name.name;
+      for (let rf in td.resourceFuncs as GrowableArray<ResourceFunc>) {
+        let exported = exportedResourceFuncName(rf, resourceName);
+        this.#declaredExports.push(
+            new DeclaredExport(exported, rf.func.func, "",
+                externalIdOf(rf.func.docs) ?? ""));
+      }
       return;
     }
     if (kind.tag == ExternKindTag.Path) {
@@ -805,7 +871,9 @@ final class DeclaredWorldEncoder implements ImportTypeEncoder {
         if (item.tag == InterfaceItemTag.Func) {
           let nf = item.func as NamedFunc;
           this.#declaredExports.push(
-              new DeclaredExport(nf.name.name, nf.func, qualified));
+              new DeclaredExport(
+                  exportedFuncName(nf.name.name, nf.func.accessor),
+                  nf.func, qualified, externalIdOf(nf.docs) ?? ""));
         } else if (item.tag == InterfaceItemTag.TypeDef &&
             (item.typeDef as TypeDef).tag == TypeDefTag.Resource) {
           // A resource is a class of the program's; its constructor,
@@ -815,15 +883,10 @@ final class DeclaredWorldEncoder implements ImportTypeEncoder {
           let td = item.typeDef as TypeDef;
           let resourceName = td.name.name;
           for (let rf in td.resourceFuncs as GrowableArray<ResourceFunc>) {
-            let exported = if (rf.tag == ResourceFuncTag.Constructor) {
-              "[constructor]" + resourceName
-            } else if (rf.tag == ResourceFuncTag.Method) {
-              `[method]${resourceName}.${rf.func.name.name}`
-            } else {
-              `[static]${resourceName}.${rf.func.name.name}`
-            };
+            let exported = exportedResourceFuncName(rf, resourceName);
             this.#declaredExports.push(
-                new DeclaredExport(exported, rf.func.func, qualified));
+                new DeclaredExport(exported, rf.func.func, qualified,
+                    externalIdOf(rf.func.docs) ?? ""));
           }
         }
       }
@@ -863,7 +926,9 @@ final class DeclaredWorldEncoder implements ImportTypeEncoder {
     this.#checkImports(shape);
     this.#checkExports(shape);
     let encoder = new ComponentTypeEncoder(this.#ast);
-    let world = encoder.encodeWorld(this.#worldName, this.#reachedInterfaces(shape));
+    let world = encoder.encodeWorld(
+        this.#worldName, this.#reachedInterfaces(shape),
+        this.#reachedJsMembers(shape));
     let canonTypes = resolveCanonTypes(encoder, shape);
     // An async export's lifted type is the WIT's, encoded here rather
     // than derived from a core signature: its parameters and result
@@ -955,13 +1020,17 @@ final class DeclaredWorldEncoder implements ImportTypeEncoder {
       }
     };
     for (let imp in shape.imports) {
+      if (imp.interfaceName.startsWith("world:")) { continue; }
       add(imp.interfaceName);
     }
     for (let b in shape.builtins) {
       let named = canonTypeInterface(b.canonType);
-      if (named != "") {
+      if (named != "" && !named.startsWith("world:")) {
         add(named);
       }
+    }
+    for (let q in this.#worldUsedInterfaces) {
+      add(q);
     }
     // What the exported interfaces use, and what those use.
     let pending = new Array<String>();
@@ -981,6 +1050,58 @@ final class DeclaredWorldEncoder implements ImportTypeEncoder {
   }
 
   /**
+   * Per-interface reached member sets for `wasm:js/*` interfaces, so a
+   * component compiled against a shared `web.wit` emits only the resources,
+   * methods, and transitive `use` dependencies (such as `wasm:js/callbacks`)
+   * that it actually references.
+   */
+  #reachedJsMembers(
+    shape: ComponentShape
+  ): HashMap<String, HashMap<String, boolean>> | null {
+    var map: HashMap<String, HashMap<String, boolean>> | null = null;
+    let ensure = (iface: String) => {
+      if (map == null) {
+        map = new HashMap<String, HashMap<String, boolean>>();
+      }
+      let m = map;
+      if (let (true, existing) = m.get(iface)) {
+        return existing;
+      }
+      let created = new HashMap<String, boolean>();
+      m[iface] = created;
+      return created;
+    };
+    for (let iface in this.#importedInterfaces) {
+      if (iface.startsWith("wasm:js/")) {
+        ensure(iface);
+      }
+    }
+    if (map == null) {
+      return null;
+    }
+    for (let imp in shape.imports) {
+      if (imp.interfaceName.startsWith("wasm:js/")) {
+        ensure(imp.interfaceName)[imp.fieldName] = true;
+      }
+    }
+    for (let b in shape.builtins) {
+      let iface = canonTypeInterface(b.canonType);
+      if (iface.startsWith("wasm:js/")) {
+        let member = canonTypeMember(b.canonType);
+        if (member != "") {
+          ensure(iface)[member] = true;
+        }
+      }
+    }
+    for (let (iface, typeName) in this.#worldUsedTypeRefs) {
+      if (iface.startsWith("wasm:js/")) {
+        ensure(iface)[typeName] = true;
+      }
+    }
+    return map;
+  }
+
+  /**
    * Every `@external` must name a function of an interface the world
    * explicitly imports, and the Zena declaration's core signature must
    * match the WIT's canonical flattening. The flattening determines
@@ -990,21 +1111,38 @@ final class DeclaredWorldEncoder implements ImportTypeEncoder {
    */
   #checkImports(shape: ComponentShape): void {
     for (let imp in shape.imports) {
-      var declared = false;
-      for (let name in this.#importedInterfaces) {
-        if (name == imp.interfaceName) { declared = true; }
-      }
-      if (!declared) {
-        throw new Error("The program imports '" + imp.fieldName +
-            "' from '" + imp.interfaceName + "', which the declared " +
-            "world does not import. Add `import " + imp.interfaceName +
-            ";` to the world, or drop the @external.");
-      }
-      let metaOpt = funcFlatMeta(this.#ast, imp.interfaceName, imp.fieldName);
-      if (metaOpt == null) {
-        throw new Error("The program imports '" + imp.fieldName +
-            "' from '" + imp.interfaceName + "', and the interface's WIT " +
-            "declares no such function.");
+      var metaOpt: WitFuncMeta | null = null;
+      if (imp.interfaceName.startsWith("world:")) {
+        var declared = false;
+        for (let name in this.#importedWorldFuncs) {
+          if (name == imp.fieldName) { declared = true; }
+        }
+        if (!declared) {
+          throw new Error("The program imports world function '" + imp.fieldName +
+              "', which the declared world does not import.");
+        }
+        metaOpt = worldImportFuncFlatMeta(this.#ast, this.#worldName, imp.fieldName);
+        if (metaOpt == null) {
+          throw new Error("The program imports world function '" + imp.fieldName +
+              "', and the world's WIT declares no such function.");
+        }
+      } else {
+        var declared = false;
+        for (let name in this.#importedInterfaces) {
+          if (name == imp.interfaceName) { declared = true; }
+        }
+        if (!declared) {
+          throw new Error("The program imports '" + imp.fieldName +
+              "' from '" + imp.interfaceName + "', which the declared " +
+              "world does not import. Add `import " + imp.interfaceName +
+              ";` to the world, or drop the @external.");
+        }
+        metaOpt = funcFlatMeta(this.#ast, imp.interfaceName, imp.fieldName);
+        if (metaOpt == null) {
+          throw new Error("The program imports '" + imp.fieldName +
+              "' from '" + imp.interfaceName + "', and the interface's WIT " +
+              "declares no such function.");
+        }
       }
       let meta = metaOpt as WitFuncMeta;
       if (imp.lowerAsync != meta.isAsync) {
@@ -1089,6 +1227,7 @@ final class DeclaredWorldEncoder implements ImportTypeEncoder {
       // are matched across the world's exports as a whole, so one
       // name in two exported interfaces is not supported yet.
       e.instanceName = declared.instanceName;
+      e.externalId = declared.externalId;
       if (declared.func.isAsync) {
         // Implemented through the wrapper the compiler wrote for it
         // (wit-module-synth's `synthesizeExportWrapper`), lifted with
