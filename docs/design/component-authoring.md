@@ -68,7 +68,7 @@ library implements './world.wit' world 'app';
 
 The Zena entry library is the source of truth. The author marks the functions,
 resources, and data types that form the component's public API with an explicit
-export decorator (`@witExport`, detailed below). The compiler derives the
+export decorator (`@witExport()`, detailed below). The compiler derives the
 component's world types directly from those declarations, validates that every
 exported signature obeys the Canonical ABI boundary rules, and can emit the
 corresponding `.wit` file alongside the `.wasm` component.
@@ -106,13 +106,13 @@ specifies the entire definition or only an interface:
   adapter layer (handle table, export wrappers, and destructor wiring) around
   it.
 
-| WIT construct    | Import side                         | WIT-first export side                | Zena-first export side                  |
-| ---------------- | ----------------------------------- | ------------------------------------ | --------------------------------------- |
-| `record`         | Synthesized case/value class        | Imported from synthesized WIT module | User-authored `value class` (or record) |
-| `variant`        | Synthesized sealed hierarchy        | Imported from synthesized WIT module | User-authored `sealed` value hierarchy  |
-| `enum` / `flags` | Synthesized `enum` / `distinct u32` | Imported from synthesized WIT module | User-authored `enum` / `distinct u32`   |
-| `resource`       | Synthesized `resource class`        | User-authored `resource class`       | User-authored `resource class`          |
-| `func`           | Synthesized function                | User-authored function               | User-authored function                  |
+| WIT construct    | Import side                         | WIT-first export side                | Zena-first export side                 |
+| ---------------- | ----------------------------------- | ------------------------------------ | -------------------------------------- |
+| `record`         | Synthesized case/value class        | Imported from synthesized WIT module | User-authored `value class`            |
+| `variant`        | Synthesized sealed hierarchy        | Imported from synthesized WIT module | User-authored `sealed` value hierarchy |
+| `enum` / `flags` | Synthesized `enum` / `distinct u32` | Imported from synthesized WIT module | User-authored `enum` / `distinct u32`  |
+| `resource`       | Synthesized `resource class`        | User-authored `resource class`       | User-authored `resource class`         |
+| `func`           | Synthesized function                | User-authored function               | User-authored function                 |
 
 ---
 
@@ -147,14 +147,14 @@ including both exported declarations and re-export statements:
 
 ```zena
 // Exporting a declaration directly (Zena-first or world-level WIT export)
-@witExport
+@witExport()
 export function init(): void { ... }
 
-@witExport
+@witExport()
 export resource class Surface { ... }
 
 // Re-exporting a class defined in another library
-@witExport
+@witExport()
 export { EventListener } from './lit.zena';
 
 // Binding to a specific WIT interface or renamed WIT export
@@ -165,17 +165,18 @@ export class MyServer implements Handler { ... }
 export function resetAdmin(): void { ... }
 ```
 
-Attaching the decorator to `export` solves the helper-library case directly:
-`lit.zena` defines an ordinary `export resource class EventListener` with no
-WIT-specific binding, and the component entry point chooses which symbols cross
-the component boundary with `@witExport export { EventListener } from
-'./lit.zena'`.
+`@witExport()` takes an optional WIT name or interface path and validates it at
+compile time. Attaching the decorator to `export` solves the helper-library
+case directly: `lit.zena` defines an ordinary `export resource class
+EventListener` with no WIT-specific binding, and the component entry point
+chooses which symbols cross the component boundary with `@witExport() export {
+EventListener } from './lit.zena'`.
 
 The decorator gives the checker and language service an explicit signal:
 
 - Ordinary `export` declarations remain Zena-to-Zena exports with no Component
   Model restrictions.
-- `@witExport` declarations are validated directly by the checker against the
+- `@witExport()` declarations are validated directly by the checker against the
   boundary type rules (and against the pinned WIT world when `library
 implements` or `--wit` is present), reporting diagnostics at the `export`
   site.
@@ -185,14 +186,15 @@ implements` or `--wit` is present), reporting diagnostics at the `export`
 ### Interaction with `library implements`
 
 `library implements` ([#191](https://github.com/elematic/zena/issues/191)) and
-`@witExport` serve complementary roles:
+`@witExport()` serve complementary roles:
 
 - **`library implements`** declares a whole-world conformance check for
   WIT-first and hybrid generate-then-pin workflows: every export required by
   the `.wit` world must be provided, and its signature must match.
-- **`@witExport`** declares _which_ Zena exports enter the component world,
-  disambiguates multi-interface exports and re-exports, and drives Zena-first
-  world generation when no `.wit` file is supplied.
+- **`@witExport()`** declares which Zena exports enter the component world,
+  disambiguates multi-interface exports and re-exports, validates explicit WIT
+  names, and drives Zena-first world generation when no `.wit` file is
+  supplied.
 
 ---
 
@@ -200,7 +202,7 @@ implements` or `--wit` is present), reporting diagnostics at the `export`
 
 Crossing the Canonical ABI changes ownership, identity, and encapsulation
 guarantees. The checker enforces the following rules on every declaration
-exported via `@witExport` or matched to a WIT world export.
+exported via `@witExport()` or matched to a WIT world export.
 
 ### Exported resources must be `resource class`
 
@@ -273,35 +275,17 @@ bindings):
   and generic classes cannot be exported directly without a concrete
   monomorphic wrapper or type alias.
 
-### Nominal and structural WIT records
+### Nominal WIT records
 
-There is an unresolved tension between two principles for WIT `record` types:
+WIT `record` types are nominal in WIT: two interfaces can declare distinct
+`record` types with identical field names and types. Zena keeps WIT `record`s
+nominal — synthesized and Zena-first `record`s map to nominal `value class`es
+(immutable case classes until Value Types land in [#140](https://github.com/elematic/zena/issues/140)).
 
-1. **Preserve WIT nominality.** In WIT, two interfaces can declare distinct
-   `record` types with identical field names and types. Mapping WIT `record`s
-   to nominal `value class`es (or case classes) preserves that distinction and
-   gives records named constructors, methods, and `Hashable` conformance.
-2. **Keep Zena call sites lightweight.** Constructing nominal classes for every
-   options bag or small record (for example, `new RunOptions(...)` or
-   `new FrameEvent(...)`) adds import and constructor noise compared to writing
-   an idiomatic Zena record literal `{ frame: 1, elapsedMs: 16.5 }`.
-
-Three candidate resolutions remain open:
-
-- **Option A — Nominal `value class` only.** Keep synthesized and Zena-first
-  WIT `record`s as nominal `value class`es, relying on concise case-class
-  syntax and optional fields.
-- **Option B — Nominal `value class` with contextual literal construction.**
-  Keep the types nominal, and allow a record literal `{ x: 1, y: 2 }` in a
-  position expecting a nominal `value class` (or case class) whose stored
-  fields match to construct that class directly. This preserves nominal
-  distinction between two different record types while keeping call sites
-  lightweight.
-- **Option C — Structural records for WIT `record`s.** Emit WIT `record`s as
-  Zena `type Name = { ... }` aliases. This maximizes call-site ergonomics and
-  automatically rules out `#private` fields, mutability, and identity, at the
-  cost of losing nominal distinction between identically shaped WIT records and
-  losing methods/getters on the record type.
+To keep construction lightweight for records with many or optional fields
+without giving up nominality, synthesized and exported WIT record classes can
+opt into Zena's builder syntax (`FrameEvent { frame: 1, elapsedMs: 16.5 }`,
+specified in [declarative.md](./declarative.md)).
 
 ---
 
@@ -357,21 +341,28 @@ i32`, per HTTP response).
      `wit-module-synth.zena`, removing `#witGetFoo()`/`#witSetFoo()`.
    - Collapse `TransportResponse` in `zena:http` by virtualizing
      `ClientResponse` directly per target (3 `resource class` layers down to 2).
-3. **Unboxed imported WIT handles and zero-cost resource wrappers.**
-   - Investigate allowing an unboxed `resource` representation over `i32`
-     (such as `extension resource class on i32`). Because `Own<T>` move
-     checking is compile-time and the host handle table already traps on
-     invalid handles, imported WIT handles need a `#state` lifecycle field only
-     when `disown`/`adopt` is used (which can either live in a small side set
-     used only by `disown`/`adopt`, or delegate double-drop safety to the host
-     table). That removes the Layer 1 GC struct allocation on every imported
-     handle.
-   - Investigate `extension resource class` over another `resource class`
-     (for example, `extension resource class Descriptor on WitDescriptor`),
+3. **Unboxed imported WIT handles and zero-cost resource wrappers (exploratory).**
+   - Evaluate whether imported WIT handles can avoid the Layer 1 GC struct
+     allocation without compromising ownership soundness. Without a heap box to
+     carry `#state: i32`, an unboxed resource either keeps a box whenever
+     `disown`/`adopt` is required, or disallows `disown`/`adopt` and makes the
+     underlying representation completely opaque. In particular, an
+     `extension resource class` over a primitive (`i32`) pairs an underlying
+     type with value (copy) semantics and a resource type with move semantics,
+     so soundness checks (forbidding casts or aliasing through the underlying
+     primitive) must be verified before adopting it.
+   - Evaluate `extension resource class` over another `resource class` (for
+     example, `extension resource class Descriptor on WitDescriptor`),
      forwarding `Own`/`Borrow`/`Unmanaged` and `Resource` identity with zero
-     fields and zero allocation. That removes Layer 2 allocations on pure
+     fields and zero allocation to eliminate Layer 2 allocations on pure
      API-adaptation wrappers like `zena:fs` `Descriptor`.
-4. **WasmGC Canonical ABI tracking.** Track
+4. **Design document consolidation.** Move the Component Model design documents
+   (`component-model.md`, `component-emission.md`,
+   `component-async-exports.md`, and this document) into a dedicated folder
+   (such as `docs/design/components/`), update and deduplicate stale sections,
+   divide responsibilities clearly, and evaluate merging overlapping documents
+   into a single reference document.
+5. **WasmGC Canonical ABI tracking.** Track
    [component-model#525](https://github.com/WebAssembly/component-model/issues/525)
    (WasmGC in the Canonical ABI) and browser `wasm:js/callbacks` evolution.
    Passing WasmGC references directly across the Canonical ABI will remove
@@ -382,18 +373,15 @@ i32`, per HTTP response).
 
 ## Open questions
 
-1. **Decorator naming and syntax:** `@witExport` vs. `@exports` (from
-   [component-model.md](./component-model.md#L332)) vs. `@export`. Also how
-   interface-grouped Zena-first exports are grouped (per-declaration interface
-   argument vs. exporting a class/namespace representing an interface).
-2. **Nominal vs. structural WIT records:** Choosing among Option A (nominal
-   `value class`), Option B (nominal `value class` + contextual record-literal
-   construction), and Option C (structural records).
-3. **Unboxed handle `disown`/`adopt` semantics:** Whether an unboxed
-   `extension resource class on i32` tracks `disown`/`adopt` via an opt-in
-   side set, restricts `disown`/`adopt` to boxed `resource class`es, or relies
-   on the host handle table.
-4. **Doc consolidation:** Whether to keep `component-model.md`,
-   `component-emission.md`, and `component-async-exports.md` as separate
-   documents (refreshed to match the current 5 targets and `zena:wasi`) or
-   merge their current-state overview into one reference doc.
+1. **Interface-grouped Zena-first exports:** `@witExport()` with an optional
+   validated WIT name is decided for individual exports. How a Zena-first
+   library groups multiple functions, records, and resources into one exported
+   WIT interface (per-export interface arguments versus an interface class or
+   module grouping) remains open.
+2. **Builder syntax for WIT records:** Whether synthesized WIT record classes
+   implement `[Builder.construct]` automatically so `FrameEvent { ... }` works
+   out of the box.
+3. **Soundness of unboxed extension resources:** Whether unboxed `extension
+resource class`es over primitives (with `disown`/`adopt` disallowed and full
+   opacity of the underlying representation) are sound with zero copy-vs-move
+   loopholes, or whether imported WIT handles should stay boxed.
