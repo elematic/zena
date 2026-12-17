@@ -41,7 +41,7 @@ import {
 } from '../../targets.zena';
 import { isHostBoundaryLibrary, isWebUiProtocolLibrary } from '../../stdlib-manifest.zena';
 import {
-  isComponentEntryPath, componentSyncExportSuffix, componentEntryRunName,
+  isComponentEntryPath, componentExportSuffix, componentSyncExportSuffix,
   hasAsyncMain
 } from '../../component-entry.zena';
 import { WellKnown, isWellKnown, wellKnownName } from '../../well-known.zena';
@@ -1011,25 +1011,40 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         (awaitPacked != null && (awaitPacked as WasmFunction).isReached) ||
         (awaitWaitable != null && (awaitWaitable as WasmFunction).isReached) ||
         (blockingWait != null && (blockingWait as WasmFunction).isReached);
-    // A declared world's export wrappers hand the event loop a value
-    // through `finishTask`, which only an async export's entry and
-    // callback can deliver: a program with one needs the event loop
-    // whether or not it ever awaits an import. The wrapper's `run` is
-    // written only for an async main, which counts below on its own;
-    // it is kept below with the rest of the event loop.
+    // A declared world's async export wrappers (`*_export`) hand the
+    // event loop a value through `finishTask`, which only an async
+    // export's entry and callback can deliver: a program with one needs
+    // the event loop whether or not it ever awaits an import.
+    // Synchronous export wrappers (`*_export_sync`) and resource
+    // destructors (`*__dtor`) do not use the async driver: root them
+    // unconditionally here without forcing the driver into a purely
+    // synchronous component.
     var wrapper: CompilationUnit | null = null;
+    var rootedSyncWrapper = false;
     for (let unit in prog.units) {
       if (isComponentEntryPath(unit.ast.path)) {
         wrapper = unit;
         for (let stmt in unit.ast.body) {
           if (stmt is FunctionDeclaration) {
             let fn = stmt as FunctionDeclaration;
-            if (fn.exported && fn.name.name != componentEntryRunName) {
+            if (!fn.exported) { continue; }
+            if (fn.name.name.endsWith(componentExportSuffix)) {
               anyDoorReached = true;
+            } else if (fn.name.name.endsWith(componentSyncExportSuffix) ||
+                fn.name.name.endsWith("__dtor")) {
+              this.#rootUnitExport(unit, fn.name.name);
+              rootedSyncWrapper = true;
             }
           }
         }
       }
+    }
+    if (rootedSyncWrapper) {
+      this.processQueues();
+      anyDoorReached = anyDoorReached ||
+          (awaitPacked != null && awaitPacked.isReached) ||
+          (awaitWaitable != null && awaitWaitable.isReached) ||
+          (blockingWait != null && blockingWait.isReached);
     }
     // An async main is the same case without a wrapper to notice it
     // by: its `Future<void>` return can only be lifted by the component

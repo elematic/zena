@@ -62,7 +62,8 @@
 import { StringBuilder, growable } from 'zena:core';
 import { parse, parseSyntax } from 'zena-lang:wit-parser';
 import {
-  findInterface, findInterfaceOrNull, FoundInterface
+  findInterface, findInterfaceOrNull, FoundInterface,
+  findWorldOrNull, FoundWorld
 } from 'zena-lang:wit-parser/document';
 import { expandedWorldItems } from 'zena-lang:wit-parser/component-encoder';
 import {
@@ -70,7 +71,8 @@ import {
   TypeDefTag, Id, EnumCaseDef, FlagDef, Field, Case, ResourceFunc,
   ResourceFuncTag, Ast, PackageName, Use, UsePath, IdUsePath,
   PackageUsePath, UsePathTag, AstItemTag, WorldDef, WorldItemTag, Export,
-  ExternKindTag, Func
+  Import, ExternKindTag, Func, FuncAccessor, exportedFuncName,
+  exportedResourceFuncName
 } from 'zena-lang:wit-parser/parser';
 import { Module } from './ast.zena';
 import { CompilerHost } from './library-loader.zena';
@@ -160,6 +162,9 @@ let ownedResourceSpecifiers = [
 ];
 
 function rendersAsResourceClass(specifier: String): boolean {
+  if (specifier.startsWith('wasm:js/')) {
+    return true;
+  }
   for (let s in ownedResourceSpecifiers) {
     if (s == specifier) { return true; }
   }
@@ -550,9 +555,9 @@ function classifyType(t: Type, ifaceItems: GrowableArray<InterfaceItem>): Ty {
     let ok = t.okType;
     let err = t.errType;
     let okTy = if (ok == null) voidTy()
-        else classifyType(ok as Type, ifaceItems);
+        else classifyType(ok, ifaceItems);
     let errTy = if (err == null) voidTy()
-        else classifyType(err as Type, ifaceItems);
+        else classifyType(err, ifaceItems);
     if (okTy.kind == TyKind.Unsupported) { return okTy; }
     if (errTy.kind == TyKind.Unsupported) { return errTy; }
     let ty = new Ty(TyKind.ResultT);
@@ -578,7 +583,7 @@ function classifyType(t: Type, ifaceItems: GrowableArray<InterfaceItem>): Ty {
     if (element == null) {
       return unsupported("a bare stream waits on the interop stages");
     }
-    let elementType = element as Type;
+    let elementType = element;
     let el = classifyType(elementType, ifaceItems);
     if (el.kind == TyKind.Unsupported) {
       return el;
@@ -611,7 +616,7 @@ function classifyType(t: Type, ifaceItems: GrowableArray<InterfaceItem>): Ty {
     if (inner == null) {
       return unsupported("a bare future waits on the interop stages");
     }
-    let payloadType = inner as Type;
+    let payloadType = inner;
     let payload = classifyType(payloadType, ifaceItems);
     if (payload.kind == TyKind.Unsupported) {
       return payload;
@@ -714,7 +719,7 @@ function classifyNamed(name: String, ifaceItems: GrowableArray<InterfaceItem>): 
         for (let c in cases) {
           let payload = c.type;
           let child = if (payload == null) voidTy()
-              else classifyType(payload as Type, ifaceItems);
+              else classifyType(payload, ifaceItems);
           if (child.kind == TyKind.Unsupported) {
             return child;
           }
@@ -739,9 +744,8 @@ function classifyNamed(name: String, ifaceItems: GrowableArray<InterfaceItem>): 
     for (let n in use.names) {
       let asName = n.asName;
       if (asName != null) {
-        if ((asName as Id).name == name) {
-          return unsupported(
-              "a renaming `use` waits on the interop stages");
+        if (asName.name == name) {
+          return classifyUsed(use, n.name.name);
         }
         continue;
       }
@@ -765,22 +769,21 @@ function classifyUsed(use: Use, name: String): Ty {
     return unsupported("`use` resolution has no document context");
   }
   let from = use.from;
-  var ns = (pkg as PackageName).namespace.name;
+  var ns = pkg.namespace.name;
   var path = "";
   if (from is IdUsePath) {
-    path = (pkg as PackageName).name.name + "/" +
-        ((from as IdUsePath).id as Id).name;
+    path = `${pkg.name.name}/${(from.id as Id).name}`;
   } else {
     let p = (from as PackageUsePath).packageId as PackageName;
     ns = p.namespace.name;
     path = `${p.name.name}/${((from as PackageUsePath).name as Id).name}`;
   }
-  let target = findInterfaceOrNull(ast as Ast, ns, path);
+  let target = findInterfaceOrNull(ast, ns, path);
   if (target == null) {
     return unsupported("`use` names '" + ns + ":" + path +
         "', which this package's WIT does not declare");
   }
-  let found = target as FoundInterface;
+  let found = target;
   let savedPackage = currentPackage;
   let savedSpecifier = currentSpecifier;
   currentPackage = found.packageName;
@@ -1084,12 +1087,12 @@ function storedResultType(ty: Ty, uses: SynthUses): String {
 }
 
 /** The expression for a stored ok result holding `value`. */
-function okResultExpr(value: String): String {
+function okResultExpr(value: String) {
   return `(true, ${value})`;
 }
 
 /** The expression for a stored error result holding `value`. */
-function errResultExpr(value: String): String {
+function errResultExpr(value: String) {
   return `(false, ${value})`;
 }
 
@@ -1315,7 +1318,7 @@ function flatCoreSlots(ty: Ty): GrowableArray<String> | null {
       if (inner == null) {
         return null;
       }
-      for (let slot in inner as GrowableArray<String>) {
+      for (let slot in inner) {
         out.push(slot);
       }
     }
@@ -1331,7 +1334,7 @@ function flatCoreSlots(ty: Ty): GrowableArray<String> | null {
     if (inner == null) {
       return null;
     }
-    let arm = inner as GrowableArray<String>;
+    let arm = inner;
     for (var i = 0; i < arm.length; i += 1) {
       if (i < joined.length) {
         joined[i] = joinCore(joined[i], arm[i]);
@@ -2691,24 +2694,84 @@ function renderResource(
   let raws = new StringBuilder();
   let funcs = td.resourceFuncs;
   if (funcs != null) {
-    for (let rf in funcs as GrowableArray<ResourceFunc>) {
+    let rfList = funcs;
+    // Track method getters that become Zena property accessors, and
+    // void method setters that pair with them into `get`/`set` blocks.
+    let propNames = new Array<String>();
+    let propWitNames = new Array<String>();
+    let propTypes = new Array<String>();
+    let propHasSetter = new Array<boolean>();
+
+    let hasStaticSetter = (name: String): boolean => {
+      for (let other in rfList) {
+        if (other.tag == ResourceFuncTag.Static &&
+            other.func.name.name == name &&
+            other.func.func.accessor == FuncAccessor.Set) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    let getterUsesProperty = (rf: ResourceFunc): boolean => {
+      if (rf.tag != ResourceFuncTag.Method ||
+          rf.func.func.accessor != FuncAccessor.Get) {
+        return false;
+      }
+      let res = rf.func.func.result;
+      if (res == null) { return false; }
+      let ty = classifyType(res, ifaceItems);
+      return ty.kind != TyKind.Unsupported && ty.kind != TyKind.ResultT;
+    };
+
+    let propIndexOf = (witName: String): i32 => {
+      for (var i = 0; i < propWitNames.length; i += 1) {
+        if (propWitNames[i] == witName) { return i; }
+      }
+      return -1;
+    };
+
+    // First pass: render constructors, regular methods/statics, and getters.
+    for (let rf in rfList) {
+      if (rf.func.func.accessor == FuncAccessor.Set) { continue; }
+      let externField = exportedResourceFuncName(rf, resourceName);
       var mode = new FnMode("", "", "", "", false);
       var label = "";
+      var isPropGetter = false;
       if (rf.tag == ResourceFuncTag.Constructor) {
-        mode = new FnMode("[constructor]" + resourceName, "create",
+        mode = new FnMode(externField, "create",
             rawPrefix + "Create", "static ", false, resourceName);
         label = resourceName + " constructor";
       } else if (rf.tag == ResourceFuncTag.Static) {
         let fnName = rf.func.name.name;
-        mode = new FnMode(`[static]${resourceName}.${fnName}`,
-            zenaMemberName(fnName), rawPrefix + pascalName(fnName),
-            "static ", false);
+        if (rf.func.func.accessor == FuncAccessor.Get) {
+          let zName = if (hasStaticSetter(fnName)) {
+            "get" + pascalName(fnName)
+          } else {
+            zenaMemberName(fnName)
+          };
+          mode = new FnMode(externField, zName,
+              `${rawPrefix}Get${pascalName(fnName)}`, "static ", false);
+        } else {
+          mode = new FnMode(externField, zenaMemberName(fnName),
+              rawPrefix + pascalName(fnName), "static ", false);
+        }
         label = `${resourceName}.${fnName}`;
       } else {
         let fnName = rf.func.name.name;
-        mode = new FnMode(`[method]${resourceName}.${fnName}`,
-            zenaMemberName(fnName), rawPrefix + pascalName(fnName), "",
-            true);
+        if (rf.func.func.accessor == FuncAccessor.Get) {
+          if (getterUsesProperty(rf)) {
+            isPropGetter = true;
+            mode = new FnMode(externField, "#witGet" + pascalName(fnName),
+                `${rawPrefix}Get${pascalName(fnName)}`, "", true);
+          } else {
+            mode = new FnMode(externField, "get" + pascalName(fnName),
+                `${rawPrefix}Get${pascalName(fnName)}`, "", true);
+          }
+        } else {
+          mode = new FnMode(externField, zenaMemberName(fnName),
+              rawPrefix + pascalName(fnName), "", true);
+        }
         label = `${resourceName}.${fnName}`;
       }
       let reason = renderFuncIn(members, raws, rf.func, interfaceName,
@@ -2716,7 +2779,71 @@ function renderResource(
       if (reason != "") {
         skipped.append("//   ").append(label).append(": ")
             .append(reason).append("\n");
+      } else if (isPropGetter) {
+        let fnName = rf.func.name.name;
+        let resTy = classifyType(rf.func.func.result as Type, ifaceItems);
+        propNames.push(zenaMemberName(fnName));
+        propWitNames.push(fnName);
+        propTypes.push(zenaTypeOf(resTy, uses));
+        propHasSetter.push(false);
       }
+    }
+
+    // Second pass: render setters, pairing void method setters with
+    // their property getters and rendering fallible setters as `setFoo`.
+    for (let rf in rfList) {
+      if (rf.func.func.accessor != FuncAccessor.Set) { continue; }
+      let fnName = rf.func.name.name;
+      let externField = exportedResourceFuncName(rf, resourceName);
+      let label = `${resourceName}.${fnName} (set)`;
+      if (rf.tag == ResourceFuncTag.Static) {
+        let mode = new FnMode(externField, "set" + pascalName(fnName),
+            `${rawPrefix}Set${pascalName(fnName)}`, "static ", false);
+        let reason = renderFuncIn(members, raws, rf.func, interfaceName,
+            ifaceItems, uses, mode);
+        if (reason != "") {
+          skipped.append("//   ").append(label).append(": ")
+              .append(reason).append("\n");
+        }
+        continue;
+      }
+      let pIdx = propIndexOf(fnName);
+      let isVoidSetter = rf.func.func.result == null;
+      if (pIdx >= 0 && isVoidSetter) {
+        let mode = new FnMode(externField, "#witSet" + pascalName(fnName),
+            `${rawPrefix}Set${pascalName(fnName)}`, "", true);
+        let reason = renderFuncIn(members, raws, rf.func, interfaceName,
+            ifaceItems, uses, mode);
+        if (reason != "") {
+          skipped.append("//   ").append(label).append(": ")
+              .append(reason).append("\n");
+        } else {
+          propHasSetter[pIdx] = true;
+        }
+      } else {
+        let mode = new FnMode(externField, "set" + pascalName(fnName),
+            `${rawPrefix}Set${pascalName(fnName)}`, "", true);
+        let reason = renderFuncIn(members, raws, rf.func, interfaceName,
+            ifaceItems, uses, mode);
+        if (reason != "") {
+          skipped.append("//   ").append(label).append(": ")
+              .append(reason).append("\n");
+        }
+      }
+    }
+
+    // Emit Zena property accessors forwarding to the private helpers.
+    for (var i = 0; i < propNames.length; i += 1) {
+      let prop = propNames[i];
+      let pas = pascalName(propWitNames[i]);
+      members.append("  ").append(prop).append(": ").append(propTypes[i])
+          .append(" {\n    get { return this.#witGet").append(pas)
+          .append("(); }\n");
+      if (propHasSetter[i]) {
+        members.append("    set(value) { this.#witSet").append(pas)
+            .append("(value); }\n");
+      }
+      members.append("  }\n\n");
     }
   }
   let comment = `/** WIT \`resource ${resourceName}\`. */`;
@@ -2854,7 +2981,7 @@ export function declaredPackageNamespaces(witSource: String): GrowableArray<Stri
   let names = new Array<String>();
   let add = (pkg: PackageName | null) => {
     if (pkg == null) { return; }
-    let ns = (pkg as PackageName).namespace.name;
+    let ns = pkg.namespace.name;
     for (let known in names) {
       if (known == ns) { return; }
     }
@@ -2947,7 +3074,16 @@ export async function synthesizeWitModule(host: CompilerHost, canonicalPath: Str
   reinterpretUsed = false;
   currentWitSource = witSource;
   let ast = parsedWit(witSource);
-  let iface = findInterface(ast, namespace, interfacePath);
+  let ifaceOpt = findInterfaceOrNull(ast, namespace, interfacePath);
+  if (ifaceOpt == null) {
+    let worldOpt = findWorldOrNull(ast, namespace, interfacePath);
+    if (worldOpt != null) {
+      return synthesizeWorldImportsModule(ast, worldOpt, namespace, interfacePath);
+    }
+    throw new Error("WIT interface '" + namespace + ":" + interfacePath +
+        "' is not declared by the package's WIT.");
+  }
+  let iface = ifaceOpt;
   currentAst = ast;
   currentPackage = iface.packageName;
   selfSpecifier = `${namespace}:${interfacePath}`;
@@ -2958,7 +3094,7 @@ export async function synthesizeWitModule(host: CompilerHost, canonicalPath: Str
   let version = iface.packageName.version;
   var interfaceName = `${namespace}:${interfacePath}`;
   if (version != null) {
-    interfaceName = `${interfaceName}@${version as String}`;
+    interfaceName = `${interfaceName}@${version}`;
   }
 
   let sb = new StringBuilder();
@@ -3284,10 +3420,153 @@ function renderFunc(
   ifaceItems: GrowableArray<InterfaceItem>,
   uses: SynthUses
 ): String {
-  let zenaName = camelName(nf.name.name);
+  let externField = exportedFuncName(nf.name.name, nf.func.accessor);
+  var zenaName = camelName(nf.name.name);
+  var rawName = zenaName;
+  if (nf.func.accessor == FuncAccessor.Get) {
+    var hasSetter = false;
+    for (let item in ifaceItems) {
+      if (item.tag == InterfaceItemTag.Func) {
+        let other = item.func as NamedFunc;
+        if (other.name.name == nf.name.name &&
+            other.func.accessor == FuncAccessor.Set) {
+          hasSetter = true;
+        }
+      }
+    }
+    rawName = "get" + pascalName(nf.name.name);
+    if (hasSetter) {
+      zenaName = rawName;
+    }
+  } else if (nf.func.accessor == FuncAccessor.Set) {
+    rawName = "set" + pascalName(nf.name.name);
+    zenaName = rawName;
+  }
   return renderFuncIn(sb, sb, nf, interfaceName, ifaceItems, uses,
-      new FnMode(nf.name.name, zenaName, zenaName, "export function ",
+      new FnMode(externField, zenaName, rawName, "export function ",
           false));
+}
+
+/**
+ * Synthesize a Zena module for a WIT world's top-level function imports,
+ * imported by the world's `ns:pkg/world` specifier.
+ */
+function synthesizeWorldImportsModule(
+  ast: Ast,
+  world: FoundWorld,
+  namespace: String,
+  worldPath: String
+): String {
+  currentAst = ast;
+  currentPackage = world.packageName;
+  selfSpecifier = `${namespace}:${worldPath}`;
+  currentSpecifier = selfSpecifier;
+  usedTypeImports = new Array<UsedTypeImport>();
+  exportedInterfaces = new Array<ExportedInterface>();
+  programResources = new Array<ProgramResource>();
+  let version = world.packageName.version;
+  var qualified = `${namespace}:${worldPath}`;
+  if (version != null) {
+    qualified = `${qualified}@${version}`;
+  }
+  let worldNamespace = `world:${qualified}`;
+
+  let synthItems = new GrowableArray<InterfaceItem>();
+  for (let wi in expandedWorldItems(ast, world.def)) {
+    if (wi.tag == WorldItemTag.TypeDef) {
+      synthItems.push(InterfaceItem.fromTypeDef(wi.typeDef as TypeDef));
+    } else if (wi.tag == WorldItemTag.Import) {
+      let imp = wi.importItem as Import;
+      if (imp.kind.tag != ExternKindTag.Func) { continue; }
+      let nf = new NamedFunc(imp.docs, imp.kind.name as Id, imp.kind.funcDef as Func);
+      synthItems.push(InterfaceItem.fromFunc(nf));
+    }
+  }
+
+  let sb = new StringBuilder();
+  sb.append("// Synthesized from WIT world: ").append(qualified)
+      .append(". Do not edit.\n");
+  let body = new StringBuilder();
+  let skipped = new StringBuilder();
+  let uses = new SynthUses();
+  for (let item in synthItems) {
+    if (item.tag == InterfaceItemTag.TypeDef) {
+      let td = item.typeDef as TypeDef;
+      var reason = "";
+      if (td.tag == TypeDefTag.Enum) {
+        renderEnum(body, td);
+      } else if (td.tag == TypeDefTag.Flags) {
+        renderFlags(body, td);
+      } else if (td.tag == TypeDefTag.Record) {
+        reason = renderRecord(body, td, synthItems, uses);
+      } else if (td.tag == TypeDefTag.Variant) {
+        reason = renderVariant(body, td, synthItems, uses);
+      } else if (td.tag == TypeDefTag.Resource) {
+        renderResource(body, skipped, td, worldNamespace, synthItems, uses);
+      } else if (td.tag != TypeDefTag.Alias) {
+        reason = "types wait on the interop stages";
+      }
+      if (reason != "") {
+        skipped.append("//   ").append(td.name.name).append(": ")
+            .append(reason).append("\n");
+      }
+      continue;
+    }
+    let nf = item.func as NamedFunc;
+    let rendered = renderFunc(body, nf, worldNamespace, synthItems, uses);
+    if (rendered != "") {
+      skipped.append("//   ").append(nf.name.name).append(": ")
+          .append(rendered).append("\n");
+    }
+  }
+  drainHelpers(body, uses, worldNamespace);
+  emitHelperTrailer(body, uses);
+  if (uses.fixedArray) {
+    sb.append("import { FixedArray } from 'zena:core';\n");
+  }
+  if (uses.array) {
+    sb.append("import { Array } from 'zena:core';\n");
+  }
+  if (uses.option) {
+    sb.append("import { Option } from 'zena:core';\n");
+  }
+  if (uses.result) {
+    sb.append("import { Result } from 'zena:core';\n");
+  }
+  if (uses.abi.length > 0) {
+    sb.append("import { ");
+    for (var i = 0; i < uses.abi.length; i += 1) {
+      if (i > 0) { sb.append(", "); }
+      sb.append(uses.abi[i]);
+    }
+    sb.append(" } from 'zena:wasi';\n");
+  }
+  if (uses.anyResource) {
+    sb.append("import { Disposable } from 'zena:core';\n");
+  }
+  sb.append(handleImports(uses));
+  if (uses.error) {
+    sb.append("import { Error } from 'zena:core';\n");
+  }
+  if (uses.deferred) {
+    sb.append("import { DeferredFuture } from 'zena:async';\n");
+  }
+  if (uses.hasAsync && uses.awaitWaitable) {
+    sb.append("import { awaitPacked, awaitWaitable } from 'zena:wasi';\n");
+  } else if (uses.hasAsync) {
+    sb.append("import { awaitPacked } from 'zena:wasi';\n");
+  } else if (uses.awaitWaitable) {
+    sb.append("import { awaitWaitable } from 'zena:wasi';\n");
+  }
+  if (reinterpretUsed) {
+    sb.append(reinterpretImport);
+  }
+  sb.append(body.toString());
+  let skippedText = skipped.toString();
+  if (skippedText != "") {
+    sb.append("// Not yet importable from this world:\n").append(skippedText);
+  }
+  return sb.toString();
 }
 
 /**
@@ -3398,7 +3677,7 @@ function renderFuncIn(
   let result = func.result;
   if (result != null) {
     hasResult = true;
-    resultTy = classifyType(result as Type, ifaceItems);
+    resultTy = classifyType(result, ifaceItems);
     if (resultTy.kind == TyKind.Unsupported) {
       return "the result: " + resultTy.reason;
     }
@@ -3445,7 +3724,7 @@ function renderFuncIn(
         args.append(paramNames[i]);
       }
       rawSink.append("@external(\"").append(interfaceName)
-          .append("\", \"").append(nf.name.name)
+          .append("\", \"").append(mode.externField)
           .append("\", \"async\")\n");
       rawSink.append("declare function ").append(zenaName)
           .append("_raw(").append(sig.toString()).append("): i32;\n");
@@ -3478,7 +3757,7 @@ function renderFuncIn(
       sig.append(paramNames[i]).append(": ").append(params[i].scalar);
     }
     rawSink.append("@external(\"").append(interfaceName).append("\", \"")
-        .append(nf.name.name).append("\")\n");
+        .append(mode.externField).append("\")\n");
     rawSink.append("export declare function ").append(zenaName)
         .append("(").append(sig.toString()).append("): ")
         .append(if (hasResult) resultTy.scalar else "void")
@@ -3921,14 +4200,34 @@ export function synthesizeExportWrapper(
   let exports = new Array<AsyncWorldExport>();
   let interfaces = new Array<FoundInterface>();
   let interfaceExports = new Array<AsyncWorldExport>();
-  let noItemsForWorld = new Array<InterfaceItem>();
+  let worldItems = new GrowableArray<InterfaceItem>();
   if (world != null) {
-    for (let wi in expandedWorldItems(ast, world)) {
+    let w = world;
+    let worldItemsExpanded = expandedWorldItems(ast, w);
+    var hasWorldExportedResource = false;
+    for (let wi in worldItemsExpanded) {
+      if (wi.tag == WorldItemTag.Use) {
+        worldItems.push(InterfaceItem.fromUse(wi.use as Use));
+      } else if (wi.tag == WorldItemTag.TypeDef) {
+        worldItems.push(InterfaceItem.fromTypeDef(wi.typeDef as TypeDef));
+      } else if (wi.tag == WorldItemTag.Export) {
+        let kind = (wi.exportItem as Export).kind;
+        if (kind.tag == ExternKindTag.Resource) {
+          worldItems.push(InterfaceItem.fromTypeDef(kind.typeDef as TypeDef));
+          hasWorldExportedResource = true;
+        }
+      }
+    }
+    let worldSpec = `world:${w.name.name}`;
+    if (hasWorldExportedResource) {
+      exportedInterfaces.push(new ExportedInterface(worldSpec, worldSpec));
+    }
+    for (let wi in worldItemsExpanded) {
       if (wi.tag != WorldItemTag.Export) { continue; }
       let kind = (wi.exportItem as Export).kind;
       if (kind.tag == ExternKindTag.Func) {
         let func = kind.funcDef as Func;
-        if (!func.isAsync && !needsSyncWrapper(func, noItemsForWorld)) {
+        if (!func.isAsync && !needsSyncWrapper(func, worldItems)) {
           continue;
         }
         let name = (kind.name as Id).name;
@@ -3938,6 +4237,28 @@ export function synthesizeExportWrapper(
         // a second wrapper here would export the name twice.
         if (name == "main" && hasAsyncMain(entryAst)) { continue; }
         exports.push(new AsyncWorldExport(name, func));
+      } else if (kind.tag == ExternKindTag.Resource) {
+        let td = kind.typeDef as TypeDef;
+        for (let rf in td.resourceFuncs as GrowableArray<ResourceFunc>) {
+          var rkind = "method";
+          var member = rf.func.name.name;
+          var name = `[method]${td.name.name}.${member}`;
+          if (rf.tag == ResourceFuncTag.Constructor) {
+            rkind = "constructor";
+            member = "";
+            name = "[constructor]" + td.name.name;
+          } else if (rf.tag == ResourceFuncTag.Static) {
+            rkind = "static";
+            name = `[static]${td.name.name}.${member}`;
+          }
+          let e = new AsyncWorldExport(name, rf.func.func);
+          e.qualifiedInterface = worldSpec;
+          e.specifier = worldSpec;
+          e.resourceName = td.name.name;
+          e.kind = rkind;
+          e.member = member;
+          exports.push(e);
+        }
       } else if (kind.tag == ExternKindTag.Path) {
         let path = kind.path as UsePath;
         var namespace = "";
@@ -3956,11 +4277,11 @@ export function synthesizeExportWrapper(
           throw new Error("The declared world exports '" + namespace + ":" +
               interfacePath + "', which the document does not declare.");
         }
-        let iface = found as FoundInterface;
+        let iface = found;
         var qualified = `${namespace}:${interfacePath}`;
         let version = iface.packageName.version;
         if (version != null) {
-          qualified = `${qualified}@${version as String}`;
+          qualified = `${qualified}@${version}`;
         }
         for (let item in iface.def.items) {
           if (item.tag == InterfaceItemTag.TypeDef) {
@@ -4039,23 +4360,34 @@ export function synthesizeExportWrapper(
   if (mainResult != "") {
     imported.push("main");
     for (let name in mainWrapperAbiImports(mainResult, mainIsAsync)) {
-      // Every wrapper imports `finishTask` already.
-      if (name != "finishTask") { uses.useAbi(name); }
+      uses.useAbi(name);
     }
     renderMainWrapper(body, mainResult, mainIsAsync);
   }
   for (let e in exports) {
+    currentPackage = ast.packageName;
+    selfSpecifier = "";
+    currentSpecifier = e.specifier;
     let target = e.target();
-    importFromEntry(target.base);
+    if (target.resourceName != "") {
+      importFromEntry(target.className);
+      let resourceTy = classifyNamed(target.resourceName, worldItems);
+      if (target.kind == "constructor" && e.func.result == null) {
+        target.implicitResult = resourceTy;
+      }
+    } else {
+      importFromEntry(target.base);
+    }
     body.append("\n");
     if (e.func.isAsync) {
-      renderExportWrapper(body, target, e.func, noItems, uses, "");
+      renderExportWrapper(body, target, e.func, worldItems, uses,
+          e.qualifiedInterface);
     } else {
-      renderSyncExportWrapper(body, target, e.func, noItems, uses);
+      renderSyncExportWrapper(body, target, e.func, worldItems, uses);
     }
     // A world-level export's future is structural: its canon type
     // names no interface.
-    drainHelpers(body, uses, "");
+    drainHelpers(body, uses, e.qualifiedInterface);
   }
   for (let e in interfaceExports) {
     let iface = interfaces[e.interfaceIndex];
@@ -4130,7 +4462,6 @@ export function synthesizeExportWrapper(
     sb.append(imported[i]);
   }
   sb.append(" } from '").append(specifier).append("';\n");
-  sb.append("import { finishTask, finishVoidTask } from 'zena:wasi';\n");
   if (uses.plugin) {
     sb.append("import { claimPlugin } from 'zena:extensions';\n");
   }
@@ -4229,7 +4560,7 @@ function needsSyncWrapper(func: Func, items: GrowableArray<InterfaceItem>): bool
   }
   if (flats > 16) { return true; }
   let result = func.result;
-  return result != null && !plain(classifyType(result as Type, items));
+  return result != null && !plain(classifyType(result, items));
 }
 
 /**
@@ -4252,12 +4583,12 @@ function isPluginKindCreate(target: ExportTarget, func: Func): boolean {
     return false;
   }
   let result = func.result;
-  if (result == null || (result as Type).tag != TypeTag.Own) {
+  if (result == null || result.tag != TypeTag.Own) {
     return false;
   }
-  let inner = (result as Type).inner;
-  return inner != null && (inner as Type).tag == TypeTag.Name &&
-      ((inner as Type).name as Id).name == target.resourceName;
+  let inner = result.inner;
+  return inner != null && inner.tag == TypeTag.Name &&
+      (inner.name as Id).name == target.resourceName;
 }
 
 final class ExportTarget {
@@ -4354,8 +4685,8 @@ function renderWrapperParams(target: ExportTarget, func: Func,
           "on the interop stages");
     }
     tys.push(ty);
-    slotLists.push(slots as GrowableArray<String>);
-    totalFlats += (slots as GrowableArray<String>).length;
+    slotLists.push(slots);
+    totalFlats += slots.length;
   }
   for (var i = 0; i < func.params.length; i += 1) {
     if (i > 0) { callArgs.append(", "); }
@@ -4483,7 +4814,7 @@ function renderSyncExportWrapper(sb: StringBuilder, target: ExportTarget,
   // A constructor's result is implicit: an own of the resource.
   var resultTyOpt = target.implicitResult;
   if (resultTyOpt == null && result != null) {
-    resultTyOpt = classifyType(result as Type, items);
+    resultTyOpt = classifyType(result, items);
   }
   if (resultTyOpt == null) {
     sb.append("export function ").append(base)
@@ -4494,7 +4825,7 @@ function renderSyncExportWrapper(sb: StringBuilder, target: ExportTarget,
         .append(params.callArgs.toString()).append(");\n}\n");
     return;
   }
-  let resultTy = resultTyOpt as Ty;
+  let resultTy = resultTyOpt;
   if (resultTy.kind == TyKind.Unsupported) {
     throw refuse("the result", resultTy.reason);
   }
@@ -4575,7 +4906,7 @@ function renderExportWrapper(sb: StringBuilder, target: ExportTarget,
   var slotTypes = new Array<String>();
   if (result != null) {
     hasResult = true;
-    let resultType = result as Type;
+    let resultType = result;
     resultTy = classifyType(resultType, items);
     if (resultTy.kind == TyKind.Unsupported) {
       throw refuse("the result", resultTy.reason);
@@ -4595,7 +4926,7 @@ function renderExportWrapper(sb: StringBuilder, target: ExportTarget,
       throw refuse("the result", "its variant payloads join across " +
           "core types, which waits on the interop stages");
     }
-    slotTypes = slots as GrowableArray<String>;
+    slotTypes = slots;
     if (slotTypes.length > 16) {
       throw refuse("the result", "a result spilling past sixteen core " +
           "values waits on the interop stages");
@@ -4632,9 +4963,10 @@ function renderExportWrapper(sb: StringBuilder, target: ExportTarget,
     // done when it returns, and the driver's exit returns for it.
     let entry = currentEntryAst;
     let isAsyncCallee = entry != null && target.kind != "constructor" &&
-        exportedFunctionIsAsync(entry as Module, target.base, target.className,
+        exportedFunctionIsAsync(entry, target.base, target.className,
             target.member);
     if (isAsyncCallee) {
+      uses.useAbi("finishVoidTask");
       sb.append("  finishVoidTask(").append(callee).append("(")
           .append(callArgs.toString()).append("));\n}\n");
     } else {
@@ -4643,6 +4975,7 @@ function renderExportWrapper(sb: StringBuilder, target: ExportTarget,
     }
     return;
   }
+  uses.useAbi("finishTask");
   sb.append("  finishTask<").append(zenaResult).append(">(")
       .append(callee).append("(").append(callArgs.toString())
       .append("), (value: ").append(zenaResult).append("): void => {\n");
