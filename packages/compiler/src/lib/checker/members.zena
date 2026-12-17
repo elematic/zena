@@ -10,7 +10,7 @@ import {
   isSymbolFieldDeclaration, samePostfixChain, syntacticMemberName
 } from '../ast.zena';
 import {
-  ArrayType, BoolLiteralType, ClassType, EnumType, ErrorType, FieldInfo, NumLiteralType, StringLiteralType, sameNumericLiteralRaw, FunctionType, InlineTupleType as InlineTupleT, InterfaceType, MemberInfo, MemberTable, MethodInfo, MixinType, NeverType, NullType, OwnershipHandle, RecordType as RecordT, SymbolType, ThisType, TupleType as TupleT, Type, TypeAliasType, TypeParameterType, UnionType as UnionT, UnknownType, baseType, instantiateClassType, isAffineValue, isIntegerType, ownershipHandleInner, ownershipHandleOf, parseTupleIndexLiteral, typeCarriesOwner, typeToString, unwrapAliases
+  ArrayType, BoolLiteralType, ClassType, EnumType, ErrorType, FieldInfo, I32Type, NumLiteralType, StringLiteralType, sameNumericLiteralRaw, FunctionType, InlineTupleType as InlineTupleT, InterfaceType, MemberInfo, MemberTable, MethodInfo, MixinType, NeverType, NullType, OwnershipHandle, RecordType as RecordT, SymbolType, ThisType, TupleType as TupleT, Type, TypeAliasType, TypeParameterType, UnionType as UnionT, UnknownType, VoidType, baseType, instantiateClassType, isAffineValue, isIntegerType, ownershipHandleInner, ownershipHandleOf, parseTupleIndexLiteral, typeCarriesOwner, typeToString, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { noSymbolId } from '../scope/symbol.zena';
@@ -1850,12 +1850,45 @@ function resolveIndexType(
           return new ErrorType();
         }
         case _: {
-          // Non-literal index — return union of all element types.
-          let reads = new Array<Type>();
-          for (let el in elementTypes) {
-            reads.push(tupleElementRead(ctx, el, loc));
+          // Dynamic tuple indexing — requires an i32 index and elements
+          // whose union is a valid Zena type.
+          if (elementTypes.length == 0) {
+            ctx.error(
+              "Cannot dynamically index an empty tuple.",
+              DiagnosticCode.IndexOutOfBounds,
+              loc
+            );
+            return new ErrorType();
           }
-          return createUnionType(reads);
+          if (!(indexType is ErrorType) && !isAssignableTo(ctx, indexType, new I32Type())) {
+            ctx.error(
+              `Tuple index must be 'i32', got '${typeToString(indexType)}'.`,
+              DiagnosticCode.TypeMismatch,
+              loc
+            );
+            return new ErrorType();
+          }
+          let reads = new Array<Type>();
+          var hasVoid = false;
+          var hasNonVoid = false;
+          for (let el in elementTypes) {
+            let read = tupleElementRead(ctx, el, loc);
+            if (read is VoidType) {
+              hasVoid = true;
+            } else if (!(read is NeverType || read is ErrorType)) {
+              hasNonVoid = true;
+            }
+            reads.push(read);
+          }
+          if (hasVoid && hasNonVoid) {
+            ctx.error(
+              "Cannot dynamically index a tuple that mixes 'void' with value elements.",
+              DiagnosticCode.TypeMismatch,
+              loc
+            );
+            return new ErrorType();
+          }
+          return createUnionType(reads, ctx, loc);
         }
       }
     }
