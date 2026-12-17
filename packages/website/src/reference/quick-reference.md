@@ -1504,17 +1504,18 @@ let n = t[0]; // 1
 let s = t[1]; // "hello"
 ```
 
-Tuple indices must be compile-time known values:
+Literal indices (`t[0]`, `t[1]`) return that position's specific type. A boxed
+tuple can also be indexed dynamically with an `i32` when its element types form
+a valid union; out-of-bounds indices throw `IndexOutOfBoundsError`:
 
 ```zena
-let t = (1, 'hello', true);
+let coords = (1.0, 2.0, 3.0);
+var i = 1;
+let y: f64 = coords[i]; // ✅ dynamic index on homogeneous tuple
 
-let first = t[0]; // ✅ Literal index
-let idx = 1; // let variable with literal initializer
-let second = t[idx]; // ✅ Compile-time known
-
-var i = 0;
-let x = t[i]; // ❌ var is not compile-time known
+let mixed = (1, 'hello');
+let first = mixed[0];   // ✅ literal index
+let bad = mixed[i];     // ❌ cannot union primitive i32 with reference String
 ```
 
 A tuple of subtypes is a subtype, element by element, and `is` and `as`
@@ -1956,7 +1957,9 @@ final class Circle extends Shape {
 
 An extension class is a typed view of an existing type, with its own methods.
 It is erased at run time, and `as` converts a value to the view at no cost.
-Its methods are called on the view, not on the underlying type:
+Its methods are called on the view, not on the underlying type. Inside a body,
+`this` has the extension class's own type; cast `this as T` to reach the
+underlying value:
 
 ```zena
 extension class Path on String {

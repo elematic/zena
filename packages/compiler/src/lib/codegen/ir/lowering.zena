@@ -21,7 +21,7 @@ import {
   Type, VoidType, NeverType, ClassType, InterfaceType, FunctionType, FieldInfo, MethodInfo, ArrayType, InlineTupleType, InlineRecordType, TypeAliasType, TupleType, RecordType, EnumType, TypeParameterType, UnionType, baseType, isVoidOrNeverType, isRefType, AnyRefType, EqRefType, arrayElementType, isSignedNarrowIntType, typeToString,
   ownershipHandleOf, OwnershipHandle, soleNonNullMember, NullType, BoolLiteralType, BooleanType, NumLiteralType, HoleType, isIntegerType, isNullableType, holdsOwner,
   typeContainsTypeParameter, representsRestricted, parseTupleIndexLiteral, sameNumericLiteralRaw,
-  refinementConditions,
+  refinementConditions, typesEqual,
 } from '../../types.zena';
 import {
   TemplateAbandon, TemplateFamilies, TemplateRecorder, internedCopy, memberProvidedIn, vtableSlotIn,
@@ -46,7 +46,7 @@ import {
   noCaptures,
 } from '../wasm-module.zena';
 import {
-  typeToValType, typeToValTypeWithSub, eraseTypeParameters, substituteTypeParamsInClassContext, substituteTypeParamsInFunctionContext, InlineLayout, inlineLayoutOf, inlineParamLayoutOf, inlineRecordParamOf, inlineRecordResultOf, getInterfaceTypeParameters, substituteTypeParamsInCodegen, nestedInlineTuple, nestedInlineRecord, nestedInlineUnion, inlineRecordUnionMembers, flattenInlineTuple, recordFieldsTuple, recordFieldNames, inlineRecordFieldsLayout, boxedRecordWithFields, boxedFieldType, pathIndex, getClosureStruct, getClosureKey, getNonNullableType, recordWasmFields, sortedOptionalNames, interfaceCallSlotName, findImplementedInterfaceType,
+  typeToValType, typeToValTypeWithSub, eraseTypeParameters, substituteTypeParamsInClassContext, substituteTypeParamsInFunctionContext, InlineLayout, inlineLayoutOf, inlineParamLayoutOf, inlineRecordParamOf, inlineRecordResultOf, getInterfaceTypeParameters, substituteTypeParamsInCodegen, nestedInlineTuple, nestedInlineRecord, nestedInlineUnion, inlineRecordUnionMembers, flattenInlineTuple, recordFieldsTuple, recordFieldNames, inlineRecordFieldsLayout, boxedRecordWithFields, boxedFieldType, pathIndex, getClosureStruct, getClosureKey, getNonNullableType, recordWasmFields, sortedOptionalNames, interfaceCallSlotName, findImplementedInterfaceType, unwrapExtensionType,
 } from '../type-mapping.zena';
 
 import { IrBody, IrOp, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag, IrSources, IrOldValue, IrMemberSite } from './ir.zena';
@@ -7621,15 +7621,30 @@ export final class FunctionLowerer {
       }
     } else if (expr is AsExpression) {
       if (mentions(expr) || mentions((expr as AsExpression).expression)) {
-        let target = this.#substitutedNodeType(expr);
-        if (atStandIns) {
-          if (!isInterface(target) &&
-              this.#cx().standInClassTest(expr.expression, expr) == null) {
-            return 'cast to a non-interface';
+        // Casting between a generic extension class and its own `on` type
+        // (e.g. `this as array<var T>` in `extension class Ends<T> on array<var T>`)
+        // is a representation identity for every specialization.
+        let srcNodeT = model.getNodeType(expr.expression);
+        let tgtNodeT = model.getNodeType(expr);
+        let srcBase = if (srcNodeT != null) baseType(unwrapAliases(srcNodeT)) else null;
+        let tgtBase = if (tgtNodeT != null) baseType(unwrapAliases(tgtNodeT)) else null;
+        let isExtReprCast = srcNodeT != null && tgtNodeT != null &&
+            model.refinementChecksOf(expr) == null &&
+            ((srcBase is ClassType && srcBase.isExtension) ||
+             (tgtBase is ClassType && tgtBase.isExtension)) &&
+            typesEqual(unwrapExtensionType(this.wasm, srcNodeT),
+                unwrapExtensionType(this.wasm, tgtNodeT));
+        if (!isExtReprCast) {
+          let target = this.#substitutedNodeType(expr);
+          if (atStandIns) {
+            if (!isInterface(target) &&
+                this.#cx().standInClassTest(expr.expression, expr) == null) {
+              return 'cast to a non-interface';
+            }
+          } else if (target == null ||
+              !(getNonNullableType(baseType(target)) is ClassType)) {
+            return 'cast to a non-class';
           }
-        } else if (target == null ||
-            !(getNonNullableType(baseType(target as Type)) is ClassType)) {
-          return 'cast to a non-class';
         }
       }
     } else if (expr is MatchExpression) {
@@ -11734,15 +11749,127 @@ export final class FunctionLowerer {
   }
 
   /**
+   * Dynamic read of a boxed tuple (`t[i]` where `i` is not a literal):
+   * dispatch over `0..N-1` with a `br_if` chain, reading each field via
+   * `struct_get` (and adapting class/sub-interface elements when the
+   * joined result is an interface), or calling `$indexOutOfBounds` when
+   * `i` is outside `0..N`.
+   */
+  #lowerDynamicTupleIndexRead(idx: IndexExpression, tupleType: TupleType,
+      receiver: i32): i32 {
+    let index = this.#lowerExpression(idx.index);
+    if (!this.#cx().reachable) {
+      return NO_VALUE;
+    }
+    if (!(this.#valueType(index) is ValTypeI32)) {
+      this.#bail('dynamic tuple index operand type');
+    }
+    let st = asWasmStruct(this.#valueType(receiver));
+    if (st == null) {
+      this.#bail('tuple receiver kind');
+    }
+    let elemCount = tupleType.elementTypes.length;
+    if (elemCount == 0) {
+      this.#bail('empty dynamic tuple index');
+    }
+    let rawResultT = this.#substitutedNodeType(idx);
+    if (rawResultT == null) {
+      this.#bail('untyped dynamic tuple index');
+    }
+    var hasNullElem = false;
+    for (let el in tupleType.elementTypes) {
+      if (isNullableType(el)) {
+        hasNullElem = true;
+      }
+    }
+    let resultType = if (idx.optional && !hasNullElem) {
+      getNonNullableType(rawResultT)
+    } else {
+      rawResultT
+    };
+    let isVoid = isVoidOrNeverType(resultType);
+    let resultVt: ValType | null = if (isVoid) {
+      null
+    } else {
+      let vt = typeToValTypeWithSub(this.wasm, resultType, this.func);
+      this.#requireSupported(vt, 'dynamic tuple index result type');
+      vt
+    };
+    let targetNonNull = getNonNullableType(baseType(unwrapAliases(resultType)));
+    let targetIface = if (targetNonNull is InterfaceType) targetNonNull else null;
+
+    let merge = this.b.newBlock();
+    let resultParam = if (resultVt != null) this.b.blockParam(merge, resultVt) else NO_VALUE;
+    let oobBlock = this.b.newBlock();
+
+    for (var k = 0; k < elemCount; k += 1) {
+      let armBlock = this.b.newBlock();
+      let nextBlock = if (k + 1 < elemCount) this.b.newBlock() else oobBlock;
+      let kConst = this.b.constI32(k, new ValTypeI32());
+      let isMatch = this.b.emit(IrOp.i32_eq, new ValTypeI32(), index, kConst);
+      this.b.brIf(isMatch, armBlock, this.#noArgs(), nextBlock, this.#noArgs());
+
+      this.b.switchTo(armBlock);
+      if (resultVt == null) {
+        this.b.br(merge, this.#noArgs());
+      } else {
+        let fieldName = i32ToString(k);
+        if (st.fieldIndexByName(fieldName) < 0) {
+          this.#bail('dynamic tuple index missing field');
+        }
+        let fieldRef = this.b.addRef(new IrRefField(st, fieldName));
+        var val = this.b.emit(IrOp.struct_get,
+            this.#fieldValType(st, fieldName), receiver, fieldRef);
+        if (targetIface != null) {
+          let elemT = tupleType.elementTypes[k];
+          let elemNullable = isNullableType(elemT);
+          let elemNonNull = getNonNullableType(baseType(unwrapAliases(elemT)));
+          if (elemNonNull is ClassType) {
+            let ct = eraseTypeParameters(this.wasm, elemNonNull) as ClassType;
+            val = if (elemNullable) this.#packInterfaceNullable(val, ct, targetIface)
+                else this.#packInterface(val, ct, targetIface);
+          } else if (elemNonNull is InterfaceType &&
+              getInterfaceKey(elemNonNull) != getInterfaceKey(targetIface)) {
+            val = if (elemNullable) this.#repackInterfaceNullable(val, elemNonNull, targetIface)
+                else this.#cx().repackInterface(val, elemNonNull, targetIface);
+          }
+        }
+        val = this.#reassertNonNull(val, resultVt);
+        val = this.#conformToSlot(val, resultVt, 'dynamic tuple index element');
+        this.b.br(merge, this.#oneArg(val));
+      }
+
+      if (k + 1 < elemCount) {
+        this.b.switchTo(nextBlock);
+      }
+    }
+
+    this.b.switchTo(oobBlock);
+    let oobFn = this.wasm.getStdlibFunc('core', '$indexOutOfBounds');
+    if (oobFn == null) {
+      this.#bail('dynamic tuple index: $indexOutOfBounds was not reached');
+    }
+    let lenVal = this.b.constI32(elemCount, new ValTypeI32());
+    this.b.callFunc(this.b.addRef(new IrRefFunc(oobFn)),
+        this.#twoValues(index, lenVal), null);
+    this.b.unreachable();
+
+    this.b.switchTo(merge);
+    this.#cx().reachable = true;
+    return resultParam;
+  }
+
+  /**
    * The receiver-value core of an index read: boxed-tuple fields,
    * array elements, then [] overloads on classes. Shared by the plain
    * path and the optional-chain hit arm.
    */
   #lowerIndexReadOn(idx: IndexExpression, selfResolved: Type,
       receiver: i32): i32 {
-    if (baseType(selfResolved) is TupleType) {
+    let selfBase = baseType(selfResolved);
+    if (selfBase is TupleType) {
       if (!(idx.index is NumberLiteral)) {
-        this.#bail('dynamic tuple index');
+        return this.#lowerDynamicTupleIndexRead(idx, selfBase, receiver);
       }
       let elemIdx = if (let (true, n) = parseTupleIndexLiteral((idx.index as NumberLiteral).raw)) n else -1;
       if (elemIdx < 0) {

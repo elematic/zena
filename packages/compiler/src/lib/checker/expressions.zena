@@ -969,29 +969,7 @@ function checkExpressionInner(
         new ErrorType()
       }
     } else {
-      // In extension classes, 'this' resolves to the underlying type, not the extension class.
-      if (cc.isExtension && cc.onType != null) {
-        let onT = cc.onType as Type;
-        var thisType = onT;
-        // The underlying value is what a body wants nearly everywhere,
-        // since the extension type carries no members of its own —
-        // `this.length` inside an extension on String is String's.
-        // But nothing reaches the extension type from that value except
-        // a cast, so where one is what's wanted and the underlying
-        // value will not do — a `this` return, most of all — hand back
-        // the extension type, which the receiver provably is. Asking
-        // for the underlying type first keeps every existing body
-        // reading `this` as the value it always was.
-        if (expectedType != null) {
-          let expected = expectedType;
-          let selfT = selfTypeOfClass(cc);
-          if (!isAssignableTo(ctx, onT, expected) &&
-              isAssignableTo(ctx, selfT, expected)) {
-            thisType = selfT;
-          }
-        }
-        thisType
-      } else if (cc.isResource) {
+      if (cc.isResource) {
         // A resource's `this` is a borrow: usable for anything a method
         // does to its own receiver, and second-class, so it cannot be
         // captured, stored or handed to something that takes ownership.
@@ -1008,6 +986,8 @@ function checkExpressionInner(
         // source has no type arguments, and everything that inspects
         // an instantiated type (an await's operand check, a call
         // binding T from the receiver) rejects it (issue #434).
+        // Extension classes take their own type too: own members resolve
+        // on `this`, and the underlying value is reached with `this as T`.
         selfTypeOfClass(cc)
       }
     }

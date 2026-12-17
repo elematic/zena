@@ -4909,16 +4909,19 @@ name, and writing it as a type is an error.
 
 ### Extension Classes
 
-Extension classes allow adding methods to existing types. This is useful for extending built-in types or types from other libraries without modifying their definition.
+Extension classes define a typed view over an existing type, erased at run time.
+Methods and operators are called on the extension type rather than on the
+underlying type.
 
 ```zena
 extension class ArrayExtensions<T> on array<T> {
-  // Add methods to array<T>
+  // Add methods to an array<T> view
   last(): T {
-    return this[this.length - 1];
+    let arr = this as array<T>;
+    return arr[arr.length - 1];
   }
 }
-````
+```
 
 - **`extension class`**: Keywords to define an extension.
 - **`on Type`**: Specifies the type being extended.
@@ -4959,24 +4962,26 @@ Rules:
 - Field initializer lists (`this.x` parameters) are not available — extension
   classes cannot declare instance fields.
 
-In a method body, `this` is the underlying value, so an extension on `String`
-reads `this.length` and hands `this` to anything taking a `String`. The
-extension type carries no members of its own, so that is what a body almost
-always wants. Where the extension type is what is wanted instead — a method
-declared to return `this`, most of all — `this` serves there too:
+In a method body, `this` has the extension class's own type — just like in an
+ordinary class — so an extension class's own getters, methods, and operators
+resolve directly on `this`, and `return this` satisfies a `: this` return. To
+reach the underlying representation, cast `this as T` (which compiles to a
+no-op):
 
 ```zena
 extension class Path on String {
   new(value: String) : super(value);
 
-  // `this` is a String here, and satisfies the `this` return.
   same(): this { return this; }
 
-  // A value that is not the receiver needs a cast, as always.
   withoutLeadingSlash(): this {
     let s = this as String;
     let cut = if (s.sliceBytes(0, 1) == '/') s.sliceBytes(1, s.length) else s;
     return cut as this;
+  }
+
+  parent(): Path {
+    return this.withoutLeadingSlash();
   }
 }
 ```
@@ -5540,34 +5545,33 @@ let t = (1, "hello");
 let n = t[0];
 ```
 
-#### Compile-Time Known Indices
+#### Tuple Indexing
 
-Tuple indices must be compile-time known values. This includes:
+Indexing a tuple with an integer literal (`t[0]`, `t[1]`) reads that exact
+position with its specific element type, and an out-of-bounds literal is a
+compile error.
 
-- **Literal numbers**: `t[0]`, `t[1]`
-- **`let` variables** initialized with number literals: `let idx = 0; t[idx]`
+A boxed tuple can also be indexed dynamically with an `i32` expression (`t[i]`)
+when all of its element types form a valid union type (for example, a
+homogeneous tuple like `(f64, f64, f64)` or a reference tuple like
+`(Dog, Cat)`). Dynamic indexing checks bounds at run time and throws
+`IndexOutOfBoundsError` if `i` is outside `0..length`:
 
 ```zena
-let t = (1, "hello", true);
+let coords = (1.0, 2.0, 3.0);
+let i = 1;
+let y: f64 = coords[i];  // ✅ 2.0 (homogeneous elements -> f64)
 
-// ✅ Literal index
-let first = t[0];
+let pets: (Dog, Cat) = (new Dog(), new Cat());
+let pet: Dog | Cat = pets[i];  // ✅ reference union
 
-// ✅ let variable with literal initializer
-let idx = 1;
-let second = t[idx];
-
-// ❌ var variables are not compile-time known
-var i = 0;
-let x = t[i];  // Error: Tuple index must be a compile-time known value
-
-// ❌ Parameters are not compile-time known
-let getElement = (t: (i32, String), idx: i32) => t[idx];  // Error
+let mixed = (1, "hello");
+let first: i32 = mixed[0];     // ✅ literal index
+let bad = mixed[i];            // ❌ Error: Union types cannot mix primitive types with reference types
 ```
 
-This restriction exists because tuples have a fixed structure where each
-position may have a different type. The compiler must know the index at
-compile time to determine the result type.
+An `inline` tuple's positions are separate stack values rather than struct
+fields, so an inline tuple can only be indexed with an integer literal.
 
 #### Tuple Subtyping
 
@@ -7541,3 +7545,4 @@ class Point {
 let p = new Point(10, 20);
 let {x, y} = p;
 ```
+````

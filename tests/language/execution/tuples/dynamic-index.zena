@@ -1,0 +1,85 @@
+// @mode: run
+// @result: 1
+
+// Dynamic indexing on boxed tuples: homogeneous primitives, reference
+// unions, interface-folded elements, optional chaining, and bounds checks.
+
+interface Named {
+  name(): String;
+}
+
+class Dog implements Named {
+  name(): String { return 'dog'; }
+}
+
+class Cat implements Named {
+  name(): String { return 'cat'; }
+}
+
+function getF64(t: (f64, f64, f64), i: i32): f64 {
+  return t[i];
+}
+
+function getUnion(t: (Dog, Cat), i: i32): Dog | Cat {
+  return t[i];
+}
+
+function getNamed(t: (Dog, Named), i: i32): Named {
+  return t[i];
+}
+
+function getMaybe(t: (String, null), i: i32): String | null {
+  return t[i];
+}
+
+function getOptional(t: (i32, i32) | null, i: i32): i32 {
+  return t?[i] ?? -1;
+}
+
+export function main(): i32 {
+  let coords = (1.5, 2.5, 3.5);
+  if (getF64(coords, 0) != 1.5) { return 10; }
+  if (getF64(coords, 1) != 2.5) { return 11; }
+  if (getF64(coords, 2) != 3.5) { return 12; }
+
+  let pets = (new Dog(), new Cat());
+  let p0 = getUnion(pets, 0);
+  let p1 = getUnion(pets, 1);
+  if (!(p0 is Dog) || !(p1 is Cat)) { return 13; }
+
+  let namedTuple: (Dog, Named) = (new Dog(), new Cat());
+  if (getNamed(namedTuple, 0).name() != 'dog') { return 14; }
+  if (getNamed(namedTuple, 1).name() != 'cat') { return 15; }
+
+  let maybe: (String, null) = ('hi', null);
+  if (getMaybe(maybe, 0) != 'hi') { return 16; }
+  if (getMaybe(maybe, 1) != null) { return 17; }
+
+  if (getOptional((10, 20), 1) != 20) { return 18; }
+  if (getOptional(null, 0) != -1) { return 19; }
+
+  // Out-of-bounds throws IndexOutOfBoundsError.
+  var caughtNeg = false;
+  try {
+    getF64(coords, -1);
+  } catch (e) {
+    if (e is IndexOutOfBoundsError) {
+      let oob = e as IndexOutOfBoundsError;
+      caughtNeg = oob.index == -1 && oob.length == 3;
+    }
+  }
+  if (!caughtNeg) { return 20; }
+
+  var caughtHigh = false;
+  try {
+    getF64(coords, 3);
+  } catch (e) {
+    if (e is IndexOutOfBoundsError) {
+      let oob = e as IndexOutOfBoundsError;
+      caughtHigh = oob.index == 3 && oob.length == 3;
+    }
+  }
+  if (!caughtHigh) { return 21; }
+
+  return 1;
+}

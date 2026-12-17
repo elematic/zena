@@ -1565,6 +1565,37 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     }
   }
 
+  /**
+   * What a dynamic boxed-tuple index `t[i]` needs at this specialization:
+   * `$indexOutOfBounds` for the bounds-check trap path, plus any interface
+   * packing pair when a class element is folded into an interface result.
+   */
+  noteDynamicTupleIndex(idx: IndexExpression, model: SemanticModel,
+      resolveType: (t: Type) => Type): void {
+    if (idx.index is NumberLiteral) { return; }
+    let objT = model.getNodeType(idx.object);
+    if (objT == null) { return; }
+    let resolvedObj = resolveType(objT);
+    let baseObj = baseType(unwrapAliases(
+        if (idx.optional) getNonNullableType(resolvedObj) else resolvedObj));
+    if (!(baseObj is TupleType)) { return; }
+    this.queueStdlibFunction('core', '$indexOutOfBounds');
+    let resT = model.getNodeType(idx);
+    if (resT == null) { return; }
+    let targetNonNull = getNonNullableType(baseType(unwrapAliases(resolveType(resT))));
+    if (targetNonNull is InterfaceType) {
+      for (let el in baseObj.elementTypes) {
+        let elemNonNull = getNonNullableType(baseType(unwrapAliases(resolveType(el))));
+        if (elemNonNull is ClassType) {
+          this.pass.demandPackPair(elemNonNull, targetNonNull);
+        } else if (elemNonNull is InterfaceType) {
+          this.pass.typeLowerer.discoverType(elemNonNull, model);
+          this.pass.typeLowerer.discoverType(targetNonNull, model);
+        }
+      }
+    }
+  }
+
   registerLiterals(root: Node): void {
     // A body is walked once for each specialization that reaches it,
     // and its literals are the same every time. The payloads are
@@ -1688,6 +1719,9 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
       if (n is AssignmentExpression) {
         this.noteScopedFieldStore(n, model, resolveType);
+      }
+      if (n is IndexExpression) {
+        this.noteDynamicTupleIndex(n, model, resolveType);
       }
       // A `for await`'s Pending arm is a node-level fact too: the
       // records say a body iterates, and nothing about what future
@@ -3475,6 +3509,9 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
       if (n is AssignmentExpression) {
         this.noteScopedFieldStore(n, model, resolveType);
+      }
+      if (n is IndexExpression) {
+        this.noteDynamicTupleIndex(n, model, resolveType);
       }
       if (n is BinaryExpression) {
         this.noteEqualityUse(n, model, resolveType);
