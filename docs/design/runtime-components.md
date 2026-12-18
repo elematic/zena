@@ -138,15 +138,15 @@ extension's free functions with the same parameters after `self` and
 the same results. The object serving an extension comes from the
 program's plugin object for that extension, below; every call from
 that extension lands on it. In Zena the resource is an exported
-`Disposable` class, as any exported resource is written:
+`resource class`, as any exported resource is written:
 
 ```zena
-export class Storage implements Disposable {
+export resource class Storage {
   #account: Account;
   new(account: Account) : #account = account;
   get(key: String): Option<FixedArray<u8>> { ... }
   put(key: String, value: FixedArray<u8>): void { ... }
-  [Disposable.dispose](): void {}
+  [Disposable.dispose](this: Own<this>): void {}
 }
 ```
 
@@ -177,15 +177,18 @@ first time it calls on any served interface, and each vendor once, so
 the objects are the extension's identity:
 
 ```zena
-export class WriteHook implements Disposable {
+export resource class WriteHook {
   #account: Account;
   new(account: Account) : #account = account;
-  storage(): Storage { return new Storage(this.#account); }
-  callbacks(): Callbacks { return new Callbacks(this.#account); }
-  [Disposable.dispose](): void {}
+  storage(): Own<Storage> { return new Storage(this.#account); }
+  callbacks(): Own<Callbacks> { return new Callbacks(this.#account); }
+  [Disposable.dispose](this: Own<this>): void {}
 }
 
-let ext = await loadExtension(path, bindings, {plugin: new WriteHook(account), kind: 'write-hook'});
+let ext = await loadExtension(path, bindings, {
+  plugin: plugin(new WriteHook(account)),
+  kind: 'write-hook',
+});
 ```
 
 The `create` static is the only way the runtime can be handed the
@@ -517,10 +520,12 @@ export type LoadOptions = {
   memoryLimit?: i64,
   callTimeout?: Duration,
   debug?: boolean,
-  /** The program's object for the extension, and the kind it is of. */
-  plugin?: anyref,
+  /** The program's plugin resource handle (`plugin(new MyPlugin(...))`), and its kind. */
+  plugin?: PluginHandle,
   kind?: String,
 };
+
+export function plugin<T extends Resource>(value: Own<T>): PluginHandle;
 
 /** A loaded extension; `handle` is what `attach` takes. */
 export final class Extension implements Disposable {
