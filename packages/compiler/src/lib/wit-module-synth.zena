@@ -83,7 +83,7 @@ import {
   componentEntrySpecifierFor, componentExportSuffix, resourceWrapperBase,
   mainWrapperResultOf, mainWrapperAbiImports, hasAsyncMain, renderMainWrapper,
   renderWrapperHeader, exportedFunctionIsAsync, classHasStatic,
-  componentSyncExportSuffix
+  classDeclaredNonResource, componentSyncExportSuffix
 } from './component-entry.zena';
 import { zena, emit, ZenaTemplate } from './code-template.zena';
 
@@ -141,34 +141,17 @@ var selfSpecifier = "";
 var currentSpecifier = "";
 
 /**
- * The interfaces whose resources render as `resource class` — an
- * `own` is `Own<T>`, released at scope exit unless moved, a `borrow`
- * is `Borrow<T>`, and a use after a move is a compile error — rather
- * than as a `Disposable` class with a runtime moved flag that the
- * program must `using` or dispose by hand. Every interface should be
- * here; the list exists because the switch changes every signature a
- * consumer sees, so it moves one interface at a time, as its
- * consumers in the standard library and the packages migrate
- * (docs/design/component-model.md, Part 6). An interface whose
- * consumer the checked-in bootstrap compiles (`wasi:filesystem`, through
- * `zena:fs` in the compiler's own closure) can only join after a
- * reseed carries this rendering. Keyed by the specifier without its
- * version, the form `currentSpecifier` carries.
+ * Whether an imported WIT interface's resources render as `resource class`
+ * (`Own<T>` / `Borrow<T>` / `Unmanaged<T>`, released at scope exit unless
+ * moved, checked for use after move) rather than the legacy `Disposable`
+ * wrapper with a runtime `#dropped` flag.
+ *
+ * Defaults to `true` for all WIT interfaces (including third-party and user
+ * packages). Only `zenafx:host/*` remains temporarily on the legacy path
+ * while `packages/zenafx-ui` migrates its `Node` handles (#1752).
  */
-let ownedResourceSpecifiers = [
-  'zena:host/process', 'zena:host/wasm', 'zena:wasm/run',
-  'zena:wasm/run-interactive', 'zena:wasm/vfs', 'wasi:filesystem/types',
-  'wasi:http/types', 'zena:host/http-server', 'zena:host/terminal'
-];
-
 function rendersAsResourceClass(specifier: String): boolean {
-  if (specifier.startsWith('wasm:js/')) {
-    return true;
-  }
-  for (let s in ownedResourceSpecifiers) {
-    if (s == specifier) { return true; }
-  }
-  return false;
+  return !specifier.startsWith('zenafx:host/');
 }
 
 /** The `zena:core` import line for the handle spellings a module used,
@@ -179,6 +162,8 @@ function handleImports(uses: SynthUses) {
   if (uses.borrowHandle) { names.push("Borrow"); }
   if (uses.unmanagedHandle) { names.push("Unmanaged"); }
   if (uses.disown) { names.push("disown"); }
+  if (uses.adopt) { names.push("adopt"); }
+  if (uses.withBorrow) { names.push("withBorrow"); }
   if (names.length == 0) {
     return "";
   }
@@ -667,9 +652,10 @@ function classifyNamed(name: String, ifaceItems: GrowableArray<InterfaceItem>): 
         ty.resourceName = name;
         let qualified = exportedQualifiedOf(currentSpecifier);
         if (qualified != "") {
-          // The program's own: its class comes from the entry, not
-          // from a synthesized module.
+          // The program's own: its `resource class` comes from the entry,
+          // not from a synthesized module.
           ty.isProgram = true;
+          ty.ownedClass = true;
           noteProgramResource(ty.typeName, name, qualified);
           return ty;
         }
@@ -893,6 +879,9 @@ final class SynthUses {
   var borrowHandle = false;
   var unmanagedHandle = false;
   var disown = false;
+  var adopt = false;
+  var withBorrow = false;
+  var future = false;
   /** Whether generated code parks on `awaitWaitable`. */
   var awaitWaitable = false;
   /** Whether a bare result arm rendered — pulls in the `witUnit`
@@ -1053,13 +1042,13 @@ function zenaTypeOf(ty: Ty, uses: SynthUses): String {
     return `Future<${futurePayloadZenaType(ty.children[0], uses)}>`;
   }
   if (ty.kind == TyKind.ResourceH && ty.ownedClass) {
-    if (ty.isBorrow) {
-      uses.borrowHandle = true;
-      return `Borrow<${ty.typeName}>`;
-    }
     if (ty.inAggregate) {
       uses.unmanagedHandle = true;
       return `Unmanaged<${ty.typeName}>`;
+    }
+    if (ty.isBorrow) {
+      uses.borrowHandle = true;
+      return `Borrow<${ty.typeName}>`;
     }
     uses.ownHandle = true;
     return `Own<${ty.typeName}>`;
@@ -1238,7 +1227,12 @@ function liftExprOf(ty: Ty, ptrExpr: String, uses: SynthUses) {
     uses.useAbi("loadI32");
     if (ty.isProgram) {
       let helper = if (ty.isBorrow) "At" else "Take";
-      return `${camelName(ty.resourceName)}${helper}(loadI32(${ptrExpr}))`;
+      let expr = `${camelName(ty.resourceName)}${helper}(loadI32(${ptrExpr}))`;
+      if (!ty.isBorrow && ty.inAggregate) {
+        uses.disown = true;
+        return `disown(${expr})`;
+      }
+      return expr;
     }
     return liftedHandle(ty, `loadI32(${ptrExpr})`, uses);
   }
@@ -1508,8 +1502,14 @@ function lowerMemStmts(ty: Ty, value: String, ptrExpr: String,
   if (ty.kind == TyKind.ResourceH && ty.isProgram) {
     uses.useAbi("storeI32");
     let prefix = camelName(ty.resourceName);
+    let regArg = if (ty.inAggregate) {
+      uses.adopt = true;
+      `adopt(${value})`
+    } else {
+      value
+    };
     return zena`
-      storeI32(${ptrExpr}, ${prefix}New_raw(${prefix}Register(${value})));
+      storeI32(${ptrExpr}, ${prefix}New_raw(${prefix}Register(${regArg})));
     `;
   }
   if (ty.kind == TyKind.ResourceH) {
@@ -1794,8 +1794,14 @@ function lowerFlatStmts(sb: StringBuilder, ty: Ty, value: String,
     // An own of the program's resource leaves as a fresh handle over
     // the instance's representation.
     let prefix = camelName(ty.resourceName);
+    let regArg = if (ty.inAggregate) {
+      uses.adopt = true;
+      `adopt(${value})`
+    } else {
+      value
+    };
     writeSlot(sb, indent, slots[base], base,
-        `${prefix}New_raw(${prefix}Register(${value}))`, "i32");
+        `${prefix}New_raw(${prefix}Register(${regArg}))`, "i32");
     return 1;
   }
   if (ty.kind == TyKind.ResourceH) {
@@ -2109,7 +2115,12 @@ function liftFlatExpr(ty: Ty, slotTypes: GrowableArray<String>,
       // An own arrives as a handle the caller gave up: the instance
       // is taken back out of the table.
       let helper = if (ty.isBorrow) "At" else "Take";
-      return `${camelName(ty.resourceName)}${helper}(${slot(base, "i32")})`;
+      let expr = `${camelName(ty.resourceName)}${helper}(${slot(base, "i32")})`;
+      if (!ty.isBorrow && ty.inAggregate) {
+        uses.disown = true;
+        return `disown(${expr})`;
+      }
+      return expr;
     }
     // An owned handle: the wrapper's class around it, which the
     // program then owns and disposes. A borrow is refused before this.
@@ -3285,7 +3296,19 @@ function drainHelpers(body: StringBuilder, uses: SynthUses,
 function emitProgramResourceTables(body: StringBuilder,
     uses: SynthUses) {
   for (let r in programResources) {
+    let entry = currentEntryAst;
+    if (entry != null && classDeclaredNonResource(entry, r.className)) {
+      throw new Error(
+        `Exported WIT resource '${r.witName}' must be backed by a ` +
+        `'resource class', but '${r.className}' is not declared with ` +
+        `'resource'.`
+      );
+    }
     uses.array = true;
+    uses.ownHandle = true;
+    uses.unmanagedHandle = true;
+    uses.disown = true;
+    uses.adopt = true;
     let prefix = camelName(r.witName);
     let table = `${prefix}Table`;
     body.append("\n");
@@ -3293,35 +3316,36 @@ function emitProgramResourceTables(body: StringBuilder,
       /** The program's ${r.className} instances behind WIT resource
        * ${r.witName}, by representation, and the slots freed by the
        * destructor. */
-      let ${table} = new Array<${r.className} | null>();
+      let ${table} = new Array<Unmanaged<${r.className}> | null>();
       let ${prefix}Free = new Array<i32>();
-      function ${prefix}Register(value: ${r.className}): i32 {
+      function ${prefix}Register(value: Own<${r.className}>): i32 {
+        let raw = disown(value);
         if (${prefix}Free.length > 0) {
           let rep = ${prefix}Free.pop();
-          ${table}[rep] = value;
+          ${table}[rep] = raw;
           return rep;
         }
-        ${table}.push(value);
+        ${table}.push(raw);
         return ${table}.length - 1;
       }
-      function ${prefix}At(rep: i32): ${r.className} {
-        return ${table}[rep] as ${r.className};
+      function ${prefix}At(rep: i32): Unmanaged<${r.className}> {
+        return ${table}[rep] as Unmanaged<${r.className}>;
       }
       /** An own handle arriving: the caller gave the instance up, so it
-       * leaves the table and goes to the program as the class. The
-       * handle is dropped, which reaches the destructor below with the
+       * leaves the table and goes to the program as \`Own<${r.className}>\`.
+       * The handle is dropped, which reaches the destructor below with the
        * slot already cleared, so nothing is disposed. */
-      function ${prefix}Take(handle: i32): ${r.className} {
+      function ${prefix}Take(handle: i32): Own<${r.className}> {
         let rep = ${prefix}Rep_raw(handle);
-        let value = ${table}[rep] as ${r.className};
+        let value = ${table}[rep] as Unmanaged<${r.className}>;
         ${table}[rep] = null;
         ${prefix}Drop_raw(handle);
         ${prefix}Free.push(rep);
-        return value;
+        return adopt(value);
       }
       /** The destructor: the host calls it when the last handle over
        * the instance at rep is dropped, from whichever component held
-       * it. The class is a Disposable, and this is its dispose. */
+       * it. Adopts the disowned instance and disposes it. */
       export function ${prefix}__dtor(rep: i32): void {
         let value = ${table}[rep];
         if (value == null) {
@@ -3329,7 +3353,7 @@ function emitProgramResourceTables(body: StringBuilder,
         }
         ${table}[rep] = null;
         ${prefix}Free.push(rep);
-        (value as ${r.className}).[Disposable.dispose]();
+        adopt(value).[Disposable.dispose]();
       }
       @external("canon", "resource.new#${r.qualified}#${r.witName}", "resource:${r.qualified}#${r.witName}")
       declare function ${prefix}New_raw(rep: i32): i32;
@@ -4415,23 +4439,17 @@ export function synthesizeExportWrapper(
         // the object the program registered under the token when it
         // loaded the extension (zena:extensions, `claimPlugin`).
         uses.plugin = true;
-        uses.error = true;
+        uses.ownHandle = true;
         let fn = `${target.className}__create`;
         target.calleeOverride = fn;
         body.append("\n");
         body.append("/** The plugin kind's create: the object the program registered under\n");
         body.append(" * `token` when it loaded the extension, which must be a ")
             .append(target.className).append(". */\n");
-        body.append("function ").append(fn).append("(token: u32): ")
-            .append(target.className).append(" {\n");
-        body.append("  let object = claimPlugin(token);\n");
-        body.append("  if (object is ").append(target.className).append(") {\n");
-        body.append("    return object;\n");
-        body.append("  }\n");
-        body.append("  throw new Error(if (object == null) ")
-            .append("`no plugin object was registered under token ${token}`")
-            .append(" else `the plugin object registered under token ${token} is not a ")
-            .append(target.className).append("`);\n");
+        body.append("function ").append(fn).append("(token: u32): Own<")
+            .append(target.className).append("> {\n");
+        body.append("  return takePlugin<").append(target.className)
+            .append(">(token, '").append(target.className).append("');\n");
         body.append("}\n");
       }
     } else {
@@ -4463,7 +4481,10 @@ export function synthesizeExportWrapper(
   }
   sb.append(" } from '").append(specifier).append("';\n");
   if (uses.plugin) {
-    sb.append("import { claimPlugin } from 'zena:extensions';\n");
+    sb.append("import { takePlugin } from 'zena:extensions';\n");
+  }
+  if (uses.future) {
+    sb.append("import { Future } from 'zena:async';\n");
   }
   if (uses.option) {
     sb.append("import { Option } from 'zena:core';\n");
@@ -4645,7 +4666,23 @@ final class WrapperParams {
   rawSig = new StringBuilder();
   liftStmts = new StringBuilder();
   callArgs = new StringBuilder();
+  /** Parameter indices that are top-level borrows of a program resource,
+   * bound as `bK: Unmanaged<R>` in `liftStmts` and passed via `withBorrow`. */
+  borrowParams = new GrowableArray<i32>();
+}
 
+function wrapCallWithBorrows(callExpr: String, borrowParams: GrowableArray<i32>,
+    uses: SynthUses) {
+  if (borrowParams.length == 0) {
+    return callExpr;
+  }
+  uses.withBorrow = true;
+  var expr = callExpr;
+  for (var i = borrowParams.length - 1; i >= 0; i -= 1) {
+    let k = i32ToString(borrowParams[i]);
+    expr = `withBorrow(b${k}, (v${k}) => ${expr})`;
+  }
+  return expr;
 }
 
 function renderWrapperParams(target: ExportTarget, func: Func,
@@ -4713,7 +4750,12 @@ function renderWrapperParams(target: ExportTarget, func: Func,
       let ty = tys[i];
       offset = alignTo(offset, ty.align);
       let at = if (offset == 0) "args" else "args + " + i32ToString(offset);
-      liftStmts.append("  let v").append(i32ToString(i)).append(" = ")
+      let isProgramBorrow = ty.kind == TyKind.ResourceH && ty.isProgram && ty.isBorrow;
+      if (isProgramBorrow) {
+        out.borrowParams.push(i);
+      }
+      let varPrefix = if (isProgramBorrow) "b" else "v";
+      liftStmts.append("  let ").append(varPrefix).append(i32ToString(i)).append(" = ")
           .append(liftExprOf(ty, at, uses)).append(";\n");
       offset += ty.size;
     }
@@ -4757,7 +4799,12 @@ function renderWrapperParams(target: ExportTarget, func: Func,
       if (j > 0) { rawSig.append(", "); }
       rawSig.append(name).append(": ").append(slotTypes[j]);
     }
-    liftStmts.append("  let v").append(k).append(" = ")
+    let isProgramBorrow = ty.kind == TyKind.ResourceH && ty.isProgram && ty.isBorrow;
+    if (isProgramBorrow) {
+      out.borrowParams.push(i);
+    }
+    let varPrefix = if (isProgramBorrow) "b" else "v";
+    liftStmts.append("  let ").append(varPrefix).append(k).append(" = ")
         .append(liftFlatExpr(ty, slotTypes, names, 0, uses)).append(";\n");
   }
   return out;
@@ -4810,6 +4857,8 @@ function renderSyncExportWrapper(sb: StringBuilder, target: ExportTarget,
     throw refuse("the result", pumped);
   }
   let params = renderWrapperParams(target, func, items, uses);
+  let invoke = wrapCallWithBorrows(
+      `${callee}(${params.callArgs.toString()})`, params.borrowParams, uses);
   let result = func.result;
   // A constructor's result is implicit: an own of the resource.
   var resultTyOpt = target.implicitResult;
@@ -4821,8 +4870,7 @@ function renderSyncExportWrapper(sb: StringBuilder, target: ExportTarget,
         .append(componentSyncExportSuffix).append("(")
         .append(params.rawSig.toString()).append("): void {\n");
     sb.append(params.liftStmts.toString());
-    sb.append("  ").append(callee).append("(")
-        .append(params.callArgs.toString()).append(");\n}\n");
+    sb.append("  ").append(invoke).append(";\n}\n");
     return;
   }
   let resultTy = resultTyOpt;
@@ -4848,8 +4896,7 @@ function renderSyncExportWrapper(sb: StringBuilder, target: ExportTarget,
         .append(params.rawSig.toString()).append("): ")
         .append(slotTypes[0]).append(" {\n");
     sb.append(params.liftStmts.toString());
-    sb.append("  let value = ").append(callee).append("(")
-        .append(params.callArgs.toString()).append(");\n");
+    sb.append("  let value = ").append(invoke).append(";\n");
     let zero = if (slotTypes[0] == "f32" || slotTypes[0] == "f64") "0.0"
         else "0";
     sb.append("  var s0: ").append(slotTypes[0]).append(" = ")
@@ -4871,8 +4918,7 @@ function renderSyncExportWrapper(sb: StringBuilder, target: ExportTarget,
       .append(componentSyncExportSuffix).append("(")
       .append(params.rawSig.toString()).append("): i32 {\n");
   sb.append(params.liftStmts.toString());
-  sb.append("  let value = ").append(callee).append("(")
-      .append(params.callArgs.toString()).append(");\n");
+  sb.append("  let value = ").append(invoke).append(";\n");
   sb.append("  let m0 = stagedMark();\n");
   sb.append("  let ret = stageBuffer(")
       .append(i32ToString(resultTy.size)).append(");\n");
@@ -4950,6 +4996,27 @@ function renderExportWrapper(sb: StringBuilder, target: ExportTarget,
     sb.append("): void;\n\n");
   }
 
+  let invoke = wrapCallWithBorrows(
+      `${callee}(${callArgs.toString()})`, params.borrowParams, uses);
+  let directOwnReturn = hasResult && resultTy.kind == TyKind.ResourceH &&
+      resultTy.ownedClass && !resultTy.isBorrow && !resultTy.inAggregate;
+  if (directOwnReturn) {
+    // An async export returning `Own<R>` directly cannot pass the affine
+    // owner through `finishTask`'s pending-return closure; lower it to its
+    // `i32` wire handle right after `await` in an async adapter instead.
+    uses.future = true;
+    let lowerFn = `${base}_lowerOwn`;
+    let handleExpr = if (resultTy.isProgram) {
+      let prefix = camelName(resultTy.resourceName);
+      `${prefix}New_raw(${prefix}Register(value))`
+    } else {
+      loweredHandle(resultTy, "value", uses)
+    };
+    sb.append("async function ").append(lowerFn).append("(f: Future<")
+        .append(zenaResult).append(">): Future<i32> {\n")
+        .append("  let value = await f;\n")
+        .append("  return ").append(handleExpr).append(";\n}\n\n");
+  }
   sb.append("export function ").append(base)
       .append(componentExportSuffix).append("(").append(rawSig.toString())
       .append("): void {\n");
@@ -4967,18 +5034,23 @@ function renderExportWrapper(sb: StringBuilder, target: ExportTarget,
             target.member);
     if (isAsyncCallee) {
       uses.useAbi("finishVoidTask");
-      sb.append("  finishVoidTask(").append(callee).append("(")
-          .append(callArgs.toString()).append("));\n}\n");
+      sb.append("  finishVoidTask(").append(invoke).append(");\n}\n");
     } else {
-      sb.append("  ").append(callee).append("(").append(callArgs.toString())
-          .append(");\n}\n");
+      sb.append("  ").append(invoke).append(";\n}\n");
     }
     return;
   }
   uses.useAbi("finishTask");
+  if (directOwnReturn) {
+    sb.append("  finishTask<i32>(").append(base).append("_lowerOwn(")
+        .append(invoke).append("), (s0: i32): void => {\n")
+        .append("    taskReturn").append(pascalName(base)).append("(s0);\n")
+        .append("  });\n}\n");
+    return;
+  }
   sb.append("  finishTask<").append(zenaResult).append(">(")
-      .append(callee).append("(").append(callArgs.toString())
-      .append("), (value: ").append(zenaResult).append("): void => {\n");
+      .append(invoke)
+      .append(", (value: ").append(zenaResult).append("): void => {\n");
   let staging = mayStage(resultTy);
   if (staging) {
     // Staged until the return has consumed them: `task.return` lifts

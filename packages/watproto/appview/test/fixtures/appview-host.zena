@@ -1,8 +1,8 @@
 // Host component exercising compiled appview-indexer, appview-xrpc, and
 // appview-deriver Wasm plugins via `zena:extensions` against `Pds` + `AppViewHost`.
 import {Future} from 'zena:async';
-import {Disposable, Option, Result, join, none, some, unit} from 'zena:core';
-import {Extension, fromProgram, loadExtension} from 'zena:extensions';
+import {Disposable, Option, Own, Result, join, none, some, unit} from 'zena:core';
+import {Extension, fromProgram, loadExtension, plugin} from 'zena:extensions';
 import {KeyType} from 'atproto/didkey';
 import {StringValue, newMap} from 'atproto/data';
 import {Pds} from 'pds/pds';
@@ -24,7 +24,7 @@ import {DerivedArtifact} from '../../src/cache.zena';
 import {AppViewHost} from '../../src/host.zena';
 import {IndexRow, IndexStore as HostIndexStore, MemoryIndexStore} from '../../src/store.zena';
 
-export class IndexStore implements Disposable {
+export resource class IndexStore {
   #store: HostIndexStore;
 
   new(store: HostIndexStore) : #store = store;
@@ -60,10 +60,10 @@ export class IndexStore implements Disposable {
     return (true, (out, nextOpt));
   }
 
-  [Disposable.dispose](): void {}
+  [Disposable.dispose](this: Own<this>): void {}
 }
 
-export class RepoRead implements Disposable {
+export resource class RepoRead {
   #host: AppViewHost;
 
   new(host: AppViewHost) : #host = host;
@@ -96,53 +96,53 @@ export class RepoRead implements Disposable {
     return (true, some(new WitBlobData(blob.mimeType, blob.bytes)));
   }
 
-  [Disposable.dispose](): void {}
+  [Disposable.dispose](this: Own<this>): void {}
 }
 
-export class AppviewIndexer implements Disposable {
+export resource class AppviewIndexer {
   #host: AppViewHost;
   #namespace: String;
 
   new(host: AppViewHost, namespace: String) : #host = host, #namespace = namespace;
 
-  indexStore(): IndexStore {
+  indexStore(): Own<IndexStore> {
     return new IndexStore(this.#host.scopedStore(this.#namespace));
   }
 
-  repoRead(): RepoRead {
+  repoRead(): Own<RepoRead> {
     return new RepoRead(this.#host);
   }
 
-  [Disposable.dispose](): void {}
+  [Disposable.dispose](this: Own<this>): void {}
 }
 
-export class AppviewXrpc implements Disposable {
+export resource class AppviewXrpc {
   #host: AppViewHost;
   #namespace: String;
 
   new(host: AppViewHost, namespace: String) : #host = host, #namespace = namespace;
 
-  indexStore(): IndexStore {
+  indexStore(): Own<IndexStore> {
     return new IndexStore(this.#host.scopedStore(this.#namespace));
   }
 
-  repoRead(): RepoRead {
+  repoRead(): Own<RepoRead> {
     return new RepoRead(this.#host);
   }
 
-  [Disposable.dispose](): void {}
+  [Disposable.dispose](this: Own<this>): void {}
 }
 
-export class AppviewDeriver implements Disposable {
+export resource class AppviewDeriver {
   #host: AppViewHost;
 
   new(host: AppViewHost) : #host = host;
 
-  repoRead(): RepoRead {
+  repoRead(): Own<RepoRead> {
     return new RepoRead(this.#host);
   }
 
-  [Disposable.dispose](): void {}
+  [Disposable.dispose](this: Own<this>): void {}
 }
 
 let fixtures = 'packages/watproto/appview/test/fixtures';
@@ -166,7 +166,7 @@ export async function main(): Future<void> {
     fromProgram('watproto:appview/repo-read@0.1.0'),
   ];
   let idxLoaded = await loadExtension(`${fixtures}/sample-indexer.wasm`, bindings, {
-    plugin: new AppviewIndexer(host, 'lattice-reg'),
+    plugin: plugin(new AppviewIndexer(host, 'lattice-reg')),
     kind: 'appview-indexer',
   });
   if (idxLoaded is (false, String)) {
@@ -174,7 +174,7 @@ export async function main(): Future<void> {
     return;
   }
   let xrpcLoaded = await loadExtension(`${fixtures}/sample-xrpc.wasm`, bindings, {
-    plugin: new AppviewXrpc(host, 'lattice-reg'),
+    plugin: plugin(new AppviewXrpc(host, 'lattice-reg')),
     kind: 'appview-xrpc',
   });
   if (xrpcLoaded is (false, String)) {
@@ -185,7 +185,7 @@ export async function main(): Future<void> {
     `${fixtures}/sample-deriver.wasm`,
     [fromProgram('watproto:appview/repo-read@0.1.0')],
     {
-      plugin: new AppviewDeriver(host),
+      plugin: plugin(new AppviewDeriver(host)),
       kind: 'appview-deriver',
     }
   );
