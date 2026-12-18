@@ -17,7 +17,7 @@ checkout of the Zena repository the command is `./target/release/zena`.
 | `zena build file.zena -o out.wasm`       | Compile (`-o out.wat` writes text; `-t` picks the target), or `zena build [target]` for zebra build targets |
 | `zena check [paths]`                     | Type-check files or directories without emitting. With no path, the current package. `-t`, `--time`         |
 | `zena test [paths] [-f substring]`       | Run `*_test.zena` files in parallel. With no path, the package's tests                                      |
-| `zena verify [paths]`                    | Ask the static verifier whether `ensures` and `invariant` clauses can fail. With no path, the package       |
+| `zena check --verify [paths]`            | Ask the static verifier whether `ensures` and `invariant` clauses can fail. With no path, the package       |
 | `zena fmt -w files` / `zena fmt --check` | Format in place, or list files that are not formatted. Read its diff: see "Formatting"                      |
 | `zena lint paths` / `zena lint --fix`    | Report idiom findings as `path:line:column: message [rule]`, or rewrite. `--list-rules` lists them          |
 | `zena doc dir [-o api.json]`             | A package's public API as JSON                                                                              |

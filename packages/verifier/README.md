@@ -33,7 +33,7 @@ midpoint: 'ensures (lo <= result && result <= hi)' is proved.
 ## Running it
 
 ```sh
-zena verify path/to/file.zena
+zena check --verify path/to/file.zena
 ```
 
 ```
@@ -48,7 +48,7 @@ member written in them, whether anything calls it or not.
 With no paths it verifies the package it is run in:
 
 ```sh
-cd packages/router && zena verify
+cd packages/router && zena check --verify
 ```
 
 That compile starts from the package's public API: the libraries its
@@ -355,7 +355,7 @@ export function quarter(n: i32): i32
   ```
 
   Such a proof rests on the body of `double`. An edit to that body can
-  undo the proof, and `zena verify` then reports the clause of
+  undo the proof, and `zena check --verify` then reports the clause of
   `doubleOfThree` as not proved.
 
   The verifier may read a callee's body when all of these hold:
@@ -365,7 +365,7 @@ export function quarter(n: i32): i32
     method that a subclass overrides are known by the method's clauses
     alone, and a call of a function value by nothing.
   - The function is in a file being verified: one of the files that
-    `zena verify` was given, or with no paths a file of the package it
+    `zena check --verify` was given, or with no paths a file of the package it
     is run in. So the verifier does not read the body of a function of
     another package. That package may change the body in a release
     that changes none of the function's clauses, and a proof here must
@@ -630,7 +630,7 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
 
   The verifier reads a constructor only for a clause that it cannot
   prove from the constructor's `ensures` clauses, and only at the
-  `new` expressions whose objects the clause uses. `zena verify
+  `new` expressions whose objects the clause uses. `zena check --verify
 --verbose` then names the constructor after "is proved":
 
   ```text
@@ -638,7 +638,7 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   ```
 
   Such a proof rests on the constructor's body. An edit to the body
-  can undo the proof, and `zena verify` then reports the clause of
+  can undo the proof, and `zena check --verify` then reports the clause of
   `six` as not proved.
 
   The function that the compiler makes for a subclass's constructor
@@ -656,7 +656,7 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   and a method `reading()` that returns `this.level`, and `Raised`
   extends `Floor` with `new(start: i32) : super(start) {}`. The
   function `raisedIsThree` returns `new Raised(3).reading()` and has
-  `ensures (result == 3)`. `zena verify --verbose` prints:
+  `ensures (result == 3)`. `zena check --verify --verbose` prints:
 
   ```text
   raisedIsThree: 'ensures (result == 3)' is proved. The proof read the body of 'Raised.<constructor>', 'Floor.<ctor-init>', 'Floor.<ctor-body>' and 'Floor.reading'.
@@ -746,7 +746,7 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   initializer is known by what its callee ensures.
 
   The verifier does this for the classes of the files being verified.
-  When `zena verify` is run without a path, those are the files of
+  When `zena check --verify` is run without a path, those are the files of
   the package it is run in. Of a class of another package the
   verifier uses only the types and the clauses, such as an `ensures`
   on its constructor. A release of that package that changes no type
@@ -823,7 +823,7 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
 
 - **In a private function, such a failure is a fault only when a call
   leads to it.** Private is a top-level function that the package's
-  public libraries do not export (for `zena verify <paths>`, the named
+  public libraries do not export (for `zena check --verify <paths>`, the named
   files), and a method, getter or setter whose name starts with `#`.
   Code outside cannot call one, so the verifier looks at each call of
   it, with the function's body read at the call. Named `#zero`, the
@@ -908,7 +908,7 @@ report says when that may be the case.
   extends `Floor`, and `Floor` declares the field `level` and a
   method `reading()` that returns `this.level`. For a `Raised`, the
   read `raised.level` is a call of an accessor that the compiler
-  makes for `Raised`, and `zena verify` does not read that accessor's
+  makes for `Raised`, and `zena check --verify` does not read that accessor's
   body yet (#1610). So the value of such a read is not known. That is
   also so when `Raised`'s constructor has
   `ensures (this.level >= 0)`, because that condition calls the

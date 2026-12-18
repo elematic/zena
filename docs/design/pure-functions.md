@@ -774,7 +774,7 @@ it means.
   the read-only check and a package's proofs do not account for it
   ([Members that are read-only without saying so](#members-that-are-read-only-without-saying-so)).
   Three ways to close the gap when verified packages need it: forbid
-  the override; have `zena verify` report it in the client that makes
+  the override; have `zena check --verify` report it in the client that makes
   it, naming the proofs it breaks; or have the verifier suppose nothing
   about a read of a public field of a class a client can extend.
 - **A method that changes only its receiver.** `mutating` on a getter

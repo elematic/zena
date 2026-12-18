@@ -75,8 +75,30 @@ zena check [paths...] [options]
 | Flag                    | Description                                                                                                |
 | :---------------------- | :--------------------------------------------------------------------------------------------------------- |
 | `-t`, `--target <name>` | Which target decides virtual modules: `zena-component` (default), `component`, `core`, `js`, or `zena-js`. |
-| `--time`                | Print the compiler's phase timings.                                                                        |
-| `-v`, `--verbose`       | Print what was checked on success.                                                                         |
+| `--time`                | Print the compiler's phase timings. Not with `--verify`.                                                   |
+| `--verify`              | Also ask the static verifier whether contract clauses can fail (below).                                    |
+| `-v`, `--verbose`       | Print what was checked on success. With `--verify`, print proved and unproved clauses as well as faults.   |
+
+### zena check --verify
+
+Type-check as above, then ask the static verifier whether the `ensures` and
+`invariant` clauses in the files, or in the current package's public API, can
+fail.
+
+```sh
+zena check --verify [paths...] [options]
+```
+
+- With paths, verifies every function and class member in the named files or
+  directories.
+- With no paths, verifies the current named package starting from its public
+  API.
+- Exits `1` when the files do not check, when a clause is shown to fail, or when
+  a `static` clause cannot be proved.
+- A clause shown to fail in a private function counts only when a call leads to
+  the failure. Private is a top-level function that the package's public
+  libraries (or the named files) do not export, and a method, getter or setter
+  whose name starts with `#`.
 
 ## zena run
 
@@ -120,31 +142,6 @@ zena test [paths or globs...] [options]
 | `--force`               | Rerun the test script even when fresh or cached.                   |
 | `--no-cache`            | Compile even if the cache has an answer.                           |
 | `-v`, `--verbose`       | List fresh and skipped target steps and print step command output. |
-
-## zena verify
-
-Ask the static verifier whether `ensures` and `invariant` clauses in Zena files,
-or in the current package's public API, can fail.
-
-```sh
-zena verify [paths...] [options]
-```
-
-- With paths, checks every function and class member in the named files or
-  directories.
-- With no paths, verifies the current named package starting from its public
-  API.
-- Exits `1` when a clause is shown to fail, or when a `static` clause cannot be
-  proved.
-- A clause shown to fail in a private function counts only when a call leads to
-  the failure. Private is a top-level function that the package's public
-  libraries (or the named files) do not export, and a method, getter or setter
-  whose name starts with `#`.
-
-| Flag                    | Description                                                                                                |
-| :---------------------- | :--------------------------------------------------------------------------------------------------------- |
-| `-t`, `--target <name>` | Which target decides virtual modules: `zena-component` (default), `component`, `core`, `js`, or `zena-js`. |
-| `-v`, `--verbose`       | Print proved and unproved clauses in addition to faults.                                                   |
 
 ## zena lint
 

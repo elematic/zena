@@ -4,7 +4,7 @@ Status: **Partly implemented.** The solver for bit-vectors exists
 (`packages/sat`, `packages/smt`), and so does a first verifier
 (`packages/verifier`), which proves `ensures` and `invariant` clauses,
 `static` ones included, of functions over integers, and whose README
-lists what it does not do yet. `zena verify` runs it on files and
+lists what it does not do yet. `zena check --verify` runs it on files and
 prints what it finds. No build runs it, so a `static` condition still
 affects nothing the compiler generates. Everything else in this
 document is still to build.
@@ -907,7 +907,7 @@ condition calls a function. Another function returns `new Scored(1, 2).count` an
 the constructor's function. The call of the accessor is in that
 function, and the second question does not know what it returns. The
 third question reads the accessor's body for that call, and that
-proves the clause. `zena verify` does not ask the third question
+proves the clause. `zena check --verify` does not ask the third question
 here yet. The compiler records that accessor as a function of another
 file than the one `Scored` is in, so the verifier takes the accessor
 for a function outside the files being verified and does not read its
@@ -961,7 +961,7 @@ the part that is built.
   a proof does not need
   ([Avoiding verification brittleness](https://dafny.org/blog/2023/12/01/avoiding-verification-brittleness/)).
 - Because the verifier chooses which bodies to read, it knows which
-  bodies each proof read. `zena verify --verbose` prints them beside
+  bodies each proof read. `zena check --verify --verbose` prints them beside
   "is proved". The key of a proof in the proof cache has those bodies
   in it and no others. Whether the command also says which clauses
   and invariants a proof used is open
@@ -969,11 +969,11 @@ the part that is built.
 
 **What this gives up.** A proof that read the body of `double` depends
 on that body. An edit to `double` can then break a proof in a
-function that calls `double`, and `zena verify` reports the failure
+function that calls `double`, and `zena check --verify` reports the failure
 at the caller. With clauses alone, an edit to a body can break only
 the proofs of the function it is in. The design accepts this inside a
 package, where the person who edits `double` is the person who runs
-`zena verify` and sees the report, and where `--verbose` shows which
+`zena check --verify` and sees the report, and where `--verbose` shows which
 bodies each proof read.
 
 **What is built, and what it costs.** Both levels are built, for the
@@ -1025,7 +1025,7 @@ function
 ([Pure functions in conditions](#pure-functions-in-conditions),
 "Unfolding"). They are what the further questions cost there. The
 second questions take about 2.8 times as long as the first questions,
-and the third questions about 1.7 times as long. `zena verify` on the
+and the third questions about 1.7 times as long. `zena check --verify` on the
 package takes 4.0 seconds, and took 1.65 seconds when no body was read
 for a call in a callee's clause. In `packages/verifier` the second
 questions take about 26% as long as the first, and the third
@@ -1959,7 +1959,7 @@ structured ones.
 Bit-vector multiplication and division make large circuits. A
 condition that multiplies two unknowns may exhaust the limit, and this
 solver will give up on some conditions that Z3 or Bitwuzla would
-prove. `zena verify --solver z3` runs an installed Z3 on the queries
+prove. `zena check --verify --solver z3` runs an installed Z3 on the queries
 that were not proved and reports its answers, which tells the author
 whether a condition is false or only needs an intermediate assertion.
 Only the built-in solver's answer counts for a build, so that a build
@@ -1975,7 +1975,7 @@ build runs the verifier yet.
 
 | marker   | when the program runs            | proof                                                  |
 | -------- | -------------------------------- | ------------------------------------------------------ |
-| unmarked | checked, in every build          | attempted by `zena verify`; never required             |
+| unmarked | checked, in every build          | attempted by `zena check --verify`; never required     |
 | `debug`  | checked in test and debug builds | attempted; never required; relied on when it is proved |
 | `static` | never                            | required, in every build                               |
 
@@ -2058,21 +2058,21 @@ that the proof of a `static` condition may need
 ([Assumptions](#assumptions)). Failing to prove one is not an error.
 It does not attempt unmarked clauses: the program checks them, so what
 follows them supposes them already, and whether one could fail is
-`zena verify`'s to report.
+`zena check --verify`'s to report.
 
-### `zena verify`
+### `zena check --verify`
 
-`zena verify` is what a package's author and its CI run. It covers
+`zena check --verify` is what a package's author and its CI run. It covers
 more than a build does: every clause, and code no program reaches yet.
 
-|               | proves                                                                      | fails when                                                                   |
-| ------------- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| a build       | each `static` condition of what it compiles, and the `debug` clauses it can | a `static` condition is not proved                                           |
-| `zena verify` | every clause of what it is given, unmarked and `debug` ones included        | a `static` condition is not proved, or a clause of any kind is shown to fail |
+|                       | proves                                                                      | fails when                                                                   |
+| --------------------- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| a build               | each `static` condition of what it compiles, and the `debug` clauses it can | a `static` condition is not proved                                           |
+| `zena check --verify` | every clause of what it is given, unmarked and `debug` ones included        | a `static` condition is not proved, or a clause of any kind is shown to fail |
 
-- `zena verify <paths>` verifies every function of the named
+- `zena check --verify <paths>` verifies every function of the named
   libraries, reached or not;
-- `zena verify` with no paths verifies the package it is run in, from
+- `zena check --verify` with no paths verifies the package it is run in, from
   its public API ([A verified package](#a-verified-package)).
 
 Both forms exist. A function with no body in a compile of libraries is
@@ -2095,7 +2095,7 @@ verifier looks for such a call, and what it reports. It is built:
 functions are private, and `Verifier.#settlePrivate`
 (`packages/verifier/src/verify.zena`) looks at their calls.
 
-`zena verify` verifies each function by itself, for every argument
+`zena check --verify` verifies each function by itself, for every argument
 that the function's `requires` clauses allow. That is right for a
 function that any code can call. For a helper that only the code
 being verified calls, verifying it by itself finds failures for
@@ -2120,20 +2120,20 @@ final class Rewriter {
 In this example `bitVectorConstant` takes its width as an `i32` and
 has `requires (width >= 1 && width <= 64)`. Verified by itself, `#zero` breaks that clause when `width` is 0,
 whatever `this.#terms` holds. Without the rule of this section,
-`zena verify` reports the call inside `#zero` as a fault. But `#zero`
+`zena check --verify` reports the call inside `#zero` as a fault. But `#zero`
 is called only inside `Rewriter`, and the one call there passes
 `this.#terms.width(a)`. Nothing shows that this value is ever 0. To
 get rid of the report, the author would have to give `#zero` the same
 `requires` that `bitVectorConstant` has. No caller needs to be told
 that: no other code can call `#zero`.
 
-**The edge.** The code that `zena verify` verifies has an edge, a
+**The edge.** The code that `zena check --verify` verifies has an edge, a
 list of libraries. A library is one source file.
 
-- For `zena verify` run in a package, the edge is the package's
+- For `zena check --verify` run in a package, the edge is the package's
   public libraries: the ones that the `exports` of its manifest
   names.
-- For `zena verify <paths>`, the edge is the named files.
+- For `zena check --verify <paths>`, the edge is the named files.
 
 Code outside can call a top-level function by name only when a
 library at the edge exports it. A library exports a function that it
@@ -2247,13 +2247,13 @@ function is how to say what its calls pass.
   body that is read at a call has no question for an invariant.
 
 **What the verifier misses.** In these cases a call leads to a
-failure, and `zena verify` still reports no fault:
+failure, and `zena check --verify` still reports no fault:
 
 - The call is written in a function that has no body in the compile,
-  such as a generic method ([`zena verify`](#zena-verify)). The
+  such as a generic method ([`zena check --verify`](#zena-check---verify)). The
   verifier does not see that call.
 - The call is written in a test of the package. A test can import an
-  internal library and call what the library exports. `zena verify`
+  internal library and call what the library exports. `zena check --verify`
   does not verify tests.
 
 A program that runs the clause still stops at its check.
@@ -2290,7 +2290,7 @@ src/rewriter.zena:7:12: Rewriter.#zero: the call of 'Terms.bitVectorConstant': '
 
 - **No proof changes.** A program checks its unmarked clauses when it
   runs, and nothing rests on a `debug` clause that is not proved. The
-  rule decides only which failures `zena verify` calls faults.
+  rule decides only which failures `zena check --verify` calls faults.
 - **A function that is not private** is verified for every argument:
   a function that a library at the edge exports, a method without
   `#`, a constructor, and a function used as a value. The verifier
@@ -2308,7 +2308,7 @@ that is certain in it. For one that has such a failure, the calling
 function is translated once more for each call. `packages/smt` and
 `packages/verifier` have five private functions with such a failure.
 Each of them used to have a `requires` that repeated its callee's.
-Without those clauses `zena verify` reports no fault in either
+Without those clauses `zena check --verify` reports no fault in either
 package, and takes as long as it did with them: 4.3 seconds for
 `packages/smt` and 46 for `packages/verifier`.
 
@@ -2364,7 +2364,7 @@ A new version of the compiler can change the solver's search, and a
 condition that was proved within the limit may then exhaust it. The
 program is still correct, and the build fails until the author adds an
 assertion or the limit is raised. Proofs that sit near the limit are
-the ones at risk, and `zena verify` reports how much of the budget
+the ones at risk, and `zena check --verify` reports how much of the budget
 each proof used.
 
 ### Two kinds of condition
@@ -2406,12 +2406,12 @@ generates, as today. See [Implementation steps](#implementation-steps).
 
 ## A verified package
 
-With a library compile, `zena verify` can say something about a
+With a library compile, `zena check --verify` can say something about a
 package that holds in every program that uses it, and a registry can
 show it. This section says what that statement is. None of it is
 built.
 
-A package is _verified_ when `zena verify`, run in it, finds no fault:
+A package is _verified_ when `zena check --verify`, run in it, finds no fault:
 
 - every `static` clause of the functions its public API reaches is
   proved;
@@ -2505,7 +2505,7 @@ three parts:
   states clauses for a package it depends on. This is a proposal, and
   nothing of it exists yet.
 
-`zena verify` is run on one package, and the files it verifies are
+`zena check --verify` is run on one package, and the files it verifies are
 that package's files. So in the verifier's code "a class of another
 package" is a class whose file is not one of the files being verified.
 
@@ -2513,7 +2513,7 @@ package" is a class whose file is not one of the files being verified.
 
 In the package being verified, the verifier uses every derived fact.
 If an edit to the package removes a fact that a proof needed, the
-proof that breaks is in the same package, and `zena verify` reports
+proof that breaks is in the same package, and `zena check --verify` reports
 it to the person who made the edit.
 
 Of a class or a function of another package, the verifier uses only
@@ -2603,7 +2603,7 @@ standard library as it treats any other package.
 
 A command writes a package's derived facts into its source as clauses,
 for the classes and functions of its public API. The name is not
-decided. `zena verify --declare` is used here.
+decided. `zena check --verify --declare` is used here.
 
 - **For a class**, an invariant for what its constructors say. A fact
   from a constructor is about the constructor's arguments. Where a
@@ -2658,14 +2658,14 @@ where a reader of the class looks, and `zenadoc` can print it.
 
 A package `app` depends on a package `grid`, and a `static` clause in
 `app` needs a fact that `grid` does not declare. By the rule the
-clause is not proved. `zena verify` then does three things:
+clause is not proved. `zena check --verify` then does three things:
 
 1. **It asks again with `grid`'s derived facts allowed.** If the
    clause is still not proved, the report is the one it would have
    been. If it is proved, the report says that the clause holds by
    what `grid`'s code says, and names the functions and classes of
    `grid` that the proof read.
-2. **It works out the clauses** that `zena verify --declare` would
+2. **It works out the clauses** that `zena check --verify --declare` would
    write for those functions and classes, were it run in `grid`.
 3. **It offers the developer two things to do with them**, which are
    not exclusive.
@@ -2687,7 +2687,7 @@ The file's format is not designed. A clause in it is read in the
 scope of the declaration it names, as if it were written there, so it
 can name `grid`'s private members.
 
-On every run `zena verify` treats each clause in the file as a
+On every run `zena check --verify` treats each clause in the file as a
 `static` clause of `grid`'s declaration: it proves the clause against
 `grid`'s code, and then uses it in `app`'s proofs. Nothing is taken on
 trust. `grid` is compiled from source into `app`'s program at the
@@ -2703,7 +2703,7 @@ on `app` and on `grid` gets nothing from it.
 change to `grid`'s source, with a sentence on what needed them, for
 its author to send as an issue or a pull request to the address
 `grid`'s manifest gives. Sending it is the developer's act. Once a
-release of `grid` declares a clause, `zena verify` reports the copy in
+release of `grid` declares a clause, `zena check --verify` reports the copy in
 `app`'s file as no longer needed.
 
 A developer can also write a clause into the file by hand. It is
@@ -2750,7 +2750,7 @@ counter.zena:14:3: 'static ensures (this.count > old(this.count))' is not proved
   Path: line 15, line 16, return on line 17.
 ```
 
-A build and `zena verify` print the same reports. With `--json` they
+A build and `zena check --verify` print the same reports. With `--json` they
 print the same facts as data: the clause, the function, each value,
 each step of the path, and each forgotten fact with the call that
 caused it. A person or an agent adding an assertion or a lemma works
@@ -2866,7 +2866,7 @@ Z3 proves more than a small solver will. A build that has to verify
 cannot depend on it: the solver would have to be installed with the
 toolchain, a browser cannot spawn it, and its answers change between
 versions. It stays as the oracle the built-in solver is tested
-against, and as the second opinion of `zena verify --solver z3`.
+against, and as the second opinion of `zena check --verify --solver z3`.
 
 ### A solver compiled to WebAssembly
 
@@ -2880,7 +2880,7 @@ dropped.
 
 ### No verification in builds
 
-`zena verify` could be the only place proofs happen, with builds
+`zena check --verify` could be the only place proofs happen, with builds
 leaving `static` conditions alone. Then nothing the compiler generates
 could depend on one: no narrowing from a `static requires`, and no
 cast without its check. A `static` condition would be a claim that
@@ -3082,7 +3082,7 @@ rules were considered:
   function the body calls, a loop's invariant, the clauses of the
   function that are already proved, and what a class's constructors
   give every object of the class. For a clause it proved,
-  `zena verify --verbose` prints "is proved". It does not say which of
+  `zena check --verify --verbose` prints "is proved". It does not say which of
   those things the proof used.
 
   Take `Grid` in [class-invariants.md](./class-invariants.md),
@@ -3344,7 +3344,7 @@ rules were considered:
   calls. The verifier would have to see every call of
   `#zero`. It does not see a call written in a generic method, which
   has no body in a compile of libraries
-  ([`zena verify`](#zena-verify)). It is not decided.
+  ([`zena check --verify`](#zena-check---verify)). It is not decided.
 - **Methods and constructors that only their own package can call.**
   The rule for a private function
   ([Failures in a private function](#failures-in-a-private-function))
@@ -3381,7 +3381,7 @@ rules were considered:
 3. Every clause recorded as a check in the verifier's compile, `static`
    ones included (#1392), and the `assert` statement in its three
    kinds.
-4. `zena verify` over the ZIR the compiler lowers today: integers,
+4. `zena check --verify` over the ZIR the compiler lowers today: integers,
    booleans, enums, immutable records and tuples; branches, loops with
    invariants, direct calls by their clauses; reports as text and as
    data. A read of mutable state is an unknown value. `static`

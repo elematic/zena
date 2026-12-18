@@ -24,7 +24,7 @@ classes ([Soundness](#soundness)). Interface stand-ins and generic
 methods are not built. Of reachability summaries, the part #1312 made
 is built.
 
-A package's author should be able to run `zena verify` once and have
+A package's author should be able to run `zena check --verify` once and have
 its proofs hold in every program that uses the package, so that the
 package manager can mark a package as verified. This document describes
 the compile that makes such proofs possible: which functions it
@@ -83,7 +83,7 @@ generic is specialized with.
 
 ## The library compile
 
-`zena verify` compiles a library as it compiles a program, with three
+`zena check --verify` compiles a library as it compiles a program, with three
 differences:
 
 - RTA starts from the library's public API instead of from `main`
@@ -105,7 +105,7 @@ library (and of the host-boundary libraries, `isHostBoundaryLibrary`).
 Another library's exports are never roots, so moving helpers into a
 shared library keeps none of them alive.
 
-The library compile takes its roots from what `zena verify` was asked
+The library compile takes its roots from what `zena check --verify` was asked
 to prove:
 
 - **A package**, for its verified mark: the package's public API. For
@@ -118,7 +118,7 @@ to prove:
   export that no public code reaches is not proved, since no client can
   run it. An open package, one without `exports`, lets clients import
   every file, so every export of every library is a root.
-- **Named libraries** (`zena verify <paths>`): every function and class
+- **Named libraries** (`zena check --verify <paths>`): every function and class
   of those libraries, reached or not, as [verifier.md](./verifier.md)
   ("Builds") describes for an author's own checks.
 
@@ -165,7 +165,7 @@ dependency is open unless it cannot be extended at all: one that the
 dependency's public API does not name appears only in the dependency's
 own code, which is proved with that package.
 
-For named libraries (`zena verify <paths>`), the compile's own
+For named libraries (`zena check --verify <paths>`), the compile's own
 libraries are the named ones. A class one of them declares and does not
 export is closed; a class of any other library is open unless it cannot
 be extended.
@@ -687,7 +687,7 @@ It costs a pass over every body in every build.
   parameter needs a stand-in per kind.
 - **Targets.** A virtual library resolves to a different file on each
   target, so a package is verified for a target. Which targets
-  `zena verify` checks by default is open.
+  `zena check --verify` checks by default is open.
 - **F-bounded parameters.** A stand-in for `T extends Comparable<T>`
   has to implement `Comparable` of itself. One bound by a class,
   `T extends Node<T>`, extends `Node` of itself, which is built.

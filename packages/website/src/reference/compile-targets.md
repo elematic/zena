@@ -4,8 +4,7 @@ description: 'Reference for Zena compile targets, capability flags, host contrac
 ---
 
 Selected via `--target <name>` or `-t <name>` on `zena build`, `zena check`,
-`zena verify`, and `zena doc`. When `--target` is omitted, the compiler uses
-`zena-component`.
+and `zena doc`. When `--target` is omitted, the compiler uses `zena-component`.
 
 ## Target matrix and capability flags
 

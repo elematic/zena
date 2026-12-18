@@ -128,7 +128,7 @@ lists what it needs.
   evaluated in test and debug builds only. A `static` clause is never
   evaluated and has to be proved.
 - **The verifier**: the static verifier of verifier.md, which
-  `zena verify` runs. It reads ZIR, the compiler's intermediate form
+  `zena check --verify` runs. It reads ZIR, the compiler's intermediate form
   of each function, and for each clause either proves it or finds
   values for which it is false.
 - **Obligation**: a condition the verifier has to prove.
@@ -384,7 +384,7 @@ class Forwarded extends Positive {}
 ```
 
 `new Forwarded(-1)` would make a `Positive` whose `n` is not above
-zero. `zena verify` reports, at `class Forwarded`, that the call of
+zero. `zena check --verify` reports, at `class Forwarded`, that the call of
 `Positive`'s constructor does not meet `static requires (n > 0)`.
 
 One relation is not read: what a subclass's constructor passes to
@@ -406,7 +406,7 @@ well as one it made.
 Not built: a generic class. The verifier would have to know that the
 function it reads is the one for the object's own type arguments, in
 a program and in a package verified by itself with the stand-in type
-arguments of library-proofs.md. `zena verify` does not say
+arguments of library-proofs.md. `zena check --verify` does not say
 which constructors a proof used ("What it costs" below).
 
 ### What it costs
@@ -415,7 +415,7 @@ which constructors a proof used ("What it costs" below).
   initializer can make a clause of a method unprovable, and the report
   is at the method, which nobody edited. Nothing in the report points
   to the constructor. Two things would help, and neither is built.
-  The first: `zena verify` could say what each proof used,
+  The first: `zena check --verify` could say what each proof used,
   constructors included, so that the proofs an edit can break are
   known before the edit (verifier.md, "Open questions", "What a proof
   used"). The second is the tool of verifier.md, "Clauses written by a
@@ -448,7 +448,7 @@ program wrong:
 - a `static` clause that is no longer proved is an error.
 
 So the cost is a `static` clause that stops building, in the package
-being edited, where `zena verify` reports it with the edit.
+being edited, where `zena check --verify` reports it with the edit.
 
 ### Precedent
 

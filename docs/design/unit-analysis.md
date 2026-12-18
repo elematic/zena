@@ -269,7 +269,7 @@ error in its package however its tests call it: a client can pass any
 `Map`. A build of a test reports it, since the build analyses the
 package's unit as well as the test's.
 
-`zena verify <paths>` stays as a third way to pick roots: every
+`zena check --verify <paths>` stays as a third way to pick roots: every
 function of the named libraries, reached or not, for an author's own
 checks ([library-proofs.md](./library-proofs.md), "Roots").
 
@@ -296,7 +296,7 @@ inlining.
 
 Reachability and lowering exist. Every build is to prove its `static`
 conditions ([verifier.md](./verifier.md), "What a build proves"). That
-is decided and not built: today only `zena verify` runs the verifier.
+is decided and not built: today only `zena check --verify` runs the verifier.
 
 ### One lowering
 
@@ -396,13 +396,13 @@ Proposed: split the rule in two.
   through its iterator. The checker records each such obligation and
   reports nothing for it. Verification asks the effects analysis
   whether the obligation's code changes something. If it does or may,
-  `zena verify` and a build report an error at the obligation, with
+  `zena check --verify` and a build report an error at the obligation, with
   the chain of calls, as the checker's message has it now.
 
 Consequences:
 
 - **An error of the second kind appears when the unit is analysed**:
-  in a build, or in `zena verify`. That includes the plainest case,
+  in a build, or in `zena check --verify`. That includes the plainest case,
   `static requires (isPort(port))` where `isPort` is a top-level
   function that says nothing. Most of the conditions in the test
   files are of that kind
@@ -802,7 +802,7 @@ message, and no identity to reason about.
   that the cast and `is` can test it. The first makes these the only
   refinements whose casts can be refused. The second costs space in
   every class's run-time type information.
-- **Code nothing reaches.** `zena verify <paths>` roots every function
+- **Code nothing reaches.** `zena check --verify <paths>` roots every function
   of the named libraries. A package's unit and an app's do not, so an
   obligation in a function nothing reaches is not judged there.
   Whether to report it as unchecked, or to root it, is not decided.

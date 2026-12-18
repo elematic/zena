@@ -103,7 +103,7 @@ where). It is not part of
 not something a check knows: the language service checks every open
 library as an entry, and a library that programs import is right to
 export a function that takes a refinement type. So `zena check`,
-`zena lint`, `zena verify` and the editor do not report it.
+`zena lint`, `zena check --verify` and the editor do not report it.
 
 ## WebAssembly Code Generation
 
