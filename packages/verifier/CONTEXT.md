@@ -31,7 +31,7 @@ use the language as it is now.
 - `src/main.zena`: the main library, which re-exports the others.
 - `test-files/`: Zena programs the tests verify.
 - `packages/cli/zena/verify.zena`, outside this package: the
-  `zena verify` command, which runs a `Verifier` over the files it is
+  `zena check --verify` command, which runs a `Verifier` over the files it is
   given and prints the results.
 - `dev/dump.zena`: prints the ZIR the verifier receives for a file,
   with the variable names of its values and the file the compiler
@@ -350,7 +350,7 @@ below, and `test-files/private-start.zena` the one about start code.
 
 ## What a report shows
 
-`ClauseResult.describe` is the sentence `zena verify` prints. Besides
+`ClauseResult.describe` is the sentence `zena check --verify` prints. Besides
 the arguments (`example`), a failure's result holds:
 
 - **The fields the failure read as they were at the call** (`atCall`).
@@ -542,7 +542,7 @@ Lowering also tells the verifier which bodies it left out at a stand-in
 and why (`leftOut`, kept in `leftOutBodies`): the construct and what it
 does, as a phrase that follows "the body". `clausesWithoutBody` gives
 each clause of such a function its record (`MissingClause.leftOut`),
-and `zena verify` prints the phrase after the clause: "is not
+and `zena check --verify` prints the phrase after the clause: "is not
 verified: its function's body matches on `value`".
 
 The callee's body is translated once more for the call, as a
@@ -786,7 +786,7 @@ for each rule about any other call.
     whose returns are `ret` or `ret_multi` instructions. A
     `ret_multi` returns a list of values.
 
-  `zena verify` verifies the files of one package, so a function of
+  `zena check --verify` verifies the files of one package, so a function of
   another package is not read. A function's contract is its parameters
   and its clauses, and what its body computes is neither
   (docs/design/verifier.md, "Facts across a package boundary"). The
@@ -799,7 +799,7 @@ for each rule about any other call.
   then every file of the compile is a file being verified, the
   standard library's too. So a proof in such a test can read the
   constructor
-  of `FixedArray`, which `zena verify` on a package never reads.
+  of `FixedArray`, which `zena check --verify` on a package never reads.
 
 - **A translation lists each call whose callee's body it could have
   read and did not** (`Translation.readable`). The translation gives
@@ -1052,7 +1052,7 @@ for each rule about any other call.
 
   A read of an inherited field on a subclass is a call too, of an
   accessor that the compiler makes (`Scored.get#count`), and
-  `zena verify` does not read that accessor's body. The compiler
+  `zena check --verify` does not read that accessor's body. The compiler
   records the accessor as a function of `zena:core/stringable.zena`
   and not of the file `Scored` is in (#1610; `dev/dump.zena` prints
   the file of each function), so `#isVerified` refuses it.
@@ -1273,7 +1273,7 @@ returns `n < 10`.
   `passClosed` are the fixture's.
 
 What it costs is in docs/design/verifier.md, "What is built, and what
-it costs": with the rule, `zena verify` on `packages/smt` proved 14
+it costs": with the rule, `zena check --verify` on `packages/smt` proved 14
 clauses more, and took 4.0 seconds where it took 1.65.
 
 ## What a constructor says of every object
@@ -1806,7 +1806,7 @@ variable. A fact that the verifier has given up on is "out" here and
   This rule changes which bodies are read and no fixture's verdict.
 
 What it costs, measured on this package: nothing that shows in the
-time of `zena verify`, which is 28 seconds with the facts and without
+time of `zena check --verify`, which is 28 seconds with the facts and without
 them. A clause that is proved without the facts gets two questions
 where it got one. Asking about every fact of every function with an
 unproved clause took 38 seconds, and the verdict of no clause of the
@@ -1844,6 +1844,6 @@ once and shared by the tests.
 The test program links the whole compiler, so compiling it takes most
 of a minute. Running it takes under a second.
 
-To check a new example by hand, run `./target/release/zena verify -v`
+To check a new example by hand, run `./target/release/zena check --verify -v`
 on it, after `./target/release/zena build ./packages/cli:build` when
 this package has changed, and `dev/dump.zena` to see the ZIR.

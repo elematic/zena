@@ -1,12 +1,16 @@
 /**
- * `zena verify`: asks the static verifier (`zena-lang:verifier`) whether
- * the `ensures` and `invariant` clauses in Zena source can fail.
+ * `zena check --verify`: asks the static verifier (`zena-lang:verifier`)
+ * whether the `ensures` and `invariant` clauses in Zena source can fail.
+ * `check.zena` hands the command over when it has the flag.
  *
- * - `zena verify <paths>` compiles the named files together, with no
- *   entry point, and verifies every function and class member written in
- *   them, called from anywhere or not.
- * - `zena verify` with no paths verifies the package it is run in: what
- *   its public API reaches, in the package's own files.
+ * - `zena check --verify <paths>` compiles the named files together,
+ *   with no entry point, and verifies every function and class member
+ *   written in them, called from anywhere or not.
+ * - `zena check --verify` with no paths verifies the package it is run
+ *   in: what its public API reaches, in the package's own files.
+ *
+ * The compile type-checks as `zena check` does and prints the same
+ * diagnostics, so nothing is checked twice.
  *
  * What is a fault depends on the clause. An unmarked or `debug` clause
  * is checked by the builds that run it, and nothing relies on it where
@@ -54,7 +58,7 @@ import { DiskFiles, readWorkspace } from 'package-manager/workspace';
 import { Boundary, MissingClause, Verdict, Verifier, clausesWithoutBody } from 'zena-lang:verifier';
 import { packageCacheDir } from './compile.zena';
 import {
-  Options, repoRelative, resolveUserPath, stdlibDir, userCwd, workspaceRoot,
+  Options, envSet, repoRelative, resolveUserPath, stdlibDir, userCwd, workspaceRoot,
 } from './env.zena';
 
 /** A line of the report about one clause, with where the clause is. */
@@ -122,7 +126,7 @@ async function verifyPackage(target: String, listAll: boolean): Future<i32> {
   let bareName = own.manifest.name;
   if (bareName == null) {
     console.error(
-      'Error: verify needs a file or directory, or to be run in a package that has a name'
+      'Error: check --verify needs a file or directory, or to be run in a package that has a name'
     );
     return 2;
   }
@@ -183,6 +187,7 @@ async function openSession(target: String): Future<CompileSession | null> {
     projectRoot: workspaceRoot().value,
     packageCache: await packageCacheDir(),
     target,
+    warnUnnecessaryCasts: envSet('ZENA_WARN_UNNECESSARY_CASTS'),
   });
 }
 

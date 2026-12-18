@@ -466,7 +466,11 @@ Subcommands (`./target/release/zena <subcommand>`):
   `path:line:column: message [rule]`, exiting 1 when there are findings;
   `--fix` rewrites the files, keeping each fix the type checker accepts.
   `--list-rules` prints the rules.
-- **`verify [--verbose] [paths...]`**: Ask the static verifier
+- **`check [--verify] [--verbose] [paths...]`**: Type-check `.zena` files
+  and directories, or with no paths the package the command is run in
+  (its public libraries and what they import), without emitting
+  WebAssembly. `-t` picks the target and `--time` prints phase timings.
+- **`check --verify [--verbose] [paths...]`**: Also ask the static verifier
   (`packages/verifier`) whether the `ensures` and `invariant` clauses of
   the functions written in `.zena` files can fail: every function of the
   named files and directories, or with no paths the package the command
