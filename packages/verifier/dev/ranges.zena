@@ -5,11 +5,13 @@
  * measuring how far fixed rules get without a solver
  * (docs/design/verifier.md).
  *
- *   zena run --dir . packages/verifier/dev/ranges.zena <file.zena>... [--list] [--no-solver]
+ *   zena run --dir . packages/verifier/dev/ranges.zena <file.zena>... [--also <text>] [--list] [--no-solver]
  *
  * With `--list`, each check that only one of the two settles is
  * printed. With `--no-solver`, the verifier is not asked, which is much
- * faster.
+ * faster. With `--also`, the functions of every file whose path has the
+ * text are counted too: a standard library file cannot be named itself,
+ * so name a program that uses it and `--also growable-array`.
  */
 
 import {getArguments} from 'zena:cli';
@@ -62,6 +64,7 @@ function keyOf(functionName: String, clauseStart: i32, siteStart: i32): String {
 
 export async function main(): Future<void> {
   let files = new GrowableArray<String>();
+  let also = new GrowableArray<String>();
   var lists = false;
   var withSolver = true;
   let args = getArguments();
@@ -70,12 +73,15 @@ export async function main(): Future<void> {
       lists = true;
     } else if (args[index] == '--no-solver') {
       withSolver = false;
+    } else if (args[index] == '--also' && index + 1 < args.length) {
+      index += 1;
+      also.push(args[index]);
     } else {
       files.push(args[index]);
     }
   }
   if (files.length == 0) {
-    console.error('usage: ranges.zena <file.zena>... [--list] [--no-solver]');
+    console.error('usage: ranges.zena <file.zena>... [--also <text>] [--list] [--no-solver]');
     return;
   }
   let session = await openCompileSession({
@@ -92,8 +98,19 @@ export async function main(): Future<void> {
   for (let file in files) {
     named.add(file);
   }
+  let isNamed = (path: String) => {
+    if (named.has(path)) {
+      return true;
+    }
+    for (let text in also) {
+      if (path.contains(text)) {
+        return true;
+      }
+    }
+    return false;
+  };
   let verifier = new Verifier();
-  verifier.includes = (path) => named.has(path);
+  verifier.includes = isNamed;
   let check = await session.compileLibrariesForVerification(files, verifier);
   if (check == null) {
     return;
@@ -117,7 +134,7 @@ export async function main(): Future<void> {
   let bounds = new WriteBounds(bodies);
   for (let {key, value} in bodies) {
     let func = key;
-    if (func.node == null || func.isClauseOnly || !named.has(func.model.sourcePath)) {
+    if (func.node == null || func.isClauseOnly || !isNamed(func.model.sourcePath)) {
       continue;
     }
     functions += 1;
