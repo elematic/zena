@@ -716,6 +716,34 @@ export let tests = suite('zena-lang:verifier', () => {
     equal(casts, 2);
   });
 
+  test('a field of a refinement type is kept by each method that assigns it', async () => {
+    let verifier = await verified('refinement-length.zena');
+    // Each assignment of the field is a cast, placed at the cast.
+    var proved = 0;
+    var open = 0;
+    for (let result in verifier.results) {
+      if (!result.isCast) {
+        continue;
+      }
+      isFalse(result.isFault, result.describe());
+      if (result.functionName.endsWith('.pop')) {
+        // An empty stack fails it, and the cast then throws.
+        isTrue(result.verdict == Verdict.NotProved, result.describe());
+        open += 1;
+      } else {
+        // `push`, from the write that is in bounds just before, and
+        // `popOr`, from its test.
+        isTrue(result.verdict == Verdict.Proved, result.describe());
+        proved += 1;
+      }
+    }
+    equal(proved, 2);
+    equal(open, 1);
+    // A reader gets the condition from the getter's type.
+    let count = resultFor(verifier, 'count');
+    isTrue(count.verdict == Verdict.Proved, count.describe());
+  });
+
   test('a value of a refinement type passes the type\'s condition where it is read', async () => {
     let verifier = await verified('refinement-values.zena');
     // A call's result, also as an operand, whose node has the type
