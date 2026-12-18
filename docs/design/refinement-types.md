@@ -701,7 +701,7 @@ and they are the whole list:
    check.
 
 What is built of the first: a cast's check is a clause check of the
-function the cast is in, and `zena verify` asks about it as it asks
+function the cast is in, and `zena check --verify` asks about it as it asks
 about an `ensures`, and prints the result at the cast. A cast that is
 not proved is no fault, whatever
 values fail it, because the cast is how a program asks whether a value

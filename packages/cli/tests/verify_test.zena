@@ -93,7 +93,7 @@ async function workspace(scratch: Scratch): Future<void> {
   await write(scratch.at('ws/zena-package.json'), '{"name": "verify", "version": "0.1.0"}\n');
 }
 
-export let tests = suite('zena verify', () => {
+export let tests = suite('zena check --verify', () => {
   test('prints a clause that can fail, where it is, and exits 1', async (ctx) => {
     let scratch = await Scratch.create('verify');
     try {
@@ -101,7 +101,7 @@ export let tests = suite('zena verify', () => {
       await write(scratch.at('ws/src/numbers.zena'), LIBRARY);
       let zena = zenaIn(scratch, 'ws');
 
-      let result = await zena.run(['verify', 'src/numbers.zena']);
+      let result = await zena.run(['check', '--verify', 'src/numbers.zena']);
       equal(result.exitCode, 1, described(result));
       isTrue(
         result.stdout.contains(
@@ -114,7 +114,7 @@ export let tests = suite('zena verify', () => {
       isFalse(result.stdout.contains('clamp'), described(result));
       isTrue(result.stdout.contains('2 clauses in 1 file: 1 proved, 1 fault'), described(result));
 
-      let verbose = await zena.run(['verify', '--verbose', 'src/numbers.zena']);
+      let verbose = await zena.run(['check', '--verify', '--verbose', 'src/numbers.zena']);
       isTrue(
         verbose.stdout.contains(
           "src/numbers.zena:3:3: clamp: 'ensures (result >= 0 && result <= hi)' is proved.",
@@ -134,7 +134,7 @@ export let tests = suite('zena verify', () => {
       await write(scratch.at('ws/src/plain.zena'), 'export function one(): i32 {\n  return 1;\n}\n');
       let zena = zenaIn(scratch, 'ws');
 
-      let result = await zena.run(['verify', 'src']);
+      let result = await zena.run(['check', '--verify', 'src']);
       equal(result.exitCode, 0, described(result));
       isTrue(result.stdout.contains('1 clause in 2 files: 1 proved, 0 faults'), described(result));
     } finally {
@@ -154,7 +154,7 @@ export let tests = suite('zena verify', () => {
 
       // The clause is in no function's body. It is asked about where a
       // value is cast to the type, and no cast compiles to a check yet.
-      let result = await zena.run(['verify', '--verbose', 'src']);
+      let result = await zena.run(['check', '--verify', '--verbose', 'src']);
       equal(result.exitCode, 0, described(result));
       isFalse(result.stdout.contains('where'), described(result));
       isTrue(result.stdout.contains('1 clause in 1 file: 1 proved, 0 faults'), described(result));
@@ -173,7 +173,7 @@ export let tests = suite('zena verify', () => {
       // The clause is true, and the verifier does not know what the call
       // returns. The program checks the clause when it runs, so nothing
       // is wrong, and the clause is only counted.
-      let result = await zena.run(['verify', 'src/twice.zena']);
+      let result = await zena.run(['check', '--verify', 'src/twice.zena']);
       equal(result.exitCode, 0, described(result));
       isFalse(result.stdout.contains('twiceIsEven'), described(result));
       isTrue(
@@ -183,7 +183,7 @@ export let tests = suite('zena verify', () => {
         described(result),
       );
 
-      let verbose = await zena.run(['verify', '--verbose', 'src/twice.zena']);
+      let verbose = await zena.run(['check', '--verify', '--verbose', 'src/twice.zena']);
       equal(verbose.exitCode, 0, described(verbose));
       isTrue(
         verbose.stdout.contains("twiceIsEven: 'ensures ((result & 1) == 0)' is not proved."),
@@ -203,7 +203,7 @@ export let tests = suite('zena verify', () => {
       await write(scratch.at('ws/src/twice.zena'), twiceLibrary('static ensures'));
       let zena = zenaIn(scratch, 'ws');
 
-      let result = await zena.run(['verify', 'src/twice.zena']);
+      let result = await zena.run(['check', '--verify', 'src/twice.zena']);
       equal(result.exitCode, 1, described(result));
       isTrue(
         result.stdout.contains("twiceIsEven: 'static ensures ((result & 1) == 0)' is not proved."),
@@ -241,7 +241,7 @@ class Counter {
 `);
       let zena = zenaIn(scratch, 'ws');
 
-      let result = await zena.run(['verify', '--verbose', 'src/hidden.zena']);
+      let result = await zena.run(['check', '--verify', '--verbose', 'src/hidden.zena']);
       equal(result.exitCode, 1, described(result));
       isTrue(
         result.stdout.contains("src/hidden.zena:2:3: next: 'ensures (result > n)' is not proved."),
@@ -263,7 +263,7 @@ class Counter {
 
       // Read without its body, a call could write any field, and
       // `meter.total` after it would be unknown.
-      let result = await zena.run(['verify', 'src/meter.zena']);
+      let result = await zena.run(['check', '--verify', 'src/meter.zena']);
       equal(result.exitCode, 0, described(result));
       isTrue(result.stdout.contains('2 clauses in 1 file: 2 proved, 0 faults'), described(result));
     } finally {
@@ -293,7 +293,7 @@ class Counter {
 `);
       let zena = zenaIn(scratch, 'ws');
 
-      let result = await zena.run(['verify', 'src/counting.zena']);
+      let result = await zena.run(['check', '--verify', 'src/counting.zena']);
       // The `static` clause has to be proved, and it was not looked at.
       equal(result.exitCode, 1, described(result));
       isTrue(
@@ -306,7 +306,7 @@ class Counter {
         result.stdout.contains('2 clauses in 1 file: 0 proved, 1 fault, 1 not proved'),
         described(result),
       );
-      let verbose = await zena.run(['verify', '--verbose', 'src/counting.zena']);
+      let verbose = await zena.run(['check', '--verify', '--verbose', 'src/counting.zena']);
       isTrue(
         verbose.stdout.contains("src/counting.zena:4:5: 'ensures (result >= 0)' is not verified"),
         described(verbose),
@@ -369,7 +369,7 @@ export function sixth<T>(value: T, n: i32): i32
 `);
       let zena = zenaIn(scratch, 'ws');
 
-      let result = await zena.run(['verify', '--verbose', 'src/generic.zena']);
+      let result = await zena.run(['check', '--verify', '--verbose', 'src/generic.zena']);
       // The first five are proved for every class a client passes: what
       // `third`'s test answers is not known, and it returns `n` either
       // way; `fourth`'s cast passes every `Shape` on, and `fifth`'s gives
@@ -426,7 +426,7 @@ export function sixth<T>(value: T, n: i32): i32
 `);
       let zena = zenaIn(scratch, 'ws');
 
-      let result = await zena.run(['verify', 'src/sized.zena']);
+      let result = await zena.run(['check', '--verify', 'src/sized.zena']);
       equal(result.exitCode, 1, described(result));
       isTrue(
         result.stdout.contains("src/sized.zena:2:15: 'static ensures (result >= 0)' is not verified"),
@@ -444,7 +444,7 @@ export function sixth<T>(value: T, n: i32): i32
       await write(scratch.at('ws/src/broken.zena'), 'export function one(): i32 {\n  return true;\n}\n');
       let zena = zenaIn(scratch, 'ws');
 
-      let result = await zena.run(['verify', 'src/broken.zena']);
+      let result = await zena.run(['check', '--verify', 'src/broken.zena']);
       equal(result.exitCode, 1, described(result));
       isTrue(result.stderr.contains('src/broken.zena'), described(result));
       isTrue(result.stdout.contains('did not compile'), described(result));
@@ -493,7 +493,7 @@ export function unused(n: i32): i32
 `);
       let zena = zenaIn(scratch, 'ws');
 
-      let result = await zena.run(['verify']);
+      let result = await zena.run(['check', '--verify']);
       equal(result.exitCode, 1, described(result));
       isTrue(
         result.stdout.contains("src/main.zena:4:3: next: 'ensures (result > n)' is not proved."),
@@ -510,7 +510,7 @@ export function unused(n: i32): i32
       );
       isTrue(result.stdout.contains('verify was verified as it is compiled on its own'), described(result));
 
-      let verbose = await zena.run(['verify', '--verbose']);
+      let verbose = await zena.run(['check', '--verify', '--verbose']);
       isTrue(
         verbose.stdout.contains(
           "src/internal.zena:9:3: 'static ensures (result == n + 1)' is not verified: " +
@@ -573,7 +573,7 @@ function unusedDigit(n: i32): i32 {
 `);
       let zena = zenaIn(scratch, 'ws');
 
-      let result = await zena.run(['verify', '--verbose']);
+      let result = await zena.run(['check', '--verify', '--verbose']);
       equal(result.exitCode, 1, described(result));
       isTrue(
         result.stdout.contains(
@@ -595,7 +595,7 @@ function unusedDigit(n: i32): i32 {
 
       // With the file named, code outside it can call what it exports.
       // Nothing can call \`unusedDigit\`.
-      let named = await zena.run(['verify', '--verbose', 'src/internal.zena']);
+      let named = await zena.run(['check', '--verify', '--verbose', 'src/internal.zena']);
       equal(named.exitCode, 1, described(named));
       isTrue(named.stdout.contains('2 faults,'), described(named));
       isTrue(
@@ -612,11 +612,34 @@ function unusedDigit(n: i32): i32 {
     try {
       await write(scratch.at('ws/zena-package.json'), '{}\n');
       let zena = zenaIn(scratch, 'ws');
-      let result = await zena.run(['verify']);
+      let result = await zena.run(['check', '--verify']);
       equal(result.exitCode, 2, described(result));
       isTrue(result.stderr.contains('a package that has a name'), described(result));
-      let missing = await zena.run(['verify', 'src/none.zena']);
+      let missing = await zena.run(['check', '--verify', 'src/none.zena']);
       equal(missing.exitCode, 2, described(missing));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('is a flag of check, and no command of its own', async (ctx) => {
+    let scratch = await Scratch.create('verify');
+    try {
+      await workspace(scratch);
+      await write(scratch.at('ws/src/numbers.zena'), LIBRARY);
+      let zena = zenaIn(scratch, 'ws');
+
+      let old = await zena.run(['verify', 'src/numbers.zena']);
+      equal(old.exitCode, 2, described(old));
+
+      // Without the flag the verifier is not asked: the file checks.
+      let plain = await zena.run(['check', 'src/numbers.zena']);
+      equal(plain.exitCode, 0, described(plain));
+      equal(plain.stdout, '', described(plain));
+
+      let timed = await zena.run(['check', '--verify', '--time', 'src/numbers.zena']);
+      equal(timed.exitCode, 2, described(timed));
+      isTrue(timed.stderr.contains('--time does not go with --verify'), described(timed));
     } finally {
       await scratch.remove();
     }

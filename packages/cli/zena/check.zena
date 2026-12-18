@@ -9,6 +9,10 @@
  *
  * Diagnostics print to stderr and the command exits 1 on error, 2 on
  * usage errors, and 0 (silent unless `--verbose`) when everything checks.
+ *
+ * With `--verify` the same files or package are also handed to the
+ * static verifier (`verify.zena`), whose compile runs the same check
+ * and prints the same diagnostics.
  */
 
 import { ParsedArgs } from 'zena:args';
@@ -20,11 +24,19 @@ import { packageCacheDir } from './compile.zena';
 import {
   Options, envSet, repoRelative, resolveUserPath, stdlibDir, userCwd, workspaceRoot,
 } from './env.zena';
+import { verifyCommand } from './verify.zena';
 
 export async function checkCommand(args: ParsedArgs, options: Options): Future<i32> {
   let target = args.getOption('target') ?? defaultTarget;
   let time = args.getFlag('time');
   let verbose = options.verbose || args.getFlag('verbose');
+  if (args.getFlag('verify')) {
+    if (time) {
+      console.error('Error: --time does not go with --verify');
+      return 2;
+    }
+    return await verifyCommand(args, options);
+  }
   if (args.rest.length == 0) {
     return await checkPackage(target, time, verbose);
   }
