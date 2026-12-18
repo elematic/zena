@@ -30,7 +30,7 @@ import {
   getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeTuple, pendingNoneTuple, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases,
 } from '../codegen-utils.zena';
 import {
-  allClassMembers, typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf, boxedTupleUnionLayout, isTupleOrTupleUnion, unwrapExtensionForEq, unwrapExtensionType,
+  allClassMembers, typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, recordsShareLayout, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf, boxedTupleUnionLayout, isTupleOrTupleUnion, unwrapExtensionForEq, unwrapExtensionType,
 } from '../type-mapping.zena';
 
 import { dirName, normalizePath } from '../../module-resolver.zena';
@@ -1176,11 +1176,13 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
    * tuple's function, or a class's `hashCode`.
    */
   /**
-   * Demands what the tuple adaptation recorded on `n` packs (#1132):
-   * each element packed from a class into an interface needs the pair's
-   * class-interface vtable, and each repacked from one interface into
-   * another needs both interfaces. Both walks run this, since the
-   * checker's dependency records do not carry node-level adaptations.
+   * Demands what the tuple adaptation recorded on `n` converts (#1132,
+   * #1744): each element packed from a class into an interface needs the
+   * pair's class-interface vtable, each repacked from one interface into
+   * another needs both interfaces, and each record copied to another
+   * record type needs what a record adaptation does. Both walks run
+   * this, since the checker's dependency records do not carry node-level
+   * adaptations.
    */
   #registerTupleAdaptation(n: Node, model: SemanticModel,
       resolveType: (t: Type) => Type): void {
@@ -1209,6 +1211,14 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       } else if (s is InterfaceType && t is InterfaceType) {
         this.pass.typeLowerer.discoverType(s, model);
         this.pass.typeLowerer.discoverType(t, model);
+      } else if (s is RecordType && t is RecordType) {
+        // Discovered before the layouts are compared, which name the
+        // fields' wasm types. A record held as the target's is cast.
+        this.pass.typeLowerer.discoverType(t, model);
+        this.pass.typeLowerer.discoverType(s, model);
+        if (!recordsShareLayout(this.pass.wasm, s, t, null)) {
+          this.#registerRecordCopy(s, t, model);
+        }
       } else if (s is TupleType && t is TupleType) {
         this.#demandTuplePacks(s, t, model);
       }
@@ -1245,17 +1255,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     if (adaptation != null) {
       let srcRec = unwrapAliases(resolveType(adaptation.source)) as RecordType;
       let tgtRec = unwrapAliases(resolveType(adaptation.target)) as RecordType;
-      typeLowerer.discoverType(tgtRec, model);
-      typeLowerer.discoverType(srcRec, model);
-      if (srcRec.isExistential || tgtRec.isExistential) {
-        this.#registerExistentialConversion(srcRec, tgtRec, model);
-      } else {
-        let inFields = recordWasmFields(this.pass.wasm, srcRec, null);
-        let outFields = recordWasmFields(this.pass.wasm, tgtRec, null);
-        this.pass.wasm.getAdaptedRecordDispatch(model,
-            inFields, sortedOptionalNames(srcRec),
-            outFields, sortedOptionalNames(tgtRec));
-      }
+      this.#registerRecordCopy(srcRec, tgtRec, model);
     }
     let boolTuple = model.getBooleanTupleAdaptation(n);
     if (boolTuple != null) {
@@ -1290,6 +1290,26 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           }
         }
       }
+    }
+  }
+
+  /**
+   * Registers what a copy of a record of type `srcRec` to the shape of
+   * `tgtRec` needs: the adapted record dispatch it repacks with, or the
+   * tables of a conversion when either type is existential.
+   */
+  #registerRecordCopy(srcRec: RecordType, tgtRec: RecordType, model: SemanticModel): void {
+    let typeLowerer = this.pass.typeLowerer;
+    typeLowerer.discoverType(tgtRec, model);
+    typeLowerer.discoverType(srcRec, model);
+    if (srcRec.isExistential || tgtRec.isExistential) {
+      this.#registerExistentialConversion(srcRec, tgtRec, model);
+    } else {
+      let inFields = recordWasmFields(this.pass.wasm, srcRec, null);
+      let outFields = recordWasmFields(this.pass.wasm, tgtRec, null);
+      this.pass.wasm.getAdaptedRecordDispatch(model,
+          inFields, sortedOptionalNames(srcRec),
+          outFields, sortedOptionalNames(tgtRec));
     }
   }
 

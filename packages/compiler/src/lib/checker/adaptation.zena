@@ -9,7 +9,7 @@ import { CheckerContext } from './context.zena';
 import { tryInstantiateGenericFunction } from './generics.zena';
 import { recordUnionMembersOf } from './members.zena';
 import {
-  isAssignableTo, isWellKnownClassType, sameRecordShape, tupleElementsPack, typesEqual
+  isAssignableTo, isWellKnownClassType, sameRecordShape, tupleElementsConvert, typesEqual
 } from './relations.zena';
 import { subtractNullFromType } from './unions.zena';
 import { growable } from 'zena:core';
@@ -343,7 +343,7 @@ export function checkAndRegisterInterfaceAdaptation(ctx: CheckerContext, node: N
             "': an allocation here.",
             DiagnosticCode.Adaptation, node.loc);
       }
-      ctx.model.setRecordAdaptation(node, nonNullSrc, nonNullTgt);
+      ctx.model.setRecordAdaptation(node, nonNullSrc, nonNullTgt, sourceIsNullable);
     }
   }
 
@@ -381,17 +381,18 @@ export function checkAndRegisterInterfaceAdaptation(ctx: CheckerContext, node: N
 
 /**
  * Records a tuple used as a tuple of another type when some element has
- * to be packed into an interface or repacked into another one, so that
- * codegen copies the tuple and converts those elements (#1132). The
- * other elements of such a tuple, and every element of a tuple that
- * needs no packing, are cast: a tuple's struct holds each class-typed
- * element at a class its group shares (#1137).
+ * to be packed into an interface, repacked into another one, or copied
+ * to another record type, so that codegen copies the tuple and converts
+ * those elements (#1132, #1744). The other elements of such a tuple,
+ * and every element of a tuple that needs no conversion, are cast: a
+ * tuple's struct holds each class-typed element at a class its group
+ * shares (#1137).
  */
 function recordTupleAdaptation(ctx: CheckerContext, node: Node, source: Type, target: Type,
     sourceNullable: boolean): void {
   let s = baseType(source);
   let t = baseType(unwrapAliases(subtractNullFromType(target)));
-  if (s is TupleT && t is TupleT && tupleElementsPack(s, t) && isAssignableTo(ctx, s, t)) {
+  if (s is TupleT && t is TupleT && tupleElementsConvert(ctx, s, t) && isAssignableTo(ctx, s, t)) {
     ctx.model.setTupleAdaptation(node, s, t, sourceNullable);
   }
 }

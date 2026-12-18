@@ -573,10 +573,11 @@ export function sameRecordShape(ctx: CheckerContext, s: RecordT, t: RecordT): bo
 
 /**
  * Whether a tuple of type `s` used as one of type `t` has an element
- * that is packed into an interface or repacked into another, directly
+ * that is converted: packed into an interface, repacked into another,
+ * or a record copied to a record type it is not laid out as, directly
  * or in a nested tuple.
  */
-export function tupleElementsPack(s: TupleT, t: TupleT): boolean {
+export function tupleElementsConvert(ctx: CheckerContext, s: TupleT, t: TupleT): boolean {
   if (s.elementTypes.length != t.elementTypes.length || typesEqual(s, t)) {
     return false;
   }
@@ -590,7 +591,11 @@ export function tupleElementsPack(s: TupleT, t: TupleT): boolean {
       if (se is InterfaceType && !typesEqual(se, te)) {
         return true;
       }
-    } else if (se is TupleT && te is TupleT && tupleElementsPack(se, te)) {
+    } else if (se is RecordT && te is RecordT) {
+      if (!sameRecordShape(ctx, se, te)) {
+        return true;
+      }
+    } else if (se is TupleT && te is TupleT && tupleElementsConvert(ctx, se, te)) {
       return true;
     }
   }
@@ -615,7 +620,7 @@ function isReadAs(ctx: CheckerContext, source: Type, base: Type): boolean {
   }
   if (t is TupleT) {
     if (!(s is TupleT) || s.elementTypes.length != t.elementTypes.length ||
-        tupleElementsPack(s, t)) {
+        tupleElementsConvert(ctx, s, t)) {
       return false;
     }
     for (var i = 0; i < s.elementTypes.length; i += 1) {

@@ -358,11 +358,21 @@ export final class EdgeDrop {
   new(this.symbolId, this.onTrueArm);
 }
 
+/**
+ * A record used as a record type it is not laid out as (one with fewer
+ * fields, say): codegen copies it to the shape of `target`.
+ */
 export final class RecordAdaptation {
   source: RecordType;
   target: RecordType;
+  /**
+   * The adapted expression can be null (`{a: i32, b: i32} | null`
+   * flowing into `{a: i32} | null`), so the copy runs under a null
+   * guard.
+   */
+  sourceNullable: boolean;
 
-  new(this.source, this.target);
+  new(this.source, this.target, this.sourceNullable = false);
 }
 
 /**
@@ -420,9 +430,11 @@ export final class InterfaceAdaptation {
 /**
  * A tuple used as a tuple of another type whose elements need more than
  * a cast: an element packed from a class into an interface, or repacked
- * from one interface into another, directly or in a nested tuple
- * (`(Bird, i32)` passed as `(Named, i32)`). Codegen builds a tuple of
- * the target type from the source's elements (#1132).
+ * from one interface into another (`(Bird, i32)` passed as
+ * `(Named, i32)`, #1132), or a record copied to a record type it is not
+ * laid out as (`({lo: i32, hi: i32, tag: i32}, i32)` passed as
+ * `({lo: i32, hi: i32}, i32)`, #1744), directly or in a nested tuple.
+ * Codegen builds a tuple of the target type from the source's elements.
  */
 export final class TupleAdaptation {
   source: TupleType;
@@ -662,8 +674,9 @@ export final class SemanticModel {
    */
   #recordAdaptations = new NodeMap<RecordAdaptation>();
 
-  setRecordAdaptation(node: Node, source: RecordType, target: RecordType): void {
-    this.#recordAdaptations[node] = new RecordAdaptation(source, target);
+  setRecordAdaptation(node: Node, source: RecordType, target: RecordType,
+      sourceNullable: boolean = false): void {
+    this.#recordAdaptations[node] = new RecordAdaptation(source, target, sourceNullable);
   }
 
   getRecordAdaptationDirect(node: Node): RecordAdaptation | null {

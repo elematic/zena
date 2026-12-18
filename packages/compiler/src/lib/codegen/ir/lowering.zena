@@ -46,7 +46,7 @@ import {
   noCaptures,
 } from '../wasm-module.zena';
 import {
-  typeToValType, typeToValTypeWithSub, eraseTypeParameters, substituteTypeParamsInClassContext, substituteTypeParamsInFunctionContext, InlineLayout, inlineLayoutOf, inlineParamLayoutOf, inlineRecordParamOf, inlineRecordResultOf, getInterfaceTypeParameters, substituteTypeParamsInCodegen, nestedInlineTuple, nestedInlineRecord, nestedInlineUnion, inlineRecordUnionMembers, flattenInlineTuple, recordFieldsTuple, recordFieldNames, inlineRecordFieldsLayout, boxedRecordWithFields, boxedFieldType, pathIndex, getClosureStruct, getClosureKey, getNonNullableType, recordWasmFields, sortedOptionalNames, interfaceCallSlotName, findImplementedInterfaceType, unwrapExtensionType,
+  typeToValType, typeToValTypeWithSub, eraseTypeParameters, substituteTypeParamsInClassContext, substituteTypeParamsInFunctionContext, InlineLayout, inlineLayoutOf, inlineParamLayoutOf, inlineRecordParamOf, inlineRecordResultOf, getInterfaceTypeParameters, substituteTypeParamsInCodegen, nestedInlineTuple, nestedInlineRecord, nestedInlineUnion, inlineRecordUnionMembers, flattenInlineTuple, recordFieldsTuple, recordFieldNames, inlineRecordFieldsLayout, boxedRecordWithFields, boxedFieldType, pathIndex, getClosureStruct, getClosureKey, getNonNullableType, recordWasmFields, recordsShareLayout, sortedOptionalNames, interfaceCallSlotName, findImplementedInterfaceType, unwrapExtensionType,
 } from '../type-mapping.zena';
 
 import { IrBody, IrOp, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag, IrSources, IrOldValue, IrMemberSite } from './ir.zena';
@@ -7167,6 +7167,20 @@ export final class FunctionLowerer {
     if (!(sourceRec is RecordType) || !(targetRec is RecordType)) {
       return this.#bailValue('record adaptation shape');
     }
+    if (ra.sourceNullable) {
+      return this.#convertNullable(value, 'nullable record adaptation',
+          (record) => this.#copyRecord(record, sourceRec, targetRec));
+    }
+    return this.#copyRecord(value, sourceRec, targetRec);
+  }
+
+  /**
+   * `value`, a record of type `sourceRec` that is not null, copied to
+   * the shape of `targetRec`: the record held through a dispatch adapted
+   * to the target's fields, or converted when either type is
+   * existential.
+   */
+  #copyRecord(value: i32, sourceRec: RecordType, targetRec: RecordType): i32 {
     if (sourceRec.isExistential || targetRec.isExistential) {
       return this.#convertExistential(sourceRec, targetRec, value);
     }
@@ -7428,28 +7442,40 @@ export final class FunctionLowerer {
    */
   #adaptTuple(value: i32, source: TupleType, target: TupleType, nullable: boolean): i32 {
     let sourceVt = typeToValTypeWithSub(this.wasm, source, this.func);
+    let copy = (tuple: i32) => this.#copyAdaptedTuple(
+        this.#cx().conformToSlot(tuple, sourceVt, 'tuple adaptation source'), source, target);
     if (!nullable) {
-      let held = this.#cx().conformToSlot(value, sourceVt, 'tuple adaptation source');
-      return this.#copyAdaptedTuple(held, source, target);
+      return copy(value);
+    }
+    return this.#convertNullable(value, 'nullable tuple adaptation', copy);
+  }
+
+  /**
+   * `convert` of `value`, which can be null, under a null guard: a null
+   * passes through as a null of the type `convert` gives. Converting the
+   * null itself would trap, or build a value that is not null, such as
+   * an interface's fat pointer around nothing.
+   */
+  #convertNullable(value: i32, what: String, convert: (nonNull: i32) => i32): i32 {
+    if (!isRefValType(this.#valueType(value))) {
+      return this.#bailValue(`${what} operand`);
     }
     let isNull = this.b.emit(
         IrOp.ref_is_null, new ValTypeI32() as ValType, value, -1);
     let nullB = this.b.newBlock();
-    let copyB = this.b.newBlock();
+    let convertB = this.b.newBlock();
     let mergeB = this.b.newBlock();
-    this.b.brIf(isNull, nullB, this.#noArgs(), copyB, this.#noArgs());
+    this.b.brIf(isNull, nullB, this.#noArgs(), convertB, this.#noArgs());
 
-    this.b.switchTo(copyB);
-    let held = this.#cx().conformToSlot(this.#strippedNonNull(value), sourceVt,
-        'tuple adaptation source');
-    let copied = this.#copyAdaptedTuple(held, source, target);
-    let copiedVt = this.#valueType(copied);
-    if (!(copiedVt is ValTypeRef)) {
-      return this.#bailValue('nullable tuple adaptation result');
+    this.b.switchTo(convertB);
+    let converted = convert(this.#strippedNonNull(value));
+    let convertedVt = this.#valueType(converted);
+    if (!(convertedVt is ValTypeRef)) {
+      return this.#bailValue(`${what} result`);
     }
-    let mergedVt = new ValTypeRefNull(copiedVt.target) as ValType;
+    let mergedVt = new ValTypeRefNull(convertedVt.target) as ValType;
     let resultParam = this.b.blockParam(mergeB, mergedVt);
-    this.b.br(mergeB, this.#oneArg(copied));
+    this.b.br(mergeB, this.#oneArg(converted));
 
     this.b.switchTo(nullB);
     this.b.br(mergeB, this.#oneArg(this.#nullDefault(mergedVt)));
@@ -7505,6 +7531,11 @@ export final class FunctionLowerer {
         let held = cx.conformToSlot(element, ifaceVt, 'tuple adaptation element');
         element = if (elementNullable) this.#repackInterfaceNullable(held, s, t)
             else cx.repackInterface(held, s, t);
+      } else if (s is RecordType && t is RecordType &&
+          !recordsShareLayout(this.wasm, s, t, this.func)) {
+        let recordVt = typeToValTypeWithSub(this.wasm, sourceElement, this.func);
+        let held = cx.conformToSlot(element, recordVt, 'tuple adaptation element');
+        element = this.#applyRecordAdaptation(new RecordAdaptation(s, t, elementNullable), held);
       } else if (s is TupleType && t is TupleType) {
         element = this.#adaptTuple(element, s, t, elementNullable);
       }
@@ -7521,61 +7552,13 @@ export final class FunctionLowerer {
    * So null branches around the pack and produces a null fat pointer.
    */
   #packInterfaceNullable(value: i32, ct: ClassType, it: InterfaceType): i32 {
-    if (!isRefValType(this.#valueType(value))) {
-      this.#bail('nullable interface adaptation operand');
-    }
-    let isNull = this.b.emit(
-        IrOp.ref_is_null, new ValTypeI32() as ValType, value, -1);
-    let nullB = this.b.newBlock();
-    let packB = this.b.newBlock();
-    let mergeB = this.b.newBlock();
-    this.b.brIf(isNull, nullB, this.#noArgs(), packB, this.#noArgs());
-
-    this.b.switchTo(packB);
-    let packed = this.#packInterface(this.#strippedNonNull(value), ct, it);
-    let packedVt = this.#valueType(packed);
-    if (!(packedVt is ValTypeRef)) {
-      this.#bail('nullable interface adaptation result');
-    }
-    let mergedVt = new ValTypeRefNull(packedVt.target) as ValType;
-    let resultParam = this.b.blockParam(mergeB, mergedVt);
-    this.b.br(mergeB, this.#oneArg(packed));
-
-    this.b.switchTo(nullB);
-    this.b.br(mergeB, this.#oneArg(this.#nullDefault(mergedVt)));
-
-    this.b.switchTo(mergeB);
-    this.#cx().reachable = true;
-    return resultParam;
+    return this.#convertNullable(value, 'nullable interface adaptation',
+        (instance) => this.#packInterface(instance, ct, it));
   }
 
   #repackInterfaceNullable(value: i32, srcIt: InterfaceType, tgtIt: InterfaceType): i32 {
-    if (!isRefValType(this.#valueType(value))) {
-      this.#bail('nullable interface adaptation operand');
-    }
-    let isNull = this.b.emit(
-        IrOp.ref_is_null, new ValTypeI32() as ValType, value, -1);
-    let nullB = this.b.newBlock();
-    let packB = this.b.newBlock();
-    let mergeB = this.b.newBlock();
-    this.b.brIf(isNull, nullB, this.#noArgs(), packB, this.#noArgs());
-
-    this.b.switchTo(packB);
-    let packed = this.#cx().repackInterface(this.#strippedNonNull(value), srcIt, tgtIt);
-    let packedVt = this.#valueType(packed);
-    if (!(packedVt is ValTypeRef)) {
-      this.#bail('nullable interface adaptation result');
-    }
-    let mergedVt = new ValTypeRefNull(packedVt.target) as ValType;
-    let resultParam = this.b.blockParam(mergeB, mergedVt);
-    this.b.br(mergeB, this.#oneArg(packed));
-
-    this.b.switchTo(nullB);
-    this.b.br(mergeB, this.#oneArg(this.#nullDefault(mergedVt)));
-
-    this.b.switchTo(mergeB);
-    this.#cx().reachable = true;
-    return resultParam;
+    return this.#convertNullable(value, 'nullable interface adaptation',
+        (held) => this.#cx().repackInterface(held, srcIt, tgtIt));
   }
 
   /**
