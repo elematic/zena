@@ -1075,9 +1075,10 @@ compiler does then is a setting of the package being built.
 
 The setting belongs to the package whose code has the value. A strict
 package can depend on a package that is not strict, and the other way
-round: each package's own code is compiled under its own setting. How
-the setting is written in a manifest, and whether one library of a
-package can differ from the rest, are open.
+round: each package's own code is compiled under its own setting. The
+setting is for a whole package, in its manifest, and no library of
+the package can differ from the rest. The name of the manifest's field
+is open.
 
 Both settings replace today's rule A, under which the cast is always
 written. [refinement-types.md](refinement-types.md) still describes
@@ -1379,7 +1380,7 @@ Three commands exist today.
 - `zena build` compiles one program from its entry.
 
 `zena check` and `zena verify` already look at the same code. They
-differ in how much they ask about it. So the proposal is two commands
+differ in how much they ask about it. So the design is two commands
 and one flag, over one pipeline and one cache, where a proof found by
 any of the four runs is found by the others.
 
@@ -1409,7 +1410,7 @@ Three rules are behind the table.
   program runs, and a clause proved loses its check. On `zena check`
   it also writes the proof record. It means the same thing on both
   commands.
-- **`zena verify` is then `zena check --verify`**, and need not remain
+- **`zena verify` is then `zena check --verify`**, and does not remain
   a command of its own.
 
 The flag is on both commands because the two compile different code.
@@ -1630,9 +1631,10 @@ What a miss costs depends on the clause and on the client's package.
 For an unmarked `requires` the check stays and nothing fails. For a
 `static requires` the solver is asked, once, and the verdict is kept.
 Only a strict package turns a miss on a refinement type into an error,
-and such a package has asked for that. So the guarantee for an
-identical guard can be stated as a rule of the language, and what the
-rules show for a narrower guard can grow without being promised.
+and such a package has asked for that. So the language promises the
+guard with the callee's own condition, and nothing about a narrower
+one. What the rules show for a narrower guard can grow, and the
+promise can be widened later if clients turn out to need it.
 
 ## The compiler's passes
 
@@ -1981,14 +1983,14 @@ What these suggest for the three costs:
 | Generic inference takes the base type when arguments mix the two    | Leaning yes                                           |
 | The pass of fixed rules is called value analysis                    | Decided                                               |
 | An unshown value gets an inserted check, or an error when strict    | Decided, not built                                    |
-| How a package says it is strict, and whether per library            | Open                                                  |
+| Strict is a setting of a whole package, in its manifest             | Decided; the field's name is open                     |
 | A build trusts a proof record that ships with a package             | Decided, not built                                    |
 | A command that runs a package's recorded proofs again               | Open                                                  |
-| A guard with the callee's own condition always satisfies it         | Leaning yes; the set of conditions is not written     |
-| What the rules show for a narrower guard is promised                | Proposed: no, it may only grow                        |
+| A guard with the callee's own condition always satisfies it         | Decided; the set of conditions is not written         |
+| What the rules show for a narrower guard is promised                | Decided: no, it may only grow                         |
 | A public precondition is unmarked unless it cannot be run           | Open                                                  |
-| `zena check` asks the solver about `static` clauses, as a build     | Proposed                                              |
-| `--verify` on `zena check` and `zena build`; no `zena verify`       | Proposed                                              |
+| `zena check` asks the solver about `static` clauses, as a build     | Decided, not built                                    |
+| `--verify` on `zena check` and `zena build`; no `zena verify`       | Decided, not built                                    |
 | A command that lists the inserted checks still in a build           | Open                                                  |
 | A `var` takes the base type, with facts tracked per point           | Open                                                  |
 | How a precondition names its error                                  | Open                                                  |
