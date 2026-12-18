@@ -4,9 +4,9 @@
 // what it prints is what the test checks.
 import { getArguments } from 'zena:cli';
 import { Future } from 'zena:async';
-import { Disposable, Result } from 'zena:core';
+import { Borrow, Disposable, Own, Result, Unmanaged, adopt, disown } from 'zena:core';
 import {
-  Extension, LoadOptions, fromExtension, fromProgram, loadExtension,
+  Extension, LoadOptions, fromExtension, fromProgram, loadExtension, plugin,
 } from 'zena:extensions';
 import { Duration, milliseconds, monotonic, sleep } from 'zena:time';
 import { Ops } from 'test:ext/ops';
@@ -31,7 +31,7 @@ var waitTogether = 0;
  * What the caller serves to one extension: the object its plugin
  * object vends, which knows which extension it serves.
  */
-export class Callbacks implements Disposable {
+export resource class Callbacks {
   #extension: u32;
 
   new(ext: u32) : #extension = ext;
@@ -55,7 +55,7 @@ export class Callbacks implements Disposable {
     waiting -= 1;
   }
 
-  [Disposable.dispose](): void {
+  [Disposable.dispose](this: Own<this>): void {
     console.log(`callbacks ${this.#extension} disposed`);
   }
 }
@@ -67,26 +67,26 @@ export class Callbacks implements Disposable {
  * The host asks for each once. The `create` static the WIT declares is
  * written by the compiler.
  */
-export class Child implements Disposable {
+export resource class Child {
   #number: u32;
 
   new(number: u32) : #number = number;
 
-  callbacks(): Callbacks {
+  callbacks(): Own<Callbacks> {
     return new Callbacks(this.#number);
   }
 
-  store(): Store {
+  store(): Own<Store> {
     return new Store(this.#number);
   }
 
-  [Disposable.dispose](): void {}
+  [Disposable.dispose](this: Own<this>): void {}
 }
 
 var loadCount = 0 as u32;
 
 /** A transaction: the caller's resource, which the extension holds. */
-export class Txn implements Disposable {
+export resource class Txn {
   var #sum = 0 as u32;
   var #puts = 0 as u32;
 
@@ -105,39 +105,39 @@ export class Txn implements Disposable {
     return this.#puts;
   }
 
-  [Disposable.dispose](): void {
+  [Disposable.dispose](this: Own<this>): void {
     console.log('txn dropped');
   }
 }
 
 /** The store served to one extension. */
-export class Store implements Disposable {
+export resource class Store {
   #extension: u32;
 
   new(ext: u32) : #extension = ext;
 
-  begin(): Txn {
+  begin(): Own<Txn> {
     console.log(`begin for ${this.#extension}`);
     return new Txn();
   }
 
-  size(txn: Txn): u32 {
+  size(txn: Borrow<Txn>): u32 {
     return txn.puts();
   }
 
-  [Disposable.dispose](): void {}
+  [Disposable.dispose](this: Own<this>): void {}
 }
 
 /** Loads `name`, which may import this program's `callbacks`. */
 /** Loads `name` as the `child` kind, numbering the loads from 1. */
 async function load(name: String, options: LoadOptions = {}): Future<Extension> {
   loadCount += 1 as u32;
-  let plugin = new Child(loadCount);
-  var full: LoadOptions = {plugin, kind: 'child'};
+  let childPlugin = plugin(new Child(loadCount));
+  var full: LoadOptions = {plugin: childPlugin, kind: 'child'};
   if (let {callTimeout} = options) {
-    full = {plugin, kind: 'child', callTimeout};
+    full = {plugin: childPlugin, kind: 'child', callTimeout};
   } else if (let {memoryLimit} = options) {
-    full = {plugin, kind: 'child', memoryLimit};
+    full = {plugin: childPlugin, kind: 'child', memoryLimit};
   }
   let loaded = await loadExtension(`${fixtures}/${name}`,
       [fromProgram('test:ext/callbacks@1.0.0'), fromProgram('test:ext/store@1.0.0')],
@@ -250,17 +250,21 @@ async function resources(): Future<void> {
   showU32('transact', await ops.transact('k', 7 as u32));
   let sessions = Sessions.attach(ext.handle);
   let opened = await sessions.open('a');
-  if (opened is (false, String)) {
-    console.log(`open failed: ${opened[1]}`);
-    return;
+  match (opened) {
+    case (false, let err): {
+      console.log(`open failed: ${err}`);
+      return;
+    }
+    case (true, let a): {
+      showU32('a.bump', await a.bump());
+      showU32('a.bump', await a.bump());
+      if (let (true, b) = await sessions.open('b')) {
+        showU32('b.bump', await b.bump());
+        a.[Disposable.dispose]();
+        showU32('disposed', await sessions.disposed());
+      }
+    }
   }
-  let a = opened[1];
-  showU32('a.bump', await a.bump());
-  showU32('a.bump', await a.bump());
-  let b = (await sessions.open('b') as (true, Session))[1];
-  showU32('b.bump', await b.bump());
-  a.[Disposable.dispose]();
-  showU32('disposed', await sessions.disposed());
 }
 
 /** Two extensions: the relay's `ops` is the child's export. */
@@ -281,7 +285,7 @@ async function relays(): Future<void> {
 }
 
 /** `slow(ms, x)` on `ops`, and whether it took at least `ms`. */
-async function timed(ops: Ops, ms: u32, x: i32): Future<(Result<i32, String>, boolean)> {
+async function timed(ops: Unmanaged<Ops>, ms: u32, x: i32): Future<(Result<i32, String>, boolean)> {
   let started = monotonic();
   let r = await ops.slow(ms, x);
   let waited = !((monotonic() - started) - milliseconds(ms as i64)).isNegative();
@@ -290,10 +294,11 @@ async function timed(ops: Ops, ms: u32, x: i32): Future<(Result<i32, String>, bo
 
 /** Two calls in flight at once, each with its own call back. */
 async function concurrent(): Future<void> {
-  let ops = Ops.attach((await load('child.wasm')).handle);
+  let ops = disown(Ops.attach((await load('child.wasm')).handle));
   waitTogether = 2;
   let both = await Future.all([timed(ops, 150 as u32, 5), timed(ops, 150 as u32, 7)]);
   waitTogether = 0;
+  adopt(ops).[Disposable.dispose]();
   showI32('slow(5)', both[0][0]);
   showI32('slow(7)', both[1][0]);
   // Each call waited its own 150ms, and the two were waiting at once:

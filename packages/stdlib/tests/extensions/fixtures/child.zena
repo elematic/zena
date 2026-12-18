@@ -4,13 +4,13 @@
 import { lookup, wait } from 'test:ext/callbacks';
 import { begin, size } from 'test:ext/store';
 import { Future } from 'zena:async';
-import { Disposable } from 'zena:core';
+import { Disposable, Own } from 'zena:core';
 
 var calls = 0 as u32;
 var sessionsDropped = 0 as u32;
 
 /** A resource of the child's, held by the caller through a proxy. */
-export class Session implements Disposable {
+export resource class Session {
   #name: String;
   var #count = 0 as u32;
 
@@ -21,12 +21,12 @@ export class Session implements Disposable {
     return this.#count;
   }
 
-  [Disposable.dispose](): void {
+  [Disposable.dispose](this: Own<this>): void {
     sessionsDropped += 1 as u32;
   }
 }
 
-export async function open(name: String): Future<Session> {
+export async function open(name: String): Future<Own<Session>> {
   return new Session(name);
 }
 
@@ -35,7 +35,7 @@ export async function disposed(): Future<u32> {
 }
 
 export async function transact(key: String, value: u32): Future<u32> {
-  using txn = begin();
+  let txn = begin();
   txn.put(key, value);
   txn.put(`${key}2`, value + (1 as u32));
   let held = size(txn);
