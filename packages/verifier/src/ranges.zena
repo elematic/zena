@@ -21,14 +21,14 @@
  * is.
  */
 
-import {HashMap} from 'zena:collections';
+import {HashMap, HashSet} from 'zena:collections';
 import {ContractKind, ContractMode} from 'compiler/ast';
 import {IrBody, IrClauseCheck, IrOp} from 'compiler/codegen/ir/ir';
 import {constantOf} from 'compiler/codegen/verification';
 import {ValType, ValTypeI32, ValTypeI64} from 'compiler/codegen/wasm';
 import {WasmField, WasmFunction} from 'compiler/codegen/wasm-module';
 import {calleeIn} from './translate.zena';
-import {SiteKind, Sites, fieldOf, globalOf} from './writes.zena';
+import {SiteKind, Sites, WriteBounds, fieldOf, globalOf} from './writes.zena';
 
 let I32_MAX: i64 = 2147483647;
 let I32_MIN: i64 = -I32_MAX - 1;
@@ -210,13 +210,37 @@ final class Facts {
    * that can be assigned.
    */
   fields: HashMap<i32, HashMap<i32, i32>>;
+  /**
+   * By a call's callee and arguments: the value an earlier call with
+   * them gave, for a callee that changes nothing, while nothing the
+   * callee may read has been assigned.
+   */
+  calls: HashMap<String, i32>;
+  /**
+   * The values that are not zero, where a range cannot say so: a test
+   * of a call's result leaves every `i32` but 0.
+   */
+  nonZero: HashSet<i32>;
+  /** Whether no path to here assigned anything or called a function that may. */
+  var atEntry = true;
 
-  new() : ranges = new HashMap<i32, Range>(), fields = new HashMap<i32, HashMap<i32, i32>>();
+  new()
+    : ranges = new HashMap<i32, Range>(),
+      fields = new HashMap<i32, HashMap<i32, i32>>(),
+      calls = new HashMap<String, i32>(),
+      nonZero = new HashSet<i32>();
 
   copy(): Facts {
     let copy = new Facts();
+    copy.atEntry = this.atEntry;
+    for (let value in this.nonZero) {
+      copy.nonZero.add(value);
+    }
     for (let {key, value} in this.ranges) {
       copy.ranges[key] = value;
+    }
+    for (let {key, value} in this.calls) {
+      copy.calls[key] = value;
     }
     for (let {key, value} in this.fields) {
       let held = new HashMap<i32, i32>();
@@ -231,9 +255,20 @@ final class Facts {
   /** What both hold: a range that covers both ranges, and a field that holds one value in both. */
   joined(other: Facts): Facts {
     let joined = new Facts();
+    joined.atEntry = this.atEntry && other.atEntry;
+    for (let value in this.nonZero) {
+      if (other.nonZero.has(value)) {
+        joined.nonZero.add(value);
+      }
+    }
     for (let {key, value} in this.ranges) {
       if (let (true, theirs) = other.ranges.get(key)) {
         joined.ranges[key] = joinRanges(value, theirs);
+      }
+    }
+    for (let {key, value} in this.calls) {
+      if (other.calls.getOr(key, -1) == value) {
+        joined.calls[key] = value;
       }
     }
     for (let {key, value} in this.fields) {
@@ -255,8 +290,23 @@ final class Facts {
   }
 
   same(other: Facts): boolean {
-    if (this.ranges.size != other.ranges.size || this.fields.size != other.fields.size) {
+    if (
+      this.atEntry != other.atEntry || this.ranges.size != other.ranges.size ||
+      this.fields.size != other.fields.size ||
+      this.calls.size != other.calls.size ||
+      this.nonZero.size != other.nonZero.size
+    ) {
       return false;
+    }
+    for (let value in this.nonZero) {
+      if (!other.nonZero.has(value)) {
+        return false;
+      }
+    }
+    for (let {key, value} in this.calls) {
+      if (other.calls.getOr(key, -1) != value) {
+        return false;
+      }
     }
     for (let {key, value} in this.ranges) {
       if (let (true, theirs) = other.ranges.get(key)) {
@@ -284,8 +334,10 @@ final class Facts {
     return true;
   }
 
-  /** Forgets what every field that can be assigned holds. */
+  /** Forgets what every field that can be assigned holds, and what every call gave. */
   forgetMutableFields(): void {
+    this.calls.clear();
+    this.atEntry = false;
     let mutable = new GrowableArray<i32>();
     for (let {key} in this.fields) {
       if (key % 2 == 1) {
@@ -310,6 +362,16 @@ final class Edge {
   new(this.source, this.target, this.argStart);
 }
 
+/** The call a callee's body is analysed for: the caller's analysis, its facts at the call, and the arguments. */
+final class Outer {
+  analysis: RangeAnalysis;
+  facts: Facts;
+  /** The call's arguments, as the caller's values. */
+  values: GrowableArray<i32>;
+
+  new(this.analysis, this.facts, this.values);
+}
+
 /** What the pass found for one clause check. */
 export final class RangeVerdict {
   record: IrClauseCheck;
@@ -325,14 +387,19 @@ export final class RangeVerdict {
 
 /**
  * The pass over one body. `bodies` has the callees whose `requires`
- * checks are asked about at each call, with the ranges of the call's
- * arguments. `given` has the ranges of the body's own parameters,
- * for such a callee.
+ * checks are asked about at each call. `bounds` says which callees
+ * change nothing a caller sees, so that two calls of one with the same
+ * arguments are one value. `outer` is the call that a callee's body is
+ * analysed for.
  */
 export final class RangeAnalysis {
   #body: IrBody;
   #bodies: HashMap<WasmFunction, IrBody> | null;
-  #given: GrowableArray<Range | null> | null;
+  #bounds: WriteBounds | null;
+  #outer: Outer | null;
+  /** In a callee's analysis, by value: the caller's value it is. */
+  #outerValue = new HashMap<i32, i32>();
+  #calleeNumbers = new HashMap<WasmFunction, i32>();
   #sites: Sites;
   /** By `br_if`: the clause check it is. */
   #checks: HashMap<i32, IrClauseCheck>;
@@ -365,11 +432,13 @@ export final class RangeAnalysis {
   new(
     body: IrBody,
     bodies: HashMap<WasmFunction, IrBody> | null = null,
-    given: GrowableArray<Range | null> | null = null
+    bounds: WriteBounds | null = null,
+    outer: Outer | null = null
   )
     : #body = body,
       #bodies = bodies,
-      #given = given,
+      #bounds = bounds,
+      #outer = outer,
       #sites = new Sites(body),
       #checks = new HashMap<i32, IrClauseCheck>(),
       #isUnrun = new FixedArray<boolean>(body.instCount(), false),
@@ -536,15 +605,19 @@ export final class RangeAnalysis {
     for (var index = 0; index < params.length; index += 1) {
       let param = params[index];
       this.#same[param] = param;
+      let outer = this.#outer;
+      let isArgument = block == 0 && outer != null && index < outer.values.length;
+      if (isArgument && outer != null) {
+        this.#outerValue[param] = outer.values[index];
+      }
       let width = widthOf(body.resultType(param));
       if (width == 0) {
         continue;
       }
       var range: Range | null = null;
       if (block == 0) {
-        let given = this.#given;
-        if (given != null && index < given.length) {
-          range = given[index];
+        if (isArgument && outer != null) {
+          range = outer.analysis.rangeAt(outer.facts, outer.values[index]);
         }
         if (range == null) {
           range = fullRange(width);
@@ -633,6 +706,37 @@ export final class RangeAnalysis {
     return if (width == 0) null else fullRange(width);
   }
 
+  /**
+   * Whether a value is known not to be zero: by its range, by a test on
+   * the way here, or, in a callee whose `requires` is asked about, by
+   * what the caller knows of the value at the call.
+   */
+  #isNonZero(facts: Facts, value: i32): boolean {
+    if (value < 0) {
+      return false;
+    }
+    let known = this.#canonical(value);
+    if (facts.nonZero.has(known)) {
+      return true;
+    }
+    let range = this.#rangeOf(facts, known);
+    if (range != null && (range.lo > 0 || range.hi < 0)) {
+      return true;
+    }
+    let outer = this.#outer;
+    if (outer != null) {
+      if (let (true, theirs) = this.#outerValue.get(known)) {
+        return outer.analysis.isNonZeroAt(outer.facts, theirs);
+      }
+    }
+    return false;
+  }
+
+  /** For the analysis of a callee: whether a value is known not to be zero where the facts hold. */
+  isNonZeroAt(facts: Facts, value: i32): boolean {
+    return this.#isNonZero(facts, value);
+  }
+
   /** Narrows a value's range to the values also in `to`. False when none is left. */
   #narrow(facts: Facts, value: i32, to: Range): boolean {
     let range = this.#rangeOf(facts, value);
@@ -712,7 +816,8 @@ export final class RangeAnalysis {
       if (!this.#exclude(facts, known, new Range(0, 0))) {
         return false;
       }
-    } else if (!this.#narrow(facts, known, new Range(0, 0))) {
+      facts.nonZero.add(known);
+    } else if (this.#isNonZero(facts, known) || !this.#narrow(facts, known, new Range(0, 0))) {
       return false;
     }
     if (this.#sites.kinds[known] != SiteKind.None) {
@@ -776,8 +881,10 @@ export final class RangeAnalysis {
       if (arriving == null) {
         continue;
       }
-      let range = this.#rangeOf(arriving, body.extra[edge.argStart + index]);
-      let excluded = if (range == null) false else if (isTrue) range.lo == 0 && range.hi == 0 else range.lo > 0 || range.hi < 0;
+      let argument = body.extra[edge.argStart + index];
+      let range = this.#rangeOf(arriving, argument);
+      let excluded = if (isTrue) range != null && range.lo == 0 && range.hi == 0
+      else this.#isNonZero(arriving, argument);
       if (!excluded) {
         only = edge;
         count += 1;
@@ -793,6 +900,34 @@ export final class RangeAnalysis {
     for (let {key, value} in arriving.ranges) {
       if (!this.#narrow(facts, key, value)) {
         return false;
+      }
+    }
+    for (let value in arriving.nonZero) {
+      facts.nonZero.add(value);
+    }
+    // What the edge says of fields and of calls is about the state when
+    // the block was entered, so it holds here only when the block does
+    // nothing but branch.
+    if (body.blocks[block].insts.length == 1) {
+      for (let {key, value} in arriving.calls) {
+        if (!facts.calls.has(key)) {
+          facts.calls[key] = value;
+        }
+      }
+      for (let {key, value} in arriving.fields) {
+        if (let (true, held) = facts.fields.get(key)) {
+          for (let entry in value) {
+            if (!held.has(entry.key)) {
+              held[entry.key] = entry.value;
+            }
+          }
+        } else {
+          let held = new HashMap<i32, i32>();
+          for (let entry in value) {
+            held[entry.key] = entry.value;
+          }
+          facts.fields[key] = held;
+        }
       }
     }
     // The argument was computed in an earlier block, so a parameter it
@@ -837,11 +972,20 @@ export final class RangeAnalysis {
       let held = new HashMap<i32, i32>();
       held[this.#objectOf(body.extra[body.a[inst]])] = this.#canonical(body.extra[body.a[inst] + 1]);
       facts.fields[this.#fieldKey(field)] = held;
+      facts.calls.clear();
+      facts.atEntry = false;
       return;
+    }
+    if (op == IrOp.array_set || op == IrOp.array_copy || op == IrOp.global_set) {
+      facts.calls.clear();
+      facts.atEntry = false;
     }
     if (op == IrOp.call || op == IrOp.call_ref) {
       if (op == IrOp.call && this.#isReporting) {
         this.#askAtCall(inst, facts);
+      }
+      if (op == IrOp.call && this.#sharesResult(inst, facts, width)) {
+        return;
       }
       facts.forgetMutableFields();
       if (width != 0) {
@@ -886,9 +1030,124 @@ export final class RangeAnalysis {
       held[object] = inst;
       facts.fields[fieldKey] = held;
     }
+    // In a callee whose `requires` is asked about, a field of an
+    // argument holds what the caller knows it to hold at the call.
+    let outer = this.#outer;
+    if (outer != null && facts.atEntry) {
+      if (let (true, theirObject) = this.#outerValue.get(object)) {
+        let theirs = outer.analysis.fieldAt(outer.facts, field, theirObject);
+        if (theirs >= 0) {
+          this.#outerValue[inst] = theirs;
+          let range = outer.analysis.rangeAt(outer.facts, theirs);
+          if (range != null && width != 0) {
+            this.#setOwn(inst, range);
+            return;
+          }
+        }
+      }
+    }
     if (width != 0) {
       this.#setOwn(inst, fullRange(width));
     }
+  }
+
+  /** The key of a call in `Facts.calls`. */
+  #callKey(callee: WasmFunction, values: GrowableArray<i32>): String {
+    var number = this.#calleeNumbers.getOr(callee, -1);
+    if (number < 0) {
+      number = this.#calleeNumbers.size;
+      this.#calleeNumbers[callee] = number;
+    }
+    var key = `${number}`;
+    for (let value in values) {
+      key = `${key},${value}`;
+    }
+    return key;
+  }
+
+  /** A call's arguments, each as the value it is known by. */
+  #argumentsOf(inst: i32): GrowableArray<i32> {
+    let body = this.#body;
+    let start = body.a[inst];
+    let count = body.extra[start];
+    let values = new GrowableArray<i32>();
+    for (var index = 0; index < count; index += 1) {
+      values.push(this.#objectOf(body.extra[start + 1 + index]));
+    }
+    return values;
+  }
+
+  /**
+   * A call of a function that changes nothing a caller sees: nothing is
+   * forgotten, and a result that is an integer is the result of an
+   * earlier call with the same arguments. False for any other call.
+   */
+  #sharesResult(inst: i32, facts: Facts, width: i32): boolean {
+    let body = this.#body;
+    let bounds = this.#bounds;
+    let callee = calleeIn(body, inst);
+    if (bounds == null || callee == null) {
+      return false;
+    }
+    if (let (true, bound) = bounds.of(callee)) {
+      if (bound.resultDependsOn == null) {
+        return false;
+      }
+      if (width == 0) {
+        return true;
+      }
+      let values = this.#argumentsOf(inst);
+      let key = this.#callKey(callee, values);
+      if (let (true, earlier) = facts.calls.get(key)) {
+        if (earlier != inst) {
+          this.#same[inst] = earlier;
+          return true;
+        }
+      } else {
+        facts.calls[key] = inst;
+      }
+      let outer = this.#outer;
+      if (outer != null && facts.atEntry) {
+        let theirValues = new GrowableArray<i32>();
+        for (let value in values) {
+          if (let (true, theirs) = this.#outerValue.get(value)) {
+            theirValues.push(theirs);
+          }
+        }
+        if (theirValues.length == values.length) {
+          let theirs = outer.analysis.callAt(outer.facts, callee, theirValues);
+          if (theirs >= 0) {
+            this.#outerValue[inst] = theirs;
+            let range = outer.analysis.rangeAt(outer.facts, theirs);
+            if (range != null) {
+              this.#setOwn(inst, range);
+              return true;
+            }
+          }
+        }
+      }
+      this.#setOwn(inst, fullRange(width));
+      return true;
+    }
+    return false;
+  }
+
+  /** For the analysis of a callee: a value's range where the facts hold. */
+  rangeAt(facts: Facts, value: i32): Range | null {
+    return this.#rangeOf(facts, value);
+  }
+
+  /** For the analysis of a callee: the value an earlier call gave, or -1. */
+  callAt(facts: Facts, callee: WasmFunction, values: GrowableArray<i32>): i32 {
+    return facts.calls.getOr(this.#callKey(callee, values), -1);
+  }
+
+  /** For the analysis of a callee: the value a field of an object holds, or -1. */
+  fieldAt(facts: Facts, field: WasmField, object: i32): i32 {
+    if (let (true, held) = facts.fields.get(this.#fieldKey(field))) {
+      return held.getOr(object, -1);
+    }
+    return -1;
   }
 
   /** Past an access of an array's element, the index was in the array. */
@@ -927,14 +1186,11 @@ export final class RangeAnalysis {
       return full;
     }
     if (op == IrOp.i32_eqz || op == IrOp.i64_eqz) {
+      if (this.#isNonZero(facts, body.a[inst])) {
+        return new Range(0, 0);
+      }
       let x = this.#rangeOf(facts, body.a[inst]);
-      if (x == null) {
-        return new Range(0, 1);
-      }
-      if (x.lo == 0 && x.hi == 0) {
-        return new Range(1, 1);
-      }
-      return if (x.lo > 0 || x.hi < 0) new Range(0, 0) else new Range(0, 1);
+      return if (x != null && x.lo == 0 && x.hi == 0) new Range(1, 1) else new Range(0, 1);
     }
     if (op == IrOp.i64_extend_i32_s) {
       return this.#rangeOf(facts, body.a[inst]) ?? full;
@@ -1025,8 +1281,8 @@ export final class RangeAnalysis {
       if (let (true, record) = this.#checks.get(inst)) {
         let passesWhenTrue = successors[0].target == record.passes;
         let range = this.#rangeOf(facts, condition);
-        let isDecided = range != null &&
-          (if (passesWhenTrue) range.lo > 0 || range.hi < 0 else range.lo == 0 && range.hi == 0);
+        let isDecided = if (passesWhenTrue) this.#isNonZero(facts, condition)
+        else range != null && range.lo == 0 && range.hi == 0;
         this.#decided[inst] = isDecided;
         if (this.#isReporting && !record.isFact && this.#isAskedAbout(record)) {
           this.verdicts.push(new RangeVerdict(record, -1, null, isDecided));
@@ -1119,13 +1375,8 @@ export final class RangeAnalysis {
       if (!hasRequires) {
         return;
       }
-      let start = body.a[inst];
-      let count = body.extra[start];
-      let ranges = new GrowableArray<Range | null>();
-      for (var index = 0; index < count; index += 1) {
-        ranges.push(this.#rangeOf(facts, body.extra[start + 1 + index]));
-      }
-      let inside = new RangeAnalysis(calleeBody, null, ranges);
+      let outer = new Outer(this, facts, this.#argumentsOf(inst));
+      let inside = new RangeAnalysis(calleeBody, null, this.#bounds, outer);
       for (let record in sources.clauses) {
         if (record.clause.kind == ContractKind.Requires && !record.isFact) {
           this.verdicts.push(new RangeVerdict(record, inst, callee, inside.isSettled && inside.decides(record)));

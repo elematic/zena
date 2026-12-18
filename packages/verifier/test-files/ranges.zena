@@ -1,0 +1,109 @@
+// Checks that the range pass (src/ranges.zena) settles without the
+// solver, and ones it has to leave. Each function says which.
+
+function isSmall(n: i32): boolean {
+  return n < 10;
+}
+
+function takesSmall(n: i32): i32
+  requires (isSmall(n))
+{
+  return n;
+}
+
+function takesPositive(n: i32): i32
+  requires (n > 0)
+{
+  return n;
+}
+
+// Settled: the range of `n` past the test.
+export function positiveChecked(n: i32): i32 {
+  if (n <= 0) {
+    return 0;
+  }
+  return takesPositive(n);
+}
+
+// Left: nothing bounds `n`.
+export function positiveUnchecked(n: i32): i32 {
+  return takesPositive(n);
+}
+
+// Settled: the call in the test and the call in the clause are one
+// call, and its result is not zero past the test.
+export function smallIf(n: i32): i32 {
+  return if (isSmall(n)) takesSmall(n) else 0;
+}
+
+// Settled: the same, past an early return.
+export function smallEarly(n: i32): i32 {
+  if (!isSmall(n)) {
+    return 0;
+  }
+  return takesSmall(n);
+}
+
+// Settled: both sides of an `&&` hold where it is true.
+export function smallAnd(n: i32, wanted: boolean): i32 {
+  if (wanted && isSmall(n)) {
+    return takesSmall(n);
+  }
+  return 0;
+}
+
+// Settled: neither side of an `||` holds where it is false.
+export function smallOr(n: i32, skipped: boolean): i32 {
+  if (skipped || !isSmall(n)) {
+    return 0;
+  }
+  return takesSmall(n);
+}
+
+// Left: another argument is another call.
+export function smallOther(n: i32, other: i32): i32 {
+  if (!isSmall(n)) {
+    return 0;
+  }
+  return takesSmall(other);
+}
+
+export class Gate {
+  #limit: i32;
+  var #passed: i32 = 0;
+
+  new(this.#limit);
+
+  #admits(n: i32): boolean {
+    return n < this.#limit;
+  }
+
+  #pass(n: i32): i32
+    requires (this.#admits(n))
+  {
+    this.#passed += 1;
+    return n;
+  }
+
+  // Settled: `#admits` reads a field that nothing assigns.
+  guarded(n: i32): i32 {
+    return if (this.#admits(n)) this.#pass(n) else 0;
+  }
+
+  // Settled: the same, with an `||` and an early return.
+  guardedOr(n: i32, other: Gate | null): i32 {
+    if (other == null || !this.#admits(n)) {
+      return 0;
+    }
+    return this.#pass(n);
+  }
+
+  // Settled twice: `#pass` assigns `#passed`, which `#admits` does not
+  // read.
+  twice(n: i32): i32 {
+    if (!this.#admits(n)) {
+      return 0;
+    }
+    return this.#pass(n) + this.#pass(n);
+  }
+}
