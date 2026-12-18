@@ -270,7 +270,9 @@ repository uses it.
 - **Intermediate representation**, or **IR.** A form of the program
   between the syntax tree and the output, designed for analysis.
   Zena's is **ZIR** ([ir.md](ir.md)).
-- **Lowering.** Translating a function from the syntax tree to the IR.
+- **Lowering.** Translating a function into a form closer to the
+  output: from the syntax tree to ZIR, and from one form of ZIR to a
+  more concrete one.
 - **Control-flow graph**, or **CFG.** A function as a graph. Each node
   is a **basic block**, a run of instructions with no branch in the
   middle. Each edge is a possible jump from the end of one block to
@@ -295,12 +297,13 @@ repository uses it.
 - **Virtual call.** A call that picks its target at run time from the
   object's class. **Devirtualization** is replacing one with a direct
   call when only one target is possible.
-- **Linking.** In this document, a whole-program step that comes
-  after each function has been lowered and after reachability. Lowered
-  code leaves some answers open, such as which function a method call
-  runs. Linking fills them in from what reachability found
-  ([Lowering before linking](#lowering-before-linking)). It is not
-  the linking of WebAssembly components.
+- **Template ZIR** and **concrete ZIR.** The two forms of ZIR in the
+  pipeline this document proposes. Template ZIR is what lowering makes
+  from one function by itself: a generic function's type parameters
+  are still open, and answers that need the whole program, such as
+  which function a method call runs, are left as names. Concrete ZIR
+  has those answers filled in. Both steps are called lowering here
+  ([Lowering in two stages](#lowering-in-two-stages)).
 - **Bounds-check elimination.** Removing an index check that the
   compiler has shown cannot fail. Zena has two kinds of index check.
   One is inside the WebAssembly instruction that reads an array
@@ -783,6 +786,76 @@ something bounds `i` from above, and a loop test such as `i < n` does
 that. Wuffs refuses arithmetic that it cannot show stays in range,
 which is why its programmers see errors about overflow.
 
+### Facts that are not about numbers
+
+A refinement type's condition can be about anything:
+
+```zena
+type AbsolutePath = String where (self.startsWith('/'));
+```
+
+Rules can handle such a type at three levels, each a separate piece of
+work.
+
+1. **The condition as a test that was passed.** The pass does not
+   look inside `startsWith`. It carries "this value passed
+   `AbsolutePath`'s condition" from a test to a use. After
+   `if (p is AbsolutePath)`, or after `if (p.startsWith('/'))` by the
+   rule that the same call gives the same result, `p` can be passed
+   where an `AbsolutePath` is expected. This works for every
+   refinement type and every predicate, and the prototype has it.
+2. **The condition computed on a constant.** `'/usr/lib'` passes and
+   `'usr/lib'` does not, and the compiler can say so by running the
+   condition at compile time. The checker's evaluator for literals
+   handles integers and comparisons today, and gives up on a call
+   ([refinement-types.md](refinement-types.md), "The literal
+   evaluator"). Evaluating calls of functions that change nothing
+   would cover strings, and would also fold a call such as
+   `equal(1, 1)` to its answer.
+3. **A summary made for the kind of value.** For strings the known
+   summaries are a constant, a known prefix or suffix, the set of
+   characters that may occur, and a regular expression
+   ([Costantini, Ferrara and Cortesi][string-domains]). With a prefix
+   summary the pass would know that `'/' + name` is an
+   `AbsolutePath`. TypeScript has this one in its type system: the
+   template literal type `` `/${string}` `` is the strings that start
+   with `/` ([Template literal types][ts-template]).
+
+Where no summary reaches, the fact comes from a signature. A function
+`join(base: AbsolutePath, part: String): AbsolutePath` says that its
+result is absolute. Its own body shows that by a cast or a proof, and
+callers need no rule about strings.
+
+The Checker Framework shows how far rules go without numbers. Beside
+the Index Checker it has checkers for regular expressions, format
+strings, values known to be constants, units of measure, and tainting,
+which keeps untrusted input from reaching a place that needs trusted
+input. Each is a set of qualifiers with fixed rules and the same
+flow-sensitive refinement of locals, and none uses a solver
+([Regex Checker][cf-regex], [Constant Value Checker][cf-constant],
+[Tainting Checker][cf-tainting]).
+
+### The name of the pass
+
+"Fast pass" is a working name and is too general to keep. "Range
+checker" is too narrow, since ranges are one summary among several.
+Names in use for the same thing:
+
+| Name                                                          | Who uses it             |
+| :------------------------------------------------------------ | :---------------------- |
+| Value range propagation                                       | GCC                     |
+| Correlated value propagation                                  | LLVM                    |
+| `prove`                                                       | Go's compiler           |
+| Bounds checking, with a list of "facts"                       | Wuffs                   |
+| Value analysis                                                | Frama-C (Eva)           |
+| Flow-sensitive type refinement                                | The Checker Framework   |
+| Flow analysis, the tool beside proof ([GNATprove][spark-run]) | SPARK                   |
+| Abstract interpretation                                       | The research literature |
+
+None is named for being rule-based. "Value analysis" is the candidate
+this document leans to: the pass tracks what is known of each value,
+of any type, and the term is established. The choice is open.
+
 ## The fast pass
 
 A prototype of the pass exists, in the verifier package, as the class
@@ -1145,6 +1218,148 @@ an entry guard as part of the function's contract, or the guard would
 have to be rewritten as a clause that names its error. That choice is
 open.
 
+## Rules and the solver in one program
+
+Most code will have claims of both kinds. In the function below the
+comments say who can settle each one.
+
+```zena
+function sumTo(xs: FixedArray<i32>, n: i32): i32
+  requires (n >= 0 && n <= xs.length)           // each caller: rules, or a run-time check
+  static ensures (result == sumOfFirst(xs, n))  // what the loop computes: the solver
+{
+  var total = 0;
+  for (var i = 0; i < n; i += 1) {   // i <= n at every turn: rules, nothing written
+    total += xs[i];                  // in bounds: rules
+  }
+  return total;
+}
+```
+
+### What separates the two kinds of claim
+
+Nothing in the syntax of a condition does. `i < n` and
+`result == sumOfFirst(xs, n)` are both boolean expressions. Wuffs is
+the same: its compiler reports that it cannot show a claim, and the
+programmer adds a fact. Liquid Haskell and Flux do draw a line in the
+syntax. A refinement there may use only linear arithmetic and
+functions the solver treats as unknown, which is what lets their
+solver always answer.
+
+What separates claims in Zena is the place a claim sits, because the
+place decides who must settle the claim and what happens when the
+rules do not.
+
+| Place                                           | The rules show it        | The rules do not                                                                                              |
+| :---------------------------------------------- | :----------------------- | :------------------------------------------------------------------------------------------------------------ |
+| A plain value where a refinement type is wanted | Accepted, with no check  | Rule W: an error, and the programmer writes `as` or supplies the fact. Rule B: the compiler inserts the check |
+| An unmarked or `debug` clause                   | Its check can be removed | The check stays. Never an error                                                                               |
+| A `static` clause                               | Accepted                 | The solver has to prove it, now or in a result kept from before. With no proof the build fails                |
+
+A check that stays, whether written as `as` or inserted, is still a
+question the solver can settle later, and a proved check can be
+removed ([verifier.md](verifier.md), "What a build proves").
+
+### A build without the solver, and one with it
+
+[verifier.md](verifier.md) decides that every build proves the
+`static` clauses of what it compiles, and has a flag for the author's
+own loop that supposes the unproved ones and prints them. With the
+fast pass in the build, that becomes:
+
+- **Every build runs the fast pass.** It is quick and gives the same
+  answer every time.
+- **A build runs the solver only for a `static` clause that the rules
+  did not show and that has no kept result.** A program with no
+  `static` clause never runs the solver.
+- **A build without the solver is as safe as a build today.** Every
+  claim the rules did not show is a run-time check, except `static`
+  clauses, which need their proof.
+- **A build that is asked to verify runs the solver on every clause**
+  and removes the checks the solver proves. The program does the same
+  thing as before. It is faster, and some failures were reported at
+  compile time.
+
+So a program can be built without the solver and then with it. A
+program whose `static` clauses needed the solver builds only with it,
+or with a kept result. A program that builds without the solver also
+builds with it, with one exception: the solver may show that a clause
+fails for some input, and that is reported as an error.
+
+### Reuse of a solver's result
+
+The solver answers "no input breaks this claim". The answer is a
+verdict, and there are four ways to keep a later build from asking
+again.
+
+1. **The compile cache.** The verdict is stored under a key made from
+   everything the proof read: the function's ZIR, the interfaces and
+   summaries of what it calls, the bodies it read, the compiler's
+   version and the solver's limit
+   ([verifier.md](verifier.md), "Cost, the cache and parallel
+   proofs"). The key is what ties a verdict to the source. A build
+   computes the key from the current source, and a verdict stored
+   under another key is not found. This is decided and not built. It
+   helps one machine.
+2. **A proof record in the package.** `zena verify` writes the same
+   verdicts and keys to a file beside the lockfile. The file is
+   committed, and published with a release. A build without the solver
+   accepts a `static` clause whose key is in the record. SPARK has
+   the same idea in its session files: GNATprove stores each proved
+   check in one, and `--replay` runs the recorded proofs again to
+   confirm them ([GNATprove][spark-run]). The key shows that
+   a verdict applies to this source. It does not show that the verdict
+   is true: that rests on whoever ran the verifier. For a dependency,
+   the registry can run the verifier itself or record who vouches.
+   Whether a build trusts a record is open.
+3. **Facts written into the source.** A tool writes the loop
+   invariants and intermediate facts that the solver found as clauses,
+   and the fast pass checks them on every build. ESC/Java's Houdini
+   worked this way: guess annotations, keep the ones the checker
+   accepts ([Flanagan and Leino][houdini]). This is decided and not
+   built. It helps only where each step of the proof is within the
+   rules. For `sumTo` above it could write `invariant (i <= n)`, and
+   could not make the `ensures` checkable by rules.
+4. **A proof the build can check.** A SAT solver can write out its
+   reasoning in a form a small program checks without searching
+   ([DRAT-trim][drat-trim]), and Necula's proof-carrying code ships
+   such a proof with the program ([Necula][pcc]). Nothing then has to
+   be trusted. The proofs are large and checking one takes about as
+   long as finding it, so this is a later option.
+
+Writing a verdict or a key into the source itself is not proposed. A
+key changes with every edit to the function, so the source would
+change on every proof, and two branches would conflict on every merge.
+A separate file with keys is how lockfiles already work.
+
+### One engine for building and verifying
+
+`zena build` and `zena verify` would run the same pipeline and share
+one cache. A proof found by either is found by the other. They differ
+in three ways:
+
+|                          | `zena build`                           | `zena verify`                             |
+| :----------------------- | :------------------------------------- | :---------------------------------------- |
+| What is compiled         | One program, from its entry            | One package, from its public API          |
+| Code no program reaches  | Left out                               | Included, with generics at stand-in types |
+| What the solver is asked | `static` clauses without a kept result | Every clause                              |
+| What comes out           | A module                               | A report, and the proof record            |
+
+The first two rows are why one command cannot replace both: verifying
+a library is not a build of any program. A flag on `zena build`, whose
+name is open, would ask the solver about every clause the program
+reaches and use the results. Dafny divides the work the same way:
+`dafny build` verifies and then compiles unless given `--no-verify`,
+and `dafny verify` stops after verifying
+([Dafny reference][dafny-build]).
+
+Verification is not tied to optimization levels. An optimization level
+must not change which programs are accepted. GCC shows the cost of
+mixing the two: its warning for a variable that may be uninitialized
+is "only possible in optimizing compilation", so the same source warns
+at one level and not at another
+([GCC manual][gcc-maybe-uninit]).
+
 ## Packages
 
 The standard library should be proved once, by its authors, and a
@@ -1203,6 +1418,57 @@ standard library starts with stating such invariants.
 Whether a build may remove a run-time check because a recorded proof
 says the check cannot fail is not decided.
 
+### What a client pays
+
+A library that states a great deal should not push its users into
+verification. Whether it does depends on how the library writes what
+it demands.
+
+- **A `static requires` on a public function is the heaviest demand.**
+  Every caller has to have it shown, by the rules or by the solver,
+  and there is no run-time check to fall back on.
+- **An unmarked `requires` costs a client nothing to write.** The
+  function checks the condition when the program runs. Where the fast
+  pass shows the condition at a call, the check can be removed for
+  that call. So the default for a public precondition should be
+  unmarked, with `static` kept for a condition that cannot be run or
+  is too slow to run.
+- **A refinement type on a public parameter** costs what the rule for
+  an unshown value costs: under rule W, an `as` or a guard at each
+  call the rules do not show; under rule B, nothing.
+
+Three measures would keep a `static requires` from needing the solver
+in a client. None is built, and each is open.
+
+1. **A stated set of conditions the rules handle.** Comparisons among
+   parameters, constants and lengths, joined by `&&` and `||`; `!= null`;
+   `x is R`; and a call of a predicate that changes nothing, such as
+   `isSorted(xs)`. A lint would report a public `static requires`
+   written outside the set.
+2. **A guarantee for that set: a guard always works.** For any
+   condition `C` in the set, a caller that writes `if (C) { f(…); }`
+   satisfies `static requires (C)` by the rules alone. The fast pass
+   already has what this needs: a branch's test is a fact inside the
+   branch, and the same call gives the same result. A client then
+   never needs the solver for such a clause. The most it has to write
+   is the guard.
+3. **A report from the library's own calls.** The library's tests and
+   examples call its API. `zena verify` can say, for each public
+   precondition, how many of those calls the rules showed and how many
+   needed the solver. A clause that often needs the solver in the
+   library's own code will need it in a client's.
+
+A fourth measure is on the client's side. The rule for an unshown
+value could be a setting of the package being built, not one rule for
+the language. By default the compiler would insert the check, as Ada
+does, and the fast pass would remove what it can. A package that opts
+in would get an error for each unshown value, as in Wuffs. SPARK lets
+a project choose, unit by unit, whether a unit is held to the provable
+subset, and TypeScript's `strict` options are chosen per project in
+the same way. A client that has no interest in verification then
+never sees an error from a library's refinement types, and a client
+that wants every check shown can ask for that.
+
 ## The compiler's passes
 
 A required proof in the build needs the compiler to produce, early and
@@ -1243,71 +1509,136 @@ the build, and a third is duplicated work.
   with separate code. This does not block a proof. It is two pieces of
   code that have to agree about every statement in the language.
 
-### Lowering before linking
+### Lowering in two stages
 
 [ir.md](ir.md) already plans the change that removes the first
 problem. Section 8 (template ZIR) lowers a generic function once, with
 its type parameters left open, and makes the code for each type
 argument by copying that ZIR and filling the types in. Section 13
 saves ZIR in files and splits a compile in two: each file is parsed,
-checked and lowered by itself, and a whole-program link follows.
+checked and lowered by itself, and a whole-program phase follows,
+which [ir.md](ir.md) calls the link.
 
-With the words this document uses, the passes after checking would be:
+So a function is lowered twice. The first lowering reads one checked
+function and writes template ZIR. Template ZIR says what is meant and
+leaves for later every answer that needs the whole program: "call
+method `m` on `x`", "read field `f`", "test against type `C`". The
+second lowering runs after reachability and writes concrete ZIR. A
+layout is the position of each field in an object. A vtable is a
+class's table of methods, and a slot is one position in that table.
+The second lowering replaces each open instruction with the concrete
+one: a read at a known position, a call through a known slot, a direct
+call, or the right copy of a generic function.
 
-| Pass           | Reads                                   | Produces                              | Whole program |
-| :------------- | :-------------------------------------- | :------------------------------------ | :------------ |
-| Lowering       | One checked function body               | ZIR for the function, partly symbolic | No            |
-| Fact passes    | That ZIR, and signatures                | Facts; each obligation shown or not   | No            |
-| Reachability   | All ZIR, from the entry points          | What exists; layouts; vtable slots    | Yes           |
-| Linking        | Symbolic ZIR and reachability's answers | Concrete ZIR                          | Yes           |
-| Optimize, emit | Concrete ZIR                            | The WebAssembly module                | Yes           |
-
-A fact pass is any pass that computes facts and changes no code. The
-fast pass is one. A signature here is a function's parameter and
-return types together with its clauses. An obligation that the fact
-passes do not show becomes an error, a run-time check or a question
-for the solver, depending on the rule chosen in
-[The example of a length](#the-example-of-a-length).
-
-"Symbolic" means the ZIR says what is meant and leaves the answer for
-later: "call method `m` on `x`", "read field `f`", "test against type
-`C`". The answers need the whole program. A layout is the position of
-each field in an object. A vtable is a class's table of methods, and a
-slot is one position in that table. Linking replaces each symbolic
-instruction with the concrete one: a read at a known position, a call
-through a known slot, a direct call, or the right copy of a generic
-function.
-
-The principle for what lowering writes is: **lower to what is already
-known, and refine as more becomes known.** Three stages know
+The principle for what each stage writes is: **lower to what is
+already known, and refine as more becomes known.** Three stages know
 different things. The first stage builds the skeleton, which is a
 function's control-flow graph before it has instructions
 ([One control-flow graph](#one-control-flow-graph)).
 
-| Stage    | Knows               | Decides                                                                                                |
-| :------- | :------------------ | :----------------------------------------------------------------------------------------------------- |
-| Skeleton | Syntax              | Where control can go; that a step may throw or not return                                              |
-| Lowering | The checker's types | `i32 + i32` is an add; an index on a `FixedArray` is an element read; a loop over a range is a counter |
-| Linking  | The whole program   | A virtual call with one target is a direct call; the slot; the copy of a generic                       |
+| Stage                 | Knows               | Decides                                                                                                |
+| :-------------------- | :------------------ | :----------------------------------------------------------------------------------------------------- |
+| Skeleton              | Syntax              | Where control can go; that a step may throw or not return                                              |
+| Lower to template ZIR | The checker's types | `i32 + i32` is an add; an index on a `FixedArray` is an element read; a loop over a range is a counter |
+| Lower to concrete ZIR | The whole program   | A virtual call with one target is a direct call; the slot; the copy of a generic                       |
 
-Lowering writes the instruction wherever the checker's types settle
-it, so the fact passes see arithmetic, element reads and loop counters.
-A method call stays a call until linking.
+The first lowering writes the instruction wherever the checker's types
+settle it, so the fact passes see arithmetic, element reads and loop
+counters. A method call stays a call until the second lowering.
 
 MLIR, a compiler framework from the LLVM project, is built on the same
 principle. Its paper says a compiler should "progressively lower" a
 program, and that "premature lowering is the root of all evil"
-([Lattner et al.][mlir]). MLIR calls every such stage a lowering. This
-document keeps "lowering" for the translation from the syntax tree to
-ZIR, and calls the later stage linking.
+([Lattner et al.][mlir]). MLIR calls every such stage a lowering, and
+this document does the same. "Linking" is left for a step that
+combines artifacts built earlier, which is how [ir.md](ir.md) uses the
+word for its whole-program phase.
+
+### The proposed pipeline
+
+The steps below are listed with the smallest unit each one needs to
+read. Four units appear:
+
+- A **library** is one source file.
+- A **cycle group** is a set of libraries that import each other, or
+  one library that is in no cycle.
+- A **package** is what a `zena-package.json` describes.
+- The **program** is everything a build compiles from its entry.
+
+Two more words are needed. A library's **interface** is what other
+libraries can see of it: the types of its exports, and the clauses and
+`readonly` marks on their signatures. A function's **summary** is what
+analysis found about its body that callers in the same package may
+use: which fields and module variables it may write and read. A
+**fact pass** is any pass that computes facts and changes no code. The
+flow checks, the summaries and the fast pass are fact passes.
+
+```
+per library      parse → bind (scopes, names, skeleton)
+per cycle group  check signatures → the library's interface
+per function     check the body (types, inference, narrowing)
+                 lower to template ZIR
+                 flow checks (moves, await)
+per package      summaries
+per function     the fast pass → the solver (optional)
+───────────────  cacheable above this line; every build below
+program          reachability → lower to concrete ZIR → optimize → emit
+```
+
+| Step                  | Unit        | Reads                                             | Produces                                                        | Redone when                                     |
+| :-------------------- | :---------- | :------------------------------------------------ | :-------------------------------------------------------------- | :---------------------------------------------- |
+| Parse                 | Library     | Source text                                       | Syntax tree                                                     | The file changes                                |
+| Bind                  | Library     | The tree; the exported names of its imports       | Scopes; what each name refers to; a skeleton per function body  | The file or an import's list of exports changes |
+| Check signatures      | Cycle group | The trees; the interfaces of imported libraries   | The interface of each library                                   | A file of the group or an imported interface    |
+| Check a body          | Function    | The body, its skeleton, interfaces                | A type for each node; narrowing; errors                         | The body or an interface it uses changes        |
+| Lower to template ZIR | Function    | The checked body and its skeleton                 | Template ZIR, with every clause check and refinement condition  | As for checking the body                        |
+| Flow checks           | Function    | Template ZIR, interfaces                          | Errors: use after a move, a value held across an `await`        | As for checking the body                        |
+| Summaries             | Package     | Template ZIR of the package, callees first        | A summary per function                                          | The function's ZIR or a callee's summary        |
+| The fast pass         | Function    | Template ZIR, interfaces, summaries               | Facts; each obligation shown or not; errors where one is needed | Any of the three changes                        |
+| The solver            | Function    | The same, and the same-package bodies it reads    | For each clause: proved, fails with an example, or not known    | Anything it read, or the compiler's version     |
+| Reachability          | Program     | Each library's exports, classes, calls and `new`s | Live functions, classes and type arguments; layouts; slots      | Every build                                     |
+| Lower to concrete ZIR | Program     | Template ZIR, reachability's answers              | A body per live function and type argument                      | Every build                                     |
+| Optimize              | Program     | Concrete ZIR, facts                               | Inlined and devirtualized code; shown checks removed            | Every build                                     |
+| Emit                  | Program     | Optimized ZIR                                     | The WebAssembly module                                          | Every build                                     |
+
+How the concerns of this document map onto the steps:
+
+- **Building the control-flow graph** happens once, in bind, from
+  syntax ([One control-flow graph](#one-control-flow-graph)). Lowering
+  fills the same blocks.
+- **Narrowing** stays in the checker, because it changes types, and
+  walks the skeleton.
+- **Ownership and `await` rules** change no types. They move from the
+  checker to flow checks on template ZIR, as in Rust and Swift.
+- **The fast pass and the solver** read template ZIR, before the whole
+  program is known. That is what makes their results cacheable per
+  function, and what lets a library be proved once for every program
+  that uses it.
+- **Optimization** stays whole-program and uses the facts found
+  earlier.
+- **Lowering to concrete ZIR** drops the clause checks that this build
+  does not run: a `static` clause's, and one that a fact or a proof
+  covers.
+
+"Redone when" depends on early cutoff: a step is redone when what it
+read has changed, not when something upstream was merely redone. An
+edit inside a function body changes no interface, so no other function
+is checked again. A summary that comes out the same stops the redoing
+at that function. The first version of the cache in [ir.md](ir.md) is
+per file; per function is finer and can follow.
+
+Two things in today's compiler do not yet fit the units above. Purity
+analysis reads the bodies of functions in other packages, and a
+dependency's function bodies are checked only when reachability asks
+for them. Both cross a package boundary by reading a body, so the rule
+for packages ([Packages](#packages)) has to say what replaces them.
 
 What a required proof adds to the plan in [ir.md](ir.md):
 
 - Every clause's check, and the condition of each value of a
-  refinement type, are kept in the symbolic ZIR, so that one lowering
-  serves both `zena build` and `zena verify`. Linking drops the ones a
-  build does not run.
-- The fact passes run between lowering and linking.
+  refinement type, are kept in template ZIR, so that one lowering
+  serves both `zena build` and `zena verify`.
+- The fact passes run between the two lowerings.
 - A proof's result is cached with the function's ZIR
   ([Incremental and parallel builds](#incremental-and-parallel-builds)
   has the key).
@@ -1406,15 +1737,17 @@ a clause, a branch, a proof.
 
 ### Incremental and parallel builds
 
-With lowering before linking, a function's ZIR depends on the
-function's source and the signatures it uses. Three things follow.
+With lowering before reachability, a function's template ZIR depends
+on the function's source and the interfaces it uses. Three things
+follow.
 
-- **Parallel.** A fact pass that reads one function and signatures can
+- **Parallel.** A fact pass that reads one function and interfaces can
   run on every function at once.
 - **Cached.** The result of a pass on one function can be stored
   under a cache key made from everything the pass read. For the fast
-  pass, that is the function's ZIR and the signatures of the functions
-  it calls. A solver proof may also have read the bodies of other
+  pass, that is the function's ZIR, the interfaces of what it calls,
+  and the summaries it used. A solver proof may also have read the
+  bodies of other
   functions in the same package. `zena verify` records which bodies
   each proof read, and those bodies are then part of the key. Only
   functions whose key changed are proved again. Dafny's
@@ -1476,12 +1809,18 @@ What these suggest for the three costs:
 | :------------------------------------------------------------------ | :---------------------------------------------------- |
 | Only contracts cross a package boundary                             | Decided                                               |
 | A tool writes found facts into the source as clauses                | Decided, not built                                    |
-| The step that makes symbolic ZIR concrete is called linking         | Decided                                               |
-| Lower to what is known, and refine at linking                       | Decided in principle; [ir.md](ir.md) plans most of it |
+| Every stage that makes or refines ZIR is called lowering            | Agreed; [ir.md](ir.md) still says "link"              |
+| Lower to what is known, and refine when the program is known        | Decided in principle; [ir.md](ir.md) plans most of it |
 | A control-flow skeleton from syntax, shared by checker and lowering | Agreed in discussion, not designed                    |
 | `pop()` on an empty array is a failed precondition                  | Agreed                                                |
 | Generic inference takes the base type when arguments mix the two    | Leaning yes                                           |
 | The build requires the fast pass's proof (rule W)                   | Leaning yes; not decided                              |
+| Rule W or rule B is a setting of the package being built            | Open                                                  |
+| A public precondition is unmarked unless it cannot be run           | Open                                                  |
+| A stated set of conditions for which a guard always works           | Open                                                  |
+| `zena build` and `zena verify` share one pipeline and one cache     | Proposed                                              |
+| A build trusts a proof record that ships with a package             | Open                                                  |
+| The name of the fast pass                                           | Open; "value analysis" is the candidate               |
 | A `var` takes the base type, with facts tracked per point           | Open                                                  |
 | How a precondition names its error                                  | Open                                                  |
 | A guard at a function's entry is read as a precondition             | Open; the prototype measures it                       |
@@ -1498,11 +1837,14 @@ What these suggest for the three costs:
   generic inference.
 - [verifier.md](verifier.md): "Provers" describes interval analysis as
   not built; the prototype and its rules belong there, with the
-  relation between the fast pass and the solver.
+  relation between the fast pass and the solver. "Builds" gains the
+  fast pass in every build, the proof record, and the build flag that
+  asks for verification.
 - [contracts.md](contracts.md): how a precondition names its error,
   and guards read as preconditions.
 - [ir.md](ir.md): clause and fact records in template ZIR, fact passes
-  before linking, and proof results in the cache.
+  between the two lowerings, proof results in the cache, and the name
+  of the whole-program phase.
 - [library-proofs.md](library-proofs.md): what a release records about
   its proofs.
 - [class-invariants.md](class-invariants.md): a typed field as the
@@ -1616,17 +1958,24 @@ In an order that works for learning, with what each is for.
 [braun-ssa]: https://compilers.cs.uni-saarland.de/papers/bbhlmz13cc.pdf
 [build-systems]: https://www.microsoft.com/en-us/research/wp-content/uploads/2018/03/build-systems-final.pdf
 [castagna]: https://arxiv.org/abs/1907.05590
+[cf-constant]: https://checkerframework.org/manual/#constant-value-checker
 [cf-purity]: https://checkerframework.org/manual/#type-refinement-purity
+[cf-regex]: https://checkerframework.org/manual/#regex-checker
+[cf-tainting]: https://checkerframework.org/manual/#tainting-checker
 [clousot]: https://www.microsoft.com/en-us/research/publication/static-contract-checking-with-abstract-interpretation/
 [code-contracts]: https://learn.microsoft.com/en-us/dotnet/framework/debug-trace-profile/code-contracts
 [cousot77]: https://www.di.ens.fr/~cousot/COUSOTpapers/POPL77.shtml
 [dafny]: https://www.microsoft.com/en-us/research/wp-content/uploads/2016/12/krml203.pdf
+[dafny-build]: https://dafny.org/latest/DafnyRef/DafnyRef#sec-dafny-build
 [dafny-caching]: https://www.microsoft.com/en-us/research/wp-content/uploads/2016/12/krml245.pdf
+[drat-trim]: https://www.cs.utexas.edu/~marijn/drat-trim/
 [fb-analysis]: https://discovery.ucl.ac.uk/10084236/1/O%27Hearn%20AAM%20scaling-static-analysis-at-facebook.pdf
 [flow-qualifiers]: https://www.cs.tufts.edu/~jfoster/papers/pldi02.pdf
 [flux]: https://arxiv.org/abs/2207.04034
 [freeman-pfenning]: https://www.cs.cmu.edu/~fp/papers/pldi91.pdf
+[gcc-maybe-uninit]: https://gcc.gnu.org/onlinedocs/gcc/Warning-Options.html#index-Wmaybe-uninitialized
 [go-prove]: https://github.com/golang/go/blob/release-branch.go1.26/src/cmd/compile/internal/ssa/prove.go
+[houdini]: https://doi.org/10.1007/3-540-45251-6_29
 [google-analysis]: https://storage.googleapis.com/gweb-research2023-media/pubtools/4365.pdf
 [gradual-verification]: https://pleiad.cl/papers/2018/baderAl-vmcai2018.pdf
 [ho-contracts]: https://users.cs.northwestern.edu/~robby/pubs/papers/ho-contracts-icfp2002.pdf
@@ -1646,6 +1995,7 @@ In an order that works for learning, with what each is for.
 [occurrence]: https://www2.ccs.neu.edu/racket/pubs/icfp10-thf.pdf
 [octagon]: https://hal.science/hal-00136639
 [oo-invariants]: https://www.jot.fm/issues/issue_2004_06/article2.pdf
+[pcc]: https://doi.org/10.1145/263699.263712
 [pentagons]: https://www.microsoft.com/en-us/research/wp-content/uploads/2008/03/sac08-.pdf
 [program-proofs]: https://program-proofs.com/
 [refinement-tutorial]: https://arxiv.org/abs/2010.07763
@@ -1660,6 +2010,8 @@ In an order that works for learning, with what each is for.
 [spark-levels]: https://www.adacore.com/books/implementation-guidance-spark
 [spark-libraries]: https://docs.adacore.com/spark2014-docs/html/ug/en/source/spark_libraries.html
 [spark-pre]: https://docs.adacore.com/spark2014-docs/html/ug/en/source/subprogram_contracts.html#preconditions
+[spark-run]: https://docs.adacore.com/spark2014-docs/html/ug/en/source/how_to_run_gnatprove.html
+[string-domains]: https://doi.org/10.1002/spe.2218
 [specsharp]: https://www.microsoft.com/en-us/research/wp-content/uploads/2011/06/krml196.pdf
 [ssa-cytron]: https://doi.org/10.1145/115372.115320
 [swift-pop-last]: https://developer.apple.com/documentation/swift/array/poplast()
@@ -1667,6 +2019,7 @@ In an order that works for learning, with what each is for.
 [swift-sil]: https://github.com/swiftlang/swift/blob/main/docs/SIL/SIL.md
 [ts-literal]: https://www.typescriptlang.org/docs/handbook/2/everyday-types.html#literal-types
 [ts-narrowing]: https://www.typescriptlang.org/docs/handbook/2/narrowing.html
+[ts-template]: https://www.typescriptlang.org/docs/handbook/2/template-literal-types.html
 [verify-rust-std]: https://github.com/model-checking/verify-rust-std
 [verus]: https://arxiv.org/abs/2303.05491
 [whiley]: https://whiley.org/
