@@ -1,0 +1,184 @@
+/**
+ * Counts what the fast pass of `src/ranges.zena` decides about the
+ * clause checks of the functions written in the named files, beside
+ * what the verifier proves of the same checks with the solver. For
+ * measuring how far fixed rules get without a solver
+ * (docs/design/verifier.md).
+ *
+ *   zena run --dir . packages/verifier/dev/ranges.zena <file.zena>... [--list] [--no-solver]
+ *
+ * With `--list`, each check that only one of the two settles is
+ * printed. With `--no-solver`, the verifier is not asked, which is much
+ * faster.
+ */
+
+import {getArguments} from 'zena:cli';
+import {HashMap, HashSet} from 'zena:collections';
+import {ContractKind, SourceLocation} from 'compiler/ast';
+import {defaultTarget, openCompileSession} from 'compiler/compile-file';
+import {RangeAnalysis, RangeVerdict} from '../src/ranges.zena';
+import {Stage, displayName} from '../src/translate.zena';
+import {ClauseResult, Verdict, Verifier} from '../src/verify.zena';
+
+/** The counts for one kind of check. */
+final class Tally {
+  name: String;
+  var checks = 0;
+  var byRanges = 0;
+  /** Checks found among the verifier's results. */
+  var matched = 0;
+  var bySolver = 0;
+  var byBoth = 0;
+  /** Checks the pass decides that the verifier shows to fail: a mistake in the pass. */
+  var contradicted = 0;
+
+  new(this.name);
+
+  print(withSolver: boolean): void {
+    if (!withSolver) {
+      console.log(`${this.name}: ${this.checks} checks, ${this.byRanges} decided by ranges`);
+      return;
+    }
+    console.log(
+      `${this.name}: ${this.checks} checks, ${this.byRanges} decided by ranges; of the ${this.matched} ` +
+        `the verifier reports, it proves ${this.bySolver}, and both settle ${this.byBoth}`
+    );
+    if (this.contradicted > 0) {
+      console.log(`  ${this.contradicted} decided by ranges and shown to fail by the verifier`);
+    }
+  }
+}
+
+/** Where a place in the source starts, or -1 for none. */
+function startOf(loc: SourceLocation | null): i32 {
+  return if (loc == null) -1 else loc.start;
+}
+
+/** A check's key among the verifier's results: its function, its clause and its place. */
+function keyOf(functionName: String, clauseStart: i32, siteStart: i32): String {
+  return `${functionName}|${clauseStart}|${siteStart}`;
+}
+
+export async function main(): Future<void> {
+  let files = new GrowableArray<String>();
+  var lists = false;
+  var withSolver = true;
+  let args = getArguments();
+  for (var index = 1; index < args.length; index += 1) {
+    if (args[index] == '--list') {
+      lists = true;
+    } else if (args[index] == '--no-solver') {
+      withSolver = false;
+    } else {
+      files.push(args[index]);
+    }
+  }
+  if (files.length == 0) {
+    console.error('usage: ranges.zena <file.zena>... [--list] [--no-solver]');
+    return;
+  }
+  let session = await openCompileSession({
+    entry: files[0],
+    outPath: '',
+    target: defaultTarget,
+    stdlibRoot: 'packages/stdlib/zena',
+  });
+  if (session == null) {
+    console.error('the compile session did not open');
+    return;
+  }
+  let named = new HashSet<String>();
+  for (let file in files) {
+    named.add(file);
+  }
+  let verifier = new Verifier();
+  verifier.includes = (path) => named.has(path);
+  let check = await session.compileLibrariesForVerification(files, verifier);
+  if (check == null) {
+    return;
+  }
+
+  let proved = new HashMap<String, ClauseResult>();
+  if (withSolver) {
+    for (let result in verifier.results) {
+      proved[keyOf(result.functionName, startOf(result.clause.loc), startOf(result.site))] = result;
+    }
+  }
+
+  let casts = new Tally('casts to a refinement type');
+  let ensures = new Tally('ensures');
+  let invariants = new Tally('invariants');
+  let requires = new Tally('requires, at a call');
+  var functions = 0;
+  var unsettled = 0;
+  var facts = 0;
+  let bodies = verifier.bodies;
+  for (let {key, value} in bodies) {
+    let func = key;
+    if (func.node == null || func.isClauseOnly || !named.has(func.model.sourcePath)) {
+      continue;
+    }
+    functions += 1;
+    let analysis = new RangeAnalysis(value, bodies);
+    if (!analysis.isSettled) {
+      unsettled += 1;
+    }
+    facts += analysis.factCount;
+    let name = displayName(func);
+    let sources = value.sources;
+    for (let verdict in analysis.verdicts) {
+      let record = verdict.record;
+      let cast = record.cast;
+      var tally = ensures;
+      var siteStart = -1;
+      if (verdict.call >= 0) {
+        tally = requires;
+        if (sources != null) {
+          let node = sources.nodes[verdict.call];
+          if (node != null) {
+            siteStart = startOf(node.loc);
+          }
+        }
+      } else if (cast != null) {
+        tally = casts;
+        siteStart = startOf(cast.loc);
+      } else if (record.clause.kind == ContractKind.Invariant) {
+        tally = invariants;
+      }
+      tally.checks += 1;
+      if (verdict.isDecided) {
+        tally.byRanges += 1;
+      }
+      let callee = verdict.callee;
+      let where = if (callee == null) name else `${name}, at a call of ${displayName(callee)}`;
+      if (let (true, result) = proved.get(keyOf(name, startOf(record.clause.loc), siteStart))) {
+        tally.matched += 1;
+        let isProved = result.verdict == Verdict.Proved;
+        if (isProved) {
+          tally.bySolver += 1;
+        }
+        if (isProved && verdict.isDecided) {
+          tally.byBoth += 1;
+        }
+        if (verdict.isDecided && result.canFail) {
+          tally.contradicted += 1;
+          console.log(`CONTRADICTED ${where}: '${record.clause.text}'`);
+        } else if (lists && isProved != verdict.isDecided) {
+          let who = if (verdict.isDecided) 'only ranges' else 'only the solver';
+          console.log(`${who}: ${where}: '${record.clause.text}'`);
+        }
+      } else if (lists && !withSolver) {
+        let how = if (verdict.isDecided) 'decided' else 'open';
+        console.log(`${how}: ${where}: '${record.clause.text}'`);
+      }
+    }
+  }
+  console.log(`${functions} functions, ${facts} facts from refinement types supposed`);
+  if (unsettled > 0) {
+    console.log(`${unsettled} functions whose ranges did not stop changing, which decide nothing`);
+  }
+  casts.print(withSolver);
+  ensures.print(withSolver);
+  invariants.print(withSolver);
+  requires.print(withSolver);
+}

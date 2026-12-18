@@ -1,0 +1,1141 @@
+/**
+ * A fast pass over one body: what fixed rules, with no solver, can say
+ * about a clause check. A prototype for measuring, which `zena verify`
+ * does not use (`dev/ranges.zena` prints its counts).
+ *
+ * The pass reads a body and the signatures the body names, and no other
+ * body. It keeps three kinds of fact:
+ *
+ * - a range for each integer value, from the instruction that computes
+ *   it;
+ * - a narrower range for a value on the paths past a branch that tested
+ *   it, past an array access that used it as the index, and past a
+ *   clause check the program runs;
+ * - which value a field of an object holds, from a read or an
+ *   assignment of the field until an assignment of that field or a
+ *   call.
+ *
+ * A clause check is decided when the range of its condition, where the
+ * check is, has one value. An edge the pass shows is never taken is
+ * left out, so a condition written with `&&` is decided when each part
+ * is.
+ */
+
+import {HashMap} from 'zena:collections';
+import {ContractKind, ContractMode} from 'compiler/ast';
+import {IrBody, IrClauseCheck, IrOp} from 'compiler/codegen/ir/ir';
+import {constantOf} from 'compiler/codegen/verification';
+import {ValType, ValTypeI32, ValTypeI64} from 'compiler/codegen/wasm';
+import {WasmField, WasmFunction} from 'compiler/codegen/wasm-module';
+import {calleeIn} from './translate.zena';
+import {SiteKind, Sites, fieldOf, globalOf} from './writes.zena';
+
+let I32_MAX: i64 = 2147483647;
+let I32_MIN: i64 = -I32_MAX - 1;
+let I64_MAX: i64 = 9223372036854775807;
+let I64_MIN: i64 = -I64_MAX - 1;
+/** A bound below which the sum of two bounds cannot overflow an `i64`. */
+let HALF: i64 = 4611686018427387904;
+
+/** How many times a value's range may grow before the bound that grew is given up. */
+let GROWTH_LIMIT = 3;
+/** How many passes over a body the analysis makes before it gives up. */
+let SWEEP_LIMIT = 60;
+
+/** The integers from `lo` to `hi`, both included. */
+final class Range(lo: i64, hi: i64)
+
+function minOf(a: i64, b: i64): i64 {
+  return if (a < b) a else b;
+}
+
+function maxOf(a: i64, b: i64): i64 {
+  return if (a > b) a else b;
+}
+
+function widthOf(type: ValType | null): i32 {
+  if (type is ValTypeI32) {
+    return 32;
+  }
+  if (type is ValTypeI64) {
+    return 64;
+  }
+  return 0;
+}
+
+function fullRange(width: i32): Range {
+  return if (width == 32) new Range(I32_MIN, I32_MAX) else new Range(I64_MIN, I64_MAX);
+}
+
+function joinRanges(a: Range, b: Range): Range {
+  return new Range(minOf(a.lo, b.lo), maxOf(a.hi, b.hi));
+}
+
+/** The values in both ranges, or null when there is none. */
+function meetRanges(a: Range, b: Range): Range | null {
+  let lo = maxOf(a.lo, b.lo);
+  let hi = minOf(a.hi, b.hi);
+  return if (lo > hi) null else new Range(lo, hi);
+}
+
+/** `value - 1`, or the value where that would overflow. */
+function below(value: i64): i64 {
+  return if (value == I64_MIN) value else value - 1;
+}
+
+/** `value + 1`, or the value where that would overflow. */
+function above(value: i64): i64 {
+  return if (value == I64_MAX) value else value + 1;
+}
+
+/** Whether both bounds are small enough to add or subtract two such ranges in an `i64`. */
+function isSmall(range: Range): boolean {
+  return range.lo > -HALF && range.hi < HALF;
+}
+
+/** The range of a result in a type of the width: the range itself, or every value when it wraps. */
+function fitted(lo: i64, hi: i64, width: i32): Range {
+  let full = fullRange(width);
+  return if (lo < full.lo || hi > full.hi) full else new Range(lo, hi);
+}
+
+/** How a comparison orders its operands, with the operands as written. */
+enum Order {
+  None,
+  Less,
+  LessOrEqual,
+  Greater,
+  GreaterOrEqual,
+  Equal,
+  NotEqual
+}
+
+/** The order a signed comparison tests, or `Order.None`. */
+function signedOrder(op: IrOp): Order {
+  if (op == IrOp.i32_lt_s || op == IrOp.i64_lt_s) {
+    return Order.Less;
+  }
+  if (op == IrOp.i32_le_s || op == IrOp.i64_le_s) {
+    return Order.LessOrEqual;
+  }
+  if (op == IrOp.i32_gt_s || op == IrOp.i64_gt_s) {
+    return Order.Greater;
+  }
+  if (op == IrOp.i32_ge_s || op == IrOp.i64_ge_s) {
+    return Order.GreaterOrEqual;
+  }
+  if (op == IrOp.i32_eq || op == IrOp.i64_eq) {
+    return Order.Equal;
+  }
+  if (op == IrOp.i32_ne || op == IrOp.i64_ne) {
+    return Order.NotEqual;
+  }
+  return Order.None;
+}
+
+/** The order an unsigned comparison tests, or `Order.None`. */
+function unsignedOrder(op: IrOp): Order {
+  if (op == IrOp.i32_lt_u || op == IrOp.i64_lt_u) {
+    return Order.Less;
+  }
+  if (op == IrOp.i32_le_u || op == IrOp.i64_le_u) {
+    return Order.LessOrEqual;
+  }
+  if (op == IrOp.i32_gt_u || op == IrOp.i64_gt_u) {
+    return Order.Greater;
+  }
+  if (op == IrOp.i32_ge_u || op == IrOp.i64_ge_u) {
+    return Order.GreaterOrEqual;
+  }
+  return Order.None;
+}
+
+/** The order that holds when the given one does not. */
+function opposite(order: Order): Order {
+  if (order == Order.Less) {
+    return Order.GreaterOrEqual;
+  }
+  if (order == Order.LessOrEqual) {
+    return Order.Greater;
+  }
+  if (order == Order.Greater) {
+    return Order.LessOrEqual;
+  }
+  if (order == Order.GreaterOrEqual) {
+    return Order.Less;
+  }
+  if (order == Order.Equal) {
+    return Order.NotEqual;
+  }
+  if (order == Order.NotEqual) {
+    return Order.Equal;
+  }
+  return Order.None;
+}
+
+/** 1 when the order holds for every pair of values of the ranges, 0 when for none, -1 otherwise. */
+function decide(order: Order, x: Range, y: Range): i32 {
+  if (order == Order.Less) {
+    return if (x.hi < y.lo) 1 else if (x.lo >= y.hi) 0 else -1;
+  }
+  if (order == Order.LessOrEqual) {
+    return if (x.hi <= y.lo) 1 else if (x.lo > y.hi) 0 else -1;
+  }
+  if (order == Order.Greater) {
+    return decide(Order.Less, y, x);
+  }
+  if (order == Order.GreaterOrEqual) {
+    return decide(Order.LessOrEqual, y, x);
+  }
+  if (order == Order.Equal) {
+    if (x.lo == x.hi && y.lo == y.hi && x.lo == y.lo) {
+      return 1;
+    }
+    return if (x.hi < y.lo || y.hi < x.lo) 0 else -1;
+  }
+  if (order == Order.NotEqual) {
+    let equal = decide(Order.Equal, x, y);
+    return if (equal < 0) -1 else 1 - equal;
+  }
+  return -1;
+}
+
+/** What is known at one place in a body, beyond each value's own range. */
+final class Facts {
+  /** By value: a range narrower than the value's own. */
+  ranges: HashMap<i32, Range>;
+  /**
+   * By field, then by the object: the value the field holds. A field's
+   * key is its number in the analysis, doubled, plus one for a field
+   * that can be assigned.
+   */
+  fields: HashMap<i32, HashMap<i32, i32>>;
+
+  new() : ranges = new HashMap<i32, Range>(), fields = new HashMap<i32, HashMap<i32, i32>>();
+
+  copy(): Facts {
+    let copy = new Facts();
+    for (let {key, value} in this.ranges) {
+      copy.ranges[key] = value;
+    }
+    for (let {key, value} in this.fields) {
+      let held = new HashMap<i32, i32>();
+      for (let entry in value) {
+        held[entry.key] = entry.value;
+      }
+      copy.fields[key] = held;
+    }
+    return copy;
+  }
+
+  /** What both hold: a range that covers both ranges, and a field that holds one value in both. */
+  joined(other: Facts): Facts {
+    let joined = new Facts();
+    for (let {key, value} in this.ranges) {
+      if (let (true, theirs) = other.ranges.get(key)) {
+        joined.ranges[key] = joinRanges(value, theirs);
+      }
+    }
+    for (let {key, value} in this.fields) {
+      if (let (true, theirs) = other.fields.get(key)) {
+        let held = new HashMap<i32, i32>();
+        for (let entry in value) {
+          if (let (true, theirValue) = theirs.get(entry.key)) {
+            if (theirValue == entry.value) {
+              held[entry.key] = entry.value;
+            }
+          }
+        }
+        if (held.size > 0) {
+          joined.fields[key] = held;
+        }
+      }
+    }
+    return joined;
+  }
+
+  same(other: Facts): boolean {
+    if (this.ranges.size != other.ranges.size || this.fields.size != other.fields.size) {
+      return false;
+    }
+    for (let {key, value} in this.ranges) {
+      if (let (true, theirs) = other.ranges.get(key)) {
+        if (theirs != value) {
+          return false;
+        }
+      } else {
+        return false;
+      }
+    }
+    for (let {key, value} in this.fields) {
+      if (let (true, theirs) = other.fields.get(key)) {
+        if (theirs.size != value.size) {
+          return false;
+        }
+        for (let entry in value) {
+          if (theirs.getOr(entry.key, -1) != entry.value) {
+            return false;
+          }
+        }
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** Forgets what every field that can be assigned holds. */
+  forgetMutableFields(): void {
+    let mutable = new GrowableArray<i32>();
+    for (let {key} in this.fields) {
+      if (key % 2 == 1) {
+        mutable.push(key);
+      }
+    }
+    for (let field in mutable) {
+      this.fields.delete(field);
+    }
+  }
+}
+
+/** One edge between two blocks. */
+final class Edge {
+  source: i32;
+  target: i32;
+  /** Where in the body's operand pool the edge's arguments start. */
+  argStart: i32;
+  /** The facts on the edge, or null while the pass has not found a path that takes it. */
+  var facts: Facts | null = null;
+
+  new(this.source, this.target, this.argStart);
+}
+
+/** What the pass found for one clause check. */
+export final class RangeVerdict {
+  record: IrClauseCheck;
+  /** The `call` instruction for a callee's `requires`, or -1 for a check of the body's own. */
+  call: i32;
+  /** The callee for a callee's `requires`. */
+  callee: WasmFunction | null;
+  /** Whether the pass shows the condition true wherever the check is reached. */
+  isDecided: boolean;
+
+  new(this.record, this.call, this.callee, this.isDecided);
+}
+
+/**
+ * The pass over one body. `bodies` has the callees whose `requires`
+ * checks are asked about at each call, with the ranges of the call's
+ * arguments. `given` has the ranges of the body's own parameters,
+ * for such a callee.
+ */
+export final class RangeAnalysis {
+  #body: IrBody;
+  #bodies: HashMap<WasmFunction, IrBody> | null;
+  #given: GrowableArray<Range | null> | null;
+  #sites: Sites;
+  /** By `br_if`: the clause check it is. */
+  #checks: HashMap<i32, IrClauseCheck>;
+  /** By instruction: whether it computes the condition of a clause that not every build runs. */
+  #isUnrun: FixedArray<boolean>;
+  /** By block: whether it only reports a failed clause. */
+  #isFailure: FixedArray<boolean>;
+  /** The blocks that can run, each after the blocks that enter it except around a loop. */
+  #order: GrowableArray<i32>;
+  #edgesOut: FixedArray<GrowableArray<Edge>>;
+  #edgesIn: FixedArray<GrowableArray<Edge>>;
+  /** By value: its range from the instruction that computes it. */
+  #own: FixedArray<Range | null>;
+  /** By value: the value it is equal to, which is itself except for a field read again. */
+  #same: FixedArray<i32>;
+  /** By value: how many times its range grew. */
+  #grew: FixedArray<i32>;
+  /** By `br_if` of a clause check: whether the last pass found it decided. */
+  #decided: HashMap<i32, boolean>;
+  /** The fields the body reads and assigns, each at its number. */
+  #fieldList = new GrowableArray<WasmField>();
+  var #changed = false;
+  var #isReporting = false;
+  /** Whether the ranges stopped changing within the limit of passes. */
+  var isSettled = false;
+  verdicts: GrowableArray<RangeVerdict>;
+  /** How many clause checks say what a refinement type's value has, which the pass supposes. */
+  var factCount = 0;
+
+  new(
+    body: IrBody,
+    bodies: HashMap<WasmFunction, IrBody> | null = null,
+    given: GrowableArray<Range | null> | null = null
+  )
+    : #body = body,
+      #bodies = bodies,
+      #given = given,
+      #sites = new Sites(body),
+      #checks = new HashMap<i32, IrClauseCheck>(),
+      #isUnrun = new FixedArray<boolean>(body.instCount(), false),
+      #isFailure = new FixedArray<boolean>(body.blocks.length, false),
+      #order = new GrowableArray<i32>(),
+      #edgesOut = new FixedArray<GrowableArray<Edge>>(body.blocks.length, new GrowableArray<Edge>()),
+      #edgesIn = new FixedArray<GrowableArray<Edge>>(body.blocks.length, new GrowableArray<Edge>()),
+      #own = new FixedArray<Range | null>(body.instCount(), null),
+      #same = new FixedArray<i32>(body.instCount(), 0),
+      #grew = new FixedArray<i32>(body.instCount(), 0),
+      #decided = new HashMap<i32, boolean>(),
+      verdicts = new GrowableArray<RangeVerdict>()
+  {
+    for (var value = 0; value < body.instCount(); value += 1) {
+      this.#same[value] = value;
+    }
+    this.#readChecks();
+    this.#orderBlocks();
+    for (var sweep = 0; sweep < SWEEP_LIMIT; sweep += 1) {
+      this.#changed = false;
+      this.#sweep();
+      if (!this.#changed) {
+        this.isSettled = true;
+        break;
+      }
+    }
+    if (this.isSettled) {
+      // One more pass, in which nothing changes, to read the verdicts
+      // and to ask about each callee's `requires`.
+      this.#isReporting = true;
+      this.#sweep();
+    }
+  }
+
+  /** A field's key in `Facts.fields`. */
+  #fieldKey(field: WasmField): i32 {
+    let list = this.#fieldList;
+    var number = -1;
+    for (var index = 0; index < list.length; index += 1) {
+      if (list[index] === field) {
+        number = index;
+      }
+    }
+    if (number < 0) {
+      number = list.length;
+      list.push(field);
+    }
+    return number * 2 + (if (field.isMutable) 1 else 0);
+  }
+
+  #readChecks(): void {
+    let body = this.#body;
+    let sources = body.sources;
+    if (sources == null) {
+      return;
+    }
+    for (let record in sources.clauses) {
+      this.#checks[record.check] = record;
+      for (let successor in body.successors(record.check)) {
+        if (successor.target != record.passes) {
+          this.#isFailure[successor.target] = true;
+        }
+      }
+      if (record.isFact) {
+        this.factCount += 1;
+      } else if (record.clause.mode != ContractMode.Checked) {
+        for (var inst = record.first; inst <= record.check; inst += 1) {
+          this.#isUnrun[inst] = true;
+        }
+      }
+    }
+  }
+
+  #orderBlocks(): void {
+    let body = this.#body;
+    let count = body.blocks.length;
+    for (var block = 0; block < count; block += 1) {
+      this.#edgesOut[block] = new GrowableArray<Edge>();
+      this.#edgesIn[block] = new GrowableArray<Edge>();
+    }
+    // A depth-first walk with its own stack: a block is ordered after
+    // every block its edges lead to, and the order is then reversed.
+    let state = new FixedArray<i32>(count, 0);
+    let stack = new GrowableArray<i32>();
+    let next = new GrowableArray<i32>();
+    let finished = new GrowableArray<i32>();
+    stack.push(0);
+    next.push(0);
+    state[0] = 1;
+    this.#addEdges(0);
+    while (stack.length > 0) {
+      let block = stack[stack.length - 1];
+      let edges = this.#edgesOut[block];
+      let index = next[next.length - 1];
+      if (index < edges.length) {
+        next[next.length - 1] = index + 1;
+        let target = edges[index].target;
+        if (state[target] == 0) {
+          state[target] = 1;
+          this.#addEdges(target);
+          stack.push(target);
+          next.push(0);
+        }
+      } else {
+        stack.pop();
+        next.pop();
+        finished.push(block);
+      }
+    }
+    for (var index = finished.length - 1; index >= 0; index -= 1) {
+      this.#order.push(finished[index]);
+    }
+  }
+
+  #addEdges(block: i32): void {
+    let body = this.#body;
+    let insts = body.blocks[block].insts;
+    if (insts.length == 0) {
+      return;
+    }
+    for (let successor in body.successors(insts[insts.length - 1])) {
+      if (this.#isFailure[successor.target]) {
+        continue;
+      }
+      let edge = new Edge(block, successor.target, successor.argStart);
+      this.#edgesOut[block].push(edge);
+      this.#edgesIn[successor.target].push(edge);
+    }
+  }
+
+  #sweep(): void {
+    let body = this.#body;
+    for (let block in this.#order) {
+      var facts: Facts | null = null;
+      if (block == 0) {
+        facts = new Facts();
+      } else {
+        for (let edge in this.#edgesIn[block]) {
+          let arriving = edge.facts;
+          if (arriving != null) {
+            let sofar = facts;
+            facts = if (sofar == null) arriving.copy() else sofar.joined(arriving);
+          }
+        }
+      }
+      if (facts == null) {
+        continue;
+      }
+      this.#bindParameters(block);
+      let insts = body.blocks[block].insts;
+      for (var index = 0; index < insts.length - 1; index += 1) {
+        this.#step(insts[index], facts);
+      }
+      if (insts.length > 0) {
+        this.#leave(block, insts[insts.length - 1], facts);
+      }
+    }
+  }
+
+  /** Gives each parameter of a block the range of what the edges taken hand it. */
+  #bindParameters(block: i32): void {
+    let body = this.#body;
+    let params = body.blocks[block].params;
+    for (var index = 0; index < params.length; index += 1) {
+      let param = params[index];
+      this.#same[param] = param;
+      let width = widthOf(body.resultType(param));
+      if (width == 0) {
+        continue;
+      }
+      var range: Range | null = null;
+      if (block == 0) {
+        let given = this.#given;
+        if (given != null && index < given.length) {
+          range = given[index];
+        }
+        if (range == null) {
+          range = fullRange(width);
+        }
+      } else {
+        for (let edge in this.#edgesIn[block]) {
+          let arriving = edge.facts;
+          if (arriving != null) {
+            let argument = this.#rangeOf(arriving, body.extra[edge.argStart + index]);
+            let sofar = range;
+            range = if (sofar == null || argument == null) argument else joinRanges(sofar, argument);
+            if (range == null) {
+              range = fullRange(width);
+            }
+          }
+        }
+      }
+      if (range != null) {
+        this.#setOwn(param, range);
+      }
+    }
+  }
+
+  /** Sets a value's own range to cover what it was and what it is now found to be. */
+  #setOwn(value: i32, found: Range): void {
+    let old = this.#own[value];
+    if (old == null) {
+      this.#own[value] = found;
+      this.#changed = true;
+      return;
+    }
+    var lo = minOf(old.lo, found.lo);
+    var hi = maxOf(old.hi, found.hi);
+    if (lo == old.lo && hi == old.hi) {
+      return;
+    }
+    this.#grew[value] += 1;
+    if (this.#grew[value] > GROWTH_LIMIT) {
+      let full = fullRange(widthOf(this.#body.resultType(value)));
+      if (lo < old.lo) {
+        lo = full.lo;
+      }
+      if (hi > old.hi) {
+        hi = full.hi;
+      }
+    }
+    this.#own[value] = new Range(lo, hi);
+    this.#changed = true;
+  }
+
+  /** The value a value is equal to and is known by. */
+  #canonical(value: i32): i32 {
+    var current = value;
+    while (this.#same[current] != current) {
+      current = this.#same[current];
+    }
+    return current;
+  }
+
+  /** The object a reference is, seen through the casts that hand the same object on. */
+  #objectOf(value: i32): i32 {
+    let body = this.#body;
+    var current = this.#canonical(value);
+    var op = body.op(current);
+    while (op == IrOp.ref_as_non_null || op == IrOp.ref_cast) {
+      current = this.#canonical(body.a[current]);
+      op = body.op(current);
+    }
+    return current;
+  }
+
+  /** A value's range where the facts hold, or null for a value that is no integer. */
+  #rangeOf(facts: Facts, value: i32): Range | null {
+    if (value < 0) {
+      return null;
+    }
+    let known = this.#canonical(value);
+    if (let (true, narrowed) = facts.ranges.get(known)) {
+      return narrowed;
+    }
+    let own = this.#own[known];
+    if (own != null) {
+      return own;
+    }
+    let width = widthOf(this.#body.resultType(known));
+    return if (width == 0) null else fullRange(width);
+  }
+
+  /** Narrows a value's range to the values also in `to`. False when none is left. */
+  #narrow(facts: Facts, value: i32, to: Range): boolean {
+    let range = this.#rangeOf(facts, value);
+    if (range == null) {
+      return true;
+    }
+    let met = meetRanges(range, to);
+    if (met == null) {
+      return false;
+    }
+    if (met != range) {
+      facts.ranges[this.#canonical(value)] = met;
+    }
+    return true;
+  }
+
+  /** Narrows the operands of a comparison that holds. False when it cannot hold. */
+  #suppose(facts: Facts, order: Order, x: i32, y: i32): boolean {
+    let xs = this.#rangeOf(facts, x);
+    let ys = this.#rangeOf(facts, y);
+    if (xs == null || ys == null) {
+      return true;
+    }
+    if (order == Order.Less) {
+      return this.#narrow(facts, x, new Range(I64_MIN, below(ys.hi))) &&
+        this.#narrow(facts, y, new Range(above(xs.lo), I64_MAX)) &&
+        ys.hi != I64_MIN;
+    }
+    if (order == Order.LessOrEqual) {
+      return this.#narrow(facts, x, new Range(I64_MIN, ys.hi)) && this.#narrow(facts, y, new Range(xs.lo, I64_MAX));
+    }
+    if (order == Order.Greater) {
+      return this.#suppose(facts, Order.Less, y, x);
+    }
+    if (order == Order.GreaterOrEqual) {
+      return this.#suppose(facts, Order.LessOrEqual, y, x);
+    }
+    if (order == Order.Equal) {
+      return this.#narrow(facts, x, ys) && this.#narrow(facts, y, xs);
+    }
+    if (order == Order.NotEqual) {
+      return this.#exclude(facts, x, ys) && this.#exclude(facts, y, xs);
+    }
+    return true;
+  }
+
+  /** Takes one value out of a range it is an end of. False when it was the only value. */
+  #exclude(facts: Facts, value: i32, other: Range): boolean {
+    if (other.lo != other.hi) {
+      return true;
+    }
+    let range = this.#rangeOf(facts, value);
+    if (range == null) {
+      return true;
+    }
+    if (range.lo == other.lo && range.hi == other.lo) {
+      return false;
+    }
+    if (range.lo == other.lo) {
+      return this.#narrow(facts, value, new Range(range.lo + 1, range.hi));
+    }
+    if (range.hi == other.lo) {
+      return this.#narrow(facts, value, new Range(range.lo, range.hi - 1));
+    }
+    return true;
+  }
+
+  /**
+   * Narrows the facts by "the value is not zero" (`isTrue`) or "the value
+   * is zero". False when the facts say otherwise. `block` is the block
+   * whose terminator tests the value.
+   */
+  #assume(facts: Facts, value: i32, isTrue: boolean, block: i32): boolean {
+    let body = this.#body;
+    let known = this.#canonical(value);
+    if (isTrue) {
+      if (!this.#exclude(facts, known, new Range(0, 0))) {
+        return false;
+      }
+    } else if (!this.#narrow(facts, known, new Range(0, 0))) {
+      return false;
+    }
+    if (this.#sites.kinds[known] != SiteKind.None) {
+      return true;
+    }
+    let op = body.op(known);
+    if (op == IrOp.i32_eqz || op == IrOp.i64_eqz) {
+      return this.#assume(facts, body.a[known], !isTrue, block);
+    }
+    var order = signedOrder(op);
+    if (order != Order.None) {
+      return this.#suppose(facts, if (isTrue) order else opposite(order), body.a[known], body.b[known]);
+    }
+    order = unsignedOrder(op);
+    if (order != Order.None) {
+      // An unsigned order between two values that are not negative is
+      // the signed one. Below a value that is not negative, the other
+      // is not negative either.
+      let x = body.a[known];
+      let y = body.b[known];
+      let held = if (isTrue) order else opposite(order);
+      let upper = if (held == Order.Less || held == Order.LessOrEqual) y else x;
+      let lower = if (upper == y) x else y;
+      let bound = this.#rangeOf(facts, upper);
+      if (bound != null && bound.lo >= 0) {
+        if (!this.#narrow(facts, lower, new Range(0, I64_MAX))) {
+          return false;
+        }
+        return this.#suppose(facts, held, x, y);
+      }
+      return true;
+    }
+    if (op == IrOp.param && body.instBlock[known] == block) {
+      return this.#assumeOfParameter(facts, known, isTrue, block);
+    }
+    return true;
+  }
+
+  /**
+   * A parameter of the block being left that only one edge can have
+   * handed such a value: the facts of that edge hold, and so does what
+   * the edge's argument says. This is how the join of `a && b` says
+   * that both hold.
+   */
+  #assumeOfParameter(facts: Facts, param: i32, isTrue: boolean, block: i32): boolean {
+    let body = this.#body;
+    let params = body.blocks[block].params;
+    var index = -1;
+    for (var at = 0; at < params.length; at += 1) {
+      if (params[at] == param) {
+        index = at;
+      }
+    }
+    if (index < 0) {
+      return true;
+    }
+    var only: Edge | null = null;
+    var count = 0;
+    for (let edge in this.#edgesIn[block]) {
+      let arriving = edge.facts;
+      if (arriving == null) {
+        continue;
+      }
+      let range = this.#rangeOf(arriving, body.extra[edge.argStart + index]);
+      let excluded = if (range == null) false else if (isTrue) range.lo == 0 && range.hi == 0 else range.lo > 0 || range.hi < 0;
+      if (!excluded) {
+        only = edge;
+        count += 1;
+      }
+    }
+    if (count != 1 || only == null) {
+      return true;
+    }
+    let arriving = only.facts;
+    if (arriving == null) {
+      return true;
+    }
+    for (let {key, value} in arriving.ranges) {
+      if (!this.#narrow(facts, key, value)) {
+        return false;
+      }
+    }
+    // The argument was computed in an earlier block, so a parameter it
+    // is itself is not looked through again.
+    return this.#assume(facts, body.extra[only.argStart + index], isTrue, -1);
+  }
+
+  /** Reads one instruction that is not a block's last. */
+  #step(inst: i32, facts: Facts): void {
+    let body = this.#body;
+    let op = body.op(inst);
+    if (op == IrOp.param) {
+      return;
+    }
+    this.#same[inst] = inst;
+    let width = widthOf(body.resultType(inst));
+    let kind = this.#sites.kinds[inst];
+    if (kind != SiteKind.None) {
+      // Part of an operation whose instructions another program
+      // replaces: its result is not known, and anything but a read may
+      // assign any field.
+      if (kind != SiteKind.Read) {
+        facts.forgetMutableFields();
+      }
+      if (width != 0) {
+        this.#setOwn(inst, fullRange(width));
+      }
+      return;
+    }
+    if (op == IrOp.struct_get) {
+      this.#readField(inst, facts, width);
+      return;
+    }
+    if (op == IrOp.struct_set) {
+      let field = fieldOf(body, inst);
+      if (field == null) {
+        facts.forgetMutableFields();
+        return;
+      }
+      // Another reference may be the same object, so every object's
+      // value of the field is forgotten.
+      let held = new HashMap<i32, i32>();
+      held[this.#objectOf(body.extra[body.a[inst]])] = this.#canonical(body.extra[body.a[inst] + 1]);
+      facts.fields[this.#fieldKey(field)] = held;
+      return;
+    }
+    if (op == IrOp.call || op == IrOp.call_ref) {
+      if (op == IrOp.call && this.#isReporting) {
+        this.#askAtCall(inst, facts);
+      }
+      facts.forgetMutableFields();
+      if (width != 0) {
+        this.#setOwn(inst, fullRange(width));
+      }
+      return;
+    }
+    if (op == IrOp.array_get || op == IrOp.array_get_u || op == IrOp.array_get_s) {
+      this.#pastAccess(inst, facts, body.b[inst]);
+    } else if (op == IrOp.array_set) {
+      this.#pastAccess(inst, facts, body.extra[body.a[inst] + 1]);
+    }
+    if (width == 0) {
+      return;
+    }
+    this.#setOwn(inst, this.#compute(inst, op, width, facts));
+  }
+
+  /** A read of a field: the value an earlier read or assignment says the field holds, or a new one. */
+  #readField(inst: i32, facts: Facts, width: i32): void {
+    let body = this.#body;
+    let field = fieldOf(body, inst);
+    if (field == null) {
+      if (width != 0) {
+        this.#setOwn(inst, fullRange(width));
+      }
+      return;
+    }
+    let object = this.#objectOf(body.a[inst]);
+    let fieldKey = this.#fieldKey(field);
+    if (let (true, held) = facts.fields.get(fieldKey)) {
+      if (let (true, value) = held.get(object)) {
+        if (value != inst) {
+          this.#same[inst] = value;
+          return;
+        }
+      } else {
+        held[object] = inst;
+      }
+    } else {
+      let held = new HashMap<i32, i32>();
+      held[object] = inst;
+      facts.fields[fieldKey] = held;
+    }
+    if (width != 0) {
+      this.#setOwn(inst, fullRange(width));
+    }
+  }
+
+  /** Past an access of an array's element, the index was in the array. */
+  #pastAccess(inst: i32, facts: Facts, index: i32): void {
+    if (this.#isUnrun[inst]) {
+      return;
+    }
+    // No array has more than `I32_MAX` elements, so the index is below
+    // that. A path on which it is not ends at the access, which a
+    // range with no value would say and this pass does not follow up.
+    this.#narrow(facts, index, new Range(0, I32_MAX - 1));
+  }
+
+  /** The range of what an instruction computes from the ranges of its operands. */
+  #compute(inst: i32, op: IrOp, width: i32, facts: Facts): Range {
+    let body = this.#body;
+    let full = fullRange(width);
+    if (op == IrOp.const_i32) {
+      let value = body.a[inst] as i64;
+      return new Range(value, value);
+    }
+    if (op == IrOp.const_i64) {
+      let value = body.constI64[body.a[inst]];
+      return new Range(value, value);
+    }
+    if (op == IrOp.array_len) {
+      return new Range(0, I32_MAX);
+    }
+    if (op == IrOp.global_get) {
+      let global = globalOf(body, inst);
+      if (global != null) {
+        if (let (true, value) = constantOf(global)) {
+          return new Range(value, value);
+        }
+      }
+      return full;
+    }
+    if (op == IrOp.i32_eqz || op == IrOp.i64_eqz) {
+      let x = this.#rangeOf(facts, body.a[inst]);
+      if (x == null) {
+        return new Range(0, 1);
+      }
+      if (x.lo == 0 && x.hi == 0) {
+        return new Range(1, 1);
+      }
+      return if (x.lo > 0 || x.hi < 0) new Range(0, 0) else new Range(0, 1);
+    }
+    if (op == IrOp.i64_extend_i32_s) {
+      return this.#rangeOf(facts, body.a[inst]) ?? full;
+    }
+    if (op == IrOp.i64_extend_i32_u) {
+      let x = this.#rangeOf(facts, body.a[inst]);
+      return if (x != null && x.lo >= 0) x else new Range(0, 2 * I32_MAX + 1);
+    }
+    if (op == IrOp.i32_wrap_i64) {
+      let x = this.#rangeOf(facts, body.a[inst]);
+      return if (x != null && x.lo >= I32_MIN && x.hi <= I32_MAX) x else full;
+    }
+    let x = this.#rangeOf(facts, body.a[inst]);
+    let y = this.#rangeOf(facts, body.b[inst]);
+    if (x == null || y == null) {
+      return this.#resultOfUnknown(op, full);
+    }
+    var order = signedOrder(op);
+    if (order != Order.None) {
+      let decided = decide(order, x, y);
+      return if (decided < 0) new Range(0, 1) else new Range(decided as i64, decided as i64);
+    }
+    order = unsignedOrder(op);
+    if (order != Order.None) {
+      if (x.lo >= 0 && y.lo >= 0) {
+        let decided = decide(order, x, y);
+        return if (decided < 0) new Range(0, 1) else new Range(decided as i64, decided as i64);
+      }
+      return new Range(0, 1);
+    }
+    if (op == IrOp.i32_add || op == IrOp.i64_add) {
+      return if (isSmall(x) && isSmall(y)) fitted(x.lo + y.lo, x.hi + y.hi, width) else full;
+    }
+    if (op == IrOp.i32_sub || op == IrOp.i64_sub) {
+      return if (isSmall(x) && isSmall(y)) fitted(x.lo - y.hi, x.hi - y.lo, width) else full;
+    }
+    if (op == IrOp.i32_mul || op == IrOp.i64_mul) {
+      // Bounds that fit an `i32` have products that fit an `i64`.
+      if (x.lo < I32_MIN || x.hi > I32_MAX || y.lo < I32_MIN || y.hi > I32_MAX) {
+        return full;
+      }
+      let a = x.lo * y.lo;
+      let b = x.lo * y.hi;
+      let c = x.hi * y.lo;
+      let d = x.hi * y.hi;
+      return fitted(minOf(minOf(a, b), minOf(c, d)), maxOf(maxOf(a, b), maxOf(c, d)), width);
+    }
+    if (op == IrOp.i32_and || op == IrOp.i64_and) {
+      // With an operand that is not negative, the result is between 0
+      // and that operand.
+      if (x.lo >= 0 && y.lo >= 0) {
+        return new Range(0, minOf(x.hi, y.hi));
+      }
+      if (x.lo >= 0) {
+        return new Range(0, x.hi);
+      }
+      return if (y.lo >= 0) new Range(0, y.hi) else full;
+    }
+    if (op == IrOp.i32_rem_s || op == IrOp.i64_rem_s || op == IrOp.i32_rem_u || op == IrOp.i64_rem_u) {
+      // Of a dividend that is not negative by a divisor above 0.
+      return if (x.lo >= 0 && y.lo > 0) new Range(0, minOf(x.hi, y.hi - 1)) else full;
+    }
+    if (op == IrOp.i32_div_s || op == IrOp.i64_div_s || op == IrOp.i32_div_u || op == IrOp.i64_div_u) {
+      return if (x.lo >= 0 && y.lo > 0) new Range(0, x.hi) else full;
+    }
+    if (op == IrOp.i32_shr_u || op == IrOp.i64_shr_u || op == IrOp.i32_shr_s || op == IrOp.i64_shr_s) {
+      return if (x.lo >= 0) new Range(0, x.hi) else full;
+    }
+    return full;
+  }
+
+  /** A comparison's result is 0 or 1 whatever its operands are. */
+  #resultOfUnknown(op: IrOp, full: Range): Range {
+    if (signedOrder(op) != Order.None || unsignedOrder(op) != Order.None) {
+      return new Range(0, 1);
+    }
+    return full;
+  }
+
+  /** Reads a block's last instruction: the facts each edge out of it carries. */
+  #leave(block: i32, inst: i32, facts: Facts): void {
+    let body = this.#body;
+    let op = body.op(inst);
+    let edges = this.#edgesOut[block];
+    if (op == IrOp.br_if) {
+      let condition = body.a[inst];
+      let successors = body.successors(inst);
+      if (let (true, record) = this.#checks.get(inst)) {
+        let passesWhenTrue = successors[0].target == record.passes;
+        let range = this.#rangeOf(facts, condition);
+        let isDecided = range != null &&
+          (if (passesWhenTrue) range.lo > 0 || range.hi < 0 else range.lo == 0 && range.hi == 0);
+        this.#decided[inst] = isDecided;
+        if (this.#isReporting && !record.isFact && this.#isAskedAbout(record)) {
+          this.verdicts.push(new RangeVerdict(record, -1, null, isDecided));
+        }
+        // The program goes on past a check it runs only with the
+        // condition true. A clause that no build runs, or only a debug
+        // build, says nothing unless it is decided here.
+        let isSupposed = record.isFact || record.clause.mode == ContractMode.Checked || isDecided ||
+          (record.clause.kind == ContractKind.Requires && record.clause.mode == ContractMode.Static);
+        for (let edge in edges) {
+          let past = facts.copy();
+          if (isSupposed && !this.#assume(past, condition, passesWhenTrue, block)) {
+            continue;
+          }
+          this.#arrive(edge, past);
+        }
+        return;
+      }
+      // Without a clause the two edges can have one target, and each
+      // edge is then one of the two listed, in the order of the
+      // successors.
+      var at = 0;
+      for (var index = 0; index < successors.length; index += 1) {
+        if (this.#isFailure[successors[index].target]) {
+          continue;
+        }
+        let edge = edges[at];
+        at += 1;
+        let past = facts.copy();
+        if (this.#assume(past, condition, index == 0, block)) {
+          this.#arrive(edge, past);
+        }
+      }
+      return;
+    }
+    // After code this body does not hold, a field may hold anything:
+    // past a suspension, and in the catch of a `try`.
+    let forgets = op == IrOp.yield_ || op == IrOp.await_ || op == IrOp.try_br;
+    for (let edge in edges) {
+      let past = facts.copy();
+      if (forgets) {
+        past.forgetMutableFields();
+      }
+      this.#arrive(edge, past);
+    }
+  }
+
+  /** Whether the check is one whose condition the body has to make true. */
+  #isAskedAbout(record: IrClauseCheck): boolean {
+    return record.clause.kind != ContractKind.Requires;
+  }
+
+  /** Sets an edge's facts to what the edge had and what now arrives both hold. */
+  #arrive(edge: Edge, arriving: Facts): void {
+    let old = edge.facts;
+    if (old == null) {
+      edge.facts = arriving;
+      this.#changed = true;
+      return;
+    }
+    let joined = old.joined(arriving);
+    if (!joined.same(old)) {
+      edge.facts = joined;
+      this.#changed = true;
+    }
+  }
+
+  /** Asks about each `requires` of a call's callee, with the ranges of the arguments. */
+  #askAtCall(inst: i32, facts: Facts): void {
+    let body = this.#body;
+    let bodies = this.#bodies;
+    if (bodies == null || this.#isUnrun[inst]) {
+      return;
+    }
+    let callee = calleeIn(body, inst);
+    if (callee == null) {
+      return;
+    }
+    if (let (true, calleeBody) = bodies.get(callee)) {
+      let sources = calleeBody.sources;
+      if (sources == null) {
+        return;
+      }
+      var hasRequires = false;
+      for (let record in sources.clauses) {
+        if (record.clause.kind == ContractKind.Requires && !record.isFact) {
+          hasRequires = true;
+        }
+      }
+      if (!hasRequires) {
+        return;
+      }
+      let start = body.a[inst];
+      let count = body.extra[start];
+      let ranges = new GrowableArray<Range | null>();
+      for (var index = 0; index < count; index += 1) {
+        ranges.push(this.#rangeOf(facts, body.extra[start + 1 + index]));
+      }
+      let inside = new RangeAnalysis(calleeBody, null, ranges);
+      for (let record in sources.clauses) {
+        if (record.clause.kind == ContractKind.Requires && !record.isFact) {
+          this.verdicts.push(new RangeVerdict(record, inst, callee, inside.isSettled && inside.decides(record)));
+        }
+      }
+    }
+  }
+
+  /** Whether the last pass found the check decided. */
+  decides(record: IrClauseCheck): boolean {
+    return this.#decided.getOr(record.check, false);
+  }
+}
