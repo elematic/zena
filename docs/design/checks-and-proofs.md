@@ -6,9 +6,9 @@ today, what other languages do, and how the compiler's passes could be
 arranged so that more is known earlier. It defines the terms the other
 documents use. [Decisions](#decisions) lists what is decided, what is
 agreed or leaning one way, and what is open. The document proposes a
-compiler pass that decides facts by fixed rules, which it calls the
-fast pass. A prototype of that pass is measured in
-[The fast pass](#the-fast-pass); the prototype is on the branch
+compiler pass that decides facts by fixed rules, which it calls value
+analysis. A prototype of that pass is measured in
+[Value analysis](#value-analysis); the prototype is on the branch
 `verifier-ranges` and is not part of any build.
 
 The detailed designs are in other documents, and this one links to
@@ -66,8 +66,8 @@ proves what it can with a solver. The second exists only for types and
 for `null`. Most of this document is about the second way: how far
 fixed rules can go, what it would mean for the build to require them,
 and what the compiler needs so that they can run early and cheaply.
-The document calls a compiler pass that applies such rules **the fast
-pass**.
+The document calls a compiler pass that applies such rules **value
+analysis**.
 
 The goal behind all of it is a language that is easy to use and much
 safer than a traditional object-oriented or imperative language. Those
@@ -128,7 +128,7 @@ Their advice is to aim for Silver first and to spend Gold on the units
 that need it; Platinum is "not recommended during initial adoption".
 Zena's type system already gives
 most of Stone and Bronze. A length that is never negative and an index
-that is in bounds are Silver. [The fast pass](#the-fast-pass) is aimed
+that is in bounds are Silver. [Value analysis](#value-analysis) is aimed
 at Silver, and `zena verify` at Gold.
 
 ## Terms
@@ -190,7 +190,7 @@ repository uses it.
   Schwartzbach][spa-book] is a free textbook, and [Rival and
   Yi][rival-yi] is a shorter introduction.
 - **Abstract domain.** The kind of summary an abstract interpretation
-  uses. [What a fast pass can track](#what-a-fast-pass-can-track)
+  uses. [What value analysis can track](#what-value-analysis-can-track)
   lists the useful ones.
 - **Interval analysis**, also **range analysis.** Abstract
   interpretation where the summary of a number is a lowest and a
@@ -199,12 +199,12 @@ repository uses it.
   If a counter's range grows on every pass over the loop (`0..1`,
   `0..2`, `0..3`), the analysis stops counting and moves the upper
   bound straight to the largest value of the type.
-- **Fast pass.** This document's name for a compiler pass that decides
-  facts about numbers by fixed rules, with no solver: an abstract
+- **Value analysis.** Zena's name for a compiler pass that decides
+  facts about values by fixed rules, with no solver: an abstract
   interpretation of each function over ranges and a few other
-  summaries. The same idea appears below as "the second way", "fixed
-  rules" and "a weak prover". [The fast pass](#the-fast-pass)
-  describes the prototype.
+  summaries. Frama-C uses the name for the same kind of pass. The same
+  idea appears below as "the second way", "fixed rules" and "a weak
+  prover". [Value analysis](#value-analysis) describes the prototype.
 - **Flow-sensitive.** An analysis is flow-sensitive when the fact it
   has for a variable can differ from one point to another. Narrowing
   is flow-sensitive. A variable's declared type is not.
@@ -402,8 +402,8 @@ checked at run time.
 **A slow proof becomes a fast check.** Finding a proof is the hard
 part: the loop invariant, the intermediate bound. Checking that each
 step follows from the one before is easy. A slow tool can find the
-facts once and write them into the source as clauses, and a fast pass
-can re-check them on every build.
+facts once and write them into the source as clauses, and a pass of
+fixed rules can re-check them on every build.
 
 ## What Zena does today
 
@@ -487,8 +487,10 @@ with `requires (n >= 0)` takes a plain `i32`, and its callers write
 nothing. A function whose parameter is a `NonNegative` makes each
 caller write a cast.
 
-Rule W is the one this document examines most closely. The build
-follows the function with fixed rules. It accepts the assignment when
+Rule W is the one this document examines most closely, and it is what
+a package gets when it asks for it
+([The rule for an unshown value](#the-rule-for-an-unshown-value)). The
+build follows the function with fixed rules. It accepts the assignment when
 the rules show the value is in range, and reports an error naming the
 value that may be out of range when they do not. `as` stays in the
 language: writing the cast asks for a run-time check where the
@@ -496,17 +498,17 @@ programmer would sooner pay for a check than supply the fact.
 
 A trial on the real class shows what rule W would have to prove. In
 the trial the field has the type `NonNegative` under today's rule A,
-so each assignment is written with a cast. The prototype of the fast
-pass ([The fast pass](#the-fast-pass)) was then run over the class, to
+so each assignment is written with a cast. The prototype of
+[value analysis](#value-analysis) was then run over the class, to
 see which casts its rules show can never fail. Those are the
 assignments rule W would accept with no cast. The trial was a
 measurement and is not in the repository.
 
-- The fast pass shows that the constructor's cast cannot fail (an
+- Value analysis shows that the constructor's cast cannot fail (an
   array's length is not negative), and `push`'s (the element write on
   the line before succeeded, so `#length` is at most one below the
   largest `i32`).
-- The fast pass does not show it for `pop`, and that is correct:
+- Value analysis does not show it for `pop`, and that is correct:
   `pop()` on an empty array does produce -1. `pop` needs a
   precondition
   ([Failure of a precondition](#failure-of-a-precondition)).
@@ -588,7 +590,7 @@ standard library is more than SPARK itself has.
 abstract interpretation instead of solely relying on a theorem prover"
 ([Fähndrich and Logozzo][clousot]). Its array-bounds domain,
 Pentagons, is described in
-[What a fast pass can track](#what-a-fast-pass-can-track). Code
+[What value analysis can track](#what-value-analysis-can-track). Code
 Contracts is not supported in .NET 5 and later, and its repository is
 archived ([Code Contracts][code-contracts]). The Spec# retrospective
 is worth reading for why a contract system added to an existing
@@ -728,7 +730,7 @@ which bodies each proof read. In `packages/smt` it proves 52 of the
 package's 179 clauses and casts: 38 need only the function and
 signatures, and 14 read other bodies. (Fifty of the 52 are
 obligations at calls, which is the count
-[The fast pass](#the-fast-pass) uses.)
+[Value analysis](#value-analysis) uses.)
 
 A statement in the source moves a proof inward on both scales. "The
 length is never negative" as something to discover needs every method
@@ -737,7 +739,7 @@ obligation at each assignment, each in class 1 with footprint 1. This
 is the main reason to state a fact as a type or a clause even when a
 tool could find it.
 
-## What a fast pass can track
+## What value analysis can track
 
 Interval analysis is often described with integers, and the scheme is
 general. The pass keeps a small summary for each value, updates it at
@@ -755,7 +757,7 @@ each instruction, and refines it on each side of a branch.
 | A call that changes nothing    | "The same call gave this result before" |
 
 Null and class narrowing are the oldest members of this family, and
-the checker does them today. The last two rows are how a fast pass
+the checker does them today. The last two rows are how the pass
 handles a condition it cannot compute with. It cannot derive
 `isPrime(n)` from arithmetic. It can carry "`isPrime(n)` was tested
 and was true" from the test to a use.
@@ -775,7 +777,7 @@ precise and more costly:
 Wuffs, Go and the Index Checker all use something at the Pentagons
 level, and so would Zena.
 
-Outside any fast pass: a fact over many values at once (`rows *
+Outside any such pass: a fact over many values at once (`rows *
 columns == size`), a fact about every element of an array, and what a
 loop computes beyond the bounds of its counter.
 
@@ -837,7 +839,9 @@ flow-sensitive refinement of locals, and none uses a solver
 
 ### The name of the pass
 
-"Fast pass" is a working name and is too general to keep. "Range
+The pass is called value analysis: it tracks what is known of each
+value, of any type, and the term is established. Two names were
+set aside. "Fast pass" says nothing of what the pass does, and "range
 checker" is too narrow, since ranges are one summary among several.
 Names in use for the same thing:
 
@@ -852,11 +856,9 @@ Names in use for the same thing:
 | Flow analysis, the tool beside proof ([GNATprove][spark-run]) | SPARK                   |
 | Abstract interpretation                                       | The research literature |
 
-None is named for being rule-based. "Value analysis" is the candidate
-this document leans to: the pass tracks what is known of each value,
-of any type, and the term is established. The choice is open.
+None is named for being rule-based.
 
-## The fast pass
+## Value analysis
 
 A prototype of the pass exists, in the verifier package, as the class
 `RangeAnalysis`. The prototype is an abstract interpretation of one
@@ -1058,37 +1060,69 @@ predicate is tested as `#sameWidth(a, b)` and required as
 - **A property of a call's result**: `sort(t).isBitVector` tested and
   then required.
 
-## Required proofs in the build
+## The rule for an unshown value
 
-Rule W makes the fast pass part of the language: a program compiles
-only if the pass shows each obligation. This section says what that
-would mean in Zena. It is not decided.
+A value of the base type is used where a refinement type is expected,
+and value analysis does not show that the value passes. What the
+compiler does then is a setting of the package being built.
+
+- **By default the compiler inserts the check**, as Ada does (rule B).
+  Value analysis removes the checks it can show. Nothing is refused.
+- **A package can ask for an error instead** (rule W, as in Wuffs).
+  This document calls that setting strict. A strict package compiles
+  only if value analysis shows each such value, or the programmer
+  writes `as` or a guard.
+
+The setting belongs to the package whose code has the value. A strict
+package can depend on a package that is not strict, and the other way
+round: each package's own code is compiled under its own setting. How
+the setting is written in a manifest, and whether one library of a
+package can differ from the rest, are open.
+
+Both settings replace today's rule A, under which the cast is always
+written. [refinement-types.md](refinement-types.md) still describes
+rule A, and nothing here is built.
+
+SPARK lets a project choose, unit by unit, whether a unit is held to
+the provable subset, and TypeScript's `strict` options are chosen per
+project in the same way.
 
 ### How an obligation is written
 
 Nothing new is written. A value of the base type used where a
 refinement type is expected is the obligation.
 
-| The programmer writes                       | Meaning                                 |
-| :------------------------------------------ | :-------------------------------------- |
-| `this.#length = this.#length + 1;`          | The build shows it, or reports an error |
-| `… = (this.#length + 1) as NonNegative;`    | Checked when the program runs           |
-| `if (n is NonNegative) { … }`, or any guard | Supplies the fact to the code it guards |
+| The programmer writes                       | By default                              | In a strict package                     |
+| :------------------------------------------ | :-------------------------------------- | :-------------------------------------- |
+| `this.#length = this.#length + 1;`          | Shown, or checked when the program runs | Shown, or an error                      |
+| `… = (this.#length + 1) as NonNegative;`    | Checked when the program runs           | Checked when the program runs           |
+| `if (n is NonNegative) { … }`, or any guard | Supplies the fact to the code it guards | Supplies the fact to the code it guards |
 
-The rule would apply where a value meets a refinement type. Plain
-`i32` arithmetic may still wrap, and `requires`, `ensures` and
-`invariant` keep their markers.
+The rule applies where a value meets a refinement type. Plain `i32`
+arithmetic may still wrap, and `requires`, `ensures` and `invariant`
+keep their markers.
 
-Zena would differ from Wuffs in keeping `as`. At each place the
+A strict package differs from Wuffs in keeping `as`. At each place the
 programmer chooses between supplying a fact and paying for a check,
 so a fact is never demanded with no way out.
 
-### What it costs
+### What the default costs
 
-- **The rules become part of the language.** A program that compiles
-  today has to compile tomorrow, so a rule can be added and never
-  removed or weakened. The rules need a specification, as the type
-  system has.
+A line that can throw does not show that in the source. Under rule A
+every check of a refinement type is an `as` that a reader can see.
+Under the default, `takesPort(n)` with `n: i32` may throw, and the
+call looks like any other. A command that lists the inserted checks
+which value analysis did not remove would give the reader the same
+information; it is not designed.
+
+### What strict costs
+
+- **The rules become part of the language for a strict package.** A
+  strict package that compiles today has to compile tomorrow, so a
+  rule can be added and never removed or weakened. The rules need a
+  specification, as the type system has. A package that is not strict
+  never fails to compile because of a rule, so for it the rules only
+  decide how many checks remain.
 - **The editor has to run the pass.** Type errors come from the
   checker, which runs on the syntax tree. This pass runs on ZIR. In a
   measurement on one 892-line file, checking took about 0.2 seconds
@@ -1096,16 +1130,16 @@ so a fact is never demanded with no way out.
 - **Errors about overflow.** `n + 1` assigned to a refinement type
   with a range needs an upper bound for `n`.
 
-### The alternative: remove checks only
+### The order of the work
 
-Go's arrangement is the cautious version. The assignment compiles
-under rule B with an inserted check, and the pass deletes the checks
-it can prove. Nothing is refused. The pass can then change freely, and
-the cost is that a line that can throw does not show it in the source.
+Go's compiler works the way the default does: bounds checks are
+inserted everywhere, and its `prove` pass deletes the ones it can
+show. Because nothing is refused, that pass can change freely.
 
-The two can be staged: ship the pass as a check remover, count what
-survives in the standard library, and require the proof where almost
-nothing does.
+The default is therefore the first thing to build, with value analysis
+as a check remover. The standard library can then be counted: how many
+inserted checks survive. The strict setting comes second, and the
+standard library turns it on where almost no check survives.
 
 ## Local variables
 
@@ -1145,14 +1179,13 @@ be passed where a refinement type is expected, whether arithmetic on
 first two. The third is the most valuable, because it lets the build
 drop the index operator's guard inside a loop, and a range is not
 enough for it: the pass also has to know `i < xs.length`, which is an
-order between two values (rule 4 of [The fast pass](#the-fast-pass)).
+order between two values (rule 4 of [Value analysis](#value-analysis)).
 
 One consequence comes with this model. For `takesNonNegative(place)`
 to compile with `place: i32` and no cast, the build has to run the
-pass. Where the pass cannot show the condition, the build either
-reports an error, which is rule W for locals, or inserts the check,
-which is rule B with the pass removing checks
-([The alternative](#the-alternative-remove-checks-only)).
+pass. Where the pass cannot show the condition, the build inserts the
+check, or reports an error in a strict package
+([The rule for an unshown value](#the-rule-for-an-unshown-value)).
 
 ## Failure of a precondition
 
@@ -1205,7 +1238,7 @@ a guard. A `static` clause is proved at every call, so the guard after
 it can never fire. This is Meyer's non-redundancy principle.
 
 The reading of a guard as a precondition matters most for Zena,
-because of the 317. The fast pass can treat a guard at a function's
+because of the 317. Value analysis can treat a guard at a function's
 entry as a precondition whose failure throws the guard's error. Where
 a caller has shown the condition, the optimizer deletes the guard
 after inlining. The standard library then has contracts, with its own
@@ -1250,11 +1283,11 @@ What separates claims in Zena is the place a claim sits, because the
 place decides who must settle the claim and what happens when the
 rules do not.
 
-| Place                                           | The rules show it        | The rules do not                                                                                              |
-| :---------------------------------------------- | :----------------------- | :------------------------------------------------------------------------------------------------------------ |
-| A plain value where a refinement type is wanted | Accepted, with no check  | Rule W: an error, and the programmer writes `as` or supplies the fact. Rule B: the compiler inserts the check |
-| An unmarked or `debug` clause                   | Its check can be removed | The check stays. Never an error                                                                               |
-| A `static` clause                               | Accepted                 | The solver has to prove it, now or in a result kept from before. With no proof the build fails                |
+| Place                                           | The rules show it        | The rules do not                                                                                                   |
+| :---------------------------------------------- | :----------------------- | :----------------------------------------------------------------------------------------------------------------- |
+| A plain value where a refinement type is wanted | Accepted, with no check  | The compiler inserts the check. In a strict package: an error, and the programmer writes `as` or supplies the fact |
+| An unmarked or `debug` clause                   | Its check can be removed | The check stays. Never an error                                                                                    |
+| A `static` clause                               | Accepted                 | The solver has to prove it, now or in a result kept from before. With no proof the build fails                     |
 
 A check that stays, whether written as `as` or inserted, is still a
 question the solver can settle later, and a proved check can be
@@ -1264,10 +1297,10 @@ removed ([verifier.md](verifier.md), "What a build proves").
 
 [verifier.md](verifier.md) decides that every build proves the
 `static` clauses of what it compiles, and has a flag for the author's
-own loop that supposes the unproved ones and prints them. With the
-fast pass in the build, that becomes:
+own loop that supposes the unproved ones and prints them. With value
+analysis in the build, that becomes:
 
-- **Every build runs the fast pass.** It is quick and gives the same
+- **Every build runs value analysis.** It is quick and gives the same
   answer every time.
 - **A build runs the solver only for a `static` clause that the rules
   did not show and that has no kept result.** A program with no
@@ -1275,8 +1308,9 @@ fast pass in the build, that becomes:
 - **A build without the solver is as safe as a build today.** Every
   claim the rules did not show is a run-time check, except `static`
   clauses, which need their proof.
-- **A build that is asked to verify runs the solver on every clause**
-  and removes the checks the solver proves. The program does the same
+- **A build that is asked to verify** (`--verify`,
+  [Commands](#commands)) **runs the solver on every clause** and
+  removes the checks the solver proves. The program does the same
   thing as before. It is faster, and some failures were reported at
   compile time.
 
@@ -1301,20 +1335,22 @@ again.
    computes the key from the current source, and a verdict stored
    under another key is not found. This is decided and not built. It
    helps one machine.
-2. **A proof record in the package.** `zena verify` writes the same
+2. **A proof record in the package.** A verifying run writes the same
    verdicts and keys to a file beside the lockfile. The file is
-   committed, and published with a release. A build without the solver
-   accepts a `static` clause whose key is in the record. SPARK has
-   the same idea in its session files: GNATprove stores each proved
-   check in one, and `--replay` runs the recorded proofs again to
-   confirm them ([GNATprove][spark-run]). The key shows that
-   a verdict applies to this source. It does not show that the verdict
-   is true: that rests on whoever ran the verifier. For a dependency,
-   the registry can run the verifier itself or record who vouches.
-   Whether a build trusts a record is open.
+   committed, and published with a release. A build accepts a `static`
+   clause whose key is in the record of the package the clause is in,
+   without running the solver. That a build trusts the record is
+   decided. SPARK has the same idea in its session files: GNATprove
+   stores each proved check in one, and `--replay` runs the recorded
+   proofs again to confirm them ([GNATprove][spark-run]). The key
+   shows that a verdict applies to this source. It does not show that
+   the verdict is true: that rests on whoever ran the verifier, as the
+   package's code rests on whoever wrote it. Two things are open: a
+   command that runs the recorded proofs again, as `--replay` does,
+   and whether the registry runs it or records who vouches.
 3. **Facts written into the source.** A tool writes the loop
    invariants and intermediate facts that the solver found as clauses,
-   and the fast pass checks them on every build. ESC/Java's Houdini
+   and value analysis checks them on every build. ESC/Java's Houdini
    worked this way: guess annotations, keep the ones the checker
    accepts ([Flanagan and Leino][houdini]). This is decided and not
    built. It helps only where each step of the proof is within the
@@ -1332,26 +1368,79 @@ key changes with every edit to the function, so the source would
 change on every proof, and two branches would conflict on every merge.
 A separate file with keys is how lockfiles already work.
 
-### One engine for building and verifying
+### Commands
 
-`zena build` and `zena verify` would run the same pipeline and share
-one cache. A proof found by either is found by the other. They differ
-in three ways:
+Three commands exist today.
 
-|                          | `zena build`                           | `zena verify`                             |
-| :----------------------- | :------------------------------------- | :---------------------------------------- |
-| What is compiled         | One program, from its entry            | One package, from its public API          |
-| Code no program reaches  | Left out                               | Included, with generics at stand-in types |
-| What the solver is asked | `static` clauses without a kept result | Every clause                              |
-| What comes out           | A module                               | A report, and the proof record            |
+- `zena check` type-checks a package from its public libraries, with
+  everything they import, and emits no WebAssembly.
+- `zena verify` runs the solver over the same unit: a package, from
+  its public API.
+- `zena build` compiles one program from its entry.
 
-The first two rows are why one command cannot replace both: verifying
-a library is not a build of any program. A flag on `zena build`, whose
-name is open, would ask the solver about every clause the program
-reaches and use the results. Dafny divides the work the same way:
-`dafny build` verifies and then compiles unless given `--no-verify`,
-and `dafny verify` stops after verifying
+`zena check` and `zena verify` already look at the same code. They
+differ in how much they ask about it. So the proposal is two commands
+and one flag, over one pipeline and one cache, where a proof found by
+any of the four runs is found by the others.
+
+|                          | `zena check`                           | `zena check --verify`          | `zena build`                           | `zena build --verify`        |
+| :----------------------- | :------------------------------------- | :----------------------------- | :------------------------------------- | :--------------------------- |
+| What is compiled         | One package, from its public API       | The same                       | One program, from its entry            | The same                     |
+| Code no program reaches  | Included, generics at stand-in types   | Included                       | Left out                               | Left out                     |
+| Types and value analysis | Yes                                    | Yes                            | Yes                                    | Yes                          |
+| What the solver is asked | `static` clauses without a kept result | Every clause                   | `static` clauses without a kept result | Every clause the program has |
+| What comes out           | Errors                                 | Errors, a report, proof record | A module                               | A module with fewer checks   |
+| Fails when               | A build of this code would fail        | Also when a clause is broken   | A `static` clause is not proved        | Also when a clause is broken |
+
+Three rules are behind the table.
+
+- **`zena check` reports what a build would report.** A build fails on
+  a `static` clause that is not proved, so `zena check` has to ask
+  about those clauses, and needs no flag to do so. A package with no
+  `static` clause never starts the solver. A package with some pays
+  for the solver on the first run and reads kept results afterwards.
+  Cargo's `cargo check` has the same aim and admits the gap it leaves:
+  it compiles "without performing the final step of code generation",
+  and some errors that only code generation finds are not reported
+  ([cargo check][cargo-check]).
+- **`--verify` asks for more than a build needs.** It asks the solver
+  about every clause, the unmarked and `debug` ones included. A clause
+  shown to fail is reported at compile time instead of when the
+  program runs, and a clause proved loses its check. On `zena check`
+  it also writes the proof record. It means the same thing on both
+  commands.
+- **`zena verify` is then `zena check --verify`**, and need not remain
+  a command of its own.
+
+The flag is on both commands because the two compile different code.
+`zena check --verify` covers a library that no program uses yet, with
+its generics at stand-in types. `zena build --verify` covers one
+program, with generics at the types that program uses.
+
+GNATprove is one command with levels in the same way. Its `--mode`
+takes `check`, `check_all`, `flow`, `prove` and `all`. The first is
+the fast one, `flow` and `prove` each include `check_all`, and `all`
+is flow analysis and proof together ([GNATprove][spark-run]). Dafny
+keeps two commands: `dafny build` verifies and then compiles unless
+given `--no-verify`, and `dafny verify` stops after verifying
 ([Dafny reference][dafny-build]).
+
+Two costs come with this.
+
+- **`zena check` lowers.** Value analysis reads template ZIR, and
+  `zena check` today stops after the type checker. In the one
+  measurement there is, on an 892-line file, checking took about 0.2
+  seconds, and checking, reachability and lowering together about
+  0.5. What `zena check` would take on a package is not measured.
+- **The editor.** The language service runs the type checker on each
+  edit. It can read kept verdicts for `static` clauses and should not
+  start the solver. Whether it runs value analysis on each edit
+  depends on the same measurement.
+
+[verifier.md](verifier.md) has one more flag, for an author's own
+loop: it builds while supposing the `static` clauses that are not
+proved, and prints them. That flag goes the other way from `--verify`
+and its name is still open.
 
 Verification is not tied to optimization levels. An optimization level
 must not change which programs are accepted. GCC shows the cost of
@@ -1396,7 +1485,7 @@ when it compiles: they are assurance about the library.
 A proof made in the package helps a user's build only if the result
 reaches that build. Three mechanisms compose, cheapest first:
 
-1. **Make the obligation small enough for the fast pass.** The user's
+1. **Make the obligation small enough for value analysis.** The user's
    build then shows it again in negligible time, and nothing has to be
    trusted. A typed field is this case.
 2. **Record the proof with the release.** The package says which
@@ -1404,7 +1493,7 @@ reaches that build. Three mechanisms compose, cheapest first:
    what the proof read ([library-proofs.md](library-proofs.md)).
 3. **Keep the run-time check** for whatever neither covers.
 
-The [measurement](#measurement) shows how much the fast pass settles
+The [measurement](#measurement) shows how much value analysis settles
 for the standard library today, with no clause added. In a caller, a
 counted loop over a `GrowableArray` is shown never to trip the index
 operator's guard. The prototype gets that by reading the operator's
@@ -1428,17 +1517,20 @@ it demands.
   Every caller has to have it shown, by the rules or by the solver,
   and there is no run-time check to fall back on.
 - **An unmarked `requires` costs a client nothing to write.** The
-  function checks the condition when the program runs. Where the fast
-  pass shows the condition at a call, the check can be removed for
+  function checks the condition when the program runs. Where value
+  analysis shows the condition at a call, the check can be removed for
   that call. So the default for a public precondition should be
   unmarked, with `static` kept for a condition that cannot be run or
   is too slow to run.
-- **A refinement type on a public parameter** costs what the rule for
-  an unshown value costs: under rule W, an `as` or a guard at each
-  call the rules do not show; under rule B, nothing.
+- **A refinement type on a public parameter** costs a client nothing
+  to write either. The client's package decides what an unshown value
+  costs ([The rule for an unshown value](#the-rule-for-an-unshown-value)):
+  a check when the program runs by default, and an `as` or a guard in
+  a strict package. A client that has no interest in verification
+  never sees an error from a library's refinement types.
 
 Three measures would keep a `static requires` from needing the solver
-in a client. None is built, and each is open.
+in a client. None is built.
 
 1. **A stated set of conditions the rules handle.** Comparisons among
    parameters, constants and lengths, joined by `&&` and `||`; `!= null`;
@@ -1447,27 +1539,100 @@ in a client. None is built, and each is open.
    written outside the set.
 2. **A guarantee for that set: a guard always works.** For any
    condition `C` in the set, a caller that writes `if (C) { f(…); }`
-   satisfies `static requires (C)` by the rules alone. The fast pass
-   already has what this needs: a branch's test is a fact inside the
-   branch, and the same call gives the same result. A client then
+   satisfies `static requires (C)` by the rules alone. A client then
    never needs the solver for such a clause. The most it has to write
-   is the guard.
+   is the guard. [Guards and the conditions they meet](#guards-and-the-conditions-they-meet)
+   says what the guarantee rests on.
 3. **A report from the library's own calls.** The library's tests and
-   examples call its API. `zena verify` can say, for each public
-   precondition, how many of those calls the rules showed and how many
-   needed the solver. A clause that often needs the solver in the
-   library's own code will need it in a client's.
+   examples call its API. `zena check --verify` can say, for each
+   public precondition, how many of those calls the rules showed and
+   how many needed the solver. A clause that often needs the solver in
+   the library's own code will need it in a client's.
 
-A fourth measure is on the client's side. The rule for an unshown
-value could be a setting of the package being built, not one rule for
-the language. By default the compiler would insert the check, as Ada
-does, and the fast pass would remove what it can. A package that opts
-in would get an error for each unshown value, as in Wuffs. SPARK lets
-a project choose, unit by unit, whether a unit is held to the provable
-subset, and TypeScript's `strict` options are chosen per project in
-the same way. A client that has no interest in verification then
-never sees an error from a library's refinement types, and a client
-that wants every check shown can ask for that.
+### Guards and the conditions they meet
+
+The guarantee above is for a guard that tests the same condition the
+callee requires. That case is close to automatic, and three things
+still have to hold between the test and the call:
+
+- **Nothing the condition reads has changed.** In
+  `if (i < this.#length) { this.grow(); this.set(i, v); }` the call of
+  `grow` may assign `#length`, and the test says nothing afterwards.
+- **A call in the condition gives the same result twice.** For
+  `requires (isSorted(xs))` and a guard `if (isSorted(xs))`, the rules
+  have to know that `isSorted` changes nothing and that nothing it
+  reads was written in between
+  ([Value analysis](#value-analysis), rule 2).
+- **The condition is matched after the arguments are put in.** The
+  callee says `index < this.length` and the caller wrote
+  `i < xs.length`.
+
+The stated set is the conditions for which the compiler can check
+those three by rule. Stating the set is what lets a library's author
+know, from a lint, that no client will need the solver.
+
+A guard is more often narrower than the condition and written another
+way. The callee requires `i >= 0 && i < 100` and the caller tested
+`i < 10` inside a loop that starts at 0. Value analysis does not
+compare the two expressions. It keeps a summary of each value, and at
+the call it asks whether the summary is inside what the condition
+allows. For a range that question is two comparisons of numbers, so a
+narrower guard costs no more than an identical one. For an order
+between two values (`i < n`), the pass looks up the pair, and follows
+a chain through a third value. Go's `prove` pass keeps its ordering
+facts in a partial order and follows chains the same way
+([prove.go][go-prove]), and [Bodík, Gupta and Sarkar][abcd] do it for
+differences with a constant, such as `i < n - 1`.
+
+The prototype was run on ten such guards
+(`packages/verifier/test-files/guards.zena` on the branch
+`verifier-ranges`). Nine are calls, and the solver proves all nine.
+The other is an array access, which the solver is not asked about.
+
+| The guard                                       | What is required          | The rules show it |
+| :---------------------------------------------- | :------------------------ | :---------------- |
+| `i >= 0 && i < 10`                              | `i >= 0 && i < 100`       | Yes               |
+| `i == 3`                                        | `i >= 0 && i < 100`       | Yes               |
+| `i == 1 \|\| i == 5`                            | `i >= 0 && i < 100`       | No                |
+| `i < n`                                         | `i <= n`                  | Yes               |
+| `i < n && n <= m`                               | `i < m`                   | Yes               |
+| `n > 0 && i < n - 1`                            | `i < n`                   | Yes               |
+| `n is Port`, where a `Port` is 1 to 65535       | `n > 0`                   | Yes               |
+| `i >= 0 && i < count && count <= values.length` | `values[i]` is in bounds  | Yes               |
+| `(i & 15) == i`                                 | `i >= 0 && i < 100`       | Yes               |
+| `isTiny(n)`, which is `n < 5`                   | `isSmall(n)`, as `n < 10` | No                |
+
+The two misses are of different kinds.
+
+- **`i == 1 || i == 5`** is a gap in the prototype. Two paths lead
+  into the branch, one with `i` 1 and one with `i` 5, and the
+  prototype keeps no range for `i` where they meet. Joining the two
+  ranges gives 1 to 5, which is inside 0 to 99. This is a rule to add.
+- **`isTiny(n)` for `isSmall(n)`** is outside the rules. The pass
+  carries "`isTiny(n)` was true" and has no summary that relates the
+  two predicates. Only their bodies do, and the solver proves the
+  call by reading them. A library that wants such a call shown by
+  rules has to state the relation where a caller's build can read it,
+  for example as two refinement types where one is declared in terms
+  of the other. How that is written is not designed.
+
+The sixth row shows the property of machine integers again. `i < n -
+1` gives `i < n` only because `n > 0` keeps `n - 1` from wrapping.
+Without that test the guard does not imply the condition, and the
+rules rightly do not show it.
+
+Outside the rules altogether: an implication that needs arithmetic
+over several values, such as that the midpoint `lo + div(hi - lo, 2)`
+of two indexes lies between them; a product; and a case analysis the
+summaries cannot hold.
+
+What a miss costs depends on the clause and on the client's package.
+For an unmarked `requires` the check stays and nothing fails. For a
+`static requires` the solver is asked, once, and the verdict is kept.
+Only a strict package turns a miss on a refinement type into an error,
+and such a package has asked for that. So the guarantee for an
+identical guard can be stated as a rule of the language, and what the
+rules show for a narrower guard can grow without being promised.
 
 ## The compiler's passes
 
@@ -1571,7 +1736,7 @@ libraries can see of it: the types of its exports, and the clauses and
 analysis found about its body that callers in the same package may
 use: which fields and module variables it may write and read. A
 **fact pass** is any pass that computes facts and changes no code. The
-flow checks, the summaries and the fast pass are fact passes.
+flow checks, the summaries and value analysis are fact passes.
 
 ```
 per library      parse → bind (scopes, names, skeleton)
@@ -1580,7 +1745,7 @@ per function     check the body (types, inference, narrowing)
                  lower to template ZIR
                  flow checks (moves, await)
 per package      summaries
-per function     the fast pass → the solver (optional)
+per function     value analysis → the solver (optional)
 ───────────────  cacheable above this line; every build below
 program          reachability → lower to concrete ZIR → optimize → emit
 ```
@@ -1594,7 +1759,7 @@ program          reachability → lower to concrete ZIR → optimize → emit
 | Lower to template ZIR | Function    | The checked body and its skeleton                 | Template ZIR, with every clause check and refinement condition  | As for checking the body                        |
 | Flow checks           | Function    | Template ZIR, interfaces                          | Errors: use after a move, a value held across an `await`        | As for checking the body                        |
 | Summaries             | Package     | Template ZIR of the package, callees first        | A summary per function                                          | The function's ZIR or a callee's summary        |
-| The fast pass         | Function    | Template ZIR, interfaces, summaries               | Facts; each obligation shown or not; errors where one is needed | Any of the three changes                        |
+| Value analysis        | Function    | Template ZIR, interfaces, summaries               | Facts; each obligation shown or not; errors where one is needed | Any of the three changes                        |
 | The solver            | Function    | The same, and the same-package bodies it reads    | For each clause: proved, fails with an example, or not known    | Anything it read, or the compiler's version     |
 | Reachability          | Program     | Each library's exports, classes, calls and `new`s | Live functions, classes and type arguments; layouts; slots      | Every build                                     |
 | Lower to concrete ZIR | Program     | Template ZIR, reachability's answers              | A body per live function and type argument                      | Every build                                     |
@@ -1610,7 +1775,7 @@ How the concerns of this document map onto the steps:
   walks the skeleton.
 - **Ownership and `await` rules** change no types. They move from the
   checker to flow checks on template ZIR, as in Rust and Swift.
-- **The fast pass and the solver** read template ZIR, before the whole
+- **Value analysis and the solver** read template ZIR, before the whole
   program is known. That is what makes their results cacheable per
   function, and what lets a library be proved once for every program
   that uses it.
@@ -1725,7 +1890,7 @@ A fact is useful to more than the pass that found it. The passes can
 share one store of facts on ZIR, each with where it came from: a type,
 a clause, a branch, a proof.
 
-- The fast pass gives the solver the bounds of loop counters, which is
+- Value analysis gives the solver the bounds of loop counters, which is
   the commonest invariant a programmer otherwise writes.
 - The optimizer can use any fact in the store: to delete a check the
   pass proved, or to remove a branch that cannot be taken. LLVM takes
@@ -1744,8 +1909,8 @@ follow.
 - **Parallel.** A fact pass that reads one function and interfaces can
   run on every function at once.
 - **Cached.** The result of a pass on one function can be stored
-  under a cache key made from everything the pass read. For the fast
-  pass, that is the function's ZIR, the interfaces of what it calls,
+  under a cache key made from everything the pass read. For value
+  analysis, that is the function's ZIR, the interfaces of what it calls,
   and the summaries it used. A solver proof may also have read the
   bodies of other
   functions in the same package. `zena verify` records which bodies
@@ -1758,7 +1923,7 @@ follow.
   ([incremental compilation][rustc-incremental]).
 - **Found once, checked on every build.** The slow verifier finds the
   intermediate facts, such as a loop's invariant, and a tool writes
-  them into the source as clauses. The fast pass then only has to
+  them into the source as clauses. Value analysis then only has to
   check each clause on every build, which is the third idea of
   [The space between](#the-space-between). Zena is to have such a tool
   ([verifier.md](verifier.md)). The tool is not built yet.
@@ -1814,13 +1979,17 @@ What these suggest for the three costs:
 | A control-flow skeleton from syntax, shared by checker and lowering | Agreed in discussion, not designed                    |
 | `pop()` on an empty array is a failed precondition                  | Agreed                                                |
 | Generic inference takes the base type when arguments mix the two    | Leaning yes                                           |
-| The build requires the fast pass's proof (rule W)                   | Leaning yes; not decided                              |
-| Rule W or rule B is a setting of the package being built            | Open                                                  |
+| The pass of fixed rules is called value analysis                    | Decided                                               |
+| An unshown value gets an inserted check, or an error when strict    | Decided, not built                                    |
+| How a package says it is strict, and whether per library            | Open                                                  |
+| A build trusts a proof record that ships with a package             | Decided, not built                                    |
+| A command that runs a package's recorded proofs again               | Open                                                  |
+| A guard with the callee's own condition always satisfies it         | Leaning yes; the set of conditions is not written     |
+| What the rules show for a narrower guard is promised                | Proposed: no, it may only grow                        |
 | A public precondition is unmarked unless it cannot be run           | Open                                                  |
-| A stated set of conditions for which a guard always works           | Open                                                  |
-| `zena build` and `zena verify` share one pipeline and one cache     | Proposed                                              |
-| A build trusts a proof record that ships with a package             | Open                                                  |
-| The name of the fast pass                                           | Open; "value analysis" is the candidate               |
+| `zena check` asks the solver about `static` clauses, as a build     | Proposed                                              |
+| `--verify` on `zena check` and `zena build`; no `zena verify`       | Proposed                                              |
+| A command that lists the inserted checks still in a build           | Open                                                  |
 | A `var` takes the base type, with facts tracked per point           | Open                                                  |
 | How a precondition names its error                                  | Open                                                  |
 | A guard at a function's entry is read as a precondition             | Open; the prototype measures it                       |
@@ -1828,18 +1997,19 @@ What these suggest for the three costs:
 | A getter that only returns a field is read as the field elsewhere   | Open; the prototype does it                           |
 | How a class invariant between two fields is stated for the pass     | Open                                                  |
 | The name of the type: `NonNegative`, `Natural` or `Index`           | Open                                                  |
-| Where the rules of the fast pass are specified                      | Open                                                  |
+| Where the rules of value analysis are specified                     | Open                                                  |
 
 ## Documents affected
 
 - [refinement-types.md](refinement-types.md): the rule for a base
-  value where a refinement type is expected, the type of a `var`, and
-  generic inference.
+  value where a refinement type is expected, which is an inserted
+  check by default and an error in a strict package; the type of a
+  `var`; and generic inference.
 - [verifier.md](verifier.md): "Provers" describes interval analysis as
   not built; the prototype and its rules belong there, with the
-  relation between the fast pass and the solver. "Builds" gains the
-  fast pass in every build, the proof record, and the build flag that
-  asks for verification.
+  relation between value analysis and the solver. "Builds" gains
+  value analysis in every build, the proof record, and how
+  `zena check`, `zena build` and `--verify` divide the work.
 - [contracts.md](contracts.md): how a precondition names its error,
   and guards read as preconditions.
 - [ir.md](ir.md): clause and fact records in template ZIR, fact passes
@@ -1957,6 +2127,7 @@ In an order that works for learning, with what each is for.
 [astree]: https://www.astree.ens.fr/
 [braun-ssa]: https://compilers.cs.uni-saarland.de/papers/bbhlmz13cc.pdf
 [build-systems]: https://www.microsoft.com/en-us/research/wp-content/uploads/2018/03/build-systems-final.pdf
+[cargo-check]: https://doc.rust-lang.org/cargo/commands/cargo-check.html
 [castagna]: https://arxiv.org/abs/1907.05590
 [cf-constant]: https://checkerframework.org/manual/#constant-value-checker
 [cf-purity]: https://checkerframework.org/manual/#type-refinement-purity
