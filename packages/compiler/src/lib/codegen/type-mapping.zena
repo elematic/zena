@@ -3716,6 +3716,41 @@ export function recordWasmFields(wasm: WasmModule, recIn: RecordType,
   return fields;
 }
 
+/**
+ * Whether a record of type `source` is held as one of type `target` is:
+ * the same fields, of the same wasm types, and the same optional ones,
+ * so that the two have one fat pointer type. Where this is false, a use
+ * of one as the other copies the record (`RecordAdaptation`).
+ */
+export function recordsShareLayout(wasm: WasmModule, source: RecordType, target: RecordType,
+    subFunc: WasmFunction | null): boolean {
+  if (source.isExistential != target.isExistential) {
+    return false;
+  }
+  let sourceOptionals = sortedOptionalNames(source);
+  let targetOptionals = sortedOptionalNames(target);
+  if (sourceOptionals.length != targetOptionals.length) {
+    return false;
+  }
+  for (var i = 0; i < sourceOptionals.length; i += 1) {
+    if (sourceOptionals[i] != targetOptionals[i]) {
+      return false;
+    }
+  }
+  let sourceFields = recordWasmFields(wasm, source, subFunc);
+  let targetFields = recordWasmFields(wasm, target, subFunc);
+  if (sourceFields.length != targetFields.length) {
+    return false;
+  }
+  for (var i = 0; i < sourceFields.length; i += 1) {
+    if (sourceFields[i].name != targetFields[i].name ||
+        !valTypeEquals(sourceFields[i].type, targetFields[i].type)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function typeToValTypeWithSub(wasm: WasmModule, t: Type, wasmFunction: WasmFunction | null): ValType {
   if (wasmFunction != null) {
     return typeToValType(wasm, substituteTypeParamsInFunctionContext(wasm, wasmFunction, t));
