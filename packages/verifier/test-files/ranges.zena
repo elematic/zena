@@ -107,3 +107,140 @@ export class Gate {
     return this.#pass(n) + this.#pass(n);
   }
 }
+
+// Orders between two values. For each array access the pass says
+// whether the index is in the array.
+
+// In the array: the loop's test gives `i < values.length`, and `i`
+// starts at 0 and only goes up.
+function sumOf(values: FixedArray<i32>): i32 {
+  var sum = 0;
+  for (var i = 0; i < values.length; i += 1) {
+    sum += values[i];
+  }
+  return sum;
+}
+
+// In the array: both tests are written.
+function readChecked(values: FixedArray<i32>, i: i32): i32 {
+  if (i >= 0 && i < values.length) {
+    return values[i];
+  }
+  return 0;
+}
+
+// Left: nothing says where `i` is.
+function readUnchecked(values: FixedArray<i32>, i: i32): i32 {
+  return values[i];
+}
+
+// Left: `i` may be negative.
+function readBelowLength(values: FixedArray<i32>, i: i32): i32 {
+  if (i < values.length) {
+    return values[i];
+  }
+  return 0;
+}
+
+// In the array: the length is not 0, so one below it is an index.
+function lastOf(values: FixedArray<i32>): i32 {
+  if (values.length == 0) {
+    return 0;
+  }
+  return values[values.length - 1];
+}
+
+// In the array, both: `i` is an index above 0, so `i - 1` is one too.
+function pairAt(values: FixedArray<i32>, i: i32): i32 {
+  if (i <= 0 || i >= values.length) {
+    return 0;
+  }
+  return values[i] + values[i - 1];
+}
+
+// Left: `i + 1` may be the length.
+function nextAt(values: FixedArray<i32>, i: i32): i32 {
+  if (i >= 0 && i < values.length) {
+    return values[i + 1];
+  }
+  return 0;
+}
+
+// In the array: a loop that goes down from the length.
+function sumDown(values: FixedArray<i32>): i32 {
+  var sum = 0;
+  var i = values.length;
+  while (i > 0) {
+    i -= 1;
+    sum += values[i];
+  }
+  return sum;
+}
+
+// Settled: the invariant is the order that the loop's test and the step
+// give.
+function countTo(n: i32): i32
+  requires (n >= 0)
+{
+  var i = 0;
+  while (i < n) invariant (i <= n) {
+    i += 1;
+  }
+  return i;
+}
+
+// Left: a turn changes `limit`, so no order with it is kept.
+function countToMoving(n: i32): i32
+  requires (n >= 0)
+{
+  var i = 0;
+  var limit = n;
+  while (i < limit) invariant (i <= n) {
+    i += 1;
+    limit -= 1;
+  }
+  return i;
+}
+
+// Entry guards. `at` throws before it does anything else, so a call
+// that the pass shows to be in range never takes the throw.
+
+function at(values: FixedArray<i32>, index: i32): i32 {
+  if (index < 0 || index >= values.length) {
+    throw new Error('out of range');
+  }
+  return values[index];
+}
+
+// Never throws: the loop's test is the guard's condition.
+function sumByAt(values: FixedArray<i32>): i32 {
+  var sum = 0;
+  for (var i = 0; i < values.length; i += 1) {
+    sum += at(values, i);
+  }
+  return sum;
+}
+
+// Open: nothing says where `i` is.
+function atAny(values: FixedArray<i32>, i: i32): i32 {
+  return at(values, i);
+}
+
+// Never throws: `length` only returns a field, and the index operator
+// tests the index against that field.
+function sumGrowable(values: GrowableArray<i32>): i32 {
+  var sum = 0;
+  for (var i = 0; i < values.length; i += 1) {
+    sum += values[i];
+  }
+  return sum;
+}
+
+// Open: `pop` may have taken the element away.
+function afterPop(values: GrowableArray<i32>, i: i32): i32 {
+  if (i >= 0 && i < values.length) {
+    values.pop();
+    return values[i];
+  }
+  return 0;
+}

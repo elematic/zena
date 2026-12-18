@@ -5,10 +5,13 @@
  * measuring how far fixed rules get without a solver
  * (docs/design/verifier.md).
  *
- *   zena run --dir . packages/verifier/dev/ranges.zena <file.zena>... [--also <text>] [--list] [--no-solver]
+ *   zena run --dir . packages/verifier/dev/ranges.zena <file.zena>... [--also <text>] [--list] [--no-solver] [--dump <function>]
  *
- * With `--list`, each check that only one of the two settles is
- * printed. With `--no-solver`, the verifier is not asked, which is much
+ * It also counts the array accesses that the pass shows to be in the
+ * array, and the entry guards of callees that it shows a call never to
+ * take. With `--dump`, the ZIR of the function with that name is
+ * printed. With `--list`, each check that only one of the two settles is
+ * printed, and the counts of each function. With `--no-solver`, the verifier is not asked, which is much
  * faster. With `--also`, the functions of every file whose path has the
  * text are counted too: a standard library file cannot be named itself,
  * so name a program that uses it and `--also growable-array`.
@@ -16,8 +19,11 @@
 
 import {getArguments} from 'zena:cli';
 import {HashMap, HashSet} from 'zena:collections';
+import {div} from 'zena:math';
+import {monotonic} from 'zena:time';
 import {ContractKind, SourceLocation} from 'compiler/ast';
 import {defaultTarget, openCompileSession} from 'compiler/compile-file';
+import {printIr} from 'compiler/codegen/ir/printer';
 import {RangeAnalysis, RangeVerdict} from '../src/ranges.zena';
 import {Stage, displayName} from '../src/translate.zena';
 import {ClauseResult, Verdict, Verifier} from '../src/verify.zena';
@@ -67,6 +73,7 @@ export async function main(): Future<void> {
   let also = new GrowableArray<String>();
   var lists = false;
   var withSolver = true;
+  var dumped = '';
   let args = getArguments();
   for (var index = 1; index < args.length; index += 1) {
     if (args[index] == '--list') {
@@ -76,6 +83,9 @@ export async function main(): Future<void> {
     } else if (args[index] == '--also' && index + 1 < args.length) {
       index += 1;
       also.push(args[index]);
+    } else if (args[index] == '--dump' && index + 1 < args.length) {
+      index += 1;
+      dumped = args[index];
     } else {
       files.push(args[index]);
     }
@@ -130,6 +140,11 @@ export async function main(): Future<void> {
   var functions = 0;
   var unsettled = 0;
   var facts = 0;
+  var accesses = 0;
+  var accessesInBounds = 0;
+  var guards = 0;
+  var guardsNeverThrown = 0;
+  var passNanoseconds: i64 = 0;
   let bodies = verifier.bodies;
   let bounds = new WriteBounds(bodies);
   for (let {key, value} in bodies) {
@@ -138,12 +153,32 @@ export async function main(): Future<void> {
       continue;
     }
     functions += 1;
+    let startedAt = monotonic() as i64;
     let analysis = new RangeAnalysis(value, bodies, bounds);
+    passNanoseconds += (monotonic() as i64) - startedAt;
     if (!analysis.isSettled) {
       unsettled += 1;
     }
     facts += analysis.factCount;
+    accesses += analysis.accessCount;
+    accessesInBounds += analysis.accessesInBounds;
     let name = displayName(func);
+    if (name == dumped) {
+      console.log(printIr(value, name));
+    }
+    if (lists && analysis.accessCount > 0) {
+      console.log(`accesses: ${name}: ${analysis.accessesInBounds} of ${analysis.accessCount} in the array`);
+    }
+    for (let guard in analysis.guards) {
+      guards += 1;
+      if (guard.neverThrows) {
+        guardsNeverThrown += 1;
+      }
+      if (lists) {
+        let how = if (guard.neverThrows) 'never throws' else 'open';
+        console.log(`guard ${how}: ${name}, at a call of ${displayName(guard.callee)}`);
+      }
+    }
     let sources = value.sources;
     for (let verdict in analysis.verdicts) {
       let record = verdict.record;
@@ -196,6 +231,9 @@ export async function main(): Future<void> {
   if (unsettled > 0) {
     console.log(`${unsettled} functions whose ranges did not stop changing, which decide nothing`);
   }
+  console.log(`the pass took ${div(passNanoseconds, 1000000 as i64)} ms`);
+  console.log(`array accesses: ${accesses}, ${accessesInBounds} shown to be in the array`);
+  console.log(`entry guards of callees, at calls: ${guards}, ${guardsNeverThrown} shown never to throw`);
   casts.print(withSolver);
   ensures.print(withSolver);
   invariants.print(withSolver);
