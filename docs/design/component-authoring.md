@@ -206,35 +206,31 @@ exported via `@witExport()` or matched to a WIT world export.
 
 ### Exported resources must be `resource class`
 
-Today, `emitProgramResourceTables` in
-`packages/compiler/src/lib/wit-module-synth.zena` stores exported resource
-instances in `Array<ClassName | null>`, which forces exported resources to be
-ordinary `class ... implements Disposable` declarations and rejects
-`resource class`. Allowing plain classes behind exported WIT resources admits
+Exported WIT resources are required to be `resource class`es ([#1749](https://github.com/elematic/zena/issues/1749),
+implemented). Allowing plain classes behind exported WIT resources admitted
 four soundness bugs:
 
-1. **Retained aliases after dispose.** A function returning WIT `own<R>` can
-   keep a reference to the instance in a field or global. When the host drops
-   the handle and `<resource>__dtor` runs `[Disposable.dispose]()`, Zena code
-   continues holding a live reference to the disposed object.
-2. **Double registration.** Returning the same instance twice mints two WIT
-   `own<R>` handles for one object. Dropping the first handle disposes the
-   object while the second handle is still live.
-3. **Escaping borrows.** A method's `self` and any `borrow<R>` parameter arrive
-   as ordinary references, so the guest can store them in heap fields past the
-   call. `packages/compiler/test-files/component/gfx-surface-provider.zena`
-   currently demonstrates this: `openContext` receives a `borrow<surface>` and
-   `Context` stores it in a field.
-4. **Leaked `own<R>` parameters.** Receiving `own<R>` from a caller hands back
-   an ordinary reference with no static guarantee that the guest disposes it.
+1. **Retained aliases after dispose.** A function returning WIT `own<R>` could
+   keep a reference to the instance in a field or global. When the host dropped
+   the handle and `<resource>__dtor` ran `[Disposable.dispose]()`, Zena code
+   continued holding a live reference to the disposed object.
+2. **Double registration.** Returning the same instance twice minted two WIT
+   `own<R>` handles for one object. Dropping the first handle disposed the
+   object while the second handle remained live.
+3. **Escaping borrows.** A method's `self` and any `borrow<R>` parameter
+   arrived as ordinary references, allowing the guest to store them in heap
+   fields past the call.
+4. **Leaked `own<R>` parameters.** Receiving `own<R>` from a caller handed back
+   an ordinary reference with no static guarantee that the guest disposed it.
 
-Requiring `resource class` for every exported WIT resource ([#1749](https://github.com/elematic/zena/issues/1749))
-aligns exported and imported resources under the same ownership rules:
+`emitProgramResourceTables` in `packages/compiler/src/lib/wit-module-synth.zena`
+enforces `resource class` and aligns exported and imported resources under the
+same ownership rules:
 
 | Export position                    | Zena type   | Wrapper table transition                                                                           |
 | ---------------------------------- | ----------- | -------------------------------------------------------------------------------------------------- |
 | Constructor or `-> own<R>`         | `Own<R>`    | Moves into table via `disown(value)`; no Zena alias remains                                        |
-| Method `self` or `borrow<R>` param | `Borrow<R>` | Looked up from table; cannot escape into fields, arrays, or closures                               |
+| Method `self` or `borrow<R>` param | `Borrow<R>` | Looked up from table (`withBorrow` for params); cannot escape into fields, arrays, or closures     |
 | `own<R>` param                     | `Own<R>`    | Removed from table and returned via `adopt(value)`; must be moved or dropped                       |
 | Host drop (`__dtor`)               | —           | Removed from table and dropped via `adopt(value)`, running `[Disposable.dispose](this: Own<this>)` |
 
@@ -297,13 +293,11 @@ wrapper classes and legacy codegen paths on both sides of the boundary.
 
 ### Current wrapper inventory
 
-1. **Legacy `Disposable` import path.** `ownedResourceSpecifiers` in
-   `packages/compiler/src/lib/wit-module-synth.zena` hardcodes 9 stdlib
-   interface specifiers plus the `wasm:js/` prefix. Every third-party WIT
-   package, as well as `wasi:sockets/types`, `wasi:cli/terminal-*`, and
-   `zenafx:*`, silently generates legacy `final class ... implements Disposable`
-   wrappers carrying a runtime `#dropped` boolean and `[markMoved]()` method
-   instead of `resource class`.
+1. **Legacy `Disposable` import path.** Imported WIT resources now default to
+   `resource class` for all interfaces (including third-party WIT packages),
+   with only `zenafx:host/*` temporarily remaining on the legacy `final class
+... implements Disposable` path until `packages/zenafx-ui` migrates its
+   `Node` handles ([#1752](https://github.com/elematic/zena/issues/1752)).
 2. **Layer 1 GC allocation per imported WIT handle.** Every imported WIT
    resource renders as a `resource class` extending `Resource`
    (`packages/stdlib/zena/core/ownership.zena`), allocating a WasmGC struct
