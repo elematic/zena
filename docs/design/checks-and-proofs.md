@@ -1,0 +1,1678 @@
+# Checks, Analysis and Proof
+
+Status: **An overview, with proposals.** This document explains how a
+compiler can know that something is true of a program, what Zena does
+today, what other languages do, and how the compiler's passes could be
+arranged so that more is known earlier. It defines the terms the other
+documents use. [Decisions](#decisions) lists what is decided, what is
+agreed or leaning one way, and what is open. The document proposes a
+compiler pass that decides facts by fixed rules, which it calls the
+fast pass. A prototype of that pass is measured in
+[The fast pass](#the-fast-pass); the prototype is on the branch
+`verifier-ranges` and is not part of any build.
+
+The detailed designs are in other documents, and this one links to
+them: [contracts.md](contracts.md),
+[refinement-types.md](refinement-types.md), [verifier.md](verifier.md),
+[class-invariants.md](class-invariants.md),
+[pure-functions.md](pure-functions.md),
+[library-proofs.md](library-proofs.md) and [ir.md](ir.md).
+[formal-verification.md](formal-verification.md) is an earlier survey
+of proof assistants and of Dafny, SPARK, F\* and Lean. A proof
+assistant is a tool in which a person writes a proof step by step and
+the tool checks each step. This document does not repeat that survey.
+It covers the ground between a type checker and a proof assistant,
+which is where most of Zena's choices are.
+
+## Overview
+
+Take one method of the standard library's growable array:
+
+```zena
+push(value: T): void {
+  if (this.#length == this.#buffer.length) {
+    this.#grow();
+  }
+  this.#buffer[this.#length] = value;
+  this.#length += 1;
+}
+```
+
+Everyone who reads this class knows that `#length` is never negative.
+Nothing in the program says so. So the compiler knows nothing about
+`xs.length - 1` either. A person knows that the only bad value is
+`-1`, for an empty array. To the compiler the expression is an `i32`
+that could be any number.
+
+There are three ways for the fact "`#length` is never negative" to
+become something the language knows:
+
+1. **Check it when the program runs.** Give the field the type
+   `NonNegative` and test every value assigned to it. A wrong value
+   stops the program at the assignment.
+2. **Decide it in the compiler by fixed rules.** The compiler follows
+   the code: the element write on the line before succeeded, so
+   `#length` was a valid index, so `#length + 1` is at least 1 and
+   does not overflow. No search is involved, and the answer comes in
+   the time a type check takes.
+3. **Prove it with a solver.** A separate tool turns the function into
+   a logical formula and asks an automatic prover whether any input
+   breaks the claim. This can prove far more than fixed rules, takes
+   longer, and sometimes fails for reasons that are hard to explain.
+
+Zena has the first and the third today: contract clauses and
+refinement types are checked when the program runs, and `zena verify`
+proves what it can with a solver. The second exists only for types and
+for `null`. Most of this document is about the second way: how far
+fixed rules can go, what it would mean for the build to require them,
+and what the compiler needs so that they can run early and cheaply.
+The document calls a compiler pass that applies such rules **the fast
+pass**.
+
+The goal behind all of it is a language that is easy to use and much
+safer than a traditional object-oriented or imperative language. Those
+two aims pull against each other, and
+[The goal and its costs](#the-goal-and-its-costs) says how this
+document measures the pull.
+
+## The goal and its costs
+
+A safety feature has three costs, and a design is judged on all three:
+
+- **Build time.** A check the compiler makes on every build has to be
+  fast and has to take about the same time every build. A programmer
+  who waits ten seconds after each edit stops running the tool.
+- **What the programmer has to write.** Every fact the programmer must
+  state is work, and facts that are obvious to a person are the most
+  irritating to state. "A length is not negative" should not need a
+  line of source at each use.
+- **What the programmer has to understand when it fails.** An error
+  that says "this value may be -1 here, because `pop` can run on an
+  empty array" is usable. An error that says "could not prove the
+  clause" is not, even when it is correct.
+
+The studies of static analysis in industry agree on the third cost.
+Engineers at Google and at Facebook report that developers act on a
+finding when it arrives while they are working on the code, names one
+place, is almost always right, and says what to do. They ignore tools
+that report late, report many false alarms, or cannot say why
+([Sadowski et al.][google-analysis], [Distefano et al.][fb-analysis],
+[Johnson et al.][why-not]). Facebook's number is the one to remember.
+One analysis, with the same findings, had a fix rate near zero when
+its reports were a list produced overnight, and over 70% when the same
+reports appeared in code review.
+
+The same three costs explain where existing languages sit. A type
+checker is fast, asks for types the programmer mostly wanted to write
+anyway, and gives errors that name a line. A proof assistant can prove
+anything and costs a great deal on all three. The languages in
+[Other languages](#other-languages) are different attempts to get more
+than a type checker gives for less than a proof assistant costs.
+
+SPARK is a subset of Ada with a prover
+([Languages with a second tool that proves](#languages-with-a-second-tool-that-proves)).
+AdaCore and Thales, who have brought SPARK into large projects,
+describe adoption in levels ([SPARK adoption guidance][spark-levels]).
+The levels are useful for Zena because they separate what is cheap
+from what is expensive:
+
+| Level    | What is shown                                              |
+| :------- | :--------------------------------------------------------- |
+| Stone    | The code is in the checkable subset of the language        |
+| Bronze   | Variables are initialized and data flows as stated         |
+| Silver   | No run-time error: no overflow, no index out of bounds     |
+| Gold     | Chosen key properties hold, such as "the result is sorted" |
+| Platinum | The code does everything its specification says            |
+
+Their advice is to aim for Silver first and to spend Gold on the units
+that need it; Platinum is "not recommended during initial adoption".
+Zena's type system already gives
+most of Stone and Bronze. A length that is never negative and an index
+that is in bounds are Silver. [The fast pass](#the-fast-pass) is aimed
+at Silver, and `zena verify` at Gold.
+
+## Terms
+
+The documents on this subject use many terms from compilers and from
+program verification. Each is defined here once, in the sense this
+repository uses it.
+
+### Knowing a fact
+
+- **Fact.** Something true of a value at a point in the program, in
+  every run that gets there: "`n` is at least 1 here", "`node` is not
+  null here".
+- **Run-time check.** Code the compiler puts in the program that tests
+  a condition when the program runs and stops the program, by throwing
+  or trapping, when the condition is false.
+- **Trap** and **throw.** A WebAssembly trap ends the program and
+  cannot be caught. A throw raises an `Error` that a `catch` can
+  handle. An index out of bounds on a WebAssembly array traps; a
+  failed contract clause throws a `ContractError`.
+- **Static.** Done by the compiler or a tool before the program runs.
+  **Dynamic** means done while it runs.
+- **Sound.** An analysis is sound when everything it reports as true
+  is true in every run. A sound analysis may fail to show a fact that
+  is true. Every analysis in this document has to be sound, because
+  the compiler acts on the results.
+- **Complete.** An analysis is complete when it shows every fact that
+  is true. No useful analysis of real programs is both sound and
+  complete, so each one gives up some true facts. The question for a
+  design is which ones.
+- **Decidable.** A question is decidable when a procedure always
+  answers it in finite time. Whether a Zena expression has type `i32`
+  is decidable. Whether a loop keeps `i < n` true is not, in general.
+- **Predictable.** Not a standard term. This document uses it for an
+  analysis whose answer and running time a programmer can anticipate
+  from the code in front of them. Fixed rules are predictable. A
+  search is not.
+
+### Kinds of analysis
+
+- **Type checking.** Giving every expression a type by rules that
+  follow the shape of the code, and refusing a program where the rules
+  do not fit. Zena's checker is `packages/compiler/src/lib/checker/`.
+- **Narrowing**, also called **flow typing** or **occurrence typing**.
+  Giving a variable a more specific type inside the code a test
+  guards: after `if (x != null)`, `x` is not null. The checker does
+  this today. The theory is in [Tobin-Hochstadt and
+  Felleisen][occurrence], who designed it for Typed Racket, and
+  TypeScript's handbook has a readable account of the same idea
+  ([Narrowing][ts-narrowing]).
+- **Dataflow analysis.** Computing a fact for every point in a
+  function by following its control flow until the facts stop
+  changing. The classic framework is [Kildall's][kildall].
+- **Abstract interpretation.** The general theory of dataflow
+  analysis: run the program on summaries of values in place of the
+  values. The summary of an integer might be a range. The theory says
+  when such an analysis is sound and guarantees that it ends
+  ([Cousot and Cousot][cousot77]). [Møller and
+  Schwartzbach][spa-book] is a free textbook, and [Rival and
+  Yi][rival-yi] is a shorter introduction.
+- **Abstract domain.** The kind of summary an abstract interpretation
+  uses. [What a fast pass can track](#what-a-fast-pass-can-track)
+  lists the useful ones.
+- **Interval analysis**, also **range analysis.** Abstract
+  interpretation where the summary of a number is a lowest and a
+  highest value.
+- **Widening.** What an abstract interpretation does to end at a loop.
+  If a counter's range grows on every pass over the loop (`0..1`,
+  `0..2`, `0..3`), the analysis stops counting and moves the upper
+  bound straight to the largest value of the type.
+- **Fast pass.** This document's name for a compiler pass that decides
+  facts about numbers by fixed rules, with no solver: an abstract
+  interpretation of each function over ranges and a few other
+  summaries. The same idea appears below as "the second way", "fixed
+  rules" and "a weak prover". [The fast pass](#the-fast-pass)
+  describes the prototype.
+- **Flow-sensitive.** An analysis is flow-sensitive when the fact it
+  has for a variable can differ from one point to another. Narrowing
+  is flow-sensitive. A variable's declared type is not.
+- **Relational.** A fact is relational when it relates two values:
+  `i < xs.length`. A range is not relational: it relates one value to
+  constants.
+- **Verification.** Showing, for every possible input, that a program
+  meets a stated property. In this repository the word means the
+  solver-based tool, `zena verify`.
+- **Verification condition.** The logical formula a verifier builds
+  from a function and a claim. The claim holds when the formula has no
+  solution that breaks it.
+- **SAT solver** and **SMT solver.** A SAT solver searches for values
+  of boolean variables that make a formula true. An SMT solver does
+  the same for formulas over numbers, arrays and other structures.
+  Zena's are `packages/sat` and `packages/smt`. [De Moura and
+  Bjørner][smt-cacm] is a readable introduction.
+- **Counterexample.** The values a solver finds that break a claim.
+  `zena verify` prints them: "fails for `n = -1`".
+- **Modular verification.** Verifying a function against the stated
+  contracts of the functions it calls, never their bodies. A change to
+  one body then cannot break the proof of another function. The rules
+  for proving a statement from its parts are [Hoare's][hoare69], and
+  the division of duties between caller and function is Meyer's
+  [design by contract][meyer92].
+
+### Stating a fact
+
+- **Contract.** What a function promises and demands, written with the
+  function. In Zena these are clauses ([contracts.md](contracts.md)).
+- **Precondition** (`requires`). What must be true when a function is
+  called. Making it true is the caller's job.
+- **Postcondition** (`ensures`). What the function promises is true
+  when it returns.
+- **Loop invariant** (`invariant`). A condition that is true each time
+  a loop is about to test whether to go round again. A verifier cannot
+  see what a loop does after "any number of turns", so it relies on
+  the invariant. [Furia, Meyer and Velder][loop-invariants] survey how
+  invariants are found.
+- **Class invariant.** A condition that is true of every object of a
+  class whenever outside code can see the object
+  ([class-invariants.md](class-invariants.md)).
+- **Refinement type.** A type with a condition:
+  `type NonNegative = i32 where (self >= 0)`
+  ([refinement-types.md](refinement-types.md)). The term is from
+  [Freeman and Pfenning][freeman-pfenning], and [Jhala and
+  Vazou][refinement-tutorial] is the modern tutorial.
+- **Proof obligation**, or **obligation.** One thing that has to be
+  shown: "this assignment gives the field a value that is not
+  negative".
+- **Marker.** In Zena, the word before a clause that says who is
+  responsible for it: none, `debug` or `static`
+  ([What Zena does today](#what-zena-does-today)).
+- **Specification.** All the contracts and types of a piece of code
+  taken together: what it is supposed to do, as opposed to how.
+
+### The compiler
+
+- **Pass.** One walk over the whole program, or over each function,
+  that computes something or changes the representation.
+- **Syntax tree**, or **AST.** The program as the parser leaves it: a
+  tree of declarations, statements and expressions.
+- **Intermediate representation**, or **IR.** A form of the program
+  between the syntax tree and the output, designed for analysis.
+  Zena's is **ZIR** ([ir.md](ir.md)).
+- **Lowering.** Translating a function from the syntax tree to the IR.
+- **Control-flow graph**, or **CFG.** A function as a graph. Each node
+  is a **basic block**, a run of instructions with no branch in the
+  middle. Each edge is a possible jump from the end of one block to
+  the start of another.
+- **SSA**, static single assignment. An IR in which every value is
+  defined exactly once. `i += 1` does not change `i`; it defines a new
+  value. A fact about a value then stays true wherever the value is
+  used, which is what makes dataflow analysis simple
+  ([Cytron et al.][ssa-cytron]).
+- **Block parameter.** Where two paths meet and each brings its own
+  value for a variable, the block takes a parameter and each edge
+  passes an argument. Other compilers call this a phi function;
+  [Appel][appel-ssa] shows they are the same thing.
+- **Dominates.** Block A dominates block B when every path to B goes
+  through A. A fact established in A holds in every block A dominates.
+- **Reachability.** Working out which functions, classes and generic
+  instantiations the program can actually use, starting from its entry
+  points. Zena uses rapid type analysis, **RTA**
+  ([Bacon and Sweeney][rta]).
+- **Monomorphization**, also **specialization.** Compiling a separate
+  copy of a generic function for each type argument it is used with.
+- **Virtual call.** A call that picks its target at run time from the
+  object's class. **Devirtualization** is replacing one with a direct
+  call when only one target is possible.
+- **Linking.** In this document, a whole-program step that comes
+  after each function has been lowered and after reachability. Lowered
+  code leaves some answers open, such as which function a method call
+  runs. Linking fills them in from what reachability found
+  ([Lowering before linking](#lowering-before-linking)). It is not
+  the linking of WebAssembly components.
+- **Bounds-check elimination.** Removing an index check that the
+  compiler has shown cannot fail. Zena has two kinds of index check.
+  One is inside the WebAssembly instruction that reads an array
+  element: the engine makes that check, and Zena cannot remove it. The
+  other is code in a Zena library, such as the test at the top of
+  `GrowableArray`'s index operator that throws for an index past
+  `length`. Zena can remove the second kind, and can report at compile
+  time an access of either kind that is not shown to be safe.
+
+## Three ways to know a fact
+
+### Checking at run time
+
+The compiler emits a test. `requires (n > 0)` becomes a comparison and
+a throw at the top of the function; `x as NonNegative` becomes the
+same for the type's condition.
+
+A run-time check needs nothing from the programmer beyond the
+condition, and it is always right about the run it is in. Its limits
+are that it finds a fault only on the inputs that are actually tried,
+that it costs time in every run, and that it turns a wrong value into
+a stopped program, which is better than a wrong answer and still a
+failure.
+
+Eiffel built a language around this ([Meyer][meyer92]). A contract is
+documentation that is executed, so it cannot go stale. Zena's unmarked
+clauses work the same way.
+
+### Deciding by fixed rules
+
+The compiler follows the code with a fixed set of rules and keeps what
+it learns. Type checking is the familiar case. Three properties make a
+rule-based analysis something a build can require:
+
+- **Local.** It needs the function and the signatures of what the
+  function calls, and nothing else.
+- **Predictable.** The rules are fixed and there is no search, so the
+  same code gives the same answer in about the same time.
+- **Explainable.** A failure names one line and one missing fact.
+
+Type checking, null checking, definite initialization and Rust's
+borrow checking all have the three properties. Each of them proves
+something about every run of the program. They are proofs, and nobody
+calls them verification, because they never surprise the programmer.
+
+The cost is that fixed rules give up on true facts that need
+reasoning the rules do not have. A programmer then has to restructure
+the code or state the missing fact.
+
+### Proving with a solver
+
+A verifier builds a formula that says "some input breaks this claim"
+and asks a solver for a solution. No solution means the claim is
+proved. A solution is a counterexample.
+
+A solver can relate many values, reason about arithmetic, and follow a
+chain of facts no fixed rule anticipated. The price is in two of the
+three properties above:
+
+- **It is not predictable.** The solver searches. Most questions take
+  milliseconds and some never finish. A small edit that has nothing to
+  do with a proof can make the proof time out. [Zhou et
+  al.][mariposa] measured this on 17,043 solver questions from six
+  verified systems. They changed each question in ways that should not
+  matter, such as renaming symbols and reordering assertions, and the
+  solver's answer changed for 2.6% of them. In a project with
+  thousands of proofs, an unrelated edit then regularly breaks one.
+- **It is hard to explain.** When a proof fails without a
+  counterexample, the tool can say only that it did not find a proof.
+
+The retrospective on Spec#, Microsoft's verified dialect of C#, is the
+best account of what this costs programmers ([Barnett et
+al.][specsharp]). Its authors write that a demonstration gives
+programmers "a romantic enthusiasm that does not correspond to
+verification reality".
+
+### The space between
+
+Three ideas sit between these and recur throughout this document.
+
+**A proof removes a check.** Ada puts a check on every assignment to a
+type that has a range, such as its `Natural`. SPARK's prover runs separately, and a project that has
+proved a check may compile without it. The program is safe either way;
+proof only makes it faster. [Flanagan][hybrid] calls the general idea
+hybrid type checking: prove what can be proved, refuse what is shown
+to be wrong, and check the rest when the program runs. [Bader, Aldrich
+and Tanter][gradual-verification] apply the idea to verification:
+where the programmer leaves a specification imprecise, the verifier
+accepts it and a run-time check enforces it.
+
+**A weak prover is required.** Wuffs has a prover so simple that it
+never searches, and requires every check to pass it. What it cannot
+show, the programmer states. The build stays fast and nothing is
+checked at run time.
+
+**A slow proof becomes a fast check.** Finding a proof is the hard
+part: the loop invariant, the intermediate bound. Checking that each
+step follows from the one before is easy. A slow tool can find the
+facts once and write them into the source as clauses, and a fast pass
+can re-check them on every build.
+
+## What Zena does today
+
+- **Types and narrowing.** The checker gives every expression a type
+  and narrows by tests: `null`, classes, enum and sealed cases, tuple
+  shapes, and refinement types (`if (n is Port)`). It keeps a small
+  flow graph for narrowing a `var` local, for use after a move, and
+  for what may be held across an `await`
+  (`packages/compiler/src/lib/analysis/flow.zena`).
+- **Contracts, checked when the program runs.** `requires`, `ensures`
+  and `invariant` clauses, and `old(e)` ([contracts.md](contracts.md)).
+- **Refinement types.** `type Port = i32 where (self > 0 && self <
+65536)`. A literal is checked at compile time. `n as Port` runs the
+  condition, and `n is Port` tests it. A plain `i32` is not accepted
+  where a `Port` is expected: the programmer writes the cast
+  ([refinement-types.md](refinement-types.md)).
+- **`zena verify`.** A separate command. It lowers a package to ZIR,
+  turns each function into formulas and asks the solver about each
+  clause and each cast ([verifier.md](verifier.md)). No build runs it.
+
+Each clause has one of three markers, which say who is responsible
+([verifier.md](verifier.md), "Builds"):
+
+| Marker   | When the program runs            | Proof                     |
+| :------- | :------------------------------- | :------------------------ |
+| none     | checked, in every build          | attempted, never required |
+| `debug`  | checked in test and debug builds | attempted, never required |
+| `static` | never                            | required                  |
+
+So for an unmarked or `debug` clause, Zena today has the Ada and SPARK
+arrangement: a run-time check that a separate tool tries to prove. A
+`static` clause is the Dafny arrangement: no check, and the proof has
+to exist.
+
+What Zena does not have is the second way of the overview. Nothing in
+a build decides a fact about a number. Apart from a literal, no clause
+and no value of a refinement type is ever shown to pass by the
+compiler itself.
+
+## The example of a length
+
+The question that started this document was how to say that
+`GrowableArray.length` is never negative. Typing the private field
+makes the fact a type:
+
+```zena
+type NonNegative = i32 where (self >= 0);
+
+final class GrowableArray<T> {
+  var #length: NonNegative = 0;
+
+  length: NonNegative {
+    get {
+      return this.#length;
+    }
+  }
+  …
+}
+```
+
+The name of the type is open. Ada calls its equivalent `Natural`, and
+the Checker Framework's qualifier is `@NonNegative`.
+
+Every reader of `xs.length` now has the fact for free. The cost moves
+to the four places that assign the field: the initializer, the
+constructor, `push` and `pop`. What does `this.#length += 1` mean when
+the right-hand side is a plain `i32`? There are four possible rules.
+
+| Rule | A plain `i32` assigned to a `NonNegative`              | Who does this         |
+| :--- | :----------------------------------------------------- | :-------------------- |
+| A    | An error until the programmer writes `as NonNegative`  | Zena today            |
+| B    | Accepted, and the compiler inserts the run-time check  | Ada                   |
+| C    | Accepted with no check, and a solver proof is required | Dafny, Liquid Haskell |
+| W    | Accepted only if the build's fixed rules prove it      | Wuffs                 |
+
+Under rule A the class is written with a cast at each write:
+`this.#length = (this.#length + 1) as NonNegative;`. The cast repeats
+what the field's type already says. Rule A also makes a refinement
+type more work than a clause that says the same thing. A function
+with `requires (n >= 0)` takes a plain `i32`, and its callers write
+nothing. A function whose parameter is a `NonNegative` makes each
+caller write a cast.
+
+Rule W is the one this document examines most closely. The build
+follows the function with fixed rules. It accepts the assignment when
+the rules show the value is in range, and reports an error naming the
+value that may be out of range when they do not. `as` stays in the
+language: writing the cast asks for a run-time check where the
+programmer would sooner pay for a check than supply the fact.
+
+A trial on the real class shows what rule W would have to prove. In
+the trial the field has the type `NonNegative` under today's rule A,
+so each assignment is written with a cast. The prototype of the fast
+pass ([The fast pass](#the-fast-pass)) was then run over the class, to
+see which casts its rules show can never fail. Those are the
+assignments rule W would accept with no cast. The trial was a
+measurement and is not in the repository.
+
+- The fast pass shows that the constructor's cast cannot fail (an
+  array's length is not negative), and `push`'s (the element write on
+  the line before succeeded, so `#length` is at most one below the
+  largest `i32`).
+- The fast pass does not show it for `pop`, and that is correct:
+  `pop()` on an empty array does produce -1. `pop` needs a
+  precondition
+  ([Failure of a precondition](#failure-of-a-precondition)).
+- No clause had to be added anywhere.
+
+Typing the public getter `NonNegative` stopped 38 places from
+compiling, among roughly 4,000 Zena files in the repository:
+
+| Count | Kind                                                                                                                              |
+| ----: | :-------------------------------------------------------------------------------------------------------------------------------- |
+|    30 | `var i = xs.length;` followed by arithmetic on `i`                                                                                |
+|     7 | A generic call such as `equal(xs.length, n)`, where `T` is inferred as `NonNegative` and the plain `i32` argument is then refused |
+|     1 | An HTML template whose hole accepts an `i32` and not a `NonNegative`                                                              |
+
+[Local variables](#local-variables) is about the 30. The 7 need a rule
+for type inference: when one argument has a refinement type and
+another has its base type, `T` is inferred as the base type.
+TypeScript does the same with literal types: for
+`equal<T>(a: T, b: T)`, the call `equal("a", s)` with `s: string`
+infers `T` as `string`. The 1 is fixed by letting a template's hole
+take a refinement of the type it accepts.
+
+## Other languages
+
+Each language below is a different answer to the same question: where
+between a type checker and a proof assistant to stand. The table
+summarizes, and the notes after it say what Zena can take from each.
+
+| Language or tool            | What is proved before the program runs    | By what                      | Run-time checks                  |
+| :-------------------------- | :---------------------------------------- | :--------------------------- | :------------------------------- |
+| Java, C#, Go, Swift         | Types                                     | Fixed rules                  | Bounds, null, casts              |
+| TypeScript, Kotlin          | Types, with narrowing by tests            | Fixed rules                  | (JavaScript's own)               |
+| Rust                        | Types, ownership, borrowing               | Fixed rules                  | Bounds, overflow in debug builds |
+| Go's `prove` pass, LLVM     | Ranges and orderings, to remove checks    | Fixed rules                  | Those it cannot remove           |
+| Checker Framework (Java)    | Declared qualifiers such as "is an index" | Fixed rules                  | Java's own                       |
+| Wuffs                       | Every bound and every overflow            | Fixed rules, required        | None                             |
+| Eiffel                      | Types                                     | Fixed rules                  | Contracts                        |
+| Ada                         | Types                                     | Fixed rules                  | Ranges, contracts                |
+| SPARK (Ada with proof)      | Absence of run-time errors, and contracts | Solver                       | Optional once proved             |
+| .NET Code Contracts         | Contracts, where it can                   | Fixed rules                  | Contracts, optional              |
+| Liquid Haskell, Flux (Rust) | Refinement types                          | Solver, restricted logic     | None                             |
+| Dafny, F\*, Verus           | Full contracts                            | Solver                       | None                             |
+| Lean, Rocq                  | Anything that can be stated               | Proofs the programmer writes | None                             |
+
+### Languages that check when the program runs
+
+**Eiffel** introduced design by contract: `require`, `ensure` and
+class invariants are executed, and a build can switch levels of
+checking off ([Meyer][meyer92]). Two of its rules are worth keeping.
+A failed precondition is the caller's fault and a failed postcondition
+is the function's. And a function's body never tests its own
+precondition a second time, because the contract already did. Meyer's
+book calls the second rule the non-redundancy principle: "Under no
+circumstances shall the body of a routine ever test for the routine's
+precondition" (_Object-Oriented Software Construction_, 2nd edition,
+section 11.6).
+
+**Ada** has ranged types (`subtype Natural is Integer range 0 ..
+Integer'Last`) and, since Ada 2012, contracts and subtype predicates.
+An assignment that is out of range raises `Constraint_Error`. No cast
+is written. This is rule B.
+
+### Languages with a second tool that proves
+
+**SPARK** is a subset of Ada with a prover, GNATprove. It generates
+the same checks Ada would run, as proof obligations, and hands them to
+SMT solvers. A project picks a level
+([The goal and its costs](#the-goal-and-its-costs)) per unit.
+
+SPARK's library shows a limit worth knowing. The formal containers
+have their contracts written in SPARK and their implementation written
+outside it. GNATprove proves that a program uses a container
+correctly, against the contracts. It does not prove that the container
+does what its contracts say; that part is trusted
+([SPARK user's guide, "SPARK Libraries"][spark-libraries]). A proved
+standard library is more than SPARK itself has.
+
+**.NET Code Contracts** had a static checker, Clousot, "based on
+abstract interpretation instead of solely relying on a theorem prover"
+([Fähndrich and Logozzo][clousot]). Its array-bounds domain,
+Pentagons, is described in
+[What a fast pass can track](#what-a-fast-pass-can-track). Code
+Contracts is not supported in .NET 5 and later, and its repository is
+archived ([Code Contracts][code-contracts]). The Spec# retrospective
+is worth reading for why a contract system added to an existing
+language and library was hard to sustain.
+
+**Frama-C**, for C, has both kinds of prover over one annotation
+language: Eva is an abstract interpreter, and WP is a solver-based
+verifier. A project runs Eva first and sends what is left to WP. This
+is the arrangement [verifier.md](verifier.md) calls "provers in turn".
+
+### Languages where proof is the build
+
+**Dafny** verifies every method before compiling it. Assigning an
+`int` to a `nat` needs no cast, because the assignment is a proof
+obligation. `nat` is itself a refinement of `int`, which Dafny calls a
+subset type: `type Pos = i: int | i > 0 witness 1`. The compiled
+program has no checks except where the programmer writes `expect`,
+which is Dafny's run-time check. The price is that every build waits
+for the solver, and that an unrelated edit can break a proof
+([Proving with a solver](#proving-with-a-solver);
+[Leino][dafny], [Leino, _Program Proofs_][program-proofs]).
+
+**Liquid Haskell** and **Flux** restrict what a refinement may say to
+a logic the solver always decides, which makes them more predictable
+than Dafny, and they infer many refinements so that the programmer
+writes fewer ([Rondon, Kawaguchi and Jhala][liquid-types], [Vazou et
+al.][liquid-haskell], [Lehmann et al.][flux]). Flux is the closest
+existing design to refinement types in a language with mutation: a
+mutable local's refinement changes at each assignment, and loop
+invariants are inferred.
+
+**Whiley** is a research language that has flow typing and a verifier
+in one compiler. Its verification is a step the programmer turns on
+([Whiley][whiley], [Pearce][whiley-flow]).
+
+### Compilers that decide by fixed rules
+
+**Wuffs** is Google's language for decoders of file formats such as
+PNG and GIF. It compiles to C with no run-time checks, and it has no
+solver ([Wuffs][wuffs]).
+
+- A type can carry a range: `base.u32[..= 4095]`.
+- Every array index, every arithmetic operation and every assignment
+  into a ranged type has to be shown safe at compile time.
+- The compiler uses interval arithmetic on each expression, and a list
+  of facts it collects from `if` and `while` conditions and from
+  assignments.
+- When that is too weak, the programmer supplies the missing fact with
+  an `assert`, naming one rule from a fixed list where a rule is
+  needed: `assert n_bits < 12 via "a < b: a < c; c <= b"(c: width)`.
+  An assert has no effect when the program runs. A loop states its
+  invariants with `pre`, `inv` and `post`.
+- There is no conversion that is checked when the program runs. A
+  conversion to a ranged type has to be shown safe like everything
+  else.
+
+The compiler checks reasoning and never searches for it. Its
+documentation describes it as "a proof checker, not an SMT solver or
+automated theorem prover", and as "fast (and dumb) instead of smart
+(and slow)" ([bounds checking][wuffs-bounds],
+[assertions][wuffs-assertions]). That is why it is fast and why its
+errors are explainable.
+
+The cost shows in the same documentation: "a bare `i = i + 1` will
+never pass", because nothing shows that the result stays in the
+variable's range. The programmer writes `if i <= 4 { i = i + 1 }`.
+
+**Go's compiler** has a pass named `prove` that runs on SSA. It keeps
+a table of what it knows about single values and about the order
+between pairs of values, learned from the branches that dominate each
+block, and uses it to delete bounds checks and branches whose outcome
+is known, a test of `p != nil` among them ([prove.go][go-prove]). A
+companion file finds loop counters and their limits. The pass never
+rejects a program. **LLVM** has passes of the same kind, and lets a
+front end hand it facts: a range for a loaded value, or any condition
+through `llvm.assume` ([LangRef][llvm-range]). [Bodík, Gupta and
+Sarkar][abcd] is the paper to read on removing bounds checks this way.
+
+**The Checker Framework's Index Checker** for Java is the closest
+precedent to what this document proposes for Zena ([Kellogg et
+al.][index-checker], [manual][index-checker-manual]). Fields,
+parameters and returns carry declared qualifiers: `@NonNegative`,
+`@IndexFor("xs")`, `@LTLengthOf("xs")`. Local variables carry none: a
+dataflow pass works out what is known of each local at each point
+(the manual's "Type refinement" section). There is no solver. The
+authors ran it on large Java programs and found real bugs with few
+annotations per thousand lines. One limit: the manual says the checker
+"does not check for arithmetic overflow", so an index computed by
+arithmetic that wraps is accepted. Zena's pass cannot make that
+choice, because the compiler would act on the result.
+
+**Rust's borrow checker** is the largest example of a required,
+rule-based proof. It also shows where such a proof should run. Rust
+added MIR, an IR that is a control-flow graph
+([Introducing MIR][rust-mir]), and then moved borrow checking onto it:
+"Whereas previously lifetimes were based on the abstract syntax tree,
+we now propose lifetimes that are defined via the control-flow graph"
+([RFC 2094][rust-nll]). Swift does the same. Its mandatory passes run
+on SIL, its IR, and report errors such as a use of an uninitialized
+variable ([SIL][swift-sil]).
+
+### What to take from them
+
+- Nothing between "types" and "full contracts with a solver" is common
+  in a general-purpose language. Wuffs and the Index Checker are the
+  two that require a rule-based proof of numeric facts, and both stay
+  usable by keeping the rules small.
+- The systems that programmers kept using do the cheap analysis first
+  and make its result visible where the programmer is working.
+- Every solver-based system has the stability problem. The ones that
+  manage it either restrict the logic (Liquid Haskell) or confine the
+  solver to a separate step that does not block a build (SPARK).
+
+## Classes of proof
+
+Obligations differ in what it takes to settle them. Three classes are
+useful:
+
+1. **Facts along control flow.** "After `if (n == 0) return`, `n` is
+   not 0." One pass over the function with fixed rules.
+2. **Arithmetic without loops or objects.** "If `lo <= hi` then
+   `lo + (hi - lo) / 2 <= hi`." A solver usually answers at once and
+   occasionally does not.
+3. **Everything else.** What a loop computes, what an object's fields
+   hold after a call, what is true of every element of an array.
+
+An obligation also has a **footprint**: how much of the program a
+proof of it reads.
+
+1. The function, and the signatures and contracts of what it calls.
+2. Other function bodies in the same package.
+3. The whole program, for example the set of classes that implement an
+   interface.
+
+`zena verify` already tries the smallest footprint first and records
+which bodies each proof read. In `packages/smt` it proves 52 of the
+package's 179 clauses and casts: 38 need only the function and
+signatures, and 14 read other bodies. (Fifty of the 52 are
+obligations at calls, which is the count
+[The fast pass](#the-fast-pass) uses.)
+
+A statement in the source moves a proof inward on both scales. "The
+length is never negative" as something to discover needs every method
+of the class. As the type of the field, it becomes one small
+obligation at each assignment, each in class 1 with footprint 1. This
+is the main reason to state a fact as a type or a clause even when a
+tool could find it.
+
+## What a fast pass can track
+
+Interval analysis is often described with integers, and the scheme is
+general. The pass keeps a small summary for each value, updates it at
+each instruction, and refines it on each side of a branch.
+
+| Kind of value                  | Summary                                 |
+| :----------------------------- | :-------------------------------------- |
+| Integers and floats            | A range                                 |
+| Booleans                       | Known true, known false, or either      |
+| References                     | Null, not null, or either               |
+| Objects                        | The set of classes the object can have  |
+| Enums and sealed classes       | The cases that remain                   |
+| Arrays and strings             | A range for the length                  |
+| Any value of a refinement type | "Has passed the check of type `R`"      |
+| A call that changes nothing    | "The same call gave this result before" |
+
+Null and class narrowing are the oldest members of this family, and
+the checker does them today. The last two rows are how a fast pass
+handles a condition it cannot compute with. It cannot derive
+`isPrime(n)` from arithmetic. It can carry "`isPrime(n)` was tested
+and was true" from the test to a use.
+
+Summaries of one value cannot say `i < xs.length`. That needs a
+**relational domain**, and there is a ladder of them, each more
+precise and more costly:
+
+- **Pentagons**: a range for each value, plus facts of the form
+  `x < y`. Built for array bounds in Clousot, and nearly as cheap as
+  ranges ([Logozzo and Fähndrich][pentagons]).
+- **Difference bounds and octagons**: facts of the form
+  `±x ± y <= c` ([Miné][octagon]).
+- **Polyhedra**: any linear inequality. Precise, and too slow for a
+  compiler.
+
+Wuffs, Go and the Index Checker all use something at the Pentagons
+level, and so would Zena.
+
+Outside any fast pass: a fact over many values at once (`rows *
+columns == size`), a fact about every element of an array, and what a
+loop computes beyond the bounds of its counter.
+
+One property of machine integers shapes every rule. An `i32` wraps:
+adding 1 to the largest value gives the smallest. So "`i` starts at 0
+and is only incremented" does not show `i >= 0`. It is shown when
+something bounds `i` from above, and a loop test such as `i < n` does
+that. Wuffs refuses arithmetic that it cannot show stays in range,
+which is why its programmers see errors about overflow.
+
+## The fast pass
+
+A prototype of the pass exists, in the verifier package, as the class
+`RangeAnalysis`. The prototype is an abstract interpretation of one
+function at a time. It reads the ZIR the verifier receives and is used
+by no command. A development tool runs the prototype beside the solver
+and compares the two answers on each obligation.
+
+### Rules
+
+The prototype has four rules and two readings of code that feed them.
+
+1. **Ranges along control flow.** A constant, an array's length and a
+   refinement type's condition give a value its first range. An
+   operation gives its result a range from its operands, or the full
+   range of the type when the operation can wrap. A branch narrows the
+   range on each side. Where paths meet, the range covers both. A
+   bound that keeps growing at a loop goes to the type's limit, which
+   is widening. Past
+   an array access, the index was in bounds.
+2. **The same call gives the same result.** Suppose the code tests
+   `if (isSmall(n))` and then calls a function that has
+   `requires (isSmall(n))`. When `isSmall` changes nothing and nothing
+   it reads was assigned in between, the two calls are one value. The
+   verifier already computes, for each function, which fields and
+   module variables a call may write and read, and the pass takes
+   "changes nothing" from that ([verifier.md](verifier.md), "State
+   and calls"). The Checker Framework carries a fact about a call from
+   a test to a use in the same way, for a method marked `@Pure`
+   ([manual][cf-purity]).
+3. **Tests that are known to have passed.** In ZIR a boolean is an
+   integer, and true is any value but zero. Past `if (isSmall(n))`,
+   the pass records that the call's result is not zero. For
+   `if (a != null && isSmall(n))`, ZIR has two paths that meet before
+   the `if` branches. The pass sees that the combined result can be
+   true only on the path where both tests passed, so inside the `if`
+   it keeps the facts of that path. `||` is the mirror image.
+   Narrowing in TypeScript and in Zena's checker treats `&&` and `||`
+   the same way ([Narrowing][ts-narrowing]).
+4. **The order of two values**, at the Pentagons level. The pass keeps
+   facts of the form `a <= b` and `a < b`.
+   - A branch's test gives one: inside `while (i < n)`, `i < n`.
+   - Adding or subtracting a constant carries them: from `i < n`,
+     `i + 1` does not wrap and `i + 1 <= n`.
+   - A loop's variable keeps an order when every way into the top of
+     the loop has it, and the other value is not computed again with a
+     different result inside the loop. For `var i = 0; while (i < n) {
+i += 1; }` with `n >= 0`, the entry has `0 <= n` and the turn has
+     `i + 1 <= n`, so `i <= n` holds at the top of every turn. That is
+     the loop invariant a programmer would otherwise write.
+   - An order is between two values, and a value never changes, so no
+     assignment or call takes an order away.
+
+The two readings:
+
+- **Every read of one array's length is one value**, since a length
+  never changes.
+- **A call of a getter that only returns a field is a read of the
+  field.** `xs.length` on a `GrowableArray` is then the field
+  `#length`, forgotten when something may assign the field. This reads
+  the body of a function in another package, which the rule for
+  packages does not allow a proof to do
+  ([Packages](#packages)). A field declared with a public getter,
+  `var(#length) length`, would put the same fact in the signature.
+
+With the order rule the pass can answer two more questions, which the
+measuring tool counts:
+
+- **Is an array access in bounds?** The index is at least 0 by its
+  range and below the array's length by an order.
+- **Can a call trip the callee's entry guard?** An entry guard is a
+  test that throws before the function has called or assigned
+  anything, such as the range test at the top of `GrowableArray`'s
+  index operator. At a call, the pass follows the callee's guard with
+  what the caller knows of the arguments. A guard whose throw is never
+  reached could be skipped for that call
+  ([Failure of a precondition](#failure-of-a-precondition)). Following
+  a guard reads the callee's body, as the getter reading does. Across
+  a package boundary the rule for packages allows that only if the
+  guard is written as a `requires` clause, which is part of the
+  signature.
+
+### Measurement
+
+All counts are of the code as it is today, with no clause or type
+added for the pass. "Solver proves" is what `zena verify` proves.
+
+Obligations at calls, which are the `requires` clauses of callees:
+
+| Package             | Obligations | Solver proves | The pass |
+| :------------------ | ----------: | ------------: | -------: |
+| `packages/sat`      |          20 |            12 |        6 |
+| `packages/smt`      |         173 |            50 |       34 |
+| `packages/verifier` |         271 |            17 |       16 |
+
+On the verifier's own test programs:
+
+| Kind              | Checks | Solver proves | The pass |
+| :---------------- | -----: | ------------: | -------: |
+| `ensures`         |    389 |           270 |       87 |
+| Loop invariants   |     24 |            18 |        7 |
+| `requires`, calls |    213 |           159 |       85 |
+| Casts             |     12 |             7 |        3 |
+
+Bounds and guards, where no solver result exists to compare with:
+
+| Code                            | Array accesses shown in bounds | Entry guards shown never to throw, at calls |
+| :------------------------------ | -----------------------------: | ------------------------------------------: |
+| `packages/sat`                  |                      20 of 403 |                                     0 of 13 |
+| `packages/smt`                  |                      23 of 105 |                                   18 of 165 |
+| `packages/verifier`             |                      17 of 397 |                                   86 of 445 |
+| The standard library it reaches |                   450 of 9,811 |                                             |
+
+The last row counts the standard library functions that the verifier
+package's compile lowers, a generic function once for each type
+argument.
+
+Time for the pass itself, without the compile that produces the ZIR:
+
+| Code                | Lines  | Functions | The pass |
+| :------------------ | :----- | --------: | -------: |
+| `packages/sat`      | 2,805  |       128 |    87 ms |
+| `packages/smt`      | 3,688  |       227 |   249 ms |
+| `packages/verifier` | 11,933 |       474 |   910 ms |
+
+The compile of the verifier package, which includes the compiler it
+imports, takes about 18 seconds, so the pass adds about a twentieth.
+The prototype is not optimized: it copies its facts at every branch
+and analyses a callee again at every call of it.
+
+Findings:
+
+- **The pass never settled an obligation that the solver shows to
+  fail**, on anything it was run on. That is the minimum for
+  soundness, and it is evidence, not a proof of the pass.
+- **Ranges alone do very little on real code.** With rule 1 only, the
+  pass settled 4 of the 50 in `packages/smt`. Real clauses are
+  predicates written as calls: `isBoolean(t)`, `#sameWidth(a, b)`,
+  `!this.has(key)`. Rules 2 and 3 are what settle them, and the
+  pattern they settle is "the code tested it, then called the function
+  that requires it".
+- **The order rule settles the counting loops.** The 7 loop invariants
+  it settles are all bounds on a counter. The 11 it leaves say what
+  the loop computes, such as `sum == i` or `q * b + rest == a`, and
+  those are the solver's.
+- **A counted loop over a `GrowableArray` never trips the index
+  operator's guard**, and the pass shows it. All 104 guards shown
+  never to throw are calls of that operator, and the ones read by hand
+  are `xs[i]` inside a loop over `0..xs.length`. One of them shows
+  what the order rule adds:
+
+  ```zena
+  if (a.length != b.length) {
+    return false;
+  }
+  for (let index in 0..a.length) {
+    if (a[index].inst != b[index].inst) { … }
+  }
+  ```
+
+  `b[index]` is shown in range from `index < a.length` and
+  `a.length == b.length`. The 519 guards left take their index from
+  somewhere else: a field, a call, another array.
+
+- **Few raw array accesses are shown in bounds, and for a collection
+  class the reason is one missing fact.** A raw access is a read or
+  write of a WebAssembly array's element. `GrowableArray` reads
+  `this.#buffer[i]` after testing `i < this.#length`. The access is
+  safe because `#length <= #buffer.length`, and nothing states that.
+  None of the class's 8 accesses is shown in bounds. The missing fact
+  is a class invariant relating two fields
+  ([class-invariants.md](class-invariants.md)), and the pass has no
+  way to state or keep one. `packages/sat` has a different reason: it
+  reads each index out of one of its own flat arrays, so an index is
+  in bounds because of how the package builds those arrays, which no
+  single class invariant says.
+- **Most obligations are proved by nobody**: 123 of 173 in one
+  package and 254 of 271 in another. The values come from functions
+  with no `ensures` and from fields with no stated fact. A stronger
+  prover does not help with these. Statements in the source do.
+
+The 16 obligations in `packages/smt` that the solver proves and the
+pass leaves fall into three groups. In 7, the code tests
+`isConstant(t)` and the clause says `kind(t) == TermKind.Constant`;
+writing the clause with the same predicate would settle them. In 5, a
+call returns an object and the clause reads a property of it. In 4, a
+predicate is tested as `#sameWidth(a, b)` and required as
+`#sameWidth(b, a)`.
+
+### Rules still to add
+
+- **A class invariant between two fields**, such as
+  `#length <= #buffer.length`: stated once, shown at each method's
+  end, and supposed at each method's start. This is the largest gap
+  the measurement shows.
+- **What a called function reads.** The pass forgets every earlier
+  call's result when any field is assigned. With the set of fields
+  each function reads, which the verifier already computes, it would
+  forget only the calls that read the assigned field.
+- **A property of a call's result**: `sort(t).isBitVector` tested and
+  then required.
+
+## Required proofs in the build
+
+Rule W makes the fast pass part of the language: a program compiles
+only if the pass shows each obligation. This section says what that
+would mean in Zena. It is not decided.
+
+### How an obligation is written
+
+Nothing new is written. A value of the base type used where a
+refinement type is expected is the obligation.
+
+| The programmer writes                       | Meaning                                 |
+| :------------------------------------------ | :-------------------------------------- |
+| `this.#length = this.#length + 1;`          | The build shows it, or reports an error |
+| `… = (this.#length + 1) as NonNegative;`    | Checked when the program runs           |
+| `if (n is NonNegative) { … }`, or any guard | Supplies the fact to the code it guards |
+
+The rule would apply where a value meets a refinement type. Plain
+`i32` arithmetic may still wrap, and `requires`, `ensures` and
+`invariant` keep their markers.
+
+Zena would differ from Wuffs in keeping `as`. At each place the
+programmer chooses between supplying a fact and paying for a check,
+so a fact is never demanded with no way out.
+
+### What it costs
+
+- **The rules become part of the language.** A program that compiles
+  today has to compile tomorrow, so a rule can be added and never
+  removed or weakened. The rules need a specification, as the type
+  system has.
+- **The editor has to run the pass.** Type errors come from the
+  checker, which runs on the syntax tree. This pass runs on ZIR. In a
+  measurement on one 892-line file, checking took about 0.2 seconds
+  and checking, reachability and lowering together about 0.5.
+- **Errors about overflow.** `n + 1` assigned to a refinement type
+  with a range needs an upper bound for `n`.
+
+### The alternative: remove checks only
+
+Go's arrangement is the cautious version. The assignment compiles
+under rule B with an inserted check, and the pass deletes the checks
+it can prove. Nothing is refused. The pass can then change freely, and
+the cost is that a line that can throw does not show it in the source.
+
+The two can be staged: ship the pass as a check remover, count what
+survives in the standard library, and require the proof where almost
+nothing does.
+
+## Local variables
+
+Thirty of the 38 breakages in the trial are this:
+
+```zena
+var place = own.length;   // inferred as NonNegative
+while (place > 0 && comesAfter(own[place - 1], line)) {
+  place -= 1;             // error: i32 is not assignable to NonNegative
+}
+```
+
+The variable took its type from its initializer, and the type is then
+too narrow for the next assignment.
+
+The model proposed here separates two things that the example runs
+together: the variable's type, and what is known about its value at a
+point.
+
+- **The type of `place` is `i32`.** A `var` initialized from a
+  refinement type takes the base type, the way TypeScript gives
+  `let x = "a"` the type `string` and `const x = "a"` the type `"a"`
+  ([TypeScript handbook, "Literal types"][ts-literal]).
+- **What is known of `place` at each point is a range.** At its
+  initialization the range is `0..MAX`. Inside the loop, past
+  `place > 0`, it is `1..MAX`, so `place - 1` is `0..MAX - 1`.
+
+This is the Index Checker's design: declared qualifiers on fields,
+parameters and returns, and flow-sensitive inference for locals. It
+goes back to [Foster, Terauchi and Aiken][flow-qualifiers], where the
+underlying type stays fixed and only the qualifier changes from point
+to point, and it is how Flux treats a mutable local.
+
+Three questions about a local `i` are worth answering: whether `i` can
+be passed where a refinement type is expected, whether arithmetic on
+`i` can wrap, and whether `xs[i]` is in bounds. A range answers the
+first two. The third is the most valuable, because it lets the build
+drop the index operator's guard inside a loop, and a range is not
+enough for it: the pass also has to know `i < xs.length`, which is an
+order between two values (rule 4 of [The fast pass](#the-fast-pass)).
+
+One consequence comes with this model. For `takesNonNegative(place)`
+to compile with `place: i32` and no cast, the build has to run the
+pass. Where the pass cannot show the condition, the build either
+reports an error, which is rule W for locals, or inserts the check,
+which is rule B with the pass removing checks
+([The alternative](#the-alternative-remove-checks-only)).
+
+## Failure of a precondition
+
+`pop()` on an empty array is the one write to `#length` that cannot be
+proved, because it is wrong. The fix is a precondition:
+`requires (this.length > 0)`. That raises a question the standard
+library will meet everywhere: what if the function should throw a
+particular error?
+
+The standard library has no `requires` or `ensures` clause today, and
+317 `throw new` statements. Its contracts are guards written in the
+bodies:
+
+```zena
+operator [](index: i32): T {
+  if (index < 0 || index >= this.#length) {
+    throw new IndexOutOfBoundsError(index, this.#length);
+  }
+  return this.#buffer[index];
+}
+```
+
+Other languages have four answers, and they divide on whether an
+empty `pop` is the caller's mistake or permitted behaviour.
+
+- **The clause names the error.** Ada 2012 has a `raise` expression
+  for this, and SPARK's guide gives the example
+  `Pre => (Incr >= 0 or else raise Negative_Increment)`
+  ([preconditions][spark-pre]). .NET Code Contracts has
+  `Contract.Requires<InvalidOperationException>(count > 0)`. The
+  condition is still a precondition, so a caller can prove it and the
+  check can be removed. Only the error is chosen.
+- **A guard at the top of the body is read as a precondition.** .NET
+  called this a legacy requires: `if (…) throw …;` statements at the
+  start of a method, followed by a call of
+  `Contract.EndContractBlock()`, counted as preconditions
+  ([Code Contracts][code-contracts]). Existing code gets contracts
+  almost without being rewritten.
+- **Two methods.** Swift has [`removeLast()`][swift-remove-last],
+  which requires a non-empty array and traps otherwise, and
+  [`popLast()`][swift-pop-last], which returns an optional. Rust's
+  `Vec::pop` returns an `Option`.
+- **The error is promised behaviour.** JML's `signals` clause states
+  what is true when a method throws a given exception
+  ([JML reference][jml-signals]). Throwing is then part of what the
+  method does, and callers have nothing to prove.
+
+One combination does not make sense: a `static requires` together with
+a guard. A `static` clause is proved at every call, so the guard after
+it can never fire. This is Meyer's non-redundancy principle.
+
+The reading of a guard as a precondition matters most for Zena,
+because of the 317. The fast pass can treat a guard at a function's
+entry as a precondition whose failure throws the guard's error. Where
+a caller has shown the condition, the optimizer deletes the guard
+after inlining. The standard library then has contracts, with its own
+errors, and no call site changes.
+
+Reading a guard reads the function's body. Inside one package that is
+allowed. For a caller in another package, the rule that only contracts
+cross a package boundary ([Packages](#packages)) would have to count
+an entry guard as part of the function's contract, or the guard would
+have to be rewritten as a clause that names its error. That choice is
+open.
+
+## Packages
+
+The standard library should be proved once, by its authors, and a
+program that uses it should not prove it again. The same has to hold
+for any package.
+
+This follows from modular verification and from a rule already
+decided for Zena: only contracts cross a package boundary
+([verifier.md](verifier.md), "Facts across a package boundary"). A
+proof in one package reads the signatures and clauses of another
+package and never its bodies.
+
+Two kinds of statement behave differently at the boundary.
+
+- **What a package promises is proved in the package.** Its `ensures`
+  clauses, the types of its fields, its internal casts. The proof runs
+  where the package is developed, with the solver and as much time as
+  it needs, and a program that depends on the package pays nothing.
+- **What a package demands of callers is the caller's.** A `requires`
+  clause or a parameter of a refinement type is checked at the call,
+  when the program runs, unless the caller's own build proves it.
+
+Two precedents show the range of what "proved" means for a library.
+SPARK's containers have proved contracts on the caller's side only:
+their implementation is trusted
+([Languages with a second tool that proves](#languages-with-a-second-tool-that-proves)).
+The effort to verify Rust's standard library goes further. It keeps a
+copy of the library with contracts added, in which several tools
+prove chosen functions, in that copy's own continuous integration
+([verify-rust-std][verify-rust-std]). A Rust program that
+uses the library pays nothing and learns nothing from those proofs
+when it compiles: they are assurance about the library.
+
+A proof made in the package helps a user's build only if the result
+reaches that build. Three mechanisms compose, cheapest first:
+
+1. **Make the obligation small enough for the fast pass.** The user's
+   build then shows it again in negligible time, and nothing has to be
+   trusted. A typed field is this case.
+2. **Record the proof with the release.** The package says which
+   clauses were proved and by which toolchain, keyed by the content of
+   what the proof read ([library-proofs.md](library-proofs.md)).
+3. **Keep the run-time check** for whatever neither covers.
+
+The [measurement](#measurement) shows how much the fast pass settles
+for the standard library today, with no clause added. In a caller, a
+counted loop over a `GrowableArray` is shown never to trip the index
+operator's guard. The prototype gets that by reading the operator's
+body, which a caller in another package may do only if the guard
+counts as contract
+([Failure of a precondition](#failure-of-a-precondition)). Inside the
+class, none of its own array accesses is shown in bounds, because the
+invariant `#length <= #buffer.length` is stated nowhere. Proving the
+standard library starts with stating such invariants.
+
+Whether a build may remove a run-time check because a recorded proof
+says the check cannot fail is not decided.
+
+## The compiler's passes
+
+A required proof in the build needs the compiler to produce, early and
+cheaply, a form of each function that an analysis can read. This
+section describes how the passes are arranged today, what [ir.md](ir.md)
+already plans, and what a required proof would add. The plan for ZIR
+belongs to [ir.md](ir.md); the additions here are proposals to it.
+
+### The passes today
+
+```
+parse
+  → check          types, narrowing; a flow graph for var narrowing,
+                   moves and awaits; on the syntax tree
+  → reachability   which functions, classes and instantiations exist
+                   (RTA); needs the whole program
+  → lower          syntax tree → ZIR, one body per reached function
+                   and per type argument; builds the control-flow graph
+  → optimize       inline, devirtualize, simplify; whole program
+  → emit           ZIR → WebAssembly
+```
+
+Two properties of this arrangement get in the way of a fast proof in
+the build, and a third is duplicated work.
+
+- **Lowering comes after reachability and reads its answers.** A
+  function cannot be lowered, cached or analysed by itself, because
+  its instructions already contain decisions about the whole program.
+- **`zena verify` lowers the program a second time, its own way.** Its
+  compile lowers every clause as a check, `static` ones included. For
+  each value of a refinement type it also adds instructions that
+  compute the type's condition, so that a proof can use the condition.
+  A build lowers only the clauses it will run, and adds nothing for a
+  value of a refinement type. So the ZIR a build has today lacks what
+  a proof needs.
+- **Control flow is built twice.** The checker builds a graph for
+  narrowing, and lowering builds another from the same syntax tree
+  with separate code. This does not block a proof. It is two pieces of
+  code that have to agree about every statement in the language.
+
+### Lowering before linking
+
+[ir.md](ir.md) already plans the change that removes the first
+problem. Section 8 (template ZIR) lowers a generic function once, with
+its type parameters left open, and makes the code for each type
+argument by copying that ZIR and filling the types in. Section 13
+saves ZIR in files and splits a compile in two: each file is parsed,
+checked and lowered by itself, and a whole-program link follows.
+
+With the words this document uses, the passes after checking would be:
+
+| Pass           | Reads                                   | Produces                              | Whole program |
+| :------------- | :-------------------------------------- | :------------------------------------ | :------------ |
+| Lowering       | One checked function body               | ZIR for the function, partly symbolic | No            |
+| Fact passes    | That ZIR, and signatures                | Facts; each obligation shown or not   | No            |
+| Reachability   | All ZIR, from the entry points          | What exists; layouts; vtable slots    | Yes           |
+| Linking        | Symbolic ZIR and reachability's answers | Concrete ZIR                          | Yes           |
+| Optimize, emit | Concrete ZIR                            | The WebAssembly module                | Yes           |
+
+A fact pass is any pass that computes facts and changes no code. The
+fast pass is one. A signature here is a function's parameter and
+return types together with its clauses. An obligation that the fact
+passes do not show becomes an error, a run-time check or a question
+for the solver, depending on the rule chosen in
+[The example of a length](#the-example-of-a-length).
+
+"Symbolic" means the ZIR says what is meant and leaves the answer for
+later: "call method `m` on `x`", "read field `f`", "test against type
+`C`". The answers need the whole program. A layout is the position of
+each field in an object. A vtable is a class's table of methods, and a
+slot is one position in that table. Linking replaces each symbolic
+instruction with the concrete one: a read at a known position, a call
+through a known slot, a direct call, or the right copy of a generic
+function.
+
+The principle for what lowering writes is: **lower to what is already
+known, and refine as more becomes known.** Three stages know
+different things. The first stage builds the skeleton, which is a
+function's control-flow graph before it has instructions
+([One control-flow graph](#one-control-flow-graph)).
+
+| Stage    | Knows               | Decides                                                                                                |
+| :------- | :------------------ | :----------------------------------------------------------------------------------------------------- |
+| Skeleton | Syntax              | Where control can go; that a step may throw or not return                                              |
+| Lowering | The checker's types | `i32 + i32` is an add; an index on a `FixedArray` is an element read; a loop over a range is a counter |
+| Linking  | The whole program   | A virtual call with one target is a direct call; the slot; the copy of a generic                       |
+
+Lowering writes the instruction wherever the checker's types settle
+it, so the fact passes see arithmetic, element reads and loop counters.
+A method call stays a call until linking.
+
+MLIR, a compiler framework from the LLVM project, is built on the same
+principle. Its paper says a compiler should "progressively lower" a
+program, and that "premature lowering is the root of all evil"
+([Lattner et al.][mlir]). MLIR calls every such stage a lowering. This
+document keeps "lowering" for the translation from the syntax tree to
+ZIR, and calls the later stage linking.
+
+What a required proof adds to the plan in [ir.md](ir.md):
+
+- Every clause's check, and the condition of each value of a
+  refinement type, are kept in the symbolic ZIR, so that one lowering
+  serves both `zena build` and `zena verify`. Linking drops the ones a
+  build does not run.
+- The fact passes run between lowering and linking.
+- A proof's result is cached with the function's ZIR
+  ([Incremental and parallel builds](#incremental-and-parallel-builds)
+  has the key).
+
+### One control-flow graph
+
+The checker uses its flow graph for three things, and only one of them
+changes types: narrowing a `var` local. After `if (node != null)`,
+`node` stays narrowed until some path assigns it, and with loops that
+is a graph question. The other two are errors: using a value after
+ownership of it was moved elsewhere, and holding certain values across
+an `await`. Those change no types, so they could become fact passes on
+ZIR, as the same checks are in Rust and Swift.
+
+The proposal is to build the graph once. A body's control-flow
+**skeleton** is its blocks and edges, with a placeholder where each
+instruction sequence will go. A placeholder is called a step here: one
+call, one test, one assignment. The skeleton can be built from syntax
+alone, before type checking, if a call is treated as one step that may
+throw and may not return. The checker's narrowing would walk the
+skeleton, and lowering would fill the same blocks with instructions.
+TypeScript does the first half: its binder, a pass that runs before
+type checking, builds a graph of flow nodes from the syntax, and its
+checker narrows by walking that graph.
+
+None of this is implemented. The cases below are the ones where syntax
+might seem not to be enough, with the reason each one works:
+
+- **Operators, member reads and indexing.** Each may turn out to be a
+  call of a user's method, which can throw. The skeleton treats each
+  as a possible call. When lowering fills the step and the types show
+  that the step is a single instruction, lowering leaves out the edge
+  for a throw. ZIR's graph is then the skeleton without the edges that
+  types showed impossible.
+- **Loops over a collection.** A `for … in` loop is a call of `next()`
+  on each turn. The faster code for ranges and arrays is an
+  optimization of that call and has the same shape.
+- **Default arguments.** The code that computes a default argument is
+  inside the call step. A default's own branches never read the
+  caller's local variables, so they need no place in the caller's
+  skeleton.
+- **Patterns.** Where a pattern tests and where it binds a name is
+  visible in the syntax. Types add only one thing: when the checker
+  finds a `match` exhaustive, the edge for "no arm matched" is marked
+  dead.
+- **Refinement types.** `x as R` and `x is R` run the type's
+  condition, which can have branches of its own. The skeleton treats
+  each as one call step, so the condition's branches are not in the
+  body's skeleton. Lowering fills the step with the condition's
+  instructions.
+- **Inherited clauses.** A method that overrides another takes on the
+  overridden method's clauses. A caller sees them as part of the call
+  step. Inside the body, they run in an entry step and an exit step.
+- **Functions that never return.** A call of a function whose return
+  type is `never` is the "may not return" case. The checker marks the
+  edge after such a call dead when it types the call.
+
+Two limits remain. Where a value held as `Own<T>` is released depends
+on types and on moves, so the release is not in the skeleton and fits
+a pass on ZIR after lowering. And narrowing runs on the skeleton
+before lowering has removed any edge, so narrowing has to assume that
+any step inside a `try` may throw. Narrowing in a `catch` block is
+then slightly more cautious than it could be. The fact passes are not
+affected, because they run on ZIR, after those edges are gone.
+
+Two other arrangements were considered and set aside.
+
+The first is to have no graph in the checker at all, by narrowing only
+names that cannot change: a `let`, a parameter, a path of immutable
+fields. Rust and Swift narrow only such names, and that is why each
+has a single control-flow graph, in its IR. Zena narrows `var` locals
+today, and the skeleton keeps that, so the restriction is not needed.
+
+The second is lowering before type checking. Zig lowers each file to
+an untyped IR and does type analysis on the IR. Zena's inference follows the shape of the syntax
+tree: a lambda's parameter types, a literal's type and overload choice
+all come from an expected type flowing down the tree. The checker is
+also not where a compile spends its time. So the checker stays on the
+tree.
+
+### Facts shared between passes
+
+A fact is useful to more than the pass that found it. The passes can
+share one store of facts on ZIR, each with where it came from: a type,
+a clause, a branch, a proof.
+
+- The fast pass gives the solver the bounds of loop counters, which is
+  the commonest invariant a programmer otherwise writes.
+- The optimizer can use any fact in the store: to delete a check the
+  pass proved, or to remove a branch that cannot be taken. LLVM takes
+  range facts from front ends for the same purpose.
+- One limit: the bounds check inside a WebAssembly array access is the
+  engine's and cannot be removed by Zena. A fact can still remove
+  Zena's own checks, such as the guard in `GrowableArray`'s index
+  operator.
+
+### Incremental and parallel builds
+
+With lowering before linking, a function's ZIR depends on the
+function's source and the signatures it uses. Three things follow.
+
+- **Parallel.** A fact pass that reads one function and signatures can
+  run on every function at once.
+- **Cached.** The result of a pass on one function can be stored
+  under a cache key made from everything the pass read. For the fast
+  pass, that is the function's ZIR and the signatures of the functions
+  it calls. A solver proof may also have read the bodies of other
+  functions in the same package. `zena verify` records which bodies
+  each proof read, and those bodies are then part of the key. Only
+  functions whose key changed are proved again. Dafny's
+  editor support caches proofs this way, and uses the call graph and
+  the control-flow graph to prove again only what an edit affected
+  ([Leino and Wüstholz][dafny-caching]). Rust's compiler does the
+  same for type checking and code generation
+  ([incremental compilation][rustc-incremental]).
+- **Found once, checked on every build.** The slow verifier finds the
+  intermediate facts, such as a loop's invariant, and a tool writes
+  them into the source as clauses. The fast pass then only has to
+  check each clause on every build, which is the third idea of
+  [The space between](#the-space-between). Zena is to have such a tool
+  ([verifier.md](verifier.md)). The tool is not built yet.
+
+## Costs
+
+What is measured so far, all on this repository:
+
+| What                                                              | Time or count           |
+| :---------------------------------------------------------------- | :---------------------- |
+| Checking one 892-line file                                        | about 0.2 s             |
+| Checking, reachability and lowering of the same file              | about 0.5 s             |
+| Compile of `packages/smt` for the pass, and the pass              | 2.0 s, of which 0.25 s  |
+| The same with the solver                                          | 5.9 s                   |
+| Compile of the verifier package for the pass, and the pass        | 19 s, of which 0.9 s    |
+| The same with the solver                                          | 50 s                    |
+| Solver-proved call obligations the pass settles, three packages   | 56 of 79                |
+| Call obligations nobody proves, in the three packages             | 385 of 464              |
+| Index-operator guards shown never to throw, at calls              | 104 of 623              |
+| Raw array accesses shown in bounds, three packages                | 60 of 905               |
+| Places that stop compiling when one getter gets a refinement type | 38 in about 4,000 files |
+
+What these suggest for the three costs:
+
+- **Build time.** The pass takes between a twentieth and an eighth of
+  the compile that feeds it, before any work on its speed, and
+  lowering is what a build needs anyway. The solver more than doubles the time. The cost that
+  matters is in the editor, which does not lower today.
+- **What the programmer writes.** For lengths, one type on a field and
+  nothing at the reads. For the commonest pattern in code that already
+  has clauses, "test, then call", nothing. For a counted loop over a
+  collection, nothing. The large cost is in two rows of the table.
+  "Call obligations nobody proves" is large because most values
+  arrive with nothing stated about them, and only statements in the
+  source fix that. "Raw array accesses shown in bounds" is small
+  because a collection's own code needs its class invariant stated
+  before its accesses can be shown safe. The standard
+  library is the place to spend both efforts, since every program
+  reads its values.
+- **What the programmer has to understand.** Not measured. It depends
+  on the error messages, and on whether the rules are few enough to
+  hold in one's head. Wuffs and the Index Checker suggest that they
+  can be.
+
+## Decisions
+
+| Question                                                            | State                                                 |
+| :------------------------------------------------------------------ | :---------------------------------------------------- |
+| Only contracts cross a package boundary                             | Decided                                               |
+| A tool writes found facts into the source as clauses                | Decided, not built                                    |
+| The step that makes symbolic ZIR concrete is called linking         | Decided                                               |
+| Lower to what is known, and refine at linking                       | Decided in principle; [ir.md](ir.md) plans most of it |
+| A control-flow skeleton from syntax, shared by checker and lowering | Agreed in discussion, not designed                    |
+| `pop()` on an empty array is a failed precondition                  | Agreed                                                |
+| Generic inference takes the base type when arguments mix the two    | Leaning yes                                           |
+| The build requires the fast pass's proof (rule W)                   | Leaning yes; not decided                              |
+| A `var` takes the base type, with facts tracked per point           | Open                                                  |
+| How a precondition names its error                                  | Open                                                  |
+| A guard at a function's entry is read as a precondition             | Open; the prototype measures it                       |
+| A build removes a check that a recorded proof covers                | Open                                                  |
+| A getter that only returns a field is read as the field elsewhere   | Open; the prototype does it                           |
+| How a class invariant between two fields is stated for the pass     | Open                                                  |
+| The name of the type: `NonNegative`, `Natural` or `Index`           | Open                                                  |
+| Where the rules of the fast pass are specified                      | Open                                                  |
+
+## Documents affected
+
+- [refinement-types.md](refinement-types.md): the rule for a base
+  value where a refinement type is expected, the type of a `var`, and
+  generic inference.
+- [verifier.md](verifier.md): "Provers" describes interval analysis as
+  not built; the prototype and its rules belong there, with the
+  relation between the fast pass and the solver.
+- [contracts.md](contracts.md): how a precondition names its error,
+  and guards read as preconditions.
+- [ir.md](ir.md): clause and fact records in template ZIR, fact passes
+  before linking, and proof results in the cache.
+- [library-proofs.md](library-proofs.md): what a release records about
+  its proofs.
+- [class-invariants.md](class-invariants.md): a typed field as the
+  cheapest form of a class invariant.
+
+## Reading list
+
+In an order that works for learning, with what each is for.
+
+**Start here**
+
+- [Jhala and Vazou, _Refinement Types: A Tutorial_][refinement-tutorial].
+  The idea of a type with a condition, built up from nothing.
+- [TypeScript handbook, "Narrowing"][ts-narrowing]. Flow-sensitive
+  facts in a language most readers know.
+- [Meyer, "Applying design by contract"][meyer92]. Preconditions,
+  postconditions and who is at fault.
+- [SPARK adoption guidance][spark-levels]. The levels, and how real
+  projects decide how far to go.
+
+**Analysis by fixed rules**
+
+- [Møller and Schwartzbach, _Static Program Analysis_][spa-book]. A
+  free textbook. Chapters on dataflow, intervals and widening.
+- [Rival and Yi, _Introduction to Static Analysis_][rival-yi].
+- [Cousot and Cousot, "Abstract interpretation"][cousot77]. The
+  original paper.
+- [Bodík, Gupta and Sarkar, "ABCD"][abcd]. Removing array bounds
+  checks with ordering facts on SSA.
+- [Logozzo and Fähndrich, "Pentagons"][pentagons]. The cheapest
+  relational domain, built for array bounds.
+- [Kellogg et al., "Lightweight verification of array
+  indexing"][index-checker]. The Index Checker.
+- Wuffs, the notes on [bounds checking][wuffs-bounds] and
+  [assertions][wuffs-assertions]. A required proof by fixed rules,
+  explained in a few pages.
+- [Go's `prove` pass][go-prove]. The source is commented and readable.
+- [Xi and Pfenning, "Eliminating array bound checking through
+  dependent types"][xi-pfenning]. The same goal reached through types:
+  annotations turn each bounds check into linear inequalities.
+- [The Astrée analyzer][astree]. What abstract interpretation does at
+  full strength: it showed the absence of run-time errors in the
+  primary flight control software of the Airbus A340, 132,000 lines
+  of C.
+
+**Refinement types**
+
+- [Rondon, Kawaguchi and Jhala, "Liquid types"][liquid-types].
+- [Lehmann et al., "Flux: Liquid types for Rust"][flux]. Refinements
+  with mutation.
+- [Flanagan, "Hybrid type checking"][hybrid]. Prove what can be
+  proved, check the rest at run time.
+- [Foster, Terauchi and Aiken, "Flow-sensitive type
+  qualifiers"][flow-qualifiers].
+- [Castagna et al., "Revisiting occurrence typing"][castagna]. The
+  theory of narrowing, with TypeScript and Flow as the examples.
+
+**Contracts**
+
+- [Findler and Felleisen, "Contracts for higher-order
+  functions"][ho-contracts]. What a contract on a function value
+  means, and who is blamed when one fails.
+- [Barnett et al., "Verification of object-oriented programs with
+  invariants"][oo-invariants]. When a class invariant has to hold and
+  when a method may break it for a moment.
+
+**Solver-based verification**
+
+- [Leino, _Program Proofs_][program-proofs]. The textbook for Dafny,
+  and the best way to learn what a loop invariant is by writing them.
+- [De Moura and Bjørner, "Satisfiability modulo theories"][smt-cacm].
+  What a solver is and is not good at.
+- [Barnett et al., "The Spec# experience"][specsharp]. What made
+  verification hard for working programmers.
+- [Zhou et al., "Mariposa"][mariposa]. How unstable solver proofs are,
+  measured.
+- [Furia, Meyer and Velder, "Loop invariants"][loop-invariants].
+- [Lattuada et al., "Verus"][verus]. Solver-based verification for
+  Rust. Some of its authors also wrote the Mariposa study.
+- [Klein et al., "seL4"][sel4]. The far end of the scale: 8,700 lines
+  of C proved correct with 200,000 lines of proof and about 20
+  person-years.
+
+**Compiler structure**
+
+- [Cytron et al., SSA][ssa-cytron] and [Appel, "SSA is functional
+  programming"][appel-ssa].
+- [Braun et al., "Simple and efficient construction of static single
+  assignment form"][braun-ssa]. Building SSA straight from the syntax
+  tree, which is what lowering does.
+- [Rust, "Introducing MIR"][rust-mir] and [RFC 2094][rust-nll]. Why a
+  required proof moved from the syntax tree to a control-flow graph.
+- [Lattner et al., "MLIR"][mlir]. Progressive lowering.
+- [Mokhov, Mitchell and Peyton Jones, "Build systems à la
+  carte"][build-systems]. The theory behind incremental builds.
+- [Rust compiler guide, "Incremental compilation"][rustc-incremental].
+  A compiler as a set of cached queries.
+
+**What makes analysis usable**
+
+- [Sadowski et al., "Lessons from building static analysis tools at
+  Google"][google-analysis].
+- [Distefano et al., "Scaling static analyses at
+  Facebook"][fb-analysis].
+- [Johnson et al., "Why don't software developers use static analysis
+  tools to find bugs?"][why-not]
+
+[abcd]: https://doi.org/10.1145/349299.349342
+[appel-ssa]: https://www.cs.princeton.edu/~appel/papers/ssafun.pdf
+[astree]: https://www.astree.ens.fr/
+[braun-ssa]: https://compilers.cs.uni-saarland.de/papers/bbhlmz13cc.pdf
+[build-systems]: https://www.microsoft.com/en-us/research/wp-content/uploads/2018/03/build-systems-final.pdf
+[castagna]: https://arxiv.org/abs/1907.05590
+[cf-purity]: https://checkerframework.org/manual/#type-refinement-purity
+[clousot]: https://www.microsoft.com/en-us/research/publication/static-contract-checking-with-abstract-interpretation/
+[code-contracts]: https://learn.microsoft.com/en-us/dotnet/framework/debug-trace-profile/code-contracts
+[cousot77]: https://www.di.ens.fr/~cousot/COUSOTpapers/POPL77.shtml
+[dafny]: https://www.microsoft.com/en-us/research/wp-content/uploads/2016/12/krml203.pdf
+[dafny-caching]: https://www.microsoft.com/en-us/research/wp-content/uploads/2016/12/krml245.pdf
+[fb-analysis]: https://discovery.ucl.ac.uk/10084236/1/O%27Hearn%20AAM%20scaling-static-analysis-at-facebook.pdf
+[flow-qualifiers]: https://www.cs.tufts.edu/~jfoster/papers/pldi02.pdf
+[flux]: https://arxiv.org/abs/2207.04034
+[freeman-pfenning]: https://www.cs.cmu.edu/~fp/papers/pldi91.pdf
+[go-prove]: https://github.com/golang/go/blob/release-branch.go1.26/src/cmd/compile/internal/ssa/prove.go
+[google-analysis]: https://storage.googleapis.com/gweb-research2023-media/pubtools/4365.pdf
+[gradual-verification]: https://pleiad.cl/papers/2018/baderAl-vmcai2018.pdf
+[ho-contracts]: https://users.cs.northwestern.edu/~robby/pubs/papers/ho-contracts-icfp2002.pdf
+[hoare69]: https://doi.org/10.1145/363235.363259
+[hybrid]: https://cormacflanagan.com/papers/popl06-hybrid.pdf
+[index-checker]: https://homes.cs.washington.edu/~mernst/pubs/array-indexing-issta2018.pdf
+[index-checker-manual]: https://checkerframework.org/manual/#index-checker
+[jml-signals]: https://www.cs.ucf.edu/~leavens/JML/jmlrefman/jmlrefman_9.html#SEC109
+[kildall]: https://doi.org/10.1145/512927.512945
+[liquid-haskell]: https://ranjitjhala.github.io/static/refinement_types_for_haskell.pdf
+[liquid-types]: https://ranjitjhala.github.io/static/liquid_types.pdf
+[llvm-range]: https://llvm.org/docs/LangRef.html#range-metadata
+[loop-invariants]: https://arxiv.org/abs/1211.4470
+[mariposa]: https://www.andrew.cmu.edu/user/bparno/papers/mariposa.pdf
+[meyer92]: https://se.inf.ethz.ch/~meyer/publications/computer/contract.pdf
+[mlir]: https://storage.googleapis.com/gweb-research2023-media/pubtools/5945.pdf
+[occurrence]: https://www2.ccs.neu.edu/racket/pubs/icfp10-thf.pdf
+[octagon]: https://hal.science/hal-00136639
+[oo-invariants]: https://www.jot.fm/issues/issue_2004_06/article2.pdf
+[pentagons]: https://www.microsoft.com/en-us/research/wp-content/uploads/2008/03/sac08-.pdf
+[program-proofs]: https://program-proofs.com/
+[refinement-tutorial]: https://arxiv.org/abs/2010.07763
+[rival-yi]: https://mitpress.mit.edu/9780262043410/introduction-to-static-analysis/
+[rta]: https://doi.org/10.1145/236337.236371
+[rust-mir]: https://blog.rust-lang.org/2016/04/19/MIR/
+[rust-nll]: https://rust-lang.github.io/rfcs/2094-nll.html
+[rustc-incremental]: https://rustc-dev-guide.rust-lang.org/queries/incremental-compilation.html
+[sel4]: https://trustworthy.systems/publications/papers/Klein_EHACDEEKNSTW_09.pdf
+[smt-cacm]: https://doi.org/10.1145/1995376.1995394
+[spa-book]: https://cs.au.dk/~amoeller/spa/
+[spark-levels]: https://www.adacore.com/books/implementation-guidance-spark
+[spark-libraries]: https://docs.adacore.com/spark2014-docs/html/ug/en/source/spark_libraries.html
+[spark-pre]: https://docs.adacore.com/spark2014-docs/html/ug/en/source/subprogram_contracts.html#preconditions
+[specsharp]: https://www.microsoft.com/en-us/research/wp-content/uploads/2011/06/krml196.pdf
+[ssa-cytron]: https://doi.org/10.1145/115372.115320
+[swift-pop-last]: https://developer.apple.com/documentation/swift/array/poplast()
+[swift-remove-last]: https://developer.apple.com/documentation/swift/array/removelast()
+[swift-sil]: https://github.com/swiftlang/swift/blob/main/docs/SIL/SIL.md
+[ts-literal]: https://www.typescriptlang.org/docs/handbook/2/everyday-types.html#literal-types
+[ts-narrowing]: https://www.typescriptlang.org/docs/handbook/2/narrowing.html
+[verify-rust-std]: https://github.com/model-checking/verify-rust-std
+[verus]: https://arxiv.org/abs/2303.05491
+[whiley]: https://whiley.org/
+[whiley-flow]: https://whileydave.com/publications/pea13_vmcai/
+[why-not]: https://doi.org/10.1109/ICSE.2013.6606613
+[wuffs]: https://github.com/google/wuffs
+[wuffs-assertions]: https://github.com/google/wuffs/blob/main/doc/note/assertions.md
+[wuffs-bounds]: https://github.com/google/wuffs/blob/main/doc/note/bounds-checking.md
+[xi-pfenning]: https://www.cs.cmu.edu/~fp/papers/pldi98dml.pdf
