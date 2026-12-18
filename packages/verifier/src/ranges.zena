@@ -31,9 +31,9 @@ import {calleeIn} from './translate.zena';
 import {SiteKind, Sites, WriteBounds, fieldOf, globalOf} from './writes.zena';
 
 let I32_MAX: i64 = 2147483647;
-let I32_MIN: i64 = -I32_MAX - 1;
+let I32_MIN = -I32_MAX - 1;
 let I64_MAX: i64 = 9223372036854775807;
-let I64_MIN: i64 = -I64_MAX - 1;
+let I64_MIN = -I64_MAX - 1;
 /** A bound below which the sum of two bounds cannot overflow an `i64`. */
 let HALF: i64 = 4611686018427387904;
 
@@ -53,14 +53,14 @@ final class Range(lo: i64, hi: i64)
 /** `lower <= upper` between two values, or `lower < upper` when strict. */
 final class Ordering(lower: i32, upper: i32, isStrict: boolean)
 
-function orderKey(lower: i32, upper: i32): i64 {
+function orderKey(lower: i32, upper: i32) {
   return (lower as i64) * VALUE_SPAN + (upper as i64);
 }
 
 /** A test at the start of a function that throws before the function has called or assigned anything. */
 final class EntryGuard(check: i32, target: i32)
 
-function isCastOf(op: IrOp): boolean {
+function isCastOf(op: IrOp) {
   return op == IrOp.ref_as_non_null || op == IrOp.ref_cast;
 }
 
@@ -99,7 +99,7 @@ function getterRead(body: IrBody): i32 {
 }
 
 /** Whether a block ends by throwing. */
-function throwsAtEnd(body: IrBody, block: i32): boolean {
+function throwsAtEnd(body: IrBody, block: i32) {
   let insts = body.blocks[block].insts;
   return insts.length > 0 && body.op(insts[insts.length - 1]) == IrOp.throw;
 }
@@ -109,7 +109,7 @@ function throwsAtEnd(body: IrBody, block: i32): boolean {
  * that may change something, or assigned anything. `checks` has the
  * `br_if`s that are clause checks, which are no guards.
  */
-function entryGuards(body: IrBody, checks: HashSet<i32>, bounds: WriteBounds | null): GrowableArray<EntryGuard> {
+function entryGuards(body: IrBody, checks: HashSet<i32>, bounds: WriteBounds | null) {
   let guards = new GrowableArray<EntryGuard>();
   let seen = new HashSet<i32>();
   let pending = new GrowableArray<i32>();
@@ -165,11 +165,11 @@ function entryGuards(body: IrBody, checks: HashSet<i32>, bounds: WriteBounds | n
   return guards;
 }
 
-function minOf(a: i64, b: i64): i64 {
+function minOf(a: i64, b: i64) {
   return if (a < b) a else b;
 }
 
-function maxOf(a: i64, b: i64): i64 {
+function maxOf(a: i64, b: i64) {
   return if (a > b) a else b;
 }
 
@@ -183,11 +183,11 @@ function widthOf(type: ValType | null): i32 {
   return 0;
 }
 
-function fullRange(width: i32): Range {
+function fullRange(width: i32) {
   return if (width == 32) new Range(I32_MIN, I32_MAX) else new Range(I64_MIN, I64_MAX);
 }
 
-function joinRanges(a: Range, b: Range): Range {
+function joinRanges(a: Range, b: Range) {
   return new Range(minOf(a.lo, b.lo), maxOf(a.hi, b.hi));
 }
 
@@ -199,22 +199,22 @@ function meetRanges(a: Range, b: Range): Range | null {
 }
 
 /** `value - 1`, or the value where that would overflow. */
-function below(value: i64): i64 {
+function below(value: i64) {
   return if (value == I64_MIN) value else value - 1;
 }
 
 /** `value + 1`, or the value where that would overflow. */
-function above(value: i64): i64 {
+function above(value: i64) {
   return if (value == I64_MAX) value else value + 1;
 }
 
 /** Whether both bounds are small enough to add or subtract two such ranges in an `i64`. */
-function isSmall(range: Range): boolean {
+function isSmall(range: Range) {
   return range.lo > -HALF && range.hi < HALF;
 }
 
 /** The range of a result in a type of the width: the range itself, or every value when it wraps. */
-function fitted(lo: i64, hi: i64, width: i32): Range {
+function fitted(lo: i64, hi: i64, width: i32) {
   let full = fullRange(width);
   return if (lo < full.lo || hi > full.hi) full else new Range(lo, hi);
 }
@@ -231,7 +231,7 @@ enum Order {
 }
 
 /** The order a signed comparison tests, or `Order.None`. */
-function signedOrder(op: IrOp): Order {
+function signedOrder(op: IrOp) {
   if (op == IrOp.i32_lt_s || op == IrOp.i64_lt_s) {
     return Order.Less;
   }
@@ -254,7 +254,7 @@ function signedOrder(op: IrOp): Order {
 }
 
 /** The order an unsigned comparison tests, or `Order.None`. */
-function unsignedOrder(op: IrOp): Order {
+function unsignedOrder(op: IrOp) {
   if (op == IrOp.i32_lt_u || op == IrOp.i64_lt_u) {
     return Order.Less;
   }
@@ -271,7 +271,7 @@ function unsignedOrder(op: IrOp): Order {
 }
 
 /** The order that holds when the given one does not. */
-function opposite(order: Order): Order {
+function opposite(order: Order) {
   if (order == Order.Less) {
     return Order.GreaterOrEqual;
   }
@@ -323,38 +323,32 @@ function decide(order: Order, x: Range, y: Range): i32 {
 /** What is known at one place in a body, beyond each value's own range. */
 final class Facts {
   /** By value: a range narrower than the value's own. */
-  ranges: HashMap<i32, Range>;
+  ranges: HashMap<i32, Range> = new HashMap<i32, Range>();
   /**
    * By field, then by the object: the value the field holds. A field's
    * key is its number in the analysis, doubled, plus one for a field
    * that can be assigned.
    */
-  fields: HashMap<i32, HashMap<i32, i32>>;
+  fields: HashMap<i32, HashMap<i32, i32>> = new HashMap<i32, HashMap<i32, i32>>();
   /**
    * By a call's callee and arguments: the value an earlier call with
    * them gave, for a callee that changes nothing, while nothing the
    * callee may read has been assigned.
    */
-  calls: HashMap<String, i32>;
+  calls: HashMap<String, i32> = new HashMap<String, i32>();
   /**
    * The values that are not zero, where a range cannot say so: a test
    * of a call's result leaves every `i32` but 0.
    */
-  nonZero: HashSet<i32>;
+  nonZero: HashSet<i32> = new HashSet<i32>();
   /**
    * The orders known between two values, by `orderKey`. A value never
    * changes, so no assignment takes an order away.
    */
-  orders: HashMap<i64, Ordering>;
+  orders: HashMap<i64, Ordering> = new HashMap<i64, Ordering>();
   /** Whether no path to here assigned anything or called a function that may. */
   var atEntry = true;
 
-  new()
-    : ranges = new HashMap<i32, Range>(),
-      fields = new HashMap<i32, HashMap<i32, i32>>(),
-      calls = new HashMap<String, i32>(),
-      nonZero = new HashSet<i32>(),
-      orders = new HashMap<i64, Ordering>();
 
   /** Keeps `lower <= upper`, or `lower < upper` when strict. */
   order(lower: i32, upper: i32, isStrict: boolean): void {
@@ -570,13 +564,13 @@ export final class RangeAnalysis {
   #calleeNumbers = new HashMap<WasmFunction, i32>();
   #sites: Sites;
   /** By `br_if`: the clause check it is. */
-  #checks: HashMap<i32, IrClauseCheck>;
+  #checks: HashMap<i32, IrClauseCheck> = new HashMap<i32, IrClauseCheck>();
   /** By instruction: whether it computes the condition of a clause that not every build runs. */
   #isUnrun: FixedArray<boolean>;
   /** By block: whether it only reports a failed clause. */
   #isFailure: FixedArray<boolean>;
   /** The blocks that can run, each after the blocks that enter it except around a loop. */
-  #order: GrowableArray<i32>;
+  #order: GrowableArray<i32> = new GrowableArray<i32>();
   /** By block: its place in `#order`, or -1 for a block that cannot run. */
   #position: FixedArray<i32>;
   #edgesOut: FixedArray<GrowableArray<Edge>>;
@@ -588,14 +582,14 @@ export final class RangeAnalysis {
   /** By value: how many times its range grew. */
   #grew: FixedArray<i32>;
   /** By `br_if` of a clause check: whether the last pass found it decided. */
-  #decided: HashMap<i32, boolean>;
+  #decided: HashMap<i32, boolean> = new HashMap<i32, boolean>();
   /** The fields the body reads and assigns, each at its number. */
   #fieldList = new GrowableArray<WasmField>();
   var #changed = false;
   var #isReporting = false;
   /** Whether the ranges stopped changing within the limit of passes. */
   var isSettled = false;
-  verdicts: GrowableArray<RangeVerdict>;
+  verdicts: GrowableArray<RangeVerdict> = new GrowableArray<RangeVerdict>();
   /** What the pass found for the entry guards of the callees, at each call. */
   guards = new GrowableArray<GuardVerdict>();
   /** How many clause checks say what a refinement type's value has, which the pass supposes. */
@@ -607,27 +601,20 @@ export final class RangeAnalysis {
 
   new(
     body: IrBody,
-    bodies: HashMap<WasmFunction, IrBody> | null = null,
-    bounds: WriteBounds | null = null,
-    outer: Outer | null = null
+    this.#bodies = null,
+    this.#bounds = null,
+    this.#outer = null
   )
     : #body = body,
-      #bodies = bodies,
-      #bounds = bounds,
-      #outer = outer,
       #sites = new Sites(body),
-      #checks = new HashMap<i32, IrClauseCheck>(),
       #isUnrun = new FixedArray<boolean>(body.instCount(), false),
       #isFailure = new FixedArray<boolean>(body.blocks.length, false),
-      #order = new GrowableArray<i32>(),
       #position = new FixedArray<i32>(body.blocks.length, -1),
       #edgesOut = new FixedArray<GrowableArray<Edge>>(body.blocks.length, new GrowableArray<Edge>()),
       #edgesIn = new FixedArray<GrowableArray<Edge>>(body.blocks.length, new GrowableArray<Edge>()),
       #own = new FixedArray<Range | null>(body.instCount(), null),
       #same = new FixedArray<i32>(body.instCount(), 0),
-      #grew = new FixedArray<i32>(body.instCount(), 0),
-      #decided = new HashMap<i32, boolean>(),
-      verdicts = new GrowableArray<RangeVerdict>()
+      #grew = new FixedArray<i32>(body.instCount(), 0)
   {
     for (var value = 0; value < body.instCount(); value += 1) {
       this.#same[value] = value;
@@ -1421,8 +1408,9 @@ export final class RangeAnalysis {
       }
       // Another reference may be the same object, so every object's
       // value of the field is forgotten.
-      let held = new HashMap<i32, i32>();
-      held[this.#objectOf(body.extra[body.a[inst]])] = this.#canonical(body.extra[body.a[inst] + 1]);
+      let held: HashMap<i32, i32> = {
+        this.#objectOf(body.extra[body.a[inst]]) => this.#canonical(body.extra[body.a[inst] + 1]),
+      };
       facts.fields[this.#fieldKey(field)] = held;
       facts.calls.clear();
       facts.atEntry = false;
@@ -1552,8 +1540,7 @@ export final class RangeAnalysis {
         held[object] = inst;
       }
     } else {
-      let held = new HashMap<i32, i32>();
-      held[object] = inst;
+      let held: HashMap<i32, i32> = {object => inst};
       facts.fields[LENGTH_KEY] = held;
     }
     let outer = this.#outer;
@@ -1620,8 +1607,7 @@ export final class RangeAnalysis {
         held[object] = inst;
       }
     } else {
-      let held = new HashMap<i32, i32>();
-      held[object] = inst;
+      let held: HashMap<i32, i32> = {object => inst};
       facts.fields[fieldKey] = held;
     }
     // In a callee whose `requires` is asked about, a field of an
