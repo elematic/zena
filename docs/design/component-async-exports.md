@@ -499,19 +499,19 @@ async func()` is the entry itself — the wrapper synthesizer skips
     around that promise, shifting every core module, instance and
     function index past the shim; a component with no provided
     resource is emitted byte for byte as before. The wrapper's
-    `<resource>__dtor(rep)` frees the table slot for reuse and adopts and
-    disposes the instance: the class behind a provided resource is a
-    `resource class` (#1749), stored in the table as `Unmanaged<R> | null`,
-    registered from `Own<R>` via `disown`, borrowed for `borrow<r>` parameters
-    via `withBorrow`, and taken back for `own<r>` parameters as `Own<R>` via
-    `adopt`. The `gfx-surface` consumer drops a spare handle and reads back the
-    count the provider's `dispose` kept.
+    `<resource>__dtor(rep)` frees the table slot for reuse and disposes the
+    instance: the class behind a provided resource is a `resource class`
+    (#1749) stored in a `ResourceTable<R>` (which encapsulates `Unmanaged<R>`
+    internally), inserted from `Own<R>`, borrowed for `self` and `borrow<r>`
+    parameters via `withBorrow`, and taken back for `own<r>` parameters as
+    `Own<R>` via `take`. The `gfx-surface` consumer drops a spare handle and
+    reads back the count the provider's `dispose` kept.
 15. An own of the program's resource arriving as a parameter: the
     caller giving the instance up. The wrapper reads the
     representation back with `resource.rep`, takes the instance out
-    of the table, drops the handle, and hands the program `Own<R>` via
-    `adopt`. The drop reaches the destructor, which finds the slot
-    already cleared and disposes nothing — the program owns the
-    instance now, and disposing or disowning it is the program's call. The
-    `gfx-surface` consumer hands a surface to a static `adopt` (which disowns
-    and retains it) and checks the dispose count stayed where it was.
+    of the `ResourceTable`, drops the handle, and hands the program `Own<R>`.
+    The drop reaches the destructor, which finds the slot already cleared and
+    disposes nothing — the program owns the instance now, and disposing or
+    storing it is the program's call. The `gfx-surface` consumer hands a
+    surface to a static `adopt` (which inserts it into a `ResourceTable`) and
+    checks the dispose count stayed where it was.
