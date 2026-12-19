@@ -327,7 +327,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
 
         let host_engine = crate::engine::shared_component_engine(false)?;
-        let other_engine = crate::engine::shared_component_engine(true)?;
+        let other_engine = crate::engine::interruptible_component_engine(false)?;
         let valid_cwasm = host_engine.precompile_component(b"(component)")?;
         let incompatible_cwasm = other_engine.precompile_component(b"(component)")?;
 
@@ -373,7 +373,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
 
         let host_engine = crate::engine::shared_component_engine(false)?;
-        let other_engine = crate::engine::shared_component_engine(true)?;
+        let other_engine = crate::engine::interruptible_component_engine(false)?;
         let valid_cwasm = host_engine.precompile_module(b"(module)")?;
         let incompatible_cwasm = other_engine.precompile_module(b"(module)")?;
 

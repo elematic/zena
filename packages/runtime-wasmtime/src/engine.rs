@@ -24,22 +24,38 @@ pub const DEFAULT_ASYNC_STACK_SIZE: usize = 8 * 1024 * 1024;
 /// docs/design/tail-calls.md). Since wasmtime 48 all four are on by
 /// default, so the only proposal enabled here is wide arithmetic, which the
 /// compiler emits under ZENA_WIDE_ARITHMETIC=1 and wasmtime still treats as
-/// opt-in. Backtrace details and inlining are off by default and turned on
-/// here too. All engines that share cwasm artifacts must agree on these
-/// settings: wasmtime refuses to deserialize a cwasm whose compile-affecting
-/// flags differ, and the fallback is a silent multi-second in-process
+/// opt-in. Backtrace details are off by default and turned on here too.
+/// Cranelift's module-level inliner (`Inlining::Yes`) is left off by
+/// default because Wasmtime's `compile_with_inlining` materializes CLIF
+/// IR and a `CompilerContext` for every function in the module before
+/// lowering (bytecodealliance/wasmtime#15595, #13254), peaking at ~9 GiB
+/// RSS when precompiling the CLI module versus ~490 MiB with
+/// `Inlining::No` while only saving ~6% runtime on self-compilation.
+/// All engines that share cwasm artifacts must agree on these settings:
+/// wasmtime refuses to deserialize a cwasm whose compile-affecting flags
+/// differ, and the fallback is a silent multi-second in-process
 /// recompile.
 ///
-/// `debug` turns off Cranelift's inlining so backtraces name the function
+/// `debug` keeps Cranelift's inlining off even if
+/// `ZENA_CRANELIFT_INLINING=1` is set, so backtraces name the function
 /// that trapped; [`crate::cache`] keeps debug and release cwasm files
 /// apart.
 ///
-/// Two environment variables adjust the result: ZENA_PROFILE enables the
-/// perf-map profiler, and ZENA_GC picks the collector (see
-/// [`apply_gc_config`]).
+/// Environment variables that adjust the result: `ZENA_PROFILE` enables
+/// the perf-map profiler, `ZENA_GC` picks the collector (see
+/// [`apply_gc_config`]), and `ZENA_CRANELIFT_INLINING=1` opts into
+/// Cranelift's inliner for non-debug engines.
 pub fn config(debug: bool) -> Config {
     let mut config = Config::new();
-    config.compiler_inlining(if debug { Inlining::No } else { Inlining::Yes });
+    let inlining = if !debug
+        && std::env::var("ZENA_CRANELIFT_INLINING")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        Inlining::Yes
+    } else {
+        Inlining::No
+    };
+    config.compiler_inlining(inlining);
     config.wasm_wide_arithmetic(true);
     config.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
     config.max_wasm_stack(DEFAULT_MAX_WASM_STACK);
@@ -272,8 +288,10 @@ mod tests {
         assert_eq!(DEFAULT_MAX_WASM_STACK, 4 * 1024 * 1024);
         assert_eq!(DEFAULT_ASYNC_STACK_SIZE, 8 * 1024 * 1024);
         assert!(DEFAULT_MAX_WASM_STACK < DEFAULT_ASYNC_STACK_SIZE);
-        Engine::new(&config(false))?;
-        Engine::new(&config(true))?;
+        let release = Engine::new(&config(false))?;
+        let debug = Engine::new(&config(true))?;
+        assert_eq!(release.get_compiler_inlining(), Inlining::No);
+        assert_eq!(debug.get_compiler_inlining(), Inlining::No);
         Engine::new(&component_config(false))?;
         Engine::new(&component_config(true))?;
         Ok(())

@@ -23,8 +23,9 @@ browser against Firefox Nightly's native Component Model JS-API prototype.
   counter with `data-state` attributes, adds list items, counts children with
   `getChildElementCount()`, and removes nodes via `getFirstElementChild()` /
   `remove()`.
-- **`hello-dom-native/`** — Zero-shim variant using world-level resources,
-  `get()`/`set()` accessors, and `@external-id` directly against `globalThis`.
+- **`hello-dom-native/`** — Zero-shim variant using `wasm:js/global`,
+  `wasm:js/scope`, `get()`/`set()` accessors, and `@external-id` directly
+  against `globalThis`.
 - **`hello-dom-zero-js/`** — Minimal zero-JavaScript Hello DOM loaded directly
   via `<script type="module" src="./hello-dom-zero-js.wasm">`, using
   `wasm:js/global`, `get()`/`set()`, `@external-id`, and `wasm:js/init`.
@@ -60,9 +61,10 @@ From the repository root:
   examples/web-components/dom-app/dom-app.zena \
   -o examples/web-components/dom-app/dom-app.wasm
 
-# 4. Zero-shim Hello DOM (world-level get/set + @external-id)
+# 4. Zero-shim Hello DOM (wasm:js/global + get/set + @external-id)
 ./target/release/zena -O 2 build -t component \
-  --wit examples/web-components/web.wit --world hello-dom-native \
+  --wit examples/web-components/hello-dom-native/hello-dom-native.wit \
+  --world hello-dom-native \
   examples/web-components/hello-dom-native/hello-dom-native.zena \
   -o examples/web-components/hello-dom-native/hello-dom-native.wasm
 
