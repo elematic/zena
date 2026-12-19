@@ -1343,6 +1343,31 @@ One combination does not make sense: a `static requires` together with
 a guard. A `static` clause is proved at every call, so the guard after
 it can never fire. This is Meyer's non-redundancy principle.
 
+Zena steers expected, recoverable failures away from exceptions and
+toward return values (`inline (true, T) | (false, _)`, `Option<T>` and
+`Result<T, E>`). That gives a clear split between two kinds of failure:
+
+| Failure kind                  | Zena idiom                                                    | Examples                                                   |
+| :---------------------------- | :------------------------------------------------------------ | :--------------------------------------------------------- |
+| Expected, recoverable failure | `inline (true, T) \| (false, _)`, `Option<T>`, `Result<T, E>` | `map.get(k)`, `arr.get(i)`, `arr.tryPop()`, `parsePort(s)` |
+| Precondition violation (bug)  | Unmarked `requires`, throwing `ContractError` if violated     | `map[k]`, `arr[i]`, `arr.pop()`                            |
+
+`Map` already follows this two-method pattern: `map.get(k)` returns an
+inline tuple when a key may be missing, and `map[k]` has a
+precondition that the key is present. Giving `GrowableArray` the same
+pair — `arr.get(i)` and `arr.tryPop()` for expected absence alongside
+`arr[i]` and `arr.pop()` with unmarked `requires` — keeps normal error
+handling free of exceptions while keeping hot loops and known-valid
+accesses ergonomic.
+
+Because a failed `requires` is a programmer mistake rather than an
+expected error that callers catch by exception subclass, `ContractError`
+with a clear diagnostic message is the right error for most
+preconditions. Many of the standard library's 317 existing `throw new`
+statements are preconditions that can become ordinary `requires`
+clauses throwing `ContractError` (or fallible methods returning a
+`Result` or inline tuple).
+
 Treating an arbitrary leading `if (…) throw …` guard as a precondition
 has a real trap. In [verifier.md](verifier.md), a call that can reach
 a failed precondition is reported as a compile error under `--verify`.
@@ -1351,22 +1376,18 @@ input as part of its normal behaviour, and callers expect to catch it.
 If the compiler guesses which `if (…) throw` guards are contracts, it
 will misclassify expected errors as bugs.
 
-Two cleaner mechanisms cover the standard library's 317 existing
-`throw new` statements without guessing:
+So body guards and preconditions stay separate:
 
-- **Let `requires` name its error** (for example,
-  `requires (index >= 0 && index < this.length) else throw new IndexOutOfBoundsError(index, this.length)`,
-  exact syntax open). That puts the precondition in the signature,
-  keeps the library's own error class, and works across package
-  boundaries under the rule that only contracts cross a package
-  boundary ([Packages](#packages)).
-- **Optimize plain guards after inlining without reclassifying them.**
-  For existing `if (…) throw` guards that have not been rewritten as
-  clauses — or that represent expected errors rather than contracts —
-  value analysis and dead-branch elimination after inlining still
-  delete the unreachable `throw` when the caller's facts show the
-  condition cannot fail. No contract semantics are inferred from a
-  body.
+- **Preconditions are written as `requires` clauses**, throwing
+  `ContractError` by default. Where a library genuinely needs a
+  specific error class (such as `IndexOutOfBoundsError`), an optional
+  `else throw` form on `requires` (`requires (cond) else throw …`,
+  exact syntax open) puts the precondition in the signature so it
+  crosses package boundaries cleanly ([Packages](#packages)).
+- **Plain `if (…) throw` guards stay body code.** Value analysis and
+  dead-branch elimination after inlining still delete an unreachable
+  guard when a caller's facts prove it cannot fire, without guessing
+  that the guard is a contract.
 
 ## Rules and the solver in one program
 
@@ -1417,7 +1438,7 @@ without falling back to a run-time `as` cast.
 
 ### The verification ramp
 
-Together, these mechanisms give a package four levels of assurance
+Together, these mechanisms give a package five levels of assurance
 over one syntax and one IR, with no dialect split between packages:
 
 1. **Plain Zena.** Ordinary types and null narrowing. Fast builds, no
@@ -1426,15 +1447,37 @@ over one syntax and one IR, with no dialect split between packages:
    `ensures`, `invariant` and `where` types. Builds stay fast and
    never invoke the solver; checks run explicitly at run time, and
    value analysis deletes the checks it proves for free.
-3. **Whole-package or whole-program verification (`--verify`).** Run
+3. **Best-effort solver verification (`--verify`).** Run
    `zena check --verify` in CI or `zena build --verify` for release
    builds. The solver checks unmarked and `debug` clauses, reports
    provably failing calls at compile time, and removes additional
-   run-time checks.
-4. **Solver-enforced functional correctness (`static`).** Add `static`
-   clauses, `static assert` and lemmas where key properties must never
-   regress. Proofs are cached locally and shipped in package proof
-   records so downstream consumers do not pay to re-prove them.
+   run-time checks. Unproved checks remain as run-time checks.
+4. **Zero-runtime-error verification (`--verify=strict`, SPARK
+   Silver).** A package that wants the toolchain to prove away every
+   run-time contract and bounds failure turns on strict verification
+   (via `--verify=strict` or a manifest verification policy). Language
+   semantics stay identical — `arr[i]` and `arr.pop()` work the same
+   way for every consumer — while the verification gate fails if any
+   unmarked `requires` call, any explicit `as` cast, or any trap (raw
+   array bounds, division by zero) in that package remains unproved.
+   At untrusted input boundaries, code validates with non-throwing
+   `is` tests and returns `Option` or `Result`, leaving zero throwing
+   checks:
+
+   ```zena
+   function parsePort(n: i32): inline Result<Port, ParseError> {
+     if (n is Port) {
+       return ok(n); // proved Port, zero throws, zero `as` casts
+     }
+     return err(new ParseError('port out of range'));
+   }
+   ```
+
+5. **Solver-enforced functional correctness (`static`, SPARK Gold).**
+   Add `static` clauses, `static assert` and lemmas where key
+   properties must never regress. Proofs are cached locally and
+   shipped in package proof records so downstream consumers do not pay
+   to re-prove them.
 
 ### A build without the solver, and one with it
 
@@ -1567,7 +1610,12 @@ Four rules are behind the table.
   A clause shown to fail is reported at compile time instead of when
   the program runs, and a proved clause or cast loses its check. On
   `zena check` it also writes the proof record. It means the same
-  thing on both commands.
+  thing on both commands. Adding **`--verify=strict`** (or a matching
+  manifest verification policy, exact flag spelling open) tightens
+  this into a zero-runtime-error gate (SPARK Silver): verification
+  fails if any unmarked `requires` call, explicit `as` cast, or trap
+  in the package remains unproved, without changing language semantics
+  for unverified consumers.
 - **`--trust-static` (name open) keeps the edit loop fast.** When an
   author is iterating inside a package with `static` clauses, this
   flag skips the solver on uncached `static` clauses, assumes them for
@@ -1662,8 +1710,8 @@ for the standard library today, with no clause added. In a caller, a
 counted loop over a `GrowableArray` is shown never to trip the index
 operator's guard. After inlining, the optimizer can delete that dead
 guard even without treating it as a contract; exposing the condition
-as a cross-package contract uses an explicit error-naming `requires`
-clause ([Failure of a precondition](#failure-of-a-precondition)).
+as a cross-package contract uses a `requires` clause
+([Failure of a precondition](#failure-of-a-precondition)).
 Inside the class, none of its own array accesses is shown in bounds,
 because the invariant `#length <= #buffer.length` is stated nowhere.
 Proving the standard library starts with stating such invariants.
@@ -2150,38 +2198,40 @@ States below distinguish what is already **Decided** in existing
 design documents from what this document puts forward as **Proposed**
 or leaves **Open**.
 
-| Question                                                                       | State                                                     |
-| :----------------------------------------------------------------------------- | :-------------------------------------------------------- |
-| Only contracts cross a package boundary                                        | Decided ([verifier.md](verifier.md))                      |
-| A tool writes found facts into the source as clauses                           | Decided, not built ([verifier.md](verifier.md))           |
-| Lower to what is known, and refine when the program is known                   | Decided in principle; [ir.md](ir.md) plans most of it     |
-| Every stage that makes or refines ZIR is called lowering                       | Proposed; [ir.md](ir.md) still says "link"                |
-| A control-flow skeleton from syntax, shared by checker and lowering            | Proposed, not designed                                    |
-| `pop()` on an empty array is a failed precondition                             | Proposed                                                  |
-| Generic inference takes the base type when arguments mix the two               | Proposed                                                  |
-| The pass of fixed rules is called value analysis                               | Proposed                                                  |
-| Explicit refinement checks everywhere (no silent checks, no `strict` dialect)  | Proposed                                                  |
-| Small specified flow-rule set for refinements; full value analysis optimizes   | Proposed                                                  |
-| Plain refinements are structural; `distinct type` adds a nominal barrier       | Proposed                                                  |
-| String prefix/suffix flow rules and template literal types                     | Open                                                      |
-| Solver-proved `static assert` supplies facts to flow rules and value analysis  | Proposed                                                  |
-| Published proof records key on source/semantic hashes, toolchain as metadata   | Proposed                                                  |
-| A build trusts a proof record that ships with a package                        | Proposed                                                  |
-| A command that runs a package's recorded proofs again                          | Open                                                      |
-| Public preconditions default to unmarked `requires`; `static` only when needed | Proposed                                                  |
-| A guard matching a runnable `static requires` always satisfies it              | Proposed; the set of conditions is not written            |
-| Narrower guards are not promised for `static requires`                         | Proposed; check removal for narrower guards may only grow |
-| `zena check` asks the solver about `static` clauses, as a build does           | Proposed                                                  |
-| `--verify` on `zena check` and `zena build`; no separate `zena verify`         | Proposed                                                  |
-| Fast development flag (`--trust-static` / `--no-verify`) skips solver          | Proposed; flag name is open                               |
-| Preconditions with a custom error use explicit `requires … else throw …`       | Proposed; syntax is open                                  |
-| Plain entry guards are optimized after inlining, never treated as contracts    | Proposed                                                  |
-| A `var` takes the base type, with facts tracked per point                      | Open                                                      |
-| A build removes a check that a recorded proof covers                           | Open                                                      |
-| A getter that only returns a field is read as the field elsewhere              | Open; the prototype does it                               |
-| How a class invariant between two fields is stated for the pass                | Open                                                      |
-| The name of the type: `NonNegative`, `Natural` or `Index`                      | Open                                                      |
-| Where the specified flow rules are documented                                  | Open                                                      |
+| Question                                                                          | State                                                     |
+| :-------------------------------------------------------------------------------- | :-------------------------------------------------------- |
+| Only contracts cross a package boundary                                           | Decided ([verifier.md](verifier.md))                      |
+| A tool writes found facts into the source as clauses                              | Decided, not built ([verifier.md](verifier.md))           |
+| Lower to what is known, and refine when the program is known                      | Decided in principle; [ir.md](ir.md) plans most of it     |
+| Every stage that makes or refines ZIR is called lowering                          | Proposed; [ir.md](ir.md) still says "link"                |
+| A control-flow skeleton from syntax, shared by checker and lowering               | Proposed, not designed                                    |
+| `pop()` on an empty array is a failed precondition                                | Proposed                                                  |
+| Generic inference takes the base type when arguments mix the two                  | Proposed                                                  |
+| The pass of fixed rules is called value analysis                                  | Proposed                                                  |
+| Explicit refinement checks everywhere (no silent checks, no `strict` dialect)     | Proposed                                                  |
+| Small specified flow-rule set for refinements; full value analysis optimizes      | Proposed                                                  |
+| Plain refinements are structural; `distinct type` adds a nominal barrier          | Proposed                                                  |
+| String prefix/suffix flow rules and template literal types                        | Open                                                      |
+| Solver-proved `static assert` supplies facts to flow rules and value analysis     | Proposed                                                  |
+| Published proof records key on source/semantic hashes, toolchain as metadata      | Proposed                                                  |
+| A build trusts a proof record that ships with a package                           | Proposed                                                  |
+| A command that runs a package's recorded proofs again                             | Open                                                      |
+| Public preconditions default to unmarked `requires`; `static` only when needed    | Proposed                                                  |
+| A guard matching a runnable `static requires` always satisfies it                 | Proposed; the set of conditions is not written            |
+| Narrower guards are not promised for `static requires`                            | Proposed; check removal for narrower guards may only grow |
+| `zena check` asks the solver about `static` clauses, as a build does              | Proposed                                                  |
+| `--verify` on `zena check` and `zena build`; no separate `zena verify`            | Proposed                                                  |
+| Strict verification gate (`--verify=strict`, SPARK Silver) bans unproved checks   | Proposed; flag/manifest spelling is open                  |
+| Fast development flag (`--trust-static` / `--no-verify`) skips solver             | Proposed; flag name is open                               |
+| Expected failures use `Result`/`Option`/tuples; `requires` throws `ContractError` | Proposed                                                  |
+| Optional `requires … else throw …` when a custom error class is needed            | Open                                                      |
+| Plain entry guards are optimized after inlining, never treated as contracts       | Proposed                                                  |
+| A `var` takes the base type, with facts tracked per point                         | Open                                                      |
+| A build removes a check that a recorded proof covers                              | Open                                                      |
+| A getter that only returns a field is read as the field elsewhere                 | Open; the prototype does it                               |
+| How a class invariant between two fields is stated for the pass                   | Open                                                      |
+| The name of the type: `NonNegative`, `Natural` or `Index`                         | Open                                                      |
+| Where the specified flow rules are documented                                     | Open                                                      |
 
 ## Documents affected
 
@@ -2194,11 +2244,13 @@ or leaves **Open**.
   not built; the prototype and its rules belong there, with how
   `static assert` feeds facts back into flow rules and value analysis.
   "Builds" gains value analysis in every build, source-hashed proof
-  records, the fast solver-bypass flag, and how `zena check`,
-  `zena build` and `--verify` divide the work.
-- [contracts.md](contracts.md): explicit error-naming syntax for
-  `requires`, and guidance that public preconditions default to
-  unmarked `requires`.
+  records, the fast solver-bypass flag, the strict verification gate
+  (`--verify=strict`), and how `zena check`, `zena build` and
+  `--verify` divide the work.
+- [contracts.md](contracts.md): expected failures (`Result`/`Option`/
+  inline tuples) versus preconditions (`ContractError`), optional
+  error-naming syntax for `requires`, and guidance that public
+  preconditions default to unmarked `requires`.
 - [ir.md](ir.md): clause and fact records in template ZIR, fact passes
   between the two lowerings, proof results in the cache, and the name
   of the whole-program phase.
