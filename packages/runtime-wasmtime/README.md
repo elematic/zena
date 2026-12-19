@@ -115,8 +115,10 @@ duplicates:
   needs: the Component Model with its async ABI on, plus the proposals
   Zena relies on (GC, exception handling, typed function references,
   tail calls — on by default since wasmtime 48 — and wide arithmetic,
-  still opt-in), backtrace details and inlining, and the ZENA_GC and
-  ZENA_PROFILE environment switches. `reserve_gc_heap` grows a store's
+  still opt-in), backtrace details, and the `ZENA_GC`, `ZENA_PROFILE`,
+  and `ZENA_CRANELIFT_INLINING` environment switches (Cranelift
+  inlining defaults to off to avoid Wasmtime's multi-gigabyte
+  precompile RSS spike; set `ZENA_CRANELIFT_INLINING=1` to opt in). `reserve_gc_heap` grows a store's
   GC heap by ZENA_GC_RESERVE_MB before a program runs in it, and
   `reserve_gc_heap_or` takes the reserve to use when the variable is
   not set, which is how the store that compiles gets one
