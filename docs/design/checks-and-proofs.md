@@ -820,13 +820,17 @@ work.
    would cover strings, and would also fold a call such as
    `equal(1, 1)` to its answer.
 3. **A summary made for the kind of value.** For strings the known
-   summaries are a constant, a known prefix or suffix, the set of
-   characters that may occur, and a regular expression
-   ([Costantini, Ferrara and Cortesi][string-domains]). With a prefix
-   summary the pass would know that `'/' + name` is an
-   `AbsolutePath`. TypeScript has this one in its type system: the
-   template literal type `` `/${string}` `` is the strings that start
-   with `/` ([Template literal types][ts-template]).
+   summaries are a constant, a known prefix or suffix, minimum length,
+   the set of characters that may occur, and a regular expression
+   ([Costantini, Ferrara and Cortesi][string-domains]). A small rule
+   tracking constant prefixes, suffixes and minimum length across
+   concatenation and template literals is simple enough to include in
+   the specified flow rules: `'/' + name` and `` `/${dir}/${file}` ``
+   then satisfy `AbsolutePath` with no cast and no solver. TypeScript
+   expresses the same kind of string shape directly in its type system
+   with template literal types such as `` `/${string}` ``
+   ([Template literal types][ts-template]), which are useful on their
+   own and pair naturally with string refinements in Zena.
 
 Where no summary reaches, the fact comes from a signature. A function
 `join(base: AbsolutePath, part: String): AbsolutePath` says that its
@@ -1148,22 +1152,51 @@ Zena:
   the same source line means "run a hidden check" in one package and
   "compile error" in another.
 
-### Preserving nominality
+### Structural refinements and `distinct` domains
 
-[refinement-types.md](refinement-types.md) makes refinement types
-nominal: two unrelated refinement declarations over the same base type
-are distinct types. Flow-proved conversion must preserve that rule.
+Programs use types over a base such as `i32` for two different
+purposes: mathematical constraints (`Positive`, `NonNegative`, `Even`)
+and domain barriers (`Port` versus `UserId`). Separating those two
+concerns makes `distinct` and `where` orthogonal:
 
-Suppose a program declares both `type Port = i32 where (self > 0 &&
-self < 65536)` and `type UserId = i32 where (self > 0)`. Every `Port`
-value happens to satisfy `self > 0`. Even so, passing a `Port` to
-`deleteUser(id: UserId)` must remain a compile error. Flow-proved
-conversion applies only when converting from a refinement's declared
-base type (such as `i32` to `Port`, or `Port` to `SmallPort` when
-`type SmallPort = Port where (self < 1024)`). Crossing between two
-unrelated refinement types of the same base always requires an
-explicit cast (and `distinct type` separates domains at the base type
-as well).
+```zena
+// Plain refinements are structural constraints over their base type:
+type NonNegative = i32 where (self >= 0);
+type Positive = i32 where (self > 0);
+type PositiveEven = i32 where (self > 0 && self % 2 == 0);
+
+// Domain barriers use `distinct`:
+distinct type Port = i32 where (self > 0 && self < 65536);
+distinct type UserId = i32 where (self > 0);
+```
+
+- **Plain `where` refinements are structural.** Any value of the base
+  type whose known facts prove the target predicate is accepted,
+  including a value of another refinement over the same base. A
+  `Positive` passes where a `NonNegative` is expected, even if the two
+  types are declared in different packages. A `PositiveEven` passes to
+  both `Positive` and `Even` by splitting `&&`, so refinements can
+  overlap in a graph rather than only forming a single-parent tree.
+- **`distinct type` provides nominal separation.** Because `Port` and
+  `UserId` are distinct types, passing a `Port` to
+  `deleteUser(id: UserId)` is a compile error even though every `Port`
+  is greater than zero, and passing `xs.length` (`NonNegative`) to
+  `connect(port: Port)` is a compile error too.
+- **Non-obvious relationships.** Fixed flow rules cannot infer
+  semantic implications between unrelated predicates (such as
+  `isPrime(n)` implying `n >= 2`, or `startsWith('/')` implying
+  `length > 0` without a string rule). Three paths cover those cases:
+  1. Declare one refinement on top of another:
+     `type AbsolutePath = NonEmptyString where (self.startsWith('/'))`.
+     Then `AbsolutePath` is a `NonEmptyString` by declaration, with no
+     solver needed.
+  2. Write a solver-proved `static assert (n >= 2);`, which supplies
+     the fact to the flow rules below it.
+  3. Write an explicit `as` cast when a run-time check is preferred.
+
+This revises [refinement-types.md](refinement-types.md), which made
+every refinement nominal and disallowed `distinct` on refinements when
+no flow rules existed to relate predicates.
 
 ### Specified flow rules versus the optimizing pass
 
@@ -1180,13 +1213,16 @@ could break user code.
 
 This design therefore splits value analysis into two layers:
 
-- **Specified flow rules** (what lets a base value satisfy a
-  refinement type without `as`): a small, documented, predictable set
-  of local rules — literals, `is R` narrowing, direct guards over
-  comparisons and `&&`/`||`, simple constant-bounded integer ranges
-  and loop counter bounds, and `static assert` facts. These rules are
-  few enough to specify cleanly and hold in one's head, like Wuffs'
-  rules or TypeScript's narrowing.
+- **Specified flow rules** (what lets a value satisfy a refinement
+  type without `as`): a small, documented, predictable set of local
+  rules — compile-time evaluation on literals, `is R` narrowing,
+  direct guards over comparisons and `&&`/`||`, pure-call congruence
+  (`if (p.startsWith('/'))` on immutable values), simple
+  constant-bounded integer ranges and loop counter bounds, simple
+  string prefix/suffix/length tracking across concatenation and
+  template literals, and `static assert` facts. These rules are few
+  enough to specify cleanly and hold in one's head, like Wuffs' rules
+  or TypeScript's narrowing.
 - **Full value analysis** (the check-eliminating optimizer on ZIR):
   richer analyses such as Pentagons ordering, transitive chains,
   bitmask ranges, getter propagation and cross-function read/write
@@ -2126,7 +2162,8 @@ or leaves **Open**.
 | The pass of fixed rules is called value analysis                               | Proposed                                                  |
 | Explicit refinement checks everywhere (no silent checks, no `strict` dialect)  | Proposed                                                  |
 | Small specified flow-rule set for refinements; full value analysis optimizes   | Proposed                                                  |
-| Flow-proved refinement conversion preserves nominality between distinct types  | Proposed                                                  |
+| Plain refinements are structural; `distinct type` adds a nominal barrier       | Proposed                                                  |
+| String prefix/suffix flow rules and template literal types                     | Open                                                      |
 | Solver-proved `static assert` supplies facts to flow rules and value analysis  | Proposed                                                  |
 | Published proof records key on source/semantic hashes, toolchain as metadata   | Proposed                                                  |
 | A build trusts a proof record that ships with a package                        | Proposed                                                  |
@@ -2149,9 +2186,10 @@ or leaves **Open**.
 ## Documents affected
 
 - [refinement-types.md](refinement-types.md): flow-proved conversion
-  from a base type under the small specified flow-rule set, keeping
-  `as` explicit for run-time checks and preserving nominality; the
-  type of a `var`; and generic inference.
+  under the small specified flow-rule set, keeping `as` explicit for
+  run-time checks, making plain refinements structural and allowing
+  `distinct type` on refinements for nominal domains; the type of a
+  `var`; and generic inference.
 - [verifier.md](verifier.md): "Provers" describes interval analysis as
   not built; the prototype and its rules belong there, with how
   `static assert` feeds facts back into flow rules and value analysis.
