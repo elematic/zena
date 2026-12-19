@@ -1,5 +1,5 @@
 // The provider half of the exported-resource composition: `Surface`
-// and `Context` are the classes behind the `surface` interface's
+// and `Context` are the resource classes behind the `surface` interface's
 // resources. The compiler-written wrapper keeps each instance in a
 // table by its representation, mints a handle over it when a
 // constructor or an own result hands one out, and looks it up again
@@ -7,11 +7,14 @@
 import { FrameEvent } from 'test:gfx-surface/surface';
 import { Stream, StreamWriter } from 'zena:stream';
 import { Future } from 'zena:async';
-import { Disposable } from 'zena:core';
+import { Borrow, Disposable, Own, ResourceTable } from 'zena:core';
 
 /** How many surfaces have been disposed: the destructor reaches the
  * class's `dispose` when the consumer drops its last handle. */
 var disposedSurfaces = 0 as u32;
+
+/** Surfaces handed over via `adopt`, retained by the provider. */
+let adoptedSurfaces = new ResourceTable<Surface>();
 
 async function produce(writer: StreamWriter<FrameEvent>, count: i32): Future<void> {
   for (var i = 0; i < count; i += 1) {
@@ -20,12 +23,12 @@ async function produce(writer: StreamWriter<FrameEvent>, count: i32): Future<voi
   writer.close();
 }
 
-export class Surface implements Disposable {
+export resource class Surface {
   width: u32;
   height: u32;
   new(this.width, this.height);
 
-  [Disposable.dispose](): void {
+  [Disposable.dispose](this: Own<this>): void {
     disposedSurfaces += 1 as u32;
   }
 
@@ -52,25 +55,26 @@ export class Surface implements Disposable {
   }
 
   // An own parameter: the instance itself, back from the table. The
-  // consumer's handle is spent, and no destructor runs for it.
-  static adopt(s: Surface): u32 {
-    return s.size();
+  // consumer's handle is spent, and the provider retains it in its own
+  // `ResourceTable` so no destructor runs for it yet.
+  static adopt(s: Own<Surface>): u32 {
+    let n = s.size();
+    adoptedSurfaces.insert(s);
+    return n;
   }
 }
 
-export class Context implements Disposable {
-  surface: Surface;
-  new(this.surface);
+export resource class Context {
+  #area: u32;
+  new(surface: Borrow<Surface>) : #area = surface.size();
 
   area(): u32 {
-    return this.surface.size();
+    return this.#area;
   }
 
-  // A resource's class is a Disposable: its dispose is the destructor
-  // the host calls when the last handle over it is dropped.
-  [Disposable.dispose](): void {}
+  [Disposable.dispose](this: Own<this>): void {}
 }
 
-export function openContext(surface: Surface): Context {
+export function openContext(surface: Borrow<Surface>): Own<Context> {
   return new Context(surface);
 }

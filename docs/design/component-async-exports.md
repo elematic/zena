@@ -1,10 +1,8 @@
 # Async exports: the service world
 
-- **Status**: Draft
-- **Date**: 2026-09-10
+- **Status**: Implemented (steps 1–15 landed; exported resources migrated to `resource class` in #1749)
 - **Depends on**: the WIT interop stack through futures and streams
-  (component-emission.md C6), the async-import driver
-  (`zena:component-async`)
+  (component-emission.md C6), the async-import driver (`zena:wasi`)
 
 `wasi:http@0.3.0`'s service world is one export:
 
@@ -501,20 +499,19 @@ async func()` is the entry itself — the wrapper synthesizer skips
     around that promise, shifting every core module, instance and
     function index past the shim; a component with no provided
     resource is emitted byte for byte as before. The wrapper's
-    `<resource>__dtor(rep)` frees the table slot for reuse and
-    disposes the instance: the class behind a provided resource is a
-    `Disposable`, the way the handle class a consumer gets is, and
-    its `dispose` is what the destructor means (a class that is not
-    one fails the wrapper's type check, since a runtime `is
-Disposable` on an unknown class has no lowering). The
-    `gfx-surface` consumer drops a spare handle and reads back the
-    count the provider's `dispose` kept.
+    `<resource>__dtor(rep)` frees the table slot for reuse and disposes the
+    instance: the class behind a provided resource is a `resource class`
+    (#1749) stored in a `ResourceTable<R>` (which encapsulates `Unmanaged<R>`
+    internally), inserted from `Own<R>`, borrowed for `self` and `borrow<r>`
+    parameters via `withBorrow`, and taken back for `own<r>` parameters as
+    `Own<R>` via `take`. The `gfx-surface` consumer drops a spare handle and
+    reads back the count the provider's `dispose` kept.
 15. An own of the program's resource arriving as a parameter: the
     caller giving the instance up. The wrapper reads the
     representation back with `resource.rep`, takes the instance out
-    of the table, drops the handle, and hands the program the class
-    itself. The drop reaches the destructor, which finds the slot
-    already cleared and disposes nothing — the program holds the
-    instance now, and disposing it is the program's call. The
-    `gfx-surface` consumer hands a surface to a static `adopt` and
+    of the `ResourceTable`, drops the handle, and hands the program `Own<R>`.
+    The drop reaches the destructor, which finds the slot already cleared and
+    disposes nothing — the program owns the instance now, and disposing or
+    storing it is the program's call. The `gfx-surface` consumer hands a
+    surface to a static `adopt` (which inserts it into a `ResourceTable`) and
     checks the dispose count stayed where it was.
