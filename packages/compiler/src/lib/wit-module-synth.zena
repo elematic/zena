@@ -163,7 +163,7 @@ function handleImports(uses: SynthUses) {
   if (uses.unmanagedHandle) { names.push("Unmanaged"); }
   if (uses.disown) { names.push("disown"); }
   if (uses.adopt) { names.push("adopt"); }
-  if (uses.withBorrow) { names.push("withBorrow"); }
+  if (uses.resourceTable) { names.push("ResourceTable"); }
   if (names.length == 0) {
     return "";
   }
@@ -880,7 +880,7 @@ final class SynthUses {
   var unmanagedHandle = false;
   var disown = false;
   var adopt = false;
-  var withBorrow = false;
+  var resourceTable = false;
   var future = false;
   /** Whether generated code parks on `awaitWaitable`. */
   var awaitWaitable = false;
@@ -1509,7 +1509,7 @@ function lowerMemStmts(ty: Ty, value: String, ptrExpr: String,
       value
     };
     return zena`
-      storeI32(${ptrExpr}, ${prefix}New_raw(${prefix}Register(${regArg})));
+      storeI32(${ptrExpr}, ${prefix}New_raw(${prefix}Table.insert(${regArg})));
     `;
   }
   if (ty.kind == TyKind.ResourceH) {
@@ -1801,7 +1801,7 @@ function lowerFlatStmts(sb: StringBuilder, ty: Ty, value: String,
       value
     };
     writeSlot(sb, indent, slots[base], base,
-        `${prefix}New_raw(${prefix}Register(${regArg}))`, "i32");
+        `${prefix}New_raw(${prefix}Table.insert(${regArg}))`, "i32");
     return 1;
   }
   if (ty.kind == TyKind.ResourceH) {
@@ -3304,56 +3304,32 @@ function emitProgramResourceTables(body: StringBuilder,
         `'resource'.`
       );
     }
-    uses.array = true;
     uses.ownHandle = true;
-    uses.unmanagedHandle = true;
-    uses.disown = true;
-    uses.adopt = true;
+    uses.resourceTable = true;
     let prefix = camelName(r.witName);
     let table = `${prefix}Table`;
     body.append("\n");
     emit(body, "", zena`
       /** The program's ${r.className} instances behind WIT resource
-       * ${r.witName}, by representation, and the slots freed by the
-       * destructor. */
-      let ${table} = new Array<Unmanaged<${r.className}> | null>();
-      let ${prefix}Free = new Array<i32>();
-      function ${prefix}Register(value: Own<${r.className}>): i32 {
-        let raw = disown(value);
-        if (${prefix}Free.length > 0) {
-          let rep = ${prefix}Free.pop();
-          ${table}[rep] = raw;
-          return rep;
-        }
-        ${table}.push(raw);
-        return ${table}.length - 1;
-      }
-      function ${prefix}At(rep: i32): Unmanaged<${r.className}> {
-        return ${table}[rep] as Unmanaged<${r.className}>;
-      }
+       * ${r.witName}, by representation. */
+      let ${table} = new ResourceTable<${r.className}>();
       /** An own handle arriving: the caller gave the instance up, so it
        * leaves the table and goes to the program as \`Own<${r.className}>\`.
        * The handle is dropped, which reaches the destructor below with the
        * slot already cleared, so nothing is disposed. */
       function ${prefix}Take(handle: i32): Own<${r.className}> {
         let rep = ${prefix}Rep_raw(handle);
-        let value = ${table}[rep] as Unmanaged<${r.className}>;
-        ${table}[rep] = null;
+        let value = ${table}.take(rep);
         ${prefix}Drop_raw(handle);
-        ${prefix}Free.push(rep);
-        return adopt(value);
+        return value;
       }
       /** The destructor: the host calls it when the last handle over
        * the instance at rep is dropped, from whichever component held
-       * it. Adopts the disowned instance and disposes it. */
+       * it. Takes the instance out of the table and disposes it. */
       export function ${prefix}__dtor(rep: i32): void {
-        let value = ${table}[rep];
-        if (value == null) {
-          return;
+        if (let (true, value) = ${table}.tryTake(rep)) {
+          value.[Disposable.dispose]();
         }
-        ${table}[rep] = null;
-        ${prefix}Free.push(rep);
-        adopt(value).[Disposable.dispose]();
       }
       @external("canon", "resource.new#${r.qualified}#${r.witName}", "resource:${r.qualified}#${r.witName}")
       declare function ${prefix}New_raw(rep: i32): i32;
@@ -4468,7 +4444,8 @@ export function synthesizeExportWrapper(
     drainHelpers(body, uses, e.qualifiedInterface);
   }
   emitHelperTrailer(body, uses);
-  emitProgramResourceTables(body, uses);
+  let tables = new StringBuilder();
+  emitProgramResourceTables(tables, uses);
   exportedInterfaces = new Array<ExportedInterface>();
 
   let specifier = componentEntrySpecifierFor(entryPath);
@@ -4556,7 +4533,7 @@ export function synthesizeExportWrapper(
       sb.append(" } from '").append(spec).append("';\n");
     }
   }
-  sb.append("\n").append(body.toString());
+  sb.append("\n").append(tables.toString()).append(body.toString());
   return new ComponentEntryWrapper(componentEntryPathFor(entryPath),
       sb.toString(), specifier, entryPath);
 }
@@ -4662,27 +4639,58 @@ final class ExportTarget {
  * in the wrapper's table as `self0`. Throws with the reason on a
  * parameter this cannot marshal.
  */
-final class WrapperParams {
-  rawSig = new StringBuilder();
-  liftStmts = new StringBuilder();
-  callArgs = new StringBuilder();
-  /** Parameter indices that are top-level borrows of a program resource,
-   * bound as `bK: Unmanaged<R>` in `liftStmts` and passed via `withBorrow`. */
-  borrowParams = new GrowableArray<i32>();
+final class BorrowStep {
+  table: String;
+  repExpr: String;
+  paramName: String;
+  new(this.table, this.repExpr, this.paramName);
 }
 
-function wrapCallWithBorrows(callExpr: String, borrowParams: GrowableArray<i32>,
-    uses: SynthUses) {
-  if (borrowParams.length == 0) {
-    return callExpr;
+final class WrapperParams {
+  rawSig = new StringBuilder();
+  preBorrowStmts = new StringBuilder();
+  liftStmts = new StringBuilder();
+  callArgs = new StringBuilder();
+  /** `self` and top-level `borrow<programResource>` parameters, each loaned
+   * via `ResourceTable.withBorrow` around `liftStmts` and the call. */
+  borrows = new GrowableArray<BorrowStep>();
+}
+
+function emitWrappedCall(sb: StringBuilder, params: WrapperParams,
+    callExpr: String, resultBinding: String) {
+  sb.append(params.preBorrowStmts.toString());
+  let liftText = params.liftStmts.toString();
+  if (params.borrows.length == 0) {
+    sb.append(liftText);
+    if (resultBinding != "") {
+      sb.append("  let ").append(resultBinding).append(" = ").append(callExpr).append(";\n");
+    } else {
+      sb.append("  ").append(callExpr).append(";\n");
+    }
+    return;
   }
-  uses.withBorrow = true;
-  var expr = callExpr;
-  for (var i = borrowParams.length - 1; i >= 0; i -= 1) {
-    let k = i32ToString(borrowParams[i]);
-    expr = `withBorrow(b${k}, (v${k}) => ${expr})`;
+  if (resultBinding != "") {
+    sb.append("  let ").append(resultBinding).append(" = ");
+  } else {
+    sb.append("  ");
   }
-  return expr;
+  for (let b in params.borrows) {
+    sb.append(b.table).append(".withBorrow(").append(b.repExpr)
+        .append(", (").append(b.paramName).append(") => ");
+  }
+  if (liftText == "") {
+    sb.append(callExpr);
+  } else {
+    sb.append("{\n").append(liftText).append("  ");
+    if (resultBinding != "") {
+      sb.append("return ");
+    }
+    sb.append(callExpr).append(";\n  }");
+  }
+  for (var i = 0; i < params.borrows.length; i += 1) {
+    sb.append(")");
+  }
+  sb.append(";\n");
 }
 
 function renderWrapperParams(target: ExportTarget, func: Func,
@@ -4743,20 +4751,25 @@ function renderWrapperParams(target: ExportTarget, func: Func,
     var offset = 0;
     if (target.hasSelf()) {
       uses.useAbi("loadI32");
-      liftStmts.append(`  let self0 = ${selfPrefix}At(loadI32(args));\n`);
+      out.preBorrowStmts.append("  let selfRep = loadI32(args);\n");
+      out.borrows.push(new BorrowStep(`${selfPrefix}Table`, "selfRep", "self0"));
       offset = 4;
     }
     for (var i = 0; i < tys.length; i += 1) {
       let ty = tys[i];
       offset = alignTo(offset, ty.align);
       let at = if (offset == 0) "args" else "args + " + i32ToString(offset);
-      let isProgramBorrow = ty.kind == TyKind.ResourceH && ty.isProgram && ty.isBorrow;
-      if (isProgramBorrow) {
-        out.borrowParams.push(i);
+      let k = i32ToString(i);
+      if (ty.kind == TyKind.ResourceH && ty.isProgram && ty.isBorrow) {
+        uses.useAbi("loadI32");
+        out.preBorrowStmts.append("  let b").append(k)
+            .append(" = loadI32(").append(at).append(");\n");
+        out.borrows.push(new BorrowStep(
+            `${camelName(ty.resourceName)}Table`, `b${k}`, `v${k}`));
+      } else {
+        liftStmts.append("  let v").append(k).append(" = ")
+            .append(liftExprOf(ty, at, uses)).append(";\n");
       }
-      let varPrefix = if (isProgramBorrow) "b" else "v";
-      liftStmts.append("  let ").append(varPrefix).append(i32ToString(i)).append(" = ")
-          .append(liftExprOf(ty, at, uses)).append(";\n");
       offset += ty.size;
     }
     liftStmts.append("  freeLifted(args);\n");
@@ -4764,7 +4777,7 @@ function renderWrapperParams(target: ExportTarget, func: Func,
   }
   if (target.hasSelf()) {
     rawSig.append("self: i32");
-    liftStmts.append(`  let self0 = ${selfPrefix}At(self);\n`);
+    out.borrows.push(new BorrowStep(`${selfPrefix}Table`, "self", "self0"));
   }
   for (var i = 0; i < tys.length; i += 1) {
     let ty = tys[i];
@@ -4799,13 +4812,13 @@ function renderWrapperParams(target: ExportTarget, func: Func,
       if (j > 0) { rawSig.append(", "); }
       rawSig.append(name).append(": ").append(slotTypes[j]);
     }
-    let isProgramBorrow = ty.kind == TyKind.ResourceH && ty.isProgram && ty.isBorrow;
-    if (isProgramBorrow) {
-      out.borrowParams.push(i);
+    if (ty.kind == TyKind.ResourceH && ty.isProgram && ty.isBorrow) {
+      out.borrows.push(new BorrowStep(
+          `${camelName(ty.resourceName)}Table`, `a${k}`, `v${k}`));
+    } else {
+      liftStmts.append("  let v").append(k).append(" = ")
+          .append(liftFlatExpr(ty, slotTypes, names, 0, uses)).append(";\n");
     }
-    let varPrefix = if (isProgramBorrow) "b" else "v";
-    liftStmts.append("  let ").append(varPrefix).append(k).append(" = ")
-        .append(liftFlatExpr(ty, slotTypes, names, 0, uses)).append(";\n");
   }
   return out;
 }
@@ -4814,7 +4827,7 @@ function renderWrapperParams(target: ExportTarget, func: Func,
  * holds a borrowed handle, which a wrapper cannot hand to the program
  * without also owning its disposal. The reason, or the empty string. */
 function paramLiftBlocker(ty: Ty): String {
-  if (ty.kind == TyKind.ResourceH && ty.isBorrow && !ty.isProgram) {
+  if (ty.kind == TyKind.ResourceH && ty.isBorrow && (!ty.isProgram || ty.inAggregate)) {
     return "a borrowed handle inside an aggregate cannot be lifted yet";
   }
   for (let child in ty.children) {
@@ -4857,8 +4870,7 @@ function renderSyncExportWrapper(sb: StringBuilder, target: ExportTarget,
     throw refuse("the result", pumped);
   }
   let params = renderWrapperParams(target, func, items, uses);
-  let invoke = wrapCallWithBorrows(
-      `${callee}(${params.callArgs.toString()})`, params.borrowParams, uses);
+  let callExpr = `${callee}(${params.callArgs.toString()})`;
   let result = func.result;
   // A constructor's result is implicit: an own of the resource.
   var resultTyOpt = target.implicitResult;
@@ -4869,8 +4881,8 @@ function renderSyncExportWrapper(sb: StringBuilder, target: ExportTarget,
     sb.append("export function ").append(base)
         .append(componentSyncExportSuffix).append("(")
         .append(params.rawSig.toString()).append("): void {\n");
-    sb.append(params.liftStmts.toString());
-    sb.append("  ").append(invoke).append(";\n}\n");
+    emitWrappedCall(sb, params, callExpr, "");
+    sb.append("}\n");
     return;
   }
   let resultTy = resultTyOpt;
@@ -4895,8 +4907,7 @@ function renderSyncExportWrapper(sb: StringBuilder, target: ExportTarget,
         .append(componentSyncExportSuffix).append("(")
         .append(params.rawSig.toString()).append("): ")
         .append(slotTypes[0]).append(" {\n");
-    sb.append(params.liftStmts.toString());
-    sb.append("  let value = ").append(invoke).append(";\n");
+    emitWrappedCall(sb, params, callExpr, "value");
     let zero = if (slotTypes[0] == "f32" || slotTypes[0] == "f64") "0.0"
         else "0";
     sb.append("  var s0: ").append(slotTypes[0]).append(" = ")
@@ -4917,8 +4928,7 @@ function renderSyncExportWrapper(sb: StringBuilder, target: ExportTarget,
   sb.append("export function ").append(base)
       .append(componentSyncExportSuffix).append("(")
       .append(params.rawSig.toString()).append("): i32 {\n");
-  sb.append(params.liftStmts.toString());
-  sb.append("  let value = ").append(invoke).append(";\n");
+  emitWrappedCall(sb, params, callExpr, "value");
   sb.append("  let m0 = stagedMark();\n");
   sb.append("  let ret = stageBuffer(")
       .append(i32ToString(resultTy.size)).append(");\n");
@@ -4996,8 +5006,7 @@ function renderExportWrapper(sb: StringBuilder, target: ExportTarget,
     sb.append("): void;\n\n");
   }
 
-  let invoke = wrapCallWithBorrows(
-      `${callee}(${callArgs.toString()})`, params.borrowParams, uses);
+  let callExpr = `${callee}(${callArgs.toString()})`;
   let directOwnReturn = hasResult && resultTy.kind == TyKind.ResourceH &&
       resultTy.ownedClass && !resultTy.isBorrow && !resultTy.inAggregate;
   if (directOwnReturn) {
@@ -5008,7 +5017,7 @@ function renderExportWrapper(sb: StringBuilder, target: ExportTarget,
     let lowerFn = `${base}_lowerOwn`;
     let handleExpr = if (resultTy.isProgram) {
       let prefix = camelName(resultTy.resourceName);
-      `${prefix}New_raw(${prefix}Register(value))`
+      `${prefix}New_raw(${prefix}Table.insert(value))`
     } else {
       loweredHandle(resultTy, "value", uses)
     };
@@ -5020,7 +5029,6 @@ function renderExportWrapper(sb: StringBuilder, target: ExportTarget,
   sb.append("export function ").append(base)
       .append(componentExportSuffix).append("(").append(rawSig.toString())
       .append("): void {\n");
-  sb.append(liftStmts.toString());
   if (!hasResult) {
     // Nothing to return, but not before the work is done. An async
     // implementation hands its future to the driver, which issues the
@@ -5034,23 +5042,32 @@ function renderExportWrapper(sb: StringBuilder, target: ExportTarget,
             target.member);
     if (isAsyncCallee) {
       uses.useAbi("finishVoidTask");
-      sb.append("  finishVoidTask(").append(invoke).append(");\n}\n");
+      emitWrappedCall(sb, params, callExpr, "fut");
+      sb.append("  finishVoidTask(fut);\n}\n");
     } else {
-      sb.append("  ").append(invoke).append(";\n}\n");
+      emitWrappedCall(sb, params, callExpr, "");
+      sb.append("}\n");
     }
     return;
   }
   uses.useAbi("finishTask");
   if (directOwnReturn) {
-    sb.append("  finishTask<i32>(").append(base).append("_lowerOwn(")
-        .append(invoke).append("), (s0: i32): void => {\n")
+    emitWrappedCall(sb, params, callExpr, "fut");
+    sb.append("  finishTask<i32>(").append(base).append("_lowerOwn(fut), (s0: i32): void => {\n")
         .append("    taskReturn").append(pascalName(base)).append("(s0);\n")
         .append("  });\n}\n");
     return;
   }
-  sb.append("  finishTask<").append(zenaResult).append(">(")
-      .append(invoke)
-      .append(", (value: ").append(zenaResult).append("): void => {\n");
+  if (params.borrows.length == 0) {
+    sb.append(liftStmts.toString());
+    sb.append("  finishTask<").append(zenaResult).append(">(")
+        .append(callExpr)
+        .append(", (value: ").append(zenaResult).append("): void => {\n");
+  } else {
+    emitWrappedCall(sb, params, callExpr, "fut");
+    sb.append("  finishTask<").append(zenaResult).append(">(fut, (value: ")
+        .append(zenaResult).append("): void => {\n");
+  }
   let staging = mayStage(resultTy);
   if (staging) {
     // Staged until the return has consumed them: `task.return` lifts

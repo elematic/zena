@@ -7,14 +7,14 @@
 import { FrameEvent } from 'test:gfx-surface/surface';
 import { Stream, StreamWriter } from 'zena:stream';
 import { Future } from 'zena:async';
-import { Borrow, Disposable, Own, Unmanaged, disown } from 'zena:core';
+import { Borrow, Disposable, Own, ResourceTable } from 'zena:core';
 
 /** How many surfaces have been disposed: the destructor reaches the
  * class's `dispose` when the consumer drops its last handle. */
 var disposedSurfaces = 0 as u32;
 
-/** The last surface handed over via `adopt`, kept alive by the provider. */
-var adoptedSurface: Unmanaged<Surface> | null = null;
+/** Surfaces handed over via `adopt`, retained by the provider. */
+let adoptedSurfaces = new ResourceTable<Surface>();
 
 async function produce(writer: StreamWriter<FrameEvent>, count: i32): Future<void> {
   for (var i = 0; i < count; i += 1) {
@@ -55,11 +55,11 @@ export resource class Surface {
   }
 
   // An own parameter: the instance itself, back from the table. The
-  // consumer's handle is spent, and the provider disowns and keeps it
-  // so no destructor runs for it yet.
+  // consumer's handle is spent, and the provider retains it in its own
+  // `ResourceTable` so no destructor runs for it yet.
   static adopt(s: Own<Surface>): u32 {
     let n = s.size();
-    adoptedSurface = disown(s);
+    adoptedSurfaces.insert(s);
     return n;
   }
 }

@@ -227,12 +227,12 @@ four soundness bugs:
 enforces `resource class` and aligns exported and imported resources under the
 same ownership rules:
 
-| Export position                    | Zena type   | Wrapper table transition                                                                           |
-| ---------------------------------- | ----------- | -------------------------------------------------------------------------------------------------- |
-| Constructor or `-> own<R>`         | `Own<R>`    | Moves into table via `disown(value)`; no Zena alias remains                                        |
-| Method `self` or `borrow<R>` param | `Borrow<R>` | Looked up from table (`withBorrow` for params); cannot escape into fields, arrays, or closures     |
-| `own<R>` param                     | `Own<R>`    | Removed from table and returned via `adopt(value)`; must be moved or dropped                       |
-| Host drop (`__dtor`)               | —           | Removed from table and dropped via `adopt(value)`, running `[Disposable.dispose](this: Own<this>)` |
+| Export position                    | Zena type   | `ResourceTable<R>` transition                                                            |
+| ---------------------------------- | ----------- | ---------------------------------------------------------------------------------------- |
+| Constructor or `-> own<R>`         | `Own<R>`    | Moves into `ResourceTable<R>` via `insert(value)`; no Zena alias remains                 |
+| Method `self` or `borrow<R>` param | `Borrow<R>` | Loaned via `withBorrow(rep, ...)`; cannot escape into fields, arrays, or closures        |
+| `own<R>` param                     | `Own<R>`    | Removed from `ResourceTable<R>` via `take(rep)`; must be moved or dropped                |
+| Host drop (`__dtor`)               | —           | Removed via `tryTake(rep)` and disposed, running `[Disposable.dispose](this: Own<this>)` |
 
 When a component wants shared GC state exposed through a WIT resource, the
 author writes a thin `resource class` handle holding a reference to the shared
