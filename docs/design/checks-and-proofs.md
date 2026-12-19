@@ -4,10 +4,10 @@ Status: **An overview, with proposals.** This document explains how a
 compiler can know that something is true of a program, what Zena does
 today, what other languages do, and how the compiler's passes could be
 arranged so that more is known earlier. It defines the terms the other
-documents use. [Decisions](#decisions) lists what is decided, what is
-agreed or leaning one way, and what is open. The document proposes a
-compiler pass that decides facts by fixed rules, which it calls value
-analysis. A prototype of that pass is measured in
+documents use. [Decisions](#decisions) lists what is already decided
+in other documents, what this document proposes, and what is open. The
+document proposes a compiler pass that decides facts by fixed rules,
+which it calls value analysis. A prototype of that pass is measured in
 [Value analysis](#value-analysis); the prototype is on the branch
 `verifier-ranges` and is not part of any build.
 
@@ -479,29 +479,34 @@ the right-hand side is a plain `i32`? There are four possible rules.
 | C    | Accepted with no check, and a solver proof is required | Dafny, Liquid Haskell |
 | W    | Accepted only if the build's fixed rules prove it      | Wuffs                 |
 
-Under rule A the class is written with a cast at each write:
+Under rule A, the class has to repeat a cast at each write:
 `this.#length = (this.#length + 1) as NonNegative;`. The cast repeats
-what the field's type already says. Rule A also makes a refinement
-type more work than a clause that says the same thing. A function
-with `requires (n >= 0)` takes a plain `i32`, and its callers write
-nothing. A function whose parameter is a `NonNegative` makes each
-caller write a cast.
+what the field's type already says, even when the surrounding code
+already shows the value is non-negative.
 
-Rule W is the one this document examines most closely, and it is what
-a package gets when it asks for it
-([The rule for an unshown value](#the-rule-for-an-unshown-value)). The
-build follows the function with fixed rules. It accepts the assignment when
-the rules show the value is in range, and reports an error naming the
-value that may be out of range when they do not. `as` stays in the
-language: writing the cast asks for a run-time check where the
-programmer would sooner pay for a check than supply the fact.
+Rule B avoids the cast by silently inserting a run-time check whenever
+a plain `i32` is used where a `NonNegative` is expected. That trades
+away two things Zena relies on: visibility of checks and throws, and
+compile-time separation between refinement types.
 
-A trial on the real class shows what rule W would have to prove. In
+This document proposes a variant of rule W, applied uniformly across
+all packages
+([Refinement types and explicit checks](#refinement-types-and-explicit-checks)).
+A small, specified set of fixed flow rules checks each assignment to a
+refinement type. When the rules prove the predicate, the compiler
+accepts the value with no cast and no run-time check. When they do not,
+the compiler reports an error naming the missing fact, and the
+programmer either adds a guard, adds a solver-proved `static assert`,
+or writes an explicit `as` cast to check the condition at run time.
+Every run-time check stays visible in the source, and there is no
+split between strict and non-strict packages.
+
+A trial on the real class shows what fixed rules can prove. In
 the trial the field has the type `NonNegative` under today's rule A,
 so each assignment is written with a cast. The prototype of
 [value analysis](#value-analysis) was then run over the class, to
 see which casts its rules show can never fail. Those are the
-assignments rule W would accept with no cast. The trial was a
+assignments the flow rules would accept with no cast. The trial was a
 measurement and is not in the repository.
 
 - Value analysis shows that the constructor's cast cannot fail (an
@@ -1060,87 +1065,150 @@ predicate is tested as `#sameWidth(a, b)` and required as
 - **A property of a call's result**: `sort(t).isBitVector` tested and
   then required.
 
-## The rule for an unshown value
+## Refinement types and explicit checks
 
-A value of the base type is used where a refinement type is expected,
-and value analysis does not show that the value passes. What the
-compiler does then is a setting of the package being built.
+Suppose a value of a base type is used where a refinement type is
+expected: `this.#length = this.#length + 1;` or `connect(n)` with
+`n: i32` and `port: Port`. Under this proposal, one rule applies to
+every package:
 
-- **By default the compiler inserts the check**, as Ada does (rule B).
-  Value analysis removes the checks it can show. Nothing is refused.
-- **A package can ask for an error instead** (rule W, as in Wuffs).
-  This document calls that setting strict. A strict package compiles
-  only if value analysis shows each such value, or the programmer
-  writes `as` or a guard.
+- **When the specified flow rules prove the predicate**, the compiler
+  accepts the value with no cast and no run-time check.
+- **When they do not**, the compiler reports an error. The programmer
+  supplies a guard (`if (n is Port)` or `if (n > 0 && n < 65536)`),
+  supplies a solver-proved `static assert`, or writes an explicit
+  `as Port` cast to run the check when the program executes.
 
-The setting belongs to the package whose code has the value. A strict
-package can depend on a package that is not strict, and the other way
-round: each package's own code is compiled under its own setting. The
-setting is for a whole package, in its manifest, and no library of
-the package can differ from the rest. The name of the manifest's field
-is open.
-
-Both settings replace today's rule A, under which the cast is always
-written. [refinement-types.md](refinement-types.md) still describes
-rule A, and nothing here is built.
-
-SPARK lets a project choose, unit by unit, whether a unit is held to
-the provable subset, and TypeScript's `strict` options are chosen per
-project in the same way.
+This replaces today's rule A (where every non-literal needs `as`),
+while keeping rule A's guarantee that no check or throw is ever
+inserted silently. [refinement-types.md](refinement-types.md) still
+describes rule A, and this proposal is not built.
 
 ### How an obligation is written
 
-Nothing new is written. A value of the base type used where a
-refinement type is expected is the obligation.
+Nothing new is added for the common cases. A value of the base type
+used where a refinement type is expected is checked by the specified
+flow rules, and `as` remains the explicit run-time check.
 
-| The programmer writes                       | By default                              | In a strict package                     |
-| :------------------------------------------ | :-------------------------------------- | :-------------------------------------- |
-| `this.#length = this.#length + 1;`          | Shown, or checked when the program runs | Shown, or an error                      |
-| `… = (this.#length + 1) as NonNegative;`    | Checked when the program runs           | Checked when the program runs           |
-| `if (n is NonNegative) { … }`, or any guard | Supplies the fact to the code it guards | Supplies the fact to the code it guards |
+| The programmer writes                           | What happens                                                                 |
+| :---------------------------------------------- | :--------------------------------------------------------------------------- |
+| `this.#length = this.#length + 1;`              | Accepted with no check if the flow rules prove it; otherwise a compile error |
+| `… = (this.#length + 1) as NonNegative;`        | Explicit run-time check (which value analysis or `--verify` may eliminate)   |
+| `if (n is NonNegative) { … }`, or a range guard | Supplies the fact to the guarded code                                        |
+| `static assert (mid >= 0 && mid < xs.length);`  | Proved by the solver (or cached proof); supplies the fact to the flow rules  |
 
 The rule applies where a value meets a refinement type. Plain `i32`
 arithmetic may still wrap, and `requires`, `ensures` and `invariant`
-keep their markers.
+keep their markers. Unlike Wuffs, Zena keeps `as`, so a programmer
+always has a visible escape hatch when a run-time check is cheaper
+than a proof. And unlike a pure fixed-rule checker, a solver-proved
+`static assert` bridges from fixed rules to full verification: when a
+value's validity needs arithmetic outside the fixed rules (such as a
+binary-search midpoint `lo + div(hi - lo, 2)`), the programmer writes
+`static assert`, the solver proves it, and the flow rules accept the
+refinement use below it with no run-time `as` cast.
 
-A strict package differs from Wuffs in keeping `as`. At each place the
-programmer chooses between supplying a fact and paying for a check,
-so a fact is never demanded with no way out.
+### Distinct roles for `requires` and refinement types
 
-### What the default costs
+Keeping refinement checks explicit gives Zena's two precondition
+mechanisms distinct, complementary roles:
 
-A line that can throw does not show that in the source. Under rule A
-every check of a refinement type is an `as` that a reader can see.
-Under the default, `takesPort(n)` with `n: i32` may throw, and the
-call looks like any other. A command that lists the inserted checks
-which value analysis did not remove would give the reader the same
-information; it is not designed.
+- **An unmarked `requires` clause** is for a precondition where callers
+  should be able to pass plain values with no ceremony. The callee
+  checks the condition at the call site when the program runs, and
+  value analysis removes the check for calls where it proves the
+  condition.
+- **A refinement type** is for a validated value that travels through
+  variables, fields, returns and collections. Callers supply a value
+  that is already validated, either by proof or by an explicit `as`
+  cast.
 
-### What strict costs
+An alternative considered and rejected was Ada's rule B by default
+(silently inserting a run-time check whenever a base value meets a
+refinement type), paired with a per-package `strict` setting to turn
+unproved conversions into errors. Rule B has three serious costs in
+Zena:
 
-- **The rules become part of the language for a strict package.** A
-  strict package that compiles today has to compile tomorrow, so a
-  rule can be added and never removed or weakened. The rules need a
-  specification, as the type system has. A package that is not strict
-  never fails to compile because of a rule, so for it the rules only
-  decide how many checks remain.
-- **The editor has to run the pass.** Type errors come from the
-  checker, which runs on the syntax tree. This pass runs on ZIR. In a
-  measurement on one 892-line file, checking took about 0.2 seconds
-  and checking, reachability and lowering together about 0.5.
-- **Errors about overflow.** `n + 1` assigned to a refinement type
-  with a range needs an upper bound for `n`.
+- **Hidden throws and hidden work at non-call sites.** Under rule B,
+  `let p: Port = n;`, `this.#length = n;`, `return n;` and `{port: n}`
+  can all throw `ContractError` with no cue in the source. Because
+  Zena's refinement predicates can be arbitrary pure expressions —
+  such as `self.startsWith('/')`, a regular expression or
+  `isSorted(self)` — an ordinary assignment could silently run an
+  expensive check and throw.
+- **Weakened type safety.** Suppose a program has both
+  `type NonNegative = i32 where (self >= 0)` and
+  `type Port = i32 where (self > 0 && self < 65536)`. Under rule B,
+  passing `xs.length` (`NonNegative`) to `connect(port: Port)` widens
+  `NonNegative` to `i32` and inserts a run-time check for `Port`. The
+  mistake compiles silently and passes in tests whenever `xs` happens
+  to have between 1 and 65,535 elements.
+- **A dialect split.** With a per-package `strict` setting, `as` is
+  redundant in a default package and mandatory in a strict one, and
+  the same source line means "run a hidden check" in one package and
+  "compile error" in another.
+
+### Preserving nominality
+
+[refinement-types.md](refinement-types.md) makes refinement types
+nominal: two unrelated refinement declarations over the same base type
+are distinct types. Flow-proved conversion must preserve that rule.
+
+Suppose a program declares both `type Port = i32 where (self > 0 &&
+self < 65536)` and `type UserId = i32 where (self > 0)`. Every `Port`
+value happens to satisfy `self > 0`. Even so, passing a `Port` to
+`deleteUser(id: UserId)` must remain a compile error. Flow-proved
+conversion applies only when converting from a refinement's declared
+base type (such as `i32` to `Port`, or `Port` to `SmallPort` when
+`type SmallPort = Port where (self < 1024)`). Crossing between two
+unrelated refinement types of the same base always requires an
+explicit cast (and `distinct type` separates domains at the base type
+as well).
+
+### Specified flow rules versus the optimizing pass
+
+Because flow-proved conversion affects whether a program compiles, the
+rules that govern it become part of the language specification: a
+program that compiles today must keep compiling tomorrow, so a
+specified rule can be added and never weakened.
+
+Freezing an entire ZIR-based abstract interpreter — including
+Pentagons ordering, bitmask tricks, loop widening heuristics, alias
+invalidation and the exact shape of lowered ZIR — into the language
+specification would make the compiler brittle. Any lowering refactor
+could break user code.
+
+This design therefore splits value analysis into two layers:
+
+- **Specified flow rules** (what lets a base value satisfy a
+  refinement type without `as`): a small, documented, predictable set
+  of local rules — literals, `is R` narrowing, direct guards over
+  comparisons and `&&`/`||`, simple constant-bounded integer ranges
+  and loop counter bounds, and `static assert` facts. These rules are
+  few enough to specify cleanly and hold in one's head, like Wuffs'
+  rules or TypeScript's narrowing.
+- **Full value analysis** (the check-eliminating optimizer on ZIR):
+  richer analyses such as Pentagons ordering, transitive chains,
+  bitmask ranges, getter propagation and cross-function read/write
+  summaries. Full value analysis removes redundant `requires` checks,
+  explicit `as` checks and library guards, and feeds facts to the
+  solver. Because it never changes which programs compile, it can
+  evolve freely, as Go's `prove` pass does.
 
 ### The order of the work
 
-Go's compiler works the way the default does: bounds checks are
-inserted everywhere, and its `prove` pass deletes the ones it can
-show. Because nothing is refused, that pass can change freely.
+Go's compiler inserts bounds checks and lets its `prove` pass delete
+the ones it proves, so the pass can change freely while it matures.
+Zena should stage the work the same way:
 
-The default is therefore the first thing to build, with value analysis
-as a check remover. The standard library can then be counted: how many
-inserted checks survive. The strict setting comes second, and the
-standard library turns it on where almost no check survives.
+1. Build full value analysis first as a check-eliminating optimizer
+   under today's rule A, removing proved `requires` checks, explicit
+   `as` checks and array guards. Measure which checks survive in the
+   standard library.
+2. Specify and turn on the small set of flow rules that accept proved
+   base values at refinement types without `as`, removing boilerplate
+   casts such as `this.#length = (this.#length + 1) as NonNegative`
+   without introducing hidden checks.
 
 ## Local variables
 
@@ -1184,9 +1252,10 @@ order between two values (rule 4 of [Value analysis](#value-analysis)).
 
 One consequence comes with this model. For `takesNonNegative(place)`
 to compile with `place: i32` and no cast, the build has to run the
-pass. Where the pass cannot show the condition, the build inserts the
-check, or reports an error in a strict package
-([The rule for an unshown value](#the-rule-for-an-unshown-value)).
+specified flow rules. Where those rules cannot prove the condition,
+the compiler reports an error, and the programmer adds a guard, a
+`static assert`, or an explicit `as NonNegative` cast
+([Refinement types and explicit checks](#refinement-types-and-explicit-checks)).
 
 ## Failure of a precondition
 
@@ -1238,19 +1307,30 @@ One combination does not make sense: a `static requires` together with
 a guard. A `static` clause is proved at every call, so the guard after
 it can never fire. This is Meyer's non-redundancy principle.
 
-The reading of a guard as a precondition matters most for Zena,
-because of the 317. Value analysis can treat a guard at a function's
-entry as a precondition whose failure throws the guard's error. Where
-a caller has shown the condition, the optimizer deletes the guard
-after inlining. The standard library then has contracts, with its own
-errors, and no call site changes.
+Treating an arbitrary leading `if (…) throw …` guard as a precondition
+has a real trap. In [verifier.md](verifier.md), a call that can reach
+a failed precondition is reported as a compile error under `--verify`.
+A function such as `parsePort(text)` throws `ParseError` on empty
+input as part of its normal behaviour, and callers expect to catch it.
+If the compiler guesses which `if (…) throw` guards are contracts, it
+will misclassify expected errors as bugs.
 
-Reading a guard reads the function's body. Inside one package that is
-allowed. For a caller in another package, the rule that only contracts
-cross a package boundary ([Packages](#packages)) would have to count
-an entry guard as part of the function's contract, or the guard would
-have to be rewritten as a clause that names its error. That choice is
-open.
+Two cleaner mechanisms cover the standard library's 317 existing
+`throw new` statements without guessing:
+
+- **Let `requires` name its error** (for example,
+  `requires (index >= 0 && index < this.length) else throw new IndexOutOfBoundsError(index, this.length)`,
+  exact syntax open). That puts the precondition in the signature,
+  keeps the library's own error class, and works across package
+  boundaries under the rule that only contracts cross a package
+  boundary ([Packages](#packages)).
+- **Optimize plain guards after inlining without reclassifying them.**
+  For existing `if (…) throw` guards that have not been rewritten as
+  clauses — or that represent expected errors rather than contracts —
+  value analysis and dead-branch elimination after inlining still
+  delete the unreachable `throw` when the caller's facts show the
+  condition cannot fail. No contract semantics are inferred from a
+  body.
 
 ## Rules and the solver in one program
 
@@ -1280,19 +1360,45 @@ syntax. A refinement there may use only linear arithmetic and
 functions the solver treats as unknown, which is what lets their
 solver always answer.
 
-What separates claims in Zena is the place a claim sits, because the
-place decides who must settle the claim and what happens when the
-rules do not.
+What happens when fixed rules cannot prove a claim depends on where
+the claim is written:
 
-| Place                                           | The rules show it        | The rules do not                                                                                                   |
-| :---------------------------------------------- | :----------------------- | :----------------------------------------------------------------------------------------------------------------- |
-| A plain value where a refinement type is wanted | Accepted, with no check  | The compiler inserts the check. In a strict package: an error, and the programmer writes `as` or supplies the fact |
-| An unmarked or `debug` clause                   | Its check can be removed | The check stays. Never an error                                                                                    |
-| A `static` clause                               | Accepted                 | The solver has to prove it, now or in a result kept from before. With no proof the build fails                     |
+| Kind of claim                                   | The rules prove it       | The rules do not                                                                                   |
+| :---------------------------------------------- | :----------------------- | :------------------------------------------------------------------------------------------------- |
+| A plain value where a refinement type is wanted | Accepted, with no check  | Compile error; resolve with a guard, a `static assert` or an explicit `as` cast                    |
+| An explicit `as` cast to a refinement type      | Its check can be removed | The run-time check stays. Never a compile error                                                    |
+| An unmarked or `debug` clause                   | Its check can be removed | The run-time check stays. Never a compile error                                                    |
+| A `static` clause (including `static assert`)   | Accepted                 | The solver has to prove it, now or from a cached or recorded proof. With no proof, the build fails |
 
-A check that stays, whether written as `as` or inserted, is still a
-question the solver can settle later, and a proved check can be
-removed ([verifier.md](verifier.md), "What a build proves").
+A run-time check that stays — whether an explicit `as` cast or an
+unmarked clause — is still an obligation the solver can settle under
+`--verify`, and a proved check can be removed
+([verifier.md](verifier.md), "What a build proves"). Conversely, a
+`static assert` proved by the solver supplies its condition as a fact
+to the flow rules below it, so code that needs non-trivial arithmetic
+(such as a binary-search midpoint) can satisfy a refinement type
+without falling back to a run-time `as` cast.
+
+### The verification ramp
+
+Together, these mechanisms give a package four levels of assurance
+over one syntax and one IR, with no dialect split between packages:
+
+1. **Plain Zena.** Ordinary types and null narrowing. Fast builds, no
+   solver.
+2. **Unmarked contracts and refinement types.** Add `requires`,
+   `ensures`, `invariant` and `where` types. Builds stay fast and
+   never invoke the solver; checks run explicitly at run time, and
+   value analysis deletes the checks it proves for free.
+3. **Whole-package or whole-program verification (`--verify`).** Run
+   `zena check --verify` in CI or `zena build --verify` for release
+   builds. The solver checks unmarked and `debug` clauses, reports
+   provably failing calls at compile time, and removes additional
+   run-time checks.
+4. **Solver-enforced functional correctness (`static`).** Add `static`
+   clauses, `static assert` and lemmas where key properties must never
+   regress. Proofs are cached locally and shipped in package proof
+   records so downstream consumers do not pay to re-prove them.
 
 ### A build without the solver, and one with it
 
@@ -1301,25 +1407,32 @@ removed ([verifier.md](verifier.md), "What a build proves").
 own loop that supposes the unproved ones and prints them. With value
 analysis in the build, that becomes:
 
-- **Every build runs value analysis.** It is quick and gives the same
-  answer every time.
+- **Every build runs the specified flow rules and value analysis.**
+  Both are fast and give the same answer every time.
 - **A build runs the solver only for a `static` clause that the rules
-  did not show and that has no kept result.** A program with no
-  `static` clause never runs the solver.
+  did not prove and that has no cached or recorded proof.** A program
+  with no `static` clause never runs the solver.
+- **A fast development flag** (`--no-verify` or `--trust-static`,
+  exact spelling open) lets an author working inside a package with
+  `static` clauses skip the solver during rapid edit-compile-test
+  loops, printing the skipped obligations.
 - **A build without the solver is as safe as a build today.** Every
-  claim the rules did not show is a run-time check, except `static`
-  clauses, which need their proof.
+  claim the rules did not prove is an explicit run-time check, except
+  `static` clauses, which require a proof (unless skipped with the
+  development flag).
 - **A build that is asked to verify** (`--verify`,
-  [Commands](#commands)) **runs the solver on every clause** and
-  removes the checks the solver proves. The program does the same
-  thing as before. It is faster, and some failures were reported at
+  [Commands](#commands)) **runs the solver on every clause and cast**
+  and removes the checks the solver proves. The program does the same
+  thing as before, runs faster, and reports provable failures at
   compile time.
 
-So a program can be built without the solver and then with it. A
-program whose `static` clauses needed the solver builds only with it,
-or with a kept result. A program that builds without the solver also
-builds with it, with one exception: the solver may show that a clause
-fails for some input, and that is reported as an error.
+So a program can be built quickly without the solver and verified more
+closely with it. A program whose `static` clauses needed the solver
+builds without running the solver again once those proofs are cached
+or recorded (or under the fast development flag). A program that
+builds without `--verify` also builds with `--verify`, with one
+exception: the solver may show that a clause fails for some input, and
+that is reported as an error.
 
 ### Reuse of a solver's result
 
@@ -1327,28 +1440,33 @@ The solver answers "no input breaks this claim". The answer is a
 verdict, and there are four ways to keep a later build from asking
 again.
 
-1. **The compile cache.** The verdict is stored under a key made from
-   everything the proof read: the function's ZIR, the interfaces and
-   summaries of what it calls, the bodies it read, the compiler's
-   version and the solver's limit
+1. **The local compile cache.** On one machine, the verdict is stored
+   under a key made from everything the proof read: the function's
+   ZIR, the interfaces and summaries of what it calls, the bodies it
+   read, the compiler's version and the solver's limit
    ([verifier.md](verifier.md), "Cost, the cache and parallel
-   proofs"). The key is what ties a verdict to the source. A build
-   computes the key from the current source, and a verdict stored
-   under another key is not found. This is decided and not built. It
-   helps one machine.
-2. **A proof record in the package.** A verifying run writes the same
-   verdicts and keys to a file beside the lockfile. The file is
-   committed, and published with a release. A build accepts a `static`
-   clause whose key is in the record of the package the clause is in,
-   without running the solver. That a build trusts the record is
-   decided. SPARK has the same idea in its session files: GNATprove
-   stores each proved check in one, and `--replay` runs the recorded
-   proofs again to confirm them ([GNATprove][spark-run]). The key
-   shows that a verdict applies to this source. It does not show that
-   the verdict is true: that rests on whoever ran the verifier, as the
-   package's code rests on whoever wrote it. Two things are open: a
-   command that runs the recorded proofs again, as `--replay` does,
-   and whether the registry runs it or records who vouches.
+   proofs"). A build computes the key from the current source, and a
+   verdict stored under another key is not found. This is decided and
+   not built.
+2. **A proof record in the package.** A verifying run writes verdicts
+   to a file beside the lockfile, committed and published with a
+   release. A published proof record cannot use the same lookup key as
+   the local compile cache. If the key included compiler-internal ZIR or the compiler version, every Zena compiler
+   upgrade would invalidate every dependency's proof record and force
+   consuming packages to re-run the solver across their dependencies.
+   Instead, a proof record keys each verdict by a **source and
+   semantic hash** of the function and the contracts or bodies the
+   proof depended on, and stores the compiler version and solver limit
+   as **metadata** beside the verdict. A consumer's build matches the
+   source hash and trusts the recorded verdict across compiler
+   versions without running the solver. SPARK has a similar mechanism
+   in its session files, with `--replay` to re-run recorded proofs
+   ([GNATprove][spark-run]). The source hash shows that a verdict
+   applies to this exact source; whether the verdict is honest rests
+   on whoever ran the verifier, as the package's code rests on whoever
+   wrote it. Two things are open: a command that replays recorded
+   proofs (like `--replay`), and whether the registry runs it or
+   records who vouches.
 3. **Facts written into the source.** A tool writes the loop
    invariants and intermediate facts that the solver found as clauses,
    and value analysis checks them on every build. ESC/Java's Houdini
@@ -1357,12 +1475,14 @@ again.
    built. It helps only where each step of the proof is within the
    rules. For `sumTo` above it could write `invariant (i <= n)`, and
    could not make the `ensures` checkable by rules.
-4. **A proof the build can check.** A SAT solver can write out its
-   reasoning in a form a small program checks without searching
-   ([DRAT-trim][drat-trim]), and Necula's proof-carrying code ships
+4. **A proof the build can check.** A SAT or SMT solver can write out
+   a machine-checkable proof (such as LRAT or Alethe, extending
+   [DRAT-trim][drat-trim]), and Necula's proof-carrying code ships
    such a proof with the program ([Necula][pcc]). Nothing then has to
-   be trusted. The proofs are large and checking one takes about as
-   long as finding it, so this is a later option.
+   be trusted, and checking involves no search. Producing proofs
+   across the SMT bit-blaster and array theory and shipping the larger
+   proof artifacts is substantial engineering work, so this is a later
+   option.
 
 Writing a verdict or a key into the source itself is not proposed. A
 key changes with every edit to the function, so the source would
@@ -1380,38 +1500,46 @@ Three commands exist today.
 - `zena build` compiles one program from its entry.
 
 `zena check` and `zena verify` already look at the same code. They
-differ in how much they ask about it. So the design is two commands
-and one flag, over one pipeline and one cache, where a proof found by
-any of the four runs is found by the others.
+differ in how much they ask about it. So the proposal is two commands
+with two flags — `--verify` to ask the solver for more, and a fast
+development flag (`--trust-static` below, exact name open) to skip the
+solver while iterating — over one pipeline and one cache, where a
+proof found by any run is reused by the others.
 
-|                          | `zena check`                           | `zena check --verify`          | `zena build`                           | `zena build --verify`        |
-| :----------------------- | :------------------------------------- | :----------------------------- | :------------------------------------- | :--------------------------- |
-| What is compiled         | One package, from its public API       | The same                       | One program, from its entry            | The same                     |
-| Code no program reaches  | Included, generics at stand-in types   | Included                       | Left out                               | Left out                     |
-| Types and value analysis | Yes                                    | Yes                            | Yes                                    | Yes                          |
-| What the solver is asked | `static` clauses without a kept result | Every clause                   | `static` clauses without a kept result | Every clause the program has |
-| What comes out           | Errors                                 | Errors, a report, proof record | A module                               | A module with fewer checks   |
-| Fails when               | A build of this code would fail        | Also when a clause is broken   | A `static` clause is not proved        | Also when a clause is broken |
+|                          | `zena check`                                   | `zena check --verify`          | `zena build`                                   | `zena build --verify`        | `... --trust-static`                |
+| :----------------------- | :--------------------------------------------- | :----------------------------- | :--------------------------------------------- | :--------------------------- | :---------------------------------- |
+| What is compiled         | One package, from its public API               | The same                       | One program, from its entry                    | The same                     | Same as the base command            |
+| Code no program reaches  | Included, generics at stand-in types           | Included                       | Left out                                       | Left out                     | Same as the base command            |
+| Types and value analysis | Yes                                            | Yes                            | Yes                                            | Yes                          | Yes                                 |
+| What the solver is asked | `static` clauses with no cached/recorded proof | Every clause and cast          | `static` clauses with no cached/recorded proof | Every clause the program has | Nothing (prints unproved `static`s) |
+| What comes out           | Errors                                         | Errors, a report, proof record | A module                                       | A module with fewer checks   | Fast errors or module               |
+| Fails when               | A build of this code would fail                | Also when a clause is broken   | A `static` clause is not proved                | Also when a clause is broken | Type or flow-rule errors only       |
 
-Three rules are behind the table.
+Four rules are behind the table.
 
 - **`zena check` reports what a build would report.** A build fails on
-  a `static` clause that is not proved, so `zena check` has to ask
-  about those clauses, and needs no flag to do so. A package with no
-  `static` clause never starts the solver. A package with some pays
-  for the solver on the first run and reads kept results afterwards.
-  Cargo's `cargo check` has the same aim and admits the gap it leaves:
-  it compiles "without performing the final step of code generation",
-  and some errors that only code generation finds are not reported
-  ([cargo check][cargo-check]).
+  a `static` clause that is not proved, so `zena check` asks about
+  those clauses with no flag required. A package with no `static`
+  clause never starts the solver. A package with some pays for the
+  solver on the first run and reuses cached or recorded proofs
+  afterwards. Cargo's `cargo check` has the same aim and admits the
+  gap it leaves: it compiles "without performing the final step of
+  code generation", and some errors that only code generation finds
+  are not reported ([cargo check][cargo-check]).
 - **`--verify` asks for more than a build needs.** It asks the solver
-  about every clause, the unmarked and `debug` ones included. A clause
-  shown to fail is reported at compile time instead of when the
-  program runs, and a clause proved loses its check. On `zena check`
-  it also writes the proof record. It means the same thing on both
-  commands.
-- **`zena verify` is then `zena check --verify`**, and does not remain
-  a command of its own.
+  about every clause and cast, the unmarked and `debug` ones included.
+  A clause shown to fail is reported at compile time instead of when
+  the program runs, and a proved clause or cast loses its check. On
+  `zena check` it also writes the proof record. It means the same
+  thing on both commands.
+- **`--trust-static` (name open) keeps the edit loop fast.** When an
+  author is iterating inside a package with `static` clauses, this
+  flag skips the solver on uncached `static` clauses, assumes them for
+  that run, and prints the list of skipped obligations. It gives the
+  same fast escape hatch as Dafny's `--no-verify`
+  ([verifier.md](verifier.md), "Builds").
+- **`zena verify` becomes `zena check --verify`**, rather than
+  remaining a separate command.
 
 The flag is on both commands because the two compile different code.
 `zena check --verify` covers a library that no program uses yet, with
@@ -1434,14 +1562,9 @@ Two costs come with this.
   seconds, and checking, reachability and lowering together about
   0.5. What `zena check` would take on a package is not measured.
 - **The editor.** The language service runs the type checker on each
-  edit. It can read kept verdicts for `static` clauses and should not
-  start the solver. Whether it runs value analysis on each edit
-  depends on the same measurement.
-
-[verifier.md](verifier.md) has one more flag, for an author's own
-loop: it builds while supposing the `static` clauses that are not
-proved, and prints them. That flag goes the other way from `--verify`
-and its name is still open.
+  edit. It can read cached and recorded verdicts for `static` clauses
+  and should not start the solver. Whether it runs value analysis on
+  each edit depends on the same measurement.
 
 Verification is not tied to optimization levels. An optimization level
 must not change which programs are accepted. GCC shows the cost of
@@ -1468,9 +1591,11 @@ Two kinds of statement behave differently at the boundary.
   clauses, the types of its fields, its internal casts. The proof runs
   where the package is developed, with the solver and as much time as
   it needs, and a program that depends on the package pays nothing.
-- **What a package demands of callers is the caller's.** A `requires`
-  clause or a parameter of a refinement type is checked at the call,
-  when the program runs, unless the caller's own build proves it.
+- **What a package demands of callers is the caller's.** An unmarked
+  `requires` clause is checked when the program runs unless the
+  caller's build proves it. A parameter of a refinement type asks the
+  caller for a validated value (by literal, flow rules, `static
+assert` or explicit `as`).
 
 Two precedents show the range of what "proved" means for a library.
 SPARK's containers have proved contracts on the caller's side only:
@@ -1487,66 +1612,77 @@ A proof made in the package helps a user's build only if the result
 reaches that build. Three mechanisms compose, cheapest first:
 
 1. **Make the obligation small enough for value analysis.** The user's
-   build then shows it again in negligible time, and nothing has to be
-   trusted. A typed field is this case.
-2. **Record the proof with the release.** The package says which
-   clauses were proved and by which toolchain, keyed by the content of
-   what the proof read ([library-proofs.md](library-proofs.md)).
+   build then proves it again in negligible time, and nothing has to
+   be trusted. A typed field is this case.
+2. **Record the proof with the release.** The package records which
+   clauses were proved, keyed by the source and semantic content of
+   what the proof read, with the toolchain version stored as metadata
+   so compiler upgrades do not force consumers to re-run the solver
+   ([library-proofs.md](library-proofs.md)).
 3. **Keep the run-time check** for whatever neither covers.
 
 The [measurement](#measurement) shows how much value analysis settles
 for the standard library today, with no clause added. In a caller, a
 counted loop over a `GrowableArray` is shown never to trip the index
-operator's guard. The prototype gets that by reading the operator's
-body, which a caller in another package may do only if the guard
-counts as contract
-([Failure of a precondition](#failure-of-a-precondition)). Inside the
-class, none of its own array accesses is shown in bounds, because the
-invariant `#length <= #buffer.length` is stated nowhere. Proving the
-standard library starts with stating such invariants.
+operator's guard. After inlining, the optimizer can delete that dead
+guard even without treating it as a contract; exposing the condition
+as a cross-package contract uses an explicit error-naming `requires`
+clause ([Failure of a precondition](#failure-of-a-precondition)).
+Inside the class, none of its own array accesses is shown in bounds,
+because the invariant `#length <= #buffer.length` is stated nowhere.
+Proving the standard library starts with stating such invariants.
 
 Whether a build may remove a run-time check because a recorded proof
 says the check cannot fail is not decided.
 
 ### What a client pays
 
-A library that states a great deal should not push its users into
-verification. Whether it does depends on how the library writes what
-it demands.
+A heavily verified library should not push its users into
+verification, or into slow solver builds. Whether it does depends on
+how the library writes its public preconditions.
 
-- **A `static requires` on a public function is the heaviest demand.**
-  Every caller has to have it shown, by the rules or by the solver,
-  and there is no run-time check to fall back on.
-- **An unmarked `requires` costs a client nothing to write.** The
-  function checks the condition when the program runs. Where value
-  analysis shows the condition at a call, the check can be removed for
-  that call. So the default for a public precondition should be
-  unmarked, with `static` kept for a condition that cannot be run or
-  is too slow to run.
-- **A refinement type on a public parameter** costs a client nothing
-  to write either. The client's package decides what an unshown value
-  costs ([The rule for an unshown value](#the-rule-for-an-unshown-value)):
-  a check when the program runs by default, and an `as` or a guard in
-  a strict package. A client that has no interest in verification
-  never sees an error from a library's refinement types.
+- **An unmarked `requires` costs a client nothing.** Callers pass
+  plain values with no casts and no solver runs. The callee checks the
+  condition when the program runs, and value analysis removes the
+  check for calls where it proves the condition. **Public
+  preconditions should be unmarked `requires` by default.**
+- **A refinement type on a public parameter** is a deliberate API
+  choice: callers supply a validated value (a literal, a value proved
+  by the specified flow rules, a `static assert`, or an explicit `as`
+  cast). Use a refinement type when callers benefit from validating
+  once and passing the validated value around (such as `Port` or
+  `AbsolutePath`), and use an unmarked `requires` when callers should
+  pass plain values with zero ceremony (such as `xs.slice(lo, hi)`).
+  A refinement type parameter never pulls the SMT solver into a
+  client's build.
+- **A `static requires` on a public function is the heaviest demand**,
+  and the only one that can force a client's build to invoke the SMT
+  solver. Public `static requires` should be rare, reserved for
+  conditions that are too expensive to run on every call (such as
+  `isSorted(xs)` on a binary search) or that cannot be run at all
+  (specification-only predicates).
 
-Three measures would keep a `static requires` from needing the solver
-in a client. None is built.
+Three measures limit when a public `static requires` pulls the solver
+into a client. None is built.
 
 1. **A stated set of conditions the rules handle.** Comparisons among
    parameters, constants and lengths, joined by `&&` and `||`; `!= null`;
    `x is R`; and a call of a predicate that changes nothing, such as
-   `isSorted(xs)`. A lint would report a public `static requires`
-   written outside the set.
-2. **A guarantee for that set: a guard always works.** For any
-   condition `C` in the set, a caller that writes `if (C) { f(…); }`
-   satisfies `static requires (C)` by the rules alone. A client then
-   never needs the solver for such a clause. The most it has to write
-   is the guard. [Guards and the conditions they meet](#guards-and-the-conditions-they-meet)
+   `isSorted(xs)`. A lint would warn on a public `static requires`
+   written outside this set.
+2. **A guarantee for runnable conditions in that set: a guard always
+   works.** For any runnable condition `C` in the set, a caller that
+   writes `if (C) { f(…); }` satisfies `static requires (C)` by the
+   rules alone and never invokes the solver. Note that this escape
+   hatch exists only for runnable conditions: an unrunnable
+   specification-only `static requires` cannot be tested in an `if`,
+   so callers must prove it (for example from a postcondition or
+   invariant provided by the library).
+   [Guards and the conditions they meet](#guards-and-the-conditions-they-meet)
    says what the guarantee rests on.
 3. **A report from the library's own calls.** The library's tests and
    examples call its API. `zena check --verify` can say, for each
-   public precondition, how many of those calls the rules showed and
+   public precondition, how many of those calls the rules proved and
    how many needed the solver. A clause that often needs the solver in
    the library's own code will need it in a client's.
 
@@ -1627,14 +1763,16 @@ over several values, such as that the midpoint `lo + div(hi - lo, 2)`
 of two indexes lies between them; a product; and a case analysis the
 summaries cannot hold.
 
-What a miss costs depends on the clause and on the client's package.
-For an unmarked `requires` the check stays and nothing fails. For a
-`static requires` the solver is asked, once, and the verdict is kept.
-Only a strict package turns a miss on a refinement type into an error,
-and such a package has asked for that. So the language promises the
-guard with the callee's own condition, and nothing about a narrower
-one. What the rules show for a narrower guard can grow, and the
-promise can be widened later if clients turn out to need it.
+What a miss costs depends on the kind of claim. For an unmarked
+`requires` or an explicit `as` cast, the run-time check stays and
+nothing fails to compile. For a `static requires`, the solver is asked
+once and the verdict is cached. For a base value used at a refinement
+type without `as`, a miss outside the small specified flow-rule set is
+a compile error, resolved with a guard, a `static assert` or an
+explicit `as` cast. For `static requires`, the language promises that
+a guard matching the callee's own runnable condition always satisfies
+it, and makes no promise about narrower guards; what the optimizing
+value analysis proves for narrower guards can grow freely over time.
 
 ## The compiler's passes
 
@@ -1752,21 +1890,21 @@ per function     value analysis → the solver (optional)
 program          reachability → lower to concrete ZIR → optimize → emit
 ```
 
-| Step                  | Unit        | Reads                                             | Produces                                                        | Redone when                                     |
-| :-------------------- | :---------- | :------------------------------------------------ | :-------------------------------------------------------------- | :---------------------------------------------- |
-| Parse                 | Library     | Source text                                       | Syntax tree                                                     | The file changes                                |
-| Bind                  | Library     | The tree; the exported names of its imports       | Scopes; what each name refers to; a skeleton per function body  | The file or an import's list of exports changes |
-| Check signatures      | Cycle group | The trees; the interfaces of imported libraries   | The interface of each library                                   | A file of the group or an imported interface    |
-| Check a body          | Function    | The body, its skeleton, interfaces                | A type for each node; narrowing; errors                         | The body or an interface it uses changes        |
-| Lower to template ZIR | Function    | The checked body and its skeleton                 | Template ZIR, with every clause check and refinement condition  | As for checking the body                        |
-| Flow checks           | Function    | Template ZIR, interfaces                          | Errors: use after a move, a value held across an `await`        | As for checking the body                        |
-| Summaries             | Package     | Template ZIR of the package, callees first        | A summary per function                                          | The function's ZIR or a callee's summary        |
-| Value analysis        | Function    | Template ZIR, interfaces, summaries               | Facts; each obligation shown or not; errors where one is needed | Any of the three changes                        |
-| The solver            | Function    | The same, and the same-package bodies it reads    | For each clause: proved, fails with an example, or not known    | Anything it read, or the compiler's version     |
-| Reachability          | Program     | Each library's exports, classes, calls and `new`s | Live functions, classes and type arguments; layouts; slots      | Every build                                     |
-| Lower to concrete ZIR | Program     | Template ZIR, reachability's answers              | A body per live function and type argument                      | Every build                                     |
-| Optimize              | Program     | Concrete ZIR, facts                               | Inlined and devirtualized code; shown checks removed            | Every build                                     |
-| Emit                  | Program     | Optimized ZIR                                     | The WebAssembly module                                          | Every build                                     |
+| Step                  | Unit        | Reads                                             | Produces                                                                                | Redone when                                     |
+| :-------------------- | :---------- | :------------------------------------------------ | :-------------------------------------------------------------------------------------- | :---------------------------------------------- |
+| Parse                 | Library     | Source text                                       | Syntax tree                                                                             | The file changes                                |
+| Bind                  | Library     | The tree; the exported names of its imports       | Scopes; what each name refers to; a skeleton per function body                          | The file or an import's list of exports changes |
+| Check signatures      | Cycle group | The trees; the interfaces of imported libraries   | The interface of each library                                                           | A file of the group or an imported interface    |
+| Check a body          | Function    | The body, its skeleton, interfaces                | A type for each node; narrowing; errors                                                 | The body or an interface it uses changes        |
+| Lower to template ZIR | Function    | The checked body and its skeleton                 | Template ZIR, with every clause check and refinement condition                          | As for checking the body                        |
+| Flow checks           | Function    | Template ZIR, interfaces                          | Errors: use after a move, a value held across an `await`                                | As for checking the body                        |
+| Summaries             | Package     | Template ZIR of the package, callees first        | A summary per function                                                                  | The function's ZIR or a callee's summary        |
+| Value analysis        | Function    | Template ZIR, interfaces, summaries               | Facts for check removal and the solver; refinement errors from the specified flow rules | Any of the three changes                        |
+| The solver            | Function    | The same, and the same-package bodies it reads    | For each clause: proved, fails with an example, or not known                            | Anything it read, or the compiler's version     |
+| Reachability          | Program     | Each library's exports, classes, calls and `new`s | Live functions, classes and type arguments; layouts; slots                              | Every build                                     |
+| Lower to concrete ZIR | Program     | Template ZIR, reachability's answers              | A body per live function and type argument                                              | Every build                                     |
+| Optimize              | Program     | Concrete ZIR, facts                               | Inlined and devirtualized code; shown checks removed                                    | Every build                                     |
+| Emit                  | Program     | Optimized ZIR                                     | The WebAssembly module                                                                  | Every build                                     |
 
 How the concerns of this document map onto the steps:
 
@@ -1972,53 +2110,62 @@ What these suggest for the three costs:
 
 ## Decisions
 
-| Question                                                            | State                                                 |
-| :------------------------------------------------------------------ | :---------------------------------------------------- |
-| Only contracts cross a package boundary                             | Decided                                               |
-| A tool writes found facts into the source as clauses                | Decided, not built                                    |
-| Every stage that makes or refines ZIR is called lowering            | Agreed; [ir.md](ir.md) still says "link"              |
-| Lower to what is known, and refine when the program is known        | Decided in principle; [ir.md](ir.md) plans most of it |
-| A control-flow skeleton from syntax, shared by checker and lowering | Agreed in discussion, not designed                    |
-| `pop()` on an empty array is a failed precondition                  | Agreed                                                |
-| Generic inference takes the base type when arguments mix the two    | Leaning yes                                           |
-| The pass of fixed rules is called value analysis                    | Decided                                               |
-| An unshown value gets an inserted check, or an error when strict    | Decided, not built                                    |
-| Strict is a setting of a whole package, in its manifest             | Decided; the field's name is open                     |
-| A build trusts a proof record that ships with a package             | Decided, not built                                    |
-| A command that runs a package's recorded proofs again               | Open                                                  |
-| A guard with the callee's own condition always satisfies it         | Decided; the set of conditions is not written         |
-| What the rules show for a narrower guard is promised                | Decided: no, it may only grow                         |
-| A public precondition is unmarked unless it cannot be run           | Open                                                  |
-| `zena check` asks the solver about `static` clauses, as a build     | Decided, not built                                    |
-| `--verify` on `zena check` and `zena build`; no `zena verify`       | Decided, not built                                    |
-| A command that lists the inserted checks still in a build           | Open                                                  |
-| A `var` takes the base type, with facts tracked per point           | Open                                                  |
-| How a precondition names its error                                  | Open                                                  |
-| A guard at a function's entry is read as a precondition             | Open; the prototype measures it                       |
-| A build removes a check that a recorded proof covers                | Open                                                  |
-| A getter that only returns a field is read as the field elsewhere   | Open; the prototype does it                           |
-| How a class invariant between two fields is stated for the pass     | Open                                                  |
-| The name of the type: `NonNegative`, `Natural` or `Index`           | Open                                                  |
-| Where the rules of value analysis are specified                     | Open                                                  |
+States below distinguish what is already **Decided** in existing
+design documents from what this document puts forward as **Proposed**
+or leaves **Open**.
+
+| Question                                                                       | State                                                     |
+| :----------------------------------------------------------------------------- | :-------------------------------------------------------- |
+| Only contracts cross a package boundary                                        | Decided ([verifier.md](verifier.md))                      |
+| A tool writes found facts into the source as clauses                           | Decided, not built ([verifier.md](verifier.md))           |
+| Lower to what is known, and refine when the program is known                   | Decided in principle; [ir.md](ir.md) plans most of it     |
+| Every stage that makes or refines ZIR is called lowering                       | Proposed; [ir.md](ir.md) still says "link"                |
+| A control-flow skeleton from syntax, shared by checker and lowering            | Proposed, not designed                                    |
+| `pop()` on an empty array is a failed precondition                             | Proposed                                                  |
+| Generic inference takes the base type when arguments mix the two               | Proposed                                                  |
+| The pass of fixed rules is called value analysis                               | Proposed                                                  |
+| Explicit refinement checks everywhere (no silent checks, no `strict` dialect)  | Proposed                                                  |
+| Small specified flow-rule set for refinements; full value analysis optimizes   | Proposed                                                  |
+| Flow-proved refinement conversion preserves nominality between distinct types  | Proposed                                                  |
+| Solver-proved `static assert` supplies facts to flow rules and value analysis  | Proposed                                                  |
+| Published proof records key on source/semantic hashes, toolchain as metadata   | Proposed                                                  |
+| A build trusts a proof record that ships with a package                        | Proposed                                                  |
+| A command that runs a package's recorded proofs again                          | Open                                                      |
+| Public preconditions default to unmarked `requires`; `static` only when needed | Proposed                                                  |
+| A guard matching a runnable `static requires` always satisfies it              | Proposed; the set of conditions is not written            |
+| Narrower guards are not promised for `static requires`                         | Proposed; check removal for narrower guards may only grow |
+| `zena check` asks the solver about `static` clauses, as a build does           | Proposed                                                  |
+| `--verify` on `zena check` and `zena build`; no separate `zena verify`         | Proposed                                                  |
+| Fast development flag (`--trust-static` / `--no-verify`) skips solver          | Proposed; flag name is open                               |
+| Preconditions with a custom error use explicit `requires … else throw …`       | Proposed; syntax is open                                  |
+| Plain entry guards are optimized after inlining, never treated as contracts    | Proposed                                                  |
+| A `var` takes the base type, with facts tracked per point                      | Open                                                      |
+| A build removes a check that a recorded proof covers                           | Open                                                      |
+| A getter that only returns a field is read as the field elsewhere              | Open; the prototype does it                               |
+| How a class invariant between two fields is stated for the pass                | Open                                                      |
+| The name of the type: `NonNegative`, `Natural` or `Index`                      | Open                                                      |
+| Where the specified flow rules are documented                                  | Open                                                      |
 
 ## Documents affected
 
-- [refinement-types.md](refinement-types.md): the rule for a base
-  value where a refinement type is expected, which is an inserted
-  check by default and an error in a strict package; the type of a
-  `var`; and generic inference.
+- [refinement-types.md](refinement-types.md): flow-proved conversion
+  from a base type under the small specified flow-rule set, keeping
+  `as` explicit for run-time checks and preserving nominality; the
+  type of a `var`; and generic inference.
 - [verifier.md](verifier.md): "Provers" describes interval analysis as
-  not built; the prototype and its rules belong there, with the
-  relation between value analysis and the solver. "Builds" gains
-  value analysis in every build, the proof record, and how
-  `zena check`, `zena build` and `--verify` divide the work.
-- [contracts.md](contracts.md): how a precondition names its error,
-  and guards read as preconditions.
+  not built; the prototype and its rules belong there, with how
+  `static assert` feeds facts back into flow rules and value analysis.
+  "Builds" gains value analysis in every build, source-hashed proof
+  records, the fast solver-bypass flag, and how `zena check`,
+  `zena build` and `--verify` divide the work.
+- [contracts.md](contracts.md): explicit error-naming syntax for
+  `requires`, and guidance that public preconditions default to
+  unmarked `requires`.
 - [ir.md](ir.md): clause and fact records in template ZIR, fact passes
   between the two lowerings, proof results in the cache, and the name
   of the whole-program phase.
-- [library-proofs.md](library-proofs.md): what a release records about
-  its proofs.
+- [library-proofs.md](library-proofs.md): source and semantic hashing
+  for shipped proof records, with toolchain metadata.
 - [class-invariants.md](class-invariants.md): a typed field as the
   cheapest form of a class invariant.
 
