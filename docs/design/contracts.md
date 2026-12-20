@@ -593,6 +593,27 @@ what the prover can reason about, so that a `static` clause may mention
 the type ([refinement-types.md](./refinement-types.md), "`static`
 refinements").
 
+### Expected failures versus preconditions
+
+Zena separates expected, recoverable failures from programmer bugs
+([checks-and-proofs.md](./checks-and-proofs.md)):
+
+- **Expected, recoverable failures** return a value
+  (`inline (true, T) | (false, _)`, `Option<T>`, `Result<T, E>`), as
+  in `map.get(k)`, `arr.get(i)`, `arr.tryPop()` and `parsePort(s)`.
+- **Precondition violations (caller bugs)** use unmarked `requires`
+  clauses, throwing `ContractError` when violated at run time (for
+  example, `map[k]`, `arr[i]` and `arr.pop()`). Public preconditions
+  default to unmarked `requires` so unverified consumers pay zero
+  casts and zero solver runs, while value analysis and `--verify`
+  remove proved checks and `--verify=strict` (SPARK Silver) rejects
+  unproved calls.
+- **Plain `if (…) throw` guards in bodies** remain ordinary body code
+  and are never reclassified as contracts (so expected thrown errors
+  are not misreported as precondition violations). Value analysis and
+  dead-branch elimination after inlining still remove unreachable
+  guards as an optimization.
+
 ## Alternatives considered
 
 ### Conditions without parentheses

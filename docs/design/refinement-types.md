@@ -86,9 +86,11 @@ type Sorted = (i32, i32) where (self[0] <= self[1]);
 - A refinement is declared at the top level of a library. Inside a
   function the predicate could read the function's variables, and the
   type would then mean something different in each call.
-- `distinct` and `opaque` are not written on a refinement. It is
-  distinct already ([Identity](#identity)). A refinement that only its
-  own file can cast to is a refinement of an opaque type.
+- `distinct` and `opaque` may be written on a refinement to create a
+  nominal domain barrier (`distinct type Port = i32 where (self > 0 &&
+self < 65536)`). Plain `where` refinements without `distinct` are
+  structural constraints over their base type ([Identity](#identity)).
+  An `opaque` refinement can only be cast to in its own library.
 
 Refinements are declared, and named. An anonymous refinement in an
 annotation (`n: i32 where (self > 0)`) is left out of this design; the
@@ -144,47 +146,75 @@ are errors, because they would have to run each member's condition in
 turn. Code that wants that writes it: `if (n is Positive) { ... }` and
 then `if (n is Small) { ... }` each give a value of the union.
 
-A `var` initialized with a refinement's value has the refinement's
-type, as a `let` has, so `var n = p; n += 1;` is an error and
-`var n: i32 = p;` is the way to count from `p`.
+An unannotated `var` initialized from a **structural** refinement's
+value widens its assignable type to the base type (`var n = p;` has
+assignable type `i32`, so `n += 1` compiles), while the specified flow
+rules track the initial refinement fact at each point
+([value-analysis.md](./value-analysis.md)). A `let` keeps the
+refinement type (`let n = p;` is `Positive`), an explicit annotation
+(`var n: Positive = p;`) locks the assignable type, and a `distinct`
+refinement (`var port = myPort;`) never widens across the `distinct`
+barrier. Similarly, when generic type inference combines arguments of
+a refinement type and its base type (`equal(xs.length, n)`), the type
+parameter is inferred as the base type.
 
 ### Introduction
 
-A value takes on a refinement in three ways:
+A value takes on a refinement in four ways, keeping every run-time
+check explicit in the source (no implicit run-time checks are ever
+inserted):
 
 - **A checked cast.** `x as Positive` evaluates the predicate on `x` and
   fails the way a contract clause fails: a `ContractError` whose message
   names the type and its predicate, `Positive requires (self > 0)`. The
-  cast is the one place the check runs.
+  cast is the one place a run-time check runs.
 - **A literal.** `let p: Positive = 5;` is accepted when the checker can
-  evaluate the predicate on the literal and it is true. The first
-  version evaluates comparisons and arithmetic on integer, string and
-  boolean literals and refuses anything else, with the cast as the way
-  out: `expensive() as Positive`.
+  evaluate the predicate on the literal and it is true.
 - **A type test.** `if (x is Positive) { ... }` evaluates the predicate
   and narrows `x` to `Positive` on the true branch, as `is` narrows to a
   class. The predicate is a boolean expression, so a type test on a
   refinement is a run-time test, the same as a class test is.
-
-A fourth way is what the verifier adds later: after
-`if (x <= 0) { return 0; }`, `x as Positive` is justified by the flow
-and its check can be deleted. The checker does not read predicates that
-way itself.
+- **Specified flow rules (proposed, [value-analysis.md](./value-analysis.md)).**
+  When a small, documented set of local flow rules proves that a value
+  of the base type satisfies the predicate — from a guard
+  (`if (x > 0)`), simple constant-bounded integer ranges, counted loop
+  bounds, pure-call congruence (`if (p.startsWith('/'))`), or a
+  solver-proved `static assert` — the value is accepted with no cast
+  and no run-time check. Otherwise the compiler reports an error,
+  resolved by a guard, a `static assert`, or an explicit `as` cast.
+  Full value analysis and `--verify` can also eliminate redundant
+  explicit `as` checks when proved.
 
 ### Identity
 
-A refinement is a nominal type, as a distinct type is. Two declarations
-with the same base and the same predicate are two types; a value of one
-becomes a value of the other through a cast, checked against the
-target's predicate. The verifier can later prove one predicate implies
-another and make such a cast free, and that is a question for a
-verifier, not for the type checker.
+Plain `where` refinements are **structural** constraints over their
+base type, and `distinct type` provides **nominal** domain barriers
+([checks-and-proofs.md](./checks-and-proofs.md)):
 
-A refinement of a distinct or opaque type keeps the base's rules.
-`type Depth = Meters where (self >= 0 as Meters)` can only be cast to
-from a `Meters`, and an opaque base can only be cast to in its own
-file, so an opaque refinement has one source of values and one
-predicate at it.
+```zena
+// Structural refinements over i32:
+type NonNegative = i32 where (self >= 0);
+type Positive = i32 where (self > 0);
+type PositiveEven = i32 where (self > 0 && self % 2 == 0);
+
+// Nominal domain barriers:
+distinct type Port = i32 where (self > 0 && self < 65536);
+distinct type UserId = i32 where (self > 0);
+```
+
+Under the specified flow rules, a `Positive` passes where a
+`NonNegative` is expected, and a `PositiveEven` passes to both
+`Positive` and `Even` by splitting `&&`. Non-obvious relationships
+between unrelated predicates use declared chaining
+(`type AbsolutePath = NonEmptyString where (self.startsWith('/'))`),
+a solver-proved `static assert`, or an explicit `as` cast.
+
+A `distinct` or `opaque` refinement keeps its nominal barrier: passing
+a `Port` to `deleteUser(id: UserId)` or passing `xs.length`
+(`NonNegative`) to `connect(port: Port)` is always a compile error.
+`type Depth = Meters where (self >= 0 as Meters)` can only be formed
+from a `Meters`, and an `opaque` refinement can only be cast to in its
+own library.
 
 ### Representation
 

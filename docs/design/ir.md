@@ -1330,16 +1330,28 @@ The two-phase model from `separate-compilation.md` maps on directly, with
 its `IRExpr` tree replaced by ZIR bodies:
 
 - **Phase 1 — per file, cacheable, parallel:** parse → check → lower to
-  template ZIR. Artifact: `.zir` = header (magic `ZIR\0`, format version,
-  source hash, compiler version) + module summary (exports, class
-  hierarchy fragment, interface impls — what link-time RTA needs without
-  bodies) + per-function template bodies. Cache key: (source hash, ZIR
-  format version, compiler version, dependency _interface_ hashes — the
-  export-signature machinery in `compiler.zena:575` already computes
-  exactly this).
-- **Phase 2 — whole-program link:** load summaries → RTA over summaries →
-  instantiate needed bodies from templates → §9 loop → §10 sweep → emit.
-  Only phase 2 reruns on a cache hit, and phase 2's inputs are bulk array
+  **open ZIR** (pre-reachability IR with open operations and open type
+  parameters, keeping clause checks and refinement conditions so one
+  lowering serves both builds and `--verify`; see
+  [checks-and-proofs.md](./checks-and-proofs.md) and
+  [library-proofs.md](./library-proofs.md); generic-body copying uses
+  [template-zir.md](./template-zir.md)). Fact passes — move/`await`
+  flow checks, intra-package summaries, value analysis
+  ([value-analysis.md](./value-analysis.md)) and optional solver proofs
+  — run on open ZIR before reachability, while checker narrowing stays
+  in `flow.zena`. Artifact: `.zir` = header (magic `ZIR\0`, format
+  version, source hash, compiler version) + module summary (exports,
+  class hierarchy fragment, interface impls — what link-time RTA needs
+  without bodies) + per-function open ZIR bodies. Cache key: (source
+  hash, ZIR format version, compiler version, dependency _interface_
+  hashes — the export-signature machinery in `compiler.zena:575`
+  already computes exactly this).
+- **Phase 2 — whole-program concrete lowering & link:** load summaries
+  → RTA over summaries → lower needed bodies to concrete ZIR
+  (instantiating generics and dropping checks proved or skipped for
+  this build) → §9 optimize loop → §10 prune & layout (finalizing
+  struct layouts and vtable slots after optimization) → emit. Only
+  phase 2 reruns on a cache hit, and phase 2's inputs are bulk array
   loads instead of parse+check.
 
 Constraints to accept up front:
