@@ -179,7 +179,7 @@ WASI operations frequently fail (file not found, permission denied). Two options
 
 ```zena
 // Standard library Result type — an inline multi-value union, so returning
-// one costs no allocation. See components/wit-interop.md Part 8a.
+// one costs no allocation. See components/wit-interop.md Part 7.
 type Result<T, E> = inline (true, T, _) | inline (false, _, E);
 
 let openAt = (path: String): Result<Descriptor, FsErrorCode> => { ... };
@@ -199,7 +199,7 @@ if (let (true, fd) = openAt("config.json")) {
 > multi-value form above, matching the existing iterator protocol
 > (`next(): inline (true, T) | inline (false, _)`). Note inline tuples cannot be
 > stored or passed as arguments, so a `result` nested inside `future`/`option`
-> needs a boxed carrier; components/wit-interop.md Part 8a has the measurements and the
+> needs a boxed carrier; components/wit-interop.md Part 7 has the measurements and the
 > open choice.
 
 **Option B: Exceptions** (for unexpected failures)
@@ -277,7 +277,7 @@ The standard library provides a `Result<T, E>` type for explicit error handling:
 
 ```zena
 // Standard library Result type (from zena:core) — inline multi-value union;
-// see components/wit-interop.md Part 8a.
+// see components/wit-interop.md Part 7.
 type Result<T, E> = inline (true, T, _) | inline (false, _, E);
 
 // Extension methods (via extension class)

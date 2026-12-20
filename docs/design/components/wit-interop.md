@@ -40,9 +40,7 @@ the tree, and `packages/stdlib/zena/wit/` vendors WASI 0.3 only.
 Compilation targets — `core`, `js`, `zena-js`, `component`, and
 `zena-component` — are defined in [targets.md](../targets.md). Component binary
 encoding and the two-core-module memory layout are covered in
-[emission.md](./emission.md). Part 7 below ("You can have an HTTP server
-_before_ async") is kept as historical context for why p2 was originally
-considered; the p3-first decision supersedes it.
+[emission.md](./emission.md).
 
 ---
 
@@ -96,14 +94,14 @@ is frozen in the world at compile time. You choose how many `handler`s you want
 and what to call them when you write the world; you cannot ask for an
 `n+1`-th at runtime.
 
-> **On the `wasi:http` comment.** `wasi:http@0.3.0-rc-2025-09-16` carries a
+> **On the `wasi:http` comment.** `wasi:http@0.3.0` carries a
 > `client` interface duplicating `handler`, explaining that "some Component
 > Model tooling (including WIT itself) is unable to represent a component
 > importing two instances of the same interface." As of `wasm-tools` 1.252.0
 > that is no longer true of WIT or of the binary format — the test above is
 > exactly the shape it says is impossible. Treat the comment as stale, or as
-> referring to specific guest bindgen toolchains. It is **not** a constraint
-> Zena needs to design around; we write our own bindgen.
+> referring to specific guest toolchains; it is **not** a constraint Zena needs
+> to design around.
 
 ### 2. An _exported interface_ — you don't get one, you **implement** it.
 
@@ -147,7 +145,7 @@ import {Request, Response, Handler} from 'wasi:http/handler';
 
 `wasi` is the package, `http/handler` is the path. **No new specifier grammar.**
 
-Versions deliberately do _not_ appear in the specifier — `@0.3.0-rc-2025-09-16`
+Versions deliberately do _not_ appear in the specifier — `@0.3.0`
 is not valid in a Zena specifier and adding it would fork the grammar for one
 consumer. The version is pinned in the resolution file, which is already where
 Zena pins things:
@@ -157,7 +155,7 @@ Zena pins things:
   "packages": {
     "wasi": {
       "wit": "./wit",
-      "world": "wasi:http/service@0.3.0-rc-2025-09-16"
+      "world": "wasi:http/service@0.3.0"
     }
   }
 }
@@ -206,8 +204,17 @@ selects the unaliased slot.
 **DECIDE**: `#slot` on the specifier, versus declaring slots in the manifest and
 importing them as distinct module names. The specifier form keeps the slot
 visible at the use site; the manifest form avoids new specifier grammar. Weak
-recommendation for the specifier form — the slot is load-bearing information
+recommendation for the specifier form — the slot is important information
 about the component's world and belongs where a reader will see it.
+
+For example, `wasi:http/middleware` both imports and exports `handler`:
+
+```zena
+import {handle as upstream} from 'wasi:http/handler#upstream';
+```
+
+The emitted world is `import upstream: wasi:http/handler; export
+wasi:http/handler;`, and a composer decides what fills `upstream`.
 
 This is the piece that makes the capability story in the next section work at
 the component boundary rather than only inside the guest.
@@ -226,10 +233,9 @@ reconcile ambient imports with [capabilities.md](../capabilities.md):
 3. **A class implementing (2) by forwarding to (1)**, plus one singleton per
    declared import slot.
 
-This is exactly the shape the stdlib already uses for console
-(`console/interface.zena` declares `Console`; `console/wasi.zena` and
-`console/host.zena` implement it; `zena-package.json` picks per target). WIT
-bindgen generalizes an existing, working pattern rather than inventing one.
+This is the shape the stdlib uses for console (`console/interface.zena`
+declares `Console`; `console/component.zena` and `console/host.zena` implement
+it; `zena-package.json` picks per target).
 
 Layer 2+3 is what reconciles the Component Model with
 [capabilities.md](../capabilities.md), which wants "capability received, not
@@ -330,9 +336,7 @@ composed into a middleware chain no matter how good the composer is.
 synthesized modules implement and cite. Measured over the pinned
 `wasi-http` tree (WASI p2: 33 files, 7 packages, 32 interfaces, 173
 functions). Counts are comment-stripped text matches, so ±a few — they
-are for sizing, not accounting. (State column refreshed 2026-08-17:
-the narrow integers, `FixedArray<u8>` and `Result` rows landed since
-the measurement.)
+are for sizing, not accounting.
 
 | WIT                        | Zena                                                                                   | p2 uses           | State                      |
 | -------------------------- | -------------------------------------------------------------------------------------- | ----------------- | -------------------------- |
@@ -452,11 +456,11 @@ same machinery from the parallelism side. The unified ownership system lives in
 - **Synthesized signatures mark consuming operations** via `Own<R>` parameters
   and `Borrow<R>` for borrowed parameters / method receivers.
 
-### `disown`/`adopt` are the handle-table transitions (2026-08-06)
+### `disown`/`adopt` are the handle-table transitions
 
-ownership.md §"Disowning and adopting" adds `Unmanaged<T>` plus two conversions,
-and they are not merely a user-facing escape hatch — **they are the ABI
-boundary operation**, so bindgen needs them either way:
+ownership.md §"Disowning and adopting" defines `Unmanaged<T>` plus two
+conversions. Beyond being a user-facing escape hatch, **they are
+the ABI boundary operation**, so synthesized wrappers use them directly:
 
 - An **exported** function returning `own<T>` must hand the raw handle index to
   the host and stop tracking it. That is `disown`.
@@ -534,244 +538,12 @@ hand where unobserved): as a resource class it could not extend
 `Future`, so `await` on it would go, and the futures `wasi:http`
 returns sit inside tuples, where an owner cannot live.
 
-### Sequencing — revised 2026-08-06
-
-Bindgen's hard dependency is **O0, not O2**. O0 freezes the type lattice —
-`Own<T>`/`Borrow<T>`/`Unmanaged<T>`, `resource class`, `disown`/`adopt` — with
-runtime-only enforcement of move discipline. Since O2 upgrades detection from
-runtime to compile time _without changing any signature_, generated wrappers can
-be written once against their final API as soon as O0 lands, which is much
-earlier than the previous "wait for layers 0–2" reading implied. Stages 1, 2, 4
-and 6 below remain independent of ownership entirely and proceed in parallel.
-
 ---
 
-## Part 7: You can have an HTTP server _before_ async
+## Part 7: `Result` as an inline union
 
-This matters for sequencing, so it deserves to be explicit.
-
-**p3's `handler` is async and needs the whole CPS transform:**
-
-```wit
-// wasi:http@0.3.0-rc-2025-09-16
-interface handler {
-  handle: async func(request: request) -> result<response, error-code>;
-}
-```
-
-**p2's `incoming-handler` is completely synchronous:**
-
-```wit
-// wasi:http@0.2.8
-interface incoming-handler {
-  handle: func(request: incoming-request, response-out: response-outparam);
-}
-```
-
-p2 hands you a `response-outparam` instead of returning a response, and its
-stream writes are blocking (`blocking-write-and-flush`). A p2 HTTP server
-therefore needs **no `async`, no CPS transform, no waitable sets** — only
-bindgen, the canonical ABI, resources, and component emission. It runs under
-`wasmtime serve` today.
-
-That makes p2 the right first target: it is reachable without the largest
-unbuilt item on the roadmap, and every piece it forces us to build (lift/lower,
-resource tables, `cabi_realloc`, component emission, bindgen) is needed
-unchanged for p3. When async lands, p3 is a re-run of bindgen against a
-different world plus the callback ABI.
-
-### Sketch: p2 server, with generated bindings
-
-```zena
-import {IncomingHandler, IncomingRequest, ResponseOutparam,
-        OutgoingResponse, Fields} from 'wasi:http/types';
-
-@exports('wasi:http/incoming-handler')
-export class Server implements IncomingHandler {
-  handle(request: IncomingRequest, responseOut: ResponseOutparam): void {
-    let response = new OutgoingResponse(new Fields());
-    response.setStatusCode(200);
-    let body = response.body();          // result<outgoing-body, _>
-    ResponseOutparam.set(responseOut, ok(response));
-    let stream = body.write();
-    stream.blockingWriteAndFlush(bytes('hello from zena'));
-    OutgoingBody.finish(body, none);
-  }
-}
-```
-
-Every call there is a plain synchronous call. The only machinery required is
-faithful resource wrappers and the canonical ABI.
-
-### The same thing on p3, once async exists
-
-```zena
-import {Handler, Request, Response, ErrorCode} from 'wasi:http/handler';
-
-@exports('wasi:http/handler')
-export class Server implements Handler {
-  async handle(request: Request): Result<Response, ErrorCode> {
-    let (response, transmitted) = Response.new(
-      new Fields(), some(streamOf('hello from zena')), futureOk(none));
-    return ok(response);
-  }
-}
-```
-
-Note how much p3 improves the shape — but also that `Response.new` returns a
-tuple whose second element is a `future` you are expected to await for the
-transmission result. **Bindgen should stay faithful and dumb**; ergonomics
-belong in a hand-written `zena:http` layer above the generated bindings, not in
-the generator.
-
-### Middleware: why named slots earn their keep
-
-`wasi:http/middleware` both imports and exports `handler` — the upstream and
-downstream ends of a chain. With slot syntax (Part 2) that is directly
-expressible:
-
-```zena
-import {Handler, Request, Response, ErrorCode} from 'wasi:http/handler';
-import {handle as upstream} from 'wasi:http/handler#upstream';
-
-@exports('wasi:http/handler')
-export class Logger implements Handler {
-  async handle(request: Request): Result<Response, ErrorCode> {
-    log(`--> ${request.getMethod()}`);
-    let response = await upstream(request);   // forward to the next handler
-    log(`<-- done`);
-    return response;
-  }
-}
-```
-
-The emitted world is `import upstream: wasi:http/handler; export
-wasi:http/handler;`, and a composer decides what fills `upstream`. Without slot
-naming this component cannot be written at all — which is the concrete reason
-open question 2 is not cosmetic.
-
----
-
-## Part 8: What has to be built
-
-**Re-ordered 2026-08-06.** The original ordering put "first-class WIT imports"
-first and "bindgen, types only" third, as if binding symbols were separable
-from typing them. It is not: synthesizing a `ModuleExports` _is_ the type side
-of bindgen, and it cannot be done for a WIT that mentions `result` or a
-`resource` — which, measured on p2, is 45% and 79% of all functions
-respectively. So the language work that gives those two a Zena type now comes
-first.
-
-The revised order, decided with the measurements in Part 5:
-
-| #   | Stage                                                    | Why here                                         |
-| --- | -------------------------------------------------------- | ------------------------------------------------ |
-| 0a  | **`Result<T,E>` + `inline` in type aliases**             | gates 45% of p2 functions                        |
-| 0b  | **Narrow integers `u8`/`u16`/`i8`/`i16`**                | gates `list<u8>`, 34 direct uses                 |
-| 0c  | **`FixedArray<u8>`/`Array<u8>`; retire `ByteArrayType`** | the body/bytes type                              |
-| 0d  | **`Disposable`**                                         | gives `resource` a Zena shape (79% of functions) |
-| 1   | First-class WIT imports                                  | now has a type for everything it must bind       |
-| 2…  | Canonical ABI, ownership, component emission, p2 server  | unchanged below                                  |
-
-Stages 0a–0d are **language and stdlib work** (all landed; the TypeScript
-bootstrap compiler was subsequently retired — see
-[bootstrap-retirement.md](../bootstrap-retirement.md)).
-
-Stage 0d deliberately ships `Disposable` _before_ the full ownership model of
-stage 5. Resources get a `final class` wrapping the handle plus the Part 6
-`owned|moved|dropped` flag, with runtime checks and no static affine
-guarantees. That is not a stopgap to be thrown away: Part 6 already concluded
-the flag is the permanent story for the non-affine half, and stage 5's
-`Own<T>`/`Borrow<T>` tightens the same surface API rather than replacing it.
-It is viable now because WIT borrows are overwhelmingly _implicit_ — 137 of
-p2's 173 functions are resource methods, each an implicit `borrow<self>`,
-while explicit `own<>` appears zero times and explicit `borrow<>` only 13. The
-hard part of ownership governs the rare case; the common case is "call a
-method on a handle you hold".
-
-The alternative — allowing imports but forbidding `resource` — was rejected:
-it removes `input-stream`, `output-stream`, `pollable`, `fields`,
-`incoming-request`, `outgoing-body` and `descriptor`, which is not a subset of
-WASI so much as its absence. At most 36 free functions would remain, several of
-which take or return resources anyway.
-
----
-
-Original stage list, still accurate from stage 2 onward; each stage is useful
-on its own.
-
-1. **Parser → compiler integration.** The parser now has a public entry point
-   (`zena-lang:wit-parser` — `parse`, `parseSyntax`, `resolve`, `toJson`) and is a
-   package of the repository's workspace, so any Zena code in the repo can
-   import it. Real `wasi:http` parses and resolves today, p2 and p3 both.
-
-   There is no bootstrap decision to make: the self-hosted compiler consumes the
-   parser as source, like any other Zena package. (`wit-parser.md` used to carry
-   a "Bootstrapping Strategy" section proposing a prebuilt `.wasm` checked into
-   `packages/compiler`; that assumed the TypeScript compiler was the consumer,
-   and has been removed.)
-
-   What remains is making WIT imports _first-class_: a WIT-backed package
-   resolving to a `SourceFile` whose `ModuleExports` are synthesized from the
-   resolved WIT, so `import {Request} from 'wasi:http/types'` binds real symbols
-   with no generated source.
-
-   This used to say it was blocked on the self-hosted compiler being able to
-   compile `packages/wit-parser` at all. That is fixed — all 12 modules compile
-   and the package is consumable (PRs #164, #165, #171). It is now blocked only
-   on stages 0a–0d above, which give it types to bind.
-
-2. **`Result<T, E>` in the stdlib — as an inline multi-value union, not a
-   heap type.** Blocks essentially every binding. **DECIDED 2026-08-05:** the
-   representation is
-
-   ```zena
-   type Result<T, E> = inline (true, T, _) | inline (false, _, E);
-   ```
-
-   not a sealed class or a record union. Zena already has this idiom — the
-   iterator protocol is `next(): inline (true, T) | inline (false, _)` — and
-   inline tuples compile to WASM multi-value returns, so an ok/err return costs
-   no allocation. Pattern-based narrowing (`if (let (true, v) = f())`) already
-   works on it. See Part 8a for where this meets WIT.
-
-3. **Bindgen, types only.** WIT types → Zena declarations. No ABI yet.
-   Verifiable against real `wasi:http` WIT.
-
-   Mostly **absorbed into stages 0a–0d and 1**: once every WIT construct has a
-   Zena type and imports synthesize a `ModuleExports`, "bindgen, types only"
-   _is_ stage 1. What remains distinct is the ability to **dump** the
-   synthesized declarations as Zena source — a verification and debugging
-   artifact, letting us diff our type mapping against real `wasi:http` by
-   reading it.
-
-   This item used to read "output is checkable Zena source", which invited the
-   opposite reading: that bindings are _delivered_ as generated `.zena` files.
-   They are not — see Part 2. Zena binds symbols directly, with no generated
-   source on the build path.
-
-   Resource wrappers no longer wait for stage 5; stage 0d gives them their
-   shape, which stage 5 tightens rather than replaces.
-
-4. **Canonical ABI.** Lift/lower for string/list/record/variant/flags,
-   `cabi_realloc` (build on the existing `FreeListAllocator` in
-   `stdlib/zena/memory.zena`), post-return, and resource tables with the Part 6
-   state flag in every generated wrapper.
-5. **Ownership** — [ownership.md](../ownership.md), Track O (landed): the type
-   lattice and drop protocol, `using`, checker flow graph, affine move
-   checking, implicit drop, and `ResourceCell<T>`.
-6. **Component emission.** Native `BinaryEmitter` component encoding landed
-   ([emission.md](./emission.md)) rather than shelling out to `wasm-tools`.
-7. **HTTP server end-to-end** under `wasmtime serve` / `zena-runtime`, exporting
-   `wasi:http/handler@0.3.0` (landed).
-8. **p3** — done: the callback ABI and `future`/`stream` over Zena async live
-   in `zena:wasi` (see [emission.md](./emission.md) and
-   [async-exports.md](./async-exports.md)).
-
-### Part 8a: `Result` as an inline union, measured against real WIT
-
-The inline representation fits WIT's _shape_ exactly. WIT's `result` has four
-forms and our parser already models them as `ResultKind(ok: TypeRef | null, err:
+The inline representation fits WIT's _shape_ directly. WIT's `result` has four
+forms and the WIT parser models them as `ResultKind(ok: TypeRef | null, err:
 TypeRef | null)`, which maps onto the two arms with `_` in the unit slots:
 
 | WIT            | Zena                                          |
@@ -781,234 +553,42 @@ TypeRef | null)`, which maps onto the two arms with `_` in the unit slots:
 | `result<_, E>` | `inline (true, _, _) \| inline (false, _, E)` |
 | `result`       | `inline (true, _, _) \| inline (false, _, _)` |
 
-No conflict there — and `result<_, E>` is the single most common form in real
-WASI (117 of 291 occurrences), which is exactly the case that benefits most from
-not allocating.
-
-**The constraint is position, not shape.** The language reference is explicit
-that inline tuples "only exist in return position and destructuring — they
-cannot be stored in variables or passed as arguments". Real WASI uses `result`
-in all of those forbidden positions. Counted across the three pinned trees
-(291 `result` occurrences total):
+Measured across the pinned WASI trees (291 `result` occurrences total),
+`result<_, E>` is the single most common form (117 occurrences), and roughly
+88% of uses appear in return position where the inline multi-value tuple costs
+no heap allocation. The remaining ~12% appear in stored or nested positions:
 
 - **31** nested inside another generic — `future<result<_, error-code>>` (25,
-  all of p3's async surface), `option<result<…>>`, `tuple<…, future<result<…>>>`
+  across WASI 0.3's async surface), `option<result<…>>`, `tuple<…, future<result<…>>>`
 - **4** in parameter position —
   `consume-body: static func(this: request, res: future<result<_, error-code>>)`
 - **2** nested in itself — `option<result<result<option<trailers>, error-code>>>`
-  in `wasi:http` p2, where the outer result means "already taken" and the inner
-  one is the actual outcome
 - **1** as a record field — `response: result<outgoing-response, error-code>`
 
-So roughly 88% of uses are plain return-position results the inline form covers
-perfectly, and ~12% are positions it cannot occupy today.
-
-**A second gap: binding both arms of one call.** The documented idiom for
-inline unions is `if (let (true, v) = f())` / `while (let (true, v) = f())`,
-which discards the false arm. That is sufficient for the iterator protocol,
-whose false arm is `inline (false, _)` and carries nothing — but `Result`'s
-false arm carries `E`. _(Corrected 2026-08-05: an earlier revision claimed the
-error arm cannot be bound at all. It can — `if (let (false, _, e) = f())`narrows correctly, now pinned by`tests/language/execution/control-flow/if*let_result.zena`.)* What is missing
-is consuming **both arms of a single evaluation**: if-let's else branch sees
-nothing, and `match` arms over an inline union do not narrow — the binding
-gets the merged lane type (pinned by
-`tests/language/semantics/control-flow/match/inline-union-arm-narrowing-unimplemented.zena`).
-So adopting this representation implies one of:
-
-- `match` over inline tuple unions with literal-pattern narrowing per arm, or
-- an else-binding form, or
-- an accessor pair that re-runs narrowing internally.
-
-This is a language question, not a WIT one, but it lands before `Result` is
-usable for anything that inspects the error — which is most of WASI, given
-`result<_, error-code>` is the single most common form.
-[result-option.md](../result-option.md) takes the question up in full — the
-cross-language precedent (Rust, Swift, Zig), why the boolean tag stays in the
-representation, an else-binding design sketch, and the proposed `??` /
-error-forwarding sugar. Short version: `match` (below) remains the required
-general form, and a Zig-style `else let (false, _, e)` binding is the
-recommended ergonomic companion.
-
-**Considered and rejected: destructure, then test the flag.**
-
-```zena
-let (ok, value, err) = foo();
-if (ok) { /* value */ } else { /* err */ }
-```
-
-This does not typecheck usefully. Narrowing is `#narrowings:
-Array<HashMap<SymbolId, Type>>` (checker.zena) — keyed by a _single_ symbol — so
-`if (ok)` narrows `ok` and nothing else; narrowing `value` off a test of `ok` is
-correlated narrowing between distinct bindings, which that structure cannot
-express. And with no literal in the pattern no arm is selected, so `value` is
-typed `T | _` and `err` is `E | _`. Both branches then need a cast, and in the ok
-branch `err` is a nameable, readable hole. For a language whose premise is a
-sound type system with no implicit coercion, paying a cast at every call site is
-the wrong trade.
-
-**Recommended: `match` over inline tuple unions.**
+`Result<T, E>` works in both positions (#495): inline multi-value tuples in
+return position and stored `Result<T, E>` inside `Future`, `Option`, records,
+and parameters, with per-arm narrowing in `match`:
 
 ```zena
 match (foo()) {
-  case (true, value, _): use(value)
-  case (false, _, err): handle(err)
+  case (true, let value, _): use(value)
+  case (false, _, let err): handle(err)
 }
 ```
 
-Per-arm narrowing, so no correlated narrowing is needed; the tuple is never
-stored; the callee runs once; and exhaustiveness is decidable because `true` and
-`false` are literal types, so two arms provably cover the union. `TuplePattern`
-and `LiteralPattern` already exist (ast.zena), and literal-driven arm selection
-is what `if (let (true, v) = …)` already does — the work is wiring `match` to
-inline tuple unions, not new pattern machinery.
-
-**Resolved (#495 / stored `Result`):** `Result<T, E>` now works both as an
-inline multi-value union in return position and as a stored `Result<T, E>`
-inside `Future`, `Option`, records, and other nested positions, with `match`
-narrowing on tuple arms.
-
-### Relationship to the plan of record
-
-[implementation-plan.md](../implementation-plan.md) sequences the language arc
-(Track G async/streams, Track O ownership, and Track W WIT interop/emission —
-all three now landed).
-
----
-
-## Part 9: Parser and resolver gaps blocking real WASI WIT
-
-**Status: all five gaps are fixed. Every real WASI tree we pin parses and
-resolves — WASI 0.2 (`wasi:http@0.2.8` + 6 deps, 7 packages / 31 interfaces /
-9 worlds), the `0.3.0-rc-2025-09-16` draft (6/25/8), and released **WASI 0.3.0**
-from `WebAssembly/WASI` (6/25/8). `npm test -w @zena-lang/wit-parser` checks all
-three against pinned copies, with exact counts.**
-
-The parser passed every wasm-tools UI test while being unable to handle any real
-WASI package, because the upstream UI corpus does not cover these combinations.
-Each was isolated to a minimal repro:
-
-### Gap 1 — prerelease/build semver in a `use`/`import` path
-
-```wit
-package test:probe;
-interface i { use foo:bar/baz@1.0.0-alpha.{a}; }   // ParseError: unexpected token
-```
-
-`@1.0.0` parses; `@1.0.0-alpha`, `@1.0.0-rc-1`, `@1.0.0-rc.1`,
-`@0.3.0-rc-2025-09-16`, `@1.0.0+build` all fail. Prerelease versions parse fine
-in a `package` declaration and in `@since(version = ...)` — the gap is specific
-to the use-path version parser (`#parseVersion`, `parser.zena:1275+`, versus
-the working `#parseVersionString` at `:1188`).
-
-**Blocks: all of WASI p3**, since every p3 package is `@0.3.0-rc-2025-09-16`.
-
-### Gap 2 — versioned interface path in a world `import`/`export`
-
-```wit
-package test:probe;
-world w { import wasi:clocks/monotonic-clock@0.2.8; }   // ParseError: unexpected token
-```
-
-Plain semver, no prerelease. `include wasi:http/imports@0.2.8;` parses
-correctly, so the include path handles versions and the import/export path does
-not.
-
-**Blocks: the p2 `proxy` world and the p3 `service`/`middleware` worlds** — i.e.
-exactly the worlds an HTTP server targets.
-
-### Gap 3 — doc comment inside a function parameter list
-
-```wit
-package test:probe;
-interface i {
-  f: func(
-    /// how many
-    len: u64
-  ) -> u32;
-}
-// ParseError: expected identifier
-```
-
-Plain `//` comments in the same position are fine, and `///` is fine inside
-records, variants, and resource bodies. Only parameter lists break.
-
-**Blocks: `wasi:io/streams`, `wasi:filesystem/types`, `wasi:sockets/*`** — which
-transitively blocks nearly every WASI world.
-
-Each gap above has a minimal repro in `packages/wit-parser/zena/test/syntax_test.zena`.
-
-### Gap 4 — an interface name shadowed by a type bound from an earlier `use`
-
-```wit
-package test:shadowing;
-interface network { resource network; }
-interface tcp { use network.{network}; resource tcp-socket { } }
-interface tcp-create-socket {
-  use network.{network};      // binds a *type* called `network`
-  use tcp.{tcp-socket};       // recurses into tcp's own `use network.{…}`
-}                             // ParseError: `network` is not an interface
-```
-
-A `use` path was resolved with a general symbol lookup that walks every
-enclosing scope, so the type won over the interface. World `include` paths
-already avoided this by looking specifically for world definitions; `use` now
-looks specifically for interfaces, falling back to the symbol table so that
-interface _aliases_ (`use foo as bar;`), which exist only there, still resolve.
-
-**Blocked: all of `wasi:sockets`**, and so `wasi:cli` and `wasi:http` with it.
-Covered by `tests/interface-shadowed-by-use.wit`.
-
-### Gap 5 — same interface name in two packages
-
-```wit
-package test:clocks@1.0.0;
-interface types { type duration = u64; }
-interface monotonic-clock { use types.{duration}; now: func() -> duration; }
-
-package test:sockets@1.0.0;
-interface types { use test:clocks/monotonic-clock@1.0.0.{duration}; }
-// ParseError: interface `test:clocks@1.0.0/monotonic-clock` depends on itself
-```
-
-Resolving the cross-package `use` recurses into `monotonic-clock`, whose own
-unqualified `use types.{duration}` must mean `test:clocks/types`. It was answered
-from the scope stack instead, which yields the `types` currently being resolved
-in the _other_ package, so the two appeared mutually dependent.
-
-The fix threads the **owning package** — the package of the interface a `use`
-sits in — through `#validateUseNames`, `#findItemInInterface` and
-`#getUseNameKind`, so an unqualified path resolves against that package rather
-than against whatever is nearest on the scope stack.
-
-> **A correction.** An earlier revision of this document claimed the blocker was
-> that `#currentResolvePackage` is only updated for nested `package x { … }`
-> blocks and not for repeated file-level `package …;` declarations. That is
-> wrong: the parser turns a second file-level package into a `NestedPackage`
-> (parser.zena, `#parseAstItem`), and the resolver does set the package context
-> for those. The real reason a registry lookup alone was not enough is that
-> removing the false cycle exposed an **unguarded mutual recursion** between
-> `#findItemInInterface` and `#getUseNameKind` — they follow `use` chains to
-> work out whether an imported name is a type or a resource, and had no notion
-> of which package owned the interface being inspected, so two packages with
-> same-named interfaces bounced between each other until the stack blew. The
-> bogus "depends on itself" error had been the only thing stopping it.
-
-**Unblocked: all of WASI p3**, both the `0.3.0-rc-2025-09-16` draft and released
-`0.3.0` — 6 packages, 25 interfaces, 8 worlds each. Regression test:
-`tests/cross-package-name-collision/`.
-
-Worth noting for the async work: released 0.3.0 is where `async func`, `stream<T>`,
-`future<T>` and `error-context` actually appear (36 `async func` alone across the
-draft), so the parser is already handling that surface — it is the _bindgen_ and
-canonical-ABI sides that remain unbuilt.
+Destructuring into separate locals (`let (ok, value, err) = foo(); if (ok) …`)
+was rejected because narrowing tracks single symbols rather than correlated
+bindings; `match` gives single-evaluation, per-arm narrowing, and decidable
+exhaustiveness over literal `true`/`false` tags (see
+[result-option.md](../result-option.md)).
 
 ---
 
 ## Open questions (collected)
 
-1. ~~Resource lifetime~~ — settled: `resource class` + `Own`/`Borrow`/`Unmanaged`
-   - `ResourceCell<T>` ([ownership.md](../ownership.md), Part 6; only
-     `zenafx:host/*` remains to migrate in #1752).
+1. ~~Resource lifetime~~ — settled: `resource class`, `Own`/`Borrow`/`Unmanaged`,
+   and `ResourceCell<T>` ([ownership.md](../ownership.md), Part 6; only
+   `zenafx:host/*` remains to migrate in #1752).
 2. **Named import slots**: `#slot` on the specifier vs. manifest-declared slots
    (Part 2). Blocks middleware-shaped components either way.
 3. **WIT-backed package granularity**: per namespace or per WIT package (Part 2).
