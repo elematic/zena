@@ -28,7 +28,7 @@ import { HostRefinements, refinementsAtHostBoundary } from './analysis/host-boun
 import { BinaryGenerator } from './codegen/binary-generator.zena';
 import { WatGenerator } from './codegen/wat-generator.zena';
 import { Program, CompilationUnit } from './program.zena';
-import { Module } from './ast.zena';
+import { Module, NodeId } from './ast.zena';
 import { nowMs, performance } from './time.zena';
 import {
   defaultImportedStringConstants, defaultTarget, isKnownTarget,
@@ -51,7 +51,7 @@ import { parseSyntax } from 'zena-lang:wit-parser';
 import { Ast as WitAst } from 'zena-lang:wit-parser/parser';
 import { checkExtensionViews } from './extension-views.zena';
 import { directoryNames } from './fs-host.zena';
-import { HashMap } from 'zena:collections';
+import { HashMap, HashSet } from 'zena:collections';
 
 export { defaultTarget } from './targets.zena';
 export {
@@ -720,7 +720,18 @@ export async function openCompileSession(options: CompileFileOptions): Future<Co
 }
 
 /** A program that checked, with the interner its types were made through. */
-type CheckedProgram = {program: Program, interner: TypeInterner};
+export type CheckedProgram = {program: Program, interner: TypeInterner};
+
+/**
+ * Contract checks proved by the static verifier (`zena build --verify`)
+ * whose runtime checks codegen may omit.
+ */
+export final class ProvedChecks {
+  clauses: HashSet<NodeId>;
+  casts: HashMap<NodeId, HashSet<NodeId>>;
+
+  new(this.clauses, this.casts);
+}
 
 /**
  * Compiles entry points one after another on one compiler, so what they
@@ -944,11 +955,11 @@ export final class CompileSession {
   }
 
   /**
-   * Type-checks `libraries`, source files relative to the working
-   * directory, on the session's target without lowering or emitting.
-   * Returns 0, or 1 after printing the diagnostics.
+   * Type-checks `libraries` and returns the checked `LibraryCheck` (for
+   * callers that also inspect `static` clauses without re-checking), or
+   * null after printing diagnostics.
    */
-  async checkLibraries(libraries: GrowableArray<String>): Future<i32> {
+  async checkLibrariesProgram(libraries: GrowableArray<String>): Future<LibraryCheck | null> {
     let {time = false} = this.#options;
     let target = this.#options.target ?? defaultTarget;
     let compiler = this.#begin("");
@@ -956,7 +967,7 @@ export final class CompileSession {
       let compilation = await compiler.compileLibraries({libraries, target});
       let checked = checkLibraryCompilation(compilation);
       if (this.#printDiagnostics(checked.diagnostics)) {
-        return 1;
+        return null;
       }
       if (time) {
         if (getEnv("ZENA_TIME_JSON") != null) {
@@ -965,22 +976,31 @@ export final class CompileSession {
           printTimingReport();
         }
       }
+      return new LibraryCheck(target, compilation, checked);
     } catch (e) {
       if (this.#reportsInputFault(e)) {
-        return 1;
+        return null;
       }
       throw e;
     }
-    return 0;
   }
 
   /**
-   * Type-checks the package `packageName`, a package of the session's
-   * workspace, on each of `targets` (`Compiler.checkPackage`), without
-   * lowering or emitting. Returns 0, or 1 after printing the diagnostics
-   * of any target that does not check.
+   * Type-checks `libraries`, source files relative to the working
+   * directory, on the session's target without lowering or emitting.
+   * Returns 0, or 1 after printing the diagnostics.
    */
-  async checkPackage(packageName: String, targets: GrowableArray<String>): Future<i32> {
+  async checkLibraries(libraries: GrowableArray<String>): Future<i32> {
+    return if (await this.checkLibrariesProgram(libraries) != null) 0 else 1;
+  }
+
+  /**
+   * Type-checks the package `packageName` on `targets` and returns the
+   * `LibraryCheck`s (for callers that also inspect `static` clauses), or
+   * null after printing diagnostics.
+   */
+  async checkPackagePrograms(packageName: String,
+      targets: GrowableArray<String>): Future<GrowableArray<LibraryCheck> | null> {
     let {time = false} = this.#options;
     let compiler = this.#begin("");
     try {
@@ -992,7 +1012,7 @@ export final class CompileSession {
         }
       }
       if (failed) {
-        return 1;
+        return null;
       }
       if (time) {
         if (getEnv("ZENA_TIME_JSON") != null) {
@@ -1001,13 +1021,23 @@ export final class CompileSession {
           printTimingReport();
         }
       }
+      return checks;
     } catch (e) {
       if (this.#reportsInputFault(e)) {
-        return 1;
+        return null;
       }
       throw e;
     }
-    return 0;
+  }
+
+  /**
+   * Type-checks the package `packageName`, a package of the session's
+   * workspace, on each of `targets` (`Compiler.checkPackage`), without
+   * lowering or emitting. Returns 0, or 1 after printing the diagnostics
+   * of any target that does not check.
+   */
+  async checkPackage(packageName: String, targets: GrowableArray<String>): Future<i32> {
+    return if (await this.checkPackagePrograms(packageName, targets) != null) 0 else 1;
   }
 
   /**
@@ -1114,11 +1144,50 @@ export final class CompileSession {
   }
 
   /**
-   * Compiles `entry`, a source file relative to the working directory,
-   * and writes its module to `outPath`. Returns 0, or 1 after printing the
-   * diagnostics.
+   * Type-checks `entry` (including host refinement boundary checks)
+   * without emitting, returning the `CheckedProgram` so a caller (such as
+   * `zena build --verify`) can run static verification before calling
+   * `emitChecked`.
    */
-  async compile(entry: String, outPath: String): Future<i32> {
+  async checkForBuild(entry: String): Future<CheckedProgram | null> {
+    let options = this.#options;
+    let {testMode = false} = options;
+    let compiler = this.#begin(entry);
+    try {
+      let checked = await this.#check(compiler, entry);
+      if (checked == null) {
+        return null;
+      }
+      var hostRefinements = HostRefinements.Refuse;
+      if (let {hostRefinements as given} = options) {
+        hostRefinements = given;
+      }
+      if (this.#printDiagnostics(refinementsAtHostBoundary(checked.program, hostRefinements))) {
+        return null;
+      }
+      return checked;
+    } catch (e) {
+      if (this.#reportsInputFault(e)) {
+        return null;
+      }
+      throw e;
+    } finally {
+      if (testMode) {
+        compiler.delete(entry);
+      }
+    }
+  }
+
+  /**
+   * Emits a previously checked program (`checkForBuild`) to `outPath`,
+   * optionally omitting runtime checks proved by `proved`.
+   */
+  async emitChecked(
+    entry: String,
+    outPath: String,
+    checked: CheckedProgram,
+    proved: ProvedChecks | null = null,
+  ): Future<i32> {
     let options = this.#options;
     let {
       stdlibRoot = "/stdlib",
@@ -1137,62 +1206,28 @@ export final class CompileSession {
     let optLevel = options.optLevel ?? defaultOptLevel;
     let importedStringConstants =
         options.importedStringConstants ?? defaultImportedStringConstants;
-    let filename = entry;
     let witSource = this.#witSource;
-    let compiler = this.#begin(filename);
+    let compiler = this.#compiler;
     let host = this.#host;
+    let {program, interner} = checked;
+    var hostRefinements = HostRefinements.Refuse;
+    if (let {hostRefinements as given} = options) {
+      hostRefinements = given;
+    }
+    let checksHostRefinements = hostRefinements == HostRefinements.Check;
     try {
-      let checked = await this.#check(compiler, filename);
-      if (checked == null) {
-        return 1;
-      }
-      let {program, interner} = checked;
-      // Asked here and not in the check: only a compile that emits a
-      // module has a host.
-      var hostRefinements = HostRefinements.Refuse;
-      if (let {hostRefinements as given} = options) {
-        hostRefinements = given;
-      }
-      if (this.#printDiagnostics(refinementsAtHostBoundary(program, hostRefinements))) {
-        return 1;
-      }
-      let checksHostRefinements = hostRefinements == HostRefinements.Check;
       let tCodegen = performance.start("codegen");
-
-      // Every compile goes AST -> ZIR -> wasm; a lowering bail is a
-      // fatal error. ZENA_ZIR_STATS=1 prints the lowered count.
       let zirStats = getEnv("ZENA_ZIR_STATS") != null;
-
-      // ZENA_WIDE_ARITHMETIC=1 emits the wide-arithmetic proposal's
-      // instructions instead of the sequences that mean the same thing.
-      // Opt-in because V8 does not implement the proposal yet.
       let wideArithmetic = getEnv("ZENA_WIDE_ARITHMETIC") != null;
       let useJsPrototypes =
           jsPrototypes || getEnv("ZENA_JS_PROTOTYPES") != null;
       let useCustomDescriptors =
           customDescriptors || useJsPrototypes ||
           getEnv("ZENA_CUSTOM_DESCRIPTORS") != null;
-
-      // Template lowering (docs/design/template-zir.md) is on unless
-      // ZENA_TEMPLATES=0; ZENA_TEMPLATE_CHECK=1 lowers every templated
-      // body directly too and fails on any difference.
       let templatesEnv = getEnv("ZENA_TEMPLATES");
       let templates = templatesEnv == null || templatesEnv as String != "0";
       let templateCheck = getEnv("ZENA_TEMPLATE_CHECK") != null;
-
-      // `-o out.wat` emits the WAT text directly — the readable form of
-      // exactly what the binary build would contain, for inspecting a
-      // program's emitted shape (`zena build hello.zena -o hello.wat`).
-      // `debug` contract clauses are compiled for a test build and for a
-      // debug build (`-g`), and left out of every other
-      // (docs/design/contracts.md).
       let debugContracts = testMode || debugNames;
-
-      // A declared world compiles against its own document, with the
-      // WIT-backed packages spliced in so it can import their interfaces
-      // by name; without one, each interface's WIT is derived from the
-      // program, except for the packages' own. The text and the binary
-      // both need it.
       let importEncoder = if (!targetEmitsComponent(target)) {
         null
       } else if (witPath != "") {
@@ -1205,6 +1240,8 @@ export final class CompileSession {
         let watOnly = new WatGenerator(target, zirStats, optLevel);
         watOnly.wideArithmetic = wideArithmetic;
         watOnly.debugContracts = debugContracts;
+        watOnly.provedClauses = proved?.clauses ?? null;
+        watOnly.provedCasts = proved?.casts ?? null;
         watOnly.checksHostRefinements = checksHostRefinements;
         watOnly.importedStringConstants = importedStringConstants;
         watOnly.compactImports = compactImports;
@@ -1225,6 +1262,8 @@ export final class CompileSession {
       let generator = new BinaryGenerator(target, zirStats, debugNames, optLevel);
       generator.wideArithmetic = wideArithmetic;
       generator.debugContracts = debugContracts;
+      generator.provedClauses = proved?.clauses ?? null;
+      generator.provedCasts = proved?.casts ?? null;
       generator.checksHostRefinements = checksHostRefinements;
       generator.importedStringConstants = importedStringConstants;
       generator.compactImports = compactImports;
@@ -1233,24 +1272,9 @@ export final class CompileSession {
       generator.templates = templates;
       generator.templateCheck = templateCheck;
       generator.propagate = getEnv("ZENA_PROPAGATE") != "0";
-      // Codegen builds its unions through the checker's interner, so a
-      // union means one object across the whole compile.
       generator.interner = interner;
       if (targetEmitsComponent(target)) {
-        // The component's second core module, owning linear memory and
-        // the allocator. Compiled up front — whether the program needs it
-        // is only known after its own compile, and this one is small.
-        //
-        // The module emits few bytes and still costs a whole compile, with
-        // its own load, parse, scope and check of the standard library it
-        // draws on, which land in the same phase totals as the program's
-        // own. Timed separately so the report says how much of a component
-        // build is this module.
         let tRuntimeModule = nowMs();
-        // Suspended: this is a compile of its own, and its load, parse,
-        // scope and check would otherwise be added to this program's,
-        // which made the report's total exceed wall-clock time by the
-        // whole nested compile.
         performance.suspend();
         generator.runtimeMemoryModule =
             await this.#runtimeMemoryModule(compiler, stdlibRoot, runtimeMemoryPath);
@@ -1262,12 +1286,11 @@ export final class CompileSession {
       markTypes("emit");
       await writeFileBytes(outPath, wasmBytes as FixedArray<u8>);
 
-      // The WAT dump runs a SECOND full generator pass and its text
-      // dwarfs the binary (~30x — the tests module's dump is ~135 MB),
-      // so it is opt-in for debugging.
       if (getEnv("ZENA_EMIT_WAT") != null) {
         let watGenerator = new WatGenerator(target, false, optLevel);
         watGenerator.debugContracts = debugContracts;
+        watGenerator.provedClauses = proved?.clauses ?? null;
+        watGenerator.provedCasts = proved?.casts ?? null;
         watGenerator.checksHostRefinements = checksHostRefinements;
         watGenerator.importedStringConstants = importedStringConstants;
         watGenerator.compactImports = compactImports;
@@ -1282,14 +1305,9 @@ export final class CompileSession {
       if (progress) {
         console.log("Success: wrote " + outPath);
       }
-
-      // ZENA_CENSUS=1 prints what the compile retained, by object kind
-      // (census.zena). After codegen, so the type-key counters have
-      // everything the generator interned.
       if (getEnv("ZENA_CENSUS") != null) {
         reportCensus(program);
       }
-
       if (time) {
         if (getEnv("ZENA_TIME_JSON") != null) {
           printTimingJson();
@@ -1302,13 +1320,21 @@ export final class CompileSession {
         return 1;
       }
       throw e;
-    } finally {
-      if (testMode) {
-        compiler.delete(filename);
-      }
     }
-
     return 0;
+  }
+
+  /**
+   * Compiles `entry`, a source file relative to the working directory,
+   * and writes its module to `outPath`. Returns 0, or 1 after printing the
+   * diagnostics.
+   */
+  async compile(entry: String, outPath: String): Future<i32> {
+    let checked = await this.checkForBuild(entry);
+    if (checked == null) {
+      return 1;
+    }
+    return await this.emitChecked(entry, outPath, checked, null);
   }
 }
 

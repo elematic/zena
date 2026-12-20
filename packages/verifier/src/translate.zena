@@ -164,6 +164,21 @@ export final class ClauseCheck {
    */
   var hasUnknownOfItsOwn = false;
 
+  /**
+   * The ZIR check record for this check, when it came from an
+   * `IrClauseCheck` (of this body or a callee's `requires`), or null.
+   */
+  var record: IrClauseCheck | null = null;
+  /**
+   * For a callee's `requires` asked about at a call: the caller's `call`
+   * instruction id, or -1 for a check of this body itself.
+   */
+  var callInst: i32 = -1;
+  /** For a callee's `requires` asked about at a call: the callee function, or null. */
+  var calleeFunc: WasmFunction | null = null;
+  /** For a refinement cast check: the `AsExpression` node, or null. */
+  var castNode: AsExpression | null = null;
+
   new(
     this.clause,
     this.questions,
@@ -171,6 +186,26 @@ export final class ClauseCheck {
     this.callee = null,
     this.site = null,
   );
+}
+
+/** What kind of WebAssembly trap an instruction can cause. */
+export enum TrapKind {
+  /** Raw array index out of bounds (`array.get*` / `array.set`). */
+  ArrayBounds,
+  /** Integer division or remainder by zero. */
+  DivisionByZero,
+  /** Signed integer division overflow (`MIN / -1`). */
+  DivisionOverflow,
+}
+
+/** One potentially-trapping instruction that `--verify=strict` asks the verifier to rule out. */
+export final class TrapCheck {
+  inst: i32;
+  kind: TrapKind;
+  site: SourceLocation | null;
+  question: Question;
+
+  new(this.inst, this.kind, this.site, this.question);
 }
 
 /**
@@ -428,6 +463,8 @@ export final class Translation {
    */
   bodiesRead = new GrowableArray<String>();
   checks = new GrowableArray<ClauseCheck>();
+  /** Potentially-trapping instructions asked about when `checkTraps` is true. */
+  traps = new GrowableArray<TrapCheck>();
   /**
    * The checks of the callees' bodies that were read, at every level,
    * each as a check of this body.
@@ -542,9 +579,10 @@ export function translate(
   constructors: Constructors | null = null,
   reading: Reading | null = null,
   func: WasmFunction | null = null,
+  checkTraps: boolean = false,
 ): Translation {
   return new Translator(
-    body, bodies, null, bounds, hasReceiver, declared, constructors, reading, func
+    body, bodies, null, bounds, hasReceiver, declared, constructors, reading, func, checkTraps
   ).run();
 }
 
@@ -1723,6 +1761,9 @@ final class Translator {
    * for a call (`readForCall`), and the returns the walk reached.
    */
   var #isRead = false;
+  #checkTraps: boolean;
+  /** Instructions inside non-runtime (`static`/`debug`/`isFact`) clause checks, which never trap at runtime. */
+  #isUnrunTrap: FixedArray<boolean>;
   #returns = new GrowableArray<Return>();
 
   new(
@@ -1735,6 +1776,7 @@ final class Translator {
     this.#constructors = null,
     this.#reading = null,
     this.#func = null,
+    this.#checkTraps = false,
   )
     : #body = body,
       #terms = view?.terms ?? new Terms(),
@@ -1743,6 +1785,7 @@ final class Translator {
       #isFailure = new FixedArray<boolean>(body.blocks.length, false),
       #isLoopHeader = new FixedArray<boolean>(body.blocks.length, false),
       #definingBlock = new FixedArray<i32>(body.instCount(), 0),
+      #isUnrunTrap = new FixedArray<boolean>(body.instCount(), false),
       #sites = new Sites(body),
       #fills = view?.fills ?? new GrowableArray<Fill>(),
       #sameResults = view?.sameResults ?? new SameResults(),
@@ -2259,6 +2302,11 @@ final class Translator {
         }
       }
       let clause = record.clause;
+      if (record.isFact || clause.mode != ContractMode.Checked) {
+        for (var inst = record.first; inst <= record.check && inst < this.#isUnrunTrap.length; inst += 1) {
+          this.#isUnrunTrap[inst] = true;
+        }
+      }
       if (clause.kind == ContractKind.Where) {
         this.#whereChecks.push(record);
       }
@@ -2688,9 +2736,10 @@ final class Translator {
         this.#unknown(`proved %${inst}`, Sort.boolean(), -1)
       };
       let questions = new GrowableArray<Question>();
-      this.#result.checks.push(
-        new ClauseCheck(clause, questions, established, null, record.cast?.loc ?? null)
-      );
+      let clauseCheck = new ClauseCheck(clause, questions, established, null, record.cast?.loc ?? null);
+      clauseCheck.record = record;
+      clauseCheck.castNode = record.cast;
+      this.#result.checks.push(clauseCheck);
       if (clause.kind == ContractKind.Ensures || clause.kind == ContractKind.Assert || record.header < 0) {
         questions.push(
           new Question(
@@ -4719,6 +4768,9 @@ final class Translator {
             )
           );
           let check = new ClauseCheck(clause, questions, established, displayName(callee), callSite);
+          check.record = record;
+          check.callInst = inst;
+          check.calleeFunc = callee;
           for (let variable in terms.variablesIn(formula.condition)) {
             if (ofView.has(variable as i32) && !ofKept.has(variable as i32)) {
               check.hasUnknownOfItsOwn = true;
@@ -5359,14 +5411,17 @@ final class Translator {
       }
       case Operation.DivideUnsigned: {
         this.#bits[inst] = terms.unsignedDivide(x, y);
+        this.#noteTrap(inst, TrapKind.DivisionByZero, terms.and(reached, terms.equal(y, zero)));
         return terms.and(reached, terms.distinct(y, zero));
       }
       case Operation.RemainderUnsigned: {
         this.#bits[inst] = terms.unsignedRemainder(x, y);
+        this.#noteTrap(inst, TrapKind.DivisionByZero, terms.and(reached, terms.equal(y, zero)));
         return terms.and(reached, terms.distinct(y, zero));
       }
       case Operation.RemainderSigned: {
         this.#bits[inst] = terms.signedRemainder(x, y);
+        this.#noteTrap(inst, TrapKind.DivisionByZero, terms.and(reached, terms.equal(y, zero)));
         return terms.and(reached, terms.distinct(y, zero));
       }
       case Operation.DivideSigned: {
@@ -5377,6 +5432,8 @@ final class Translator {
         let overflows = terms.and(
           terms.equal(x, lowest), terms.equal(y, terms.bitVectorConstant(-1, width))
         );
+        this.#noteTrap(inst, TrapKind.DivisionByZero, terms.and(reached, terms.equal(y, zero)));
+        this.#noteTrap(inst, TrapKind.DivisionOverflow, terms.and(reached, overflows));
         return terms.and(reached, terms.and(terms.distinct(y, zero), terms.not(overflows)));
       }
       case Operation.Equal: {
@@ -5414,6 +5471,26 @@ final class Translator {
     return reached;
   }
 
+  /** Records a trap obligation when `checkTraps` is on and `inst` is a runtime instruction of the top-level body. */
+  #noteTrap(inst: i32, kind: TrapKind, fails: Term): void {
+    if (!this.#checkTraps || this.#view != null || this.#isRead) {
+      return;
+    }
+    if (inst >= 0 && inst < this.#isUnrunTrap.length && this.#isUnrunTrap[inst]) {
+      return;
+    }
+    let nodes = this.#body.sources?.nodes;
+    let site = if (nodes != null && inst >= 0 && inst < nodes.length) nodes[inst]?.loc ?? null else null;
+    this.#result.traps.push(
+      new TrapCheck(
+        inst,
+        kind,
+        site,
+        new Question(Stage.AtCheck, fails, new GrowableArray<Term>(), this.#granted),
+      )
+    );
+  }
+
   /**
    * The formula for going on past an instruction that reads or writes
    * the element at `index` of `array`. The instruction traps for null
@@ -5421,13 +5498,13 @@ final class Translator {
    * number, so past it the array is not null and the index is in
    * bounds.
    */
-  #pastElementAccess(reached: Term, value: i32, array: Term, index: Term): Term {
+  #pastElementAccess(inst: i32, reached: Term, value: i32, array: Term, index: Term): Term {
     let terms = this.#terms;
     let length = terms.select(this.#lengthsArray(), array);
-    let after = terms.and(
-      this.#pastNullCheck(reached, value, array), terms.unsignedLess(index, length)
-    );
-    return this.#grantLength(after, length);
+    let before = this.#grantLength(this.#pastNullCheck(reached, value, array), length);
+    let inBounds = terms.unsignedLess(index, length);
+    this.#noteTrap(inst, TrapKind.ArrayBounds, terms.and(before, terms.not(inBounds)));
+    return terms.and(before, inBounds);
   }
 
   /**
@@ -5538,7 +5615,7 @@ final class Translator {
         }
       }
     }
-    let after = this.#pastElementAccess(reached, array, reference, position);
+    let after = this.#pastElementAccess(inst, reached, array, reference, position);
     return if (type == null) after else this.#grantFills(after, type, position);
   }
 
@@ -5574,7 +5651,7 @@ final class Translator {
         this.#unknownElements(number, this.#block)
       };
     }
-    return this.#pastElementAccess(reached, array, reference, position);
+    return this.#pastElementAccess(inst, reached, array, reference, position);
   }
 
   /**

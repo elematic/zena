@@ -1769,6 +1769,20 @@ export final class WasmModule {
   standIns = new HashSet<ClassType>();
 
   /**
+   * Contract clauses proved by the static verifier (`zena build --verify`),
+   * keyed by `ContractClause.id`, whose runtime checks can be omitted
+   * (`runsContractClause`). Excludes `where` clauses (which are shared
+   * across casts and tracked per cast in `provedCasts`).
+   */
+  var provedClauses: HashSet<NodeId> | null = null;
+
+  /**
+   * Refinement `as` casts proved by the static verifier (`zena build --verify`):
+   * maps `AsExpression.id` to the set of proved `where` `ContractClause.id`s.
+   */
+  var provedCasts: HashMap<NodeId, HashSet<NodeId>> | null = null;
+
+  /**
    * Whether `clause` is checked at run time in this build. A `static`
    * clause never is: it is a specification for a verifier, type-checked
    * and emitted nowhere. In the verifier's compile every clause is
@@ -1776,11 +1790,26 @@ export final class WasmModule {
    */
   runsContractClause(clause: ContractClause): boolean {
     if (this.lowersEveryClause) { return true; }
+    let proved = this.provedClauses;
+    if (proved != null && clause.kind != ContractKind.Where && proved.has(clause.id)) {
+      return false;
+    }
     return match (clause.mode) {
       case ContractMode.Checked: true
       case ContractMode.Debug: this.debugContracts
       case ContractMode.Static: false
     };
+  }
+
+  /** Whether the `where` `clause` on refinement `cast` was proved by `--verify` and can be omitted. */
+  isRefinementCastProved(cast: AsExpression, clause: ContractClause): boolean {
+    if (this.lowersEveryClause) { return false; }
+    let casts = this.provedCasts;
+    if (casts == null) { return false; }
+    if (let (true, clauses) = casts.get(cast.id)) {
+      return clauses.has(clause.id);
+    }
+    return false;
   }
 
   /** Whether `contracts` holds an `ensures` clause this build checks. */

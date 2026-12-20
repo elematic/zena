@@ -34,6 +34,7 @@ import { runCommand } from './run.zena';
 import { lspCommand } from './lsp.zena';
 import { CliTestStepRunner, testCommand } from './test-run.zena';
 import { lintCommand } from './lint.zena';
+import { buildFileWithVerification } from './verify.zena';
 import { CLI_VERSION, COMPILER_VERSION, PACKAGE_MANAGER_VERSION } from './versions.zena';
 import { describePkg, pkgCommand } from './pkg/command.zena';
 
@@ -127,6 +128,20 @@ function describe() {
           },
           'time' => time,
           'no-cache' => noCache,
+          'verify' => {
+            type: OptionType.OptionalString,
+            implicitVal: 'default',
+            allowed: ['default', 'strict'],
+            help: 'Run the static verifier on reached clauses and casts, removing proved checks; use --verify=strict to also fail on any unproved clause, refinement cast, or provable trap',
+          },
+          'trust-static' => {
+            type: OptionType.Flag,
+            help: 'Skip the SMT solver on uncached static clauses, assume them for this build, and print skipped obligations',
+          },
+          'replay' => {
+            type: OptionType.Flag,
+            help: 'With --verify, ignore recorded proof files and re-run the solver to confirm them',
+          },
           'batch' => {
             type: OptionType.Flag,
             help: 'Compile multiple (entry, output) pairs on one compiler session',
@@ -143,8 +158,18 @@ function describe() {
           },
           'time' => time,
           'verify' => {
+            type: OptionType.OptionalString,
+            implicitVal: 'default',
+            allowed: ['default', 'strict'],
+            help: 'Also ask the static verifier whether contract clauses can fail; use --verify=strict to fail on any unproved clause, refinement cast, or provable trap',
+          },
+          'trust-static' => {
             type: OptionType.Flag,
-            help: 'Also ask the static verifier whether the contract clauses can fail',
+            help: 'Skip the SMT solver on uncached static clauses, assume them for this run, and print skipped obligations',
+          },
+          'replay' => {
+            type: OptionType.Flag,
+            help: 'With --verify, ignore recorded proof files and re-run the solver to confirm them',
           },
           'verbose' => {
             type: OptionType.Flag,
@@ -516,6 +541,10 @@ async function build(
       return await buildFile(args, options, argument, path);
     }
   }
+  if (args.hasOption('verify') || args.getFlag('trust-static') || args.getFlag('replay')) {
+    console.error('Error: --verify, --trust-static, and --replay are only supported when building a .zena file');
+    return 2;
+  }
   let jobs = parseJobsOption(args);
   if (jobs < 0) {
     return 2;
@@ -591,6 +620,10 @@ async function run(args: ParsedArgs, options: Options): Future<i32> {
     console.error('Error: --time is only supported when running a .zena file');
     return 2;
   }
+  if (args.hasOption('verify') || args.getFlag('trust-static') || args.getFlag('replay')) {
+    console.error('Error: --verify, --trust-static, and --replay are only supported when building a .zena file');
+    return 2;
+  }
   let jobs = parseJobsOption(args);
   if (jobs < 0) {
     return 2;
@@ -627,6 +660,10 @@ async function test(
   let splitArgs = splitBuildExtraArgs(rawArgs, args.rest);
   let positional = splitArgs.positional;
   let extraArgs = splitArgs.extra;
+  if (args.hasOption('verify') || args.getFlag('trust-static') || args.getFlag('replay')) {
+    console.error('Error: --verify, --trust-static, and --replay are only supported when building a .zena file');
+    return 2;
+  }
   let jobs = parseJobsOption(args);
   if (jobs < 0) {
     return 2;
@@ -728,8 +765,20 @@ async function buildFile(
     console.error('Error: build needs -o <FILE>');
     return 2;
   }
+  let verifyMode = args.getOption('verify') ?? null;
+  let verify = verifyMode != null;
+  let strict = verifyMode == 'strict';
+  let replay = args.getFlag('replay');
+  if (replay && !verify) {
+    console.error('Error: --replay requires --verify');
+    return 2;
+  }
   let request = new CompileRequest(path);
   request.time = args.getFlag('time');
+  request.verify = verify;
+  request.strict = strict;
+  request.trustStatic = args.getFlag('trust-static');
+  request.replay = replay;
   if (let (true, target) = args.getOption('target')) {
     request.target = target;
   }
@@ -751,7 +800,7 @@ async function buildFile(
   if (!readHostRefinements(args, request)) {
     return 2;
   }
-  await compileTo(request, options, resolveUserPath(output));
+  await buildFileWithVerification(request, options, resolveUserPath(output));
   return 0;
 }
 

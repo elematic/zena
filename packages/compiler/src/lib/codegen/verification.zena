@@ -14,7 +14,9 @@ import { ModuleGenerator } from './module-generator.zena';
 import { LoweredBodySink } from './ir/ir.zena';
 import { LibraryRoots } from './open-world.zena';
 import { ValTypeI32, ValTypeI64 } from './wasm.zena';
-import { WasmGlobal } from './wasm-module.zena';
+import {
+  WasmGlobal, isWasmConstGlobalInit, unwrapConstGlobalExpr,
+} from './wasm-module.zena';
 
 export { LibraryRoots } from './open-world.zena';
 export { ClassFlow, ClassFlowSink } from './ir/propagate.zena';
@@ -25,31 +27,36 @@ export { collectValueExports } from './lookup.zena';
 
 /**
  * The value a module `let` holds for the whole of a run, when it is
- * given an integer or boolean literal and is an `i32` or an `i64` in
- * WebAssembly. Such a literal is the global's own initializer
- * (`ModuleGenerator`'s global section, which reads it with the parsers
- * used here), and no source assigns a `let`.
+ * given a compile-time constant integer (including negated literals) or
+ * boolean literal and is an `i32` or an `i64` in WebAssembly. Such an
+ * initializer is emitted directly on an immutable Wasm global
+ * (`ModuleGenerator`'s global section, `isWasmConstGlobalInit`), and no
+ * source assigns a `let`.
  *
  * Any other module variable can hold more than one value in a run. A
- * `var` is assigned. A `let` with another initializer is set by start
- * code, and holds its type's default until then.
+ * `var` is assigned, and a non-constant `let` initializes lazily.
  */
 export function constantOf(global: WasmGlobal): inline (true, i64) | (false, _) {
   if (!global.isLetBinding) {
     return (false, _);
   }
   let {initExpr, type} = global;
-  if (initExpr is BooleanLiteral && type is ValTypeI32) {
-    return (true, if (initExpr.value) 1 as i64 else 0 as i64);
+  if (initExpr == null || !isWasmConstGlobalInit(initExpr, type)) {
+    return (false, _);
   }
-  if (initExpr is NumberLiteral) {
+  let (negated, inner) = unwrapConstGlobalExpr(initExpr);
+  if (inner is BooleanLiteral && type is ValTypeI32) {
+    return (true, if (inner.value) 1 as i64 else 0 as i64);
+  }
+  if (inner is NumberLiteral) {
+    let text = if (negated) '-' + inner.raw else inner.raw;
     if (type is ValTypeI32) {
-      let (ok, value) = parseI32WithHex(initExpr.raw);
+      let (ok, value) = parseI32WithHex(text);
       if (ok) {
         return (true, value as i64);
       }
     } else if (type is ValTypeI64) {
-      let (ok, value) = parseI64OrU64Literal(initExpr.raw);
+      let (ok, value) = parseI64OrU64Literal(text);
       if (ok) {
         return (true, value);
       }

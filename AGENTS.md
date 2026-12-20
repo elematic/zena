@@ -435,6 +435,18 @@ Subcommands (`./target/release/zena <subcommand>`):
     value the host hands it, and is still an error for a refinement type
     inside another type; `trust` builds the program as written
     (`docs/design/refinement-types.md`, "The host").
+  - `--verify[=default|strict]`: Run the static verifier on reached contract
+    clauses and refinement casts, failing on broken clauses or unproved
+    `static` clauses and omitting proved runtime checks from codegen. Does
+    not strip dependency runtime checks unless `--replay` is also passed.
+    `--verify=strict` also fails if any clause, refinement `as` cast, or
+    provable trap (raw array bounds, integer division by zero or signed
+    overflow) remains unproved.
+  - `--trust-static`: Skip the SMT solver on uncached `static` clauses,
+    assume them for this build, and print the skipped obligations.
+  - `--replay`: With `--verify`, ignore recorded `zena-proofs.json` files
+    and re-run the solver to confirm dependency proofs and allow
+    eliminating proved dependency runtime checks.
   - `--time`: Print compiler phase timings.
   - Global flags before subcommand: `-g` / `--debug` (emit WASM name section,
     disable inlining on run, and compile `debug` contract clauses),
@@ -466,19 +478,31 @@ Subcommands (`./target/release/zena <subcommand>`):
   `path:line:column: message [rule]`, exiting 1 when there are findings;
   `--fix` rewrites the files, keeping each fix the type checker accepts.
   `--list-rules` prints the rules.
-- **`check [--verify] [--verbose] [paths...]`**: Type-check `.zena` files
-  and directories, or with no paths the package the command is run in
-  (its public libraries and what they import), without emitting
-  WebAssembly. `-t` picks the target and `--time` prints phase timings.
-- **`check --verify [--verbose] [paths...]`**: Also ask the static verifier
-  (`packages/verifier`) whether the `ensures` and `invariant` clauses of
-  the functions written in `.zena` files can fail: every function of the
-  named files and directories, or with no paths the package the command
-  is run in, from its public API. A clause it shows to
-  fail prints as `path:line:column: message`, with the arguments that
-  break it, and the command then exits 1. An unmarked or `debug` clause
-  it can neither prove nor break is no fault, since the builds that run
-  it check it: `--verbose` prints those and the proved ones. A callee's
+- **`check [--verify[=strict]] [--trust-static] [--replay] [--verbose] [paths...]`**:
+  Type-check `.zena` files and directories, or with no paths the package
+  the command is run in (its public libraries and what they import),
+  without emitting WebAssembly. `-t` picks the target and `--time` prints
+  phase timings. When the checked program contains `static` contract
+  clauses, enforces them (trusting valid `zena-proofs.json` records, or
+  skipping them with `--trust-static` and printing the skipped list).
+- **`check --verify[=strict] [--trust-static] [--replay] [--verbose] [paths...]`**:
+  Also ask the static verifier (`packages/verifier`) whether the `ensures`
+  and `invariant` clauses of the functions written in `.zena` files can
+  fail: every function of the named files and directories, or with no
+  paths the package the command is run in, from its public API. When
+  verifying a package without `--trust-static` and with 0 faults, writes
+  proved verdicts keyed by source and semantic hash to `zena-proofs.json`
+  beside `zena-package.json`. A clause it shows to fail prints as
+  `path:line:column: message`, with the arguments that break it, and the
+  command then exits 1. An unmarked or `debug` clause it can neither prove
+  nor break is no fault under normal `--verify`, since the builds that run
+  it check it: `--verbose` prints those and the proved ones. Under
+  `--verify=strict` (or `"verify": "strict"` in `zena-package.json`), any
+  unproved clause, explicit `as` refinement cast, or provable trap (raw
+  array bounds, integer division by zero or overflow) is a fault.
+  `--trust-static` skips the solver on uncached `static` clauses and
+  prints them; `--replay` ignores recorded `zena-proofs.json` files and
+  re-runs the solver on dependencies to confirm them. A callee's
   `requires` is asked about at each call of it, and reported at the
   call. A failure in a private function (one the package or the named
   files do not export, or a `#` member) is a fault only when a call

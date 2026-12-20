@@ -1,0 +1,919 @@
+/**
+ * Source-hashed published proof records (`zena-proofs.json`,
+ * docs/design/library-proofs.md, "Published proof records").
+ *
+ * A verifying run (`zena check --verify`) on a package writes proved
+ * verdicts to `zena-proofs.json` beside `zena-package.json`. Each
+ * verdict is keyed by a SHA-256 hash of the normalized source and
+ * semantic dependencies of the proof:
+ *
+ * - the function's canonical name, normalized source, and (for methods)
+ *   its enclosing class's fields and constructors;
+ * - the clause's kind, mode, normalized text, callee, and occurrence;
+ * - the normalized `where` predicates of refinement types referenced;
+ * - the normalized signatures and contracts (never bodies) of callees;
+ * - the normalized bodies of any intra-package functions the proof read
+ *   (`ClauseResult.bodiesRead`).
+ *
+ * Compiler-internal ZIR, node ids, absolute paths, `compilerVersion`,
+ * and `solverLimit` are excluded from the lookup key; `compilerVersion`
+ * and `solverLimit` are stored as metadata beside each verdict so
+ * compiler upgrades do not invalidate dependency proof records.
+ */
+
+import {HashMap, HashSet} from 'zena:collections';
+import {StringBuilder, i32ToString, i64ToString, parseI64} from 'zena:core';
+import {sha256HexOfString} from 'zena:crypto';
+import {JsonArray, JsonObject, JsonValue, parseJson, stringify} from 'zena:json';
+import {
+  AccessorDeclaration,
+  ClassDeclaration,
+  ContractClause,
+  ContractKind,
+  ContractMode,
+  FieldDefinition,
+  FunctionDeclaration,
+  FunctionExpression,
+  MethodDefinition,
+  Node,
+  SourceLocation,
+} from 'compiler/ast';
+import {IrBody, IrOp} from 'compiler/codegen/ir/ir';
+import {WasmFunction} from 'compiler/codegen/wasm-module';
+import {Program} from 'compiler/program';
+import {walk} from 'compiler/visitor';
+import {calleeIn, displayName} from './translate.zena';
+import {ClauseResult, Verdict, Verifier} from './verify.zena';
+
+/** The file name of a package's published proof record. */
+export let PROOFS_FILE = 'zena-proofs.json';
+
+/** Current JSON schema version for `zena-proofs.json`. */
+export let PROOF_SCHEMA_VERSION = 1;
+
+/** Toolchain metadata stored beside a proof record (never part of the lookup key). */
+export final class ProofMetadata {
+  compilerVersion: String;
+  solverLimit: i64;
+
+  new(this.compilerVersion, this.solverLimit);
+}
+
+/** One recorded verdict in `zena-proofs.json`. */
+export final class ProofEntry {
+  /** Source and semantic SHA-256 hash keying this verdict. */
+  hash: String;
+  functionName: String;
+  clauseText: String;
+  mode: String;
+  kind: String;
+  callee: String | null;
+  occurrence: i32;
+  verdict: String;
+  /** Which prover settled the obligation: `value-analysis` or `smt`. */
+  prover: String;
+  /** Names of intra-package functions whose bodies the proof read. */
+  bodiesRead: GrowableArray<String>;
+  metadata: ProofMetadata;
+
+  new(
+    this.hash,
+    this.functionName,
+    this.clauseText,
+    this.mode,
+    this.kind,
+    this.callee,
+    this.occurrence,
+    this.verdict,
+    this.prover,
+    this.bodiesRead,
+    this.metadata,
+  );
+}
+
+/** A package's published proof record (`zena-proofs.json`). */
+export final class ProofRecord {
+  schemaVersion: i32;
+  packageName: String;
+  target: String;
+  metadata: ProofMetadata;
+  verdicts: GrowableArray<ProofEntry>;
+
+  new(
+    this.schemaVersion,
+    this.packageName,
+    this.target,
+    this.metadata,
+    this.verdicts,
+  );
+}
+
+/** One entry indexed inside a `ProofStore`, tagged with its source package. */
+final class StoredProof {
+  packageName: String;
+  isDependency: boolean;
+  entry: ProofEntry;
+
+  new(this.packageName, this.isDependency, this.entry);
+}
+
+/**
+ * In-memory index of loaded `zena-proofs.json` records across a package
+ * and its dependencies.
+ */
+export final class ProofStore {
+  #byHash = new HashMap<String, StoredProof>();
+  #byKey = new HashMap<String, GrowableArray<StoredProof>>();
+
+  /** Adds every verdict from `record` into the store. */
+  addRecord(record: ProofRecord, isDependency: boolean): void {
+    for (let entry in record.verdicts) {
+      if (entry.verdict != 'proved') {
+        continue;
+      }
+      let stored = new StoredProof(record.packageName, isDependency, entry);
+      this.#byHash[entry.hash] = stored;
+      let key = entryLookupKey(
+        entry.functionName, entry.mode, entry.kind, entry.clauseText, entry.callee, entry.occurrence
+      );
+      if (let (true, list) = this.#byKey.get(key)) {
+        list.push(stored);
+      } else {
+        let list = new GrowableArray<StoredProof>();
+        list.push(stored);
+        this.#byKey[key] = list;
+      }
+    }
+  }
+
+  /** Whether any recorded verdict has been loaded. */
+  isEmpty: boolean {
+    get {
+      return this.#byHash.size == 0;
+    }
+  }
+
+  /** Direct lookup by exact hash. */
+  findByHash(hash: String): ProofEntry | null {
+    if (let (true, stored) = this.#byHash.get(hash)) {
+      return stored.entry;
+    }
+    return null;
+  }
+
+  /**
+   * Finds a matching proved entry for `(func, clause, calleeFunc, occurrence)`
+   * using source/semantic hashing against the current `program` and `bodies`.
+   * Returns the matching `ProofEntry`, or null if no recorded verdict matches
+   * the current source and semantic hash.
+   */
+  matchClause(
+    program: Program,
+    bodies: HashMap<WasmFunction, IrBody>,
+    func: WasmFunction,
+    clause: ContractClause,
+    calleeFunc: WasmFunction | null,
+    occurrence: i32,
+    dependenciesOnly: boolean = false,
+  ): ProofEntry | null {
+    let fnName = displayName(func);
+    let calleeName = if (calleeFunc != null) displayName(calleeFunc) else null;
+    let key = entryLookupKey(
+      fnName, modeName(clause.mode), kindName(clause.kind), clause.text, calleeName, occurrence
+    );
+    let candidates = this.#byKey.get(key) ?? null;
+    if (candidates == null) {
+      return null;
+    }
+    let emptyBodies = new GrowableArray<String>();
+    var baseHash: String | null = null;
+    for (let stored in candidates) {
+      if (dependenciesOnly && !stored.isDependency) {
+        continue;
+      }
+      let entry = stored.entry;
+      let expectedHash = if (entry.bodiesRead.length == 0) {
+        let cached = baseHash;
+        if (cached != null) {
+          cached
+        } else {
+          let computed = proofHashFor(
+            program, bodies, func, clause, calleeFunc, occurrence, emptyBodies
+          );
+          baseHash = computed;
+          computed
+        }
+      } else {
+        proofHashFor(
+          program, bodies, func, clause, calleeFunc, occurrence, entry.bodiesRead
+        )
+      };
+      if (expectedHash == entry.hash) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Returns the package name that provided a matching recorded verdict,
+   * or null if none matched.
+   */
+  matchPackage(
+    program: Program,
+    bodies: HashMap<WasmFunction, IrBody>,
+    func: WasmFunction,
+    clause: ContractClause,
+    calleeFunc: WasmFunction | null,
+    occurrence: i32,
+    dependenciesOnly: boolean = false,
+  ): String | null {
+    let fnName = displayName(func);
+    let calleeName = if (calleeFunc != null) displayName(calleeFunc) else null;
+    let key = entryLookupKey(
+      fnName, modeName(clause.mode), kindName(clause.kind), clause.text, calleeName, occurrence
+    );
+    let candidates = this.#byKey.get(key) ?? null;
+    if (candidates == null) {
+      return null;
+    }
+    for (let stored in candidates) {
+      if (dependenciesOnly && !stored.isDependency) {
+        continue;
+      }
+      let entry = stored.entry;
+      let computed = proofHashFor(
+        program, bodies, func, clause, calleeFunc, occurrence, entry.bodiesRead
+      );
+      if (computed == entry.hash) {
+        return stored.packageName;
+      }
+    }
+    return null;
+  }
+}
+
+function entryLookupKey(
+  functionName: String,
+  mode: String,
+  kind: String,
+  clauseText: String,
+  callee: String | null,
+  occurrence: i32,
+): String {
+  return `${functionName}\n${mode}\n${kind}\n${normalizeSource(clauseText)}\n${callee ?? ''}\n${i32ToString(occurrence)}`;
+}
+
+/**
+ * Normalizes Zena source text for proof hashing: strips `//` and block
+ * comments outside string literals and collapses runs of whitespace to
+ * single spaces, so comment reflows and formatting edits never invalidate
+ * proofs while any token change does.
+ */
+export function normalizeSource(text: String): String {
+  let out = new StringBuilder(text.length);
+  let len = text.length;
+  var i = 0;
+  var needSpace = false;
+  var wroteAny = false;
+  while (i < len) {
+    let ch = text.getByteAt(i);
+    // Whitespace: space, tab, CR, LF
+    if (ch == 32 || ch == 9 || ch == 10 || ch == 13) {
+      if (wroteAny) {
+        needSpace = true;
+      }
+      i += 1;
+      continue;
+    }
+    // Line comment `//`
+    if (ch == 47 && i + 1 < len && text.getByteAt(i + 1) == 47) {
+      if (wroteAny) {
+        needSpace = true;
+      }
+      i += 2;
+      while (i < len && text.getByteAt(i) != 10) {
+        i += 1;
+      }
+      continue;
+    }
+    // Block comment `/* ... */`
+    if (ch == 47 && i + 1 < len && text.getByteAt(i + 1) == 42) {
+      if (wroteAny) {
+        needSpace = true;
+      }
+      i += 2;
+      while (i + 1 < len && !(text.getByteAt(i) == 42 && text.getByteAt(i + 1) == 47)) {
+        i += 1;
+      }
+      i = if (i + 1 < len) i + 2 else len;
+      continue;
+    }
+    if (needSpace) {
+      out.appendByte(32);
+      needSpace = false;
+    }
+    // String or template literal: preserve verbatim including escapes.
+    if (ch == 39 || ch == 34 || ch == 96) {
+      let quote = ch;
+      out.appendByte(ch);
+      wroteAny = true;
+      i += 1;
+      while (i < len) {
+        let c = text.getByteAt(i);
+        out.appendByte(c);
+        i += 1;
+        if (c == 92 && i < len) {
+          out.appendByte(text.getByteAt(i));
+          i += 1;
+          continue;
+        }
+        if (c == quote) {
+          break;
+        }
+      }
+      continue;
+    }
+    out.appendByte(ch);
+    wroteAny = true;
+    i += 1;
+  }
+  return out.toString();
+}
+
+/**
+ * Computes the source and semantic SHA-256 hash keying a verdict for
+ * `(func, clause, calleeFunc, occurrence)` with `bodiesRead`.
+ */
+export function proofHashFor(
+  program: Program,
+  bodies: HashMap<WasmFunction, IrBody>,
+  func: WasmFunction,
+  clause: ContractClause,
+  calleeFunc: WasmFunction | null,
+  occurrence: i32,
+  bodiesRead: GrowableArray<String>,
+): String {
+  let sb = new StringBuilder(512);
+  sb.append('zena-proof-v1\n');
+  sb.append('function:');
+  sb.append(displayName(func));
+  sb.append('\nclause:');
+  sb.append(modeName(clause.mode));
+  sb.append(':');
+  sb.append(kindName(clause.kind));
+  sb.append(':');
+  sb.append(normalizeSource(clause.text));
+  sb.append('\ncallee:');
+  if (calleeFunc != null) {
+    sb.append(displayName(calleeFunc));
+  }
+  sb.append('\nocc:');
+  sb.append(i32ToString(occurrence));
+  sb.append('\nsource:');
+  sb.append(fullSourceOf(program, func));
+
+  let ownerSig = ownerClassSummary(program, func);
+  if (!ownerSig.isEmpty) {
+    sb.append('\nowner:');
+    sb.append(ownerSig);
+  }
+
+  // Refinement predicates and callee contracts referenced in `func`'s body.
+  let refinements = new GrowableArray<String>();
+  let seenRefinements = new HashSet<String>();
+  let contracts = new GrowableArray<String>();
+  let seenContracts = new HashSet<String>();
+
+  if (let (true, body) = bodies.get(func)) {
+    let sources = body.sources;
+    if (sources != null) {
+      for (let rec in sources.clauses) {
+        if (rec.isFact || rec.clause.kind == ContractKind.Where) {
+          let norm = normalizeSource(rec.clause.text);
+          if (!seenRefinements.has(norm)) {
+            seenRefinements.add(norm);
+            refinements.push(norm);
+          }
+        }
+      }
+      for (let openCall in sources.calls) {
+        let decl = openCall.declaration;
+        if (decl != null) {
+          let entry = signatureOfNode(program, func.model.sourcePath, decl);
+          if (!entry.isEmpty && !seenContracts.has(entry)) {
+            seenContracts.add(entry);
+            contracts.push(entry);
+          }
+        }
+      }
+      for (let ifaceCall in sources.interfaceCalls) {
+        let decl = ifaceCall.declaration;
+        if (decl != null) {
+          let entry = signatureOfNode(program, decl.loc?.path ?? '', decl);
+          if (!entry.isEmpty && !seenContracts.has(entry)) {
+            seenContracts.add(entry);
+            contracts.push(entry);
+          }
+        }
+      }
+    }
+    for (let block in body.blocks) {
+      for (let inst in block.insts) {
+        if (body.op(inst) == IrOp.call) {
+          let target = calleeIn(body, inst);
+          if (target != null && target !== func) {
+            let entry = `${displayName(target)}=${signatureOfFunction(program, target)}`;
+            if (!seenContracts.has(entry)) {
+              seenContracts.add(entry);
+              contracts.push(entry);
+            }
+          }
+        }
+      }
+    }
+  }
+  if (calleeFunc != null) {
+    let entry = `${displayName(calleeFunc)}=${signatureOfFunction(program, calleeFunc)}`;
+    if (!seenContracts.has(entry)) {
+      seenContracts.add(entry);
+      contracts.push(entry);
+    }
+  }
+
+  refinements.sort((a, b) => a.compareTo(b));
+  sb.append('\nrefinements:');
+  for (let r in refinements) {
+    sb.append(r);
+    sb.append(';');
+  }
+
+  contracts.sort((a, b) => a.compareTo(b));
+  sb.append('\ncontracts:');
+  for (let c in contracts) {
+    sb.append(c);
+    sb.append('\n');
+  }
+
+  // Bodies explicitly read by intra-package proofs, sorted by name.
+  if (bodiesRead.length > 0) {
+    let sortedNames = new GrowableArray<String>();
+    for (let name in bodiesRead) {
+      sortedNames.push(name);
+    }
+    sortedNames.sort((a, b) => a.compareTo(b));
+    let byName = new HashMap<String, WasmFunction>();
+    for (let {key} in bodies) {
+      if (!key.isClauseOnly) {
+        byName[displayName(key)] = key;
+      }
+    }
+    sb.append('\nbodies:');
+    for (let name in sortedNames) {
+      sb.append(name);
+      sb.append('=');
+      if (let (true, target) = byName.get(name)) {
+        sb.append(fullSourceOf(program, target));
+      }
+      sb.append('\n');
+    }
+  }
+
+  return sha256HexOfString(sb.toString());
+}
+
+/** Builds a `ProofRecord` from every proved verdict in `verifier.results`. */
+export function buildProofRecord(
+  packageName: String,
+  target: String,
+  compilerVersion: String,
+  verifier: Verifier,
+  program: Program,
+  includes: ((path: String) => boolean)? = null,
+): ProofRecord {
+  let metadata = new ProofMetadata(compilerVersion, verifier.conflictBudget);
+  let verdicts = new GrowableArray<ProofEntry>();
+  let seenHashes = new HashSet<String>();
+  for (let result in verifier.results) {
+    if (result.verdict != Verdict.Proved || result.isTrustedStatic || result.isFromProofRecord) {
+      continue;
+    }
+    let func = result.func;
+    if (func == null) {
+      continue;
+    }
+    if (includes != null && !includes(func.model.sourcePath)) {
+      continue;
+    }
+    let hash = proofHashFor(
+      program,
+      verifier.bodies,
+      func,
+      result.clause,
+      result.calleeFunc,
+      result.occurrence,
+      result.bodiesRead,
+    );
+    if (seenHashes.has(hash)) {
+      continue;
+    }
+    seenHashes.add(hash);
+    let bodiesRead = new GrowableArray<String>();
+    for (let name in result.bodiesRead) {
+      bodiesRead.push(name);
+    }
+    bodiesRead.sort((a, b) => a.compareTo(b));
+    let prover = if (result.provedByValueAnalysis) 'value-analysis' else 'smt';
+    verdicts.push(
+      new ProofEntry(
+        hash,
+        result.functionName,
+        result.clause.text,
+        modeName(result.clause.mode),
+        kindName(result.clause.kind),
+        result.callee,
+        result.occurrence,
+        'proved',
+        prover,
+        bodiesRead,
+        metadata,
+      )
+    );
+  }
+  verdicts.sort((a, b) => compareEntries(a, b));
+  return new ProofRecord(PROOF_SCHEMA_VERSION, packageName, target, metadata, verdicts);
+}
+
+function compareEntries(a: ProofEntry, b: ProofEntry): i32 {
+  var cmp = a.functionName.compareTo(b.functionName);
+  if (cmp != 0) {
+    return cmp;
+  }
+  cmp = a.clauseText.compareTo(b.clauseText);
+  if (cmp != 0) {
+    return cmp;
+  }
+  cmp = (a.callee ?? '').compareTo(b.callee ?? '');
+  if (cmp != 0) {
+    return cmp;
+  }
+  if (a.occurrence != b.occurrence) {
+    return if (a.occurrence < b.occurrence) -1 else 1;
+  }
+  return a.hash.compareTo(b.hash);
+}
+
+/** Serializes `record` as deterministic, pretty-printed JSON. */
+export function stringifyProofRecord(record: ProofRecord): String {
+  let root = new JsonObject();
+  root['schemaVersion'] = new Box<f64>(record.schemaVersion as f64);
+  root['package'] = record.packageName;
+  root['target'] = record.target;
+  root['metadata'] = metadataToJson(record.metadata);
+  let list = new JsonArray();
+  for (let entry in record.verdicts) {
+    let obj = new JsonObject();
+    obj['hash'] = entry.hash;
+    obj['function'] = entry.functionName;
+    obj['clause'] = entry.clauseText;
+    obj['mode'] = entry.mode;
+    obj['kind'] = entry.kind;
+    obj['callee'] = entry.callee;
+    obj['occurrence'] = new Box<f64>(entry.occurrence as f64);
+    obj['verdict'] = entry.verdict;
+    obj['prover'] = entry.prover;
+    let bodies = new JsonArray();
+    for (let name in entry.bodiesRead) {
+      bodies.push(name);
+    }
+    obj['bodiesRead'] = bodies;
+    obj['metadata'] = metadataToJson(entry.metadata);
+    list.push(obj);
+  }
+  root['verdicts'] = list;
+  return `${stringify(root, '  ')}\n`;
+}
+
+function metadataToJson(meta: ProofMetadata): JsonObject {
+  let obj = new JsonObject();
+  obj['compilerVersion'] = meta.compilerVersion;
+  obj['solverLimit'] = i64ToString(meta.solverLimit);
+  return obj;
+}
+
+/** Parses a `zena-proofs.json` document. Throws `Error` on malformed input. */
+export function parseProofRecord(text: String): ProofRecord {
+  let json = parseJson(text);
+  if (!(json is JsonObject)) {
+    throw new Error(`${PROOFS_FILE}: expected a JSON object`);
+  }
+  let root = json;
+  let versionVal = root['schemaVersion'];
+  let schemaVersion = if (versionVal is Box<f64>) {
+    versionVal.value as i32
+  } else {
+    0
+  };
+  if (schemaVersion != PROOF_SCHEMA_VERSION) {
+    throw new Error(`${PROOFS_FILE}: unsupported schemaVersion ${i32ToString(schemaVersion)}`);
+  }
+  let pkgVal = root['package'];
+  let packageName = if (pkgVal is String) pkgVal else '';
+  let targetVal = root['target'];
+  let target = if (targetVal is String) targetVal else '';
+  let metadata = parseMetadata(root['metadata']);
+  let verdicts = new GrowableArray<ProofEntry>();
+  let listVal = root['verdicts'];
+  if (listVal is JsonArray) {
+    for (var i = 0; i < listVal.length; i += 1) {
+      let item = listVal[i];
+      if (!(item is JsonObject)) {
+        continue;
+      }
+      let obj = item;
+      let hashVal = obj['hash'];
+      let fnVal = obj['function'];
+      let clauseVal = obj['clause'];
+      let modeVal = obj['mode'];
+      let kindVal = obj['kind'];
+      let verdictVal = obj['verdict'];
+      if (!(hashVal is String) || !(fnVal is String) || !(clauseVal is String) ||
+          !(modeVal is String) || !(kindVal is String) || !(verdictVal is String)) {
+        continue;
+      }
+      let calleeVal = obj['callee'];
+      let callee: String | null = if (calleeVal is String) calleeVal else null;
+      let occVal = obj['occurrence'];
+      let occurrence = if (occVal is Box<f64>) occVal.value as i32 else 0;
+      let proverVal = obj['prover'];
+      let prover = if (proverVal is String) proverVal else 'smt';
+      let bodiesRead = new GrowableArray<String>();
+      let bodiesVal = obj['bodiesRead'];
+      if (bodiesVal is JsonArray) {
+        for (var j = 0; j < bodiesVal.length; j += 1) {
+          let b = bodiesVal[j];
+          if (b is String) {
+            bodiesRead.push(b);
+          }
+        }
+      }
+      let entryMeta = if (obj.has('metadata')) parseMetadata(obj['metadata']) else metadata;
+      verdicts.push(
+        new ProofEntry(
+          hashVal, fnVal, clauseVal, modeVal, kindVal, callee, occurrence,
+          verdictVal, prover, bodiesRead, entryMeta,
+        )
+      );
+    }
+  }
+  return new ProofRecord(schemaVersion, packageName, target, metadata, verdicts);
+}
+
+function parseMetadata(value: JsonValue): ProofMetadata {
+  if (!(value is JsonObject)) {
+    return new ProofMetadata('', 0 as i64);
+  }
+  let obj = value;
+  let cv = obj['compilerVersion'];
+  let compilerVersion = if (cv is String) cv else '';
+  var solverLimit: i64 = 0;
+  let sl = obj['solverLimit'];
+  if (sl is String) {
+    if (let (true, parsed) = parseI64(sl)) {
+      solverLimit = parsed;
+    }
+  } else if (sl is Box<f64>) {
+    solverLimit = sl.value as i64;
+  }
+  return new ProofMetadata(compilerVersion, solverLimit);
+}
+
+/**
+ * Fast AST check: whether any compilation unit in `program` (matching
+ * `includes`, if given) contains a `static` contract clause.
+ */
+export function hasStaticClauses(
+  program: Program,
+  includes: ((path: String) => boolean)? = null,
+): boolean {
+  var found = false;
+  for (let unit in program.units) {
+    if (includes != null && !includes(unit.ast.path)) {
+      continue;
+    }
+    walk(
+      unit.ast,
+      (node) => {
+        if (found) {
+          return false;
+        }
+        if (node is ContractClause && node.mode == ContractMode.Static) {
+          found = true;
+          return false;
+        }
+        return true;
+      },
+      (node) => {},
+    );
+    if (found) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Collects every `static` contract clause in `program` (matching
+ * `includes`, if given), for reporting under `--trust-static` when the
+ * verifier does not need to run.
+ */
+export function collectStaticClauses(
+  program: Program,
+  includes: ((path: String) => boolean)? = null,
+): GrowableArray<ContractClause> {
+  let out = new GrowableArray<ContractClause>();
+  for (let unit in program.units) {
+    if (includes != null && !includes(unit.ast.path)) {
+      continue;
+    }
+    walk(
+      unit.ast,
+      (node) => {
+        if (node is ContractClause && node.mode == ContractMode.Static) {
+          out.push(node);
+        }
+        return true;
+      },
+      (node) => {},
+    );
+  }
+  return out;
+}
+
+function modeName(mode: ContractMode): String {
+  return match (mode) {
+    case ContractMode.Checked: 'checked'
+    case ContractMode.Debug: 'debug'
+    case ContractMode.Static: 'static'
+  };
+}
+
+function kindName(kind: ContractKind): String {
+  return match (kind) {
+    case ContractKind.Requires: 'requires'
+    case ContractKind.Ensures: 'ensures'
+    case ContractKind.Invariant: 'invariant'
+    case ContractKind.Where: 'where'
+    case ContractKind.Assert: 'assert'
+  };
+}
+
+function sliceOf(program: Program, fallbackPath: String, loc: SourceLocation | null) {
+  if (loc == null) {
+    return '';
+  }
+  let locPath = loc.path;
+  let path = if (locPath != null && locPath != '') locPath else fallbackPath;
+  let unit = program.unitFor(path);
+  if (unit == null) {
+    return '';
+  }
+  let src = unit.ast.source;
+  if (loc.start < 0 || loc.end > src.length || loc.start > loc.end) {
+    return '';
+  }
+  return src.sliceBytes(loc.start, loc.end);
+}
+
+function fullSourceOf(program: Program, func: WasmFunction): String {
+  let node = func.node;
+  if (node == null) {
+    return displayName(func);
+  }
+  let loc = node.loc;
+  if (loc == null) {
+    return displayName(func);
+  }
+  return normalizeSource(sliceOf(program, func.model.sourcePath, loc));
+}
+
+/**
+ * Normalized signature + contract clauses of `node` without its body,
+ * so callee implementation edits that preserve signature and contracts
+ * keep the caller's proof hash unchanged.
+ */
+function signatureOfNode(program: Program, fallbackPath: String, node: Node): String {
+  let loc = node.loc;
+  if (loc == null) {
+    return '';
+  }
+  let locPath = loc.path;
+  let path = if (locPath != null && locPath != '') locPath else fallbackPath;
+  let unit = program.unitFor(path);
+  if (unit == null) {
+    return '';
+  }
+  let src = unit.ast.source;
+  var end = loc.end;
+  if (node is FunctionDeclaration) {
+    let body: Node = node.func.body;
+    let bodyLoc = body.loc;
+    if (bodyLoc != null && bodyLoc.start >= loc.start && bodyLoc.start <= end) {
+      end = bodyLoc.start;
+    }
+  } else if (node is FunctionExpression) {
+    let body: Node = node.body;
+    let bodyLoc = body.loc;
+    if (bodyLoc != null && bodyLoc.start >= loc.start && bodyLoc.start <= end) {
+      end = bodyLoc.start;
+    }
+  } else if (node is MethodDefinition) {
+    let inits = node.initializerList;
+    if (inits != null && inits.length > 0) {
+      let initLoc = inits[0].loc;
+      if (initLoc != null && initLoc.start >= loc.start && initLoc.start < end) {
+        end = initLoc.start;
+      }
+    }
+    let sup = node.superInitializer;
+    if (sup != null) {
+      let supLoc = sup.loc;
+      if (supLoc != null && supLoc.start >= loc.start && supLoc.start < end) {
+        end = supLoc.start;
+      }
+    }
+    let body = node.body;
+    if (body != null) {
+      let bodyLoc = body.loc;
+      if (bodyLoc != null && bodyLoc.start >= loc.start && bodyLoc.start < end) {
+        end = bodyLoc.start;
+      }
+    }
+  } else if (node is AccessorDeclaration) {
+    let getter = node.getter;
+    if (getter != null) {
+      let gLoc = getter.loc;
+      if (gLoc != null && gLoc.start >= loc.start && gLoc.start < end) {
+        end = gLoc.start;
+      }
+    }
+  }
+  if (loc.start < 0 || end > src.length || loc.start > end) {
+    return '';
+  }
+  return normalizeSource(src.sliceBytes(loc.start, end));
+}
+
+function signatureOfFunction(program: Program, func: WasmFunction): String {
+  let node = func.node;
+  if (node == null) {
+    return displayName(func);
+  }
+  let sig = signatureOfNode(program, func.model.sourcePath, node);
+  return if (sig.isEmpty) displayName(func) else sig;
+}
+
+/**
+ * For a method or constructor of a class, hashes the enclosing class's
+ * fields, case parameters, and constructors (since constructor facts
+ * and field types affect proofs of methods).
+ */
+function ownerClassSummary(program: Program, func: WasmFunction): String {
+  if (func.classType == null) {
+    return '';
+  }
+  let node = func.node;
+  if (node == null) {
+    return '';
+  }
+  var cur = func.model.getParent(node);
+  while (cur != null && !(cur is ClassDeclaration)) {
+    cur = func.model.getParent(cur);
+  }
+  if (!(cur is ClassDeclaration)) {
+    return '';
+  }
+  let cls = cur;
+  let sb = new StringBuilder();
+  sb.append(if (cls.isFinal) 'final ' else '');
+  sb.append(cls.name.name);
+  let caseParams = cls.caseParams;
+  if (caseParams != null) {
+    sb.append('(');
+    for (let cp in caseParams) {
+      sb.append(normalizeSource(sliceOf(program, func.model.sourcePath, cp.loc)));
+      sb.append(',');
+    }
+    sb.append(')');
+  }
+  for (let member in cls.body) {
+    if (member is FieldDefinition) {
+      sb.append(';');
+      sb.append(normalizeSource(sliceOf(program, func.model.sourcePath, member.loc)));
+    } else if (member is MethodDefinition && member.isConstructor) {
+      sb.append(';');
+      sb.append(normalizeSource(sliceOf(program, func.model.sourcePath, member.loc)));
+    }
+  }
+  return sb.toString();
+}

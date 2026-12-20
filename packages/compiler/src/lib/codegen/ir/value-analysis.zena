@@ -285,7 +285,11 @@ export final class FunctionEffects {
   #byIndex: GrowableArray<FunctionEffect>;
   #indexByFunc = new HashMap<WasmFunction, i32>();
 
-  new(funcs: GrowableArray<WasmFunction>, bodies: GrowableArray<IrBody>) : #byIndex = new GrowableArray<FunctionEffect>(
+  new(
+    funcs: GrowableArray<WasmFunction>,
+    bodies: GrowableArray<IrBody>,
+    allowGetterBody: ((func: WasmFunction) => boolean)? = null,
+  ) : #byIndex = new GrowableArray<FunctionEffect>(
     bodies.length
   ) {
     let n = bodies.length;
@@ -306,9 +310,11 @@ export final class FunctionEffects {
         eff.readsUnknown = true;
         continue;
       }
-      let gRead = getterRead(body);
-      if (gRead >= 0) {
-        eff.getterField = fieldOf(body, gRead);
+      if (allowGetterBody == null || allowGetterBody(funcs[i])) {
+        let gRead = getterRead(body);
+        if (gRead >= 0) {
+          eff.getterField = fieldOf(body, gRead);
+        }
       }
       let sites = if (body.sources != null) new OpenSites(body) else null;
       let returns = blocksThatReturn(body);
@@ -1767,6 +1773,7 @@ export final class ValueAnalysis {
   var #skipConstructorStruct: WasmStruct | null = null;
   var #thisParam: i32 = -1;
   #isClassInvariantBody: boolean;
+  #collectGuards: boolean;
   #outerValue: HashMap<i32, i32> | null;
   var #retFacts: Facts | null = null;
   #calleeNumbers = new HashMap<WasmFunction, i32>();
@@ -1801,6 +1808,8 @@ export final class ValueAnalysis {
   #blockReachable: FixedArray<boolean>;
   /** Per-terminator proved successor index (-1 if not proved), for optimizer rewrites. */
   #foldedBranchTarget: FixedArray<i32>;
+  /** Potentially-trapping instructions proved safe in reporting mode (array bounds, div/rem). */
+  #provedSafeTraps: HashSet<i32> | null;
   var #changed = false;
   var #rerunFrom = 2147483647;
   var #dirty: FixedArray<boolean>;
@@ -1820,7 +1829,8 @@ export final class ValueAnalysis {
     this.#outer = null,
     this.#provedClauses = null,
     this.#func = null,
-    this.#invariants = null
+    this.#invariants = null,
+    this.#collectGuards = true,
   ) : #body = body, #isClassInvariantBody = this.#func
     != null
     && (this.#func as WasmFunction).isClassInvariant, #outerValue = if (this.#outer
@@ -1867,7 +1877,7 @@ export final class ValueAnalysis {
   ), #foldedBranchTarget = new FixedArray<i32>(
     body.blocks.length,
     -1
-  ), #dirty = new FixedArray<boolean>(body.blocks.length, false) {
+  ), #provedSafeTraps = if (body.sources != null && this.#outer == null) new HashSet<i32>() else null, #dirty = new FixedArray<boolean>(body.blocks.length, false) {
     if (this.#invariants == null && this.#bodies != null && !this.#isClassInvariantBody) {
       var built: ClassInvariantSummaries | null = null;
       for (let {key as f, value as b} in this.#bodies as HashMap<WasmFunction, IrBody>) {
@@ -1900,7 +1910,7 @@ export final class ValueAnalysis {
       this.isSettled = true;
     } else {
       this.#readChecks();
-      if (this.#bodies == null && this.#outer == null) {
+      if (this.#outer == null && (this.#bodies == null || !this.#collectGuards)) {
         this.#scanTracked();
       }
       this.#orderBlocks();
@@ -1979,6 +1989,12 @@ export final class ValueAnalysis {
     return if (dec != null) dec.get(record.check) ?? false else false;
   }
 
+  /** Whether the analysis proved a potentially-trapping instruction (`array_get`/`set`, `div`/`rem`) cannot trap. */
+  isTrapProvedSafe(inst: i32): boolean {
+    let safe = this.#provedSafeTraps;
+    return safe != null && safe.has(inst);
+  }
+
   /**
    * In intraprocedural optimizer mode (`bodies == null && outer == null`),
    * pre-scans the body so we only track fields that are actually read at
@@ -2020,15 +2036,60 @@ export final class ValueAnalysis {
         }
       } else if (op == IrOp.call) {
         let callee = calleeIn(body, inst);
-        if (callee != null && effects != null) {
-          let eff = effects.of(callee);
-          if (eff != null) {
-            let gf = eff.getterField;
-            if (gf != null) {
-              let k = this.#fieldKey(gf);
-              fieldReads[k] = (fieldReads.get(k) ?? 0) + 1;
-            } else if (eff.isReadOnly && widthOf(body.resultType(inst)) != 0) {
-              calleeCounts[callee] = (calleeCounts.get(callee) ?? 0) + 1;
+        if (callee != null) {
+          if (effects != null) {
+            let eff = effects.of(callee);
+            if (eff != null) {
+              let gf = eff.getterField;
+              if (gf != null) {
+                let k = this.#fieldKey(gf);
+                fieldReads[k] = (fieldReads.get(k) ?? 0) + 1;
+              } else if (eff.isReadOnly && widthOf(body.resultType(inst)) != 0) {
+                calleeCounts[callee] = (calleeCounts.get(callee) ?? 0) + 1;
+              }
+            }
+          }
+          // When checking callees' `requires` clauses (`#bodies != null`),
+          // include fields and read-only calls mentioned inside those
+          // `requires` clauses so caller-side facts needed by the callee
+          // stay tracked.
+          let bodies = this.#bodies;
+          if (bodies != null) {
+            if (let (true, calleeBody) = bodies.get(callee)) {
+              let cSources = calleeBody.sources;
+              if (cSources != null) {
+                let cCount = calleeBody.instCount();
+                for (let rec in cSources.clauses) {
+                  if (rec.isFact || rec.clause.kind != ContractKind.Requires) {
+                    continue;
+                  }
+                  let end = if (rec.check < cCount) rec.check else cCount - 1;
+                  for (var ci = rec.first; ci <= end; ci += 1) {
+                    let cop = calleeBody.op(ci);
+                    if (cop == IrOp.struct_get) {
+                      let field = fieldOf(calleeBody, ci);
+                      if (field != null) {
+                        let k = this.#fieldKey(field);
+                        fieldReads[k] = (fieldReads.get(k) ?? 0) + 1;
+                      }
+                    } else if (cop == IrOp.call && effects != null) {
+                      let nested = calleeIn(calleeBody, ci);
+                      if (nested != null) {
+                        let neff = effects.of(nested);
+                        if (neff != null) {
+                          let ngf = neff.getterField;
+                          if (ngf != null) {
+                            let k = this.#fieldKey(ngf);
+                            fieldReads[k] = (fieldReads.get(k) ?? 0) + 1;
+                          } else if (neff.isReadOnly && widthOf(calleeBody.resultType(ci)) != 0) {
+                            calleeCounts[nested] = (calleeCounts.get(nested) ?? 0) + 1;
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
             }
           }
         }
@@ -2138,6 +2199,18 @@ export final class ValueAnalysis {
         this.factCount += 1;
       } else if (record.clause.mode != ContractMode.Checked) {
         for (var inst = record.first; inst <= record.check; inst += 1) {
+          isUnrun[inst] = true;
+        }
+      }
+    }
+    // `old(...)` expressions of `static`/`debug` `ensures` clauses are
+    // not computed in release builds; conservatively mark all `old`
+    // ranges unrun so a trapping op inside `old(...)` never narrows the
+    // body's path.
+    for (let old in sources.olds) {
+      if (old.value >= old.first) {
+        let end = if (old.value < isUnrun.length) old.value else isUnrun.length - 1;
+        for (var inst = old.first; inst <= end; inst += 1) {
           isUnrun[inst] = true;
         }
       }
@@ -3223,6 +3296,23 @@ export final class ValueAnalysis {
       || op == IrOp.i64_rem_u) {
       // Past an integer division or remainder that did not trap, the divisor is non-zero.
       if (!this.#isInstUnrun(inst)) {
+        if (this.#isReporting && this.#outer == null) {
+          let safe = this.#provedSafeTraps;
+          if (safe != null && this.#isNonZero(facts, body.b[inst])) {
+            var ok = true;
+            if (op == IrOp.i32_div_s || op == IrOp.i64_div_s) {
+              let full = fullRange(width);
+              let aRange = this.#rangeOf(facts, body.a[inst]);
+              let bRange = this.#rangeOf(facts, body.b[inst]);
+              let aAvoidsMin = aRange != null && aRange.lo > full.lo;
+              let bAvoidsNegOne = bRange != null && (bRange.hi < -1 || bRange.lo > -1);
+              ok = aAvoidsMin || bAvoidsNegOne;
+            }
+            if (ok) {
+              safe.add(inst);
+            }
+          }
+        }
         let divisor = this.#canonical(body.b[inst]);
         facts.addNonZero(divisor);
         this.#exclude(facts, divisor, ZERO_RANGE);
@@ -3439,7 +3529,7 @@ export final class ValueAnalysis {
         field = eff.getterField;
       }
     }
-    if (field == null) {
+    if (field == null && effects == null) {
       let bodies = this.#bodies;
       if (bodies != null) {
         if (let (true, calleeBody) = bodies.get(callee)) {
@@ -3811,11 +3901,25 @@ export final class ValueAnalysis {
     let range = this.#rangeOf(facts, index);
     if (this.#isReporting && this.#outer == null) {
       this.accessCount += 1;
+      var inBounds = false;
       if (range != null && range.lo >= 0) {
         if (length >= 0 && this.#orderBetween(facts, index, length) == 2) {
-          this.accessesInBounds += 1;
-        } else if (this.#isAccessInBoundsByInvariant(facts, this.#objectOf(array), index, range)) {
-          this.accessesInBounds += 1;
+          inBounds = true;
+        } else if (length >= 0) {
+          let lenRange = this.#rangeOf(facts, length);
+          if (lenRange != null && range.hi < lenRange.lo) {
+            inBounds = true;
+          }
+        }
+        if (!inBounds && this.#isAccessInBoundsByInvariant(facts, this.#objectOf(array), index, range)) {
+          inBounds = true;
+        }
+      }
+      if (inBounds) {
+        this.accessesInBounds += 1;
+        let safe = this.#provedSafeTraps;
+        if (safe != null) {
+          safe.add(inst);
         }
       }
     }
@@ -4240,19 +4344,42 @@ export final class ValueAnalysis {
         return;
       }
       var hasRequires = false;
+      for (let record in sources.clauses) {
+        if (record.clause.kind == ContractKind.Requires && !record.isFact) {
+          hasRequires = true;
+          break;
+        }
+      }
+      if (!this.#collectGuards) {
+        if (!hasRequires) {
+          return;
+        }
+        let outer = new Outer(this, facts, this.#argumentsOf(inst));
+        let inside = new ValueAnalysis(calleeBody, null, this.#effects, outer, this.#provedClauses, callee, this.#invariants, false);
+        for (let record in sources.clauses) {
+          if (record.clause.kind == ContractKind.Requires && !record.isFact) {
+            this.verdicts.push(
+              new ValueVerdict(
+                record,
+                inst,
+                callee,
+                inside.isSettled && inside.decides(record)
+              )
+            );
+          }
+        }
+        return;
+      }
       let checks = new HashSet<i32>();
       for (let record in sources.clauses) {
         checks.add(record.check);
-        if (record.clause.kind == ContractKind.Requires && !record.isFact) {
-          hasRequires = true;
-        }
       }
       let guards = entryGuards(calleeBody, checks, this.#effects);
       if (!hasRequires && guards.length == 0) {
         return;
       }
       let outer = new Outer(this, facts, this.#argumentsOf(inst));
-      let inside = new ValueAnalysis(calleeBody, null, this.#effects, outer);
+      let inside = new ValueAnalysis(calleeBody, null, this.#effects, outer, this.#provedClauses, callee, this.#invariants, true);
       for (let record in sources.clauses) {
         if (record.clause.kind == ContractKind.Requires && !record.isFact) {
           this.verdicts.push(

@@ -1,67 +1,67 @@
 /**
- * `zena check --verify`: asks the static verifier (`zena-lang:verifier`)
- * whether the `ensures` and `invariant` clauses in Zena source can fail.
- * `check.zena` hands the command over when it has the flag.
+ * Static verification for `zena check --verify`, `zena check` (when
+ * `static` clauses are present), and `zena build [--verify]`:
  *
- * - `zena check --verify <paths>` compiles the named files together,
- *   with no entry point, and verifies every function and class member
- *   written in them, called from anywhere or not.
- * - `zena check --verify` with no paths verifies the package it is run
- *   in: what its public API reaches, in the package's own files.
- *
- * The compile type-checks as `zena check` does and prints the same
- * diagnostics, so nothing is checked twice.
- *
- * What is a fault depends on the clause. An unmarked or `debug` clause
- * is checked by the builds that run it, and nothing relies on it where
- * it is neither checked nor proved, so it does not have to be proved:
- * the fault is a clause shown to fail, with arguments that do it. A
- * `static` clause is never checked, so it is a fault unless it is
- * proved. A cast to a refinement type checks the type's `where`
- * condition, and one that can fail is no fault: the cast is how the
- * program asks whether a value passes. A fault prints as
- * `path:line:column: message`, the way
- * `zena lint` prints a finding, and the command exits 1 when there is
- * one or the files do not compile. With `--verbose` the other clauses
- * print too: the proved ones, and the ones the verifier could neither
- * prove nor show to fail.
- *
- * A clause shown to fail in a private function is a fault only when a
- * call leads to the failure (docs/design/verifier.md, "Failures in a
- * private function"). Private is a function that the named files, or
- * the package's public libraries, do not export, and a member whose
- * name starts with `#`.
- *
- * A generic function or class is verified with a stand-in class for
- * each type parameter, which a client's class takes the place of. Some
- * functions have no body in a compile of libraries: a method of a mixin
- * nothing applies, an interface's constructor, a generic method, and a
- * generic the compiler could not lower for every class a client may
- * pass. Their clauses are reported as not verified, and a `static` one
- * among them is a fault like any other that is not proved.
- * In a package, a function its public API does not reach has no body
- * either. No client can run it, so its clauses are no fault.
- *
- * Nothing is compiled differently for what this finds: it reports.
+ * - `zena check --verify [paths...]` verifies every function in the named
+ *   files/directories, or with no paths verifies the current package from
+ *   its public API and writes proved verdicts to `zena-proofs.json`
+ *   beside `zena-package.json`.
+ * - `--verify=strict` (or `"verify": "strict"` in `zena-package.json`) enables
+ *   the SPARK Silver gate: fails if any clause, refinement `as` cast, or
+ *   provable trap (raw array bounds, integer division by zero / overflow)
+ *   remains unproved.
+ * - `--trust-static` skips the SMT solver on uncached `static` clauses,
+ *   assumes them for this run, and prints the skipped obligations.
+ * - `--replay` (with `--verify`) ignores recorded `zena-proofs.json`
+ *   files and re-runs the solver to confirm them.
+ * - `zena build --verify` verifies the reached program, fails on broken
+ *   clauses or unproved `static` clauses, and passes proved pure verdicts
+ *   into check elimination (never stripping dependency runtime checks
+ *   from recorded proofs alone unless `--replay` re-verifies them).
  */
 
 import { ParsedArgs } from 'zena:args';
-import { HashSet } from 'zena:collections';
-import { exists } from 'zena:fs';
-import { RelativePath, isAbsolute } from 'zena:path';
-import { ContractMode } from 'compiler/ast';
-import { CompileSession, defaultTarget, openCompileSession } from 'compiler/compile-file';
+import { getEnv } from 'zena:cli';
+import { HashMap, HashSet } from 'zena:collections';
+import { exists, isFile, readFile, writeFile } from 'zena:fs';
+import { AbsolutePath, RelativePath, dirname, isAbsolute } from 'zena:path';
+import { ContractClause, ContractKind, ContractMode, NodeId } from 'compiler/ast';
+import {
+  CheckedProgram, CompileSession, ProvedChecks, defaultTarget, openCompileSession,
+} from 'compiler/compile-file';
+import { IrBody, IrOp, IrRefFunc } from 'compiler/codegen/ir/ir';
+import { LibraryRoots, compileForVerification } from 'compiler/codegen/verification';
+import { WasmFunction } from 'compiler/codegen/wasm-module';
 import { columnAt, lineAt } from 'compiler/line-index';
 import { Program } from 'compiler/program';
+import { TypeInterner } from 'compiler/types';
 import { collectZenaFiles } from 'lint/files';
-import { DiskFiles, readWorkspace } from 'package-manager/workspace';
-import { Boundary, MissingClause, Verdict, Verifier, clausesWithoutBody } from 'zena-lang:verifier';
-import { packageCacheDir } from './compile.zena';
+import { DiskFiles, Workspace, readWorkspace } from 'package-manager/workspace';
+import {
+  Boundary,
+  ClauseResult,
+  MissingClause,
+  PROOFS_FILE,
+  ProofStore,
+  TrapResult,
+  Verdict,
+  Verifier,
+  buildProofRecord,
+  clausesWithoutBody,
+  displayName,
+  hasStaticClauses,
+  parseProofRecord,
+  stringifyProofRecord,
+} from 'zena-lang:verifier';
+import {
+  CompileFailure, CompileRequest, compileFileOptions, compileTo, ensureDir, packageCacheDir,
+} from './compile.zena';
 import {
   Options, envSet, repoRelative, resolveUserPath, stdlibDir, userCwd, workspaceRoot,
 } from './env.zena';
+import { COMPILER_VERSION } from './versions.zena';
 
-/** A line of the report about one clause, with where the clause is. */
+/** A line of the report about one clause or trap, with where it is. */
 class ReportLine {
   path: String;
   line: i32;
@@ -73,11 +73,27 @@ class ReportLine {
   new(this.path, this.line, this.column, this.text, this.isFault);
 }
 
+/** Verification options shared across `check --verify` and `build --verify`. */
+export final class VerifyFlags {
+  strict: boolean;
+  trustStatic: boolean;
+  replay: boolean;
+  listAll: boolean;
+
+  new(this.strict, this.trustStatic, this.replay, this.listAll);
+}
+
 export async function verifyCommand(args: ParsedArgs, options: Options): Future<i32> {
   let target = args.getOption('target') ?? defaultTarget;
-  let listAll = options.verbose || args.getFlag('verbose');
+  let verifyMode = args.getOption('verify') ?? 'default';
+  let flags = new VerifyFlags(
+    verifyMode == 'strict',
+    args.getFlag('trust-static'),
+    args.getFlag('replay'),
+    options.verbose || args.getFlag('verbose'),
+  );
   if (args.rest.length == 0) {
-    return await verifyPackage(target, listAll);
+    return await verifyPackage(target, flags);
   }
   let files = new Array<String>();
   for (let argument in args.rest) {
@@ -101,6 +117,8 @@ export async function verifyCommand(args: ParsedArgs, options: Options): Future<
     named.add(file);
   }
   let verifier = new Verifier();
+  verifier.checkTraps = flags.strict;
+  verifier.trustStatic = flags.trustStatic;
   // The compile hands over the bodies of everything the files reach, the
   // standard library's included. Those are verified when they are named.
   verifier.includes = (path) => named.has(path);
@@ -113,14 +131,16 @@ export async function verifyCommand(args: ParsedArgs, options: Options): Future<
   let program = check.program();
   // Code outside the named files can call what they export.
   verifier.boundary = new Boundary(program, check.libraries);
-  return report(verifier, program, files, false, listAll);
+  return report(verifier, program, files, false, flags);
 }
 
 /**
  * Verifies the package the command was run in: the functions its public
- * API reaches, in the package's own files.
+ * API reaches, in the package's own files, and writes `zena-proofs.json`
+ * beside `zena-package.json` when verification succeeds without
+ * `--trust-static`.
  */
-async function verifyPackage(target: String, listAll: boolean): Future<i32> {
+async function verifyPackage(target: String, flags: VerifyFlags): Future<i32> {
   let workspace = await readWorkspace(workspaceRoot().value, new DiskFiles());
   let own = workspace.packageAt(userCwd().value);
   let bareName = own.manifest.name;
@@ -130,6 +150,11 @@ async function verifyPackage(target: String, listAll: boolean): Future<i32> {
     );
     return 2;
   }
+  // Manifest `"verify": "strict"` enables the Silver gate for the package.
+  let effectiveStrict = flags.strict || own.manifest.verify == 'strict';
+  let effectiveFlags = new VerifyFlags(
+    effectiveStrict, flags.trustStatic, flags.replay, flags.listAll
+  );
   // The compiler knows a package by its name as the manifest writes it,
   // with its scope.
   let scope = own.manifest.scope;
@@ -139,33 +164,85 @@ async function verifyPackage(target: String, listAll: boolean): Future<i32> {
     return 1;
   }
   let root = workspaceRoot();
-  let verifier = new Verifier();
-  // The package's own files: those that are in its directory and in no
-  // package inside it. The compile reaches its dependencies too, and
-  // each of those is verified as a package of its own.
   let isOwn = (path: String) =>
     !isAbsolute(path) && !path.contains(':') &&
     workspace.packageAt(root.join(new RelativePath(path)).value).dir == own.dir;
-  verifier.includes = isOwn;
+
+  // Always inspect non-stdlib files so dependency `static` clauses are
+  // enforced (trusting `zena-proofs.json` unless `--replay` is passed).
+  // Without `--replay`, skip dependency non-`static` runtime checks.
+  let verifier = new Verifier();
+  verifier.checkTraps = effectiveFlags.strict;
+  verifier.trustStatic = effectiveFlags.trustStatic;
+  verifier.includes = (path: String) => !path.startsWith('zena:');
+  if (!effectiveFlags.replay) {
+    verifier.onlyStaticFor = (path: String) => !isOwn(path);
+  }
   let targets = new GrowableArray<String>();
   targets.push(target);
-  let checks = await session.compilePackageForVerification(name, targets, (target) => verifier);
+  let checks = await session.compilePackageForVerification(name, targets, (t) => verifier);
   if (checks == null) {
     // The compile printed the errors.
     console.log(`${name}: did not compile`);
     return 1;
   }
   let program = checks[0].program();
+  let pkgCache = await packageCacheDir();
+  if (!effectiveFlags.replay) {
+    let store = await loadProofStore(workspace, own.dir, program, pkgCache);
+    if (!store.isEmpty) {
+      verifier.recordedStaticLookup = (func, clause, calleeFunc, occ) =>
+        store.matchClause(program, verifier.bodies, func, clause, calleeFunc, occ, true) != null;
+    }
+  }
   // Code outside the package can call what its public libraries export.
   verifier.boundary = new Boundary(program, checks[0].libraries);
   let files = new Array<String>();
   for (let unit in program.units) {
-    if (isOwn(unit.ast.path)) {
+    if (isOwn(unit.ast.path) || (effectiveFlags.replay && !unit.ast.path.startsWith('zena:'))) {
       files.push(unit.ast.path);
     }
   }
   files.sort((a, b) => a.compareTo(b));
-  let code = report(verifier, program, files, true, listAll);
+  let code = report(verifier, program, files, true, effectiveFlags, isOwn);
+
+  // When `--replay` is active, confirm any recorded verdicts in dependency
+  // proof records that were re-verified; a recorded proof that the solver
+  // no longer proves is a replay failure.
+  var replayFailed = false;
+  if (effectiveFlags.replay) {
+    let depStore = await loadProofStore(workspace, own.dir, program, pkgCache);
+    if (!depStore.isEmpty) {
+      for (let result in verifier.results) {
+        let func = result.func;
+        if (func == null || isOwn(func.model.sourcePath)) {
+          continue;
+        }
+        let recordedPkg = depStore.matchPackage(
+          program, verifier.bodies, func, result.clause, result.calleeFunc, result.occurrence, true
+        );
+        if (recordedPkg != null && result.verdict != Verdict.Proved) {
+          let place = if (result.line == 0) result.path else `${result.path}:${result.line}:${result.column}`;
+          console.log(
+            `${place}: replay failed for recorded proof in '${recordedPkg}': ${result.describe()}`
+          );
+          replayFailed = true;
+        }
+      }
+    }
+  }
+
+  let finalCode = if (code != 0 || replayFailed) 1 else 0;
+  // Write `zena-proofs.json` beside `zena-package.json` when package
+  // verification succeeds cleanly without `--trust-static`.
+  if (finalCode == 0 && !effectiveFlags.trustStatic) {
+    let proofsPath = `${own.dir}/${PROOFS_FILE}`;
+    let record = buildProofRecord(name, target, COMPILER_VERSION, verifier, program, isOwn);
+    if (record.verdicts.length > 0 || (await exists(proofsPath))) {
+      await writeFile(proofsPath, stringifyProofRecord(record));
+    }
+  }
+
   // The verifier reads the open operations lowering records as a
   // client's class could make them: member accesses, method calls, `==`
   // and tests against an interface, on a class a client can extend and
@@ -175,7 +252,499 @@ async function verifyPackage(target: String, listAll: boolean): Future<i32> {
     `${name} was verified as it is compiled on its own. What a client's subclass overrides, ` +
     'and the class a client passes for a type parameter, are read as unknown.'
   );
-  return code;
+  return finalCode;
+}
+
+/**
+ * Enforces `static` clauses for plain `zena check` (without `--verify`):
+ * returns 0 immediately when no `static` clauses exist in the checked
+ * program. Trusts valid recorded proofs in `zena-proofs.json` for both
+ * dependencies and the current package; with `--trust-static`, skips
+ * the SMT solver on uncached `static` clauses and prints them.
+ */
+export async function checkStaticClauses(
+  program: Program,
+  interner: TypeInterner,
+  target: String,
+  files: GrowableArray<String>,
+  libraries: GrowableArray<String>,
+  isPackage: boolean,
+  localDir: String | null,
+  trustStatic: boolean,
+): Future<i32> {
+  let fileSet = new HashSet<String>();
+  for (let f in files) {
+    fileSet.add(f);
+  }
+  let inScope = (path: String) => fileSet.has(path);
+  if (!hasStaticClauses(program, (path) => !path.startsWith('zena:'))) {
+    return 0;
+  }
+  let workspace = await readWorkspace(workspaceRoot().value, new DiskFiles());
+  let own = workspace.packageAt(userCwd().value);
+  let pkgCache = await packageCacheDir();
+  let store = await loadProofStore(workspace, own.dir, program, pkgCache);
+
+  let verifier = new Verifier();
+  verifier.staticOnly = true;
+  verifier.trustStatic = trustStatic;
+  verifier.includes = (path) => inScope(path) || !path.startsWith('zena:');
+  if (!store.isEmpty) {
+    verifier.recordedStaticLookup = (func, clause, calleeFunc, occ) =>
+      store.matchClause(program, verifier.bodies, func, clause, calleeFunc, occ, false) != null;
+  }
+  let roots = new LibraryRoots(libraries, !isPackage, localDir);
+  compileForVerification(program, target, interner, verifier, roots);
+
+  var faults = 0;
+  let trusted = new GrowableArray<ClauseResult>();
+  for (let result in verifier.results) {
+    if (result.isTrustedStatic) {
+      trusted.push(result);
+    } else if (result.isObligation && result.verdict != Verdict.Proved) {
+      let place = if (result.line == 0) result.path else `${result.path}:${result.line}:${result.column}`;
+      console.log(`${place}: ${result.describe()}`);
+      faults += 1;
+    }
+  }
+  for (let missing in clausesWithoutBody(program, files, verifier)) {
+    let isReachable = missing.waitsForUse || !isPackage;
+    if (isReachable && missing.clause.mode == ContractMode.Static) {
+      if (trustStatic) {
+        let loc = missing.clause.loc;
+        let p = loc?.path ?? '';
+        let l = if (loc == null) 0 else lineAt(loc.path, loc.start);
+        let c = if (loc == null) 0 else columnAt(loc.path, loc.start);
+        let place = if (l == 0) p else `${p}:${l}:${c}`;
+        console.log(`${place}: '${missing.clause.text}' skipped (--trust-static)`);
+      } else {
+        let line = lineForMissing(missing, true);
+        let place = if (line.line == 0) line.path else `${line.path}:${line.line}:${line.column}`;
+        console.log(`${place}: ${line.text}`);
+        faults += 1;
+      }
+    }
+  }
+  printTrustedStatic(trusted);
+  for (let skipped in verifier.skipped) {
+    console.error(`${skipped.functionName}: not read (${skipped.reason})`);
+    faults += 1;
+  }
+  return if (faults > 0) 1 else 0;
+}
+
+/**
+ * Compiles a single entry file for `zena build`, running static
+ * verification when `--verify` is passed or when the reached program
+ * contains `static` contract clauses.
+ *
+ * - Under `--verify`, verifies reached clauses and refinement casts,
+ *   fails on broken clauses or unproved `static` clauses (or any
+ *   unproved clause/cast/trap under `--verify=strict`), and passes proved pure
+ *   verdicts into codegen check elimination.
+ * - Trusts recorded dependency `zena-proofs.json` verdicts for `static`
+ *   clauses without re-running the solver, and does NOT strip
+ *   dependency runtime checks from recorded proofs by default (reporting
+ *   when `--replay` could remove them).
+ * - Under `--trust-static`, skips the SMT solver on uncached `static`
+ *   clauses, assumes them for this build, and prints skipped obligations.
+ */
+export async function buildFileWithVerification(
+  request: CompileRequest,
+  options: Options,
+  out: AbsolutePath,
+): Future<void> {
+  // When an external compiler module is selected (e.g. bootstrap stages),
+  // delegate directly to `compileTo` unless `--verify` was explicitly requested.
+  if (getEnv('ZENA_COMPILER_WASM') != null) {
+    if (request.verify) {
+      throw new CompileFailure('--verify is not supported with ZENA_COMPILER_WASM');
+    }
+    await compileTo(request, options, out);
+    return;
+  }
+  await ensureDir(dirname(out.value));
+  let fileOpts = await compileFileOptions(request, options, out, (path) => {});
+  let opened = await openCompileSession(fileOpts);
+  if (opened == null) {
+    throw new CompileFailure(`${request.source.value} did not compile`);
+  }
+  let session = opened;
+  let entryRel = repoRelative(request.source);
+  let rawChecked = await session.checkForBuild(entryRel);
+  if (rawChecked == null) {
+    throw new CompileFailure(`${request.source.value} did not compile`);
+  }
+  let checked = rawChecked;
+  let {program, interner} = checked;
+  let target = request.target ?? defaultTarget;
+  let hasStatic = hasStaticClauses(program, (path) => !path.startsWith('zena:'));
+
+  var provedChecks: ProvedChecks | null = null;
+  if (request.verify || hasStatic) {
+    let workspace = await readWorkspace(workspaceRoot().value, new DiskFiles());
+    let own = workspace.packageAt(dirname(request.source.value));
+    let root = workspaceRoot();
+    let isOwn = (path: String) =>
+      !isAbsolute(path) && !path.contains(':') &&
+      workspace.packageAt(root.join(new RelativePath(path)).value).dir == own.dir;
+    let pkgCache = await packageCacheDir();
+    let store = if (request.replay) {
+      new ProofStore()
+    } else {
+      await loadProofStore(workspace, own.dir, program, pkgCache)
+    };
+
+    let verifier = new Verifier();
+    verifier.staticOnly = !request.verify;
+    verifier.checkTraps = request.verify && request.strict;
+    verifier.trustStatic = request.trustStatic;
+    verifier.includes = (path) => !path.startsWith('zena:');
+    if (request.verify && !request.replay) {
+      // Do not re-verify dependency runtime checks by default; only
+      // verify dependency `static` clauses (trusting recorded proofs).
+      verifier.onlyStaticFor = (path) => !isOwn(path);
+    }
+    if (!store.isEmpty) {
+      // Under `--verify`, trust dependency proof records for `static` clauses.
+      // Under plain `build` (staticOnly), trust both own and dependency records.
+      let depsOnly = request.verify;
+      verifier.recordedStaticLookup = (func, clause, calleeFunc, occ) =>
+        store.matchClause(program, verifier.bodies, func, clause, calleeFunc, occ, depsOnly) != null;
+    }
+
+    compileForVerification(program, target, interner, verifier);
+
+    // Report faults and skipped `--trust-static` obligations.
+    var faults = 0;
+    let trusted = new GrowableArray<ClauseResult>();
+    let depKeptByPackage = new HashMap<String, i32>();
+    let replayDepStore = if (request.verify && request.replay) {
+      await loadProofStore(workspace, own.dir, program, pkgCache)
+    } else {
+      null
+    };
+    for (let result in verifier.results) {
+      let func = result.func;
+      let isDep = func != null && !isOwn(func.model.sourcePath);
+      if (result.isTrustedStatic) {
+        trusted.push(result);
+        continue;
+      }
+      if (replayDepStore != null && isDep && func != null) {
+        // Confirm recorded dependency proofs under `--replay`.
+        if (!replayDepStore.isEmpty) {
+          let recordedPkg = replayDepStore.matchPackage(
+            program, verifier.bodies, func, result.clause, result.calleeFunc,
+            result.occurrence, true,
+          );
+          if (recordedPkg != null && result.verdict != Verdict.Proved) {
+            let place = if (result.line == 0) result.path else `${result.path}:${result.line}:${result.column}`;
+            console.log(
+              `${place}: replay failed for recorded proof in '${recordedPkg}': ${result.describe()}`
+            );
+            faults += 1;
+            continue;
+          }
+        }
+      }
+      let isFault = if (request.verify) {
+        if (request.strict && !isDep) result.isStrictFault else result.isFault
+      } else {
+        result.isObligation && result.verdict != Verdict.Proved
+      };
+      if (isFault) {
+        let place = if (result.line == 0) result.path else `${result.path}:${result.line}:${result.column}`;
+        console.log(`${place}: ${result.describe()}`);
+        faults += 1;
+      } else if (options.verbose && request.verify) {
+        let place = if (result.line == 0) result.path else `${result.path}:${result.line}:${result.column}`;
+        console.log(`${place}: ${result.describe()}`);
+      }
+    }
+    // Without `--replay`, report unverified dependency runtime checks
+    // (including ones with recorded proofs) that were kept rather than
+    // stripped, so users know `--replay` can verify and remove them.
+    if (request.verify && !request.replay) {
+      for (let {key, value} in verifier.bodies) {
+        if (key.isClauseOnly || key.model.sourcePath.startsWith('zena:') || isOwn(key.model.sourcePath)) {
+          continue;
+        }
+        let sources = value.sources;
+        if (sources == null) {
+          continue;
+        }
+        var kept = 0;
+        for (let rec in sources.clauses) {
+          if (!rec.isFact && rec.clause.mode != ContractMode.Static) {
+            kept += 1;
+          }
+        }
+        if (kept > 0) {
+          let depDir = packageDirForPath(workspace, root, key.model.sourcePath, pkgCache);
+          let depPkg = workspace.packageAt(depDir);
+          let depName = workspace.localNameOf(depPkg) ?? depDir;
+          depKeptByPackage[depName] = (depKeptByPackage.get(depName) ?? 0) + kept;
+        }
+      }
+    }
+    if (request.verify && request.strict) {
+      for (let trap in verifier.trapResults) {
+        let isTrapFault = trap.verdict != Verdict.Proved;
+        if (isTrapFault || options.verbose) {
+          let place = if (trap.line == 0) trap.path else `${trap.path}:${trap.line}:${trap.column}`;
+          console.log(`${place}: ${trap.describe()}`);
+        }
+        if (isTrapFault) {
+          faults += 1;
+        }
+      }
+    }
+    printTrustedStatic(trusted);
+    for (let skipped in verifier.skipped) {
+      console.error(`${skipped.functionName}: not read (${skipped.reason})`);
+      faults += 1;
+    }
+    if (faults > 0) {
+      throw new CompileFailure(
+        `${request.source.value} failed verification (${counted(faults, 'fault')})`
+      );
+    }
+
+    if (request.verify) {
+      provedChecks = collectProvedChecksForBuild(
+        verifier, program, isOwn, request.replay
+      );
+      for (let {key, value} in depKeptByPackage) {
+        console.log(
+          `Note: ${counted(value, 'runtime check')} in dependency '${key}' could be removed ` +
+          'if verified (pass --replay to verify dependencies and eliminate proved checks).'
+        );
+      }
+    }
+  }
+
+  let status = await session.emitChecked(entryRel, out.value, checked, provedChecks);
+  if (status != 0) {
+    throw new CompileFailure(`${request.source.value} did not compile`);
+  }
+}
+
+/**
+ * Collects the proved runtime checks (`ensures`, `invariant`, `as`
+ * refinement casts, and non-exported direct-only callee `requires`)
+ * that `zena build --verify` can safely omit from codegen.
+ *
+ * Dependency runtime checks are excluded unless `includeDependencies`
+ * (`--replay`) is true.
+ */
+function collectProvedChecksForBuild(
+  verifier: Verifier,
+  program: Program,
+  isOwn: (path: String) => boolean,
+  includeDependencies: boolean,
+): ProvedChecks {
+  let provedClauses = new HashSet<NodeId>();
+  let failedClauses = new HashSet<NodeId>();
+  let provedCasts = new HashMap<NodeId, HashSet<NodeId>>();
+  let failedCasts = new HashSet<String>();
+
+  // Functions that may be called from outside (entry exports) or
+  // indirectly (`ref_func`, `ret_call`, virtual/interface dispatch)
+  // cannot have their `requires` checks stripped based on direct call sites.
+  let entryLibraries = new GrowableArray<String>();
+  let entry = program.entryPoint;
+  if (entry != null) {
+    entryLibraries.push(entry.ast.path);
+  }
+  let boundary = new Boundary(program, entryLibraries);
+  let indirectFuncs = new HashSet<WasmFunction>();
+  for (let {value} in verifier.bodies) {
+    let sources = value.sources;
+    if (sources != null) {
+      for (let openCall in sources.calls) {
+        let decl = openCall.declaration;
+        if (decl != null) {
+          for (let {key} in verifier.bodies) {
+            if (key.node === decl) {
+              indirectFuncs.add(key);
+            }
+          }
+        }
+      }
+    }
+    for (let block in value.blocks) {
+      for (let inst in block.insts) {
+        let op = value.op(inst);
+        if (op == IrOp.ref_func || op == IrOp.ret_call) {
+          let refIdx = value.b[inst];
+          if (refIdx >= 0 && refIdx < value.refTable.length) {
+            // Conservatively mark any indirectly referenced or tail-called target.
+            let target = calleeFromBody(value, inst);
+            if (target != null) {
+              indirectFuncs.add(target);
+              let wrapped = target.closureTrampolineTarget;
+              if (wrapped != null) {
+                indirectFuncs.add(wrapped);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (let result in verifier.results) {
+    let clause = result.clause;
+    if (clause.mode == ContractMode.Static) {
+      continue;
+    }
+    let ownerFunc = result.calleeFunc ?? result.func;
+    let isDep = ownerFunc != null && !isOwn(ownerFunc.model.sourcePath);
+    let canEliminate = result.verdict == Verdict.Proved &&
+      result.isPureCheck &&
+      !result.isTrustedStatic &&
+      !result.isFromProofRecord &&
+      (!isDep || includeDependencies);
+
+    let cast = result.castNode;
+    if (cast != null) {
+      let castKey = `${cast.id as i32}:${clause.id as i32}`;
+      if (!canEliminate) {
+        failedCasts.add(castKey);
+      } else if (let (true, set) = provedCasts.get(cast.id)) {
+        set.add(clause.id);
+      } else {
+        let set = new HashSet<NodeId>();
+        set.add(clause.id);
+        provedCasts[cast.id] = set;
+      }
+      continue;
+    }
+
+    if (clause.kind == ContractKind.Requires) {
+      let callee = result.calleeFunc;
+      if (callee == null || !boundary.isPrivate(callee) || indirectFuncs.has(callee)) {
+        failedClauses.add(clause.id);
+        continue;
+      }
+    }
+
+    if (!canEliminate) {
+      failedClauses.add(clause.id);
+    } else {
+      provedClauses.add(clause.id);
+    }
+  }
+
+  for (let bad in failedClauses) {
+    provedClauses.delete(bad);
+  }
+  for (let {key, value} in provedCasts) {
+    let toRemove = new GrowableArray<NodeId>();
+    for (let cid in value) {
+      if (failedCasts.has(`${key as i32}:${cid as i32}`)) {
+        toRemove.push(cid);
+      }
+    }
+    for (let cid in toRemove) {
+      value.delete(cid);
+    }
+  }
+  return new ProvedChecks(provedClauses, provedCasts);
+}
+
+function calleeFromBody(body: IrBody, inst: i32): WasmFunction | null {
+  let refIdx = body.b[inst];
+  if (refIdx < 0 || refIdx >= body.refTable.length) {
+    return null;
+  }
+  let entry = body.refTable[refIdx];
+  return if (entry is IrRefFunc) entry.target else null;
+}
+
+/** Loads all available `zena-proofs.json` files for workspace packages and cached dependencies. */
+async function loadProofStore(
+  workspace: Workspace,
+  ownDir: String,
+  program: Program,
+  pkgCache: String,
+): Future<ProofStore> {
+  let store = new ProofStore();
+  let checkedDirs = new HashSet<String>();
+  let tryLoad = async (dir: String): Future<void> => {
+    if (dir == '' || checkedDirs.has(dir)) {
+      return;
+    }
+    checkedDirs.add(dir);
+    let path = `${dir}/${PROOFS_FILE}`;
+    if (!(await isFile(path))) {
+      return;
+    }
+    try {
+      let record = parseProofRecord(await readFile(path));
+      store.addRecord(record, dir != ownDir);
+    } catch (e) {
+      console.error(`Warning: ignoring invalid ${path}: ${e.message}`);
+    }
+  };
+  for (let pkg in workspace.packages) {
+    await tryLoad(pkg.dir);
+  }
+  // Also scan any unpacked external packages under `pkgCache/sources/<cid>`.
+  let sourcesPrefix = `${pkgCache}/sources/`;
+  for (let unit in program.units) {
+    let p = unit.ast.path;
+    if (p.startsWith(sourcesPrefix)) {
+      let rest = p.sliceBytes(sourcesPrefix.length, p.length);
+      let slash = rest.indexOf('/');
+      if (let (true, idx) = slash) {
+        let cid = rest.slice(rest.startIndex, idx);
+        await tryLoad(`${sourcesPrefix}${cid}`);
+      }
+    }
+  }
+  return store;
+}
+
+function packageDirForPath(
+  workspace: Workspace,
+  root: AbsolutePath,
+  path: String,
+  pkgCache: String,
+): String {
+  let sourcesPrefix = `${pkgCache}/sources/`;
+  if (path.startsWith(sourcesPrefix)) {
+    let rest = path.sliceBytes(sourcesPrefix.length, path.length);
+    let slash = rest.indexOf('/');
+    if (let (true, idx) = slash) {
+      let cid = rest.slice(rest.startIndex, idx);
+      return `${sourcesPrefix}${cid}`;
+    }
+  }
+  if (!isAbsolute(path) && !path.contains(':')) {
+    return workspace.packageAt(root.join(new RelativePath(path)).value).dir;
+  }
+  return workspace.packageAt(path).dir;
+}
+
+/** Prints skipped `static` obligations under `--trust-static`. */
+function printTrustedStatic(trusted: GrowableArray<ClauseResult>): void {
+  if (trusted.length == 0) {
+    return;
+  }
+  console.log(
+    `Skipped ${counted(trusted.length, 'static obligation')} (--trust-static):`
+  );
+  for (let result in trusted) {
+    let place = if (result.line == 0) result.path else `${result.path}:${result.line}:${result.column}`;
+    let subject = if (result.callee == null) {
+      `${result.functionName}: '${result.clause.text}'`
+    } else {
+      `${result.functionName}: the call of '${result.callee}': '${result.clause.text}'`
+    };
+    console.log(`  ${place}: ${subject}`);
+  }
 }
 
 /** A compile session on `target`, or null after the session printed why it did not open. */
@@ -202,14 +771,24 @@ function report(
   program: Program,
   files: GrowableArray<String>,
   isPackage: boolean,
-  listAll: boolean,
+  flags: VerifyFlags,
+  isOwn: ((path: String) => boolean)? = null,
 ): i32 {
   let lines = new GrowableArray<ReportLine>();
+  let trusted = new GrowableArray<ClauseResult>();
   var proved = 0;
   var faults = 0;
   var notProved = 0;
   for (let result in verifier.results) {
-    if (result.isFault) {
+    if (result.isTrustedStatic) {
+      trusted.push(result);
+      proved += 1;
+      continue;
+    }
+    let func = result.func;
+    let isDep = isOwn != null && func != null && !isOwn(func.model.sourcePath);
+    let isFault = if (flags.strict && !isDep) result.isStrictFault else result.isFault;
+    if (isFault) {
       faults += 1;
     } else if (result.verdict == Verdict.Proved) {
       proved += 1;
@@ -217,14 +796,24 @@ function report(
       notProved += 1;
     }
     lines.push(
-      new ReportLine(result.path, result.line, result.column, result.describe(), result.isFault)
+      new ReportLine(result.path, result.line, result.column, result.describe(), isFault)
     );
   }
   for (let missing in clausesWithoutBody(program, files, verifier)) {
     // A clause that has to be proved and was not looked at is not
     // proved. One in a function no client can run asks for no proof.
     let isReachable = missing.waitsForUse || !isPackage;
-    let isFault = isReachable && missing.clause.mode == ContractMode.Static;
+    let isStatic = missing.clause.mode == ContractMode.Static;
+    if (flags.trustStatic && isReachable && isStatic) {
+      let loc = missing.clause.loc;
+      let p = loc?.path ?? '';
+      let l = if (loc == null) 0 else lineAt(loc.path, loc.start);
+      let c = if (loc == null) 0 else columnAt(loc.path, loc.start);
+      let place = if (l == 0) p else `${p}:${l}:${c}`;
+      console.log(`Skipped static obligation (--trust-static): ${place}: '${missing.clause.text}'`);
+      continue;
+    }
+    let isFault = isReachable && (isStatic || flags.strict);
     if (isFault) {
       faults += 1;
     } else {
@@ -232,23 +821,65 @@ function report(
     }
     lines.push(lineForMissing(missing, isFault));
   }
+  var trapFaults = 0;
+  if (flags.strict) {
+    for (let trap in verifier.trapResults) {
+      if (isOwn != null && !isOwn(trap.path)) {
+        continue;
+      }
+      let isTrapFault = trap.verdict != Verdict.Proved;
+      if (isTrapFault) {
+        trapFaults += 1;
+        faults += 1;
+      }
+      lines.push(
+        new ReportLine(trap.path, trap.line, trap.column, trap.describe(), isTrapFault)
+      );
+    }
+  }
+
+  let listedFiles = new HashSet<String>();
+  for (let file in files) {
+    listedFiles.add(file);
+  }
+  let extraFiles = new GrowableArray<String>();
+  for (let line in lines) {
+    if (line.path != '' && !listedFiles.has(line.path)) {
+      listedFiles.add(line.path);
+      extraFiles.push(line.path);
+    }
+  }
+  extraFiles.sort((a, b) => a.compareTo(b));
 
   for (let file in files) {
     for (let line in sorted(lines, file)) {
-      if (line.isFault || listAll) {
+      if (line.isFault || flags.listAll) {
         let place = if (line.line == 0) file else `${line.path}:${line.line}:${line.column}`;
         console.log(`${place}: ${line.text}`);
       }
     }
   }
+  for (let file in extraFiles) {
+    for (let line in sorted(lines, file)) {
+      if (line.isFault || flags.listAll) {
+        let place = if (line.line == 0) file else `${line.path}:${line.line}:${line.column}`;
+        console.log(`${place}: ${line.text}`);
+      }
+    }
+  }
+  printTrustedStatic(trusted);
   for (let skipped in verifier.skipped) {
     console.error(`${skipped.functionName}: not read (${skipped.reason})`);
   }
 
-  var summary = `${counted(proved + faults + notProved, 'clause')} in ` +
+  let clauseCount = proved + (faults - trapFaults) + notProved;
+  var summary = `${counted(clauseCount, 'clause')} in ` +
     `${counted(files.length, 'file')}: ${proved} proved, ${counted(faults, 'fault')}`;
   if (notProved > 0) {
     summary = `${summary}, ${notProved} not proved`;
+  }
+  if (trapFaults > 0) {
+    summary = `${summary} (${counted(trapFaults, 'unproved trap')})`;
   }
   if (verifier.skipped.length > 0) {
     summary = `${summary}, ${counted(verifier.skipped.length, 'function')} not read`;
