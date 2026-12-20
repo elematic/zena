@@ -1290,6 +1290,19 @@ export final class Parser {
   }
 
   /**
+   * Whether a class invariant (`invariant (cond);`, `debug invariant (cond);`,
+   * or `static invariant (cond);`) starts at the current token. A method named
+   * `invariant` has a return type, clauses, or `{` after its parameters (and
+   * bodyless methods start with `abstract` or `declare`), so a `;` immediately
+   * after the closing `)` uniquely identifies a class invariant.
+   */
+  #isClassInvariantAhead(): boolean {
+    let end = this.#invariantClauseEnd(0);
+    if (end < 0) { return false; }
+    return this.#tokens[this.#current + end].kind == TokenType.Semi;
+  }
+
+  /**
    * Whether an `invariant` clause starts at the current token. A loop's
    * body can be any statement, so `while (c) invariant(x);` is a loop
    * that calls a function. The word is a clause keyword only when its
@@ -4441,6 +4454,27 @@ export final class Parser {
     let decorators = new Array<Decorator>(2);
     while (this.#check(TokenType.At)) {
       decorators.push(this.#parseDecorator());
+    }
+
+    // Class invariant: `invariant (cond);`, `debug invariant (cond);`,
+    // `static invariant (cond);`. Checked ahead of `static` so `static`
+    // acts as the clause's marker rather than a static-member modifier.
+    if (decorators.length == 0 && this.#isClassInvariantAhead()) {
+      let invStart = this.#peek();
+      let mode = this.#clauseModifierAt(0);
+      if (mode != ContractMode.Checked) {
+        this.#advance();
+      }
+      this.#advance(); // 'invariant'
+      this.#consume(TokenType.LParen,
+          "Expected '(' after 'invariant': the condition is written in parentheses, as in 'invariant (this.x > 0);'");
+      let condition = this.#parseExpression();
+      this.#consume(TokenType.RParen, "Expected ')' after the 'invariant' condition");
+      let clauseLoc = this.#makeLocation(invStart);
+      let text = this.#source.sliceBytes(clauseLoc.start, clauseLoc.end);
+      this.#consume(TokenType.Semi, "Expected ';' after class invariant");
+      let loc = this.#makeLocation(invStart);
+      return new ContractClause(ContractKind.Invariant, condition, mode, text, loc);
     }
     
     // Check for member-level modifiers

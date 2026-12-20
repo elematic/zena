@@ -60,9 +60,12 @@ import {
   WasmGlobal,
   WasmModule,
   WasmStruct,
+  asWasmStruct,
   isWasmConstGlobalInit,
   unwrapConstGlobalExpr,
 } from '../wasm-module.zena';
+import {ClassType} from '../../types.zena';
+import {isPrivateMemberName} from './invariants.zena';
 
 let I32_MAX: i64 = 2147483647;
 let I32_MIN = -I32_MAX - 1;
@@ -1023,6 +1026,13 @@ final class Facts {
   var orders: HashMap<i64, Ordering> | null = null;
   /** Whether no path to here has written mutable state. */
   var atEntry = true;
+  /**
+   * Whether the enclosing class's mutable `#`-private invariants currently
+   * hold on `this` (true on entry to non-private methods and after re-entrant
+   * calls/`await`; false after writing a watched field or calling a mutating
+   * `#`-private helper).
+   */
+  var mutableInvariantsHold = false;
 
   ensureRanges(): HashMap<i32, Range> {
     var m = this.ranges;
@@ -1096,6 +1106,7 @@ final class Facts {
   copy(): Facts {
     let copy = new Facts();
     copy.atEntry = this.atEntry;
+    copy.mutableInvariantsHold = this.mutableInvariantsHold;
     let nz = this.nonZero;
     if (nz != null && nz.size > 0) {
       let dst = copy.ensureNonZero();
@@ -1142,6 +1153,8 @@ final class Facts {
   joined(other: Facts): Facts {
     let joined = new Facts();
     joined.atEntry = this.atEntry && other.atEntry;
+    joined.mutableInvariantsHold =
+      this.mutableInvariantsHold && other.mutableInvariantsHold;
 
     let nzA = this.nonZero;
     let nzB = other.nonZero;
@@ -1211,7 +1224,8 @@ final class Facts {
   }
 
   same(other: Facts): boolean {
-    if (this.atEntry != other.atEntry) {
+    if (this.atEntry != other.atEntry
+      || this.mutableInvariantsHold != other.mutableInvariantsHold) {
       return false;
     }
     let rngSizeA = if (this.ranges
@@ -1466,6 +1480,269 @@ final class Outer {
 }
 
 // ---------------------------------------------------------------------------
+// Class invariant summaries extracted from per-class invariant ZIR bodies
+// ---------------------------------------------------------------------------
+
+/** One step along a path from `this` (`struct_get` or `array_len`). */
+final class InvariantStep(field: WasmField | null, isArrayLen: boolean)
+
+/** Extracted range fact on a path from `this`. */
+final class PathRange(
+  steps: GrowableArray<InvariantStep>,
+  range: Range,
+  isMutable: boolean
+)
+
+/** Extracted non-zero fact on a path from `this`. */
+final class PathNonZero(
+  steps: GrowableArray<InvariantStep>,
+  isMutable: boolean
+)
+
+/** Extracted ordering fact `lower <= upper` (or `<` when `isStrict`) between paths from `this`. */
+final class PathOrder(
+  lower: GrowableArray<InvariantStep>,
+  upper: GrowableArray<InvariantStep>,
+  isStrict: boolean,
+  isMutable: boolean
+)
+
+/** Symbolic invariant facts for one class struct, extracted from its ZIR invariant body. */
+export final class ClassInvariantSummary {
+  struct: WasmStruct;
+  ranges = new Array<PathRange>();
+  nonZeros = new Array<PathNonZero>();
+  orders = new Array<PathOrder>();
+  referencedFields = new Array<WasmField>();
+  watchedFields = new Array<WasmField>();
+
+  new(this.struct);
+
+  noteField(field: WasmField): void {
+    for (let existing in this.referencedFields) {
+      if (existing === field) {
+        return;
+      }
+    }
+    this.referencedFields.push(field);
+  }
+
+  addWatchedField(field: WasmField): void {
+    for (let existing in this.watchedFields) {
+      if (existing === field) {
+        return;
+      }
+    }
+    this.watchedFields.push(field);
+  }
+
+  hasWatchedField(field: WasmField): boolean {
+    for (let existing in this.watchedFields) {
+      if (existing === field) {
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+function isConstructorMethodName(name: String) {
+  return name == '<constructor>'
+    || name.startsWith('<constructor>.')
+    || name == '<ctor-init>'
+    || name.startsWith('<ctor-init>.')
+    || name == '<ctor-body>'
+    || name.startsWith('<ctor-body>.');
+}
+
+function pathHasMutableField(steps: GrowableArray<InvariantStep>): boolean {
+  for (let step in steps) {
+    let f = step.field;
+    if (f != null && f.isMutable) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Collection of `ClassInvariantSummary`s keyed by `WasmStruct`. */
+export final class ClassInvariantSummaries {
+  #summaries = new HashMap<WasmStruct, ClassInvariantSummary>();
+
+  hasAny: boolean {
+    get {
+      return this.#summaries.size > 0;
+    }
+  }
+
+  of(struct: WasmStruct): ClassInvariantSummary | null {
+    return this.#summaries.get(struct) ?? null;
+  }
+
+  /**
+   * Extracts symbolic invariant facts from `invBody` (a per-class invariant
+   * ZIR function `this: (ref struct) -> ()`) and registers them under `struct`.
+   */
+  add(struct: WasmStruct, invFunc: WasmFunction, invBody: IrBody): void {
+    if (invBody.blocks.length == 0 || invBody.blocks[0].params.length == 0) {
+      return;
+    }
+    let va = new ValueAnalysis(invBody, null, null, null, null, invFunc, null);
+    if (!va.isSettled) {
+      return;
+    }
+    let retFacts = va.retFacts();
+    if (retFacts == null) {
+      return;
+    }
+    let ct = invFunc.classType;
+    var hasAnyMutInv = false;
+    var hasAnyImmInv = false;
+    let watchedNames = new HashSet<String>();
+    if (ct != null) {
+      let invs = ct.canonical().invariants;
+      if (invs != null) {
+        for (let info in invs) {
+          if (info.isMutable) {
+            hasAnyMutInv = true;
+            for (let wf in info.watchedFields) {
+              watchedNames.add(wf);
+            }
+          } else {
+            hasAnyImmInv = true;
+          }
+        }
+      }
+    }
+    let thisVal = invBody.blocks[0].params[0];
+    let instCount = invBody.instCount();
+    let paths: HashMap<i32, GrowableArray<InvariantStep>> = {
+      thisVal => new Array<InvariantStep>(),
+    };
+    for (var inst = 0; inst < instCount; inst += 1) {
+      let op = invBody.op(inst);
+      if (op == IrOp.struct_get) {
+        let obj = va.canonicalOf(invBody.a[inst]);
+        let field = fieldOf(invBody, inst);
+        if (field != null) {
+          if (let (true, basePath) = paths.get(obj)) {
+            let next = new Array<InvariantStep>(basePath.length + 1);
+            for (let s in basePath) {
+              next.push(s);
+            }
+            next.push(new InvariantStep(field, false));
+            paths[inst] = next;
+            let canon = va.canonicalOf(inst);
+            if (!paths.has(canon)) {
+              paths[canon] = next;
+            }
+          }
+        }
+      } else if (op == IrOp.array_len) {
+        let arr = va.canonicalOf(invBody.a[inst]);
+        if (let (true, basePath) = paths.get(arr)) {
+          let next = new Array<InvariantStep>(basePath.length + 1);
+          for (let s in basePath) {
+            next.push(s);
+          }
+          next.push(new InvariantStep(null, true));
+          paths[inst] = next;
+          let canon = va.canonicalOf(inst);
+          if (!paths.has(canon)) {
+            paths[canon] = next;
+          }
+        }
+      }
+    }
+
+    let summary = new ClassInvariantSummary(struct);
+    for (let f in struct.fields) {
+      let fname = f.name;
+      if (fname != null) {
+        var matched = watchedNames.has(fname);
+        if (!matched) {
+          for (let wf in watchedNames) {
+            if (fname.endsWith('::' + wf)) {
+              matched = true;
+              break;
+            }
+          }
+        }
+        if (matched) {
+          summary.addWatchedField(f);
+          summary.noteField(f);
+        }
+      }
+    }
+    let notePathFields = (steps: GrowableArray<InvariantStep>) => {
+      for (let step in steps) {
+        let f = step.field;
+        if (f != null) {
+          summary.noteField(f);
+          if (f.isMutable) {
+            summary.addWatchedField(f);
+          }
+        }
+      }
+    };
+    let classifyMutable = (p1: GrowableArray<InvariantStep>, p2: GrowableArray<InvariantStep> | null): boolean => {
+      if (!hasAnyMutInv) {
+        return false;
+      }
+      if (!hasAnyImmInv) {
+        return true;
+      }
+      if (pathHasMutableField(p1)) {
+        return true;
+      }
+      return p2 != null && pathHasMutableField(p2);
+    };
+
+    let rngs = retFacts.ranges;
+    if (rngs != null) {
+      for (let {key, value} in rngs) {
+        if (let (true, steps) = paths.get(key)) {
+          if (steps.length > 0) {
+            notePathFields(steps);
+            summary.ranges.push(new PathRange(steps, value, classifyMutable(steps, null)));
+          }
+        }
+      }
+    }
+    let nzs = retFacts.nonZero;
+    if (nzs != null) {
+      for (let v in nzs) {
+        if (let (true, steps) = paths.get(v)) {
+          if (steps.length > 0) {
+            notePathFields(steps);
+            summary.nonZeros.push(new PathNonZero(steps, classifyMutable(steps, null)));
+          }
+        }
+      }
+    }
+    let ords = retFacts.orders;
+    if (ords != null) {
+      for (let {value} in ords) {
+        if (let (true, pLo) = paths.get(value.lower)) {
+          if (let (true, pHi) = paths.get(value.upper)) {
+            if (pLo.length > 0 && pHi.length > 0) {
+              notePathFields(pLo);
+              notePathFields(pHi);
+              summary.orders.push(new PathOrder(pLo, pHi, value.isStrict, classifyMutable(pLo, pHi)));
+            }
+          }
+        }
+      }
+    }
+    if (summary.ranges.length > 0
+      || summary.nonZeros.length > 0
+      || summary.orders.length > 0) {
+      this.#summaries[struct] = summary;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // ValueAnalysis
 // ---------------------------------------------------------------------------
 
@@ -1484,7 +1761,14 @@ export final class ValueAnalysis {
   #effects: FunctionEffects | null;
   #outer: Outer | null;
   #provedClauses: HashSet<NodeId> | null;
+  #func: WasmFunction | null;
+  var #invariants: ClassInvariantSummaries | null;
+  var #mutableInvStruct: WasmStruct | null = null;
+  var #skipConstructorStruct: WasmStruct | null = null;
+  var #thisParam: i32 = -1;
+  #isClassInvariantBody: boolean;
   #outerValue: HashMap<i32, i32> | null;
+  var #retFacts: Facts | null = null;
   #calleeNumbers = new HashMap<WasmFunction, i32>();
   #sites: OpenSites | null;
   #checks: HashMap<i32, IrClauseCheck> | null;
@@ -1534,8 +1818,12 @@ export final class ValueAnalysis {
     this.#bodies = null,
     this.#effects = null,
     this.#outer = null,
-    this.#provedClauses = null
-  ) : #body = body, #outerValue = if (this.#outer
+    this.#provedClauses = null,
+    this.#func = null,
+    this.#invariants = null
+  ) : #body = body, #isClassInvariantBody = this.#func
+    != null
+    && (this.#func as WasmFunction).isClassInvariant, #outerValue = if (this.#outer
     != null) new HashMap<i32, i32>() else null, #sites = if (body.sources
     != null) new OpenSites(
     body
@@ -1580,6 +1868,30 @@ export final class ValueAnalysis {
     body.blocks.length,
     -1
   ), #dirty = new FixedArray<boolean>(body.blocks.length, false) {
+    if (this.#invariants == null && this.#bodies != null && !this.#isClassInvariantBody) {
+      var built: ClassInvariantSummaries | null = null;
+      for (let {key as f, value as b} in this.#bodies as HashMap<WasmFunction, IrBody>) {
+        if (f.isClassInvariant && f.structType != null) {
+          if (built == null) {
+            built = new ClassInvariantSummaries();
+          }
+          built.add(f.structType as WasmStruct, f, b);
+        }
+      }
+      this.#invariants = built;
+    }
+    let fn = this.#func;
+    if (fn != null && fn.structType != null && !fn.isStatic && !fn.isClosure && !fn.isClauseOnly) {
+      let mName = fn.methodName;
+      if (mName != null) {
+        if (isConstructorMethodName(mName)) {
+          this.#skipConstructorStruct = fn.structType;
+        } else if (!isPrivateMemberName(mName) && body.blocks.length > 0 && body.blocks[0].params.length > 0) {
+          this.#mutableInvStruct = fn.structType;
+          this.#thisParam = body.blocks[0].params[0];
+        }
+      }
+    }
     let instCount = body.instCount();
     for (var v = 0; v < instCount; v += 1) {
       this.#same[v] = v;
@@ -1639,6 +1951,16 @@ export final class ValueAnalysis {
   /** The fixpoint `#own` range of instruction `inst`, or null. */
   ownRangeOf(inst: i32): Range | null {
     return if (inst >= 0 && inst < this.#own.length) this.#own[inst] else null;
+  }
+
+  /** Canonical SSA representative of `v` at fixpoint. */
+  canonicalOf(v: i32): i32 {
+    return this.#canonical(v);
+  }
+
+  /** Joined facts at reachable `ret` terminators (populated during reporting pass). */
+  retFacts(): Facts | null {
+    return this.#retFacts;
   }
 
   /** Whether no path the analysis found takes the guard's throw edge. */
@@ -1717,6 +2039,29 @@ export final class ValueAnalysis {
       let total = value + (fieldWrites.get(key) ?? 0);
       if (total >= 2) {
         trackedF.add(key);
+      }
+    }
+    let invs = this.#invariants;
+    if (invs != null && invs.hasAny) {
+      for (var inst = 0; inst < count; inst += 1) {
+        let op = body.op(inst);
+        if (op == IrOp.struct_get || op == IrOp.struct_set) {
+          let field = fieldOf(body, inst);
+          if (field != null) {
+            let objType = body.resultType(if (op == IrOp.struct_get) body.a[inst] else body.extra[body.a[inst]]);
+            let st = if (objType != null) asWasmStruct(objType) else null;
+            var walkSt = st;
+            while (walkSt != null) {
+              let summary = invs.of(walkSt);
+              if (summary != null) {
+                for (let rf in summary.referencedFields) {
+                  trackedF.add(this.#fieldKey(rf));
+                }
+              }
+              walkSt = walkSt.superStruct;
+            }
+          }
+        }
       }
     }
     this.#trackedFields = trackedF;
@@ -1886,6 +2231,9 @@ export final class ValueAnalysis {
       var facts: Facts | null = null;
       if (block == 0) {
         facts = new Facts();
+        if (this.#mutableInvStruct != null) {
+          facts.mutableInvariantsHold = true;
+        }
       } else {
         for (let edge in this.#edgesIn[block]) {
           let arriving = edge.facts;
@@ -2764,7 +3112,15 @@ export final class ValueAnalysis {
       let field = fieldOf(body, inst);
       if (field == null) {
         facts.forgetMutableFields();
+        facts.mutableInvariantsHold = false;
         return;
+      }
+      if (this.#mutableInvStruct != null) {
+        let invs = this.#invariants;
+        let summary = if (invs != null) invs.of(this.#mutableInvStruct as WasmStruct) else null;
+        if (summary != null && summary.hasWatchedField(field)) {
+          facts.mutableInvariantsHold = false;
+        }
       }
       let fKey = this.#fieldKey(field);
       if (this.#isFieldTracked(fKey)) {
@@ -2833,6 +3189,9 @@ export final class ValueAnalysis {
         this.#applyCallEffects(inst, facts);
       } else {
         facts.forgetMutableFields();
+        if (this.#mutableInvStruct != null) {
+          facts.mutableInvariantsHold = true;
+        }
       }
       if (width != 0) {
         this.#setOwn(inst, fullRange(width), block);
@@ -2907,19 +3266,47 @@ export final class ValueAnalysis {
   #applyCallEffects(inst: i32, facts: Facts): void {
     let effects = this.#effects;
     let callee = calleeIn(this.#body, inst);
+    let mutStruct = this.#mutableInvStruct;
+    let fn = this.#func;
+    let isSelfPrivate = callee != null && fn != null && fn.classType != null &&
+      callee.classType != null &&
+      (callee.classType as ClassType).canonical() === (fn.classType as ClassType).canonical() &&
+      callee.methodName != null && isPrivateMemberName(callee.methodName as String);
     if (effects == null || callee == null) {
       facts.forgetMutableFields();
+      if (mutStruct != null) {
+        facts.mutableInvariantsHold = !isSelfPrivate;
+      }
       return;
     }
     let eff = effects.of(callee);
     if (eff == null || eff.writesUnknown) {
       facts.forgetMutableFields();
+      if (mutStruct != null) {
+        facts.mutableInvariantsHold = !isSelfPrivate;
+      }
       return;
     }
     let fld = facts.fields;
     if (fld != null && fld.size > 0) {
       for (let wf in eff.writtenFields) {
         fld.delete(this.#fieldKey(wf));
+      }
+    }
+    if (mutStruct != null) {
+      let invs = this.#invariants;
+      let summary = if (invs != null) invs.of(mutStruct) else null;
+      if (isSelfPrivate) {
+        if (summary != null) {
+          for (let wf in eff.writtenFields) {
+            if (summary.hasWatchedField(wf)) {
+              facts.mutableInvariantsHold = false;
+              break;
+            }
+          }
+        }
+      } else if (eff.writtenFields.length > 0 || eff.writesUnknown) {
+        facts.mutableInvariantsHold = true;
       }
     }
     facts.invalidateCallsByEffect(eff);
@@ -3035,6 +3422,7 @@ export final class ValueAnalysis {
       }
     }
     this.#setOwn(inst, new Range(0, I32_MAX), block);
+    this.#applyClassInvariantsForArray(facts, object);
   }
 
   #readsThroughGetter(inst: i32, facts: Facts, width: i32, block: i32): boolean {
@@ -3136,6 +3524,179 @@ export final class ValueAnalysis {
     if (width != 0) {
       this.#setOwn(inst, fullRange(width), block);
     }
+    let objType = this.#body.resultType(object);
+    let objStruct = if (objType != null) asWasmStruct(objType) else null;
+    if (objStruct != null) {
+      this.#applyClassInvariants(facts, object, objStruct);
+    }
+  }
+
+  /** Resolves `steps` starting at `object` through `facts.fields`, or -1 if not currently held. */
+  #resolveInvariantPath(facts: Facts, object: i32, steps: GrowableArray<InvariantStep>): i32 {
+    let fld = facts.fields;
+    if (fld == null) {
+      return -1;
+    }
+    var cur = this.#objectOf(object);
+    for (let step in steps) {
+      let key = if (step.isArrayLen) LENGTH_KEY else this.#fieldKey(step.field as WasmField);
+      if (let (true, held) = fld.get(key)) {
+        if (let (true, next) = held.get(cur)) {
+          cur = this.#objectOf(next);
+          continue;
+        }
+      }
+      return -1;
+    }
+    return this.#canonical(cur);
+  }
+
+  /** Applies declared immutable (and, on `this`, active mutable) invariant facts for `object`. */
+  #applyClassInvariants(facts: Facts, object: i32, struct: WasmStruct): void {
+    let invs = this.#invariants;
+    if (invs == null || !invs.hasAny) {
+      return;
+    }
+    let obj = this.#objectOf(object);
+    var cur: WasmStruct | null = struct;
+    while (cur != null) {
+      let s = cur;
+      cur = s.superStruct;
+      let summary = invs.of(s);
+      if (summary == null) {
+        continue;
+      }
+      let allowImm = !(this.#skipConstructorStruct === s);
+      let allowMut = this.#mutableInvStruct === s && obj == this.#thisParam && facts.mutableInvariantsHold;
+      if (!allowImm && !allowMut) {
+        continue;
+      }
+      for (let pr in summary.ranges) {
+        if (if (pr.isMutable) allowMut else allowImm) {
+          let v = this.#resolveInvariantPath(facts, obj, pr.steps);
+          if (v >= 0) {
+            this.#narrow(facts, v, pr.range);
+          }
+        }
+      }
+      for (let pnz in summary.nonZeros) {
+        if (if (pnz.isMutable) allowMut else allowImm) {
+          let v = this.#resolveInvariantPath(facts, obj, pnz.steps);
+          if (v >= 0) {
+            facts.addNonZero(v);
+          }
+        }
+      }
+      for (let po in summary.orders) {
+        if (if (po.isMutable) allowMut else allowImm) {
+          let vLo = this.#resolveInvariantPath(facts, obj, po.lower);
+          let vHi = this.#resolveInvariantPath(facts, obj, po.upper);
+          if (vLo >= 0 && vHi >= 0) {
+            facts.order(vLo, vHi, po.isStrict);
+          }
+        }
+      }
+    }
+  }
+
+  /** Re-applies class invariants for any tracked object whose field holds `arrayVal`. */
+  #applyClassInvariantsForArray(facts: Facts, arrayVal: i32): void {
+    let invs = this.#invariants;
+    if (invs == null || !invs.hasAny) {
+      return;
+    }
+    let fld = facts.fields;
+    if (fld == null) {
+      return;
+    }
+    let arr = this.#objectOf(arrayVal);
+    for (let {key, value as held} in fld) {
+      if (key == LENGTH_KEY) {
+        continue;
+      }
+      for (let {key as obj, value as stored} in held) {
+        if (this.#objectOf(stored) == arr) {
+          let objType = this.#body.resultType(obj);
+          let st = if (objType != null) asWasmStruct(objType) else null;
+          if (st != null) {
+            this.#applyClassInvariants(facts, obj, st);
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Checks whether `0 <= index < array.length` is proved by a class invariant
+   * on an object whose field holds `array` (e.g. `0 <= index < this.#length <= this.#buffer.length`),
+   * even when the body emitted no `array_len` instruction before `array_get`/`array_set`.
+   */
+  #isAccessInBoundsByInvariant(facts: Facts, arrayVal: i32, index: i32, indexRange: Range): boolean {
+    let invs = this.#invariants;
+    if (invs == null || !invs.hasAny) {
+      return false;
+    }
+    let fld = facts.fields;
+    if (fld == null) {
+      return false;
+    }
+    for (let {key, value as held} in fld) {
+      if (key == LENGTH_KEY) {
+        continue;
+      }
+      let fieldIdx = div(key, 2);
+      if (fieldIdx < 0 || fieldIdx >= this.#fieldList.length) {
+        continue;
+      }
+      let field = this.#fieldList[fieldIdx];
+      for (let {key as obj, value as stored} in held) {
+        if (this.#objectOf(stored) != arrayVal) {
+          continue;
+        }
+        let objType = this.#body.resultType(obj);
+        let st = if (objType != null) asWasmStruct(objType) else null;
+        var cur = st;
+        while (cur != null) {
+          let s = cur;
+          cur = s.superStruct;
+          let summary = invs.of(s);
+          if (summary == null) {
+            continue;
+          }
+          let allowImm = !(this.#skipConstructorStruct === s);
+          let allowMut = this.#mutableInvStruct === s && this.#objectOf(obj) == this.#thisParam && facts.mutableInvariantsHold;
+          for (let po in summary.orders) {
+            if (!(if (po.isMutable) allowMut else allowImm)) {
+              continue;
+            }
+            if (po.upper.length == 2
+              && po.upper[0].field === field
+              && po.upper[1].isArrayLen) {
+              let bound = this.#resolveInvariantPath(facts, obj, po.lower);
+              if (bound >= 0) {
+                let ord = this.#orderBetween(facts, index, bound);
+                if (ord == 2 || (ord >= 1 && po.isStrict)) {
+                  return true;
+                }
+              }
+            }
+          }
+          for (let pr in summary.ranges) {
+            if (!(if (pr.isMutable) allowMut else allowImm)) {
+              continue;
+            }
+            if (pr.steps.length == 2
+              && pr.steps[0].field === field
+              && pr.steps[1].isArrayLen) {
+              if (indexRange.hi < pr.range.lo) {
+                return true;
+              }
+            }
+          }
+        }
+      }
+    }
+    return false;
   }
 
   #callKey(callee: WasmFunction, values: GrowableArray<i32>): String {
@@ -3250,11 +3811,12 @@ export final class ValueAnalysis {
     let range = this.#rangeOf(facts, index);
     if (this.#isReporting && this.#outer == null) {
       this.accessCount += 1;
-      if (range != null
-        && range.lo >= 0
-        && length >= 0
-        && this.#orderBetween(facts, index, length) == 2) {
-        this.accessesInBounds += 1;
+      if (range != null && range.lo >= 0) {
+        if (length >= 0 && this.#orderBetween(facts, index, length) == 2) {
+          this.accessesInBounds += 1;
+        } else if (this.#isAccessInBoundsByInvariant(facts, this.#objectOf(array), index, range)) {
+          this.accessesInBounds += 1;
+        }
       }
     }
     // Past a raw Wasm GC array access that did not trap, `0 <= index < length <= I32_MAX`.
@@ -3507,6 +4069,8 @@ export final class ValueAnalysis {
             || isDecided
             || (proved != null && proved.has(record.clause.id))
             || record.clause.kind == ContractKind.Requires
+              && record.clause.mode == ContractMode.Static
+            || this.#isClassInvariantBody
               && record.clause.mode == ContractMode.Static;
           if (!this.#isReporting) {
             for (let edge in edges) {
@@ -3580,14 +4144,24 @@ export final class ValueAnalysis {
       return;
     }
     if (this.#isReporting) {
+      if (op == IrOp.ret || op == IrOp.ret_multi) {
+        let prev = this.#retFacts;
+        this.#retFacts = if (prev == null) facts.copy() else prev.joined(facts);
+      }
       return;
     }
     let forgetsAll = op == IrOp.yield_ || op == IrOp.await_;
     let isTry = op == IrOp.try_br;
     if (edges.length == 1) {
       let edge = edges[0];
-      if (forgetsAll || isTry && edge.succIndex != 0) {
+      if (forgetsAll) {
         facts.forgetMutableFields();
+        if (this.#mutableInvStruct != null) {
+          facts.mutableInvariantsHold = true;
+        }
+      } else if (isTry && edge.succIndex != 0) {
+        facts.forgetMutableFields();
+        facts.mutableInvariantsHold = false;
       }
       this.#arrive(edge, facts);
       return;
@@ -3595,9 +4169,16 @@ export final class ValueAnalysis {
     for (let edge in edges) {
       let past = facts.copy();
       // For `try_br`, successor 0 is the try body (entered before any code runs)
-      // and successor 1 is the catch handler (anything inside try may have run).
-      if (forgetsAll || isTry && edge.succIndex != 0) {
+      // and successor 1 is the catch handler (anything inside try may have run
+      // and left mutable `#`-private invariants temporarily broken).
+      if (forgetsAll) {
         past.forgetMutableFields();
+        if (this.#mutableInvStruct != null) {
+          past.mutableInvariantsHold = true;
+        }
+      } else if (isTry && edge.succIndex != 0) {
+        past.forgetMutableFields();
+        past.mutableInvariantsHold = false;
       }
       this.#arrive(edge, past);
     }
@@ -3740,11 +4321,16 @@ function hasCandidateForValueAnalysis(body: IrBody): boolean {
  * `runBlockCleanup` whenever the return value is positive, because folding
  * branches can leave unreachable blocks.
  */
-export function runValueAnalysis(body: IrBody, effects: FunctionEffects | null = null): i32 {
+export function runValueAnalysis(
+  body: IrBody,
+  effects: FunctionEffects | null = null,
+  func: WasmFunction | null = null,
+  invariants: ClassInvariantSummaries | null = null
+): i32 {
   if (!hasCandidateForValueAnalysis(body)) {
     return 0;
   }
-  let analysis = new ValueAnalysis(body, null, effects, null);
+  let analysis = new ValueAnalysis(body, null, effects, null, null, func, invariants);
   if (!analysis.isSettled) {
     return 0;
   }

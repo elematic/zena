@@ -2116,6 +2116,56 @@ for (let item in items) invariant (total >= 0) { ... }
 The condition sees what the loop's condition sees, including the
 variable a `for` loop declares, and not the variable of a `for`-in loop.
 
+#### Class invariants: `invariant`
+
+A class or case class can declare `invariant (cond);`, `debug invariant (cond);`,
+or `static invariant (cond);` as members. Extension classes and mixins cannot
+declare invariants.
+
+```zena
+final class Range {
+  low: i32;
+  high: i32;
+
+  invariant (this.low <= this.high);
+
+  new(this.low, this.high);
+}
+
+final class List<T> {
+  var #buffer: FixedArray<T>;
+  var #length: i32 = 0;
+
+  invariant (0 <= this.#length && this.#length <= this.#buffer.length);
+
+  new(capacity: i32) requires (capacity >= 0)
+    : #buffer = new FixedArray<T>(capacity, null as T) {}
+}
+```
+
+A class invariant condition must be a pure boolean expression. It may read
+immutable, non-decorated, non-overridable fields (`final` fields, `#`-private
+fields, or fields of a `final` class), array `.length`, immutable array
+elements, and pure functions called on immutable arguments. It may not read
+public writable `var` fields, mutable array elements, `var` fields of other
+objects, getters, methods, or mutable module variables.
+
+The compiler classifies each declared invariant by what it reads:
+
+- **Immutable invariants** read only immutable state. They are checked once per
+  instance, after initializer lists and before any constructor body runs,
+  superclasses first in declaration order.
+- **Mutable `#`-private invariants** additionally read `#`-private `var` fields
+  of `this` (including `var(#x) x`). They are checked at the end of every
+  constructor, on normal and throwing exits of non-private methods and
+  accessors that modify a watched `#` field, and before re-entrant calls,
+  virtual calls, or `await` when a watched `#` field has been modified.
+  Read-only methods, getters, and `#`-private helpers incur no checks.
+
+`debug invariant` is checked only in debug and test builds and is not assumed
+in release builds. `static invariant` is verified statically and never emitted
+at run time.
+
 #### Postconditions: `ensures`
 
 An `ensures` clause is written beside `requires` and checked each time

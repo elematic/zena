@@ -1909,7 +1909,9 @@ function lowerTryFinally(cx: LoweringContext, expr: TryExpression) {
         catchB, noValues());
 
     cx.b.switchTo(bodyB);
+    cx.tryCatchDepth += 1;
     let bodyValue = lowerValueNode(cx, expr.body as Node, isVoid, resultVt);
+    cx.tryCatchDepth -= 1;
     finishProtectedArm(cx, scope, resultVar, bodyValue);
 
     cx.env = cx.copyOf(saved);
@@ -2147,7 +2149,9 @@ export function lowerTryExpression(cx: LoweringContext, expr: TryExpression): i3
 
   let saved = cx.copyEnv();
   cx.b.switchTo(bodyB);
+  cx.tryCatchDepth += 1;
   let bodyValue = lowerValueNode(cx, expr.body as Node, isVoid, resultVt);
+  cx.tryCatchDepth -= 1;
   if (cx.reachable) {
     cx.mergeArm(m, bodyValue, 'try arm type');
   }
@@ -3418,6 +3422,10 @@ export function lowerWhile(cx: LoweringContext, stmt: WhileStatement): void {
   if (!(stmt.test is Expression) && !(stmt.test is LetPatternCondition)) {
     bail(cx, 'while-let');
   }
+  let mutInfo = cx.classMutationInfo;
+  if (mutInfo != null && mutInfo.nodeWritesWatchedField(stmt as Node)) {
+    cx.watchedFieldDirty = true;
+  }
   let carried = cx.assignedEnvSyms(stmt.body);
   cx.appendAssignedEnvSyms(stmt.test, carried);
 
@@ -3507,6 +3515,10 @@ function celledHeaderSym(cx: LoweringContext, init: VariableDeclaration): Symbol
 }
 
 export function lowerFor(cx: LoweringContext, stmt: ForStatement): void {
+  let mutInfo = cx.classMutationInfo;
+  if (mutInfo != null && mutInfo.nodeWritesWatchedField(stmt as Node)) {
+    cx.watchedFieldDirty = true;
+  }
   // C-style for. The init runs in the current block; the update gets its
   // own block so `continue` can route through it.
   var headerCell: Symbol | null = null;
@@ -4419,6 +4431,10 @@ function lowerForInRange(cx: LoweringContext, stmt: ForInStatement,
  * default-iterator sequences (which don't).
  */
 export function lowerForIn(cx: LoweringContext, stmt: ForInStatement): void {
+  let mutInfo = cx.classMutationInfo;
+  if (mutInfo != null && mutInfo.nodeWritesWatchedField(stmt as Node)) {
+    cx.watchedFieldDirty = true;
+  }
   // `for await` over a synchronous iterable never awaits: every step is
   // Ready, so the loop is exactly a `for` (async-iteration.md, "a `for
   // await` over [a sync iterator] never awaits"). The Pending arm — the

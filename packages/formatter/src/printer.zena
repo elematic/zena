@@ -907,9 +907,27 @@ function printClassMember(member: Node): Doc {
     case MethodDefinition {}: printMethodDefinition(member)
     case AccessorDeclaration {}: printAccessorDeclaration(member)
     case ConditionalBlock {}: printConditionalBlock(member)
+    case ContractClause {}: printClassInvariant(member)
     case _: text('/* unknown member */')
   };
   return withComments(member, doc);
+}
+
+/**
+ * Formats a class invariant member: keeps `invariant (cond);` on one line
+ * when it fits, and otherwise breaks inside the parentheses.
+ */
+function printClassInvariant(clause: ContractClause): Doc {
+  let prefix = if (clause.mode != ContractMode.Checked) {
+    `${contractModifier(clause.mode)} ${contractKeyword(clause.kind)} (`
+  } else {
+    `${contractKeyword(clause.kind)} (`
+  };
+  return group(concat(docs3(
+    text(prefix),
+    indent(concat(docs2(softline, printExpression(clause.condition)))),
+    concat(docs2(softline, text(');'))),
+  )));
 }
 
 function printConditionalBlock(cb: ConditionalBlock): Doc {

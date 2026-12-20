@@ -1,0 +1,184 @@
+// Declared class invariants: immutable and mutable `#`-private.
+
+export final class Range {
+  low: i32;
+  high: i32;
+
+  invariant (this.low <= this.high);
+
+  new(this.low, this.high) requires (low <= high);
+
+  // Fails: no precondition guarantees low <= high.
+  new unchecked(this.low, this.high);
+
+  width(): i32 ensures (this.low <= this.high) {
+    return this.high - this.low;
+  }
+}
+
+export function rangeOrdered(r: Range): i32 ensures (r.low <= r.high) {
+  return r.low;
+}
+
+export class BaseBound {
+  final min: i32;
+  invariant (this.min >= 0);
+
+  new(this.min) requires (min >= 0);
+}
+
+export final class SubBound extends BaseBound {
+  max: i32;
+  invariant (this.min <= this.max);
+
+  new(min: i32, this.max) requires (min >= 0 && min <= max) : super(min) {}
+
+  // Uses both superclass invariant (min >= 0) and subclass invariant (min <= max).
+  nonNegMax(): i32 ensures (result >= 0) {
+    return this.max;
+  }
+}
+
+export final class StaticBound {
+  x: i32;
+  static invariant (this.x >= 0);
+
+  new(this.x) requires (x >= 0);
+  new broken(this.x);
+}
+
+export function assumesStatic(b: StaticBound): i32 ensures (result >= 0) {
+  return b.x;
+}
+
+export final class DebugBound {
+  x: i32;
+  debug invariant (this.x >= 0);
+
+  new(this.x);
+}
+
+// A `debug` invariant is NOT assumed in release builds.
+export function doesNotAssumeDebug(b: DebugBound): i32 ensures (result >= 0) {
+  return b.x;
+}
+
+// GrowableArray-shaped generic class with mutable `#`-private invariant.
+export final class GrowableList<T> {
+  var #buffer: FixedArray<T>;
+  var #length: i32 = 0;
+
+  invariant (0 <= this.#length && this.#length <= this.#buffer.length);
+
+  new(initialCapacity: i32 = 4)
+    requires (initialCapacity >= 0)
+    : #buffer = __array_new_empty<T>(initialCapacity) as FixedArray<T> {}
+
+  length: i32 {
+    get {
+      return this.#length;
+    }
+  }
+
+  operator [](index: i32): T
+    requires (index >= 0 && index < this.#length)
+    ensures (index < this.#buffer.length)
+  {
+    return this.#buffer[index];
+  }
+
+  operator []=(index: i32, value: T): void
+    requires (index >= 0 && index < this.#length)
+  {
+    this.#buffer[index] = value;
+  }
+
+  push(value: T): void {
+    let len = this.#length;
+    if (len == this.#buffer.length) {
+      this.#grow();
+    }
+    this.#buffer[len] = value;
+    this.#length = len + 1;
+  }
+
+  pop(): T
+    requires (this.#length > 0)
+  {
+    let next = this.#length - 1;
+    let value = this.#buffer[next];
+    this.#length = next;
+    return value;
+  }
+
+  clear(): void {
+    this.#length = 0;
+  }
+
+  #grow(): void {
+    let oldBuf = this.#buffer;
+    let newCap = if (oldBuf.length == 0) 4 else oldBuf.length * 2;
+    let nextBuf = __array_new_empty<T>(newCap) as FixedArray<T>;
+    for (var i = 0; i < this.#length; i += 1) {
+      nextBuf[i] = oldBuf[i];
+    }
+    this.#buffer = nextBuf;
+  }
+}
+
+export function useGrowableList(list: GrowableList<i32>, x: i32): i32 {
+  list.push(x);
+  if (list.length > 0) {
+    return list[0];
+  }
+  return 0;
+}
+
+// Mutable `#`-private invariant failure modes: normal exit, throwing exit, re-entrant call.
+export final class MutableCounter {
+  var #value: i32 = 0;
+  var #cap: i32;
+
+  invariant (0 <= this.#value && this.#value <= this.#cap);
+
+  new(cap: i32) requires (cap >= 0) : #cap = cap {}
+
+  increment(): void {
+    if (this.#value < this.#cap) {
+      this.#value += 1;
+    }
+  }
+
+  // Fails on normal exit.
+  brokenExit(): void {
+    this.#value = -1;
+  }
+
+  // Fails before re-entrant callback.
+  brokenBeforeCall(cb: () => void): void {
+    this.#value = -1;
+    cb();
+    this.#value = 0;
+  }
+
+  // Fails on throwing exit.
+  brokenBeforeThrow(): void {
+    this.#value = -1;
+    throw new Error('boom');
+  }
+
+  // After a re-entrant callback, the invariant still holds,
+  // even though `#value` may have been mutated by the callback.
+  reentrantKeepsInvariant(cb: () => void): i32 ensures (result >= 0) {
+    this.#value = 0;
+    cb();
+    return this.#value;
+  }
+
+  // After a re-entrant callback, a specific value like `#value == 0` is forgotten!
+  reentrantForgetsSpecificValue(cb: () => void): i32 ensures (result == 0) {
+    this.#value = 0;
+    cb();
+    return this.#value;
+  }
+}

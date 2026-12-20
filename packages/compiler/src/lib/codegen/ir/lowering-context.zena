@@ -12,7 +12,7 @@ import {
   AssignmentExpression, BindingPattern, CallExpression, Expression, FunctionExpression, Identifier, IdentifierPattern, IndexExpression, MemberExpression, Node, Statement, VariableDeclaration,
 } from '../../ast.zena';
 import {
-  ClassType, FunctionType, InterfaceType, MethodInfo, NullType, RecordType, ThisType, TupleType,
+  ClassInvariantInfo, ClassType, FunctionType, InterfaceType, MethodInfo, NullType, RecordType, ThisType, TupleType,
   Type, UnionType, baseType, typeContainsTypeParameter,
 } from '../../types.zena';
 import {
@@ -40,6 +40,7 @@ import {
 } from '../codegen-utils.zena';
 import { IrCallSite, IrEqualitySite, IrInterfaceCallSite, IrRecordReadSite, IrRefField, IrRefFunc, IrRefGlobal, IrRefType, IrSources, IrTypeTestSite } from './ir.zena';
 import { IrBuilder } from './builder.zena';
+import { ClassMutationInfo } from './invariants.zena';
 import {
   GuardKind, accessorOverriddenIn, memberProvidedIn, vtableSlotIn, refConformsTo,
   methodOwnerIn,
@@ -355,6 +356,21 @@ export final class LoweringContext {
    * the coordinator builds its context.
    */
   var host: FunctionLowerer | null = null;
+
+  /**
+   * Active mutable `#`-private invariants to enforce in the current
+   * constructor or mutating non-private method/accessor; null otherwise.
+   */
+  var activeMutableInvariants: GrowableArray<ClassInvariantInfo> | null = null;
+  var mutableInvariantsClass: ClassType | null = null;
+  var watchedFields: HashSet<String> | null = null;
+  var classMutationInfo: ClassMutationInfo | null = null;
+  /** True once a watched `#` field may have been modified (or in a ctor body). */
+  var watchedFieldDirty: boolean = false;
+  /** True while lowering an invariant condition itself (prevents re-entry). */
+  var inInvariantCheck: boolean = false;
+  /** Nesting depth of `try ... catch` bodies (uncaught throws have depth 0). */
+  var tryCatchDepth: i32 = 0;
 
   /**
    * Whether the function is lowered at a stand-in type argument, its

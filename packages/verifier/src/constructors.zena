@@ -210,6 +210,7 @@ function structsReturnedBy(callee: WasmFunction, into: HashSet<WasmStruct>) {
 /** The functions that make each class's objects, for the classes they may be read for. */
 export final class Constructors {
   #makers = new HashMap<WasmStruct, GrowableArray<Maker>>();
+  #invariants = new HashMap<WasmStruct, WasmFunction>();
   /** The bodies of the compile, by function: a constructor's function is read with its callees. */
   bodies: HashMap<WasmFunction, IrBody>;
   #includes: ((path: String) => boolean)?;
@@ -231,6 +232,13 @@ export final class Constructors {
     // of (`structsReturnedBy`).
     let handedBack = new HashSet<WasmStruct>();
     for (let {key as func, value as body} in bodies) {
+      if (func.isClassInvariant) {
+        let st = func.structType;
+        if (st != null) {
+          this.#invariants[st] = func;
+        }
+        continue;
+      }
       let made = if (isConstructorFunction(func)) func.structType else null;
       var allocation = -1;
       for (let block in body.blocks) {
@@ -319,5 +327,15 @@ export final class Constructors {
   /** The functions of every constructor of the class whose struct is `struct`, when they may be read. */
   of(struct: WasmStruct): inline (true, GrowableArray<Maker>) | (false, _) {
     return this.#makers.get(struct);
+  }
+
+  /** The per-class invariant body of `struct`, when the class declares invariants. */
+  invariantsOf(struct: WasmStruct): inline (true, WasmFunction, IrBody) | (false, _, _) {
+    if (let (true, func) = this.#invariants.get(struct)) {
+      if (let (true, body) = this.bodies.get(func)) {
+        return (true, func, body);
+      }
+    }
+    return (false, _, _);
   }
 }

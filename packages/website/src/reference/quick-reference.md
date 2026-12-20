@@ -508,6 +508,22 @@ while (lo < hi) invariant (0 <= lo && lo <= hi) {
 }
 ```
 
+A class or case class can also declare `invariant (cond);` (with optional
+`debug` or `static` modifiers) as a member. Immutable invariants are checked
+once after field initialization and before constructor bodies run. Mutable
+`#`-private invariants (reading `var` `#` fields of `this`) are checked at the
+end of constructors, on normal and throwing exits of non-private mutating
+methods, and before re-entrant calls or `await` when a watched field changed.
+
+```zena
+final class Range {
+  low: i32;
+  high: i32;
+  invariant (this.low <= this.high);
+  new(this.low, this.high);
+}
+```
+
 An `ensures` clause is a postcondition, checked each time the function
 returns. `result` is the value being returned, and `old(e)` is the value
 `e` had when the function was entered.

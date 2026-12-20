@@ -367,6 +367,7 @@ export class MemberInfo {
 export final class FieldInfo extends MemberInfo {
   var isMutable: boolean;
   var hasInitializer: boolean;
+  var isFinal: boolean;
 
   /**
    * For a field declared without a type, infers it from the initializer
@@ -386,8 +387,44 @@ export final class FieldInfo extends MemberInfo {
     isAbstract: boolean = false,
     isStatic: boolean = false,
     isPrivate: boolean = false,
-    this.hasInitializer = false
+    this.hasInitializer = false,
+    this.isFinal = false
   ) : super(type, isAbstract, isStatic, isPrivate);
+}
+
+/**
+ * One declared class invariant (`invariant (cond);`, `debug invariant`,
+ * or `static invariant`) on a class (docs/design/class-invariants.md).
+ *
+ * Classified during `checkClassBodies`:
+ * - **Immutable** (`isMutable == false`): reads only state that cannot change,
+ *   checked once at construction before constructor bodies run.
+ * - **Mutable `#`-private** (`isMutable == true`): additionally reads one or
+ *   more `var` `#`-private fields of `this` listed in `watchedFields`, checked
+ *   at constructor exit, mutating non-private exits, throwing exits, and before
+ *   re-entrant calls or `await`.
+ */
+export final class ClassInvariantInfo {
+  clause: ContractClause;
+  /** The source path of the library that declares this invariant. */
+  modelPath: String;
+  /** True when the invariant reads at least one `var` `#`-private field of `this`. */
+  var isMutable: boolean = false;
+  /**
+   * The `#`-private `var` field names of `this` that this invariant reads
+   * (e.g. `#length`, `#buffer`, or the private storage name of `var(#x) x`).
+   * Empty for immutable invariants.
+   */
+  watchedFields = new GrowableArray<String>();
+
+  new(this.clause, this.modelPath);
+
+  addWatchedField(name: String): void {
+    for (let existing in this.watchedFields) {
+      if (existing == name) { return; }
+    }
+    this.watchedFields.push(name);
+  }
 }
 
 /**
@@ -1470,6 +1507,11 @@ export final class ClassType extends Type {
   var constructorType: FunctionType | null = null;
   var constructors: HashMap<String, FunctionType> = new Map<String, FunctionType>();
   var fieldSetterNames: HashMap<String, String> | null = null;
+  /**
+   * Declared class invariants on this class, in source order; null when
+   * the class declares none. Shared with generic instantiations.
+   */
+  var invariants: GrowableArray<ClassInvariantInfo> | null = null;
   var isFinal = false;
   var isCaseClass = false;
   /**
@@ -2670,6 +2712,7 @@ function substituteInType(
           inst.constructors[ctorName] = newFt;
         }
         inst.fieldSetterNames = template.fieldSetterNames;
+        inst.invariants = template.invariants;
         inst.conditionalConformances = template.conditionalConformances;
         inst.memberConditions = template.memberConditions;
         inst.memberNodeConditions = template.memberNodeConditions;
@@ -3196,6 +3239,7 @@ export function instantiateClassType(
     result.constructors[ctorName] = newFt;
   }
   result.fieldSetterNames = source.fieldSetterNames;
+  result.invariants = source.invariants;
   result.isFinal = source.isFinal;
   result.isCaseClass = source.isCaseClass;
   result.derivesEquality = source.derivesEquality;

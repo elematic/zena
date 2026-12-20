@@ -170,6 +170,12 @@ class Frame {
   /** Whether an `ensures` condition is being walked, where `old(e)` is not a call. */
   var inEnsures: boolean = false;
 
+  /**
+   * Whether reads of `#`-private `var` fields of `this` are permitted
+   * (class invariant conditions, whose read rules are checked separately).
+   */
+  var allowThisMutableFields: boolean = false;
+
   new(this.model, this.verdict, this.thisIsNew);
 
   effect(description: String, loc: SourceLocation | null, cause: PurityReason | null = null): void {
@@ -443,10 +449,16 @@ export final class PurityAnalysis {
    * The verdict of one expression evaluated where it stands: a clause's
    * condition, or the argument of `old`.
    */
-  verdictOfExpression(expression: Expression, model: SemanticModel, inEnsures: boolean): PurityVerdict {
+  verdictOfExpression(
+    expression: Expression,
+    model: SemanticModel,
+    inEnsures: boolean,
+    allowThisMutableFields: boolean = false
+  ): PurityVerdict {
     let verdict = new PurityVerdict();
     let frame = new Frame(model, verdict, false);
     frame.inEnsures = inEnsures;
+    frame.allowThisMutableFields = allowThisMutableFields;
     let outerHolds = this.#holdsShared;
     this.#holdsShared = true;
     this.#visit(frame, expression);
@@ -2563,7 +2575,9 @@ export final class PurityAnalysis {
           return;
         }
         if (read.isMutable && !this.#isOwned(frame, object)) {
-          frame.mutableRead(`reads the mutable field '${name}'`, node.loc);
+          if (!(frame.allowThisMutableFields && object is ThisExpression && read.isPrivate)) {
+            frame.mutableRead(`reads the mutable field '${name}'`, node.loc);
+          }
         }
         if (dispatches) {
           // A subclass may declare an accessor in the field's place.

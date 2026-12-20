@@ -1,0 +1,194 @@
+// @mode: run
+// @stdout: ok 1 1 1 1 1 1 1
+
+// Mutable `#`-private class invariants:
+// - constructor body establishes invariant (checked at end of constructor)
+// - mutating non-private methods check on normal and throwing exits
+// - `#`-private helpers may temporarily break invariant if caller restores it
+// - `var(#x) x` watched fields
+// - open class with mutable `#`-private invariant + subclass
+// - re-entrant callback checked BEFORE callback runs when dirty
+// - exception safety: uncaught throw while dirty throws ContractError;
+//   uncaught throw while clean preserves original error;
+//   caught throw that restores invariant succeeds.
+
+class Counter {
+  var #value: i32 = -1;
+  var(#cap) cap: i32 = 10;
+
+  invariant (0 <= this.#value && this.#value <= this.#cap);
+
+  new(initial: i32) {
+    // Initializer starts #value at -1; constructor body establishes invariant.
+    this.#value = initial;
+  }
+
+  value: i32 {
+    get {
+      return this.#value;
+    }
+  }
+
+  // Private helper temporarily violates invariant; caller restores it.
+  #breakTemporarily(): void {
+    this.#value = -5;
+  }
+
+  #throwWhileBroken(): void {
+    this.#value = -9;
+    throw new Error('helper boom');
+  }
+
+  safeRoundTrip(): i32 {
+    this.#breakTemporarily();
+    this.#value = 3;
+    return this.#value;
+  }
+
+  breakOnExit(): void {
+    this.#value = -1;
+  }
+
+  breakViaCap(): void {
+    this.#cap = -1;
+  }
+
+  // Dirty before re-entrant callback: must throw ContractError BEFORE callback runs!
+  callWhileDirty(cb: () => void): void {
+    this.#value = -2;
+    cb();
+    this.#value = 1;
+  }
+
+  // Restored before re-entrant callback: callback runs and may re-enter `this`.
+  callAfterRestore(cb: () => void): void {
+    this.#value = -2;
+    this.#value = 4;
+    cb();
+  }
+
+  // Direct throw while dirty: throws ContractError instead of original Error.
+  throwWhileDirty(): void {
+    this.#value = -3;
+    throw new Error('original');
+  }
+
+  // Direct throw while invariant still holds: preserves original Error.
+  throwWhileClean(): void {
+    this.#value = 2;
+    throw new Error('clean boom');
+  }
+
+  // Private helper throws while leaving watched field broken: throws ContractError.
+  callThrowingHelper(): void {
+    this.#throwWhileBroken();
+  }
+
+  // Caught throw inside method that restores invariant before returning: succeeds!
+  catchAndRestore(): i32 {
+    try {
+      this.#value = -4;
+      throw new Error('inner');
+    } catch (e) {
+      this.#value = 5;
+    }
+    return this.#value;
+  }
+}
+
+final class SubCounter extends Counter {
+  new(initial: i32) : super(initial) {}
+
+  bump(cb: () => void): i32 {
+    this.callAfterRestore(cb);
+    return this.value;
+  }
+}
+
+function isContractErr(run: () => void): i32 {
+  try {
+    run();
+    return 0;
+  } catch (e) {
+    return if (e is ContractError) 1 else 2;
+  }
+}
+
+export function main(): void {
+  // 1. Constructor fails when body leaves invariant broken.
+  let c1 = isContractErr(() => {
+    let _ = new Counter(-1);
+  });
+
+  let counter = new Counter(1);
+  if (counter.value != 1 || counter.cap != 10) {
+    throw new Error('init failed');
+  }
+
+  // Private helper temporarily breaks invariant, caller restores it.
+  if (counter.safeRoundTrip() != 3) {
+    throw new Error('safeRoundTrip failed');
+  }
+
+  // Caught throw that restores invariant succeeds.
+  if (counter.catchAndRestore() != 5) {
+    throw new Error('catchAndRestore failed');
+  }
+
+  // 2. Mutating method breaking invariant on normal exit throws ContractError.
+  let c2 = isContractErr(() => {
+    let bad = new Counter(1);
+    bad.breakOnExit();
+  });
+
+  // 3. `var(#cap) cap` mutation breaking invariant throws ContractError.
+  let c3 = isContractErr(() => {
+    let bad = new Counter(1);
+    bad.breakViaCap();
+  });
+
+  // 4. Dirty before re-entrant callback throws ContractError BEFORE callback runs.
+  var cbRan = false;
+  let c4 = isContractErr(() => {
+    let bad = new Counter(1);
+    bad.callWhileDirty(() => {
+      cbRan = true;
+    });
+  });
+  if (cbRan) {
+    throw new Error('callback ran while invariant was broken');
+  }
+
+  // Restored before callback lets callback run and re-enter `this`.
+  var observed = -1;
+  let sub = new SubCounter(2);
+  let after = sub.bump(() => {
+    observed = sub.value;
+  });
+  if (observed != 4 || after != 4) {
+    throw new Error(`unexpected callback re-entry: observed=${observed} after=${after}`);
+  }
+
+  // 5. Direct throw while dirty throws ContractError.
+  let c5 = isContractErr(() => {
+    let bad = new Counter(1);
+    bad.throwWhileDirty();
+  });
+
+  // 6. Direct throw while clean preserves original Error (NOT ContractError).
+  var c6 = 0;
+  try {
+    let clean = new Counter(1);
+    clean.throwWhileClean();
+  } catch (e) {
+    c6 = if (!(e is ContractError) && e.message == 'clean boom') 1 else 2;
+  }
+
+  // 7. Throwing `#`-private helper leaving watched field broken throws ContractError.
+  let c7 = isContractErr(() => {
+    let bad = new Counter(1);
+    bad.callThrowingHelper();
+  });
+
+  console.log(`ok ${c1} ${c2} ${c3} ${c4} ${c5} ${c6} ${c7}`);
+}

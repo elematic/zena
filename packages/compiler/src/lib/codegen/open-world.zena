@@ -7,7 +7,7 @@
 import { HashMap, HashSet } from 'zena:collections';
 import { ClassDeclaration, InterfaceDeclaration } from '../ast.zena';
 import { Program } from '../program.zena';
-import { ClassType, InterfaceType, MethodInfo, Type, unwrapAliases } from '../types.zena';
+import { ClassType, FieldInfo, InterfaceType, MethodInfo, Type, unwrapAliases } from '../types.zena';
 
 /**
  * What a compile of libraries for the verifier roots reachability at, in
@@ -303,6 +303,16 @@ export final class OpenWorld {
   isOpenMember(ct: ClassType, key: String, isWrite: boolean): boolean {
     if (key.startsWith("#") || !this.isOpenClass(ct)) {
       return false;
+    }
+    var cur: ClassType | null = ct;
+    while (cur != null) {
+      if (let (true, info) = cur.members.get(key)) {
+        if (info is FieldInfo && info.isFinal) {
+          return false;
+        }
+        break;
+      }
+      cur = cur.superType;
     }
     let accessor = if (isWrite) `set#${key}` else `get#${key}`;
     return !this.#isFinalMethod(ct, accessor);

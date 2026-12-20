@@ -1,0 +1,89 @@
+// @mode: run
+// @result: 55
+
+// GrowableArray-shaped generic class with a mutable `#`-private class invariant.
+
+final class MyList<T> {
+  var #buffer: FixedArray<T>;
+  var #length: i32 = 0;
+
+  invariant (0 <= this.#length && this.#length <= this.#buffer.length);
+
+  new(initialCapacity: i32 = 4)
+    requires (initialCapacity >= 0)
+    : #buffer = __array_new_empty<T>(initialCapacity) as FixedArray<T> {}
+
+  length: i32 {
+    get {
+      return this.#length;
+    }
+  }
+
+  operator [](index: i32): T
+    requires (index >= 0 && index < this.#length)
+  {
+    return this.#buffer[index];
+  }
+
+  operator []=(index: i32, value: T): void
+    requires (index >= 0 && index < this.#length)
+  {
+    this.#buffer[index] = value;
+  }
+
+  push(value: T): void {
+    let len = this.#length;
+    if (len == this.#buffer.length) {
+      this.#grow();
+    }
+    this.#buffer[len] = value;
+    this.#length = len + 1;
+  }
+
+  pop(): T
+    requires (this.#length > 0)
+  {
+    let next = this.#length - 1;
+    let value = this.#buffer[next];
+    this.#length = next;
+    return value;
+  }
+
+  clear(): void {
+    this.#length = 0;
+  }
+
+  #grow(): void {
+    let oldBuf = this.#buffer;
+    let newCap = if (oldBuf.length == 0) 4 else oldBuf.length * 2;
+    let nextBuf = __array_new_empty<T>(newCap) as FixedArray<T>;
+    for (var i = 0; i < this.#length; i += 1) {
+      nextBuf[i] = oldBuf[i];
+    }
+    this.#buffer = nextBuf;
+  }
+}
+
+export function main(): i32 {
+  let list = new MyList<i32>(2);
+  for (var i = 1; i <= 10; i += 1) {
+    list.push(i);
+  }
+  var sum = 0;
+  for (var i = 0; i < list.length; i += 1) {
+    sum += list[i];
+  }
+  let last = list.pop();
+  if (last != 10 || list.length != 9) {
+    throw new Error('pop failed');
+  }
+  list[0] = 100;
+  if (list[0] != 100) {
+    throw new Error('index set failed');
+  }
+  list.clear();
+  if (list.length != 0) {
+    throw new Error('clear failed');
+  }
+  return sum;
+}

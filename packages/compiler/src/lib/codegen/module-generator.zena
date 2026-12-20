@@ -62,7 +62,7 @@ import { EscapeSummaries } from './ir/escape.zena';
 import { pruneUnreached } from './ir/harvest.zena';
 import { runLicm } from './ir/licm.zena';
 import { runSccp } from './ir/sccp.zena';
-import { FunctionEffects, runValueAnalysis } from './ir/value-analysis.zena';
+import { ClassInvariantSummaries, FunctionEffects, runValueAnalysis } from './ir/value-analysis.zena';
 import { runSroa } from './ir/sroa.zena';
 import { runJumpThreading } from './ir/thread.zena';
 import { runSpecialize } from './ir/specialize.zena';
@@ -1143,9 +1143,10 @@ export final class ModuleGenerator {
       // `as` refinement checks, and unreachable bounds/entry guards.
       let tVa = performance.start("codegen-value-analysis");
       let effects = new FunctionEffects(wasm.functions, bodies);
+      let invSummaries = this.#buildClassInvariantSummaries(wasm, scratch);
       var vaRewrites = 0;
       for (var i = 0; i < bodies.length; i += 1) {
-        let v = runValueAnalysis(bodies[i], effects);
+        let v = runValueAnalysis(bodies[i], effects, wasm.functions[i], invSummaries);
         if (v > 0) {
           vaRewrites += v;
           zirBlocksRemoved += runBlockCleanup(bodies[i], scratch);
@@ -1179,9 +1180,10 @@ export final class ModuleGenerator {
       zirHarvestedGlobals = harvested.globals;
       let tVa = performance.start("codegen-value-analysis");
       let effects = new FunctionEffects(wasm.functions, bodies);
+      let invSummaries = this.#buildClassInvariantSummaries(wasm, scratch);
       var vaRewrites = 0;
       for (var i = 0; i < bodies.length; i += 1) {
-        let v = runValueAnalysis(bodies[i], effects);
+        let v = runValueAnalysis(bodies[i], effects, wasm.functions[i], invSummaries);
         if (v > 0) {
           vaRewrites += v;
           zirBlocksRemoved += runBlockCleanup(bodies[i], scratch);
@@ -1775,5 +1777,24 @@ export final class ModuleGenerator {
     if (targetEmitsComponent(this.target)) {
       this.componentShape = buildComponentShape(wasm, this.importEncoder);
     }
+  }
+
+  /**
+   * Lowers each reached class's per-class invariant ZIR body (when any class
+   * declares invariants) and extracts its `ClassInvariantSummaries` for value
+   * analysis. Returns null when no class in the module declares invariants.
+   */
+  #buildClassInvariantSummaries(wasm: WasmModule, scratch: IrScratch): ClassInvariantSummaries | null {
+    if (wasm.classInvariantFuncs.size == 0) {
+      return null;
+    }
+    let summaries = new ClassInvariantSummaries();
+    for (let {key as struct, value as invFunc} in wasm.classInvariantFuncs) {
+      let invBody = lowerFunction(wasm, invFunc);
+      runSimplify(invBody, scratch);
+      runBlockCleanup(invBody, scratch);
+      summaries.add(struct, invFunc, invBody);
+    }
+    return if (summaries.hasAny) summaries else null;
   }
 }
