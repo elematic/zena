@@ -297,13 +297,17 @@ repository uses it.
 - **Virtual call.** A call that picks its target at run time from the
   object's class. **Devirtualization** is replacing one with a direct
   call when only one target is possible.
-- **Template ZIR** and **concrete ZIR.** The two forms of ZIR in the
-  pipeline this document proposes. Template ZIR is what lowering makes
-  from one function by itself: a generic function's type parameters
+- **Open ZIR** and **concrete ZIR.** The two forms of ZIR in the
+  pipeline this document proposes. Open ZIR (matching
+  [library-proofs.md](library-proofs.md) and
+  [verifier.md](verifier.md)) is what lowering makes from one function
+  by itself under an open-world assumption: generic type parameters
   are still open, and answers that need the whole program, such as
   which function a method call runs, are left as names. Concrete ZIR
-  has those answers filled in. Both steps are called lowering here
-  ([Lowering in two stages](#lowering-in-two-stages)).
+  has those answers filled in. (This leaves **template ZIR** for the
+  generic-body copying optimization in
+  [template-zir.md](template-zir.md).) Both steps are called lowering
+  here ([Lowering in two stages](#lowering-in-two-stages)).
 - **Bounds-check elimination.** Removing an index check that the
   compiler has shown cannot fail. Zena has two kinds of index check.
   One is inside the WebAssembly instruction that reads an array
@@ -542,21 +546,22 @@ Each language below is a different answer to the same question: where
 between a type checker and a proof assistant to stand. The table
 summarizes, and the notes after it say what Zena can take from each.
 
-| Language or tool            | What is proved before the program runs    | By what                      | Run-time checks                  |
-| :-------------------------- | :---------------------------------------- | :--------------------------- | :------------------------------- |
-| Java, C#, Go, Swift         | Types                                     | Fixed rules                  | Bounds, null, casts              |
-| TypeScript, Kotlin          | Types, with narrowing by tests            | Fixed rules                  | (JavaScript's own)               |
-| Rust                        | Types, ownership, borrowing               | Fixed rules                  | Bounds, overflow in debug builds |
-| Go's `prove` pass, LLVM     | Ranges and orderings, to remove checks    | Fixed rules                  | Those it cannot remove           |
-| Checker Framework (Java)    | Declared qualifiers such as "is an index" | Fixed rules                  | Java's own                       |
-| Wuffs                       | Every bound and every overflow            | Fixed rules, required        | None                             |
-| Eiffel                      | Types                                     | Fixed rules                  | Contracts                        |
-| Ada                         | Types                                     | Fixed rules                  | Ranges, contracts                |
-| SPARK (Ada with proof)      | Absence of run-time errors, and contracts | Solver                       | Optional once proved             |
-| .NET Code Contracts         | Contracts, where it can                   | Fixed rules                  | Contracts, optional              |
-| Liquid Haskell, Flux (Rust) | Refinement types                          | Solver, restricted logic     | None                             |
-| Dafny, F\*, Verus           | Full contracts                            | Solver                       | None                             |
-| Lean, Rocq                  | Anything that can be stated               | Proofs the programmer writes | None                             |
+| Language or tool            | What is proved before the program runs    | By what                      | Run-time checks                    |
+| :-------------------------- | :---------------------------------------- | :--------------------------- | :--------------------------------- |
+| Java, C#, Go, Swift         | Types                                     | Fixed rules                  | Bounds, null, casts                |
+| TypeScript                  | Types, with narrowing by tests            | Fixed rules                  | (JavaScript's own)                 |
+| Kotlin                      | Types, with narrowing by tests            | Fixed rules                  | Bounds, casts, interop null checks |
+| Rust                        | Types, ownership, borrowing               | Fixed rules                  | Bounds, overflow in debug builds   |
+| Go's `prove` pass, LLVM     | Ranges and orderings, to remove checks    | Fixed rules                  | Those it cannot remove             |
+| Checker Framework (Java)    | Declared qualifiers such as "is an index" | Fixed rules                  | Java's own                         |
+| Wuffs                       | Every bound and every overflow            | Fixed rules, required        | None                               |
+| Eiffel                      | Types                                     | Fixed rules                  | Contracts                          |
+| Ada                         | Types                                     | Fixed rules                  | Ranges, contracts                  |
+| SPARK (Ada with proof)      | Absence of run-time errors, and contracts | Solver                       | Optional once proved               |
+| .NET Code Contracts         | Contracts, where it can                   | Fixed rules                  | Contracts, optional                |
+| Liquid Haskell, Flux (Rust) | Refinement types                          | Solver, restricted logic     | None                               |
+| Dafny, F\*, Verus           | Full contracts                            | Solver                       | None                               |
+| Lean, Rocq                  | Anything that can be stated               | Proofs the programmer writes | None                               |
 
 ### Languages that check when the program runs
 
@@ -618,14 +623,18 @@ for the solver, and that an unrelated edit can break a proof
 ([Proving with a solver](#proving-with-a-solver);
 [Leino][dafny], [Leino, _Program Proofs_][program-proofs]).
 
-**Liquid Haskell** and **Flux** restrict what a refinement may say to
-a logic the solver always decides, which makes them more predictable
-than Dafny, and they infer many refinements so that the programmer
-writes fewer ([Rondon, Kawaguchi and Jhala][liquid-types], [Vazou et
-al.][liquid-haskell], [Lehmann et al.][flux]). Flux is the closest
-existing design to refinement types in a language with mutation: a
-mutable local's refinement changes at each assignment, and loop
-invariants are inferred.
+**Liquid Haskell** and **Flux** restrict core refinements to
+quantifier-free linear arithmetic and uninterpreted functions, which
+avoids quantifier instantiation and makes solver queries far more
+predictable in practice than Dafny's (though combinatorial search can
+still make hard queries slow — just as bit-vector arithmetic is
+theoretically decidable yet still subject to search blowup). Both also
+infer many refinements so that the programmer writes fewer ([Rondon,
+Kawaguchi and Jhala][liquid-types], [Vazou et al.][liquid-haskell],
+[Lehmann et al.][flux]). Flux is the closest existing design to
+refinement types in a language with mutation: a mutable local's
+refinement changes at each assignment, and loop invariants are
+inferred.
 
 **Whiley** is a research language that has flow typing and a verifier
 in one compiler. Its verification is a step the programmer turns on
@@ -1058,10 +1067,15 @@ predicate is tested as `#sameWidth(a, b)` and required as
 
 ### Rules still to add
 
-- **A class invariant between two fields**, such as
-  `#length <= #buffer.length`: stated once, shown at each method's
-  end, and supposed at each method's start. This is the largest gap
-  the measurement shows.
+- **A mutable class invariant between two fields**, such as
+  `#length <= #buffer.length`: stated once, proved at constructor exit,
+  method exit and before any call that could re-enter `this`, and
+  assumed at method entry. Because Zena's `#` private fields are
+  accessible only to the declaring class — never to outside code or
+  subclasses — invariants over `#` private fields stay sound and
+  modular. This is the largest gap the measurement shows, and the main
+  design step needed in [class-invariants.md](class-invariants.md)
+  before verifying the standard library.
 - **What a called function reads.** The pass forgets every earlier
   call's result when any field is assigned. With the set of fields
   each function reads, which the verifier already computes, it would
@@ -1264,13 +1278,21 @@ The model proposed here separates two things that the example runs
 together: the variable's type, and what is known about its value at a
 point.
 
-- **The type of `place` is `i32`.** A `var` initialized from a
-  refinement type takes the base type, the way TypeScript gives
-  `let x = "a"` the type `string` and `const x = "a"` the type `"a"`
-  ([TypeScript handbook, "Literal types"][ts-literal]).
-- **What is known of `place` at each point is a range.** At its
-  initialization the range is `0..MAX`. Inside the loop, past
-  `place > 0`, it is `1..MAX`, so `place - 1` is `0..MAX - 1`.
+- **The assignable type of `place` is `i32`.** An unannotated `var`
+  initialized from a structural refinement type takes the base type as
+  its assignable type, the way TypeScript gives `let x = "a"` the type
+  `string` and `const x = "a"` the type `"a"`
+  ([TypeScript handbook, "Literal types"][ts-literal]). `let n =
+own.length` keeps type `NonNegative` because it cannot be
+  reassigned, and an explicit annotation (`var place: NonNegative =
+own.length`) locks the assignable type when desired. A `var`
+  initialized from a `distinct` refinement (`var p = myPort`) does not
+  widen across the `distinct` barrier; its assignable type stays
+  `Port`.
+- **What is known of `place` at each point is tracked by flow rules.**
+  At its initialization the known range is `0..MAX` (so `place` still
+  satisfies `NonNegative` before any bad assignment). Inside the loop,
+  past `place > 0`, it is `1..MAX`, so `place - 1` is `0..MAX - 1`.
 
 This is the Index Checker's design: declared qualifiers on fields,
 parameters and returns, and flow-sensitive inference for locals. It
@@ -1413,9 +1435,9 @@ Nothing in the syntax of a condition does. `i < n` and
 `result == sumOfFirst(xs, n)` are both boolean expressions. Wuffs is
 the same: its compiler reports that it cannot show a claim, and the
 programmer adds a fact. Liquid Haskell and Flux do draw a line in the
-syntax. A refinement there may use only linear arithmetic and
-functions the solver treats as unknown, which is what lets their
-solver always answer.
+syntax: their core refinements allow only quantifier-free linear
+arithmetic and uninterpreted functions, avoiding quantifier search so
+solver queries stay tractable in practice.
 
 What happens when fixed rules cannot prove a claim depends on where
 the claim is written:
@@ -1640,7 +1662,7 @@ given `--no-verify`, and `dafny verify` stops after verifying
 
 Two costs come with this.
 
-- **`zena check` lowers.** Value analysis reads template ZIR, and
+- **`zena check` lowers.** Value analysis reads open ZIR, and
   `zena check` today stops after the type checker. In the one
   measurement there is, on an 892-line file, checking took about 0.2
   seconds, and checking, reachability and lowering together about
@@ -1716,8 +1738,11 @@ Inside the class, none of its own array accesses is shown in bounds,
 because the invariant `#length <= #buffer.length` is stated nowhere.
 Proving the standard library starts with stating such invariants.
 
-Whether a build may remove a run-time check because a recorded proof
-says the check cannot fail is not decided.
+By default, a build does not remove a run-time check based on a
+dependency's recorded proof alone; checks are removed only when proved
+by this build (or an explicit replay). A build or verification report
+can note when unverified dependency contracts leave checks that
+verifying dependencies could remove.
 
 ### What a client pays
 
@@ -1898,29 +1923,31 @@ A third concern is where flow-sensitive checks live. Today the checker
 uses a small backward flow graph (`packages/compiler/src/lib/analysis/flow.zena`)
 for `var` narrowing, move checking and `await` checking, while lowering
 builds ZIR's control-flow graph. Moving move and `await` checks onto
-template ZIR leaves the checker's graph doing narrowing alone
+open ZIR leaves the checker's graph doing narrowing alone
 ([Control flow and narrowing](#control-flow-and-narrowing)).
 
 ### Lowering in two stages
 
 [ir.md](ir.md) already plans the change that removes the first
-problem. Section 8 (template ZIR) lowers a generic function once, with
-its type parameters left open, and makes the code for each type
+problem. Section 8 (template ZIR, expanded in
+[template-zir.md](template-zir.md)) lowers a generic function once,
+with its type parameters left open, and makes the code for each type
 argument by copying that ZIR and filling the types in. Section 13
 saves ZIR in files and splits a compile in two: each file is parsed,
 checked and lowered by itself, and a whole-program phase follows,
 which [ir.md](ir.md) calls the link.
 
 So a function is lowered twice. The first lowering reads one checked
-function and writes template ZIR. Template ZIR says what is meant and
-leaves for later every answer that needs the whole program: "call
-method `m` on `x`", "read field `f`", "test against type `C`". The
-second lowering runs after reachability and writes concrete ZIR,
-substituting type arguments for each generic instantiation and
-resolving symbolic calls where only one target is reachable. Numeric
-field layouts and vtable slots are assigned after optimization, as
-[ir.md](ir.md) specifies, because inlining and devirtualization drop
-dead slots.
+function and writes **open ZIR** (the term [library-proofs.md](library-proofs.md)
+and [verifier.md](verifier.md) already use). Open ZIR says what is
+meant under an open-world assumption and leaves for later every answer
+that needs the whole program: "call method `m` on `x`", "read field
+`f`", "test against type `C`". The second lowering runs after
+reachability and writes concrete ZIR, substituting type arguments for
+each generic instantiation and resolving symbolic calls where only one
+target is reachable. Numeric field layouts and vtable slots are
+assigned after optimization, as [ir.md](ir.md) specifies, because
+inlining and devirtualization drop dead slots.
 
 The principle for what each stage writes is: **lower to what is
 already known, and refine as more becomes known.** Two lowering stages
@@ -1928,7 +1955,7 @@ know different things:
 
 | Stage                 | Knows               | Decides                                                                                                |
 | :-------------------- | :------------------ | :----------------------------------------------------------------------------------------------------- |
-| Lower to template ZIR | The checker's types | `i32 + i32` is an add; an index on a `FixedArray` is an element read; a loop over a range is a counter |
+| Lower to open ZIR     | The checker's types | `i32 + i32` is an add; an index on a `FixedArray` is an element read; a loop over a range is a counter |
 | Lower to concrete ZIR | The whole program   | The copy of each generic; a virtual call with one target becomes a direct call                         |
 
 The first lowering writes the instruction wherever the checker's types
@@ -1966,7 +1993,7 @@ flow checks, the summaries and value analysis are fact passes.
 per library      parse → bind (scopes, names)
 per cycle group  check signatures → the library's interface
 per function     check the body (types, inference, narrowing)
-                 lower to template ZIR
+                 lower to open ZIR
                  flow checks (moves, await)
 per package      summaries
 per function     value analysis → the solver (optional)
@@ -1980,13 +2007,13 @@ program          reachability → lower to concrete ZIR → optimize → layout 
 | Bind                  | Library     | The tree; the exported names of its imports       | Scopes; what each name refers to                                                        | The file or an import's list of exports changes |
 | Check signatures      | Cycle group | The trees; the interfaces of imported libraries   | The interface of each library                                                           | A file of the group or an imported interface    |
 | Check a body          | Function    | The body, interfaces                              | A type for each node; narrowing; errors                                                 | The body or an interface it uses changes        |
-| Lower to template ZIR | Function    | The checked body                                  | Template ZIR, with every clause check and refinement condition                          | As for checking the body                        |
-| Flow checks           | Function    | Template ZIR, interfaces                          | Errors: use after a move, a value held across an `await`                                | As for checking the body                        |
-| Summaries             | Package     | Template ZIR of the package, callees first        | A summary per function                                                                  | The function's ZIR or a callee's summary        |
-| Value analysis        | Function    | Template ZIR, interfaces, summaries               | Facts for check removal and the solver; refinement errors from the specified flow rules | Any of the three changes                        |
+| Lower to open ZIR     | Function    | The checked body                                  | Open ZIR, with every clause check and refinement condition                              | As for checking the body                        |
+| Flow checks           | Function    | Open ZIR, interfaces                              | Errors: use after a move, a value held across an `await`                                | As for checking the body                        |
+| Summaries             | Package     | Open ZIR of the package, callees first            | A summary per function                                                                  | The function's ZIR or a callee's summary        |
+| Value analysis        | Function    | Open ZIR, interfaces, summaries                   | Facts for check removal and the solver; refinement errors from the specified flow rules | Any of the three changes                        |
 | The solver            | Function    | The same, and the same-package bodies it reads    | For each clause: proved, fails with an example, or not known                            | Anything it read, or the compiler's version     |
 | Reachability          | Program     | Each library's exports, classes, calls and `new`s | Live functions, classes, type arguments and dispatch candidates                         | Every build                                     |
-| Lower to concrete ZIR | Program     | Template ZIR, reachability's answers              | A body per live function and type argument                                              | Every build                                     |
+| Lower to concrete ZIR | Program     | Open ZIR, reachability's answers                  | A body per live function and type argument                                              | Every build                                     |
 | Optimize              | Program     | Concrete ZIR, facts                               | Inlined and devirtualized code; proved checks removed                                   | Every build                                     |
 | Layout                | Program     | Optimized ZIR                                     | Pruned functions and types; final struct layouts and vtable slots                       | Every build                                     |
 | Emit                  | Program     | Laid-out ZIR                                      | The WebAssembly module                                                                  | Every build                                     |
@@ -1998,10 +2025,10 @@ How the concerns of this document map onto the steps:
   in the editor without lowering
   ([Control flow and narrowing](#control-flow-and-narrowing)).
 - **The compiler's single real control-flow graph** is built once,
-  when lowering to template ZIR.
+  when lowering to open ZIR.
 - **Ownership and `await` rules** change no types. They move from the
-  checker to flow checks on template ZIR, as in Rust and Swift.
-- **Value analysis and the solver** read template ZIR, before the whole
+  checker to flow checks on open ZIR, as in Rust and Swift.
+- **Value analysis and the solver** read open ZIR, before the whole
   program is known. That is what makes their results cacheable per
   function, and what lets a library be proved once for every program
   that uses it.
@@ -2021,14 +2048,16 @@ per file; per function is finer and can follow.
 Two things in today's compiler do not yet fit the units above. Purity
 analysis reads the bodies of functions in other packages, and a
 dependency's function bodies are checked only when reachability asks
-for them. Both cross a package boundary by reading a body, so the rule
-for packages ([Packages](#packages)) has to say what replaces them.
+for them. Under the rule that only contracts cross a package boundary
+([Packages](#packages)), purity inference stays within a package while
+functions called from another package's `static` clauses declare
+`readonly` in their signature ([pure-functions.md](pure-functions.md)).
 
 What a required proof adds to the plan in [ir.md](ir.md):
 
 - Every clause's check, and the condition of each value of a
-  refinement type, are kept in template ZIR, so that one lowering
-  serves both `zena build` and `zena verify`.
+  refinement type, are kept in open ZIR, so that one lowering serves
+  both `zena build` and `zena check --verify`.
 - The fact passes run between the two lowerings.
 - A proof's result is cached with the function's ZIR
   ([Incremental and parallel builds](#incremental-and-parallel-builds)
@@ -2042,11 +2071,11 @@ for three things, and only one of them changes types: narrowing a
 some path assigns it, and with loops that is a graph question. The
 other two are errors: using a value after ownership of it was moved
 elsewhere, and holding certain values across an `await`. Those change
-no types, so they move to fact passes on template ZIR, as the same
+no types, so they move to fact passes on open ZIR, as the same
 checks are in Rust (MIR) and Swift (SIL).
 
 The checker keeps its small backward-pointing narrowing graph
-(`flow.zena`), and template ZIR owns the compiler's single real
+(`flow.zena`), and open ZIR owns the compiler's single real
 control-flow graph. `flow.zena` is 242 lines today and shrinks to
 roughly 150 lines once move and `await` nodes move to ZIR. It is a
 lazy backward chain of flow nodes (the same design TypeScript uses),
@@ -2096,7 +2125,7 @@ a clause, a branch, a proof.
 
 ### Incremental and parallel builds
 
-With lowering before reachability, a function's template ZIR depends
+With lowering before reachability, a function's open ZIR depends
 on the function's source and the interfaces it uses. Three things
 follow.
 
@@ -2168,48 +2197,51 @@ States below distinguish what is already **Decided** in existing
 design documents from what this document puts forward as **Proposed**
 or leaves **Open**.
 
-| Question                                                                          | State                                                     |
-| :-------------------------------------------------------------------------------- | :-------------------------------------------------------- |
-| Only contracts cross a package boundary                                           | Decided ([verifier.md](verifier.md))                      |
-| A tool writes found facts into the source as clauses                              | Decided, not built ([verifier.md](verifier.md))           |
-| Lower to what is known, and refine when the program is known                      | Decided in principle; [ir.md](ir.md) plans most of it     |
-| Every stage that makes or refines ZIR is called lowering                          | Proposed; [ir.md](ir.md) still says "link"                |
-| Narrowing stays in `flow.zena`; template ZIR owns the real CFG (no skeleton)      | Proposed                                                  |
-| `pop()` on an empty array is a failed precondition                                | Proposed                                                  |
-| Generic inference takes the base type when arguments mix the two                  | Proposed                                                  |
-| The pass of fixed rules is called value analysis                                  | Proposed                                                  |
-| Explicit refinement checks everywhere (no silent checks, no `strict` dialect)     | Proposed                                                  |
-| Small specified flow-rule set for refinements; full value analysis optimizes      | Proposed                                                  |
-| Plain refinements are structural; `distinct type` adds a nominal barrier          | Proposed                                                  |
-| String prefix/suffix flow rules and template literal types                        | Open                                                      |
-| Solver-proved `static assert` supplies facts to flow rules and value analysis     | Proposed                                                  |
-| Published proof records key on source/semantic hashes, toolchain as metadata      | Proposed                                                  |
-| A build trusts a proof record that ships with a package                           | Proposed                                                  |
-| A command that runs a package's recorded proofs again                             | Open                                                      |
-| Public preconditions default to unmarked `requires`; `static` only when needed    | Proposed                                                  |
-| A guard matching a runnable `static requires` always satisfies it                 | Proposed; the set of conditions is not written            |
-| Narrower guards are not promised for `static requires`                            | Proposed; check removal for narrower guards may only grow |
-| `zena check` asks the solver about `static` clauses, as a build does              | Proposed                                                  |
-| `--verify` on `zena check` and `zena build`; no separate `zena verify`            | Proposed                                                  |
-| Strict verification gate (`--verify=strict`, SPARK Silver) bans unproved checks   | Proposed; flag/manifest spelling is open                  |
-| Fast development flag (`--trust-static` / `--no-verify`) skips solver             | Proposed; flag name is open                               |
-| Expected failures use `Result`/`Option`/tuples; `requires` throws `ContractError` | Proposed                                                  |
-| Optional `requires … else throw …` when a custom error class is needed            | Open                                                      |
-| Plain entry guards are optimized after inlining, never treated as contracts       | Proposed                                                  |
-| A `var` takes the base type, with facts tracked per point                         | Open                                                      |
-| A build removes a check that a recorded proof covers                              | Open                                                      |
-| A getter that only returns a field is read as the field elsewhere                 | Open; the prototype does it                               |
-| How a class invariant between two fields is stated for the pass                   | Open                                                      |
-| The name of the type: `NonNegative`, `Natural` or `Index`                         | Open                                                      |
-| Where the specified flow rules are documented                                     | Open                                                      |
+| Question                                                                          | State                                                                |
+| :-------------------------------------------------------------------------------- | :------------------------------------------------------------------- |
+| Only contracts cross a package boundary                                           | Decided ([verifier.md](verifier.md))                                 |
+| A tool writes found facts into the source as clauses                              | Decided, not built ([verifier.md](verifier.md))                      |
+| Lower to what is known, and refine when the program is known                      | Decided in principle; [ir.md](ir.md) plans most of it                |
+| Every stage that makes or refines ZIR is called lowering                          | Proposed; [ir.md](ir.md) still says "link"                           |
+| Narrowing stays in `flow.zena`; open ZIR owns the real CFG (no skeleton)          | Proposed                                                             |
+| Pre-reachability IR is called open ZIR (keeping template ZIR for generic copying) | Proposed                                                             |
+| Final struct layouts and vtable slots are assigned in Layout after Optimize       | Decided ([ir.md](ir.md) §10.2)                                       |
+| Cross-package `static` callers require `readonly` in signatures (no body peeking) | Proposed                                                             |
+| `pop()` on an empty array is a failed precondition                                | Proposed                                                             |
+| Generic inference takes the base type when arguments mix the two                  | Proposed                                                             |
+| The pass of fixed rules is called value analysis                                  | Proposed                                                             |
+| Explicit refinement checks everywhere (no silent checks, no `strict` dialect)     | Proposed                                                             |
+| Small specified flow-rule set for refinements; full value analysis optimizes      | Proposed                                                             |
+| Plain refinements are structural; `distinct type` adds a nominal barrier          | Proposed                                                             |
+| String prefix/suffix flow rules and template literal types                        | Open                                                                 |
+| Solver-proved `static assert` supplies facts to flow rules and value analysis     | Proposed                                                             |
+| Published proof records key on source/semantic hashes, toolchain as metadata      | Proposed                                                             |
+| A build trusts a proof record that ships with a package                           | Proposed                                                             |
+| A command that runs a package's recorded proofs again                             | Open                                                                 |
+| Public preconditions default to unmarked `requires`; `static` only when needed    | Proposed                                                             |
+| A guard matching a runnable `static requires` always satisfies it                 | Proposed; the set of conditions is not written                       |
+| Narrower guards are not promised for `static requires`                            | Proposed; check removal for narrower guards may only grow            |
+| `zena check` asks the solver about `static` clauses, as a build does              | Proposed                                                             |
+| `--verify` on `zena check` and `zena build`; no separate `zena verify`            | Proposed                                                             |
+| Strict verification gate (`--verify=strict`, SPARK Silver) bans unproved checks   | Proposed; escape hatches deferred until needed                       |
+| Fast development flag (`--trust-static` / `--no-verify`) skips solver             | Proposed; flag name is open                                          |
+| Expected failures use `Result`/`Option`/tuples; `requires` throws `ContractError` | Proposed                                                             |
+| Optional `requires … else throw …` when a custom error class is needed            | Open                                                                 |
+| Plain entry guards are optimized after inlining, never treated as contracts       | Proposed                                                             |
+| Unannotated `var` widens structural refinements to base; flow tracks the fact     | Proposed (`let` and `distinct` stay narrowed)                        |
+| A build removes a check that a dependency's recorded proof covers                 | Proposed: no by default; report optimization opportunity             |
+| A getter that only returns a field is read as the field elsewhere                 | Open; the prototype does it                                          |
+| Mutable class invariants over `#` private fields (needed for stdlib Silver)       | Needed; design belongs in [class-invariants.md](class-invariants.md) |
+| The name of the type: `NonNegative`, `Natural` or `Index`                         | Open                                                                 |
+| Where the specified flow rules are documented                                     | Open                                                                 |
 
 ## Documents affected
 
 - [refinement-types.md](refinement-types.md): flow-proved conversion
   under the small specified flow-rule set, keeping `as` explicit for
   run-time checks, making plain refinements structural and allowing
-  `distinct type` on refinements for nominal domains; the type of a
-  `var`; and generic inference.
+  `distinct type` on refinements for nominal domains; unannotated `var`
+  widening for structural refinements; and generic inference.
 - [verifier.md](verifier.md): "Provers" describes interval analysis as
   not built; the prototype and its rules belong there, with how
   `static assert` feeds facts back into flow rules and value analysis.
@@ -2221,13 +2253,17 @@ or leaves **Open**.
   inline tuples) versus preconditions (`ContractError`), optional
   error-naming syntax for `requires`, and guidance that public
   preconditions default to unmarked `requires`.
-- [ir.md](ir.md): clause and fact records in template ZIR, fact passes
-  between the two lowerings, proof results in the cache, and the name
-  of the whole-program phase.
+- [pure-functions.md](pure-functions.md): requiring `readonly` in
+  public signatures across package boundaries instead of peeking into
+  dependency bodies.
+- [ir.md](ir.md): clause and fact records in open ZIR, fact passes
+  between lowering to open ZIR and lowering to concrete ZIR, proof
+  results in the cache, and the name of the whole-program phase.
 - [library-proofs.md](library-proofs.md): source and semantic hashing
   for shipped proof records, with toolchain metadata.
 - [class-invariants.md](class-invariants.md): a typed field as the
-  cheapest form of a class invariant.
+  cheapest form of a class invariant, and mutable class invariants
+  over `#` private fields.
 
 ## Reading list
 
