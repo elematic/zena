@@ -56,8 +56,8 @@ import {
   extractFutureValueType, getIterationProtocol,
   pendingStepFutureType
 } from './protocols.zena';
-import { isAssignableTo, typesEqual } from './relations.zena';
-import { widenType } from './unions.zena';
+import { isAssignableTo, refinementIn, typesEqual } from './relations.zena';
+import { widenVarType } from './unions.zena';
 
 export function checkStatement(ctx: CheckerContext, stmt: Statement): void {
   match (stmt) {
@@ -998,10 +998,12 @@ function checkVariableDeclaration(
   // `inline` rules out.
   let forwarded = if (inlineAllowed) forwardedInlineTypeOf(ctx, init) else null;
   let keepsInline = forwarded != null;
-  // For `var` bindings, widen literal types, except an inline value's,
-  // whose literals tell a union's members apart.
+  // For unannotated `var` bindings, widen literal types and structural
+  // refinements to their base types (stopping at `distinct` / `opaque`
+  // barriers), except an inline value's, whose literals tell a union's
+  // members apart.
   var declType = if (kind == "var" && typeAnnotation == null && !keepsInline) {
-    widenType(ctx, initType)
+    widenVarType(ctx, initType)
   } else {
     initType
   };
@@ -1053,6 +1055,17 @@ function checkVariableDeclaration(
 
   // Bind the declared names in the pattern.
   bindPattern(ctx, pattern, declType);
+
+  // When an unannotated `var` widened a structural refinement to its base
+  // type, record the initial refinement in flow so reads before mutation
+  // retain the refinement fact (guarded by `#keepsRefinement`).
+  if (kind == "var" && typeAnnotation == null && pattern is IdentifierPattern &&
+      !typesEqual(declType, initType) && refinementIn(initType) != null) {
+    let initSym = ctx.model.resolveDeclaration(pattern);
+    if (initSym != null) {
+      ctx.recordInitialFlowType(initSym.id, initType);
+    }
+  }
 
   // A borrow's extent begins here: the suspension-liveness walk stops
   // at the declaration, so deriving one after an `await` is clean.

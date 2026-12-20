@@ -22,7 +22,7 @@ import { displayMemberName, recordPatternMatchedType, recordRestType } from './m
 import { rejectConcreteSecondClassStorage } from './ownership.zena';
 import { syncElementType } from './protocols.zena';
 import {
-  fixedArrayType, isAssignableTo, refinementCastError, refinementChecksFor
+  findForeignOpaqueAlias, fixedArrayType, isAssignableTo, refinementCastError, refinementChecksFor
 } from './relations.zena';
 import { createUnionType, widenType } from './unions.zena';
 
@@ -985,11 +985,22 @@ function checkRefinementPattern(
     ctx.model.setRefinementChecks(ident, checks);
   } else if (refinement is TypeAliasType && !(matched is ErrorType) &&
       !isAssignableTo(ctx, matched, refinement)) {
-    ctx.error(
-      refinementCastError(matched, refinement, refinement, 'test'),
-      DiagnosticCode.InvalidPattern,
-      ident.loc
-    );
+    let foreignOpaque = findForeignOpaqueAlias(refinement, ctx.filePath);
+    if (foreignOpaque != null) {
+      ctx.error(
+        "Cannot test for opaque type '" + foreignOpaque.name + "'. Values of an opaque "
+          + "type can only be created in the file that declares it ('"
+          + foreignOpaque.declaringModule + "').",
+        DiagnosticCode.OpaqueTypeCast,
+        ident.loc
+      );
+    } else {
+      ctx.error(
+        refinementCastError(matched, refinement, refinement, 'test'),
+        DiagnosticCode.InvalidPattern,
+        ident.loc
+      );
+    }
   }
   return true;
 }

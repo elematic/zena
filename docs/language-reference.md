@@ -633,10 +633,24 @@ built yet: a class or an array as the type before `where`.
 
 The type before `where` is a number, a boolean, a `String`, an enum, a record
 type that names all its fields or a tuple that is not `inline`, or a distinct
-type or a refinement type over one of those. A refinement type is
-declared at the top level of a library, is distinct already (`distinct` and
-`opaque` are not written on it), and is erased at run time as a distinct type
-is.
+type or a refinement type over one of those. A refinement type is declared at
+the top level of a library and is erased at run time as a distinct type is.
+
+Plain `where` refinements are structural constraints over their base type: a
+`Positive` (`self > 0`) is assignable to `NonNegative` (`self >= 0`), and a
+`PositiveEven` (`self > 0 && self % 2 == 0`) is assignable to both `Positive`
+and `Even`. Add `distinct` or `opaque` to create a nominal domain barrier:
+
+```zena
+distinct type Port = i32 where (self > 0 && self < 65536);
+opaque type SecretPort = i32 where (self > 0 && self < 65536);
+```
+
+A `distinct` or `opaque` refinement is not assignable to or from its base type
+or other refinements. Casts to it check the `where` condition (and evaluate
+literals at compile time), and casts out (`port as i32`) unwrap the barrier.
+An `opaque` refinement can only be cast to or tested from its base type in the
+library that declares it.
 
 The condition is a boolean expression that changes nothing and reads nothing
 that can change: it can read `self`, literals and immutable `let`s, and call
@@ -681,7 +695,16 @@ An expression that selects one of its operands keeps the refinement when
 every operand it can select has it: `if (c) p else q`, a `match`, `a ?? b`
 and `a || b`. `a && b` gives the type before `where`. When one operand is a
 `Positive` and another an `i32`, the expression is an `i32`, and so is a
-function that returns one on each path: `Positive | i32` is `i32`.
+function that returns one on each path: `Positive | i32` is `i32`. Similarly,
+when a generic call mixes a structural refinement and its base type
+(`equal(p, n)`), the type parameter is inferred as the base type (`i32`).
+
+An unannotated `var` initialized from a structural refinement widens its
+assignable type to the base type (`var n = p;` has assignable type `i32`, so
+`n += 1` compiles), while flow narrowing tracks the initial refinement until a
+non-refined value is stored. A `let` keeps the refinement type, an explicit
+annotation (`var n: Positive = p;`) locks the assignable type, and a `distinct`
+refinement (`var port = myPort;`) keeps its nominal type.
 
 #### Casts and tests
 

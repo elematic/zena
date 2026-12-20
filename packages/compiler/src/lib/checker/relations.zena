@@ -19,6 +19,7 @@ import { isInlineType } from './annotations.zena';
 import { inlineParamsMatch } from './inline.zena';
 import { CheckerContext } from './context.zena';
 import { satisfiesConditionalConstraints, substituteTypeParams, tryInstantiateGenericFunction } from './generics.zena';
+import { structuralRefinementImplies } from './refinement-subtyping.zena';
 import { subtractNullFromType } from './unions.zena';
 
 export { typesEqual } from '../types.zena';
@@ -501,6 +502,71 @@ export function refinementIn(t: Type): TypeAliasType | null {
 }
 
 /**
+ * The first opaque alias declared outside `currentFile` reachable from `t`,
+ * or null if there is none.
+ */
+export function findForeignOpaqueAlias(t: Type, currentFile: String): TypeAliasType | null {
+  return findForeignOpaque(t, currentFile, 16);
+}
+
+function findForeignOpaque(t: Type, currentFile: String, depth: i32): TypeAliasType | null {
+  if (depth <= 0) { return null; }
+  let next = depth - 1;
+  return match (t) {
+    case TypeAliasType as alias: {
+      if (alias.isOpaque && alias.declaringModule != currentFile) {
+        return alias;
+      }
+      if (alias.resolving) { return null; }
+      alias.resolving = true;
+      let inArgs = findForeignOpaqueInList(alias.typeArguments, currentFile, next);
+      if (inArgs != null) {
+        alias.resolving = false;
+        return inArgs;
+      }
+      let res = findForeignOpaque(alias.target, currentFile, next);
+      alias.resolving = false;
+      res
+    }
+    case ArrayType {elementType}: findForeignOpaque(elementType, currentFile, next)
+    case TupleT {elementTypes}: findForeignOpaqueInList(elementTypes, currentFile, next)
+    case InlineTupleT {elementTypes}: findForeignOpaqueInList(elementTypes, currentFile, next)
+    case UnionT {types}: findForeignOpaqueInList(types, currentFile, next)
+    case RecordT as rec: {
+      for (let key in rec.properties.keys()) {
+        if (let (true, propType) = rec.properties.get(key)) {
+          let found = findForeignOpaque(propType, currentFile, next);
+          if (found != null) { return found; }
+        }
+      }
+      null
+    }
+    case FunctionType as fn: {
+      let inParams = findForeignOpaqueInList(fn.parameters, currentFile, next);
+      if (inParams != null) { return inParams; }
+      findForeignOpaque(fn.returnType, currentFile, next)
+    }
+    case ClassType as ct: findForeignOpaqueInList(ct.typeArguments, currentFile, next)
+    case InterfaceType as it: findForeignOpaqueInList(it.typeArguments, currentFile, next)
+    case MixinType as mt: findForeignOpaqueInList(mt.typeArguments, currentFile, next)
+    case _: null
+  };
+}
+
+function findForeignOpaqueInList(
+  types: Array<Type> | null,
+  currentFile: String,
+  depth: i32
+): TypeAliasType | null {
+  if (types == null) { return null; }
+  for (let t in types) {
+    let found = findForeignOpaque(t, currentFile, depth);
+    if (found != null) { return found; }
+  }
+  return null;
+}
+
+/**
  * Whether `narrowed` says that a value passed a `where` condition
  * which `declared` does not promise: `Positive` for a variable
  * declared `i32`, and `NonEmpty` for one declared `String | null`. A
@@ -660,9 +726,15 @@ export function refinementChecksFor(
   let above = new GrowableArray<ContractClause>();
   var level: Type = targetType;
   var hops = 0;
+  var first = true;
   while (level is TypeAliasType && hops < 32) {
     let alias = level;
     hops += 1;
+    // An opaque type declared in another library cannot be minted by a cast
+    // or test here; returning null delegates to checkGuardedCast / IsExpression.
+    if (alias.isOpaque && alias.declaringModule != ctx.filePath) {
+      return null;
+    }
     let clause = alias.predicate;
     if (clause == null) {
       // A plain alias in the chain names the type under it.
@@ -670,6 +742,12 @@ export function refinementChecksFor(
       level = alias.target;
       continue;
     }
+    // We may cross into `targetType` itself even when it is `distinct`, but
+    // never jump across a lower `distinct` refinement barrier.
+    if (!first && !alias.isStructuralRefinement) {
+      break;
+    }
+    first = false;
     above.push(clause);
     level = alias.target;
     if (isAssignableTo(ctx, sourceType, level)) {
@@ -767,6 +845,31 @@ export function checkGuardedCast(
   if (isAssignableTo(ctx, sourceType, targetType)) {
     return;
   }
+  // Check foreign opacity before refinement errors so forging an opaque
+  // refinement outside its declaring file reports OpaqueTypeCast.
+  if (alias.isOpaque && alias.declaringModule != ctx.filePath) {
+    // The other legal shape is *narrowing* — `Handle | null` to `Handle` — where
+    // the value being cast already exists as the target type, it is just being
+    // selected out of a union. Recognizing that by the target being a member of
+    // the source union is narrower than "the target is assignable to the
+    // source", which also admits genuine forging: `Own<R>` is assignable to
+    // `Borrow<R>` through the implicit-borrow coercion, so `b as Own<R>` read as
+    // an ordinary downcast and minted a second owner.
+    // See docs/design/ownership.md §"Handles are not forgeable".
+    if (let UnionT {types} = sourceType) {
+      for (let member in types) {
+        if (typesEqual(member, targetType)) { return; }
+      }
+    }
+    ctx.error(
+      "Cannot cast to opaque type '" + alias.name + "'. Values of an opaque "
+        + "type can only be created in the file that declares it ('"
+        + alias.declaringModule + "'); use a function exported from that file.",
+      DiagnosticCode.OpaqueTypeCast,
+      loc
+    );
+    return;
+  }
   if (alias.predicate != null) {
     // Taking `null` away is the one narrowing that needs no check of
     // the condition: what is left already has the type.
@@ -776,26 +879,6 @@ export function checkGuardedCast(
     }
     return;
   }
-  // The other legal shape is *narrowing* — `Handle | null` to `Handle` — where
-  // the value being cast already exists as the target type, it is just being
-  // selected out of a union. Recognizing that by the target being a member of
-  // the source union is narrower than "the target is assignable to the
-  // source", which also admits genuine forging: `Own<R>` is assignable to
-  // `Borrow<R>` through the implicit-borrow coercion, so `b as Own<R>` read as
-  // an ordinary downcast and minted a second owner.
-  // See docs/design/ownership.md §"Handles are not forgeable".
-  if (let UnionT {types} = sourceType) {
-    for (let member in types) {
-      if (typesEqual(member, targetType)) { return; }
-    }
-  }
-  ctx.error(
-    "Cannot cast to opaque type '" + alias.name + "'. Values of an opaque "
-      + "type can only be created in the file that declares it ('"
-      + alias.declaringModule + "'); use a function exported from that file.",
-    DiagnosticCode.OpaqueTypeCast,
-    loc
-  );
 }
 
 /**
@@ -1341,13 +1424,19 @@ export function isAssignableTo(ctx: CheckerContext, source: Type, target: Type):
               isAssignableTo(ctx, source.target, tgtAlias.target)) {
             return true;
           }
+          // Structural subtyping between plain `where` refinements over the
+          // same base type. `distinct` and `opaque` refinements are nominal.
+          if (source.isStructuralRefinement && tgtAlias.isStructuralRefinement &&
+              structuralRefinementImplies(ctx, source, tgtAlias)) {
+            return true;
+          }
         }
         case _: {}
       }
-      // A refinement is a value of the type before its `where`, and of
-      // whatever that is assignable to. Nothing here goes the other
-      // way: a target that is a refinement is refused below.
-      if (source.predicate != null) {
+      // A structural refinement is assignable to the type before its `where`,
+      // and whatever that is assignable to. A `distinct` or `opaque`
+      // refinement keeps its nominal domain barrier.
+      if (source.isStructuralRefinement) {
         return isAssignableTo(ctx, source.target, target);
       }
       return false;

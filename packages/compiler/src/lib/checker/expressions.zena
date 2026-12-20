@@ -25,7 +25,7 @@ import {
   instantiateTypeAliasType, isBigIntLiteralRaw, isBooleanLike, isIntegerType, isNumericType,
   isScopedType, isSecondClass, ownershipHandleInner, ownershipHandleOf,
   promoteNumeric, scopedInner, soleNonNullMember, typeCarriesOwner,
-  typeContainsTypeParameter, typeToString, isAffineValue, isNullableType, isScopedValueType, refinementBase, unwrapAliases
+  typeContainsTypeParameter, typeToString, isAffineValue, isNullableType, isScopedValueType, castRefinementBase, isStructuralRefinement, refinementBase, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown, isWellKnown, wellKnownName } from '../well-known.zena';
@@ -67,7 +67,7 @@ import { awaitedFutureValueType, extractFutureValueType, protocolPayloadType } f
 import { refinementExpectedOfLiteral, typeLiteralAsRefinement } from './refinement-literals.zena';
 import {
   ClosedRelation, checkGuardedCast, checkTypeParameterCast, closedRelation,
-  expectedArrayElementType, isAssignableTo, isBoxablePrimitive,
+  expectedArrayElementType, findForeignOpaqueAlias, isAssignableTo, isBoxablePrimitive,
   isPrimitiveRepresentation, refinementCastError, refinementChecksFor, refinementIn,
   isReferenceRepresentation, isReferenceType, isValidCast,
   isValuePrimitive, isWellKnownClassType, isWellKnownInterfaceType,
@@ -154,7 +154,7 @@ export function checkExpression(ctx: CheckerContext, expr: Expression, expectedT
   // A literal where a refinement type is expected is typed as the type
   // before `where`, and is then of the refinement type when its `where`
   // condition is true for it.
-  let literalOf = refinementExpectedOfLiteral(expr, innerExpected);
+  let literalOf = refinementExpectedOfLiteral(ctx, expr, innerExpected);
   var t = checkExpressionInner(
       ctx, expr, if (literalOf != null) refinementBase(literalOf) else innerExpected,
       isChainRoot || inChainInterior);
@@ -739,9 +739,12 @@ function checkExpressionInner(
         let info = ctx.model.resolve(left);
         if (info != null) {
           let unwrappedEffective = unwrapAliases(effectiveType);
-          let structural = unwrappedEffective is RecordT ||
+          let sameLayoutRefinement = isStructuralRefinement(effectiveType) &&
+            typesEqual(refinementBase(effectiveType), leftType);
+          let structural = !sameLayoutRefinement &&
+            (unwrappedEffective is RecordT ||
             unwrappedEffective is TupleT || unwrappedEffective is InlineTupleT ||
-            isInlineType(effectiveType);
+            isInlineType(effectiveType));
           let stored = if (!structural &&
               isAssignableTo(ctx, effectiveType, leftType)) {
             effectiveType
@@ -1035,10 +1038,10 @@ function checkExpressionInner(
       if (isReferenceType(representationOf(targetType))) {
         // The operand of a cast to a refinement type is a value of the
         // type before `where`, which the cast then checks.
-        castContext = refinementBase(targetType);
+        castContext = castRefinementBase(targetType);
       }
       let literalOf = if (targetType is TypeAliasType) {
-        refinementExpectedOfLiteral(expression, targetType)
+        refinementExpectedOfLiteral(ctx, expression, targetType, true)
       } else {
         null
       };
@@ -1050,7 +1053,7 @@ function checkExpressionInner(
         // Conditions that cannot be evaluated are left to the cast's
         // check.
         typesLiteral = true;
-        sourceType = checkExpression(ctx, expression, refinementBase(literalOf));
+        sourceType = checkExpression(ctx, expression, castRefinementBase(literalOf));
         sourceType = typeLiteralAsRefinement(ctx, expression, sourceType, literalOf, true);
       } else if (castContext == null && isContextTypedNumber(expression) && isNumericType(targetType)) {
         let previous = ctx.castLiteralTarget;
@@ -1146,11 +1149,23 @@ function checkExpressionInner(
     if (checks != null) {
       ctx.model.setRefinementChecks(expr, checks);
     } else if (!neverHolds) {
-      let refinement = refinementIn(targetType);
-      if (refinement != null &&
+      let foreignOpaque = findForeignOpaqueAlias(targetType, ctx.filePath);
+      if (foreignOpaque != null && foreignOpaque.predicate != null &&
           !isAssignableTo(ctx, subtractNullFromType(operandType), targetType)) {
-        ctx.error(refinementCastError(operandType, targetType, refinement, 'test'),
-            DiagnosticCode.TypeMismatch, loc);
+        ctx.error(
+          "Cannot test for opaque type '" + foreignOpaque.name + "'. Values of an opaque "
+            + "type can only be created in the file that declares it ('"
+            + foreignOpaque.declaringModule + "').",
+          DiagnosticCode.OpaqueTypeCast,
+          loc
+        );
+      } else {
+        let refinement = refinementIn(targetType);
+        if (refinement != null &&
+            !isAssignableTo(ctx, subtractNullFromType(operandType), targetType)) {
+          ctx.error(refinementCastError(operandType, targetType, refinement, 'test'),
+              DiagnosticCode.TypeMismatch, loc);
+        }
       }
     }
     if (neverHolds) {

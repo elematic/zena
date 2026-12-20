@@ -1,0 +1,144 @@
+// @mode: check
+
+// Plain `where` refinements without `distinct` are structural over their base
+// type. `distinct` refinements remain strictly nominal.
+
+let MAX_WIDTH = 64;
+
+type NonNegative = i32 where (self >= 0);
+type Positive = i32 where (self > 0);
+type PositiveCopy = i32 where (0 < self);
+type AtLeastOne = i32 where (self >= 1);
+type NonZero = i32 where (self != 0);
+type Even = i32 where (self % 2 == 0);
+type ChainedPosEven = Positive where (self % 2 == 0);
+type FlatPosEven = i32 where (self > 0 && self % 2 == 0);
+type PortRange = i32 where (self > 0 && self < 65536);
+type NarrowPort = i32 where (self >= 80 && self <= 443);
+type Small = i32 where (self < 10);
+type Width = i32 where (self >= 1 && self <= MAX_WIDTH);
+type Hundred = i32 where (self >= 0 && self <= 100);
+type ExactlyFive = i32 where (self == 5);
+type NegatedPos = i32 where (!(self <= 0));
+
+type PositiveI64 = i64 where (self > 0);
+type NonNegI64 = i64 where (self >= 0);
+
+type PositiveF64 = f64 where (self > 0.0);
+type NonNegF64 = f64 where (self >= 0.0);
+type Percent = f64 where (self >= 0.0 && self <= 100.0);
+type NotLeZeroF64 = f64 where (!(self <= 0.0));
+
+type NonEmpty = String where (self != '');
+type NonEmptyAlias = String where ('' != self);
+type NonEmptyPosUtf8 = String where (self != '' && self.utf8.length > 0);
+type NonNegUtf8 = String where (self.utf8.length >= 0);
+
+type Range = {lo: i32, hi: i32} where (self.lo <= self.hi);
+type NonNegRange = {lo: i32, hi: i32} where (self.lo <= self.hi && self.lo >= 0);
+type LowNonNeg = {lo: i32, hi: i32} where (self.lo >= 0);
+
+distinct type Port = i32 where (self > 0 && self < 65536);
+distinct type UserId = i32 where (self > 0);
+
+function takesNonNeg(n: NonNegative): i32 { return n; }
+function takesPos(n: Positive): i32 { return n; }
+function takesEven(n: Even): i32 { return n; }
+function takesNonZero(n: NonZero): i32 { return n; }
+
+function accepted(
+  pos: Positive,
+  posCopy: PositiveCopy,
+  atLeastOne: AtLeastOne,
+  chained: ChainedPosEven,
+  flat: FlatPosEven,
+  narrow: NarrowPort,
+  width: Width,
+  five: ExactlyFive,
+  negPos: NegatedPos,
+  pos64: PositiveI64,
+  posF: PositiveF64,
+  pct: Percent,
+  nonEmptyPos: NonEmptyPosUtf8,
+  nnRange: NonNegRange,
+  flag: boolean
+): i32 {
+  // Identical base & predicate (including flipped comparisons).
+  let a: PositiveCopy = pos;
+  let b: Positive = posCopy;
+
+  // Constant integer range implications.
+  let c: NonNegative = pos;
+  let d: AtLeastOne = pos;
+  let e: Positive = atLeastOne;
+  let f: NonZero = pos;
+  let g: Positive = negPos;
+  let h: PortRange = narrow;
+  let i: Positive = narrow;
+  let j: NonZero = narrow;
+  let k: Hundred = width;
+  let l: Positive = five;
+  let m: NonNegative = five;
+
+  // Conjunction splitting and chained-vs-flat equivalence.
+  let s1: Positive = flat;
+  let s2: Even = flat;
+  let s3: NonNegative = flat;
+  let s4: ChainedPosEven = flat;
+  let s5: FlatPosEven = chained;
+  let s6: Even = chained;
+  let s7: NonNegative = chained;
+
+  // i64 and f64 implications.
+  let bigNN: NonNegI64 = pos64;
+  let fNN1: NonNegF64 = posF;
+  let fNN2: NonNegF64 = pct;
+
+  // String & record structural subtyping.
+  let ne1: NonEmpty = nonEmptyPos;
+  let ne2: NonEmptyAlias = nonEmptyPos;
+  let ne3: NonNegUtf8 = nonEmptyPos;
+  let r1: Range = nnRange;
+  let r2: LowNonNeg = nnRange;
+
+  // Union of structurally related refinements folds to the wider refinement.
+  let joined: NonNegative = if (flag) pos else c;
+  let annJoined: Positive | NonNegative = c;
+  let annCheck: NonNegative = annJoined;
+
+  return takesNonNeg(pos) + takesPos(flat) + takesEven(chained) + takesNonZero(five) +
+      a + b + c + d + e + f + g + h + i + j + k + l + m +
+      s1 + s2 + s3 + s4 + s5 + s6 + s7 + (bigNN as i32) +
+      (fNN1 as i32) + (fNN2 as i32) + ne1.utf8.length + ne2.utf8.length + ne3.utf8.length +
+      r1.lo + r2.lo + joined + annCheck;
+}
+
+function rejected(
+  nn: NonNegative,
+  nz: NonZero,
+  pos: Positive,
+  pos32: Positive,
+  notLeZeroF: NotLeZeroF64,
+  port: Port,
+  user: UserId
+): i32 {
+  // Unproved conversions remain compile errors (no silent runtime checks).
+  let a: Positive = nn; // @error: Type mismatch
+  let b: Positive = nz; // @error: Type mismatch
+  let c: Small = pos; // @error: Type mismatch
+  let d: FlatPosEven = pos; // @error: Type mismatch
+  let e: PositiveI64 = pos32; // @error: Type mismatch
+
+  // Float negation cannot ignore NaN: `!(self <= 0.0)` does NOT imply `self > 0.0`.
+  let f: PositiveF64 = notLeZeroF; // @error: Type mismatch
+
+  // `distinct` refinements stay strictly nominal.
+  let g: UserId = port; // @error: Type mismatch
+  let h: NonNegative = port; // @error: Type mismatch
+  let i: Positive = port; // @error: Type mismatch
+  let j: UserId = pos; // @error: Type mismatch
+  let k: Port = pos; // @error: Type mismatch
+
+  return a + b + c + d + (e as i32) + (f as i32) +
+      (g as i32) + h + i + (j as i32) + (k as i32) + (user as i32);
+}

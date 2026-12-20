@@ -1,0 +1,77 @@
+// @mode: check
+
+// Mixed generic type inference: when generic arguments mix a structural
+// refinement and its base type (or two structural refinements of the same
+// base), infer the common wider type. `distinct` refinements stay nominal.
+
+type NonNegative = i32 where (self >= 0);
+type Positive = i32 where (self > 0);
+type Small = i32 where (self < 10);
+distinct type Port = i32 where (self > 0 && self < 65536);
+distinct type UserId = i32 where (self > 0);
+type HighPort = Port where ((self as i32) >= 1024);
+
+function same<T>(a: T, b: T): boolean {
+  return a == b;
+}
+
+function pick<T>(a: T, b: T): T {
+  return a;
+}
+
+class Pair<T>(first: T, second: T)
+
+function accepted(
+  nn: NonNegative,
+  p: Positive,
+  q: Positive,
+  s: Small,
+  n: i32,
+  port: Port,
+  hp: HighPort
+): i32 {
+  // Refinement + base (both orders) infers base `i32`.
+  let b1 = same(nn, n);
+  let b2 = same(n, nn);
+  let b3 = same(nn, 0);
+  let b4 = same(nn, -1);
+
+  // `pick(nn, n)` returns `i32`.
+  let r1: i32 = pick(nn, n);
+  let r2: i32 = pick(n, nn);
+
+  // Related structural refinements infer the wider refinement (`NonNegative`).
+  let r3: NonNegative = pick(p, nn);
+  let r4: NonNegative = pick(nn, p);
+
+  // Unrelated structural refinements of the same base infer the base (`i32`).
+  let r5: i32 = pick(p, s);
+
+  // Identical refinements preserve the refinement.
+  let r6: Positive = pick(p, q);
+
+  // Generic constructor inference works the same way.
+  let pair: Pair<i32> = new Pair(nn, n);
+  let pair2: Pair<NonNegative> = new Pair(p, nn);
+
+  // Structural refinement over `distinct` + its `distinct` base infers `Port`.
+  let b5 = same(hp, port);
+  let r7: Port = pick(hp, port);
+
+  return r1 + r2 + r3 + r4 + r5 + r6 + pair.first + pair2.first + (r7 as i32) +
+      (if (b1 && b2 && b3 && b4 && b5) 1 else 0);
+}
+
+function rejected(nn: NonNegative, p: Positive, n: i32, port: Port, u: UserId): i32 {
+  // Mixing `Positive` and `i32` infers `i32`, which is not assignable to `Positive`.
+  let bad1: Positive = pick(p, n); // @error: Type mismatch
+  // Mixing `Positive` and `NonNegative` infers `NonNegative`, not `Positive`.
+  let bad2: Positive = pick(p, nn); // @error: Type mismatch
+
+  // `distinct` refinements do NOT widen to `i32` or across domains.
+  let bad3 = same(port, n); // @error: Type mismatch
+  let bad4 = same(port, u); // @error: Type mismatch
+  let bad5 = same(port, nn); // @error: Type mismatch
+
+  return bad1 + bad2 + (if (bad3 || bad4 || bad5) 1 else 0);
+}

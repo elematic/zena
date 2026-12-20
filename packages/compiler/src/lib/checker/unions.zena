@@ -7,8 +7,8 @@ import {
   NullType, NumLiteralType, StringLiteralType, TupleType as TupleT, Type,
   TypeParameterType, UnionType as UnionT, UnknownType, V128Type, VoidType, baseType,
   flattenUnionMembers, foldRefinementsIntoBases, hasMergeableHandles, integerLiteralMagnitude,
-  isBigIntLiteralRaw, isIntegerType, isNumericType, mergeHandleMembers, normalizeUnionType,
-  typeToString, typesEqual, unwrapAliases
+  isBigIntLiteralRaw, isIntegerType, isNumericType, isStructuralRefinement, mergeHandleMembers, normalizeUnionType,
+  refinementBase, typeToString, typesEqual, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown } from '../well-known.zena';
@@ -77,6 +77,39 @@ function foldClassesIntoSupertypes(members: GrowableArray<Type>, ctx: CheckerCon
   return kept;
 }
 
+/**
+ * Fold structural refinements in a union into any wider structural refinement
+ * member they are assignable to (`Positive | NonNegative` -> `NonNegative`).
+ * When two members are mutually assignable, keep the earlier one.
+ */
+function foldStructuralRefinements(members: GrowableArray<Type>, ctx: CheckerContext) {
+  if (members.length < 2) { return members; }
+  var count = 0;
+  for (let m in members) {
+    if (isStructuralRefinement(m)) { count += 1; }
+  }
+  if (count < 2) { return members; }
+  let kept = new GrowableArray<Type>();
+  for (var i = 0; i < members.length; i += 1) {
+    let m = members[i];
+    var absorbed = false;
+    if (isStructuralRefinement(m)) {
+      for (var j = 0; j < members.length; j += 1) {
+        if (i == j) { continue; }
+        let other = members[j];
+        if (isStructuralRefinement(other) && isAssignableTo(ctx, m, other)) {
+          if (!isAssignableTo(ctx, other, m) || j < i) {
+            absorbed = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!absorbed) { kept.push(m); }
+  }
+  return kept;
+}
+
 export function createUnionType(types: Array<Type>, ctx: CheckerContext | null = null, loc: SourceLocation | null = null): Type {
   if (ctx == null) {
     return normalizeUnionType(types);
@@ -87,7 +120,8 @@ export function createUnionType(types: Array<Type>, ctx: CheckerContext | null =
   } else {
     flat
   };
-  let deduped = foldRefinementsIntoBases(foldClassesIntoSupertypes(members, ctx));
+  let deduped = foldStructuralRefinements(
+      foldRefinementsIntoBases(foldClassesIntoSupertypes(members, ctx)), ctx);
 
   if (deduped.length == 0) { return new NeverType(); }
   if (deduped.length == 1) { return deduped[0]; }
@@ -599,4 +633,16 @@ export function widenType(ctx: CheckerContext, t: Type): Type {
   }
   case _: t
 };
+}
+
+/**
+ * Widen a literal type or structural refinement to its base type for an
+ * unannotated `var` binding (`var i = xs.length` -> `i: i32`, `var x = true`
+ * -> `x: boolean`). Stops at any `distinct` or `opaque` barrier so
+ * `var p = myPort` keeps `Port`.
+ */
+export function widenVarType(ctx: CheckerContext, t: Type): Type {
+  let widened = widenType(ctx, t);
+  let base = refinementBase(widened);
+  return if (base !== widened) widenType(ctx, base) else widened;
 }

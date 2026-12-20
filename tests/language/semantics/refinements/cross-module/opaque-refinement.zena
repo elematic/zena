@@ -1,0 +1,53 @@
+// @mode: check
+
+import {
+  SecretPort, SecretToken, defaultPort, maybeToken, mintPort, mintToken
+} from './opaque-refinement-lib.zena';
+
+type NonNegative = i32 where (self >= 0);
+
+function allowed(): i32 {
+  let p1 = defaultPort();
+  let p2 = mintPort(8080);
+  let same = p1 == p2;
+  let raw: i32 = p1 as i32;
+  let tok = mintToken('abc');
+  let rawTok: String = tok as String;
+
+  let maybe = maybeToken(true);
+  var narrowedLen = 0;
+  if (maybe is SecretToken) {
+    let t: SecretToken = maybe;
+    narrowedLen = (t as String).utf8.length;
+  }
+  let castNullable = if (maybe != null) maybe as SecretToken else tok;
+  return raw + rawTok.utf8.length + narrowedLen + (castNullable as String).utf8.length +
+      (if (same) 1 else 0);
+}
+
+function rejected(n: i32, s: String): i32 {
+  let p = defaultPort();
+
+  // Outside its declaring library, `opaque` refinements cannot be forged.
+  let forgedLit = 443 as SecretPort; // @error: Cannot cast to opaque type 'SecretPort'
+  let forgedDyn = n as SecretPort; // @error: Cannot cast to opaque type 'SecretPort'
+  let forgedStr = s as SecretToken; // @error: Cannot cast to opaque type 'SecretToken'
+  let bareLit: SecretPort = 443; // @error: Type mismatch
+
+  // Testing from an unrefined base value outside the declaring library would forge too.
+  var tested = 0;
+  if (n is SecretPort) { // @error: Cannot test for opaque type 'SecretPort'
+    tested = 1;
+  }
+  let matched = match (n) {
+    case SecretPort: 1 // @error: Cannot test for opaque type 'SecretPort'
+    case _: 0
+  };
+
+  // Nominal barrier holds outside the declaring library.
+  let asInt: i32 = p; // @error: Type mismatch
+  let asNN: NonNegative = p; // @error: Type mismatch
+
+  return (forgedLit as i32) + (forgedDyn as i32) + (forgedStr as String).utf8.length +
+      (bareLit as i32) + tested + matched + asInt + asNN;
+}

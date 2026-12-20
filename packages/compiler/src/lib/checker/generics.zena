@@ -10,8 +10,8 @@ import {
   U32Type, U64Type, U8Type, UnionType as UnionT, UnknownType, VoidType, applyTypeIntrinsic,
   inlineOf, instantiateClassType, instantiateFunctionType,
   instantiateInterfaceType, instantiateMixinType, instantiateTypeAliasType,
-  internFunctionType, isOwnershipWrapper, mentionsTypeParams, mergeRow,
-  mergeTupleRow, normalizeUnionType, ownershipHandleInner, sameInterfaceDeclaration,
+  internFunctionType, isOwnershipWrapper, isStructuralRefinement, mentionsTypeParams, mergeRow,
+  mergeTupleRow, normalizeUnionType, ownershipHandleInner, refinementBase, sameInterfaceDeclaration,
   typeContainsTypeParameter, typeToString, typesEqual, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
@@ -1072,7 +1072,13 @@ export function instantiateGenericClass(
   // HashMap();`. inferTypeArg keeps the first answer, so the
   // arguments win where both speak.
   if (expectedType != null) {
-    inferTypeArgsFromContext(selfTypeOfClass(ct), subtractNullFromType(expectedType), inferred);
+    let fromContext = new Map<TypeParameterType, Type>();
+    inferTypeArgsFromContext(selfTypeOfClass(ct), subtractNullFromType(expectedType), fromContext);
+    for (let {key, value} in fromContext) {
+      if (!inferred.has(key)) {
+        inferred[key] = value;
+      }
+    }
   }
 
   // Build typeArguments array from inferred map, applying defaults for
@@ -1274,14 +1280,15 @@ function matchingClass(source: ClassType, target: ClassType): ClassType | null {
 function inferTypeArgsPairwise(
   fromArgs: Array<Type> | null,
   toArgs: Array<Type> | null,
-  inferred: HashMap<TypeParameterType, Type>
+  inferred: HashMap<TypeParameterType, Type>,
+  ctx: CheckerContext | null = null
 ): void {
   if (fromArgs == null || toArgs == null) {
     return;
   }
   var i = 0;
   while (i < fromArgs.length && i < toArgs.length) {
-    inferTypeArg(fromArgs[i], toArgs[i], inferred);
+    inferTypeArg(fromArgs[i], toArgs[i], inferred, ctx);
     i += 1;
   }
 }
@@ -1336,20 +1343,72 @@ function unwrapConstrainedTypeParam(t: Type) {
   return current;
 }
 
-export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<TypeParameterType, Type>): void {
+/**
+ * Combine two inferred candidates for one type parameter when at least one is
+ * a structural refinement over the same base type:
+ * - `NonNegative` + `i32` (in either order) -> `i32`
+ * - `Positive` + `NonNegative` -> `NonNegative`
+ * - `Positive` + `Small` -> `i32`
+ * `distinct` and `opaque` refinements are never widened across their barrier.
+ */
+function widenMixedRefinementArg(
+  ctx: CheckerContext | null,
+  existing: Type,
+  candidate: Type
+): Type | null {
+  if (!isStructuralRefinement(existing) && !isStructuralRefinement(candidate)) {
+    return null;
+  }
+  if (typesEqual(existing, candidate)) {
+    return null;
+  }
+  let eb = refinementBase(existing);
+  let cb = refinementBase(candidate);
+  if (!typesEqual(eb, cb)) {
+    return null;
+  }
+  if (!isStructuralRefinement(existing)) {
+    return existing;
+  }
+  if (!isStructuralRefinement(candidate)) {
+    return candidate;
+  }
+  if (ctx != null) {
+    if (isAssignableTo(ctx, existing, candidate)) {
+      return candidate;
+    }
+    if (isAssignableTo(ctx, candidate, existing)) {
+      return existing;
+    }
+  }
+  return eb;
+}
+
+export function inferTypeArg(
+  paramType: Type,
+  argType: Type,
+  inferred: HashMap<TypeParameterType, Type>,
+  ctx: CheckerContext | null = null
+): void {
   match (paramType) {
     case TypeParameterType as tp: {
       // Direct type parameter — infer from arg type. A type argument
       // is storage, so an inline argument infers its boxed form.
-      if (!inferred.has(tp)) {
-        inferred[tp] = boxedFormOf(argType);
+      let candidate = boxedFormOf(argType);
+      if (let (true, existing) = inferred.get(tp)) {
+        let widened = widenMixedRefinementArg(ctx, existing, candidate);
+        if (widened != null) {
+          inferred[tp] = widened;
+        }
+      } else {
+        inferred[tp] = candidate;
       }
     }
     case ArrayType {elementType}: {
       // Array<T> against Array<i32> → infer T = i32.
       let effectiveArg = unwrapConstrainedTypeParam(argType);
       if (effectiveArg is ArrayType) {
-        inferTypeArg(elementType, effectiveArg.elementType, inferred);
+        inferTypeArg(elementType, effectiveArg.elementType, inferred, ctx);
       }
     }
     case InterfaceType as pt: {
@@ -1372,7 +1431,7 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
           let atArgs = matched.typeArguments as Array<Type>;
           var i = 0;
           while (i < ptArgs.length && i < atArgs.length) {
-            inferTypeArg(ptArgs[i], atArgs[i], inferred);
+            inferTypeArg(ptArgs[i], atArgs[i], inferred, ctx);
             i += 1;
           }
         }
@@ -1383,7 +1442,7 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
       if (pt.typeArguments != null && effectiveArg is ClassType) {
         let matched = matchingClass(effectiveArg, pt);
         if (matched != null) {
-          inferTypeArgsPairwise(pt.typeArguments, matched.typeArguments, inferred);
+          inferTypeArgsPairwise(pt.typeArguments, matched.typeArguments, inferred, ctx);
         }
       }
     }
@@ -1396,7 +1455,7 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
         case RecordT as at: {
           for (let key in pt.properties.keys()) {
             if (let (true, argField) = at.properties.get(key)) {
-              inferTypeArg(pt.properties[key], argField, inferred);
+              inferTypeArg(pt.properties[key], argField, inferred, ctx);
             }
           }
           let row = pt.row;
@@ -1452,14 +1511,14 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
       };
       if (argElems != null && pt.elementTypes.length == argElems.length) {
         for (var i = 0; i < pt.elementTypes.length; i += 1) {
-          inferTypeArg(pt.elementTypes[i], argElems[i], inferred);
+          inferTypeArg(pt.elementTypes[i], argElems[i], inferred, ctx);
         }
       }
     }
     case TupleT as pt: {
       // An inline argument converts to its boxed form, element by element.
       if (let InlineTupleT {elementTypes} = argType) {
-        inferTypeArg(paramType, new TupleT(elementTypes, null, 0), inferred);
+        inferTypeArg(paramType, new TupleT(elementTypes, null, 0), inferred, ctx);
         return;
       }
       // (T, ...R, U) against (i32, f64, bool, String) → infer T = i32,
@@ -1476,11 +1535,11 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
             return;
           }
           for (var i = 0; i < before; i += 1) {
-            inferTypeArg(pt.elementTypes[i], at.elementTypes[i], inferred);
+            inferTypeArg(pt.elementTypes[i], at.elementTypes[i], inferred, ctx);
           }
           for (var i = 0; i < after; i += 1) {
             inferTypeArg(pt.elementTypes[before + i],
-                at.elementTypes[argLength - after + i], inferred);
+                at.elementTypes[argLength - after + i], inferred, ctx);
           }
           if (row != null && !inferred.has(row)) {
             let argRow = at.row;
@@ -1520,7 +1579,7 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
       if (nonNullParam !== pt && !(nonNullParam is UnionT)) {
         let nonNullArg = subtractNullFromType(argType);
         if (!(nonNullArg is NullType) && !(nonNullArg is NeverType)) {
-          inferTypeArg(nonNullParam, nonNullArg, inferred);
+          inferTypeArg(nonNullParam, nonNullArg, inferred, ctx);
         }
         return;
       }
@@ -1538,7 +1597,7 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
         }
         let paramMember = tupleWithSameTag(pt.types, argMember);
         if (paramMember != null) {
-          inferTypeArg(paramMember, argMember, inferred);
+          inferTypeArg(paramMember, argMember, inferred, ctx);
         } else {
           let argBoolElems = match (argMember) {
             case InlineTupleT {elementTypes}:
@@ -1558,7 +1617,7 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
                   candElems[0] is BoolLiteralType) {
                 for (var bi = 1; bi < candElems.length; bi += 1) {
                   if (!(candElems[bi] is HoleType)) {
-                    inferTypeArg(candElems[bi], argBoolElems[bi], inferred);
+                    inferTypeArg(candElems[bi], argBoolElems[bi], inferred, ctx);
                   }
                 }
               }
@@ -1569,7 +1628,7 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
                   candidate is InlineTupleT || candidate is TypeParameterType) {
                 continue;
               }
-              inferTypeArg(candidate, argMember, inferred);
+              inferTypeArg(candidate, argMember, inferred, ctx);
             }
           }
         }
@@ -1580,10 +1639,10 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
       if (argType is FunctionType) {
         var i = 0;
         while (i < pt.parameters.length && i < argType.parameters.length) {
-          inferTypeArg(pt.parameters[i], argType.parameters[i], inferred);
+          inferTypeArg(pt.parameters[i], argType.parameters[i], inferred, ctx);
           i += 1;
         }
-        inferTypeArg(pt.returnType, argType.returnType, inferred);
+        inferTypeArg(pt.returnType, argType.returnType, inferred, ctx);
       }
     }
     case TypeAliasType as pt: {
@@ -1610,7 +1669,7 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
             let atArgs = argType.typeArguments as Array<Type>;
             var i = 0;
             while (i < ptArgs.length && i < atArgs.length) {
-              inferTypeArg(ptArgs[i], atArgs[i], inferred);
+              inferTypeArg(ptArgs[i], atArgs[i], inferred, ctx);
               i += 1;
             }
           }
@@ -1643,10 +1702,10 @@ export function tryInstantiateGenericFunction(
       let inferred = new Map<TypeParameterType, Type>();
       var pIdx = 0;
       while (pIdx < source.parameters.length && pIdx < target.parameters.length) {
-        inferTypeArg(source.parameters[pIdx], target.parameters[pIdx], inferred);
+        inferTypeArg(source.parameters[pIdx], target.parameters[pIdx], inferred, ctx);
         pIdx += 1;
       }
-      inferTypeArg(source.returnType, target.returnType, inferred);
+      inferTypeArg(source.returnType, target.returnType, inferred, ctx);
       let typeArgs = new Array<Type>();
       for (let tp in tps) {
         if (let (true, t) = inferred.get(tp)) {
@@ -1774,7 +1833,7 @@ function inferConstructorTypeArgs(
       deferred.push(ai);
     } else {
       let argType = checkExpression(ctx, args[ai], null);
-      inferTypeArg(params[ai], inferredArgumentType(argType), inferred);
+      inferTypeArg(params[ai], inferredArgumentType(argType), inferred, ctx);
     }
     ai += 1;
   }
@@ -1794,7 +1853,7 @@ function inferConstructorTypeArgs(
     if (unsolved.length > 0) { ctx.pushInferenceTypeParams(unsolved); }
     let argType = checkExpression(ctx, args[idx], partialParam);
     if (unsolved.length > 0) { ctx.popInferenceTypeParams(); }
-    inferTypeArg(params[idx], inferredArgumentType(argType), inferred);
+    inferTypeArg(params[idx], inferredArgumentType(argType), inferred, ctx);
   }
 }
 
@@ -1831,7 +1890,13 @@ export function instantiateGenericInterface(
   // `let m: HashMap<String, i32> = new Map();` — through the interface
   // itself or one it extends. The arguments win where both speak.
   if (expectedType != null) {
-    inferTypeArgsFromContext(selfTypeOfInterface(it) as Type, subtractNullFromType(expectedType), inferred);
+    let fromContext = new Map<TypeParameterType, Type>();
+    inferTypeArgsFromContext(selfTypeOfInterface(it) as Type, subtractNullFromType(expectedType), fromContext);
+    for (let {key, value} in fromContext) {
+      if (!inferred.has(key)) {
+        inferred[key] = value;
+      }
+    }
   }
 
   let typeArgs = resolveInferredTypeArguments(typeParams, inferred);

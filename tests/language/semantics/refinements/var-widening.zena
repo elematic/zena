@@ -1,0 +1,117 @@
+// @mode: check
+
+// Unannotated `var` initialized from a structural refinement widens its
+// assignable type to the base type while tracking the initial refinement fact
+// in flow. `let`, explicit `var` annotations, and `distinct` refinements stay
+// narrowed.
+
+type NonNegative = i32 where (self >= 0);
+type Positive = i32 where (self > 0);
+type Even = Positive where (self % 2 == 0);
+distinct type Port = i32 where (self > 0 && self < 65536);
+type HighPort = Port where ((self as i32) >= 1024);
+
+function takesNonNeg(n: NonNegative): i32 { return n; }
+function takesPos(p: Positive): i32 { return p; }
+function takesPort(p: Port): i32 { return p as i32; }
+
+class Counter {
+  var count = 0 as NonNegative;
+  let fixed = 1 as Positive;
+  var port = 80 as Port;
+
+  bump(): i32 {
+    this.count += 1;
+    this.count = -1;
+    return this.count + takesPos(this.fixed) + takesPort(this.port);
+  }
+
+  badPort(): void {
+    this.port = 80; // @error: Type mismatch
+  }
+}
+
+function accepted(nn: NonNegative, p: Positive, q: Positive, e: Even, port: Port, hp: HighPort): i32 {
+  // Unannotated `var` widens assignable type to `i32` so arithmetic works.
+  var i = nn;
+  let beforeMut: NonNegative = i;
+  i += 1;
+  i -= 10;
+  i = -5;
+
+  // Chained structural refinement widens all the way to `i32`.
+  var ev = e;
+  let beforeEv: Even = ev;
+  ev += 3;
+
+  // Reassigning with another `Positive` preserves flow refinement, even across a loop.
+  var best = p;
+  best = q;
+  for (let k in 0..3) {
+    if (k == 1) {
+      best = q;
+    }
+  }
+  let stillPos: Positive = best;
+
+  // `let` keeps the structural refinement type.
+  let kept = nn;
+  let keptCheck: NonNegative = kept;
+
+  // `distinct` refinement never widens across the `distinct` barrier.
+  var curPort = port;
+  curPort = 443 as Port;
+  let portCheck: Port = curPort;
+
+  // Structural refinement over `distinct` widens to `Port`, stopping at `distinct`.
+  var somePort = hp;
+  let beforeHp: HighPort = somePort;
+  somePort = port;
+  let widenedPort: Port = somePort;
+
+  let c = new Counter();
+  return beforeMut + i + beforeEv + ev + stillPos + keptCheck +
+      takesPort(portCheck) + (beforeHp as i32) + takesPort(widenedPort) + c.bump();
+}
+
+function rejected(nn: NonNegative, p: Positive, port: Port, hp: HighPort, flag: boolean): void {
+  // After mutation with a plain `i32`, the refinement fact is gone.
+  var i = nn;
+  i += 1;
+  let afterMut: NonNegative = i; // @error: Type mismatch
+
+  // Explicit `var` annotation locks the assignable type.
+  var locked: NonNegative = nn;
+  locked += 1; // @error: Type mismatch
+  locked = -1; // @error: -1 is not of type 'NonNegative'
+
+  // `distinct` refinement never widens to `i32`.
+  var pVar = port;
+  pVar = 80; // @error: Type mismatch
+  let badAdd = pVar + 1; // @error: operator '+'
+
+  // Structural refinement over `distinct` widens to `Port`, NOT `i32`.
+  var hpVar = hp;
+  hpVar = 80; // @error: Type mismatch
+
+  // Soundness: closure cannot read widened `var` as refined.
+  var captured = p;
+  let later = () => takesPos(captured); // @error: Type mismatch
+  captured = -1;
+
+  // Soundness: loop mutation clears refinement fact both inside and after the loop.
+  var loopVar = p;
+  var total = 0;
+  for (let k in 0..3) {
+    total += takesPos(loopVar); // @error: Type mismatch
+    loopVar -= 1;
+  }
+  let afterLoop: Positive = loopVar; // @error: Type mismatch
+
+  // Soundness: conditional mutation with `i32` joins to `i32`.
+  var branched = p;
+  if (flag) {
+    branched = -1;
+  }
+  let afterBranch: Positive = branched; // @error: Type mismatch
+}

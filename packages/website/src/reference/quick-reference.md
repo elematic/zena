@@ -1248,11 +1248,20 @@ and narrows.
 
 ```zena
 type Positive = i32 where (self > 0);
+type NonNegative = i32 where (self >= 0);
 
-let p: Positive = 5;   // ✅ the condition is evaluated for the literal
-let z: Positive = 0;   // ❌ Error: 0 is not of type 'Positive'
+let p: Positive = 5;    // ✅ the condition is evaluated for the literal
+let z: Positive = 0;    // ❌ Error: 0 is not of type 'Positive'
+let nn: NonNegative = p; // ✅ plain `where` refinements are structural
 
-let n: i32 = p + 1;    // a Positive is an i32; operators give i32
+let n: i32 = p + 1;     // a Positive is an i32; operators give i32
+var count = p;          // unannotated `var` widens assignable type to i32
+count += 1;             // ✅
+
+// Use `distinct` or `opaque` on a refinement for a nominal domain barrier.
+distinct type Port = i32 where (self > 0 && self < 65536);
+let http: Port = 80 as Port; // ✅ checked at compile time for literals
+let raw: i32 = http as i32;  // explicit unwrap across the distinct barrier
 
 function check(n: i32): Positive {
   return n as Positive; // throws ContractError when n <= 0
