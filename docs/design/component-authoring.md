@@ -230,7 +230,7 @@ same ownership rules:
 | Export position                    | Zena type   | `ResourceTable<R>` transition                                                            |
 | ---------------------------------- | ----------- | ---------------------------------------------------------------------------------------- |
 | Constructor or `-> own<R>`         | `Own<R>`    | Moves into `ResourceTable<R>` via `insert(value)`; no Zena alias remains                 |
-| Method `self` or `borrow<R>` param | `Borrow<R>` | Loaned via `withBorrow(rep, ...)`; cannot escape into fields, arrays, or closures        |
+| Method `self` or `borrow<R>` param | `Borrow<R>` | Loaned via `borrow(rep, ...)`; cannot escape into fields, arrays, or closures            |
 | `own<R>` param                     | `Own<R>`    | Removed from `ResourceTable<R>` via `take(rep)`; must be moved or dropped                |
 | Host drop (`__dtor`)               | —           | Removed via `tryTake(rep)` and disposed, running `[Disposable.dispose](this: Own<this>)` |
 

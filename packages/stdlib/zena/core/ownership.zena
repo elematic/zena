@@ -333,62 +333,60 @@ export function adopt<T extends Resource>(value: Unmanaged<T>): Own<T> {
 }
 
 /**
- * A handle table that takes ownership of `resource class` instances and loans
- * them out as `Borrow<T>` by integer slot id, encapsulating `Unmanaged<T>`
- * internally.
+ * An unrestricted wrapper that holds a `resource class` instance, lends it
+ * out as `Borrow<T>`, and returns `Own<T>` once via `take` / `tryTake`,
+ * encapsulating `Unmanaged<T>` internally.
  *
- * `insert` consumes `Own<T>` and stores it disowned in a reusable slot.
- * `withBorrow` loans a `Borrow<T>` for the duration of a callback without
- * mutating lifecycle state, so aliased or concurrent borrows of the same slot
- * succeed. `take` and `tryTake` remove the entry and return `Own<T>` back to
- * the affine regime.
+ * Construction consumes `Own<T>` and disowns it. `borrow` loans `Borrow<T>`
+ * for the duration of a callback without mutating lifecycle state, so aliased
+ * or concurrent borrows of the same cell succeed. `take` and `tryTake` clear
+ * the cell and return `Own<T>` back to the affine regime. Disposing the cell
+ * while it still holds a resource adopts and releases it.
  */
-export final class ResourceTable<T extends Resource> {
-  #entries = new GrowableArray<Unmanaged<T> | null>();
-  #free = new GrowableArray<i32>();
+export final class ResourceCell<T extends Resource> implements Disposable {
+  var #value: Unmanaged<T> | null;
 
-  /** Whether slot `id` currently holds a resource. */
-  has(id: i32): boolean {
-    return id >= 0 && id < this.#entries.length && this.#entries[id] != null;
-  }
+  new(value: Own<T>) : #value = disown(value);
 
-  /** Consumes `value` into a reusable slot and returns its integer id. */
-  insert(value: Own<T>): i32 {
-    let raw = disown(value);
-    if (this.#free.length > 0) {
-      let id = this.#free.pop();
-      this.#entries[id] = raw;
-      return id;
+  /** Whether this cell currently holds a resource. */
+  hasValue: boolean {
+    get {
+      return this.#value != null;
     }
-    this.#entries.push(raw);
-    return this.#entries.length - 1;
   }
 
-  /** Borrows the resource in slot `id` for the duration of `fn`. */
-  withBorrow<scoped R>(id: i32, fn: (borrowed: Borrow<T>) => R): R
-    requires (this.has(id))
+  /** Borrows the held resource for the duration of `fn`. */
+  borrow<scoped R>(fn: (borrowed: Borrow<T>) => R): R
+    requires (this.hasValue)
   {
-    let raw = this.#entries[id] as Unmanaged<T>;
-    requireState(raw as Borrow<Resource>, ResourceState.Disowned, "withBorrow");
+    let raw = this.#value as Unmanaged<T>;
+    requireState(raw as Borrow<Resource>, ResourceState.Disowned, "borrow");
     return fn(raw as Borrow<T>);
   }
 
-  /** Removes and returns the resource in slot `id` as `Own<T>`. */
-  take(id: i32): Own<T>
-    requires (this.has(id))
+  /** Removes and returns the held resource as `Own<T>`. */
+  take(): Own<T>
+    requires (this.hasValue)
   {
-    let raw = this.#entries[id] as Unmanaged<T>;
-    this.#entries[id] = null;
-    this.#free.push(id);
+    let raw = this.#value as Unmanaged<T>;
+    this.#value = null;
     return adopt(raw);
   }
 
-  /** Removes and returns the resource in slot `id`, or `none` if empty. */
-  tryTake(id: i32): Option<Own<T>> {
-    if (!this.has(id)) {
+  /** Removes and returns the held resource, or `none` if already taken. */
+  tryTake(): Option<Own<T>> {
+    if (!this.hasValue) {
       return none;
     }
-    return some(this.take(id));
+    return some(this.take());
+  }
+
+  [Disposable.dispose](): void {
+    let raw = this.#value;
+    if (raw != null) {
+      this.#value = null;
+      let _ = adopt(raw);
+    }
   }
 }
 

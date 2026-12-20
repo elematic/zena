@@ -58,8 +58,7 @@
 import { Future } from 'zena:async';
 import { getEnv } from 'zena:cli';
 import {
-  Disposable, Option, Own, Resource, Result, Unmanaged, adopt, disown, none,
-  some,
+  Disposable, Option, Own, Resource, ResourceCell, Result, none, some,
 } from 'zena:core';
 import { Duration } from 'zena:time';
 import {
@@ -70,34 +69,8 @@ import {
 export { Binding } from 'zena:host/extensions';
 
 /**
- * An opaque handle wrapping an exported plugin `resource class` instance
- * while an extension load is in flight. Construct one with `plugin(value)`,
- * which consumes `Own<T>` so the caller retains no alias after passing it to
- * `loadExtension`.
- */
-export interface PluginHandle extends Disposable {}
-
-/**
- * Typed carrier for a plugin `resource class` instance. Used by compiler-
- * generated plugin `create` statics to reclaim `Own<T>` via `take()`.
- */
-final class TypedPlugin<T extends Resource> implements PluginHandle {
-  var value: Unmanaged<T> | null;
-
-  new(value: Own<T>) : value = disown(value);
-
-  [Disposable.dispose](): void {
-    let v = this.value;
-    if (v != null) {
-      this.value = null;
-      let _ = adopt(v);
-    }
-  }
-}
-
-/**
  * Claims and returns the plugin `resource class` registered under `token`,
- * verifying it is a `TypedPlugin<T>`. For compiler-generated plugin `create`
+ * verifying it is a `ResourceCell<T>`. For compiler-generated plugin `create`
  * statics, not for user programs.
  */
 export function takePlugin<T extends Resource>(
@@ -105,13 +78,11 @@ export function takePlugin<T extends Resource>(
   expected: String,
 ): Own<T> {
   let object = claimPlugin(token);
-  if (object is TypedPlugin<T>) {
-    let v = object.value;
-    if (v == null) {
-      throw new Error('zena:extensions: plugin object was already claimed');
+  if (object is ResourceCell<T>) {
+    if (let (true, value) = object.tryTake()) {
+      return value;
     }
-    object.value = null;
-    return adopt(v);
+    throw new Error('zena:extensions: plugin object was already claimed');
   }
   throw new Error(if (object == null)
     `no plugin object was registered under token ${token}`
@@ -119,11 +90,11 @@ export function takePlugin<T extends Resource>(
 }
 
 /**
- * Wraps an exported plugin `resource class` instance for `LoadOptions.plugin`,
- * consuming the caller's `Own<T>`.
+ * Wraps an exported plugin `resource class` instance in a `ResourceCell<T>`
+ * for `LoadOptions.plugin`, consuming the caller's `Own<T>`.
  */
-export function plugin<T extends Resource>(value: Own<T>): PluginHandle {
-  return new TypedPlugin<T>(value);
+export function plugin<T extends Resource>(value: Own<T>): ResourceCell<T> {
+  return new ResourceCell<T>(value);
 }
 
 /** The limits an extension runs under. Every field is optional. */
@@ -147,12 +118,12 @@ export type LoadOptions = {
    */
   debug?: boolean,
   /**
-   * This program's object for the extension: a `PluginHandle` produced by
-   * `plugin(new MyPlugin(...))` for the resource class behind `kind`, which
-   * the host asks for the object serving each interface the extension imports
-   * from this program. A load that serves the extension anything needs one.
+   * This program's object for the extension: a `ResourceCell` (or `plugin(new
+   * MyPlugin(...))`) wrapping the resource class behind `kind`, which the host
+   * asks for the object serving each interface the extension imports from this
+   * program. A load that serves the extension anything needs one.
    */
-  plugin?: PluginHandle,
+  plugin?: Disposable,
   /**
    * The plugin kind: the name of the resource this program exports for
    * `plugin`'s class, which is also the name of the world the extension
@@ -227,7 +198,7 @@ function configure(options: LoadOptions) {
  * for each through its kind's `create`, which the compiler writes for
  * the kind's class and which calls `claimPlugin`.
  */
-let pending = new Map<u32, PluginHandle>();
+let pending = new Map<u32, Disposable>();
 var nextToken = 1 as u32;
 
 /**
@@ -235,7 +206,7 @@ var nextToken = 1 as u32;
  * the registry; null when none is. For the `create` static the compiler
  * generates for a plugin kind, not for programs.
  */
-export function claimPlugin(token: u32): PluginHandle | null {
+export function claimPlugin(token: u32): Disposable | null {
   if (!pending.has(token)) {
     return null;
   }
@@ -246,10 +217,7 @@ export function claimPlugin(token: u32): PluginHandle | null {
 
 function dropPendingPlugin(ref: Option<PluginRef>) {
   if (let (true, r) = ref) {
-    let unclaimed = claimPlugin(r.token);
-    if (unclaimed != null) {
-      unclaimed.[Disposable.dispose]();
-    }
+    claimPlugin(r.token)?.[Disposable.dispose]();
   }
 }
 
@@ -268,13 +236,6 @@ function pluginOf(options: LoadOptions): Option<PluginRef> {
     throw new Error(`zena:extensions: plugin kind ${kind} without a plugin object`);
   }
   return none;
-}
-
-function extensionOf(loaded: Result<u32, String>): Result<Extension, String> {
-  if (loaded is (true, u32)) {
-    return (true, new Extension(loaded[1]));
-  }
-  return (false, (loaded as (false, String))[1]);
 }
 
 /**
@@ -303,11 +264,13 @@ export async function loadExtension(
     list.push(binding);
   }
   let ref = pluginOf(options);
-  let outcome = await load(path, list, configure(options), ref);
-  if (outcome is (false, String)) {
-    dropPendingPlugin(ref);
-  }
-  return extensionOf(outcome);
+  return match (await load(path, list, configure(options), ref)) {
+    case (true, let handle): (true, new Extension(handle))
+    case (false, let err): {
+      dropPendingPlugin(ref);
+      (false, err)
+    }
+  };
 }
 
 /**
@@ -321,11 +284,13 @@ export async function loadTrustedExtension(
   options: LoadOptions = {},
 ): Future<Result<Extension, String>> {
   let ref = pluginOf(options);
-  let outcome = await loadTrusted(path, configure(options), ref);
-  if (outcome is (false, String)) {
-    dropPendingPlugin(ref);
-  }
-  return extensionOf(outcome);
+  return match (await loadTrusted(path, configure(options), ref)) {
+    case (true, let handle): (true, new Extension(handle))
+    case (false, let err): {
+      dropPendingPlugin(ref);
+      (false, err)
+    }
+  };
 }
 
 /**

@@ -1,9 +1,9 @@
 // @mode: check
 
-// A resource class is defined by holding something the GC cannot reclaim, so
-// it always has a release action. `resource` is itself the Disposable
-// conformance — no `implements Disposable` clause — but the member must exist.
-// See docs/design/ownership.md §Resource.
+// A concrete `resource class` without an explicit `[Disposable.dispose]` gets
+// a default no-op release (marking the resource dropped and releasing any `Own`
+// fields). When a resource class writes `[Disposable.dispose]` explicitly, it
+// must take a consuming receiver `this: Own<this>`.
 
 import { Own, Disposable } from 'zena:core';
 
@@ -15,11 +15,13 @@ resource class Descriptor {
 
 let usesIt = (d: Own<Descriptor>): void => {};
 
-// @error: must define
-resource class Leaky {
+// No explicit dispose needed — the compiler synthesizes a default release.
+resource class DefaultDispose {
   #handle: i32;
   new(handle: i32) : #handle = handle;
 }
+
+let usesDefault = (d: Own<DefaultDispose>): void => {};
 
 // Releasing ends the resource's life, so it takes the owner rather than a
 // borrow. That is part of the `resource class` contract rather than of

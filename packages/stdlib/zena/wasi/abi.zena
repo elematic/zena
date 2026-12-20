@@ -22,7 +22,15 @@
  */
 
 import { Memory, defaultAllocator } from 'zena:memory';
-import { Encoding, newByteArray } from 'zena:core';
+import {
+  Borrow,
+  Encoding,
+  Option,
+  Own,
+  Resource,
+  ResourceCell,
+  newByteArray,
+} from 'zena:core';
 
 let mem = Memory.default;
 
@@ -446,5 +454,59 @@ export function stagedMark(): i32 {
 export function releaseStagedFrom(mark: i32): void {
   while (stagedPtrs.length > mark) {
     defaultAllocator.free(stagedPtrs.pop());
+  }
+}
+
+/**
+ * A handle table backing a synthesized WIT exported resource: stores
+ * `resource class` instances in `ResourceCell<T>` slots addressed by reusable
+ * integer representation IDs for the Canonical ABI (`resource.new`,
+ * `resource.rep`, and `__dtor`).
+ */
+export final class ResourceTable<T extends Resource> {
+  #entries = new GrowableArray<ResourceCell<T> | null>();
+  #free = new GrowableArray<i32>();
+
+  /** Whether slot `id` currently holds a resource. */
+  has(id: i32): boolean {
+    return id >= 0 && id < this.#entries.length && this.#entries[id] != null;
+  }
+
+  /** Consumes `value` into a reusable slot and returns its integer id. */
+  insert(value: Own<T>): i32 {
+    let cell = new ResourceCell<T>(value);
+    if (this.#free.length > 0) {
+      let id = this.#free.pop();
+      this.#entries[id] = cell;
+      return id;
+    }
+    this.#entries.push(cell);
+    return this.#entries.length - 1;
+  }
+
+  /** Borrows the resource in slot `id` for the duration of `fn`. */
+  borrow<scoped R>(id: i32, fn: (borrowed: Borrow<T>) => R): R
+    requires (this.has(id))
+  {
+    let cell = this.#entries[id] as ResourceCell<T>;
+    return cell.borrow(fn);
+  }
+
+  /** Removes and returns the resource in slot `id` as `Own<T>`. */
+  take(id: i32): Own<T>
+    requires (this.has(id))
+  {
+    let cell = this.#entries[id] as ResourceCell<T>;
+    this.#entries[id] = null;
+    this.#free.push(id);
+    return cell.take();
+  }
+
+  /** Removes and returns the resource in slot `id`, or `none` if empty. */
+  tryTake(id: i32): Option<Own<T>> {
+    if (!this.has(id)) {
+      return none;
+    }
+    return some(this.take(id));
   }
 }

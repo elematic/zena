@@ -534,11 +534,12 @@ every position that names it spells a handle:
 
 Exported (program-provided) WIT resources are also required to be `resource
 class`es (#1749). Their synthesized representation tables in
-`.component-entry.zena` use `ResourceTable<R>` from `zena:core` (which
-encapsulates `Unmanaged<R>` internally): constructors and `own<r>` results
-insert `Own<R>`, methods and `borrow<r>` parameters borrow via
-`ResourceTable.withBorrow`, `own<r>` parameters reclaim `Own<R>` via `take`,
-and `<resource>__dtor` removes and disposes via `tryTake`.
+`.component-entry.zena` use `ResourceTable<R>` from `zena:wasi` (backed by
+`ResourceCell<R>` from `zena:core`, which encapsulates `Unmanaged<R>`
+internally): constructors and `own<r>` results insert `Own<R>`, methods and
+`borrow<r>` parameters borrow via `ResourceTable.borrow`, `own<r>` parameters
+reclaim `Own<R>` via `take`, and `<resource>__dtor` removes and disposes via
+`tryTake`.
 
 The aggregate row is forced: a record, variant, or list member may not carry an
 affine `Own<R>` or second-class `Borrow<R>`, and `Array<Own<R>>` waits on

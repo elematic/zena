@@ -2850,60 +2850,48 @@ export function checkClassBodies(
       }
     }
   }
-  if (ownAffineFields > 0 && !sawOwnDispose) {
-    if (classType.members.has(":dispose")) {
-      // An inherited dispose releases only the superclass's state, and
-      // an override does not chain to it automatically, so how the two
-      // compose is the subclass's decision. Requiring the override
-      // keeps that decision written down.
-      ctx.error(
-        "Resource class '" + className + "' holds owner fields but " +
-        "inherits ':dispose' from a superclass. Declare an override " +
-        "(its body may be empty) so the fields release after it.",
-        DiagnosticCode.IncompatibleTypes,
-        cd.loc
-      );
-    } else {
-      // The fields ARE the release action: synthesize the `:dispose`
-      // the resource contract asks for. Lowering emits the field glue
-      // as its whole body, so holding owners needs no ceremony.
-      let dt = new FunctionType(new Array<Type>(), new VoidType(), new FunctionDeclInfo(new Array<String>()));
-      let dm = new MethodInfo(dt);
-      dm.receiverKind = ReceiverKind.Owning;
-      classType.members[":dispose"] = dm;
-      classType.hasSyntheticRelease = true;
-    }
+  if (ownAffineFields > 0 && !sawOwnDispose && classType.members.has(":dispose")) {
+    // An inherited dispose releases only the superclass's state, and
+    // an override does not chain to it automatically, so how the two
+    // compose is the subclass's decision. Requiring the override
+    // keeps that decision written down.
+    ctx.error(
+      "Resource class '" + className + "' holds owner fields but " +
+      "inherits ':dispose' from a superclass. Declare an override " +
+      "(its body may be empty) so the fields release after it.",
+      DiagnosticCode.IncompatibleTypes,
+      cd.loc
+    );
+  } else if (cd.isResource && !sawOwnDispose && !classType.members.has(":dispose") &&
+      (!cd.isAbstract || ownAffineFields > 0)) {
+    // Synthesize the default `:dispose` for any concrete resource class
+    // (or abstract one holding owner fields) that neither writes nor
+    // inherits one. Lowering emits `emitMarkDropped` plus field release
+    // glue when owner fields are present.
+    let dt = new FunctionType(new Array<Type>(), new VoidType(), new FunctionDeclInfo(new Array<String>()));
+    let dm = new MethodInfo(dt);
+    dm.receiverKind = ReceiverKind.Owning;
+    classType.members[":dispose"] = dm;
+    classType.hasSyntheticRelease = true;
   }
 
-  if (cd.isResource && !cd.isAbstract) {
-    if (!classType.members.has(":dispose")) {
-      ctx.error(
-        "Resource class '" + className + "' must define " +
-        "'[Disposable.dispose](this: Own<this>): void'. " +
-        "A resource class always has a release action; a class that needs uniqueness " +
-        "but has nothing to release should be an ordinary class used as 'Own<" +
-        className + ">'.",
-        DiagnosticCode.AbstractMethodNotImplemented,
-        cd.loc
-      );
-    } else {
-      // Release ends the object's life, so it takes the owner rather than a
-      // borrow. That is the resource-class contract rather than
-      // `Disposable`'s: an ordinary disposable is aliasable and has no owner
-      // to consume, so one interface signature cannot serve both. See
-      // ownership.md §"Release consumes its receiver".
-      let disposeMember = classType.members[":dispose"];
-      if (disposeMember is MethodInfo) {
-        if (disposeMember.receiverKind != ReceiverKind.Invalid &&
-            !disposeMember.consumesReceiver()) {
-          ctx.error(
-            "Resource class '" + className + "' releases through a borrowing receiver. " +
-            "Releasing ends the resource's life, so it takes the owner: write " +
-            "'[Disposable.dispose](this: Own<this>): void'.",
-            DiagnosticCode.IncompatibleTypes,
-            cd.loc
-          );
-        }
+  if (cd.isResource && !cd.isAbstract && classType.members.has(":dispose")) {
+    // Release ends the object's life, so it takes the owner rather than a
+    // borrow. That is the resource-class contract rather than
+    // `Disposable`'s: an ordinary disposable is aliasable and has no owner
+    // to consume, so one interface signature cannot serve both. See
+    // ownership.md §"Release consumes its receiver".
+    let disposeMember = classType.members[":dispose"];
+    if (disposeMember is MethodInfo) {
+      if (disposeMember.receiverKind != ReceiverKind.Invalid &&
+          !disposeMember.consumesReceiver()) {
+        ctx.error(
+          "Resource class '" + className + "' releases through a borrowing receiver. " +
+          "Releasing ends the resource's life, so it takes the owner: write " +
+          "'[Disposable.dispose](this: Own<this>): void'.",
+          DiagnosticCode.IncompatibleTypes,
+          cd.loc
+        );
       }
     }
   }

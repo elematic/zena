@@ -520,12 +520,12 @@ export type LoadOptions = {
   memoryLimit?: i64,
   callTimeout?: Duration,
   debug?: boolean,
-  /** The program's plugin resource handle (`plugin(new MyPlugin(...))`), and its kind. */
-  plugin?: PluginHandle,
+  /** The program's plugin resource wrapped in a `ResourceCell` (e.g. `plugin(new MyPlugin(...))`), and its kind. */
+  plugin?: Disposable,
   kind?: String,
 };
 
-export function plugin<T extends Resource>(value: Own<T>): PluginHandle;
+export function plugin<T extends Resource>(value: Own<T>): ResourceCell<T>;
 
 /** A loaded extension; `handle` is what `attach` takes. */
 export final class Extension implements Disposable {
