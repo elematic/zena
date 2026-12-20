@@ -16,7 +16,7 @@ function isPort(n: i32): boolean {
   return n > 0 && n < 65536;
 }
 
-static type Port = i32 where (isPort(self));
+type Port = i32 where (isPort(self));
 
 function listen(port: i32) static requires (isPort(port)) { ... }
 ```
@@ -322,15 +322,17 @@ is under [Open questions](#open-questions).
 
 ### Across packages
 
-A function in another package is inferred like any other, from its
-body. So a `static` clause or a proof in one package can come to
-depend on a body in another, and a release of that package that adds a
-log line or a cache to the body breaks the first package's build, with
-an error that points into the dependency.
+Under the rule that only contracts cross a package boundary
+([checks-and-proofs.md](./checks-and-proofs.md#packages)), purity
+inference stays within a single package. A function in another package
+called from a `static` clause must declare `readonly` in its signature
+rather than having the compiler peek into the dependency's body.
 
-That instability is accepted for now, while the
-verifier is being built. Two ways to remove it later are under
-[Open questions](#open-questions).
+Today's compiler still infers cross-package purity from dependency
+bodies while the verifier is being built; switching cross-package
+callers to require `readonly` removes the body-peeking instability
+where an internal change in a dependency (such as adding a log line or
+cache) breaks a consumer's build.
 
 ### The hover
 

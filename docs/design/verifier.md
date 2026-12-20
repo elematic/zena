@@ -1541,9 +1541,12 @@ kinds every clause has:
 - `static assert (c);` is proved, and a release build does not run it.
 
 After any of them the verifier assumes `c`, by the rule under
-[Assumptions](#assumptions). A `static assert` is the simplest way to
-help the solver: it splits one hard obligation into two easier ones,
-and when a proof fails it shows which half failed.
+[Assumptions](#assumptions). A `static assert` serves two purposes:
+it splits one hard solver obligation into two easier ones, and once
+proved it supplies `c` as a fact to the specified flow rules and value
+analysis below it ([value-analysis.md](./value-analysis.md)), letting
+complex arithmetic satisfy refinement types without a run-time `as`
+cast.
 
 ```zena
 function midpoint(lo: i32, hi: i32): i32
@@ -1807,12 +1810,14 @@ at the first that proves it:
 1. **The evaluator** of pure-functions.md runs a condition whose
    operands are all known at compile time. It needs no lowering, and
    answers true or false.
-2. **Interval analysis** proves facts about the range of an integer in
-   one pass over a function. It answers "proved" or nothing.
+2. **Value analysis** ([value-analysis.md](./value-analysis.md))
+   proves facts along control flow in one pass over open ZIR using
+   fixed rules (ranges, Pentagons ordering, short-circuit tests and
+   pure-call congruence). It answers "proved" or nothing.
 3. **The solver** decides the rest, and is the only one that produces a
    counterexample.
 
-### Interval analysis
+### Value analysis (interval and relational analysis)
 
 The analysis computes, for each integer value in a function's ZIR, a
 range the value always lies in:
@@ -2060,20 +2065,30 @@ It does not attempt unmarked clauses: the program checks them, so what
 follows them supposes them already, and whether one could fail is
 `zena check --verify`'s to report.
 
-### `zena check --verify`
+### `zena check`, `zena build` and `--verify`
 
-`zena check --verify` is what a package's author and its CI run. It covers
-more than a build does: every clause, and code no program reaches yet.
+Verification shares one pipeline and one cache with `zena check` and
+`zena build` ([checks-and-proofs.md](./checks-and-proofs.md#commands)):
 
-|                       | proves                                                                      | fails when                                                                   |
-| --------------------- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| a build               | each `static` condition of what it compiles, and the `debug` clauses it can | a `static` condition is not proved                                           |
-| `zena check --verify` | every clause of what it is given, unmarked and `debug` ones included        | a `static` condition is not proved, or a clause of any kind is shown to fail |
+|                          | `zena check`                                   | `zena check --verify`        | `zena build`                                   | `zena build --verify`        | `... --trust-static`                |
+| :----------------------- | :--------------------------------------------- | :--------------------------- | :--------------------------------------------- | :--------------------------- | :---------------------------------- |
+| What is compiled         | One package, from its public API               | The same                     | One program, from its entry                    | The same                     | Same as the base command            |
+| What the solver is asked | `static` clauses with no cached/recorded proof | Every clause and cast        | `static` clauses with no cached/recorded proof | Every clause the program has | Nothing (prints unproved `static`s) |
+| Fails when               | A `static` clause is not proved                | Also when a clause is broken | A `static` clause is not proved                | Also when a clause is broken | Type or flow-rule errors only       |
 
+- **`--verify=strict` (SPARK Silver)** tightens `--verify` into a
+  zero-runtime-error gate: verification fails if any unmarked
+  `requires` call, explicit `as` cast, or trap in the package remains
+  unproved, without changing language semantics for casual consumers.
+- **`--verify --replay`** ignores shipped dependency proof records and
+  re-runs the solver on them to confirm.
+- **`--trust-static` (name open)** skips the solver on uncached
+  `static` clauses during rapid local iteration and prints the skipped
+  obligations.
 - `zena check --verify <paths>` verifies every function of the named
-  libraries, reached or not;
-- `zena check --verify` with no paths verifies the package it is run in, from
-  its public API ([A verified package](#a-verified-package)).
+  libraries, reached or not; with no paths it verifies the package
+  from its public API ([A verified package](#a-verified-package)) and
+  writes the package's proof record.
 
 Both forms exist. A function with no body in a compile of libraries is
 reported as not verified: a mixin's method, an interface's constructor,
@@ -2346,13 +2361,18 @@ which runs to the limit. The limit counts the solver's conflicts, not
 time, so a build gives the same answer on a slow machine as on a fast
 one.
 
-**The cache.** A proof is kept in the compile cache under a key made
-from what it depends on: the function's ZIR, the clauses and write
-bounds of what it calls, the compiler's version and the limit. An edit
-to one function proves that function again, and its callers only when
-its clauses or what it writes changed. A condition that was not proved
-is kept too, with its report, so a second build does not run the
-solver to its limit again.
+**The local cache and published proof records.** On one machine, a
+proof is kept in the compile cache under a key made from what it
+depends on: the function's open ZIR, the clauses and write bounds of
+what it calls, the compiler's version and the limit. An edit to one
+function proves that function again, and its callers only when its
+clauses or what it writes changed. A condition that was not proved is
+kept too, with its report, so a second build does not run the solver
+to its limit again. Published proof records shipped with a package
+instead key verdicts on **source and semantic hashes**, storing the
+compiler version and solver limit as metadata so compiler upgrades do
+not invalidate dependency proof records
+([library-proofs.md](./library-proofs.md#published-proof-records)).
 
 **Parallel proofs.** The questions about one function do not depend on
 those about another, and each is a formula that stands by itself. The

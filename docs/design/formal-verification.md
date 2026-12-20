@@ -1,5 +1,16 @@
 # Formal Verification and Proof Assistants for Zena
 
+> **Superseded.** This early exploratory survey uses older Zena syntax
+> and has been superseded by the current verification architecture hub
+> in [checks-and-proofs.md](./checks-and-proofs.md) and the individual
+> specifications ([contracts.md](./contracts.md),
+> [refinement-types.md](./refinement-types.md),
+> [value-analysis.md](./value-analysis.md),
+> [class-invariants.md](./class-invariants.md),
+> [verifier.md](./verifier.md),
+> [library-proofs.md](./library-proofs.md)). It is kept as historical
+> background on proof assistants.
+
 This document explores what it would mean to integrate formal verification and
 proof assistant capabilities into Zena—building on the contracts discussed in
 [ai-first-language.md](./ai-first-language.md) and taking them further.
