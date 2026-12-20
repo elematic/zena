@@ -42,7 +42,7 @@ import { dirName, normalizePath } from '../../module-resolver.zena';
 import { ValType, ValTypeVoid, ValTypeI32, ValTypeI64, ValTypeF32, ValTypeF64, ValTypeV128, ValTypeRef, ValTypeRefNull, ValTypeRefExtern, ValTypeAnyRef, ValTypeEqRef, ValTypeStructRef, ValTypeExternRef, ValTypeNullRef, ValTypeI8, ValTypeI16, valTypeEquals, isWasmSubtype, isRefValType, isNullableAnyRef, WasmType, refTargetOf } from '../wasm.zena';
 import { targetUsesJsStrings } from '../../targets.zena';
 import {
-  WasmModule, WasmFunction, WasmStruct, WasmField, WasmGlobal, WasmSignature, ClassCodegenInfo, isValSubtype, sortWasmFields, RecordDispatchInfo, asWasmStruct, asWasmSignature, asWasmArray, valTypeIdentical, ClosureForwarderSpec, ExplosionSpec, AdaptationPack,
+  WasmModule, WasmFunction, WasmStruct, WasmField, WasmGlobal, WasmTag, WasmSignature, ClassCodegenInfo, isValSubtype, sortWasmFields, RecordDispatchInfo, asWasmStruct, asWasmSignature, asWasmArray, valTypeIdentical, ClosureForwarderSpec, ExplosionSpec, AdaptationPack,
   noCaptures,
 } from '../wasm-module.zena';
 import {
@@ -100,6 +100,11 @@ import {
   lowerStatementRange, lowerTryExpression,
   lowerShieldedRegion, lowerUsingRegion, lowerValueNode, lowerWhile,
 } from './control-flow.zena';
+import {
+  ClassMutationInfo, isPrivateMemberName, lowerActiveMutableInvariants,
+  lowerClassInvariantBody, lowerImmutableInvariantsAtCheckpoint,
+  lowerMutableInvariantsFor, ownMutableInvariants, watchedFieldsOf,
+} from './invariants.zena';
 import { WellKnown, isWellKnown } from '../../well-known.zena';
 import { growable } from 'zena:core';
 
@@ -522,7 +527,7 @@ function ctorPhaseOf(func: WasmFunction): i32 {
   if (name == null) {
     return 0;
   }
-  let m = name as String;
+  let m = name;
   if (m == '<ctor-init>' || m.startsWith('<ctor-init>.')) {
     return 1;
   }
@@ -584,8 +589,8 @@ export function lowerWithTemplates(wasm: WasmModule, families: TemplateFamilies,
     families.abandonedMs += nowMs() - t0;
     return lowerFunction(wasm, func);
   }
-  let body = internedCopy(raw as IrBody);
-  families.observe(func, raw as IrBody, recorder.guards);
+  let body = internedCopy(raw);
+  families.observe(func, raw, recorder.guards);
   families.representativeMs += nowMs() - t0;
   if (families.checkMode) {
     families.compare(func, body, lowerFunction(wasm, func));
@@ -1179,8 +1184,7 @@ function synthesizeDecoratorAccessorWrapper(func: WasmFunction) {
   if (!isValSubtype(b.body.resultType(receiver) as ValType, receiverVt)) {
     receiver = b.emit(IrOp.ref_cast, receiverVt, receiver, b.internType(receiverVt));
   }
-  let args = new Array<i32>();
-  args.push(receiver);
+  let args = growable<i32>([receiver]);
   for (var i = 2; i < params.length; i += 1) {
     args.push(params[i]);
   }
@@ -1255,6 +1259,10 @@ function lowerFunctionOrThrow(wasm: WasmModule, func: WasmFunction): IrBody {
   if (func.importWrapperTarget != null) {
     return lowerImportWrapper(func);
   }
+  if (func.isClassInvariant) {
+    let lowerer = new FunctionLowerer(wasm, func);
+    return lowerer.lowerClassInvariants();
+  }
   if (func.isClauseOnly) {
     let lowerer = new FunctionLowerer(wasm, func);
     return lowerer.lowerClauseOnly();
@@ -1300,7 +1308,7 @@ function lowerFunctionOrThrow(wasm: WasmModule, func: WasmFunction): IrBody {
   if (explosion != null && explosion.core === func) {
     let forwarderMeth = explosion.forwarder.methodName;
     if (forwarderMeth != null) {
-      let fm = forwarderMeth as String;
+      let fm = forwarderMeth;
       let init = fm == '<ctor-init>' || fm.startsWith('<ctor-init>.');
       if (init || fm == '<ctor-body>' || fm.startsWith('<ctor-body>.')) {
         let lowerer = new FunctionLowerer(wasm, func);
@@ -1754,6 +1762,16 @@ export final class FunctionLowerer {
     return body;
   }
 
+  /** Lowers a per-class invariant ZIR body (`WasmFunction.isClassInvariant`). */
+  lowerClassInvariants(): IrBody {
+    let body = lowerClassInvariantBody(this.#cx());
+    let sink = this.wasm.loweredBodySink;
+    if (sink != null) {
+      sink.receive(this.func, body.clone());
+    }
+    return body;
+  }
+
   /**
    * The checks of the function's `ensures` clauses, in the block its
    * returns were redirected to, and then the return itself. The block's
@@ -1764,33 +1782,39 @@ export final class FunctionLowerer {
    */
   #lowerPostconditions(): void {
     let ensures = this.#ensures;
-    if (ensures == null) { return; }
+    let cx = this.#cx();
+    let hasMutInv = cx.activeMutableInvariants != null;
+    if (ensures == null && !hasMutInv) { return; }
     let block = this.b.endReturnRedirect();
     // No return was emitted: the function never returns normally.
     if (block < 0) { return; }
-    let cx = this.#cx();
     this.b.switchTo(block);
     cx.reachable = true;
     let results = this.b.body.blocks[block].params;
+    if (hasMutInv) {
+      lowerActiveMutableInvariants(cx);
+    }
     // An inline result is the block's parameters together, bound as an
     // inline parameter is: its lanes and their layout.
-    let inlineResult = if (this.#bindsResult) this.#functionReturnLayout() else null;
-    for (let clause in ensures) {
-      if (clause.kind != ContractKind.Ensures) { continue; }
-      if (this.#bindsResult) {
-        let result = this.func.model.resolveDeclaration(clause);
-        if (result != null) {
-          if (inlineResult != null) {
-            cx.env[result.id] = NO_VALUE;
-            cx.symbols[result.id] = result;
-            cx.inlineBindings[result.id] = new MultiValues(
-                results.slice(0, results.length), inlineResult);
-          } else {
-            cx.bindPatternSym(result, results[0]);
+    if (ensures != null && cx.reachable) {
+      let inlineResult = if (this.#bindsResult) this.#functionReturnLayout() else null;
+      for (let clause in ensures) {
+        if (clause.kind != ContractKind.Ensures) { continue; }
+        if (this.#bindsResult) {
+          let result = this.func.model.resolveDeclaration(clause);
+          if (result != null) {
+            if (inlineResult != null) {
+              cx.env[result.id] = NO_VALUE;
+              cx.symbols[result.id] = result;
+              cx.inlineBindings[result.id] = new MultiValues(
+                  results.slice(0, results.length), inlineResult);
+            } else {
+              cx.bindPatternSym(result, results[0]);
+            }
           }
         }
+        lowerContractClause(cx, clause);
       }
-      lowerContractClause(cx, clause);
     }
     if (!cx.reachable) { return; }
     if (results.length == 0) {
@@ -1946,8 +1970,8 @@ export final class FunctionLowerer {
       return this.#lowerExplosionForwarder(explosion);
     }
     // In an exploded core, the parameters taken as their fields.
-    let exploded: GrowableArray<RecordDispatchInfo | null> | null =
-        if (explosion != null) explosion.params else null;
+    let exploded =
+        explosion?.params;
 
     var params: GrowableArray<Parameter> | null = null;
     var bodyNode: Node | null = null;
@@ -2040,7 +2064,7 @@ export final class FunctionLowerer {
         paramSigIndex.push(-1);
       } else {
         paramSigIndex.push(liveParamCount + paramOffset);
-        let d = if (exploded != null) exploded[pi] else null;
+        let d = exploded?[pi];
         liveParamCount += if (d != null) d.fields.length else 1;
       }
     }
@@ -2145,7 +2169,7 @@ export final class FunctionLowerer {
         }
         continue;
       }
-      let d = if (exploded != null) exploded[i] else null;
+      let d = exploded?[i];
       if (d != null) {
         // Its record is rebuilt from these once instructions can emit.
         let values = new Array<i32>();
@@ -2350,13 +2374,73 @@ export final class FunctionLowerer {
     // afterwards. So the same redirect serves it; what differs is what
     // a return carries there: nothing in a generator, and in an async
     // function the value its future completes with.
-    if (contracts != null && this.wasm.runsEnsuresClause(contracts) &&
+    // Set up mutable `#`-private class invariant enforcement for constructors
+    // and mutating non-private methods/accessors of classes with mutable
+    // invariants (docs/design/class-invariants.md, "Mutable private invariants").
+    var needsMutableInvRedirect = false;
+    if (this.func.classType != null && !this.func.isStatic && !this.func.isClosure &&
         this.ctorPhase != 1 && extCtorDef == null) {
+      let ct = this.func.classType as ClassType;
+      let mutInvs = ownMutableInvariants(ct);
+      var anyActiveMut = false;
+      for (let mi in mutInvs) {
+        if (this.wasm.runsContractClause(mi.clause)) {
+          anyActiveMut = true;
+          break;
+        }
+      }
+      if (anyActiveMut) {
+        let cx = this.#cx();
+        var cdOpt: ClassDeclaration | null = null;
+        if (this.func.classDecl is ClassDeclaration) {
+          cdOpt = this.func.classDecl as ClassDeclaration;
+        } else {
+          let prog = this.wasm.program;
+          let invUnit = if (prog != null) prog.unitFor(mutInvs[0].modelPath) else null;
+          let invModel = invUnit?.model ?? this.func.model;
+          if (let (true, foundCd) = invModel.classDeclarations.get(ct.canonical().symbolId)) {
+            cdOpt = foundCd;
+          }
+        }
+        let invUnit2 = if (this.wasm.program != null) (this.wasm.program as Program).unitFor(mutInvs[0].modelPath) else null;
+        let invModel2 = invUnit2?.model ?? this.func.model;
+        let mutInfo = if (cdOpt != null) new ClassMutationInfo(ct, cdOpt, invModel2) else null;
+        if (ctorDef != null) {
+          // Constructor factory (phase 0) or body phase (phase 2): must
+          // establish mutable invariants before returning or calling out.
+          cx.activeMutableInvariants = mutInvs;
+          cx.mutableInvariantsClass = ct;
+          cx.watchedFields = watchedFieldsOf(ct);
+          cx.classMutationInfo = mutInfo;
+          cx.watchedFieldDirty = true;
+          needsMutableInvRedirect = true;
+        } else {
+          let mName = this.#methodName();
+          if (mName != null && !isPrivateMemberName(mName)) {
+            let mutates = if (mutInfo != null) mutInfo.mutatesWatchedField(mName) else true;
+            if (mutates) {
+              cx.activeMutableInvariants = mutInvs;
+              cx.mutableInvariantsClass = ct;
+              cx.watchedFields = watchedFieldsOf(ct);
+              cx.classMutationInfo = mutInfo;
+              cx.watchedFieldDirty = false;
+              needsMutableInvRedirect = true;
+            }
+          }
+        }
+      }
+    }
+
+    let hasEnsuresRedirect = contracts != null && this.wasm.runsEnsuresClause(contracts) &&
+        this.ctorPhase != 1 && extCtorDef == null;
+    if (hasEnsuresRedirect || needsMutableInvRedirect) {
       let returned = this.#returnedValueTypes(sig);
-      this.#ensures = contracts;
-      this.#bindsResult = ctorDef == null &&
-          (returned.length == 1 || this.#functionReturnLayout() != null);
-      this.#lowerOldValues(contracts);
+      if (hasEnsuresRedirect) {
+        this.#ensures = contracts;
+        this.#bindsResult = ctorDef == null &&
+            (returned.length == 1 || this.#functionReturnLayout() != null);
+        this.#lowerOldValues(contracts as GrowableArray<ContractClause>);
+      }
       this.b.redirectReturns(returned);
     }
 
@@ -2987,7 +3071,7 @@ export final class FunctionLowerer {
     if (targetUsesJsStrings(this.wasm.target)) {
       let sc = this.wasm.stringClass;
       if (sc != null) {
-        let sKey = getClassKey(sc as ClassType);
+        let sKey = getClassKey(sc);
         let ctorKey = getClassMethodKey(sKey, "<constructor>.#fromHandle");
         let ctor = if (let (true, c) = this.wasm.classMethodMap.get(ctorKey)) c else null;
         if (ctor != null) {
@@ -3199,7 +3283,10 @@ export final class FunctionLowerer {
       this.#emitCtorInitReturn(level);
     } else {
       let inst = this.#allocateInstance(level);
-      this.b.ret(inst);
+      lowerMutableInvariantsFor(this.#cx(), ct, inst);
+      if (this.#cx().reachable) {
+        this.b.ret(inst);
+      }
     }
     let body = this.b.finish();
     let sink = this.wasm.loweredBodySink;
@@ -3277,7 +3364,7 @@ export final class FunctionLowerer {
       superWithCtor = superWithCtor.superType;
     }
     if (superWithCtor != null) {
-      let superType = superWithCtor as ClassType;
+      let superType = superWithCtor;
       let ctorKey = getClassMethodKey(getClassKey(superType), '<constructor>');
       if (let (true, superCtor) = this.wasm.classMethodMap.get(ctorKey)) {
         // The default constructor forwards its own params to super.
@@ -3355,7 +3442,7 @@ export final class FunctionLowerer {
       let source = df.decorator.genericSource ?? df.decorator;
       let storageName = "#" + (source.decoratorSubjectName as String);
       let sharedScope = source.privateScopeKey ?? (source.name + "_This");
-      for (let fd in (decl as MixinDeclaration).body) {
+      for (let fd in decl.body) {
         if (!(fd is FieldDefinition) || fd.isStatic || fd.value == null) { continue; }
         if (!(fd.name is Identifier)) {
           this.#bail('field name shape');
@@ -3412,7 +3499,7 @@ export final class FunctionLowerer {
       superWithCtor = superWithCtor.superType;
     }
     if (superWithCtor != null) {
-      let superType = superWithCtor as ClassType;
+      let superType = superWithCtor;
       let ctorKey = getClassMethodKey(getClassKey(superType), '<constructor>');
       if (let (true, superCtor) = this.wasm.classMethodMap.get(ctorKey)) {
         // The case-class constructor passes nothing to super: the
@@ -3838,9 +3925,11 @@ export final class FunctionLowerer {
     let ct = this.func.classType as ClassType;
     let structType = this.func.structType as WasmStruct;
     // Per-level own-field values, own class first, root last.
-    let levelValues = new Array<GrowableArray<i32>>();
-    levelValues.push(this.#ctorOwnFieldValues(structType, level.values));
+    let levelValues = growable<GrowableArray<i32>>([
+      this.#ctorOwnFieldValues(structType, level.values),
+    ]);
     let bodyFns = new Array<WasmFunction | null>();
+    let bodyAncs = new Array<ClassType>();
     let bodyArgs = new Array<GrowableArray<i32>>();
     var args = level.superArgs;
     var anc = ct.superType;
@@ -3854,7 +3943,7 @@ export final class FunctionLowerer {
       let ancKey = getClassKey(ancCt);
       var superCtorSuffix = "";
       if (currentCtorNode is MethodDefinition) {
-        let md = currentCtorNode as MethodDefinition;
+        let md = currentCtorNode;
         if (md.superInitializer != null) {
           let si = md.superInitializer as SuperInitializer;
           if (si.constructorName != null) {
@@ -3912,6 +4001,7 @@ export final class FunctionLowerer {
       let bodyFn = if (let (true, f) = this.wasm.classMethodMap.get(
           getClassMethodKey(ancKey, bodyMethName))) f else null;
       bodyFns.push(bodyFn);
+      bodyAncs.push(ancCt);
       bodyArgs.push(args);
       args = nextArgs;
       currentCtorNode = if (initFn != null) initFn.node else null;
@@ -3934,8 +4024,12 @@ export final class FunctionLowerer {
         this.b.pushArgList(structArgs),
         this.b.addRef(new IrRefType(structType)));
     this.#cx().exactValues.add(inst);
+    // Check point: all fields of `ct` and its superclasses are initialized
+    // and no constructor body has run. Evaluate immutable invariants
+    // topmost-superclass first, in declaration order.
+    lowerImmutableInvariantsAtCheckpoint(this.#cx(), ct, inst);
     var bi = bodyFns.length - 1;
-    while (bi >= 0) {
+    while (bi >= 0 && this.#cx().reachable) {
       let bf = bodyFns[bi];
       if (bf != null) {
         let receiver = growable<i32>([inst]);
@@ -3950,6 +4044,10 @@ export final class FunctionLowerer {
           }
           this.b.callFunc(this.b.addRef(new IrRefFunc(bf)), callArgs, null);
         }
+      } else {
+        // Superclass constructor had no body phase: check its mutable
+        // invariants directly before running subclass bodies.
+        lowerMutableInvariantsFor(this.#cx(), bodyAncs[bi], inst);
       }
       bi -= 1;
     }
@@ -4059,7 +4157,7 @@ export final class FunctionLowerer {
   #receiverSymbol(): Symbol | null {
     let node = this.func.node;
     if (node == null || !(node is MethodDefinition)) { return null; }
-    let receiver = (node as MethodDefinition).receiver;
+    let receiver = node.receiver;
     if (receiver == null) { return null; }
     return this.func.model.resolveDeclaration(receiver as Node);
   }
@@ -4074,7 +4172,7 @@ export final class FunctionLowerer {
         this.func.classType != null) {
       // Constructors and their phases keep their own handling.
       let name = explosion.forwarder.methodName;
-      if (name != null && !(name as String).startsWith('<')) {
+      if (name != null && !name.startsWith('<')) {
         return name;
       }
     }
@@ -4243,7 +4341,7 @@ export final class FunctionLowerer {
       if (layout != null && calleeLayout != null &&
           (!this.#slotsForwardDirectly(flat, slotVts) ||
            layoutConversionDropsOwners(calleeLayout, layout))) {
-        flat = this.#convertInlineSlots(flat, calleeLayout as InlineLayout, layout);
+        flat = this.#convertInlineSlots(flat, calleeLayout, layout);
       }
       if (flat.length != slotVts.length) {
         this.#bail('multi-value return arity');
@@ -4281,17 +4379,17 @@ export final class FunctionLowerer {
       if (argType == null || layout == null) {
         this.#bail('multi-value return');
       }
-      let unboxed = this.#unboxTuples(this.#lowerExpression(arg), argType as Type);
+      let unboxed = this.#unboxTuples(this.#lowerExpression(arg), argType);
       if (unboxed == null) {
         this.#bail('multi-value return');
       }
-      let mv = unboxed as MultiValues;
+      let mv = unboxed;
       if (this.#slotsForwardDirectly(mv.values, slotVts) &&
           !layoutConversionDropsOwners(mv.layout, layout)) {
         return mv.values;
       }
       return this.#convertInlineSlots(mv.values, mv.layout as InlineLayout,
-          layout as InlineLayout);
+          layout);
     }
     // A literal writes its elements into the slots whatever its own type:
     // `make(1) != (1, 2)` has a boxed literal beside an inline result.
@@ -4304,7 +4402,7 @@ export final class FunctionLowerer {
     // a `T = void` instantiation dropped a slot, and only the union of
     // members says which is which.
     if (layout != null) {
-      let shape = layout as InlineLayout;
+      let shape = layout;
       // The members this literal can be: its literal elements rule
       // the others out. Each position goes in the slot they agree on.
       let elements = new Array<Node | null>();
@@ -4873,7 +4971,7 @@ export final class FunctionLowerer {
       }
       let idx = this.b.pushArgList(new Array<i32>());
       this.b.emitVoid(IrOp.call, idx,
-          this.b.addRef(new IrRefFunc(ck as WasmFunction)));
+          this.b.addRef(new IrRefFunc(ck)));
     }
     let value = this.#lowerCall(call);
     if (!this.#cx().reachable) {
@@ -5041,7 +5139,7 @@ export final class FunctionLowerer {
       this.#bail('tail return in a suspending body');
     }
     if (this.presplitAsync) {
-      this.#lowerAdoptReturn(argument as CallExpression);
+      this.#lowerAdoptReturn(argument);
       return;
     }
     if (this.#cx().finallyScopes.length > 0) {
@@ -5051,7 +5149,7 @@ export final class FunctionLowerer {
     if (sig.returns.length > 1) {
       this.#bail('tail return multi-value');
     }
-    let value = this.#lowerCall(argument as CallExpression);
+    let value = this.#lowerCall(argument);
     if (!this.#cx().reachable) {
       this.#bail('tail return call left the function');
     }
@@ -5192,7 +5290,7 @@ export final class FunctionLowerer {
               this.#bail('untyped discarded owner');
             }
             if (this.#cx().reachable) {
-              emitDrop(this.#cx(), value, dropPlanOf(this.#cx(), t as Type));
+              emitDrop(this.#cx(), value, dropPlanOf(this.#cx(), t));
             }
           } else {
             this.#lowerExpression(expression);
@@ -5610,7 +5708,7 @@ export final class FunctionLowerer {
     if (layoutOpt == null) {
       return null;
     }
-    let layout = layoutOpt as InlineLayout;
+    let layout = layoutOpt;
     // Each distinct struct, with the members that have it.
     let structs = new Array<WasmStruct>();
     let structMembers = new Array<GrowableArray<i32>>();
@@ -5925,7 +6023,7 @@ export final class FunctionLowerer {
         continue;
       }
       if (el is RestPattern) {
-        let restPat = (el as RestPattern).pattern;
+        let restPat = el.pattern;
         if (this.#patternBinds(restPat)) {
           let sliceVal = arraySliceRead(this.#cx(), arrVal, i);
           this.#lowerPatternBindings(restPat, sliceVal);
@@ -5996,7 +6094,7 @@ export final class FunctionLowerer {
       }
     }
     if (recordTypeOpt != null) {
-      let recordType = recordTypeOpt as RecordType;
+      let recordType = recordTypeOpt;
       let dispatch = this.#cx().recordDispatchOf(recordType);
       let recv = this.#conformRecordReceiver(dispatch, recordSource);
       for (let prop in properties) {
@@ -6337,7 +6435,7 @@ export final class FunctionLowerer {
     if (layoutOpt == null) {
       return this.#bailValue('boxing a value with no slots');
     }
-    let layout = layoutOpt as InlineLayout;
+    let layout = layoutOpt;
     let unionRecords = layout.records;
     if (unionRecords != null) {
       return this.#boxRecordUnion(source, layout, unionRecords);
@@ -7368,7 +7466,7 @@ export final class FunctionLowerer {
     if (value < 0 || this.b.body.typeId[value] < 0) {
       this.#bail('interface adaptation without value');
     }
-    var srcType = ia.source as Type;
+    var srcType = ia.source;
     var tgtType = ia.target as Type;
     // Mixin-intermediate and `_This`-marker sources stand in for the
     // enclosing class (mirrors the streaming hook).
@@ -7588,9 +7686,9 @@ export final class FunctionLowerer {
    */
   #typeArgumentDependence(expr: Expression, atStandIns: boolean): String | null {
     let model = this.func.model;
-    let mentions = (e: Node): boolean => {
+    let mentions = (e: Node) => {
       let t = model.getNodeType(e);
-      return t != null && typeContainsTypeParameter(t as Type);
+      return t != null && typeContainsTypeParameter(t);
     };
     let isInterface = (t: Type | null) =>
         t != null && getNonNullableType(baseType(t)) is InterfaceType;
@@ -7606,7 +7704,7 @@ export final class FunctionLowerer {
         return 'type test';
       }
     } else if (expr is AsExpression) {
-      if (mentions(expr) || mentions((expr as AsExpression).expression)) {
+      if (mentions(expr) || mentions(expr.expression)) {
         // Casting between a generic extension class and its own `on` type
         // (e.g. `this as array<var T>` in `extension class Ends<T> on array<var T>`)
         // is a representation identity for every specialization.
@@ -7664,7 +7762,7 @@ export final class FunctionLowerer {
         return 'field take';
       }
     } else if (expr is CallExpression) {
-      let callee = (expr as CallExpression).callee;
+      let callee = expr.callee;
       // A call can depend on a type argument that its signature does
       // not mention: `isFirstClass<T>()` is `() => boolean`.
       let instantiatedAt = (e: Node): boolean => {
@@ -7680,11 +7778,11 @@ export final class FunctionLowerer {
         return false;
       };
       if (callee is Identifier && (mentions(callee) || instantiatedAt(callee)) &&
-          !isArrayIntrinsic((callee as Identifier).name)) {
+          !isArrayIntrinsic(callee.name)) {
         let sym = model.resolve(callee);
         let ct = model.getNodeType(callee);
         if (sym != null && ct is FunctionType) {
-          let decl = findDeclaration(this.wasm, sym.resolveTarget(), ct as FunctionType);
+          let decl = findDeclaration(this.wasm, sym.resolveTarget(), ct);
           if (decl != null) {
             if (let (true, name) = this.wasm.intrinsics.get(decl.id)) {
               // `eq` and `hash` on a class decide through
@@ -7886,6 +7984,11 @@ export final class FunctionLowerer {
       // The checker rejects await outside an async body, so reaching
       // here means the split pass failed to enable presplit-async mode.
       throw new Error('await reached ZIR lowering outside an async body');
+    }
+    // Mutable `#`-private invariants must hold before suspending at `await`
+    // when a watched `#` field may have been modified.
+    if (this.#cx().watchedFieldDirty) {
+      lowerActiveMutableInvariants(this.#cx());
     }
     let operandTypeOpt = this.#substitutedNodeType(aw.argument);
     if (operandTypeOpt == null) {
@@ -8094,7 +8197,7 @@ export final class FunctionLowerer {
         this.#bail('await union arm has no struct: ' +
             (getClassKey(ct) as String));
       }
-      let castVt = new ValTypeRef(target as WasmType) as ValType;
+      let castVt = new ValTypeRef(target) as ValType;
       let isLast = fi == futureArms.length - 1 && bareCount == 0;
       var armEntry = -1;
       if (isLast) {
@@ -8285,7 +8388,7 @@ export final class FunctionLowerer {
     if (st == null) {
       this.#bail('tuple rest operand');
     }
-    this.#bindTupleWithRest(tp, st as WasmStruct, value);
+    this.#bindTupleWithRest(tp, st, value);
   }
 
   /** The struct a (boxed) tuple type lowers to. A zero-width element
@@ -9000,6 +9103,12 @@ export final class FunctionLowerer {
    * is marked unreachable.
    */
   #lowerThrowStatement(thr: ThrowExpression): void {
+    // Exception safety: mutable `#`-private invariants must hold on
+    // uncaught throwing exits after modifying a watched field.
+    if (this.#cx().watchedFieldDirty && this.#cx().tryCatchDepth == 0) {
+      lowerActiveMutableInvariants(this.#cx());
+      if (!this.#cx().reachable) { return; }
+    }
     this.wasm.ensureExceptionInfra(this.func.model);
     let tagOpt = this.wasm.exceptionTag;
     let payload = this.wasm.exceptionPayload;
@@ -9073,11 +9182,11 @@ export final class FunctionLowerer {
     if (tOpt == null) {
       this.#bail('untyped decorator context');
     }
-    let bt = baseType(tOpt as Type);
+    let bt = baseType(tOpt);
     if (!(bt is RecordType)) {
       this.#bail('decorator context type');
     }
-    let rt = bt as RecordType;
+    let rt = bt;
     let dispatch = this.#cx().recordDispatchOf(rt);
     let appKey = getClassKey(app) as String;
     let args = new Array<i32>();
@@ -9563,7 +9672,7 @@ export final class FunctionLowerer {
       '<constructor>'
     };
     let targsOpt = it.typeArguments;
-    let typeArgs = if (targsOpt != null) targsOpt else new Array<Type>();
+    let typeArgs = targsOpt ?? new Array<Type>();
     let baseName = getInterfaceConstructorBaseName(it, ctorName);
     let specKey = getSpecializedFunctionKey(baseName, typeArgs);
     let target = if (let (true, f) = this.wasm.specializedFunctions.get(specKey)) f else null;
@@ -9902,6 +10011,21 @@ export final class FunctionLowerer {
     }
     let pairIdx = this.b.pushExtra(this.#twoValues(receiver, value));
     this.b.emitVoid(IrOp.struct_set, pairIdx, fieldRef);
+    let watched = this.#cx().watchedFields;
+    if (watched != null) {
+      var isWatched = watched.has(propName) || watched.has(fieldName);
+      if (!isWatched) {
+        for (let wf in watched) {
+          if (fieldName.endsWith('::' + wf)) {
+            isWatched = true;
+            break;
+          }
+        }
+      }
+      if (isWatched) {
+        this.#cx().watchedFieldDirty = true;
+      }
+    }
     this.#noteMemberSite(first, member, receiverCt, true, receiver, stored, value);
     return value;
   }
@@ -9924,6 +10048,10 @@ export final class FunctionLowerer {
       getterVirtual: boolean): i32 {
     let propName = accessKeyOf(this.func.model, member);
     let isPrivate = propName.length > 0 && propName.sliceBytes(0, 1) == "#";
+    let isSelfPrivateHelper = isPrivate && member.object is ThisExpression;
+    if (!isSelfPrivateHelper && this.#cx().watchedFieldDirty) {
+      lowerActiveMutableInvariants(this.#cx());
+    }
     var setterVirtual = false;
     var vtInfoOpt: ClassCodegenInfo | null = null;
     var setter: WasmFunction | null = null;
@@ -10916,7 +11044,7 @@ export final class FunctionLowerer {
    */
   #takesHere(member: MemberExpression): boolean {
     let t = this.#substitutedNodeType(member);
-    return t == null || representsRestricted(t as Type);
+    return t == null || representsRestricted(t);
   }
 
   /**
@@ -11253,9 +11381,15 @@ export final class FunctionLowerer {
       givenReceiver: i32,
       multiOut: GrowableArray<i32> | null = null): i32 {
     if (this.func.model.isStaticAccess(member)) {
+      if (this.#cx().watchedFieldDirty) {
+        lowerActiveMutableInvariants(this.#cx());
+      }
       return this.#lowerStaticCall(call, member, multiOut);
     }
     if (member.object is SuperExpression) {
+      if (this.#cx().watchedFieldDirty) {
+        lowerActiveMutableInvariants(this.#cx());
+      }
       return this.#lowerSuperMethodCall(call, member, multiOut);
     }
     let rawObjectType = this.#substitutedNodeType(member.object);
@@ -11270,14 +11404,17 @@ export final class FunctionLowerer {
     // `hashCode()` on a record or tuple, through a `Hashable` bound: the
     // value's structural hash (ir/equality.zena), the one `hash<T>`
     // gives. A record field of that name is an ordinary member instead.
-    if (isValueHashCodeCall(call, member, objectType as Type, this.func.model)) {
+    if (isValueHashCodeCall(call, member, objectType, this.func.model)) {
       let recv = if (givenReceiver >= 0) givenReceiver else this.#lowerExpression(member.object);
-      return lowerValueHash(this.#cx(), objectType as Type, recv);
+      return lowerValueHash(this.#cx(), objectType, recv);
     }
     // Record-typed receivers (including namespace imports, which are
     // record globals of the module's exports): the member is a field
     // holding a function value — read it, call the closure pair.
     if (unwrapAliases(objectType) is RecordType) {
+      if (this.#cx().watchedFieldDirty) {
+        lowerActiveMutableInvariants(this.#cx());
+      }
       let rt = unwrapAliases(objectType) as RecordType;
       let recv = if (givenReceiver >= 0) givenReceiver else this.#lowerExpression(member.object);
       let fnValue = this.#lowerRecordReadOn(rt, member, recv);
@@ -11296,6 +11433,9 @@ export final class FunctionLowerer {
     // to `R`, and member access forwards through it (ownership.md §Handles).
     let selfResolved = eraseTypeParameters(this.wasm, this.#resolveSelfType(objectType));
     if (selfResolved is InterfaceType) {
+      if (this.#cx().watchedFieldDirty) {
+        lowerActiveMutableInvariants(this.#cx());
+      }
       let propName = accessKeyOf(this.func.model, member);
       // A generic method dispatches through the slot RTA minted for
       // the solved type-argument list — the same specialized-name
@@ -11399,11 +11539,24 @@ export final class FunctionLowerer {
         if (multiOut != null) {
           this.#bail('closure call in multi-value position');
         }
+        if (this.#cx().watchedFieldDirty) {
+          lowerActiveMutableInvariants(this.#cx());
+        }
         let calleeValue = this.#lowerMemberReadOn(member, receiver);
         return this.#lowerClosureCallOn(call, calleeValue);
       }
     }
     let isPrivate = propName.length > 0 && propName.sliceBytes(0, 1) == "#";
+    let isSelfPrivateHelper = isPrivate && member.object is ThisExpression;
+    // Re-entrant / virtual / external method calls require active mutable
+    // invariants to hold beforehand when a watched `#` field was modified.
+    // Skip `#`-private helpers on `this`, and skip String/array built-ins.
+    if (!isSelfPrivateHelper && this.#cx().watchedFieldDirty &&
+        !isWellKnown(WellKnown.StringClass, ct.canonical().name, ct.canonical().sourcePath) &&
+        !isWellKnown(WellKnown.FixedArrayClass, ct.canonical().name, ct.canonical().sourcePath) &&
+        !isWellKnown(WellKnown.ImmutableArrayClass, ct.canonical().name, ct.canonical().sourcePath)) {
+      lowerActiveMutableInvariants(this.#cx());
+    }
     let slotClass = if (isPrivate) this.#lexicalClassOf(member, ct) else ct;
     let slotName = this.#resolveClassMethodSlotName(slotClass, propName, call);
 
@@ -11637,11 +11790,48 @@ export final class FunctionLowerer {
     if (resultType != null) {
       this.#requireSupported(resultType, 'method result type');
     }
-    var result = if (isVirtual) {
-      this.#lowerVtableCall(receiver, classInfo, slotName, sig, args, resultType)
+    let mutInfo = this.#cx().classMutationInfo;
+    let wrapPrivateThrow = isSelfPrivateHelper && !isVirtual &&
+        this.#cx().tryCatchDepth == 0 && !this.wasm.lowersEveryClause &&
+        this.wasm.exceptionTag != null &&
+        this.#cx().activeMutableInvariants != null &&
+        !this.#cx().inInvariantCheck &&
+        mutInfo != null &&
+        (this.#cx().watchedFieldDirty || mutInfo.mutatesWatchedField(propName)) &&
+        mutInfo.privateHelperCanThrow(propName);
+    var result = -1;
+    if (wrapPrivateThrow) {
+      let tagRef = this.b.addRef(new IrRefTag(this.wasm.exceptionTag as WasmTag));
+      let callB = this.b.newBlock();
+      let catchB = this.b.newBlock();
+      let joinB = this.b.newBlock();
+      let joinParam = if (resultType != null) this.b.blockParam(joinB, resultType) else -1;
+      let tryInst = this.b.tryBr(tagRef, callB, this.#noArgs(), catchB, this.#noArgs());
+      this.b.body.tryJoin[tryInst] = joinB;
+      this.b.switchTo(callB);
+      let callRes = this.b.callFunc(this.b.addRef(new IrRefFunc(method)), args, resultType);
+      if (resultType != null) {
+        this.b.br(joinB, this.#oneArg(callRes));
+      } else {
+        this.b.br(joinB, this.#noArgs());
+      }
+      this.b.switchTo(catchB);
+      this.#cx().reachable = true;
+      lowerActiveMutableInvariants(this.#cx());
+      if (this.#cx().reachable) {
+        this.b.throwWithTag(this.#noArgs(), tagRef);
+      }
+      this.b.switchTo(joinB);
+      this.#cx().reachable = true;
+      result = joinParam;
+    } else if (isVirtual) {
+      result = this.#lowerVtableCall(receiver, classInfo, slotName, sig, args, resultType);
     } else {
-      this.b.callFunc(this.b.addRef(new IrRefFunc(method)), args, resultType)
-    };
+      result = this.b.callFunc(this.b.addRef(new IrRefFunc(method)), args, resultType);
+    }
+    if (isSelfPrivateHelper && mutInfo != null && mutInfo.mutatesWatchedField(propName)) {
+      this.#cx().watchedFieldDirty = true;
+    }
     if (resultType != null) {
       let nodeType = this.#refinableCallType(call);
       if (nodeType != null) {
@@ -11916,9 +12106,7 @@ export final class FunctionLowerer {
     let fromValue = this.#classTypeOfValue(receiver);
     let ct = if (selfResolved is ClassType && selfResolved.isExtension) {
       eraseTypeParameters(this.wasm, selfResolved) as ClassType
-    } else if (fromValue != null) {
-      fromValue
-    } else if (selfResolved is ClassType) {
+    } else fromValue ?? if (selfResolved is ClassType) {
       eraseTypeParameters(this.wasm, selfResolved) as ClassType
     } else {
       null
@@ -12471,8 +12659,12 @@ export final class FunctionLowerer {
       }
       currClass = currClass.superType;
     }
-    return resolved != null && defaultAccessor != null &&
-        resolved != defaultAccessor;
+    if (resolved == null || defaultAccessor == null || resolved == defaultAccessor) {
+      return false;
+    }
+    let resolvedSynth = synthesizedAccessorField(resolved, accessorName);
+    let defaultSynth = synthesizedAccessorField(defaultAccessor, accessorName);
+    return !(resolvedSynth != null && defaultSynth != null && resolvedSynth == defaultSynth);
   }
 
   /**
@@ -12557,9 +12749,7 @@ export final class FunctionLowerer {
     let fromValue = this.#classTypeOfValue(receiver);
     let ct = if (selfResolved is ClassType && selfResolved.isExtension) {
       eraseTypeParameters(this.wasm, selfResolved) as ClassType
-    } else if (fromValue != null) {
-      fromValue
-    } else if (selfResolved is ClassType) {
+    } else fromValue ?? if (selfResolved is ClassType) {
       eraseTypeParameters(this.wasm, selfResolved) as ClassType
     } else {
       null
@@ -13329,6 +13519,9 @@ export final class FunctionLowerer {
       return this.#lowerOptionalChainExpr(call as Expression);
     }
     if (!(call.callee is Identifier)) {
+      if (this.#cx().watchedFieldDirty) {
+        lowerActiveMutableInvariants(this.#cx());
+      }
       // A computed callee — a call's result, a cast, a parenthesized
       // value — is an ordinary function value: call through its
       // closure pair (issue #448). A union-typed one dispatches by
@@ -13357,6 +13550,9 @@ export final class FunctionLowerer {
     }
     let resolved = sym.resolveTarget();
     if (this.#cx().env.has(resolved.id)) {
+      if (this.#cx().watchedFieldDirty) {
+        lowerActiveMutableInvariants(this.#cx());
+      }
       // A local variable holding a function value: closure call.
       return this.#lowerClosureCall(call, multiOut);
     }
@@ -13375,6 +13571,11 @@ export final class FunctionLowerer {
       if (let (true, intrName) = this.wasm.intrinsics.get(intrDecl.id)) {
         return lowerIntrinsic(this.#cx(), intrName, call, multiOut);
       }
+    }
+    // Non-intrinsic free function call: check active mutable invariants
+    // before calling out when a watched `#` field was modified.
+    if (this.#cx().watchedFieldDirty) {
+      lowerActiveMutableInvariants(this.#cx());
     }
     // A generic call: the solved type arguments name a monomorphized
     // copy registered under the resolved symbol's name. A miss means
@@ -14167,7 +14368,7 @@ export final class FunctionLowerer {
    */
   #refinableCallType(call: Expression): Type | null {
     let nodeType = this.func.model.getNodeType(call);
-    if (nodeType == null || baseType(nodeType as Type) is VoidType) {
+    if (nodeType == null || baseType(nodeType) is VoidType) {
       return null;
     }
     if (this.#isInlineTupleTyped(call)) {

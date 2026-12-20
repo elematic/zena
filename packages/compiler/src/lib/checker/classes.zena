@@ -3,10 +3,10 @@ import { growable } from 'zena:core';
 import { FlowUnreachable } from '../analysis/flow.zena';
 import { walkEnter } from '../visitor.zena';
 import {
-  AccessorDeclaration, BlockStatement, CaseClassParam, ClassDeclaration, ConditionalBlock, Decorator, Expression, FieldDefinition, FieldInitializer, Identifier, MethodDefinition, MethodSignature, MixinDeclaration, NamedTypeAnnotation, Node, SealedVariant, SetterInfo, SourceLocation, SuperInitializer, TypeAnnotation, hasEnsuresClause, isBuiltinDecoratorName, isSymbolFieldDeclaration, syntacticMemberName
+  AccessorDeclaration, BlockStatement, CaseClassParam, ClassDeclaration, ConditionalBlock, ContractClause, Decorator, Expression, FieldDefinition, FieldInitializer, Identifier, MethodDefinition, MethodSignature, MixinDeclaration, NamedTypeAnnotation, Node, SealedVariant, SetterInfo, SourceLocation, SuperInitializer, TypeAnnotation, hasEnsuresClause, isBuiltinDecoratorName, isSymbolFieldDeclaration, syntacticMemberName
 } from '../ast.zena';
 import {
-  BooleanType, ClassType, ConditionalConformance, ConditionalConstraintInfo, DecoratedField, ErrorType, FieldInfo, FunctionDeclInfo, FunctionType, I32Type, InterfaceType, MemberInfo, MethodInfo, MixinType, OwnershipHandle, ReceiverKind, Type, TypeParameterType, VoidType, instantiateClassType, isNullableType, isScopedType, mentionsTypeParams, ownershipHandleInner, ownershipHandleOf, requiredParameterCount, scopedFieldNames, scopedInner, scopedTypeParamsOf, soleNonNullMember, typeCarriesOwner, typeToString
+  BooleanType, ClassInvariantInfo, ClassType, ConditionalConformance, ConditionalConstraintInfo, DecoratedField, ErrorType, FieldInfo, FunctionDeclInfo, FunctionType, I32Type, InterfaceType, MemberInfo, MethodInfo, MixinType, OwnershipHandle, ReceiverKind, Type, TypeParameterType, VoidType, instantiateClassType, isNullableType, isScopedType, mentionsTypeParams, ownershipHandleInner, ownershipHandleOf, requiredParameterCount, scopedFieldNames, scopedInner, scopedTypeParamsOf, soleNonNullMember, typeCarriesOwner, typeToString
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { ReadOnlyObligation } from '../semantic-model.zena';
@@ -18,7 +18,7 @@ import { checkInlineBindingUses, inlineParamsMatch } from './inline.zena';
 import { spliceDefaultArguments } from './calls.zena';
 import { BodyContext, CheckerContext } from './context.zena';
 import {
-  checkEnsuresClauses, checkRequiresClauses, rejectAddedRequires, rejectEnsuresClauses,
+  checkClassInvariant, checkEnsuresClauses, checkRequiresClauses, rejectAddedRequires, rejectEnsuresClauses,
   rejectRunClausesOnDeclare,
   rejectThisInRequires
 } from './contracts.zena';
@@ -678,6 +678,7 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
   classType.constructorType = null;
   classType.constructors.clear();
   classType.fieldSetterNames = null;
+  classType.invariants = null;
   classType.decoratedFields = null;
   classType.declaredFields = null;
   classType.sealedVariants = null;
@@ -1200,7 +1201,8 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
             false, // isAbstract
             fd.isStatic,
             actualFieldName.length > 0 && actualFieldName.sliceBytes(0, 1) == "#", // isPrivate
-            fd.value != null // hasInitializer
+            fd.value != null, // hasInitializer
+            fd.isFinal
           );
           members[actualFieldName] = registeredField;
 
@@ -1266,7 +1268,7 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
                 false, // isAbstract
                 fd.isStatic,
                 isPrivate,
-                false // isFinal
+                fd.isFinal
               );
             }
           }
@@ -1591,6 +1593,16 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
                 }
               }
             }
+            if (superMembers.has(accName)) {
+              let superField = superMembers[accName];
+              if (superField is FieldInfo && superField.isFinal) {
+                ctx.error(
+                  `Cannot override final method '${displayMemberName(accName)}'.`,
+                  DiagnosticCode.IncompatibleTypes,
+                  acc.loc
+                );
+              }
+            }
           }
           let getterType = new FunctionType(new Array<Type>(), accType, new FunctionDeclInfo(null, null, null, null, acc.isFinal));
           let isPrivate = getterName.length > 0 && getterName.sliceBytes(0, 1) == "#";
@@ -1621,6 +1633,16 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
                     acc.loc
                   );
                 }
+              }
+            }
+            if (superMembers.has(accName)) {
+              let superField = superMembers[accName];
+              if (superField is FieldInfo && superField.isFinal) {
+                ctx.error(
+                  `Cannot override final method '${displayMemberName(accName)}'.`,
+                  DiagnosticCode.IncompatibleTypes,
+                  acc.loc
+                );
               }
             }
           }
@@ -1701,6 +1723,19 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
             isPrivate,
             false // isFinal
           );
+        }
+      }
+      case ContractClause as clause: {
+        if (cd.isExtension) {
+          ctx.error(
+            "Extension classes cannot declare invariants.",
+            DiagnosticCode.TypeMismatch,
+            clause.loc
+          );
+        } else {
+          let invs = classType.invariants ?? new GrowableArray<ClassInvariantInfo>();
+          classType.invariants = invs;
+          invs.push(new ClassInvariantInfo(clause, ctx.model.sourcePath));
         }
       }
       case _: {}
@@ -2070,6 +2105,13 @@ function registerConditionalBlock(
           }
         }
         memberNodeConditions[acc.id as i32] = resolvedConstraints;
+      }
+      case ContractClause as clause: {
+        ctx.error(
+          "Conditional 'when' blocks cannot declare invariants.",
+          DiagnosticCode.TypeMismatch,
+          clause.loc
+        );
       }
       case _: {}
     }
@@ -2688,29 +2730,44 @@ export function checkClassBodies(
     }
   }
 
+  // Check field initializers first so every field's inferred type is known
+  // before class invariants (which may appear anywhere in the class body).
   var instanceFieldIndex = 0;
   var staticFieldIndex = 0;
-  let bi = 0;
   for (let member in cd.body) {
-    match (member) {
-      case FieldDefinition as fd: {
-        let fieldOrder = if (fd.isStatic) staticFieldOrder else instanceFieldOrder;
-        let fieldIndex = if (fd.isStatic) staticFieldIndex else instanceFieldIndex;
-        if (fd.value != null) {
-          let declared = fieldDeclaredName(ctx, fd);
-          let decoratedField = decoratedFieldOf(classType, declared);
-          if (decoratedField != null) {
-            checkDecoratedFieldInitializer(ctx, fd, decoratedField);
-          } else {
-            checkFieldInitializer(ctx, classType, fd, declared, fieldIndex, fieldOrder);
-          }
-        }
-        if (fd.isStatic) {
-          staticFieldIndex = staticFieldIndex + 1;
+    if (member is FieldDefinition) {
+      let fd = member;
+      let fieldOrder = if (fd.isStatic) staticFieldOrder else instanceFieldOrder;
+      let fieldIndex = if (fd.isStatic) staticFieldIndex else instanceFieldIndex;
+      if (fd.value != null) {
+        let declared = fieldDeclaredName(ctx, fd);
+        let decoratedField = decoratedFieldOf(classType, declared);
+        if (decoratedField != null) {
+          checkDecoratedFieldInitializer(ctx, fd, decoratedField);
         } else {
-          instanceFieldIndex = instanceFieldIndex + 1;
+          checkFieldInitializer(ctx, classType, fd, declared, fieldIndex, fieldOrder);
         }
       }
+      if (fd.isStatic) {
+        staticFieldIndex = staticFieldIndex + 1;
+      } else {
+        instanceFieldIndex = instanceFieldIndex + 1;
+      }
+    }
+  }
+
+  // Check declared class invariants and classify each as immutable or mutable
+  // #-private (populating watchedFields) before checking method bodies.
+  let declaredInvariants = classType.invariants;
+  if (declaredInvariants != null) {
+    for (let invInfo in declaredInvariants) {
+      checkClassInvariant(ctx, classType, invInfo);
+    }
+  }
+
+  for (let member in cd.body) {
+    match (member) {
+      case FieldDefinition {}: {}
       case MethodDefinition as md: {
         let sigType = ctx.model.getNodeTypeDirect(md);
         if (sigType is FunctionType) {

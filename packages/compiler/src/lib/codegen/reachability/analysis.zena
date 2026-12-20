@@ -112,10 +112,10 @@ function findDecoratorIntermediates(ct: ClassType, classDecls: HashMap<SymbolId,
       if (classDecls.has(scId)) {
         let scDecl = classDecls[scId];
         if (scDecl is MixinDeclaration) {
-          for (let m in (scDecl as MixinDeclaration).body) {
+          for (let m in scDecl.body) {
             if (m === node ||
                 (m is AccessorDeclaration &&
-                 ((m as AccessorDeclaration).setter as Node) === node)) {
+                 (m.setter as Node) === node)) {
               found.push(sc);
               break;
             }
@@ -136,12 +136,12 @@ function findDeclaringMixinIntermediate(ct: ClassType, classDecls: HashMap<Symbo
     if (classDecls.has(scId)) {
       let scDecl = classDecls[scId];
       if (scDecl is MixinDeclaration) {
-        for (let m in (scDecl as MixinDeclaration).body) {
+        for (let m in scDecl.body) {
           if (m === node) {
             return sc;
           }
           if (m is AccessorDeclaration &&
-              ((m as AccessorDeclaration).setter as Node) === node) {
+              (m.setter as Node) === node) {
             return sc;
           }
         }
@@ -163,7 +163,7 @@ function findDeclaringMixinIntermediate(ct: ClassType, classDecls: HashMap<Symbo
  * carrying type arguments are keyed by string instead.
  */
 function referrerKey(isSymbol: boolean, id: i32, ct: ClassType | null) {
-  let ctUid = if (ct != null) (ct as ClassType).uid else 0;
+  let ctUid = ct?.uid ?? 0;
   let sym: i64 = if (isSymbol) 1 else 0;
   return ((ctUid as i64) * 2 + sym) * 4294967296 + ((id as i64) + 2147483648);
 }
@@ -182,10 +182,10 @@ function isGenericMethod(mi: MethodInfo): boolean {
  * The type a non-generic alias names. A generic alias keeps its
  * unsubstituted target, so it stays as it is.
  */
-function unwrapPlainAlias(t: Type): Type {
+function unwrapPlainAlias(t: Type) {
   var u = t;
-  while (u is TypeAliasType && (u as TypeAliasType).typeParameters == null) {
-    u = (u as TypeAliasType).target;
+  while (u is TypeAliasType && u.typeParameters == null) {
+    u = u.target;
   }
   return u;
 }
@@ -243,6 +243,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
    */
   recordResultMethodCalls = new Set<String>();
   reachedMembers = new Set<String>();
+  #notedInvariantClasses = new HashSet<ClassKey>();
   /**
    * Members traversed with `currentReachable` set, tracked apart from
    * `reachedMembers` for the same reason `queueReferrer` keeps
@@ -731,7 +732,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         if (deferred != null) {
           let {node} = func;
           if (node != null) {
-            deferred.checkBodyOfNode((node as Node).id as i32);
+            deferred.checkBodyOfNode(node.id as i32);
           }
         }
 
@@ -757,13 +758,13 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
           let owner = func.classType;
           if ((func.isCaseClassEq || func.isCaseClassHash) && owner != null) {
             let opName = if (func.isCaseClassEq) "==" else "hashCode";
-            this.#noteFieldStaticTargets(owner as ClassType, opName);
+            this.#noteFieldStaticTargets(owner, opName);
           }
           let {intrinsic} = func;
           let intrinsicArgs = func.typeArguments;
           if (intrinsic != null && intrinsicArgs != null) {
-            let opName = if ((intrinsic as String) == "eq") "==" else "hashCode";
-            for (let ta in intrinsicArgs as Array<Type>) {
+            let opName = if ((intrinsic) == "eq") "==" else "hashCode";
+            for (let ta in intrinsicArgs) {
               this.notePendingStaticTargets(ta, opName);
             }
           }
@@ -774,7 +775,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         let releaseArgs = func.typeArguments;
         if (func.intrinsic != null && (func.intrinsic as String) == "release_owned" &&
             releaseArgs != null) {
-          for (let ta in releaseArgs as Array<Type>) {
+          for (let ta in releaseArgs) {
             this.noteReleaseTargets(ta, func.model);
           }
         }
@@ -791,6 +792,9 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
           for (let fieldType in scopedFieldTypesAt(this.wasm, releaseOwner)) {
             this.noteReleaseTargets(fieldType, func.model);
           }
+        }
+        if (releaseOwner != null && !func.isStatic && !func.isClassInvariant) {
+          this.#noteClassInvariantsFor(releaseOwner, func.model);
         }
         if (!func.isImport) {
           this.wasm.addFunction(func);
@@ -1008,9 +1012,9 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     let blockingWait =
         this.wasm.getStdlibFunc('wasi', 'waitableSetWait');
     var anyDoorReached =
-        (awaitPacked != null && (awaitPacked as WasmFunction).isReached) ||
-        (awaitWaitable != null && (awaitWaitable as WasmFunction).isReached) ||
-        (blockingWait != null && (blockingWait as WasmFunction).isReached);
+        (awaitPacked != null && awaitPacked.isReached) ||
+        (awaitWaitable != null && awaitWaitable.isReached) ||
+        (blockingWait != null && blockingWait.isReached);
     // A declared world's async export wrappers (`*_export`) hand the
     // event loop a value through `finishTask`, which only an async
     // export's entry and callback can deliver: a program with one needs
@@ -1026,7 +1030,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         wrapper = unit;
         for (let stmt in unit.ast.body) {
           if (stmt is FunctionDeclaration) {
-            let fn = stmt as FunctionDeclaration;
+            let fn = stmt;
             if (!fn.exported) { continue; }
             if (fn.name.name.endsWith(componentExportSuffix)) {
               anyDoorReached = true;
@@ -1096,7 +1100,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     for (let id in gKeys) {
       let decl = model.globalDeclarations[id];
       if (decl is FunctionDeclaration) {
-        let fn = decl as FunctionDeclaration;
+        let fn = decl;
         if (fn.exported && fn.name.name == name) {
           this.queueReferrer(new Referrer(true, id, -1, model, null, true));
           return;
@@ -1343,7 +1347,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         for (let id in globalKeys) {
           let decls = model.getGlobalDeclarations(id);
           if (decls != null) {
-            for (let decl in (decls as GrowableArray<Node>)) {
+            for (let decl in (decls)) {
               this.nodeIdToNode[decl.id as i32] = decl;
               this.nodeIdToModel[decl.id as i32] = model;
             }
@@ -1476,8 +1480,8 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
           // declaration yet, and the index is built before the walk
           // that would ask for it. The two agree — the checked
           // signature's type parameters are the written ones.
-          let {typeParameters} = initNode as FunctionExpression;
-          let len = if (typeParameters != null) typeParameters.length else 0;
+          let {typeParameters} = initNode;
+          let len = typeParameters?.length ?? 0;
           if (len > 0) {
             this.wasm.genericFunctions[id] = initNode;
             this.wasm.genericFunctionModels[id] = model;
@@ -1854,7 +1858,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
             if (hasPhysical) {
               let hasGetter = this.wasm.classMethodMap.has(getClassMethodKey(getClassKey(cType), methName));
               if (!hasGetter) {
-                this.specializer.registerClassMethod(cType, null, methName, null, true, false, backingName, this.program.units[0].model, null);
+                this.specializer.registerClassMethod(cType, null, methName, null, true, false, backingName, this.getClassModel(cType), null);
               }
             }
           } else if (methName.startsWith("set#")) {
@@ -1889,7 +1893,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
             if (hasPhysical) {
               let hasSetter = this.wasm.classMethodMap.has(getClassMethodKey(getClassKey(cType), methName));
               if (!hasSetter) {
-                this.specializer.registerClassMethod(cType, null, methName, null, false, true, backingName, this.program.units[0].model, null);
+                this.specializer.registerClassMethod(cType, null, methName, null, false, true, backingName, this.getClassModel(cType), null);
               }
             }
           }
@@ -2632,7 +2636,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     var owner: ClassType | null = null;
     var c: ClassType | null = ct;
     while (c != null) {
-      let cc = c as ClassType;
+      let cc = c;
       var listed = false;
       for (let n in this.wasm.classVtable(getClassKey(cc))) {
         if (n == slotName) {
@@ -2649,7 +2653,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       perClass[cacheKey] = "";
       return null;
     }
-    let o = owner as ClassType;
+    let o = owner;
     let key = `${getClassKey(o.genericSource ?? o) as String}|${slotName}`;
     perClass[cacheKey] = key;
     return key;
@@ -2671,19 +2675,19 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       if (classType == null || methodName == null || f.isStatic) {
         continue;
       }
-      let ct = classType as ClassType;
-      let key = this.#slotOwnerKey(ct, methodName as String);
+      let ct = classType;
+      let key = this.#slotOwnerKey(ct, methodName);
       if (key == null) {
         continue;
       }
       if (ownOnly) {
         let ownKey = (getClassKey(ct.genericSource ?? ct) as String) + "|" +
-            (methodName as String);
-        if (ownKey == (key as String)) {
+            (methodName);
+        if (ownKey == (key)) {
           continue;
         }
       }
-      keys.add(key as String);
+      keys.add(key);
     }
     return keys;
   }
@@ -2755,7 +2759,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       }
       var c: ClassType | null = pend.classType;
       while (c != null) {
-        let cc = c as ClassType;
+        let cc = c;
         let key = getClassMethodKey(getClassKey(cc), pend.memberName);
         if (let (true, f) = this.wasm.classMethodMap.get(key)) {
           pend.resolved = true;
@@ -2786,7 +2790,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       if (vtableGlobal == null) {
         continue;
       }
-      let init = (vtableGlobal as WasmGlobal).initVTable;
+      let init = vtableGlobal.initVTable;
       let ct = info.structType.classType;
       if (init == null || ct == null) {
         continue;
@@ -2797,8 +2801,8 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         if (this.reachedFunctionsSet.has(f)) {
           continue;
         }
-        let key = this.#slotOwnerKey(ct as ClassType, fields[i].name as String);
-        if (key != null && keys.has(key as String)) {
+        let key = this.#slotOwnerKey(ct, fields[i].name as String);
+        if (key != null && keys.has(key)) {
           this.markFunctionReached(f);
           changed = true;
         }
@@ -2831,23 +2835,23 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       if (vtableStructType == null || ct == null) {
         continue;
       }
-      let vst = vtableStructType as WasmStruct;
+      let vst = vtableStructType;
       var init: VTableInit | null = null;
       let {vtableGlobal} = info;
       if (vtableGlobal != null) {
-        init = (vtableGlobal as WasmGlobal).initVTable;
+        init = vtableGlobal.initVTable;
       }
       let keptFields = new Array<WasmField>();
       let keptFuncs = new Array<WasmFunction>();
       for (var i = 0; i < vst.fields.length; i += 1) {
         let field = vst.fields[i];
-        let key = this.#slotOwnerKey(ct as ClassType, field.name as String);
-        if (key == null || !dispatched.has(key as String)) {
+        let key = this.#slotOwnerKey(ct, field.name as String);
+        if (key == null || !dispatched.has(key)) {
           continue;
         }
         keptFields.push(field);
-        if (init != null && i < (init as VTableInit).funcs.length) {
-          keptFuncs.push((init as VTableInit).funcs[i]);
+        if (init != null && i < init.funcs.length) {
+          keptFuncs.push(init.funcs[i]);
         }
       }
       while (vst.fields.length > 0) {
@@ -2858,7 +2862,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       }
       if (init != null) {
         // The builder made this list, as a GrowableArray.
-        let funcs = (init as VTableInit).funcs as GrowableArray<WasmFunction>;
+        let funcs = init.funcs;
         while (funcs.length > 0) {
           funcs.pop();
         }
@@ -3123,7 +3127,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         field = f;
       }
       if (vst.fieldIndexByName("<typeinfo>") < 0) {
-        prependField(vst, field as WasmField);
+        prependField(vst, field);
       }
       if (root.superStruct == null) {
         root.superStruct = vtableBase;
@@ -3363,8 +3367,8 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         let chain = new Array<ClassType>();
         var cc: ClassType | null = cType;
         while (cc != null) {
-          chain.push(cc as ClassType);
-          cc = (cc as ClassType).superType;
+          chain.push(cc);
+          cc = cc.superType;
         }
         let orderedNames = new Array<String>();
         let seenNames = new Set<String>();
@@ -3928,7 +3932,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       if (vtableGlobal != null) {
         let init = vtableGlobal.initVTable;
         if (init != null) {
-          let funcs = init.funcs as GrowableArray<WasmFunction>;
+          let funcs = init.funcs;
           while (funcs.length > 0) {
             funcs.pop();
           }
@@ -3969,14 +3973,14 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     if (!(sub is FunctionType)) {
       return null;
     }
-    var subFt = sub as FunctionType;
+    var subFt = sub;
     let mtps = subFt.typeParameters;
     if (mtps != null && mtps.length > 0) {
       let resub = substituteTypeParamsInCodegen(this.wasm, mtps, typeArgs, subFt as Type);
       if (!(resub is FunctionType)) {
         return null;
       }
-      subFt = resub as FunctionType;
+      subFt = resub;
     }
     return subFt;
   }
@@ -4156,8 +4160,8 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         continue;
       }
       if (ip is FunctionType && cp is FunctionType) {
-        let ipf = ip as FunctionType;
-        let cpf = cp as FunctionType;
+        let ipf = ip;
+        let cpf = cp;
         let sIface = getClosureStruct(this.wasm, ipf);
         let sImpl = getClosureStruct(this.wasm, cpf);
         if (sIface == sImpl) {
@@ -4177,8 +4181,8 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
             continue;
           }
           if (ipk is InterfaceType && cpk is ClassType) {
-            let packIface = ipk as InterfaceType;
-            let packClass = cpk as ClassType;
+            let packIface = ipk;
+            let packClass = cpk;
             this.demandPackPair(packClass, packIface);
             // +1: the closure impl signature's param 0 is the ctx.
             packs.push(new ForwarderParamPack(k + 1,
@@ -4220,8 +4224,8 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       let ir = ifaceFt.returnType;
       let cr = implFt.returnType;
       if (ir is InterfaceType && cr is ClassType) {
-        let retIface = ir as InterfaceType;
-        let retClass = cr as ClassType;
+        let retIface = ir;
+        let retClass = cr;
         this.demandPackPair(retClass, retIface);
         trampFunc.trampolineResultPackPair = getClassInterfaceKey(getClassKey(retClass), getInterfaceKey(retIface));
         trampFunc.trampolineResultPackIface = getInterfaceKey(retIface);
@@ -4377,7 +4381,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
           let itParams = getInterfaceTypeParameters(iface);
           let subFt = substituteTypeParamsInCodegen(this.wasm, itParams, iface.typeArguments, ft);
           if (subFt is FunctionType) {
-            let resolvedFt = subFt as FunctionType;
+            let resolvedFt = subFt;
             let sigKey = getSignatureKey(resolvedFt);
             let mKeyWithSig = getClassMethodKey(getClassKey(currClass), fName + sigKey);
             if (this.wasm.classMethodMap.has(mKeyWithSig)) {
@@ -4510,7 +4514,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
                 if (!(funcs is GrowableArray<WasmFunction>)) {
                   throw new Error("Internal error: class-interface vtable funcs list is not growable");
                 }
-                let growable = funcs as GrowableArray<WasmFunction>;
+                let growable = funcs;
                 for (var i = growable.length; i < vstNow.fields.length; i += 1) {
                   let tramp = this.#buildTrampolineForSlot(cType, cName, iface, iName, vstNow, i);
                   tramp.isReferenceTaken = true;
@@ -4796,7 +4800,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     var above = false;
     var curr = ct.superType;
     while (curr != null && !above) {
-      let anc = curr as ClassType;
+      let anc = curr;
       above = this.#equalityBases.has(getClassKey(anc) as String);
       curr = anc.superType;
     }
@@ -4893,7 +4897,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
 
   #traverseDependenciesFor(deps: SymbolDependencies, model: SemanticModel, classType: ClassType | null, typeArguments: Array<Type> | null, node: Node | null, decoratorApp: ClassType | null): void {
     let ctParams: Array<TypeParameterType> | null = if (classType != null) getClassTypeParameters(classType) else null;
-    let ctArgs: Array<Type> | null = if (classType != null) classType.typeArguments else null;
+    let ctArgs = classType?.typeArguments;
     let decParams: Array<TypeParameterType> | null = if (decoratorApp != null && decoratorApp.typeArguments != null) {
       getClassTypeParameters(decoratorApp)
     } else {
@@ -4915,7 +4919,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     let ownTypeParams = if (node == null || typeArguments == null) {
       null
     } else {
-      enclosingOwnTypeParameters(model, node as Node)
+      enclosingOwnTypeParameters(model, node)
     };
 
     let resolveType = (t: Type) => {
@@ -5277,7 +5281,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       if (closureKey.specializesFunction() && funcTypeNode != null) {
         funcTypeNode = substituteTypeParamsInCodegen(this.wasm,
             enclosingFnParams as Array<TypeParameterType>,
-            typeArguments as Array<Type>, funcTypeNode as Type);
+            typeArguments as Array<Type>, funcTypeNode);
       }
       
       let params = growable<ValType>([new ValTypeStructRef()]); // ctx
@@ -5394,7 +5398,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         if (closureKey.specializesFunction() && symType != null) {
           symType = substituteTypeParamsInCodegen(this.wasm,
               enclosingFnParams as Array<TypeParameterType>,
-              typeArguments as Array<Type>, symType as Type);
+              typeArguments as Array<Type>, symType);
         }
         let valType = typeToValType(this.wasm, symType as Type);
         var fieldType = valType;
@@ -5405,7 +5409,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         fields.push(new WasmField("capture_" + i32ToString(symId as i32), fieldType, false));
       }
       
-      let typeParameters = if (classType != null) classType.typeParameters else null;
+      let typeParameters = classType?.typeParameters;
       let isGenericTemplate = classType != null &&
                               typeParameters != null &&
                               typeParameters.length > 0 &&
@@ -5695,6 +5699,65 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       if (clauses == null) { continue; }
       for (let clause in clauses) {
         this.visitor.discoverNodeTypes(clause, model, resolveType);
+      }
+    }
+  }
+
+  /**
+   * Reaches the declared class invariants of `ct` and its superclasses (their
+   * failure messages, `$contractFailed`, and any pure callees / dependencies)
+   * and registers a per-class invariant `WasmFunction` on
+   * `wasm.classInvariantFuncs` for value analysis and the static verifier.
+   */
+  #noteClassInvariantsFor(ct: ClassType, fallbackModel: SemanticModel): void {
+    var curr: ClassType | null = ct;
+    while (curr != null) {
+      let c = curr;
+      curr = c.superType;
+      if (c.isMixinIntermediate || c.isExtension || !isConcrete(c)) { continue; }
+      let invs = c.canonical().invariants;
+      if (invs == null || invs.length == 0) { continue; }
+      let cKey = getClassKey(c);
+      if (this.#notedInvariantClasses.has(cKey)) { continue; }
+      this.#notedInvariantClasses.add(cKey);
+      this.typeLowerer.discoverType(c, fallbackModel);
+      let infoOpt = if (let (true, info) = this.wasm.classInfos.get(cKey)) info else null;
+      if (infoOpt == null) { continue; }
+      let resolveType = (t: Type) => {
+        if (c.typeArguments != null) {
+          return substituteTypeParamsInClassContext(this.wasm, c, t);
+        }
+        return t;
+      };
+      for (let invInfo in invs) {
+        let unit = this.program.unitFor(invInfo.modelPath);
+        let invModel = unit?.model ?? fallbackModel;
+        if (let (true, deps) = invModel.nodeDependencies.get(invInfo.clause.id as i32)) {
+          this.traverseDependencies(deps, invModel, c, null, null);
+        }
+        this.visitor.discoverNodeTypes(invInfo.clause, invModel, resolveType);
+      }
+      let structType = infoOpt.structType;
+      if (!this.wasm.classInvariantFuncs.has(structType)) {
+        let firstUnit = this.program.unitFor(invs[0].modelPath);
+        let firstModel = firstUnit?.model ?? fallbackModel;
+        let sig = this.wasm.getSignature(
+          growable<ValType>([new ValTypeRef(structType) as ValType]),
+          new Array<ValType>()
+        );
+        let invFunc = new WasmFunction(sig, null, firstModel);
+        invFunc.isClauseOnly = true;
+        invFunc.isClassInvariant = true;
+        invFunc.classType = c;
+        invFunc.structType = structType;
+        invFunc.name = `${c.name}.<invariants>`;
+        this.wasm.classInvariantFuncs[structType] = invFunc;
+        if (this.wasm.lowersEveryClause) {
+          let savedReachable = this.currentReachable;
+          this.currentReachable = true;
+          this.markFunctionReached(invFunc);
+          this.currentReachable = savedReachable;
+        }
       }
     }
   }
@@ -6102,7 +6165,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
             if (decls != null) {
               let {visitor} = this;
               let resolver = (t: Type) => t;
-              let declList = decls as GrowableArray<Node>;
+              let declList = decls;
               for (let decl in declList) {
                 visitor.discoverNodeTypes(decl, model, resolver);
                 if (decl is FunctionDeclaration) {
@@ -6247,7 +6310,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
                     }
                     var methName = getMethodName(nodeModel, node);
                     if (scope != null && methName.startsWith("#")) {
-                      methName = `${scope as String}::${methName}`;
+                      methName = `${scope}::${methName}`;
                     }
                     let regF = specializer.registerClassMethod(ct, cd, methName, node, false, false, null, nodeModel, null);
                     regF.declaringType = decInt;
@@ -6263,7 +6326,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
                       rawAccName
                     };
                     let accPrefix = if (!isSubjectRename && scope != null && rawAccName.startsWith("#")) {
-                      (scope as String) + "::"
+                      (scope) + "::"
                     } else {
                       ""
                     };
@@ -6400,7 +6463,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
               } else if (decoratorInts.length == 0 && node is AccessorDeclaration && ref.classType != null && !refClassIsErasure) {
                 let ct = ref.classType as ClassType;
                 getClassKey(ct);
-                let accName = memberKeyOf(model, node.name as Node);
+                let accName = memberKeyOf(model, node.name);
                 if (accName != "") {
                   let lookupId = (ct.genericSource ?? ct).symbolId;
                   let cd = if (let (true, decl) = this.classDecls.get(lookupId)) decl else null;
@@ -6435,7 +6498,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
                   let {setter} = node;
                   if (setter != null) {
                     let regS = specializer.registerClassMethod(ct, cd, `${accPrefix}set#${accName}`, setter, false, false, null, nodeModel, null);
-                    regS.declaringType = findDeclaringMixinIntermediate(ct, this.classDecls, setter as Node);
+                    regS.declaringType = findDeclaringMixinIntermediate(ct, this.classDecls, setter);
                     applyMixinPrivateScope(regS, setter, mixScope);
                     if (ref.isReachable && (isConcrete(ct) || node.isStatic)) {
                       this.wasm.addFunction(regS);
@@ -6456,7 +6519,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
                   }
                 } else {
                   let cKey = getClassKey(ct);
-                  let propName = memberKeyOf(model, node.name as Node);
+                  let propName = memberKeyOf(model, node.name);
                   let {typeParameters} = ct;
                   let isGenericTemplate = typeParameters != null && 
                                           typeParameters.length > 0 && 
@@ -6514,6 +6577,23 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
             }
           }
         }
+        // Any reached class type with declared invariants (including classes
+        // received only as parameters from another package) needs its
+        // invariant dependencies and per-class invariant body registered.
+        let unnotedInvariants = new Array<ClassType>();
+        for (let cPair in this.wasm.classInfos) {
+          let ct = cPair.value.structType.classType;
+          if (ct != null && !ct.isMixinIntermediate && !ct.isExtension && isConcrete(ct)) {
+            let invs = ct.canonical().invariants;
+            if (invs != null && invs.length > 0 && !this.#notedInvariantClasses.has(cPair.key)) {
+              unnotedInvariants.push(ct);
+            }
+          }
+        }
+        for (let ct in unnotedInvariants) {
+          this.#noteClassInvariantsFor(ct, this.getClassModel(ct));
+          progress = true;
+        }
       }
     }
     performance.add("codegen-discovery-queues-items", 0.0, items);
@@ -6536,7 +6616,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
 function enclosingOwnTypeParameters(model: SemanticModel, node: Node): Array<TypeParameterType> | null {
   var curr: Node | null = node;
   while (curr != null) {
-    let c = curr as Node;
+    let c = curr;
     if (c is FunctionExpression || c is MethodDefinition) {
       let t = model.getNodeType(c);
       if (t is FunctionType) {
@@ -6555,7 +6635,7 @@ function enclosingOwnTypeParameters(model: SemanticModel, node: Node): Array<Typ
 }
 
 function getMethodName(model: SemanticModel, md: MethodDefinition): String {
-  return memberKeyOf(model, md.name as Node);
+  return memberKeyOf(model, md.name);
 }
 
 
@@ -6638,7 +6718,7 @@ function collectNamedClasses(t: Type, out: GrowableArray<ClassType>,
       collectNamedClasses(ta.target, out, depth + 1, throughTuples);
       let {typeArguments} = ta;
       if (typeArguments != null) {
-        for (let a in typeArguments as Array<Type>) {
+        for (let a in typeArguments) {
           collectNamedClasses(a, out, depth + 1, throughTuples);
         }
       }

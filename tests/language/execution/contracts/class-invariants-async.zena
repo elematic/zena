@@ -1,0 +1,55 @@
+// @mode: run
+// @result: 11
+
+// Mutable `#`-private class invariants with `async` / `await`:
+// - mutating a watched `#`-private field and then `await`ing checks the invariant before suspension
+// - restoring the invariant before `await` succeeds
+
+import {Future, Completer, scheduleMicrotask} from 'zena:async';
+
+let later = <T>(value: T): Future<T> => {
+  let c = new Completer<T>();
+  scheduleMicrotask(() => {
+    c.complete(value);
+  });
+  return c.future;
+};
+
+final class AsyncCounter {
+  var #value: i32 = 0;
+
+  invariant (this.#value >= 0);
+
+  new(initial: i32) {
+    this.#value = initial;
+  }
+
+  async suspendWhileBroken(): Future<i32> {
+    this.#value = -1;
+    let x = await later(1);
+    this.#value = x;
+    return this.#value;
+  }
+
+  async suspendAfterRestore(): Future<i32> {
+    this.#value = -1;
+    this.#value = 5;
+    let x = await later(5);
+    this.#value += x;
+    return this.#value;
+  }
+}
+
+export let main = async (): Future<i32> => {
+  let c = new AsyncCounter(1);
+  let ok = await c.suspendAfterRestore(); // 10
+  var caught = 0;
+  try {
+    await c.suspendWhileBroken();
+  } catch (e) {
+    if (e is ContractError) {
+      caught = 1;
+    }
+  }
+  return ok + caught;
+};

@@ -1,0 +1,168 @@
+// @mode: check
+
+// Declared class invariants: immutable and mutable `#`-private read rules.
+
+function isOrdered(a: i32, b: i32): boolean {
+  return a <= b;
+}
+
+final class Inner {
+  value: i32;
+  var count: i32 = 0;
+  new(this.value);
+  check(): boolean {
+    return this.value >= 0;
+  }
+}
+
+function takesObj(x: Inner): boolean {
+  return x.value >= 0;
+}
+
+// --- Valid immutable invariants ---
+
+final class ValidImmutable {
+  low: i32;
+  high: i32;
+  inner: Inner;
+  items: FixedArray<i32>;
+  frozen: ImmutableArray<i32>;
+
+  invariant (this.low <= this.high);
+  debug invariant (this.high >= 0);
+  static invariant (isOrdered(this.low, this.high));
+  invariant (this.inner.value >= 0);
+  invariant (this.items.length >= 0);
+  invariant (this.frozen.length == 0 || this.frozen[0] >= 0);
+
+  new(this.low, this.high, this.inner, this.items, this.frozen);
+}
+
+class ValidCase(x: i32, y: i32) {
+  invariant (this.x <= this.y);
+}
+
+class OpenWithFinalAndPrivate {
+  final bound: i32;
+  #secret: i32;
+
+  invariant (this.bound >= 0);
+  invariant (this.#secret >= 0);
+
+  new(this.bound, secret: i32) : #secret = secret {}
+}
+
+// --- Valid mutable `#`-private invariants ---
+
+class OpenWithMutablePrivate {
+  var #buffer: FixedArray<i32>;
+  var #length: i32 = 0;
+  var(#count) count: i32 = 0;
+
+  invariant (0 <= this.#length && this.#length <= this.#buffer.length);
+  invariant (this.#count >= 0);
+
+  new(cap: i32) : #buffer = new FixedArray<i32>(cap, 0) {}
+}
+
+final class FinalWithVarPrivateField {
+  var(#count) count: i32 = 0;
+  invariant (this.#count >= 0 && this.count >= 0);
+  new();
+}
+
+// --- Invalid invariants ---
+
+final class BadNonBoolean {
+  x: i32;
+  invariant (this.x); // @error: Condition must be a boolean type, got 'i32'.
+  new(this.x);
+}
+
+final class BadPublicVar {
+  var x: i32;
+  invariant (this.x >= 0); // @error: 'x' is a public 'var' field
+  new(this.x);
+}
+
+final class BadMutableArrayElement {
+  var #buffer: FixedArray<i32>;
+  invariant (this.#buffer.length == 0 || this.#buffer[0] >= 0); // @error: An invariant cannot read elements of a 'FixedArray'
+  new(cap: i32) : #buffer = new FixedArray<i32>(cap, 0) {}
+}
+
+final class BadOtherObjectVar {
+  inner: Inner;
+  invariant (this.inner.count >= 0); // @error: An invariant cannot read mutable field 'count' of another object.
+  new(this.inner);
+}
+
+class BadOpenOverridableField {
+  x: i32;
+  var(#count) count: i32 = 0;
+  invariant (this.x >= 0); // @error: A subclass can replace 'x' with a getter
+  invariant (this.count >= 0); // @error: A subclass can replace 'count' with a getter
+  new(this.x);
+}
+
+final class BadGetter {
+  #x: i32;
+  value: i32 {
+    get {
+      return this.#x;
+    }
+  }
+  invariant (this.value >= 0); // @error: An invariant cannot read getter 'value'
+  new(x: i32) : #x = x {}
+}
+
+final class BadMethodCall {
+  inner: Inner;
+  #check(): boolean {
+    return true;
+  }
+  invariant (this.#check()); // @error: An invariant cannot call method '#check'
+  invariant (this.inner.check()); // @error: An invariant cannot call method 'check'
+  new(this.inner);
+}
+
+final class BadObjectArg {
+  inner: Inner;
+  invariant (takesObj(this.inner)); // @error: An invariant can only pass immutable values
+  new(this.inner);
+}
+
+final class BadObjectEq {
+  a: Inner;
+  b: Inner;
+  invariant (this.a == this.b); // @error: An invariant cannot use '==' on objects
+  new(this.a, this.b);
+}
+
+final class BadSideEffects {
+  var #x: i32 = 0;
+  invariant ((this.#x = 1) == 1); // @error: A class 'invariant' condition cannot assign.
+  new();
+}
+
+var mutableGlobal = 0;
+
+final class BadMutableGlobal {
+  x: i32;
+  invariant (this.x > mutableGlobal); // @error: An invariant cannot read mutable module variable 'mutableGlobal'.
+  new(this.x);
+}
+
+final class BadGrowableArray {
+  #items: GrowableArray<i32>;
+  invariant (this.#items.length >= 0); // @error: An invariant cannot read getter 'length'
+  new() : #items = new GrowableArray<i32>() {}
+}
+
+extension class BadExtension on i32 {
+  invariant (this >= 0); // @error: Extension classes cannot declare invariants.
+}
+
+mixin BadMixin {
+  invariant (true); // @error: Mixins cannot declare invariants.
+}

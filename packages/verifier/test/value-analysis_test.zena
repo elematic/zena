@@ -48,7 +48,7 @@ async function analyzeLibrary(file: String): Future<(Verifier, HashMap<String, V
     if (key.node == null || key.isClauseOnly || key.model.sourcePath != path) {
       continue;
     }
-    analyses[displayName(key)] = new ValueAnalysis(value, bodies, effects);
+    analyses[displayName(key)] = new ValueAnalysis(value, bodies, effects, null, null, key);
   }
   return (verifier, analyses);
 }
@@ -83,7 +83,7 @@ async function analyzeEntry(file: String): Future<(Verifier, HashMap<String, Val
     if (key.node == null || key.isClauseOnly || key.model.sourcePath != entry) {
       continue;
     }
-    analyses[displayName(key)] = new ValueAnalysis(value, bodies, effects);
+    analyses[displayName(key)] = new ValueAnalysis(value, bodies, effects, null, null, key);
   }
   return (verifier, analyses);
 }
@@ -352,7 +352,7 @@ export let tests = suite(
         var midAfter: ValueAnalysis | null = null;
         for (let {key, value} in bodies) {
           if (displayName(key) == 'midpointInBounds') {
-            midAfter = new ValueAnalysis(value, bodies, effects, null, provedIds);
+            midAfter = new ValueAnalysis(value, bodies, effects, null, provedIds, key);
           }
         }
         isTrue(midAfter != null, 'found midpointInBounds body');
@@ -360,6 +360,42 @@ export let tests = suite(
         isTrue(bridged.isSettled);
         equal(bridged.accessCount, 1);
         equal(bridged.accessesInBounds, 1);
+      }
+    );
+
+    test(
+      'class-invariants.zena: proves GrowableList raw array accesses in bounds and respects soundness',
+      async () => {
+        let (verifier, analyses) = await analyzeLibrary('class-invariants.zena');
+
+        // GrowableList<T> operator [] and operator []= prove raw this.#buffer[index] in bounds!
+        let getItem = getAnalysis(analyses, 'GrowableList.[]');
+        isTrue(getItem.isSettled, 'GrowableList.[] settled');
+        equal(getItem.accessCount, 1);
+        equal(getItem.accessesInBounds, 1);
+
+        let setItem = getAnalysis(analyses, 'GrowableList.[]=');
+        isTrue(setItem.isSettled, 'GrowableList.[]= settled');
+        equal(setItem.accessCount, 1);
+        equal(setItem.accessesInBounds, 1);
+
+        let popItem = getAnalysis(analyses, 'GrowableList.pop');
+        isTrue(popItem.isSettled, 'GrowableList.pop settled');
+        equal(popItem.accessCount, 1);
+        equal(popItem.accessesInBounds, 1);
+
+        // Soundness: any failing check in the SMT solver must never be decided by value analysis.
+        for (let result in verifier.results) {
+          if (result.canFail) {
+            if (let (true, a) = analyses.get(result.functionName)) {
+              for (let v in a.verdicts) {
+                if (v.record.clause.text == result.clause.text) {
+                  isFalse(v.isDecided, `soundness: ${result.functionName} ${result.clause.text}`);
+                }
+              }
+            }
+          }
+        }
       }
     );
   }

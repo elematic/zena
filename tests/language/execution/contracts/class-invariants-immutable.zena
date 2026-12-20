@@ -1,0 +1,140 @@
+// @mode: run
+// @stdout: ok 1 1 1 1 invariant (this.low <= this.high) does not hold
+
+// Immutable class invariants:
+// - checked once at the check point (after initializer lists, before constructor bodies)
+// - superclass invariants run before subclass invariants
+// - declaration order within a class
+// - case classes
+// - `debug` checked in debug/test builds, `static` never emitted at run time
+
+var trace = '';
+
+function record(tag: String): boolean {
+  trace = `${trace}${tag}`;
+  return true;
+}
+
+final class Range {
+  low: i32;
+  high: i32;
+
+  invariant (this.low <= this.high);
+  debug invariant (this.high >= 0);
+
+  new(this.low, this.high) {
+    trace = `${trace}body;`;
+  }
+}
+
+class Base {
+  final a: i32;
+  invariant (this.a >= 0);
+
+  new(this.a) {
+    trace = `${trace}baseBody(${this.observe()});`;
+  }
+
+  observe(): i32 {
+    return this.a;
+  }
+}
+
+final class Derived extends Base {
+  b: i32;
+  invariant (this.b >= this.a);
+
+  new(a: i32, this.b) : super(a) {
+    trace = `${trace}derivedBody;`;
+  }
+
+  observe(): i32 {
+    return this.b;
+  }
+}
+
+class NonNegPair(x: i32, y: i32) {
+  invariant (this.x >= 0);
+  invariant (this.y >= 0);
+}
+
+final class WithStatic {
+  x: i32;
+  // Static invariants are never evaluated at run time.
+  static invariant (this.x < 0);
+  new(this.x);
+}
+
+function catchesContract(run: () => void): (i32, String) {
+  try {
+    run();
+    return (0, '');
+  } catch (e) {
+    if (e is ContractError) {
+      return (1, e.message);
+    }
+    return (2, e.message);
+  }
+}
+
+export function main(): void {
+  // Valid construction runs body after invariants pass.
+  let r = new Range(1, 5);
+  if (r.low != 1 || r.high != 5 || trace != 'body;') {
+    throw new Error(`unexpected trace: ${trace}`);
+  }
+
+  // Failing immutable invariant throws BEFORE constructor body runs!
+  trace = '';
+  let (c1, msg1) = catchesContract(() => {
+    let _ = new Range(10, 2);
+  });
+  if (trace != '') {
+    throw new Error(`body should not have run: ${trace}`);
+  }
+
+  // Debug invariant checked in test build.
+  let (c2, _) = catchesContract(() => {
+    let _ = new Range(-5, -1);
+  });
+
+  // Inheritance: superclass constructor body sees derived invariant already checked,
+  // and failing base or derived invariant prevents BOTH bodies from running.
+  trace = '';
+  let d = new Derived(2, 7);
+  if (d.a != 2 || d.b != 7 || trace != 'baseBody(7);derivedBody;') {
+    throw new Error(`unexpected derived trace: ${trace}`);
+  }
+  trace = '';
+  let (c3, msg3) = catchesContract(() => {
+    let _ = new Derived(5, 3);
+  });
+  if (trace != '' || msg3 != 'invariant (this.b >= this.a) does not hold') {
+    throw new Error(`unexpected derived failure: trace=${trace} msg=${msg3}`);
+  }
+
+  // Superclass invariant runs before subclass invariant!
+  let (c3b, msg3b) = catchesContract(() => {
+    let _ = new Derived(-1, -5);
+  });
+  if (c3b != 1 || msg3b != 'invariant (this.a >= 0) does not hold') {
+    throw new Error(`expected base invariant first, got: ${msg3b}`);
+  }
+
+  // Case class invariants.
+  let p = new NonNegPair(3, 4);
+  if (p.x != 3 || p.y != 4) {
+    throw new Error('case class failed');
+  }
+  let (c4, _) = catchesContract(() => {
+    let _ = new NonNegPair(1, -2);
+  });
+
+  // Static invariant is not checked at run time.
+  let s = new WithStatic(42);
+  if (s.x != 42) {
+    throw new Error('static invariant class failed');
+  }
+
+  console.log(`ok ${c1} ${c2} ${c3} ${c4} ${msg1}`);
+}

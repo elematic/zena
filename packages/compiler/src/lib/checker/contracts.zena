@@ -9,22 +9,34 @@
  */
 import { HashSet } from 'zena:collections';
 import {
-  AsExpression, AssignmentExpression, AwaitExpression, CallExpression, ContractClause,
-  ContractKind, ContractMode, Expression, Identifier, IsExpression, Node, Parameter,
-  ThisExpression, contractKeyword, isOldCallee,
+  ArrayLiteral, AsExpression, AssignmentExpression, AwaitExpression, BinaryExpression,
+  BlockStatement, BooleanLiteral, CallExpression, ContractClause, ContractKind,
+  ContractMode, Expression, ExpressionStatement, FunctionExpression, Identifier,
+  IfExpression, IndexExpression, IsExpression, LetPatternCondition, MatchExpression,
+  MemberExpression, ModuleAccessorDeclaration, NewExpression, Node, NodeLiteral,
+  NullLiteral, NumberLiteral, Parameter, PipePlaceholder, PipelineExpression,
+  PropertyAssignment, RangeExpression, RecordLiteral, ReturnStatement, SpreadElement,
+  Statement, StringLiteral, SuperExpression, TaggedTemplateExpression, TemplateLiteral,
+  ThisExpression, ThrowExpression, TryExpression, TupleLiteral, UnaryExpression,
+  VariableDeclaration, contractKeyword, isOldCallee,
 } from '../ast.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { FlowNode } from '../analysis/flow.zena';
 import { SymbolId } from '../scope/symbol.zena';
-import { PurityObligation } from '../semantic-model.zena';
+import { PurityObligation, accessKeyOf } from '../semantic-model.zena';
 import {
-  ErrorType, InlineTupleType, Type, UnionType, VoidType, unwrapAliases
+  ArrayType, BoolLiteralType, BooleanType, ClassInvariantInfo, ClassType, EnumType,
+  ErrorType, FieldInfo, InlineTupleType, MethodInfo, NeverType, NullType,
+  NumLiteralType, RecordType, StringLiteralType, TupleType, Type, UnionType, VoidType,
+  isNumericType, typeToString, unwrapAliases,
 } from '../types.zena';
+import { WellKnown, isWellKnown } from '../well-known.zena';
 import { walkEnter } from '../visitor.zena';
 import { isInlineType } from './annotations.zena';
 import { CheckerContext } from './context.zena';
 import { checkExpression, validateConditionType } from './expressions.zena';
 import { ConditionNarrowings, conditionNarrowings } from './narrowing.zena';
+import { subtractNullFromType } from './unions.zena';
 
 /**
  * Whether `t` is an inline tuple, or a union of inline tuples: the
@@ -401,4 +413,520 @@ export function checkOldExpression(ctx: CheckerContext, call: CallExpression): T
     ctx.model.addPurityObligation(new PurityObligation(argument, "The argument of 'old'", false));
   }
   return argumentType;
+}
+
+/** Whether `t` is the standard `String` class. */
+function isStringClassType(t: Type): boolean {
+  if (t is ClassType) {
+    let c = t.canonical();
+    return isWellKnown(WellKnown.StringClass, c.name, c.sourcePath);
+  }
+  return false;
+}
+
+/** Whether `t` is a `FixedArray<T>` (either `ArrayType` or extension `ClassType`). */
+function isFixedArrayType(t: Type): boolean {
+  if (t is ArrayType) { return t.elementsMutable; }
+  if (t is ClassType) {
+    let c = t.canonical();
+    return isWellKnown(WellKnown.FixedArrayClass, c.name, c.sourcePath);
+  }
+  return false;
+}
+
+/** Whether `t` is an `ImmutableArray<T>` (either `ArrayType` or extension `ClassType`). */
+function isImmutableArrayType(t: Type): boolean {
+  if (t is ArrayType) { return !t.elementsMutable; }
+  if (t is ClassType) {
+    let c = t.canonical();
+    return isWellKnown(WellKnown.ImmutableArrayClass, c.name, c.sourcePath);
+  }
+  return false;
+}
+
+/**
+ * Whether `t` is an immutable value type allowed in class invariant
+ * comparisons (`==`) and as arguments to pure functions called from an
+ * invariant: primitives, `String`, enums, or records and tuples of those
+ * (docs/design/class-invariants.md, "What a condition may read").
+ */
+function isImmutableValueType(t: Type): boolean {
+  let bare = unwrapAliases(t);
+  if (isNumericType(bare)) { return true; }
+  if (bare is BooleanType || bare is BoolLiteralType || bare is NumLiteralType ||
+      bare is StringLiteralType || bare is EnumType || bare is NullType ||
+      bare is VoidType || bare is NeverType || bare is ErrorType) {
+    return true;
+  }
+  if (isStringClassType(bare)) { return true; }
+  if (let RecordType {properties} = bare) {
+    for (let {value} in properties) {
+      if (!isImmutableValueType(value)) { return false; }
+    }
+    return true;
+  }
+  if (let TupleType {elementTypes} = bare) {
+    for (let elem in elementTypes) {
+      if (!isImmutableValueType(elem)) { return false; }
+    }
+    return true;
+  }
+  if (let InlineTupleType {elementTypes} = bare) {
+    for (let elem in elementTypes) {
+      if (!isImmutableValueType(elem)) { return false; }
+    }
+    return true;
+  }
+  if (let UnionType {types} = bare) {
+    for (let member in types) {
+      if (!isImmutableValueType(member)) { return false; }
+    }
+    return true;
+  }
+  return false;
+}
+
+/** Whether `prop` is a decorated field on `ct` or any of its superclasses. */
+function isDecoratedFieldOn(ct: ClassType, prop: String): boolean {
+  var curr: ClassType | null = ct;
+  while (curr != null) {
+    let c = curr;
+    let decs = c.canonical().decoratedFields;
+    if (decs != null && decs.has(prop)) {
+      return true;
+    }
+    curr = c.superType;
+  }
+  return false;
+}
+
+/**
+ * If `prop` is the public getter name of a `var(#x) x` field declared on
+ * `ct` (or a superclass), returns `(true, privateStorageName, declaringClass)`.
+ */
+function lookupPrivateSetterField(
+  ct: ClassType,
+  prop: String
+): inline (true, String, ClassType) | (false, String, ClassType) {
+  var curr: ClassType | null = ct;
+  while (curr != null) {
+    let c = curr;
+    let fsn = c.canonical().fieldSetterNames;
+    if (fsn != null) {
+      if (let (true, privateName) = fsn.get(prop)) {
+        return (true, privateName, c);
+      }
+    }
+    curr = c.superType;
+  }
+  return (false, '', ct);
+}
+
+/**
+ * Checks a declared class invariant (`invariant (cond);`, `debug invariant`,
+ * or `static invariant`), enforces the read rules of
+ * docs/design/class-invariants.md ("Conditions"), and classifies `info` as
+ * either immutable or mutable `#`-private (populating `info.watchedFields`).
+ */
+export function checkClassInvariant(
+  ctx: CheckerContext,
+  classType: ClassType,
+  info: ClassInvariantInfo
+): void {
+  let {clause} = info;
+  let {condition} = clause;
+  ctx.enterNodeReferrer(clause.id as i32);
+  let conditionType = checkExpression(ctx, condition, null);
+  if (!(conditionType is ErrorType)) {
+    validateConditionType(ctx, conditionType, condition);
+  }
+  walkEnter(condition, (n) => {
+    if (n is AssignmentExpression) {
+      ctx.error(
+        "A class 'invariant' condition cannot assign.",
+        DiagnosticCode.InvalidAssignment, n.loc);
+    } else if (n is AwaitExpression) {
+      ctx.error(
+        "A class 'invariant' condition cannot await.",
+        DiagnosticCode.TypeMismatch, n.loc);
+    }
+  });
+  if (!(conditionType is ErrorType)) {
+    validateInvariantExpr(ctx, classType, clause, condition, info);
+  }
+  ctx.exitNodeReferrer(clause.id as i32);
+}
+
+/** Validates statements inside a block expression used within a class invariant. */
+function validateInvariantNode(
+  ctx: CheckerContext,
+  ownerClass: ClassType,
+  clause: ContractClause,
+  node: Node,
+  info: ClassInvariantInfo
+): void {
+  if (node is Expression) {
+    validateInvariantExpr(ctx, ownerClass, clause, node, info);
+  } else if (node is BlockStatement) {
+    for (let stmt in node.body) {
+      validateInvariantNode(ctx, ownerClass, clause, stmt as Node, info);
+    }
+  } else if (node is ExpressionStatement) {
+    validateInvariantExpr(ctx, ownerClass, clause, node.expression, info);
+  } else if (node is VariableDeclaration) {
+    validateInvariantExpr(ctx, ownerClass, clause, node.init, info);
+  } else if (node is ReturnStatement) {
+    if (node.argument != null) {
+      validateInvariantExpr(ctx, ownerClass, clause, node.argument as Expression, info);
+    }
+  } else if (node is LetPatternCondition) {
+    validateInvariantExpr(ctx, ownerClass, clause, node.init, info);
+  }
+}
+
+/**
+ * Recursively validates `expr` against the class invariant read rules
+ * (docs/design/class-invariants.md, "Conditions").
+ */
+function validateInvariantExpr(
+  ctx: CheckerContext,
+  ownerClass: ClassType,
+  clause: ContractClause,
+  expr: Expression,
+  info: ClassInvariantInfo
+): void {
+  match (expr) {
+    case NumberLiteral {}: {}
+    case StringLiteral {}: {}
+    case BooleanLiteral {}: {}
+    case NullLiteral {}: {}
+    case ThisExpression {}: {}
+    case PipePlaceholder {}: {}
+    case Identifier as id: {
+      let sym = ctx.model.resolve(id);
+      if (sym != null) {
+        let decl = sym.declaration;
+        if (decl is ModuleAccessorDeclaration) {
+          ctx.error(
+            `An invariant cannot read module accessor '${id.name}'.`,
+            DiagnosticCode.TypeMismatch, id.loc);
+        } else if (sym.isMutable) {
+          let declLoc = decl?.loc;
+          let outsideClause = declLoc == null || clause.loc == null ||
+              declLoc.start < clause.loc.start || declLoc.end > clause.loc.end;
+          if (outsideClause) {
+            ctx.error(
+              `An invariant cannot read mutable module variable '${id.name}'.`,
+              DiagnosticCode.TypeMismatch, id.loc);
+          }
+        }
+      }
+    }
+    case TemplateLiteral {expressions}: {
+      for (let e in expressions) {
+        validateInvariantExpr(ctx, ownerClass, clause, e, info);
+        let et = ctx.model.getNodeType(e);
+        if (et != null && !(et is ErrorType) && !isImmutableValueType(et)) {
+          ctx.error(
+            "An invariant template literal can only interpolate immutable values.",
+            DiagnosticCode.TypeMismatch, e.loc);
+        }
+      }
+    }
+    case UnaryExpression {operator, argument}: {
+      validateInvariantExpr(ctx, ownerClass, clause, argument, info);
+      let at = ctx.model.getNodeType(argument);
+      if (at != null && !(at is ErrorType) && !isImmutableValueType(at)) {
+        ctx.error(
+          `An invariant cannot apply unary operator '${operator}' to an object.`,
+          DiagnosticCode.TypeMismatch, expr.loc);
+      }
+    }
+    case BinaryExpression {operator, left, right}: {
+      validateInvariantExpr(ctx, ownerClass, clause, left, info);
+      validateInvariantExpr(ctx, ownerClass, clause, right, info);
+      if (operator == '===' || operator == '!==' || operator == '&&' ||
+          operator == '||' || operator == '??') {
+        return;
+      }
+      let lt = ctx.model.getNodeType(left);
+      let rt = ctx.model.getNodeType(right);
+      if (lt == null || rt == null || lt is ErrorType || rt is ErrorType) { return; }
+      if (operator == '==' || operator == '!=') {
+        if (unwrapAliases(lt) is NullType || unwrapAliases(rt) is NullType) { return; }
+        if (!isImmutableValueType(lt) || !isImmutableValueType(rt)) {
+          ctx.error(
+            `An invariant cannot use '${operator}' on objects; it calls 'operator =='. Use '===' for reference identity or compare fields directly.`,
+            DiagnosticCode.TypeMismatch, expr.loc);
+        }
+        return;
+      }
+      if (!isImmutableValueType(lt) || !isImmutableValueType(rt)) {
+        ctx.error(
+          `An invariant cannot call operator '${operator}' on objects.`,
+          DiagnosticCode.TypeMismatch, expr.loc);
+      }
+    }
+    case MemberExpression as mem: {
+      if (ctx.model.isStaticAccess(mem)) {
+        let objType = ctx.model.getNodeType(mem.object);
+        if (objType is EnumType) { return; }
+        if (objType is ClassType) {
+          let key = accessKeyOf(ctx.model, mem);
+          if (let (true, m) = objType.staticMembers.get(key)) {
+            if (m is FieldInfo) {
+              if (m.isMutable) {
+                ctx.error(
+                  `An invariant cannot read mutable static field '${mem.property.name}'.`,
+                  DiagnosticCode.TypeMismatch, mem.loc);
+              }
+              return;
+            }
+          }
+          ctx.error(
+            `An invariant cannot read static property '${mem.property.name}'.`,
+            DiagnosticCode.TypeMismatch, mem.loc);
+        }
+        return;
+      }
+      validateInvariantExpr(ctx, ownerClass, clause, mem.object, info);
+      let rawObjType = ctx.model.getNodeType(mem.object);
+      if (rawObjType == null || rawObjType is ErrorType) { return; }
+      let objType = subtractNullFromType(unwrapAliases(rawObjType));
+      if (objType is EnumType || objType is RecordType ||
+          objType is TupleType || objType is InlineTupleType) {
+        return;
+      }
+      if (isFixedArrayType(objType) || isImmutableArrayType(objType)) {
+        if (mem.property.name == 'length' && !mem.isSymbolAccess) {
+          return;
+        }
+        ctx.error(
+          `An invariant can only read 'length' on an array, not '${mem.property.name}'.`,
+          DiagnosticCode.TypeMismatch, mem.loc);
+        return;
+      }
+      if (isStringClassType(objType)) {
+        return;
+      }
+      if (objType is ClassType) {
+        let prop = accessKeyOf(ctx.model, mem);
+        if (isDecoratedFieldOn(objType, prop)) {
+          ctx.error(
+            `An invariant cannot read decorated field '${mem.property.name}': a decorator replaces it with a getter.`,
+            DiagnosticCode.TypeMismatch, mem.loc);
+          return;
+        }
+        let (hasPrivateSetter, privateName, _) = lookupPrivateSetterField(objType, prop);
+        if (hasPrivateSetter) {
+          if (!(mem.object is ThisExpression) ||
+              objType.canonical() !== ownerClass.canonical()) {
+            ctx.error(
+              `An invariant cannot read mutable field '${mem.property.name}' of another object.`,
+              DiagnosticCode.TypeMismatch, mem.loc);
+            return;
+          }
+          let stored = objType.members.get(privateName);
+          let isFieldFinal = if (let (true, f) = stored) {
+            f is FieldInfo && f.isFinal
+          } else {
+            false
+          };
+          if (!objType.isFinal && !objType.isCaseClass && !isFieldFinal) {
+            ctx.error(
+              `A subclass can replace '${mem.property.name}' with a getter, so an invariant cannot read it. Use 'this.${privateName}', make the field 'final', or make the class 'final'.`,
+              DiagnosticCode.TypeMismatch, mem.loc);
+            return;
+          }
+          info.isMutable = true;
+          info.addWatchedField(privateName);
+          return;
+        }
+        if (let (true, member) = objType.members.get(prop)) {
+          if (member is FieldInfo) {
+            if (member.isAbstract) {
+              ctx.error(
+                `An invariant cannot read abstract field '${mem.property.name}'.`,
+                DiagnosticCode.TypeMismatch, mem.loc);
+              return;
+            }
+            if (member.isMutable) {
+              if (!(mem.object is ThisExpression) ||
+                  objType.canonical() !== ownerClass.canonical()) {
+                ctx.error(
+                  `An invariant cannot read mutable field '${mem.property.name}' of another object.`,
+                  DiagnosticCode.TypeMismatch, mem.loc);
+                return;
+              }
+              if (!member.isPrivate) {
+                ctx.error(
+                  `'${mem.property.name}' is a public 'var' field; outside code can assign it, so an invariant cannot read it.`,
+                  DiagnosticCode.TypeMismatch, mem.loc);
+                return;
+              }
+              info.isMutable = true;
+              info.addWatchedField(prop);
+              return;
+            }
+            // Immutable stored field: check whether a subclass can replace it with a getter.
+            if (!member.isPrivate && !objType.isFinal && !objType.isCaseClass && !member.isFinal) {
+              ctx.error(
+                `A subclass can replace '${mem.property.name}' with a getter, so an invariant cannot read it. Make the field private or 'final', or the class 'final'.`,
+                DiagnosticCode.TypeMismatch, mem.loc);
+              return;
+            }
+            return;
+          }
+        }
+        ctx.error(
+          `An invariant cannot read getter '${mem.property.name}': getters may compute or read mutable state.`,
+          DiagnosticCode.TypeMismatch, mem.loc);
+        return;
+      }
+      ctx.error(
+        `An invariant cannot read '${mem.property.name}' on a value of type '${typeToString(rawObjType)}'.`,
+        DiagnosticCode.TypeMismatch, mem.loc);
+    }
+    case IndexExpression {object, index}: {
+      validateInvariantExpr(ctx, ownerClass, clause, object, info);
+      validateInvariantExpr(ctx, ownerClass, clause, index, info);
+      let rawObjType = ctx.model.getNodeType(object);
+      if (rawObjType == null || rawObjType is ErrorType) { return; }
+      let objType = subtractNullFromType(unwrapAliases(rawObjType));
+      if (isImmutableArrayType(objType)) { return; }
+      if (isFixedArrayType(objType)) {
+        ctx.error(
+          "An invariant cannot read elements of a 'FixedArray': elements can be assigned through aliases.",
+          DiagnosticCode.TypeMismatch, expr.loc);
+      } else {
+        ctx.error(
+          `An invariant cannot index into a value of type '${typeToString(rawObjType)}'.`,
+          DiagnosticCode.TypeMismatch, expr.loc);
+      }
+    }
+    case CallExpression as call: {
+      for (let arg in call.args) {
+        validateInvariantExpr(ctx, ownerClass, clause, arg, info);
+      }
+      let callee = call.callee;
+      if (callee is MemberExpression && !ctx.model.isStaticAccess(callee)) {
+        validateInvariantExpr(ctx, ownerClass, clause, callee.object, info);
+        let rawRecv = ctx.model.getNodeType(callee.object);
+        if (rawRecv == null || rawRecv is ErrorType) { return; }
+        let recv = subtractNullFromType(unwrapAliases(rawRecv));
+        let allowedRecv = isNumericType(recv) || recv is BooleanType ||
+            recv is BoolLiteralType || recv is NumLiteralType ||
+            recv is EnumType || isStringClassType(recv);
+        if (!allowedRecv) {
+          ctx.error(
+            `An invariant cannot call method '${callee.property.name}' on an object of type '${typeToString(rawRecv)}'.`,
+            DiagnosticCode.TypeMismatch, call.loc);
+          return;
+        }
+        for (let arg in call.args) {
+          let argType = ctx.model.getNodeType(arg);
+          if (argType != null && !(argType is ErrorType) && !isImmutableValueType(argType)) {
+            ctx.error(
+              "An invariant can only pass immutable values (primitives, strings, enums, or records/tuples of those) to a call.",
+              DiagnosticCode.TypeMismatch, arg.loc);
+            return;
+          }
+        }
+        ctx.model.addPurityObligation(new PurityObligation(
+          call, "A class 'invariant' call", false, true, true
+        ));
+        return;
+      }
+      if (callee is MemberExpression && ctx.model.isStaticAccess(callee)) {
+        // Static method call: treat like a free function call with immutable args.
+      } else {
+        validateInvariantExpr(ctx, ownerClass, clause, callee, info);
+      }
+      for (let arg in call.args) {
+        let argType = ctx.model.getNodeType(arg);
+        if (argType != null && !(argType is ErrorType) && !isImmutableValueType(argType)) {
+          ctx.error(
+            "An invariant can only pass immutable values (primitives, strings, enums, or records/tuples of those) to a pure function.",
+            DiagnosticCode.TypeMismatch, arg.loc);
+          return;
+        }
+      }
+      ctx.model.addPurityObligation(new PurityObligation(
+        call, "A class 'invariant' call", false, true, true
+      ));
+    }
+    case IfExpression {test, consequent, alternate}: {
+      validateInvariantNode(ctx, ownerClass, clause, test, info);
+      validateInvariantNode(ctx, ownerClass, clause, consequent, info);
+      if (alternate != null) {
+        validateInvariantNode(ctx, ownerClass, clause, alternate, info);
+      }
+    }
+    case MatchExpression {discriminant, cases}: {
+      validateInvariantExpr(ctx, ownerClass, clause, discriminant, info);
+      for (let mc in cases) {
+        if (mc.guard != null) {
+          validateInvariantExpr(ctx, ownerClass, clause, mc.guard as Expression, info);
+        }
+        validateInvariantNode(ctx, ownerClass, clause, mc.body, info);
+      }
+    }
+    case AsExpression {expression}: {
+      validateInvariantExpr(ctx, ownerClass, clause, expression, info);
+    }
+    case IsExpression {expression}: {
+      validateInvariantExpr(ctx, ownerClass, clause, expression, info);
+    }
+    case PipelineExpression {left, right}: {
+      validateInvariantExpr(ctx, ownerClass, clause, left, info);
+      validateInvariantExpr(ctx, ownerClass, clause, right, info);
+    }
+    case RangeExpression {start, end}: {
+      if (start != null) { validateInvariantExpr(ctx, ownerClass, clause, start, info); }
+      if (end != null) { validateInvariantExpr(ctx, ownerClass, clause, end, info); }
+    }
+    case RecordLiteral {properties}: {
+      for (let prop in properties) {
+        if (prop is PropertyAssignment) {
+          validateInvariantExpr(ctx, ownerClass, clause, prop.value, info);
+        } else if (prop is SpreadElement) {
+          validateInvariantExpr(ctx, ownerClass, clause, prop.argument, info);
+        }
+      }
+    }
+    case TupleLiteral {elements}: {
+      for (let elem in elements) {
+        validateInvariantExpr(ctx, ownerClass, clause, elem, info);
+      }
+    }
+    case ArrayLiteral {elements}: {
+      for (let elem in elements) {
+        validateInvariantExpr(ctx, ownerClass, clause, elem, info);
+      }
+    }
+    case AssignmentExpression {}: {}
+    case AwaitExpression {}: {}
+    case NewExpression {}: {
+      ctx.error("An invariant cannot allocate objects with 'new'.", DiagnosticCode.TypeMismatch, expr.loc);
+    }
+    case ThrowExpression {}: {
+      ctx.error("An invariant cannot throw.", DiagnosticCode.TypeMismatch, expr.loc);
+    }
+    case TryExpression {}: {
+      ctx.error("An invariant cannot contain 'try'.", DiagnosticCode.TypeMismatch, expr.loc);
+    }
+    case FunctionExpression {}: {
+      ctx.error("An invariant cannot contain function expressions.", DiagnosticCode.TypeMismatch, expr.loc);
+    }
+    case TaggedTemplateExpression {}: {
+      ctx.error("An invariant cannot contain tagged templates.", DiagnosticCode.TypeMismatch, expr.loc);
+    }
+    case SuperExpression {}: {
+      ctx.error("An invariant cannot use 'super'.", DiagnosticCode.TypeMismatch, expr.loc);
+    }
+    case NodeLiteral {}: {
+      ctx.error("An invariant cannot contain node literals.", DiagnosticCode.TypeMismatch, expr.loc);
+    }
+    case _: {}
+  }
 }

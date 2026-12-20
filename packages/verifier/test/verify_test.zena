@@ -2406,4 +2406,103 @@ export let tests = suite('zena-lang:verifier', () => {
     equal(unprovedDbg.verdict, Verdict.NotProved, unprovedDbg.describe());
     isTrue(unprovedDbg.isFault, unprovedDbg.describe());
   });
+
+  test('immutable class invariants are proved at construction and assumed on objects', async () => {
+    let verifier = await verifiedAsLibrary('class-invariants.zena');
+
+    let rangeOk = resultFor(verifier, 'Range.<constructor>', 'invariant');
+    equal(rangeOk.verdict, Verdict.Proved, rangeOk.describe());
+
+    let rangeBad = resultFor(verifier, 'Range.<constructor>.unchecked', 'invariant');
+    equal(rangeBad.verdict, Verdict.NotProved, rangeBad.describe());
+    isTrue(rangeBad.isFault, rangeBad.describe());
+
+    let rangeWidth = resultFor(verifier, 'Range.width', 'ensures');
+    equal(rangeWidth.verdict, Verdict.Proved, rangeWidth.describe());
+
+    let ordered = resultFor(verifier, 'rangeOrdered', 'ensures');
+    equal(ordered.verdict, Verdict.Proved, ordered.describe());
+
+    // Inheritance: SubBound assumes both BaseBound's and its own immutable invariants.
+    var subNewCount = 0;
+    for (let r in verifier.results) {
+      if (r.functionName == 'SubBound.<constructor>' && r.callee == null && r.clause.text.startsWith('invariant')) {
+        equal(r.verdict, Verdict.Proved, r.describe());
+        subNewCount += 1;
+      }
+    }
+    equal(subNewCount, 2, 'SubBound.<constructor> checks both BaseBound and SubBound invariants');
+
+    let nonNeg = resultFor(verifier, 'SubBound.nonNegMax', 'ensures');
+    equal(nonNeg.verdict, Verdict.Proved, nonNeg.describe());
+
+    // Static invariant: proved when precondition suffices, fault when not, assumed on objects.
+    let staticOk = resultFor(verifier, 'StaticBound.<constructor>', 'static invariant');
+    equal(staticOk.verdict, Verdict.Proved, staticOk.describe());
+
+    let staticBad = resultFor(verifier, 'StaticBound.<constructor>.broken', 'static invariant');
+    equal(staticBad.verdict, Verdict.NotProved, staticBad.describe());
+    isTrue(staticBad.isFault, staticBad.describe());
+
+    let assumesStatic = resultFor(verifier, 'assumesStatic', 'ensures');
+    equal(assumesStatic.verdict, Verdict.Proved, assumesStatic.describe());
+
+    // Debug invariant is NOT assumed on objects in release builds.
+    let noDebug = resultFor(verifier, 'doesNotAssumeDebug', 'ensures');
+    equal(noDebug.verdict, Verdict.NotProved, noDebug.describe());
+  });
+
+  test('mutable #-private class invariants on GrowableList and MutableCounter', async () => {
+    let verifier = await verifiedAsLibrary('class-invariants.zena');
+
+    // GrowableList<T>: constructor, operator [], push, pop, clear all proved
+    // (checked across every specialization lowered by library verification).
+    let checkAllProved = (fnName: String, keyword: String) => {
+      var count = 0;
+      for (let r in verifier.results) {
+        if (r.functionName == fnName && r.callee == null && r.clause.text.startsWith(keyword)) {
+          equal(r.verdict, Verdict.Proved, r.describe());
+          count += 1;
+        }
+      }
+      isTrue(count >= 1, `${fnName} has at least one ${keyword} result`);
+    };
+    checkAllProved('GrowableList.<constructor>', 'invariant');
+    checkAllProved('GrowableList.[]', 'ensures');
+    checkAllProved('GrowableList.push', 'invariant');
+    checkAllProved('GrowableList.pop', 'invariant');
+    checkAllProved('GrowableList.clear', 'invariant');
+
+    // MutableCounter: valid constructor and increment proved.
+    let ctrNew = resultFor(verifier, 'MutableCounter.<constructor>', 'invariant');
+    equal(ctrNew.verdict, Verdict.Proved, ctrNew.describe());
+
+    let ctrInc = resultFor(verifier, 'MutableCounter.increment', 'invariant');
+    equal(ctrInc.verdict, Verdict.Proved, ctrInc.describe());
+
+    // Failing mutators: normal exit, before re-entrant call, and throwing exit.
+    let brokenExit = resultFor(verifier, 'MutableCounter.brokenExit', 'invariant');
+    equal(brokenExit.verdict, Verdict.NotProved, brokenExit.describe());
+    isTrue(brokenExit.isFault, brokenExit.describe());
+
+    var sawBrokenBeforeCallFail = false;
+    for (let r in verifier.results) {
+      if (r.functionName == 'MutableCounter.brokenBeforeCall' && r.callee == null &&
+          r.clause.text.startsWith('invariant') && r.verdict == Verdict.NotProved) {
+        sawBrokenBeforeCallFail = true;
+      }
+    }
+    isTrue(sawBrokenBeforeCallFail, 'MutableCounter.brokenBeforeCall must fail before callback');
+
+    let brokenThrow = resultFor(verifier, 'MutableCounter.brokenBeforeThrow', 'invariant');
+    equal(brokenThrow.verdict, Verdict.NotProved, brokenThrow.describe());
+    isTrue(brokenThrow.isFault, brokenThrow.describe());
+
+    // Re-entrant callback keeps invariant but forgets specific value.
+    let keepsInv = resultFor(verifier, 'MutableCounter.reentrantKeepsInvariant', 'ensures');
+    equal(keepsInv.verdict, Verdict.Proved, keepsInv.describe());
+
+    let forgetsVal = resultFor(verifier, 'MutableCounter.reentrantForgetsSpecificValue', 'ensures');
+    equal(forgetsVal.verdict, Verdict.NotProved, forgetsVal.describe());
+  });
 });

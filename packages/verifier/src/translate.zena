@@ -541,10 +541,15 @@ export function translate(
   declared: HashMap<NodeId, WasmFunction> | null = null,
   constructors: Constructors | null = null,
   reading: Reading | null = null,
+  func: WasmFunction | null = null,
 ): Translation {
   return new Translator(
-    body, bodies, null, bounds, hasReceiver, declared, constructors, reading
+    body, bodies, null, bounds, hasReceiver, declared, constructors, reading, func
   ).run();
+}
+
+function isPrivateMethodName(name: String) {
+  return name.startsWith('#') || name.startsWith('get##') || name.startsWith('set##');
 }
 
 /**
@@ -1623,6 +1628,19 @@ final class Translator {
    * nothing of an object from its class's constructors.
    */
   #constructors: Constructors | null;
+  /** The function being translated, when known (top-level translation). */
+  #func: WasmFunction | null;
+  /**
+   * The struct of the class whose mutable `#`-private invariants hold at
+   * entry and after non-private calls / `await` in this method, or null.
+   */
+  var #mutableInvStruct: WasmStruct | null = null;
+  /** Watched `#`-private fields of `#mutableInvStruct`, for cheap dirty checks. */
+  #mutableInvFields = new HashSet<String>();
+  /** True when translating a per-class invariant body (`WasmFunction.isClassInvariant`). */
+  var #isInvariantView = false;
+  /** Objects allocated by `struct_new` in this body (not yet past their immutable invariants). */
+  #allocatedObjects = new HashSet<i32>();
   /**
    * By the struct of a class: the objects a constructor of the class
    * is supposed to have made, each with the formula that says so
@@ -1716,6 +1734,7 @@ final class Translator {
     this.#declared = null,
     this.#constructors = null,
     this.#reading = null,
+    this.#func = null,
   )
     : #body = body,
       #terms = view?.terms ?? new Terms(),
@@ -2004,6 +2023,56 @@ final class Translator {
     return this.#supposed;
   }
 
+  /** Marks this translation as a per-class invariant view (`#evalDeclaredInvariants`). */
+  readAsInvariants(): void {
+    this.#isInvariantView = true;
+  }
+
+  /**
+   * Resolves the class struct whose mutable `#`-private invariants are
+   * assumed at entry and after re-entrant calls/`await` in this function.
+   */
+  #resolveMutableInvStruct(): WasmStruct | null {
+    if (this.#view != null) {
+      return null;
+    }
+    let func = this.#func;
+    let constructors = this.#constructors;
+    if (func == null || constructors == null) {
+      return null;
+    }
+    let struct = func.structType;
+    let ct = func.classType;
+    let name = func.methodName;
+    if (
+      struct == null || ct == null || name == null ||
+      func.isStatic || func.isClosure || func.isClauseOnly ||
+      isConstructorFunction(func) || name.startsWith('<ctor-') || isPrivateMethodName(name)
+    ) {
+      return null;
+    }
+    let invs = ct.canonical().invariants;
+    if (invs == null || invs.length == 0) {
+      return null;
+    }
+    var hasMutable = false;
+    for (let info in invs) {
+      if (info.isMutable && info.clause.mode != ContractMode.Debug) {
+        hasMutable = true;
+        for (let fieldName in info.watchedFields) {
+          this.#mutableInvFields.add(fieldName);
+        }
+      }
+    }
+    if (!hasMutable) {
+      return null;
+    }
+    if (let (true, _, _) = constructors.invariantsOf(struct)) {
+      return struct;
+    }
+    return null;
+  }
+
   run(): Translation {
     let body = this.#body;
     for (var block = 0; block < body.blocks.length; block += 1) {
@@ -2019,7 +2088,15 @@ final class Translator {
         this.#definingBlock[inst] = block;
       }
     }
+    this.#mutableInvStruct = this.#resolveMutableInvStruct();
     this.#collectState(body, true, this.#reading);
+    let mutStruct = this.#mutableInvStruct;
+    let constructors = this.#constructors;
+    if (mutStruct != null && constructors != null) {
+      if (let (true, _, invBody) = constructors.invariantsOf(mutStruct)) {
+        this.#collectState(invBody, false, null);
+      }
+    }
     let view = this.#view;
     if (this.#isRead && view != null) {
       // A body that is read hands its caller the state at its return
@@ -2274,6 +2351,9 @@ final class Translator {
     }
     this.#bindParameters(block);
     this.#enterHeap(block);
+    if (block == 0 && this.#mutableInvStruct != null) {
+      reached = this.#assumeMutableInvariant(reached);
+    }
     if (this.#isLoopHeader[block] && this.#view == null) {
       reached = this.#proposeLoopFacts(this.#loopOf(block), reached);
     }
@@ -2309,6 +2389,9 @@ final class Translator {
           reached = this.#translateOpenCall(call, reached);
         } else {
           this.#forgetHeap();
+          if (this.#mutableInvStruct != null) {
+            reached = this.#assumeMutableInvariant(reached);
+          }
         }
       }
       if (op == IrOp.br) {
@@ -2465,10 +2548,24 @@ final class Translator {
    * heap, or with `forgets` a heap of unknown arrays, for an edge that is
    * taken after code this body does not hold has run.
    */
-  #addEdge(target: i32, condition: Term, argumentStart: i32, forgets: boolean = false): void {
-    this.#edgeConditions[target].push(condition);
+  #addEdge(
+    target: i32,
+    condition: Term,
+    argumentStart: i32,
+    forgets: boolean = false,
+    reassumesInvariant: boolean = false,
+  ): void {
+    let heap = if (forgets) this.#forgottenHeap() else this.#heap;
+    var cond = condition;
+    if (reassumesInvariant && this.#mutableInvStruct != null) {
+      let savedHeap = this.#heap;
+      this.#heap = heap;
+      cond = this.#assumeMutableInvariant(cond);
+      this.#heap = savedHeap;
+    }
+    this.#edgeConditions[target].push(cond);
     this.#edgeArguments[target].push(argumentStart);
-    this.#edgeHeaps[target].push(if (forgets) this.#forgottenHeap() else this.#heap);
+    this.#edgeHeaps[target].push(heap);
   }
 
   /**
@@ -2557,6 +2654,17 @@ final class Translator {
         }
       }
       this.#formulas[inst] = new ClauseFormula(began, holds, isTrue, this.#granted);
+      if (
+        this.#isInvariantView ||
+        (this.#view != null && !this.#isRead && this.#watched < 0 &&
+          clause.kind == ContractKind.Invariant && record.header < 0)
+      ) {
+        let isSupposed = isChecked || clause.mode == ContractMode.Static;
+        this.#addEdge(
+          passing.target, if (isSupposed) terms.and(began, holds) else began, passing.argStart
+        );
+        return;
+      }
       if (clause.kind == ContractKind.Requires) {
         // Every caller proves a `static requires`. That takes in the
         // constructor the compiler makes for a subclass that declares
@@ -2583,7 +2691,7 @@ final class Translator {
       this.#result.checks.push(
         new ClauseCheck(clause, questions, established, null, record.cast?.loc ?? null)
       );
-      if (clause.kind == ContractKind.Ensures || clause.kind == ContractKind.Assert) {
+      if (clause.kind == ContractKind.Ensures || clause.kind == ContractKind.Assert || record.header < 0) {
         questions.push(
           new Question(
             Stage.AtCheck,
@@ -2633,10 +2741,12 @@ final class Translator {
       // anywhere in the body of the `try`, after whatever that wrote.
       let forgets = suspends || (op == IrOp.try_br && index > 0);
       if (index == successors.length - 1) {
-        this.#addEdge(successor.target, remaining, successor.argStart, forgets);
+        this.#addEdge(successor.target, remaining, successor.argStart, forgets, suspends);
       } else {
         let choice = this.#unknown(`%${inst}.${index}`, Sort.boolean(), this.#block);
-        this.#addEdge(successor.target, terms.and(remaining, choice), successor.argStart, forgets);
+        this.#addEdge(
+          successor.target, terms.and(remaining, choice), successor.argStart, forgets, suspends
+        );
         remaining = terms.and(remaining, terms.not(choice));
       }
     }
@@ -4202,14 +4312,18 @@ final class Translator {
     if (isKept) {
       this.#madeForCall = new GrowableArray<Term>();
     }
+    let heapArrBefore = this.#heap;
     this.#forgetHeap(this.#boundOf(inst), inst);
+    let mutInvChanged = this.#mutableInvStruct != null &&
+      !this.#isSameClassPrivateHelper(callee) &&
+      this.#heapChangedWatchedFields(heapArrBefore, this.#heap);
     let madeForCall = this.#madeForCall;
     this.#madeForCall = null;
     if (isKept && madeForCall != null && path != null && callee != null) {
       this.#readableCalls.push(new ReadableCall(pathTo(path, inst), madeForCall, callee));
     }
     if (callee == null) {
-      return reached;
+      return if (mutInvChanged) this.#assumeMutableInvariant(reached) else reached;
     }
     // A question about the callee's `requires` is asked of the runs
     // that get to the call, and nothing this call grants is true of
@@ -4264,10 +4378,13 @@ final class Translator {
     } else {
       sources.nodes[inst]?.loc ?? null
     };
-    let after = this.#readClauses(
+    var after = this.#readClauses(
       inst, callee, arguments, inst, callSite, heapBefore, reached, returned, true, grantedBefore
     );
     this.#keepsFacts = false;
+    if (mutInvChanged) {
+      after = this.#assumeMutableInvariant(after);
+    }
     if (!isRead) {
       return after;
     }
@@ -4321,7 +4438,7 @@ final class Translator {
     let heapBefore = this.#stateNow();
     this.#forgetHeap();
     let result = if (site.results.length == 1) site.results[0] else -1;
-    return this.#readClauses(
+    let after = this.#readClauses(
       site.last,
       this.#openCallee(site),
       site.args,
@@ -4333,6 +4450,7 @@ final class Translator {
       true,
       this.#granted,
     );
+    return if (this.#mutableInvStruct != null) this.#assumeMutableInvariant(after) else after;
   }
 
   /**
@@ -4444,6 +4562,28 @@ final class Translator {
       if (record.clause.kind == ContractKind.Ensures && returnBlock < 0) {
         returnBlock = calleeBody.instBlock[record.first];
       }
+    }
+    if (returnBlock >= 0 && calleeBody.blocks[returnBlock].params.length == 0) {
+      // Mutable class invariants are lowered in the return block before
+      // `ensures`. Walk back through them to the return block holding the
+      // returned value parameters.
+      var walked = returnBlock;
+      var changed = true;
+      while (changed) {
+        changed = false;
+        for (let record in calleeSources.clauses) {
+          if (record.clause.kind == ContractKind.Invariant && record.header < 0) {
+            let checkBlock = calleeBody.instBlock[record.check];
+            let succs = calleeBody.successors(record.check);
+            if (succs.length == 2 && (succs[0].target == walked || succs[1].target == walked)) {
+              walked = checkBlock;
+              changed = true;
+              break;
+            }
+          }
+        }
+      }
+      returnBlock = walked;
     }
     if (returnBlock >= 0 && result >= 0) {
       let handed = calleeBody.blocks[returnBlock].params;
@@ -5074,7 +5214,7 @@ final class Translator {
       // A call through a function value or a vtable: what runs is not
       // known, and it may write any mutable field.
       this.#forgetHeap();
-      return reached;
+      return if (this.#mutableInvStruct != null) this.#assumeMutableInvariant(reached) else reached;
     }
     if (op == IrOp.global_get) {
       this.#translateGlobalRead(inst);
@@ -5701,30 +5841,181 @@ final class Translator {
     if (view != null) {
       return view.madeBy(object, struct);
     }
+    // An object allocated in this function has its exact fields from
+    // `#translateAllocation`, and its immutable invariants are checked
+    // right after allocation — do not assume them before checking them.
+    if (this.#allocatedObjects.has(object as i32)) {
+      return terms.booleanConstant(true);
+    }
     let constructors = this.#constructors;
     if (constructors == null) {
       return terms.booleanConstant(true);
     }
-    if (let (true, makers) = constructors.of(struct)) {
-      var known = new GrowableArray<MadeObject>();
-      if (let (true, objects) = this.#made.get(struct)) {
-        known = objects;
-      } else {
-        this.#made[struct] = known;
-      }
-      for (let entry in known) {
+    var known = new GrowableArray<MadeObject>();
+    if (let (true, objects) = this.#made.get(struct)) {
+      for (let entry in objects) {
         if (entry.object == object) {
           return entry.made;
         }
       }
+      known = objects;
+    } else {
+      this.#made[struct] = known;
+    }
+    let nothing = terms.booleanConstant(true);
+    var fact = nothing;
+    if (let (true, makers) = constructors.of(struct)) {
       var made = terms.booleanConstant(false);
       for (let maker in makers) {
         made = terms.or(made, this.#pastAllocation(object, maker, constructors.bodies));
       }
-      known.push(new MadeObject(object, struct, made));
-      return made;
+      fact = made;
     }
-    return terms.booleanConstant(true);
+    let declaredInv = this.#evalDeclaredInvariants(object, struct, false);
+    if (declaredInv != nothing) {
+      fact = if (fact == nothing) declaredInv else terms.and(fact, declaredInv);
+    }
+    known.push(new MadeObject(object, struct, fact));
+    return fact;
+  }
+
+  /**
+   * Evaluates declared invariants of `struct` on `object` in the current
+   * heap: either immutable invariants (`mutableOnly == false`) or mutable
+   * `#`-private invariants (`mutableOnly == true`), skipping `debug`
+   * invariants (which are not assumed in release builds).
+   */
+  #evalDeclaredInvariants(object: Term, struct: WasmStruct, mutableOnly: boolean): Term {
+    let terms = this.#terms;
+    let nothing = terms.booleanConstant(true);
+    let constructors = this.#constructors;
+    if (constructors == null) {
+      return nothing;
+    }
+    if (let (true, invFunc, invBody) = constructors.invariantsOf(struct)) {
+      let ct = invFunc.classType?.canonical();
+      let invs = ct?.invariants;
+      let invSources = invBody.sources;
+      if (invs == null || invSources == null || invBody.blocks[0].params.length == 0) {
+        return nothing;
+      }
+      var hasMatching = false;
+      for (let info in invs) {
+        if (info.isMutable == mutableOnly && info.clause.mode != ContractMode.Debug) {
+          hasMatching = true;
+          break;
+        }
+      }
+      if (!hasMatching) {
+        return nothing;
+      }
+      let bound: HashMap<i32, Term> = {invBody.blocks[0].params[0] => object};
+      let stateNow = this.#stateNow();
+      let block = this.#block;
+      let name = displayName(invFunc);
+      let view = new CalleeView(
+        terms,
+        bound,
+        -1,
+        (unknown, sort) => this.#unknown(`${unknown} in ${name}`, sort, block),
+        stateNow,
+        stateNow,
+        (field) => this.#immutableArray(field),
+        (global) => this.#immutableGlobal(global),
+        () => this.#lengthsArray(),
+        (width) => this.#immutableElementsOf(width),
+        new GrowableArray<Fill>(),
+        (key, width) => this.#recordArray(key, width),
+        (node, value) => {},
+        (other, otherStruct) => nothing,
+        (func) => this.#isVerified(func),
+        this.#callFacts(),
+        new GrowableArray<Term>(),
+        this.#sameResults,
+      );
+      let seen = new Translator(invBody, constructors.bodies, view, this.#bounds);
+      seen.readAsInvariants();
+      seen.run();
+      var fact = nothing;
+      for (let record in invSources.clauses) {
+        let clause = record.clause;
+        if (clause.mode == ContractMode.Debug) {
+          continue;
+        }
+        var matches = false;
+        for (let info in invs) {
+          if (info.clause.id == clause.id) {
+            matches = info.isMutable == mutableOnly;
+            break;
+          }
+        }
+        if (!matches) {
+          continue;
+        }
+        if (let (true, formula) = seen.formulaOf(record.check)) {
+          fact = if (fact == nothing) formula.holds else terms.and(fact, formula.holds);
+        }
+      }
+      let supposed = seen.supposed();
+      if (supposed != nothing && fact != nothing) {
+        fact = terms.and(supposed, fact);
+      }
+      return fact;
+    }
+    return nothing;
+  }
+
+  /** Grants `this`'s mutable `#`-private invariants in the current heap. */
+  #assumeMutableInvariant(reached: Term): Term {
+    let mutStruct = this.#mutableInvStruct;
+    if (mutStruct == null || this.#body.blocks[0].params.length == 0) {
+      return reached;
+    }
+    let thisVal = this.#body.blocks[0].params[0];
+    if (!this.#isReference(thisVal)) {
+      return reached;
+    }
+    let thisRef = this.#referenceOf(thisVal);
+    let invFact = this.#evalDeclaredInvariants(thisRef, mutStruct, true);
+    if (invFact == this.#terms.booleanConstant(true)) {
+      return reached;
+    }
+    return this.#grant(reached, invFact);
+  }
+
+  /** Whether `callee` is a `#`-private helper of the same class as `this.#func`. */
+  #isSameClassPrivateHelper(callee: WasmFunction | null): boolean {
+    let cur = this.#func;
+    if (callee == null || cur == null || callee.isStatic) {
+      return false;
+    }
+    let cCt = callee.classType?.canonical();
+    let curCt = cur.classType?.canonical();
+    let name = callee.methodName;
+    return cCt != null && curCt != null && cCt === curCt && name != null && isPrivateMethodName(name);
+  }
+
+  /** Whether `after` changed any watched `#`-private field slot compared to `before`. */
+  #heapChangedWatchedFields(before: FixedArray<Term>, after: FixedArray<Term>): boolean {
+    let fields = this.#fields;
+    for (var i = 0; i < fields.length; i += 1) {
+      if (before[i] == after[i]) {
+        continue;
+      }
+      let name = fields[i].name;
+      if (name == null) {
+        continue;
+      }
+      if (this.#mutableInvFields.has(name)) {
+        return true;
+      }
+      for (let wf in this.#mutableInvFields) {
+        if (name.endsWith(`::${wf}`)) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   /**
@@ -6026,6 +6317,7 @@ final class Translator {
     }
     var after = this.#madeNew(inst, reached);
     let object = this.#referenceOf(inst);
+    this.#allocatedObjects.add(object as i32);
     let made = structOf(body, inst);
     if (made == null) {
       return after;
