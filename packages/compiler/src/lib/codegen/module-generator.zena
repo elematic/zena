@@ -62,6 +62,7 @@ import { EscapeSummaries } from './ir/escape.zena';
 import { pruneUnreached } from './ir/harvest.zena';
 import { runLicm } from './ir/licm.zena';
 import { runSccp } from './ir/sccp.zena';
+import { FunctionEffects, runValueAnalysis } from './ir/value-analysis.zena';
 import { runSroa } from './ir/sroa.zena';
 import { runJumpThreading } from './ir/thread.zena';
 import { runSpecialize } from './ir/specialize.zena';
@@ -978,6 +979,7 @@ export final class ModuleGenerator {
     var zirHarvestedGlobals = 0;
     var zirHoisted = 0;
     var zirPropagated = 0;
+    var zirValueAnalyzed = 0;
     var zirScalarized = 0;
     var zirThreaded = 0;
     var zirSpecialized = 0;
@@ -1135,11 +1137,77 @@ export final class ModuleGenerator {
         runRounds(2, new DevirtContext(wasm, bodies));
         pass += 1;
       }
+      // Value analysis (ir/value-analysis.zena): runs over the surviving
+      // live bodies after inlining, devirtualization, SROA, SCCP, LICM,
+      // and harvest have settled, removing proved `requires` checks,
+      // `as` refinement checks, and unreachable bounds/entry guards.
+      let tVa = performance.start("codegen-value-analysis");
+      let effects = new FunctionEffects(wasm.functions, bodies);
+      var vaRewrites = 0;
+      for (var i = 0; i < bodies.length; i += 1) {
+        let v = runValueAnalysis(bodies[i], effects);
+        if (v > 0) {
+          vaRewrites += v;
+          zirBlocksRemoved += runBlockCleanup(bodies[i], scratch);
+          zirSimplified += runSimplify(bodies[i], scratch);
+          zirBlocksRemoved += runBlockCleanup(bodies[i], scratch);
+          runGvn(bodies[i], scratch);
+          zirDceRemoved += runDce(bodies[i], scratch);
+          let errors = verifyIr(bodies[i], scratch);
+          if (errors.length > 0) {
+            let f = wasm.functions[i];
+            var message = "zir verify failed after value analysis in " +
+                (if (f.name != null) f.name as String else "<unnamed>") + ":";
+            for (let e in errors) {
+              message = `${message}\n  ${e}`;
+            }
+            throw new Error(message);
+          }
+        }
+      }
+      performance.end(tVa);
+      zirValueAnalyzed += vaRewrites;
+      if (vaRewrites > 0) {
+        let harvested = pruneUnreached(wasm, bodies, roots);
+        zirHarvestedFunctions += harvested.functions;
+        zirHarvestedGlobals += harvested.globals;
+      }
       performance.end(tLoop);
     } else if (this.optLevel >= 1) {
       let harvested = pruneUnreached(wasm, bodies, roots);
       zirHarvestedFunctions = harvested.functions;
       zirHarvestedGlobals = harvested.globals;
+      let tVa = performance.start("codegen-value-analysis");
+      let effects = new FunctionEffects(wasm.functions, bodies);
+      var vaRewrites = 0;
+      for (var i = 0; i < bodies.length; i += 1) {
+        let v = runValueAnalysis(bodies[i], effects);
+        if (v > 0) {
+          vaRewrites += v;
+          zirBlocksRemoved += runBlockCleanup(bodies[i], scratch);
+          zirSimplified += runSimplify(bodies[i], scratch);
+          zirBlocksRemoved += runBlockCleanup(bodies[i], scratch);
+          runGvn(bodies[i], scratch);
+          zirDceRemoved += runDce(bodies[i], scratch);
+          let errors = verifyIr(bodies[i], scratch);
+          if (errors.length > 0) {
+            let f = wasm.functions[i];
+            var message = "zir verify failed after value analysis in " +
+                (if (f.name != null) f.name as String else "<unnamed>") + ":";
+            for (let e in errors) {
+              message = `${message}\n  ${e}`;
+            }
+            throw new Error(message);
+          }
+        }
+      }
+      performance.end(tVa);
+      zirValueAnalyzed += vaRewrites;
+      if (vaRewrites > 0) {
+        let harvested2 = pruneUnreached(wasm, bodies, roots);
+        zirHarvestedFunctions += harvested2.functions;
+        zirHarvestedGlobals += harvested2.globals;
+      }
     }
 
     // Vtable slots no surviving body reads go (ir/deadslots.zena): the
@@ -1660,6 +1728,8 @@ export final class ModuleGenerator {
           " loop-invariant instructions hoisted");
       console.log("zir sccp: " + i32ToString(zirPropagated) +
           " constants, parameters and branches folded");
+      console.log("zir value-analysis: " + i32ToString(zirValueAnalyzed) +
+          " branches and comparisons folded");
       console.log("zir sroa: " + i32ToString(zirScalarized) +
           " local objects replaced by their fields");
       console.log("zir thread: " + i32ToString(zirThreaded) +

@@ -1,0 +1,318 @@
+import {suite, test} from 'zena:test';
+import {HashMap} from 'zena:collections';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {openCompileSession} from 'compiler/compile-file';
+import {IrBody} from 'compiler/codegen/ir/ir';
+import {
+  FunctionEffects,
+  ValueAnalysis,
+} from 'compiler/codegen/ir/value-analysis';
+import {WasmFunction} from 'compiler/codegen/wasm-module';
+import {Verdict, Verifier, displayName} from 'zena-lang:verifier';
+
+/** Compiles `file` as a library for verification and runs `ValueAnalysis` on every function in it. */
+async function analyzeLibrary(file: String): Future<(Verifier, HashMap<String, ValueAnalysis>)> {
+  let path = `packages/verifier/test-files/${file}`;
+  let session = await openCompileSession(
+    {
+      entry: '',
+      outPath: '',
+      target: 'core',
+      stdlibRoot: 'packages/stdlib/zena'
+    }
+  );
+  if (session == null) {
+    throw new Error('the compile session did not open');
+  }
+  let verifier = new Verifier(3000);
+  verifier.includes = (compiled) => compiled == path;
+  let libraries = new GrowableArray<String>();
+  libraries.push(path);
+  let check = await session.compileLibrariesForVerification(
+    libraries,
+    verifier
+  );
+  if (check == null) {
+    throw new Error(`${file} did not compile as a library`);
+  }
+  let bodies = verifier.bodies;
+  let funcs = new GrowableArray<WasmFunction>();
+  let bodyList = new GrowableArray<IrBody>();
+  for (let {key, value} in bodies) {
+    funcs.push(key);
+    bodyList.push(value);
+  }
+  let effects = new FunctionEffects(funcs, bodyList);
+  let analyses = new HashMap<String, ValueAnalysis>();
+  for (let {key, value} in bodies) {
+    if (key.node == null || key.isClauseOnly || key.model.sourcePath != path) {
+      continue;
+    }
+    analyses[displayName(key)] = new ValueAnalysis(value, bodies, effects);
+  }
+  return (verifier, analyses);
+}
+
+/** Compiles `file` as an entry program for verification and runs `ValueAnalysis` on every function in it. */
+async function analyzeEntry(file: String): Future<(Verifier, HashMap<String, ValueAnalysis>)> {
+  let entry = `packages/verifier/test-files/${file}`;
+  let session = await openCompileSession(
+    {
+      entry: entry,
+      outPath: '',
+      target: 'core',
+      stdlibRoot: 'packages/stdlib/zena'
+    }
+  );
+  if (session == null) {
+    throw new Error('the compile session did not open');
+  }
+  let verifier = new Verifier(3000);
+  verifier.includes = (compiled) => compiled == entry;
+  equal(await session.compileForVerification(entry, verifier), 0);
+  let bodies = verifier.bodies;
+  let funcs = new GrowableArray<WasmFunction>();
+  let bodyList = new GrowableArray<IrBody>();
+  for (let {key, value} in bodies) {
+    funcs.push(key);
+    bodyList.push(value);
+  }
+  let effects = new FunctionEffects(funcs, bodyList);
+  let analyses = new HashMap<String, ValueAnalysis>();
+  for (let {key, value} in bodies) {
+    if (key.node == null || key.isClauseOnly || key.model.sourcePath != entry) {
+      continue;
+    }
+    analyses[displayName(key)] = new ValueAnalysis(value, bodies, effects);
+  }
+  return (verifier, analyses);
+}
+
+function getAnalysis(analyses: HashMap<String, ValueAnalysis>, name: String): ValueAnalysis {
+  if (let (true, a) = analyses.get(name)) {
+    return a;
+  }
+  throw new Error(`missing ValueAnalysis for ${name}`);
+}
+
+function allVerdictsDecided(a: ValueAnalysis): boolean {
+  if (!a.isSettled || a.verdicts.length == 0) {
+    return false;
+  }
+  for (let v in a.verdicts) {
+    if (!v.isDecided) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function anyGuardNeverThrows(a: ValueAnalysis): boolean {
+  for (let g in a.guards) {
+    if (g.neverThrows) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export let tests = suite(
+  'value analysis',
+  () => {
+    test(
+      'guards.zena: settles 9 of 10 guards (including || join) and agrees with solver',
+      async () => {
+        let (verifier, analyses) = await analyzeLibrary('guards.zena');
+
+        // All 8 range/Pentagons/refinement/bitmask/|| guards settle without the solver.
+        isTrue(allVerdictsDecided(getAnalysis(analyses, 'narrowerRange')));
+        isTrue(allVerdictsDecided(getAnalysis(analyses, 'oneValue')));
+        isTrue(allVerdictsDecided(getAnalysis(analyses, 'eitherValue')));
+        isTrue(allVerdictsDecided(getAnalysis(analyses, 'strictForWeak')));
+        isTrue(allVerdictsDecided(getAnalysis(analyses, 'throughAnother')));
+        isTrue(allVerdictsDecided(getAnalysis(analyses, 'belowOneLess')));
+        isTrue(allVerdictsDecided(getAnalysis(analyses, 'portIsPositive')));
+        isTrue(allVerdictsDecided(getAnalysis(analyses, 'masked')));
+
+        // `belowCount` proves the array access is in bounds.
+        let bc = getAnalysis(analyses, 'belowCount');
+        isTrue(bc.isSettled);
+        equal(bc.accessCount, 1);
+        equal(bc.accessesInBounds, 1);
+
+        // `tinyIsSmall` requires peeking into two predicate bodies (left for the solver).
+        isFalse(allVerdictsDecided(getAnalysis(analyses, 'tinyIsSmall')));
+
+        // Soundness check against SMT solver: no verdict settled by value analysis fails in solver.
+        for (let result in verifier.results) {
+          if (result.canFail) {
+            if (let (true, a) = analyses.get(result.functionName)) {
+              for (let v in a.verdicts) {
+                if (v.record.clause.text == result.clause.text) {
+                  isFalse(v.isDecided);
+                }
+              }
+            }
+          }
+        }
+      }
+    );
+
+    test(
+      'ranges.zena: pure calls, Pentagons, counted loops, and entry guards',
+      async () => {
+        let (verifier, analyses) = await analyzeLibrary('ranges.zena');
+
+        // Ranges & pure-call congruence
+        isTrue(
+          allVerdictsDecided(getAnalysis(analyses, 'positiveChecked')),
+          'positiveChecked'
+        );
+        isFalse(
+          allVerdictsDecided(getAnalysis(analyses, 'positiveUnchecked')),
+          'positiveUnchecked'
+        );
+        isTrue(allVerdictsDecided(getAnalysis(analyses, 'smallIf')), 'smallIf');
+        isTrue(
+          allVerdictsDecided(getAnalysis(analyses, 'smallEarly')),
+          'smallEarly'
+        );
+        isTrue(
+          allVerdictsDecided(getAnalysis(analyses, 'smallAnd')),
+          'smallAnd'
+        );
+        isTrue(allVerdictsDecided(getAnalysis(analyses, 'smallOr')), 'smallOr');
+        isFalse(
+          allVerdictsDecided(getAnalysis(analyses, 'smallOther')),
+          'smallOther'
+        );
+
+        // Gate methods (pure-call congruence across unrelated `#passed += 1` write)
+        isTrue(
+          allVerdictsDecided(getAnalysis(analyses, 'Gate.guarded')),
+          'Gate.guarded'
+        );
+        isTrue(
+          allVerdictsDecided(getAnalysis(analyses, 'Gate.guardedOr')),
+          'Gate.guardedOr'
+        );
+        let twice = getAnalysis(analyses, 'Gate.twice');
+        equal(twice.verdicts.length, 2, 'Gate.twice verdict count');
+        isTrue(allVerdictsDecided(twice), 'Gate.twice');
+
+        // Array bounds with Pentagons ordering
+        let sumOf = getAnalysis(analyses, 'sumOf');
+        equal(sumOf.accessCount, 1);
+        equal(sumOf.accessesInBounds, 1);
+
+        let readChecked = getAnalysis(analyses, 'readChecked');
+        equal(readChecked.accessCount, 1);
+        equal(readChecked.accessesInBounds, 1);
+
+        let readUnchecked = getAnalysis(analyses, 'readUnchecked');
+        equal(readUnchecked.accessCount, 1);
+        equal(readUnchecked.accessesInBounds, 0);
+
+        let readBelowLength = getAnalysis(analyses, 'readBelowLength');
+        equal(readBelowLength.accessCount, 1);
+        equal(readBelowLength.accessesInBounds, 0);
+
+        let lastOf = getAnalysis(analyses, 'lastOf');
+        equal(lastOf.accessCount, 1);
+        equal(lastOf.accessesInBounds, 1);
+
+        let pairAt = getAnalysis(analyses, 'pairAt');
+        equal(pairAt.accessCount, 2);
+        equal(pairAt.accessesInBounds, 2);
+
+        let nextAt = getAnalysis(analyses, 'nextAt');
+        equal(nextAt.accessCount, 1);
+        equal(nextAt.accessesInBounds, 0);
+
+        let sumDown = getAnalysis(analyses, 'sumDown');
+        equal(sumDown.accessCount, 1);
+        equal(sumDown.accessesInBounds, 1);
+
+        // Loop invariants
+        isTrue(allVerdictsDecided(getAnalysis(analyses, 'countTo')), 'countTo');
+        isFalse(
+          allVerdictsDecided(getAnalysis(analyses, 'countToMoving')),
+          'countToMoving'
+        );
+
+        // Entry guards
+        isTrue(
+          anyGuardNeverThrows(getAnalysis(analyses, 'sumByAt')),
+          'sumByAt'
+        );
+        isFalse(anyGuardNeverThrows(getAnalysis(analyses, 'atAny')), 'atAny');
+        isTrue(
+          anyGuardNeverThrows(getAnalysis(analyses, 'sumGrowable')),
+          'sumGrowable'
+        );
+        isFalse(
+          anyGuardNeverThrows(getAnalysis(analyses, 'afterPop')),
+          'afterPop'
+        );
+
+        // Soundness check against SMT solver
+        for (let result in verifier.results) {
+          if (result.canFail) {
+            if (let (true, a) = analyses.get(result.functionName)) {
+              for (let v in a.verdicts) {
+                if (v.record.clause.text == result.clause.text) {
+                  isFalse(v.isDecided);
+                }
+              }
+            }
+          }
+        }
+      }
+    );
+
+    test(
+      'refinement-length.zena: proves push, popOr, and count; leaves pop open',
+      async () => {
+        let (verifier, analyses) = await analyzeEntry('refinement-length.zena');
+
+        isTrue(
+          allVerdictsDecided(getAnalysis(analyses, 'Stack.push')),
+          'Stack.push'
+        );
+        isFalse(
+          allVerdictsDecided(getAnalysis(analyses, 'Stack.pop')),
+          'Stack.pop'
+        );
+        isTrue(
+          allVerdictsDecided(getAnalysis(analyses, 'Stack.popOr')),
+          'Stack.popOr'
+        );
+        isTrue(allVerdictsDecided(getAnalysis(analyses, 'count')), 'count');
+
+        // Verify solver also reports Stack.pop is not proved while push/popOr/count are proved.
+        var sawPopNotProved = false;
+        for (let result in verifier.results) {
+          if (result.functionName == 'Stack.pop'
+            && result.verdict == Verdict.NotProved) {
+            sawPopNotProved = true;
+          }
+          if (result.functionName == 'Stack.push'
+            || result.functionName == 'Stack.popOr'
+            || result.functionName == 'count') {
+            equal(result.verdict, Verdict.Proved);
+          }
+        }
+        isTrue(sawPopNotProved, 'Stack.pop NotProved in solver');
+      }
+    );
+
+    test(
+      'growable-client.zena: settles cleanly on GrowableArray usage',
+      async () => {
+        let (_, analyses) = await analyzeLibrary('growable-client.zena');
+        isTrue(getAnalysis(analyses, 'filled').isSettled);
+        isTrue(getAnalysis(analyses, 'adopted').isSettled);
+      }
+    );
+  }
+);

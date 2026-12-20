@@ -1,0 +1,71 @@
+// A growable array's length as a refinement type. The field's type is
+// what every method that assigns it has to keep: each assignment is a
+// cast, and each cast is a question for value analysis and the verifier.
+
+type NonNegative = i32 where (self >= 0);
+
+class Stack {
+  var #buffer: FixedArray<i32>;
+  var #length: NonNegative = 0;
+
+  new(capacity: NonNegative) : #buffer = new FixedArray<i32>(capacity, 0);
+
+  length: NonNegative {
+    get {
+      return this.#length;
+    }
+  }
+
+  /** The write before the cast is in bounds, so the length is below the buffer's. */
+  push(value: i32): void {
+    if (this.#length == this.#buffer.length) {
+      this.#grow();
+    }
+    this.#buffer[this.#length] = value;
+    this.#length = (this.#length + 1) as NonNegative;
+  }
+
+  /** Fails for an empty stack, where the cast throws before the field is assigned. */
+  pop(): i32 {
+    this.#length = (this.#length - 1) as NonNegative;
+    return this.#buffer[this.#length];
+  }
+
+  /** The same with the test written out. */
+  popOr(fallback: i32): i32 {
+    if (this.#length == 0) {
+      return fallback;
+    }
+    this.#length = (this.#length - 1) as NonNegative;
+    return this.#buffer[this.#length];
+  }
+
+  clear(): void {
+    this.#length = 0;
+  }
+
+  #grow(): void {
+    let grown = new FixedArray<i32>(this.#buffer.length * 2 + 1, 0);
+    for (var i = 0; i < this.#length; i += 1) {
+      grown[i] = this.#buffer[i];
+    }
+    this.#buffer = grown;
+  }
+}
+
+/** Not negative, which the getter's type says and nothing else. */
+function count(stack: Stack): i32
+  ensures (result >= 0)
+{
+  return stack.length;
+}
+
+export function main(): i32 {
+  let stack = new Stack(2);
+  stack.push(1);
+  stack.push(2);
+  stack.push(3);
+  let top = stack.pop() + stack.popOr(0);
+  stack.clear();
+  return top + count(stack);
+}
