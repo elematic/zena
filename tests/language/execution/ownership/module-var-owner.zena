@@ -1,0 +1,99 @@
+// @mode: run
+// @result: 1125
+
+// Overwriting or clearing a module-level `var` holding `Own<T>` (nullable,
+// non-null lazy, or tuple) disposes the previous owner after storing the new
+// value, and leaves the previous owner intact if the RHS throws.
+
+import {Own, Disposable, Error} from 'zena:core';
+
+var log = 0;
+var observedDuringDispose = 0;
+
+resource class Probe {
+  #id: i32;
+  new(id: i32) : #id = id;
+  id(): i32 { return this.#id; }
+  [Disposable.dispose](this: Own<this>): void {
+    log += this.#id;
+    // Re-entrancy check: `reentrant` must already hold the replacement value.
+    let cur = currentReentrantId();
+    if (cur >= 0) {
+      observedDuringDispose = cur;
+    }
+  }
+}
+
+// Resource class ONLY disposed via overwriting a module-level `var` (never
+// dropped locally) to verify reachability roots its `:dispose`.
+resource class OnlyOverwritten {
+  #n: i32;
+  new(n: i32) : #n = n;
+  [Disposable.dispose](this: Own<this>): void {
+    log += this.#n;
+  }
+}
+
+var held: Own<Probe> | null = null;
+var nonNull: Own<Probe> = new Probe(10);
+var unreadNonNull: Own<Probe> = new Probe(10000);
+var reentrant: Own<Probe> | null = null;
+var pair: (Own<Probe>, Own<Probe>) | null = null;
+var multi: Own<Probe> | Own<OnlyOverwritten> | null = null;
+
+function currentReentrantId(): i32 {
+  if (reentrant != null) {
+    return reentrant.id();
+  }
+  return -1;
+}
+
+function makeOrThrow(): Own<Probe> {
+  throw new Error('boom');
+}
+
+export function main(): i32 {
+  // 1. Nullable global: null -> 1 -> 2 -> null -> null
+  held = new Probe(1);
+  held = new Probe(2);      // disposes 1 (log = 1)
+  held = null;              // disposes 2 (log = 3)
+  held = null;              // no-op (log = 3)
+
+  // 2. Exception safety: RHS throws -> previous value stays intact, not disposed.
+  held = new Probe(4);
+  try {
+    held = makeOrThrow();
+  } catch (e) {
+    let _ = e;
+  }
+  let survived = if (held != null) held.id() else -1000; // 4
+  held = null;              // disposes 4 (log = 7)
+
+  // 3. Non-null lazy global read before overwrite: disposes initial Probe(10).
+  let initialId = nonNull.id(); // 10
+  nonNull = new Probe(20);      // disposes 10 (log = 17)
+  nonNull = new Probe(30);      // disposes 20 (log = 37)
+
+  // 4. Non-null lazy global overwritten BEFORE first read: Probe(10000) was
+  // never constructed; first store drops null, second store drops 40.
+  unreadNonNull = new Probe(40);
+  unreadNonNull = new Probe(50); // disposes 40 (log = 77)
+
+  // 5. Store-before-drop ordering: dispose sees new value (200), not old (100).
+  reentrant = new Probe(100);
+  reentrant = new Probe(200);    // disposes 100 (log = 177), observedDuringDispose = 200
+  let reentrantObserved = observedDuringDispose; // 200
+  reentrant = null;              // disposes 200 (log = 377)
+
+  // 6. Nullable tuple global containing owners.
+  pair = (new Probe(300), new Probe(109));
+  pair = null;                   // disposes 300 + 109 (log = 786)
+
+  // 7. Union of two resource classes, including one never dropped locally.
+  multi = new OnlyOverwritten(50);
+  multi = new Probe(75);         // disposes OnlyOverwritten(50) (log = 836)
+  multi = null;                  // disposes Probe(75) (log = 911)
+
+  // log (911) + survived (4) + initialId (10) + reentrantObserved (200) = 1125
+  return log + survived + initialId + reentrantObserved;
+}

@@ -1,0 +1,183 @@
+// @mode: run
+// @result: 211
+
+// Implicit drop of `Own<T>` when `T` is a generic type parameter bounded by
+// `Resource` (or a resource subclass): unmoved locals, parameters, `var`
+// overwrites, generic class methods, closures, and default synthesized dispose.
+
+import {
+  Own,
+  Unmanaged,
+  Resource,
+  Disposable,
+  ResourceCell,
+  ResourceStateError,
+  disown,
+  adopt,
+} from 'zena:core';
+
+var disposedSum = 0;
+
+resource class Counter {
+  #n: i32;
+  new(n: i32) : #n = n;
+  [Disposable.dispose](this: Own<this>): void {
+    disposedSum += this.#n;
+  }
+}
+
+resource class Base {
+  #v: i32;
+  new(v: i32) : #v = v;
+  value(): i32 { return this.#v; }
+  [Disposable.dispose](this: Own<this>): void {
+    disposedSum += 1000;
+  }
+}
+
+resource class Derived extends Base {
+  new(v: i32) : super(v);
+  [Disposable.dispose](this: Own<this>): void {
+    disposedSum += this.value();
+  }
+}
+
+// Resource classes ONLY ever dropped inside generic/closure bodies (never
+// dropped monomorphically) to verify reachability roots their `:dispose`.
+resource class OnlyInGeneric {
+  #n: i32;
+  new(n: i32) : #n = n;
+  [Disposable.dispose](this: Own<this>): void {
+    disposedSum += this.#n;
+  }
+}
+
+resource class OnlyInClosure {
+  #n: i32;
+  new(n: i32) : #n = n;
+  [Disposable.dispose](this: Own<this>): void {
+    disposedSum += this.#n;
+  }
+}
+
+resource class OnlyInCell {
+  #n: i32;
+  new(n: i32) : #n = n;
+  [Disposable.dispose](this: Own<this>): void {
+    disposedSum += this.#n;
+  }
+}
+
+resource class OnlyInNestedBound {
+  #n: i32;
+  new(n: i32) : #n = n;
+  [Disposable.dispose](this: Own<this>): void {
+    disposedSum += this.#n;
+  }
+}
+
+// No written `[Disposable.dispose]` — default synthesized dispose marks dropped.
+resource class Marker {
+  #tag: i32;
+  new(tag: i32) : #tag = tag;
+}
+
+function dropLocal<T extends Resource>(u: Unmanaged<T>): void {
+  let owned = adopt(u);
+  let _ = owned;
+}
+
+function dropParam<T extends Resource>(_x: Own<T>): void {
+}
+
+function overwriteVar<T extends Resource>(a: Own<T>, b: Own<T>): void {
+  var cur = a;
+  cur = b;
+}
+
+function dropBounded<T extends Base>(x: Own<T>): void {
+  let _ = x;
+}
+
+function dropInClosure<T extends Resource>(u: Unmanaged<T>): void {
+  let run = (): void => {
+    let owned = adopt(u);
+    let _ = owned;
+  };
+  run();
+}
+
+function dropNullable<T extends Resource>(a: Own<T>, b: Own<T>): void {
+  var cur: Own<T> | null = a;
+  cur = b;
+  cur = null;
+}
+
+class OuterBound<U extends Resource> {
+  drop<T extends U>(x: Own<T>): void {
+    let _ = x;
+  }
+}
+
+class Dropper<T extends Resource> {
+  drop(u: Unmanaged<T>): void {
+    let owned = adopt(u);
+    let _ = owned;
+  }
+}
+
+export function main(): i32 {
+  // 1. Generic function unmoved local: +1
+  dropLocal(disown(new Counter(1)));
+
+  // 2. Generic function consuming parameter: +2
+  dropParam(new Counter(2));
+
+  // 3. Generic function `var` overwrite + scope exit: +4 + 8 = +12
+  overwriteVar(new Counter(4), new Counter(8));
+
+  // 4. Generic function bounded by a resource subclass: +16
+  dropBounded(new Derived(16));
+
+  // 5. Generic class method: +32
+  let d = new Dropper<Counter>();
+  d.drop(disown(new Counter(32)));
+
+  // 6. Closure inside generic function (with a resource class never dropped
+  // anywhere else): +64
+  dropInClosure(disown(new OnlyInClosure(64)));
+
+  // 7. `ResourceCell<T>.[Disposable.dispose]()` (generic class method in core): +30
+  let cell = new ResourceCell(new Counter(30));
+  cell.[Disposable.dispose]();
+
+  // 8. Resource class never dropped monomorphically, only in generic local: +11
+  dropLocal(disown(new OnlyInGeneric(11)));
+
+  // 9. `using` on `ResourceCell<OnlyInCell>` (resource never dropped directly): +13
+  {
+    using _c = new ResourceCell(new OnlyInCell(13));
+  }
+
+  // 10. Nullable `var cur: Own<T> | null` inside generic function: +5 + 6 = +11
+  dropNullable(new Counter(5), new Counter(6));
+
+  // 11. Multi-hop constraint `T extends U`, `U extends Resource`: +12
+  let ob = new OuterBound<OnlyInNestedBound>();
+  ob.drop(new OnlyInNestedBound(12));
+
+  // 12. Default synthesized dispose through a generic function marks dropped: +7
+  let rawMarker = disown(new Marker(7));
+  dropLocal(rawMarker);
+  var markerDropped = 0;
+  try {
+    let _ = adopt(rawMarker);
+  } catch (e) {
+    if (e is ResourceStateError) {
+      markerDropped = 7;
+    }
+  }
+
+  // 1 + 2 + 4 + 8 + 16 + 32 + 64 + 30 + 11 + 13 + 5 + 6 + 12 + 7 = 211
+  return disposedSum + markerDropped;
+}

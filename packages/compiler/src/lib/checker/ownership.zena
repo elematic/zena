@@ -1135,6 +1135,29 @@ export function recordOwnerFieldMove(ctx: CheckerContext, me: MemberExpression,
  * else appears (a non-resource member has no release obligation, so
  * the binding is not an implicit-drop candidate).
  */
+/**
+ * The concrete or constraint `resource class` behind `t`, following aliases
+ * and `T extends Resource` type-parameter constraints; null if `t` is not a
+ * resource class.
+ */
+function resourceClassOf(t: Type): ClassType | null {
+  var cur: Type | null = t;
+  var hops = 0;
+  while (cur != null && hops < 16) {
+    hops += 1;
+    let unwrapped = unwrapAliases(cur);
+    if (unwrapped is ClassType) {
+      return if (unwrapped.isResource) unwrapped else null;
+    }
+    if (unwrapped is TypeParameterType) {
+      cur = unwrapped.constraint;
+    } else {
+      return null;
+    }
+  }
+  return null;
+}
+
 export function ownedResourceClasses(inner: Type): GrowableArray<ClassType> | null {
   let result = new Array<ClassType>();
   let members = if (let UnionT {types} = inner) {
@@ -1144,9 +1167,9 @@ export function ownedResourceClasses(inner: Type): GrowableArray<ClassType> | nu
     one
   };
   for (let m in members) {
-    if (!(m is ClassType)) { return null; }
-    if (!m.isResource) { return null; }
-    result.push(m);
+    let ct = resourceClassOf(m);
+    if (ct == null) { return null; }
+    result.push(ct);
   }
   if (result.length == 0) { return null; }
   return result;
