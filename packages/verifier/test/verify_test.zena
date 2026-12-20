@@ -2371,4 +2371,39 @@ export let tests = suite('zena-lang:verifier', () => {
     let kept = callResults(verifier, 'keptDigit');
     isTrue(kept[0].isFault && !kept[0].isUnreached, kept[0].describe());
   });
+
+  test('intermediate assertions: assert, debug assert, and static assert (midpoint)', async () => {
+    let verifier = await verifiedAsLibrary('assert.zena');
+
+    // `midpoint` proves `static assert (hi - lo >= 0)` and uses it to prove `static ensures`.
+    let midAssert = resultFor(verifier, 'midpoint', 'static assert (hi - lo >= 0)');
+    equal(midAssert.verdict, Verdict.Proved, midAssert.describe());
+    let midEnsures = resultFor(verifier, 'midpoint', 'static ensures (lo <= result && result <= hi)');
+    equal(midEnsures.verdict, Verdict.Proved, midEnsures.describe());
+
+    // `midpointInBounds` proves `static assert (0 <= mid && mid < items.length)`.
+    let midBounds = resultFor(verifier, 'midpointInBounds', 'static assert (0 <= mid && mid < items.length)');
+    equal(midBounds.verdict, Verdict.Proved, midBounds.describe());
+
+    // `badStaticAssert` fails for n = 0 and is reported as a fault.
+    let bad = resultFor(verifier, 'badStaticAssert', 'static assert (n > 0)');
+    equal(bad.verdict, Verdict.NotProved, bad.describe());
+    isTrue(bad.isFault, bad.describe());
+
+    // Proved unmarked `assert` and proved `debug assert`.
+    let checked = resultFor(verifier, 'checkedAssertProved', 'assert (n > 0)');
+    equal(checked.verdict, Verdict.Proved, checked.describe());
+    let checkedEns = resultFor(verifier, 'checkedAssertProved', 'static ensures (result > 0)');
+    equal(checkedEns.verdict, Verdict.Proved, checkedEns.describe());
+
+    let dbg = resultFor(verifier, 'provedDebugAssert', 'debug assert (n > 0)');
+    equal(dbg.verdict, Verdict.Proved, dbg.describe());
+    let dbgEns = resultFor(verifier, 'provedDebugAssert', 'static ensures (result > 0)');
+    equal(dbgEns.verdict, Verdict.Proved, dbgEns.describe());
+
+    // Unproved `debug assert` can fail and is a fault.
+    let unprovedDbg = resultFor(verifier, 'unprovedDebugAssert', 'debug assert');
+    equal(unprovedDbg.verdict, Verdict.NotProved, unprovedDbg.describe());
+    isTrue(unprovedDbg.isFault, unprovedDbg.describe());
+  });
 });

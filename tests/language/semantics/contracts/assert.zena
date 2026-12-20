@@ -1,0 +1,91 @@
+// @mode: check
+
+import {Future} from 'zena:async';
+
+var counter = 0;
+
+function bump(): boolean {
+  counter += 1;
+  return true;
+}
+
+function valid(x: i32, y: i32): i32 {
+  assert (x > 0);
+  debug assert (y >= 0);
+  static assert (x + y >= 0);
+  return x + y;
+}
+
+function nonBoolean(x: i32): i32 {
+  // @error: Condition must be a boolean type, got 'i32'.
+  assert (x + 1);
+  // @error: Condition must be a boolean type, got 'i32'.
+  debug assert (x);
+  // @error: Condition must be a boolean type, got 'i32'.
+  static assert (x);
+  return x;
+}
+
+function noAssignment(x: i32): i32 {
+  var y = x;
+  // @error: A 'assert' condition cannot assign.
+  assert ((y = 1) > 0);
+  // @error: A 'assert' condition cannot assign.
+  debug assert ((y = 2) > 0);
+  // @error: A 'assert' condition cannot assign.
+  static assert ((y = 3) > 0);
+  return y;
+}
+
+async function noAwait(f: Future<boolean>): Future<i32> {
+  // @error: A 'assert' condition cannot await.
+  assert (await f);
+  // @error: A 'assert' condition cannot await.
+  debug assert (await f);
+  // @error: A 'assert' condition cannot await.
+  static assert (await f);
+  return 0;
+}
+
+function staticRequiresPurity(x: i32): i32 {
+  // Unmarked and debug asserts may call impure functions.
+  assert (bump());
+  debug assert (bump());
+  return x;
+}
+
+// Unmarked `assert` narrows types for subsequent code; `debug assert` and
+// `static assert` do not.
+function narrowsChecked(text: String | null): i32 {
+  assert (text != null);
+  return text.length;
+}
+
+function doesNotNarrowDebug(text: String | null): i32 {
+  debug assert (text != null);
+  // @error: Object may be null when accessing 'length'.
+  return text.length;
+}
+
+function doesNotNarrowStatic(text: String | null): i32 {
+  static assert (text != null);
+  // @error: Object may be null when accessing 'length'.
+  return text.length;
+}
+
+// Contextual keyword: `assert` still works as a variable, method, or 0/2-arg call.
+class Solver {
+  assert(ok: boolean): void {}
+}
+
+function assert(a: i32, b: i32): i32 {
+  return a + b;
+}
+
+function contextual(s: Solver): i32 {
+  s.assert(true);
+  assert(1, 2);
+  var assert = 10;
+  assert += 5;
+  return assert;
+}

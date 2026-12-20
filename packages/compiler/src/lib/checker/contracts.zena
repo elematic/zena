@@ -267,6 +267,25 @@ export function checkLoopInvariants(
   }
 }
 
+/**
+ * Checks an `assert (c);`, `debug assert (c);`, or `static assert (c);`
+ * statement (docs/design/verifier.md, "Intermediate assertions").
+ *
+ * An unmarked `assert` runs in every build and throws `ContractError` when
+ * false, so what its condition narrows when true holds for the code after it,
+ * just as an unmarked `requires` does. A `debug` or `static` assert is left
+ * out of some or all builds and does not narrow during type checking.
+ */
+export function checkAssertStatement(
+  ctx: CheckerContext,
+  clause: ContractClause
+): void {
+  checkCondition(ctx, clause);
+  if (clause.mode == ContractMode.Checked) {
+    ctx.pushFlowNarrowings(conditionNarrowings(ctx, clause.condition).whenTrue);
+  }
+}
+
 /** Reports the `ensures` clauses of a function that cannot have any yet. */
 export function rejectEnsuresClauses(
   ctx: CheckerContext,

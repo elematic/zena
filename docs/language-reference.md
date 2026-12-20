@@ -2256,10 +2256,15 @@ function keep(n: i32): i32 static requires (positive(n)) { ... }
 // 'positive', which assigns the module variable 'calls'.
 ```
 
-The compiler follows the bodies of the functions a condition calls to
-decide this. It cannot follow a call of a function value, a `for`/`in`
-loop over anything but an array or an integer range, or a host
-function, and treats each as an effect. A function may build and
+The compiler follows the bodies of functions within the same package to
+decide this. Across a package boundary, it does not peek into dependency
+bodies: a public function or method in another package called from a
+`static` clause, `old(...)`, or a `readonly` body must declare `readonly`
+in its signature (or be covered by Zena's built-in read-only rules:
+non-`mutating` getters, `operator ==`, `hashCode`, `@intrinsic` functions,
+and `String` / primitive methods). It cannot follow a call of a function
+value, a `for`/`in` loop over anything but an array or an integer range,
+or a host function, and treats each as an effect. A function may build and
 fill objects of its own: one that collects its result in a new array
 only reads, as far as its callers can tell.
 
@@ -2309,10 +2314,43 @@ known.
 Reading linear memory changes nothing. Writing it, or growing it, is an
 effect.
 
-`requires`, `ensures`, `invariant` and `debug` are contextual keywords
-and stay available as identifiers; `static` is a keyword, and means a
-clause's modifier only directly before one of the three. See
-`docs/design/contracts.md`.
+#### Intermediate assertions: `assert`
+
+An `assert` statement is a contract clause in statement position. It has
+the same three forms as other clauses:
+
+- `assert (c);` is checked at run time in every build, throwing
+  `ContractError` (`assert (c) does not hold`) when `c` is false, and
+  narrows types for subsequent code just as an unmarked `requires` does.
+- `debug assert (c);` is checked in test and debug (`-g`) builds and left
+  out of release builds; it does not narrow types.
+- `static assert (c);` emits no run-time check in any build, requires a
+  read-only condition, and is proved by the static verifier (`zena check
+--verify`). Once proved, its condition is assumed by the verifier and
+  by value analysis for subsequent code, allowing complex arithmetic
+  obligations to be split into smaller steps:
+
+```zena
+function midpoint(lo: i32, hi: i32): i32
+  requires (0 <= lo && lo <= hi)
+  static ensures (lo <= result && result <= hi)
+{
+  static assert (hi - lo >= 0);
+  return lo + div(hi - lo, 2);
+}
+```
+
+Like other contract conditions, an `assert` condition must have type
+`boolean` and cannot contain an assignment or `await`.
+
+`requires`, `ensures`, `invariant`, `assert` and `debug` are contextual
+keywords and stay available as identifiers (a bare `assert` starts an
+assertion statement only when followed by a single parenthesized
+expression and `;`, so `let assert = ...`, `solver.assert(...)`,
+`assert()`, and `assert(a, b);` remain ordinary names and calls);
+`static` is a keyword, and means a clause's modifier only directly before
+`requires`, `ensures`, `invariant`, or `assert`. See
+`docs/design/contracts.md` and `docs/design/verifier.md`.
 
 ### `readonly` and `mutating`
 

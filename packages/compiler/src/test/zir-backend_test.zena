@@ -2661,6 +2661,25 @@ export let tests = suite('zir backend', () => {
         'every unmarked and `debug` clause is checked in a debug build, and no `static` one');
   });
 
+  test('assert, debug assert, and static assert lower according to contract mode', async (ctx) => {
+    let source = dedentRaw`
+        function check(n: i32): i32 {
+          assert (n >= 0);
+          debug assert (n < 100);
+          static assert (n != 999);
+          return n;
+        }
+        export let main = (): i32 => check(5);
+    `;
+    let without = await compileWithZirStdlibAt(source, 1, false);
+    assertFunctionUsesTimes(without, '$check', 'contractFailed', 1,
+        'only unmarked `assert` emits a runtime check in a release build');
+
+    let withDebug = await compileWithZirStdlibAt(source, 1, true);
+    assertFunctionUsesTimes(withDebug, '$check', 'contractFailed', 2,
+        'unmarked `assert` and `debug assert` emit runtime checks in a debug build, never `static assert`');
+  });
+
   test('async gen and for await lower against tuple-union Option', async (ctx) => {
     // Exercises both a shared-struct payload (`i32`) and a distinct-struct
     // payload (`String`) in `async gen` and `for await`.

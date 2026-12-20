@@ -31,6 +31,7 @@ import {
   ContractKind,
   ContractMode,
   MethodSignature,
+  NodeId,
   NumberLiteral,
 } from '../../ast.zena';
 import {
@@ -1482,6 +1483,7 @@ export final class ValueAnalysis {
   #bodies: HashMap<WasmFunction, IrBody> | null;
   #effects: FunctionEffects | null;
   #outer: Outer | null;
+  #provedClauses: HashSet<NodeId> | null;
   #outerValue: HashMap<i32, i32> | null;
   #calleeNumbers = new HashMap<WasmFunction, i32>();
   #sites: OpenSites | null;
@@ -1527,7 +1529,13 @@ export final class ValueAnalysis {
   var accessCount = 0;
   var accessesInBounds = 0;
 
-  new(body: IrBody, this.#bodies = null, this.#effects = null, this.#outer = null) : #body = body, #outerValue = if (this.#outer
+  new(
+    body: IrBody,
+    this.#bodies = null,
+    this.#effects = null,
+    this.#outer = null,
+    this.#provedClauses = null
+  ) : #body = body, #outerValue = if (this.#outer
     != null) new HashMap<i32, i32>() else null, #sites = if (body.sources
     != null) new OpenSites(
     body
@@ -3493,9 +3501,11 @@ export final class ValueAnalysis {
             && this.#isAskedAbout(record)) {
             this.verdicts.push(new ValueVerdict(record, -1, null, isDecided));
           }
+          let proved = this.#provedClauses;
           let isSupposed = record.isFact
             || record.clause.mode == ContractMode.Checked
             || isDecided
+            || (proved != null && proved.has(record.clause.id))
             || record.clause.kind == ContractKind.Requires
               && record.clause.mode == ContractMode.Static;
           if (!this.#isReporting) {

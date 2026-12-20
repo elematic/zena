@@ -29,6 +29,7 @@ import {
   VariableDeclaration,
   UsingStatement,
   ShieldedStatement,
+  AssertStatement,
   FunctionDeclaration,
   ModuleAccessorDeclaration,
   ExpressionStatement,
@@ -1026,6 +1027,9 @@ export final class Parser {
     if (this.#match(TokenType.For)) {
       return this.#parseForStatement(startToken);
     }
+    if (!exported && this.#isAssertStatementAhead()) {
+      return this.#parseAssertStatement(startToken);
+    }
     
     // Block statement
     if (this.#match(TokenType.LBrace)) {
@@ -1321,6 +1325,58 @@ export final class Parser {
       throw this.#error("Expected '{': a loop with 'invariant' clauses needs a block body");
     }
     return this.#parseStatement();
+  }
+
+  /**
+   * Whether an `assert (c);`, `debug assert (c);`, or `static assert (c);`
+   * statement starts at the current token (docs/design/verifier.md,
+   * "Intermediate assertions").
+   *
+   * `debug` and `static` followed by `assert` are unambiguous in statement
+   * position. Bare `assert` is contextual: it starts an assert statement only
+   * when followed by a single parenthesized expression (no top-level `,` and
+   * non-empty `()`) and `;`, so `let assert = ...`, `assert = ...`,
+   * `solver.assert(...)`, `assert()`, `assert(a, b);`, and `assert(x).foo;`
+   * remain ordinary identifiers and calls.
+   */
+  #isAssertStatementAhead(): boolean {
+    let mode = this.#clauseModifierAt(0);
+    if (mode != ContractMode.Checked) {
+      return this.#isNameAt(1, 'assert');
+    }
+    if (!this.#isNameAt(0, 'assert')) { return false; }
+    if (this.#tokens[this.#current + 1].kind != TokenType.LParen) { return false; }
+    var i = 2;
+    var depth = 1;
+    var hasTokens = false;
+    while (true) {
+      let kind = this.#tokens[this.#current + i].kind;
+      if (kind == TokenType.EOF) { return false; }
+      if (kind == TokenType.LParen || kind == TokenType.LBracket || kind == TokenType.LBrace) {
+        depth += 1;
+        hasTokens = true;
+      } else if (kind == TokenType.RParen || kind == TokenType.RBracket || kind == TokenType.RBrace) {
+        depth -= 1;
+        if (depth == 0) {
+          if (kind != TokenType.RParen) { return false; }
+          break;
+        }
+        hasTokens = true;
+      } else if (kind == TokenType.Comma && depth == 1) {
+        return false;
+      } else {
+        hasTokens = true;
+      }
+      i += 1;
+    }
+    if (!hasTokens) { return false; }
+    return this.#tokens[this.#current + i + 1].kind == TokenType.Semi;
+  }
+
+  #parseAssertStatement(startToken: Token): AssertStatement {
+    let clause = this.#parseContractClause(ContractKind.Assert);
+    this.#consumeStatementSemi("Expected ';' after 'assert' statement");
+    return new AssertStatement(clause, this.#makeLocation(startToken));
   }
 
   /**

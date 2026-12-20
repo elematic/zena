@@ -555,6 +555,26 @@ function search(items: FixedArray<i32>, target: i32): i32
 }
 ```
 
+An `assert` statement checks or proves a condition in statement position,
+with the same three modes (`assert (c);`, `debug assert (c);`, and
+`static assert (c);`):
+
+```zena
+function midpoint(lo: i32, hi: i32): i32
+  requires (0 <= lo && lo <= hi)
+  static ensures (lo <= result && result <= hi)
+{
+  static assert (hi - lo >= 0);
+  return lo + div(hi - lo, 2);
+}
+```
+
+Unmarked `assert (c);` runs in every build (throwing `ContractError`) and
+narrows types for subsequent code; `debug assert (c);` runs in test/debug
+builds only; `static assert (c);` emits no run-time check and is proved by
+the verifier, supplying its condition as a fact to subsequent verification
+and value analysis.
+
 An `interface` method or an `abstract` one may have clauses; a `declare` one
 only `static` clauses. A method that overrides or implements another takes on
 its clauses and checks them with its own, may add `ensures` clauses, and may not
@@ -1835,7 +1855,12 @@ reads or fill a cache, is written `mutating get { … }`. A method that
 changes nothing can say so with `readonly` before its name, and a
 function with `readonly function`. A `readonly` body that changes
 something is an error, and so is a method that overrides or implements
-a `readonly` one and changes something. A getter is not checked yet.
+a `readonly` one and changes something. Within a package, purity is
+inferred from function bodies; across a package boundary, public functions
+and methods called from `static` clauses, `old(...)`, or `readonly` bodies
+must declare `readonly` (respecting built-in read-only rules for getters,
+`operator ==`, `hashCode`, `@intrinsic` functions, and `String` methods).
+A getter is not checked yet.
 An index read of the standard library's `Array` interface is
 `readonly`, and so are the lookups of its map and set classes
 (`HashMap`, `HashSet` and the ordered ones). The `Map` and `Set`
