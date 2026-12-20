@@ -16,6 +16,7 @@ Each topic has one authoritative design document:
 | [checks-and-proofs.md](./checks-and-proofs.md) (this file) | Architecture overview, shared terms, verification ramp, CLI commands, decisions      |
 | [contracts.md](./contracts.md)                             | `requires`, `ensures`, `invariant`, `old`, expected failures versus preconditions    |
 | [refinement-types.md](./refinement-types.md)               | `where` types, structural refinements versus `distinct` domains, `var` widening      |
+| [template-literal-types.md](./template-literal-types.md)   | Template literal types, sound run-time matching, string narrowing bridge             |
 | [value-analysis.md](./value-analysis.md)                   | Specified flow rules, optimizing value analysis pass, prototype rules & measurements |
 | [class-invariants.md](./class-invariants.md)               | Constructor facts, immutable invariants, mutable `#`-private invariants              |
 | [pure-functions.md](./pure-functions.md)                   | Purity inference and cross-package `readonly` declarations                           |
@@ -299,39 +300,39 @@ program          reachability → lower to concrete ZIR → optimize → layout 
 States distinguish what is already **Decided** in merged design
 documents from what is **Proposed** or **Open**:
 
-| Question                                                                          | State                                                     |
-| :-------------------------------------------------------------------------------- | :-------------------------------------------------------- |
-| Only contracts cross a package boundary                                           | Decided ([verifier.md](./verifier.md))                    |
-| A tool writes found facts into the source as clauses                              | Decided, not built ([verifier.md](./verifier.md))         |
-| Lower to what is known, and refine when the program is known                      | Decided in principle; [ir.md](./ir.md) plans most of it   |
-| Final struct layouts and vtable slots are assigned in Layout after Optimize       | Decided ([ir.md](./ir.md) §10.2)                          |
-| Pre-reachability IR is called open ZIR (keeping template ZIR for generic copying) | Proposed                                                  |
-| Narrowing stays in `flow.zena`; open ZIR owns the real CFG (no skeleton)          | Proposed                                                  |
-| Cross-package `static` callers require `readonly` in signatures (no body peeking) | Proposed                                                  |
-| `pop()` on an empty array is a failed precondition                                | Proposed                                                  |
-| Generic inference takes the base type when arguments mix refinement and base      | Proposed                                                  |
-| Explicit refinement checks everywhere (no silent checks, no `strict` dialect)     | Proposed                                                  |
-| Small specified flow-rule set for refinements; full value analysis optimizes      | Proposed                                                  |
-| Plain refinements are structural; `distinct type` adds a nominal barrier          | Proposed                                                  |
-| Unannotated `var` widens structural refinements to base; flow tracks the fact     | Proposed (`let` and `distinct` stay narrowed)             |
-| Solver-proved `static assert` supplies facts to flow rules and value analysis     | Proposed                                                  |
-| Published proof records key on source/semantic hashes, toolchain as metadata      | Proposed                                                  |
-| A build trusts a proof record that ships with a package for `static` clauses      | Proposed                                                  |
-| A build does not remove checks from a dependency's recorded proof by default      | Proposed; report optimization opportunity                 |
-| Public preconditions default to unmarked `requires`; `static` only when needed    | Proposed                                                  |
-| A guard matching a runnable `static requires` always satisfies it                 | Proposed; the set of conditions is not written            |
-| Narrower guards are not promised for `static requires`                            | Proposed; check removal for narrower guards may only grow |
-| `zena check` asks the solver about `static` clauses, as a build does              | Proposed                                                  |
-| `--verify` on `zena check` and `zena build`; no separate `zena verify`            | Proposed                                                  |
-| Strict verification gate (`--verify=strict`, SPARK Silver) bans unproved checks   | Proposed; escape hatches deferred until needed            |
-| Fast development flag (`--trust-static` / `--no-verify`) skips solver             | Proposed; flag name is open                               |
-| Expected failures use `Result`/`Option`/tuples; `requires` throws `ContractError` | Proposed                                                  |
-| Plain entry guards are optimized after inlining, never treated as contracts       | Proposed                                                  |
-| Mutable class invariants over `#` private fields                                  | Proposed ([class-invariants.md](./class-invariants.md))   |
-| Replay command (`--verify --replay`) for dependency proof records                 | Open                                                      |
-| TypeScript-style template literal types and string narrowing bridge               | Open (follow-up design)                                   |
-| Optional `requires … else throw …` when a custom error class is needed            | Open (deferred until needed)                              |
-| The name of the type: `NonNegative`, `Natural` or `Index`                         | Open                                                      |
+| Question                                                                          | State                                                               |
+| :-------------------------------------------------------------------------------- | :------------------------------------------------------------------ |
+| Only contracts cross a package boundary                                           | Decided ([verifier.md](./verifier.md))                              |
+| A tool writes found facts into the source as clauses                              | Decided, not built ([verifier.md](./verifier.md))                   |
+| Lower to what is known, and refine when the program is known                      | Decided in principle; [ir.md](./ir.md) plans most of it             |
+| Final struct layouts and vtable slots are assigned in Layout after Optimize       | Decided ([ir.md](./ir.md) §10.2)                                    |
+| Pre-reachability IR is called open ZIR (keeping template ZIR for generic copying) | Proposed                                                            |
+| Narrowing stays in `flow.zena`; open ZIR owns the real CFG (no skeleton)          | Proposed                                                            |
+| Cross-package `static` callers require `readonly` in signatures (no body peeking) | Proposed                                                            |
+| `pop()` on an empty array is a failed precondition                                | Proposed                                                            |
+| Generic inference takes the base type when arguments mix refinement and base      | Proposed                                                            |
+| Explicit refinement checks everywhere (no silent checks, no `strict` dialect)     | Proposed                                                            |
+| Small specified flow-rule set for refinements; full value analysis optimizes      | Proposed                                                            |
+| Plain refinements are structural; `distinct type` adds a nominal barrier          | Proposed                                                            |
+| Unannotated `var` widens structural refinements to base; flow tracks the fact     | Proposed (`let` and `distinct` stay narrowed)                       |
+| Solver-proved `static assert` supplies facts to flow rules and value analysis     | Proposed                                                            |
+| Published proof records key on source/semantic hashes, toolchain as metadata      | Proposed                                                            |
+| A build trusts a proof record that ships with a package for `static` clauses      | Proposed                                                            |
+| A build does not remove checks from a dependency's recorded proof by default      | Proposed; report optimization opportunity                           |
+| Public preconditions default to unmarked `requires`; `static` only when needed    | Proposed                                                            |
+| A guard matching a runnable `static requires` always satisfies it                 | Proposed; the set of conditions is not written                      |
+| Narrower guards are not promised for `static requires`                            | Proposed; check removal for narrower guards may only grow           |
+| `zena check` asks the solver about `static` clauses, as a build does              | Proposed                                                            |
+| `--verify` on `zena check` and `zena build`; no separate `zena verify`            | Proposed                                                            |
+| Strict verification gate (`--verify=strict`, SPARK Silver) bans unproved checks   | Proposed; escape hatches deferred until needed                      |
+| Fast development flag (`--trust-static` / `--no-verify`) skips solver             | Proposed; flag name is open                                         |
+| Expected failures use `Result`/`Option`/tuples; `requires` throws `ContractError` | Proposed                                                            |
+| Plain entry guards are optimized after inlining, never treated as contracts       | Proposed                                                            |
+| Mutable class invariants over `#` private fields                                  | Proposed ([class-invariants.md](./class-invariants.md))             |
+| Replay command (`--verify --replay`) for dependency proof records                 | Open                                                                |
+| TypeScript-style template literal types and string narrowing bridge               | Proposed ([template-literal-types.md](./template-literal-types.md)) |
+| Optional `requires … else throw …` when a custom error class is needed            | Open (deferred until needed)                                        |
+| The name of the type: `NonNegative`, `Natural` or `Index`                         | Open                                                                |
 
 [cousot77]: https://www.di.ens.fr/~cousot/COUSOTpapers/POPL77.shtml
 [dafny-build]: https://dafny.org/latest/DafnyRef/DafnyRef#sec-dafny-build

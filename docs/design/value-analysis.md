@@ -114,8 +114,9 @@ Zena therefore splits fixed-rule analysis into two layers:
   - pure-call congruence (`if (p.startsWith('/'))` on immutable
     values);
   - simple constant-bounded integer ranges and counted loop bounds;
-  - simple string prefix/suffix/length tracking (or template literal
-    types); and
+  - simple string prefix/suffix/length tracking and template literal
+    types ([template-literal-types.md](./template-literal-types.md));
+    and
   - solver-proved `static assert` facts, bridging fixed rules to the
     SMT solver for arithmetic outside the rules (such as a midpoint
     `lo + div(hi - lo, 2)`).
@@ -234,9 +235,10 @@ Rules handle such types at three levels:
    ([Costantini, Ferrara and Cortesi][string-domains]). Tracking
    constant prefixes, suffixes and minimum length across concatenation
    and template literals — or adopting full TypeScript-style template
-   literal types such as `` `/${String}` `` ([Template literal
-   types][ts-template]) paired with a narrowing bridge for
-   `startsWith`/`endsWith` — handles `'/' + name` and
+   literal types such as `` `/${String}` ``
+   ([template-literal-types.md](./template-literal-types.md),
+   [Template literal types][ts-template]) paired with a narrowing bridge
+   for `startsWith`/`endsWith` — handles `'/' + name` and
    `` `/${dir}/${file}` `` with no cast and no solver.
 
 Where no summary reaches, the fact comes from a signature:
