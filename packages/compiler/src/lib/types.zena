@@ -2836,10 +2836,15 @@ function substituteInType(
           let sub = substituteInType(arg, typeParameters, typeArguments);
           newArgs.push((sub ?? arg));
         }
+        let newTarget = if (!alias.resolving && alias.intrinsicName != 'type.scopedFrom') {
+          substituteInType(alias.target, typeParameters, typeArguments) ?? alias.target
+        } else {
+          alias.target
+        };
         let inst = new TypeAliasType(
           alias.name,
           alias.typeParameters,
-          alias.target,
+          newTarget,
           alias.isDistinct,
           newArgs,
           alias.isOpaque,
@@ -4248,10 +4253,20 @@ export function instantiateTypeAliasType(
   source: TypeAliasType,
   typeArguments: Array<Type>
 ): TypeAliasType {
+  // Substitute the alias's own type parameters into its target so
+  // synthesized instances (e.g. `Own<FileR>` from `new FileR()`) carry
+  // the concrete target rather than the declaration's bare `T`.
+  // Skip `resolving` aliases to avoid cycles and `type.scopedFrom`, whose
+  // `target` holds the `Scoped` declaration itself.
+  let target = if (!source.resolving && source.intrinsicName != 'type.scopedFrom' && source.typeParameters != null) {
+    substituteInType(source.target, source.typeParameters, typeArguments) ?? source.target
+  } else {
+    source.target
+  };
   let inst = new TypeAliasType(
     source.name,
     source.typeParameters,
-    source.target, // We substitute the target in the checker since it needs the map
+    target,
     source.isDistinct,
     typeArguments,
     source.isOpaque,
