@@ -10,15 +10,14 @@
   and browser `wasm:js/*` conventions have landed.
 - **Related**: [README.md](./README.md), [emission.md](./emission.md),
   [async-exports.md](./async-exports.md), [authoring.md](./authoring.md),
-  [targets.md](../targets.md).
-- **Supersedes**: the "Strategy" and "Implementation Plan" sketches in
-  [wasi.md](../wasi.md), which predate the WIT parser being finished.
+  [runtime-components.md](./runtime-components.md),
+  [wit-parser.md](./wit-parser.md), [targets.md](../targets.md).
 
 ## What exists today
 
 | Piece                                   | State                                                                                                                                                                                                                                                                                                                                                               |
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| WIT lexer / parser / resolver           | ✅ Done — [wit-parser.md](../wit-parser.md), 211/211 wasm-tools UI tests, `@external-id`, `get`/`set` accessors                                                                                                                                                                                                                                                     |
+| WIT lexer / parser / resolver           | ✅ Done — [wit-parser.md](./wit-parser.md), 211/211 wasm-tools UI tests, `@external-id`, `get`/`set` accessors                                                                                                                                                                                                                                                      |
 | WIT → component type sections           | ✅ Done — `packages/wit-parser/src/component-encoder.zena` round-trips through `wasm-tools component wit` and drives every imported interface                                                                                                                                                                                                                       |
 | Parser in the compiler's build          | ✅ Done — injected as `ImportTypeEncoder`, kept out of the language service's graph                                                                                                                                                                                                                                                                                 |
 | Component emission                      | ✅ Done — [emission.md](./emission.md): native `BinaryEmitter` component encoding, `--wit`/`--world` checking, 5 targets ([targets.md](../targets.md))                                                                                                                                                                                                              |
@@ -1030,9 +1029,8 @@ canonical-ABI sides that remain unbuilt.
 - [async-exports.md](./async-exports.md) — concurrent async exports and task driver
 - [authoring.md](./authoring.md) — WIT-first vs. Zena-first authoring, explicit exports, wrapper reduction
 - [targets.md](../targets.md) — five compilation targets and capability flags
-- [wit-parser.md](../wit-parser.md) — WIT lexer, parser, resolver, and component type encoder
-- [wasi.md](../wasi.md) — earlier, largely superseded sketch
-- [console-wasi-strategy.md](../console-wasi-strategy.md) — earlier componentization sketch
+- [runtime-components.md](./runtime-components.md) — dynamic extension loading (`zena:extensions`)
+- [wit-parser.md](./wit-parser.md) — WIT lexer, parser, resolver, and component type encoder
 - [capabilities.md](../capabilities.md) — capability values; reconciled in Part 2
 - [ownership.md](../ownership.md) — unified resource-management model (Part 6)
 - [filesystem.md](../filesystem.md) — filesystem design

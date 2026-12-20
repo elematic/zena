@@ -399,4 +399,4 @@ export let exists: (path: String) => boolean;
 This maps to WASI Preview 2's `wasi:filesystem/types` interface. The main work
 is implementing the Component Model canonical ABI for strings and arrays.
 
-See [wasi.md](wasi.md) for details on WASI integration.
+See [components/README.md](./components/README.md) for details on WASI integration.

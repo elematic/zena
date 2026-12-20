@@ -52,8 +52,8 @@ features. → [Concurrency](https://github.com/elematic/zena/blob/main/docs/desi
 **Component model and WIT.** A WIT parser and bindings generator so Zena
 programs import and export WIT interfaces directly and compile to compliant
 components, with no external bindgen step.
-→ [WASI support](https://github.com/elematic/zena/blob/main/docs/design/wasi.md) ·
-[WIT parser](https://github.com/elematic/zena/blob/main/docs/design/wit-parser.md)
+→ [WASI support](https://github.com/elematic/zena/blob/main/docs/design/components/README.md) ·
+[WIT parser](https://github.com/elematic/zena/blob/main/docs/design/components/wit-parser.md)
 
 **Tooling.** A package manager, the in-browser playground, and deeper VS Code
 integration.

@@ -1633,9 +1633,9 @@ serve`? The measured p2 numbers in wit-interop.md — 79% of
 - [wit-interop.md](./wit-interop.md) — WIT-typed modules, type mapping, resources, browser conventions
 - [async-exports.md](./async-exports.md) — concurrent async exports and task driver
 - [authoring.md](./authoring.md) — WIT-first vs. Zena-first authoring, explicit exports, wrapper reduction
+- [runtime-components.md](./runtime-components.md) — dynamic extension loading (`zena:extensions`)
+- [wit-parser.md](./wit-parser.md) — the parser and component type encoder
 - [targets.md](../targets.md) — five compilation targets and capability flags
 - [concurrency.md](../concurrency.md) — Track G async/streams
-- [console-wasi-strategy.md](../console-wasi-strategy.md) — earlier two-step `embed`/`new` sketch, superseded by Part 4
-- [wit-parser.md](../wit-parser.md) — the parser and component type encoder
 - [component-model#525](https://github.com/WebAssembly/component-model/issues/525)
   — Wasm GC in the canonical ABI, which would remove linear-memory marshaling

@@ -674,7 +674,7 @@ Three things follow.
   same source.
 
 A handle is a resource the host defines, so passing one from one component to
-another is what [runtime-components.md](./runtime-components.md) already
+another is what [components/runtime-components.md](./components/runtime-components.md) already
 describes for resources. What that document has not designed is the linking:
 an import that a component satisfies at run time, which it calls an imported
 component. Sharing a property between components waits on that. A window runs
@@ -1842,7 +1842,7 @@ In the order they could be made, each working without the next:
 
 - **Linking a shared component.** Sharing a property between components needs
   one instance of the component that made it, imported by the others.
-  [runtime-components.md](./runtime-components.md) names that an imported
+  [components/runtime-components.md](./components/runtime-components.md) names that an imported
   component and has not designed it: when the shared component is started,
   and who decides that two components get the same instance.
 - **A property with no value.** One of an application's properties that nothing

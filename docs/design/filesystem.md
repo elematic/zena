@@ -833,9 +833,9 @@ wasmtime run -W gc=y -W exceptions=y \
 - **[linear-memory.md](linear-memory.md)**: Buffer classes, `using` declaration,
   arena pattern - the foundation for WASI I/O
 - **[strings.md](strings.md)**: `LinearString` design for zero-copy WASI strings
-- **[console-wasi-strategy.md](console-wasi-strategy.md)**: WASI console I/O
+- **[components/emission.md](./components/emission.md)**: WASI console I/O
   strategy
-- **[wasi.md](wasi.md)**: General WASI support overview
+- **[components/README.md](./components/README.md)**: General WASI support overview
 - **[host-interop.md](host-interop.md)**: Host/WASM type marshalling
 
 ## Future Considerations

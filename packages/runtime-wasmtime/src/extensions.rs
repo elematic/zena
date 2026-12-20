@@ -1,7 +1,7 @@
 //! `zena:host/extensions`: loading components as extensions, long-lived
 //! instances a program calls through objects, and which call the program
 //! through objects the program made for each of them. The design is in
-//! docs/design/runtime-components.md.
+//! docs/design/components/runtime-components.md.
 //!
 //! The program decides what an extension gets: `load` takes a binding for
 //! every interface the extension may import, served by the host, by an

@@ -13,7 +13,7 @@
 - **Related**:
   - [zenafx-ui.md](./zenafx-ui.md) — ZenaFX scene protocol, multi-component
     `SharedHost`, and capability-gated runtime linking.
-  - [runtime-components.md](./runtime-components.md) — `zena:host/extensions`
+  - [components/runtime-components.md](./components/runtime-components.md) — `zena:host/extensions`
     typed WIT dynamic component loading across stores.
   - [zenafx-platform-core.md](./zenafx-platform-core.md) — `PlatformRuntime`
     and `RenderCore` architecture.
@@ -105,7 +105,7 @@ instance** over the window's shared `PlatformRuntime` and `Listeners`:
 Arbitrary ZenaFX applications that compose trusted or semi-trusted child
 components with domain-specific APIs should talk over typed WIT interfaces
 using Zena's `zena:host/extensions` model
-([runtime-components.md](./runtime-components.md)), extended with:
+([components/runtime-components.md](./components/runtime-components.md)), extended with:
 
 - `load-bytes` (loading components from in-memory bytes rather than only
   filesystem paths),
