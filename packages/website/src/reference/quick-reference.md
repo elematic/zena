@@ -1321,6 +1321,8 @@ if (x is MyClass) {
   unions of the same primitive are fine: `1 | 2 | 3` works
 - Integer-backed enums and `distinct` types over primitives share that
   primitive representation (`Level?` is invalid; string-backed `Mode?` is valid)
+- An extension class on a primitive cannot be nullable. An extension class on
+  a reference can be nullable.
 - Extension classes on the same base type cannot be unioned (indistinguishable)
 - Use `Box<T>` to put primitives in unions with references: `Box<i32>?`
 
