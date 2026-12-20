@@ -94,7 +94,7 @@ The syntax is specified in [contracts.md](./contracts.md).
 
 The practical sweet spot: runtime contracts as baseline, flow-sensitive null/exhaustiveness checking, optional refinement types where the compiler tries to verify and falls back to runtime. Even runtime-only contracts help AI agents—"precondition `b != 0` violated" is more actionable than a crash.
 
-For a deeper exploration of formal verification, proof assistants, and what it would mean to _prove_ Zena code correct, see [Formal Verification and Proof Assistants](./formal-verification.md).
+For Zena's verification architecture — combining runtime contracts, fixed-rule analysis, and an SMT solver — see [Checks, Analysis and Proof](./checks-and-proofs.md).
 
 ### Mandatory Linting
 
@@ -366,4 +366,4 @@ See [Language Reference](../language-reference.md) for details.
 
 ## See Also
 
-- [Formal Verification and Proof Assistants](./formal-verification.md) — Taking contracts further with static verification and proofs
+- [Checks, Analysis and Proof](./checks-and-proofs.md) — Zena's verification architecture: contracts, refinements, value analysis, and SMT proofs

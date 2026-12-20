@@ -7,9 +7,6 @@ syntax and one intermediate representation, how packages choose their
 own level of verification without slowing down or breaking other
 packages, and how the compiler's passes are arranged.
 
-This document supersedes [formal-verification.md](./formal-verification.md)
-as the overview of Zena's verification design.
-
 ## Document map
 
 Each topic has one authoritative design document:

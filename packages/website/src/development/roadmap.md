@@ -67,7 +67,7 @@ TypeScript:
   `invariant` clauses—along with `debug` clauses for `zena test` and `-g`
   builds—are implemented; coverage for generators and async postconditions is in
   progress, with SMT-backed static verification planned later.
-  → [Contracts guide](/guide/contracts/) · [Contracts design](/development/design/contracts/) · [Formal verification](https://github.com/elematic/zena/blob/main/docs/design/formal-verification.md)
+  → [Contracts guide](/guide/contracts/) · [Contracts design](/development/design/contracts/) · [Checks, analysis and proof](https://github.com/elematic/zena/blob/main/docs/design/checks-and-proofs.md)
 - **SIMD** — native Wasm vector instructions.
 - **Decorators and macros** — compile-time code generation.
   → [Macros](https://github.com/elematic/zena/blob/main/docs/design/macros.md) · [Decorators](https://github.com/elematic/zena/blob/main/docs/design/decorators.md)

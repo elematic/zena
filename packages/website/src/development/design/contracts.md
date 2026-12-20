@@ -225,5 +225,5 @@ Not every useful contract belongs in a production binary:
 
 → Working documents:
 [`contracts.md`](https://github.com/elematic/zena/blob/main/docs/design/contracts.md),
-[`formal-verification.md`](https://github.com/elematic/zena/blob/main/docs/design/formal-verification.md),
+[`checks-and-proofs.md`](https://github.com/elematic/zena/blob/main/docs/design/checks-and-proofs.md),
 [`ai-first-language.md`](https://github.com/elematic/zena/blob/main/docs/design/ai-first-language.md)
