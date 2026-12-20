@@ -1,12 +1,14 @@
 # Value Analysis
 
-Status: **Proposed.** A prototype (`RangeAnalysis`) exists in the
-verifier package on the branch `verifier-ranges` and is not part of
-any build. This document describes Zena's fixed-rule pass: the small
-specified set of flow rules that accept proved values at refinement
-types without `as`, the fuller optimizing pass over open ZIR that
-eliminates run-time checks and feeds facts to the solver, and the
-prototype measurements.
+Status: **Optimizer pass implemented; specified flow rules proposed.**
+The ZIR optimizing pass lives in
+`packages/compiler/src/lib/codegen/ir/value-analysis.zena` and runs at
+`-O1` and `-O2` to eliminate redundant run-time checks (and exposes its
+query API to `packages/verifier`). This document describes both layers:
+the small specified set of flow rules that will accept proved values at
+refinement types without `as`, the fuller optimizing pass over ZIR, the
+abstract-domain choices behind it, and measurements from the prototype
+and compiler pass.
 
 For the overall verification architecture and shared terms, see
 [checks-and-proofs.md](./checks-and-proofs.md). For prior art in other
@@ -198,16 +200,65 @@ Summaries of one value cannot express `i < xs.length`. That needs a
   and `x <= y`. Built for array bounds in Clousot, and nearly as cheap
   as ranges ([Logozzo and Fähndrich][pentagons]).
 - **Difference bounds and octagons**: `±x ± y <= c` ([Miné][octagon]).
-- **Polyhedra**: arbitrary linear inequalities. Too slow for a
-  compiler.
+- **Polyhedra**: arbitrary linear inequalities.
 
-Wuffs, Go and the Index Checker all work at the Pentagons level, and
-so does Zena's pass.
+Wuffs, Go and the Index Checker work at the Pentagons level, and so
+does Zena's pass.
+
+Modern numerical abstract-interpretation libraries such as ELINA
+([Singh, Püschel and Vechev][elina]) make octagons and polyhedra scale
+far better than in 2008 by combining dynamic variable partitioning with
+native SIMD matrix kernels. Zena still stops below octagons and
+polyhedra for three reasons:
+
+- **The SMT verifier handles multi-variable arithmetic.** Libraries like
+  ELINA run standalone and have to recover relational invariants without
+  a solver. Zena already has `packages/smt` (`zena check --verify`) for
+  obligations such as `lo + div(hi - lo, 2) <= hi` and `sum == i`.
+- **Non-numeric facts and missing contracts are the real bottleneck.**
+  In the measurements below on `packages/smt`, zero of the 16
+  solver-proved obligations missed by value analysis required octagons
+  or polyhedra: 7 needed predicate unfolding, 5 read a property of a
+  call's result, and 4 relied on argument symmetry. Across the three
+  measured packages, 385 of 464 obligations were left open because
+  callees lacked `ensures` clauses or fields lacked invariants.
+- **Compiler runtime fit.** Zena's compiler is self-hosted in WasmGC,
+  where native AVX2 dense matrix kernels are unavailable and
+  value analysis already accounts for about 9% of an `-O2` self-compile.
 
 Machine integers wrap: adding 1 to `i32.MAX` produces `i32.MIN`. So
 "`i` starts at 0 and is only incremented" does not prove `i >= 0`
 unless an upper bound keeps `i` from wrapping — which a loop test such
 as `i < n` provides.
+
+### Post-Pentagons refinements for the optimizer
+
+Several post-2008 techniques fit Zena's ZIR optimizing pass well, while
+staying strictly out of the specified flow rules so the language spec
+remains small and predictable. Making the optimizer stronger removes
+run-time checks on explicit `as` casts and guards without adding
+complex numerical rules to the type system:
+
+- **Known-bits reduced product (`tnum` + intervals).** Pairing each
+  integer interval with two `i64` bitmasks `(mustBe0, mustBe1)` and
+  reducing the pair together — as in LLVM's `KnownBits` and the Linux
+  eBPF verifier ([Vishwanathan et al.][tnum]) — sharpens bitwise `&`,
+  `|`, `^`, shifts, alignment checks, and sign or zero extension at low
+  cost.
+- **Wrapped intervals.** Representing integer bounds as circular arcs on
+  the `2^w` modular ring ([Navas et al.][wrapped-intervals]) handles
+  wrapping `add`/`sub` and signed or unsigned comparisons uniformly
+  (including `x != 0` as `[1, -1]`) without widening immediately to the
+  full integer range at wrap boundaries.
+- **Sparse constant-offset difference bounds (`x - y <= c`).**
+  Generalizing the pass's `x < y` and `x <= y` edges to sparse weighted
+  edges `lower - upper <= c` covers multi-step offsets such as
+  `buf[i + 2]` and `a.length == b.length + 1` without allocating dense
+  `O(n^2)` matrices.
+- **Live-set partitioning and flat fact storage.** Pruning per-edge
+  `Facts` maps to values live across each block (the SSA equivalent of
+  dynamic partitioning) and storing small maps in flat arrays cuts
+  edge-copying overhead without changing the abstract domain.
 
 ### Facts that are not about numbers
 
@@ -247,14 +298,17 @@ approach for regexes, constant values and tainting without a solver
 ([Regex Checker][cf-regex], [Constant Value Checker][cf-constant],
 [Tainting Checker][cf-tainting]).
 
-## Prototype rules and measurements
+## Rules and measurements
 
-A prototype exists in the verifier package as `RangeAnalysis` (on the
-branch `verifier-ranges`). It runs an abstract interpretation one
-function at a time over ZIR and compares its answers against the SMT
-solver on each obligation.
+The compiler pass (`packages/compiler/src/lib/codegen/ir/value-analysis.zena`)
+grew out of an earlier verifier prototype (`RangeAnalysis`), extending
+it with `||` range and order joining, fine-grained read/write effect
+summaries (`FunctionEffects`), packed-field (`i8`/`i16`) safety, and
+ZIR branch and constant folding (`runValueAnalysis`). The package-level
+solver comparison below comes from the prototype run; the self-compile
+and guard measurements reflect the compiler pass.
 
-### Prototype rules
+### Rules
 
 1. **Ranges along control flow.** Constants, array lengths and
    refinement predicates seed ranges. Operations propagate ranges or
@@ -264,16 +318,23 @@ solver on each obligation.
 2. **Pure-call congruence.** After `if (isSmall(n))`, a required
    `isSmall(n)` reuses the same result when `isSmall` changes nothing
    and nothing it reads was written in between (the same rule as the
-   Checker Framework's `@Pure`, [manual][cf-purity]).
-3. **Short-circuiting tests.** For `if (a != null && isSmall(n))`, the
-   combined boolean can be true only on the path where both tests
-   passed, so inside the `if` the pass keeps both facts (`||` is the
-   mirror image, matching TypeScript narrowing
-   ([Narrowing][ts-narrowing])).
+   Checker Framework's `@Pure`, [manual][cf-purity]). Interprocedural
+   `FunctionEffects` summaries track per-field, array, global, and
+   linear-memory reads and writes over returning CFG blocks, so a write
+   to an unrelated field preserves cached calls.
+3. **Short-circuiting tests and disjunction joins.** For
+   `if (a != null && isSmall(n))`, the combined boolean can be true
+   only on the path where both tests passed, so inside the `if` the
+   pass keeps both facts (`||` is the mirror image, matching TypeScript
+   narrowing ([Narrowing][ts-narrowing])). When several incoming edges
+   remain feasible — such as `i == 1 || i == 5` or `a < b || a == b` —
+   the pass joins the narrowed ranges and orderings across those edges
+   (`i in [1, 5]`, `a <= b`).
 4. **Pentagons ordering (`a <= b`, `a < b`).** Learned from branch
-   tests (`while (i < n)`), preserved across constant offsets when no
-   wrapping occurs (`i + 1 <= n`), and kept across loop headers when
-   every incoming edge satisfies the order and the other operand is
+   tests (`while (i < n)`), propagated through 1- and 2-hop
+   transitivity, preserved across constant offsets when no wrapping
+   occurs (`i + 1 <= n`), and kept across loop headers when every
+   incoming edge satisfies the order and the other operand is
    loop-invariant.
 
 Two additional readings in the prototype:
@@ -366,11 +427,11 @@ required `#sameWidth(b, a)`.
 - **Mutable class invariants over `#`-private fields**, such as
   `0 <= this.#length && this.#length <= this.#buffer.length`
   ([class-invariants.md](./class-invariants.md)).
-- **Fine-grained read sets:** Forget only earlier calls whose read set
-  overlaps an assigned field, instead of forgetting all calls on any
-  field write.
 - **Properties of a call's result:** e.g. `sort(t).isBitVector` tested
   and then required.
+- **Post-Pentagons optimizer refinements** listed above (known-bits
+  reduced product, wrapped intervals, sparse `x - y <= c` bounds, and
+  live-set / flat `Facts` storage).
 
 ## Guards and the conditions they meet
 
@@ -386,14 +447,14 @@ rules alone when:
 
 Narrower guards are handled by comparing summaries rather than
 matching syntax (as Go's `prove` pass and [Bodík, Gupta and
-Sarkar][abcd] do). Ten guards tested on the prototype
-(`packages/verifier/test-files/guards.zena` on `verifier-ranges`):
+Sarkar][abcd] do). Ten guards in
+`packages/verifier/test-files/guards.zena`:
 
 | The guard                                       | What is required          | Value analysis proves it |
 | :---------------------------------------------- | :------------------------ | :----------------------- |
 | `i >= 0 && i < 10`                              | `i >= 0 && i < 100`       | Yes                      |
 | `i == 3`                                        | `i >= 0 && i < 100`       | Yes                      |
-| `i == 1 \|\| i == 5`                            | `i >= 0 && i < 100`       | No (gap: join ranges)    |
+| `i == 1 \|\| i == 5`                            | `i >= 0 && i < 100`       | Yes                      |
 | `i < n`                                         | `i <= n`                  | Yes                      |
 | `i < n && n <= m`                               | `i < m`                   | Yes                      |
 | `n > 0 && i < n - 1`                            | `i < n`                   | Yes                      |
@@ -409,19 +470,21 @@ stay outside fixed rules and are bridged via `static assert`.
 
 ## Measured costs
 
-| What                                                              | Time or count           |
-| :---------------------------------------------------------------- | :---------------------- |
-| Checking one 892-line file                                        | about 0.2 s             |
-| Checking, reachability and lowering of the same file              | about 0.5 s             |
-| Compile of `packages/smt` for the pass, and the pass              | 2.0 s, of which 0.25 s  |
-| The same with the solver                                          | 5.9 s                   |
-| Compile of the verifier package for the pass, and the pass        | 19 s, of which 0.9 s    |
-| The same with the solver                                          | 50 s                    |
-| Solver-proved call obligations the pass settles, three packages   | 56 of 79                |
-| Call obligations nobody proves, in the three packages             | 385 of 464              |
-| Index-operator guards shown never to throw, at calls              | 104 of 623              |
-| Raw array accesses shown in bounds, three packages                | 60 of 905               |
-| Places that stop compiling when one getter gets a refinement type | 38 in about 4,000 files |
+| What                                                              | Time or count                                            |
+| :---------------------------------------------------------------- | :------------------------------------------------------- |
+| Checking one 892-line file                                        | about 0.2 s                                              |
+| Checking, reachability and lowering of the same file              | about 0.5 s                                              |
+| Compile of `packages/smt` for the pass, and the pass              | 2.0 s, of which 0.25 s                                   |
+| The same with the solver                                          | 5.9 s                                                    |
+| Compile of the verifier package for the pass, and the pass        | 19 s, of which 0.9 s                                     |
+| The same with the solver                                          | 50 s                                                     |
+| Solver-proved call obligations the pass settles, three packages   | 56 of 79                                                 |
+| Call obligations nobody proves, in the three packages             | 385 of 464                                               |
+| Index-operator guards shown never to throw, at calls              | 104 of 623                                               |
+| Raw array accesses shown in bounds, three packages                | 60 of 905                                                |
+| Places that stop compiling when one getter gets a refinement type | 38 in about 4,000 files                                  |
+| Self-compile `-O2` (`packages/compiler/src/cli/main.zena`)        | 28.5 s, of which 2.5 s (162 branches/comparisons folded) |
+| Self-compile `-O1` (`packages/compiler/src/cli/main.zena`)        | 16.9 s, of which 2.4 s (60 branches/comparisons folded)  |
 
 Value analysis adds 5–12% to compile time (before optimization), while
 the SMT solver more than doubles compile time. The main latency
@@ -432,9 +495,12 @@ question to watch is the editor/LSP if lowering runs on each edit.
 [cf-purity]: https://checkerframework.org/manual/#type-refinement-purity
 [cf-regex]: https://checkerframework.org/manual/#regex-checker
 [cf-tainting]: https://checkerframework.org/manual/#tainting-checker
+[elina]: https://doi.org/10.1145/3009837.3009885
 [go-prove]: https://github.com/golang/go/blob/release-branch.go1.26/src/cmd/compile/internal/ssa/prove.go
 [octagon]: https://hal.science/hal-00136639
 [pentagons]: https://www.microsoft.com/en-us/research/wp-content/uploads/2008/03/sac08-.pdf
 [string-domains]: https://doi.org/10.1002/spe.2218
+[tnum]: https://doi.org/10.1109/CGO53902.2022.9741267
 [ts-narrowing]: https://www.typescriptlang.org/docs/handbook/2/narrowing.html
 [ts-template]: https://www.typescriptlang.org/docs/handbook/2/template-literal-types.html
+[wrapped-intervals]: https://doi.org/10.1007/978-3-642-35182-2_9
