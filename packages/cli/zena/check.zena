@@ -17,6 +17,7 @@
 
 import { ParsedArgs } from 'zena:args';
 import { exists } from 'zena:fs';
+import { RelativePath, isAbsolute } from 'zena:path';
 import { CompileSession, defaultTarget, openCompileSession } from 'compiler/compile-file';
 import { collectZenaFiles } from 'lint/files';
 import { DiskFiles, readWorkspace } from 'package-manager/workspace';
@@ -24,13 +25,20 @@ import { packageCacheDir } from './compile.zena';
 import {
   Options, envSet, repoRelative, resolveUserPath, stdlibDir, userCwd, workspaceRoot,
 } from './env.zena';
-import { verifyCommand } from './verify.zena';
+import { checkStaticClauses, verifyCommand } from './verify.zena';
 
 export async function checkCommand(args: ParsedArgs, options: Options): Future<i32> {
   let target = args.getOption('target') ?? defaultTarget;
   let time = args.getFlag('time');
   let verbose = options.verbose || args.getFlag('verbose');
-  if (args.getFlag('verify')) {
+  let verify = args.hasOption('verify');
+  let trustStatic = args.getFlag('trust-static');
+  let replay = args.getFlag('replay');
+  if (replay && !verify) {
+    console.error('Error: --replay requires --verify');
+    return 2;
+  }
+  if (verify) {
     if (time) {
       console.error('Error: --time does not go with --verify');
       return 2;
@@ -38,7 +46,7 @@ export async function checkCommand(args: ParsedArgs, options: Options): Future<i
     return await verifyCommand(args, options);
   }
   if (args.rest.length == 0) {
-    return await checkPackage(target, time, verbose);
+    return await checkPackage(target, time, verbose, trustStatic);
   }
   let files = new GrowableArray<String>();
   for (let argument in args.rest) {
@@ -59,19 +67,40 @@ export async function checkCommand(args: ParsedArgs, options: Options): Future<i
   if (session == null) {
     return 1;
   }
-  let code = await session.checkLibraries(files);
-  if (code == 0 && verbose) {
+  let check = await session.checkLibrariesProgram(files);
+  if (check == null) {
+    return 1;
+  }
+  let staticCode = await checkStaticClauses(
+    check.program(),
+    check.checked.sharedState.interner,
+    target,
+    files,
+    check.libraries,
+    false,
+    null,
+    trustStatic,
+  );
+  if (staticCode != 0) {
+    return staticCode;
+  }
+  if (verbose) {
     let noun = if (files.length == 1) 'file' else 'files';
     console.log(`Checked ${i32ToString(files.length)} ${noun}`);
   }
-  return code;
+  return 0;
 }
 
 /**
  * Type-checks the package the command was run in: its public libraries
  * and everything they import.
  */
-async function checkPackage(target: String, time: boolean, verbose: boolean): Future<i32> {
+async function checkPackage(
+  target: String,
+  time: boolean,
+  verbose: boolean,
+  trustStatic: boolean,
+): Future<i32> {
   let workspace = await readWorkspace(workspaceRoot().value, new DiskFiles());
   let own = workspace.packageAt(userCwd().value);
   let bareName = own.manifest.name;
@@ -89,11 +118,40 @@ async function checkPackage(target: String, time: boolean, verbose: boolean): Fu
   }
   let targets = new GrowableArray<String>();
   targets.push(target);
-  let code = await session.checkPackage(name, targets);
-  if (code == 0 && verbose) {
+  let checks = await session.checkPackagePrograms(name, targets);
+  if (checks == null) {
+    return 1;
+  }
+  let root = workspaceRoot();
+  let isOwn = (path: String) =>
+    !isAbsolute(path) && !path.contains(':') &&
+    workspace.packageAt(root.join(new RelativePath(path)).value).dir == own.dir;
+  let check = checks[0];
+  let program = check.program();
+  let files = new GrowableArray<String>();
+  for (let unit in program.units) {
+    if (isOwn(unit.ast.path)) {
+      files.push(unit.ast.path);
+    }
+  }
+  files.sort((a, b) => a.compareTo(b));
+  let staticCode = await checkStaticClauses(
+    program,
+    check.checked.sharedState.interner,
+    target,
+    files,
+    check.libraries,
+    true,
+    check.localDirectory,
+    trustStatic,
+  );
+  if (staticCode != 0) {
+    return staticCode;
+  }
+  if (verbose) {
     console.log(`Checked ${name}`);
   }
-  return code;
+  return 0;
 }
 
 /** A compile session on `target`, or null after the session printed why it did not open. */

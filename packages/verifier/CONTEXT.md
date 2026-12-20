@@ -28,6 +28,10 @@ use the language as it is now.
   source of the files verified and in no body the verifier was handed.
 - `src/boundary.zena`: `Boundary`, which functions code outside the
   files verified cannot call.
+- `src/proofs.zena`: source-hashed `zena-proofs.json` proof records
+  (`ProofRecord`, `ProofStore`, `normalizeSource`, `proofHashFor`,
+  `buildProofRecord`, `parseProofRecord`, `stringifyProofRecord`,
+  `hasStaticClauses`).
 - `src/main.zena`: the main library, which re-exports the others.
 - `test-files/`: Zena programs the tests verify.
 - `packages/cli/zena/verify.zena`, outside this package: the
@@ -1847,3 +1851,38 @@ of a minute. Running it takes under a second.
 To check a new example by hand, run `./target/release/zena check --verify -v`
 on it, after `./target/release/zena build ./packages/cli:build` when
 this package has changed, and `dev/dump.zena` to see the ZIR.
+
+## Pre-filter, strict traps, and proof records
+
+- **`ValueAnalysis` pre-filter (`Verifier.useValueAnalysis`, default `true`)**:
+  Before translating a body to SMT formulas, `Verifier.#verify` runs
+  `compiler/codegen/ir/value-analysis` (`collectGuards = false`, with
+  `allowGetter` bounded to the verified package scope). Checks already proved
+  by fixed rules (and verified pure and trap-free when `static` or `debug`)
+  are marked proved immediately without calling `SmtSolver`; when every check
+  of a function settles and no traps are requested, `translate(...)` is
+  skipped altogether. `Verifier.valueAnalysisProved` and
+  `Verifier.solverQueries` expose counts for tests and measurements.
+- **Strict trap checking (`Verifier.checkTraps`, `--verify=strict`)**: When
+  `checkTraps` is enabled, `translate(...)` also records `TrapCheck`
+  obligations for raw array index accesses (`ArrayBounds`) and integer
+  `div`/`rem` instructions (`DivisionByZero`, `DivisionOverflow`).
+  `ValueAnalysis.isTrapProvedSafe` pre-filters traps proved safe by ranges
+  and orderings; the rest are asked of `SmtSolver` and reported in
+  `Verifier.trapResults`.
+- **Static-only and `--trust-static` modes**: `Verifier.staticOnly` and
+  `Verifier.onlyStaticFor` skip non-`static` clauses before running
+  `ValueAnalysis` or `translate`, and `onlyStaticFor` files are excluded from
+  `Constructors` and `allowGetter` so dependency internals are never read.
+  `Verifier.recordedStaticLookup` resolves dependency `static` clauses from
+  `zena-proofs.json` before invoking the solver; `Verifier.trustStatic`
+  records uncached `static` clauses as `ClauseResult.isTrustedStatic` so the
+  CLI can print the skipped obligations.
+- **Source-hashed proof records (`src/proofs.zena`)**: Each `ProofEntry` in
+  `zena-proofs.json` is keyed by a SHA-256 hash (`proofHashFor`) over the
+  normalized source (comments stripped, whitespace collapsed outside string
+  literals) of the function, its clause, any refinement `where` conditions,
+  called functions' signatures and contracts, and any `bodiesRead` bodies the
+  proof depended on — independent of ZIR encoding, compiler version, or solver
+  limits. `compilerVersion` and `solverLimit` are stored as metadata alongside
+  each verdict so compiler upgrades do not invalidate dependency records.

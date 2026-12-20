@@ -18,10 +18,15 @@ the `zena` command. The design is in
      (`language-service/server`) to stdin and stdout, `lint.zena`,
      which runs lint's rules (`lint`) over files and
      prints the findings or, with `--fix`, applies them, and
-     `verify.zena`, which `check.zena` hands over to for
-     `zena check --verify`: it gives each file's lowered functions to
-     the static verifier (`zena-lang:verifier`) and prints the clauses
-     it does not prove.
+     `verify.zena`, which `check.zena` and `main.zena` (`build`) hand over to
+     for `zena check --verify`, `static` clause enforcement on plain `check`
+     and `build`, and `zena build --verify`: it runs `zena-lang:verifier` with
+     `--verify=strict` (also enabled by `"verify": "strict"` in `zena-package.json`),
+     `--trust-static`, and `--replay`, reads and writes source-hashed
+     `zena-proofs.json` files beside `zena-package.json`, and passes proved
+     checks into codegen check elimination (`emitChecked` / `ProvedChecks`)
+     without stripping dependency runtime checks unless `--replay` re-verifies
+     them.
    - `zena/pkg/` holds the `zena pkg` commands. `command.zena` describes
      their options (`describePkg`, which `main.zena`'s description
      includes) and runs the one given (`pkgCommand`). Beside it:

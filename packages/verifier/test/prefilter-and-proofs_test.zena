@@ -1,0 +1,184 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {now} from 'wasi:clocks/system-clock';
+import {ContractMode} from 'compiler/ast';
+import {openCompileSession} from 'compiler/compile-file';
+import {
+  PROOFS_FILE,
+  ProofMetadata,
+  ProofRecord,
+  ProofStore,
+  TrapKind,
+  Verdict,
+  Verifier,
+  buildProofRecord,
+  normalizeSource,
+  parseProofRecord,
+  stringifyProofRecord,
+} from 'zena-lang:verifier';
+
+function nowMs() {
+  let t = now();
+  return (t.seconds as f64) * 1000.0 + (t.nanoseconds as f64) / 1000000.0;
+}
+
+final class TimedVerify(verifier: Verifier, verifyMs: f64)
+
+async function verifyFixture(
+  file: String,
+  useValueAnalysis: boolean,
+  checkTraps: boolean = false,
+): Future<TimedVerify> {
+  let path = `packages/verifier/test-files/${file}`;
+  let session = await openCompileSession({
+    entry: '',
+    outPath: '',
+    target: 'core',
+    stdlibRoot: 'packages/stdlib/zena',
+  });
+  if (session == null) {
+    throw new Error('the compile session did not open');
+  }
+  let verifier = new Verifier(3000);
+  verifier.useValueAnalysis = useValueAnalysis;
+  verifier.checkTraps = checkTraps;
+  verifier.includes = (compiled) => compiled == path;
+  let libraries = new GrowableArray<String>();
+  libraries.push(path);
+  let check = await session.compileLibrariesForVerification(libraries, verifier);
+  if (check == null) {
+    throw new Error(`${file} did not compile`);
+  }
+  // Measure verification only (excluding parse/check/lower).
+  let t0 = nowMs();
+  verifier.results;
+  let verifyMs = nowMs() - t0;
+  return new TimedVerify(verifier, verifyMs);
+}
+
+export let tests = suite('prefilter, traps, and proof records', () => {
+  test('ValueAnalysis pre-filter agrees with SMT solver and reduces solver queries', async () => {
+    for (let file in ['guards.zena', 'ranges.zena', 'ensures.zena', 'loops.zena']) {
+      let runWithVa = await verifyFixture(file, true);
+      let runWithoutVa = await verifyFixture(file, false);
+      let withVa = runWithVa.verifier;
+      let withoutVa = runWithoutVa.verifier;
+
+      equal(withVa.results.length, withoutVa.results.length, `${file}: result count`);
+      isTrue(withVa.valueAnalysisProved > 0, `${file}: expected ValueAnalysis hits`);
+      isTrue(
+        withVa.solverQueries < withoutVa.solverQueries,
+        `${file}: expected fewer solver queries (${withVa.solverQueries} vs ${withoutVa.solverQueries})`,
+      );
+      for (var i = 0; i < withVa.results.length; i += 1) {
+        let a = withVa.results[i];
+        let b = withoutVa.results[i];
+        equal(a.functionName, b.functionName, `${file}[${i}]: functionName`);
+        equal(a.clause.text, b.clause.text, `${file}[${i}]: clause`);
+        equal(a.verdict, b.verdict, `${file}[${i}] (${a.functionName}): verdict`);
+      }
+      console.log(
+        `[prefilter ${file}] VA proved=${withVa.valueAnalysisProved}, ` +
+        `queries=${withVa.solverQueries} vs ${withoutVa.solverQueries}, ` +
+        `verifyMs=${runWithVa.verifyMs as i32}ms vs ${runWithoutVa.verifyMs as i32}ms`,
+      );
+    }
+  });
+
+  test('checkTraps verifies safe vs unsafe array bounds and integer division', async () => {
+    let run = await verifyFixture('ranges.zena', true, true);
+    let verifier = run.verifier;
+    let traps = verifier.trapResults;
+    isTrue(traps.length > 0, 'expected trap results on ranges.zena');
+
+    var sawSafeReadChecked = false;
+    var sawUnsafeReadUnchecked = false;
+    var sawSafeSumOf = false;
+    for (let t in traps) {
+      if (t.functionName == 'readChecked' && t.kind == TrapKind.ArrayBounds) {
+        equal(t.verdict, Verdict.Proved, t.describe());
+        sawSafeReadChecked = true;
+      }
+      if (t.functionName == 'readUnchecked' && t.kind == TrapKind.ArrayBounds) {
+        equal(t.verdict, Verdict.NotProved, t.describe());
+        sawUnsafeReadUnchecked = true;
+      }
+      if (t.functionName == 'sumOf' && t.kind == TrapKind.ArrayBounds) {
+        equal(t.verdict, Verdict.Proved, t.describe());
+        sawSafeSumOf = true;
+      }
+    }
+    isTrue(sawSafeReadChecked, 'readChecked array access proved safe');
+    isTrue(sawUnsafeReadUnchecked, 'readUnchecked array access flagged unsafe');
+    isTrue(sawSafeSumOf, 'sumOf loop array access proved safe');
+  });
+
+  test('normalizeSource strips comments and collapses whitespace outside string literals', () => {
+    let a = `// leading comment
+export function clamp(n: i32, hi: i32): i32 /* block */ {
+  let msg = "keep // inside /* string */  spaces";
+  return n;
+}`;
+    let b = `export function clamp(n: i32, hi: i32): i32 { let msg = "keep // inside /* string */  spaces"; return n; }`;
+    equal(normalizeSource(a), normalizeSource(b));
+    isTrue(normalizeSource(a).contains('"keep // inside /* string */  spaces"'));
+  });
+
+  test('ProofRecord JSON round-trip and compilerVersion/solverLimit metadata independence', async () => {
+    let path = 'packages/verifier/test-files/ensures.zena';
+    let session = await openCompileSession({
+      entry: '',
+      outPath: '',
+      target: 'core',
+      stdlibRoot: 'packages/stdlib/zena',
+    });
+    if (session == null) {
+      throw new Error('session did not open');
+    }
+    let verifier = new Verifier(3000);
+    verifier.includes = (compiled) => compiled == path;
+    let libs = new GrowableArray<String>();
+    libs.push(path);
+    let check = await session.compileLibrariesForVerification(libs, verifier);
+    if (check == null) {
+      throw new Error('ensures.zena did not compile');
+    }
+    let program = check.program();
+    let record = buildProofRecord('test-pkg', 'core', '0.1.0', verifier, program);
+    isTrue(record.verdicts.length > 0, 'expected proved verdicts in ProofRecord');
+
+    // Serialize and re-parse with different toolchain metadata.
+    let json = stringifyProofRecord(record);
+    isTrue(json.contains('"schemaVersion": 1'));
+    isTrue(json.contains('"compilerVersion": "0.1.0"'));
+    let parsed = parseProofRecord(json);
+    equal(parsed.packageName, 'test-pkg');
+    equal(parsed.verdicts.length, record.verdicts.length);
+
+    // Simulate a compiler upgrade: replace compilerVersion & solverLimit metadata only.
+    let upgraded = new ProofRecord(
+      parsed.schemaVersion,
+      parsed.packageName,
+      parsed.target,
+      new ProofMetadata('9.9.9-upgraded', 9999999 as i64),
+      parsed.verdicts,
+    );
+    let store = new ProofStore();
+    store.addRecord(upgraded, true);
+
+    // Every proved result must still match via source/semantic hash despite upgraded metadata.
+    var matched = 0;
+    for (let res in verifier.results) {
+      let fn = res.func;
+      if (res.verdict == Verdict.Proved && fn != null) {
+        let hit = store.matchClause(
+          program, verifier.bodies, fn, res.clause, res.calleeFunc, res.occurrence, true,
+        );
+        isTrue(hit != null, `expected proof match for ${res.functionName}: ${res.clause.text}`);
+        matched += 1;
+      }
+    }
+    isTrue(matched > 0);
+    equal(PROOFS_FILE, 'zena-proofs.json');
+  });
+});

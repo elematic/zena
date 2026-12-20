@@ -1,5 +1,7 @@
 import {suite, test} from 'zena:test';
 import {equal, isFalse, isTrue} from 'zena:assert';
+import {join} from 'zena:core';
+import {exists, readFile} from 'zena:fs';
 import {Scratch, described, write, zenaIn} from './cli-support.zena';
 
 /** A library with one clause that holds and one that an overflow breaks. */
@@ -88,6 +90,8 @@ export function totalPastEquality(meter: Meter, a: Cell, b: Cell): i32
   return total;
 }
 `;
+
+let MAIN_FN = 'export function ' + 'main(): i32';
 
 async function workspace(scratch: Scratch): Future<void> {
   await write(scratch.at('ws/zena-package.json'), '{"name": "verify", "version": "0.1.0"}\n');
@@ -640,6 +644,313 @@ function unusedDigit(n: i32): i32 {
       let timed = await zena.run(['check', '--verify', '--time', 'src/numbers.zena']);
       equal(timed.exitCode, 2, described(timed));
       isTrue(timed.stderr.contains('--time does not go with --verify'), described(timed));
+
+      let badVerify = await zena.run(['check', '--verify=bogus', 'src/numbers.zena']);
+      equal(badVerify.exitCode, 2, described(badVerify));
+      isTrue(badVerify.stderr.contains("Invalid value 'bogus' for option '--verify'"), described(badVerify));
+
+      let unknownStrict = await zena.run(['check', '--strict', 'src/numbers.zena']);
+      equal(unknownStrict.exitCode, 2, described(unknownStrict));
+      isTrue(unknownStrict.stderr.contains("Unknown option: '--strict'"), described(unknownStrict));
+
+      let replayAlone = await zena.run(['check', '--replay', 'src/numbers.zena']);
+      equal(replayAlone.exitCode, 2, described(replayAlone));
+      isTrue(replayAlone.stderr.contains('--replay requires --verify'), described(replayAlone));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('--verify=strict fails on unproved refinement casts, unmarked requires, and traps', async (ctx) => {
+    let scratch = await Scratch.create('verify-strict');
+    try {
+      await workspace(scratch);
+      await write(scratch.at('ws/src/casts_and_traps.zena'), `import {div} from 'zena:math';
+
+export type Positive = i32 where (self > 0);
+
+export function castUnchecked(n: i32): Positive {
+  return n as Positive;
+}
+
+export function readUnchecked(xs: FixedArray<i32>, i: i32): i32 {
+  return xs[i];
+}
+
+export function divUnchecked(a: i32, b: i32): i32 {
+  return div(a, b);
+}
+`);
+      await write(scratch.at('ws/src/clean.zena'), `import {div} from 'zena:math';
+
+export type Positive = i32 where (self > 0);
+
+export function castChecked(n: i32): i32 {
+  if (n > 0) {
+    let p = n as Positive;
+    return p;
+  }
+  return 0;
+}
+
+export function readChecked(xs: FixedArray<i32>, i: i32): i32 {
+  if (i >= 0 && i < xs.length) {
+    return xs[i];
+  }
+  return 0;
+}
+
+export function divChecked(a: i32, b: i32): i32 {
+  if (b > 0) {
+    return div(a, b);
+  }
+  return 0;
+}
+`);
+      let zena = zenaIn(scratch, 'ws');
+
+      // Normal `--verify` (and `--verify=default`) do not fail on unproved casts or traps,
+      // and bare `--verify` does not consume the following file path.
+      let normal = await zena.run(['check', '--verify', 'src/casts_and_traps.zena']);
+      equal(normal.exitCode, 0, described(normal));
+
+      let explicitDefault = await zena.run(['check', '--verify=default', 'src/casts_and_traps.zena']);
+      equal(explicitDefault.exitCode, 0, described(explicitDefault));
+
+      // `--verify=strict` fails on unproved cast + array bounds + division traps.
+      let strictBad = await zena.run(['check', '--verify=strict', 'src/casts_and_traps.zena']);
+      equal(strictBad.exitCode, 1, described(strictBad));
+      isTrue(strictBad.stdout.contains('castUnchecked'), described(strictBad));
+      isTrue(strictBad.stdout.contains('array index bounds'), described(strictBad));
+      isTrue(strictBad.stdout.contains('division by zero'), described(strictBad));
+
+      // Clean code with guards passes `--verify=strict`.
+      let strictClean = await zena.run(['check', '--verify=strict', 'src/clean.zena']);
+      equal(strictClean.exitCode, 0, described(strictClean));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('manifest "verify": "strict" enforces the Silver gate for the package', async (ctx) => {
+    let scratch = await Scratch.create('verify-manifest-strict');
+    try {
+      await write(
+        scratch.at('ws/zena-package.json'),
+        '{"name": "strictpkg", "version": "0.1.0", "verify": "strict", "exports": {"main": {}}}\n',
+      );
+      await write(scratch.at('ws/src/main.zena'), `export type Positive = i32 where (self > 0);
+
+export function make(n: i32): Positive {
+  return n as Positive;
+}
+`);
+      let zena = zenaIn(scratch, 'ws');
+
+      // Even without `--verify=strict` on the command line, the manifest enforces it.
+      let result = await zena.run(['check', '--verify']);
+      equal(result.exitCode, 1, described(result));
+      isTrue(result.stdout.contains('make'), described(result));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('--trust-static skips unproved static clauses and prints skipped obligations', async (ctx) => {
+    let scratch = await Scratch.create('verify-trust-static');
+    try {
+      await workspace(scratch);
+      await write(scratch.at('ws/src/app.zena'), `${twiceLibrary('static ensures')}
+${MAIN_FN} {
+  return twiceIsEven(3);
+}
+`);
+      let zena = zenaIn(scratch, 'ws');
+
+      // Plain `check` enforces `static` clauses and fails.
+      let plainCheck = await zena.run(['check', 'src/app.zena']);
+      equal(plainCheck.exitCode, 1, described(plainCheck));
+      isTrue(plainCheck.stdout.contains('static ensures'), described(plainCheck));
+
+      // `check --trust-static` skips the SMT solver and prints the skipped obligation.
+      let trustedCheck = await zena.run(['check', '--trust-static', 'src/app.zena']);
+      equal(trustedCheck.exitCode, 0, described(trustedCheck));
+      isTrue(trustedCheck.stdout.contains('Skipped 1 static obligation (--trust-static)'), described(trustedCheck));
+      isTrue(trustedCheck.stdout.contains('twiceIsEven'), described(trustedCheck));
+
+      // `check --verify --trust-static` also succeeds and reports skipped static obligations.
+      let trustedVerify = await zena.run(['check', '--verify', '--trust-static', 'src/app.zena']);
+      equal(trustedVerify.exitCode, 0, described(trustedVerify));
+      isTrue(trustedVerify.stdout.contains('Skipped 1 static obligation (--trust-static)'), described(trustedVerify));
+
+      // Plain `build` enforces `static` clauses and fails without writing output.
+      let plainBuild = await zena.run(['build', 'src/app.zena', '-t', 'core', '-o', 'out/fail.wasm']);
+      equal(plainBuild.exitCode, 1, described(plainBuild));
+      isFalse(await exists(scratch.at('ws/out/fail.wasm')), 'failed build should not write wasm');
+
+      // `build --trust-static` skips the solver, prints skipped obligations, and emits wasm.
+      let trustedBuild = await zena.run(['build', '--trust-static', 'src/app.zena', '-t', 'core', '-o', 'out/ok.wasm']);
+      equal(trustedBuild.exitCode, 0, described(trustedBuild));
+      isTrue(trustedBuild.stdout.contains('Skipped 1 static obligation (--trust-static)'), described(trustedBuild));
+      isTrue(await exists(scratch.at('ws/out/ok.wasm')), 'trusted build should write wasm');
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('zena build --verify fails on faults and eliminates proved runtime checks', async (ctx) => {
+    let scratch = await Scratch.create('build-verify');
+    try {
+      await workspace(scratch);
+      // `midpoint` uses bit-vector arithmetic that only the SMT solver proves (not fixed rules alone).
+      await write(scratch.at('ws/src/proved.zena'), `export type Positive = i32 where (self > 0);
+
+function midpoint(lo: i32, hi: i32): i32
+  requires (0 < lo && lo <= hi)
+  ensures (lo <= result && result <= hi)
+{
+  let mid = lo + ((hi - lo) >> 1);
+  let p = mid as Positive;
+  return p;
+}
+
+${MAIN_FN} {
+  return midpoint(2, 10);
+}
+`);
+      await write(scratch.at('ws/src/broken.zena'), `export function next(n: i32): i32
+  ensures (result > n)
+{
+  return n + 1;
+}
+
+${MAIN_FN} {
+  return next(1);
+}
+`);
+      let zena = zenaIn(scratch, 'ws');
+
+      // Broken clause fails `build --verify` and writes no output.
+      let broken = await zena.run(['build', '--verify', 'src/broken.zena', '-t', 'core', '-o', 'out/broken.wat']);
+      equal(broken.exitCode, 1, described(broken));
+      isTrue(broken.stdout.contains("next: 'ensures (result > n)' is not proved"), described(broken));
+      isFalse(await exists(scratch.at('ws/out/broken.wat')));
+
+      // Without `--verify` at `-O 0`, runtime contract checks call `$contractFailed`.
+      let unverified = await zena.run(['-O', '0', 'build', 'src/proved.zena', '-t', 'core', '-o', 'out/unverified.wat']);
+      equal(unverified.exitCode, 0, described(unverified));
+      let unverifiedWat = await readFile(scratch.at('ws/out/unverified.wat'));
+      isTrue(unverifiedWat.contains('call $$contractFailed'), 'unverified -O0 build keeps runtime checks');
+
+      // With `--verify` at `-O 0`, the SMT-proved `requires`, `ensures`, and `as Positive` checks are eliminated.
+      let verified = await zena.run(['-O', '0', 'build', '--verify', 'src/proved.zena', '-t', 'core', '-o', 'out/verified.wat']);
+      equal(verified.exitCode, 0, described(verified));
+      let verifiedWat = await readFile(scratch.at('ws/out/verified.wat'));
+      isFalse(verifiedWat.contains('call $$contractFailed'), 'verified build eliminates proved runtime checks');
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('publishes source-hashed zena-proofs.json, trusts dependencies across upgrades, and --replay re-verifies', async (ctx) => {
+    let scratch = await Scratch.create('proof-records');
+    try {
+      // Multi-package workspace: `app` depends on `dep` by path.
+      await write(
+        scratch.at('ws/zena-package.json'),
+        '{"workspace": {"packages": ["packages/*"]}}\n',
+      );
+      await write(
+        scratch.at('ws/packages/dep/zena-package.json'),
+        '{"name": "dep", "version": "0.1.0", "exports": {"main": {}}}\n',
+      );
+      await write(scratch.at('ws/packages/dep/src/main.zena'), `export function safeMidpoint(lo: i32, hi: i32): i32
+  requires (0 < lo && lo <= hi)
+  static ensures (lo <= result && result <= hi)
+{
+  return lo + ((hi - lo) >> 1);
+}
+
+export function checkedDouble(n: i32): i32
+  requires (n >= 0 && n < 1000)
+  ensures (result >= 0)
+{
+  return n + n;
+}
+`);
+      await write(
+        scratch.at('ws/packages/app/zena-package.json'),
+        '{"name": "app", "version": "0.1.0", "exports": {"main": {}}, "dependencies": {"dep": {"path": "../dep"}}}\n',
+      );
+      await write(scratch.at('ws/packages/app/src/main.zena'), `import {safeMidpoint, checkedDouble} from 'dep';
+
+${MAIN_FN} {
+  return safeMidpoint(2, 10) + checkedDouble(4);
+}
+`);
+
+      let zenaDep = zenaIn(scratch, 'ws/packages/dep');
+      let zenaApp = zenaIn(scratch, 'ws/packages/app');
+
+      // 1. `zena check --verify` in `dep` succeeds and writes `dep/zena-proofs.json`.
+      let depCheck = await zenaDep.run(['check', '--verify']);
+      equal(depCheck.exitCode, 0, described(depCheck));
+      let proofsFile = scratch.at('ws/packages/dep/zena-proofs.json');
+      isTrue(await exists(proofsFile), 'zena check --verify should write zena-proofs.json');
+      let proofsText = await readFile(proofsFile);
+      isTrue(proofsText.contains('"schemaVersion": 1'), proofsText);
+      isTrue(proofsText.contains('"compilerVersion"'), proofsText);
+      isTrue(proofsText.contains('"solverLimit"'), proofsText);
+      isTrue(proofsText.contains('safeMidpoint'), proofsText);
+
+      // 2. Simulate compiler upgrade by rewriting metadata (`compilerVersion` and `solverLimit`).
+      let step1 = join(proofsText.split('"0.0.2-preview.1"'), '"0.0.0-old-compiler"');
+      let upgradedProofs = join(step1.split('100000'), '5000');
+      await write(proofsFile, upgradedProofs);
+
+      // 3. `zena check --verify --verbose` in `app` trusts `dep/zena-proofs.json` across the
+      // compiler upgrade without re-solving `safeMidpoint`; `--replay` ignores the record and re-solves.
+      let trustedCheck = await zenaApp.run(['check', '--verify', '--verbose']);
+      equal(trustedCheck.exitCode, 0, described(trustedCheck));
+      isTrue(trustedCheck.stdout.contains('is proved (from proof record).'), described(trustedCheck));
+      let replayedCheck = await zenaApp.run(['check', '--verify', '--replay', '--verbose']);
+      equal(replayedCheck.exitCode, 0, described(replayedCheck));
+      isFalse(replayedCheck.stdout.contains('(from proof record)'), described(replayedCheck));
+
+      // 4. `zena build --verify` in `app` succeeds, does NOT strip `dep`'s runtime check by default,
+      // and reports the optimization opportunity.
+      let appBuild = await zenaApp.run(['-O', '0', 'build', '--verify', 'src/main.zena', '-t', 'core', '-o', 'out/app.wat']);
+      equal(appBuild.exitCode, 0, described(appBuild));
+      isTrue(appBuild.stdout.contains('could be removed if verified'), described(appBuild));
+      let appWat = await readFile(scratch.at('ws/packages/app/out/app.wat'));
+      isTrue(appWat.contains('call $$contractFailed'), 'dependency runtime check kept without --replay');
+
+      // 5. `zena build --verify --replay` ignores recorded proofs, re-verifies `dep`, and strips
+      // the proved dependency runtime checks.
+      let appReplay = await zenaApp.run(['-O', '0', 'build', '--verify', '--replay', 'src/main.zena', '-t', 'core', '-o', 'out/app-replay.wat']);
+      equal(appReplay.exitCode, 0, described(appReplay));
+      isFalse(appReplay.stdout.contains('could be removed if verified'), described(appReplay));
+      let replayWat = await readFile(scratch.at('ws/packages/app/out/app-replay.wat'));
+      isFalse(replayWat.contains('call $$contractFailed'), '--replay verifies dependency and eliminates proved checks');
+
+      // 6. Modify `dep`'s body so `safeMidpoint` is broken, leaving the old `zena-proofs.json` in place:
+      // source hash no longer matches, so `app` build rejects it.
+      await write(scratch.at('ws/packages/dep/src/main.zena'), `export function safeMidpoint(lo: i32, hi: i32): i32
+  requires (0 < lo && lo <= hi)
+  static ensures (lo <= result && result <= hi)
+{
+  return lo - 1;
+}
+
+export function checkedDouble(n: i32): i32
+  requires (n >= 0 && n < 1000)
+  ensures (result >= 0)
+{
+  return n + n;
+}
+`);
+      let staleBuild = await zenaApp.run(['build', '--verify', 'src/main.zena', '-t', 'core', '-o', 'out/stale.wat']);
+      equal(staleBuild.exitCode, 1, described(staleBuild));
     } finally {
       await scratch.remove();
     }

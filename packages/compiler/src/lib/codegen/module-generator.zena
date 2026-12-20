@@ -10,7 +10,7 @@ import {
   WasmModule, WasmFunction, WasmSignature, WasmExport, WasmGlobal, WasmStruct, VTableInit, WasmArray, StringLiteralLocation, unwrapConstGlobalExpr, isWasmConstGlobalInit,
 } from './wasm-module.zena';
 import { ByteBuffer, growable } from 'zena:core';
-import { HashMap } from 'zena:collections';
+import { HashMap, HashSet } from 'zena:collections';
 import { ReachabilityAnalysis } from './reachability/analysis.zena';
 import { LibraryRoots, OpenWorld } from './open-world.zena';
 import { rowInstantiationCounts, rowInstantiationReport } from './row-stats.zena';
@@ -25,7 +25,7 @@ import { getClassKey, getInterfaceKey, sortStringsByLengthDescending, parseFloat
 import { ClassType, TypeInterner, markTypes } from '../types.zena';
 import { Program } from '../program.zena';
 import {
-  NumberLiteral, StringLiteral, BooleanLiteral, NullLiteral, EnumDeclaration, ImportDeclaration, Module,
+  NodeId, NumberLiteral, StringLiteral, BooleanLiteral, NullLiteral, EnumDeclaration, ImportDeclaration, Module,
   VariableDeclaration, IdentifierPattern, FunctionDeclaration, ModuleAccessorDeclaration,
 } from '../ast.zena';
 import { isWebUiProtocolLibrary } from '../stdlib-manifest.zena';
@@ -150,6 +150,10 @@ export final class ModuleGenerator {
 
   /** `WasmModule.debugContracts`. */
   var debugContracts: boolean = false;
+  /** `WasmModule.provedClauses`. */
+  var provedClauses: HashSet<NodeId> | null = null;
+  /** `WasmModule.provedCasts`. */
+  var provedCasts: HashMap<NodeId, HashSet<NodeId>> | null = null;
   /** `WasmModule.checksHostRefinements`. */
   var checksHostRefinements: boolean = false;
   /** `WasmModule.importedStringConstants`. */
@@ -522,6 +526,8 @@ export final class ModuleGenerator {
       this.customDescriptors = true;
     }
     wasm.debugContracts = this.debugContracts;
+    wasm.provedClauses = this.provedClauses;
+    wasm.provedCasts = this.provedCasts;
     wasm.checksHostRefinements = this.checksHostRefinements;
     wasm.importedStringConstants = this.importedStringConstants;
     let sink = this.loweredBodySink;

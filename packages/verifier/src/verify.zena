@@ -19,10 +19,13 @@
 
 import {HashMap, HashSet} from 'zena:collections';
 import {
-  ContractClause, ContractKind, ContractMode, Node, NodeId, SourceLocation,
+  AsExpression, ContractClause, ContractKind, ContractMode, FunctionExpression,
+  MethodDefinition, MethodSignature, Node, NodeId, SourceLocation,
 } from 'compiler/ast';
-import {IrBody, IrOp, LoweredBodySink} from 'compiler/codegen/ir/ir';
-import {WasmFunction} from 'compiler/codegen/wasm-module';
+import {IrBody, IrClauseCheck, IrOp, LoweredBodySink} from 'compiler/codegen/ir/ir';
+import {ClassInvariantSummaries, FunctionEffects, ValueAnalysis, ValueVerdict} from 'compiler/codegen/ir/value-analysis';
+import {ValTypeRefNull} from 'compiler/codegen/wasm';
+import {WasmFunction, WasmStruct} from 'compiler/codegen/wasm-module';
 import {columnAt, lineAt} from 'compiler/line-index';
 import {Answer, SmtSolver, signed} from 'zena-lang:smt';
 import {
@@ -35,6 +38,8 @@ import {
   Reading,
   Stage,
   Translation,
+  TrapCheck,
+  TrapKind,
   calleeIn,
   displayName,
   isInClauses,
@@ -151,6 +156,22 @@ export final class ClauseResult {
    * the failure, and its own calls are not looked at.
    */
   var isReachedFromPrivate = false;
+  /** The function this check belongs to. */
+  var func: WasmFunction | null = null;
+  /** For a callee's `requires` at a call: the callee function, or null. */
+  var calleeFunc: WasmFunction | null = null;
+  /** For a refinement cast check: the `AsExpression` node, or null. */
+  var castNode: AsExpression | null = null;
+  /** Whether this clause was proved by the `ValueAnalysis` pre-filter without calling the SMT solver. */
+  var provedByValueAnalysis = false;
+  /** Whether this `static` clause was trusted without proving (`--trust-static`). */
+  var isTrustedStatic = false;
+  /** Whether this `static` clause was satisfied by a recorded proof (`zena-proofs.json`). */
+  var isFromProofRecord = false;
+  /** Whether the check's condition is side-effect-free and trap-free, safe to elide when proved. */
+  var isPureCheck = false;
+  /** Occurrence index of this check for the same `(func, clause, callee)` in the function body. */
+  var occurrence = 0;
 
   new(
     this.functionName,
@@ -196,6 +217,20 @@ export final class ClauseResult {
   }
 
   /**
+   * Whether the result is a fault in strict mode (`--verify=strict`,
+   * SPARK Silver): any clause or refinement cast that is not proved is
+   * a fault.
+   */
+  isStrictFault: boolean {
+    get {
+      if (this.isTrustedStatic) {
+        return false;
+      }
+      return this.verdict != Verdict.Proved;
+    }
+  }
+
+  /**
    * Whether the result is a fault in the program: a clause that can
    * fail, or an obligation not proved. A failure in a private function
    * that no call is shown to lead to is not one (`isUnreached`), and
@@ -205,6 +240,9 @@ export final class ClauseResult {
    */
   isFault: boolean {
     get {
+      if (this.isTrustedStatic) {
+        return false;
+      }
       if (this.isCast) {
         return false;
       }
@@ -288,6 +326,9 @@ export final class ClauseResult {
       `${this.functionName}: the call of '${callee}': '${this.clause.text}'`
     };
     if (this.verdict == Verdict.Proved) {
+      if (this.isFromProofRecord) {
+        return `${subject} is proved (from proof record).`;
+      }
       if (this.bodiesRead.length == 0) {
         return `${subject} is proved.`;
       }
@@ -363,6 +404,59 @@ export final class ClauseResult {
     return `${subject} is not proved. The verifier does not know what a field or a module ` +
       'variable holds when the function is called, what a call returns or writes, or what a ' +
       `loop leaves in its variables, and with those unknown it ${detail}${called}.`;
+  }
+}
+
+/** The outcome for one potentially-trapping instruction checked under `--verify=strict`. */
+export final class TrapResult {
+  functionName: String;
+  kind: TrapKind;
+  verdict: Verdict;
+  site: SourceLocation | null;
+  example: GrowableArray<ExampleValue>;
+  var provedByValueAnalysis = false;
+
+  new(this.functionName, this.kind, this.verdict, this.site, this.example);
+
+  path: String {
+    get {
+      return this.site?.path ?? '';
+    }
+  }
+
+  line: i32 {
+    get {
+      let loc = this.site;
+      return if (loc == null) 0 else lineAt(loc.path, loc.start);
+    }
+  }
+
+  column: i32 {
+    get {
+      let loc = this.site;
+      return if (loc == null) 0 else columnAt(loc.path, loc.start);
+    }
+  }
+
+  /** The trap's outcome as a sentence. */
+  describe(): String {
+    let label = match (this.kind) {
+      case TrapKind.ArrayBounds: 'array index bounds'
+      case TrapKind.DivisionByZero: 'division by zero'
+      case TrapKind.DivisionOverflow: 'signed division overflow'
+    };
+    if (this.verdict == Verdict.Proved) {
+      return `${this.functionName}: ${label} check is proved safe.`;
+    }
+    if (this.verdict == Verdict.GaveUp) {
+      return `${this.functionName}: ${label} is not proved safe within the limit.`;
+    }
+    var values = '';
+    for (let entry in this.example) {
+      values = listed(values, entry);
+    }
+    let given = if (values.isEmpty) '' else ` (e.g. for ${values})`;
+    return `${this.functionName}: possible ${label} trap is not proved safe${given}.`;
   }
 }
 
@@ -548,13 +642,13 @@ final class Asked {
   translation: Translation;
   /** The calls whose callees' bodies the translation read. */
   reading: Reading;
-  solver: SmtSolver;
+  var #solver: SmtSolver | null = null;
   /** The variables that say a clause is proved (`ClauseCheck.established`). */
   marks = new GrowableArray<Term>();
   /** The variables that say a fact proposed for a loop is proved (`LoopFact.established`). */
   factMarks = new GrowableArray<Term>();
 
-  new(this.translation, this.reading) : solver = new SmtSolver(translation.terms) {
+  new(this.translation, this.reading) {
     for (let check in translation.checks) {
       if (!translation.terms.isConstant(check.established)) {
         this.marks.push(check.established);
@@ -562,6 +656,19 @@ final class Asked {
     }
     for (let fact in translation.loopFacts) {
       this.factMarks.push(fact.established);
+    }
+  }
+
+  /** The SMT solver for this translation, created lazily on first query. */
+  solver: SmtSolver {
+    get {
+      let existing = this.#solver;
+      if (existing != null) {
+        return existing;
+      }
+      let created = new SmtSolver(this.translation.terms);
+      this.#solver = created;
+      return created;
     }
   }
 }
@@ -767,9 +874,103 @@ export final class LeftOut {
   new(this.func, this.node, this.reason);
 }
 
+/**
+ * Whether an instruction in `[from, to]` of `body` is guaranteed never
+ * to write observable state, throw, or trap. Used to check whether a
+ * `static`/`debug` clause's condition always evaluates to a value (for
+ * `ValueAnalysis` pre-filter soundness) and whether a proved runtime
+ * check is side-effect-free (safe to elide in `zena build --verify`).
+ */
+function rangeIsPureAndTrapFree(
+  body: IrBody,
+  from: i32,
+  to: i32,
+  effects: FunctionEffects,
+  bodies: HashMap<WasmFunction, IrBody>,
+  depth: i32 = 0,
+): boolean {
+  let count = body.instCount();
+  let end = if (to < count) to else count - 1;
+  for (var inst = from; inst <= end; inst += 1) {
+    let op = body.op(inst);
+    if (
+      op == IrOp.const_i32 || op == IrOp.const_i64 || op == IrOp.const_f32 || op == IrOp.const_f64 ||
+      op == IrOp.ref_null || op == IrOp.str_lit || op == IrOp.ref_func || op == IrOp.param ||
+      op == IrOp.i32_add || op == IrOp.i32_sub || op == IrOp.i32_mul ||
+      op == IrOp.i32_and || op == IrOp.i32_or || op == IrOp.i32_xor ||
+      op == IrOp.i32_shl || op == IrOp.i32_shr_s || op == IrOp.i32_shr_u ||
+      op == IrOp.i32_eq || op == IrOp.i32_ne || op == IrOp.i32_lt_s || op == IrOp.i32_lt_u ||
+      op == IrOp.i32_le_s || op == IrOp.i32_le_u || op == IrOp.i32_gt_s || op == IrOp.i32_gt_u ||
+      op == IrOp.i32_ge_s || op == IrOp.i32_ge_u || op == IrOp.i32_eqz ||
+      op == IrOp.i64_add || op == IrOp.i64_sub || op == IrOp.i64_mul ||
+      op == IrOp.i64_and || op == IrOp.i64_or || op == IrOp.i64_xor ||
+      op == IrOp.i64_shl || op == IrOp.i64_shr_s || op == IrOp.i64_shr_u ||
+      op == IrOp.i64_eq || op == IrOp.i64_ne || op == IrOp.i64_lt_s || op == IrOp.i64_lt_u ||
+      op == IrOp.i64_le_s || op == IrOp.i64_le_u || op == IrOp.i64_gt_s || op == IrOp.i64_gt_u ||
+      op == IrOp.i64_ge_s || op == IrOp.i64_ge_u || op == IrOp.i64_eqz ||
+      op == IrOp.i64_extend_i32_s || op == IrOp.i64_extend_i32_u || op == IrOp.i32_wrap_i64 ||
+      op == IrOp.ref_is_null || op == IrOp.ref_eq || op == IrOp.ref_test ||
+      op == IrOp.global_get || op == IrOp.var_get ||
+      op == IrOp.br || op == IrOp.br_if || op == IrOp.br_table || op == IrOp.ret || op == IrOp.ret_multi
+    ) {
+      continue;
+    }
+    if (op == IrOp.struct_get || op == IrOp.array_len) {
+      if (body.resultType(body.a[inst]) is ValTypeRefNull) {
+        return false;
+      }
+      continue;
+    }
+    if (op == IrOp.call && depth < 1) {
+      let target = calleeIn(body, inst);
+      if (target != null) {
+        let eff = effects.of(target);
+        if (eff != null && eff.isReadOnly) {
+          if (let (true, calleeBody) = bodies.get(target)) {
+            if (calleeBody.blocks.length > 0 &&
+                rangeIsPureAndTrapFree(calleeBody, 0, calleeBody.instCount() - 1, effects, bodies, depth + 1)) {
+              continue;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Whether `record` in `checkBody` has a pure, trap-free condition (and
+ * pure, trap-free `old(...)` expressions for `ensures`).
+ */
+function isCheckConditionPureAndTrapFree(
+  checkBody: IrBody,
+  record: IrClauseCheck,
+  effects: FunctionEffects,
+  bodies: HashMap<WasmFunction, IrBody>,
+): boolean {
+  if (!rangeIsPureAndTrapFree(checkBody, record.first, record.check, effects, bodies)) {
+    return false;
+  }
+  if (record.clause.kind == ContractKind.Ensures) {
+    let sources = checkBody.sources;
+    if (sources != null) {
+      for (let old in sources.olds) {
+        if (old.value >= old.first &&
+            !rangeIsPureAndTrapFree(checkBody, old.first, old.value, effects, bodies)) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 /** Verifies each body it is handed, and keeps what it found. */
 export final class Verifier implements LoweredBodySink {
   #results = new GrowableArray<ClauseResult>();
+  #trapResults = new GrowableArray<TrapResult>();
   #skipped = new GrowableArray<Skipped>();
   /** The functions lowering left out, in the order it left them out. */
   leftOutBodies = new GrowableArray<LeftOut>();
@@ -802,6 +1003,48 @@ export final class Verifier implements LoweredBodySink {
    */
   var includes: ((path: String) => boolean)? = null;
   /**
+   * Whether to run `ValueAnalysis` as a fast pre-filter before calling
+   * the SMT solver. Enabled by default.
+   */
+  var useValueAnalysis = true;
+  /**
+   * Whether to also verify potentially-trapping instructions (raw array
+   * bounds, integer division by zero, signed division overflow) for
+   * `--verify=strict` mode.
+   */
+  var checkTraps = false;
+  /**
+   * When true, only `static` contract clauses are verified (used by
+   * plain `zena check` and `zena build` when `static` clauses exist).
+   */
+  var staticOnly = false;
+  /**
+   * Optional predicate selecting files (e.g. dependency packages during
+   * `zena build --verify` without `--replay`) for which only `static`
+   * clauses are verified.
+   */
+  var onlyStaticFor: ((path: String) => boolean)? = null;
+  /**
+   * When true (`--trust-static`), uncached `static` clauses skip the SMT
+   * solver, are assumed for this run, and are marked `isTrustedStatic`.
+   */
+  var trustStatic = false;
+  /**
+   * Optional lookup for recorded proof verdicts (`zena-proofs.json`).
+   * Called for `static` clauses before invoking the SMT solver; returning
+   * true trusts the recorded proof and marks `isFromProofRecord`.
+   */
+  var recordedStaticLookup: ((
+    func: WasmFunction,
+    clause: ContractClause,
+    calleeFunc: WasmFunction | null,
+    occurrence: i32,
+  ) => boolean)? = null;
+  /** Number of clause obligations proved by `ValueAnalysis` without invoking the SMT solver. */
+  var valueAnalysisProved = 0;
+  /** Number of SMT solver queries made during verification. */
+  var solverQueries = 0;
+  /**
    * The clauses of the bodies it was handed and did not leave out, by
    * node id. A clause that is in the source and not here was in no body
    * of the compile (`coverage.zena`).
@@ -820,6 +1063,14 @@ export final class Verifier implements LoweredBodySink {
     get {
       this.#verifyWaiting();
       return this.#results;
+    }
+  }
+
+  /** Potentially-trapping instructions checked when `checkTraps` is true. */
+  trapResults: GrowableArray<TrapResult> {
+    get {
+      this.#verifyWaiting();
+      return this.#trapResults;
     }
   }
 
@@ -904,21 +1155,80 @@ export final class Verifier implements LoweredBodySink {
     if (waiting.length == 0) {
       return;
     }
+    let funcs = this.#order;
+    let funcsWithRequires = new HashSet<WasmFunction>();
+    let funcsWithStaticRequires = new HashSet<WasmFunction>();
+    for (let f in funcs) {
+      let sources = this.#bodies[f].sources;
+      if (sources != null) {
+        for (let rec in sources.clauses) {
+          if (!rec.isFact && rec.clause.kind == ContractKind.Requires) {
+            funcsWithRequires.add(f);
+            if (rec.clause.mode == ContractMode.Static) {
+              funcsWithStaticRequires.add(f);
+            }
+          }
+        }
+      }
+    }
+    let onlyStaticFor = this.onlyStaticFor;
+    let activeWaiting = new GrowableArray<Waiting>();
+    for (let subject in waiting) {
+      let isStaticOnly = this.staticOnly ||
+        (onlyStaticFor != null && onlyStaticFor(subject.func.model.sourcePath));
+      if (this.#mayHaveChecks(subject.body, funcsWithRequires, funcsWithStaticRequires, isStaticOnly)) {
+        activeWaiting.push(subject);
+      }
+    }
+    if (activeWaiting.length == 0) {
+      waiting.clear();
+      return;
+    }
     // Every body of the compile is at hand by now, which a function's
     // bound needs: it takes in the bounds of the functions it calls.
     let bounds = new WriteBounds(this.#bodies);
     // And which functions make each class's objects, which takes every
-    // constructor of the class.
-    let constructors = new Constructors(this.#bodies, this.includes);
-    for (let subject in waiting) {
+    // constructor of the class within the verified package scope (never
+    // peering into dependencies only checked for `static` clauses).
+    let includes = this.includes;
+    let ownScope: ((path: String) => boolean) | null = if (includes != null || onlyStaticFor != null) {
+      (path: String) =>
+        (includes == null || includes(path)) &&
+        (onlyStaticFor == null || !onlyStaticFor(path))
+    } else {
+      null
+    };
+    let constructors = new Constructors(this.#bodies, ownScope);
+    // Build `FunctionEffects` once for `ValueAnalysis` pre-filtering and
+    // purity checks. Never read a getter's body across a package boundary.
+    let bodyList = new GrowableArray<IrBody>(funcs.length);
+    for (let f in funcs) {
+      bodyList.push(this.#bodies[f]);
+    }
+    let allowGetter = if (ownScope != null) {
+      (f: WasmFunction) => ownScope(f.model.sourcePath)
+    } else {
+      null
+    };
+    let effects = new FunctionEffects(funcs, bodyList, allowGetter);
+    var invariants: ClassInvariantSummaries | null = null;
+    for (let f in funcs) {
+      if (f.isClassInvariant && f.structType != null) {
+        if (invariants == null) {
+          invariants = new ClassInvariantSummaries();
+        }
+        invariants.add(f.structType as WasmStruct, f, this.#bodies[f]);
+      }
+    }
+    for (let subject in activeWaiting) {
       try {
-        this.#verify(subject, bounds, constructors);
+        this.#verify(subject, bounds, constructors, effects, invariants, funcsWithRequires);
       } catch (error) {
         this.#skipped.push(new Skipped(subject.name, error.message));
       }
     }
     let boundary = this.boundary;
-    if (boundary != null) {
+    if (boundary != null && !this.staticOnly) {
       this.#settlePrivate(waiting, boundary, bounds, constructors);
     }
     waiting.clear();
@@ -1150,11 +1460,239 @@ export final class Verifier implements LoweredBodySink {
    * Each question, of whichever translation, also takes in the facts
    * that the translation proposed for the body's loops (`#askIn`).
    */
-  #verify(subject: Waiting, bounds: WriteBounds, constructors: Constructors): void {
-    let first = new Asked(this.#translate(subject, bounds, constructors, null), new Reading());
-    let checks = first.translation.checks;
-    if (checks.length == 0) {
+  /** Quick filter: whether `body` has any clause check, call to a callee with `requires`, or open/interface call. */
+  #mayHaveChecks(
+    body: IrBody,
+    funcsWithRequires: HashSet<WasmFunction>,
+    funcsWithStaticRequires: HashSet<WasmFunction>,
+    isStaticOnly: boolean,
+  ): boolean {
+    if (this.checkTraps && !isStaticOnly) {
+      return true;
+    }
+    let sources = body.sources;
+    if (sources != null) {
+      for (let rec in sources.clauses) {
+        if (!rec.isFact && rec.clause.kind != ContractKind.Requires) {
+          if (!isStaticOnly || rec.clause.mode == ContractMode.Static) {
+            return true;
+          }
+        }
+      }
+      if (!isStaticOnly) {
+        if (sources.calls.length > 0 || sources.interfaceCalls.length > 0) {
+          return true;
+        }
+      } else {
+        for (let call in sources.calls) {
+          let decl = call.declaration;
+          if (decl != null && hasStaticRequiresOnNode(decl)) {
+            return true;
+          }
+        }
+        for (let icall in sources.interfaceCalls) {
+          let decl = icall.declaration;
+          if (decl != null && hasStaticRequiresOnNode(decl)) {
+            return true;
+          }
+        }
+      }
+    }
+    let targetSet = if (isStaticOnly) funcsWithStaticRequires else funcsWithRequires;
+    if (targetSet.size > 0) {
+      for (let block in body.blocks) {
+        for (let inst in block.insts) {
+          if (body.op(inst) == IrOp.call) {
+            let target = calleeIn(body, inst);
+            if (target != null && targetSet.has(target)) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  /** Whether `va` proved `check` (and for `static`/`debug`, the condition is trap-free). */
+  #provedByValueAnalysis(
+    va: ValueAnalysis | null,
+    subject: Waiting,
+    check: ClauseCheck,
+    effects: FunctionEffects,
+  ): boolean {
+    if (va == null || !va.isSettled) {
+      return false;
+    }
+    let record = check.record;
+    if (record == null) {
+      return false;
+    }
+    var decided = false;
+    for (let verdict in va.verdicts) {
+      if (verdict.isDecided && verdict.record === record && verdict.call == check.callInst) {
+        decided = true;
+        break;
+      }
+    }
+    if (!decided) {
+      return false;
+    }
+    if (check.clause.mode != ContractMode.Checked) {
+      let callee = check.calleeFunc;
+      let checkBody = if (callee != null) {
+        this.#bodies.get(callee) ?? null
+      } else {
+        subject.body
+      };
+      if (checkBody == null || !isCheckConditionPureAndTrapFree(checkBody, record, effects, this.#bodies)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * When `subject.body` has no open/interface calls and every clause
+   * check (own and direct callee `requires`) was proved by `va` (and is
+   * trap-safe for `static`/`debug`), records the `ClauseResult`s directly
+   * and returns true so `translate(...)` and `SmtSolver` are skipped.
+   */
+  #tryFastPathFromValueAnalysis(
+    subject: Waiting,
+    va: ValueAnalysis,
+    effects: FunctionEffects,
+    funcsWithRequires: HashSet<WasmFunction>,
+    isStaticOnly: boolean,
+  ): boolean {
+    let body = subject.body;
+    let sources = body.sources;
+    if (sources == null) {
+      return false;
+    }
+    if (sources.calls.length > 0 || sources.interfaceCalls.length > 0) {
+      return false;
+    }
+    // Count expected checks: every own non-fact non-requires clause, plus
+    // every direct call to a callee with `requires`.
+    var expected = 0;
+    for (let rec in sources.clauses) {
+      if (!rec.isFact && rec.clause.kind != ContractKind.Requires) {
+        expected += 1;
+      }
+    }
+    for (let block in body.blocks) {
+      for (let inst in block.insts) {
+        if (body.op(inst) == IrOp.call) {
+          let target = calleeIn(body, inst);
+          if (target != null && funcsWithRequires.has(target)) {
+            let cSources = this.#bodies[target].sources;
+            if (cSources != null) {
+              for (let rec in cSources.clauses) {
+                if (!rec.isFact && rec.clause.kind == ContractKind.Requires) {
+                  expected += 1;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (expected == 0 || va.verdicts.length != expected) {
+      return false;
+    }
+    for (let v in va.verdicts) {
+      if (isStaticOnly && v.record.clause.mode != ContractMode.Static) {
+        continue;
+      }
+      if (!v.isDecided) {
+        return false;
+      }
+      if (v.record.clause.mode != ContractMode.Checked) {
+        let callee = v.callee;
+        let checkBody = if (callee != null) this.#bodies.get(callee) ?? null else body;
+        if (checkBody == null ||
+            !isCheckConditionPureAndTrapFree(checkBody, v.record, effects, this.#bodies)) {
+          return false;
+        }
+      }
+    }
+    let nodes = sources.nodes;
+    let seenOcc = new HashMap<String, i32>();
+    for (let v in va.verdicts) {
+      if (isStaticOnly && v.record.clause.mode != ContractMode.Static) {
+        continue;
+      }
+      let callee = v.callee;
+      let calleeName = if (callee != null) displayName(callee) else null;
+      let occKey = `${v.record.clause.id as i32}:${calleeName ?? ''}`;
+      let occ = seenOcc.get(occKey) ?? 0;
+      seenOcc[occKey] = occ + 1;
+      let res = new ClauseResult(
+        subject.name, v.record.clause, Verdict.Proved, new GrowableArray<ExampleValue>(), true
+      );
+      res.callee = calleeName;
+      res.calleeFunc = callee;
+      res.func = subject.func;
+      res.castNode = v.record.cast;
+      res.occurrence = occ;
+      if (v.call >= 0) {
+        res.site = if (v.call < nodes.length) nodes[v.call]?.loc ?? null else null;
+      } else {
+        res.site = v.record.cast?.loc ?? null;
+      }
+      let checkBody = if (callee != null) this.#bodies.get(callee) ?? null else body;
+      if (checkBody != null) {
+        res.isPureCheck = isCheckConditionPureAndTrapFree(checkBody, v.record, effects, this.#bodies);
+      }
+      res.provedByValueAnalysis = true;
+      this.valueAnalysisProved += 1;
+      this.#results.push(res);
+    }
+    return true;
+  }
+
+  #verify(
+    subject: Waiting,
+    bounds: WriteBounds,
+    constructors: Constructors,
+    effects: FunctionEffects,
+    invariants: ClassInvariantSummaries | null,
+    funcsWithRequires: HashSet<WasmFunction>,
+  ): void {
+    let onlyStaticFor = this.onlyStaticFor;
+    let isStaticOnly = this.staticOnly ||
+      (onlyStaticFor != null && onlyStaticFor(subject.func.model.sourcePath));
+    var va: ValueAnalysis | null = if (this.useValueAnalysis) {
+      new ValueAnalysis(subject.body, this.#bodies, effects, null, null, subject.func, invariants, false)
+    } else {
+      null
+    };
+    // Fast path: when `ValueAnalysis` settled and proved EVERY check of
+    // `subject` (with no open/interface calls and no traps to check),
+    // skip translating to SMT terms entirely.
+    if (va != null && va.isSettled && !(this.checkTraps && !isStaticOnly) &&
+        this.#tryFastPathFromValueAnalysis(subject, va, effects, funcsWithRequires, isStaticOnly)) {
       return;
+    }
+    let first = new Asked(
+      this.#translate(subject, bounds, constructors, null, this.checkTraps && !isStaticOnly),
+      new Reading(),
+    );
+    let checks = first.translation.checks;
+    let traps = first.translation.traps;
+    if (checks.length == 0 && traps.length == 0) {
+      return;
+    }
+    // Extract safe trap indices from `va` before clearing `va` so Wasm GC
+    // can reclaim abstract-interpretation state before SMT solving runs.
+    let vaSafeTraps = new HashSet<i32>();
+    if (this.checkTraps && !isStaticOnly && va != null && va.isSettled) {
+      for (let trap in traps) {
+        if (va.isTrapProvedSafe(trap.inst)) {
+          vaSafeTraps.add(trap.inst);
+        }
+      }
     }
     var results = 0;
     for (let named in first.translation.named) {
@@ -1164,9 +1702,80 @@ export final class Verifier implements LoweredBodySink {
     }
     let proved = new Proved(first.translation);
     let found = new GrowableArray<ClauseResult | null>();
+    let occurrences = new GrowableArray<i32>();
+    let seenOcc = new HashMap<String, i32>();
     for (let check in checks) {
       found.push(null);
+      let occKey = `${check.clause.id as i32}:${check.callee ?? ''}`;
+      let occ = seenOcc.get(occKey) ?? 0;
+      seenOcc[occKey] = occ + 1;
+      occurrences.push(occ);
     }
+
+    // Helper to stamp common metadata on a `ClauseResult`.
+    let annotate = (result: ClauseResult, check: ClauseCheck, occ: i32) => {
+      result.callee = check.callee;
+      result.site = check.site;
+      result.func = subject.func;
+      result.calleeFunc = check.calleeFunc;
+      result.castNode = check.castNode;
+      result.occurrence = occ;
+      let rec = check.record;
+      if (rec != null) {
+        let callee = check.calleeFunc;
+        let checkBody = if (callee != null) this.#bodies.get(callee) ?? null else subject.body;
+        if (checkBody != null) {
+          result.isPureCheck = isCheckConditionPureAndTrapFree(checkBody, rec, effects, this.#bodies);
+        }
+      }
+    };
+
+    // Fast pre-filter: `ValueAnalysis`, recorded `static` proof records, and `--trust-static`.
+    let active = new FixedArray<boolean>(checks.length, true);
+    let recordedLookup = this.recordedStaticLookup;
+    for (var index = 0; index < checks.length; index += 1) {
+      let check = checks[index];
+      if (isStaticOnly && check.clause.mode != ContractMode.Static) {
+        active[index] = false;
+        continue;
+      }
+      if (this.#provedByValueAnalysis(va, subject, check, effects)) {
+        proved.checks[index] = true;
+        let res = new ClauseResult(
+          subject.name, check.clause, Verdict.Proved, new GrowableArray<ExampleValue>(), true
+        );
+        annotate(res, check, occurrences[index]);
+        res.provedByValueAnalysis = true;
+        found[index] = res;
+        this.valueAnalysisProved += 1;
+        continue;
+      }
+      if (check.clause.mode == ContractMode.Static) {
+        if (recordedLookup != null && recordedLookup(subject.func, check.clause, check.calleeFunc, occurrences[index])) {
+          proved.checks[index] = true;
+          let res = new ClauseResult(
+            subject.name, check.clause, Verdict.Proved, new GrowableArray<ExampleValue>(), true
+          );
+          annotate(res, check, occurrences[index]);
+          res.isFromProofRecord = true;
+          found[index] = res;
+          continue;
+        }
+        if (this.trustStatic) {
+          proved.checks[index] = true;
+          let res = new ClauseResult(
+            subject.name, check.clause, Verdict.Proved, new GrowableArray<ExampleValue>(), true
+          );
+          annotate(res, check, occurrences[index]);
+          res.isTrustedStatic = true;
+          found[index] = res;
+          continue;
+        }
+      }
+    }
+    // Release `ValueAnalysis` before SMT queries so GC can reclaim it.
+    va = null;
+
     // The translations that read bodies. Clauses that depend on the
     // same calls share one (`#readingOf`).
     let readings = new GrowableArray<Asked>();
@@ -1174,10 +1783,11 @@ export final class Verifier implements LoweredBodySink {
     while (hasNews) {
       hasNews = false;
       for (var index = 0; index < checks.length; index += 1) {
-        if (proved.checks[index]) {
+        if (!active[index] || proved.checks[index]) {
           continue;
         }
         let result = this.#askIn(first, checks[index], subject.name, proved, results);
+        annotate(result, checks[index], occurrences[index]);
         found[index] = result;
         if (result.verdict == Verdict.Proved) {
           proved.checks[index] = true;
@@ -1189,7 +1799,7 @@ export final class Verifier implements LoweredBodySink {
       }
       for (var index = 0; index < checks.length; index += 1) {
         let start = found[index];
-        if (proved.checks[index] || start == null) {
+        if (!active[index] || proved.checks[index] || start == null) {
           continue;
         }
         let place = new CheckPlace(null, index);
@@ -1215,6 +1825,7 @@ export final class Verifier implements LoweredBodySink {
           let result = this.#askIn(
             next, next.translation.checks[index], subject.name, proved, results
           );
+          annotate(result, checks[index], occurrences[index]);
           result.bodiesRead = next.translation.bodiesRead;
           if (result.verdict == Verdict.Proved) {
             proved.checks[index] = true;
@@ -1236,11 +1847,88 @@ export final class Verifier implements LoweredBodySink {
         this.#results.push(result);
       }
     }
-    this.#verified[subject.func] = new Verified(subject, proved, found);
+    if (this.checkTraps && !isStaticOnly && traps.length > 0) {
+      this.#verifyTraps(subject, first, proved, vaSafeTraps);
+    }
+    if (!isStaticOnly && this.boundary != null) {
+      this.#verified[subject.func] = new Verified(subject, proved, found);
+    }
+  }
+
+  /** Verifies potentially-trapping instructions (array bounds, div/rem) for `--verify=strict`. */
+  #verifyTraps(
+    subject: Waiting,
+    asked: Asked,
+    proved: Proved,
+    vaSafeTraps: HashSet<i32>,
+  ): void {
+    let translation = asked.translation;
+    let terms = translation.terms;
+    for (let trap in translation.traps) {
+      if (vaSafeTraps.has(trap.inst)) {
+        let res = new TrapResult(
+          subject.name, trap.kind, Verdict.Proved, trap.site, new GrowableArray<ExampleValue>()
+        );
+        res.provedByValueAnalysis = true;
+        this.#trapResults.push(res);
+        continue;
+      }
+      let open = proved.openIn(translation);
+      let supposed = proved.supposedIn(translation);
+      let checkWith = (extra: GrowableArray<Term>) => {
+        let assumptions = new GrowableArray<Term>();
+        assumptions.push(trap.question.fails);
+        for (let t in supposed) {
+          assumptions.push(t);
+        }
+        for (let t in extra) {
+          assumptions.push(t);
+        }
+        this.solverQueries += 1;
+        return asked.solver.check(assumptionsOf(assumptions), this.conflictBudget);
+      };
+      let none = new GrowableArray<Term>();
+      var answer = checkWith(open);
+      if (open.length > 0 && answer != Answer.Satisfiable) {
+        let without = checkWith(none);
+        if (without == Answer.Unsatisfiable || !this.#settleLoopFacts(asked, proved)) {
+          answer = without;
+        } else {
+          // Re-fetch supposed now that proved loop facts were settled.
+          let updated = proved.supposedIn(translation);
+          let assumptions = new GrowableArray<Term>();
+          assumptions.push(trap.question.fails);
+          for (let t in updated) {
+            assumptions.push(t);
+          }
+          this.solverQueries += 1;
+          answer = asked.solver.check(assumptionsOf(assumptions), this.conflictBudget);
+        }
+      }
+      let example = new GrowableArray<ExampleValue>();
+      let verdict = if (answer == Answer.Unsatisfiable) {
+        Verdict.Proved
+      } else if (answer == Answer.Satisfiable) {
+        for (let named in translation.named) {
+          if (named.isParameter) {
+            let value = signed(asked.solver.value(named.term), terms.width(named.term));
+            example.push(new ExampleValue(named.name, value));
+          }
+        }
+        Verdict.NotProved
+      } else {
+        Verdict.GaveUp
+      };
+      this.#trapResults.push(new TrapResult(subject.name, trap.kind, verdict, trap.site, example));
+    }
   }
 
   #translate(
-    subject: Waiting, bounds: WriteBounds, constructors: Constructors, reading: Reading | null,
+    subject: Waiting,
+    bounds: WriteBounds,
+    constructors: Constructors,
+    reading: Reading | null,
+    checkTraps: boolean = false,
   ): Translation {
     return translate(
       subject.body,
@@ -1251,6 +1939,7 @@ export final class Verifier implements LoweredBodySink {
       constructors,
       reading,
       subject.func,
+      checkTraps,
     );
   }
 
@@ -1335,6 +2024,7 @@ export final class Verifier implements LoweredBodySink {
           for (let term in supposed) {
             terms.push(term);
           }
+          this.solverQueries += 1;
           if (asked.solver.check(assumptionsOf(terms), this.conflictBudget) != Answer.Unsatisfiable) {
             proved.failedLoopFacts[index] = true;
             isOut = true;
@@ -1517,6 +2207,7 @@ export final class Verifier implements LoweredBodySink {
       for (let term in open) {
         asked.push(term);
       }
+      this.solverQueries += 1;
       let answer = solver.check(assumptionsOf(asked), this.conflictBudget);
       if (answer == Answer.Satisfiable) {
         verdict = Verdict.NotProved;
@@ -1696,4 +2387,25 @@ export final class Verifier implements LoweredBodySink {
     asked.push(terms.not(question.fails));
     return solver.check(assumptionsOf(asked), this.conflictBudget) == Answer.Unsatisfiable;
   }
+}
+
+function hasStaticRequiresOnNode(node: Node): boolean {
+  let contracts = if (node is MethodDefinition) {
+    node.contracts
+  } else if (node is MethodSignature) {
+    node.contracts
+  } else if (node is FunctionExpression) {
+    node.contracts
+  } else {
+    null
+  };
+  if (contracts == null) {
+    return false;
+  }
+  for (let clause in contracts) {
+    if (clause.kind == ContractKind.Requires && clause.mode == ContractMode.Static) {
+      return true;
+    }
+  }
+  return false;
 }

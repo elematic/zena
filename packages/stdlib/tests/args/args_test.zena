@@ -422,4 +422,78 @@ export let tests = suite('Args', () => {
       strict.parse(['prog.zena', '--unknown']);
     });
   });
+
+  test('optional-value string options (--opt and --opt=val)', () => {
+    let parser = new ArgParser({
+      name: 'app',
+      options: {
+        'verify' => {
+          type: OptionType.OptionalString,
+          abbr: 'V',
+          implicitVal: 'default',
+          allowed: ['default', 'strict'],
+          help: 'Verify contracts',
+        },
+        'color' => {
+          type: OptionType.OptionalString,
+          defaultVal: 'auto',
+        },
+        'tag' => {
+          type: OptionType.OptionalString,
+        },
+      },
+    });
+
+    // Absent: not set unless defaultVal is given.
+    let absent = parser.parse(['foo.zena']);
+    isFalse(absent.hasOption('verify'));
+    equal(absent.getOption('verify') ?? null, null);
+    equal(absent.getOption('color') ?? null, 'auto');
+    isFalse(absent.hasOption('tag'));
+    isTrue(absent.rest.contentEquals(['foo.zena']));
+
+    // Bare `--verify foo.zena` must NOT consume `foo.zena`.
+    let bare = parser.parse(['--verify', 'foo.zena']);
+    isTrue(bare.hasOption('verify'));
+    equal(bare.getOption('verify') ?? null, 'default');
+    isTrue(bare.rest.contentEquals(['foo.zena']));
+
+    // Explicit `=strict` and `=default`.
+    let strict = parser.parse(['--verify=strict', 'foo.zena']);
+    equal(strict.getOption('verify') ?? null, 'strict');
+    isTrue(strict.rest.contentEquals(['foo.zena']));
+
+    let explicitDefault = parser.parse(['--verify=default']);
+    equal(explicitDefault.getOption('verify') ?? null, 'default');
+
+    // Without implicitVal, bare `--tag` stores '' and does not consume next arg.
+    let bareTag = parser.parse(['--tag', 'bar.zena']);
+    isTrue(bareTag.hasOption('tag'));
+    equal(bareTag.getOption('tag') ?? null, '');
+    isTrue(bareTag.rest.contentEquals(['bar.zena']));
+
+    // Short forms: bare `-V foo.zena` keeps positional, `-V=strict` and `-Vstrict` set value.
+    let shortBare = parser.parse(['-V', 'foo.zena']);
+    equal(shortBare.getOption('verify') ?? null, 'default');
+    isTrue(shortBare.rest.contentEquals(['foo.zena']));
+
+    let shortEq = parser.parse(['-V=strict']);
+    equal(shortEq.getOption('verify') ?? null, 'strict');
+
+    let shortAttached = parser.parse(['-Vstrict']);
+    equal(shortAttached.getOption('verify') ?? null, 'strict');
+
+    // Invalid value and empty `=` rejected by `allowed`.
+    throws(() => {
+      parser.parse(['--verify=bogus']);
+    });
+    throws(() => {
+      parser.parse(['--verify=']);
+    });
+
+    // Help text shows `[=<value>]` and allowed values.
+    let help = parser.formatHelp();
+    isTrue(help.contains('-V, --verify[=<value>]'), help);
+    isTrue(help.contains('[default, strict]'), help);
+  });
 });
