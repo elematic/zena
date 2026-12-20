@@ -710,6 +710,19 @@ final class InstantiationSites {
   new(this.model, this.nodes);
 }
 
+/** A direct call needs the function itself, but no wrapper. */
+function functionValueType(n: Identifier, model: SemanticModel): FunctionType | null {
+  let type = model.getNodeType(n);
+  if (!(type is FunctionType)) {
+    return null;
+  }
+  let parent = model.getParent(n);
+  if (parent is CallExpression && parent.callee === n) {
+    return null;
+  }
+  return type;
+}
+
 /**
  * Whether `registerInstantiations` does anything at `n`: a node of a
  * kind one of its arms tests for, or one the checker recorded an
@@ -725,7 +738,9 @@ final class InstantiationSites {
  */
 function isInstantiationSite(n: Node, model: SemanticModel): boolean {
   if (n is Identifier) {
-    // The most common node, and of no kind below.
+    if (functionValueType(n, model) != null) {
+      return true;
+    }
   } else if (n is MemberExpression || n is CallExpression || n is NumberLiteral ||
       n is VariableDeclaration || n is AssignmentExpression || n is NewExpression ||
       n is IndexExpression || n is AsExpression || n is IsExpression ||
@@ -1740,6 +1755,12 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
       if (n is AssignmentExpression) {
         this.noteScopedFieldStore(n, model, resolveType);
+      }
+      if (n is Identifier) {
+        let type = functionValueType(n, model);
+        if (type != null) {
+          this.discoverIdentifierReferenceAsValue(n, model, resolveType(type));
+        }
       }
       if (n is IndexExpression) {
         this.noteDynamicTupleIndex(n, model, resolveType);
