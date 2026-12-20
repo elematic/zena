@@ -160,7 +160,7 @@ A.
   `Own → Borrow` is implicit at borrow-typed parameters. Move discipline is
   enforced at **runtime** here.
   **This is the milestone that matters for other work**: it freezes the
-  signatures, so Track W's bindgen (component-model.md Part 8 stage 3) can
+  signatures, so Track W's bindgen (components/wit-interop.md Part 8 stage 3) can
   proceed on O0 without waiting for O2, and `fs.open(): Result<Own<Descriptor>,
 Error>` becomes writable.
 - **O0.5 — `using`** and the scope-exit cleanup lowering (release on all exit

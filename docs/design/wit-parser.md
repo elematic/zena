@@ -280,7 +280,7 @@ This project will stress-test:
 
 ## Phase 4: Integration [NOT STARTED]
 
-Designed in [component-model.md](./component-model.md), which is the document of
+Designed in [components/wit-interop.md](./components/wit-interop.md), which is the document of
 record for everything past the parser: what a WIT import means, named import
 slots, the type mapping, the canonical ABI, and component emission.
 
@@ -435,7 +435,7 @@ the parser is implemented.
 
 - [x] Public entry point on the parser (`zena-lang:wit-parser`)
 - [x] Test against real WASI WIT files (pinned corpus, gated in `npm test`)
-- [ ] Make WIT imports first-class in the compiler (see component-model.md)
+- [ ] Make WIT imports first-class in the compiler (see components/wit-interop.md)
 
 ### Testing Milestones
 

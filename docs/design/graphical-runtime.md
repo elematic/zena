@@ -123,7 +123,7 @@ The reference guest application is the `triangle` example from
 `wasi-gfx-runtime` (`examples/apps/triangle/src/lib.rs`). Compiling this
 application in Zena directly via `--target component` requires compiler features
 currently being completed under Zena's Component Model track (described in
-`docs/design/component-model.md`).
+`docs/design/components/wit-interop.md`).
 
 ### 1. Async Methods on Resources
 

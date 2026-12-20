@@ -142,6 +142,6 @@ asynchronous `CompilerHost` and everything that calls it, up to the
 
 - [filesystem.md](./filesystem.md): the `zena:fs` API and its history.
 - [cli.md](./cli.md): the `zena:cli` API.
-- [component-emission.md](./component-emission.md), "When `main` is
+- [components/emission.md](./components/emission.md), "When `main` is
   lifted async": why a blocking wait needs an async task.
 - [async.md](./async.md): the `Parker` hook `blockOn` is built on.

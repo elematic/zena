@@ -5,7 +5,7 @@
 This document is the plan from before component emission existed, kept as
 history. What was built differs from it in three ways: the compiler emits
 components itself, with no `wasm-tools` step
-([component-emission.md](./component-emission.md)); the console on every
+([components/emission.md](./components/emission.md)); the console on every
 component target (`component`, `zena-component`, and `freestanding`, which shares
 the component's core module) is `console/component.zena`, writing through
 `wasi:cli/stdout@0.3.0`'s `write-via-stream` over the guest half of

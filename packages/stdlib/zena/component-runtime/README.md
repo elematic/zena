@@ -10,4 +10,4 @@ does not suggest it is part of that library.
 
 See `memory.zena`'s own docstring,
 `packages/compiler/src/lib/codegen/component-runtime.zena`, and
-`docs/design/component-emission.md` §1.3.
+`docs/design/components/emission.md` §1.3.

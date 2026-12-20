@@ -242,7 +242,7 @@ await x` pays the bare-value queue hop for nothing — return
     resolve); what remains is everything that turns a parsed WIT into a running
     component. The near-term work is _language_ work, because a WIT import needs
     a Zena type for every construct it mentions — see
-    [component-model.md](docs/design/component-model.md) Part 8:
+    [docs/design/components/wit-interop.md](docs/design/components/wit-interop.md) Part 8:
     1. ~~`Result<T, E>` in the stdlib, plus `inline` tuples permitted in type
        aliases~~ **done** (45% of WASI p2 functions return a `result`)
     2. ~~Narrow integers `u8`/`u16`/`i8`/`i16`~~ **done** — types, promotion,

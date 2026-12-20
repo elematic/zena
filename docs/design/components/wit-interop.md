@@ -1,114 +1,49 @@
 # Component Model & WIT Interop
 
-> **The track this document designs is now called WIT interop**, and its
-> mechanism **WIT-typed modules** — decided 2026-08-17. "Bindgen" names
-> tools that generate source files for a foreign toolchain to compile,
-> and nothing here generates anything: the compiler consumes WIT at
-> compile time, synthesizes the imported module's symbols for the
-> checker (the way virtual modules already work), and synthesizes the
-> marshaling adapters in codegen (the way the string export wrappers
-> already work). The body of this document still says "bindgen"; read
-> it as WIT interop until the implementation PRs rename it in passing.
-
 ## Status
 
-- **Status**: Design accepted; prerequisites landed; the WIT-typed
-  modules and synthesized marshaling carried C4 (`zena:fs` and
-  `zena:cli` over WASI 0.3, 2026-09-28) — see the sequencing decision
-  below for the order this was built in
-- **Date**: 2026-08-04; Part 5 and Part 8 revised 2026-08-06 against
-  measured WASI p2; status, naming and sequencing revised 2026-08-17
-  after C3 completed
+- **Status**: Implemented — WIT-typed modules, synthesized canonical ABI
+  marshaling (scalars, strings, lists, records, variants, enums, flags,
+  resources, `stream<T>`, `future<T>`, spilled parameters), WASI 0.3 stdlib
+  bindings (`zena:fs`, `zena:cli`, `zena:console`, `zena:time`, `zena:random`,
+  `zena:fetch`, `zena:http`, `zena:wasi`), `resource class` imports/exports,
+  and browser `wasm:js/*` conventions have landed.
+- **Related**: [README.md](./README.md), [emission.md](./emission.md),
+  [async-exports.md](./async-exports.md), [authoring.md](./authoring.md),
+  [targets.md](../targets.md).
 - **Supersedes**: the "Strategy" and "Implementation Plan" sketches in
-  [wasi.md](./wasi.md), which predate the WIT parser being finished
+  [wasi.md](../wasi.md), which predate the WIT parser being finished.
 
 ## What exists today
 
-| Piece                                   | State                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| WIT lexer / parser / resolver           | ✅ Done — [wit-parser.md](./wit-parser.md), 211/211 wasm-tools UI tests                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| WIT → component type sections           | ✅ Done — the component encoder round-trips through `wasm-tools component wit` and drives every imported interface                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| Parser in the compiler's build          | ✅ Done — injected as `ImportTypeEncoder`, kept out of the language service's graph                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| Component emission                      | ✅ Done — C0–C3 of [component-emission.md](./component-emission.md): components print, `--wit`/`--world` declare a world the program is checked against                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| Stage 0a–0d prerequisites               | ✅ Done — `Result`, narrow ints with `Array<u8>`/`FixedArray<u8>`, `ByteArrayType` retired, `Disposable` + `resource class` (Track O)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| Canonical flattening metadata           | ✅ Done for counts and memory-need (`funcFlatMeta`); full type flattening is stage 2's                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| WIT-typed modules (stage 1)             | 🚧 Growing — flat scalars; `async`-without-result (functions returning `Future<void>`); `string`/`list<u8>` params, aggregates both ways — results lifted at canonical offsets, parameters lowered into flat core slots (staged buffers arena-tracked, one `releaseStaged()` per call; variant payload joins across core types still refuse) — real WIT spliced into the encoder; resources as Disposable handle classes; async imports with results (async wrappers awaiting the driver, results lifted from the trailing return area into a stored `Result`); `stream<u8>` in any position as `zena:stream`'s `Stream<u8>`, pumped across the canonical ends by `zena:component-stream` on the driver's event dispatch; `future<T>` in any position as a `Future`, moved by generated per-payload-type helpers whose canon builtins are declared at the payload's own component type (`future:<interface>#<payload>`, alias-encoded against the imported instance), with `result` payloads as stored `Result`s and bare result arms — anywhere — as `void` lanes; parameters past the canonical limit (sixteen core values on a synchronous call, four on an asynchronous one) lowered into one staged buffer and passed as its address; resources the program provides, as exported classes behind wrappers over a table of instances by representation (`resource.new` for handles going out, the rep for a method's `self` and borrowed parameters coming in; the class a `Disposable` whose `dispose` the destructor reaches through a shim table; an own arriving as a parameter taken back out of the table as the class, its handle dropped without a dispose) |
-| Canonical ABI lift/lower for rich types | ❌ Hand-written per function so far (`zena:console`'s component entry); stage 2 makes the compiler synthesize it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Piece                                   | State                                                                                                                                                                                                                                                                                                                                                               |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| WIT lexer / parser / resolver           | ✅ Done — [wit-parser.md](../wit-parser.md), 211/211 wasm-tools UI tests, `@external-id`, `get`/`set` accessors                                                                                                                                                                                                                                                     |
+| WIT → component type sections           | ✅ Done — `packages/wit-parser/src/component-encoder.zena` round-trips through `wasm-tools component wit` and drives every imported interface                                                                                                                                                                                                                       |
+| Parser in the compiler's build          | ✅ Done — injected as `ImportTypeEncoder`, kept out of the language service's graph                                                                                                                                                                                                                                                                                 |
+| Component emission                      | ✅ Done — [emission.md](./emission.md): native `BinaryEmitter` component encoding, `--wit`/`--world` checking, 5 targets ([targets.md](../targets.md))                                                                                                                                                                                                              |
+| Language prerequisites                  | ✅ Done — `Result`, narrow ints (`u8`/`i8`/`u16`/`i16`) with `FixedArray<u8>`, `ByteArrayType` retired, `Disposable`, `resource class`, affine move checking, implicit drop, `ResourceCell<T>`                                                                                                                                                                      |
+| WIT-typed modules & canonical ABI       | ✅ Done — `packages/compiler/src/lib/wit-module-synth.zena` synthesizes imports and `.component-entry.zena` export wrappers for scalars, strings, lists, records, variants, enums, flags, resources, `stream<T>` (`u8` and typed), `future<T>`, spilled parameters (>16 sync / >4 async), and browser `wasm:js/*` conventions; runtime support lives in `zena:wasi` |
+| Imported & exported WIT resources       | ✅ Done — imported resources synthesize as `resource class` by default (only `zenafx:host/*` temporarily opted out, #1752); exported resources must be `resource class`es backed by `ResourceTable<R>` (`zena:wasi`) / `ResourceCell<R>` (`zena:core`) (#1749)                                                                                                      |
+| Explicit exports & Zena-first authoring | 📋 Planned — see [authoring.md](./authoring.md) (#1750, #1754, #1755)                                                                                                                                                                                                                                                                                               |
 
-So: everything _around_ interop has landed, several pieces earlier than
-this document expected, and the remaining work is exactly stages 1–2.
+## Sequencing: p3-first
 
-## Sequencing: p3-first, and against C4 (decided 2026-08-17)
+**The target is WASI 0.3 (p3), and p2 APIs were skipped rather than finished.**
+A p2 call blocks (`blocking-write-and-flush`, `descriptor.read`), and while the
+guest is blocked the host cannot re-enter through the async callback, freezing
+timers and every task in the program. WASI 0.3 makes every potentially-blocking
+operation an async import or a stream, riding the event loop in `zena:wasi`.
+The initial p2 stdio scaffold was retired once `zena:console` moved to
+`wasi:cli@0.3.0`'s `write-via-stream`; no p2 interface is imported anywhere in
+the tree, and `packages/stdlib/zena/wit/` vendors WASI 0.3 only.
 
-**The target is p3, and p2 APIs are skipped rather than finished.**
-Decided by the user, and the reason is structural: a p2 call blocks —
-`blocking-write-and-flush`, `descriptor.read` — and while the guest is
-blocked the host cannot re-enter it through the async callback, so
-timers and every task in the program freeze. An async-first language
-cannot ship standard-library APIs that stop its own event loop. p3
-makes every potentially-blocking operation an async import or a
-stream, which lands on the event loop the timer work already built.
-The one p2 surface there was — `zena:console` over p2 stdio — was the
-scaffold that proved the marshaling; it moved to `wasi:cli@0.3.0`'s
-`write-via-stream` when streams landed, and nothing in the tree imports
-a p2 interface now.
-
-The host is ready: `wasmtime -S p3=y`, on 46 and later, registers the complete 0.3
-surface — `wasi:cli` (stdio, environment, exit, run, terminals),
-`wasi:clocks`, `wasi:filesystem` (preopens, types), `wasi:http`
-(client, handler, types), `wasi:random`, `wasi:sockets` — and probes
-confirm `environment` and `random` serve correctly-typed imports at
-0.3.0, alongside the clocks and stdout already exercised end to end.
-(Probing note: the linker reports "no matching implementation" for
-_any_ type mismatch, so only a correctly-typed import proves serving —
-a wrong-typed probe cannot distinguish "absent" from "mistyped".)
-
-That reorders the tracks:
-
-1. **WIT interop continues** (this document): the `async` function
-   slice is built — the timer's driver generalized into
-   `zena:component-async`, and a synthesized WIT module wraps an
-   async-lowered import as an ordinary function returning
-   `Future<void>` — with richer types next. Interop still precedes C4, for the same reason as before:
-   hand-computing canonical layouts was fine for stdio's four
-   functions and is wrong for filesystem's forty, doubly so when
-   every signature is also async.
-2. **Track G — `stream<T>`/`future<T>` — moves ahead of C4.** p3
-   filesystem and stdio are stream-shaped; there is no p3 without
-   them. The canonical builtins (`stream.new`/`read`/`write`/cancel/
-   drop, the `future.*` family) join the waitable machinery C2 built,
-   and Zena's `Stream<T>` rides the same event loop as `Future<T>`.
-3. **p3 stdio** — done: `zena:console` flipped to `write-via-stream`
-   over guest-created streams, and the p2 scaffold is retired
-   (component-emission.md, C6's stdio slice).
-4. **C4 = p3 filesystem and CLI**, on interop + streams — done
-   2026-09-28: `fs/component.zena` and `cli/component.zena` over the
-   synthesized `wasi:filesystem` and `wasi:cli` modules, a synchronous
-   API blocking in `zena:wasi`'s `blockOn`, and the zena command's host
-   a component host (component-emission.md, C4).
-5. **p3 HTTP** — `wasi:http@0.3.0` is served by the host already.
-
-Part 7 below ("You can have an HTTP server _before_ async") argued for
-a p2 HTTP server; the p3-first decision supersedes it — the p2 server
-would block the loop like everything else on p2.
-
-> **Emission does not wait for any of this.** Stage 6 below lists component
-> emission after bindgen and the canonical ABI, which reads as "components come
-> last". [component-emission.md](./component-emission.md) shows, with verified
-> end-to-end runs, that it is independent of both and should land first — and
-> that we should emit components from `BinaryEmitter` rather than shelling out
-> to `wasm-tools`. Declaring only the interface subset we call turns
-> wit-component's 447-line transcription of `wasi:io` into about twenty lines,
-> and importing the memory from a separate core module removes the shim and
-> fixup modules it otherwise needs. WASI p3 is reachable _only_ through a
-> component — wasmtime rejects a p3 import in a core module — so the component
-> target is the WASI target, which is why that document proposes
-> `--target js | zena | freestanding | component` and no portable p1 or p2
-> target at all.
-> It also settles open question 4: a DCE'd import must not stay in the world,
-> because leaving it in panics `wit-component`. Bindgen stays downstream; what
-> the WIT parser is needed for first is encoding the component _type_ section,
-> not synthesizing Zena symbols.
+Compilation targets — `core`, `js`, `zena-js`, `component`, and
+`zena-component` — are defined in [targets.md](../targets.md). Component binary
+encoding and the two-core-module memory layout are covered in
+[emission.md](./emission.md). Part 7 below ("You can have an HTTP server
+_before_ async") is kept as historical context for why p2 was originally
+considered; the p3-first decision supersedes it.
 
 ---
 
@@ -203,7 +138,7 @@ value with a lifetime.
 ### The specifier
 
 Zena already resolves bare specifiers as `package:path` through a package map
-([package-manifest.md](./package-manifest.md)). WIT interface names have the
+([package-manifest.md](../package-manifest.md)). WIT interface names have the
 shape `namespace:package/interface@version`. The first two segments fit Zena's
 existing grammar exactly:
 
@@ -242,12 +177,9 @@ It is a **linking declaration**, not a value binding. `import {send} from
 and binds `send` to it. Consequences that should be stated plainly in the
 language reference:
 
-- Importing an interface **adds it to the component's world**. Imports are not
-  free; an unused import is still a host requirement. This is the opposite of
-  Zena's normal imports and argues for DCE-driven world computation
-  (**DECIDE**: does an import that is dead-code-eliminated stay in the world?
-  Recommendation: no — compute the world from surviving imports after DCE, so
-  the emitted component demands only what it uses).
+- Importing an interface **adds it to the component's world**, subject to
+  reachability: dead-code-eliminated imports are omitted from the emitted
+  component so the host only grants what the program actually uses.
 - Importing the same interface in two modules with the same specifier yields
   **the same** instance — one import slot, deduplicated.
 - Additional instances are available, but must be **named** (below).
@@ -281,9 +213,12 @@ about the component's world and belongs where a reader will see it.
 This is the piece that makes the capability story in the next section work at
 the component boundary rather than only inside the guest.
 
-### What bindgen emits
+### What WIT interop synthesizes
 
-For each WIT interface, generate a Zena module with three layers:
+Today `wit-module-synth.zena` synthesizes flat functions, resource classes,
+records, variants, enums, and flags directly (Layer 1 below). A future
+optional three-layer shape would add an interface and forwarding class to
+reconcile ambient imports with [capabilities.md](../capabilities.md):
 
 1. **Raw functions** — direct, faithful, one Zena function per WIT function,
    canonical-ABI lowered. Zero cleverness.
@@ -298,7 +233,7 @@ This is exactly the shape the stdlib already uses for console
 bindgen generalizes an existing, working pattern rather than inventing one.
 
 Layer 2+3 is what reconciles the Component Model with
-[capabilities.md](./capabilities.md), which wants "capability received, not
+[capabilities.md](../capabilities.md), which wants "capability received, not
 imported" and mockable I/O. Zena code above the binding passes a `Handler` value
 around, substitutes a fake in tests, and hands a restricted implementation to a
 dependency — none of which the WIT layer sees or constrains.
@@ -322,6 +257,12 @@ is the property capabilities.md is after.
 ---
 
 ## Part 3: Exports
+
+> **Superseded in detail by [authoring.md](./authoring.md).** Currently exports
+> match top-level names against `--wit`/`--world` implicitly; explicit export
+> binding (decorating `export` statements and `library implements`) is designed
+> in [authoring.md](./authoring.md) (#1754). The sketch below is kept as early
+> design context.
 
 A world export is an obligation. The binding needs a way to say "this Zena
 symbol satisfies it". Proposal:
@@ -394,30 +335,30 @@ are for sizing, not accounting. (State column refreshed 2026-08-17:
 the narrow integers, `FixedArray<u8>` and `Result` rows landed since
 the measurement.)
 
-| WIT                        | Zena                                                                                   | p2 uses           | State                       |
-| -------------------------- | -------------------------------------------------------------------------------------- | ----------------- | --------------------------- |
-| `s32`, `s64`, `f32`, `f64` | `i32`, `i64`, `f32`, `f64`                                                             | 2                 | ✅ exists                   |
-| `u32`, `u64`               | `u32`, `u64`                                                                           | 53                | ✅ exists                   |
-| `u8`, `u16`, `s8`, `s16`   | `u8`, `u16`, `i8`, `i16`                                                               | 34                | ✅ exists                   |
-| `bool`                     | `boolean`                                                                              |                   | ✅ exists                   |
-| `char`                     | —                                                                                      | **0**             | deferred: p2 never uses it  |
-| `string`                   | `String`                                                                               |                   | ✅ exists                   |
-| `list<u8>`                 | `FixedArray<u8>`                                                                       | 11                | ✅ exists                   |
-| `list<T>` (other)          | `Array<T>` / `FixedArray<T>`                                                           | 11                | ✅ exists                   |
-| `tuple<A, B>`              | inline tuple                                                                           | 11                | ✅ exists                   |
-| `option<T>`                | `Option<T>`                                                                            | 50                | ✅ exists                   |
-| `result<T, E>`             | `Result<T, E>`                                                                         | **101 + 10 bare** | ✅ exists                   |
-| `record`                   | case class                                                                             | 10                | ✅ synthesized              |
-| `variant`                  | sealed case-class hierarchy                                                            | 8                 | ✅ synthesized              |
-| `enum`                     | enum                                                                                   | 6                 | ✅ synthesized              |
-| `flags`                    | `distinct type … = u32` + constants                                                    | 3                 | ✅ synthesized              |
-| `resource`                 | `resource class` (default for all interfaces except temporary `zenafx:host/*` opt-out) | **25**            | ✅ synthesized              |
-| `own<T>` / `borrow<T>`     | `Own<T>` / `Borrow<T>`; `Unmanaged<T>` for an own inside an aggregate                  | 0 / 13 explicit   | see Part 6                  |
-| `stream<u8>`               | `zena:stream`'s `Stream<u8>`                                                           | **0**             | ✅ synthesized              |
-| `future<T>`                | `Future` (result payloads are stored `Result`s)                                        | **0**             | ✅ synthesized              |
-| `result<_, E>` (bare arm)  | a `void` lane, `witUnit()`-filled                                                      | **0**             | ✅ synthesized              |
-| `stream<T>` (other)        | `Stream<T>`, generated per-element pumps                                               | **0**             | landed (typed streams)      |
-| bare `future`              | —                                                                                      | **0**             | waits on the interop stages |
+| WIT                        | Zena                                                                                   | p2 uses           | State                      |
+| -------------------------- | -------------------------------------------------------------------------------------- | ----------------- | -------------------------- |
+| `s32`, `s64`, `f32`, `f64` | `i32`, `i64`, `f32`, `f64`                                                             | 2                 | ✅ exists                  |
+| `u32`, `u64`               | `u32`, `u64`                                                                           | 53                | ✅ exists                  |
+| `u8`, `u16`, `s8`, `s16`   | `u8`, `u16`, `i8`, `i16`                                                               | 34                | ✅ exists                  |
+| `bool`                     | `boolean`                                                                              |                   | ✅ exists                  |
+| `char`                     | —                                                                                      | **0**             | deferred: p2 never uses it |
+| `string`                   | `String`                                                                               |                   | ✅ exists                  |
+| `list<u8>`                 | `FixedArray<u8>`                                                                       | 11                | ✅ exists                  |
+| `list<T>` (other)          | `Array<T>` / `FixedArray<T>`                                                           | 11                | ✅ exists                  |
+| `tuple<A, B>`              | inline tuple                                                                           | 11                | ✅ exists                  |
+| `option<T>`                | `Option<T>`                                                                            | 50                | ✅ exists                  |
+| `result<T, E>`             | `Result<T, E>`                                                                         | **101 + 10 bare** | ✅ exists                  |
+| `record`                   | case class                                                                             | 10                | ✅ synthesized             |
+| `variant`                  | sealed case-class hierarchy                                                            | 8                 | ✅ synthesized             |
+| `enum`                     | enum                                                                                   | 6                 | ✅ synthesized             |
+| `flags`                    | `distinct type … = u32` + constants                                                    | 3                 | ✅ synthesized             |
+| `resource`                 | `resource class` (default for all interfaces except temporary `zenafx:host/*` opt-out) | **25**            | ✅ synthesized             |
+| `own<T>` / `borrow<T>`     | `Own<T>` / `Borrow<T>`; `Unmanaged<T>` for an own inside an aggregate                  | 0 / 13 explicit   | see Part 6                 |
+| `stream<u8>`               | `zena:stream`'s `Stream<u8>`                                                           | **0**             | ✅ synthesized             |
+| `future<T>`                | `Future` (result payloads are stored `Result`s)                                        | **0**             | ✅ synthesized             |
+| `result<_, E>` (bare arm)  | a `void` lane, `witUnit()`-filled                                                      | **0**             | ✅ synthesized             |
+| `stream<T>` (other)        | `Stream<T>`, generated per-element pumps                                               | **0**             | ✅ synthesized             |
+| bare `future`              | —                                                                                      | **0**             | open                       |
 
 **Name mapping.** WIT names are kebab-case and Zena identifiers cannot
 contain `-`, so synthesized modules convert: functions and parameters
@@ -425,33 +366,50 @@ become camelCase (`wait-for` → `waitFor`, `max-len` → `maxLen`), and
 the reverse conversion (`toKebabName`) already governs exports. The
 conversion is bijective for names that are single-case ASCII words —
 which WIT's grammar guarantees — so no synthesized name can collide
-with another from the same interface. Type names, when they arrive,
-become PascalCase by the same rule.
+with another from the same interface. Type names become PascalCase by the
+same rule.
 
-Three corrections to what this table used to say, each found by measuring
-rather than reading:
+Notes on the representation choices above (all landed):
 
-**Zena has no `u8`/`u16`/`i8`/`i16`.** The row claiming `u8`…`u64` mapped
-"direct" was simply wrong: the compiler has `i32`/`u32`/`i64`/`u64` and
-nothing narrower. p2 uses `u8` 21 times and `u16` 13. See
-[arithmetic-conversions.md](./arithmetic-conversions.md) for the semantics
-decided for them.
+- **Narrow integers (`u8`/`u16`/`i8`/`i16`)** map 1:1 to WIT's narrow integer
+  types; see [arithmetic-conversions.md](../arithmetic-conversions.md).
+- **`list<u8>`** maps to `FixedArray<u8>` (the extension class over the
+  intrinsic `array<u8>`), replacing the retired `ByteArrayType`.
+- **`result<T, E>`** maps to `Result<T, E>` — an inline multi-value union
+  (`inline (true, T, _) | inline (false, _, E)`) in return position, and stored
+  `Result<T, E>` inside `Future` / aggregates (see [result-option.md](../result-option.md)).
+- **`option<T>`** maps to `Option<T>`.
 
-**`list<u8>` is half of all lists** (11 of 22) — request and response bodies.
-It should map to a packed byte array, not `Array<u32>`. Today's `ByteArray` is
-a bespoke primitive in the checker (`ByteArrayType`, a wasm `(array i8)`); once
-`u8` exists it becomes exactly `FixedArray<u8>`, and the special case can be
-retired. Note `Array<T>` is the _growable_ heap class
-(`stdlib/zena/growable-array.zena`) while `FixedArray<T>` is the extension
-class over the intrinsic `array<T>` — so `ByteArray` is the latter, not the
-former.
+### Browser Component Model conventions (`wasm:js/*`)
 
-**`result<T, E>` is not "a normal union `Ok<T> | Err<E>`".** That was this
-document's original advice and it is superseded by Part 8a and PR #155: the
-representation is an inline multi-value union, so an ok/err return costs no
-allocation. 77 of 173 p2 functions (45%) mention `result`.
+To support browser component hosts implementing the Component Model JS-API
+conventions (e.g. Firefox's `wasm:js/*` prototype, `examples/web-components/`),
+`wit-parser`, `wit-module-synth.zena`, `wit-imports.zena`, and
+`component-emitter.zena` implement four web-specific extensions:
 
-`Option<T>` exists and needs nothing.
+1. **`[get]` / `[set]` property accessors.** `packages/wit-parser/src/parser.zena`
+   parses WIT `get` and `set` function accessors (`FuncAccessor.Get`,
+   `FuncAccessor.Set`). In `component-encoder.zena`, setters are deferred after
+   getters so `[get]` always precedes `[set]` in the binary scope (as required
+   by `Binary.md`). In `wit-module-synth.zena`, an instance `[get]` method with
+   zero parameters and a non-void result synthesizes as a Zena property getter
+   (paired with its matching void `[set]` method as a Zena property setter,
+   forwarding to `#witGet*`/`#witSet*` helpers); fallible or static setters
+   render as `setFoo` / `getFoo` methods.
+2. **`@external-id("...")` attributes.** `wit-parser` parses
+   `@external-id("...")` on WIT items (`externalIdOf`), and both
+   `component-encoder.zena` and `component-emitter.zena` emit `0x02`
+   `nameattributes` with the `0x02` `external-id` attribute in component import
+   and export names.
+3. **`wasm:js/*` member pruning.** `#reachedJsMembers` in `wit-imports.zena`
+   tracks the exact functions, resources, and transitive `use` dependencies
+   referenced from any `wasm:js/*` interface. Compiling against a large shared
+   `web.wit` therefore emits only the DOM resources and methods the component
+   actually calls, plus only the `wasm:js/callbacks` exports it needs.
+4. **`wasm:js/cast` encoding.** `component-encoder.zena` recognizes the
+   `wasm:js/cast` import (`isCastImport`) and emits its `use`d resource types
+   as aliased inputs without re-exporting them from the `wasm:js/cast` instance
+   type, matching the JS-API cast convention.
 
 ---
 
@@ -459,44 +417,41 @@ allocation. 77 of 173 p2 functions (45%) mention `result`.
 
 **Zena is GC'd. Component Model resources are linear and must be explicitly
 dropped. WASM-GC has no finalizers.** Note that
-[weak-references.md](./weak-references.md) solves its problem by delegating to
+[weak-references.md](../weak-references.md) solves its problem by delegating to
 the JS host — that escape hatch does not exist inside a WASI component.
 
 Three hazards, specific to WIT:
 
 1. **Leaks.** Nothing drops a handle when the wrapper object becomes garbage.
    A server that leaks one `fields` handle per request dies in production.
-2. **Use-after-move.** `request.consume-body(req)` invalidates `req`; Zena has
-   no move checking, so the second use compiles fine and traps at runtime — or
-   worse, hits a recycled handle index.
+2. **Use-after-move.** `request.consume-body(req)` invalidates `req`; affine
+   move checking catches local use-after-move at compile time, and the
+   lifecycle flag traps any dynamic misuse rather than hitting a recycled
+   handle index.
 3. **Child-before-parent ordering.** `request-options` obtained from a `request`
    "must be dropped before the parent `request` is dropped".
 
 This is not a WIT-specific problem. `zena:fs` descriptors, `zena:memory`
 allocations, and FFI handles all have the same shape, and
-[concurrency.md](./concurrency.md)'s `isolated<T>`/`frozen<T>`/`borrow` is the
-same machinery from the parallelism side. The unified plan therefore lives in
-**[ownership.md](./ownership.md)** rather than here.
+[concurrency.md](../concurrency.md)'s `isolated<T>`/`frozen<T>`/`borrow` is the
+same machinery from the parallelism side. The unified ownership system lives in
+**[ownership.md](../ownership.md)**.
 
-### What that means for bindgen
+### How synthesized wrappers use ownership
 
-The decisions this document depends on:
-
-- **Generated resource wrappers carry `handle: i32` plus an
-  `owned | moved | dropped` state flag.** Under affine checking most
-  use-after-move becomes a compile error, but the flag is still required:
-  conditionally-moved values cannot be resolved statically (Rust carries drop
-  flags for exactly this), and it also encodes `borrow` vs `own`, since a
-  borrowed handle must never be dropped by the callee.
-- **Release is implicit** — ownership.md's sequencing decision is to build the
-  ownership system rather than ship `using` as an interim mechanism, so an owned
-  wrapper is dropped when it leaves scope unmoved. The scope-exit lowering is
-  the `try`/`finally` both compilers already have.
-- **A call-scoped arena is sugar on top**, not the foundation — an exported call
-  releases whatever it registered and did not move out.
-- **Bindgen marks consuming operations from day one**, even before anything
-  enforces it, so that later affine checking is a switch rather than an
-  excavation.
+- **Resource wrappers are `resource class`es extending `Resource`**, carrying
+  `#handle: i32` and the inherited `owned | disowned | moved | dropped`
+  lifecycle flag (`zena:core/ownership.zena`).
+- **Release is implicit**: owned `Own<R>` bindings drop automatically at scope
+  exit via `[Disposable.dispose](this: Own<this>)`, which calls canonical
+  `resource.drop`. Concrete `resource class`es without an explicit or inherited
+  `[Disposable.dispose]` receive a default synthesized release that marks the
+  resource dropped (and releases any `Own` fields).
+- **`ResourceCell<T>`** (`zena:core`) holds an `Own<T>` in an unrestricted
+  `Disposable` wrapper, loans `Borrow<T>` via `borrow`, and returns `Own<T>`
+  once via `take` / `tryTake`, encapsulating `Unmanaged<T>`.
+- **Synthesized signatures mark consuming operations** via `Own<R>` parameters
+  and `Borrow<R>` for borrowed parameters / method receivers.
 
 ### `disown`/`adopt` are the handle-table transitions (2026-08-06)
 
@@ -719,10 +674,9 @@ The revised order, decided with the measurements in Part 5:
 | 1   | First-class WIT imports                                  | now has a type for everything it must bind       |
 | 2…  | Canonical ABI, ownership, component emission, p2 server  | unchanged below                                  |
 
-Stages 0a–0d are **language and stdlib work, done in the self-hosted compiler
-only** — `packages/compiler` is about to be deleted (see
-[bootstrap-retirement.md](./bootstrap-retirement.md)), so new portable tests
-for these carry `@skip: bootstrap`.
+Stages 0a–0d are **language and stdlib work** (all landed; the TypeScript
+bootstrap compiler was subsequently retired — see
+[bootstrap-retirement.md](../bootstrap-retirement.md)).
 
 Stage 0d deliberately ships `Disposable` _before_ the full ownership model of
 stage 5. Resources get a `final class` wrapping the handle plus the Part 6
@@ -804,21 +758,16 @@ on its own.
    `cabi_realloc` (build on the existing `FreeListAllocator` in
    `stdlib/zena/memory.zena`), post-return, and resource tables with the Part 6
    state flag in every generated wrapper.
-5. **Ownership** — [ownership.md](./ownership.md), Track O: the type lattice and
-   drop protocol (O0), `using` (O0.5), the checker flow graph (O1), affine move
-   checking (O2), implicit drop (O3). Independent of stages 1, 2, 4 and 6, and
-   of Track G except for the cancellation drop table. Not a WIT-specific feature
-   — it also settles filesystem.md's descriptors and linear-memory.md's open
-   question 1. **Stage 3 depends only on O0**, which is the whole point of
-   O0's ordering: signatures freeze there.
-6. **Component emission.** Encode the `component-type` custom section from the
-   resolved WIT, export `memory` + `cabi_realloc`, then `wasm-tools component
-new`. Shell out first; a native encoder later if it earns its keep.
-7. **HTTP server end-to-end** under `wasmtime serve`, exporting
-   `wasi:http/handler@0.3.0`. This is the milestone that proves the stages
-   above. (Written as a p2 milestone before the p3-first decision above.)
-8. **p3** — done: the callback ABI and `future`/`stream` over Zena async are
-   what `zena:wasi` is (see [component-emission.md](./component-emission.md)).
+5. **Ownership** — [ownership.md](../ownership.md), Track O (landed): the type
+   lattice and drop protocol, `using`, checker flow graph, affine move
+   checking, implicit drop, and `ResourceCell<T>`.
+6. **Component emission.** Native `BinaryEmitter` component encoding landed
+   ([emission.md](./emission.md)) rather than shelling out to `wasm-tools`.
+7. **HTTP server end-to-end** under `wasmtime serve` / `zena-runtime`, exporting
+   `wasi:http/handler@0.3.0` (landed).
+8. **p3** — done: the callback ABI and `future`/`stream` over Zena async live
+   in `zena:wasi` (see [emission.md](./emission.md) and
+   [async-exports.md](./async-exports.md)).
 
 ### Part 8a: `Result` as an inline union, measured against real WIT
 
@@ -874,7 +823,7 @@ So adopting this representation implies one of:
 This is a language question, not a WIT one, but it lands before `Result` is
 usable for anything that inspects the error — which is most of WASI, given
 `result<_, error-code>` is the single most common form.
-[result-option.md](./result-option.md) takes the question up in full — the
+[result-option.md](../result-option.md) takes the question up in full — the
 cross-language precedent (Rust, Swift, Zig), why the boolean tag stays in the
 representation, an else-binding design sketch, and the proposed `??` /
 error-forwarding sugar. Short version: `match` (below) remains the required
@@ -914,43 +863,16 @@ and `LiteralPattern` already exist (ast.zena), and literal-driven arm selection
 is what `if (let (true, v) = …)` already does — the work is wiring `match` to
 inline tuple unions, not new pattern machinery.
 
-**OPEN — pick one before bindgen materialises `result`:**
-
-- **(a) Two representations.** Inline in return position, boxed when nested or
-  stored. Cheapest for the common path, but `Result<T, E>` is then not one type,
-  and a WIT-derived signature's representation depends on where it appears.
-- **(b) Let inline tuples nest and be stored.** A language change well beyond
-  WIT, and it partly defeats the point: something stored has to live somewhere.
-- **(c) Box only at the WIT boundary.** Keep the inline union as _the_ Zena
-  `Result`, and have bindgen introduce an explicit boxed carrier for the nested
-  cases (a `Future<Result<…>>` wrapper class). Keeps the language unchanged and
-  confines the cost to the 12%.
-
-Recommendation: **(c)**. It leaves `Result` a single honest type, and every
-nested case is already behind a `future`/`option`/`stream` that has to be a real
-object anyway.
+**Resolved (#495 / stored `Result`):** `Result<T, E>` now works both as an
+inline multi-value union in return position and as a stored `Result<T, E>`
+inside `Future`, `Option`, records, and other nested positions, with `match`
+narrowing on tuple arms.
 
 ### Relationship to the plan of record
 
-[implementation-plan.md](./implementation-plan.md) sequences the language arc
-and puts **generators/async first** (Track G), with async's prerequisite being
-G1, the split pass. This document describes a **Track W** that runs alongside
-it. Stages 1–4 and 6–7 touch bindgen, the ABI, and emission — not ZIR, not the
-suspension transform, not the record/equality arc. Nothing in Track G blocks
-them and they block nothing in Track G.
-
-Stage 5 (ownership) is the one exception: it is a genuine language expansion, so
-it lands self-hosted-only under implementation-plan.md's rule 2, and it touches
-the checker and the front end. It is still largely independent of Track G — the
-scope-exit release shares `try`/`finally`'s lowering, which exists today and
-owes nothing to the split pass. The single real coupling is who drops resources held
-in a cancelled task's state machine, which needs G1.
-
-The tracks converge at stage 8. Note that implementation-plan.md puts JSPI
-ahead of the WASI P3 callback ABI as the first async host driver, so p3 HTTP is
-downstream of _both_ Track W stages 1–7 and Track G's second host driver. That
-is a further argument for taking p2 first: it is the only HTTP milestone
-reachable on Track W alone.
+[implementation-plan.md](../implementation-plan.md) sequences the language arc
+(Track G async/streams, Track O ownership, and Track W WIT interop/emission —
+all three now landed).
 
 ---
 
@@ -1085,31 +1007,37 @@ canonical-ABI sides that remain unbuilt.
 
 ## Open questions (collected)
 
-1. Resource lifetime — the WIT-facing decisions are settled (Part 6); the
-   cross-cutting ones now live in [ownership.md](./ownership.md).
-2. Named import slots: `#slot` on the specifier vs. manifest-declared slots
+1. ~~Resource lifetime~~ — settled: `resource class` + `Own`/`Borrow`/`Unmanaged`
+   - `ResourceCell<T>` ([ownership.md](../ownership.md), Part 6; only
+     `zenafx:host/*` remains to migrate in #1752).
+2. **Named import slots**: `#slot` on the specifier vs. manifest-declared slots
    (Part 2). Blocks middleware-shaped components either way.
-3. WIT-backed package granularity: per namespace or per WIT package (Part 2).
-4. Does a DCE'd import stay in the emitted world (Part 2)?
-5. `@exports` decorator vs. manifest declaration (Part 3).
-6. `char` and `flags` representations (Part 5).
-7. Do we ever emit components natively, or is `wasm-tools` a permanent
-   dependency (Part 8, stage 6)?
+3. **WIT-backed package granularity**: per namespace or per WIT package (Part 2).
+4. ~~Does a DCE'd import stay in the emitted world?~~ — settled: no, only
+   reached imports are emitted (and `wasm:js/*` prunes per member).
+5. **Explicit export binding**: `@witExport` / decorating `export` statements
+   vs. `library implements` — tracked in [authoring.md](./authoring.md) (#1754,
+   #1755).
+6. **`char` representation** — `flags` is implemented (`distinct type ... = u32`);
+   `char` and bare `future` remain deferred.
+7. ~~Native component emission vs. `wasm-tools`~~ — settled: emitted natively
+   in `BinaryEmitter` ([emission.md](./emission.md)).
 
 ## Related
 
-- [wit-parser.md](./wit-parser.md) — the parser (done)
-- [wasi.md](./wasi.md) — earlier, now partly superseded sketch
-- [console-wasi-strategy.md](./console-wasi-strategy.md) — componentization pipeline
-- [capabilities.md](./capabilities.md) — capability values; reconciled in Part 2
-- [ownership.md](./ownership.md) — the unified resource-management plan (Part 6)
-- [filesystem.md](./filesystem.md) — the original `Disposable`/`using` sketch
-- [exceptions.md](./exceptions.md) — `try`/`finally`, whose lowering `using` shares
-- [concurrency.md](./concurrency.md) — async/CPS (prerequisite for p3 only), and
-  `isolated<T>`/`frozen<T>`/`borrow`, the ownership machinery affine types
-  would share (Part 6)
-- [implementation-plan.md](./implementation-plan.md) — plan of record; this doc
-  is an orthogonal track (Part 8)
-- [linear-memory.md](./linear-memory.md) — `zena:memory`, and the same `using`
-  proposal reached independently (Part 6)
-- [package-manifest.md](./package-manifest.md) — specifier and resolution machinery
+- [README.md](./README.md) — overview of Component Model design docs
+- [emission.md](./emission.md) — native binary component emission and layout
+- [async-exports.md](./async-exports.md) — concurrent async exports and task driver
+- [authoring.md](./authoring.md) — WIT-first vs. Zena-first authoring, explicit exports, wrapper reduction
+- [targets.md](../targets.md) — five compilation targets and capability flags
+- [wit-parser.md](../wit-parser.md) — WIT lexer, parser, resolver, and component type encoder
+- [wasi.md](../wasi.md) — earlier, largely superseded sketch
+- [console-wasi-strategy.md](../console-wasi-strategy.md) — earlier componentization sketch
+- [capabilities.md](../capabilities.md) — capability values; reconciled in Part 2
+- [ownership.md](../ownership.md) — unified resource-management model (Part 6)
+- [filesystem.md](../filesystem.md) — filesystem design
+- [exceptions.md](../exceptions.md) — `try`/`finally`, whose lowering scope-exit release shares
+- [concurrency.md](../concurrency.md) — async/CPS and `isolated<T>`/`frozen<T>`/`borrow`
+- [implementation-plan.md](../implementation-plan.md) — language implementation plan
+- [linear-memory.md](../linear-memory.md) — `zena:memory`
+- [package-manifest.md](../package-manifest.md) — specifier and resolution machinery

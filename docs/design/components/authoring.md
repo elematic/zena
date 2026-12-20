@@ -4,11 +4,10 @@
 
 - **Status**: Proposed
 - **Umbrella issue**: [#1750](https://github.com/elematic/zena/issues/1750)
-- **Related**: [component-model.md](./component-model.md),
-  [component-emission.md](./component-emission.md),
-  [component-async-exports.md](./component-async-exports.md),
-  [ownership.md](./ownership.md),
-  [records-and-tuples.md](./records-and-tuples.md),
+- **Related**: [README.md](./README.md), [wit-interop.md](./wit-interop.md),
+  [emission.md](./emission.md), [async-exports.md](./async-exports.md),
+  [targets.md](../targets.md), [ownership.md](../ownership.md),
+  [records-and-tuples.md](../records-and-tuples.md),
   [#1749](https://github.com/elematic/zena/issues/1749),
   [#191](https://github.com/elematic/zena/issues/191),
   [#140](https://github.com/elematic/zena/issues/140),
@@ -36,9 +35,9 @@ standalone libraries, four gaps have surfaced:
    mismatch errors surface inside generated `.component-entry.zena` wrappers
    instead of on the user's declaration.
 4. **Wrapper and legacy-codegen overhead.** Imported WIT handles currently
-   allocate one to three WasmGC wrapper structs per wire `i32` handle, and user
-   WIT packages outside a hardcoded 9-interface allowlist still receive legacy
-   `Disposable` classes instead of `resource class`es.
+   allocate one to three WasmGC wrapper structs per wire `i32` handle, and
+   `zenafx:host/*` still remains temporarily on the legacy `Disposable` import
+   path while `packages/zenafx-ui` migrates (#1752).
 
 This document specifies the authoring workflows, the explicit export mechanism,
 the type restrictions at component boundaries, and the plan to reduce wrapper
@@ -281,7 +280,7 @@ nominal — synthesized and Zena-first `record`s map to nominal `value class`es
 To keep construction lightweight for records with many or optional fields
 without giving up nominality, synthesized and exported WIT record classes can
 opt into Zena's builder syntax (`FrameEvent { frame: 1, elapsedMs: 16.5 }`,
-specified in [declarative.md](./declarative.md)).
+specified in [declarative.md](../declarative.md)).
 
 ---
 
@@ -318,24 +317,24 @@ i32`, per HTTP response).
    private `#witGetFoo()`/`#witSetFoo()` method, and Zena property `get`/`set`
    forwarding to the private method.
 5. **Exported resource machinery.** Every exported WIT resource emits a
-   representation table (`Array<T | null>` + free list), per-member wrapper
-   functions, IR lift/run adapters, a destructor shim core module, a fixup core
-   module, and a nested component section (required by the Component Model
-   binary spec for resource name context).
+   `ResourceTable<R>` (`zena:wasi`, backed by `ResourceCell<R>`), per-member
+   wrapper functions, IR lift/run adapters, a destructor shim core module, a
+   fixup core module, and a nested component section (required by the Component
+   Model binary spec for resource name context).
 
 ### Reduction roadmap
 
-1. **Default all imported WIT resources to `resource class`.** Flip
-   `ownedResourceSpecifiers` from an allowlist to default-on, migrate the
-   remaining unmigrated repo interfaces (`wasi:sockets`, `wasi:cli/terminal-*`,
-   `zenafx:*`), and delete the legacy `Disposable` + `#dropped` + `[markMoved]`
-   synthesis path.
-2. **Immediate wrapper trims (no language changes).**
+1. **Remove the legacy `Disposable` WIT import path (#1752).** Default
+   `resource class` synthesis is now enabled for all imported WIT interfaces
+   except `zenafx:host/*`; migrating `packages/zenafx-ui`'s `Node` handles
+   lets us delete the legacy `Disposable` + `#dropped` + `[markMoved]`
+   synthesis path completely.
+2. **Immediate wrapper trims (#1757, no language changes).**
    - Inline raw calls directly in synthesized Zena `get`/`set` bodies in
      `wit-module-synth.zena`, removing `#witGetFoo()`/`#witSetFoo()`.
    - Collapse `TransportResponse` in `zena:http` by virtualizing
      `ClientResponse` directly per target (3 `resource class` layers down to 2).
-3. **Unboxed imported WIT handles and zero-cost resource wrappers (exploratory).**
+3. **Unboxed imported WIT handles and zero-cost resource wrappers (#1756, exploratory).**
    - Evaluate whether imported WIT handles can avoid the Layer 1 GC struct
      allocation without compromising ownership soundness. Without a heap box to
      carry `#state: i32`, an unboxed resource either keeps a box whenever
@@ -350,12 +349,8 @@ i32`, per HTTP response).
      forwarding `Own`/`Borrow`/`Unmanaged` and `Resource` identity with zero
      fields and zero allocation to eliminate Layer 2 allocations on pure
      API-adaptation wrappers like `zena:fs` `Descriptor`.
-4. **Design document consolidation.** Move the Component Model design documents
-   (`component-model.md`, `component-emission.md`,
-   `component-async-exports.md`, and this document) into a dedicated folder
-   (such as `docs/design/components/`), update and deduplicate stale sections,
-   divide responsibilities clearly, and evaluate merging overlapping documents
-   into a single reference document.
+4. **Design document consolidation (#1753 — done).** Component Model design
+   documents now live in `docs/design/components/` ([README.md](./README.md)).
 5. **WasmGC Canonical ABI tracking.** Track
    [component-model#525](https://github.com/WebAssembly/component-model/issues/525)
    (WasmGC in the Canonical ABI) and browser `wasm:js/callbacks` evolution.

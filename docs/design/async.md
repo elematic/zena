@@ -325,7 +325,7 @@ under plain `wasmtime --invoke main` today.
 host. That host became a component host on 2026-09-28, the preview 1
 clock in `time/wasi.zena` was deleted, and the timer on every component
 target is the p3 clock described in
-[component-emission.md](./component-emission.md), Part 5. The level's
+[components/emission.md](./components/emission.md), Part 5. The level's
 reasoning about where timers live still applies.)
 
 `sleep(ms)`/timeouts need a clock and a way to park. WASI preview 1
@@ -375,7 +375,7 @@ no `Parker`, and reaches `time/queue.zena` not at all. `Clock.waitNs`'s
 `false` arm therefore has no implementation in the tree today — the only
 `Clock` is `WasiClock`, which always returns `true`. The arm is kept
 because it is what a p3 clock wants
-([component-emission.md](component-emission.md)), not because anything
+([components/emission.md](./components/emission.md)), not because anything
 uses it now. See
 [async-runtime-shape.md](async-runtime-shape.md), "Parking".
 
@@ -477,7 +477,7 @@ when the timer fires.
 The `Clock` interface, the timer queue, `Parker`, `blockOn`, and
 `runFuture` were all subsequently retired: the preview 1 clock was
 removed on 2026-09-28 when the zena command's host became a component
-host ([component-emission.md](./component-emission.md), open question
+host ([components/emission.md](./components/emission.md), open question
 2), the timer queue was deleted once `time/component.zena` forwarded
 directly to `monotonic-clock.wait-for`, and `blockOn`, `Parker`, and
 `runFuture` were removed once `zena:fs`, `CompilerHost`, `async main`,

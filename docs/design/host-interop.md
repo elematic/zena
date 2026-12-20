@@ -854,7 +854,7 @@ is JavaScript, so it exists only on the JS-hosted targets.
 This layer is JS-host-only by construction: `anyref`/`externref` have
 no Component Model representation, so a component cannot declare them
 in a world or have an adapter stub them (see the `zena:error-stack`
-module header and [component-emission.md](component-emission.md), Part
+module header and [components/emission.md](./components/emission.md), Part
 2). The component target keeps typed `wasi:http`-style bindings. This
 is another reason typed stdlib modules stay the public surface — a
 module like `zena:fetch` can back its API with this layer on the JS
@@ -956,7 +956,7 @@ This adds complexity for a GC-native language. The JS host kept its own
 `console` imports. The zena command's host did use preview 1 for a time,
 through `zena:fs`, `zena:cli` and a `wasi_write_string` intrinsic; all of
 that was replaced by WASI 0.3 through components on 2026-09-28
-([component-emission.md](./component-emission.md)), and preview 1 no
+([components/emission.md](./components/emission.md)), and preview 1 no
 longer appears anywhere in the repository.
 
 ## Next Steps (Completed)

@@ -1,8 +1,7 @@
 # Async exports: the service world
 
 - **Status**: Implemented (steps 1–15 landed; exported resources migrated to `resource class` in #1749)
-- **Depends on**: the WIT interop stack through futures and streams
-  (component-emission.md C6), the async-import driver (`zena:wasi`)
+- **Depends on**: WIT interop ([wit-interop.md](./wit-interop.md)), component emission ([emission.md](./emission.md) C6), and the async driver (`zena:wasi`)
 
 `wasi:http@0.3.0`'s service world is one export:
 
@@ -14,22 +13,23 @@ world service {
 ```
 
 The host calls `handle` zero or more times, possibly concurrently.
-Everything the import side built — marshaling, resources, streams,
-futures, the driver — is one-directional today: the program is the
-caller, the host the callee, and there is exactly one guest task, the
-lifted entry. Exporting an async function inverts the direction and
-multiplies the tasks, and those are separate problems.
+Before this work, the import side — marshaling, resources, streams,
+futures, and the driver — was one-directional: the program was the
+caller, the host the callee, and there was one guest task (the lifted
+entry). Exporting an async function inverts the direction and
+multiplies the tasks; those are separate problems, solved in Parts 1
+and 2 below.
 
 ## Part 1: The marshaling mirror
 
 An exported `handle` receives what an imported `send` passes, so every
 conversion runs in the opposite direction:
 
-| position           | import side (built)              | export side (needed)           |
+| position           | import side                      | export side                    |
 | ------------------ | -------------------------------- | ------------------------------ |
 | parameter          | lower (Zena value → wire)        | lift (wire → Zena value)       |
 | result             | lift from the return area        | lower through `task.return`    |
-| resource parameter | pass handle, mark moved          | wrap received handle           |
+| resource parameter | pass handle, disown              | wrap received handle / borrow  |
 | stream/future      | `lowerByteStream`/`lowerFutureK` | `liftByteStream`/`liftFutureK` |
 
 None of that is new machinery — `wit-module-synth` already generates
@@ -164,7 +164,7 @@ the drivers rather than public surface.
 
 ### The task registry
 
-`zena:component-async` keeps a context per task (landed):
+`zena:wasi` keeps a context per task (landed):
 
 ```zena
 final class TaskContext {

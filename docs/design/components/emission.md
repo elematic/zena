@@ -2,35 +2,25 @@
 
 ## Status
 
-- **Status**: C3 is implemented. `--target component` emits
-  components; `zena:time`'s `sleep` is a p3 timer on that target, a
-  300 ms sleep costing 310 ms of wall time and 20 ms of CPU; `string`
-  crosses an export in both directions (`greet("world")` →
-  `"hello, world"`); the WIT type encoder round-trips through
-  `wasm-tools component wit` and drives every imported interface's
-  types; a memory-using program gets the two-core-module shape of 1.3;
-  and **a component prints** — `zena:console` over `wasi:cli@0.3.0`
-  stdio, the write's lowering carrying the canonical memory options —
-  and a
-  program can declare its own world with `--wit`/`--world`, which
-  emission then follows and disagreements with which are compile
-  errors. C4 is implemented too (2026-09-28): `zena:fs` and `zena:cli`
-  are written over `wasi:filesystem@0.3.0` and `wasi:cli@0.3.0`, the
-  `zena-component` target is a component for the zena command's host, that
-  host runs components (and core modules with no imports, for
-  `freestanding` builds and hand-written benchmarks), and WASI
-  preview 1 is gone from the repository. Every load-bearing claim of Part 1 was verified against
-  `wasm-tools 1.252.0` / `wasmtime 46.0.0` on 2026-08-08; the
-  corrections that building it turned up are marked **Correction**
-  below.
+- **Status**: Implemented (C0–C6 landed). `--target component` and
+  `--target zena-component` emit WebAssembly components natively from
+  `BinaryEmitter`; the WIT type encoder drives every imported and exported
+  interface; `--wit`/`--world` declare and check a component's world;
+  memory-using programs get the two-core-module layout of 1.3; `zena:wasi`
+  provides canonical ABI staging, async subtask/waitable driving, `stream<T>`
+  (`u8` and typed), `future<T>`, and `ResourceTable<T>`; `zena:console`,
+  `zena:fs`, `zena:cli`, `zena:time`, `zena:random`, `zena:fetch`, and
+  `zena:http` run over WASI 0.3; and WASI preview 1 is gone from the
+  repository. Each claim in Part 1 was verified against `wasm-tools 1.252.0` /
+  `wasmtime 46.0.0`; corrections turned up during implementation are marked
+  **Correction** below.
 - **Scope**: how Zena emits WebAssembly components from its own backend,
-  what the `--target` surface should be, and how p3's async timers land
-- **Relationship to [component-model.md](./component-model.md)**: that
-  document designs _WIT interop_ (formerly "bindgen") — WIT-typed
-  modules the checker sees, and compiler-synthesized marshaling for
-  rich types. This one covers **emission**, which is stage 6 there.
-  Emission was independent of interop and landed first; interop is now
-  the next track, ahead of C4 (see the plan's tail).
+  core module layout, canonical ABI lifting/lowering, and async timers/entry.
+- **Related**: [README.md](./README.md), [wit-interop.md](./wit-interop.md)
+  (WIT-typed modules, type mapping, resources, browser conventions),
+  [async-exports.md](./async-exports.md) (concurrent async exports),
+  [authoring.md](./authoring.md) (authoring workflows and boundary rules), and
+  [targets.md](../targets.md) (authoritative five-target matrix).
 
 ---
 
@@ -52,10 +42,10 @@ a distinct job (Part 4).
 WASI Preview 3 is reachable only through a component. A core module can
 import `wasi_snapshot_preview1` and nothing later: wasmtime rejects a p3
 import in a core module outright (1.9). There is no p3 core-module form
-to choose between, so the component target _is_ the WASI target. What a
-target names is the host, with the output form following from it, which
-puts the set at four: `js`, `zena-component`, `freestanding` and `component`
-(Part 3).
+to choose between, so the component target _is_ the WASI target. Zena's
+five compilation targets (`core`, `js`, `zena-js`, `component`,
+`zena-component`) and their capability flags are defined in
+[targets.md](../targets.md) (summarized in Part 3 below).
 
 The immediate prize is non-blocking timers. p1 can read a clock but can
 only wait by blocking. p3's `wait-for`, lowered async, returns
@@ -578,7 +568,7 @@ internal error: entered unreachable code
 
 `--adapt` is for WASI-adapter-shaped modules only. A world declaring an
 import the core module never uses hits the same panic, which settles
-open question 4 in component-model.md: a dead-code-eliminated import must
+open question 4 in wit-interop.md: a dead-code-eliminated import must
 not stay in the emitted world. Both stop mattering once we emit
 components ourselves.
 
@@ -706,48 +696,37 @@ it.**
 String encoding is different: it varies _within_ a target, and it is the
 one that deserves its own flag.
 
-### Recommendation
+### Targets summary (see [targets.md](../targets.md))
+
+The original target proposal in this document named four targets (`js`,
+`zena`, `freestanding`, `component`). Zena has since standardized on **five
+capability-flag targets** in `packages/compiler/src/lib/targets.zena` — see
+[targets.md](../targets.md) for the authoritative matrix and `TargetFeatures`
+flags:
 
 ```
---target  js | zena | freestanding | component
+--target  core | js | zena-js | component | zena-component
 ```
 
-| Target           | Output      | Imports                                                                              |
-| ---------------- | ----------- | ------------------------------------------------------------------------------------ |
-| `js`             | core module | `@zena-lang/runtime` — `console.*`, `time.*`, `env.*`; later JS string builtins      |
-| `zena-component` | component   | WASI 0.3, plus `zena:host@1.0.0`: stack traces, process spawning, running components |
-| `freestanding`   | core module | none beyond what the program declares with `@external`                               |
-| `component`      | component   | WIT interfaces: WASI 0.3 and application worlds                                      |
+| Target           | Output      | Imports / Host                                                                         |
+| ---------------- | ----------- | -------------------------------------------------------------------------------------- |
+| `core`           | core module | none beyond explicit `@external` declarations (replaces `freestanding`)                |
+| `js`             | core module | JS String Builtins (`wasm:js-string`)                                                  |
+| `zena-js`        | core module | JS String Builtins + `@zena-lang/runtime` (`console`, `time`, `env`, `js`, `web`)      |
+| `component`      | component   | WIT interfaces: WASI 0.3 and application worlds (including browser `wasm:js/*`)        |
+| `zena-component` | component   | WASI 0.3 + `zena:host@1.0.0` (`zena-runtime`: stack traces, process, wasm, extensions) |
 
-This is the set as of 2026-09-28. The `zena` row was "core module,
-WASI p1 plus the private `env.*` and `zena_process`" until then; open
-question 2 below records the change. `host` is still accepted as a
-legacy spelling of `js` (`lib/targets.zena`); the `wasi` spelling, which
-named the p1 stdlib entries, is gone with them.
+Key decisions that remain unchanged from this design:
 
-Four points this settles:
-
-- **No portable `wasip1` or `wasip2` target.** Zena has no users to keep
-  on an older preview, so a portable p1 target would be a second
-  supported surface bought with nothing. p1 stayed for a while as
-  `zena`'s private business, supplied by the Rust embedder through
-  `wasmtime-wasi`, and was deleted once that host ran components: the
-  p1 standard library (`fs.zena`, `cli.zena`, `console/wasi.zena`,
-  `time/wasi.zena`, `process/wasi.zena`, `wasm/wasi.zena`) is gone, and
-  `zena:fs` and `zena:cli` are the 0.3 implementations on every target
-  that has them.
-- **A core-module host is not the same as a JS host**, and neither is
-  the same as no host. They differ in their whole import set, which is
-  exactly what a target is.
-- **The name is `freestanding`, not `core`.** Three of the four targets
-  emit core modules, so `core` would name the axis that does not
-  distinguish them. `freestanding` is the term of art for a target that
-  assumes no runtime beneath it.
-- **No `--emit` flag.** Output form follows from the target, so the flag
-  an earlier draft proposed is unnecessary. That draft also argued
-  against naming a target `component` on the grounds that it would be
-  ambiguous about which preview it meant. Dropping p1 and p2 as portable
-  targets removes the ambiguity and the argument with it.
+- **No portable `wasip1` or `wasip2` target.** The p1 standard library
+  (`fs.zena`, `cli.zena`, `console/wasi.zena`, `time/wasi.zena`,
+  `process/wasi.zena`, `wasm/wasi.zena`) was deleted once `zena-runtime` ran
+  components; `zena:fs`, `zena:cli`, and `zena:console` use WASI 0.3.
+- **No `--emit` flag.** Output form (core module vs. component) follows from
+  the target's `component` capability flag (`targetEmitsComponent`).
+- **`console` in the prelude.** Enabled on targets with `targetHasWasi`
+  (`component`, `zena-component`) or `targetUsesZenaJsHost` (`zena-js`), and
+  omitted on `core` and `js` so `core` stays structurally zero-import.
 
 The remaining flags concern the world, not the target:
 
@@ -804,7 +783,7 @@ pinned corpus by `dev/vendor-wasi-wit.js` and checked against it by the
 stdlib's tests); a document that declares one of those packages itself
 is taken to be self-contained, and the vendored copies stay out.
 
-### The freestanding target
+### The `core` (formerly `freestanding`) target
 
 A module for a host that provides nothing: an embedder that instantiates
 Zena, calls an export, and offers no imports at all. Its import list
@@ -925,7 +904,7 @@ different jobs share the name:
 - **Type encoding** — resolved WIT → component type section. Needed as
   soon as an import is more than flat scalars. Produces bytes.
 - **Bindgen** — WIT → Zena symbols a program can `import`, with
-  marshaling glue. That is component-model.md's design, and it is not
+  marshaling glue. That is wit-interop.md's design, and it is not
   needed to emit a component.
 
 C1 hand-writes the few type encodings it needs — for clocks, which are
@@ -1072,7 +1051,7 @@ about 60% of it map code. `binary-size_test.zena` holds it to a budget
 
 This is a new async **host driver**, in the same sense as the JS push
 driver, rather than new async semantics. It sits alongside
-[concurrency.md](./concurrency.md)'s Track G, and looks easier than the
+[concurrency.md](../concurrency.md)'s Track G, and looks easier than the
 JSPI driver the implementation plan currently sequences first, because
 the push shape already matches.
 
@@ -1111,7 +1090,7 @@ as JS. Tested as 1.7 was, asserting wall time against CPU time: 310 ms
 wall, 20 ms CPU, for a 300 ms sleep.
 
 Five builtins rather than four — `waitable-set.drop` joins the list, per
-the corrections in 1.7. The callback is `zena:component-async`'s own
+the corrections in 1.7. The callback is `zena:wasi`'s own
 `componentResume`, exported and named by the lift, rather than
 synthesized: it has to reach the subtask registry and the microtask
 queue, which is Zena code. What the compiler does synthesize is the
@@ -1120,7 +1099,8 @@ library can name a program's `main`.
 
 (The driver originally lived in `time/p3.zena`, with room for exactly
 one subtask — the timer queue parks on its earliest deadline. The WIT
-interop work generalized it into `zena:component-async`, a registry of
+interop work generalized it into `zena:wasi` — originally
+`zena:component-async` — a registry of
 any number of in-flight subtasks: `awaitPacked` turns an async-lowered
 import's packed result into a `Future<void>`, and the clock became its
 first client. The driver's entry points root only when `awaitPacked` is
@@ -1170,7 +1150,8 @@ component — which is how this shipped, and what made it separable.
 lift and lower now name one owner, and the program module no longer
 exports `cabi_realloc` or `memory` at all.)
 
-The marshaling is `zena:component-abi`, a standard library module: a
+The marshaling lives in `zena:wasi` (`wasi/abi.zena`, originally
+`zena:component-abi`): a standard library module providing a
 `realloc` over `zena:memory`'s free list, the two string
 conversions, and a `postReturn` that frees what a result allocated.
 Written in Zena for the reason the p3 callback is — allocating and
@@ -1201,7 +1182,7 @@ Two things it settles that the plan above did not say:
   the exception tag to `$stringCreate` for reasons nothing records —
   worth untangling, and not here.
 
-#### C3.2 — the WIT type encoder. **Encoder done; compiler wiring open.**
+#### C3.2 — the WIT type encoder. **Done.**
 
 Instance types, resources, `own`/`borrow`, records, variants, results,
 lists, `alias outer`, driven from `packages/wit-parser`'s resolved AST
@@ -1329,12 +1310,9 @@ the standard library already says allocation and copying well. The
 stream handles are fetched once and kept; dropping an `own` handle
 waits on the `resource.drop` builtin, which nothing here needs yet.
 
-One deliberate asymmetry: `console` is _importable_ on the component
-target, not a prelude binding. A prelude module loads with the entry
-and would shift symbol ids for every component build, breaking "the
-component embeds the same core module a hostless build emits" for
-programs that never print — the ordered-`globalDeclarations` fix is
-what would let it join the prelude.
+`console` is in the standard prelude on component targets (`targetHasWasi` in
+`packages/compiler/src/lib/targets.zena`) and dead-code-eliminated when unused,
+keeping empty components free of stdio imports.
 
 **Correction** (wit-parser): a bare `use error.{...}` inside a nested
 package fails to resolve ("interface not found in package") — the
@@ -1350,7 +1328,7 @@ rather than hand-marshaled. **p2 is skipped outright** (decided
 stalled the host cannot re-enter through the async callback, so timers
 and every task freeze — an async-first language cannot ship APIs that
 stop its own event loop. `wasmtime 46 -S p3=y` serves the complete 0.3
-surface (probed; see component-model.md's sequencing section), so
+surface (probed; see wit-interop.md's sequencing section), so
 nothing waits on the host.
 
 What was built (2026-09-28):
@@ -1359,9 +1337,9 @@ What was built (2026-09-28):
   `zena:cli` over the modules the compiler synthesizes from the vendored
   WIT. They initially kept the synchronous API over `blockOn`, switched
   to asynchronous functions alongside `*Sync` twins on 2026-10-16
-  ([async-fs-cli.md](./async-fs-cli.md)), and dropped the `*Sync` forms
+  ([async-fs-cli.md](../async-fs-cli.md)), and dropped the `*Sync` forms
   and `blockOn` once `CompilerHost` and the CLI tools became
-  asynchronous ([async-compiler.md](./async-compiler.md)).
+  asynchronous ([async-compiler.md](../async-compiler.md)).
 - The zena command's host is a component host. Its own interfaces are
   declared in `packages/stdlib/zena/host-wit/host.wit` (package
   `zena:host@1.0.0`): `stack-trace` with `capture`, `process` with
@@ -1379,21 +1357,21 @@ What was built (2026-09-28):
   `fd_write` scaffolding and the Rust host's `env.*`, `zena_process`
   and `zena_wasm` imports were deleted.
 
-### C5 — WIT interop, per component-model.md. Months. **Ahead of C4.**
+### C5 — WIT interop, per [wit-interop.md](./wit-interop.md). **Done.**
 
 Formerly "bindgen", renamed because nothing is generated: the compiler
 imports WIT natively — synthesized module symbols for the checker,
-synthesized marshaling adapters in codegen. Its stage 0a–0d
-prerequisites (`Result`, narrow ints, `FixedArray<u8>`, `Disposable`)
-have all landed, several through Track O and the emission work.
+synthesized marshaling adapters in codegen. Its prerequisites
+(`Result`, narrow ints, `FixedArray<u8>`, `Disposable`, `resource class`)
+have all landed.
 
 The `async` slice is built, for functions without results: the timer's
-one-subtask driver became `zena:component-async` (a registry —
-`awaitPacked` maps the packed lowering result to a `Future<void>`,
-resolved by the shared callback), and a synthesized WIT module renders
-an async function as the raw async-lowered declaration plus a wrapper
-over `awaitPacked`, so what the program imports is an ordinary
-function returning `Future<void>`.
+one-subtask driver became part of `zena:wasi` (originally
+`zena:component-async`; `awaitPacked` maps the packed lowering result to a
+`Future<void>`, resolved by the shared callback), and a synthesized WIT module
+renders an async function as the raw async-lowered declaration plus a wrapper
+over `awaitPacked`, so what the program imports is an ordinary function
+returning `Future<void>`.
 
 The strings-and-lists slice is built too: a synchronous function with
 `string` or `list<u8>` parameters, or a `string`/`list<u8>`/
@@ -1401,7 +1379,7 @@ The strings-and-lists slice is built too: a synchronous function with
 canonically flattened core signature — two `i32`s per staged value, a
 trailing return-area address when the result spills past one core
 value — plus a wrapper that stages arguments through
-`zena:component-abi` before the call, releases them after it, and
+`zena:wasi` (`wasi/abi.zena`) before the call, releases them after it, and
 lifts the spilled result out of linear memory. Two supporting pieces
 came with it: the import encoder now splices WIT-backed packages' real
 source into the derived document (so their instance types are the
@@ -1446,7 +1424,7 @@ own arm's prefix of the shared payload slots, an option leaving its
 slots at zero when none — and a list parameter stages an element
 buffer, writing each element at its canonical stride. Buffers staged
 anywhere in a lowering (a variant arm's string, a list element's
-nested list) register with `zena:component-abi`'s staging arena, and
+nested list) register with `zena:wasi`'s staging arena, and
 the wrapper frees the lot with one `releaseStaged()` after the call —
 per-site release bookkeeping cannot express "the arm that staged may
 not be the arm that ran". Two flat-form limits refuse loudly: variant
@@ -1454,19 +1432,18 @@ payloads that join across core types (the joined slot needs bit-casts
 generated source cannot spell), and parameters spilling past sixteen
 core values.
 
-Resources followed: a WIT `resource` synthesizes as a Disposable
-class owning the imported handle. Methods and statics ride the same
-marshaling machinery as free functions — a method's raw call leads
-with the handle — a WIT constructor becomes `static create`, and a
-bare resource in value position (implicit `own`) wraps the returned
-handle. Disposal is the canonical `resource.drop`, idempotent behind
-a flag until affine checking covers these wrappers; its canon entry's
-immediate is the imported resource's own _nominal_ type, which only
-an alias can name, so the WIT encoder alias-exports it out of the
-imported instance and reports the index alongside its other pieces
-(`canonTypeIndices`). Handles inside aggregates lift and lower like
-any other single-word value, through a module-internal symbol-keyed
-accessor.
+Resources followed: a WIT `resource` synthesizes as a `resource class` owning
+the imported handle (only `zenafx:host/*` remains temporarily on the legacy
+`Disposable` class with a `#dropped` flag, #1752). Methods and statics ride
+the same marshaling machinery as free functions — a method's raw call leads
+with the handle — a WIT constructor becomes `static create`, and a bare
+resource in value position (implicit `own`) wraps the returned handle.
+Disposal is `[Disposable.dispose](this: Own<this>)` calling canonical
+`resource.drop`, whose canon entry's immediate is the imported resource's own
+_nominal_ type, which only an alias can name, so the WIT encoder alias-exports
+it out of the imported instance and reports the index alongside its other
+pieces (`canonTypeIndices`). Handles inside aggregates lift and lower as
+`Unmanaged<R>`, through a module-internal symbol-keyed accessor.
 
 Async results followed, and the mechanism turned out simpler than
 this document had guessed: no subtask-read machinery — the async
@@ -1493,12 +1470,11 @@ result<response, error-code>` over four resources whose bodies are
 async results, in that order, with async _exports_ (the service
 world's handler) after the client side works.
 
-### C6 — p3 streams and futures. Ahead of C4, after the interop async slice.
+### C6 — p3 streams and futures. **Done.**
 
 `stream<T>` and `future<T>`: the canonical builtins join the waitable
 machinery the timers built, and Zena's `Stream<T>` rides the same
-event loop as `Future<T>`. A prerequisite of C4, whose p3 interfaces
-are stream-shaped.
+event loop as `Future<T>`.
 
 **The stdio slice is built**, and it retired the p2 scaffold: the
 encoder emits `stream<T>`/`future<T>` value types, the canon section
@@ -1508,14 +1484,13 @@ continuing the front matter's index space) and the read/write pairs
 carry canonopts — and `zena:console` speaks `wasi:cli@0.3.0`:
 `stream.new` a `stream<u8>`, hand the readable end to
 `write-via-stream`, write on the kept writable end. The stream
-machinery lives in `zena:component-stream` — the guest side of the
-canonical stream protocol, and the module the `Stream<T>` binding
-extends next — so the console holds only its two imports and the kept
-ends. The write is async-lowered (the synchronous form is the
-extension — wasmtime gates it as 🚝) and a BLOCKED write waits _in
-place_ on `component-stream`'s own waitable set via the blocking
-`waitable-set.wait` builtin — separate from the event loop's set, so
-printing needs no event loop, a sync `main` still prints, and a
+machinery lives in `zena:wasi` (`wasi/stream.zena`, originally
+`zena:component-stream`) — the guest side of the canonical stream protocol —
+so the console holds only its two imports and the kept ends. The write is
+async-lowered (the synchronous form is the extension — wasmtime gates it as 🚝)
+and a BLOCKED write waits _in place_ on `wasi/stream.zena`'s own waitable set
+via the blocking `waitable-set.wait` builtin — separate from the event loop's
+set, so printing needs no event loop, a sync `main` still prints, and a
 blocking wait can never swallow an event the loop is owed. The outcome
 future's handle is deliberately left unread (a console cannot report
 stdout's failure to stdout). Typed builtins are declared once —
@@ -1523,14 +1498,14 @@ stdout's failure to stdout). Typed builtins are declared once —
 module needing one another module already declares imports the
 declaration, because a component rejects duplicate core import names.
 
-**The `Stream<u8>` boundary binding is built.** The driver's callback
-dispatches stream and future events beside subtasks: an async copy
-that returned BLOCKED parks its end in a second registry
+**The `Stream<u8>` and typed `Stream<T>` boundary bindings are built.** The
+driver's callback dispatches stream and future events beside subtasks: an
+async copy that returned BLOCKED parks its end in a second registry
 (`awaitWaitable`), and the end's event — carrying the packed
 `(progress << 4) | CopyResult` — resolves the future with the
 payload. A delivered end leaves the waitable set with its event,
 because a join is persistent and a set dropped at exit with members
-still in it traps. On top of that, `zena:component-stream` connects a
+still in it traps. On top of that, `zena:wasi` connects a
 `zena:stream` `Stream<u8>` to a canonical end with a background pump
 per direction: `lowerByteStream` makes a fresh pair, pumps the guest
 stream into the writable end and hands over the readable end — the
@@ -1541,9 +1516,10 @@ directions: a finished source drops the writable end (canonical
 end-of-stream), a host drop closes the guest stream, and a stopped
 guest reader drops the readable end. Synthesized WIT modules bind
 `stream<u8>` in any position — parameters, results, inside aggregates
-— through those two calls, one i32 end-handle on the wire. The
-driver's rooting gate opens for `awaitWaitable` as well as
-`awaitPacked`, so a stream-only program still gets the async entry.
+— through those two calls, one i32 end-handle on the wire, and non-`u8`
+`stream<T>` types via generated per-element-type pumps (`pumpStreamIn` /
+`pumpStreamOut`). The driver's rooting gate opens for `awaitWaitable` as well
+as `awaitPacked`, so a stream-only program still gets the async entry.
 
 **A received stream passed back out is not copied.** `liftByteStream`
 starts its pump on the first read, not when the stream arrives: until
@@ -1583,7 +1559,7 @@ the guest allocates. A `result` payload is a stored `Result` (an
 a plain sync result — is a `void` lane filled by a generated
 `witUnit()`.
 
-Still C6: non-u8 stream elements and the bare `future` (no payload).
+Still open in C6: bare `future` (no payload).
 
 ---
 
@@ -1648,18 +1624,18 @@ Still C6: non-u8 stream elements and the bare `future` (no payload).
    changes `String`'s representation rather than only its encoding at
    the boundary, which argues for separate.
 4. Does the C3 encoder aim directly at `wasi:http/proxy` for `wasmtime
-serve`? The measured p2 numbers in component-model.md — 79% of
+serve`? The measured p2 numbers in wit-interop.md — 79% of
    functions are resource methods — argue for waiting for bindgen.
 
 ## Related
 
-- [component-model.md](./component-model.md) — bindgen and marshaling.
-  This document front-runs its stage 6 and settles its open question 4.
-- [concurrency.md](./concurrency.md) — Track G. Part 5 adds a host driver
-  alongside it, and depends on it only for streams.
-- [console-wasi-strategy.md](./console-wasi-strategy.md) — the original
-  two-step `embed`/`new` sketch, superseded by Part 4.
-- [wit-parser.md](./wit-parser.md) — the parser, which C3 puts on the
-  build path as a type encoder.
+- [README.md](./README.md) — overview of Component Model design docs
+- [wit-interop.md](./wit-interop.md) — WIT-typed modules, type mapping, resources, browser conventions
+- [async-exports.md](./async-exports.md) — concurrent async exports and task driver
+- [authoring.md](./authoring.md) — WIT-first vs. Zena-first authoring, explicit exports, wrapper reduction
+- [targets.md](../targets.md) — five compilation targets and capability flags
+- [concurrency.md](../concurrency.md) — Track G async/streams
+- [console-wasi-strategy.md](../console-wasi-strategy.md) — earlier two-step `embed`/`new` sketch, superseded by Part 4
+- [wit-parser.md](../wit-parser.md) — the parser and component type encoder
 - [component-model#525](https://github.com/WebAssembly/component-model/issues/525)
-  — Wasm GC in the canonical ABI, which would remove the marshaling.
+  — Wasm GC in the canonical ABI, which would remove linear-memory marshaling
