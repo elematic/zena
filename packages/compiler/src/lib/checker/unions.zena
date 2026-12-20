@@ -158,7 +158,7 @@ export function createUnionType(types: Array<Type>, ctx: CheckerContext | null =
     let repr = representationOf(t);
     let baseName: String | null = if (repr is ClassType && repr.isExtension) {
       // A type test cannot tell an extension from its bare primitive.
-      // The annotation already rejects two extensions on the same type.
+      // Two extensions on the same type are reported below.
       let underlying = representationOf(repr, true);
       if (isPrimitiveRepresentation(underlying)) {
         primitiveExtension = t;
@@ -229,10 +229,46 @@ export function createUnionType(types: Array<Type>, ctx: CheckerContext | null =
     };
     ctx.errorOnceAt(message, DiagnosticCode.TypeMismatch, loc);
   } else {
+    // Narrowing and record spreads join types with no location, so an
+    // error there could not point at the code.
+    if (loc != null) {
+      checkExtensionUnionMembers(ctx, deduped, loc);
+    }
     checkTupleUnionMembers(ctx, deduped, loc);
   }
 
   return ctx.interner.union(deduped);
+}
+
+/**
+ * Report each pair of extension classes on the same type in a union,
+ * such as `Meters | Feet` with both on `i32`. Both are an `i32` at run
+ * time, so a type test cannot tell them apart. A written union is also
+ * checked before a subclass folds into its superclass, so
+ * `RootedPath | RootedFilePath` is reported too.
+ */
+export function checkExtensionUnionMembers(ctx: CheckerContext, members: Array<Type>,
+    loc: SourceLocation | null): void {
+  let extensions = new Array<Type>();
+  let bases = new Array<Type>();
+  for (let member in members) {
+    let repr = representationOf(member);
+    if (repr is ClassType && repr.isExtension) {
+      let base = representationOf(repr, true);
+      for (var i = 0; i < bases.length; i += 1) {
+        if (isAssignableTo(ctx, bases[i], base) && isAssignableTo(ctx, base, bases[i])) {
+          ctx.errorOnceAt(
+            "Union types cannot contain multiple extension types on the same underlying type: " +
+            `'${typeToString(extensions[i])}' and '${typeToString(member)}'.`,
+            DiagnosticCode.TypeMismatch,
+            loc
+          );
+        }
+      }
+      extensions.push(member);
+      bases.push(base);
+    }
+  }
 }
 
 /**

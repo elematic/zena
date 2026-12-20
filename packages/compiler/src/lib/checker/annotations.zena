@@ -27,8 +27,7 @@ import {
   rejectAffineStructuralMember, rejectConcreteSecondClassStorage,
   rejectSecondClassStorage
 } from './ownership.zena';
-import { isAssignableTo } from './relations.zena';
-import { createUnionType } from './unions.zena';
+import { checkExtensionUnionMembers, createUnionType } from './unions.zena';
 
 /**
  * Maximum alias hops `isInlineType` and `inlineFormOf` will follow. Aliases
@@ -1014,48 +1013,7 @@ function resolveTypeAnnotationInner(ctx: CheckerContext, ann: TypeAnnotation): T
     }
     ctx.resourceMentionOk = false;
 
-    // Check for multiple extension types on the same underlying type.
-    var ei = 0;
-    while (ei < resolved.length) {
-      var ext1: ClassType | null = null;
-      let ct = resolved[ei];
-      if (ct is ClassType) {
-        if (ct.isExtension && ct.onType != null) {
-          ext1 = ct;
-        }
-      }
-      
-      if (ext1 != null) {
-        var ej = ei + 1;
-        while (ej < resolved.length) {
-          var ext2: ClassType | null = null;
-          let ct = resolved[ej];
-          if (ct is ClassType) {
-            if (ct.isExtension && ct.onType != null) {
-              ext2 = ct;
-            }
-          }
-          
-          if (ext2 != null && ext1 != null) {
-            let onType1 = ext1.onType;
-            let onType2 = ext2.onType;
-            if (onType1 != null && onType2 != null) {
-              if (isAssignableTo(ctx, onType1, onType2) && isAssignableTo(ctx, onType2, onType1)) {
-                ctx.error(
-                  "Union types cannot contain multiple extension types on the same underlying type: '" +
-                  typeToString(ext1) + "' and '" + typeToString(ext2) + "'.",
-                  DiagnosticCode.TypeMismatch,
-                  ann.loc
-                );
-              }
-            }
-          }
-          ej += 1;
-        }
-      }
-      ei += 1;
-    }
-
+    checkExtensionUnionMembers(ctx, resolved, ann.loc);
     createUnionType(resolved, ctx, ann.loc)
   }
   case NullableTypeAnnotation {typeAnnotation}: {
