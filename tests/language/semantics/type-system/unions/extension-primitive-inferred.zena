@@ -1,0 +1,43 @@
+// @mode: check
+// Additional union checks for extension classes on primitives:
+// inferred unions of two extensions on the same primitive, reverse
+// member orders, chained extensions, distinct aliases over extensions,
+// generic extensions on unconstrained type parameters, and extensions
+// on reference classes.
+
+extension class Meters on i32 {}
+extension class Feet on i32 {}
+extension class SubMeters on Meters {}
+distinct type Distance = Meters;
+
+extension class Wrap<T> on T {}
+
+final class Box(value: i32)
+extension class BoxExt on Box {}
+
+function inferredTwoExtensions(metric: boolean, m: Meters, f: Feet): void {
+  let _ = if (metric) { m } else { f }; // @error: multiple extension types
+}
+
+function matchTwoExtensions(metric: boolean, m: Meters, f: Feet): void {
+  let _ = match (metric) { // @error: multiple extension types
+    case true: m
+    case false: f
+  };
+}
+
+function reverseWithBase(x: i32 | Meters): void {} // @error: cannot mix an extension on a primitive
+function reverseWithNull(x: null | Meters): void {} // @error: Option<Meters>
+function chainedExtension(x: SubMeters | null): void {} // @error: Option<SubMeters>
+function distinctOverExtension(x: Distance | null): void {} // @error: Option<Distance>
+
+function genericPrimitiveExt(x: Wrap<i32> | null): void {} // @error: Option<Wrap<i32>>
+function genericUnconstrainedExt<T>(x: Wrap<T> | null): void {} // @error: not constrained to references
+
+function genericRefExt<T extends anyref>(x: Wrap<T> | null): boolean {
+  return x != null;
+}
+
+function refClassExt(b: BoxExt?): boolean {
+  return b != null;
+}
