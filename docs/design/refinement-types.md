@@ -26,10 +26,10 @@ where a value of the base type becomes a value of the refinement, and
 from then on the type carries it: through calls, returns, fields,
 collections and closures, with the type checker doing the work.
 
-This document sets out the design. It is the second step of
-[formal-verification.md](./formal-verification.md), after
-[contracts.md](./contracts.md), and the step that makes the third, a
-verifier, tractable.
+This document sets out the design. It builds on
+[contracts.md](./contracts.md) in Zena's verification architecture
+([checks-and-proofs.md](./checks-and-proofs.md)), and makes static
+verification tractable.
 
 ## Why refinements after contracts
 

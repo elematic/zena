@@ -17,10 +17,10 @@ function withdraw(account: Account, amount: i32): Account
 }
 ```
 
-Contracts are the first step of the plan in
-[formal-verification.md](./formal-verification.md): conditions that are
-checked when the program runs, in a form a static verifier can later
-prove.
+Contracts are the first layer of Zena's verification architecture
+([checks-and-proofs.md](./checks-and-proofs.md)): conditions that are
+checked when the program runs, in a form value analysis and the static
+verifier can later prove.
 
 The parser accepts the syntax in this document, the checker applies the
 rules under [Checking](#checking), and every clause the checker accepts
@@ -581,7 +581,7 @@ function search(items: FixedArray<i32>, target: i32): i32
 - **The word.** `static_assert` is the precedent for `static` meaning
   "at compile time". The position, directly before a clause keyword,
   keeps it apart from a member's `static`, and the parser reads it
-  there by token kind. `ghost` is Dafny's word and formal-verification.md
+  there by token kind. `ghost` is Dafny's word and earlier drafts
   used it; `prove` reads as a command, and nothing proves the clause
   yet; `spec` was the runner-up (#936).
 - **One modifier per clause.** `static debug requires` is not a clause
@@ -618,7 +618,7 @@ Zena separates expected, recoverable failures from programmer bugs
 
 ### Conditions without parentheses
 
-formal-verification.md first wrote clauses as `requires amount > 0`,
+An earlier draft wrote clauses as `requires amount > 0`,
 the form Dafny uses. That form does not depend on line breaks: the next
 keyword ends the condition. It has two other problems in Zena.
 

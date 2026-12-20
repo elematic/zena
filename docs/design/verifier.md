@@ -42,12 +42,12 @@ next.zena:2:3: 'static ensures (result > n)' is not proved.
   It fails for n = 2147483647, where result = -2147483648.
 ```
 
-This is the third step of
-[formal-verification.md](./formal-verification.md). The first two are
-the conditions it proves: [contracts.md](./contracts.md) for clauses,
-and [refinement-types.md](./refinement-types.md) for types with a
-predicate. [pure-functions.md](./pure-functions.md) says which
-functions a condition may call.
+This is the solver-backed tier of Zena's verification architecture
+([checks-and-proofs.md](./checks-and-proofs.md)). It proves conditions
+written with [contracts.md](./contracts.md) and
+[refinement-types.md](./refinement-types.md).
+[pure-functions.md](./pure-functions.md) says which functions a
+condition may call.
 
 ## Overview
 
