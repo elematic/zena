@@ -921,6 +921,10 @@ wraps, so the same rule applies: for `enum Level { Low, High }` or
 is, whereas a string-backed enum (`enum Mode { A = 'a', B = 'b' }`) is carried
 as a `String` and `Mode?` is valid.
 
+An extension class has the representation of its `on` type. For
+`extension class Meters on i32`, `Meters?` is invalid. For
+`extension class Path on String`, `Path?` is valid.
+
 This restriction exists because value primitives in WASM have a different memory
 representation (stack/value) than reference types (heap/pointer). Mixing them in
 a single variable would require implicit boxing or a tagged union

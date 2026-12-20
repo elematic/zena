@@ -169,12 +169,13 @@ function isBooleanRepresentation(t: Type) {
  * What a type is made of, with aliases peeled — including `distinct`
  * and `opaque` ones, which change who may name a value and not how it
  * is represented. Only questions about representation may use this;
- * assignability and identity must keep the alias.
+ * assignability and identity must keep the alias. Union members also
+ * erase extension classes. Casts need to keep the extension type.
  *
  * The walk is bounded, and stops at an alias still being resolved,
  * because a self-referential alias would otherwise spin here.
  */
-export function representationOf(t: Type): Type {
+export function representationOf(t: Type, eraseExtensions: boolean = false): Type {
   var current = t;
   var depth = 0;
   while (depth < 8) {
@@ -182,10 +183,13 @@ export function representationOf(t: Type): Type {
     if (step is EnumType) {
       return step.backingType;
     }
-    if (!(step is TypeAliasType) || step.resolving) {
+    if (step is TypeAliasType && !step.resolving) {
+      current = step.target;
+    } else if (eraseExtensions && step is ClassType && step.isExtension && step.onType != null) {
+      current = step.onType as Type;
+    } else {
       return step;
     }
-    current = step.target;
     depth += 1;
   }
   return current;

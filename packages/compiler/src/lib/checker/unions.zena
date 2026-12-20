@@ -13,7 +13,7 @@ import {
 import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown } from '../well-known.zena';
 import { CheckerContext } from './context.zena';
-import { isAssignableTo, representationOf, unconstrainedTypeParamOf } from './relations.zena';
+import { isAssignableTo, isPrimitiveRepresentation, representationOf, unconstrainedTypeParamOf } from './relations.zena';
 
 /**
  * Combines the arm types of a `match` or `try` into the type of the
@@ -127,6 +127,7 @@ export function createUnionType(types: Array<Type>, ctx: CheckerContext | null =
   if (deduped.length == 1) { return deduped[0]; }
 
   var hasPrimitive = false;
+  var primitiveExtension: Type | null = null;
   var hasReference = false;
   var hasInlineTuple = false;
   var hasErrorMember = false;
@@ -154,10 +155,18 @@ export function createUnionType(types: Array<Type>, ctx: CheckerContext | null =
     if (t is InlineTupleT) {
       hasInlineTuple = true;
     }
-    // An enum or a distinct alias is carried as the type it wraps, so an
-    // integer enum is numeric here while a string enum is a reference.
     let repr = representationOf(t);
-    let baseName: String | null = if (isNumericType(repr)) {
+    let baseName: String | null = if (repr is ClassType && repr.isExtension) {
+      // A type test cannot tell an extension from its bare primitive.
+      // The annotation already rejects two extensions on the same type.
+      let underlying = representationOf(repr, true);
+      if (isPrimitiveRepresentation(underlying)) {
+        primitiveExtension = t;
+        `extension on ${typeToString(underlying)}`
+      } else {
+        null
+      }
+    } else if (isNumericType(repr)) {
       typeToString(baseType(repr))
     } else if (repr is BooleanType || repr is BoolLiteralType) {
       "boolean"
@@ -206,9 +215,19 @@ export function createUnionType(types: Array<Type>, ctx: CheckerContext | null =
   } else if (hasInlineTuple && (hasPrimitive || hasReference)) {
     ctx.errorOnceAt("cannot mix inline tuple types with other representations", DiagnosticCode.TypeMismatch, loc);
   } else if (hasPrimitive && hasReference) {
-    ctx.errorOnceAt("Union types cannot mix primitive types with reference types", DiagnosticCode.TypeMismatch, loc);
+    var message = "Union types cannot mix primitive types with reference types";
+    if (primitiveExtension != null && deduped.length == 2 && (deduped[0] is NullType || deduped[1] is NullType)) {
+      let name = typeToString(primitiveExtension);
+      message += `. Use 'inline (true, ${name}) | (false, _)' or 'Option<${name}>'.`;
+    }
+    ctx.errorOnceAt(message, DiagnosticCode.TypeMismatch, loc);
   } else if (primitiveBases.length > 1) {
-    ctx.errorOnceAt("Union types cannot mix primitives of different base types", DiagnosticCode.TypeMismatch, loc);
+    let message = if (primitiveExtension != null) {
+      "Union types cannot mix an extension on a primitive with another type"
+    } else {
+      "Union types cannot mix primitives of different base types"
+    };
+    ctx.errorOnceAt(message, DiagnosticCode.TypeMismatch, loc);
   } else {
     checkTupleUnionMembers(ctx, deduped, loc);
   }
