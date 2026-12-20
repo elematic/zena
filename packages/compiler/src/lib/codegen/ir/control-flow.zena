@@ -2192,12 +2192,13 @@ export function lowerTryExpression(cx: LoweringContext, expr: TryExpression): i3
  * `Descriptor`'s member; the checker has already established that the
  * members exist, and that a `Borrow<R>` never reaches here.
  */
-export function disposeOwnerClasses(cx: LoweringContext, t: Type): GrowableArray<ClassType> {
+export function disposeOwnerClasses(cx: LoweringContext, rawT: Type): GrowableArray<ClassType> {
   // Peel the handle the way the checker did when it found the `:dispose`.
   // Neither `baseType` nor `unwrapAliases` gets here: the handles are
   // *generic* aliases, so `Own<T> = T` has the bare type parameter as its
   // target and following it lands on `T` rather than on the resource.
   // A `T | null` binding releases through `T` (null skips at runtime).
+  let t = cx.substituteType(rawT);
   var target = soleNonNullMember(t) ?? t;
   while (isOwnershipWrapper(target)) {
     let inner = ownershipHandleInner(target);
@@ -2378,7 +2379,8 @@ export final class DropPlan {
 }
 
 /** The drop plan for a value of type `t` (see `DropPlan`). */
-export function dropPlanOf(cx: LoweringContext, t: Type): DropPlan {
+export function dropPlanOf(cx: LoweringContext, rawT: Type): DropPlan {
+  let t = cx.substituteType(rawT);
   let core = soleNonNullMember(t) ?? t;
   if (tupleHoldsOwner(core)) {
     return new DropPlan(null, t);
@@ -2527,17 +2529,18 @@ function tupleHoldsOwner(t: Type): boolean {
  * tuples branches on the literal at position 0 to the member the value
  * is; a nested tuple releases its own owners the same way.
  */
-function emitTupleDrop(cx: LoweringContext, value: i32, t: Type): void {
-  // A nullable tuple holds nothing when it is null.
+function emitTupleDrop(cx: LoweringContext, value: i32, t: Type, guarded: boolean = false): void {
+  // A nullable tuple (or an uninitialized lazy global) holds nothing when null.
   let core = soleNonNullMember(t);
-  if (core != null) {
+  let vt = cx.valueTypeOf(value);
+  if (!guarded && (core != null || !(vt is ValTypeRef))) {
     let isNull = cx.b.emit(
         IrOp.ref_is_null, new ValTypeI32() as ValType, value, -1);
     let skipB = cx.b.newBlock();
     let doB = cx.b.newBlock();
     cx.b.brIf(isNull, skipB, noValues(), doB, noValues());
     cx.b.switchTo(doB);
-    emitTupleDrop(cx, value, core);
+    emitTupleDrop(cx, cx.stripNonNull(value), core ?? t, true);
     cx.b.br(skipB, noValues());
     cx.b.switchTo(skipB);
     return;

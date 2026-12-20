@@ -965,7 +965,14 @@ export final class CheckerContext {
       deps.needsExceptionInfra = true;
     }
     for (let resource in resources) {
-      this.referenceClassMethod(resource, releaseMemberOf(resource));
+      if (resource.isAbstract && resource.isResource && resource.superType == null) {
+        // Root `Resource` from a generic `T extends Resource` drop: let
+        // reachability root `:dispose` for each specialization's concrete `T`
+        // rather than fanning out CHA across every resource in the program.
+        deps.releasesResourceTypeParam = true;
+      } else {
+        this.referenceClassMethod(resource, releaseMemberOf(resource));
+      }
     }
   }
 
@@ -3128,7 +3135,7 @@ export final class CheckerContext {
    * revives it: whether the binding held a live value decides whether
    * the store releases one (exitOwnScope commits it with the verdict).
    */
-  noteOwnerStore(id: SymbolId, assignNode: Node): void {
+  noteOwnerStore(id: SymbolId, assignNode: Node): boolean {
     var k = this.#ownScopeStack.length - 1;
     while (k >= 0) {
       for (let c in this.#ownScopeStack[k]) {
@@ -3136,11 +3143,12 @@ export final class CheckerContext {
           c.storeNodes.push(assignNode);
           c.storeLive.push(
               this.findLiveMove(id, this.#currentFlow, c.declFlowId) == null);
-          return;
+          return true;
         }
       }
       k -= 1;
     }
+    return false;
   }
 
   /**

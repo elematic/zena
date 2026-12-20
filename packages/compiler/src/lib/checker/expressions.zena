@@ -59,7 +59,7 @@ import {
 import {
   collectApplicableOperatorOverloads, overloadCandidates, selectMostSpecificIndex
 } from './overloads.zena';
-import { affineOwnerFieldType, mentionsParamDerived, moveDestructured, ownedResourceClasses, ownerTypeArgumentMessage, recordArgumentMove, registerPatternOwners, rejectSecondClassStorage, rejectSecondClassTypeArguments, scopedElementsExpected, scopedFieldInfo, wrapResourceInBorrow, wrapResourceInOwn } from './ownership.zena';
+import { affineOwnerFieldType, mentionsParamDerived, moveDestructured, ownedResourceClasses, ownedResourcesIn, ownerTypeArgumentMessage, recordArgumentMove, registerPatternOwners, rejectSecondClassStorage, rejectSecondClassTypeArguments, scopedElementsExpected, scopedFieldInfo, wrapResourceInBorrow, wrapResourceInOwn } from './ownership.zena';
 import {
   checkPattern, collectPatternInstantiations, getTuplePatternElementTypes, narrowTypeByPattern
 } from './patterns.zena';
@@ -754,7 +754,19 @@ function checkExpressionInner(
           // A plain store into a `var` owner binding releases the value
           // it held, when it held one: noted before the store revives it.
           if (operator == null) {
-            ctx.noteOwnerStore(info.id, expr);
+            if (!ctx.noteOwnerStore(info.id, expr)) {
+              // Module-level `var` bindings sit outside any local own-scope
+              // frame, so record the overwrite release and root `:dispose`
+              // directly on the assignment node.
+              let targetSym = info.resolveTarget();
+              if (targetSym.modulePath != "" && targetSym.isMutable) {
+                let resources = ownedResourcesIn(leftType);
+                if (resources != null) {
+                  ctx.model.setAssignmentRelease(expr);
+                  ctx.rootReleases(resources, false);
+                }
+              }
+            }
           }
           ctx.recordFlowAssignment(info.id, stored);
         }

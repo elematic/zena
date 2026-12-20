@@ -94,7 +94,7 @@ import {
   breakThroughFinally, continueThroughFinally, returnThroughFinally,
   returnMultiThroughFinally,
   collectAffineDropFields, emitMarkDropped, lowerFieldDropRegions,
-  lowerSyntheticRelease, disposeOwnerClasses, emitMaybeDispose, emitDrop, dropPlanOf, emitSlotsDrop,
+  lowerSyntheticRelease, disposeOwnerClasses, emitMaybeDispose, emitDrop, DropPlan, dropPlanOf, emitSlotsDrop,
   emitReleaseOwned, emitScopedFieldReplace,
   emitExitDrops, lowerLetCondition, lowerMatch, lowerParamDropRegions,
   lowerStatementRange, lowerTryExpression,
@@ -12721,7 +12721,7 @@ export final class FunctionLowerer {
   /** Module-level global writes: global.set, with compound
    * assignments reading through global.get first. Yields the
    * assigned value like every assignment expression. */
-  #lowerGlobalAssign(assign: AssignmentExpression, g: WasmGlobal): i32 {
+  #lowerGlobalAssign(assign: AssignmentExpression, g: WasmGlobal, resolved: Symbol): i32 {
     var value = -1;
     if (assign.operator == null) {
       value = this.#lowerExpressionCtx(assign.value, g.type);
@@ -12739,12 +12739,29 @@ export final class FunctionLowerer {
     if (!isValSubtype(this.#valueType(value), g.type)) {
       this.#failConformance(value, g.type, 'global write type');
     }
+    // Overwriting a module-level `var` owner releases its previous value
+    // after installing the new one so re-entrant reads during dispose see
+    // the new value and cannot double-dispose the old one.
+    var oldToDrop = -1;
+    var dropPlan: DropPlan | null = null;
+    if (assign.operator == null && this.func.model.hasAssignmentRelease(assign)) {
+      let bt = this.func.model.getBindingType(resolved);
+      if (bt == null) {
+        this.#bail('untyped owner binding');
+      }
+      let readRef = this.b.addRef(new IrRefGlobal(g));
+      oldToDrop = this.b.emit(IrOp.global_get, g.type, -1, readRef);
+      dropPlan = dropPlanOf(this.#cx(), bt);
+    }
     let writeRef = this.b.addRef(new IrRefGlobal(g));
     this.b.emitVoid(IrOp.global_set, value, writeRef);
     if (g.lazyInitFlag != null) {
       let one = this.b.constI32(1, new ValTypeI32());
       this.b.emitVoid(IrOp.global_set, one,
           this.b.addRef(new IrRefGlobal(g.lazyInitFlag as WasmGlobal)));
+    }
+    if (dropPlan != null) {
+      emitDrop(this.#cx(), oldToDrop, dropPlan);
     }
     return value;
   }
@@ -13980,7 +13997,7 @@ export final class FunctionLowerer {
         return this.#lowerModuleAccessorAssign(assign, resolved.id, setter);
       }
       if (let (true, g) = this.wasm.globalMap.get(resolved.id)) {
-        return this.#lowerGlobalAssign(assign, g);
+        return this.#lowerGlobalAssign(assign, g, resolved);
       }
       this.#bail('non-local assignment target');
     }
