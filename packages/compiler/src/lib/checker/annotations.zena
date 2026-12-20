@@ -797,6 +797,30 @@ export function checkInlineParameterType(ctx: CheckerContext, t: Type, optional:
  * which `resolveTypeAnnotationInner` consumes on the outermost name and then
  * re-derives per nested argument, so `Array<Descriptor>` is still an error.
  */
+/**
+ * Whether `tp` is bounded by a `resource class` (typically `T extends Resource`).
+ * Such a parameter names the underlying resource class rather than an unwrapped
+ * value, so a bare resource class is valid as its type argument even in nested
+ * type annotations like `GrowableArray<ResourceCell<Surface>>`.
+ */
+function typeParamExtendsResource(tp: TypeParameterType): boolean {
+  var cur = tp.constraint;
+  var hops = 0;
+  while (cur != null && hops < 16) {
+    hops += 1;
+    let unwrapped = unwrapAliases(cur);
+    if (unwrapped is ClassType) {
+      return unwrapped.isResource;
+    }
+    if (unwrapped is TypeParameterType) {
+      cur = unwrapped.constraint;
+    } else {
+      return false;
+    }
+  }
+  return false;
+}
+
 export function resolveExplicitTypeArgument(ctx: CheckerContext, ann: TypeAnnotation): Type {
   ctx.resourceMentionOk = true;
   let t = resolveTypeAnnotation(ctx, ann);
@@ -850,13 +874,27 @@ function resolveTypeAnnotationInner(ctx: CheckerContext, ann: TypeAnnotation): T
     let resolvedArgs = new Array<Type>();
     var hasTypeArgs = false;
     let argsMayBeResource = isOwnershipWrapper(resolved);
+    let targetTypeParams = match (resolved) {
+      case ClassType as ct: ct.typeParameters
+      case InterfaceType as it: it.typeParameters
+      case MixinType as mt: mt.typeParameters
+      case TypeAliasType as tat: tat.typeParameters
+      case _: null
+    };
 
     if (typeArguments != null) {
       if (typeArguments.length > 0) {
         hasTypeArgs = true;
-        for (let typeArgument in typeArguments) {
-          ctx.resourceMentionOk = argsMayBeResource;
+        for (var i = 0; i < typeArguments.length; i += 1) {
+          let typeArgument = typeArguments[i];
+          var paramAllowsResource = argsMayBeResource;
+          if (!paramAllowsResource && targetTypeParams != null &&
+              i < targetTypeParams.length) {
+            paramAllowsResource = typeParamExtendsResource(targetTypeParams[i]);
+          }
+          ctx.resourceMentionOk = paramAllowsResource;
           let resolvedArg = resolveTypeAnnotation(ctx, typeArgument);
+          ctx.resourceMentionOk = false;
           // A generic type is a heap object, so its arguments are storage:
           // `Array<Borrow<File>>` is the array case of the field rule. The
           // handles themselves are the exception -- `Borrow<File>` is the
@@ -868,7 +906,7 @@ function resolveTypeAnnotationInner(ctx: CheckerContext, ann: TypeAnnotation): T
             // reject.
             rejectConcreteSecondClassStorage(ctx, resolvedArg, "a container", typeArgument.loc);
           }
-                    resolvedArgs.push(resolvedArg);
+          resolvedArgs.push(resolvedArg);
         }
       }
     }
