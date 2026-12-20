@@ -501,11 +501,11 @@ async func()` is the entry itself — the wrapper synthesizer skips
     resource is emitted byte for byte as before. The wrapper's
     `<resource>__dtor(rep)` frees the table slot for reuse and disposes the
     instance: the class behind a provided resource is a `resource class`
-    (#1749) stored in a `ResourceTable<R>` (which encapsulates `Unmanaged<R>`
-    internally), inserted from `Own<R>`, borrowed for `self` and `borrow<r>`
-    parameters via `withBorrow`, and taken back for `own<r>` parameters as
-    `Own<R>` via `take`. The `gfx-surface` consumer drops a spare handle and
-    reads back the count the provider's `dispose` kept.
+    (#1749) stored in a `ResourceTable<R>` from `zena:wasi` (backed by
+    `ResourceCell<R>` from `zena:core`), inserted from `Own<R>`, borrowed for
+    `self` and `borrow<r>` parameters via `borrow`, and taken back for `own<r>`
+    parameters as `Own<R>` via `take`. The `gfx-surface` consumer drops a spare
+    handle and reads back the count the provider's `dispose` kept.
 15. An own of the program's resource arriving as a parameter: the
     caller giving the instance up. The wrapper reads the
     representation back with `resource.rep`, takes the instance out
@@ -513,5 +513,5 @@ async func()` is the entry itself — the wrapper synthesizer skips
     The drop reaches the destructor, which finds the slot already cleared and
     disposes nothing — the program owns the instance now, and disposing or
     storing it is the program's call. The `gfx-surface` consumer hands a
-    surface to a static `adopt` (which inserts it into a `ResourceTable`) and
+    surface to a static `adopt` (which retains it in a `ResourceCell`) and
     checks the dispose count stayed where it was.
