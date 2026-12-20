@@ -1,0 +1,91 @@
+// @mode: run
+// @result: 0
+// Synthesized and substituted ownership handles (`new FileR()`, `this`
+// inside a resource method, reading an `Own<R>` field, `Own<this>`
+// returns, and `Present<Own<FileR | SockR>>`) widen directly to union
+// handles and dispatch `[Disposable.dispose]` on the dynamic resource.
+import {Own, Borrow, Disposable} from 'zena:core';
+
+var disposed = 0;
+var borrowed = 0;
+
+resource class FileR {
+  [Disposable.dispose](this: Own<this>): void {
+    disposed += 1;
+  }
+
+  clone(): Own<this> {
+    return new FileR();
+  }
+
+  asUnionBorrow(): Borrow<FileR | SockR> {
+    return this;
+  }
+}
+
+resource class SockR {
+  [Disposable.dispose](this: Own<this>): void {
+    disposed += 10;
+  }
+}
+
+resource class Holder {
+  file: Own<FileR>;
+  new(this.file);
+}
+
+final class Present<scoped T> {
+  item: T;
+  new(this.item);
+}
+
+function consumeUnion(u: Own<FileR | SockR>): void {}
+
+function observeBorrow(u: Borrow<FileR | SockR>): void {
+  borrowed += 1;
+}
+
+export function main(): i32 {
+  // 1. `new FileR()` / `new SockR()` widen directly to `Own<FileR | SockR>`.
+  disposed = 0;
+  consumeUnion(new FileR());
+  if (disposed != 1) { return 1; }
+
+  disposed = 0;
+  consumeUnion(new SockR());
+  if (disposed != 10) { return 2; }
+
+  // 2. `Own<this>` return widens to `Own<FileR | SockR>`.
+  disposed = 0;
+  let f = new FileR();
+  consumeUnion(f.clone());
+  if (disposed != 1) { return 3; }
+
+  // 3. `this` inside a resource method widens to `Borrow<FileR | SockR>`.
+  observeBorrow(f.asUnionBorrow());
+  if (borrowed != 1) { return 4; }
+
+  // 4. Reading an `Own<FileR>` field widens to `Borrow<FileR | SockR>`.
+  let h = new Holder(new FileR());
+  observeBorrow(h.file);
+  if (borrowed != 2) { return 5; }
+
+  // 5. Generic scoped container `Present<Own<FileR | SockR>>` accepts
+  // `new FileR()` and `new SockR()` directly and disposes dynamically.
+  disposed = 0;
+  if (true) {
+    let pf = new Present<Own<FileR | SockR>>(new FileR());
+    observeBorrow(pf.item);
+  }
+  if (disposed != 1) { return 6; }
+
+  disposed = 0;
+  if (true) {
+    let ps = new Present<Own<FileR | SockR>>(new SockR());
+    observeBorrow(ps.item);
+  }
+  if (disposed != 10) { return 7; }
+  if (borrowed != 4) { return 8; }
+
+  return 0;
+}

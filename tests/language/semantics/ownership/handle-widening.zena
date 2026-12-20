@@ -1,0 +1,57 @@
+// @mode: check
+// Synthesized and substituted ownership handles (`new FileR()`, `this`
+// inside a resource method, reading an `Own<R>` field, `Own<this>`
+// returns, and `Own<T>` in generic classes) must carry their substituted
+// target type so they widen to union handles like `Own<FileR | SockR>`
+// and `Borrow<FileR | SockR>`.
+import {Own, Borrow, Disposable} from 'zena:core';
+
+resource class FileR {
+  [Disposable.dispose](this: Own<this>): void {}
+
+  clone(): Own<this> {
+    return new FileR();
+  }
+
+  asUnionBorrow(): Borrow<FileR | SockR> {
+    return this;
+  }
+}
+
+resource class SockR {
+  [Disposable.dispose](this: Own<this>): void {}
+}
+
+resource class Holder {
+  file: Own<FileR>;
+  new(this.file);
+}
+
+resource class GenericBox<T> {
+  item: Own<T>;
+  new(this.item);
+}
+
+function takeOwnUnion(u: Own<FileR | SockR>): void {}
+function takeBorrowUnion(u: Borrow<FileR | SockR>): void {}
+
+export function testSynthesizedHandleWidening(): void {
+  // 1. `new FileR()` (`wrapResourceInOwn`) widens directly to `Own<FileR | SockR>`.
+  takeOwnUnion(new FileR());
+  takeOwnUnion(new SockR());
+
+  // 2. `Own<this>` return (`substituteThisType`) widens to `Own<FileR | SockR>`.
+  let f = new FileR();
+  takeOwnUnion(f.clone());
+
+  // 3. `this` inside resource method (`wrapResourceInBorrow`) widens to `Borrow<FileR | SockR>`.
+  takeBorrowUnion(f.asUnionBorrow());
+
+  // 4. Reading an `Own<FileR>` field (`borrowWrapFieldRead`) widens to `Borrow<FileR | SockR>`.
+  let h = new Holder(new FileR());
+  takeBorrowUnion(h.file);
+
+  // 5. Generic class field `Own<T>` (`substituteInType`) accepts `new FileR()`.
+  let b = new GenericBox<FileR | SockR>(new FileR());
+  takeBorrowUnion(b.item);
+}
