@@ -1881,7 +1881,7 @@ parse
 ```
 
 Two properties of this arrangement get in the way of a fast proof in
-the build, and a third is duplicated work.
+the build:
 
 - **Lowering comes after reachability and reads its answers.** A
   function cannot be lowered, cached or analysed by itself, because
@@ -1893,10 +1893,13 @@ the build, and a third is duplicated work.
   A build lowers only the clauses it will run, and adds nothing for a
   value of a refinement type. So the ZIR a build has today lacks what
   a proof needs.
-- **Control flow is built twice.** The checker builds a graph for
-  narrowing, and lowering builds another from the same syntax tree
-  with separate code. This does not block a proof. It is two pieces of
-  code that have to agree about every statement in the language.
+
+A third concern is where flow-sensitive checks live. Today the checker
+uses a small backward flow graph (`packages/compiler/src/lib/analysis/flow.zena`)
+for `var` narrowing, move checking and `await` checking, while lowering
+builds ZIR's control-flow graph. Moving move and `await` checks onto
+template ZIR leaves the checker's graph doing narrowing alone
+([Control flow and narrowing](#control-flow-and-narrowing)).
 
 ### Lowering in two stages
 
@@ -1912,24 +1915,21 @@ So a function is lowered twice. The first lowering reads one checked
 function and writes template ZIR. Template ZIR says what is meant and
 leaves for later every answer that needs the whole program: "call
 method `m` on `x`", "read field `f`", "test against type `C`". The
-second lowering runs after reachability and writes concrete ZIR. A
-layout is the position of each field in an object. A vtable is a
-class's table of methods, and a slot is one position in that table.
-The second lowering replaces each open instruction with the concrete
-one: a read at a known position, a call through a known slot, a direct
-call, or the right copy of a generic function.
+second lowering runs after reachability and writes concrete ZIR,
+substituting type arguments for each generic instantiation and
+resolving symbolic calls where only one target is reachable. Numeric
+field layouts and vtable slots are assigned after optimization, as
+[ir.md](ir.md) specifies, because inlining and devirtualization drop
+dead slots.
 
 The principle for what each stage writes is: **lower to what is
-already known, and refine as more becomes known.** Three stages know
-different things. The first stage builds the skeleton, which is a
-function's control-flow graph before it has instructions
-([One control-flow graph](#one-control-flow-graph)).
+already known, and refine as more becomes known.** Two lowering stages
+know different things:
 
 | Stage                 | Knows               | Decides                                                                                                |
 | :-------------------- | :------------------ | :----------------------------------------------------------------------------------------------------- |
-| Skeleton              | Syntax              | Where control can go; that a step may throw or not return                                              |
 | Lower to template ZIR | The checker's types | `i32 + i32` is an add; an index on a `FixedArray` is an element read; a loop over a range is a counter |
-| Lower to concrete ZIR | The whole program   | A virtual call with one target is a direct call; the slot; the copy of a generic                       |
+| Lower to concrete ZIR | The whole program   | The copy of each generic; a virtual call with one target becomes a direct call                         |
 
 The first lowering writes the instruction wherever the checker's types
 settle it, so the fact passes see arithmetic, element reads and loop
@@ -1963,7 +1963,7 @@ use: which fields and module variables it may write and read. A
 flow checks, the summaries and value analysis are fact passes.
 
 ```
-per library      parse → bind (scopes, names, skeleton)
+per library      parse → bind (scopes, names)
 per cycle group  check signatures → the library's interface
 per function     check the body (types, inference, narrowing)
                  lower to template ZIR
@@ -1971,32 +1971,34 @@ per function     check the body (types, inference, narrowing)
 per package      summaries
 per function     value analysis → the solver (optional)
 ───────────────  cacheable above this line; every build below
-program          reachability → lower to concrete ZIR → optimize → emit
+program          reachability → lower to concrete ZIR → optimize → layout → emit
 ```
 
 | Step                  | Unit        | Reads                                             | Produces                                                                                | Redone when                                     |
 | :-------------------- | :---------- | :------------------------------------------------ | :-------------------------------------------------------------------------------------- | :---------------------------------------------- |
 | Parse                 | Library     | Source text                                       | Syntax tree                                                                             | The file changes                                |
-| Bind                  | Library     | The tree; the exported names of its imports       | Scopes; what each name refers to; a skeleton per function body                          | The file or an import's list of exports changes |
+| Bind                  | Library     | The tree; the exported names of its imports       | Scopes; what each name refers to                                                        | The file or an import's list of exports changes |
 | Check signatures      | Cycle group | The trees; the interfaces of imported libraries   | The interface of each library                                                           | A file of the group or an imported interface    |
-| Check a body          | Function    | The body, its skeleton, interfaces                | A type for each node; narrowing; errors                                                 | The body or an interface it uses changes        |
-| Lower to template ZIR | Function    | The checked body and its skeleton                 | Template ZIR, with every clause check and refinement condition                          | As for checking the body                        |
+| Check a body          | Function    | The body, interfaces                              | A type for each node; narrowing; errors                                                 | The body or an interface it uses changes        |
+| Lower to template ZIR | Function    | The checked body                                  | Template ZIR, with every clause check and refinement condition                          | As for checking the body                        |
 | Flow checks           | Function    | Template ZIR, interfaces                          | Errors: use after a move, a value held across an `await`                                | As for checking the body                        |
 | Summaries             | Package     | Template ZIR of the package, callees first        | A summary per function                                                                  | The function's ZIR or a callee's summary        |
 | Value analysis        | Function    | Template ZIR, interfaces, summaries               | Facts for check removal and the solver; refinement errors from the specified flow rules | Any of the three changes                        |
 | The solver            | Function    | The same, and the same-package bodies it reads    | For each clause: proved, fails with an example, or not known                            | Anything it read, or the compiler's version     |
-| Reachability          | Program     | Each library's exports, classes, calls and `new`s | Live functions, classes and type arguments; layouts; slots                              | Every build                                     |
+| Reachability          | Program     | Each library's exports, classes, calls and `new`s | Live functions, classes, type arguments and dispatch candidates                         | Every build                                     |
 | Lower to concrete ZIR | Program     | Template ZIR, reachability's answers              | A body per live function and type argument                                              | Every build                                     |
-| Optimize              | Program     | Concrete ZIR, facts                               | Inlined and devirtualized code; shown checks removed                                    | Every build                                     |
-| Emit                  | Program     | Optimized ZIR                                     | The WebAssembly module                                                                  | Every build                                     |
+| Optimize              | Program     | Concrete ZIR, facts                               | Inlined and devirtualized code; proved checks removed                                   | Every build                                     |
+| Layout                | Program     | Optimized ZIR                                     | Pruned functions and types; final struct layouts and vtable slots                       | Every build                                     |
+| Emit                  | Program     | Laid-out ZIR                                      | The WebAssembly module                                                                  | Every build                                     |
 
 How the concerns of this document map onto the steps:
 
-- **Building the control-flow graph** happens once, in bind, from
-  syntax ([One control-flow graph](#one-control-flow-graph)). Lowering
-  fills the same blocks.
-- **Narrowing** stays in the checker, because it changes types, and
-  walks the skeleton.
+- **Narrowing** stays in the checker, using its small backward flow
+  graph (`flow.zena`), because narrowing changes types and runs fast
+  in the editor without lowering
+  ([Control flow and narrowing](#control-flow-and-narrowing)).
+- **The compiler's single real control-flow graph** is built once,
+  when lowering to template ZIR.
 - **Ownership and `await` rules** change no types. They move from the
   checker to flow checks on template ZIR, as in Rust and Swift.
 - **Value analysis and the solver** read template ZIR, before the whole
@@ -2032,81 +2034,49 @@ What a required proof adds to the plan in [ir.md](ir.md):
   ([Incremental and parallel builds](#incremental-and-parallel-builds)
   has the key).
 
-### One control-flow graph
+### Control flow and narrowing
 
-The checker uses its flow graph for three things, and only one of them
-changes types: narrowing a `var` local. After `if (node != null)`,
-`node` stays narrowed until some path assigns it, and with loops that
-is a graph question. The other two are errors: using a value after
-ownership of it was moved elsewhere, and holding certain values across
-an `await`. Those change no types, so they could become fact passes on
-ZIR, as the same checks are in Rust and Swift.
+The checker uses its flow graph (`packages/compiler/src/lib/analysis/flow.zena`)
+for three things, and only one of them changes types: narrowing a
+`var` local. After `if (node != null)`, `node` stays narrowed until
+some path assigns it, and with loops that is a graph question. The
+other two are errors: using a value after ownership of it was moved
+elsewhere, and holding certain values across an `await`. Those change
+no types, so they move to fact passes on template ZIR, as the same
+checks are in Rust (MIR) and Swift (SIL).
 
-The proposal is to build the graph once. A body's control-flow
-**skeleton** is its blocks and edges, with a placeholder where each
-instruction sequence will go. A placeholder is called a step here: one
-call, one test, one assignment. The skeleton can be built from syntax
-alone, before type checking, if a call is treated as one step that may
-throw and may not return. The checker's narrowing would walk the
-skeleton, and lowering would fill the same blocks with instructions.
-TypeScript does the first half: its binder, a pass that runs before
-type checking, builds a graph of flow nodes from the syntax, and its
-checker narrows by walking that graph.
+The checker keeps its small backward-pointing narrowing graph
+(`flow.zena`), and template ZIR owns the compiler's single real
+control-flow graph. `flow.zena` is 242 lines today and shrinks to
+roughly 150 lines once move and `await` nodes move to ZIR. It is a
+lazy backward chain of flow nodes (the same design TypeScript uses),
+already handles narrowing across nested closures via `enclosing`, and
+keeps editor type checking fast without running lowering.
 
-None of this is implemented. The cases below are the ones where syntax
-might seem not to be enough, with the reason each one works:
+Three alternative arrangements were considered and set aside.
 
-- **Operators, member reads and indexing.** Each may turn out to be a
-  call of a user's method, which can throw. The skeleton treats each
-  as a possible call. When lowering fills the step and the types show
-  that the step is a single instruction, lowering leaves out the edge
-  for a throw. ZIR's graph is then the skeleton without the edges that
-  types showed impossible.
-- **Loops over a collection.** A `for … in` loop is a call of `next()`
-  on each turn. The faster code for ranges and arrays is an
-  optimization of that call and has the same shape.
-- **Default arguments.** The code that computes a default argument is
-  inside the call step. A default's own branches never read the
-  caller's local variables, so they need no place in the caller's
-  skeleton.
-- **Patterns.** Where a pattern tests and where it binds a name is
-  visible in the syntax. Types add only one thing: when the checker
-  finds a `match` exhaustive, the edge for "no arm matched" is marked
-  dead.
-- **Refinement types.** `x as R` and `x is R` run the type's
-  condition, which can have branches of its own. The skeleton treats
-  each as one call step, so the condition's branches are not in the
-  body's skeleton. Lowering fills the step with the condition's
-  instructions.
-- **Inherited clauses.** A method that overrides another takes on the
-  overridden method's clauses. A caller sees them as part of the call
-  step. Inside the body, they run in an entry step and an exit step.
-- **Functions that never return.** A call of a function whose return
-  type is `never` is the "may not return" case. The checker marks the
-  edge after such a call dead when it types the call.
+The first is a **shared syntax-only control-flow skeleton** built in
+`bind` and filled in by lowering. Several Zena constructs need types
+before their real blocks and edges exist: overloaded operators,
+indexers and getters (which may be primitive ops or throwing calls),
+`for … in` desugaring (range counter, array index, string iterator or
+`Iterator.next()`), `match` exhaustiveness and pattern decision trees,
+`Own<T>` drops, `never`-returning calls, and closure-enclosing
+narrowing. Lowering would still have to split, expand and prune the
+skeleton's blocks, while coupling `bind`, the checker and the 15,000-line
+lowerer just to remove ~150 lines of `flow.zena`.
 
-Two limits remain. Where a value held as `Own<T>` is released depends
-on types and on moves, so the release is not in the skeleton and fits
-a pass on ZIR after lowering. And narrowing runs on the skeleton
-before lowering has removed any edge, so narrowing has to assume that
-any step inside a `try` may throw. Narrowing in a `catch` block is
-then slightly more cautious than it could be. The fact passes are not
-affected, because they run on ZIR, after those edges are gone.
+The second is having no flow graph in the checker at all, by narrowing
+only names that cannot change (`let`, parameters, paths of immutable
+fields), as Rust and Swift do. Zena narrows `var` locals today, and
+keeping `flow.zena` preserves that at low cost.
 
-Two other arrangements were considered and set aside.
-
-The first is to have no graph in the checker at all, by narrowing only
-names that cannot change: a `let`, a parameter, a path of immutable
-fields. Rust and Swift narrow only such names, and that is why each
-has a single control-flow graph, in its IR. Zena narrows `var` locals
-today, and the skeleton keeps that, so the restriction is not needed.
-
-The second is lowering before type checking. Zig lowers each file to
-an untyped IR and does type analysis on the IR. Zena's inference follows the shape of the syntax
-tree: a lambda's parameter types, a literal's type and overload choice
-all come from an expected type flowing down the tree. The checker is
-also not where a compile spends its time. So the checker stays on the
-tree.
+The third is lowering before type checking. Zig lowers each file to an
+untyped IR and does type analysis on the IR. Zena's inference follows
+the shape of the syntax tree: a lambda's parameter types, a literal's
+type and overload choice all come from an expected type flowing down
+the tree. The checker is also not where a compile spends its time, so
+the checker stays on the syntax tree.
 
 ### Facts shared between passes
 
@@ -2204,7 +2174,7 @@ or leaves **Open**.
 | A tool writes found facts into the source as clauses                              | Decided, not built ([verifier.md](verifier.md))           |
 | Lower to what is known, and refine when the program is known                      | Decided in principle; [ir.md](ir.md) plans most of it     |
 | Every stage that makes or refines ZIR is called lowering                          | Proposed; [ir.md](ir.md) still says "link"                |
-| A control-flow skeleton from syntax, shared by checker and lowering               | Proposed, not designed                                    |
+| Narrowing stays in `flow.zena`; template ZIR owns the real CFG (no skeleton)      | Proposed                                                  |
 | `pop()` on an empty array is a failed precondition                                | Proposed                                                  |
 | Generic inference takes the base type when arguments mix the two                  | Proposed                                                  |
 | The pass of fixed rules is called value analysis                                  | Proposed                                                  |
