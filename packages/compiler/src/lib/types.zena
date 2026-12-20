@@ -2223,7 +2223,7 @@ export function mergeHandleMembers(
 export function foldRefinementsIntoBases(members: GrowableArray<Type>): GrowableArray<Type> {
   var hasRefinement = false;
   for (let member in members) {
-    if (member is TypeAliasType && member.predicate != null) {
+    if (member is TypeAliasType && member.isStructuralRefinement) {
       hasRefinement = true;
     }
   }
@@ -2237,7 +2237,7 @@ export function foldRefinementsIntoBases(members: GrowableArray<Type>): Growable
     var hops = 0;
     while (level is TypeAliasType && hops < 32 && !absorbed) {
       let alias = level;
-      if (alias.predicate == null) {
+      if (!alias.isStructuralRefinement) {
         break;
       }
       level = alias.target;
@@ -2846,6 +2846,8 @@ function substituteInType(
           alias.declaringModule
         );
         inst.intrinsicName = alias.intrinsicName;
+        inst.predicate = alias.predicate;
+        inst.isStructuralRefinement = alias.isStructuralRefinement;
         // A substitution that closes an intrinsic alias's argument
         // normalizes the alias away; applyTypeIntrinsic is a no-op
         // for ordinary aliases and while the argument is still open.
@@ -3567,13 +3569,16 @@ export final class TypeAliasType(
   var intrinsicName: String | null = null;
   /**
    * The `where` clause of a refinement, `type Positive = i32 where
-   * (self > 0)`, and null for any other alias. A refinement is distinct,
-   * so it is nominal and erased as a distinct type is; what the clause
-   * adds is that a `Positive` is also an `i32`, and that a value becomes
-   * one only where the condition is known to hold
-   * (docs/design/refinement-types.md).
+   * (self > 0)`, and null for any other alias.
    */
   var predicate: ContractClause | null = null;
+  /**
+   * True for a plain `where` refinement (`type Positive = i32 where (self > 0)`)
+   * without `distinct` or `opaque`. Such a refinement is assignable to its base
+   * type and participates in structural refinement subtyping; a `distinct` or
+   * `opaque` refinement keeps its nominal domain barrier.
+   */
+  var isStructuralRefinement: boolean = false;
 }
 
 
@@ -3799,7 +3804,7 @@ export function unwrapAliases(t: Type): Type {
   var hops = 0;
   while (curr is TypeAliasType && hops < 32) {
     let ta = curr;
-    if ((ta.isDistinct && ta.predicate == null) || ta.intrinsicName != null || ta.resolving) {
+    if ((ta.isDistinct && !ta.isStructuralRefinement) || ta.intrinsicName != null || ta.resolving) {
       break;
     }
     curr = ta.target;
@@ -3814,24 +3819,44 @@ export function unwrapAliases(t: Type): Type {
 }
 
 /**
- * The type before `where` when `t` is a refinement, and `t` itself
- * otherwise: `i32` for `Positive`, and for a refinement of a
- * refinement the first type under them that is not one. A built-in
- * operator works on this type, so `p + 1` with `p: Positive` adds two
- * `i32`s and gives an `i32`, never a `Positive`.
+ * Whether `t` is a plain structural `where` refinement (not `distinct` or `opaque`).
+ */
+export function isStructuralRefinement(t: Type): boolean {
+  return t is TypeAliasType && t.isStructuralRefinement;
+}
+
+/**
+ * The type before `where` when `t` is a structural refinement, and `t` itself
+ * otherwise: `i32` for `Positive`, `Port` for `type HighPort = Port where (...)`
+ * where `Port` is a `distinct` refinement. A built-in operator works on this
+ * type, so `p + 1` with `p: Positive` adds two `i32`s and gives an `i32`, while
+ * a `distinct` refinement stops unwrapping at its domain barrier.
  */
 export function refinementBase(t: Type): Type {
   var curr = t;
   var hops = 0;
   while (curr is TypeAliasType && hops < 32) {
     let ta = curr;
-    if (ta.predicate == null) {
+    if (!ta.isStructuralRefinement) {
       break;
     }
     curr = ta.target;
     hops += 1;
   }
   return curr;
+}
+
+/**
+ * The type before `where` for a cast or test targeting `t`: peels `t` itself
+ * when `t` is a refinement (including a `distinct` or `opaque` refinement),
+ * and any structural refinements underneath it, stopping at any further
+ * `distinct` or `opaque` barrier.
+ */
+export function castRefinementBase(t: Type): Type {
+  if (t is TypeAliasType && t.predicate != null) {
+    return refinementBase(t.target);
+  }
+  return refinementBase(t);
 }
 
 /**
@@ -4258,6 +4283,8 @@ export function instantiateTypeAliasType(
     source.declaringModule
   );
   inst.intrinsicName = source.intrinsicName;
+  inst.predicate = source.predicate;
+  inst.isStructuralRefinement = source.isStructuralRefinement;
   return inst;
 }
 

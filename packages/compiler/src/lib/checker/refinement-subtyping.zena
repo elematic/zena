@@ -1,0 +1,861 @@
+/**
+ * Structural subtyping between plain `where` refinement types
+ * (docs/design/refinement-types.md, "Identity").
+ *
+ * Plain `type R = Base where (P)` refinements are structural constraints over
+ * `Base`. A `source` structural refinement is assignable to a `target`
+ * structural refinement when they refine the same base type and every conjunct
+ * of `target`'s predicates is proved by `source`'s predicates:
+ *
+ * - identical predicates (modulo `self` and resolved symbols, including
+ *   commutative operators and flipped comparisons such as `0 < self` and
+ *   `self > 0`),
+ * - declared sub-refinement chains (`Even` over `Positive`),
+ * - conjunction splitting (`A && B` implies `A` and `B`) and disjunction
+ *   introduction (`A` implies `A || B`),
+ * - constant-bound integer intervals (`self > 0` implies `self >= 0`,
+ *   `self >= 1`, `self != 0`; `!(self <= 0)` implies `self > 0` for integers),
+ * - constant-bound float intervals without `!` negation (preserving NaN
+ *   soundness: `self > 0.0` implies `self >= 0.0` and `self != 0.0`, while
+ *   `!(self <= 0.0)` does not imply `self > 0.0`).
+ *
+ * `distinct` and `opaque` refinements are strictly nominal and never enter
+ * this check.
+ */
+import { parseF64 } from 'zena:core';
+import {
+  AsExpression, BinaryExpression, BooleanLiteral, CallExpression, Expression,
+  Identifier, IndexExpression, MemberExpression, NullLiteral, NumberLiteral,
+  StringLiteral, UnaryExpression
+} from '../ast.zena';
+import { Symbol } from '../scope/symbol.zena';
+import { SemanticModel } from '../semantic-model.zena';
+import {
+  I16Type, I32Type, I64Type, I8Type, Type, TypeAliasType,
+  U16Type, U32Type, U64Type, U8Type, baseType, integerLiteralMagnitude,
+  integerLiteralRadix, isBigIntLiteralRaw, isFloatType, isIntegerType,
+  refinementBase, typesEqual
+} from '../types.zena';
+import { CheckerContext } from './context.zena';
+
+/** One conjunct from a refinement's `where` clause, paired with its library model and `self` symbol. */
+final class PredicateAtom(
+  expr: Expression,
+  model: SemanticModel,
+  selfSymbol: Symbol | null
+)
+
+/** A normalized comparison `subject op constant` over an integer or float expression. */
+final class IntComparison(
+  subject: PredicateAtom,
+  operator: String,
+  value: i64
+)
+
+final class FloatComparison(
+  subject: PredicateAtom,
+  operator: String,
+  value: f64
+)
+
+/** Sound closed integer interval `[lo, hi]` with excluded points for one subject expression. */
+final class IntBounds {
+  subject: PredicateAtom;
+  var hasLo: boolean = false;
+  var lo: i64 = 0;
+  var hasHi: boolean = false;
+  var hi: i64 = 0;
+  notEquals: GrowableArray<i64> = new GrowableArray<i64>();
+
+  new(this.subject);
+
+  seedForType(t: Type): void {
+    match (baseType(t)) {
+      case I8Type: { this.#tightenLo(-128); this.#tightenHi(127); }
+      case U8Type: { this.#tightenLo(0); this.#tightenHi(255); }
+      case I16Type: { this.#tightenLo(-32768); this.#tightenHi(32767); }
+      case U16Type: { this.#tightenLo(0); this.#tightenHi(65535); }
+      case I32Type: { this.#tightenLo(-2147483648); this.#tightenHi(2147483647); }
+      case U32Type: { this.#tightenLo(0); this.#tightenHi(4294967295); }
+      case I64Type: {
+        // -9223372036854775808 is written without an overflowing literal.
+        this.#tightenLo(-9223372036854775807 - 1);
+        this.#tightenHi(9223372036854775807);
+      }
+      case U64Type: {
+        // u64.MAX exceeds i64, so leave the upper bound open.
+        this.#tightenLo(0);
+      }
+      case _: {}
+    }
+  }
+
+  #tightenLo(v: i64): void {
+    if (!this.hasLo || v > this.lo) {
+      this.hasLo = true;
+      this.lo = v;
+    }
+  }
+
+  #tightenHi(v: i64): void {
+    if (!this.hasHi || v < this.hi) {
+      this.hasHi = true;
+      this.hi = v;
+    }
+  }
+
+  apply(op: String, k: i64): void {
+    let i64Max: i64 = 9223372036854775807;
+    let i64Min: i64 = -9223372036854775807 - 1;
+    if (op == ">") {
+      if (k < i64Max) {
+        this.#tightenLo(k + 1);
+      }
+    } else if (op == ">=") {
+      this.#tightenLo(k);
+    } else if (op == "<") {
+      if (k > i64Min) {
+        this.#tightenHi(k - 1);
+      }
+    } else if (op == "<=") {
+      this.#tightenHi(k);
+    } else if (op == "==") {
+      this.#tightenLo(k);
+      this.#tightenHi(k);
+    } else if (op == "!=") {
+      this.notEquals.push(k);
+    }
+  }
+
+  implies(op: String, c: i64): boolean {
+    if (op == ">") {
+      return this.hasLo && this.lo > c;
+    }
+    if (op == ">=") {
+      return this.hasLo && this.lo >= c;
+    }
+    if (op == "<") {
+      return this.hasHi && this.hi < c;
+    }
+    if (op == "<=") {
+      return this.hasHi && this.hi <= c;
+    }
+    if (op == "==") {
+      return this.hasLo && this.hasHi && this.lo == c && this.hi == c;
+    }
+    if (op == "!=") {
+      if ((this.hasLo && this.lo > c) || (this.hasHi && this.hi < c)) {
+        return true;
+      }
+      for (let v in this.notEquals) {
+        if (v == c) { return true; }
+      }
+    }
+    return false;
+  }
+}
+
+/** Sound non-NaN float interval for one subject expression. */
+final class FloatBounds {
+  subject: PredicateAtom;
+  var hasLo: boolean = false;
+  var lo: f64 = 0.0;
+  var loStrict: boolean = false;
+  var hasHi: boolean = false;
+  var hi: f64 = 0.0;
+  var hiStrict: boolean = false;
+  notEquals: GrowableArray<f64> = new GrowableArray<f64>();
+
+  new(this.subject);
+
+  #tightenLo(v: f64, strict: boolean): void {
+    if (!this.hasLo || v > this.lo || (v == this.lo && strict && !this.loStrict)) {
+      this.hasLo = true;
+      this.lo = v;
+      this.loStrict = strict;
+    }
+  }
+
+  #tightenHi(v: f64, strict: boolean): void {
+    if (!this.hasHi || v < this.hi || (v == this.hi && strict && !this.hiStrict)) {
+      this.hasHi = true;
+      this.hi = v;
+      this.hiStrict = strict;
+    }
+  }
+
+  apply(op: String, k: f64): void {
+    if (op == ">") {
+      this.#tightenLo(k, true);
+    } else if (op == ">=") {
+      this.#tightenLo(k, false);
+    } else if (op == "<") {
+      this.#tightenHi(k, true);
+    } else if (op == "<=") {
+      this.#tightenHi(k, false);
+    } else if (op == "==") {
+      this.#tightenLo(k, false);
+      this.#tightenHi(k, false);
+    } else if (op == "!=") {
+      this.notEquals.push(k);
+    }
+  }
+
+  implies(op: String, c: f64): boolean {
+    if (op == ">") {
+      return this.hasLo && (this.lo > c || (this.lo == c && this.loStrict));
+    }
+    if (op == ">=") {
+      return this.hasLo && this.lo >= c;
+    }
+    if (op == "<") {
+      return this.hasHi && (this.hi < c || (this.hi == c && this.hiStrict));
+    }
+    if (op == "<=") {
+      return this.hasHi && this.hi <= c;
+    }
+    if (op == "==") {
+      return this.hasLo && this.hasHi && !this.loStrict && !this.hiStrict &&
+          this.lo == c && this.hi == c;
+    }
+    if (op == "!=") {
+      if (this.hasLo && (this.lo > c || (this.lo == c && this.loStrict))) {
+        return true;
+      }
+      if (this.hasHi && (this.hi < c || (this.hi == c && this.hiStrict))) {
+        return true;
+      }
+      for (let v in this.notEquals) {
+        if (v == c) { return true; }
+      }
+    }
+    return false;
+  }
+}
+
+/**
+ * Whether structural refinement `source` implies structural refinement `target`.
+ * Both must be plain `where` refinements (not `distinct`/`opaque`) over the
+ * same base type.
+ */
+export function structuralRefinementImplies(
+  ctx: CheckerContext,
+  source: TypeAliasType,
+  target: TypeAliasType
+): boolean {
+  if (!source.isStructuralRefinement || !target.isStructuralRefinement) {
+    return false;
+  }
+  let sourceBase = refinementBase(source);
+  let targetBase = refinementBase(target);
+  if (!typesEqual(sourceBase, targetBase)) {
+    return false;
+  }
+
+  let sourceAtoms = collectRefinementAtoms(ctx, source);
+  let targetAtoms = collectRefinementAtoms(ctx, target);
+  if (targetAtoms.length == 0) {
+    return false;
+  }
+
+  // Build integer and float interval tables lazily from `sourceAtoms`.
+  let intTable = new GrowableArray<IntBounds>();
+  let floatTable = new GrowableArray<FloatBounds>();
+  for (let atom in sourceAtoms) {
+    let intCmp = extractIntComparison(ctx, atom, sourceBase);
+    if (intCmp != null) {
+      let entry = findOrCreateIntBounds(ctx, intTable, intCmp.subject, sourceBase);
+      entry.apply(intCmp.operator, intCmp.value);
+      continue;
+    }
+    let floatCmp = extractFloatComparison(ctx, atom, sourceBase);
+    if (floatCmp != null) {
+      let entry = findOrCreateFloatBounds(ctx, floatTable, floatCmp.subject);
+      entry.apply(floatCmp.operator, floatCmp.value);
+    }
+  }
+
+  for (let tAtom in targetAtoms) {
+    if (!atomImplied(ctx, sourceAtoms, intTable, floatTable, tAtom, sourceBase, 8)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Collect all flattened `&&` conjuncts across a structural refinement chain. */
+function collectRefinementAtoms(
+  ctx: CheckerContext,
+  refinement: TypeAliasType
+): GrowableArray<PredicateAtom> {
+  let atoms = new GrowableArray<PredicateAtom>();
+  var current: Type = refinement;
+  var hops = 0;
+  while (current is TypeAliasType && hops < 32) {
+    let alias = current;
+    if (!alias.isStructuralRefinement) {
+      break;
+    }
+    let clause = alias.predicate;
+    if (clause != null) {
+      let model = ctx.modelOfLibrary(alias.declaringModule) ?? ctx.model;
+      let selfSym = model.resolveDirect(clause);
+      flattenConjunctions(clause.condition, model, selfSym, atoms);
+    }
+    current = alias.target;
+    hops += 1;
+  }
+  return atoms;
+}
+
+function flattenConjunctions(
+  expr: Expression,
+  model: SemanticModel,
+  selfSym: Symbol | null,
+  out: GrowableArray<PredicateAtom>
+): void {
+  if (let BinaryExpression {operator, left, right} = expr) {
+    if (operator == "&&") {
+      flattenConjunctions(left, model, selfSym, out);
+      flattenConjunctions(right, model, selfSym, out);
+      return;
+    }
+  }
+  out.push(new PredicateAtom(expr, model, selfSym));
+}
+
+function atomImplied(
+  ctx: CheckerContext,
+  sourceAtoms: GrowableArray<PredicateAtom>,
+  intTable: GrowableArray<IntBounds>,
+  floatTable: GrowableArray<FloatBounds>,
+  target: PredicateAtom,
+  base: Type,
+  depth: i32
+): boolean {
+  if (depth <= 0) {
+    return false;
+  }
+  // 1. Direct syntactic / semantic match against any source conjunct.
+  for (let sAtom in sourceAtoms) {
+    if (samePredicateAtom(ctx, sAtom, target, 16)) {
+      return true;
+    }
+  }
+  // 2. Disjunction introduction: `A || B` holds if either side is implied.
+  if (let BinaryExpression {operator, left, right} = target.expr) {
+    if (operator == "||") {
+      let leftAtom = new PredicateAtom(left, target.model, target.selfSymbol);
+      if (atomImplied(ctx, sourceAtoms, intTable, floatTable, leftAtom, base, depth - 1)) {
+        return true;
+      }
+      let rightAtom = new PredicateAtom(right, target.model, target.selfSymbol);
+      if (atomImplied(ctx, sourceAtoms, intTable, floatTable, rightAtom, base, depth - 1)) {
+        return true;
+      }
+    }
+  }
+  // 3. Constant-bound integer interval implication.
+  let intCmp = extractIntComparison(ctx, target, base);
+  if (intCmp != null) {
+    let bounds = findIntBounds(ctx, intTable, intCmp.subject);
+    if (bounds != null && bounds.implies(intCmp.operator, intCmp.value)) {
+      return true;
+    }
+    // Check type-intrinsic bounds even when no source atom constrained this subject
+    // (e.g. `u8` always satisfies `self >= 0`).
+    let subjType = subjectNumericType(intCmp.subject, base);
+    if (subjType != null && isIntegerType(subjType)) {
+      let seeded = new IntBounds(intCmp.subject);
+      seeded.seedForType(subjType);
+      if (seeded.implies(intCmp.operator, intCmp.value)) {
+        return true;
+      }
+    }
+  }
+  // 4. Constant-bound float interval implication (NaN-safe).
+  let floatCmp = extractFloatComparison(ctx, target, base);
+  if (floatCmp != null) {
+    let bounds = findFloatBounds(ctx, floatTable, floatCmp.subject);
+    if (bounds != null && bounds.implies(floatCmp.operator, floatCmp.value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findIntBounds(
+  ctx: CheckerContext,
+  table: GrowableArray<IntBounds>,
+  subject: PredicateAtom
+): IntBounds | null {
+  for (let entry in table) {
+    if (samePredicateAtom(ctx, entry.subject, subject, 16)) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+function findOrCreateIntBounds(
+  ctx: CheckerContext,
+  table: GrowableArray<IntBounds>,
+  subject: PredicateAtom,
+  base: Type
+): IntBounds {
+  let existing = findIntBounds(ctx, table, subject);
+  if (existing != null) {
+    return existing;
+  }
+  let created = new IntBounds(subject);
+  let subjType = subjectNumericType(subject, base);
+  if (subjType != null) {
+    created.seedForType(subjType);
+  }
+  table.push(created);
+  return created;
+}
+
+function findFloatBounds(
+  ctx: CheckerContext,
+  table: GrowableArray<FloatBounds>,
+  subject: PredicateAtom
+): FloatBounds | null {
+  for (let entry in table) {
+    if (samePredicateAtom(ctx, entry.subject, subject, 16)) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+function findOrCreateFloatBounds(
+  ctx: CheckerContext,
+  table: GrowableArray<FloatBounds>,
+  subject: PredicateAtom
+): FloatBounds {
+  let existing = findFloatBounds(ctx, table, subject);
+  if (existing != null) {
+    return existing;
+  }
+  let created = new FloatBounds(subject);
+  table.push(created);
+  return created;
+}
+
+/** Whether `expr` is the `self` identifier of `atom`. */
+function isSelfIdentifier(expr: Expression, model: SemanticModel, selfSym: Symbol | null): boolean {
+  if (!(expr is Identifier) || selfSym == null) {
+    return false;
+  }
+  let resolved = model.resolveDirect(expr);
+  return resolved != null && resolved.resolveTarget() === selfSym;
+}
+
+/**
+ * The numeric type of `subject` (either `self` directly, using `base`, or the
+ * checked node type of a subexpression like `self.lo` / `self.utf8.length`).
+ */
+function subjectNumericType(subject: PredicateAtom, base: Type): Type | null {
+  if (isSelfIdentifier(subject.expr, subject.model, subject.selfSymbol)) {
+    let b = baseType(base);
+    if (isIntegerType(b) || isFloatType(b)) {
+      return b;
+    }
+    return null;
+  }
+  let nt = subject.model.getNodeType(subject.expr);
+  if (nt != null) {
+    let b = baseType(refinementBase(nt));
+    if (isIntegerType(b) || isFloatType(b)) {
+      return b;
+    }
+  }
+  return null;
+}
+
+/** Reverses a comparison operator when swapping operands (`a < b` <=> `b > a`). */
+function flipComparison(op: String): String | null {
+  if (op == "<") { return ">"; }
+  if (op == "<=") { return ">="; }
+  if (op == ">") { return "<"; }
+  if (op == ">=") { return "<="; }
+  if (op == "==" || op == "!=") { return op; }
+  return null;
+}
+
+/** Negates an integer comparison operator (`!(a <= b)` <=> `a > b`). Never used for floats. */
+function negateIntComparison(op: String): String | null {
+  if (op == "<") { return ">="; }
+  if (op == "<=") { return ">"; }
+  if (op == ">") { return "<="; }
+  if (op == ">=") { return "<"; }
+  if (op == "==") { return "!="; }
+  if (op == "!=") { return "=="; }
+  return null;
+}
+
+function isComparisonOp(op: String) {
+  return op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "!=";
+}
+
+function isCommutativeOp(op: String) {
+  return op == "==" || op == "!=" || op == "+" || op == "*" ||
+      op == "&" || op == "|" || op == "^" || op == "||";
+}
+
+/** Extracts an integer constant in `i64` range from a literal or literal `let`. */
+function extractIntConstant(
+  ctx: CheckerContext,
+  expr: Expression,
+  model: SemanticModel,
+  selfSym: Symbol | null
+): inline (true, i64) | (false, _) {
+  if (expr is NumberLiteral) {
+    return parseDecimalI64(expr.raw, false);
+  }
+  if (let UnaryExpression {operator, argument} = expr) {
+    if (operator == "-" && argument is NumberLiteral) {
+      return parseDecimalI64(argument.raw, true);
+    }
+  }
+  if (expr is Identifier && !isSelfIdentifier(expr, model, selfSym)) {
+    let resolved = model.resolveDirect(expr);
+    if (resolved != null) {
+      let target = resolved.resolveTarget();
+      let home = ctx.modelOfLibrary(target.modulePath);
+      let init = if (home != null) home.literalInitializerOf(target) else null;
+      if (init != null) {
+        return extractIntConstant(ctx, init, home ?? model, null);
+      }
+    }
+  }
+  return (false, _);
+}
+
+function parseDecimalI64(raw: String, negative: boolean): inline (true, i64) | (false, _) {
+  if (raw.contains('.') || isBigIntLiteralRaw(raw)) {
+    return (false, _);
+  }
+  let (radix, _) = integerLiteralRadix(raw);
+  if (radix != 10) {
+    return (false, _);
+  }
+  if (let (true, magnitude) = integerLiteralMagnitude(raw)) {
+    if (magnitude <= (9223372036854775807 as u64)) {
+      let value = magnitude as i64;
+      return (true, if (negative) -value else value);
+    }
+    if (negative && magnitude == (9223372036854775808 as u64)) {
+      return (true, -9223372036854775807 - 1);
+    }
+  }
+  return (false, _);
+}
+
+/** Extracts a non-NaN float constant from a literal or literal `let`. */
+function extractFloatConstant(
+  ctx: CheckerContext,
+  expr: Expression,
+  model: SemanticModel,
+  selfSym: Symbol | null
+): inline (true, f64) | (false, _) {
+  if (expr is NumberLiteral) {
+    return parseCleanF64(expr.raw, false);
+  }
+  if (let UnaryExpression {operator, argument} = expr) {
+    if (operator == "-" && argument is NumberLiteral) {
+      return parseCleanF64(argument.raw, true);
+    }
+  }
+  if (expr is Identifier && !isSelfIdentifier(expr, model, selfSym)) {
+    let resolved = model.resolveDirect(expr);
+    if (resolved != null) {
+      let target = resolved.resolveTarget();
+      let home = ctx.modelOfLibrary(target.modulePath);
+      let init = if (home != null) home.literalInitializerOf(target) else null;
+      if (init != null) {
+        return extractFloatConstant(ctx, init, home ?? model, null);
+      }
+    }
+  }
+  return (false, _);
+}
+
+function parseCleanF64(raw: String, negative: boolean): inline (true, f64) | (false, _) {
+  if (isBigIntLiteralRaw(raw)) {
+    return (false, _);
+  }
+  let (radix, _) = integerLiteralRadix(raw);
+  if (radix != 10) {
+    return (false, _);
+  }
+  var clean = raw;
+  if (raw.contains('_')) {
+    var out = '';
+    var i = 0;
+    while (i < raw.length) {
+      if (raw.getByteAt(i) != 95) {
+        out = out + raw.sliceBytes(i, i + 1);
+      }
+      i += 1;
+    }
+    clean = out;
+  }
+  let v = parseF64(clean);
+  if (v != v) {
+    return (false, _);
+  }
+  return (true, if (negative) -v else v);
+}
+
+/**
+ * Extracts `subject op constant` for an integer subject from `atom`.
+ * Handles reversed comparisons (`0 < self`) and negated integer comparisons
+ * (`!(self <= 0)`). Rejects negative constants on `u64` subjects.
+ */
+function extractIntComparison(
+  ctx: CheckerContext,
+  atom: PredicateAtom,
+  base: Type
+): IntComparison | null {
+  var expr = atom.expr;
+  var negated = false;
+  if (let UnaryExpression {operator, argument} = expr) {
+    if (operator == "!") {
+      negated = true;
+      expr = argument;
+    }
+  }
+  if (!(expr is BinaryExpression)) {
+    return null;
+  }
+  let bin = expr;
+  if (!isComparisonOp(bin.operator)) {
+    return null;
+  }
+  var op = bin.operator;
+  if (negated) {
+    let negOp = negateIntComparison(op);
+    if (negOp == null) { return null; }
+    op = negOp;
+  }
+
+  // Try `subject op constant`.
+  if (let (true, k) = extractIntConstant(ctx, bin.right, atom.model, atom.selfSymbol)) {
+    let subj = new PredicateAtom(bin.left, atom.model, atom.selfSymbol);
+    let subjType = subjectNumericType(subj, base);
+    if (subjType != null && isIntegerType(subjType)) {
+      if (baseType(subjType) is U64Type && k < 0) {
+        return null;
+      }
+      return new IntComparison(subj, op, k);
+    }
+  }
+  // Try `constant op subject` -> flip operator.
+  if (let (true, k) = extractIntConstant(ctx, bin.left, atom.model, atom.selfSymbol)) {
+    let flipped = flipComparison(op);
+    if (flipped == null) { return null; }
+    let subj = new PredicateAtom(bin.right, atom.model, atom.selfSymbol);
+    let subjType = subjectNumericType(subj, base);
+    if (subjType != null && isIntegerType(subjType)) {
+      if (baseType(subjType) is U64Type && k < 0) {
+        return null;
+      }
+      return new IntComparison(subj, flipped, k);
+    }
+  }
+  return null;
+}
+
+/**
+ * Extracts `subject op constant` for a float subject from `atom`.
+ * Does NOT rewrite `!` negation so IEEE-754 NaN semantics stay sound.
+ */
+function extractFloatComparison(
+  ctx: CheckerContext,
+  atom: PredicateAtom,
+  base: Type
+): FloatComparison | null {
+  if (!(atom.expr is BinaryExpression)) {
+    return null;
+  }
+  let bin = atom.expr;
+  if (!isComparisonOp(bin.operator)) {
+    return null;
+  }
+  let op = bin.operator;
+  if (let (true, k) = extractFloatConstant(ctx, bin.right, atom.model, atom.selfSymbol)) {
+    let subj = new PredicateAtom(bin.left, atom.model, atom.selfSymbol);
+    let subjType = subjectNumericType(subj, base);
+    if (subjType != null && isFloatType(subjType)) {
+      return new FloatComparison(subj, op, k);
+    }
+  }
+  if (let (true, k) = extractFloatConstant(ctx, bin.left, atom.model, atom.selfSymbol)) {
+    let flipped = flipComparison(op);
+    if (flipped == null) { return null; }
+    let subj = new PredicateAtom(bin.right, atom.model, atom.selfSymbol);
+    let subjType = subjectNumericType(subj, base);
+    if (subjType != null && isFloatType(subjType)) {
+      return new FloatComparison(subj, flipped, k);
+    }
+  }
+  return null;
+}
+
+/**
+ * Structural/semantic equivalence of two predicate expressions, identifying
+ * each clause's `self` symbol and comparing other identifiers by their resolved
+ * target symbol (or constant value).
+ */
+function samePredicateAtom(
+  ctx: CheckerContext,
+  a: PredicateAtom,
+  b: PredicateAtom,
+  depth: i32
+): boolean {
+  if (depth <= 0) {
+    return false;
+  }
+  let ea = a.expr;
+  let eb = b.expr;
+  let next = depth - 1;
+
+  // Both integer constants with equal value (e.g. `MAX_WIDTH` and `64`).
+  if (let (true, ia) = extractIntConstant(ctx, ea, a.model, a.selfSymbol)) {
+    if (let (true, ib) = extractIntConstant(ctx, eb, b.model, b.selfSymbol)) {
+      return ia == ib;
+    }
+  }
+
+  return match (ea) {
+    case Identifier as idA: {
+      if (!(eb is Identifier)) { return false; }
+      let selfA = isSelfIdentifier(ea, a.model, a.selfSymbol);
+      let selfB = isSelfIdentifier(eb, b.model, b.selfSymbol);
+      if (selfA || selfB) {
+        return selfA && selfB;
+      }
+      let symA = a.model.resolveDirect(idA);
+      let symB = b.model.resolveDirect(eb);
+      if (symA != null && symB != null) {
+        return symA.resolveTarget().id == symB.resolveTarget().id;
+      }
+      false
+    }
+    case NumberLiteral as numA: {
+      if (!(eb is NumberLiteral)) { return false; }
+      numA.raw == eb.raw
+    }
+    case StringLiteral as strA: {
+      if (!(eb is StringLiteral)) { return false; }
+      strA.value == eb.value
+    }
+    case BooleanLiteral as boolA: {
+      if (!(eb is BooleanLiteral)) { return false; }
+      boolA.value == eb.value
+    }
+    case NullLiteral: eb is NullLiteral
+    case UnaryExpression as unA: {
+      if (!(eb is UnaryExpression) || unA.operator != eb.operator) {
+        return false;
+      }
+      samePredicateAtom(ctx,
+          new PredicateAtom(unA.argument, a.model, a.selfSymbol),
+          new PredicateAtom(eb.argument, b.model, b.selfSymbol),
+          next)
+    }
+    case BinaryExpression as binA: {
+      if (!(eb is BinaryExpression)) { return false; }
+      let aL = new PredicateAtom(binA.left, a.model, a.selfSymbol);
+      let aR = new PredicateAtom(binA.right, a.model, a.selfSymbol);
+      let bL = new PredicateAtom(eb.left, b.model, b.selfSymbol);
+      let bR = new PredicateAtom(eb.right, b.model, b.selfSymbol);
+      if (binA.operator == eb.operator) {
+        if (samePredicateAtom(ctx, aL, bL, next) && samePredicateAtom(ctx, aR, bR, next)) {
+          return true;
+        }
+        if (isCommutativeOp(binA.operator) &&
+            samePredicateAtom(ctx, aL, bR, next) && samePredicateAtom(ctx, aR, bL, next)) {
+          return true;
+        }
+      }
+      let flipped = flipComparison(binA.operator);
+      if (flipped != null && flipped == eb.operator) {
+        if (samePredicateAtom(ctx, aL, bR, next) && samePredicateAtom(ctx, aR, bL, next)) {
+          return true;
+        }
+      }
+      false
+    }
+    case MemberExpression as memA: {
+      if (!(eb is MemberExpression)) { return false; }
+      if (memA.isSymbolAccess != eb.isSymbolAccess ||
+          memA.optional != eb.optional ||
+          memA.property.name != eb.property.name) {
+        return false;
+      }
+      if (memA.isSymbolAccess) {
+        let symA = a.model.resolveDirect(memA.property);
+        let symB = b.model.resolveDirect(eb.property);
+        if (symA == null || symB == null ||
+            symA.resolveTarget().id != symB.resolveTarget().id) {
+          return false;
+        }
+      }
+      samePredicateAtom(ctx,
+          new PredicateAtom(memA.object, a.model, a.selfSymbol),
+          new PredicateAtom(eb.object, b.model, b.selfSymbol),
+          next)
+    }
+    case IndexExpression as idxA: {
+      if (!(eb is IndexExpression) || idxA.optional != eb.optional) {
+        return false;
+      }
+      samePredicateAtom(ctx,
+          new PredicateAtom(idxA.object, a.model, a.selfSymbol),
+          new PredicateAtom(eb.object, b.model, b.selfSymbol),
+          next) &&
+      samePredicateAtom(ctx,
+          new PredicateAtom(idxA.index, a.model, a.selfSymbol),
+          new PredicateAtom(eb.index, b.model, b.selfSymbol),
+          next)
+    }
+    case CallExpression as callA: {
+      if (!(eb is CallExpression) || callA.args.length != eb.args.length) {
+        return false;
+      }
+      if (!samePredicateAtom(ctx,
+          new PredicateAtom(callA.callee, a.model, a.selfSymbol),
+          new PredicateAtom(eb.callee, b.model, b.selfSymbol),
+          next)) {
+        return false;
+      }
+      var i = 0;
+      while (i < callA.args.length) {
+        if (!samePredicateAtom(ctx,
+            new PredicateAtom(callA.args[i], a.model, a.selfSymbol),
+            new PredicateAtom(eb.args[i], b.model, b.selfSymbol),
+            next)) {
+          return false;
+        }
+        i += 1;
+      }
+      true
+    }
+    case AsExpression as asA: {
+      if (!(eb is AsExpression)) { return false; }
+      let ta = a.model.getNodeType(asA);
+      let tb = b.model.getNodeType(eb);
+      if (ta == null || tb == null || !typesEqual(ta, tb)) {
+        return false;
+      }
+      samePredicateAtom(ctx,
+          new PredicateAtom(asA.expression, a.model, a.selfSymbol),
+          new PredicateAtom(eb.expression, b.model, b.selfSymbol),
+          next)
+    }
+    case _: false
+  };
+}

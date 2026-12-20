@@ -407,19 +407,33 @@ function literalText(literal: Expression) {
  * The refinement type that `e` is checked against as a literal: `e` is
  * a literal, and `expectedType` is a refinement type, or one and
  * `null`. Null otherwise.
+ *
+ * When `inCast` is false (implicit literal typing such as `let p: Positive = 5`),
+ * only structural refinements qualify: bare literals cannot cross a `distinct`
+ * or `opaque` domain barrier. When `inCast` is true (`8080 as Port`), `distinct`
+ * refinements and same-file `opaque` refinements qualify too; foreign `opaque`
+ * refinements return null so the cast is rejected as forging.
  */
 export function refinementExpectedOfLiteral(
+  ctx: CheckerContext,
   e: Expression,
-  expectedType: Type | null
+  expectedType: Type | null,
+  inCast: boolean = false
 ): TypeAliasType | null {
   if (expectedType == null || !isLiteral(e)) {
     return null;
   }
   let wanted = if (expectedType is UnionType) subtractNullFromType(expectedType) else expectedType;
-  if (wanted is TypeAliasType && wanted.predicate != null) {
-    return wanted;
+  if (!(wanted is TypeAliasType) || wanted.predicate == null) {
+    return null;
   }
-  return null;
+  if (!inCast) {
+    return if (wanted.isStructuralRefinement) wanted else null;
+  }
+  if (wanted.isOpaque && wanted.declaringModule != ctx.filePath) {
+    return null;
+  }
+  return wanted;
 }
 
 /**
@@ -451,11 +465,16 @@ export function typeLiteralAsRefinement(
   // not one, which is the type the literal is written in.
   let refinements = new GrowableArray<TypeAliasType>();
   var base: Type = refinement;
+  var first = true;
   while (base is TypeAliasType) {
     let alias = base;
     if (alias.predicate == null) {
       break;
     }
+    if (!first && !alias.isStructuralRefinement) {
+      break;
+    }
+    first = false;
     refinements.push(alias);
     base = alias.target;
   }

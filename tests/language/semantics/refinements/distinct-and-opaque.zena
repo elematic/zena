@@ -1,0 +1,89 @@
+// @mode: check
+
+// `distinct` and `opaque` refinements create nominal domain barriers while
+// still checking their `where` condition on casts, tests and match arms.
+
+distinct type Port = i32 where (self > 0 && self < 65536);
+distinct type UserId = i32 where (self > 0);
+opaque type SecretPort = i32 where (self > 0 && self < 65536);
+
+type NonNegative = i32 where (self >= 0);
+type Positive = i32 where (self > 0);
+
+// A structural refinement over a `distinct` refinement keeps the `distinct` barrier.
+type HighPort = Port where ((self as i32) >= 1024);
+
+function takesPort(p: Port): i32 {
+  return p as i32;
+}
+
+function takesUserId(u: UserId): i32 {
+  return u as i32;
+}
+
+function takesNonNegative(n: NonNegative): i32 {
+  return n;
+}
+
+function accepted(n: i32, pos: Positive, p: Port, p2: Port, hp: HighPort): i32 {
+  let litPort: Port = 8080 as Port;
+  let fromI32: Port = n as Port;
+  let fromPos: Port = pos as Port;
+  let same: boolean = p == p2;
+  let unwrapped: i32 = p as i32;
+  let upToPort: Port = hp;
+  let downToHigh: HighPort = p as HighPort;
+
+  // Inside its declaring library, `opaque` refinements can be cast and tested.
+  let secretLit: SecretPort = 443 as SecretPort;
+  let secretDyn: SecretPort = n as SecretPort;
+  var secretTested = 0;
+  if (n is SecretPort) {
+    secretTested = n as i32;
+  }
+
+  var tested = 0;
+  if (n is Port) {
+    tested = takesPort(n);
+  }
+  let matched = match (n) {
+    case Port as mp: takesPort(mp)
+    case _: 0
+  };
+  return takesPort(litPort) + takesPort(fromI32) + takesPort(fromPos) +
+      takesPort(upToPort) + (downToHigh as i32) + unwrapped + tested + matched +
+      (secretLit as i32) + (secretDyn as i32) + secretTested + (if (same) 1 else 0);
+}
+
+function rejected(n: i32, nn: NonNegative, pos: Positive, p: Port, u: UserId, hp: HighPort): void {
+  // Bare literals cannot cross a `distinct` or `opaque` barrier without `as`.
+  let barePort: Port = 8080; // @error: Type mismatch
+  let bareSecret: SecretPort = 443; // @error: Type mismatch
+
+  // Compile-time literal validation still runs on `as` casts.
+  let badPort = 70000 as Port; // @error: 70000 is not of type 'Port'
+  let badSecret = 0 as SecretPort; // @error: 0 is not of type 'SecretPort'
+
+  // Nominal barrier: `Port` is not assignable to `i32`, `NonNegative`, `Positive`, or `UserId`.
+  let asInt: i32 = p; // @error: Type mismatch
+  let asNN: NonNegative = p; // @error: Type mismatch
+  let asPos: Positive = p; // @error: Type mismatch
+  let asUser: UserId = p; // @error: Type mismatch
+  let callUser = takesUserId(p); // @error: Type mismatch
+  let callNN = takesNonNegative(p); // @error: Type mismatch
+
+  // Structural refinements cannot silently cross into a `distinct` refinement.
+  let nnToPort: Port = nn; // @error: Type mismatch
+  let posToPort: Port = pos; // @error: Type mismatch
+  let callPort = takesPort(nn); // @error: Type mismatch
+
+  // Arithmetic and cross-domain equality are forbidden without explicit unwrap.
+  let added = p + 1; // @error: operator '+'
+  let diffDomain = p == u; // @error: cannot apply operator '=='
+  let withLit = p == 80; // @error: cannot apply operator '=='
+
+  // Cannot cast directly between distinct refinements or jump across a distinct barrier.
+  let crossCast = u as Port; // @error: Cannot cast 'UserId' to 'Port'
+  let jumpHigh = n as HighPort; // @error: Cannot cast 'i32' to 'HighPort'
+  let hpAsInt: i32 = hp; // @error: Type mismatch
+}

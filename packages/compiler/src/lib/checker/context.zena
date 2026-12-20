@@ -19,7 +19,7 @@ import {
   TypeAliasType, TypeId, TypeInterner, TypeParameterType, U16Type, U32Type,
   U64Type, U8Type, UnionType as UnionT, V128Type, VoidType,
   copyRecursiveAliasKeys, declaringModuleOf, makeTypeIdGenerator,
-  mentionsTypeParams, releaseMemberOf, typeToString, unwrapAliases
+  mentionsTypeParams, castRefinementBase, releaseMemberOf, typeToString, unwrapAliases
 } from '../types.zena';
 import {
   ClosureDependency, EdgeDrop, ModelIndex, SemanticModel, SymbolDependencies
@@ -40,7 +40,7 @@ import {
   OwnDropCandidate, ScopedConsumeCandidate, classifyOwnUses,
   computeOwnIntervals
 } from './ownership.zena';
-import { gainsRefinement, isAssignableTo, typesEqual } from './relations.zena';
+import { gainsRefinement, isAssignableTo, refinementIn, typesEqual } from './relations.zena';
 import { subtractNullFromType } from './unions.zena';
 
 export function lookupBindingTypeInDeps(ctx: CheckerContext, sym: Symbol): Type | null {
@@ -98,6 +98,20 @@ function isInterfaceNarrowing(declared: Type, narrowed: Type): boolean {
   }
   let held = unwrapAliases(subtractNullFromType(declared));
   return held is ClassType || held is InterfaceType;
+}
+
+/**
+ * Whether `narrowed` is a `distinct` or `opaque` refinement whose base type
+ * accepts `declared` (e.g. `n: i32` narrowed by `if (n is Port)`). Because a
+ * `distinct` refinement is not assignable back to its base, `flowTypeOfBinding`
+ * checks this alongside `isAssignableTo` so `is` narrowing works across the
+ * nominal barrier.
+ */
+function isNominalRefinementNarrowing(ctx: CheckerContext, declared: Type, narrowed: Type): boolean {
+  if (!(narrowed is TypeAliasType) || narrowed.predicate == null || narrowed.isStructuralRefinement) {
+    return false;
+  }
+  return isAssignableTo(ctx, declared, castRefinementBase(narrowed));
 }
 
 /**
@@ -576,6 +590,8 @@ export final class CheckerContext {
   /** The symbols whose own path, with no member, is in `#everNarrowedPaths`. */
   #everNarrowedRoots = new Set<i32>();
   #everAssignedSymbols = new Set<i32>();
+  /** Mutable bindings that received a refinement value via initialization or assignment. */
+  #everRefinedAssignedSymbols = new Set<i32>();
 
   /** The bindings declared with `var`, by symbol id. */
   #mutableBindings = new Set<i32>();
@@ -781,6 +797,8 @@ export final class CheckerContext {
    * exempt from the back-edge rule.
    */
   var #flowLoopDeclared = new Array<HashSet<i32>>();
+  /** Loop-header placeholder FlowAssign nodes per open loop, deactivated once the back edge is wired. */
+  var #flowLoopPlaceholders = new Array<GrowableArray<FlowAssign>>();
 
   /**
    * Nodes that already reported use-after-move. Several call paths check
@@ -2009,11 +2027,11 @@ export final class CheckerContext {
         return enumType;
       }
       case TypeAliasDeclaration as ta: {
-        // A refinement is a distinct type that says more.
         let aliasType = new TypeAliasType(
           ta.name.name, null, new HoleType(), ta.isDistinct || ta.predicate != null, null,
           ta.isOpaque, info.modulePath);
         aliasType.predicate = ta.predicate;
+        aliasType.isStructuralRefinement = ta.predicate != null && !ta.isDistinct;
         // Registered before the body resolves, so a body that names the
         // alias itself finds this object.
         this.#sharedState.declaredNominalTypes[info.id] = aliasType;
@@ -2560,9 +2578,45 @@ export final class CheckerContext {
     let node = new FlowAssign(this.#currentFlow, id, assignedType);
     node.id = this.newFlowId();
     this.#everAssignedSymbols.add(id as i32);
+    if (assignedType != null && refinementIn(assignedType) != null) {
+      this.#everRefinedAssignedSymbols.add(id as i32);
+    }
     if (this.#flowExceptionTargets.length > 0) {
       this.#flowExceptionTargets[this.#flowExceptionTargets.length - 1]
         .add(node);
+    }
+    this.#currentFlow = node;
+  }
+
+  /**
+   * Record the initial refinement type of an unannotated `var` whose declared
+   * type was widened to its base type, so flow tracks the initial fact without
+   * marking the variable as reassigned for ownership checks.
+   */
+  recordInitialFlowType(id: SymbolId, initType: Type): void {
+    let node = new FlowAssign(this.#currentFlow, id, initType);
+    node.id = this.newFlowId();
+    this.#everRefinedAssignedSymbols.add(id as i32);
+    this.#currentFlow = node;
+  }
+
+  /**
+   * Record a loop-header placeholder for a symbol assigned inside the loop.
+   * Active while the loop body is checked (before the back edge exists), then
+   * deactivated at `exitFlowLoop` once the real back edge is wired (unless a
+   * closure mutably captures the symbol).
+   */
+  recordLoopPlaceholderAssignment(id: SymbolId): void {
+    let node = new FlowAssign(this.#currentFlow, id, null);
+    node.id = this.newFlowId();
+    this.#everAssignedSymbols.add(id as i32);
+    if (this.#flowExceptionTargets.length > 0) {
+      this.#flowExceptionTargets[this.#flowExceptionTargets.length - 1]
+        .add(node);
+    }
+    if (this.#flowLoopPlaceholders.length > 0) {
+      this.#flowLoopPlaceholders[this.#flowLoopPlaceholders.length - 1]
+        .push(node);
     }
     this.#currentFlow = node;
   }
@@ -2581,6 +2635,7 @@ export final class CheckerContext {
     this.#flowLoopExits.push(exit);
     this.#flowLoopMoves.push(new Array<FlowMove>());
     this.#flowLoopDeclared.push(new Set<i32>());
+    this.#flowLoopPlaceholders.push(new GrowableArray<FlowAssign>());
     this.#flowLoopMemoMarks.push(this.#flowTypeMemoLog.length);
     this.#currentFlow = head;
     return head;
@@ -2598,6 +2653,7 @@ export final class CheckerContext {
     let exit = this.#flowLoopExits.pop();
     let moves = this.#flowLoopMoves.pop();
     let declared = this.#flowLoopDeclared.pop();
+    let placeholders = this.#flowLoopPlaceholders.pop();
     // The back-edge rule (ownership.md §"Where the join rule does not
     // reach"): a binding declared outside the loop and moved inside it
     // must be reinitialized on every path to the back edge — the next
@@ -2620,6 +2676,11 @@ export final class CheckerContext {
       }
     }
     head.add(this.#currentFlow);
+    for (let ph in placeholders) {
+      if (!this.model.mutablyCapturedSymbols.has(ph.symbolId)) {
+        ph.inactive = true;
+      }
+    }
     // The back edge just changed what flows into the header. Only
     // results at joins created inside the loop (id >= the header's) can
     // have traversed the incomplete header — a join created before the
@@ -3432,6 +3493,8 @@ export final class CheckerContext {
     this.#flowExceptionTargets = new Array<FlowJoin>();
     this.#flowLoopMoves = new Array<GrowableArray<FlowMove>>();
     this.#flowLoopDeclared = new Array<HashSet<i32>>();
+    saved.loopPlaceholders = this.#flowLoopPlaceholders;
+    this.#flowLoopPlaceholders = new Array<GrowableArray<FlowAssign>>();
     this.#pendingEdgeIfs = new Array<PendingEdgeIf>();
     saved.borrowUses = this.#bodyBorrowUses;
     this.#bodyBorrowUses = new Array<BorrowUseRec>();
@@ -3471,6 +3534,7 @@ export final class CheckerContext {
     this.#flowExceptionTargets = saved.exceptionTargets;
     this.#flowLoopMoves = saved.loopMoves;
     this.#flowLoopDeclared = saved.loopDeclared;
+    this.#flowLoopPlaceholders = saved.loopPlaceholders;
     this.#pendingEdgeIfs = saved.pendingEdgeIfs;
   }
 
@@ -3523,8 +3587,9 @@ export final class CheckerContext {
     // only for a walk.
     let narrowed = this.#everNarrowedSymbols.has(id) ||
       this.#everNarrowedRoots.has(id);
-    let assigned = si.isMutable && this.#everAssignedSymbols.has(id) &&
-      declared is UnionT;
+    let assigned = si.isMutable &&
+      ((this.#everAssignedSymbols.has(id) && declared is UnionT) ||
+       this.#everRefinedAssignedSymbols.has(id));
     if (!narrowed && !assigned) { return declared; }
     this.#walkCycleMin = 2147483647;
     this.#walkBudget = 100000;
@@ -3540,7 +3605,8 @@ export final class CheckerContext {
     // class-typed `x`: the class may not implement `I`, a subclass may,
     // and the test reads the class's type info (issue #448).
     if (!isAssignableTo(this, r, declared) &&
-        !isInterfaceNarrowing(declared, r)) {
+        !isInterfaceNarrowing(declared, r) &&
+        !isNominalRefinementNarrowing(this, declared, r)) {
       return declared;
     }
     if (this.#canChange(si) && !this.#keepsRefinement(id, declared, r)) {
@@ -3788,7 +3854,7 @@ export final class CheckerContext {
           n = nw.antecedent;
         }
         case FlowAssign as assign: {
-          if ((assign.symbolId as i32) == (s.root as i32)) {
+          if (!assign.inactive && (assign.symbolId as i32) == (s.root as i32)) {
             // A binding reads the stored type, clamped to the declared
             // type at the recording site; a path's object was replaced,
             // so the path is un-narrowed.

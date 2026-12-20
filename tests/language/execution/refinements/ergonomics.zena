@@ -1,0 +1,82 @@
+// @mode: run
+// @stdout: 8080 | Port requires (self > 0 && self < 65536) does not hold | 443 | true | 15 | 10
+
+// Runtime behavior for distinct/opaque refinements, structural subtyping,
+// unannotated var widening, and mixed generic type inference.
+
+distinct type Port = i32 where (self > 0 && self < 65536);
+opaque type SecretPort = i32 where (self > 0 && self < 65536);
+
+type NonNegative = i32 where (self >= 0);
+type Positive = i32 where (self > 0);
+type Even = i32 where (self % 2 == 0);
+type PositiveEven = i32 where (self > 0 && self % 2 == 0);
+type Small = i32 where (self < 10);
+
+function parsePort(n: i32): Port {
+  return n as Port;
+}
+
+function checkPort(n: i32): i32 {
+  if (n is Port) {
+    return n as i32;
+  }
+  return -1;
+}
+
+function matchPort(n: i32): i32 {
+  return match (n) {
+    case Port as p: p as i32
+    case _: 0
+  };
+}
+
+function attemptPort(n: i32): String {
+  try {
+    let p = parsePort(n);
+    return `${p as i32}`;
+  } catch (e) {
+    return e.message;
+  }
+}
+
+function sumStructural(pe: PositiveEven): i32 {
+  let a: Positive = pe;
+  let b: Even = pe;
+  let c: NonNegative = pe;
+  let d: NonNegative = a;
+  return a + b + c + d;
+}
+
+function same<T>(a: T, b: T): boolean {
+  return a == b;
+}
+
+function pick<T>(a: T, b: T): T {
+  return a;
+}
+
+export function main(): void {
+  let okPort = attemptPort(8080);
+  let badPort = attemptPort(70000);
+  let secret = 443 as SecretPort;
+  let portMatch = checkPort(443) == matchPort(443) && checkPort(0) == -1 && matchPort(0) == 0;
+
+  let pe: PositiveEven = 4;
+  let s: Small = 3;
+  // Unannotated var widening.
+  var i = pe;
+  i += 1;
+  i -= 10; // -5
+
+  // Mixed generic inference.
+  let g1 = same(pe, 4) && !same(pe, -1);
+  let g2: NonNegative = pick(pe, 0 as NonNegative);
+  let g3: i32 = pick(pe, s);
+
+  // sumStructural(4) = 16; 16 + i (-5) + g2 (4) = 15
+  let combined = sumStructural(pe) + i + g2;
+  // g3 (4) + 6 = 10
+  let second = g3 + (if (g1 && portMatch) 6 else 0);
+  console.log(`${okPort} | ${badPort} | ${secret as i32} | ${portMatch} | ${combined} | ${second}`);
+}
