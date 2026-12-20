@@ -9,6 +9,7 @@ import { equal, isTrue, isFalse } from 'zena:assert';
 import { FunctionDeclaration, Statement } from '../lib/ast.zena';
 import { PurityAnalysis, PurityVerdict, PurityReason } from '../lib/analysis/purity.zena';
 import { SemanticModel } from '../lib/semantic-model.zena';
+import { PackageConfig } from '../lib/module-resolver.zena';
 import { checkCompilation } from '../lib/compiler.zena';
 import { makeStdlibCompiler, PlainHost, errorDiagnostics } from './test-utils.zena';
 
@@ -236,5 +237,129 @@ export let tests = suite('Purity inference', () => {
     let fixture = await analyze(source);
     isTrue(fixture.verdictOf('relay') === fixture.verdictOf('relay'));
     isTrue(fixture.verdictOf('isEven') === fixture.verdictOf('isEven'));
+  });
+
+  test('cross-package calls require readonly while intra-package inference still peeks into bodies', async () => {
+    let host = new PlainHost();
+    host.addFile('/pkg-b/lib.zena', `
+      export function plain(n: i32): boolean {
+        return n > 0;
+      }
+
+      export readonly function marked(n: i32): boolean {
+        return n > 0;
+      }
+
+      export class Boxed {
+        var value: i32;
+        new(this.value);
+
+        size: i32 {
+          get {
+            return this.value;
+          }
+        }
+
+        mutated: i32 {
+          mutating get {
+            this.value += 1;
+            return this.value;
+          }
+        }
+
+        plainCheck(): boolean {
+          return this.value > 0;
+        }
+
+        readonly safeCheck(): boolean {
+          return this.value > 0;
+        }
+
+        operator ==(other: Boxed): boolean {
+          return this.value == other.value;
+        }
+
+        hashCode(): i32 {
+          return this.value;
+        }
+      }
+    `);
+
+    host.addFile('/pkg-a/helper.zena', `
+      // Same package as /pkg-a/main.zena: no readonly needed, inferred from body.
+      export function samePkgPositive(n: i32): boolean {
+        return n > 0;
+      }
+    `);
+
+    host.addFile('/pkg-a/ok.zena', `
+      import { samePkgPositive } from './helper.zena';
+      import { marked, Boxed } from 'pkg-b/lib';
+
+      export function intraPkg(n: i32): i32 static requires (samePkgPositive(n)) {
+        return n;
+      }
+
+      export function crossPkgReadonly(n: i32): i32
+        static requires (marked(n))
+      {
+        static assert (marked(n));
+        return n;
+      }
+
+      export function crossPkgBuiltins(a: Boxed, b: Boxed, s: String): i32
+        static requires (a.size > 0 && a.safeCheck() && a == b && a.hashCode() == b.hashCode())
+        static requires (s.startsWith('a') && s.length > 0)
+      {
+        return a.size;
+      }
+    `);
+
+    host.addFile('/pkg-a/bad.zena', `
+      import { plain, Boxed } from 'pkg-b/lib';
+
+      export function badFunc(n: i32): i32 static requires (plain(n)) {
+        return n;
+      }
+
+      export function badAssert(n: i32): i32 {
+        static assert (plain(n));
+        return n;
+      }
+
+      export function badMethod(b: Boxed): i32 static requires (b.plainCheck()) {
+        return b.size;
+      }
+
+      export function badMutatingGetter(b: Boxed): i32 static requires (b.mutated > 0) {
+        return b.size;
+      }
+
+      export function badOld(b: Boxed): i32 ensures (result >= old(if (b.plainCheck()) 1 else 0)) {
+        return 1;
+      }
+    `);
+
+    let packages = {
+      'pkg-a' => new PackageConfig('/pkg-a', null),
+      'pkg-b' => new PackageConfig('/pkg-b', null),
+    };
+
+    let compiler = makeStdlibCompiler(host, packages);
+
+    let okComp = await compiler.compile({entry: '/pkg-a/ok.zena', target: 'core'});
+    let okCheck = checkCompilation(okComp);
+    let okErrors = errorDiagnostics(okCheck.diagnostics);
+    equal(okErrors.length, 0, if (okErrors.length > 0) okErrors[0].message else '');
+
+    let badComp = await compiler.compile({entry: '/pkg-a/bad.zena', target: 'core'});
+    let badCheck = checkCompilation(badComp);
+    let badErrors = errorDiagnostics(badCheck.diagnostics);
+    equal(badErrors.length, 5);
+    isTrue(badErrors[0].message.contains("'plain'") && badErrors[0].message.contains("'pkg-b'") && badErrors[0].message.contains("readonly"), badErrors[0].message);
+    isTrue(badErrors[1].message.contains("static assert") && badErrors[1].message.contains("'plain'") && badErrors[1].message.contains("readonly"), badErrors[1].message);
+    isTrue(badErrors[2].message.contains("'plainCheck'") && badErrors[2].message.contains("'pkg-b'") && badErrors[2].message.contains("readonly"), badErrors[2].message);
+    isTrue(badErrors[3].message.contains("mutating") && badErrors[3].message.contains("'pkg-b'"), badErrors[3].message);
+    isTrue(badErrors[4].message.contains("old") && badErrors[4].message.contains("'plainCheck'") && badErrors[4].message.contains("readonly"), badErrors[4].message);
   });
 });

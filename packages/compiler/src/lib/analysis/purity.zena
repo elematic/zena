@@ -223,6 +223,37 @@ function effectVerdict(description: String) {
   return verdict;
 }
 
+/** A verdict for a cross-package call promised to change nothing, without peeking into its body. */
+function readsOnlyVerdict(description: String, path: String, loc: SourceLocation | null) {
+  let verdict = new PurityVerdict();
+  let reason = new PurityReason(description, loc, path, null);
+  verdict.stateRead = reason;
+  verdict.mutableRead = reason;
+  return verdict;
+}
+
+/**
+ * A verdict for a built-in immutable type's method or getter (such as `String`):
+ * pure when receiver and arguments are detached/immutable, and read-only when
+ * an argument can change (such as `String.fromParts(mutableArray)`).
+ */
+function immutableMethodVerdict(description: String, path: String, loc: SourceLocation | null) {
+  let verdict = new PurityVerdict();
+  verdict.mutableRead = new PurityReason(description, loc, path, null);
+  return verdict;
+}
+
+/** Human-readable member name for diagnostics (strips internal `get#`/`set#` prefixes). */
+function displayMemberKey(key: String) {
+  if (key.startsWith("get#")) {
+    return key.sliceBytes(4, key.length);
+  }
+  if (key.startsWith("set#")) {
+    return key.sliceBytes(4, key.length);
+  }
+  return key;
+}
+
 /** Adds to `into` each fact of `from` it does not hold yet. */
 function mergeVerdict(into: PurityVerdict, from: PurityVerdict) {
   if (into.effect == null) {
@@ -664,6 +695,39 @@ export final class PurityAnalysis {
     }
   }
 
+  /** Whether `caller` and `callee` belong to different packages. */
+  #isCrossPackage(caller: SemanticModel, callee: SemanticModel): boolean {
+    return caller.packageName != callee.packageName;
+  }
+
+  /**
+   * Whether `ct` is a built-in immutable value class (`String`, `BigInt`, or
+   * the `String` byte/UTF-16 views in `zena:core`) whose methods and getters
+   * are read-only by construction.
+   */
+  #isBuiltinImmutableClass(ct: ClassType): boolean {
+    let canonical = canonicalClass(ct);
+    if (isWellKnown(WellKnown.StringClass, canonical.name, canonical.sourcePath) ||
+        isWellKnown(WellKnown.BigIntClass, canonical.name, canonical.sourcePath)) {
+      return true;
+    }
+    return canonical.sourcePath.startsWith("zena:") &&
+        (canonical.name == "StringUtf8View" || canonical.name == "StringUtf16View" ||
+         canonical.name == "StringCodePointsView" || canonical.name == "StringGraphemesView");
+  }
+
+  /** Actionable diagnostic reason when a cross-package function or method lacks `readonly`. */
+  #crossPackageEffectVerdict(owner: SemanticModel, name: String, loc: SourceLocation | null): PurityVerdict {
+    let pkg = owner.packageName;
+    let where = if (pkg != "") `in package '${pkg}'` else "in another package";
+    let verdict = new PurityVerdict();
+    verdict.effect = new PurityReason(
+      `is ${where} and is not declared 'readonly' (add 'readonly' to '${name}' in its signature)`,
+      loc, owner.sourcePath, null
+    );
+    return verdict;
+  }
+
   /** A read of a name, which may be module state that can change. */
   #readIdentifier(frame: Frame, node: Identifier): void {
     let found = frame.model.resolve(node);
@@ -672,7 +736,20 @@ export final class PurityAnalysis {
     }
     let binding = found.resolveTarget();
     let owner = this.#ownerOf(binding, frame.model);
-    if (let ModuleAccessorDeclaration {} = binding.declaration) {
+    if (let ModuleAccessorDeclaration {isMutating} = binding.declaration) {
+      if (this.#isCrossPackage(frame.model, owner)) {
+        if (isMutating) {
+          let pkg = owner.packageName;
+          let where = if (pkg != "") `in package '${pkg}'` else "in another package";
+          frame.effect(
+            `reads '${node.name}'`, node.loc,
+            new PurityReason(`is a 'mutating' getter ${where}`, node.loc, owner.sourcePath, null)
+          );
+        } else {
+          this.#readsOnly(frame, `reads '${node.name}'`, node.loc);
+        }
+        return;
+      }
       mergeVerdict(frame.verdict, this.verdictOf(binding.declaration as Node, owner));
       return;
     }
@@ -950,16 +1027,22 @@ export final class PurityAnalysis {
    *
    * The declaration is the interface's own or that of one it extends.
    */
-  #interfacePromisesReadOnly(it: InterfaceType, key: String, depth: i32 = 0): boolean {
+  #interfacePromisesReadOnly(
+    it: InterfaceType,
+    key: String,
+    depth: i32 = 0,
+    resolved: FunctionType | null = null
+  ): boolean {
     let source = it.genericSource ?? it;
     let model = this.#modelOf(source.sourcePath, source.symbolId);
     if (model != null) {
       let owner = model;
       if (owner.interfaceDeclarations.has(source.symbolId)) {
+        let matchedMethods = new Array<MethodSignature>();
         for (let member in owner.interfaceDeclarations[source.symbolId].body) {
           if (member is MethodSignature) {
             if (memberKeyOf(owner, member.name) == key) {
-              return member.isReadonly;
+              matchedMethods.push(member);
             }
           } else if (member is AccessorSignature) {
             if (key == "get#" + member.name.name) {
@@ -971,16 +1054,161 @@ export final class PurityAnalysis {
             }
           }
         }
+        if (matchedMethods.length == 1) {
+          if (matchedMethods[0].isReadonly) {
+            return true;
+          }
+        } else if (matchedMethods.length > 1) {
+          if (resolved != null) {
+            let declared = new Array<Type | null>();
+            for (let sig in matchedMethods) {
+              declared.push(owner.getNodeType(sig));
+            }
+            let chosen = chosenOverload(declared, resolved);
+            if (chosen >= 0) {
+              if (matchedMethods[chosen].isReadonly) {
+                return true;
+              }
+            }
+          }
+          var allReadonly = true;
+          for (let sig in matchedMethods) {
+            if (!sig.isReadonly) {
+              allReadonly = false;
+              break;
+            }
+          }
+          if (allReadonly) {
+            return true;
+          }
+        }
       }
     }
     if (depth < 100) {
       for (let parent in source.extendsList) {
-        if (this.#interfacePromisesReadOnly(parent, key, depth + 1)) {
+        if (this.#interfacePromisesReadOnly(parent, key, depth + 1, resolved)) {
           return true;
         }
       }
     }
     return false;
+  }
+
+  /**
+   * Whether `ct` promises that member `key` (at `candidate`) is `readonly`
+   * in its own declaration, an overridden superclass declaration, or an
+   * implemented interface signature.
+   */
+  #classMemberPromisesReadOnly(
+    ct: ClassType,
+    key: String,
+    isStatic: boolean,
+    candidate: MemberDeclaration,
+    resolved: FunctionType | null
+  ): boolean {
+    let candidateNode = candidate.node;
+    if (candidateNode is MethodDefinition && candidateNode.isReadonly) {
+      return true;
+    }
+    if (isStatic) {
+      return false;
+    }
+    var current: ClassType | null = ct;
+    var steps = 0;
+    while (current != null && steps < 10000) {
+      let cls = current;
+      let found = new Array<MemberDeclaration>();
+      for (let body in this.#declarationBodies(cls)) {
+        this.#collectMembers(body, key, false, found);
+      }
+      if (found.length > 0) {
+        if (found.length > 1 && resolved != null) {
+          let declared = new Array<Type | null>();
+          for (let decl in found) {
+            declared.push(decl.model.getNodeType(decl.node));
+          }
+          let chosen = chosenOverload(declared, resolved);
+          if (chosen >= 0) {
+            let picked = found[chosen].node;
+            if (picked is MethodDefinition && picked.isReadonly) {
+              return true;
+            }
+          }
+        } else {
+          for (let decl in found) {
+            let declNode = decl.node;
+            if (declNode is MethodDefinition && declNode.isReadonly) {
+              return true;
+            }
+          }
+        }
+      }
+      for (let iface in cls.implementsList) {
+        if (this.#interfacePromisesReadOnly(iface, key, 0, resolved)) {
+          return true;
+        }
+      }
+      current = cls.superType;
+      steps += 1;
+    }
+    return false;
+  }
+
+  /**
+   * The verdict of a single cross-package member declaration without peeking
+   * into its body (docs/design/pure-functions.md, "Across packages").
+   */
+  #crossPackageMemberVerdict(
+    ct: ClassType,
+    key: String,
+    isStatic: boolean,
+    candidate: MemberDeclaration,
+    resolved: FunctionType | null
+  ): PurityVerdict {
+    let {node, model} = candidate;
+    let display = displayMemberKey(key);
+    // Built-in read-only rules: `operator ==` and `hashCode`.
+    if (key == "==" || key == "hashCode") {
+      if (this.isImmutableType(ct)) {
+        return cleanVerdict;
+      }
+      return readsOnlyVerdict(`calls '${display}'`, model.sourcePath, node.loc);
+    }
+    // Built-in read-only rule: getters are read-only unless declared `mutating`.
+    if (key.startsWith("get#")) {
+      if (node is AccessorDeclaration) {
+        if (node.isMutating) {
+          let pkg = model.packageName;
+          let where = if (pkg != "") `in package '${pkg}'` else "in another package";
+          let verdict = new PurityVerdict();
+          verdict.effect = new PurityReason(
+            `is a 'mutating' getter ${where}`, node.loc, model.sourcePath, null
+          );
+          return verdict;
+        }
+        if (this.isImmutableType(ct)) {
+          return immutableMethodVerdict(`reads '${display}'`, model.sourcePath, node.loc);
+        }
+        return readsOnlyVerdict(`reads '${display}'`, model.sourcePath, node.loc);
+      }
+    }
+    // Setters mutate state and cannot be `readonly`.
+    if (key.startsWith("set#")) {
+      return this.#crossPackageEffectVerdict(model, display, node.loc);
+    }
+    // Declared `@intrinsic` / `@external` methods have no body to peek into.
+    if (node is MethodDefinition && node.body == null && !node.isAbstract) {
+      return this.verdictOf(node, model);
+    }
+    // Built-in read-only rule: `String`, `BigInt`, and `String` views.
+    if (this.#isBuiltinImmutableClass(ct)) {
+      return immutableMethodVerdict(`calls '${display}'`, model.sourcePath, node.loc);
+    }
+    // Explicit `readonly` signature (on the class, superclass, or interface).
+    if (this.#classMemberPromisesReadOnly(ct, key, isStatic, candidate, resolved)) {
+      return readsOnlyVerdict(`calls '${display}'`, model.sourcePath, node.loc);
+    }
+    return this.#crossPackageEffectVerdict(model, display, node.loc);
   }
 
   /**
@@ -1098,6 +1326,7 @@ export final class PurityAnalysis {
    * every override in a subclass.
    */
   #memberVerdict(
+    caller: SemanticModel,
     ct: ClassType,
     key: String,
     isStatic: boolean,
@@ -1106,23 +1335,31 @@ export final class PurityAnalysis {
   ): PurityVerdict {
     let verdict = new PurityVerdict();
     let declarations = this.#lookupMember(ct, key, isStatic);
+    var crossPackage = false;
     if (declarations.length == 0) {
       mergeVerdict(verdict, this.#synthesizedVerdict(ct, key));
     } else {
-      this.#mergeDeclarations(verdict, declarations, resolved);
+      crossPackage = this.#isCrossPackage(caller, declarations[0].model);
+      this.#mergeDeclarations(caller, ct, key, isStatic, verdict, declarations, resolved);
     }
-    if (dispatches) {
+    if (dispatches && !crossPackage) {
       let subclasses = new Array<ClassType>();
       this.#collectSubclasses(ct, subclasses);
       for (let subclass in subclasses) {
-        this.#mergeOverride(verdict, subclass, key, resolved);
+        this.#mergeOverride(caller, verdict, subclass, key, resolved);
       }
     }
     return verdict;
   }
 
   /** Merges the override of `key` that `subclass` declares itself or takes from a mixin. */
-  #mergeOverride(into: PurityVerdict, subclass: ClassType, key: String, resolved: FunctionType | null): void {
+  #mergeOverride(
+    caller: SemanticModel,
+    into: PurityVerdict,
+    subclass: ClassType,
+    key: String,
+    resolved: FunctionType | null
+  ): void {
     let found = new Array<MemberDeclaration>();
     var current: ClassType | null = subclass;
     var steps = 0;
@@ -1141,7 +1378,7 @@ export final class PurityAnalysis {
     }
     if (found.length > 0) {
       let overriding = new PurityVerdict();
-      this.#mergeDeclarations(overriding, found, resolved);
+      this.#mergeDeclarations(caller, subclass, key, false, overriding, found, resolved);
       // The use names the member of the superclass, whose own body may
       // be clean, so each reason says whose override it comes from.
       let description = `may run the override in '${subclass.name}'`;
@@ -1159,6 +1396,10 @@ export final class PurityAnalysis {
    * or of every declaration when it recorded none.
    */
   #mergeDeclarations(
+    caller: SemanticModel,
+    ct: ClassType,
+    key: String,
+    isStatic: boolean,
     into: PurityVerdict,
     declarations: GrowableArray<MemberDeclaration>,
     resolved: FunctionType | null
@@ -1171,12 +1412,22 @@ export final class PurityAnalysis {
       let chosen = chosenOverload(declared, resolved);
       if (chosen >= 0) {
         let candidate = declarations[chosen];
-        mergeVerdict(into, this.verdictOf(candidate.node, candidate.model));
+        let v = if (this.#isCrossPackage(caller, candidate.model)) {
+          this.#crossPackageMemberVerdict(ct, key, isStatic, candidate, resolved)
+        } else {
+          this.verdictOf(candidate.node, candidate.model)
+        };
+        mergeVerdict(into, v);
         return;
       }
     }
     for (let candidate in declarations) {
-      mergeVerdict(into, this.verdictOf(candidate.node, candidate.model));
+      let v = if (this.#isCrossPackage(caller, candidate.model)) {
+        this.#crossPackageMemberVerdict(ct, key, isStatic, candidate, resolved)
+      } else {
+        this.verdictOf(candidate.node, candidate.model)
+      };
+      mergeVerdict(into, v);
     }
   }
 
@@ -1386,6 +1637,14 @@ export final class PurityAnalysis {
       this.#preludeCall(frame, name, detached, call.loc);
       return;
     }
+    if (this.#isCrossPackage(frame.model, owner)) {
+      let verdict = new PurityVerdict();
+      this.#mergeCrossPackageGlobals(
+        verdict, declarations, owner, frame.model.getResolvedOverload(call), name, call.loc
+      );
+      this.#applyCall(frame, verdict, `calls '${name}'`, detached, call.loc);
+      return;
+    }
     let deferred = owner.deferredBodies;
     if (deferred != null) {
       deferred.checkGlobalBody(binding.id);
@@ -1395,6 +1654,54 @@ export final class PurityAnalysis {
       verdict, declarations, owner, frame.model.getResolvedOverload(call)
     );
     this.#applyCall(frame, verdict, `calls '${name}'`, detached, call.loc);
+  }
+
+  /**
+   * Verdict of a single cross-package global declaration without peeking into
+   * its body: `declare function` uses its `@intrinsic`/`@external` signature,
+   * and a `FunctionDeclaration` must declare `readonly`.
+   */
+  #crossPackageGlobalVerdict(
+    declaration: Node,
+    owner: SemanticModel,
+    name: String,
+    loc: SourceLocation | null
+  ): PurityVerdict {
+    if (declaration is DeclareFunction) {
+      return this.verdictOf(declaration, owner);
+    }
+    if (declaration is FunctionDeclaration) {
+      if (declaration.isReadonly) {
+        return readsOnlyVerdict(`calls '${name}'`, owner.sourcePath, declaration.loc);
+      }
+      return this.#crossPackageEffectVerdict(owner, name, loc);
+    }
+    return this.#crossPackageEffectVerdict(owner, name, loc);
+  }
+
+  /** Merges cross-package verdicts for the resolved overload or all declarations of `name`. */
+  #mergeCrossPackageGlobals(
+    into: PurityVerdict,
+    declarations: GrowableArray<Node>,
+    owner: SemanticModel,
+    resolved: FunctionType | null,
+    name: String,
+    loc: SourceLocation | null
+  ): void {
+    if (declarations.length > 1 && resolved != null) {
+      let declared = new Array<Type | null>();
+      for (let candidate in declarations) {
+        declared.push(this.#declaredType(owner, candidate));
+      }
+      let chosen = chosenOverload(declared, resolved);
+      if (chosen >= 0) {
+        mergeVerdict(into, this.#crossPackageGlobalVerdict(declarations[chosen], owner, name, loc));
+        return;
+      }
+    }
+    for (let candidate in declarations) {
+      mergeVerdict(into, this.#crossPackageGlobalVerdict(candidate, owner, name, loc));
+    }
   }
 
   /** The type the checker recorded for a top-level function's declaration. */
@@ -1449,7 +1756,7 @@ export final class PurityAnalysis {
           let dispatches = !isStatic && !(object is SuperExpression) && !member.isFinal &&
               !receiver.isFinal && !receiver.isExtension && !key.startsWith("#");
           let verdict = this.#memberVerdict(
-            receiver, key, isStatic, dispatches, frame.model.getResolvedOverload(call)
+            frame.model, receiver, key, isStatic, dispatches, frame.model.getResolvedOverload(call)
           );
           let detached = argumentsDetached && (isStatic || this.#isDetached(frame, object));
           this.#applyCall(frame, verdict, `calls '${name}'`, detached, call.loc);
@@ -1462,7 +1769,7 @@ export final class PurityAnalysis {
     }
     if (receiver is InterfaceType) {
       let description = `calls '${name}' through the interface '${receiver.name}'`;
-      if (this.#interfacePromisesReadOnly(receiver, accessKeyOf(frame.model, callee))) {
+      if (this.#interfacePromisesReadOnly(receiver, accessKeyOf(frame.model, callee), 0, frame.model.getResolvedOverload(call))) {
         this.#readsOnly(frame, description, call.loc);
       } else {
         // Which class's method runs is not known here, and is not asked
@@ -2216,12 +2523,12 @@ export final class PurityAnalysis {
   }
 
   /** The verdicts of the declarations of `key` in the subclasses of `ct`. */
-  #overridesVerdict(ct: ClassType, key: String): PurityVerdict {
+  #overridesVerdict(caller: SemanticModel, ct: ClassType, key: String): PurityVerdict {
     let verdict = new PurityVerdict();
     let subclasses = new Array<ClassType>();
     this.#collectSubclasses(ct, subclasses);
     for (let subclass in subclasses) {
-      this.#mergeOverride(verdict, subclass, key, null);
+      this.#mergeOverride(caller, verdict, subclass, key, null);
     }
     return verdict;
   }
@@ -2261,7 +2568,7 @@ export final class PurityAnalysis {
         if (dispatches) {
           // A subclass may declare an accessor in the field's place.
           this.#applyCall(
-            frame, this.#overridesVerdict(receiver, "get#" + key), `reads the property '${name}'`,
+            frame, this.#overridesVerdict(frame.model, receiver, "get#" + key), `reads the property '${name}'`,
             this.#isDetached(frame, object), node.loc
           );
         }
@@ -2275,7 +2582,7 @@ export final class PurityAnalysis {
       }
       let getterKey = "get#" + key;
       if (table.has(getterKey)) {
-        let verdict = this.#memberVerdict(receiver, getterKey, isStatic, dispatches, null);
+        let verdict = this.#memberVerdict(frame.model, receiver, getterKey, isStatic, dispatches, null);
         this.#applyCall(
           frame, verdict, `reads the property '${name}'`,
           isStatic || this.#isDetached(frame, object), node.loc
@@ -2343,7 +2650,7 @@ export final class PurityAnalysis {
       }
       let dispatches = !receiver.isFinal && !receiver.isExtension;
       let verdict = this.#memberVerdict(
-        receiver, key, false, dispatches, frame.model.getResolvedOverload(site)
+        frame.model, receiver, key, false, dispatches, frame.model.getResolvedOverload(site)
       );
       var detached = this.#isDetached(frame, object) && this.#isDetached(frame, index);
       if (detached && value != null) {
@@ -2370,7 +2677,7 @@ export final class PurityAnalysis {
     }
     if (receiver is InterfaceType) {
       let through = `indexes through the interface '${receiver.name}'`;
-      if (value == null && this.#interfacePromisesReadOnly(receiver, "[]")) {
+      if (value == null && this.#interfacePromisesReadOnly(receiver, "[]", 0, frame.model.getResolvedOverload(site))) {
         this.#readsOnly(frame, through, loc);
       } else if (value == null) {
         frame.effect(
@@ -2470,7 +2777,7 @@ export final class PurityAnalysis {
       if (table.has(setterKey)) {
         let dispatches = !isStatic && !(object is SuperExpression) && !receiver.isFinal &&
             !receiver.isExtension && !key.startsWith("#");
-        let verdict = this.#memberVerdict(receiver, setterKey, isStatic, dispatches, null);
+        let verdict = this.#memberVerdict(frame.model, receiver, setterKey, isStatic, dispatches, null);
         let detached = this.#isDetached(frame, value) && (isStatic || this.#isDetached(frame, object));
         this.#applyCall(frame, verdict, `assigns the property '${name}'`, detached, loc);
         return;
@@ -2519,7 +2826,7 @@ export final class PurityAnalysis {
       if (receiver.members.has(key)) {
         let dispatches = !receiver.isFinal && !receiver.isExtension;
         let verdict = this.#memberVerdict(
-          receiver, key, false, dispatches, resolvedOv
+          frame.model, receiver, key, false, dispatches, resolvedOv
         );
         let detached = this.#isDetached(frame, left) && this.#isDetached(frame, right);
         this.#applyCall(frame, verdict, `calls the operator '${key}'`, detached, loc);
@@ -2527,7 +2834,7 @@ export final class PurityAnalysis {
           receiver.members.has("compareTo")) {
         let dispatches = !receiver.isFinal && !receiver.isExtension;
         let verdict = this.#memberVerdict(
-          receiver, "compareTo", false, dispatches, resolvedOv
+          frame.model, receiver, "compareTo", false, dispatches, resolvedOv
         );
         let detached = this.#isDetached(frame, left) && this.#isDetached(frame, right);
         this.#applyCall(frame, verdict, "calls 'compareTo'", detached, loc);
@@ -2561,7 +2868,7 @@ export final class PurityAnalysis {
     if (receiver is ClassType && receiver.members.has(operator)) {
       let dispatches = !receiver.isFinal && !receiver.isExtension;
       let verdict = this.#memberVerdict(
-        receiver, operator, false, dispatches, frame.model.getResolvedOverload(site)
+        frame.model, receiver, operator, false, dispatches, frame.model.getResolvedOverload(site)
       );
       let detached = this.#isDetached(frame, argument);
       this.#applyCall(frame, verdict, `calls the operator '${operator}'`, detached, loc);

@@ -831,6 +831,31 @@ export final class Verifier implements LoweredBodySink {
     }
   }
 
+  /**
+   * Node IDs of clauses proved by the verifier (and not failed at any
+   * checked site), suitable for bridging proved `static assert` / `debug assert`
+   * facts back into `ValueAnalysis`.
+   */
+  provedClauseIds(): HashSet<NodeId> {
+    this.#verifyWaiting();
+    let proved = new HashSet<NodeId>();
+    let failed = new HashSet<NodeId>();
+    for (let result in this.#results) {
+      if (result.callee != null) {
+        continue;
+      }
+      if (result.verdict == Verdict.Proved) {
+        proved.add(result.clause.id);
+      } else {
+        failed.add(result.clause.id);
+      }
+    }
+    for (let id in failed) {
+      proved.delete(id);
+    }
+    return proved;
+  }
+
   leftOut(func: WasmFunction, node: Node | null, reason: String): void {
     this.leftOutBodies.push(new LeftOut(func, node, reason));
   }

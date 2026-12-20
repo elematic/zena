@@ -314,5 +314,53 @@ export let tests = suite(
         isTrue(getAnalysis(analyses, 'adopted').isSettled);
       }
     );
+
+    test(
+      'assert.zena: checked assert and proved static assert supply facts to ValueAnalysis',
+      async () => {
+        let (verifier, analyses) = await analyzeLibrary('assert.zena');
+
+        // Checked `assert (0 <= i && i < items.length)` is assumed immediately by ValueAnalysis.
+        let checked = getAnalysis(analyses, 'checkedAssertNarrowsForVA');
+        isTrue(checked.isSettled);
+        equal(checked.accessCount, 1);
+        equal(checked.accessesInBounds, 1);
+
+        // Unproved `debug assert` is NOT assumed by ValueAnalysis.
+        let unprovedDbg = getAnalysis(analyses, 'unprovedDebugAssert');
+        isTrue(unprovedDbg.isSettled);
+        equal(unprovedDbg.accessCount, 1);
+        equal(unprovedDbg.accessesInBounds, 0);
+
+        // Without verifier proof, `midpointInBounds` cannot prove `items[mid]` via Pentagons alone.
+        let midBefore = getAnalysis(analyses, 'midpointInBounds');
+        isTrue(midBefore.isSettled);
+        equal(midBefore.accessCount, 1);
+        equal(midBefore.accessesInBounds, 0);
+
+        // Once the SMT verifier proves `static assert (0 <= mid && mid < items.length)`,
+        // passing `verifier.provedClauseIds()` bridges the proved fact into ValueAnalysis.
+        let provedIds = verifier.provedClauseIds();
+        let bodies = verifier.bodies;
+        let funcs = new GrowableArray<WasmFunction>();
+        let bodyList = new GrowableArray<IrBody>();
+        for (let {key, value} in bodies) {
+          funcs.push(key);
+          bodyList.push(value);
+        }
+        let effects = new FunctionEffects(funcs, bodyList);
+        var midAfter: ValueAnalysis | null = null;
+        for (let {key, value} in bodies) {
+          if (displayName(key) == 'midpointInBounds') {
+            midAfter = new ValueAnalysis(value, bodies, effects, null, provedIds);
+          }
+        }
+        isTrue(midAfter != null, 'found midpointInBounds body');
+        let bridged = midAfter as ValueAnalysis;
+        isTrue(bridged.isSettled);
+        equal(bridged.accessCount, 1);
+        equal(bridged.accessesInBounds, 1);
+      }
+    );
   }
 );
