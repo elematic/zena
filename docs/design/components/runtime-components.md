@@ -12,7 +12,7 @@
   plugin kinds in place of per-resource `create` 2026-10-30
 - **Issue**: #593
 - **For**: a PDS written in Zena that loads extensions at run time
-  ([pds-extensions.md](./pds-extensions.md))
+  ([pds-extensions.md](../pds-extensions.md))
 
 ## Overview
 
@@ -627,7 +627,7 @@ instance; two loads in flight at once get distinct handles.
   another extension's resource, or the other way, fails the call. Routing
   such a handle would need the receiver to proxy a proxy.
 - Where the compiled form is cached on hosts without a lasting disk
-  ([pds-extensions.md](./pds-extensions.md), "Open questions").
+  ([pds-extensions.md](../pds-extensions.md), "Open questions").
 - Cancelling a call in flight when the program's task is cancelled.
 - `zena:wasm`'s `run` written over `load`, a `call` of one export by
   name, and `drop`, with the WASI context as bindings of a kind. The
@@ -635,12 +635,11 @@ instance; two loads in flight at once get distinct handles.
 
 ## Related
 
-- [pds-extensions.md](./pds-extensions.md): what the PDS needs from
+- [pds-extensions.md](../pds-extensions.md): what the PDS needs from
   this.
-- [components/wit-interop.md](./components/wit-interop.md): WIT interop, the import
+- [wit-interop.md](./wit-interop.md): WIT interop, the import
   and export shapes the program and extension are written with.
-- [components/async-exports.md](./components/async-exports.md): how an
+- [async-exports.md](./async-exports.md): how an
   async export's task yields, which is what lets a call back in.
-- [wasi.md](./wasi.md) and
-  [components/emission.md](./components/emission.md): the `zena`
-  target and its host.
+- [emission.md](./emission.md) and [targets.md](../targets.md): component
+  emission and the `zena-component` target.

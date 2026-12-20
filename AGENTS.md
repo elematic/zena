@@ -309,7 +309,7 @@ in the root `CLAUDE.md`.
 - **`packages/zenafx-web`**: Prototype browser runtime (`@zena-lang/zenafx-web`) for ZenaFX: runs unmodified ZenaFX `.wasm` components over a `wasm32` build of `zenafx-render` with a Canvas 2D / WebGPU `<canvas>` surface and an interactive demo.
 - **`packages/zenafx-showcase`**: Design-system showcase component (`showcase.wasm`) exercising `zenafx-ui` across the Component Catalog, Notes workspace, and Code Workbench demos.
 - **`packages/zenafx-ui-catalog`**: Standalone interactive catalog component (`ui-catalog.wasm`) for `zenafx-ui` tokens, views, `Story` specimens, and composition patterns.
-- **`packages/wit-parser`**: WIT (WebAssembly Interface Types) parser, resolver, and component encoder (`@zena-lang/wit-parser`). (See [wit-parser.md](docs/design/wit-parser.md)).
+- **`packages/wit-parser`**: WIT (WebAssembly Interface Types) parser, resolver, and component encoder (`@zena-lang/wit-parser`). (See [wit-parser.md](docs/design/components/wit-parser.md)).
 - **`packages/markdown`**: CommonMark and GitHub Flavored Markdown (GFM) parser, syntax tree, plugin system, and HTML renderer (`@zena-lang/markdown`). (See [markdown.md](docs/design/markdown.md)).
 - **`packages/formatter`**: Code formatter for Zena (`@zena-lang/formatter`).
 - **`packages/lint`**: Lint rules for Zena source, each with a fix the tool applies: `function` declarations for top-level arrows, `??`/`?.`, collection literals, immutable fields and variables, no redundant casts or annotations (`@zena-lang/lint`). Every fix is type-checked before it is kept. `zena lint <paths>` reports, `zena lint --fix <paths>` rewrites; the language server and the VS Code extension show the findings with quick fixes. See its README.
@@ -419,7 +419,7 @@ Subcommands (`./target/release/zena <subcommand>`):
     `zena-component` builds.
   - `--extension-wit <path>`: An extension's WIT, which the world's views
     of its interfaces are checked against; repeatable, and needs `--wit`
-    and `--world` (`docs/design/runtime-components.md`).
+    and `--world` (`docs/design/components/runtime-components.md`).
   - `--imported-string-constants <module>`: The module `js` and `zena-js`
     builds import string literals from (default `_`; WebAssembly ESM
     integration uses `wasm:js/string-constants`).

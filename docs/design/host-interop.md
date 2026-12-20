@@ -723,7 +723,7 @@ Cloudflare publishes its whole Workers API as
 
 `packages/wit-parser` is the precedent for the output half of this —
 turning resolved interface definitions into Zena type bindings
-([wit-parser.md](wit-parser.md)) — and not for the input half. WIT is a
+([components/wit-parser.md](./components/wit-parser.md)) — and not for the input half. WIT is a
 small closed language with no type-level computation, so Zena parses it
 directly. TypeScript's type language is not comparable: conditional
 types, mapped types, `infer`, template literal types and recursive

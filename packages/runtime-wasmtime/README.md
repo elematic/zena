@@ -53,7 +53,7 @@ it:
     long-lived instance the program calls through objects, and which
     calls the program through objects the program made for it
     (`src/extensions.rs`,
-    [docs/design/runtime-components.md](../../docs/design/runtime-components.md)).
+    [docs/design/components/runtime-components.md](../../docs/design/components/runtime-components.md)).
     The program's WIT declares its side of each shared interface as a
     resource: `component::linker_for` defines the ones the program
     imports, with `attach` minting an object per extension and each

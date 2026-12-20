@@ -15,8 +15,8 @@ This document outlines the plan for implementing a WebAssembly Interface Types
 (WIT) parser in Zena. The parser will be used by the Zena compiler to:
 
 1. Parse WIT files that define component interfaces
-2. Generate Zena type bindings from WIT definitions (see [WASI
-   Support](./wasi.md) for type mappings)
+2. Synthesize Zena type bindings from WIT definitions (see
+   [wit-interop.md](./wit-interop.md) for type mappings)
 3. Enable Zena to be a first-class Component Model citizen
 
 The implementation follows **Option C** from our research: port the test suite
@@ -280,7 +280,7 @@ This project will stress-test:
 
 ## Phase 4: Integration [NOT STARTED]
 
-Designed in [components/wit-interop.md](./components/wit-interop.md), which is the document of
+Designed in [wit-interop.md](./wit-interop.md), which is the document of
 record for everything past the parser: what a WIT import means, named import
 slots, the type mapping, the canonical ABI, and component emission.
 

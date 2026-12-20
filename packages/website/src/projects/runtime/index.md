@@ -95,4 +95,4 @@ self-hosted CLIs, build systems, and plugin-driven servers.
 
 → Source: [`packages/cli`](https://github.com/elematic/zena/tree/main/packages/cli) ·
 [`packages/stdlib/zena/host-wit/host.wit`](https://github.com/elematic/zena/blob/main/packages/stdlib/zena/host-wit/host.wit) ·
-Design: [`docs/design/runtime-components.md`](https://github.com/elematic/zena/blob/main/docs/design/runtime-components.md)
+Design: [`docs/design/components/runtime-components.md`](https://github.com/elematic/zena/blob/main/docs/design/components/runtime-components.md)

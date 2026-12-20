@@ -19,7 +19,7 @@ Existing documents that remain in `docs/design/` and feed into this architecture
 - **[pds.md](../pds.md)** — The Zena PDS (`packages/watproto/pds`), its storage ports, and its milestones.
 - **[pds-extensions.md](../pds-extensions.md)** — Host and account extensions on the PDS, write policies, commit events, and extension storage.
 - **[package-manager.md](../package-manager.md)** — On-protocol packages, `component` artifacts, attestations, and the C2SP `tlog-tiles` checksum log.
-- **[runtime-components.md](../runtime-components.md)** — `zena:extensions`, long-lived extension instances, plugin kinds, resource proxies, and isolation in `zena-runtime`.
+- **[components/runtime-components.md](../components/runtime-components.md)** — `zena:extensions`, long-lived extension instances, plugin kinds, resource proxies, and isolation in `zena-runtime`.
 - **[zenafx-navigation-and-assets.md](../zenafx-navigation-and-assets.md)** — URL navigation, chrome, and content-addressed asset manifests in ZenaFX.
 
 ## Overview
@@ -196,7 +196,7 @@ interface kv-store {
 
 Three design choices shape this shared layer:
 
-- **Asynchronous by default.** Every I/O interface uses WASI 0.3 `async func` and `stream<u8>` / `stream<T>`. Blocking calls would stall the host's event loop and prevent re-entrant callbacks from an extension into a Zena host ([runtime-components.md](../runtime-components.md#calls-back-into-the-program)).
+- **Asynchronous by default.** Every I/O interface uses WASI 0.3 `async func` and `stream<u8>` / `stream<T>`. Blocking calls would stall the host's event loop and prevent re-entrant callbacks from an extension into a Zena host ([components/runtime-components.md](../components/runtime-components.md#calls-back-into-the-program)).
 - **Explicit capability scoping.** A `repo-read` import given to a PDS account extension only resolves records belonging to that account and rejects any other `repo` DID. The same WIT interface given to an AppView plugin resolves across cached or networked PDSes according to the AppView's policy. The interface shape stays uniform while the host binds a scoped object per installation.
 - **Standard WASI where it already fits.** HTTP handlers and outgoing requests use `wasi:http@0.3.0`, clocks use `wasi:clocks@0.3.0`, randomness uses `wasi:random@0.3.0`, and virtual filesystems use `wasi:filesystem@0.3.0`. Custom `watproto:*` interfaces are introduced only for protocol-specific concepts such as commits, CIDs, repository reads, and scoped storage.
 
@@ -219,11 +219,11 @@ Two security invariants hold across every site:
 
 ## Runtime model and prerequisites
 
-Zena's `zena-runtime` already implements much of the extension host machinery ([runtime-components.md](../runtime-components.md)): long-lived Wasmtime instances in isolated stores, per-extension memory limits via `ResourceLimiter`, epoch-based call timeouts, concurrent async calls, bidirectional typed forwarding through plugin kinds, resource proxies, and compile-time interface checking (`--extension-wit`).
+Zena's `zena-runtime` already implements much of the extension host machinery ([components/runtime-components.md](../components/runtime-components.md)): long-lived Wasmtime instances in isolated stores, per-extension memory limits via `ResourceLimiter`, epoch-based call timeouts, concurrent async calls, bidirectional typed forwarding through plugin kinds, resource proxies, and compile-time interface checking (`--extension-wit`).
 
 Supporting the full set of services in these documents requires five additions to `zena-runtime` and `packages/watproto/atproto`:
 
-1. **Bridging `stream<T>` and `future<T>` across extensions.** Today `zena:extensions` rejects streams and futures in extension interfaces because the forwarder only maps flat values and same-interface resources ([runtime-components.md](../runtime-components.md#the-programs-side-of-a-shared-interface)). Relay filters (`stream<commit-event>`), blob reads (`stream<u8>`), AppView streaming HTTP responses, and `wasi:filesystem@0.3.0` all depend on forwarding WASI 0.3 streams and futures between the host component and its loaded extensions.
+1. **Bridging `stream<T>` and `future<T>` across extensions.** Today `zena:extensions` rejects streams and futures in extension interfaces because the forwarder only maps flat values and same-interface resources ([components/runtime-components.md](../components/runtime-components.md#the-programs-side-of-a-shared-interface)). Relay filters (`stream<commit-event>`), blob reads (`stream<u8>`), AppView streaming HTTP responses, and `wasi:filesystem@0.3.0` all depend on forwarding WASI 0.3 streams and futures between the host component and its loaded extensions.
 2. **Fine-grained CPU metering (fuel) alongside epoch timeouts.** Epoch deadlines interrupt runaway calls, which works for coarse request timeouts (hundreds of milliseconds). High-fan-out hosts such as a multi-tenant Relay running untrusted client filters need deterministic per-event instruction budgets (Wasmtime fuel) so one expensive filter cannot starve sibling subscriptions.
 3. **Persistent AOT cache for stateless deployments.** Cloud Run and similar serverless hosts discard local disk on scale-to-zero. The runtime needs a pluggable cache backend (for example, Cloud Storage keyed by `(component_cid, engine_version)`) so cold starts load precompiled `.cwasm` artifacts instead of recompiling every installed extension.
 4. **WebSocket server and client support in `zena-runtime`.** Relays, firehose consumers, and PDS `com.atproto.sync.subscribeRepos` require HTTP upgrade to WebSockets alongside `wasi:http@0.3.0`.
