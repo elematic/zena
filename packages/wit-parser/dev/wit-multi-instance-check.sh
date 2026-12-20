@@ -15,7 +15,7 @@
 #
 # Requires wasm-tools on PATH (nix develop).
 #
-# See docs/design/component-model.md, Parts 1, 2 and 4.
+# See docs/design/components/wit-interop.md, Parts 1, 2 and 4.
 
 set -euo pipefail
 

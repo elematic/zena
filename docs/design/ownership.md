@@ -14,12 +14,12 @@ once and never used after release.
 
 Four other designs need it:
 
-| Design                                     | The resource               | Release action         |
-| ------------------------------------------ | -------------------------- | ---------------------- |
-| [component-model.md](./component-model.md) | WIT `own<T>` handles       | host `resource.drop`   |
-| [linear-memory.md](./linear-memory.md)     | `Allocator.alloc` pointers | `Allocator.free`       |
-| [filesystem.md](./filesystem.md)           | WASI descriptors           | descriptor drop        |
-| FFI (a peer language in the same binary)   | foreign allocations        | the peer's deallocator |
+| Design                                                   | The resource               | Release action         |
+| -------------------------------------------------------- | -------------------------- | ---------------------- |
+| [components/wit-interop.md](./components/wit-interop.md) | WIT `own<T>` handles       | host `resource.drop`   |
+| [linear-memory.md](./linear-memory.md)                   | `Allocator.alloc` pointers | `Allocator.free`       |
+| [filesystem.md](./filesystem.md)                         | WASI descriptors           | descriptor drop        |
+| FFI (a peer language in the same binary)                 | foreign allocations        | the peer's deallocator |
 
 [concurrency.md](./concurrency.md) needs the same machinery from a different
 direction: a value safe to hand to another thread is one this document would
@@ -2460,7 +2460,7 @@ enforcement of move discipline, which freezes the _signatures_ immediately:
 `fs.open(): Result<Own<Descriptor>, Error>` and the WIT resource wrappers are
 written once and never churn, because O2 upgrades detection from runtime to
 compile time without changing a single type. That is what lets Track W's bindgen
-(component-model.md Part 8 stage 3) proceed after O0 rather than waiting for O2.
+(components/wit-interop.md Part 8 stage 3) proceed after O0 rather than waiting for O2.
 
 **O1 commits us to nothing about ownership** and is independently justified: it
 fixes the narrowing soundness bug above, generalizes the hand-rolled
@@ -2754,7 +2754,7 @@ case into the general rule and re-declare the handles as
 
 ## Related
 
-- [component-model.md](./component-model.md) — WIT resources, the motivating case
+- [components/wit-interop.md](./components/wit-interop.md) — WIT resources, the motivating case
 - [linear-memory.md](./linear-memory.md) — allocators
 - [filesystem.md](./filesystem.md) — WASI descriptors
 - [concurrency.md](./concurrency.md) — parallelism; the vocabulary to reconcile

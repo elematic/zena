@@ -249,7 +249,7 @@ let line = stdin.readLine();
 ## The move to WASI 0.3
 
 Zena skipped Preview 2 and moved from preview 1 to WASI 0.3 in one step
-(2026-09-28; see [component-emission.md](./component-emission.md)). As
+(see [components/emission.md](./components/emission.md)). As
 planned, the API did not change and the implementation was swapped. The
 0.3 implementation imports the synthesized interface modules directly:
 

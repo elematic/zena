@@ -5,14 +5,14 @@
 This is the original plan, kept as history. What was built:
 
 - Zena programs reach WASI as components, emitted by the compiler itself
-  ([component-emission.md](./component-emission.md)), and the WASI they
+  ([components/emission.md](./components/emission.md)), and the WASI they
   reach is 0.3. Preview 2 was skipped, because its blocking calls stall
   the event loop. WASI preview 1 was used by the zena command's own host
   for a time and was deleted on 2026-09-28.
 - WIT is consumed by the compiler: the [WIT parser](./wit-parser.md)
   reads the vendored WASI 0.3 under `packages/stdlib/zena/wit/`, and the
   compiler synthesizes a Zena module per interface, with the marshaling
-  ([component-model.md](./component-model.md)). `zena:fs`, `zena:cli`,
+  ([components/wit-interop.md](./components/wit-interop.md)). `zena:fs`, `zena:cli`,
   `zena:console`, `zena:time` and `zena:http` are written over those
   modules.
 - Async imports are futures: calling an `async` WIT function starts the

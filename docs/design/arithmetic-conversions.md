@@ -155,6 +155,6 @@ information. The signed narrow types sign-extend on the way back out, so
 
 ## Related
 
-- [component-model.md](./component-model.md) — the WIT interop that motivates
+- [components/wit-interop.md](./components/wit-interop.md) — the WIT interop that motivates
   the narrow types
 - [arrays.md](./arrays.md) — packed array storage

@@ -2,7 +2,7 @@
 
 Status: **Proposal / Exploration** (2026-08).
 
-This document explores how **Choreographic Programming** fits into Zena's design. It builds directly upon Zena's ownership model ([ownership.md](ownership.md)), affine types (`Own<T>`, `Scoped<T>`), async transformation pass ([async.md](async.md)), and Component Model strategy ([component-model.md](component-model.md)).
+This document explores how **Choreographic Programming** fits into Zena's design. It builds directly upon Zena's ownership model ([ownership.md](ownership.md)), affine types (`Own<T>`, `Scoped<T>`), async transformation pass ([async.md](async.md)), and Component Model strategy ([components/wit-interop.md](./components/wit-interop.md)).
 
 ---
 
@@ -196,7 +196,7 @@ In modern WebAssembly architectures (including custom WASI runtimes with dynamic
 ### Mapping Choreographies to WASI Components
 
 1. **WIT Async Streams/Futures**:
-   As described in [async.md §4.1](async.md#41-wasi-03-httpfs-and-serving-a-website-from-zena) and [component-model.md](component-model.md), WASI 0.3 (`wasi:http@0.3`, component-model-async) represents async communication via native canonical-ABI `stream<u8>` and `future<T>` waitables.
+   As described in [async.md §4.1](async.md#41-wasi-03-httpfs-and-serving-a-website-from-zena) and [components/wit-interop.md](./components/wit-interop.md), WASI 0.3 (`wasi:http@0.3`, component-model-async) represents async communication via native canonical-ABI `stream<u8>` and `future<T>` waitables.
 
 2. **Channel Transport Abstraction**:
    Zena session channels can wrap raw WASI Component Model streams:

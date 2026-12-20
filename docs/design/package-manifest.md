@@ -247,7 +247,7 @@ one of these kinds:
 - **A WIT-backed package**, by the `.wit` file or directory that declares
   its interfaces: `{"wit": "./wit"}`. Its libraries are WIT interfaces,
   imported as `<name>:<interface>`, and the compiler synthesizes their
-  declarations from the WIT (component-model.md, Part 2). A published
+  declarations from the WIT (components/wit-interop.md, Part 2). A published
   package cannot depend on one, since the path is on the developer's
   disk; it would publish the WIT as a package of its own.
 

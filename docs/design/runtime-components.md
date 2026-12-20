@@ -637,10 +637,10 @@ instance; two loads in flight at once get distinct handles.
 
 - [pds-extensions.md](./pds-extensions.md): what the PDS needs from
   this.
-- [component-model.md](./component-model.md): WIT interop, the import
+- [components/wit-interop.md](./components/wit-interop.md): WIT interop, the import
   and export shapes the program and extension are written with.
-- [component-async-exports.md](./component-async-exports.md): how an
+- [components/async-exports.md](./components/async-exports.md): how an
   async export's task yields, which is what lets a call back in.
 - [wasi.md](./wasi.md) and
-  [component-emission.md](./component-emission.md): the `zena`
+  [components/emission.md](./components/emission.md): the `zena`
   target and its host.

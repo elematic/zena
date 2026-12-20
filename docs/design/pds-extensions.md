@@ -273,7 +273,7 @@ and an XRPC request or response as its method, headers and body. The
 extension decodes them with `atproto`'s libraries. Lexicons never become
 WIT types, so the extension WIT stays small and fixed: strings, DIDs,
 `list<u8>`, and a few records and results. Zena's components carry all of
-those today ([component-model.md](./component-model.md), "What exists
+those today ([components/wit-interop.md](./components/wit-interop.md), "What exists
 today"). Resources, streams and futures between the PDS and an extension
 would need the runtime to map them, so the extension WIT leaves them out.
 
@@ -281,7 +281,7 @@ Two other ways were considered:
 
 - **Composition at build time.** The core imports one interface per
   extension point, as named import slots
-  ([component-model.md](./component-model.md), "Named import slots" and
+  ([components/wit-interop.md](./components/wit-interop.md), "Named import slots" and
   Part 4), and a tool such as wac links the extensions in before
   deployment. It needs nothing new from the runtime, but every install
   would be a build and a deployment by the operator, so accounts could
@@ -359,4 +359,4 @@ breaks hurts only the accounts that installed it.
 
 - [pds.md](./pds.md): the PDS, its storage and its milestones.
 - [package-manager.md](./package-manager.md): the App View's protocol.
-- [component-model.md](./component-model.md): components and WIT in Zena.
+- [components/wit-interop.md](./components/wit-interop.md): components and WIT in Zena.

@@ -606,7 +606,7 @@ arm. The only `Clock` in the tree is `WasiClock`, whose `waitNs` returns
 `true` unconditionally (`time/wasi.zena:91`), and the JS target no longer
 reaches the queue at all. The arm should be **kept** — it is exactly what
 a p3 clock wants, and
-[component-emission.md](component-emission.md) plans a p3 timer as a
+[components/emission.md](./components/emission.md) plans a p3 timer as a
 third `Clock` on that path — but both documents describe it as the JS
 story, which A3 made stale.
 
@@ -621,7 +621,7 @@ above. These are the same change.
 **Do not generalize it.** Under a WASI p3 component the clock does not
 block: the export returns WAIT and the host drives re-entry through the
 callback ABI, which is the JS shape
-([component-emission.md](component-emission.md)). Both the preview 1
+([components/emission.md](./components/emission.md)). Both the preview 1
 clock and the transitional `blockOn` parker are now gone, and `Parker`
 itself has been removed from `zena:async`.
 

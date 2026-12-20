@@ -15,13 +15,13 @@ each event the way the component's callback would, so timers and other
 tasks make progress while a read is in flight. Only a task the host lifted
 async may block, and the compiler lifts `main` async for any program that
 reaches this wait ("When `main` is lifted async" in
-[component-emission.md](./component-emission.md)). Module initializers run
+[components/emission.md](./components/emission.md)). Module initializers run
 before any task exists, so a `Sync` call at module level traps; the
 asynchronous forms are the ones for a synchronous WIT export, and reads
 belong inside `main` and test bodies. The design of the split is in
 [async-fs-cli.md](./async-fs-cli.md). `Descriptor` is a `resource class`
 over the synthesized `wasi:filesystem` descriptor, itself a resource class
-(component-model.md, "Resource classes in synthesized modules"): an open
+(components/wit-interop.md, "Resource classes in synthesized modules"): an open
 file is an `Own<Descriptor>` released when its owner leaves scope, and the
 preopens are `Unmanaged<Descriptor>`. The first implementation, over WASI
 preview 1 with linear-memory buffers, was deleted with the rest of preview
@@ -179,7 +179,7 @@ WASI operations frequently fail (file not found, permission denied). Two options
 
 ```zena
 // Standard library Result type — an inline multi-value union, so returning
-// one costs no allocation. See component-model.md Part 8a.
+// one costs no allocation. See components/wit-interop.md Part 8a.
 type Result<T, E> = inline (true, T, _) | inline (false, _, E);
 
 let openAt = (path: String): Result<Descriptor, FsErrorCode> => { ... };
@@ -199,7 +199,7 @@ if (let (true, fd) = openAt("config.json")) {
 > multi-value form above, matching the existing iterator protocol
 > (`next(): inline (true, T) | inline (false, _)`). Note inline tuples cannot be
 > stored or passed as arguments, so a `result` nested inside `future`/`option`
-> needs a boxed carrier; component-model.md Part 8a has the measurements and the
+> needs a boxed carrier; components/wit-interop.md Part 8a has the measurements and the
 > open choice.
 
 **Option B: Exceptions** (for unexpected failures)
@@ -277,7 +277,7 @@ The standard library provides a `Result<T, E>` type for explicit error handling:
 
 ```zena
 // Standard library Result type (from zena:core) — inline multi-value union;
-// see component-model.md Part 8a.
+// see components/wit-interop.md Part 8a.
 type Result<T, E> = inline (true, T, _) | inline (false, _, E);
 
 // Extension methods (via extension class)

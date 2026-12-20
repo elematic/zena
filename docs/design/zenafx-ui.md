@@ -2493,7 +2493,7 @@ uses is [Runtime linking](#runtime-linking-and-import-interposition)'s.
 
 - Components are emitted directly by `BinaryEmitter`; a program declares its
   world with `--wit`/`--world`, and disagreements with the world are compile
-  errors ([component-emission.md](./component-emission.md)).
+  errors ([components/emission.md](./components/emission.md)).
 - A WIT-backed package is declared in a manifest as `{"wit": "./path"}`, and
   `import {...} from 'zenafx:ui/scene'` then resolves to the `scene`
   interface of the `zenafx:ui` package found there.
@@ -3076,9 +3076,9 @@ button then coexist.
 
 - [graphical-runtime.md](./graphical-runtime.md) — `zfx`, the host binary,
   and the `wasi-gfx` / `wasi:webgpu` interfaces it serves today
-- [component-model.md](./component-model.md) — WIT interop: what an
+- [components/wit-interop.md](./components/wit-interop.md) — WIT interop: what an
   `import ... from` a WIT means, resource lifetime, and the type mapping
-- [component-emission.md](./component-emission.md) — how components are
+- [components/emission.md](./components/emission.md) — how components are
   emitted, and the `--wit`/`--world` surface
 - [declarative.md](./declarative.md) — unified node literals (`Type { ... }`),
   tagged node literals (`@ui Box { ... }`), `$(...)` bindings, and markup sugar
