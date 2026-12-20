@@ -2,7 +2,7 @@
 
 ## Summary
 
-[components/wit-interop.md](./components/wit-interop.md) Part 8a records the decision that
+[components/wit-interop.md](./components/wit-interop.md) Part 7 records the decision that
 `Result<T, E>` is an inline multi-value union, not a heap type:
 
 ```zena
@@ -142,7 +142,7 @@ the shape of the whole consumption surface.
 These are layered; the first is required, the rest are ergonomics.
 
 **(1) `match` over inline tuple unions** — already recommended in
-components/wit-interop.md Part 8a. General, exhaustive (two literal-tagged arms
+components/wit-interop.md Part 7. General, exhaustive (two literal-tagged arms
 provably cover the union), and per-arm narrowing means no correlated-narrowing
 machinery is needed:
 
