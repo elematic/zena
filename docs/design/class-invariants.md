@@ -1,14 +1,14 @@
 # Class invariants
 
-Status: **Partly built.** Two parts are designed in full, both about
-state that cannot change: the facts the verifier takes from a class's
-constructors, which need nothing written, and invariants a class
-declares. The first is built in `packages/verifier`
-(`src/constructors.zena`), for classes that are not generic, with the
-limits under [In ZIR](#in-zir). Declared invariants are proposed and
-not built. Invariants over state that can change are listed under
-[Later steps](#later-steps) with the questions they raise, and are
-not designed.
+Status: **Partly built.** Three parts are designed: the facts the
+verifier takes from a class's constructors (immutable fields),
+declared invariants over immutable fields, and declared invariants
+over mutable `#`-private fields. The first is built in
+`packages/verifier` (`src/constructors.zena`), for classes that are
+not generic, with the limits under [In ZIR](#in-zir). Declared
+invariants — both immutable and mutable `#`-private — are proposed and
+not built. Invariants over aliased sub-objects and array elements
+remain under [Later steps](#later-steps).
 
 ## Overview
 
@@ -59,9 +59,9 @@ condition today:
   program runs, and the verifier asks about it at every call, in
   functions that cannot name the private field.
 
-This design has two parts.
+This design has three parts.
 
-**The verifier takes what it can from the constructors, with nothing
+**1. The verifier takes what it can from the constructors, with nothing
 written.** Every `Grid` was made by `Grid`'s constructor from some
 `rows` and `columns` that met its `requires`, and its three fields
 cannot change. So of any `Grid`, anywhere, the verifier knows that
@@ -70,8 +70,8 @@ and that `#cells` is an array whose length is their product. That
 proves `size`'s clause as written above.
 [Facts from constructors](#facts-from-constructors) is the design.
 
-**A class can also declare an invariant**, a condition that holds of
-every one of its objects:
+**2. A class can declare an immutable invariant**, a condition over
+fields that cannot change:
 
 ```zena
 final class Index {
@@ -89,29 +89,35 @@ final class Index {
 
 Here the constructor says only that `#offsets` is what `offsetsOf`
 returned, and `offsetsOf` has no clause about a length. The invariant
-states the condition. It is evaluated once, when the object is made,
-and the verifier knows it of every `Index` from then on. A declared
-invariant is also a promise: a constructor that does not establish it
-is reported, and code in other packages can depend on it while the
-constructors are rewritten.
+states the condition. Because none of the fields it reads can change,
+it is evaluated once when the object is made, no method has to be
+proved to preserve it, and it holds wherever the object is passed.
 [Where a condition is written](#where-a-condition-is-written) says
 when to declare one.
 
-Both parts are about state that cannot change: fields declared without
-`var`, the lengths of the arrays such fields hold, and immutable
-values. A condition over such state, once true of an object, cannot
-become false. Three things follow:
+**3. A class can declare a mutable invariant over `#`-private fields**,
+a condition over `var` fields that only the class itself can write:
 
-- a declared condition is evaluated once per object, when the object
-  is made;
-- no method can make it false, so no method has to be proved to keep
-  it;
-- code outside the class cannot make it false either, so it holds
-  wherever the object is passed.
+```zena
+final class GrowableArray<T> {
+  var #buffer: FixedArray<T>;
+  var #length: i32 = 0;
 
-An invariant such as "the count is at most the capacity", over a field
-that methods assign, has none of the three. [Later steps](#later-steps)
-lists what it needs.
+  invariant (0 <= this.#length && this.#length <= this.#buffer.length);
+
+  ...
+}
+```
+
+Because Zena's `#` private fields are inaccessible to both outside code
+and subclasses, only the declaring class's own constructors and
+methods can change them. A mutable `#`-private invariant is checked or
+proved when construction ends, when a mutating public method returns
+or throws, and before any re-entrant call or `await`. Read-only
+methods pay nothing.
+[Mutable private invariants](#mutable-private-invariants) is the
+design. Invariants over aliased sub-objects or array elements remain
+under [Later steps](#later-steps).
 
 ## Terms
 
@@ -120,6 +126,10 @@ lists what it needs.
   This design adds a second use: an `invariant` declared in a class.
 - **Class invariant**: a clause declared as a member of a class, whose
   condition holds of every object of the class and of its subclasses.
+  An **immutable invariant** reads only state that cannot change, so
+  it is checked once at construction. A **mutable invariant** reads at
+  least one `var` `#`-private field, so it is checked at construction
+  and preserved across mutating methods.
 - **To establish an invariant**: to make its condition true of a new
   object. Constructors do this.
 - **Marker**: the word in front of a clause that says how it is
@@ -508,9 +518,11 @@ Declare an invariant when:
   can no longer be proved.
 
 Write an `ensures` on the constructor for a condition that is true
-when the constructor returns and may not stay true: one that reads a
-`var` field, such as `ensures (this.count == 0)`. It cannot be an
-invariant, since a `var` field changes.
+when the constructor returns and is not preserved across later calls
+(for example, `ensures (this.count == 0)` on a counter that starts at
+zero and grows). Write a mutable `invariant` for a condition over
+`var` `#`-private fields that holds after every public method
+([Mutable private invariants](#mutable-private-invariants)).
 
 An `ensures` on a constructor that reads only fields that cannot
 change, such as `ensures (this.rows >= 0)` or
@@ -571,8 +583,11 @@ otherwise breaks inside the parentheses.
 
 ## Conditions
 
-A condition has to give one answer for the whole life of the object.
-The checker enforces that where the invariant is declared.
+An invariant is either **immutable** (reads only state that cannot
+change, checked once before constructor bodies run) or **mutable**
+(reads one or more `var` `#`-private fields, checked at constructor
+exit and preserved across mutating methods). The checker enforces the
+read rules where the invariant is declared.
 
 ```zena
 final class Page {
@@ -580,14 +595,19 @@ final class Page {
   margins: {left: i32, right: i32};
   #lines: FixedArray<i32>;
   var #cursor = 0;
+  var publicLimit = 10;
 
+  // Immutable invariants (checked once at construction):
   invariant (this.margins.left + this.margins.right < this.width);
   invariant (this.#lines.length > 0);
 
-  // error: '#cursor' is a 'var' field, so the condition can change.
-  invariant (this.#cursor < this.#lines.length);
+  // Mutable #-private invariant (preserved across mutating methods):
+  invariant (0 <= this.#cursor && this.#cursor < this.#lines.length);
 
-  // error: an element of a FixedArray can be assigned.
+  // error: 'publicLimit' is a public 'var' field; outside code can assign it.
+  invariant (this.publicLimit > 0);
+
+  // error: an element of a FixedArray can be assigned through aliases.
   invariant (this.#lines[0] >= 0);
 
   ...
@@ -595,6 +615,8 @@ final class Page {
 ```
 
 ### What a condition may read
+
+An **immutable invariant** may read:
 
 - **A field of `this`** that is declared without `var`, is not
   `abstract`, has no decorator, and cannot be replaced by an accessor
@@ -621,10 +643,22 @@ final class Page {
   compiler works that out from the function's body.
   `invariant (isPowerOfTwo(this.capacity));` is such a call.
 
-A condition may not:
+A **mutable invariant** may additionally read:
 
-- read a `var` field, an element of a `FixedArray`, any part of a
-  `GrowableArray`, or a module variable that can be assigned;
+- **A `var` field of `this` whose storage is `#`-private**, including
+  both plain `var #length` and `var(#length) length` (public getter,
+  private setter), provided it has no decorator.
+- **Immutable properties of the value a `var` `#`-private field
+  holds**, by the same per-type rules above — in particular,
+  `this.#buffer.length` on a `var #buffer: FixedArray<T>`. The field
+  itself may be reassigned to a new array when growing, while any
+  given array's `length` never changes.
+
+No invariant — immutable or mutable — may:
+
+- read a public writable `var` field, an element of a `FixedArray`,
+  any part of a `GrowableArray`, a `var` field of another object, or
+  a module variable that can be assigned;
 - call a method or a getter of `this` or of any other object, or pass
   an object to a function. `==` between two objects is a call of
   `operator ==` and is not allowed, and neither is anything on a value
@@ -932,14 +966,167 @@ overrides with a getter does not affect them. The program's own
 verification does not use them: of another package's class it uses
 what is declared (verifier.md, "Facts across a package boundary").
 
+## Mutable private invariants
+
+Collection and state-machine classes rely on invariants between
+mutable fields. Two examples from the standard library and data
+structures show the common shape:
+
+```zena
+final class GrowableArray<T> {
+  var #buffer: FixedArray<T>;
+  var #length: i32 = 0;
+
+  invariant (0 <= this.#length && this.#length <= this.#buffer.length);
+
+  operator [](index: i32): T
+    requires (index >= 0 && index < this.#length)
+  {
+    return this.#buffer[index]; // in bounds from the invariant
+  }
+
+  push(value: T): void {
+    if (this.#length == this.#buffer.length) {
+      this.#grow();
+    }
+    this.#buffer[this.#length] = value;
+    this.#length += 1;
+  }
+}
+
+final class Ring<T> {
+  #slots: FixedArray<T>;
+  var #start = 0;
+  var #count = 0;
+
+  invariant (this.#slots.length > 0);
+  invariant (0 <= this.#start && this.#start < this.#slots.length);
+  invariant (0 <= this.#count && this.#count <= this.#slots.length);
+  ...
+}
+```
+
+### Why `#` privacy makes mutable invariants sound
+
+General object-oriented invariants are hard for two reasons: outside
+code can assign public fields or aliased sub-objects without calling a
+method, and subclasses can modify inherited state.
+
+Restricting mutable invariants to `#`-private fields of `this` (and
+`var(#x) x` fields with a private setter) eliminates both problems:
+
+- **No outside mutation.** No function outside the declaring class can
+  assign a `#` field. Public writable `var` fields, mutable array
+  elements (`this.#buffer[0]`) and `var` fields of other objects are
+  rejected by the checker.
+- **No subclass mutation.** In Zena, `#` private fields belong
+  strictly to the declaring class — subclasses cannot name or access
+  them. A mutable `#`-private invariant therefore holds on every
+  instance of the class and all its subclasses, even when the class is
+  not `final`. Subclass overrides cannot break the superclass's
+  `#`-private invariant directly, and open-world library proofs
+  ([library-proofs.md](./library-proofs.md)) stay sound for every
+  program that extends the class.
+
+### When a mutable invariant holds
+
+A mutable invariant may be broken temporarily in the middle of a
+method that updates two fields together, and must hold whenever any
+other code can observe `this`. Five rules define those points:
+
+1. **End of every constructor.** Unlike an immutable invariant (which
+   runs before constructor bodies), a mutable invariant is checked or
+   proved at the end of every constructor, after the constructor body
+   runs, because the body may initialize `var` fields. If the
+   constructor body calls a non-private method on `this`, calls
+   external code that can reach `this`, or suspends at `await`, the
+   mutable invariant must already hold before that call or `await`.
+2. **Entry and exit of non-private methods and accessors.** Every
+   non-private method, getter and setter of the declaring class
+   **assumes** the class's mutable invariants on entry. On every
+   normal return, any non-private method or setter that **writes a `#`
+   field read by the invariant** must re-establish it. Read-only
+   methods and getters that never assign those fields need no exit
+   check and no exit proof obligation.
+3. **Private (`#`) helper methods.** A `#` helper (such as `#grow()`)
+   may be called while a mutable invariant is temporarily broken
+   mid-update. Private methods therefore do not automatically assume
+   or check the class's mutable invariants; they state what they need
+   and ensure with their own `requires` and `ensures` clauses (or
+   through same-package body reading). A `#` method that never breaks
+   the invariant can still mention `#` fields in its own clauses.
+4. **Re-entrant calls, virtual calls and `await`.** Before any point
+   where another method on `this` could run — a call to an external
+   function, a callback or closure, an overridable method on `this`
+   (in an open class, where a subclass override could call back into
+   the superclass), or an `await` suspension point (where another
+   concurrent task can access `this`) — every mutable invariant must
+   hold if a watched `#` field was modified since entry. After the
+   call or `await`, the verifier and value analysis drop specific
+   known values of `var` `#` fields (unless the call is known not to
+   write them) and **re-assume** the mutable invariants.
+5. **Throwing exits (exception safety).** If a mutating method throws
+   an exception after breaking an invariant, a caller that catches the
+   error still holds the object in a broken state. Every mutable
+   invariant must therefore also hold on every throwing exit (any
+   operation that can throw must run either before breaking the
+   invariant or after restoring it). In `GrowableArray.push`, growing
+   `#buffer` before incrementing `#length` satisfies this naturally:
+   if `#grow()` throws, `#length <= #buffer.length` still holds.
+
+When a class declares both immutable and mutable invariants, the
+immutable ones are still checked before constructor bodies run, and
+never re-checked afterward. The mutable ones are checked at the points
+above, in declaration order.
+
+### Run-time checks and markers
+
+Mutable invariants use the same three markers as immutable invariants
+(`unmarked`, `debug`, `static`), and throw `ContractError` with the
+same message form (`invariant (…) does not hold`) when an evaluated
+check fails:
+
+- **Unmarked:** Evaluated at constructor exit, at normal and throwing
+  exits of mutating non-private methods, and before re-entrant calls
+  or `await` when a watched `#` field was written. Read-only methods
+  never evaluate it. Value analysis and `--verify` delete checks they
+  prove.
+- **`debug`:** Evaluated at the same points in test and debug builds
+  only, and assumed in release builds once proved. For hot collection
+  mutators where an unproved per-call check would be too expensive,
+  `debug invariant` gives testing checks during development and zero
+  cost in release once proved.
+- **`static`:** Never evaluated at run time; required to be proved at
+  every constructor exit, mutating non-private exit, throwing exit and
+  re-entrant call or `await`.
+
+### Value analysis, the verifier and callers
+
+- **Value analysis** assumes a class's mutable `#`-private invariants
+  at non-private method entry (and after re-entrant calls/`await`),
+  and checks preservation at mutating exits. In `GrowableArray`,
+  assuming `0 <= this.#length && this.#length <= this.#buffer.length`
+  immediately lets value analysis prove `this.#buffer[index]` in
+  bounds whenever `0 <= index && index < this.#length`.
+- **The verifier** reads the same per-class ZIR invariant function
+  ([The condition in ZIR](#the-condition-in-zir)) at each proof point
+  above. Because `#` private fields belong only to the declaring
+  class, library proofs over open ZIR hold in every client program.
+- **External callers** cannot name `#` private fields, so a mutable
+  `#`-private invariant is internal to the declaring class. Public
+  facts for callers come from the class's `ensures` clauses and
+  refined return types (such as `length: NonNegative`), which the
+  class proves internally using its invariants.
+
 ## Related features
 
 **A constructor's `ensures` clause** says what is true of the object
 when the constructor returns, and the verifier knows it in the
-function that called `new`. It can state what an invariant of this
-step cannot: a condition over `var` fields. An invariant states what
-is true of every object of the class, and the verifier knows it in
-every function. A class can have both.
+function that called `new`. It states initial values that may change
+after construction (such as `ensures (this.length == 0)` on a new
+empty array). A class invariant states what holds of every object of
+the class after construction and across every public method. A class
+can have both.
 
 **A refinement type** (refinement-types.md) is a subset of a type's
 values, named where a value is used:
@@ -970,65 +1157,37 @@ refinement of the array type,
 
 **Model fields** (verifier.md, "Model fields") are fields that exist
 only in proofs and describe an object to the code that uses it. A
-model field that methods assign is tied to the object's real fields by
-an invariant over state that changes, which this step does not have.
+model field tied to private `var` fields on `this` can use a mutable
+private invariant; one tied to aliased sub-objects or array elements
+waits on [Later steps](#later-steps).
 
 ## Later steps
 
-### Invariants over state that can change
+### Invariants over owned sub-objects and array elements
 
-A ring buffer has the invariant that many classes with `var` fields
-need:
+Mutable `#`-private invariants cover `var` fields on `this` and the
+immutable `.length` of arrays stored in them, such as
+`this.#length <= this.#buffer.length`. They do not cover:
 
-```zena
-final class Ring<T> {
-  #slots: FixedArray<T>;
-  var #start = 0;
-  var #count = 0;
+- **Mutable elements inside an array** (`this.#cells[i] >= 0` for
+  every index `i`): elements can be assigned through any other
+  reference to `#cells`, and stating a property of all elements also
+  requires bounded quantifiers (verifier.md, "Quantifiers").
+- **Mutable fields of another object** (`this.#head.prev == null` or
+  model fields tied to sub-objects): the condition holds only while no
+  other code holds a mutable alias to that sub-object.
 
-  // This design:
-  invariant (this.#slots.length > 0);
-  // A later one:
-  invariant (0 <= this.#count && this.#count <= this.#slots.length);
+Supporting either needs a way for a class to declare that it uniquely
+owns a sub-object or array so no alias can escape (building on Zena's
+ownership model and verifier.md, "Model fields").
 
-  ...
-}
-```
+### Public writable `var` fields
 
-The second condition is true between calls of the ring's methods and
-false in the middle of some of them. A design for it has to decide:
-
-- **The points where it holds.** Presumably the start and end of each
-  public method. In between, a method may make the condition false and
-  then true again. If the method calls other code while the condition
-  is false, and that code calls a method of the ring, the second
-  method starts with the condition false.
-- **The code that can make it false.** A public `var` field can be
-  assigned from outside the class, where no check in the class runs.
-  The condition would have to read only fields that the class alone
-  assigns.
-- **State held in other objects.** A condition over the elements of
-  `#slots` holds only while no other object has a reference to that
-  array. verifier.md ("Model fields") leaves open how a class says
-  that it alone holds an object.
-- **The cost of a check.** An evaluation at the end of every method
-  runs on every call. In this design the evaluation runs once per
-  object. An unmarked invariant of that kind may cost too much, which
-  would leave `debug` and `static`.
-- **The assumption a caller gets.** The verifier could assume the
-  condition of a ring only until the next call that may write
-  `#count` or `#start`. In this design an assumption lasts as long as
-  the object.
-- **Overriding methods.** Each override would have to keep the
-  superclass's invariants, as it takes on the superclass method's
-  clauses today.
-
-### Invariants over every element of an array
-
-"Every element of `#cells` is at least zero" is a condition over all
-indexes of the array. It needs a quantifier with a bound in conditions
-(verifier.md, "Quantifiers"). A `FixedArray`'s elements can be
-assigned, so it is also an invariant over state that can change.
+Public writable `var` fields can be assigned from outside the class,
+where no method of the class runs. In practice, `var(#x) x` already
+gives a public getter with a private setter, which mutable `#`-private
+invariants support directly. Supporting invariants over public
+writable `var` fields is left out unless a real use appears.
 
 ## Alternatives considered
 
@@ -1133,8 +1292,9 @@ invariant could be evaluated where a constructor's `ensures` clauses
 are. For a condition over state that cannot change, the result is the
 one the check point gives. At the check point the evaluation comes
 before the constructor bodies and the methods they call, so those run
-with the invariant known. An invariant over `var` fields will have to
-be evaluated after the body, since the body may be what makes it true.
+with the invariant known. Mutable private invariants are evaluated
+after the body, since the body may be what makes them true
+([Mutable private invariants](#mutable-private-invariants)).
 
 ### A field of `this` read as stored
 
