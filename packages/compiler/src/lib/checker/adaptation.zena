@@ -565,6 +565,14 @@ export function adaptArmToContext(
 ): Type {
   if (expectedType == null) { return armType; }
   let target = expectedType;
+  // Extension classes are erased, so an arm of an extension subclass is
+  // already a value of the extension class the context expects.
+  let wanted = unwrapAliases(subtractNullFromType(target));
+  if (wanted is ClassType && wanted.isExtension) {
+    let arm = baseType(armType);
+    let fits = arm is ClassType && arm.isExtension && isAssignableTo(ctx, armType, wanted);
+    return if (fits) wanted else armType;
+  }
   if (!(target is InterfaceType)) { return armType; }
   if (!(baseType(armType) is ClassType)) { return armType; }
   if (!isAssignableTo(ctx, armType, target)) { return armType; }
