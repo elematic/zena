@@ -1215,9 +1215,9 @@ function returnsAtOnce(func: WasmFunction): boolean {
  * when it runs, so a run in which that computing traps or throws stops
  * there, and does not fail the clause.
  *
- * No build runs a `static` clause, and a release build runs no `debug`
+ * No build runs a `spec` clause, and a release build runs no `debug`
  * one. Nothing then stops a run for which the condition has no value:
- * for `static requires (div(total, n) >= 0)`, a call with `n` 0 goes
+ * for `spec requires (div(total, n) >= 0)`, a call with `n` 0 goes
  * on into the body. So for those clauses `reached` is "execution gets
  * to where the condition's computing starts", and `holds` is "the
  * computing gets to its end, and the condition is true".
@@ -1762,7 +1762,7 @@ final class Translator {
    */
   var #isRead = false;
   #checkTraps: boolean;
-  /** Instructions inside non-runtime (`static`/`debug`/`isFact`) clause checks, which never trap at runtime. */
+  /** Instructions inside non-runtime (`spec`/`debug`/`isFact`) clause checks, which never trap at runtime. */
   #isUnrunTrap: FixedArray<boolean>;
   #returns = new GrowableArray<Return>();
 
@@ -2625,7 +2625,7 @@ final class Translator {
    *   from there on;
    * - any other `ensures` or `invariant` holds from there on once it is
    *   proved, which `ClauseCheck.established` stands for;
-   * - a `static requires` holds in the body: every caller has to prove
+   * - a `spec requires` holds in the body: every caller has to prove
    *   it, and no build compiles a call that has not;
    * - a `debug requires` is never relied on. A release build does not
    *   check it, and nothing in this body can prove it.
@@ -2707,14 +2707,14 @@ final class Translator {
         (this.#view != null && !this.#isRead && this.#watched < 0 &&
           clause.kind == ContractKind.Invariant && record.header < 0)
       ) {
-        let isSupposed = isChecked || clause.mode == ContractMode.Static;
+        let isSupposed = isChecked || clause.mode == ContractMode.Spec;
         this.#addEdge(
           passing.target, if (isSupposed) terms.and(began, holds) else began, passing.argStart
         );
         return;
       }
       if (clause.kind == ContractKind.Requires) {
-        // Every caller proves a `static requires`. That takes in the
+        // Every caller proves a `spec requires`. That takes in the
         // constructor the compiler makes for a subclass that declares
         // none: its call of this constructor is in a body the verifier
         // is handed, and is asked about like any call. What a caller
@@ -2722,7 +2722,7 @@ final class Translator {
         // body goes on from the `br_if`. A `debug requires` is not
         // supposed, and the body goes on from where the computing of
         // its condition would have started.
-        let isSupposed = isChecked || clause.mode == ContractMode.Static;
+        let isSupposed = isChecked || clause.mode == ContractMode.Spec;
         this.#addEdge(
           passing.target, if (isSupposed) terms.and(began, holds) else began, passing.argStart
         );
@@ -4311,9 +4311,9 @@ final class Translator {
    *   can the call be reached with the condition false? An unmarked one
    *   held if the call returned, since the callee checks it. Any other
    *   holds past the call once it is proved here;
-   * - each `ensures` of the callee that is unmarked or `static` is
+   * - each `ensures` of the callee that is unmarked or `spec` is
    *   supposed past the call. The callee checks an unmarked one before
-   *   it returns, and a `static` one is the callee's to prove, which
+   *   it returns, and a `spec` one is the callee's to prove, which
    *   every build requires. A `debug` one is not supposed: whether it
    *   was proved is not known here.
    *
@@ -5520,7 +5520,7 @@ final class Translator {
    *
    * Two things rest on it. A clause that the program may not run
    * (`ClauseFormula`) is proved only where its condition can be
-   * computed: `static ensures (values.length >= 0)` reads the length
+   * computed: `spec ensures (values.length >= 0)` reads the length
    * of a parameter of type `FixedArray<i32>`, and that read cannot
    * trap. And a failure past a read of `this.field` is certain when
    * it is the same whatever object `this` is ("When a failure is a

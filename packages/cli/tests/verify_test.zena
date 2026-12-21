@@ -36,7 +36,7 @@ let PROVED = `export function next(n: i32): i32
 
 /**
  * A library with a clause that is true and depends on what a call
- * returns. `keyword` is the clause's: `ensures`, or `static ensures`.
+ * returns. `keyword` is the clause's: `ensures`, or `spec ensures`.
  * `twice` has no clause, and its loop has no invariant, so the
  * verifier does not know what a call of it returns, also when it
  * reads the body of `twice`.
@@ -198,19 +198,19 @@ export let tests = suite('zena check --verify', () => {
     }
   });
 
-  test('a static clause it cannot prove is a fault', async (ctx) => {
+  test('a spec clause it cannot prove is a fault', async (ctx) => {
     let scratch = await Scratch.create('verify');
     try {
       await workspace(scratch);
-      // The clause of the test before, marked `static`: no build checks
+      // The clause of the test before, marked `spec`: no build checks
       // it, so it has to be proved.
-      await write(scratch.at('ws/src/twice.zena'), twiceLibrary('static ensures'));
+      await write(scratch.at('ws/src/twice.zena'), twiceLibrary('spec ensures'));
       let zena = zenaIn(scratch, 'ws');
 
       let result = await zena.run(['check', '--verify', 'src/twice.zena']);
       equal(result.exitCode, 1, described(result));
       isTrue(
-        result.stdout.contains("twiceIsEven: 'static ensures ((result & 1) == 0)' is not proved."),
+        result.stdout.contains("twiceIsEven: 'spec ensures ((result & 1) == 0)' is not proved."),
         described(result),
       );
       isTrue(result.stdout.contains('1 clause in 1 file: 0 proved, 1 fault'), described(result));
@@ -289,7 +289,7 @@ class Counter {
   }
 
   same(n: i32): i32
-    static ensures (result == n)
+    spec ensures (result == n)
   {
     return n;
   }
@@ -298,10 +298,10 @@ class Counter {
       let zena = zenaIn(scratch, 'ws');
 
       let result = await zena.run(['check', '--verify', 'src/counting.zena']);
-      // The `static` clause has to be proved, and it was not looked at.
+      // The `spec` clause has to be proved, and it was not looked at.
       equal(result.exitCode, 1, described(result));
       isTrue(
-        result.stdout.contains("src/counting.zena:10:5: 'static ensures (result == n)' is not verified"),
+        result.stdout.contains("src/counting.zena:10:5: 'spec ensures (result == n)' is not verified"),
         described(result),
       );
       // The unmarked ones are counted, and listed with `--verbose`.
@@ -334,13 +334,13 @@ export function first<T>(value: T, n: i32): i32
 }
 
 export function second<T>(value: T, n: i32): i32
-  static ensures (result == n)
+  spec ensures (result == n)
 {
   return n;
 }
 
 export function third<T>(value: T, n: i32): i32
-  static ensures (result == n)
+  spec ensures (result == n)
 {
   if (value is Shape) {
     return n;
@@ -349,21 +349,21 @@ export function third<T>(value: T, n: i32): i32
 }
 
 export function fourth<T extends Shape>(value: T, n: i32): i32
-  static ensures (result == n)
+  spec ensures (result == n)
 {
   let shape = value as Shape;
   return n;
 }
 
 export function fifth<T>(value: T, n: i32): i32
-  static ensures (result == n)
+  spec ensures (result == n)
 {
   let shape = value as Shape;
   return n;
 }
 
 export function sixth<T>(value: T, n: i32): i32
-  static ensures (result == n)
+  spec ensures (result == n)
 {
   return match (value) {
     case Shape {}: n
@@ -378,7 +378,7 @@ export function sixth<T>(value: T, n: i32): i32
       // `third`'s test answers is not known, and it returns `n` either
       // way; `fourth`'s cast passes every `Shape` on, and `fifth`'s gives
       // the value or traps. Which arm of a `match` runs is not recorded
-      // yet, so `sixth` is not verified, and its `static` clause is a
+      // yet, so `sixth` is not verified, and its `spec` clause is a
       // fault.
       equal(result.exitCode, 1, described(result));
       // A generic is named as the source names it.
@@ -388,14 +388,14 @@ export function sixth<T>(value: T, n: i32): i32
       );
       isTrue(
         result.stdout.contains(
-          "src/generic.zena:17:3: third: 'static ensures (result == n)' is proved."
+          "src/generic.zena:17:3: third: 'spec ensures (result == n)' is proved."
         ),
         described(result),
       );
       for (let {line, name} in [{line: 26, name: 'fourth'}, {line: 33, name: 'fifth'}]) {
         isTrue(
           result.stdout.contains(
-            `src/generic.zena:${line}:3: ${name}: 'static ensures (result == n)' is proved.`
+            `src/generic.zena:${line}:3: ${name}: 'spec ensures (result == n)' is proved.`
           ),
           described(result),
         );
@@ -403,7 +403,7 @@ export function sixth<T>(value: T, n: i32): i32
       // The report says what in the body depends on the class.
       isTrue(
         result.stdout.contains(
-          "src/generic.zena:40:3: 'static ensures (result == n)' is not verified: its function's " +
+          "src/generic.zena:40:3: 'spec ensures (result == n)' is not verified: its function's " +
             'body matches on `value`'
         ),
         described(result),
@@ -425,7 +425,7 @@ export function sixth<T>(value: T, n: i32): i32
       // of their own, for the calls that name the method. Nothing
       // implements the method here, so nothing proves the clause.
       await write(scratch.at('ws/src/sized.zena'), `export interface Sized {
-  size(): i32 static ensures (result >= 0);
+  size(): i32 spec ensures (result >= 0);
 }
 `);
       let zena = zenaIn(scratch, 'ws');
@@ -433,7 +433,7 @@ export function sixth<T>(value: T, n: i32): i32
       let result = await zena.run(['check', '--verify', 'src/sized.zena']);
       equal(result.exitCode, 1, described(result));
       isTrue(
-        result.stdout.contains("src/sized.zena:2:15: 'static ensures (result >= 0)' is not verified"),
+        result.stdout.contains("src/sized.zena:2:15: 'spec ensures (result >= 0)' is not verified"),
         described(result),
       );
     } finally {
@@ -490,7 +490,7 @@ export function quarter(n: i32): i32
 }
 
 export function unused(n: i32): i32
-  static ensures (result == n + 1)
+  spec ensures (result == n + 1)
 {
   return n;
 }
@@ -503,7 +503,7 @@ export function unused(n: i32): i32
         result.stdout.contains("src/main.zena:4:3: next: 'ensures (result > n)' is not proved."),
         described(result),
       );
-      // No client can run `unused`, so its `static` clause is no fault.
+      // No client can run `unused`, so its `spec` clause is no fault.
       isFalse(result.stdout.contains('result == n + 1'), described(result));
       isTrue(
         // Besides the four clauses: `half`'s precondition at each of
@@ -517,7 +517,7 @@ export function unused(n: i32): i32
       let verbose = await zena.run(['check', '--verify', '--verbose']);
       isTrue(
         verbose.stdout.contains(
-          "src/internal.zena:9:3: 'static ensures (result == n + 1)' is not verified: " +
+          "src/internal.zena:9:3: 'spec ensures (result == n + 1)' is not verified: " +
             "nothing in the package's public API reaches its function.",
         ),
         described(verbose),
@@ -756,42 +756,42 @@ export function make(n: i32): Positive {
     }
   });
 
-  test('--trust-static skips unproved static clauses and prints skipped obligations', async (ctx) => {
-    let scratch = await Scratch.create('verify-trust-static');
+  test('--trust-spec skips unproved spec clauses and prints skipped obligations', async (ctx) => {
+    let scratch = await Scratch.create('verify-trust-spec');
     try {
       await workspace(scratch);
-      await write(scratch.at('ws/src/app.zena'), `${twiceLibrary('static ensures')}
+      await write(scratch.at('ws/src/app.zena'), `${twiceLibrary('spec ensures')}
 ${MAIN_FN} {
   return twiceIsEven(3);
 }
 `);
       let zena = zenaIn(scratch, 'ws');
 
-      // Plain `check` enforces `static` clauses and fails.
+      // Plain `check` enforces `spec` clauses and fails.
       let plainCheck = await zena.run(['check', 'src/app.zena']);
       equal(plainCheck.exitCode, 1, described(plainCheck));
-      isTrue(plainCheck.stdout.contains('static ensures'), described(plainCheck));
+      isTrue(plainCheck.stdout.contains('spec ensures'), described(plainCheck));
 
-      // `check --trust-static` skips the SMT solver and prints the skipped obligation.
-      let trustedCheck = await zena.run(['check', '--trust-static', 'src/app.zena']);
+      // `check --trust-spec` skips the SMT solver and prints the skipped obligation.
+      let trustedCheck = await zena.run(['check', '--trust-spec', 'src/app.zena']);
       equal(trustedCheck.exitCode, 0, described(trustedCheck));
-      isTrue(trustedCheck.stdout.contains('Skipped 1 static obligation (--trust-static)'), described(trustedCheck));
+      isTrue(trustedCheck.stdout.contains('Skipped 1 spec obligation (--trust-spec)'), described(trustedCheck));
       isTrue(trustedCheck.stdout.contains('twiceIsEven'), described(trustedCheck));
 
-      // `check --verify --trust-static` also succeeds and reports skipped static obligations.
-      let trustedVerify = await zena.run(['check', '--verify', '--trust-static', 'src/app.zena']);
+      // `check --verify --trust-spec` also succeeds and reports skipped spec obligations.
+      let trustedVerify = await zena.run(['check', '--verify', '--trust-spec', 'src/app.zena']);
       equal(trustedVerify.exitCode, 0, described(trustedVerify));
-      isTrue(trustedVerify.stdout.contains('Skipped 1 static obligation (--trust-static)'), described(trustedVerify));
+      isTrue(trustedVerify.stdout.contains('Skipped 1 spec obligation (--trust-spec)'), described(trustedVerify));
 
-      // Plain `build` enforces `static` clauses and fails without writing output.
+      // Plain `build` enforces `spec` clauses and fails without writing output.
       let plainBuild = await zena.run(['build', 'src/app.zena', '-t', 'core', '-o', 'out/fail.wasm']);
       equal(plainBuild.exitCode, 1, described(plainBuild));
       isFalse(await exists(scratch.at('ws/out/fail.wasm')), 'failed build should not write wasm');
 
-      // `build --trust-static` skips the solver, prints skipped obligations, and emits wasm.
-      let trustedBuild = await zena.run(['build', '--trust-static', 'src/app.zena', '-t', 'core', '-o', 'out/ok.wasm']);
+      // `build --trust-spec` skips the solver, prints skipped obligations, and emits wasm.
+      let trustedBuild = await zena.run(['build', '--trust-spec', 'src/app.zena', '-t', 'core', '-o', 'out/ok.wasm']);
       equal(trustedBuild.exitCode, 0, described(trustedBuild));
-      isTrue(trustedBuild.stdout.contains('Skipped 1 static obligation (--trust-static)'), described(trustedBuild));
+      isTrue(trustedBuild.stdout.contains('Skipped 1 spec obligation (--trust-spec)'), described(trustedBuild));
       isTrue(await exists(scratch.at('ws/out/ok.wasm')), 'trusted build should write wasm');
     } finally {
       await scratch.remove();
@@ -866,7 +866,7 @@ ${MAIN_FN} {
       );
       await write(scratch.at('ws/packages/dep/src/main.zena'), `export function safeMidpoint(lo: i32, hi: i32): i32
   requires (0 < lo && lo <= hi)
-  static ensures (lo <= result && result <= hi)
+  spec ensures (lo <= result && result <= hi)
 {
   return lo + ((hi - lo) >> 1);
 }
@@ -937,7 +937,7 @@ ${MAIN_FN} {
       // source hash no longer matches, so `app` build rejects it.
       await write(scratch.at('ws/packages/dep/src/main.zena'), `export function safeMidpoint(lo: i32, hi: i32): i32
   requires (0 < lo && lo <= hi)
-  static ensures (lo <= result && result <= hi)
+  spec ensures (lo <= result && result <= hi)
 {
   return lo - 1;
 }

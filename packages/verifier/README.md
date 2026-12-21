@@ -104,7 +104,7 @@ where a program uses them. For a generic whose body depends on the
 class, the report says what in the body does:
 
 ```
-src/generic.zena:40:3: 'static ensures (result == n)' is not verified: its function's body matches on `value`, which depends on the class passed for a type parameter. It is verified where a program uses it.
+src/generic.zena:40:3: 'spec ensures (result == n)' is not verified: its function's body matches on `value`, which depends on the class passed for a type parameter. It is verified where a program uses it.
 ```
 
 What it calls a fault depends on the clause:
@@ -137,9 +137,9 @@ What it calls a fault depends on the clause:
   variable. With `port: Positive` in a record, `server.port > 0` holds
   wherever the record came from. A value declared with a type
   parameter, `value: T`, is not known to pass a condition.
-- **A `static` clause** is never checked, so it is a fault unless it is
+- **A `spec` clause** is never checked, so it is a fault unless it is
   proved, also when the verifier fails to prove it only for want of
-  knowing something. A `static requires` is the exception inside its
+  knowing something. A `spec requires` is the exception inside its
   own function: the body supposes it, and proving it is each caller's
   part, which the verifier asks about at each call.
 - **A `static` or `debug` clause is proved only where its condition
@@ -148,10 +148,10 @@ What it calls a fault depends on the clause:
   that runs a clause stops there. A build that does not run it goes
   on, so for these clauses the verifier also has to show that the
   condition can be computed. Suppose `share(total: i32, n: i32)` has
-  `static requires (div(total, n) >= 0)`:
+  `spec requires (div(total, n) >= 0)`:
 
   ```text
-  sharedByNone: the call of 'share': 'static requires (div(total, n) >= 0)' is not proved. It always fails.
+  sharedByNone: the call of 'share': 'spec requires (div(total, n) >= 0)' is not proved. It always fails.
   ```
 
   "Fails" in such a report means that the condition is false or has no
@@ -327,7 +327,7 @@ export function quarter(n: i32): i32
   calls.zena:23:10: halfOfAnything: the call of 'half': 'requires (n >= 0)' is not proved. It fails for n = -2147483648.
   ```
 
-  A `static requires` has to be proved at every call.
+  A `spec requires` has to be proved at every call.
 
 - **What the callee ensures is supposed after the call**, for an
   unmarked `ensures`, which the callee checks before it returns, and
@@ -741,7 +741,7 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   field, of a module variable that can change or of an array's
   element says nothing of now, and a field with `var` holds whatever
   was last written to it. A `debug requires` is not taken, since a
-  release build does not check it. A `static requires` is taken, since
+  release build does not check it. A `spec requires` is taken, since
   every call of the constructor has to prove it. A call in an
   initializer is known by what its callee ensures.
 
@@ -846,7 +846,7 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   and so is one whose function's body is not read at a call (an
   `async` function) or whose clause is a loop's invariant: there a
   `requires` on the private function says what its calls pass. A
-  `static` clause has to be proved in the function by itself. A
+  `spec` clause has to be proved in the function by itself. A
   constructor is not private, and neither is a function that is used
   as a value or that a module variable's initializer calls.
 

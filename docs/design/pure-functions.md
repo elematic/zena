@@ -18,12 +18,12 @@ function isPort(n: i32): boolean {
 
 type Port = i32 where (isPort(self));
 
-function listen(port: i32) static requires (isPort(port)) { ... }
+function listen(port: i32) spec requires (isPort(port)) { ... }
 ```
 
 The compiler infers purity from a function's body: `isPort` reads only
 its parameter and calls nothing, so it is pure, and the predicate and
-the `static` clause may call it. A pure function may be called from the
+the `spec` clause may call it. A pure function may be called from the
 places where the compiler has to do more than run code: `static`
 contract clauses, which are proved rather than checked at run time
 ([contracts.md](./contracts.md), "Kinds of clause"); the predicates of
@@ -41,8 +41,8 @@ evaluation.
 
 ## Why purity
 
-A `static` clause is proved, not run. When `listen` says
-`static requires (isPort(port))`, the compiler has to show the
+A `spec` clause is proved, not run. When `listen` says
+`spec requires (isPort(port))`, the compiler has to show the
 condition for every call, with `port` unknown, and it can only do that
 by unfolding `isPort`: reasoning about its body with `n` standing for
 the argument. That is possible only when the body means the same
@@ -73,10 +73,10 @@ be one language, with purity as the border between them.
 A program states two things about a function, and one is a case of the
 other:
 
-| property      | the body                                                                                       | who needs it                                                                      |
-| ------------- | ---------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| **read-only** | reads anything; writes nothing that existed before the call; has no effect outside the program | `static` conditions, `old`, getters, `==`, `hashCode`, the verifier at every call |
-| **pure**      | read-only, and reads nothing that can change                                                   | predicates of refinement types, evaluation at compile time, memoization           |
+| property      | the body                                                                                       | who needs it                                                                    |
+| ------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| **read-only** | reads anything; writes nothing that existed before the call; has no effect outside the program | `spec` conditions, `old`, getters, `==`, `hashCode`, the verifier at every call |
+| **pure**      | read-only, and reads nothing that can change                                                   | predicates of refinement types, evaluation at compile time, memoization         |
 
 A read-only function leaves the program as it found it. Its result can
 still differ from one call to the next, because what it reads can
@@ -124,7 +124,7 @@ a walk of the body and a fixpoint over the callees, in the shape of the
 capture analysis (`analysis/capture.zena`); a cycle of recursive
 functions is assumed pure while it is being decided and demoted if any
 member turns out not to be. The answer is remembered per function and
-asked for on demand: when a `static` clause or a
+asked for on demand: when a `spec` clause or a
 predicate calls `isPort`, the checker walks `isPort`'s body then, which
 lazy body checking ([lazy-body-checking.md](./lazy-body-checking.md))
 already allows, and the same on-demand walk is what the evaluator
@@ -151,13 +151,13 @@ one body the summary is inferred, in another package as much as in
 this one.
 
 Inference means the standard library needs no annotation for its
-functions to be usable in predicates and `static` clauses: of its
+functions to be usable in predicates and `spec` clauses: of its
 roughly nine hundred top-level functions and a thousand methods, the
 ones a predicate calls are pure already, and the compiler sees that.
 The negative answer is as useful as the positive one, and the compiler
 keeps the reason: _not pure: assigns `this.#count` (line 12)_, or _not
 pure: calls `log`, which calls `print`, which writes to the console_.
-That trace is the error a `static` clause gets when it calls an impure
+That trace is the error a `spec` clause gets when it calls an impure
 function, the language service's answer on hover over a function, and
 the explanation a lint gives.
 
@@ -257,8 +257,8 @@ change something after all:
   it as one.
 - A `readonly` member or a getter that reads the field passes its
   check, and in such a program a call of it can change something. A
-  `static` condition that reads the field passes its check too. No
-  build runs a `static` condition, so there the cost is to its proof
+  `spec` condition that reads the field passes its check too. No
+  build runs a `spec` condition, so there the cost is to its proof
   alone.
 - A proof made for a package alone, for every program that uses it,
   does not hold for a client's subclass that does this
@@ -308,7 +308,7 @@ no promise:
 
 - **Judge it by every class in the compilation that implements the
   interface.** One counting map anywhere in a program would then make
-  every `static` condition and `readonly` body that looks a `Map` up
+  every `spec` condition and `readonly` body that looks a `Map` up
   through the interface an error, far from the class that caused it.
 - **The same after reachability**, by the classes the program uses as
   the interface. That leaves out a class that is loaded and not used.
@@ -325,7 +325,7 @@ is under [Open questions](#open-questions).
 Under the rule that only contracts cross a package boundary
 ([checks-and-proofs.md](./checks-and-proofs.md#packages)), purity
 inference stays within a single package. A function in another package
-called from a `static` clause must declare `readonly` in its signature
+called from a `spec` clause must declare `readonly` in its signature
 rather than having the compiler peek into the dependency's body.
 
 Today's compiler still infers cross-package purity from dependency
@@ -354,7 +354,7 @@ place the walk found it:
 | **mutable read** | reads a `var` field, or an element of an array that can change, of an object that existed before the call                                                                                                              |
 
 A body with no effect and no write is **read-only**: it changes
-nothing, which is what a `static` condition, the argument of `old`, a
+nothing, which is what a `spec` condition, the argument of `old`, a
 getter and a `readonly` member need. A body with none of the four is
 **pure**. A body with no effect and no state read is **effect-free**,
 which the next section uses. A module `let` of an immutable type, a number or a `String`
@@ -504,7 +504,7 @@ case.
 
 ## Where purity is required
 
-- **`static` clauses.** The condition of a `static requires`, `ensures`
+- **`spec` clauses.** The condition of a `spec requires`, `ensures`
   or `invariant` may change nothing: it may read fields, elements and
   module variables that can change, and call functions that do, and it
   may not have an effect or write to an object. A proof is about the
@@ -514,7 +514,7 @@ case.
   the trace:
 
   ```
-  A 'static requires' condition cannot have effects: it calls
+  A 'spec requires' condition cannot have effects: it calls
   'positive', which assigns the module variable 'calls'.
   ```
 
@@ -549,7 +549,7 @@ case.
 Purity gives the compiler two things, in two layers.
 
 **Evaluation.** A pure function whose arguments are known at compile
-time can be run there. That is how a `static` clause is proved before
+time can be run there. That is how a `spec` clause is proved before
 there is a verifier, and how a cast to a refinement with a known
 operand is decided: `8080 as Port` evaluates `isPort(8080)`, and
 `70000 as Port` is an error at the cast. The evaluator is the literal
@@ -557,13 +557,13 @@ evaluator the checker already has for `Positive`-style predicates,
 extended to calls: it interprets the body of a pure function over a
 value domain of primitives, `String`, enums, records, tuples and arrays
 of those, and instances of classes with pure constructors. It lives in
-the checker because that is where casts and `static` clauses are
+the checker because that is where casts and `spec` clauses are
 checked; a cast's operand is known there and the predicate's body is
 available through lazy body checking
 ([lazy-body-checking.md](./lazy-body-checking.md)).
 
 The evaluator has a fuel limit. A call that runs out of fuel is not
-proved. A `static` clause the evaluator cannot decide, for that reason
+proved. A `spec` clause the evaluator cannot decide, for that reason
 or because an operand is not known, is left to the verifier
 ([verifier.md](./verifier.md), "Builds"); one it
 evaluates to false is an error. The limit is a count of steps, generous enough
@@ -597,7 +597,7 @@ evaluate": with pure functions the phrase becomes "pure, total, and in
 the prover's fragment". An ordinary refinement needs only a pure
 predicate. A predicate that calls a regex match is pure and evaluable
 on a literal, and is out of any bit-vector solver's reach; it may
-refine a type, and may not refine a `static` one. Writing to a fresh
+refine a type, and may not refine a `spec` one. Writing to a fresh
 `GrowableArray` is pure and likewise outside the fragment, so a
 specification function is in practice an expression over its
 arguments, calls to other specification functions, and recursion. The
@@ -626,9 +626,9 @@ that a function terminates.
 ### A compile-time marker
 
 Zig's `comptime` and C++'s `constexpr` name the ability to run a
-function during compilation. That ability is what `static` clauses use
+function during compilation. That ability is what `spec` clauses use
 today, so marking it directly was the obvious design. It names the
-wrong property. Proof, which `static` clauses are for, needs a function
+wrong property. Proof, which `spec` clauses are for, needs a function
 that can be unfolded with unknown arguments, and a compile-time marker
 promises nothing about a call with unknown arguments; purity does, and
 compile-time evaluation follows from it. Zig's marker is also at the
@@ -653,7 +653,7 @@ Dafny, SPARK, D and Rust (`const fn`) require the mark: a function is
 usable in a specification only when it says so, and the mark is the
 function's promise, as `async` is in Zena. The argument for it is the
 boundary case under [Across packages](#across-packages): without a
-mark, a `static` clause in one package depends on a body in another.
+mark, a `spec` clause in one package depends on a body in another.
 Against it is the standard library, whose roughly nineteen hundred
 functions and methods would each need the mark before a predicate
 could call them, and every new one after; a property the compiler can
@@ -789,7 +789,7 @@ it means.
 1. Inference: the body walk and the callee fixpoint, remembered per
    function and asked for on demand, with the trace for a negative
    answer; the intrinsics and constructors it treats as pure. **Done.**
-2. The requirement: `static` clauses and `old` arguments may change
+2. The requirement: `spec` clauses and `old` arguments may change
    nothing, with the trace in the error. **Done.** Refinement
    predicates, which must be pure, get the same check when refinement
    types are implemented.
@@ -803,9 +803,9 @@ it means.
    `mutating` on a getter. The standard library's getters that fail
    the check get `mutating` or become methods in the same change.
 5. The evaluator: the literal evaluator extended to calls, with fuel;
-   `static` clauses proved by evaluation where their operands are
+   `spec` clauses proved by evaluation where their operands are
    known, casts to refinements decided at compile time where theirs
-   are, and an error where a `static` clause evaluates to false. A
+   are, and an error where a `spec` clause evaluates to false. A
    clause the evaluator cannot decide is the verifier's
    ([verifier.md](./verifier.md)).
 6. The hover in the language service, and the language reference and

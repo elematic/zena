@@ -44,7 +44,7 @@ zena build [target] [options]
 | `--compact-imports`           | Group core-module imports by module and type (compact import section proposal).                                                                                              |
 | `--host-refinements <mode>`   | A refinement type in a signature the host sees: `refuse` (default), `check` or `trust`.                                                                                      |
 | `--verify[=default\|strict]`  | Verify reached clauses and refinement casts, fail on faults, and omit proved checks; `--verify=strict` also fails on any unproved clause, refinement cast, or provable trap. |
-| `--trust-static`              | Skip the SMT solver on uncached `static` clauses, assume them, and print skipped items.                                                                                      |
+| `--trust-spec`                | Skip the SMT solver on uncached `spec` clauses, assume them, and print skipped items.                                                                                        |
 | `--replay`                    | With `--verify`, ignore `zena-proofs.json` records and re-verify dependencies.                                                                                               |
 | `--time`                      | Print the compiler's phase timings.                                                                                                                                          |
 | `--no-cache`                  | Compile even if the cache has an answer.                                                                                                                                     |
@@ -80,7 +80,7 @@ zena check [paths...] [options]
 | `-t`, `--target <name>`      | Which target decides virtual modules: `zena-component` (default), `component`, `core`, `js`, or `zena-js`.                                                         |
 | `--time`                     | Print the compiler's phase timings. Not with `--verify`.                                                                                                           |
 | `--verify[=default\|strict]` | Also ask the static verifier whether contract clauses can fail; `--verify=strict` fails if any clause, refinement cast, or provable trap remains unproved (below). |
-| `--trust-static`             | Skip the SMT solver on uncached `static` clauses, assume them for this run, and print skipped obligations.                                                         |
+| `--trust-spec`               | Skip the SMT solver on uncached `spec` clauses, assume them for this run, and print skipped obligations.                                                           |
 | `--replay`                   | With `--verify`, ignore recorded `zena-proofs.json` files and re-run the solver to confirm them.                                                                   |
 | `-v`, `--verbose`            | Print what was checked on success. With `--verify`, print proved and unproved clauses as well as faults.                                                           |
 
@@ -97,15 +97,15 @@ zena check --verify [paths...] [options]
 - With paths, verifies every function and class member in the named files or
   directories.
 - With no paths, verifies the current named package starting from its public
-  API and, on success without `--trust-static`, writes proved verdicts keyed by
+  API and, on success without `--trust-spec`, writes proved verdicts keyed by
   source hash to `zena-proofs.json` beside `zena-package.json`.
 - Exits `1` when the files do not check, when a clause is shown to fail, or when
-  a `static` clause cannot be proved.
+  a `spec` clause cannot be proved.
 - With `--verify=strict` (or `"verify": "strict"` in `zena-package.json`), exits `1` if
   any clause, explicit `as` refinement cast, or provable trap (raw array bounds,
   integer division by zero or signed overflow) remains unproved.
 - Builds and checks trust valid dependency `zena-proofs.json` records for
-  `static` clauses across compiler upgrades without re-running the solver, and
+  `spec` clauses across compiler upgrades without re-running the solver, and
   keep dependency runtime checks by default. Pass `--replay` with `--verify` to
   ignore recorded proofs, re-run the solver to confirm them, and allow
   `zena build --verify --replay` to omit proved dependency runtime checks.

@@ -509,7 +509,7 @@ while (lo < hi) invariant (0 <= lo && lo <= hi) {
 ```
 
 A class or case class can also declare `invariant (cond);` (with optional
-`debug` or `static` modifiers) as a member. Immutable invariants are checked
+`debug` or `spec` modifiers) as a member. Immutable invariants are checked
 once after field initialization and before constructor bodies run. Mutable
 `#`-private invariants (reading `var` `#` fields of `this`) are checked at the
 end of constructors, on normal and throwing exits of non-private mutating
@@ -557,15 +557,14 @@ function search(items: FixedArray<i32>, target: i32): i32
 A `debug requires` clause does not narrow types in the body because ordinary
 builds run without it.
 
-A clause marked `static` is to be proved at compile time rather than checked at
-run time. The compiler does not prove anything yet, so today it is type-checked
-in every build and never checked. Its condition, like the argument of `old`, may
+A clause marked `spec` is proved at compile time rather than checked at
+run time. Its condition, like the argument of `old`, may
 read anything and change nothing: calling a function that assigns a module
 variable or writes to an existing object is an error.
 
 ```zena
 function search(items: FixedArray<i32>, target: i32): i32
-  static requires (isSorted(items))
+  spec requires (isSorted(items))
 {
   // ...
 }
@@ -573,26 +572,26 @@ function search(items: FixedArray<i32>, target: i32): i32
 
 An `assert` statement checks or proves a condition in statement position,
 with the same three modes (`assert (c);`, `debug assert (c);`, and
-`static assert (c);`):
+`spec assert (c);`):
 
 ```zena
 function midpoint(lo: i32, hi: i32): i32
   requires (0 <= lo && lo <= hi)
-  static ensures (lo <= result && result <= hi)
+  spec ensures (lo <= result && result <= hi)
 {
-  static assert (hi - lo >= 0);
+  spec assert (hi - lo >= 0);
   return lo + div(hi - lo, 2);
 }
 ```
 
 Unmarked `assert (c);` runs in every build (throwing `ContractError`) and
 narrows types for subsequent code; `debug assert (c);` runs in test/debug
-builds only; `static assert (c);` emits no run-time check and is proved by
+builds only; `spec assert (c);` emits no run-time check and is proved by
 the verifier, supplying its condition as a fact to subsequent verification
 and value analysis.
 
 An `interface` method or an `abstract` one may have clauses; a `declare` one
-only `static` clauses. A method that overrides or implements another takes on
+only `spec` clauses. A method that overrides or implements another takes on
 its clauses and checks them with its own, may add `ensures` clauses, and may not
 add `requires` clauses. `ensures` is not yet supported on `inline` record
 returns. See [Contracts](/reference/contracts/).
@@ -1873,7 +1872,7 @@ function with `readonly function`. A `readonly` body that changes
 something is an error, and so is a method that overrides or implements
 a `readonly` one and changes something. Within a package, purity is
 inferred from function bodies; across a package boundary, public functions
-and methods called from `static` clauses, `old(...)`, or `readonly` bodies
+and methods called from `spec` clauses, `old(...)`, or `readonly` bodies
 must declare `readonly` (respecting built-in read-only rules for getters,
 `operator ==`, `hashCode`, `@intrinsic` functions, and `String` methods).
 A getter is not checked yet.

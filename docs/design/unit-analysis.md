@@ -18,11 +18,11 @@ function. Take a function that looks a key up in a map:
 
 ```zena
 function known(ages: Map<String, i32>): boolean
-  static requires (ages.has('a'))
+  spec requires (ages.has('a'))
 { ... }
 ```
 
-A `static` condition has to be read-only: it may read anything and
+A `spec` condition has to be read-only: it may read anything and
 change nothing ([pure-functions.md](./pure-functions.md)). Whether
 `ages.has('a')` is read-only depends on which class `ages` is. A
 `HashMap` only reads. A map that counts its lookups writes a field.
@@ -48,7 +48,7 @@ proposes one arrangement:
   requirement.
 - Each analysis has one implementation, which runs on the compiler's
   intermediate form, and the verifier and the optimizer both use it.
-  The rule that a `static` condition is read-only is decided from it
+  The rule that a `spec` condition is read-only is decided from it
   too.
 
 ## Terms
@@ -58,7 +58,7 @@ proposes one arrangement:
   instructions ([ir.md](./ir.md)). There are two lowerings today. A
   **build** lowers the functions it will emit, with only the clauses
   it runs. The **verifier's compile** (`compileForVerification`)
-  lowers every clause, `static` ones included, emits nothing, and
+  lowers every clause, `spec` ones included, emits nothing, and
   records for each instruction the source node it was made from, when
   there is one (`IrSources.nodes`).
 - **Analysis unit**, or **unit** below. The code analysed together.
@@ -96,7 +96,7 @@ proposes one arrangement:
 - **Read-only.** Changing nothing a caller can see, as
   [pure-functions.md](./pure-functions.md) defines it.
 - **Obligation.** A place where the language demands read-only code:
-  a `static` condition, the argument of `old`, the body of a
+  a `spec` condition, the argument of `old`, the body of a
   `readonly` function or method, and the body of a method that
   overrides or implements a `readonly` one.
 - **Promise.** A declaration that binds every implementation:
@@ -129,7 +129,7 @@ that nothing declares. For example, in a package:
 
 ```zena
 function size(entries: Map<String, i32>): i32
-  static requires (entries.has('a'))
+  spec requires (entries.has('a'))
 { ... }
 
 export function count(): i32 {
@@ -306,7 +306,7 @@ neither is made from the other. A build that proves its `static`
 conditions would run both.
 
 The target is that a build's ZIR is a transform of the ZIR that was
-verified: the `static` clauses are removed, the generics are made at
+verified: the `spec` clauses are removed, the generics are made at
 the program's type arguments, and each operation that was left open at
 a package's edge is rewritten once the program settles it. A fact
 found before the transform then holds after it, and a package's ZIR
@@ -403,7 +403,7 @@ Consequences:
 
 - **An error of the second kind appears when the unit is analysed**:
   in a build, or in `zena check --verify`. That includes the plainest case,
-  `static requires (isPort(port))` where `isPort` is a top-level
+  `spec requires (isPort(port))` where `isPort` is a top-level
   function that says nothing. Most of the conditions in the test
   files are of that kind
   (`tests/language/semantics/contracts/static-reads.zena`).
@@ -467,8 +467,8 @@ only where a condition is proved:
 
 ```zena
 function known(ages: Map<String, i32>): boolean
-  static requires (readonly ages.has)
-  static requires (ages.has('a'))
+  spec requires (readonly ages.has)
+  spec requires (ages.has('a'))
 { ... }
 ```
 
@@ -480,7 +480,7 @@ a fact about `ages`, so the second clause is read-only.
 A clause covers a parameter. A field, a result and a type parameter's
 bound need the fact to travel with a type, and
 [refinement-types.md](./refinement-types.md) has the form for that. A
-refinement is a named type with a condition over `self`, and a `static`
+refinement is a named type with a condition over `self`, and a `spec`
 one has a condition that is proved:
 
 ```zena

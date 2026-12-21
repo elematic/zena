@@ -503,19 +503,19 @@ export let tests = suite('zena-lang:verifier', () => {
     for (let skipped in verifier.skipped) {
       throw new Error(`${skipped.functionName} was not read: ${skipped.reason}`);
     }
-    let proved = resultFor(verifier, 'clamp', 'static ensures');
+    let proved = resultFor(verifier, 'clamp', 'spec ensures');
     isTrue(proved.isObligation);
     isTrue(proved.verdict == Verdict.Proved);
     isFalse(proved.isFault);
     // One that fails, with the run that breaks it.
-    let broken = resultFor(verifier, 'next', 'static ensures');
+    let broken = resultFor(verifier, 'next', 'spec ensures');
     isTrue(broken.canFail);
     isTrue(broken.isFault);
     equal(exampleValue(broken, 'n'), 2147483647 as i64);
     // One that is true, and that the verifier cannot prove, with the
     // body of `twice` read or not: no build checks it, so that is a
     // fault too.
-    let unknown = resultFor(verifier, 'twiceIsEven', 'static ensures');
+    let unknown = resultFor(verifier, 'twiceIsEven', 'spec ensures');
     isTrue(unknown.verdict == Verdict.NotProved);
     isFalse(unknown.canFail);
     isTrue(unknown.isFault);
@@ -524,18 +524,18 @@ export let tests = suite('zena-lang:verifier', () => {
   test('a static precondition is supposed in the body', async () => {
     // Each caller has to prove it. Without it the sum could wrap.
     let verifier = await verified('static.zena');
-    isTrue(resultFor(verifier, 'nextBelowLimit', 'static ensures').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'nextBelowLimit', 'spec ensures').verdict == Verdict.Proved);
   });
 
-  test('a static invariant is relied on once proved, and not before', async () => {
+  test('a spec invariant is relied on once proved, and not before', async () => {
     let verifier = await verified('static.zena');
-    isTrue(resultFor(verifier, 'countExactly', 'static invariant').verdict == Verdict.Proved);
-    isTrue(resultFor(verifier, 'countExactly', 'static ensures').verdict == Verdict.Proved);
-    let turn = resultFor(verifier, 'countByTwos', 'static invariant');
+    isTrue(resultFor(verifier, 'countExactly', 'spec invariant').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'countExactly', 'spec ensures').verdict == Verdict.Proved);
+    let turn = resultFor(verifier, 'countByTwos', 'spec invariant');
     isTrue(turn.verdict == Verdict.NotProved);
     isTrue(turn.stage == Stage.AfterTurn);
     isTrue(turn.isFault);
-    isTrue(resultFor(verifier, 'countByTwos', 'static ensures').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'countByTwos', 'spec ensures').verdict == Verdict.NotProved);
   });
 
   test('a clause that no build runs is proved only where its condition has a value', async () => {
@@ -551,22 +551,22 @@ export let tests = suite('zena-lang:verifier', () => {
     // The body of `share` goes on as its callers proved: the division
     // had a value.
     isTrue(resultFor(verifier, 'share').verdict == Verdict.Proved);
-    isTrue(resultFor(verifier, 'echoed', 'static ensures').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'echoed', 'spec ensures').verdict == Verdict.NotProved);
     // A `debug` clause is not run in a release build, so what follows
     // it does not rest on the division in it.
     isTrue(resultFor(verifier, 'afterDebug').verdict == Verdict.NotProved);
     isTrue(resultFor(verifier, 'afterDebugLoop').verdict == Verdict.NotProved);
     // An `old(e)` of such a clause is not computed either.
     isTrue(resultFor(verifier, 'afterOld').verdict == Verdict.NotProved);
-    isTrue(resultFor(verifier, 'afterOld', 'static ensures').verdict == Verdict.NotProved);
-    isTrue(resultFor(verifier, 'oldOfTwo', 'static ensures').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'afterOld', 'spec ensures').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'oldOfTwo', 'spec ensures').verdict == Verdict.Proved);
     // What is true whether or not the condition is computed is still
     // supposed: that a length is not negative, what a callee ensures.
-    isTrue(resultFor(verifier, 'lengthIsNatural', 'static ensures').verdict == Verdict.Proved);
-    isTrue(resultFor(verifier, 'halfIsBounded', 'static ensures').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'lengthIsNatural', 'spec ensures').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'halfIsBounded', 'spec ensures').verdict == Verdict.Proved);
     // A call in the condition that throws leaves it without a value,
     // which the body of the callee shows.
-    let thrown = resultFor(verifier, 'alwaysPositive', 'static ensures');
+    let thrown = resultFor(verifier, 'alwaysPositive', 'spec ensures');
     isTrue(thrown.verdict == Verdict.NotProved);
     isTrue(thrown.isFault);
   });
@@ -1496,7 +1496,7 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'cellRow').verdict == Verdict.NotProved, 'cellRow');
   });
 
-  test("a constructor's `static requires` is true of every object, and asked at every call", async () => {
+  test("a constructor's `spec requires` is true of every object, and asked at every call", async () => {
     let verifier = await verified('constructors.zena');
     isTrue(resultFor(verifier, 'strictN').verdict == Verdict.Proved, 'strictN');
     // `Positive` has a subclass whose constructor the compiler makes.
@@ -1506,7 +1506,7 @@ export let tests = suite('zena-lang:verifier', () => {
     let calls = callResults(verifier, 'Forwarded.<constructor>');
     equal(calls.length, 1);
     isTrue(calls[0].verdict == Verdict.NotProved);
-    isTrue(calls[0].clause.text.startsWith('static requires'));
+    isTrue(calls[0].clause.text.startsWith('spec requires'));
   });
 
   test("a constructor of a file that is not verified gives its class's objects nothing", async () => {
@@ -1603,7 +1603,7 @@ export let tests = suite('zena-lang:verifier', () => {
     }
     isTrue(resultFor(verifier, 'assigned').verdict == Verdict.Proved);
     isTrue(resultFor(verifier, 'readTwice').verdict == Verdict.Proved);
-    isTrue(resultFor(verifier, 'increments', 'static ensures').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'increments', 'spec ensures').verdict == Verdict.Proved);
     // Fields and module variables are apart.
     isTrue(resultFor(verifier, 'fieldWriteKeeps').verdict == Verdict.Proved);
     isTrue(resultFor(verifier, 'variableWriteKeeps').verdict == Verdict.Proved);
@@ -1629,8 +1629,8 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'loopKeeps').verdict == Verdict.Proved);
     isTrue(resultFor(verifier, 'loopWrites').verdict == Verdict.NotProved);
     // An invariant says what the loop leaves in one.
-    isTrue(resultFor(verifier, 'loopCounts', 'static invariant').verdict == Verdict.Proved);
-    isTrue(resultFor(verifier, 'loopCounts', 'static ensures').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'loopCounts', 'spec invariant').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'loopCounts', 'spec ensures').verdict == Verdict.Proved);
   });
 
   test("a callee's clauses about a module variable are read at a call", async () => {
@@ -2227,7 +2227,7 @@ export let tests = suite('zena-lang:verifier', () => {
     isFalse(minute[0].canFail);
   });
 
-  test("a `static requires` that calls a function needs the call to return", async () => {
+  test("a `spec requires` that calls a function needs the call to return", async () => {
     let verifier = await verified('clause-calls.zena');
     let one = callResults(verifier, 'positiveOne');
     isTrue(one[0].verdict == Verdict.Proved, one[0].describe());
@@ -2357,8 +2357,8 @@ export let tests = suite('zena-lang:verifier', () => {
     // An `async` function, whose body is not read at a call.
     let later = callResults(verifier, 'laterDigit');
     isTrue(later[0].isFault && later[0].reachedFrom == null, later[0].describe());
-    // A `static` clause has to be proved, whatever the calls pass.
-    let inside = resultFor(verifier, 'staticInside', 'static ensures');
+    // A `spec` clause has to be proved, whatever the calls pass.
+    let inside = resultFor(verifier, 'staticInside', 'spec ensures');
     isTrue(inside.isFault && !inside.isUnreached, inside.describe());
     // A function that a module variable's initializer calls: start
     // code is not handed to the verifier.
@@ -2373,33 +2373,33 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(kept[0].isFault && !kept[0].isUnreached, kept[0].describe());
   });
 
-  test('intermediate assertions: assert, debug assert, and static assert (midpoint)', async () => {
+  test('intermediate assertions: assert, debug assert, and spec assert (midpoint)', async () => {
     let verifier = await verifiedAsLibrary('assert.zena');
 
-    // `midpoint` proves `static assert (hi - lo >= 0)` and uses it to prove `static ensures`.
-    let midAssert = resultFor(verifier, 'midpoint', 'static assert (hi - lo >= 0)');
+    // `midpoint` proves `spec assert (hi - lo >= 0)` and uses it to prove `spec ensures`.
+    let midAssert = resultFor(verifier, 'midpoint', 'spec assert (hi - lo >= 0)');
     equal(midAssert.verdict, Verdict.Proved, midAssert.describe());
-    let midEnsures = resultFor(verifier, 'midpoint', 'static ensures (lo <= result && result <= hi)');
+    let midEnsures = resultFor(verifier, 'midpoint', 'spec ensures (lo <= result && result <= hi)');
     equal(midEnsures.verdict, Verdict.Proved, midEnsures.describe());
 
-    // `midpointInBounds` proves `static assert (0 <= mid && mid < items.length)`.
-    let midBounds = resultFor(verifier, 'midpointInBounds', 'static assert (0 <= mid && mid < items.length)');
+    // `midpointInBounds` proves `spec assert (0 <= mid && mid < items.length)`.
+    let midBounds = resultFor(verifier, 'midpointInBounds', 'spec assert (0 <= mid && mid < items.length)');
     equal(midBounds.verdict, Verdict.Proved, midBounds.describe());
 
     // `badStaticAssert` fails for n = 0 and is reported as a fault.
-    let bad = resultFor(verifier, 'badStaticAssert', 'static assert (n > 0)');
+    let bad = resultFor(verifier, 'badStaticAssert', 'spec assert (n > 0)');
     equal(bad.verdict, Verdict.NotProved, bad.describe());
     isTrue(bad.isFault, bad.describe());
 
     // Proved unmarked `assert` and proved `debug assert`.
     let checked = resultFor(verifier, 'checkedAssertProved', 'assert (n > 0)');
     equal(checked.verdict, Verdict.Proved, checked.describe());
-    let checkedEns = resultFor(verifier, 'checkedAssertProved', 'static ensures (result > 0)');
+    let checkedEns = resultFor(verifier, 'checkedAssertProved', 'spec ensures (result > 0)');
     equal(checkedEns.verdict, Verdict.Proved, checkedEns.describe());
 
     let dbg = resultFor(verifier, 'provedDebugAssert', 'debug assert (n > 0)');
     equal(dbg.verdict, Verdict.Proved, dbg.describe());
-    let dbgEns = resultFor(verifier, 'provedDebugAssert', 'static ensures (result > 0)');
+    let dbgEns = resultFor(verifier, 'provedDebugAssert', 'spec ensures (result > 0)');
     equal(dbgEns.verdict, Verdict.Proved, dbgEns.describe());
 
     // Unproved `debug assert` can fail and is a fault.
@@ -2438,10 +2438,10 @@ export let tests = suite('zena-lang:verifier', () => {
     equal(nonNeg.verdict, Verdict.Proved, nonNeg.describe());
 
     // Static invariant: proved when precondition suffices, fault when not, assumed on objects.
-    let staticOk = resultFor(verifier, 'StaticBound.<constructor>', 'static invariant');
+    let staticOk = resultFor(verifier, 'StaticBound.<constructor>', 'spec invariant');
     equal(staticOk.verdict, Verdict.Proved, staticOk.describe());
 
-    let staticBad = resultFor(verifier, 'StaticBound.<constructor>.broken', 'static invariant');
+    let staticBad = resultFor(verifier, 'StaticBound.<constructor>.broken', 'spec invariant');
     equal(staticBad.verdict, Verdict.NotProved, staticBad.describe());
     isTrue(staticBad.isFault, staticBad.describe());
 

@@ -457,7 +457,7 @@ a `FutureClaim` has one holder (#873):
 - **`split()` throws at a restricted `T`.** Its body can copy the
   future only inside `if (isFirstClass<T>())`, and the other branch
   throws, a backstop like the second-consumer check. A compile error at
-  the call needs `static requires (isFirstClass<T>())` and a prover for
+  the call needs `spec requires (isFirstClass<T>())` and a prover for
   it (contracts.md), which `then`'s check by name could use too.
 - **A future nobody took goes with the last claim.** The claim's
   dispose stores null over its future, which releases it at an owner

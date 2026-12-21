@@ -152,8 +152,8 @@ function positive(n: i32): boolean {
   return n > 0;
 }
 
-function keep(n: i32): i32 static requires (positive(n)) { ... }
-// A 'static requires' condition cannot have effects: it calls
+function keep(n: i32): i32 spec requires (positive(n)) { ... }
+// A 'spec requires' condition cannot have effects: it calls
 // 'positive', which assigns the module variable 'calls'.
 ```
 
@@ -533,9 +533,9 @@ A property of one value is better written as a type than as a clause,
 so that the type checker carries it across calls and the verifier has
 fewer obligations: [refinement-types.md](./refinement-types.md).
 
-**A clause the compiler must prove at compile time is marked `static`.**
+**A clause the compiler must prove at compile time is marked `spec`.**
 No build checks it at run time, because it has been shown to hold
-before the program runs; a `static` clause the compiler cannot prove
+before the program runs; a `spec` clause the compiler cannot prove
 is an error, in a test build as in a release build. A condition to run
 in tests is a `debug` one. The marker goes in the position `debug`
 takes:
@@ -543,12 +543,12 @@ takes:
 ```zena
 function search(items: FixedArray<i32>, target: i32): i32
   requires (items.length > 0)
-  static requires (isSorted(items))
-  static ensures (result < 0 || items[result] == target)
+  spec requires (isSorted(items))
+  spec ensures (result < 0 || items[result] == target)
 { ... }
 ```
 
-- **Checking.** A `static` clause is type-checked in every build by the
+- **Checking.** A `spec` clause is type-checked in every build by the
   rules every clause follows: its names resolve, its condition is a
   boolean, `result` and `old` mean what they mean elsewhere.
 - **Proving.** Two provers show that the condition holds, and both are
@@ -557,13 +557,13 @@ function search(items: FixedArray<i32>, target: i32): i32
   one that evaluates to false is an error. A condition over a parameter
   or a field goes to the verifier ([verifier.md](./verifier.md)), which
   runs in every build.
-- **Builds.** Every build needs every `static` condition proved, a
+- **Builds.** Every build needs every `spec` condition proved, a
   test build as much as a release build, and emits nothing for it. A
-  flag lets a build in the author's own loop go on with unproved
-  conditions supposed true, and says which (verifier.md, "Builds"). In
+  flag (`--trust-spec`) lets a build in the author's own loop go on with
+  unproved conditions supposed true, and says which (verifier.md, "Builds"). In
   no other build does the compiler rely on a condition that was not
   proved.
-- **Narrowing.** A `static requires` is proved at every call, so it
+- **Narrowing.** A `spec requires` is proved at every call, so it
   narrows in the body as an unmarked one does. A `debug`
   clause cannot, because a release build runs without it and does not
   prove it.
@@ -574,24 +574,17 @@ function search(items: FixedArray<i32>, target: i32): i32
   bounded (verifier.md, "Quantifiers"). No build runs it: every build
   proves it, and conditions that cannot be run at all may come later
   (verifier.md, "Builds").
-- **Today's compiler** checks that a `static` condition changes
-  nothing, accepts it without proving it, emits nothing for it in any
-  build, and does not narrow from it. Constant evaluation and the
-  verifier are both still to build.
-- **The word.** `static_assert` is the precedent for `static` meaning
-  "at compile time". The position, directly before a clause keyword,
-  keeps it apart from a member's `static`, and the parser reads it
-  there by token kind. `ghost` is Dafny's word and earlier drafts
-  used it; `prove` reads as a command, and nothing proves the clause
-  yet; `spec` was the runner-up (#936).
-- **One modifier per clause.** `static debug requires` is not a clause
-  and does not parse. A `static` clause is proved before any build
+- **The word.** `spec` is contextual (just like `debug`), avoids
+  colliding with class-level `static` members in `spec invariant (...)`,
+  and scales naturally to future specification-only declarations (`spec`
+  functions and model fields). Earlier drafts used `ghost` and `static`.
+- **One modifier per clause.** `spec debug requires` is not a clause
+  and does not parse. A `spec` clause is proved before any build
   runs, so `debug` would add nothing to it.
 
-A refinement type can be `static` too, which restricts its predicate to
-what the prover can reason about, so that a `static` clause may mention
-the type ([refinement-types.md](./refinement-types.md), "`static`
-refinements").
+A refinement type can be `spec` too, which restricts its predicate to
+what the prover can reason about, so that a `spec` clause may mention
+the type ([refinement-types.md](./refinement-types.md)).
 
 ### Expected failures versus preconditions
 

@@ -621,7 +621,7 @@ proof record committed beside the lockfile and shipped with a release
   Zena compiler therefore does not invalidate dependency proof records
   or force consumers to re-run the solver across their dependencies.
 - **Trust and replay.** A consumer's build trusts shipped proof
-  records for a dependency's `static` clauses without re-running the
+  records for a dependency's `spec` clauses without re-running the
   solver. By default, a build does not strip run-time checks based on
   a dependency's recorded proof alone; diagnostics can report when
   unverified dependency contracts leave checks that verifying them

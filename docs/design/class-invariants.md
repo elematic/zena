@@ -135,7 +135,7 @@ under [Later steps](#later-steps).
 - **Marker**: the word in front of a clause that says how it is
   enforced (contracts.md, "Kinds of clause"). An unmarked clause is
   evaluated when the program runs, in every build. A `debug` clause is
-  evaluated in test and debug builds only. A `static` clause is never
+  evaluated in test and debug builds only. A `spec` clause is never
   evaluated and has to be proved.
 - **The verifier**: the static verifier of verifier.md, which
   `zena check --verify` runs. It reads ZIR, the compiler's intermediate form
@@ -198,7 +198,7 @@ constructor as of that moment and takes:
 
 - **Its `requires` clauses** of those arguments, unmarked and
   `static`. An unmarked one was checked when the object was made, and
-  a `static` one was proved at the call. A `debug` one is left out: a
+  a `spec` one was proved at the call. A `debug` one is left out: a
   release build does not check it.
 - **For each field without `var`, the value the constructor stored in
   it.** That is the value of the field's entry in the initializer
@@ -376,7 +376,7 @@ not true of a subclass's object, and the verifier leaves it out. The
 instruction that makes the object stores which class it is of, and a
 subclass's object is of the subclass.
 
-A `static requires` is each caller's to prove, where an unmarked one
+A `spec requires` is each caller's to prove, where an unmarked one
 is checked by the constructor itself. The verifier takes it all the
 same, because it asks about every caller. A subclass's constructor is
 a caller: it calls the superclass's constructor. When the subclass
@@ -387,7 +387,7 @@ does not meet the clause is reported at the subclass:
 ```zena
 class Positive {
   n: i32;
-  new(this.n) static requires (n > 0);
+  new(this.n) spec requires (n > 0);
 }
 
 class Forwarded extends Positive {}
@@ -395,7 +395,7 @@ class Forwarded extends Positive {}
 
 `new Forwarded(-1)` would make a `Positive` whose `n` is not above
 zero. `zena check --verify` reports, at `class Forwarded`, that the call of
-`Positive`'s constructor does not meet `static requires (n > 0)`.
+`Positive`'s constructor does not meet `spec requires (n > 0)`.
 
 One relation is not read: what a subclass's constructor passes to
 `super(...)`. An object of the subclass has what the superclass's
@@ -455,9 +455,9 @@ program wrong:
 - an unmarked clause that is no longer proved is checked when the
   program runs, as it was before it was proved;
 - a `debug` clause is checked in the builds that test the program;
-- a `static` clause that is no longer proved is an error.
+- a `spec` clause that is no longer proved is an error.
 
-So the cost is a `static` clause that stops building, in the package
+So the cost is a `spec` clause that stops building, in the package
 being edited, where `zena check --verify` reports it with the edit.
 
 ### Precedent
@@ -562,21 +562,21 @@ invariant is short.
   object as `this`, as a clause on a method does, and can read private
   members.
 - A marker goes in front: `debug invariant (…);`,
-  `static invariant (…);`.
+  `spec invariant (…);`.
 - A case class declares its invariants in its body:
   `class Interval(lo: i32, hi: i32) { invariant (this.lo <= this.hi); }`.
 
-`invariant` stays a contextual keyword. In a class body, `invariant`
-followed by a parenthesized expression and then `;` is an invariant.
-A method named `invariant` never has that form: after its parameters
-comes a return type, a clause or a body, and a method with no body
-starts with `abstract` or `declare`.
+`invariant` and `spec` stay contextual keywords. In a class body,
+`invariant` (optionally preceded by `debug` or `spec`) followed by a
+parenthesized expression and then `;` is an invariant. A method named
+`invariant` never has that form: after its parameters comes a return
+type, a clause or a body, and a method with no body starts with
+`abstract` or `declare`.
 
-In `static invariant (…);` the word `static` is the clause's marker.
-Elsewhere in a class body `static` makes a member belong to the class
-and not to its objects. An invariant is always about an object, so
-`static` in front of one has no second reading, and the parser tells
-it from a static method by the `;` after the parentheses.
+`static` is reserved for class-level members (fields and methods that
+belong to the class rather than its instances) and cannot start a class
+invariant. Using `spec` avoids any visual collision with `static`
+members and fits future specification-only declarations.
 
 The formatter keeps an invariant on one line when it fits, and
 otherwise breaks inside the parentheses.
@@ -772,7 +772,7 @@ element 0 of an `ImmutableArray`.
 
 A `debug invariant` is evaluated at the check point in test and debug
 builds, and other builds have no code for it. No build has code for a
-`static invariant`.
+`spec invariant`.
 
 The cost of an unmarked invariant is one evaluation of its condition
 for each object made. Calls of the class's methods run no check for
@@ -841,7 +841,7 @@ point, for all arguments. The verifier proves it with these
 assumptions:
 
 - the constructor's `requires` clauses, by the rule for any function's
-  (verifier.md, "Assumptions": an unmarked or `static` one is assumed,
+  (verifier.md, "Assumptions": an unmarked or `spec` one is assumed,
   a `debug` one is not);
 - the invariants of the superclasses, by the rule under
   [Assumptions](#assumptions);
@@ -867,7 +867,7 @@ What a result means depends on the marker, as for a function's clause
   be false for arguments that meet the `requires` clauses is a fault.
 - A `debug` invariant is no fault when it is neither proved nor shown
   to be false, because the builds that test the program evaluate it.
-- A `static` invariant that is not proved at every constructor of its
+- A `spec` invariant that is not proved at every constructor of its
   class is an error.
 
 ### Assumptions
@@ -899,9 +899,9 @@ Why the assumption is sound, by marker:
 - **Unmarked**: every build evaluates the condition at the check
   point, so an object that exists was found to meet it. No proof is
   relied on.
-- **`static`**: assumed as a callee's `static ensures` is after a
+- **`spec`**: assumed as a callee's `spec ensures` is after a
   call (verifier.md, "Assumptions"). Every build has to prove its
-  `static` conditions (verifier.md, "Builds"), and the verifier
+  `spec` conditions (verifier.md, "Builds"), and the verifier
   reports an unproved one at the constructor.
 - **`debug`**: assumed only when the verifier proved it at every
   constructor of the class, as a callee's `debug ensures` is assumed
@@ -1279,7 +1279,7 @@ invariant is evaluated before any body runs.
 ### Invariants without run-time checks
 
 Every invariant could be `static`: proved, and never evaluated. A
-`static` clause that is not proved is an error, and the verifier is a
+`spec` clause that is not proved is an error, and the verifier is a
 first version that proves a small part of the conditions programs
 contain. A class could then declare only the invariants that version
 can prove. With the three markers, an unmarked invariant is evaluated

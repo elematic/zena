@@ -1216,30 +1216,28 @@ export final class Parser {
   /**
    * The offset of a clause's keyword, for a clause that starts `offset`
    * past the current token: one further when the clause is marked
-   * `debug`. The caller checks that a clause keyword is there.
+   * `debug` or `spec`. The caller checks that a clause keyword is there.
    */
   #clauseKeywordAt(offset: i32): i32 {
     return if (this.#clauseModifierAt(offset) != ContractMode.Checked) offset + 1 else offset;
   }
 
   /**
-   * The modifier written `offset` past the current token: `debug`, a
-   * name, or `static`, a keyword; `Checked` when there is none.
+   * The modifier written `offset` past the current token: `debug` or
+   * `spec` (both contextual names); `Checked` when there is none.
    */
   #clauseModifierAt(offset: i32): ContractMode {
     if (this.#isNameAt(offset, 'debug')) { return ContractMode.Debug; }
-    if (this.#tokens[this.#current + offset].kind == TokenType.Static) {
-      return ContractMode.Static;
-    }
+    if (this.#isNameAt(offset, 'spec')) { return ContractMode.Spec; }
     return ContractMode.Checked;
   }
 
   /**
-   * Whether a `requires` or `ensures` clause, marked `debug` or not,
-   * starts `offset` past the current token. The words are contextual: a
-   * signature is never followed by a name, so after one they can only
-   * start a clause, and nothing named `requires`, `ensures` or `debug`
-   * is disturbed. See docs/design/contracts.md.
+   * Whether a `requires` or `ensures` clause, marked `debug`/`spec` or
+   * not, starts `offset` past the current token. The words are contextual:
+   * a signature is never followed by a name, so after one they can only
+   * start a clause, and nothing named `requires`, `ensures`, `debug` or
+   * `spec` is disturbed. See docs/design/contracts.md.
    */
   #isFunctionContractAt(offset: i32): boolean {
     let keyword = this.#clauseKeywordAt(offset);
@@ -1291,7 +1289,7 @@ export final class Parser {
 
   /**
    * Whether a class invariant (`invariant (cond);`, `debug invariant (cond);`,
-   * or `static invariant (cond);`) starts at the current token. A method named
+   * or `spec invariant (cond);`) starts at the current token. A method named
    * `invariant` has a return type, clauses, or `{` after its parameters (and
    * bodyless methods start with `abstract` or `declare`), so a `;` immediately
    * after the closing `)` uniquely identifies a class invariant.
@@ -1341,11 +1339,11 @@ export final class Parser {
   }
 
   /**
-   * Whether an `assert (c);`, `debug assert (c);`, or `static assert (c);`
+   * Whether an `assert (c);`, `debug assert (c);`, or `spec assert (c);`
    * statement starts at the current token (docs/design/verifier.md,
    * "Intermediate assertions").
    *
-   * `debug` and `static` followed by `assert` are unambiguous in statement
+   * `debug` and `spec` followed by `assert` are unambiguous in statement
    * position. Bare `assert` is contextual: it starts an assert statement only
    * when followed by a single parenthesized expression (no top-level `,` and
    * non-empty `()`) and `;`, so `let assert = ...`, `assert = ...`,
@@ -4457,8 +4455,8 @@ export final class Parser {
     }
 
     // Class invariant: `invariant (cond);`, `debug invariant (cond);`,
-    // `static invariant (cond);`. Checked ahead of `static` so `static`
-    // acts as the clause's marker rather than a static-member modifier.
+    // `spec invariant (cond);`. Checked ahead of member modifiers;
+    // `static` is reserved for class-level members and cannot start an invariant.
     if (decorators.length == 0 && this.#isClassInvariantAhead()) {
       let invStart = this.#peek();
       let mode = this.#clauseModifierAt(0);

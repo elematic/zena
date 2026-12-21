@@ -60,8 +60,8 @@ Then add, each from a language that does it well:
   `s.utf16` are views; a slice takes a `StringIndex` range.
 - **Dafny's contracts, checked at run time.** `requires (n > 0)`,
   `ensures (result >= 0)`, `old(e)` and a loop's `invariant (…)` are part of
-  a signature. A `debug` clause runs only in tests. A `static` clause is
-  for proof, which is in progress.
+  a signature. A `debug` clause runs only in tests. A `spec` clause is
+  for proof, never checked at run time.
 - **Nim's distinct types.** `distinct type Meters = f64` is a nominal type
   at no cost. An `opaque type` can be cast into only by its own library.
 - **Ada's subtype predicates.**
@@ -272,7 +272,7 @@ the compiler's message for each mistake.
 zena check [paths]               # type-check files or this package without emitting
 zena run main.zena [args]        # compile and run; --dir . before the file grants files
 zena test                        # the package's tests; or: zena test path/ -f substring
-zena check --verify [paths]      # verify contracts statically (--verify=strict, --trust-static, --replay)
+zena check --verify [paths]      # verify contracts statically (--verify=strict, --trust-spec, --replay)
 zena build main.zena -o out.wasm # compile; -t component | js | zena-js | core; --verify omits proved checks
 zena lint --fix <paths>          # idiom fixes, each one type-checked
 zena -g run main.zena            # readable stack traces, debug contracts on

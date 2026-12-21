@@ -179,9 +179,9 @@ inserted):
   of the base type satisfies the predicate — from a guard
   (`if (x > 0)`), simple constant-bounded integer ranges, counted loop
   bounds, pure-call congruence (`if (p.startsWith('/'))`), or a
-  solver-proved `static assert` — the value is accepted with no cast
+  solver-proved `spec assert` — the value is accepted with no cast
   and no run-time check. Otherwise the compiler reports an error,
-  resolved by a guard, a `static assert`, or an explicit `as` cast.
+  resolved by a guard, a `spec assert`, or an explicit `as` cast.
   Full value analysis and `--verify` can also eliminate redundant
   explicit `as` checks when proved.
 
@@ -207,7 +207,7 @@ Under the specified flow rules, a `Positive` passes where a
 `Positive` and `Even` by splitting `&&`. Non-obvious relationships
 between unrelated predicates use declared chaining
 (`type AbsolutePath = NonEmptyString where (self.startsWith('/'))`),
-a solver-proved `static assert`, or an explicit `as` cast.
+a solver-proved `spec assert`, or an explicit `as` cast.
 
 A `distinct` or `opaque` refinement keeps its nominal barrier: passing
 a `Port` to `deleteUser(id: UserId)` or passing `xs.length`
@@ -522,9 +522,9 @@ predicate alone. Everything else about a refinement compiles to nothing:
 its values are its base's values, and its types are erased to the base
 before code generation, as distinct types are.
 
-### `static` refinements
+### `spec` refinements
 
-A `static` clause is one the compiler must prove at compile time
+A `spec` clause is one the compiler must prove at compile time
 (contracts.md, "Kinds of clause"). A refinement can be marked the same
 way:
 
@@ -551,12 +551,12 @@ would make `static` types behave differently at the one place most
 programs meet them, where input arrives.
 
 What the restriction buys is that the type is usable wherever a proof
-is demanded. A `static` clause, or a cast the verifier is asked to
+is demanded. A `spec` clause, or a cast the verifier is asked to
 discharge, can mention `Port` because the prover understands its
 predicate, which it cannot promise for a predicate that calls a
 function. And a cast whose operand the compiler knows is decided at
 compile time: `8080 as Port` is proved by evaluation, and `70000 as
-Port` is an error, not a throw, for a `static` refinement as for an
+Port` is an error, not a throw, for a `spec` refinement as for an
 ordinary one whose predicate the evaluator happens to cover. Today the
 prover is constant evaluation, so proofs come from literals and from
 values already typed `Port`; a configuration record whose fields are
@@ -574,7 +574,7 @@ and the check goes away.
 
 `static` changes none of these rows. It changes which predicates the
 type may have, so that the first row can become the second wherever a
-proof is possible, and so that a `static` clause may speak of the type.
+proof is possible, and so that a `spec` clause may speak of the type.
 
 A `debug` modifier on a refinement is not in this design. A type whose
 casts are skipped in some builds is a claim the type system would then
@@ -723,9 +723,9 @@ and they are the whole list:
 1. **A cast `x as R`**: show that `R`'s predicate holds for `x` at that
    point, from the types in scope and the flow that reaches it. Proved,
    the cast's check is deleted. Not proved, the check stays, unless the
-   cast is inside a `static` clause, where it is an error like the rest
+   cast is inside a `spec` clause, where it is an error like the rest
    of the clause.
-2. **A `static` clause**: show that it holds. There is no check to
+2. **A `spec` clause**: show that it holds. There is no check to
    delete; a failure is an error.
 3. **An unmarked clause**, when asked: as a cast, show it and delete its
    check.
@@ -884,7 +884,7 @@ are either foreign or taken. `self` is contextual inside `where` only.
   `packages/smt/src/sort.zena`. Not built: floating-point numbers
   (the evaluator would have to round as the program does, at `f32` as
   well), a string's length, and calls to pure functions. For a
-  `static` refinement this subset is also the whole predicate language
+  `spec` refinement this subset is also the whole predicate language
   until the verifier widens it.
 - **Narrowing from a predicate's own text.** `if (x > 0)` could narrow
   `x` to `Positive` without a cast if the checker matched the condition
