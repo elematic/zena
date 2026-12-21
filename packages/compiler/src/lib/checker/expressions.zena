@@ -4,7 +4,7 @@ import { analyzeTryBodyAssignments } from '../analysis/capture.zena';
 import {
   ArrayLiteral, AsExpression, AssignmentExpression, AwaitExpression,
   BinaryExpression, BlockStatement, BooleanLiteral, CallExpression,
-  CatchClause, Expression, ExpressionStatement, FunctionExpression,
+  CatchClause, DeclareFunction, Expression, ExpressionStatement, FunctionExpression,
   Identifier, IfExpression, IndexExpression, IsExpression,
   LetPatternCondition, MapLiteral, MatchExpression, MemberExpression, ModuleAccessorDeclaration,
   NamedTypeAnnotation, NewExpression, Node, NullLiteral, NumberLiteral, PipePlaceholder,
@@ -191,6 +191,15 @@ export function checkExpression(ctx: CheckerContext, expr: Expression, expectedT
   ctx.setNodeType(expr, t);
   if (t is FunctionType && callee !== expr && (expr is Identifier || expr is MemberExpression)) {
     rejectInlineFunctionValue(ctx, expr, t);
+    if (expr is Identifier) {
+      let sym = ctx.model.resolve(expr);
+      if (sym != null) {
+        let target = sym.resolveTarget();
+        if (target.isFunctionBinding || target.declaration is DeclareFunction) {
+          ctx.model.recordFunctionValueRef(expr);
+        }
+      }
+    }
   }
   return t;
 }

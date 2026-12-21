@@ -710,19 +710,6 @@ final class InstantiationSites {
   new(this.model, this.nodes);
 }
 
-/** A direct call needs the function itself, but no wrapper. */
-function functionValueType(n: Identifier, model: SemanticModel): FunctionType | null {
-  let type = model.getNodeType(n);
-  if (!(type is FunctionType)) {
-    return null;
-  }
-  let parent = model.getParent(n);
-  if (parent is CallExpression && parent.callee === n) {
-    return null;
-  }
-  return type;
-}
-
 /**
  * Whether `registerInstantiations` does anything at `n`: a node of a
  * kind one of its arms tests for, or one the checker recorded an
@@ -738,7 +725,7 @@ function functionValueType(n: Identifier, model: SemanticModel): FunctionType | 
  */
 function isInstantiationSite(n: Node, model: SemanticModel): boolean {
   if (n is Identifier) {
-    if (functionValueType(n, model) != null) {
+    if (model.isFunctionValueRef(n)) {
       return true;
     }
   } else if (n is MemberExpression || n is CallExpression || n is NumberLiteral ||
@@ -1756,8 +1743,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       if (n is AssignmentExpression) {
         this.noteScopedFieldStore(n, model, resolveType);
       }
-      if (n is Identifier) {
-        let type = functionValueType(n, model);
+      if (n is Identifier && model.isFunctionValueRef(n)) {
+        let type = model.getNodeType(n);
         if (type != null) {
           this.discoverIdentifierReferenceAsValue(n, model, resolveType(type));
         }

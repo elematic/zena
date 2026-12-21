@@ -128,6 +128,7 @@ export final class ModelIndex {
    * `first`; a re-registration of the same module replaces its entry.
    */
   #ranges = new GrowableArray<ModelRange>();
+  var hasFunctionValueRefs = false;
 
   /**
    * Nodes minted after parsing — by the scope builder or the checker —
@@ -256,6 +257,9 @@ export final class ModelIndex {
     }
     this.currentByPath[model.sourcePath] = model;
     this.#addRange(model);
+    if (model.hasFunctionValueRefs()) {
+      this.hasFunctionValueRefs = true;
+    }
 
     // The range answers for every parsed node; what is left to record
     // is the nodes minted later, which each table holds outside its
@@ -964,6 +968,48 @@ export final class SemanticModel {
       }
     }
     return null;
+  }
+
+  /**
+   * Non-callee `Identifier` nodes that reference a module-level or
+   * imported function as a value. Recorded during checking so
+   * reachability's `isInstantiationSite` does not inspect every
+   * identifier's type and parent or collect local callback bindings.
+   */
+  var #functionValueRefs: HashSet<NodeId> | null = null;
+
+  recordFunctionValueRef(node: Node): void {
+    var refs = this.#functionValueRefs;
+    if (refs == null) {
+      refs = new HashSet<NodeId>();
+      this.#functionValueRefs = refs;
+    }
+    refs.add(node.id);
+    let {index} = this;
+    if (index != null) {
+      index.hasFunctionValueRefs = true;
+    }
+  }
+
+  hasFunctionValueRefs(): boolean {
+    return this.#functionValueRefs != null;
+  }
+
+  isFunctionValueRefDirect(node: Node): boolean {
+    let refs = this.#functionValueRefs;
+    return refs != null && refs.has(node.id);
+  }
+
+  isFunctionValueRef(node: Node): boolean {
+    if (this.isFunctionValueRefDirect(node)) { return true; }
+    let {index} = this;
+    if (index != null && index.hasFunctionValueRefs) {
+      let owner = index.ownerOfNode(node.id);
+      if (owner != null && owner != this) {
+        return owner.isFunctionValueRefDirect(node);
+      }
+    }
+    return false;
   }
 
   /**
