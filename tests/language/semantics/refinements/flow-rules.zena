@@ -1,0 +1,319 @@
+// @mode: check
+
+// Specified flow rules for cast-free structural refinements:
+// guards, early exits, contracts, class invariants, non-wrapping arithmetic,
+// GrowableArray push/pop, counted loops, pure-call congruence, and string
+// literal/concatenation summaries.
+
+type NonNegative = i32 where (self >= 0);
+type Positive = i32 where (self > 0);
+type Bounded100 = i32 where (self >= 1 && self < 100);
+type Sum200 = i32 where (self >= 0 && self <= 200);
+type SmallMask = i32 where (self >= 0 && self <= 15);
+type PositiveF64 = f64 where (self > 0.0);
+type NonNegF64 = f64 where (self >= 0.0);
+
+type NonEmpty = String where (!self.isEmpty);
+type NonEmptyEq = String where (self != '');
+type AbsPath = String where (self.startsWith('/'));
+type ZenaFile = String where (self.endsWith('.zena') && !self.isEmpty);
+type Min5Utf8 = String where (self.utf8.length >= 5);
+
+type Range = {lo: i32, hi: i32} where (self.lo <= self.hi);
+
+function isValid(n: i32): boolean {
+  return n > 0 && n % 2 == 0;
+}
+
+type Valid = i32 where (isValid(self));
+
+function takesNN(n: NonNegative): i32 {
+  return n;
+}
+function takesPos(n: Positive): i32 {
+  return n;
+}
+function takesBounded(n: Bounded100): i32 {
+  return n;
+}
+function takesSum200(n: Sum200): i32 {
+  return n;
+}
+function takesSmallMask(n: SmallMask): i32 {
+  return n;
+}
+function takesPosF64(x: PositiveF64): f64 {
+  return x;
+}
+function takesNonNegF64(x: NonNegF64): f64 {
+  return x;
+}
+function takesNonEmpty(s: NonEmpty): i32 {
+  return s.utf8.length;
+}
+function takesNonEmptyEq(s: NonEmptyEq): i32 {
+  return s.utf8.length;
+}
+function takesAbs(p: AbsPath): i32 {
+  return p.utf8.length;
+}
+function takesZenaFile(f: ZenaFile): i32 {
+  return f.utf8.length;
+}
+function takesMin5(s: Min5Utf8): i32 {
+  return s.utf8.length;
+}
+function takesValid(v: Valid): i32 {
+  return v;
+}
+function takesRange(r: Range): i32 {
+  return r.hi - r.lo;
+}
+
+// GrowableArray-style push and pop with zero `as` casts.
+final class MiniVec<T> {
+  var #buffer: FixedArray<T>;
+  var #length: NonNegative = 0;
+
+  invariant (this.#length <= this.#buffer.length);
+
+  new(initial: FixedArray<T>) : #buffer = initial, #length = initial.length {}
+
+  length: NonNegative {
+    get {
+      return this.#length;
+    }
+  }
+
+  #grow(): void {
+    // Stub helper representing buffer growth.
+  }
+
+  push(value: T): void {
+    if (this.#length == this.#buffer.length) {
+      this.#grow();
+    }
+    this.#buffer[this.#length] = value;
+    this.#length += 1;
+  }
+
+  pushWhenRoom(value: T): void {
+    if (this.#length < this.#buffer.length) {
+      this.#buffer[this.#length] = value;
+      this.#length += 1;
+    }
+  }
+
+  pop(): T requires (this.#length > 0) {
+    this.#length -= 1;
+    return this.#buffer[this.#length];
+  }
+}
+
+// Private-setter field `var(#count) count` canonicalizes `this.count` and `this.#count`.
+final class PrivateSetterCounter {
+  var(#count) count: NonNegative = 0;
+
+  dec(): NonNegative requires (this.count > 0) {
+    this.#count -= 1;
+    return this.#count;
+  }
+}
+
+// Immutable and mutable class invariants supply facts at method and getter entry.
+final class InvariantBox {
+  lo: i32;
+  hi: i32;
+  var #items: i32;
+
+  invariant (this.lo > 0 && this.lo <= this.hi);
+  spec invariant (this.#items >= 0);
+
+  new(lo: i32, hi: i32, items: i32)
+    requires (lo > 0
+      && lo <= hi
+      && items >= 0) : lo = lo, hi = hi, #items = items {}
+
+  low(): Positive {
+    return this.lo;
+  }
+
+  itemCount: NonNegative {
+    get {
+      return this.#items;
+    }
+  }
+}
+
+function testGuards(x: i32, y: i32, f: f64, flag: boolean): i32 {
+  var sum = 0;
+  if (x > 0) {
+    sum += takesPos(x) + takesNN(x) + takesNN(x - 1);
+  }
+  if (x >= 1 && x <= 10) {
+    sum += takesBounded(x) + takesPos(x);
+  }
+  if (x == 1 || x == 5) {
+    sum += takesPos(x) + takesBounded(x);
+  }
+  if (x >= 0 && x <= 100 && y >= 0 && y <= 100) {
+    sum += takesSum200(x + y) + takesNN(x + y);
+  }
+  if (x >= 0 && x < y) {
+    sum += takesPos(x + 1) + takesNN(x + 1);
+  }
+  if (f > 0.0) {
+    let a = takesPosF64(f) + takesNonNegF64(f);
+    if (a > 0.0) {
+      sum += 1;
+    }
+  }
+  // Short-circuit && and ||.
+  let ok1 = x > 0 && takesPos(x) > 0;
+  let ok2 = x <= 0 || takesPos(x) > 0;
+  if (ok1 && ok2) {
+    sum += 1;
+  }
+
+  // Bitwise mask.
+  sum += takesSmallMask(x & 15);
+
+  // Constant arithmetic.
+  let three: Positive = 5 - 2;
+  sum += three;
+
+  // If-expression branches and match guard.
+  let posVal: Positive = if (x > 0) x else 1;
+  let guarded: Positive = match (x) {
+    case let n if n > 0: n
+    case _: 1
+  };
+  sum += posVal + guarded;
+
+  // Containers with expected structural refinement element/field types.
+  if (x > 0) {
+    let arr: ImmutableArray<Positive> = [x];
+    let rec: {n: Positive} = { n: x };
+    let tup: (Positive, NonNegative) = (x, x);
+    let maybe: NonEmpty | null = if (flag) '/a' + 'b' else null;
+    if (maybe != null) {
+      sum += arr.length + rec.n + tup[0] + tup[1] + maybe.utf8.length;
+    }
+  }
+
+  // Conditional assignment join.
+  var chosen = 0;
+  if (flag) {
+    chosen = 1;
+  } else {
+    chosen = 5;
+  }
+  sum += takesPos(chosen);
+
+  return sum;
+}
+
+function testEarlyExit(x: i32, s: String): i32 {
+  if (x <= 0) {
+    return 0;
+  }
+  if (x >= 100) {
+    return 0;
+  }
+  if (s.isEmpty) {
+    return 0;
+  }
+  return takesPos(x) + takesBounded(x) + takesNonEmpty(s);
+}
+
+function testContracts(a: i32, b: i32): i32
+  requires (a > 0)
+  spec requires (b >= 0)
+{
+  let x = takesPos(a);
+  let y = takesNN(b);
+  let diff = a - 1;
+  assert (diff >= 0);
+  let z = takesNN(diff);
+  let sum = a + b;
+  spec assert (sum > 0);
+  return x + y + z + takesPos(sum);
+}
+
+function testCountedLoops(n: i32, xs: FixedArray<i32>): i32 {
+  var total = 0;
+  for (var i = 0; i < n; i += 1) {
+    total += takesNN(i);
+  }
+  for (var j = 1; j < n; j += 1) {
+    total += takesPos(j);
+  }
+  var k = 0;
+  while (k < n) {
+    total += takesNN(k);
+    k += 1;
+  }
+  for (let m in 0..n) {
+    total += takesNN(m);
+  }
+  for (let p in 1..10) {
+    total += takesPos(p);
+  }
+  // Unannotated var initialized from array length or constant.
+  var len = xs.length;
+  total += takesNN(len);
+  var zero = 0;
+  total += takesNN(zero);
+  if (zero < 10) {
+    zero += 1;
+    total += takesPos(zero);
+  }
+  return total;
+}
+
+function testPureCallAndStrings(p: String, name: String, n: i32, r: {lo: i32, hi: i32}): i32 {
+  var sum = 0;
+  if (p.startsWith('/')) {
+    sum += takesAbs(p);
+  }
+  if (!p.isEmpty) {
+    sum += takesNonEmpty(p);
+  }
+  if (p != '') {
+    sum += takesNonEmptyEq(p);
+  }
+  if (p.endsWith('.zena') && !p.isEmpty) {
+    sum += takesZenaFile(p);
+  }
+  if (isValid(n)) {
+    sum += takesValid(n);
+  }
+  if (r.lo <= r.hi) {
+    sum += takesRange(r);
+  }
+
+  // Immutable parameter guard carries into a closure.
+  if (n > 0) {
+    let f = () => takesPos(n);
+    sum += f();
+  }
+
+  // String concatenation and template literal summaries.
+  let fullPath = '/usr/' + name;
+  sum += takesAbs(fullPath)
+    + takesNonEmpty(fullPath)
+    + takesNonEmptyEq(fullPath)
+    + takesMin5(fullPath);
+
+  let file = name + '.zena';
+  sum += takesZenaFile(file) + takesMin5(file);
+
+  let templ = `/usr/${name}.zena`;
+  sum += takesAbs(templ) + takesZenaFile(templ) + takesMin5(templ);
+
+  let prefix = '/var/';
+  let chained = prefix + name;
+  sum += takesAbs(chained) + takesMin5(chained);
+
+  return sum;
+}

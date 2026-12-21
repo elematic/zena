@@ -3,7 +3,7 @@ import { growable } from 'zena:core';
 import { FlowUnreachable } from '../analysis/flow.zena';
 import { walkEnter } from '../visitor.zena';
 import {
-  AccessorDeclaration, BlockStatement, CaseClassParam, ClassDeclaration, ConditionalBlock, ContractClause, Decorator, Expression, FieldDefinition, FieldInitializer, Identifier, MethodDefinition, MethodSignature, MixinDeclaration, NamedTypeAnnotation, Node, SealedVariant, SetterInfo, SourceLocation, SuperInitializer, TypeAnnotation, hasEnsuresClause, isBuiltinDecoratorName, isSymbolFieldDeclaration, syntacticMemberName
+  AccessorDeclaration, BlockStatement, CaseClassParam, ClassDeclaration, ConditionalBlock, ContractClause, ContractMode, Decorator, Expression, FieldDefinition, FieldInitializer, Identifier, MethodDefinition, MethodSignature, MixinDeclaration, NamedTypeAnnotation, Node, SealedVariant, SetterInfo, SourceLocation, SuperInitializer, TypeAnnotation, hasEnsuresClause, isBuiltinDecoratorName, isSymbolFieldDeclaration, syntacticMemberName
 } from '../ast.zena';
 import {
   BooleanType, ClassInvariantInfo, ClassType, ConditionalConformance, ConditionalConstraintInfo, DecoratedField, ErrorType, FieldInfo, FunctionDeclInfo, FunctionType, I32Type, InterfaceType, MemberInfo, MethodInfo, MixinType, OwnershipHandle, ReceiverKind, Type, TypeParameterType, VoidType, instantiateClassType, isNullableType, isScopedType, mentionsTypeParams, ownershipHandleInner, ownershipHandleOf, requiredParameterCount, scopedFieldNames, scopedInner, scopedTypeParamsOf, soleNonNullMember, typeCarriesOwner, typeToString
@@ -2560,10 +2560,35 @@ function checkClassMemberBodyInner(
 }
 
 /**
+ * Push declared Checked and Spec class invariants (from `classType` and its
+ * superclasses) onto the flow graph at method or accessor entry.
+ */
+function pushClassInvariantsToFlow(ctx: CheckerContext, classType: ClassType) {
+  var cur: ClassType | null = classType;
+  var hops = 0;
+  while (cur != null && hops < 64) {
+    let cls = cur;
+    let invs = cls.canonical().invariants;
+    if (invs != null) {
+      for (let invInfo in invs) {
+        let mode = invInfo.clause.mode;
+        if (mode == ContractMode.Checked || mode == ContractMode.Spec) {
+          let watched: GrowableArray<String> | null = if (invInfo.isMutable) invInfo.watchedFields else null;
+          ctx.pushFlowInvariant(invInfo.clause.condition, invInfo.modelPath, watched);
+        }
+      }
+    }
+    cur = cls.superType;
+    hops += 1;
+  }
+}
+
+/**
  * The bodies of an accessor: the getter with the accessor's type as
  * its return type, the setter with its parameter bound to that type.
  * Each is a body of its own for the flow graph.
  */
+
 export function checkAccessorBodies(
   ctx: CheckerContext,
   acc: AccessorDeclaration,
@@ -2578,6 +2603,10 @@ export function checkAccessorBodies(
     body.bodyThisType = ctx.bodyThisType;
     let prevBody = ctx.enterBody(body);
     let prevFlowState = ctx.enterBodyFlow(false);
+    let ownerClass = ctx.currentClass;
+    if (ownerClass != null && !acc.isStatic) {
+      pushClassInvariantsToFlow(ctx, ownerClass);
+    }
     for (let stmt in getter.body) {
       checkStatement(ctx, stmt);
     }
@@ -2601,6 +2630,10 @@ export function checkAccessorBodies(
     ctx.declareBinding(paramInfo, accType);
   }
   let prevFlowState = ctx.enterBodyFlow(false);
+  let setterOwnerClass = ctx.currentClass;
+  if (setterOwnerClass != null && !acc.isStatic) {
+    pushClassInvariantsToFlow(ctx, setterOwnerClass);
+  }
   for (let stmt in si.body.body) {
     checkStatement(ctx, stmt);
   }
@@ -3920,6 +3953,10 @@ export function checkMethodBody(
   let methodName = if (let Identifier {name} = md.name) name else "";
   let isCtor = md.isConstructor || methodName == "<constructor>";
   body.inConstructor = isCtor;
+
+  if (!isCtor && !md.isStatic) {
+    pushClassInvariantsToFlow(ctx, classType);
+  }
 
   // As for a function (checkFunctionExpression). A constructor's
   // `requires` come ahead of its prologue, which they guard.

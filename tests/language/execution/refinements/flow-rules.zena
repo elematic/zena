@@ -1,0 +1,94 @@
+// @mode: run
+// @stdout: stack=3:30:2 | loop=10 | path=/usr/lib | file=main.zena | guard=15
+
+// End-to-end execution test exercising specified flow rules with zero `as` casts.
+
+type NonNegative = i32 where (self >= 0);
+type Positive = i32 where (self > 0);
+type AbsPath = String where (self.startsWith('/'));
+type ZenaFile = String where (self.endsWith('.zena') && !self.isEmpty);
+
+final class IntStack {
+  var #buffer: FixedArray<i32>;
+  var #length: NonNegative = 0;
+
+  invariant (this.#length <= this.#buffer.length);
+
+  new(cap: Positive) : #buffer = new FixedArray<i32>(cap, 0), #length = 0 {}
+
+  length: NonNegative {
+    get {
+      return this.#length;
+    }
+  }
+
+  #grow(): void {
+    let oldLen = this.#buffer.length;
+    let nextCap = if (oldLen > 0 && oldLen < 1000000) oldLen * 2 else 4;
+    let next = new FixedArray<i32>(nextCap, 0);
+    for (var i = 0; i < this.#length; i += 1) {
+      next[i] = this.#buffer[i];
+    }
+    this.#buffer = next;
+  }
+
+  push(value: i32): void {
+    if (this.#length == this.#buffer.length) {
+      this.#grow();
+    }
+    this.#buffer[this.#length] = value;
+    this.#length += 1;
+  }
+
+  pop(): i32 requires (this.#length > 0) {
+    this.#length -= 1;
+    return this.#buffer[this.#length];
+  }
+}
+
+function sumNonNeg(n: NonNegative): i32 {
+  return n;
+}
+
+function formatAbs(p: AbsPath): String {
+  return p;
+}
+
+function formatZena(f: ZenaFile): String {
+  return f;
+}
+
+function guardedAdd(a: i32, b: i32): Positive {
+  if (a <= 0) {
+    return 1;
+  }
+  assert (b >= 0);
+  if (a <= 100 && b <= 100) {
+    return a + b;
+  }
+  return a;
+}
+
+export function main(): void {
+  let s = new IntStack(2);
+  s.push(10);
+  s.push(20);
+  s.push(30);
+  let beforePop = s.length;
+  let popped = s.pop();
+  let afterPop = s.length;
+
+  var loopSum = 0;
+  for (var i = 0; i < 5; i += 1) {
+    loopSum += sumNonNeg(i);
+  }
+
+  let base = '/usr/';
+  let path = formatAbs(base + 'lib');
+  let file = formatZena('main' + '.zena');
+  let guarded = guardedAdd(10, 5);
+
+  console.log(
+    `stack=${beforePop}:${popped}:${afterPop} | loop=${loopSum} | path=${path} | file=${file} | guard=${guarded}`
+  );
+}

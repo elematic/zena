@@ -152,12 +152,18 @@ export function checkRequiresClauses(
   for (let clause in contracts) {
     if (clause.kind != ContractKind.Requires) { continue; }
     checkCondition(ctx, clause);
-    // A `debug` clause is left out of some builds, and a `spec` one of
-    // every build, so nothing after them can rely on what they would
-    // have narrowed.
+    // A `debug` clause is left out of some builds, so nothing after it can
+    // rely on it. A `spec` clause does not narrow ordinary types (like
+    // `String | null`), but supplies a predicate fact for structural
+    // refinements because `zena check` and `zena build` enforce `spec`.
+    if (clause.mode == ContractMode.Spec) {
+      ctx.pushFlowCondition(clause.condition, true);
+      continue;
+    }
     if (clause.mode != ContractMode.Checked) { continue; }
     let narrowings = conditionNarrowings(ctx, clause.condition).whenTrue;
     ctx.pushFlowNarrowings(narrowings);
+    ctx.pushFlowCondition(clause.condition, true);
     // A later clause narrows what an earlier one left, so its type for
     // a parameter replaces the earlier one.
     for (let id in narrowings.bindings.keys()) {
@@ -276,6 +282,9 @@ export function checkLoopInvariants(
   if (invariants == null) { return; }
   for (let clause in invariants) {
     checkCondition(ctx, clause);
+    if (clause.mode == ContractMode.Checked || clause.mode == ContractMode.Spec) {
+      ctx.pushFlowCondition(clause.condition, true);
+    }
   }
 }
 
@@ -285,8 +294,11 @@ export function checkLoopInvariants(
  *
  * An unmarked `assert` runs in every build and throws `ContractError` when
  * false, so what its condition narrows when true holds for the code after it,
- * just as an unmarked `requires` does. A `debug` or `spec` assert is left
- * out of some or all builds and does not narrow during type checking.
+ * just as an unmarked `requires` does. A `spec assert` does not narrow
+ * ordinary types (such as `String | null`), but supplies its condition as a
+ * flow fact to the specified refinement rules because `zena check` and
+ * `zena build` enforce `spec` clauses. A `debug assert` is omitted from
+ * release builds and supplies neither.
  */
 export function checkAssertStatement(
   ctx: CheckerContext,
@@ -295,6 +307,9 @@ export function checkAssertStatement(
   checkCondition(ctx, clause);
   if (clause.mode == ContractMode.Checked) {
     ctx.pushFlowNarrowings(conditionNarrowings(ctx, clause.condition).whenTrue);
+    ctx.pushFlowCondition(clause.condition, true);
+  } else if (clause.mode == ContractMode.Spec) {
+    ctx.pushFlowCondition(clause.condition, true);
   }
 }
 

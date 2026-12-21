@@ -1,7 +1,7 @@
 import { Set, HashMap, HashSet } from 'zena:collections';
 import { Type } from '../types.zena';
-import { SymbolId } from '../scope/symbol.zena';
-import { Node, SourceLocation } from '../ast.zena';
+import { SymbolId, noSymbolId } from '../scope/symbol.zena';
+import { Expression, Node, SourceLocation } from '../ast.zena';
 
 /**
  * The checker's control-flow graph (docs/design/ownership.md, "The checker
@@ -25,7 +25,7 @@ import { Node, SourceLocation } from '../ast.zena';
  */
 export sealed class FlowNode {
   case FlowStart, FlowAssign, FlowMove, FlowNarrowings, FlowJoin,
-    FlowUnreachable, FlowSuspend
+    FlowUnreachable, FlowSuspend, FlowPredicate, FlowMutation
 
   /** Unique within one CheckerContext; minted by the checker. */
   var id: i32 = 0;
@@ -157,6 +157,54 @@ export final class FlowJoin extends FlowNode {
 export final class FlowSuspend extends FlowNode {
   antecedent: FlowNode;
   new(this.antecedent) : super();
+}
+
+/**
+ * The kind of local predicate fact recorded on a `FlowPredicate` node for
+ * Zena's specified flow rules (docs/design/value-analysis.md).
+ */
+export enum FlowFactKind {
+  /** A boolean condition holds as true or false (guard, contract, invariant). */
+  Condition,
+  /** An array index expression succeeded, so `0 <= expr <= i32.MAX - 1`. */
+  IndexBounds,
+  /** A local variable was initialized or assigned an expression. */
+  VarBind,
+  /** A counted loop variable is bounded below by `counterLo` (no wrap). */
+  LoopCounter,
+}
+
+/**
+ * A local predicate fact attached to control flow for specified refinement
+ * flow rules. Transparent to type-narrowing, move, and borrow walks.
+ */
+export final class FlowPredicate extends FlowNode {
+  antecedent: FlowNode;
+  kind: FlowFactKind;
+  expr: Expression | null;
+  isTrue: boolean;
+  var symbolId: SymbolId = noSymbolId;
+  var compoundOp: String = "";
+  var counterLo: i64 = 0;
+  var hasCounterHi: boolean = false;
+  var counterHi: i64 = 0;
+  var modelPath: String = "";
+  var watchedFields: GrowableArray<String> | null = null;
+  new(this.antecedent, this.kind, this.expr, this.isTrue) : super();
+}
+
+/**
+ * A mutation barrier on control flow that invalidates mutable-state predicate
+ * facts (writes to `this.#field`, writes to heap state, or non-readonly calls).
+ * Transparent to type-narrowing, move, and borrow walks.
+ */
+export final class FlowMutation extends FlowNode {
+  antecedent: FlowNode;
+  /** Mutable `this` field name written (e.g. `#length`), `"*"` for any `this` field, or `""` for none. */
+  thisField: String;
+  /** True when mutable heap/array/external state may have changed. */
+  invalidatesHeap: boolean;
+  new(this.antecedent, this.thisField, this.invalidatesHeap) : super();
 }
 
 /**

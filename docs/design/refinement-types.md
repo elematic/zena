@@ -1,11 +1,11 @@
 # Refinement types
 
-Status: **Partly built.** The declaration is built, a value of a
-refinement type is usable as a value of its base, a cast checks the
-predicate and a test evaluates it and narrows, and a literal is checked
-against the predicate at compile time: steps 1, 2 and 3, the literals
-of step 4 and the records and tuples of step 5 of
-[Implementation steps](#implementation-steps). A build refuses a
+Status: **Core and specified flow rules built.** The declaration,
+structural subtyping, `distinct`/`opaque` barriers, unannotated `var`
+widening, checked casts, `is` tests, compile-time literal evaluation,
+and specified local flow rules are built (steps 1–3, the literals of
+step 4, records and tuples of step 5, and step 6 of
+[Implementation steps](#implementation-steps)). A build refuses a
 refinement type in a signature the host sees, or trusts the host when
 told to ([The host](#the-host)).
 
@@ -174,14 +174,16 @@ inserted):
   and narrows `x` to `Positive` on the true branch, as `is` narrows to a
   class. The predicate is a boolean expression, so a type test on a
   refinement is a run-time test, the same as a class test is.
-- **Specified flow rules (proposed, [value-analysis.md](./value-analysis.md)).**
+- **Specified flow rules ([value-analysis.md](./value-analysis.md)).**
   When a small, documented set of local flow rules proves that a value
-  of the base type satisfies the predicate — from a guard
-  (`if (x > 0)`), simple constant-bounded integer ranges, counted loop
-  bounds, pure-call congruence (`if (p.startsWith('/'))`), or a
-  solver-proved `spec assert` — the value is accepted with no cast
-  and no run-time check. Otherwise the compiler reports an error,
-  resolved by a guard, a `spec assert`, or an explicit `as` cast.
+  of the base type satisfies a structural `where` predicate — from a
+  guard (`if (x > 0)`), contracts (`requires`, `assert`, `spec assert`),
+  class invariants, constant-bounded non-wrapping integer arithmetic,
+  counted loop bounds, pure-call congruence (`if (p.startsWith('/'))`),
+  or simple string concatenation summaries — the value is accepted with
+  no cast and no run-time check. Otherwise the compiler reports an
+  error, resolved by a guard, a `spec assert`, or an explicit `as`
+  cast. `distinct` and `opaque` refinements keep their nominal barrier.
   Full value analysis and `--verify` can also eliminate redundant
   explicit `as` checks when proved.
 
@@ -989,11 +991,24 @@ are either foreign or taken. `self` is contextual inside `where` only.
    cast's own lowering, so the predicate would otherwise read the value
    before the copy. Classes, the array types and generic refinements
    are not built.
-6. The formatter, the language reference and the website. **Built for
+6. Structural subtyping, `distinct`/`opaque` barriers, unannotated
+   `var` widening, and specified local flow rules. **Built.**
+   `checker/refinement-subtyping.zena` checks structural implication
+   between plain `where` refinements; `checker/refinement-flow.zena`
+   collects predicate facts from `FlowPredicate` and `FlowMutation`
+   nodes (`analysis/flow.zena`) across guards, early exits, contracts
+   (unmarked and `spec`), class invariants, `var` bindings, array
+   index bounds, non-wrapping arithmetic, counted loops, pure calls,
+   and string concatenations. Built-in immutable views
+   (`StringUtf8View`, `StringUtf16View`) are recognized as pure in
+   `analysis/purity.zena` so `where` clauses can inspect
+   `self.utf8.length` and `self.utf16.length`.
+7. The formatter, the language reference and the website. **Built for
    what the steps above built**: the formatter prints the clause, and
    the language reference, the website's page on type declarations, its
    quick reference and the skill for agents (`skills/zena`) describe
-   the declaration, casts, tests, narrowing and literals.
+   the declaration, casts, tests, narrowing, literals and specified
+   flow rules.
 
 Each step lands with portable tests; the first two are enough to write
 `Positive` and use it across a program.
