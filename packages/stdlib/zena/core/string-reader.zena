@@ -30,10 +30,12 @@ export * from './string-table.zena';
  */
 export final class StringReader {
   #source: String;
-  var #pos: i32;
+  var #pos: i32 = 0;
   #table: StringTable | null;
 
-  new(source: String, table: StringTable | null = null) : #source = source, #pos = 0, #table = table {}
+  spec invariant (this.#pos >= 0 && (this.#pos == 0 || this.#pos <= this.#source.length));
+
+  new(this.#source, this.#table = null);
 
   /** The string table this reader interns into, if any. */
   table: StringTable | null {
@@ -79,7 +81,9 @@ export final class StringReader {
    * Returns -1 if at end of string.
    * Use for ASCII characters (< 128) like delimiters: { } [ ] , : " etc.
    */
-  peekByte(): i32 {
+  readonly peekByte(): i32
+    spec ensures (this.#pos < this.#source.length || result == -1)
+  {
     if (this.#pos >= this.#source.length) {
       return 0 - 1;
     }
@@ -90,7 +94,9 @@ export final class StringReader {
    * Peek at a byte at offset from current position.
    * Returns -1 if out of bounds.
    */
-  peekByteAt(offset: i32): i32 {
+  readonly peekByteAt(offset: i32): i32
+    spec ensures ((this.#pos + offset >= 0 && this.#pos + offset < this.#source.length) || result == -1)
+  {
     let idx = this.#pos + offset;
     if (idx < 0 || idx >= this.#source.length) {
       return 0 - 1;
@@ -103,7 +109,9 @@ export final class StringReader {
    * Returns -1 if at end.
    * WARNING: Only use for ASCII (< 128). For Unicode text, use advance().
    */
-  advanceByte(): i32 {
+  advanceByte(): i32
+    spec ensures (this.#pos >= old(this.#pos))
+  {
     if (this.#pos >= this.#source.length) {
       return 0 - 1;
     }
@@ -119,7 +127,7 @@ export final class StringReader {
    * Returns -1 if at end of string.
    * Decodes UTF-8 and UTF-16 sequences properly.
    */
-  peek(): i32 {
+  readonly peek(): i32 {
     if (this.#pos >= this.#source.length) {
       return 0 - 1;
     }
@@ -174,7 +182,7 @@ export final class StringReader {
    * Peek at the Unicode code point immediately preceding the current position
    * without moving the cursor. Returns -1 if at the start of the string.
    */
-  peekBefore(): i32 {
+  readonly peekBefore(): i32 {
     if (this.#pos <= 0) {
       return 0 - 1;
     }
@@ -205,7 +213,8 @@ export final class StringReader {
     }
     if (this.#source.encoding == Encoding.WTF16) {
       let cp = this.#source.codePointAt(this.#pos);
-      this.#pos = this.#pos + (if (cp > 0xFFFF) 2 else 1);
+      let step = if (cp > 0xFFFF && this.#pos + 1 < this.#source.length) 2 else 1;
+      this.#pos = this.#pos + step;
       return cp;
     }
     let b0 = this.#source.getByteAt(this.#pos);
@@ -278,14 +287,19 @@ export final class StringReader {
    * Mark the current position for later slicing.
    * Returns an opaque position value safe to use with sliceFrom/sliceRange.
    */
-  mark(): i32 {
+  readonly mark(): i32
+    spec ensures (result >= 0 && (result == 0 || result <= this.#source.length))
+  {
     return this.#pos;
   }
 
   /**
    * Reset to a previously marked position.
    */
-  reset(pos: i32): void {
+  reset(pos: i32): void
+    requires (0 <= pos && pos <= this.#source.length)
+    spec ensures (this.#pos == pos)
+  {
     this.#pos = pos;
   }
 
@@ -293,7 +307,7 @@ export final class StringReader {
    * Extract a slice from a marked position to current position.
    * This is SAFE because both positions are at code point boundaries.
    */
-  sliceFrom(start: i32): String {
+  readonly sliceFrom(start: i32): String {
     return this.#source.sliceBytes(start, this.#pos);
   }
 
@@ -301,7 +315,7 @@ export final class StringReader {
    * Extract a slice between two marked positions.
    * This is SAFE because both positions are at code point boundaries.
    */
-  sliceRange(start: i32, end: i32): String {
+  readonly sliceRange(start: i32, end: i32): String {
     return this.#source.sliceBytes(start, end);
   }
 
@@ -366,7 +380,7 @@ export final class StringReader {
   /**
    * True if the remaining text at the current position starts with `prefix`.
    */
-  startsWith(prefix: String): boolean {
+  readonly startsWith(prefix: String): boolean {
     return prefix.regionEqualsBytes(
       this.#source,
       this.#pos,
@@ -378,7 +392,7 @@ export final class StringReader {
    * True if the remaining text at the current position starts with `prefix`,
    * comparing ASCII letters case-insensitively.
    */
-  startsWithIgnoreAsciiCase(prefix: String): boolean {
+  readonly startsWithIgnoreAsciiCase(prefix: String): boolean {
     let len = prefix.length;
     if (this.#pos + len > this.#source.length) {
       return false;
@@ -404,6 +418,9 @@ export final class StringReader {
    */
   matchString(prefix: String): boolean {
     let len = prefix.length;
+    if (len > this.#source.length - this.#pos) {
+      return false;
+    }
     if (prefix.regionEqualsBytes(this.#source, this.#pos, this.#pos + len)) {
       this.#pos = this.#pos + len;
       return true;
@@ -457,10 +474,18 @@ export final class StringReader {
    * Skip N bytes (not code points).
    * Use with caution - only when you know the bytes are at valid boundaries.
    */
-  skipBytes(n: i32): void {
-    this.#pos = this.#pos + n;
-    if (this.#pos > this.#source.length) {
+  skipBytes(n: i32): void
+    requires (n >= 0)
+    spec ensures (this.#pos >= old(this.#pos))
+  {
+    if (this.#pos >= this.#source.length) {
+      return;
+    }
+    let rem = this.#source.length - this.#pos;
+    if (n >= rem) {
       this.#pos = this.#source.length;
+    } else {
+      this.#pos = this.#pos + n;
     }
   }
 
@@ -475,7 +500,9 @@ export final class StringReader {
       if (!predicate(b)) {
         return;
       }
-      this.#pos = this.#pos + 1;
+      if (this.#pos < this.#source.length) {
+        this.#pos = this.#pos + 1;
+      }
     }
   }
 
@@ -570,9 +597,14 @@ export final class StringReader {
    * Reads the remaining substring from current position to the end of the string,
    * advancing the cursor to the end.
    */
-  readToEnd(): String {
+  readToEnd(): String
+    spec ensures (this.#source.length <= 0 || this.#pos == this.#source.length)
+  {
     let start = this.#pos;
-    this.#pos = this.#source.length;
-    return this.#source.sliceBytes(start, this.#source.length);
+    let len = this.#source.length;
+    if (len > 0) {
+      this.#pos = len;
+    }
+    return this.#source.sliceBytes(start, len);
   }
 }

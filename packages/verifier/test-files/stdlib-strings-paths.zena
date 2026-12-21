@@ -1,0 +1,108 @@
+// Verification coverage for zena:path, zena:string, StringReader,
+// StringBuilder, StringTable, and template-literal composition without casts.
+
+import {
+  AbsolutePath, AbsolutePathString, NonEmptyPathSegment, PathSegment,
+  RelativePath, RelativePathString, TrailingSlashPath,
+  ensureAbsolute, ensureTrailingSlash, hasTrailingSlash, isAbsolute, split,
+} from 'zena:path';
+import {
+  StringBuilder, StringReader, StringTable,
+  hexDigitValue, isAsciiDigit, isAsciiHexDigit,
+} from 'zena:string';
+
+// Template literal types compose with zena:path helpers with zero casts.
+export function makeAbsDir(dir: String): `/${String}/` {
+  let abs = ensureAbsolute(dir);
+  return `${abs}/`;
+}
+
+export function buildAbsolutePathFromLiteral(): AbsolutePath {
+  return AbsolutePath.fromAbsolute('/usr/local/bin');
+}
+
+export function buildAbsolutePathFromTemplate(name: String): AbsolutePath {
+  return AbsolutePath.fromAbsolute(`/etc/${name}`);
+}
+
+export function buildAbsolutePathFromNarrowing(raw: String): AbsolutePath | null {
+  if (raw.startsWith('/')) {
+    return AbsolutePath.fromAbsolute(raw);
+  }
+  return null;
+}
+
+export function buildTrailingSlashFromNarrowing(raw: String): TrailingSlashPath {
+  return ensureTrailingSlash(raw);
+}
+
+export function checkAbsoluteLength(p: AbsolutePathString): i32
+  spec ensures (result >= 1)
+{
+  return p.utf8.length;
+}
+
+export function checkTrailingSlashEndsWith(p: String): boolean
+  spec ensures (result)
+{
+  let t = ensureTrailingSlash(p);
+  return t.endsWith('/');
+}
+
+export function checkAbsoluteEnsureStartsWith(p: String): boolean
+  spec ensures (result)
+{
+  let a = ensureAbsolute(p);
+  return a.startsWith('/');
+}
+
+export function checkSplitEmpty(p: String): i32
+  requires (p.length == 0)
+  spec ensures (result == 0)
+{
+  return split(p).length;
+}
+
+export function checkSegmentSplit(seg: PathSegment): i32
+  spec ensures (result == 1)
+{
+  return seg.split().length;
+}
+
+export function checkHexDigitBounds(cp: i32): i32
+  spec ensures (result >= -1 && result <= 15)
+{
+  return hexDigitValue(cp);
+}
+
+export function useReader(input: String): i32
+  spec ensures (result >= 0)
+{
+  let r = new StringReader(input);
+  let m = r.mark();
+  r.peekByte();
+  r.advanceByte();
+  r.skipBytes(2);
+  r.readToEnd();
+  return m;
+}
+
+export function useBuilder(s: String): String {
+  let sb = new StringBuilder();
+  sb.append(s);
+  sb.appendByte(47);
+  sb.appendByte2(97, 98);
+  sb.appendSlice(s, 0, s.length);
+  sb.clear();
+  return sb.toString();
+}
+
+export function useTable(s: String): boolean {
+  let t = new StringTable();
+  let _ = t.intern(s);
+  return t.has(s);
+}
+
+export function useTemplateMatch(s: String): boolean {
+  return s is `/${String}` || s is `v${u32}.${u32}`;
+}
