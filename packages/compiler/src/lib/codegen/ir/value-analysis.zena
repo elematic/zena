@@ -1037,39 +1037,145 @@ function constGlobalValue(global: WasmGlobal): inline (true, i64) | (false, _) {
  * parameter, or -1 for any other body.
  */
 function getterRead(body: IrBody): i32 {
-  if (body.blocks.length != 1 || body.blocks[0].params.length != 1) {
+  if (body.blocks.length == 0 || body.blocks[0].params.length != 1) {
     return -1;
   }
-  let insts = body.blocks[0].insts;
-  if (insts.length < 2) {
-    return -1;
-  }
-  var read = -1;
-  for (var index = 0; index < insts.length - 1; index += 1) {
-    let op = body.op(insts[index]);
-    if (op == IrOp.param || op == IrOp.nop || isRefCast(op)) {
-      continue;
-    }
-    if (op != IrOp.struct_get || read >= 0) {
+  if (body.blocks.length == 1) {
+    let insts = body.blocks[0].insts;
+    if (insts.length < 2) {
       return -1;
     }
-    read = insts[index];
+    var read = -1;
+    for (var index = 0; index < insts.length - 1; index += 1) {
+      let op = body.op(insts[index]);
+      if (op == IrOp.param || op == IrOp.nop || isRefCast(op)) {
+        continue;
+      }
+      if (op != IrOp.struct_get || read >= 0) {
+        return -1;
+      }
+      read = insts[index];
+    }
+    let last = insts[insts.length - 1];
+    if (read < 0 || body.op(last) != IrOp.ret || body.a[last] != read) {
+      return -1;
+    }
+    var object = body.a[read];
+    while (isRefCast(body.op(object))) {
+      object = body.a[object];
+    }
+    return if (object == body.blocks[0].params[0]) read else -1;
   }
-  let last = insts[insts.length - 1];
-  if (read < 0 || body.op(last) != IrOp.ret || body.a[last] != read) {
+  // In verification lowering, a getter on a class with declared invariants or a
+  // refinement return type (such as `NonNegative`) has `isFact` assumption
+  // blocks (including short-circuit branches) before or after `struct_get`.
+  let sources = body.sources;
+  if (sources == null || sources.clauses.length == 0) {
     return -1;
   }
-  var object = body.a[read];
-  while (isRefCast(body.op(object))) {
-    object = body.a[object];
+  var hasFact = false;
+  for (let rec in sources.clauses) {
+    if (rec.isFact) {
+      hasFact = true;
+      break;
+    }
   }
-  return if (object == body.blocks[0].params[0]) read else -1;
+  if (!hasFact) {
+    return -1;
+  }
+  let returns = blocksThatReturn(body);
+  var read = -1;
+  for (var b = 0; b < body.blocks.length; b += 1) {
+    if (!returns[b]) {
+      continue;
+    }
+    let insts = body.blocks[b].insts;
+    if (insts.length == 0) {
+      return -1;
+    }
+    for (var index = 0; index < insts.length - 1; index += 1) {
+      let op = body.op(insts[index]);
+      if (op == IrOp.struct_set
+        || op == IrOp.array_set
+        || op == IrOp.array_copy
+        || op == IrOp.global_set
+        || op == IrOp.call
+        || op == IrOp.call_ref
+        || op == IrOp.i32_store
+        || op == IrOp.i32_store8
+        || op == IrOp.i64_store
+        || op == IrOp.f32_store
+        || op == IrOp.f64_store
+        || op == IrOp.simd_store
+        || op == IrOp.simd_store_lane
+        || op == IrOp.memory_grow
+        || op == IrOp.await_
+        || op == IrOp.yield_) {
+        return -1;
+      }
+    }
+    let last = insts[insts.length - 1];
+    let lastOp = body.op(last);
+    if (lastOp == IrOp.ret) {
+      if (read >= 0) {
+        return -1;
+      }
+      let val = body.a[last];
+      if (val < 0 || body.op(val) != IrOp.struct_get) {
+        return -1;
+      }
+      var object = body.a[val];
+      while (object >= 0 && isRefCast(body.op(object))) {
+        object = body.a[object];
+      }
+      if (object != body.blocks[0].params[0]) {
+        return -1;
+      }
+      read = val;
+    } else if (lastOp == IrOp.ret_multi
+      || lastOp == IrOp.ret_call
+      || lastOp == IrOp.ret_call_ref) {
+      return -1;
+    }
+  }
+  return read;
 }
 
-/** Whether a block ends by throwing. */
-function throwsAtEnd(body: IrBody, block: i32) {
-  let insts = body.blocks[block].insts;
-  return insts.length > 0 && body.op(insts[insts.length - 1]) == IrOp.throw;
+/**
+ * Whether `block` throws before returning or branching on non-fact conditions.
+ * Follows unconditional `br` and `isFact` assumption `br_if`s (which
+ * verification lowering inserts when evaluating refinement-typed operands of
+ * the thrown error).
+ */
+function throwsAtEnd(body: IrBody, block: i32, factPass: HashMap<i32, i32> | null): boolean {
+  var cur = block;
+  var steps = 0;
+  while (steps <= body.blocks.length) {
+    steps += 1;
+    let insts = body.blocks[cur].insts;
+    if (insts.length == 0) {
+      return false;
+    }
+    let last = insts[insts.length - 1];
+    let op = body.op(last);
+    if (op == IrOp.throw) {
+      return true;
+    }
+    if (op == IrOp.br) {
+      let succs = body.successors(last);
+      if (succs.length == 1) {
+        cur = succs[0].target;
+        continue;
+      }
+    } else if (op == IrOp.br_if && factPass != null) {
+      if (let (true, passes) = factPass.get(last)) {
+        cur = passes;
+        continue;
+      }
+    }
+    return false;
+  }
+  return false;
 }
 
 /**
@@ -1082,6 +1188,18 @@ function entryGuards(body: IrBody, checks: HashSet<i32>, effects: FunctionEffect
   let pending = new Array<i32>();
   if (body.blocks.length == 0) {
     return guards;
+  }
+  var factPass: HashMap<i32, i32> | null = null;
+  let sources = body.sources;
+  if (sources != null && sources.clauses.length > 0) {
+    for (let rec in sources.clauses) {
+      if (rec.isFact) {
+        if (factPass == null) {
+          factPass = new HashMap<i32, i32>();
+        }
+        factPass[rec.check] = rec.passes;
+      }
+    }
   }
   pending.push(0);
   seen.add(0);
@@ -1131,7 +1249,7 @@ function entryGuards(body: IrBody, checks: HashSet<i32>, effects: FunctionEffect
       continue;
     }
     for (let successor in body.successors(last)) {
-      if (throwsAtEnd(body, successor.target)) {
+      if (throwsAtEnd(body, successor.target, factPass)) {
         if (op == IrOp.br_if && !checks.has(last)) {
           guards.push(new EntryGuard(last, successor.target));
         }

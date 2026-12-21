@@ -1,6 +1,11 @@
 import {suite, test} from 'zena:test';
 import {equal, isFalse, isTrue, throws} from 'zena:assert';
-import {HashMap, OrderedHashMap} from 'zena:collections';
+import {NonNegative} from 'zena:core';
+import {HashMap, HashSet, OrderedHashMap, OrderedHashSet} from 'zena:collections';
+
+function asNonNegative(n: NonNegative): i32 {
+  return n;
+}
 
 function incrementViaInterface(m: Map<String, i32>, key: String) {
   return m.update(key, (n) => n + 1, () => 1);
@@ -150,5 +155,63 @@ export let tests = suite('Map.update', () => {
     });
     isTrue(m.has('existing'));
     equal(m['existing'], 10);
+  });
+
+  test('handles edge capacities (0, -1, 1) and exposes NonNegative size', () => {
+    for (let cap in [-1, 0, 1]) {
+      let hm = new HashMap<i32, i32>(cap);
+      equal(asNonNegative(hm.size), 0);
+      hm[1] = 10;
+      hm[2] = 20;
+      equal(hm.size, 2);
+      isTrue(hm.delete(1));
+      equal(hm.size, 1);
+
+      let om = new OrderedHashMap<i32, i32>(cap);
+      om[3] = 30;
+      equal(asNonNegative(om.size), 1);
+
+      let hs = new HashSet<i32>(cap);
+      isTrue(hs.add(42));
+      equal(asNonNegative(hs.size), 1);
+
+      let os = new OrderedHashSet<i32>(cap);
+      isTrue(os.add(99));
+      equal(asNonNegative(os.size), 1);
+    }
+  });
+
+  test('rejects capacities above 0x40000000 with ContractError', () => {
+    var caughtMap = false;
+    try {
+      new HashMap<i32, i32>(0x40000001);
+    } catch (e) {
+      caughtMap = e is ContractError;
+    }
+    isTrue(caughtMap, 'HashMap capacity > 0x40000000 should throw ContractError');
+
+    var caughtOrdered = false;
+    try {
+      new OrderedHashMap<i32, i32>(0x40000001);
+    } catch (e) {
+      caughtOrdered = e is ContractError;
+    }
+    isTrue(caughtOrdered, 'OrderedHashMap capacity > 0x40000000 should throw ContractError');
+
+    var caughtSet = false;
+    try {
+      new HashSet<i32>(0x40000001);
+    } catch (e) {
+      caughtSet = e is ContractError;
+    }
+    isTrue(caughtSet, 'HashSet capacity > 0x40000000 should throw ContractError');
+
+    var caughtOrderedSet = false;
+    try {
+      new OrderedHashSet<i32>(0x40000001);
+    } catch (e) {
+      caughtOrderedSet = e is ContractError;
+    }
+    isTrue(caughtOrderedSet, 'OrderedHashSet capacity > 0x40000000 should throw ContractError');
   });
 });

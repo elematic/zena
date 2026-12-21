@@ -6,6 +6,7 @@
  */
 
 import { i32_reinterpret_f32, i64_reinterpret_f64 } from '../math/intrinsics.zena';
+import { NonNegative } from './numbers.zena';
 
 /**
  * A growable buffer for efficiently constructing binary data.
@@ -16,11 +17,16 @@ export final class ByteBuffer {
   var #currentPos: i32;
   var #totalLength: i32;
 
+  spec invariant (0 <= this.#currentPos && this.#currentPos <= this.#currentChunk.length);
+  spec invariant (this.#totalLength >= 0 && this.#totalLength <= 0x7FFFFFFF - this.#currentChunk.length);
+
   /**
    * Creates a new ByteBuffer with the specified initial chunk capacity.
    * @param capacity Initial capacity for the first chunk (default: 256).
    */
   new(capacity: i32 = 256)
+    requires (capacity >= 0)
+    spec ensures (this.#totalLength == 0 && this.#currentPos == 0)
     : #chunks = new Array<ByteArray>(),
       #currentChunk = __byte_array_new(capacity),
       #currentPos = 0,
@@ -29,9 +35,11 @@ export final class ByteBuffer {
   /**
    * Total number of bytes written to the buffer.
    */
-  length: i32 {
+  length: NonNegative {
     get {
-      return this.#totalLength + this.#currentPos;
+      let total = this.#totalLength + this.#currentPos;
+      spec assert (total >= 0);
+      return total;
     }
   }
 
@@ -58,7 +66,9 @@ export final class ByteBuffer {
   /**
    * Write a single byte.
    */
-  writeByte(b: i32): ByteBuffer {
+  writeByte(b: i32): ByteBuffer
+    spec ensures (result === this && this.#totalLength + this.#currentPos == old(this.#totalLength + this.#currentPos) + 1)
+  {
     this.#ensureSpace(1);
     __byte_array_set(this.#currentChunk, this.#currentPos, b);
     this.#currentPos += 1;
@@ -78,11 +88,18 @@ export final class ByteBuffer {
    * @param offset Starting offset in source
    * @param len Number of bytes to write
    */
-  writeBytesSlice(src: ByteArray, offset: i32, len: i32): ByteBuffer {
+  writeBytesSlice(src: ByteArray, offset: i32, len: i32): ByteBuffer
+    requires (offset >= 0 && len >= 0 && offset <= src.length && len <= src.length - offset)
+    spec ensures (result === this)
+  {
     var remaining = len;
     var srcOffset = offset;
 
-    while (remaining > 0) {
+    while (remaining > 0)
+      spec invariant (0 <= remaining && remaining <= len)
+      spec invariant (0 <= this.#currentPos && this.#currentPos <= this.#currentChunk.length)
+      spec invariant (this.#totalLength >= 0 && this.#totalLength <= 0x7FFFFFFF - this.#currentChunk.length)
+    {
       let available = this.#ensureSpace(remaining);
       var toCopy = remaining;
       if (toCopy > available) {
@@ -100,7 +117,10 @@ export final class ByteBuffer {
   /**
    * Write the byte range [start, end) of another ByteBuffer's contents.
    */
-  writeBufferRange(other: ByteBuffer, start: i32, end: i32): ByteBuffer {
+  writeBufferRange(other: ByteBuffer, start: i32, end: i32): ByteBuffer
+    requires (0 <= start && start <= end && end <= other.length)
+    spec ensures (result === this)
+  {
     var base = 0;
     var i = 0;
     while (i < other.#chunks.length && base < end) {
@@ -279,7 +299,9 @@ export final class ByteBuffer {
   /**
    * Read a byte at an absolute position.
    */
-  getByte(index: i32): i32 {
+  getByte(index: i32): i32
+    requires (index >= 0 && index < this.length)
+  {
     let (chunkIndex, localOffset) = this.#resolveIndex(index);
     if (chunkIndex < this.#chunks.length) {
       return __byte_array_get(this.#chunks[chunkIndex], localOffset);
@@ -290,7 +312,9 @@ export final class ByteBuffer {
   /**
    * Write a byte at an absolute position (for patching).
    */
-  setByte(index: i32, value: i32): void {
+  setByte(index: i32, value: i32): void
+    requires (index >= 0 && index < this.length)
+  {
     let (chunkIndex, localOffset) = this.#resolveIndex(index);
     if (chunkIndex < this.#chunks.length) {
       __byte_array_set(this.#chunks[chunkIndex], localOffset, value);
@@ -316,7 +340,9 @@ export final class ByteBuffer {
   /**
    * Convert to a single contiguous ByteArray.
    */
-  toByteArray(): ByteArray {
+  toByteArray(): ByteArray
+    spec ensures (result.length == this.length)
+  {
     let totalLen = this.length;
     if (totalLen == 0) {
       return __byte_array_new(0);
@@ -343,7 +369,9 @@ export final class ByteBuffer {
   /**
    * Clear the buffer, reusing the first chunk.
    */
-  clear(): void {
+  clear(): void
+    spec ensures (this.#totalLength == 0 && this.#currentPos == 0)
+  {
     this.#chunks = new Array<ByteArray>();
     this.#currentPos = 0;
     this.#totalLength = 0;
@@ -358,18 +386,35 @@ export final class ByteBuffer {
    * Ensure at least 1 byte is available for writing.
    * Returns the number of bytes available in the current chunk.
    */
-  #ensureSpace(needed: i32): i32 {
+  #ensureSpace(needed: i32): i32
+    spec requires (needed > 0)
+    spec requires (0 <= this.#currentPos && this.#currentPos <= this.#currentChunk.length)
+    spec requires (this.#totalLength >= 0 && this.#totalLength <= 0x7FFFFFFF - this.#currentChunk.length)
+    spec ensures (result > 0 && result == this.#currentChunk.length - this.#currentPos)
+    spec ensures (0 <= this.#currentPos && this.#currentPos < this.#currentChunk.length)
+    spec ensures (this.#totalLength >= 0 && this.#totalLength <= 0x7FFFFFFF - this.#currentChunk.length)
+    spec ensures (this.#totalLength + this.#currentPos == old(this.#totalLength + this.#currentPos))
+  {
     let chunkLen = __byte_array_length(this.#currentChunk);
     if (this.#currentPos >= chunkLen) {
-      // Rotate to new chunk
-      this.#chunks.push(this.#currentChunk);
-      this.#totalLength = this.#totalLength + chunkLen;
+      let newTotal = this.#totalLength + chunkLen;
+      let remainingCap = 0x7FFFFFFF - newTotal;
+      if (needed > remainingCap) {
+        throw new Error('ByteBuffer length overflow');
+      }
 
-      // Double the chunk size, but at least fit `needed`
-      var newCapacity = chunkLen * 2;
+      // Double the chunk size, but at least fit `needed` and never exceed `remainingCap`.
+      var newCapacity = if (chunkLen <= 0x3FFFFFFF) chunkLen * 2 else remainingCap;
       if (newCapacity < needed) {
         newCapacity = needed;
       }
+      if (newCapacity > remainingCap) {
+        newCapacity = remainingCap;
+      }
+
+      // Rotate to new chunk after validating capacity.
+      this.#chunks.push(this.#currentChunk);
+      this.#totalLength = newTotal;
       this.#currentChunk = __byte_array_new(newCapacity);
       this.#currentPos = 0;
       return newCapacity;

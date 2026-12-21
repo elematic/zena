@@ -909,6 +909,7 @@ function rangeIsPureAndTrapFree(
       op == IrOp.i64_le_s || op == IrOp.i64_le_u || op == IrOp.i64_gt_s || op == IrOp.i64_gt_u ||
       op == IrOp.i64_ge_s || op == IrOp.i64_ge_u || op == IrOp.i64_eqz ||
       op == IrOp.i64_extend_i32_s || op == IrOp.i64_extend_i32_u || op == IrOp.i32_wrap_i64 ||
+      op == IrOp.i32_clz || op == IrOp.i64_clz ||
       op == IrOp.ref_is_null || op == IrOp.ref_eq || op == IrOp.ref_test ||
       op == IrOp.global_get || op == IrOp.var_get ||
       op == IrOp.br || op == IrOp.br_if || op == IrOp.br_table || op == IrOp.ret || op == IrOp.ret_multi
@@ -1137,6 +1138,19 @@ export final class Verifier implements LoweredBodySink {
     }
     let includes = this.includes;
     if (includes != null && !includes(func.model.sourcePath)) {
+      return;
+    }
+    // A phase-2 `<ctor-body>` of a concrete class is only called by a
+    // subclass constructor after `<ctor-init>` has populated `this`'s fields.
+    // Verifying it standalone without `<ctor-init>` sees arbitrary unknown
+    // field values; the class's own `<constructor>` already verifies the same
+    // body, mutable invariants, and `ensures` clauses end-to-end.
+    let ct = func.classType;
+    let mName = func.methodName;
+    if (
+      ct != null && !ct.isAbstract &&
+      mName != null && (mName == '<ctor-body>' || mName.startsWith('<ctor-body>.'))
+    ) {
       return;
     }
     let sources = body.sources;

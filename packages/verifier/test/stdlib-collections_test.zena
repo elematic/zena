@@ -1,0 +1,107 @@
+import {suite, test} from 'zena:test';
+import {equal, isTrue} from 'zena:assert';
+import {openCompileSession} from 'compiler/compile-file';
+import {IrBody} from 'compiler/codegen/ir/ir';
+import {
+  FunctionEffects,
+  ValueAnalysis,
+} from 'compiler/codegen/ir/value-analysis';
+import {WasmFunction} from 'compiler/codegen/wasm-module';
+import {Verdict, Verifier, displayName} from 'zena-lang:verifier';
+
+let stdlibTargets = [
+  'zena:core/growable-array.zena',
+  'zena:core/growable-array-iterator.zena',
+  'zena:core/fixed-array.zena',
+  'zena:core/immutable-array.zena',
+  'zena:core/byte-array.zena',
+  'zena:core/byte-buffer.zena',
+  'zena:core/range.zena',
+  'zena:collections/hash-map.zena',
+  'zena:collections/hash-set.zena',
+];
+
+function isTargetPath(path: String): boolean {
+  if (path.endsWith('stdlib-collections.zena')) {
+    return true;
+  }
+  for (let target in stdlibTargets) {
+    if (path == target) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export let tests = suite('stdlib collections verification', () => {
+  test('all stdlib collection invariants and contracts verify with 0 faults', async () => {
+    let entry = 'packages/verifier/test-files/stdlib-collections.zena';
+    let session = await openCompileSession({
+      entry: entry,
+      outPath: '',
+      target: 'core',
+      stdlibRoot: 'packages/stdlib/zena',
+    });
+    if (session == null) {
+      throw new Error('the compile session did not open');
+    }
+    let verifier = new Verifier(8000);
+    verifier.includes = isTargetPath;
+    equal(await session.compileForVerification(entry, verifier), 0);
+
+    var provedCount = 0;
+    var faultDetails = '';
+    for (let result in verifier.results) {
+      if (result.verdict == Verdict.Proved) {
+        provedCount += 1;
+      }
+      if (result.isFault) {
+        faultDetails = `${faultDetails}\n  ${result.path}:${result.line}: ${result.describe()}`;
+      }
+    }
+    isTrue(provedCount >= 20, `expected >= 20 proved stdlib collection clauses, got ${provedCount}`);
+    equal(faultDetails, '', `unexpected verification faults:${faultDetails}`);
+
+    // Verify ValueAnalysis proves raw buffer accesses in GrowableArray in bounds.
+    let bodies = verifier.bodies;
+    let funcs = new GrowableArray<WasmFunction>();
+    let bodyList = new GrowableArray<IrBody>();
+    for (let {key, value} in bodies) {
+      funcs.push(key);
+      bodyList.push(value);
+    }
+    let effects = new FunctionEffects(funcs, bodyList);
+    var checkedGet = false;
+    var checkedSet = false;
+    var checkedPop = false;
+    for (let {key, value} in bodies) {
+      if (key.node == null || key.isClauseOnly || key.model.sourcePath != 'zena:core/growable-array.zena') {
+        continue;
+      }
+      let dn = displayName(key);
+      if (dn.startsWith('GrowableArray.[]') && !dn.startsWith('GrowableArray.[]=')) {
+        let a = new ValueAnalysis(value, bodies, effects, null, null, key);
+        if (a.accessCount > 0) {
+          isTrue(a.isSettled, 'GrowableArray.[] settled');
+          equal(a.accessesInBounds, a.accessCount, 'GrowableArray.[] accesses in bounds');
+          checkedGet = true;
+        }
+      } else if (dn == 'GrowableArray.[]=') {
+        let a = new ValueAnalysis(value, bodies, effects, null, null, key);
+        isTrue(a.isSettled, 'GrowableArray.[]= settled');
+        equal(a.accessCount, 1, 'GrowableArray.[]= accessCount');
+        equal(a.accessesInBounds, 1, 'GrowableArray.[]= accesses in bounds');
+        checkedSet = true;
+      } else if (dn == 'GrowableArray.pop') {
+        let a = new ValueAnalysis(value, bodies, effects, null, null, key);
+        isTrue(a.isSettled, 'GrowableArray.pop settled');
+        equal(a.accessCount, 1, 'GrowableArray.pop accessCount');
+        equal(a.accessesInBounds, 1, 'GrowableArray.pop accesses in bounds');
+        checkedPop = true;
+      }
+    }
+    isTrue(checkedGet, 'checked GrowableArray.[]');
+    isTrue(checkedSet, 'checked GrowableArray.[]=');
+    isTrue(checkedPop, 'checked GrowableArray.pop');
+  });
+});
