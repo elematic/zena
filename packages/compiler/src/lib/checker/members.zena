@@ -5,12 +5,12 @@ import {
   Expression, FieldDefinition, Identifier, ImportSpecifier, IndexExpression,
   InterfaceDeclaration, MemberExpression, MethodDefinition, MethodSignature,
   MixinDeclaration, Node, NumberLiteral, PropertySignature, RecordPattern,
-  BooleanLiteral, StringLiteral, PropertyAssignment, LiteralPattern,
+  BooleanLiteral, StringLiteral, TemplateLiteral, PropertyAssignment, LiteralPattern,
   SourceLocation, SymbolDeclaration, SymbolPropertyName, ThisExpression,
   isSymbolFieldDeclaration, samePostfixChain, syntacticMemberName
 } from '../ast.zena';
 import {
-  ArrayType, BoolLiteralType, ClassType, EnumType, ErrorType, FieldInfo, I32Type, NumLiteralType, StringLiteralType, sameNumericLiteralRaw, FunctionType, InlineTupleType as InlineTupleT, InterfaceType, MemberInfo, MemberTable, MethodInfo, MixinType, NeverType, NullType, OwnershipHandle, RecordType as RecordT, SymbolType, ThisType, TupleType as TupleT, Type, TypeAliasType, TypeParameterType, UnionType as UnionT, UnknownType, VoidType, baseType, instantiateClassType, isAffineValue, isIntegerType, ownershipHandleInner, ownershipHandleOf, parseTupleIndexLiteral, typeCarriesOwner, typeToString, unwrapAliases
+  ArrayType, BoolLiteralType, ClassType, EnumType, ErrorType, FieldInfo, I32Type, NumLiteralType, StringLiteralType, TemplateLiteralType, sameNumericLiteralRaw, FunctionType, InlineTupleType as InlineTupleT, InterfaceType, MemberInfo, MemberTable, MethodInfo, MixinType, NeverType, NullType, OwnershipHandle, RecordType as RecordT, SymbolType, ThisType, TupleType as TupleT, Type, TypeAliasType, TypeParameterType, UnionType as UnionT, UnknownType, VoidType, baseType, instantiateClassType, isAffineValue, isIntegerType, ownershipHandleInner, ownershipHandleOf, parseTupleIndexLiteral, typeCarriesOwner, typeToString, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { noSymbolId } from '../scope/symbol.zena';
@@ -28,6 +28,7 @@ import {
 import { argumentAdaptsToParameter } from './literals.zena';
 import { refinementExpectedOfLiteral } from './refinement-literals.zena';
 import { isAssignableTo, isBoxablePrimitive, isWellKnownClassType, typesEqual } from './relations.zena';
+import { expectsStringLiteralOrTemplate, isStringLikeType } from './template-literals.zena';
 import { createUnionType, stripNull, subtractNullFromType } from './unions.zena';
 
 /**
@@ -1328,6 +1329,12 @@ function resolveMemberType(
       return new ErrorType();
     }
     case UnionT as ut: {
+      if (isStringLikeType(ut)) {
+        let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
+        if (stringType != null) {
+          return resolveMemberType(ctx, stringType, propName, loc, ownerRead, isStaticAccess);
+        }
+      }
       // A union of record types is read one field at a time, by a
       // shape every member has: the read dispatches on the member the
       // value is, the way a use that passes the whole union repacks
@@ -1423,6 +1430,13 @@ function resolveMemberType(
     }
     case TypeAliasType as tat: {
       return resolveMemberType(ctx, tat.target, propName, loc, ownerRead, isStaticAccess);
+    }
+    case TemplateLiteralType | StringLiteralType: {
+      let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
+      if (stringType != null) {
+        return resolveMemberType(ctx, stringType, propName, loc, ownerRead, isStaticAccess);
+      }
+      return new ErrorType();
     }
     case EnumType as et: {
       // `Color.Red`: a member read off the enum's name. A value of the
@@ -1723,7 +1737,9 @@ function literalIndexType(
     return null;
   }
   let indexParam = resolved.parameters[0];
-  if (refinementExpectedOfLiteral(ctx, index, indexParam) == null) {
+  let expectsStringLit = (index is StringLiteral || (index is TemplateLiteral && index.expressions.length == 0)) &&
+      expectsStringLiteralOrTemplate(indexParam);
+  if (refinementExpectedOfLiteral(ctx, index, indexParam) == null && !expectsStringLit) {
     return null;
   }
   return checkExpression(ctx, index, indexParam);
@@ -1980,6 +1996,27 @@ function resolveIndexType(
       }
       ctx.error(
         `Interface '${it.name}' does not support indexing (no 'operator []' method).`,
+        DiagnosticCode.PropertyNotFound,
+        loc
+      );
+      return new ErrorType();
+    }
+    case TemplateLiteralType | StringLiteralType: {
+      let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
+      if (stringType != null) {
+        return resolveIndexType(ctx, stringType, index, loc, node);
+      }
+      return new ErrorType();
+    }
+    case UnionT: {
+      if (isStringLikeType(objectType)) {
+        let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
+        if (stringType != null) {
+          return resolveIndexType(ctx, stringType, index, loc, node);
+        }
+      }
+      ctx.error(
+        `Type '${typeToString(objectType)}' does not support indexing.`,
         DiagnosticCode.PropertyNotFound,
         loc
       );

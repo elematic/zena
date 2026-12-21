@@ -1,0 +1,398 @@
+/**
+ * Runtime matching helpers for template literal types
+ * (docs/design/template-literal-types.md §"Run-time matching semantics").
+ *
+ * Canonical integer slice matchers check the exact base-10 grammar emitted by
+ * Zena's integer formatters (`'0'`, `[1-9][0-9]*`, or `'-'[1-9][0-9]*` for
+ * signed types) in place with zero heap allocation.
+ */
+
+// Hole kind codes shared with compiler codegen (codegen/ir/template-types.zena):
+//   0 = String
+//   1 = i8,  2 = u8
+//   3 = i16, 4 = u16
+//   5 = i32, 6 = u32
+//   7 = i64, 8 = u64
+
+function isCanonicalIntSliceBounded(
+  s: String,
+  start: i32,
+  end: i32,
+  signed: boolean,
+  maxDiv10: u64,
+  posMod10: u64,
+  negMod10: u64
+): boolean {
+  let len = end - start;
+  if (len <= 0 || start < 0 || end > s.length) {
+    return false;
+  }
+  var pos = start;
+  var negative = false;
+  let first = s.$unitAt(pos);
+  if (first == 45) { // '-'
+    if (!signed || len == 1) {
+      return false;
+    }
+    negative = true;
+    pos += 1;
+  }
+  let d0 = s.$unitAt(pos);
+  if (d0 < 48 || d0 > 57) {
+    return false;
+  }
+  if (d0 == 48) { // '0'
+    return !negative && len == 1;
+  }
+  let limitMod = if (negative) negMod10 else posMod10;
+  var acc = 0 as u64;
+  while (pos < end) {
+    let c = s.$unitAt(pos);
+    if (c < 48 || c > 57) {
+      return false;
+    }
+    let digit = (c - 48) as u64;
+    if (acc > maxDiv10 || (acc == maxDiv10 && digit > limitMod)) {
+      return false;
+    }
+    acc = acc * (10 as u64) + digit;
+    pos += 1;
+  }
+  return true;
+}
+
+export function isCanonicalI8Slice(s: String, start: i32, end: i32): boolean {
+  return isCanonicalIntSliceBounded(s, start, end, true, 12 as u64, 7 as u64, 8 as u64);
+}
+
+export function isCanonicalU8Slice(s: String, start: i32, end: i32): boolean {
+  return isCanonicalIntSliceBounded(s, start, end, false, 25 as u64, 5 as u64, 0 as u64);
+}
+
+export function isCanonicalI16Slice(s: String, start: i32, end: i32): boolean {
+  return isCanonicalIntSliceBounded(s, start, end, true, 3276 as u64, 7 as u64, 8 as u64);
+}
+
+export function isCanonicalU16Slice(s: String, start: i32, end: i32): boolean {
+  return isCanonicalIntSliceBounded(s, start, end, false, 6553 as u64, 5 as u64, 0 as u64);
+}
+
+export function isCanonicalI32Slice(s: String, start: i32, end: i32): boolean {
+  return isCanonicalIntSliceBounded(s, start, end, true, 214748364 as u64, 7 as u64, 8 as u64);
+}
+
+export function isCanonicalU32Slice(s: String, start: i32, end: i32): boolean {
+  return isCanonicalIntSliceBounded(s, start, end, false, 429496729 as u64, 5 as u64, 0 as u64);
+}
+
+export function isCanonicalI64Slice(s: String, start: i32, end: i32): boolean {
+  return isCanonicalIntSliceBounded(s, start, end, true, 922337203685477580 as u64, 7 as u64, 8 as u64);
+}
+
+export function isCanonicalU64Slice(s: String, start: i32, end: i32): boolean {
+  return isCanonicalIntSliceBounded(s, start, end, false, 1844674407370955161 as u64, 5 as u64, 0 as u64);
+}
+
+export function isCanonicalIntKindSlice(s: String, start: i32, end: i32, kind: i32): boolean {
+  if (kind == 1) { return isCanonicalI8Slice(s, start, end); }
+  if (kind == 2) { return isCanonicalU8Slice(s, start, end); }
+  if (kind == 3) { return isCanonicalI16Slice(s, start, end); }
+  if (kind == 4) { return isCanonicalU16Slice(s, start, end); }
+  if (kind == 5) { return isCanonicalI32Slice(s, start, end); }
+  if (kind == 6) { return isCanonicalU32Slice(s, start, end); }
+  if (kind == 7) { return isCanonicalI64Slice(s, start, end); }
+  if (kind == 8) { return isCanonicalU64Slice(s, start, end); }
+  return false;
+}
+
+/**
+ * Parses an already-validated canonical integer slice `s[start..end)` into i32
+ * (used for `i8`/`u8`/`i16`/`u16`/`i32`/`u32` `where` refinement holes).
+ */
+export function $parseCanonicalIntSliceI32(s: String, start: i32, end: i32): i32 {
+  var pos = start;
+  var negative = false;
+  if (pos < end && s.$unitAt(pos) == 45) {
+    negative = true;
+    pos += 1;
+  }
+  var acc = 0 as u32;
+  while (pos < end) {
+    let digit = (s.$unitAt(pos) - 48) as u32;
+    acc = acc * (10 as u32) + digit;
+    pos += 1;
+  }
+  if (negative) {
+    return ((0 as u32) - acc) as i32;
+  }
+  return acc as i32;
+}
+
+/**
+ * Parses an already-validated canonical integer slice `s[start..end)` into i64
+ * (used for `i64`/`u64` `where` refinement holes).
+ */
+export function $parseCanonicalIntSliceI64(s: String, start: i32, end: i32): i64 {
+  var pos = start;
+  var negative = false;
+  if (pos < end && s.$unitAt(pos) == 45) {
+    negative = true;
+    pos += 1;
+  }
+  var acc = 0 as u64;
+  while (pos < end) {
+    let digit = (s.$unitAt(pos) - 48) as u64;
+    acc = acc * (10 as u64) + digit;
+    pos += 1;
+  }
+  if (negative) {
+    return ((0 as u64) - acc) as i64;
+  }
+  return acc as i64;
+}
+
+function maxDigitsForKind(kind: i32): i32 {
+  if (kind == 1) { return 4; }
+  if (kind == 2) { return 3; }
+  if (kind == 3) { return 6; }
+  if (kind == 4) { return 5; }
+  if (kind == 5) { return 11; }
+  if (kind == 6) { return 10; }
+  if (kind == 7) { return 20; }
+  if (kind == 8) { return 20; }
+  return 0;
+}
+
+/** Finds the earliest index >= `from` where `needle` occurs in `s[..limit]`, or -1. */
+export function $templateFindBytes(s: String, needle: String, from: i32, limit: i32): i32 {
+  let nLen = needle.length;
+  if (nLen == 0) {
+    return if (from <= limit) from else -1;
+  }
+  let maxStart = limit - nLen;
+  var pos = from;
+  while (pos <= maxStart) {
+    if (needle.regionEqualsBytes(s, pos, pos + nLen)) {
+      return pos;
+    }
+    pos += 1;
+  }
+  return -1;
+}
+
+/**
+ * Fast path for `` `p${String}q` ``: non-overlapping prefix + suffix check.
+ */
+export function $templateMatchPrefixSuffix(s: String, prefix: String, suffix: String): boolean {
+  return s.length >= prefix.length + suffix.length &&
+      s.startsWith(prefix) &&
+      s.endsWith(suffix);
+}
+
+/**
+ * Fast path for multi-hole patterns whose every hole is plain `String`:
+ * `` `parts[0]${String}parts[1]${String}...parts[k]` ``.
+ * Leftmost non-overlapping search in O(|s|) time with zero heap allocation.
+ */
+export function $templateMatchStrings(s: String, parts: FixedArray<String>): boolean {
+  let lastIdx = parts.length - 1;
+  let prefix = parts[0];
+  let suffix = parts[lastIdx];
+  if (s.length < prefix.length + suffix.length) {
+    return false;
+  }
+  if (!s.startsWith(prefix) || !s.endsWith(suffix)) {
+    return false;
+  }
+  var cursor = prefix.length;
+  let bodyEnd = s.length - suffix.length;
+  var i = 1;
+  while (i < lastIdx) {
+    let sep = parts[i];
+    let found = $templateFindBytes(s, sep, cursor, bodyEnd);
+    if (found < 0) {
+      return false;
+    }
+    cursor = found + sep.length;
+    i += 1;
+  }
+  return true;
+}
+
+/**
+ * Fast path for `` `prefix${String}sep${Int}suffix` ``: O(1) backward scan
+ * over at most `maxDigits` trailing positions with zero allocation.
+ */
+export function $templateMatchTrailingInt(
+  s: String,
+  prefix: String,
+  sep: String,
+  suffix: String,
+  intKind: i32
+): boolean {
+  let pLen = prefix.length;
+  let sLen = suffix.length;
+  let sepLen = sep.length;
+  let bodyEnd = s.length - sLen;
+  if (bodyEnd < pLen + sepLen + 1) {
+    return false;
+  }
+  if (!s.startsWith(prefix) || !s.endsWith(suffix)) {
+    return false;
+  }
+  let maxD = maxDigitsForKind(intKind);
+  var dLen = 1;
+  while (dLen <= maxD) {
+    let intStart = bodyEnd - dLen;
+    let sepStart = intStart - sepLen;
+    if (sepStart < pLen) {
+      break;
+    }
+    if ((sepLen == 0 || sep.regionEqualsBytes(s, sepStart, intStart)) &&
+        isCanonicalIntKindSlice(s, intStart, bodyEnd, intKind)) {
+      return true;
+    }
+    dLen += 1;
+  }
+  return false;
+}
+
+/**
+ * General O(k * |s|) forward DP matcher for arbitrary combinations of `String`
+ * and fixed-width integer holes.
+ */
+export function $templateMatchPattern(
+  s: String,
+  texts: FixedArray<String>,
+  holeKinds: FixedArray<i32>
+): boolean {
+  let k = holeKinds.length;
+  let prefix = texts[0];
+  let suffix = texts[k];
+  if (s.length < prefix.length + suffix.length) {
+    return false;
+  }
+  if (!s.startsWith(prefix) || !s.endsWith(suffix)) {
+    return false;
+  }
+  let bodyStart = prefix.length;
+  let bodyEnd = s.length - suffix.length;
+
+  // Single-hole fast path (zero allocation).
+  if (k == 1) {
+    let kind = holeKinds[0];
+    if (kind == 0) {
+      return true;
+    }
+    return isCanonicalIntKindSlice(s, bodyStart, bodyEnd, kind);
+  }
+
+  let span = bodyEnd - bodyStart + 1;
+  var cur = new FixedArray<i32>(span, 0);
+  var next = new FixedArray<i32>(span, 0);
+  cur[0] = 1;
+
+  var h = 0;
+  while (h < k - 1) {
+    let kind = holeKinds[h];
+    let sep = texts[h + 1];
+    let sepLen = sep.length;
+
+    // Clear `next`.
+    var ci = 0;
+    while (ci < span) {
+      next[ci] = 0;
+      ci += 1;
+    }
+
+    var anyReachable = false;
+    if (kind == 0) {
+      // Plain String hole: only the earliest reachable offset matters.
+      var earliest = -1;
+      var p = 0;
+      while (p < span) {
+        if (cur[p] != 0) {
+          earliest = p;
+          break;
+        }
+        p += 1;
+      }
+      if (earliest < 0) {
+        return false;
+      }
+      if (sepLen == 0) {
+        var q = earliest;
+        while (q < span) {
+          if (s.$isValidSplit(bodyStart + q)) {
+            next[q] = 1;
+            anyReachable = true;
+          }
+          q += 1;
+        }
+      } else {
+        var q = earliest;
+        while (bodyStart + q + sepLen <= bodyEnd) {
+          if (sep.regionEqualsBytes(s, bodyStart + q, bodyStart + q + sepLen)) {
+            next[q + sepLen] = 1;
+            anyReachable = true;
+          }
+          q += 1;
+        }
+      }
+    } else {
+      // Integer hole: bounded length scan per reachable start offset.
+      let maxD = maxDigitsForKind(kind);
+      var p = 0;
+      while (p < span) {
+        if (cur[p] != 0) {
+          var dLen = 1;
+          while (dLen <= maxD && p + dLen + sepLen < span) {
+            let intStart = bodyStart + p;
+            let intEnd = intStart + dLen;
+            if ((sepLen == 0 || sep.regionEqualsBytes(s, intEnd, intEnd + sepLen)) &&
+                isCanonicalIntKindSlice(s, intStart, intEnd, kind)) {
+              next[p + dLen + sepLen] = 1;
+              anyReachable = true;
+            }
+            dLen += 1;
+          }
+        }
+        p += 1;
+      }
+    }
+
+    if (!anyReachable) {
+      return false;
+    }
+    let tmp = cur;
+    cur = next;
+    next = tmp;
+    h += 1;
+  }
+
+  // Final hole `k - 1` consumes [bodyStart + p .. bodyEnd).
+  let lastKind = holeKinds[k - 1];
+  if (lastKind == 0) {
+    var p = 0;
+    while (p < span) {
+      if (cur[p] != 0) {
+        return true;
+      }
+      p += 1;
+    }
+    return false;
+  }
+  let maxD = maxDigitsForKind(lastKind);
+  var minP = span - 1 - maxD;
+  if (minP < 0) {
+    minP = 0;
+  }
+  var p = minP;
+  while (p < span - 1) {
+    if (cur[p] != 0 && isCanonicalIntKindSlice(s, bodyStart + p, bodyEnd, lastKind)) {
+      return true;
+    }
+    p += 1;
+  }
+  return false;
+}

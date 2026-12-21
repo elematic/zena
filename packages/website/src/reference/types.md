@@ -409,6 +409,24 @@ let {url, timeout = 5000} = opts;
 let effectiveTimeout = opts.timeout ?? 5000;
 ```
 
+## Template literal types
+
+Template literal types constrain `String` values to patterns built from fixed
+text segments and typed `${...}` holes (for example ``type AbsolutePath = `/${String}` ``
+or ``type Route = `${'GET' | 'POST'} /${String}` ``). They erase to `String` at
+runtime with zero wrapper allocation and share generic specializations with
+`String`.
+
+Holes accept `String`, string literal types, nested template literal types,
+integer types (`i8`..`i64`, `u8`..`u64`), integer/boolean/`null` literal types,
+`boolean`, string-backed and integer-backed enums, structural `where`
+refinements over interpolable types, unions (distributed up to 256 members), and
+type parameters constrained to an interpolable type. Untagged template literal
+expressions and string `+` concatenation synthesize template literal types;
+`is`, `as`, and `match` run exact matchers at runtime (`as` throws
+`ContractError` on failure), and `startsWith`/`endsWith`/`contains` narrow
+strings in control flow.
+
 ## Built-in type operators
 
 Type operators are generic intrinsic type aliases evaluated directly by the

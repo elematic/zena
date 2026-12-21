@@ -1,0 +1,111 @@
+// @mode: check
+
+// Expression synthesis, `+` concatenation, `let` vs `var` widening,
+// array literal widening, and generic type inference widening.
+
+import { Box } from 'zena:core';
+
+enum HttpMethod {
+  Get = 'GET',
+  Post = 'POST',
+}
+
+type AbsolutePath = `/${String}`;
+type Route = `${HttpMethod} /${String}`;
+distinct type DistinctPath = `/${String}`;
+
+function openAbsolute(p: AbsolutePath): void {}
+function dispatch(r: Route): void {}
+
+function makeRoute(method: HttpMethod, name: String): Route {
+  return `${method} /${name}`;
+}
+
+function buildPath(dir: String, file: String): `/${String}/${String}` {
+  return `/${dir}/${file}`;
+}
+
+function usrPath(name: String): `/usr/${String}` {
+  let p = '/usr/' + name;
+  return p;
+}
+
+function withExt(base: AbsolutePath): `/${String}.zena` {
+  return base + '.zena';
+}
+
+// Bare string literal keeps type String (not assignable to AbsolutePath without context).
+function testBareLiteral(): void {
+  let s = '/usr/';
+  openAbsolute(s); // @error: Type mismatch
+  let ctxOk: AbsolutePath = '/usr/bin';
+  openAbsolute(ctxOk);
+  openAbsolute('/etc/hosts');
+  openAbsolute('relative'); // @error: Type mismatch
+}
+
+// Non-interpolable expression falls back to String for that hole.
+function testNonInterpolableFallback(x: f64): `val=${String}` {
+  return `val=${x}`;
+}
+
+// `let` vs unannotated `var` widening + initial flow tracking.
+function testVarWidening(name: String, fallback: String, dp: DistinctPath): void {
+  let p = '/usr/' + name;
+  openAbsolute(p);
+
+  var q = '/usr/' + name;
+  openAbsolute(q);
+  q = fallback;
+  openAbsolute(q); // @error: Type mismatch
+
+  var locked: AbsolutePath = '/usr/' + name;
+  locked = fallback; // @error: Type mismatch
+
+  // distinct template literal types never widen on unannotated `var`.
+  var d = dp;
+  d = fallback; // @error: Type mismatch
+}
+
+// Array literals widen template literal elements unless contextually expected.
+function testArrayWidening(a: String, b: String): void {
+  let xs = [`/${a}`, `/${b}`];
+  let asStrs: ImmutableArray<String> = xs;
+  let badPaths: ImmutableArray<AbsolutePath> = xs; // @error: Type mismatch
+  let okPaths: ImmutableArray<AbsolutePath> = ['/a', '/b'];
+  let okTplPaths: ImmutableArray<AbsolutePath> = [`/${a}`, `/${b}`];
+}
+
+// Generic type inference widening (Rule 1 & Rule 2).
+function same<T>(a: T, b: T): boolean {
+  return true;
+}
+
+function logAbs<T extends AbsolutePath>(p: T): T {
+  return p;
+}
+
+function makeSome<T>(v: T): Option<T> {
+  return (true, v);
+}
+
+function testGenericInference(name: String, expected: String, dp: DistinctPath): void {
+  // Rule 1: mixed template + String -> String; incomparable templates -> String.
+  same('/usr/' + name, expected);
+  same('/usr/' + name, '/var/' + name);
+
+  // Rule 2: unconstrained single-argument inference widens anonymous template to String.
+  let b1 = new Box(`user:${name}`);
+  let bStr: Box<String> = b1;
+  let o1 = makeSome(`/${name}`);
+  let oStr: Option<String> = o1;
+
+  // Rule 2 exceptions:
+  // (a) contextual expected type supplies it
+  let o2: Option<AbsolutePath> = makeSome(`/${name}`);
+  let b2: Box<AbsolutePath> = new Box(`/usr/${name}`);
+  // (b) constrained type parameter keeps template literal type
+  let logged: `/usr/${String}` = logAbs(`/usr/${name}`);
+  // (c) distinct template literal type is preserved
+  let bDist: Box<DistinctPath> = new Box(dp);
+}

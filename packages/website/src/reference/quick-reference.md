@@ -1374,6 +1374,34 @@ let mode: Mode = 'read';
 let level: Level = 2;
 ```
 
+### Template Literal Types
+
+Template literal types match strings by alternating literal text and typed
+`${...}` holes, erasing to `String` at runtime.
+
+```zena
+type AbsolutePath = `/${String}`;
+type Route = `${'GET' | 'POST'} /${String}`;
+type Version = `v${u32}.${u32}`;
+
+let p = '/usr/' + name;         // `/usr/${String}` (subtype of AbsolutePath)
+var q = '/usr/' + name;         // assignable type String; initial flow `/usr/${String}`
+let checked = raw as Route;     // throws ContractError on mismatch
+if (raw.startsWith('/') && raw.endsWith('.zena')) {
+  // raw narrowed to `/${String}.zena`
+}
+```
+
+- Holes accept `String`, string/integer/boolean/`null` literals, `boolean`,
+  integer types (`i8`..`i64`, `u8`..`u64`), enums, structural `where`
+  refinements over interpolable types, unions (up to 256 members), and
+  constrained type parameters.
+- `is`, `as`, and `match` patterns (``case `/${String}` as path:``) run exact
+  existential matchers; `as` requires a `String` subtype and throws
+  `ContractError` on failure.
+- Compose with `where`, `distinct`, and `opaque`, and follow
+  `--host-refinements` (`refuse`, `check`, `trust`) at host boundaries.
+
 ### Function Types
 
 ```zena

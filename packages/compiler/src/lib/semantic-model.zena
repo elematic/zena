@@ -1557,6 +1557,32 @@ export final class SemanticModel {
   }
 
   /**
+   * For a cast (`s as T`), type test (`s is T`), or match pattern whose target
+   * requires a runtime template-literal / string-pattern check: the target
+   * type (`TemplateLiteralType`, `StringLiteralType`, string-pattern `UnionType`,
+   * or `TypeAliasType` wrapping one) recorded by the checker for reachability
+   * and IR lowering.
+   */
+  #templateChecks = new NodeMap<Type>();
+
+  setTemplateCheck(node: Node, target: Type): void {
+    this.#templateChecks[node] = target;
+  }
+
+  templateCheckOf(node: Node): Type | null {
+    if (let (true, target) = this.#templateChecks.get(node)) {
+      return target;
+    }
+    let owner = this.index?.ownerOfNode(node.id);
+    if (owner != null && owner != this) {
+      if (let (true, target) = owner.#templateChecks.get(node)) {
+        return target;
+      }
+    }
+    return null;
+  }
+
+  /**
    * The refinement type of an operand of a built-in operation. The
    * checker gives such an operand's node the type before `where`
    * (`checkOperand`), which is what lowering picks an instruction

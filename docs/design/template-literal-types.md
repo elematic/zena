@@ -1,6 +1,6 @@
 # Template Literal Types
 
-Status: **Proposed.** Not built.
+Status: **Implemented.**
 
 A template literal type describes a set of `String` values by alternating
 fixed text with typed holes:

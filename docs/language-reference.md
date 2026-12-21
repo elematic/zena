@@ -1262,6 +1262,59 @@ equals(true, false);  // T = boolean (widened from conflicting true and false)
   explicitly annotated).
 - Literal types enable precise API contracts and exhaustive pattern matching.
 
+### Template Literal Types
+
+A **template literal type** describes a set of `String` values by alternating
+fixed text with typed `${...}` holes. Values of a template literal type erase to
+`String` at runtime with no wrapper allocation and share generic specializations
+with `String`.
+
+```zena
+type AbsolutePath = `/${String}`;
+type ZenaFile = `/${String}.zena`;
+type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE';
+type Route = `${HttpMethod} /${String}`;
+type Version = `v${u32}.${u32}`;
+```
+
+- **Interpolable holes**: `String`, string literal types, template literal
+  types, integer types (`i8`..`i64`, `u8`..`u64`) and integer literal types,
+  `boolean` / `true` / `false`, `null`, string-backed and integer-backed enums,
+  structural `where` refinements over interpolable types, unions of interpolable
+  types (distributed up to 256 members), and type parameters constrained to an
+  interpolable type. Floating-point types, `BigInt`, classes, interfaces,
+  records, tuples, arrays, functions, `void`, `anyref`, `v128`, non-enum
+  `distinct`/`opaque` types, and unconstrained type parameters are rejected in
+  holes.
+- **Canonical normalization**: A template with no holes (`` `hello` ``)
+  normalizes to the string literal type `'hello'`. A `never` hole collapses the
+  type to `never`. Bare `` `${String}` `` collapses to `String`, nested
+  templates flatten, adjacent literals merge, and adjacent plain `String` holes
+  merge.
+- **Expression synthesis and widening**: Untagged template literal expressions
+  and string `+` concatenation (when either operand is a string literal, string
+  literal type, or template literal type) synthesize template literal types.
+  `let` bindings keep the synthesized type; unannotated `var` bindings widen
+  their assignable type to `String` while tracking the initial template type
+  until reassignment. Array literals and unconstrained generic type parameters
+  widen anonymous template literal types to `String` unless a contextual type,
+  type-parameter constraint, or `distinct`/`opaque` barrier preserves them.
+- **Runtime checks (`is`, `as`, `match`)**: Every template literal type and
+  string-pattern union is checkable at runtime via exact existential matching.
+  `x is T` tests `String`, `String?`, `anyref`, and reference unions. `x as T`
+  requires a `String` subtype and throws `ContractError` on failure; string
+  literals in `as` are checked at compile time. `match` supports
+  ``case `/${String}`:`` and ``case `/${String}` as path:`` patterns.
+- **Narrowing and composition**: `s.startsWith('p')`, `s.endsWith('q')`,
+  `s.contains('m')`, `s == 'lit'`, `s != 'lit'`, `!s.isEmpty`, and
+  `s.utf8.length >= N` narrow strings into template literal types, accounting
+  for prefix/suffix overlap (for example, `s.startsWith('/') && s.endsWith('/')`
+  narrows to ``'/' | `/${String}/` ``). Template literal types compose with
+  `where`, `distinct`, and `opaque`, follow `--host-refinements` at host
+  boundaries, and supply length (`utf8.length`, `utf16.length`,
+  `codePoints.count()`, `graphemes.count() >= 1`), `!isEmpty`, and
+  prefix/suffix/substring facts to value analysis and the static verifier.
+
 ## 3. Variables
 
 Variables are declared using `let` or `var`.

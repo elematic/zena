@@ -1,0 +1,763 @@
+/**
+ * Runtime matching and check lowering for template literal types and
+ * string-pattern unions (docs/design/template-literal-types.md §"Run-time
+ * checks (`is` and `as`) and sound matching").
+ *
+ * Selects the cheapest exact matcher for each pattern shape:
+ *   1. Exact literal (`k == 0`): `String.==`.
+ *   2. Single plain `String` hole: `startsWith`, `endsWith`, or
+ *      `$templateMatchPrefixSuffix` (non-overlapping length check).
+ *   3. Single interior literal (`${String}m${String}`): `String.contains`.
+ *   4. Multiple plain `String` holes: `$templateMatchStrings` (O(|s|), 0 alloc).
+ *   5. Single integer hole: prefix/suffix check + `isCanonical<Int>Slice`.
+ *   6. Trailing integer hole (`p${String}sep${Int}q`): `$templateMatchTrailingInt`
+ *      (O(1) backward scan, 0 alloc).
+ *   7. General `String` + integer holes: `$templateMatchPattern` (O(k * |s|) DP).
+ *   8. Single or multi-hole patterns with `where` refinement holes: inline
+ *      predicate evaluation / forward DP in ZIR calling `lowerRefinementTest`.
+ *   9. String-pattern unions: short-circuit disjunction over arms.
+ */
+import { growable } from 'zena:core';
+import { AsExpression, ContractClause, ContractKind, ContractMode, StringLiteral } from '../../ast.zena';
+import {
+  ClassType, I16Type, I32Type, I64Type, I8Type, StringLiteralType,
+  TemplateLiteralType, Type, TypeAliasType, U16Type, U32Type, U64Type, U8Type,
+  UnionType, isIntegerType, refinementBase, refinementConditions,
+  typeContainsTypeParameter, unwrapAliases
+} from '../../types.zena';
+import { isPlainStringType, underlyingStringPattern } from '../../checker/template-literals.zena';
+import { TemplateAbandon } from './template.zena';
+import {
+  ValType, ValTypeI32, ValTypeI64, ValTypeRef, ValTypeRefNull
+} from '../wasm.zena';
+import {
+  WasmArray, WasmFunction, WasmStruct, asWasmArray, asWasmStruct, isValSubtype
+} from '../wasm-module.zena';
+import { getClassKey, getClassMethodKey } from '../codegen-utils.zena';
+import { substituteTypeParamsInFunctionContext } from '../type-mapping.zena';
+import { IrClauseCheck, IrOp, IrRefFunc, IrRefType } from './ir.zena';
+import { lowerRefinementTest } from './contracts.zena';
+import {
+  LoweringContext, noValues, oneValue, twoValues
+} from './lowering-context.zena';
+import { lowerStringLiteral } from './templates.zena';
+
+/** Integer hole kind code shared with `packages/stdlib/zena/core/template-match.zena`. */
+export function templateIntHoleKind(t: Type): i32 {
+  return match (t) {
+    case I8Type: 1
+    case U8Type: 2
+    case I16Type: 3
+    case U16Type: 4
+    case I32Type: 5
+    case U32Type: 6
+    case I64Type: 7
+    case U64Type: 8
+    case _: 0
+  };
+}
+
+/** Exact canonical slice helper name in `zena:core` for integer type `t`. */
+export function canonicalIntSliceHelperName(t: Type): String {
+  return match (t) {
+    case I8Type: 'isCanonicalI8Slice'
+    case U8Type: 'isCanonicalU8Slice'
+    case I16Type: 'isCanonicalI16Slice'
+    case U16Type: 'isCanonicalU16Slice'
+    case I32Type: 'isCanonicalI32Slice'
+    case U32Type: 'isCanonicalU32Slice'
+    case I64Type: 'isCanonicalI64Slice'
+    case U64Type: 'isCanonicalU64Slice'
+    case _: ''
+  };
+}
+
+function maxIntHoleDigits(t: Type): i32 {
+  return match (t) {
+    case U8Type: 3
+    case I8Type: 4
+    case U16Type: 5
+    case I16Type: 6
+    case U32Type: 10
+    case I32Type: 11
+    case U64Type: 20
+    case I64Type: 20
+    case _: 0
+  };
+}
+
+function stringStructOf(cx: LoweringContext) {
+  let sc = cx.wasm.stringClass;
+  if (sc == null) {
+    cx.fail('template pattern: String class missing');
+  }
+  let info = if (let (true, i) = cx.wasm.classInfos.get(getClassKey(sc))) i else null;
+  if (info == null) {
+    cx.fail('template pattern: String struct missing');
+  }
+  return info.structType;
+}
+
+function stringMethodOf(cx: LoweringContext, methodName: String) {
+  let sc = cx.wasm.stringClass;
+  if (sc == null) {
+    cx.fail('template pattern: String class missing');
+  }
+  let key = getClassMethodKey(getClassKey(sc), methodName);
+  let fn = if (let (true, m) = cx.wasm.classMethodMap.get(key)) m else null;
+  if (fn == null) {
+    cx.fail(`template pattern: String.${methodName} was not reached`);
+  }
+  return fn;
+}
+
+function coreHelperOf(cx: LoweringContext, name: String) {
+  let fn = cx.wasm.getStdlibFunc('core', name);
+  if (fn == null) {
+    cx.fail(`template pattern: core.${name} was not reached`);
+  }
+  return fn;
+}
+
+function callStringMethod(cx: LoweringContext, methodName: String, args: GrowableArray<i32>) {
+  let fn = stringMethodOf(cx, methodName);
+  let sig = fn.signature;
+  let coerced = new Array<i32>(args.length);
+  for (var i = 0; i < args.length; i += 1) {
+    coerced.push(cx.coerceTo(args[i], sig.params[i]));
+  }
+  return cx.b.callFunc(cx.b.addRef(new IrRefFunc(fn)), coerced, sig.returns[0]);
+}
+
+function callCoreHelper(cx: LoweringContext, name: String, args: GrowableArray<i32>) {
+  let fn = coreHelperOf(cx, name);
+  let sig = fn.signature;
+  let coerced = new Array<i32>(args.length);
+  for (var i = 0; i < args.length; i += 1) {
+    coerced.push(cx.coerceTo(args[i], sig.params[i]));
+  }
+  return cx.b.callFunc(cx.b.addRef(new IrRefFunc(fn)), coerced, sig.returns[0]);
+}
+
+function stringLengthOf(cx: LoweringContext, s: i32) {
+  return callStringMethod(cx, 'get#length', oneValue(s));
+}
+
+function stringLitVal(cx: LoweringContext, text: String) {
+  return lowerStringLiteral(cx, new StringLiteral(text, null));
+}
+
+function makeFixedStringArray(cx: LoweringContext, texts: Array<String>, targetParamVt: ValType) {
+  let arrType = asWasmArray(targetParamVt);
+  if (arrType == null) {
+    cx.fail('template pattern: FixedArray<String> param not array');
+  }
+  let elemVt = arrType.elementType;
+  let vals = new Array<i32>(texts.length);
+  for (let t in texts) {
+    vals.push(cx.coerceTo(stringLitVal(cx, t), elemVt));
+  }
+  return cx.b.emit(
+    IrOp.array_new_fixed,
+    new ValTypeRef(arrType) as ValType,
+    cx.b.pushArgList(vals),
+    cx.b.addRef(new IrRefType(arrType))
+  );
+}
+
+function makeFixedI32Array(cx: LoweringContext, nums: Array<i32>, targetParamVt: ValType) {
+  let arrType = asWasmArray(targetParamVt);
+  if (arrType == null) {
+    cx.fail('template pattern: FixedArray<i32> param not array');
+  }
+  let i32Vt = new ValTypeI32() as ValType;
+  let vals = new Array<i32>(nums.length);
+  for (let n in nums) {
+    vals.push(cx.b.constI32(n, i32Vt));
+  }
+  return cx.b.emit(
+    IrOp.array_new_fixed,
+    new ValTypeRef(arrType) as ValType,
+    cx.b.pushArgList(vals),
+    cx.b.addRef(new IrRefType(arrType))
+  );
+}
+
+/**
+ * Emits a boolean (`i32` 0/1) test of `value` against a template literal type
+ * or string-pattern union `rawTarget`.
+ *
+ * When `value` may be null or a non-`String` reference (`String?`, `anyref`,
+ * reference union), emits `ref.test (ref $String)` first, returning `0` on
+ * failure and downcasting to `(ref $String)` before matching the pattern.
+ */
+export function lowerTemplatePatternTest(
+  cx: LoweringContext,
+  value: i32,
+  rawTarget: Type
+): i32 {
+  if (cx.b.recorder != null && typeContainsTypeParameter(rawTarget)) {
+    throw new TemplateAbandon('template literal pattern');
+  }
+  let target = substituteTypeParamsInFunctionContext(cx.wasm, cx.func, rawTarget);
+  let pattern = underlyingStringPattern(target) ?? unwrapAliases(target);
+  let i32Vt = new ValTypeI32() as ValType;
+  let strStruct = stringStructOf(cx);
+  let nonNullStrVt = new ValTypeRef(strStruct) as ValType;
+  let valVt = cx.valueTypeOf(value);
+
+  // If value is already guaranteed to be a non-null $String, test directly.
+  // Check `valVt is ValTypeRef` explicitly because `isValSubtype` treats
+  // `ValTypeRefNull` as equal to `ValTypeRef`.
+  if (valVt is ValTypeRef && isValSubtype(valVt, nonNullStrVt)) {
+    return matchNonNullString(cx, value, pattern);
+  }
+
+  // Otherwise test `ref.test (ref $String)` first.
+  let isStr = cx.b.emit(IrOp.ref_test, i32Vt, value, cx.b.internType(nonNullStrVt));
+  let matchB = cx.b.newBlock();
+  let doneB = cx.b.newBlock();
+  let resParam = cx.b.blockParam(doneB, i32Vt);
+  cx.b.brIf(isStr, matchB, noValues(), doneB, oneValue(cx.b.constI32(0, i32Vt)));
+
+  cx.b.switchTo(matchB);
+  let casted = cx.b.emit(IrOp.ref_cast, nonNullStrVt, value, cx.b.internType(nonNullStrVt));
+  let ans = matchNonNullString(cx, casted, pattern);
+  if (cx.reachable) {
+    cx.b.br(doneB, oneValue(ans));
+  }
+
+  cx.b.switchTo(doneB);
+  cx.reachable = true;
+  return resParam;
+}
+
+/**
+ * Emits a runtime check of non-null `String` `value` against `rawTarget`,
+ * calling `$contractFailed(message)` and trapping with `unreachable` on
+ * failure.
+ */
+export function lowerTemplatePatternCheck(
+  cx: LoweringContext,
+  value: i32,
+  rawTarget: Type,
+  message: String,
+  cast: AsExpression | null = null
+): void {
+  if (!cx.reachable) { return; }
+  let first = cx.b.body.instCount();
+  let cond = lowerTemplatePatternTest(cx, value, rawTarget);
+  if (!cx.reachable) { return; }
+  let holdsB = cx.b.newBlock();
+  let failB = cx.b.newBlock();
+  cx.b.brIf(cond, holdsB, noValues(), failB, noValues());
+  let {sources} = cx.b.body;
+  if (cast != null && sources != null) {
+    let synth = new ContractClause(
+      ContractKind.Where,
+      cast,
+      ContractMode.Checked,
+      message,
+      cast.loc
+    );
+    sources.clauses.push(new IrClauseCheck(
+      synth,
+      first,
+      cond,
+      cx.b.body.instCount() - 1,
+      holdsB,
+      -1,
+      cast
+    ));
+  }
+
+  cx.b.switchTo(failB);
+  let failed = coreHelperOf(cx, '$contractFailed');
+  let msgVal = stringLitVal(cx, message);
+  cx.b.callFunc(cx.b.addRef(new IrRefFunc(failed)), oneValue(cx.coerceTo(msgVal, failed.signature.params[0])), null);
+  cx.b.unreachable();
+
+  cx.b.switchTo(holdsB);
+}
+
+/** Match a guaranteed non-null `(ref $String)` `s` against normalized `pattern`. */
+function matchNonNullString(cx: LoweringContext, s: i32, pattern: Type): i32 {
+  let i32Vt = new ValTypeI32() as ValType;
+  let u = underlyingStringPattern(pattern) ?? unwrapAliases(pattern);
+  if (u is StringLiteralType) {
+    let lit = stringLitVal(cx, u.value);
+    return callStringMethod(cx, '==', twoValues(s, lit));
+  }
+  if (u is UnionType) {
+    let arms = u.types;
+    if (arms.length == 0) {
+      return cx.b.constI32(0, i32Vt);
+    }
+    if (arms.length == 1) {
+      return matchNonNullString(cx, s, arms[0]);
+    }
+    let doneB = cx.b.newBlock();
+    let result = cx.b.blockParam(doneB, i32Vt);
+    for (var i = 0; i < arms.length; i += 1) {
+      let armOk = matchNonNullString(cx, s, arms[i]);
+      if (!cx.reachable) { break; }
+      if (i == arms.length - 1) {
+        cx.b.br(doneB, oneValue(armOk));
+      } else {
+        let nextB = cx.b.newBlock();
+        cx.b.brIf(armOk, doneB, oneValue(cx.b.constI32(1, i32Vt)), nextB, noValues());
+        cx.b.switchTo(nextB);
+      }
+    }
+    cx.b.switchTo(doneB);
+    cx.reachable = true;
+    return result;
+  }
+  if (u is TemplateLiteralType) {
+    return matchTemplate(cx, s, u);
+  }
+  // Plain String (e.g., a generic type parameter substituted with String).
+  if (isPlainStringType(u)) {
+    return cx.b.constI32(1, i32Vt);
+  }
+  cx.fail('template pattern: unexpected target type');
+  return cx.b.constI32(0, i32Vt);
+}
+
+function matchTemplate(cx: LoweringContext, s: i32, tpl: TemplateLiteralType): i32 {
+  let i32Vt = new ValTypeI32() as ValType;
+  let texts = tpl.texts;
+  let holes = tpl.types;
+  let k = holes.length;
+  if (k == 0) {
+    return callStringMethod(cx, '==', twoValues(s, stringLitVal(cx, texts[0])));
+  }
+
+  var hasRefinementHole = false;
+  var allPlainString = true;
+  for (let h in holes) {
+    if (!isPlainStringType(h)) {
+      allPlainString = false;
+    }
+    if (h is TypeAliasType && h.isStructuralRefinement) {
+      hasRefinementHole = true;
+    }
+  }
+
+  // Shape 1-3: all plain `String` holes.
+  if (allPlainString) {
+    if (k == 1) {
+      let p = texts[0];
+      let q = texts[1];
+      if (p.length == 0 && q.length == 0) {
+        return cx.b.constI32(1, i32Vt);
+      }
+      if (q.length == 0) {
+        return callStringMethod(cx, 'startsWith', twoValues(s, stringLitVal(cx, p)));
+      }
+      if (p.length == 0) {
+        return callStringMethod(cx, 'endsWith', twoValues(s, stringLitVal(cx, q)));
+      }
+      return callCoreHelper(cx, '$templateMatchPrefixSuffix',
+          growable<i32>([s, stringLitVal(cx, p), stringLitVal(cx, q)]));
+    }
+    if (k == 2 && texts[0].length == 0 && texts[2].length == 0) {
+      return callStringMethod(cx, 'contains', twoValues(s, stringLitVal(cx, texts[1])));
+    }
+    let fn = coreHelperOf(cx, '$templateMatchStrings');
+    let arrVal = makeFixedStringArray(cx, texts, fn.signature.params[1]);
+    return callCoreHelper(cx, '$templateMatchStrings', twoValues(s, arrVal));
+  }
+
+  // Shape 4-6: `String` and fixed-width integer holes (no `where` refinements).
+  if (!hasRefinementHole) {
+    if (k == 1 && isIntegerType(holes[0])) {
+      return matchSingleIntHole(cx, s, texts[0], texts[1], holes[0]);
+    }
+    if (k == 2 && isPlainStringType(holes[0]) && isIntegerType(holes[1])) {
+      let kind = templateIntHoleKind(holes[1]);
+      return callCoreHelper(cx, '$templateMatchTrailingInt', growable<i32>([
+        s,
+        stringLitVal(cx, texts[0]),
+        stringLitVal(cx, texts[1]),
+        stringLitVal(cx, texts[2]),
+        cx.b.constI32(kind, i32Vt)
+      ]));
+    }
+    let fn = coreHelperOf(cx, '$templateMatchPattern');
+    let textsArr = makeFixedStringArray(cx, texts, fn.signature.params[1]);
+    let kinds = new Array<i32>(k);
+    for (let h in holes) {
+      kinds.push(if (isPlainStringType(h)) 0 else templateIntHoleKind(h));
+    }
+    let kindsArr = makeFixedI32Array(cx, kinds, fn.signature.params[2]);
+    return callCoreHelper(cx, '$templateMatchPattern', growable<i32>([s, textsArr, kindsArr]));
+  }
+
+  // Shape 7: contains one or more structural `where` refinement holes.
+  return matchTemplateWithRefinementHoles(cx, s, texts, holes);
+}
+
+/** Fast path for `` `p${Int}q` ``: zero allocation. */
+function matchSingleIntHole(
+  cx: LoweringContext,
+  s: i32,
+  p: String,
+  q: String,
+  intType: Type
+): i32 {
+  let i32Vt = new ValTypeI32() as ValType;
+  let helper = canonicalIntSliceHelperName(intType);
+  if (p.length == 0 && q.length == 0) {
+    let sLen = stringLengthOf(cx, s);
+    return callCoreHelper(cx, helper, growable<i32>([s, cx.b.constI32(0, i32Vt), sLen]));
+  }
+  let pVal = stringLitVal(cx, p);
+  let qVal = stringLitVal(cx, q);
+  let pLen = stringLengthOf(cx, pVal);
+  let qLen = stringLengthOf(cx, qVal);
+  let sLen = stringLengthOf(cx, s);
+
+  let okB = cx.b.newBlock();
+  let doneB = cx.b.newBlock();
+  let resParam = cx.b.blockParam(doneB, i32Vt);
+  let outerOk = checkOuterAffixes(cx, s, p, q, pVal, qVal, sLen, pLen, qLen);
+  cx.b.brIf(outerOk, okB, noValues(), doneB, oneValue(cx.b.constI32(0, i32Vt)));
+
+  cx.b.switchTo(okB);
+  let bodyEnd = cx.b.binary(IrOp.i32_sub, i32Vt, sLen, qLen);
+  let intOk = callCoreHelper(cx, helper, growable<i32>([s, pLen, bodyEnd]));
+  cx.b.br(doneB, oneValue(intOk));
+
+  cx.b.switchTo(doneB);
+  cx.reachable = true;
+  return resParam;
+}
+
+/** Check non-overlapping outer prefix `p` and suffix `q`. */
+function checkOuterAffixes(
+  cx: LoweringContext,
+  s: i32,
+  p: String,
+  q: String,
+  pVal: i32,
+  qVal: i32,
+  sLen: i32,
+  pLen: i32,
+  qLen: i32
+): i32 {
+  let i32Vt = new ValTypeI32() as ValType;
+  if (p.length == 0 && q.length == 0) {
+    return cx.b.constI32(1, i32Vt);
+  }
+  if (q.length == 0) {
+    return callStringMethod(cx, 'startsWith', twoValues(s, pVal));
+  }
+  if (p.length == 0) {
+    return callStringMethod(cx, 'endsWith', twoValues(s, qVal));
+  }
+  return callCoreHelper(cx, '$templateMatchPrefixSuffix', growable<i32>([s, pVal, qVal]));
+}
+
+/**
+ * Tests whether `s[start..end)` satisfies a single hole `hole` (plain String,
+ * fixed-width int, or structural `where` refinement over String/template/int).
+ */
+function matchSliceAgainstHole(
+  cx: LoweringContext,
+  s: i32,
+  start: i32,
+  end: i32,
+  hole: Type
+) {
+  let i32Vt = new ValTypeI32() as ValType;
+  if (isPlainStringType(hole)) {
+    return cx.b.constI32(1, i32Vt);
+  }
+  if (isIntegerType(hole)) {
+    let helper = canonicalIntSliceHelperName(hole);
+    return callCoreHelper(cx, helper, growable<i32>([s, start, end]));
+  }
+  if (hole is TypeAliasType && hole.isStructuralRefinement) {
+    let clauses = refinementConditions(hole);
+    let base = unwrapAliases(refinementBase(hole));
+    if (isIntegerType(base)) {
+      let helper = canonicalIntSliceHelperName(base);
+      let syntaxOk = callCoreHelper(cx, helper, growable<i32>([s, start, end]));
+      let predB = cx.b.newBlock();
+      let doneB = cx.b.newBlock();
+      let resParam = cx.b.blockParam(doneB, i32Vt);
+      cx.b.brIf(syntaxOk, predB, noValues(), doneB, oneValue(cx.b.constI32(0, i32Vt)));
+
+      cx.b.switchTo(predB);
+      let is64 = base is I64Type || base is U64Type;
+      let parsed = callCoreHelper(
+        cx,
+        if (is64) '$parseCanonicalIntSliceI64' else '$parseCanonicalIntSliceI32',
+        growable<i32>([s, start, end])
+      );
+      let predOk = lowerRefinementTest(cx, clauses, parsed);
+      if (cx.reachable) {
+        cx.b.br(doneB, oneValue(predOk));
+      }
+      cx.b.switchTo(doneB);
+      cx.reachable = true;
+      return resParam;
+    }
+    // String or TemplateLiteralType base.
+    let sub = callStringMethod(cx, 'sliceBytes', growable<i32>([s, start, end]));
+    if (base is TemplateLiteralType) {
+      let innerOk = matchTemplate(cx, sub, base);
+      let predB = cx.b.newBlock();
+      let doneB = cx.b.newBlock();
+      let resParam = cx.b.blockParam(doneB, i32Vt);
+      cx.b.brIf(innerOk, predB, noValues(), doneB, oneValue(cx.b.constI32(0, i32Vt)));
+
+      cx.b.switchTo(predB);
+      let predOk = lowerRefinementTest(cx, clauses, sub);
+      if (cx.reachable) {
+        cx.b.br(doneB, oneValue(predOk));
+      }
+      cx.b.switchTo(doneB);
+      cx.reachable = true;
+      return resParam;
+    }
+    return lowerRefinementTest(cx, clauses, sub);
+  }
+  return cx.b.constI32(0, i32Vt);
+}
+
+/**
+ * Lowers a template literal pattern containing one or more structural `where`
+ * refinement holes:
+ * - Single hole (`k == 1`): direct inline slice/parse + `lowerRefinementTest`
+ *   with zero DP array allocation.
+ * - Multi-hole (`k > 1`): forward DP in ZIR over byte positions `[bodyStart..bodyEnd]`.
+ */
+function matchTemplateWithRefinementHoles(
+  cx: LoweringContext,
+  s: i32,
+  texts: Array<String>,
+  holes: Array<Type>
+): i32 {
+  let i32Vt = new ValTypeI32() as ValType;
+  let k = holes.length;
+  let p = texts[0];
+  let q = texts[k];
+  let pVal = stringLitVal(cx, p);
+  let qVal = stringLitVal(cx, q);
+  let pLen = stringLengthOf(cx, pVal);
+  let qLen = stringLengthOf(cx, qVal);
+  let sLen = stringLengthOf(cx, s);
+
+  let okB = cx.b.newBlock();
+  let doneB = cx.b.newBlock();
+  let resParam = cx.b.blockParam(doneB, i32Vt);
+  let outerOk = checkOuterAffixes(cx, s, p, q, pVal, qVal, sLen, pLen, qLen);
+  cx.b.brIf(outerOk, okB, noValues(), doneB, oneValue(cx.b.constI32(0, i32Vt)));
+
+  cx.b.switchTo(okB);
+  let bodyStart = pLen;
+  let bodyEnd = cx.b.binary(IrOp.i32_sub, i32Vt, sLen, qLen);
+
+  if (k == 1) {
+    let ans = matchSliceAgainstHole(cx, s, bodyStart, bodyEnd, holes[0]);
+    if (cx.reachable) {
+      cx.b.br(doneB, oneValue(ans));
+    }
+    cx.b.switchTo(doneB);
+    cx.reachable = true;
+    return resParam;
+  }
+
+  // Forward DP over relative offsets 0 .. span-1 where span = bodyEnd - bodyStart + 1.
+  let one = cx.b.constI32(1, i32Vt);
+  let zero = cx.b.constI32(0, i32Vt);
+  let span = cx.b.binary(IrOp.i32_add, i32Vt,
+      cx.b.binary(IrOp.i32_sub, i32Vt, bodyEnd, bodyStart), one);
+  let i32Arr = cx.wasm.getArray(i32Vt, true);
+  let arrRefVt = new ValTypeRef(i32Arr) as ValType;
+  let arrTypeRef = cx.b.addRef(new IrRefType(i32Arr));
+
+  var cur = cx.b.emit(IrOp.array_new, arrRefVt, cx.b.pushExtra(growable<i32>([span, zero])), arrTypeRef);
+  cx.b.emitVoid(IrOp.array_set, cx.b.pushExtra(growable<i32>([cur, zero, one])), -1);
+
+  for (var h = 0; h < k - 1; h += 1) {
+    let hole = holes[h];
+    let sep = texts[h + 1];
+    let sepVal = stringLitVal(cx, sep);
+    let sepLen = stringLengthOf(cx, sepVal);
+    let next = cx.b.emit(IrOp.array_new, arrRefVt, cx.b.pushExtra(growable<i32>([span, zero])), arrTypeRef);
+
+    // Determine whether this hole has a bounded integer width.
+    let intBase: Type | null = if (isIntegerType(hole)) {
+      hole
+    } else if (hole is TypeAliasType && hole.isStructuralRefinement) {
+      let b = unwrapAliases(refinementBase(hole));
+      if (isIntegerType(b)) b else null
+    } else {
+      null
+    };
+
+    // Loop over p in 0 .. span - 1.
+    let pLoop = cx.b.newBlock();
+    let pBody = cx.b.newBlock();
+    let pCheck = cx.b.newBlock();
+    let pStep = cx.b.newBlock();
+    let pAfter = cx.b.newBlock();
+    let pVar = cx.b.blockParam(pLoop, i32Vt);
+    cx.b.br(pLoop, oneValue(zero));
+
+    cx.b.switchTo(pLoop);
+    let pCond = cx.b.binary(IrOp.i32_lt_s, i32Vt, pVar, span);
+    cx.b.brIf(pCond, pCheck, noValues(), pAfter, noValues());
+
+    cx.b.switchTo(pCheck);
+    let curP = cx.b.emit(IrOp.array_get, i32Vt, cur, pVar);
+    cx.b.brIf(curP, pBody, noValues(), pStep, noValues());
+
+    cx.b.switchTo(pBody);
+    let absStart = cx.b.binary(IrOp.i32_add, i32Vt, bodyStart, pVar);
+
+    if (intBase != null) {
+      // Integer or refined-integer hole: scan dLen = 1 .. maxDigits.
+      let maxD = cx.b.constI32(maxIntHoleDigits(intBase), i32Vt);
+      let dLoop = cx.b.newBlock();
+      let dBody = cx.b.newBlock();
+      let dStep = cx.b.newBlock();
+      let dVar = cx.b.blockParam(dLoop, i32Vt);
+      cx.b.br(dLoop, oneValue(one));
+
+      cx.b.switchTo(dLoop);
+      let absEnd = cx.b.binary(IrOp.i32_add, i32Vt, absStart, dVar);
+      let afterSep = cx.b.binary(IrOp.i32_add, i32Vt, absEnd, sepLen);
+      let dInBounds = cx.b.binary(IrOp.i32_and, i32Vt,
+          cx.b.binary(IrOp.i32_le_s, i32Vt, dVar, maxD),
+          cx.b.binary(IrOp.i32_le_s, i32Vt, afterSep, bodyEnd));
+      cx.b.brIf(dInBounds, dBody, noValues(), pStep, noValues());
+
+      cx.b.switchTo(dBody);
+      let sepOk = if (sep.length == 0) {
+        one
+      } else {
+        callStringMethod(cx, 'regionEqualsBytes', growable<i32>([sepVal, s, absEnd, afterSep]))
+      };
+      let dTestHole = cx.b.newBlock();
+      cx.b.brIf(sepOk, dTestHole, noValues(), dStep, noValues());
+
+      cx.b.switchTo(dTestHole);
+      let holeOk = matchSliceAgainstHole(cx, s, absStart, absEnd, hole);
+      if (cx.reachable) {
+        let dMark = cx.b.newBlock();
+        cx.b.brIf(holeOk, dMark, noValues(), dStep, noValues());
+        cx.b.switchTo(dMark);
+        let nextRel = cx.b.binary(IrOp.i32_sub, i32Vt, afterSep, bodyStart);
+        cx.b.emitVoid(IrOp.array_set, cx.b.pushExtra(growable<i32>([next, nextRel, one])), -1);
+        cx.b.br(dStep, noValues());
+      }
+
+      cx.b.switchTo(dStep);
+      cx.reachable = true;
+      cx.b.br(dLoop, oneValue(cx.b.binary(IrOp.i32_add, i32Vt, dVar, one)));
+    } else if (sep.length == 0) {
+      // String / refined-String hole with empty separator: scan valid split boundaries.
+      let qLoop = cx.b.newBlock();
+      let qBody = cx.b.newBlock();
+      let qTest = cx.b.newBlock();
+      let qStep = cx.b.newBlock();
+      let qVar = cx.b.blockParam(qLoop, i32Vt);
+      cx.b.br(qLoop, oneValue(pVar));
+
+      cx.b.switchTo(qLoop);
+      let qCond = cx.b.binary(IrOp.i32_lt_s, i32Vt, qVar, span);
+      cx.b.brIf(qCond, qBody, noValues(), pStep, noValues());
+
+      cx.b.switchTo(qBody);
+      let absEnd = cx.b.binary(IrOp.i32_add, i32Vt, bodyStart, qVar);
+      let validSplit = callStringMethod(cx, '$isValidSplit', twoValues(s, absEnd));
+      cx.b.brIf(validSplit, qTest, noValues(), qStep, noValues());
+
+      cx.b.switchTo(qTest);
+      let holeOk = matchSliceAgainstHole(cx, s, absStart, absEnd, hole);
+      if (cx.reachable) {
+        let qMark = cx.b.newBlock();
+        cx.b.brIf(holeOk, qMark, noValues(), qStep, noValues());
+        cx.b.switchTo(qMark);
+        cx.b.emitVoid(IrOp.array_set, cx.b.pushExtra(growable<i32>([next, qVar, one])), -1);
+        cx.b.br(qStep, noValues());
+      }
+
+      cx.b.switchTo(qStep);
+      cx.reachable = true;
+      cx.b.br(qLoop, oneValue(cx.b.binary(IrOp.i32_add, i32Vt, qVar, one)));
+    } else {
+      // String / refined-String hole with non-empty separator: iterate occurrences via $templateFindBytes.
+      let fLoop = cx.b.newBlock();
+      let fFound = cx.b.newBlock();
+      let fNext = cx.b.newBlock();
+      let candVar = cx.b.blockParam(fLoop, i32Vt);
+      cx.b.br(fLoop, oneValue(absStart));
+
+      cx.b.switchTo(fLoop);
+      let found = callCoreHelper(cx, '$templateFindBytes', growable<i32>([s, sepVal, candVar, bodyEnd]));
+      let hasFound = cx.b.binary(IrOp.i32_ge_s, i32Vt, found, zero);
+      cx.b.brIf(hasFound, fFound, noValues(), pStep, noValues());
+
+      cx.b.switchTo(fFound);
+      let holeOk = matchSliceAgainstHole(cx, s, absStart, found, hole);
+      if (cx.reachable) {
+        let fMark = cx.b.newBlock();
+        cx.b.brIf(holeOk, fMark, noValues(), fNext, noValues());
+        cx.b.switchTo(fMark);
+        let nextRel = cx.b.binary(IrOp.i32_sub, i32Vt,
+            cx.b.binary(IrOp.i32_add, i32Vt, found, sepLen), bodyStart);
+        cx.b.emitVoid(IrOp.array_set, cx.b.pushExtra(growable<i32>([next, nextRel, one])), -1);
+        cx.b.br(fNext, noValues());
+      }
+
+      cx.b.switchTo(fNext);
+      cx.reachable = true;
+      cx.b.br(fLoop, oneValue(cx.b.binary(IrOp.i32_add, i32Vt, found, one)));
+    }
+
+    cx.b.switchTo(pStep);
+    cx.reachable = true;
+    cx.b.br(pLoop, oneValue(cx.b.binary(IrOp.i32_add, i32Vt, pVar, one)));
+
+    cx.b.switchTo(pAfter);
+    cx.reachable = true;
+    cur = next;
+  }
+
+  // Final hole `k - 1`: check if any reachable p satisfies holes[k - 1] on [bodyStart + p .. bodyEnd).
+  let lastHole = holes[k - 1];
+  let endLoop = cx.b.newBlock();
+  let endCheck = cx.b.newBlock();
+  let endTest = cx.b.newBlock();
+  let endStep = cx.b.newBlock();
+  let eVar = cx.b.blockParam(endLoop, i32Vt);
+  cx.b.br(endLoop, oneValue(zero));
+
+  cx.b.switchTo(endLoop);
+  let eCond = cx.b.binary(IrOp.i32_lt_s, i32Vt, eVar, span);
+  cx.b.brIf(eCond, endCheck, noValues(), doneB, oneValue(zero));
+
+  cx.b.switchTo(endCheck);
+  let curE = cx.b.emit(IrOp.array_get, i32Vt, cur, eVar);
+  cx.b.brIf(curE, endTest, noValues(), endStep, noValues());
+
+  cx.b.switchTo(endTest);
+  let finalStart = cx.b.binary(IrOp.i32_add, i32Vt, bodyStart, eVar);
+  let finalOk = matchSliceAgainstHole(cx, s, finalStart, bodyEnd, lastHole);
+  if (cx.reachable) {
+    cx.b.brIf(finalOk, doneB, oneValue(one), endStep, noValues());
+  }
+
+  cx.b.switchTo(endStep);
+  cx.reachable = true;
+  cx.b.br(endLoop, oneValue(cx.b.binary(IrOp.i32_add, i32Vt, eVar, one)));
+
+  cx.b.switchTo(doneB);
+  cx.reachable = true;
+  return resParam;
+}

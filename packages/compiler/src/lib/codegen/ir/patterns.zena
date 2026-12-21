@@ -13,7 +13,7 @@ import {
   BindingProperty, BooleanLiteral, ClassPattern, Expression, Identifier,
   IdentifierPattern, LiteralPattern, LogicalPattern, MemberExpression,
   Node, NullLiteral, NumberLiteral, RecordPattern, StringLiteral,
-  TuplePattern, ArrayPattern, RestPattern,
+  TemplateLiteralTypeAnnotation, TuplePattern, ArrayPattern, RestPattern,
 } from '../../ast.zena';
 import {
   ClassType, InterfaceType, NullType, RecordType, Type, UnionType,
@@ -37,6 +37,7 @@ import {
   typeParameterNameOf,
 } from './lowering-context.zena';
 import { lowerRefinementTest } from './contracts.zena';
+import { lowerTemplatePatternTest } from './template-types.zena';
 import { lowerBigIntLiteral, lowerStringLiteral } from './templates.zena';
 import { bindTupleWithRest, inlineMembersMatching, lowerExpr, readClassMember, recordRestValue, repackRecordUnion, tupleRestIndexOf, unboxTuples } from './lowering.zena';
 
@@ -532,12 +533,14 @@ export let patternRefutable = (cx: LoweringContext, pattern: Node): boolean => {
         false
       } else {
         let t = cx.func.model.getNodeType(pattern);
-        // A class, an interface, or a refinement type whose `where`
-        // conditions the checker recorded for the test.
+        // A class, an interface, or a refinement/template type whose check
+        // the checker recorded for the test.
         t is ClassType || t is InterfaceType ||
-          cx.func.model.refinementChecksOf(pattern) != null
+          cx.func.model.refinementChecksOf(pattern) != null ||
+          cx.func.model.templateCheckOf(pattern) != null
       }
     }
+    case TemplateLiteralTypeAnnotation: true
     case AsPattern as ap: patternRefutable(cx, ap.pattern)
     case BindingPattern as bp: patternRefutable(cx, bp.pattern)
     case LogicalPattern as lp: {
@@ -744,8 +747,28 @@ export let lowerPatternTest = (cx: LoweringContext, pattern: Node,
         // streaming's check emitter). `case Positive:` where Positive
         // names a refinement type runs the `where` conditions the
         // checker recorded on the name, as `n is Positive` does.
+        let tplTarget = cx.func.model.templateCheckOf(pattern);
         let clauses = cx.func.model.refinementChecksOf(pattern);
-        if (clauses != null) {
+        if (tplTarget != null) {
+          let tplOk = lowerTemplatePatternTest(cx, value, tplTarget);
+          if (cx.reachable) {
+            branchUnless(cx, tplOk, failB);
+          }
+          if (clauses != null && cx.reachable) {
+            let strVal = if (cx.wasm.stringClass != null) {
+              let strStruct = cx.wasm.classInfos[getClassKey(cx.wasm.stringClass as ClassType)].structType;
+              let strVt = new ValTypeRef(strStruct) as ValType;
+              if (isValSubtype(cx.valueTypeOf(value), strVt)) value
+              else cx.b.emit(IrOp.ref_cast, strVt, value, cx.b.internType(strVt))
+            } else {
+              value
+            };
+            let holds = lowerRefinementTest(cx, clauses, strVal);
+            if (cx.reachable) {
+              branchUnless(cx, holds, failB);
+            }
+          }
+        } else if (clauses != null) {
           let holds = lowerRefinementTest(cx, clauses, value);
           if (cx.reachable) {
             branchUnless(cx, holds, failB);
@@ -755,6 +778,15 @@ export let lowerPatternTest = (cx: LoweringContext, pattern: Node,
           if (patType != null) {
             lowerNamedTypeTest(cx, patType, value, failB);
           }
+        }
+      }
+    }
+    case TemplateLiteralTypeAnnotation as tlt: {
+      let tplTarget = cx.func.model.templateCheckOf(tlt) ?? cx.substitutedNodeType(tlt);
+      if (tplTarget != null) {
+        let holds = lowerTemplatePatternTest(cx, value, tplTarget);
+        if (cx.reachable) {
+          branchUnless(cx, holds, failB);
         }
       }
     }
@@ -1038,7 +1070,18 @@ export let lowerPatternBindings = (cx: LoweringContext, pattern: Node,
     case AsPattern as ap: {
       let sym = cx.func.model.resolveDeclaration(ap.name);
       if (sym != null) {
-        cx.bindPatternSym(sym, value);
+        var boundVal = value;
+        if (ap.pattern is TemplateLiteralTypeAnnotation ||
+            cx.func.model.templateCheckOf(ap.pattern) != null) {
+          if (cx.wasm.stringClass != null) {
+            let strStruct = cx.wasm.classInfos[getClassKey(cx.wasm.stringClass as ClassType)].structType;
+            let strVt = new ValTypeRef(strStruct) as ValType;
+            if (!isValSubtype(cx.valueTypeOf(boundVal), strVt)) {
+              boundVal = cx.b.emit(IrOp.ref_cast, strVt, boundVal, cx.b.internType(strVt));
+            }
+          }
+        }
+        cx.bindPatternSym(sym, boundVal);
       }
       lowerPatternBindings(cx, ap.pattern, value);
     }

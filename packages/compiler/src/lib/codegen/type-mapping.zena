@@ -5,7 +5,7 @@ import {
   U8Type, U16Type, I8Type, I16Type, V128Type,
   UnknownType, ErrorType, AnyRefType, EqRefType, ExternRefType, NeverType, HoleType,
   FieldInfo, MethodInfo, typeToString, TypeParameterType, ThisType,
-  UnionType, InlineTupleType, InlineParamType, InlineRecordType, inlineOf, baseType, BoolLiteralType, NumLiteralType, StringLiteralType, sameNumericLiteralRaw,
+  UnionType, InlineTupleType, InlineParamType, InlineRecordType, inlineOf, baseType, BoolLiteralType, NumLiteralType, StringLiteralType, TemplateLiteralType, sameNumericLiteralRaw, normalizeUnionType,
   RecordType, TupleType, MixinType, ErasedType, erasedType, countCodegenFunctionType,
   countCodegenSubstitution, classShapeStamp, interfaceShapeStamp, internFunctionType, mergeRow, mergeTupleRow,
   copyRecursiveAliasKeys, hasRecursiveAliasKeys, scopedFieldNames, typeContainsTypeParameter,
@@ -133,7 +133,7 @@ function concreteSatisfiesHashable(
   return match (baseType(t)) {
     case I32Type | U32Type | I64Type | U64Type | F32Type | F64Type |
         U8Type | U16Type | I8Type | I16Type | BooleanType |
-        StringLiteralType | RecordType | TupleType: true
+        StringLiteralType | TemplateLiteralType | RecordType | TupleType: true
     case ClassType as ct: ct.derivesEquality
     case UnionType as ut: {
       var all = true;
@@ -171,7 +171,7 @@ function concreteSatisfiesStringable(
   return match (baseType(t)) {
     case I32Type | U32Type | I64Type | U64Type | F32Type | F64Type |
         U8Type | U16Type | I8Type | I16Type | BooleanType |
-        StringLiteralType: true
+        StringLiteralType | TemplateLiteralType: true
     case UnionType as ut: {
       var all = true;
       for (let m in ut.types) {
@@ -1660,6 +1660,8 @@ function needsTypeErasure(wasm: WasmModule, t: Type): boolean {
     case TypeParameterType: true
     case EnumType: true
     case InlineParamType: true
+    case TemplateLiteralType: wasm.stringClass != null
+    case StringLiteralType: wasm.stringClass != null
     case TypeAliasType as ta: {
       if (ta.isDistinct || ta.typeParameters != null || ta.intrinsicName != null) {
         return true;
@@ -1738,6 +1740,10 @@ export function eraseTypeParameters(wasm: WasmModule, t: Type): Type {
     // An enum is nominally distinct only to the checker; it is carried
     // as its backing type.
     case EnumType as et: eraseTypeParameters(wasm, et.backingType)
+    // Template literal types and string literal types erase to String so
+    // generic specializations (e.g. GrowableArray<AbsolutePath>) share
+    // String's representation and specialization key.
+    case TemplateLiteralType | StringLiteralType: wasm.stringClass ?? t
     case TypeAliasType as ta: {
       // Codegen wants representations, and a `distinct type` is nominally
       // distinct only to the checker — it shares its target's representation.
@@ -1966,7 +1972,7 @@ export function eraseTypeParameters(wasm: WasmModule, t: Type): Type {
         copyRecursiveAliasKeys(t, newUnion);
         return newUnion;
       }
-      wasm.interner.union(newTypes)
+      normalizeUnionType(newTypes, wasm.interner)
     }
     case TupleType as tup: {
       if (let (true, done) = wasm.erasures.get(tup.uid)) {
@@ -2402,7 +2408,7 @@ export function typeToValType(wasm: WasmModule, t: Type): ValType {
     case EnumType as e: typeToValType(wasm, e.backingType)
   case BoolLiteralType: new ValTypeI32()
   case NumLiteralType as num: typeToValType(wasm, baseType(num))
-  case StringLiteralType: {
+  case StringLiteralType | TemplateLiteralType: {
     var stringStruct: WasmStruct | null = null;
     let {stringClass} = wasm;
     if (stringClass != null) {

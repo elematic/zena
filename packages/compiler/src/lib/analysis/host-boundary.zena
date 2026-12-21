@@ -22,6 +22,7 @@ import {
   VariableDeclaration,
 } from '../ast.zena';
 import { refinementIn } from '../checker/relations.zena';
+import { isDirectTemplateCheckType, templateIn } from '../checker/template-literals.zena';
 import {
   Diagnostic, DiagnosticCode, DiagnosticSeverity, SourceSpan, spanOf,
 } from '../diagnostics.zena';
@@ -201,27 +202,51 @@ function report(
   loc: SourceLocation | null
 ) {
   let refinement = refinementIn(declared);
-  if (refinement == null) { return; }
   let span: SourceSpan | null = if (loc != null) { spanOf(loc, model.sourcePath) } else { null };
-  let base = typeToString(castRefinementBase(refinement));
+  if (refinement != null) {
+    let base = typeToString(castRefinementBase(refinement));
+    if (!found.checks) {
+      found.list.push(new Diagnostic(
+        DiagnosticCode.HostRefinement,
+        `${subject} has the refinement type '${refinement.name}' in its ${place}, ` +
+            `and a host is not held to a 'where' condition. Use '${base}', or ` +
+            `compile with '--host-refinements check' or '--host-refinements trust'.`,
+        DiagnosticSeverity.Error, span
+      ));
+      return;
+    }
+    // The type is the refinement type itself, or a plain alias of it:
+    // the module checks the value where the host hands it over.
+    if (refinementConditions(declared).length > 0) { return; }
+    found.list.push(new Diagnostic(
+      DiagnosticCode.HostRefinement,
+      `${subject} has the refinement type '${refinement.name}' inside ` +
+          `'${typeToString(declared)}' in its ${place}, and '--host-refinements check' ` +
+          `checks only a value whose type is the refinement type itself. Use '${base}' ` +
+          `there, or compile with '--host-refinements trust'.`,
+      DiagnosticSeverity.Error, span
+    ));
+    return;
+  }
+  let tpl = templateIn(declared);
+  if (tpl == null) { return; }
+  let tplName = typeToString(tpl);
   if (!found.checks) {
     found.list.push(new Diagnostic(
       DiagnosticCode.HostRefinement,
-      `${subject} has the refinement type '${refinement.name}' in its ${place}, ` +
-          `and a host is not held to a 'where' condition. Use '${base}', or ` +
+      `${subject} has the template literal type '${tplName}' in its ${place}, ` +
+          `and a host is not held to a template literal pattern. Use 'String', or ` +
           `compile with '--host-refinements check' or '--host-refinements trust'.`,
       DiagnosticSeverity.Error, span
     ));
     return;
   }
-  // The type is the refinement type itself, or a plain alias of it:
-  // the module checks the value where the host hands it over.
-  if (refinementConditions(declared).length > 0) { return; }
+  if (isDirectTemplateCheckType(declared)) { return; }
   found.list.push(new Diagnostic(
     DiagnosticCode.HostRefinement,
-    `${subject} has the refinement type '${refinement.name}' inside ` +
+    `${subject} has the template literal type '${tplName}' inside ` +
         `'${typeToString(declared)}' in its ${place}, and '--host-refinements check' ` +
-        `checks only a value whose type is the refinement type itself. Use '${base}' ` +
+        `checks only a value whose type is the template literal type itself. Use 'String' ` +
         `there, or compile with '--host-refinements trust'.`,
     DiagnosticSeverity.Error, span
   ));

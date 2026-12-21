@@ -292,6 +292,7 @@ export sealed class Type implements Hashable {
   case BoolLiteralType(value: boolean)
   case StringLiteralType(value: String)
   case NumLiteralType(raw: String)
+  case TemplateLiteralType(texts: Array<String>, types: Array<Type>)
 
   // Compound types
   //
@@ -551,6 +552,22 @@ export function setMemberTypeSubstitution(
   substitute: (typeParams: Array<TypeParameterType> | null, typeArgs: Array<Type> | null, t: Type) => Type
 ): void {
   memberTypeSubstitution = substitute;
+}
+
+var templateLiteralNormalizer: ((texts: Array<String>, holes: Array<Type>) => Type) | null = null;
+
+export function setTemplateLiteralNormalizer(
+  normalizer: (texts: Array<String>, holes: Array<Type>) => Type
+): void {
+  templateLiteralNormalizer = normalizer;
+}
+
+export function normalizeTemplateAfterSubstitution(texts: Array<String>, holes: Array<Type>): Type {
+  let norm = templateLiteralNormalizer;
+  if (norm != null) {
+    return norm(texts, holes);
+  }
+  return new TemplateLiteralType(texts, holes);
 }
 
 /**
@@ -2034,6 +2051,26 @@ export function typesEqual(a: Type, b: Type): boolean {
     case NumLiteralType {raw as va}: {
       if (let NumLiteralType {raw as vb} = b) sameNumericLiteralRaw(va, vb) else false
     }
+    case TemplateLiteralType {texts as ta, types as ha}: {
+      if (let TemplateLiteralType {texts as tb, types as hb} = b) {
+        if (ta.length != tb.length || ha.length != hb.length) {
+          false
+        } else {
+          var eq = true;
+          var i = 0;
+          while (i < ta.length) {
+            if (ta[i] != tb[i]) {
+              eq = false;
+              break;
+            }
+            i += 1;
+          }
+          eq && typeListsEqual(ha, hb)
+        }
+      } else {
+        false
+      }
+    }
     case ClassType as ca: {
       match (b) {
         case ClassType as cb: {
@@ -2542,6 +2579,21 @@ function substituteInType(
       }
       normalizeUnionType(newTypes)
     }
+    case TemplateLiteralType {texts, types}: {
+      let newHoles = new GrowableArray<Type>(types.length);
+      var changed = false;
+      for (let h in types) {
+        let sub = substituteInType(h, typeParameters, typeArguments);
+        let next = sub ?? h;
+        if (next !== h) { changed = true; }
+        newHoles.push(next);
+      }
+      if (!changed) {
+        t
+      } else {
+        normalizeTemplateAfterSubstitution(texts, newHoles)
+      }
+    }
     case RecordType as rec: {
       let newProps = new Map<String, Type>();
       let keys = rec.properties.keys();
@@ -3038,6 +3090,22 @@ function instantiationKeyOf(t: Type): String {
       s = s + instantiationKeyOf(member);
     }
     s
+  }
+  case TemplateLiteralType {texts, types}: {
+    let sb = new StringBuilder();
+    sb.append("`");
+    var i = 0;
+    while (i < texts.length) {
+      sb.append(texts[i]);
+      if (i < types.length) {
+        sb.append("${");
+        sb.append(instantiationKeyOf(types[i]));
+        sb.append("}");
+      }
+      i += 1;
+    }
+    sb.append("`");
+    sb.toString()
   }
   case RecordType as rec: {
     var s = "{";
@@ -4045,6 +4113,12 @@ export function typeContainsTypeParameter(t: Type): boolean {
       }
       false
     }
+    case TemplateLiteralType {types}: {
+      for (let hole in types) {
+        if (typeContainsTypeParameter(hole)) { return true; }
+      }
+      false
+    }
     case ArrayType {elementType}: typeContainsTypeParameter(elementType)
     case TupleType {elementTypes, row}: {
       if (row != null) { return true; }
@@ -4500,7 +4574,7 @@ export function isRefType(t: Type): boolean {
          b is InterfaceType || b is TypeParameterType || b is ThisType || 
          b is AnyRefType || b is EqRefType || b is ExternRefType || b is FunctionType || 
          b is TupleType || b is NullType || b is UnionType || b is StringLiteralType ||
-         b is StringLiteralType;
+         b is TemplateLiteralType;
 }
 
 export function isVoidOrNeverType(t: Type): boolean {
@@ -4962,6 +5036,22 @@ export function typeToString(t: Type): String {
   case BoolLiteralType {value}: if (value) "true" else "false"
   case StringLiteralType {value}: `'${value}'`
   case NumLiteralType {raw}: raw
+  case TemplateLiteralType {texts, types}: {
+    let sb = new StringBuilder();
+    sb.append("`");
+    var i = 0;
+    while (i < texts.length) {
+      sb.append(texts[i]);
+      if (i < types.length) {
+        sb.append("${");
+        sb.append(typeToString(types[i]));
+        sb.append("}");
+      }
+      i += 1;
+    }
+    sb.append("`");
+    sb.toString()
+  }
   // Mutable elements keep today's spelling; immutable elements print as
   // `array<T>`, the surface spelling they will own once the default flips.
   case ArrayType {elementType, elementsMutable}:
@@ -5485,6 +5575,7 @@ export function mentionsTypeParams(t: Type, params: Array<TypeParameterType>): b
       false
     }
     case UnionType {types}: anyOf(types)
+    case TemplateLiteralType {types}: anyOf(types)
     case ArrayType {elementType}: mentionsTypeParams(elementType, params)
     case TupleType {elementTypes, row}: (row != null && mentionsTypeParams(row, params)) || anyOf(elementTypes)
     case InlineTupleType {elementTypes}: anyOf(elementTypes)

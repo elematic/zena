@@ -12,12 +12,17 @@ import {
 import { SemanticModel, memberKeyOf, accessKeyOf } from '../../semantic-model.zena';
 import { NodeMap } from '../../node-map.zena';
 import {
-  Type, ClassType, InterfaceType, FunctionType, TypeParameterType, RecordType, TupleType, InlineTupleType, HoleType, InlineRecordType, UnionType, TypeAliasType, EnumType, ArrayType, NullType, I32Type, U64Type, MethodInfo, FieldInfo, instantiateClassType, instantiateInterfaceType, ThisType, baseType, ErasedType, AnyRefType,
-  isBigIntLiteralRaw, isScopedType, scopedInner, soleNonNullMember, internFunctionType, forInLowersToIndexLoop,
+  Type, ClassType, InterfaceType, FunctionType, TypeParameterType, RecordType, TupleType, InlineTupleType, HoleType, InlineRecordType, UnionType, TypeAliasType, EnumType, ArrayType, NullType, I32Type, I64Type, U64Type, MethodInfo, FieldInfo, instantiateClassType, instantiateInterfaceType, ThisType, baseType, ErasedType, AnyRefType, StringLiteralType, TemplateLiteralType,
+  isBigIntLiteralRaw, isIntegerType, isScopedType, scopedInner, soleNonNullMember, internFunctionType, forInLowersToIndexLoop,
   isIterableRangeClass, holdsOwner, typeContainsScoped, erasedType, isNullableType,
-  refinementConditions } from '../../types.zena';
+  refinementBase, refinementConditions } from '../../types.zena';
 import {
-  Node, Parameter, decoratorStringArg, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, AssignmentPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, StringLiteral, SuperInitializer, TemplateLiteral, UnaryExpression,
+  isDirectTemplateCheckType, isPlainStringType, isStringLikeType, isStringPatternType,
+  templateFailureMessage, underlyingStringPattern
+} from '../../checker/template-literals.zena';
+import { canonicalIntSliceHelperName } from '../ir/template-types.zena';
+import {
+  Node, Parameter, decoratorStringArg, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, AssignmentPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, StringLiteral, SuperInitializer, TemplateLiteral, TemplateLiteralTypeAnnotation, UnaryExpression,
 } from '../../ast.zena';
 import {
   WasmStruct, WasmField, WasmGlobal, WasmFunction, RecordDispatchInfo, TypeTestSite, isWasmConstGlobalInit, singletonClassOfConstNew,
@@ -27,7 +32,7 @@ import {
 } from '../wasm.zena';
 import { SymbolId, Symbol, noSymbolId } from '../../scope/symbol.zena';
 import {
-  getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeTuple, pendingNoneTuple, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases,
+  getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeTuple, pendingNoneTuple, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases, setStringClassSpecializationKey,
 } from '../codegen-utils.zena';
 import {
   allClassMembers, typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, recordsShareLayout, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf, boxedTupleUnionLayout, isTupleOrTupleUnion, unwrapExtensionForEq, unwrapExtensionType,
@@ -374,6 +379,7 @@ export final class TypeLowerer implements TypeLowererInterface {
       }
       if (isWellKnown(WellKnown.StringClass, t.name, t.sourcePath)) {
         this.pass.wasm.stringClass = t;
+        setStringClassSpecializationKey(t);
       } else if (isWellKnown(WellKnown.TemplateStringsArrayClass, t.name,
           t.sourcePath)) {
         this.pass.wasm.templateStringsArrayClass = t;
@@ -874,6 +880,15 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
             this.#reachRefinementCondition(clause, model, resolveType);
           }
         }
+        let tplCheck = model.templateCheckOf(p);
+        if (tplCheck != null) {
+          this.#reachTemplatePattern(resolveType(tplCheck), model, resolveType, false);
+        }
+      }
+    } else if (p is TemplateLiteralTypeAnnotation) {
+      let tplCheck = model.templateCheckOf(p);
+      if (tplCheck != null) {
+        this.#reachTemplatePattern(resolveType(tplCheck), model, resolveType, false);
       }
     } else if (p is AsPattern) {
       this.#noteTypeTestPattern(p.pattern, source, model, resolveType);
@@ -1398,15 +1413,18 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
 
   /** Roots `==` (and hashCode, its pair) on a concrete class operand. */
   #rootEqOperator(rawT: Type, model: SemanticModel): void {
-    // Literal types (`"a" == x`) carry their base class.
+    // Literal and template literal types (`"a" == x`, `path == "/a"`) carry their base class.
     let t = baseType(rawT);
     var ct: ClassType | null = null;
     if (t is ClassType && isConcrete(t)) {
       ct = t;
+    } else if (isStringPatternType(t)) {
+      ct = this.pass.wasm.stringClass;
     } else if (t is UnionType) {
       // `T | null` unions still compare through the member's ==.
       for (let m in t.types) {
         if (m is ClassType && isConcrete(m)) { ct = m; }
+        else if (isStringPatternType(m)) { ct = this.pass.wasm.stringClass; }
       }
     }
     if (ct == null) { return; }
@@ -1479,6 +1497,15 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       this.#noteValueRefinement(n, model, resolveType);
     }
     if (!(n is AsExpression) && !(n is IsExpression)) { return; }
+    let tplCheck = model.templateCheckOf(n);
+    if (tplCheck != null) {
+      let resolvedTarget = resolveType(tplCheck);
+      let isCast = n is AsExpression;
+      this.#reachTemplatePattern(resolvedTarget, model, resolveType, isCast);
+      if (isCast) {
+        this.pass.wasm.registerStringLiteral(templateFailureMessage(resolvedTarget));
+      }
+    }
     let clauses = model.refinementChecksOf(n);
     if (clauses == null) { return; }
     for (let clause in clauses) {
@@ -1547,15 +1574,169 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     return refinementConditions(declared);
   }
 
+  #hostTemplateType(declared: Type | null, model: SemanticModel): Type | null {
+    if (declared == null || !this.pass.wasm.checksHostRefinements) {
+      return null;
+    }
+    if (!isDirectTemplateCheckType(declared)) {
+      return null;
+    }
+    this.#reachTemplatePattern(declared, model, (t) => t, true);
+    this.pass.wasm.registerStringLiteral(templateFailureMessage(declared));
+    return declared;
+  }
+
+  /**
+   * Roots all stdlib helpers, String methods, string literals, and `where`
+   * clause dependencies needed to run a template-literal / string-pattern
+   * matcher at runtime.
+   */
+  #queueStringMethod(methodName: String): void {
+    let sc = this.pass.wasm.stringClass;
+    if (sc == null) { return; }
+    let scModel = this.pass.getClassModel(sc);
+    for (let md in this.pass.cha.findImplementingMethods(sc, methodName)) {
+      this.pass.queueReferrer(new Referrer(false, noSymbolId,
+          (md as Node).id as i32,
+          this.pass.getNodeModel(md as Node, scModel), sc, true));
+    }
+    this.pass.notePendingMemberReach(getClassMethodKey(getClassKey(sc), methodName));
+  }
+
+  #reachTemplatePattern(
+    target: Type,
+    model: SemanticModel,
+    resolveType: (t: Type) => Type,
+    throwsOnFail: boolean
+  ): void {
+    if (throwsOnFail) {
+      this.queueStdlibFunction('core', '$contractFailed');
+    }
+    let pattern = underlyingStringPattern(target) ?? unwrapAliases(target);
+    if (pattern is StringLiteralType) {
+      this.pass.wasm.registerStringLiteral(pattern.value);
+      this.#queueStringMethod('==');
+      return;
+    }
+    if (pattern is UnionType) {
+      for (let arm in pattern.types) {
+        this.#reachTemplatePattern(arm, model, resolveType, false);
+      }
+      return;
+    }
+    if (pattern is TemplateLiteralType) {
+      let texts = pattern.texts;
+      let holes = pattern.types;
+      let k = holes.length;
+      for (let t in texts) {
+        this.pass.wasm.registerStringLiteral(t);
+      }
+      if (k == 0) {
+        this.#queueStringMethod('==');
+        return;
+      }
+      var hasRefinementHole = false;
+      var allPlainString = true;
+      for (let h in holes) {
+        if (!isPlainStringType(h)) { allPlainString = false; }
+        if (h is TypeAliasType && h.isStructuralRefinement) { hasRefinementHole = true; }
+      }
+      if (allPlainString) {
+        if (k == 1) {
+          if (texts[0].length > 0 && texts[1].length == 0) {
+            this.#queueStringMethod('startsWith');
+          } else if (texts[0].length == 0 && texts[1].length > 0) {
+            this.#queueStringMethod('endsWith');
+          } else if (texts[0].length > 0 && texts[1].length > 0) {
+            this.queueStdlibFunction('core', '$templateMatchPrefixSuffix');
+          }
+        } else if (k == 2 && texts[0].length == 0 && texts[2].length == 0) {
+          this.#queueStringMethod('contains');
+        } else {
+          this.queueStdlibFunction('core', '$templateMatchStrings');
+        }
+        return;
+      }
+      if (!hasRefinementHole) {
+        if (k == 1 && isIntegerType(holes[0])) {
+          this.#queueStringMethod('get#length');
+          if (texts[0].length > 0 && texts[1].length == 0) {
+            this.#queueStringMethod('startsWith');
+          } else if (texts[0].length == 0 && texts[1].length > 0) {
+            this.#queueStringMethod('endsWith');
+          } else if (texts[0].length > 0 && texts[1].length > 0) {
+            this.queueStdlibFunction('core', '$templateMatchPrefixSuffix');
+          }
+          let helper = canonicalIntSliceHelperName(holes[0]);
+          if (helper.length > 0) {
+            this.queueStdlibFunction('core', helper);
+          }
+        } else if (k == 2 && isPlainStringType(holes[0]) && isIntegerType(holes[1])) {
+          this.queueStdlibFunction('core', '$templateMatchTrailingInt');
+        } else {
+          this.queueStdlibFunction('core', '$templateMatchPattern');
+        }
+        return;
+      }
+      // Patterns with one or more `where` refinement holes.
+      this.#queueStringMethod('get#length');
+      if (texts[0].length > 0 && texts[k].length == 0) {
+        this.#queueStringMethod('startsWith');
+      } else if (texts[0].length == 0 && texts[k].length > 0) {
+        this.#queueStringMethod('endsWith');
+      } else if (texts[0].length > 0 && texts[k].length > 0) {
+        this.queueStdlibFunction('core', '$templateMatchPrefixSuffix');
+      }
+      if (k > 1) {
+        this.#queueStringMethod('regionEqualsBytes');
+        this.#queueStringMethod('$isValidSplit');
+        this.queueStdlibFunction('core', '$templateFindBytes');
+      }
+      for (let h in holes) {
+        if (isIntegerType(h)) {
+          let helper = canonicalIntSliceHelperName(h);
+          if (helper.length > 0) {
+            this.queueStdlibFunction('core', helper);
+          }
+        } else if (h is TypeAliasType && h.isStructuralRefinement) {
+          let base = unwrapAliases(refinementBase(h));
+          if (isIntegerType(base)) {
+            let helper = canonicalIntSliceHelperName(base);
+            if (helper.length > 0) {
+              this.queueStdlibFunction('core', helper);
+            }
+            let is64 = base is I64Type || base is U64Type;
+            this.queueStdlibFunction('core',
+                if (is64) '$parseCanonicalIntSliceI64' else '$parseCanonicalIntSliceI32');
+          } else {
+            this.#queueStringMethod('sliceBytes');
+            if (base is TemplateLiteralType) {
+              this.#reachTemplatePattern(base, model, resolveType, false);
+            }
+          }
+          for (let clause in refinementConditions(h)) {
+            this.#reachRefinementCondition(clause, model, resolveType);
+          }
+        }
+      }
+    }
+  }
+
   /**
    * The `set:` export of a variable of the type `declared` checks what
    * the host writes, in a build that checks the host.
    */
   #checkHostWrites(exportName: String, declared: Type | null, model: SemanticModel): void {
     let conditions = this.#hostConditions(declared, model);
-    if (conditions.length == 0) { return; }
+    let tplType = this.#hostTemplateType(declared, model);
+    if (conditions.length == 0 && tplType == null) { return; }
     if (let (true, setter) = this.pass.wasm.exportMap.get(`set:${exportName}` as ExportKey)) {
-      setter.hostConditions = conditions;
+      if (conditions.length > 0) {
+        setter.hostConditions = conditions;
+      }
+      if (tplType != null) {
+        setter.hostTemplateType = tplType;
+      }
     }
   }
 
@@ -1768,7 +1949,11 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       if (n is Expression) {
         let ifaceAdaptation = model.getInterfaceAdaptation(n);
         if (ifaceAdaptation != null) {
-          let srcT = resolveType(ifaceAdaptation.source);
+          var srcT = resolveType(ifaceAdaptation.source);
+          if (!(srcT is ClassType) && isStringLikeType(srcT)) {
+            let sc = this.pass.wasm.stringClass;
+            if (sc != null) { srcT = sc; }
+          }
           let tgtT = resolveType(ifaceAdaptation.target);
           if (srcT is ClassType && tgtT is InterfaceType) {
             this.pass.demandPackPair(srcT, tgtT);
@@ -3196,6 +3381,11 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       } else {
         this.noteStringLiteral(`<${bt.name}>`);
       }
+    } else if (bt is EnumType || bt is StringLiteralType ||
+        bt is TemplateLiteralType || isStringPatternType(bt)) {
+      // String-backed enums and string-pattern types are already String at run time
+      // (i32-backed enums already matched `templateConvertHelperName` above).
+      return;
     } else if (bt is RecordType) {
       this.noteStringLiteral("<record>");
     } else if (bt is TupleType || bt is InlineTupleType) {
@@ -3802,7 +3992,11 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         this.registerForInPendingArm(n, model, resolveType);
         let iterableType = model.getNodeType(n.iterable);
         if (iterableType != null) {
-          let resolvedIterable = resolveType(iterableType);
+          var resolvedIterable = resolveType(iterableType);
+          if (!(resolvedIterable is ClassType) && isStringLikeType(resolvedIterable)) {
+            let sc = this.pass.wasm.stringClass;
+            if (sc != null) { resolvedIterable = sc; }
+          }
 
           let resolvedIterableTypes = new Array<ClassType>();
           if (resolvedIterable is ClassType) {
@@ -4782,7 +4976,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         this.pass.wasm.exportMap[("set:" + acc.name.name) as ExportKey] = sf;
         // The program's own writes call this function too, and pass
         // the check.
-        sf.checksHostArguments = this.#hostConditions(accType, moduleModel).length > 0;
+        sf.checksHostArguments = this.#hostConditions(accType, moduleModel).length > 0 ||
+            this.#hostTemplateType(accType, moduleModel) != null;
       }
     }
   }
@@ -4873,9 +5068,12 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
             // (`#lowerBody`), and a call inside the program runs it too.
             for (let parameter in funcExpr.params) {
               let declared = moduleModel.resolveDeclaration(parameter.name);
-              if (declared != null &&
-                  this.#hostConditions(moduleModel.getBindingType(declared), moduleModel).length > 0) {
-                wasmFunc.checksHostArguments = true;
+              if (declared != null) {
+                let paramType = moduleModel.getBindingType(declared);
+                if (this.#hostConditions(paramType, moduleModel).length > 0 ||
+                    this.#hostTemplateType(paramType, moduleModel) != null) {
+                  wasmFunc.checksHostArguments = true;
+                }
               }
             }
           }
@@ -5182,12 +5380,14 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       // host returned (`lowerCheckedImport`). Function values and
       // direct calls both find it in `functionMap`.
       let conditions = this.#hostConditions(funcType.returnType, moduleModel);
-      if (conditions.length > 0 && returns.length == 1) {
+      let hostTpl = this.#hostTemplateType(funcType.returnType, moduleModel);
+      if ((conditions.length > 0 || hostTpl != null) && returns.length == 1) {
         let checked = new WasmFunction(
             this.pass.wasm.getSignature(params, returns), null, moduleModel);
         checked.name = decl.name.name + "$checked";
         checked.hostCheckedImport = this.pass.wasm.functionMap[sym.id];
         checked.hostConditions = conditions;
+        checked.hostTemplateType = hostTpl;
         this.pass.wasm.addFunction(checked);
         this.pass.wasm.functionMap[sym.id] = checked;
       }

@@ -1,0 +1,160 @@
+// @mode: check
+
+// Normalization, canonicalization, 256-member cap, disallowed holes,
+// constrained type parameter substitution, subtyping, and union subsumption.
+
+enum HttpMethod {
+  Get = 'GET',
+  Post = 'POST',
+}
+
+enum Status {
+  Ok = 200,
+  NotFound = 404,
+}
+
+type AbsolutePath = `/${String}`;
+type ZenaFile = `/${String}.zena`;
+type Hello = `hello`;
+type Flag = `flag:${boolean}`;
+type NullTag = `v=${null}`;
+type NegTag = `n=${-1}`;
+type Route = `${HttpMethod} /${String}`;
+type StatusLine = `HTTP ${Status}`;
+type Nested = `${`/${String}`}.zena`;
+type AdjStrings = `${String}${String}`;
+type NeverCollapse = `prefix${never}`;
+type CollapsedString = `${String}`;
+type BoundedPort = u16 where (self >= 1);
+type LocalAddr = `localhost:${BoundedPort}`;
+type AnyLocalAddr = `localhost:${u16}`;
+
+// Zero-hole template normalizes to string literal type.
+function testZeroHole(h: Hello): 'hello' {
+  return h;
+}
+function testZeroHoleRev(h: 'hello'): Hello {
+  return h;
+}
+
+// Bare `${String}` collapses to `String`; `${String}${String}` merges to `String`.
+function testCollapse(s: String): CollapsedString {
+  return s;
+}
+function testAdjMerge(s: String): AdjStrings {
+  return s;
+}
+
+// Nested templates flatten and adjacent literals merge.
+function testNested(p: Nested): ZenaFile {
+  return p;
+}
+
+// `never` hole collapses entire template to `never`.
+function testNever(x: NeverCollapse): i32 {
+  return x;
+}
+
+// Boolean, null, negative int literal, and enum expansion.
+function testExpansions(): void {
+  let f1: Flag = 'flag:true';
+  let f2: Flag = 'flag:false';
+  let fBad: Flag = 'flag:yes'; // @error: Type mismatch
+  let n1: NullTag = 'v=null';
+  let neg1: NegTag = 'n=-1';
+  let r1: Route = 'GET /users';
+  let r2: Route = 'POST /items';
+  let rBad: Route = 'DELETE /items'; // @error: Type mismatch
+  let sl1: StatusLine = 'HTTP 200';
+  let sl2: StatusLine = 'HTTP 404';
+  let slBad: StatusLine = 'HTTP 500'; // @error: Type mismatch
+}
+
+// Integer decimal subtyping lattice:
+// u8 <: u16 <: u32 <: u64, i8 <: i16 <: i32 <: i64, u8 <: i16, u16 <: i32, u32 <: i64.
+function testIntLattice(
+  a: `n=${u8}`,
+  b: `n=${i8}`,
+  c: `n=${u16}`,
+  d: `n=${u32}`,
+): void {
+  let x1: `n=${u16}` = a;
+  let x2: `n=${u32}` = a;
+  let x3: `n=${u64}` = a;
+  let x4: `n=${i16}` = a;
+  let x5: `n=${i32}` = c;
+  let x6: `n=${i64}` = d;
+  let x7: `n=${i16}` = b;
+  let x8: `n=${i32}` = b;
+  let x9: `n=${i64}` = b;
+  let x10: `n=${String}` = a;
+  let bad1: `n=${u16}` = b; // @error: Type mismatch
+  let bad2: `n=${i32}` = d; // @error: Type mismatch
+  let bad3: `n=${u8}` = c; // @error: Type mismatch
+}
+
+// Multi-hole DP subtyping and `where` refinement hole subtyping.
+function testSubtyping(
+  z: ZenaFile,
+  usr: `/usr/${String}`,
+  ver: `v${u8}.${u8}`,
+  la: LocalAddr,
+  twoU8: `${u8}${u8}`,
+): void {
+  let p1: AbsolutePath = z;
+  let p2: AbsolutePath = usr;
+  let p3: `v${u16}.${u32}` = ver;
+  let p4: AnyLocalAddr = la;
+  let p5: String = p1;
+  let bad1: ZenaFile = usr; // @error: Type mismatch
+  let bad2: `${u8}` = twoU8; // @error: Type mismatch
+}
+
+// Union subsumption: `GET /v1/${String}` | `GET /${String}` subsumes to `GET /${String}`.
+function testUnionSubsumption(r: `GET /v1/${String}` | `GET /${String}`): `GET /${String}` {
+  return r;
+}
+
+// 256-member distribution cap: 16 * 16 = 256 is allowed; 16 * 17 = 272 is an error.
+type Hex =
+  '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' |
+  '8' | '9' | 'a' | 'b' | 'c' | 'd' | 'e' | 'f';
+type Byte256 = `${Hex}${Hex}`;
+type Hex17 = Hex | 'g';
+type TooMany = `${Hex}${Hex17}`; // @error: 256
+
+function testByte256(): Byte256 {
+  return 'ff';
+}
+
+// Disallowed hole types.
+class Foo(x: i32)
+interface Bar { f(): i32; }
+distinct type UserId = String;
+opaque type Secret = String;
+
+type BadF32 = `x=${f32}`; // @error: cannot be used in a template literal type
+type BadF64 = `x=${f64}`; // @error: cannot be used in a template literal type
+type BadClass = `x=${Foo}`; // @error: cannot be used in a template literal type
+type BadIface = `x=${Bar}`; // @error: cannot be used in a template literal type
+type BadRec = `x=${{a: i32}}`; // @error: cannot be used in a template literal type
+type BadTup = `x=${(i32, i32)}`; // @error: cannot be used in a template literal type
+type BadArr = `x=${FixedArray<i32>}`; // @error: cannot be used in a template literal type
+type BadFn = `x=${() => i32}`; // @error: cannot be used in a template literal type
+type BadVoid = `x=${void}`; // @error: cannot be used in a template literal type
+type BadAny = `x=${anyref}`; // @error: cannot be used in a template literal type
+type BadV128 = `x=${v128}`; // @error: cannot be used in a template literal type
+type BadDistinct = `x=${UserId}`; // @error: Cannot interpolate distinct type
+type BadOpaque = `x=${Secret}`; // @error: Cannot interpolate opaque type
+
+// Unconstrained type parameter is disallowed; constrained type parameter is allowed.
+type BadUnconstrained<T> = `/${T}`; // @error: cannot be used in a template literal type
+type Prefixed<T extends String> = `/${T}`;
+type MethodRoute<M extends 'GET' | 'POST'> = `${M} /${String}`;
+
+function testGenericTemplates(): void {
+  let p: Prefixed<'bin'> = '/bin';
+  let pBad: Prefixed<'bin'> = '/usr'; // @error: Type mismatch
+  let r: MethodRoute<'GET'> = 'GET /ok';
+  let rBad: MethodRoute<'GET'> = 'POST /ok'; // @error: Type mismatch
+}

@@ -64,6 +64,8 @@ import { walk } from '../../visitor.zena';
 import {
   lowerContractClause, lowerHostRefinementChecks, lowerRefinementFact, lowerRefinementTest,
 } from './contracts.zena';
+import { lowerTemplatePatternCheck, lowerTemplatePatternTest } from './template-types.zena';
+import { isDirectTemplateCheckType, templateFailureMessage, underlyingStringPattern } from '../../checker/template-literals.zena';
 import { lowerIntrinsic } from './intrinsics.zena';
 import {
   ExplodedRecord, InlineVar, LetCondBinds, LoweringContext, MergeState, ResultSlots,
@@ -2270,6 +2272,20 @@ export final class FunctionLowerer {
     if (node is MethodDefinition && !node.isStatic && !node.isConstructor) {
       contracts = this.#withInheritedContracts(node, contracts, entryValues);
     }
+    // Seed template literal / string-pattern types of parameters on the IR body
+    // for value analysis (both check-eliminating optimization and verification).
+    for (var i = 0; i < params.length; i += 1) {
+      let value = entryValues[i];
+      let sym = this.func.model.resolveDeclaration(params[i].name);
+      if (value == NO_VALUE || sym == null) { continue; }
+      let declared = this.func.model.getBindingType(sym);
+      if (declared == null) { continue; }
+      let resolved = this.#cx().substituteType(declared);
+      let pat = underlyingStringPattern(resolved);
+      if (pat != null) {
+        this.b.body.noteStringPattern(value, pat);
+      }
+    }
     // In the verifier's compile, the `where` conditions of each
     // parameter of a refinement type, ahead of the function's own
     // clauses, which may rest on them.
@@ -2284,6 +2300,9 @@ export final class FunctionLowerer {
         let declared = this.func.model.getBindingType(sym);
         if (declared == null) { continue; }
         if (checksHost) {
+          if (isDirectTemplateCheckType(declared)) {
+            lowerTemplatePatternCheck(this.#cx(), value, declared, templateFailureMessage(declared));
+          }
           lowerHostRefinementChecks(this.#cx(), params[i], refinementConditions(declared), value);
         } else {
           lowerRefinementFact(this.#cx(), params[i], refinementConditions(declared), value);
@@ -2981,7 +3000,10 @@ export final class FunctionLowerer {
     let paramVal = this.b.blockParam(entry, this.func.signature.params[0]);
     // Only the host calls this function. In a build that checks the
     // host, a value that fails the variable's type is never stored.
-    let {hostConditions} = this.func;
+    let {hostTemplateType, hostConditions} = this.func;
+    if (hostTemplateType != null) {
+      lowerTemplatePatternCheck(this.#cx(), paramVal, hostTemplateType, templateFailureMessage(hostTemplateType));
+    }
     if (hostConditions != null) {
       lowerHostRefinementChecks(this.#cx(), null, hostConditions, paramVal);
     }
@@ -3012,6 +3034,10 @@ export final class FunctionLowerer {
     this.b.switchTo(entry);
     let result = this.b.callFunc(this.b.addRef(new IrRefFunc(target)), args,
         this.func.signature.returns[0]);
+    let {hostTemplateType} = this.func;
+    if (hostTemplateType != null) {
+      lowerTemplatePatternCheck(this.#cx(), result, hostTemplateType, templateFailureMessage(hostTemplateType));
+    }
     lowerHostRefinementChecks(this.#cx(), null, conditions, result);
     if (this.#cx().reachable) {
       this.b.ret(result);
@@ -3043,6 +3069,9 @@ export final class FunctionLowerer {
       let accessor = this.func.model.resolveDeclaration(acc);
       let declared = if (accessor != null) this.func.model.getBindingType(accessor) else null;
       if (declared != null) {
+        if (isDirectTemplateCheckType(declared)) {
+          lowerTemplatePatternCheck(this.#cx(), paramVal, declared, templateFailureMessage(declared));
+        }
         lowerHostRefinementChecks(this.#cx(), null, refinementConditions(declared), paramVal);
       }
     }
@@ -7857,8 +7886,23 @@ export final class FunctionLowerer {
     }
     let outer = this.b.sourceNode;
     this.b.sourceNode = expr;
+    let instBefore = this.b.body.instCount();
     let value = this.#lowerExpressionAt(expr);
     this.b.sourceNode = outer;
+    // Only attach a global pattern type to SSA values freshly created by `expr`.
+    // Reused SSA values (such as a narrowed `Identifier` or an `AsExpression`
+    // returning its operand) carry branch-local narrowings that must not leak
+    // to dominating uses; `ValueAnalysis` tracks those path-sensitively in `Facts`.
+    if (value >= instBefore && !(expr is StringLiteral)) {
+      let written = this.func.model.valueTypeOf(expr);
+      if (written != null) {
+        let resolved = this.#cx().substituteType(written);
+        let pat = underlyingStringPattern(resolved);
+        if (pat != null) {
+          this.b.body.noteStringPattern(value, pat);
+        }
+      }
+    }
     if (this.wasm.lowersEveryClause && value != NO_VALUE) {
       this.#lowerValueRefinement(expr, value);
     }
@@ -8915,10 +8959,43 @@ export final class FunctionLowerer {
    * for effects). Mirrors streaming's IsExpression codegen.
    */
   #lowerIs(isExpr: IsExpression): i32 {
+    // A test for a template literal type (or string-pattern union / alias over
+    // one, optionally with outer `where` clauses).
+    let tplTarget = this.func.model.templateCheckOf(isExpr);
+    let clauses = this.func.model.refinementChecksOf(isExpr);
+    if (tplTarget != null) {
+      let operand = this.#lowerExpression(isExpr.expression);
+      if (!this.#cx().reachable) {
+        return NO_VALUE;
+      }
+      let tplOk = lowerTemplatePatternTest(this.#cx(), operand, tplTarget);
+      if (clauses == null || clauses.length == 0) {
+        return tplOk;
+      }
+      let i32Vt = new ValTypeI32() as ValType;
+      let refB = this.b.newBlock();
+      let doneB = this.b.newBlock();
+      let resParam = this.b.blockParam(doneB, i32Vt);
+      this.b.brIf(tplOk, refB, noValues(), doneB, oneValue(this.b.constI32(0, i32Vt)));
+      this.b.switchTo(refB);
+      let strStruct = this.wasm.classInfos[getClassKey(this.wasm.stringClass as ClassType)].structType;
+      let strVt = new ValTypeRef(strStruct) as ValType;
+      let strVal = if (isValSubtype(this.#valueType(operand), strVt)) {
+        operand
+      } else {
+        this.b.emit(IrOp.ref_cast, strVt, operand, this.b.internType(strVt))
+      };
+      let refOk = lowerRefinementTest(this.#cx(), clauses, strVal);
+      if (this.#cx().reachable) {
+        this.b.br(doneB, oneValue(refOk));
+      }
+      this.b.switchTo(doneB);
+      this.#cx().reachable = true;
+      return resParam;
+    }
     // A test for a refinement type evaluates the `where` clauses the
     // checker recorded for it. The operand is a value of a type under
     // the refinement, so there is nothing else to test.
-    let clauses = this.func.model.refinementChecksOf(isExpr);
     if (clauses != null) {
       let operand = this.#lowerExpression(isExpr.expression);
       if (!this.#cx().reachable) {

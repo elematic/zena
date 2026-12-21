@@ -8,9 +8,10 @@ import {
   TemplateLiteral,
 } from '../../ast.zena';
 import {
-  AnyRefType, ArrayType, ClassType, FunctionType, InlineTupleType, InterfaceType,
-  NullType, RecordType, TupleType, Type, UnionType, baseType,
+  AnyRefType, ArrayType, ClassType, EnumType, FunctionType, InlineTupleType, InterfaceType,
+  NullType, RecordType, StringLiteralType, TemplateLiteralType, TupleType, Type, UnionType, baseType,
 } from '../../types.zena';
+import { isStringPatternType } from '../../checker/template-literals.zena';
 import { Symbol } from '../../scope/symbol.zena';
 import { BoxAdaptation } from '../../semantic-model.zena';
 import {
@@ -108,6 +109,7 @@ export function lowerStringLiteral(cx: LoweringContext, lit: StringLiteral): i32
     cx.b.emitVoid(IrOp.global_set, strInst, cx.b.addRef(new IrRefGlobal(gw)));
     cx.b.br(doneBlock, oneValue(cx.reassertNonNull(strInst, nonNullVt)));
     cx.b.switchTo(doneBlock);
+    cx.b.body.noteStringConstant(resParam, lit.value);
     return resParam;
   }
   let litId = if (let (true, id) = cx.wasm.stringLiteralIds.get(lit.value)) id else -1;
@@ -130,9 +132,13 @@ export function lowerStringLiteral(cx: LoweringContext, lit: StringLiteral): i32
   // literals (template parts) carry no checker type — strip via the
   // value's own type instead.
   if (cx.func.model.getNodeType(lit) == null) {
-    return cx.stripNonNull(call);
+    let stripped = cx.stripNonNull(call);
+    cx.b.body.noteStringConstant(stripped, lit.value);
+    return stripped;
   }
-  return cx.reassertNonNull(call, cx.exprVt(lit));
+  let res = cx.reassertNonNull(call, cx.exprVt(lit));
+  cx.b.body.noteStringConstant(res, lit.value);
+  return res;
 }
 
 /**
@@ -373,6 +379,13 @@ function convertNonNullValueToString(cx: LoweringContext, value: i32, tOpt: Type
   }
   if (bt is ClassType) {
     return convertClassToString(cx, value, bt, loc);
+  }
+  // String-backed enums, string literal types, template literal types, and
+  // string-pattern unions all erase to String at run time (i32-backed enums
+  // are already handled above via `templateConvertHelperName`).
+  if (bt is EnumType || bt is StringLiteralType || bt is TemplateLiteralType ||
+      isStringPatternType(bt)) {
+    return value;
   }
   if (bt is InterfaceType) {
     let stringableIface = findExtendedWellKnownInterface(cx.wasm, bt, WellKnown.StringableInterface);

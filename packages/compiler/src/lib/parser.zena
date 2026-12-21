@@ -49,6 +49,7 @@ import {
   NullableTypeAnnotation,
   FunctionTypeAnnotation,
   LiteralTypeAnnotation,
+  TemplateLiteralTypeAnnotation,
   RecordTypeAnnotation,
   TupleTypeAnnotation,
   InlineTypeAnnotation,
@@ -1765,6 +1766,19 @@ export final class Parser {
       let token = this.#previous();
       return new StringLiteral(token.value, this.#makeLocation(startToken));
     }
+
+    // Template literal type pattern (e.g., `/${String}` or `hello`)
+    if (this.#match(TokenType.NoSubstitutionTemplate)) {
+      let token = this.#previous();
+      let quasis = new Array<TemplateElement>(1);
+      let raw = token.rawValue ?? token.value;
+      quasis.push(new TemplateElement(token.value, raw, true, this.#makeLocation(token)));
+      let types = new Array<TypeAnnotation>(0);
+      return new TemplateLiteralTypeAnnotation(quasis, types, this.#makeLocation(startToken));
+    }
+    if (this.#match(TokenType.TemplateHead)) {
+      return this.#parseTemplateLiteralType(startToken);
+    }
     
     // Boolean literal patterns
     if (this.#match(TokenType.True)) {
@@ -3259,6 +3273,30 @@ export final class Parser {
     
     return new TemplateLiteral(quasis, expressions, this.#makeLocation(startToken));
   }
+
+  #parseTemplateLiteralType(startToken: Token): TemplateLiteralTypeAnnotation {
+    let headToken = this.#previous();
+    let quasis = new Array<TemplateElement>(4);
+    let types = new Array<TypeAnnotation>(4);
+
+    let headRaw = headToken.rawValue ?? headToken.value;
+    quasis.push(new TemplateElement(headToken.value, headRaw, false, this.#makeLocation(headToken)));
+    types.push(this.#parseTypeAnnotation());
+
+    while (this.#match(TokenType.TemplateMiddle)) {
+      let midToken = this.#previous();
+      let midRaw = midToken.rawValue ?? midToken.value;
+      quasis.push(new TemplateElement(midToken.value, midRaw, false, this.#makeLocation(midToken)));
+      types.push(this.#parseTypeAnnotation());
+    }
+
+    this.#consume(TokenType.TemplateTail, "Expected template tail after type");
+    let tailToken = this.#previous();
+    let tailRaw = tailToken.rawValue ?? tailToken.value;
+    quasis.push(new TemplateElement(tailToken.value, tailRaw, true, this.#makeLocation(tailToken)));
+
+    return new TemplateLiteralTypeAnnotation(quasis, types, this.#makeLocation(startToken));
+  }
   
   #isArrowFunction(): boolean {
     // Look ahead to determine if this is an arrow function
@@ -3813,6 +3851,17 @@ export final class Parser {
       return new NamedTypeAnnotation('null', null, false, this.#makeLocation(startToken));
     }
     
+    // Negative number literal type
+    if (this.#check(TokenType.Minus) && this.#peek2().kind == TokenType.Number) {
+      this.#advance();
+      let token = this.#advance();
+      let lit = this.#parseNumberLiteral(token, startToken);
+      return new LiteralTypeAnnotation(
+        new NumberLiteral('-' + lit.raw, lit.loc),
+        this.#makeLocation(startToken)
+      );
+    }
+
     // Number literal type
     if (this.#check(TokenType.Number)) {
       let token = this.#advance();
@@ -3823,6 +3872,21 @@ export final class Parser {
     if (this.#check(TokenType.String)) {
       let token = this.#advance();
       return new LiteralTypeAnnotation(new StringLiteral(token.value, this.#makeLocation(startToken)), this.#makeLocation(startToken));
+    }
+
+    // Template literal type (no substitution): `hello`
+    if (this.#match(TokenType.NoSubstitutionTemplate)) {
+      let token = this.#previous();
+      let quasis = new Array<TemplateElement>(1);
+      let raw = token.rawValue ?? token.value;
+      quasis.push(new TemplateElement(token.value, raw, true, this.#makeLocation(token)));
+      let types = new Array<TypeAnnotation>(0);
+      return new TemplateLiteralTypeAnnotation(quasis, types, this.#makeLocation(startToken));
+    }
+
+    // Template literal type (with substitutions): `/${String}`
+    if (this.#match(TokenType.TemplateHead)) {
+      return this.#parseTemplateLiteralType(startToken);
     }
     
     // `inline T`: the operand is a whole union, so `inline A | B` is

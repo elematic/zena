@@ -35,6 +35,7 @@ import {
   checkMixinDeclaration, checkSymbolDeclaration, checkTypeAliasDeclaration
 } from './declarations.zena';
 import { checkExpression, checkOperand, validateConditionType } from './expressions.zena';
+import { hasTemplateOrStringLiteral } from './template-literals.zena';
 import { findImplementedInterfaceTransitiveInChecker } from './generics.zena';
 import { checkCyclicImportRules, prescanPendingFunctions } from './module.zena';
 import {
@@ -1087,11 +1088,12 @@ function checkVariableDeclaration(
     }
   }
 
-  // When an unannotated `var` widened a structural refinement to its base
-  // type, record the initial refinement in flow so reads before mutation
-  // retain the refinement fact (guarded by `#keepsRefinement`).
+  // When an unannotated `var` widened a structural refinement or template
+  // literal type to its base type, record the initial type in flow so reads
+  // before mutation retain the fact (guarded by `#keepsRefinement`).
   if (kind == "var" && typeAnnotation == null && pattern is IdentifierPattern &&
-      !typesEqual(declType, initType) && refinementIn(initType) != null) {
+      !typesEqual(declType, initType) &&
+      (refinementIn(initType) != null || hasTemplateOrStringLiteral(initType))) {
     let initSym = ctx.model.resolveDeclaration(pattern);
     if (initSym != null) {
       ctx.recordInitialFlowType(initSym.id, initType);

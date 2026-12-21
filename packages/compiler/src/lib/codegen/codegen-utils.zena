@@ -8,7 +8,7 @@ import {
   NullType, VoidType, ClassType, InterfaceType, ArrayType, RecordType,
   TupleType, InlineTupleType, InlineParamType, InlineRecordType, inlineOf, UnionType, TypeParameterType, FunctionType, UnknownType, typeToString,
   MixinType, MixinKey, instantiateClassType, TypeAliasType, EnumType, ErrorType, HoleType, NeverType, ThisType,
-  AnyRefType, EqRefType, ExternRefType, StringLiteralType, NumLiteralType, baseType, ErasedType,
+  AnyRefType, EqRefType, ExternRefType, StringLiteralType, TemplateLiteralType, NumLiteralType, baseType, ErasedType,
   MethodInfo, countTypeKey, countCodegenFunctionType, internFunctionType, mergeRow, mergeTupleRow,
   recursiveAliasKey, integerLiteralMagnitude, integerLiteralRadix, stripNumericUnderscores,
   OwnershipHandle, ownershipHandleOf, ownershipHandleInner, representsRestricted, isScopedType,
@@ -368,7 +368,21 @@ export function isConcrete(t: Type): boolean {
 }
 
 
+/**
+ * Specialization key of the current compilation's `String` class (`String_s<id>`),
+ * so `TemplateLiteralType`, `StringLiteralType`, and string-pattern unions
+ * share the exact specialization key of `String` even before type erasure.
+ */
+var stringClassSpecKey = '';
+
+export function setStringClassSpecializationKey(ct: ClassType): void {
+  stringClassSpecKey = getTypeKeyForSpecialization(ct);
+}
+
 export function getTypeKeyForSpecialization(t: Type): String {
+  if (t is StringLiteralType || t is TemplateLiteralType) {
+    return if (stringClassSpecKey.length > 0) stringClassSpecKey else 'string';
+  }
   let cached = t.specializationKeyCache;
   if (cached != null) {
     return cached;
@@ -380,7 +394,9 @@ export function getTypeKeyForSpecialization(t: Type): String {
     t.specializationKeyCache = recursiveAliasKey(t);
   }
   let key = getTypeKeyForSpecializationRaw(t);
-  t.specializationKeyCache = key;
+  if (stringClassSpecKey.length > 0) {
+    t.specializationKeyCache = key;
+  }
   countTypeKey(key);
   return key;
 }
@@ -501,15 +517,29 @@ function getTypeKeyForSpecializationRaw(type: Type): String {
     case TypeParameterType as tp: "erased"
     case ErasedType: "erased"
     case UnionType {types}: {
-      let parts = new Array<String>.fixed(1 + 2 * types.length, "");
-      parts[0] = "union";
-      var i = 0;
-      while (i < types.length) {
-        parts[1 + 2 * i] = "_";
-        parts[2 + 2 * i] = getTypeKeyForSpecialization(types[i]);
-        i += 1;
+      // Deduplicate member keys so string-pattern unions (`Route`) and
+      // nullable string-pattern unions (`Route?`) share the exact
+      // specialization key of `String` and `String?`.
+      let unique = new Array<String>();
+      for (let m in types) {
+        let mk = getTypeKeyForSpecialization(m);
+        if (!unique.contains(mk)) {
+          unique.push(mk);
+        }
       }
-      String.fromParts(parts)
+      if (unique.length == 1) {
+        unique[0]
+      } else {
+        let parts = new Array<String>.fixed(1 + 2 * unique.length, "");
+        parts[0] = "union";
+        var i = 0;
+        while (i < unique.length) {
+          parts[1 + 2 * i] = "_";
+          parts[2 + 2 * i] = unique[i];
+          i += 1;
+        }
+        String.fromParts(parts)
+      }
     }
     case FunctionType as ft: {
       let parts = new Array<String>.fixed(3 + 2 * ft.parameters.length, "");
@@ -533,7 +563,8 @@ function getTypeKeyForSpecializationRaw(type: Type): String {
     case AnyRefType: "anyref"
     case EqRefType: "eqref"
     case ExternRefType: "externref"
-    case StringLiteralType: "string"
+    case StringLiteralType | TemplateLiteralType:
+      if (stringClassSpecKey.length > 0) stringClassSpecKey else "string"
     case NumLiteralType: "number"
     case ThisType: "this"
     case _: "unknown"
@@ -1720,6 +1751,7 @@ export function templateConvertHelperName(t: Type): String {
     case I8Type: 'i32ToString'
     case I16Type: 'i32ToString'
     case BooleanType: 'boolToString'
+    case EnumType {backingType}: templateConvertHelperName(backingType)
     case _: ''
   };
 }

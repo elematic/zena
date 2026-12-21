@@ -40,6 +40,10 @@ import {
 } from './equality.zena';
 import { valueEqOperand } from '../value-equality.zena';
 import { lowerRefinementChecks } from './contracts.zena';
+import { lowerTemplatePatternCheck } from './template-types.zena';
+import { isStringPatternType } from '../../checker/template-literals.zena';
+import { templateFailureMessage } from '../../checker/template-literals.zena';
+import { substituteTypeParamsInFunctionContext } from '../type-mapping.zena';
 import { lowerNullishCoalesce } from './control-flow.zena';
 import { lowerBigIntLiteral } from './templates.zena';
 import { exactLiteralFields, isTupleTag, lowerExpr, lowerIntoSlots, tupleTagTest } from './lowering.zena';
@@ -51,13 +55,17 @@ function bail(cx: LoweringContext, reason: String): never {
   throw new ZirUnsupported(`${reason} @${cx.func.name ?? '?'}`);
 }
 
-/** Base type of the substituted checked type (unions unwrapped). */
+/** Base type of the substituted checked type (unions unwrapped, string patterns as String). */
 function substitutedBaseType(cx: LoweringContext, expr: Expression): Type | null {
   let t = cx.substitutedNodeType(expr);
   if (t == null) {
     return null;
   }
-  return baseType(t);
+  let bt = baseType(t);
+  if (isStringPatternType(bt) && cx.wasm.stringClass != null) {
+    return cx.wasm.stringClass as Type;
+  }
+  return bt;
 }
 
 /** Whether the operand's checked type is unsigned (name-driven: only
@@ -297,19 +305,31 @@ function extensionEqClassOf(cx: LoweringContext, tIn: Type): ClassType | null {
  */
 function equalityClassOf(cx: LoweringContext, tIn: Type): ClassType | null {
   var t = tIn;
-  if (t is UnionType) {
+  if (isStringPatternType(t) && cx.wasm.stringClass != null) {
+    t = cx.wasm.stringClass as Type;
+  } else if (t is UnionType) {
     var nonNull: Type | null = null;
+    var allStringPattern = true;
     var count = 0;
     for (let m in t.types) {
       if (!(m is NullType)) {
         nonNull = m;
         count += 1;
+        if (!isStringPatternType(m)) {
+          allStringPattern = false;
+        }
       }
     }
-    if (count != 1 || nonNull == null) {
+    if (count > 0 && allStringPattern && cx.wasm.stringClass != null) {
+      t = cx.wasm.stringClass as Type;
+    } else if (count != 1 || nonNull == null) {
       return null;
+    } else {
+      t = baseType(nonNull);
     }
-    t = baseType(nonNull);
+  }
+  if (isStringPatternType(t) && cx.wasm.stringClass != null) {
+    t = cx.wasm.stringClass as Type;
   }
   if (!(t is ClassType)) {
     return null;
@@ -1064,6 +1084,13 @@ function checkedTupleCast(cx: LoweringContext, expr: AsExpression, value: i32,
 
 export function lowerAs(cx: LoweringContext, expr: AsExpression): i32 {
   let value = lowerAsValue(cx, expr);
+  // A cast to a template literal type (or string-pattern union / alias over one)
+  // runs the template matcher first, throwing ContractError on failure.
+  let tplTarget = cx.func.model.templateCheckOf(expr);
+  if (tplTarget != null && cx.reachable && value >= 0) {
+    let resolved = substituteTypeParamsInFunctionContext(cx.wasm, cx.func, tplTarget);
+    lowerTemplatePatternCheck(cx, value, resolved, templateFailureMessage(resolved), expr);
+  }
   // A cast to a refinement type is its operand, checked: the `where`
   // clauses the checker recorded for it run with `self` standing for
   // the value (docs/design/refinement-types.md, "Running").

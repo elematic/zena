@@ -1,0 +1,168 @@
+// @mode: run
+// @stdout: ok
+
+// Runtime matching (`is`, `as`, `match`) across all matcher shapes:
+// exact literal, prefix/suffix with overlap check, multi-String holes,
+// canonical integers (bounds/signs/leading-zeros), ambiguous patterns,
+// `where` refinement holes, string-pattern unions, `String?`/`anyref`,
+// and `ContractError` on failed `as`.
+
+type Exact = `hello`;
+type AbsPath = `/${String}`;
+type ZenaExt = `${String}.zena`;
+type SlashWrapped = `/${String}/`;
+type MultiStr = `a${String}b${String}c`;
+type HostPort = `${String}:${u16}`;
+type DashI32 = `${String}-${i32}`;
+type TwoU8 = `${u8}${u8}`;
+type IntI8 = `n=${i8}`;
+type IntU8 = `n=${u8}`;
+type IntI16 = `n=${i16}`;
+type IntU16 = `n=${u16}`;
+type IntI32 = `n=${i32}`;
+type IntU32 = `n=${u32}`;
+type IntI64 = `n=${i64}`;
+type IntU64 = `n=${u64}`;
+type Port = u16 where (self >= 1);
+type LocalPort = `localhost:${Port}`;
+type NonEmpty = String where (!self.isEmpty);
+type DashNonEmpty = `${NonEmpty}-${NonEmpty}`;
+type Route = `GET /${String}` | `POST /${String}`;
+
+class Dummy(x: i32)
+
+function check(cond: boolean, label: String): void {
+  if (!cond) {
+    throw new Error('FAILED: ' + label);
+  }
+}
+
+function failsCast(fn: () => String): boolean {
+  try {
+    fn();
+    return false;
+  } catch (e) {
+    return e is ContractError;
+  }
+}
+
+export function main(): void {
+  // 1. Exact literal, prefix, suffix, prefix+suffix overlap.
+  let s1: String = 'hello';
+  let s2: String = 'world';
+  check(s1 is Exact, 'exact true');
+  check(!(s2 is Exact), 'exact false');
+
+  let slash: String = '/';
+  let twoSlash: String = '//';
+  let wrapped: String = '/abc/';
+  let rel: String = 'abc/';
+  check(slash is AbsPath, 'prefix /');
+  check(!(rel is AbsPath), 'prefix fail');
+  check('a.zena' is ZenaExt, 'suffix ok');
+  check(!('a.txt' is ZenaExt), 'suffix fail');
+  // Overlap check: '/' has length 1 < 2, so it must NOT match `/${String}/`.
+  check(!(slash is SlashWrapped), 'overlap / must fail');
+  check(twoSlash is SlashWrapped, 'overlap // ok');
+  check(wrapped is SlashWrapped, 'wrapped ok');
+
+  // 2. Multiple plain String holes (sequential leftmost indexOf).
+  let m1: String = 'a11b22c';
+  let m2: String = 'abc';
+  let m3: String = 'a11c';
+  let m4: String = 'abbcc';
+  check(m1 is MultiStr, 'multi 1');
+  check(m2 is MultiStr, 'multi 2');
+  check(!(m3 is MultiStr), 'multi 3');
+  check(m4 is MultiStr, 'multi 4');
+
+  // 3. Canonical integer bounds and rejection of non-canonical forms.
+  check('n=-128' is IntI8, 'i8 min');
+  check('n=127' is IntI8, 'i8 max');
+  check(!('n=128' is IntI8), 'i8 overflow');
+  check(!('n=-129' is IntI8), 'i8 underflow');
+  check('n=0' is IntU8, 'u8 zero');
+  check('n=255' is IntU8, 'u8 max');
+  check(!('n=256' is IntU8), 'u8 overflow');
+  check(!('n=-1' is IntU8), 'u8 neg');
+  check(!('n=-0' is IntI8), 'i8 -0 rejected');
+  check(!('n=+1' is IntI8), 'i8 +1 rejected');
+  check(!('n=007' is IntI8), 'i8 leading zero rejected');
+  check(!('n=' is IntI8), 'i8 empty rejected');
+  check('n=-32768' is IntI16, 'i16 min');
+  check('n=32767' is IntI16, 'i16 max');
+  check(!('n=32768' is IntI16), 'i16 overflow');
+  check('n=65535' is IntU16, 'u16 max');
+  check(!('n=65536' is IntU16), 'u16 overflow');
+  check('n=-2147483648' is IntI32, 'i32 min');
+  check('n=2147483647' is IntI32, 'i32 max');
+  check(!('n=2147483648' is IntI32), 'i32 overflow');
+  check('n=4294967295' is IntU32, 'u32 max');
+  check(!('n=4294967296' is IntU32), 'u32 overflow');
+  check('n=-9223372036854775808' is IntI64, 'i64 min');
+  check('n=9223372036854775807' is IntI64, 'i64 max');
+  check(!('n=9223372036854775808' is IntI64), 'i64 overflow');
+  check('n=18446744073709551615' is IntU64, 'u64 max');
+  check(!('n=18446744073709551616' is IntU64), 'u64 overflow');
+
+  // 4. Ambiguous patterns (existential matching).
+  let ipv6: String = '::1:8080';
+  check(ipv6 is HostPort, '::1:8080 matches ${String}:${u16}');
+  check(!('::1:99999' is HostPort), '::1:99999 fails');
+  let negDash: String = 'foo--42';
+  check(negDash is DashI32, 'foo--42 matches ${String}-${i32}');
+  let split100: String = '100';
+  check(split100 is TwoU8, '100 matches ${u8}${u8} as 10 + 0');
+  check(!('00' is TwoU8) == false, '00 matches 0 + 0');
+  check(!('001' is TwoU8), '001 fails ${u8}${u8}');
+
+  // 5. `where` refinement holes.
+  let lpOk: String = 'localhost:8080';
+  let lpZero: String = 'localhost:0';
+  check(lpOk is LocalPort, 'localhost:8080 ok');
+  check(!(lpZero is LocalPort), 'localhost:0 fails Port where self >= 1');
+  let dne1: String = '-a-b';
+  let dne2: String = '-a';
+  check(dne1 is DashNonEmpty, '-a-b matches ${NonEmpty}-${NonEmpty} as "-a" + "-" + "b"');
+  check(!(dne2 is DashNonEmpty), '-a fails ${NonEmpty}-${NonEmpty}');
+
+  // 6. String-pattern union in `is` and `as`.
+  let r1: String = 'GET /home';
+  let r2: String = 'POST /api';
+  let r3: String = 'DELETE /api';
+  check(r1 is Route, 'route GET');
+  check(r2 is Route, 'route POST');
+  check(!(r3 is Route), 'route DELETE fails');
+  let castedRoute = r1 as Route;
+  check(castedRoute == 'GET /home', 'cast route ok');
+  check(failsCast(() => r3 as Route), 'cast route throws ContractError');
+  check(failsCast(() => rel as AbsPath), 'cast AbsPath throws ContractError');
+
+  // 7. `String?` and `anyref` in `is`.
+  let maybeNull: String? = null;
+  let maybeOk: String? = '/ok';
+  let maybeBad: String? = 'no';
+  check(!(maybeNull is AbsPath), 'null is not AbsPath');
+  check(maybeOk is AbsPath, 'String? /ok is AbsPath');
+  check(!(maybeBad is AbsPath), 'String? no is not AbsPath');
+  let anyDummy: anyref = new Dummy(1);
+  let anyStr: anyref = '/any';
+  check(!(anyDummy is AbsPath), 'Dummy anyref is not AbsPath');
+  check(anyStr is AbsPath, 'String anyref /any is AbsPath');
+
+  // 8. `match` arms (`case `...`:` and `case `...` as name:`).
+  let matched = match (r1) {
+    case `POST /${String}`: 'post'
+    case `GET /${String}` as g: 'got:' + g
+    case _: 'other'
+  };
+  check(matched == 'got:GET /home', 'match as binding');
+
+  let matchedAny = match (anyStr) {
+    case `/${String}` as p: 'path:' + p
+    case _: 'nope'
+  };
+  check(matchedAny == 'path:/any', 'match anyref binding');
+
+  console.log('ok');
+}
