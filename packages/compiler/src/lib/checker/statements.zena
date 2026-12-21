@@ -56,6 +56,9 @@ import {
   extractFutureValueType, getIterationProtocol,
   pendingStepFutureType
 } from './protocols.zena';
+import {
+  detectForLoopCounter, detectWhileLoopCounter, recordForInRangeBounds
+} from './refinement-flow.zena';
 import { isAssignableTo, refinementIn, typesEqual } from './relations.zena';
 import { widenVarType } from './unions.zena';
 
@@ -471,6 +474,7 @@ case _: {
           // Consequent body with TRUE narrowings on its flow path.
           ctx.enterScope();
           ctx.pushFlowNarrowings(branches.whenTrue);
+          ctx.pushFlowCondition(testExpr, true);
           checkFirstClassBranch(ctx, consequent, firstClassThen);
           ctx.exitScope();
           let trueEnd = ctx.currentFlow;
@@ -484,6 +488,7 @@ case _: {
           // assignment's stored type rides the true path.
           ctx.setFlow(preBranchFlow);
           ctx.pushFlowNarrowings(branches.whenFalse);
+          ctx.pushFlowCondition(testExpr, false);
           if (alternate != null) {
             ctx.enterScope();
             checkFirstClassBranch(ctx, alternate, firstClassElse);
@@ -522,6 +527,7 @@ case _: {
           ctx.exitFlowLoop(afterTest);
         }
         case _: {
+          let preLoopFlow = ctx.currentFlow;
           ctx.enterFlowLoop();
           recordLoopAssignments(ctx, stmt);
           checkLoopInvariants(ctx, invariants);
@@ -535,12 +541,15 @@ case _: {
           // edge carries the inverse.
           let branches = conditionNarrowings(ctx, testExpr);
           ctx.pushFlowNarrowings(branches.whenTrue);
+          ctx.pushFlowCondition(testExpr, true);
+          detectWhileLoopCounter(ctx, testExpr, body, preLoopFlow);
           ctx.enterLoop();
           checkStatement(ctx, body);
           ctx.exitLoop();
           let bodyEnd = ctx.currentFlow;
           ctx.setFlow(afterTest);
           ctx.pushFlowNarrowings(branches.whenFalse);
+          ctx.pushFlowCondition(testExpr, false);
           // `while (true)` is left only by a `break`.
           let falseExit = if (isTrueLiteral(testExpr)) {
             ctx.unreachableFlow()
@@ -569,6 +578,7 @@ case _: {
       // the loop. The update is checked before the body (its check
       // order), which on the graph approximates "before each iteration
       // after the first" — conservative for narrowing.
+      let preLoopFlow = ctx.currentFlow;
       ctx.enterFlowLoop();
       recordLoopAssignments(ctx, stmt);
       checkLoopInvariants(ctx, invariants);
@@ -580,10 +590,12 @@ case _: {
         afterTest = ctx.currentFlow;
         let branches = conditionNarrowings(ctx, test);
         ctx.pushFlowNarrowings(branches.whenTrue);
+        ctx.pushFlowCondition(test, true);
         // The exit means the test was false.
         let inBody = ctx.currentFlow;
         ctx.setFlow(afterTest);
         ctx.pushFlowNarrowings(branches.whenFalse);
+        ctx.pushFlowCondition(test, false);
         falseExit = ctx.currentFlow;
         ctx.setFlow(inBody);
       }
@@ -594,6 +606,12 @@ case _: {
       if (update != null) {
         checkExpression(ctx, update, null);
       }
+      // `update` runs after `body` (before the next `test`), so re-establish
+      // `test` and any counted-loop bound on the flow entering `body`.
+      if (test != null) {
+        ctx.pushFlowCondition(test, true);
+      }
+      detectForLoopCounter(ctx, test, update, body, preLoopFlow);
       ctx.enterLoop();
       checkStatement(ctx, body);
       ctx.exitLoop();
@@ -955,6 +973,7 @@ case _: {
         );
       }
       bindPattern(ctx, pattern, elementType);
+      recordForInRangeBounds(ctx, pattern, iterable);
       // An element an iteration binds is the body's to consume or
       // release, as an `if let`'s binding is its branch's: it is
       // released at the end of the iteration unless the body moves it
@@ -1058,6 +1077,15 @@ function checkVariableDeclaration(
 
   // Bind the declared names in the pattern.
   bindPattern(ctx, pattern, declType);
+
+  // Record the initializer expression in flow for specified refinement rules
+  // (e.g. `var i = 0;`, `var i = xs.length;`, `let s = '/' + name;`).
+  if (pattern is IdentifierPattern && !(init is NullLiteral && init.loc == null)) {
+    let bindSym = ctx.model.resolveDeclaration(pattern);
+    if (bindSym != null) {
+      ctx.pushFlowVarBind(bindSym.id, init);
+    }
+  }
 
   // When an unannotated `var` widened a structural refinement to its base
   // type, record the initial refinement in flow so reads before mutation

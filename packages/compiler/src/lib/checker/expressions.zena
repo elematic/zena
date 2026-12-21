@@ -50,7 +50,7 @@ import {
 import { checkMatchCaseBody, checkMatchExpr } from './match.zena';
 import { checkDecoratedExpression, checkNodeLiteral } from './ui.zena';
 import {
-  accessMemberKey, checkIndexExpression, discriminatedRecordMember, checkIndexWrite, checkMemberExpression, displayMemberName, isStaticReceiver, resolveArrayBackingClass, staticAccessMismatch, staticMemberHint
+  accessMemberKey, checkIndexExpression, discriminatedRecordMember, checkIndexWrite, checkMemberExpression, displayMemberName, isCheckedArrayType, isStaticReceiver, resolveArrayBackingClass, staticAccessMismatch, staticMemberHint
 } from './members.zena';
 import {
   applyFalseNarrowingFromCondition, applyTrueNarrowingFromCondition,
@@ -64,6 +64,10 @@ import {
   checkPattern, collectPatternInstantiations, getTuplePatternElementTypes, narrowTypeByPattern
 } from './patterns.zena';
 import { awaitedFutureValueType, extractFutureValueType, protocolPayloadType } from './protocols.zena';
+import {
+  flowSatisfiesCompoundRefinement, flowSatisfiesRefinement,
+  structuralRefinementTargetOf
+} from './refinement-flow.zena';
 import { refinementExpectedOfLiteral, typeLiteralAsRefinement } from './refinement-literals.zena';
 import {
   ClosedRelation, checkGuardedCast, checkTypeParameterCast, closedRelation,
@@ -160,6 +164,16 @@ export function checkExpression(ctx: CheckerContext, expr: Expression, expectedT
       isChainRoot || inChainInterior);
   if (literalOf != null) {
     t = typeLiteralAsRefinement(ctx, expr, t, literalOf, false);
+  } else if (innerExpected != null && !(t is ErrorType) && !(t is NeverType)) {
+    // Specified flow rules: a proved base value satisfies a structural `where`
+    // refinement with no cast and no run-time check (`distinct`/`opaque` stay excluded).
+    let flowTarget = structuralRefinementTargetOf(innerExpected);
+    if (flowTarget != null &&
+        !isAssignableTo(ctx, t, flowTarget) &&
+        isAssignableTo(ctx, t, refinementBase(flowTarget)) &&
+        flowSatisfiesRefinement(ctx, expr, t, flowTarget)) {
+      t = flowTarget;
+    }
   }
   if (isChainRoot) {
     let shortCircuits = ctx.chainShortCircuits;
@@ -724,9 +738,17 @@ function checkExpressionInner(
     }
     if (operator != null) {
       // We know op is set and not "??". Act like a binary expression: left + right.
-      effectiveType = checkBinaryExpression(ctx, leftType, operator, left, value, loc, expr);
+      let opExpected = if (isStructuralRefinement(leftType)) refinementBase(leftType) else leftType;
+      effectiveType = checkBinaryExpression(ctx, opExpected, operator, left, value, loc, expr);
       if (isNumericType(leftType) && isNumericType(effectiveType)) {
         ctx.setNodeType(value, effectiveType);
+      }
+      let compoundTarget = structuralRefinementTargetOf(leftType);
+      if (compoundTarget != null && !(effectiveType is ErrorType) &&
+          !isAssignableTo(ctx, effectiveType, compoundTarget) &&
+          isAssignableTo(ctx, effectiveType, refinementBase(compoundTarget)) &&
+          flowSatisfiesCompoundRefinement(ctx, operator, left, value, effectiveType, compoundTarget)) {
+        effectiveType = compoundTarget;
       }
     }
 
@@ -778,9 +800,24 @@ function checkExpressionInner(
             }
           }
           ctx.recordFlowAssignment(info.id, stored);
+          ctx.pushFlowVarBind(info.id, value, operator ?? "");
         }
       }
       case MemberExpression as lm: {
+        // Record mutable field write on flow so refinement facts over it are invalidated.
+        if (lm.object is ThisExpression) {
+          let rawProp = getMemberPropertyName(lm.isSymbolAccess, lm.property.name);
+          var canonicalProp = rawProp;
+          let curCls = ctx.currentClass;
+          if (curCls != null && curCls.fieldSetterNames != null) {
+            if (let (true, priv) = (curCls.fieldSetterNames as HashMap<String, String>).get(rawProp)) {
+              canonicalProp = priv;
+            }
+          }
+          ctx.recordFlowMutation(canonicalProp, false);
+        } else {
+          ctx.recordFlowMutation("", true);
+        }
         // A store into a `scoped T` field replaces the value it holds,
         // which only the specialization can say what to do with.
         if (operator == null && scopedFieldInfo(ctx, lm) != null) {
@@ -811,6 +848,13 @@ function checkExpressionInner(
               );
             }
           }
+        }
+      }
+      case IndexExpression as idx: {
+        ctx.recordFlowMutation("", true);
+        let objType = ctx.model.getNodeType(idx.object);
+        if (objType != null && isCheckedArrayType(ctx, subtractNullFromType(objType))) {
+          ctx.pushFlowIndexBounds(idx.index);
         }
       }
       case _: {}
@@ -939,11 +983,13 @@ function checkExpressionInner(
         let preBranchFlow = ctx.currentFlow;
         let narrowings = conditionNarrowings(ctx, testExpr);
         ctx.pushFlowNarrowings(narrowings.whenTrue);
+        ctx.pushFlowCondition(testExpr, true);
         let consType = checkIfBranchNode(ctx, consequent, expectedType);
         let trueEnd = ctx.currentFlow;
 
         ctx.setFlow(preBranchFlow);
         ctx.pushFlowNarrowings(narrowings.whenFalse);
+        ctx.pushFlowCondition(testExpr, false);
         var altType: Type = new VoidType();
         if (alternate != null) {
           altType = checkIfBranchNode(ctx, alternate, expectedType);
@@ -2501,9 +2547,14 @@ function checkBinaryExpression(
     let isCompound = node != null && node is AssignmentExpression;
 
     // Determine the contextual type from expectedType (numeric or BigInt context)
-    let contextualBigInt = if (operator != "/") unwrapBigIntTarget(expectedType) else null;
-    let contextualType: Type | null = if (expectedType != null && isNumericOrNumericTypeParam(expectedType)) {
+    let expectedBase = if (expectedType != null && isStructuralRefinement(expectedType)) {
+      refinementBase(expectedType)
+    } else {
       expectedType
+    };
+    let contextualBigInt = if (operator != "/") unwrapBigIntTarget(expectedBase) else null;
+    let contextualType: Type | null = if (expectedBase != null && isNumericOrNumericTypeParam(expectedBase)) {
+      expectedBase
     } else {
       contextualBigInt
     };

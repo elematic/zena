@@ -1,0 +1,214 @@
+// @mode: check
+
+// Negative soundness tests for specified flow rules:
+// integer wrap/underflow, float NaN, nominal distinct/opaque barriers,
+// debug clauses, reassigned vars, closure capture/mutation, mutable fields,
+// and module globals must ALL remain compile errors.
+
+type NonNegative = i32 where (self >= 0);
+type Positive = i32 where (self > 0);
+type PositiveF64 = f64 where (self > 0.0);
+type AbsPath = String where (self.startsWith('/'));
+type NonEmpty = String where (!self.isEmpty);
+
+distinct type Port = i32 where (self > 0 && self < 65536);
+opaque type SecretPort = i32 where (self > 0 && self < 65536);
+
+function takesNN(n: NonNegative): i32 {
+  return n;
+}
+function takesPos(n: Positive): i32 {
+  return n;
+}
+function takesPosF64(x: PositiveF64): f64 {
+  return x;
+}
+function takesPort(p: Port): i32 {
+  return p as i32;
+}
+function takesSecret(p: SecretPort): i32 {
+  return p as i32;
+}
+function takesAbs(p: AbsPath): i32 {
+  return p.utf8.length;
+}
+function takesNonEmpty(s: NonEmpty): i32 {
+  return s.utf8.length;
+}
+
+// 1. Integer wrap and underflow must NEVER be accepted.
+function wrapAndUnderflow(nn: NonNegative, pos: Positive, x: i32): i32 {
+  // `nn` can be i32.MAX, so `nn + 1` wraps to i32.MIN.
+  let a: NonNegative = nn + 1; // @error: Type mismatch
+  // `nn` can be 0, so `nn - 1` can be -1.
+  let b: NonNegative = nn - 1; // @error: Type mismatch
+  // `pos` can be i32.MAX, so `pos + 1` wraps to i32.MIN.
+  let c: Positive = pos + 1; // @error: Type mismatch
+  // Compound `+=` on unbounded `var: NonNegative` can wrap.
+  var v: NonNegative = nn;
+  v += 1; // @error: Type mismatch
+  // Unbounded `x > 0` without upper bound cannot prove `x + 1 > 0`.
+  if (x > 0) {
+    let d: Positive = x + 1; // @error: Type mismatch
+    return d;
+  }
+  return a + b + c + v;
+}
+
+// 2. Counted loops that can wrap must NOT prove NonNegative.
+function wrappingLoops(n: i32): i32 {
+  var sum = 0;
+  // `i <= n` allows `i == i32.MAX`, so `i += 1` wraps to i32.MIN.
+  for (var i = 0; i <= n; i += 1) {
+    sum += takesNN(i); // @error: Type mismatch
+  }
+  // `i < n` with step 2 allows `i == i32.MAX - 1`, so `i += 2` wraps.
+  for (var j = 0; j < n; j += 2) {
+    sum += takesNN(j); // @error: Type mismatch
+  }
+  // Loop body modifies counter.
+  for (var k = 0; k < n; k += 1) {
+    k -= 2;
+    sum += takesNN(k); // @error: Type mismatch
+  }
+  return sum;
+}
+
+// 3. Float NaN soundness: `!(x <= 0.0)` does NOT imply `x > 0.0`.
+function floatNaN(x: f64): f64 {
+  if (!(x <= 0.0)) {
+    return takesPosF64(x); // @error: Type mismatch
+  }
+  if (x <= 0.0) {
+    return 0.0;
+  }
+  return takesPosF64(x); // @error: Type mismatch
+}
+
+// 4. Nominal `distinct` and `opaque` barriers are never bypassed by flow rules.
+function nominalBarriers(n: i32): i32 {
+  if (n > 0 && n < 65536) {
+    let a = takesPort(n); // @error: Type mismatch
+    let b = takesSecret(n); // @error: Type mismatch
+    return a + b;
+  }
+  return 0;
+}
+
+// 5. `debug` clauses are omitted in release builds and must NOT prove refinements.
+function debugClauses(x: i32, y: i32): i32 debug requires (x > 0) {
+  debug assert (y > 0);
+  let a = takesPos(x); // @error: Type mismatch
+  let b = takesPos(y); // @error: Type mismatch
+  return a + b;
+}
+
+// 6. Reassignment invalidates flow facts (numbers and pure-call congruence).
+function reassigned(start: i32, s: String, other: String): i32 {
+  var x = start;
+  if (x > 0) {
+    x = -1;
+    let a = takesPos(x); // @error: Type mismatch
+    return a;
+  }
+  var p = s;
+  if (p.startsWith('/')) {
+    p = other;
+    let b = takesAbs(p); // @error: Type mismatch
+    return b;
+  }
+  return 0;
+}
+
+// 7. Closure capture and mutation soundness.
+function closureCapture(start: i32): i32 {
+  var x = start;
+  if (x > 0) {
+    let later = () => takesPos(x); // @error: Type mismatch
+    x = 0;
+    return later();
+  }
+  return 0;
+}
+
+function closureMutatesBefore(start: i32): i32 {
+  var x = start;
+  let reset = () => {
+    x = 0;
+  };
+  if (x > 0) {
+    reset();
+    return takesPos(x); // @error: Type mismatch
+  }
+  return 0;
+}
+
+function closureMutatesLaterInLoop(start: i32): i32 {
+  var x = start;
+  var total = 0;
+  var reset = () => {};
+  for (let i in 0..3) {
+    if (x > 0) {
+      reset();
+      total += takesPos(x);
+    }
+    reset = () => { // @error: This closure assigns 'x', which the loop it is in reads as 'Positive'
+      x = 0;
+    };
+  }
+  return total;
+}
+
+// 8. Mutable `this.#field` invalidation across writes, calls, and closures.
+final class MutableFieldClass {
+  var #length: NonNegative = 0;
+  var #raw: i32 = 0;
+  invariant (this.#raw >= 0);
+
+  #reset(): void {
+    this.#length = 0;
+  }
+
+  badAfterCall(): void {
+    if (this.#length > 0) {
+      this.#reset();
+      this.#length -= 1; // @error: Type mismatch
+    }
+  }
+
+  badAfterWrite(n: i32): i32 {
+    this.#raw = n;
+    return takesNN(this.#raw); // @error: Type mismatch
+  }
+
+  badInClosure(): i32 {
+    if (this.#length > 0) {
+      let f = () => takesPos(this.#length); // @error: Type mismatch
+      this.#length = 0;
+      return f();
+    }
+    return 0;
+  }
+}
+
+// 9. Module `var` and public `var` field on another object are never trusted.
+var globalCount = 10;
+
+function resetGlobal(): void {
+  globalCount = 0;
+}
+
+final class PublicMutable {
+  var count: i32 = 0;
+}
+
+function untrustedMutableState(obj: PublicMutable): i32 {
+  if (globalCount > 0) {
+    resetGlobal();
+    return takesPos(globalCount); // @error: Type mismatch
+  }
+  if (obj.count > 0) {
+    return takesPos(obj.count); // @error: Type mismatch
+  }
+  return 0;
+}

@@ -1,11 +1,11 @@
 import { growable } from 'zena:core';
 import {
-  CallExpression, Expression, FunctionExpression, Identifier,
+  CallExpression, Expression, FunctionDeclaration, FunctionExpression, Identifier,
   MemberExpression, NewExpression, Node, NullLiteral, SourceLocation,
   StringLiteral, TypeAnnotation, samePostfixChain
 } from '../ast.zena';
 import {
-  ClassType, ErrorType, FunctionType, InlineTupleType as InlineTupleT, InterfaceType, NeverType, NullType, TupleType as TupleT, Type,
+  ClassType, ErrorType, FunctionType, InlineTupleType as InlineTupleT, InterfaceType, MethodInfo, NeverType, NullType, TupleType as TupleT, Type,
   TypeParameterType, UnionType as UnionT, UnknownType, VoidType, baseType, internFunctionType,
   mentionsTypeParams, requiredParameterCount, typeToString, unwrapAliases
 } from '../types.zena';
@@ -29,7 +29,8 @@ import {
   recordArgumentMove, rejectSecondClassFunctionTypeArgs, sharesArgument,
   scopedElementsExpected
 } from './ownership.zena';
-import { isAssignableTo, isBoxablePrimitive } from './relations.zena';
+import { structuralRefinementTargetOf } from './refinement-flow.zena';
+import { isAssignableTo, isBoxablePrimitive, isWellKnownClassType } from './relations.zena';
 import { createUnionType, stripNull, subtractNullFromType } from './unions.zena';
 
 // ============================================================================
@@ -483,7 +484,49 @@ export function checkCallExpression(
     return if (sanctioned) createUnionType(types) else createUnionType(types, ctx, call.loc);
   }
 
+  // Non-readonly calls may mutate `this.#` fields or heap state.
+  if (callMayMutateFlowState(ctx, call)) {
+    ctx.recordFlowMutation("*", true);
+  }
+
   return resultType;
+}
+
+function callMayMutateFlowState(ctx: CheckerContext, call: CallExpression): boolean {
+  let callee = call.callee;
+  if (callee is MemberExpression) {
+    let objType = ctx.model.getNodeType(callee.object);
+    if (objType != null) {
+      let bare = baseType(unwrapAliases(subtractNullFromType(objType)));
+      if (bare is ClassType) {
+        if (isWellKnownClassType(ctx, bare, WellKnown.StringClass) ||
+            isWellKnownClassType(ctx, bare, WellKnown.ImmutableArrayClass)) {
+          return false;
+        }
+        let propName = callee.property.name;
+        if (!callee.isSymbolAccess && bare.members.has(propName)) {
+          let m = bare.members[propName];
+          if (m is MethodInfo && m.isReadonly) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+  if (callee is Identifier) {
+    let sym = ctx.model.resolveDirect(callee);
+    if (sym != null) {
+      let decl = sym.resolveTarget().declaration;
+      if (decl != null) {
+        let parent = ctx.model.getParent(decl);
+        if (parent is FunctionDeclaration && parent.isReadonly) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
 }
 
 /**
@@ -701,6 +744,11 @@ function checkCallExpressionInner(
             ctx.setDiagnosticsSuppressed(true);
             argTypes.push(checkExpression(ctx, args[i], null));
             ctx.setDiagnosticsSuppressed(wasSuppressed);
+          } else if (ft.overloads != null &&
+              structuralRefinementTargetOf(expectedParamType) != null) {
+            // Do not let the first overload's structural refinement skew
+            // overload selection before tier-1 vs tier-2 comparison.
+            argTypes.push(checkExpression(ctx, args[i], null));
           } else {
             argTypes.push(checkExpression(ctx, args[i], expectedParamType));
           }

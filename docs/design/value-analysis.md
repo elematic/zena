@@ -1,14 +1,17 @@
 # Value Analysis
 
-Status: **Optimizer pass implemented; specified flow rules proposed.**
-The ZIR optimizing pass lives in
+Status: **Both layers implemented.**
+The specified flow rules live in
+`packages/compiler/src/lib/checker/refinement-flow.zena` (backed by
+`FlowPredicate` and `FlowMutation` nodes in `analysis/flow.zena`) and
+accept proved base values at structural `where` refinement types without
+`as`. The ZIR optimizing pass lives in
 `packages/compiler/src/lib/codegen/ir/value-analysis.zena` and runs at
 `-O1` and `-O2` to eliminate redundant run-time checks (and exposes its
 query API to `packages/verifier`). This document describes both layers:
-the small specified set of flow rules that will accept proved values at
-refinement types without `as`, the fuller optimizing pass over ZIR, the
-abstract-domain choices behind it, and measurements from the prototype
-and compiler pass.
+the small specified set of flow rules, the fuller optimizing pass over
+ZIR, the abstract-domain choices behind it, and measurements from the
+prototype and compiler pass.
 
 For the overall verification architecture and shared terms, see
 [checks-and-proofs.md](./checks-and-proofs.md). For prior art in other
@@ -52,7 +55,7 @@ moves to the four places that assign `#length`: the initializer, the
 constructor, `push` and `pop`. What does `this.#length += 1` mean when
 the right-hand side is a plain `i32`?
 
-- **Rule A (Zena today):** An error until the programmer writes
+- **Rule A (earlier Zena):** An error until the programmer writes
   `as NonNegative`, repeating what the field's type already says.
 - **Rule B (Ada):** Accepted silently, with a compiler-inserted
   run-time check. Rejected for Zena because it hides throws and
@@ -60,7 +63,7 @@ the right-hand side is a plain `i32`?
   separation.
 - **Rule C (Dafny, Liquid Haskell):** Accepted with no check, proved
   by an SMT solver on every build.
-- **Specified flow rules + explicit `as` (this proposal):** A small,
+- **Specified flow rules + explicit `as` (Zena's rule):** A small,
   specified set of local flow rules checks the assignment. When the
   rules prove the predicate, the value is accepted with no cast and no
   run-time check. Otherwise the compiler reports an error, and the
@@ -108,20 +111,39 @@ could break user code.
 
 Zena therefore splits fixed-rule analysis into two layers:
 
-- **Specified flow rules** (what lets a value satisfy a refinement
-  type without `as`): a small, documented, predictable set of local
-  rules:
+- **Specified flow rules** (`checker/refinement-flow.zena`, accepting
+  proved values at **structural** `where` refinement types without `as`,
+  while keeping `distinct` and `opaque` barriers):
   - compile-time evaluation on literals (`5`, `'/usr/lib'`);
-  - `is R` narrowing and direct guards over comparisons and `&&`/`||`;
-  - pure-call congruence (`if (p.startsWith('/'))` on immutable
-    values);
-  - simple constant-bounded integer ranges and counted loop bounds;
-  - simple string prefix/suffix/length tracking and template literal
-    types ([template-literal-types.md](./template-literal-types.md));
-    and
+  - `is R` narrowing, branch and loop guards (`if`, `while`, `for`,
+    `&&`, `||`, `match` guards, early exits via `return`/`throw`/`break`/`continue`),
+    and De Morgan negation on false paths (keeping float NaN sound by
+    never negating `<`/`<=`/`>`/`>=` on floats);
+  - contract facts from unmarked and `spec` `requires`, `assert`, and
+    loop `invariant` clauses (`debug` clauses are excluded), plus
+    declared class invariants on `this` at method and accessor entry
+    until a watched `#` field changes;
+  - unannotated `var` initial-value and reassignment tracking, array
+    and string `.length >= 0`, and checked array index bounds
+    (`[0, i32.MAX - 1]` after `arr[i]` succeeds);
+  - constant-bounded integer intervals, relational ordering
+    propagation (`a < b`, `a <= b`, `a == b`), non-wrapping arithmetic
+    (`+`, `-`, `*`, unary `-`, `&`, `+=`, `-=`), and counted `for`,
+    `while`, and `for-in` range loop bounds when the step cannot wrap;
+  - pure-call congruence (`if (p.startsWith('/'))`, `if (!s.isEmpty)`)
+    on immutable bindings, unmodified local `var`s, and `this.#` fields
+    before any mutating write or non-readonly call;
+  - simple string prefix, suffix, and minimum UTF-8/UTF-16 length
+    tracking across literals, `+` concatenation, and template literals
+    (orthogonal to template literal types in
+    [template-literal-types.md](./template-literal-types.md)); and
   - solver-proved `spec assert` facts, bridging fixed rules to the
     SMT solver for arithmetic outside the rules (such as a midpoint
     `lo + div(hi - lo, 2)`).
+    Facts about a mutable `var`, a closure-captured `var`, a module-level
+    `var`, or a mutable `#` field are invalidated on reassignment,
+    mutating calls, loop back-edges unless preserved, or closure
+    mutation, matching `#keepsRefinement`.
 - **Full value analysis** (the check-eliminating optimizer on open
   ZIR): richer analyses such as Pentagons ordering, transitive chains,
   bitmask ranges, getter propagation and cross-function read/write
@@ -132,14 +154,14 @@ Zena therefore splits fixed-rule analysis into two layers:
 
 ### Staging the work
 
-1. Build full value analysis first as a check-eliminating optimizer
-   under today's rule A, removing proved `requires` checks, explicit
-   `as` checks and array guards. Measure which checks survive in the
-   standard library.
-2. Specify and turn on the small set of flow rules that accept proved
-   base values at refinement types without `as`, removing boilerplate
-   casts such as `this.#length = (this.#length + 1) as NonNegative`
-   without introducing hidden checks.
+1. **Built:** Full value analysis as a check-eliminating optimizer on
+   ZIR (`codegen/ir/value-analysis.zena`), removing proved `requires`
+   checks, explicit `as` checks and array guards.
+2. **Built:** The specified flow rules (`checker/refinement-flow.zena`)
+   that accept proved base values at structural `where` refinement
+   types without `as`, removing boilerplate casts such as
+   `this.#length = (this.#length + 1) as NonNegative` without
+   introducing hidden checks.
 
 ## Classes of proof
 

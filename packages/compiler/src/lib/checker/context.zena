@@ -1,9 +1,9 @@
 import { HashMap, HashSet, Set } from 'zena:collections';
 import { growable } from 'zena:core';
 import {
-  BorrowUseRec, FlowAssign, FlowBodyState, FlowJoin, FlowMove,
-  FlowNarrowings, FlowNode, FlowStart, FlowSuspend, FlowUnreachable,
-  PendingEdgeIf, PendingEdgeMatch, PendingExit
+  BorrowUseRec, FlowAssign, FlowBodyState, FlowFactKind, FlowJoin, FlowMove,
+  FlowMutation, FlowNarrowings, FlowNode, FlowPredicate, FlowStart, FlowSuspend,
+  FlowUnreachable, PendingEdgeIf, PendingEdgeMatch, PendingExit
 } from '../analysis/flow.zena';
 import {
   ClassDeclaration, DeclareFunction, EnumDeclaration, Expression,
@@ -743,6 +743,10 @@ export final class CheckerContext {
    * one walk from the outermost loop (collectAssignedSymbolIds).
    */
   loopAssignments = new Map<i32, GrowableArray<SymbolId>>();
+  /** Mutable `this.#field` names written inside each loop, by loop node id. */
+  loopMutatedThisFields = new Map<i32, GrowableArray<String>>();
+  /** Loop node ids that contain at least one call expression (may mutate `this` fields / heap). */
+  loopHasCall = new Set<i32>();
 
   /**
    * The FlowStart id of the body each binding was declared in. A walk
@@ -3388,6 +3392,8 @@ export final class CheckerContext {
       case FlowMove as mv: { pending.push(mv.antecedent); }
       case FlowAssign as assign: { pending.push(assign.antecedent); }
       case FlowSuspend as sp: { pending.push(sp.antecedent); }
+      case FlowPredicate as pr: { pending.push(pr.antecedent); }
+      case FlowMutation as mu: { pending.push(mu.antecedent); }
       case FlowJoin as join: {
         for (let a in join.antecedents) {
           pending.push(a);
@@ -3407,32 +3413,48 @@ export final class CheckerContext {
    */
   #onEveryBackwardPath(from: FlowNode, optimistic: boolean,
       memo: HashMap<i32, boolean>, verdict: (node: FlowNode) => MustVerdict): boolean {
-    if (let (true, m) = memo.get(from.id)) { return m; }
-    memo[from.id] = optimistic;
-    let result = match (verdict(from)) {
-      case MustVerdict.Yes: true
-      case MustVerdict.No: false
-      case MustVerdict.Through: {
-        match (from) {
-          case FlowNarrowings as nw: this.#onEveryBackwardPath(nw.antecedent, optimistic, memo, verdict)
-          case FlowSuspend as sp: this.#onEveryBackwardPath(sp.antecedent, optimistic, memo, verdict)
-          case FlowMove as mv: this.#onEveryBackwardPath(mv.antecedent, optimistic, memo, verdict)
-          case FlowAssign as assign: this.#onEveryBackwardPath(assign.antecedent, optimistic, memo, verdict)
-          case FlowJoin as join: {
-            var all = true;
-            for (let a in join.antecedents) {
-              if (!this.#onEveryBackwardPath(a, optimistic, memo, verdict)) { all = false; }
+    var cur = from;
+    while (true) {
+      if (let (true, m) = memo.get(cur.id)) { return m; }
+      match (verdict(cur)) {
+        case MustVerdict.Yes: {
+          memo[cur.id] = true;
+          return true;
+        }
+        case MustVerdict.No: {
+          memo[cur.id] = false;
+          return false;
+        }
+        case MustVerdict.Through: {
+          match (cur) {
+            case FlowNarrowings as nw: { cur = nw.antecedent; }
+            case FlowSuspend as sp: { cur = sp.antecedent; }
+            case FlowPredicate as pr: { cur = pr.antecedent; }
+            case FlowMutation as mu: { cur = mu.antecedent; }
+            case FlowMove as mv: { cur = mv.antecedent; }
+            case FlowAssign as assign: { cur = assign.antecedent; }
+            case FlowJoin as join: {
+              memo[join.id] = optimistic;
+              var all = true;
+              for (let a in join.antecedents) {
+                if (!this.#onEveryBackwardPath(a, optimistic, memo, verdict)) { all = false; }
+              }
+              memo[join.id] = all;
+              return all;
             }
-            all
+            case FlowStart: {
+              memo[cur.id] = true;
+              return true;
+            }
+            case FlowUnreachable: {
+              memo[cur.id] = true;
+              return true;
+            }
           }
-          // A leaf the rule left through holds nothing against it.
-          case FlowStart: true
-          case FlowUnreachable: true
         }
       }
-    };
-    memo[from.id] = result;
-    return result;
+    }
+    return true;
   }
 
   /**
@@ -3577,6 +3599,109 @@ export final class CheckerContext {
     let ns = new ConditionNarrowings();
     ns.paths[path] = t;
     this.pushFlowNarrowings(ns);
+  }
+
+  /** Record a boolean condition established on the current flow path. */
+  pushFlowCondition(cond: Expression, isTrue: boolean): void {
+    if (this.#currentFlow is FlowUnreachable) { return; }
+    let node = new FlowPredicate(this.#currentFlow, FlowFactKind.Condition, cond, isTrue);
+    node.id = this.newFlowId();
+    this.#currentFlow = node;
+  }
+
+  /** Record a declared class invariant holding at method/accessor entry. */
+  pushFlowInvariant(
+    cond: Expression,
+    modelPath: String,
+    watchedFields: GrowableArray<String> | null
+  ): void {
+    if (this.#currentFlow is FlowUnreachable) { return; }
+    let node = new FlowPredicate(this.#currentFlow, FlowFactKind.Condition, cond, true);
+    node.id = this.newFlowId();
+    node.modelPath = modelPath;
+    node.watchedFields = watchedFields;
+    this.#currentFlow = node;
+  }
+
+  /** Record that `indexExpr` succeeded as an array index (`0 <= index <= i32.MAX - 1`). */
+  pushFlowIndexBounds(indexExpr: Expression): void {
+    if (this.#currentFlow is FlowUnreachable) { return; }
+    let node = new FlowPredicate(this.#currentFlow, FlowFactKind.IndexBounds, indexExpr, true);
+    node.id = this.newFlowId();
+    this.#currentFlow = node;
+  }
+
+  /** Record the RHS expression of a variable initialization or assignment. */
+  pushFlowVarBind(symId: SymbolId, expr: Expression, compoundOp: String = ""): void {
+    if (this.#currentFlow is FlowUnreachable) { return; }
+    let node = new FlowPredicate(this.#currentFlow, FlowFactKind.VarBind, expr, true);
+    node.id = this.newFlowId();
+    node.symbolId = symId;
+    node.compoundOp = compoundOp;
+    this.#currentFlow = node;
+  }
+
+  /** Record a proved counted-loop lower bound (and optional upper bound) for `symId`. */
+  pushFlowLoopCounter(
+    symId: SymbolId,
+    lo: i64,
+    hasHi: boolean = false,
+    hi: i64 = 0
+  ): void {
+    if (this.#currentFlow is FlowUnreachable) { return; }
+    let node = new FlowPredicate(this.#currentFlow, FlowFactKind.LoopCounter, null, true);
+    node.id = this.newFlowId();
+    node.symbolId = symId;
+    node.counterLo = lo;
+    node.hasCounterHi = hasHi;
+    node.counterHi = hi;
+    this.#currentFlow = node;
+  }
+
+  /** Record a write to a `this` field or general heap mutation barrier. */
+  recordFlowMutation(thisField: String, invalidatesHeap: boolean): void {
+    if (this.#currentFlow is FlowUnreachable) { return; }
+    let node = new FlowMutation(this.#currentFlow, thisField, invalidatesHeap);
+    node.id = this.newFlowId();
+    this.#currentFlow = node;
+  }
+
+  /**
+   * Whether a binding `si` may be relied on by flow-proved refinements at the
+   * current position (same soundness rule as `#keepsRefinement`).
+   */
+  isStableBindingForFlow(si: Symbol): boolean {
+    if (!this.#canChange(si)) { return true; }
+    let root = si.id as i32;
+    if (let (true, body) = this.#bindingBodyStart.get(root)) {
+      if (body != this.#currentFlowStart.id || body == this.#libraryFlowStart) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+    return !this.model.mutablyCapturedSymbols.has(si.id);
+  }
+
+  /**
+   * Record that mutable local `si` was relied on to prove a structural
+   * refinement `typeName` at the current position, so a closure written later
+   * in the same loop that mutates `si` is rejected by `rejectAssigningClosure`.
+   */
+  recordFlowRefinedRead(si: Symbol, typeName: String): void {
+    if (!this.#canChange(si)) { return; }
+    let root = si.id as i32;
+    for (let loop in this.#flowLoopDeclared) {
+      if (!loop.has(root)) {
+        let read = new RefinedRead(loop, typeName);
+        if (let (true, reads) = this.#refinedReads.get(root)) {
+          reads.push(read);
+        } else {
+          this.#refinedReads[root] = growable([read]);
+        }
+        break;
+      }
+    }
   }
 
   /**
@@ -3880,6 +4005,12 @@ export final class CheckerContext {
         case FlowSuspend as sp: {
           // A suspension does not change what holds for the subject.
           n = sp.antecedent;
+        }
+        case FlowPredicate as pr: {
+          n = pr.antecedent;
+        }
+        case FlowMutation as mu: {
+          n = mu.antecedent;
         }
         case FlowStart as st: {
           // The root's declaring body's entry has seen everything that

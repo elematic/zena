@@ -708,7 +708,9 @@ refinement (`var port = myPort;`) keeps its nominal type.
 
 #### Casts and tests
 
-Nothing is assignable to a refinement type but a value of it. A cast checks
+Except for literals evaluated at compile time and values proved by the
+specified flow rules below for structural `where` refinements, a plain value
+of the base type is not assignable to a refinement type. A cast checks
 the condition when the program runs, and a cast that fails throws a
 `ContractError` whose message names the type and its condition:
 
@@ -831,6 +833,74 @@ A literal that is cast is evaluated the same way where it can be: `5 as
 Positive` has no check when the program runs, and `0 as Positive` is an error.
 Where the condition cannot be evaluated, as in `2 as Even` here, the cast
 checks it when the program runs.
+
+#### Specified flow rules
+
+For a structural `where` refinement type (declared without `distinct` or
+`opaque`), the type checker accepts a plain value of the base type with no
+cast and no run-time check when a small, fixed set of local flow rules proves
+the `where` condition at that point:
+
+```zena
+type NonNegative = i32 where (self >= 0);
+type AbsPath = String where (self.startsWith('/'));
+
+function firstPositive(x: i32): Positive {
+  if (x <= 0) {
+    return 1;
+  }
+  return x; // OK: early exit proved x > 0
+}
+
+function normalize(name: String): AbsPath {
+  if (name.startsWith('/')) {
+    return name; // OK: pure call proved name.startsWith('/')
+  }
+  return '/' + name; // OK: prefix summary proved startsWith('/')
+}
+```
+
+The flow rules gather facts from these sources:
+
+- **Guards and branches.** `if`, `while`, `for`, `match` guards, `if`
+  expressions, `&&`, `||`, and early exits (`return`, `throw`, `break`,
+  `continue`), including De Morgan negation on false paths. For
+  floating-point values, negating `<`, `<=`, `>`, or `>=` does not produce
+  the opposite inequality because `NaN` fails both sides.
+- **Contracts and invariants.** Unmarked and `spec` `requires`, `assert`, and
+  loop `invariant` clauses (`debug` clauses do not supply flow facts), plus
+  declared class invariants on `this` at method and accessor entry until a
+  watched `#` field changes.
+- **Typed bindings and lengths.** A binding or member of a refinement type
+  contributes its `where` conjuncts. Array `.length`, `String.utf8.length`,
+  and `String.utf16.length` are known to be `>= 0`. Completing an array index
+  `arr[i]` establishes `0 <= i <= i32.MAX - 1`.
+- **Unannotated `var` bindings.** `var n = 0;` or `var n = xs.length;` keeps
+  its initial fact (and updates it on `=` or `+=`/`-=`) until a write breaks
+  it.
+- **Constant-bounded integer arithmetic.** `+`, `-`, `*`, unary `-`, `&`,
+  `+=`, and `-=` propagate constant intervals when wraparound is ruled out.
+  For example, after `this.#buffer[this.#length] = v;` (or
+  `if (this.#length < cap)`), `this.#length <= i32.MAX - 1`, so
+  `this.#length += 1` is proved `>= 1` without wrapping. Without an upper
+  bound, `x + 1` on a `NonNegative` `i32` is rejected because `i32.MAX + 1`
+  wraps to `i32.MIN`.
+- **Counted loops.** A `for (var i = 0; i < n; i += 1)`, matching `while`
+  loop, or `for (let i in 0..n)` proves `i >= 0` inside the body when the
+  upper bound rules out step wraparound.
+- **Pure-call congruence.** A tested pure boolean call such as
+  `p.startsWith('/')`, `!s.isEmpty`, or `isValid(x)` proves a matching
+  conjunct in `where` while its receiver and arguments remain unchanged.
+- **String concatenation and templates.** String literals, `+`, and template
+  literals track known prefixes, suffixes, and minimum UTF-8 and UTF-16
+  lengths (`'/usr/' + name` starts with `'/'` and has `utf8.length >= 5`).
+
+Facts follow the same stability rules as `is` narrowing: facts about a `var`
+are cleared on reassignment, inside a closure, when a closure assigns the
+`var`, or for a module-level `var`. Facts about a mutable `this.#field` are
+cleared when the field is written or when a non-`readonly` call runs. A
+`distinct` or `opaque` refinement always requires an explicit cast or `is`
+test.
 
 #### Exports and external functions
 

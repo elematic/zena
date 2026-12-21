@@ -310,11 +310,11 @@ documents from what is **Proposed** or **Open**:
 | Narrowing stays in `flow.zena`; open ZIR owns the real CFG (no skeleton)          | Proposed                                                            |
 | Cross-package `spec` callers require `readonly` in signatures (no body peeking)   | Implemented                                                         |
 | `pop()` on an empty array is a failed precondition                                | Proposed                                                            |
-| Generic inference takes the base type when arguments mix refinement and base      | Proposed                                                            |
-| Explicit refinement checks everywhere (no silent checks, no `strict` dialect)     | Proposed                                                            |
-| Small specified flow-rule set for refinements; full value analysis optimizes      | Proposed                                                            |
-| Plain refinements are structural; `distinct type` adds a nominal barrier          | Proposed                                                            |
-| Unannotated `var` widens structural refinements to base; flow tracks the fact     | Proposed (`let` and `distinct` stay narrowed)                       |
+| Generic inference takes the base type when arguments mix refinement and base      | Implemented                                                         |
+| Explicit refinement checks everywhere (no silent checks, no `strict` dialect)     | Implemented                                                         |
+| Small specified flow-rule set for refinements; full value analysis optimizes      | Implemented                                                         |
+| Plain refinements are structural; `distinct type` adds a nominal barrier          | Implemented                                                         |
+| Unannotated `var` widens structural refinements to base; flow tracks the fact     | Implemented (`let` and `distinct` stay narrowed)                    |
 | Solver-proved `spec assert` supplies facts to flow rules and value analysis       | Implemented                                                         |
 | Published proof records key on source/semantic hashes, toolchain as metadata      | Proposed                                                            |
 | A build trusts a proof record that ships with a package for `spec` clauses        | Implemented                                                         |

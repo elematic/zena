@@ -596,23 +596,35 @@ function narrowedMembers(ctx: CheckerContext, members: GrowableArray<Type>): Typ
  * `conditionNarrowings` once. */
 export function applyTrueNarrowingFromCondition(ctx: CheckerContext, condition: Expression): void {
   ctx.pushFlowNarrowings(conditionNarrowings(ctx, condition).whenTrue);
+  ctx.pushFlowCondition(condition, true);
 }
 
 /** Puts `condition`'s false-branch narrowings on the flow: `||`'s
  * right operand. */
 export function applyFalseNarrowingFromCondition(ctx: CheckerContext, condition: Expression): void {
   ctx.pushFlowNarrowings(conditionNarrowings(ctx, condition).whenFalse);
+  ctx.pushFlowCondition(condition, false);
 }
 
-/** The symbols assigned under one loop, collected by the walk below. */
+/** The symbols and `this` fields assigned under one loop, collected by the walk below. */
 final class LoopAssignments {
   ids = new Array<SymbolId>();
   #seen = new Set<i32>();
+  thisFields = new Array<String>();
+  #seenFields = new Set<String>();
+  var hasCall: boolean = false;
 
   add(id: SymbolId): void {
     if (!this.#seen.has(id as i32)) {
       this.#seen.add(id as i32);
       this.ids.push(id);
+    }
+  }
+
+  addThisField(name: String): void {
+    if (!this.#seenFields.has(name)) {
+      this.#seenFields.add(name);
+      this.thisFields.push(name);
     }
   }
 }
@@ -654,6 +666,24 @@ function collectAssignedSymbolIds(ctx: CheckerContext, node: Node) {
             loop.add(info.id);
           }
         }
+      } else if (let MemberExpression {object, property, isSymbolAccess} = n.left) {
+        if (object is ThisExpression) {
+          let rawName = getMemberPropertyName(isSymbolAccess, property.name);
+          var canonicalName = rawName;
+          let cc = ctx.currentClass;
+          if (cc != null && cc.fieldSetterNames != null) {
+            if (let (true, priv) = (cc.fieldSetterNames as HashMap<String, String>).get(rawName)) {
+              canonicalName = priv;
+            }
+          }
+          for (let loop in open) {
+            loop.addThisField(canonicalName);
+          }
+        }
+      }
+    } else if (n is CallExpression) {
+      for (let loop in open) {
+        loop.hasCall = true;
       }
     }
     return true;
@@ -661,10 +691,18 @@ function collectAssignedSymbolIds(ctx: CheckerContext, node: Node) {
     if (n.id != node.id && isLoopStatement(n)) {
       let closed = open.pop();
       ctx.loopAssignments[n.id as i32] = closed.ids;
+      ctx.loopMutatedThisFields[n.id as i32] = closed.thisFields;
+      if (closed.hasCall) {
+        ctx.loopHasCall.add(n.id as i32);
+      }
     }
   });
   let own = open.pop();
   ctx.loopAssignments[node.id as i32] = own.ids;
+  ctx.loopMutatedThisFields[node.id as i32] = own.thisFields;
+  if (own.hasCall) {
+    ctx.loopHasCall.add(node.id as i32);
+  }
   return own.ids;
 }
 
@@ -675,5 +713,12 @@ function collectAssignedSymbolIds(ctx: CheckerContext, node: Node) {
 export function recordLoopAssignments(ctx: CheckerContext, node: Node): void {
   for (let assignedId in collectAssignedSymbolIds(ctx, node)) {
     ctx.recordLoopPlaceholderAssignment(assignedId);
+  }
+  if (ctx.loopHasCall.has(node.id as i32)) {
+    ctx.recordFlowMutation("*", true);
+  } else if (let (true, fields) = ctx.loopMutatedThisFields.get(node.id as i32)) {
+    for (let fieldName in fields) {
+      ctx.recordFlowMutation(fieldName, false);
+    }
   }
 }

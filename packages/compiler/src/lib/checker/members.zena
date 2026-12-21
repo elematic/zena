@@ -27,7 +27,7 @@ import {
 } from './ownership.zena';
 import { argumentAdaptsToParameter } from './literals.zena';
 import { refinementExpectedOfLiteral } from './refinement-literals.zena';
-import { isAssignableTo, isBoxablePrimitive, typesEqual } from './relations.zena';
+import { isAssignableTo, isBoxablePrimitive, isWellKnownClassType, typesEqual } from './relations.zena';
 import { createUnionType, stripNull, subtractNullFromType } from './unions.zena';
 
 /**
@@ -1457,6 +1457,22 @@ function resolveMemberType(
   }
 }
 
+/**
+ * Whether `t` is an array type whose integer index access (`arr[i]`) bounds
+ * `0 <= i < arr.length` (`ArrayType`, `FixedArray`, `ImmutableArray`, or
+ * `GrowableArray`).
+ */
+export function isCheckedArrayType(ctx: CheckerContext, t: Type): boolean {
+  let bare = baseType(unwrapAliases(t));
+  if (bare is ArrayType) { return true; }
+  if (bare is ClassType) {
+    return isWellKnownClassType(ctx, bare, WellKnown.FixedArrayClass) ||
+        isWellKnownClassType(ctx, bare, WellKnown.ImmutableArrayClass) ||
+        isWellKnownClassType(ctx, bare, WellKnown.GrowableArrayClass);
+  }
+  return false;
+}
+
 export function checkIndexExpression(
   ctx: CheckerContext,
   object: Expression,
@@ -1477,6 +1493,12 @@ export function checkIndexExpression(
   let (baseType_, isNullable) = stripNull(ctx, objectType);
 
   let resultType = resolveIndexType(ctx, baseType_, index, loc, node);
+
+  // A completed non-optional array index access proves `0 <= index <= i32.MAX - 1`.
+  if (!optional && !isNullable && !(resultType is ErrorType) &&
+      isCheckedArrayType(ctx, baseType_)) {
+    ctx.pushFlowIndexBounds(index);
+  }
 
   if (optional && !isNullable && !(resultType is ErrorType) &&
       !(objectType is ErrorType) && !(objectType is UnknownType) &&

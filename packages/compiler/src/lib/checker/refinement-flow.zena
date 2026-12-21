@@ -1,0 +1,2745 @@
+/**
+ * Specified flow rules for cast-free structural refinements
+ * (docs/design/value-analysis.md, docs/design/refinement-types.md).
+ *
+ * A value of base type `B` satisfies a structural `where` refinement type
+ * `type R = B where (P)` without an `as` cast or run-time check when these
+ * local, predictable rules prove every conjunct of `P`:
+ *
+ * - direct and negated comparisons along control flow (`if`, early-exit
+ *   guards, `while`, `for`, `&&`, `||`, `match` guards, `requires`, `assert`,
+ *   `spec requires`, `spec assert`, loop `invariant`, and class invariants);
+ * - constant-bounded integer ranges and non-wrapping arithmetic (`+`, `-`,
+ *   `*`, unary `-`, `&`, compound `+=`/`-=`), including array `.length >= 0`,
+ *   array index access bounds (`0 <= i <= i32.MAX - 1`), and relational
+ *   upper/lower bounds (`a < b`, `a <= b`, `a == b`);
+ * - counted loop bounds (`for (var i = 0; i < n; i += 1)`,
+ *   `var i = 0; while (i < n) { ... i += 1; }`, `for (let i in 0..n)`);
+ * - pure-call congruence (`if (p.startsWith('/'))`, `if (!s.isEmpty)`,
+ *   `if (isValid(x))`) on immutable or unmodified bindings;
+ * - simple string literal / concatenation / template summaries (prefix,
+ *   suffix, minimum UTF-8/UTF-16 length, non-empty);
+ * - unannotated `var` initial-value and assignment flow tracking, invalidated
+ *   on reassignment, loop mutation, or closure capture (matching
+ *   `CheckerContext.#keepsRefinement`).
+ *
+ * `distinct` and `opaque` refinements are strictly nominal and never enter
+ * these rules.
+ */
+import {HashMap, HashSet, Set} from 'zena:collections';
+import {
+  FlowAssign,
+  FlowFactKind,
+  FlowJoin,
+  FlowMove,
+  FlowMutation,
+  FlowNarrowings,
+  FlowNode,
+  FlowPredicate,
+  FlowStart,
+  FlowSuspend,
+  FlowUnreachable,
+} from '../analysis/flow.zena';
+import {
+  AsExpression,
+  AssignmentExpression,
+  BinaryExpression,
+  BooleanLiteral,
+  CallExpression,
+  Expression,
+  ForInStatement,
+  ForStatement,
+  FunctionExpression,
+  Identifier,
+  IdentifierPattern,
+  IndexExpression,
+  MemberExpression,
+  Node,
+  NullLiteral,
+  NumberLiteral,
+  Pattern,
+  RangeExpression,
+  Statement,
+  StringLiteral,
+  TemplateLiteral,
+  ThisExpression,
+  UnaryExpression,
+  VariableDeclaration,
+  WhileStatement,
+  getMemberPropertyName,
+} from '../ast.zena';
+import {Symbol, SymbolId, noSymbolId} from '../scope/symbol.zena';
+import {SemanticModel} from '../semantic-model.zena';
+import {
+  ArrayType,
+  ClassType,
+  FieldInfo,
+  I16Type,
+  I32Type,
+  I64Type,
+  I8Type,
+  InterfaceType,
+  RecordType,
+  Type,
+  TypeAliasType,
+  U16Type,
+  U32Type,
+  U64Type,
+  U8Type,
+  UnionType,
+  baseType,
+  isFloatType,
+  isIntegerType,
+  refinementBase,
+  typesEqual,
+  unwrapAliases,
+} from '../types.zena';
+import {walk} from '../visitor.zena';
+import {WellKnown} from '../well-known.zena';
+import {CheckerContext} from './context.zena';
+import {isCheckedArrayType} from './members.zena';
+import {
+  FloatBounds,
+  FloatComparison,
+  IntBounds,
+  IntComparison,
+  PredicateAtom,
+  childAtom,
+  collectRefinementAtoms,
+  extractFloatComparison,
+  extractFloatConstant,
+  extractIntComparison,
+  extractIntConstant,
+  flipComparison,
+  isComparisonOp,
+  isSelfIdentifier,
+  negateIntComparison,
+  samePredicateAtom,
+  subjectNumericType,
+} from './refinement-subtyping.zena';
+import {isAssignableTo, isWellKnownClassType} from './relations.zena';
+import {subtractNullFromType} from './unions.zena';
+
+let ADD_LIMIT: i64 = 4611686018427387904;
+let MUL_LIMIT: i64 = 2147483648;
+let I32_MAX: i64 = 2147483647;
+let I64_MAX: i64 = 9223372036854775807;
+let I64_MIN: i64 = -9223372036854775807 - 1;
+
+/**
+ * The structural `where` refinement expected by `expectedType` (unwrapping
+ * `| null`), or null if `expectedType` is not a structural refinement.
+ * `distinct` and `opaque` refinements always return null.
+ */
+export function structuralRefinementTargetOf(expectedType: Type | null): TypeAliasType | null {
+  if (expectedType == null) {
+    return null;
+  }
+  let wanted = if (expectedType is UnionType) subtractNullFromType(
+    expectedType
+  ) else expectedType;
+  if (wanted is TypeAliasType && wanted.isStructuralRefinement) {
+    return wanted;
+  }
+  return null;
+}
+
+/** One active boolean predicate atom (positive or negated) on the flow path. */
+final class SignedAtom(atom: PredicateAtom, negated: boolean)
+
+/** A relational integer comparison `left op right` (`<`, `<=`, or `==`). */
+final class IntOrder(left: PredicateAtom, op: String, right: PredicateAtom)
+
+/** Recorded initial/assigned RHS for a local variable along the flow path. */
+final class VarBindInfo(expr: Expression, compoundOp: String, preFlow: FlowNode)
+
+/** Recorded counted-loop bounds for a local variable. */
+final class CounterBound(lo: i64, hasHi: boolean, hi: i64)
+
+/** Simple sound summary of a String expression. */
+final class StringSummary {
+  var prefix: String = '';
+  var suffix: String = '';
+  var minUtf8Len: i64 = 0;
+  var minUtf16Len: i64 = 0;
+  var nonEmpty: boolean = false;
+  var exact: String | null = null;
+
+  applyLiteral(s: String): void {
+    this.prefix = s;
+    this.suffix = s;
+    this.minUtf8Len = s.utf8.length as i64;
+    this.minUtf16Len = s.utf16.length as i64;
+    this.nonEmpty = s.utf8.length > 0;
+    this.exact = s;
+  }
+
+  concat(other: StringSummary): StringSummary {
+    let out = new StringSummary();
+    let thisExact = this.exact;
+    let otherExact = other.exact;
+    if (thisExact != null) {
+      out.prefix = thisExact + other.prefix;
+    } else {
+      out.prefix = this.prefix;
+    }
+    if (otherExact != null) {
+      out.suffix = this.suffix + otherExact;
+    } else {
+      out.suffix = other.suffix;
+    }
+    let u8 = this.minUtf8Len + other.minUtf8Len;
+    out.minUtf8Len = if (u8 > I32_MAX) I32_MAX else u8;
+    let u16 = this.minUtf16Len + other.minUtf16Len;
+    out.minUtf16Len = if (u16 > I32_MAX) I32_MAX else u16;
+    out.nonEmpty = this.nonEmpty || other.nonEmpty || out.minUtf8Len > 0;
+    if (thisExact != null && otherExact != null) {
+      out.exact = thisExact + otherExact;
+    }
+    return out;
+  }
+
+  tightenNonEmpty(): void {
+    this.nonEmpty = true;
+    if (this.minUtf8Len < 1) {
+      this.minUtf8Len = 1;
+    }
+    if (this.minUtf16Len < 1) {
+      this.minUtf16Len = 1;
+    }
+  }
+
+  tightenPrefix(p: String): void {
+    if (p.length > this.prefix.length) {
+      this.prefix = p;
+    }
+    let u8 = p.utf8.length as i64;
+    let u16 = p.utf16.length as i64;
+    if (u8 > this.minUtf8Len) {
+      this.minUtf8Len = u8;
+    }
+    if (u16 > this.minUtf16Len) {
+      this.minUtf16Len = u16;
+    }
+    if (u8 > 0) {
+      this.nonEmpty = true;
+    }
+  }
+
+  tightenSuffix(s: String): void {
+    if (s.length > this.suffix.length) {
+      this.suffix = s;
+    }
+    let u8 = s.utf8.length as i64;
+    let u16 = s.utf16.length as i64;
+    if (u8 > this.minUtf8Len) {
+      this.minUtf8Len = u8;
+    }
+    if (u16 > this.minUtf16Len) {
+      this.minUtf16Len = u16;
+    }
+    if (u8 > 0) {
+      this.nonEmpty = true;
+    }
+  }
+
+  tightenMinUtf8(n: i64): void {
+    if (n > this.minUtf8Len) {
+      this.minUtf8Len = n;
+    }
+    if (n > 0) {
+      this.nonEmpty = true;
+      if (this.minUtf16Len < 1) {
+        this.minUtf16Len = 1;
+      }
+    }
+  }
+
+  tightenMinUtf16(n: i64): void {
+    if (n > this.minUtf16Len) {
+      this.minUtf16Len = n;
+    }
+    if (n > 0) {
+      this.nonEmpty = true;
+      if (this.minUtf8Len < 1) {
+        this.minUtf8Len = 1;
+      }
+    }
+  }
+}
+
+/** Collection of active flow facts at one program point. */
+final class FlowEnv {
+  atoms = new GrowableArray<SignedAtom>();
+  intBounds = new GrowableArray<IntBounds>();
+  floatBounds = new GrowableArray<FloatBounds>();
+  intOrders = new GrowableArray<IntOrder>();
+  varBinds = new HashMap<i32, VarBindInfo>();
+  varBounds = new HashMap<i32, IntBounds>();
+  loopCounters = new HashMap<i32, CounterBound>();
+  usedMutableVars = new GrowableArray<Symbol>();
+
+  addAtom(atom: PredicateAtom, negated: boolean): void {
+    this.atoms.push(new SignedAtom(atom, negated));
+  }
+
+  findIntBounds(ctx: CheckerContext, subject: PredicateAtom): IntBounds | null {
+    for (let b in this.intBounds) {
+      if (samePredicateAtom(ctx, b.subject, subject, 16)) {
+        return b;
+      }
+    }
+    return null;
+  }
+
+  getOrCreateIntBounds(ctx: CheckerContext, subject: PredicateAtom, subjType: Type | null): IntBounds {
+    let existing = this.findIntBounds(ctx, subject);
+    if (existing != null) {
+      return existing;
+    }
+    let created = new IntBounds(subject);
+    if (subjType != null && isIntegerType(baseType(refinementBase(subjType)))) {
+      created.seedForType(subjType);
+    }
+    this.intBounds.push(created);
+    return created;
+  }
+
+  findFloatBounds(ctx: CheckerContext, subject: PredicateAtom): FloatBounds | null {
+    for (let b in this.floatBounds) {
+      if (samePredicateAtom(ctx, b.subject, subject, 16)) {
+        return b;
+      }
+    }
+    return null;
+  }
+
+  getOrCreateFloatBounds(ctx: CheckerContext, subject: PredicateAtom): FloatBounds {
+    let existing = this.findFloatBounds(ctx, subject);
+    if (existing != null) {
+      return existing;
+    }
+    let created = new FloatBounds(subject);
+    this.floatBounds.push(created);
+    return created;
+  }
+
+  mergeFrom(ctx: CheckerContext, other: FlowEnv): void {
+    for (let a in other.atoms) {
+      this.atoms.push(a);
+    }
+    for (let ib in other.intBounds) {
+      let existing = this.findIntBounds(ctx, ib.subject);
+      if (existing != null) {
+        existing.meetWith(ib);
+      } else {
+        this.intBounds.push(ib.copy());
+      }
+    }
+    for (let fb in other.floatBounds) {
+      let existing = this.findFloatBounds(ctx, fb.subject);
+      if (existing != null) {
+        existing.meetWith(fb);
+      } else {
+        this.floatBounds.push(fb.copy());
+      }
+    }
+    for (let ord in other.intOrders) {
+      this.intOrders.push(ord);
+    }
+    for (let k in other.varBinds.keys()) {
+      if (!this.varBinds.has(k)) {
+        this.varBinds[k] = other.varBinds[k];
+      }
+    }
+    for (let k in other.varBounds.keys()) {
+      if (let (true, existing) = this.varBounds.get(k)) {
+        existing.meetWith(other.varBounds[k]);
+      } else {
+        this.varBounds[k] = other.varBounds[k].copy();
+      }
+    }
+    for (let k in other.loopCounters.keys()) {
+      if (!this.loopCounters.has(k)) {
+        this.loopCounters[k] = other.loopCounters[k];
+      }
+    }
+    for (let sym in other.usedMutableVars) {
+      this.usedMutableVars.push(sym);
+    }
+  }
+}
+
+/** Mutable walk state for one backward flow traversal. */
+final class WalkBudget {
+  var steps: i32;
+  new(this.steps) {}
+}
+
+/**
+ * Whether `expr` (whose checked type is `exprType`) is proved to satisfy
+ * structural refinement `target` by Zena's specified flow rules.
+ */
+export function flowSatisfiesRefinement(ctx: CheckerContext, expr: Expression, exprType: Type, target: TypeAliasType): boolean {
+  if (!target.isStructuralRefinement) {
+    return false;
+  }
+  let targetBase = refinementBase(target);
+  if (!isAssignableTo(ctx, exprType, targetBase)) {
+    return false;
+  }
+  let targetAtoms = collectRefinementAtoms(ctx, target);
+  if (targetAtoms.length == 0) {
+    return false;
+  }
+  // Reject unstable root expressions before trusting flow facts about them
+  // (e.g. a mutable `var` read inside a closure or mutably captured).
+  let subjectAtom = new PredicateAtom(expr, ctx.model, null);
+  let env = collectFlowEnvFrom(ctx, ctx.currentFlow, 3, 256);
+
+  // If `expr` itself references a mutable var, make sure it is stable if
+  // needed for matching; arithmetic expressions check stability of each leaf.
+  let usedVars = new GrowableArray<Symbol>();
+  let subjectStable = isExprStable(
+    ctx,
+    expr,
+    ctx.model,
+    new Set<i32>(),
+    new Set<String>(),
+    false,
+    false,
+    usedVars
+  );
+
+  propagateIntOrders(ctx, env);
+
+  for (let tAtom in targetAtoms) {
+    tAtom.selfReplacement = subjectAtom;
+    let ok = targetAtomImplied(
+      ctx,
+      env,
+      expr,
+      exprType,
+      subjectStable,
+      tAtom,
+      targetBase,
+      6
+    );
+    tAtom.selfReplacement = null;
+    if (!ok) {
+      return false;
+    }
+  }
+
+  // Record refined reads for any mutable local variable relied on, so a
+  // closure written later in an enclosing loop that mutates it is rejected.
+  for (let sym in env.usedMutableVars) {
+    ctx.recordFlowRefinedRead(sym, target.name);
+  }
+  for (let sym in usedVars) {
+    ctx.recordFlowRefinedRead(sym, target.name);
+  }
+  return true;
+}
+
+/**
+ * Whether a compound assignment `left <op>= right` (producing `resultType`)
+ * is proved to satisfy structural refinement `target` (e.g. `this.#length += 1`
+ * or `this.#length -= 1` for `NonNegative`).
+ */
+export function flowSatisfiesCompoundRefinement(ctx: CheckerContext, op: String, left: Expression, right: Expression, resultType: Type, target: TypeAliasType): boolean {
+  if (!target.isStructuralRefinement) {
+    return false;
+  }
+  let targetBase = refinementBase(target);
+  if (!isAssignableTo(ctx, resultType, targetBase)) {
+    return false;
+  }
+  let baseNum = baseType(targetBase);
+  if (!isIntegerType(baseNum)) {
+    return false;
+  }
+  let targetAtoms = collectRefinementAtoms(ctx, target);
+  if (targetAtoms.length == 0) {
+    return false;
+  }
+
+  let env = collectFlowEnvFrom(ctx, ctx.currentFlow, 3, 256);
+  propagateIntOrders(ctx, env);
+
+  let usedVars = new GrowableArray<Symbol>();
+  let leftStable = isExprStable(
+    ctx,
+    left,
+    ctx.model,
+    new Set<i32>(),
+    new Set<String>(),
+    false,
+    false,
+    usedVars
+  );
+  let rightStable = isExprStable(
+    ctx,
+    right,
+    ctx.model,
+    new Set<i32>(),
+    new Set<String>(),
+    false,
+    false,
+    usedVars
+  );
+
+  let leftBounds = computeExprIntBounds(ctx, env, left, leftStable, 4, null);
+  let rightBounds = computeExprIntBounds(ctx, env, right, rightStable, 4, null);
+  let combined = applyBinaryIntBounds(op, leftBounds, rightBounds, baseNum);
+
+  for (let tAtom in targetAtoms) {
+    if (!compoundAtomImplied(ctx, combined, tAtom, targetBase, 6)) {
+      return false;
+    }
+  }
+
+  for (let sym in env.usedMutableVars) {
+    ctx.recordFlowRefinedRead(sym, target.name);
+  }
+  for (let sym in usedVars) {
+    ctx.recordFlowRefinedRead(sym, target.name);
+  }
+  return true;
+}
+
+/** Whether `expr` adapts to structural refinement parameter `paramType` via flow rules (for overload tier 2). */
+export function flowAdaptsToParameter(ctx: CheckerContext, expr: Expression, exprType: Type, paramType: Type): boolean {
+  let target = structuralRefinementTargetOf(paramType);
+  if (target == null) {
+    return false;
+  }
+  if (!isAssignableTo(ctx, exprType, refinementBase(target))) {
+    return false;
+  }
+  return flowSatisfiesRefinement(ctx, expr, exprType, target);
+}
+
+function compoundAtomImplied(ctx: CheckerContext, resultBounds: IntBounds, tAtom: PredicateAtom, targetBase: Type, depth: i32): boolean {
+  if (depth <= 0) {
+    return false;
+  }
+  if (let BinaryExpression {operator, left, right} = tAtom.expr) {
+    if (operator == '||') {
+      return compoundAtomImplied(
+        ctx,
+        resultBounds,
+        childAtom(tAtom, left),
+        targetBase,
+        depth - 1
+      )
+        || compoundAtomImplied(
+          ctx,
+          resultBounds,
+          childAtom(tAtom, right),
+          targetBase,
+          depth - 1
+        );
+    }
+    if (operator == '&&') {
+      return compoundAtomImplied(
+        ctx,
+        resultBounds,
+        childAtom(tAtom, left),
+        targetBase,
+        depth - 1
+      )
+        && compoundAtomImplied(
+          ctx,
+          resultBounds,
+          childAtom(tAtom, right),
+          targetBase,
+          depth - 1
+        );
+    }
+  }
+  let cmp = extractIntComparison(ctx, tAtom, targetBase);
+  if (cmp != null
+    && isSelfIdentifier(
+      cmp.subject.expr,
+      cmp.subject.model,
+      cmp.subject.selfSymbol
+    )) {
+    return resultBounds.implies(cmp.operator, cmp.value);
+  }
+  return false;
+}
+
+// ============================================================================
+// Backward Flow Environment Collection
+// ============================================================================
+
+function collectFlowEnvFrom(ctx: CheckerContext, from: FlowNode, joinDepth: i32, stepBudget: i32): FlowEnv {
+  let activeJoins = new Set<i32>();
+  let budget = new WalkBudget(stepBudget);
+  return walkFlowEnv(
+    ctx,
+    from,
+    new Set<i32>(),
+    new Set<String>(),
+    false,
+    false,
+    activeJoins,
+    joinDepth,
+    budget
+  );
+}
+
+function copyIntSet(src: HashSet<i32>) {
+  let out = new Set<i32>();
+  for (let v in src) {
+    out.add(v);
+  }
+  return out;
+}
+
+function copyStringSet(src: HashSet<String>) {
+  let out = new Set<String>();
+  for (let v in src) {
+    out.add(v);
+  }
+  return out;
+}
+
+function walkFlowEnv(ctx: CheckerContext, start: FlowNode, killedSymbols: HashSet<i32>, killedThisFields: HashSet<String>, killedAllThisFields: boolean, killedHeap: boolean, activeJoins: HashSet<i32>, joinDepth: i32, budget: WalkBudget): FlowEnv {
+  let env = new FlowEnv();
+  var killAllThis = killedAllThisFields;
+  var killHeap = killedHeap;
+  var cur = start;
+
+  while (budget.steps > 0) {
+    budget.steps -= 1;
+    match (cur) {
+      case FlowUnreachable: {
+        break;
+      }
+      case FlowStart as st: {
+        let enc = st.enclosing;
+        if (enc == null) {
+          break;
+        };
+        // Crossing out of a closure into its enclosing body: mutable `this`
+        // fields and mutable heap state may change before the closure runs.
+        killAllThis = true;
+        killHeap = true;
+        cur = enc;
+      }
+      case FlowNarrowings as nw: {
+        cur = nw.antecedent;
+      }
+      case FlowMove as mv: {
+        cur = mv.antecedent;
+      }
+      case FlowSuspend as sp: {
+        cur = sp.antecedent;
+      }
+      case FlowAssign as assign: {
+        let sid = assign.symbolId as i32;
+        if (sid >= 0) {
+          // Even deactivated loop-header placeholders kill pre-loop predicate
+          // facts for loop-assigned variables, keeping loop walks sound.
+          killedSymbols.add(sid);
+        };
+        cur = assign.antecedent;
+      }
+      case FlowMutation as mu: {
+        if (mu.thisField == '*') {
+          killAllThis = true;
+        } else if (mu.thisField != '') {
+          killedThisFields.add(mu.thisField);
+        };
+        if (mu.invalidatesHeap) {
+          killHeap = true;
+        };
+        cur = mu.antecedent;
+      }
+      case FlowPredicate as pr: {
+        match (pr.kind) {
+          case FlowFactKind.Condition: {
+            let cond = pr.expr;
+            if (cond != null) {
+              var invariantKilled = false;
+              let watched = pr.watchedFields;
+              if (watched != null) {
+                if (killAllThis) {
+                  invariantKilled = true;
+                } else {
+                  for (let wf in watched) {
+                    if (killedThisFields.has(wf)) {
+                      invariantKilled = true;
+                      break;
+                    }
+                  }
+                };
+              };
+              if (!invariantKilled) {
+                let prModel = if (pr.modelPath != '') {
+                  ctx.modelOfLibrary(pr.modelPath) ?? ctx.model;
+                } else {
+                  ctx.model;
+                };
+                if (isExprStable(
+                  ctx,
+                  cond,
+                  prModel,
+                  killedSymbols,
+                  killedThisFields,
+                  killAllThis,
+                  killHeap,
+                  env.usedMutableVars
+                )) {
+                  applyConditionFact(ctx, env, cond, pr.isTrue, prModel, 4);
+                };
+              };
+            };
+          }
+          case FlowFactKind.IndexBounds: {
+            let idxExpr = pr.expr;
+            if (idxExpr != null
+              && isExprStable(
+                ctx,
+                idxExpr,
+                ctx.model,
+                killedSymbols,
+                killedThisFields,
+                killAllThis,
+                killHeap,
+                env.usedMutableVars
+              )) {
+              let subj = new PredicateAtom(idxExpr, ctx.model, null);
+              let nt = ctx.model.valueTypeOf(idxExpr);
+              let b = env.getOrCreateIntBounds(ctx, subj, nt);
+              b.tightenLo(0);
+              b.tightenHi(I32_MAX - 1);
+            };
+          }
+          case FlowFactKind.VarBind: {
+            let sid = pr.symbolId as i32;
+            let rhs = pr.expr;
+            if (sid >= 0
+              && rhs != null
+              && !killedSymbols.has(sid)
+              && !env.varBinds.has(sid)) {
+              // Skip the immediately preceding `FlowAssign` emitted by the same
+              // assignment statement so `x = x + 1` / `x += 1` reads pre-store facts.
+              let preFlow = if (pr.antecedent is FlowAssign
+                && (pr.antecedent as FlowAssign).symbolId as i32 == sid) {
+                (pr.antecedent as FlowAssign).antecedent;
+              } else {
+                pr.antecedent;
+              };
+              // Record the RHS and the flow just before this binding/assignment.
+              if (isExprStable(
+                ctx,
+                rhs,
+                ctx.model,
+                killedSymbols,
+                killedThisFields,
+                killAllThis,
+                killHeap,
+                env.usedMutableVars
+              )) {
+                env.varBinds[sid] = new VarBindInfo(
+                  rhs,
+                  pr.compoundOp,
+                  preFlow
+                );
+              };
+              // Earlier facts about the previous value of `sid` do not apply.
+              killedSymbols.add(sid);
+            };
+          }
+          case FlowFactKind.LoopCounter: {
+            let sid = pr.symbolId as i32;
+            if (sid >= 0
+              && !killedSymbols.has(sid)
+              && !env.loopCounters.has(sid)) {
+              env.loopCounters[sid] = new CounterBound(
+                pr.counterLo,
+                pr.hasCounterHi,
+                pr.counterHi
+              );
+            };
+          }
+        };
+        cur = pr.antecedent;
+      }
+      case FlowJoin as join: {
+        if (join.antecedents.length == 0) {
+          break;
+        };
+        if (join.antecedents.length == 1) {
+          cur = join.antecedents[0];
+          continue;
+        };
+        if (activeJoins.has(join.id) || joinDepth <= 0) {
+          break;
+        };
+        activeJoins.add(join.id);
+        let branchEnvs = new GrowableArray<FlowEnv>();
+        for (let ant in join.antecedents) {
+          let sub = walkFlowEnv(
+            ctx,
+            ant,
+            copyIntSet(killedSymbols),
+            copyStringSet(killedThisFields),
+            killAllThis,
+            killHeap,
+            activeJoins,
+            joinDepth - 1,
+            budget
+          );
+          branchEnvs.push(sub);
+        }
+        activeJoins.delete(join.id);
+        let joined = joinFlowEnvs(ctx, branchEnvs);
+        env.mergeFrom(ctx, joined);
+        break;
+      }
+    };
+  }
+  return env;
+}
+
+/** Soundly intersects facts that hold across ALL branch environments. */
+function joinFlowEnvs(ctx: CheckerContext, envs: GrowableArray<FlowEnv>): FlowEnv {
+  let out = new FlowEnv();
+  if (envs.length == 0) {
+    return out;
+  }
+  if (envs.length == 1) {
+    return envs[0];
+  }
+  let first = envs[0];
+
+  // Propagate relational orders inside each branch before joining intervals,
+  // so `if (flag) { x = 1; } else { x = 5; }` or `i < n` on both arms keep bounds.
+  for (let e in envs) {
+    propagateIntOrders(ctx, e);
+  }
+
+  // Keep atoms present in every branch.
+  for (let a in first.atoms) {
+    var inAll = true;
+    var i = 1;
+    while (i < envs.length) {
+      var found = false;
+      for (let b in envs[i].atoms) {
+        if (a.negated == b.negated
+          && samePredicateAtom(ctx, a.atom, b.atom, 16)) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        inAll = false;
+        break;
+      }
+      i += 1;
+    }
+    if (inAll) {
+      out.atoms.push(a);
+    }
+  }
+
+  // Join integer intervals present in every branch.
+  for (let ib in first.intBounds) {
+    var acc = ib.copy();
+    var inAll = true;
+    var i = 1;
+    while (i < envs.length) {
+      let other = envs[i].findIntBounds(ctx, ib.subject);
+      if (other == null) {
+        inAll = false;
+        break;
+      }
+      acc = acc.joinWith(other);
+      i += 1;
+    }
+    if (inAll && (acc.hasLo || acc.hasHi || acc.notEquals.length > 0)) {
+      out.intBounds.push(acc);
+    }
+  }
+
+  // Join float intervals present in every branch.
+  for (let fb in first.floatBounds) {
+    var acc = fb.copy();
+    var inAll = true;
+    var i = 1;
+    while (i < envs.length) {
+      let other = envs[i].findFloatBounds(ctx, fb.subject);
+      if (other == null) {
+        inAll = false;
+        break;
+      }
+      acc = acc.joinWith(other);
+      i += 1;
+    }
+    if (inAll && (acc.hasLo || acc.hasHi || acc.notEquals.length > 0)) {
+      out.floatBounds.push(acc);
+    }
+  }
+
+  // Keep relational integer orders present in every branch.
+  for (let ord in first.intOrders) {
+    var inAll = true;
+    var i = 1;
+    while (i < envs.length) {
+      var found = false;
+      for (let o2 in envs[i].intOrders) {
+        if (ord.op == o2.op
+          && samePredicateAtom(ctx, ord.left, o2.left, 16)
+          && samePredicateAtom(ctx, ord.right, o2.right, 16)) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        inAll = false;
+        break;
+      }
+      i += 1;
+    }
+    if (inAll) {
+      out.intOrders.push(ord);
+    }
+  }
+
+  // Join loop counters present in every branch.
+  for (let sid in first.loopCounters.keys()) {
+    let cb0 = first.loopCounters[sid];
+    var lo = cb0.lo;
+    var hasHi = cb0.hasHi;
+    var hi = cb0.hi;
+    var inAll = true;
+    var i = 1;
+    while (i < envs.length) {
+      if (let (true, cbi) = envs[i].loopCounters.get(sid)) {
+        if (cbi.lo < lo) {
+          lo = cbi.lo;
+        }
+        if (hasHi && cbi.hasHi) {
+          if (cbi.hi > hi) {
+            hi = cbi.hi;
+          }
+        } else {
+          hasHi = false;
+        }
+      } else {
+        inAll = false;
+        break;
+      }
+      i += 1;
+    }
+    if (inAll) {
+      out.loopCounters[sid] = new CounterBound(lo, hasHi, hi);
+    }
+  }
+
+  // Join integer bounds for local variables (combining `varBinds`, `varBounds`,
+  // `loopCounters`, and identifier-subject `intBounds` across all branches).
+  let candidateSids = new Set<i32>();
+  for (let sid in first.varBinds.keys()) {
+    candidateSids.add(sid);
+  }
+  for (let sid in first.varBounds.keys()) {
+    candidateSids.add(sid);
+  }
+  for (let sid in first.loopCounters.keys()) {
+    candidateSids.add(sid);
+  }
+  for (let ib in first.intBounds) {
+    if (ib.subject.expr is Identifier) {
+      let sym = ib.subject.model.resolveDirect(ib.subject.expr);
+      if (sym != null) {
+        candidateSids.add(sym.id as i32);
+      }
+    }
+  }
+  for (let sid in candidateSids) {
+    let b0 = branchSymbolIntBounds(ctx, first, sid);
+    if (b0 == null) {
+      continue;
+    }
+    var acc = b0.copy();
+    var inAll = true;
+    var i = 1;
+    while (i < envs.length) {
+      let bi = branchSymbolIntBounds(ctx, envs[i], sid);
+      if (bi == null) {
+        inAll = false;
+        break;
+      }
+      acc = acc.joinWith(bi);
+      i += 1;
+    }
+    if (inAll && (acc.hasLo || acc.hasHi || acc.notEquals.length > 0)) {
+      out.varBounds[sid] = acc;
+    }
+  }
+
+  for (let e in envs) {
+    for (let sym in e.usedMutableVars) {
+      out.usedMutableVars.push(sym);
+    }
+  }
+  return out;
+}
+
+/** Computes a branch's sound `IntBounds` for local symbol `sid`, or null if unconstrained. */
+function branchSymbolIntBounds(ctx: CheckerContext, env: FlowEnv, sid: i32): IntBounds | null {
+  var result: IntBounds | null = null;
+  if (let (true, vb) = env.varBounds.get(sid)) {
+    result = vb.copy();
+  }
+  if (let (true, cb) = env.loopCounters.get(sid)) {
+    let dummy = new PredicateAtom(
+      new NumberLiteral('0', null),
+      ctx.model,
+      null
+    );
+    let r = result ?? new IntBounds(dummy);
+    r.tightenLo(cb.lo);
+    if (cb.hasHi) {
+      r.tightenHi(cb.hi);
+    }
+    result = r;
+  }
+  for (let ib in env.intBounds) {
+    if (ib.subject.expr is Identifier) {
+      let sym = ib.subject.model.resolveDirect(ib.subject.expr);
+      if (sym != null && sym.id as i32 == sid) {
+        if (result == null) {
+          result = ib.copy();
+        } else {
+          result.meetWith(ib);
+        }
+      }
+    }
+  }
+  if (let (true, bind) = env.varBinds.get(sid)) {
+    if (bind.compoundOp == '') {
+      let rhsType = ctx.model.valueTypeOf(bind.expr);
+      if (rhsType != null && isIntegerType(baseType(refinementBase(rhsType)))) {
+        let preEnv = collectFlowEnvFrom(ctx, bind.preFlow, 0, 64);
+        propagateIntOrders(ctx, preEnv);
+        let rhsB = computeExprIntBounds(ctx, preEnv, bind.expr, true, 2, null);
+        if (result == null) {
+          result = rhsB;
+        } else {
+          result.meetWith(rhsB);
+        }
+      }
+    }
+  }
+  return result;
+}
+
+// ============================================================================
+// Condition Fact Extraction (with De Morgan & Sound Float Negation)
+// ============================================================================
+
+function applyConditionFact(ctx: CheckerContext, env: FlowEnv, expr: Expression, isTrue: boolean, model: SemanticModel, depth: i32): void {
+  if (depth <= 0) {
+    return;
+  }
+
+  // Unwrap leading `!` (double negation is always sound for booleans).
+  if (let UnaryExpression {operator, argument} = expr) {
+    if (operator == '!') {
+      applyConditionFact(ctx, env, argument, !isTrue, model, depth - 1);
+      return;
+    }
+  }
+
+  if (let BinaryExpression {operator, left, right} = expr) {
+    // Conjunction: `a && b` true => both true; `a || b` false => both false.
+    if (operator == '&&' && isTrue || operator == '||' && !isTrue) {
+      applyConditionFact(ctx, env, left, isTrue, model, depth - 1);
+      applyConditionFact(ctx, env, right, isTrue, model, depth - 1);
+      return;
+    }
+    // Disjunction: `a || b` true => join(a true, b true); `a && b` false => join(a false, b false).
+    if (operator == '||' && isTrue || operator == '&&' && !isTrue) {
+      let leftEnv = new FlowEnv();
+      let rightEnv = new FlowEnv();
+      applyConditionFact(ctx, leftEnv, left, isTrue, model, depth - 1);
+      applyConditionFact(ctx, rightEnv, right, isTrue, model, depth - 1);
+      let branches = new GrowableArray<FlowEnv>();
+      branches.push(leftEnv);
+      branches.push(rightEnv);
+      let joined = joinFlowEnvs(ctx, branches);
+      env.mergeFrom(ctx, joined);
+      env.addAtom(new PredicateAtom(expr, model, null), !isTrue);
+      return;
+    }
+
+    if (isComparisonOp(operator)) {
+      applyComparisonFact(ctx, env, operator, left, right, isTrue, model);
+      return;
+    }
+  }
+
+  // General boolean atom (e.g. `p.startsWith('/')`, `s.isEmpty`, `isValid(x)`).
+  env.addAtom(new PredicateAtom(expr, model, null), !isTrue);
+}
+
+function applyComparisonFact(ctx: CheckerContext, env: FlowEnv, rawOp: String, left: Expression, right: Expression, isTrue: boolean, model: SemanticModel): void {
+  let leftAtom = new PredicateAtom(left, model, null);
+  let rightAtom = new PredicateAtom(right, model, null);
+  let leftNum = subjectNumericType(leftAtom, null);
+  let rightNum = subjectNumericType(rightAtom, null);
+  let isInt = leftNum != null && isIntegerType(leftNum)
+    || rightNum != null && isIntegerType(rightNum);
+  let isFloat = !isInt
+    && (leftNum != null && isFloatType(leftNum)
+      || rightNum != null && isFloatType(rightNum));
+
+  if (isFloat) {
+    // IEEE-754 NaN soundness: NEVER negate `<`, `<=`, `>`, `>=` on floats!
+    // Only `==` <-> `!=` is sound under negation for IEEE-754 floats.
+    if (!isTrue) {
+      if (rawOp == '==' || rawOp == '!=') {
+        let negOp = if (rawOp == '==') '!=' else '==';
+        applyFloatCmpOp(ctx, env, negOp, left, right, model);
+      }
+      env.addAtom(
+        new PredicateAtom(
+          new BinaryExpression(rawOp, left, right, null),
+          model,
+          null
+        ),
+        true
+      );
+      return;
+    }
+    applyFloatCmpOp(ctx, env, rawOp, left, right, model);
+    env.addAtom(
+      new PredicateAtom(
+        new BinaryExpression(rawOp, left, right, null),
+        model,
+        null
+      ),
+      false
+    );
+    return;
+  }
+
+  var op = rawOp;
+  if (!isTrue) {
+    if (isInt) {
+      let negOp = negateIntComparison(rawOp);
+      if (negOp == null) {
+        return;
+      }
+      op = negOp;
+    } else if (rawOp == '==') {
+      op = '!=';
+    } else if (rawOp == '!=') {
+      op = '==';
+    } else {
+      env.addAtom(
+        new PredicateAtom(
+          new BinaryExpression(rawOp, left, right, null),
+          model,
+          null
+        ),
+        true
+      );
+      return;
+    }
+  }
+
+  // Record normalized comparison atom for direct matching (e.g. `s != ''`, `r.lo <= r.hi`).
+  env.addAtom(
+    new PredicateAtom(new BinaryExpression(op, left, right, null), model, null),
+    false
+  );
+
+  if (!isInt) {
+    return;
+  }
+
+  // Try constant-bound integer comparison: `subject op k` or `k op subject`.
+  if (let (true, k) = extractIntConstant(ctx, right, model, null)) {
+    let subjType = subjectNumericType(leftAtom, null);
+    if (subjType != null
+      && isIntegerType(subjType)
+      && !(baseType(subjType) is U64Type && k < 0)) {
+      let b = env.getOrCreateIntBounds(ctx, leftAtom, subjType);
+      b.apply(op, k);
+      return;
+    }
+  }
+  if (let (true, k) = extractIntConstant(ctx, left, model, null)) {
+    let flipped = flipComparison(op);
+    let subjType = subjectNumericType(rightAtom, null);
+    if (flipped != null
+      && subjType != null
+      && isIntegerType(subjType)
+      && !(baseType(subjType) is U64Type && k < 0)) {
+      let b = env.getOrCreateIntBounds(ctx, rightAtom, subjType);
+      b.apply(flipped, k);
+      return;
+    }
+  }
+
+  // Relational integer comparison between two non-constant integer expressions
+  // (e.g. `this.#length < this.#buffer.length`, `i < n`, `lo <= hi`).
+  if (op == '<' || op == '<=' || op == '==') {
+    env.intOrders.push(new IntOrder(leftAtom, op, rightAtom));
+  } else if (op == '>') {
+    env.intOrders.push(new IntOrder(rightAtom, '<', leftAtom));
+  } else if (op == '>=') {
+    env.intOrders.push(new IntOrder(rightAtom, '<=', leftAtom));
+  }
+}
+
+function applyFloatCmpOp(ctx: CheckerContext, env: FlowEnv, op: String, left: Expression, right: Expression, model: SemanticModel): void {
+  if (let (true, k) = extractFloatConstant(ctx, right, model, null)) {
+    let leftAtom = new PredicateAtom(left, model, null);
+    let subjType = subjectNumericType(leftAtom, null);
+    if (subjType != null && isFloatType(subjType)) {
+      let b = env.getOrCreateFloatBounds(ctx, leftAtom);
+      b.apply(op, k);
+    }
+  } else if (let (true, k) = extractFloatConstant(ctx, left, model, null)) {
+    let flipped = flipComparison(op);
+    let rightAtom = new PredicateAtom(right, model, null);
+    let subjType = subjectNumericType(rightAtom, null);
+    if (flipped != null && subjType != null && isFloatType(subjType)) {
+      let b = env.getOrCreateFloatBounds(ctx, rightAtom);
+      b.apply(flipped, k);
+    }
+  }
+}
+
+/** Propagate relational bounds (`a < b`, `a <= b`, `a == b`) into `env.intBounds`. */
+function propagateIntOrders(ctx: CheckerContext, env: FlowEnv): void {
+  if (env.intOrders.length == 0) {
+    return;
+  }
+  var pass = 0;
+  while (pass < 2) {
+    for (let ord in env.intOrders) {
+      let lBounds = computeAtomIntBounds(ctx, env, ord.left, 3);
+      let rBounds = computeAtomIntBounds(ctx, env, ord.right, 3);
+      let lType = subjectNumericType(ord.left, null);
+      let rType = subjectNumericType(ord.right, null);
+      if (ord.op == '<') {
+        if (rBounds.hasHi && rBounds.hi > I64_MIN) {
+          let lb = env.getOrCreateIntBounds(ctx, ord.left, lType);
+          lb.tightenHi(rBounds.hi - 1);
+        }
+        if (lBounds.hasLo && lBounds.lo < I64_MAX) {
+          let rb = env.getOrCreateIntBounds(ctx, ord.right, rType);
+          rb.tightenLo(lBounds.lo + 1);
+        }
+      } else if (ord.op == '<=') {
+        if (rBounds.hasHi) {
+          let lb = env.getOrCreateIntBounds(ctx, ord.left, lType);
+          lb.tightenHi(rBounds.hi);
+        }
+        if (lBounds.hasLo) {
+          let rb = env.getOrCreateIntBounds(ctx, ord.right, rType);
+          rb.tightenLo(lBounds.lo);
+        }
+      } else if (ord.op == '==') {
+        let lb = env.getOrCreateIntBounds(ctx, ord.left, lType);
+        let rb = env.getOrCreateIntBounds(ctx, ord.right, rType);
+        lb.meetWith(rBounds);
+        rb.meetWith(lBounds);
+      }
+    }
+    pass += 1;
+  }
+}
+
+// ============================================================================
+// Expression Stability & Mutability Invalidation
+// ============================================================================
+
+/** Canonicalizes a `this.<prop>` member name through `fieldSetterNames`. */
+function canonicalThisFieldName(ctx: CheckerContext, propName: String) {
+  let cc = ctx.currentClass;
+  if (cc != null && cc.fieldSetterNames != null) {
+    if (let (true, priv) = (cc.fieldSetterNames as HashMap<String, String>).get(
+      propName
+    )) {
+      return priv;
+    }
+  }
+  return propName;
+}
+
+/**
+ * Whether every value read by `expr` is stable from the point it was
+ * established to the query point (respecting killed local variables, killed
+ * `this.#` fields, heap mutations, and closure capture rules).
+ */
+function isExprStable(ctx: CheckerContext, expr: Expression, model: SemanticModel, killedSymbols: HashSet<i32>, killedThisFields: HashSet<String>, killedAllThisFields: boolean, killedHeap: boolean, usedMutableVars: GrowableArray<Symbol>): boolean {
+  return match (expr) {
+    case NumberLiteral: true
+    case StringLiteral: true
+    case BooleanLiteral: true
+    case NullLiteral: true
+    case ThisExpression: true
+    case Identifier as id: {
+      let sym = model.resolveDirect(id);
+      if (sym == null) {
+        return false;
+      };
+      let target = sym.resolveTarget();
+      if (!ctx.isStableBindingForFlow(sym)) {
+        return false;
+      };
+      if (sym.isMutable || target.isMutable) {
+        if (killedSymbols.has(sym.id as i32)
+          || killedSymbols.has(target.id as i32)) {
+          return false;
+        };
+        usedMutableVars.push(sym);
+      };
+      true;
+    }
+    case UnaryExpression {argument}: isExprStable(
+      ctx,
+      argument,
+      model,
+      killedSymbols,
+      killedThisFields,
+      killedAllThisFields,
+      killedHeap,
+      usedMutableVars
+    )
+    case BinaryExpression {left, right}: isExprStable(
+      ctx,
+      left,
+      model,
+      killedSymbols,
+      killedThisFields,
+      killedAllThisFields,
+      killedHeap,
+      usedMutableVars
+    )
+      && isExprStable(
+        ctx,
+        right,
+        model,
+        killedSymbols,
+        killedThisFields,
+        killedAllThisFields,
+        killedHeap,
+        usedMutableVars
+      )
+    case AsExpression {expression}: isExprStable(
+      ctx,
+      expression,
+      model,
+      killedSymbols,
+      killedThisFields,
+      killedAllThisFields,
+      killedHeap,
+      usedMutableVars
+    )
+    case MemberExpression as mem: {
+      if (!isExprStable(
+        ctx,
+        mem.object,
+        model,
+        killedSymbols,
+        killedThisFields,
+        killedAllThisFields,
+        killedHeap,
+        usedMutableVars
+      )) {
+        return false;
+      };
+      let objType = model.getNodeType(mem.object);
+      if (objType == null) {
+        return false;
+      };
+      let bareObj = baseType(unwrapAliases(subtractNullFromType(objType)));
+      let propName = getMemberPropertyName(
+        mem.isSymbolAccess,
+        mem.property.name
+      );
+      // Immutable value containers: Record, String, FixedArray.length, ImmutableArray.length, ArrayType.length.
+      if (bareObj is RecordType) {
+        return true;
+      };
+      if (bareObj is ArrayType) {
+        return propName == 'length';
+      };
+      if (bareObj is ClassType) {
+        if (isWellKnownClassType(ctx, bareObj, WellKnown.StringClass)) {
+          return true;
+        };
+        if ((isWellKnownClassType(ctx, bareObj, WellKnown.FixedArrayClass)
+          || isWellKnownClassType(ctx, bareObj, WellKnown.ImmutableArrayClass))
+          && propName == 'length') {
+          return true;
+        };
+        // `GrowableArray.length` reads mutable heap state.
+        if (isWellKnownClassType(ctx, bareObj, WellKnown.GrowableArrayClass)
+          && propName == 'length') {
+          return !killedHeap;
+        };
+        // `this.#field` or `this.field` (private-setter `var(#x) x`).
+        if (mem.object is ThisExpression) {
+          let canonical = canonicalThisFieldName(ctx, propName);
+          if (bareObj.members.has(canonical)) {
+            let memberInfo = bareObj.members[canonical];
+            if (memberInfo is FieldInfo) {
+              if (!memberInfo.isMutable) {
+                return true;
+              };
+              if (memberInfo.isPrivate) {
+                if (killedAllThisFields || killedThisFields.has(canonical)) {
+                  return false;
+                };
+                return true;
+              };
+              return false;
+            };
+          };
+        };
+        // Immutable field on any class or method reference (checked by CallExpression).
+        if (bareObj.members.has(propName)) {
+          let m = bareObj.members[propName];
+          if (m is FieldInfo) {
+            return !m.isMutable;
+          };
+          // Allow method member access when part of a CallExpression (e.g. `p.startsWith`).
+          return true;
+        };
+        // String views like `s.utf8` / `s.utf16` (getters returning immutable views).
+        if (propName == 'utf8'
+          || propName == 'utf16'
+          || propName == 'isEmpty'
+          || propName == 'length') {
+          // Non-GrowableArray `length` getter on a view (e.g. `Utf8View.length`).
+          if (mem.object is MemberExpression) {
+            let innerObjType = model.getNodeType(
+              (mem.object as MemberExpression).object
+            );
+            if (innerObjType != null) {
+              let innerBare = baseType(
+                unwrapAliases(subtractNullFromType(innerObjType))
+              );
+              if (innerBare is ClassType
+                && isWellKnownClassType(
+                  ctx,
+                  innerBare,
+                  WellKnown.StringClass
+                )) {
+                return true;
+              };
+            };
+          };
+        };
+        return false;
+      };
+      if (bareObj is InterfaceType) {
+        if (bareObj.members.has(propName)) {
+          let m = bareObj.members[propName];
+          if (m is FieldInfo) {
+            return !m.isMutable;
+          };
+        };
+        return false;
+      };
+      false;
+    }
+    case CallExpression as call: {
+      // Pure-call congruence: the callee matches a `where` clause (which
+      // `PurityObligation` enforces is pure), so the call result is stable as
+      // long as the receiver and every argument are stable.
+      if (call.callee is MemberExpression) {
+        let mem = call.callee as MemberExpression;
+        if (!isExprStable(
+          ctx,
+          mem.object,
+          model,
+          killedSymbols,
+          killedThisFields,
+          killedAllThisFields,
+          killedHeap,
+          usedMutableVars
+        )) {
+          return false;
+        };
+      } else if (!(call.callee is Identifier)) {
+        return false;
+      };
+      for (let arg in call.args) {
+        if (!isExprStable(
+          ctx,
+          arg,
+          model,
+          killedSymbols,
+          killedThisFields,
+          killedAllThisFields,
+          killedHeap,
+          usedMutableVars
+        )) {
+          return false;
+        }
+      }
+      true;
+    }
+    case TemplateLiteral {expressions}: {
+      for (let sub in expressions) {
+        if (!isExprStable(
+          ctx,
+          sub,
+          model,
+          killedSymbols,
+          killedThisFields,
+          killedAllThisFields,
+          killedHeap,
+          usedMutableVars
+        )) {
+          return false;
+        }
+      }
+      true;
+    }
+    case _: false
+  };
+}
+
+// ============================================================================
+// Target Conjunct Proving
+// ============================================================================
+
+function targetAtomImplied(ctx: CheckerContext, env: FlowEnv, subjectExpr: Expression, subjectType: Type, subjectStable: boolean, target: PredicateAtom, targetBase: Type, depth: i32): boolean {
+  if (depth <= 0) {
+    return false;
+  }
+
+  // 1. Disjunction introduction (`A || B`) and nested conjunction (`A && B`).
+  if (let BinaryExpression {operator, left, right} = target.expr) {
+    if (operator == '||') {
+      return targetAtomImplied(
+        ctx,
+        env,
+        subjectExpr,
+        subjectType,
+        subjectStable,
+        childAtom(target, left),
+        targetBase,
+        depth - 1
+      )
+        || targetAtomImplied(
+          ctx,
+          env,
+          subjectExpr,
+          subjectType,
+          subjectStable,
+          childAtom(target, right),
+          targetBase,
+          depth - 1
+        );
+    }
+    if (operator == '&&') {
+      return targetAtomImplied(
+        ctx,
+        env,
+        subjectExpr,
+        subjectType,
+        subjectStable,
+        childAtom(target, left),
+        targetBase,
+        depth - 1
+      )
+        && targetAtomImplied(
+          ctx,
+          env,
+          subjectExpr,
+          subjectType,
+          subjectStable,
+          childAtom(target, right),
+          targetBase,
+          depth - 1
+        );
+    }
+  }
+
+  // 2. Direct / pure-call congruence match against active flow atoms.
+  if (subjectStable) {
+    var tExpr = target.expr;
+    var tNeg = false;
+    while (let UnaryExpression {operator, argument} = tExpr) {
+      if (operator == '!') {
+        tNeg = !tNeg;
+        tExpr = argument;
+      } else {
+        break;
+      }
+    }
+    let normalizedTarget = childAtom(target, tExpr);
+    for (let s in env.atoms) {
+      if (s.negated == tNeg
+        && samePredicateAtom(ctx, s.atom, normalizedTarget, 16)) {
+        return true;
+      }
+    }
+  }
+
+  // 3. Constant-bound integer range & safe arithmetic implication.
+  let intCmp = extractIntComparison(ctx, target, targetBase);
+  if (intCmp != null) {
+    let bounds = computeTargetSubjectIntBounds(
+      ctx,
+      env,
+      intCmp.subject,
+      subjectExpr,
+      subjectType,
+      subjectStable,
+      targetBase,
+      depth
+    );
+    if (bounds != null && bounds.implies(intCmp.operator, intCmp.value)) {
+      return true;
+    }
+  }
+
+  // 4. Constant-bound float interval implication (NaN-safe).
+  let floatCmp = extractFloatComparison(ctx, target, targetBase);
+  if (floatCmp != null && subjectStable) {
+    let fb = env.findFloatBounds(ctx, floatCmp.subject);
+    if (fb != null && fb.implies(floatCmp.operator, floatCmp.value)) {
+      return true;
+    }
+  }
+
+  // 5. Simple string summary implication (literal, concatenation, template, refinements).
+  let baseBare = baseType(targetBase);
+  if (baseBare is ClassType
+    && isWellKnownClassType(ctx, baseBare, WellKnown.StringClass)) {
+    let summary = computeStringSummary(ctx, env, subjectExpr, subjectStable, 4);
+    if (stringSummaryImplies(ctx, summary, target)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// ============================================================================
+// Integer Bounds & Non-Wrapping Arithmetic
+// ============================================================================
+
+function fitsIntegerType(value: i64, t: Type): boolean {
+  return match (baseType(t)) {
+    case I8Type: value >= -128 && value <= 127
+    case U8Type: value >= 0 && value <= 255
+    case I16Type: value >= -32768 && value <= 32767
+    case U16Type: value >= 0 && value <= 65535
+    case I32Type: value >= -2147483648 && value <= 2147483647
+    case U32Type: value >= 0 && value <= 4294967295
+    case I64Type: true
+    case U64Type: value >= 0
+    case _: false
+  };
+}
+
+function withinLimit(v: i64, limit: i64) {
+  return v >= -limit && v <= limit;
+}
+
+function computeTargetSubjectIntBounds(ctx: CheckerContext, env: FlowEnv, subj: PredicateAtom, subjectExpr: Expression, subjectType: Type, subjectStable: boolean, targetBase: Type, depth: i32): IntBounds | null {
+  // Case A: `self` itself.
+  if (isSelfIdentifier(subj.expr, subj.model, subj.selfSymbol)) {
+    return computeExprIntBounds(
+      ctx,
+      env,
+      subjectExpr,
+      subjectStable,
+      4,
+      subjectType
+    );
+  }
+  // Case B: `self.utf8.length` / `self.utf16.length` / `self.length` on a String.
+  let strLenKind = stringLengthAccessKind(ctx, subj);
+  if (strLenKind != 0) {
+    let summary = computeStringSummary(ctx, env, subjectExpr, subjectStable, 4);
+    let b = new IntBounds(subj);
+    b.seedForType(new I32Type());
+    let minLen = if (strLenKind
+      == 2) summary.minUtf16Len else summary.minUtf8Len;
+    b.tightenLo(minLen);
+    let exactStr = summary.exact;
+    if (exactStr != null) {
+      let exactLen = if (strLenKind
+        == 2) exactStr.utf16.length as i64 else exactStr.utf8.length as i64;
+      b.tightenLo(exactLen);
+      b.tightenHi(exactLen);
+    }
+    if (subjectStable) {
+      let flowB = env.findIntBounds(ctx, subj);
+      if (flowB != null) {
+        b.meetWith(flowB);
+      }
+    }
+    return b;
+  }
+  // Case C: `self.length` on an array or another subexpression `self.field`.
+  let b = new IntBounds(subj);
+  let subjType = subjectNumericType(subj, targetBase);
+  if (subjType != null && isIntegerType(subjType)) {
+    b.seedForType(subjType);
+  }
+  if (isArrayLengthAtom(ctx, subj)) {
+    b.tightenLo(0);
+  }
+  if (subjectStable) {
+    let flowB = env.findIntBounds(ctx, subj);
+    if (flowB != null) {
+      b.meetWith(flowB);
+    }
+  }
+  return b;
+}
+
+function computeAtomIntBounds(ctx: CheckerContext, env: FlowEnv, atom: PredicateAtom, depth: i32): IntBounds {
+  if (atom.model === ctx.model && atom.selfSymbol == null) {
+    return computeExprIntBounds(ctx, env, atom.expr, true, depth, null);
+  }
+  let b = new IntBounds(atom);
+  let nt = subjectNumericType(atom, null);
+  if (nt != null && isIntegerType(nt)) {
+    b.seedForType(nt);
+  }
+  if (isArrayLengthAtom(ctx, atom)) {
+    b.tightenLo(0);
+  }
+  let flowB = env.findIntBounds(ctx, atom);
+  if (flowB != null) {
+    b.meetWith(flowB);
+  }
+  return b;
+}
+
+function computeExprIntBounds(ctx: CheckerContext, env: FlowEnv, expr: Expression, exprStable: boolean, depth: i32, fallbackType: Type | null = null): IntBounds {
+  let atom = new PredicateAtom(expr, ctx.model, null);
+  let out = new IntBounds(atom);
+  let valueType = ctx.model.valueTypeOf(expr) ?? fallbackType;
+  let baseNum = if (valueType
+    != null) baseType(refinementBase(valueType)) else null;
+  if (baseNum != null && isIntegerType(baseNum)) {
+    out.seedForType(baseNum);
+  }
+  if (depth <= 0) {
+    return out;
+  }
+
+  // 1. Compile-time integer constant.
+  if (let (true, k) = extractIntConstant(ctx, expr, ctx.model, null)) {
+    out.tightenLo(k);
+    out.tightenHi(k);
+    return out;
+  }
+
+  // 2. Bounds from the expression's own refinement type (e.g. `NonNegative`, `Positive`).
+  if (valueType != null
+    && valueType is TypeAliasType
+    && valueType.isStructuralRefinement) {
+    applyRefinementBoundsTo(ctx, valueType, out);
+  }
+
+  // 3. Array / string `.length` is always `>= 0`.
+  if (isArrayOrStringLengthExpr(ctx, expr, ctx.model)) {
+    out.tightenLo(0);
+  }
+
+  // 4. Active flow bounds recorded for this exact expression.
+  if (exprStable) {
+    let flowB = env.findIntBounds(ctx, atom);
+    if (flowB != null) {
+      out.meetWith(flowB);
+    }
+  }
+
+  // 5. Variable bindings (`let y = x + 1`, `var i = 0`, `i += 1`) and counted loop counters.
+  if (expr is Identifier && exprStable) {
+    let sym = ctx.model.resolveDirect(expr);
+    if (sym != null) {
+      let sid = sym.id as i32;
+      if (let (true, cb) = env.loopCounters.get(sid)) {
+        out.tightenLo(cb.lo);
+        if (cb.hasHi) {
+          out.tightenHi(cb.hi);
+        }
+      }
+      if (let (true, vb) = env.varBounds.get(sid)) {
+        out.meetWith(vb);
+      }
+      if (let (true, bind) = env.varBinds.get(sid)) {
+        if (bind.compoundOp == '') {
+          let preEnv = collectFlowEnvFrom(ctx, bind.preFlow, 0, 64);
+          propagateIntOrders(ctx, preEnv);
+          let rhsBounds = computeExprIntBounds(
+            ctx,
+            preEnv,
+            bind.expr,
+            true,
+            depth - 1,
+            null
+          );
+          out.meetWith(rhsBounds);
+        } else if (baseNum != null && isIntegerType(baseNum)) {
+          let preEnv = collectFlowEnvFrom(ctx, bind.preFlow, 0, 64);
+          propagateIntOrders(ctx, preEnv);
+          let prevBounds = computeExprIntBounds(
+            ctx,
+            preEnv,
+            expr,
+            true,
+            depth - 1,
+            null
+          );
+          let rhsBounds = computeExprIntBounds(
+            ctx,
+            preEnv,
+            bind.expr,
+            true,
+            depth - 1,
+            null
+          );
+          let combined = applyBinaryIntBounds(
+            bind.compoundOp,
+            prevBounds,
+            rhsBounds,
+            baseNum
+          );
+          out.meetWith(combined);
+        }
+      }
+    }
+  }
+
+  // 6. Non-wrapping unary and binary integer arithmetic.
+  if (baseNum != null && isIntegerType(baseNum)) {
+    if (let UnaryExpression {operator, argument} = expr) {
+      if (operator == '-') {
+        let argB = computeExprIntBounds(
+          ctx,
+          env,
+          argument,
+          exprStable,
+          depth - 1,
+          null
+        );
+        if (argB.hasLo
+          && argB.hasHi
+          && withinLimit(argB.lo, ADD_LIMIT)
+          && withinLimit(argB.hi, ADD_LIMIT)) {
+          let negLo = -argB.hi;
+          let negHi = -argB.lo;
+          if (fitsIntegerType(negLo, baseNum)
+            && fitsIntegerType(negHi, baseNum)) {
+            out.tightenLo(negLo);
+            out.tightenHi(negHi);
+          }
+        }
+      }
+    } else if (let BinaryExpression {operator, left, right} = expr) {
+      if (operator == '+'
+        || operator == '-'
+        || operator == '*'
+        || operator == '&') {
+        let lB = computeExprIntBounds(
+          ctx,
+          env,
+          left,
+          exprStable,
+          depth - 1,
+          null
+        );
+        let rB = computeExprIntBounds(
+          ctx,
+          env,
+          right,
+          exprStable,
+          depth - 1,
+          null
+        );
+        let arith = applyBinaryIntBounds(operator, lB, rB, baseNum);
+        out.meetWith(arith);
+      }
+    }
+  }
+
+  return out;
+}
+
+function applyRefinementBoundsTo(ctx: CheckerContext, ref: TypeAliasType, out: IntBounds): void {
+  let base = refinementBase(ref);
+  let atoms = collectRefinementAtoms(ctx, ref);
+  for (let a in atoms) {
+    let cmp = extractIntComparison(ctx, a, base);
+    if (cmp != null
+      && isSelfIdentifier(
+        cmp.subject.expr,
+        cmp.subject.model,
+        cmp.subject.selfSymbol
+      )) {
+      out.apply(cmp.operator, cmp.value);
+    }
+  }
+}
+
+/**
+ * Sound non-wrapping integer interval for `left <op> right` in integer type
+ * `resultType`. If overflow/underflow is possible, returns the full range of
+ * `resultType`.
+ */
+function applyBinaryIntBounds(op: String, left: IntBounds, right: IntBounds, resultType: Type): IntBounds {
+  let out = new IntBounds(left.subject);
+  out.seedForType(resultType);
+
+  if (op == '+' || op == '-') {
+    if (left.hasLo
+      && left.hasHi
+      && right.hasLo
+      && right.hasHi
+      && withinLimit(left.lo, ADD_LIMIT)
+      && withinLimit(left.hi, ADD_LIMIT)
+      && withinLimit(right.lo, ADD_LIMIT)
+      && withinLimit(right.hi, ADD_LIMIT)) {
+      let lo = if (op == '+') left.lo + right.lo else left.lo - right.hi;
+      let hi = if (op == '+') left.hi + right.hi else left.hi - right.lo;
+      if (fitsIntegerType(lo, resultType) && fitsIntegerType(hi, resultType)) {
+        out.tightenLo(lo);
+        out.tightenHi(hi);
+      }
+    }
+    return out;
+  }
+
+  if (op == '*') {
+    if (left.hasLo
+      && left.hasHi
+      && right.hasLo
+      && right.hasHi
+      && withinLimit(left.lo, MUL_LIMIT)
+      && withinLimit(left.hi, MUL_LIMIT)
+      && withinLimit(right.lo, MUL_LIMIT)
+      && withinLimit(right.hi, MUL_LIMIT)) {
+      let p1 = left.lo * right.lo;
+      let p2 = left.lo * right.hi;
+      let p3 = left.hi * right.lo;
+      let p4 = left.hi * right.hi;
+      var lo = p1;
+      var hi = p1;
+      if (p2 < lo) {
+        lo = p2;
+      }
+      if (p2 > hi) {
+        hi = p2;
+      }
+      if (p3 < lo) {
+        lo = p3;
+      }
+      if (p3 > hi) {
+        hi = p3;
+      }
+      if (p4 < lo) {
+        lo = p4;
+      }
+      if (p4 > hi) {
+        hi = p4;
+      }
+      if (fitsIntegerType(lo, resultType) && fitsIntegerType(hi, resultType)) {
+        out.tightenLo(lo);
+        out.tightenHi(hi);
+      }
+    }
+    return out;
+  }
+
+  if (op == '&') {
+    // Non-negative constant mask: `x & c` is always in `[0, c]`.
+    if (right.hasLo && right.hasHi && right.lo == right.hi && right.lo >= 0) {
+      out.tightenLo(0);
+      out.tightenHi(right.lo);
+    } else if (left.hasLo && left.hasHi && left.lo == left.hi && left.lo >= 0) {
+      out.tightenLo(0);
+      out.tightenHi(left.lo);
+    }
+    return out;
+  }
+
+  return out;
+}
+
+function isArrayOrStringLengthExpr(ctx: CheckerContext, expr: Expression, model: SemanticModel): boolean {
+  if (!(expr is MemberExpression)) {
+    return false;
+  }
+  let mem = expr;
+  if (mem.isSymbolAccess || mem.property.name != 'length') {
+    return false;
+  }
+  let objType = model.getNodeType(mem.object);
+  if (objType == null) {
+    return false;
+  }
+  let bare = baseType(unwrapAliases(subtractNullFromType(objType)));
+  if (isCheckedArrayType(ctx, bare)) {
+    return true;
+  }
+  if (bare is ClassType
+    && isWellKnownClassType(ctx, bare, WellKnown.StringClass)) {
+    return true;
+  }
+  // `s.utf8.length` / `s.utf16.length`.
+  if (mem.object is MemberExpression) {
+    let inner = mem.object as MemberExpression;
+    if (!inner.isSymbolAccess
+      && (inner.property.name == 'utf8' || inner.property.name == 'utf16')) {
+      let strT = model.getNodeType(inner.object);
+      if (strT != null) {
+        let strBare = baseType(unwrapAliases(subtractNullFromType(strT)));
+        if (strBare is ClassType
+          && isWellKnownClassType(ctx, strBare, WellKnown.StringClass)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function isArrayLengthAtom(ctx: CheckerContext, atom: PredicateAtom): boolean {
+  return isArrayOrStringLengthExpr(ctx, atom.expr, atom.model);
+}
+
+/**
+ * Returns 1 for `self.utf8.length` / `self.length`, 2 for `self.utf16.length`,
+ * or 0 otherwise.
+ */
+function stringLengthAccessKind(ctx: CheckerContext, atom: PredicateAtom): i32 {
+  if (!(atom.expr is MemberExpression)) {
+    return 0;
+  }
+  let mem = atom.expr as MemberExpression;
+  if (mem.isSymbolAccess || mem.property.name != 'length') {
+    return 0;
+  }
+  if (isSelfIdentifier(mem.object, atom.model, atom.selfSymbol)) {
+    return 1;
+  }
+  if (mem.object is MemberExpression) {
+    let inner = mem.object as MemberExpression;
+    if (!inner.isSymbolAccess
+      && isSelfIdentifier(inner.object, atom.model, atom.selfSymbol)) {
+      if (inner.property.name == 'utf8') {
+        return 1;
+      }
+      if (inner.property.name == 'utf16') {
+        return 2;
+      }
+    }
+  }
+  return 0;
+}
+
+// ============================================================================
+// Simple String Summary Rules (Literals, Concatenation, Templates, Refinements)
+// ============================================================================
+
+function computeStringSummary(ctx: CheckerContext, env: FlowEnv, expr: Expression, exprStable: boolean, depth: i32): StringSummary {
+  let out = new StringSummary();
+  if (depth <= 0) {
+    return out;
+  }
+
+  if (let StringLiteral {value} = expr) {
+    out.applyLiteral(value);
+    return out;
+  }
+
+  if (let TemplateLiteral {quasis, expressions} = expr) {
+    var acc = new StringSummary();
+    acc.applyLiteral('');
+    var i = 0;
+    while (i < quasis.length) {
+      let q = new StringSummary();
+      q.applyLiteral(quasis[i].cooked);
+      acc = acc.concat(q);
+      if (i < expressions.length) {
+        let subExpr = expressions[i];
+        let subType = ctx.model.valueTypeOf(subExpr);
+        let subBare = if (subType
+          != null) baseType(refinementBase(subType)) else null;
+        let subSum = if (subBare is ClassType
+          && isWellKnownClassType(ctx, subBare, WellKnown.StringClass)) {
+          computeStringSummary(ctx, env, subExpr, exprStable, depth - 1);
+        } else {
+          new StringSummary();
+        };
+        acc = acc.concat(subSum);
+      }
+      i += 1;
+    }
+    return acc;
+  }
+
+  if (let BinaryExpression {operator, left, right} = expr) {
+    if (operator == '+') {
+      let ls = computeStringSummary(ctx, env, left, exprStable, depth - 1);
+      let rs = computeStringSummary(ctx, env, right, exprStable, depth - 1);
+      return ls.concat(rs);
+    }
+  }
+
+  // Extract string summary facts from the expression's refinement type (if any).
+  let vt = ctx.model.valueTypeOf(expr);
+  if (vt != null && vt is TypeAliasType && vt.isStructuralRefinement) {
+    let refAtoms = collectRefinementAtoms(ctx, vt);
+    for (let ra in refAtoms) {
+      applyStringPredicateToSummary(ctx, ra, false, out);
+    }
+  }
+
+  // Follow local `let`/`var` bindings.
+  if (expr is Identifier && exprStable) {
+    let sym = ctx.model.resolveDirect(expr);
+    if (sym != null) {
+      if (let (true, bind) = env.varBinds.get(sym.id as i32)) {
+        if (bind.compoundOp == '') {
+          let preEnv = collectFlowEnvFrom(ctx, bind.preFlow, 0, 64);
+          let bound = computeStringSummary(
+            ctx,
+            preEnv,
+            bind.expr,
+            true,
+            depth - 1
+          );
+          if (bound.exact != null) {
+            out.applyLiteral(bound.exact as String);
+          } else {
+            out.tightenPrefix(bound.prefix);
+            out.tightenSuffix(bound.suffix);
+            out.tightenMinUtf8(bound.minUtf8Len);
+            out.tightenMinUtf16(bound.minUtf16Len);
+            if (bound.nonEmpty) {
+              out.tightenNonEmpty();
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Also absorb active flow facts mentioning `expr`.
+  if (exprStable) {
+    let subjAtom = new PredicateAtom(expr, ctx.model, null);
+    for (let sa in env.atoms) {
+      let wrapped = new PredicateAtom(sa.atom.expr, sa.atom.model, null);
+      applyStringFlowAtomToSummary(ctx, wrapped, sa.negated, subjAtom, out);
+    }
+  }
+
+  return out;
+}
+
+function applyStringPredicateToSummary(ctx: CheckerContext, atom: PredicateAtom, negated: boolean, out: StringSummary): void {
+  var expr = atom.expr;
+  var neg = negated;
+  while (let UnaryExpression {operator, argument} = expr) {
+    if (operator == '!') {
+      neg = !neg;
+      expr = argument;
+    } else {
+      break;
+    }
+  }
+  if (!neg) {
+    if (let CallExpression {callee, args} = expr) {
+      if (args.length == 1
+        && args[0] is StringLiteral
+        && callee is MemberExpression) {
+        let mem = callee;
+        if (!mem.isSymbolAccess
+          && isSelfIdentifier(mem.object, atom.model, atom.selfSymbol)) {
+          let lit = (args[0] as StringLiteral).value;
+          if (mem.property.name == 'startsWith') {
+            out.tightenPrefix(lit);
+          }
+          if (mem.property.name == 'endsWith') {
+            out.tightenSuffix(lit);
+          }
+        }
+      }
+    }
+    if (let BinaryExpression {operator, left, right} = expr) {
+      if (operator == '!=') {
+        if (isSelfIdentifier(left, atom.model, atom.selfSymbol)
+          && right is StringLiteral
+          && right.value == ''
+          || isSelfIdentifier(right, atom.model, atom.selfSymbol)
+            && left is StringLiteral
+            && left.value == '') {
+          out.tightenNonEmpty();
+        }
+      }
+    }
+  } else {
+    // `!self.isEmpty`
+    if (let MemberExpression {object, property, isSymbolAccess} = expr) {
+      if (!isSymbolAccess
+        && property.name == 'isEmpty'
+        && isSelfIdentifier(object, atom.model, atom.selfSymbol)) {
+        out.tightenNonEmpty();
+      }
+    }
+  }
+}
+
+function applyStringFlowAtomToSummary(ctx: CheckerContext, atom: PredicateAtom, negated: boolean, subjAtom: PredicateAtom, out: StringSummary): void {
+  var expr = atom.expr;
+  var neg = negated;
+  while (let UnaryExpression {operator, argument} = expr) {
+    if (operator == '!') {
+      neg = !neg;
+      expr = argument;
+    } else {
+      break;
+    }
+  }
+  if (!neg) {
+    if (let CallExpression {callee, args} = expr) {
+      if (args.length == 1
+        && args[0] is StringLiteral
+        && callee is MemberExpression) {
+        let mem = callee;
+        if (!mem.isSymbolAccess
+          && samePredicateAtom(
+            ctx,
+            childAtom(atom, mem.object),
+            subjAtom,
+            16
+          )) {
+          let lit = (args[0] as StringLiteral).value;
+          if (mem.property.name == 'startsWith') {
+            out.tightenPrefix(lit);
+          }
+          if (mem.property.name == 'endsWith') {
+            out.tightenSuffix(lit);
+          }
+        }
+      }
+    }
+    if (let BinaryExpression {operator, left, right} = expr) {
+      if (operator == '!=') {
+        if (samePredicateAtom(ctx, childAtom(atom, left), subjAtom, 16)
+          && right is StringLiteral
+          && right.value == ''
+          || samePredicateAtom(ctx, childAtom(atom, right), subjAtom, 16)
+            && left is StringLiteral
+            && left.value == '') {
+          out.tightenNonEmpty();
+        }
+      }
+    }
+  } else if (let MemberExpression {object, property, isSymbolAccess} = expr) {
+    if (!isSymbolAccess
+      && property.name == 'isEmpty'
+      && samePredicateAtom(ctx, childAtom(atom, object), subjAtom, 16)) {
+      out.tightenNonEmpty();
+    }
+  }
+}
+
+function stringSummaryImplies(ctx: CheckerContext, summary: StringSummary, target: PredicateAtom): boolean {
+  var expr = target.expr;
+  var neg = false;
+  while (let UnaryExpression {operator, argument} = expr) {
+    if (operator == '!') {
+      neg = !neg;
+      expr = argument;
+    } else {
+      break;
+    }
+  }
+
+  // `!self.isEmpty`
+  if (neg) {
+    if (let MemberExpression {object, property, isSymbolAccess} = expr) {
+      if (!isSymbolAccess
+        && property.name == 'isEmpty'
+        && isSelfIdentifier(object, target.model, target.selfSymbol)) {
+        return summary.nonEmpty;
+      }
+    }
+    return false;
+  }
+
+  // `self.isEmpty`
+  if (let MemberExpression {object, property, isSymbolAccess} = expr) {
+    if (!isSymbolAccess
+      && property.name == 'isEmpty'
+      && isSelfIdentifier(object, target.model, target.selfSymbol)) {
+      return summary.exact != null && summary.exact as String == '';
+    }
+  }
+
+  // `self.startsWith(lit)` / `self.endsWith(lit)`
+  if (let CallExpression {callee, args} = expr) {
+    if (args.length == 1
+      && args[0] is StringLiteral
+      && callee is MemberExpression) {
+      let mem = callee;
+      if (!mem.isSymbolAccess
+        && isSelfIdentifier(mem.object, target.model, target.selfSymbol)) {
+        let lit = (args[0] as StringLiteral).value;
+        if (mem.property.name == 'startsWith') {
+          return summary.prefix.startsWith(lit);
+        }
+        if (mem.property.name == 'endsWith') {
+          return summary.suffix.endsWith(lit);
+        }
+      }
+    }
+  }
+
+  // `self != ''`, `self == lit`, `self != lit`, `self.isEmpty == false`
+  if (let BinaryExpression {operator, left, right} = expr) {
+    if (operator == '==' || operator == '!=') {
+      // `self.isEmpty == false` / `self.isEmpty != true`
+      if (let MemberExpression {object, property, isSymbolAccess} = left) {
+        if (!isSymbolAccess
+          && property.name == 'isEmpty'
+          && isSelfIdentifier(object, target.model, target.selfSymbol)
+          && right is BooleanLiteral) {
+          let bv = right.value;
+          let wantEmpty = if (operator == '==') bv else !bv;
+          if (!wantEmpty) {
+            return summary.nonEmpty;
+          }
+          return summary.exact != null && summary.exact as String == '';
+        }
+      }
+      let litStr: String | null = if (isSelfIdentifier(left, target.model, target.selfSymbol)
+        && right is StringLiteral) {
+        right.value
+      } else if (isSelfIdentifier(right, target.model, target.selfSymbol)
+        && left is StringLiteral) {
+        left.value
+      } else {
+        null
+      };
+      if (litStr != null) {
+        let lit = litStr;
+        if (operator == '==') {
+          return summary.exact != null && summary.exact as String == lit;
+        }
+        if (lit == '' && summary.nonEmpty) {
+          return true;
+        }
+        if (summary.exact != null && summary.exact as String != lit) {
+          return true;
+        }
+        if (summary.minUtf8Len > lit.utf8.length as i64) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+// ============================================================================
+// Counted Loop Bound Detection (Sound Non-Wrapping Rules)
+// ============================================================================
+
+/**
+ * Extracts a positive constant step `k >= 1` from `i += k` or `i = i + k`
+ * targeting `symId`, or returns `(false, 0)`.
+ */
+function extractPositiveStep(ctx: CheckerContext, expr: Expression, symId: SymbolId): inline (true, i64) | (false, i64) {
+  if (!(expr is AssignmentExpression)) {
+    return (false, 0);
+  }
+  let assign = expr;
+  if (!(assign.left is Identifier)) {
+    return (false, 0);
+  }
+  let lsym = ctx.model.resolveDirect(assign.left);
+  if (lsym == null || lsym.id != symId) {
+    return (false, 0);
+  }
+
+  if (assign.operator != null && assign.operator as String == '+') {
+    if (let (true, k) = extractIntConstant(
+      ctx,
+      assign.value,
+      ctx.model,
+      null
+    )) {
+      if (k >= 1) {
+        return (true, k);
+      }
+    }
+    return (false, 0);
+  }
+  if (assign.operator == null && assign.value is BinaryExpression) {
+    let bin = assign.value as BinaryExpression;
+    if (bin.operator == '+') {
+      if (bin.left is Identifier) {
+        let bsym = ctx.model.resolveDirect(bin.left);
+        if (bsym != null && bsym.id == symId) {
+          if (let (true, k) = extractIntConstant(
+            ctx,
+            bin.right,
+            ctx.model,
+            null
+          )) {
+            if (k >= 1) {
+              return (true, k);
+            }
+          }
+        }
+      }
+      if (bin.right is Identifier) {
+        let bsym = ctx.model.resolveDirect(bin.right);
+        if (bsym != null && bsym.id == symId) {
+          if (let (true, k) = extractIntConstant(
+            ctx,
+            bin.left,
+            ctx.model,
+            null
+          )) {
+            if (k >= 1) {
+              return (true, k);
+            }
+          }
+        }
+      }
+    }
+  }
+  return (false, 0);
+}
+
+/**
+ * Checks whether `test` has a conjunct guaranteeing that `symId + step`
+ * cannot overflow signed integer type `intType` (e.g. `i < upper` with
+ * `step == 1`, or `i <= c` / `i < c` with `c + step <= T.MAX`).
+ */
+function testPreventsOverflow(ctx: CheckerContext, test: Expression, symId: SymbolId, step: i64, intType: Type): boolean {
+  if (let BinaryExpression {operator, left, right} = test) {
+    if (operator == '&&') {
+      return testPreventsOverflow(ctx, left, symId, step, intType)
+        || testPreventsOverflow(ctx, right, symId, step, intType);
+    }
+    if (operator == '<'
+      || operator == '<='
+      || operator == '>'
+      || operator == '>=') {
+      var op = operator;
+      var other: Expression | null = null;
+      if (left is Identifier) {
+        let ls = ctx.model.resolveDirect(left);
+        if (ls != null && ls.id == symId) {
+          other = right;
+        }
+      }
+      if (other == null && right is Identifier) {
+        let rs = ctx.model.resolveDirect(right);
+        if (rs != null && rs.id == symId) {
+          let flipped = flipComparison(operator);
+          if (flipped != null) {
+            op = flipped;
+            other = left;
+          }
+        }
+      }
+      if (other == null) {
+        return false;
+      }
+      let boundExpr = other;
+      let maxVal = maxSignedValue(intType);
+      if (maxVal == 0) {
+        return false;
+      }
+
+      // Constant upper bound check.
+      if (let (true, k) = extractIntConstant(ctx, boundExpr, ctx.model, null)) {
+        if (op == '<'
+          && withinLimit(k, ADD_LIMIT)
+          && withinLimit(step, ADD_LIMIT)) {
+          // `i <= k - 1`, so `i + step <= k - 1 + step`.
+          return k - 1 + step <= maxVal;
+        }
+        if (op == '<='
+          && withinLimit(k, ADD_LIMIT)
+          && withinLimit(step, ADD_LIMIT)) {
+          return k + step <= maxVal;
+        }
+        return false;
+      }
+
+      // Non-constant upper bound of the same (or narrower) integer type:
+      // `i < upper` implies `i <= T.MAX - 1`, so `i + 1 <= T.MAX` never wraps!
+      if (op == '<' && step == 1) {
+        let bt = ctx.model.valueTypeOf(boundExpr);
+        if (bt != null) {
+          let otherMax = maxSignedValue(baseType(refinementBase(bt)));
+          if (otherMax > 0 && otherMax <= maxVal) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function maxSignedValue(t: Type): i64 {
+  return match (baseType(t)) {
+    case I8Type: 127
+    case I16Type: 32767
+    case I32Type: 2147483647
+    case I64Type: 9223372036854775807
+    case _: 0
+  };
+}
+
+/**
+ * Inspects a `for (init; test; update) body` loop and records a proved
+ * lower bound on its counter variable when `update` only increments by a
+ * positive constant `k`, `body` does not assign the counter, and `test`
+ * rules out wraparound.
+ */
+export function detectForLoopCounter(ctx: CheckerContext, test: Expression | null, update: Expression | null, body: Statement, preLoopFlow: FlowNode): void {
+  if (test == null || update == null) {
+    return;
+  }
+  if (!(update is AssignmentExpression)) {
+    return;
+  }
+  let assign = update;
+  if (!(assign.left is Identifier)) {
+    return;
+  }
+  let sym = ctx.model.resolveDirect(assign.left);
+  if (sym == null || !ctx.isStableBindingForFlow(sym)) {
+    return;
+  }
+
+  let declType = ctx.model.getBindingType(sym);
+  if (declType == null) {
+    return;
+  }
+  let baseNum = baseType(refinementBase(declType));
+  if (maxSignedValue(baseNum) == 0) {
+    return;
+  }
+
+  let (okStep, step) = extractPositiveStep(ctx, update, sym.id);
+  if (!okStep) {
+    return;
+  }
+  if (!testPreventsOverflow(ctx, test, sym.id, step, baseNum)) {
+    return;
+  }
+
+  // Verify `body` never assigns `sym` (including inside closures).
+  var bodyAssigns = false;
+  walk(
+    body as Node,
+    (n) => {
+      if (bodyAssigns) {
+        return false;
+      }
+      if (n is AssignmentExpression && n.left is Identifier) {
+        let s = ctx.model.resolveDirect(n.left);
+        if (s != null && s.id == sym.id) {
+          bodyAssigns = true;
+          return false;
+        }
+      }
+      return true;
+    },
+    (_) => {}
+  );
+  if (bodyAssigns) {
+    return;
+  }
+
+  // Compute initial lower bound of `sym` from `preLoopFlow`.
+  let preEnv = collectFlowEnvFrom(ctx, preLoopFlow, 1, 96);
+  propagateIntOrders(ctx, preEnv);
+  let initBounds = computeExprIntBounds(
+    ctx,
+    preEnv,
+    assign.left,
+    true,
+    2,
+    null
+  );
+  if (!initBounds.hasLo) {
+    return;
+  }
+
+  ctx.pushFlowLoopCounter(sym.id, initBounds.lo);
+}
+
+/**
+ * Inspects a `while (test) body` loop for a counted counter variable `i`
+ * initialized before the loop, incremented exactly once in `body` (outside
+ * nested loops/closures), with `test` ruling out wraparound.
+ */
+export function detectWhileLoopCounter(ctx: CheckerContext, test: Expression, body: Statement, preLoopFlow: FlowNode): void {
+  // Collect candidate counter identifiers from comparisons in `test`.
+  let candidates = new GrowableArray<Identifier>();
+  collectComparisonIdents(test, candidates);
+  if (candidates.length == 0) {
+    return;
+  }
+
+  let seen = new Set<i32>();
+  for (let candId in candidates) {
+    let sym = ctx.model.resolveDirect(candId);
+    if (sym == null
+      || seen.has(sym.id as i32)
+      || !ctx.isStableBindingForFlow(sym)) {
+      continue;
+    }
+    seen.add(sym.id as i32);
+    let declType = ctx.model.getBindingType(sym);
+    if (declType == null) {
+      continue;
+    }
+    let baseNum = baseType(refinementBase(declType));
+    if (maxSignedValue(baseNum) == 0) {
+      continue;
+    }
+
+    // Walk `body`: every assignment to `sym` must be a positive constant step,
+    // not inside a closure or inner loop, and there must be exactly 1 such
+    // assignment (so at most one increment per iteration).
+    var assignCount = 0;
+    var valid = true;
+    var step: i64 = 0;
+    var nestedDepth = 0;
+    walk(
+      body as Node,
+      (n) => {
+        if (!valid) {
+          return false;
+        }
+        if (n is FunctionExpression
+          || n is WhileStatement
+          || n is ForStatement
+          || n is ForInStatement) {
+          nestedDepth += 1;
+        }
+        if (n is AssignmentExpression && n.left is Identifier) {
+          let s = ctx.model.resolveDirect(n.left);
+          if (s != null && s.id == sym.id) {
+            if (nestedDepth > 0) {
+              valid = false;
+              return false;
+            }
+            let (okStep, k) = extractPositiveStep(ctx, n, sym.id);
+            if (!okStep) {
+              valid = false;
+              return false;
+            }
+            assignCount += 1;
+            step = k;
+          }
+        }
+        return true;
+      },
+      (n) => {
+        if (n is FunctionExpression
+          || n is WhileStatement
+          || n is ForStatement
+          || n is ForInStatement) {
+          nestedDepth -= 1;
+        }
+      }
+    );
+
+    if (!valid || assignCount != 1) {
+      continue;
+    }
+    if (!testPreventsOverflow(ctx, test, sym.id, step, baseNum)) {
+      continue;
+    }
+
+    let preEnv = collectFlowEnvFrom(ctx, preLoopFlow, 1, 96);
+    propagateIntOrders(ctx, preEnv);
+    let initBounds = computeExprIntBounds(ctx, preEnv, candId, true, 2, null);
+    if (!initBounds.hasLo) {
+      continue;
+    }
+
+    ctx.pushFlowLoopCounter(sym.id, initBounds.lo);
+  }
+}
+
+function collectComparisonIdents(expr: Expression, out: GrowableArray<Identifier>): void {
+  if (let BinaryExpression {operator, left, right} = expr) {
+    if (operator == '&&') {
+      collectComparisonIdents(left, out);
+      collectComparisonIdents(right, out);
+    } else if (operator == '<'
+      || operator == '<='
+      || operator == '>'
+      || operator == '>=') {
+      if (left is Identifier) {
+        out.push(left);
+      }
+      if (right is Identifier) {
+        out.push(right);
+      }
+    }
+  }
+}
+
+/**
+ * For `for (let i in lo..hi)` where `lo` (and optionally `hi`) is a constant
+ * integer, records `i >= lo` (and `i <= hi - 1` when `hi` is constant).
+ */
+export function recordForInRangeBounds(ctx: CheckerContext, pattern: Pattern, iterable: Expression): void {
+  if (!(pattern is IdentifierPattern) || !(iterable is RangeExpression)) {
+    return;
+  }
+  let range = iterable;
+  let start = range.start;
+  if (start == null) {
+    return;
+  }
+  let sym = ctx.model.resolveDeclaration(pattern);
+  if (sym == null) {
+    return;
+  }
+
+  if (let (true, lo) = extractIntConstant(ctx, start, ctx.model, null)) {
+    var hasHi = false;
+    var hi: i64 = 0;
+    let end = range.end;
+    if (end != null) {
+      if (let (true, k) = extractIntConstant(ctx, end, ctx.model, null)) {
+        if (k > I64_MIN) {
+          hasHi = true;
+          hi = k - 1;
+        }
+      }
+    }
+    ctx.pushFlowLoopCounter(sym.id, lo, hasHi, hi);
+  }
+}
