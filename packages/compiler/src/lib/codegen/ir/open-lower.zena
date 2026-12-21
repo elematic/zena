@@ -80,7 +80,7 @@ import {
 } from '../../checker/template-literals.zena';
 import { WellKnown, isWellKnown } from '../../well-known.zena';
 import {
-  declaringInterfaceOf, getInterfaceKey, getSignatureKey, getTypeUniqueKey,
+  classMethodSlotName, declaringInterfaceOf, getInterfaceKey, getTypeUniqueKey,
   parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal, substituteTypeParams,
 } from '../codegen-utils.zena';
 import {
@@ -7099,7 +7099,7 @@ final class OpenFunctionLowerer {
         if (mi is MethodInfo && mi.type is FunctionType) {
           let resC = canonicalType(this.#nodeType(ue as Node));
           let ov = this.model.getResolvedOverload(ue as Node);
-          let slotName = if (ov != null) '-' + getSignatureKey(ov) else '-';
+          let slotName = if (ov != null) classMethodSlotName('-', ov) else '-';
           let mref = this.b.addRef(new OpenRefMethod(ct, '-', slotName, ue as Node, null));
           return this.#recordValType(
             this.b.openMethodCall(mref, oneArg(arg), this.#openTypeOf(resC)),
@@ -7313,7 +7313,7 @@ final class OpenFunctionLowerer {
           }
           if (isStringClassType(lt) && !(lt is ClassType)) {
             if (op == '+') {
-              let slotName = if (ov != null) op + getSignatureKey(ov) else op;
+              let slotName = if (ov != null) classMethodSlotName(op, ov) else op;
               let mref = this.b.addRef(new OpenRefMethod(null, op, slotName, be as Node, null));
               return this.#recordValType(
                 this.b.openMethodCall(mref, twoArgs(left, right), this.#openTypeOf(binResT)),
@@ -7323,7 +7323,7 @@ final class OpenFunctionLowerer {
             if (op == '<' || op == '<=' || op == '>' || op == '>=') {
               let i32t = new I32Type();
               let i32Open = this.#openTypeOf(i32t);
-              let slotName = if (ov != null) 'compareTo' + getSignatureKey(ov) else 'compareTo';
+              let slotName = if (ov != null) classMethodSlotName('compareTo', ov) else 'compareTo';
               let mref = this.b.addRef(new OpenRefMethod(null, 'compareTo', slotName, be as Node, null));
               let cmp = this.#recordValType(this.b.openMethodCall(mref, twoArgs(left, right), i32Open), i32t);
               let zero = this.b.constI32(0, i32Open);
@@ -7355,7 +7355,7 @@ final class OpenFunctionLowerer {
                 }
               }
               if (!isIntrin) {
-                let slotName = if (ov != null) op + getSignatureKey(ov) else op;
+                let slotName = if (ov != null) classMethodSlotName(op, ov) else op;
                 let mref = this.b.addRef(new OpenRefMethod(ct, op, slotName, be as Node, null));
                 return this.#recordValType(
                   this.b.openMethodCall(mref, twoArgs(left, right), this.#openTypeOf(binResT)),
@@ -7367,7 +7367,7 @@ final class OpenFunctionLowerer {
                 lookupClassMember(ct, 'compareTo') is MethodInfo) {
               let i32t = new I32Type();
               let i32Open = this.#openTypeOf(i32t);
-              let slotName = if (ov != null) 'compareTo' + getSignatureKey(ov) else 'compareTo';
+              let slotName = if (ov != null) classMethodSlotName('compareTo', ov) else 'compareTo';
               let mref = this.b.addRef(new OpenRefMethod(ct, 'compareTo', slotName, be as Node, null));
               let cmp = this.#recordValType(this.b.openMethodCall(mref, twoArgs(left, right), i32Open), i32t);
               let zero = this.b.constI32(0, i32Open);
@@ -7911,7 +7911,7 @@ final class OpenFunctionLowerer {
           } else if (isClassOrExtension(elemC)) {
             let ct = elemC as ClassType;
             let ov = this.model.getResolvedOverload(ae as Node);
-            let slotName = if (ov != null) op + getSignatureKey(ov) else op;
+            let slotName = if (ov != null) classMethodSlotName(op, ov) else op;
             let mref = this.b.addRef(new OpenRefMethod(ct, op, slotName, ae as Node, null));
             val = this.#recordValType(this.b.openMethodCall(mref, twoArgs(cur, rhs), this.#openTypeOf(elemC)), elemC);
           } else {
@@ -7960,7 +7960,7 @@ final class OpenFunctionLowerer {
           cur = this.#recordValType(this.b.callFunc(rref, twoArgs(obj, idxVal), this.#openTypeOf(valC)), valC);
         } else if (isClassOrExtension(objT)) {
           let ct = objT as ClassType;
-          let readSlot = if (readOv != null) '[]' + getSignatureKey(readOv) else '[]';
+          let readSlot = if (readOv != null) classMethodSlotName('[]', readOv) else '[]';
           let rref = this.b.addRef(new OpenRefMethod(ct, '[]', readSlot, lhs as Node, null));
           cur = this.#recordValType(this.b.openMethodCall(rref, twoArgs(obj, idxVal), this.#openTypeOf(valC)), valC);
         } else {
@@ -8008,7 +8008,7 @@ final class OpenFunctionLowerer {
             if (intrName != null) { this.#bail('intrinsic operator []='); }
           }
         }
-        let slotName = if (ov != null) '[]=' + getSignatureKey(ov) else '[]=';
+        let slotName = if (ov != null) classMethodSlotName('[]=', ov) else '[]=';
         let mref = this.b.addRef(new OpenRefMethod(ct, '[]=', slotName, ae as Node, null));
         this.b.openMethodCall(mref, threeArgs(obj, idxVal, val), null);
         return val;
@@ -8194,7 +8194,7 @@ final class OpenFunctionLowerer {
     let ov = this.model.getResolvedCompoundOperator(node) ?? this.model.getResolvedOverload(node);
     if (isStringClassType(targetT) && op == '+') {
       let strCt: ClassType | null = if (targetT is ClassType) targetT else null;
-      let slotName = if (ov != null) op + getSignatureKey(ov) else op;
+      let slotName = if (ov != null) classMethodSlotName(op, ov) else op;
       let mref = this.b.addRef(new OpenRefMethod(strCt, op, slotName, node, null));
       return this.#recordValType(this.b.openMethodCall(mref, twoArgs(cur, rhs), this.#openTypeOf(targetT)), targetT);
     }
@@ -8202,7 +8202,7 @@ final class OpenFunctionLowerer {
       let ct = targetT as ClassType;
       let mi = lookupClassMember(ct, op);
       if (mi is MethodInfo) {
-        let slotName = if (ov != null) op + getSignatureKey(ov) else op;
+        let slotName = if (ov != null) classMethodSlotName(op, ov) else op;
         let mref = this.b.addRef(new OpenRefMethod(ct, op, slotName, node, null));
         return this.#recordValType(this.b.openMethodCall(mref, twoArgs(cur, rhs), this.#openTypeOf(targetT)), targetT);
       }
@@ -9222,7 +9222,7 @@ final class OpenFunctionLowerer {
     let args = growable<i32>([this.thisVal]);
     this.#lowerCallArgs(ce as Node, ce.args, fnType, this.thisVal, args);
     if (!this.reachable) { return -1; }
-    let slotName = if (resolvedOv != null) propName + getSignatureKey(resolvedOv) else propName;
+    let slotName = if (resolvedOv != null) classMethodSlotName(propName, resolvedOv) else propName;
     let sref = this.b.addRef(new OpenRefSuperMethod(
       superCt, propName, slotName, if (hasTargs) solvedTargs else null,
     ));
@@ -9308,7 +9308,7 @@ final class OpenFunctionLowerer {
       let args = new Array<i32>(ce.args.length);
       this.#lowerCallArgs(ce as Node, ce.args, fnType, -1, args);
       if (!this.reachable) { return -1; }
-      let slotName = if (resolvedOv != null) propName + getSignatureKey(resolvedOv) else propName;
+      let slotName = if (resolvedOv != null) classMethodSlotName(propName, resolvedOv) else propName;
       let sref = this.b.addRef(new OpenRefStaticMethod(
         ct, propName, slotName, if (isGenericMethod) solvedTargs else null,
       ));
@@ -9421,7 +9421,7 @@ final class OpenFunctionLowerer {
       let args = growable<i32>([obj]);
       this.#lowerCallArgs(ce as Node, ce.args, fnType, obj, args);
       if (!this.reachable) { return -1; }
-      let slotName = if (resolvedOv != null) propName + getSignatureKey(resolvedOv) else propName;
+      let slotName = if (resolvedOv != null) classMethodSlotName(propName, resolvedOv) else propName;
       let aref = this.b.addRef(new OpenRefArrayMethod(
         rawArrElem, rawArrMut, propName, slotName, if (hasTargs) solvedTargs else null,
       ));
@@ -9487,7 +9487,7 @@ final class OpenFunctionLowerer {
       if (this.watchedFieldDirty) {
         this.#lowerActiveMutableInvariants(false);
       }
-      let slotName = if (resolvedOv != null) propName + getSignatureKey(resolvedOv) else propName;
+      let slotName = if (resolvedOv != null) classMethodSlotName(propName, resolvedOv) else propName;
       let mref = this.b.addRef(new OpenRefMethod(
         null, propName, slotName, me as Node, if (hasTargs) solvedTargs else null,
       ));
@@ -9570,7 +9570,7 @@ final class OpenFunctionLowerer {
         !isStringClassType(ct) && !isBuiltInArrayClass(ct)) {
       this.#lowerActiveMutableInvariants(false);
     }
-    let slotName = if (resolvedOv != null) propName + getSignatureKey(resolvedOv) else propName;
+    let slotName = if (resolvedOv != null) classMethodSlotName(propName, resolvedOv) else propName;
     let mref = this.b.addRef(new OpenRefMethod(
       ct, propName, slotName, me as Node, if (isGenericMethod) solvedTargs else null,
     ));
@@ -11331,7 +11331,7 @@ final class OpenFunctionLowerer {
           if (intrName != null) { this.#bail('intrinsic operator []'); }
         }
       }
-      let slotName = if (ov != null) '[]' + getSignatureKey(ov) else '[]';
+      let slotName = if (ov != null) classMethodSlotName('[]', ov) else '[]';
       let mref = this.b.addRef(new OpenRefMethod(ct, '[]', slotName, ie as Node, null));
       return this.#recordValType(
         this.b.openMethodCall(mref, twoArgs(obj, idxVal), this.#openTypeOf(resT)),
@@ -11388,7 +11388,7 @@ final class OpenFunctionLowerer {
           }
           let targs = rawRes.typeArguments;
           let slotName = if (smi.type is FunctionType && (smi.type as FunctionType).overloads != null) {
-            propName + getSignatureKey(rawRes)
+            classMethodSlotName(propName, rawRes)
           } else {
             propName
           };
