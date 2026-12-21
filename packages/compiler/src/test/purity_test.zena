@@ -296,20 +296,20 @@ export let tests = suite('Purity inference', () => {
       import { samePkgPositive } from './helper.zena';
       import { marked, Boxed } from 'pkg-b/lib';
 
-      export function intraPkg(n: i32): i32 static requires (samePkgPositive(n)) {
+      export function intraPkg(n: i32): i32 spec requires (samePkgPositive(n)) {
         return n;
       }
 
       export function crossPkgReadonly(n: i32): i32
-        static requires (marked(n))
+        spec requires (marked(n))
       {
-        static assert (marked(n));
+        spec assert (marked(n));
         return n;
       }
 
       export function crossPkgBuiltins(a: Boxed, b: Boxed, s: String): i32
-        static requires (a.size > 0 && a.safeCheck() && a == b && a.hashCode() == b.hashCode())
-        static requires (s.startsWith('a') && s.length > 0)
+        spec requires (a.size > 0 && a.safeCheck() && a == b && a.hashCode() == b.hashCode())
+        spec requires (s.startsWith('a') && s.length > 0)
       {
         return a.size;
       }
@@ -318,20 +318,20 @@ export let tests = suite('Purity inference', () => {
     host.addFile('/pkg-a/bad.zena', `
       import { plain, Boxed } from 'pkg-b/lib';
 
-      export function badFunc(n: i32): i32 static requires (plain(n)) {
+      export function badFunc(n: i32): i32 spec requires (plain(n)) {
         return n;
       }
 
       export function badAssert(n: i32): i32 {
-        static assert (plain(n));
+        spec assert (plain(n));
         return n;
       }
 
-      export function badMethod(b: Boxed): i32 static requires (b.plainCheck()) {
+      export function badMethod(b: Boxed): i32 spec requires (b.plainCheck()) {
         return b.size;
       }
 
-      export function badMutatingGetter(b: Boxed): i32 static requires (b.mutated > 0) {
+      export function badMutatingGetter(b: Boxed): i32 spec requires (b.mutated > 0) {
         return b.size;
       }
 
@@ -357,7 +357,7 @@ export let tests = suite('Purity inference', () => {
     let badErrors = errorDiagnostics(badCheck.diagnostics);
     equal(badErrors.length, 5);
     isTrue(badErrors[0].message.contains("'plain'") && badErrors[0].message.contains("'pkg-b'") && badErrors[0].message.contains("readonly"), badErrors[0].message);
-    isTrue(badErrors[1].message.contains("static assert") && badErrors[1].message.contains("'plain'") && badErrors[1].message.contains("readonly"), badErrors[1].message);
+    isTrue(badErrors[1].message.contains("spec assert") && badErrors[1].message.contains("'plain'") && badErrors[1].message.contains("readonly"), badErrors[1].message);
     isTrue(badErrors[2].message.contains("'plainCheck'") && badErrors[2].message.contains("'pkg-b'") && badErrors[2].message.contains("readonly"), badErrors[2].message);
     isTrue(badErrors[3].message.contains("mutating") && badErrors[3].message.contains("'pkg-b'"), badErrors[3].message);
     isTrue(badErrors[4].message.contains("old") && badErrors[4].message.contains("'plainCheck'") && badErrors[4].message.contains("readonly"), badErrors[4].message);

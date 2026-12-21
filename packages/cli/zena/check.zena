@@ -25,14 +25,14 @@ import { packageCacheDir } from './compile.zena';
 import {
   Options, envSet, repoRelative, resolveUserPath, stdlibDir, userCwd, workspaceRoot,
 } from './env.zena';
-import { checkStaticClauses, verifyCommand } from './verify.zena';
+import { checkSpecClauses, verifyCommand } from './verify.zena';
 
 export async function checkCommand(args: ParsedArgs, options: Options): Future<i32> {
   let target = args.getOption('target') ?? defaultTarget;
   let time = args.getFlag('time');
   let verbose = options.verbose || args.getFlag('verbose');
   let verify = args.hasOption('verify');
-  let trustStatic = args.getFlag('trust-static');
+  let trustSpec = args.getFlag('trust-spec');
   let replay = args.getFlag('replay');
   if (replay && !verify) {
     console.error('Error: --replay requires --verify');
@@ -46,7 +46,7 @@ export async function checkCommand(args: ParsedArgs, options: Options): Future<i
     return await verifyCommand(args, options);
   }
   if (args.rest.length == 0) {
-    return await checkPackage(target, time, verbose, trustStatic);
+    return await checkPackage(target, time, verbose, trustSpec);
   }
   let files = new GrowableArray<String>();
   for (let argument in args.rest) {
@@ -71,7 +71,7 @@ export async function checkCommand(args: ParsedArgs, options: Options): Future<i
   if (check == null) {
     return 1;
   }
-  let staticCode = await checkStaticClauses(
+  let specCode = await checkSpecClauses(
     check.program(),
     check.checked.sharedState.interner,
     target,
@@ -79,10 +79,10 @@ export async function checkCommand(args: ParsedArgs, options: Options): Future<i
     check.libraries,
     false,
     null,
-    trustStatic,
+    trustSpec,
   );
-  if (staticCode != 0) {
-    return staticCode;
+  if (specCode != 0) {
+    return specCode;
   }
   if (verbose) {
     let noun = if (files.length == 1) 'file' else 'files';
@@ -99,7 +99,7 @@ async function checkPackage(
   target: String,
   time: boolean,
   verbose: boolean,
-  trustStatic: boolean,
+  trustSpec: boolean,
 ): Future<i32> {
   let workspace = await readWorkspace(workspaceRoot().value, new DiskFiles());
   let own = workspace.packageAt(userCwd().value);
@@ -135,7 +135,7 @@ async function checkPackage(
     }
   }
   files.sort((a, b) => a.compareTo(b));
-  let staticCode = await checkStaticClauses(
+  let specCode = await checkSpecClauses(
     program,
     check.checked.sharedState.interner,
     target,
@@ -143,10 +143,10 @@ async function checkPackage(
     check.libraries,
     true,
     check.localDirectory,
-    trustStatic,
+    trustSpec,
   );
-  if (staticCode != 0) {
-    return staticCode;
+  if (specCode != 0) {
+    return specCode;
   }
   if (verbose) {
     console.log(`Checked ${name}`);

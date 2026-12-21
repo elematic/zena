@@ -3,9 +3,9 @@
 Status: **Partly implemented.** The solver for bit-vectors exists
 (`packages/sat`, `packages/smt`), and so does a first verifier
 (`packages/verifier`), which proves `ensures` and `invariant` clauses,
-`static` ones included, of functions over integers, and whose README
+`spec` ones included, of functions over integers, and whose README
 lists what it does not do yet. `zena check --verify` runs it on files and
-prints what it finds. No build runs it, so a `static` condition still
+prints what it finds. No build runs it, so a `spec` condition still
 affects nothing the compiler generates. Everything else in this
 document is still to build.
 
@@ -15,7 +15,7 @@ it hold on every execution:
 ```zena
 function clamp(n: i32, hi: i32): i32
   requires (hi >= 0)
-  static ensures (result >= 0 && result <= hi)
+  spec ensures (result >= 0 && result <= hi)
 {
   if (n < 0) { return 0; }
   if (n > hi) { return hi; }
@@ -26,19 +26,19 @@ function clamp(n: i32, hi: i32): i32
 The body has three paths to a `return`. The verifier turns each into a
 formula, such as `hi >= 0 ∧ n < 0 ⇒ 0 >= 0 ∧ 0 <= hi` for the first,
 and asks a solver whether any values of `n` and `hi` make one false.
-None do, so the `static ensures` is proved. When values exist, the
+None do, so the `spec ensures` is proved. When values exist, the
 verifier reports them:
 
 ```zena
 function next(n: i32): i32
-  static ensures (result > n)
+  spec ensures (result > n)
 {
   return n + 1;
 }
 ```
 
 ```
-next.zena:2:3: 'static ensures (result > n)' is not proved.
+next.zena:2:3: 'spec ensures (result > n)' is not proved.
   It fails for n = 2147483647, where result = -2147483648.
 ```
 
@@ -65,7 +65,7 @@ condition may call.
   wherever the compiler does. Two cheaper provers run before it: an
   evaluator, and an analysis of integer ranges. See
   [Provers](#provers).
-- The compiler never relies on a `static` condition it has not
+- The compiler never relies on a `spec` condition it has not
   established. Every build proves each one or fails, a test build
   included, and no build runs one. See [Builds](#builds).
 - Where the solver cannot find a proof alone, the author adds
@@ -77,19 +77,19 @@ condition may call.
 An obligation is a condition the verifier has to show at a point in a
 body. There are three sources.
 
-| source                        | where the obligation is                   | not proved               |
-| ----------------------------- | ----------------------------------------- | ------------------------ |
-| a `static` clause             | see below                                 | an error in every build  |
-| a cast to a refinement        | at the cast                               | the run-time check stays |
-| an unmarked or `debug` clause | where a `static` one of its kind would be | no error; see below      |
+| source                        | where the obligation is                 | not proved               |
+| ----------------------------- | --------------------------------------- | ------------------------ |
+| a `spec` clause               | see below                               | an error in every build  |
+| a cast to a refinement        | at the cast                             | the run-time check stays |
+| an unmarked or `debug` clause | where a `spec` one of its kind would be | no error; see below      |
 
-A `static` clause produces obligations by kind:
+A `spec` clause produces obligations by kind:
 
-- `static requires`: at every call of the function.
-- `static ensures`: at every `return` of the function.
-- `static invariant`: where the loop is entered, and at the end of its
+- `spec requires`: at every call of the function.
+- `spec ensures`: at every `return` of the function.
+- `spec invariant`: where the loop is entered, and at the end of its
   body.
-- `static assert`: at the statement
+- `spec assert`: at the statement
   ([Intermediate assertions](#intermediate-assertions)).
 
 An unmarked or `debug` clause is attempted the same way, and does not
@@ -124,7 +124,7 @@ The rule is that it assumes what is checked at run time or proved:
 | condition                                 | assumed                                   |
 | ----------------------------------------- | ----------------------------------------- |
 | the function's own unmarked `requires`    | at entry: it was checked                  |
-| the function's own `static requires`      | at entry: every caller proved it          |
+| the function's own `spec requires`        | at entry: every caller proved it          |
 | the function's own `debug requires`       | never: a release build does not check it  |
 | a callee's unmarked or `static` `ensures` | after the call                            |
 | a callee's `debug ensures`                | after the call, if it was proved          |
@@ -287,7 +287,7 @@ graphs are reducible (ir.md §3), so each loop has one such header.
 
 The header's parameters are the variables the loop assigns. The
 verifier treats them as unknown values at the header and assumes the
-loop's invariants about them. It proves the `static` invariants on the
+loop's invariants about them. It proves the `spec` invariants on the
 edge that enters the loop and on each edge that branches back.
 Everything a loop does to its variables is therefore known only
 through its invariants, written or found by the verifier
@@ -296,10 +296,10 @@ through its invariants, written or found by the verifier
 ```zena
 function countTo(limit: i32): i32
   requires (limit >= 0)
-  static ensures (result == limit)
+  spec ensures (result == limit)
 {
   var i = 0;
-  while (i < limit) static invariant (i <= limit) {
+  while (i < limit) spec invariant (i <= limit) {
     i += 1;
   }
   return i;
@@ -562,7 +562,7 @@ between interval analysis and guesses.
 
 At a call the verifier:
 
-1. proves the callee's `static requires`;
+1. proves the callee's `spec requires`;
 2. forgets what the callee may have written ([What a call may
    write](#what-a-call-may-write));
 3. takes the result as an unknown value of its type;
@@ -1171,7 +1171,7 @@ checks, and forgets what the function may write
 
 ### Pure functions in conditions
 
-A condition often calls a function: `static requires (isPort(n))`. The
+A condition often calls a function: `spec requires (isPort(n))`. The
 function has no clause that says what it computes, and its meaning is
 its body. The verifier can know such a call in two ways. Without
 reading the body, it knows that the call has the result of another
@@ -1538,10 +1538,10 @@ kinds every clause has:
 
 - `assert (c);` is checked at run time and throws a `ContractError`;
 - `debug assert (c);` is checked in test and debug builds;
-- `static assert (c);` is proved, and a release build does not run it.
+- `spec assert (c);` is proved, and a release build does not run it.
 
 After any of them the verifier assumes `c`, by the rule under
-[Assumptions](#assumptions). A `static assert` serves two purposes:
+[Assumptions](#assumptions). A `spec assert` serves two purposes:
 it splits one hard solver obligation into two easier ones, and once
 proved it supplies `c` as a fact to the specified flow rules and value
 analysis below it ([value-analysis.md](./value-analysis.md)), letting
@@ -1551,9 +1551,9 @@ cast.
 ```zena
 function midpoint(lo: i32, hi: i32): i32
   requires (0 <= lo && lo <= hi)
-  static ensures (lo <= result && result <= hi)
+  spec ensures (lo <= result && result <= hi)
 {
-  static assert (hi - lo >= 0);
+  spec assert (hi - lo >= 0);
   return lo + div(hi - lo, 2);
 }
 ```
@@ -1618,7 +1618,7 @@ static {
 A proof-only statement may call lemmas, declare variables that only
 conditions and other proof-only statements can name, and assign to
 those variables. It may not change anything the program can observe.
-`static assert (c);` is one such statement.
+`spec assert (c);` is one such statement.
 
 ### Model fields
 
@@ -1630,7 +1630,7 @@ list of elements. `push` should promise "the list is the old list with
 may replace with a larger one.
 
 A model field is that list, written down. It is a member of the class
-that exists only for proofs: `static` clauses, lemmas and proof-only
+that exists only for proofs: `spec` clauses, lemmas and proof-only
 statements can read it, the program cannot, and it takes no memory in
 any build. Dafny calls such a field a ghost field, and JML a model
 field. This design calls it a model field because it holds the model
@@ -1645,12 +1645,12 @@ final class GrowableArray<T> {
   model contents: Sequence<T> = Sequence.of(this.#buffer, this.#length);
 
   push(value: T): void
-    static ensures (this.contents == old(this.contents).push(value))
+    spec ensures (this.contents == old(this.contents).push(value))
   { … }
 
   operator [](index: i32): T
     requires (0 <= index && index < this.length)
-    static ensures (result == this.contents[index])
+    spec ensures (result == this.contents[index])
   { … }
 }
 ```
@@ -1665,7 +1665,7 @@ A caller then proves things about an array from its clauses alone:
 ```zena
 items.push(4);
 items.push(9);
-static assert (items[items.length - 1] == 9);
+spec assert (items[items.length - 1] == 9);
 ```
 
 **Two ways to give a model field its value.** A class picks one for
@@ -1713,7 +1713,7 @@ interface MutableArray<T> {
   model [MutableArray.contents]: Sequence<T>;
 
   operator []=(index: i32, value: T): void
-    static ensures (
+    spec ensures (
       this.[MutableArray.contents] ==
         old(this.[MutableArray.contents]).set(index, value)
     );
@@ -1784,7 +1784,7 @@ unmarked or `debug` clause needs to run it. Both are possible when the
 quantifier is bounded:
 
 ```zena
-static ensures (forall (i in 0..items.length) (items[i] <= result))
+spec ensures (forall (i in 0..items.length) (items[i] <= result))
 ```
 
 A quantifier ranges over an integer range or a collection, so in a
@@ -1878,7 +1878,7 @@ general quantifiers, which is the fragment
 
 ### Why the compiler has its own
 
-A build has to prove `static` conditions ([Builds](#builds)), so the
+A build has to prove `spec` conditions ([Builds](#builds)), so the
 solver has to be wherever the compiler is: the `zena` command, the
 language service, and the playground in a browser. An external solver
 is a separate program to install, cannot be spawned in a browser, and
@@ -1972,7 +1972,7 @@ does not depend on what is installed.
 
 ## Builds
 
-The compiler never relies on a `static` condition it has not proved,
+The compiler never relies on a `spec` condition it has not proved,
 and no build runs one. This section is decided and not built: no
 build runs the verifier yet.
 
@@ -2002,9 +2002,9 @@ the condition:
   where the computing traps or throws. No run goes on past the clause
   without a value for it. So an unmarked clause is proved when the
   condition is true in every run that gets a value for it.
-- No build runs a `static` clause, and a release build runs no `debug`
+- No build runs a `spec` clause, and a release build runs no `debug`
   one. A call of `share(total: i32, n: i32)`, which has
-  `static requires (div(total, n) >= 0)`, with `n` 0 goes on into the
+  `spec requires (div(total, n) >= 0)`, with `n` 0 goes on into the
   body of `share`. So a `static` or `debug` clause is proved only when
   the verifier shows two things: that the computing of the condition
   gets to its end, and that the condition is true. `share(10, 0)` is
@@ -2015,7 +2015,7 @@ A `debug requires` is different: the body is not verified with it
 supposed, and in a release build nothing computes it. So the code
 after it is verified without anything that the computing of its
 condition would show. The same holds for the code after a `debug` or
-`static` clause that is not proved, and for an `old(e)` in such a
+`spec` clause that is not proved, and for an `old(e)` in such a
 clause: no build that leaves out the clause computes `e` when the
 function is entered.
 
@@ -2025,7 +2025,7 @@ null, a call that may throw. A fact that is true whether or not the
 condition is computed is used as it is in any other proof. An array's
 length is not negative. A value whose type has no null is not null. A
 call that returns keeps what its callee ensures. So
-`static ensures (values.length >= 0)` is proved for a parameter
+`spec ensures (values.length >= 0)` is proved for a parameter
 `values: FixedArray<i32>`: the read of the length cannot trap, and no
 length is negative.
 
@@ -2037,7 +2037,7 @@ is of another class is not modelled anywhere yet.
 
 ### What a build proves
 
-Every build proves the `static` conditions of the functions it
+Every build proves the `spec` conditions of the functions it
 compiles, and fails when one is not proved: `zena build`, `zena run`
 and `zena test` alike. A test build is no exception, because it relies
 on the same facts a release build does.
@@ -2050,16 +2050,16 @@ release. A supposition that is false can give a wrong value or a trap.
 It cannot break memory safety: WebAssembly still checks every cast and
 every index.
 
-With its `static` conditions proved, the compiler can use what they
+With its `spec` conditions proved, the compiler can use what they
 say:
 
-- a `static requires` narrows in the body, as an unmarked one does;
+- a `spec requires` narrows in the body, as an unmarked one does;
 - a cast to a refinement that is proved has no check;
 - an unmarked clause that is proved can lose its check, where the
   author asks for that.
 
 A build attempts the `debug` clauses too, since a proved one is a fact
-that the proof of a `static` condition may need
+that the proof of a `spec` condition may need
 ([Assumptions](#assumptions)). Failing to prove one is not an error.
 It does not attempt unmarked clauses: the program checks them, so what
 follows them supposes them already, and whether one could fail is
@@ -2070,11 +2070,11 @@ follows them supposes them already, and whether one could fail is
 Verification shares one pipeline and one cache with `zena check` and
 `zena build` ([checks-and-proofs.md](./checks-and-proofs.md#commands)):
 
-|                          | `zena check`                                   | `zena check --verify`        | `zena build`                                   | `zena build --verify`        | `... --trust-static`                |
-| :----------------------- | :--------------------------------------------- | :--------------------------- | :--------------------------------------------- | :--------------------------- | :---------------------------------- |
-| What is compiled         | One package, from its public API               | The same                     | One program, from its entry                    | The same                     | Same as the base command            |
-| What the solver is asked | `static` clauses with no cached/recorded proof | Every clause and cast        | `static` clauses with no cached/recorded proof | Every clause the program has | Nothing (prints unproved `static`s) |
-| Fails when               | A `static` clause is not proved                | Also when a clause is broken | A `static` clause is not proved                | Also when a clause is broken | Type or flow-rule errors only       |
+|                          | `zena check`                                 | `zena check --verify`        | `zena build`                                 | `zena build --verify`        | `... --trust-spec`                |
+| :----------------------- | :------------------------------------------- | :--------------------------- | :------------------------------------------- | :--------------------------- | :-------------------------------- |
+| What is compiled         | One package, from its public API             | The same                     | One program, from its entry                  | The same                     | Same as the base command          |
+| What the solver is asked | `spec` clauses with no cached/recorded proof | Every clause and cast        | `spec` clauses with no cached/recorded proof | Every clause the program has | Nothing (prints unproved `spec`s) |
+| Fails when               | A `spec` clause is not proved                | Also when a clause is broken | A `spec` clause is not proved                | Also when a clause is broken | Type or flow-rule errors only     |
 
 - **`--verify=strict` (SPARK Silver)** tightens `--verify` into a
   zero-runtime-error gate: verification fails if any unmarked
@@ -2082,8 +2082,8 @@ Verification shares one pipeline and one cache with `zena check` and
   unproved, without changing language semantics for casual consumers.
 - **`--verify --replay`** ignores shipped dependency proof records and
   re-runs the solver on them to confirm.
-- **`--trust-static` (name open)** skips the solver on uncached
-  `static` clauses during rapid local iteration and prints the skipped
+- **`--trust-spec`** skips the solver on uncached
+  `spec` clauses during rapid local iteration and prints the skipped
   obligations.
 - `zena check --verify <paths>` verifies every function of the named
   libraries, reached or not; with no paths it verifies the package
@@ -2314,7 +2314,7 @@ src/rewriter.zena:7:12: Rewriter.#zero: the call of 'Terms.bitVectorConstant': '
 - **A private function with a `requires`** is treated as any
   function with one. At each call of the function, the verifier asks
   whether the call meets the clause.
-- **A `static` clause inside a private function** still has to be
+- **A `spec` clause inside a private function** still has to be
   proved in the function by itself. Proving it at each call instead
   is an [open question](#open-questions).
 
@@ -2414,14 +2414,14 @@ search can time out after an unrelated change.
 
 **A cross-check.** Running a proved condition and seeing it hold is a
 test of the verifier. `zena test` can have a mode that runs the
-`static` conditions that can be run. What a `static` condition means
+`spec` conditions that can be run. What a `spec` condition means
 does not depend on that mode.
 
 The checker also has the evaluator of pure-functions.md, which needs
-no lowering: a `static` condition it finds true is proved, one it
+no lowering: a `spec` condition it finds true is proved, one it
 finds false is an error in every build, and the rest go to the solver.
 
-Until builds verify, a `static` condition affects nothing the compiler
+Until builds verify, a `spec` condition affects nothing the compiler
 generates, as today. See [Implementation steps](#implementation-steps).
 
 ## A verified package
@@ -2433,7 +2433,7 @@ built.
 
 A package is _verified_ when `zena check --verify`, run in it, finds no fault:
 
-- every `static` clause of the functions its public API reaches is
+- every `spec` clause of the functions its public API reaches is
   proved;
 - no clause of those functions, of any kind, is shown to fail. An
   unmarked or `debug` clause inside a private function is shown to
@@ -2466,7 +2466,7 @@ It is relative to:
 
 It does not say:
 
-- **that a client calls the package correctly.** A `static requires`
+- **that a client calls the package correctly.** A `spec requires`
   of a public function is each caller's to prove, in the caller's own
   build;
 - **anything about a generic at a type argument the package never
@@ -2630,10 +2630,10 @@ decided. `zena check --verify --declare` is used here.
   field holds an argument as it is, the field stands for the argument:
 
   ```zena
-  static invariant (
+  spec invariant (
     0 <= this.rows && this.rows < 1000 && 0 <= this.columns && this.columns < 1000
   );
-  static invariant (this.#cells.length == this.rows * this.columns);
+  spec invariant (this.#cells.length == this.rows * this.columns);
   ```
 
   A fact about an argument that no field holds cannot be written and
@@ -2641,14 +2641,14 @@ decided. `zena check --verify --declare` is used here.
   them say.
 
 - **For a constructor**, an `ensures` for each field the constructor
-  stores a parameter in: `static ensures (this.count == count)`.
+  stores a parameter in: `spec ensures (this.count == count)`.
   Inside the package the verifier knows this from how the constructor
   is written. A caller in another package knows it only from the
   clause ([the rule](#the-rule)). This bullet is a proposal. The
   other two are decided.
 
 - **For a function whose body the verifier reads**, an `ensures` that
-  states the body: `static ensures (result == this.#cells.length)`.
+  states the body: `spec ensures (result == this.#cells.length)`.
 
 The clauses are `static`. The verifier proved each before writing it,
 so none needs a check when the program runs, and an edit that breaks
@@ -2676,7 +2676,7 @@ where a reader of the class looks, and `zenadoc` can print it.
 
 ### Clauses for a dependency
 
-A package `app` depends on a package `grid`, and a `static` clause in
+A package `app` depends on a package `grid`, and a `spec` clause in
 `app` needs a fact that `grid` does not declare. By the rule the
 clause is not proved. `zena check --verify` then does three things:
 
@@ -2698,9 +2698,9 @@ clause is not proved. `zena check --verify` then does three things:
 clauses for grid 1.4.2 (bafy…)
 
   Grid:
-    static invariant (this.#cells.length == this.rows * this.columns);
+    spec invariant (this.#cells.length == this.rows * this.columns);
   Grid.size:
-    static ensures (result == this.#cells.length);
+    spec ensures (result == this.#cells.length);
 ```
 
 The file's format is not designed. A clause in it is read in the
@@ -2708,7 +2708,7 @@ scope of the declaration it names, as if it were written there, so it
 can name `grid`'s private members.
 
 On every run `zena check --verify` treats each clause in the file as a
-`static` clause of `grid`'s declaration: it proves the clause against
+`spec` clause of `grid`'s declaration: it proves the clause against
 `grid`'s code, and then uses it in `app`'s proofs. Nothing is taken on
 trust. `grid` is compiled from source into `app`'s program at the
 version the lockfile pins, so the code the clause was proved against
@@ -2748,7 +2748,7 @@ Other tools:
 
 Not decided:
 
-- whether step 1 runs whenever a `static` clause fails, or only when
+- whether step 1 runs whenever a `spec` clause fails, or only when
   asked for, since it reads more of the dependency;
 - the file's name, place and format;
 - what the command does for a clause that is unmarked: such a clause
@@ -2762,7 +2762,7 @@ that leads there. When the counterexample depends on something the
 verifier forgot or never knew, the report says what:
 
 ```
-counter.zena:14:3: 'static ensures (this.count > old(this.count))' is not proved.
+counter.zena:14:3: 'spec ensures (this.count > old(this.count))' is not proved.
   It fails for this.count = 5 after line 16.
   Nothing is known about 'this.count' after the call of
   'this.listener.changed' on line 16: the call dispatches, and 'changed'
@@ -2818,7 +2818,7 @@ result with the ordinary lowering (library-proofs.md, "Open
 operations"). The verifier's tests check that a clause proved in a
 library compile is not shown to fail in a program's own compile. The
 solver's test suite compares its answers with Z3's. And `zena test`
-can run the `static` conditions that can be run, so a wrong proof of
+can run the `spec` conditions that can be run, so a wrong proof of
 one fails a test ([Two kinds of condition](#two-kinds-of-condition)).
 
 ## Alternatives considered
@@ -2901,9 +2901,9 @@ dropped.
 ### No verification in builds
 
 `zena check --verify` could be the only place proofs happen, with builds
-leaving `static` conditions alone. Then nothing the compiler generates
-could depend on one: no narrowing from a `static requires`, and no
-cast without its check. A `static` condition would be a claim that
+leaving `spec` conditions alone. Then nothing the compiler generates
+could depend on one: no narrowing from a `spec requires`, and no
+cast without its check. A `spec` condition would be a claim that
 some other command may or may not have checked.
 
 ### An override with clauses of its own
@@ -2930,7 +2930,7 @@ and the proof that the buffer and the sequence agree stays inside the
 class.
 
 Two parts of that come apart. A field or a value that exists only for
-proofs is within this design: a `static` condition is never run, so
+proofs is within this design: a `spec` condition is never run, so
 nothing in one has to be something a program can compute
 ([Proof-only code](#proof-only-code)). What is not taken is how Dafny
 proves conditions about such values: sequences, sets and unbounded
@@ -3010,13 +3010,13 @@ rules were considered:
   method that implements an interface's method with clauses, and, in
   a program, a call of a method that a subclass in the program
   overrides, which lowering does not record.
-- **Functions with a `static requires` as values.** The obligation is
+- **Functions with a `spec requires` as values.** The obligation is
   at each call, and a call through a function value does not know what
   it calls. Either such a function cannot be used as a value, or
   function types carry clauses.
 - **`static type`.** refinement-types.md lets a refinement be marked
   `static`, which restricts its predicate to what the prover
-  understands, so that a `static` clause can mention the type. With
+  understands, so that a `spec` clause can mention the type. With
   this design any pure predicate is unfolded, and one the solver cannot
   decide leaves its cast checked at run time. The marker may no longer
   be needed.
@@ -3041,7 +3041,7 @@ rules were considered:
     program checks it when it runs, and a package has many of them.
     Asking again about each may cost more than it gives. The
     alternative is to ask again only about a clause that is a fault
-    when it is not proved, such as a `static` one. What is built asks
+    when it is not proved, such as a `spec` one. What is built asks
     again about a clause whatever its marker, so an unmarked clause
     that needs the `count` of `new Counter(3)` is proved. With the
     alternative it would not be.
@@ -3052,7 +3052,7 @@ rules were considered:
 
   Two more are questions of design:
   - **A function of another package called in a clause.** Suppose a
-    package has `function open(n: i32) static requires (isPort(n))`,
+    package has `function open(n: i32) spec requires (isPort(n))`,
     and `isPort` has no `ensures`. A caller in another package has to
     prove `isPort(n)`, and can only do it from the body of `isPort`.
     By the rule for derived facts that body is not read. Either
@@ -3350,12 +3350,12 @@ rules were considered:
   See "Finer write bounds" above. A `modifies` clause on every open
   method of a package's API is the other end, and more to write than
   the language asks for anywhere else.
-- **A `static` clause inside a private function.**
+- **A `spec` clause inside a private function.**
   [Failures in a private function](#failures-in-a-private-function)
-  is about unmarked and `debug` clauses. A `static` clause could be
+  is about unmarked and `debug` clauses. A `spec` clause could be
   handled the same way. Suppose `bitVectorConstant` there had a
-  `static requires` for the width. Today `#zero` needs a
-  `static requires` of its own that says the same, and the verifier
+  `spec requires` for the width. Today `#zero` needs a
+  `spec requires` of its own that says the same, and the verifier
   proves that clause at each call of `#zero`. The verifier could
   instead read the body of `#zero` at each call of it, and prove
   what `bitVectorConstant` requires there. The clause would count as
@@ -3426,7 +3426,7 @@ rules were considered:
    lengths of `ImmutableArray` and `FixedArray`, with the index of a
    range or array loop known to be in bounds.
 8. Builds that verify: the rules under [Builds](#builds), the proof
-   cache, narrowing from a `static requires`, and proved casts without
+   cache, narrowing from a `spec requires`, and proved casts without
    their checks.
 9. A library compile as the input (library-proofs.md): a package
    verified alone, open operations read as they land, dispatched calls

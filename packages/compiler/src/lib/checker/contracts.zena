@@ -76,7 +76,7 @@ function checkCondition(ctx: CheckerContext, clause: ContractClause) {
         DiagnosticCode.TypeMismatch, n.loc);
     }
   });
-  // A `static` condition is never run, so it can stand for a fact only
+  // A `spec` condition is never run, so it can stand for a fact only
   // if evaluating it would change nothing. That depends on the bodies
   // of what it calls, and is settled when every module is checked.
   if (conditionType is ErrorType) { return; }
@@ -86,9 +86,9 @@ function checkCondition(ctx: CheckerContext, clause: ContractClause) {
     ctx.model.addPurityObligation(new PurityObligation(
       condition, "A 'where' condition", false, true
     ));
-  } else if (clause.mode == ContractMode.Static) {
+  } else if (clause.mode == ContractMode.Spec) {
     ctx.model.addPurityObligation(new PurityObligation(
-      condition, `A 'static ${keyword}' condition`, clause.kind == ContractKind.Ensures
+      condition, `A 'spec ${keyword}' condition`, clause.kind == ContractKind.Ensures
     ));
   }
 }
@@ -152,7 +152,7 @@ export function checkRequiresClauses(
   for (let clause in contracts) {
     if (clause.kind != ContractKind.Requires) { continue; }
     checkCondition(ctx, clause);
-    // A `debug` clause is left out of some builds, and a `static` one of
+    // A `debug` clause is left out of some builds, and a `spec` one of
     // every build, so nothing after them can rely on what they would
     // have narrowed.
     if (clause.mode != ContractMode.Checked) { continue; }
@@ -280,12 +280,12 @@ export function checkLoopInvariants(
 }
 
 /**
- * Checks an `assert (c);`, `debug assert (c);`, or `static assert (c);`
+ * Checks an `assert (c);`, `debug assert (c);`, or `spec assert (c);`
  * statement (docs/design/verifier.md, "Intermediate assertions").
  *
  * An unmarked `assert` runs in every build and throws `ContractError` when
  * false, so what its condition narrows when true holds for the code after it,
- * just as an unmarked `requires` does. A `debug` or `static` assert is left
+ * just as an unmarked `requires` does. A `debug` or `spec` assert is left
  * out of some or all builds and does not narrow during type checking.
  */
 export function checkAssertStatement(
@@ -317,7 +317,7 @@ export function rejectEnsuresClauses(
 /**
  * Reports the clauses of a `declare` method that a build would have to
  * run: the unmarked and `debug` ones. The method's body is the host's,
- * so nothing would check them. A `static` clause is for proof alone, so
+ * so nothing would check them. A `spec` clause is for proof alone, so
  * it needs no body to run in. An interface's or abstract method's
  * clauses run in each body that takes them on.
  */
@@ -327,10 +327,10 @@ export function rejectRunClausesOnDeclare(
 ): void {
   if (contracts == null) { return; }
   for (let clause in contracts) {
-    if (clause.mode == ContractMode.Static) { continue; }
+    if (clause.mode == ContractMode.Spec) { continue; }
     ctx.errorOnceAt(
       `'${contractKeyword(clause.kind)}' clauses on a 'declare' method are not supported ` +
-          "yet, unless they are 'static'.",
+          "yet, unless they are 'spec'.",
       DiagnosticCode.TypeMismatch, clause.loc);
   }
 }
@@ -524,7 +524,7 @@ function lookupPrivateSetterField(
 
 /**
  * Checks a declared class invariant (`invariant (cond);`, `debug invariant`,
- * or `static invariant`), enforces the read rules of
+ * or `spec invariant`), enforces the read rules of
  * docs/design/class-invariants.md ("Conditions"), and classifies `info` as
  * either immutable or mutable `#`-private (populating `info.watchedFields`).
  */

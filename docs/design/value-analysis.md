@@ -64,7 +64,7 @@ the right-hand side is a plain `i32`?
   specified set of local flow rules checks the assignment. When the
   rules prove the predicate, the value is accepted with no cast and no
   run-time check. Otherwise the compiler reports an error, and the
-  programmer adds a guard, adds a solver-proved `static assert`, or
+  programmer adds a guard, adds a solver-proved `spec assert`, or
   writes an explicit `as` cast.
 
 A trial on the real `GrowableArray` class (running the prototype over
@@ -119,7 +119,7 @@ Zena therefore splits fixed-rule analysis into two layers:
   - simple string prefix/suffix/length tracking and template literal
     types ([template-literal-types.md](./template-literal-types.md));
     and
-  - solver-proved `static assert` facts, bridging fixed rules to the
+  - solver-proved `spec assert` facts, bridging fixed rules to the
     SMT solver for arithmetic outside the rules (such as a midpoint
     `lo + div(hi - lo, 2)`).
 - **Full value analysis** (the check-eliminating optimizer on open
@@ -437,7 +437,7 @@ required `#sameWidth(b, a)`.
 
 ## Guards and the conditions they meet
 
-For a runnable `static requires (C)` in the supported set
+For a runnable `spec requires (C)` in the supported set
 (comparisons, `&&`/`||`, `!= null`, `x is R`, pure predicate calls),
 writing `if (C) { f(…); }` is guaranteed to satisfy the clause by
 rules alone when:
@@ -468,7 +468,7 @@ Sarkar][abcd] do). Ten guards in
 Row 6 requires `n > 0` because machine integers wrap: without `n > 0`,
 `n - 1` can underflow, so `i < n - 1` does not imply `i < n`.
 Multi-variable arithmetic such as `lo + div(hi - lo, 2)` and products
-stay outside fixed rules and are bridged via `static assert`.
+stay outside fixed rules and are bridged via `spec assert`.
 
 ## Measured costs
 

@@ -31,7 +31,7 @@ use the language as it is now.
 - `src/proofs.zena`: source-hashed `zena-proofs.json` proof records
   (`ProofRecord`, `ProofStore`, `normalizeSource`, `proofHashFor`,
   `buildProofRecord`, `parseProofRecord`, `stringifyProofRecord`,
-  `hasStaticClauses`).
+  `hasSpecClauses`).
 - `src/main.zena`: the main library, which re-exports the others.
 - `test-files/`: Zena programs the tests verify.
 - `packages/cli/zena/verify.zena`, outside this package: the
@@ -123,10 +123,10 @@ the records (`#readClauseChecks`):
 - after any other `ensures` or `invariant` the condition is assumed
   where the clause's own boolean variable is true
   (`ClauseCheck.established`), and that variable says "this clause is
-  proved". No build checks a `static` clause and a release build does
+  proved". No build checks a `spec` clause and a release build does
   not check a `debug` one, so nothing may rest on one that is not
   proved;
-- a `static requires` is assumed in the body: each caller has to prove
+- a `spec requires` is assumed in the body: each caller has to prove
   it, which is asked at the call (see "How a call is read"). A `debug requires`
   is never assumed: a release build does not check it, and the
   function's own body cannot prove it.
@@ -136,9 +136,9 @@ the records (`#readClauseChecks`):
 narrows the path past it ("How a body becomes formulas"), and so does
 a call whose body is read. For an unmarked clause that is right: the
 program computes the condition, and a run stops where the computing
-traps. No build computes the condition of a `static` clause, and a
+traps. No build computes the condition of a `spec` clause, and a
 release build computes no `debug` one. `test-files/static.zena` has
-`share`, with `static requires (div(total, n) >= 0)`: a call with `n`
+`share`, with `spec requires (div(total, n) >= 0)`: a call with `n`
 0 goes on into the body. So for a `static` or `debug` clause:
 
 - **The question is asked of the path to the check's first
@@ -153,7 +153,7 @@ release build computes no `debug` one. `test-files/static.zena` has
   narrowed. `afterDebug` has `debug requires (div(10, n) > 0)` and
   `ensures (result != 0)`, which is false in a release build.
   `afterDebugLoop` is the same for an invariant.
-- **A `static requires` is supposed with its path**: every caller
+- **A `spec requires` is supposed with its path**: every caller
   proved that the computing gets to the `br_if`, so `share` is proved
   to return a number that is not 0.
 - **An `old(e)` of such an `ensures` is handled the same way**
@@ -171,8 +171,8 @@ release build computes no `debug` one. `test-files/static.zena` has
   fact ("When a failure is a real one"): a length is not negative, a
   new object is none of the older ones, a call that returned kept its
   callee's `ensures`. `lengthIsNatural` has
-  `static ensures (values.length >= 0)` and `halfIsBounded` has
-  `static ensures (half(n) <= 1000)`, where `half` ensures that. Both
+  `spec ensures (values.length >= 0)` and `halfIsBounded` has
+  `spec ensures (half(n) <= 1000)`, where `half` ensures that. Both
   were not proved while the question had only the path to the check's
   first instruction. The facts wanted are the ones kept since that
   instruction (`#supposedInClause`), and for an `old(e)` the ones kept
@@ -180,7 +180,7 @@ release build computes no `debug` one. `test-files/static.zena` has
   instruction has the earlier ones already.
 - **That a call whose body was read returned is granted and is not
   such a fact** (`#keepSupposed`, `#readBody`). `alwaysPositive` has
-  `static ensures (positive(n))`, and `positive` throws unless
+  `spec ensures (positive(n))`, and `positive` throws unless
   `n > 0`. With the fact supposed, the clause is proved by reading the
   body of `positive`.
 - **A value whose type has no null is not null**
@@ -577,7 +577,7 @@ What this rests on:
   several returned values, or one whose widths do not match, gets
   nothing bound: its clauses then say nothing about this call's values,
   which is safe.
-- **A `static ensures` is supposed without knowing it was proved.** It
+- **A `spec ensures` is supposed without knowing it was proved.** It
   is the callee's obligation, and the callee's own verification reports
   it. A build cannot have an unproved one.
 - **A view reads no clauses of a callee of its own.** A call inside
@@ -1255,11 +1255,11 @@ returns `n < 10`.
   failure that is certain (`readsAll` in `Verifier.#reading`) leaves
   these calls unread: reading one could only make the failure one
   that the body's unknowns avoid.
-- **A `static requires` needs the call in it to return.** The
+- **A `spec requires` needs the call in it to return.** The
   question about such a clause is asked of the path to the check's
   first instruction ("How a clause is found"), and that a body which
   was read returned is nothing it supposes. `positive(n)` throws
-  unless `n > 0`. `takesPositive` has `static requires (positive(n))`:
+  unless `n > 0`. `takesPositive` has `spec requires (positive(n))`:
   `positiveOne` is proved, and `positiveZero` is a fault.
 - **The body of a function is read at every call of it in a callee's
   `requires` at once** (`Verifier.#reading`, `ReadableCall.callee`).
@@ -1314,7 +1314,7 @@ point below.
   object**, and the view leaves it out (`Translator.watch`). Its
   `struct_new` stores the class's own vtable, and a subclass's object
   has another.
-- **A `static requires` of the constructor is supposed of every
+- **A `spec requires` of the constructor is supposed of every
   object**, as an unmarked one is. Every caller has to prove it, and
   every caller is asked. A subclass's constructor calls the
   superclass's `<ctor-init>` in a body the verifier is handed, also
@@ -1322,7 +1322,7 @@ point below.
   declares none. `Forwarded` in the fixture is such a subclass: the
   call in its constructor does not meet `Positive`'s clause and is
   reported at `class Forwarded`, and `positiveN` is proved, as every
-  proof supposes a `static` clause that another check has to prove.
+  proof supposes a `spec` clause that another check has to prove.
 - **The view starts from a state of unknowns** (an empty `State`).
   The constructor ran earlier, so a mutable field, a module variable
   that can change or an array's element it read is unknown, and its
@@ -1870,13 +1870,13 @@ this package has changed, and `dev/dump.zena` to see the ZIR.
   `ValueAnalysis.isTrapProvedSafe` pre-filters traps proved safe by ranges
   and orderings; the rest are asked of `SmtSolver` and reported in
   `Verifier.trapResults`.
-- **Static-only and `--trust-static` modes**: `Verifier.staticOnly` and
-  `Verifier.onlyStaticFor` skip non-`static` clauses before running
-  `ValueAnalysis` or `translate`, and `onlyStaticFor` files are excluded from
+- **Spec-only and `--trust-spec` modes**: `Verifier.specOnly` and
+  `Verifier.onlySpecFor` skip non-`spec` clauses before running
+  `ValueAnalysis` or `translate`, and `onlySpecFor` files are excluded from
   `Constructors` and `allowGetter` so dependency internals are never read.
-  `Verifier.recordedStaticLookup` resolves dependency `static` clauses from
-  `zena-proofs.json` before invoking the solver; `Verifier.trustStatic`
-  records uncached `static` clauses as `ClauseResult.isTrustedStatic` so the
+  `Verifier.recordedSpecLookup` resolves dependency `spec` clauses from
+  `zena-proofs.json` before invoking the solver; `Verifier.trustSpec`
+  records uncached `spec` clauses as `ClauseResult.isTrustedSpec` so the
   CLI can print the skipped obligations.
 - **Source-hashed proof records (`src/proofs.zena`)**: Each `ProofEntry` in
   `zena-proofs.json` is keyed by a SHA-256 hash (`proofHashFor`) over the

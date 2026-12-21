@@ -19,10 +19,10 @@ the `zena` command. The design is in
      which runs lint's rules (`lint`) over files and
      prints the findings or, with `--fix`, applies them, and
      `verify.zena`, which `check.zena` and `main.zena` (`build`) hand over to
-     for `zena check --verify`, `static` clause enforcement on plain `check`
+     for `zena check --verify`, `spec` clause enforcement on plain `check`
      and `build`, and `zena build --verify`: it runs `zena-lang:verifier` with
      `--verify=strict` (also enabled by `"verify": "strict"` in `zena-package.json`),
-     `--trust-static`, and `--replay`, reads and writes source-hashed
+     `--trust-spec`, and `--replay`, reads and writes source-hashed
      `zena-proofs.json` files beside `zena-package.json`, and passes proved
      checks into codegen check elimination (`emitChecked` / `ProvedChecks`)
      without stripping dependency runtime checks unless `--replay` re-verifies

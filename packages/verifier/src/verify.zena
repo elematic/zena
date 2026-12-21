@@ -164,9 +164,9 @@ export final class ClauseResult {
   var castNode: AsExpression | null = null;
   /** Whether this clause was proved by the `ValueAnalysis` pre-filter without calling the SMT solver. */
   var provedByValueAnalysis = false;
-  /** Whether this `static` clause was trusted without proving (`--trust-static`). */
-  var isTrustedStatic = false;
-  /** Whether this `static` clause was satisfied by a recorded proof (`zena-proofs.json`). */
+  /** Whether this `spec` clause was trusted without proving (`--trust-spec`). */
+  var isTrustedSpec = false;
+  /** Whether this `spec` clause was satisfied by a recorded proof (`zena-proofs.json`). */
   var isFromProofRecord = false;
   /** Whether the check's condition is side-effect-free and trap-free, safe to elide when proved. */
   var isPureCheck = false;
@@ -195,13 +195,13 @@ export final class ClauseResult {
   }
 
   /**
-   * Whether the clause has to be proved: a `static` one, which no build
+   * Whether the clause has to be proved: a `spec` one, which no build
    * checks when the program runs. An unmarked or `debug` clause that is
    * not proved is still checked, so only `canFail` is a fault in one.
    */
   isObligation: boolean {
     get {
-      return this.clause.mode == ContractMode.Static;
+      return this.clause.mode == ContractMode.Spec;
     }
   }
 
@@ -223,7 +223,7 @@ export final class ClauseResult {
    */
   isStrictFault: boolean {
     get {
-      if (this.isTrustedStatic) {
+      if (this.isTrustedSpec) {
         return false;
       }
       return this.verdict != Verdict.Proved;
@@ -240,7 +240,7 @@ export final class ClauseResult {
    */
   isFault: boolean {
     get {
-      if (this.isTrustedStatic) {
+      if (this.isTrustedSpec) {
         return false;
       }
       if (this.isCast) {
@@ -877,7 +877,7 @@ export final class LeftOut {
 /**
  * Whether an instruction in `[from, to]` of `body` is guaranteed never
  * to write observable state, throw, or trap. Used to check whether a
- * `static`/`debug` clause's condition always evaluates to a value (for
+ * `spec`/`debug` clause's condition always evaluates to a value (for
  * `ValueAnalysis` pre-filter soundness) and whether a proved runtime
  * check is side-effect-free (safe to elide in `zena build --verify`).
  */
@@ -1014,27 +1014,27 @@ export final class Verifier implements LoweredBodySink {
    */
   var checkTraps = false;
   /**
-   * When true, only `static` contract clauses are verified (used by
-   * plain `zena check` and `zena build` when `static` clauses exist).
+   * When true, only `spec` contract clauses are verified (used by
+   * plain `zena check` and `zena build` when `spec` clauses exist).
    */
-  var staticOnly = false;
+  var specOnly = false;
   /**
    * Optional predicate selecting files (e.g. dependency packages during
-   * `zena build --verify` without `--replay`) for which only `static`
+   * `zena build --verify` without `--replay`) for which only `spec`
    * clauses are verified.
    */
-  var onlyStaticFor: ((path: String) => boolean)? = null;
+  var onlySpecFor: ((path: String) => boolean)? = null;
   /**
-   * When true (`--trust-static`), uncached `static` clauses skip the SMT
-   * solver, are assumed for this run, and are marked `isTrustedStatic`.
+   * When true (`--trust-spec`), uncached `spec` clauses skip the SMT
+   * solver, are assumed for this run, and are marked `isTrustedSpec`.
    */
-  var trustStatic = false;
+  var trustSpec = false;
   /**
    * Optional lookup for recorded proof verdicts (`zena-proofs.json`).
-   * Called for `static` clauses before invoking the SMT solver; returning
+   * Called for `spec` clauses before invoking the SMT solver; returning
    * true trusts the recorded proof and marks `isFromProofRecord`.
    */
-  var recordedStaticLookup: ((
+  var recordedSpecLookup: ((
     func: WasmFunction,
     clause: ContractClause,
     calleeFunc: WasmFunction | null,
@@ -1084,7 +1084,7 @@ export final class Verifier implements LoweredBodySink {
 
   /**
    * Node IDs of clauses proved by the verifier (and not failed at any
-   * checked site), suitable for bridging proved `static assert` / `debug assert`
+   * checked site), suitable for bridging proved `spec assert` / `debug assert`
    * facts back into `ValueAnalysis`.
    */
   provedClauseIds(): HashSet<NodeId> {
@@ -1157,26 +1157,26 @@ export final class Verifier implements LoweredBodySink {
     }
     let funcs = this.#order;
     let funcsWithRequires = new HashSet<WasmFunction>();
-    let funcsWithStaticRequires = new HashSet<WasmFunction>();
+    let funcsWithSpecRequires = new HashSet<WasmFunction>();
     for (let f in funcs) {
       let sources = this.#bodies[f].sources;
       if (sources != null) {
         for (let rec in sources.clauses) {
           if (!rec.isFact && rec.clause.kind == ContractKind.Requires) {
             funcsWithRequires.add(f);
-            if (rec.clause.mode == ContractMode.Static) {
-              funcsWithStaticRequires.add(f);
+            if (rec.clause.mode == ContractMode.Spec) {
+              funcsWithSpecRequires.add(f);
             }
           }
         }
       }
     }
-    let onlyStaticFor = this.onlyStaticFor;
+    let onlySpecFor = this.onlySpecFor;
     let activeWaiting = new GrowableArray<Waiting>();
     for (let subject in waiting) {
-      let isStaticOnly = this.staticOnly ||
-        (onlyStaticFor != null && onlyStaticFor(subject.func.model.sourcePath));
-      if (this.#mayHaveChecks(subject.body, funcsWithRequires, funcsWithStaticRequires, isStaticOnly)) {
+      let isSpecOnly = this.specOnly ||
+        (onlySpecFor != null && onlySpecFor(subject.func.model.sourcePath));
+      if (this.#mayHaveChecks(subject.body, funcsWithRequires, funcsWithSpecRequires, isSpecOnly)) {
         activeWaiting.push(subject);
       }
     }
@@ -1189,12 +1189,12 @@ export final class Verifier implements LoweredBodySink {
     let bounds = new WriteBounds(this.#bodies);
     // And which functions make each class's objects, which takes every
     // constructor of the class within the verified package scope (never
-    // peering into dependencies only checked for `static` clauses).
+    // peering into dependencies only checked for `spec` clauses).
     let includes = this.includes;
-    let ownScope: ((path: String) => boolean) | null = if (includes != null || onlyStaticFor != null) {
+    let ownScope: ((path: String) => boolean) | null = if (includes != null || onlySpecFor != null) {
       (path: String) =>
         (includes == null || includes(path)) &&
-        (onlyStaticFor == null || !onlyStaticFor(path))
+        (onlySpecFor == null || !onlySpecFor(path))
     } else {
       null
     };
@@ -1228,7 +1228,7 @@ export final class Verifier implements LoweredBodySink {
       }
     }
     let boundary = this.boundary;
-    if (boundary != null && !this.staticOnly) {
+    if (boundary != null && !this.specOnly) {
       this.#settlePrivate(waiting, boundary, bounds, constructors);
     }
     waiting.clear();
@@ -1249,7 +1249,7 @@ export final class Verifier implements LoweredBodySink {
    * failure that is still certain in a private function two calls up
    * is a fault, and the function needs a `requires`.
    *
-   * Only an unmarked or `debug` clause is looked at. A `static` clause
+   * Only an unmarked or `debug` clause is looked at. A `spec` clause
    * has to be proved for every argument the function's `requires`
    * allows.
    */
@@ -1464,41 +1464,41 @@ export final class Verifier implements LoweredBodySink {
   #mayHaveChecks(
     body: IrBody,
     funcsWithRequires: HashSet<WasmFunction>,
-    funcsWithStaticRequires: HashSet<WasmFunction>,
-    isStaticOnly: boolean,
+    funcsWithSpecRequires: HashSet<WasmFunction>,
+    isSpecOnly: boolean,
   ): boolean {
-    if (this.checkTraps && !isStaticOnly) {
+    if (this.checkTraps && !isSpecOnly) {
       return true;
     }
     let sources = body.sources;
     if (sources != null) {
       for (let rec in sources.clauses) {
         if (!rec.isFact && rec.clause.kind != ContractKind.Requires) {
-          if (!isStaticOnly || rec.clause.mode == ContractMode.Static) {
+          if (!isSpecOnly || rec.clause.mode == ContractMode.Spec) {
             return true;
           }
         }
       }
-      if (!isStaticOnly) {
+      if (!isSpecOnly) {
         if (sources.calls.length > 0 || sources.interfaceCalls.length > 0) {
           return true;
         }
       } else {
         for (let call in sources.calls) {
           let decl = call.declaration;
-          if (decl != null && hasStaticRequiresOnNode(decl)) {
+          if (decl != null && hasSpecRequiresOnNode(decl)) {
             return true;
           }
         }
         for (let icall in sources.interfaceCalls) {
           let decl = icall.declaration;
-          if (decl != null && hasStaticRequiresOnNode(decl)) {
+          if (decl != null && hasSpecRequiresOnNode(decl)) {
             return true;
           }
         }
       }
     }
-    let targetSet = if (isStaticOnly) funcsWithStaticRequires else funcsWithRequires;
+    let targetSet = if (isSpecOnly) funcsWithSpecRequires else funcsWithRequires;
     if (targetSet.size > 0) {
       for (let block in body.blocks) {
         for (let inst in block.insts) {
@@ -1514,7 +1514,7 @@ export final class Verifier implements LoweredBodySink {
     return false;
   }
 
-  /** Whether `va` proved `check` (and for `static`/`debug`, the condition is trap-free). */
+  /** Whether `va` proved `check` (and for `spec`/`debug`, the condition is trap-free). */
   #provedByValueAnalysis(
     va: ValueAnalysis | null,
     subject: Waiting,
@@ -1555,7 +1555,7 @@ export final class Verifier implements LoweredBodySink {
   /**
    * When `subject.body` has no open/interface calls and every clause
    * check (own and direct callee `requires`) was proved by `va` (and is
-   * trap-safe for `static`/`debug`), records the `ClauseResult`s directly
+   * trap-safe for `spec`/`debug`), records the `ClauseResult`s directly
    * and returns true so `translate(...)` and `SmtSolver` are skipped.
    */
   #tryFastPathFromValueAnalysis(
@@ -1563,7 +1563,7 @@ export final class Verifier implements LoweredBodySink {
     va: ValueAnalysis,
     effects: FunctionEffects,
     funcsWithRequires: HashSet<WasmFunction>,
-    isStaticOnly: boolean,
+    isSpecOnly: boolean,
   ): boolean {
     let body = subject.body;
     let sources = body.sources;
@@ -1602,7 +1602,7 @@ export final class Verifier implements LoweredBodySink {
       return false;
     }
     for (let v in va.verdicts) {
-      if (isStaticOnly && v.record.clause.mode != ContractMode.Static) {
+      if (isSpecOnly && v.record.clause.mode != ContractMode.Spec) {
         continue;
       }
       if (!v.isDecided) {
@@ -1620,7 +1620,7 @@ export final class Verifier implements LoweredBodySink {
     let nodes = sources.nodes;
     let seenOcc = new HashMap<String, i32>();
     for (let v in va.verdicts) {
-      if (isStaticOnly && v.record.clause.mode != ContractMode.Static) {
+      if (isSpecOnly && v.record.clause.mode != ContractMode.Spec) {
         continue;
       }
       let callee = v.callee;
@@ -1660,9 +1660,9 @@ export final class Verifier implements LoweredBodySink {
     invariants: ClassInvariantSummaries | null,
     funcsWithRequires: HashSet<WasmFunction>,
   ): void {
-    let onlyStaticFor = this.onlyStaticFor;
-    let isStaticOnly = this.staticOnly ||
-      (onlyStaticFor != null && onlyStaticFor(subject.func.model.sourcePath));
+    let onlySpecFor = this.onlySpecFor;
+    let isSpecOnly = this.specOnly ||
+      (onlySpecFor != null && onlySpecFor(subject.func.model.sourcePath));
     var va: ValueAnalysis | null = if (this.useValueAnalysis) {
       new ValueAnalysis(subject.body, this.#bodies, effects, null, null, subject.func, invariants, false)
     } else {
@@ -1671,12 +1671,12 @@ export final class Verifier implements LoweredBodySink {
     // Fast path: when `ValueAnalysis` settled and proved EVERY check of
     // `subject` (with no open/interface calls and no traps to check),
     // skip translating to SMT terms entirely.
-    if (va != null && va.isSettled && !(this.checkTraps && !isStaticOnly) &&
-        this.#tryFastPathFromValueAnalysis(subject, va, effects, funcsWithRequires, isStaticOnly)) {
+    if (va != null && va.isSettled && !(this.checkTraps && !isSpecOnly) &&
+        this.#tryFastPathFromValueAnalysis(subject, va, effects, funcsWithRequires, isSpecOnly)) {
       return;
     }
     let first = new Asked(
-      this.#translate(subject, bounds, constructors, null, this.checkTraps && !isStaticOnly),
+      this.#translate(subject, bounds, constructors, null, this.checkTraps && !isSpecOnly),
       new Reading(),
     );
     let checks = first.translation.checks;
@@ -1687,7 +1687,7 @@ export final class Verifier implements LoweredBodySink {
     // Extract safe trap indices from `va` before clearing `va` so Wasm GC
     // can reclaim abstract-interpretation state before SMT solving runs.
     let vaSafeTraps = new HashSet<i32>();
-    if (this.checkTraps && !isStaticOnly && va != null && va.isSettled) {
+    if (this.checkTraps && !isSpecOnly && va != null && va.isSettled) {
       for (let trap in traps) {
         if (va.isTrapProvedSafe(trap.inst)) {
           vaSafeTraps.add(trap.inst);
@@ -1730,12 +1730,12 @@ export final class Verifier implements LoweredBodySink {
       }
     };
 
-    // Fast pre-filter: `ValueAnalysis`, recorded `static` proof records, and `--trust-static`.
+    // Fast pre-filter: `ValueAnalysis`, recorded `spec` proof records, and `--trust-spec`.
     let active = new FixedArray<boolean>(checks.length, true);
-    let recordedLookup = this.recordedStaticLookup;
+    let recordedLookup = this.recordedSpecLookup;
     for (var index = 0; index < checks.length; index += 1) {
       let check = checks[index];
-      if (isStaticOnly && check.clause.mode != ContractMode.Static) {
+      if (isSpecOnly && check.clause.mode != ContractMode.Spec) {
         active[index] = false;
         continue;
       }
@@ -1750,7 +1750,7 @@ export final class Verifier implements LoweredBodySink {
         this.valueAnalysisProved += 1;
         continue;
       }
-      if (check.clause.mode == ContractMode.Static) {
+      if (check.clause.mode == ContractMode.Spec) {
         if (recordedLookup != null && recordedLookup(subject.func, check.clause, check.calleeFunc, occurrences[index])) {
           proved.checks[index] = true;
           let res = new ClauseResult(
@@ -1761,13 +1761,13 @@ export final class Verifier implements LoweredBodySink {
           found[index] = res;
           continue;
         }
-        if (this.trustStatic) {
+        if (this.trustSpec) {
           proved.checks[index] = true;
           let res = new ClauseResult(
             subject.name, check.clause, Verdict.Proved, new GrowableArray<ExampleValue>(), true
           );
           annotate(res, check, occurrences[index]);
-          res.isTrustedStatic = true;
+          res.isTrustedSpec = true;
           found[index] = res;
           continue;
         }
@@ -1847,10 +1847,10 @@ export final class Verifier implements LoweredBodySink {
         this.#results.push(result);
       }
     }
-    if (this.checkTraps && !isStaticOnly && traps.length > 0) {
+    if (this.checkTraps && !isSpecOnly && traps.length > 0) {
       this.#verifyTraps(subject, first, proved, vaSafeTraps);
     }
-    if (!isStaticOnly && this.boundary != null) {
+    if (!isSpecOnly && this.boundary != null) {
       this.#verified[subject.func] = new Verified(subject, proved, found);
     }
   }
@@ -2389,7 +2389,7 @@ export final class Verifier implements LoweredBodySink {
   }
 }
 
-function hasStaticRequiresOnNode(node: Node): boolean {
+function hasSpecRequiresOnNode(node: Node): boolean {
   let contracts = if (node is MethodDefinition) {
     node.contracts
   } else if (node is MethodSignature) {
@@ -2403,7 +2403,7 @@ function hasStaticRequiresOnNode(node: Node): boolean {
     return false;
   }
   for (let clause in contracts) {
-    if (clause.kind == ContractKind.Requires && clause.mode == ContractMode.Static) {
+    if (clause.kind == ContractKind.Requires && clause.mode == ContractMode.Spec) {
       return true;
     }
   }

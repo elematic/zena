@@ -7,11 +7,12 @@ statusType: warning
 
 ::: warning In Progress Feature
 
-`requires`, `ensures`, and `invariant` clauses, with the `debug` and `static`
+`requires`, `ensures`, and `invariant` clauses, with the `debug` and `spec`
 modifiers, are checked. Unmarked and `debug` clauses compile to runtime
-assertions; `static` clauses are specifications that are never run. The compiler
+assertions; `spec` clauses are specifications that are never run. The compiler
 rejects clauses in positions that are not yet supported (such as methods without
-a body) rather than ignoring them. Static verification is planned.
+a body) rather than ignoring them. Static verification is available via
+`zena check --verify`.
 
 :::
 
@@ -27,7 +28,7 @@ omitted from ordinary builds. When an active clause's condition evaluates to
 
 ```ebnf
 FunctionContracts := (RequiresClause | EnsuresClause)*
-Modifier          := 'debug' | 'static'
+Modifier          := 'debug' | 'spec'
 RequiresClause    := Modifier? 'requires' '(' Expression ')'
 EnsuresClause     := Modifier? 'ensures' '(' Expression ')'
 
@@ -82,27 +83,28 @@ or interface constructors.
 
 ### Contextual keywords
 
-`requires`, `ensures`, `invariant`, and `debug` are contextual keywords:
+`requires`, `ensures`, `invariant`, `debug`, and `spec` are contextual keywords:
 
 - In signature position (after `)` or a return type), `requires`, `ensures`,
-  `debug requires`, and `debug ensures` begin contract clauses. Everywhere else
-  they remain ordinary identifiers.
-- After a `while`, `for`, or `for-in` header, `invariant (...)` or
-  `debug invariant (...)` begins a loop contract clause only when followed by `{`
-  or another loop clause. A statement like `while (ready) invariant(x);` parses
-  as a loop whose single-statement body calls a function named `invariant`.
-  Consequently, any loop with `invariant` clauses must use a `{ ... }` block
-  body.
-- `static` is a keyword everywhere. Directly before `requires`, `ensures`, or
-  `invariant` in the positions above it is a clause's modifier; a `static`
-  member declared after a method with clauses is still a member.
+  `debug requires`, `debug ensures`, `spec requires`, and `spec ensures` begin
+  contract clauses. Everywhere else they remain ordinary identifiers.
+- After a `while`, `for`, or `for-in` header, `invariant (...)`,
+  `debug invariant (...)`, or `spec invariant (...)` begins a loop contract
+  clause only when followed by `{` or another loop clause. A statement like
+  `while (ready) invariant(x);` parses as a loop whose single-statement body
+  calls a function named `invariant`. Consequently, any loop with `invariant`
+  clauses must use a `{ ... }` block body.
+- Inside a class body, `invariant (...)`, `debug invariant (...)`, and
+  `spec invariant (...)` followed by `;` declare class invariants; `static` is
+  reserved for class-level members.
 
 ```zena
 // Contextual keywords remain usable as variable and function names:
 let requires = 1;
 let ensures = 2;
 let debug = 3;
-let invariant = requires + ensures + debug;
+let spec = 4;
+let invariant = requires + ensures + debug + spec;
 ```
 
 ## Preconditions (requires)
@@ -260,7 +262,7 @@ class Counter {
 - **Reads only**: `e` is evaluated on entry, not where it is written, so it may
   read anything and change nothing. An argument that assigns a variable outside
   itself, writes to an object, or calls a function that does is an error, by the
-  rule for [`static` conditions](#what-a-static-condition-may-do):
+  rule for [`spec` conditions](#what-a-spec-condition-may-do):
 
 ```zena
 class Counter {
@@ -364,46 +366,42 @@ function search(items: FixedArray<i32>, target: i32): i32
 - **Error message**: When a `debug` clause fails, `ContractError.message`
   includes the `debug` prefix: `debug requires (isSorted(items)) does not hold`.
 
-## Static clauses (static)
+## Specification clauses (spec)
 
-Prefixing a clause with `static` makes it a condition the compiler is to prove
-at compile time instead of checking at run time. It is for a condition that is
-meant to be proved rather than run, or that could not run at all. The compiler
-does not prove anything yet: today a `static` clause is type-checked in every
-build and never checked, and once the compiler can prove some, a `static` clause
-it cannot prove becomes an error.
+Prefixing a clause with `spec` makes it a condition the compiler proves at
+compile time instead of checking at run time. It is for a condition that is
+meant to be proved rather than run, or that could not run at all. A `spec`
+clause is type-checked in every build and never checked at run time; any `spec`
+clause that cannot be proved is a verification fault.
 
 ```zena
 function search(items: FixedArray<i32>, target: i32): i32
   requires (items.length > 0)
-  static requires (isSorted(items))
-  static ensures (result < 0 || items[result] == target)
+  spec requires (isSorted(items))
+  spec ensures (result < 0 || items[result] == target)
 {
   // ...
 }
 ```
 
-- **Never emitted**: No build evaluates a `static` clause, calls
+- **Never emitted**: No build evaluates a `spec` clause, calls
   `$contractFailed` for it, or carries its message. Reachability skips it, so a
-  function called only in a `static` condition is not linked in.
+  function called only in a `spec` condition is not linked in.
 - **Type-checked**: Its names must resolve and its condition must be a boolean,
   by the rules every clause follows, so it cannot rot.
 - **Reads only**: Its condition may not change anything; see
-  [below](#what-a-static-condition-may-do).
-- **No narrowing**: A `static requires` narrows nothing, for the reason a `debug`
+  [below](#what-a-spec-condition-may-do).
+- **No narrowing**: A `spec requires` narrows nothing, for the reason a `debug`
   one does not.
-- **One modifier per clause**: `debug` or `static`, not both. A `static` clause
+- **One modifier per clause**: `debug` or `spec`, not both. A `spec` clause
   is left out of every build, so `debug` would add nothing.
-- **Why `static`**: `static_assert` is the precedent for `static` meaning "at
-  compile time"; the position keeps it apart from a member's `static`.
+- **Why `spec`**: Unlike `static`, `spec` does not collide with class-level
+  `static` methods and fields on a class invariant (`spec invariant (...)`), and
+  scales naturally to future specification-only declarations.
 
-Until a static verifier exists, a `static` clause is documentation the compiler
-keeps honest about names, types and effects. Quantifiers and specification-only
-functions arrive with the verifier.
+### What a spec condition may do
 
-### What a static condition may do
-
-A `static` condition is never run, so it cannot be what changes the program's
+A `spec` condition is never run, so it cannot be what changes the program's
 state. It may read anything, including fields, array elements and module
 variables that can change, and call any function that only reads. It is an error
 for the condition to assign a variable outside itself, write to an object that
@@ -422,8 +420,8 @@ function relay(n: i32): boolean {
   return note(n);
 }
 
-function keep(n: i32): i32 static requires (relay(n)) {
-// @error: A 'static requires' condition cannot have effects: it calls 'relay', which calls 'note', which assigns the module variable 'calls'.
+function keep(n: i32): i32 spec requires (relay(n)) {
+// @error: A 'spec requires' condition cannot have effects: it calls 'relay', which calls 'note', which assigns the module variable 'calls'.
   return n;
 }
 ```
@@ -431,7 +429,7 @@ function keep(n: i32): i32 static requires (relay(n)) {
 The compiler decides this from the bodies of the functions the condition calls,
 with no annotation on them. A function may allocate objects and fill them: one
 that collects its result in a new `GrowableArray` only reads, as far as a caller
-can tell, and a `static` condition may call it.
+can tell, and a `spec` condition may call it.
 
 What the compiler cannot follow, it treats as an effect:
 
@@ -586,7 +584,7 @@ inheritance designs are completed:
 
 | Position                                    | Status                                                             |
 | :------------------------------------------ | :----------------------------------------------------------------- |
-| `declare` methods, whose body is the host's | `static` clauses checked; unmarked and `debug` clauses rejected    |
+| `declare` methods, whose body is the host's | `spec` clauses checked; unmarked and `debug` clauses rejected      |
 | Functions returning an `inline` record      | `requires` supported; `ensures` rejected                           |
 | `old(...)` of an `inline` value             | rejected                                                           |
 | Extension class constructors                | `requires` supported; `ensures` rejected                           |
@@ -601,7 +599,7 @@ that holds the wider type has met that type's preconditions and no others.
 
 ```zena
 interface Shape {
-  scaled(by: f64): f64 static requires (by > 0.0) static ensures (result >= 0.0);
+  scaled(by: f64): f64 spec requires (by > 0.0) spec ensures (result >= 0.0);
 }
 
 class Square implements Shape {
@@ -619,7 +617,7 @@ A method runs the clauses it takes on with its own: their `requires` clauses on
 entry, and their `ensures` clauses where it returns, after its own. Their
 parameters stand for its own in the same position, and in an interface's clause
 `this` is the receiver as a value of the interface. So an interface method or an
-`abstract` one may have unmarked and `debug` clauses as well as `static` ones:
+`abstract` one may have unmarked and `debug` clauses as well as `spec` ones:
 each implementation checks them.
 
 A class that implements an interface's method with one it inherits from a
@@ -629,13 +627,13 @@ clauses yet ([#1533](https://github.com/elematic/zena/issues/1533)).
 ## Planned static verification
 
 Unmarked clauses run in every build, `debug` clauses run under `zena test` and
-`--debug` (`-g`), and `static` clauses never run. Future work extends the same
+`--debug` (`-g`), and `spec` clauses never run. Future work extends the same
 contract surface with compile-time verification (see
 [Contracts Design](/development/design/contracts/)):
 
 - **Opt-in static verification (`@verify`)**: Discharging `requires`, `ensures`,
   and `invariant` clauses statically via SMT solvers so proven postconditions and
   invariants hold for all inputs.
-- **Specification vocabulary in `static` clauses**: Universal quantifiers
+- **Specification vocabulary in `spec` clauses**: Universal quantifiers
   (`forall`, `exists`) and specification-only functions, which cannot run and so
   belong only in clauses that are never emitted.

@@ -76,8 +76,8 @@ Then add, each from a language that does it well:
   `s.utf16` are views; a slice takes a `StringIndex` range.
 - **Dafny's contracts, checked at run time.** `requires (n > 0)`,
   `ensures (result >= 0)`, `old(e)` and a loop's `invariant (…)` are part of
-  a signature. A `debug` clause runs only in tests. A `static` clause is
-  for proof, which is in progress.
+  a signature. A `debug` clause runs only in tests. A `spec` clause is
+  for proof, never checked at run time.
 - **Nim's distinct types.** `distinct type Meters = f64` is a nominal type
   at no cost. An `opaque type` can be cast into only by its own library.
 - **Ada's subtype predicates.**
@@ -437,12 +437,12 @@ Subcommands (`./target/release/zena <subcommand>`):
     (`docs/design/refinement-types.md`, "The host").
   - `--verify[=default|strict]`: Run the static verifier on reached contract
     clauses and refinement casts, failing on broken clauses or unproved
-    `static` clauses and omitting proved runtime checks from codegen. Does
+    `spec` clauses and omitting proved runtime checks from codegen. Does
     not strip dependency runtime checks unless `--replay` is also passed.
     `--verify=strict` also fails if any clause, refinement `as` cast, or
     provable trap (raw array bounds, integer division by zero or signed
     overflow) remains unproved.
-  - `--trust-static`: Skip the SMT solver on uncached `static` clauses,
+  - `--trust-spec`: Skip the SMT solver on uncached `spec` clauses,
     assume them for this build, and print the skipped obligations.
   - `--replay`: With `--verify`, ignore recorded `zena-proofs.json` files
     and re-run the solver to confirm dependency proofs and allow
@@ -478,19 +478,19 @@ Subcommands (`./target/release/zena <subcommand>`):
   `path:line:column: message [rule]`, exiting 1 when there are findings;
   `--fix` rewrites the files, keeping each fix the type checker accepts.
   `--list-rules` prints the rules.
-- **`check [--verify[=strict]] [--trust-static] [--replay] [--verbose] [paths...]`**:
+- **`check [--verify[=strict]] [--trust-spec] [--replay] [--verbose] [paths...]`**:
   Type-check `.zena` files and directories, or with no paths the package
   the command is run in (its public libraries and what they import),
   without emitting WebAssembly. `-t` picks the target and `--time` prints
-  phase timings. When the checked program contains `static` contract
+  phase timings. When the checked program contains `spec` contract
   clauses, enforces them (trusting valid `zena-proofs.json` records, or
-  skipping them with `--trust-static` and printing the skipped list).
-- **`check --verify[=strict] [--trust-static] [--replay] [--verbose] [paths...]`**:
+  skipping them with `--trust-spec` and printing the skipped list).
+- **`check --verify[=strict] [--trust-spec] [--replay] [--verbose] [paths...]`**:
   Also ask the static verifier (`packages/verifier`) whether the `ensures`
   and `invariant` clauses of the functions written in `.zena` files can
   fail: every function of the named files and directories, or with no
   paths the package the command is run in, from its public API. When
-  verifying a package without `--trust-static` and with 0 faults, writes
+  verifying a package without `--trust-spec` and with 0 faults, writes
   proved verdicts keyed by source and semantic hash to `zena-proofs.json`
   beside `zena-package.json`. A clause it shows to fail prints as
   `path:line:column: message`, with the arguments that break it, and the
@@ -500,7 +500,7 @@ Subcommands (`./target/release/zena <subcommand>`):
   `--verify=strict` (or `"verify": "strict"` in `zena-package.json`), any
   unproved clause, explicit `as` refinement cast, or provable trap (raw
   array bounds, integer division by zero or overflow) is a fault.
-  `--trust-static` skips the solver on uncached `static` clauses and
+  `--trust-spec` skips the solver on uncached `spec` clauses and
   prints them; `--replay` ignores recorded `zena-proofs.json` files and
   re-runs the solver on dependencies to confirm them. A callee's
   `requires` is asked about at each call of it, and reported at the

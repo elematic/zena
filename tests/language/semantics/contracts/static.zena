@@ -1,6 +1,6 @@
 // @mode: check
 
-// A `static` clause is a specification: type-checked in every build by
+// A `spec` clause is a specification: type-checked in every build by
 // the rules every clause follows, never checked at run time, and so
 // narrowing nothing.
 
@@ -10,32 +10,53 @@ function isSorted(items: FixedArray<i32>): boolean {
 
 function search(items: FixedArray<i32>, target: i32): i32
   requires (items.length > 0)
-  static requires (isSorted(items))
-  static ensures (result < 0 || items[result] == target)
+  spec requires (isSorted(items))
+  spec ensures (result < 0 || items[result] == target)
 {
   var total = 0;
-  for (let item in items) static invariant (total >= 0) {
+  for (let item in items) spec invariant (total >= 0) {
     total += item;
   }
   return 0;
 }
 
-function notBoolean(n: i32): i32 static requires (n + 1) { // @error: Condition must be a boolean type, got 'i32'.
+function notBoolean(n: i32): i32 spec requires (n + 1) { // @error: Condition must be a boolean type, got 'i32'.
   return n;
 }
 
-function unknownName(n: i32): i32 static ensures (result == expected) { // @error: Variable 'expected' not found.
+function unknownName(n: i32): i32 spec ensures (result == expected) { // @error: Variable 'expected' not found.
   return n;
 }
 
 function assigns(n: i32): i32 {
   var i = 0;
-  while (i < n) static invariant ((i = i + 1) > 0) { // @error: A 'invariant' condition cannot assign.
+  while (i < n) spec invariant ((i = i + 1) > 0) { // @error: A 'invariant' condition cannot assign.
     i += 1;
   }
   return i;
 }
 
-function marked(text: String | null): i32 static requires (text != null) {
+function marked(text: String | null): i32 spec requires (text != null) {
   return text.length; // @error: Object may be null when accessing 'length'.
+}
+
+// `spec` is contextual and remains a valid identifier everywhere else.
+final class SpecFieldHolder {
+  spec: i32;
+  new(this.spec);
+}
+
+final class SpecMethodHolder {
+  value: i32;
+  new(this.value);
+  spec(x: i32): i32 {
+    return this.value + x;
+  }
+}
+
+function usesSpecName(spec: i32): i32 {
+  var local = spec;
+  let fieldHolder = new SpecFieldHolder(local);
+  let methodHolder = new SpecMethodHolder(fieldHolder.spec);
+  return methodHolder.spec(local);
 }

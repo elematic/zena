@@ -517,8 +517,8 @@ export abstract class Tank {
   var level: i32 = 0;
 
   abstract fill(amount: i32): i32
-    static requires (amount > 0)
-    static ensures (result == this.level);
+    spec requires (amount > 0)
+    spec ensures (result == this.level);
 }
 
 export class Square implements Shape {
@@ -1138,7 +1138,7 @@ function blocksNaming(body: IrBody, name: String) {
   return blocks;
 }
 
-/** `check`'s kind and mode, as `requires static`. */
+/** `check`'s kind and mode, as `requires spec`. */
 /** The clauses `body` checks, in order, by the messages their failures report. */
 function clauseMessages(body: IrBody) {
   var line = '';
@@ -1154,7 +1154,7 @@ function describe(check: IrClauseCheck) {
   let mode = match (check.clause.mode) {
     case ContractMode.Checked: 'checked'
     case ContractMode.Debug: 'debug'
-    case ContractMode.Static: 'static'
+    case ContractMode.Spec: 'spec'
   };
   return `${kind} ${mode}`;
 }
@@ -1308,7 +1308,7 @@ export function run(): i32 {
     equal(clauseBranches, 2);
   });
 
-  test('records every clause as a check, static and debug ones included', async () => {
+  test('records every clause as a check, spec and debug ones included', async () => {
     let collector = await lowered(`
 function never(n: i32): boolean {
   return n != n;
@@ -1316,11 +1316,11 @@ function never(n: i32): boolean {
 export function first(items: FixedArray<i32>, n: i32): i32
   requires (items.length > 0)
   debug requires (n >= 0)
-  static requires (never(items.length))
-  static ensures (result == old(items[0]))
+  spec requires (never(items.length))
+  spec ensures (result == old(items[0]))
 {
   var i = 0;
-  while (i < n) static invariant (i <= n) {
+  while (i < n) spec invariant (i <= n) {
     i += 1;
   }
   return items[0];
@@ -1339,9 +1339,9 @@ export function run(): i32 {
     equal(described.length, 5);
     equal(described[0], 'requires checked');
     equal(described[1], 'requires debug');
-    equal(described[2], 'requires static');
-    equal(described[3], 'invariant static');
-    equal(described[4], 'ensures static');
+    equal(described[2], 'requires spec');
+    equal(described[3], 'invariant spec');
+    equal(described[4], 'ensures spec');
     // The invariant is checked at the loop's header, which carries `i`;
     // the `ensures` in the block every return reaches, which carries
     // `result`.
@@ -1372,11 +1372,11 @@ export function run(): i32 {
         'ensures (result >= 0 && this.sides > 0) does not hold', scaledChecks);
     let reads = joined(interfaceCallsOf(scaled));
     equal(reads, 'call Shape.get#sides', reads);
-    // An abstract method's `static` clauses, in the verifier's compile.
+    // An abstract method's `spec` clauses, in the verifier's compile.
     let fill = collector.onlyMethod('fill');
     let fillChecks = clauseMessages(fill);
-    equal(fillChecks, 'static requires (amount > 0) does not hold; ' +
-        'static ensures (result == this.level) does not hold', fillChecks);
+    equal(fillChecks, 'spec requires (amount > 0) does not hold; ' +
+        'spec ensures (result == this.level) does not hold', fillChecks);
     for (let body in [scaled, fill]) {
       for (let check in sourcesOf(body).clauses) {
         expectCheckShape(body, check);
@@ -1396,8 +1396,8 @@ export function run(): i32 {
     // An abstract method's.
     let fill = collector.clausesOf('fill');
     let fillChecks = clauseMessages(fill);
-    equal(fillChecks, 'static requires (amount > 0) does not hold; ' +
-        'static ensures (result == this.level) does not hold', fillChecks);
+    equal(fillChecks, 'spec requires (amount > 0) does not hold; ' +
+        'spec ensures (result == this.level) does not hold', fillChecks);
     for (let body in [scaled, fill]) {
       let clauses = sourcesOf(body).clauses;
       for (let check in clauses) {
@@ -1495,7 +1495,7 @@ export function run(): f64 {
     let collector = await lowered(`
 class Positive {
   n: i32;
-  new(this.n) static requires (n > 0);
+  new(this.n) spec requires (n > 0);
 }
 class Forwarded extends Positive {}
 class Further extends Forwarded {}
@@ -1614,8 +1614,8 @@ export function run(): i32 {
 export function sum(n: i32): i32 {
   var total = 0;
   for (var i = 0; i < n; i += 1)
-    static invariant (i >= 0)
-    static invariant (total >= 0)
+    spec invariant (i >= 0)
+    spec invariant (total >= 0)
   {
     if (i == 2) {
       continue;
@@ -1643,7 +1643,7 @@ export function run(): i32 {
     isTrue(carries(body, header, 'total'), 'the header carries `total`');
   });
 
-  test("lowers a library's static clauses through a compile session", async () => {
+  test("lowers a library's spec clauses through a compile session", async () => {
     let entry = 'packages/compiler/test-files/verification-static.zena';
     let session = await openCompileSession({entry, outPath: '', target: 'core', stdlibRoot});
     if (session == null) {
@@ -1658,11 +1658,11 @@ export function run(): i32 {
       }
     }
     equal(described.length, 5);
-    equal(described[0], 'half requires static');
-    equal(described[1], 'root requires static');
-    equal(described[2], 'root ensures static');
-    equal(described[3], 'shortest requires static');
-    equal(described[4], 'shortest invariant static');
+    equal(described[0], 'half requires spec');
+    equal(described[1], 'root requires spec');
+    equal(described[2], 'root ensures spec');
+    equal(described[3], 'shortest requires spec');
+    equal(described[4], 'shortest invariant spec');
   });
 
   test("hands over a generator's body before the split", async () => {
@@ -1938,13 +1938,13 @@ export function neverCalled(): i32 {
     isTrue(errors[0].message.contains('missing'), errors[0].message);
   });
 
-  test('reaches a function only a static clause calls', async () => {
+  test('reaches a function only a spec clause calls', async () => {
     let collector = await lowered(`
 function isPositive(x: i32): boolean {
   return x > 0;
 }
 export function twice(n: i32): i32
-  static requires (isPositive(n))
+  spec requires (isPositive(n))
 {
   return n * 2;
 }
@@ -2451,7 +2451,7 @@ export class Doubled extends Meter {
 }
 
 export abstract class Gauge {
-  abstract level(): i32 static ensures (result >= 0);
+  abstract level(): i32 spec ensures (result >= 0);
 }
 
 export class Tank extends Gauge {

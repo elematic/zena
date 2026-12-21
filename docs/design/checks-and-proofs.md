@@ -20,7 +20,7 @@ Each topic has one authoritative design document:
 | [value-analysis.md](./value-analysis.md)                   | Specified flow rules, optimizing value analysis pass, prototype rules & measurements |
 | [class-invariants.md](./class-invariants.md)               | Constructor facts, immutable invariants, mutable `#`-private invariants              |
 | [pure-functions.md](./pure-functions.md)                   | Purity inference and cross-package `readonly` declarations                           |
-| [verifier.md](./verifier.md)                               | SMT verification conditions, obligations, assumptions, `static assert`, caching      |
+| [verifier.md](./verifier.md)                               | SMT verification conditions, obligations, assumptions, `spec assert`, caching        |
 | [library-proofs.md](./library-proofs.md)                   | Open ZIR, open-world library verification, source-hashed published proof records     |
 | [ir.md](./ir.md) & [template-zir.md](./template-zir.md)    | ZIR representation, lowering pipeline, optimization, post-optimize layout            |
 | [verification-background.md](./verification-background.md) | Survey of other languages (Ada/SPARK, Wuffs, Dafny, Flux, Go, Rust) and reading list |
@@ -82,7 +82,7 @@ a useful map for Zena:
 | Stone    | Valid, checkable code                                   | Type checker                        |
 | Bronze   | Definite initialization, move and `await` safety        | Type checker + open-ZIR flow checks |
 | Silver   | No run-time errors (bounds, overflow, contracts, casts) | Value analysis + `--verify=strict`  |
-| Gold     | Key functional properties ("the result is sorted")      | `static` clauses + SMT solver       |
+| Gold     | Key functional properties ("the result is sorted")      | `spec` clauses + SMT solver         |
 | Platinum | Full functional specification                           | Proof-only lemmas + SMT solver      |
 
 ## Shared terms
@@ -163,7 +163,7 @@ with no strict/non-strict language dialect split between packages:
    ```
 
 5. **Solver-enforced functional correctness (`static`, SPARK Gold).**
-   Add `static` clauses, `static assert` and lemmas where key
+   Add `spec` clauses, `spec assert` and lemmas where key
    properties must never regress. Proofs are cached locally and
    shipped in package proof records so downstream consumers do not pay
    to re-prove them.
@@ -174,19 +174,19 @@ with no strict/non-strict language dialect split between packages:
 
 Each mechanism has one clear role:
 
-| Situation                       | Mechanism                                                      | Run-time check / error                                   |
-| :------------------------------ | :------------------------------------------------------------- | :------------------------------------------------------- |
-| Expected, recoverable failure   | `inline (true, T) \| (false, _)`, `Option<T>`, `Result<T, E>`  | None (handled via return type)                           |
-| Caller precondition (bug)       | Unmarked `requires` (default for public APIs)                  | Checked in callee (`ContractError`); elided when proved  |
-| Validated value travelling wide | Refinement type (`type R = T where (P)` / `distinct type`)     | Explicit `as` cast unless proved by specified flow rules |
-| Mandatory proof / spec property | `static` clause (`requires`, `ensures`, `invariant`, `assert`) | Never run; proved by rules or SMT solver                 |
+| Situation                       | Mechanism                                                     | Run-time check / error                                   |
+| :------------------------------ | :------------------------------------------------------------ | :------------------------------------------------------- |
+| Expected, recoverable failure   | `inline (true, T) \| (false, _)`, `Option<T>`, `Result<T, E>` | None (handled via return type)                           |
+| Caller precondition (bug)       | Unmarked `requires` (default for public APIs)                 | Checked in callee (`ContractError`); elided when proved  |
+| Validated value travelling wide | Refinement type (`type R = T where (P)` / `distinct type`)    | Explicit `as` cast unless proved by specified flow rules |
+| Mandatory proof / spec property | `spec` clause (`requires`, `ensures`, `invariant`, `assert`)  | Never run; proved by rules or SMT solver                 |
 
 - **No silent refinement checks:** Base values are accepted at
   refinement types without `as` only when the small specified set of
   local flow rules proves the predicate
   ([value-analysis.md](./value-analysis.md)). Otherwise the compiler
   reports an error, resolved by a guard, a solver-proved
-  `static assert`, or an explicit `as` cast.
+  `spec assert`, or an explicit `as` cast.
 - **Structural `where` versus `distinct` domains:** Plain `where`
   refinements are structural (`Positive` passes to `NonNegative`;
   `PositiveEven` passes to both `Positive` and `Even`). Domain
@@ -196,7 +196,7 @@ Each mechanism has one clear role:
   its assignable type to the base while flow rules track the initial
   fact (`let` and `distinct` stay narrowed).
 - **Bridge from solver back to flow rules:** A solver-proved
-  `static assert` supplies its condition as a fact to the specified
+  `spec assert` supplies its condition as a fact to the specified
   flow rules below it, letting complex arithmetic satisfy refinement
   types without an `as` cast.
 
@@ -204,10 +204,10 @@ Each mechanism has one clear role:
 
 | Kind of claim                                   | Fixed rules prove it     | Fixed rules do not                                                                                |
 | :---------------------------------------------- | :----------------------- | :------------------------------------------------------------------------------------------------ |
-| A plain value where a refinement type is wanted | Accepted, with no check  | Compile error; resolve with a guard, a `static assert` or an explicit `as` cast                   |
+| A plain value where a refinement type is wanted | Accepted, with no check  | Compile error; resolve with a guard, a `spec assert` or an explicit `as` cast                     |
 | An explicit `as` cast to a refinement type      | Its check can be removed | Run-time check stays (rejected only under `--verify=strict`)                                      |
 | An unmarked or `debug` clause                   | Its check can be removed | Run-time check stays (rejected only under `--verify=strict`, or if solver finds a counterexample) |
-| A `static` clause (including `static assert`)   | Accepted                 | Solver must prove it (or match a cached/recorded proof); otherwise build fails                    |
+| A `spec` clause (including `spec assert`)       | Accepted                 | Solver must prove it (or match a cached/recorded proof); otherwise build fails                    |
 
 ## Commands
 
@@ -215,21 +215,21 @@ Two commands and three flags cover checking, building, verification
 and rapid iteration over one pipeline and one cache (`zena verify`
 becomes `zena check --verify`):
 
-|                          | `zena check`                                   | `zena check --verify`          | `zena build`                                   | `zena build --verify`        | `... --trust-static`                |
-| :----------------------- | :--------------------------------------------- | :----------------------------- | :--------------------------------------------- | :--------------------------- | :---------------------------------- |
-| What is compiled         | One package, from its public API               | The same                       | One program, from its entry                    | The same                     | Same as the base command            |
-| Code no program reaches  | Included, generics at stand-in types           | Included                       | Left out                                       | Left out                     | Same as the base command            |
-| Types and value analysis | Yes                                            | Yes                            | Yes                                            | Yes                          | Yes                                 |
-| What the solver is asked | `static` clauses with no cached/recorded proof | Every clause and cast          | `static` clauses with no cached/recorded proof | Every clause the program has | Nothing (prints unproved `static`s) |
-| What comes out           | Errors                                         | Errors, a report, proof record | A module                                       | A module with fewer checks   | Fast errors or module               |
-| Fails when               | A build of this code would fail                | Also when a clause is broken   | A `static` clause is not proved                | Also when a clause is broken | Type or flow-rule errors only       |
+|                          | `zena check`                                 | `zena check --verify`          | `zena build`                                 | `zena build --verify`        | `... --trust-spec`                |
+| :----------------------- | :------------------------------------------- | :----------------------------- | :------------------------------------------- | :--------------------------- | :-------------------------------- |
+| What is compiled         | One package, from its public API             | The same                       | One program, from its entry                  | The same                     | Same as the base command          |
+| Code no program reaches  | Included, generics at stand-in types         | Included                       | Left out                                     | Left out                     | Same as the base command          |
+| Types and value analysis | Yes                                          | Yes                            | Yes                                          | Yes                          | Yes                               |
+| What the solver is asked | `spec` clauses with no cached/recorded proof | Every clause and cast          | `spec` clauses with no cached/recorded proof | Every clause the program has | Nothing (prints unproved `spec`s) |
+| What comes out           | Errors                                       | Errors, a report, proof record | A module                                     | A module with fewer checks   | Fast errors or module             |
+| Fails when               | A build of this code would fail              | Also when a clause is broken   | A `spec` clause is not proved                | Also when a clause is broken | Type or flow-rule errors only     |
 
 - **`--verify=strict`** (flag or manifest policy) tightens `--verify`
   into the Silver zero-runtime-error gate.
 - **`--verify --replay`** ignores shipped dependency proof records and
   re-runs the solver on them to confirm.
-- **`--trust-static`** (name open) skips the solver on uncached
-  `static` clauses during local edit loops (like Dafny's
+- **`--trust-spec`** skips the solver on uncached
+  `spec` clauses during local edit loops (like Dafny's
   `--no-verify` [Dafny reference][dafny-build]) and prints skipped
   obligations.
 - Verification is never tied to `-O` optimization levels
@@ -245,13 +245,13 @@ bodies.
 
 - **Public preconditions default to unmarked `requires`**, costing
   unverified consumers zero casts and zero solver runs. Public
-  `static requires` is reserved for expensive or unrunnable
+  `spec requires` is reserved for expensive or unrunnable
   conditions; for runnable ones in the supported set, writing `if (C)`
   always satisfies the clause without the solver
   ([value-analysis.md](./value-analysis.md#guards-and-the-conditions-they-meet)).
 - **Cross-package purity requires `readonly` in signatures:** Purity
   inference stays within one package; functions called from another
-  package's `static` clauses declare `readonly`
+  package's `spec` clauses declare `readonly`
   ([pure-functions.md](./pure-functions.md)).
 - **Local cache versus published proof records:** The local compile
   cache keys verdicts on ZIR, read bodies, compiler version and solver
@@ -261,7 +261,7 @@ bodies.
   to re-run the solver across dependencies
   ([library-proofs.md](./library-proofs.md)).
 - **Dependency check removal:** Builds trust recorded proofs for
-  `static` clauses, and by default do **not** strip run-time checks
+  `spec` clauses, and by default do **not** strip run-time checks
   based on a dependency's recorded proof alone; diagnostics can report
   when verifying dependencies would allow removing additional checks.
 
@@ -308,24 +308,24 @@ documents from what is **Proposed** or **Open**:
 | Final struct layouts and vtable slots are assigned in Layout after Optimize       | Decided ([ir.md](./ir.md) §10.2)                                    |
 | Pre-reachability IR is called open ZIR (keeping template ZIR for generic copying) | Proposed                                                            |
 | Narrowing stays in `flow.zena`; open ZIR owns the real CFG (no skeleton)          | Proposed                                                            |
-| Cross-package `static` callers require `readonly` in signatures (no body peeking) | Proposed                                                            |
+| Cross-package `spec` callers require `readonly` in signatures (no body peeking)   | Implemented                                                         |
 | `pop()` on an empty array is a failed precondition                                | Proposed                                                            |
 | Generic inference takes the base type when arguments mix refinement and base      | Proposed                                                            |
 | Explicit refinement checks everywhere (no silent checks, no `strict` dialect)     | Proposed                                                            |
 | Small specified flow-rule set for refinements; full value analysis optimizes      | Proposed                                                            |
 | Plain refinements are structural; `distinct type` adds a nominal barrier          | Proposed                                                            |
 | Unannotated `var` widens structural refinements to base; flow tracks the fact     | Proposed (`let` and `distinct` stay narrowed)                       |
-| Solver-proved `static assert` supplies facts to flow rules and value analysis     | Proposed                                                            |
+| Solver-proved `spec assert` supplies facts to flow rules and value analysis       | Implemented                                                         |
 | Published proof records key on source/semantic hashes, toolchain as metadata      | Proposed                                                            |
-| A build trusts a proof record that ships with a package for `static` clauses      | Proposed                                                            |
+| A build trusts a proof record that ships with a package for `spec` clauses        | Implemented                                                         |
 | A build does not remove checks from a dependency's recorded proof by default      | Proposed; report optimization opportunity                           |
-| Public preconditions default to unmarked `requires`; `static` only when needed    | Proposed                                                            |
-| A guard matching a runnable `static requires` always satisfies it                 | Proposed; the set of conditions is not written                      |
-| Narrower guards are not promised for `static requires`                            | Proposed; check removal for narrower guards may only grow           |
-| `zena check` asks the solver about `static` clauses, as a build does              | Proposed                                                            |
+| Public preconditions default to unmarked `requires`; `spec` only when needed      | Proposed                                                            |
+| A guard matching a runnable `spec requires` always satisfies it                   | Proposed; the set of conditions is not written                      |
+| Narrower guards are not promised for `spec requires`                              | Proposed; check removal for narrower guards may only grow           |
+| `zena check` asks the solver about `spec` clauses, as a build does                | Implemented                                                         |
 | `--verify` on `zena check` and `zena build`; no separate `zena verify`            | Proposed                                                            |
 | Strict verification gate (`--verify=strict`, SPARK Silver) bans unproved checks   | Proposed; escape hatches deferred until needed                      |
-| Fast development flag (`--trust-static` / `--no-verify`) skips solver             | Proposed; flag name is open                                         |
+| Fast development flag (`--trust-spec`) skips solver                               | Implemented                                                         |
 | Expected failures use `Result`/`Option`/tuples; `requires` throws `ContractError` | Proposed                                                            |
 | Plain entry guards are optimized after inlining, never treated as contracts       | Proposed                                                            |
 | Mutable class invariants over `#` private fields                                  | Proposed ([class-invariants.md](./class-invariants.md))             |

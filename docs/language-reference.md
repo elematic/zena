@@ -2044,7 +2044,7 @@ interface Shape {
 }
 ```
 
-A `declare` method may have only `static` clauses: its body is the
+A `declare` method may have only `spec` clauses: its body is the
 host's, so nothing would run the others.
 
 A method that overrides another, or implements an interface's method,
@@ -2079,7 +2079,7 @@ and the override takes the clauses on:
 
 ```zena
 interface Sized {
-  size(): i32 static ensures (result >= 0);
+  size(): i32 spec ensures (result >= 0);
 }
 
 class Plain {
@@ -2119,7 +2119,7 @@ variable a `for` loop declares, and not the variable of a `for`-in loop.
 #### Class invariants: `invariant`
 
 A class or case class can declare `invariant (cond);`, `debug invariant (cond);`,
-or `static invariant (cond);` as members. Extension classes and mixins cannot
+or `spec invariant (cond);` as members. Extension classes and mixins cannot
 declare invariants.
 
 ```zena
@@ -2163,7 +2163,7 @@ The compiler classifies each declared invariant by what it reads:
   Read-only methods, getters, and `#`-private helpers incur no checks.
 
 `debug invariant` is checked only in debug and test builds and is not assumed
-in release builds. `static invariant` is verified statically and never emitted
+in release builds. `spec invariant` is verified statically and never emitted
 at run time.
 
 #### Postconditions: `ensures`
@@ -2197,7 +2197,7 @@ body went on to change, and `old(this.items.length)` is the earlier
 length. `e` is evaluated on entry, before the body and not where it is
 written, so it may only read: an `e` that assigns a variable outside
 itself, writes to an object or calls something that does is an error,
-by the rule a [`static`](#clauses-that-are-proved-not-run-static)
+by the rule a [`spec`](#clauses-that-are-proved-not-run-spec)
 condition follows.
 
 A postcondition is checked on every way of returning, and after any
@@ -2265,28 +2265,27 @@ The compiler type-checks a `debug` clause in every build. A
 `debug requires` narrows nothing in the body, since the body may run
 without the check.
 
-#### Clauses that are proved, not run: `static`
+#### Clauses that are proved, not run: `spec`
 
-A clause marked `static` is one the compiler is to prove at compile
+A clause marked `spec` is one the compiler proves at compile
 time instead of checking at run time. It is for a condition that is
-meant to be proved rather than run, or that could not run at all. The
-compiler does not prove anything yet: today a `static` clause is
-type-checked in every build and never checked, and a `static` clause
-the compiler cannot prove will become an error once it can prove some.
+meant to be proved rather than run, or that could not run at all. A `spec`
+clause is type-checked in every build and never checked at run time, and a
+`spec` clause that cannot be proved is a verification fault.
 
 ```zena
 function search(items: FixedArray<i32>, target: i32): i32
   requires (items.length > 0)
-  static requires (isSorted(items))
-  static ensures (result < 0 || items[result] == target)
+  spec requires (isSorted(items))
+  spec ensures (result < 0 || items[result] == target)
 { ... }
 ```
 
 Its names must resolve and its condition must be a boolean, like any
 clause's, so it cannot rot. It narrows nothing. A clause takes one
-modifier: `debug` or `static`.
+modifier: `debug` or `spec`.
 
-A `static` condition is never run, so it cannot be what changes the
+A `spec` condition is never run, so it cannot be what changes the
 program's state. It may read anything, fields and module variables
 that can change included, and call any function that only reads. It is
 an error for it to assign a variable outside itself, write to an object
@@ -2301,15 +2300,15 @@ function positive(n: i32): boolean {
   return n > 0;
 }
 
-function keep(n: i32): i32 static requires (positive(n)) { ... }
-// error: A 'static requires' condition cannot have effects: it calls
+function keep(n: i32): i32 spec requires (positive(n)) { ... }
+// error: A 'spec requires' condition cannot have effects: it calls
 // 'positive', which assigns the module variable 'calls'.
 ```
 
 The compiler follows the bodies of functions within the same package to
 decide this. Across a package boundary, it does not peek into dependency
 bodies: a public function or method in another package called from a
-`static` clause, `old(...)`, or a `readonly` body must declare `readonly`
+`spec` clause, `old(...)`, or a `readonly` body must declare `readonly`
 in its signature (or be covered by Zena's built-in read-only rules:
 non-`mutating` getters, `operator ==`, `hashCode`, `@intrinsic` functions,
 and `String` / primitive methods). It cannot follow a call of a function
@@ -2332,12 +2331,12 @@ a slice by a range and `contentEquals` change nothing. `Map` and `Set`
 make no such promise: a map may count its lookups, or compute and keep
 a value in one. Their classes do: the lookups of `HashMap`,
 `OrderedMap`, `HashSet` and `OrderedHashSet` are declared `readonly`.
-So `ages.has('a')` is allowed in a `static` condition for
+So `ages.has('a')` is allowed in a `spec` condition for
 `ages: HashMap<String, i32>`, and for `ages: Map<String, i32>` it is an
 error:
 
 ```
-A 'static requires' condition cannot have effects: it calls 'has'
+A 'spec requires' condition cannot have effects: it calls 'has'
 through the interface 'Map', which does not declare 'has' 'readonly'.
 ```
 
@@ -2352,7 +2351,7 @@ interface Lookups<K, V> extends Map<K, V> {
 }
 
 function oldest(ages: Lookups<String, i32>): i32
-  static requires (ages.has('a'))
+  spec requires (ages.has('a'))
 { ... }
 ```
 
@@ -2374,7 +2373,7 @@ the same three forms as other clauses:
   narrows types for subsequent code just as an unmarked `requires` does.
 - `debug assert (c);` is checked in test and debug (`-g`) builds and left
   out of release builds; it does not narrow types.
-- `static assert (c);` emits no run-time check in any build, requires a
+- `spec assert (c);` emits no run-time check in any build, requires a
   read-only condition, and is proved by the static verifier (`zena check
 --verify`). Once proved, its condition is assumed by the verifier and
   by value analysis for subsequent code, allowing complex arithmetic
@@ -2383,9 +2382,9 @@ the same three forms as other clauses:
 ```zena
 function midpoint(lo: i32, hi: i32): i32
   requires (0 <= lo && lo <= hi)
-  static ensures (lo <= result && result <= hi)
+  spec ensures (lo <= result && result <= hi)
 {
-  static assert (hi - lo >= 0);
+  spec assert (hi - lo >= 0);
   return lo + div(hi - lo, 2);
 }
 ```
@@ -2393,13 +2392,13 @@ function midpoint(lo: i32, hi: i32): i32
 Like other contract conditions, an `assert` condition must have type
 `boolean` and cannot contain an assignment or `await`.
 
-`requires`, `ensures`, `invariant`, `assert` and `debug` are contextual
-keywords and stay available as identifiers (a bare `assert` starts an
-assertion statement only when followed by a single parenthesized
+`requires`, `ensures`, `invariant`, `assert`, `debug` and `spec` are
+contextual keywords and stay available as identifiers (a bare `assert`
+starts an assertion statement only when followed by a single parenthesized
 expression and `;`, so `let assert = ...`, `solver.assert(...)`,
-`assert()`, and `assert(a, b);` remain ordinary names and calls);
-`static` is a keyword, and means a clause's modifier only directly before
-`requires`, `ensures`, `invariant`, or `assert`. See
+`assert()`, and `assert(a, b);` remain ordinary names and calls; `spec`
+acts as a clause modifier only directly before `requires`, `ensures`,
+`invariant`, or `assert`). See
 `docs/design/contracts.md` and `docs/design/verifier.md`.
 
 ### `readonly` and `mutating`
@@ -2463,7 +2462,7 @@ readonly function counted(n: i32): i32 {
 }
 ```
 
-The rule is the one for a `static` condition under
+The rule is the one for a `spec` condition under
 [Contracts](#contracts): the body may read anything, may build and fill
 objects of its own, and may call what changes nothing.
 
@@ -2482,7 +2481,7 @@ the inherited method says `readonly`.
 
 A getter is not checked yet: one without `mutating` that assigns a
 field compiles today. The compiler does take an interface at its word
-for one: where a `static` condition reads a getter through an
+for one: where a `spec` condition reads a getter through an
 interface, the read changes nothing. See
 `docs/design/pure-functions.md`.
 

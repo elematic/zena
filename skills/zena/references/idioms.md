@@ -299,9 +299,9 @@ export function main(): i32 {
 Rules that the examples do not show:
 
 - Only an unmarked `requires` narrows types in the body. `debug requires`
-  and `static requires` do not, since a build may leave them out.
-- A `static` clause is type-checked and never run. Its condition must not
-  change anything. The compiler does not prove it yet.
+  and `spec requires` do not, since a build may leave them out.
+- A `spec` clause is type-checked and never run. Its condition must not
+  change anything, and it is proved statically.
 - A constructor's `requires` names the parameters, also for a `this.x`
   parameter: `new(this.step) requires (step > 0);`.
 - A function with an `ensures` clause cannot use `tail return`.

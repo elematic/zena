@@ -2641,11 +2641,11 @@ export let tests = suite('zir backend', () => {
           requires (n >= 0)
           debug requires (n % 2 == 0)
           debug ensures (result * 2 == n)
-          static requires (n < 1000)
-          static ensures (result <= n)
+          spec requires (n < 1000)
+          spec ensures (result <= n)
         {
           var i = 0;
-          while (i < n) invariant (i >= 0) debug invariant (i <= n) static invariant (i < 1000) {
+          while (i < n) invariant (i >= 0) debug invariant (i <= n) spec invariant (i < 1000) {
             i += 2;
           }
           return n >> 1;
@@ -2654,19 +2654,19 @@ export let tests = suite('zir backend', () => {
     `;
     let without = await compileWithZirStdlibAt(source, 1, false);
     assertFunctionUsesTimes(without, '$half', 'contractFailed', 2,
-        'the two unmarked clauses, and none of the `debug` or `static` ones');
+        'the two unmarked clauses, and none of the `debug` or `spec` ones');
 
     let withDebug = await compileWithZirStdlibAt(source, 1, true);
     assertFunctionUsesTimes(withDebug, '$half', 'contractFailed', 5,
-        'every unmarked and `debug` clause is checked in a debug build, and no `static` one');
+        'every unmarked and `debug` clause is checked in a debug build, and no `spec` one');
   });
 
-  test('assert, debug assert, and static assert lower according to contract mode', async (ctx) => {
+  test('assert, debug assert, and spec assert lower according to contract mode', async (ctx) => {
     let source = dedentRaw`
         function check(n: i32): i32 {
           assert (n >= 0);
           debug assert (n < 100);
-          static assert (n != 999);
+          spec assert (n != 999);
           return n;
         }
         export let main = (): i32 => check(5);
@@ -2677,7 +2677,7 @@ export let tests = suite('zir backend', () => {
 
     let withDebug = await compileWithZirStdlibAt(source, 1, true);
     assertFunctionUsesTimes(withDebug, '$check', 'contractFailed', 2,
-        'unmarked `assert` and `debug assert` emit runtime checks in a debug build, never `static assert`');
+        'unmarked `assert` and `debug assert` emit runtime checks in a debug build, never `spec assert`');
   });
 
   test('async gen and for await lower against tuple-union Option', async (ctx) => {
