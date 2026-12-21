@@ -1,0 +1,29 @@
+// @mode: run
+// @result: 4017
+// A module-level `var` that starts out holding a function expression is a
+// global like any other `var`: a function may assign it another function,
+// and calls read the current one. It used to be compiled as a function
+// binding, as a `let` holding a function is, so calling and assigning it
+// failed ("local or mutable callee").
+
+var calls = 0;
+var release: () => void = () => { calls = calls + 1; };
+var counter = () => 1;
+// A `let` stays a function binding. Its annotation keeps it an arrow.
+let fixed: (x: i32) => i32 = (x) => x * 2;
+
+function follow() {
+  release();
+  release = () => { calls = calls + 100; };
+  counter = () => 7;
+}
+
+export function main(): i32 {
+  follow();
+  release();
+  // Read as a value, it is the function it holds just then.
+  let current = release;
+  release = () => {};
+  current();
+  return calls * 10 + counter() + fixed(1000);
+}
