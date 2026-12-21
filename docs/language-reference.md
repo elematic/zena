@@ -3239,14 +3239,17 @@ dependent proof records.
 
 String literals support the following escape sequences:
 
-| Escape | Character       |
-| ------ | --------------- |
-| `\\`   | Backslash (`\`) |
-| `\n`   | Newline         |
-| `\r`   | Carriage return |
-| `\t`   | Tab             |
-| `\"`   | Double quote    |
-| `\'`   | Single quote    |
+| Escape   | Character                                                   |
+| -------- | ----------------------------------------------------------- |
+| `\\`     | Backslash (`\`)                                             |
+| `\n`     | Newline                                                     |
+| `\r`     | Carriage return                                             |
+| `\t`     | Tab                                                         |
+| `\"`     | Double quote                                                |
+| `\'`     | Single quote                                                |
+| `\0`     | Null character                                              |
+| `\uXXXX` | The UTF-16 code unit `XXXX` (four hex digits)               |
+| `\u{X…}` | The code point `X…` (one to six hex digits, up to `10FFFF`) |
 
 ```zena
 let message = 'Hello\nWorld'; // Contains a newline
@@ -3255,9 +3258,12 @@ let quote = 'She said "Hi"'; // Escaped double quotes
 let apostrophe = "it's"; // Escaped single quote
 ```
 
-**Note**: Unicode escape sequences (e.g., `\uXXXX`) are not currently supported.
-Since Zena source files are UTF-8, you can include Unicode characters directly
-in the string.
+A high surrogate escaped as `\uXXXX` and followed by an escaped low surrogate
+is the one code point the pair encodes (`'\uD83D\uDE00'` is `'😀'`, as is
+`'\u{1F600}'`); an unpaired surrogate becomes `U+FFFD`, since a `String` holds
+Unicode scalar values only. A malformed Unicode escape (`\u{110000}`, `\u12`)
+is kept as written, as an unknown escape is. Since Zena source files are UTF-8,
+you can also include Unicode characters directly in the string.
 
 ### Strings
 

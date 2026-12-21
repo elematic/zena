@@ -1262,7 +1262,8 @@ let text = `
 | `\'`     | Single quote               |
 | `\$`     | Dollar sign (in templates) |
 | `\xNN`   | Hex byte                   |
-| `\uNNNN` | Unicode code point         |
+| `\uNNNN` | UTF-16 code unit           |
+| `\u{N…}` | Unicode code point         |
 
 ### String Operations
 
