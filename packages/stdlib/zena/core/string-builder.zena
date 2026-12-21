@@ -36,6 +36,10 @@ export final class StringBuilder {
   var #totalLength: i32 = 0;
   var #encoding: Encoding = Encoding.WTF8;
 
+  spec invariant (this.#currentChunkLen >= 0);
+  spec invariant (0 <= this.#currentPos && this.#currentPos <= this.#currentChunkLen);
+  spec invariant (this.#totalLength >= 0);
+
   /**
    * Creates a new StringBuilder with the specified initial capacity.
    * @param capacity Initial capacity for the first chunk.
@@ -50,6 +54,15 @@ export final class StringBuilder {
   length: i32 {
     get {
       return this.#totalLength + this.#currentPos;
+    }
+  }
+
+  /**
+   * True when no bytes have been appended to this builder.
+   */
+  isEmpty: boolean {
+    get {
+      return this.#totalLength == 0 && this.#currentPos == 0;
     }
   }
 
@@ -77,10 +90,18 @@ export final class StringBuilder {
    * Ensures current chunk has space, or rotates chunks.
    * Returns the number of bytes that can be written to current chunk.
    */
-  #prepareWrite(minNeeded: i32 = 1): i32 {
+  #prepareWrite(minNeeded: i32 = 1): i32
+    spec requires (minNeeded > 0)
+    spec requires (0 <= this.#currentPos && this.#currentPos <= this.#currentChunkLen && this.#totalLength >= 0)
+    spec ensures (result > 0 && result == this.#currentChunkLen - this.#currentPos)
+    spec ensures (0 <= this.#currentPos && this.#currentPos <= this.#currentChunkLen && this.#totalLength >= 0)
+  {
     let chunkLen = this.#currentChunkLen;
     if (this.#currentPos >= chunkLen) {
       // Current chunk is full, push to list and allocate new one
+      if (chunkLen > 0x7FFFFFFF - this.#totalLength) {
+        throw new Error('StringBuilder maximum length exceeded');
+      }
       var chunks = this.#chunks;
       if (chunks == null) {
         chunks = new Array<ByteArray>();
@@ -90,7 +111,7 @@ export final class StringBuilder {
       this.#totalLength = this.#totalLength + chunkLen;
 
       // Grow strategy: at least double the size of the previous chunk
-      var newCapacity = chunkLen * 2;
+      var newCapacity = if (chunkLen > 0x3FFFFFFF) 0x7FFFFFFF else chunkLen * 2;
       if (newCapacity < minNeeded) {
         newCapacity = minNeeded;
       }
@@ -107,13 +128,13 @@ export final class StringBuilder {
    */
   append(s: String): StringBuilder {
     let len = s.length;
-    if (len == 0) {
+    if (len <= 0) {
       return this;
     }
 
     let pos = this.#currentPos;
     let chunkLen = this.#currentChunkLen;
-    if (pos + len <= chunkLen) {
+    if (len <= chunkLen - pos) {
       if (len == 1) {
         __byte_array_set(this.#currentChunk, pos, s.getByteAt(0));
       } else {
@@ -138,7 +159,7 @@ export final class StringBuilder {
 
     let pos = this.#currentPos;
     let chunkLen = this.#currentChunkLen;
-    if (pos + len <= chunkLen) {
+    if (len <= chunkLen - pos) {
       if (len == 1) {
         __byte_array_set(this.#currentChunk, pos, s.getByteAt(start));
       } else {
@@ -149,7 +170,7 @@ export final class StringBuilder {
     }
 
     if (pos == 0) {
-      var newCapacity = chunkLen * 2;
+      var newCapacity = if (chunkLen > 0x3FFFFFFF) 0x7FFFFFFF else chunkLen * 2;
       if (newCapacity < len) {
         newCapacity = len;
       }
@@ -162,8 +183,13 @@ export final class StringBuilder {
 
     // Slow path: string spans multiple chunks
     var offset = start;
-    while (offset < end) {
+    while (offset < end)
+      spec invariant (0 <= this.#currentPos && this.#currentPos <= this.#currentChunkLen && this.#totalLength >= 0)
+    {
       let remaining = end - offset;
+      if (remaining <= 0) {
+        break;
+      }
       let avail = this.#prepareWrite(remaining);
       let toCopy = if (remaining < avail) remaining else avail;
       s.copyBytesTo(this.#currentChunk, this.#currentPos, offset, toCopy);
@@ -177,21 +203,24 @@ export final class StringBuilder {
   /**
    * Appends bytes from a ByteArray range.
    */
-  #appendBytesFrom(source: ByteArray, start: i32, end: i32): StringBuilder {
+  #appendBytesFrom(source: ByteArray, start: i32, end: i32): StringBuilder
+    spec requires (0 <= this.#currentPos && this.#currentPos <= this.#currentChunkLen && this.#totalLength >= 0)
+    spec ensures (0 <= this.#currentPos && this.#currentPos <= this.#currentChunkLen && this.#totalLength >= 0)
+  {
     let len = end - start;
     if (len <= 0) {
       return this;
     }
     let pos = this.#currentPos;
     let chunkLen = this.#currentChunkLen;
-    if (pos + len <= chunkLen) {
+    if (len <= chunkLen - pos) {
       __byte_array_copy(this.#currentChunk, pos, source, start, len);
       this.#currentPos = pos + len;
       return this;
     }
 
     if (pos == 0) {
-      var newCapacity = chunkLen * 2;
+      var newCapacity = if (chunkLen > 0x3FFFFFFF) 0x7FFFFFFF else chunkLen * 2;
       if (newCapacity < len) {
         newCapacity = len;
       }
@@ -203,8 +232,13 @@ export final class StringBuilder {
     }
 
     var offset = start;
-    while (offset < end) {
+    while (offset < end)
+      spec invariant (0 <= this.#currentPos && this.#currentPos <= this.#currentChunkLen && this.#totalLength >= 0)
+    {
       let remaining = end - offset;
+      if (remaining <= 0) {
+        break;
+      }
       let avail = this.#prepareWrite(remaining);
       let toCopy = if (remaining < avail) remaining else avail;
       __byte_array_copy(
@@ -244,7 +278,7 @@ export final class StringBuilder {
   appendByte2(b0: i32, b1: i32): StringBuilder {
     let pos = this.#currentPos;
     let chunkLen = this.#currentChunkLen;
-    if (pos + 2 <= chunkLen) {
+    if (chunkLen - pos >= 2) {
       let chunk = this.#currentChunk;
       __byte_array_set(chunk, pos, b0);
       __byte_array_set(chunk, pos + 1, b1);
@@ -392,7 +426,9 @@ export final class StringBuilder {
   /**
    * Clears the builder.
    */
-  clear(): void {
+  clear(): void
+    spec ensures (this.#totalLength == 0 && this.#currentPos == 0)
+  {
     this.#chunks = null;
     if (this.#currentPos > 0) {
       this.#currentChunk = __byte_array_new(16);
@@ -408,6 +444,9 @@ export final class StringBuilder {
    * the array directly (zero-copy).
    */
   static fromString(s: String): StringBuilder {
+    if (s.length == 0) {
+      return new StringBuilder();
+    }
     let fullArr = s.getBackingArrayIfFull();
     if (fullArr != null) {
       let sb = new StringBuilder(0);

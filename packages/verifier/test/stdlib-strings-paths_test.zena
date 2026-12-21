@@ -1,0 +1,77 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {openCompileSession} from 'compiler/compile-file';
+import {Boundary, Verdict, Verifier} from 'zena-lang:verifier';
+
+async function verifyTargets(
+  entryFile: String,
+  matchPath: (path: String) => boolean
+): Future<Verifier> {
+  let path = `packages/verifier/test-files/${entryFile}`;
+  let session = await openCompileSession({
+    entry: '',
+    outPath: '',
+    target: 'core',
+    stdlibRoot: 'packages/stdlib/zena',
+  });
+  if (session == null) {
+    throw new Error('the compile session did not open');
+  }
+  let verifier = new Verifier(5000);
+  verifier.includes = matchPath;
+  let libraries = new GrowableArray<String>();
+  libraries.push(path);
+  let check = await session.compileLibrariesForVerification(libraries, verifier);
+  if (check == null) {
+    throw new Error(`${entryFile} did not compile for verification`);
+  }
+  verifier.boundary = new Boundary(check.program(), check.libraries);
+  return verifier;
+}
+
+function assertZeroFaults(verifier: Verifier, label: String) {
+  var proved = 0;
+  let faults = new GrowableArray<String>();
+  for (let r in verifier.results) {
+    if (r.verdict == Verdict.Proved) {
+      proved += 1;
+    }
+    if (r.isFault) {
+      faults.push(r.describe());
+    }
+  }
+  if (faults.length > 0) {
+    var msg = `${label}: ${faults.length} fault(s):`;
+    for (let f in faults) {
+      msg = `${msg}\n  - ${f}`;
+    }
+    isFalse(true, msg);
+  }
+  return proved;
+}
+
+export let tests = suite('Stdlib strings and paths verification', () => {
+  test('zena:path and template-typed path callers verify with zero faults', async () => {
+    let verifier = await verifyTargets(
+      'stdlib-strings-paths.zena',
+      (p) => p == 'packages/verifier/test-files/stdlib-strings-paths.zena' ||
+        p == 'zena:path' ||
+        p == 'zena:string'
+    );
+    let proved = assertZeroFaults(verifier, 'path+callers');
+    isTrue(proved >= 8, `expected at least 8 proved clauses, got ${proved}`);
+  });
+
+  test('StringReader, StringBuilder, StringTable, String, and template-match verify with zero faults', async () => {
+    let verifier = await verifyTargets(
+      'stdlib-strings-paths.zena',
+      (p) => p == 'zena:core/string-reader.zena' ||
+        p == 'zena:core/string-builder.zena' ||
+        p == 'zena:core/string-table.zena' ||
+        p == 'zena:core/template-match.zena' ||
+        p == 'zena:core/string.zena'
+    );
+    let proved = assertZeroFaults(verifier, 'core-strings');
+    isTrue(proved >= 20, `expected at least 20 proved clauses, got ${proved}`);
+  });
+});

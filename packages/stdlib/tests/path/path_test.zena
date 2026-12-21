@@ -2,10 +2,11 @@
 import {suite, test, TestContext} from 'zena:test';
 import {equal, notEqual, isTrue, isFalse, isNull, isNotNull, throws} from 'zena:assert';
 import {
-  separator, delimiter, isAbsolute, hasTrailingSlash, split, normalize,
-  dirname, basename, extname, withExtension, join, join2,
-  stripPrefix, isDescendant, relative, Path, AbsolutePath, RelativePath,
-  PathSegment, FilePath, DirectoryPath
+  separator, delimiter, isAbsolute, hasTrailingSlash, ensureTrailingSlash,
+  ensureAbsolute, split, normalize, dirname, basename, extname, withExtension,
+  join, join2, stripPrefix, isDescendant, relative, Path, AbsolutePath,
+  RelativePath, PathSegment, FilePath, DirectoryPath,
+  AbsolutePathString, TrailingSlashPath, RelativePathString, NonEmptyPathSegment
 } from 'zena:path';
 
 export let tests = suite('Path', () => {
@@ -458,6 +459,68 @@ export let tests = suite('Path', () => {
     let p2: Path = dp;
     equal(p1.basename(), 'file.txt');
     equal(p2.basename(), 'dir');
+  });
+
+  test('ensureTrailingSlash and ensureAbsolute return template literal types', (ctx) => {
+    let asTrailing = (p: TrailingSlashPath) => p;
+    let asAbs = (p: AbsolutePathString) => p;
+
+    equal(asTrailing(ensureTrailingSlash('/a/b')), '/a/b/');
+    equal(asTrailing(ensureTrailingSlash('/a/b/')), '/a/b/');
+    equal(asTrailing(ensureTrailingSlash('/')), '/');
+    equal(asTrailing(ensureTrailingSlash('')), '/');
+
+    equal(asAbs(ensureAbsolute('a/b')), '/a/b');
+    equal(asAbs(ensureAbsolute('/a/b')), '/a/b');
+    equal(asAbs(ensureAbsolute('/')), '/');
+    equal(asAbs(ensureAbsolute('')), '/');
+  });
+
+  test('template-typed path factories compose without casts', (ctx) => {
+    let asAbs = (p: AbsolutePathString) => p;
+    let asRel = (p: RelativePathString) => p;
+    let asSeg = (p: NonEmptyPathSegment) => p;
+
+    // String literal, template literal, concatenation, and narrowing all satisfy AbsolutePathString.
+    let fromLit = AbsolutePath.fromAbsolute('/usr/local/bin');
+    equal(fromLit.value, '/usr/local/bin');
+    equal(asAbs(fromLit.toAbsoluteString()), '/usr/local/bin');
+
+    let dir = 'hosts';
+    let fromTemplate = AbsolutePath.fromAbsolute(`/etc/${dir}`);
+    equal(fromTemplate.value, '/etc/hosts');
+
+    let fromConcat = AbsolutePath.fromAbsolute('/var/' + dir);
+    equal(fromConcat.value, '/var/hosts');
+
+    let raw = '/tmp/work';
+    if (raw.startsWith('/')) {
+      let fromNarrowed = AbsolutePath.fromAbsolute(raw);
+      equal(fromNarrowed.value, '/tmp/work');
+    } else {
+      isTrue(false);
+    }
+
+    let rawRel = 'src/main.zena';
+    if (rawRel is RelativePathString) {
+      let rel = RelativePath.fromRelative(rawRel);
+      equal(rel.value, 'src/main.zena');
+      equal(asRel(rel.toRelativeString()), 'src/main.zena');
+    } else {
+      isTrue(false);
+    }
+    isFalse('/abs' is RelativePathString);
+
+    let rawSeg = 'main.zena';
+    if (rawSeg is NonEmptyPathSegment) {
+      let seg = PathSegment.fromSegment(rawSeg);
+      equal(seg.value, 'main.zena');
+      equal(asSeg(seg.toSegmentString()), 'main.zena');
+    } else {
+      isTrue(false);
+    }
+    isFalse('' is NonEmptyPathSegment);
+    isFalse('a/b' is NonEmptyPathSegment);
   });
 });
 

@@ -85,8 +85,6 @@
  * ```
  */
 
-import { StringBuilder, StringReader } from 'zena:core';
-
 /**
  * The path segment separator ('/').
  */
@@ -98,9 +96,38 @@ export let separator = '/';
 export let delimiter = ':';
 
 /**
+ * A string guaranteed to start with `'/'`.
+ *
+ * Erased to `String` at runtime with zero wrapper cost. Template expressions
+ * and `+` concatenation (such as `'/usr/' + name` or `` `/${file}` ``)
+ * synthesize subtypes of `AbsolutePathString`, and `path.startsWith('/')`
+ * narrows `String` to it.
+ */
+export type AbsolutePathString = `/${String}`;
+
+/**
+ * A string guaranteed to end with `'/'`.
+ *
+ * Erased to `String` at runtime with zero wrapper cost.
+ */
+export type TrailingSlashPath = `${String}/`;
+
+/**
+ * A string guaranteed not to start with `'/'`.
+ */
+export type RelativePathString = String where (!self.startsWith('/'));
+
+/**
+ * A non-empty string containing no `'/'` path separator.
+ */
+export type NonEmptyPathSegment = String where (!self.isEmpty && !self.contains('/'));
+
+/**
  * Returns true if `path` is an absolute path (starts with '/').
  */
-export function isAbsolute(path: String): boolean {
+export readonly function isAbsolute(path: String): boolean
+  spec ensures (!result || path.length > 0)
+{
   return path.length > 0 && path.getByteAt(0) == 47;
 }
 
@@ -116,8 +143,48 @@ export function isAbsolute(path: String): boolean {
  * hasTrailingSlash('/a/b')  // false
  * ```
  */
-export function hasTrailingSlash(path: String): boolean {
+export readonly function hasTrailingSlash(path: String): boolean
+  spec ensures (!result || path.length > 1)
+{
   return path.length > 1 && path.getByteAt(path.length - 1) == 47;
+}
+
+/**
+ * Ensures `path` ends with a trailing `'/'` separator.
+ *
+ * Returns `path` unchanged when it already ends with `'/'`, otherwise appends
+ * `'/'`. The return type `TrailingSlashPath` (`` `${String}/` ``) is a subtype
+ * of `String` and proves the trailing slash at compile time with no cast.
+ *
+ * @example
+ * ```zena
+ * ensureTrailingSlash('/a/b')  // '/a/b/'
+ * ensureTrailingSlash('/a/b/') // '/a/b/'
+ * ensureTrailingSlash('/')     // '/'
+ * ensureTrailingSlash('')      // '/'
+ * ```
+ */
+export readonly function ensureTrailingSlash(path: String): TrailingSlashPath {
+  return if (path.endsWith('/')) path else `${path}/`;
+}
+
+/**
+ * Ensures `path` starts with a leading `'/'` separator.
+ *
+ * Returns `path` unchanged when it already starts with `'/'`, otherwise
+ * prepends `'/'`. The return type `AbsolutePathString` (`` `/${String}` ``)
+ * is a subtype of `String` and proves the leading slash at compile time with
+ * no cast.
+ *
+ * @example
+ * ```zena
+ * ensureAbsolute('a/b')  // '/a/b'
+ * ensureAbsolute('/a/b') // '/a/b'
+ * ensureAbsolute('')     // '/'
+ * ```
+ */
+export readonly function ensureAbsolute(path: String): AbsolutePathString {
+  return if (path.startsWith('/')) path else `/${path}`;
 }
 
 /**
@@ -130,26 +197,26 @@ export function hasTrailingSlash(path: String): boolean {
  * split('a//b')         // ['a', 'b']
  * ```
  */
-export function split(path: String): FixedArray<PathSegment> {
-  if (path.length == 0) {
+export readonly function split(path: String): FixedArray<PathSegment>
+  spec ensures (path.length != 0 || result.length == 0)
+{
+  let len = path.length;
+  if (len == 0) {
     return new FixedArray<PathSegment>(0, new PathSegment.unchecked(''));
   }
-
-  let reader = new StringReader(path);
 
   // Pass 1: count non-empty segments
   var count = 0;
   var segStart = 0;
-  while (!reader.isAtEnd) {
-    let pos = reader.position;
-    if (reader.advanceByte() == 47) {
+  for (let pos in 0..len) {
+    if (path.getByteAt(pos) == 47) {
       if (pos > segStart) {
         count += 1;
       }
       segStart = pos + 1;
     }
   }
-  if (segStart < path.length) {
+  if (segStart < len) {
     count += 1;
   }
 
@@ -159,12 +226,10 @@ export function split(path: String): FixedArray<PathSegment> {
 
   // Pass 2: populate segments
   let parts = new FixedArray<PathSegment>(count, new PathSegment.unchecked(''));
-  reader.reset(0);
   var idx = 0;
   segStart = 0;
-  while (!reader.isAtEnd) {
-    let pos = reader.position;
-    if (reader.advanceByte() == 47) {
+  for (let pos in 0..len) {
+    if (path.getByteAt(pos) == 47) {
       if (pos > segStart) {
         parts[idx] = new PathSegment.unchecked(path.sliceBytes(segStart, pos));
         idx += 1;
@@ -172,8 +237,8 @@ export function split(path: String): FixedArray<PathSegment> {
       segStart = pos + 1;
     }
   }
-  if (segStart < path.length) {
-    parts[idx] = new PathSegment.unchecked(path.sliceBytes(segStart, path.length));
+  if (segStart < len) {
+    parts[idx] = new PathSegment.unchecked(path.sliceBytes(segStart, len));
   }
 
   return parts;
@@ -194,62 +259,91 @@ export function split(path: String): FixedArray<PathSegment> {
  * ```
  */
 export function normalize(path: String): String {
-  if (path.length == 0) {
+  let len = path.length;
+  if (len == 0) {
     return '.';
   }
 
   let isAbs = isAbsolute(path);
-  let segments = new GrowableArray<String>();
-  let reader = new StringReader(path);
-  var segStart = 0;
 
-  while (!reader.isAtEnd) {
-    let pos = reader.position;
-    if (reader.advanceByte() == 47) {
+  // Pass 1: count non-empty segments to size the stack without a GrowableArray.
+  var segCount = 0;
+  var segStart = 0;
+  for (let pos in 0..len) {
+    if (path.getByteAt(pos) == 47) {
+      if (pos > segStart) {
+        segCount += 1;
+      }
+      segStart = pos + 1;
+    }
+  }
+  if (segStart < len) {
+    segCount += 1;
+  }
+
+  if (segCount == 0) {
+    return if (isAbs) '/' else '.';
+  }
+
+  // Pass 2: resolve '.' and '..' segments on a fixed-size stack.
+  let segments = new FixedArray<String>(segCount, '');
+  var top = 0;
+  segStart = 0;
+  for (let pos in 0..len) {
+    if (path.getByteAt(pos) == 47) {
       if (pos > segStart) {
         let seg = path.sliceBytes(segStart, pos);
         if (seg == '..') {
-          if (segments.length > 0 && segments[segments.length - 1] != '..') {
-            segments.pop();
+          if (top > 0 && segments[top - 1] != '..') {
+            top -= 1;
           } else if (!isAbs) {
-            segments.push(seg);
+            segments[top] = seg;
+            top += 1;
           }
         } else if (seg != '.') {
-          segments.push(seg);
+          segments[top] = seg;
+          top += 1;
         }
       }
       segStart = pos + 1;
     }
   }
 
-  if (segStart < path.length) {
-    let seg = path.sliceBytes(segStart, path.length);
+  if (segStart < len) {
+    let seg = path.sliceBytes(segStart, len);
     if (seg == '..') {
-      if (segments.length > 0 && segments[segments.length - 1] != '..') {
-        segments.pop();
+      if (top > 0 && segments[top - 1] != '..') {
+        top -= 1;
       } else if (!isAbs) {
-        segments.push(seg);
+        segments[top] = seg;
+        top += 1;
       }
     } else if (seg != '.') {
-      segments.push(seg);
+      segments[top] = seg;
+      top += 1;
     }
   }
 
-  if (segments.length == 0) {
+  if (top == 0) {
     return if (isAbs) '/' else '.';
   }
 
-  let sb = new StringBuilder();
+  let outLen = if (isAbs) top * 2 else top * 2 - 1;
+  let out = new FixedArray<String>(outLen, '');
+  var outIdx = 0;
   if (isAbs) {
-    sb.append('/');
+    out[0] = '/';
+    outIdx = 1;
   }
-  for (var j = 0; j < segments.length; j += 1) {
+  for (let j in 0..top) {
     if (j > 0) {
-      sb.append('/');
+      out[outIdx] = '/';
+      outIdx += 1;
     }
-    sb.append(segments[j]);
+    out[outIdx] = segments[j];
+    outIdx += 1;
   }
-  return sb.toString();
+  return String.fromParts(out);
 }
 
 /**
@@ -265,7 +359,7 @@ export function normalize(path: String): String {
  * dirname('/')      // '/'
  * ```
  */
-export function dirname(path: String): String {
+export readonly function dirname(path: String): String {
   if (path.length == 0) {
     return '.';
   }
@@ -302,7 +396,7 @@ export function dirname(path: String): String {
  * basename('/')                    // '/'
  * ```
  */
-export function basename(path: String, suffix: String = ''): String {
+export readonly function basename(path: String, suffix: String = ''): String {
   if (path.length == 0) {
     return '';
   }
@@ -316,10 +410,9 @@ export function basename(path: String, suffix: String = ''): String {
   var i = end;
   for (; i >= 0 && path.getByteAt(i) != 47; i -= 1) {}
   let base = path.sliceBytes(i + 1, end + 1);
-  if (suffix.length > 0 && base.endsWith(suffix) && base.length > suffix.length) {
-    return base.sliceBytes(0, base.length - suffix.length);
-  }
-  return base;
+  return if (suffix.length > 0 && base.endsWith(suffix) && base.length > suffix.length)
+    base.sliceBytes(0, base.length - suffix.length)
+  else base;
 }
 
 /**
@@ -336,7 +429,7 @@ export function basename(path: String, suffix: String = ''): String {
  * extname('foo.')         // '.'
  * ```
  */
-export function extname(path: String): String {
+export readonly function extname(path: String): String {
   let base = basename(path);
   if (base.length == 0 || base == '.' || base == '..') {
     return '';
@@ -350,10 +443,7 @@ export function extname(path: String): String {
     }
   }
 
-  if (dotIndex <= 0) {
-    return '';
-  }
-  return base.sliceBytes(dotIndex, base.length);
+  return if (dotIndex <= 0) '' else base.sliceBytes(dotIndex, base.length);
 }
 
 /**
@@ -369,7 +459,7 @@ export function extname(path: String): String {
  * withExtension('main', '.wasm')       // 'main.wasm'
  * ```
  */
-export function withExtension(path: String, newExt: String): String {
+export readonly function withExtension(path: String, newExt: String): String {
   let ext = extname(path);
   let prefix = if (ext.length > 0) {
     path.sliceBytes(0, path.length - ext.length)
@@ -406,21 +496,44 @@ export function join2(a: String, b: String): String {
  * If any segment is absolute, preceding segments are ignored.
  */
 export function join(parts: Array<String>): String {
-  let sb = new StringBuilder();
-  for (let part in parts) {
+  var startIdx = 0;
+  var count = 0;
+  for (let i in 0..parts.length) {
+    let part = parts[i];
     if (part.length > 0) {
       if (isAbsolute(part)) {
-        sb.clear();
-        sb.append(part);
-      } else if (sb.length == 0) {
-        sb.append(part);
+        startIdx = i;
+        count = 1;
       } else {
-        sb.append('/');
-        sb.append(part);
+        count += 1;
       }
     }
   }
-  return normalize(sb.toString());
+  if (count == 0) {
+    return '.';
+  }
+  if (count == 1) {
+    for (let i in startIdx..parts.length) {
+      if (parts[i].length > 0) {
+        return normalize(parts[i]);
+      }
+    }
+    return '.';
+  }
+  let joined = new FixedArray<String>(count * 2 - 1, '');
+  var outIdx = 0;
+  for (let i in startIdx..parts.length) {
+    let part = parts[i];
+    if (part.length > 0) {
+      if (outIdx > 0) {
+        joined[outIdx] = '/';
+        outIdx += 1;
+      }
+      joined[outIdx] = part;
+      outIdx += 1;
+    }
+  }
+  return normalize(String.fromParts(joined));
 }
 
 /**
@@ -441,11 +554,10 @@ export function stripPrefix(path: String, prefix: String): String | null {
   if (pNorm == prefNorm) {
     return '';
   }
-  let prefWithSlash = if (prefNorm.endsWith('/')) prefNorm else `${prefNorm}/`;
-  if (pNorm.startsWith(prefWithSlash)) {
-    return pNorm.sliceBytes(prefWithSlash.length, pNorm.length);
-  }
-  return null;
+  let prefWithSlash = ensureTrailingSlash(prefNorm);
+  return if (pNorm.startsWith(prefWithSlash))
+    pNorm.sliceBytes(prefWithSlash.length, pNorm.length)
+  else null;
 }
 
 /**
@@ -503,26 +615,32 @@ export function relative(from: String, to: String): String {
 
   let upCount = fromParts.length - common;
   let downCount = toParts.length - common;
-  if (upCount == 0 && downCount == 0) {
+  let total = upCount + downCount;
+  if (total == 0) {
     return '.';
   }
 
-  let sb = new StringBuilder();
-  for (var i = 0; i < upCount; i += 1) {
+  let out = new FixedArray<String>(total * 2 - 1, '');
+  var outIdx = 0;
+  for (let i in 0..upCount) {
     if (i > 0) {
-      sb.append('/');
+      out[outIdx] = '/';
+      outIdx += 1;
     }
-    sb.append('..');
+    out[outIdx] = '..';
+    outIdx += 1;
   }
 
-  for (var j = common; j < toParts.length; j += 1) {
-    if (sb.length > 0) {
-      sb.append('/');
+  for (let j in common..toParts.length) {
+    if (outIdx > 0) {
+      out[outIdx] = '/';
+      outIdx += 1;
     }
-    sb.append(toParts[j].value);
+    out[outIdx] = toParts[j].value;
+    outIdx += 1;
   }
 
-  return sb.toString();
+  return String.fromParts(out);
 }
 
 /**
@@ -607,42 +725,42 @@ export extension class Path on String {
   /**
    * Returns the directory portion of this path.
    */
-  dirname(): Path {
+  readonly dirname(): Path {
     return new Path(dirname(this as String));
   }
 
   /**
    * Alias for dirname().
    */
-  parent(): Path {
+  readonly parent(): Path {
     return (this as Path).dirname();
   }
 
   /**
    * Returns the last component of this path.
    */
-  basename(suffix: String = ''): String {
+  readonly basename(suffix: String = ''): String {
     return basename(this as String, suffix);
   }
 
   /**
    * Returns the file extension, or '' if none.
    */
-  extname(): String {
+  readonly extname(): String {
     return extname(this as String);
   }
 
   /**
    * Returns a copy with the extension replaced or appended, preserving concrete type.
    */
-  withExtension(newExt: String): this {
+  readonly withExtension(newExt: String): this {
     return withExtension(this as String, newExt) as this;
   }
 
   /**
    * Returns a copy with the extension removed, preserving concrete type.
    */
-  withoutExtension(): this {
+  readonly withoutExtension(): this {
     return withExtension(this as String, '') as this;
   }
 
@@ -656,7 +774,7 @@ export extension class Path on String {
   /**
    * Splits this path into non-empty segments.
    */
-  split(): FixedArray<PathSegment> {
+  readonly split(): FixedArray<PathSegment> {
     return split(this as String);
   }
 
@@ -672,10 +790,7 @@ export extension class Path on String {
    */
   stripPrefix(prefix: Path): RelativePath | null {
     let result = stripPrefix(this as String, prefix as String);
-    if (result != null) {
-      return new RelativePath.unchecked(result);
-    }
-    return null;
+    return if (result != null) new RelativePath.unchecked(result) else null;
   }
 
   /**
@@ -693,7 +808,7 @@ export extension class Path on String {
    *
    * @throws Error If this path is not absolute (does not start with '/').
    */
-  toAbsolutePath(): AbsolutePath {
+  readonly toAbsolutePath(): AbsolutePath {
     return new AbsolutePath(this as String);
   }
 
@@ -705,7 +820,7 @@ export extension class Path on String {
    *
    * @throws Error If this path is absolute (starts with '/').
    */
-  toRelativePath(): RelativePath {
+  readonly toRelativePath(): RelativePath {
     return new RelativePath(this as String);
   }
 
@@ -715,7 +830,7 @@ export extension class Path on String {
    * Zero-cost compile-time cast. Performs no runtime validation check and no
    * heap allocation.
    */
-  toFilePath(): FilePath {
+  readonly toFilePath(): FilePath {
     return new FilePath(this as String);
   }
 
@@ -725,7 +840,7 @@ export extension class Path on String {
    * Zero-cost compile-time cast. Performs no runtime validation check and no
    * heap allocation.
    */
-  toDirectoryPath(): DirectoryPath {
+  readonly toDirectoryPath(): DirectoryPath {
     return new DirectoryPath(this as String);
   }
 
@@ -735,7 +850,7 @@ export extension class Path on String {
    * Zero-cost erased cast returning the underlying `String` directly with no
    * copy or allocation.
    */
-  toString(): String {
+  readonly toString(): String {
     return this as String;
   }
 }
@@ -769,6 +884,22 @@ export extension class AbsolutePath extends Path {
   new unchecked(value: String) : super(value);
 
   /**
+   * Constructs an `AbsolutePath` from a string statically typed as starting with `'/'`.
+   *
+   * Zero runtime validation check and zero heap allocation.
+   */
+  static readonly fromAbsolute(path: AbsolutePathString): AbsolutePath {
+    return new AbsolutePath.unchecked(path);
+  }
+
+  /**
+   * The underlying string typed as `AbsolutePathString` (`` `/${String}` ``).
+   */
+  readonly toAbsoluteString(): AbsolutePathString {
+    return (this as String) as AbsolutePathString;
+  }
+
+  /**
    * Joins a relative path to this absolute path, producing an AbsolutePath.
    */
   join(rel: RelativePath): AbsolutePath {
@@ -778,14 +909,14 @@ export extension class AbsolutePath extends Path {
   /**
    * Returns the directory portion of this path as an AbsolutePath.
    */
-  dirname(): AbsolutePath {
+  readonly dirname(): AbsolutePath {
     return new AbsolutePath.unchecked(dirname(this as String));
   }
 
   /**
    * Alias for dirname().
    */
-  parent(): AbsolutePath {
+  readonly parent(): AbsolutePath {
     return (this as AbsolutePath).dirname();
   }
 
@@ -795,7 +926,7 @@ export extension class AbsolutePath extends Path {
    * Zero-cost identity operation (`return this;`). Performs no runtime check
    * and no allocation.
    */
-  toAbsolutePath(): AbsolutePath {
+  readonly toAbsolutePath(): AbsolutePath {
     return this;
   }
 }
@@ -830,6 +961,22 @@ export extension class RelativePath extends Path {
   new unchecked(value: String) : super(value);
 
   /**
+   * Constructs a `RelativePath` from a string statically typed as not starting with `'/'`.
+   *
+   * Zero runtime validation check and zero heap allocation.
+   */
+  static readonly fromRelative(path: RelativePathString): RelativePath {
+    return new RelativePath.unchecked(path);
+  }
+
+  /**
+   * The underlying string typed as `RelativePathString`.
+   */
+  readonly toRelativeString(): RelativePathString {
+    return (this as String) as RelativePathString;
+  }
+
+  /**
    * Joins a relative path to this relative path, producing a RelativePath.
    */
   join(rel: RelativePath): RelativePath {
@@ -839,14 +986,14 @@ export extension class RelativePath extends Path {
   /**
    * Returns the directory portion of this path as a RelativePath.
    */
-  dirname(): RelativePath {
+  readonly dirname(): RelativePath {
     return new RelativePath.unchecked(dirname(this as String));
   }
 
   /**
    * Alias for dirname().
    */
-  parent(): RelativePath {
+  readonly parent(): RelativePath {
     return (this as RelativePath).dirname();
   }
 
@@ -856,7 +1003,7 @@ export extension class RelativePath extends Path {
    * Zero-cost identity operation (`return this;`). Performs no runtime check
    * and no allocation.
    */
-  toRelativePath(): RelativePath {
+  readonly toRelativePath(): RelativePath {
     return this;
   }
 }
@@ -890,8 +1037,26 @@ export extension class PathSegment extends RelativePath {
    */
   new unchecked(value: String) : super(value);
 
+  /**
+   * Constructs a `PathSegment` from a string statically typed as a non-empty segment without `'/'`.
+   *
+   * Zero runtime validation check and zero heap allocation.
+   */
+  static readonly fromSegment(segment: NonEmptyPathSegment): PathSegment {
+    return new PathSegment.unchecked(segment);
+  }
+
+  /**
+   * The underlying string typed as `NonEmptyPathSegment`.
+   */
+  readonly toSegmentString(): NonEmptyPathSegment {
+    return (this as String) as NonEmptyPathSegment;
+  }
+
   /** A single segment splits into an array containing only itself. */
-  split(): FixedArray<PathSegment> {
+  readonly split(): FixedArray<PathSegment>
+    spec ensures (result.length == 1)
+  {
     return [this as PathSegment];
   }
 }

@@ -1,5 +1,5 @@
 import {suite, test} from 'zena:test';
-import {equal, isTrue, isFalse, same, notSame} from 'zena:assert';
+import {equal, isTrue, isFalse, same, notSame, throws} from 'zena:assert';
 import {StringReader, StringTable, StringBuilder, isSpaceOrTab, isAsciiWhitespace, isAsciiDigit, isAsciiHexDigit, hexDigitValue, isAsciiAlpha, isAsciiAlphanumeric, isAsciiPunctuation, isUnicodeWhitespace, isUnicodePunctuation} from 'zena:string';
 import {HashMap} from 'zena:collections';
 
@@ -445,6 +445,48 @@ export let tests = suite(
             isTrue(isUnicodeWhitespace(0x3000));
             isTrue(isUnicodePunctuation(0x2014));
             isTrue(isUnicodePunctuation(0x20AC));
+          }
+        );
+
+        test(
+          'reset and skipBytes enforce bounds and guard overflow',
+          () => {
+            let r = new StringReader('abcdef');
+            r.reset(3);
+            equal(r.position, 3);
+            r.reset(6);
+            isTrue(r.isAtEnd);
+            r.reset(0);
+            equal(r.position, 0);
+
+            throws(() => {
+              r.reset(-1);
+            });
+            throws(() => {
+              r.reset(7);
+            });
+            throws(() => {
+              r.skipBytes(-1);
+            });
+
+            // Clamps huge positive skip without 32-bit overflow.
+            r.skipBytes(2);
+            r.skipBytes(0x7FFFFFFF);
+            equal(r.position, 6);
+            isTrue(r.isAtEnd);
+          }
+        );
+
+        test(
+          'skipBytesWhile stays in bounds across re-entrant cursor movement',
+          () => {
+            let r = new StringReader('abcd');
+            r.skipBytesWhile((_b) => {
+              r.readToEnd();
+              return true;
+            });
+            equal(r.position, 4);
+            isTrue(r.isAtEnd);
           }
         );
       }

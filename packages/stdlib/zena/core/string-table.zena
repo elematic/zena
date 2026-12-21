@@ -54,6 +54,11 @@ export final class StringTable {
    */
   #maxLength: i32;
 
+  spec invariant (this.#count >= 0 && this.#count < this.#limit);
+  spec invariant (this.#limit < this.#keys.length);
+  spec invariant (this.#keys.length > 0 && this.#keys.length == this.#hashes.length);
+  spec invariant (this.#mask == this.#keys.length - 1);
+
   new(capacity: i32 = 512, maxLength: i32 = 128)
     : #keys = new FixedArray<String | null>(roundUpPow2(capacity), null),
       #hashes = new FixedArray<i32>(roundUpPow2(capacity), 0),
@@ -194,7 +199,7 @@ export final class StringTable {
   }
 
   /** True if a string equal to `s` has been interned. */
-  has(s: String): boolean {
+  readonly has(s: String): boolean {
     if (s.length > this.#maxLength) {
       return false;
     }
@@ -212,7 +217,14 @@ export final class StringTable {
     }
   }
 
-  #insert(owned: String, h: i32, slot: i32): String {
+  #insert(owned: String, h: i32, slot: i32): String
+    spec requires (this.#count >= 0 && this.#count < this.#limit && this.#limit < this.#keys.length)
+    spec requires (this.#keys.length > 0 && this.#keys.length == this.#hashes.length)
+    spec requires (this.#mask == this.#keys.length - 1)
+    spec ensures (this.#count >= 0 && this.#count < this.#limit && this.#limit < this.#keys.length)
+    spec ensures (this.#keys.length > 0 && this.#keys.length == this.#hashes.length)
+    spec ensures (this.#mask == this.#keys.length - 1)
+  {
     this.#keys[slot] = owned;
     this.#hashes[slot] = h;
     this.#count += 1;
@@ -222,10 +234,25 @@ export final class StringTable {
     return owned;
   }
 
-  #resize(): void {
+  #resize(): void
+    spec requires (this.#count >= 0 && this.#count <= this.#limit && this.#limit < this.#keys.length)
+    spec requires (this.#keys.length > 0 && this.#keys.length == this.#hashes.length)
+    spec requires (this.#mask == this.#keys.length - 1)
+    spec ensures (this.#count >= 0 && this.#count < this.#limit && this.#limit < this.#keys.length)
+    spec ensures (this.#keys.length > 0 && this.#keys.length == this.#hashes.length)
+    spec ensures (this.#mask == this.#keys.length - 1)
+  {
     let oldKeys = this.#keys;
     let oldHashes = this.#hashes;
-    let capacity = (this.#mask + 1) * 2;
+    let oldCap = this.#mask + 1;
+    if (oldCap > 0x3FFFFFFF) {
+      throw new Error('StringTable capacity overflow');
+    }
+    let capacity = oldCap * 2;
+    let newLimit = (capacity >>> 2) * 3;
+    if (this.#count >= newLimit) {
+      throw new Error('StringTable capacity overflow');
+    }
     let keys = new FixedArray<String | null>(capacity, null);
     let hashes = new FixedArray<i32>(capacity, 0);
     let mask = capacity - 1;
@@ -244,7 +271,7 @@ export final class StringTable {
     this.#keys = keys;
     this.#hashes = hashes;
     this.#mask = mask;
-    this.#limit = (capacity >>> 2) * 3;
+    this.#limit = newLimit;
   }
 }
 
@@ -284,9 +311,13 @@ function bucketHash(s: String, length: i32): i32 {
   return bucketHashRange(s, 0, length);
 }
 
-function roundUpPow2(n: i32): i32 {
+function roundUpPow2(n: i32): i32
+  spec ensures (result >= 16 && result <= 0x40000000)
+{
   var c = 16;
-  while (c < n) {
+  while (c < n && c <= 0x20000000)
+    spec invariant (c >= 16 && c <= 0x40000000)
+  {
     c = c * 2;
   }
   return c;
