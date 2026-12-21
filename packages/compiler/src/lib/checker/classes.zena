@@ -105,6 +105,24 @@ function equalityOverrideTarget(ctx: CheckerContext, inherited: FunctionType,
   return null;
 }
 
+/** Whether a method signature's vtable slot is its plain name. */
+function usesPlainSlot(ft: FunctionType) {
+  let {info} = ft;
+  return info != null && info.usesPlainSlot;
+}
+
+/**
+ * Records whether a method signature's vtable slot is its plain name
+ * (`FunctionDeclInfo.usesPlainSlot`). Code generation names the slot,
+ * at the declaration and at every call, from this alone.
+ */
+function setUsesPlainSlot(ft: FunctionType, plain: boolean) {
+  let {info} = ft;
+  if (info != null) {
+    info.usesPlainSlot = plain;
+  }
+}
+
 /**
  * True when an ancestor of `ct` declares `operator ==` or `hashCode`. A case
  * class below one derives neither: the base's pair is the hierarchy's
@@ -1476,6 +1494,29 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
           if (targetOwnMethods.has(methodName)) {
             let existingInfo = members[methodName];
             let existing = existingInfo.type as FunctionType;
+            // The slots: a signature this class inherits keeps the
+            // slot the base gave it, and every other signature takes
+            // the name plus its key, so the first one declared here
+            // gives up the plain name when it overrides nothing.
+            var inheritedSignatures: FunctionType | null = null;
+            if (superType != null) {
+              if (let (true, superInfo) = superType.memberTable(md.isStatic).get(methodName)) {
+                if (superInfo is MethodInfo && superInfo.type is FunctionType) {
+                  inheritedSignatures = superInfo.type as FunctionType;
+                }
+              }
+            }
+            let overriddenHere = if (inheritedSignatures != null) {
+              findMatchingOverload(inheritedSignatures, methodType)
+            } else {
+              null
+            };
+            setUsesPlainSlot(methodType,
+                overriddenHere != null && usesPlainSlot(overriddenHere));
+            if (inheritedSignatures == null ||
+                findMatchingOverload(inheritedSignatures, existing) == null) {
+              setUsesPlainSlot(existing, false);
+            }
             if (existing.overloads == null) {
               let ovArray = growable<FunctionType>([existing]);
               existing.overloads = ovArray;
@@ -1504,6 +1545,8 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
                 matchingSuper = narrowedEquality;
               }
               if (matchingSuper != null) {
+                // An override fills the slot of the signature it overrides.
+                setUsesPlainSlot(methodType, usesPlainSlot(matchingSuper));
                 if (matchingSuper.isFinal) {
                   ctx.error(
                     `Cannot override final method '${displayMemberName(methodName)}'.`,
@@ -1576,16 +1619,41 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
                     md.loc
                   );
                 }
-                if (inheritedMethod.overloads == null) {
-                  let ovArray = growable<FunctionType>([inheritedMethod]);
-                  inheritedMethod.overloads = ovArray;
+                // The inherited function type is shared with the base
+                // class and every other subclass, so the new overload
+                // must not be added to its list: that would make the
+                // base's method overloaded after the fact and move its
+                // vtable slot away from overrides already checked in
+                // sibling classes. The subclass gets its own member,
+                // led by the new signature and carrying the inherited
+                // ones, as an override does.
+                let ownOverloads = growable<FunctionType>([inheritedMethod]);
+                if (inheritedMethod.overloads != null) {
+                  for (let inh in inheritedMethod.overloads as GrowableArray<FunctionType>) {
+                    ownOverloads.push(inh);
+                  }
                 }
-                let ovs = inheritedMethod.overloads as GrowableArray<FunctionType>;
-                ovs.push(methodType);
+                methodType.overloads = ownOverloads;
+                // A new signature beside inherited ones: its own slot.
+                setUsesPlainSlot(methodType, false);
+                let ownInfo = new MethodInfo(
+                  methodType,
+                  md.isAbstract,
+                  md.isStatic,
+                  isPrivate,
+                  md.isFinal
+                );
+                ownInfo.receiverKind = receiverKind;
+                ownInfo.isReadonly = md.isReadonly;
+                if (md.contracts != null) { ownInfo.contractSource = md; }
+                members[methodName] = ownInfo;
 
                 targetOwnMethods.add(methodName);
               }
             } else {
+              // The name's first signature: the plain slot, until a
+              // second one declared here makes the method overloaded.
+              setUsesPlainSlot(methodType, true);
               let info = new MethodInfo(
                 methodType,
                 md.isAbstract, // isAbstract

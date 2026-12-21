@@ -1,0 +1,62 @@
+// @mode: run
+// @result: 193476
+// A subclass that adds an overload of an inherited method (`B.updated()`
+// beside `Base.updated(first)`) leaves the base's method and its other
+// subclasses alone. The checker used to append the new signature to the
+// base's own overload list, so the base method became overloaded after
+// `A`'s override was checked, its vtable slot was renamed, and
+// `this.updated(true)` in the base ran the base method for an `A`.
+// One signature keeps one slot in every class: `B` calls the inherited
+// `updated(first)` by its plain slot, and `C` overrides it there.
+
+var trace = 0;
+
+function note(digit: i32) {
+  trace = trace * 10 + digit;
+}
+
+class Base {
+  run(): void {
+    this.updated(true);
+  }
+
+  updated(first: boolean): void {
+    note(9);
+  }
+}
+
+class A extends Base {
+  updated(first: boolean): void {
+    note(if (first) 1 else 8);
+  }
+}
+
+class B extends Base {
+  updated(): void {
+    note(3);
+  }
+}
+
+class C extends B {
+  updated(first: boolean): void {
+    note(if (first) 4 else 7);
+  }
+
+  updated(): void {
+    note(6);
+  }
+}
+
+export function main(): i32 {
+  let a: Base = new A();
+  a.run();
+  let b = new B();
+  b.updated(true);
+  b.updated();
+  let c: Base = new C();
+  c.run();
+  let cb: B = new C();
+  cb.updated(false);
+  cb.updated();
+  return trace;
+}

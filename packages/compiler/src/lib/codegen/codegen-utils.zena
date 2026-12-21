@@ -1024,6 +1024,23 @@ export function getSignatureKey(funcType: FunctionType): String {
   return String.fromParts(parts);
 }
 
+/**
+ * The class vtable slot, and `classMethodMap` name, of one signature
+ * of an overloaded class member: the plain name when the checker gave
+ * that signature the plain slot (a single-signature method, or an
+ * override of one, whose subclass added overloads), otherwise the name
+ * plus the signature key. Declarations and calls must both name the
+ * slot through here, so that one signature has one slot in every class
+ * of a hierarchy.
+ */
+export function classMethodSlotName(name: String, signature: FunctionType): String {
+  let {info} = signature;
+  if (info != null && info.usesPlainSlot) {
+    return name;
+  }
+  return name + getSignatureKey(signature);
+}
+
 export function getOverloadedFunctionKey(symId: SymbolId, funcType: FunctionType): String {
   return `${i32ToString(symId as i32)}${getSignatureKey(funcType)}`;
 }
@@ -1084,13 +1101,13 @@ export function declaredOverloadOf(
  * `classType` or of a class it extends: `name`, followed by the
  * signature key of the overload that `declaration` declares when the
  * member is overloaded. Lowering writes the same name at a call
- * (`propName + getSignatureKey(resolvedOverload)`).
+ * (`classMethodSlotName(propName, resolvedOverload)`).
  */
 export function overloadSlotName(
     moduleModel: SemanticModel, classType: ClassType, name: String,
     declaration: MethodDefinition): String {
   let declared = declaredOverloadOf(moduleModel, classType, name, declaration);
-  return if (declared == null) name else name + getSignatureKey(declared);
+  return if (declared == null) name else classMethodSlotName(name, declared);
 }
 
 export function matchOverload(moduleModel: SemanticModel, ft: FunctionType, mDef: MethodDefinition): FunctionType | null {
