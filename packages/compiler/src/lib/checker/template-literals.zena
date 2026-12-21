@@ -1,0 +1,1888 @@
+/**
+ * Template literal types (docs/design/template-literal-types.md):
+ * canonical normalization, union distribution with the 256-member cap,
+ * subtyping, compile-time literal matching, and narrowing intersection.
+ */
+import { HashMap } from 'zena:collections';
+import { StringBuilder, growable, u64ToString, i64ToString } from 'zena:core';
+import {
+  NumberLiteral, SourceLocation, StringLiteral, UnaryExpression
+} from '../ast.zena';
+import { DiagnosticCode } from '../diagnostics.zena';
+import {
+  ArrayType, BoolLiteralType, BooleanType, ClassType, EnumType, ErrorType, F32Type, F64Type,
+  FunctionType, I16Type, I32Type, I64Type, I8Type, InlineTupleType, InterfaceType,
+  MixinType, NeverType, NullType, NumLiteralType, RecordType,
+  StringLiteralType, TemplateLiteralType, TupleType, Type, TypeAliasType, TypeParameterType,
+  U16Type, U32Type, U64Type, U8Type, UnionType as UnionT, baseType,
+  integerLiteralMagnitude, isBigIntLiteralRaw, isIntegerType,
+  normalizeUnionType, refinementBase, typeToString, typesEqual, unwrapAliases
+} from '../types.zena';
+import { WellKnown, isWellKnown } from '../well-known.zena';
+import { CheckerContext } from './context.zena';
+import { evaluateRefinementForSlice, evaluateRefinementForSliceTri } from './refinement-literals.zena';
+import { structuralRefinementImplies } from './refinement-subtyping.zena';
+import { createUnionType } from './unions.zena';
+
+/** Maximum members produced by distributing unions inside one template literal type. */
+export let TEMPLATE_DISTRIBUTION_CAP: i32 = 256;
+
+/** Whether `t` is the standard library `String` class (not an alias or refinement). */
+export function isPlainStringType(t: Type): boolean {
+  if (t is ClassType) {
+    return isWellKnown(WellKnown.StringClass, t.name, t.sourcePath);
+  }
+  return false;
+}
+
+/**
+ * Whether `t` is a string literal type, template literal type, or a union whose
+ * members are all string literal or template literal types (through transparent
+ * aliases).
+ */
+export function isStringPatternType(t: Type): boolean {
+  let u = unwrapAliases(t);
+  return match (u) {
+    case StringLiteralType: true
+    case TemplateLiteralType: true
+    case UnionT {types}: {
+      if (types.length == 0) {
+        false
+      } else {
+        var all = true;
+        for (let m in types) {
+          if (!isStringPatternType(m)) {
+            all = false;
+            break;
+          }
+        }
+        all
+      }
+    }
+    case _: false
+  };
+}
+
+/** Whether `t` is `String` or any subtype of `String` (literal, template, refinement, or union of them). */
+export function isStringLikeType(t: Type): boolean {
+  let u = unwrapAliases(t);
+  if (isPlainStringType(u)) {
+    return true;
+  }
+  return match (u) {
+    case StringLiteralType: true
+    case TemplateLiteralType: true
+    case TypeAliasType as alias: {
+      if (alias.isStructuralRefinement) {
+        isStringLikeType(alias.target)
+      } else {
+        false
+      }
+    }
+    case UnionT {types}: {
+      if (types.length == 0) {
+        false
+      } else {
+        var all = true;
+        for (let m in types) {
+          if (!isStringLikeType(m)) {
+            all = false;
+            break;
+          }
+        }
+        all
+      }
+    }
+    case _: false
+  };
+}
+
+/** Whether `t` is a `TemplateLiteralType` or mentions one inside a union (used for narrowing mutability checks). */
+export function hasTemplateOrStringLiteral(t: Type): boolean {
+  let u = unwrapAliases(t);
+  return match (u) {
+    case TemplateLiteralType: true
+    case StringLiteralType: true
+    case UnionT {types}: {
+      var found = false;
+      for (let m in types) {
+        if (hasTemplateOrStringLiteral(m)) {
+          found = true;
+          break;
+        }
+      }
+      found
+    }
+    case _: false
+  };
+}
+
+/**
+ * Whether an expected contextual type asks for a string literal or template
+ * literal type (e.g. `AbsolutePath`, `'GET' | 'POST'`, `AbsolutePath?`,
+ * or a `where` refinement over a template literal type). Does not unwrap
+ * `distinct`/`opaque` barriers so `let p: DistinctPath = '/a'` keeps failing.
+ */
+export function expectsStringLiteralOrTemplate(t: Type): boolean {
+  var cur = t;
+  var depth = 0;
+  while (cur is TypeAliasType && depth < 16) {
+    let alias = cur;
+    if (!alias.isDistinct || alias.isStructuralRefinement) {
+      cur = alias.target;
+      depth += 1;
+    } else {
+      return false;
+    }
+  }
+  return match (cur) {
+    case StringLiteralType: true
+    case TemplateLiteralType: true
+    case UnionT {types}: {
+      var found = false;
+      for (let m in types) {
+        if (expectsStringLiteralOrTemplate(m)) {
+          found = true;
+          break;
+        }
+      }
+      found
+    }
+    case _: false
+  };
+}
+
+/**
+ * Whether `t` is a structural (non-`distinct`, non-`opaque`) string-pattern
+ * type: a `TemplateLiteralType`, `StringLiteralType`, or union of them.
+ */
+export function isStructuralStringPattern(t: Type): boolean {
+  var cur = t;
+  var depth = 0;
+  while (cur is TypeAliasType && depth < 16) {
+    let alias = cur;
+    if (!alias.isDistinct) {
+      cur = alias.target;
+      depth += 1;
+    } else {
+      return false;
+    }
+  }
+  return match (cur) {
+    case StringLiteralType: true
+    case TemplateLiteralType: true
+    case UnionT {types}: {
+      if (types.length == 0) {
+        false
+      } else {
+        var all = true;
+        for (let m in types) {
+          if (!isStructuralStringPattern(m)) {
+            all = false;
+            break;
+          }
+        }
+        all
+      }
+    }
+    case _: false
+  };
+}
+
+/**
+ * Whether a type parameter constraint expects a template literal, string
+ * literal, or string-pattern union (including `distinct`/`opaque` over one).
+ */
+export function isStringPatternConstraint(t: Type): boolean {
+  if (underlyingStringPattern(t) != null) {
+    return true;
+  }
+  let u = unwrapAliases(t);
+  if (u is UnionT) {
+    for (let m in u.types) {
+      if (isStringPatternConstraint(m)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns the canonical base-10 spelling of an integer `NumLiteralType`'s raw
+ * text (e.g., `'0x10'` -> `'16'`, `'-0'` -> `'0'`, `'1_000'` -> `'1000'`), or
+ * null if `raw` is a float or BigInt literal.
+ */
+export function canonicalDecimalOfIntLiteral(raw: String): String | null {
+  if (raw.length == 0 || raw.contains('.') || isBigIntLiteralRaw(raw)) {
+    return null;
+  }
+  let negative = raw.getByteAt(0) == 45; // '-'
+  let digits = if (negative) raw.sliceBytes(1, raw.length) else raw;
+  if (let (true, mag) = integerLiteralMagnitude(digits)) {
+    if (mag == (0 as u64)) {
+      return '0';
+    }
+    let formatted = u64ToString(mag);
+    return if (negative) '-' + formatted else formatted;
+  }
+  return null;
+}
+
+/**
+ * Returns the canonical string values of every member of `et` (string-backed
+ * or integer-backed).
+ */
+export function enumMemberStrings(et: EnumType): GrowableArray<String> {
+  let out = new GrowableArray<String>();
+  let {members} = et.declaration;
+  let isString = isPlainStringType(unwrapAliases(et.backingType));
+  if (isString) {
+    for (let member in members) {
+      let init = member.initializer;
+      if (init is StringLiteral) {
+        out.push(init.value);
+      }
+    }
+    return out;
+  }
+  var nextVal = 0;
+  for (let member in members) {
+    let init = member.initializer;
+    if (init != null) {
+      if (init is NumberLiteral) {
+        if (let (true, mag) = integerLiteralMagnitude(init.raw)) {
+          nextVal = mag as i32;
+        }
+      } else if (init is UnaryExpression) {
+        if (init.operator == '-' && init.argument is NumberLiteral) {
+          let numLit = init.argument as NumberLiteral;
+          if (let (true, mag) = integerLiteralMagnitude(numLit.raw)) {
+            nextVal = 0 - (mag as i32);
+          }
+        }
+      }
+    }
+    out.push(i32ToString(nextVal));
+    nextVal += 1;
+  }
+  return out;
+}
+
+/**
+ * Canonical base-10 integer slice matcher for compile-time subtyping and
+ * literal matching. Matches the exact grammar emitted by Zena's integer
+ * formatters: `'0'`, `[1-9][0-9]*`, or `'-'[1-9][0-9]*` (signed only),
+ * within the bit-width bounds of `intType`.
+ */
+export function isCanonicalIntSlice(s: String, start: i32, end: i32, intType: Type): boolean {
+  let len = end - start;
+  if (len <= 0 || start < 0 || end > s.length) {
+    return false;
+  }
+  let isSigned = match (intType) {
+    case I8Type | I16Type | I32Type | I64Type: true
+    case U8Type | U16Type | U32Type | U64Type: false
+    case _: { return false; }
+  };
+  var pos = start;
+  var negative = false;
+  let first = s.getByteAt(pos);
+  if (first == 45) { // '-'
+    if (!isSigned || len == 1) {
+      return false;
+    }
+    negative = true;
+    pos += 1;
+  }
+  let d0 = s.getByteAt(pos);
+  if (d0 < 48 || d0 > 57) {
+    return false;
+  }
+  if (d0 == 48) { // '0'
+    // Leading zero is only valid for exact "0" (never "-0" or "01").
+    return !negative && len == 1;
+  }
+  let maxDiv10 = match (intType) {
+    case U8Type: 25 as u64
+    case I8Type: 12 as u64
+    case U16Type: 6553 as u64
+    case I16Type: 3276 as u64
+    case U32Type: 429496729 as u64
+    case I32Type: 214748364 as u64
+    case U64Type: 1844674407370955161 as u64
+    case I64Type: 922337203685477580 as u64
+    case _: 0 as u64
+  };
+  let maxMod10 = match (intType) {
+    case U8Type: 5 as u64
+    case I8Type: (if (negative) 8 else 7) as u64
+    case U16Type: 5 as u64
+    case I16Type: (if (negative) 8 else 7) as u64
+    case U32Type: 5 as u64
+    case I32Type: (if (negative) 8 else 7) as u64
+    case U64Type: 5 as u64
+    case I64Type: (if (negative) 8 else 7) as u64
+    case _: 0 as u64
+  };
+  var acc = 0 as u64;
+  while (pos < end) {
+    let b = s.getByteAt(pos);
+    if (b < 48 || b > 57) {
+      return false;
+    }
+    let digit = (b - 48) as u64;
+    if (acc > maxDiv10 || (acc == maxDiv10 && digit > maxMod10)) {
+      return false;
+    }
+    acc = acc * (10 as u64) + digit;
+    pos += 1;
+  }
+  return true;
+}
+
+/** Maximum byte length of a canonical decimal spelling for `intType`. */
+export function maxCanonicalIntDigits(intType: Type): i32 {
+  return match (intType) {
+    case U8Type: 3
+    case I8Type: 4
+    case U16Type: 5
+    case I16Type: 6
+    case U32Type: 10
+    case I32Type: 11
+    case U64Type: 20
+    case I64Type: 20
+    case _: 0
+  };
+}
+
+/**
+ * Whether `t` is an allowed structural `where` refinement hole: a structural
+ * refinement whose base is `String`, a fixed-width integer type, or a
+ * `TemplateLiteralType`.
+ */
+export function isAllowedRefinementHole(t: Type): boolean {
+  if (!(t is TypeAliasType) || !t.isStructuralRefinement) {
+    return false;
+  }
+  let base = unwrapAliases(refinementBase(t));
+  return isPlainStringType(base) || isIntegerType(base) || base is TemplateLiteralType;
+}
+
+/** Whether `t` is an interpolable type allowed inside `${...}` of a template literal type. */
+export function isInterpolableType(t: Type, depth: i32 = 0): boolean {
+  if (depth > 16) { return false; }
+  if (t is ErrorType || t is NeverType) { return true; }
+  if (t is TypeAliasType) {
+    if (t.isStructuralRefinement) {
+      return isAllowedRefinementHole(t);
+    }
+    if (t.isDistinct) {
+      return false;
+    }
+    if (t.resolving) {
+      return false;
+    }
+    return isInterpolableType(t.target, depth + 1);
+  }
+  if (isPlainStringType(t) || (isIntegerType(t) && !(t is NumLiteralType))) {
+    return true;
+  }
+  return match (t) {
+    case StringLiteralType: true
+    case BooleanType: true
+    case BoolLiteralType: true
+    case NullType: true
+    case NumLiteralType {raw}: canonicalDecimalOfIntLiteral(raw) != null
+    case EnumType: true
+    case TemplateLiteralType: true
+    case UnionT {types}: {
+      var ok = true;
+      for (let m in types) {
+        if (!isInterpolableType(m, depth + 1)) {
+          ok = false;
+          break;
+        }
+      }
+      ok
+    }
+    case TypeParameterType {constraint}: {
+      constraint != null && isInterpolableType(constraint, depth + 1)
+    }
+    case _: false
+  };
+}
+
+/** One expanded option for a single template hole during normalization. */
+final class HoleOption {
+  /** Exact literal string when `hole == null && template == null`. */
+  text: String;
+  /** Canonical single hole type (String, int, structural refinement, or constrained TypeParameterType). */
+  hole: Type | null;
+  /** Flattened nested template literal type. */
+  template: TemplateLiteralType | null;
+
+  new(this.text, this.hole, this.template);
+}
+
+/**
+ * Expands a single validated hole type into its flat list of `HoleOption`s.
+ * Returns `null` if the hole contains `never` (collapsing the whole template)
+ * or an invalid type (error reported when `ctx != null && !fallBackToString`).
+ */
+function expandHoleType(
+  ctx: CheckerContext | null,
+  rawType: Type,
+  loc: SourceLocation | null,
+  fallBackToString: boolean,
+  out: GrowableArray<HoleOption>,
+  depth: i32 = 0
+): i32 {
+  // Returns: 0 = ok, 1 = never, 2 = error
+  if (depth > 16) {
+    return 2;
+  }
+  if (rawType is ErrorType) {
+    return 2;
+  }
+  if (rawType is NeverType) {
+    return 1;
+  }
+  if (rawType is TypeAliasType) {
+    if (rawType.isStructuralRefinement) {
+      if (isAllowedRefinementHole(rawType)) {
+        out.push(new HoleOption('', rawType, null));
+        return 0;
+      }
+      return reportDisallowedHole(ctx, rawType, loc, fallBackToString, out);
+    }
+    if (rawType.isDistinct) {
+      return reportDisallowedHole(ctx, rawType, loc, fallBackToString, out);
+    }
+    if (rawType.resolving) {
+      return reportDisallowedHole(ctx, rawType, loc, fallBackToString, out);
+    }
+    return expandHoleType(ctx, rawType.target, loc, fallBackToString, out, depth + 1);
+  }
+  if (isPlainStringType(rawType) || (isIntegerType(rawType) && !(rawType is NumLiteralType))) {
+    out.push(new HoleOption('', rawType, null));
+    return 0;
+  }
+  return match (rawType) {
+    case StringLiteralType {value}: {
+      out.push(new HoleOption(value, null, null));
+      0
+    }
+    case BooleanType: {
+      out.push(new HoleOption('true', null, null));
+      out.push(new HoleOption('false', null, null));
+      0
+    }
+    case BoolLiteralType {value}: {
+      out.push(new HoleOption(if (value) 'true' else 'false', null, null));
+      0
+    }
+    case NullType: {
+      out.push(new HoleOption('null', null, null));
+      0
+    }
+    case NumLiteralType {raw}: {
+      let spelling = canonicalDecimalOfIntLiteral(raw);
+      if (spelling != null) {
+        out.push(new HoleOption(spelling, null, null));
+        0
+      } else {
+        reportDisallowedHole(ctx, rawType, loc, fallBackToString, out)
+      }
+    }
+    case EnumType as et: {
+      let vals = enumMemberStrings(et);
+      if (vals.length == 0) {
+        1
+      } else {
+        for (let v in vals) {
+          out.push(new HoleOption(v, null, null));
+        }
+        0
+      }
+    }
+    case TemplateLiteralType as tpl: {
+      out.push(new HoleOption('', null, tpl));
+      0
+    }
+    case UnionT {types}: {
+      var anyOk = false;
+      for (let m in types) {
+        let status = expandHoleType(ctx, m, loc, fallBackToString, out, depth + 1);
+        if (status == 2) {
+          return 2;
+        }
+        if (status == 0) {
+          anyOk = true;
+        }
+      }
+      if (anyOk) 0 else 1
+    }
+    case TypeParameterType as tp: {
+      let {constraint} = tp;
+      if (constraint != null && isInterpolableType(constraint, depth + 1)) {
+        out.push(new HoleOption('', tp, null));
+        0
+      } else {
+        reportDisallowedHole(ctx, rawType, loc, fallBackToString, out)
+      }
+    }
+    case _: reportDisallowedHole(ctx, rawType, loc, fallBackToString, out)
+  };
+}
+
+function reportDisallowedHole(
+  ctx: CheckerContext | null,
+  badType: Type,
+  loc: SourceLocation | null,
+  fallBackToString: boolean,
+  out: GrowableArray<HoleOption>
+): i32 {
+  if (fallBackToString) {
+    let stringType = if (ctx != null) ctx.tryResolveWellKnownType(WellKnown.StringClass) else null;
+    if (stringType != null) {
+      out.push(new HoleOption('', stringType, null));
+      return 0;
+    }
+    return 2;
+  }
+  if (ctx != null) {
+    let msg = if (badType is TypeParameterType) {
+      if (badType.constraint == null) {
+        `Type parameter '${badType.name}' cannot be used in a template literal type without an interpolable constraint (such as '${badType.name} extends String').`
+      } else {
+        `Type parameter '${badType.name}' with constraint '${typeToString(badType.constraint as Type)}' cannot be used in a template literal type.`
+      }
+    } else if (badType is TypeAliasType && badType.isDistinct) {
+      let kind = if (badType.isOpaque) "opaque" else "distinct";
+      `Cannot interpolate ${kind} type '${badType.name}' in a template literal type.`
+    } else if (badType is F32Type || badType is F64Type) {
+      `Floating-point type '${typeToString(badType)}' cannot be used in a template literal type.`
+    } else {
+      `Type '${typeToString(badType)}' cannot be used in a template literal type.`
+    };
+    ctx.error(msg, DiagnosticCode.TypeMismatch, loc);
+  }
+  return 2;
+}
+
+/**
+ * Normalizes a template literal type from alternating literal `quasis`
+ * (length `k + 1`) and `holeTypes` (length `k`).
+ *
+ * When `fallBackToString` is true (expression synthesis), non-interpolable
+ * holes degrade to `String` and distribution overflows fall back to `String`
+ * without reporting compile errors.
+ */
+export function normalizeTemplateLiteralType(
+  ctx: CheckerContext | null,
+  quasis: Array<String>,
+  holeTypes: Array<Type>,
+  loc: SourceLocation | null = null,
+  fallBackToString: boolean = false,
+  holeLocs: Array<SourceLocation | null> | null = null
+): Type {
+  // Zero holes: `hello` -> StringLiteralType('hello').
+  if (holeTypes.length == 0) {
+    let text = if (quasis.length > 0) quasis[0] else '';
+    return new StringLiteralType(text);
+  }
+
+  let optionLists = new GrowableArray<GrowableArray<HoleOption>>(holeTypes.length);
+  var hasNever = false;
+  var hasError = false;
+  for (var i = 0; i < holeTypes.length; i += 1) {
+    let opts = new GrowableArray<HoleOption>();
+    let hLoc = if (holeLocs != null && i < holeLocs.length) holeLocs[i] else loc;
+    let status = expandHoleType(ctx, holeTypes[i], hLoc, fallBackToString, opts);
+    if (status == 2) {
+      hasError = true;
+    } else if (status == 1) {
+      hasNever = true;
+    }
+    optionLists.push(opts);
+  }
+
+  if (hasError) {
+    return new ErrorType();
+  }
+  if (hasNever) {
+    return new NeverType();
+  }
+
+  // Check Cartesian product size before allocating member types.
+  var product: i64 = 1;
+  var overflowed = false;
+  for (let opts in optionLists) {
+    let count = opts.length as i64;
+    if (count == 0) {
+      return new NeverType();
+    }
+    if (product > (1000000000 as i64)) {
+      overflowed = true;
+    } else {
+      product = product * count;
+      if (product > (TEMPLATE_DISTRIBUTION_CAP as i64)) {
+        overflowed = true;
+      }
+    }
+  }
+
+  if (overflowed) {
+    if (fallBackToString) {
+      let stringType = if (ctx != null) ctx.tryResolveWellKnownType(WellKnown.StringClass) else null;
+      return stringType ?? new ErrorType();
+    }
+    if (ctx != null) {
+      let sizeText = if (product > (1000000000 as i64)) {
+        `more than ${i32ToString(TEMPLATE_DISTRIBUTION_CAP)}`
+      } else {
+        i64ToString(product)
+      };
+      ctx.error(
+        `Template literal type expands to ${sizeText} union members, exceeding the limit of ${i32ToString(TEMPLATE_DISTRIBUTION_CAP)}. Keep a hole as 'String' or validate the format with a 'where' refinement.`,
+        DiagnosticCode.TypeMismatch,
+        loc
+      );
+    }
+    return new ErrorType();
+  }
+
+  // Enumerate all combinations in the Cartesian product.
+  let k = holeTypes.length;
+  let indices = new FixedArray<i32>(k, 0);
+  let arms = new GrowableArray<Type>(product as i32);
+
+  while (true) {
+    arms.push(buildCanonicalTemplateArm(quasis, optionLists, indices));
+    // Advance odometer from right to left.
+    var pos = k - 1;
+    while (pos >= 0) {
+      indices[pos] = indices[pos] + 1;
+      if (indices[pos] < optionLists[pos].length) {
+        break;
+      }
+      indices[pos] = 0;
+      pos -= 1;
+    }
+    if (pos < 0) {
+      break;
+    }
+  }
+
+  if (arms.length == 0) {
+    return new NeverType();
+  }
+  if (arms.length == 1) {
+    return arms[0];
+  }
+  return if (ctx != null) {
+    createUnionType(arms, ctx, loc)
+  } else {
+    normalizeUnionType(arms)
+  };
+}
+
+/** Build one normalized arm (`StringLiteralType`, `String`, or `TemplateLiteralType`). */
+function buildCanonicalTemplateArm(
+  quasis: Array<String>,
+  optionLists: GrowableArray<GrowableArray<HoleOption>>,
+  indices: FixedArray<i32>
+): Type {
+  let texts = new GrowableArray<String>();
+  let holes = new GrowableArray<Type>();
+  texts.push(if (quasis.length > 0) quasis[0] else '');
+
+  let appendText = (s: String) => {
+    if (s.length > 0) {
+      let last = texts.length - 1;
+      texts[last] = texts[last] + s;
+    }
+  };
+  let appendHole = (h: Type) => {
+    let last = texts.length - 1;
+    // Rule 8: merge adjacent plain String holes with empty text between them.
+    if (texts[last].length == 0 && holes.length > 0 &&
+        isPlainStringType(holes[holes.length - 1]) && isPlainStringType(h)) {
+      return;
+    }
+    holes.push(h);
+    texts.push('');
+  };
+
+  for (var i = 0; i < optionLists.length; i += 1) {
+    let opt = optionLists[i][indices[i]];
+    let {template, hole} = opt;
+    if (template != null) {
+      // Rule 4: flatten nested template inline.
+      appendText(template.texts[0]);
+      for (var j = 0; j < template.types.length; j += 1) {
+        appendHole(template.types[j]);
+        appendText(template.texts[j + 1]);
+      }
+    } else if (hole != null) {
+      appendHole(hole);
+    } else {
+      appendText(opt.text);
+    }
+    if (i + 1 < quasis.length) {
+      appendText(quasis[i + 1]);
+    }
+  }
+
+  // Rule 6: zero holes -> StringLiteralType.
+  if (holes.length == 0) {
+    return new StringLiteralType(texts[0]);
+  }
+  // Rule 7: bare `${String}` -> String.
+  if (holes.length == 1 && texts[0].length == 0 && texts[1].length == 0 &&
+      isPlainStringType(holes[0])) {
+    return holes[0];
+  }
+  return new TemplateLiteralType(texts, holes);
+}
+
+/**
+ * Substitution entry point registered onto `types.zena` so `substituteInType`
+ * normalizes substituted `TemplateLiteralType`s without a circular import.
+ */
+export function normalizeSubstitutedTemplate(
+  texts: Array<String>,
+  holes: Array<Type>
+): Type {
+  return normalizeTemplateLiteralType(null, texts, holes, null, false);
+}
+
+// ============================================================================
+// Hole Subtyping & Compile-Time Literal Matching
+// ============================================================================
+
+/**
+ * Formatted decimal inclusion between integer hole types:
+ * - Unsigned: u8 <: u16 <: u32 <: u64
+ * - Signed:   i8 <: i16 <: i32 <: i64
+ * - Unsigned into wider signed: u8 <: i16 <: i32 <: i64, u16 <: i32 <: i64, u32 <: i64
+ */
+export function isIntegerHoleSubtype(a: Type, b: Type): boolean {
+  if (typesEqual(a, b)) {
+    return true;
+  }
+  return match (a) {
+    case U8Type:
+      b is U16Type || b is U32Type || b is U64Type ||
+      b is I16Type || b is I32Type || b is I64Type
+    case U16Type:
+      b is U32Type || b is U64Type || b is I32Type || b is I64Type
+    case U32Type:
+      b is U64Type || b is I64Type
+    case U64Type: false
+    case I8Type: b is I16Type || b is I32Type || b is I64Type
+    case I16Type: b is I32Type || b is I64Type
+    case I32Type: b is I64Type
+    case I64Type: false
+    case _: false
+  };
+}
+
+/** Whether every string matched by hole `a` is also matched by hole `b`. */
+export function isHoleSubtype(ctx: CheckerContext, a: Type, b: Type): boolean {
+  if (typesEqual(a, b)) {
+    return true;
+  }
+  if (isPlainStringType(b)) {
+    return true;
+  }
+  if (a is TypeParameterType) {
+    let {constraint} = a;
+    if (constraint != null && constraint !== a) {
+      return isHoleSubtype(ctx, constraint, b);
+    }
+    return false;
+  }
+  if (a is TypeAliasType && a.isStructuralRefinement) {
+    if (b is TypeAliasType && b.isStructuralRefinement) {
+      if (structuralRefinementImplies(ctx, a, b)) {
+        return true;
+      }
+    }
+    return isHoleSubtype(ctx, a.target, b);
+  }
+  if (isIntegerType(a) && isIntegerType(b)) {
+    return isIntegerHoleSubtype(a, b);
+  }
+  return false;
+}
+
+/** Whether a concrete literal substring `slice` matches canonical hole `hole`. */
+function matchSliceToHole(ctx: CheckerContext, slice: String, hole: Type): boolean {
+  if (isPlainStringType(hole)) {
+    return true;
+  }
+  if (isIntegerType(hole)) {
+    return isCanonicalIntSlice(slice, 0, slice.length, hole);
+  }
+  if (hole is TypeAliasType && hole.isStructuralRefinement) {
+    return evaluateRefinementForSlice(ctx, slice, hole);
+  }
+  // An open TypeParameterType cannot be matched statically by a concrete literal.
+  return false;
+}
+
+/** Whether `haystack` has `needle` at exact byte offset `pos`. */
+function matchesAtBytes(haystack: String, pos: i32, needle: String): boolean {
+  let nLen = needle.length;
+  if (pos < 0 || pos + nLen > haystack.length) {
+    return false;
+  }
+  var i = 0;
+  while (i < nLen) {
+    if (haystack.getByteAt(pos + i) != needle.getByteAt(i)) {
+      return false;
+    }
+    i += 1;
+  }
+  return true;
+}
+
+/** Find the earliest byte offset >= `from` where `needle` occurs in `haystack[..limit]`, or -1. */
+function findBytesInRange(haystack: String, needle: String, from: i32, limit: i32): i32 {
+  let nLen = needle.length;
+  if (nLen == 0) {
+    return if (from <= limit) from else -1;
+  }
+  let maxStart = limit - nLen;
+  var pos = from;
+  while (pos <= maxStart) {
+    if (matchesAtBytes(haystack, pos, needle)) {
+      return pos;
+    }
+    pos += 1;
+  }
+  return -1;
+}
+
+/**
+ * Compile-time exact existential matching of a concrete string `s` against a
+ * canonical `TemplateLiteralType` `tpl`.
+ */
+export function matchStringAgainstTemplate(
+  ctx: CheckerContext,
+  s: String,
+  tpl: TemplateLiteralType
+): boolean {
+  let texts = tpl.texts;
+  let holes = tpl.types;
+  let k = holes.length;
+  if (k == 0) {
+    return s == texts[0];
+  }
+  let prefix = texts[0];
+  let suffix = texts[k];
+  if (s.length < prefix.length + suffix.length) {
+    return false;
+  }
+  if (!matchesAtBytes(s, 0, prefix)) {
+    return false;
+  }
+  let bodyEnd = s.length - suffix.length;
+  if (!matchesAtBytes(s, bodyEnd, suffix)) {
+    return false;
+  }
+  let bodyStart = prefix.length;
+
+  // Fast path: all holes are plain String -> leftmost non-overlapping search.
+  var allPlainString = true;
+  for (let h in holes) {
+    if (!isPlainStringType(h)) {
+      allPlainString = false;
+      break;
+    }
+  }
+  if (allPlainString) {
+    var cursor = bodyStart;
+    for (var i = 1; i < k; i += 1) {
+      let sep = texts[i];
+      let found = findBytesInRange(s, sep, cursor, bodyEnd);
+      if (found < 0) {
+        return false;
+      }
+      cursor = found + sep.length;
+    }
+    return true;
+  }
+
+  // General case: memoized DP over (holeIdx, bytePos in [bodyStart..bodyEnd]).
+  let span = bodyEnd - bodyStart + 1;
+  let memo = new FixedArray<i32>(k * span, 0);
+  return matchStringDp(ctx, s, texts, holes, bodyStart, bodyEnd, 0, bodyStart, memo, span);
+}
+
+/** Whether byte `b` is a UTF-8 continuation byte (`10xxxxxx`). */
+function isUtf8Continuation(b: i32) {
+  return (b & 0xc0) == 0x80;
+}
+
+function matchStringDp(
+  ctx: CheckerContext,
+  s: String,
+  texts: Array<String>,
+  holes: Array<Type>,
+  bodyStart: i32,
+  bodyEnd: i32,
+  holeIdx: i32,
+  pos: i32,
+  memo: FixedArray<i32>,
+  span: i32
+): boolean {
+  let k = holes.length;
+  let key = holeIdx * span + (pos - bodyStart);
+  let cached = memo[key];
+  if (cached != 0) {
+    return cached == 1;
+  }
+
+  let hole = holes[holeIdx];
+  var matched = false;
+
+  if (holeIdx == k - 1) {
+    // Last hole consumes [pos..bodyEnd).
+    if (isPlainStringType(hole)) {
+      matched = true;
+    } else if (isIntegerType(hole)) {
+      matched = isCanonicalIntSlice(s, pos, bodyEnd, hole);
+    } else {
+      matched = matchSliceToHole(ctx, s.sliceBytes(pos, bodyEnd), hole);
+    }
+  } else {
+    let sep = texts[holeIdx + 1];
+    let sepLen = sep.length;
+
+    if (isPlainStringType(hole)) {
+      var cand = pos;
+      while (cand + sepLen <= bodyEnd) {
+        if (sepLen == 0) {
+          // Ensure valid UTF-8 boundary when splitting without a separator.
+          if (cand == bodyEnd || !isUtf8Continuation(s.getByteAt(cand))) {
+            if (matchStringDp(ctx, s, texts, holes, bodyStart, bodyEnd, holeIdx + 1, cand, memo, span)) {
+              matched = true;
+              break;
+            }
+          }
+          cand += 1;
+        } else {
+          let found = findBytesInRange(s, sep, cand, bodyEnd);
+          if (found < 0) {
+            break;
+          }
+          if (matchStringDp(ctx, s, texts, holes, bodyStart, bodyEnd, holeIdx + 1, found + sepLen, memo, span)) {
+            matched = true;
+            break;
+          }
+          cand = found + 1;
+        }
+      }
+    } else if (isIntegerType(hole)) {
+      let maxDigits = maxCanonicalIntDigits(hole);
+      var dLen = 1;
+      while (dLen <= maxDigits && pos + dLen + sepLen <= bodyEnd) {
+        let end = pos + dLen;
+        if (matchesAtBytes(s, end, sep) && isCanonicalIntSlice(s, pos, end, hole)) {
+          if (matchStringDp(ctx, s, texts, holes, bodyStart, bodyEnd, holeIdx + 1, end + sepLen, memo, span)) {
+            matched = true;
+            break;
+          }
+        }
+        dLen += 1;
+      }
+    } else {
+      // Structural `where` refinement hole.
+      var cand = pos;
+      while (cand + sepLen <= bodyEnd) {
+        if (sepLen == 0) {
+          if (cand == bodyEnd || !isUtf8Continuation(s.getByteAt(cand))) {
+            if (matchSliceToHole(ctx, s.sliceBytes(pos, cand), hole) &&
+                matchStringDp(ctx, s, texts, holes, bodyStart, bodyEnd, holeIdx + 1, cand, memo, span)) {
+              matched = true;
+              break;
+            }
+          }
+          cand += 1;
+        } else {
+          let found = findBytesInRange(s, sep, cand, bodyEnd);
+          if (found < 0) {
+            break;
+          }
+          if (matchSliceToHole(ctx, s.sliceBytes(pos, found), hole) &&
+              matchStringDp(ctx, s, texts, holes, bodyStart, bodyEnd, holeIdx + 1, found + sepLen, memo, span)) {
+            matched = true;
+            break;
+          }
+          cand = found + 1;
+        }
+      }
+    }
+  }
+
+  memo[key] = if (matched) 1 else 2;
+  return matched;
+}
+
+// ============================================================================
+// Template-to-Template Subtyping (isTemplateSubtype)
+// ============================================================================
+
+/**
+ * Checks whether every string described by `source` is also described by
+ * `target` (docs/design/template-literal-types.md §"Subtyping rules").
+ */
+export function isTemplateSubtype(
+  ctx: CheckerContext,
+  source: TemplateLiteralType,
+  target: TemplateLiteralType
+): boolean {
+  let sTexts = source.texts;
+  let sHoles = source.types;
+  let tTexts = target.texts;
+  let tHoles = target.types;
+  let m = sHoles.length;
+  let n = tHoles.length;
+  if (m == 0 || n == 0) {
+    return false;
+  }
+
+  // Outer anchors: t_0 must be a prefix of s_0 and t_n must be a suffix of s_m.
+  let t0 = tTexts[0];
+  let tn = tTexts[n];
+  let s0 = sTexts[0];
+  let sm = sTexts[m];
+  if (!matchesAtBytes(s0, 0, t0)) {
+    return false;
+  }
+  if (sm.length < tn.length || !matchesAtBytes(sm, sm.length - tn.length, tn)) {
+    return false;
+  }
+
+  let s0Stripped = s0.sliceBytes(t0.length, s0.length);
+  let smStripped = sm.sliceBytes(0, sm.length - tn.length);
+
+  // Fast path: single hole in target (n == 1).
+  if (n == 1) {
+    let b0 = tHoles[0];
+    if (isPlainStringType(b0)) {
+      return true;
+    }
+    return s0Stripped.length == 0 && smStripped.length == 0 &&
+        m == 1 && isHoleSubtype(ctx, sHoles[0], b0);
+  }
+
+  // Build stripped segments of S: segs[0..m].
+  let segs = new GrowableArray<String>(m + 1);
+  segs.push(s0Stripped);
+  for (var i = 1; i < m; i += 1) {
+    segs.push(sTexts[i]);
+  }
+  segs.push(smStripped);
+
+  // Prefix offsets for flat DP state indexing: stateIndex(segIdx, off) = segBase[segIdx] + off.
+  let segBase = new FixedArray<i32>(m + 1, 0);
+  var totalPos = 0;
+  for (var i = 0; i <= m; i += 1) {
+    segBase[i] = totalPos;
+    totalPos += segs[i].length + 1;
+  }
+  let memo = new FixedArray<i32>(totalPos * n, 0);
+  return templateSubDp(ctx, segs, sHoles, tTexts, tHoles, segBase, totalPos, 0, 0, 0, memo);
+}
+
+function templateSubDp(
+  ctx: CheckerContext,
+  segs: GrowableArray<String>,
+  sHoles: Array<Type>,
+  tTexts: Array<String>,
+  tHoles: Array<Type>,
+  segBase: FixedArray<i32>,
+  totalPos: i32,
+  segIdx: i32,
+  off: i32,
+  holeIdx: i32,
+  memo: FixedArray<i32>
+): boolean {
+  let m = sHoles.length;
+  let n = tHoles.length;
+  let state = holeIdx * totalPos + segBase[segIdx] + off;
+  let cached = memo[state];
+  if (cached != 0) {
+    return cached == 1;
+  }
+
+  let b = tHoles[holeIdx];
+  var ok = false;
+
+  if (holeIdx == n - 1) {
+    // Last hole of T consumes everything remaining in S.
+    if (isPlainStringType(b)) {
+      ok = true;
+    } else if (off == segs[segIdx].length && segIdx == m - 1 && segs[m].length == 0) {
+      // Exact single remaining hole A_{m-1}.
+      ok = isHoleSubtype(ctx, sHoles[m - 1], b);
+    } else if (segIdx == m) {
+      // Exact remaining literal suffix in segs[m][off..].
+      ok = matchSliceToHole(ctx, segs[m].sliceBytes(off, segs[m].length), b);
+    }
+  } else {
+    let sep = tTexts[holeIdx + 1];
+    let sepLen = sep.length;
+
+    if (isPlainStringType(b)) {
+      // Plain String hole consumes zero or more tokens of S up to any occurrence
+      // of `sep` in segs[s] for s >= segIdx.
+      var s = segIdx;
+      while (s <= m && !ok) {
+        let seg = segs[s];
+        var startOff = if (s == segIdx) off else 0;
+        if (sepLen == 0) {
+          while (startOff <= seg.length) {
+            if (startOff == seg.length || !isUtf8Continuation(seg.getByteAt(startOff))) {
+              if (templateSubDp(ctx, segs, sHoles, tTexts, tHoles, segBase, totalPos, s, startOff, holeIdx + 1, memo)) {
+                ok = true;
+                break;
+              }
+            }
+            startOff += 1;
+          }
+        } else {
+          var cand = startOff;
+          while (cand + sepLen <= seg.length) {
+            let found = findBytesInRange(seg, sep, cand, seg.length);
+            if (found < 0) {
+              break;
+            }
+            if (templateSubDp(ctx, segs, sHoles, tTexts, tHoles, segBase, totalPos, s, found + sepLen, holeIdx + 1, memo)) {
+              ok = true;
+              break;
+            }
+            cand = found + 1;
+          }
+        }
+        s += 1;
+      }
+    } else {
+      // Non-String hole B_j:
+      // Option 1: match a single hole A_{segIdx} of S right at the end of segs[segIdx],
+      // followed by `sep` at the start of segs[segIdx + 1].
+      if (off == segs[segIdx].length && segIdx < m && isHoleSubtype(ctx, sHoles[segIdx], b)) {
+        let nextSeg = segs[segIdx + 1];
+        if (matchesAtBytes(nextSeg, 0, sep)) {
+          if (templateSubDp(ctx, segs, sHoles, tTexts, tHoles, segBase, totalPos, segIdx + 1, sepLen, holeIdx + 1, memo)) {
+            ok = true;
+          }
+        }
+      }
+      // Option 2: match a constant literal substring inside segs[segIdx][off..end]
+      // followed by `sep` inside the same segment.
+      if (!ok) {
+        let seg = segs[segIdx];
+        if (sepLen == 0) {
+          var endOff = off;
+          while (endOff <= seg.length) {
+            if (endOff == seg.length || !isUtf8Continuation(seg.getByteAt(endOff))) {
+              if (matchSliceToHole(ctx, seg.sliceBytes(off, endOff), b) &&
+                  templateSubDp(ctx, segs, sHoles, tTexts, tHoles, segBase, totalPos, segIdx, endOff, holeIdx + 1, memo)) {
+                ok = true;
+                break;
+              }
+            }
+            endOff += 1;
+          }
+        } else {
+          var cand = off;
+          while (cand + sepLen <= seg.length) {
+            let found = findBytesInRange(seg, sep, cand, seg.length);
+            if (found < 0) {
+              break;
+            }
+            if (matchSliceToHole(ctx, seg.sliceBytes(off, found), b) &&
+                templateSubDp(ctx, segs, sHoles, tTexts, tHoles, segBase, totalPos, segIdx, found + sepLen, holeIdx + 1, memo)) {
+              ok = true;
+              break;
+            }
+            cand = found + 1;
+          }
+        }
+      }
+    }
+  }
+
+  memo[state] = if (ok) 1 else 2;
+  return ok;
+}
+
+/**
+ * Union subsumption check for string-pattern members: returns true when `wider`
+ * subsumes `narrower` in a union (`String | `/a/${String}`` -> `String`,
+ * `` `/${String}` | `/${String}.zena` `` -> `` `/${String}` ``,
+ * `` `/${String}` | '/usr/bin' `` -> `` `/${String}` ``).
+ */
+export function templateUnionSubsumes(ctx: CheckerContext, wider: Type, narrower: Type): boolean {
+  let w = unwrapAliases(wider);
+  let n = unwrapAliases(narrower);
+  if (isPlainStringType(w)) {
+    return n is TemplateLiteralType || n is StringLiteralType;
+  }
+  if (w is TemplateLiteralType) {
+    if (n is StringLiteralType) {
+      return matchStringAgainstTemplate(ctx, n.value, w);
+    }
+    if (n is TemplateLiteralType) {
+      return isTemplateSubtype(ctx, n, w);
+    }
+  }
+  if (w is UnionT) {
+    for (let m in w.types) {
+      if (templateUnionSubsumes(ctx, m, n)) {
+        return true;
+      }
+    }
+  }
+  if (w is StringLiteralType && n is StringLiteralType) {
+    return w.value == n.value;
+  }
+  return false;
+}
+
+/**
+ * Formats a `TemplateLiteralType` as human-readable Zena syntax (used by
+ * `typeToString`).
+ */
+export function templateTypeToString(tpl: TemplateLiteralType): String {
+  let sb = new StringBuilder();
+  sb.append('`');
+  let texts = tpl.texts;
+  let holes = tpl.types;
+  for (var i = 0; i < texts.length; i += 1) {
+    sb.append(texts[i]);
+    if (i < holes.length) {
+      sb.append('${');
+      sb.append(typeToString(holes[i]));
+      sb.append('}');
+    }
+  }
+  sb.append('`');
+  return sb.toString();
+}
+
+/**
+ * Peels aliases (`distinct`, `opaque`, `where` refinements, plain aliases) off
+ * `t` and returns the underlying string pattern (`TemplateLiteralType`,
+ * `StringLiteralType`, or string-pattern `UnionType`) if `t` is one, else null.
+ */
+export function underlyingStringPattern(t: Type): Type | null {
+  var cur = t;
+  var hops = 0;
+  while (cur is TypeAliasType && hops < 32) {
+    if (cur.resolving) {
+      return null;
+    }
+    cur = cur.target;
+    hops += 1;
+  }
+  if (cur is TemplateLiteralType || cur is StringLiteralType) {
+    return cur;
+  }
+  if (cur is UnionT && isStringPatternType(cur)) {
+    return cur;
+  }
+  return null;
+}
+
+/**
+ * Whether `t` is directly a template literal type, a string-pattern union
+ * containing at least one template literal or string literal, or a `distinct`/
+ * `opaque`/`where` alias over one, suitable as a top-level host boundary check.
+ */
+export function isDirectTemplateCheckType(t: Type): boolean {
+  return underlyingStringPattern(t) != null;
+}
+
+/**
+ * Finds the first `TemplateLiteralType` (or `distinct`/`opaque` alias over one)
+ * anywhere inside `t` (for host-boundary and nested-cast checks), or null.
+ */
+export function templateIn(t: Type, depth: i32 = 16): Type | null {
+  if (depth <= 0) { return null; }
+  let next = depth - 1;
+  return match (t) {
+    case TemplateLiteralType: t
+    case TypeAliasType as alias: {
+      if (alias.resolving) { return null; }
+      alias.resolving = true;
+      let inArgs = templateInList(alias.typeArguments, next);
+      if (inArgs != null) {
+        alias.resolving = false;
+        return inArgs;
+      }
+      let inner = templateIn(alias.target, next);
+      alias.resolving = false;
+      if (inner != null && alias.isDistinct && inner === alias.target) {
+        alias
+      } else {
+        inner
+      }
+    }
+    case ArrayType {elementType}: templateIn(elementType, next)
+    case TupleType {elementTypes}: templateInList(elementTypes, next)
+    case InlineTupleType {elementTypes}: templateInList(elementTypes, next)
+    case UnionT {types}: templateInList(types, next)
+    case RecordType as rec: {
+      for (let key in rec.properties.keys()) {
+        if (let (true, propType) = rec.properties.get(key)) {
+          let found = templateIn(propType, next);
+          if (found != null) { return found; }
+        }
+      }
+      null
+    }
+    case FunctionType as fn: {
+      let inParams = templateInList(fn.parameters, next);
+      if (inParams != null) { return inParams; }
+      templateIn(fn.returnType, next)
+    }
+    case ClassType as ct: templateInList(ct.typeArguments, next)
+    case InterfaceType as it: templateInList(it.typeArguments, next)
+    case MixinType as mt: templateInList(mt.typeArguments, next)
+    case _: null
+  };
+}
+
+function templateInList(types: Array<Type> | null, depth: i32): Type | null {
+  if (types == null) { return null; }
+  for (let t in types) {
+    let found = templateIn(t, depth);
+    if (found != null) { return found; }
+  }
+  return null;
+}
+
+/**
+ * Formats the runtime `ContractError` message for a failed cast or host check
+ * against `target` (e.g., ``AbsolutePath (`/${String}`) does not match``).
+ */
+export function templateFailureMessage(target: Type): String {
+  if (target is TypeAliasType) {
+    let inner = underlyingStringPattern(target);
+    if (inner != null) {
+      return `${target.name} (${typeToString(inner)}) does not match`;
+    }
+    return `${target.name} does not match`;
+  }
+  return `${typeToString(target)} does not match`;
+}
+
+/**
+ * Tri-valued compile-time match of a concrete string literal `s` against a
+ * string-pattern target `pattern` (`TemplateLiteralType`, `StringLiteralType`,
+ * string-pattern `UnionType`, or alias over one):
+ *   1  = definitely matches
+ *   0  = definitely fails
+ *  -1  = unknown (contains a `where` refinement hole or open type parameter
+ *        whose static evaluation gave up)
+ */
+export function matchStringAgainstPatternTri(
+  ctx: CheckerContext,
+  s: String,
+  pattern: Type
+): i32 {
+  let u = underlyingStringPattern(pattern) ?? unwrapAliases(pattern);
+  if (u is StringLiteralType) {
+    return if (s == u.value) 1 else 0;
+  }
+  if (u is UnionT) {
+    var anyUnknown = false;
+    for (let m in u.types) {
+      let r = matchStringAgainstPatternTri(ctx, s, m);
+      if (r == 1) { return 1; }
+      if (r == -1) { anyUnknown = true; }
+    }
+    return if (anyUnknown) -1 else 0;
+  }
+  if (u is TemplateLiteralType) {
+    if (matchStringAgainstTemplate(ctx, s, u)) {
+      return 1;
+    }
+    // Check if any hole is a structural refinement or open type parameter and
+    // replacing such holes with plain String would match (meaning failure might
+    // merely be WhereEvaluator giving up).
+    var hasUnevaluableHole = false;
+    let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
+    if (stringType != null) {
+      let relaxed = new GrowableArray<Type>(u.types.length);
+      for (let h in u.types) {
+        if (h is TypeAliasType && h.isStructuralRefinement) {
+          hasUnevaluableHole = true;
+          let base = unwrapAliases(refinementBase(h));
+          if (isIntegerType(base)) {
+            relaxed.push(base);
+          } else {
+            relaxed.push(stringType);
+          }
+        } else if (h is TypeParameterType) {
+          hasUnevaluableHole = true;
+          relaxed.push(stringType);
+        } else {
+          relaxed.push(h);
+        }
+      }
+      if (hasUnevaluableHole) {
+        let relaxedTpl = new TemplateLiteralType(u.texts, relaxed);
+        if (!matchStringAgainstTemplate(ctx, s, relaxedTpl)) {
+          return 0;
+        }
+        // For single refinement hole `p${R}q`, get exact tri-valued verdict.
+        if (u.types.length == 1 && u.types[0] is TypeAliasType) {
+          let pLen = u.texts[0].length;
+          let sLen = u.texts[1].length;
+          return evaluateRefinementForSliceTri(
+              ctx, s.sliceBytes(pLen, s.length - sLen), u.types[0] as TypeAliasType);
+        }
+        return -1;
+      }
+    }
+    return 0;
+  }
+  return 0;
+}
+
+// ============================================================================
+// Narrowing Bridge Helpers (startsWith / endsWith / contains / == / length)
+// ============================================================================
+
+/**
+ * Sound exact intersection of `p${String}` and `${String}q`:
+ * includes every valid non-empty overlap `p + q[k..]` where suffix of `p` of
+ * length `k` equals prefix of `q` of length `k`, unioned with `p${String}q`.
+ */
+export function combinePrefixSuffix(ctx: CheckerContext, p: String, q: String): Type {
+  let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
+  if (stringType == null) {
+    return new ErrorType();
+  }
+  if (p.length == 0 && q.length == 0) {
+    return stringType;
+  }
+  let arms = new GrowableArray<Type>();
+  let maxOverlap = if (p.length < q.length) p.length else q.length;
+  var k = maxOverlap;
+  while (k >= 1) {
+    if (p.sliceBytes(p.length - k, p.length) == q.sliceBytes(0, k)) {
+      arms.push(new StringLiteralType(p + q.sliceBytes(k, q.length)));
+    }
+    k -= 1;
+  }
+  arms.push(new TemplateLiteralType(growable<String>([p, q]), growable<Type>([stringType])));
+  if (arms.length == 1) {
+    return arms[0];
+  }
+  return createUnionType(arms, ctx, null);
+}
+
+/** Whether any non-empty suffix of `a` equals a prefix of `b`, or `a` contains `b`. */
+function mayOverlapText(a: String, b: String): boolean {
+  if (b.length == 0) { return false; }
+  if (a.contains(b)) { return true; }
+  let maxK = if (a.length < b.length) a.length else b.length;
+  var k = 1;
+  while (k <= maxK) {
+    if (a.sliceBytes(a.length - k, a.length) == b.sliceBytes(0, k)) {
+      return true;
+    }
+    k += 1;
+  }
+  return false;
+}
+
+/**
+ * Soundly intersects `current` with `p${String}` (from `s.startsWith(p)`).
+ * Returns `never` when disjoint (e.g. `` `POST /${String}` `` and `'GET '`).
+ */
+export function intersectStringWithPrefix(ctx: CheckerContext, current: Type, p: String): Type {
+  if (p.length == 0) {
+    return current;
+  }
+  let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
+  if (stringType == null) {
+    return current;
+  }
+  let u = unwrapAliases(current);
+  if (isPlainStringType(u)) {
+    return new TemplateLiteralType(growable<String>([p, '']), growable<Type>([stringType]));
+  }
+  if (u is StringLiteralType) {
+    return if (u.value.startsWith(p)) current else new NeverType();
+  }
+  if (u is UnionT) {
+    let kept = new GrowableArray<Type>();
+    for (let m in u.types) {
+      let inter = intersectStringWithPrefix(ctx, m, p);
+      if (!(inter is NeverType)) {
+        kept.push(inter);
+      }
+    }
+    if (kept.length == 0) { return new NeverType(); }
+    if (kept.length == 1) { return kept[0]; }
+    return createUnionType(kept, ctx, null);
+  }
+  if (u is TemplateLiteralType) {
+    let t0 = u.texts[0];
+    if (t0.startsWith(p)) {
+      return current;
+    }
+    if (p.startsWith(t0)) {
+      let rem = p.sliceBytes(t0.length, p.length);
+      if (u.types.length == 1 && isPlainStringType(u.types[0])) {
+        return combinePrefixSuffix(ctx, p, u.texts[1]);
+      }
+      // `${String}m${String}` & `p${String}`
+      if (u.types.length == 2 && t0.length == 0 && u.texts[2].length == 0 &&
+          isPlainStringType(u.types[0]) && isPlainStringType(u.types[1])) {
+        let mid = u.texts[1];
+        if (p.contains(mid)) {
+          return new TemplateLiteralType(growable<String>([p, '']), growable<Type>([stringType]));
+        }
+        let arms = new GrowableArray<Type>();
+        let maxK = if (p.length < mid.length) p.length else mid.length;
+        var k = maxK;
+        while (k >= 1) {
+          if (p.sliceBytes(p.length - k, p.length) == mid.sliceBytes(0, k)) {
+            let combined = p + mid.sliceBytes(k, mid.length);
+            arms.push(new TemplateLiteralType(growable<String>([combined, '']), growable<Type>([stringType])));
+          }
+          k -= 1;
+        }
+        arms.push(new TemplateLiteralType(
+            growable<String>([p, mid, '']),
+            growable<Type>([stringType, stringType])));
+        return if (arms.length == 1) arms[0] else createUnionType(arms, ctx, null);
+      }
+      if (u.types.length >= 2 && isPlainStringType(u.types[0]) &&
+          !mayOverlapText(rem, u.texts[1])) {
+        let newTexts = new GrowableArray<String>(u.texts.length);
+        newTexts.push(p);
+        for (var i = 1; i < u.texts.length; i += 1) {
+          newTexts.push(u.texts[i]);
+        }
+        return new TemplateLiteralType(newTexts, u.types);
+      }
+      return current;
+    }
+    return new NeverType();
+  }
+  return current;
+}
+
+/**
+ * Soundly intersects `current` with `${String}q` (from `s.endsWith(q)`).
+ * Returns `never` when disjoint.
+ */
+export function intersectStringWithSuffix(ctx: CheckerContext, current: Type, q: String): Type {
+  if (q.length == 0) {
+    return current;
+  }
+  let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
+  if (stringType == null) {
+    return current;
+  }
+  let u = unwrapAliases(current);
+  if (isPlainStringType(u)) {
+    return new TemplateLiteralType(growable<String>(['', q]), growable<Type>([stringType]));
+  }
+  if (u is StringLiteralType) {
+    return if (u.value.endsWith(q)) current else new NeverType();
+  }
+  if (u is UnionT) {
+    let kept = new GrowableArray<Type>();
+    for (let m in u.types) {
+      let inter = intersectStringWithSuffix(ctx, m, q);
+      if (!(inter is NeverType)) {
+        kept.push(inter);
+      }
+    }
+    if (kept.length == 0) { return new NeverType(); }
+    if (kept.length == 1) { return kept[0]; }
+    return createUnionType(kept, ctx, null);
+  }
+  if (u is TemplateLiteralType) {
+    let lastIdx = u.texts.length - 1;
+    let tk = u.texts[lastIdx];
+    if (tk.endsWith(q)) {
+      return current;
+    }
+    if (q.endsWith(tk)) {
+      let rem = q.sliceBytes(0, q.length - tk.length);
+      if (u.types.length == 1 && isPlainStringType(u.types[0])) {
+        return combinePrefixSuffix(ctx, u.texts[0], q);
+      }
+      // `${String}m${String}` & `${String}q`
+      if (u.types.length == 2 && u.texts[0].length == 0 && tk.length == 0 &&
+          isPlainStringType(u.types[0]) && isPlainStringType(u.types[1])) {
+        let mid = u.texts[1];
+        if (q.contains(mid)) {
+          return new TemplateLiteralType(growable<String>(['', q]), growable<Type>([stringType]));
+        }
+        let arms = new GrowableArray<Type>();
+        let maxK = if (mid.length < q.length) mid.length else q.length;
+        var k = maxK;
+        while (k >= 1) {
+          if (mid.sliceBytes(mid.length - k, mid.length) == q.sliceBytes(0, k)) {
+            let combined = mid.sliceBytes(0, mid.length - k) + q;
+            arms.push(new TemplateLiteralType(growable<String>(['', combined]), growable<Type>([stringType])));
+          }
+          k -= 1;
+        }
+        arms.push(new TemplateLiteralType(
+            growable<String>(['', mid, q]),
+            growable<Type>([stringType, stringType])));
+        return if (arms.length == 1) arms[0] else createUnionType(arms, ctx, null);
+      }
+      if (u.types.length >= 2 && isPlainStringType(u.types[u.types.length - 1]) &&
+          !mayOverlapText(u.texts[lastIdx - 1], rem)) {
+        let newTexts = new GrowableArray<String>(u.texts.length);
+        for (var i = 0; i < lastIdx; i += 1) {
+          newTexts.push(u.texts[i]);
+        }
+        newTexts.push(q);
+        return new TemplateLiteralType(newTexts, u.types);
+      }
+      return current;
+    }
+    return new NeverType();
+  }
+  return current;
+}
+
+/**
+ * Soundly intersects `current` with `${String}m${String}` (from `s.contains(m)`).
+ */
+export function intersectStringWithContains(ctx: CheckerContext, current: Type, m: String): Type {
+  if (m.length == 0) {
+    return current;
+  }
+  let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
+  if (stringType == null) {
+    return current;
+  }
+  let u = unwrapAliases(current);
+  if (isPlainStringType(u)) {
+    return new TemplateLiteralType(growable<String>(['', m, '']), growable<Type>([stringType, stringType]));
+  }
+  if (u is StringLiteralType) {
+    return if (u.value.contains(m)) current else new NeverType();
+  }
+  if (u is UnionT) {
+    let kept = new GrowableArray<Type>();
+    for (let arm in u.types) {
+      let inter = intersectStringWithContains(ctx, arm, m);
+      if (!(inter is NeverType)) {
+        kept.push(inter);
+      }
+    }
+    if (kept.length == 0) { return new NeverType(); }
+    if (kept.length == 1) { return kept[0]; }
+    return createUnionType(kept, ctx, null);
+  }
+  if (u is TemplateLiteralType) {
+    for (let seg in u.texts) {
+      if (seg.contains(m)) {
+        return current;
+      }
+    }
+    if (u.types.length == 1 && isPlainStringType(u.types[0])) {
+      let p = u.texts[0];
+      let q = u.texts[1];
+      if (p.length == 0 && q.length == 0) {
+        return new TemplateLiteralType(growable<String>(['', m, '']), growable<Type>([stringType, stringType]));
+      }
+      if (q.length == 0) {
+        // `p${String}` & `${String}m${String}`
+        let arms = new GrowableArray<Type>();
+        let maxK = if (p.length < m.length) p.length else m.length;
+        var k = maxK;
+        while (k >= 1) {
+          if (p.sliceBytes(p.length - k, p.length) == m.sliceBytes(0, k)) {
+            arms.push(new TemplateLiteralType(
+                growable<String>([p + m.sliceBytes(k, m.length), '']),
+                growable<Type>([stringType])));
+          }
+          k -= 1;
+        }
+        arms.push(new TemplateLiteralType(
+            growable<String>([p, m, '']),
+            growable<Type>([stringType, stringType])));
+        return if (arms.length == 1) arms[0] else createUnionType(arms, ctx, null);
+      }
+      if (p.length == 0) {
+        // `${String}q` & `${String}m${String}`
+        let arms = new GrowableArray<Type>();
+        let maxK = if (m.length < q.length) m.length else q.length;
+        var k = maxK;
+        while (k >= 1) {
+          if (m.sliceBytes(m.length - k, m.length) == q.sliceBytes(0, k)) {
+            arms.push(new TemplateLiteralType(
+                growable<String>(['', m.sliceBytes(0, m.length - k) + q]),
+                growable<Type>([stringType])));
+          }
+          k -= 1;
+        }
+        arms.push(new TemplateLiteralType(
+            growable<String>(['', m, q]),
+            growable<Type>([stringType, stringType])));
+        return if (arms.length == 1) arms[0] else createUnionType(arms, ctx, null);
+      }
+      if (!mayOverlapText(p, m) && !mayOverlapText(m, q) && !(p + q).contains(m)) {
+        return new TemplateLiteralType(
+            growable<String>([p, m, q]),
+            growable<Type>([stringType, stringType]));
+      }
+    }
+    return current;
+  }
+  return current;
+}
+
+/**
+ * False-branch narrowing for a string predicate (`startsWith`, `endsWith`,
+ * `contains`, `is T`, `== 'lit'`): removes every arm of a union that is a
+ * subtype of `excludedPattern`.
+ */
+export function subtractStringPatternFromUnion(
+  ctx: CheckerContext,
+  current: Type,
+  excludedPattern: Type
+): Type {
+  let u = unwrapAliases(current);
+  if (u is UnionT) {
+    let remaining = new GrowableArray<Type>();
+    for (let arm in u.types) {
+      let covered = if (arm is StringLiteralType) {
+        matchStringAgainstPatternTri(ctx, arm.value, excludedPattern) == 1
+      } else if (arm is TemplateLiteralType) {
+        templateUnionSubsumes(ctx, excludedPattern, arm)
+      } else {
+        typesEqual(arm, excludedPattern)
+      };
+      if (!covered) {
+        remaining.push(arm);
+      }
+    }
+    if (remaining.length == 0) { return new NeverType(); }
+    if (remaining.length == 1) { return remaining[0]; }
+    return createUnionType(remaining, ctx, null);
+  }
+  if (u is StringLiteralType && matchStringAgainstPatternTri(ctx, u.value, excludedPattern) == 1) {
+    return new NeverType();
+  }
+  if (u is TemplateLiteralType && templateUnionSubsumes(ctx, excludedPattern, u)) {
+    return new NeverType();
+  }
+  return current;
+}
+
+/**
+ * True-branch narrowing for `x is T` when `T` is a string-pattern type:
+ * if `current` is a string-pattern union (e.g. `Route = `GET /${String}` | `POST /${String}``)
+ * and `target` is a wider pattern (e.g. `` `GET ${String}` ``), keeps each arm
+ * that is a subtype of `target` (or intersects with `target` when `target` is
+ * narrower), rather than widening `Route` to `target`.
+ */
+export function intersectStringPatternForIs(
+  ctx: CheckerContext,
+  current: Type,
+  target: Type
+): Type {
+  let curU = unwrapAliases(current);
+  let tgtPat = underlyingStringPattern(target);
+  if (tgtPat == null) {
+    return target;
+  }
+  if (curU is UnionT) {
+    let kept = new GrowableArray<Type>();
+    for (let arm in curU.types) {
+      let armU = unwrapAliases(arm);
+      if (armU is StringLiteralType) {
+        if (matchStringAgainstPatternTri(ctx, armU.value, tgtPat) != 0) {
+          kept.push(arm);
+        }
+      } else if (armU is TemplateLiteralType) {
+        if (templateUnionSubsumes(ctx, tgtPat, armU)) {
+          kept.push(arm);
+        } else if (templateUnionSubsumes(ctx, armU, tgtPat)) {
+          kept.push(target);
+        } else if (tgtPat is TemplateLiteralType && tgtPat.types.length == 1 &&
+            isPlainStringType(tgtPat.types[0])) {
+          // Intersect arm with prefix and suffix of `tgtPat`.
+          var narrowed = arm;
+          if (tgtPat.texts[0].length > 0) {
+            narrowed = intersectStringWithPrefix(ctx, narrowed, tgtPat.texts[0]);
+          }
+          if (!(narrowed is NeverType) && tgtPat.texts[1].length > 0) {
+            narrowed = intersectStringWithSuffix(ctx, narrowed, tgtPat.texts[1]);
+          }
+          if (!(narrowed is NeverType)) {
+            kept.push(narrowed);
+          }
+        } else {
+          kept.push(target);
+        }
+      } else if (isPlainStringType(armU)) {
+        kept.push(target);
+      }
+    }
+    if (kept.length == 0) { return new NeverType(); }
+    if (kept.length == 1) { return kept[0]; }
+    return createUnionType(kept, ctx, null);
+  }
+  return target;
+}
+
+/**
+ * Eliminates `StringLiteralType` arms of a union whose UTF-8 byte length
+ * violates `len >= minLen` (or `len <= maxLen` when `maxLen >= 0`).
+ * Enables `s.startsWith('/') && s.endsWith('/') && s.utf8.length >= 2` to
+ * narrow `'/' | \`/\${String}/\`` to `` \`/\${String}/\` ``.
+ */
+export function filterStringLiteralsByLength(
+  ctx: CheckerContext,
+  current: Type,
+  minUtf8: i32,
+  maxUtf8: i32
+): Type {
+  let u = unwrapAliases(current);
+  if (u is UnionT) {
+    let remaining = new GrowableArray<Type>();
+    for (let arm in u.types) {
+      let au = unwrapAliases(arm);
+      if (au is StringLiteralType) {
+        let len = au.value.length;
+        if (len < minUtf8 || (maxUtf8 >= 0 && len > maxUtf8)) {
+          continue;
+        }
+      }
+      remaining.push(arm);
+    }
+    if (remaining.length == 0) { return new NeverType(); }
+    if (remaining.length == 1) { return remaining[0]; }
+    if (remaining.length == u.types.length) { return current; }
+    return createUnionType(remaining, ctx, null);
+  }
+  if (u is StringLiteralType) {
+    let len = u.value.length;
+    if (len < minUtf8 || (maxUtf8 >= 0 && len > maxUtf8)) {
+      return new NeverType();
+    }
+  }
+  return current;
+}

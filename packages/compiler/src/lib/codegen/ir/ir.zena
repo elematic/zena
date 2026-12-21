@@ -95,7 +95,7 @@ import {
   AsExpression, CallExpression, ContractClause, Expression, Node, Parameter,
 } from '../../ast.zena';
 import { Symbol } from '../../scope/symbol.zena';
-import { ClassType, InterfaceType } from '../../types.zena';
+import { ClassType, InterfaceType, Type } from '../../types.zena';
 
 export enum IrOp {
   nop,
@@ -1307,6 +1307,31 @@ export final class IrBody {
   /** Where the instructions and values came from; see `IrSources`. */
   var sources: IrSources | null = null;
 
+  /** Known constant string text produced by SSA instructions (`lowerStringLiteral`). */
+  var stringConstants: HashMap<i32, String> | null = null;
+  /** Semantic template-literal / string-pattern types of SSA values for value analysis. */
+  var stringPatternTypes: HashMap<i32, Type> | null = null;
+
+  noteStringConstant(inst: i32, text: String): void {
+    if (inst < 0) { return; }
+    var m = this.stringConstants;
+    if (m == null) {
+      m = new HashMap<i32, String>();
+      this.stringConstants = m;
+    }
+    m[inst] = text;
+  }
+
+  noteStringPattern(inst: i32, t: Type): void {
+    if (inst < 0) { return; }
+    var m = this.stringPatternTypes;
+    if (m == null) {
+      m = new HashMap<i32, Type>();
+      this.stringPatternTypes = m;
+    }
+    m[inst] = t;
+  }
+
   /**
    * A copy that shares nothing a pass changes: the instruction arrays,
    * the blocks, the constant pools and the side tables. The type and
@@ -1336,6 +1361,18 @@ export final class IrBody {
     for (let r in this.adoptReturns) { copy.adoptReturns.add(r); }
     copy.sources = this.sources;
     this.sources = null;
+    let sc = this.stringConstants;
+    if (sc != null) {
+      let scCopy = new HashMap<i32, String>();
+      for (let {key, value} in sc) { scCopy[key] = value; }
+      copy.stringConstants = scCopy;
+    }
+    let sp = this.stringPatternTypes;
+    if (sp != null) {
+      let spCopy = new HashMap<i32, Type>();
+      for (let {key, value} in sp) { spCopy[key] = value; }
+      copy.stringPatternTypes = spCopy;
+    }
     return copy;
   }
 

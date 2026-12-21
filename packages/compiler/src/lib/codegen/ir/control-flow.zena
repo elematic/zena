@@ -36,6 +36,7 @@ import {
   stepInlineValue, scopedFieldTypesAt, getCellStruct,
 } from '../type-mapping.zena';
 import { IrBody, IrOp, IrRefField, IrRefFunc, IrRefGlobal, IrRefTag } from './ir.zena';
+import { isStringLikeType } from '../../checker/template-literals.zena';
 import { lowerLoopInvariants } from './contracts.zena';
 import { emitGeneratorDispose } from './generators.zena';
 import { boxInline, heldInline, lowerIntoSlots, memberTest, returnInlineTail, coalesceArmAdaptation, exactLiteralFields, inSuspensionBody, lowerExpr, lowerExprRaw, lowerOptionalChainCoalesce, lowerStmt, multiSource, MultiValues, inlineMembersMatching, pathElements, representativeMember, tupleRestIndexOf, tupleTagTest, unboxTuples, packHeldRecord, returnSlotVt, suspendOnFuture, throwStmt, varDecl } from './lowering.zena';
@@ -3934,7 +3935,11 @@ export function lowerNullishCoalesce(cx: LoweringContext, bin: BinaryExpression)
  * half; the checker rejects a plain `for` over it.
  */
 export function lowerForInIterator(cx: LoweringContext, stmt: ForInStatement, iterableType: Type): void {
-  let resolved = cx.resolveSelfType(iterableType);
+  var resolved = cx.resolveSelfType(iterableType);
+  if (!(resolved is ClassType) && isStringLikeType(resolved)) {
+    let sc = cx.wasm.stringClass;
+    if (sc != null) { resolved = sc; }
+  }
   var iter = -1;
   // The interface iterated, for the shape of its `next()` steps.
   var protocol: InterfaceType | null = null;

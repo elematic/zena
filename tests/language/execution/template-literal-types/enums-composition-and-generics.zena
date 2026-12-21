@@ -1,0 +1,110 @@
+// @mode: run
+// @stdout: ok
+
+// Enum formatting alignment in template expressions, `where`/`distinct`/`opaque`
+// composition, generic specialization sharing with String, and String operators.
+
+import { Box } from 'zena:core';
+import { HashMap } from 'zena:collections';
+
+enum HttpMethod {
+  Get = 'GET',
+  Post = 'POST',
+}
+
+enum Status {
+  Ok = 200,
+  NotFound = 404,
+}
+
+type AbsolutePath = `/${String}`;
+type Route = `${HttpMethod} /${String}`;
+type StatusLine = `HTTP ${Status}`;
+type CleanPath = `/${String}` where (!self.contains('..'));
+distinct type DistinctPath = `/${String}`;
+export opaque type SafePath = `/${String}` where (!self.contains('..') && !self.contains('//'));
+
+function check(cond: boolean, label: String): void {
+  if (!cond) {
+    throw new Error('FAILED: ' + label);
+  }
+}
+
+function makeRoute(m: HttpMethod, seg: String): Route {
+  return `${m} /${seg}`;
+}
+
+function makeStatus(s: Status): StatusLine {
+  return `HTTP ${s}`;
+}
+
+function failsContract(fn: () => void): boolean {
+  try {
+    fn();
+    return false;
+  } catch (e) {
+    return e is ContractError;
+  }
+}
+
+export function main(): void {
+  // Enum formatting matches hole type (string-backed and i32-backed).
+  let r1 = makeRoute(HttpMethod.Get, 'users');
+  let r2 = makeRoute(HttpMethod.Post, 'items');
+  check(r1 == 'GET /users', 'string enum route 1');
+  check(r2 == 'POST /items', 'string enum route 2');
+  check(r1 is Route, 'runtime route matches Route');
+
+  let sl1 = makeStatus(Status.Ok);
+  let sl2 = makeStatus(Status.NotFound);
+  check(sl1 == 'HTTP 200', 'i32 enum status 200');
+  check(sl2 == 'HTTP 404', 'i32 enum status 404');
+  check(sl1 is StatusLine, 'runtime status matches StatusLine');
+
+  // `+` concatenation synthesis and String operators (`==`, `!=`, `<`).
+  let name: String = 'bin';
+  let usr = '/usr/' + name;
+  let ext = usr + '.zena';
+  check(ext == '/usr/bin.zena', 'concat result');
+  check(usr != ext, '!= on template types');
+  check(usr < ext, '< on template types');
+
+  // `where` composition: template check first, then `where` clause.
+  let rawOk: String = '/a/b';
+  let rawRel: String = 'a/b';
+  let rawDot: String = '/a/../b';
+  let clean = rawOk as CleanPath;
+  check(clean == '/a/b', 'CleanPath ok');
+  check(failsContract(() => { let _ = rawRel as CleanPath; }), 'CleanPath fails template');
+  check(failsContract(() => { let _ = rawDot as CleanPath; }), 'CleanPath fails where');
+
+  // `distinct` and `opaque` composition.
+  let dp = rawOk as DistinctPath;
+  check((dp as String) == '/a/b', 'DistinctPath unwrap');
+  check(failsContract(() => { let _ = rawRel as DistinctPath; }), 'DistinctPath fails check');
+  check(rawOk is DistinctPath, 'is DistinctPath true');
+  check(!(rawRel is DistinctPath), 'is DistinctPath false');
+
+  let sp = rawOk as SafePath;
+  check((sp as String) == '/a/b', 'SafePath ok');
+  let rawDoubleSlash: String = '/a//b';
+  check(failsContract(() => { let _ = rawDoubleSlash as SafePath; }), 'SafePath fails //');
+
+  // Generic specialization sharing with String (`GrowableArray`, `Box`, `HashMap`).
+  let paths = new GrowableArray<AbsolutePath>();
+  paths.push('/a');
+  paths.push('/b');
+  let strs = new GrowableArray<String>();
+  strs.push('x');
+  check(paths.length == 2 && paths[0] == '/a' && strs[0] == 'x', 'GrowableArray sharing');
+
+  let boxStr: Box<String> = new Box(`user:${name}`);
+  check(boxStr.value == 'user:bin', 'Box widening');
+
+  let counts = new HashMap<AbsolutePath, i32>();
+  counts['/a'] = 10;
+  counts['/b'] = 20;
+  check((counts.get('/a') ?? 0) == 10 && (counts.get('/b') ?? 0) == 20, 'HashMap<AbsolutePath, i32>');
+
+  console.log('ok');
+}

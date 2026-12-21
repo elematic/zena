@@ -41,6 +41,7 @@ import {
   computeOwnIntervals
 } from './ownership.zena';
 import { gainsRefinement, isAssignableTo, refinementIn, typesEqual } from './relations.zena';
+import { underlyingStringPattern } from './template-literals.zena';
 import { subtractNullFromType } from './unions.zena';
 
 export function lookupBindingTypeInDeps(ctx: CheckerContext, sym: Symbol): Type | null {
@@ -108,10 +109,20 @@ function isInterfaceNarrowing(declared: Type, narrowed: Type): boolean {
  * nominal barrier.
  */
 function isNominalRefinementNarrowing(ctx: CheckerContext, declared: Type, narrowed: Type): boolean {
-  if (!(narrowed is TypeAliasType) || narrowed.predicate == null || narrowed.isStructuralRefinement) {
+  if (!(narrowed is TypeAliasType) || narrowed.isStructuralRefinement) {
     return false;
   }
-  return isAssignableTo(ctx, declared, castRefinementBase(narrowed));
+  if (narrowed.predicate != null) {
+    return isAssignableTo(ctx, declared, castRefinementBase(narrowed));
+  }
+  if (narrowed.isDistinct && underlyingStringPattern(narrowed) != null) {
+    let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
+    if (stringType != null) {
+      return isAssignableTo(ctx, declared, stringType) ||
+          isAssignableTo(ctx, stringType, declared);
+    }
+  }
+  return false;
 }
 
 /**

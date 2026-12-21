@@ -4,10 +4,10 @@ import {
   AsPattern, BindingPattern, BlockStatement, BooleanLiteral, ClassPattern,
   EnumDeclaration, Expression, ExpressionStatement, Identifier,
   IdentifierPattern, LogicalPattern, MatchExpression, MemberExpression, Node,
-  NullLiteral, NumberLiteral, RecordPattern, StringLiteral
+  NullLiteral, NumberLiteral, RecordPattern, StringLiteral, TemplateLiteralTypeAnnotation
 } from '../ast.zena';
 import {
-  BoolLiteralType, BooleanType, ClassType, EnumType, InterfaceType, NeverType, NullType, NumLiteralType, RecordType as RecordT, StringLiteralType, Type, UnionType as UnionT, VoidType, baseType, isBooleanLike, refinementConditions, sameInterfaceDeclaration, typeToString, unwrapAliases
+  BoolLiteralType, BooleanType, ClassType, EnumType, InterfaceType, NeverType, NullType, NumLiteralType, RecordType as RecordT, StringLiteralType, TemplateLiteralType, Type, UnionType as UnionT, VoidType, baseType, isBooleanLike, refinementConditions, sameInterfaceDeclaration, typeToString, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { adaptArmToContext, adaptJoinedArm, armValueNode } from './adaptation.zena';
@@ -23,6 +23,7 @@ import {
 import { moveDestructured, registerPatternOwners } from './ownership.zena';
 import { checkPattern, collectPatternInstantiations } from './patterns.zena';
 import { isAssignableTo } from './relations.zena';
+import { underlyingStringPattern } from './template-literals.zena';
 import { checkStatement } from './statements.zena';
 import { combineArmTypes, narrowUnion, subtractNullFromType, subtractTypeFromUnion } from './unions.zena';
 
@@ -53,17 +54,19 @@ function collectLeafVariants(ct: ClassType): GrowableArray<ClassType> {
  * fully covered by match patterns (sealed classes, booleans, literal types).
  */
 function isFiniteType(t: Type): boolean {
-  return match (t) {
+  let u = baseType(t);
+  return match (u) {
     case BooleanType: true
     case BoolLiteralType: true
     case StringLiteralType: true
+    case TemplateLiteralType: true
     case NullType: true
     case ClassType as ct: ct.isSealed
     case EnumType: true
     case UnionT {types}: {
       // A union of records told apart by a literal field: its arms name
       // the members, so a missing one is an error (`recordMemberCovered`).
-      if (isDiscriminatedRecordUnion(t)) {
+      if (isDiscriminatedRecordUnion(u)) {
         return true;
       }
       var allFinite = true;
@@ -279,6 +282,9 @@ function subtractPatternFromType(ctx: CheckerContext, t: Type, pattern: Node): T
       }
       // Check if this identifier names a sealed variant (unit variant pattern).
       let resolved = patternTestedType(ctx, pattern, name);
+      if (resolved != null && underlyingStringPattern(resolved) != null) {
+        return subtractStringPatternFromType(ctx, t, resolved);
+      }
       if (resolved != null && refinementConditions(resolved).length > 0) {
         // `case Positive:` tests the `where` conditions, so it matches
         // some values of the type before `where` and not others, and
@@ -361,6 +367,13 @@ function subtractPatternFromType(ctx: CheckerContext, t: Type, pattern: Node): T
       let lit: Type = new StringLiteralType(value);
       return subtractTypeFromUnion(t, lit);
     }
+    case TemplateLiteralTypeAnnotation as tlt: {
+      let patType = ctx.model.getNodeType(tlt);
+      if (patType != null) {
+        return subtractStringPatternFromType(ctx, t, patType);
+      }
+      return t;
+    }
     case NumberLiteral {}: {
       // Number literal patterns: no subtraction (no numeric literal types yet).
       return t;
@@ -379,6 +392,23 @@ function subtractPatternFromType(ctx: CheckerContext, t: Type, pattern: Node): T
  * Subtract a class type (from a pattern) from the scrutinee type.
  * Handles sealed class variant tracking and transitive hierarchies.
  */
+/**
+ * Subtract a string-pattern type (a `TemplateLiteralType`, `StringLiteralType`,
+ * string-pattern union, or alias over one) from the remaining scrutinee type.
+ * Drops every union member that is assignable to `patType`; a non-union type
+ * assignable to `patType` becomes `never`.
+ */
+function subtractStringPatternFromType(ctx: CheckerContext, t: Type, patType: Type): Type {
+  return narrowUnion(t, (member) => dropCoveredByPattern(ctx, member, patType));
+}
+
+function dropCoveredByPattern(ctx: CheckerContext, member: Type, patType: Type): Type {
+  if (isAssignableTo(ctx, member, patType)) {
+    return new NeverType();
+  }
+  return member;
+}
+
 function subtractClassFromType(ctx: CheckerContext, t: Type, patClass: ClassType): Type {
   return narrowUnion(t, (member) => subtractClassFromMember(ctx, member, patClass));
 }

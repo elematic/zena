@@ -80,6 +80,8 @@ import {
   I8Type,
   InterfaceType,
   RecordType,
+  StringLiteralType,
+  TemplateLiteralType,
   Type,
   TypeAliasType,
   U16Type,
@@ -118,7 +120,13 @@ import {
   subjectNumericType,
 } from './refinement-subtyping.zena';
 import {isAssignableTo, isWellKnownClassType} from './relations.zena';
+import {isStringLikeType} from './template-literals.zena';
 import {subtractNullFromType} from './unions.zena';
+
+function isStringLikeInFlow(ctx: CheckerContext, t: Type) {
+  return (t is ClassType && isWellKnownClassType(ctx, t, WellKnown.StringClass)) ||
+      isStringLikeType(t);
+}
 
 let ADD_LIMIT: i64 = 4611686018427387904;
 let MUL_LIMIT: i64 = 2147483648;
@@ -1376,10 +1384,10 @@ function isExprStable(ctx: CheckerContext, expr: Expression, model: SemanticMode
       if (bareObj is ArrayType) {
         return propName == 'length';
       };
+      if (isStringLikeInFlow(ctx, bareObj)) {
+        return true;
+      };
       if (bareObj is ClassType) {
-        if (isWellKnownClassType(ctx, bareObj, WellKnown.StringClass)) {
-          return true;
-        };
         if ((isWellKnownClassType(ctx, bareObj, WellKnown.FixedArrayClass)
           || isWellKnownClassType(ctx, bareObj, WellKnown.ImmutableArrayClass))
           && propName == 'length') {
@@ -1432,12 +1440,7 @@ function isExprStable(ctx: CheckerContext, expr: Expression, model: SemanticMode
               let innerBare = baseType(
                 unwrapAliases(subtractNullFromType(innerObjType))
               );
-              if (innerBare is ClassType
-                && isWellKnownClassType(
-                  ctx,
-                  innerBare,
-                  WellKnown.StringClass
-                )) {
+              if (isStringLikeInFlow(ctx, innerBare)) {
                 return true;
               };
             };
@@ -1621,8 +1624,7 @@ function targetAtomImplied(ctx: CheckerContext, env: FlowEnv, subjectExpr: Expre
 
   // 5. Simple string summary implication (literal, concatenation, template, refinements).
   let baseBare = baseType(targetBase);
-  if (baseBare is ClassType
-    && isWellKnownClassType(ctx, baseBare, WellKnown.StringClass)) {
+  if (isStringLikeInFlow(ctx, baseBare)) {
     let summary = computeStringSummary(ctx, env, subjectExpr, subjectStable, 4);
     if (stringSummaryImplies(ctx, summary, target)) {
       return true;
@@ -1996,8 +1998,7 @@ function isArrayOrStringLengthExpr(ctx: CheckerContext, expr: Expression, model:
   if (isCheckedArrayType(ctx, bare)) {
     return true;
   }
-  if (bare is ClassType
-    && isWellKnownClassType(ctx, bare, WellKnown.StringClass)) {
+  if (isStringLikeInFlow(ctx, bare)) {
     return true;
   }
   // `s.utf8.length` / `s.utf16.length`.
@@ -2008,8 +2009,7 @@ function isArrayOrStringLengthExpr(ctx: CheckerContext, expr: Expression, model:
       let strT = model.getNodeType(inner.object);
       if (strT != null) {
         let strBare = baseType(unwrapAliases(subtractNullFromType(strT)));
-        if (strBare is ClassType
-          && isWellKnownClassType(ctx, strBare, WellKnown.StringClass)) {
+        if (isStringLikeInFlow(ctx, strBare)) {
           return true;
         }
       }
@@ -2080,8 +2080,7 @@ function computeStringSummary(ctx: CheckerContext, env: FlowEnv, expr: Expressio
         let subType = ctx.model.valueTypeOf(subExpr);
         let subBare = if (subType
           != null) baseType(refinementBase(subType)) else null;
-        let subSum = if (subBare is ClassType
-          && isWellKnownClassType(ctx, subBare, WellKnown.StringClass)) {
+        let subSum = if (subBare != null && isStringLikeInFlow(ctx, subBare)) {
           computeStringSummary(ctx, env, subExpr, exprStable, depth - 1);
         } else {
           new StringSummary();
@@ -2101,12 +2100,38 @@ function computeStringSummary(ctx: CheckerContext, env: FlowEnv, expr: Expressio
     }
   }
 
-  // Extract string summary facts from the expression's refinement type (if any).
+  // Extract string summary facts from the expression's refinement or template literal type.
   let vt = ctx.model.valueTypeOf(expr);
-  if (vt != null && vt is TypeAliasType && vt.isStructuralRefinement) {
-    let refAtoms = collectRefinementAtoms(ctx, vt);
-    for (let ra in refAtoms) {
-      applyStringPredicateToSummary(ctx, ra, false, out);
+  if (vt != null) {
+    if (vt is TypeAliasType && vt.isStructuralRefinement) {
+      let refAtoms = collectRefinementAtoms(ctx, vt);
+      for (let ra in refAtoms) {
+        applyStringPredicateToSummary(ctx, ra, false, out);
+      }
+    }
+    let uvt = unwrapAliases(refinementBase(vt));
+    if (uvt is StringLiteralType) {
+      out.applyLiteral(uvt.value);
+    } else if (uvt is TemplateLiteralType) {
+      if (uvt.texts.length > 0) {
+        out.tightenPrefix(uvt.texts[0]);
+        out.tightenSuffix(uvt.texts[uvt.texts.length - 1]);
+      }
+      var minU8: i64 = 0;
+      var minU16: i64 = 0;
+      for (let seg in uvt.texts) {
+        minU8 += seg.utf8.length as i64;
+        minU16 += seg.utf16.length as i64;
+      }
+      for (let h in uvt.types) {
+        let hb = unwrapAliases(refinementBase(h));
+        if (isIntegerType(hb)) {
+          minU8 += 1;
+          minU16 += 1;
+        }
+      }
+      out.tightenMinUtf8(minU8);
+      out.tightenMinUtf16(minU16);
     }
   }
 

@@ -18,9 +18,9 @@ import { CheckerContext } from './context.zena';
 import { checkOldExpression } from './contracts.zena';
 import { checkExpression } from './expressions.zena';
 import {
-  anyTypeParamConstrained, applyAndCheckTypeArguments, inferCallReturnTypeArgs, inferTypeArg,
-  inferredArgumentType, instantiateGenericClass, instantiateGenericInterface,
-  resolveInferredTypeArguments, substituteTypeParams
+  anyTypeParamConstrained, applyAndCheckTypeArguments, finalizeInferredTemplateArgs,
+  inferCallReturnTypeArgs, inferTypeArg, inferredArgumentType, instantiateGenericClass,
+  instantiateGenericInterface, resolveInferredTypeArguments, substituteTypeParams
 } from './generics.zena';
 import { isContextTypedNumber } from './literals.zena';
 import { getMemberName } from './members.zena';
@@ -885,7 +885,16 @@ function checkCallExpressionInner(
             // What the arguments left open, the expected return type may name
             // (matching `new` inference: arguments -> expected type -> defaults).
             if (expectedType != null) {
-              inferCallReturnTypeArgs(ctx, effectiveFt.returnType, expectedType, inferred);
+              let fromContext = new Map<TypeParameterType, Type>();
+              inferCallReturnTypeArgs(ctx, effectiveFt.returnType, expectedType, fromContext);
+              for (let {key, value} in fromContext) {
+                if (!inferred.has(key)) {
+                  inferred[key] = value;
+                }
+              }
+              finalizeInferredTemplateArgs(ctx, typeParams, inferred, fromContext);
+            } else {
+              finalizeInferredTemplateArgs(ctx, typeParams, inferred, null);
             }
             // Resolve defaults in declaration order so they can refer to
             // earlier inferred or defaulted arguments.

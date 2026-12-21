@@ -68,6 +68,11 @@ Then add, each from a language that does it well:
   `type Port = i32 where (self > 0 && self < 65536)` is an `i32` with a
   condition. A literal is checked at compile time, `n as Port` checks when
   the program runs, and `if (n is Port)` narrows `n`.
+- **Template literal types.**
+  ``type Route = `${'GET' | 'POST'} /${String}` `` constrains `String` values
+  with zero wrapper cost. Template expressions and `+` synthesize them,
+  `is`/`as`/`match` check them at run time (`as` throws `ContractError`), and
+  `startsWith`/`endsWith`/`contains` narrow into them.
 - **Rust's ownership, without lifetimes.** `using file = open(path);`
   releases a `Disposable` when the block ends, as in C#. A handle that
   outlives a block is a `resource class`, held as `Own<T>`, which moves,
@@ -196,6 +201,7 @@ better. Check your diff against this table before you finish.
 | `if (!ok) throw …` at the top of a function, or a comment "n must be positive"               | `requires (n > 0)`; `ensures (…)` for what the result promises; `invariant (…)` on a loop                           |
 | `type UserId = String`, or a bare `i32` standing for a unit                                  | `distinct type UserId = String`; `opaque type` when a value must come from a validating function                    |
 | The same range check at the top of each function that takes a value                          | A refinement type, `type Port = i32 where (self > 0 && self < 65536)`: checked once, by `as`, `is` or as a literal  |
+| Repeated `startsWith`/`endsWith` checks on string formats across functions                   | A template literal type, ``type AbsolutePath = `/${String}` ``: erased to `String`, checked by `is`/`as`/`match`    |
 | `try { … } finally { x.close(); }`                                                           | `using x = open();`                                                                                                 |
 | A wrapper class around one value, to give it a type and methods                              | `extension class Path on String`: the wrapper is erased, and `as` converts for free                                 |
 | A base class that exists to share a few methods                                              | A `mixin`, applied with `with`                                                                                      |

@@ -4,8 +4,8 @@ import { BooleanLiteral, Expression, NumberLiteral, SourceLocation } from '../as
 import {
   BoolLiteralType, BooleanType, ClassType, ErrorType, F64Type, HoleType,
   I32Type, InlineTupleType as InlineTupleT, InterfaceType, NeverType,
-  NullType, NumLiteralType, StringLiteralType, TupleType as TupleT, Type,
-  TypeParameterType, UnionType as UnionT, UnknownType, V128Type, VoidType, baseType,
+  NullType, NumLiteralType, StringLiteralType, TemplateLiteralType, TupleType as TupleT, Type,
+  TypeAliasType, TypeParameterType, UnionType as UnionT, UnknownType, V128Type, VoidType, baseType,
   flattenUnionMembers, foldRefinementsIntoBases, hasMergeableHandles, integerLiteralMagnitude,
   isBigIntLiteralRaw, isIntegerType, isNumericType, isStructuralRefinement, mergeHandleMembers, normalizeUnionType,
   refinementBase, typeToString, typesEqual, unwrapAliases
@@ -14,6 +14,7 @@ import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown } from '../well-known.zena';
 import { CheckerContext } from './context.zena';
 import { isAssignableTo, isPrimitiveRepresentation, representationOf, unconstrainedTypeParamOf } from './relations.zena';
+import { isStringPatternType, templateUnionSubsumes } from './template-literals.zena';
 
 /**
  * Combines the arm types of a `match` or `try` into the type of the
@@ -78,6 +79,45 @@ function foldClassesIntoSupertypes(members: GrowableArray<Type>, ctx: CheckerCon
 }
 
 /**
+ * Fold redundant string-pattern arms in a union containing at least one
+ * `TemplateLiteralType`:
+ *   String | `/${String}`            -> String
+ *   `/${String}` | `/${String}.zena` -> `/${String}`
+ *   `/${String}` | '/usr/bin'        -> `/${String}`
+ */
+function foldTemplateUnionMembers(members: GrowableArray<Type>, ctx: CheckerContext) {
+  if (members.length < 2) { return members; }
+  var hasTemplate = false;
+  for (let m in members) {
+    if (unwrapAliases(m) is TemplateLiteralType) {
+      hasTemplate = true;
+      break;
+    }
+  }
+  if (!hasTemplate) { return members; }
+  let kept = new GrowableArray<Type>();
+  for (var i = 0; i < members.length; i += 1) {
+    let m = members[i];
+    var absorbed = false;
+    let um = unwrapAliases(m);
+    if (um is TemplateLiteralType || um is StringLiteralType) {
+      for (var j = 0; j < members.length; j += 1) {
+        if (i == j) { continue; }
+        let other = members[j];
+        if (templateUnionSubsumes(ctx, other, m)) {
+          if (!templateUnionSubsumes(ctx, m, other) || j < i) {
+            absorbed = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!absorbed) { kept.push(m); }
+  }
+  return kept;
+}
+
+/**
  * Fold structural refinements in a union into any wider structural refinement
  * member they are assignable to (`Positive | NonNegative` -> `NonNegative`).
  * When two members are mutually assignable, keep the earlier one.
@@ -110,6 +150,45 @@ function foldStructuralRefinements(members: GrowableArray<Type>, ctx: CheckerCon
   return kept;
 }
 
+/**
+ * Fold redundant string-pattern arms in a union containing at least one
+ * `TemplateLiteralType`:
+ *   String | `/${String}`            -> String
+ *   `/${String}` | `/${String}.zena` -> `/${String}`
+ *   `/${String}` | '/usr/bin'        -> `/${String}`
+ */
+function foldTemplateUnionMembers(members: GrowableArray<Type>, ctx: CheckerContext) {
+  if (members.length < 2) { return members; }
+  var hasTemplate = false;
+  for (let m in members) {
+    if (unwrapAliases(m) is TemplateLiteralType) {
+      hasTemplate = true;
+      break;
+    }
+  }
+  if (!hasTemplate) { return members; }
+  let kept = new GrowableArray<Type>();
+  for (var i = 0; i < members.length; i += 1) {
+    let m = members[i];
+    var absorbed = false;
+    let um = unwrapAliases(m);
+    if (um is TemplateLiteralType || um is StringLiteralType) {
+      for (var j = 0; j < members.length; j += 1) {
+        if (i == j) { continue; }
+        let other = members[j];
+        if (templateUnionSubsumes(ctx, other, m)) {
+          if (!templateUnionSubsumes(ctx, m, other) || j < i) {
+            absorbed = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!absorbed) { kept.push(m); }
+  }
+  return kept;
+}
+
 export function createUnionType(types: Array<Type>, ctx: CheckerContext | null = null, loc: SourceLocation | null = null): Type {
   if (ctx == null) {
     return normalizeUnionType(types);
@@ -120,8 +199,10 @@ export function createUnionType(types: Array<Type>, ctx: CheckerContext | null =
   } else {
     flat
   };
-  let deduped = foldStructuralRefinements(
-      foldRefinementsIntoBases(foldClassesIntoSupertypes(members, ctx)), ctx);
+  let deduped = foldTemplateUnionMembers(
+      foldStructuralRefinements(
+          foldRefinementsIntoBases(foldClassesIntoSupertypes(members, ctx)), ctx),
+      ctx);
 
   if (deduped.length == 0) { return new NeverType(); }
   if (deduped.length == 1) { return deduped[0]; }
@@ -668,6 +749,18 @@ export function widenType(ctx: CheckerContext, t: Type): Type {
     let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
     stringType ?? t
   }
+  case TemplateLiteralType {}: {
+    let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
+    stringType ?? t
+  }
+  case UnionT {}: {
+    if (isStringPatternType(t)) {
+      let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
+      stringType ?? t
+    } else {
+      t
+    }
+  }
   case NumLiteralType {raw}: {
     var isFloat = false;
     var i = 0;
@@ -697,7 +790,20 @@ export function widenType(ctx: CheckerContext, t: Type): Type {
  * `var p = myPort` keeps `Port`.
  */
 export function widenVarType(ctx: CheckerContext, t: Type): Type {
+  // Preserve distinct/opaque barriers (including distinct/opaque over template literal types).
+  if (t is TypeAliasType && t.isDistinct && !t.isStructuralRefinement) {
+    return t;
+  }
   let widened = widenType(ctx, t);
   let base = refinementBase(widened);
-  return if (base !== widened) widenType(ctx, base) else widened;
+  let afterRefinement = if (base !== widened) widenType(ctx, base) else widened;
+  // Unannotated `var` initialized from a structural union of string literals
+  // and/or template literal types widens its assignable type to `String`.
+  if (afterRefinement is UnionT && isStringPatternType(afterRefinement)) {
+    let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
+    if (stringType != null) {
+      return stringType;
+    }
+  }
+  return afterRefinement;
 }

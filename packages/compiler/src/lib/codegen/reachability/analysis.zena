@@ -5,7 +5,7 @@ import {
 } from '../wasm-module.zena';
 import { SemanticModel, SymbolDependencies, memberKeyOf } from '../../semantic-model.zena';
 import {
-  Type, BoolLiteralType, BooleanType, ClassType, HoleType, InterfaceType, FunctionType, TypeId, makeTypeIdGenerator, TypeParameterType, MethodInfo, FieldInfo, isVoidOrNeverType, UnionType, TupleType, InlineTupleType, InlineParamType, InlineRecordType, ArrayType, RecordType, TypeAliasType, EnumType, TypeListTable, baseType, holdsOwner, releaseMemberOf, isReleaseMemberName, hasReleaseMember, synthesizedRelease,
+  Type, BoolLiteralType, BooleanType, ClassType, HoleType, InterfaceType, FunctionType, TypeId, makeTypeIdGenerator, TypeParameterType, MethodInfo, FieldInfo, isVoidOrNeverType, UnionType, TupleType, InlineTupleType, InlineParamType, InlineRecordType, ArrayType, RecordType, TypeAliasType, EnumType, StringLiteralType, TemplateLiteralType, TypeListTable, baseType, holdsOwner, releaseMemberOf, isReleaseMemberName, hasReleaseMember, synthesizedRelease,
   ownershipHandleOf, OwnershipHandle, soleNonNullMember, MemberTable, instantiateClassType,
 } from '../../types.zena';
 import {
@@ -16,7 +16,7 @@ import { Set, HashMap, HashSet } from 'zena:collections';
 
 import { StringBuilder, growable } from 'zena:core';
 import {
-  getClassKey, getInterfaceKey, getClassMethodKey, getClassInterfaceKey, getClassInterfaceVTableName, getClassVTableName, getClassSingletonName, getInterfaceTrampolineName, getSignatureKey, collectMixinMembers, mixinScopeOfMember, mixinModelOfMember, getClassPrivateFieldKey, MixinKey, getFunctionAdaptationKey, ClassKey, ClassMethodKey, getTypeUniqueKey, getClosureSpecializationKey, isConcrete, getSpecializedName, containsErasedType, InterfaceKey, getMemberRootClass, declaringInterfaceOf, unwrapAliases,
+  getClassKey, getInterfaceKey, getClassMethodKey, getClassInterfaceKey, getClassInterfaceVTableName, getClassVTableName, getClassSingletonName, getInterfaceTrampolineName, getSignatureKey, collectMixinMembers, mixinScopeOfMember, mixinModelOfMember, getClassPrivateFieldKey, MixinKey, getFunctionAdaptationKey, ClassKey, ClassMethodKey, getTypeUniqueKey, getClosureSpecializationKey, isConcrete, getSpecializedName, containsErasedType, InterfaceKey, getMemberRootClass, declaringInterfaceOf, unwrapAliases, setStringClassSpecializationKey,
 } from '../codegen-utils.zena';
 import {
   allClassMembers, classHasActiveMemberInCodegen, classMemberNodeIsActiveInCodegen, typeToValType, getClosureStruct, getInterfaceMemberSignature, interfaceMethodOverloads, pushInterfaceMethodSlots, interfaceSlotOverload, interfaceOverloadSignature, InterfaceSlotOverload, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClassTypeParameters, scopedFieldTypesAt, getInterfaceTypeParameters, getCellStruct, substituteTypeParamsInClassContext, getGenericInterfaceMemberSignature, getGenericInterfaceMethodType, substituteThisTypeInCodegen, getNonNullableType, findImplementedInterfaceType,
@@ -1257,6 +1257,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     if (isWellKnown(WellKnown.StringClass, classType.name,
         classType.sourcePath)) {
       this.wasm.stringClass = classType;
+      setStringClassSpecializationKey(classType);
     } else if (isWellKnown(WellKnown.TemplateStringsArrayClass,
         classType.name, classType.sourcePath)) {
       this.wasm.templateStringsArrayClass = classType;
@@ -4683,6 +4684,8 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       }
       case TypeAliasType as alias: this.#typeMentionsString(alias.target, depth + 1)
       case EnumType as et: this.#typeMentionsString(et.backingType, depth + 1)
+      case StringLiteralType: true
+      case TemplateLiteralType: true
       case _: false
     };
   }

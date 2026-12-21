@@ -40,12 +40,13 @@ import {
   UnionType, NullType, RecordType, TupleType, InlineTupleType, EnumType,
   TypeParameterType, TypeAliasType, SymbolType, FieldInfo, MethodInfo,
   MemberInfo, BooleanType, VoidType, NeverType, BoolLiteralType,
-  StringLiteralType, NumLiteralType, unwrapAliases, ownershipHandleInner,
+  StringLiteralType, NumLiteralType, TemplateLiteralType, unwrapAliases, ownershipHandleInner,
   isOwnershipWrapper, soleNonNullMember, isNumericType,
   forInLowersToIndexLoop,
 } from '../types.zena';
 import { getSignatureKey } from '../codegen/codegen-utils.zena';
 import { WellKnown, isWellKnown } from '../well-known.zena';
+import { isStringLikeType } from '../checker/template-literals.zena';
 import { walkChildren } from '../visitor.zena';
 
 /**
@@ -484,6 +485,7 @@ export final class PurityAnalysis {
       case NeverType: true
       case BoolLiteralType {}: true
       case StringLiteralType {}: true
+      case TemplateLiteralType {}: true
       case NumLiteralType {}: true
       case EnumType: true
       case SymbolType: true
@@ -621,6 +623,16 @@ export final class PurityAnalysis {
         }
       }
       break;
+    }
+    if (isStringLikeType(current) && !(current is ClassType)) {
+      let wellKnown = this.#wellKnown;
+      if (wellKnown != null) {
+        if (let (true, strCls) = wellKnown.get(WellKnown.StringClass as i32)) {
+          if (strCls is ClassType) {
+            return strCls;
+          }
+        }
+      }
     }
     return current;
   }
@@ -1473,7 +1485,7 @@ export final class PurityAnalysis {
       return isWellKnown(WellKnown.StringClass, canonical.name, canonical.sourcePath);
     }
     return bare is BooleanType || bare is EnumType || bare is BoolLiteralType ||
-        bare is StringLiteralType || bare is NumLiteralType;
+        bare is StringLiteralType || bare is NumLiteralType || bare is TemplateLiteralType;
   }
 
   /**

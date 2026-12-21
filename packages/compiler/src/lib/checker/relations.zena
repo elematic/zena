@@ -6,7 +6,7 @@ import {
   FunctionType, HoleType, I16Type, I32Type, I64Type, I8Type, InlineParamType, InlineRecordType,
   InlineTupleType as InlineTupleT, InterfaceType, MixinType, NeverType,
   NullType, NumLiteralType, OwnershipHandle, RecordType as RecordT, StringLiteralType,
-  TupleType as TupleT, Type, TypeAliasType,
+  TemplateLiteralType, TupleType as TupleT, Type, TypeAliasType,
   TypeParameterType, U16Type, U32Type, U64Type, U8Type, UnionType as UnionT,
   UnknownType, V128Type, baseType, isFloatType, isFutureClassType, isNullableType,
   isNumericType, isOwnershipWrapper, isScopedType, isTransparentAlias, ownershipHandleInner,
@@ -20,6 +20,10 @@ import { inlineParamsMatch } from './inline.zena';
 import { CheckerContext } from './context.zena';
 import { satisfiesConditionalConstraints, substituteTypeParams, tryInstantiateGenericFunction } from './generics.zena';
 import { structuralRefinementImplies } from './refinement-subtyping.zena';
+import {
+  hasTemplateOrStringLiteral, isStringPatternType, isTemplateSubtype,
+  matchStringAgainstTemplate, templateIn, underlyingStringPattern
+} from './template-literals.zena';
 import { subtractNullFromType } from './unions.zena';
 
 export { typesEqual } from '../types.zena';
@@ -116,7 +120,7 @@ export function representationKind(t: Type): Representation {
     case BooleanType | BoolLiteralType: Representation.Boolean
     case V128Type: Representation.Vector
     case ClassType | InterfaceType | ArrayType | RecordT | TupleT | FunctionType |
-        NullType | AnyRefType | StringLiteralType: Representation.Reference
+        NullType | AnyRefType | StringLiteralType | TemplateLiteralType: Representation.Reference
     case EqRefType: Representation.EqRef
     case ExternRefType: Representation.ExternRef
     case InlineTupleT: Representation.Inline
@@ -589,7 +593,7 @@ export function gainsRefinement(
   declared: Type | null,
   narrowed: Type
 ): boolean {
-  if (refinementIn(narrowed) == null) { return false; }
+  if (refinementIn(narrowed) == null && !hasTemplateOrStringLiteral(narrowed)) { return false; }
   if (declared == null) { return true; }
   if (let UnionT {types} = narrowed) {
     for (let member in types) {
@@ -601,7 +605,7 @@ export function gainsRefinement(
 }
 
 function memberGainsRefinement(ctx: CheckerContext, declared: Type, member: Type) {
-  if (refinementIn(member) == null) { return false; }
+  if (refinementIn(member) == null && !hasTemplateOrStringLiteral(member)) { return false; }
   if (let UnionT {types} = declared) {
     for (let declaredMember in types) {
       if (isAssignableTo(ctx, declaredMember, member)) { return false; }
@@ -754,7 +758,12 @@ export function refinementChecksFor(
     first = false;
     above.push(clause);
     level = alias.target;
-    if (isAssignableTo(ctx, sourceType, level)) {
+    let levelAssignable = isAssignableTo(ctx, sourceType, level) ||
+        (underlyingStringPattern(level) != null &&
+         ctx.tryResolveWellKnownType(WellKnown.StringClass) != null &&
+         isAssignableTo(ctx, subtractNullFromType(sourceType),
+             ctx.tryResolveWellKnownType(WellKnown.StringClass) as Type));
+    if (levelAssignable) {
       // A value that is converted to be a `level` is cast to it first.
       if (!isReadAs(ctx, sourceType, level)) { return null; }
       let checks = new GrowableArray<ContractClause>();
@@ -843,7 +852,23 @@ export function checkGuardedCast(
   loc: SourceLocation | null
 ): void {
   let alias = findGuardedAlias(targetType, ctx.filePath, 16);
-  if (alias == null) { return; }
+  if (alias == null) {
+    // Reject forging a template literal type nested inside another type
+    // (e.g., `Box<String> as Box<AbsolutePath>`), where no runtime check runs.
+    if (!isAssignableTo(ctx, sourceType, targetType) &&
+        !isAssignableTo(ctx, subtractNullFromType(sourceType), targetType) &&
+        underlyingStringPattern(targetType) == null) {
+      let nestedTpl = templateIn(targetType);
+      if (nestedTpl != null) {
+        ctx.error(
+          `Cannot cast to '${typeToString(targetType)}': the cast would not check the template literal pattern '${typeToString(nestedTpl)}'.`,
+          DiagnosticCode.InvalidCast,
+          loc
+        );
+      }
+    }
+    return;
+  }
   // A forward-assignable cast is a no-op: the value already has the target
   // type, so nothing is minted.
   if (isAssignableTo(ctx, sourceType, targetType)) {
@@ -1486,12 +1511,27 @@ export function isAssignableTo(ctx: CheckerContext, source: Type, target: Type):
     return false;
   }
 
-  // Literal assignable to base.
+  // Literal & template literal assignable to base / template / interfaces.
   if (source is BoolLiteralType && target is BooleanType) { return true; }
-  if (source is StringLiteralType &&
-      target is ClassType &&
-      isWellKnownClassType(ctx, target, WellKnown.StringClass)) {
-    return true;
+  if (source is StringLiteralType || source is TemplateLiteralType) {
+    if (target is ClassType &&
+        isWellKnownClassType(ctx, target, WellKnown.StringClass)) {
+      return true;
+    }
+    if (target is InterfaceType) {
+      let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
+      if (stringType != null && isAssignableTo(ctx, stringType, target)) {
+        return true;
+      }
+    }
+    if (target is TemplateLiteralType) {
+      if (let StringLiteralType {value} = source) {
+        return matchStringAgainstTemplate(ctx, value, target);
+      }
+      if (source is TemplateLiteralType) {
+        return isTemplateSubtype(ctx, source, target);
+      }
+    }
   }
   if (source is NumLiteralType && isNumericType(target)) {
     let base = baseType(source);

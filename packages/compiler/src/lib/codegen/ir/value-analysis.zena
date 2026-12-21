@@ -27,12 +27,16 @@ import {HashMap, HashSet} from 'zena:collections';
 import {div} from 'zena:math';
 import {
   AccessorSignature,
+  BinaryExpression,
   BooleanLiteral,
   ContractKind,
   ContractMode,
+  Expression,
+  MemberExpression,
   MethodSignature,
   NodeId,
   NumberLiteral,
+  UnaryExpression,
 } from '../../ast.zena';
 import {
   IrBody,
@@ -64,8 +68,13 @@ import {
   isWasmConstGlobalInit,
   unwrapConstGlobalExpr,
 } from '../wasm-module.zena';
-import {ClassType} from '../../types.zena';
-import {isPrivateMemberName} from './invariants.zena';
+import {
+  ClassType, I16Type, I32Type, I64Type, I8Type, StringLiteralType,
+  TemplateLiteralType, Type, TypeAliasType, U16Type, U32Type, U64Type, U8Type,
+  UnionType, isIntegerType, refinementBase, refinementConditions, unwrapAliases
+} from '../../types.zena';
+import { WellKnown, isWellKnown } from '../../well-known.zena';
+import { isPrivateMemberName } from './invariants.zena';
 
 let I32_MAX: i64 = 2147483647;
 let I32_MIN = -I32_MAX - 1;
@@ -87,6 +96,375 @@ let VALUE_SPAN: i64 = 4294967296;
 
 /** Closed integer interval `[lo, hi]`, both ends included. */
 export final class Range(lo: i64, hi: i64)
+
+/**
+ * Sound string facts derived from a `TemplateLiteralType` / `StringLiteralType`
+ * / string-pattern union or from `String` predicate guards (`startsWith`,
+ * `endsWith`, `contains`, `!isEmpty`).
+ */
+final class StringFacts {
+  minUtf8: i32;
+  maxUtf8: i32;
+  minUtf16: i32;
+  maxUtf16: i32;
+  minCodePoints: i32;
+  maxCodePoints: i32;
+  prefix: String;
+  suffix: String;
+  substrings: GrowableArray<String>;
+  exact: String | null;
+
+  new(
+    this.minUtf8,
+    this.maxUtf8,
+    this.minUtf16,
+    this.maxUtf16,
+    this.minCodePoints,
+    this.maxCodePoints,
+    this.prefix,
+    this.suffix,
+    this.substrings,
+    this.exact
+  );
+
+  same(other: StringFacts): boolean {
+    if (this.minUtf8 != other.minUtf8 || this.maxUtf8 != other.maxUtf8 ||
+        this.minUtf16 != other.minUtf16 || this.maxUtf16 != other.maxUtf16 ||
+        this.minCodePoints != other.minCodePoints || this.maxCodePoints != other.maxCodePoints ||
+        this.prefix != other.prefix || this.suffix != other.suffix ||
+        this.exact != other.exact || this.substrings.length != other.substrings.length) {
+      return false;
+    }
+    for (var i = 0; i < this.substrings.length; i += 1) {
+      if (this.substrings[i] != other.substrings[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  joined(other: StringFacts): StringFacts {
+    let pref = commonPrefixStr(this.prefix, other.prefix);
+    let suff = commonSuffixStr(this.suffix, other.suffix);
+    let subs = new GrowableArray<String>();
+    for (let s in this.substrings) {
+      if (other.guaranteesContains(s) && !subs.contains(s)) {
+        subs.push(s);
+      }
+    }
+    let ex: String | null = if (this.exact != null && other.exact != null &&
+        (this.exact as String) == (other.exact as String)) {
+      this.exact
+    } else {
+      null
+    };
+    return new StringFacts(
+      if (this.minUtf8 < other.minUtf8) this.minUtf8 else other.minUtf8,
+      if (this.maxUtf8 > other.maxUtf8) this.maxUtf8 else other.maxUtf8,
+      if (this.minUtf16 < other.minUtf16) this.minUtf16 else other.minUtf16,
+      if (this.maxUtf16 > other.maxUtf16) this.maxUtf16 else other.maxUtf16,
+      if (this.minCodePoints < other.minCodePoints) this.minCodePoints else other.minCodePoints,
+      if (this.maxCodePoints > other.maxCodePoints) this.maxCodePoints else other.maxCodePoints,
+      pref,
+      suff,
+      subs,
+      ex
+    );
+  }
+
+  guaranteesContains(needle: String): boolean {
+    if (needle.length == 0) { return true; }
+    if (this.exact != null) { return (this.exact as String).contains(needle); }
+    if (this.prefix.contains(needle) || this.suffix.contains(needle)) { return true; }
+    for (let s in this.substrings) {
+      if (s.contains(needle)) { return true; }
+    }
+    return false;
+  }
+
+  /** Intersect with `s.startsWith(p)`; returns null if contradictory. */
+  withPrefix(p: String): StringFacts | null {
+    if (p.length == 0) { return this; }
+    if (this.exact != null) {
+      return if ((this.exact as String).startsWith(p)) this else null;
+    }
+    var newPref = this.prefix;
+    if (p.startsWith(this.prefix)) {
+      newPref = p;
+    } else if (!this.prefix.startsWith(p)) {
+      return null;
+    }
+    let (pU16, pCp) = utf16AndCpCount(p);
+    let min8 = if (p.length > this.minUtf8) p.length else this.minUtf8;
+    if (min8 > this.maxUtf8) { return null; }
+    let min16 = if (pU16 > this.minUtf16) pU16 else this.minUtf16;
+    let minCp = if (pCp > this.minCodePoints) pCp else this.minCodePoints;
+    let subs = new GrowableArray<String>();
+    for (let s in this.substrings) { subs.push(s); }
+    if (!subs.contains(newPref)) { subs.push(newPref); }
+    return new StringFacts(
+      min8, this.maxUtf8, min16, this.maxUtf16, minCp, this.maxCodePoints,
+      newPref, this.suffix, subs, this.exact
+    );
+  }
+
+  /** Intersect with `s.endsWith(q)`; returns null if contradictory. */
+  withSuffix(q: String): StringFacts | null {
+    if (q.length == 0) { return this; }
+    if (this.exact != null) {
+      return if ((this.exact as String).endsWith(q)) this else null;
+    }
+    var newSuff = this.suffix;
+    if (q.endsWith(this.suffix)) {
+      newSuff = q;
+    } else if (!this.suffix.endsWith(q)) {
+      return null;
+    }
+    let (qU16, qCp) = utf16AndCpCount(q);
+    let min8 = if (q.length > this.minUtf8) q.length else this.minUtf8;
+    if (min8 > this.maxUtf8) { return null; }
+    let min16 = if (qU16 > this.minUtf16) qU16 else this.minUtf16;
+    let minCp = if (qCp > this.minCodePoints) qCp else this.minCodePoints;
+    let subs = new GrowableArray<String>();
+    for (let s in this.substrings) { subs.push(s); }
+    if (!subs.contains(newSuff)) { subs.push(newSuff); }
+    return new StringFacts(
+      min8, this.maxUtf8, min16, this.maxUtf16, minCp, this.maxCodePoints,
+      this.prefix, newSuff, subs, this.exact
+    );
+  }
+
+  /** Intersect with `s.contains(m)`; returns null if contradictory. */
+  withContains(m: String): StringFacts | null {
+    if (m.length == 0) { return this; }
+    if (this.exact != null) {
+      return if ((this.exact as String).contains(m)) this else null;
+    }
+    let (mU16, mCp) = utf16AndCpCount(m);
+    let min8 = if (m.length > this.minUtf8) m.length else this.minUtf8;
+    if (min8 > this.maxUtf8) { return null; }
+    let min16 = if (mU16 > this.minUtf16) mU16 else this.minUtf16;
+    let minCp = if (mCp > this.minCodePoints) mCp else this.minCodePoints;
+    let subs = new GrowableArray<String>();
+    for (let s in this.substrings) { subs.push(s); }
+    if (!subs.contains(m)) { subs.push(m); }
+    return new StringFacts(
+      min8, this.maxUtf8, min16, this.maxUtf16, minCp, this.maxCodePoints,
+      this.prefix, this.suffix, subs, this.exact
+    );
+  }
+
+  /** Intersect with `!s.isEmpty`; returns null if contradictory. */
+  withNonEmpty(): StringFacts | null {
+    if (this.maxUtf8 == 0) { return null; }
+    if (this.minUtf8 >= 1) { return this; }
+    return new StringFacts(
+      1, this.maxUtf8,
+      if (this.minUtf16 < 1) 1 else this.minUtf16, this.maxUtf16,
+      if (this.minCodePoints < 1) 1 else this.minCodePoints, this.maxCodePoints,
+      this.prefix, this.suffix, this.substrings, this.exact
+    );
+  }
+}
+
+let UNKNOWN_STRING_FACTS = new StringFacts(
+  0, 2147483647, 0, 2147483647, 0, 2147483647, '', '', new GrowableArray<String>(), null
+);
+
+function commonPrefixStr(a: String, b: String): String {
+  let n = if (a.length < b.length) a.length else b.length;
+  var i = 0;
+  while (i < n && a.getByteAt(i) == b.getByteAt(i)) {
+    i += 1;
+  }
+  return if (i == 0) '' else a.sliceBytes(0, i);
+}
+
+function commonSuffixStr(a: String, b: String): String {
+  let n = if (a.length < b.length) a.length else b.length;
+  var i = 0;
+  while (i < n && a.getByteAt(a.length - 1 - i) == b.getByteAt(b.length - 1 - i)) {
+    i += 1;
+  }
+  return if (i == 0) '' else a.sliceBytes(a.length - i, a.length);
+}
+
+/** Exact `(utf16CodeUnits, unicodeScalars)` counts for a UTF-8 string. */
+function utf16AndCpCount(s: String): inline (i32, i32) {
+  let n = s.length;
+  var i = 0;
+  var u16 = 0;
+  var cp = 0;
+  while (i < n) {
+    let b = s.getByteAt(i);
+    if (b < 128) {
+      u16 += 1;
+      cp += 1;
+      i += 1;
+    } else if (b < 224) {
+      u16 += 1;
+      cp += 1;
+      i += 2;
+    } else if (b < 240) {
+      u16 += 1;
+      cp += 1;
+      i += 3;
+    } else {
+      u16 += 2;
+      cp += 1;
+      i += 4;
+    }
+  }
+  return (u16, cp);
+}
+
+function maxIntHoleBytes(t: Type): i32 {
+  return match (t) {
+    case U8Type: 3
+    case I8Type: 4
+    case U16Type: 5
+    case I16Type: 6
+    case U32Type: 10
+    case I32Type: 11
+    case U64Type: 20
+    case I64Type: 20
+    case _: 0
+  };
+}
+
+function exactStringFacts(s: String) {
+  let (u16, cp) = utf16AndCpCount(s);
+  let subs = new GrowableArray<String>();
+  if (s.length > 0) { subs.push(s); }
+  return new StringFacts(s.length, s.length, u16, u16, cp, cp, s, s, subs, s);
+}
+
+/**
+ * Extracts a lower bound on UTF-8 byte length from a simple `where` condition
+ * (`!self.isEmpty`, `self.utf8.length >= c`, `self.utf8.length > c`, `self.length >= c`).
+ */
+function refinementHoleMinUtf8(alias: TypeAliasType) {
+  var best = 0;
+  for (let clause in refinementConditions(alias)) {
+    let c = clause.condition;
+    if (c is UnaryExpression && c.operator == '!') {
+      let arg = c.argument;
+      if (arg is MemberExpression && arg.property.name == 'isEmpty') {
+        if (best < 1) { best = 1; }
+      }
+    } else if (c is BinaryExpression && (c.operator == '>=' || c.operator == '>')) {
+      let lhs = c.left;
+      let rhs = c.right;
+      if (lhs is MemberExpression && lhs.property.name == 'length' && rhs is NumberLiteral) {
+        if (let (true, n) = parseI32(rhs.raw)) {
+          let minNeeded = if (c.operator == '>') n + 1 else n;
+          if (minNeeded > best) { best = minNeeded; }
+        }
+      }
+    }
+  }
+  return best;
+}
+
+function computeStringFacts(t: Type): StringFacts | null {
+  let u = unwrapAliases(t);
+  if (u is StringLiteralType) {
+    return exactStringFacts(u.value);
+  }
+  if (u is TemplateLiteralType) {
+    var min8 = 0;
+    var max8 = 0;
+    var min16 = 0;
+    var max16 = 0;
+    var minCp = 0;
+    var maxCp = 0;
+    var bounded = true;
+    let subs = new GrowableArray<String>();
+    for (let seg in u.texts) {
+      if (seg.length > 0) {
+        let (u16, cp) = utf16AndCpCount(seg);
+        min8 += seg.length;
+        max8 += seg.length;
+        min16 += u16;
+        max16 += u16;
+        minCp += cp;
+        maxCp += cp;
+        if (!subs.contains(seg)) { subs.push(seg); }
+      }
+    }
+    for (let h in u.types) {
+      let hu = unwrapAliases(h);
+      if (isIntegerType(hu)) {
+        let d = maxIntHoleBytes(hu);
+        min8 += 1;
+        min16 += 1;
+        minCp += 1;
+        max8 += d;
+        max16 += d;
+        maxCp += d;
+      } else if (h is TypeAliasType && h.isStructuralRefinement) {
+        let base = unwrapAliases(refinementBase(h));
+        if (isIntegerType(base)) {
+          let d = maxIntHoleBytes(base);
+          min8 += 1;
+          min16 += 1;
+          minCp += 1;
+          max8 += d;
+          max16 += d;
+          maxCp += d;
+        } else {
+          let sub = computeStringFacts(base);
+          let refMin = refinementHoleMinUtf8(h);
+          if (sub != null) {
+            min8 += if (refMin > sub.minUtf8) refMin else sub.minUtf8;
+            min16 += if (refMin > 0 && sub.minUtf16 == 0) 1 else sub.minUtf16;
+            minCp += if (refMin > 0 && sub.minCodePoints == 0) 1 else sub.minCodePoints;
+            if (sub.maxUtf8 < 2147483647) {
+              max8 += sub.maxUtf8;
+              max16 += sub.maxUtf16;
+              maxCp += sub.maxCodePoints;
+            } else {
+              bounded = false;
+            }
+          } else {
+            min8 += refMin;
+            if (refMin > 0) {
+              min16 += 1;
+              minCp += 1;
+            }
+            bounded = false;
+          }
+        }
+      } else {
+        bounded = false;
+      }
+    }
+    let pref = if (u.texts.length > 0) u.texts[0] else '';
+    let suff = if (u.texts.length > 0) u.texts[u.texts.length - 1] else '';
+    return new StringFacts(
+      min8,
+      if (bounded) max8 else 2147483647,
+      min16,
+      if (bounded) max16 else 2147483647,
+      minCp,
+      if (bounded) maxCp else 2147483647,
+      pref,
+      suff,
+      subs,
+      null
+    );
+  }
+  if (u is UnionType) {
+    var acc: StringFacts | null = null;
+    for (let m in u.types) {
+      let mf = computeStringFacts(m);
+      if (mf == null) { return null; }
+      acc = if (acc == null) mf else acc.joined(mf);
+    }
+    return acc;
+  }
+  return null;
+}
 
 /** `lower <= upper` between two SSA values, or `lower < upper` when `isStrict`. */
 final class Ordering(lower: i32, upper: i32, isStrict: boolean)
@@ -1030,6 +1408,10 @@ final class Facts {
   var nonZero: HashSet<i32> | null = null;
   /** Pentagons orders (`lower <= upper` / `lower < upper`), keyed by `orderKey`. */
   var orders: HashMap<i64, Ordering> | null = null;
+  /** String bounds/content facts keyed by canonical string object id. */
+  var strings: HashMap<i32, StringFacts> | null = null;
+  /** Maps a String view (`utf8`/`utf16`/`codePoints`/`graphemes`) SSA id back to its String object id. */
+  var stringViews: HashMap<i32, i32> | null = null;
   /** Whether no path to here has written mutable state. */
   var atEntry = true;
   /**
@@ -1081,6 +1463,24 @@ final class Facts {
     if (m == null) {
       m = new HashMap<i64, Ordering>();
       this.orders = m;
+    }
+    return m;
+  }
+
+  ensureStrings(): HashMap<i32, StringFacts> {
+    var m = this.strings;
+    if (m == null) {
+      m = new HashMap<i32, StringFacts>();
+      this.strings = m;
+    }
+    return m;
+  }
+
+  ensureStringViews(): HashMap<i32, i32> {
+    var m = this.stringViews;
+    if (m == null) {
+      m = new HashMap<i32, i32>();
+      this.stringViews = m;
     }
     return m;
   }
@@ -1150,6 +1550,20 @@ final class Facts {
           held[entry.key] = entry.value;
         }
         dst[key] = held;
+      }
+    }
+    let strs = this.strings;
+    if (strs != null && strs.size > 0) {
+      let dst = copy.ensureStrings();
+      for (let {key, value} in strs) {
+        dst[key] = value;
+      }
+    }
+    let sv = this.stringViews;
+    if (sv != null && sv.size > 0) {
+      let dst = copy.ensureStringViews();
+      for (let {key, value} in sv) {
+        dst[key] = value;
       }
     }
     return copy;
@@ -1226,6 +1640,26 @@ final class Facts {
         }
       }
     }
+    let strA = this.strings;
+    let strB = other.strings;
+    if (strA != null && strB != null && strA.size > 0 && strB.size > 0) {
+      for (let {key, value} in strA) {
+        if (let (true, theirs) = strB.get(key)) {
+          joined.ensureStrings()[key] = value.joined(theirs);
+        }
+      }
+    }
+    let svA = this.stringViews;
+    let svB = other.stringViews;
+    if (svA != null && svB != null && svA.size > 0 && svB.size > 0) {
+      for (let {key, value} in svA) {
+        if (let (true, theirs) = svB.get(key)) {
+          if (theirs == value) {
+            joined.ensureStringViews()[key] = value;
+          }
+        }
+      }
+    }
     return joined;
   }
 
@@ -1267,6 +1701,20 @@ final class Facts {
     let ordSizeB = if (other.orders
       != null) (other.orders as HashMap<i64, Ordering>).size else 0;
     if (ordSizeA != ordSizeB) {
+      return false;
+    }
+    let strSizeA = if (this.strings
+      != null) (this.strings as HashMap<i32, StringFacts>).size else 0;
+    let strSizeB = if (other.strings
+      != null) (other.strings as HashMap<i32, StringFacts>).size else 0;
+    if (strSizeA != strSizeB) {
+      return false;
+    }
+    let svSizeA = if (this.stringViews
+      != null) (this.stringViews as HashMap<i32, i32>).size else 0;
+    let svSizeB = if (other.stringViews
+      != null) (other.stringViews as HashMap<i32, i32>).size else 0;
+    if (svSizeA != svSizeB) {
       return false;
     }
 
@@ -1332,6 +1780,28 @@ final class Facts {
             }
           }
         } else {
+          return false;
+        }
+      }
+    }
+    if (strSizeA > 0) {
+      let strA = this.strings as HashMap<i32, StringFacts>;
+      let strB = other.strings as HashMap<i32, StringFacts>;
+      for (let {key, value} in strA) {
+        if (let (true, theirs) = strB.get(key)) {
+          if (!value.same(theirs)) {
+            return false;
+          }
+        } else {
+          return false;
+        }
+      }
+    }
+    if (svSizeA > 0) {
+      let svA = this.stringViews as HashMap<i32, i32>;
+      let svB = other.stringViews as HashMap<i32, i32>;
+      for (let {key, value} in svA) {
+        if ((svB.get(key) ?? -1) != value) {
           return false;
         }
       }
@@ -2829,6 +3299,184 @@ export final class ValueAnalysis {
     return this.#isNonZero(facts, value);
   }
 
+  /** Known constant string text for SSA instruction `val`, or null. */
+  #constStringOf(val: i32): String | null {
+    let sc = this.#body.stringConstants;
+    if (sc != null) {
+      if (let (true, s) = sc.get(val)) { return s; }
+      let obj = this.#objectOf(val);
+      if (obj != val) {
+        if (let (true, s2) = sc.get(obj)) { return s2; }
+      }
+    }
+    let outer = this.#outer;
+    let ov = this.#outerValue;
+    if (outer != null && ov != null) {
+      let obj = this.#objectOf(val);
+      if (let (true, theirs) = ov.get(obj)) {
+        return outer.analysis.constStringAt(theirs);
+      }
+    }
+    return null;
+  }
+
+  constStringAt(val: i32): String | null {
+    return this.#constStringOf(val);
+  }
+
+  /** Known `StringFacts` for SSA string value `val` under `facts`, or null. */
+  #stringFactsOf(facts: Facts, val: i32): StringFacts | null {
+    let obj = this.#objectOf(val);
+    let strs = facts.strings;
+    if (strs != null) {
+      if (let (true, sf) = strs.get(obj)) {
+        return sf;
+      }
+    }
+    let sc = this.#body.stringConstants;
+    if (sc != null) {
+      if (let (true, s) = sc.get(val)) { return exactStringFacts(s); }
+      if (obj != val) {
+        if (let (true, s2) = sc.get(obj)) { return exactStringFacts(s2); }
+      }
+    }
+    let sp = this.#body.stringPatternTypes;
+    if (sp != null) {
+      if (let (true, t) = sp.get(val)) { return computeStringFacts(t); }
+      if (obj != val) {
+        if (let (true, t2) = sp.get(obj)) { return computeStringFacts(t2); }
+      }
+    }
+    let outer = this.#outer;
+    let ov = this.#outerValue;
+    if (outer != null && ov != null) {
+      if (let (true, theirs) = ov.get(obj)) {
+        return outer.analysis.stringFactsAt(outer.facts, theirs);
+      }
+    }
+    return null;
+  }
+
+  stringFactsAt(facts: Facts, val: i32): StringFacts | null {
+    return this.#stringFactsOf(facts, val);
+  }
+
+  /**
+   * Evaluates known `String` / `String*View` / template-match helper calls
+   * against `StringFacts` so length bounds, `!isEmpty`, `startsWith`,
+   * `endsWith`, `contains`, and redundant template checks fold soundly.
+   * Returns a narrowed `Range` when known, or null.
+   */
+  #evalStringCall(inst: i32, facts: Facts): Range | null {
+    let body = this.#body;
+    let callee = calleeIn(body, inst);
+    if (callee == null) {
+      return null;
+    }
+    let start = body.a[inst];
+    let argc = body.extra[start];
+    let ct = callee.classType;
+    let mName = callee.methodName;
+    if (ct != null && mName != null) {
+      if (isWellKnown(WellKnown.StringClass, ct.name, ct.sourcePath)) {
+        if (argc == 1) {
+          let recv = body.extra[start + 1];
+          if (mName == 'get#utf8' || mName == 'get#utf16' ||
+              mName == 'get#codePoints' || mName == 'get#graphemes') {
+            facts.ensureStringViews()[inst] = this.#objectOf(recv);
+            return null;
+          }
+          let sf = this.#stringFactsOf(facts, recv);
+          if (sf == null) { return null; }
+          if (mName == 'get#isEmpty') {
+            if (sf.minUtf8 >= 1) { return ZERO_RANGE; }
+            if (sf.maxUtf8 == 0) { return ONE_RANGE; }
+            return BOOL_RANGE;
+          }
+          if (mName == 'get#length') {
+            let lo = if (sf.minUtf16 < sf.minUtf8) sf.minUtf16 else sf.minUtf8;
+            return new Range(lo as i64, sf.maxUtf8 as i64);
+          }
+        } else if (argc == 2) {
+          let recv = body.extra[start + 1];
+          let arg = body.extra[start + 2];
+          let sf = this.#stringFactsOf(facts, recv);
+          let argStr = this.#constStringOf(arg);
+          if (sf == null || argStr == null) { return null; }
+          if (mName == 'startsWith') {
+            if (argStr.length == 0 || sf.prefix.startsWith(argStr)) { return ONE_RANGE; }
+            if (sf.exact != null) {
+              return if ((sf.exact as String).startsWith(argStr)) ONE_RANGE else ZERO_RANGE;
+            }
+            if (sf.prefix.length > 0 && !argStr.startsWith(sf.prefix)) { return ZERO_RANGE; }
+            if (argStr.length > sf.maxUtf8) { return ZERO_RANGE; }
+            return BOOL_RANGE;
+          }
+          if (mName == 'endsWith') {
+            if (argStr.length == 0 || sf.suffix.endsWith(argStr)) { return ONE_RANGE; }
+            if (sf.exact != null) {
+              return if ((sf.exact as String).endsWith(argStr)) ONE_RANGE else ZERO_RANGE;
+            }
+            if (sf.suffix.length > 0 && !argStr.endsWith(sf.suffix)) { return ZERO_RANGE; }
+            if (argStr.length > sf.maxUtf8) { return ZERO_RANGE; }
+            return BOOL_RANGE;
+          }
+          if (mName == 'contains') {
+            if (sf.guaranteesContains(argStr)) { return ONE_RANGE; }
+            if (sf.exact != null) { return ZERO_RANGE; }
+            if (argStr.length > sf.maxUtf8) { return ZERO_RANGE; }
+            return BOOL_RANGE;
+          }
+          if (mName == '==') {
+            if (sf.exact != null) {
+              return if ((sf.exact as String) == argStr) ONE_RANGE else ZERO_RANGE;
+            }
+            if (argStr.length < sf.minUtf8 || argStr.length > sf.maxUtf8) { return ZERO_RANGE; }
+            if (sf.prefix.length > 0 && !argStr.startsWith(sf.prefix)) { return ZERO_RANGE; }
+            if (sf.suffix.length > 0 && !argStr.endsWith(sf.suffix)) { return ZERO_RANGE; }
+            return BOOL_RANGE;
+          }
+        }
+      } else if (argc == 1) {
+        let viewObj = this.#objectOf(body.extra[start + 1]);
+        let sv = facts.stringViews;
+        if (sv != null) {
+          if (let (true, strObj) = sv.get(viewObj)) {
+            let sf = this.#stringFactsOf(facts, strObj);
+            if (sf != null) {
+              if (ct.name == 'StringUtf8View' && mName == 'get#length') {
+                return new Range(sf.minUtf8 as i64, sf.maxUtf8 as i64);
+              }
+              if (ct.name == 'StringUtf16View' && mName == 'get#length') {
+                return new Range(sf.minUtf16 as i64, sf.maxUtf16 as i64);
+              }
+              if (ct.name == 'StringCodePoints' && mName == 'count') {
+                return new Range(sf.minCodePoints as i64, sf.maxCodePoints as i64);
+              }
+              if (ct.name == 'StringGraphemes' && mName == 'count') {
+                // Grapheme counts are not additive across concatenation:
+                // derive only `>= 1` whenever `minUtf8 >= 1`.
+                return if (sf.minUtf8 >= 1) new Range(1, I32_MAX) else new Range(0, I32_MAX);
+              }
+            }
+          }
+        }
+      }
+    } else if (callee.name == '$templateMatchPrefixSuffix' && argc == 3) {
+      let sVal = body.extra[start + 1];
+      let pStr = this.#constStringOf(body.extra[start + 2]);
+      let qStr = this.#constStringOf(body.extra[start + 3]);
+      let sf = this.#stringFactsOf(facts, sVal);
+      if (sf != null && pStr != null && qStr != null) {
+        if (sf.prefix.startsWith(pStr) && sf.suffix.endsWith(qStr) &&
+            sf.minUtf8 >= pStr.length + qStr.length) {
+          return ONE_RANGE;
+        }
+      }
+    }
+    return null;
+  }
+
   #narrow(facts: Facts, value: i32, to: Range): boolean {
     let range = this.#rangeOf(facts, value);
     if (range == null) {
@@ -2961,6 +3609,45 @@ export final class ValueAnalysis {
           return false;
         }
         return this.#suppose(facts, held, x, y);
+      }
+      return true;
+    }
+    if (op == IrOp.call) {
+      let callee = calleeIn(body, known);
+      if (callee != null && callee.classType != null && callee.methodName != null) {
+        let ct = callee.classType as ClassType;
+        let mName = callee.methodName as String;
+        if (isWellKnown(WellKnown.StringClass, ct.name, ct.sourcePath)) {
+          let start = body.a[known];
+          let argc = body.extra[start];
+          if (argc == 2 && isTrue &&
+              (mName == 'startsWith' || mName == 'endsWith' || mName == 'contains')) {
+            let sObj = this.#objectOf(body.extra[start + 1]);
+            let argStr = this.#constStringOf(body.extra[start + 2]);
+            if (argStr != null && argStr.length > 0) {
+              let cur = this.#stringFactsOf(facts, sObj) ?? UNKNOWN_STRING_FACTS;
+              let next = if (mName == 'startsWith') {
+                cur.withPrefix(argStr)
+              } else if (mName == 'endsWith') {
+                cur.withSuffix(argStr)
+              } else {
+                cur.withContains(argStr)
+              };
+              if (next == null) {
+                return false;
+              }
+              facts.ensureStrings()[sObj] = next;
+            }
+          } else if (argc == 1 && !isTrue && mName == 'get#isEmpty') {
+            let sObj = this.#objectOf(body.extra[start + 1]);
+            let cur = this.#stringFactsOf(facts, sObj) ?? UNKNOWN_STRING_FACTS;
+            let next = cur.withNonEmpty();
+            if (next == null) {
+              return false;
+            }
+            facts.ensureStrings()[sObj] = next;
+          }
+        }
       }
       return true;
     }
@@ -3249,6 +3936,17 @@ export final class ValueAnalysis {
     if (op == IrOp.call || op == IrOp.call_ref) {
       if (op == IrOp.call && this.#isReporting) {
         this.#askAtCall(inst, facts);
+      }
+      if (op == IrOp.call) {
+        let strRange = this.#evalStringCall(inst, facts);
+        if (strRange != null) {
+          this.#setSame(inst, inst, block);
+          this.#applyCallEffects(inst, facts);
+          if (width != 0) {
+            this.#setOwn(inst, strRange, block);
+          }
+          return;
+        }
       }
       if (op == IrOp.call
         && this.#readsThroughGetter(inst, facts, width, block)) {
@@ -4425,6 +5123,9 @@ function hasCandidateForValueAnalysis(body: IrBody): boolean {
         }
       }
     }
+  }
+  if (body.stringPatternTypes != null) {
+    return true;
   }
   let n = body.instCount();
   for (var i = 0; i < n; i += 1) {

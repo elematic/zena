@@ -5,7 +5,7 @@ import {
   ArrayType, BoolLiteralType, BooleanType, ClassType, ConditionalConstraintInfo, EnumType, ErrorType,
   F32Type, F64Type, FunctionType, HoleType, I16Type, I32Type, I64Type, I8Type,
   InlineParamType, InlineRecordType, InlineTupleType as InlineTupleT, InterfaceType, MixinType,
-  NeverType, NullType, NumLiteralType, RecordType as RecordT, StringLiteralType, ThisType,
+  NeverType, NullType, NumLiteralType, RecordType as RecordT, StringLiteralType, TemplateLiteralType, ThisType,
   TupleType as TupleT, Type, TypeAliasType, TypeId, TypeParameterType, U16Type,
   U32Type, U64Type, U8Type, UnionType as UnionT, UnknownType, VoidType, applyTypeIntrinsic,
   inlineOf, instantiateClassType, instantiateFunctionType,
@@ -21,6 +21,10 @@ import { CheckerContext } from './context.zena';
 import { checkExpression } from './expressions.zena';
 import { rejectSecondClassTypeArguments } from './ownership.zena';
 import { isAssignableTo } from './relations.zena';
+import {
+  isPlainStringType, isStringLikeType, isStringPatternConstraint, isStructuralStringPattern,
+  normalizeTemplateLiteralType
+} from './template-literals.zena';
 import { subtractNullFromType, tupleWithSameTag } from './unions.zena';
 
 /**
@@ -59,6 +63,17 @@ export function substituteTypeParams(
         substituted.push(substituteTypeParams(typeParams, typeArgs, t));
       }
       return normalizeUnionType(substituted);
+    }
+    case TemplateLiteralType {texts, types}: {
+      let substituted = new Array<Type>(types.length);
+      var changed = false;
+      for (let h in types) {
+        let sub = substituteTypeParams(typeParams, typeArgs, h);
+        if (sub !== h) { changed = true; }
+        substituted.push(sub);
+      }
+      if (!changed) { return t; }
+      return normalizeTemplateLiteralType(null, texts, substituted, null, false);
     }
     case ArrayType {elementType, elementsMutable}: {
       let subElem = substituteTypeParams(typeParams, typeArgs, elementType);
@@ -1079,6 +1094,9 @@ export function instantiateGenericClass(
         inferred[key] = value;
       }
     }
+    finalizeInferredTemplateArgs(ctx, typeParams, inferred, fromContext);
+  } else {
+    finalizeInferredTemplateArgs(ctx, typeParams, inferred, null);
   }
 
   // Build typeArguments array from inferred map, applying defaults for
@@ -1356,6 +1374,40 @@ function widenMixedRefinementArg(
   existing: Type,
   candidate: Type
 ): Type | null {
+  // Rule 1 for template literal types: mixed template literal / String
+  // arguments widen to a common supertype (the wider template when one is a
+  // subtype of the other, else String). `distinct` and `opaque` types never
+  // widen across their barrier.
+  let existStrPat = isStructuralStringPattern(existing);
+  let candStrPat = isStructuralStringPattern(candidate);
+  if (existStrPat || candStrPat) {
+    if (typesEqual(existing, candidate)) {
+      return null;
+    }
+    let existStr = existStrPat || isPlainStringType(unwrapAliases(existing));
+    let candStr = candStrPat || isPlainStringType(unwrapAliases(candidate));
+    if (existStr && candStr) {
+      if (!existStrPat) {
+        return existing;
+      }
+      if (!candStrPat) {
+        return candidate;
+      }
+      if (ctx != null) {
+        if (isAssignableTo(ctx, existing, candidate)) {
+          return candidate;
+        }
+        if (isAssignableTo(ctx, candidate, existing)) {
+          return existing;
+        }
+        let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
+        if (stringType != null) {
+          return stringType;
+        }
+      }
+      return null;
+    }
+  }
   if (!isStructuralRefinement(existing) && !isStructuralRefinement(candidate)) {
     return null;
   }
@@ -1382,6 +1434,46 @@ function widenMixedRefinementArg(
     }
   }
   return eb;
+}
+
+/**
+ * Rule 2 of template literal generic type inference: an anonymous structural
+ * template literal (or string-pattern union) inferred for an unconstrained
+ * type parameter with no contextual expected type widens to `String` (like
+ * `BoolLiteralType` -> `boolean`). Keeps the template literal type when:
+ * - a contextual expected type supplies a matching string-pattern type;
+ * - the type parameter's constraint is a template literal / string-pattern type;
+ * - the inferred type is a `distinct` or `opaque` type.
+ */
+export function finalizeInferredTemplateArgs(
+  ctx: CheckerContext,
+  typeParams: Array<TypeParameterType>,
+  inferred: HashMap<TypeParameterType, Type>,
+  fromContext: HashMap<TypeParameterType, Type> | null
+): void {
+  let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
+  for (let tp in typeParams) {
+    if (let (true, inf) = inferred.get(tp)) {
+      if (!isStructuralStringPattern(inf)) {
+        continue;
+      }
+      if (fromContext != null) {
+        if (let (true, ctxT) = fromContext.get(tp)) {
+          if (isAssignableTo(ctx, inf, ctxT)) {
+            inferred[tp] = ctxT;
+            continue;
+          }
+        }
+      }
+      let {constraint} = tp;
+      if (constraint != null && isStringPatternConstraint(constraint)) {
+        continue;
+      }
+      if (stringType != null) {
+        inferred[tp] = stringType;
+      }
+    }
+  }
 }
 
 export function inferTypeArg(
@@ -1897,6 +1989,9 @@ export function instantiateGenericInterface(
         inferred[key] = value;
       }
     }
+    finalizeInferredTemplateArgs(ctx, typeParams, inferred, fromContext);
+  } else {
+    finalizeInferredTemplateArgs(ctx, typeParams, inferred, null);
   }
 
   let typeArgs = resolveInferredTypeArguments(typeParams, inferred);

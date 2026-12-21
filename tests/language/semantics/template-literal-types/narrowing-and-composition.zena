@@ -1,0 +1,140 @@
+// @mode: check
+
+// Narrowing bridge from String methods (`startsWith`, `endsWith`, `contains`,
+// `==`, `!=`, `utf8.length`), overlap soundness, `#keepsRefinement` mutability
+// rules, `is`/`as`/`match` checks, and `where`/`distinct`/`opaque` composition.
+
+type AbsolutePath = `/${String}`;
+type ZenaFile = `/${String}.zena`;
+type Route = `GET /${String}` | `POST /${String}`;
+type SlashWrapped = `/${String}/`;
+type CleanPath = `/${String}` where (!self.contains('..'));
+distinct type DistinctPath = `/${String}`;
+export opaque type SafePath = `/${String}` where (!self.contains('..') && !self.contains('//'));
+
+function openAbsolute(p: AbsolutePath): void {}
+function compileZenaFile(p: ZenaFile): void {}
+function takeSlashWrapped(p: SlashWrapped): void {}
+function takeGet(r: `GET /${String}`): void {}
+function takePost(r: `POST /${String}`): void {}
+function takeDistinct(p: DistinctPath): void {}
+function takeClean(p: CleanPath): void {}
+
+function testMethodNarrowing(path: String): void {
+  if (path.startsWith('/') && path.endsWith('.zena')) {
+    openAbsolute(path);
+    compileZenaFile(path);
+  }
+  if (path.contains('::')) {
+    let seg: `${String}::${String}` = path;
+  }
+}
+
+// Overlap soundness: startsWith('/') && endsWith('/') narrows to `'/' | `/${String}/``.
+function testOverlapSoundness(s: String): void {
+  if (s.startsWith('/') && s.endsWith('/')) {
+    // Must fail because '/' matches both startsWith('/') and endsWith('/')!
+    takeSlashWrapped(s); // @error: Type mismatch
+    // Narrowed union is assignable to `'/' | `/${String}/``:
+    let both: '/' | `/${String}/` = s;
+  }
+  if (s.startsWith('/') && s.endsWith('/') && s.utf8.length >= 2) {
+    takeSlashWrapped(s);
+  }
+  if (s.startsWith('/') && s.endsWith('/') && s != '/') {
+    takeSlashWrapped(s);
+  }
+  if (s.startsWith('ab') && s.endsWith('bc')) {
+    let abbc: 'abc' | `ab${String}bc` = s;
+  }
+}
+
+// Route union narrowing on `startsWith` and `is` (both true and false branches).
+function testRouteNarrowing(r: Route): void {
+  if (r.startsWith('GET ')) {
+    takeGet(r);
+  } else {
+    takePost(r);
+  }
+  if (r is `GET ${String}`) {
+    takeGet(r);
+  } else {
+    takePost(r);
+  }
+}
+
+// `== 'lit'` and `!= 'lit'` narrowing.
+function testEqNarrowing(m: 'GET' | 'POST'): void {
+  if (m == 'GET') {
+    let g: 'GET' = m;
+  } else {
+    let p: 'POST' = m;
+  }
+  if (m != 'GET') {
+    let p: 'POST' = m;
+  }
+}
+
+// `#keepsRefinement` mutability rules:
+// - unmodified local `var` narrows;
+// - closure-mutated `var` and module-level `var` do NOT narrow.
+var modulePath: String = '/ok';
+
+function testMutabilityNarrowing(initial: String): void {
+  var localVar: String = initial;
+  if (localVar.startsWith('/')) {
+    openAbsolute(localVar);
+  }
+
+  var captured: String = initial;
+  let mutate = () => {
+    captured = 'relative';
+  };
+  if (captured.startsWith('/')) {
+    openAbsolute(captured); // @error: Type mismatch
+  }
+  mutate();
+
+  if (modulePath.startsWith('/')) {
+    openAbsolute(modulePath); // @error: Type mismatch
+  }
+}
+
+// `as` rules: require String subtype, compile-time check string literals.
+function testAsRules(maybeStr: String?, anyVal: anyref, raw: String): void {
+  let okLit = '/usr/bin' as AbsolutePath;
+  let badLit = 'relative' as AbsolutePath; // @error: does not match
+  let badNull = maybeStr as AbsolutePath; // @error: cast the value to 'String' first
+  let badAny = anyVal as AbsolutePath; // @error: cast the value to 'String' first
+  let okChain = (maybeStr as String) as AbsolutePath;
+  let okUnion = raw as Route;
+}
+
+// Composition with `where`, `distinct`, and `opaque`.
+function testComposition(raw: String, abs: AbsolutePath, clean: CleanPath, dp: DistinctPath): void {
+  openAbsolute(clean);
+  let s1: String = clean;
+  let c1 = raw as CleanPath;
+  let c2 = abs as CleanPath;
+  takeClean(c1);
+  takeClean(c2);
+
+  // distinct nominal barrier
+  let badDistAssign: DistinctPath = abs; // @error: Type mismatch
+  let badAbsAssign: AbsolutePath = dp; // @error: Type mismatch
+  let dFromAbs = abs as DistinctPath;
+  let dFromRaw = raw as DistinctPath;
+  takeDistinct(dFromAbs);
+  takeDistinct(dFromRaw);
+  let unwrapAbs = dp as AbsolutePath;
+  let unwrapStr = dp as String;
+  openAbsolute(unwrapAbs);
+  if (raw is DistinctPath) {
+    takeDistinct(raw);
+  }
+
+  // opaque inside declaring module
+  let sp = raw as SafePath;
+  let spAbs = sp as AbsolutePath;
+  openAbsolute(spAbs);
+}

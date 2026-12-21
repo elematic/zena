@@ -22,13 +22,14 @@ import { DiagnosticCode } from '../diagnostics.zena';
 import { Symbol } from '../scope/symbol.zena';
 import { SemanticModel } from '../semantic-model.zena';
 import {
-  ErrorType, I16Type, I32Type, I64Type, I8Type, Type, TypeAliasType,
+  ErrorType, I16Type, I32Type, I64Type, I8Type, TemplateLiteralType, Type, TypeAliasType,
   U16Type, U32Type, U64Type, U8Type, UnionType, baseType,
   integerLiteralMagnitude, integerLiteralRadix, isBigIntLiteralRaw,
-  isIntegerType, promoteNumeric, typeToString
+  isIntegerType, promoteNumeric, typeToString, unwrapAliases
 } from '../types.zena';
 import { CheckerContext } from './context.zena';
 import { isAssignableTo } from './relations.zena';
+import { isCanonicalIntSlice, isPlainStringType, matchStringAgainstTemplate } from './template-literals.zena';
 import { subtractNullFromType } from './unions.zena';
 
 enum ConstantKind { Integer, Boolean, Text }
@@ -528,4 +529,107 @@ export function typeLiteralAsRefinement(
     }
   }
   return refinement;
+}
+
+/**
+ * Silently evaluates a structural `where` refinement's predicate chain against
+ * a concrete matched string slice `slice` (either a `String` slice, a
+ * `TemplateLiteralType` slice, or a canonical decimal integer slice). Returns
+ * `true` only when the slice fits the base and every `where` condition
+ * evaluates to `true`.
+ */
+export function evaluateRefinementForSlice(
+  ctx: CheckerContext,
+  slice: String,
+  refinement: TypeAliasType
+): boolean {
+  return evaluateRefinementForSliceTri(ctx, slice, refinement) == 1;
+}
+
+/**
+ * Tri-valued version of `evaluateRefinementForSlice`:
+ *   1  = definitely matches (base fits and every `where` condition evaluates to true)
+ *   0  = definitely fails (base fails or some `where` condition evaluates to false)
+ *  -1  = unknown (base fits, no condition evaluated to false, but evaluator gave up)
+ */
+export function evaluateRefinementForSliceTri(
+  ctx: CheckerContext,
+  slice: String,
+  refinement: TypeAliasType
+): i32 {
+  let refinements = new GrowableArray<TypeAliasType>();
+  var base: Type = refinement;
+  var first = true;
+  while (base is TypeAliasType) {
+    let alias = base;
+    if (alias.predicate == null) {
+      if (alias.isDistinct) {
+        return 0;
+      }
+      base = alias.target;
+      continue;
+    }
+    if (!first && !alias.isStructuralRefinement) {
+      return 0;
+    }
+    first = false;
+    refinements.push(alias);
+    base = alias.target;
+  }
+
+  let unwrappedBase = unwrapAliases(base);
+  var value: Constant | null = null;
+  if (unwrappedBase is TemplateLiteralType) {
+    if (!matchStringAgainstTemplate(ctx, slice, unwrappedBase)) {
+      return 0;
+    }
+    value = textOf(slice);
+  } else if (isPlainStringType(unwrappedBase)) {
+    value = textOf(slice);
+  } else if (isIntegerType(unwrappedBase)) {
+    if (!isCanonicalIntSlice(slice, 0, slice.length, unwrappedBase)) {
+      return 0;
+    }
+    let negative = slice.length > 0 && slice.getByteAt(0) == 45;
+    let digits = if (negative) slice.sliceBytes(1, slice.length) else slice;
+    if (let (true, mag) = integerLiteralMagnitude(digits)) {
+      if (mag > (9223372036854775807 as u64)) {
+        if (negative && mag == (9223372036854775808 as u64)) {
+          value = integerOf((-9223372036854775807 as i64) - (1 as i64), unwrappedBase);
+        } else {
+          return -1;
+        }
+      } else {
+        let v = mag as i64;
+        value = integerOf(if (negative) 0 - v else v, unwrappedBase);
+      }
+    } else {
+      return 0;
+    }
+  } else {
+    return 0;
+  }
+
+  let evaluator = new WhereEvaluator(ctx);
+  evaluator.value = value;
+  var unknown = false;
+  var i = refinements.length - 1;
+  while (i >= 0) {
+    let alias = refinements[i];
+    let clause = alias.predicate;
+    i -= 1;
+    if (clause == null) {
+      continue;
+    }
+    let declaring = ctx.modelOfLibrary(alias.declaringModule);
+    evaluator.model = declaring ?? ctx.model;
+    evaluator.selfSymbol = evaluator.model.resolveDirect(clause);
+    let result = evaluator.evaluate(clause.condition);
+    if (result == null || result.kind != ConstantKind.Boolean) {
+      unknown = true;
+    } else if (!result.truth) {
+      return 0;
+    }
+  }
+  return if (unknown) -1 else 1;
 }

@@ -10,7 +10,7 @@ import {
   NamedTypeAnnotation, NewExpression, Node, NullLiteral, NumberLiteral, PipePlaceholder,
   PipelineExpression, PropertyAssignment, RangeExpression, RecordLiteral,
   SourceLocation, SpreadElement, StringLiteral, SuperExpression,
-  TaggedTemplateExpression, TemplateLiteral, ThisExpression, ThrowExpression,
+  TaggedTemplateExpression, TemplateLiteral, TemplateLiteralTypeAnnotation, ThisExpression, ThrowExpression,
   TryExpression, TupleLiteral, TypeAnnotation, UnaryExpression, NodeLiteral, BindingExpression,
   DecoratedExpression, getMemberPropertyName,
   hasOptionalChainStep
@@ -19,7 +19,7 @@ import {
   ArrayType, BoolLiteralType, BooleanType, ClassType, ErrorType, F32Type,
   F64Type, FieldInfo, FunctionType, HoleType, I32Type, I64Type, InlineRecordType,
   InlineTupleType as InlineTupleT, InterfaceType, MethodInfo, NeverType,
-  NullType, OwnershipHandle, RecordType as RecordT, TupleType as TupleT, Type, TypeAliasType,
+  NullType, OwnershipHandle, RecordType as RecordT, StringLiteralType, TemplateLiteralType, TupleType as TupleT, Type, TypeAliasType,
   TypeParameterType, U64Type, UnionType as UnionT, UnknownType, VoidType,
   applyTypeIntrinsic, baseType, instantiateClassType,
   instantiateTypeAliasType, isBigIntLiteralRaw, isBooleanLike, isIntegerType, isNumericType,
@@ -78,6 +78,10 @@ import {
   operandText, representationOf, typesEqual
 } from './relations.zena';
 import { checkStatement } from './statements.zena';
+import {
+  expectsStringLiteralOrTemplate, isPlainStringType, isStringLikeType, isStringPatternType,
+  matchStringAgainstPatternTri, normalizeTemplateLiteralType, underlyingStringPattern
+} from './template-literals.zena';
 import { checkTupleUnionTest, combineArmTypes, createUnionType, eitherType, inlineTupleMemberForLiteral, subtractNullFromType, tupleMemberForLiteral, widenType } from './unions.zena';
 
 /**
@@ -252,7 +256,11 @@ function checkExpressionInner(
   }
 
   case StringLiteral {value, loc}: {
-    // String literals ALWAYS have type String (the stdlib class from the prelude).
+    // String literals default to String, except when a contextual template
+    // literal or string-pattern type expects the exact literal text.
+    if (expectedType != null && expectsStringLiteralOrTemplate(expectedType)) {
+      return new StringLiteralType(value);
+    }
     let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
     if (stringType != null) {
       return stringType;
@@ -1142,7 +1150,7 @@ function checkExpressionInner(
     if (ctx.warnUnnecessaryCasts && warnCast && typesEqual(sourceType, targetType)) {
       ctx.warning(`Unnecessary cast: expression is already of type '${typeToString(targetType)}'.`, DiagnosticCode.UnnecessaryCast, loc);
     }
-    if (targetType is UnionT) {
+    if (targetType is UnionT && !isStringPatternType(targetType)) {
       ctx.error(
         `Cannot use union type '${typeToString(targetType)}' as cast target. Cast to each type separately.`,
         DiagnosticCode.TypeMismatch,
@@ -1185,14 +1193,91 @@ function checkExpressionInner(
     // Only when the cast is otherwise well-formed: a cast already rejected as
     // impossible does not also need to be reported as a forge.
     if (validCast && !neverHolds) {
-      // A cast to a refinement type from a type under it checks the
-      // `where` conditions between the two, which lowering reads from
-      // the model.
-      let checks = refinementChecksFor(ctx, sourceType, targetType);
-      if (checks != null) {
-        ctx.model.setRefinementChecks(expr, checks);
+      let targetPattern = underlyingStringPattern(targetType);
+      if (targetPattern != null && !(sourceType is ErrorType)) {
+        // Check foreign opaque barrier first.
+        let foreignOpaque = findForeignOpaqueAlias(targetType, ctx.filePath);
+        let isOpaqueNarrowing = if (foreignOpaque != null && sourceType is UnionT) {
+          var foundMember = false;
+          for (let m in sourceType.types) {
+            if (typesEqual(m, targetType)) { foundMember = true; break; }
+          }
+          foundMember
+        } else {
+          false
+        };
+        if (foreignOpaque != null && !isAssignableTo(ctx, sourceType, targetType) && !isOpaqueNarrowing) {
+          ctx.error(
+            "Cannot cast to opaque type '" + foreignOpaque.name + "'. Values of an opaque "
+              + "type can only be created in the file that declares it ('"
+              + foreignOpaque.declaringModule + "'); use a function exported from that file.",
+            DiagnosticCode.OpaqueTypeCast,
+            loc
+          );
+        } else {
+          let stringClass = ctx.tryResolveWellKnownType(WellKnown.StringClass);
+          let isZeroCostUnwrap = sourceType is TypeAliasType && sourceType.isDistinct &&
+              !(targetType is TypeAliasType && targetType.isDistinct) &&
+              isAssignableTo(ctx, representationOf(sourceType), targetPattern);
+          let sourceIsStringSubtype = stringClass != null && isAssignableTo(ctx, sourceType, stringClass);
+          if (!isAssignableTo(ctx, sourceType, targetPattern) && !isZeroCostUnwrap && !sourceIsStringSubtype) {
+            ctx.error(
+              `Cannot cast '${typeToString(sourceType)}' to '${typeToString(targetType)}': cast the value to 'String' first.`,
+              DiagnosticCode.TypeMismatch,
+              loc
+            );
+          } else {
+            // Check string literal operands at compile time.
+            var litText: String | null = null;
+            if (expression is StringLiteral) {
+              litText = expression.value;
+            } else if (expression is TemplateLiteral && expression.expressions.length == 0 && expression.quasis.length > 0) {
+              litText = expression.quasis[0].cooked;
+            }
+            var needRuntimeTemplateCheck = !isAssignableTo(ctx, sourceType, targetPattern) && !isZeroCostUnwrap;
+            if (litText != null && needRuntimeTemplateCheck) {
+              let verdict = matchStringAgainstPatternTri(ctx, litText, targetPattern);
+              if (verdict == 0) {
+                ctx.error(
+                  `'${litText}' does not match '${typeToString(targetType)}'.`,
+                  DiagnosticCode.TypeMismatch,
+                  loc
+                );
+                needRuntimeTemplateCheck = false;
+              } else if (verdict == 1) {
+                needRuntimeTemplateCheck = false;
+              }
+            }
+            if (needRuntimeTemplateCheck) {
+              ctx.model.setTemplateCheck(expr, targetType);
+            }
+            // If targetType also has outer `where` clauses (e.g., `CleanPath`),
+            // record them too so lowering checks template first, then `where`.
+            let checks = refinementChecksFor(ctx, sourceType, targetType);
+            if (checks != null) {
+              ctx.model.setRefinementChecks(expr, checks);
+            }
+            if (ctx.warnUnnecessaryCasts && warnCast && !typesEqual(sourceType, targetType) &&
+                !needRuntimeTemplateCheck && checks == null &&
+                isAssignableTo(ctx, sourceType, targetType)) {
+              ctx.warning(
+                `Unnecessary cast: '${typeToString(sourceType)}' is already assignable to '${typeToString(targetType)}'.`,
+                DiagnosticCode.UnnecessaryCast,
+                loc
+              );
+            }
+          }
+        }
       } else {
-        checkGuardedCast(ctx, sourceType, targetType, loc);
+        // A cast to a refinement type from a type under it checks the
+        // `where` conditions between the two, which lowering reads from
+        // the model.
+        let checks = refinementChecksFor(ctx, sourceType, targetType);
+        if (checks != null) {
+          ctx.model.setRefinementChecks(expr, checks);
+        } else {
+          checkGuardedCast(ctx, sourceType, targetType, loc);
+        }
       }
       checkTypeParameterCast(ctx, sourceType, targetType, loc);
     }
@@ -1212,8 +1297,26 @@ function checkExpressionInner(
     let closed = if (isNullableType(operandType)) ClosedRelation.Runtime
         else closedRelation(ctx, operandType, targetType);
     let neverHolds = closed == ClosedRelation.Never || closed == ClosedRelation.Projection;
+    let targetPattern = underlyingStringPattern(targetType);
     let checks = refinementChecksFor(ctx, operandType, targetType);
-    if (checks != null) {
+    if (targetPattern != null) {
+      let foreignOpaque = findForeignOpaqueAlias(targetType, ctx.filePath);
+      if (foreignOpaque != null &&
+          !isAssignableTo(ctx, subtractNullFromType(operandType), targetType)) {
+        ctx.error(
+          "Cannot test for opaque type '" + foreignOpaque.name + "'. Values of an opaque "
+            + "type can only be created in the file that declares it ('"
+            + foreignOpaque.declaringModule + "').",
+          DiagnosticCode.OpaqueTypeCast,
+          loc
+        );
+      } else {
+        ctx.model.setTemplateCheck(expr, targetType);
+        if (checks != null) {
+          ctx.model.setRefinementChecks(expr, checks);
+        }
+      }
+    } else if (checks != null) {
       ctx.model.setRefinementChecks(expr, checks);
     } else if (!neverHolds) {
       let foreignOpaque = findForeignOpaqueAlias(targetType, ctx.filePath);
@@ -1733,26 +1836,57 @@ function checkExpressionInner(
       mapLiteralType(ctx, targetKeyType, targetValType, loc)
     }
   }
-  case TemplateLiteral {expressions, loc}: {
-    // A value of a refinement type is converted to text as the type
-    // before `where` is. Lowering chooses the conversion from the
-    // node's type (`checkOperand`).
-    for (let subExpr in expressions) {
-      checkOperand(ctx, subExpr, null);
-    }
+  case TemplateLiteral {quasis, expressions, loc}: {
     let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
-    if (stringType != null) {
-      if (stringType is ClassType) {
-        ctx.referenceClassMethod(stringType, "fromRawParts");
+    if (stringType == null) {
+      for (let subExpr in expressions) {
+        checkOperand(ctx, subExpr, null);
+      }
+      ctx.error(
+        "Built-in type 'String' is not available. Ensure the standard prelude is loaded.",
+        DiagnosticCode.SymbolNotFound,
+        loc
+      );
+      return new ErrorType();
+    }
+    if (stringType is ClassType) {
+      ctx.referenceClassMethod(stringType, "fromRawParts");
+    }
+    if (expressions.length == 0) {
+      let cooked = if (quasis.length > 0) quasis[0].cooked else '';
+      if (expectedType != null && expectsStringLiteralOrTemplate(expectedType)) {
+        return new StringLiteralType(cooked);
       }
       return stringType;
     }
-    ctx.error(
-      "Built-in type 'String' is not available. Ensure the standard prelude is loaded.",
-      DiagnosticCode.SymbolNotFound,
-      loc
-    );
-    new ErrorType()
+    // A value of a refinement type is converted to text as the type
+    // before `where` is. Lowering chooses the conversion from the
+    // node's type (`checkOperand`), while synthesis reads `valueTypeOf`
+    // so refinement holes such as `${port}` keep their refinement type.
+    let holeTypes = new Array<Type>(expressions.length);
+    for (let subExpr in expressions) {
+      let checked = checkOperand(ctx, subExpr, null);
+      let holeT = if (subExpr is StringLiteral) {
+        new StringLiteralType(subExpr.value) as Type
+      } else if (subExpr is TemplateLiteral && subExpr.expressions.length == 0) {
+        new StringLiteralType(if (subExpr.quasis.length > 0) subExpr.quasis[0].cooked else '') as Type
+      } else {
+        ctx.model.valueTypeOf(subExpr) ?? checked
+      };
+      holeTypes.push(holeT);
+    }
+    let quasiTexts = new Array<String>(quasis.length);
+    for (let q in quasis) {
+      quasiTexts.push(q.cooked);
+    }
+    let synth = normalizeTemplateLiteralType(ctx, quasiTexts, holeTypes, loc, true);
+    if (synth is StringLiteralType) {
+      if (expectedType != null && expectsStringLiteralOrTemplate(expectedType)) {
+        return synth;
+      }
+      return stringType;
+    }
+    return synth;
   }
   case TaggedTemplateExpression {tag, quasi, loc}: {
     // Check the tag function first to obtain the expected interpolation element type.
@@ -2500,6 +2634,61 @@ export function checkOperand(
   return read;
 }
 
+function classReceiverForOperator(ctx: CheckerContext, t: Type): ClassType | null {
+  let u = unwrapAliases(t);
+  if (u is ClassType) {
+    return u;
+  }
+  if (isStringPatternType(u)) {
+    let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
+    if (stringType is ClassType) {
+      return stringType;
+    }
+  }
+  return null;
+}
+
+function stringConcatHoleType(ctx: CheckerContext, expr: Expression, checked: Type): Type {
+  if (expr is StringLiteral) {
+    return new StringLiteralType(expr.value);
+  }
+  if (expr is TemplateLiteral && expr.expressions.length == 0) {
+    return new StringLiteralType(if (expr.quasis.length > 0) expr.quasis[0].cooked else '');
+  }
+  return ctx.model.valueTypeOf(expr) ?? checked;
+}
+
+function synthesizeStringConcat(
+  ctx: CheckerContext,
+  left: Expression,
+  leftType: Type,
+  right: Expression,
+  rightType: Type,
+  expectedType: Type | null,
+  fallback: Type,
+  loc: SourceLocation | null
+): Type {
+  let leftHole = stringConcatHoleType(ctx, left, leftType);
+  let rightHole = stringConcatHoleType(ctx, right, rightType);
+  if (!isStringPatternType(leftHole) && !isStringPatternType(rightHole)) {
+    return fallback;
+  }
+  let synth = normalizeTemplateLiteralType(
+    ctx,
+    growable<String>(['', '', '']),
+    growable<Type>([leftHole, rightHole]),
+    loc,
+    true
+  );
+  if (synth is StringLiteralType) {
+    if (expectedType != null && expectsStringLiteralOrTemplate(expectedType)) {
+      return synth;
+    }
+    return fallback;
+  }
+  return synth;
+}
+
 function checkBinaryExpression(
   ctx: CheckerContext,
   expectedType: Type | null,
@@ -2569,23 +2758,34 @@ function checkBinaryExpression(
       leftType = literalType;
       rightType = otherType;
       if (!isNumericOrNumericTypeParam(leftType)) {
-        let leftClass = unwrapAliases(leftType);
-        if (leftClass is ClassType && leftClass.members.has(operator) &&
+        let leftClass = classReceiverForOperator(ctx, leftType);
+        if (leftClass != null && leftClass.members.has(operator) &&
             leftClass.members[operator] is MethodInfo &&
             classMemberIsActive(ctx, leftClass, operator)) {
-          return resolveBinaryClassMember(
+          let res = resolveBinaryClassMember(
               ctx, leftClass, operator, operator, right, rightType, node, isCompound, false, loc);
+          if (operator == "+" && !isCompound && isPlainStringType(leftClass) &&
+              isPlainStringType(res)) {
+            return synthesizeStringConcat(ctx, left, leftType, right, rightType, expectedType, res, loc);
+          }
+          return res;
         }
       }
     } else {
       leftType = checkOperand(ctx, left, contextualType);
       if (!isNumericOrNumericTypeParam(leftType)) {
-        let leftClass = unwrapAliases(leftType);
-        if (leftClass is ClassType && leftClass.members.has(operator) &&
+        let leftClass = classReceiverForOperator(ctx, leftType);
+        if (leftClass != null && leftClass.members.has(operator) &&
             leftClass.members[operator] is MethodInfo &&
             classMemberIsActive(ctx, leftClass, operator)) {
-          return resolveBinaryClassMember(
+          let res = resolveBinaryClassMember(
               ctx, leftClass, operator, operator, right, null, node, isCompound, false, loc);
+          if (operator == "+" && !isCompound && isPlainStringType(leftClass) &&
+              isPlainStringType(res)) {
+            let checkedRight = ctx.model.valueTypeOf(right) ?? ctx.model.getNodeType(right) ?? res;
+            return synthesizeStringConcat(ctx, left, leftType, right, checkedRight, expectedType, res, loc);
+          }
+          return res;
         }
         rightType = checkOperand(ctx, right, contextualType);
       } else {
@@ -2650,8 +2850,8 @@ function checkBinaryExpression(
     var rightType: Type = new ErrorType();
     if (!isContextTypedNumber(left)) {
       leftType = checkOperand(ctx, left, null);
-      let leftClass = unwrapAliases(leftType);
-      if (leftClass is ClassType) {
+      let leftClass = classReceiverForOperator(ctx, leftType);
+      if (leftClass != null) {
         if (leftClass.members.has(operator) && leftClass.members[operator] is MethodInfo &&
             classMemberIsActive(ctx, leftClass, operator)) {
           return resolveBinaryClassMember(
@@ -2821,9 +3021,9 @@ function checkBinaryExpression(
     // Null is already gone from both sides above, and is subtracted
     // from the operand because `p == maybeP` is a legitimate comparison
     // that happens to be false when the right side is null.
-    let receiver = baseType(subtractNullFromType(leftType));
+    let receiver = classReceiverForOperator(ctx, subtractNullFromType(leftType));
     if ((operator == "==" || operator == "!=") &&
-        receiver is ClassType && receiver.members.has("==") &&
+        receiver != null && receiver.members.has("==") &&
         classMemberIsActive(ctx, receiver, "==")) {
       let baseMethod = receiver.members["=="].type as FunctionType;
       let candidates = overloadCandidates(baseMethod);
@@ -2857,6 +3057,7 @@ function checkBinaryExpression(
       (leftType is BoolLiteralType && (rightType is BooleanType || rightType is BoolLiteralType)) ||
       (rightType is BoolLiteralType && (leftType is BooleanType || leftType is BoolLiteralType)) ||
       (isNumericType(leftType) && isNumericType(rightType)) ||
+      (isStringLikeType(leftType) && isStringLikeType(rightType)) ||
       (leftType is InterfaceType && rightType is InterfaceType) ||
       leftType is ErrorType || rightType is ErrorType ||
       isAssignableTo(ctx, leftType, rightType) ||

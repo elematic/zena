@@ -27,7 +27,8 @@ import { SymbolId } from 'compiler/scope';
 import { DenseNodeMap } from 'compiler/node-map';
 import {
   Type, ClassType, UnionType, NullType, FunctionType, TypeAliasType,
-  TypeParameterType, isBigIntLiteralRaw, typeToString, typeContainsTypeParameter,
+  TypeParameterType, StringLiteralType, TemplateLiteralType,
+  isBigIntLiteralRaw, typeToString, typeContainsTypeParameter,
 } from 'compiler/types';
 import { typesEqual, isNullableType, unwrapAliases } from 'compiler/checker';
 import { CheckedFile } from './checked.zena';
@@ -509,7 +510,19 @@ export final class RuleContext {
     if (t == null) {
       return false;
     }
-    return typeToString(unwrapAliases(t)) == 'String';
+    let u = unwrapAliases(t);
+    if (u is StringLiteralType || u is TemplateLiteralType) {
+      return true;
+    }
+    if (u is UnionType && u.types.length > 0) {
+      for (let m in u.types) {
+        if (!this.isString(m)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return typeToString(u) == 'String';
   }
 
   isVoid(t: Type | null): boolean {

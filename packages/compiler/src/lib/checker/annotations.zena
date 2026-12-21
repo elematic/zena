@@ -5,7 +5,7 @@ import {
   FunctionExpression, FunctionTypeAnnotation, InlineTypeAnnotation,
   LiteralTypeAnnotation, MethodDefinition, NamedTypeAnnotation, Node,
   NullLiteral, NullableTypeAnnotation, NumberLiteral, RecordTypeAnnotation,
-  SourceLocation, StringLiteral, ThisTypeAnnotation, TuplePattern,
+  SourceLocation, StringLiteral, TemplateLiteralTypeAnnotation, ThisTypeAnnotation, TuplePattern,
   TupleTypeAnnotation, TypeAnnotation, TypeParameter, UnionTypeAnnotation
 } from '../ast.zena';
 import {
@@ -27,6 +27,8 @@ import {
   rejectAffineStructuralMember, rejectConcreteSecondClassStorage,
   rejectSecondClassStorage
 } from './ownership.zena';
+import { isAssignableTo } from './relations.zena';
+import { normalizeTemplateLiteralType } from './template-literals.zena';
 import { checkExtensionUnionMembers, createUnionType } from './unions.zena';
 
 /**
@@ -1059,6 +1061,19 @@ function resolveTypeAnnotationInner(ctx: CheckerContext, ann: TypeAnnotation): T
       case NullLiteral {}: new NullType()
       case _: new ErrorType()
     }
+  }
+  case TemplateLiteralTypeAnnotation {quasis, types, loc}: {
+    let texts = new GrowableArray<String>(quasis.length);
+    for (let q in quasis) {
+      texts.push(q.cooked);
+    }
+    let holeTypes = new GrowableArray<Type>(types.length);
+    let holeLocs = new GrowableArray<SourceLocation | null>(types.length);
+    for (let tAnn in types) {
+      holeTypes.push(resolveTypeAnnotation(ctx, tAnn));
+      holeLocs.push(tAnn.loc);
+    }
+    normalizeTemplateLiteralType(ctx, texts, holeTypes, loc, false, holeLocs)
   }
   case RecordTypeAnnotation {properties, spreads, isExistential, loc}: {
     let props = new Map<String, Type>();

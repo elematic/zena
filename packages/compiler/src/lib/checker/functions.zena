@@ -34,6 +34,7 @@ import {
   makeIteratorType
 } from './protocols.zena';
 import { isAssignableTo } from './relations.zena';
+import { isStringLikeType, isStringPatternType } from './template-literals.zena';
 import { checkStatement } from './statements.zena';
 import { combineArmTypes, createUnionType } from './unions.zena';
 
@@ -599,13 +600,16 @@ export function checkFunctionExpression(
       // concrete contextual `Future<V>`'s `V` when one is present, and
       // otherwise infers `Future<never>`.
       var asyncVal = retType;
-      if (retType is NeverType && contextualFn != null && !ctx.diagnosticsSuppressed) {
+      if (contextualFn != null && !ctx.diagnosticsSuppressed) {
         var ctxRet = unwrapAliases(contextualFn.returnType);
         if (isScopedType(ctxRet)) {
           ctxRet = scopedInner(ctxRet) ?? ctxRet;
         }
         let ctxVal = extractFutureValueType(ctx, ctxRet);
-        if (ctxVal != null && !hasUnboundTypeParameter(ctx, ctxVal)) {
+        if (ctxVal != null && !hasUnboundTypeParameter(ctx, ctxVal) &&
+            (retType is NeverType ||
+             (isStringPatternType(retType) && isStringLikeType(ctxVal) &&
+              isAssignableTo(ctx, retType, ctxVal)))) {
           asyncVal = ctxVal;
         }
       }
