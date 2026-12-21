@@ -235,6 +235,11 @@ function isHexDigit(c: i32) {
   return (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70);
 }
 
+/** The value of the hex digit `c` (0 to 15). */
+function hexValue(c: i32) requires (isHexDigit(c)) {
+  return if (c <= 57) c - 48 else if (c >= 97) c - 87 else c - 55;
+}
+
 function isAlpha(c: i32) {
   // 'a'-'z'=97-122, 'A'-'Z'=65-90
   return (c >= 97 && c <= 122) || (c >= 65 && c <= 90);
@@ -572,6 +577,8 @@ export final class Tokenizer {
           builder.appendByte(34); // double quote
         } else if (escaped == 48) {
           builder.appendByte(0); // null
+        } else if (escaped == 117) {
+          this.#unicodeEscape(builder); // 'u'
         } else if (escaped == 10) {
           // Line continuation (LF) - omit from string
         } else if (escaped == 13) {
@@ -688,6 +695,8 @@ export final class Tokenizer {
       cooked.appendByte(36); // dollar
     } else if (escaped == 48) {
       cooked.appendByte(0); // null
+    } else if (escaped == 117) {
+      this.#unicodeEscape(cooked); // 'u'
     } else if (escaped == 10) {
       // Line continuation (LF) - omitted from cooked
     } else if (escaped == 13) {
@@ -701,6 +710,70 @@ export final class Tokenizer {
       cooked.appendByte(92);
       cooked.appendByte(escaped);
     }
+  }
+
+  /**
+   * A Unicode escape, after its `\u`, appended to `out` as its code point:
+   * `XXXX`, four hex digits naming a UTF-16 unit (a high surrogate followed
+   * by `\uXXXX` with a low one is the code point the pair encodes), or
+   * `{X…}`, one to six hex digits naming a code point up to `U+10FFFF`.
+   * `appendCodePoint` encodes it in the builder's own encoding and makes an
+   * unpaired surrogate `U+FFFD`. Anything else is kept as written, as an
+   * unknown escape is: `\u` is appended and what follows is scanned as text.
+   */
+  #unicodeEscape(out: StringBuilder): void {
+    if (this.#peek() == 123) {
+      // '{'=123, '}'=125
+      var digits = 0;
+      var value = 0;
+      while (digits < 7 && isHexDigit(this.#reader.peekByteAt(1 + digits))) {
+        value = value * 16 + hexValue(this.#reader.peekByteAt(1 + digits));
+        digits += 1;
+      }
+      if (digits >= 1 && digits <= 6 && value <= 0x10FFFF && this.#reader.peekByteAt(1 + digits) == 125) {
+        for (var k = 0; k < digits + 2; k += 1) {
+          this.#advance();
+        }
+        out.appendCodePoint(value);
+        return;
+      }
+      out.appendByte(92);
+      out.appendByte(117);
+      return;
+    }
+    var code = this.#hexUnitAt(0);
+    if (code < 0) {
+      out.appendByte(92);
+      out.appendByte(117);
+      return;
+    }
+    for (var k = 0; k < 4; k += 1) {
+      this.#advance();
+    }
+    // '\\'=92, 'u'=117
+    if (code >= 0xD800 && code <= 0xDBFF && this.#peek() == 92 && this.#peekNext() == 117) {
+      let low = this.#hexUnitAt(2);
+      if (low >= 0xDC00 && low <= 0xDFFF) {
+        for (var k = 0; k < 6; k += 1) {
+          this.#advance();
+        }
+        code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+      }
+    }
+    out.appendCodePoint(code);
+  }
+
+  /** The four hex digits `offset` characters ahead as a 16-bit unit, or -1 when they are not four hex digits. */
+  #hexUnitAt(offset: i32): i32 {
+    var value = 0;
+    for (var k = 0; k < 4; k += 1) {
+      let c = this.#reader.peekByteAt(offset + k);
+      if (!isHexDigit(c)) {
+        return -1;
+      }
+      value = value * 16 + hexValue(c);
+    }
+    return value;
   }
 
   // ============================================================================

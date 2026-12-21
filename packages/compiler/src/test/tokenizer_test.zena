@@ -172,6 +172,35 @@ export let tests = suite('Tokenizer', () => {
       assertTokenType(tokens[0], TokenType.String);
     });
 
+    // The expected values are written as the characters themselves: the
+    // compiler building these tests may predate Unicode escapes.
+    test('should decode Unicode escapes', (ctx) => {
+      assertToken(tokenize("'a\\u00A0b'")[0], TokenType.String, 'a b');
+      assertToken(tokenize("'a\\u{A0}b'")[0], TokenType.String, 'a b');
+      assertToken(tokenize("'\\u{1F600}'")[0], TokenType.String, '😀');
+      assertToken(tokenize("'\\uD83D\\uDE00'")[0], TokenType.String, '😀');
+      assertToken(tokenize("'\\u00e9\\u00C9'")[0], TokenType.String, 'éÉ');
+    });
+
+    test('should make an unpaired surrogate escape U+FFFD', (ctx) => {
+      assertToken(tokenize("'\\uD83Dx'")[0], TokenType.String, '�x');
+      assertToken(tokenize("'\\uDE00'")[0], TokenType.String, '�');
+    });
+
+    test('should keep a malformed Unicode escape as written', (ctx) => {
+      assertToken(tokenize("'\\u{110000}'")[0], TokenType.String, '\\u{110000}');
+      assertToken(tokenize("'\\u{}'")[0], TokenType.String, '\\u{}');
+      assertToken(tokenize("'\\u{1234567}'")[0], TokenType.String, '\\u{1234567}');
+      assertToken(tokenize("'\\u12'")[0], TokenType.String, '\\u12');
+      assertToken(tokenize("'\\uZZZZ'")[0], TokenType.String, '\\uZZZZ');
+    });
+
+    test('should decode Unicode escapes in templates, the raw text kept', (ctx) => {
+      let tokens = tokenize('`a\\u{A0}b`');
+      assertToken(tokens[0], TokenType.NoSubstitutionTemplate, 'a b');
+      equal(tokens[0].rawValue, 'a\\u{A0}b');
+    });
+
     test('should handle line continuation', (ctx) => {
       let input = '"hello\\\nworld"';
       let tokens = tokenize(input);
