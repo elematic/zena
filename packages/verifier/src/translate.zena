@@ -2295,7 +2295,12 @@ final class Translator {
     let owners = new HashMap<NodeId, i32>();
     for (let record in sources.clauses) {
       this.#clauseChecks[record.check] = record;
-      this.#clauseStarts[record.first] = record.check;
+      // Only non-runtime (`spec`/`debug`) checks read `#clauseBegan` and
+      // `#supposedInClause`; nested `isFact` checks (such as reading a
+      // refinement-typed getter inside a `spec` clause) must not reset them.
+      if (!record.isFact && record.clause.mode != ContractMode.Checked) {
+        this.#clauseStarts[record.first] = record.check;
+      }
       for (let successor in body.successors(record.check)) {
         if (successor.target != record.passes) {
           this.#isFailure[successor.target] = true;
@@ -5260,6 +5265,22 @@ final class Translator {
     }
     if (op == IrOp.i64_extend_i32_u) {
       this.#bits[inst] = terms.zeroExtend(this.#bitsOf(a), 64);
+      return reached;
+    }
+    if (op == IrOp.i32_clz || op == IrOp.i64_clz) {
+      let x = this.#bitsOf(a);
+      let width = terms.width(x);
+      let oneBit = terms.bitVectorConstant(1, 1);
+      var count = terms.bitVectorConstant(width as i64, width);
+      for (let i in 0..width) {
+        let bitIsOne = terms.equal(terms.extract(x, i, i), oneBit);
+        count = terms.ifThenElse(
+          bitIsOne,
+          terms.bitVectorConstant((width - 1 - i) as i64, width),
+          count
+        );
+      }
+      this.#bits[inst] = count;
       return reached;
     }
     if (op == IrOp.call_ref) {

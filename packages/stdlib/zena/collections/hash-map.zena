@@ -26,19 +26,10 @@ symbol nextLive;
  * valid bucket index.
  */
 function getPowerOfTwoCapacity(capacity: i32): i32
-  spec ensures (result > 0 && (result & (result - 1)) == 0)
+  requires (capacity <= 0x40000000)
+  spec ensures (result > 0 && (result & (result - 1)) == 0 && result >= capacity)
 {
-  if (capacity <= 1) {
-    return 1;
-  }
-  if (capacity > 0x40000000) {
-    return 0x40000000;
-  }
-  let shift = 32 - clz(capacity - 1);
-  if (shift >= 0 && shift <= 30) {
-    return 1 << shift;
-  }
-  return 0x40000000;
+  return if (capacity <= 1) 1 else 1 << (32 - clz(capacity - 1));
 }
 
 /**
@@ -81,6 +72,7 @@ export class HashMap<K extends Hashable, V> with IterableUtils<MapEntry<K, V>> i
   spec invariant (this.#buckets.length > 0 && (this.#buckets.length & (this.#buckets.length - 1)) == 0);
 
   new(capacity: i32 = 16)
+    requires (capacity <= 0x40000000)
     spec ensures (this.#size == 0)
     : #buckets = __array_new_empty<MapEntry<K, V> | null>(getPowerOfTwoCapacity(capacity)) as FixedArray<MapEntry<K, V> | null>;
 
@@ -329,7 +321,9 @@ export final class OrderedMap<K extends Hashable, V> extends HashMap<K, V> {
   var #head: OrderedEntry<K, V> | null = null;
   var #tail: OrderedEntry<K, V> | null = null;
 
-  new(capacity: i32 = 16) : super(capacity);
+  new(capacity: i32 = 16)
+    requires (capacity <= 0x40000000)
+    : super(capacity);
 
   /** Stores a list node, and appends it. New keys always go last. */
   [newEntry](key: K, value: V, nextEntry: MapEntry<K, V> | null): MapEntry<K, V> {

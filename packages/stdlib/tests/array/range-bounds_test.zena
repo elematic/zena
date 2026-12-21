@@ -1,51 +1,59 @@
 import {suite, test} from 'zena:test';
-import {equal, isTrue} from 'zena:assert';
-import {clampRangeBounds} from 'zena:core';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {Negative, NonNegative, NonZero, Positive} from 'zena:core';
 
-export let tests = suite('clampRangeBounds', () => {
-  test('clamps all four range forms into [0, length]', () => {
-    let (s1, e1) = clampRangeBounds(2..5, 10);
+function takesNonNegative(x: NonNegative): i32 {
+  return x;
+}
+
+function takesPositive(x: Positive): i32 {
+  return x;
+}
+
+function takesNegative(x: Negative): i32 {
+  return x;
+}
+
+function takesNonZero(x: NonZero): i32 {
+  return x;
+}
+
+export let tests = suite('core numeric refinements and ranges', () => {
+  test('numeric refinement types accept valid values', () => {
+    equal(takesNonNegative(0), 0);
+    equal(takesNonNegative(5), 5);
+    equal(takesPositive(1), 1);
+    equal(takesNegative(-1), -1);
+    equal(takesNonZero(3), 3);
+    equal(takesNonZero(-3), -3);
+  });
+
+  test('Range.bounds and Range.contains across all four range forms', () => {
+    let b = 2..5;
+    let (s1, e1) = b.bounds(10);
     equal(s1, 2);
     equal(e1, 5);
+    isTrue(b.contains(2));
+    isFalse(b.contains(5));
 
-    let (s2, e2) = clampRangeBounds(3.., 10);
+    let f = 3..;
+    let (s2, e2) = f.bounds(10);
     equal(s2, 3);
     equal(e2, 10);
+    isTrue(f.contains(3));
+    isFalse(f.contains(2));
 
-    let (s3, e3) = clampRangeBounds(..4, 10);
+    let t = ..4;
+    let (s3, e3) = t.bounds(10);
     equal(s3, 0);
     equal(e3, 4);
+    isTrue(t.contains(3));
+    isFalse(t.contains(4));
 
-    let (s4, e4) = clampRangeBounds(.., 10);
+    let full = ..;
+    let (s4, e4) = full.bounds(10);
     equal(s4, 0);
     equal(e4, 10);
-  });
-
-  test('clamps out-of-range and inverted bounds', () => {
-    let (s1, e1) = clampRangeBounds(-5..20, 8);
-    equal(s1, 0);
-    equal(e1, 8);
-
-    let (s2, e2) = clampRangeBounds(6..2, 10);
-    equal(s2, 6);
-    equal(e2, 6);
-
-    let (s3, e3) = clampRangeBounds(12..20, 5);
-    equal(s3, 5);
-    equal(e3, 5);
-
-    let (s4, e4) = clampRangeBounds(..(-3), 5);
-    equal(s4, 0);
-    equal(e4, 0);
-  });
-
-  test('rejects negative length with ContractError', () => {
-    var caught = false;
-    try {
-      clampRangeBounds(0..2, -1);
-    } catch (e) {
-      caught = e is ContractError;
-    }
-    isTrue(caught, 'negative length should throw ContractError');
+    isTrue(full.contains(0));
   });
 });

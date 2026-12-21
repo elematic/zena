@@ -1,9 +1,7 @@
 import { FilteredIterable } from './iterable-utils.zena';
 import { GrowableArrayIterator } from './growable-array-iterator.zena';
+import { NonNegative } from './numbers.zena';
 import { sortElements } from './sort.zena';
-
-/** A signed 32-bit integer that is zero or greater. */
-export type NonNegative = i32 where (self >= 0);
 
 export final class GrowableArray<T> implements MutableArray<T>, Iterable<T> {
   var #buffer: FixedArray<T>;
@@ -75,7 +73,7 @@ export final class GrowableArray<T> implements MutableArray<T>, Iterable<T> {
   }
 
   push(value: T): void
-    spec ensures (this.#length == old(this.#length) + 1)
+    spec ensures (this.length == old(this.length) + 1)
   {
     if (this.#length == this.#buffer.length) {
       this.#grow();
@@ -85,8 +83,8 @@ export final class GrowableArray<T> implements MutableArray<T>, Iterable<T> {
   }
 
   pop(): T
-    requires (this.#length > 0)
-    spec ensures (this.#length == old(this.#length) - 1)
+    requires (this.length > 0)
+    spec ensures (this.length == old(this.length) - 1)
   {
     let next = this.#length - 1;
     let value = this.#buffer[next];
@@ -100,7 +98,7 @@ export final class GrowableArray<T> implements MutableArray<T>, Iterable<T> {
    * reachable until a later push replaces them.
    */
   clear(): void
-    spec ensures (this.#length == 0)
+    spec ensures (this.length == 0)
   {
     this.#length = 0;
   }
@@ -133,7 +131,11 @@ export final class GrowableArray<T> implements MutableArray<T>, Iterable<T> {
    * Bounds outside the array are clamped to it.
    */
   readonly slice(start: i32, end: i32): GrowableArray<T>
-    spec ensures (result.#length >= 0 && result.#length <= this.#length)
+    spec ensures (
+      result.length ==
+        if ((if (start < 0) 0 else start) >= (if (end > this.length) this.length else end)) 0
+        else (if (end > this.length) this.length else end) - (if (start < 0) 0 else start)
+    )
   {
     let e = if (end > this.#length) this.#length else end;
     return new GrowableArray<T>(0, this.#buffer.slice(start, e));
