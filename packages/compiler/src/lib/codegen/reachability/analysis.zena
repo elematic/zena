@@ -4830,6 +4830,9 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     let {stringClass} = this.wasm;
     if (stringClass != null) {
       if (targetUsesJsStrings(this.target)) {
+        let sClass = stringClass;
+        this.specializer.instantiateClassType(sClass, this.getClassModel(sClass));
+        this.visitor.queueExplicitCtor(sClass, "<constructor>.#fromHandle");
         this.visitor.queueStdlibFunction('core', '$stringCreate');
         this.visitor.queueStdlibFunction('core', '$stringGetHandle');
         this.visitor.queueStdlibFunction('core', '$stringGetLength');
@@ -4867,6 +4870,8 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         this.instantiatedSpecializedClasses.has(
             getClassKey(this.wasm.stringClass as ClassType) as String)) {
       if (targetUsesJsStrings(this.target)) {
+        let sClass = this.wasm.stringClass as ClassType;
+        this.visitor.queueExplicitCtor(sClass, "<constructor>.#fromHandle");
         this.visitor.queueStdlibFunction('core', '$stringCreate');
         this.visitor.queueStdlibFunction('core', '$stringGetHandle');
         this.visitor.queueStdlibFunction('core', '$stringGetLength');
@@ -6601,7 +6606,8 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         let unnotedInvariants = new Array<ClassType>();
         for (let cPair in this.wasm.classInfos) {
           let ct = cPair.value.structType.classType;
-          if (ct != null && !ct.isMixinIntermediate && !ct.isExtension && isConcrete(ct)) {
+          if (ct != null && !ct.isMixinIntermediate && !ct.isExtension && isConcrete(ct) &&
+              this.#classHasEmissionEvidence(ct)) {
             let invs = ct.canonical().invariants;
             if (invs != null && invs.length > 0 && !this.#notedInvariantClasses.has(cPair.key)) {
               unnotedInvariants.push(ct);

@@ -7,14 +7,16 @@
 // maintained through three extension points — an entry factory, a removal
 // notification, and a rehash strategy — leaving every lookup path shared.
 
-import { KeyNotFoundError, hash, equals, IterableUtils } from 'zena:core';
+import { KeyNotFoundError, NonNegative, hash, equals, IterableUtils } from 'zena:core';
 import { clz } from 'zena:math';
 import { MapEntry, next } from './map.zena';
 
-/** HashMap's extension points, overridden by OrderedMap. */
+/** HashMap's internal symbols, some overridden by OrderedMap. */
 symbol newEntry;
 symbol entryRemoved;
 symbol rehash;
+symbol insertEntry;
+symbol resizeTable;
 
 /** How OrderedMap's iterators walk its insertion-order list. */
 symbol nextLive;
@@ -23,8 +25,20 @@ symbol nextLive;
  * Rounds a capacity up to a power of two, so that `hash & (length - 1)` is a
  * valid bucket index.
  */
-function getPowerOfTwoCapacity(capacity: i32) {
-  return 1 << (32 - clz(capacity - 1));
+function getPowerOfTwoCapacity(capacity: i32): i32
+  spec ensures (result > 0 && (result & (result - 1)) == 0)
+{
+  if (capacity <= 1) {
+    return 1;
+  }
+  if (capacity > 0x40000000) {
+    return 0x40000000;
+  }
+  let shift = 32 - clz(capacity - 1);
+  if (shift >= 0 && shift <= 30) {
+    return 1 << shift;
+  }
+  return 0x40000000;
 }
 
 /**
@@ -61,12 +75,17 @@ final class OrderedEntry<K, V> extends MapEntry<K, V> {
  */
 export class HashMap<K extends Hashable, V> with IterableUtils<MapEntry<K, V>> implements Map<K, V> {
   var #buckets: FixedArray<MapEntry<K, V> | null>;
-  var #size = 0;
+  var #size: NonNegative = 0;
+
+  spec invariant (this.#size >= 0);
+  spec invariant (this.#buckets.length > 0 && (this.#buckets.length & (this.#buckets.length - 1)) == 0);
 
   new(capacity: i32 = 16)
+    spec ensures (this.#size == 0)
     : #buckets = __array_new_empty<MapEntry<K, V> | null>(getPowerOfTwoCapacity(capacity)) as FixedArray<MapEntry<K, V> | null>;
 
-  size: i32 {
+  /** The number of entries in the map. */
+  size: NonNegative {
     get {
       return this.#size;
     }
@@ -86,15 +105,18 @@ export class HashMap<K extends Hashable, V> with IterableUtils<MapEntry<K, V>> i
     return null;
   }
 
-  #insert(key: K, h: i32, value: V): V {
+  final [insertEntry](key: K, h: i32, value: V): V {
     var buckets = this.#buckets;
-    if (this.#size * 4 >= buckets.length * 3) {
-      this.#resize();
+    if (this.#size >= buckets.length - (buckets.length >> 2)) {
+      this.[resizeTable]();
       buckets = this.#buckets;
     }
 
     let index = h & (buckets.length - 1);
     buckets[index] = this.[newEntry](key, value, buckets[index]);
+    if (this.#size >= 0x7FFFFFFF) {
+      throw new Error('HashMap size overflow');
+    }
     this.#size += 1;
     return value;
   }
@@ -107,7 +129,7 @@ export class HashMap<K extends Hashable, V> with IterableUtils<MapEntry<K, V>> i
       return;
     }
 
-    this.#insert(key, h, value);
+    this.[insertEntry](key, h, value);
   }
 
   /**
@@ -122,7 +144,7 @@ export class HashMap<K extends Hashable, V> with IterableUtils<MapEntry<K, V>> i
       existing.value = value;
       return value;
     }
-    return this.#insert(key, h, ifAbsent());
+    return this.[insertEntry](key, h, ifAbsent());
   }
 
   /** The value for `key`. Throws KeyNotFoundError if the key is absent. */
@@ -184,7 +206,9 @@ export class HashMap<K extends Hashable, V> with IterableUtils<MapEntry<K, V>> i
           prev.[next] = following;
         }
         this.[entryRemoved](entry);
-        this.#size -= 1;
+        if (this.#size > 0) {
+          this.#size -= 1;
+        }
         return true;
       }
       prev = entry;
@@ -194,15 +218,20 @@ export class HashMap<K extends Hashable, V> with IterableUtils<MapEntry<K, V>> i
   }
 
   /** Removes every entry. */
-  clear(): void {
+  clear(): void
+    spec ensures (this.#size == 0)
+  {
     this.#buckets = __array_new_empty<MapEntry<K, V> | null>(16) as FixedArray<MapEntry<K, V> | null>;
     this.#size = 0;
   }
 
   // Doubles the table. The new bucket array is installed before rehashing, so
   // an override sees the table it is filling in `this`.
-  #resize(): void {
+  final [resizeTable](): void {
     let oldBuckets = this.#buckets;
+    if (oldBuckets.length >= 0x40000000) {
+      throw new Error('HashMap capacity overflow');
+    }
     let newBuckets = __array_new_empty<MapEntry<K, V> | null>(oldBuckets.length * 2) as FixedArray<MapEntry<K, V> | null>;
     this.#buckets = newBuckets;
     this.[rehash](oldBuckets, newBuckets);
@@ -422,9 +451,11 @@ export final class OrderedMap<K extends Hashable, V> extends HashMap<K, V> {
 
 /** Iterates a bucket array, in bucket order. */
 final class BucketEntryIterator<K, V> implements Iterator<MapEntry<K, V>> {
-  var #buckets: FixedArray<MapEntry<K, V> | null>;
+  #buckets: FixedArray<MapEntry<K, V> | null>;
   var #bucketIndex: i32;
   var #current: MapEntry<K, V> | null;
+
+  spec invariant (0 <= this.#bucketIndex && this.#bucketIndex <= this.#buckets.length);
 
   new(buckets: FixedArray<MapEntry<K, V> | null>)
     : #buckets = buckets, #bucketIndex = 0, #current = null {

@@ -1,7 +1,11 @@
 // @stdlib: true
 import {suite, test, TestContext} from 'zena:test';
-import { equal } from 'zena:assert';
-import {ByteBuffer} from 'zena:core';
+import { equal, isTrue } from 'zena:assert';
+import {ByteBuffer, NonNegative, newByteArray} from 'zena:core';
+
+function asNonNegative(n: NonNegative): i32 {
+  return n;
+}
 
 export let tests = suite('ByteBuffer', () => {
   test('writeByte and getByte', (ctx) => {
@@ -301,5 +305,45 @@ export let tests = suite('ByteBuffer', () => {
     // Test patching across chunks
     buf.setByte(3, 99);
     equal(buf.getByte(3), 99);
+  });
+
+  test('contract preconditions reject invalid capacities, slices, and indices', (ctx) => {
+    var threwNegCap = false;
+    try {
+      new ByteBuffer(-1);
+    } catch (e) {
+      threwNegCap = e is ContractError;
+    }
+    isTrue(threwNegCap, 'negative capacity should throw ContractError');
+
+    let buf = new ByteBuffer(0);
+    buf.writeByte(7);
+    equal(asNonNegative(buf.length), 1);
+    equal(buf.getByte(0), 7);
+
+    var threwOobGet = false;
+    try {
+      buf.getByte(1);
+    } catch (e) {
+      threwOobGet = e is ContractError;
+    }
+    isTrue(threwOobGet, 'out-of-bounds getByte should throw ContractError');
+
+    let bytes = newByteArray(3);
+    var threwBadSlice = false;
+    try {
+      buf.writeBytesSlice(bytes, 2, 2);
+    } catch (e) {
+      threwBadSlice = e is ContractError;
+    }
+    isTrue(threwBadSlice, 'out-of-bounds writeBytesSlice should throw ContractError');
+
+    var threwBadRange = false;
+    try {
+      buf.writeBufferRange(buf, 0, 2);
+    } catch (e) {
+      threwBadRange = e is ContractError;
+    }
+    isTrue(threwBadRange, 'out-of-bounds writeBufferRange should throw ContractError');
   });
 });

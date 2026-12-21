@@ -2,9 +2,14 @@ import { FilteredIterable } from './iterable-utils.zena';
 import { GrowableArrayIterator } from './growable-array-iterator.zena';
 import { sortElements } from './sort.zena';
 
+/** A signed 32-bit integer that is zero or greater. */
+export type NonNegative = i32 where (self >= 0);
+
 export final class GrowableArray<T> implements MutableArray<T>, Iterable<T> {
   var #buffer: FixedArray<T>;
-  var #length = 0;
+  var #length: NonNegative = 0;
+
+  spec invariant (0 <= this.#length && this.#length <= this.#buffer.length);
 
   /**
    * `adopting`, when given, becomes the backing storage, full: length
@@ -62,13 +67,16 @@ export final class GrowableArray<T> implements MutableArray<T>, Iterable<T> {
   }
 
 
-  length: i32 {
+  /** The number of elements in the array. */
+  length: NonNegative {
     get {
       return this.#length;
     }
   }
 
-  push(value: T): void {
+  push(value: T): void
+    spec ensures (this.#length == old(this.#length) + 1)
+  {
     if (this.#length == this.#buffer.length) {
       this.#grow();
     }
@@ -76,9 +84,14 @@ export final class GrowableArray<T> implements MutableArray<T>, Iterable<T> {
     this.#length += 1;
   }
 
-  pop(): T {
-    this.#length -= 1;
-    return this.#buffer[this.#length];
+  pop(): T
+    requires (this.#length > 0)
+    spec ensures (this.#length == old(this.#length) - 1)
+  {
+    let next = this.#length - 1;
+    let value = this.#buffer[next];
+    this.#length = next;
+    return value;
   }
 
   /**
@@ -86,7 +99,9 @@ export final class GrowableArray<T> implements MutableArray<T>, Iterable<T> {
    * cleared slots are not overwritten, so references they held stay
    * reachable until a later push replaces them.
    */
-  clear(): void {
+  clear(): void
+    spec ensures (this.#length == 0)
+  {
     this.#length = 0;
   }
 
@@ -117,7 +132,9 @@ export final class GrowableArray<T> implements MutableArray<T>, Iterable<T> {
    * A copy of the elements from `start` up to but not including `end`.
    * Bounds outside the array are clamped to it.
    */
-  readonly slice(start: i32, end: i32): GrowableArray<T> {
+  readonly slice(start: i32, end: i32): GrowableArray<T>
+    spec ensures (result.#length >= 0 && result.#length <= this.#length)
+  {
     let e = if (end > this.#length) this.#length else end;
     return new GrowableArray<T>(0, this.#buffer.slice(start, e));
   }

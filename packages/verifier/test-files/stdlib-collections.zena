@@ -1,0 +1,148 @@
+// Exercises the verified contracts and class invariants of core collection
+// classes (`GrowableArray`, `FixedArray`, `ImmutableArray`, `ByteBuffer`,
+// `ByteArray`, `Range` / `clampRangeBounds`, `HashMap`, `OrderedHashMap`,
+// `HashSet`, `OrderedHashSet`).
+
+import {
+  ByteBuffer,
+  NonNegative,
+  bytesEqual,
+  clampRangeBounds,
+  copyBytes,
+  newByteArray,
+} from 'zena:core';
+import {
+  HashMap,
+  HashSet,
+  OrderedHashMap,
+  OrderedHashSet,
+} from 'zena:collections';
+
+function asNonNegative(n: NonNegative): i32 {
+  return n;
+}
+
+export function useGrowableArray(items: GrowableArray<i32>, x: i32): i32
+  ensures (result >= 0)
+{
+  let fresh = new GrowableArray<i32>(4);
+  fresh.push(x);
+  let popped = fresh.pop();
+  fresh.clear();
+
+  let adopted = new GrowableArray<i32>(0, new FixedArray<i32>(3, x));
+  let sub = adopted.slice(0, 2);
+  var sum = 0;
+  for (let v in sub) {
+    sum += v;
+  }
+
+  items.push(popped);
+  let last = items.pop();
+  if (items.length > 0) {
+    items[0] = last;
+    let first = items[0];
+    sum += first;
+  }
+  let nn = asNonNegative(items.length);
+  return if (sum >= 0) nn else nn;
+}
+
+export function useFixedAndImmutable(arr: FixedArray<i32>, imm: ImmutableArray<i32>, end: i32): i32
+  ensures (result >= 0)
+{
+  let s1 = arr.slice(0, end);
+  let s2 = imm.slice(0, end);
+  let it = imm.[Iterable.iterator]();
+  it.next();
+  return if (s1.length <= 1000 && s2.length <= 1000) s1.length + s2.length else 0;
+}
+
+export function useByteBuffer(n: i32): i32
+  requires (n >= 0 && n <= 16)
+  ensures (result >= 0)
+{
+  let buf = new ByteBuffer(4);
+  buf.writeByte(1);
+  buf.writeByte(2);
+  let raw = newByteArray(n);
+  if (n >= 2) {
+    copyBytes(raw, 0, raw, 0, 2);
+  }
+  bytesEqual(raw, raw);
+  buf.writeBytes(raw);
+  buf.writeBytesSlice(raw, 0, n);
+  let other = new ByteBuffer(4);
+  other.writeBuffer(buf);
+  other.writeBufferRange(buf, 0, buf.length);
+  if (other.length > 0) {
+    let b = other.getByte(0);
+    other.setByte(0, b);
+  }
+  let out = other.toByteArray();
+  let len = out.length;
+  other.clear();
+  let nn = asNonNegative(buf.length);
+  return if (len >= 0) nn else 0;
+}
+
+export function useRanges(r: Range<i32>, length: i32): i32
+  requires (length >= 0)
+  ensures (result >= 0 && result <= length)
+{
+  let (start, end) = clampRangeBounds(r, length);
+  let b = 0..length;
+  let f = 0..;
+  let t = ..length;
+  let full = ..;
+  b.contains(0);
+  f.contains(0);
+  t.contains(0);
+  full.contains(0);
+  clampRangeBounds(b, length);
+  clampRangeBounds(f, length);
+  clampRangeBounds(t, length);
+  clampRangeBounds(full, length);
+  return end - start;
+}
+
+export function useMapsAndSets(k: i32, v: i32): i32
+  ensures (result >= 0)
+{
+  let hm = new HashMap<i32, i32>(4);
+  hm[k] = v;
+  hm.has(k);
+  hm.get(k);
+  hm.delete(k);
+  hm.clear();
+
+  let om = new OrderedHashMap<i32, i32>(4);
+  om[k] = v;
+  om.delete(k);
+  om.clear();
+
+  let hs = new HashSet<i32>(4);
+  hs.add(k);
+  hs.has(k);
+  hs.delete(k);
+  hs.clear();
+
+  let os = new OrderedHashSet<i32>(4);
+  os.add(k);
+  os.delete(k);
+  os.clear();
+
+  let mSize = asNonNegative(hm.size);
+  let sSize = asNonNegative(hs.size);
+  return if (mSize >= 0 && sSize >= 0) mSize else 0;
+}
+
+export function main(): i32 {
+  let g = new GrowableArray<i32>(4);
+  useGrowableArray(g, 1);
+  useFixedAndImmutable(new FixedArray<i32>(2, 1), [1, 2], 1);
+  useByteBuffer(4);
+  useRanges(0..4, 4);
+  useMapsAndSets(1, 2);
+  return 0;
+}
