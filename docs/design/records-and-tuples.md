@@ -4,8 +4,9 @@
 
 > **Revision note:** two decisions now layer on this document.
 > **(1) Records and tuples are value types** — §3.1 records the decision
-> to make identity permanently unobservable. **V0 has landed**: `===`/
-> `!==` on record/tuple operands is a compile error
+> to make identity permanently unobservable. The first step, called
+> **V0** in these documents, has landed: `===`/`!==` on record/tuple
+> operands is a compile error
 > (`tests/language/semantics/records/no-identity.zena`).
 > **(2) Row polymorphism** — [row-types.md](row-types.md), accepted
 > 2026-10-16, revises the width-subtyping default (§5.1 — closed types
@@ -157,10 +158,8 @@ permanently unobservable:
   or an explicit key. (Weak-keying values whose boxes come and go would
   have been a footgun regardless.)
 
-**Migration**: done — step V0 of
-[implementation-plan.md](implementation-plan.md) landed the checker
-rejection and converted the two identity tests to an expected-error
-test.
+**Migration**: done. The checker rejects `===` and `!==` on records
+and tuples, and the two identity tests became one expected-error test.
 
 **Companion decisions**: the full equality design — virtual `==` with
 an identity default, hash keys that declare their equality,

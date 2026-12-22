@@ -355,7 +355,7 @@ Ordered, each stage green under the full suite and fixpoint:
    return as execution tests.
 7. **Normalization** (§6): the `Required`/`Partial` operators
    (annotation-time rewrites — can land any time after stage 1); the
-   presence-aware spread and `with`-set rules land with the A2
+   presence-aware spread and `with`-set rules land with the
    value-level spread work (row-types.md §4), whose extension/update
    checking they refine.
 

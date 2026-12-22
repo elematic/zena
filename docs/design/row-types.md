@@ -137,8 +137,8 @@ waits only on its own prerequisites. The order:
    This is correct under closed semantics before the representation
    changes. Done; the erased comparison of records came with step 3
    (#399), and of tuples remains identity (equality.md).
-2. Row generics, value-level spread on row types, and `...rest`
-   (implementation-plan.md, Track A). Rows are in for records and
+2. Row generics, value-level spread on row types, and `...rest`.
+   Rows are in for records and
    tuples: `R extends record` and `R extends tuple`, type-level spread
    of concrete types and row parameters, inference, lacks for records,
    and one specialization per row. Spread on row-typed values and
@@ -151,12 +151,12 @@ waits only on its own prerequisites. The order:
    exact, and `is`/`as` between closed record and tuple types are
    decided by the types (an always-false `is` and an `as` that cannot
    succeed are errors; `as` to a narrower type projects). Records stay
-   fat pointers until the representation harvest (implementation-plan.md,
-   Track B). Erased `==` compares records by shape: every record
+   fat pointers until they are represented as plain structs (#1182,
+   #1845). Erased `==` compares records by shape: every record
    dispatch table carries its shape's id (equality.md, "The erased
    comparison"; #399). Existentials are in (below). Two parts of the
    original plan turned out not to apply: a
-   class was already not assignable to a record type, and A3's presence
+   class was already not assignable to a record type, and the presence
    bitmask (record-presence.md) keeps `?` fields valid on closed types,
    so §3.4's restriction of `?` to existential and parameter positions
    is dropped.
@@ -175,7 +175,7 @@ waits only on its own prerequisites. The order:
    (`as T` still projects a record with more fields); and an existential
    type cannot have `?` fields yet, since the presence mask's bits are
    laid out per type and the packs do not translate them. A class does
-   not pack into an existential yet.
+   not pack into an existential yet. Both are #1846.
 
 4. `inline` on value types (#371).
 
@@ -806,13 +806,6 @@ outcome pays.
 > around has been deleted, so the switch to closed types no longer waits
 > for its retirement. The current order is in
 > [Decisions](#decisions), Sequencing.
-
-> The cross-track plan of record — generators/async first, the
-> equality/identity contractions (V0/V1/V2), this document's additive
-> track, and the flip — is
-> [implementation-plan.md](implementation-plan.md). The R1/R2/R3
-> structure below is the rows-specific detail it references (its
-> tracks A and R3).
 
 The breaking piece is the **closed-by-default flip** (§3.2): today's
 records are width-subtyped, and the shared portable test suite runs

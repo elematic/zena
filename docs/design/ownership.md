@@ -2276,22 +2276,20 @@ grows a second notion of control flow to keep in sync.
 
 ## Implementation plan
 
-This is **Track O** in [implementation-plan.md](./implementation-plan.md). It
-competes with no other track for infrastructure: G and B are ZIR/M-track work, V
-and A are the records/equality arc, while O is checker-side plus a small amount
-of surface syntax.
+Other documents call this work **Track O** and name its steps O0 to O4. The
+work that is left is tracked in #1858.
 
-|          | Work                                                                                                      | Needs                             | Independent of |
-| -------- | --------------------------------------------------------------------------------------------------------- | --------------------------------- | -------------- |
-| **O0**   | `resource class`, `zena:ownership` (`Own`/`Borrow`/`Unmanaged`/`Disposable`), `disown`/`adopt`, drop glue | nothing                           | everything     |
-| **O0.1** | Receiver types (`this: Own<this>`), so release can consume                                                | O0                                | everything     |
-| **O0.5** | `using` + scope-exit cleanup lowering                                                                     | O0                                | everything     |
-| **O1**   | Checker flow graph                                                                                        | nothing                           | everything     |
-| **O2**   | Move checking on the flow graph                                                                           | O0, O1                            | G, V, A        |
-| **O3**   | Implicit drop                                                                                             | O2; G1 for the cancellation table | V, A           |
-| **O3.2** | Affine fields: the resource-class rule, reads borrow, dispose glue                                        | O3                                | V, A           |
-| **O3.5** | `scoped T` type parameters + container opt-in                                                             | O2, A0's `where` bounds           | G, V           |
-| **O4**   | `isolated<T>`/`frozen<T>`/regions                                                                         | O2                                | V, A           |
+|          | Work                                                                                                      | Needs                                        |
+| -------- | --------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
+| **O0**   | `resource class`, `zena:ownership` (`Own`/`Borrow`/`Unmanaged`/`Disposable`), `disown`/`adopt`, drop glue | nothing                                      |
+| **O0.1** | Receiver types (`this: Own<this>`), so release can consume                                                | O0                                           |
+| **O0.5** | `using` + scope-exit cleanup lowering                                                                     | O0                                           |
+| **O1**   | Checker flow graph                                                                                        | nothing                                      |
+| **O2**   | Move checking on the flow graph                                                                           | O0, O1                                       |
+| **O3**   | Implicit drop                                                                                             | O2; the generator split pass, for suspension |
+| **O3.2** | Affine fields: the resource-class rule, reads borrow, dispose glue                                        | O3                                           |
+| **O3.5** | `scoped T` type parameters + container opt-in                                                             | O2; members for some type arguments (#1843)  |
+| **O4**   | `isolated<T>`/`frozen<T>`/regions                                                                         | O2                                           |
 
 Implementation currently trails this document in one known place:
 `Scoped<T>` and the `scoped T` modifier are implemented — the type,
@@ -2456,8 +2454,8 @@ cannot call `hash`/`==` on its type parameter today.
 enforcement of move discipline, which freezes the _signatures_ immediately:
 `fs.open(): Result<Own<Descriptor>, Error>` and the WIT resource wrappers are
 written once and never churn, because O2 upgrades detection from runtime to
-compile time without changing a single type. That is what lets Track W's bindgen
-(components/wit-interop.md Part 8 stage 3) proceed after O0 rather than waiting for O2.
+compile time without changing a single type. That is what let the WIT bindings
+(components/wit-interop.md, Part 6) be written after O0, without waiting for O2.
 
 **O1 commits us to nothing about ownership** and is independently justified: it
 fixes the narrowing soundness bug above, generalizes the hand-rolled
@@ -2760,4 +2758,3 @@ case into the general rule and re-declare the handles as
 - [exceptions.md](./exceptions.md) — `try`/`finally`, whose region `using` shares
 - [self-hosted-compiler.md](./self-hosted-compiler.md) — `SemanticModel` side tables
 - [ir.md](./ir.md) — ZIR, the post-type CFG+SSA IR
-- [implementation-plan.md](./implementation-plan.md) — plan of record
