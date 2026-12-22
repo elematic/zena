@@ -361,6 +361,16 @@ the host hands in, and the visitor is what decides where
   resolve through `functionMap`, so every one of them runs the check.
   `markFunctionReached` reaches the import from the made function.
 
+## A Host Function Has One Import
+
+`discoverDeclareFunction` makes the import for an `@external`
+declaration. Two libraries may declare the same host function, and a
+component's core module may import a name only once, so a declaration
+with the module, name, options and core signature of an earlier one
+takes that one's `WasmFunction` (`#declaredImport`). Declarations that
+differ in any of those stay two imports; `buildComponentShape` reports
+them on the component targets.
+
 ## A Library Compile Declares Stand-ins
 
 The verifier's compile of a package (`libraryRoots`) lowers each public

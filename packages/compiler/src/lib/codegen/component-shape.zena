@@ -315,6 +315,32 @@ function signatureOf(
 }
 
 /**
+ * Adds `imp` to the shape's imports.
+ *
+ * Declarations of one host function that agree share one core import
+ * (`#declaredImport` in reachability/visitor.zena), so a function that
+ * arrives here a second time was declared with other core parameters,
+ * results or options than the first: `async` where the first has none,
+ * say. A component's core module may import a name once, and one name
+ * cannot be lowered two ways, so that is an error.
+ */
+function addImport(shape: ComponentShape, imp: ComponentImportFunc) {
+  for (let existing in shape.imports) {
+    if (existing.interfaceName == imp.interfaceName &&
+        existing.fieldName == imp.fieldName) {
+      throw new Error(
+        `'${imp.fieldName}' of '${imp.interfaceName}' is declared twice, ` +
+          "with different parameters, results or options, and a " +
+          "component's core module can import it once. Make the " +
+          "declarations agree, or import the declaration from the " +
+          "library that already has it."
+      );
+    }
+  }
+  shape.imports.push(imp);
+}
+
+/**
  * The shape of the component wrapping `wasm`'s core module.
  *
  * Throws rather than dropping anything it cannot represent. A dropped
@@ -480,7 +506,7 @@ export function buildComponentShape(
       imp.witProvided = true;
       imp.coreParamCount = f.signature.params.length;
       imp.coreResultCount = f.signature.returns.length;
-      shape.imports.push(imp);
+      addImport(shape, imp);
       continue;
     }
     if (!isKebabName(field)) {
@@ -490,9 +516,9 @@ export function buildComponentShape(
           "so no WIT interface can export it."
       );
     }
-    shape.imports.push(
-      new ComponentImportFunc(module, field,
-          signatureOf(wasm, f, "import", f.importIsAsync), f.importIsAsync));
+    addImport(shape,
+        new ComponentImportFunc(module, field,
+            signatureOf(wasm, f, "import", f.importIsAsync), f.importIsAsync));
   }
 
   // The async entry, where the program links a driver that needs one.

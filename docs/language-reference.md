@@ -6741,6 +6741,12 @@ declare function log(val: i32): void;
 These declarations map to WebAssembly imports, allowing Zena to call JavaScript
 functions (or other WASM modules).
 
+Two libraries may declare the same host function. The module then imports
+the function once, as long as the declarations have the same parameter
+and result types in WebAssembly and the same options. A component cannot
+import one function two ways, so on the component targets declarations
+that disagree are an error.
+
 #### Re-exports
 
 Symbols can be re-exported from other libraries using `export { ... } from` or

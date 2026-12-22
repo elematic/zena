@@ -25,7 +25,7 @@ import {
   Node, Parameter, decoratorStringArg, hasTransparentDecorator, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, AssignmentPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, StringLiteral, SuperInitializer, TemplateLiteral, TemplateLiteralTypeAnnotation, UnaryExpression,
 } from '../../ast.zena';
 import {
-  WasmStruct, WasmField, WasmGlobal, WasmFunction, RecordDispatchInfo, TypeTestSite, isWasmConstGlobalInit, singletonClassOfConstNew,
+  WasmStruct, WasmField, WasmGlobal, WasmFunction, WasmSignature, RecordDispatchInfo, TypeTestSite, isWasmConstGlobalInit, singletonClassOfConstNew,
 } from '../wasm-module.zena';
 import {
   ValType, ValTypeVoid, ValTypeRefNull, ValTypeAnyRef, ValTypeEqRef, ValTypeStructRef, ValTypeRef, ValTypeI32, ValTypeI64, ValTypeF32, ValTypeF64, ValTypeExternRef, ValTypeRefExtern, isRefValType,
@@ -5200,6 +5200,37 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     }
   }
 
+  /**
+   * The import an earlier `@external` declaration of the same host
+   * function made, or null when this declaration is the first.
+   *
+   * Two libraries may declare one host function: a generated binding
+   * and a declaration written beside it that passes the arguments
+   * another way, say. A component's core module may import a name
+   * once, so the declarations share one import. They share it only when
+   * the module would import the same function for both: the same core
+   * signature (signatures are interned, so that is one object) and the
+   * same options. Declarations that disagree stay two imports, which
+   * the component target reports (`buildComponentShape`).
+   */
+  #declaredImport(
+    module: String,
+    name: String,
+    isAsync: boolean,
+    canonType: String,
+    signature: WasmSignature
+  ): WasmFunction | null {
+    for (let existing in this.pass.wasm.functionImports) {
+      if (existing.importName == name && existing.importModule == module &&
+          existing.importIsAsync == isAsync &&
+          existing.importCanonType == canonType &&
+          existing.signature === signature) {
+        return existing;
+      }
+    }
+    return null;
+  }
+
   discoverDeclareFunction(decl: DeclareFunction, moduleModel: SemanticModel): void {
     let sym = moduleModel.resolveDeclaration(decl);
     if (sym == null) {
@@ -5373,14 +5404,18 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       if (isGcRef) {
         let importReturns = growable<ValType>([new ValTypeExternRef()]);
         let importSig = this.pass.wasm.getSignature(params, importReturns);
-        let importFunc = new WasmFunction(importSig, decl, moduleModel);
-        importFunc.isImport = true;
-        importFunc.importModule = externalModule;
-        importFunc.importName = externalName;
-        importFunc.importIsAsync = externalAsync;
-        importFunc.importCanonType = externalCanonType;
-        importFunc.name = decl.name.name + "_raw_import";
-        this.pass.wasm.functionImports.push(importFunc);
+        var importFunc = this.#declaredImport(externalModule, externalName,
+            externalAsync, externalCanonType, importSig);
+        if (importFunc == null) {
+          importFunc = new WasmFunction(importSig, decl, moduleModel);
+          importFunc.isImport = true;
+          importFunc.importModule = externalModule;
+          importFunc.importName = externalName;
+          importFunc.importIsAsync = externalAsync;
+          importFunc.importCanonType = externalCanonType;
+          importFunc.name = decl.name.name + "_raw_import";
+          this.pass.wasm.functionImports.push(importFunc);
+        }
 
         let wrapperSig = this.pass.wasm.getSignature(params, returns);
         let wrapperFunc = new WasmFunction(wrapperSig, decl, moduleModel);
@@ -5391,13 +5426,17 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         this.pass.wasm.functionMap[sym.id] = wrapperFunc;
       } else {
         let sig = this.pass.wasm.getSignature(params, returns);
-        let wasmFunc = new WasmFunction(sig, decl, moduleModel);
-        wasmFunc.isImport = true;
-        wasmFunc.importModule = externalModule;
-        wasmFunc.importName = externalName;
-        wasmFunc.importIsAsync = externalAsync;
-        wasmFunc.importCanonType = externalCanonType;
-        this.pass.wasm.functionImports.push(wasmFunc);
+        var wasmFunc = this.#declaredImport(externalModule, externalName,
+            externalAsync, externalCanonType, sig);
+        if (wasmFunc == null) {
+          wasmFunc = new WasmFunction(sig, decl, moduleModel);
+          wasmFunc.isImport = true;
+          wasmFunc.importModule = externalModule;
+          wasmFunc.importName = externalName;
+          wasmFunc.importIsAsync = externalAsync;
+          wasmFunc.importCanonType = externalCanonType;
+          this.pass.wasm.functionImports.push(wasmFunc);
+        }
         this.pass.wasm.functionMap[sym.id] = wasmFunc;
       }
 
