@@ -108,10 +108,19 @@ jobs:
       # cranelift and their LLVM bindings, which take minutes from source.
       # The cargo build runs on every CI run, because the cargo scripts
       # declare no inputs -- see packages/zena-run/zebra.json.
+      #
+      # The entry is saved only by a job that succeeds, so it always holds
+      # every dependency. With `cache-on-failure`, a run on main that was
+      # cancelled 90 seconds into the first build after a Cargo.lock change
+      # saved a target/ of 170 MB where a whole one is 1 GB. The key names
+      # Cargo.lock and not what was built, so every later run restored that
+      # entry as an exact match, saved nothing, and compiled wasmtime and
+      # wgpu from source: 6 to 10 minutes of each run from 2026-12-11 to
+      # 2026-12-22. `prefix-key` is v1 to leave that entry behind.
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          cache-on-failure: true
+          prefix-key: v1-rust
           # Only main saves. A pull request's entry is visible to that pull
           # request alone, and at about 1 GB each those entries filled most
           # of the repository's 10 GB, so GitHub evicted step caches and main's.
