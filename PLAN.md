@@ -300,10 +300,9 @@ Features that distinguish Zena from TypeScript:
   expression decorators as macro application
   ([macros.md](docs/design/macros.md)).
 - **Contracts**: `requires` and `ensures` pre/post-conditions and loop `invariant`s, enabling runtime assertion checks and future static verification using SMT solvers. `requires (c)` and `ensures (c)` on a function and `invariant (c)` on a loop are checked at run time and throw a `ContractError` when they do not hold; a `requires` condition narrows in the body, and an `ensures` condition can name `result` and `old(e)`. A clause marked `debug` is checked only in test builds and builds made with `-g`; one marked `static` is a specification, type-checked and never run. Generators and `async` functions take clauses too. Not yet: clauses on methods without a body (#929), and a verifier for `static` clauses, designed in [verifier.md](docs/design/verifier.md). Design in [contracts.md](docs/design/contracts.md).
-- **Graphical Applications & WebGPU Runtime (`zenafx` / `zfx`)**: Native runtime support for running graphical WebAssembly components with GPU hardware acceleration (`wasi:webgpu`) and OS window presentation (`wasi-gfx:surface`).
-  - **Host runtime (`zfx`) is implemented**: `packages/zenafx` embeds Wasmtime 50 with Zena's engine settings (WasmGC, exceptions, tail calls) and `wasi-gfx` host linkers (`surface-wasmtime`, `wasi-webgpu-wasmtime`, `frame-buffer-wasmtime`), running the `winit` OS event loop on the main thread and Wasm execution on Tokio.
-  - Design in [graphical-runtime.md](docs/design/graphical-runtime.md).
-  - Native Zena guest translation waits on the Component Model track landing async methods on resources (`request-adapter`) and typed event record streams (`stream<frame-event>`).
+- **Graphical Applications (`zenafx` / `zfx`)**: A native runtime for graphical WebAssembly components.
+  - **Host runtime (`zfx`) is implemented**: `packages/zenafx` embeds Wasmtime with Zena's engine settings (WasmGC, exceptions, tail calls), running the `winit` OS event loop on the main thread and Wasm execution on a worker thread.
+  - **`wasi:webgpu` and `wasi-gfx:surface` were served and then removed**: the `wasi-gfx-runtime` host crates held the repository to an older Wasmtime, and their only guest was a triangle compiled from Rust. ZenaFX's WebGPU viewport (Tier 3) needs `wasi:webgpu` served again. Design in [graphical-runtime.md](docs/design/graphical-runtime.md).
   - **ZenaFX**, the retained-mode UI system above `zfx`: an application is a
     tree of components sharing one window, linked at run time rather than
     composed ahead of it, so the host binds each component's imports itself and

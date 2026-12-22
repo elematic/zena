@@ -2,9 +2,7 @@
 //!
 //! A frame event is produced when a redraw was requested, and at no other
 //! time. The loop runs under [`ControlFlow::Wait`], so an idle application
-//! costs nothing — which is why ZenaFX does not sit on `wasi-gfx:surface`,
-//! whose runtime wakes every surface 60 times a second whether or not
-//! anything was invalidated. "Surface, frames and demand-driven redraw" in
+//! costs nothing. "Surface, frames and demand-driven redraw" in
 //! `docs/design/zenafx-ui.md`.
 
 use std::num::NonZeroU32;

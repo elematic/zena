@@ -370,7 +370,7 @@ A playing video inside a scrolling page, with text over it.
 - **Adds:** the Tier 3 node, a texture the component fills through
   `wasi:webgpu` at its own rate; then a compositor layer for it.
 - **Finds out:** what decodes the video. No library is chosen. The first
-  version can show the `zfx` triangle fixture animating in a node, which
+  version can show the `wasi-gfx-runtime` triangle animating in a node, which
   tests the node and its frame rate without a decoder.
 - **Asserts:** a video frame does not rasterize the page again.
 

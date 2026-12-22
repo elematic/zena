@@ -423,7 +423,7 @@ impl StreamProducer<UiHostState> for ByteChunkStream {
         mut dst: Destination<'a, Self::Item, Self::Buffer>,
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        let Some(remaining) = dst.remaining(&mut store) else {
+        let Some(remaining) = dst.remaining(&mut store)? else {
             return Poll::Ready(Ok(StreamResult::Completed));
         };
         if remaining == 0 {

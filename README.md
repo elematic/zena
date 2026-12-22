@@ -81,7 +81,7 @@ Zena provides a self-hosted toolchain and specialized execution runtimes on Wasm
 
 - **`zena`**: The primary developer tool, bundling the self-hosted compiler, test runner, benchmark runner, and documentation generator (`zena doc`).
 - **`zena-run`**: A lightweight standalone runner that executes compiled Zena modules (`zena-component` target) on Wasmtime without compiler overhead.
-- **`zfx` (`zenafx`)**: An experimental graphical runtime for WebAssembly components, providing GPU-accelerated rendering (`wasi:webgpu`) and OS window presentation (`wasi-gfx:surface`).
+- **`zfx` (`zenafx`)**: An experimental graphical runtime for WebAssembly components: it opens a window on a ZenaFX application, a retained-mode UI made of components.
 - **Integrated tools**: Language server (LSP), CodeMirror 6 support, VS Code extension, and an interactive online playground.
 
 ## Status

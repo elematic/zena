@@ -266,8 +266,9 @@ better. Check your diff against this table before you finish.
 - **Strings.** A `String` has no integer index and no useful `length`. See
   "Strings" in [references/idioms.md](references/idioms.md).
 - **Errors.** Only an `Error` can be thrown, and `catch (e)` binds one. An
-  uncaught error prints `thrown Wasm exception` without its message: catch
-  it in `main` and log `e.message`, or reproduce it in a test.
+  uncaught error prints `uncaught exception propagated out of component`
+  without its message: catch it in `main` and log `e.message`, or reproduce
+  it in a test.
 
 [references/pitfalls.md](references/pitfalls.md) has the longer list, with
 the compiler's message for each mistake.

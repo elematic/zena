@@ -533,14 +533,10 @@ and the two self-compiles to 15.6 s and 14.9 s with the same output.
 The fix is wasmtime's; it is reported, with that module, as
 [bytecodealliance/wasmtime#15133](https://github.com/bytecodealliance/wasmtime/issues/15133).
 
-Until a release has the fix, a step in compile time between two
-compiler builds says nothing about the change between them. To
-compare two builds, hold the CLI module fixed, with
-`ZENA_CLI_MODULE=<a copy of packages/cli/out/zena.wasm>` and
-`ZENA_COMPILER_WASM` naming each compiler; or put the change behind
-an environment toggle in one build; or time under V8. `npm test`
-rebuilds the CLI module, so timings from before and after a suite run
-are not comparable either.
+Wasmtime 52 has the fix, and the repository runs on 52. On earlier
+versions a step in compile time between two compiler builds said
+nothing about the change between them, and measurements from then
+that do not hold the CLI module fixed carry that swing.
 
 ## Where the allocation goes
 

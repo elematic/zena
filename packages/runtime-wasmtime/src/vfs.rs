@@ -997,7 +997,7 @@ impl<D> StreamProducer<D> for VfsReadDirProducer {
             self.finish(Ok(()));
             return Poll::Ready(Ok(StreamResult::Dropped));
         }
-        let count = dst.remaining(&mut store).unwrap_or(32).max(1);
+        let count = dst.remaining(&mut store)?.unwrap_or(32).max(1);
         let end = (self.pos + count).min(entries.len());
         let batch = entries[self.pos..end].to_vec();
         self.pos = end;
@@ -1031,7 +1031,7 @@ impl<D> StreamConsumer<D> for VfsWriteConsumer {
         _finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
         let mut src = src.as_direct(store);
-        let remaining = src.remaining();
+        let remaining = src.remaining()?;
         if !remaining.is_empty() {
             self.buf.extend_from_slice(remaining);
             let n = remaining.len();

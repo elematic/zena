@@ -117,12 +117,6 @@
           # cargoSetupHook wires up CARGO_HOME + the vendored registry.
           cargoDeps = pkgs.rustPlatform.importCargoLock {
             lockFile = ./Cargo.lock;
-            outputHashes = {
-              "frame-buffer-wasmtime-0.5.0" = "sha256-frQDn1/coKI/wHV0zSaLtiq78HuGytWVJ+nWE5IhMkc=";
-              "surface-wasmtime-0.5.0" = "sha256-frQDn1/coKI/wHV0zSaLtiq78HuGytWVJ+nWE5IhMkc=";
-              "wasi-gfx-runtime-shared-0.5.0" = "sha256-frQDn1/coKI/wHV0zSaLtiq78HuGytWVJ+nWE5IhMkc=";
-              "wasi-webgpu-wasmtime-0.5.0" = "sha256-frQDn1/coKI/wHV0zSaLtiq78HuGytWVJ+nWE5IhMkc=";
-            };
           };
 
           nativeBuildInputs = [
