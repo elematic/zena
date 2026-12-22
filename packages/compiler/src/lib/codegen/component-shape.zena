@@ -127,10 +127,7 @@ function nameOf(func: WasmFunction): String {
     return n;
   }
   let m = func.methodName;
-  if (m != null) {
-    return m;
-  }
-  return "<unnamed>";
+  return m ?? "<unnamed>";
 }
 
 /**
@@ -198,15 +195,18 @@ function checkMemoryDirection(
  * `async` option is only legal against a function type that is itself
  * async, which is the format saying the two cannot disagree.
  */
-function signatureOf(
+/**
+ * Add the component-level types and names of `func`'s parameters, as
+ * `declared` gives them, to `paramTypes` and `paramNames`.
+ */
+function parametersOf(
   wasm: WasmModule,
   func: WasmFunction,
   what: String,
-  isAsync: boolean = false
+  declared: FunctionType,
+  paramTypes: GrowableArray<i32>,
+  paramNames: GrowableArray<String>
 ) {
-  let declared = declaredTypeOf(func, what);
-  let paramTypes = new Array<i32>();
-  let paramNames = new Array<String>();
   for (var i = 0; i < declared.parameters.length; i += 1) {
     let mapped = componentTypeOf(wasm, declared.parameters[i]);
     if (mapped < 0) {
@@ -220,6 +220,67 @@ function signatureOf(
     paramTypes.push(mapped);
     paramNames.push(paramName(declared, i));
   }
+}
+
+/** The `T` of a function type that returns `Future<T>`, or null. */
+function futurePayloadOf(declared: FunctionType): Type | null {
+  let ret = declared.returnType;
+  if (ret is ClassType && ret.name == 'Future') {
+    let args = ret.typeArguments;
+    if (args != null && args.length == 1) {
+      return args[0];
+    }
+  }
+  return null;
+}
+
+/**
+ * The lifted type of an async export of a program with no declared
+ * world: `func`'s parameters, and the `T` of the `Future<T>` it
+ * returns as the result. The entry wrapper's function for it takes
+ * those parameters flattened and returns `T` through a `task.return`
+ * it declares (lib/component-entry.zena).
+ */
+function asyncExportSignatureOf(
+  wasm: WasmModule,
+  func: WasmFunction
+) {
+  let declared = declaredTypeOf(func, "export");
+  let paramTypes = new Array<i32>();
+  let paramNames = new Array<String>();
+  parametersOf(wasm, func, "export", declared, paramTypes, paramNames);
+  let payload = futurePayloadOf(declared);
+  if (payload == null) {
+    throw new Error(
+      "The component target cannot export '" + nameOf(func) +
+        "' as an async function: it returns '" +
+        typeToString(declared.returnType) + "', which is not a Future."
+    );
+  }
+  var result = noComponentResult;
+  if (!(underlying(payload) is VoidType)) {
+    result = componentTypeOf(wasm, payload);
+    if (result < 0) {
+      throw new Error(
+        "The component target cannot export '" + nameOf(func) +
+          "': its future carries '" + typeToString(payload) + "'. " +
+          crossesToday()
+      );
+    }
+  }
+  return new ComponentFuncType(paramTypes, paramNames, result, true);
+}
+
+function signatureOf(
+  wasm: WasmModule,
+  func: WasmFunction,
+  what: String,
+  isAsync: boolean = false
+) {
+  let declared = declaredTypeOf(func, what);
+  let paramTypes = new Array<i32>();
+  let paramNames = new Array<String>();
+  parametersOf(wasm, func, what, declared, paramTypes, paramNames);
   var result = noComponentResult;
   if (isAsync) {
     // An async-lowered call returns a *subtask handle*, packed with a
@@ -411,7 +472,7 @@ export function buildComponentShape(
     // declaration agrees with the interface's canonical flattening, is
     // settled against the parsed WIT in the encoder's `encode`.
     if (importEncoder != null &&
-        (importEncoder as ImportTypeEncoder).witProvided(module)) {
+        importEncoder.witProvided(module)) {
       let imp = new ComponentImportFunc(module, field,
           new ComponentFuncType(new Array<i32>(), new Array<String>(),
               noComponentResult, f.importIsAsync),
@@ -483,11 +544,13 @@ export function buildComponentShape(
       componentCallbackExport));
   }
 
-  // The declared world's async exports, each lifted from the adapter
-  // the compiler built around the wrapper module's function
-  // (component-adapters.zena), with the callback like the entry. The
-  // lifted type is the WIT's, which the encoder writes; the core-shaped
-  // signature here carries nothing.
+  // The async exports other than the entry, each lifted from the
+  // adapter the compiler built around the wrapper module's function
+  // (component-adapters.zena), with the callback like the entry. A
+  // declared world's export has the WIT's type, which the encoder
+  // writes, and the core-shaped signature here carries nothing. An
+  // export of a program with no declared world has the type of the
+  // function that implements it.
   for (let asyncExport in wasm.componentAsyncExports) {
     if (wasm.componentCallbackFunc == null) {
       throw new Error(
@@ -500,8 +563,16 @@ export function buildComponentShape(
       throw new Error("The async export adapter for '" +
           asyncExport.exportName + "' has no name to alias it by.");
     }
+    let {implementation} = asyncExport;
+    if (implementation != null) {
+      shape.exports.push(new ComponentExportFunc(
+        adapterName, asyncExport.exportName,
+        asyncExportSignatureOf(wasm, implementation),
+        componentCallbackExport));
+      continue;
+    }
     let lifted = new ComponentExportFunc(
-      adapterName as String, asyncExport.exportName,
+      adapterName, asyncExport.exportName,
       new ComponentFuncType(new Array<i32>(), new Array<String>(),
           noComponentResult, true),
       componentCallbackExport);
@@ -559,6 +630,19 @@ export function buildComponentShape(
           "name is kebab-case."
       );
     }
+    if (futurePayloadOf(declaredTypeOf(f, "export")) != null) {
+      // An async export the entry wrapper passed over
+      // (lib/component-entry.zena), which reads written types only.
+      throw new Error(
+        "The component target cannot export the async function '" +
+          coreName + "' as written. With no declared WIT world, each " +
+          "parameter's type and the T of the Future<T> it returns have " +
+          "to be written in the signature as u8-u64, i8-i64, f32, f64, " +
+          "boolean or String (or void, for T), and its parameters have " +
+          "to fit in sixteen core values. A declared world (--wit) " +
+          "takes richer types."
+      );
+    }
     let signature = signatureOf(wasm, f, "export");
     // An export carrying a string is lifted through its wrapper rather
     // than directly: the canonical ABI hands the guest a pointer and a
@@ -590,7 +674,7 @@ export function buildComponentShape(
   // does not link the WIT parser; a driver that emits components
   // without providing one gets `emitComponent`'s loud error.
   if (importEncoder != null) {
-    shape.encodedImports = (importEncoder as ImportTypeEncoder).encode(shape);
+    shape.encodedImports = importEncoder.encode(shape);
   }
 
   return shape;

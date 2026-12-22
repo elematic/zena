@@ -21,8 +21,11 @@
  * This file writes the wrapper for `main` when its value needs one: an
  * async `main` returning a flat scalar or a `String`, and a synchronous
  * `main` returning a `String`, which the entry cannot return itself
- * because a `string` result is read out of linear memory. The choice
- * is made from the entry's syntax alone, the annotation on `main`, so
+ * because a `string` result is read out of linear memory. It also
+ * writes one for each other async function the entry exports, when
+ * the program declares no world: the export's type is then the
+ * function's signature, of flat scalars and `String`s. The choice
+ * is made from the entry's syntax alone, the written signatures, so
  * the wrapper can be loaded in the same compile as the entry, before
  * anything is checked. A declared world's async exports need the WIT,
  * which the compiler does not link: `wit-module-synth.zena` writes
@@ -35,8 +38,8 @@
 import { StringBuilder, join } from 'zena:core';
 import {
   Module, FunctionDeclaration, VariableDeclaration, FunctionExpression,
-  IdentifierPattern, NamedTypeAnnotation, ClassDeclaration, MethodDefinition,
-  Identifier
+  IdentifierPattern, NamedTypeAnnotation, TypeAnnotation, ClassDeclaration,
+  MethodDefinition, Identifier
 } from './ast.zena';
 import { toKebabName } from './codegen/component-emitter.zena';
 
@@ -195,7 +198,7 @@ function isStringResult(annotation: NamedTypeAnnotation) {
  */
 export function mainWrapperResultOf(ast: Module): String {
   let main = exportedMainOf(ast);
-  return if (main == null) '' else wrapperResultOf(main as FunctionExpression);
+  return if (main == null) '' else wrapperResultOf(main);
 }
 
 /** Whether the module exports an async `main`: the entry the
@@ -203,7 +206,7 @@ export function mainWrapperResultOf(ast: Module): String {
  * it. */
 export function hasAsyncMain(ast: Module): boolean {
   let main = exportedMainOf(ast);
-  return main != null && (main as FunctionExpression).isAsync;
+  return main != null && main.isAsync;
 }
 
 /**
@@ -321,6 +324,203 @@ function exportedMainOf(ast: Module): FunctionExpression | null {
   return null;
 }
 
+/**
+ * What a wrapper adds to the name of an async export a program has
+ * with no declared world: `answer` is implemented by
+ * `answer_export_signature`. The export's lifted type is then the
+ * function's own signature, where a world's export has the WIT's.
+ */
+export let componentSignatureExportSuffix = '_export_signature';
+
+/** The types an async export's signature may name: the flat scalars. */
+let scalarTypes = [
+  'boolean', 'i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64',
+  'f32', 'f64'
+];
+
+/**
+ * How many core parameters an async lift passes flat. Past this the
+ * canonical ABI passes one pointer to all of them, which no wrapper
+ * here reads.
+ */
+let maxFlatParameters = 16;
+
+/**
+ * An exported async function of the entry other than `main`, as its
+ * wrapper needs it: each parameter's written type and the written `T`
+ * of its `Future<T>` result, each a flat scalar's name or `String`,
+ * and the result the empty string for `void`.
+ */
+final class SignatureExport(
+  name: String,
+  parameters: GrowableArray<String>,
+  result: String)
+
+/** The name `annotation` writes, when it is a flat scalar's or
+ * `String`; else the empty string. */
+function crossingTypeOf(annotation: TypeAnnotation | null) {
+  if (annotation is NamedTypeAnnotation) {
+    if (annotation.typeArguments == null) {
+      let name = annotation.name;
+      if (name == 'String' || scalarTypes.contains(name)) {
+        return name;
+      }
+    }
+  }
+  return '';
+}
+
+/**
+ * The wrapper's view of the exported function `name`, or null when it
+ * gets no wrapper: it is not async, or its signature writes a type
+ * other than a flat scalar or `String`, or leaves one out. The build
+ * then reports the export in its own words (codegen/component-shape.zena).
+ */
+function signatureExportOf(name: String,
+    func: FunctionExpression): SignatureExport | null {
+  if (!func.isAsync || func.isGenerator || func.typeParameters != null) {
+    return null;
+  }
+  if (toKebabName(name) == '') {
+    return null;
+  }
+  let returnType = func.returnType;
+  if (!(returnType is NamedTypeAnnotation)) { return null; }
+  let args = returnType.typeArguments;
+  if (returnType.name != 'Future' || args == null) { return null; }
+  if (args.length != 1) { return null; }
+  let result = crossingTypeOf(args[0]);
+  if (result == '') {
+    let payload = args[0];
+    if (!(payload is NamedTypeAnnotation)) { return null; }
+    if (payload.name != 'void' || payload.typeArguments != null) {
+      return null;
+    }
+  }
+  let parameters = new Array<String>();
+  var flat = 0;
+  for (let p in func.params) {
+    if (p.pattern != null || p.optional || p.defaultValue != null ||
+        p.isThisParam) {
+      return null;
+    }
+    let written = crossingTypeOf(p.typeAnnotation);
+    if (written == '') { return null; }
+    flat += if (written == 'String') 2 else 1;
+    parameters.push(written);
+  }
+  if (flat > maxFlatParameters) {
+    return null;
+  }
+  return new SignatureExport(name, parameters, result);
+}
+
+/**
+ * The entry's exported async functions other than `main` that get a
+ * wrapper, in source order and in either spelling:
+ * `export async function f()` and `export let f = async () => ...`.
+ */
+function signatureExportsOf(ast: Module) {
+  let found = new Array<SignatureExport>();
+  for (let stmt in ast.body) {
+    if (stmt is FunctionDeclaration) {
+      if (stmt.exported && stmt.name.name != 'main') {
+        let e = signatureExportOf(stmt.name.name, stmt.func);
+        if (e != null) { found.push(e); }
+      }
+    } else if (stmt is VariableDeclaration) {
+      if (stmt.exported) {
+        let pattern = stmt.pattern;
+        if (pattern is IdentifierPattern) {
+          let init = stmt.init;
+          if (init is FunctionExpression && pattern.name != 'main') {
+            let e = signatureExportOf(pattern.name, init);
+            if (e != null) { found.push(e); }
+          }
+        }
+      }
+    }
+  }
+  return found;
+}
+
+/** Add `name` to `names` unless it is there. */
+function addName(names: GrowableArray<String>, name: String) {
+  if (!names.contains(name)) {
+    names.push(name);
+  }
+}
+
+/** Add the names `e`'s wrapper imports from `zena:wasi` to `names`. */
+function addSignatureExportAbiImports(names: GrowableArray<String>,
+    e: SignatureExport) {
+  addName(names, if (e.result == '') 'finishVoidTask' else 'finishTask');
+  if (e.result == 'String') {
+    addName(names, 'stagedMark');
+    addName(names, 'stageString');
+    addName(names, 'releaseStagedFrom');
+  }
+  if (e.parameters.contains('String')) {
+    addName(names, 'takeStringArgument');
+  }
+}
+
+/**
+ * The wrapper for the entry's `index`-th async export `e`, which the
+ * wrapper's imports bring in as `entry<index>`: its typed return, and
+ * `<name>_export_signature`, which takes the export's flat core
+ * parameters, starts the function and hands its future to the driver.
+ * A `String` parameter arrives as an address and a length and is
+ * copied out; a `String` result is staged for the typed return to
+ * read, as `main`'s is.
+ */
+function renderSignatureExport(sb: StringBuilder, index: i32,
+    e: SignatureExport) {
+  let exportName = toKebabName(e.name);
+  let returnFn = `return${index}`;
+  if (e.result == 'String') {
+    sb.append('\n@external("canon", "task.return#').append(exportName)
+        .append('", "return:#string")\n');
+    sb.append(`declare function taskReturn${index}`)
+        .append('(ptr: i32, len: i32): void;\n\n');
+    sb.append(`function ${returnFn}(value: String): void {\n`);
+    sb.append('  let mark = stagedMark();\n');
+    sb.append('  let (ptr, len) = stageString(value);\n');
+    sb.append(`  taskReturn${index}(ptr, len);\n`);
+    sb.append('  releaseStagedFrom(mark);\n');
+    sb.append('}\n');
+  } else if (e.result != '') {
+    sb.append('\n@external("canon", "task.return#').append(exportName)
+        .append('")\n');
+    sb.append(`declare function ${returnFn}(value: ${e.result}): void;\n`);
+  }
+  let coreParameters = new Array<String>();
+  let args = new Array<String>();
+  for (var i = 0; i < e.parameters.length; i += 1) {
+    let written = e.parameters[i];
+    if (written == 'String') {
+      coreParameters.push(`p${i}Ptr: i32`);
+      coreParameters.push(`p${i}Len: i32`);
+      args.push(`takeStringArgument(p${i}Ptr, p${i}Len)`);
+    } else {
+      coreParameters.push(`p${i}: ${written}`);
+      args.push(`p${i}`);
+    }
+  }
+  sb.append('\nexport function ').append(e.name)
+      .append(componentSignatureExportSuffix).append('(')
+      .append(join(coreParameters, ', ')).append('): void {\n');
+  let call = `entry${index}(${join(args, ', ')})`;
+  if (e.result == '') {
+    sb.append(`  finishVoidTask(${call});\n`);
+  } else {
+    sb.append(`  finishTask<${e.result}>(${call}, (value: ${e.result}): void => {\n`);
+    sb.append(`    ${returnFn}(value);\n`);
+    sb.append('  });\n');
+  }
+  sb.append('}\n');
+}
+
 /** The last path segment. */
 function baseName(path: String) {
   var from = 0;
@@ -412,27 +612,48 @@ export function renderMainWrapper(sb: StringBuilder, result: String,
 }
 
 /**
- * The wrapper for the entry at `entryPath` with syntax `ast`, or null
- * when the program's `main` is synchronous, returns nothing or
- * returns something other than a flat scalar.
+ * The wrapper for the entry at `entryPath` with syntax `ast`, for a
+ * program with no declared world: `run` for a `main` whose value needs
+ * it (`mainWrapperResultOf`), and a function per other async export
+ * (`signatureExportsOf`). Null when the entry has neither.
  */
 export function componentEntryWrapperFor(
   entryPath: String,
   ast: Module
 ): ComponentEntryWrapper | null {
   let result = mainWrapperResultOf(ast);
-  if (result == '') {
+  let exports = signatureExportsOf(ast);
+  if (result == '' && exports.length == 0) {
     return null;
   }
   let isAsync = hasAsyncMain(ast);
   let specifier = componentEntrySpecifierFor(entryPath);
+  let entryImports = new Array<String>();
+  let abiImports = new Array<String>();
+  if (result != '') {
+    entryImports.push('main');
+    for (let name in mainWrapperAbiImports(result, isAsync)) {
+      abiImports.push(name);
+    }
+  }
+  for (let i in 0..exports.length) {
+    // Under a name of the wrapper's own, so that no export's name can
+    // be one the wrapper declares.
+    entryImports.push(`${exports[i].name} as entry${i}`);
+    addSignatureExportAbiImports(abiImports, exports[i]);
+  }
   let sb = new StringBuilder();
   renderWrapperHeader(sb);
-  sb.append('import { main } from \'').append(specifier).append('\';\n');
-  sb.append('import { ');
-  sb.append(join(mainWrapperAbiImports(result, isAsync), ', '));
+  sb.append('import { ').append(join(entryImports, ', '))
+      .append(' } from \'').append(specifier).append('\';\n');
+  sb.append('import { ').append(join(abiImports, ', '));
   sb.append(' } from \'zena:wasi\';\n\n');
-  renderMainWrapper(sb, result, isAsync);
+  if (result != '') {
+    renderMainWrapper(sb, result, isAsync);
+  }
+  for (let i in 0..exports.length) {
+    renderSignatureExport(sb, i, exports[i]);
+  }
   return new ComponentEntryWrapper(componentEntryPathFor(entryPath),
       sb.toString(), specifier, entryPath);
 }
