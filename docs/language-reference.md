@@ -1122,6 +1122,78 @@ an interface some test names, so its cost does not depend on how many
 classes implement the interface. The table exists only in programs that
 test an interface; see `docs/design/interface-type-tests.md`.
 
+##### Verified Type Guards
+
+A `boolean`-returning function or method can act as a type guard through its
+`ensures` or `spec ensures` postconditions. Because the compiler checks unmarked
+`ensures` clauses at run time and the static verifier proves `spec ensures`
+clauses, the type checker trusts the postcondition at call sites in `if`,
+`while`, `for`, `&&`, `||`, `!`, and `match` guards.
+
+```zena
+import { AbsolutePath, AbsolutePathString, isAbsolute } from 'zena:path';
+
+export readonly function isAbsolute(path: String): boolean
+  spec ensures (result == (path is AbsolutePathString))
+{
+  return path.startsWith('/');
+}
+
+function open(path: String): AbsolutePath | null {
+  if (isAbsolute(path)) {
+    // path is narrowed to AbsolutePathString (`/${String}`)
+    return AbsolutePath.fromAbsolute(path);
+  }
+  return null;
+}
+```
+
+Postconditions support three guard forms:
+
+- **One-way type guard** (`!result || (param is T)` or `(param is T) || !result`):
+  narrows `param`'s argument to `T` on the true branch and leaves the false
+  branch unchanged. The inverse form (`result || (param is T)`) narrows on the
+  false branch only.
+- **Bidirectional type guard** (`result == (param is T)`, `(param is T) == result`,
+  or `result != (param is T)` with branches swapped): narrows `param`'s argument
+  to `T` on the true branch and subtracts `T` from union types on the false
+  branch, matching `is`.
+- **Predicate-fact guard** (`!result || P(param)` or `result == P(param)` where
+  `P` is a boolean expression over parameters or `this`, such as `n > 0` or
+  `!this.text.isEmpty`): substitutes the caller's arguments for the parameters
+  and records `P` as a flow fact on the true branch (and negated on the false
+  branch for `==`), so structural `where` refinements accept the value without
+  an `as` cast.
+
+```zena
+type Positive = i32 where (self > 0);
+
+function isPositive(n: i32): boolean
+  spec ensures (result == (n > 0))
+{
+  return n > 0;
+}
+
+function clamp(n: i32): Positive {
+  if (isPositive(n)) {
+    return n;
+  }
+  return 1;
+}
+```
+
+A method postcondition can name `this` or an immutable field of `this`
+(`ensures (result == (this is SubClass))`, `ensures (result == !this.text.isEmpty)`),
+and a library exporting an `opaque` or `distinct` type can expose a guard
+function (`ensures (result == (s is Token))`) so callers narrow into the type
+without duplicating its predicate.
+
+`debug ensures` clauses never narrow callers, because release builds omit
+`debug` checks without proving them. Narrowing from guard calls follows the
+same mutability rules as `is`: local `let` bindings, parameters, unmodified
+local `var`s without assigning closures, and immutable member paths narrow,
+while mutable fields, module-level `var`s, and closure-captured `var`s do not.
+
 ##### Field and Element Narrowing
 
 Type narrowing also works for member expressions when the path is **immutable**:

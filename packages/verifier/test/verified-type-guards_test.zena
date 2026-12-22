@@ -1,0 +1,94 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {openCompileSession} from 'compiler/compile-file';
+import {Boundary, ClauseResult, Verdict, Verifier} from 'zena-lang:verifier';
+
+async function verifyFile(
+  entryFile: String,
+  matchPath: (path: String) => boolean
+): Future<Verifier> {
+  let path = `packages/verifier/test-files/${entryFile}`;
+  let session = await openCompileSession({
+    entry: '',
+    outPath: '',
+    target: 'core',
+    stdlibRoot: 'packages/stdlib/zena',
+  });
+  if (session == null) {
+    throw new Error('the compile session did not open');
+  }
+  let verifier = new Verifier(5000);
+  verifier.includes = matchPath;
+  let libraries = new GrowableArray<String>();
+  libraries.push(path);
+  let check = await session.compileLibrariesForVerification(libraries, verifier);
+  if (check == null) {
+    throw new Error(`${entryFile} did not compile for verification`);
+  }
+  verifier.boundary = new Boundary(check.program(), check.libraries);
+  return verifier;
+}
+
+function resultsFor(verifier: Verifier, funcName: String) {
+  let out = new GrowableArray<ClauseResult>();
+  for (let r in verifier.results) {
+    if (r.functionName == funcName) {
+      out.push(r);
+    }
+  }
+  return out;
+}
+
+export let tests = suite('Verified type guards verification', () => {
+  test('proves zena:path isAbsolute and valid user guards, rejects lying guards', async () => {
+    let fixture = 'packages/verifier/test-files/verified-type-guards.zena';
+    let verifier = await verifyFile(
+      'verified-type-guards.zena',
+      (p) => p == fixture || p == 'zena:path'
+    );
+
+    // zena:path isAbsolute proves `spec ensures (result == (path is AbsolutePathString))`.
+    let pathIsAbs = resultsFor(verifier, 'isAbsolute');
+    equal(pathIsAbs.length, 1);
+    equal(pathIsAbs[0].verdict, Verdict.Proved);
+    isFalse(pathIsAbs[0].isFault);
+
+    // Valid user-defined guards all prove.
+    for (let name in ['isSlashPath', 'isZenaFile', 'isPositive', 'isPort']) {
+      let rs = resultsFor(verifier, name);
+      isTrue(rs.length >= 1, `expected clause result for ${name}`);
+      for (let r in rs) {
+        equal(r.verdict, Verdict.Proved, `${name}: ${r.describe()}`);
+        isFalse(r.isFault, `${name} should not fault`);
+      }
+    }
+
+    // Callers relying on verified guard postconditions prove their `spec assert`s.
+    for (let name in ['callerUsesIsAbsolute', 'callerUsesIsPositive']) {
+      let rs = resultsFor(verifier, name);
+      isTrue(rs.length >= 1, `expected clause result for ${name}`);
+      for (let r in rs) {
+        equal(r.verdict, Verdict.Proved, `${name}: ${r.describe()}`);
+        isFalse(r.isFault, `${name} should not fault`);
+      }
+    }
+
+    // Lying guards fail verification with faults.
+    for (let name in ['lyingAbsolute', 'lyingPositive', 'lyingPort']) {
+      let rs = resultsFor(verifier, name);
+      isTrue(rs.length >= 1, `expected clause result for ${name}`);
+      var hasFault = false;
+      for (let r in rs) {
+        if (r.isFault) {
+          hasFault = true;
+        }
+      }
+      isTrue(hasFault, `${name} must fail verification as a fault`);
+    }
+
+    // lyingPositive specifically produces a certain failure with n = 0.
+    let lyingPos = resultsFor(verifier, 'lyingPositive');
+    isTrue(lyingPos[0].canFail, 'lyingPositive should be a certain failure');
+    isTrue(lyingPos[0].describe().contains('n = 0'), `expected n = 0 in: ${lyingPos[0].describe()}`);
+  });
+});

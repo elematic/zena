@@ -1,0 +1,162 @@
+// @mode: run
+// @result: 150
+
+import {
+  AbsolutePath, AbsolutePathString, RelativePath, RelativePathString, isAbsolute,
+} from 'zena:path';
+
+class Animal {
+  name: String;
+  new(this.name);
+}
+
+class Cat extends Animal {
+  meow(): i32 { return 10; }
+}
+
+class Dog extends Animal {
+  bark(): i32 { return 20; }
+}
+
+type Positive = i32 where (self > 0);
+type Port = i32 where (self > 0 && self < 65536);
+type NonEmpty = String where (!self.isEmpty);
+opaque type ApiKey = String where (self.startsWith('key_'));
+
+function isCat(a: Animal): boolean
+  spec ensures (result == (a is Cat))
+{
+  return a is Cat;
+}
+
+function maybeCat(a: Animal): boolean
+  ensures (!result || (a is Cat))
+{
+  return a is Cat;
+}
+
+function isPositive(n: i32): boolean
+  spec ensures (result == (n > 0))
+{
+  return n > 0;
+}
+
+function isPort(n: i32): boolean
+  spec ensures (result == (n > 0 && n < 65536))
+{
+  return n > 0 && n < 65536;
+}
+
+function isApiKey(s: String): boolean
+  ensures (result == (s is ApiKey))
+{
+  return s is ApiKey;
+}
+
+function checkOverload(a: Animal): boolean
+  spec ensures (result == (a is Cat))
+{
+  return a is Cat;
+}
+
+function checkOverload(n: i32): boolean
+  spec ensures (result == (n > 0))
+{
+  return n > 0;
+}
+
+class Box {
+  text: String;
+  new(this.text);
+
+  readonly isNonEmpty(): boolean
+    spec ensures (result == !this.text.isEmpty)
+  {
+    return !this.text.isEmpty;
+  }
+}
+
+function scorePet(pet: Cat | Dog): i32 {
+  if (isCat(pet)) {
+    return pet.meow();
+  } else {
+    return pet.bark();
+  }
+}
+
+function takePositive(p: Positive): i32 {
+  return p;
+}
+
+function takePort(p: Port): i32 {
+  return p;
+}
+
+function takeNonEmpty(s: NonEmpty): i32 {
+  return s.utf8.length;
+}
+
+function takeApiKey(k: ApiKey): i32 {
+  return (k as String).utf8.length;
+}
+
+function pathScore(p: String): i32 {
+  if (isAbsolute(p)) {
+    let abs: AbsolutePathString = p;
+    let ap = AbsolutePath.fromAbsolute(abs);
+    return ap.length;
+  } else {
+    let rel: RelativePathString = p;
+    let rp = RelativePath.fromRelative(rel);
+    return rp.length;
+  }
+}
+
+export function main(): i32 {
+  var total = 0;
+
+  // Bidirectional class guard: 10 + 20 = 30
+  total += scorePet(new Cat('a'));
+  total += scorePet(new Dog('b'));
+
+  // One-way guard: +10 -> 40
+  let pet: Animal = new Cat('c');
+  if (maybeCat(pet)) {
+    total += pet.meow();
+  }
+
+  // Predicate-fact guards: +7 + 80 = 127
+  let x = 7;
+  if (isPositive(x)) {
+    total += takePositive(x);
+  }
+  let port = 80;
+  if (!isPort(port)) {
+    return -1;
+  }
+  total += takePort(port);
+
+  // zena:path isAbsolute (both true and false branches): +4 + 3 = 134
+  total += pathScore('/bin');
+  total += pathScore('rel');
+
+  // Receiver guard: +2 = 136
+  let b = new Box('hi');
+  if (b.isNonEmpty()) {
+    total += takeNonEmpty(b.text);
+  }
+
+  // Opaque type guard: +7 = 143
+  let raw = 'key_123';
+  if (isApiKey(raw)) {
+    total += takeApiKey(raw);
+  }
+
+  // Overloaded guard: +10 - 3 -> let's add 7 via overload (pos 7): +7 = 150
+  let ovN = 7;
+  if (checkOverload(ovN)) {
+    total += takePositive(ovN);
+  }
+
+  return total;
+}

@@ -62,6 +62,8 @@ import {
   ValType,
   ValTypeAnyRef,
   ValTypeEqRef,
+  ValTypeI8,
+  ValTypeI16,
   ValTypeI32,
   ValTypeI64,
   ValTypeRef,
@@ -777,6 +779,8 @@ final class CalleeView {
   older: GrowableArray<Term>;
   /** The `SameResults` of the body being verified, which every view of it shares. */
   sameResults: SameResults;
+  /** The caller's canonical reference term for a string literal of `text`. */
+  stringConstant: (text: String) => Term;
 
   new(
     this.terms,
@@ -797,6 +801,7 @@ final class CalleeView {
     this.callFacts,
     this.older,
     this.sameResults,
+    this.stringConstant,
   );
 }
 
@@ -850,6 +855,20 @@ function termWidth(type: ValType | null): i32 {
  */
 function widthOfTerm(type: ValType | null) {
   return termWidth(type) as Width;
+}
+
+/**
+ * Width of an array's element storage type, including packed `i8` and `i16`
+ * arrays (`ByteArray`) so `SameResults` tracks writes to them.
+ */
+function storageWidth(type: ValType | null): i32 {
+  if (type is ValTypeI8) {
+    return 8;
+  }
+  if (type is ValTypeI16) {
+    return 16;
+  }
+  return termWidth(type);
 }
 
 /** 32 or 64 for a value of `body` of an integer type, and 0 for any other. */
@@ -1556,6 +1575,8 @@ final class Translator {
   #immutables = new ByIdentity<WasmField, Term>();
   /** The values of the module variables that never change, made when first read. */
   #immutableGlobals = new ByIdentity<WasmGlobal, Term>();
+  /** Canonical reference terms for string literals, keyed by their text. */
+  #stringConstants = new HashMap<String, Term>();
   /**
    * The array types whose elements can be assigned and have a term,
    * among those of the arrays the body reads, writes or makes, and of
@@ -3036,7 +3057,7 @@ final class Translator {
   // no term.
   #addArray(array: WasmArray | null): void {
     if (
-      array == null || !array.isMutable || termWidth(array.elementType) == 0 ||
+      array == null || !array.isMutable || storageWidth(array.elementType) == 0 ||
       this.#arrayNumbers.has(array)
     ) {
       return;
@@ -3119,8 +3140,23 @@ final class Translator {
   /** A new unknown array for the elements of a mutable array type, as `block` leaves it. */
   #unknownElements(number: i32, block: i32): Term {
     return this.#unknown(
-      `elements/${number}`, this.#elementsSort(widthOfTerm(this.#arrays[number].elementType)), block
+      `elements/${number}`, this.#elementsSort(storageWidth(this.#arrays[number].elementType) as Width), block
     );
+  }
+
+  /** Canonical non-null reference term for a string literal of `text`. */
+  #stringConstant(text: String): Term {
+    let view = this.#view;
+    if (view != null) {
+      return view.stringConstant(text);
+    }
+    if (let (true, known) = this.#stringConstants.get(text)) {
+      return known;
+    }
+    let term = this.#unknown('string literal', Sort.bitVector(REFERENCE_WIDTH), -1);
+    this.#stringConstants[text] = term;
+    this.#result.callState.push(term);
+    return term;
   }
 
   /** The value of a module variable that no assignment and no call changes. */
@@ -4692,6 +4728,7 @@ final class Translator {
       this.#callFacts(),
       new GrowableArray<Term>(),
       this.#sameResults,
+      (text) => this.#stringConstant(text),
     );
     // The view reads no clauses of the callee's own callees, and has
     // their bounds: a call in a clause forgets what its callee may
@@ -4933,6 +4970,7 @@ final class Translator {
       this.#callFacts(),
       this.#olderReferences(),
       this.#sameResults,
+      (text) => this.#stringConstant(text),
     );
     let seen = new Translator(
       calleeBody,
@@ -5241,7 +5279,16 @@ final class Translator {
     let terms = this.#terms;
     let a = body.a[inst];
     if (op == IrOp.call) {
-      return this.#translateCall(inst, reached);
+      let after = this.#translateCall(inst, reached);
+      let sc = body.stringConstants;
+      if (sc != null) {
+        if (let (true, text) = sc.get(inst)) {
+          let term = this.#stringConstant(text);
+          this.#references[inst] = term;
+          return this.#grant(after, terms.distinct(term, this.#noObject()));
+        }
+      }
+      return after;
     }
     if (op == IrOp.mv_get) {
       this.#translateProjection(inst);
@@ -5361,6 +5408,14 @@ final class Translator {
       return reached;
     }
     if (op == IrOp.ref_as_non_null || op == IrOp.ref_cast) {
+      let sc = body.stringConstants;
+      if (sc != null) {
+        if (let (true, text) = sc.get(inst)) {
+          let term = this.#stringConstant(text);
+          this.#references[inst] = term;
+          return this.#grant(reached, terms.distinct(term, this.#noObject()));
+        }
+      }
       // The same object under another type. A cast that fails because
       // the object is of another class traps, which is not modelled:
       // the path goes on, with the reference. Both instructions trap
@@ -6030,6 +6085,7 @@ final class Translator {
         this.#callFacts(),
         new GrowableArray<Term>(),
         this.#sameResults,
+        (text) => this.#stringConstant(text),
       );
       let seen = new Translator(invBody, constructors.bodies, view, this.#bounds);
       seen.readAsInvariants();
@@ -6194,6 +6250,7 @@ final class Translator {
       this.#callFacts(),
       new GrowableArray<Term>(),
       this.#sameResults,
+      (text) => this.#stringConstant(text),
     );
     let seen = new Translator(maker.body, bodies, view, this.#bounds);
     seen.watch(maker.allocation);
@@ -6578,6 +6635,14 @@ final class Translator {
     let view = this.#view;
     if (view != null) {
       if (let (true, term) = view.bound.get(value)) {
+        this.#references[value] = term;
+        return term;
+      }
+    }
+    let sc = this.#body.stringConstants;
+    if (sc != null) {
+      if (let (true, text) = sc.get(value)) {
+        let term = this.#stringConstant(text);
         this.#references[value] = term;
         return term;
       }
