@@ -1,4 +1,4 @@
-import { Set, HashMap, HashSet } from 'zena:collections';
+import { Set, HashMap, HashSet, OrderedHashSet } from 'zena:collections';
 import {
   Node, Expression, NodeId, ImportSpecifier, FunctionExpression, MethodDefinition, DeclareFunction, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, IdentifierPattern,
   NumberLiteral, BooleanLiteral, NullLiteral, UnaryExpression, AsExpression, NewExpression, Identifier,
@@ -704,7 +704,7 @@ function heapSubtype(a: WasmType, b: WasmType): boolean {
  */
 /** The shared empty capture lists a function without captures reads. */
 export let noCaptures = new Array<SymbolId>();
-export let noMutableCaptures = new Set<SymbolId>();
+export let noMutableCaptures = new Set<SymbolId>.ordered();
 
 export final class WasmFunction implements Hashable {
   /** The semantic model of the module that declares this function. */
@@ -965,7 +965,7 @@ export final class WasmFunction implements Hashable {
    * `noCaptures`/`noMutableCaptures` for the null case.
    */
   var captures: GrowableArray<SymbolId> | null = null;
-  var mutableCaptures: HashSet<SymbolId> | null = null;
+  var mutableCaptures: OrderedHashSet<SymbolId> | null = null;
   var capturesThis: boolean = false;
   var isFunctionAdaptation: boolean = false;
   var functionAdaptationSource: FunctionType | null = null;
@@ -2176,10 +2176,10 @@ export final class WasmModule {
   var templateStringsArrayClass: ClassType | null = null;
   var bigIntClass: ClassType | null = null;
   var errorClass: ClassType | null = null;
-  exportMap = new Map<ExportKey, WasmFunction>();
-  exportGlobalMap = new Map<ExportGlobalKey, WasmGlobal>();
-  moduleAccessorGetters = new Map<SymbolId, WasmFunction>();
-  moduleAccessorSetters = new Map<SymbolId, WasmFunction>();
+  exportMap = new Map<ExportKey, WasmFunction>.ordered();
+  exportGlobalMap = new Map<ExportGlobalKey, WasmGlobal>.ordered();
+  moduleAccessorGetters = new Map<SymbolId, WasmFunction>.ordered();
+  moduleAccessorSetters = new Map<SymbolId, WasmFunction>.ordered();
   destructuredInitFuncs = new Map<i32, WasmFunction>();
   destructuredInitFlags = new Map<i32, WasmGlobal>();
 
@@ -2246,7 +2246,7 @@ export final class WasmModule {
       }
     }
   }
-  classInfos = new Map<ClassKey, ClassCodegenInfo>();
+  classInfos = new Map<ClassKey, ClassCodegenInfo>.ordered();
   /**
    * Vtable method-name lists for specialized classes, keyed by class key.
    * The vtable belongs to the specialized class itself, not to whichever
@@ -2255,12 +2255,12 @@ export final class WasmModule {
    * instances) lets substitution share instantiation objects safely.
    */
   vtables = new Map<ClassKey, GrowableArray<String>>();
-  interfaceStructs = new Map<InterfaceKey, WasmStruct>();
-  interfaceVTableStructs = new Map<InterfaceKey, WasmStruct>();
+  interfaceStructs = new Map<InterfaceKey, WasmStruct>.ordered();
+  interfaceVTableStructs = new Map<InterfaceKey, WasmStruct>.ordered();
   /** One entry per emitted rec group, in emission order; a size of 1
    * emits the bare (header-free) form. Set by layout(). */
   var typeRecGroupSizes = new Array<i32>();
-  classInterfaceVTables = new Map<ClassInterfaceKey, WasmGlobal>();
+  classInterfaceVTables = new Map<ClassInterfaceKey, WasmGlobal>.ordered();
   #signatureCache = new Map<SignatureKey, WasmSignature>();
   #structCache = new Map<StructKey, WasmStruct>();
   /**
@@ -2299,9 +2299,9 @@ export final class WasmModule {
   /** The tested interfaces answered by a chain of class tests (#layoutTypeTests). */
   typeTestChained = new Map<InterfaceKey, InterfaceType>();
   /** The (class, interface) pairs some test can answer true for. */
-  typeTestPairs = new Map<ClassInterfaceKey, boolean>();
+  typeTestPairs = new Map<ClassInterfaceKey, boolean>.ordered();
   /** The classes in `typeTestPairs`, in classInfos order. */
-  typeTestClasses = new Map<ClassKey, ClassType>();
+  typeTestClasses = new Map<ClassKey, ClassType>.ordered();
   /** The classes some test reaches through a non-class operand. */
   typeTestOpenClasses = new Map<ClassKey, boolean>();
   /** Whether some test's operand can hold a fat pointer of any interface. */
@@ -2326,9 +2326,9 @@ export final class WasmModule {
   var fatPointerBaseStruct: WasmStruct | null = null;
   /** Each candidate class's `TypeInfo` global. */
   typeInfoGlobals = new Map<ClassKey, WasmGlobal>();
-  classMethodMap = new Map<ClassMethodKey, WasmFunction>();
-  staticMethodMap = new Map<ClassMethodKey, WasmFunction>();
-  classMethods = new Map<String, GrowableArray<WasmFunction>>();
+  classMethodMap = new Map<ClassMethodKey, WasmFunction>.ordered();
+  staticMethodMap = new Map<ClassMethodKey, WasmFunction>.ordered();
+  classMethods = new Map<String, GrowableArray<WasmFunction>>.ordered();
 
   methodMap(isStatic: boolean): HashMap<ClassMethodKey, WasmFunction> {
     return if (isStatic) this.staticMethodMap else this.classMethodMap;
@@ -2456,7 +2456,7 @@ export final class WasmModule {
     return null;
   }
 
-  mutableCapturedSymbols = new Set<SymbolId>();
+  mutableCapturedSymbols = new Set<SymbolId>.ordered();
   
   datas = new Array<ByteBuffer>();
   rawDatas = new Array<ByteBuffer>();
@@ -2669,7 +2669,7 @@ export final class WasmModule {
   var recordShapeCount = 0;
   
   cellStructs = new Map<CellKey, WasmStruct>();
-  closureStructs = new Map<ClosureKey, WasmStruct>();
+  closureStructs = new Map<ClosureKey, WasmStruct>.ordered();
   closureFunctions = new NodeMap<WasmFunction>();
   specializedClosures = new Map<ClosureSpecializationKey, WasmFunction>();
   functionValueWrappers = new Map<FunctionValueWrapperKey, WasmFunction>();
@@ -2689,7 +2689,7 @@ export final class WasmModule {
   genericFunctionModels = new Map<SymbolId, SemanticModel>();
   genericMethods = new Map<ClassMethodKey, MethodDefinition>();
   genericMethodModels = new Map<ClassMethodKey, SemanticModel>();
-  specializedFunctions = new Map<SpecializedFunctionKey, WasmFunction>();
+  specializedFunctions = new Map<SpecializedFunctionKey, WasmFunction>.ordered();
   
   functionAdaptationWrappers = new NodeMap<WasmFunction>();
   symbolNames = new Map<SymbolId, String>();
