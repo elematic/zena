@@ -21,7 +21,8 @@
 import {suite, test} from 'zena:test';
 import {equal, isFalse, isTrue} from 'zena:assert';
 import {Future} from 'zena:async';
-import {exists, isFile, listDir, readFile, stat, writeFile, writeFileBytes} from 'zena:fs';
+import {sha256Hex} from 'zena:crypto';
+import {exists, isFile, listDir, readFile, readFileBytes, stat, writeFile, writeFileBytes} from 'zena:fs';
 import {run} from 'zena:process';
 import {MAIN, Scratch, ZenaCommand, described, ensureDir, repoRoot, write} from './cli-support.zena';
 
@@ -269,6 +270,26 @@ export let tests = suite('zena: the compile cache', () => {
       if (freshEntry != null) {
         let (freshSha, _) = await parseEntry(freshEntry);
         isTrue(await isFile(`${blobsDir}/${freshSha}.wasm`), 'expected fresh prog blob to remain');
+      }
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test("a new cache directory takes the compiler's content hash from beside the module", async (ctx) => {
+    let scratch = await fixture('cache-compiler-hash');
+    try {
+      await runProgram(scratch);
+      // Reading and hashing the module takes about as long as compiling
+      // `prog.zena`, so a command with a cache directory of its own must
+      // not do it again.
+      let module = 'packages/cli/out/zena.wasm';
+      let memo = (await readFile(`${module}.sha256`)).split('\n');
+      isTrue(memo.length >= 2, `${module}.sha256 does not hold a stamp and a hash`);
+      equal(memo[1], sha256Hex(await readFileBytes(module)));
+      for (let entry in await listDir(scratch.at('cache/wasm_objects'))) {
+        isFalse(entry.name.startsWith('compiler_'),
+            `the cache directory holds its own hash of the compiler, ${entry.name}`);
       }
     } finally {
       await scratch.remove();

@@ -676,9 +676,45 @@ async function fileSha256(
   return digest;
 }
 
+/** The digest the memo file `path` holds for a file whose identity is `stamp`. */
+async function readDigestMemo(path: String, stamp: String): Future<String | null> {
+  try {
+    if (await isFile(path)) {
+      let lines = (await readFile(path)).split('\n');
+      if (lines.length >= 2 && lines[0] == stamp && lines[1].length == 64) {
+        return lines[1];
+      }
+    }
+  } catch (e) {
+    // An unreadable memo is no memo.
+  }
+  return null;
+}
+
+/** Writes the memo file `path`, and returns whether it could. */
+async function writeDigestMemo(path: String, stamp: String, digest: String): Future<boolean> {
+  try {
+    await ensureDir(dirname(path));
+    let tmp = `${path}.tmp-${uniqueToken()}`;
+    await writeFile(tmp, `${stamp}\n${digest}\n`);
+    await rename(tmp, path);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 /**
  * Content hash of the compiler module, memoized on disk by `(modified, size)`
  * so warm processes skip re-reading the multi-megabyte compiler binary.
+ *
+ * The memo is `<module>.sha256`, beside the module, so that every cache
+ * directory finds it: reading and hashing the module takes about as long
+ * as compiling a small program, and a command with a cache directory of
+ * its own, as each of this package's tests has, would pay that before its
+ * first compile. Where the module's directory cannot be written, such as
+ * an installation that is read-only, the memo is in `dir`, the cache
+ * directory, instead.
  */
 async function compilerContentHash(
   compilerPath: String,
@@ -697,30 +733,21 @@ async function compilerContentHash(
   } catch (e) {
     return 'missing';
   }
+  let besideModule = `${compilerPath}.sha256`;
   let pathTag = sha256HexOfString(compilerPath).sliceBytes(0, 16);
-  let diskMemo = `${dir}/compiler_${pathTag}.memo`;
-  try {
-    if (await isFile(diskMemo)) {
-      let lines = (await readFile(diskMemo)).split('\n');
-      if (lines.length >= 2 && lines[0] == stamp && lines[1].length == 64) {
-        if (memo != null) {
-          memo[memoKey] = lines[1];
-        }
-        return lines[1];
-      }
+  let inCache = `${dir}/compiler_${pathTag}.memo`;
+  let known = (await readDigestMemo(besideModule, stamp)) ?? (await readDigestMemo(inCache, stamp));
+  if (known != null) {
+    if (memo != null) {
+      memo[memoKey] = known;
     }
-  } catch (e) {
-    // Recompute on unreadable memo.
+    return known;
   }
   let digest = try { sha256Hex(await readFileBytes(compilerPath)) } catch (e) { 'missing' };
   if (digest != 'missing') {
-    try {
-      await ensureDir(dir);
-      let tmp = `${diskMemo}.tmp-${uniqueToken()}`;
-      await writeFile(tmp, `${stamp}\n${digest}\n`);
-      await rename(tmp, diskMemo);
-    } catch (e) {
-      // Disk memo is a warm-run optimization only.
+    // Either memo is a warm-run optimization only.
+    if (!(await writeDigestMemo(besideModule, stamp, digest))) {
+      await writeDigestMemo(inCache, stamp, digest);
     }
   }
   if (memo != null) {
@@ -1020,10 +1047,11 @@ export async function compilerFingerprint(
 
   let sb = new StringBuilder();
   sb.append(`runner-fp-v1\n${flagsKey}\n`);
-  try {
-    sb.append(`compiler:${sha256Hex(await readFileBytes(compilerPath))}\n`);
-  } catch (e) {
+  let compilerHash = await compilerContentHash(compilerPath, dir);
+  if (compilerHash == 'missing') {
     sb.append(`compiler-missing:${compilerPath}\n`);
+  } else {
+    sb.append(`compiler:${compilerHash}\n`);
   }
   for (let rel in stdlibFiles) {
     let full = `${stdlibRoot}/${rel}`;
