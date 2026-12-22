@@ -17,7 +17,7 @@ import {
 import { targetUsesJsStrings } from '../../targets.zena';
 import {
   ClassCodegenInfo, RecordDispatchInfo, WasmField, WasmFunction, WasmModule,
-  WasmSignature, WasmStruct, isValSubtype, recordShapeFieldName,
+  WasmSignature, WasmStruct, isValSubtype, messageNumberField, recordShapeFieldName,
 } from '../wasm-module.zena';
 import { TemplateAbandon } from './template.zena';
 import {
@@ -716,7 +716,9 @@ export function lowerCaseClassEq(cx: LoweringContext): IrBody {
   let otherC = cx.b.emit(IrOp.ref_cast, stVt, params[1], cx.b.internType(stVt));
   var acc = -1;
   for (let f in st.fields) {
-    if (f.name == null || (f.name as String) == "<vtable>") {
+    // An instance's number in a worker message is not part of its value.
+    if (f.name == null || (f.name as String) == "<vtable>" ||
+        (f.name as String) == messageNumberField) {
       continue;
     }
     let fieldRef = cx.b.addRef(new IrRefField(st, f.name as String));
@@ -769,7 +771,8 @@ export function lowerCaseClassHash(cx: LoweringContext): IrBody {
   let selfC = cx.b.emit(IrOp.ref_cast, stVt, params[0], cx.b.internType(stVt));
   var h = -1;
   for (let f in st.fields) {
-    if (f.name == null || (f.name as String) == "<vtable>") {
+    if (f.name == null || (f.name as String) == "<vtable>" ||
+        (f.name as String) == messageNumberField) {
       continue;
     }
     let fh = synthFieldHash(cx, st, f, selfC);

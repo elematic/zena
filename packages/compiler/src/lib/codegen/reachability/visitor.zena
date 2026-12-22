@@ -4,10 +4,12 @@ import {
   isExistentialRecord, isValueHashCodeCall, valueEqFields, valueEqKey, valueEqOperand, valueHashKey,
 } from '../value-equality.zena';
 import {
-  ElementsPart, NotBuiltPart, NullablePart, RecordPart, ScalarPart, TextPart, TuplePart,
-  messageCountFunction, messageFunctionType, messageKey, messageLibrary, messagePartOf,
-  messageReadStringFunction,
-  messageRecordFields, messageRoomFunction, messageTakeFunction, messageWriteStringFunction,
+  ElementsPart, NotBuiltPart, NullablePart, ObjectPart, RecordPart, ScalarPart, TextPart,
+  TuplePart, messageClassFieldTypes, messageCountFunction, messageDefineFunction,
+  messageEnterFunction, messageFunctionType, messageKey, messageLeaveFunction,
+  messageLibrary, messageObjectFunction, messageOpenFunction, messagePartOf,
+  messageReadStringFunction, messageRecordFields, messageRoomFunction,
+  messageTakeFunction, messageWriteStringFunction, messageWrongObjectFunction,
 } from '../message-codec.zena';
 import {
   Referrer, ReachabilityContext, TypeLowererInterface, ReachabilityVisitorInterface,
@@ -1415,8 +1417,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         throw new Error(
           `A worker message cannot hold ${what} yet: the compiler writes ` +
             "encoders for numbers, booleans, enums, strings, tuples, records " +
-            "without optional fields, arrays, and 'T | null' of these " +
-            "(docs/design/concurrency.md, stage 2)."
+            "without optional fields, arrays, final classes of the program, " +
+            "and 'T | null' of these (docs/design/concurrency.md, stage 2)."
         );
       }
       case ScalarPart: {
@@ -1494,6 +1496,28 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           this.queueStdlibFunction(messageLibrary, messageCountFunction);
         }
         this.noteMessageCodec(element, buffer, model, encodes);
+      }
+      case ObjectPart {classType}: {
+        if (!wasm.classesHoldMessageNumbers) {
+          throw new Error(
+            `a message of '${typeToString(classType)}' in a program whose ` +
+              'classes have no message numbers');
+        }
+        if (encodes) {
+          this.queueStdlibFunction(messageLibrary, messageEnterFunction);
+          this.queueStdlibFunction(messageLibrary, messageLeaveFunction);
+        } else {
+          this.queueStdlibFunction(messageLibrary, messageOpenFunction);
+          this.queueStdlibFunction(messageLibrary, messageObjectFunction);
+          this.queueStdlibFunction(messageLibrary, messageDefineFunction);
+          this.queueStdlibFunction(messageLibrary, messageWrongObjectFunction);
+          // A decoder makes the instance, as a `new` would.
+          this.pass.specializer.instantiateClassType(classType,
+              this.pass.getClassModel(classType));
+        }
+        for (let fieldType in messageClassFieldTypes(wasm, classType)) {
+          this.noteMessageCodec(fieldType, buffer, model, encodes);
+        }
       }
       case _: {}
     }

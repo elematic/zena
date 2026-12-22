@@ -6,7 +6,8 @@ import { Type, ClassType, InterfaceType, FunctionType, TypeParameterType, VoidTy
 import {
   Node, ClassDeclaration, FieldDefinition, MethodDefinition, hasEnsuresClause, hasTransparentDecorator, AccessorDeclaration, SetterInfo, VariableDeclaration, FunctionDeclaration, IdentifierPattern, Decorator, decoratorStringArg, Identifier, SymbolPropertyName, MemberExpression, TypeParameter, SealedVariant, InterfaceDeclaration, Expression, MixinDeclaration, BlockStatement, SuperInitializer, isSymbolFieldDeclaration,
 } from '../../ast.zena';
-import { WasmStruct, WasmField, WasmGlobal, WasmFunction, ClassCodegenInfo, isWasmConstGlobalInit, singletonClassOfConstNew } from '../wasm-module.zena';
+import { WasmStruct, WasmField, WasmGlobal, WasmFunction, ClassCodegenInfo, isWasmConstGlobalInit, messageNumberField, singletonClassOfConstNew } from '../wasm-module.zena';
+import { WellKnown, isWellKnown } from '../../well-known.zena';
 import {
   ValType, ValTypeVoid, ValTypeI32, ValTypeRefNull, ValTypeAnyRef, ValTypeRef, ValTypeStructRef, ValTypeFuncRef,
 } from '../wasm.zena';
@@ -2245,6 +2246,15 @@ export final class Specializer implements SpecializerInterface {
         }
         fields.push(wf);
       }
+    }
+    // The hidden field a worker message finds an instance by, after the
+    // root class's own fields, so that every subclass has it too
+    // (`WasmModule.classesHoldMessageNumbers`). A constructor gives it
+    // the default of its type, as it does any field without a value.
+    // `String` is written to a message as its text.
+    if (!hasPhysicalSuper && this.pass.wasm.classesHoldMessageNumbers &&
+        !isWellKnown(WellKnown.StringClass, ct.name, ct.sourcePath)) {
+      fields.push(new WasmField(messageNumberField, new ValTypeI32(), true));
     }
     for (let f in fields) {
       st.fields.push(f);

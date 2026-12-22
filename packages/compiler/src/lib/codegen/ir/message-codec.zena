@@ -15,23 +15,30 @@
  */
 import { CallExpression } from '../../ast.zena';
 import {
-  FunctionType, RecordType, TupleType, Type, isSignedNarrowIntType,
+  ClassType, FunctionType, RecordType, TupleType, Type, isSignedNarrowIntType,
 } from '../../types.zena';
+import { getClassKey } from '../codegen-utils.zena';
 import {
   ValType, ValTypeF32, ValTypeF64, ValTypeI16, ValTypeI32, ValTypeI64, ValTypeI8,
   ValTypeRef, isNullableAnyRef, isRefValType, refTargetOf,
 } from '../wasm.zena';
-import { WasmArray, WasmFunction, WasmStruct, asWasmArray } from '../wasm-module.zena';
+import {
+  WasmArray, WasmFunction, WasmStruct, asWasmArray, messageNumberField,
+} from '../wasm-module.zena';
 import { typeToValType } from '../type-mapping.zena';
 import {
-  ElementsPart, MessagePart, MessageScalar, NotBuiltPart, NullablePart, RecordPart,
-  ScalarPart, TextPart, TuplePart, messageCountFunction, messageFixedSize,
-  messageFunctionType, messageKey, messageLibrary, messagePartOf,
-  messageReadStringFunction, messageRecordFields,
-  messageRoomFunction, messageScalarSize, messageTakeFunction,
-  messageWriteStringFunction,
+  ElementsPart, MessagePart, MessageScalar, NotBuiltPart, NullablePart, ObjectPart,
+  RecordPart, ScalarPart, TextPart, TuplePart, messageClassFields,
+  messageCountFunction, messageDefineFunction, messageEnterFunction,
+  messageFixedSize, messageFunctionType, messageKey, messageLeaveFunction,
+  messageLibrary, messageObjectFunction, messageOpenFunction, messagePartOf,
+  messageReadStringFunction, messageRecordFields, messageRoomFunction,
+  messageScalarSize, messageTakeFunction, messageWriteStringFunction,
+  messageWrongObjectFunction,
 } from '../message-codec.zena';
-import { IrBody, IrOp, IrRefField, IrRefFunc, IrRefType } from './ir.zena';
+import {
+  IrBody, IrOp, IrRefField, IrRefFunc, IrRefGlobal, IrRefType,
+} from './ir.zena';
 import { lowerExpr } from './lowering.zena';
 import {
   LoweringContext, ZirUnsupported, noValues, oneValue, twoValues,
@@ -255,6 +262,97 @@ function encodeValue(cx: LoweringContext, t: Type, writer: i32, value: i32): voi
 }
 
 /**
+ * Writes `parts`, each a type and a value of it, one after the other. A
+ * run of parts whose sizes are fixed is one request for room.
+ */
+function encodeParts(cx: LoweringContext, writer: i32, parts: GrowableArray<(Type, i32)>) {
+  var next = 0;
+  while (next < parts.length) {
+    var total = 0;
+    var end = next;
+    while (end < parts.length) {
+      let (partType, _) = parts[end];
+      let size = messageFixedSize(cx.wasm, partType);
+      if (size < 0) {
+        break;
+      }
+      total += size;
+      end += 1;
+    }
+    if (end == next) {
+      let (partType, partValue) = parts[next];
+      encodeValue(cx, partType, writer, partValue);
+      next += 1;
+      continue;
+    }
+    let at = region(cx, true, writer, constant(cx, 1), total);
+    var offset = 0;
+    while (next < end) {
+      let (partType, partValue) = parts[next];
+      storeFixed(cx, partType, at, offset, partValue);
+      offset += messageFixedSize(cx.wasm, partType);
+      next += 1;
+    }
+  }
+}
+
+/** Calls the standard library's `name` with `values`; -1 when it returns nothing. */
+function callHelper(cx: LoweringContext, name: String, values: GrowableArray<i32>) {
+  let fn = helper(cx, name);
+  let sig = fn.signature;
+  if (sig.params.length != values.length) {
+    bail(cx, `message helper ${name} shape`);
+  }
+  let args = new GrowableArray<i32>();
+  var index = 0;
+  for (let value in values) {
+    args.push(cx.coerceTo(value, sig.params[index]));
+    index += 1;
+  }
+  return cx.b.callFunc(cx.b.addRef(new IrRefFunc(fn)), args,
+      if (sig.returns.length > 0) sig.returns[0] else null);
+}
+
+function classInfoOf(cx: LoweringContext, ct: ClassType) {
+  if (let (true, info) = cx.wasm.classInfos.get(getClassKey(ct))) {
+    return info;
+  }
+  bail(cx, 'message class not discovered');
+}
+
+/**
+ * Writes the instance `value` of the class `ct`: its number, when the
+ * message already has it, or else the mark of a new object and its
+ * fields. The instance's hidden field holds the number between the two
+ * (`WasmModule.classesHoldMessageNumbers`), and the writer checks it.
+ */
+function encodeObject(cx: LoweringContext, ct: ClassType, writer: i32, value: i32) {
+  let st = classInfoOf(cx, ct).structType;
+  if (st.fieldIndexByName(messageNumberField) < 0) {
+    bail(cx, 'message of a class without a message number');
+  }
+  let numberRef = cx.b.addRef(new IrRefField(st, messageNumberField));
+  let held = cx.b.emit(IrOp.struct_get, i32Type(), value, numberRef);
+  let number = callHelper(cx, messageEnterFunction, growable<i32>([writer, value, held]));
+  let known = cx.b.binary(IrOp.i32_lt_s, i32Type(), number, constant(cx, 0));
+  let newB = cx.b.newBlock();
+  let doneB = cx.b.newBlock();
+  cx.b.brIf(known, doneB, noValues(), newB, noValues());
+  cx.b.switchTo(newB);
+  cx.b.emitVoid(IrOp.struct_set, cx.b.pushExtra(twoValues(value, number)), numberRef);
+  let parts = new GrowableArray<(Type, i32)>();
+  for (let (name, fieldType) in messageClassFields(cx.wasm, ct, st)) {
+    let field = st.fields[st.fieldIndexByName(name)];
+    parts.push((fieldType, cx.b.emit(IrOp.struct_get, field.type, value,
+        cx.b.addRef(new IrRefField(st, name)))));
+  }
+  encodeParts(cx, writer, parts);
+  callHelper(cx, messageLeaveFunction, twoValues(writer, number));
+  cx.b.br(doneB, noValues());
+  cx.b.switchTo(doneB);
+}
+
+/**
  * A loop over `0..count`, whose body `each` gets the index. Leaves the
  * builder in the block after the loop.
  */
@@ -301,7 +399,9 @@ export function lowerMessageEncodeFunction(cx: LoweringContext): IrBody {
   let value = cx.b.blockParam(entry, sig.params[1]);
   cx.b.switchTo(entry);
   let part = messagePartOf(cx.wasm, t);
-  if (let ElementsPart {element} = part) {
+  if (let ObjectPart {classType} = part) {
+    encodeObject(cx, classType, writer, value);
+  } else if (let ElementsPart {element} = part) {
     let array = arrayOf(cx, sig.params[1]);
     let length = cx.b.emit(IrOp.array_len, i32Type(), value, -1);
     store(cx, IrOp.i32_store, region(cx, true, writer, constant(cx, 1), 4), length);
@@ -329,9 +429,7 @@ export function lowerMessageEncodeFunction(cx: LoweringContext): IrBody {
     if (size >= 0) {
       storeFixed(cx, t, region(cx, true, writer, constant(cx, 1), size), 0, value);
     } else {
-      for (let (partType, partValue) in partsOf(cx, part, value)) {
-        encodeValue(cx, partType, writer, partValue);
-      }
+      encodeParts(cx, writer, partsOf(cx, part, value));
     }
   }
   cx.b.retVoid();
@@ -489,6 +587,10 @@ export function lowerMessageDecodeFunction(cx: LoweringContext): IrBody {
   let reader = cx.b.blockParam(entry, sig.params[0]);
   cx.b.switchTo(entry);
   let part = messagePartOf(cx.wasm, t);
+  if (let ObjectPart {classType} = part) {
+    decodeObject(cx, classType, reader, sig.returns[0]);
+    return cx.b.finish();
+  }
   var result = -1;
   if (let ElementsPart {element} = part) {
     result = decodeElements(cx, element, reader, sig.returns[0]);
@@ -497,11 +599,135 @@ export function lowerMessageDecodeFunction(cx: LoweringContext): IrBody {
     if (size >= 0) {
       result = loadFixed(cx, t, region(cx, false, reader, constant(cx, 1), size), 0);
     } else {
-      result = buildFrom(cx, t, (partType) => decodeValue(cx, partType, reader));
+      let types = new GrowableArray<Type>();
+      match (part) {
+        case TuplePart {tuple}: {
+          for (let element in tuple.elementTypes) {
+            types.push(element);
+          }
+        }
+        case RecordPart {record}: {
+          for (let (_, fieldType) in messageRecordFields(record)) {
+            types.push(fieldType);
+          }
+        }
+        case _: {
+          bail(cx, 'message decoder of a type without parts');
+        }
+      }
+      let values = decodeParts(cx, reader, types);
+      var next = 0;
+      result = buildFrom(cx, t, (_) => {
+        next += 1;
+        return values[next - 1];
+      });
     }
   }
   cx.b.ret(cx.coerceTo(result, sig.returns[0]));
   return cx.b.finish();
+}
+
+/**
+ * Reads values of `types`, one after the other. A run of types whose
+ * sizes are fixed is one request for their bytes.
+ */
+function decodeParts(cx: LoweringContext, reader: i32, types: GrowableArray<Type>) {
+  let values = new GrowableArray<i32>();
+  var next = 0;
+  while (next < types.length) {
+    var total = 0;
+    var end = next;
+    while (end < types.length) {
+      let size = messageFixedSize(cx.wasm, types[end]);
+      if (size < 0) {
+        break;
+      }
+      total += size;
+      end += 1;
+    }
+    if (end == next) {
+      values.push(decodeValue(cx, types[next], reader));
+      next += 1;
+      continue;
+    }
+    let at = region(cx, false, reader, constant(cx, 1), total);
+    var offset = 0;
+    while (next < end) {
+      values.push(loadFixed(cx, types[next], at, offset));
+      offset += messageFixedSize(cx.wasm, types[next]);
+      next += 1;
+    }
+  }
+  return values;
+}
+
+/**
+ * The rest of the decoder of the class `ct`, which returns from every
+ * path: an object the message already gave, or a new one made from the
+ * fields that follow. The new object is made with all of its fields, as
+ * a constructor makes it, and no constructor runs
+ * (docs/design/concurrency.md, "What a copy skips").
+ */
+function decodeObject(cx: LoweringContext, ct: ClassType, reader: i32, resultVt: ValType): void {
+  let info = classInfoOf(cx, ct);
+  let st = info.structType;
+  let stVt = new ValTypeRef(st) as ValType;
+  let tag = callHelper(cx, messageOpenFunction, oneValue(reader));
+  let isNew = cx.b.binary(IrOp.i32_lt_s, i32Type(), tag, constant(cx, 0));
+  let newB = cx.b.newBlock();
+  let knownB = cx.b.newBlock();
+  cx.b.brIf(isNew, newB, noValues(), knownB, noValues());
+
+  cx.b.switchTo(knownB);
+  let found = callHelper(cx, messageObjectFunction, twoValues(reader, tag));
+  let fits = cx.b.emit(IrOp.ref_test, i32Type(), found, cx.b.internType(stVt));
+  let castB = cx.b.newBlock();
+  let wrongB = cx.b.newBlock();
+  cx.b.brIf(fits, castB, noValues(), wrongB, noValues());
+  cx.b.switchTo(wrongB);
+  callHelper(cx, messageWrongObjectFunction, new GrowableArray<i32>());
+  cx.b.unreachable();
+  cx.b.switchTo(castB);
+  let known = cx.b.emit(IrOp.ref_cast, stVt, found, cx.b.internType(stVt));
+  cx.b.ret(cx.coerceTo(known, resultVt));
+
+  cx.b.switchTo(newB);
+  let names = new GrowableArray<String>();
+  let types = new GrowableArray<Type>();
+  for (let (name, fieldType) in messageClassFields(cx.wasm, ct, st)) {
+    names.push(name);
+    types.push(fieldType);
+  }
+  let values = decodeParts(cx, reader, types);
+  let args = new GrowableArray<i32>();
+  var read = 0;
+  for (let field in st.fields) {
+    let name = field.name ?? '';
+    if (name == '<vtable>') {
+      let vtableGlobal = info.vtableGlobal;
+      if (vtableGlobal != null) {
+        let vtable = cx.b.emit(IrOp.global_get, vtableGlobal.type, -1,
+            cx.b.addRef(new IrRefGlobal(vtableGlobal)));
+        args.push(cx.conformToSlot(vtable, field.type, 'vtable field type'));
+      } else {
+        args.push(cx.b.emit(IrOp.ref_null, field.type, -1, -1));
+      }
+    } else if (read < names.length && names[read] == name) {
+      args.push(cx.conformToSlot(values[read], field.type, 'message field type'));
+      read += 1;
+    } else if (field.type is ValTypeI32) {
+      // The message number, which a new object does not have yet.
+      args.push(constant(cx, 0));
+    } else {
+      bail(cx, `message decoder field ${name}`);
+    }
+  }
+  let made = cx.b.emit(IrOp.struct_new, stVt, cx.b.pushArgList(args),
+      cx.b.addRef(new IrRefType(st)));
+  cx.exactValues.add(made);
+  let number = cx.b.binary(IrOp.i32_sub, i32Type(), constant(cx, -1), tag);
+  callHelper(cx, messageDefineFunction, growable<i32>([reader, number, made]));
+  cx.b.ret(cx.coerceTo(made, resultVt));
 }
 
 /** Reads an array of `element`s into a new array of type `resultVt`. */

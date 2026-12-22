@@ -1,6 +1,5 @@
-// Writes a class to a message. A final class of numbers is Sendable,
-// and the compiler does not write an encoder for a class yet.
-import { MessageWriter, encode } from 'zena:worker';
+// Writes and reads a final class, beside a class that is in no message.
+import { MessageReader, MessageWriter, decode, encode } from 'zena:worker';
 
 final class Point {
   x: i32;
@@ -8,8 +7,24 @@ final class Point {
   new(this.x, this.y);
 }
 
+final class Size {
+  width: i32;
+  height: i32;
+  new(this.width, this.height);
+}
+
+function area(size: Size) {
+  return size.width * size.height;
+}
+
 export function main(): i32 {
   using writer = new MessageWriter();
   encode(writer, new Point(1, 2));
-  return writer.length;
+  using reader = new MessageReader();
+  var total = writer.length + area(new Size(3, 4));
+  if (reader.remaining > 0) {
+    let point = decode<Point>(reader);
+    total += point.x + point.y;
+  }
+  return total;
 }
