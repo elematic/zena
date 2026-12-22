@@ -297,12 +297,12 @@ message.
 The standard library wraps this as `zena:worker`:
 
 ```zena
-import {functionId, spawnWorker, ByteReceiver, ByteSender} from 'zena:worker';
+import {spawnWorker, ByteReceiver, ByteSender} from 'zena:worker';
 
 export async function main(): Future<i32> {
   // Makes two channels and starts the worker with one end of each.
   // `worker` keeps the other two ends.
-  using worker = spawnWorker(functionId(shout));
+  using worker = spawnWorker(shout);
   await worker.send(request); // request: FixedArray<u8>
   // `receive` gives (true, bytes), or (false, _) once the channel closed.
   if (let (true, reply) = await worker.receive()) {
@@ -330,22 +330,21 @@ Stage 3 adds a request to stop.
 
 #### How a function reference reaches the worker
 
-`functionId(shout)` names the function, and the compiler checks the
-name and the function's type as it does for any call. A name in a
+`spawnWorker(shout)` names the function, and the compiler checks the
+name and the function's type as it does for any argument. A name in a
 string would be checked by nobody until a worker failed to start.
 
 A reference to a function is an object in the parent's heap, so the
-reference itself cannot cross. `functionId` gives a number instead,
-which the compiler picks for the function. The parent sends the number,
-and the worker looks the function up in a table that the compiler built
-into the program. Parent and worker are the same program, so they have
-the same table.
+reference itself cannot cross. What crosses is the function's id: a
+number that the compiler picks for the function. The parent sends the
+number, and the worker looks the function up in a table that the
+compiler built into the program. Parent and worker are the same
+program, so they have the same table.
 
 ```zena
 // In zena:worker:
 export opaque type FunctionId<F> = i32;
 export declare function functionId<F>(f: F): FunctionId<F>;
-export function functionIdFromNumber<F>(number: i32): FunctionId<F>;
 export declare function functionOf<F>(id: FunctionId<F>): F;
 
 export function spawnWorker(
@@ -357,39 +356,60 @@ export function spawnWorker(
 `WorkerEntry` is the type of `shout`:
 `(input: Own<ByteReceiver>, output: Own<ByteSender>) => Future<void>`.
 
-When the program runs, a `FunctionId<F>` is the number and nothing
-else. `F`, the function's type, exists for the checker, so
-`spawnWorker` cannot be given the id of a function with other
-parameters. `id as i32` is the number to send, `functionIdFromNumber`
-makes an id from a number that arrived, and `functionOf` gives the
-function to call. `functionOf` traps when the number is not the id of a
-function of type `F`. The type is `opaque`, which means that only
-`zena:worker` can make a value of it: a program gets an id from
-`functionId` or `functionIdFromNumber`, and not by casting a number.
-
-`functionId` and `functionOf` are declared without a body because the
-compiler writes their code at each call. For `functionId(shout)` that
-code is the number of `shout`, so the argument has to be the name of a
-top-level function. The compiler cannot tell which function a variable
-holds:
+`spawnWorker` takes an id, and the `shout` in `spawnWorker(shout)` is a
+function. One rule joins the two: the name of a top-level function,
+written as the argument for a parameter of type `FunctionId<F>`, becomes
+the function's id. The compiler does this at the call, because that is
+where it can see which function is named. A `spawnWorker` that took the
+function itself, as `entry: WorkerEntry`, could not find the id in its
+own body: there `entry` is a variable, and the compiler cannot tell
+which function a variable holds. Nor could it look the number up when
+the program runs. A function value does not hold its number, each
+reference to a function makes a new object, and WebAssembly cannot
+compare two function references.
+[Alternatives considered](#alternatives-considered) says what a
+run-time lookup would take.
 
 ```zena
-spawnWorker(functionId(shout)); // a top-level function, named here
+spawnWorker(shout); // a top-level function, named as the argument
 
 let entry: WorkerEntry = if (loud) shout else whisper;
-spawnWorker(functionId(entry)); // error: 'entry' is a variable
+spawnWorker(entry); // error: 'entry' is a variable
 
 let chosen = if (loud) functionId(shout) else functionId(whisper);
 spawnWorker(chosen); // accepted: an id is an ordinary value
 ```
 
-The conversion is a call, and the compiler does not do it by itself
-where `spawnWorker` expects an id. A reference to a function then
-always means the function value, wherever it is written.
+Only an argument of a call or of `new` is converted. Anywhere else a
+function's name is the function value, as it is in the rest of the
+language: `let id: FunctionId<WorkerEntry> = shout` is a type error.
+`functionId(shout)` gives the id in those places. Its argument has to
+be a name too, because the compiler has to see which function is named.
+A generic function and a function declared without a body have no id.
+Neither has an arrow function: stage 4 has a type of its own for a
+closure that crosses. The function's type has to be `F` itself, and not
+a type that is only assignable to `F`, because `functionOf<F>` gives
+back only a function whose type is `F`.
 
-A top-level function gets a number only if some `functionId` call that
-the program can reach names it, so a program that calls none has no
-table.
+When the program runs, a `FunctionId<F>` is the number and nothing
+else. `F`, the function's type, exists for the checker, so
+`spawnWorker` cannot be given the id of a function with other
+parameters. `functionOf` gives the function to call, and `id as i32`
+gives the number.
+
+A program cannot make an id from a number. The type is `opaque`, which
+means that only `zena:worker` can make a value of it. `zena:worker` has
+a function that makes an id from a number, for the number the host
+hands a new worker, and does not export it. So every id a program holds
+was made from the name of a function of type `F`, and `spawnWorker`
+cannot be passed a number that names no function, or a function of
+another type.
+
+`functionId` and `functionOf` are declared without a body because the
+compiler writes their code at each call.
+
+A top-level function gets a number only if code that the program can
+reach takes its id, so a program that takes none has no table.
 
 The host never calls `shout` itself. In the new instance it calls one
 function of `zena:worker`, which the compiler exports as `zena-worker`
@@ -402,12 +422,13 @@ A number in the table does what the name of an export does: it names a
 function to code outside the instance. The program could export each
 entry function instead, and the host could call that export. For a
 worker of the same program that saves nothing, costs something, and
-leaves a case out. It saves nothing because the compiler would still
-have to turn `functionId(shout)` into the export's name at that call.
-It costs an entry in the component's interface for every entry function,
-where other programs and tools see it. And it leaves out the closures
-that stage 4 sends: a closure is not a declaration, and every closure
-that crosses would need an export of its own. An export is the right
+does not replace the table. It saves nothing because the compiler would
+still have to turn the `shout` of `spawnWorker(shout)` into the export's
+name at that call. It costs an entry in the component's interface for
+every entry function, where other programs and tools see it. And the
+table is needed anyway for the closures that stage 4 sends: a closure is
+not a declaration with a name to export, and the worker that runs one
+finds its code by number. An export is the right
 way to name code in a component that is built separately, and an
 extension's functions are named that way
 ([runtime-components.md](./components/runtime-components.md)).
@@ -453,7 +474,7 @@ encoders. Channels get a type parameter, and an entry's parameters say
 what the worker receives and sends:
 
 ```zena
-import {functionId, spawn, Receiver, Sender} from 'zena:worker';
+import {spawn, Receiver, Sender} from 'zena:worker';
 
 class FileHash(path: String, digest: FixedArray<u8>)
 
@@ -467,7 +488,7 @@ async function hashFiles(
 }
 
 export async function main(): Future<i32> {
-  using worker = spawn(functionId(hashFiles)); // Own<Worker<String, FileHash>>
+  using worker = spawn(hashFiles); // Own<Worker<String, FileHash>>
   await worker.send('README.md');
   worker.close(); // no more paths: the worker's loop ends
   for await (let hash in worker) {
@@ -478,12 +499,21 @@ export async function main(): Future<i32> {
 }
 ```
 
-`spawn` takes a function id, as stage 1's `spawnWorker` does, and the
-number reaches the worker the same way. The function's two parameters
+`spawn` takes a function id, as stage 1's `spawnWorker` does, so
+`hashFiles` becomes its id at the call. The function's two parameters
 say what the worker receives and what it sends: here a receiver of
 `String` and a sender of `FileHash`. `FileHash` is a class the program
 wrote, and a value of it arrives in the parent as a `FileHash`, with its
 methods.
+
+The worker has to wrap its two byte channel ends as a `Receiver<String>`
+and a `Sender<FileHash>` before it calls `hashFiles`. `zena-worker`
+serves every worker of the program, so it does not know those types.
+`spawn<In, Out>` therefore starts the worker at a function of
+`zena:worker` that is specialized for `In` and `Out`, and sends the id
+of `hashFiles` as the first message. That function wraps the two ends
+and calls `hashFiles`. It needs one thing stage 1 does not have: an id
+for a specialization of a generic function.
 
 A `FunctionId<F>` is itself a Sendable value (the list is below): its
 number is what crosses, so a message can name a function for the
@@ -659,15 +689,16 @@ has a simpler shape: call a function somewhere else and await its result.
 using pool = WorkerPool.create(parallelism()); // one worker per core
 
 // A top-level function, called once for each path.
-let hashes = await pool.map(paths, sendable(hashFile));
+let hashes = await pool.map(paths, hashFile);
 
 // A closure. `path` and `limit` are copied to the worker that runs it.
 let limit = 4096;
-let size = await pool.run(sendable(() => countLinesOver(path, limit)));
+let size = await pool.run(() => countLinesOver(path, limit));
 ```
 
-`sendable` marks the function that crosses. It is described under
-[Closures that cross](#closures-that-cross).
+The function that `map` or `run` is given crosses to a worker.
+[Closures that cross](#closures-that-cross) says which functions can be
+passed to them.
 
 `pool.run` returns a `Future`. If the function throws, awaiting the
 future throws a copy of the error, made by the rules of stage 2. If the
@@ -717,37 +748,31 @@ values. The rules, checked where the closure is written:
 The compiler already computes a closure's captures
 ([capture.zena](../../packages/compiler/src/lib/analysis/capture.zena)).
 
-The closure is marked where it is written, by a call:
-`sendable(() => countLinesOver(path, limit))`. `sendable` is to a
-closure what stage 1's `functionId` is to a function's name: the
-compiler writes the code for the call. It checks the closure against
-these rules at that call, and gives the closure's code a number in the
-table of stage 1. The call's value is a `SendableFunction<F>`, where
-`F` is the closure's type. It holds the number and the captured values.
-The parameters of `run` and `map`, and of stage 5's `serve`, have that
-type.
+A closure is converted where it is written, as a function's name is in
+stage 1. `zena:worker` gets a second type for this,
+`SendableFunction<F>`, where `F` is the function's type. A value of it
+holds a number and the captured values. The number is the place of the
+closure's code in the table that function ids use. The parameters of
+`run` and `map`, and of stage 5's `serve`, have this type, and a
+closure written as the argument for such a parameter is checked against
+the rules above and converted at that call.
 
-The argument of `sendable` has to be a closure written there, or the
-name of a top-level function. A top-level function captures nothing, so
-`sendable(hashFile)` holds the number that `functionId(hashFile)` gives
-and no values. A closure that was first stored in a variable is an
-ordinary closure value, whose captures the compiler can no longer see,
-so `let f = () => …; pool.run(sendable(f))` is an error.
+A function passed for such a parameter has to be a closure written as
+the argument, or the name of a top-level function. A top-level function
+captures nothing, so `pool.map(paths, hashFile)` passes the number of
+`hashFile` and no values. A closure that was first stored in a variable
+is an ordinary closure value, whose captures the compiler can no longer
+see, so `let f = () => …; pool.run(f)` is an error. A value that is
+already a `SendableFunction<F>` can be passed on, as an id can in stage
+1, so a function with such a parameter can hand its argument to `run`.
 
 A `SendableFunction<F>` is not a Sendable type, and neither is an
-ordinary closure. The argument of `run`, `map` or `serve` stays the
-one place a closure crosses.
+ordinary closure: neither can be put in a message or captured by a
+closure that crosses. `run`, `map` and `serve` send the number and the
+captured values themselves, so their arguments stay the one place a
+closure crosses.
 
-The other way to mark the closure is by the type of the parameter. A
-closure written as the argument of `run` would be checked and converted
-with no call around it, because the parameter's type says so. That is
-what [isolated-functions.md](./isolated-functions.md) proposes, with a
-type `Isolated<Target, Fn>` whose `Target` names where the function
-runs. It is shorter at each call. It also makes an expression mean
-something else because of where it stands, which is why stage 1's
-`functionId` is a call. This is [decision 11](#decisions).
-
-The three rules leave two more things to decide:
+The capture rules leave two more things to decide:
 
 - **A write through a captured value.** Suppose the closure captures
   `let results = new HashMap<String, Hash>()` and sets `results[path]`.
@@ -780,7 +805,7 @@ interface Index extends Remote {
 class TrigramIndex implements Index { … }
 
 // Starts a worker, constructs the object there, returns a handle to it.
-using index = await serve<Index>(sendable(() => new TrigramIndex()));
+using index = await serve<Index>(() => new TrigramIndex());
 
 await index.add('README.md', text);
 let hits = await index.search('worker');
@@ -1140,7 +1165,7 @@ stage it needs.
 
 ## Implementation order
 
-1. In the compiler, `functionId` for a top-level function, the table of
+1. In the compiler, function ids for top-level functions, the table of
    function numbers, and the export every worker starts at. The `channels` and `workers` host
    interfaces on wasmtime, and `zena:worker` over them, with byte
    messages. The echo and Mandelbrot workloads, with their
@@ -1167,19 +1192,17 @@ needs stage 4.
 Each row is a choice that is still open. The first option is the
 recommendation.
 
-| #   | Question                                            | Options                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| --- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | What code a worker runs                             | **A second instance of the program.** One build, and types agree by construction. / A module emitted per entry from the start: smaller, which matters in browsers, and nothing works until the compiler can do it (stage 8 adds it later). / A separately compiled program: that is an extension.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| 2   | How a type becomes Sendable                         | **Inferred for `final`, sealed and case classes and records; declared for extendable classes and interfaces.** / Always declared: every data class says so. / Always inferred from the whole program: errors appear far from their cause.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| 3   | Whether a message keeps object identity             | **Yes, for every class instance, with a per-class opt-out if it measures slow.** Needed for a symbol that points at a node. / Trees only: simpler and faster, and a cycle is an error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| 4   | What the compiler rejects in a closure that crosses | **A captured `var` and a write through a captured value; module variables are allowed.** / Also any use of a module variable: rules out per-worker caches. / Only non-Sendable captures: lost writes compile.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| 5   | Which interfaces get handles                        | **Interfaces that extend `Remote`.** The declaration says the object stays where it is. / Any interface whose methods all return futures: less to write, and whether a value is copied or referenced follows from a rule the reader has to know.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| 6   | Ending a worker that never awaits                   | **An option at spawn and on a pool, off by default, and an error at spawn on a host that cannot interrupt.** On wasmtime, code that can be interrupted checks a counter in every loop, which slows it, and the program is compiled a second time with those checks. / Always on. / Never: such a worker runs until `main` returns.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| 7   | What compiler workers exchange first                | **A library's `.zir` bytes: a worker checks and lowers a library and sends back its open ZIR and outline.** One format for the cache and for workers, and byte messages are enough; it waits for open ZIR that is lowered before reachability. / Each worker runs today's compiler through reachability and takes a range of functions to lower and emit: possible now, shows how the per-function work scales, and is thrown away afterwards. / The parent runs reachability and sends what it decided to every worker as a frozen value: needs stages 2 and 7.                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| 8   | Names                                               | **`zena:worker`, `Sendable`, `Remote`, `Frozen<T>`.** [isolated-functions.md](./isolated-functions.md) already uses `Sendable` and `Frozen<T>`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| 9   | What a channel is at the host boundary              | **A queue the host holds, with async `send` and `receive` on its ends.** Many senders, many receivers, and ends that move inside messages. / The same queue, with a receiver's messages read as a `stream<list<u8>>`: one read can take several messages; to be measured in stage 1. / A WIT stream as the channel: one writer and one reader, no buffer, and only the readable end can be passed on.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| 10  | How a program names the function a worker starts at | **`functionId(shout)`: a call the compiler handles, which gives the number it picked for the function, typed `FunctionId<F>`.** The name and type are checked like any call, and a reader sees where a function becomes a number. / No call: the compiler turns a function into its number where it is named as the argument for a parameter of a special type (`Isolated<Target, F>`). Shorter, and a plain reference then means something else because of where it stands. / An export per entry function, which the host calls by name: the compiler does the same work to turn the reference into the name, every entry function is in the component's interface, and the closures of stage 4 would each need an export. / The name of an export as a string: needs no compiler change, and a wrong name fails when the worker starts. / A name as a string, which the worker looks up in a registry that the program's own code fills when it starts: the same failure, and the registry is one more thing to keep in step with the code. |
-| 11  | How a closure that crosses is marked                | **A call around it, `sendable(() => …)`, which gives a `SendableFunction<F>`.** A function is marked the same way in stage 1, and a reader sees which closures the capture rules apply to. / The type of the parameter the closure is an argument for (`Isolated<Target, Fn>`): `pool.run(() => …)` with nothing around the closure, which is checked and converted because of where it stands.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| #   | Question                                            | Options                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| --- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | What code a worker runs                             | **A second instance of the program.** One build, and types agree by construction. / A module emitted per entry from the start: smaller, which matters in browsers, and nothing works until the compiler can do it (stage 8 adds it later). / A separately compiled program: that is an extension.                                                                                                                                                                                                                                                                |
+| 2   | How a type becomes Sendable                         | **Inferred for `final`, sealed and case classes and records; declared for extendable classes and interfaces.** / Always declared: every data class says so. / Always inferred from the whole program: errors appear far from their cause.                                                                                                                                                                                                                                                                                                                        |
+| 3   | Whether a message keeps object identity             | **Yes, for every class instance, with a per-class opt-out if it measures slow.** Needed for a symbol that points at a node. / Trees only: simpler and faster, and a cycle is an error.                                                                                                                                                                                                                                                                                                                                                                           |
+| 4   | What the compiler rejects in a closure that crosses | **A captured `var` and a write through a captured value; module variables are allowed.** / Also any use of a module variable: rules out per-worker caches. / Only non-Sendable captures: lost writes compile.                                                                                                                                                                                                                                                                                                                                                    |
+| 5   | Which interfaces get handles                        | **Interfaces that extend `Remote`.** The declaration says the object stays where it is. / Any interface whose methods all return futures: less to write, and whether a value is copied or referenced follows from a rule the reader has to know.                                                                                                                                                                                                                                                                                                                 |
+| 6   | Ending a worker that never awaits                   | **An option at spawn and on a pool, off by default, and an error at spawn on a host that cannot interrupt.** On wasmtime, code that can be interrupted checks a counter in every loop, which slows it, and the program is compiled a second time with those checks. / Always on. / Never: such a worker runs until `main` returns.                                                                                                                                                                                                                               |
+| 7   | What compiler workers exchange first                | **A library's `.zir` bytes: a worker checks and lowers a library and sends back its open ZIR and outline.** One format for the cache and for workers, and byte messages are enough; it waits for open ZIR that is lowered before reachability. / Each worker runs today's compiler through reachability and takes a range of functions to lower and emit: possible now, shows how the per-function work scales, and is thrown away afterwards. / The parent runs reachability and sends what it decided to every worker as a frozen value: needs stages 2 and 7. |
+| 8   | Names                                               | **`zena:worker`, `Sendable`, `Remote`, `Frozen<T>`.** [isolated-functions.md](./isolated-functions.md) already uses `Sendable` and `Frozen<T>`.                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| 9   | What a channel is at the host boundary              | **A queue the host holds, with async `send` and `receive` on its ends.** Many senders, many receivers, and ends that move inside messages. / The same queue, with a receiver's messages read as a `stream<list<u8>>`: one read can take several messages; to be measured in stage 1. / A WIT stream as the channel: one writer and one reader, no buffer, and only the readable end can be passed on.                                                                                                                                                            |
 
 ## Alternatives considered
 
@@ -1201,17 +1224,37 @@ checks the name until a worker fails to start, and it works only for
 exported functions of the entry library, not for a function of a
 package or for a closure.
 
-**A function that becomes an id where an id is expected.**
-`spawnWorker(shout)`, with a parameter type that makes the compiler
-turn a function named there into its number, is the shape
-[isolated-functions.md](./isolated-functions.md) proposes, with the
-type `Isolated<Target, F>`. `spawnWorker(shout)` looks like a call that
-is passed a function value and is not one:
-`let f = shout; spawnWorker(f)` is an error. With `functionId(shout)`
-the rule that the argument is a name belongs to one function, whose
-only purpose is to give the number. `Target`, the type's first
-parameter, says where the function runs, and no part of this design
-uses it.
+**A call around every function that crosses.**
+`spawnWorker(functionId(shout))`, and `pool.run(sendable(() => …))`
+for a closure, with no conversion at the argument. A function's name
+would then mean the function value in every place. Each call that
+starts a worker would be longer by a wrapper that tells a reader nothing
+the parameter's type does not. So the conversion is at the argument, and
+`functionId` is kept for an id that a variable holds.
+
+**The id found when the program runs.** `spawnWorker` would be an
+ordinary function that takes the function value, `entry: WorkerEntry`,
+and reads the number out of it. Every value made from a top-level
+function would have to hold its number, which no function value does
+today. A variable could then be passed. So could a closure, which has
+no number, and that mistake would show when the program runs and not
+when it is compiled. And what a closure captures can only be checked
+where the closure is written, so stage 4 would need the rule at the
+argument anyway.
+
+**An export for each function a worker starts at**, which the host
+calls by name.
+[How a function reference reaches the worker](#how-a-function-reference-reaches-the-worker)
+says why a number in a table is used for a worker of the same program.
+
+**A conversion wherever the type is expected, with a target in the
+type.** [isolated-functions.md](./isolated-functions.md) proposes a
+type `Isolated<Target, F>`, to which a function or a closure converts
+in any place that expects one, an annotated `let` included.
+`Target` says where the function runs: in a worker, in a shader, in the
+style engine of a window. Here only an argument is
+converted, so that a function's name keeps its meaning everywhere else,
+and no part of this design uses `Target`.
 
 **Processes.** `zena:process` can start `zena` again and talk over
 pipes. A worker in the same process starts from a module that is already
