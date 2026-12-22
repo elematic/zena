@@ -42,7 +42,7 @@ be applied to any class implementing `Iterable<T>`.
   multi-value returns instead of `Option<T>` for maximum performance (matching
   `Map.get()`).
 - **`filter(predicate: (T) => boolean): Iterable<T>`**:
-  Returns a lazy `FilteredIterable<T>` backed by a generator that yields only
+  Returns a lazy `FilteredIterable<T>`, a class whose iterator yields only
   matching elements.
 
 ### Intentional Omissions

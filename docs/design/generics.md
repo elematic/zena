@@ -187,16 +187,22 @@ printItems(strings); // ✅ Allowed! ArrayList<String> -> List<String> -> List<O
 
 ## Constraints
 
-We may need to constrain generic types (e.g., `T extends SomeClass`).
+A type parameter can have a bound: `T extends SomeClass`,
+`K extends Hashable`. The checker rejects a type argument that does not
+satisfy it.
 
-- _Initial Scope_: Unconstrained generics.
-- **Row bounds** (proposed): [row-types.md](row-types.md) adds
+- **Row bounds** (implemented): [row-types.md](row-types.md) adds
   `R extends record` and `R extends tuple`, letting a type parameter range
   over record/tuple shapes and appear in type-level spreads
   (`{ id: string, ...R }`). Row-generic functions monomorphize per
   instantiated row, exactly like ordinary type arguments — the same
   compilation strategy this document specifies, applied to shapes.
-- **Member-level `where` bounds** (proposed): a method may constrain the
+- **Conditional members** (implemented): a `when (T extends X) { … }`
+  block in a generic class holds members, and optionally an `implements`
+  clause, that exist only when the type argument satisfies the bound.
+  Design: [conditional-conformance.md](conditional-conformance.md).
+- **Member-level `where` bounds** (proposed earlier, not built; #1843
+  decides whether `when` blocks replace them): a method may constrain the
   _class's_ type parameter — `sortedBy(): Array<T> where T extends
 Comparable` — making the member exist only for conforming
   instantiations, with the error at the call site. Zena's replacement

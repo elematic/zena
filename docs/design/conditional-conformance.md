@@ -2,7 +2,7 @@
 
 ## Status
 
-- **Status**: Proposed
+- **Status**: Implemented, for methods and accessors of generic classes
 - **Date**: 2026-12-03
 
 ## Overview

@@ -508,8 +508,7 @@ that live as long as the program does, and the test runners keep the processes
 and runs they start in arrays, waited on before they exit. `result` and `option`
 payloads stay `Own`. A `result` is a tuple, which holds an owner as an affine
 value: a pattern moves it out, and an index read borrows it (#495). `Some<T>` is
-a class, and reading the owner out of one moves it (#379 records the gap this
-leaves open: a second read mints a second owner).
+a class, and reading the owner out of one moves it.
 
 Lowering an own parameter is `disown`, which the handle table needs anyway
 (§"`disown`/`adopt` are the handle-table transitions"): the wrapper's binding
@@ -524,11 +523,11 @@ All standard library WASI and host interfaces (`zena:host/process`,
 `wasi:sockets/types`), `wasm:js/*`, and all user-defined WIT packages render as
 `resource class`es.
 
-Three checker gaps found while probing the shapes those migrations
-need, each with a repro under `tests/language/execution/ownership/`
-marked `@skip` until fixed: a consuming method that neither moves nor
-disposes its receiver leaks it (#378), reading an owner out of a
-generic class's field twice mints two owners (#379), and a compound
+Probing the shapes those migrations need found three checker gaps. Two
+are fixed: a consuming method that neither moved nor disposed its
+receiver leaked it (#378), and reading an owner out of a generic class's
+field twice minted two owners (#379). One remains, with a repro under
+`tests/language/execution/ownership/` marked `@skip`: a compound
 assignment whose right side consumes a receiver is reported as a use
 after move (#380). An `Unmanaged<R>` does not coerce to `Borrow<R>`
 (`semantics/ownership/unmanaged-is-not-a-borrow.zena`), so a function

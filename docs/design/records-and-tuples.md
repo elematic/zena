@@ -780,14 +780,15 @@ Records behave like interfaces in terms of subtyping rules, but maintain their i
 
 ### Phase 7: Argument Explosion (Multi-value optimization)
 
-> **Revision note:** the implementation design for the parameter half
-> is [argument-explosion.md](argument-explosion.md).
+> **Revision note:** both halves are implemented, as designed in
+> [argument-explosion.md](argument-explosion.md). The cases that still
+> build a record are #374.
 
-- [ ] **Argument Explosion**:
+- [x] **Argument Explosion**:
   - Detect functions accepting records with known shapes.
   - Rewrite function signature to flatten parameters.
   - Rewrite call sites to pass individual fields.
-- [ ] **Multi-Value Return**:
+- [x] **Multi-Value Return**:
   - Detect functions returning records/tuples.
   - Rewrite function signature to return multiple values.
   - Rewrite return statements.

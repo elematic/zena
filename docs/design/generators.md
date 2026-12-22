@@ -1,6 +1,29 @@
 # Generators
 
-Status: **Proposed**
+Status: **Implemented**, except for the fast path of §7.
+
+`gen` functions, methods, closures and generic generators compile and run,
+through the split pass in `codegen/ir/generators.zena`. `yield` works inside
+`try`, a `for`-in that leaves early disposes the generator (§6), and
+`async gen` is built on the same pass
+([async-iteration.md](async-iteration.md)).
+
+Not built:
+
+- **Fusion into the consuming `for`-in** (§7.1) and **frame elision**
+  (§7.2). A generator used as an iterator costs several times what a
+  hand-written iterator class costs. #268 tracks closing that gap through
+  the optimizer, and whether §7.1 is still wanted.
+- **`yield*`** (§7.4): #1849.
+- **An error from `next()` on a running or failed generator** (§5.2). The
+  call traps: #1847.
+- **`br_table` for the resume dispatch.** It is a chain of `br_if`s: #1848.
+
+The standard library uses generators in three adapters only (`map`,
+`filter` and `take` over `Scoped<Iterator<T>>`). Wider use waits on #268.
+
+The TypeScript bootstrap compiler that §1 and §9 plan around has been
+deleted. Their limits on where generators may be used no longer apply.
 
 This document designs synchronous generator functions for Zena, implemented
 **in the self-hosted compiler only**, on top of the ZIR backend
@@ -26,8 +49,7 @@ with `range` a generator is the canary benchmark.
   learns generators. Divergence is managed with the existing
   `// @skip: bootstrap` portable-test directive (~17 precedents, e.g.
   `tests/language/execution/functions/union_callee_dispatch.zena`). This is
-  a deliberate forcing function for retiring the bootstrap compiler
-  (PLAN.md Phase 1).
+  a deliberate forcing function for retiring the bootstrap compiler.
 - **ZIR only.** Generators are compiled exclusively by the ZIR backend.
   There is no streaming-`FunctionGenerator` implementation, and a ZIR
   lowering bail inside a generator body is a **hard compile error**, not a
@@ -661,8 +683,8 @@ blesses the pattern as one API — sync or async by the consumer's
 
 ## 9. Milestones
 
-Independent of, but sequenced against, ir.md's M-track (M2 parity in
-progress; M3 loop not started).
+G0 and G1 are done, and so is async. G2 and G3 are not built; see Status
+at the top for the issues that track them.
 
 - **G0 — front end.** ✅ **Done.** Reserve `gen`/`yield` (+ `async`/`await`)
   in the self-hosted tokenizer; parse `gen` functions/methods and `yield`
@@ -687,29 +709,29 @@ progress; M3 loop not started).
   than a ClassType; the RUNNING poison state traps (`unreachable`)
   instead of throwing — a synthesized throw needs an Error payload,
   which would pull Error + string machinery into every program with a
-  generator, so it waits for the async runtime work. Generator
+  generator (#1847). Generator
   closures (immutable, celled-mutable, and `this` captures) and
-  specialized generic generators work; the one unsupported corner is a
-  generic gen method reached only through erased vtable dispatch,
-  which fails loudly._
-- **G2 — fusion.** Presplit body memoization + bottom-up generator
+  specialized generic generators work, including a generic `gen` method
+  called through an interface or an override
+  (`tests/language/execution/generators/generic_method_dispatch.zena`)._
+- **G2 — fusion.** Not built (#268). Presplit body memoization + bottom-up generator
   lowering order; block-splice/clone machinery (built as the shared
   substrate for the M3 inliner); the `#lowerForIn` fusion arm with
   budget + protocol fallback. Acceptance: `zena:bench` benchmark of
   `range`-in-for-in vs hand-written loop shows parity, and the fused
   function's emitted body is call-free and allocation-free.
-- **G3 — with/after M3.** Fusion as a fixpoint-loop pass (pipeline
+- **G3 — with/after M3.** Not built, except that generators with
+  celled captures work. Fusion as a fixpoint-loop pass (pipeline
   collapse); frame elision via inline+SRoA+SCCP for protocol-form
-  survivors; frame minimization from post-optimization liveness;
-  `yield*`; celled-capture generators if still bailing
-  (`lowering.zena:5496`).
-- **Post-bootstrap.** Stdlib adoption: `range()`, generator-backed
+  survivors; frame minimization from post-optimization liveness (all
+  three: #268); `yield*` (#1849).
+- **Post-bootstrap.** Waits on #268. Stdlib adoption: `range()`, generator-backed
   `Iterable` combinators (`map`/`filter`/`takeWhile` as generators —
   revisiting iterable-methods.md Phase 2 with fusion in hand, which
   changes that document's performance calculus); compiler-internal use.
-- **Async (separate design).** Resume-value channel activation, `Future`,
-  drivers, `async gen` — per concurrency.md, informed by what G1–G3
-  learned.
+- **Async (separate design).** Done: [async.md](async.md) and
+  [async-iteration.md](async-iteration.md). The two split passes share
+  helpers; the resume-value slot of §5.3 was not needed.
 
 ## 10. Open questions
 

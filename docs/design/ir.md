@@ -1,6 +1,9 @@
 # ZIR: An Optimizing IR for the Self-Hosted Compiler
 
-Status: **Proposed**
+Status: **Implemented** through milestone M4 of §14: ZIR is the
+compiler's only backend, and the optimization loop of §9 and §10 runs at
+`-O2`. Milestone M5 (template ZIR, #410) is in progress, and M6 (`.zir`
+on disk) is not started. Each milestone in §14 has its own status line.
 
 This document designs a mid-level intermediate representation — **ZIR** (Zena
 IR) — for the self-hosted compiler (`packages/compiler`). It supersedes
@@ -1402,10 +1405,14 @@ until M4.
   Success metric: measurable size _and_ speed wins on the benchmark suite
   and on the compiler compiling itself (the compiler is our biggest, most
   interface-heavy program — it is the benchmark).
-  _Status: in progress — GVN, stack scheduling, local coalescing, and
-  loop-shape emission landed (geomean 0.58× vs streaming at deletion
-  time; binary −21%); the inline/devirt/SRoA/SCCP fixpoint loop and
-  the §10 harvest pass remain open._
+  _Status: built. The loop runs at `-O2`: inlining, devirtualization,
+  scalar replacement, jump threading, constant propagation and
+  parameter specialization in rounds, then loop-invariant code motion,
+  the §10 harvest pass and type pruning. The plan for it is
+  [optimization-pipeline.md](optimization-pipeline.md), and the file
+  for each pass is listed in
+  `packages/compiler/src/lib/codegen/ir/CONTEXT.md`. `-Os` is accepted
+  and compiles as `-O2`. What is left is tracked in #314._
 - **M4 — flip the default.** Delete the direct `FunctionGenerator` emission
   path; ZIR backend becomes the only backend, and with it the fallback
   (and strict mode) cease to exist — any lowering gap is a hard compile

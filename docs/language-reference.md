@@ -2186,10 +2186,6 @@ Overload resolution is performed based on the argument types at the call site.
 
 ### Generator Functions
 
-> **Status:** implemented in the self-hosted compiler only (the
-> bootstrap compiler never learns generators). See
-> `docs/design/generators.md`.
-
 A generator is a function expression with the `gen` modifier; `yield`
 is a statement valid only in the immediately enclosing `gen` body.
 Calling a generator produces an `Iterator<T>` lazily (none of the body
@@ -2243,9 +2239,7 @@ Rules:
   from then on. A generator consumed by calling `next()` by hand and
   then dropped runs no cleanup; only disposal is deterministic.
 
-The keywords `gen`, `yield`, `async`, and `await` are reserved words in
-the self-hosted compiler (`async`/`await` are reserved for future async
-functions).
+The keywords `gen`, `yield`, `async`, and `await` are reserved words.
 
 ### Contracts
 

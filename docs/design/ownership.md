@@ -1069,8 +1069,9 @@ What the checker enforces for that half:
   inherited `[release]` is rejected for now, since that release does
   not know them and an override has no way to release a `T`.
 
-A store into a `T` field that still holds a value is left to release
-glue (owner-futures.md): today the old value is not released.
+A store into a `T` field that still holds a value releases that value
+in the specializations where `T` is an owner. A generic class is
+specialized on ownership for this (#872).
 
 Alternatives considered for the spelling: keeping two modifiers with
 `<affine scoped T>` as their composition (the fold above removes the
@@ -1540,7 +1541,7 @@ then super, then body) so the flow graph sees the move where it happens.
 Inserting `dispose()` when an owned value leaves scope unmoved is what turns
 affine (_at most_ once) into leak-free. Four parts:
 
-**Landed: the scope-exit half, and the branch-join rule for `if`.** A
+**Landed: the scope-exit half, and the branch-join rule for `if` and `match`.** A
 simple-`let` `Own<resource>` binding that nothing moves, captures or
 escapes is released at its block's exit — normal completion,
 `return`, `break`/`continue`, and unwind — through the same shared finally
@@ -1746,10 +1747,11 @@ behavior; the release-timing note now lives in the language reference.
 Storing an `Own<T>` in a field is one of the moves §Affine types lists, and
 the universe table already places "types containing one" in the affine
 universe. This section pins what that containment means for the class that
-declares the field, for reads and writes of it, and for release. None of it
-is enforced today: an `Own` field in a plain class is silently legal, the
-object aliases freely, and the only guard on the loose obligation is the
-runtime lifecycle flag.
+declares the field, for reads and writes of it, and for release. The checker
+enforces it (`semantics/ownership/affine-fields.zena`, `field-move-out.zena`,
+`field-take.zena`, `var-owner-field.zena`). Before it did, an `Own` field in a
+plain class was silently legal, the object aliased freely, and the only guard
+on the loose obligation was the runtime lifecycle flag.
 
 **Containment is an obligation, so the container is a resource.** A class
 value is a reference, and duplicating the reference does not duplicate the
@@ -2289,7 +2291,7 @@ work that is left is tracked in #1858.
 | **O3**   | Implicit drop                                                                                             | O2; the generator split pass, for suspension |
 | **O3.2** | Affine fields: the resource-class rule, reads borrow, dispose glue                                        | O3                                           |
 | **O3.5** | `scoped T` type parameters + container opt-in                                                             | O2; members for some type arguments (#1843)  |
-| **O4**   | `isolated<T>`/`frozen<T>`/regions                                                                         | O2                                           |
+| **O4**   | `Frozen<T>`, for values shared between workers ([concurrency.md](./concurrency.md), stage 7)              | O2                                           |
 
 Implementation currently trails this document in one known place:
 `Scoped<T>` and the `scoped T` modifier are implemented — the type,
@@ -2301,9 +2303,9 @@ nesting" — `Array<T>` signatures, call-site literals, and the
 `Awaited` rules, the `ScopedFrom` operator, and `Future.allSettled`
 over scoped inputs. What remains is in-body container CREATION (`new
 GrowableArray<T>()` under a `scoped T`), which stays rejected until
-containers get a consumption story, and `all`/`race`/`any` over scoped
-inputs, which wait on drop-triggered cancellation (§"Dropped scoped
-futures").
+containers get a consumption story (#1844), and `all`/`race`/`any` over
+scoped inputs, which wait on drop-triggered cancellation (§"Dropped scoped
+futures"; #1855).
 The `dropped` state is set at the top of
 every consuming dispose — written or synthesized — so every release
 route marks it and a bad `adopt` reports "dropped" rather than blaming
@@ -2421,13 +2423,12 @@ _type_ rather than on each assignment — once `Borrow<R>` cannot be a field's
 type or an element type there is no location left to hold one, so the stores
 that never name the type, like `xs.push(f)`, need no flow analysis to find.
 
-One gap remains, and it is the one §"Combinators: scopedness derives, and
-generics opt in" already describes: a generic container reaches that storage
-without naming a borrow, since `box<T>(x: T): FixedArray<T>` is checked with
-`T` unbound and the call binds `T` to a borrow afterwards. Closing it is the
-`scoped T` opt-in, deferred there by name;
-`semantics/ownership/borrow-is-not-stored.zena` carries it as a
-`@missing-error` so implementing the opt-in retires the marker.
+A generic container could reach that storage without naming a borrow, since
+`box<T>(x: T): FixedArray<T>` is checked with `T` unbound and the call binds
+`T` to a borrow afterwards. That gap is closed: a borrow may not bind an
+unrestricted type parameter, only one declared `scoped T`
+(§"Combinators: scopedness derives, and generics opt in"), and
+`semantics/ownership/borrow-is-not-stored.zena` asserts the error.
 
 The lifecycle flag itself is landed, so `adopt` does reject a second adopter
 and `disown` a second disowner. It is a private `i32` on `Resource`, the root
@@ -2690,10 +2691,9 @@ Residual: an `@external` declaration can still claim to return an opaque type,
 since the FFI boundary is trusted by construction. That is the same class as a
 wrong `@external` signature, already accepted under §"Linear memory and FFI".
 
-Until this exists, the handles are special-cased by name and `sourcePath` in the
-checker, the same way `Hashable` is. Adopting `opaque` should fold that special
-case into the general rule and re-declare the handles as
-`opaque type Own<T> = T` and so on.
+`opaque type` exists now ([opaque-types.md](./opaque-types.md)), and the
+handles are declared with it in `zena:core`: `export opaque type Own<T> = T`
+and so on.
 
 ## Open questions
 

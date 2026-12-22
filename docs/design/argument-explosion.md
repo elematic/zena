@@ -1,9 +1,13 @@
 # Argument Explosion
 
-**Status: Implemented for top-level functions and constructors, and
-for top-level functions' record results** (`ir/explode.zena`). Boxed
-tuples explode everywhere records do ([Tuples](#tuples)). The later
-phases below are not implemented.
+**Status: Implemented** (`ir/explode.zena`) for functions, methods,
+static methods and constructors, generic ones and `super(...)` calls
+included; for generators and `async` functions; for record results; and
+for held `var`s. Boxed tuples explode everywhere records do
+([Tuples](#tuples)). `tests/language/execution/records/across-calls/`
+has a test for each. The cases that still build a record are #374, which
+includes the later phases below, except the `inline` guarantee: that is
+implemented ([inline-parameters.md](inline-parameters.md)).
 
 A function that takes a record parameter also gets a version whose
 signature carries the record's fields as individual parameters, and a
