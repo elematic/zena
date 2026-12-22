@@ -1,7 +1,14 @@
 # Presence-Optional Record Fields
 
-Status: **Implemented on the dispatch representation** (2026-08-14);
-the closed-representation lowering waits on the row-types flip.
+Status: **Implemented on the dispatch representation**, where every
+record is a fat pointer. The lowering for records represented as plain
+structs waits on that representation (#1182, #1845).
+
+Not built, and tracked in #1842: optional fields derived from defaults in
+the combined parameter syntax (§9, stage 6), and the `Required` and
+`Partial` operators (§6.1). A `match` over presence patterns is not
+checked for missing cases (#1841). Spread follows a different rule from
+the one §6.3 designed; the note there says which.
 
 This document designs true presence for optional record fields: a
 record typed `{url: String, timeout?: i32}` may or may not _have_
@@ -223,6 +230,10 @@ unguarded.
 
 ### 6.1 The `Required` and `Partial` type operators
 
+> **Not built** (#1842). A spread with defaults written first,
+> `{timeout: 30_000, retries: 3, ...partial}`, already gives a record
+> whose fields are all required, which was the main use of `Required`.
+
 Because optionality is part of the interned type (§3), stripping or
 adding it is a type-level rewrite, not a new type constructor:
 `Required<FetchOpts>` resolves at annotation time to the same fields
@@ -251,6 +262,17 @@ this.opts = {
 ```
 
 ### 6.3 Presence-aware spread: definite + conditional = fallback
+
+> **Revised.** Spread follows TypeScript's ordered rule instead
+> ([row-types.md](row-types.md), Decisions, Syntax): a later property or
+> spread replaces an earlier one, and a spread copies only the fields
+> present in its record. Defaults are therefore written **before** the
+> spread, as in the first example below, and
+> `{...partial, timeout: 30_000}` sets `timeout` whatever `partial`
+> holds. The rule is not commutative, and there is no `with` form. The
+> result's field is required when an explicit property or a required
+> spread field supplies it. The rest of this section is the design that
+> was not adopted.
 
 The terse spelling is a spread with explicit fallbacks:
 
@@ -328,8 +350,8 @@ can stay shelved — the designs are separable on purpose.
 
 On the **current dispatch representation** presence needs no copies at
 all — §3.1's maskless→masked flow is a fat-pointer repack with an
-adapted vtable, identity-preserving — so stages 1–6 landed without
-V0. The V0 prerequisite attaches to the **closed-representation**
+adapted vtable, identity-preserving — so stages 1–5 and most of 6
+landed without V0. The V0 prerequisite attaches to the **closed-representation**
 lowering (post-flip), where the same flow becomes a projection copy.
 
 Ordered, each stage green under the full suite and fixpoint:
@@ -352,9 +374,14 @@ Ordered, each stage green under the full suite and fixpoint:
 6. **Destructured parameters**: derive `{f?: T}` parameter types from
    defaulted patterns; prologue defaults become live. Portable tests
    throughout; the three deleted optional-field semantics tests
-   return as execution tests.
-7. **Normalization** (§6): the `Required`/`Partial` operators
-   (annotation-time rewrites — can land any time after stage 1); the
+   return as execution tests. Done for a parameter with a separate
+   type, `({x = 5, y}: {x?: i32, y: i32})`. Not done for the combined
+   syntax, `({x: i32 = 5, y: i32})`, whose default never applies
+   (#1842).
+7. **Normalization** (§6): spread is done, under the ordered rule
+   (see the note in §6.3). Not done: the `Required`/`Partial` operators
+   (annotation-time rewrites — can land any time after stage 1). As
+   planned: the
    presence-aware spread and `with`-set rules land with the
    value-level spread work (row-types.md §4), whose extension/update
    checking they refine.

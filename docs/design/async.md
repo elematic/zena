@@ -1,10 +1,26 @@
 # Async v1: `async`/`await`, `Future<T>`, and the host contract
 
-Status: **Proposal** (2026-08). The focused v1 design for asynchronous
+Status: **Implemented.** The focused v1 design for asynchronous
 functions, building directly on the generator split pass
-([generators.md](generators.md) §5, implemented).
+([generators.md](generators.md) §5).
 [concurrency.md](concurrency.md) is the overview of concurrency and the
 plan for parallelism with workers.
+
+Built since this was written, each with its own document:
+cancellation and task groups ([cancellation.md](cancellation.md)), async
+iteration ([async-iteration.md](async-iteration.md)) and streams
+([streams.md](streams.md)).
+
+Not built:
+
+- A bare `return f()` that forwards a future (§2): #250. `tail return`
+  is the explicit form, and it is implemented (the last section).
+- Zero-width locals, so `let v = await f` works at `Future<void>`: #238.
+- A report of a failed future that nothing observes (open question 3):
+  #1864.
+- Awaiting a call without allocating its future (open question 6): #1867.
+- `await` on a tuple or record of futures (#1863), `async` blocks
+  (#1865), and promises and abort signals on a JavaScript host (#1866).
 
 The organizing claim: **async needs no new compilation machinery and
 almost no host machinery.** The split pass already turns suspendable
@@ -163,7 +179,7 @@ Two API stances, decided here:
   `return e` accepts `T | Future<T>` under the same
   distinguishability rule as `await`'s union — `return fetchUser(id);`
   without an `await` forwards the future's result (and skips a
-  suspension state doing it). Designed, not yet implemented: today
+  suspension state doing it). Designed, not yet implemented (#250): today
   that return bails in lowering ("return requires conversion"), so
   every future-forwarding return currently spells the `await`. Plain
   values never need one — `return 7` is the async wrapping itself.
@@ -196,11 +212,10 @@ Two API stances, decided here:
     says WHERE. Removing the keyword saves one word and erases the
     location of the suspension.
 
-  Dropping the `await` is not silently wrong today, but it fails
-  later than it should: the checker accepts `R` where `Awaited<R>` is
-  expected and the flattening specialization bails in lowering
-  ("return requires conversion") — tightening that to a
-  definition-site error is open. So is the optimization that captures
+  Dropping the `await` is an error at the definition: the checker
+  rejects `R` where `Awaited<R>` is expected
+  (`tests/language/semantics/async/missing-await-flatten.zena`). Still
+  open is the optimization that captures
   adoption's performance without its implicitness: lowering
   `return await f` to forwarding where the semantics above are
   provably undisturbed.
@@ -234,10 +249,10 @@ Two API stances, decided here:
     awaiting code, so the mistake is refused where it was made.
     `Future.all` of nothing is an empty array, which is well-defined.
 
-  `then`/`map`/`flatMap` are still open, and they are the harder
-  half: each takes a user callback, so each needs a closure created
-  inside generic code, which does not lower today (the restriction
-  the `zena:async` header describes).
+  `then` is done too, and there is no separate `map` or `flatMap`:
+  `Future.then` flattens a callback that returns a future, as
+  `Awaited<R>` says in its type. It is an ordinary `async` method of
+  `Future`.
 
 ## 3. Compilation: the split pass grows a resume-value slot
 
@@ -320,7 +335,7 @@ under plain `wasmtime --invoke main` today.
 ### Level 1 — timers, no custom host code (WASI p1 already suffices)
 
 (Written when the zena command's host was a WASI preview 1 core-module
-host. That host became a component host on 2026-09-28, the preview 1
+host. That host has since become a component host, the preview 1
 clock in `time/wasi.zena` was deleted, and the timer on every component
 target is the p3 clock described in
 [components/emission.md](./components/emission.md), Part 5. The level's
@@ -334,7 +349,7 @@ next deadline, then complete the timer's `Completer` and keep draining.
 Still no zena changes — this is stdlib code over existing WASI
 imports. (Preview 1 is gone now; on WASI 0.3 the same arm arms a
 `wasi:clocks` `wait-for` and the host re-enters the component when it
-fires — `time/p3.zena`.)
+fires — `time/component.zena`.)
 
 On a JS host, timers need neither a clock arm nor a park: `sleep` is
 `setTimeout` completing a `Completer` through the Level-2 exports,
@@ -474,7 +489,7 @@ when the timer fires.
 
 The `Clock` interface, the timer queue, `Parker`, `blockOn`, and
 `runFuture` were all subsequently retired: the preview 1 clock was
-removed on 2026-09-28 when the zena command's host became a component
+removed when the zena command's host became a component
 host ([components/emission.md](./components/emission.md), open question
 2), the timer queue was deleted once `time/component.zena` forwarded
 directly to `monotonic-clock.wait-for`, and `blockOn`, `Parker`, and
@@ -615,11 +630,12 @@ website served by a Zena server":
   wrapper (§4).
 
 - **A2 — timers. Implemented on both targets** (`zena:time`):
-  `sleep(ms): Future<void>` and a monotonic clock, plus the drain/park
-  arm. The WASI entry parks on `poll_oneoff` with a relative monotonic
-  clock subscription; the host entry parks on two imports supplied by
-  `@zena-lang/runtime`. Only the clock differs — `time/queue.zena`
-  holds the timer queue and is shared.
+  `sleep(ms): Future<void>` and a monotonic clock. On a component
+  target `sleep` awaits a `wasi:clocks` `wait-for`
+  (`time/component.zena`); on a JavaScript host it waits on two imports
+  supplied by `@zena-lang/runtime` (`time/host.zena`). The timer queue
+  that this milestone first shipped with has been deleted ("Timers are
+  not special", above).
 
   The host wait is a `setTimeout` that pings the module's
   `__zena_drain` export. The host clock never waits: it schedules and
@@ -707,8 +723,8 @@ website served by a Zena server":
   by the handler the user wrote.
 - **Combinators — `Future.all` and `Future.race` are done** (§2). Ordinary
   library code over `subscribe`, as designed: no primitive, no
-  compiler support, nothing the executor knows about. `then`/`map`/
-  `flatMap` wait on closures-in-generic-code.
+  compiler support, nothing the executor knows about. `then` followed, and covers
+  `map` and `flatMap`.
 - **Post-v1** (each its own design conversation): cancellation +
   structured concurrency — designed in
   [cancellation.md](cancellation.md) (scopes, checkpoint delivery on
@@ -871,7 +887,7 @@ input for async v1.)
    the remaining work a multi-value ramp return rather than an escape
    analysis.
 
-## 8. `tail return`: explicit adoption (designed)
+## 8. `tail return`: explicit adoption (implemented)
 
 `return await f` costs a resume whose only work is moving `f`'s value
 into the frame's own future: when `f` settles, one microtask resumes

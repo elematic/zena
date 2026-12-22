@@ -866,8 +866,7 @@ Resolved 2026-10-16 (see [Decisions](#decisions)):
 1. **Update-form spelling**: no update form. Spread follows TypeScript's
    rule, so `with` keeps its one meaning.
 2. **Existential spelling**: a bare trailing `...`, as in `{x: i32, ...}`.
-   The parser change still needs checking against rest patterns in type
-   position.
+   Implemented.
 3. **Bound syntax**: `R extends record` and `R extends tuple`, with
    `record` and `tuple` as contextual keywords in bound position.
 4. **Tuple type syntax**: parentheses, `(T, ...R)`. The bracketed
@@ -881,8 +880,6 @@ Resolved 2026-10-16 (see [Decisions](#decisions)):
    destructuring stays partial; record patterns in `match` stay partial
    too.
 
-Still open:
-
-6. **Instantiation blowup telemetry**: emit per-function
-   row-instantiation counts under `ZENA_ZIR_STATS` from day one, so the
-   §7.3 risk is a number we watch, not a surprise.
+7. **Instantiation blowup telemetry**: done. `ZENA_ZIR_STATS=1` prints
+   each row-generic function's instantiation count, so the §7.3 risk is
+   a number to watch.

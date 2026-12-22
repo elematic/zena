@@ -1,10 +1,20 @@
 # Equality, Identity, and Hashing
 
-Status: **Proposed**. Revised 2026-10-10: `==` on classes falls back to
-identity, and is a virtual call from the root of every class
-hierarchy. The earlier direction, where `==` on a class without
-`operator ==` was a compile error, is described under
+Status: **Implemented.** `==` on a class is a virtual call from the root
+of its hierarchy, and falls back to identity when no class in the
+hierarchy declares an operator. The earlier direction, where `==` on a
+class without `operator ==` was a compile error, is described under
 [Reversed: no fallback from `==` to identity](#reversed-no-fallback-from--to-identity).
+
+Not built:
+
+- Erased `==` on tuples still compares identity (#399).
+- `includes`, the identity counterpart of `contains` (#1850).
+- A diagnostic for `==` between closed record types with different
+  fields, which is always false (#1846).
+- Member-level `where` bounds. `when` blocks
+  ([conditional-conformance.md](conditional-conformance.md)) do the same
+  for methods; #1843 is the decision between them.
 
 This document records what `==` and `===` mean, how a class declares
 equality, how hash keys stay consistent with `==`, and how generic and
@@ -19,22 +29,18 @@ The rules, in one sentence each:
 > declares none. `===` is identity, and exists only where identity
 > does. A hash key declares both `==` and `hashCode`.**
 
-## Current state
+## The behaviour this design replaced
 
-- `==` compares primitives, strings, records and tuples by value
-  ([Structural equality for records and tuples](#structural-equality-for-records-and-tuples)).
-  Both satisfy `Hashable` and `Equatable`, so they can key a `HashMap`.
-  Where a record or tuple reaches the erased comparison (an `anyref`
-  or interface operand, or a union of several record or tuple types)
-  it still compares identity (#372).
-- On a class, `==` resolves on the **static** type of the left operand:
-  - If that type declares or inherits `operator ==`, the call is
-    virtual. A subclass override is found at runtime
-    (`tests/language/execution/operators/class_operator_overload.zena`).
-  - If it does not, `==` compiles to `ref.eq`, even when every runtime
-    subclass declares an `operator ==`.
+The decisions below refer to how `==` behaved before them. None of this
+section is true now.
 
-  So the answer depends on how the operands are typed:
+- On a class, `==` resolved on the **static** type of the left operand:
+  - If that type declared or inherited `operator ==`, the call was
+    virtual, and a subclass override was found at runtime.
+  - If it did not, `==` compiled to `ref.eq`, even when every runtime
+    subclass declared an `operator ==`.
+
+  So the answer depended on how the operands were typed:
 
   ```zena
   sealed class Shape {
@@ -48,30 +54,30 @@ The rules, in one sentence each:
 
   let s1: Shape = c1;
   let s2: Shape = c2;
-  s1 == s2;   // false: Shape declares no ==, so identity
+  s1 == s2;   // was false: Shape declares no ==, so identity
   ```
 
-  `tests/language/execution/sealed-classes/equality.zena` asserts the
-  `false`.
+  `tests/language/execution/sealed-classes/equality.zena` asserted the
+  `false`. It expects `true` now.
 
-- A case class's generated `==` compares a field whose class declares
-  no `operator ==` by identity. A field typed as a sealed base is one
-  of these, so `Add(left: Expr, right: Expr)` compares its children by
-  identity even though every `Expr` case has a structural `==`.
-- An `operator ==` override must keep the parameter type exactly.
-  `Point3.==(other: Point3)` under `Point.==(other: Point)` is rejected
-  as an overload that overlaps the inherited one. The supported pattern
-  is to keep `other: Point` and narrow inside the body.
-- `HashMap`/`HashSet` keys must satisfy `Hashable`, which declares only
-  `hashCode()`. Nothing requires a key's `==` to agree with its hash.
-  The compiler's own `Type` is an instance: the sealed base hashes by a
-  per-object uid, its cases derive a structural `==`, and `Type == Type`
-  happens to mean identity only because the base declares no `==`. The
-  case-class `hashCode` divergence in
-  [#113](https://github.com/elematic/zena/issues/113) is another
-  instance.
-- `===` is identity on classes and a compile error on records and
-  tuples.
+- A case class's generated `==` compared a field whose class declared
+  no `operator ==` by identity. A field typed as a sealed base was one
+  of these, so `Add(left: Expr, right: Expr)` compared its children by
+  identity even though every `Expr` case had a structural `==`.
+- `HashMap`/`HashSet` keys had to satisfy `Hashable`, which declared only
+  `hashCode()`. Nothing required a key's `==` to agree with its hash.
+  The compiler's own `Type` was an instance: the sealed base hashed by a
+  per-object uid, its cases derived a structural `==`, and `Type == Type`
+  meant identity only because the base declared no `==`.
+- A record or tuple that reached the erased comparison (an `anyref` or
+  interface operand, or a union of several record or tuple types)
+  compared identity. Records now compare by shape and fields there;
+  tuples still compare identity (#399).
+
+Unchanged: an `operator ==` override must keep the parameter type
+exactly. `Point3.==(other: Point3)` under `Point.==(other: Point)` is
+rejected as an overload that overlaps the inherited one. The supported
+pattern is to keep `other: Point` and narrow inside the body.
 
 ## Decisions
 
@@ -360,6 +366,13 @@ checker already arranges for `Hashable` today.
 
 ### Member-level `where` bounds
 
+> **Not built.** A `when` block
+> ([conditional-conformance.md](conditional-conformance.md)) now gives a
+> class methods that exist only for some type arguments, and `where` has
+> become the keyword of refinement types. #1843 is the decision on
+> whether `when` replaces this section, and on the cases it does not
+> cover: constructors, and members of mixins and interfaces.
+
 Zena extensions are deliberately **non-ambient** (the extension type
 must be the static type), so Rust-style `impl<T: PartialEq> Vec<T> {
 contains }` has no direct analogue. Instead, a member can constrain the
@@ -614,8 +627,8 @@ problem above was asserted by a test.
 4. **Equality through interfaces and anyref.** Done, with a type-test
    chain (see
    [Equality through interfaces and anyref](#equality-through-interfaces-and-anyref)).
-5. `contains`/`includes` land with the collections work that needs
-   them; nothing blocks on them.
+5. `contains`/`includes`. `contains` is done, on `Iterable` and the
+   arrays. `includes` is #1850.
 
 ## Open questions
 

@@ -1,6 +1,22 @@
 # Optimization Pipeline: Implementation Plan
 
-**Status: Proposed**
+**Status: Implemented** through the first tier of step 13 of the
+implementation order below. The passes are `simplify`, `blockmerge`,
+`dce`, `gvn`, `fold`, `inline`, `escape`, `devirt`, `sroa`, `thread`,
+`sccp`, `specialize`, `licm`, `harvest` and `typeprune`, under
+`packages/compiler/src/lib/codegen/ir/`, and that directory's
+`CONTEXT.md` says what each one does today. Two things in step 14 are
+built as well: interprocedural type propagation
+([type-propagation.md](type-propagation.md), `propagate.zena`), and the
+deletion of vtable slots that nothing reads (`deadslots.zena`). Not
+built: one clone per class for an interface-typed parameter, an `-Os`
+that differs from `-O2`, speculative devirtualization, and
+partial-redundancy elimination. The work that is left is tracked in
+#314.
+
+The rest of this document is the plan as it was written, before any of
+the passes existed. Read "today" and "as it stands" in it as the
+compiler of that time.
 
 [ir.md](ir.md) §9–10 designed an optimization loop over ZIR and left it
 as the open half of milestone M3. This document expands that sketch
