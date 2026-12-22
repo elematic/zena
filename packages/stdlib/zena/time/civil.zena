@@ -11,9 +11,10 @@
 import { Builder, StringBuilder } from 'zena:core';
 import { div } from 'zena:math';
 import {
-  NS_PER_HOUR, NS_PER_MINUTE, NS_PER_MS, NS_PER_SECOND, NS_PER_US,
+  NS_PER_DAY, NS_PER_HOUR, NS_PER_MINUTE, NS_PER_MS, NS_PER_SECOND, NS_PER_US,
   appendIsoDate, appendIsoTime, appendIsoYear, appendTwoDigits,
   checkIsoDateLimits, civilFromDays, daysFromCivil,
+  floorDivI64, floorModI64,
   isIsoLeapYear, isoDayOfWeek, isoDayOfYear, isoDaysInMonth, isoDaysInYear,
   isoWeekOfYear,
   packDate, packMonthDay, packYearMonth,
@@ -21,11 +22,15 @@ import {
   unpackDay, unpackMdDay, unpackMdMonth, unpackMonth, unpackYear,
   unpackYmMonth, unpackYmYear,
 } from './iso.zena';
+import { Duration, balanceTimeSecNanos } from './duration.zena';
 import {
-  DayOfMonth, DayOfWeek, DayOfYear, Hour, IsoYear,
+  DateTimeUnit, DateUnit, DayOfMonth, DayOfWeek, DayOfYear, Hour, IsoYear,
   Microsecond, Millisecond, Minute, Month, Nanosecond,
-  Overflow, OverflowOptions, Second, TimeError,
+  Overflow, OverflowOptions, RoundingMode, Second, TimeError, TimeUnit,
 } from './options.zena';
+import {
+  normalizeSecNanos, roundI64, roundSecNanos, timeUnitNanos, validateTimeIncrement,
+} from './rounding.zena';
 
 // ---------------------------------------------------------------------------
 // Field records for construction and `.with(...)`
@@ -94,6 +99,108 @@ export type DateTimeFields = {
 
 /** Optional fields for updating a `DateTime` via `.with(...)`. */
 export type DateTimePatch = DateTimeFields;
+
+/** Options for `Date.until(...)` and `Date.since(...)`. */
+export type DateDifferenceOptions = {
+  largestUnit?: DateUnit,
+};
+
+/** Options for `Time.until(...)` and `Time.since(...)`. */
+export type TimeDifferenceOptions = {
+  largestUnit?: TimeUnit,
+  smallestUnit?: TimeUnit,
+  roundingIncrement?: i32,
+  roundingMode?: RoundingMode,
+};
+
+/** Options for `Time.round(...)` and `DateTime.round(...)`. */
+export type TimeRoundOptions = {
+  smallestUnit: TimeUnit,
+  roundingIncrement?: i32,
+  roundingMode?: RoundingMode,
+};
+
+/** Options for `DateTime.until(...)` and `DateTime.since(...)`. */
+export type DateTimeDifferenceOptions = {
+  largestUnit?: DateTimeUnit,
+  smallestUnit?: TimeUnit,
+  roundingIncrement?: i32,
+  roundingMode?: RoundingMode,
+};
+
+// ---------------------------------------------------------------------------
+// Calendar date arithmetic kernels
+// ---------------------------------------------------------------------------
+
+function addIsoDateBits(
+  bits: i32,
+  years: i32,
+  months: i32,
+  weeks: i32,
+  days: i64,
+  overflow: Overflow
+) {
+  let y = unpackYear(bits);
+  let m = unpackMonth(bits);
+  let d = unpackDay(bits);
+
+  let totalMonths = (y as i64) * (12 as i64) + ((m - 1) as i64) +
+    (years as i64) * (12 as i64) + (months as i64);
+  let newYear = floorDivI64(totalMonths, 12 as i64) as i32;
+  let newMonth = ((totalMonths - (newYear as i64) * (12 as i64)) as i32) + 1;
+
+  let midBits = regulateIsoDate(newYear, newMonth, d, overflow);
+  let totalExtraDays = (weeks as i64) * (7 as i64) + days;
+  if (totalExtraDays == (0 as i64)) {
+    return midBits;
+  }
+  let midDays = daysFromCivil(unpackYear(midBits), unpackMonth(midBits), unpackDay(midBits));
+  let (fy, fm, fd) = civilFromDays(midDays + totalExtraDays);
+  checkIsoDateLimits(fy, fm, fd);
+  return packDate(fy, fm, fd);
+}
+
+function diffIsoDateBits(bits1: i32, bits2: i32, largestUnit: DateUnit) {
+  if (bits1 == bits2) {
+    return Duration.ZERO;
+  }
+  let y1 = unpackYear(bits1);
+  let m1 = unpackMonth(bits1);
+  let d1 = unpackDay(bits1);
+  let y2 = unpackYear(bits2);
+  let m2 = unpackMonth(bits2);
+  let d2 = unpackDay(bits2);
+
+  let days1 = daysFromCivil(y1, m1, d1);
+  let days2 = daysFromCivil(y2, m2, d2);
+  let diffDays = days2 - days1;
+
+  if (largestUnit == DateUnit.Day) {
+    return new Duration(0, 0, 0, diffDays as i32);
+  }
+  if (largestUnit == DateUnit.Week) {
+    let w = div(diffDays, 7 as i64);
+    let rem = diffDays - w * (7 as i64);
+    return new Duration(0, 0, w as i32, rem as i32);
+  }
+
+  let sign = if (bits2 > bits1) 1 else -1;
+  var totalMonths = (y2 - y1) * 12 + (m2 - m1);
+  var midBits = addIsoDateBits(bits1, 0, totalMonths, 0, 0 as i64, Overflow.Constrain);
+  if ((sign > 0 && midBits > bits2) || (sign < 0 && midBits < bits2)) {
+    totalMonths -= sign;
+    midBits = addIsoDateBits(bits1, 0, totalMonths, 0, 0 as i64, Overflow.Constrain);
+  }
+  let midDays = daysFromCivil(unpackYear(midBits), unpackMonth(midBits), unpackDay(midBits));
+  let remDays = (days2 - midDays) as i32;
+
+  if (largestUnit == DateUnit.Year) {
+    let yrs = div(totalMonths, 12);
+    let mos = totalMonths - yrs * 12;
+    return new Duration(yrs, mos, 0, remDays);
+  }
+  return new Duration(0, totalMonths, 0, remDays);
+}
 
 // ---------------------------------------------------------------------------
 // Helper functions for constructor initializer lists
@@ -330,6 +437,52 @@ export final class Date implements Hashable, Stringable {
     );
   }
 
+  /** Adds `duration` to this date (`Overflow.Constrain` by default). */
+  add(duration: Duration, options: OverflowOptions | null = null): Date {
+    let (secs, nanos) = duration.timePartSecNanos();
+    let totalTimeNs = secs * NS_PER_SECOND + (nanos as i64);
+    let extraDays = div(totalTimeNs, NS_PER_DAY);
+    return new Date.#raw(
+      addIsoDateBits(
+        this.#bits,
+        duration.years,
+        duration.months,
+        duration.weeks,
+        (duration.days as i64) + extraDays,
+        overflowFrom(options)
+      )
+    );
+  }
+
+  operator +(duration: Duration): Date {
+    return this.add(duration);
+  }
+
+  /** Subtracts `duration` from this date (`Overflow.Constrain` by default). */
+  subtract(duration: Duration, options: OverflowOptions | null = null): Date {
+    return this.add(duration.negated(), options);
+  }
+
+  operator -(duration: Duration): Date {
+    return this.subtract(duration);
+  }
+
+  /** Returns the duration from `this` to `other` (default `largestUnit: DateUnit.Day`). */
+  until(other: Date, options: DateDifferenceOptions | null = null): Duration {
+    let largest = if (options == null) DateUnit.Day else options.largestUnit ?? DateUnit.Day;
+    return diffIsoDateBits(this.#bits, other.#bits, largest);
+  }
+
+  /** Returns the duration from `other` to `this` (default `largestUnit: DateUnit.Day`). */
+  since(other: Date, options: DateDifferenceOptions | null = null): Duration {
+    return other.until(this, options);
+  }
+
+  /** Duration from `other` to `this` in days (`this.since(other)`). */
+  operator -(other: Date): Duration {
+    return this.since(other);
+  }
+
   /** Converts this date to a `YearMonth`. */
   toYearMonth(): YearMonth {
     return new YearMonth(unpackYear(this.#bits), unpackMonth(this.#bits));
@@ -456,6 +609,62 @@ export final class Time implements Hashable, Stringable {
     );
   }
 
+  /** Adds `duration` to this time, wrapping modulo 24 hours. */
+  add(duration: Duration): Time {
+    let (secs, nanos) = duration.timePartSecNanos();
+    let deltaNanos = (secs % (86400 as i64)) * NS_PER_SECOND + (nanos as i64);
+    let wrapped = floorModI64(this.#nanos + deltaNanos, NS_PER_DAY);
+    return new Time.#raw(wrapped);
+  }
+
+  operator +(duration: Duration): Time {
+    return this.add(duration);
+  }
+
+  /** Subtracts `duration` from this time, wrapping modulo 24 hours. */
+  subtract(duration: Duration): Time {
+    return this.add(duration.negated());
+  }
+
+  operator -(duration: Duration): Time {
+    return this.subtract(duration);
+  }
+
+  /** Returns the duration from `this` to `other` (default `largestUnit: TimeUnit.Hour`). */
+  until(other: Time, options: TimeDifferenceOptions | null = null): Duration {
+    let largest = if (options == null) TimeUnit.Hour else options.largestUnit ?? TimeUnit.Hour;
+    let smallest = if (options == null) TimeUnit.Nanosecond else options.smallestUnit ?? TimeUnit.Nanosecond;
+    let inc = if (options == null) 1 else options.roundingIncrement ?? 1;
+    let mode = if (options == null) RoundingMode.Trunc else options.roundingMode ?? RoundingMode.Trunc;
+
+    let (ds, dn) = normalizeSecNanos(0 as i64, other.#nanos - this.#nanos);
+    let (rs, rn) = roundSecNanos(ds, dn, smallest, inc, mode);
+    return balanceTimeSecNanos(rs, rn, largest);
+  }
+
+  /** Returns the duration from `other` to `this` (default `largestUnit: TimeUnit.Hour`). */
+  since(other: Time, options: TimeDifferenceOptions | null = null): Duration {
+    return other.until(this, options);
+  }
+
+  /** Duration from `other` to `this` (default `largestUnit: TimeUnit.Hour`). */
+  operator -(other: Time): Duration {
+    return this.since(other);
+  }
+
+  /** Rounds this time to `options.smallestUnit`, wrapping modulo 24 hours. */
+  round(options: TimeRoundOptions): Time {
+    let unit = options.smallestUnit;
+    let inc = options.roundingIncrement ?? 1;
+    let mode = options.roundingMode ?? RoundingMode.HalfExpand;
+    validateTimeIncrement(inc, unit, false);
+
+    let step = timeUnitNanos(unit) * (inc as i64);
+    let rounded = roundI64(this.#nanos, step, mode);
+    let wrapped = floorModI64(rounded, NS_PER_DAY);
+    return new Time.#raw(wrapped);
+  }
+
   /** Combines this time with `date`. */
   toDateTime(date: Date): DateTime {
     return date.toDateTime(this);
@@ -530,6 +739,60 @@ export final class YearMonth implements Hashable, Stringable {
         overflowFrom(options)
       )
     );
+  }
+
+  /** Adds `years` and `months` from `duration` (`weeks`/`days`/time fields must be zero). */
+  add(duration: Duration, options: OverflowOptions | null = null): YearMonth {
+    if (duration.weeks != 0 || duration.days != 0 ||
+        duration.hours != (0 as i64) || duration.minutes != (0 as i64) ||
+        duration.seconds != (0 as i64) || duration.milliseconds != (0 as i64) ||
+        duration.microseconds != (0 as i64) || duration.nanoseconds != (0 as i64)) {
+      throw new TimeError('YearMonth.add only accepts years and months');
+    }
+    let totalMonths = (unpackYmYear(this.#bits) as i64) * (12 as i64) +
+      ((unpackYmMonth(this.#bits) - 1) as i64) +
+      (duration.years as i64) * (12 as i64) + (duration.months as i64);
+    let newYear = floorDivI64(totalMonths, 12 as i64) as i32;
+    let newMonth = ((totalMonths - (newYear as i64) * (12 as i64)) as i32) + 1;
+    return new YearMonth.#raw(regulateYearMonth(newYear, newMonth, overflowFrom(options)));
+  }
+
+  operator +(duration: Duration): YearMonth {
+    return this.add(duration);
+  }
+
+  /** Subtracts `years` and `months` from this year-month. */
+  subtract(duration: Duration, options: OverflowOptions | null = null): YearMonth {
+    return this.add(duration.negated(), options);
+  }
+
+  operator -(duration: Duration): YearMonth {
+    return this.subtract(duration);
+  }
+
+  /** Returns the duration from `this` to `other` (default `largestUnit: DateUnit.Year`). */
+  until(other: YearMonth, options: DateDifferenceOptions | null = null): Duration {
+    let largest = if (options == null) DateUnit.Year else options.largestUnit ?? DateUnit.Year;
+    if (largest == DateUnit.Week || largest == DateUnit.Day) {
+      throw new TimeError('YearMonth.until largestUnit must be Year or Month');
+    }
+    let totalMonths = (unpackYmYear(other.#bits) - unpackYmYear(this.#bits)) * 12 +
+      (unpackYmMonth(other.#bits) - unpackYmMonth(this.#bits));
+    if (largest == DateUnit.Month) {
+      return new Duration(0, totalMonths);
+    }
+    let yrs = div(totalMonths, 12);
+    let mos = totalMonths - yrs * 12;
+    return new Duration(yrs, mos);
+  }
+
+  /** Returns the duration from `other` to `this`. */
+  since(other: YearMonth, options: DateDifferenceOptions | null = null): Duration {
+    return other.until(this, options);
+  }
+
+  operator -(other: YearMonth): Duration {
+    return this.since(other);
   }
 
   /** Combines this year-month with `day` to produce a `Date`. */
@@ -775,6 +1038,130 @@ export final class DateTime implements Hashable, Stringable {
         ov
       )
     );
+  }
+
+  /** Adds `duration` (calendar and time fields) to this date-time. */
+  add(duration: Duration, options: OverflowOptions | null = null): DateTime {
+    let (secs, nanos) = duration.timePartSecNanos();
+    let dayCarryFromSecs = floorDivI64(secs, 86400 as i64);
+    let remSecs = secs - dayCarryFromSecs * (86400 as i64);
+    let sumTimeNs = this.#timeNanos + remSecs * NS_PER_SECOND + (nanos as i64);
+    let dayCarryFromNs = floorDivI64(sumTimeNs, NS_PER_DAY);
+    let newTimeNs = sumTimeNs - dayCarryFromNs * NS_PER_DAY;
+    let newDateBits = addIsoDateBits(
+      this.#dateBits,
+      duration.years,
+      duration.months,
+      duration.weeks,
+      (duration.days as i64) + dayCarryFromSecs + dayCarryFromNs,
+      overflowFrom(options)
+    );
+    return new DateTime.#raw(newDateBits, newTimeNs);
+  }
+
+  operator +(duration: Duration): DateTime {
+    return this.add(duration);
+  }
+
+  /** Subtracts `duration` from this date-time. */
+  subtract(duration: Duration, options: OverflowOptions | null = null): DateTime {
+    return this.add(duration.negated(), options);
+  }
+
+  operator -(duration: Duration): DateTime {
+    return this.subtract(duration);
+  }
+
+  /** Returns the duration from `this` to `other` (default `largestUnit: DateTimeUnit.Day`). */
+  until(other: DateTime, options: DateTimeDifferenceOptions | null = null): Duration {
+    let largest = if (options == null) DateTimeUnit.Day else options.largestUnit ?? DateTimeUnit.Day;
+    let smallest = if (options == null) TimeUnit.Nanosecond else options.smallestUnit ?? TimeUnit.Nanosecond;
+    let inc = if (options == null) 1 else options.roundingIncrement ?? 1;
+    let mode = if (options == null) RoundingMode.Trunc else options.roundingMode ?? RoundingMode.Trunc;
+
+    // If largestUnit is a time unit, compute total exact nanoseconds across days + time.
+    if (largest == DateTimeUnit.Hour || largest == DateTimeUnit.Minute ||
+        largest == DateTimeUnit.Second || largest == DateTimeUnit.Millisecond ||
+        largest == DateTimeUnit.Microsecond || largest == DateTimeUnit.Nanosecond) {
+      let timeLargest = match (largest) {
+        case DateTimeUnit.Hour: TimeUnit.Hour
+        case DateTimeUnit.Minute: TimeUnit.Minute
+        case DateTimeUnit.Second: TimeUnit.Second
+        case DateTimeUnit.Millisecond: TimeUnit.Millisecond
+        case DateTimeUnit.Microsecond: TimeUnit.Microsecond
+        case _: TimeUnit.Nanosecond
+      };
+      let d1 = daysFromCivil(unpackYear(this.#dateBits), unpackMonth(this.#dateBits), unpackDay(this.#dateBits));
+      let d2 = daysFromCivil(unpackYear(other.#dateBits), unpackMonth(other.#dateBits), unpackDay(other.#dateBits));
+      let totalSecs = (d2 - d1) * (86400 as i64);
+      let (ds, dn) = normalizeSecNanos(totalSecs, other.#timeNanos - this.#timeNanos);
+      let (rs, rn) = roundSecNanos(ds, dn, smallest, inc, mode);
+      return balanceTimeSecNanos(rs, rn, timeLargest);
+    }
+
+    // Balance time difference so date diff and time diff share the same sign.
+    var timeDiffNs = other.#timeNanos - this.#timeNanos;
+    var adjustedDateBits = other.#dateBits;
+    let cmp = this.compareTo(other);
+    if (cmp < 0 && timeDiffNs < (0 as i64)) {
+      timeDiffNs += NS_PER_DAY;
+      adjustedDateBits = addIsoDateBits(adjustedDateBits, 0, 0, 0, -1 as i64, Overflow.Reject);
+    } else if (cmp > 0 && timeDiffNs > (0 as i64)) {
+      timeDiffNs -= NS_PER_DAY;
+      adjustedDateBits = addIsoDateBits(adjustedDateBits, 0, 0, 0, 1 as i64, Overflow.Reject);
+    }
+
+    let (ts, tn) = normalizeSecNanos(0 as i64, timeDiffNs);
+    let (rts, rtn) = roundSecNanos(ts, tn, smallest, inc, mode);
+    let roundedTimeNs = rts * NS_PER_SECOND + (rtn as i64);
+    let dayCarry = div(roundedTimeNs, NS_PER_DAY);
+    let finalTimeNs = roundedTimeNs - dayCarry * NS_PER_DAY;
+    if (dayCarry != (0 as i64)) {
+      adjustedDateBits = addIsoDateBits(adjustedDateBits, 0, 0, 0, dayCarry, Overflow.Reject);
+    }
+
+    let dateLargest = match (largest) {
+      case DateTimeUnit.Year: DateUnit.Year
+      case DateTimeUnit.Month: DateUnit.Month
+      case DateTimeUnit.Week: DateUnit.Week
+      case _: DateUnit.Day
+    };
+    let dateDur = diffIsoDateBits(this.#dateBits, adjustedDateBits, dateLargest);
+    let (fs, fn) = normalizeSecNanos(0 as i64, finalTimeNs);
+    let timeDur = balanceTimeSecNanos(fs, fn, TimeUnit.Hour);
+    return new Duration(
+      dateDur.years, dateDur.months, dateDur.weeks, dateDur.days,
+      timeDur.hours, timeDur.minutes, timeDur.seconds,
+      timeDur.milliseconds, timeDur.microseconds, timeDur.nanoseconds
+    );
+  }
+
+  /** Returns the duration from `other` to `this`. */
+  since(other: DateTime, options: DateTimeDifferenceOptions | null = null): Duration {
+    return other.until(this, options);
+  }
+
+  operator -(other: DateTime): Duration {
+    return this.since(other);
+  }
+
+  /** Rounds the time part of this date-time, carrying into the next day on overflow. */
+  round(options: TimeRoundOptions): DateTime {
+    let unit = options.smallestUnit;
+    let inc = options.roundingIncrement ?? 1;
+    let mode = options.roundingMode ?? RoundingMode.HalfExpand;
+    validateTimeIncrement(inc, unit, false);
+
+    let step = timeUnitNanos(unit) * (inc as i64);
+    let rounded = roundI64(this.#timeNanos, step, mode);
+    let dayCarry = floorDivI64(rounded, NS_PER_DAY);
+    let newTimeNs = rounded - dayCarry * NS_PER_DAY;
+    let newDateBits = if (dayCarry == (0 as i64)) {
+      this.#dateBits
+    } else {
+      addIsoDateBits(this.#dateBits, 0, 0, 0, dayCarry, Overflow.Reject)
+    };
+    return new DateTime.#raw(newDateBits, newTimeNs);
   }
 
   /** Returns a copy with the date part replaced by `date`. */

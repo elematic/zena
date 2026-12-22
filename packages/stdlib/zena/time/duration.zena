@@ -1,0 +1,524 @@
+/**
+ * Calendar and wall-clock `Duration` with 10 signed fields matching TC39
+ * Temporal (`years`, `months`, `weeks`, `days`, `hours`, `minutes`, `seconds`,
+ * `milliseconds`, `microseconds`, `nanoseconds`).
+ */
+
+import { Builder, StringBuilder } from 'zena:core';
+import { div } from 'zena:math';
+import { NS_PER_MS, NS_PER_SECOND, NS_PER_US } from './iso.zena';
+import { TimeSpan } from './monotonic.zena';
+import { RoundingMode, TimeError, TimeUnit } from './options.zena';
+import { normalizeSecNanos, roundSecNanos } from './rounding.zena';
+
+/** Optional fields for constructing or updating a `Duration`. */
+export type DurationFields = {
+  years?: i32,
+  months?: i32,
+  weeks?: i32,
+  days?: i32,
+  hours?: i64,
+  minutes?: i64,
+  seconds?: i64,
+  milliseconds?: i64,
+  microseconds?: i64,
+  nanoseconds?: i64,
+};
+
+/** Options for `Duration.round(...)`. */
+export type DurationRoundOptions = {
+  smallestUnit?: TimeUnit,
+  largestUnit?: TimeUnit,
+  roundingIncrement?: i32,
+  roundingMode?: RoundingMode,
+};
+
+function signOfI32(v: i32): i32 {
+  return if (v > 0) 1 else if (v < 0) -1 else 0;
+}
+
+function signOfI64(v: i64): i32 {
+  return if (v > (0 as i64)) 1 else if (v < (0 as i64)) -1 else 0;
+}
+
+function validateSigns(
+  years: i32,
+  months: i32,
+  weeks: i32,
+  days: i32,
+  hours: i64,
+  minutes: i64,
+  seconds: i64,
+  milliseconds: i64,
+  microseconds: i64,
+  nanoseconds: i64
+) {
+  var s = 0;
+  let check = (v: i32) => {
+    if (v != 0) {
+      if (s == 0) {
+        s = v;
+      } else if (s != v) {
+        throw new TimeError('Duration fields must not have mixed signs');
+      }
+    }
+  };
+  check(signOfI32(years));
+  check(signOfI32(months));
+  check(signOfI32(weeks));
+  check(signOfI32(days));
+  check(signOfI64(hours));
+  check(signOfI64(minutes));
+  check(signOfI64(seconds));
+  check(signOfI64(milliseconds));
+  check(signOfI64(microseconds));
+  check(signOfI64(nanoseconds));
+  return s;
+}
+
+function absI32(v: i32) {
+  return if (v < 0) -v else v;
+}
+
+function absI64(v: i64) {
+  return if (v < (0 as i64)) -v else v;
+}
+
+/**
+ * Balances an exact signed `(seconds, nanos)` time duration (where `0 <= nanos < 1e9`)
+ * into `(hours, minutes, seconds, milliseconds, microseconds, nanoseconds)`
+ * with `largestUnit` as the largest component.
+ */
+export function balanceTimeSecNanos(
+  seconds: i64,
+  nanos: i32,
+  largestUnit: TimeUnit
+): Duration {
+  let isNeg = seconds < (0 as i64);
+  let totalAbsSecs = if (isNeg && nanos > 0) -(seconds + (1 as i64)) else absI64(seconds);
+  let absSubNanos = if (isNeg && nanos > 0) NS_PER_SECOND - (nanos as i64) else nanos as i64;
+  let sign = if (isNeg) -1 as i64 else 1 as i64;
+
+  var h: i64 = 0;
+  var min: i64 = 0;
+  var sec: i64 = 0;
+  var ms: i64 = 0;
+  var us: i64 = 0;
+  var ns: i64 = 0;
+
+  match (largestUnit) {
+    case TimeUnit.Hour: {
+      h = div(totalAbsSecs, 3600 as i64);
+      let remH = totalAbsSecs - h * (3600 as i64);
+      min = div(remH, 60 as i64);
+      sec = remH - min * (60 as i64);
+      ms = div(absSubNanos, NS_PER_MS);
+      let remMs = absSubNanos - ms * NS_PER_MS;
+      us = div(remMs, NS_PER_US);
+      ns = remMs - us * NS_PER_US;
+    }
+    case TimeUnit.Minute: {
+      min = div(totalAbsSecs, 60 as i64);
+      sec = totalAbsSecs - min * (60 as i64);
+      ms = div(absSubNanos, NS_PER_MS);
+      let remMs = absSubNanos - ms * NS_PER_MS;
+      us = div(remMs, NS_PER_US);
+      ns = remMs - us * NS_PER_US;
+    }
+    case TimeUnit.Second: {
+      sec = totalAbsSecs;
+      ms = div(absSubNanos, NS_PER_MS);
+      let remMs = absSubNanos - ms * NS_PER_MS;
+      us = div(remMs, NS_PER_US);
+      ns = remMs - us * NS_PER_US;
+    }
+    case TimeUnit.Millisecond: {
+      let subMs = div(absSubNanos, NS_PER_MS);
+      let remMs = absSubNanos - subMs * NS_PER_MS;
+      ms = totalAbsSecs * (1000 as i64) + subMs;
+      us = div(remMs, NS_PER_US);
+      ns = remMs - us * NS_PER_US;
+    }
+    case TimeUnit.Microsecond: {
+      let subUs = div(absSubNanos, NS_PER_US);
+      us = totalAbsSecs * (1000000 as i64) + subUs;
+      ns = absSubNanos - subUs * NS_PER_US;
+    }
+    case TimeUnit.Nanosecond: {
+      ns = totalAbsSecs * NS_PER_SECOND + absSubNanos;
+    }
+  }
+
+  return new Duration(0, 0, 0, 0, h * sign, min * sign, sec * sign, ms * sign, us * sign, ns * sign);
+}
+
+/**
+ * An immutable signed duration of calendar and/or clock time.
+ *
+ * All non-zero fields share the same sign. Unbalanced components (such as
+ * `Duration { minutes: 90 }`) are preserved as constructed until explicitly
+ * balanced or rounded.
+ */
+export final class Duration implements Hashable, Stringable {
+  years: i32;
+  months: i32;
+  weeks: i32;
+  days: i32;
+  hours: i64;
+  minutes: i64;
+  seconds: i64;
+  milliseconds: i64;
+  microseconds: i64;
+  nanoseconds: i64;
+
+  /** The zero duration (`PT0S`). */
+  static ZERO: Duration = new Duration();
+
+  new(
+    this.years = 0,
+    this.months = 0,
+    this.weeks = 0,
+    this.days = 0,
+    this.hours = 0,
+    this.minutes = 0,
+    this.seconds = 0,
+    this.milliseconds = 0,
+    this.microseconds = 0,
+    this.nanoseconds = 0
+  ) {
+    validateSigns(years, months, weeks, days, hours, minutes, seconds, milliseconds, microseconds, nanoseconds);
+  }
+
+  /** Builder syntax: `Duration { hours: 1, minutes: 30 }`. */
+  new [Builder.construct](desc: { props?: DurationFields })
+    : years = if (let { props } = desc) props.years ?? 0 else 0,
+      months = if (let { props } = desc) props.months ?? 0 else 0,
+      weeks = if (let { props } = desc) props.weeks ?? 0 else 0,
+      days = if (let { props } = desc) props.days ?? 0 else 0,
+      hours = if (let { props } = desc) props.hours ?? (0 as i64) else 0 as i64,
+      minutes = if (let { props } = desc) props.minutes ?? (0 as i64) else 0 as i64,
+      seconds = if (let { props } = desc) props.seconds ?? (0 as i64) else 0 as i64,
+      milliseconds = if (let { props } = desc) props.milliseconds ?? (0 as i64) else 0 as i64,
+      microseconds = if (let { props } = desc) props.microseconds ?? (0 as i64) else 0 as i64,
+      nanoseconds = if (let { props } = desc) props.nanoseconds ?? (0 as i64) else 0 as i64 {
+    validateSigns(
+      this.years, this.months, this.weeks, this.days,
+      this.hours, this.minutes, this.seconds,
+      this.milliseconds, this.microseconds, this.nanoseconds
+    );
+  }
+
+  /** Constructs a `Duration` from a record of optional fields. */
+  static from(fields: DurationFields): Duration {
+    return new Duration(
+      fields.years ?? 0,
+      fields.months ?? 0,
+      fields.weeks ?? 0,
+      fields.days ?? 0,
+      fields.hours ?? (0 as i64),
+      fields.minutes ?? (0 as i64),
+      fields.seconds ?? (0 as i64),
+      fields.milliseconds ?? (0 as i64),
+      fields.microseconds ?? (0 as i64),
+      fields.nanoseconds ?? (0 as i64)
+    );
+  }
+
+  /** Converts a `TimeSpan` (exact `i64` nanoseconds) to a `Duration`. */
+  static fromTimeSpan(span: TimeSpan): Duration {
+    let (secs, nanos) = normalizeSecNanos(0 as i64, span as i64);
+    return balanceTimeSecNanos(secs, nanos, TimeUnit.Second);
+  }
+
+  /** `-1` if negative, `0` if all fields are zero, `1` if positive. */
+  sign: i32 {
+    get {
+      if (this.years != 0) return signOfI32(this.years);
+      if (this.months != 0) return signOfI32(this.months);
+      if (this.weeks != 0) return signOfI32(this.weeks);
+      if (this.days != 0) return signOfI32(this.days);
+      if (this.hours != (0 as i64)) return signOfI64(this.hours);
+      if (this.minutes != (0 as i64)) return signOfI64(this.minutes);
+      if (this.seconds != (0 as i64)) return signOfI64(this.seconds);
+      if (this.milliseconds != (0 as i64)) return signOfI64(this.milliseconds);
+      if (this.microseconds != (0 as i64)) return signOfI64(this.microseconds);
+      return signOfI64(this.nanoseconds);
+    }
+  }
+
+  /** True when every field is zero. */
+  blank: boolean { get { return this.sign == 0; } }
+
+  /** True when any calendar field (`years`, `months`, `weeks`, `days`) is non-zero. */
+  hasDateFields: boolean {
+    get {
+      return this.years != 0 || this.months != 0 || this.weeks != 0 || this.days != 0;
+    }
+  }
+
+  /** Returns a copy with all signs inverted. */
+  negated(): Duration {
+    return new Duration(
+      -this.years, -this.months, -this.weeks, -this.days,
+      -this.hours, -this.minutes, -this.seconds,
+      -this.milliseconds, -this.microseconds, -this.nanoseconds
+    );
+  }
+
+  operator -(): Duration {
+    return this.negated();
+  }
+
+  /** Returns a copy with every field made non-negative. */
+  abs(): Duration {
+    return new Duration(
+      absI32(this.years), absI32(this.months), absI32(this.weeks), absI32(this.days),
+      absI64(this.hours), absI64(this.minutes), absI64(this.seconds),
+      absI64(this.milliseconds), absI64(this.microseconds), absI64(this.nanoseconds)
+    );
+  }
+
+  /** Returns a copy with specified fields replaced. */
+  with(fields: DurationFields): Duration {
+    return new Duration(
+      fields.years ?? this.years,
+      fields.months ?? this.months,
+      fields.weeks ?? this.weeks,
+      fields.days ?? this.days,
+      fields.hours ?? this.hours,
+      fields.minutes ?? this.minutes,
+      fields.seconds ?? this.seconds,
+      fields.milliseconds ?? this.milliseconds,
+      fields.microseconds ?? this.microseconds,
+      fields.nanoseconds ?? this.nanoseconds
+    );
+  }
+
+  /**
+   * Converts the time fields (`hours`..`nanoseconds`) to an exact normalized
+   * `(seconds, nanos)` pair (`0 <= nanos < 1_000_000_000`).
+   */
+  timePartSecNanos(): inline (i64, i32) {
+    let secFromMs = div(this.milliseconds, 1000 as i64);
+    let remMs = this.milliseconds - secFromMs * (1000 as i64);
+    let secFromUs = div(this.microseconds, 1000000 as i64);
+    let remUs = this.microseconds - secFromUs * (1000000 as i64);
+    let secFromNs = div(this.nanoseconds, NS_PER_SECOND);
+    let remNs = this.nanoseconds - secFromNs * NS_PER_SECOND;
+
+    let totalSecs = this.hours * (3600 as i64) +
+      this.minutes * (60 as i64) +
+      this.seconds +
+      secFromMs +
+      secFromUs +
+      secFromNs;
+    let totalSubNanos = remMs * NS_PER_MS + remUs * NS_PER_US + remNs;
+    return normalizeSecNanos(totalSecs, totalSubNanos);
+  }
+
+  /**
+   * Converts an exact time-only `Duration` to a `TimeSpan` (`i64` nanoseconds).
+   * Throws `TimeError` if any calendar field (`years`, `months`, `weeks`, `days`)
+   * is non-zero.
+   */
+  toTimeSpan(): TimeSpan {
+    if (this.hasDateFields) {
+      throw new TimeError('Cannot convert a Duration with calendar fields to TimeSpan');
+    }
+    let (secs, nanos) = this.timePartSecNanos();
+    let totalNs = secs * NS_PER_SECOND + (nanos as i64);
+    return totalNs as TimeSpan;
+  }
+
+  /**
+   * Adds two time-only durations, balancing into the largest non-zero unit
+   * present in either operand. Throws `TimeError` if either duration contains
+   * calendar fields (`years`, `months`, `weeks`, `days`) — use `Date.add` or
+   * `DateTime.add` for calendar-relative arithmetic.
+   */
+  add(other: Duration): Duration {
+    if (this.hasDateFields || other.hasDateFields) {
+      throw new TimeError('Duration.add requires a relative date when calendar fields are non-zero');
+    }
+    let (s1, n1) = this.timePartSecNanos();
+    let (s2, n2) = other.timePartSecNanos();
+    let (sumS, sumN) = normalizeSecNanos(s1 + s2, (n1 as i64) + (n2 as i64));
+    let largest = this.#largestTimeUnit(other);
+    return balanceTimeSecNanos(sumS, sumN, largest);
+  }
+
+  operator +(other: Duration): Duration {
+    return this.add(other);
+  }
+
+  /** Subtracts `other` from this time-only duration. */
+  subtract(other: Duration): Duration {
+    return this.add(other.negated());
+  }
+
+  operator -(other: Duration): Duration {
+    return this.subtract(other);
+  }
+
+  #largestTimeUnit(other: Duration): TimeUnit {
+    if (this.hours != (0 as i64) || other.hours != (0 as i64)) return TimeUnit.Hour;
+    if (this.minutes != (0 as i64) || other.minutes != (0 as i64)) return TimeUnit.Minute;
+    if (this.seconds != (0 as i64) || other.seconds != (0 as i64)) return TimeUnit.Second;
+    if (this.milliseconds != (0 as i64) || other.milliseconds != (0 as i64)) return TimeUnit.Millisecond;
+    if (this.microseconds != (0 as i64) || other.microseconds != (0 as i64)) return TimeUnit.Microsecond;
+    return TimeUnit.Nanosecond;
+  }
+
+  /** Rounds and balances a time-only duration according to `options`. */
+  round(options: DurationRoundOptions): Duration {
+    if (this.hasDateFields) {
+      throw new TimeError('Duration.round requires a relative date when calendar fields are non-zero');
+    }
+    let smallest = options.smallestUnit ?? TimeUnit.Nanosecond;
+    let defaultLargest = this.#largestTimeUnit(Duration.ZERO);
+    // Enum ordinals run Hour(0) < Minute(1) < Second(2) < Millisecond(3) < Microsecond(4) < Nanosecond(5),
+    // so a larger unit has a smaller ordinal.
+    let largest = if (let { largestUnit } = options) {
+      if ((largestUnit as i32) > (smallest as i32)) {
+        throw new TimeError('largestUnit cannot be smaller than smallestUnit');
+      }
+      largestUnit
+    } else if ((defaultLargest as i32) > (smallest as i32)) {
+      smallest
+    } else {
+      defaultLargest
+    };
+    let inc = options.roundingIncrement ?? 1;
+    let mode = options.roundingMode ?? RoundingMode.HalfExpand;
+
+    let (secs, nanos) = this.timePartSecNanos();
+    let (rSecs, rNanos) = roundSecNanos(secs, nanos, smallest, inc, mode);
+    return balanceTimeSecNanos(rSecs, rNanos, largest);
+  }
+
+  /** Returns the total length of a time-only duration in `unit` as an `f64`. */
+  total(unit: TimeUnit): f64 {
+    if (this.hasDateFields) {
+      throw new TimeError('Duration.total requires a relative date when calendar fields are non-zero');
+    }
+    let (secs, nanos) = this.timePartSecNanos();
+    let totalSecs = (secs as f64) + ((nanos as f64) / 1000000000.0);
+    return match (unit) {
+      case TimeUnit.Hour: totalSecs / 3600.0
+      case TimeUnit.Minute: totalSecs / 60.0
+      case TimeUnit.Second: totalSecs
+      case TimeUnit.Millisecond: totalSecs * 1000.0
+      case TimeUnit.Microsecond: totalSecs * 1000000.0
+      case TimeUnit.Nanosecond: (secs as f64) * 1000000000.0 + (nanos as f64)
+    };
+  }
+
+  equals(other: Duration): boolean {
+    return this.years == other.years &&
+      this.months == other.months &&
+      this.weeks == other.weeks &&
+      this.days == other.days &&
+      this.hours == other.hours &&
+      this.minutes == other.minutes &&
+      this.seconds == other.seconds &&
+      this.milliseconds == other.milliseconds &&
+      this.microseconds == other.microseconds &&
+      this.nanoseconds == other.nanoseconds;
+  }
+
+  operator ==(other: Duration): boolean {
+    return this.equals(other);
+  }
+
+  hashCode(): i32 {
+    var h = this.years;
+    h = h * 31 + this.months;
+    h = h * 31 + this.weeks;
+    h = h * 31 + this.days;
+    h = h * 31 + (this.hours as i32);
+    h = h * 31 + (this.minutes as i32);
+    h = h * 31 + (this.seconds as i32);
+    h = h * 31 + (this.milliseconds as i32);
+    h = h * 31 + (this.microseconds as i32);
+    h = h * 31 + (this.nanoseconds as i32);
+    return h;
+  }
+
+  /** Formats this duration in ISO 8601 format (for example, `P1DT2H30M`, `PT0S`). */
+  toString(): String {
+    let s = this.sign;
+    if (s == 0) {
+      return 'PT0S';
+    }
+    let sb = new StringBuilder(24);
+    if (s < 0) {
+      sb.appendByte(45); // '-'
+    }
+    sb.appendByte(80); // 'P'
+
+    let y = absI32(this.years);
+    let mo = absI32(this.months);
+    let w = absI32(this.weeks);
+    let d = absI32(this.days);
+    if (y != 0) { sb.append(`${y}Y`); }
+    if (mo != 0) { sb.append(`${mo}M`); }
+    if (w != 0) { sb.append(`${w}W`); }
+    if (d != 0) { sb.append(`${d}D`); }
+
+    let h = absI64(this.hours);
+    let min = absI64(this.minutes);
+    let sec = absI64(this.seconds);
+    let ms = absI64(this.milliseconds);
+    let us = absI64(this.microseconds);
+    let ns = absI64(this.nanoseconds);
+
+    if (h != (0 as i64) || min != (0 as i64) || sec != (0 as i64) ||
+        ms != (0 as i64) || us != (0 as i64) || ns != (0 as i64)) {
+      sb.appendByte(84); // 'T'
+      if (h != (0 as i64)) { sb.append(`${h}H`); }
+      if (min != (0 as i64)) { sb.append(`${min}M`); }
+
+      if (sec != (0 as i64) || ms != (0 as i64) || us != (0 as i64) || ns != (0 as i64)) {
+        // Combine seconds + subseconds for ISO 8601 decimal seconds format.
+        let extraFromMs = div(ms, 1000 as i64);
+        let remMs = ms - extraFromMs * (1000 as i64);
+        let extraFromUs = div(us, 1000000 as i64);
+        let remUs = us - extraFromUs * (1000000 as i64);
+        let extraFromNs = div(ns, NS_PER_SECOND);
+        let remNs = ns - extraFromNs * NS_PER_SECOND;
+        let subTotal = remMs * NS_PER_MS + remUs * NS_PER_US + remNs;
+        let carry = div(subTotal, NS_PER_SECOND);
+        let totalSecs = sec + extraFromMs + extraFromUs + extraFromNs + carry;
+        let subNs = (subTotal - carry * NS_PER_SECOND) as i32;
+
+        sb.append(`${totalSecs}`);
+        if (subNs != 0) {
+          sb.appendByte(46); // '.'
+          var frac = subNs;
+          var width = 9;
+          while (width > 0 && frac % 10 == 0) {
+            frac = div(frac, 10);
+            width -= 1;
+          }
+          var divisor = 1;
+          var i = 1;
+          while (i < width) {
+            divisor *= 10;
+            i += 1;
+          }
+          while (divisor > 0) {
+            sb.appendByte((48 + div(frac, divisor)));
+            frac = frac % divisor;
+            divisor = div(divisor, 10);
+          }
+        }
+        sb.appendByte(83); // 'S'
+      }
+    }
+    return sb.toString();
+  }
+
+  [Stringable.toString](): String {
+    return this.toString();
+  }
+}

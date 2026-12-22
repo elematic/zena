@@ -1,0 +1,232 @@
+/**
+ * `Instant`: an exact point on the Unix epoch timeline (`1970-01-01T00:00:00Z`),
+ * independent of time zone or calendar.
+ *
+ * Stored as `(seconds: i64, nanos: i32)` with `0 <= nanos < 1_000_000_000`,
+ * matching `wasi:clocks/system-clock@0.3.0` and covering Temporal's full
+ * `±10^8` days range without `BigInt` overhead.
+ */
+
+import { BigInt } from 'zena:bigint';
+import { StringBuilder } from 'zena:core';
+import { div } from 'zena:math';
+import { Duration, balanceTimeSecNanos } from './duration.zena';
+import {
+  NS_PER_SECOND,
+  appendIsoDate, appendIsoTime, civilFromDays, floorDivI64,
+} from './iso.zena';
+import { TimeSpan } from './monotonic.zena';
+import { RoundingMode, TimeError, TimeUnit } from './options.zena';
+import { normalizeSecNanos, roundSecNanos, validateTimeIncrement } from './rounding.zena';
+
+/** Minimum `Instant` epoch seconds: `-10^8` days (`-271821-04-20T00:00:00Z`). */
+export let MIN_INSTANT_SECONDS: i64 = -8640000000000;
+
+/** Maximum `Instant` epoch seconds: `+10^8` days (`+275760-09-13T00:00:00Z`). */
+export let MAX_INSTANT_SECONDS: i64 = 8640000000000;
+
+let SECS_PER_DAY: i64 = 86400;
+
+/** Options for `Instant.until(...)` and `Instant.since(...)`. */
+export type InstantDifferenceOptions = {
+  largestUnit?: TimeUnit,
+  smallestUnit?: TimeUnit,
+  roundingIncrement?: i32,
+  roundingMode?: RoundingMode,
+};
+
+/** Options for `Instant.round(...)`. */
+export type InstantRoundOptions = {
+  smallestUnit: TimeUnit,
+  roundingIncrement?: i32,
+  roundingMode?: RoundingMode,
+};
+
+function checkInstantLimits(seconds: i64, nanos: i32) {
+  if (seconds < MIN_INSTANT_SECONDS || seconds > MAX_INSTANT_SECONDS ||
+      (seconds == MAX_INSTANT_SECONDS && nanos > 0)) {
+    throw new TimeError(`Instant epoch seconds ${seconds} is outside Temporal limits`);
+  }
+}
+
+/**
+ * An exact point in time relative to the Unix epoch (`1970-01-01T00:00:00Z`)
+ * with nanosecond precision.
+ */
+export final class Instant implements Hashable, Stringable {
+  #seconds: i64;
+  #nanos: i32;
+
+  new #raw(this.#seconds, this.#nanos);
+
+  /** The Unix epoch: `1970-01-01T00:00:00Z`. */
+  static EPOCH: Instant = new Instant.#raw(0 as i64, 0);
+
+  /** Constructs an `Instant` from Unix epoch seconds and optional nanoseconds (`0..999_999_999`). */
+  static fromEpochSeconds(seconds: i64, nanoseconds: i32 = 0): Instant {
+    let (s, n) = normalizeSecNanos(seconds, nanoseconds as i64);
+    checkInstantLimits(s, n);
+    return new Instant.#raw(s, n);
+  }
+
+  /** Constructs an `Instant` from Unix epoch milliseconds. */
+  static fromEpochMilliseconds(ms: i64): Instant {
+    let s = floorDivI64(ms, 1000 as i64);
+    let remMs = (ms - s * (1000 as i64)) as i32;
+    let n = remMs * 1000000;
+    checkInstantLimits(s, n);
+    return new Instant.#raw(s, n);
+  }
+
+  /** Constructs an `Instant` from exact Unix epoch nanoseconds (`BigInt`). */
+  static fromEpochNanoseconds(ns: BigInt): Instant {
+    let billion = BigInt.from(NS_PER_SECOND);
+    let (q, r) = ns.divRem(billion);
+    var secs = q.toI64();
+    var rem = r.toI64();
+    if (rem < (0 as i64)) {
+      secs -= 1 as i64;
+      rem += NS_PER_SECOND;
+    }
+    let nanos = rem as i32;
+    checkInstantLimits(secs, nanos);
+    return new Instant.#raw(secs, nanos);
+  }
+
+  /** Whole seconds since the Unix epoch (floored toward `-Infinity`). */
+  epochSeconds: i64 { get { return this.#seconds; } }
+
+  /** Whole milliseconds since the Unix epoch (floored toward `-Infinity`). */
+  epochMilliseconds: i64 {
+    get {
+      return this.#seconds * (1000 as i64) + (div(this.#nanos, 1000000) as i64);
+    }
+  }
+
+  /** Sub-second nanosecond offset in `0..999_999_999`. */
+  subsecondNanoseconds: i32 { get { return this.#nanos; } }
+
+  /** Exact nanoseconds since the Unix epoch as a `BigInt`. */
+  epochNanoseconds(): BigInt {
+    return BigInt.from(this.#seconds) * BigInt.from(NS_PER_SECOND) + BigInt.from(this.#nanos);
+  }
+
+  /** Shifts this instant forward by `duration` (time units only). */
+  add(duration: Duration): Instant {
+    if (duration.hasDateFields) {
+      throw new TimeError('Instant.add does not accept calendar fields (years, months, weeks, days)');
+    }
+    let (ds, dn) = duration.timePartSecNanos();
+    let (s, n) = normalizeSecNanos(this.#seconds + ds, (this.#nanos as i64) + (dn as i64));
+    checkInstantLimits(s, n);
+    return new Instant.#raw(s, n);
+  }
+
+  operator +(duration: Duration): Instant {
+    return this.add(duration);
+  }
+
+  /** Shifts this instant forward by an exact `TimeSpan` (zero allocation). */
+  operator +(span: TimeSpan): Instant {
+    let (s, n) = normalizeSecNanos(this.#seconds, (this.#nanos as i64) + (span as i64));
+    checkInstantLimits(s, n);
+    return new Instant.#raw(s, n);
+  }
+
+  /** Shifts this instant backward by `duration` (time units only). */
+  subtract(duration: Duration): Instant {
+    return this.add(duration.negated());
+  }
+
+  operator -(duration: Duration): Instant {
+    return this.subtract(duration);
+  }
+
+  /** Shifts this instant backward by an exact `TimeSpan`. */
+  operator -(span: TimeSpan): Instant {
+    let (s, n) = normalizeSecNanos(this.#seconds, (this.#nanos as i64) - (span as i64));
+    checkInstantLimits(s, n);
+    return new Instant.#raw(s, n);
+  }
+
+  /**
+   * Returns the duration from `this` to `other` (positive when `other > this`).
+   * Defaults to `largestUnit: TimeUnit.Second`, `smallestUnit: TimeUnit.Nanosecond`,
+   * `roundingMode: RoundingMode.Trunc`.
+   */
+  until(other: Instant, options: InstantDifferenceOptions | null = null): Duration {
+    let largest = if (options == null) TimeUnit.Second else options.largestUnit ?? TimeUnit.Second;
+    let smallest = if (options == null) TimeUnit.Nanosecond else options.smallestUnit ?? TimeUnit.Nanosecond;
+    let inc = if (options == null) 1 else options.roundingIncrement ?? 1;
+    let mode = if (options == null) RoundingMode.Trunc else options.roundingMode ?? RoundingMode.Trunc;
+
+    let (ds, dn) = normalizeSecNanos(other.#seconds - this.#seconds, (other.#nanos as i64) - (this.#nanos as i64));
+    let (rs, rn) = roundSecNanos(ds, dn, smallest, inc, mode);
+    return balanceTimeSecNanos(rs, rn, largest);
+  }
+
+  /**
+   * Returns the duration from `other` to `this` (positive when `this > other`).
+   */
+  since(other: Instant, options: InstantDifferenceOptions | null = null): Duration {
+    return other.until(this, options);
+  }
+
+  /** Exact duration from `other` to `this` (default `largestUnit: TimeUnit.Second`). */
+  operator -(other: Instant): Duration {
+    return this.since(other);
+  }
+
+  /** Rounds this instant to `options.smallestUnit` and `options.roundingIncrement`. */
+  round(options: InstantRoundOptions): Instant {
+    let unit = options.smallestUnit;
+    let inc = options.roundingIncrement ?? 1;
+    let mode = options.roundingMode ?? RoundingMode.HalfExpand;
+    validateTimeIncrement(inc, unit, true);
+
+    let (rs, rn) = roundSecNanos(this.#seconds, this.#nanos, unit, inc, mode);
+    checkInstantLimits(rs, rn);
+    return new Instant.#raw(rs, rn);
+  }
+
+  equals(other: Instant): boolean {
+    return this.#seconds == other.#seconds && this.#nanos == other.#nanos;
+  }
+
+  operator ==(other: Instant): boolean {
+    return this.equals(other);
+  }
+
+  compareTo(other: Instant): i32 {
+    if (this.#seconds < other.#seconds) return -1;
+    if (this.#seconds > other.#seconds) return 1;
+    if (this.#nanos < other.#nanos) return -1;
+    if (this.#nanos > other.#nanos) return 1;
+    return 0;
+  }
+
+  hashCode(): i32 {
+    let lo = this.#seconds as i32;
+    let hi = (this.#seconds >> (32 as i64)) as i32;
+    return lo ^ (hi * 31) ^ this.#nanos;
+  }
+
+  /** Formats this instant in ISO 8601 UTC format (for example, `2026-12-22T12:58:37Z`). */
+  toString(): String {
+    let days = floorDivI64(this.#seconds, SECS_PER_DAY);
+    let secOfDay = this.#seconds - days * SECS_PER_DAY;
+    let timeNanos = secOfDay * NS_PER_SECOND + (this.#nanos as i64);
+    let (y, m, d) = civilFromDays(days);
+
+    let sb = new StringBuilder(32);
+    appendIsoDate(sb, y, m, d);
+    sb.appendByte(84); // 'T'
+    appendIsoTime(sb, timeNanos);
+    sb.appendByte(90); // 'Z'
+    return sb.toString();
+  }
+
+  [Stringable.toString](): String {
+    return this.toString();
+  }
+}

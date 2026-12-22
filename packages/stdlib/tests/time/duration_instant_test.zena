@@ -1,0 +1,200 @@
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue, throws } from 'zena:assert';
+import { BigInt } from 'zena:bigint';
+import {
+  Date, DateTime, DateTimeUnit, DateUnit, Duration, Instant, Overflow,
+  RoundingMode, Time, TimeUnit, YearMonth, milliseconds, sleep,
+} from 'zena:time';
+
+export let tests = suite('zena:time Duration, Instant, and arithmetic', () => {
+  test('Duration construction, builder, sign, and toString', () => {
+    let d = Duration { hours: 1, minutes: 30, seconds: 5, milliseconds: 250 };
+    equal(d.hours, 1 as i64);
+    equal(d.minutes, 30 as i64);
+    equal(d.seconds, 5 as i64);
+    equal(d.milliseconds, 250 as i64);
+    equal(d.sign, 1);
+    isFalse(d.blank);
+    equal(d.toString(), 'PT1H30M5.25S');
+
+    equal(Duration.ZERO.toString(), 'PT0S');
+    isTrue(Duration.ZERO.blank);
+    equal(Duration.ZERO.sign, 0);
+
+    let neg = -d;
+    equal(neg.sign, -1);
+    equal(neg.toString(), '-PT1H30M5.25S');
+    equal(neg.abs(), d);
+
+    let cal = Duration { years: 1, months: 2, weeks: 3, days: 4 };
+    equal(cal.toString(), 'P1Y2M3W4D');
+
+    // Mixed signs throw TimeError.
+    throws(() => {
+      new Duration(1, -1);
+    });
+    throws(() => {
+      Duration.from({ hours: 1, minutes: -5 });
+    });
+  });
+
+  test('Duration arithmetic, rounding, total, and TimeSpan conversion', () => {
+    let a = Duration { hours: 1, minutes: 40 };
+    let b = Duration { minutes: 35 };
+    let sum = a + b;
+    equal(sum.toString(), 'PT2H15M');
+    equal((sum - a).toString(), 'PT35M');
+
+    let r = (Duration { seconds: 95 }).round({
+      smallestUnit: TimeUnit.Minute,
+      roundingMode: RoundingMode.HalfExpand,
+    });
+    equal(r.toString(), 'PT2M');
+
+    let rEven1 = (Duration { seconds: 90 }).round({
+      smallestUnit: TimeUnit.Minute,
+      largestUnit: TimeUnit.Minute,
+      roundingMode: RoundingMode.HalfEven,
+    });
+    equal(rEven1.minutes, 2 as i64); // 1.5 -> 2 (even)
+
+    let rEven2 = (Duration { seconds: 150 }).round({
+      smallestUnit: TimeUnit.Minute,
+      largestUnit: TimeUnit.Minute,
+      roundingMode: RoundingMode.HalfEven,
+    });
+    equal(rEven2.minutes, 2 as i64); // 2.5 -> 2 (even)
+
+    equal((Duration { hours: 1, minutes: 30 }).total(TimeUnit.Minute), 90.0);
+
+    let ts = (Duration { milliseconds: 500 }).toTimeSpan();
+    equal(ts as i64, milliseconds(500) as i64);
+    equal(Duration.fromTimeSpan(milliseconds(1500)).toString(), 'PT1.5S');
+  });
+
+  test('Instant construction, epoch conversions, and BigInt interop', () => {
+    equal(Instant.EPOCH.toString(), '1970-01-01T00:00:00Z');
+    equal(Instant.EPOCH.epochSeconds, 0 as i64);
+    equal(Instant.EPOCH.epochMilliseconds, 0 as i64);
+    equal(Instant.EPOCH.subsecondNanoseconds, 0);
+
+    let preEpoch = Instant.fromEpochSeconds(0 as i64, -1);
+    equal(preEpoch.epochSeconds, -1 as i64);
+    equal(preEpoch.subsecondNanoseconds, 999999999);
+    equal(preEpoch.toString(), '1969-12-31T23:59:59.999999999Z');
+    equal(preEpoch.epochNanoseconds(), BigInt.from(-1));
+
+    let fromMs = Instant.fromEpochMilliseconds(-1 as i64);
+    equal(fromMs.toString(), '1969-12-31T23:59:59.999Z');
+
+    let bigNs = BigInt.from('1797944317123456789');
+    let inst = Instant.fromEpochNanoseconds(bigNs);
+    equal(inst.epochNanoseconds(), bigNs);
+    equal(inst.subsecondNanoseconds, 123456789);
+
+    // Beyond Temporal limits throws.
+    throws(() => {
+      Instant.fromEpochSeconds(8640000000001 as i64);
+    });
+  });
+
+  test('Instant arithmetic, TimeSpan operators, until/since, and round', () => {
+    let t0 = Instant.fromEpochSeconds(1700000000 as i64, 500000000);
+    let t1 = t0 + Duration { hours: 2, minutes: 30 };
+    equal(t1.epochSeconds, 1700009000 as i64);
+    equal(t1.subsecondNanoseconds, 500000000);
+    isTrue(t0 < t1);
+
+    let diff = t1 - t0;
+    equal(diff.seconds, 9000 as i64);
+
+    let diffHours = t0.until(t1, { largestUnit: TimeUnit.Hour });
+    equal(diffHours.toString(), 'PT2H30M');
+
+    // Zero-alloc TimeSpan shift
+    let t2 = t0 + milliseconds(500);
+    equal(t2.epochSeconds, 1700000001 as i64);
+    equal(t2.subsecondNanoseconds, 0);
+    equal(t2 - milliseconds(500), t0);
+
+    // Rounding
+    let rounded = t0.round({
+      smallestUnit: TimeUnit.Second,
+      roundingMode: RoundingMode.HalfExpand,
+    });
+    equal(rounded.epochSeconds, 1700000001 as i64);
+    equal(rounded.subsecondNanoseconds, 0);
+
+    // Calendar units rejected on Instant.add
+    throws(() => {
+      t0.add(Duration { days: 1 });
+    });
+  });
+
+  test('Date arithmetic and until/since', () => {
+    let jan31 = new Date(2025, 1, 31);
+    equal((jan31 + Duration { months: 1 }).toString(), '2025-02-28');
+    equal((new Date(2024, 1, 31) + Duration { months: 1 }).toString(), '2024-02-29');
+
+    throws(() => {
+      jan31.add(Duration { months: 1 }, { overflow: Overflow.Reject });
+    });
+
+    let d1 = new Date(2024, 1, 15);
+    let d2 = new Date(2026, 4, 10);
+    equal((d2 - d1).days, 816);
+    equal(d1.until(d2, { largestUnit: DateUnit.Year }).toString(), 'P2Y2M26D');
+    equal(d1.until(d2, { largestUnit: DateUnit.Month }).toString(), 'P26M26D');
+    equal(d1.until(d2, { largestUnit: DateUnit.Week }).toString(), 'P116W4D');
+    equal(d2.until(d1, { largestUnit: DateUnit.Year }).toString(), '-P2Y2M26D');
+  });
+
+  test('Time arithmetic and rounding', () => {
+    let late = new Time(23, 30, 0);
+    equal((late + Duration { hours: 1, minutes: 15 }).toString(), '00:45:00');
+    equal((new Time(0, 30, 0) - Duration { hours: 1 }).toString(), '23:30:00');
+
+    let diff = new Time(14, 45, 0) - new Time(9, 15, 0);
+    equal(diff.toString(), 'PT5H30M');
+
+    let almostMidnight = new Time(23, 59, 59, 900);
+    let wrapped = almostMidnight.round({
+      smallestUnit: TimeUnit.Minute,
+      roundingMode: RoundingMode.HalfExpand,
+    });
+    equal(wrapped.toString(), '00:00:00');
+  });
+
+  test('YearMonth arithmetic and until', () => {
+    let ym = new YearMonth(2025, 11);
+    equal((ym + Duration { months: 3 }).toString(), '2026-02');
+    equal((ym - Duration { years: 1, months: 2 }).toString(), '2024-09');
+    equal(ym.until(new YearMonth(2027, 2)).toString(), 'P1Y3M');
+    equal(ym.until(new YearMonth(2027, 2), { largestUnit: DateUnit.Month }).toString(), 'P15M');
+  });
+
+  test('DateTime arithmetic, sign-balanced until, and day-carry rounding', () => {
+    let dt = new DateTime(2026, 12, 31, 23, 30, 0);
+    equal((dt + Duration { hours: 1 }).toString(), '2027-01-01T00:30:00');
+    equal((dt + Duration { days: 1, hours: 2 }).toString(), '2027-01-02T01:30:00');
+
+    // Sign balancing: 2026-01-01T20:00 until 2026-01-02T08:00 is PT12H (0 days, 12 hours)
+    let a = new DateTime(2026, 1, 1, 20, 0, 0);
+    let b = new DateTime(2026, 1, 2, 8, 0, 0);
+    equal(a.until(b).toString(), 'PT12H');
+    equal(b.until(a).toString(), '-PT12H');
+    equal(a.until(b, { largestUnit: DateTimeUnit.Minute }).toString(), 'PT720M');
+
+    // Rounding carries across year boundary
+    let nyEve = new DateTime(2026, 12, 31, 23, 59, 59, 600);
+    let nextYear = nyEve.round({
+      smallestUnit: TimeUnit.Second,
+      roundingMode: RoundingMode.HalfExpand,
+    });
+    equal(nextYear.toString(), '2027-01-01T00:00:00');
+  });
+
+  test('sleep accepts Duration overload', async () => {
+    await sleep(Duration { milliseconds: 1 });
+  });
+});
