@@ -276,7 +276,10 @@ Features that distinguish Zena from TypeScript:
 - **Workers**: parallel execution in other instances of the program's own
   module, with typed channels, compiler-written encoders for the program's
   classes, calls on a pool, and objects in one worker called from another.
-  Nothing is built. Plan, in eight stages, in
+  The first of eight stages is implemented: `zena:worker` starts a worker
+  at a top-level function and exchanges byte messages with it over
+  bounded channels, on wasmtime. What remains: the other seven stages,
+  starting with typed messages, and workers on JavaScript hosts. Plan in
   [concurrency.md](docs/design/concurrency.md).
 - **Numeric Unit Types & Units of Measure**: Statically verified physical units and units of measure (e.g. preventing adding meters to feet at compile time). Design in [units-of-measure.md](docs/design/units-of-measure.md).
 - **Scientific, mathematical and financial computing**: a libm in
