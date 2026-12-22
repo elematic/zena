@@ -273,6 +273,11 @@ await x` pays the bare-value queue hop for nothing — return
 Features that distinguish Zena from TypeScript:
 
 - **Ownership & Affine Resources** (Track O): `Own<T>`/`Borrow<T>`/`Unmanaged<T>`, second-class borrows, a checker flow graph, and implicit drop — one release mechanism shared by WIT handles, WASI descriptors, linear-memory allocations and FFI pointers. Plan of record in [ownership.md](docs/design/ownership.md); phase 2 step 4 above is its first milestone.
+- **Workers**: parallel execution in other instances of the program's own
+  module, with typed channels, compiler-written encoders for the program's
+  classes, calls on a pool, and objects in one worker called from another.
+  Nothing is built. Plan, in eight stages, in
+  [concurrency.md](docs/design/concurrency.md).
 - **Numeric Unit Types & Units of Measure**: Statically verified physical units and units of measure (e.g. preventing adding meters to feet at compile time). Design in [units-of-measure.md](docs/design/units-of-measure.md).
 - **Scientific, mathematical and financial computing**: a libm in
   `zena:math`, operator completeness, numeric literals, a `Number`

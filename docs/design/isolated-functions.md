@@ -234,15 +234,17 @@ instead of maintaining a second `Value`-building overload.
 
 ### Worker tasks
 
-In [concurrency.md](./concurrency.md#sendable-closures), parallel workers run
-closures in separate threads or WebAssembly worker instances. Under the worker
-polyfill, the main instance cannot share its GC heap with a worker, so
-`parallel.map(items, (item) => transform(item, config))` extracts the lambda
-and `transform` into a worker entry point, serializes `config` and `items`, and
-dispatches `(fn_id, captures, args)` to the worker. When WebAssembly
-shared-everything threads arrive, the same capture and purity rules hold while
-the compiler can switch from serialized transfer to direct sharing of
-`Frozen<T>` values.
+In [concurrency.md](./concurrency.md#closures-that-cross), a worker is a
+second instance of the program's module on another thread, and a pool runs
+closures on workers. The main instance cannot share its GC heap with a worker,
+so `pool.map(items, (item) => transform(item, config))` gives the closure a
+function number, encodes `config` and `items`, and sends
+`(function number, captures, argument)` to a worker. When WebAssembly
+shared-everything threads arrive, the same capture rules hold while the
+compiler can switch from encoded transfer to direct sharing of `Frozen<T>`
+values. That document recommends letting a worker function use module
+variables, each worker having its own copy, which is looser than the
+`effect-free` grade in the table above; the choice is open there.
 
 ### Compile-time macros
 
@@ -436,7 +438,7 @@ WebAssembly functions.
 - **Capture serialization.** Host-facing targets (`window`, `shader`) pass
   captures through the target's fixed ABI (WIT `list<value>` or uniform
   buffers), while Zena-to-Zena worker tasks can use a generated binary
-  serializer ([concurrency.md](./concurrency.md#generated-binary-serialization)).
+  encoder ([concurrency.md](./concurrency.md#how-encoders-are-built)).
   Whether both share a single `Serializable` trait check in the type checker is
   open.
 - **Higher-order pure functions.** Accepting a pure function value as a

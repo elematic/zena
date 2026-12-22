@@ -21,9 +21,9 @@ Four other designs need it:
 | [filesystem.md](./filesystem.md)                         | WASI descriptors           | descriptor drop        |
 | FFI (a peer language in the same binary)                 | foreign allocations        | the peer's deallocator |
 
-[concurrency.md](./concurrency.md) needs the same machinery from a different
-direction: a value safe to hand to another thread is one this document would
-call uniquely owned. See [Parallelism](#parallelism).
+[concurrency.md](./concurrency.md) uses the same machinery for workers: a
+channel end or a remote object is an owned handle that moves to another thread.
+See [Parallelism](#parallelism).
 
 Two design constraints shape everything below:
 
@@ -2110,23 +2110,20 @@ dataflow.
 
 ### Parallelism
 
-[concurrency.md](./concurrency.md) designs `isolated<T>`, `frozen<T>` and scoped
-`borrow`/`share` from the parallelism side. That is this document's machinery
-specialised to threads, and the two vocabularies should be reconciled to one
-before either is built, or Zena ends up with two ownership systems and two borrow
-checkers:
+[concurrency.md](./concurrency.md) plans parallelism with workers: instances of
+the program's module on other threads, each with its own heap. It uses this
+document's vocabulary and adds one type.
 
-| concurrency.md                      | Here                    | Note                                                                                                                                                                                                            |
-| ----------------------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `isolated<T>`                       | `Own<T>`                | Unique, transferable, move-on-transfer — the same type. `isolated` is a thread-specific name for a general property.                                                                                            |
-| `borrow child` (scoped, exclusive)  | `BorrowMut<T>`          | The same exclusive borrow; `parallel.scope` is a second-class borrow with a wider frame.                                                                                                                        |
-| `share treeRef` (scoped, read-only) | `Borrow<T>`             | Shared immutable borrow.                                                                                                                                                                                        |
-| `frozen<T>`                         | _no equivalent_         | Genuinely additional: deep immutability is about transitive reachability, not uniqueness, and is what makes a value safely _shareable_ rather than merely borrowable. Keep it, defined against this vocabulary. |
-| regions                             | region-as-affine-handle | The same idea as linear memory's regions, above.                                                                                                                                                                |
+| Workers use                                | For                                                                                                                  |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- |
+| `resource class` and `Own<T>`              | A worker, a channel end, a remote object and a shared byte buffer. Sending one moves it; dropping one closes it.     |
+| `Frozen<T>` (new there)                    | A deeply immutable value that many workers read. Deep immutability is about what is reachable, not about uniqueness. |
+| `Own<C>` over an ordinary class, `Borrow`s | Moving or lending an object graph without copying it. This needs a heap that threads share, and is not designed.     |
 
-This is the main consumer of `Own<C>` over ordinary classes: a data structure
-handed to another thread has nothing to release, but must not be aliased once
-transferred.
+While each worker has its own heap, a value that is not a resource crosses by
+being copied, so workers do not need `Own<C>` over ordinary classes. With a
+shared heap they are its main consumer: a data structure handed to another
+thread has nothing to release, but must not be aliased once transferred.
 
 ---
 
@@ -2722,8 +2719,9 @@ case into the general rule and re-declare the handles as
 5. Raw linear-memory access: privileged allocator module, or a general `unsafe`?
 6. Mutable-field narrowing: stay restrictive, adopt TypeScript's unsoundness, or
    use whole-program reachability for `#private` fields?
-7. Reconciling concurrency.md's `isolated`/`frozen`/`borrow` vocabulary with
-   `Own`/`Borrow`.
+7. `Own<I>` and `Borrow<I>` over an interface `I`, which a handle to an object
+   in another worker needs (`Remote` in [concurrency.md](./concurrency.md),
+   stage 5).
 8. Are `Resource<C>` and `Own<T>` one type or two?
 9. Should bindgen synthesize `dispose()` for generated WIT wrappers? The release
    is always "call the imported drop function with `this.#handle`", so it can;
@@ -2757,7 +2755,7 @@ case into the general rule and re-declare the handles as
 - [components/wit-interop.md](./components/wit-interop.md) — WIT resources, the motivating case
 - [linear-memory.md](./linear-memory.md) — allocators
 - [filesystem.md](./filesystem.md) — WASI descriptors
-- [concurrency.md](./concurrency.md) — parallelism; the vocabulary to reconcile
+- [concurrency.md](./concurrency.md) — workers, which use owned handles and add `Frozen<T>`
 - [equality.md](./equality.md) — member-level `where` bounds, which O3.5 uses
 - [exceptions.md](./exceptions.md) — `try`/`finally`, whose region `using` shares
 - [self-hosted-compiler.md](./self-hosted-compiler.md) — `SemanticModel` side tables
