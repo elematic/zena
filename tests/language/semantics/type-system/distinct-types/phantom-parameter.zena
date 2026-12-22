@@ -1,0 +1,61 @@
+// @mode: check
+
+// A type parameter that a distinct type's target does not mention still
+// tells two instantiations apart: `Ptr<i32>` is not a `Ptr<String>`, though
+// both are an `i32` when the program runs.
+
+distinct type Ptr<T> = i32;
+distinct type Wrapped<T> = T;
+distinct type Tagged<T, Tag> = T;
+opaque type Sealed<T> = i32;
+type Ignores<T> = i32;
+distinct type Through<T> = Ignores<T>;
+
+class Animal {}
+class Dog extends Animal {}
+
+class Feet {}
+class Meters {}
+
+function takeString(p: Ptr<String>): void {}
+
+function check(dog: Dog): void {
+  let p = 1 as Ptr<i32>;
+  let same: Ptr<i32> = p;
+  takeString(p); // @error: Type mismatch
+  let q: Ptr<String> = p; // @error: Type mismatch
+
+  let s = 1 as Sealed<i32>;
+  let t: Sealed<String> = s; // @error: Type mismatch
+
+  // A subclass is a different argument too: nothing of the type holds a
+  // `Dog`, so there is no value for the wider type to be true of.
+  let pd = 1 as Ptr<Dog>;
+  let pa: Ptr<Animal> = pd; // @error: Type mismatch
+
+  // A parameter the target mentions is compared through the target, as
+  // before.
+  let d = dog as Wrapped<Dog>;
+  let a: Wrapped<Animal> = d;
+  let w = 1 as Wrapped<i32>;
+  let x: Wrapped<String> = w; // @error: Type mismatch
+
+  // One parameter of each kind.
+  let feet = dog as Tagged<Dog, Feet>;
+  let wider: Tagged<Animal, Feet> = feet;
+  let meters: Tagged<Dog, Meters> = feet; // @error: Type mismatch
+
+  // The target names the parameter, and only to hand it to an alias that
+  // drops it.
+  let through = 1 as Through<i32>;
+  let other: Through<String> = through; // @error: Type mismatch
+}
+
+// Inside a generic function the argument is the function's own parameter.
+function keep<T>(p: Ptr<T>): Ptr<T> {
+  return p;
+}
+
+function change<T, U>(p: Ptr<T>): Ptr<U> {
+  return p; // @error: Type mismatch
+}

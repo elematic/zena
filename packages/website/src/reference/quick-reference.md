@@ -1275,6 +1275,19 @@ let s: Seconds = 5 as Seconds;
 let x = m + s;  // ❌ Error: type mismatch
 ```
 
+A type parameter makes two distinct types different even when the underlying
+type does not use it:
+
+```zena
+distinct type Id<T> = i32;
+
+class User {}
+class Order {}
+
+let user = 7 as Id<User>;
+let order: Id<Order> = user;  // ❌ Error: type mismatch
+```
+
 ### Refinement Types
 
 A type with a condition its values satisfy. A literal is checked at compile
