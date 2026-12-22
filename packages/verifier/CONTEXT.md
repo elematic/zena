@@ -1849,8 +1849,15 @@ package depended on a fact.
 failures that the example really breaks the clause. A file is compiled
 once and shared by the tests.
 
-The test program links the whole compiler, so compiling it takes most
-of a minute. Running it takes under a second.
+A test program links the whole compiler, so compiling one takes most
+of a minute, whichever test file it is built from. So the `test` script
+builds one program for all of them, `test/all.zena`, which imports each
+`test/*_test.zena` file's `tests` and runs them one after another. It
+has a test that fails when a `*_test.zena` file is not among its
+imports: add the import with the file. A file is still a test by itself
+(`./target/release/zena test packages/verifier/test/report_test.zena`),
+at the cost of a build of its own. Running every test takes about 20
+seconds.
 
 To check a new example by hand, run `./target/release/zena check --verify -v`
 on it, after `./target/release/zena build ./packages/cli:build` when
