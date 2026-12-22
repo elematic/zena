@@ -1407,6 +1407,39 @@ world only {
       'the whole interface should be imported, not just the used slice');
   });
 
+  test('a host function declared twice is lowered once', async (ctx) => {
+    // clock-twice.zena reaches `now` through the WIT-typed binding and
+    // through an @external of its own. A component's core module may
+    // import a name once, and the instance the component hands it can
+    // export a name once: a second import or a second lowered function
+    // makes a component no runtime will read.
+    let once = await compileFor(`${fixtures}/clock-wit.zena`, 'component');
+    let twice = await compileFor(`${fixtures}/clock-twice.zena`, 'component');
+    // The first canon section holds the lowered imports, and the first
+    // core instance section the instance that exports them.
+    equal(sectionPayload(twice, 8).length, sectionPayload(once, 8).length,
+      'the second declaration added a lowered function');
+    equal(sectionPayload(twice, 2).length, sectionPayload(once, 2).length,
+      'the second declaration added an export to the imports instance');
+    let wat = await watFor(`${fixtures}/clock-twice.zena`, 'component');
+    equal(wat.split('(import "wasi:clocks/monotonic-clock@0.3.0" "now"').length,
+      2, 'the core module imports `now` once');
+  });
+
+  test('a host function declared twice with different options is rejected',
+      async (ctx) => {
+    // The second declaration asks for the `async` lowering, which is
+    // another core function than the one the first declaration calls.
+    var message = '';
+    try {
+      await compileFor(`${fixtures}/clock-twice-differently.zena`, 'component');
+    } catch (e) {
+      message = e.message;
+    }
+    isTrue(message.contains("'now' of 'wasi:clocks/monotonic-clock@0.3.0' is declared twice"),
+      `expected the error to name the function, got: ${message}`);
+  });
+
   test('a WIT-typed module stages strings and lifts spilled results',
       async (ctx) => {
     // The synthesized source for an interface with strings and lists:

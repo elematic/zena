@@ -410,6 +410,12 @@ So no new declaration syntax is needed to _name_ a p3 import, for any
 function whose canonical lowering is flat scalars: `u8`–`u64`,
 `s8`–`s64`, `f32`, `f64`, `bool`, `char`, `enum`, small `flags`.
 
+A component's core module may import a name only once, and two libraries
+may both declare `now`: a generated binding and a declaration written
+beside it, say. Declarations with the same core signature and options
+share one import. Declarations that disagree cannot, since one name is
+lowered one way, and they are a compile error.
+
 ### 1.6 Async imports lower to a non-blocking call
 
 `wait-for: async func(how-long: duration)` under `canon lower … async`
