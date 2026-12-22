@@ -1,0 +1,280 @@
+// Class instances in worker messages: `encode` writes an instance's
+// fields, `decode` makes an instance of the same class from them without
+// running a constructor, and an instance that a message reaches twice
+// arrives as one object.
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue, throws } from 'zena:assert';
+import { Own } from 'zena:core';
+import {
+  ByteReceiver,
+  ByteSender,
+  MessageReader,
+  MessageWriter,
+  Sendable,
+  byteChannel,
+  decode,
+  encode,
+  spawnWorker,
+} from 'zena:worker';
+
+/** A case class: its `==` compares fields. */
+class Point(x: f64, y: f64)
+
+final class Account {
+  owner: String;
+  var balance: i64;
+  #pin: i32;
+  note: String | null;
+
+  new(this.owner, this.balance, this.#pin, this.note);
+
+  opens(pin: i32): boolean {
+    return pin == this.#pin;
+  }
+}
+
+class Shape {
+  name: String;
+  new(this.name);
+}
+
+final class Circle extends Shape {
+  center: Point;
+  radius: f64;
+  new(name: String, this.center, this.radius) : super(name);
+
+  area(): f64 {
+    return 3.0 * this.radius * this.radius;
+  }
+}
+
+final class Pair<T> {
+  first: T;
+  second: T;
+  new(this.first, this.second);
+}
+
+/** A list whose links cannot be assigned, so it has no cycle. */
+final class Link {
+  value: i32;
+  next: Link | null;
+  new(this.value, this.next);
+}
+
+final class Knot {
+  var other: Knot | null = null;
+}
+
+/** Counts the constructors that ran in this instance. */
+var made = 0;
+
+final class Counted {
+  id: i32;
+  new(this.id) {
+    made += 1;
+  }
+}
+
+/** Writes `value`, sends the message through a channel, and reads it back. */
+async function crossing<T extends Sendable>(value: T): Future<T> {
+  let (sender, receiver) = byteChannel(1);
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  await sender.sendMessage(writer);
+  using reader = new MessageReader();
+  await receiver.receiveMessage(reader);
+  let result = decode<T>(reader);
+  equal(reader.remaining, 0);
+  return result;
+}
+
+/** The bytes of a message that holds `value`. */
+function lengthOf<T extends Sendable>(value: T) {
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  return writer.length;
+}
+
+/** Answers each circle with a circle of twice the radius at the same center. */
+async function doubled(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  using message = new MessageReader();
+  using reply = new MessageWriter();
+  while (await input.receiveMessage(message)) {
+    let circle = decode<Circle>(message);
+    reply.clear();
+    encode(reply, new Circle(`${circle.name} doubled`, circle.center, circle.radius * 2.0));
+    await output.sendMessage(reply);
+  }
+}
+
+export let tests = suite('class instances in worker messages', () => {
+  test('a case class arrives equal to the one sent', async () => {
+    let sent = new Point(1.5, -2.0);
+    let received = await crossing(sent);
+    isTrue(received == sent);
+    isFalse(received === sent);
+  });
+
+  test('public, private, assignable and nullable fields arrive', async () => {
+    let received = await crossing(new Account('ada', 9000000000 as i64, 4321, null));
+    equal(received.owner, 'ada');
+    equal(received.balance, 9000000000 as i64);
+    isTrue(received.opens(4321));
+    isTrue(received.note == null);
+    received.balance += 1;
+    equal(received.balance, 9000000001 as i64);
+
+    let noted = await crossing(new Account('grace', 1, 0, 'closed'));
+    equal(noted.note ?? '', 'closed');
+  });
+
+  test('the fields of a superclass arrive, and methods work', async () => {
+    let received = await crossing(new Circle('wheel', new Point(1.0, 2.0), 2.0));
+    equal(received.name, 'wheel');
+    isTrue(received.center == new Point(1.0, 2.0));
+    equal(received.area(), 12.0);
+    let asShape: Shape = received;
+    isTrue(asShape is Circle);
+  });
+
+  test('a generic class arrives at each type it is used with', async () => {
+    let numbers = await crossing(new Pair<i32>(3, 4));
+    equal(numbers.first + numbers.second, 7);
+    let texts = await crossing(new Pair<String>('a', 'b'));
+    equal(texts.first + texts.second, 'ab');
+    let points = await crossing(new Pair<Point>(new Point(0.0, 0.0), new Point(1.0, 1.0)));
+    equal(points.second.x, 1.0);
+  });
+
+  test('instances in tuples, records, arrays and nullable slots arrive', async () => {
+    let (point, count) = await crossing((new Point(1.0, 2.0), 3));
+    equal(point.y, 2.0);
+    equal(count, 3);
+
+    let record = await crossing({at: new Point(3.0, 4.0), label: 'here'});
+    equal(record.at.x, 3.0);
+    equal(record.label, 'here');
+
+    let points = new FixedArray<Point>(3, new Point(0.0, 0.0));
+    points[1] = new Point(1.0, 1.0);
+    points[2] = new Point(2.0, 2.0);
+    let received = await crossing(points);
+    equal(received.length, 3);
+    equal(received[2].x, 2.0);
+
+    let missing: Point | null = null;
+    isTrue(await crossing(missing) == null);
+    let present: Point | null = new Point(5.0, 6.0);
+    let back = await crossing(present);
+    isTrue(back != null && back.x == 5.0);
+  });
+
+  test('an instance that is reached twice arrives as one object', async () => {
+    let shared = new Account('shared', 10, 1, null);
+    let (first, second) = await crossing((shared, shared));
+    isTrue(first === second);
+    first.balance = 20;
+    equal(second.balance, 20 as i64);
+
+    // Two instances with equal fields stay two.
+    let (left, right) = await crossing((new Account('a', 1, 1, null), new Account('a', 1, 1, null)));
+    isFalse(left === right);
+  });
+
+  test('an instance reached twice is written once', () => {
+    let point = new Point(1.0, 2.0);
+    let once = lengthOf(point);
+    // The second mention is the instance's number.
+    equal(lengthOf((point, point)), once + 4);
+    equal(lengthOf((point, new Point(1.0, 2.0))), once * 2);
+  });
+
+  test('an array that holds one instance many times arrives the same way', async () => {
+    let one = new Account('one', 1, 1, null);
+    let received = await crossing(new FixedArray<Account>(4, one));
+    isTrue(received[0] === received[3]);
+    received[0].balance = 7;
+    equal(received[3].balance, 7 as i64);
+  });
+
+  test('an instance sent in two messages arrives as two objects', async () => {
+    let account = new Account('twice', 5, 5, null);
+    let first = await crossing(account);
+    let second = await crossing(account);
+    isFalse(first === second);
+    equal(first.owner, second.owner);
+  });
+
+  test('a writer that is cleared forgets the instances it wrote', () => {
+    let point = new Point(1.0, 2.0);
+    using writer = new MessageWriter();
+    encode(writer, point);
+    let once = writer.length;
+    writer.clear();
+    encode(writer, point);
+    equal(writer.length, once);
+  });
+
+  test('a long list arrives in order', async () => {
+    var list: Link | null = null;
+    for (var i = 0; i < 1000; i += 1) {
+      list = new Link(i, list);
+    }
+    var received = await crossing(list);
+    var expected = 999;
+    while (received != null) {
+      equal(received.value, expected);
+      expected -= 1;
+      received = received.next;
+    }
+    equal(expected, -1);
+  });
+
+  test('no constructor runs for a received instance', async () => {
+    let sent = new Counted(7);
+    let before = made;
+    let received = await crossing(sent);
+    equal(received.id, 7);
+    equal(made, before);
+  });
+
+  test('an object that leads back to itself is an error at the sender', () => {
+    let knot = new Knot();
+    knot.other = knot;
+    using writer = new MessageWriter();
+    throws(() => {
+      encode(writer, knot);
+    });
+  });
+
+  test('a message read as another class throws', async () => {
+    let (sender, receiver) = byteChannel(1);
+    using writer = new MessageWriter();
+    // A point, and a second mention of it that is read as an account.
+    let point = new Point(1.0, 2.0);
+    encode(writer, point);
+    encode(writer, point);
+    await sender.sendMessage(writer);
+    using reader = new MessageReader();
+    await receiver.receiveMessage(reader);
+    equal(decode<Point>(reader).x, 1.0);
+    throws(() => {
+      decode<Account>(reader);
+    });
+  });
+
+  test('a worker gets an instance and answers with one', async () => {
+    let worker = spawnWorker(doubled);
+    using writer = new MessageWriter();
+    encode(writer, new Circle('wheel', new Point(1.0, 2.0), 1.5));
+    await worker.sendMessage(writer);
+    using reader = new MessageReader();
+    isTrue(await worker.receiveMessage(reader));
+    let answer = decode<Circle>(reader);
+    equal(answer.name, 'wheel doubled');
+    equal(answer.radius, 3.0);
+    equal(answer.center.y, 2.0);
+    worker.close();
+    await worker.wait();
+  });
+});

@@ -14,12 +14,16 @@ import { DiagnosticSeverity } from '../lib/diagnostics.zena';
 import { WatGenerator } from '../lib/codegen/wat-generator.zena';
 import { Program, CompilationUnit } from '../lib/program.zena';
 import { PlainHost, stdlibRoot } from './test-utils.zena';
-import { assertFunctionUses, assertFunctionUsesTimes } from './wat-invariants.zena';
+import {
+  assertFunctionOmits,
+  assertFunctionUses,
+  assertFunctionUsesTimes,
+} from './wat-invariants.zena';
 
 let fixtures = 'packages/compiler/test-files/messages';
 
 /** The module of the program at `path`, as text. */
-async function watOf(path: String): Future<String> {
+async function watOf(path: String, optLevel: i32 = 1): Future<String> {
   let host = new PlainHost();
   let compiler = createCompiler(host, {
     stdlibRoot,
@@ -44,7 +48,7 @@ async function watOf(path: String): Future<String> {
       }
     }
   }
-  return new WatGenerator('core', false, 1).generate(new Program(units, entryUnit));
+  return new WatGenerator('core', false, optLevel).generate(new Program(units, entryUnit));
 }
 
 /** The message of the error that compiling `path` throws, or ''. */
@@ -53,6 +57,24 @@ async function compileError(path: String): Future<String> {
     await watOf(path);
   } catch (e) {
     return e.message;
+  }
+  return '';
+}
+
+/**
+ * The struct type the module defines for the class `name`, up to the
+ * end of its line (the `)` that closes `(type` included), or ''.
+ */
+function structOf(wat: String, name: String) {
+  let start = `(type $${name} (;`;
+  for (let line in wat.split('\n')) {
+    let trimmed = line.trim();
+    if (trimmed.startsWith(start)) {
+      let parts = trimmed.split(';) ');
+      if (parts.length == 2) {
+        return parts[1];
+      }
+    }
   }
   return '';
 }
@@ -99,9 +121,53 @@ export let tests = suite('worker message encoders, as emitted', () => {
       `expected the error to name the type to read instead, got: ${message}`);
   });
 
-  test('a class in a message is an error until classes have encoders', async () => {
-    let message = await compileError(`${fixtures}/class-in-message.zena`);
-    isTrue(message.contains("A worker message cannot hold the class 'Point' yet"),
+  test('a final class is one tag, then its fields in one request for room', async () => {
+    let wat = await watOf(`${fixtures}/class-in-message.zena`);
+    assertFunctionUsesTimes(wat, '$$messageEncode', 'call $$messageEnter', 1,
+      'the writer is asked once whether it has written the instance');
+    assertFunctionUsesTimes(wat, '$$messageEncode', 'call $$messageRoom', 1,
+      'the two numbers of a Point are stored in one run of bytes');
+    assertFunctionUsesTimes(wat, '$$messageEncode', 'call $$messageLeave', 1,
+      'the writer is told once that the fields are written');
+    assertFunctionUses(wat, '$$messageEncode', ['struct.get', 'struct.set', 'i32.store'],
+      'the instance holds its number in the message, and its fields are stored');
+    assertFunctionUsesTimes(wat, '$$messageDecode', 'call $$messageOpen', 1,
+      'the reader is asked once whether the instance is new');
+    assertFunctionUsesTimes(wat, '$$messageDecode', 'call $$messageTake', 1,
+      'the two numbers of a Point are loaded from one run of bytes');
+    assertFunctionUsesTimes(wat, '$$messageDecode', 'struct.new', 1,
+      'a new instance is made with one allocation, and no constructor');
+    assertFunctionUses(wat, '$$messageDecode',
+      ['call $$messageObject', 'call $$messageDefine', 'call $$messageWrongObject'],
+      'a known instance is looked up and its class checked; a new one is recorded');
+    assertFunctionOmits(wat, '$$messageDecode', ['call $Point'],
+      'a received instance is not made by its constructor');
+  });
+
+  test('only a class in a message keeps the field for its number', async () => {
+    let wat = await watOf(`${fixtures}/class-in-message.zena`);
+    equal(structOf(wat, 'Point'), '(struct (field i32) (field i32) (field (mut i32))))');
+    // Size is in no message: nothing reads its number, and the field
+    // is removed with the other fields that are never read.
+    equal(structOf(wat, 'Size'), '(struct (field i32) (field i32)))');
+  });
+
+  test('at -O0 every class of a program with workers has the field', async () => {
+    let wat = await watOf(`${fixtures}/class-in-message.zena`, 0);
+    isTrue(structOf(wat, 'Size').endsWith('(field i32) (field i32) (field (mut i32))))'),
+      `expected Size to end with the number's field, got: ${structOf(wat, 'Size')}`);
+  });
+
+  test('a program without zena:worker has no such field', async () => {
+    let wat = await watOf(`${fixtures}/no-worker.zena`, 0);
+    isTrue(structOf(wat, 'Size').endsWith('(field i32) (field i32)))'),
+      `expected Size to end with its own fields, got: ${structOf(wat, 'Size')}`);
+  });
+
+  test('a class that others can extend is an error until it has an encoder', async () => {
+    let message = await compileError(`${fixtures}/open-class-in-message.zena`);
+    isTrue(message.contains("A worker message cannot hold the class 'Shape', which other " +
+        'classes can extend, yet'),
       `expected the error to name the class, got: ${message}`);
   });
 });

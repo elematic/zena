@@ -64,6 +64,17 @@ let longestMessage: i64 = 2147483647;
 symbol room;
 symbol take;
 symbol count;
+symbol enter;
+symbol leave;
+symbol open;
+symbol object;
+symbol define;
+
+/** How many objects a writer's or a reader's first table holds. */
+let firstObjects = 16;
+
+/** What a message has in place of an object: a new one follows. */
+let newObject = -1;
 
 /**
  * A message being written. It owns a buffer in linear memory, which the
@@ -75,6 +86,13 @@ export final class MessageWriter implements Disposable {
   var #start = 0;
   var #capacity = 0;
   var(#length) length = 0;
+
+  // The class instances this message has, each at its number, and for
+  // each whether its fields are still being written. Made for the first
+  // instance: a message of numbers and strings has neither.
+  var #objects: FixedArray<anyref | null> | null = null;
+  var #writing: FixedArray<boolean> | null = null;
+  var #objectCount = 0;
 
   /** Moves the message to a buffer that holds at least `needed` bytes. */
   #grow(needed: i32): void {
@@ -178,10 +196,76 @@ export final class MessageWriter implements Disposable {
   /** Empties the message and keeps the buffer. */
   clear(): void {
     this.#length = 0;
+    let objects = this.#objects;
+    if (objects != null) {
+      // So that the writer does not keep the last message's objects.
+      for (var i = 0; i < this.#objectCount; i += 1) {
+        objects[i] = null;
+      }
+    }
+    this.#objectCount = 0;
   }
 
   [messageStart](): i32 {
     return this.#start;
+  }
+
+  /**
+   * Called before a class instance is written, with the number its
+   * hidden field holds, which is where this message has the instance if
+   * it has it. When it does, writes that number and returns -1: the
+   * receiver takes the object it already made. Otherwise writes that a
+   * new object follows and returns the instance's number in this
+   * message, which the caller stores in the hidden field before it
+   * writes the fields, and hands to `[leave]` after them.
+   *
+   * The field of an instance that an earlier message held still has
+   * that message's number. This table tells: the instance at that
+   * number here is another one, or there is none.
+   */
+  [enter](instance: anyref, held: i32): i32 {
+    let count = this.#objectCount;
+    var objects = this.#objects;
+    var writing = this.#writing;
+    if (objects == null || writing == null) {
+      objects = new FixedArray<anyref | null>(firstObjects, null);
+      writing = new FixedArray<boolean>(firstObjects, false);
+      this.#objects = objects;
+      this.#writing = writing;
+    } else if (held >= 0 && held < count && objects[held] === instance) {
+      if (writing[held]) {
+        throw new Error(
+          'a worker message cannot hold an object that leads back to itself yet',
+        );
+      }
+      this.writeI32(held);
+      return -1;
+    }
+    if (count == objects.length) {
+      let moreObjects = new FixedArray<anyref | null>(count * 2, null);
+      let moreWriting = new FixedArray<boolean>(count * 2, false);
+      for (var i = 0; i < count; i += 1) {
+        moreObjects[i] = objects[i];
+        moreWriting[i] = writing[i];
+      }
+      objects = moreObjects;
+      writing = moreWriting;
+      this.#objects = objects;
+      this.#writing = writing;
+    }
+    objects[count] = instance;
+    writing[count] = true;
+    this.#objectCount = count + 1;
+    this.writeI32(newObject);
+    return count;
+  }
+
+  /** Called after the fields of the instance with number `index` are written. */
+  [leave](index: i32): void {
+    let writing = this.#writing;
+    if (writing != null) {
+      writing[index] = false;
+    }
   }
 
   /**
@@ -210,6 +294,9 @@ export final class MessageWriter implements Disposable {
     this.#start = 0;
     this.#capacity = 0;
     this.#length = 0;
+    this.#objects = null;
+    this.#writing = null;
+    this.#objectCount = 0;
   }
 }
 
@@ -224,6 +311,10 @@ export final class MessageReader implements Disposable {
   var #start = 0;
   var #length = 0;
   var #position = 0;
+
+  // The class instances read from this message, each at its number.
+  var #objects: FixedArray<anyref | null> | null = null;
+  var #objectCount = 0;
 
   /** The bytes not read yet. */
   remaining: i32 {
@@ -352,6 +443,60 @@ export final class MessageReader implements Disposable {
     return length;
   }
 
+  /**
+   * Reads what a writer's `[enter]` wrote. For an object this message
+   * already gave, returns its number, which `[object]` takes. For a new
+   * one, keeps the next number for it and returns `-1 - number`: the
+   * caller reads the fields, makes the object and hands it to
+   * `[define]` with that number.
+   */
+  [open](): i32 {
+    let tag = this.readI32();
+    let count = this.#objectCount;
+    var objects = this.#objects;
+    if (tag != newObject) {
+      if (objects == null || tag < 0 || tag >= count || objects[tag] == null) {
+        throw new Error(
+          'a message refers to an object it does not hold: it was written as another type',
+        );
+      }
+      return tag;
+    }
+    if (objects == null) {
+      objects = new FixedArray<anyref | null>(firstObjects, null);
+      this.#objects = objects;
+    } else if (count == objects.length) {
+      let more = new FixedArray<anyref | null>(count * 2, null);
+      for (var i = 0; i < count; i += 1) {
+        more[i] = objects[i];
+      }
+      objects = more;
+      this.#objects = objects;
+    }
+    this.#objectCount = count + 1;
+    return -1 - count;
+  }
+
+  /** The object with a number that `[open]` returned. */
+  [object](index: i32): anyref {
+    let objects = this.#objects;
+    if (objects != null) {
+      let found = objects[index];
+      if (found != null) {
+        return found;
+      }
+    }
+    throw new Error('a message refers to an object it does not hold');
+  }
+
+  /** Gives the number `index`, which `[open]` kept, its object. */
+  [define](index: i32, instance: anyref): void {
+    let objects = this.#objects;
+    if (objects != null) {
+      objects[index] = instance;
+    }
+  }
+
   [Disposable.dispose](): void {
     if (this.#length > 0) {
       defaultAllocator.free(this.#start);
@@ -359,18 +504,26 @@ export final class MessageReader implements Disposable {
     this.#start = 0;
     this.#length = 0;
     this.#position = 0;
+    this.#objects = null;
+    this.#objectCount = 0;
   }
 }
 
 /**
  * Writes `value` to `writer`. The compiler writes the code for the type
- * `T`: a store for each number, and a function for each tuple, record
- * and array type in it. So a message is written without a description
- * of its type, and `decode` of the same type reads it back.
+ * `T`: a store for each number, and a function for each tuple, record,
+ * array and class type in it. So a message is written without a
+ * description of its type, and `decode` of the same type reads it back.
  *
  * What a message can hold so far: numbers, booleans, enums, strings,
- * tuples, records without optional fields, arrays, and `T | null` of
- * these. Any other type is an error where the program is compiled.
+ * tuples, records without optional fields, arrays, `final` classes
+ * declared outside the standard library, and `T | null` of these. Any
+ * other type is an error where the program is compiled.
+ *
+ * An instance of a class that the value reaches twice is written once,
+ * and the reader gets one instance in both places. An array reached
+ * twice is written twice. A class instance that leads back to itself
+ * through its fields cannot be written yet: `encode` throws.
  *
  * ```zena
  * using writer = new MessageWriter();
@@ -385,6 +538,9 @@ export declare function encode<T extends Sendable>(writer: MessageWriter, value:
  * the same type. The bytes do not say what they are: reading another
  * type gives other values, or throws when the message ends early.
  *
+ * A class instance is made with its fields as they were written. No
+ * constructor runs, and a field initializer does not either.
+ *
  * ```zena
  * let place = decode<{name: String, at: (f64, f64)}>(reader);
  * ```
@@ -392,7 +548,32 @@ export declare function encode<T extends Sendable>(writer: MessageWriter, value:
 @intrinsic('message.decode')
 export declare function decode<T extends Sendable>(reader: MessageReader): T;
 
-// The compiler finds these four by name (codegen/message-codec.zena).
+// The compiler finds these by name (codegen/message-codec.zena).
+
+export function $messageEnter(writer: MessageWriter, instance: anyref, held: i32): i32 {
+  return writer.[enter](instance, held);
+}
+
+export function $messageLeave(writer: MessageWriter, index: i32): void {
+  writer.[leave](index);
+}
+
+export function $messageOpen(reader: MessageReader): i32 {
+  return reader.[open]();
+}
+
+export function $messageObject(reader: MessageReader, index: i32): anyref {
+  return reader.[object](index);
+}
+
+export function $messageDefine(reader: MessageReader, index: i32, instance: anyref): void {
+  reader.[define](index, instance);
+}
+
+/** An object a message already gave is not of the class being read. */
+export function $messageWrongObject(): never {
+  throw new Error('a message holds an object of another class: it was written as another type');
+}
 
 export function $messageRoom(writer: MessageWriter, count: i32, size: i32): i32 {
   return writer.[room](count, size);

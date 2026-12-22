@@ -10,17 +10,44 @@
  */
 import {
   ArrayType, BooleanType, BoolLiteralType, ClassType, EnumType, F32Type, F64Type,
-  I16Type, I32Type, I64Type, I8Type, NullType, NumLiteralType, RecordType,
+  FieldInfo, I16Type, I32Type, I64Type, I8Type, NullType, NumLiteralType, RecordType,
   StringLiteralType, TemplateLiteralType, TupleType, Type, U16Type, U32Type, U64Type,
   U8Type, UnionType, baseType, isVoidOrNeverType, typeToString,
 } from '../types.zena';
 import { WellKnown, isWellKnown } from '../well-known.zena';
-import { getTypeUniqueKey, unwrapAliases } from './codegen-utils.zena';
-import { sortedOptionalNames, unwrapExtensionType } from './type-mapping.zena';
-import { WasmModule } from './wasm-module.zena';
+import { getClassKey, getTypeUniqueKey, unwrapAliases } from './codegen-utils.zena';
+import {
+  sortedOptionalNames, substituteTypeParamsInCodegen, unwrapExtensionType,
+} from './type-mapping.zena';
+import { WasmModule, WasmStruct } from './wasm-module.zena';
 
-/** The standard library that declares the message classes and helpers. */
-export let messageLibrary = 'worker';
+export { messageLibrary } from './wasm-module.zena';
+
+/**
+ * `$messageEnter(writer, instance, held)`: called before a class
+ * instance is written, with the number its hidden field holds. Returns
+ * -1 when the message already has the instance, after writing its
+ * number, and otherwise the number to store in the hidden field.
+ */
+export let messageEnterFunction = '$messageEnter';
+
+/** `$messageLeave(writer, number)`: the instance's fields are written. */
+export let messageLeaveFunction = '$messageLeave';
+
+/**
+ * `$messageOpen(reader)`: the number of an object the message already
+ * gave, or `-1 - number` for a new one, whose fields follow.
+ */
+export let messageOpenFunction = '$messageOpen';
+
+/** `$messageObject(reader, number)`: an object the message already gave. */
+export let messageObjectFunction = '$messageObject';
+
+/** `$messageDefine(reader, number, instance)`: the new object, once made. */
+export let messageDefineFunction = '$messageDefine';
+
+/** `$messageWrongObject()`: throws; an object is not of the class read. */
+export let messageWrongObjectFunction = '$messageWrongObject';
 
 /**
  * `$messageRoom(writer, count, size)`: makes room for `count` more
@@ -94,6 +121,13 @@ export sealed class MessagePart {
    * that is in the instruction.
    */
   case ElementsPart(element: Type, fillable: boolean)
+  /**
+   * An instance of a class no other class extends: the number of an
+   * object the message already has, or the mark of a new object and
+   * then its fields, a superclass's first. An instance that is reached
+   * twice is written once, so the receiver gets one object.
+   */
+  case ObjectPart(classType: ClassType)
   /** A Sendable type that has no encoder yet. */
   case NotBuiltPart(what: String)
 }
@@ -135,7 +169,7 @@ export function messagePartOf(wasm: WasmModule, t: Type): MessagePart {
     case RecordType as record: {
       if (record.row != null || record.isExistential ||
           sortedOptionalNames(record).length > 0) {
-        new NotBuiltPart(`the record '${typeToString(record)}', which has optional fields`)
+        new NotBuiltPart(`the record '${typeToString(record)}', which has optional fields,`)
       } else {
         new RecordPart(record)
       }
@@ -168,8 +202,20 @@ export function messagePartOf(wasm: WasmModule, t: Type): MessagePart {
         } else {
           messagePartOf(wasm, under)
         }
+      } else if (classType.isResource) {
+        new NotBuiltPart(`the resource class '${typeToString(classType)}'`)
+      } else if (classType.sourcePath.startsWith('zena:')) {
+        // A collection of the standard library keeps unused room in its
+        // arrays, which a copy of its fields would write: each gets an
+        // encoder of its own (docs/design/concurrency.md, "What a copy
+        // skips").
+        new NotBuiltPart(`the standard library's class '${typeToString(classType)}'`)
+      } else if (!classType.isFinal || classType.isAbstract) {
+        new NotBuiltPart(
+          `the class '${typeToString(classType)}', which other classes can extend,`,
+        )
       } else {
-        new NotBuiltPart(`the class '${typeToString(classType)}'`)
+        new ObjectPart(classType)
       }
     }
     case _: new NotBuiltPart(`'${typeToString(cur)}'`)
@@ -186,6 +232,76 @@ export function messageRecordFields(record: RecordType): GrowableArray<(String, 
   let fields = new GrowableArray<(String, Type)>();
   for (let name in names) {
     fields.push((name, record.properties[name]));
+  }
+  return fields;
+}
+
+/**
+ * The types of the fields of an instance of `ct`, its superclasses'
+ * included, by the name each has in a struct laid out for `st`.
+ */
+function classFieldTypes(wasm: WasmModule, ct: ClassType, st: WasmStruct | null) {
+  let types = new Map<String, Type>();
+  var level: ClassType | null = ct;
+  while (level != null) {
+    let current = level;
+    let source = current.genericSource ?? current;
+    for (let {key, value} in current.members) {
+      if (!(value is FieldInfo) || value.isStatic || value.isAbstract) {
+        continue;
+      }
+      // A private field's name in the struct has the key of the class
+      // that the struct was laid out for.
+      let name: String | null = if (st != null && key.startsWith('#') && !key.contains('::#')) {
+        st.resolvePrivateFieldName(current, key)
+      } else if (st == null && key.startsWith('#')) {
+        `${getClassKey(current) as String}::${key}`
+      } else {
+        key
+      };
+      if (name == null || types.has(name)) {
+        continue;
+      }
+      types[name] = substituteTypeParamsInCodegen(
+        wasm, source.typeParameters, current.typeArguments, value.type);
+    }
+    level = current.superType;
+  }
+  return types;
+}
+
+/**
+ * The types of the fields of an instance of `ct`, in no order: what
+ * reachability goes through before the class's struct has its fields.
+ */
+export function messageClassFieldTypes(wasm: WasmModule, ct: ClassType): GrowableArray<Type> {
+  let types = new GrowableArray<Type>();
+  for (let {value} in classFieldTypes(wasm, ct, null)) {
+    types.push(value);
+  }
+  return types;
+}
+
+/**
+ * The fields of an instance of `ct` that a message holds, in the order
+ * of the class's struct `st`: the name of each in the struct, and its
+ * type. The vtable and the hidden fields are not among them.
+ */
+export function messageClassFields(wasm: WasmModule, ct: ClassType,
+    st: WasmStruct): GrowableArray<(String, Type)> {
+  let types = classFieldTypes(wasm, ct, st);
+  let fields = new GrowableArray<(String, Type)>();
+  for (let field in st.fields) {
+    let name = field.name;
+    if (name == null || name.startsWith('<')) {
+      continue;
+    }
+    if (let (true, fieldType) = types.get(name)) {
+      fields.push((name, fieldType));
+    } else {
+      throw new Error(
+        `the field '${name}' of '${typeToString(ct)}' has no type to write it to a message by`);
+    }
   }
   return fields;
 }
@@ -228,13 +344,14 @@ export function messageFixedSize(wasm: WasmModule, t: Type): i32 {
 
 /**
  * The type whose encoder and decoder are functions, for a value of
- * type `t`: a tuple, record or array type, without aliases. Null for a
- * type that is written where it is used.
+ * type `t`: a tuple, record, array or class type, without aliases. Null
+ * for a type that is written where it is used.
  */
 export function messageFunctionType(wasm: WasmModule, t: Type): Type | null {
   return match (messagePartOf(wasm, t)) {
     case TuplePart {tuple}: tuple
     case RecordPart {record}: record
+    case ObjectPart {classType}: classType
     case ElementsPart: {
       var cur = baseType(unwrapAliases(t));
       if (cur is ClassType) {

@@ -1428,6 +1428,15 @@ export let existentialShapeName = "<shapeOf>";
 /** An existential table's slot returning that record's hash. */
 export let existentialHashName = "<hash>";
 
+/** The standard library that declares the worker message classes. */
+export let messageLibrary = 'worker';
+
+/**
+ * The hidden field of a class instance that holds its number in the
+ * worker message it was last written to (`WasmModule.classesHoldMessageNumbers`).
+ */
+export let messageNumberField = "<message>";
+
 /** What a forwarding slot computes (`ExistentialForward`). */
 export enum ForwardKind {
   /** Read the named field through the source fat pointer. */
@@ -2473,6 +2482,45 @@ export final class WasmModule {
    */
   messageEncoders = new Map<String, WasmFunction>();
   messageDecoders = new Map<String, WasmFunction>();
+
+  // -1 until asked, then 0 or 1.
+  var #holdsMessageNumbers = -1;
+
+  /**
+   * Whether the root class of each hierarchy gets the hidden field
+   * `messageNumberField` after its own fields
+   * (docs/design/concurrency.md, "What a copy preserves"). A message
+   * keeps the identity of a class instance, and WebAssembly gives an
+   * object no address to look it up by, so the instance itself holds
+   * its number in the message being written.
+   *
+   * Which classes are written to a message is known only once
+   * reachability has seen every `encode<T>`, which is after the classes
+   * are laid out. So every class of a program that has the worker
+   * library gets the field, and dead-field elimination (`-O1` and
+   * above) takes it out of the hierarchies no encoder reads it in. A
+   * program without the library has no such field.
+   */
+  classesHoldMessageNumbers: boolean {
+    get {
+      if (this.#holdsMessageNumbers >= 0) {
+        return this.#holdsMessageNumbers == 1;
+      }
+      var holds = false;
+      let prog = this.program;
+      if (prog != null) {
+        for (let unit in prog.units) {
+          let owner = stdlibLibraryOf(unit.ast.path);
+          if (owner != null && stdlibLibraryAnswers(owner, messageLibrary)) {
+            holds = true;
+            break;
+          }
+        }
+        this.#holdsMessageNumbers = if (holds) 1 else 0;
+      }
+      return holds;
+    }
+  }
   /**
    * Set by RTA when String is genuinely instantiated. The `$string*`
    * host-interop helpers are synthesized against String's struct
