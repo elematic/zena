@@ -49,7 +49,8 @@ import {
   typeToValType, typeToValTypeWithSub, eraseTypeParameters, substituteTypeParamsInClassContext, substituteTypeParamsInFunctionContext, InlineLayout, inlineLayoutOf, inlineParamLayoutOf, inlineRecordParamOf, inlineRecordResultOf, getInterfaceTypeParameters, substituteTypeParamsInCodegen, nestedInlineTuple, nestedInlineRecord, nestedInlineUnion, inlineRecordUnionMembers, flattenInlineTuple, recordFieldsTuple, recordFieldNames, inlineRecordFieldsLayout, boxedRecordWithFields, boxedFieldType, pathIndex, getClosureStruct, getClosureKey, getNonNullableType, recordWasmFields, recordsShareLayout, sortedOptionalNames, interfaceCallSlotName, findImplementedInterfaceType, unwrapExtensionType,
 } from '../type-mapping.zena';
 
-import { IrBody, IrOp, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag, IrSources, IrOldValue, IrMemberSite } from './ir.zena';
+import { IrBody, IrOp, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag, IrRefOpenTypeTest, IrSources, IrOldValue, IrMemberSite } from './ir.zena';
+import { runConcretize } from './concretize.zena';
 import {
   getClassKey, getClassMethodKey, getClassPrivateFieldKey, getMemberRootClass, getInterfaceKey, InterfaceKey, getInterfaceConstructorBaseName, getClosureSpecializationKey, getSignatureKey, ClassKey, getTypeKeyForSpecialization, getTypeUniqueKey, collectMixinFields, findMixinDeclaration, mixinScopeOfNode, MixinKey, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal, unwrapAliases, isPresentWordName, presentWordCount, presentWordName, declaringInterfaceOf,
 } from '../codegen-utils.zena';
@@ -1241,6 +1242,7 @@ function handOverMade(wasm: WasmModule, func: WasmFunction, body: IrBody) {
   if (sink == null) {
     return body;
   }
+  runConcretize(wasm, func, body, wasm.openWorld);
   let sources = body.sources ?? new IrSources();
   body.sources = sources;
   sources.coverInstructions(body.instCount());
@@ -1673,6 +1675,7 @@ export final class FunctionLowerer {
     let body = this.b.finish();
     let sink = this.wasm.loweredBodySink;
     if (sink != null) {
+      runConcretize(this.wasm, this.func, body, this.wasm.openWorld);
       // A copy, since the passes after lowering change the body in place.
       sink.receive(this.func, body.clone(this.wasm.keepSourcesAfterSink));
     }
@@ -1760,6 +1763,7 @@ export final class FunctionLowerer {
     let body = this.b.finish();
     let sink = this.wasm.loweredBodySink;
     if (sink != null) {
+      runConcretize(this.wasm, this.func, body, this.wasm.openWorld);
       sink.receive(this.func, body.clone(this.wasm.keepSourcesAfterSink));
     }
     return body;
@@ -1770,6 +1774,7 @@ export final class FunctionLowerer {
     let body = lowerClassInvariantBody(this.#cx());
     let sink = this.wasm.loweredBodySink;
     if (sink != null) {
+      runConcretize(this.wasm, this.func, body, this.wasm.openWorld);
       sink.receive(this.func, body.clone(this.wasm.keepSourcesAfterSink));
     }
     return body;
@@ -3327,6 +3332,7 @@ export final class FunctionLowerer {
     let body = this.b.finish();
     let sink = this.wasm.loweredBodySink;
     if (sink != null) {
+      runConcretize(this.wasm, this.func, body, this.wasm.openWorld);
       // As `lower` hands over a declared constructor's (#1627).
       sink.receive(this.func, body.clone(this.wasm.keepSourcesAfterSink));
     }
@@ -9070,14 +9076,8 @@ export final class FunctionLowerer {
     // this compile, so a library compile records the test with both
     // forms inside (`IrSources.typeTests`).
     if (targetBase is InterfaceType) {
-      let first = this.#cx().typeTestSiteStart();
-      let answer = if (this.#cx().typeTestHasSlot(targetBase)) {
-        this.#cx().typeTestImplements(value, targetBase)
-      } else {
-        this.#refTestOf(value, sourceBase, targetBase, targetType)
-      };
-      this.#cx().noteTypeTestSite(first, targetBase, false, false, value, answer);
-      return answer;
+      return this.b.emit(IrOp.open_type_test, new ValTypeI32() as ValType, value,
+          this.b.addRef(new IrRefOpenTypeTest(targetBase, false, false)));
     }
     if (targetBase is TupleType && targetBase.elementTypes.length > 0 &&
         isTupleTag(targetBase.elementTypes[0])) {

@@ -30,7 +30,6 @@ import {
   ValType, ValTypeRef, ValTypeRefNull, ValTypeExternRef, ValTypeRefExtern, WasmType,
   isRefValType,
 } from '../wasm.zena';
-import { identityEqualityIn } from './equality.zena';
 import { typeToValType, getValTypeKey } from '../type-mapping.zena';
 import {
   WasmModule, WasmFunction, WasmStruct, WasmArray, WasmSignature, WasmField,
@@ -38,7 +37,8 @@ import {
 } from '../wasm-module.zena';
 import {
   IrBody, IrBlock, IrOp, IrRef, IrRefFunc, IrRefGlobal, IrRefTag, IrRefType,
-  IrRefField, IrRefClassInterface, IrRefStringLit, irOpName,
+  IrRefField, IrRefClassInterface, IrRefStringLit, IrRefOpenClass,
+  IrRefOpenTypeTest, irOpName,
 } from './ir.zena';
 import { valTypesStrictlyEqual } from './builder.zena';
 import { hasAnyDeclaredInvariants } from './invariants.zena';
@@ -48,7 +48,8 @@ import {
 } from '../../types.zena';
 import {
   ClassKey, InterfaceKey, ClassMethodKey, ClassInterfaceKey, getClassKey,
-  getTypeKeyForSpecialization, compareStrings, SpecializedFunctionKey, getSpecializedName,
+  getInterfaceKey, getTypeKeyForSpecialization, compareStrings,
+  SpecializedFunctionKey, getSpecializedName,
 } from '../codegen-utils.zena';
 
 /**
@@ -63,7 +64,6 @@ export enum GuardKind {
   MemberProvided,
   VTableSlot,
   Conforms,
-  IdentityEquality,
   MethodOwner,
 }
 
@@ -100,12 +100,6 @@ export final class TemplateRecorder {
     g.have = have;
     g.want = want;
     this.guards.push(g);
-  }
-
-  /** Records that `==` on class `ct` compared by identity. */
-  noteIdentityEquality(ct: ClassType): void {
-    this.guards.push(new Guard(GuardKind.IdentityEquality,
-        getClassKey(ct) as String, '', '', 1));
   }
 
   /** Records which class's `methName` serves `ct` (`methodOwnerIn`). */
@@ -264,6 +258,8 @@ sealed class RefRecipe {
   case RType(target: WasmRecipe)
   case RField(owner: WasmRecipe, name: KeyPattern)
   case RPair(classStruct: WasmRecipe, ifaceStruct: WasmRecipe)
+  case ROpenClass(classKey: KeyPattern)
+  case ROpenTypeTest(ifaceKey: KeyPattern, isCast: boolean, nullable: boolean)
 }
 
 /** A guard whose keys are patterns, and the answer every member must get. */
@@ -487,6 +483,12 @@ function sameRef(x: IrRef, y: IrRef): boolean {
         (y as IrRefClassInterface).classStruct === a.classStruct &&
         (y as IrRefClassInterface).ifaceStruct === a.ifaceStruct
     case IrRefStringLit as a: y is IrRefStringLit && (y as IrRefStringLit).value == a.value
+    case IrRefOpenClass as a: y is IrRefOpenClass &&
+        getClassKey(y.classType) == getClassKey(a.classType)
+    case IrRefOpenTypeTest as a: y is IrRefOpenTypeTest &&
+        y.isCast == a.isCast &&
+        y.nullable == a.nullable &&
+        getInterfaceKey(y.interfaceType) == getInterfaceKey(a.interfaceType)
   };
 }
 
@@ -1199,6 +1201,22 @@ final class Learner {
       }
       return new RPair(c as WasmRecipe, i as WasmRecipe);
     }
+    if (r1 is IrRefOpenClass && r2 is IrRefOpenClass) {
+      let k1 = getClassKey(r1.classType) as String;
+      let k2 = getClassKey(r2.classType) as String;
+      let ck = this.#pattern(k1, k2);
+      return if (ck == null) null else new ROpenClass(ck);
+    }
+    if (r1 is IrRefOpenTypeTest && r2 is IrRefOpenTypeTest) {
+      if (r1.isCast != r2.isCast || r1.nullable != r2.nullable) {
+        this.why = 'open type test flags differ';
+        return null;
+      }
+      let k1 = getInterfaceKey(r1.interfaceType) as String;
+      let k2 = getInterfaceKey(r2.interfaceType) as String;
+      let ik = this.#pattern(k1, k2);
+      return if (ik == null) null else new ROpenTypeTest(ik, r1.isCast, r1.nullable);
+    }
     this.why = 'refs differ';
     return null;
   }
@@ -1400,6 +1418,24 @@ final class Resolver {
         }
         new IrRefClassInterface(c as WasmStruct, i as WasmStruct) as IrRef
       }
+      case ROpenClass as c: {
+        let info = this.#classInfo(c.classKey);
+        if (info == null) {
+          return null;
+        }
+        let ct = info.structType.classType;
+        if (ct == null) null else new IrRefOpenClass(ct) as IrRef
+      }
+      case ROpenTypeTest as t: {
+        let key = t.ifaceKey.apply(this.args) as InterfaceKey;
+        if (let (true, st) = module.interfaceStructs.get(key)) {
+          let it = st.interfaceType;
+          if (it != null) {
+            return new IrRefOpenTypeTest(it, t.isCast, t.nullable) as IrRef;
+          }
+        }
+        null
+      }
     };
   }
 
@@ -1423,10 +1459,6 @@ final class Resolver {
       return false;
     }
     let ci = info as ClassCodegenInfo;
-    if (g.kind == GuardKind.IdentityEquality) {
-      let ct = ci.structType.classType;
-      return ct != null && identityEqualityIn(this.families.wasm, ct as ClassType);
-    }
     if (g.kind == GuardKind.MethodOwner) {
       let ct = ci.structType.classType;
       return ct != null &&

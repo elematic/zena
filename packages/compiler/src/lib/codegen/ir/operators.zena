@@ -31,7 +31,7 @@ import {
   unwrapExtensionForEq, unwrapExtensionType,
 } from '../type-mapping.zena';
 import { getClassKey, parseFloatLiteral, parseI64OrU64Literal, unwrapAliases } from '../codegen-utils.zena';
-import { IrOp } from './ir.zena';
+import { IrOp, IrRefOpenTypeTest } from './ir.zena';
 import {
   LoweringContext, ZirUnsupported, noValues, oneValue, twoValues,
 } from './lowering-context.zena';
@@ -1280,15 +1280,8 @@ function castValue(cx: LoweringContext, expr: AsExpression, value: i32, dstVt: V
       let dstBase = getNonNullableType(baseType(dstSemOpt));
       if (dstBase is InterfaceType) {
         let nullable = dstVt is ValTypeRefNull;
-        let first = cx.typeTestSiteStart();
-        let cast = if (cx.typeTestHasSlot(dstBase)) {
-          cx.typeTestPack(value, dstBase, nullable)
-        } else {
-          checkedTupleCast(cx, expr, cx.b.emit(IrOp.ref_cast, dstVt, value,
-              cx.b.internType(dstVt)), dstVt)
-        };
-        cx.noteTypeTestSite(first, dstBase, true, nullable, value, cast);
-        return cast;
+        return cx.b.emit(IrOp.open_type_cast, dstVt, value,
+            cx.b.addRef(new IrRefOpenTypeTest(dstBase, true, nullable)));
       }
     }
     // A value held as an interface (or a record) is a fat POINTER — the

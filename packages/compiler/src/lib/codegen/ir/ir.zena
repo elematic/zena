@@ -329,6 +329,18 @@ export enum IrOp {
    * produces no single value). Projections are emitted immediately
    * after their call, in ascending result order. */
   mv_get,
+  /**
+   * Open ZIR operations (docs/design/open-zir.md): whole-program
+   * hierarchy-dependent operations emitted by lowering without querying
+   * RTA, and expanded by `runConcretize` into concrete WasmGC ops.
+   *
+   *   open_eq:        a -> [left, right], b = ref (IrRefOpenClass)
+   *   open_type_test: a = value,          b = ref (IrRefOpenTypeTest)
+   *   open_type_cast: a = value,          b = ref (IrRefOpenTypeTest)
+   */
+  open_eq,
+  open_type_test,
+  open_type_cast,
   // Terminators. These must stay last and contiguous: isIrTerminator does a
   // band check against IrOp.br.
   br,
@@ -373,6 +385,11 @@ export enum IrOp {
 
 export function isIrTerminator(op: IrOp): boolean {
   return op as i32 >= IrOp.br as i32;
+}
+
+/** Whether `op` is a pre-concretization open ZIR operation (docs/design/open-zir.md). */
+export function isOpenOp(op: IrOp): boolean {
+  return op == IrOp.open_eq || op == IrOp.open_type_test || op == IrOp.open_type_cast;
 }
 
 /**
@@ -489,6 +506,7 @@ function definesSingleValueOp(op: IrOp): boolean {
       op == IrOp.struct_get || op == IrOp.ref_get_desc || op == IrOp.iface_pack ||
       op == IrOp.iface_vtable || op == IrOp.iface_instance ||
       op == IrOp.mv_get ||
+      op == IrOp.open_type_test || op == IrOp.open_type_cast ||
       // The one-operand SIMD shapes. Their slot b holds the opcode
       // (plus, for the other two, an extra index to the lane or
       // alignment immediates) — never a value.
@@ -661,8 +679,8 @@ function extraOperandCountOf(op: IrOp): i32 {
   if (op == IrOp.i64_add128 || op == IrOp.i64_sub128) {
     return 4;
   }
-  // struct_set and the memory stores: [receiver or address, value].
-  if (op == IrOp.struct_set || op == IrOp.i32_store ||
+  // struct_set, open_eq, and the memory stores: [lhs/receiver, rhs/value].
+  if (op == IrOp.struct_set || op == IrOp.open_eq || op == IrOp.i32_store ||
       op == IrOp.i32_store8 || op == IrOp.i64_store ||
       op == IrOp.f32_store || op == IrOp.f64_store) {
     return 2;
@@ -700,6 +718,10 @@ export sealed class IrRef {
   /** A (class, interface) pair for fat-pointer construction. */
   case IrRefClassInterface(classStruct: WasmStruct, ifaceStruct: WasmStruct)
   case IrRefStringLit(value: String)
+  /** A class type carried by an `open_eq` instruction. */
+  case IrRefOpenClass(classType: ClassType)
+  /** An interface test/cast target carried by `open_type_test` / `open_type_cast`. */
+  case IrRefOpenTypeTest(interfaceType: InterfaceType, isCast: boolean, nullable: boolean)
 }
 
 /**
@@ -770,7 +792,7 @@ export final class IrClauseCheck {
    */
   first: i32;
   /** The condition's value. */
-  condition: i32;
+  var condition: i32;
   /** The `br_if` on the condition. */
   check: i32;
   /** The block the `br_if` goes to when the condition holds. */
@@ -806,9 +828,9 @@ export final class IrClauseCheck {
    */
   subject: Parameter | Expression | null;
   /** The block where lowering started emitting this check (`stripClauses`). */
-  entryBlock: i32;
+  var entryBlock: i32;
   /** The index in `blocks[entryBlock].insts` where this check begins (`stripClauses`). */
-  entryPos: i32;
+  var entryPos: i32;
   /**
    * True for a `--host-refinements check` parameter check
    * (`lowerHostRefinementChecks`). The verifier reads it as an assumed fact
@@ -852,14 +874,14 @@ export final class IrOldValue {
   /** The first instruction made for `e`, or `value` when it made none. */
   first: i32;
   /** `e`'s value on entry. */
-  value: i32;
+  var value: i32;
   /** The `ensures` clause that owns this `old(e)` call (`stripClauses`). */
   clause: ContractClause;
   /** Where lowering started and ended `e` (`stripClauses`). */
-  startBlock: i32;
-  startPos: i32;
-  endBlock: i32;
-  endPos: i32;
+  var startBlock: i32;
+  var startPos: i32;
+  var endBlock: i32;
+  var endPos: i32;
   /** Last instruction id allocated while lowering `e`, or `< first` if none. */
   last: i32;
 
@@ -903,14 +925,14 @@ export final class IrMemberSite {
   /** Whether the access writes the member. */
   isWrite: boolean;
   /** The receiver's value. */
-  receiver: i32;
+  var receiver: i32;
   /** For a write, the value stored; -1 for a read. */
-  value: i32;
+  var value: i32;
   /**
    * For a read, the member's value. For a write, the value the
    * assignment yields: `value`, or a copy of it re-asserted non-null.
    */
-  result: i32;
+  var result: i32;
   /** The access's first instruction. */
   first: i32;
   /** The access's last instruction. */
@@ -1074,9 +1096,9 @@ export final class IrRecordReadSite {
   /** The field's name. */
   key: String;
   /** The record value, as the record type's fat pointer (or a tuple's struct). */
-  record: i32;
+  var record: i32;
   /** The field's value. */
-  result: i32;
+  var result: i32;
   /** The read's first instruction. */
   first: i32;
   /** The read's last instruction. */
@@ -1119,7 +1141,7 @@ export final class IrInterfaceCallSite {
    */
   declaration: Node | null;
   /** The value held as the interface: its fat pointer. */
-  receiver: i32;
+  var receiver: i32;
   /** The instance taken out of the fat pointer, then the arguments. */
   args: GrowableArray<i32>;
   /** The call's values: none, one, or one per lane of an inline tuple. */
@@ -1203,6 +1225,11 @@ export final class IrSources {
    * in the order lowering made them.
    */
   interfaceCalls = new Array<IrInterfaceCallSite>();
+  /**
+   * Instructions newly appended by `runConcretize` while expanding an open op
+   * inside a clause check, mapped back to that enclosing `IrClauseCheck`.
+   */
+  var expandedClauseInsts: HashMap<i32, IrClauseCheck> | null = null;
 
   /** Records `node` for instruction `inst`, the next one made. */
   noteInstruction(inst: i32, node: Node | null): void {
@@ -2156,6 +2183,9 @@ function buildIrOpNames() {
   n[IrOp.call as i32] = 'call';
   n[IrOp.call_ref as i32] = 'call_ref';
   n[IrOp.mv_get as i32] = 'mv.get';
+  n[IrOp.open_eq as i32] = 'open.eq';
+  n[IrOp.open_type_test as i32] = 'open.type_test';
+  n[IrOp.open_type_cast as i32] = 'open.type_cast';
   n[IrOp.br as i32] = 'br';
   n[IrOp.br_if as i32] = 'br_if';
   n[IrOp.br_table as i32] = 'br_table';
