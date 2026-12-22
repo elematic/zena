@@ -29,6 +29,7 @@ import {
 } from 'zena:fs';
 import { AbsolutePath, basename, dirname, extname } from 'zena:path';
 import { randomBytes } from 'zena:random';
+import { monotonic } from 'zena:time';
 import { runModule } from 'zena:wasm';
 import {
   CompileFileOptions, CompileSession, HostRefinements, compileFile, defaultOptLevel,
@@ -1176,11 +1177,15 @@ export async function compileCached(
  * `compileCached` compiles it again, alone, for whoever asks next and
  * reports why. Nothing can be shared with the compiler module
  * ZENA_COMPILER_WASM names, so with it set nothing is compiled here.
+ *
+ * `onCompiled` is told of each request whose module was stored, with how
+ * long compiling and storing it took.
  */
 export async function compileIntoCache(
   requests: Array<CompileRequest>,
   options: Options,
   noCache: boolean = false,
+  onCompiled: ((request: CompileRequest, nanoseconds: i64) => void)? = null,
 ): Future<void> {
   if (requests.length == 0 || getEnv('ZENA_COMPILER_WASM') != null) {
     return;
@@ -1238,6 +1243,7 @@ export async function compileIntoCache(
   let session = opening;
   var wroteAny = false;
   for (let request in stale) {
+    let began = monotonic() as i64;
     let name = await cacheName(request, options, null, shaMemo, dir);
     let tempModule = `${blobsDir}/.tmp-${uniqueToken()}.wasm`;
     var status = 1;
@@ -1266,6 +1272,9 @@ export async function compileIntoCache(
     }
     await storeBlobAndEntry(dir, name, tempModule, deps);
     wroteAny = true;
+    if (onCompiled != null) {
+      onCompiled(request, (monotonic() as i64) - began);
+    }
   }
   if (wroteAny) {
     await maybePruneCache(dir);

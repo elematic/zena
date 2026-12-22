@@ -19,6 +19,8 @@ concurrency:
 
 permissions:
   contents: read
+  # "Summarize the build's timings" downloads the timings of earlier runs.
+  actions: read
 
 jobs:
   # Separate from the test job so a formatting slip reports in about a minute
@@ -210,6 +212,9 @@ jobs:
         env:
           ZEBRA_PARALLEL: 4
           ZENA_TEST_PARALLELISM: 4
+          # Zebra writes what each step took here. See "Summarize the
+          # build's timings".
+          ZEBRA_TIMINGS: .zena/timings/build.json
         run: |
           (
             while true; do
@@ -223,6 +228,42 @@ jobs:
           sampler=$!
           trap 'kill "$sampler" 2>/dev/null || true' EXIT
           nix develop --command bash -c 'cargo build --release -p zena && ./target/release/zena build test'
+
+      # The suite went from 15 minutes to 40 twice without anyone seeing
+      # which steps had grown. This puts each step's time on the run's
+      # summary page, beside the median of the same step in the last five
+      # builds of main that ran it. A runner can be twice as fast as the
+      # next, so the summary first works out how much slower or faster this
+      # build's steps were as a whole, and names only the steps that moved
+      # by more than that (packages/zebra/src/timings.zena). Reported,
+      # never gated: a failure here does not fail the job.
+      #
+      # In a new checkout `zena build test` runs the Zebra of the checked-in
+      # bootstrap, so the file is written only when the bootstrap's Zebra
+      # knows ZEBRA_TIMINGS. Without the file, both steps are skipped.
+      - name: Summarize the build's timings
+        if: ${{ !cancelled() && hashFiles('.zena/timings/build.json') != '' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          earlier=()
+          for run in $(gh run list --workflow test.yml --branch main --event push --status success --limit 5 --json databaseId --jq '.[].databaseId'); do
+            if gh run download "$run" --name build-timings --dir ".zena/timings/earlier/$run" 2>/dev/null; then
+              earlier+=(".zena/timings/earlier/$run/build.json")
+            fi
+          done
+          nix develop --command ./target/release/zena run --dir . packages/zebra/dev/timings-summary.zena .zena/timings/build.json "${earlier[@]}" >> "$GITHUB_STEP_SUMMARY"
+
+      # The file the summaries of later runs compare with.
+      - name: Keep the build's timings
+        if: ${{ !cancelled() && hashFiles('.zena/timings/build.json') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-timings
+          path: .zena/timings/build.json
+          include-hidden-files: true
+          retention-days: 30
 
       - name: Record the Rust sources this build compiled
         if: github.ref == 'refs/heads/main' && steps.workspace-crates.outputs.cache-hit != 'true'

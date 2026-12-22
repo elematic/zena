@@ -23,7 +23,7 @@ import { ArgParser, OptionType, ParsedArgs } from 'zena:args';
 import { Completer, Future } from 'zena:async';
 import { getEnv, getEnvironment } from 'zena:cli';
 import { HashMap, HashSet } from 'zena:collections';
-import { StringBuilder } from 'zena:core';
+import { StringBuilder, parseI32, parseI64 } from 'zena:core';
 import { GlobOptions, exists, glob, isDirectory, isFile } from 'zena:fs';
 import { hasMagic } from 'zena:glob';
 import { AbsolutePath, Path, RelativePath, extname, isAbsolute, join2, normalize } from 'zena:path';
@@ -264,7 +264,19 @@ export function buildGuestEnv(
   return env;
 }
 
-class TestFileOutcome(passed: boolean, formatted: String)
+/**
+ * A test file's result. `workNs` is the time spent on it: its run, which
+ * for a file with no module in the cache is its compile too, and its
+ * compile in a batch, when it had one. Time spent waiting for a turn to
+ * compile or to run is not part of it.
+ */
+class TestFileOutcome(passed: boolean, formatted: String, workNs: i64)
+
+/**
+ * A run of test files: the command's exit code, and the time spent on the
+ * files, summed.
+ */
+class TestRun(exitCode: i32, workNs: i64)
 
 function appendIndented(out: StringBuilder, label: String, text: String) {
   if (text.length == 0) {
@@ -294,8 +306,9 @@ function formatTestResult(
   let passTag = if (useColor) `${green}PASS${reset}` else 'PASS';
   let failTag = if (useColor) `${red}FAIL${reset}` else 'FAIL';
 
+  let workNs = result.callTime as i64;
   if (passed) {
-    return new TestFileOutcome(true, `${passTag}  ${path} (${tenths}ms)\n`);
+    return new TestFileOutcome(true, `${passTag}  ${path} (${tenths}ms)\n`, workNs);
   }
 
   let block = new StringBuilder();
@@ -325,7 +338,7 @@ function formatTestResult(
       appendIndented(block, 'Error', result.message);
     }
   }
-  return new TestFileOutcome(false, block.toString());
+  return new TestFileOutcome(false, block.toString(), workNs);
 }
 
 /** Absolute path of `file` (which is relative to `targetRoot`). */
@@ -407,9 +420,40 @@ function compileBatchSize() {
 
 class PendingCompileItem {
   absPath: String;
-  done = new Completer<void>();
+  /**
+   * Completes when the file's batch has been compiled, with how long this
+   * file's compile took: 0 when it was not compiled there.
+   */
+  done = new Completer<i64>();
+  var compileNs: i64 = 0;
 
   new(this.absPath);
+}
+
+/**
+ * What `zena test --compile` prints for each file it compiled: the file's
+ * place among its arguments, and the nanoseconds its compile took.
+ */
+let COMPILED_LINE = 'compiled ';
+
+/** Gives each of `batch` the compile time that `output` reports for it. */
+function readCompileTimes(output: String, batch: Array<PendingCompileItem>) {
+  for (let line in output.split('\n')) {
+    if (!line.startsWith(COMPILED_LINE)) {
+      continue;
+    }
+    let fields = line.sliceBytes(COMPILED_LINE.length, line.length).split(' ');
+    if (fields.length != 2) {
+      continue;
+    }
+    if (let (true, index) = parseI32(fields[0])) {
+      if (let (true, nanoseconds) = parseI64(fields[1])) {
+        if (index >= 0 && index < batch.length) {
+          batch[index].compileNs = nanoseconds;
+        }
+      }
+    }
+  }
 }
 
 class CompileBucket {
@@ -517,7 +561,7 @@ class CompileBatcher {
     envRemovals: Array<String>,
     groups: ConcurrencyGroups,
     compileGroup: String = COMPILE_CONCURRENCY_GROUP,
-  ): GrowableArray<Future<void>> {
+  ): GrowableArray<Future<i64>> {
     let key = compileBucketKey(
       targetRoot,
       compileGroup,
@@ -546,7 +590,7 @@ class CompileBatcher {
       bucket = created;
     }
     let activeBucket = bucket;
-    let readyFutures = new GrowableArray<Future<void>>();
+    let readyFutures = new GrowableArray<Future<i64>>();
     for (let absPath in staleAbs) {
       let item = new PendingCompileItem(absPath);
       activeBucket.pending.push(item);
@@ -582,7 +626,7 @@ class CompileBatcher {
               paths.push(item.absPath);
             }
             try {
-              await runCopyInRoot(
+              let compiled = await runCopyInRoot(
                 bucket.targetRoot,
                 '--compile',
                 paths,
@@ -591,6 +635,7 @@ class CompileBatcher {
                 bucket.cliGuestEnv,
                 bucket.cliModuleOverride,
               );
+              readCompileTimes(compiled.stdout, batch);
             } catch (_) {
               // Best-effort cache warm: any file that did not compile will
               // fall back to `--single` and report its diagnostics there.
@@ -598,7 +643,7 @@ class CompileBatcher {
           }
         } finally {
           for (let item in batch) {
-            item.done.complete();
+            item.done.complete(item.compileNs);
           }
           permit.release();
         }
@@ -618,7 +663,7 @@ async function runAfterCompile(
   targetRoot: String,
   file: String,
   absFile: String,
-  ready: Future<void>,
+  ready: Future<i64>,
   canCheckCacheHere: boolean,
   tmpDir: String,
   options: Options,
@@ -632,7 +677,7 @@ async function runAfterCompile(
   cliModuleOverride: AbsolutePath | null,
   identityMemo: HashMap<String, String> | null,
 ): Future<TestFileOutcome> {
-  await ready;
+  let compileNs = await ready;
   let cachedMod = if (canCheckCacheHere)
     await cachedModuleIfFresh(
       testRequestForAbs(absFile),
@@ -642,7 +687,7 @@ async function runAfterCompile(
     )
   else
     null;
-  return await runOneTestFile(
+  let outcome = await runOneTestFile(
     targetRoot,
     file,
     cachedMod,
@@ -657,6 +702,7 @@ async function runAfterCompile(
     useColor,
     cliModuleOverride,
   );
+  return new TestFileOutcome(outcome.passed, outcome.formatted, outcome.workNs + compileNs);
 }
 
 /**
@@ -730,7 +776,7 @@ async function executeTestFiles(
   capturedOut: StringBuilder,
   cliModuleOverride: AbsolutePath | null = null,
   identityMemo: HashMap<String, String> | null = null,
-): Future<i32> {
+): Future<TestRun> {
   let header = `Running ${files.length} tests...`;
   if (streamToConsole) {
     console.log(header);
@@ -770,7 +816,7 @@ async function executeTestFiles(
     staleAbs.push(absPath);
   }
 
-  let readyByFile = new HashMap<String, Future<void>>();
+  let readyByFile = new HashMap<String, Future<i64>>();
   if (staleAbs.length > 0) {
     let readyFutures = batcher.enqueue(
       targetRoot,
@@ -839,8 +885,10 @@ async function executeTestFiles(
 
   var passed = 0;
   var failed = 0;
+  var workNs: i64 = 0;
   for (let task in tasks) {
     let outcome = await task;
+    workNs += outcome.workNs;
     if (outcome.passed) {
       passed += 1;
     } else {
@@ -862,19 +910,32 @@ async function executeTestFiles(
     capturedOut.append(summary);
     capturedOut.append('\n');
   }
-  return if (failed > 0) { 1 } else { 0 };
+  return new TestRun(if (failed > 0) 1 else 0, workNs);
 }
 
 /**
  * `zena test --compile <files...>`: compile the files into the cache on
- * one compiler, and run none.
+ * one compiler, and run none. It prints a line for each file it compiled
+ * (`COMPILED_LINE`), which is how the command that started it knows how
+ * long each took.
  */
 async function compileOnly(args: ParsedArgs, options: Options): Future<i32> {
   let requests = new GrowableArray<CompileRequest>();
   for (let path in args.rest) {
     requests.push(testRequest(path));
   }
-  await compileIntoCache(requests, options, args.getFlag('no-cache'));
+  await compileIntoCache(
+    requests,
+    options,
+    args.getFlag('no-cache'),
+    (compiled, nanoseconds) => {
+      for (let index in 0..requests.length) {
+        if (requests[index] === compiled) {
+          console.log(`${COMPILED_LINE}${index} ${nanoseconds}`);
+        }
+      }
+    },
+  );
   return 0;
 }
 
@@ -908,7 +969,7 @@ export async function testCommand(
   let batcher = new CompileBatcher();
   let emptyOverrides = new GrowableArray<(String, String)>();
   let emptyRemovals = new GrowableArray<String>();
-  return await executeTestFiles(
+  let run = await executeTestFiles(
     workspaceRoot().value,
     files,
     options,
@@ -922,6 +983,7 @@ export async function testCommand(
     true,
     new StringBuilder(),
   );
+  return run.exitCode;
 }
 
 function stepExtraArgsParser() {
@@ -1086,7 +1148,7 @@ export class CliTestStepRunner implements TestStepRunner {
       this.#identityMemo.clear();
     }
     this.#activeSteps += 1;
-    let exitCode = try {
+    let run = try {
       await executeTestFiles(
         request.root,
         files,
@@ -1112,10 +1174,11 @@ export class CliTestStepRunner implements TestStepRunner {
     let durationMs = div((monotonic() as i64) - startNs, 1000000 as i64);
     return new StepExecution(
       cmdLabel,
-      exitCode,
+      run.exitCode,
       capturedOut.toString(),
       '',
       durationMs,
+      div(run.workNs, 1000000 as i64),
     );
   }
 }

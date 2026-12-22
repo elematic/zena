@@ -1,0 +1,450 @@
+/**
+ * A build's timings: for each step, what became of it, when it started
+ * and how long it took. A build writes them to the file `ZEBRA_TIMINGS`
+ * names (`runner.zena`), and `summarizeTimings` sets one build's beside
+ * earlier builds', as Markdown.
+ *
+ * The comparison is for builds on machines whose speed differs from run
+ * to run, as a CI runner's does. A step's time alone says little there.
+ * So the summary first finds how much slower or faster this build's
+ * steps were as a whole, and then names the steps that moved by more
+ * than that.
+ */
+
+import {StringBuilder} from 'zena:core';
+import {JsonArray, JsonBuilder, JsonObject, parseJson} from 'zena:json';
+import {div} from 'zena:math';
+
+/** What became of a step in a build. */
+export enum StepResult {
+  /** Its command ran and succeeded. */
+  Ran,
+  /** Its output came from the cache. */
+  Restored,
+  /** The build before left it up to date. */
+  Fresh,
+  /** Its command ran and failed. */
+  Failed,
+  /** It was not run, because a step it depends on failed. */
+  Skipped
+}
+
+function nameOf(result: StepResult) {
+  return match (result) {
+    case StepResult.Ran: 'ran'
+    case StepResult.Restored: 'restored'
+    case StepResult.Fresh: 'fresh'
+    case StepResult.Failed: 'failed'
+    case StepResult.Skipped: 'skipped'
+  };
+}
+
+function resultNamed(name: String): StepResult {
+  return match (name) {
+    case 'ran': StepResult.Ran
+    case 'restored': StepResult.Restored
+    case 'fresh': StepResult.Fresh
+    case 'failed': StepResult.Failed
+    case 'skipped': StepResult.Skipped
+    case _: throw new Error(`timings: unknown step result "${name}"`)
+  };
+}
+
+/**
+ * One step of a build. `startMs` is counted from the build's start: when
+ * the step's command started or, for a step with no command to run, when
+ * the build settled it. `durationMs` and `workMs` are 0 for such a step.
+ *
+ * `durationMs` is from the start of the step's command to its end.
+ * `workMs` is the time spent on the step's own work
+ * (`StepExecution.workMs`): the same for a command, and for a `zena:test`
+ * step the time its files took to compile and to run, without the time
+ * they waited for a turn. Builds are compared by `workMs`, because a test
+ * step that waits behind another package's compiles has a long duration
+ * that says nothing of its own tests.
+ */
+export class StepTiming(step: String, result: StepResult, startMs: i64, durationMs: i64, workMs: i64)
+
+/** The timings of one build of `target`, steps in dependency order. */
+export class BuildTimings {
+  target: String;
+  durationMs: i64;
+  steps: GrowableArray<StepTiming>;
+
+  new(this.target, this.durationMs, this.steps = new GrowableArray<StepTiming>()) {}
+
+  /** The file's text: an object with `version`, `target`, `durationMs`, `steps`. */
+  toJson(): String {
+    let b = new JsonBuilder();
+    b.beginObject();
+    b.key('version');
+    b.i32(1);
+    b.key('target');
+    b.string(this.target);
+    b.key('durationMs');
+    b.i64(this.durationMs);
+    b.key('steps');
+    b.beginArray();
+    for (let timing in this.steps) {
+      b.beginObject();
+      b.key('step');
+      b.string(timing.step);
+      b.key('result');
+      b.string(nameOf(timing.result));
+      b.key('startMs');
+      b.i64(timing.startMs);
+      b.key('durationMs');
+      b.i64(timing.durationMs);
+      b.key('workMs');
+      b.i64(timing.workMs);
+      b.endObject();
+    }
+    b.endArray();
+    b.endObject();
+    return b.toString();
+  }
+
+  /** Reads a file `toJson` wrote. Throws on anything else. */
+  static parse(text: String): BuildTimings {
+    let root = parseJson(text);
+    if (!(root is JsonObject)) {
+      throw new Error('timings: expected a JSON object');
+    }
+    let timings = new BuildTimings(
+      textAt(root, 'target'),
+      millisecondsAt(root, 'durationMs')
+    );
+    if (let (true, steps) = root.arrayAt('steps')) {
+      for (let i in 0..steps.length) {
+        let entry = steps[i];
+        if (!(entry is JsonObject)) {
+          throw new Error('timings: a step is not an object');
+        }
+        timings.steps.push(
+          new StepTiming(
+            textAt(entry, 'step'),
+            resultNamed(textAt(entry, 'result')),
+            millisecondsAt(entry, 'startMs'),
+            millisecondsAt(entry, 'durationMs'),
+            millisecondsAt(entry, 'workMs')
+          )
+        );
+      }
+    } else {
+      throw new Error('timings: no "steps" array');
+    }
+    return timings;
+  }
+}
+
+function textAt(object: JsonObject, key: String): String {
+  if (let (true, text) = object.stringAt(key)) {
+    return text;
+  }
+  throw new Error(`timings: no string "${key}"`);
+}
+
+function millisecondsAt(object: JsonObject, key: String): i64 {
+  if (let (true, number) = object.numberAt(key)) {
+    return number as i64;
+  }
+  throw new Error(`timings: no number "${key}"`);
+}
+
+/** A step is compared only when it took this long in an earlier build. */
+let COMPARED_FROM_MS: i64 = 5000;
+
+/** How many compared steps it takes to say how fast the build was as a whole. */
+let STEPS_FOR_PACE = 3;
+
+/**
+ * A step moved when its time is this many times what the build's pace
+ * explains, or one part in this many of it.
+ */
+let MOVED_BY = 1.5;
+
+/** And when the difference from what the pace explains is this long. */
+let MOVED_FROM_MS: i64 = 10000;
+
+/** A step that took less than this is left out of the table. */
+let LISTED_FROM_MS: i64 = 1000;
+
+/** `2m 05s`, `48.3s` or `120ms`. */
+export function formatSpan(ms: i64): String {
+  if (ms < 1000 as i64) {
+    return `${ms}ms`;
+  }
+  if (ms < 60000 as i64) {
+    return `${div(ms, 1000 as i64)}.${div(ms % (1000 as i64), 100 as i64)}s`;
+  }
+  let seconds = div(ms + (500 as i64), 1000 as i64);
+  let minutes = div(seconds, 60 as i64);
+  let rest = seconds % (60 as i64);
+  let padded = if (rest < 10 as i64) `0${rest}` else `${rest}`;
+  return `${minutes}m ${padded}s`;
+}
+
+/** `1.25` for 1.25: a ratio with two decimals. */
+function formatRatio(ratio: f64): String {
+  let hundredths = ratio * 100.0 + 0.5 as i64;
+  let fraction = hundredths % (100 as i64);
+  let padded = if (fraction < 10 as i64) `0${fraction}` else `${fraction}`;
+  return `${div(hundredths, 100 as i64)}.${padded}`;
+}
+
+function medianOf(values: GrowableArray<f64>) {
+  let sorted = values.sorted((a, b) => if (a < b) -1 else if (a > b) 1 else 0);
+  let middle = div(sorted.length, 2);
+  if (sorted.length % 2 == 1) {
+    return sorted[middle];
+  }
+  return (sorted[middle - 1] + sorted[middle]) / 2.0;
+}
+
+/**
+ * How long each step took in the earlier builds that ran it: the median
+ * of them, by step.
+ */
+function earlierTimes(earlier: Array<BuildTimings>) {
+  let samples = new HashMap<String, GrowableArray<f64>>();
+  for (let build in earlier) {
+    for (let timing in build.steps) {
+      if (timing.result != StepResult.Ran) {
+        continue;
+      }
+      if (let (true, seen) = samples.get(timing.step)) {
+        seen.push(timing.workMs as f64);
+      } else {
+        let first = new GrowableArray<f64>();
+        first.push(timing.workMs as f64);
+        samples[timing.step] = first;
+      }
+    }
+  }
+  let medians = new HashMap<String, i64>();
+  for (let {key, value} in samples) {
+    medians[key] = medianOf(value) as i64;
+  }
+  return medians;
+}
+
+/** How a step's time compares with the earlier builds'. */
+enum Movement {
+  /** No earlier build ran it, or it is too short to compare. */
+  NotCompared,
+  /** Within what the build's pace explains. */
+  Same,
+  Slower,
+  Faster
+}
+
+class Row(timing: StepTiming, before: i64, movement: Movement)
+
+/**
+ * The pace of a build: the median, over the steps that ran in it and in
+ * an earlier build, of this build's time divided by the earlier time. 1.0
+ * when too few steps can be compared to say.
+ */
+function paceOf(current: BuildTimings, before: HashMap<String, i64>): inline (f64, i32) {
+  let ratios = new GrowableArray<f64>();
+  for (let timing in current.steps) {
+    if (timing.result != StepResult.Ran) {
+      continue;
+    }
+    if (let (true, earlier) = before.get(timing.step)) {
+      if (earlier >= COMPARED_FROM_MS) {
+        ratios.push((timing.workMs as f64) / (earlier as f64));
+      }
+    }
+  }
+  if (ratios.length < STEPS_FOR_PACE) {
+    return (1.0, ratios.length);
+  }
+  return (medianOf(ratios), ratios.length);
+}
+
+function movementOf(durationMs: i64, earlier: i64, pace: f64) {
+  if (earlier < COMPARED_FROM_MS && durationMs < COMPARED_FROM_MS) {
+    return Movement.NotCompared;
+  }
+  let expected = (earlier as f64) * pace;
+  let actual = durationMs as f64;
+  let difference = if (actual
+    > expected) actual - expected else expected - actual;
+  if (difference < MOVED_FROM_MS as f64) {
+    return Movement.Same;
+  }
+  if (actual > expected * MOVED_BY) {
+    return Movement.Slower;
+  }
+  if (actual * MOVED_BY < expected) {
+    return Movement.Faster;
+  }
+  return Movement.Same;
+}
+
+function plural(count: i32, one: String, many: String): String {
+  return if (count == 1) `${count} ${one}` else `${count} ${many}`;
+}
+
+/**
+ * A build's timings as Markdown: what the build did, how its pace
+ * compares with `earlier` builds of the same target, the steps that moved
+ * by more than the pace explains, and a table of the steps that ran,
+ * longest first. `earlier` may be empty.
+ */
+export function summarizeTimings(current: BuildTimings, earlier: Array<BuildTimings>): String {
+  let before = earlierTimes(earlier);
+  let (pace, compared) = paceOf(current, before);
+  let paceIsKnown = compared >= STEPS_FOR_PACE;
+
+  var ran = 0;
+  var restored = 0;
+  var fresh = 0;
+  var failed = 0;
+  var skipped = 0;
+  var ranMs: i64 = 0;
+  let rows = new GrowableArray<Row>();
+  for (let timing in current.steps) {
+    match (timing.result) {
+      case StepResult.Restored: restored += 1
+      case StepResult.Fresh: fresh += 1
+      case StepResult.Skipped: skipped += 1
+      case _: {
+        if (timing.result == StepResult.Failed) {
+          failed += 1;
+        } else {
+          ran += 1;
+        };
+        ranMs += timing.workMs;
+        if (let (true, earlierMs) = before.get(timing.step)) {
+          let movement = if (paceIsKnown
+            && timing.result
+              == StepResult.Ran) movementOf(
+            timing.workMs,
+            earlierMs,
+            pace
+          ) else Movement.NotCompared;
+          rows.push(new Row(timing, earlierMs, movement));
+        } else {
+          rows.push(new Row(timing, -1 as i64, Movement.NotCompared));
+        };
+      }
+    };
+  }
+  rows.sort(
+    (a, b) => if (a.timing.workMs
+      > b.timing.workMs) -1 else if (a.timing.workMs < b.timing.workMs) 1 else 0
+  );
+
+  let out = new StringBuilder();
+  out.append('### Build timings\n\n');
+  out.append(`\`${current.target}\` took ${formatSpan(current.durationMs)}. `);
+  out.append(
+    `${plural(
+      ran + failed,
+      'step',
+      'steps'
+    )} ran, for ${formatSpan(ranMs)} in all`
+  );
+  if (failed > 0) {
+    out.append(`, and ${failed} of them failed`);
+  }
+  out.append(`; ${restored} came from the cache and ${fresh} were up to date`);
+  if (skipped > 0) {
+    out.append(`; ${skipped} were skipped`);
+  }
+  out.append('.\n\n');
+
+  if (earlier.length == 0) {
+    out.append('No earlier build to compare with.\n\n');
+  } else if (!paceIsKnown) {
+    out.append(
+      `Too few steps ran both here and in the ${plural(
+        earlier.length,
+        'earlier build',
+        'earlier builds'
+      )} to compare their pace.\n\n`
+    );
+  } else {
+    out.append(
+      `Against the median of ${plural(
+        earlier.length,
+        'earlier build',
+        'earlier builds'
+      )}, this build's steps took ${formatRatio(
+        pace
+      )} times as long (the median of ${compared} steps that ran in both). A step is marked when its time differs from that by half again and by ${formatSpan(
+        MOVED_FROM_MS
+      )}.\n\n`
+    );
+    appendMoved(out, rows, Movement.Slower, 'Slower than the pace explains');
+    appendMoved(out, rows, Movement.Faster, 'Faster than the pace explains');
+  }
+
+  out.append('| Step | Result | Work | Earlier | Ratio | Start to end |\n');
+  out.append('| :--- | :--- | ---: | ---: | ---: | ---: |\n');
+  var unlisted = 0;
+  var unlistedMs: i64 = 0;
+  for (let row in rows) {
+    let timing = row.timing;
+    if (timing.workMs < LISTED_FROM_MS && timing.result == StepResult.Ran) {
+      unlisted += 1;
+      unlistedMs += timing.workMs;
+      continue;
+    }
+    let earlierText = if (row.before
+      >= 0 as i64) formatSpan(row.before) else '';
+    let ratioText = if (row.before
+      > 0 as i64) formatRatio(
+      (timing.workMs as f64) / (row.before as f64)
+    ) else '';
+    let mark = match (row.movement) {
+      case Movement.Slower: ' **slower**'
+      case Movement.Faster: ' **faster**'
+      case _: ''
+    };
+    out.append(
+      `| \`${timing.step}\` | ${nameOf(
+        timing.result
+      )} | ${formatSpan(
+        timing.workMs
+      )} | ${earlierText} | ${ratioText}${mark} | ${formatSpan(
+        timing.durationMs
+      )} |\n`
+    );
+  }
+  if (unlisted > 0) {
+    out.append(
+      `\n${plural(
+        unlisted,
+        'more step',
+        'more steps'
+      )} took under ${formatSpan(
+        LISTED_FROM_MS
+      )} each, ${formatSpan(unlistedMs)} in all.\n`
+    );
+  }
+  return out.toString();
+}
+
+function appendMoved(out: StringBuilder, rows: GrowableArray<Row>, movement: Movement, heading: String): void {
+  var any = false;
+  for (let row in rows) {
+    if (row.movement != movement) {
+      continue;
+    }
+    if (!any) {
+      out.append(`**${heading}:**\n\n`);
+      any = true;
+    }
+    out.append(
+      `- \`${row.timing.step}\`: ${formatSpan(
+        row.timing.workMs
+      )}, was ${formatSpan(row.before)}\n`
+    );
+  }
+  if (any) {
+    out.append('\n');
+  }
+}

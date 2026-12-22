@@ -1,0 +1,52 @@
+/**
+ * Prints one build's timings beside earlier builds', as Markdown
+ * (`summarizeTimings` in `src/timings.zena`). CI writes it to the job's
+ * summary, with the files of the last runs on `main` as the earlier ones.
+ *
+ *   ZEBRA_TIMINGS=out/timings.json ./target/release/zena build test
+ *   ./target/release/zena run --dir .::. packages/zebra/dev/timings-summary.zena \
+ *     out/timings.json [earlier.json ...]
+ *
+ * The first file is the build to describe. An earlier file that is
+ * missing or is not a timings file is passed over, with a line on stderr:
+ * an old run's file should not cost this run its summary.
+ */
+
+import {exit, getArguments} from 'zena:cli';
+import {readFile} from 'zena:fs';
+import {BuildTimings, summarizeTimings} from '../src/timings.zena';
+
+export async function main(): Future<void> {
+  let args = getArguments();
+  if (args.length < 2) {
+    console.error(
+      'usage: timings-summary.zena <timings.json> [earlier.json ...]'
+    );
+    exit(2);
+    return;
+  }
+  var current: BuildTimings | null = null;
+  try {
+    current = BuildTimings.parse(await readFile(args[1]));
+  } catch (e) {
+    console.error(`timings-summary: ${args[1]}: ${e.message}`);
+    exit(1);
+    return;
+  };
+  let earlier = new GrowableArray<BuildTimings>();
+  for (let i in 2..args.length) {
+    try {
+      let build = BuildTimings.parse(await readFile(args[i]));
+      if (build.target == current.target) {
+        earlier.push(build);
+      } else {
+        console.error(
+          `timings-summary: ${args[i]}: a build of ${build.target}, not of ${current.target}`
+        );
+      };
+    } catch (e) {
+      console.error(`timings-summary: ${args[i]}: ${e.message}`);
+    };
+  }
+  console.log(summarizeTimings(current, earlier));
+}

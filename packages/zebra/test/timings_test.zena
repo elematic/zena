@@ -1,0 +1,338 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue, throws} from 'zena:assert';
+import {
+  BuildTimings,
+  StepResult,
+  StepTiming,
+  formatSpan,
+  summarizeTimings,
+} from 'zebra/timings';
+
+function seconds(n: i32) {
+  return (n as i64) * (1000 as i64);
+}
+
+/** A step that did not run, or ran for no time. */
+function settled(step: String, result: StepResult) {
+  return new StepTiming(step, result, 0 as i64, 0 as i64, 0 as i64);
+}
+
+/** A build in which each `(step, seconds)` ran, its work its duration. */
+function ranFor(steps: Array<(String, i32)>) {
+  let timings = new BuildTimings('test', seconds(600));
+  for (let (step, took) in steps) {
+    timings.steps.push(
+      new StepTiming(
+        step,
+        StepResult.Ran,
+        0 as i64,
+        seconds(took),
+        seconds(took)
+      )
+    );
+  }
+  return timings;
+}
+
+export let tests = suite(
+  'timings',
+  () => {
+    test(
+      'a file round-trips',
+      () => {
+        let timings = new BuildTimings('test', 90500 as i64);
+        timings.steps.push(
+          new StepTiming(
+            'a:build',
+            StepResult.Ran,
+            120 as i64,
+            30250 as i64,
+            30250 as i64
+          )
+        );
+        timings.steps.push(
+          new StepTiming(
+            'a:test',
+            StepResult.Failed,
+            30400 as i64,
+            60000 as i64,
+            12000 as i64
+          )
+        );
+        timings.steps.push(
+          new StepTiming(
+            'b:build',
+            StepResult.Restored,
+            40 as i64,
+            0 as i64,
+            0 as i64
+          )
+        );
+        timings.steps.push(
+          new StepTiming(
+            'c:build',
+            StepResult.Fresh,
+            10 as i64,
+            0 as i64,
+            0 as i64
+          )
+        );
+        timings.steps.push(
+          new StepTiming(
+            'a:lint',
+            StepResult.Skipped,
+            90400 as i64,
+            0 as i64,
+            0 as i64
+          )
+        );
+
+        let read = BuildTimings.parse(timings.toJson());
+        equal(read.target, 'test');
+        equal(read.durationMs, 90500 as i64);
+        equal(read.steps.length, 5);
+        equal(read.steps[0].step, 'a:build');
+        isTrue(read.steps[0].result == StepResult.Ran);
+        equal(read.steps[0].startMs, 120 as i64);
+        equal(read.steps[0].durationMs, 30250 as i64);
+        isTrue(read.steps[1].result == StepResult.Failed);
+        equal(read.steps[1].durationMs, 60000 as i64);
+        equal(read.steps[1].workMs, 12000 as i64);
+        isTrue(read.steps[2].result == StepResult.Restored);
+        isTrue(read.steps[3].result == StepResult.Fresh);
+        isTrue(read.steps[4].result == StepResult.Skipped);
+        equal(read.toJson(), timings.toJson());
+      }
+    );
+
+    test(
+      'a file of anything else is refused',
+      () => {
+        throws(
+          () => {
+            BuildTimings.parse('[]');
+          }
+        );
+        throws(
+          () => {
+            BuildTimings.parse('{"target": "test", "durationMs": 1}');
+          }
+        );
+        throws(
+          () => {
+            BuildTimings.parse(
+              '{"target": "t", "durationMs": 1, "steps": [{"step": "a", "result": "odd", "startMs": 0, "durationMs": 0, "workMs": 0}]}'
+            );
+          }
+        );
+      }
+    );
+
+    test(
+      'spans',
+      () => {
+        equal(formatSpan(120 as i64), '120ms');
+        equal(formatSpan(48349 as i64), '48.3s');
+        equal(formatSpan(125400 as i64), '2m 05s');
+        equal(formatSpan(1190000 as i64), '19m 50s');
+      }
+    );
+
+    test(
+      'a build with nothing earlier is listed, longest step first',
+      () => {
+        let summary = summarizeTimings(
+          ranFor([('a:build', 20), ('b:test', 300)]),
+          []
+        );
+        isTrue(summary.contains('`test` took 10m 00s'), summary);
+        isTrue(summary.contains('2 steps ran, for 5m 20s in all'), summary);
+        isTrue(summary.contains('No earlier build to compare with.'), summary);
+        let around = summary.split('`b:test`');
+        equal(around.length, 2);
+        isFalse(around[0].contains('`a:build`'), summary);
+        isTrue(around[1].contains('`a:build`'), summary);
+      }
+    );
+
+    test(
+      'a step that moved by more than the build did is named',
+      () => {
+        // Every step takes twice as long as before, as on a machine half as
+        // fast, except `verifier:test`, which takes fifteen times as long.
+        let before = ranFor(
+          [
+            ('cli:build', 60),
+            ('compiler:test', 100),
+            ('stdlib:test', 40),
+            ('verifier:test', 78)
+          ]
+        );
+        let now = ranFor(
+          [
+            ('cli:build', 120),
+            ('compiler:test', 200),
+            ('stdlib:test', 80),
+            ('verifier:test', 1190)
+          ]
+        );
+        let summary = summarizeTimings(now, [before]);
+        isTrue(summary.contains('took 2.00 times as long'), summary);
+        isTrue(summary.contains('**Slower than the pace explains:**'), summary);
+        isTrue(
+          summary.contains('- `verifier:test`: 19m 50s, was 1m 18s'),
+          summary
+        );
+        isFalse(summary.contains('- `cli:build`'), summary);
+        isFalse(summary.contains('Faster than the pace explains'), summary);
+        isTrue(
+          summary.contains(
+            '| `verifier:test` | ran | 19m 50s | 1m 18s | 15.26 **slower** | 19m 50s |'
+          ),
+          summary
+        );
+        isTrue(
+          summary.contains(
+            '| `cli:build` | ran | 2m 00s | 1m 00s | 2.00 | 2m 00s |'
+          ),
+          summary
+        );
+      }
+    );
+
+    test(
+      'a step is compared by its work, not by how long it waited',
+      () => {
+        let before = ranFor(
+          [('a:build', 60), ('b:build', 100), ('c:build', 40), ('d:test', 30)]
+        );
+        let now = ranFor([('a:build', 60), ('b:build', 100), ('c:build', 40)]);
+        // Fifteen minutes from start to end, of which its own files took 33 s.
+        now.steps.push(
+          new StepTiming(
+            'd:test',
+            StepResult.Ran,
+            0 as i64,
+            seconds(900),
+            seconds(33)
+          )
+        );
+        let summary = summarizeTimings(now, [before]);
+        isFalse(summary.contains('than the pace explains'), summary);
+        isTrue(
+          summary.contains(
+            '| `d:test` | ran | 33.0s | 30.0s | 1.10 | 15m 00s |'
+          ),
+          summary
+        );
+        isTrue(summary.contains('4 steps ran, for 3m 53s in all'), summary);
+      }
+    );
+
+    test(
+      'a step that got faster is named too',
+      () => {
+        let before = ranFor(
+          [('a:build', 60), ('b:build', 100), ('c:build', 40), ('d:test', 400)]
+        );
+        let now = ranFor(
+          [('a:build', 60), ('b:build', 100), ('c:build', 40), ('d:test', 50)]
+        );
+        let summary = summarizeTimings(now, [before]);
+        isTrue(summary.contains('**Faster than the pace explains:**'), summary);
+        isTrue(summary.contains('- `d:test`: 50.0s, was 6m 40s'), summary);
+      }
+    );
+
+    test(
+      'a step is compared with the median of the builds that ran it',
+      () => {
+        let first = ranFor(
+          [('a:build', 60), ('b:build', 100), ('c:build', 40), ('d:test', 30)]
+        );
+        let second = ranFor(
+          [('a:build', 60), ('b:build', 100), ('c:build', 40), ('d:test', 50)]
+        );
+        let third = ranFor(
+          [('a:build', 60), ('b:build', 100), ('c:build', 40), ('d:test', 900)]
+        );
+        // In the fourth, `d:test` came from the cache, which says nothing of
+        // how long it takes.
+        let fourth = ranFor(
+          [('a:build', 60), ('b:build', 100), ('c:build', 40)]
+        );
+        fourth.steps.push(settled('d:test', StepResult.Restored));
+        let now = ranFor(
+          [('a:build', 60), ('b:build', 100), ('c:build', 40), ('d:test', 55)]
+        );
+        let summary = summarizeTimings(now, [first, second, third, fourth]);
+        isTrue(
+          summary.contains('| `d:test` | ran | 55.0s | 50.0s | 1.10 |'),
+          summary
+        );
+        isFalse(summary.contains('than the pace explains'), summary);
+      }
+    );
+
+    test(
+      'with too few steps in common, no step is marked',
+      () => {
+        let before = ranFor([('a:build', 60), ('d:test', 30)]);
+        let now = ranFor([('a:build', 60), ('d:test', 300), ('e:test', 20)]);
+        let summary = summarizeTimings(now, [before]);
+        isTrue(
+          summary.contains(
+            'Too few steps ran both here and in the 1 earlier build'
+          ),
+          summary
+        );
+        isFalse(summary.contains('**slower**'), summary);
+        isTrue(
+          summary.contains('| `e:test` | ran | 20.0s |  |  | 20.0s |'),
+          summary
+        );
+      }
+    );
+
+    test(
+      'steps that did not run are counted, and short ones are summed',
+      () => {
+        let now = ranFor([('a:build', 60), ('b:build', 0), ('c:build', 0)]);
+        now.steps.push(settled('d:build', StepResult.Restored));
+        now.steps.push(settled('e:build', StepResult.Fresh));
+        now.steps.push(
+          new StepTiming(
+            'f:test',
+            StepResult.Failed,
+            0 as i64,
+            400 as i64,
+            400 as i64
+          )
+        );
+        now.steps.push(settled('g:test', StepResult.Skipped));
+        let summary = summarizeTimings(now, []);
+        isTrue(
+          summary.contains(
+            '4 steps ran, for 1m 00s in all, and 1 of them failed'
+          ),
+          summary
+        );
+        isTrue(
+          summary.contains(
+            '1 came from the cache and 1 were up to date; 1 were skipped'
+          ),
+          summary
+        );
+        isTrue(
+          summary.contains('| `f:test` | failed | 400ms |  |  | 400ms |'),
+          summary
+        );
+        isFalse(summary.contains('`b:build`'), summary);
+        isTrue(
+          summary.contains('2 more steps took under 1.0s each, 0ms in all.'),
+          summary
+        );
+      }
+    );
+  }
+);
