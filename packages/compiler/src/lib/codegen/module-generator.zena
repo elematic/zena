@@ -23,6 +23,7 @@ import {
 } from './ir/component-adapters.zena';
 import { getClassKey, getInterfaceKey, sortStringsByLengthDescending, parseFloatLiteral, parseI64OrU64Literal, parseI32WithHex } from './codegen-utils.zena';
 import { ClassType, TypeInterner, markTypes } from '../types.zena';
+import { FunctionExpression } from '../ast.zena';
 import { Program } from '../program.zena';
 import {
   NodeId, NumberLiteral, StringLiteral, BooleanLiteral, NullLiteral, EnumDeclaration, ImportDeclaration, Module,
@@ -52,6 +53,9 @@ import { StandInAbandon } from './ir/lowering-context.zena';
 import { TemplateFamilies } from './ir/template.zena';
 import { BuildVerifier, IrBody, IrScratch, LoweredBodySink } from './ir/ir.zena';
 import { runConcretize } from './ir/concretize.zena';
+import { verifyOpenIr } from './ir/open-ir.zena';
+import { lowerFunctionToOpenIr } from './ir/open-lower.zena';
+import { specializeOpenBody } from './ir/open-specialize.zena';
 import { stripClauses } from './ir/strip-clauses.zena';
 import { verifyIr } from './ir/verifier.zena';
 import { runGvn } from './ir/gvn.zena';
@@ -198,6 +202,23 @@ export final class ModuleGenerator {
 
   /** After `compile()`: the templates the module's bodies were made from, for tests. */
   var templateFamilies: TemplateFamilies | null = null;
+
+  /**
+   * Differential check for Stage 3 pre-reachability Open ZIR lowering
+   * (`docs/design/open-zir.md`): when true, also lowers every eligible
+   * function via `lowerFunctionToOpenIr` -> `verifyOpenIr` -> `specializeOpenBody`
+   * and verifies the specialized `IrBody`.
+   */
+  var openLowerCheck = false;
+
+  /**
+   * When true, uses `lowerFunctionToOpenIr` -> `specializeOpenBody` directly
+   * for eligible functions instead of `lowerFunction` / `lowerWithTemplates`.
+   */
+  var useOpenLower = false;
+
+  /** Number of functions lowered via pre-reachability Open ZIR in the last `compile()`. */
+  var openLoweredCount: i32 = 0;
 
   /**
    * The verifier's sink (`compileForVerification`). When it is set, the
@@ -949,11 +970,28 @@ export final class ModuleGenerator {
       }
       // Lowering failures throw: a bail is a compiler bug, not a
       // coverage gap.
-      let body = if (families != null) {
-        lowerWithTemplates(wasm, families, wasmFunc)
-      } else {
-        lowerFunction(wasm, wasmFunc)
-      };
+      var body: IrBody | null = null;
+      if (this.useOpenLower) {
+        let openSpecialized = this.#tryOpenLower(wasm, wasmFunc);
+        if (openSpecialized != null) {
+          body = openSpecialized;
+          this.openLoweredCount += 1;
+        }
+      }
+      if (body == null) {
+        body = if (families != null) {
+          lowerWithTemplates(wasm, families, wasmFunc)
+        } else {
+          lowerFunction(wasm, wasmFunc)
+        };
+        if (this.openLowerCheck) {
+          let openSpecialized = this.#tryOpenLower(wasm, wasmFunc);
+          if (openSpecialized != null) {
+            runPerFunctionCleanup(wasmFunc, openSpecialized);
+            this.openLoweredCount += 1;
+          }
+        }
+      }
       let tLowered = if (templateStats != null) nowMs() else 0.0;
       if (templateStats != null) {
         templateStats.compare(wasmFunc, body);
@@ -1873,5 +1911,49 @@ export final class ModuleGenerator {
       summaries.add(struct, invFunc, invBody);
     }
     return if (summaries.hasAny) summaries else null;
+  }
+
+  /**
+   * Attempts to lower `func` via pre-reachability Open ZIR and specialize it
+   * to a concrete `IrBody`, returning null when `func` is outside the current
+   * Open ZIR coverage slice.
+   */
+  #tryOpenLower(wasm: WasmModule, func: WasmFunction): IrBody | null {
+    if (func.isImport || func.intrinsic != null || func.isStatic ||
+        func.classType != null || func.structType != null ||
+        func.isClosure || func.contextStruct != null ||
+        func.capturesThis || func.explosion != null ||
+        func.typeParameters != null || func.typeArguments != null ||
+        func.isClauseOnly || func.isClassInvariant ||
+        func.isGeneratorRamp || func.isAsyncRamp ||
+        func.moduleAccessorDecl != null ||
+        func.interfaceTrampolineTarget != null ||
+        func.importWrapperTarget != null ||
+        func.closureForwarder != null ||
+        func.decoratorAccessorTarget != null ||
+        func.isFunctionAdaptation || func.isClosureWrapper ||
+        func.isClosureTrampoline || func.isSyntheticRelease ||
+        func.isCaseClassEq || func.isCaseClassHash ||
+        func.valueEqLeft != null || func.valueHashType != null ||
+        func.substitutionApplication != null ||
+        func.checksHostArguments || func.hostCheckedImport != null) {
+      return null;
+    }
+    let node = func.node;
+    if (!(node is FunctionExpression)) {
+      return null;
+    }
+    let openBody = lowerFunctionToOpenIr(
+      node,
+      func.name ?? '<anon>',
+      func.model.sourcePath,
+      func.model,
+      true,
+    );
+    if (openBody == null) {
+      return null;
+    }
+    verifyOpenIr(openBody);
+    return specializeOpenBody(openBody, wasm, func);
   }
 }

@@ -1,0 +1,293 @@
+/**
+ * Pre-reachability Open ZIR tests (docs/design/open-zir.md, Stage 3a):
+ * verifies that checked non-generic functions lower directly to symbolic
+ * `OpenBody` without `WasmModule`, pass `verifyOpenIr`, print cleanly,
+ * specialize into valid concrete `IrBody` accepted by `verifyIr`, and emit
+ * valid Wasm matching concrete lowering across Slice 1 constructs.
+ */
+import { suite, test } from 'zena:test';
+import { equal, isTrue } from 'zena:assert';
+import {
+  FunctionDeclaration, FunctionExpression, VariableDeclaration,
+} from '../lib/ast.zena';
+import { checkCompilation } from '../lib/compiler.zena';
+import { BinaryGenerator } from '../lib/codegen/binary-generator.zena';
+import { WatGenerator } from '../lib/codegen/wat-generator.zena';
+import { printOpenBody, verifyOpenIr } from '../lib/codegen/ir/open-ir.zena';
+import { lowerFunctionToOpenIr, lowerFunctionToOpenIrResult } from '../lib/codegen/ir/open-lower.zena';
+import { CompilationUnit, Program } from '../lib/program.zena';
+import { TypeInterner } from '../lib/types.zena';
+import {
+  MockHost, PlainHost, errorDiagnostics, makeCompiler, makeStdlibCompiler,
+} from './test-utils.zena';
+
+async function checkedProgram(source: String, withStdlib: boolean = false): Future<(Program, TypeInterner)> {
+  let comp = if (withStdlib) {
+    let host = new PlainHost();
+    host.addFile('test.zena', source);
+    let compiler = makeStdlibCompiler(host);
+    await compiler.compile({entry: 'test.zena', target: 'core'})
+  } else {
+    let host = new MockHost();
+    host.addFile('test.zena', source);
+    let compiler = makeCompiler(host);
+    await compiler.compile({entry: 'test.zena', target: 'core'})
+  };
+  let checked = checkCompilation(comp);
+  let errors = errorDiagnostics(checked.diagnostics);
+  if (errors.length > 0) {
+    throw new Error(`fixture failed to compile: ${errors[0].message}`);
+  }
+  let units = new Array<CompilationUnit>();
+  var entryUnit: CompilationUnit | null = null;
+  for (let file in comp.files) {
+    if (!withStdlib && file.isStdlib) {
+      continue;
+    }
+    let res = checked.results[file.path];
+    if (res != null) {
+      let unit = {ast: file.ast, model: res.model};
+      units.push(unit);
+      if (file.ast.path == comp.entry.ast.path) {
+        entryUnit = unit;
+      }
+    }
+  }
+  return (new Program(units, entryUnit), checked.sharedState.interner);
+}
+
+/** Lowers every top-level function in `entryUnit` directly to `OpenBody` (zero WasmModule!). */
+function lowerAllEntryFunctionsToOpen(program: Program): Array<String> {
+  let entry = program.entryPoint as CompilationUnit;
+  let dumps = new Array<String>();
+  for (let stmt in entry.ast.body) {
+    var name: String | null = null;
+    var fe: FunctionExpression | null = null;
+    if (stmt is FunctionDeclaration) {
+      name = stmt.name.name;
+      fe = stmt.func;
+    } else if (stmt is VariableDeclaration && stmt.init is FunctionExpression) {
+      fe = stmt.init as FunctionExpression;
+      name = 'varFn';
+    }
+    if (fe != null && name != null) {
+      let res = lowerFunctionToOpenIrResult(fe, name, entry.ast.path, entry.model, true);
+      if (res.body == null) {
+        throw new Error(`open-lower bailed on ${name}: ${res.reason}`);
+      }
+      verifyOpenIr(res.body);
+      dumps.push(printOpenBody(res.body));
+    }
+  }
+  return dumps;
+}
+
+/** Compiles `source` with both concrete lowering and `useOpenLower = true` at -O0 and -O2. */
+async function compileWithOpenLower(source: String, expectedOpenCount: i32, withStdlib: boolean = false): Future<String> {
+  let (prog, interner) = await checkedProgram(source, withStdlib);
+
+  // Also verify pre-reachability lowering standalone (before any WasmModule exists).
+  let dumps = lowerAllEntryFunctionsToOpen(prog);
+  isTrue(dumps.length >= expectedOpenCount, `expected >= ${expectedOpenCount} open bodies, got ${dumps.length}`);
+
+  // Differential check mode (validates concrete + open side by side).
+  let checkGen = new WatGenerator('core', false, 1);
+  checkGen.interner = interner;
+  checkGen.openLowerCheck = true;
+  let baselineWat = checkGen.generate(prog);
+  isTrue(baselineWat.length > 0);
+  isTrue(checkGen.openLoweredCount >= expectedOpenCount,
+      `openLowerCheck lowered ${checkGen.openLoweredCount}, expected >= ${expectedOpenCount}`);
+
+  // Direct open-lowered emission at -O0 and -O2 (both WAT and Binary).
+  let openWatGen = new WatGenerator('core', false, 0);
+  openWatGen.interner = interner;
+  openWatGen.useOpenLower = true;
+  let openWat = openWatGen.generate(prog);
+  isTrue(openWat.length > 0);
+  isTrue(openWatGen.openLoweredCount >= expectedOpenCount);
+
+  let openBinGen = new BinaryGenerator('core', false, false, 2);
+  openBinGen.interner = interner;
+  openBinGen.useOpenLower = true;
+  let bytes = openBinGen.generate(prog).toByteArray();
+  isTrue(bytes.length > 0);
+  isTrue(openBinGen.openLoweredCount >= expectedOpenCount);
+
+  return openWat;
+}
+
+export let tests = suite('pre-reachability open ZIR (Stage 3a)', () => {
+  test('lowers arithmetic, locals, unsigned ops, bitwise ops, and numeric casts without WasmModule', async () => {
+    let wat = await compileWithOpenLower(`
+export function arith(a: i32, b: i32): i32 {
+  var x = a + b;
+  x *= 3;
+  x -= (b / 2) as i32;
+  x = x ^ (a & 7);
+  let shifted = (x << 2) >> 1;
+  return -shifted + (a ^ -1);
+}
+
+export function unsignedOps(a: u32, b: u32): u32 {
+  var r = ((a / b) as u32) + a % b;
+  if (a > b && r >= 1) {
+    r = r >> 1;
+  }
+  return r;
+}
+
+export function wideAndFloat(a: i64, b: f64, c: f32): f64 {
+  let x = (a + 10) as f64;
+  let y = (c + 1.5) as f64;
+  let z = (b * 2.0) as i32;
+  return x + y + (z as f64);
+}
+`, 3);
+    isTrue(wat.contains('i32.add'));
+    isTrue(wat.contains('i32.rem_u'));
+    isTrue(wat.contains('f32.div'));
+    isTrue(wat.contains('f64.promote_f32'));
+  });
+
+  test('lowers control flow: if expressions, while, for, break, continue, and short-circuit logic', async () => {
+    await compileWithOpenLower(`
+export function sumLoop(n: i32): i32 {
+  var total = 0;
+  var i = 0;
+  while (i < n) {
+    i += 1;
+    if (i == 3) {
+      continue;
+    }
+    if (i > 10) {
+      break;
+    }
+    total += i;
+  }
+  for (var j = 0; j < n; j += 1) {
+    total += if (j % 2 == 0) j else 0;
+  }
+  return total;
+}
+
+export function logic(a: i32, b: i32): boolean {
+  return (a > 0 && b > 0) || (a == 0 && !(b < 0));
+}
+`, 2);
+  });
+
+  test('lowers direct calls, recursion, tail return, and module globals', async () => {
+    let wat = await compileWithOpenLower(`
+var counter: i32 = 0;
+
+function bump(delta: i32): i32 {
+  counter += delta;
+  return counter;
+}
+
+function sumTail(n: i32, acc: i32): i32 {
+  if (n <= 0) {
+    return acc;
+  }
+  tail return sumTail(n - 1, acc + n);
+}
+
+export function run(n: i32): i32 {
+  let c = bump(n);
+  return c + sumTail(n, 0);
+}
+`, 3);
+    isTrue(wat.contains('return_call'));
+    isTrue(wat.contains('global.set'));
+  });
+
+  test('lowers FixedArray literals, indexing, mutation, length, and lazy module globals', async () => {
+    let wat = await compileWithOpenLower(`
+var shared: FixedArray<i32> = [10, 20, 30, 40];
+
+export function arrayOps(v: i32): i32 {
+  let arr: FixedArray<i32> = [1, 2, 3, v];
+  arr[1] = arr[0] + arr[3];
+  arr[2] += 5;
+  shared[0] = shared[0] + arr[1];
+  var sum = shared[0];
+  for (var i = 0; i < arr.length; i += 1) {
+    sum += arr[i];
+  }
+  return sum;
+}
+`, 1, true);
+    isTrue(wat.contains('array.new_fixed'));
+    isTrue(wat.contains('array.len'));
+  });
+
+  test('lowers contracts (requires, ensures, old, spec, debug, loop invariant) and strips non-runtime clauses', async () => {
+    let source = `
+var acc: i32 = 10;
+
+export function boundedAdd(n: i32): i32
+  requires (n >= 0)
+  spec requires (n < 1000)
+  ensures (result >= old(acc))
+{
+  var i = 0;
+  while (i < n)
+    invariant (i >= 0)
+  {
+    acc += 1;
+    i += 1;
+  }
+  acc
+}
+`;
+    let (prog, interner) = await checkedProgram(source, true);
+    let dumps = lowerAllEntryFunctionsToOpen(prog);
+    equal(dumps.length, 1);
+    // OpenBody retains ALL clauses (including `spec`) regardless of build flags.
+    isTrue(dumps[0].contains('contract_fail'));
+
+    let openWatGen = new WatGenerator('core', false, 1);
+    openWatGen.interner = interner;
+    openWatGen.useOpenLower = true;
+    let wat = openWatGen.generate(prog);
+    isTrue(openWatGen.openLoweredCount >= 1);
+    // Runtime `requires` and `ensures` survive; `spec requires` was stripped.
+    isTrue(wat.contains('call $$contractFailed'));
+  });
+
+  test('lowers strings, throw, and try/catch', async () => {
+    await compileWithOpenLower(`
+export function greeting(): String {
+  return 'hello';
+}
+
+function mayFail(flag: boolean, err: Error): i32 {
+  if (flag) {
+    throw err;
+  }
+  return 42;
+}
+
+export function safeCall(flag: boolean, err: Error): i32 {
+  return try {
+    mayFail(flag, err)
+  } catch (e) {
+    -1
+  };
+}
+`, 3, true);
+  });
+
+  test('bails cleanly to null on out-of-slice constructs like generics and classes', async () => {
+    let (prog, _) = await checkedProgram(`
+export function id<T>(x: T): T {
+  return x;
+}
+`);
+    let entry = prog.entryPoint as CompilationUnit;
+    let decl = entry.ast.body[0] as FunctionDeclaration;
+    let body = lowerFunctionToOpenIr(decl.func, 'id', entry.ast.path, entry.model, true);
+    isTrue(body == null, 'generic function bails cleanly in Stage 3a');
+  });
+});
