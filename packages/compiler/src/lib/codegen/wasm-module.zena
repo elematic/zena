@@ -3,7 +3,7 @@ import {
   Node, Expression, NodeId, ImportSpecifier, FunctionExpression, MethodDefinition, DeclareFunction, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, IdentifierPattern,
   NumberLiteral, BooleanLiteral, NullLiteral, UnaryExpression, AsExpression, NewExpression, Identifier,
   ContractClause, ContractKind, ContractMode, InterfaceDeclaration, MethodSignature,
-  AccessorSignature, AccessorDeclaration, ClassDeclaration,
+  AccessorSignature, AccessorDeclaration, ClassDeclaration, hasTransparentDecorator,
 } from '../ast.zena';
 import { SemanticModel, memberKeyOf } from '../semantic-model.zena';
 import { SymbolId, noSymbolId } from '../scope/symbol.zena';
@@ -828,6 +828,11 @@ export final class WasmFunction implements Hashable {
    * to the verifier and never emitted. It has no method name, so no
    * class's method table holds it.
    */
+  /**
+   * True when this function, method, or getter carries `@transparent`,
+   * exposing its body as its specification across package boundaries.
+   */
+  var isTransparent: boolean = false;
   var isClauseOnly: boolean = false;
   /**
    * True when this clause-only function holds a class's declared invariants
@@ -993,7 +998,24 @@ export final class WasmFunction implements Hashable {
    */
   var explosion: ExplosionSpec | null = null;
 
-  new(this.signature, this.node, this.model);
+  new(this.signature, this.node, this.model) {
+    let n = this.node;
+    if (n != null) {
+      if (n is MethodDefinition) {
+        this.isTransparent = !n.isConstructor && !n.isDeclare && !n.isAbstract &&
+            n.isReadonly && !n.isAsync && !n.isGenerator && hasTransparentDecorator(n.decorators);
+      } else if (n is AccessorDeclaration) {
+        this.isTransparent = n.getter != null && !n.isMutating && n.setter == null &&
+            hasTransparentDecorator(n.decorators);
+      } else if (n is FunctionExpression) {
+        let parent = this.model.getParent(n);
+        if (parent is FunctionDeclaration) {
+          this.isTransparent = parent.isReadonly && !n.isAsync && !n.isGenerator &&
+              hasTransparentDecorator(parent.decorators);
+        }
+      }
+    }
+  }
   hashCode(): i32 {
     return this.uid;
   }

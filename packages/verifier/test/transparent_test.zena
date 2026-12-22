@@ -1,0 +1,254 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {HashMap} from 'zena:collections';
+import {growable} from 'zena:core';
+import {readFile} from 'zena:fs';
+import {openCompileSession} from 'compiler/compile-file';
+import {LibraryCheck, checkLibraryCompilation, createCompiler} from 'compiler/compiler';
+import {LibraryRoots, compileForVerification} from 'compiler/codegen/verification';
+import {DiagnosticSeverity} from 'compiler/diagnostics';
+import {CompilerHost} from 'compiler/library-loader';
+import {PackageConfig, stdlibIdToRelativeFile} from 'compiler/module-resolver';
+import {Program} from 'compiler/program';
+import {WasmFunction} from 'compiler/codegen/wasm-module';
+import {
+  ClauseResult,
+  ProofStore,
+  Verdict,
+  Verifier,
+  buildProofRecord,
+} from 'zena-lang:verifier';
+
+class MemoryHost implements CompilerHost {
+  #files: HashMap<String, String>;
+  #stdlibRoot: String;
+
+  new(this.#files, this.#stdlibRoot);
+
+  async readFile(path: String): Future<String> {
+    if (let (true, text) = this.#files.get(path)) {
+      return text;
+    }
+    if (path.startsWith('zena:')) {
+      return await readFile(`${this.#stdlibRoot}/${stdlibIdToRelativeFile(path)}`);
+    }
+    return await readFile(path);
+  }
+
+  async listDir(_path: String): Future<Array<String> | null> {
+    return null;
+  }
+}
+
+final class CompiledRun(verifier: Verifier, program: Program)
+
+async function verifyMemoryPair(depSource: String, callerSource: String): Future<CompiledRun> {
+  let files = {
+    '/mem/pkg-a/lib.zena' => depSource,
+    '/mem/pkg-b/caller.zena' => callerSource,
+  };
+  let host = new MemoryHost(files, 'packages/stdlib/zena');
+  let compiler = createCompiler(host, {
+    stdlibRoot: 'packages/stdlib/zena',
+    packages: new HashMap<String, PackageConfig>(),
+  });
+  let libraries = growable(['/mem/pkg-b/caller.zena']);
+  let compilation = await compiler.compileLibraries({libraries, target: 'core'});
+  let checked = checkLibraryCompilation(compilation);
+  for (let d in checked.diagnostics) {
+    isFalse(d.severity == DiagnosticSeverity.Error, `unexpected check error: ${d.message}`);
+  }
+  let check = new LibraryCheck('core', compilation, checked);
+  let program = check.program();
+  let verifier = new Verifier(3000);
+  verifier.includes = (path) => path == '/mem/pkg-b/caller.zena';
+  compileForVerification(
+    program,
+    'core',
+    checked.sharedState.interner,
+    verifier,
+    new LibraryRoots(check.libraries, true),
+  );
+  // Trigger verification.
+  verifier.results;
+  return new CompiledRun(verifier, program);
+}
+
+function resultFor(verifier: Verifier, fnName: String): ClauseResult {
+  for (let res in verifier.results) {
+    if (res.functionName == fnName) {
+      return res;
+    }
+  }
+  throw new Error(`no verification result found for '${fnName}'`);
+}
+
+export let tests = suite('@transparent cross-package unfolding and proof soundness', () => {
+  test('unfolds @transparent callees across package boundary while keeping non-@transparent callees opaque', async () => {
+    let callerPath = 'packages/verifier/test-files/transparent-caller.zena';
+    let session = await openCompileSession({
+      entry: '',
+      outPath: '',
+      target: 'core',
+      stdlibRoot: 'packages/stdlib/zena',
+    });
+    if (session == null) {
+      throw new Error('session did not open');
+    }
+    let verifier = new Verifier(5000);
+    // Only callerPath is in `ownScope`; `transparent-dep.zena` and `zena:core/range.zena`
+    // are outside `ownScope` (cross-package / dependency boundary).
+    verifier.includes = (path) => path == callerPath;
+    let libs = growable([callerPath]);
+    let check = await session.compileLibrariesForVerification(libs, verifier);
+    if (check == null) {
+      throw new Error('transparent-caller.zena did not compile');
+    }
+
+    // Transparent forms prove across the boundary.
+    let provedFns = [
+      'useTransparentFn',
+      'useTransparentMethod',
+      'useTransparentStatic',
+      'useTransparentGetter',
+      'useTransparentModuleGetter',
+      'useTransparentExtension',
+      'useBoundedRangeContains',
+      'useRangeLiteralContains',
+      'useFromRangeContains',
+      'useToRangeContains',
+      'useFullRangeContains',
+    ];
+    for (let name in provedFns) {
+      let res = resultFor(verifier, name);
+      equal(res.verdict, Verdict.Proved, `${name}: ${res.describe()}`);
+    }
+
+    // Non-@transparent equivalents remain strictly opaque across the boundary.
+    let opaqueFns = [
+      'useOpaqueFn',
+      'useOpaqueMethod',
+      'useOpaqueStatic',
+      'useOpaqueGetter',
+      'useOpaqueModuleGetter',
+      'useOpaqueExtension',
+    ];
+    for (let name in opaqueFns) {
+      let res = resultFor(verifier, name);
+      equal(res.verdict, Verdict.NotProved, `${name} should stay opaque: ${res.describe()}`);
+    }
+
+    // `bodiesRead` records the unfolded cross-package `@transparent` function/method.
+    let fnRes = resultFor(verifier, 'useTransparentFn');
+    isTrue(fnRes.bodiesRead.contains('isPort'), 'useTransparentFn should record isPort in bodiesRead');
+    let rangeRes = resultFor(verifier, 'useBoundedRangeContains');
+    isTrue(
+      rangeRes.bodiesRead.contains('BoundedRange.contains'),
+      'useBoundedRangeContains should record BoundedRange.contains in bodiesRead',
+    );
+  });
+
+  test('editing a @transparent dependency body invalidates zena-proofs.json hash, while opaque body edits do not', async () => {
+    let depV1 = `
+@transparent
+export readonly function isValid(n: i32): boolean {
+  return n > 0 && n < 100;
+}
+
+export readonly function clamped(n: i32): i32
+  spec ensures (result >= 0)
+{
+  return if (n < 0) 0 else n;
+}
+`;
+    let depV2TransparentEdited = `
+@transparent
+export readonly function isValid(n: i32): boolean {
+  return n > 0 && n < 50;
+}
+
+export readonly function clamped(n: i32): i32
+  spec ensures (result >= 0)
+{
+  return if (n < 0) 0 else n;
+}
+`;
+    let depV3OpaqueEdited = `
+@transparent
+export readonly function isValid(n: i32): boolean {
+  return n > 0 && n < 100;
+}
+
+export readonly function clamped(n: i32): i32
+  spec ensures (result >= 0)
+{
+  return if (n <= 0) 0 else n + 1;
+}
+`;
+    let caller = `
+import { isValid, clamped } from '../pkg-a/lib.zena';
+
+export function checkValid(n: i32): void {
+  if (isValid(n)) {
+    spec assert (n > 0 && n < 100);
+  }
+}
+
+export function checkClamped(n: i32): i32
+  spec ensures (result >= 0)
+{
+  return clamped(n);
+}
+`;
+
+    let runV1 = await verifyMemoryPair(depV1, caller);
+    let checkValidV1 = resultFor(runV1.verifier, 'checkValid');
+    let checkClampedV1 = resultFor(runV1.verifier, 'checkClamped');
+    equal(checkValidV1.verdict, Verdict.Proved, checkValidV1.describe());
+    equal(checkClampedV1.verdict, Verdict.Proved, checkClampedV1.describe());
+    isTrue(checkValidV1.bodiesRead.contains('isValid'), 'checkValid should record isValid in bodiesRead');
+
+    let recordV1 = buildProofRecord('pkg-b', 'core', '0.1.0', runV1.verifier, runV1.program);
+    let store = new ProofStore();
+    store.addRecord(recordV1, true);
+
+    // Against unchanged v1, both verdicts match the recorded proof hashes.
+    isTrue(
+      store.matchClause(
+        runV1.program, runV1.verifier.bodies, checkValidV1.func as WasmFunction, checkValidV1.clause,
+        checkValidV1.calleeFunc, checkValidV1.occurrence, true,
+      ) != null,
+      'v1 checkValid should match its own proof record',
+    );
+    isTrue(
+      store.matchClause(
+        runV1.program, runV1.verifier.bodies, checkClampedV1.func as WasmFunction, checkClampedV1.clause,
+        checkClampedV1.calleeFunc, checkClampedV1.occurrence, true,
+      ) != null,
+      'v1 checkClamped should match its own proof record',
+    );
+
+    // Editing the `@transparent` body MUST invalidate `checkValid`'s proof hash.
+    let runV2 = await verifyMemoryPair(depV2TransparentEdited, caller);
+    let checkValidV2 = resultFor(runV2.verifier, 'checkValid');
+    equal(
+      store.matchClause(
+        runV2.program, runV2.verifier.bodies, checkValidV2.func as WasmFunction, checkValidV2.clause,
+        checkValidV2.calleeFunc, checkValidV2.occurrence, true,
+      ),
+      null,
+      'editing @transparent body must invalidate downstream proof record hash',
+    );
+
+    // Editing an opaque callee's body (preserving its signature and contract) keeps `checkClamped`'s hash valid.
+    let runV3 = await verifyMemoryPair(depV3OpaqueEdited, caller);
+    let checkClampedV3 = resultFor(runV3.verifier, 'checkClamped');
+    isTrue(
+      store.matchClause(
+        runV3.program, runV3.verifier.bodies, checkClampedV3.func as WasmFunction, checkClampedV3.clause,
+        checkClampedV3.calleeFunc, checkClampedV3.occurrence, true,
+      ) != null,
+      'editing opaque callee body without changing signature/contract should keep proof hash valid',
+    );
+  });
+});

@@ -3,7 +3,7 @@ import { growable } from 'zena:core';
 import { FlowUnreachable } from '../analysis/flow.zena';
 import { walkEnter } from '../visitor.zena';
 import {
-  AccessorDeclaration, BlockStatement, CaseClassParam, ClassDeclaration, ConditionalBlock, ContractClause, ContractMode, Decorator, Expression, FieldDefinition, FieldInitializer, Identifier, MethodDefinition, MethodSignature, MixinDeclaration, NamedTypeAnnotation, Node, SealedVariant, SetterInfo, SourceLocation, SuperInitializer, TypeAnnotation, hasEnsuresClause, isBuiltinDecoratorName, isSymbolFieldDeclaration, syntacticMemberName
+  AccessorDeclaration, BlockStatement, CaseClassParam, ClassDeclaration, ConditionalBlock, ContractClause, ContractMode, Decorator, Expression, FieldDefinition, FieldInitializer, Identifier, MethodDefinition, MethodSignature, MixinDeclaration, NamedTypeAnnotation, Node, SealedVariant, SetterInfo, SourceLocation, SuperInitializer, TypeAnnotation, hasEnsuresClause, hasTransparentDecorator, isBuiltinDecoratorName, isSymbolFieldDeclaration, syntacticMemberName
 } from '../ast.zena';
 import {
   BooleanType, ClassInvariantInfo, ClassType, ConditionalConformance, ConditionalConstraintInfo, DecoratedField, ErrorType, FieldInfo, FunctionDeclInfo, FunctionType, I32Type, InterfaceType, MemberInfo, MethodInfo, MixinType, OwnershipHandle, ReceiverKind, Type, TypeParameterType, VoidType, instantiateClassType, isNullableType, isScopedType, mentionsTypeParams, ownershipHandleInner, ownershipHandleOf, requiredParameterCount, scopedFieldNames, scopedInner, scopedTypeParamsOf, soleNonNullMember, typeCarriesOwner, typeToString
@@ -18,9 +18,12 @@ import { checkInlineBindingUses, inlineParamsMatch } from './inline.zena';
 import { spliceDefaultArguments } from './calls.zena';
 import { BodyContext, CheckerContext } from './context.zena';
 import {
-  checkClassInvariant, checkEnsuresClauses, checkRequiresClauses, rejectAddedRequires, rejectEnsuresClauses,
+  checkClassInvariant, checkEnsuresClauses, checkRequiresClauses, checkTransparentEncapsulation,
+  rejectAddedRequires, rejectEnsuresClauses,
   rejectRunClausesOnDeclare,
-  rejectThisInRequires
+  rejectThisInRequires,
+  validateOnlyTransparentDecorators,
+  validateTransparentDecorators
 } from './contracts.zena';
 import { validateFunctionDecorators } from './declarations.zena';
 import { checkExpression } from './expressions.zena';
@@ -186,6 +189,10 @@ function applyFieldDecorators(
 ): boolean {
   var applied = false;
   for (let dec in fd.decorators) {
+    if (dec.name == 'transparent') {
+      validateTransparentDecorators(ctx, fd.decorators, false);
+      continue;
+    }
     if (isBuiltinDecoratorName(dec.name)) { continue; }
     if (dec.path.length > 1) {
       ctx.error(
@@ -632,6 +639,7 @@ function getOrCreateMixinApplication(
 }
 
 export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclaration): void {
+  validateOnlyTransparentDecorators(ctx, cd.decorators, false, 'a class declaration');
   // Access Identifier.name directly. In Zena AST, ClassDeclaration.name is an Identifier
   // which has a .name: String field. Use cd.name.name directly.
   let className = cd.name.name;
@@ -1564,6 +1572,7 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
         }
       }
       case AccessorDeclaration as acc: {
+        validateTransparentDecorators(ctx, acc.decorators, acc.getter != null && !acc.isMutating && acc.setter == null);
         let accName = getMemberName(ctx, acc.name);
         let accType = resolveTypeAnnotation(ctx, acc.typeAnnotation);
         let members = classType.memberTable(acc.isStatic);
@@ -2594,8 +2603,17 @@ export function checkAccessorBodies(
   acc: AccessorDeclaration,
   accType: Type
 ): void {
+  let isTrans = validateTransparentDecorators(
+    ctx, acc.decorators, acc.getter != null && !acc.isMutating && acc.setter == null
+  );
   let {getter} = acc;
   if (getter != null) {
+    if (isTrans) {
+      ctx.model.addReadOnlyObligation(new ReadOnlyObligation(
+        acc, `The '@transparent' getter '${displayMemberName(getMemberName(ctx, acc.name))}'`
+      ));
+      checkTransparentEncapsulation(ctx, getter as Node);
+    }
     ctx.enterNodeReferrer(acc.id as i32);
     ctx.enterScope();
     let body = new BodyContext();
@@ -3117,6 +3135,12 @@ export function checkMethodSignature(
   ): FunctionType {
     // Check decorators
     validateFunctionDecorators(ctx, md.decorators, false, md.loc);
+    validateTransparentDecorators(
+      ctx,
+      md.decorators,
+      !md.isConstructor && !md.isDeclare && !md.isAbstract && md.body != null &&
+      md.isReadonly && !md.isAsync && !md.isGenerator
+    );
 
   // An abstract method's clauses run in the bodies that take them on. A
   // declared method's body is the host's, and nothing would run them.
@@ -3835,6 +3859,10 @@ export function checkMethodBody(
     let promise = readOnlyPromiseOf(ctx, classType, methodType, md);
     if (promise != null) {
       ctx.model.addReadOnlyObligation(new ReadOnlyObligation(md, promise));
+    }
+    if (md.isReadonly && !md.isDeclare && !md.isAbstract && !md.isAsync && !md.isGenerator &&
+        hasTransparentDecorator(md.decorators)) {
+      checkTransparentEncapsulation(ctx, md.body as Node);
     }
   }
   let taken = contractsTakenOn(ctx, classType, methodType, md);

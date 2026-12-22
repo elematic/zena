@@ -740,7 +740,10 @@ export final class ScopeBuilder {
       case AssertStatement {clause}: {
         this.#processExpression(clause.condition);
       }
-      case VariableDeclaration {kind, pattern, typeAnnotation, init, exported}: {
+      case VariableDeclaration {kind, pattern, typeAnnotation, init, exported, decorators}: {
+        if (decorators != null) {
+          this.#processDecorators(decorators);
+        }
         // Process the initializer first (before declaring the name,
         // so the name isn't visible in its own initializer).
         this.#processExpression(init);
@@ -805,7 +808,8 @@ export final class ScopeBuilder {
           }
         }
       }
-      case FunctionDeclaration {name as namePat, func}: {
+      case FunctionDeclaration {name as namePat, func, decorators}: {
+        this.#processDecorators(decorators);
         // The name was already bound by #predeclare, so the body can see
         // it (recursion) and so can earlier statements (forward refs).
         this.#processExpression(func as Expression);
@@ -814,7 +818,8 @@ export final class ScopeBuilder {
           this.#allVariables.push(sym);
         }
       }
-      case ModuleAccessorDeclaration {typeAnnotation, getter, setter}: {
+      case ModuleAccessorDeclaration {typeAnnotation, getter, setter, decorators}: {
+        this.#processDecorators(decorators);
         this.#processTypeAnnotation(typeAnnotation);
         if (getter != null) {
           this.#enterScope(ScopeKind.Function);
@@ -920,7 +925,11 @@ export final class ScopeBuilder {
         body,
         sealedVariants,
         onType,
-        isResource}: {
+        isResource,
+        decorators}: {
+        if (decorators != null) {
+          this.#processDecorators(decorators);
+        }
         // A case class, and a sealed class's variants, are hash keys
         // without an implements clause.
         if (caseParams != null || sealedVariants != null) {
@@ -1428,7 +1437,8 @@ export final class ScopeBuilder {
       case FieldDefinition as fd: { nameNode = fd.name; this.#processDecorators(fd.decorators); }
       case MethodDefinition as md: { nameNode = md.name; this.#processDecorators(md.decorators); }
       case AccessorDeclaration as acc: { nameNode = acc.name; this.#processDecorators(acc.decorators); }
-      case MethodSignature as ms: { nameNode = ms.name; }
+      case MethodSignature as ms: { nameNode = ms.name; if (ms.decorators != null) { this.#processDecorators(ms.decorators); } }
+      case AccessorSignature as as_: { if (as_.decorators != null) { this.#processDecorators(as_.decorators); } }
       case _: {}
     }
     // `if (let ...)` against a null value traps rather than not matching

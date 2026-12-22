@@ -30,7 +30,8 @@ import {
 } from './classes.zena';
 import { BodyContext, CheckerContext, newEnumType } from './context.zena';
 import {
-  checkEnsuresClauses, checkRequiresClauses, checkWhereClause
+  checkEnsuresClauses, checkRequiresClauses, checkWhereClause,
+  validateOnlyTransparentDecorators, validateTransparentDecorators
 } from './contracts.zena';
 import { checkExpression } from './expressions.zena';
 import { selfTypeOfClass } from './generics.zena';
@@ -240,7 +241,9 @@ export function checkTypeAliasDeclaration(ctx: CheckerContext, ta: TypeAliasDecl
     return;
   }
   for (let dec in ta.decorators) {
-    if (dec.name != 'intrinsic') {
+    if (dec.name == 'transparent') {
+      validateTransparentDecorators(ctx, ta.decorators, false);
+    } else if (dec.name != 'intrinsic') {
       ctx.error(`Unknown decorator '@${dec.name}' on a type alias.`,
           DiagnosticCode.TypeMismatch, dec.loc);
     } else if (dec.args.length != 1 || decoratorStringArg(dec, 0) == null) {
@@ -905,6 +908,7 @@ export function checkDeclareFunction(ctx: CheckerContext, df: DeclareFunction): 
 
   // Check decorators
   validateFunctionDecorators(ctx, df.decorators, true, df.loc);
+  validateTransparentDecorators(ctx, df.decorators, false);
 }
 
 // ============================================================================
@@ -985,6 +989,7 @@ export function checkInterfaceDeclaration(ctx: CheckerContext, id: InterfaceDecl
         registerInterfaceConstructor(ctx, ifaceType, md, ownConstructorNames);
       }
       case MethodSignature as ms: {
+        validateOnlyTransparentDecorators(ctx, ms.decorators, false, 'an interface method signature');
         ctx.enterScope();
         let typeParams = resolveTypeParameters(ctx, ms.typeParameters);
         let paramTypes = new Array<Type>();
@@ -1049,6 +1054,7 @@ export function checkInterfaceDeclaration(ctx: CheckerContext, id: InterfaceDecl
       case FieldDefinition as fd: {
         // See the class body: a static symbol declaration is not storage.
         if (isSymbolFieldDeclaration(fd)) { continue; }
+        validateOnlyTransparentDecorators(ctx, fd.decorators, false, 'an interface field');
         let fieldName = getMemberName(ctx, fd.name);
         let fieldType = resolveTypeAnnotation(ctx, fd.typeAnnotation as TypeAnnotation);
         let isMutable = fd.mutability != null && fd.mutability == "var";
@@ -1063,6 +1069,7 @@ export function checkInterfaceDeclaration(ctx: CheckerContext, id: InterfaceDecl
         );
       }
       case AccessorSignature as as_: {
+        validateOnlyTransparentDecorators(ctx, as_.decorators, false, 'an interface accessor signature');
         let accType = resolveTypeAnnotation(ctx, as_.typeAnnotation);
         if (as_.hasGetter) {
           let getterFt = new FunctionType(new Array<Type>(), accType);
@@ -1115,6 +1122,7 @@ function registerInterfaceConstructor(
   md: MethodDefinition,
   ownConstructorNames: HashSet<String>
 ): void {
+  validateOnlyTransparentDecorators(ctx, md.decorators, false, 'an interface constructor');
   let ctorName = if (let Identifier {name} = md.name) name else "<unknown>";
   let shown = if (ctorName == "<constructor>") "new" else "new " + ctorName;
   let where = `Constructor '${shown}' of interface '${ifaceType.name}'`;

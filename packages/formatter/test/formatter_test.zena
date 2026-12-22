@@ -653,6 +653,35 @@ let tests = suite('formatter', () => {
     `);
     check('decorator declaration idempotent', format(formatted), formatted);
     isTrue(formatted.startsWith('export decorator signal<T>(var value: T) {'), 'decorator header');
+
+    let transparentSrc = format(dedentRaw`
+      @transparent
+      export readonly function isPort(n: i32): boolean {
+        return n > 0 && n < 65536;
+      }
+
+      @transparent
+      export defaultPort: i32 {
+        get {
+          return 8080;
+        }
+      }
+
+      final class Span {
+        lo: i32;
+        hi: i32;
+        new(this.lo, this.hi);
+
+        @transparent
+        readonly contains(x: i32): boolean {
+          return x >= this.lo && x < this.hi;
+        }
+      }
+    `);
+    check('transparent decorators idempotent', format(transparentSrc), transparentSrc);
+    isTrue(transparentSrc.contains('@transparent\nexport readonly function isPort('), 'function decorator kept');
+    isTrue(transparentSrc.contains('@transparent\nexport defaultPort: i32 {'), 'module accessor decorator kept');
+    isTrue(transparentSrc.contains('  @transparent readonly contains(x: i32): boolean {\n'), 'method decorator kept');
   });
 
   test('formats class with method', (t) => {

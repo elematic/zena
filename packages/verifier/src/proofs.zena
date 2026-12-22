@@ -11,9 +11,9 @@
  *   its enclosing class's fields and constructors;
  * - the clause's kind, mode, normalized text, callee, and occurrence;
  * - the normalized `where` predicates of refinement types referenced;
- * - the normalized signatures and contracts (never bodies) of callees;
- * - the normalized bodies of any intra-package functions the proof read
- *   (`ClauseResult.bodiesRead`).
+ * - the normalized signatures and contracts (never bodies) of opaque callees;
+ * - the normalized full bodies of any `@transparent` callees and any
+ *   intra-package functions the proof read (`ClauseResult.bodiesRead`).
  *
  * Compiler-internal ZIR, node ids, absolute paths, `compilerVersion`,
  * and `solverLimit` are excluded from the lookup key; `compilerVersion`
@@ -35,6 +35,7 @@ import {
   FunctionDeclaration,
   FunctionExpression,
   MethodDefinition,
+  ModuleAccessorDeclaration,
   Node,
   SourceLocation,
 } from 'compiler/ast';
@@ -423,7 +424,11 @@ export function proofHashFor(
         if (body.op(inst) == IrOp.call) {
           let target = calleeIn(body, inst);
           if (target != null && target !== func) {
-            let entry = `${displayName(target)}=${signatureOfFunction(program, target)}`;
+            let entry = if (target.isTransparent) {
+              `${displayName(target)}=${fullSourceOf(program, target)}`
+            } else {
+              `${displayName(target)}=${signatureOfFunction(program, target)}`
+            };
             if (!seenContracts.has(entry)) {
               seenContracts.add(entry);
               contracts.push(entry);
@@ -434,7 +439,11 @@ export function proofHashFor(
     }
   }
   if (calleeFunc != null) {
-    let entry = `${displayName(calleeFunc)}=${signatureOfFunction(program, calleeFunc)}`;
+    let entry = if (calleeFunc.isTransparent) {
+      `${displayName(calleeFunc)}=${fullSourceOf(program, calleeFunc)}`
+    } else {
+      `${displayName(calleeFunc)}=${signatureOfFunction(program, calleeFunc)}`
+    };
     if (!seenContracts.has(entry)) {
       seenContracts.add(entry);
       contracts.push(entry);
@@ -455,25 +464,44 @@ export function proofHashFor(
     sb.append('\n');
   }
 
-  // Bodies explicitly read by intra-package proofs, sorted by name.
+  // Bodies explicitly read by proofs (intra-package or cross-package `@transparent`),
+  // sorted by name. Collect every non-clause-only function matching each name so
+  // same-named functions in different packages cannot shadow each other.
   if (bodiesRead.length > 0) {
     let sortedNames = new GrowableArray<String>();
     for (let name in bodiesRead) {
       sortedNames.push(name);
     }
     sortedNames.sort((a, b) => a.compareTo(b));
-    let byName = new HashMap<String, WasmFunction>();
+    let byName = new HashMap<String, GrowableArray<WasmFunction>>();
     for (let {key} in bodies) {
       if (!key.isClauseOnly) {
-        byName[displayName(key)] = key;
+        let name = displayName(key);
+        if (let (true, list) = byName.get(name)) {
+          list.push(key);
+        } else {
+          let list = new GrowableArray<WasmFunction>();
+          list.push(key);
+          byName[name] = list;
+        }
       }
     }
     sb.append('\nbodies:');
     for (let name in sortedNames) {
       sb.append(name);
       sb.append('=');
-      if (let (true, target) = byName.get(name)) {
-        sb.append(fullSourceOf(program, target));
+      if (let (true, targets) = byName.get(name)) {
+        let srcs = new GrowableArray<String>();
+        for (let target in targets) {
+          srcs.push(fullSourceOf(program, target));
+        }
+        srcs.sort((a, b) => a.compareTo(b));
+        for (var si = 0; si < srcs.length; si += 1) {
+          if (si > 0) {
+            sb.append('|');
+          }
+          sb.append(srcs[si]);
+        }
       }
       sb.append('\n');
     }
@@ -786,7 +814,7 @@ function sliceOf(program: Program, fallbackPath: String, loc: SourceLocation | n
 }
 
 function fullSourceOf(program: Program, func: WasmFunction): String {
-  let node = func.node;
+  let node = func.node ?? func.moduleAccessorDecl;
   if (node == null) {
     return displayName(func);
   }
@@ -857,6 +885,14 @@ function signatureOfNode(program: Program, fallbackPath: String, node: Node): St
         end = gLoc.start;
       }
     }
+  } else if (node is ModuleAccessorDeclaration) {
+    let getter = node.getter;
+    if (getter != null) {
+      let gLoc = getter.loc;
+      if (gLoc != null && gLoc.start >= loc.start && gLoc.start < end) {
+        end = gLoc.start;
+      }
+    }
   }
   if (loc.start < 0 || end > src.length || loc.start > end) {
     return '';
@@ -865,7 +901,7 @@ function signatureOfNode(program: Program, fallbackPath: String, node: Node): St
 }
 
 function signatureOfFunction(program: Program, func: WasmFunction): String {
-  let node = func.node;
+  let node = func.node ?? func.moduleAccessorDecl;
   if (node == null) {
     return displayName(func);
   }

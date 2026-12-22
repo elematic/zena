@@ -1178,6 +1178,23 @@ reading the body, it knows that the call has the result of another
 call with the same arguments in the same state. And it can read the
 body.
 
+Across a package boundary, non-`@transparent` callees remain opaque: the
+verifier uses only their signatures, write bounds, and contract clauses.
+A dependency can opt a concrete `readonly` function, `readonly` method,
+or non-`mutating` getter into cross-package unfolding with the
+`@transparent` decorator. A `@transparent` body must be a single
+`return <expr>;` statement (or expression body); multi-statement bodies
+use an explicit `spec ensures` clause. The checker also forbids `#`-private
+member accesses in a `@transparent` body and enforces read-only purity on
+`@transparent` getters. In generated API documentation (`zenadoc`) and IDE
+hover, a `@transparent` declaration is rendered as a synthesized
+`spec ensures (result == (<expr>))` clause with `@transparent` omitted, so
+callers see the guarantee directly and refactors to an explicit `spec ensures`
+keep rendered docs identical. When a proof reads a `@transparent` callee,
+the verifier records it in `ClauseResult.bodiesRead` and `zena-proofs.json`
+hashes the callee's full normalized body so edits to it invalidate
+downstream proof records.
+
 #### The same call gives the same result
 
 Before any body is read, one thing is already known about a function
@@ -3054,10 +3071,10 @@ rules were considered:
   - **A function of another package called in a clause.** Suppose a
     package has `function open(n: i32) spec requires (isPort(n))`,
     and `isPort` has no `ensures`. A caller in another package has to
-    prove `isPort(n)`, and can only do it from the body of `isPort`.
-    By the rule for derived facts that body is not read. Either
-    `isPort` needs an `ensures`, or the body of a function that a
-    public clause calls counts as part of the contract.
+    prove `isPort(n)`. By default `isPort`'s body is opaque across the
+    package boundary; marking `isPort` with `@transparent` exposes its
+    body to callers as its specification, while keeping non-`@transparent`
+    callees opaque.
   - **Whether a function can be marked so that its body is never
     read**, as `opaque` does in Dafny. The verifier already reads a
     body only for a proof that needs it, and only inside the body's

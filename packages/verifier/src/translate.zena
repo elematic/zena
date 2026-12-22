@@ -520,6 +520,10 @@ export function displayName(func: WasmFunction): String {
   if (owner != null && method != null) {
     return `${owner.name}.${method}`;
   }
+  let modAcc = func.moduleAccessorDecl;
+  if (modAcc != null) {
+    return if (func.isModuleAccessorSetter) `set#${modAcc.name.name}` else modAcc.name.name;
+  }
   let specialized = func.name;
   let typeArguments = func.typeArguments;
   if (typeArguments != null && specialized != null && specialized.contains('_spec_')) {
@@ -4876,7 +4880,8 @@ final class Translator {
   #readableBody(callee: WasmFunction): IrBody | null {
     let bodies = this.#bodies ?? this.#bodiesForRequires;
     if (
-      bodies == null || callee.isClauseOnly || !returnsAtOnce(callee) || !this.#isVerified(callee)
+      bodies == null || callee.isClauseOnly || !returnsAtOnce(callee) ||
+      (!this.#isVerified(callee) && !callee.isTransparent)
     ) {
       return null;
     }
