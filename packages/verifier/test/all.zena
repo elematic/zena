@@ -1,0 +1,73 @@
+/**
+ * The package's tests as one module: the suite of every `*_test.zena`
+ * file in this directory, run one after another. The `test` script runs
+ * this file.
+ *
+ * Each of those files imports the compiler, so a module built from one of
+ * them holds a whole compiler and takes as long to build as the compiler
+ * does, most of a minute. A module per file is that once per file. This
+ * module is one build for all of them.
+ *
+ * A file is still a test by itself, for work on one of them:
+ * `zena test packages/verifier/test/report_test.zena`.
+ */
+
+import {Suite, suite, test} from 'zena:test';
+import {isTrue} from 'zena:assert';
+import {glob, readFile} from 'zena:fs';
+import {stripPrefix} from 'zena:path';
+import {tests as prefilterAndProofs} from './prefilter-and-proofs_test.zena';
+import {tests as report} from './report_test.zena';
+import {tests as stdlibCollections} from './stdlib-collections_test.zena';
+import {tests as stdlibStringsPaths} from './stdlib-strings-paths_test.zena';
+import {tests as transparent} from './transparent_test.zena';
+import {tests as valueAnalysis} from './value-analysis_test.zena';
+import {tests as verifiedTypeGuards} from './verified-type-guards_test.zena';
+import {tests as verify} from './verify_test.zena';
+
+let DIRECTORY = 'packages/verifier/test';
+
+/**
+ * Fails when a test file was added without an import above, which would
+ * leave its tests out of every run.
+ */
+let everyFile = suite(
+  'all.zena',
+  () => {
+    test(
+      'imports every test file',
+      async (ctx) => {
+        let source = await readFile(`${DIRECTORY}/all.zena`);
+        let files = await glob(`${DIRECTORY}/*_test.zena`);
+        isTrue(files.length > 0, `no test files found in ${DIRECTORY}`);
+        for (let file in files) {
+          let name = stripPrefix(file, DIRECTORY) ?? file;
+          isTrue(
+            source.contains(`from './${name}';`),
+            `${file} is not imported by ${DIRECTORY}/all.zena`
+          );
+        }
+      }
+    );
+  }
+);
+
+function allSuites() {
+  let all = new Suite(DIRECTORY);
+  for (let each in [
+    everyFile,
+    prefilterAndProofs,
+    report,
+    stdlibCollections,
+    stdlibStringsPaths,
+    transparent,
+    valueAnalysis,
+    verifiedTypeGuards,
+    verify
+  ]) {
+    all.suites.push(each);
+  }
+  return all;
+}
+
+export let tests = allSuites();
