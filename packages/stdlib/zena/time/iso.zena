@@ -1,0 +1,415 @@
+/**
+ * Proleptic Gregorian (ISO 8601) civil date and time kernels, bit packing,
+ * validation, and formatting helpers.
+ *
+ * All functions here operate on unboxed `i32` / `i64` values and `inline`
+ * tuples so intermediate calculations allocate nothing on the heap.
+ */
+
+import { StringBuilder } from 'zena:core';
+import { div } from 'zena:math';
+import { Overflow, TimeError } from './options.zena';
+
+// Temporal ISO 8601 year bounds (corresponding to ±10^8 days from 1970-01-01).
+export let MIN_ISO_YEAR: i32 = -271821;
+export let MAX_ISO_YEAR: i32 = 275760;
+
+// Temporal exact day bounds from Unix epoch (1970-01-01):
+// -100_000_001 (-271821-04-19) .. +100_000_000 (+275760-09-13).
+// PlainDate allows one day beyond Instant's ±10^8 boundary to accommodate
+// ±24h UTC offsets, matching TC39 Temporal's ISODateWithinLimits.
+export let MIN_EPOCH_DAYS: i64 = -100000001;
+export let MAX_EPOCH_DAYS: i64 = 100000000;
+
+export let NS_PER_US: i64 = 1000;
+export let NS_PER_MS: i64 = 1000000;
+export let NS_PER_SECOND: i64 = 1000000000;
+export let NS_PER_MINUTE: i64 = 60000000000;
+export let NS_PER_HOUR: i64 = 3600000000000;
+export let NS_PER_DAY: i64 = 86400000000000;
+
+// ---------------------------------------------------------------------------
+// Floor division and modulo (required for negative proleptic Gregorian years)
+// ---------------------------------------------------------------------------
+
+/** Floor division `floor(a / b)` for positive `b`. */
+export function floorDivI32(a: i32, b: i32): i32 {
+  let q = div(a, b);
+  let r = a - q * b;
+  return if (r < 0) q - 1 else q;
+}
+
+/** Floor division `floor(a / b)` for positive `b`. */
+export function floorDivI64(a: i64, b: i64): i64 {
+  let q = div(a, b);
+  let r = a - q * b;
+  return if (r < (0 as i64)) q - (1 as i64) else q;
+}
+
+/** Floor remainder `a - floor(a / b) * b` in `0..b-1` for positive `b`. */
+export function floorModI64(a: i64, b: i64): i64 {
+  let r = a % b;
+  return if (r < (0 as i64)) r + b else r;
+}
+
+// ---------------------------------------------------------------------------
+// Bit packing for Date, YearMonth, and MonthDay
+// ---------------------------------------------------------------------------
+
+/**
+ * Packs `(year, month, day)` into a signed `i32` preserving chronological
+ * order under signed `<`: `(year << 9) | (month << 5) | day`.
+ */
+export function packDate(year: i32, month: i32, day: i32): i32 {
+  return (year << 9) | (month << 5) | day;
+}
+
+export function unpackYear(bits: i32): i32 {
+  return bits >> 9;
+}
+
+export function unpackMonth(bits: i32): i32 {
+  return (bits >> 5) & 0xF;
+}
+
+export function unpackDay(bits: i32): i32 {
+  return bits & 0x1F;
+}
+
+/** Packs `(year, month)` into a signed `i32` preserving chronological order. */
+export function packYearMonth(year: i32, month: i32): i32 {
+  return (year << 4) | month;
+}
+
+export function unpackYmYear(bits: i32): i32 {
+  return bits >> 4;
+}
+
+export function unpackYmMonth(bits: i32): i32 {
+  return bits & 0xF;
+}
+
+/** Packs `(month, day)` into an `i32`. */
+export function packMonthDay(month: i32, day: i32): i32 {
+  return (month << 5) | day;
+}
+
+export function unpackMdMonth(bits: i32): i32 {
+  return (bits >> 5) & 0xF;
+}
+
+export function unpackMdDay(bits: i32): i32 {
+  return bits & 0x1F;
+}
+
+// ---------------------------------------------------------------------------
+// Proleptic Gregorian civil date math (Howard Hinnant's algorithms)
+// ---------------------------------------------------------------------------
+
+/** True if `year` is a leap year in the proleptic Gregorian calendar. */
+export function isIsoLeapYear(year: i32): boolean {
+  return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+}
+
+/** Number of days in `(year, month)` where `month` is `1..12`. */
+export function isoDaysInMonth(year: i32, month: i32): i32 {
+  return match (month) {
+    case 1 | 3 | 5 | 7 | 8 | 10 | 12: 31
+    case 4 | 6 | 9 | 11: 30
+    case 2: if (isIsoLeapYear(year)) 29 else 28
+    case _: 0
+  };
+}
+
+/** Number of days in `year`: `366` for leap years, `365` otherwise. */
+export function isoDaysInYear(year: i32): i32 {
+  return if (isIsoLeapYear(year)) 366 else 365;
+}
+
+/**
+ * Signed count of days from `1970-01-01` to `(year, month, day)`.
+ * Works across the entire proleptic Gregorian range including negative years.
+ */
+export function daysFromCivil(year: i32, month: i32, day: i32): i64 {
+  let y = (year as i64) - (if (month <= 2) 1 as i64 else 0 as i64);
+  let era = floorDivI64(y, 400 as i64);
+  let yoe = y - era * (400 as i64); // 0..399
+  let mAdj = (month as i64) + (if (month > 2) -3 as i64 else 9 as i64);
+  let doy = div((153 as i64) * mAdj + (2 as i64), 5 as i64) + (day as i64) - (1 as i64); // 0..365
+  let doe = yoe * (365 as i64) + div(yoe, 4 as i64) - div(yoe, 100 as i64) + doy; // 0..146096
+  return era * (146097 as i64) + doe - (719468 as i64);
+}
+
+/**
+ * Inverse of `daysFromCivil`: converts days since `1970-01-01` to
+ * `(year, month, day)` on the stack with zero heap allocation.
+ */
+export function civilFromDays(days: i64): inline (i32, i32, i32) {
+  let z = days + (719468 as i64);
+  let era = floorDivI64(z, 146097 as i64);
+  let doe = z - era * (146097 as i64); // 0..146096
+  let yoe = div(
+    doe - div(doe, 1460 as i64) + div(doe, 36524 as i64) - div(doe, 146096 as i64),
+    365 as i64
+  ); // 0..399
+  let y = yoe + era * (400 as i64);
+  let doy = doe - ((365 as i64) * yoe + div(yoe, 4 as i64) - div(yoe, 100 as i64)); // 0..365
+  let mp = div((5 as i64) * doy + (2 as i64), 153 as i64); // 0..11
+  let d = doy - div((153 as i64) * mp + (2 as i64), 5 as i64) + (1 as i64); // 1..31
+  let m = if (mp < (10 as i64)) mp + (3 as i64) else mp - (9 as i64); // 1..12
+  let year = y + (if (m <= (2 as i64)) 1 as i64 else 0 as i64);
+  return (year as i32, m as i32, d as i32);
+}
+
+/**
+ * ISO 8601 day of week: `1` (Monday) through `7` (Sunday).
+ * `1970-01-01` was Thursday (`4`).
+ */
+export function isoDayOfWeek(year: i32, month: i32, day: i32): i32 {
+  let days = daysFromCivil(year, month, day);
+  return (floorModI64(days + (3 as i64), 7 as i64) as i32) + 1;
+}
+
+/** Day of year in `1..366`. */
+export function isoDayOfYear(year: i32, month: i32, day: i32): i32 {
+  let offset = match (month) {
+    case 1: 0
+    case 2: 31
+    case 3: 59
+    case 4: 90
+    case 5: 120
+    case 6: 151
+    case 7: 181
+    case 8: 212
+    case 9: 243
+    case 10: 273
+    case 11: 304
+    case _: 334
+  };
+  let leap = if (month > 2 && isIsoLeapYear(year)) 1 else 0;
+  return offset + leap + day;
+}
+
+/** Number of ISO weeks in `year` (`52` or `53`). */
+export function isoWeeksInYear(year: i32): i32 {
+  let jan1Dow = isoDayOfWeek(year, 1, 1);
+  if (jan1Dow == 4 || (jan1Dow == 3 && isIsoLeapYear(year))) {
+    return 53;
+  }
+  return 52;
+}
+
+/**
+ * ISO 8601 week number (`1..53`) and week-numbering year, returned as
+ * `inline (weekOfYear, yearOfWeek)`.
+ */
+export function isoWeekOfYear(year: i32, month: i32, day: i32): inline (i32, i32) {
+  let doy = isoDayOfYear(year, month, day);
+  let dow = isoDayOfWeek(year, month, day);
+  let week = div(doy - dow + 10, 7);
+  if (week < 1) {
+    let prevYear = year - 1;
+    return (isoWeeksInYear(prevYear), prevYear);
+  }
+  if (week > isoWeeksInYear(year)) {
+    return (1, year + 1);
+  }
+  return (week, year);
+}
+
+// ---------------------------------------------------------------------------
+// Validation and clamping
+// ---------------------------------------------------------------------------
+
+/** Checks whether `(year, month, day)` is within Temporal's ISO date range. */
+export function checkIsoDateLimits(year: i32, month: i32, day: i32): void {
+  if (year < MIN_ISO_YEAR || year > MAX_ISO_YEAR) {
+    throw new TimeError(`ISO year ${year} is out of range (${MIN_ISO_YEAR}..${MAX_ISO_YEAR})`);
+  }
+  let days = daysFromCivil(year, month, day);
+  if (days < MIN_EPOCH_DAYS || days > MAX_EPOCH_DAYS) {
+    throw new TimeError(`ISO date ${year}-${month}-${day} is outside Temporal limits`);
+  }
+}
+
+/**
+ * Validates or clamps `(year, month, day)` according to `overflow` and returns
+ * the packed `i32` date bits.
+ */
+export function regulateIsoDate(
+  year: i32,
+  month: i32,
+  day: i32,
+  overflow: Overflow
+): i32 {
+  var m = month;
+  var d = day;
+  if (overflow == Overflow.Constrain) {
+    if (m < 1) {
+      throw new TimeError(`month ${month} must be >= 1`);
+    }
+    if (m > 12) {
+      m = 12;
+    }
+    if (d < 1) {
+      throw new TimeError(`day ${day} must be >= 1`);
+    }
+    let maxDay = isoDaysInMonth(year, m);
+    if (d > maxDay) {
+      d = maxDay;
+    }
+  } else {
+    if (m < 1 || m > 12) {
+      throw new TimeError(`month ${month} is out of range (1..12)`);
+    }
+    let maxDay = isoDaysInMonth(year, m);
+    if (d < 1 || d > maxDay) {
+      throw new TimeError(`day ${day} is out of range (1..${maxDay}) for ${year}-${m}`);
+    }
+  }
+  checkIsoDateLimits(year, m, d);
+  return packDate(year, m, d);
+}
+
+/**
+ * Validates or clamps `(hour, minute, second, ms, us, ns)` according to
+ * `overflow` and returns nanoseconds since midnight (`0..86_399_999_999_999`).
+ */
+export function regulateIsoTime(
+  hour: i32,
+  minute: i32,
+  second: i32,
+  millisecond: i32,
+  microsecond: i32,
+  nanosecond: i32,
+  overflow: Overflow
+): i64 {
+  var h = hour;
+  var min = minute;
+  var s = second;
+  var ms = millisecond;
+  var us = microsecond;
+  var ns = nanosecond;
+
+  if (overflow == Overflow.Constrain) {
+    if (h < 0 || min < 0 || s < 0 || ms < 0 || us < 0 || ns < 0) {
+      throw new TimeError('time components must be non-negative');
+    }
+    if (h > 23) h = 23;
+    if (min > 59) min = 59;
+    if (s > 59) s = 59;
+    if (ms > 999) ms = 999;
+    if (us > 999) us = 999;
+    if (ns > 999) ns = 999;
+  } else {
+    if (h < 0 || h > 23) {
+      throw new TimeError(`hour ${hour} is out of range (0..23)`);
+    }
+    if (min < 0 || min > 59) {
+      throw new TimeError(`minute ${minute} is out of range (0..59)`);
+    }
+    if (s < 0 || s > 59) {
+      throw new TimeError(`second ${second} is out of range (0..59)`);
+    }
+    if (ms < 0 || ms > 999) {
+      throw new TimeError(`millisecond ${millisecond} is out of range (0..999)`);
+    }
+    if (us < 0 || us > 999) {
+      throw new TimeError(`microsecond ${microsecond} is out of range (0..999)`);
+    }
+    if (ns < 0 || ns > 999) {
+      throw new TimeError(`nanosecond ${nanosecond} is out of range (0..999)`);
+    }
+  }
+
+  return (h as i64) * NS_PER_HOUR +
+    (min as i64) * NS_PER_MINUTE +
+    (s as i64) * NS_PER_SECOND +
+    (ms as i64) * NS_PER_MS +
+    (us as i64) * NS_PER_US +
+    (ns as i64);
+}
+
+// ---------------------------------------------------------------------------
+// Formatting helpers
+// ---------------------------------------------------------------------------
+
+/** Appends a 2-digit zero-padded non-negative integer (`00`..`99`) to `sb`. */
+export function appendTwoDigits(sb: StringBuilder, value: i32): void {
+  sb.appendByte((48 + div(value, 10)));
+  sb.appendByte((48 + (value % 10)));
+}
+
+/** Appends an ISO 8601 year (`YYYY` for `0..9999`, `±YYYYYY` outside) to `sb`. */
+export function appendIsoYear(sb: StringBuilder, year: i32): void {
+  if (year >= 0 && year <= 9999) {
+    sb.appendByte((48 + div(year, 1000)));
+    sb.appendByte((48 + (div(year, 100) % 10)));
+    sb.appendByte((48 + (div(year, 10) % 10)));
+    sb.appendByte((48 + (year % 10)));
+  } else {
+    let absYear = if (year < 0) {
+      sb.appendByte(45); // '-'
+      -year
+    } else {
+      sb.appendByte(43); // '+'
+      year
+    };
+    sb.appendByte((48 + div(absYear, 100000)));
+    sb.appendByte((48 + (div(absYear, 10000) % 10)));
+    sb.appendByte((48 + (div(absYear, 1000) % 10)));
+    sb.appendByte((48 + (div(absYear, 100) % 10)));
+    sb.appendByte((48 + (div(absYear, 10) % 10)));
+    sb.appendByte((48 + (absYear % 10)));
+  }
+}
+
+/** Appends `YYYY-MM-DD` (or `±YYYYYY-MM-DD`) to `sb`. */
+export function appendIsoDate(sb: StringBuilder, year: i32, month: i32, day: i32): void {
+  appendIsoYear(sb, year);
+  sb.appendByte(45); // '-'
+  appendTwoDigits(sb, month);
+  sb.appendByte(45); // '-'
+  appendTwoDigits(sb, day);
+}
+
+/**
+ * Appends `HH:MM:SS` plus minimal fractional seconds (omitting trailing
+ * zeros, or omitting `.` entirely when `subsecNs == 0`) to `sb`.
+ */
+export function appendIsoTime(sb: StringBuilder, timeNanos: i64): void {
+  let totalSec = div(timeNanos, NS_PER_SECOND) as i32;
+  let subsecNs = (timeNanos - (totalSec as i64) * NS_PER_SECOND) as i32;
+  let h = div(totalSec, 3600);
+  let rem = totalSec - h * 3600;
+  let min = div(rem, 60);
+  let s = rem - min * 60;
+
+  appendTwoDigits(sb, h);
+  sb.appendByte(58); // ':'
+  appendTwoDigits(sb, min);
+  sb.appendByte(58); // ':'
+  appendTwoDigits(sb, s);
+
+  if (subsecNs != 0) {
+    sb.appendByte(46); // '.'
+    // Trim trailing zero digits from the 9-digit nanosecond fraction.
+    var frac = subsecNs;
+    var digits = 9;
+    while (digits > 0 && frac % 10 == 0) {
+      frac = div(frac, 10);
+      digits -= 1;
+    }
+    var divisor = 1;
+    var i = 1;
+    while (i < digits) {
+      divisor *= 10;
+      i += 1;
+    }
+    while (divisor > 0) {
+      sb.appendByte((48 + div(frac, divisor)));
+      frac = frac % divisor;
+      divisor = div(divisor, 10);
+    }
+  }
+}
