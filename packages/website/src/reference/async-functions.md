@@ -109,11 +109,6 @@ Cancellation is not caught by `catch (e: Error)` blocks; see
 
 ### Async iteration (for await)
 
-::: note In Progress
-Async iteration (`for await`, `async gen`, and the `Step<T>` protocol) is an
-unfinished feature under active development on the Zena roadmap (see `PLAN.md`).
-:::
-
 Inside `async` functions, the `await` keyword can also be applied to loop
 headers to iterate over asynchronous streams and sequences:
 

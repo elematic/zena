@@ -7,70 +7,75 @@ Zena is **not ready for production use**. The compiler works and compiles itself
 but the language is still changing and will keep changing while
 [nothing depends on it](/guide/why-zena/#no-users-is-a-superpower).
 
-The authoritative version of this page is
-[`PLAN.md`](https://github.com/elematic/zena/blob/main/PLAN.md) in the
-repository; this is a summary.
+The repository's
+[`PLAN.md`](https://github.com/elematic/zena/blob/main/PLAN.md) is the roadmap,
+with links to the issue and the design document for each area. This page is a
+summary of it.
 
 ## Where things stand
 
-| Area                            | Status                                          |
-| ------------------------------- | ----------------------------------------------- |
-| Wasm GC code generation         | <span class="badge tip">Working</span>          |
-| Bootstrap compiler (TypeScript) | <span class="badge tip">Complete</span>         |
-| Self-hosted compiler            | <span class="badge tip">Passes all tests</span> |
-| ZIR optimizing backend          | <span class="badge warning">In progress</span>  |
-| Async functions, WASI P3        | <span class="badge info">Planned</span>         |
-| Component model and WIT         | <span class="badge warning">In progress</span>  |
-| Package manager                 | <span class="badge info">Planned</span>         |
-| Playground                      | <span class="badge info">Planned</span>         |
+| Area                                   | Status                                         |
+| -------------------------------------- | ---------------------------------------------- |
+| Wasm GC code generation                | <span class="badge tip">Working</span>         |
+| Self-hosted compiler                   | <span class="badge tip">Working</span>         |
+| ZIR optimizing backend                 | <span class="badge tip">Working</span>         |
+| Async functions and cancellation       | <span class="badge tip">Working</span>         |
+| Components and WIT, on WASI 0.3        | <span class="badge tip">Working</span>         |
+| Ownership and resources                | <span class="badge warning">In progress</span> |
+| Static verification of contracts       | <span class="badge warning">In progress</span> |
+| Package manager and registry           | <span class="badge warning">In progress</span> |
+| Workers                                | <span class="badge warning">In progress</span> |
+| Units of measure, n-dimensional arrays | <span class="badge info">Planned</span>        |
 
-Working today: arrow functions and closures, records and tuples with unboxed
-multi-value returns, fixed and growable arrays, monomorphized generics with no
-auto-boxing, single inheritance with abstract classes, mixins and interfaces,
-exhaustive pattern matching with guards and pattern conditions, runtime
-contracts (`requires`, `ensures`, and loop `invariant`), Wasm GC exception
-handling, dead-code elimination over functions and types, and a standard library
-covering strings, collections, JSON, regex, and file I/O.
+Working today: classes, mixins, interfaces, sealed classes and case classes;
+records and tuples as values, with unboxed multi-value returns; generics
+compiled once per type argument, with no boxing; exhaustive pattern matching;
+exceptions; generators; `async`/`await` with structured cancellation; runtime
+contracts (`requires`, `ensures` and loop `invariant`); refinement, distinct and
+template literal types; `using`, `Own<T>` and `Borrow<T>` for resources; SIMD
+and tail calls; and a standard library covering strings, collections, math,
+time, JSON, regular expressions, files, HTTP and streams.
 
-## What is next
-
-**Retire the bootstrap compiler.** The self-hosted compiler already passes the
-syntax, language, and execution suites. Finishing means completing the new
-IR-based backend — which is also what unlocks devirtualization, specialization,
-and further size reductions — and resolving known performance problems, notably
-quadratic function lookups in the code generator and sharing specialized methods
-across reference-type instantiations so monomorphization costs less binary size.
-
+The compiler is written in Zena and compiles itself. Its backend, ZIR, inlines,
+replaces virtual calls with direct ones, and removes functions, types and fields
+that nothing reaches.
 → [ZIR: an optimizing IR](https://github.com/elematic/zena/blob/main/docs/design/ir.md) ·
-[Self-hosted compiler](https://github.com/elematic/zena/blob/main/docs/design/self-hosted-compiler.md)
+[Bootstrapping](https://github.com/elematic/zena/blob/main/docs/design/bootstrapping.md)
 
-## Further out
+## What is being built
 
-**Async and cooperative multithreading**, targeting the upcoming Wasm P3
-features. → [Concurrency](https://github.com/elematic/zena/blob/main/docs/design/concurrency.md)
+**Value types.** Records and tuples that never allocate where the program does
+not need an object, and value types with a name.
+→ [Records and tuples](https://github.com/elematic/zena/blob/main/docs/design/records-and-tuples.md)
 
-**Component model and WIT.** A WIT parser and bindings generator so Zena
-programs import and export WIT interfaces directly and compile to compliant
-components, with no external bindgen step.
-→ [WASI support](https://github.com/elematic/zena/blob/main/docs/design/components/README.md) ·
-[WIT parser](https://github.com/elematic/zena/blob/main/docs/design/components/wit-parser.md)
+**Ownership.** Collections that hold owned resources, and the cases where a
+resource is not yet released.
+→ [Ownership](https://github.com/elematic/zena/blob/main/docs/design/ownership.md)
 
-**Tooling.** A package manager, the in-browser playground, and deeper VS Code
-integration.
+**Verification.** A verifier that proves contract clauses at compile time, with
+class invariants and refinement types.
+→ [Contracts guide](/guide/contracts/) · [Checks, analysis and proof](https://github.com/elematic/zena/blob/main/docs/design/checks-and-proofs.md)
 
-**Headline language features**, the ones that go beyond catching up with
-TypeScript:
+**Numeric computing.** Operators and literals for every numeric type,
+n-dimensional arrays and linear algebra, decimals, and units of measure, so
+adding meters to feet is a compile error.
+→ [Scientific computing](https://github.com/elematic/zena/blob/main/docs/design/scientific-computing.md)
 
-- **Numeric unit types** — statically verified units of measure, so adding meters
-  to feet is a compile error. → [Scientific computing](https://github.com/elematic/zena/blob/main/docs/design/scientific-computing.md)
-- **Contracts** — runtime `requires`, `ensures` (`result`, `old()`), and loop
-  `invariant` clauses—along with `debug` clauses for `zena test` and `-g`
-  builds—are implemented; coverage for generators and async postconditions is in
-  progress, with SMT-backed static verification planned later.
-  → [Contracts guide](/guide/contracts/) · [Contracts design](/development/design/contracts/) · [Checks, analysis and proof](https://github.com/elematic/zena/blob/main/docs/design/checks-and-proofs.md)
-- **SIMD** — native Wasm vector instructions.
-- **Decorators and macros** — compile-time code generation.
-  → [Macros](https://github.com/elematic/zena/blob/main/docs/design/macros.md) · [Decorators](https://github.com/elematic/zena/blob/main/docs/design/decorators.md)
+**Workers.** Parallel execution in other instances of the program's own module,
+with typed channels between them.
+→ [Concurrency](https://github.com/elematic/zena/blob/main/docs/design/concurrency.md)
+
+**Components.** Writing a component from WIT or from Zena with fewer wrapper
+layers, and loading components into a running program.
+→ [Components](https://github.com/elematic/zena/blob/main/docs/design/components/README.md)
+
+**Packages and tools.** A package manager and a registry, installers for the
+`zena` command, and the playground as a package.
+→ [Package manager](https://github.com/elematic/zena/blob/main/docs/design/package-manager.md)
+
+**Decorators and macros.** Decorators with arguments, on methods and classes, and
+macros applied to expressions.
+→ [Macros](https://github.com/elematic/zena/blob/main/docs/design/macros.md) · [Decorators](https://github.com/elematic/zena/blob/main/docs/design/decorators.md)
 
 ## What is not planned
 

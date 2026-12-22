@@ -168,9 +168,10 @@ AI](/development/built-with-ai/)), which changes what's useful to contribute:
 - **Write the decision down.** Non-obvious change should be noted in
   `docs/design/` explaining _why_. Undocumented decisions get re-litigated or
   quietly reversed by the next change.
-- **Update `PLAN.md`, and file bugs as
+- **File tasks and bugs as
   [issues](https://github.com/elematic/zena/issues).** They're the project's
-  working memory, and agents read them for orientation.
+  working memory, and agents read them for orientation. `PLAN.md` is the
+  roadmap above them, one paragraph per area.
 - **Bug reports are especially valuable.** Plausible-but-wrong code is the main
   failure mode here, and a concrete reproduction is worth a lot more than a
   suspicion.
