@@ -1,0 +1,321 @@
+/**
+ * Workers: other instances of this program, each on a thread of its own,
+ * and the channels of byte messages between them. This is the first
+ * stage of docs/design/concurrency.md, over `zena:host/channels` and
+ * `zena:host/workers`.
+ *
+ * A worker is the same compiled program as its parent. It has a heap of
+ * its own and its own copy of every library variable, so nothing the
+ * parent holds is visible to it. The two exchange messages, and a
+ * message is bytes.
+ *
+ * A worker starts at a function the parent names: a top-level function
+ * that takes the two channel ends. The parent's `main` does not run in
+ * the worker. The parent passes the function by its name, which
+ * becomes the function's id: the number that the worker finds the
+ * function with (./function-id.zena). A variable that holds a function
+ * cannot be passed.
+ *
+ * A worker ends when its entry returns. An entry that reads its input
+ * until the channel closes returns when the parent closes the input or
+ * drops the `Worker`. Nothing stops a worker that does not read.
+ *
+ * ## Examples
+ *
+ * ```zena
+ * import { Future } from 'zena:async';
+ * import { Own, fixed } from 'zena:core';
+ * import { ByteReceiver, ByteSender, spawnWorker } from 'zena:worker';
+ *
+ * async function echo(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+ *   while (let (true, message) = await input.receive()) {
+ *     await output.send(message);
+ *   }
+ * }
+ *
+ * export async function main(): Future<i32> {
+ *   let worker = spawnWorker(echo);
+ *   await worker.send(fixed<u8>([1, 2, 3]));
+ *   if (let (true, reply) = await worker.receive()) {
+ *     console.log(`${reply.length} bytes back`);
+ *   }
+ *   return 0;
+ * }
+ * ```
+ */
+
+import {Future} from 'zena:async';
+import {Disposable, Option, Own, ResourceCell, none} from 'zena:core';
+import {
+  Receiver as HostReceiver,
+  Sender as HostSender,
+  channel as hostChannel,
+} from 'zena:host/channels';
+import {
+  Finished,
+  Worker as HostWorker,
+  WorkerOutcome,
+  connection as hostConnection,
+} from 'zena:host/workers';
+import {finishVoidTask} from 'zena:wasi';
+import {FunctionId, functionIdFromNumber, functionOf} from './function-id.zena';
+
+export {Finished, WorkerOutcome} from 'zena:host/workers';
+export {FunctionId, functionId, functionOf} from './function-id.zena';
+
+/** Takes the host's handle out of one of this library's wrappers. */
+symbol takeHost;
+
+/**
+ * A function a worker can start at: it gets the receiving end of the
+ * worker's input and the sending end of its output, and the worker ends
+ * when it returns.
+ */
+export type WorkerEntry = (input: Own<ByteReceiver>, output: Own<ByteSender>) => Future<void>;
+
+/** The messages a channel holds when `capacity` is not given. */
+let defaultCapacity = 16;
+
+/**
+ * The sending end of a channel of byte messages. The channel closes
+ * when every sender of it is closed or dropped.
+ */
+export resource class ByteSender {
+  #host: ResourceCell<HostSender>;
+
+  new(host: Own<HostSender>) : #host = new ResourceCell<HostSender>(host) {}
+
+  /**
+   * Puts `bytes` in the channel as one message, waiting while the
+   * channel is full. False when the message went nowhere: every
+   * receiver is gone, or this sender is closed.
+   */
+  async send(bytes: FixedArray<u8>): Future<boolean> {
+    if (!this.#host.hasValue) {
+      return false;
+    }
+    return await this.#host.borrow((host) => host.send(bytes));
+  }
+
+  /** Another sender of the same channel. */
+  clone(): Own<ByteSender> requires (!this.isClosed) {
+    return new ByteSender(this.#host.borrow((host) => host.clone()));
+  }
+
+  /** Whether `close` was called. */
+  isClosed: boolean {
+    get {
+      return !this.#host.hasValue;
+    }
+  }
+
+  /** Stops sending. Closing again does nothing. */
+  close(): void {
+    this.#host.[Disposable.dispose]();
+  }
+
+  [takeHost](): Own<HostSender> {
+    return this.#host.take();
+  }
+
+  [Disposable.dispose](this: Own<this>): void {
+    this.#host.[Disposable.dispose]();
+  }
+}
+
+/**
+ * The receiving end of a channel of byte messages. Each message goes to
+ * one receiver.
+ */
+export resource class ByteReceiver {
+  #host: ResourceCell<HostReceiver>;
+
+  new(host: Own<HostReceiver>) : #host = new ResourceCell<HostReceiver>(host) {}
+
+  /**
+   * Takes the next message, waiting while the channel is empty. Nothing
+   * when the channel is empty and every sender is gone, or when this
+   * receiver is closed.
+   */
+  async receive(): Future<Option<FixedArray<u8>>> {
+    if (!this.#host.hasValue) {
+      return none;
+    }
+    return await this.#host.borrow((host) => host.receive());
+  }
+
+  /** Another receiver of the same channel. */
+  clone(): Own<ByteReceiver> requires (!this.isClosed) {
+    return new ByteReceiver(this.#host.borrow((host) => host.clone()));
+  }
+
+  /** Whether `close` was called. */
+  isClosed: boolean {
+    get {
+      return !this.#host.hasValue;
+    }
+  }
+
+  /** Stops receiving. Closing again does nothing. */
+  close(): void {
+    this.#host.[Disposable.dispose]();
+  }
+
+  [takeHost](): Own<HostReceiver> {
+    return this.#host.take();
+  }
+
+  [Disposable.dispose](this: Own<this>): void {
+    this.#host.[Disposable.dispose]();
+  }
+}
+
+/**
+ * A channel that holds up to `capacity` messages. A sender waits while
+ * it is full.
+ */
+export function byteChannel(capacity: i32 = defaultCapacity): inline (Own<ByteSender>, Own<ByteReceiver>)
+  requires (capacity > 0)
+{
+  let (sender, receiver) = hostChannel(capacity as u32);
+  return (new ByteSender(sender), new ByteReceiver(receiver));
+}
+
+/**
+ * A worker this program started on channel ends it chose
+ * (`startWorker`). Dropping it does not stop the worker.
+ */
+export resource class WorkerHandle {
+  #host: Own<HostWorker>;
+
+  new(this.#host) {}
+
+  /** Waits for the worker to end. Waiting again gives the same answer. */
+  async wait(): Future<Finished> {
+    return await this.#host.wait();
+  }
+}
+
+/**
+ * Asks the host for a worker that runs `entry`. Every worker of this
+ * library starts here, and the compiler exports `workerExport` from a
+ * program that reaches this function.
+ */
+function startHostWorker(
+  entry: FunctionId<WorkerEntry>,
+  input: Own<HostReceiver>,
+  output: Own<HostSender>
+) {
+  return HostWorker.start((entry as i32) as u32, input, output);
+}
+
+/**
+ * Starts a worker that runs the function `entry` names, a top-level
+ * function, and gives it `input` and `output`:
+ * `startWorker(count, input, output)`. Several
+ * workers started on clones of one receiver share its messages: each
+ * message goes to one of them.
+ */
+export function startWorker(
+  entry: FunctionId<WorkerEntry>,
+  input: Own<ByteReceiver>,
+  output: Own<ByteSender>
+): Own<WorkerHandle>
+  requires (!input.isClosed && !output.isClosed)
+{
+  return new WorkerHandle(
+    startHostWorker(entry, input.[takeHost](), output.[takeHost]())
+  );
+}
+
+/**
+ * A worker this program started with channels of its own
+ * (`spawnWorker`): the sending end of its input and the receiving end
+ * of its output. Dropping it closes both ends.
+ */
+export resource class Worker {
+  #host: Own<HostWorker>;
+  #input: Own<ByteSender>;
+  #output: Own<ByteReceiver>;
+
+  new(this.#host, this.#input, this.#output) {}
+
+  /** Sends the worker a message. False when the worker no longer reads. */
+  async send(bytes: FixedArray<u8>): Future<boolean> {
+    return await this.#input.send(bytes);
+  }
+
+  /**
+   * The next message from the worker. Nothing once the worker has
+   * dropped its output, as it has when it ended, and every message it
+   * sent has been received.
+   */
+  async receive(): Future<Option<FixedArray<u8>>> {
+    return await this.#output.receive();
+  }
+
+  /** Closes the worker's input: it reads what is left, then nothing. */
+  close(): void {
+    this.#input.close();
+  }
+
+  /** Waits for the worker to end. Waiting again gives the same answer. */
+  async wait(): Future<Finished> {
+    return await this.#host.wait();
+  }
+}
+
+/**
+ * Starts a worker that runs the function `entry` names, a top-level
+ * function: `spawnWorker(echo)`. Its input and output channels each
+ * hold up to `capacity` messages. A worker that could not start is
+ * reported by `wait()`, as `WorkerOutcome.Failed`.
+ */
+export function spawnWorker(
+  entry: FunctionId<WorkerEntry>,
+  capacity: i32 = defaultCapacity
+): Own<Worker>
+  requires (capacity > 0)
+{
+  let (toWorker, workerInput) = hostChannel(capacity as u32);
+  let (workerOutput, fromWorker) = hostChannel(capacity as u32);
+  let host = startHostWorker(entry, workerInput, workerOutput);
+  return new Worker(
+    host,
+    new ByteSender(toWorker),
+    new ByteReceiver(fromWorker)
+  );
+}
+
+/**
+ * What a worker runs: the function its parent named, to its end, with
+ * the channel ends its parent gave it.
+ *
+ * An error the function throws ends the worker as
+ * `WorkerOutcome.Trapped`. A trap does not carry an error's message, so
+ * the message is written to standard error first.
+ */
+async function runWorkerEntry(): Future<void> {
+  if (let (true, started) = hostConnection()) {
+    let (number, input, output) = started;
+    let entry = functionOf(functionIdFromNumber<WorkerEntry>(number as i32));
+    try {
+      await entry(new ByteReceiver(input), new ByteSender(output));
+    } catch (e) {
+      console.error(`worker: ${e.message}`);
+      throw e;
+    };
+    return;
+  }
+  throw new Error('zena-worker was called in an instance that is not a worker');
+}
+
+/**
+ * The function the host calls in a worker. The compiler exports it from
+ * the program as `zena-worker`, an async function with no parameters
+ * and no result, when the program reaches `startHostWorker`
+ * (`prepareAsyncExports` in the compiler's component-adapters.zena).
+ */
+function workerExport() {
+  finishVoidTask(runWorkerEntry());
+}

@@ -71,7 +71,8 @@ import { ClassType, Type, VoidType } from '../../types.zena';
 import {
   isComponentEntryPath, componentEntryRunName, componentExportSuffix,
   componentSignatureExportSuffix, componentSyncExportSuffix,
-  componentExportNameOf
+  componentExportNameOf, workerEntryFunction, workerExportName,
+  workerExportWrapper, workerLibrary
 } from '../../component-entry.zena';
 import { growable } from 'zena:core';
 
@@ -382,36 +383,67 @@ function prepareAsyncExports(
           }
           implementation = wasm.exportMap[key];
         }
-        let sig = wasm.getSignature(target.signature.params, i32Results());
-        let adapter = new WasmFunction(sig, null, target.model);
-        adapter.name = name + '$componentRun';
-        adapter.isComponentAdapter = true;
-        wasm.addFunction(adapter);
-        pass.markFunctionReached(adapter);
-
-        let b = new IrBuilder();
-        let block = b.newBlock();
-        let args = new Array<i32>();
-        for (let vt in target.signature.params) {
-          args.push(b.blockParam(block, vt));
-        }
-        b.switchTo(block);
-        b.callFunc(b.addRef(new IrRefFunc(begin)), new Array<i32>(0),
-            null);
-        if (install != null) {
-          b.callFunc(b.addRef(new IrRefFunc(install as WasmFunction)),
-              new Array<i32>(0), null);
-        }
-        b.callFunc(b.addRef(new IrRefFunc(target)), args, null);
-        let code = b.callFunc(b.addRef(new IrRefFunc(poll)),
-            new Array<i32>(0), new ValTypeI32());
-        b.ret(code);
-        entryBodies[adapter.uid] = b.finish();
-        wasm.componentAsyncExports.push(
-            new ComponentAsyncExport(exportName, adapter, implementation));
+        addAsyncExport(wasm, pass, begin, install, poll, target, name,
+            exportName, implementation);
       }
     }
   }
+  // The function the host calls in a worker, in a program that can
+  // start one: reachability rooted `zena:worker`'s wrapper for it
+  // (`#rootComponentAsyncDriver`). Its type is that of the function the
+  // wrapper starts, which takes nothing and gives a `Future<void>`.
+  let workerWrapper = wasm.getStdlibFunc(workerLibrary, workerExportWrapper);
+  let workerEntry = wasm.getStdlibFunc(workerLibrary, workerEntryFunction);
+  if (workerWrapper != null && workerWrapper.isReached && workerEntry != null) {
+    addAsyncExport(wasm, pass, begin, install, poll, workerWrapper,
+        workerExportWrapper, workerExportName, workerEntry);
+  }
+}
+
+/**
+ * The adapter the component lifts for one async export, around
+ * `target`: the wrapper function that starts the export's function and
+ * hands the driver its result.
+ */
+function addAsyncExport(
+  wasm: WasmModule,
+  pass: ReachabilityAnalysis,
+  begin: WasmFunction,
+  install: WasmFunction | null,
+  poll: WasmFunction,
+  target: WasmFunction,
+  name: String,
+  exportName: String,
+  implementation: WasmFunction | null
+): void {
+  pass.markFunctionReached(target);
+  let sig = wasm.getSignature(target.signature.params, i32Results());
+  let adapter = new WasmFunction(sig, null, target.model);
+  adapter.name = name + '$componentRun';
+  adapter.isComponentAdapter = true;
+  wasm.addFunction(adapter);
+  pass.markFunctionReached(adapter);
+
+  let b = new IrBuilder();
+  let block = b.newBlock();
+  let args = new Array<i32>();
+  for (let vt in target.signature.params) {
+    args.push(b.blockParam(block, vt));
+  }
+  b.switchTo(block);
+  b.callFunc(b.addRef(new IrRefFunc(begin)), new Array<i32>(0),
+      null);
+  if (install != null) {
+    b.callFunc(b.addRef(new IrRefFunc(install)),
+        new Array<i32>(0), null);
+  }
+  b.callFunc(b.addRef(new IrRefFunc(target)), args, null);
+  let code = b.callFunc(b.addRef(new IrRefFunc(poll)),
+      new Array<i32>(0), new ValTypeI32());
+  b.ret(code);
+  entryBodies[adapter.uid] = b.finish();
+  wasm.componentAsyncExports.push(
+      new ComponentAsyncExport(exportName, adapter, implementation));
 }
 
 /**

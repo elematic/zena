@@ -1,0 +1,74 @@
+// What a worker and a message cost (docs/design/concurrency.md, stage 1):
+// the time to start a worker, the time for a message to go to a worker
+// and come back, and how many bytes a second a channel carries.
+//
+//   ./target/release/zena run examples/workers/echo.zena
+import {Future} from 'zena:async';
+import {Own} from 'zena:core';
+import {Instant, monotonic} from 'zena:time';
+import {
+  ByteReceiver,
+  ByteSender,
+  spawnWorker,
+} from 'zena:worker';
+
+async function echo(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  while (let (true, message) = await input.receive()) {
+    await output.send(message);
+  }
+}
+
+function microsecondsSince(start: Instant) {
+  return (monotonic() - start as i64 as f64) / 1000.0;
+}
+
+/** Starts a worker and waits for its first reply. */
+async function startOnce(): Future<f64> {
+  let start = monotonic();
+  let worker = spawnWorker(echo);
+  await worker.send(new FixedArray<u8>(0, 0 as u8));
+  await worker.receive();
+  return microsecondsSince(start);
+}
+
+async function measureStart(): Future<void> {
+  let first = await startOnce();
+  let count = 20;
+  var total = 0.0;
+  for (let i in 0..count) {
+    total += await startOnce();
+  }
+  console.log(
+    `start a worker, to its first reply: ${first} us the first time, `
+      + `${total / (count as f64)} us after that`
+  );
+}
+
+async function measureRoundTrip(size: i32, count: i32): Future<void> {
+  let worker = spawnWorker(echo);
+  let message = new FixedArray<u8>(size, 7 as u8);
+  // One round trip first, so the worker is running when the clock starts.
+  await worker.send(message);
+  await worker.receive();
+  let start = monotonic();
+  for (let i in 0..count) {
+    await worker.send(message);
+    await worker.receive();
+  }
+  let each = microsecondsSince(start) / (count as f64);
+  // A round trip moves the message twice.
+  let megabytesPerSecond = (size as f64) * 2.0 / each;
+  console.log(
+    `${size} bytes there and back: ${each} us, ${megabytesPerSecond} MB/s`
+  );
+}
+
+export async function main(): Future<i32> {
+  await measureStart();
+  await measureRoundTrip(0, 20000);
+  await measureRoundTrip(64, 20000);
+  await measureRoundTrip(4096, 5000);
+  await measureRoundTrip(65536, 1000);
+  await measureRoundTrip(1048576, 100);
+  return 0;
+}

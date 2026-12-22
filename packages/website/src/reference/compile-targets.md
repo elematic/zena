@@ -133,6 +133,11 @@ Default target. Emits a WebAssembly Component for `zena-runtime` (`zena`,
   - `zena:host/extensions@1.0.0`: Dynamic component extensions
     (`zena:extensions`; requires `--allow-extensions` or
     `ZENA_ALLOW_EXTENSIONS=1`).
+  - `zena:host/channels@1.0.0` and `zena:host/workers@1.0.0`: Other
+    instances of the program on threads of their own, and channels of
+    byte messages between them (`zena:worker`). A program that can
+    start a worker also exports `zena-worker: async func()`, which the
+    host calls in each worker.
   - `zena:host/http-server@1.0.0`: HTTP/1.1 server (`zena:http`).
 
 ## Standard library availability
@@ -161,6 +166,7 @@ per target:
 | `zena:process`       |     —     |     —     |       —        |              —               |            `zena:host/process`             |
 | `zena:wasm`          |     —     |     —     |       —        |              —               |              `zena:host/wasm`              |
 | `zena:extensions`    |     —     |     —     |       —        |              —               |           `zena:host/extensions`           |
+| `zena:worker`        |     —     |     —     |       —        |              —               |    `zena:host/channels` and `/workers`     |
 
 Packages can define their own target-conditional libraries in `zena-package.json`
 using `"virtual"` export maps keyed by `"core"`, `"js"`, `"zena-js"`,

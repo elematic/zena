@@ -58,6 +58,9 @@ pub(crate) mod bindings {
             "zena:host/extensions.load": async | trappable | store,
             "zena:host/extensions.load-trusted": async | trappable | store,
             "zena:host/extensions.drop": trappable | store,
+            "zena:host/channels.[method]sender.send": async | trappable | store,
+            "zena:host/channels.[method]receiver.receive": async | trappable | store,
+            "zena:host/workers.[method]worker.wait": async | trappable | store,
         },
         with: {
             "zena:host/process.command": super::CommandState,
@@ -69,6 +72,9 @@ pub(crate) mod bindings {
             "zena:host/http-server.server": super::ServerState,
             "zena:host/http-server.response-writer": super::ResponseWriterState,
             "zena:host/terminal.raw-mode": crate::terminal::RawMode,
+            "zena:host/channels.sender": crate::workers::SenderState,
+            "zena:host/channels.receiver": crate::workers::ReceiverState,
+            "zena:host/workers.worker": crate::workers::WorkerState,
             "wasi:http/types.request": wasmtime_wasi_http::p3::bindings::http::types::Request,
             "wasi:http/types.response": wasmtime_wasi_http::p3::bindings::http::types::Response,
             "wasi:clocks/system-clock": wasmtime_wasi::p3::bindings::clocks::system_clock,
@@ -114,7 +120,7 @@ pub struct ComponentState {
     pub http_hooks: crate::http_client::HttpHooks,
     pub table: ResourceTable,
     grant: Option<Grant>,
-    engine: Engine,
+    pub(crate) engine: Engine,
     /// The component and instance this store runs, once [`run_main`]
     /// has them: what a load checks types against and what a call back
     /// enters.
@@ -148,6 +154,16 @@ pub struct ComponentState {
     /// When this component runs with a mounted VFS from its parent, the bridge
     /// and mount table backing `wasi:filesystem@0.3.0` and nested child spawns.
     pub(crate) mounted_vfs: Option<crate::vfs::MountedVfs>,
+    /// What builds the store data of this program's workers
+    /// (`zena:worker`); without one, its workers fail to start.
+    pub(crate) worker_seed: Option<crate::workers::WorkerSeed>,
+    /// In a worker's store: the entry number and the channel ends its
+    /// parent started it with, until the worker takes them.
+    pub(crate) worker_connection: Option<(
+        u32,
+        crate::workers::ReceiverState,
+        crate::workers::SenderState,
+    )>,
 }
 
 impl ComponentState {
@@ -173,7 +189,16 @@ impl ComponentState {
             vfs_bridges: HashMap::new(),
             next_vfs_id: 1,
             mounted_vfs: None,
+            worker_seed: None,
+            worker_connection: None,
         }
+    }
+
+    /// Lets the program this store runs start workers: `seed` builds
+    /// the store data of each one.
+    pub fn with_worker_seed(mut self, seed: crate::workers::WorkerSeed) -> ComponentState {
+        self.worker_seed = Some(seed);
+        self
     }
 
     pub(crate) fn with_terminal(mut self, terminal: TerminalBackend) -> ComponentState {
@@ -320,6 +345,10 @@ fn linker_inner(engine: &Engine, use_vfs: bool) -> Result<Linker<ComponentState>
     permissions::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     terminal::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     extensions::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+    // Only for a store whose data is a `ComponentState`: a worker is
+    // another store like its parent's, which `crate::workers` builds.
+    bindings::zena::host::channels::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+    bindings::zena::host::workers::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     add_stack_trace_to_linker(&mut linker)?;
     Ok(linker)
 }
@@ -330,6 +359,15 @@ fn linker_inner(engine: &Engine, use_vfs: bool) -> Result<Linker<ComponentState>
 /// with `zena:extensions` ([`crate::extensions`]).
 pub fn linker_for(engine: &Engine, component: &Component) -> Result<Linker<ComponentState>> {
     linker_for_with_vfs(engine, component, false)
+}
+
+/// The linker of a worker of `component` ([`crate::workers`]).
+pub(crate) fn linker_for_worker(
+    engine: &Engine,
+    component: &Component,
+    use_vfs: bool,
+) -> Result<Linker<ComponentState>> {
+    linker_for_with_vfs(engine, component, use_vfs)
 }
 
 fn linker_for_with_vfs(
@@ -1637,6 +1675,77 @@ impl<T: 'static> wasm_run::HostRunWithStore<T> for ComponentData {
     }
 }
 
+/// What the store data of a run is built from. A run builds its own
+/// from one, and each of its workers gets another from the same one.
+struct StateRecipe {
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    inherit_env: bool,
+    dirs: PathMap,
+    vfs: Option<crate::vfs::MountedVfs>,
+    inherited_stdio: Option<InheritedStdio>,
+    terminal: Option<TerminalBackend>,
+    spawn: bool,
+    extensions: bool,
+    debug: bool,
+    /// Where standard output and standard error go when the run's
+    /// output is captured; the process's own streams otherwise.
+    captured: Option<(MemoryOutputPipe, MemoryOutputPipe)>,
+}
+
+impl StateRecipe {
+    fn build(&self, engine: &Engine) -> Result<ComponentState> {
+        let mut wasi = WasiCtxBuilder::new();
+        wasi.args(&self.args);
+        if self.inherit_env {
+            wasi.envs(&crate::inherited_env_with(&self.env));
+        } else {
+            wasi.envs(&self.env);
+        }
+        if self.vfs.is_none() {
+            for (guest, host) in &self.dirs {
+                wasi.preopened_dir(host, guest, FsPerms::ReadWrite)
+                    .map_err(|e| format_err!("preopening {}: {e:#}", host.display()))?;
+            }
+        }
+        match (&self.captured, &self.inherited_stdio) {
+            (Some((out, err)), _) => {
+                wasi.stdout(out.clone());
+                wasi.stderr(err.clone());
+            }
+            (None, Some(stdio)) => {
+                wasi.stdin(stdio.stdin.clone());
+                wasi.stdout(stdio.stdout.clone());
+                wasi.stderr(stdio.stderr.clone());
+            }
+            (None, None) => {
+                wasi.inherit_stdio();
+            }
+        }
+        let grant = if self.spawn || self.extensions {
+            Some(Grant {
+                path_map: self.dirs.clone(),
+                debug: self.debug,
+                spawn: self.spawn,
+                extensions: self.extensions,
+            })
+        } else {
+            None
+        };
+        let mut state = ComponentState::new(engine, wasi.build(), grant);
+        if let Some(stdio) = self.inherited_stdio.clone() {
+            state = state.with_inherited_stdio(stdio);
+        }
+        if let Some(terminal) = self.terminal.clone() {
+            state = state.with_terminal(terminal);
+        }
+        if let Some(mounted) = self.vfs.clone() {
+            state = state.with_vfs(mounted);
+        }
+        Ok(state)
+    }
+}
+
 /// Loads, instantiates and calls one component, and reports how it ended.
 fn run(engine: &Engine, config: &RunConfig) -> RunFinished {
     let interruptible = crate::engine::is_interruptible(engine);
@@ -1702,60 +1811,40 @@ fn run(engine: &Engine, config: &RunConfig) -> RunFinished {
             }
         }
     };
-    let mut wasi = WasiCtxBuilder::new();
-    wasi.args(&config.args);
-    if config.inherit_env {
-        wasi.envs(&crate::inherited_env_with(&config.env));
-    } else {
-        wasi.envs(&config.env);
-    }
-    if config.vfs.is_none() {
-        for (guest, host) in &config.dirs {
-            if let Err(e) = wasi.preopened_dir(host, guest, FsPerms::ReadWrite) {
-                return RunFinished::failed(format!("preopening {}: {e:#}", host.display()));
-            }
-        }
-    }
     let captured = if config.inherit_stdio {
-        if let Some(stdio) = &config.inherited_stdio {
-            wasi.stdin(stdio.stdin.clone());
-            wasi.stdout(stdio.stdout.clone());
-            wasi.stderr(stdio.stderr.clone());
-        } else {
-            wasi.inherit_stdio();
-        }
         None
     } else {
-        let out = MemoryOutputPipe::new(CAPTURE_LIMIT);
-        let err = MemoryOutputPipe::new(CAPTURE_LIMIT);
-        wasi.stdout(out.clone());
-        wasi.stderr(err.clone());
-        Some((out, err))
+        Some((
+            MemoryOutputPipe::new(CAPTURE_LIMIT),
+            MemoryOutputPipe::new(CAPTURE_LIMIT),
+        ))
     };
-    let grant = if config.spawn || config.extensions {
-        Some(Grant {
-            path_map: config.dirs.clone(),
-            debug: config.debug,
-            spawn: config.spawn,
-            extensions: config.extensions,
-        })
-    } else {
-        None
+    let recipe = Arc::new(StateRecipe {
+        args: config.args.clone(),
+        env: config.env.clone(),
+        inherit_env: config.inherit_env,
+        dirs: config.dirs.clone(),
+        vfs: config.vfs.clone(),
+        inherited_stdio: config.inherited_stdio.clone(),
+        terminal: config.terminal.clone(),
+        spawn: config.spawn,
+        extensions: config.extensions,
+        debug: config.debug,
+        captured: captured.clone(),
+    });
+    let use_vfs = config.vfs.is_some();
+    let state = match recipe.build(engine) {
+        Ok(state) => state,
+        Err(e) => return RunFinished::failed(format!("{e:#}")),
     };
-    let mut state = ComponentState::new(engine, wasi.build(), grant);
-    if let Some(stdio) = config.inherited_stdio.clone() {
-        state = state.with_inherited_stdio(stdio);
-    }
-    if let Some(terminal) = config.terminal.clone() {
-        state = state.with_terminal(terminal);
-    }
-    let use_vfs = if let Some(mounted) = config.vfs.clone() {
-        state = state.with_vfs(mounted);
-        true
-    } else {
-        false
-    };
-    let mut store = Store::new(engine, state);
+    // The run's workers get store data built the same way, so they
+    // write to the same captured output.
+    let seed = crate::workers::WorkerSeed::new({
+        let recipe = Arc::clone(&recipe);
+        move |engine| recipe.build(engine)
+    })
+    .with_vfs(use_vfs);
+    let mut store = Store::new(engine, state.with_worker_seed(seed));
     if interruptible {
         // A store on the interruptible engine traps at its first call
         // unless it has a deadline.

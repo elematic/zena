@@ -39,10 +39,13 @@ import {
 import {
   targetEmitsComponent, targetUsesJsStrings, targetUsesZenaComponentHost
 } from '../../targets.zena';
-import { isHostBoundaryLibrary, isWebUiProtocolLibrary } from '../../stdlib-manifest.zena';
+import {
+  isHostBoundaryLibrary, isWebUiProtocolLibrary, stdlibLibraryAnswers, stdlibLibraryOf
+} from '../../stdlib-manifest.zena';
 import {
   isComponentEntryPath, componentExportSuffix, componentSyncExportSuffix,
-  componentSignatureExportSuffix, hasAsyncMain
+  componentSignatureExportSuffix, hasAsyncMain, workerExportWrapper, workerLibrary,
+  workerStartFunction
 } from '../../component-entry.zena';
 import { WellKnown, isWellKnown, wellKnownName } from '../../well-known.zena';
 
@@ -1068,6 +1071,15 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         (targetUsesZenaComponentHost(this.target) || asyncMain)) {
       anyDoorReached = true;
     }
+    // A program that can start a worker has one more async export: the
+    // function the host calls in a worker, which nothing in the program
+    // calls (`prepareAsyncExports` builds the export around it).
+    let startsWorker =
+        this.wasm.getStdlibFunc(workerLibrary, workerStartFunction);
+    if (startsWorker != null && startsWorker.isReached &&
+        this.#rootStdlibFunction(workerLibrary, workerExportWrapper)) {
+      anyDoorReached = true;
+    }
     if (!anyDoorReached) {
       return;
     }
@@ -1093,6 +1105,33 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     // The abi rooting above queues before the main drain; this one runs
     // after it, so it drains what it queued.
     this.processQueues();
+  }
+
+  /**
+   * Queue one top-level function of a standard library's library as a
+   * root, by name, exported or not. False when the program has loaded
+   * no such function.
+   */
+  #rootStdlibFunction(library: String, name: String): boolean {
+    let prog = this.program;
+    if (prog == null) {
+      return false;
+    }
+    for (let unit in prog.units) {
+      let owner = stdlibLibraryOf(unit.ast.path);
+      if (owner == null || !stdlibLibraryAnswers(owner, library)) {
+        continue;
+      }
+      let {model} = unit;
+      for (let id in model.globalDeclarations.keys()) {
+        let decl = model.globalDeclarations[id];
+        if (decl is FunctionDeclaration && decl.name.name == name) {
+          this.queueReferrer(new Referrer(true, id, -1, model, null, true));
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   /** Queue one exported function of a unit as a root, by name. */

@@ -1,0 +1,143 @@
+// The Mandelbrot set, a row at a time, on a pool of workers
+// (docs/design/concurrency.md, stage 1). The parent puts row numbers on
+// one channel that every worker reads, and each worker puts the row's
+// pixels on one channel that the parent reads. A request is 4 bytes and
+// a reply is a row, so this measures how computation scales with the
+// number of workers when messages are small next to the work.
+//
+//   ./target/release/zena run examples/workers/mandelbrot.zena
+import {Future} from 'zena:async';
+import {Own} from 'zena:core';
+import {monotonic} from 'zena:time';
+import {
+  ByteReceiver,
+  ByteSender,
+  byteChannel,
+  startWorker,
+} from 'zena:worker';
+
+let width = 1024;
+let height = 1024;
+let maxIterations = 400;
+
+/** The pixels of row `y`, one byte each, after the row number in 4 bytes. */
+function renderRow(y: i32) {
+  let row = new FixedArray<u8>(width + 4, 0 as u8);
+  row[0] = (y & 255) as u8;
+  row[1] = (y >> 8 & 255) as u8;
+  row[2] = (y >> 16 & 255) as u8;
+  row[3] = (y >> 24 & 255) as u8;
+  let ci = (y as f64) * 2.4 / (height as f64) - 1.2;
+  for (let x in 0..width) {
+    let cr = (x as f64) * 3.2 / (width as f64) - 2.2;
+    var zr = 0.0;
+    var zi = 0.0;
+    var n = 0;
+    while (n < maxIterations && zr * zr + zi * zi <= 4.0) {
+      let next = zr * zr - zi * zi + cr;
+      zi = 2.0 * zr * zi + ci;
+      zr = next;
+      n += 1;
+    }
+    row[x + 4] = (n & 255) as u8;
+  }
+  return row;
+}
+
+function rowNumber(message: FixedArray<u8>) {
+  return (message[0] as i32)
+    | message[1] as i32 << 8
+    | message[2] as i32 << 16
+    | message[3] as i32 << 24;
+}
+
+function request(y: i32) {
+  let message = new FixedArray<u8>(4, 0 as u8);
+  message[0] = (y & 255) as u8;
+  message[1] = (y >> 8 & 255) as u8;
+  message[2] = (y >> 16 & 255) as u8;
+  message[3] = (y >> 24 & 255) as u8;
+  return message;
+}
+
+/** A sum that depends on every pixel and on which row it is in. */
+function addRow(sum: i64, row: FixedArray<u8>) {
+  let y = rowNumber(row) as i64;
+  var total = sum;
+  for (let x in 0..width) {
+    total += (row[x + 4] as i64) * (y + (1 as i64));
+  }
+  return total;
+}
+
+async function renderRows(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  while (let (true, message) = await input.receive()) {
+    await output.send(renderRow(rowNumber(message)));
+  }
+}
+
+function milliseconds(nanoseconds: i64) {
+  return (nanoseconds as f64) / 1000000.0;
+}
+
+function renderHere() {
+  var sum = 0 as i64;
+  for (let y in 0..height) {
+    sum = addRow(sum, renderRow(y));
+  }
+  return sum;
+}
+
+async function renderOnWorkers(count: i32): Future<i64> {
+  // Each channel holds more rows than there are workers, so a worker
+  // rarely waits for the parent.
+  let (rows, rowsEnd) = byteChannel(count * 4);
+  let (pixelsEnd, pixels) = byteChannel(count * 4);
+  for (let i in 0..count) {
+    // Dropped here, which does not stop the worker: it ends when the
+    // rows run out.
+    let handle = startWorker(renderRows, rowsEnd.clone(), pixelsEnd.clone());
+  }
+  rowsEnd.close();
+  pixelsEnd.close();
+  var sum = 0 as i64;
+  var sent = 0;
+  var received = 0;
+  // Keep up to two rows a worker in flight, and read one reply for
+  // each row sent after that.
+  let inFlight = count * 2;
+  while (received < height) {
+    while (sent < height && sent - received < inFlight) {
+      await rows.send(request(sent));
+      sent += 1;
+    }
+    if (sent == height) {
+      rows.close();
+    }
+    if (let (true, row) = await pixels.receive()) {
+      sum = addRow(sum, row);
+      received += 1;
+    } else {
+      throw new Error(`the workers ended after ${received} of ${height} rows`);
+    }
+  }
+  return sum;
+}
+
+export async function main(): Future<i32> {
+  let start = monotonic();
+  let expected = renderHere();
+  let alone = milliseconds(monotonic() - start as i64);
+  console.log(`no workers: ${alone} ms`);
+  for (let count in [1, 2, 4, 8]) {
+    let began = monotonic();
+    let sum = await renderOnWorkers(count);
+    let took = milliseconds(monotonic() - began as i64);
+    if (sum != expected) {
+      console.log(`${count} workers: a different image`);
+      return 1;
+    }
+    console.log(`${count} workers: ${took} ms, ${alone / took} times as fast`);
+  }
+  return 0;
+}

@@ -288,6 +288,20 @@ parameters. An async export written any other way (an alias of `i32`,
 an inferred return type) is a build error that says so. Richer types
 need a declared world.
 
+### The worker export
+
+A program that can start a worker
+([concurrency.md](../concurrency.md), stage 1) has one more async
+export, `zena-worker: async func()`, which the host calls in each
+worker. No source exports it. Every start of a worker goes through
+`zena:worker`'s `startHostWorker`, so when reachability finds that
+function reached it also roots `workerExport` of the same library
+(`#rootComponentAsyncDriver`), and `prepareAsyncExports` builds an
+adapter around it as it does around an entry wrapper's function. Its
+type is read from `runWorkerEntry`, the async function `workerExport`
+starts. The names are in `component-entry.zena`. A program that starts
+no worker reaches neither function and gets no export.
+
 ## Part 3: What this unlocks beyond http
 
 An exported interface with rich types is the missing half of
