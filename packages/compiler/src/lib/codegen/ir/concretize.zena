@@ -1,0 +1,360 @@
+/**
+ * Open ZIR concretization pass (docs/design/open-zir.md, Stage 2):
+ * expands whole-program hierarchy-dependent open instructions (`open_eq`,
+ * `open_type_test`, `open_type_cast`) into concrete WasmGC ZIR using the
+ * module's RTA tables.
+ *
+ * - In ordinary builds and closed-world program compiles (`openWorld == null`),
+ *   every open op is concretized; `verifyIr` rejects any surviving open op.
+ * - In open-world library compiles (`openWorld != null`), operations on closed
+ *   classes and interfaces are concretized while genuinely open operations
+ *   remain as `open_*` instructions for `packages/verifier`, `value-analysis`,
+ *   and `propagate` to read directly.
+ */
+import { HashMap } from 'zena:collections';
+import { growable } from 'zena:core';
+import { getInterfaceKey } from '../codegen-utils.zena';
+import { OpenWorld } from '../open-world.zena';
+import { ValType, ValTypeI32, ValTypeRef } from '../wasm.zena';
+import { WasmFunction, WasmModule } from '../wasm-module.zena';
+import { IrBuilder } from './builder.zena';
+import { concretizeClassEquality } from './equality.zena';
+import {
+  IrBody, IrClauseCheck, IrOp, IrRefOpenClass, IrRefOpenTypeTest,
+  isIrTerminator, isOpenOp,
+} from './ir.zena';
+import { LoweringContext } from './lowering-context.zena';
+
+/**
+ * Concretizes open ZIR ops in `body`. When `openWorld` is non-null, leaves
+ * operations on open classes and open interfaces intact for library-level
+ * analysis; otherwise concretizes every open op in `body`.
+ *
+ * Returns the number of open ops concretized.
+ */
+export function runConcretize(
+  wasm: WasmModule,
+  func: WasmFunction,
+  body: IrBody,
+  openWorld: OpenWorld | null = null,
+): i32 {
+  // Fast exit when no open op exists in the body.
+  var hasAny = false;
+  let total = body.opcode.length;
+  for (var i = 0; i < total; i += 1) {
+    if (isOpenOp(body.op(i))) {
+      hasAny = true;
+      break;
+    }
+  }
+  if (!hasAny) {
+    return 0;
+  }
+
+  let repl = new HashMap<i32, i32>();
+  var count = 0;
+
+  var bi = 0;
+  while (bi < body.blocks.length) {
+    var pos = 0;
+    while (pos < body.blocks[bi].insts.length) {
+      let openInst = body.blocks[bi].insts[pos];
+      let op = body.op(openInst);
+      if (!isOpenOp(op) || !shouldConcretize(body, openInst, op, openWorld)) {
+        pos += 1;
+        continue;
+      }
+      count += 1;
+      let expandedInSameBlock = expandOpenInst(wasm, func, body, bi, pos, openInst, op, repl);
+      if (expandedInSameBlock) {
+        pos += 1;
+      } else {
+        // The suffix of block `bi` after `pos` moved to `expExit`, which is
+        // visited later by the outer `bi` loop.
+        break;
+      }
+    }
+    bi += 1;
+  }
+
+  if (repl.size > 0) {
+    rewriteUses(body, repl);
+  }
+  return count;
+}
+
+function shouldConcretize(
+  body: IrBody,
+  inst: i32,
+  op: IrOp,
+  openWorld: OpenWorld | null,
+): boolean {
+  if (openWorld == null) {
+    return true;
+  }
+  let ref = body.refTable[body.b[inst]];
+  if (op == IrOp.open_eq && ref is IrRefOpenClass) {
+    return !openWorld.isOpenClass(ref.classType);
+  }
+  if ((op == IrOp.open_type_test || op == IrOp.open_type_cast) && ref is IrRefOpenTypeTest) {
+    return !openWorld.isOpenInterface(ref.interfaceType);
+  }
+  return true;
+}
+
+function resolveRepl(v: i32, repl: HashMap<i32, i32>) {
+  var cur = v;
+  while (let (true, next) = repl.get(cur)) {
+    if (next == cur) { break; }
+    cur = next;
+  }
+  return cur;
+}
+
+/**
+ * Expands `openInst` at `(bi, pos)` inside `body`. Returns true when the
+ * expansion stayed within block `bi` (so scanning of `bi` continues at
+ * `pos + 1`), or false when `bi`'s suffix moved to a new exit block.
+ */
+function expandOpenInst(
+  wasm: WasmModule,
+  func: WasmFunction,
+  body: IrBody,
+  bi: i32,
+  pos: i32,
+  openInst: i32,
+  op: IrOp,
+  repl: HashMap<i32, i32>,
+): boolean {
+  let sources = body.sources;
+  let openNode = if (sources != null && openInst < sources.nodes.length) {
+    sources.nodes[openInst]
+  } else {
+    null
+  };
+  let openRef = body.refTable[body.b[openInst]];
+  let openA = body.a[openInst];
+  let openResVt = body.resultType(openInst);
+
+  // Determine enclosing clause check (if any) before mutating `body`, so
+  // expanded instructions inherit clause membership for the verifier.
+  var enclosingClause: IrClauseCheck | null = null;
+  if (sources != null) {
+    for (let rec in sources.clauses) {
+      if (openInst >= rec.first && openInst <= rec.check) {
+        if (enclosingClause == null ||
+            (rec.first >= enclosingClause.first &&
+             rec.check <= enclosingClause.check)) {
+          enclosingClause = rec;
+        }
+      }
+    }
+  }
+
+  let blk = body.blocks[bi];
+  // Save the suffix of `blk` after `pos` and truncate `blk` to prepare for
+  // emitting directly into `blk`.
+  let suffix = new Array<i32>();
+  var si = pos + 1;
+  while (si < blk.insts.length) {
+    suffix.push(blk.insts[si]);
+    si += 1;
+  }
+  let keepNop = sources != null;
+  let targetLen = if (keepNop) pos + 1 else pos;
+  while (blk.insts.length > targetLen) {
+    blk.insts.pop();
+  }
+  // Nop `openInst` so `blk` is unterminated and `openInst` holds no stale operands.
+  body.opcode[openInst] = IrOp.nop as i32;
+  body.typeId[openInst] = -1;
+  body.a[openInst] = -1;
+  body.b[openInst] = -1;
+
+  let firstNewInst = body.opcode.length;
+  let b = new IrBuilder(body);
+  b.sourceNode = openNode;
+  b.switchTo(bi);
+  let cx = new LoweringContext(b, wasm, func);
+
+  var resultVal = -1;
+  if (op == IrOp.open_eq) {
+    let ct = (openRef as IrRefOpenClass).classType;
+    let left = resolveRepl(body.extra[openA], repl);
+    let right = resolveRepl(body.extra[openA + 1], repl);
+    resultVal = concretizeClassEquality(cx, left, right, ct);
+  } else if (op == IrOp.open_type_test) {
+    let ref = openRef as IrRefOpenTypeTest;
+    let value = resolveRepl(openA, repl);
+    let it = ref.interfaceType;
+    if (cx.typeTestHasSlot(it)) {
+      resultVal = cx.typeTestImplements(value, it);
+    } else {
+      let iKey = getInterfaceKey(it);
+      let fatOpt = if (let (true, st) = wasm.interfaceStructs.get(iKey)) st else null;
+      if (fatOpt == null) {
+        cx.fail('open_type_test: interface struct not found');
+      }
+      resultVal = b.emit(IrOp.ref_test, new ValTypeI32() as ValType, value,
+          b.internType(new ValTypeRef(fatOpt) as ValType));
+    }
+  } else if (op == IrOp.open_type_cast) {
+    let ref = openRef as IrRefOpenTypeTest;
+    let value = resolveRepl(openA, repl);
+    let it = ref.interfaceType;
+    let want = openResVt as ValType;
+    let iKey = getInterfaceKey(it);
+    var slotIt = it;
+    var hasSlot = false;
+    for (let cand in wasm.typeTestSlotInterfaces) {
+      if (getInterfaceKey(cand) == iKey) {
+        slotIt = cand;
+        hasSlot = true;
+        break;
+      }
+    }
+    if (!hasSlot) {
+      if (let (true, cand) = wasm.typeTestChained.get(iKey)) {
+        slotIt = cand;
+        hasSlot = true;
+      }
+    }
+    if (hasSlot) {
+      resultVal = cx.typeTestPack(value, slotIt, ref.nullable);
+    } else {
+      resultVal = b.emit(IrOp.ref_cast, want, value, b.internType(want));
+    }
+  }
+
+  let expExit = b.currentBlock();
+  let lastNewInst = body.opcode.length - 1;
+
+  // Single-instruction in-place fast path: when the expansion emitted exactly
+  // one instruction in block `bi` and returned that instruction, fold it back
+  // into `openInst` so `openInst` keeps its exact SSA id and zero uses need
+  // rewriting.
+  if (expExit == bi && lastNewInst == firstNewInst && resultVal == firstNewInst &&
+      blk.insts.length == targetLen + 1 && blk.insts[targetLen] == firstNewInst) {
+    body.opcode[openInst] = body.opcode[firstNewInst];
+    body.typeId[openInst] = body.typeId[firstNewInst];
+    body.a[openInst] = body.a[firstNewInst];
+    body.b[openInst] = body.b[firstNewInst];
+    body.opcode.pop();
+    body.typeId.pop();
+    body.a.pop();
+    body.b.pop();
+    body.instBlock.pop();
+    if (sources != null && sources.nodes.length > firstNewInst) {
+      sources.nodes.pop();
+    }
+    blk.insts.pop();
+    if (!keepNop) {
+      blk.insts.push(openInst);
+    }
+    for (let inst in suffix) {
+      blk.insts.push(inst);
+    }
+    return true;
+  }
+
+  // Record expanded instruction ids for any enclosing clause check.
+  if (sources != null && enclosingClause != null && lastNewInst >= firstNewInst) {
+    var map = sources.expandedClauseInsts;
+    if (map == null) {
+      map = new HashMap<i32, IrClauseCheck>();
+      sources.expandedClauseInsts = map;
+    }
+    var ni = firstNewInst;
+    while (ni <= lastNewInst) {
+      map[ni] = enclosingClause;
+      ni += 1;
+    }
+  }
+
+  let exitBlock = body.blocks[expExit];
+  let exitPrefixLen = exitBlock.insts.length;
+  for (let inst in suffix) {
+    exitBlock.insts.push(inst);
+    body.instBlock[inst] = expExit;
+  }
+
+  repl[openInst] = resultVal;
+
+  // Update `IrSources` block/position metadata for any clause or `old(e)`
+  // recorded after `pos` in block `bi`.
+  if (sources != null) {
+    for (let rec in sources.clauses) {
+      if (rec.entryBlock == bi && rec.entryPos > pos) {
+        rec.entryBlock = expExit;
+        rec.entryPos = exitPrefixLen + (rec.entryPos - (pos + 1));
+      }
+    }
+    for (let old in sources.olds) {
+      if (old.startBlock == bi && old.startPos > pos) {
+        old.startBlock = expExit;
+        old.startPos = exitPrefixLen + (old.startPos - (pos + 1));
+      }
+      if (old.endBlock == bi && old.endPos > pos) {
+        old.endBlock = expExit;
+        old.endPos = exitPrefixLen + (old.endPos - (pos + 1));
+      }
+    }
+  }
+
+  return expExit == bi;
+}
+
+function rewriteUses(body: IrBody, repl: HashMap<i32, i32>): void {
+  let count = body.instCount();
+  for (var i = 0; i < count; i += 1) {
+    if (body.op(i) == IrOp.nop) { continue; }
+    body.rewriteValueOperands(i, (v) => resolveRepl(v, repl));
+  }
+  let sources = body.sources;
+  if (sources == null) { return; }
+  for (let rec in sources.clauses) {
+    rec.condition = resolveRepl(rec.condition, repl);
+  }
+  for (let old in sources.olds) {
+    old.value = resolveRepl(old.value, repl);
+  }
+  for (let site in sources.members) {
+    site.receiver = resolveRepl(site.receiver, repl);
+    if (site.value >= 0) { site.value = resolveRepl(site.value, repl); }
+    if (site.result >= 0) { site.result = resolveRepl(site.result, repl); }
+  }
+  for (let site in sources.calls) {
+    for (var i = 0; i < site.args.length; i += 1) {
+      site.args[i] = resolveRepl(site.args[i], repl);
+    }
+    for (var i = 0; i < site.results.length; i += 1) {
+      site.results[i] = resolveRepl(site.results[i], repl);
+    }
+  }
+  for (let site in sources.recordReads) {
+    site.record = resolveRepl(site.record, repl);
+    site.result = resolveRepl(site.result, repl);
+  }
+  for (let site in sources.interfaceCalls) {
+    site.receiver = resolveRepl(site.receiver, repl);
+    for (var i = 0; i < site.args.length; i += 1) {
+      site.args[i] = resolveRepl(site.args[i], repl);
+    }
+    for (var i = 0; i < site.results.length; i += 1) {
+      site.results[i] = resolveRepl(site.results[i], repl);
+    }
+  }
+  // Carry source variable names over to replacement values.
+  let renamed = new Array<i32>();
+  for (let k in repl.keys()) {
+    if (sources.names.has(k)) {
+      renamed.push(k);
+    }
+  }
+  for (let k in renamed) {
+    let target = resolveRepl(k, repl);
+    for (let sym in sources.names[k]) {
+      sources.name(target, sym);
+    }
+  }
+}

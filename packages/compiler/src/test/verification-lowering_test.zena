@@ -9,8 +9,9 @@ import { suite, test } from 'zena:test';
 import { equal, isTrue, isFalse } from 'zena:assert';
 import { compileForVerification, LibraryRoots } from '../lib/codegen/verification.zena';
 import {
-  BuildVerifier, IrBody, IrCallSite, IrClauseCheck, IrEqualitySite, IrInterfaceCallSite,
-  IrMemberSite, IrOp, IrRecordReadSite, IrRefFunc, IrTypeTestSite, LoweredBodySink, ProvedChecks,
+  BuildVerifier, IrBody, IrCallSite, IrClauseCheck, IrInterfaceCallSite,
+  IrMemberSite, IrOp, IrRecordReadSite, IrRefFunc, IrRefOpenClass, IrRefOpenTypeTest,
+  IrTypeTestSite, LoweredBodySink, ProvedChecks, isOpenOp,
 } from '../lib/codegen/ir/ir.zena';
 import { WatGenerator } from '../lib/codegen/wat-generator.zena';
 import { HashMap, HashSet } from 'zena:collections';
@@ -719,6 +720,17 @@ function callsOf(body: IrBody) {
 /** Each type test recorded in `body`, as `is Named` or `as Named`. */
 function typeTestsOf(body: IrBody) {
   let tests = new Array<String>();
+  for (let block in body.blocks) {
+    for (let inst in block.insts) {
+      let op = body.op(inst);
+      if (op == IrOp.open_type_test || op == IrOp.open_type_cast) {
+        let kind = if (op == IrOp.open_type_cast) 'as' else 'is';
+        if (let IrRefOpenTypeTest {interfaceType} = body.refTable[body.b[inst]]) {
+          tests.push(`${kind} ${interfaceType.name}`);
+        }
+      }
+    }
+  }
   for (let site in sourcesOf(body).typeTests) {
     let kind = if (site.isCast) 'as' else 'is';
     let name = match (site.tested) {
@@ -807,32 +819,35 @@ function expectRecordReadShape(body: IrBody, site: IrRecordReadSite) {
   }
 }
 
-/** Each `==` recorded in `body`, as `equal Account`. */
+/** Each open `==` in `body`, as `equal Account`. */
 function equalitiesOf(body: IrBody) {
   let sites = new Array<String>();
+  for (let block in body.blocks) {
+    for (let inst in block.insts) {
+      if (body.op(inst) == IrOp.open_eq) {
+        if (let IrRefOpenClass {classType} = body.refTable[body.b[inst]]) {
+          sites.push(`equal ${classType.name}`);
+        }
+      }
+    }
+  }
   for (let site in sourcesOf(body).equalities) {
     sites.push(`equal ${site.operandClass.name}`);
   }
   return sites;
 }
 
-/**
- * Asserts what `IrEqualitySite` promises: the operands are made before
- * the comparison, and of the values its instructions define, only its
- * result is read after them.
- */
-function expectEqualityShape(body: IrBody, site: IrEqualitySite) {
-  isTrue(site.left < site.first && site.right < site.first,
-      'the operands are made before the comparison');
-  isTrue(site.first <= site.result && site.result <= site.last,
-      'the result is made by the comparison');
-  for (var inst = site.last + 1; inst < body.instCount(); inst += 1) {
-    for (let operand in operandsOf(body, inst)) {
-      if (operand >= site.first && operand <= site.last) {
-        equal(operand, site.result, `instruction ${inst} reads a value inside the comparison`);
+/** Counts surviving open ops (`open_eq`, `open_type_test`, `open_type_cast`) in `body`. */
+function openOpCount(body: IrBody) {
+  var count = 0;
+  for (let block in body.blocks) {
+    for (let inst in block.insts) {
+      if (isOpenOp(body.op(inst))) {
+        count += 1;
       }
     }
   }
+  return count;
 }
 
 /**
@@ -2021,26 +2036,21 @@ export function run(): i32 {
     }
   });
 
-  test("records each == a client's class could change", async () => {
+  test("keeps open_eq for each == a client's class could change", async () => {
     let collector = await loweredPackage(bankSource);
-    // `Account` declares `operator ==`, which the comparison calls; no
-    // class in this compile declares one for `Guard`, so its values are
-    // compared by identity. The call is part of the comparison's record.
+    // In an open-world library compile, `==` on an open class (`Account` or
+    // `Guard`) stays an explicit `open_eq` instruction instead of committing
+    // to a closed-world dispatch or `ref_eq`.
     let same = collector.only('same');
     equal(joined(equalitiesOf(same)), 'equal Account');
     equal(callsOf(same).length, 0);
-    let site = sourcesOf(same).equalities[0];
-    expectEqualityShape(same, site);
-    isTrue(makes(same, site.first, site.last, IrOp.call), "Account's operator is called");
+    isTrue(makes(same, 0, same.instCount() - 1, IrOp.open_eq), 'Account == stays open_eq');
     let sameGuard = collector.only('sameGuard');
     equal(joined(equalitiesOf(sameGuard)), 'equal Guard');
-    let guardSite = sourcesOf(sameGuard).equalities[0];
-    expectEqualityShape(sameGuard, guardSite);
-    isTrue(makes(sameGuard, guardSite.first, guardSite.last, IrOp.ref_eq),
-        'Guards compare by identity');
+    isTrue(makes(sameGuard, 0, sameGuard.instCount() - 1, IrOp.open_eq), 'Guard == stays open_eq');
   });
 
-  test('records each test of a value against an interface', async () => {
+  test('keeps open_type_test/open_type_cast for each test against an open interface', async () => {
     let collector = await loweredPackage(bankSource);
     // `is`, `as`, a narrowed value bound at the interface, and `case I`.
     for (let {name, test} in [
@@ -2051,7 +2061,7 @@ export function run(): i32 {
     ]) {
       let body = collector.only(name);
       equal(joined(typeTestsOf(body)), test, name);
-      expectTypeTestShape(body, sourcesOf(body).typeTests[0]);
+      isTrue(openOpCount(body) > 0, `${name} keeps open type test/cast op`);
     }
   });
 
@@ -2088,10 +2098,11 @@ export function run(): i32 {
     // and `:toString`.
     let same = collector.atStandIn('same').body;
     equal(joined(equalitiesOf(same)), 'equal T$standIn');
-    expectEqualityShape(same, sourcesOf(same).equalities[0]);
+    isTrue(makes(same, 0, same.instCount() - 1, IrOp.open_eq), 'T$standIn == stays open_eq');
     let named = collector.atStandIn('named').body;
     equal(joined(typeTestsOf(named)), 'is Named');
-    expectTypeTestShape(named, sourcesOf(named).typeTests[0]);
+    isTrue(makes(named, 0, named.instCount() - 1, IrOp.open_type_test),
+        'interface test on stand-in stays open_type_test');
     // A test against a class, which a program may answer from the class
     // it passes.
     // A test or cast against a class, which a program may answer from
@@ -2428,12 +2439,6 @@ export function noted(): i32 {
       for (let site in sourcesOf(after).typeTests) {
         expectTypeTestShape(after, site);
       }
-      for (let site in sourcesOf(after).equalities) {
-        expectEqualityShape(after, site);
-        isTrue(makes(after, site.first, site.last, IrOp.call_ref) ||
-            makes(after, site.first, site.last, IrOp.ref_test),
-            `${name}: == reaches the subclass's operator`);
-      }
       expectSameOutsideSites(name, before, after);
     }
   });
@@ -2608,6 +2613,108 @@ export function run(): i32 {
     let emptyWat = abortGen.generate(program);
     isTrue(abortGen.abortedByVerifier, 'abortedByVerifier set on null finish()');
     equal(emptyWat, '');
+  });
+
+  test('concretize expands closed ops in library compiles and all open ops in program builds', async () => {
+    let source = `
+export final class Point {
+  x: i32;
+  new(this.x);
+  operator ==(other: Point): boolean {
+    return this.x == other.x;
+  }
+}
+
+export class OpenNode {
+  id: i32;
+  new(this.id);
+}
+
+interface PrivateTag {
+  tag(): i32;
+}
+
+export final class Tagged extends OpenNode implements PrivateTag {
+  new(id: i32) : super(id);
+  tag(): i32 {
+    return this.id;
+  }
+}
+
+export interface PublicTag {
+  tag(): i32;
+}
+
+export function samePoint(a: Point, b: Point): boolean {
+  return a == b;
+}
+
+export function sameOpen(a: OpenNode, b: OpenNode): boolean {
+  return a == b;
+}
+
+export function checkPrivateTag(x: OpenNode): boolean {
+  return x is PrivateTag;
+}
+
+export function checkPublicTag(x: OpenNode): boolean {
+  return x is PublicTag;
+}
+
+export function eqInClause(a: Point, b: Point): boolean
+  requires (a == b)
+  spec ensures (old(a == b))
+{
+  return a == b;
+}
+
+export function run(): boolean {
+  let p = new Point(1);
+  let n = new OpenNode(2);
+  let t = new Tagged(3);
+  return samePoint(p, p) && sameOpen(n, n) && checkPrivateTag(t) && checkPublicTag(t) && eqInClause(p, p);
+}
+`;
+    // Open-world library compile: closed `Point` and `PrivateTag` concretize,
+    // while open `OpenNode` and `PublicTag` remain explicit open ops.
+    let lib = await loweredPackage(source);
+    equal(openOpCount(lib.only('samePoint')), 0, 'final Point == concretizes in library compile');
+    equal(openOpCount(lib.only('sameOpen')), 1, 'open OpenNode == stays open_eq in library compile');
+    equal(openOpCount(lib.only('checkPrivateTag')), 0, 'private interface test concretizes');
+    equal(openOpCount(lib.only('checkPublicTag')), 1, 'exported interface test stays open_type_test');
+
+    // Closed-world build with `buildVerifier`: every open op concretizes
+    // before the verifier sees the body (including inside `requires` and `old(...)`).
+    let host = new PlainHost();
+    host.addFile('main.zena', source);
+    let compiler = makeStdlibCompiler(host);
+    let comp = await compiler.compile({entry: 'main.zena', target: 'core'});
+    let checked = checkCompilation(comp);
+    equal(errorDiagnostics(checked.diagnostics).length, 0);
+    let units = new Array<CompilationUnit>();
+    var entryUnit: CompilationUnit | null = null;
+    for (let file in comp.files) {
+      let res = checked.results[file.path];
+      if (res != null) {
+        let unit = {ast: file.ast, model: res.model};
+        units.push(unit);
+        if (file.ast.path == comp.entry.ast.path) {
+          entryUnit = unit;
+        }
+      }
+    }
+    let program = new Program(units, entryUnit);
+    let collector = new Collector();
+    let watGen = new WatGenerator('core', false, 0);
+    watGen.interner = checked.sharedState.interner;
+    watGen.buildVerifier = new TestBuildVerifier(collector, () =>
+      new ProvedChecks(new HashSet<NodeId>(), new HashMap<NodeId, HashSet<NodeId>>())
+    );
+    let wat = watGen.generate(program);
+    isTrue(wat.length > 0, 'WAT generated with concretized open ops');
+    for (let name in ['samePoint', 'sameOpen', 'checkPrivateTag', 'checkPublicTag', 'eqInClause']) {
+      equal(openOpCount(collector.only(name)), 0, `${name} has zero surviving open ops`);
+    }
   });
 });
 

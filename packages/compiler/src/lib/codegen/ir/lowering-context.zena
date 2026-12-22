@@ -38,7 +38,7 @@ import {
   getClassInterfaceKey, getClassKey, getClassMethodKey, getInterfaceKey,
   getSignatureKey, ClassKey, InterfaceKey, unwrapAliases, mentionsClassIn,
 } from '../codegen-utils.zena';
-import { IrCallSite, IrEqualitySite, IrInterfaceCallSite, IrRecordReadSite, IrRefField, IrRefFunc, IrRefGlobal, IrRefType, IrSources, IrTypeTestSite } from './ir.zena';
+import { IrCallSite, IrInterfaceCallSite, IrRecordReadSite, IrRefField, IrRefFunc, IrRefGlobal, IrRefOpenTypeTest, IrRefType, IrSources, IrTypeTestSite } from './ir.zena';
 import { IrBuilder } from './builder.zena';
 import { ClassMutationInfo } from './invariants.zena';
 import {
@@ -944,35 +944,6 @@ export final class LoweringContext {
   }
 
   /**
-   * The id the next instruction gets, when an `==` between values of `ct`
-   * is one a client's class could change by declaring `operator ==`, and
-   * the body records it (`IrSources.equalities`); otherwise -1. While a
-   * recorded `==` is lowered (`recordedSiteDepth`), the `operator ==` call
-   * among its instructions is part of it and is not recorded as a call.
-   */
-  equalitySiteStart(ct: ClassType): i32 {
-    // A program's compile lowers `==` exactly; when it dispatches to an
-    // operator, that call is recorded as a call.
-    if (this.wasm.openWorld == null) {
-      return -1;
-    }
-    return this.callSiteStart(ct, '==');
-  }
-
-  /**
-   * Records the `==` that `equalitySiteStart` returned `first` for, whose
-   * instructions are the ones made since.
-   */
-  noteEqualitySite(first: i32, ct: ClassType, left: i32, right: i32, result: i32): void {
-    if (first < 0) {
-      return;
-    }
-    let sources = this.b.body.sources as IrSources;
-    sources.equalities.push(new IrEqualitySite(this.b.sourceNode, ct, left, right,
-        result, first, this.b.body.instCount() - 1));
-  }
-
-  /**
    * Whether the receiver class's vtable struct carries `slotName` —
    * the precondition for virtual dispatch through it.
    */
@@ -1385,32 +1356,12 @@ export final class LoweringContext {
       return -1;
     }
     let iface = ifaceOpt;
-    let key = getInterfaceKey(iface);
+    if (!isRefValType(have)) {
+      return -1;
+    }
     let nullable = want is ValTypeRefNull;
-    let first = this.typeTestSiteStart();
-    var converted = -1;
-    for (let it in this.wasm.typeTestSlotInterfaces) {
-      if (converted < 0 && getInterfaceKey(it) == key) {
-        converted = this.typeTestPack(value, it, nullable);
-      }
-    }
-    if (converted < 0) {
-      if (let (true, it) = this.wasm.typeTestChained.get(key)) {
-        converted = this.typeTestPack(value, it, nullable);
-      }
-    }
-    // No class implements the interface, so the test only let through a
-    // value that is the fat pointer already. A value held as anything
-    // else, an instance or another interface's fat pointer, never passed
-    // it: the read does not run, and a cast, which would trap, stands
-    // for it.
-    if (converted < 0 && isRefValType(have)) {
-      converted = this.b.emit(IrOp.ref_cast, want, value, this.b.internType(want));
-    }
-    if (converted >= 0) {
-      this.noteTypeTestSite(first, iface, true, nullable, value, converted);
-    }
-    return converted;
+    return this.b.emit(IrOp.open_type_cast, want, value,
+        this.b.addRef(new IrRefOpenTypeTest(iface, true, nullable)));
   }
 
   /** Whether `st` is some interface's fat pointer struct. */

@@ -1087,6 +1087,22 @@ final class Propagation {
       this.#handedOver(b, site.left);
       this.#handedOver(b, site.right);
     }
+    // Open ZIR ops left un-concretized in open-world library compiles:
+    // `open_eq` may hand both operands to a client's `operator ==`, and
+    // `open_type_cast` may produce an interface fat pointer wrapping a
+    // client's implementing class.
+    for (let block in body.blocks) {
+      for (let inst in block.insts) {
+        let op = body.op(inst);
+        if (op == IrOp.open_eq) {
+          let ex = body.a[inst];
+          this.#handedOver(b, body.extra[ex]);
+          this.#handedOver(b, body.extra[ex + 1]);
+        } else if (op == IrOp.open_type_cast) {
+          this.#fromOutside(b, inst);
+        }
+      }
+    }
     // A call through an interface needs no such care. It dispatches
     // through the value's own vtable in every program, so a client's
     // implementation runs only where a client's object arrives, and that

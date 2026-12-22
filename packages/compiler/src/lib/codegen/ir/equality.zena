@@ -32,7 +32,7 @@ import {
 import {
   ValueEqField, isExistentialRecord, valueEqFields, valueEqKey, valueEqOperand, valueHashKey,
 } from '../value-equality.zena';
-import { IrBody, IrOp, IrRefField, IrRefFunc } from './ir.zena';
+import { IrBody, IrOp, IrRefField, IrRefFunc, IrRefOpenClass } from './ir.zena';
 import { existentialHash, existentialUnderlying } from './existential.zena';
 import { lowerExpr, unboxTuples } from './lowering.zena';
 import {
@@ -416,39 +416,24 @@ function classEqNonNull(cx: LoweringContext, a: i32, b2: i32, ct: ClassType): i3
 
 /**
  * `a == b` on operands of class type `ct`, either of which may be null
- * (equality.md, "Virtual equality with an identity default"). Two nulls are
- * equal and a null never equals an object; otherwise the runtime class's
- * `operator ==` answers, which is identity unless some class declares or
- * derives one.
+ * (equality.md, "Virtual equality with an identity default"). Lowering emits
+ * an `open_eq` instruction without querying RTA; `runConcretize` expands it
+ * via `concretizeClassEquality` once the module's classes are known.
  */
 export function lowerClassEquality(cx: LoweringContext, a: i32, b2: i32,
     ct: ClassType): i32 {
-  // Whether a class declares `operator ==` is a fact about this
-  // compile's classes, which a client's can change (`IrSources.equalities`).
-  let first = cx.equalitySiteStart(ct);
-  if (first >= 0) {
-    cx.recordedSiteDepth += 1;
-  }
-  let same = classEquality(cx, a, b2, ct);
-  if (first >= 0) {
-    cx.recordedSiteDepth -= 1;
-  }
-  cx.noteEqualitySite(first, ct, a, b2, same);
-  return same;
+  let i32vt = new ValTypeI32() as ValType;
+  return cx.b.emit(IrOp.open_eq, i32vt, cx.b.pushExtra(twoValues(a, b2)),
+      cx.b.addRef(new IrRefOpenClass(ct)));
 }
 
-function classEquality(cx: LoweringContext, a: i32, b2: i32, ct: ClassType): i32 {
+/**
+ * Expands an `open_eq` instruction into identity `ref_eq` or null-guarded
+ * `operator ==` dispatch using the module's RTA hierarchy.
+ */
+export function concretizeClassEquality(cx: LoweringContext, a: i32, b2: i32,
+    ct: ClassType): i32 {
   let i32vt = new ValTypeI32() as ValType;
-  let recorder = cx.b.recorder;
-  if (recorder != null) {
-    // Template mode copies only identity comparisons: an operator, and
-    // the classes below `ct` that introduce one, differ between the
-    // classes a type parameter stands for.
-    if (!identityEqualityIn(cx.wasm, ct)) {
-      throw new TemplateAbandon('class equality');
-    }
-    recorder.noteIdentityEquality(ct);
-  }
   if (!classHasActiveMemberInCodegen(cx.wasm, ct, "==")) {
     let introducers = new Array<ClassCodegenInfo>();
     equalityIntroducers(cx, equalityClassInfo(cx, ct), introducers);
