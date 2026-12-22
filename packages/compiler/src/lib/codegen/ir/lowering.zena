@@ -11510,7 +11510,17 @@ export final class FunctionLowerer {
     // a fallback to a failed method lookup.
     if (let (true, kindInfo) = ct.members.get(propName)) {
       if (kindInfo is FieldInfo) {
-        if (!(kindInfo.type is FunctionType)) {
+        // The field's declared type can be the class's type parameter,
+        // `value: T`. The member expression has the type at this
+        // specialization.
+        var fieldType: Type | null = kindInfo.type;
+        if (!(fieldType is FunctionType)) {
+          fieldType = this.#substitutedNodeType(member);
+          while (fieldType is TypeAliasType) {
+            fieldType = fieldType.target;
+          }
+        }
+        if (!(fieldType is FunctionType)) {
           this.#bail('call of non-function field');
         }
         // A field whose name shadows an inherited METHOD has no
