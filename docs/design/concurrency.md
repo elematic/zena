@@ -207,7 +207,9 @@ follow from it and from nothing else about a host.
   and module variables of its own. It gets the WASI world its parent
   has: the same arguments, environment variables and directories, and
   the parent's standard output and error. A worker can do nothing its
-  parent cannot.
+  parent cannot. The host runs it by calling the program's export
+  `zena-worker`, an async function with no parameters and no result,
+  which every program that can start a worker has.
 - **Workers may run at the same time as their parent.** A host with
   threads runs each worker on one. A host without threads can still run
   workers, one instance at a time, switching when the running instance
@@ -314,7 +316,7 @@ async function shout(
   input: Own<ByteReceiver>,
   output: Own<ByteSender>,
 ): Future<void> {
-  for await (let message in input) {
+  while (let (true, message) = await input.receive()) {
     await output.send(uppercase(message)); // any function from bytes to bytes
   }
 }
@@ -340,23 +342,25 @@ compiler built into the program. Parent and worker are the same
 program, so they have the same table.
 
 The parameter of `spawnWorker` says that it takes such a function. Its
-type is `Isolated<Worker, F>`, the type that
+type is `Isolated<InWorker, F>`, the type that
 [isolated-functions.md](./isolated-functions.md) proposes for a function
 that runs somewhere else:
 
 ```zena
 export function spawnWorker(
-  entry: Isolated<Worker, WorkerEntry>,
+  entry: Isolated<InWorker, WorkerEntry>,
   capacity: i32 = 16,
 ): Own<Worker>
 ```
 
 `WorkerEntry` is the type of `shout`:
 `(input: Own<ByteReceiver>, output: Own<ByteSender>) => Future<void>`.
-The `Worker` inside `Isolated<Worker, F>` says where the function runs.
-It is not the class `Worker` that `spawnWorker` returns.
+`InWorker` says where the function runs. It is a class with no members,
+declared in `zena:worker` for this use. The class `Worker` that
+`spawnWorker` returns cannot stand there, because a resource class is
+written only inside `Own<…>` or `Borrow<…>`.
 
-A top-level function named where an `Isolated<Worker, F>` is expected
+A top-level function named where an `Isolated<InWorker, F>` is expected
 becomes one: the compiler puts the function in the table and passes its
 number. This stage builds that much of the type. An ordinary function
 value does not convert, because the compiler cannot tell which function
@@ -366,9 +370,9 @@ a variable of type `WorkerEntry` holds:
 spawnWorker(shout); // a top-level function, named here: accepted
 
 let entry: WorkerEntry = if (loud) shout else whisper;
-spawnWorker(entry); // error: not an Isolated<Worker, WorkerEntry>
+spawnWorker(entry); // error: not an Isolated<InWorker, WorkerEntry>
 
-let chosen: Isolated<Worker, WorkerEntry> = if (loud) shout else whisper;
+let chosen: Isolated<InWorker, WorkerEntry> = if (loud) shout else whisper;
 spawnWorker(chosen); // accepted: each branch converts where it is written
 ```
 
@@ -376,12 +380,12 @@ A closure that captures variables becomes an `Isolated` in stage 4,
 where its captures are copied.
 
 The host never calls `shout` itself. In the new instance it calls one
-function of `zena:worker`, which the compiler exports from a program
-that can reach `spawnWorker`. That function asks the host for its
-`connection`, finds the function with the number in it, and calls that
-function with the two channel ends. An export per entry function would
-put a program's internal functions in its component's interface, and
-would not extend to closures.
+function of `zena:worker`, which the compiler exports as `zena-worker`
+from a program that can reach `spawnWorker`. That function asks the
+host for its `connection`, finds the function with the number in it, and
+calls that function with the two channel ends. An export per entry
+function would put a program's internal functions in its component's
+interface, and would not extend to closures.
 
 #### Why a channel is not a WIT stream
 
@@ -453,9 +457,9 @@ export async function main(): Future<i32> {
 `In` and a sender of `Out`. `FileHash` is a class the program wrote, and
 it arrives in the parent as a `FileHash`, with its methods.
 
-`spawn` takes an `Isolated<Worker, F>`, as stage 1's `spawnWorker`
+`spawn` takes an `Isolated<InWorker, F>`, as stage 1's `spawnWorker`
 does, and the function's number reaches the worker the same way. An
-`Isolated<Worker, F>` is itself a Sendable value (the list is below):
+`Isolated<InWorker, F>` is itself a Sendable value (the list is below):
 its number is what crosses, so a message can name a function for the
 receiver to call.
 
@@ -478,7 +482,7 @@ types are Sendable:
 - `Own<R>` for a resource class the host can move: `Own<Sender<T>>` and
   `Own<Receiver<T>>`, and later remote objects and byte buffers. The
   value moves.
-- An `Isolated<Worker, F>` made from a top-level function or a static
+- An `Isolated<InWorker, F>` made from a top-level function or a static
   method. It crosses as its number.
 - An `Error`. A subclass whose fields are all Sendable arrives as that
   subclass. Any other arrives as a plain `Error` with the same message
@@ -687,8 +691,7 @@ The compiler already computes a closure's captures
 
 A function type that accepts only such closures is what
 [isolated-functions.md](./isolated-functions.md) calls
-`Isolated<Worker, Fn>`. `Worker` there names where the closure runs; it
-is not the class `Worker<In, Out>`. The parameters of `run` and `map`,
+`Isolated<InWorker, Fn>`. The parameters of `run` and `map`,
 and of stage 5's `serve`, have that type. A closure written at such a
 parameter is checked against these rules. A closure that was first
 stored in a variable is an ordinary closure value and is not accepted,
@@ -1089,7 +1092,7 @@ stage it needs.
 
 ## Implementation order
 
-1. In the compiler, `Isolated<Worker, F>` for a top-level function
+1. In the compiler, `Isolated<InWorker, F>` for a top-level function
    named where one is expected, the table of function numbers, and the
    export every worker starts at. The `channels` and `workers` host
    interfaces on wasmtime, and `zena:worker` over them, with byte
@@ -1128,7 +1131,7 @@ recommendation.
 | 7   | What compiler workers exchange first                | **A library's `.zir` bytes: a worker checks and lowers a library and sends back its open ZIR and outline.** One format for the cache and for workers, and byte messages are enough; it waits for open ZIR that is lowered before reachability. / Each worker runs today's compiler through reachability and takes a range of functions to lower and emit: possible now, shows how the per-function work scales, and is thrown away afterwards. / The parent runs reachability and sends what it decided to every worker as a frozen value: needs stages 2 and 7. |
 | 8   | Names                                               | **`zena:worker`, `Sendable`, `Remote`, `Frozen<T>`.** [isolated-functions.md](./isolated-functions.md) already uses `Sendable` and `Frozen<T>`.                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | 9   | What a channel is at the host boundary              | **A queue the host holds, with async `send` and `receive` on its ends.** Many senders, many receivers, and ends that move inside messages. / The same queue, with a receiver's messages read as a `stream<list<u8>>`: one read can take several messages; to be measured in stage 1. / A WIT stream as the channel: one writer and one reader, no buffer, and only the readable end can be passed on.                                                                                                                                                            |
-| 10  | How a program names the function a worker starts at | **A reference, converted to a number by the compiler (`Isolated<Worker, F>`).** Checked like any call, and extends to closures in stage 4. / The name of an export of the program, as a string, which the host calls: needs no compiler change, a wrong name fails when the worker starts, and every entry function is in the component's interface. / A name the worker looks up in a table the program fills: the same failure, and the table is one more thing to keep in step with the code.                                                                 |
+| 10  | How a program names the function a worker starts at | **A reference, converted to a number by the compiler (`Isolated<InWorker, F>`).** Checked like any call, and extends to closures in stage 4. / The name of an export of the program, as a string, which the host calls: needs no compiler change, a wrong name fails when the worker starts, and every entry function is in the component's interface. / A name the worker looks up in a table the program fills: the same failure, and the table is one more thing to keep in step with the code.                                                               |
 
 ## Alternatives considered
 

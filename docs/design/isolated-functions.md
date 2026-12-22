@@ -163,7 +163,7 @@ The same type constructor applies to other targets:
 // Worker tasks
 export function map<T: Sendable, R: Sendable>(
   items: FixedArray<T>,
-  fn: Isolated<Worker, (item: T) => R>,
+  fn: Isolated<InWorker, (item: T) => R>,
 ): FixedArray<R>
 
 // GPU shaders
