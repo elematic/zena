@@ -1,0 +1,68 @@
+/**
+ * Function ids: a top-level function as a number that another instance
+ * of this program finds the same function with.
+ *
+ * A function value is an object in one instance's heap, so it cannot be
+ * sent to another instance. A function's id is a number, the same in
+ * every instance of one build of the program, so one instance sends the
+ * number and the other gets the function back with `functionOf`.
+ *
+ * A function becomes an id where its name is written as the argument
+ * for a `FunctionId<F>` parameter:
+ *
+ * ```zena
+ * type Speak = (text: String) => String;
+ *
+ * function shout(text: String): String {
+ *   return text + '!';
+ * }
+ *
+ * function callElsewhere(speak: FunctionId<Speak>): void { ... }
+ *
+ * callElsewhere(shout);
+ * ```
+ *
+ * `functionId(shout)` is the same id, for a variable to hold.
+ *
+ * This file is private to `zena:worker`, which exports all of it but
+ * `functionIdFromNumber`: a program gets an id only from a function's
+ * name, so every id it holds is the id of a function of the id's type.
+ */
+
+/**
+ * The id of a top-level function of type `F`. A program gets one from
+ * the function's name, written as the argument for a parameter of this
+ * type or passed to `functionId`. `id as i32` is its number.
+ */
+export opaque type FunctionId<F> = i32;
+
+/**
+ * The id of the function `f`, which has to be the name of a top-level
+ * function declared with a body: `functionId(shout)`. A variable that
+ * holds a function has no id, because the compiler cannot tell which
+ * function it holds, and neither has an arrow function or a generic
+ * function.
+ */
+@intrinsic('function_id')
+export declare function functionId<F>(f: F): FunctionId<F>;
+
+/**
+ * The id that another instance sent as `number`. Nothing is checked
+ * here: `functionOf` traps when no function of type `F` has the number.
+ * A number from another build of the program is the id of some other
+ * function, or of none.
+ *
+ * `zena:worker` does not export this. It is for the code here that
+ * receives an id from another instance.
+ */
+export function functionIdFromNumber<F>(number: i32): FunctionId<F> {
+  return number as FunctionId<F>;
+}
+
+/**
+ * The function with the id `id`, to call in this instance. Traps when
+ * `id` was made from a number that is not the id of a function whose
+ * type is `F`, which only `zena:worker` can do.
+ */
+@intrinsic('function_of_id')
+export declare function functionOf<F>(id: FunctionId<F>): F;

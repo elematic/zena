@@ -10,14 +10,15 @@
  * lowerer-side for now — they share the primitive cluster with the
  * case-class ==/hashCode synthesizers — and arrive here as closures.
  */
-import { CallExpression, Expression, NumberLiteral, UnaryExpression } from '../../ast.zena';
-import { ValType, ValTypeI32, ValTypeI8, ValTypeI16, ValTypeV128, ValTypeVoid, isRefValType } from '../wasm.zena';
+import { CallExpression, Expression, Identifier, NumberLiteral, UnaryExpression } from '../../ast.zena';
+import { ValType, ValTypeI32, ValTypeI8, ValTypeI16, ValTypeV128, ValTypeVoid, ValTypeRef, ValTypeStructRef, isRefValType } from '../wasm.zena';
 import {
   SimdInstruction, SimdShape, SimdResult, simdInstruction, simdArgCount,
   simdLaneCount,
 } from '../../simd.zena';
-import { parseI32WithHex } from '../codegen-utils.zena';
-import { arrayElementType, isSignedNarrowIntType, isVoidOrNeverType, FunctionType, representsRestricted } from '../../types.zena';
+import { functionIdWrapperKey, parseI32WithHex } from '../codegen-utils.zena';
+import { getClosureStruct } from '../type-mapping.zena';
+import { arrayElementType, isSignedNarrowIntType, isVoidOrNeverType, FunctionType, representsRestricted, typesEqual, unwrapAliases } from '../../types.zena';
 import {
   WasmFunction, WasmArray, WasmTag, isValSubtype, asWasmArray,
 } from '../wasm-module.zena';
@@ -25,6 +26,7 @@ import { ValTypeI64, ValTypeF32, ValTypeF64 } from '../wasm.zena';
 import { IrRefFunc } from './ir.zena';
 import { IrOp, IrRefTag, IrRefType, isWideMulOp } from './ir.zena';
 import { LoweringContext } from './lowering-context.zena';
+import { TemplateAbandon } from './template.zena';
 import { lowerEqIntrinsic, lowerHashIntrinsic } from './equality.zena';
 import { convertValueToString } from './templates.zena';
 import { lowerExpr } from './lowering.zena';
@@ -285,6 +287,101 @@ function lowerIsFirstClass(cx: LoweringContext, call: CallExpression): i32 {
   }
   let firstClass = !representsRestricted(args[0]);
   return cx.b.constI32(if (firstClass) 1 else 0, new ValTypeI32());
+}
+
+/**
+ * `functionId(f)` of `zena:worker`: the number reachability gave the
+ * top-level function `f` names (`WasmModule.numberedFunctions`), which
+ * `functionOf` turns back into the function in any instance of the
+ * program. `f` is not lowered as a value.
+ */
+function lowerFunctionId(cx: LoweringContext, call: CallExpression) {
+  if (cx.b.recorder != null) {
+    // A number belongs to the program, not to the family a template
+    // is learned from.
+    throw new TemplateAbandon('function id');
+  }
+  let {model} = cx.func;
+  let argument = if (call.args.length == 1) call.args[0] else null;
+  if (argument is Identifier) {
+    let type = model.getFunctionIdReference(argument);
+    let key = if (type != null) functionIdWrapperKey(model, argument, type) else null;
+    if (key != null) {
+      if (let (true, wrapper) = cx.wasm.functionValueWrappers.get(key)) {
+        let number = cx.wasm.functionNumberOf(wrapper);
+        if (number >= 0) {
+          return cx.b.constI32(number, new ValTypeI32());
+        }
+      }
+    }
+  }
+  return cx.failValue('functionId of a function without a number');
+}
+
+/**
+ * `functionOf<F>(id)` of `zena:worker`: the function of type `F` that
+ * reachability gave the number `id`, among the functions that ids are
+ * taken of (`WasmModule.numberedFunctions`). One
+ * comparison for each function whose type is `F`, each giving a new
+ * function value as a reference to the function does, and a trap when
+ * none has the number.
+ *
+ * The functions are chosen by their type and not by how their values
+ * are held: `() => String` and `() => Password` are held the same way
+ * when `Password` is an opaque type over `String`, and an id made from
+ * a number must not turn one into the other.
+ */
+function lowerFunctionOfId(cx: LoweringContext, call: CallExpression): i32 {
+  if (cx.b.recorder != null) {
+    // The functions depend on the type argument, which a template's
+    // recipes do not record.
+    throw new TemplateAbandon('function of id');
+  }
+  let substituted = cx.substitutedNodeType(call);
+  let type = if (substituted != null) unwrapAliases(substituted) else null;
+  if (!(type is FunctionType) || call.args.length != 1) {
+    return cx.failValue('functionOf needs a function type and a function id');
+  }
+  let number = lowerExpr(cx, call.args[0], null);
+  let closure = getClosureStruct(cx.wasm, type);
+  let entries = cx.wasm.numberedFunctions;
+  let numbers = new GrowableArray<i32>();
+  for (let i in 0..entries.length) {
+    if (typesEqual(entries[i].type, type) &&
+        getClosureStruct(cx.wasm, entries[i].type) === closure) {
+      numbers.push(i);
+    }
+  }
+  if (numbers.length == 0) {
+    // Reached code takes the id of no function of this type, so no
+    // number is one of this type.
+    cx.b.unreachable();
+    cx.reachable = false;
+    return -1;
+  }
+  let closureVt = new ValTypeRef(closure) as ValType;
+  let i32vt = new ValTypeI32() as ValType;
+  let none = new GrowableArray<i32>();
+  let join = cx.b.newBlock();
+  let result = cx.b.blockParam(join, closureVt);
+  for (let i in numbers) {
+    let hit = cx.b.newBlock();
+    let next = cx.b.newBlock();
+    let same = cx.b.binary(IrOp.i32_eq, i32vt, number, cx.b.constI32(i, i32vt));
+    cx.b.brIf(same, hit, none, next, none);
+    cx.b.switchTo(hit);
+    let func = cx.b.emit(IrOp.ref_func, closure.fields[0].type, -1,
+        cx.b.addRef(new IrRefFunc(entries[i].wrapper)));
+    let context = cx.b.emit(IrOp.ref_null, new ValTypeStructRef() as ValType, -1, -1);
+    let value = cx.b.emit(IrOp.struct_new, closureVt,
+        cx.b.pushArgList(growable<i32>([func, context])),
+        cx.b.addRef(new IrRefType(closure)));
+    cx.b.br(join, growable<i32>([value]));
+    cx.b.switchTo(next);
+  }
+  cx.b.unreachable();
+  cx.b.switchTo(join);
+  return result;
 }
 
 /**
@@ -875,6 +972,8 @@ export function lowerIntrinsic(cx: LoweringContext, name: String, call: CallExpr
     }
     case 'default_value': lowerDefaultValue(cx, call)
     case 'is_first_class': lowerIsFirstClass(cx, call)
+    case 'function_id': lowerFunctionId(cx, call)
+    case 'function_of_id': lowerFunctionOfId(cx, call)
     case 'release_owned': lowerReleaseOwned(cx, call)
     case 'share_reference': lowerShareReference(cx, call)
     case _: {

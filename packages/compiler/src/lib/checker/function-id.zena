@@ -1,0 +1,157 @@
+import {
+  CallExpression, DeclareFunction, Expression, Identifier, decoratorStringArg
+} from '../ast.zena';
+import {
+  FunctionType, Type, TypeAliasType, typeToString, typesEqual, unwrapAliases
+} from '../types.zena';
+import { DiagnosticCode } from '../diagnostics.zena';
+import { WellKnown, isWellKnown } from '../well-known.zena';
+import { CheckerContext } from './context.zena';
+
+/** The intrinsic behind `functionId` of `zena:worker`. */
+let functionIdIntrinsic = 'function_id';
+
+/** Whether `callee` names a `declare function` with the intrinsic `name`. */
+function namesIntrinsic(ctx: CheckerContext, callee: Expression, name: String): boolean {
+  if (!(callee is Identifier)) { return false; }
+  let declaration = ctx.model.resolve(callee)?.resolveTarget().declaration;
+  if (!(declaration is DeclareFunction)) { return false; }
+  for (let decorator in declaration.decorators) {
+    if (decorator.name == 'intrinsic' && decoratorStringArg(decorator, 0) == name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The rule for `functionId(f)` of `zena:worker`, which gives the number
+ * another instance of the program finds `f` with. `f` has to be the name
+ * of a top-level function (`checkFunctionName`).
+ *
+ * `call` has been checked: its argument has a type, and `result` is
+ * the call's, a `FunctionId<F>`. A call of any other function is left
+ * alone.
+ */
+export function checkFunctionIdCall(ctx: CheckerContext, call: CallExpression,
+    result: Type): void {
+  if (call.args.length != 1 || !namesIntrinsic(ctx, call.callee, functionIdIntrinsic)) {
+    return;
+  }
+  let argument = call.args[0];
+  let type = ctx.model.getNodeType(argument);
+  if (!(type is FunctionType)) {
+    // Not a function: the call's own argument check has reported it.
+    return;
+  }
+  checkFunctionName(ctx, argument, type, functionIdTypeArgument(result), 'functionId takes');
+}
+
+/**
+ * The rule for a function written as the argument for a parameter of
+ * type `FunctionId<F>`: `spawnWorker(echo)`. The name of a top-level
+ * function there stands for the function's id, as `functionId(echo)`
+ * does, and any other function is an error. Only an argument is
+ * converted. A function assigned to a variable of the type, or
+ * returned as one, is a type mismatch like any other.
+ *
+ * `type` is the type checking gave `argument`, and `parameter` the type
+ * of the parameter it is passed for. Returns the type to check against
+ * the parameter: `parameter` when the rule applied, also when it
+ * reported an error, so that the mismatch is not reported twice, and
+ * `type` otherwise.
+ */
+export function functionIdArgument(ctx: CheckerContext, argument: Expression, type: Type,
+    parameter: Type): Type {
+  let wanted = functionIdTypeArgument(parameter);
+  if (wanted == null) { return type; }
+  let functionType = unwrapAliases(type);
+  if (!(functionType is FunctionType)) { return type; }
+  checkFunctionName(ctx, argument, functionType, wanted,
+      `A parameter of type '${typeToString(parameter)}' takes a function id or`);
+  return parameter;
+}
+
+/**
+ * Whether an overload with `parameter` is applicable to an argument of
+ * type `type` by the rule of `functionIdArgument`: a function of type
+ * `F` for a `FunctionId<F>`. Whether the argument is a name is left to
+ * `functionIdArgument`, which checks it against the overload that is
+ * selected.
+ */
+export function functionIdAccepts(type: Type, parameter: Type): boolean {
+  let wanted = functionIdTypeArgument(parameter);
+  if (wanted == null) { return false; }
+  let functionType = unwrapAliases(type);
+  return functionType is FunctionType && typesEqual(functionType, unwrapAliases(wanted));
+}
+
+/**
+ * Checks that `argument`, an expression of the function type `type`, is
+ * the name of a top-level function whose type is `wanted`, and records
+ * the function on the name (`SemanticModel.setFunctionIdReference`).
+ * Reachability gives a recorded function its number, and lowering
+ * puts the number where the name is. It has to be a name because the
+ * number is given where the function is named: the compiler cannot
+ * tell which function a variable holds.
+ *
+ * `what` starts the message for an argument that is not such a name:
+ * "functionId takes".
+ */
+function checkFunctionName(ctx: CheckerContext, argument: Expression, type: FunctionType,
+    wanted: Type | null, what: String): void {
+  if (!(argument is Identifier)) {
+    ctx.error(
+        `${what} the name of a top-level function. The compiler cannot tell which function this expression gives.`,
+        DiagnosticCode.TypeMismatch, argument.loc);
+    return;
+  }
+  let target = ctx.model.resolve(argument)?.resolveTarget();
+  if (target != null && target.declaration is DeclareFunction) {
+    ctx.error(
+        `'${argument.name}' is declared without a body, so it has no function id. Call it from a top-level function and name that one.`,
+        DiagnosticCode.TypeMismatch, argument.loc);
+    return;
+  }
+  if (target == null || !target.isFunctionBinding || target.isMutable) {
+    ctx.error(
+        `${what} the name of a top-level function. '${argument.name}' is a variable, and the compiler cannot tell which function it holds.`,
+        DiagnosticCode.TypeMismatch, argument.loc);
+    return;
+  }
+  // The declared type: the call's inference may have given the name's
+  // node an instantiation.
+  let declared = ctx.model.getBindingType(target);
+  let typeParameters = if (declared is FunctionType) declared.typeParameters else type.typeParameters;
+  if (typeParameters != null && typeParameters.length > 0) {
+    ctx.error(`The generic function '${argument.name}' has no function id.`,
+        DiagnosticCode.TypeMismatch, argument.loc);
+    return;
+  }
+  // `functionOf` finds the function among those of type `F`, so `F`
+  // has to be the function's own type and not a type it is assignable
+  // to.
+  let wantedFunction = if (wanted != null) unwrapAliases(wanted) else null;
+  if (wantedFunction is FunctionType && !typesEqual(type, wantedFunction)) {
+    ctx.error(
+        `'${argument.name}' has the type '${typeToString(type)}', and a function id of the type '${typeToString(wantedFunction)}' is asked for. The two have to be the same type.`,
+        DiagnosticCode.TypeMismatch, argument.loc);
+    return;
+  }
+  ctx.model.setFunctionIdReference(argument, type);
+}
+
+/**
+ * The `F` of a `FunctionId<F>` of `zena:worker`, or null when `type` is
+ * not one. Type-argument inference reads a function argument against
+ * it, as the function will be checked.
+ */
+export function functionIdTypeArgument(type: Type): Type | null {
+  if (!(type is TypeAliasType) ||
+      !isWellKnown(WellKnown.FunctionIdAlias, type.name, type.declaringModule)) {
+    return null;
+  }
+  let args = type.typeArguments;
+  if (args == null || args.length != 1) { return null; }
+  return args[0];
+}

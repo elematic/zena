@@ -1,0 +1,53 @@
+import {suite, test} from 'zena:test';
+import {equal} from 'zena:assert';
+// `functionIdFromNumber` is private to zena:worker, so this test imports
+// its file by path. That gives the test its own copy of the file, with
+// its own `FunctionId` type.
+import {
+  FunctionId,
+  functionId,
+  functionIdFromNumber,
+  functionOf,
+} from '../../zena/worker/function-id.zena';
+
+type Unary = (n: i32) => i32;
+type Speak = (text: String) => String;
+
+function double(n: i32) {
+  return n * 2;
+}
+
+function negate(n: i32) {
+  return 0 - n;
+}
+
+function shout(text: String): String {
+  return text + '!';
+}
+
+/** What an instance does with a number another instance sent it. */
+function received<F>(number: i32): F {
+  return functionOf(functionIdFromNumber<F>(number));
+}
+
+export let tests = suite('zena:worker function ids', () => {
+  test('a number gives back the function it was the id of', () => {
+    let doubleNumber = functionId(double) as i32;
+    let negateNumber = functionId(negate) as i32;
+    let shoutNumber = functionId(shout) as i32;
+
+    equal(received<Unary>(doubleNumber)(21), 42);
+    equal(received<Unary>(negateNumber)(21), -21);
+    equal(received<Speak>(shoutNumber)('hey'), 'hey!');
+  });
+
+  test('each function has its own number', () => {
+    let doubleNumber = functionId(double) as i32;
+    let negateNumber = functionId(negate) as i32;
+    let shoutNumber = functionId(shout) as i32;
+
+    equal(doubleNumber == negateNumber, false);
+    equal(doubleNumber == shoutNumber, false);
+    equal(functionId(double) as i32, doubleNumber);
+  });
+});
