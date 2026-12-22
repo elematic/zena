@@ -1,0 +1,190 @@
+// @mode: run
+// @result: 16383
+
+// `===` between two values held as `anyref` compares the objects when
+// one or both came from a variable of an interface type. A value of an
+// interface type is the instance paired with a vtable, and two
+// variables of the type hold two pairs for one instance.
+//
+// The shapes come out of an array that holds two classes, at an index
+// the loop counts, so that the compiler cannot tell which class a
+// value has and replace the interface value with the instance.
+
+import {div} from 'zena:math';
+
+interface Shape {
+  area(): i32;
+}
+
+interface Named {
+  name(): String;
+}
+
+class Circle implements Shape, Named {
+  area(): i32 {
+    return 3;
+  }
+
+  name(): String {
+    return 'circle';
+  }
+}
+
+class Square implements Shape, Named {
+  area(): i32 {
+    return 4;
+  }
+
+  name(): String {
+    return 'square';
+  }
+}
+
+function same(a: anyref, b: anyref): boolean {
+  return a === b;
+}
+
+function different(a: anyref | null, b: anyref | null): boolean {
+  return a !== b;
+}
+
+function sameShape(a: anyref, b: Shape): boolean {
+  return a === b;
+}
+
+function sameAny<T>(a: T, b: T): boolean {
+  return a === b;
+}
+
+function sameEither(a: Shape | Named, b: anyref): boolean {
+  return a === b;
+}
+
+class Holder {
+  held: anyref;
+
+  new(this.held);
+
+  holds(other: anyref): boolean {
+    return this.held === other;
+  }
+}
+
+class Slot<T> {
+  value: T;
+
+  new(this.value);
+
+  holds(other: T): boolean {
+    return this.value === other;
+  }
+}
+
+export function main(): i32 {
+  let circle = new Circle();
+  let square = new Square();
+  let shapes = new FixedArray<Shape>(4, circle);
+  shapes[1] = square;
+  shapes[2] = circle;
+  shapes[3] = square;
+  let named = new FixedArray<Named>(2, circle);
+  named[1] = square;
+  let objects = new FixedArray<anyref>(2, circle);
+  objects[1] = square;
+
+  var result = 0;
+  var areas = 0;
+  var matches = 0;
+  for (let i in 0..2) {
+    let shape = shapes[i];
+    let again = shapes[i + 2];
+    let other = shapes[1 - i];
+    let object = objects[i];
+    areas += shape.area() + again.area() * 10;
+    // Two interface values for one instance.
+    if (same(shape, again)) {
+      matches += 1;
+    }
+    // An interface value and the instance.
+    if (same(shape, object) && same(object, shape)) {
+      matches += 10;
+    }
+    // Interface values for two instances.
+    if (!same(shape, other) && !same(object, other)) {
+      matches += 100;
+    }
+    // One instance through two interfaces.
+    if (same(shape, named[i]) && !same(shape, named[1 - i])) {
+      matches += 1000;
+    }
+    // An `anyref` and an interface value in one comparison.
+    if (sameShape(object, shape) && !sameShape(object, other)) {
+      matches += 10000;
+    }
+    // Interface values that can be null.
+    let maybe: Shape | null = if (i == 0) shape else null;
+    if (different(maybe, object) == (i == 1) && different(maybe, null) == (i == 0)) {
+      matches += 100000;
+    }
+    // A type parameter that stands for `anyref`.
+    if (sameAny<anyref>(shape, again) && !sameAny<anyref>(shape, other)) {
+      matches += 1000000;
+    }
+  }
+  if (areas == 77) {
+    result += 1;
+  }
+  if (matches % 10 == 2) {
+    result += 2;
+  }
+  if (div(matches, 10) % 10 == 2) {
+    result += 4;
+  }
+  if (div(matches, 100) % 10 == 2) {
+    result += 8;
+  }
+  if (div(matches, 1000) % 10 == 2) {
+    result += 16;
+  }
+  if (div(matches, 10000) % 10 == 2) {
+    result += 32;
+  }
+  if (div(matches, 100000) % 10 == 2) {
+    result += 64;
+  }
+  if (div(matches, 1000000) % 10 == 2) {
+    result += 128;
+  }
+  // The values still work as their interfaces afterwards.
+  if (shapes[1].area() == 4 && named[0].name() == 'circle') {
+    result += 256;
+  }
+  // An `anyref` that holds an interface value can be cast back.
+  let held: anyref = shapes[1];
+  if (held is Shape && (held as Shape).area() == 4 && held is Square) {
+    result += 512;
+  }
+  // The same function at an interface and at two classes.
+  if (sameAny<Shape>(shapes[0], shapes[2]) && !sameAny<Shape>(shapes[0], shapes[1]) &&
+      sameAny<Circle>(circle, circle) && !sameAny<Square>(square, new Square())) {
+    result += 1024;
+  }
+  // A union of two interfaces holds a value of either.
+  let either: Shape | Named = named[1];
+  if (sameEither(either, shapes[1]) && sameEither(either, square) &&
+      !sameEither(either, shapes[0])) {
+    result += 2048;
+  }
+  // The compare in a method, and in a method of a generic class.
+  let holder = new Holder(shapes[1]);
+  if (holder.holds(named[1]) && holder.holds(square) && !holder.holds(shapes[0])) {
+    result += 4096;
+  }
+  let slot = new Slot<anyref>(named[0]);
+  let shapeSlot = new Slot<Shape>(shapes[0]);
+  if (slot.holds(shapes[0]) && slot.holds(circle) && !slot.holds(shapes[1]) &&
+      shapeSlot.holds(shapes[2]) && !shapeSlot.holds(shapes[1])) {
+    result += 8192;
+  }
+  return result;
+}

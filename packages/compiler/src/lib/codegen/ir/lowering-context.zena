@@ -1549,6 +1549,65 @@ export final class LoweringContext {
         this.b.addRef(new IrRefField(owner, '<typeinfo>')));
   }
 
+  /**
+   * `left === right` for `eqref` operands, where one marked open can be
+   * a fat pointer of any interface (`holdsAnyInterfaceValue`). The
+   * same reference is the same object. Two different references are
+   * compared again with the instance in place of each open operand
+   * that is a fat pointer, since two fat pointers, or a fat pointer and
+   * the instance, can be one object.
+   *
+   * `FatPtrBase` is an open type, so wasmtime answers the test against
+   * it with the `is_subtype` libcall (docs/design/struct-finality.md):
+   * only a compare of two different references pays it, once for each
+   * open operand.
+   */
+  identityThroughFatPointers(left: i32, leftOpen: boolean, right: i32,
+      rightOpen: boolean): i32 {
+    let i32vt = new ValTypeI32() as ValType;
+    if (this.wasm.fatPointerBaseStruct == null) {
+      return this.b.binary(IrOp.ref_eq, i32vt, left, right);
+    }
+    let merge = this.b.newBlock();
+    let result = this.b.blockParam(merge, i32vt);
+    let one = this.b.constI32(1, i32vt);
+    let same = this.b.binary(IrOp.ref_eq, i32vt, left, right);
+    let unwrap = this.b.newBlock();
+    this.b.brIf(same, merge, oneValue(one), unwrap, noValues());
+    this.b.switchTo(unwrap);
+    let leftInstance = if (leftOpen) this.#instanceOfAnyFatPointer(left) else left;
+    let rightInstance = if (rightOpen) this.#instanceOfAnyFatPointer(right) else right;
+    this.b.br(merge, oneValue(
+        this.b.binary(IrOp.ref_eq, i32vt, leftInstance, rightInstance)));
+    this.b.switchTo(merge);
+    return result;
+  }
+
+  /**
+   * The instance inside `value` when it is a fat pointer of some
+   * interface, and `value` itself when it is anything else, null
+   * included. Both are `eqref`s.
+   */
+  #instanceOfAnyFatPointer(value: i32): i32 {
+    let base = this.wasm.fatPointerBaseStruct as WasmStruct;
+    let i32vt = new ValTypeI32() as ValType;
+    let eqVt = new ValTypeEqRef() as ValType;
+    let baseVt = new ValTypeRef(base) as ValType;
+    let merge = this.b.newBlock();
+    let result = this.b.blockParam(merge, eqVt);
+    let isFat = this.b.emit(IrOp.ref_test, i32vt, value, this.b.internType(baseVt));
+    let unwrap = this.b.newBlock();
+    this.b.brIf(isFat, unwrap, noValues(), merge, oneValue(value));
+    this.b.switchTo(unwrap);
+    let fat = this.b.emit(IrOp.ref_cast, baseVt, value, this.b.internType(baseVt));
+    let inner = this.b.emit(IrOp.struct_get, new ValTypeAnyRef(), fat,
+        this.b.addRef(new IrRefField(base, 'instance')));
+    this.b.br(merge, oneValue(
+        this.b.emit(IrOp.ref_cast, eqVt, inner, this.b.internType(eqVt))));
+    this.b.switchTo(merge);
+    return result;
+  }
+
   fatPointerInstance(fatPtr: WasmStruct, value: i32): i32 {
     let fatVt = new ValTypeRef(fatPtr) as ValType;
     var v = value;

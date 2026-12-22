@@ -38,7 +38,7 @@ import {
 } from '../wasm.zena';
 import { SymbolId, Symbol, noSymbolId } from '../../scope/symbol.zena';
 import {
-  getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, functionIdWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeTuple, pendingNoneTuple, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases, setStringClassSpecializationKey,
+  getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, functionIdWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeTuple, pendingNoneTuple, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases, setStringClassSpecializationKey, holdsAnyInterfaceValue,
 } from '../codegen-utils.zena';
 import {
   allClassMembers, typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, recordsShareLayout, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf, boxedTupleUnionLayout, isTupleOrTupleUnion, unwrapExtensionForEq, unwrapExtensionType,
@@ -753,8 +753,10 @@ function isInstantiationSite(n: Node, model: SemanticModel): boolean {
       n is SuperInitializer) {
     return true;
   } else if (n is BinaryExpression) {
-    // Only an equality has operands to note (noteEqualityUse).
-    if (n.operator == "==" || n.operator == "!=") {
+    // Only an equality or an identity compare has operands to note
+    // (noteEqualityUse).
+    if (n.operator == "==" || n.operator == "!=" ||
+        n.operator == "===" || n.operator == "!==") {
       return true;
     }
   } else if (n is UnaryExpression) {
@@ -1052,9 +1054,19 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
    */
   noteEqualityUse(bin: BinaryExpression, model: SemanticModel,
       resolveType: (t: Type) => Type): void {
-    if (bin.operator != "==" && bin.operator != "!=") { return; }
     let lt = model.getNodeType(bin.left);
     let rt = model.getNodeType(bin.right);
+    if (bin.operator == "===" || bin.operator == "!==") {
+      // An operand that can hold a fat pointer of any interface is
+      // unwrapped through `FatPtrBase` (#layoutTypeTests), which exists
+      // only when some compare has one.
+      if ((lt != null && this.#holdsAnyInterfaceValue(resolveType(lt))) ||
+          (rt != null && this.#holdsAnyInterfaceValue(resolveType(rt)))) {
+        this.pass.wasm.identityOpenSite = true;
+      }
+      return;
+    }
+    if (bin.operator != "==" && bin.operator != "!=") { return; }
     let rawLt = if (lt != null) resolveType(lt) else null;
     let rawRt = if (rt != null) resolveType(rt) else null;
     let eqLt = if (rawLt != null) unwrapExtensionForEq(this.pass.wasm, rawLt) else null;
@@ -1088,6 +1100,10 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       let rtUnwrapped = unwrapExtensionType(this.pass.wasm, rawRt);
       this.noteValueEquality(eqLt, rtUnwrapped, model);
     }
+  }
+
+  #holdsAnyInterfaceValue(t: Type): boolean {
+    return holdsAnyInterfaceValue(unwrapExtensionType(this.pass.wasm, baseType(t)));
   }
 
   /**

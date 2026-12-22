@@ -3001,6 +3001,33 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
   }
 
   /**
+   * Makes `FatPtrBase` the supertype of every interface fat pointer
+   * struct, so that one cast unwraps a fat pointer of any interface:
+   * for an interface test (#layoutTypeTests) and for a `===` whose
+   * operand can hold one (`WasmModule.identityOpenSite`). A program
+   * with no interface has no fat pointer to unwrap, and gets no base.
+   */
+  #layoutFatPointerBase(): void {
+    let wasm = this.wasm;
+    if (wasm.interfaceStructs.size == 0) {
+      return;
+    }
+    this.currentReachable = true;
+    let fatBase = new WasmStruct("FatPtrBase", growable<WasmField>([
+      new WasmField("instance", new ValTypeAnyRef(), false),
+    ]));
+    wasm.types.push(fatBase);
+    wasm.fatPointerBaseStruct = fatBase;
+    for (let pair in wasm.interfaceStructs) {
+      let st = pair.value;
+      if (st.superStruct == null) {
+        st.superStruct = fatBase;
+      }
+    }
+    this.markTypeReached(fatBase);
+  }
+
+  /**
    * Lays out what answers the interface type tests, once discovery
    * and slot pruning have settled (docs/design/interface-type-tests.md):
    *
@@ -3027,6 +3054,11 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
   #layoutTypeTests(): void {
     let wasm = this.wasm;
     if (wasm.typeTestSlotInterfaces.length == 0) {
+      // No interface is tested. A `===` with an operand that can hold
+      // a fat pointer of any interface still unwraps it.
+      if (wasm.identityOpenSite) {
+        this.#layoutFatPointerBase();
+      }
       return;
     }
     let model = this.program.units[0].model;
@@ -3035,19 +3067,8 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     // A chained test on an operand that can hold a fat pointer of any
     // interface unwraps it through `FatPtrBase` on its miss path, so
     // the base exists whenever such an operand does, slots or not.
-    if (wasm.typeTestOpenSite) {
-      let fatBase = new WasmStruct("FatPtrBase", growable<WasmField>([
-        new WasmField("instance", new ValTypeAnyRef(), false),
-      ]));
-      wasm.types.push(fatBase);
-      wasm.fatPointerBaseStruct = fatBase;
-      for (let pair in wasm.interfaceStructs) {
-        let st = pair.value;
-        if (st.superStruct == null) {
-          st.superStruct = fatBase;
-        }
-      }
-      this.markTypeReached(fatBase);
+    if (wasm.typeTestOpenSite || wasm.identityOpenSite) {
+      this.#layoutFatPointerBase();
     }
 
     // An interface with few candidate pairs is tested by a chain of
