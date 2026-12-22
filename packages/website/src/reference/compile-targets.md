@@ -103,7 +103,10 @@ Emits a portable WebAssembly Component. Enables `component` and `wasi`.
   synthesized runtime memory core module (`cabi_realloc`) as the component's
   first core module for Canonical ABI lowering and lifting.
 - **WIT worlds**: Without `--wit`, synthesizes a world from the WASI 0.3
-  interfaces the program reaches and exports `main` (if present). With `--wit`
+  interfaces the program reaches and exports `main` (if present) and the entry
+  library's other exported functions. An exported `async` function is exported
+  as an `async func` when its parameters and the `T` of its `Future<T>` are
+  written as numbers, `boolean`, `String` or (for `T`) `void`. With `--wit`
   (and optional `--world`), validates exports and imports against the specified
   WIT world. `--wit` takes a `.wit` file or a directory of them. A
   directory's `deps/` directory holds the packages the world refers to, each

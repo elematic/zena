@@ -383,6 +383,37 @@ export let tests = suite('Component emission', () => {
       'the typed task.return canon entry is missing');
   });
 
+  test('an async export beside main lifts at its own signature, with no world',
+      async (ctx) => {
+    // No WIT is declared, so each export's lifted type comes from the
+    // function: `add` is `async func(a: s32, b: s32) -> s32`. The
+    // wrapper beside the entry declares a `task.return` per export at
+    // its result type, and the component lifts an adapter around the
+    // wrapper's function with the callback, as it does for `main`.
+    let bytes = await compileFor(`${fixtures}/async-exports.zena`, 'component');
+    let componentExports = sectionPayload(bytes, 11);
+    isTrue(containsName(componentExports, 'add') &&
+        containsName(componentExports, 'shout') &&
+        containsName(componentExports, 'settle') &&
+        containsName(componentExports, 'main'),
+      'the component does not export main, add, shout and settle');
+    isTrue(containsName(bytes, 'task.return#add') &&
+        containsName(bytes, 'task.return#shout'),
+      'the typed task.returns for add and shout are not imported');
+    isTrue(!containsName(bytes, 'task.return#settle'),
+      'an export that returns nothing declared a typed task.return');
+    // async (0x43), two parameters named `a` and `b` of s32 (0x7a),
+    // one result, s32.
+    let addType = [0x43, 0x02, 0x01, 0x61, 0x7a, 0x01, 0x62, 0x7a, 0x00, 0x7a];
+    isTrue(containsBytes(bytes, addType),
+      'add is not lifted as `async func(a: s32, b: s32) -> s32`');
+    // `shout` takes and returns a string (0x73), and `times` is s32.
+    let shoutType = [0x43, 0x02, 0x04, 0x74, 0x65, 0x78, 0x74, 0x73,
+        0x05, 0x74, 0x69, 0x6d, 0x65, 0x73, 0x7a, 0x00, 0x73];
+    isTrue(containsBytes(bytes, shoutType),
+      'shout is not lifted as `async func(text: string, times: s32) -> string`');
+  });
+
   test('a declared world\'s async exports lift through wrappers typed ' +
       'by the WIT', async (ctx) => {
     // Each async function export of the world gets a `<name>_export`

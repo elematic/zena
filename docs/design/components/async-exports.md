@@ -258,6 +258,36 @@ of the three are already answered:
   default operating condition, not an edge case, which is why Part 2
   is load-bearing.
 
+### Async exports with no declared world
+
+A program built without `--wit` can export async functions too:
+
+```zena
+export async function add(a: i32, b: i32): Future<i32> {
+  await sleep(milliseconds(1));
+  return a + b;
+}
+```
+
+The component exports `add: async func(a: s32, b: s32) -> s32`. The
+type comes from the function, since there is no WIT to take it from.
+The mechanism is the one a declared world's exports use. The wrapper
+the compiler writes beside the entry (`component-entry.zena`) gets a
+function `add_export_signature`, which takes the flat core parameters,
+calls `add` and hands its future to `finishTask` with a `task.return`
+declared at the result's type. `prepareAsyncExports` builds the adapter
+the component lifts around it. The suffix differs from a world's
+`_export` so that `buildComponentShape` knows to read the type from the
+function (`ComponentAsyncExport.implementation`).
+
+The wrapper is written from the entry's syntax, before anything is
+checked, so it covers the signatures it can read without the checker:
+each parameter and the `T` of `Future<T>` written as a flat scalar or
+`String` (or `void`, for `T`), with at most sixteen flat core
+parameters. An async export written any other way (an alias of `i32`,
+an inferred return type) is a build error that says so. Richer types
+need a declared world.
+
 ## Part 3: What this unlocks beyond http
 
 An exported interface with rich types is the missing half of

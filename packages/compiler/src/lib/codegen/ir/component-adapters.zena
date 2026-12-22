@@ -70,7 +70,8 @@ import { componentTypeOf, declaredTypeOf } from '../component-shape.zena';
 import { ClassType, Type, VoidType } from '../../types.zena';
 import {
   isComponentEntryPath, componentEntryRunName, componentExportSuffix,
-  componentSyncExportSuffix, componentExportNameOf
+  componentSignatureExportSuffix, componentSyncExportSuffix,
+  componentExportNameOf
 } from '../../component-entry.zena';
 import { growable } from 'zena:core';
 
@@ -328,7 +329,8 @@ function entryWrapperRun(wasm: WasmModule): WasmFunction | null {
 
 /**
  * One adapter per async export the entry wrapper implements. The
- * wrapper's `<name>_export` function takes the export's flattened
+ * wrapper's `<name>_export` function (`<name>_export_signature` in a
+ * program with no declared world) takes the export's flattened
  * core parameters and returns nothing: it starts the program's
  * function and hands the driver the typed return. The adapter around
  * it is what the component lifts, with the callback: begin a task,
@@ -351,7 +353,12 @@ function prepareAsyncExports(
     for (let stmt in unit.ast.body) {
       if (stmt is FunctionDeclaration) {
         let name = stmt.name.name;
-        if (!name.endsWith(componentExportSuffix)) { continue; }
+        // Typed by the program's own function, for a program with no
+        // declared world, or by the world's WIT.
+        let bySignature = name.endsWith(componentSignatureExportSuffix);
+        if (!bySignature && !name.endsWith(componentExportSuffix)) {
+          continue;
+        }
         let found = wasm.getUnitFunc(unit.ast.path, name);
         if (found == null) {
           throw new Error('The entry wrapper declares ' + name +
@@ -359,8 +366,22 @@ function prepareAsyncExports(
         }
         let target = found as WasmFunction;
         pass.markFunctionReached(target);
-        let exportName = componentExportNameOf(name.sliceBytes(0,
-            name.length - componentExportSuffix.length));
+        let suffix = if (bySignature) {
+          componentSignatureExportSuffix
+        } else {
+          componentExportSuffix
+        };
+        let base = name.sliceBytes(0, name.length - suffix.length);
+        let exportName = componentExportNameOf(base);
+        var implementation: WasmFunction | null = null;
+        if (bySignature) {
+          let key = base as ExportKey;
+          if (!wasm.exportMap.has(key)) {
+            throw new Error('The entry wrapper declares ' + name +
+                ' and the program exports no function ' + base + '.');
+          }
+          implementation = wasm.exportMap[key];
+        }
         let sig = wasm.getSignature(target.signature.params, i32Results());
         let adapter = new WasmFunction(sig, null, target.model);
         adapter.name = name + '$componentRun';
@@ -387,7 +408,7 @@ function prepareAsyncExports(
         b.ret(code);
         entryBodies[adapter.uid] = b.finish();
         wasm.componentAsyncExports.push(
-            new ComponentAsyncExport(exportName, adapter));
+            new ComponentAsyncExport(exportName, adapter, implementation));
       }
     }
   }
@@ -532,6 +553,15 @@ export function prepareComponentExports(
       if (s.exportName == toKebabName(coreName)) { bySyncWrapper = true; }
     }
     if (bySyncWrapper) {
+      continue;
+    }
+    // An async export's strings are the entry wrapper's to move: the
+    // component lifts its adapter.
+    var byAsyncWrapper = false;
+    for (let a in wasm.componentAsyncExports) {
+      if (a.exportName == toKebabName(coreName)) { byAsyncWrapper = true; }
+    }
+    if (byAsyncWrapper) {
       continue;
     }
     let declared = declaredTypeOf(f, 'export');
