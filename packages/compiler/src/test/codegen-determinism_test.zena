@@ -30,7 +30,7 @@
 import { suite, test, TestContext } from 'zena:test';
 import { isTrue } from 'zena:assert';
 import {
-  Compiler, createCompiler, checkCompilation
+  Compiler, ProgramCheckResult, createCompiler, checkCompilation
 } from '../lib/compiler.zena';
 import { loadWorkspace } from '../lib/package-manifest.zena';
 import { DiagnosticSeverity } from '../lib/diagnostics.zena';
@@ -48,9 +48,18 @@ async function newCompiler() {
 
 /** Compiles to wasm with a fresh compiler, throwing on any check error. */
 async function compileFresh(path: String) {
-  let c = await newCompiler();
+  let (bytes, _) = await compileWith(await newCompiler(), path, null);
+  return bytes;
+}
+
+/**
+ * Compiles to wasm with `c`, which may have compiled other programs, as
+ * `CompileSession` does: `previous` is the check of the program before
+ * this one. Returns the module and this program's check.
+ */
+async function compileWith(c: Compiler, path: String, previous: ProgramCheckResult | null) {
   let result = await c.compile({entry: path, target: 'core'});
-  let checked = checkCompilation(result);
+  let checked = checkCompilation(result, previous);
   for (let diag in checked.diagnostics) {
     if (diag.severity == DiagnosticSeverity.Error) {
       throw new Error(`${path}: ${diag.message}`);
@@ -67,9 +76,10 @@ async function compileFresh(path: String) {
       if (file.ast.path == entryAst.path) { entryUnit = unit; }
     }
   }
-  return new BinaryGenerator('core', false)
+  let bytes = new BinaryGenerator('core', false)
     .generate(new Program(units, entryUnit))
     .toByteArray();
+  return (bytes, checked);
 }
 
 /** Index of the first differing byte, or -1 when the two are equal. */
@@ -89,6 +99,14 @@ function firstDiff(a: ByteArray, b: ByteArray): i32 {
  * both symptoms showed.
  */
 let target = 'tests/language/execution/arrays/extension_class.zena';
+
+/**
+ * Two programs for one compiler, in this order. The second uses part of
+ * the standard library the first uses and part it does not, so the
+ * compiler the first leaves has checked some of what the second needs.
+ */
+let sharedFirst = 'packages/compiler/test-files/console-log-and-return.zena';
+let sharedSecond = 'packages/compiler/test-files/shared-compiler-second.zena';
 
 /**
  * How many times to compile it. Every compile leaves the process with
@@ -117,5 +135,21 @@ export let tests = suite('Codegen determinism', () => {
       `${target} is ${first.length} bytes on compile 1, and differs on ` +
       `${differing.length} of the ${repeats - 1} compiles that follow it ` +
       `in the same process`);
+  });
+
+  test('emits the same module after its compiler compiled another program', async (ctx) => {
+    let alone = await compileFresh(sharedSecond);
+    // One compiler for both, as a `CompileSession` keeps. The first
+    // compile loads part of the standard library, so the second one's
+    // symbols and nodes get other ids than they get in a compiler of
+    // their own. A hash container keyed by an id, or by a class key,
+    // which has one in it, then iterates in another order, and that
+    // order must not reach the bytes.
+    let shared = await newCompiler();
+    let (_, checkedFirst) = await compileWith(shared, sharedFirst, null);
+    let (after, _) = await compileWith(shared, sharedSecond, checkedFirst);
+    isTrue(firstDiff(alone, after) < 0,
+      `${sharedSecond} is not the same module compiled alone and ` +
+      `compiled after ${sharedFirst} with the same compiler`);
   });
 });

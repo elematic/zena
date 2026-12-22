@@ -454,6 +454,22 @@ of repeat compiles to do so — divergence is not monotonic in batch
 position, so a two-compile version of that test passed with the bug
 fully present.
 
+Symbol and node ids are state of the same kind. A compiler numbers
+symbols and nodes as it loads libraries, so a program compiled after
+another one gets other ids than it gets in a compiler of its own. A
+hash container keyed by an id, or by a class key, which has a symbol id
+in it, then iterates in another order. Reachability registered a
+library's classes, rooted the type section and queued a body's
+referenced symbols in those orders, and 103 of 183 language tests were
+a different module in a batch than alone. So a container that is keyed
+that way and iterated is insertion-ordered (`new Map<K, V>.ordered()`):
+the semantic model's declaration maps, the sets of a
+`SymbolDependencies`, and the maps of `WasmModule` and reachability
+that are keyed by class, interface, closure or method. A container that
+is only looked up stays a plain hash map. The second test in
+`codegen-determinism_test.zena` compiles a program alone and after
+another program on the same compiler.
+
 **Discovery has no allow-list.** A test runs because the file exists.
 The only way to hold one back is an explicit directive in the file:
 

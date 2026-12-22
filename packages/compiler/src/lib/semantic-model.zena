@@ -1975,17 +1975,18 @@ export final class SemanticModel {
   #declaredEnums = new Array<SymbolId>();
   #declaredGlobals = new Array<SymbolId>();
 
-  #classDeclarations = new Map<SymbolId, ClassDeclaration>();
-  #interfaceDeclarations = new Map<SymbolId, InterfaceDeclaration>();
-  #mixinDeclarations = new Map<SymbolId, MixinDeclaration>();
-  #enumDeclarations = new Map<SymbolId, EnumDeclaration>();
-  // Ordered, and in declaration order: reachability roots a module's
-  // exports by iterating this, and the order decides function indices
-  // in the emitted module. Keyed by symbol id in a hash map, the order
-  // followed the ids' hash buckets, which shift whenever a module
-  // loaded ahead of this one gains or loses a symbol — so two targets
-  // whose preludes differ in size emitted the same program with its
-  // functions permuted.
+  // Ordered, and in declaration order, all five: reachability registers
+  // a module's classes and interfaces and roots its exports by iterating
+  // them, and the order decides type and function indices in the emitted
+  // module. Keyed by symbol id in a hash map, the order followed the
+  // ids' hash buckets, which shift whenever a module loaded ahead of
+  // this one gains or loses a symbol — so two targets whose preludes
+  // differ in size emitted the same program with its functions permuted,
+  // and so did a compiler that had compiled another program first.
+  #classDeclarations = new Map<SymbolId, ClassDeclaration>.ordered();
+  #interfaceDeclarations = new Map<SymbolId, InterfaceDeclaration>.ordered();
+  #mixinDeclarations = new Map<SymbolId, MixinDeclaration>.ordered();
+  #enumDeclarations = new Map<SymbolId, EnumDeclaration>.ordered();
   #globalDeclarations = new Map<SymbolId, Node>.ordered();
   #globalDeclarationOverloads = new Map<SymbolId, GrowableArray<Node>>();
 
@@ -2177,10 +2178,17 @@ export final class OrderedTypeSet with IterableUtils<Type> implements Iterable<T
   }
 }
 
+/**
+ * What a body uses, for reachability to follow. Its sets are
+ * insertion-ordered: reachability queues what it finds in them as it
+ * iterates, and their keys are symbol ids, or strings with symbol ids
+ * in them, which a compiler that has compiled another program hands
+ * out differently (see `OrderedTypeSet`).
+ */
 export final class SymbolDependencies {
-  referencedSymbols = new Set<SymbolId>();
-  referencedClassMethods = new Set<String>(); // Format: ClassSymbolId.methodName
-  usedInterfaceAdaptations = new Set<String>(); // Format: ClassSymbolId::InterfaceSymbolId
+  referencedSymbols = new Set<SymbolId>.ordered();
+  referencedClassMethods = new Set<String>.ordered(); // Format: ClassSymbolId.methodName
+  usedInterfaceAdaptations = new Set<String>.ordered(); // Format: ClassSymbolId::InterfaceSymbolId
   referencedTypes = new OrderedTypeSet();
   closures = new Array<ClosureDependency>();
   functionAdaptations = new Array<FunctionAdaptationDependency>();
@@ -2219,7 +2227,7 @@ export final class SymbolDependencies {
    * the handler observes assignments the body completed before it
    * threw (see `analysis/capture.zena`).
    */
-  tryMutatedSymbols = new Set<SymbolId>();
+  tryMutatedSymbols = new Set<SymbolId>.ordered();
 
 
 }
