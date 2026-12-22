@@ -1,6 +1,8 @@
 // What a worker and a message cost (docs/design/concurrency.md, stage 1):
 // the time to start a worker, the time for a message to go to a worker
-// and come back, and how many bytes a second a channel carries.
+// and come back, and how many bytes a second a channel carries: as a
+// byte array, as numbers each side writes into linear memory and reads
+// from it, and as bytes that are in linear memory already.
 //
 //   ./target/release/zena run examples/workers/echo.zena
 import {Future} from 'zena:async';
@@ -9,6 +11,8 @@ import {Instant, monotonic} from 'zena:time';
 import {
   ByteReceiver,
   ByteSender,
+  MessageReader,
+  MessageWriter,
   spawnWorker,
 } from 'zena:worker';
 
@@ -63,6 +67,100 @@ async function measureRoundTrip(size: i32, count: i32): Future<void> {
   );
 }
 
+/** Sends back the numbers of each message it gets, as a new message. */
+async function echoNumbers(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  using reader = new MessageReader();
+  using writer = new MessageWriter();
+  while (await input.receiveMessage(reader)) {
+    writer.clear();
+    while (reader.remaining > 0) {
+      writer.writeF64(reader.readF64());
+    }
+    await output.sendMessage(writer);
+  }
+}
+
+/**
+ * The round trip of `count` numbers that each side writes into linear
+ * memory and reads from it, which is how a typed message crosses. The
+ * time includes writing and reading every number on both sides.
+ */
+async function measureNumbers(numbers: i32, count: i32): Future<void> {
+  let worker = spawnWorker(echoNumbers);
+  using reader = new MessageReader();
+  using writer = new MessageWriter();
+  let roundTrip = async () => {
+    writer.clear();
+    for (let i in 0..numbers) {
+      writer.writeF64(i as f64);
+    }
+    await worker.sendMessage(writer);
+    await worker.receiveMessage(reader);
+    var sum = 0.0;
+    while (reader.remaining > 0) {
+      sum += reader.readF64();
+    }
+    return sum;
+  };
+  await roundTrip();
+  let start = monotonic();
+  var total = 0.0;
+  for (let i in 0..count) {
+    total += await roundTrip();
+  }
+  let each = microsecondsSince(start) / (count as f64);
+  let size = numbers * 8;
+  let megabytesPerSecond = (size as f64) * 2.0 / each;
+  let expected = (numbers as f64) * ((numbers - 1) as f64) / 2.0 * (count as f64);
+  if (total != expected) {
+    throw new Error(`the numbers changed on the way: ${total}, not ${expected}`);
+  }
+  console.log(
+    `${numbers} numbers (${size} bytes) written, there and back, and read: `
+      + `${each} us, ${megabytesPerSecond} MB/s`
+  );
+}
+
+/** Answers each message with one of the same length, which it wrote once. */
+async function answerInKind(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  using reader = new MessageReader();
+  using writer = new MessageWriter();
+  while (await input.receiveMessage(reader)) {
+    while (writer.length < reader.remaining) {
+      writer.writeF64(0.0);
+    }
+    await output.sendMessage(writer);
+  }
+}
+
+/**
+ * The round trip of a message that is in linear memory already and
+ * that nobody reads: what the channel itself costs for `numbers`
+ * numbers, without writing or reading them.
+ */
+async function measureCrossing(numbers: i32, count: i32): Future<void> {
+  let worker = spawnWorker(answerInKind);
+  using reader = new MessageReader();
+  using writer = new MessageWriter();
+  for (let i in 0..numbers) {
+    writer.writeF64(i as f64);
+  }
+  await worker.sendMessage(writer);
+  await worker.receiveMessage(reader);
+  let start = monotonic();
+  for (let i in 0..count) {
+    await worker.sendMessage(writer);
+    await worker.receiveMessage(reader);
+  }
+  let each = microsecondsSince(start) / (count as f64);
+  let size = numbers * 8;
+  let megabytesPerSecond = (size as f64) * 2.0 / each;
+  console.log(
+    `${size} bytes of linear memory there and back, unread: ${each} us, `
+      + `${megabytesPerSecond} MB/s`
+  );
+}
+
 export async function main(): Future<i32> {
   await measureStart();
   await measureRoundTrip(0, 20000);
@@ -70,5 +168,11 @@ export async function main(): Future<i32> {
   await measureRoundTrip(4096, 5000);
   await measureRoundTrip(65536, 1000);
   await measureRoundTrip(1048576, 100);
+  await measureNumbers(512, 5000);
+  await measureNumbers(8192, 1000);
+  await measureNumbers(131072, 100);
+  await measureCrossing(512, 5000);
+  await measureCrossing(8192, 1000);
+  await measureCrossing(131072, 100);
   return 0;
 }

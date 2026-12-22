@@ -20,6 +20,11 @@
  * until the channel closes returns when the parent closes the input or
  * drops the `Worker`. Nothing stops a worker that does not read.
  *
+ * A message of numbers is cheaper to write than to build as a byte
+ * array: a `MessageWriter` stores each number in linear memory, where
+ * the host reads the message from, and `sendMessage` sends what it
+ * holds. `receiveMessage` fills a `MessageReader` (./message.zena).
+ *
  * ## Examples
  *
  * ```zena
@@ -57,15 +62,52 @@ import {
   WorkerOutcome,
   connection as hostConnection,
 } from 'zena:host/workers';
-import {finishVoidTask} from 'zena:wasi';
+import {
+  awaitPacked,
+  cancelPacked,
+  finishVoidTask,
+  freeLifted,
+  loadI32,
+  loadU8,
+  rawHandle,
+  resultArea,
+} from 'zena:wasi';
 import {FunctionId, functionIdFromNumber, functionOf} from './function-id.zena';
+import {MessageReader, MessageWriter, adoptMessage, messageStart} from './message.zena';
 
 export {Finished, WorkerOutcome} from 'zena:host/workers';
+export {MessageReader, MessageWriter} from './message.zena';
 export {Sendable} from 'zena:core';
 export {FunctionId, functionId, functionOf} from './function-id.zena';
 
 /** Takes the host's handle out of one of this library's wrappers. */
 symbol takeHost;
+
+// `sender.send` and `receiver.receive` of `zena:host/channels` again,
+// declared by hand. The declarations the compiler makes from the WIT
+// take and give a `FixedArray<u8>`, which is two more copies of the
+// message (./message.zena). These pass the address and length of bytes
+// in linear memory, which is what a `list<u8>` is to the host anyway.
+// `"async"` is the lowering, as for `wait-for` in zena:time.
+
+/**
+ * `send: async func(bytes: list<u8>) -> bool`. The host copies the bytes
+ * out before this returns. The result is written to `result`.
+ */
+@external("zena:host/channels@1.0.0", "[method]sender.send", "async")
+declare function sendFromMemory(sender: i32, start: i32, length: i32, result: i32): i32;
+
+/**
+ * `receive: async func() -> option<list<u8>>`. The host writes the
+ * option to `result`: a byte that says whether there is a message, then
+ * the message's address at offset 4 and its length at offset 8. The
+ * bytes are in a buffer of this instance's allocator.
+ */
+@external("zena:host/channels@1.0.0", "[method]receiver.receive", "async")
+declare function receiveToMemory(receiver: i32, result: i32): i32;
+
+/** The size of an `option<list<u8>>` in linear memory. */
+let optionOfBytesSize = 12;
 
 /**
  * A function a worker can start at: it gets the receiving end of the
@@ -96,6 +138,28 @@ export resource class ByteSender {
       return false;
     }
     return await this.#host.borrow((host) => host.send(bytes));
+  }
+
+  /**
+   * Puts the bytes written to `message` in the channel as one message,
+   * as `send` does, without copying them into an array first. Leave the
+   * writer as it is until the future completes: the bytes are read from
+   * the writer's buffer.
+   */
+  async sendMessage(message: MessageWriter): Future<boolean> {
+    if (!this.#host.hasValue) {
+      return false;
+    }
+    let sender = this.#host.borrow((host) => host.[rawHandle]());
+    let result = resultArea(1);
+    let call = sendFromMemory(sender, message.[messageStart](), message.length, result);
+    try {
+      await awaitPacked(call);
+      return loadU8(result) != 0;
+    } finally {
+      cancelPacked(call);
+      freeLifted(result);
+    }
   }
 
   /** Another sender of the same channel. */
@@ -143,6 +207,31 @@ export resource class ByteReceiver {
       return none;
     }
     return await this.#host.borrow((host) => host.receive());
+  }
+
+  /**
+   * Takes the next message as `receive` does and gives its bytes to
+   * `message` to read, without copying them into an array. False when
+   * `receive` would return nothing; `message` then keeps what it had.
+   */
+  async receiveMessage(message: MessageReader): Future<boolean> {
+    if (!this.#host.hasValue) {
+      return false;
+    }
+    let receiver = this.#host.borrow((host) => host.[rawHandle]());
+    let result = resultArea(optionOfBytesSize);
+    let call = receiveToMemory(receiver, result);
+    try {
+      await awaitPacked(call);
+      if (loadU8(result) == 0) {
+        return false;
+      }
+      message.[adoptMessage](loadI32(result + 4), loadI32(result + 8));
+      return true;
+    } finally {
+      cancelPacked(call);
+      freeLifted(result);
+    }
   }
 
   /** Another receiver of the same channel. */
@@ -253,6 +342,16 @@ export resource class Worker {
    */
   async receive(): Future<Option<FixedArray<u8>>> {
     return await this.#output.receive();
+  }
+
+  /** Sends the worker the bytes written to `message` (`ByteSender.sendMessage`). */
+  async sendMessage(message: MessageWriter): Future<boolean> {
+    return await this.#input.sendMessage(message);
+  }
+
+  /** The next message from the worker, for `message` to read (`ByteReceiver.receiveMessage`). */
+  async receiveMessage(message: MessageReader): Future<boolean> {
+    return await this.#output.receiveMessage(message);
   }
 
   /** Closes the worker's input: it reads what is left, then nothing. */

@@ -8,6 +8,8 @@ import { Own, fixed } from 'zena:core';
 import {
   ByteReceiver,
   ByteSender,
+  MessageReader,
+  MessageWriter,
   WorkerOutcome,
   byteChannel,
   spawnWorker,
@@ -32,6 +34,21 @@ async function count(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<
     seen += 1;
   }
   await output.send(fixed<u8>([seen as u8]));
+}
+
+/** Answers each message, a count and that many numbers, with their sum. */
+async function sum(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  using message = new MessageReader();
+  using reply = new MessageWriter();
+  while (await input.receiveMessage(message)) {
+    var total = 0.0;
+    for (let i in 0..message.readI32()) {
+      total += message.readF64();
+    }
+    reply.clear();
+    reply.writeF64(total);
+    await output.sendMessage(reply);
+  }
 }
 
 export let tests = suite('worker channels', () => {
@@ -91,6 +108,142 @@ export let tests = suite('worker channels', () => {
     reverser.close();
     equal((await counter.wait()).outcome, WorkerOutcome.Returned);
     equal((await reverser.wait()).outcome, WorkerOutcome.Returned);
+  });
+
+  test('a written message arrives as its fields, in order', async () => {
+    let (sender, receiver) = byteChannel(2);
+    using message = new MessageWriter();
+    message.writeI32(-7);
+    message.writeBoolean(true);
+    message.writeI64(1 as i64 << 40);
+    message.writeF64(2.5);
+    message.writeF32(0.5 as f32);
+    message.writeString('héllo, wörld');
+    message.writeString('');
+    message.writeBytes(fixed<u8>([1, 2, 3]));
+    message.writeU8(255);
+    isTrue(await sender.sendMessage(message));
+    // The send has completed, so the writer is free for the next message.
+    message.clear();
+    message.writeI32(2);
+    isTrue(await sender.sendMessage(message));
+    sender.close();
+
+    using reader = new MessageReader();
+    isTrue(await receiver.receiveMessage(reader));
+    equal(reader.readI32(), -7);
+    isTrue(reader.readBoolean());
+    equal(reader.readI64(), 1 as i64 << 40);
+    equal(reader.readF64(), 2.5);
+    equal(reader.readF32(), 0.5 as f32);
+    equal(reader.readString(), 'héllo, wörld');
+    equal(reader.readString(), '');
+    let bytes = reader.readBytes();
+    equal(bytes.length, 3);
+    equal(bytes[2], 3 as u8);
+    equal(reader.readU8(), 255);
+    equal(reader.remaining, 0);
+    isTrue(await receiver.receiveMessage(reader));
+    equal(reader.readI32(), 2);
+    isFalse(await receiver.receiveMessage(reader));
+  });
+
+  test('a written message and an array of bytes are the same message', async () => {
+    let (sender, receiver) = byteChannel(2);
+    using message = new MessageWriter();
+    message.writeI32(0x04030201);
+    isTrue(await sender.sendMessage(message));
+    isTrue(await sender.send(fixed<u8>([5, 0, 0, 0])));
+    if (let (true, bytes) = await receiver.receive()) {
+      equal(bytes.length, 4);
+      equal(bytes[0], 1 as u8);
+      equal(bytes[3], 4 as u8);
+    } else {
+      isTrue(false, 'the written message is missing');
+    }
+    using reader = new MessageReader();
+    isTrue(await receiver.receiveMessage(reader));
+    equal(reader.readI32(), 5);
+  });
+
+  test('reading past the end of a message throws', async () => {
+    let (sender, receiver) = byteChannel(1);
+    using message = new MessageWriter();
+    message.writeU8(1);
+    await sender.sendMessage(message);
+    using reader = new MessageReader();
+    await receiver.receiveMessage(reader);
+    var thrown = false;
+    try {
+      reader.readI32();
+    } catch (e) {
+      thrown = true;
+    }
+    isTrue(thrown);
+  });
+
+  test('a count in a message that the message cannot hold throws', async () => {
+    let (sender, receiver) = byteChannel(2);
+    using message = new MessageWriter();
+    // What `readBytes` takes for the count of bytes that follow.
+    message.writeI32(1000);
+    message.writeU8(1);
+    await sender.sendMessage(message);
+    message.clear();
+    message.writeI32(-1);
+    await sender.sendMessage(message);
+    using reader = new MessageReader();
+    for (let i in 0..2) {
+      await receiver.receiveMessage(reader);
+      var thrown = false;
+      try {
+        reader.readBytes();
+      } catch (e) {
+        thrown = true;
+      }
+      isTrue(thrown);
+    }
+  });
+
+  test('an empty written message arrives empty', async () => {
+    let (sender, receiver) = byteChannel(1);
+    using message = new MessageWriter();
+    isTrue(await sender.sendMessage(message));
+    using reader = new MessageReader();
+    isTrue(await receiver.receiveMessage(reader));
+    equal(reader.remaining, 0);
+  });
+
+  test('a writer grows past its first buffer and keeps what it holds', async () => {
+    let (sender, receiver) = byteChannel(1);
+    using message = new MessageWriter();
+    let count = 5000;
+    for (let i in 0..count) {
+      message.writeI32(i * 3);
+    }
+    equal(message.length, count * 4);
+    isTrue(await sender.sendMessage(message));
+    using reader = new MessageReader();
+    isTrue(await receiver.receiveMessage(reader));
+    for (let i in 0..count) {
+      equal(reader.readI32(), i * 3);
+    }
+    equal(reader.remaining, 0);
+  });
+
+  test('a worker answers a written message with one', async () => {
+    let worker = spawnWorker(sum);
+    using message = new MessageWriter();
+    message.writeI32(3);
+    message.writeF64(1.5);
+    message.writeF64(2.0);
+    message.writeF64(4.0);
+    isTrue(await worker.sendMessage(message));
+    using reply = new MessageReader();
+    isTrue(await worker.receiveMessage(reply));
+    equal(reply.readF64(), 7.5);
+    worker.close();
+    equal((await worker.wait()).outcome, WorkerOutcome.Returned);
   });
 
   test('a worker started on its own channel ends', async () => {

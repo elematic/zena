@@ -1,0 +1,304 @@
+/**
+ * A message as bytes in linear memory, written and read a field at a
+ * time (docs/design/concurrency.md, "What a worker and a message cost").
+ *
+ * A byte message that starts as a `FixedArray<u8>` is copied four times
+ * on its way to another instance, and two of those copies are loops
+ * between a garbage-collected array and linear memory, since
+ * WebAssembly has no instruction for that copy. A `MessageWriter` keeps
+ * the message in linear memory from the start: a number is one store,
+ * the host copies the bytes from this instance's memory into the
+ * receiver's, and a `MessageReader` loads each number back. Only a
+ * `String` or a byte array inside a message still pays a loop, because
+ * its bytes live in the garbage-collected heap.
+ *
+ * Numbers are little-endian and not aligned. A reader reads the fields
+ * in the order the writer wrote them: the bytes do not say what they
+ * are.
+ */
+
+import { Disposable, Encoding, newByteArray } from 'zena:core';
+import { Memory, defaultAllocator } from 'zena:memory';
+
+let mem = Memory.default;
+
+/** The first capacity of a writer's buffer, in bytes. */
+let firstCapacity = 64;
+
+/** Where a writer's bytes start, for the library's own send. */
+export symbol messageStart;
+
+/** Gives a reader the buffer the host wrote, for the library's own receive. */
+export symbol adoptMessage;
+
+function allocate(size: i32): i32 {
+  if (let (true, ptr) = defaultAllocator.alloc(size)) {
+    return ptr;
+  }
+  throw new Error('out of linear memory');
+}
+
+/** Copies `length` bytes from `source` to `target`, eight at a time. */
+function copyMemory(target: i32, source: i32, length: i32) {
+  var at = 0;
+  let wordsEnd = length - 7;
+  while (at < wordsEnd) {
+    mem.setI64(target + at, mem.getI64(source + at));
+    at += 8;
+  }
+  while (at < length) {
+    mem.setU8(target + at, mem.getU8(source + at));
+    at += 1;
+  }
+}
+
+function endedEarly(wanted: i32, left: i32): never {
+  throw new Error(`a message ended early: ${wanted} bytes wanted, ${left} left`);
+}
+
+/**
+ * A message being written. It owns a buffer in linear memory, which the
+ * garbage collector does not free: dispose the writer, or declare it
+ * with `using`. `clear` empties it for the next message and keeps the
+ * buffer.
+ */
+export final class MessageWriter implements Disposable {
+  var #start = 0;
+  var #capacity = 0;
+  var(#length) length = 0;
+
+  /** Moves the message to a buffer that holds at least `needed` bytes. */
+  #grow(needed: i32): void {
+    var capacity = if (this.#capacity == 0) firstCapacity else this.#capacity * 2;
+    while (capacity < needed) {
+      capacity *= 2;
+    }
+    let fresh = allocate(capacity);
+    if (this.#capacity > 0) {
+      copyMemory(fresh, this.#start, this.length);
+      defaultAllocator.free(this.#start);
+    }
+    this.#start = fresh;
+    this.#capacity = capacity;
+  }
+
+  /** Makes room for `more` bytes after the ones written. */
+  reserve(more: i32): void requires (more >= 0) {
+    let needed = this.length + more;
+    if (needed > this.#capacity) {
+      this.#grow(needed);
+    }
+  }
+
+  // Each write of a number checks the room itself, without a call: a
+  // message of numbers is these few instructions for each one.
+
+  /** Writes the low eight bits of `value`. */
+  writeU8(value: i32): void {
+    let at = this.length;
+    if (at + 1 > this.#capacity) {
+      this.#grow(at + 1);
+    }
+    mem.setU8(this.#start + at, value & 255);
+    this.#length = at + 1;
+  }
+
+  writeBoolean(value: boolean): void {
+    this.writeU8(if (value) 1 else 0);
+  }
+
+  writeI32(value: i32): void {
+    let at = this.length;
+    if (at + 4 > this.#capacity) {
+      this.#grow(at + 4);
+    }
+    mem.setI32(this.#start + at, value);
+    this.#length = at + 4;
+  }
+
+  writeI64(value: i64): void {
+    let at = this.length;
+    if (at + 8 > this.#capacity) {
+      this.#grow(at + 8);
+    }
+    mem.setI64(this.#start + at, value);
+    this.#length = at + 8;
+  }
+
+  writeF32(value: f32): void {
+    let at = this.length;
+    if (at + 4 > this.#capacity) {
+      this.#grow(at + 4);
+    }
+    mem.setF32(this.#start + at, value);
+    this.#length = at + 4;
+  }
+
+  writeF64(value: f64): void {
+    let at = this.length;
+    if (at + 8 > this.#capacity) {
+      this.#grow(at + 8);
+    }
+    mem.setF64(this.#start + at, value);
+    this.#length = at + 8;
+  }
+
+  /** Writes the length of `bytes`, then the bytes. */
+  writeBytes(bytes: FixedArray<u8>): void {
+    let count = bytes.length;
+    this.writeI32(count);
+    this.reserve(count);
+    mem.copyFromBytes(this.#start + this.length, bytes, 0, count);
+    this.#length = this.length + count;
+  }
+
+  /**
+   * Writes `text` as the bytes it is stored in, with their encoding and
+   * their count, so the reader builds an equal string without
+   * re-encoding.
+   */
+  writeString(text: String): void {
+    let count = text.length;
+    this.writeU8(text.encoding as i32);
+    this.writeI32(count);
+    this.reserve(count);
+    mem.copyFromString(this.#start + this.length, text, 0, count);
+    this.#length = this.length + count;
+  }
+
+  /** Empties the message and keeps the buffer. */
+  clear(): void {
+    this.#length = 0;
+  }
+
+  [messageStart](): i32 {
+    return this.#start;
+  }
+
+  [Disposable.dispose](): void {
+    if (this.#capacity > 0) {
+      defaultAllocator.free(this.#start);
+    }
+    this.#start = 0;
+    this.#capacity = 0;
+    this.#length = 0;
+  }
+}
+
+/**
+ * A message being read. Like a writer it owns a buffer in linear memory
+ * once it holds a message, so dispose it or declare it with `using`.
+ * Receiving the next message into the same reader frees the one before.
+ *
+ * Reading past the end of the message throws.
+ */
+export final class MessageReader implements Disposable {
+  var #start = 0;
+  var #length = 0;
+  var #position = 0;
+
+  /** The bytes not read yet. */
+  remaining: i32 {
+    get {
+      return this.#length - this.#position;
+    }
+  }
+
+  /**
+   * Where the next `count` bytes are, after stepping over them. For a
+   * count that came out of the message, which can be anything.
+   */
+  #take(count: i32): i32 {
+    let left = this.#length - this.#position;
+    if (count < 0 || count > left) {
+      endedEarly(count, left);
+    }
+    let at = this.#start + this.#position;
+    this.#position += count;
+    return at;
+  }
+
+  readU8(): i32 {
+    let at = this.#position;
+    if (at + 1 > this.#length) {
+      endedEarly(1, this.#length - at);
+    }
+    this.#position = at + 1;
+    return mem.getU8(this.#start + at);
+  }
+
+  readBoolean(): boolean {
+    return this.readU8() != 0;
+  }
+
+  readI32(): i32 {
+    let at = this.#position;
+    if (at + 4 > this.#length) {
+      endedEarly(4, this.#length - at);
+    }
+    this.#position = at + 4;
+    return mem.getI32(this.#start + at);
+  }
+
+  readI64(): i64 {
+    let at = this.#position;
+    if (at + 8 > this.#length) {
+      endedEarly(8, this.#length - at);
+    }
+    this.#position = at + 8;
+    return mem.getI64(this.#start + at);
+  }
+
+  readF32(): f32 {
+    let at = this.#position;
+    if (at + 4 > this.#length) {
+      endedEarly(4, this.#length - at);
+    }
+    this.#position = at + 4;
+    return mem.getF32(this.#start + at);
+  }
+
+  readF64(): f64 {
+    let at = this.#position;
+    if (at + 8 > this.#length) {
+      endedEarly(8, this.#length - at);
+    }
+    this.#position = at + 8;
+    return mem.getF64(this.#start + at);
+  }
+
+  /** Reads what `writeBytes` wrote, into a new array. */
+  readBytes(): FixedArray<u8> {
+    let count = this.readI32();
+    return mem.bytesAt(this.#take(count), count);
+  }
+
+  /** Reads what `writeString` wrote. */
+  readString(): String {
+    let encoding = if (this.readU8() == (Encoding.WTF16 as i32)) Encoding.WTF16 else Encoding.WTF8;
+    let count = this.readI32();
+    let at = this.#take(count);
+    let bytes = newByteArray(count);
+    mem.copyToByteArray(at, bytes, 0, count);
+    return String.fromByteArray(bytes, 0, count, encoding);
+  }
+
+  /**
+   * Takes the `length` bytes at `start`, which this reader now owns and
+   * frees, as the message to read from its first byte.
+   */
+  [adoptMessage](start: i32, length: i32): void {
+    this.[Disposable.dispose]();
+    this.#start = start;
+    this.#length = length;
+  }
+
+  [Disposable.dispose](): void {
+    if (this.#length > 0) {
+      defaultAllocator.free(this.#start);
+    }
+    this.#start = 0;
+    this.#length = 0;
+    this.#position = 0;
+  }
+}
