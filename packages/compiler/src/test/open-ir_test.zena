@@ -8,15 +8,18 @@
 import { suite, test } from 'zena:test';
 import { equal, isTrue } from 'zena:assert';
 import {
-  FunctionDeclaration, FunctionExpression, VariableDeclaration,
+  ClassDeclaration, FunctionDeclaration, FunctionExpression, MethodDefinition,
+  VariableDeclaration,
 } from '../lib/ast.zena';
 import { checkCompilation } from '../lib/compiler.zena';
 import { BinaryGenerator } from '../lib/codegen/binary-generator.zena';
 import { WatGenerator } from '../lib/codegen/wat-generator.zena';
 import { printOpenBody, verifyOpenIr } from '../lib/codegen/ir/open-ir.zena';
-import { lowerFunctionToOpenIr, lowerFunctionToOpenIrResult } from '../lib/codegen/ir/open-lower.zena';
+import {
+  lowerFunctionToOpenIr, lowerFunctionToOpenIrResult, lowerMethodToOpenIrResult,
+} from '../lib/codegen/ir/open-lower.zena';
 import { CompilationUnit, Program } from '../lib/program.zena';
-import { TypeInterner } from '../lib/types.zena';
+import { ClassType, TypeInterner } from '../lib/types.zena';
 import {
   MockHost, PlainHost, errorDiagnostics, makeCompiler, makeStdlibCompiler,
 } from './test-utils.zena';
@@ -117,7 +120,7 @@ async function compileWithOpenLower(source: String, expectedOpenCount: i32, with
   return openWat;
 }
 
-export let tests = suite('pre-reachability open ZIR (Stage 3a)', () => {
+export let tests = suite('pre-reachability open ZIR (Stage 3)', () => {
   test('lowers arithmetic, locals, unsigned ops, bitwise ops, and numeric casts without WasmModule', async () => {
     let wat = await compileWithOpenLower(`
 export function arith(a: i32, b: i32): i32 {
@@ -138,7 +141,8 @@ export function unsignedOps(a: u32, b: u32): u32 {
 }
 
 export function wideAndFloat(a: i64, b: f64, c: f32): f64 {
-  let x = (a + 10) as f64;
+  let mask = a & (0xFFFFFFFF as i64);
+  let x = (mask + 10) as f64;
   let y = (c + 1.5) as f64;
   let z = (b * 2.0) as i32;
   return x + y + (z as f64);
@@ -146,6 +150,7 @@ export function wideAndFloat(a: i64, b: f64, c: f32): f64 {
 `, 3);
     isTrue(wat.contains('i32.add'));
     isTrue(wat.contains('i32.rem_u'));
+    isTrue(wat.contains('i64.const 4294967295'));
     isTrue(wat.contains('f32.div'));
     isTrue(wat.contains('f64.promote_f32'));
   });
@@ -288,6 +293,122 @@ export function id<T>(x: T): T {
     let entry = prog.entryPoint as CompilationUnit;
     let decl = entry.ast.body[0] as FunctionDeclaration;
     let body = lowerFunctionToOpenIr(decl.func, 'id', entry.ast.path, entry.model, true);
-    isTrue(body == null, 'generic function bails cleanly in Stage 3a');
+    isTrue(body == null, 'generic function bails cleanly in Stage 3');
+  });
+
+  test('lowers classes, new, named constructors, fields, static members, and instance methods (Stage 3b-1)', async () => {
+    let source = `
+class Counter {
+  var value: i32;
+  static var total: i32 = 0;
+
+  new(this.value);
+  new zero() : value = 0;
+
+  add(delta: i32): i32 {
+    this.value += delta;
+    Counter.total += delta;
+    return this.value;
+  }
+
+  static getTotal(): i32 {
+    return Counter.total;
+  }
+}
+
+export function run(n: i32): i32 {
+  let a = new Counter(10);
+  let b = new Counter.zero();
+  a.value += n;
+  b.add(a.value);
+  return a.add(1) + b.value + Counter.getTotal();
+}
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let entry = prog.entryPoint as CompilationUnit;
+    // Verify standalone pre-reachability method lowering without WasmModule.
+    let clsDecl = entry.ast.body[0] as ClassDeclaration;
+    let clsType = entry.model.getNodeType(clsDecl) as ClassType;
+    var loweredMethods = 0;
+    for (let m in clsDecl.body) {
+      if (m is MethodDefinition && !m.isConstructor && !m.isStatic) {
+        let res = lowerMethodToOpenIrResult(m, clsType, 'Counter.add', entry.ast.path, entry.model, true);
+        if (res.body == null) {
+          throw new Error(`open-lower bailed on method: ${res.reason}`);
+        }
+        verifyOpenIr(res.body);
+        let dump = printOpenBody(res.body);
+        isTrue(dump.contains('open.member_get'));
+        isTrue(dump.contains('open.member_set'));
+        loweredMethods += 1;
+      }
+    }
+    equal(loweredMethods, 1);
+
+    let wat = await compileWithOpenLower(source, 1, true);
+    isTrue(wat.contains('struct.get'));
+    isTrue(wat.contains('struct.set'));
+  });
+
+  test('lowers nullable refs, nullish coalescing, flow narrowing, is/as, and open_eq (Stage 3b-1)', async () => {
+    let wat = await compileWithOpenLower(`
+interface Named {
+  label(): String;
+}
+
+class Animal {
+  var id: i32;
+  new(this.id);
+  score(): i32 { return this.id; }
+}
+
+class Dog extends Animal implements Named {
+  name: String;
+  new(id: i32, this.name) : super(id);
+  score(): i32 { return this.id * 2; }
+  label(): String { return this.name; }
+  operator ==(other: Dog): boolean { return this.id == other.id && this.name == other.name; }
+}
+
+export function classify(a: Animal | null, fallback: Dog): i32 {
+  var cur: Animal | null = a;
+  let picked = cur ?? fallback;
+  cur ??= fallback;
+  var total = picked.score();
+  if (a != null && a is Dog) {
+    let d = a as Dog;
+    if (d == fallback) {
+      total += 100;
+    }
+    if (d is Named) {
+      total += 10;
+    }
+  }
+  return total;
+}
+`, 1, true);
+    isTrue(wat.contains('ref.is_null'));
+    isTrue(wat.contains('ref.test'));
+    isTrue(wat.contains('ref.cast'));
+  });
+
+  test('lowers numeric and string enums with equality and casts (Stage 3b-1)', async () => {
+    await compileWithOpenLower(`
+enum Dir { North, East = 10, South }
+enum Tag { Ok = 'ok', Err = 'err' }
+
+export function checkEnums(d: Dir, t: Tag): i32 {
+  var score = 0;
+  if (d == Dir.East) {
+    score += d as i32;
+  } else if (d != Dir.North) {
+    score += 1;
+  }
+  if ((t as String) == (Tag.Ok as String)) {
+    score += 5;
+  }
+  return score;
+}
+`, 1, true);
   });
 });
