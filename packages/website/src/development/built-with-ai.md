@@ -30,8 +30,8 @@ The repository is set up so an agent can orient itself without being told:
 - [`AGENTS.md`](https://github.com/elematic/zena/blob/main/AGENTS.md) is the
   instruction file — language conventions, project layout, how to run things. It
   doubles as the most concise description of the project's standards.
-- [`PLAN.md`](https://github.com/elematic/zena/blob/main/PLAN.md) records
-  what's done and what's next.
+- [`PLAN.md`](https://github.com/elematic/zena/blob/main/PLAN.md) is the
+  roadmap: where the project is and what is being built.
 - [GitHub issues](https://github.com/elematic/zena/issues) record known
   defects, including the ones the compiler has against itself.
 - `docs/design/` holds a document per non-obvious decision, written _before_ or

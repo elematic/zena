@@ -160,13 +160,6 @@ for (let i in 1..5) {
 
 ## for await
 
-::: note In Progress
-Async iteration (`for await`, `async gen`, and the `Step<T>` protocol) is an
-unfinished feature under active development on the Zena roadmap (see `PLAN.md`).
-The syntax is recognized by the compiler, but runtime stream iteration is not
-yet fully implemented.
-:::
-
 The `for await` loop iterates asynchronously over streams and asynchronous
 iterables. It is valid only inside an [`async` function](/reference/async-functions/).
 

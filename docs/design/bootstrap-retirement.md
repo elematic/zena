@@ -7,7 +7,7 @@
   they were: the self-hosted compiler has since moved from
   `packages/zena-compiler` to `packages/compiler`.
 - **Date**: 2026-08-04
-- **Goal**: PLAN.md Phase 1 — retire `packages/compiler` (TypeScript) and build
+- **Goal**: retire `packages/compiler` (TypeScript) and build
   Zena only with Zena.
 
 ## What retirement actually requires
@@ -374,6 +374,5 @@ ordered.
 
 ## Related
 
-- PLAN.md Phase 1 — the retirement goal
 - [self-hosted-compiler.md](./self-hosted-compiler.md) — architecture, §8 LSP
 - [ir.md](./ir.md) §14 — the ZIR M-track; M4 flips the default backend

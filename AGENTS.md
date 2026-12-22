@@ -1,8 +1,8 @@
 # Zena Project Instructions
 
 This document guides AI agents working on the Zena project. For a complete
-language description, see `docs/language-reference.md`. For completed features
-and planned work, see `PLAN.md`.
+language description, see `docs/language-reference.md`. For where the project
+is and what is being built, see `PLAN.md`; tasks and bugs are GitHub issues.
 
 ## Project Overview
 
@@ -348,7 +348,7 @@ in the root `CLAUDE.md`.
 - **`docs/design/`**: Design documents for complex features.
 - **`docs/agents/`**: The checks that run on agents' changes, and the loop that adds one when a mistake repeats.
 - **`skills/zena/`**: The guide to writing Zena, for agents here (see "Writing Zena") and, installed as a skill, in other projects. `packages/cli/tests/skill_test.zena` compiles its code blocks.
-- **`PLAN.md`**: Completed and planned work.
+- **`PLAN.md`**: The roadmap, one paragraph per area. It tracks no tasks: a task or a bug is a GitHub issue.
 
 ## Interaction Guidelines
 
