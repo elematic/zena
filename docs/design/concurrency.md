@@ -2,9 +2,10 @@
 
 ## Status
 
-Concurrency inside one program is built. Parallelism is not: a Zena
-program runs on one thread, and this document is the plan for changing
-that with **workers**.
+Concurrency inside one program is built. Parallelism inside one program
+is built in its first stage: a program can run one of its top-level
+functions in a **worker**, on another thread, and exchange byte messages
+with it. The later stages in this document are a plan.
 
 Built, with the document that describes each:
 
@@ -23,10 +24,17 @@ Built, with the document that describes each:
 - In the `zena` command: running another Wasm program on its own thread
   (`zena:wasm`), loading a component as an extension on its own thread
   (`zena:extensions`), and spawning processes (`zena:process`).
+- Workers and byte channels, [stage 1](#stage-1-workers-and-byte-channels)
+  of the design below, in `zena:worker`: `spawnWorker`, which starts a
+  worker with a channel in each direction, and `byteChannel` and
+  `startWorker` for a program that makes the channels itself. They work
+  in a program run by `zena run`, by `zena test`, or by `zena-run`, the
+  small binary that runs one compiled program. Function ids
+  (`FunctionId<F>`, `functionId`, `functionOf`) need no host, so
+  `zena:worker` has them in a program compiled for JavaScript too.
 
-Not built: everything under [Design](#design). Its first stage needs
-compiler work: a number for each function a worker can be given to run.
-The choices that are still open are listed under
+Not built: stages 2 to 8 under [Design](#design), and starting a worker
+on a JavaScript host. The choices that are still open are listed under
 [Decisions](#decisions), each with a recommendation.
 
 ## Overview
@@ -458,14 +466,54 @@ A stream could still carry the messages out of a receiver that has one
 reader. With `messages: func() -> stream<list<u8>>` the host writes
 queued messages to the stream, and a read with room for several takes
 as many as the host has ready, where `receive` takes one message per
-call. Whether that is faster is a measurement for this stage, and
+call. Whether that is faster has not been measured, and
 [decision 9](#decisions) records the choice. A stream of bytes between
 a worker and a file or a socket is an ordinary `Stream<u8>` and needs
 nothing from this design.
 
-This stage is where the cost of a message is measured: the time to start
-a worker, the time for a round trip of an empty message, and the
-megabytes per second of a large one.
+#### What a worker and a message cost
+
+Two programs in `examples/workers/` measure this stage. The numbers are
+from `zena run` on wasmtime, on a machine with 16 cores.
+
+`echo.zena` starts a worker that sends back each message it gets.
+
+| Measured                                                 | Time    | Rate     |
+| -------------------------------------------------------- | ------- | -------- |
+| Start a worker, send it an empty message and get it back | 0.5 ms  |          |
+| An empty message to a running worker and back            | 36 µs   |          |
+| 4,096 bytes to a running worker and back                 | 49.5 µs | 165 MB/s |
+| 65,536 bytes to a running worker and back                | 208 µs  | 630 MB/s |
+| 1,048,576 bytes to a running worker and back             | 2.86 ms | 733 MB/s |
+
+The rate is the bytes that crossed, which is twice the message's size
+because it crossed in both directions, divided by the time; a megabyte
+here is a million bytes. Each crossing copies the message out of the
+sender's heap and into the receiver's.
+
+The 36 µs of an empty message is what a round trip costs before any
+bytes: two `send` calls and two `receive` calls into the host, and each
+message wakes the thread that waits for it. A job that takes less time
+than that is cheaper to run where it is.
+
+`mandelbrot.zena` renders a picture of 1024 by 1024 pixels a row at a
+time. The parent puts the row numbers on one channel that every worker
+reads, 4 bytes each. Each worker puts a row's pixels, 1024 bytes, on one
+channel that the parent reads. A row takes about 190 µs to compute.
+
+| Workers                     | Time   | Times as fast |
+| --------------------------- | ------ | ------------- |
+| None: the parent renders it | 193 ms | 1             |
+| 1                           | 205 ms | 0.94          |
+| 2                           | 103 ms | 1.87          |
+| 4                           | 54 ms  | 3.6           |
+| 8                           | 31 ms  | 6.2           |
+
+One worker takes 12 ms longer than none, which is 12 µs for each row's
+request and reply. That is less than the 36 µs of an echo because the
+parent keeps two requests waiting for each worker. A worker that
+finishes a row finds the next request in the channel, so it does not
+sleep and nothing has to wake it.
 
 ### Stage 2: Sendable values and typed channels
 
@@ -1165,11 +1213,11 @@ stage it needs.
 
 ## Implementation order
 
-1. In the compiler, function ids for top-level functions, the table of
-   function numbers, and the export every worker starts at. The `channels` and `workers` host
-   interfaces on wasmtime, and `zena:worker` over them, with byte
-   messages. The echo and Mandelbrot workloads, with their
-   measurements recorded in this document.
+1. Built. In the compiler, function ids for top-level functions, the
+   table of function numbers, and the export every worker starts at. The
+   `channels` and `workers` host interfaces on wasmtime, and
+   `zena:worker` over them, with byte messages. The echo and Mandelbrot
+   workloads, with their measurements recorded in this document.
 2. `Sendable` in the checker; encoders and decoders; class numbers;
    handles in messages; `Sender<T>`, `Receiver<T>` and `spawn(entry)`.
 3. Stop on drop and on cancellation, `join()`, errors across, and
@@ -1202,7 +1250,7 @@ recommendation.
 | 6   | Ending a worker that never awaits                   | **An option at spawn and on a pool, off by default, and an error at spawn on a host that cannot interrupt.** On wasmtime, code that can be interrupted checks a counter in every loop, which slows it, and the program is compiled a second time with those checks. / Always on. / Never: such a worker runs until `main` returns.                                                                                                                                                                                                                               |
 | 7   | What compiler workers exchange first                | **A library's `.zir` bytes: a worker checks and lowers a library and sends back its open ZIR and outline.** One format for the cache and for workers, and byte messages are enough; it waits for open ZIR that is lowered before reachability. / Each worker runs today's compiler through reachability and takes a range of functions to lower and emit: possible now, shows how the per-function work scales, and is thrown away afterwards. / The parent runs reachability and sends what it decided to every worker as a frozen value: needs stages 2 and 7. |
 | 8   | Names                                               | **`zena:worker`, `Sendable`, `Remote`, `Frozen<T>`.** [isolated-functions.md](./isolated-functions.md) already uses `Sendable` and `Frozen<T>`.                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| 9   | What a channel is at the host boundary              | **A queue the host holds, with async `send` and `receive` on its ends.** Many senders, many receivers, and ends that move inside messages. / The same queue, with a receiver's messages read as a `stream<list<u8>>`: one read can take several messages; to be measured in stage 1. / A WIT stream as the channel: one writer and one reader, no buffer, and only the readable end can be passed on.                                                                                                                                                            |
+| 9   | What a channel is at the host boundary              | **A queue the host holds, with async `send` and `receive` on its ends.** Many senders, many receivers, and ends that move inside messages. / The same queue, with a receiver's messages read as a `stream<list<u8>>`: one read can take several messages; not measured yet. / A WIT stream as the channel: one writer and one reader, no buffer, and only the readable end can be passed on.                                                                                                                                                                     |
 
 ## Alternatives considered
 
