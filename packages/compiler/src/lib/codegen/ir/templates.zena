@@ -64,8 +64,7 @@ function lowerBoxedTemplateValue(cx: LoweringContext, sub: Expression, ba: BoxAd
   if (!isValSubtype(cx.valueTypeOf(value), valueVt)) {
     cx.failConformance(value, valueVt, 'boxed interpolation value');
   }
-  let args = new Array<i32>();
-  args.push(value);
+  let args = growable<i32>([value]);
   let boxed = cx.b.callFunc(cx.b.addRef(new IrRefFunc(ctor)), args, sig.returns[0]);
   if (ba.targetInterface != null) {
     let resolvedIface = eraseTypeParameters(cx.wasm,
@@ -234,7 +233,15 @@ export function lowerTemplateLiteral(cx: LoweringContext, tpl: TemplateLiteral):
   parts.push(lowerStringLiteral(cx, new StringLiteral(
       tpl.quasis[tpl.quasis.length - 1].cooked,
       tpl.quasis[tpl.quasis.length - 1].loc)));
+  return joinTemplateParts(cx, parts, cx.exprVt(tpl as Expression));
+}
 
+/** Joins string parts into one String via `__concat2..5` or `String.fromRawParts`. */
+export function joinTemplateParts(
+  cx: LoweringContext,
+  parts: GrowableArray<i32>,
+  resultVt: ValType,
+): i32 {
   if (parts.length >= 2 && parts.length <= 5) {
     let concat = cx.wasm.getStdlibFunc(
         'core', '__concat' + i32ToString(parts.length));
@@ -248,7 +255,7 @@ export function lowerTemplateLiteral(cx: LoweringContext, tpl: TemplateLiteral):
       }
       let call = cx.b.callFunc(
           cx.b.addRef(new IrRefFunc(concat)), parts, sig.returns[0]);
-      return cx.reassertNonNull(call, cx.exprVt(tpl as Expression));
+      return cx.reassertNonNull(call, resultVt);
     }
   }
   // fromRawParts is the concrete raw-array entry; the public fromParts
@@ -287,7 +294,7 @@ export function lowerTemplateLiteral(cx: LoweringContext, tpl: TemplateLiteral):
   let args = growable<i32>([arrValue]);
   let call = cx.b.callFunc(
       cx.b.addRef(new IrRefFunc(fromParts)), args, fsig.returns[0]);
-  return cx.reassertNonNull(call, cx.exprVt(tpl as Expression));
+  return cx.reassertNonNull(call, resultVt);
 }
 
 function isNullableRef(vt: ValType): boolean {

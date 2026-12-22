@@ -16,19 +16,20 @@
  *    then runs `runConcretize` to expand any remaining Stage 2 open ops.
  */
 import { HashMap } from 'zena:collections';
-import { growable } from 'zena:core';
+import { growable, i32ToString } from 'zena:core';
 import { StringLiteral } from '../../ast.zena';
 import {
   ArrayType, ClassType, I16Type, I8Type, Type, U16Type, U8Type, arrayElementType,
 } from '../../types.zena';
-import { getClassKey, getClassMethodKey } from '../codegen-utils.zena';
+import { getClassKey, getClassMethodKey, getInterfaceKey } from '../codegen-utils.zena';
 import { typeToValTypeWithSub } from '../type-mapping.zena';
 import {
   ValType, ValTypeI16, ValTypeI32, ValTypeI8, ValTypeRef, ValTypeRefNull,
   WasmType, isRefValType, refTargetOf,
 } from '../wasm.zena';
 import {
-  WasmArray, WasmFunction, WasmGlobal, WasmModule, isValSubtype,
+  WasmArray, WasmFunction, WasmGlobal, WasmModule, asWasmSignature,
+  asWasmStruct, isValSubtype,
 } from '../wasm-module.zena';
 import { runBlockCleanup } from './blockmerge.zena';
 import { IrBuilder } from './builder.zena';
@@ -36,21 +37,25 @@ import {
   accessorRedefinedIn, resolveClassMethodIn, runConcretize,
 } from './concretize.zena';
 import {
-  IrBody, IrClauseCheck, IrOldValue, IrOp, IrRefFunc, IrRefGlobal,
+  IrBody, IrClauseCheck, IrOldValue, IrOp, IrRefField, IrRefFunc, IrRefGlobal,
   IrRefOpenClass, IrRefOpenMember, IrRefOpenMethod, IrRefOpenTypeTest,
   IrRefTag, IrRefType, IrScratch, IrSources, isBinaryNumericOp, isOpenOp,
   isUnaryNumericOp,
 } from './ir.zena';
-import { LoweringContext, ZirUnsupported, oneValue } from './lowering-context.zena';
+import { LoweringContext, ZirUnsupported, noValues, oneValue } from './lowering-context.zena';
 import {
   OpenBody, OpenCell, OpenClosureEnv, OpenInlineSlots, OpenRef,
   OpenRefClass, OpenRefContractFail, OpenRefExceptionPayload, OpenRefFunc,
-  OpenRefGlobal, OpenRefMember, OpenRefMethod, OpenRefNew, OpenRefStaticField,
-  OpenRefStaticMethod, OpenRefStringLit, OpenRefTag, OpenRefType,
-  OpenRefTypeTest, OpenSemantic, OpenTagKind, OpenType, OpenVoid,
+  OpenRefGlobal, OpenRefIfacePack, OpenRefIfaceRepack, OpenRefInterfaceMethod,
+  OpenRefMember, OpenRefMethod, OpenRefNew, OpenRefRecordField,
+  OpenRefRecordNew, OpenRefStaticField, OpenRefStaticMethod, OpenRefStringLit,
+  OpenRefTag, OpenRefTemplateLit, OpenRefTupleGet, OpenRefTupleNew,
+  OpenRefType, OpenRefTypeTest, OpenSemantic, OpenTagKind, OpenType, OpenVoid,
 } from './open-ir.zena';
 import { stripClauses } from './strip-clauses.zena';
-import { lowerStringLiteral } from './templates.zena';
+import {
+  convertValueToString, joinTemplateParts, lowerStringLiteral,
+} from './templates.zena';
 
 /**
  * Specializes and concretizes `openBody` for `(wasm, func)` into a concrete
@@ -241,6 +246,12 @@ export function specializeOpenBody(
 
   // Expand any Stage 2 open ops (e.g. open_eq, open_member_get, open_method_call).
   runConcretize(wasm, func, irBody, wasm.openWorld);
+  if (wasm.openWorld == null) {
+    // `concretize.zena` can leave unreachable empty merge blocks when expanding
+    // statically impossible interface casts (`typeTestPack`); prune them so the
+    // returned body passes `verifyIr` at `-O0` as well as `-O2`.
+    runBlockCleanup(irBody, new IrScratch());
+  }
   return irBody;
 }
 
@@ -714,6 +725,185 @@ function emitConcreteInst(
         return coerceToExpectedRef(b, cx, res, vt);
       }
       return if (retVt != null) res else -1;
+    }
+    if (ref is OpenRefIfacePack) {
+      let rawVal = lookupVal(openBody.extra[av + 1], valMap);
+      if (!ref.nullable || !(cx.valueTypeOf(rawVal) is ValTypeRefNull)) {
+        let nonNull = cx.stripNonNull(rawVal);
+        return cx.packInterface(nonNull, ref.sourceClass, ref.targetInterface);
+      }
+      let iKey = getInterfaceKey(ref.targetInterface);
+      let fatOpt = if (let (true, st) = wasm.interfaceStructs.get(iKey)) st else null;
+      if (fatOpt == null) {
+        throw new ZirUnsupported(`open-specialize: interface '${ref.targetInterface.name}' struct missing`);
+      }
+      let nullVt = new ValTypeRefNull(fatOpt) as ValType;
+      let isN = b.emit(IrOp.ref_is_null, new ValTypeI32() as ValType, rawVal, -1);
+      let nullB = b.newBlock();
+      let packB = b.newBlock();
+      let mergeB = b.newBlock();
+      let param = b.blockParam(mergeB, nullVt);
+      b.brIf(isN, nullB, noValues(), packB, noValues());
+      b.switchTo(nullB);
+      b.br(mergeB, oneValue(b.emit(IrOp.ref_null, nullVt, -1, -1)));
+      b.switchTo(packB);
+      let nonNull = cx.stripNonNull(rawVal);
+      b.br(mergeB, oneValue(cx.packInterface(nonNull, ref.sourceClass, ref.targetInterface)));
+      b.switchTo(mergeB);
+      return param;
+    }
+    if (ref is OpenRefIfaceRepack) {
+      let rawVal = lookupVal(openBody.extra[av + 1], valMap);
+      if (!ref.nullable || !(cx.valueTypeOf(rawVal) is ValTypeRefNull)) {
+        let nonNull = cx.stripNonNull(rawVal);
+        return cx.repackInterface(nonNull, ref.sourceInterface, ref.targetInterface);
+      }
+      let iKey = getInterfaceKey(ref.targetInterface);
+      let fatOpt = if (let (true, st) = wasm.interfaceStructs.get(iKey)) st else null;
+      if (fatOpt == null) {
+        throw new ZirUnsupported(`open-specialize: interface '${ref.targetInterface.name}' struct missing`);
+      }
+      let nullVt = new ValTypeRefNull(fatOpt) as ValType;
+      let isN = b.emit(IrOp.ref_is_null, new ValTypeI32() as ValType, rawVal, -1);
+      let nullB = b.newBlock();
+      let packB = b.newBlock();
+      let mergeB = b.newBlock();
+      let param = b.blockParam(mergeB, nullVt);
+      b.brIf(isN, nullB, noValues(), packB, noValues());
+      b.switchTo(nullB);
+      b.br(mergeB, oneValue(b.emit(IrOp.ref_null, nullVt, -1, -1)));
+      b.switchTo(packB);
+      let nonNull = cx.stripNonNull(rawVal);
+      b.br(mergeB, oneValue(cx.repackInterface(nonNull, ref.sourceInterface, ref.targetInterface)));
+      b.switchTo(mergeB);
+      return param;
+    }
+    if (ref is OpenRefInterfaceMethod) {
+      let iKey = getInterfaceKey(ref.interfaceType);
+      let vst = if (let (true, v) = wasm.interfaceVTableStructs.get(iKey)) v else null;
+      let fatPtr = if (let (true, st) = wasm.interfaceStructs.get(iKey)) st else null;
+      if (vst == null || fatPtr == null) {
+        throw new ZirUnsupported(`open-specialize: interface '${ref.interfaceType.name}' not discovered`);
+      }
+      let slot = vst.fieldIndexByName(ref.key);
+      if (slot < 0) {
+        throw new ZirUnsupported(`open-specialize: interface member '${ref.interfaceType.name}.${ref.key}' not in vtable`);
+      }
+      let sig = asWasmSignature(vst.fields[slot].type);
+      if (sig == null) {
+        throw new ZirUnsupported('open-specialize: interface slot shape');
+      }
+      let argc = openBody.extra[av];
+      let recv = cx.conformToSlot(
+        lookupVal(openBody.extra[av + 1], valMap),
+        new ValTypeRefNull(fatPtr) as ValType,
+        'interface receiver',
+      );
+      let inst = b.emit(IrOp.iface_instance, fatPtr.fields[0].type, recv, -1);
+      let args = growable<i32>([cx.conformToSlot(inst, sig.params[0], 'interface inst')]);
+      var pIdx = 1;
+      for (var i = 1; i < argc; i += 1) {
+        let ov = openBody.extra[av + 1 + i];
+        if (let (true, cv) = valMap.get(ov)) {
+          let conformed = if (pIdx < sig.params.length) {
+            cx.conformToSlot(cv, sig.params[pIdx], 'interface arg')
+          } else {
+            cv
+          };
+          args.push(conformed);
+          pIdx += 1;
+        }
+      }
+      let vtbl = b.emit(IrOp.iface_vtable, fatPtr.fields[1].type, recv, -1);
+      let callee = b.emit(
+        IrOp.struct_get,
+        vst.fields[slot].type,
+        vtbl,
+        b.addRef(new IrRefField(vst, ref.key)),
+      );
+      let retVt = if (sig.returns.length == 1) sig.returns[0] else null;
+      let res = b.callRef(callee, args, retVt);
+      if (retVt != null && vt != null) {
+        return coerceToExpectedRef(b, cx, res, vt);
+      }
+      return if (retVt != null) res else -1;
+    }
+    if (ref is OpenRefTupleNew) {
+      let tupVt = typeToValTypeWithSub(wasm, ref.tupleType, func);
+      let st = asWasmStruct(tupVt);
+      if (st == null) {
+        throw new ZirUnsupported('open-specialize: tuple struct missing');
+      }
+      let argc = openBody.extra[av];
+      let fields = new Array<i32>(argc);
+      var fi = 0;
+      for (var i = 0; i < argc; i += 1) {
+        let ov = openBody.extra[av + 1 + i];
+        if (let (true, cv) = valMap.get(ov)) {
+          let conformed = if (fi < st.fields.length) {
+            cx.conformToSlot(cv, st.fields[fi].type, 'tuple element')
+          } else {
+            cv
+          };
+          fields.push(conformed);
+          fi += 1;
+        }
+      }
+      return b.emit(
+        IrOp.struct_new,
+        new ValTypeRef(st) as ValType,
+        b.pushArgList(fields),
+        b.addRef(new IrRefType(st)),
+      );
+    }
+    if (ref is OpenRefTupleGet) {
+      let tup = lookupVal(openBody.extra[av + 1], valMap);
+      let st = asWasmStruct(cx.valueTypeOf(tup)) ??
+          asWasmStruct(typeToValTypeWithSub(wasm, ref.tupleType, func));
+      if (st == null) {
+        throw new ZirUnsupported('open-specialize: tuple get struct missing');
+      }
+      let fieldName = i32ToString(ref.index);
+      let fieldVt = cx.fieldValType(st, fieldName);
+      let read = b.emit(IrOp.struct_get, fieldVt, tup, b.addRef(new IrRefField(st, fieldName)));
+      return if (vt != null) coerceToExpectedRef(b, cx, read, vt) else read;
+    }
+    if (ref is OpenRefRecordNew) {
+      let dispatch = cx.recordDispatchOf(ref.recordType);
+      let argc = openBody.extra[av];
+      let byName = new HashMap<String, i32>();
+      for (var i = 0; i < argc; i += 1) {
+        byName[ref.propNames[i]] = lookupVal(openBody.extra[av + 1 + i], valMap);
+      }
+      let ordered = new Array<i32>(dispatch.fields.length);
+      for (let f in dispatch.fields) {
+        let fname = f.name ?? '';
+        if (let (true, fv) = byName.get(fname)) {
+          ordered.push(cx.conformToSlot(fv, f.type, 'record field'));
+        } else {
+          throw new ZirUnsupported(`open-specialize: record field '${fname}' missing`);
+        }
+      }
+      return cx.packRecord(dispatch, ordered);
+    }
+    if (ref is OpenRefRecordField) {
+      let rawRecv = lookupVal(openBody.extra[av + 1], valMap);
+      let dispatch = cx.recordDispatchOf(ref.recordType);
+      let recv = cx.conformToSlot(rawRecv, new ValTypeRef(dispatch.fatPtrType) as ValType, 'record receiver');
+      let read = cx.recordDispatchRead(dispatch, ref.fieldName, recv);
+      return if (vt != null) coerceToExpectedRef(b, cx, read, vt) else read;
+    }
+    if (ref is OpenRefTemplateLit) {
+      let argc = openBody.extra[av];
+      let loc = b.sourceNode?.loc ?? null;
+      let parts = new Array<i32>(argc * 2 + 1);
+      for (var i = 0; i < argc; i += 1) {
+        parts.push(lowerStringLiteral(cx, new StringLiteral(ref.quasis[i], loc)));
+        let argVal = lookupVal(openBody.extra[av + 1 + i], valMap);
+        parts.push(convertValueToString(cx, argVal, ref.argTypes[i], loc));
+      }
+      parts.push(lowerStringLiteral(cx, new StringLiteral(ref.quasis[ref.quasis.length - 1], loc)));
+      return joinTemplateParts(cx, parts, vt as ValType);
     }
     throw new ZirUnsupported('open-specialize: call ref mismatch');
   }

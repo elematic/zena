@@ -411,4 +411,179 @@ export function checkEnums(d: Dir, t: Tag): i32 {
 }
 `, 1, true);
   });
+
+  test('lowers interfaces, packing/repacking, getters/setters, and narrowing (Stage 3b-2)', async () => {
+    let source = `
+interface Counter {
+  var count: i32;
+  inc(by: i32): i32;
+}
+
+interface NamedCounter extends Counter {
+  label(): String;
+}
+
+class Simple implements NamedCounter {
+  var count: i32;
+  name: String;
+  new(this.count, this.name);
+  inc(by: i32): i32 {
+    this.count += by;
+    return this.count;
+  }
+  label(): String { return this.name; }
+}
+
+class Unrelated {
+  x: i32;
+  new(this.x);
+}
+
+function step(c: Counter, n: i32): i32 {
+  c.count = c.count + 1;
+  return c.inc(n) + c.count;
+}
+
+function maybeStep(c: Counter | null): i32 {
+  return if (c != null) c.inc(1) else 0;
+}
+
+export function runInterfaces(s: Simple | null, u: Unrelated): i32 {
+  let concrete = new Simple(1, 'a');
+  let nc: NamedCounter = concrete;
+  let asIface = concrete as Counter;
+  let arr: Array<Counter> = [concrete as Counter];
+  var total = step(nc, 2) + step(asIface, 3) + maybeStep(s) + (arr.length as i32);
+  if (u is Counter) {
+    let narrowed: Counter = u;
+    total += narrowed.inc(1);
+  }
+  return total;
+}
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let dumps = lowerAllEntryFunctionsToOpen(prog);
+    equal(dumps.length, 3);
+    isTrue(dumps[0].contains('Counter.inc'));
+    isTrue(dumps[0].contains('Counter.get#count'));
+    isTrue(dumps[0].contains('Counter.set#count'));
+    isTrue(dumps[2].contains('pack('));
+    isTrue(dumps[2].contains('repack('));
+
+    let wat = await compileWithOpenLower(source, 3, true);
+    isTrue(wat.contains('call_ref'));
+  });
+
+  test('lowers boxed tuples, boxed records, and destructuring, while bailing on inline aggregates (Stage 3b-2)', async () => {
+    let source = `
+export function aggregates(a: i32, b: i32): i32 {
+  let pair: (i32, (i32, String)) = (a, (b, 'ok'));
+  let first = pair[0];
+  let (x, (y, label)) = pair;
+  let rec: {w: i32, h: i32} = {h: b, w: a};
+  let {w, h as height} = rec;
+  return first + x + y + label.length + rec.w + w + height;
+}
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let dumps = lowerAllEntryFunctionsToOpen(prog);
+    equal(dumps.length, 1);
+    isTrue(dumps[0].contains('tuple('));
+    isTrue(dumps[0].contains('tuple[0]'));
+    isTrue(dumps[0].contains('record('));
+    isTrue(dumps[0].contains('.w'));
+
+    await compileWithOpenLower(source, 1, true);
+
+    // Inline records/tuples still bail cleanly.
+    let (inlineProg, _) = await checkedProgram(`
+type Pt = inline {x: i32, y: i32};
+function sumPt(p: Pt): i32 {
+  return p.x + p.y;
+}
+`, true);
+    let entry = inlineProg.entryPoint as CompilationUnit;
+    let decl = entry.ast.body[1] as FunctionDeclaration;
+    isTrue(lowerFunctionToOpenIr(decl.func, 'sumPt', entry.ast.path, entry.model, true) == null);
+  });
+
+  test('lowers template literals and for-in over FixedArray (Stage 3b-2)', async () => {
+    let source = `
+enum Kind { A, B }
+
+export function formatAndSum(xs: FixedArray<i32>, k: Kind, flag: boolean): i32 {
+  var total = 0;
+  for (let x in xs) {
+    if (x < 0) {
+      continue;
+    }
+    if (x == 99) {
+      break;
+    }
+    total += x;
+  }
+  let raw = \`a=\${total}\`;
+  let msg: String = \`\${raw} k=\${k} ok=\${flag}\`;
+  return total + msg.length;
+}
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let dumps = lowerAllEntryFunctionsToOpen(prog);
+    equal(dumps.length, 1);
+    isTrue(dumps[0].contains('template('));
+    isTrue(dumps[0].contains('array.len'));
+    isTrue(dumps[0].contains('array.get'));
+
+    await compileWithOpenLower(source, 1, true);
+  });
+
+  test('lowers match expressions, patterns, guards, and if-let (Stage 3b-2)', async () => {
+    let source = `
+enum Color { Red, Green, Blue }
+
+class Box {
+  value: i32;
+  new(this.value);
+}
+
+class NamedBox extends Box {
+  label: String;
+  new(value: i32, this.label) : super(value);
+}
+
+export function matchAll(
+  b: Box | null,
+  c: Color,
+  pair: (i32, {tag: i32}),
+): i32 {
+  var score = match (c) {
+    case Color.Red | Color.Blue: 10
+    case Color.Green: 20
+  };
+  score += match (b) {
+    case null: 1
+    case NamedBox {value, label} if value > 0: value + label.length
+    case Box as bx: bx.value
+  };
+  let fromPair = match (pair) {
+    case (0, {tag}): tag
+    case (let n, {tag}): n + tag
+  };
+  score += fromPair;
+  if (let NamedBox {value} = b) {
+    score += value;
+  }
+  let bonus = if (let Box {value} = b) value else 0;
+  return score + bonus;
+}
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let dumps = lowerAllEntryFunctionsToOpen(prog);
+    equal(dumps.length, 1);
+    isTrue(dumps[0].contains('ref.test'));
+    isTrue(dumps[0].contains('tuple[0]'));
+    isTrue(dumps[0].contains('.tag'));
+
+    await compileWithOpenLower(source, 1, true);
+  });
 });
