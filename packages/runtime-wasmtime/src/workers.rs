@@ -1,0 +1,291 @@
+//! `zena:host/channels` and `zena:host/workers`: channels of byte
+//! messages, and workers, which are other instances of the calling
+//! program on threads of their own. The WIT is in
+//! `packages/stdlib/zena/host-wit/host.wit`, the guest side is
+//! `packages/stdlib/zena/worker/component.zena`, and the design is
+//! `docs/design/concurrency.md`.
+//!
+//! A channel is a bounded queue that both ends can clone. Its ends are
+//! plain Rust values in a store's resource table, so moving one to
+//! another instance is taking it out of one table and putting it in
+//! another.
+//!
+//! A worker has a store of its own on a thread of its own, with a
+//! current-thread tokio runtime ([`crate::component::run_main`]), as a
+//! `zena:wasm` run and an extension have. What makes it a worker is
+//! that its component is the caller's: the store data of the caller
+//! keeps the component it was instantiated from and a [`WorkerSeed`],
+//! which builds the store data of another instance like it.
+//!
+//! Nothing here stops a worker. A worker ends when its entry returns,
+//! which a worker that reads its input does when the last sender of
+//! that channel is dropped, as it is when its parent's store goes away.
+
+use std::sync::Arc;
+
+use wasmtime::component::{Accessor, Component, HasSelf, Resource};
+use wasmtime::error::Context as _;
+use wasmtime::{Engine, Result, Store};
+
+use crate::component::ComponentState;
+use crate::component::bindings::zena::host::{channels, workers};
+use crate::engine::NO_DEADLINE;
+
+/// The sending end of a channel, in a store's resource table.
+pub struct SenderState {
+    tx: async_channel::Sender<Vec<u8>>,
+}
+
+/// The receiving end of a channel, in a store's resource table.
+pub struct ReceiverState {
+    rx: async_channel::Receiver<Vec<u8>>,
+}
+
+/// A worker, to the instance that started it: how it ended, once it
+/// has.
+pub struct WorkerState {
+    done: tokio::sync::watch::Receiver<Option<workers::Finished>>,
+}
+
+/// Builds the store data of another instance of a program: the same
+/// arguments, environment, directories, standard streams and grant as
+/// the instance it was made for. An embedder gives one to
+/// [`ComponentState::with_worker_seed`]; without one, the program's
+/// workers fail to start.
+#[derive(Clone)]
+pub struct WorkerSeed {
+    make_state: Arc<dyn Fn(&Engine) -> Result<ComponentState> + Send + Sync>,
+    /// Whether the instance's file system is a mounted VFS, which
+    /// changes what the linker binds `wasi:filesystem` to.
+    pub(crate) use_vfs: bool,
+}
+
+impl WorkerSeed {
+    pub fn new(
+        make_state: impl Fn(&Engine) -> Result<ComponentState> + Send + Sync + 'static,
+    ) -> WorkerSeed {
+        WorkerSeed {
+            make_state: Arc::new(make_state),
+            use_vfs: false,
+        }
+    }
+
+    pub(crate) fn with_vfs(mut self, use_vfs: bool) -> WorkerSeed {
+        self.use_vfs = use_vfs;
+        self
+    }
+}
+
+fn finished(outcome: workers::WorkerOutcome, exit_code: i32, message: String) -> workers::Finished {
+    workers::Finished {
+        outcome,
+        exit_code,
+        message,
+    }
+}
+
+fn failed(message: impl Into<String>) -> workers::Finished {
+    finished(workers::WorkerOutcome::Failed, 0, message.into())
+}
+
+/// The export a program that can start workers has, which the host
+/// calls in each worker. The program's side of it is
+/// `packages/stdlib/zena/worker/component.zena`.
+const WORKER_EXPORT: &str = "zena-worker";
+
+/// Instantiates `component` again in a store of its own and calls its
+/// worker export, on the calling thread, and reports how that ended.
+/// `entry` is the program's own number for what the worker runs.
+fn run_worker(
+    engine: &Engine,
+    component: &Component,
+    seed: &WorkerSeed,
+    entry: u32,
+    input: ReceiverState,
+    output: SenderState,
+) -> workers::Finished {
+    if component.get_export_index(None, WORKER_EXPORT).is_none() {
+        return failed(format!("the program has no export `{WORKER_EXPORT}`"));
+    }
+    let mut state = match (seed.make_state)(engine) {
+        Ok(state) => state,
+        Err(e) => return failed(format!("{e:#}")),
+    };
+    state.worker_connection = Some((entry, input, output));
+    state.worker_seed = Some(seed.clone());
+    let mut store = Store::new(engine, state);
+    if crate::engine::is_interruptible(engine) {
+        // A store on the interruptible engine traps at its first call
+        // unless it has a deadline. The caller's time limit, if it has
+        // one, does not reach its workers.
+        store.set_epoch_deadline(NO_DEADLINE);
+        store.epoch_deadline_trap();
+    }
+    let linker = match crate::component::linker_for_worker(engine, component, seed.use_vfs) {
+        Ok(linker) => linker,
+        Err(e) => return failed(format!("{e:#}")),
+    };
+    let called = crate::component::run_main(&mut store, &linker, component, WORKER_EXPORT);
+    let finished = match called {
+        Ok(_) => finished(workers::WorkerOutcome::Returned, 0, String::new()),
+        Err(e) => {
+            if let Some(code) = crate::exit_code(&e) {
+                finished(workers::WorkerOutcome::Exited, code, String::new())
+            } else {
+                let mut message = format!("{e:?}");
+                if let Some(bt) = e.downcast_ref::<wasmtime::WasmBacktrace>() {
+                    message.push_str(&format!("\nWasm Backtrace:\n{bt}"));
+                }
+                finished(workers::WorkerOutcome::Trapped, 0, message)
+            }
+        }
+    };
+    // Before the answer is sent: dropping the store drops the worker's
+    // ends of its channels, so whoever waits for the worker and then
+    // reads its output finds the channel closed.
+    drop(store);
+    finished
+}
+
+impl channels::Host for ComponentState {
+    fn channel(
+        &mut self,
+        capacity: u32,
+    ) -> Result<(Resource<SenderState>, Resource<ReceiverState>)> {
+        let (tx, rx) = async_channel::bounded(capacity.max(1) as usize);
+        let sender = self.table.push(SenderState { tx }).context("sender")?;
+        let receiver = self.table.push(ReceiverState { rx }).context("receiver")?;
+        Ok((sender, receiver))
+    }
+}
+
+impl channels::HostSender for ComponentState {
+    fn clone(&mut self, this: Resource<SenderState>) -> Result<Resource<SenderState>> {
+        let tx = self.table.get(&this).context("sender")?.tx.clone();
+        self.table.push(SenderState { tx }).context("sender")
+    }
+
+    fn drop(&mut self, rep: Resource<SenderState>) -> Result<()> {
+        self.table.delete(rep).context("sender")?;
+        Ok(())
+    }
+}
+
+impl channels::HostSenderWithStore<ComponentState> for HasSelf<ComponentState> {
+    async fn send(
+        accessor: &Accessor<ComponentState, Self>,
+        this: Resource<SenderState>,
+        bytes: Vec<u8>,
+    ) -> Result<bool> {
+        let tx = accessor.with(|mut access| -> Result<_> {
+            Ok(access.get().table.get(&this).context("sender")?.tx.clone())
+        })?;
+        Ok(tx.send(bytes).await.is_ok())
+    }
+}
+
+impl channels::HostReceiver for ComponentState {
+    fn clone(&mut self, this: Resource<ReceiverState>) -> Result<Resource<ReceiverState>> {
+        let rx = self.table.get(&this).context("receiver")?.rx.clone();
+        self.table.push(ReceiverState { rx }).context("receiver")
+    }
+
+    fn drop(&mut self, rep: Resource<ReceiverState>) -> Result<()> {
+        self.table.delete(rep).context("receiver")?;
+        Ok(())
+    }
+}
+
+impl channels::HostReceiverWithStore<ComponentState> for HasSelf<ComponentState> {
+    async fn receive(
+        accessor: &Accessor<ComponentState, Self>,
+        this: Resource<ReceiverState>,
+    ) -> Result<Option<Vec<u8>>> {
+        let rx = accessor.with(|mut access| -> Result<_> {
+            Ok(access
+                .get()
+                .table
+                .get(&this)
+                .context("receiver")?
+                .rx
+                .clone())
+        })?;
+        Ok(rx.recv().await.ok())
+    }
+}
+
+impl workers::Host for ComponentState {
+    fn connection(
+        &mut self,
+    ) -> Result<Option<(u32, Resource<ReceiverState>, Resource<SenderState>)>> {
+        let Some((entry, input, output)) = self.worker_connection.take() else {
+            return Ok(None);
+        };
+        let input = self.table.push(input).context("receiver")?;
+        let output = self.table.push(output).context("sender")?;
+        Ok(Some((entry, input, output)))
+    }
+}
+
+impl workers::HostWorker for ComponentState {
+    fn start(
+        &mut self,
+        entry: u32,
+        input: Resource<ReceiverState>,
+        output: Resource<SenderState>,
+    ) -> Result<Resource<WorkerState>> {
+        let input = self.table.delete(input).context("receiver")?;
+        let output = self.table.delete(output).context("sender")?;
+        let (tx, done) = tokio::sync::watch::channel(None);
+        match (self.worker_seed.clone(), self.component.clone()) {
+            (Some(seed), Some(component)) => {
+                let engine = self.engine.clone();
+                std::thread::Builder::new()
+                    .name(format!("zena-worker {entry}"))
+                    .stack_size(crate::engine::DEFAULT_ASYNC_STACK_SIZE)
+                    .spawn(move || {
+                        let finished =
+                            run_worker(&engine, &component, &seed, entry, input, output);
+                        let _ = tx.send(Some(finished));
+                    })
+                    .context("failed to spawn a worker thread")?;
+            }
+            _ => {
+                let _ = tx.send(Some(failed(
+                    "this host does not start workers for this program",
+                )));
+            }
+        }
+        self.table.push(WorkerState { done }).context("worker")
+    }
+
+    fn drop(&mut self, rep: Resource<WorkerState>) -> Result<()> {
+        self.table.delete(rep).context("worker")?;
+        Ok(())
+    }
+}
+
+impl workers::HostWorkerWithStore<ComponentState> for HasSelf<ComponentState> {
+    async fn wait(
+        accessor: &Accessor<ComponentState, Self>,
+        this: Resource<WorkerState>,
+    ) -> Result<workers::Finished> {
+        let mut done = accessor.with(|mut access| -> Result<_> {
+            Ok(access
+                .get()
+                .table
+                .get(&this)
+                .context("worker")?
+                .done
+                .clone())
+        })?;
+        loop {
+            if let Some(finished) = done.borrow_and_update().as_ref() {
+                return Ok(finished.clone());
+            }
+            if done.changed().await.is_err() {
+                return Ok(failed("the worker's thread vanished"));
+            }
+        }
+    }
+}

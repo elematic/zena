@@ -1,0 +1,77 @@
+// zena:worker, in a program of its own: `fixtures/workers.zena`, a
+// component compiled by the package's `build:fixtures` script. Each
+// test runs one of its scenarios and reads what the program and its
+// workers printed and how they ended, which a test cannot see of its
+// own program. `channel_test.zena` starts workers of the test program.
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue } from 'zena:assert';
+import { readFileBytes } from 'zena:fs';
+import { RunOutcome, RunResult, runModule } from 'zena:wasm';
+
+let program = 'packages/stdlib/tests/worker/fixtures/workers.wasm';
+
+/** A component of the same build that starts no workers. */
+let programWithoutWorkers = 'packages/stdlib/tests/wasm/fixtures/cli.wasm';
+
+/** Whether the bytes of `text` occur in `bytes`. */
+function containsText(bytes: FixedArray<u8>, text: String): boolean {
+  let wanted = new GrowableArray<u8>();
+  for (let byte in text.utf8) {
+    wanted.push(byte);
+  }
+  for (let start in 0..(bytes.length - wanted.length + 1)) {
+    var matches = true;
+    for (let i in 0..wanted.length) {
+      if (bytes[start + i] != wanted[i]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function scenario(name: String): Future<RunResult> {
+  let result = await runModule(program, {args: ['workers', name]});
+  equal(result.outcome, RunOutcome.Returned, result.message);
+  equal(result.exitCode, 0);
+  return result;
+}
+
+export let tests = suite('worker', () => {
+  test('only a program that can start a worker exports zena-worker', async () => {
+    isTrue(containsText(await readFileBytes(program), 'zena-worker'));
+    isFalse(containsText(await readFileBytes(programWithoutWorkers), 'zena-worker'));
+  });
+
+  test('a worker answers each message, and ends when its input closes', async () => {
+    let result = await scenario('double');
+    equal(result.stdout,
+        '2,22,42,\n4,24,44,\n6,26,46,\nempty:0\nreturned\nclosed\n');
+  });
+
+  test('a worker has its own copy of a library variable', async () => {
+    let result = await scenario('marker');
+    equal(result.stdout, 'first:1,\nsecond:1,\nparent:12\n');
+  });
+
+  test('a worker that fails or exits is reported, and its output closes', async () => {
+    let result = await scenario('endings');
+    equal(result.stdout, 'trapped\nclosed\nexited:3\n');
+    isTrue(result.stderr.contains('worker: the worker failed on purpose'));
+  });
+
+  test("a worker writes to its parent's standard output", async () => {
+    let result = await scenario('prints');
+    equal(result.stdout, 'from the worker\nreturned\n');
+  });
+
+  test('workers started on one channel share its messages', async () => {
+    let result = await scenario('shared');
+    equal(result.stdout,
+        'total:1640\nreturned\nreturned\nreturned\nreturned\nclosed\n');
+  });
+});

@@ -47,6 +47,7 @@ mod fs_read;
 pub mod http_client;
 mod terminal;
 pub mod vfs;
+pub mod workers;
 
 /// Prints wasmtime's log records to stderr when `ZENA_RUST_LOG` is set, in
 /// `RUST_LOG` syntax. `ZENA_RUST_LOG=wasmtime::runtime::store::gc=trace`

@@ -1,0 +1,204 @@
+// The program the zena:worker tests run, compiled to a component by the
+// stdlib package's `build:fixtures` script. In the parent, `main`
+// dispatches on its first argument and prints what the test reads. In a
+// worker, the function the parent named runs, and `main` does not.
+import {Future} from 'zena:async';
+import {exit, getArguments} from 'zena:cli';
+import {Own, fixed} from 'zena:core';
+import {
+  ByteReceiver,
+  ByteSender,
+  WorkerOutcome,
+  byteChannel,
+  spawnWorker,
+  startWorker,
+} from 'zena:worker';
+
+/** Set by `main` in the parent. A worker has its own, still 0. */
+var marker = 0;
+
+function bytesOf(values: FixedArray<i32>) {
+  let bytes = new FixedArray<u8>(values.length, 0 as u8);
+  for (let i in 0..values.length) {
+    bytes[i] = values[i] as u8;
+  }
+  return bytes;
+}
+
+function textOf(bytes: FixedArray<u8>) {
+  var text = '';
+  for (let byte in bytes) {
+    text = `${text}${byte as i32},`;
+  }
+  return text;
+}
+
+function outcomeName(outcome: WorkerOutcome) {
+  if (outcome == WorkerOutcome.Returned) {
+    return 'returned';
+  }
+  if (outcome == WorkerOutcome.Exited) {
+    return 'exited';
+  }
+  if (outcome == WorkerOutcome.Trapped) {
+    return 'trapped';
+  }
+  return 'failed';
+}
+
+/** Sends each message back with every byte doubled. */
+async function double(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  while (let (true, message) = await input.receive()) {
+    let reply = new FixedArray<u8>(message.length, 0 as u8);
+    for (let i in 0..message.length) {
+      reply[i] = (message[i] as i32) * 2 as u8;
+    }
+    await output.send(reply);
+  }
+}
+
+/** Sends its own copy of `marker`, then returns. */
+async function reportMarker(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  marker += 1;
+  await output.send(bytesOf(fixed([marker])));
+}
+
+/** Throws before it reads anything. */
+async function fails(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  throw new Error('the worker failed on purpose');
+}
+
+/** Ends itself with a status. */
+async function exits(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  exit(3);
+}
+
+/** Prints, for the test of a worker's standard output. */
+async function prints(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  console.log('from the worker');
+}
+
+async function runDouble(): Future<i32> {
+  let worker = spawnWorker(double);
+  for (let n in 1..4) {
+    await worker.send(bytesOf(fixed([n, n + 10, n + 20])));
+    if (let (true, reply) = await worker.receive()) {
+      console.log(textOf(reply));
+    }
+  }
+  // An empty message is a message.
+  await worker.send(new FixedArray<u8>(0, 0 as u8));
+  if (let (true, reply) = await worker.receive()) {
+    console.log(`empty:${reply.length}`);
+  }
+  worker.close();
+  let finished = await worker.wait();
+  console.log(outcomeName(finished.outcome));
+  if (let (true, late) = await worker.receive()) {
+    console.log('a message after the worker ended');
+  } else {
+    console.log('closed');
+  }
+  return 0;
+}
+
+async function runMarker(): Future<i32> {
+  marker = 12;
+  let first = spawnWorker(reportMarker);
+  let second = spawnWorker(reportMarker);
+  if (let (true, reply) = await first.receive()) {
+    console.log(`first:${textOf(reply)}`);
+  }
+  if (let (true, reply) = await second.receive()) {
+    console.log(`second:${textOf(reply)}`);
+  }
+  console.log(`parent:${marker}`);
+  return 0;
+}
+
+async function runEndings(): Future<i32> {
+  let failed = spawnWorker(fails);
+  let how = await failed.wait();
+  console.log(outcomeName(how.outcome));
+  if (let (true, reply) = await failed.receive()) {
+    console.log('a message from a worker that failed');
+  } else {
+    console.log('closed');
+  }
+  let exited = await spawnWorker(exits).wait();
+  console.log(`${outcomeName(exited.outcome)}:${exited.exitCode}`);
+  return 0;
+}
+
+async function runPrints(): Future<i32> {
+  let finished = await spawnWorker(prints).wait();
+  console.log(outcomeName(finished.outcome));
+  return 0;
+}
+
+/** Four workers read one channel of jobs and write one channel of results. */
+async function runShared(): Future<i32> {
+  let (jobs, jobsEnd) = byteChannel();
+  let (resultsEnd, results) = byteChannel();
+  let first = startWorker(double, jobsEnd.clone(), resultsEnd.clone());
+  let second = startWorker(double, jobsEnd.clone(), resultsEnd.clone());
+  let third = startWorker(double, jobsEnd.clone(), resultsEnd.clone());
+  let fourth = startWorker(double, jobsEnd, resultsEnd);
+  let count = 40;
+  var sent = 0;
+  var total = 0;
+  var received = 0;
+  // Sending and receiving take turns, so neither channel fills while
+  // the other end waits.
+  while (received < count) {
+    if (sent < count) {
+      await jobs.send(bytesOf(fixed([sent + 1])));
+      sent += 1;
+      if (sent == count) {
+        jobs.close();
+      }
+    }
+    if (let (true, reply) = await results.receive()) {
+      total += reply[0] as i32;
+      received += 1;
+    }
+  }
+  console.log(`total:${total}`);
+  let endings = [
+    await first.wait(),
+    await second.wait(),
+    await third.wait(),
+    await fourth.wait()
+  ];
+  for (let ending in endings) {
+    console.log(outcomeName(ending.outcome));
+  }
+  if (let (true, late) = await results.receive()) {
+    console.log('a result after every worker ended');
+  } else {
+    console.log('closed');
+  }
+  return 0;
+}
+
+export async function main(): Future<i32> {
+  let args = getArguments();
+  let which = if (args.length > 1) args[1] else '';
+  if (which == 'double') {
+    return await runDouble();
+  }
+  if (which == 'marker') {
+    return await runMarker();
+  }
+  if (which == 'endings') {
+    return await runEndings();
+  }
+  if (which == 'prints') {
+    return await runPrints();
+  }
+  if (which == 'shared') {
+    return await runShared();
+  }
+  console.log(`unknown scenario: ${which}`);
+  return 2;
+}

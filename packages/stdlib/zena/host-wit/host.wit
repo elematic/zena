@@ -357,6 +357,84 @@ interface permissions {
   set-executable: func(path: string, executable: bool) -> result<_, string>;
 }
 
+/// Channels: bounded queues of byte messages, held by the host, between
+/// the instances of one program. The Zena side is `zena:worker`, and the
+/// design is `docs/design/concurrency.md`.
+interface channels {
+  /// A handle to the sending end of a channel. The channel closes when
+  /// the last handle to its sending end is dropped.
+  resource sender {
+    /// Puts `bytes` in the channel as one message, waiting while the
+    /// channel is full. False when every receiver is gone; the message
+    /// is then dropped.
+    send: async func(bytes: list<u8>) -> bool;
+
+    /// Another handle to the same end.
+    clone: func() -> sender;
+  }
+
+  /// A handle to the receiving end of a channel. Each message goes to
+  /// one receiver.
+  resource receiver {
+    /// Takes the next message, waiting while the channel is empty. None
+    /// when the channel is empty and every sender is gone.
+    receive: async func() -> option<list<u8>>;
+
+    /// Another handle to the same end.
+    clone: func() -> receiver;
+  }
+
+  /// A channel that holds up to `capacity` messages (at least one).
+  channel: func(capacity: u32) -> tuple<sender, receiver>;
+}
+
+/// Workers: other instances of the calling program, each on a thread of
+/// its own. Needs no grant: a worker can do nothing its parent cannot.
+interface workers {
+  use channels.{sender, receiver};
+
+  /// How a worker ended.
+  enum worker-outcome {
+    /// Its entry returned.
+    returned,
+    /// It ended itself with `exit(code)`.
+    exited,
+    /// It trapped. `message` has the trap and its backtrace.
+    trapped,
+    /// It did not start: the program does not export `zena-worker`, or
+    /// could not be instantiated again. `message` says which.
+    failed,
+  }
+
+  record finished {
+    outcome: worker-outcome,
+    /// The code of `exited`; 0 otherwise.
+    exit-code: s32,
+    message: string,
+  }
+
+  /// A worker: another instance of the calling program, on a thread of
+  /// its own. Dropping the handle does not stop the worker.
+  resource worker {
+    /// Starts a worker and calls its export `zena-worker`, an async
+    /// function with no parameters and no result, which a program that
+    /// can start workers exports. The worker has the caller's
+    /// arguments, environment, directories and standard streams, and
+    /// `connection` gives it `entry`, `input` and `output`. `entry` is
+    /// a number the program chose: the host passes it on and does not
+    /// read it.
+    start: static func(entry: u32, input: receiver, output: sender) -> worker;
+
+    /// Waits for the worker to end. Waiting again gives the same answer.
+    wait: async func() -> finished;
+  }
+
+  /// In a worker: the number and the two ends its parent passed to
+  /// `start`. None in a program that is not a worker, and after the
+  /// first call.
+  connection: func() -> option<tuple<u32, receiver, sender>>;
+}
+
 world command {
   import stack-trace;
   import process;
@@ -366,4 +444,6 @@ world command {
   import secrets;
   import terminal;
   import permissions;
+  import channels;
+  import workers;
 }

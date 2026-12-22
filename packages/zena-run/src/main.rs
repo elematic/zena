@@ -89,33 +89,42 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let mut wasi_builder = WasiCtxBuilder::new();
-    wasi_builder.inherit_stdio().inherit_env();
     // argv[0] is the program, by the usual convention.
     let mut guest_args = vec![cli.file.clone()];
     guest_args.extend_from_slice(&cli.args);
-    wasi_builder.args(&guest_args);
 
     let mut path_map: zena_runtime::PathMap = Vec::new();
     for dir in &cli.dirs {
         let mapping = DirMapping::parse(dir);
         let host = std::fs::canonicalize(&mapping.host)
             .with_context(|| format!("--dir {}: no such directory", mapping.host))?;
-        wasi_builder.preopened_dir(&host, &mapping.guest, FsPerms::ReadWrite)?;
         path_map.push((mapping.guest, host));
     }
 
     let spawn = zena_runtime::spawn_allowed(cli.allow_spawn);
     let extensions = zena_runtime::extensions_allowed(cli.allow_extensions);
-    let grant = if spawn || extensions {
-        Some(Grant {
-            path_map,
-            debug: cli.debug,
-            spawn,
-            extensions,
-        })
-    } else {
-        None
+    let debug = cli.debug;
+
+    // The store data of the program, and of each worker it starts
+    // (`zena:worker`).
+    let make_state = move |engine: &wasmtime::Engine| -> wasmtime::Result<ComponentState> {
+        let mut wasi_builder = WasiCtxBuilder::new();
+        wasi_builder.inherit_stdio().inherit_env();
+        wasi_builder.args(&guest_args);
+        for (guest, host) in &path_map {
+            wasi_builder.preopened_dir(host, guest, FsPerms::ReadWrite)?;
+        }
+        let grant = if spawn || extensions {
+            Some(Grant {
+                path_map: path_map.clone(),
+                debug,
+                spawn,
+                extensions,
+            })
+        } else {
+            None
+        };
+        Ok(ComponentState::new(engine, wasi_builder.build(), grant))
     };
 
     let component = if cli.no_cache {
@@ -124,9 +133,10 @@ fn main() -> Result<()> {
         zena_runtime::cache::load_component_variant(&engine, path, cli.debug, false)?
     };
     let linker = zena_runtime::component::linker_for(&engine, &component)?;
+    let state = make_state(&engine)?;
     let mut store = Store::new(
         &engine,
-        ComponentState::new(&engine, wasi_builder.build(), grant),
+        state.with_worker_seed(zena_runtime::workers::WorkerSeed::new(make_state)),
     );
     match zena_runtime::component::run_main(&mut store, &linker, &component, &cli.invoke) {
         Ok(results) => {
