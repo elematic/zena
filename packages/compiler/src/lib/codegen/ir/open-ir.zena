@@ -11,7 +11,8 @@ import { StringBuilder, f64ToString, i32ToString, i64ToString, growable } from '
 import { CallExpression, ContractClause, Node, NodeId } from '../../ast.zena';
 import { Symbol, SymbolId } from '../../scope/symbol.zena';
 import {
-  ClassType, InterfaceType, RecordType, Type, TypeParameterType, typeToString,
+  ClassType, InterfaceType, RecordType, TupleType, Type, TypeParameterType,
+  typeToString,
 } from '../../types.zena';
 import {
   IrBlock, IrOp, IrSuccessor, OperandShape, extraOperandCounts, irOpName,
@@ -67,14 +68,34 @@ export sealed class OpenRef {
     access: Node | null,
     typeArgs: Array<Type> | null,
   )
-  /** Interface method call target. */
+  /** Interface fat-pointer pack from a concrete class (`ClassType` -> `InterfaceType`). */
+  case OpenRefIfacePack(
+    sourceClass: ClassType,
+    targetInterface: InterfaceType,
+    nullable: boolean,
+  )
+  /** Interface fat-pointer repack from a sub-interface (`InterfaceType` -> `InterfaceType`). */
+  case OpenRefIfaceRepack(
+    sourceInterface: InterfaceType,
+    targetInterface: InterfaceType,
+    nullable: boolean,
+  )
+  /** Interface method/accessor call target. */
   case OpenRefInterfaceMethod(
     interfaceType: InterfaceType,
     key: String,
     typeArgs: Array<Type> | null,
   )
+  /** Boxed tuple construction (`(a, b, ...)`). */
+  case OpenRefTupleNew(tupleType: TupleType)
+  /** Boxed tuple element read (`t[index]`). */
+  case OpenRefTupleGet(tupleType: TupleType, index: i32)
+  /** Boxed record construction (`{ a: 1, b: 2 }`). */
+  case OpenRefRecordNew(recordType: RecordType, propNames: Array<String>)
   /** Record field read target. */
   case OpenRefRecordField(recordType: RecordType, fieldName: String)
+  /** Template literal join over quasis and lowered interpolation values. */
+  case OpenRefTemplateLit(quasis: Array<String>, argTypes: Array<Type>)
   /** Class constructor allocation (`new Foo(...)` / `new Foo.named(...)`). */
   case OpenRefNew(classType: ClassType, ctorName: String)
   /** Static class field or static accessor (`Foo.x`). */
@@ -688,8 +709,16 @@ export function openRefName(r: OpenRef): String {
     case OpenRefMember {classType, key, takes}:
       `${classType.name}.${key}` + (if (takes) ' (take)' else '')
     case OpenRefMethod {classType, slotName}: `${classType.name}.${slotName}`
+    case OpenRefIfacePack {sourceClass, targetInterface, nullable}:
+      `pack(${sourceClass.name} -> ${targetInterface.name}${if (nullable) '?' else ''})`
+    case OpenRefIfaceRepack {sourceInterface, targetInterface, nullable}:
+      `repack(${sourceInterface.name} -> ${targetInterface.name}${if (nullable) '?' else ''})`
     case OpenRefInterfaceMethod {interfaceType, key}: `${interfaceType.name}.${key}`
+    case OpenRefTupleNew {tupleType}: `tuple(${typeToString(tupleType)})`
+    case OpenRefTupleGet {index}: `tuple[${i32ToString(index)}]`
+    case OpenRefRecordNew {recordType}: `record(${typeToString(recordType)})`
     case OpenRefRecordField {fieldName}: `.${fieldName}`
+    case OpenRefTemplateLit {quasis}: `template(${i32ToString(quasis.length)} quasis)`
     case OpenRefNew {classType, ctorName}: `new ${classType.name}.${ctorName}`
     case OpenRefStaticField {classType, fieldName}: `${classType.name}::${fieldName}`
     case OpenRefStaticMethod {classType, slotName}: `${classType.name}::${slotName}`
