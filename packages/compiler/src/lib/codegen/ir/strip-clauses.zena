@@ -1,0 +1,235 @@
+/**
+ * ZIR clause check stripping pass: removes non-runtime contract checks
+ * (`spec` clauses, verifier-only `isFact` refinement checks, `debug`
+ * clauses in non-debug builds), checks proved by the static verifier
+ * (`ProvedChecks`), and `old(e)` evaluations whose owning `ensures`
+ * clauses were stripped.
+ *
+ * Runs right after lowering and verification in a single-lowering build
+ * (`ModuleGenerator.buildVerifier`), before per-function cleanup and
+ * optimization, so verification and code generation share one lowering
+ * pass instead of running reachability and lowering twice.
+ */
+import { HashMap, HashSet } from 'zena:collections';
+import { ContractClause, ContractKind, ContractMode, NodeId } from '../../ast.zena';
+import { runBlockCleanup } from './blockmerge.zena';
+import {
+  IrBlock, IrBody, IrClauseCheck, IrOldValue, IrOp, IrScratch,
+} from './ir.zena';
+
+/**
+ * Strips non-runtime and proved contract checks and their dead `old(e)`
+ * evaluations from `body`, clears `body.sources`, and cleans up any
+ * blocks stranded by the removed checks.
+ *
+ * Returns the number of checks and `old(e)` evaluations stripped.
+ */
+export function stripClauses(
+  body: IrBody,
+  debugContracts: boolean,
+  provedClauses: HashSet<NodeId> | null,
+  provedCasts: HashMap<NodeId, HashSet<NodeId>> | null,
+  scratch: IrScratch,
+): i32 {
+  let sources = body.sources;
+  body.sources = null;
+  if (sources == null) {
+    return 0;
+  }
+  let {clauses, olds} = sources;
+  if (clauses.length == 0 && olds.length == 0) {
+    return 0;
+  }
+
+  // Decide which clause checks to strip and which `ensures` clauses survive.
+  let stripClause = new Array<boolean>(clauses.length);
+  let keptEnsures = new HashSet<NodeId>();
+  var anyClauseStripped = false;
+  for (let rec in clauses) {
+    let strip = shouldStripClause(rec, debugContracts, provedClauses, provedCasts);
+    stripClause.push(strip);
+    if (strip) {
+      anyClauseStripped = true;
+    } else if (rec.clause.kind == ContractKind.Ensures) {
+      keptEnsures.add(rec.clause.id);
+    }
+  }
+
+  // Decide which `old(e)` evaluations are dead (their owning `ensures` clause
+  // did not survive).
+  let stripOld = new Array<boolean>(olds.length);
+  var anyOldStripped = false;
+  for (let old in olds) {
+    let strip = !keptEnsures.has(old.clause.id);
+    stripOld.push(strip);
+    if (strip) {
+      anyOldStripped = true;
+    }
+  }
+
+  if (!anyClauseStripped && !anyOldStripped) {
+    return 0;
+  }
+
+  var stripped = 0;
+
+  // Step 1: bypass outermost stripped clause checks. Any check enclosed
+  // within another stripped check or within a stripped `old(e)` range is
+  // skipped because bypassing the enclosing span already bypasses it.
+  for (var i = 0; i < clauses.length; i += 1) {
+    if (!stripClause[i]) { continue; }
+    let rec = clauses[i];
+    if (rec.entryBlock < 0) { continue; }
+    if (isEnclosedInStripped(rec, i, clauses, stripClause, olds, stripOld)) {
+      continue;
+    }
+    let block = body.blocks[rec.entryBlock];
+    let pos = rec.entryPos;
+    if (pos < 0 || pos >= block.insts.length) {
+      continue;
+    }
+    while (block.insts.length > pos) {
+      let inst = block.insts.pop();
+      nopInst(body, inst);
+    }
+    appendBranch(body, rec.entryBlock, rec.passes);
+    stripped += 1;
+  }
+
+  // Step 2: strip dead `old(e)` evaluations in reverse emission order so
+  // splitting a later `endBlock` never invalidates an earlier span's indices.
+  var oi = olds.length - 1;
+  while (oi >= 0) {
+    if (stripOld[oi]) {
+      let old = olds[oi];
+      if (old.startBlock >= 0 && old.endBlock >= 0) {
+        if (old.startBlock == old.endBlock) {
+          if (old.endPos > old.startPos) {
+            let block = body.blocks[old.startBlock];
+            var p = old.startPos;
+            while (p < old.endPos && p < block.insts.length) {
+              nopInst(body, block.insts[p]);
+              p += 1;
+            }
+            stripped += 1;
+          }
+        } else {
+          // Multi-block `old(e)`: move the suffix of `endBlock` after `endPos`
+          // into a fresh continuation block, truncate `startBlock` at
+          // `startPos`, and branch directly to the continuation.
+          let startB = body.blocks[old.startBlock];
+          let endB = body.blocks[old.endBlock];
+          let contId = body.blocks.length;
+          let contB = new IrBlock();
+          body.blocks.push(contB);
+          var p = old.endPos;
+          while (p < endB.insts.length) {
+            let inst = endB.insts[p];
+            contB.insts.push(inst);
+            body.instBlock[inst] = contId;
+            p += 1;
+          }
+          while (endB.insts.length > old.endPos) {
+            endB.insts.pop();
+          }
+          while (startB.insts.length > old.startPos) {
+            let inst = startB.insts.pop();
+            nopInst(body, inst);
+          }
+          appendBranch(body, old.startBlock, contId);
+          stripped += 1;
+        }
+      }
+    }
+    oi -= 1;
+  }
+
+  if (stripped > 0) {
+    runBlockCleanup(body, scratch);
+  }
+  return stripped;
+}
+
+function shouldStripClause(
+  rec: IrClauseCheck,
+  debugContracts: boolean,
+  provedClauses: HashSet<NodeId> | null,
+  provedCasts: HashMap<NodeId, HashSet<NodeId>> | null,
+): boolean {
+  if (rec.isHostCheck) {
+    return false;
+  }
+  if (rec.isFact) {
+    return true;
+  }
+  let {clause} = rec;
+  if (clause.mode == ContractMode.Spec) {
+    return true;
+  }
+  if (clause.mode == ContractMode.Debug && !debugContracts) {
+    return true;
+  }
+  let cast = rec.cast;
+  if (cast != null) {
+    if (provedCasts != null) {
+      if (let (true, set) = provedCasts.get(cast.id)) {
+        return set.has(clause.id);
+      }
+    }
+    return false;
+  }
+  return clause.kind != ContractKind.Where && provedClauses != null && provedClauses.has(clause.id);
+}
+
+/**
+ * Whether `rec` (at index `idx`) lies strictly inside another stripped
+ * clause check or inside a stripped `old(e)` evaluation.
+ */
+function isEnclosedInStripped(
+  rec: IrClauseCheck,
+  idx: i32,
+  clauses: GrowableArray<IrClauseCheck>,
+  stripClause: GrowableArray<boolean>,
+  olds: GrowableArray<IrOldValue>,
+  stripOld: GrowableArray<boolean>,
+): boolean {
+  for (var j = 0; j < clauses.length; j += 1) {
+    if (j == idx || !stripClause[j]) { continue; }
+    let outer = clauses[j];
+    if (outer.first <= rec.first && rec.check <= outer.check) {
+      return true;
+    }
+  }
+  for (var j = 0; j < olds.length; j += 1) {
+    if (!stripOld[j]) { continue; }
+    let old = olds[j];
+    if (old.last >= old.first && old.first <= rec.first && rec.check <= old.last) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function nopInst(body: IrBody, inst: i32): void {
+  body.opcode[inst] = IrOp.nop as i32;
+  body.typeId[inst] = -1;
+  body.a[inst] = -1;
+  body.b[inst] = -1;
+  if (body.tryJoin.has(inst)) {
+    body.tryJoin.delete(inst);
+  }
+}
+
+/** Appends an unconditional zero-arg `br target` terminator to `blockId`. */
+function appendBranch(body: IrBody, blockId: i32, target: i32): void {
+  let extraStart = body.extra.length;
+  body.extra.push(target);
+  body.extra.push(0);
+  let inst = body.opcode.length;
+  body.opcode.push(IrOp.br as i32);
+  body.typeId.push(-1);
+  body.a.push(extraStart);
+  body.b.push(-1);
+  body.instBlock.push(blockId);
+  body.blocks[blockId].insts.push(inst);
+}

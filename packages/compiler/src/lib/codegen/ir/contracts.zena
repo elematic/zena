@@ -39,7 +39,7 @@ export function lowerContractClause(cx: LoweringContext, clause: ContractClause,
  * the condition is checked of (`IrClauseCheck.subject`).
  */
 function lowerClause(cx: LoweringContext, clause: ContractClause, header: i32,
-    subject: Parameter | Expression | null): void {
+    subject: Parameter | Expression | null, isHostCheck: boolean = false): void {
   // A `debug` clause in a build that leaves them out emits nothing.
   if (!cx.wasm.runsContractClause(clause)) { return; }
   if (!cx.reachable) { return; }
@@ -49,13 +49,15 @@ function lowerClause(cx: LoweringContext, clause: ContractClause, header: i32,
   // value of the interface.
   let outerThis = cx.thisAsInterface;
   cx.thisAsInterface = cx.interfaceClauses.get(clause) ?? null;
-  lowerCheck(cx, clause, header, subject);
+  lowerCheck(cx, clause, header, subject, isHostCheck);
   cx.thisAsInterface = outerThis;
   cx.b.sourceNode = outer;
 }
 
 function lowerCheck(cx: LoweringContext, clause: ContractClause, header: i32,
-    subject: Parameter | Expression | null): void {
+    subject: Parameter | Expression | null, isHostCheck: boolean = false): void {
+  let entryBlock = cx.b.currentBlock();
+  let entryPos = cx.b.body.blocks[entryBlock].insts.length;
   let first = cx.b.body.instCount();
   let condition = lowerExpr(cx, clause.condition, null);
   if (!cx.reachable) { return; }
@@ -66,7 +68,8 @@ function lowerCheck(cx: LoweringContext, clause: ContractClause, header: i32,
   let {sources} = cx.b.body;
   if (sources != null) {
     sources.clauses.push(new IrClauseCheck(clause, first, condition,
-        cx.b.body.instCount() - 1, holds, header, subject));
+        cx.b.body.instCount() - 1, holds, header, subject,
+        entryBlock, entryPos, isHostCheck));
   }
 
   cx.b.switchTo(fails);
@@ -154,7 +157,7 @@ export function lowerHostRefinementChecks(cx: LoweringContext, parameter: Parame
   for (let clause in clauses) {
     if (!cx.reachable) { return; }
     bindSelf(cx, clause, value);
-    lowerClause(cx, clause, -1, parameter);
+    lowerClause(cx, clause, -1, parameter, true);
   }
 }
 

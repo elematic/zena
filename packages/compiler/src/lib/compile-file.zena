@@ -37,7 +37,7 @@ import {
 import { compileComponentRuntimeModule } from './codegen/component-runtime.zena';
 import { reportCensus } from './census.zena';
 import { markTypes, setCensusEnabled, TypeInterner } from './types.zena';
-import { LoweredBodySink } from './codegen/ir/ir.zena';
+import { BuildVerifier, LoweredBodySink, ProvedChecks } from './codegen/ir/ir.zena';
 import { compileForVerification, LibraryRoots } from './codegen/verification.zena';
 import { makeImportEncoder } from './codegen/wit-imports.zena';
 import {
@@ -54,6 +54,7 @@ import { directoryNames } from './fs-host.zena';
 import { HashMap, HashSet } from 'zena:collections';
 
 export { defaultTarget } from './targets.zena';
+export { BuildVerifier, ProvedChecks } from './codegen/ir/ir.zena';
 export {
   HostRefinements, hostRefinementsName, parseHostRefinements,
 } from './analysis/host-boundary.zena';
@@ -723,17 +724,6 @@ export async function openCompileSession(options: CompileFileOptions): Future<Co
 export type CheckedProgram = {program: Program, interner: TypeInterner};
 
 /**
- * Contract checks proved by the static verifier (`zena build --verify`)
- * whose runtime checks codegen may omit.
- */
-export final class ProvedChecks {
-  clauses: HashSet<NodeId>;
-  casts: HashMap<NodeId, HashSet<NodeId>>;
-
-  new(this.clauses, this.casts);
-}
-
-/**
  * Compiles entry points one after another on one compiler, so what they
  * share, the standard library and the packages they import, is loaded,
  * parsed and checked once: each compile carries the previous one's check
@@ -1180,13 +1170,15 @@ export final class CompileSession {
 
   /**
    * Emits a previously checked program (`checkForBuild`) to `outPath`,
-   * optionally omitting runtime checks proved by `proved`.
+   * optionally omitting runtime checks proved by `proved`, or running
+   * `buildVerifier` inside the single lowering pass.
    */
   async emitChecked(
     entry: String,
     outPath: String,
     checked: CheckedProgram,
     proved: ProvedChecks | null = null,
+    buildVerifier: BuildVerifier | null = null,
   ): Future<i32> {
     let options = this.#options;
     let {
@@ -1242,6 +1234,7 @@ export final class CompileSession {
         watOnly.debugContracts = debugContracts;
         watOnly.provedClauses = proved?.clauses ?? null;
         watOnly.provedCasts = proved?.casts ?? null;
+        watOnly.buildVerifier = buildVerifier;
         watOnly.checksHostRefinements = checksHostRefinements;
         watOnly.importedStringConstants = importedStringConstants;
         watOnly.compactImports = compactImports;
@@ -1251,7 +1244,12 @@ export final class CompileSession {
         watOnly.templateCheck = templateCheck;
         watOnly.interner = interner;
         watOnly.importEncoder = importEncoder;
-        await writeFile(outPath, watOnly.generate(program));
+        let watText = watOnly.generate(program);
+        if (watOnly.abortedByVerifier) {
+          performance.end(tCodegen);
+          return 1;
+        }
+        await writeFile(outPath, watText);
         performance.end(tCodegen);
         if (progress) {
           console.log("Success: wrote " + outPath);
@@ -1264,6 +1262,7 @@ export final class CompileSession {
       generator.debugContracts = debugContracts;
       generator.provedClauses = proved?.clauses ?? null;
       generator.provedCasts = proved?.casts ?? null;
+      generator.buildVerifier = buildVerifier;
       generator.checksHostRefinements = checksHostRefinements;
       generator.importedStringConstants = importedStringConstants;
       generator.compactImports = compactImports;
@@ -1282,7 +1281,12 @@ export final class CompileSession {
         performance.add("codegen-runtime-module", nowMs() - tRuntimeModule);
         generator.importEncoder = importEncoder;
       }
-      let wasmBytes = generator.generate(program).toByteArray();
+      let wasmBuf = generator.generate(program);
+      if (generator.abortedByVerifier) {
+        performance.end(tCodegen);
+        return 1;
+      }
+      let wasmBytes = wasmBuf.toByteArray();
       markTypes("emit");
       await writeFileBytes(outPath, wasmBytes as FixedArray<u8>);
 

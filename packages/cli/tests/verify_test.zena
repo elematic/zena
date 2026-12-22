@@ -1132,4 +1132,52 @@ ${MAIN_FN} {
       await scratch.remove();
     }
   });
+
+  test('single-lowering build --verify strips multi-block spec old(e), async spec clauses, and keeps runtime invariants', async (ctx) => {
+    let scratch = await Scratch.create('build-verify-single-lowering');
+    try {
+      await workspace(scratch);
+      await write(scratch.at('ws/src/app.zena'), `export type NonNeg = i32 where (self >= 0);
+
+readonly function onlyInSpec(n: i32): boolean {
+  return n >= 0;
+}
+
+class Counter {
+  var #n: i32 = 0;
+  invariant (this.#n >= 0);
+
+  inc(delta: i32): i32
+    requires (delta > 0 && delta < 1000)
+    spec ensures (result == old(if (delta > 0) this.#n else 0) + delta)
+  {
+    this.#n += delta;
+    return this.#n;
+  }
+}
+
+async function compute(x: i32): Future<i32>
+  spec requires (onlyInSpec(x))
+{
+  return x + 1;
+}
+
+export async function main(): Future<i32> {
+  let c = new Counter();
+  let a = c.inc(5);
+  let b = await compute(a);
+  return b;
+}
+`);
+      let zena = zenaIn(scratch, 'ws');
+      let built = await zena.run([
+        '-O', '0', 'build', '--verify', 'src/app.zena', '-t', 'core', '-o', 'out/app.wat',
+      ]);
+      equal(built.exitCode, 0, described(built));
+      let wat = await readFile(scratch.at('ws/out/app.wat'));
+      isFalse(wat.contains('onlyInSpec'), 'spec-only helper pruned after stripClauses');
+    } finally {
+      await scratch.remove();
+    }
+  });
 });

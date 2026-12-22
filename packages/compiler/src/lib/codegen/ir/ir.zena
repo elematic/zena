@@ -87,12 +87,12 @@
  * A result type of -1 in `typeId` means the instruction produces no value.
  * Instruction and block ids are plain i32 indices for now; -1 means "none".
  */
-import { Set, HashMap } from 'zena:collections';
+import { Set, HashMap, HashSet } from 'zena:collections';
 import { growable } from 'zena:core';
 import { ValType, WasmType, WideArithOpcode } from '../wasm.zena';
 import { WasmStruct, WasmFunction, WasmGlobal, WasmTag } from '../wasm-module.zena';
 import {
-  AsExpression, CallExpression, ContractClause, Expression, Node, Parameter,
+  AsExpression, CallExpression, ContractClause, Expression, Node, NodeId, Parameter,
 } from '../../ast.zena';
 import { Symbol } from '../../scope/symbol.zena';
 import { ClassType, InterfaceType, Type } from '../../types.zena';
@@ -805,9 +805,20 @@ export final class IrClauseCheck {
    * (`isFact`).
    */
   subject: Parameter | Expression | null;
+  /** The block where lowering started emitting this check (`stripClauses`). */
+  entryBlock: i32;
+  /** The index in `blocks[entryBlock].insts` where this check begins (`stripClauses`). */
+  entryPos: i32;
+  /**
+   * True for a `--host-refinements check` parameter check
+   * (`lowerHostRefinementChecks`). The verifier reads it as an assumed fact
+   * (`isFact`), while `stripClauses` preserves it at runtime.
+   */
+  isHostCheck: boolean;
 
   new(this.clause, this.first, this.condition, this.check, this.passes,
-      this.header, this.subject);
+      this.header, this.subject, this.entryBlock = -1, this.entryPos = -1,
+      this.isHostCheck = false);
 
   /** The cast that runs this check, or null when no cast does. */
   cast: AsExpression | null {
@@ -842,8 +853,19 @@ export final class IrOldValue {
   first: i32;
   /** `e`'s value on entry. */
   value: i32;
+  /** The `ensures` clause that owns this `old(e)` call (`stripClauses`). */
+  clause: ContractClause;
+  /** Where lowering started and ended `e` (`stripClauses`). */
+  startBlock: i32;
+  startPos: i32;
+  endBlock: i32;
+  endPos: i32;
+  /** Last instruction id allocated while lowering `e`, or `< first` if none. */
+  last: i32;
 
-  new(this.call, this.first, this.value);
+  new(this.call, this.first, this.value, this.clause,
+      this.startBlock = -1, this.startPos = -1, this.endBlock = -1,
+      this.endPos = -1, this.last = -1);
 }
 
 /**
@@ -1240,6 +1262,32 @@ export interface LoweredBodySink {
   leftOut(func: WasmFunction, node: Node | null, reason: String): void;
 }
 
+/**
+ * Contract checks proved by the static verifier (`zena build --verify`)
+ * whose runtime checks codegen may omit.
+ */
+export final class ProvedChecks {
+  clauses: HashSet<NodeId>;
+  casts: HashMap<NodeId, HashSet<NodeId>>;
+
+  new(this.clauses, this.casts);
+}
+
+/**
+ * Hook run inside `ModuleGenerator.compile()` right after every function has
+ * been lowered with all contract clauses and refinement facts recorded in
+ * `IrSources`.
+ *
+ * `sink` receives each lowered body during the lowering loop; `finish()` runs
+ * verification and returns `ProvedChecks` to strip non-runtime and proved
+ * checks and continue into optimization and emission, or `null` to abort the
+ * build without emitting output.
+ */
+export interface BuildVerifier {
+  sink: LoweredBodySink;
+  finish(): ProvedChecks | null;
+}
+
 export final class IrBody {
   // Parallel instruction arrays, indexed by instruction id. These always
   // have identical lengths and grow in lockstep (only the builder's
@@ -1336,9 +1384,10 @@ export final class IrBody {
    * A copy that shares nothing a pass changes: the instruction arrays,
    * the blocks, the constant pools and the side tables. The type and
    * ref tables' entries are shared, since no pass changes one in place.
-   * `sources` moves to the copy, since a pass would leave it stale.
+   * `sources` moves to the copy unless `keepSources` is true (used when
+   * `stripClauses` still needs to read `sources` on the original body).
    */
-  clone(): IrBody {
+  clone(keepSources: boolean = false): IrBody {
     let copy = new IrBody();
     for (let v in this.opcode) { copy.opcode.push(v); }
     for (let v in this.typeId) { copy.typeId.push(v); }
@@ -1360,7 +1409,9 @@ export final class IrBody {
     for (let {key, value} in this.tryJoin) { copy.tryJoin[key] = value; }
     for (let r in this.adoptReturns) { copy.adoptReturns.add(r); }
     copy.sources = this.sources;
-    this.sources = null;
+    if (!keepSources) {
+      this.sources = null;
+    }
     let sc = this.stringConstants;
     if (sc != null) {
       let scCopy = new HashMap<i32, String>();
