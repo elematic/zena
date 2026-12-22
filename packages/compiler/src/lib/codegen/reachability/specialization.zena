@@ -4,7 +4,7 @@ import {
 import { SemanticModel, memberKeyOf } from '../../semantic-model.zena';
 import { Type, ClassType, InterfaceType, FunctionType, TypeParameterType, VoidType, BooleanType, I32Type, MethodInfo, FieldInfo, FunctionDeclInfo, AnyRefType, RecordType, releaseMemberOf, synthesizedRelease, isNullableType } from '../../types.zena';
 import {
-  Node, ClassDeclaration, FieldDefinition, MethodDefinition, hasEnsuresClause, AccessorDeclaration, SetterInfo, VariableDeclaration, FunctionDeclaration, IdentifierPattern, Decorator, decoratorStringArg, Identifier, SymbolPropertyName, MemberExpression, TypeParameter, SealedVariant, InterfaceDeclaration, Expression, MixinDeclaration, BlockStatement, SuperInitializer, isSymbolFieldDeclaration,
+  Node, ClassDeclaration, FieldDefinition, MethodDefinition, hasEnsuresClause, hasTransparentDecorator, AccessorDeclaration, SetterInfo, VariableDeclaration, FunctionDeclaration, IdentifierPattern, Decorator, decoratorStringArg, Identifier, SymbolPropertyName, MemberExpression, TypeParameter, SealedVariant, InterfaceDeclaration, Expression, MixinDeclaration, BlockStatement, SuperInitializer, isSymbolFieldDeclaration,
 } from '../../ast.zena';
 import { WasmStruct, WasmField, WasmGlobal, WasmFunction, ClassCodegenInfo, isWasmConstGlobalInit, singletonClassOfConstNew } from '../wasm-module.zena';
 import {
@@ -1646,6 +1646,14 @@ export final class Specializer implements SpecializerInterface {
       let func = methodMap[registeredKey];
       if (func.node == null && methodNode != null) {
         func.node = methodNode;
+        if (methodNode is MethodDefinition) {
+          func.isTransparent = !methodNode.isConstructor && !methodNode.isDeclare && !methodNode.isAbstract &&
+              methodNode.isReadonly && !methodNode.isAsync && !methodNode.isGenerator &&
+              hasTransparentDecorator(methodNode.decorators);
+        } else if (methodNode is AccessorDeclaration) {
+          func.isTransparent = methodNode.getter != null && !methodNode.isMutating && methodNode.setter == null &&
+              hasTransparentDecorator(methodNode.decorators);
+        }
       }
       if (func.classDecl == null && cDecl != null) {
         func.classDecl = cDecl;

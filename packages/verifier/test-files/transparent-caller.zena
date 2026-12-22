@@ -1,0 +1,129 @@
+// Caller library for `packages/verifier/test/transparent_test.zena`.
+// Verified with `includes = (p) => p == callerPath`, so `./transparent-dep.zena`
+// and `zena:core/range.zena` sit across a package boundary.
+
+import {
+  Score,
+  Window,
+  defaultLimit,
+  isPort,
+  opaqueIsPort,
+  opaqueLimit,
+} from './transparent-dep.zena';
+
+// --- Cross-package `@transparent` functions, methods, and getters prove ---
+
+export function useTransparentFn(n: i32): void {
+  if (isPort(n)) {
+    spec assert (n > 0 && n < 65536);
+  }
+}
+
+export function useOpaqueFn(n: i32): void {
+  if (opaqueIsPort(n)) {
+    spec assert (n > 0 && n < 65536);
+  }
+}
+
+export function useTransparentMethod(x: i32): void {
+  let w = new Window(10, 20);
+  if (w.contains(x)) {
+    spec assert (x >= 10 && x < 20);
+  }
+}
+
+export function useOpaqueMethod(x: i32): void {
+  let w = new Window(10, 20);
+  if (w.opaqueContains(x)) {
+    spec assert (x >= 10 && x < 20);
+  }
+}
+
+export function useTransparentStatic(): i32
+  spec ensures (result == 1)
+{
+  return Window.minPort();
+}
+
+export function useOpaqueStatic(): i32
+  spec ensures (result == 1)
+{
+  return Window.opaqueMinPort();
+}
+
+export function useTransparentGetter(): i32
+  spec ensures (result == 10)
+{
+  let w = new Window(10, 20);
+  return w.span;
+}
+
+export function useOpaqueGetter(): i32
+  spec ensures (result == 10)
+{
+  let w = new Window(10, 20);
+  return w.opaqueSpan;
+}
+
+export function useTransparentModuleGetter(): i32
+  spec ensures (result == 100)
+{
+  return defaultLimit;
+}
+
+export function useOpaqueModuleGetter(): i32
+  spec ensures (result == 100)
+{
+  return opaqueLimit;
+}
+
+export function useTransparentExtension(n: i32): void {
+  let s = n as Score;
+  if (s.isPassing()) {
+    spec assert (n >= 60);
+  }
+}
+
+export function useOpaqueExtension(n: i32): void {
+  let s = n as Score;
+  if (s.opaqueIsPassing()) {
+    spec assert (n >= 60);
+  }
+}
+
+// --- Stdlib `Range.contains` unfolding across `zena:core` ---
+
+export function useBoundedRangeContains(x: i32): void {
+  let r = new BoundedRange<i32>(0, 10);
+  if (r.contains(x)) {
+    spec assert (x >= 0 && x < 10);
+  }
+}
+
+export function useRangeLiteralContains(x: i32): void {
+  let r = 5..15;
+  if (r.contains(x)) {
+    spec assert (x >= 5 && x < 15);
+  }
+}
+
+export function useFromRangeContains(x: i32): void {
+  let r = new FromRange<i32>(4);
+  if (r.contains(x)) {
+    spec assert (x >= 4);
+  }
+}
+
+export function useToRangeContains(x: i32): void {
+  let r = new ToRange<i32>(8);
+  if (r.contains(x)) {
+    spec assert (x < 8);
+  }
+}
+
+export function useFullRangeContains(x: i32): boolean
+  spec ensures (result)
+{
+  let r = new FullRange<i32>();
+  return r.contains(x);
+}

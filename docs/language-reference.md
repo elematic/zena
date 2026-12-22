@@ -2618,6 +2618,49 @@ modifier only directly before `function` or before a member's name, and
 method with either name keeps working. A constructor cannot be
 `readonly`, and neither can a field or an accessor.
 
+### Transparent functions (`@transparent`)
+
+By default, the static verifier keeps a dependency's function bodies opaque
+across a package boundary and relies only on declared contracts. The
+`@transparent` decorator opts a read-only declaration into exposing its body
+as its specification across package boundaries, so callers can prove
+properties that depend on the body without repeating it in `spec ensures`:
+
+```zena
+export final class BoundedRange<T = i32> extends Range<T> {
+  start: T;
+  end: T;
+
+  @transparent
+  readonly contains(value: T): boolean {
+    return value >= this.start && value < this.end;
+  }
+}
+```
+
+`@transparent` takes no arguments and is allowed on:
+
+- concrete `readonly` top-level functions (non-`async`, non-`gen`);
+- concrete `readonly` class and extension-class methods, including `static readonly` methods (non-`async`, non-`gen`);
+- concrete non-`mutating` getters (class, extension-class, or top-level) that declare no setter.
+
+The compiler rejects `@transparent` on non-`readonly` functions or methods,
+`mutating` getters, setters, `declare` or `abstract` declarations, interface
+signatures, constructors, fields, classes, variables, and `async` or `gen`
+functions and methods.
+
+Two checks enforce encapsulation and purity:
+
+- A `@transparent` body cannot access `#`-private fields, methods, accessors,
+  constructors, or class-pattern bindings, so unfolding the body never exposes
+  private implementation details across packages.
+- A `@transparent` non-`mutating` getter is checked by purity analysis and
+  must change no observable state, matching `readonly` functions and methods.
+
+When a downstream proof unfolds a `@transparent` callee, `zena-proofs.json`
+hashes the callee's full normalized body so edits to that body invalidate
+dependent proof records.
+
 ## 5. Expressions & Operators
 
 ### Literals

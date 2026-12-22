@@ -10,8 +10,8 @@
 import { HashSet } from 'zena:collections';
 import {
   ArrayLiteral, AsExpression, AssignmentExpression, AwaitExpression, BinaryExpression,
-  BlockStatement, BooleanLiteral, CallExpression, ContractClause, ContractKind,
-  ContractMode, Expression, ExpressionStatement, FunctionExpression, Identifier,
+  BindingProperty, BlockStatement, BooleanLiteral, CallExpression, ContractClause, ContractKind,
+  ContractMode, Decorator, Expression, ExpressionStatement, FunctionExpression, Identifier,
   IfExpression, IndexExpression, IsExpression, LetPatternCondition, MatchExpression,
   MemberExpression, ModuleAccessorDeclaration, NewExpression, Node, NodeLiteral,
   NullLiteral, NumberLiteral, Parameter, PipePlaceholder, PipelineExpression,
@@ -944,4 +944,102 @@ function validateInvariantExpr(
     }
     case _: {}
   }
+}
+
+let transparentPlacementError =
+  "'@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.";
+
+/**
+ * Validates `@transparent` in `decorators`. Reports an error if `@transparent`
+ * is not permitted on this declaration (`allowed == false`) or takes arguments.
+ * Returns true when a valid `@transparent` decorator is present.
+ */
+export function validateTransparentDecorators(
+  ctx: CheckerContext,
+  decorators: GrowableArray<Decorator> | null,
+  allowed: boolean,
+): boolean {
+  if (decorators == null) {
+    return false;
+  }
+  var valid = false;
+  for (let dec in decorators) {
+    if (dec.name != 'transparent') {
+      continue;
+    }
+    if (!allowed) {
+      ctx.errorOnceAt(transparentPlacementError, DiagnosticCode.TypeMismatch, dec.loc);
+    } else if (dec.args.length > 0) {
+      ctx.errorOnceAt("'@transparent' does not take arguments.", DiagnosticCode.ArgumentCountMismatch, dec.loc);
+    } else {
+      valid = true;
+    }
+  }
+  return valid;
+}
+
+/**
+ * Validates decorators on declarations that accept only `@transparent` (or none):
+ * reports `@transparent` placement errors via `validateTransparentDecorators`
+ * and rejects any other decorator.
+ */
+export function validateOnlyTransparentDecorators(
+  ctx: CheckerContext,
+  decorators: GrowableArray<Decorator> | null,
+  allowed: boolean,
+  what: String,
+): boolean {
+  if (decorators == null) {
+    return false;
+  }
+  let isTrans = validateTransparentDecorators(ctx, decorators, allowed);
+  for (let dec in decorators) {
+    if (dec.name != 'transparent') {
+      ctx.errorOnceAt(
+        `Decorator '@${dec.name}' is not allowed on ${what}.`,
+        DiagnosticCode.TypeMismatch,
+        dec.loc,
+      );
+    }
+  }
+  return isTrans;
+}
+
+/**
+ * Checks that a `@transparent` body does not access `#`-private fields,
+ * methods, accessors, constructors, or class-pattern bindings, so unfolding
+ * its body across package boundaries never leaks private implementation details.
+ */
+export function checkTransparentEncapsulation(
+  ctx: CheckerContext,
+  body: Node,
+): void {
+  walkEnter(body, (n) => {
+    if (n is MemberExpression) {
+      if (n.property.name.startsWith('#')) {
+        ctx.errorOnceAt(
+          `A '@transparent' body cannot access private member '${n.property.name}'.`,
+          DiagnosticCode.TypeMismatch,
+          n.loc,
+        );
+      }
+    } else if (n is BindingProperty) {
+      if (n.name.name.startsWith('#')) {
+        ctx.errorOnceAt(
+          `A '@transparent' body cannot access private member '${n.name.name}'.`,
+          DiagnosticCode.TypeMismatch,
+          n.loc,
+        );
+      }
+    } else if (n is NewExpression) {
+      let cname = n.constructorName;
+      if (cname != null && cname is Identifier && cname.name.startsWith('#')) {
+        ctx.errorOnceAt(
+          `A '@transparent' body cannot access private member '${cname.name}'.`,
+          DiagnosticCode.TypeMismatch,
+          cname.loc,
+        );
+      }
+    }
+  });
 }

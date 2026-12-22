@@ -1,0 +1,260 @@
+// @mode: check
+
+// `@transparent` exposes a `readonly` function, `readonly` method, or
+// non-`mutating` getter's body across package boundaries without repeating
+// it in `spec ensures`.
+
+// --- Valid uses ---
+
+@transparent
+readonly function isPort(n: i32): boolean {
+  return n > 0 && n < 65536;
+}
+
+@transparent
+export readonly function clampLow(n: i32, lo: i32): i32 {
+  return if (n < lo) lo else n;
+}
+
+@transparent
+readonly function identity<T>(x: T): T {
+  return x;
+}
+
+@transparent
+export defaultPort: i32 {
+  get {
+    return 8080;
+  }
+}
+
+final class Interval {
+  lo: i32;
+  hi: i32;
+  var(#count) count: i32 = 0;
+
+  new(this.lo, this.hi);
+
+  @transparent
+  readonly contains(x: i32): boolean {
+    return x >= this.lo && x < this.hi;
+  }
+
+  @transparent
+  static readonly unit(): i32 {
+    return 1;
+  }
+
+  @transparent
+  width: i32 {
+    get {
+      return this.hi - this.lo;
+    }
+  }
+
+  // Reading the public getter of a `var(#count) count` field is allowed.
+  @transparent
+  readonly currentCount(): i32 {
+    return this.count;
+  }
+}
+
+extension class Port on i32 {
+  @transparent
+  readonly isWellKnown(): boolean {
+    return (this as i32) < 1024;
+  }
+}
+
+// --- Invalid placements ---
+
+// @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+@transparent
+function nonReadonlyFn(x: i32): i32 {
+  return x;
+}
+
+// @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+@transparent
+async function asyncFn(): Future<i32> {
+  return 1;
+}
+
+// @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+@transparent
+gen function genFn(): Iterator<i32> {
+  yield 1;
+}
+
+// @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+@transparent
+@external('env', 'extFn')
+declare function extFn(): i32;
+
+// @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+@transparent
+mutModGetter: i32 {
+  mutating get {
+    return 1;
+  }
+}
+
+// @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+@transparent
+modSetterOnly: i32 {
+  set(v) {}
+}
+
+// @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+@transparent
+modGetAndSet: i32 {
+  get {
+    return 1;
+  }
+  set(v) {}
+}
+
+// @error: '@transparent' does not take arguments.
+@transparent('extra')
+readonly function badArgs(): i32 {
+  return 1;
+}
+
+// @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+@transparent
+class BadClass {}
+
+// @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+@transparent
+let badVar = 1;
+
+interface BadIface {
+  // @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+  @transparent
+  readonly ifaceMethod(): i32;
+
+  // @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+  @transparent
+  ifaceProp: i32 { get; }
+}
+
+abstract class BadMembers {
+  x: i32;
+
+  // @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+  @transparent
+  badField: i32 = 0;
+
+  // @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+  @transparent
+  new(this.x);
+
+  // @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+  @transparent
+  nonReadonlyMethod(): i32 {
+    return this.x;
+  }
+
+  // @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+  @transparent
+  async asyncMethod(): Future<i32> {
+    return this.x;
+  }
+
+  // @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+  @transparent
+  gen genMethod(): Iterator<i32> {
+    yield this.x;
+  }
+
+  // @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+  @transparent
+  abstract readonly absMethod(): i32;
+
+  // @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+  @transparent
+  @intrinsic('array.len')
+  declare declMethod(): i32;
+
+  // @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+  @transparent
+  mutGetter: i32 {
+    mutating get {
+      return this.x;
+    }
+  }
+
+  // @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+  @transparent
+  setterOnly: i32 {
+    set(v) {}
+  }
+
+  // @error: '@transparent' can only be used on a 'readonly' function, 'readonly' method, or non-mutating getter.
+  @transparent
+  getAndSet: i32 {
+    get {
+      return this.x;
+    }
+    set(v) {}
+  }
+}
+
+// --- Encapsulation: no `#`-private member leakage ---
+
+final class SecretBox {
+  #secret: i32;
+  static #hidden: i32 = 42;
+
+  new(secret: i32) : #secret = secret;
+
+  new #fromSecret(secret: i32) : #secret = secret;
+
+  readonly #helper(): i32 {
+    return this.#secret;
+  }
+
+  #computed: i32 {
+    get {
+      return this.#secret;
+    }
+  }
+
+  @transparent
+  readonly leakField(): i32 {
+    // @error: A '@transparent' body cannot access private member '#secret'.
+    return this.#secret;
+  }
+
+  @transparent
+  readonly leakOtherField(other: SecretBox): i32 {
+    // @error: A '@transparent' body cannot access private member '#secret'.
+    return other.#secret;
+  }
+
+  @transparent
+  readonly leakMethod(): i32 {
+    // @error: A '@transparent' body cannot access private member '#helper'.
+    return this.#helper();
+  }
+
+  @transparent
+  leakAccessor: i32 {
+    get {
+      // @error: A '@transparent' body cannot access private member '#computed'.
+      return this.#computed;
+    }
+  }
+
+  @transparent
+  static readonly leakStatic(): i32 {
+    // @error: A '@transparent' body cannot access private member '#hidden'.
+    return SecretBox.#hidden;
+  }
+
+  @transparent
+  static readonly leakPrivateCtor(): SecretBox {
+    // @error: A '@transparent' body cannot access private member '#fromSecret'.
+    return new SecretBox.#fromSecret(1);
+  }
+}

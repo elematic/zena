@@ -617,9 +617,14 @@ proof record committed beside the lockfile and shipped with a release
   (which keys on ZIR and compiler version), a published proof record
   keys each verdict on **source and semantic hashes** of the function
   and the contracts or bodies the proof depended on, and stores the
-  compiler version and solver limit as **metadata**. Upgrading the
-  Zena compiler therefore does not invalidate dependency proof records
-  or force consumers to re-run the solver across their dependencies.
+  compiler version and solver limit as **metadata**. For an opaque
+  callee in another package, the hash includes only its signature and
+  contract clauses; for a `@transparent` callee or any callee whose body
+  was unfolded (`bodiesRead`), the hash includes the callee's full
+  normalized body so editing that body invalidates downstream proof
+  records. Upgrading the Zena compiler therefore does not invalidate
+  dependency proof records or force consumers to re-run the solver
+  across their dependencies.
 - **Trust and replay.** A consumer's build trusts shipped proof
   records for a dependency's `spec` clauses without re-running the
   solver. By default, a build does not strip run-time checks based on

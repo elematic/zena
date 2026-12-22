@@ -312,6 +312,7 @@ export sealed class Statement extends Node {
     typeAnnotation: TypeAnnotation | null,
     init: Expression,
     exported: boolean,
+    decorators: GrowableArray<Decorator> | null,
     loc: SourceLocation | null)
   /**
    * A top-level `function` declaration.
@@ -337,6 +338,7 @@ export sealed class Statement extends Node {
      * (docs/design/pure-functions.md, "Declaration").
      */
     isReadonly: boolean,
+    decorators: GrowableArray<Decorator>,
     loc: SourceLocation | null)
   /**
    * A top-level module accessor declaration:
@@ -349,6 +351,7 @@ export sealed class Statement extends Node {
     isMutating: boolean,
     setter: SetterInfo | null,
     exported: boolean,
+    decorators: GrowableArray<Decorator>,
     loc: SourceLocation | null)
   /**
    * A `using` statement: `using let file = open(path);`, or the unbound
@@ -445,6 +448,7 @@ export sealed class Statement extends Node {
      * affineness comes from the `Own<T>` wrapper.
      */
     isResource: boolean,
+    decorators: GrowableArray<Decorator> | null,
     loc: SourceLocation | null)
   case InterfaceDeclaration(
     name: Identifier,
@@ -876,6 +880,7 @@ export final class MethodSignature(
   isReadonly: boolean,
   /** The `requires` and `ensures` clauses, in source order; null when there are none. */
   contracts: GrowableArray<ContractClause> | null,
+  decorators: GrowableArray<Decorator> | null,
   loc: SourceLocation | null) extends Node
 
 export final class AccessorSignature(
@@ -885,6 +890,7 @@ export final class AccessorSignature(
   /** `mutating get;`: an implementation's getter may change something. */
   isMutating: boolean,
   hasSetter: boolean,
+  decorators: GrowableArray<Decorator> | null,
   loc: SourceLocation | null) extends Node
 
 // ============================================================================
@@ -1042,7 +1048,34 @@ export function contractFailureMessage(clause: ContractClause): String {
  * `decorator` declaration cannot take one of them over.
  */
 export function isBuiltinDecoratorName(name: String): boolean {
-  return name == 'intrinsic' || name == 'external' || name == 'pure';
+  return name == 'intrinsic' || name == 'external' || name == 'pure' || name == 'transparent';
+}
+
+/** Whether `decorators` contains `@transparent`. */
+export function hasTransparentDecorator(decorators: GrowableArray<Decorator> | null): boolean {
+  if (decorators == null) {
+    return false;
+  }
+  for (let dec in decorators) {
+    if (dec.name == 'transparent') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether `node` carries `@transparent` (`FunctionDeclaration`,
+ * `MethodDefinition`, `AccessorDeclaration`, or `ModuleAccessorDeclaration`).
+ */
+export function isTransparentNode(node: Node): boolean {
+  return match (node) {
+    case FunctionDeclaration {decorators}: hasTransparentDecorator(decorators)
+    case MethodDefinition {decorators}: hasTransparentDecorator(decorators)
+    case AccessorDeclaration {decorators}: hasTransparentDecorator(decorators)
+    case ModuleAccessorDeclaration {decorators}: hasTransparentDecorator(decorators)
+    case _: false
+  };
 }
 
 /**

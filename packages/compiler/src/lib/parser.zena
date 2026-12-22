@@ -822,7 +822,7 @@ export final class Parser {
   #parseStatement(topLevel: boolean = false): Statement {
     let startToken = this.#peek();
     
-    // Decorated statement: @decorator ... declare function ...
+    // Decorated statement: @decorator ... declare/function/accessor/class/let/var ...
     // Non-declaration `@tag expr` falls through to expression-statement parsing
     // when statements are allowed (inside blocks or under `parseAllowingStatements`).
     if (this.#check(TokenType.At) &&
@@ -841,7 +841,42 @@ export final class Parser {
         }
         return this.#parseDeclareFunction(decorators, decExported, startToken);
       }
-      throw this.#error("Expected 'declare' after decorator");
+      if (this.#check(TokenType.Function) || this.#atReadonlyFunction() ||
+          ((this.#check(TokenType.Gen) || this.#check(TokenType.Async)) &&
+           this.#peek2().kind == TokenType.Function) ||
+          (this.#check(TokenType.Async) && this.#peek2().kind == TokenType.Gen &&
+           this.#peek3().kind == TokenType.Function)) {
+        return this.#parseFunctionDeclaration(decExported, topLevel, startToken, decorators);
+      }
+      if (this.#match(TokenType.Let)) {
+        return this.#parseVariableDeclaration('let', decExported, startToken, decorators);
+      }
+      if (this.#match(TokenType.Var)) {
+        return this.#parseVariableDeclaration('var', decExported, startToken, decorators);
+      }
+      if (this.#check(TokenType.Sealed)) {
+        return this.#parseSealedClassEntry(decExported, startToken, decorators);
+      }
+      if (this.#isResourceClassAhead()) {
+        this.#advance();
+        return this.#parseClassDeclarationEntry(decExported, startToken, true, decorators);
+      }
+      if (this.#check(TokenType.Class) || this.#check(TokenType.Final) ||
+          this.#check(TokenType.Abstract) || this.#check(TokenType.Extension)) {
+        return this.#parseClassDeclarationEntry(decExported, startToken, false, decorators);
+      }
+      if ((topLevel || decExported) && this.#isIdentifier() && this.#peek2().kind == TokenType.Colon) {
+        let name = this.#parseIdentifier();
+        this.#consume(TokenType.Colon, "Expected ':' after accessor name");
+        let typeAnnotation = this.#parseTypeAnnotation();
+        let acc = this.#parseAccessorBlock(
+          name, typeAnnotation, false, false, decorators, startToken);
+        let setter: SetterInfo | null = if (acc.setter != null) { acc.setter as SetterInfo } else { null };
+        return new ModuleAccessorDeclaration(
+          name, typeAnnotation, acc.getter, acc.isMutating,
+          setter, decExported, decorators, this.#makeLocation(startToken));
+      }
+      throw this.#error("Expected 'declare' or 'function' after decorator");
     }
     
     // Export prefix
@@ -994,7 +1029,7 @@ export final class Parser {
       let setter: SetterInfo | null = if (acc.setter != null) { acc.setter as SetterInfo } else { null };
       return new ModuleAccessorDeclaration(
         name, typeAnnotation, acc.getter, acc.isMutating,
-        setter, exported, this.#makeLocation(startToken));
+        setter, exported, new Array<Decorator>(0), this.#makeLocation(startToken));
     }
     
     // Control flow
@@ -1096,7 +1131,7 @@ export final class Parser {
     return new UsingStatement(pattern, typeAnnotation, init, this.#makeLocation(startToken));
   }
 
-  #parseVariableDeclaration(kind: String, exported: boolean, startToken: Token): VariableDeclaration {
+  #parseVariableDeclaration(kind: String, exported: boolean, startToken: Token, decorators: GrowableArray<Decorator> | null = null): VariableDeclaration {
     // Parse pattern (for now just identifier)
     let pattern = this.#parsePattern(true);
     
@@ -1135,7 +1170,7 @@ export final class Parser {
       this.#consume(TokenType.Semi, "Expected ';' after variable declaration");
     }
     
-    return new VariableDeclaration(kind, pattern, typeAnnotation, init, exported, this.#makeLocation(startToken));
+    return new VariableDeclaration(kind, pattern, typeAnnotation, init, exported, decorators, this.#makeLocation(startToken));
   }
 
   /**
@@ -1154,7 +1189,7 @@ export final class Parser {
         this.#peek2().kind == TokenType.Function;
   }
 
-  #parseFunctionDeclaration(exported: boolean, topLevel: boolean, startToken: Token): FunctionDeclaration {
+  #parseFunctionDeclaration(exported: boolean, topLevel: boolean, startToken: Token, decorators: GrowableArray<Decorator> | null = null): FunctionDeclaration {
     var isGenerator = false;
     var isAsync = false;
     var isReadonly = false;
@@ -1205,7 +1240,7 @@ export final class Parser {
     let func = new FunctionExpression(
       typeParameters, params, returnType, body, isGenerator, isAsync, contracts,
       this.#makeLocation(startToken));
-    return new FunctionDeclaration(name, func, exported, isReadonly, this.#makeLocation(startToken));
+    return new FunctionDeclaration(name, func, exported, isReadonly, decorators ?? new Array<Decorator>(0), this.#makeLocation(startToken));
   }
 
   /** Whether the token `offset` past the current one is the name `word`. */
@@ -1503,7 +1538,7 @@ export final class Parser {
       // C-style for with let declaration
       this.#consume(TokenType.Equals, "Expected '=' or 'in' after pattern in for statement");
       let initExpr = this.#parseExpression();
-      let init = new VariableDeclaration('let', pattern, null, initExpr, false, this.#makeLocation(startToken));
+      let init = new VariableDeclaration('let', pattern, null, initExpr, false, null, this.#makeLocation(startToken));
       return this.#parseCStyleFor(startToken, init, isAwait);
     }
     
@@ -1524,7 +1559,7 @@ export final class Parser {
         this.#consume(TokenType.Equals, "Expected '=' after variable name");
         this.#parseExpression()
       };
-      let init = new VariableDeclaration('var', pattern, typeAnnotation, initExpr, false, this.#makeLocation(varStart));
+      let init = new VariableDeclaration('var', pattern, typeAnnotation, initExpr, false, null, this.#makeLocation(varStart));
       return this.#parseCStyleFor(startToken, init, isAwait);
     }
     
@@ -4169,7 +4204,7 @@ export final class Parser {
         next == TokenType.Abstract;
   }
 
-  #parseClassDeclarationEntry(exported: boolean, startToken: Token, isResource: boolean): ClassDeclaration {
+  #parseClassDeclarationEntry(exported: boolean, startToken: Token, isResource: boolean, decorators: GrowableArray<Decorator> | null = null): ClassDeclaration {
     var isFinal = false;
     var isAbstract = false;
     var isExtension = false;
@@ -4194,18 +4229,18 @@ export final class Parser {
       // unwrapped form. The two cannot both hold.
       throw this.#error("'resource' cannot be combined with 'extension'");
     }
-    return this.#parseClassDeclaration(exported, isFinal, isAbstract, isExtension, false, startToken, isResource);
+    return this.#parseClassDeclaration(exported, isFinal, isAbstract, isExtension, false, startToken, isResource, decorators);
   }
   
-  #parseSealedClassEntry(exported: boolean, startToken: Token): ClassDeclaration {
+  #parseSealedClassEntry(exported: boolean, startToken: Token, decorators: GrowableArray<Decorator> | null = null): ClassDeclaration {
     this.#consume(TokenType.Sealed, "Expected 'sealed'");
     // sealed abstract class ...
     let isAbstract = this.#match(TokenType.Abstract);
     this.#consume(TokenType.Class, "Expected 'class' after 'sealed'");
-    return this.#parseClassDeclaration(exported, false, isAbstract, false, true, startToken, false);
+    return this.#parseClassDeclaration(exported, false, isAbstract, false, true, startToken, false, decorators);
   }
   
-  #parseClassDeclaration(exported: boolean, isFinal: boolean, isAbstract: boolean, isExtension: boolean, isSealed: boolean, startToken: Token, isResource: boolean): ClassDeclaration {
+  #parseClassDeclaration(exported: boolean, isFinal: boolean, isAbstract: boolean, isExtension: boolean, isSealed: boolean, startToken: Token, isResource: boolean, decorators: GrowableArray<Decorator> | null = null): ClassDeclaration {
     let name = this.#parseIdentifier();
     
     // Type parameters: class Foo<T, U>
@@ -4364,7 +4399,7 @@ export final class Parser {
       name, typeParameters, caseParams, effectiveSuper, mixins, implementsList,
       body, exported, isFinal, isAbstract, isExtension, isSealed,
       if (sealedVariants.length > 0) { sealedVariants } else { null },
-      onType, isResource, this.#makeLocation(startToken)
+      onType, isResource, decorators, this.#makeLocation(startToken)
     );
   }
   
@@ -5190,8 +5225,34 @@ export final class Parser {
         }
       }
     }
-    let next = this.#tokens[this.#current + i].kind;
-    return next == TokenType.Declare || next == TokenType.Export;
+    let idx = this.#current + i;
+    let next = this.#tokens[idx];
+    let nextKind = next.kind;
+    if (nextKind == TokenType.Declare || nextKind == TokenType.Export ||
+        nextKind == TokenType.Function || nextKind == TokenType.Let || nextKind == TokenType.Var ||
+        nextKind == TokenType.Class || nextKind == TokenType.Final || nextKind == TokenType.Abstract ||
+        nextKind == TokenType.Sealed || nextKind == TokenType.Extension) {
+      return true;
+    }
+    if (nextKind == TokenType.EOF || idx + 1 >= this.#tokens.length) {
+      return false;
+    }
+    let after = this.#tokens[idx + 1].kind;
+    if (nextKind == TokenType.Identifier && next.value == 'readonly' && after == TokenType.Function) {
+      return true;
+    }
+    if (nextKind == TokenType.Identifier && next.value == 'resource' &&
+        (after == TokenType.Class || after == TokenType.Final || after == TokenType.Abstract)) {
+      return true;
+    }
+    if ((nextKind == TokenType.Gen || nextKind == TokenType.Async) && after == TokenType.Function) {
+      return true;
+    }
+    if (nextKind == TokenType.Async && after == TokenType.Gen &&
+        idx + 2 < this.#tokens.length && this.#tokens[idx + 2].kind == TokenType.Function) {
+      return true;
+    }
+    return this.#isIdentifierKind(nextKind) && after == TokenType.Colon;
   }
 
   #parseDecorator(): Decorator {
@@ -5327,6 +5388,15 @@ export final class Parser {
   
   #parseInterfaceMember(): Node {
     let startToken = this.#peek();
+
+    var decorators: GrowableArray<Decorator> | null = null;
+    if (this.#check(TokenType.At)) {
+      let decs = new Array<Decorator>(2);
+      while (this.#check(TokenType.At)) {
+        decs.push(this.#parseDecorator());
+      }
+      decorators = decs;
+    }
     
     // Static symbol declaration: static symbol name;
     if (this.#check(TokenType.Static) && this.#peek2().kind == TokenType.Symbol) {
@@ -5361,7 +5431,7 @@ export final class Parser {
       } else {
         null
       };
-      return this.#parseMethodBody(ctorName, ctorTypeParams, false, false, false, false, false, false, new Array<Decorator>(0), startToken, true, true);
+      return this.#parseMethodBody(ctorName, ctorTypeParams, false, false, false, false, false, false, decorators ?? new Array<Decorator>(0), startToken, true, true);
     }
 
     // `readonly` before a method's signature. It is contextual, as in a
@@ -5413,7 +5483,7 @@ export final class Parser {
       };
       let contracts = this.#parseFunctionContracts();
       this.#consume(TokenType.Semi, "Expected ';' after operator signature");
-      return new MethodSignature(operatorName, null, params, returnType, isReadonly, contracts, this.#makeLocation(startToken));
+      return new MethodSignature(operatorName, null, params, returnType, isReadonly, contracts, decorators, this.#makeLocation(startToken));
     }
     
     // Symbol-keyed method: [symbolName](params): ReturnType;
@@ -5436,7 +5506,7 @@ export final class Parser {
       };
       let symContracts = this.#parseFunctionContracts();
       this.#consume(TokenType.Semi, "Expected ';' after method signature");
-      return new MethodSignature(symPropName, null, symParams, symReturnType, isReadonly, symContracts, this.#makeLocation(startToken));
+      return new MethodSignature(symPropName, null, symParams, symReturnType, isReadonly, symContracts, decorators, this.#makeLocation(startToken));
     }
     
     let name = this.#parseIdentifier();
@@ -5466,7 +5536,7 @@ export final class Parser {
 
       this.#consume(TokenType.Semi, "Expected ';' after method signature");
 
-      return new MethodSignature(name, typeParameters, params, returnType, isReadonly, contracts, this.#makeLocation(startToken));
+      return new MethodSignature(name, typeParameters, params, returnType, isReadonly, contracts, decorators, this.#makeLocation(startToken));
     }
 
     if (typeParameters != null) {
@@ -5507,12 +5577,12 @@ export final class Parser {
         this.#consume(TokenType.Semi, "Expected ';' after accessor specifier");
       }
       
-      return new AccessorSignature(name, typeAnnotation, hasGetter, isMutating, hasSetter, this.#makeLocation(startToken));
+      return new AccessorSignature(name, typeAnnotation, hasGetter, isMutating, hasSetter, decorators, this.#makeLocation(startToken));
     }
     
     this.#consume(TokenType.Semi, "Expected ';' after field declaration");
     
-    return new FieldDefinition(name, typeAnnotation, null, false, false, false, false, if (mutableField) { "var" } else { null }, new Array<Decorator>(0), null, false, this.#makeLocation(startToken));
+    return new FieldDefinition(name, typeAnnotation, null, false, false, false, false, if (mutableField) { "var" } else { null }, decorators ?? new Array<Decorator>(0), null, false, this.#makeLocation(startToken));
   }
   
   // ==========================================================================

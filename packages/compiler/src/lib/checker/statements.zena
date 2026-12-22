@@ -28,7 +28,10 @@ import { boxedFormOf, isInlineType, resolveTypeAnnotation } from './annotations.
 import { forwardedInlineTypeOf } from './inline.zena';
 import { checkClassBodies, registerClassDeclaration } from './classes.zena';
 import { BodyContext, CheckerContext, lookupBindingTypeInDeps } from './context.zena';
-import { checkAssertStatement, checkLoopInvariants } from './contracts.zena';
+import {
+  checkAssertStatement, checkLoopInvariants, checkTransparentEncapsulation,
+  validateOnlyTransparentDecorators
+} from './contracts.zena';
 import {
   checkDeclareFunction, checkEnumDeclaration,
   checkInterfaceConstructorBodies, checkInterfaceDeclaration,
@@ -65,7 +68,8 @@ import { widenVarType } from './unions.zena';
 
 export function checkStatement(ctx: CheckerContext, stmt: Statement): void {
   match (stmt) {
-    case VariableDeclaration {kind, pattern, typeAnnotation, init, loc}: {
+    case VariableDeclaration {kind, pattern, typeAnnotation, init, decorators, loc}: {
+      validateOnlyTransparentDecorators(ctx, decorators, false, 'a variable declaration');
       checkVariableDeclaration(ctx, kind, pattern, typeAnnotation, init, loc);
     }
     case UsingStatement {pattern, typeAnnotation, init, loc}: {
@@ -96,7 +100,13 @@ export function checkStatement(ctx: CheckerContext, stmt: Statement): void {
     case AssertStatement {clause}: {
       checkAssertStatement(ctx, clause);
     }
-    case FunctionDeclaration {name as namePat, func, isReadonly}: {
+    case FunctionDeclaration {name as namePat, func, isReadonly, decorators}: {
+      let isTrans = validateOnlyTransparentDecorators(
+        ctx, decorators, isReadonly && !func.isAsync && !func.isGenerator, 'a function declaration'
+      );
+      if (isTrans) {
+        checkTransparentEncapsulation(ctx, func.body);
+      }
       if (isReadonly) {
         // Whether the body keeps the promise depends on the bodies of
         // what it calls, and is settled when every module is checked.
@@ -152,6 +162,13 @@ export function checkStatement(ctx: CheckerContext, stmt: Statement): void {
       }
     }
     case ModuleAccessorDeclaration as acc: {
+      let isTrans = validateOnlyTransparentDecorators(
+        ctx, acc.decorators, acc.getter != null && !acc.isMutating && acc.setter == null,
+        'a module accessor'
+      );
+      if (isTrans && acc.getter != null) {
+        checkTransparentEncapsulation(ctx, acc.getter as Node);
+      }
       let sym = ctx.model.resolveDeclaration(acc as Node);
       let existingType = if (sym != null) ctx.model.getBindingTypeDirect(sym) else null;
       let accType = existingType ?? resolveTypeAnnotation(ctx, acc.typeAnnotation);
