@@ -19,19 +19,22 @@ import { HashMap } from 'zena:collections';
 import { growable } from 'zena:core';
 import { StringLiteral } from '../../ast.zena';
 import {
-  ArrayType, I16Type, I8Type, Type, U16Type, U8Type, arrayElementType,
+  ArrayType, ClassType, I16Type, I8Type, Type, U16Type, U8Type, arrayElementType,
 } from '../../types.zena';
+import { getClassKey, getClassMethodKey } from '../codegen-utils.zena';
 import { typeToValTypeWithSub } from '../type-mapping.zena';
 import {
   ValType, ValTypeI16, ValTypeI32, ValTypeI8, ValTypeRef, ValTypeRefNull,
-  WasmType, refTargetOf,
+  WasmType, isRefValType, refTargetOf,
 } from '../wasm.zena';
 import {
   WasmArray, WasmFunction, WasmGlobal, WasmModule, isValSubtype,
 } from '../wasm-module.zena';
 import { runBlockCleanup } from './blockmerge.zena';
 import { IrBuilder } from './builder.zena';
-import { runConcretize } from './concretize.zena';
+import {
+  accessorRedefinedIn, resolveClassMethodIn, runConcretize,
+} from './concretize.zena';
 import {
   IrBody, IrClauseCheck, IrOldValue, IrOp, IrRefFunc, IrRefGlobal,
   IrRefOpenClass, IrRefOpenMember, IrRefOpenMethod, IrRefOpenTypeTest,
@@ -42,8 +45,9 @@ import { LoweringContext, ZirUnsupported, oneValue } from './lowering-context.ze
 import {
   OpenBody, OpenCell, OpenClosureEnv, OpenInlineSlots, OpenRef,
   OpenRefClass, OpenRefContractFail, OpenRefExceptionPayload, OpenRefFunc,
-  OpenRefGlobal, OpenRefMember, OpenRefMethod, OpenRefStringLit, OpenRefTag,
-  OpenRefType, OpenRefTypeTest, OpenSemantic, OpenTagKind, OpenType, OpenVoid,
+  OpenRefGlobal, OpenRefMember, OpenRefMethod, OpenRefNew, OpenRefStaticField,
+  OpenRefStaticMethod, OpenRefStringLit, OpenRefTag, OpenRefType,
+  OpenRefTypeTest, OpenSemantic, OpenTagKind, OpenType, OpenVoid,
 } from './open-ir.zena';
 import { stripClauses } from './strip-clauses.zena';
 import { lowerStringLiteral } from './templates.zena';
@@ -79,15 +83,33 @@ export function specializeOpenBody(
   let valMap = new HashMap<i32, i32>();
 
   // Pre-allocate concrete blocks and their parameters.
+  // For entry block 0, use `func.signature.params` so overriding methods accept
+  // their vtable's base receiver type and cast to `this`'s concrete subclass in
+  // the entry prologue.
+  let entryCastOpenIds = new Array<i32>();
+  let entryCastParams = new Array<i32>();
+  let entryCastTargets = new Array<ValType>();
   for (let obi in rpo) {
     let cbi = b.newBlock();
     blockMap[obi] = cbi;
     let ob = openBody.blocks[obi];
+    var sigIdx = 0;
     for (let opId in ob.params) {
       let vt = mappedTypes[openBody.typeId[opId]];
       if (vt != null) {
-        let cp = b.blockParam(cbi, vt);
+        let paramVt = if (obi == 0 && sigIdx < func.signature.params.length) {
+          func.signature.params[sigIdx]
+        } else {
+          vt
+        };
+        let cp = b.blockParam(cbi, paramVt);
         valMap[opId] = cp;
+        if (obi == 0 && !isValSubtype(paramVt, vt)) {
+          entryCastOpenIds.push(opId);
+          entryCastParams.push(cp);
+          entryCastTargets.push(vt);
+        }
+        sigIdx += 1;
       }
     }
   }
@@ -125,6 +147,14 @@ export function specializeOpenBody(
   for (let obi in rpo) {
     let cbi = blockMap[obi];
     b.switchTo(cbi);
+    if (obi == 0 && entryCastOpenIds.length > 0) {
+      b.sourceNode = null;
+      for (var ci = 0; ci < entryCastOpenIds.length; ci += 1) {
+        valMap[entryCastOpenIds[ci]] = coerceToExpectedRef(
+          b, cx, entryCastParams[ci], entryCastTargets[ci],
+        );
+      }
+    }
     let ob = openBody.blocks[obi];
     for (let oi in ob.insts) {
       if (openSources != null && oi < openSources.nodes.length) {
@@ -338,6 +368,58 @@ function emitConcreteInst(
     }
     throw new ZirUnsupported('open-specialize: str_lit ref mismatch');
   }
+  if (op == IrOp.ref_null) {
+    return b.emit(IrOp.ref_null, vt as ValType, -1, -1);
+  }
+  if (op == IrOp.ref_is_null) {
+    return b.emit(IrOp.ref_is_null, new ValTypeI32() as ValType, lookupVal(av, valMap), -1);
+  }
+  if (op == IrOp.ref_as_non_null) {
+    let val = lookupVal(av, valMap);
+    let curVt = cx.valueTypeOf(val);
+    if (curVt is ValTypeRef) {
+      return val;
+    }
+    if (vt != null && vt is ValTypeRef) {
+      return b.emit(IrOp.ref_as_non_null, vt, val, -1);
+    }
+    let target = refTargetOf(curVt);
+    if (target != null) {
+      return b.emit(IrOp.ref_as_non_null, new ValTypeRef(target) as ValType, val, -1);
+    }
+    return b.emit(IrOp.ref_as_non_null, vt as ValType, val, -1);
+  }
+  if (op == IrOp.ref_eq) {
+    return b.binary(
+      IrOp.ref_eq,
+      new ValTypeI32() as ValType,
+      lookupVal(av, valMap),
+      lookupVal(bv, valMap),
+    );
+  }
+  if (op == IrOp.ref_test) {
+    let val = lookupVal(av, valMap);
+    let targetVt = mappedTypes[bv];
+    let target = if (targetVt != null) refTargetOf(targetVt) else null;
+    if (target == null) {
+      throw new ZirUnsupported('open-specialize: ref_test target not a ref');
+    }
+    return b.emit(
+      IrOp.ref_test,
+      new ValTypeI32() as ValType,
+      val,
+      b.internType(new ValTypeRef(target) as ValType),
+    );
+  }
+  if (op == IrOp.ref_cast) {
+    let val = lookupVal(av, valMap);
+    let targetVt = mappedTypes[bv] as ValType;
+    let curVt = cx.valueTypeOf(val);
+    if (isValSubtype(curVt, targetVt)) {
+      return val;
+    }
+    return b.emit(IrOp.ref_cast, targetVt, val, b.internType(targetVt));
+  }
   if (op == IrOp.global_get) {
     let ref = openBody.refTable[bv];
     if (ref is OpenRefExceptionPayload) {
@@ -357,7 +439,7 @@ function emitConcreteInst(
       if (let (true, getter) = wasm.moduleAccessorGetters.get(ref.symbolId)) {
         let sig = getter.signature;
         let res = b.callFunc(b.addRef(new IrRefFunc(getter)), new Array<i32>(), sig.returns[0]);
-        return if (vt != null) cx.reassertNonNull(res, vt) else res;
+        return if (vt != null) coerceToExpectedRef(b, cx, res, vt) else res;
       }
       if (let (true, g) = wasm.globalMap.get(ref.symbolId)) {
         let res = if (g.lazyGetter != null) {
@@ -366,9 +448,28 @@ function emitConcreteInst(
         } else {
           b.emit(IrOp.global_get, g.type, -1, b.addRef(new IrRefGlobal(g)))
         };
-        return if (vt != null) cx.reassertNonNull(res, vt) else res;
+        return if (vt != null) coerceToExpectedRef(b, cx, res, vt) else res;
       }
       throw new ZirUnsupported(`open-specialize: global '${ref.name}' not found`);
+    }
+    if (ref is OpenRefStaticField) {
+      let getter = resolveStaticMethod(wasm, ref.classType, 'get#' + ref.fieldName);
+      if (getter != null) {
+        let sig = getter.signature;
+        let res = b.callFunc(b.addRef(new IrRefFunc(getter)), new Array<i32>(), sig.returns[0]);
+        return if (vt != null) coerceToExpectedRef(b, cx, res, vt) else res;
+      }
+      let g = findStaticFieldGlobal(wasm, ref.classType, ref.fieldName);
+      if (g == null) {
+        throw new ZirUnsupported(`open-specialize: static field '${ref.classType.name}.${ref.fieldName}' not found`);
+      }
+      let raw = if (g.lazyGetter != null) {
+        let lg = g.lazyGetter as WasmFunction;
+        b.callFunc(b.addRef(new IrRefFunc(lg)), new Array<i32>(), lg.signature.returns[0])
+      } else {
+        b.emit(IrOp.global_get, g.type, -1, b.addRef(new IrRefGlobal(g)))
+      };
+      return if (vt != null) coerceToExpectedRef(b, cx, raw, vt) else raw;
     }
     throw new ZirUnsupported('open-specialize: global_get ref mismatch');
   }
@@ -405,6 +506,29 @@ function emitConcreteInst(
       }
       throw new ZirUnsupported(`open-specialize: global '${ref.name}' not found`);
     }
+    if (ref is OpenRefStaticField) {
+      let setter = resolveStaticMethod(wasm, ref.classType, 'set#' + ref.fieldName);
+      if (setter != null) {
+        let conformed = cx.conformToSlot(val, setter.signature.params[0], 'static setter arg');
+        b.callFunc(b.addRef(new IrRefFunc(setter)), oneValue(conformed), null);
+        return -1;
+      }
+      let g = findStaticFieldGlobal(wasm, ref.classType, ref.fieldName);
+      if (g == null) {
+        throw new ZirUnsupported(`open-specialize: static field '${ref.classType.name}.${ref.fieldName}' not found`);
+      }
+      let conformed = cx.conformToSlot(val, g.type, 'static global_set value');
+      b.emitVoid(IrOp.global_set, conformed, b.addRef(new IrRefGlobal(g)));
+      if (g.lazyInitFlag != null) {
+        let one = b.constI32(1, new ValTypeI32());
+        b.emitVoid(
+          IrOp.global_set,
+          one,
+          b.addRef(new IrRefGlobal(g.lazyInitFlag as WasmGlobal)),
+        );
+      }
+      return -1;
+    }
     throw new ZirUnsupported('open-specialize: global_set ref mismatch');
   }
   if (op == IrOp.array_new_fixed) {
@@ -417,10 +541,13 @@ function emitConcreteInst(
     if (!(targetWasm is WasmArray)) {
       throw new ZirUnsupported('open-specialize: array_new_fixed non-array type');
     }
+    let elemVt = targetWasm.elementType;
+    let isPacked = elemVt is ValTypeI8 || elemVt is ValTypeI16;
     let argc = openBody.extra[av];
     let elems = new Array<i32>(argc);
     for (var i = 0; i < argc; i += 1) {
-      elems.push(lookupVal(openBody.extra[av + 1 + i], valMap));
+      let ev = lookupVal(openBody.extra[av + 1 + i], valMap);
+      elems.push(if (isPacked) ev else cx.conformToSlot(ev, elemVt, 'array literal element'));
     }
     let argsIdx = b.pushArgList(elems);
     let arrRef = b.addRef(new IrRefType(targetWasm));
@@ -453,16 +580,19 @@ function emitConcreteInst(
       }
     }
     let read = b.emit(getOp, resVt, obj, idx);
-    return if (vt != null && !isValSubtype(resVt, vt)) {
-      cx.reassertNonNull(read, vt)
-    } else {
-      read
-    };
+    return if (vt != null) coerceToExpectedRef(b, cx, read, vt) else read;
   }
   if (op == IrOp.array_set) {
     let obj = lookupVal(openBody.extra[av], valMap);
     let idx = lookupVal(openBody.extra[av + 1], valMap);
-    let val = lookupVal(openBody.extra[av + 2], valMap);
+    var val = lookupVal(openBody.extra[av + 2], valMap);
+    let arrWasm = refTargetOf(cx.valueTypeOf(obj));
+    if (arrWasm is WasmArray) {
+      let elemVt = arrWasm.elementType;
+      if (!(elemVt is ValTypeI8 || elemVt is ValTypeI16)) {
+        val = cx.conformToSlot(val, elemVt, 'array_set value');
+      }
+    }
     let extraIdx = b.pushExtra(growable<i32>([obj, idx, val]));
     b.emitVoid(IrOp.array_set, extraIdx, -1);
     return -1;
@@ -512,7 +642,76 @@ function emitConcreteInst(
       let retVt = if (sig.returns.length == 1) sig.returns[0] else null;
       let res = b.callFunc(fref, args, retVt);
       if (retVt != null && vt != null) {
-        return cx.reassertNonNull(res, vt);
+        return coerceToExpectedRef(b, cx, res, vt);
+      }
+      return if (retVt != null) res else -1;
+    }
+    if (ref is OpenRefNew) {
+      let cKey = getClassKey(ref.classType);
+      let classInfo = if (let (true, info) = wasm.classInfos.get(cKey)) info else null;
+      if (classInfo == null) {
+        throw new ZirUnsupported(`open-specialize: class '${ref.classType.name}' not discovered`);
+      }
+      let singleton = classInfo.singletonGlobal;
+      if (singleton != null && ref.ctorName == '<constructor>') {
+        return b.emit(IrOp.global_get, singleton.type, -1, b.addRef(new IrRefGlobal(singleton)));
+      }
+      let ctorKey = getClassMethodKey(cKey, ref.ctorName);
+      let ctor = if (let (true, c) = wasm.classMethodMap.get(ctorKey)) c else null;
+      if (ctor == null) {
+        throw new ZirUnsupported(`open-specialize: constructor '${ref.ctorName}' missing for ${ref.classType.name}`);
+      }
+      let sig = ctor.signature;
+      let argc = openBody.extra[av];
+      let args = new Array<i32>(argc);
+      var pIdx = 0;
+      for (var i = 0; i < argc; i += 1) {
+        let ov = openBody.extra[av + 1 + i];
+        if (let (true, cv) = valMap.get(ov)) {
+          let conformed = if (pIdx < sig.params.length) {
+            cx.conformToSlot(cv, sig.params[pIdx], 'open new arg')
+          } else {
+            cv
+          };
+          args.push(conformed);
+          pIdx += 1;
+        }
+      }
+      return b.callFunc(b.addRef(new IrRefFunc(ctor)), args, sig.returns[0]);
+    }
+    if (ref is OpenRefStaticMethod) {
+      let target = resolveStaticMethod(wasm, ref.classType, ref.slotName);
+      if (target == null) {
+        throw new ZirUnsupported(`open-specialize: static method '${ref.classType.name}.${ref.slotName}' not found`);
+      }
+      if (target.intrinsic != null) {
+        throw new ZirUnsupported(`open-specialize: intrinsic static method '${ref.classType.name}.${ref.slotName}'`);
+      }
+      let sig = target.signature;
+      let argc = openBody.extra[av];
+      let args = new Array<i32>(argc);
+      var pIdx = 0;
+      for (var i = 0; i < argc; i += 1) {
+        let ov = openBody.extra[av + 1 + i];
+        if (let (true, cv) = valMap.get(ov)) {
+          let conformed = if (pIdx < sig.params.length) {
+            cx.conformToSlot(cv, sig.params[pIdx], 'open static call arg')
+          } else {
+            cv
+          };
+          args.push(conformed);
+          pIdx += 1;
+        }
+      }
+      let fref = b.addRef(new IrRefFunc(target));
+      if (isTail) {
+        b.retCall(fref, args);
+        return -1;
+      }
+      let retVt = if (sig.returns.length == 1) sig.returns[0] else null;
+      let res = b.callFunc(fref, args, retVt);
+      if (retVt != null && vt != null) {
+        return coerceToExpectedRef(b, cx, res, vt);
       }
       return if (retVt != null) res else -1;
     }
@@ -598,9 +797,80 @@ function emitConcreteInst(
     return -1;
   }
   if (isOpenOp(op)) {
-    return emitOpenStage2Op(openBody, oi, op, vt, av, bv, valMap, b);
+    return emitOpenStage2Op(openBody, oi, op, vt, av, bv, valMap, b, cx, wasm);
   }
   throw new ZirUnsupported(`open-specialize: unsupported op ${op as i32}`);
+}
+
+function coerceToExpectedRef(b: IrBuilder, cx: LoweringContext, val: i32, want: ValType): i32 {
+  let rawVt = cx.valueTypeOf(val);
+  if (isValSubtype(rawVt, want)) {
+    return val;
+  }
+  if (isRefValType(want) && isRefValType(rawVt)) {
+    let reasserted = cx.reassertNonNull(val, want);
+    if (isValSubtype(cx.valueTypeOf(reasserted), want)) {
+      return reasserted;
+    }
+    return b.emit(IrOp.ref_cast, want, val, b.internType(want));
+  }
+  return val;
+}
+
+function resolveStaticMethod(wasm: WasmModule, ct: ClassType, slotName: String): WasmFunction | null {
+  var curr: ClassType | null = ct;
+  while (curr != null) {
+    let key = getClassMethodKey(getClassKey(curr), slotName);
+    if (let (true, f) = wasm.staticMethodMap.get(key)) {
+      if (f.isStatic) {
+        return f;
+      }
+    }
+    curr = curr.superType;
+  }
+  return null;
+}
+
+function findStaticFieldGlobal(wasm: WasmModule, ct: ClassType, fieldName: String): WasmGlobal | null {
+  var curr: ClassType | null = ct;
+  while (curr != null) {
+    let wanted = `${curr.name}_${fieldName}`;
+    for (let g in wasm.globals) {
+      if (g.name == wanted) {
+        return g;
+      }
+    }
+    curr = curr.superType;
+  }
+  return null;
+}
+
+function resolveMemberSlotValType(
+  cx: LoweringContext,
+  wasm: WasmModule,
+  ct: ClassType,
+  propName: String,
+  isWrite: boolean,
+): ValType | null {
+  let classInfo = if (let (true, info) = wasm.classInfos.get(getClassKey(ct))) info else null;
+  if (classInfo == null) {
+    return null;
+  }
+  let {structType} = classInfo;
+  let slot = (if (isWrite) 'set#' else 'get#') + propName;
+  if (structType.fieldIndexByName(propName) >= 0 && !accessorRedefinedIn(wasm, ct, propName, slot)) {
+    return cx.fieldValType(structType, propName);
+  }
+  let acc = resolveClassMethodIn(wasm, ct, slot);
+  if (acc != null) {
+    if (isWrite && acc.signature.params.length >= 2) {
+      return acc.signature.params[1];
+    }
+    if (!isWrite && acc.signature.returns.length >= 1) {
+      return acc.signature.returns[0];
+    }
+  }
+  return null;
 }
 
 function emitOpenStage2Op(
@@ -612,6 +882,8 @@ function emitOpenStage2Op(
   bv: i32,
   valMap: HashMap<i32, i32>,
   b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
 ): i32 {
   let ref = openBody.refTable[bv];
   if (op == IrOp.open_eq && ref is OpenRefClass) {
@@ -630,18 +902,24 @@ function emitOpenStage2Op(
     );
   }
   if (op == IrOp.open_member_get && ref is OpenRefMember) {
-    return b.emit(
+    let recv = lookupVal(av, valMap);
+    let rawVt = resolveMemberSlotValType(cx, wasm, ref.classType, ref.key, false) ?? (vt as ValType);
+    let read = b.emit(
       IrOp.open_member_get,
-      vt as ValType,
-      lookupVal(av, valMap),
+      rawVt,
+      recv,
       b.addRef(new IrRefOpenMember(ref.classType, ref.key, ref.takes)),
     );
+    return if (vt != null) coerceToExpectedRef(b, cx, read, vt) else read;
   }
   if (op == IrOp.open_member_set && ref is OpenRefMember) {
-    let pair = b.pushExtra(growable<i32>([
-      lookupVal(openBody.extra[av], valMap),
-      lookupVal(openBody.extra[av + 1], valMap),
-    ]));
+    let recv = lookupVal(openBody.extra[av], valMap);
+    var val = lookupVal(openBody.extra[av + 1], valMap);
+    let slotVt = resolveMemberSlotValType(cx, wasm, ref.classType, ref.key, true);
+    if (slotVt != null) {
+      val = cx.conformToSlot(val, slotVt, 'open_member_set value');
+    }
+    let pair = b.pushExtra(growable<i32>([recv, val]));
     b.emitVoid(
       IrOp.open_member_set,
       pair,
@@ -650,10 +928,24 @@ function emitOpenStage2Op(
     return -1;
   }
   if ((op == IrOp.open_method_call || op == IrOp.open_ret_method_call) && ref is OpenRefMethod) {
+    let method = resolveClassMethodIn(wasm, ref.classType, ref.slotName);
+    if (method != null && method.intrinsic != null) {
+      throw new ZirUnsupported(`open-specialize: intrinsic method '${ref.classType.name}.${ref.slotName}'`);
+    }
     let argc = openBody.extra[av];
     let args = new Array<i32>(argc);
+    var pIdx = 0;
     for (var i = 0; i < argc; i += 1) {
-      args.push(lookupVal(openBody.extra[av + 1 + i], valMap));
+      let ov = openBody.extra[av + 1 + i];
+      if (let (true, cv) = valMap.get(ov)) {
+        let conformed = if (i > 0 && method != null && pIdx < method.signature.params.length) {
+          cx.conformToSlot(cv, method.signature.params[pIdx], 'open_method_call arg')
+        } else {
+          cv
+        };
+        args.push(conformed);
+        pIdx += 1;
+      }
     }
     let mref = b.addRef(new IrRefOpenMethod(
       ref.classType, ref.key, ref.slotName, ref.access, null, null,
@@ -663,7 +955,16 @@ function emitOpenStage2Op(
       b.emitVoid(IrOp.open_ret_method_call, argsIdx, mref);
       return -1;
     }
-    return b.openMethodCall(mref, args, vt);
+    let retVt = if (method != null) {
+      if (method.signature.returns.length == 1) method.signature.returns[0] else null
+    } else {
+      vt
+    };
+    let res = b.openMethodCall(mref, args, retVt);
+    if (retVt != null && vt != null) {
+      return coerceToExpectedRef(b, cx, res, vt);
+    }
+    return if (retVt != null) res else -1;
   }
   throw new ZirUnsupported(`open-specialize: unsupported open op ${op as i32}`);
 }

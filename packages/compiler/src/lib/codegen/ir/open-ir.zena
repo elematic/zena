@@ -75,6 +75,12 @@ export sealed class OpenRef {
   )
   /** Record field read target. */
   case OpenRefRecordField(recordType: RecordType, fieldName: String)
+  /** Class constructor allocation (`new Foo(...)` / `new Foo.named(...)`). */
+  case OpenRefNew(classType: ClassType, ctorName: String)
+  /** Static class field or static accessor (`Foo.x`). */
+  case OpenRefStaticField(classType: ClassType, fieldName: String)
+  /** Static class method call (`Foo.bar(...)`). */
+  case OpenRefStaticMethod(classType: ClassType, slotName: String)
   /** Symbolic type payload (for `array_new`, `array_new_fixed`, etc.). */
   case OpenRefType(target: OpenType)
   /** String literal payload. */
@@ -464,6 +470,66 @@ export final class OpenBuilder {
     return this.emit(IrOp.str_lit, t, -1, strRef);
   }
 
+  refNull(t: OpenType): i32 {
+    return this.emit(IrOp.ref_null, t, -1, -1);
+  }
+
+  refIsNull(value: i32, boolType: OpenType): i32 {
+    return this.emit(IrOp.ref_is_null, boolType, value, -1);
+  }
+
+  refAsNonNull(value: i32, t: OpenType): i32 {
+    return this.emit(IrOp.ref_as_non_null, t, value, -1);
+  }
+
+  refEq(left: i32, right: i32, boolType: OpenType): i32 {
+    return this.emit(IrOp.ref_eq, boolType, left, right);
+  }
+
+  refTest(value: i32, targetType: OpenType, boolType: OpenType): i32 {
+    return this.emit(IrOp.ref_test, boolType, value, this.internType(targetType));
+  }
+
+  refCast(value: i32, targetType: OpenType): i32 {
+    let tid = this.internType(targetType);
+    return this.#emitInCurrent(IrOp.ref_cast, tid, value, tid);
+  }
+
+  openEq(left: i32, right: i32, classRef: i32, boolType: OpenType): i32 {
+    let pair = this.pushExtra(growable<i32>([left, right]));
+    return this.emit(IrOp.open_eq, boolType, pair, classRef);
+  }
+
+  openTypeTest(value: i32, testRef: i32, boolType: OpenType): i32 {
+    return this.emit(IrOp.open_type_test, boolType, value, testRef);
+  }
+
+  openTypeCast(value: i32, testRef: i32, resultType: OpenType): i32 {
+    return this.emit(IrOp.open_type_cast, resultType, value, testRef);
+  }
+
+  openMemberGet(receiver: i32, memberRef: i32, resultType: OpenType): i32 {
+    return this.emit(IrOp.open_member_get, resultType, receiver, memberRef);
+  }
+
+  openMemberSet(receiver: i32, value: i32, memberRef: i32): i32 {
+    let pair = this.pushExtra(growable<i32>([receiver, value]));
+    return this.emitVoid(IrOp.open_member_set, pair, memberRef);
+  }
+
+  openMethodCall(methodRef: i32, args: GrowableArray<i32>, resultType: OpenType | null): i32 {
+    let argsIdx = this.pushArgList(args);
+    if (resultType == null) {
+      return this.#emitInCurrent(IrOp.open_method_call, -1, argsIdx, methodRef);
+    }
+    return this.#emitInCurrent(IrOp.open_method_call, this.internType(resultType), argsIdx, methodRef);
+  }
+
+  openRetMethodCall(methodRef: i32, args: GrowableArray<i32>): i32 {
+    let argsIdx = this.pushArgList(args);
+    return this.#emitInCurrent(IrOp.open_ret_method_call, -1, argsIdx, methodRef);
+  }
+
   pushExtra(values: GrowableArray<i32>): i32 {
     let idx = this.body.extra.length;
     for (let v in values) {
@@ -624,6 +690,9 @@ export function openRefName(r: OpenRef): String {
     case OpenRefMethod {classType, slotName}: `${classType.name}.${slotName}`
     case OpenRefInterfaceMethod {interfaceType, key}: `${interfaceType.name}.${key}`
     case OpenRefRecordField {fieldName}: `.${fieldName}`
+    case OpenRefNew {classType, ctorName}: `new ${classType.name}.${ctorName}`
+    case OpenRefStaticField {classType, fieldName}: `${classType.name}::${fieldName}`
+    case OpenRefStaticMethod {classType, slotName}: `${classType.name}::${slotName}`
     case OpenRefType {target}: openTypeName(target)
     case OpenRefStringLit {value}: `"${value}"`
     case OpenRefTag {kind}: if (kind == OpenTagKind.Exception) 'tag#exception' else 'tag#cancel'
@@ -742,6 +811,20 @@ function printOpenOperands(body: OpenBody, inst: i32, op: IrOp, sb: StringBuilde
     sb.append(' %').append(i32ToString(av)).append(', %').append(i32ToString(bv));
     return;
   }
+  if (op == IrOp.ref_test || op == IrOp.ref_cast) {
+    sb.append(' %').append(i32ToString(av)).append(', ').append(openTypeName(body.typeTable[bv]));
+    return;
+  }
+  if (op == IrOp.open_type_test || op == IrOp.open_type_cast || op == IrOp.open_member_get) {
+    sb.append(' %').append(i32ToString(av)).append(', ').append(openRefName(body.refTable[bv]));
+    return;
+  }
+  if (op == IrOp.open_eq || op == IrOp.open_member_set) {
+    sb.append(' %').append(i32ToString(body.extra[av]))
+        .append(', %').append(i32ToString(body.extra[av + 1]))
+        .append(', ').append(openRefName(body.refTable[bv]));
+    return;
+  }
   let ops = new Array<i32>();
   body.appendValueOperands(inst, ops);
   for (var i = 0; i < ops.length; i += 1) {
@@ -814,6 +897,12 @@ export function checkOpenIr(body: OpenBody): GrowableArray<String> {
         let ri = body.b[inst];
         if (ri < 0 || ri >= nRefs) {
           errors.push(`%${inst} (${irOpName(op)}): invalid ref index ${ri}`);
+        }
+      }
+      if (op == IrOp.ref_test || op == IrOp.ref_cast) {
+        let ti = body.b[inst];
+        if (ti < 0 || ti >= nTypes) {
+          errors.push(`%${inst} (${irOpName(op)}): invalid target type index ${ti}`);
         }
       }
       let ops = new Array<i32>();
