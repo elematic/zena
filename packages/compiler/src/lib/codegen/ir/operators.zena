@@ -20,7 +20,7 @@ import {
   isVoidOrNeverType,
 } from '../../types.zena';
 import {
-  ValType, ValTypeAnyRef, ValTypeExternRef, ValTypeF32, ValTypeF64, ValTypeI32,
+  ValType, ValTypeAnyRef, ValTypeEqRef, ValTypeExternRef, ValTypeF32, ValTypeF64, ValTypeI32,
   ValTypeI64, ValTypeNullRef, ValTypeRef, ValTypeRefExtern, ValTypeRefNull, ValTypeV128,
   isExternValType, isRefValType, refTargetOf, valTypeEquals,
 } from '../wasm.zena';
@@ -30,7 +30,9 @@ import {
   inlineLayoutOf, isTupleOrTupleUnion, typeToValTypeWithSub,
   unwrapExtensionForEq, unwrapExtensionType,
 } from '../type-mapping.zena';
-import { getClassKey, parseFloatLiteral, parseI64OrU64Literal, unwrapAliases } from '../codegen-utils.zena';
+import {
+  getClassKey, holdsAnyInterfaceValue, parseFloatLiteral, parseI64OrU64Literal, unwrapAliases,
+} from '../codegen-utils.zena';
 import { IrOp, IrRefOpenTypeTest } from './ir.zena';
 import {
   LoweringContext, ZirUnsupported, noValues, oneValue, twoValues,
@@ -466,7 +468,29 @@ export function lowerBinary(cx: LoweringContext, bin: BinaryExpression): i32 {
       }
       return sameScalar;
     }
-    let same = cx.b.binary(IrOp.ref_eq, new ValTypeI32(), left, right);
+    // `ref.eq` takes `eqref` operands, and a value held as `anyref` is
+    // not typed as one. Everything a Zena `anyref` holds can be
+    // compared, so the cast passes, as it does for `==` on erased
+    // operands (lowerErasedEq).
+    let eqVt = new ValTypeEqRef() as ValType;
+    if (lt is ValTypeAnyRef) {
+      left = cx.b.emit(IrOp.ref_cast, eqVt, left, cx.b.internType(eqVt));
+    }
+    if (rt is ValTypeAnyRef) {
+      right = cx.b.emit(IrOp.ref_cast, eqVt, right, cx.b.internType(eqVt));
+    }
+    // An `anyref` operand may hold a value of an interface type, which
+    // is a fat pointer too, of an interface the operand's type does not
+    // name. That one is unwrapped where the program runs.
+    let leftOpen = lb != null &&
+        holdsAnyInterfaceValue(unwrapExtensionType(cx.wasm, lb));
+    let rightOpen = rb != null &&
+        holdsAnyInterfaceValue(unwrapExtensionType(cx.wasm, rb));
+    let same = if (leftOpen || rightOpen) {
+      cx.identityThroughFatPointers(left, leftOpen, right, rightOpen)
+    } else {
+      cx.b.binary(IrOp.ref_eq, new ValTypeI32(), left, right)
+    };
     if (bin.operator == "!==") {
       return cx.b.emit(IrOp.i32_eqz, new ValTypeI32(), same, -1);
     }

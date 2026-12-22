@@ -314,6 +314,12 @@ after slot pruning, lays out `TypeInfo`, `VTableBase`, `Object` and
 initializers' `global.get`s point backwards. A program that tests no
 interface emits none of it. See `docs/design/interface-type-tests.md`.
 
+`FatPtrBase` has a second user. A `===` whose operand is an `anyref`,
+or a union an interface value fits in, unwraps a fat pointer through it
+when the program runs. `noteEqualityUse` records that such a compare is
+reached (`WasmModule.identityOpenSite`), and `#layoutFatPointerBase`
+then makes the base, tested interfaces or not.
+
 ## A Refinement's Condition Is Reached From Its Casts
 
 `n as Positive` and `n is Positive` run the `where` condition of

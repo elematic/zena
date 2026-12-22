@@ -3156,6 +3156,10 @@ let result = (1 + 2) * 3;
 - `!==` (Strict Not Equal) - Checks for reference inequality, bypassing custom
   `operator ==`.
 
+An object is the same object however the operands hold it: as its class,
+as an interface it implements, or as `anyref`. `shape === circle` is true
+when `shape`, of an interface type, was assigned from `circle`.
+
 `===` and `!==` are compile errors on record and tuple operands:
 records and tuples are values with no observable identity (the
 compiler is free to copy or dissolve them), so `==` is their equality

@@ -50,8 +50,8 @@ nothing extra.
   it after the constructor's `struct.new`.
 - **`FatPtrBase`**: a struct with the `instance` field alone, the
   supertype of every interface fat pointer struct, so one cast unwraps
-  a fat pointer of any interface. It exists only when some test's
-  operand can hold one.
+  a fat pointer of any interface. It exists only when the operand of
+  some test, or of some `===` ("Identity" below), can hold one.
 
 The sequence for `x is I` on an `anyref` is then: test for `I`'s own
 fat pointer (true at once), unwrap through `FatPtrBase` if the value is
@@ -123,6 +123,37 @@ hold an unknown fat pointer. `iface-test-anyref` (eight implementers,
 chained) and `iface-test-anyref-many` (twenty-four, through type
 info) measure the two forms on the same loop.
 
+## Identity
+
+`a === b` asks whether `a` and `b` are one object, and has the same
+problem. Assigning a `Circle` to two variables of type `Shape` makes
+two fat pointers, so a `ref.eq` of those answers false for one object.
+
+An operand whose static type is an interface is unwrapped by that type:
+the compare reads the instance out of the interface's fat pointer
+struct. An operand held as `anyref`, or as a union that an interface
+value fits in, may or may not be a fat pointer, and of an interface the
+type does not name. So the compare looks when the program runs
+(`identityThroughFatPointers` in `lowering-context.zena`):
+
+1. `ref.eq` of the two references as they are. The same reference is
+   the same object, and most compares that answer true end here.
+2. Otherwise each such operand is tested against `FatPtrBase` and, when
+   it is a fat pointer, replaced by the instance inside. The two are
+   compared again.
+
+Step 2 pays the open-type test once for each operand that can hold a
+fat pointer, the `is_subtype` libcall of "The layout" above, and only
+for two different references. An operand typed as a class or as an
+interface pays nothing.
+
+`tests/language/execution/operators/identity-anyref-interface.zena`
+covers it. It reads its interface values out of an array that holds two
+classes, so that no optimization can replace an interface value with
+its instance before the compare. `identity-anyref-method.zena` has its
+only such compare in a method: reachability finds the compares of a
+function's body and of a method's body in two different walks.
+
 ## What exists only when needed
 
 Nothing above is emitted for a program that tests no interface. The
@@ -173,6 +204,9 @@ anyref` holding a `Named` fat pointer around a `Square`, is still a
   `ref.test` against the class struct and answers false. Seeing
   through a fat pointer there would unwrap through `FatPtrBase` first,
   and `FatPtrBase` exists only when an interface test needs it.
+- `==` on two `anyref`s does not unwrap a fat pointer as `===` does. It
+  compares the pairs, and does not call the class's `operator ==`
+  (elematic/zena#1881).
 - An extension class has no struct of its own, so it is never a
   candidate: a value of one is a value of its `on` type.
 - A type parameter never reaches a lowered body erased: every reached

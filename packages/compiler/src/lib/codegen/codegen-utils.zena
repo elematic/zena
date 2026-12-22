@@ -1332,6 +1332,40 @@ export function substituteTypeParams(
   };
 }
 
+/**
+ * Whether a value of type `t` can be a value of an interface that the
+ * type does not name: `anyref`, or a union with two or more members
+ * besides `null`, one of them an interface or `anyref`. A value of an
+ * interface type is a fat pointer, the instance paired with a vtable,
+ * so such a value is the object itself in one run and a pair around it
+ * in another, and `===` has to look (ir/operators.zena).
+ */
+export function holdsAnyInterfaceValue(t: Type): boolean {
+  let base = unwrapAliases(t);
+  if (base is AnyRefType) {
+    return true;
+  }
+  if (base is UnionType) {
+    var members = 0;
+    var paired = false;
+    for (let m in base.types) {
+      let member = unwrapAliases(m);
+      if (member is NullType) {
+        continue;
+      }
+      members += 1;
+      if (member is AnyRefType) {
+        return true;
+      }
+      if (member is InterfaceType) {
+        paired = true;
+      }
+    }
+    return paired && members > 1;
+  }
+  return false;
+}
+
 export function unwrapAliases(t: Type): Type {
   var curr = t;
   while (curr is TypeAliasType) {
