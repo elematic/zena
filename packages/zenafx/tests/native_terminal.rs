@@ -44,6 +44,14 @@ fn settle(scene: &GuestScene) {
     }
 }
 
+/// The text runs a frame draws, each with where it is drawn.
+///
+/// A frame's commands can name a run that is gone by the time the text is
+/// read: `GuestScene::with_frame_blits` draws the commands, releases the
+/// scene, and only then locks the text, and the component keeps running in
+/// between. The renderer draws nothing for such a run (`paint.rs`), so
+/// this leaves it out too, and the caller's next frame shows what replaced
+/// it.
 fn drawn_texts(scene: &mut GuestScene) -> Vec<(String, f32, f32)> {
     scene.with_frame(
         FrameEvent {
@@ -56,11 +64,9 @@ fn drawn_texts(scene: &mut GuestScene) -> Vec<(String, f32, f32)> {
             commands
                 .iter()
                 .filter_map(|c| match c {
-                    Command::Glyphs(g) => Some((
-                        text.get(g.run).expect("live text run").content().to_owned(),
-                        g.x,
-                        g.y,
-                    )),
+                    Command::Glyphs(g) => text
+                        .get(g.run)
+                        .map(|run| (run.content().to_owned(), g.x, g.y)),
                     _ => None,
                 })
                 .collect()
