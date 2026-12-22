@@ -69,12 +69,94 @@ symbol leave;
 symbol open;
 symbol object;
 symbol define;
+symbol later;
+symbol nextLate;
+symbol lateHolder;
 
 /** How many objects a writer's or a reader's first table holds. */
 let firstObjects = 16;
 
 /** What a message has in place of an object: a new one follows. */
 let newObject = -1;
+
+/**
+ * The instances and arrays of a message whose late parts are not
+ * written yet, or not read yet: the fields of an instance that can be
+ * assigned and can be null, and the elements of an array that can hold
+ * instances. They come after every instance of the message, so that an
+ * instance can point back at one that holds it
+ * (docs/design/concurrency.md, "Cycles").
+ *
+ * Each holder waits with the number of the function that the compiler
+ * wrote for its type. The first to wait is the first taken, on both
+ * sides, so a reader takes the holders in the order the writer wrote
+ * their parts.
+ */
+final class LateQueue {
+  var #holders = new FixedArray<anyref | null>(firstObjects, null);
+  var #numbers = new FixedArray<i32>(firstObjects, 0);
+  var #next = 0;
+  var #end = 0;
+
+  /** The holder whose number the last `take` returned. */
+  var(#taken) taken: anyref | null = null;
+
+  add(holder: anyref, number: i32): void {
+    var end = this.#end;
+    if (end == this.#holders.length) {
+      // Full: move the ones that wait to the start of arrays that hold
+      // twice as many.
+      let waiting = end - this.#next;
+      let holders = new FixedArray<anyref | null>(waiting * 2 + firstObjects, null);
+      let numbers = new FixedArray<i32>(waiting * 2 + firstObjects, 0);
+      for (var i = 0; i < waiting; i += 1) {
+        holders[i] = this.#holders[this.#next + i];
+        numbers[i] = this.#numbers[this.#next + i];
+      }
+      this.#holders = holders;
+      this.#numbers = numbers;
+      this.#next = 0;
+      end = waiting;
+    }
+    this.#holders[end] = holder;
+    this.#numbers[end] = number;
+    this.#end = end + 1;
+  }
+
+  /** Takes the next holder, and returns its number; -1 when none waits. */
+  take(): i32 {
+    let next = this.#next;
+    if (next == this.#end) {
+      this.#next = 0;
+      this.#end = 0;
+      this.#taken = null;
+      return -1;
+    }
+    this.#taken = this.#holders[next];
+    this.#holders[next] = null;
+    this.#next = next + 1;
+    return this.#numbers[next];
+  }
+
+  /** Forgets the holders that wait. */
+  clear(): void {
+    for (var i = this.#next; i < this.#end; i += 1) {
+      this.#holders[i] = null;
+    }
+    this.#next = 0;
+    this.#end = 0;
+    this.#taken = null;
+  }
+}
+
+/** The holder a queue's last `take` gave: the compiler's code asks once per take. */
+function takenHolder(queue: LateQueue | null) {
+  let holder = queue?.taken;
+  if (holder == null) {
+    throw new Error('no part of a worker message waits to be written or read');
+  }
+  return holder;
+}
 
 /**
  * A message being written. It owns a buffer in linear memory, which the
@@ -93,6 +175,9 @@ export final class MessageWriter implements Disposable {
   var #objects: FixedArray<anyref | null> | null = null;
   var #writing: FixedArray<boolean> | null = null;
   var #objectCount = 0;
+
+  // The instances and arrays whose late parts are not written yet.
+  var #late: LateQueue | null = null;
 
   /** Moves the message to a buffer that holds at least `needed` bytes. */
   #grow(needed: i32): void {
@@ -204,10 +289,35 @@ export final class MessageWriter implements Disposable {
       }
     }
     this.#objectCount = 0;
+    this.#late?.clear();
   }
 
   [messageStart](): i32 {
     return this.#start;
+  }
+
+  /**
+   * `holder`, an instance or an array, has late parts: the compiler's
+   * function with the number `number` writes them when `encode` ends.
+   */
+  [later](holder: anyref, number: i32): void {
+    var late = this.#late;
+    if (late == null) {
+      late = new LateQueue();
+      this.#late = late;
+    }
+    late.add(holder, number);
+  }
+
+  /** Takes the next holder that waits: its function's number, or -1. */
+  [nextLate](): i32 {
+    let late = this.#late;
+    return if (late == null) -1 else late.take();
+  }
+
+  /** The holder that `[nextLate]` took. */
+  [lateHolder](): anyref {
+    return takenHolder(this.#late);
   }
 
   /**
@@ -235,7 +345,8 @@ export final class MessageWriter implements Disposable {
     } else if (held >= 0 && held < count && objects[held] === instance) {
       if (writing[held]) {
         throw new Error(
-          'a worker message cannot hold an object that leads back to itself yet',
+          'a worker message cannot hold an object that leads back to itself only through '
+            + 'fields that cannot be null',
         );
       }
       this.writeI32(held);
@@ -297,6 +408,7 @@ export final class MessageWriter implements Disposable {
     this.#objects = null;
     this.#writing = null;
     this.#objectCount = 0;
+    this.#late = null;
   }
 }
 
@@ -315,6 +427,9 @@ export final class MessageReader implements Disposable {
   // The class instances read from this message, each at its number.
   var #objects: FixedArray<anyref | null> | null = null;
   var #objectCount = 0;
+
+  // The instances and arrays whose late parts are not read yet.
+  var #late: LateQueue | null = null;
 
   /** The bytes not read yet. */
   remaining: i32 {
@@ -497,6 +612,31 @@ export final class MessageReader implements Disposable {
     }
   }
 
+  /**
+   * `holder`, an instance or an array that a decoder made, has late
+   * parts: the compiler's function with the number `number` reads them
+   * when `decode` ends.
+   */
+  [later](holder: anyref, number: i32): void {
+    var late = this.#late;
+    if (late == null) {
+      late = new LateQueue();
+      this.#late = late;
+    }
+    late.add(holder, number);
+  }
+
+  /** Takes the next holder that waits: its function's number, or -1. */
+  [nextLate](): i32 {
+    let late = this.#late;
+    return if (late == null) -1 else late.take();
+  }
+
+  /** The holder that `[nextLate]` took. */
+  [lateHolder](): anyref {
+    return takenHolder(this.#late);
+  }
+
   [Disposable.dispose](): void {
     if (this.#length > 0) {
       defaultAllocator.free(this.#start);
@@ -506,6 +646,7 @@ export final class MessageReader implements Disposable {
     this.#position = 0;
     this.#objects = null;
     this.#objectCount = 0;
+    this.#late = null;
   }
 }
 
@@ -522,8 +663,13 @@ export final class MessageReader implements Disposable {
  *
  * An instance of a class that the value reaches twice is written once,
  * and the reader gets one instance in both places. An array reached
- * twice is written twice. A class instance that leads back to itself
- * through its fields cannot be written yet: `encode` throws.
+ * twice is written twice.
+ *
+ * Instances can point at each other in a cycle when the cycle goes
+ * through a `var` field that can be null, or through an element of an
+ * array. Those are written after every instance of the value, and the
+ * reader assigns them once the instances exist. `encode` throws for a
+ * cycle that goes through no such field or element.
  *
  * ```zena
  * using writer = new MessageWriter();
@@ -556,6 +702,30 @@ export function $messageEnter(writer: MessageWriter, instance: anyref, held: i32
 
 export function $messageLeave(writer: MessageWriter, index: i32): void {
   writer.[leave](index);
+}
+
+export function $messageWriteLater(writer: MessageWriter, holder: anyref, number: i32): void {
+  writer.[later](holder, number);
+}
+
+export function $messageNextWrite(writer: MessageWriter): i32 {
+  return writer.[nextLate]();
+}
+
+export function $messageWriteHolder(writer: MessageWriter): anyref {
+  return writer.[lateHolder]();
+}
+
+export function $messageReadLater(reader: MessageReader, holder: anyref, number: i32): void {
+  reader.[later](holder, number);
+}
+
+export function $messageNextRead(reader: MessageReader): i32 {
+  return reader.[nextLate]();
+}
+
+export function $messageReadHolder(reader: MessageReader): anyref {
+  return reader.[lateHolder]();
 }
 
 export function $messageOpen(reader: MessageReader): i32 {

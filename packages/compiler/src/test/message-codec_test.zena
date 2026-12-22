@@ -164,6 +164,40 @@ export let tests = suite('worker message encoders, as emitted', () => {
       `expected Size to end with its own fields, got: ${structOf(wat, 'Size')}`);
   });
 
+  test('a field that can be assigned and can be null is written late', async () => {
+    let wat = await watOf(`${fixtures}/late-field.zena`);
+    // The instance's encoder writes the number field and tells the
+    // writer that the instance waits. It does not write `other`, which
+    // would be a call of itself.
+    assertFunctionUsesTimes(wat, '$$messageEncode', 'call $$messageWriteLater', 1,
+      'an instance with a late field waits once');
+    assertFunctionOmits(wat, '$$messageEncode', ['call $$messageEncode'],
+      'the late field is not written with its instance');
+    assertFunctionUses(wat, '$$messageEncodeLate', ['call $$messageEncode'],
+      'the late function writes the field, which is an instance');
+    assertFunctionUses(wat, '$$messageEncodeDrain',
+      ['call $$messageNextWrite', 'call $$messageWriteHolder', 'call $$messageEncodeLate'],
+      'the drain function takes each holder that waits and calls its late function');
+    assertFunctionUsesTimes(wat, '$main', 'call $$messageEncodeDrain', 1,
+      'a call of encode ends with the holders that wait');
+
+    assertFunctionUses(wat, '$$messageDecode', ['ref.null', 'call $$messageReadLater'],
+      'a new instance starts with null in its late field, and waits');
+    assertFunctionOmits(wat, '$$messageDecode', ['call $$messageDecode'],
+      'the late field is not read with its instance');
+    assertFunctionUses(wat, '$$messageDecodeLate', ['call $$messageDecode', 'struct.set'],
+      'the late function reads the field and assigns it');
+    assertFunctionUsesTimes(wat, '$main', 'call $$messageDecodeDrain', 1,
+      'a call of decode ends with the holders that wait');
+  });
+
+  test('a message without instances has no late functions', async () => {
+    let wat = await watOf(`${fixtures}/numbers.zena`);
+    equal(definitions(wat, '$$messageEncodeDrain'), 0);
+    equal(definitions(wat, '$$messageDecodeDrain'), 0);
+    equal(definitions(wat, '$$messageEncodeLate'), 0);
+  });
+
   test('a class that others can extend is an error until it has an encoder', async () => {
     let message = await compileError(`${fixtures}/open-class-in-message.zena`);
     isTrue(message.contains("A worker message cannot hold the class 'Shape', which other " +
