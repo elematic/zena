@@ -1,0 +1,218 @@
+/**
+ * Exact integer rounding kernels for all 9 Temporal `RoundingMode` variants.
+ */
+
+import { div } from 'zena:math';
+import {
+  NS_PER_HOUR, NS_PER_MINUTE, NS_PER_MS, NS_PER_SECOND, NS_PER_US,
+  floorDivI64,
+} from './iso.zena';
+import { RoundingMode, TimeError, TimeUnit } from './options.zena';
+
+/** Nanoseconds in one `TimeUnit`. */
+export function timeUnitNanos(unit: TimeUnit): i64 {
+  return match (unit) {
+    case TimeUnit.Hour: NS_PER_HOUR
+    case TimeUnit.Minute: NS_PER_MINUTE
+    case TimeUnit.Second: NS_PER_SECOND
+    case TimeUnit.Millisecond: NS_PER_MS
+    case TimeUnit.Microsecond: NS_PER_US
+    case TimeUnit.Nanosecond: 1 as i64
+  };
+}
+
+/** Maximum valid increment divisor for a `TimeUnit` when rounding within its parent unit. */
+export function maxIncrementForTimeUnit(unit: TimeUnit): i32 {
+  return match (unit) {
+    case TimeUnit.Hour: 24
+    case TimeUnit.Minute: 60
+    case TimeUnit.Second: 60
+    case TimeUnit.Millisecond: 1000
+    case TimeUnit.Microsecond: 1000
+    case TimeUnit.Nanosecond: 1000
+  };
+}
+
+/** Validates a rounding increment for a `TimeUnit` (positive and divides `max` evenly). */
+export function validateTimeIncrement(increment: i32, unit: TimeUnit, inclusive: boolean): void {
+  if (increment < 1) {
+    throw new TimeError(`roundingIncrement ${increment} must be >= 1`);
+  }
+  let max = maxIncrementForTimeUnit(unit);
+  if (inclusive) {
+    if (increment > max || max % increment != 0) {
+      throw new TimeError(`roundingIncrement ${increment} must divide ${max}`);
+    }
+  } else if (increment >= max || max % increment != 0) {
+    throw new TimeError(`roundingIncrement ${increment} must strictly divide ${max}`);
+  }
+}
+
+/**
+ * Rounds a signed `i64` `value` to the nearest multiple of `increment` (`> 0`)
+ * according to `mode`, returning the rounded multiple.
+ *
+ * Uses exact integer remainder comparison (`2 * absRem` vs `increment`) so
+ * ties are never affected by floating-point imprecision.
+ */
+export function roundI64(value: i64, increment: i64, mode: RoundingMode): i64 {
+  if (increment <= (1 as i64)) {
+    return value;
+  }
+  let q = div(value, increment);
+  let r = value - q * increment;
+  if (r == (0 as i64)) {
+    return value;
+  }
+
+  let isNeg = value < (0 as i64);
+  let absR = if (isNeg) -r else r;
+  let step = if (isNeg) -increment else increment;
+
+  // Compare absR against increment / 2 without overflowing:
+  // absR < increment - absR  <=>  2 * absR < increment
+  let otherHalf = increment - absR;
+
+  let roundAway = match (mode) {
+    case RoundingMode.Trunc: false
+    case RoundingMode.Expand: true
+    case RoundingMode.Floor: isNeg
+    case RoundingMode.Ceil: !isNeg
+    case RoundingMode.HalfTrunc: absR > otherHalf
+    case RoundingMode.HalfExpand: absR >= otherHalf
+    case RoundingMode.HalfCeil:
+      if (absR > otherHalf) true
+      else if (absR < otherHalf) false
+      else !isNeg
+    case RoundingMode.HalfFloor:
+      if (absR > otherHalf) true
+      else if (absR < otherHalf) false
+      else isNeg
+    case RoundingMode.HalfEven:
+      if (absR > otherHalf) true
+      else if (absR < otherHalf) false
+      else (q % (2 as i64)) != (0 as i64)
+  };
+
+  return if (roundAway) (q * increment) + step else q * increment;
+}
+
+/**
+ * Rounds a normalized `(seconds, nanos)` pair (where `0 <= nanos < 1_000_000_000`
+ * and `seconds` is signed) to `increment` of `unit` under `mode`.
+ *
+ * For `Hour`, `Minute`, `Second`: rounds the combined `seconds + nanos / 1e9`
+ * to a multiple of `unitSecs * increment`, with exact sub-second tie detection.
+ * For `Millisecond`, `Microsecond`, `Nanosecond`: rounds `nanos` to a multiple
+ * of `unitNs * increment` and carries `1_000_000_000` into `seconds`.
+ */
+export function roundSecNanos(
+  seconds: i64,
+  nanos: i32,
+  unit: TimeUnit,
+  increment: i32,
+  mode: RoundingMode
+): inline (i64, i32) {
+  if (increment < 1) {
+    throw new TimeError(`roundingIncrement ${increment} must be >= 1`);
+  }
+
+  let subUnit = match (unit) {
+    case TimeUnit.Millisecond: NS_PER_MS
+    case TimeUnit.Microsecond: NS_PER_US
+    case TimeUnit.Nanosecond: 1 as i64
+    case _: 0 as i64
+  };
+
+  if (subUnit > (0 as i64)) {
+    let step = subUnit * (increment as i64);
+    // For negative instants (seconds < 0, nanos > 0), the signed value is
+    // (seconds + 1) - (1e9 - nanos) / 1e9. Convert to signed sub-second
+    // distance toward zero so Trunc/Expand/HalfTrunc/HalfExpand follow sign!
+    if (seconds < (0 as i64) && nanos > 0) {
+      let negNanos = (nanos as i64) - NS_PER_SECOND; // in (-1e9, 0)
+      let roundedNeg = roundI64(negNanos, step, mode); // in [-1e9, 0]
+      if (roundedNeg == (0 as i64)) {
+        return (seconds + (1 as i64), 0);
+      }
+      return (seconds, (roundedNeg + NS_PER_SECOND) as i32);
+    }
+    let rounded = roundI64(nanos as i64, step, mode);
+    if (rounded >= NS_PER_SECOND) {
+      let carry = div(rounded, NS_PER_SECOND);
+      let rem = (rounded - carry * NS_PER_SECOND) as i32;
+      return (seconds + carry, rem);
+    }
+    return (seconds, rounded as i32);
+  }
+
+  // Unit is Second, Minute, or Hour.
+  let unitSecs = match (unit) {
+    case TimeUnit.Hour: 3600 as i64
+    case TimeUnit.Minute: 60 as i64
+    case _: 1 as i64
+  };
+  let stepSecs = unitSecs * (increment as i64);
+
+  // Express the value as signed (truncSecs, signedSubNanos) where both share
+  // the same sign as the overall value (toward zero).
+  let isNeg = seconds < (0 as i64);
+  let truncSecs = if (isNeg && nanos > 0) seconds + (1 as i64) else seconds;
+  let absSubNanos = if (isNeg && nanos > 0) NS_PER_SECOND - (nanos as i64) else nanos as i64;
+
+  let q = div(truncSecs, stepSecs);
+  let remSecs = truncSecs - q * stepSecs;
+  let absRemSecs = if (remSecs < (0 as i64)) -remSecs else remSecs;
+
+  if (absRemSecs == (0 as i64) && absSubNanos == (0 as i64)) {
+    return (q * stepSecs, 0);
+  }
+
+  // Compare (absRemSecs + absSubNanos / 1e9) against stepSecs / 2.
+  // Multiply both sides by 2: compare (2 * absRemSecs, 2 * absSubNanos) vs (stepSecs, 0).
+  let doubleRemSecs = absRemSecs * (2 as i64) + (if (absSubNanos >= (500000000 as i64)) 1 as i64 else 0 as i64);
+  let doubleSubNanos = (absSubNanos * (2 as i64)) % NS_PER_SECOND;
+
+  // cmpHalf: -1 (< half), 0 (== half), +1 (> half)
+  let cmpHalf = if (doubleRemSecs < stepSecs) {
+    -1
+  } else if (doubleRemSecs > stepSecs) {
+    1
+  } else if (doubleSubNanos > (0 as i64)) {
+    1
+  } else {
+    0
+  };
+
+  let roundAway = match (mode) {
+    case RoundingMode.Trunc: false
+    case RoundingMode.Expand: true
+    case RoundingMode.Floor: isNeg
+    case RoundingMode.Ceil: !isNeg
+    case RoundingMode.HalfTrunc: cmpHalf > 0
+    case RoundingMode.HalfExpand: cmpHalf >= 0
+    case RoundingMode.HalfCeil:
+      if (cmpHalf > 0) true
+      else if (cmpHalf < 0) false
+      else !isNeg
+    case RoundingMode.HalfFloor:
+      if (cmpHalf > 0) true
+      else if (cmpHalf < 0) false
+      else isNeg
+    case RoundingMode.HalfEven:
+      if (cmpHalf > 0) true
+      else if (cmpHalf < 0) false
+      else (q % (2 as i64)) != (0 as i64)
+  };
+
+  let step = if (isNeg) -stepSecs else stepSecs;
+  let finalSecs = if (roundAway) (q * stepSecs) + step else q * stepSecs;
+  return (finalSecs, 0);
+}
+
+/** Normalizes any `(seconds, nanos)` pair so `0 <= nanos < 1_000_000_000`. */
+export function normalizeSecNanos(seconds: i64, nanos: i64): inline (i64, i32) {
+  let carry = floorDivI64(nanos, NS_PER_SECOND);
+  let rem = (nanos - carry * NS_PER_SECOND) as i32;
+  return (seconds + carry, rem);
+}
