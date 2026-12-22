@@ -399,6 +399,21 @@ the instance without a constructor, so the visitor instantiates the
 class itself for a decoder: a class that a program only ever receives
 is otherwise never allocated, and has no struct.
 
+A class with a field that is written late, and an array whose elements
+can hold instances, get a second function for each direction
+(`#noteMessageLate`; `messageFieldIsLate` and `messageHoldsObject` in
+`codegen/message-codec.zena` say which). Its place in
+`WasmModule.messageLateEncoders` or `messageLateDecoders` is the number
+that the writer or the reader keeps with each holder that waits. One
+more function for each direction, the drain function
+(`#noteMessageDrain`), takes the holders in turn and calls the function
+with the number. It is registered with the first class of a direction,
+and lowering calls it after an `encode` or a `decode` whose type can
+hold an instance, so both sides go by `messageHoldsObject` of the type
+and by nothing about the rest of the module. All of these are
+`WasmFunction`s with `messageEncodeType` or `messageDecodeType` set, as
+the functions of whole values are; `messageRole` tells them apart.
+
 An encoder knows an instance it has already written by a number the
 instance holds (docs/design/concurrency.md, "How the encoder knows an
 instance"). Which classes are in messages is not known when class

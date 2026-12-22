@@ -50,6 +50,28 @@ export let messageDefineFunction = '$messageDefine';
 export let messageWrongObjectFunction = '$messageWrongObject';
 
 /**
+ * `$messageWriteLater(writer, holder, id)`: `holder`, an instance or an
+ * array, has parts that are written after every instance of the
+ * message, by the function with the number `id`
+ * (`WasmModule.messageLateEncoders`).
+ */
+export let messageWriteLaterFunction = '$messageWriteLater';
+
+/**
+ * `$messageNextWrite(writer)`: takes the next holder that waits, and
+ * returns its function's number, or -1 when none waits.
+ */
+export let messageNextWriteFunction = '$messageNextWrite';
+
+/** `$messageWriteHolder(writer)`: the holder `$messageNextWrite` took. */
+export let messageWriteHolderFunction = '$messageWriteHolder';
+
+/** The same three, for a reader and `WasmModule.messageLateDecoders`. */
+export let messageReadLaterFunction = '$messageReadLater';
+export let messageNextReadFunction = '$messageNextRead';
+export let messageReadHolderFunction = '$messageReadHolder';
+
+/**
  * `$messageRoom(writer, count, size)`: makes room for `count` more
  * values of `size` bytes each, and returns its address.
  */
@@ -118,14 +140,17 @@ export sealed class MessagePart {
    * decoder can make one: an array whose elements cannot be assigned
    * (`ImmutableArray<T>`, an array literal) can be written and not
    * read, because WebAssembly makes such an array only with a length
-   * that is in the instruction.
+   * that is in the instruction. Elements that can hold a class instance
+   * (`messageHoldsObject`) do not follow the length: they are written
+   * after every instance of the message.
    */
   case ElementsPart(element: Type, fillable: boolean)
   /**
    * An instance of a class no other class extends: the number of an
    * object the message already has, or the mark of a new object and
    * then its fields, a superclass's first. An instance that is reached
-   * twice is written once, so the receiver gets one object.
+   * twice is written once, so the receiver gets one object. The late
+   * fields (`messageFieldIsLate`) are written after every instance.
    */
   case ObjectPart(classType: ClassType)
   /** A Sendable type that has no encoder yet. */
@@ -237,11 +262,66 @@ export function messageRecordFields(record: RecordType): GrowableArray<(String, 
 }
 
 /**
- * The types of the fields of an instance of `ct`, its superclasses'
- * included, by the name each has in a struct laid out for `st`.
+ * Whether a value of type `t` can hold a class instance: it is one, or
+ * a tuple, record, array or `T | null` with one inside. The fields of a
+ * class are not looked into.
+ */
+export function messageHoldsObject(wasm: WasmModule, t: Type): boolean {
+  return match (messagePartOf(wasm, t)) {
+    case ObjectPart: true
+    case NullablePart {inner}: messageHoldsObject(wasm, inner)
+    case ElementsPart {element}: messageHoldsObject(wasm, element)
+    case TuplePart {tuple}: {
+      var holds = false;
+      for (let element in tuple.elementTypes) {
+        holds = holds || messageHoldsObject(wasm, element);
+      }
+      holds
+    }
+    case RecordPart {record}: {
+      var holds = false;
+      for (let (_, fieldType) in messageRecordFields(record)) {
+        holds = holds || messageHoldsObject(wasm, fieldType);
+      }
+      holds
+    }
+    case _: false
+  };
+}
+
+/**
+ * Whether a class's field of type `t` is written after every instance
+ * of the message, and not with its own instance
+ * (docs/design/concurrency.md, "Cycles"): a field that can be assigned
+ * and can be null, whose value can hold a class instance. A decoder
+ * makes the instance with null there, and assigns the field once the
+ * instances it can point to exist.
+ */
+export function messageFieldIsLate(wasm: WasmModule, t: Type, isMutable: boolean): boolean {
+  if (!isMutable) {
+    return false;
+  }
+  if (let NullablePart {inner} = messagePartOf(wasm, t)) {
+    return messageHoldsObject(wasm, inner);
+  }
+  return false;
+}
+
+/** A field of a class instance in a message. */
+export type MessageField = {
+  /** The field's name in the class's struct. */
+  name: String,
+  type: Type,
+  /** Whether the field is written late (`messageFieldIsLate`). */
+  late: boolean,
+};
+
+/**
+ * The fields of an instance of `ct`, its superclasses' included, by the
+ * name each has in a struct laid out for `st`.
  */
 function classFieldTypes(wasm: WasmModule, ct: ClassType, st: WasmStruct | null) {
-  let types = new Map<String, Type>();
+  let types = new Map<String, MessageField>();
   var level: ClassType | null = ct;
   while (level != null) {
     let current = level;
@@ -262,8 +342,9 @@ function classFieldTypes(wasm: WasmModule, ct: ClassType, st: WasmStruct | null)
       if (name == null || types.has(name)) {
         continue;
       }
-      types[name] = substituteTypeParamsInCodegen(
+      let type = substituteTypeParamsInCodegen(
         wasm, source.typeParameters, current.typeArguments, value.type);
+      types[name] = {name, type, late: messageFieldIsLate(wasm, type, value.isMutable)};
     }
     level = current.superType;
   }
@@ -271,33 +352,38 @@ function classFieldTypes(wasm: WasmModule, ct: ClassType, st: WasmStruct | null)
 }
 
 /**
- * The types of the fields of an instance of `ct`, in no order: what
- * reachability goes through before the class's struct has its fields.
+ * The fields of an instance of `ct`, in no order: what reachability
+ * goes through before the class's struct has its fields.
  */
-export function messageClassFieldTypes(wasm: WasmModule, ct: ClassType): GrowableArray<Type> {
-  let types = new GrowableArray<Type>();
+export function messageClassFieldTypes(wasm: WasmModule,
+    ct: ClassType): GrowableArray<MessageField> {
+  let fields = new GrowableArray<MessageField>();
   for (let {value} in classFieldTypes(wasm, ct, null)) {
-    types.push(value);
+    fields.push(value);
   }
-  return types;
+  return fields;
 }
 
 /**
  * The fields of an instance of `ct` that a message holds, in the order
- * of the class's struct `st`: the name of each in the struct, and its
- * type. The vtable and the hidden fields are not among them.
+ * of the class's struct `st`. The vtable and the hidden fields are not
+ * among them.
  */
 export function messageClassFields(wasm: WasmModule, ct: ClassType,
-    st: WasmStruct): GrowableArray<(String, Type)> {
+    st: WasmStruct): GrowableArray<MessageField> {
   let types = classFieldTypes(wasm, ct, st);
-  let fields = new GrowableArray<(String, Type)>();
+  let fields = new GrowableArray<MessageField>();
   for (let field in st.fields) {
     let name = field.name;
     if (name == null || name.startsWith('<')) {
       continue;
     }
-    if (let (true, fieldType) = types.get(name)) {
-      fields.push((name, fieldType));
+    if (let (true, found) = types.get(name)) {
+      if (found.late && !field.isMutable) {
+        throw new Error(
+          `the field '${name}' of '${typeToString(ct)}' is written late and cannot be assigned`);
+      }
+      fields.push(found);
     } else {
       throw new Error(
         `the field '${name}' of '${typeToString(ct)}' has no type to write it to a message by`);

@@ -266,6 +266,126 @@ async function measureReadings(readings: i32, count: i32): Future<void> {
   await worker.wait();
 }
 
+/** A `Reading` as a class: a message numbers each instance it holds. */
+final class Sample {
+  id: i32;
+  at: (f64, f64);
+  station: String;
+  new(this.id, this.at, this.station);
+}
+
+/** Answers each array of samples with the array it read. */
+async function echoSamples(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  let samples = new Receiver<FixedArray<Sample>>(input);
+  let replies = new Sender<FixedArray<Sample>>(output);
+  while (let (true, batch) = await samples.receive()) {
+    await replies.send(batch);
+  }
+}
+
+/**
+ * The round trip of an array of `count` class instances with the fields
+ * of a `Reading`. The difference from `measureReadings` is what a
+ * message does for an instance and not for a record: it gives the
+ * instance a number, and it fills the array after its instances exist.
+ */
+async function measureSamples(samples: i32, count: i32): Future<void> {
+  let (batches, workerInput) = channel<FixedArray<Sample>>();
+  let (workerOutput, replies) = channel<FixedArray<Sample>>();
+  let worker = startWorker(echoSamples, workerInput.takeBytes(), workerOutput.takeBytes());
+  let sent = new FixedArray<Sample>(samples, new Sample(0, (0.0, 0.0), 'station 0'));
+  for (let i in 0..samples) {
+    sent[i] = new Sample(i, (i as f64, 0.5), `station ${i % 100}`);
+  }
+  let roundTrip = async () => {
+    await batches.send(sent);
+    if (let (true, back) = await replies.receive()) {
+      return back[back.length - 1].id;
+    }
+    throw new Error('the worker stopped answering');
+  };
+  await roundTrip();
+  let start = monotonic();
+  var total = 0;
+  for (let i in 0..count) {
+    total += await roundTrip();
+  }
+  let each = microsecondsSince(start) / (count as f64);
+  if (total != (samples - 1) * count) {
+    throw new Error(`the samples changed on the way: ${total}`);
+  }
+  console.log(
+    `an array of ${samples} class instances with a string on typed channels, there and back: `
+      + `${each} us, ${each * 1000.0 / ((samples * 2) as f64)} ns an instance each way`
+  );
+  batches.close();
+  await worker.wait();
+}
+
+/** A node of a binary tree whose links cannot be assigned. */
+final class Branch {
+  value: i32;
+  left: Branch | null;
+  right: Branch | null;
+  new(this.value, this.left, this.right);
+}
+
+/** A full tree of `depth` levels, with the values `from`, `from + 1`, ... */
+function grow(depth: i32, from: i32): Branch {
+  if (depth == 1) {
+    return new Branch(from, null, null);
+  }
+  let half = (1 << (depth - 1)) - 1;
+  return new Branch(from, grow(depth - 1, from + 1), grow(depth - 1, from + 1 + half));
+}
+
+function sumOf(branch: Branch | null): i64 {
+  if (branch == null) {
+    return 0;
+  }
+  return (branch.value as i64) + sumOf(branch.left) + sumOf(branch.right);
+}
+
+/** Answers each tree with the tree it read. */
+async function echoTrees(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  let trees = new Receiver<Branch>(input);
+  let replies = new Sender<Branch>(output);
+  while (let (true, tree) = await trees.receive()) {
+    await replies.send(tree);
+  }
+}
+
+/** The round trip of a full binary tree of `depth` levels. */
+async function measureTree(depth: i32, count: i32): Future<void> {
+  let (trees, workerInput) = channel<Branch>();
+  let (workerOutput, replies) = channel<Branch>();
+  let worker = startWorker(echoTrees, workerInput.takeBytes(), workerOutput.takeBytes());
+  let sent = grow(depth, 0);
+  let nodes = (1 << depth) - 1;
+  let expected = sumOf(sent);
+  let roundTrip = async () => {
+    await trees.send(sent);
+    if (let (true, back) = await replies.receive()) {
+      return back;
+    }
+    throw new Error('the worker stopped answering');
+  };
+  if (sumOf(await roundTrip()) != expected) {
+    throw new Error('the tree changed on the way');
+  }
+  let start = monotonic();
+  for (let i in 0..count) {
+    await roundTrip();
+  }
+  let each = microsecondsSince(start) / (count as f64);
+  console.log(
+    `a tree of ${nodes} class instances on typed channels, there and back: `
+      + `${each} us, ${each * 1000.0 / ((nodes * 2) as f64)} ns an instance each way`
+  );
+  trees.close();
+  await worker.wait();
+}
+
 export async function main(): Future<i32> {
   await measureStart();
   await measureRoundTrip(0, 20000);
@@ -284,5 +404,9 @@ export async function main(): Future<i32> {
   await measureArrays(131072, 100);
   await measureReadings(1000, 500);
   await measureReadings(100000, 10);
+  await measureSamples(1000, 500);
+  await measureSamples(100000, 10);
+  await measureTree(10, 500);
+  await measureTree(16, 10);
   return 0;
 }

@@ -769,6 +769,13 @@ export final class WasmFunction implements Hashable {
    */
   var messageEncodeType: Type | null = null;
   var messageDecodeType: Type | null = null;
+  /**
+   * Which function of the type it is. `Late` writes or reads the parts
+   * of a class instance or an array that come after every instance of
+   * the message. `Drain` calls the `Late` function of each holder that
+   * waits; the type is then the writer's or the reader's class.
+   */
+  var messageRole: MessageRole = MessageRole.Value;
 
   /** A synthesized resource `:dispose`: no AST body, the class's owner
    * fields release as its whole behavior. */
@@ -1436,6 +1443,16 @@ export let messageLibrary = 'worker';
  * worker message it was last written to (`WasmModule.classesHoldMessageNumbers`).
  */
 export let messageNumberField = "<message>";
+
+/** What a function made for a worker message does (`WasmFunction.messageRole`). */
+export enum MessageRole {
+  /** Writes or reads a whole value of the type. */
+  Value,
+  /** Writes or reads the late parts of a holder of the type. */
+  Late,
+  /** Calls the late function of each holder that waits. */
+  Drain,
+}
 
 /** What a forwarding slot computes (`ExistentialForward`). */
 export enum ForwardKind {
@@ -2482,6 +2499,22 @@ export final class WasmModule {
    */
   messageEncoders = new Map<String, WasmFunction>();
   messageDecoders = new Map<String, WasmFunction>();
+  /**
+   * The functions that write and that read what a message holds after
+   * its instances: the fields of a class instance that are written
+   * late, and the elements of an array that can hold instances
+   * (codegen/message-codec.zena, `messageFieldIsLate`). A function's
+   * place in the list is the number a writer or a reader keeps with
+   * each holder that waits. `messageLateEncoderNumbers` and
+   * `messageLateDecoderNumbers` give the number by `messageKey`.
+   */
+  messageLateEncoders = new GrowableArray<WasmFunction>();
+  messageLateDecoders = new GrowableArray<WasmFunction>();
+  messageLateEncoderNumbers = new Map<String, i32>();
+  messageLateDecoderNumbers = new Map<String, i32>();
+  /** The functions that call the late functions of the holders that wait. */
+  var messageEncodeDrain: WasmFunction | null = null;
+  var messageDecodeDrain: WasmFunction | null = null;
 
   // -1 until asked, then 0 or 1.
   var #holdsMessageNumbers = -1;

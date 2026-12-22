@@ -45,15 +45,15 @@ Built, with the document that describes each:
     A message can hold numbers, booleans, enums, strings, tuples,
     records, arrays, `final` classes that a program declares, and
     `T | null` of these. An instance that a message reaches twice
-    arrives as one object. These do not work yet: a class that
-    other classes can extend, a class of the standard library other
-    than `String`, an instance that leads back to itself, a record with
-    an optional field, and a union other than `T | null`.
+    arrives as one object, and [cycles](#cycles) arrive as cycles.
+    These do not work yet: a class that other classes can extend, a
+    class of the standard library other than `String`, a record with an
+    optional field, and a union other than `T | null`.
   - Channels of values: `Sender<T>`, `Receiver<T>` and `channel<T>()`.
     A worker's entry still takes byte channel ends, and wraps them:
     `new Receiver<Order>(input)`.
 
-Not built: the rest of stage 2 (cycles, encoders for classes that can
+Not built: the rest of stage 2 (encoders for classes that can
 be extended and for the standard library's collections, handles in
 messages, and `spawn` with an entry that takes typed ends), stages 3 to
 8 under [Design](#design), and starting a worker on a JavaScript host. The choices that are still open are listed under
@@ -597,6 +597,35 @@ decoder calls the record type's decoder. A record arrives as three
 objects: the record, the pair and the string. That takes about 130 ns
 for a record in each direction, and 160 ns when the array is large.
 
+`echo.zena` sends the same data as instances of a `final` class with
+those three fields, and a full binary tree of instances that each hold
+a number and two children:
+
+| Measured                                                        | Time    | For an instance, each way |
+| --------------------------------------------------------------- | ------- | ------------------------- |
+| An array of 1,000 class instances with the fields of the record | 0.26 ms | 130 ns                    |
+| An array of 100,000 such instances                              | 28 ms   | 141 ns                    |
+| A tree of 1,023 instances, to a worker and back                 | 0.14 ms | 68 ns                     |
+| A tree of 65,535 instances, the same way                        | 6.9 ms  | 53 ns                     |
+
+An instance costs about what a record of the same fields costs: 130 ns
+against 122 ns in the array of 1,000. The sender and the receiver each
+do more for an instance than for a record: they give it a number and
+keep it in a list, and they write and fill an array of instances after
+the instances exist ([What a copy preserves](#what-a-copy-preserves)).
+
+About 5 ns of the difference is one compare. An instance holds the
+number it had in the last message it was in, and the sender asks with
+`===` whether its list has this instance at that number. In this
+workload the answer is always no, because no instance is in a message
+twice. The two operands are `anyref`s, and `===` on two `anyref`s that differ goes
+on to test whether either is an interface value
+([interface-type-tests.md](interface-type-tests.md), "Identity"), which
+these never are.
+
+These times give no reason to add what [decision 3](#decisions) keeps
+open, a class whose instances are written without a number.
+
 A `String` or a `FixedArray<u8>` inside a message is still copied by a
 loop on each side, because its bytes are in the GC heap.
 
@@ -794,37 +823,61 @@ inside. Whether a bare array should keep its identity too is
 
 ##### Cycles
 
-A message cannot hold a cycle yet. Suppose a `Node` has a field
-`parent`, and a child's `parent` is the node whose list of children
-holds the child. The encoder could write that: the second time it
-reaches the parent, it writes the parent's number. The decoder cannot
-read it. A decoder makes an instance with all of its fields at once, so
-it reads the child before it makes the parent, and the child's `parent`
-is the number of an object that does not exist yet.
+Suppose a `Folder` has a field `var parent: Folder | null` and an array
+of its children, and each child's `parent` is the folder whose array
+holds the child. If the encoder wrote each child inside its parent, it
+could write a child's `parent` as the parent's number. The decoder
+could not read that. A decoder makes an instance with all of its fields
+at once, so it would read the child before it makes the parent, and the
+child's `parent` would be the number of an object that does not exist
+yet.
 
-So for now `encode` throws in the sender. The writer keeps a flag for
-each instance in its list, which is set while the encoder writes the
-instance's fields. When the encoder reaches an instance whose flag is
-set, `encode` throws "a worker message cannot hold an object that leads
-back to itself yet".
+So two parts of a value are left out where they occur and written
+later. They are called its late parts:
 
-The plan is to fill some fields late. Take a field that can be assigned
-and can hold `null`, such as `var parent: Node | null`. The decoder can
-make the child with `null` there, and assign the field once the parent
-exists. So the encoder would leave such a field out of its instance and
-write it at the end of the message, after every instance. The decoder
-would read those fields there and assign each one. The elements of an
-array would go the same way, whatever their type: a WebAssembly array
-can be made empty at its length and filled afterwards.
+- A field that can be assigned and can be `null`, when its value can
+  hold a class instance: `var parent: Folder | null`. The decoder makes
+  the instance with `null` in that field.
+- The elements of an array, when an element can hold a class instance.
+  The decoder makes the array at its length with `null` in every place.
+  No program sees those: `decode` returns after the elements are in.
+
+The encoder writes an instance without its late fields, and such an
+array as its length alone. Each instance and array that has late parts
+goes into a queue that the writer keeps. When `encode` has written the
+value, it takes the queue's first entry, writes that entry's late
+parts, and goes on until the queue is empty. Writing late parts can
+reach more instances and arrays, which join the end of the queue.
+
+`decode` does the same. It reads the value, and each instance and array
+it makes with late parts goes into the reader's queue. Then it takes
+the entries in turn, reads the late parts of each and assigns them.
+Both queues give their entries back in the order they got them, so
+`decode` reads the late parts in the order `encode` wrote them. When
+`decode` reads a late part, every instance that `encode` wrote before
+that part already exists.
+
+A late field is not written inside its instance. So a linked list whose
+links are late fields is written one node after the other, however long
+it is: a test sends one of 50,000 nodes with links both ways. A linked
+list whose links cannot be assigned is still written with each node
+inside the one before. The encoder calls itself once for each node of
+such a list, so a very long one can run out of stack.
 
 That covers nearly every cycle a program can build. A constructor
 cannot hand out the object it is making before the object's fields have
 their values, so in every cycle some field or array element was
 assigned after the object that holds it was made. Only one kind of
-field is assigned late and cannot be filled late: a `var` field whose
-type cannot be `null`, for which the decoder has no value to make the
-instance with. A cycle that closes only through such fields would stay
-an error in the sender.
+field can be assigned and is still written with its instance: a `var`
+field whose type cannot be `null`, such as a tuple with an instance in
+it. Such a field cannot be late, because `null` is not a value of its
+type and the decoder would have nothing to put in it until then. A cycle
+that closes only through such fields is an error in the sender. To find it,
+the writer keeps a flag for each instance in its list, which is set
+while the encoder writes the fields that go with the instance. When the
+encoder reaches an instance whose flag is set, `encode` throws "a
+worker message cannot hold an object that leads back to itself only
+through fields that cannot be null".
 
 #### What a copy skips
 
@@ -905,24 +958,35 @@ beside it.
 
 A message does not describe itself. It holds, for each type:
 
-| Type                                           | Bytes                                                               |
-| ---------------------------------------------- | ------------------------------------------------------------------- |
-| A number                                       | Its bytes, little-endian, with no padding before it                 |
-| `boolean`                                      | One byte                                                            |
-| An enum                                        | The number or string that its member stands for                     |
-| `String`                                       | A byte for its encoding, the count of its bytes as an `i32`, bytes  |
-| A tuple                                        | Its elements, in order                                              |
-| A record                                       | Its fields, sorted by name                                          |
-| An array                                       | Its length as an `i32`, then its elements                           |
-| `T \| null`                                    | A byte that says whether a value follows, then the value            |
-| A `final` class                                | An `i32`: -1, then its fields; or the number of an earlier instance |
-| An alias, a distinct type or a refinement type | The bytes of the type it is declared over                           |
+| Type                                           | Bytes                                                                                     |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| A number                                       | Its bytes, little-endian, with no padding before it                                       |
+| `boolean`                                      | One byte                                                                                  |
+| An enum                                        | The number or string that its member stands for                                           |
+| `String`                                       | A byte for its encoding, the count of its bytes as an `i32`, bytes                        |
+| A tuple                                        | Its elements, in order                                                                    |
+| A record                                       | Its fields, sorted by name                                                                |
+| An array                                       | Its length as an `i32`, then its elements, or its length alone when the elements are late |
+| `T \| null`                                    | A byte that says whether a value follows, then the value                                  |
+| A `final` class                                | An `i32`: -1, then its fields that are not late; or the number of an earlier instance     |
+| An alias, a distinct type or a refinement type | The bytes of the type it is declared over                                                 |
 
 The fields of a class instance are written in the order the object has
 them: a superclass's fields first, then the class's own, private fields
 included. The class instances of a message are numbered from 0 in the
 order the encoder first reaches them, and the decoder counts the same
 way, so the number of an instance is not written with it.
+
+The late parts of a value ([Cycles](#cycles)) follow it: for each
+instance with late fields, those fields in the same order, and for each
+array whose elements can hold instances, its elements. Nothing is
+written between them, and nothing says which instance or array a part
+belongs to: the decoder takes them in the order it made the instances
+and arrays. A class or an array type with late parts gets a second pair
+of functions, which write and read those parts. An entry of the queue is
+an instance or an array and the number of its type's function. One more
+function for each direction, made once for a program, takes the entries
+in turn and calls the function that has an entry's number.
 
 The decoder of a class makes the instance with one allocation, from the
 fields it has read, and runs no constructor
@@ -1523,8 +1587,8 @@ stage it needs.
    workloads, with their measurements recorded in this document.
 2. Built in part: `Sendable` in the checker; encoders and decoders for
    numbers, strings, tuples, records, arrays and `final` classes, with
-   identity within a message; `Sender<T>` and `Receiver<T>`. Left, in
-   this order: cycles; encoders for classes that can be extended, which
+   identity within a message and cycles; `Sender<T>` and `Receiver<T>`.
+   Left, in this order: encoders for classes that can be extended, which
    write the class of each instance; `spawn` with an entry that takes typed
    ends; handles in messages, and a class's own `[Sendable.encode]`,
    which the standard library's collections need.

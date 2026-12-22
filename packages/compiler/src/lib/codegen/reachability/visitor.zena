@@ -6,10 +6,13 @@ import {
 import {
   ElementsPart, NotBuiltPart, NullablePart, ObjectPart, RecordPart, ScalarPart, TextPart,
   TuplePart, messageClassFieldTypes, messageCountFunction, messageDefineFunction,
-  messageEnterFunction, messageFunctionType, messageKey, messageLeaveFunction,
-  messageLibrary, messageObjectFunction, messageOpenFunction, messagePartOf,
-  messageReadStringFunction, messageRecordFields, messageRoomFunction,
-  messageTakeFunction, messageWriteStringFunction, messageWrongObjectFunction,
+  messageEnterFunction, messageFunctionType, messageHoldsObject, messageKey,
+  messageLeaveFunction, messageLibrary, messageNextReadFunction,
+  messageNextWriteFunction, messageObjectFunction, messageOpenFunction, messagePartOf,
+  messageReadHolderFunction, messageReadLaterFunction, messageReadStringFunction,
+  messageRecordFields, messageRoomFunction, messageTakeFunction,
+  messageWriteHolderFunction, messageWriteLaterFunction, messageWriteStringFunction,
+  messageWrongObjectFunction,
 } from '../message-codec.zena';
 import {
   Referrer, ReachabilityContext, TypeLowererInterface, ReachabilityVisitorInterface,
@@ -33,7 +36,7 @@ import {
   Node, Parameter, decoratorStringArg, hasTransparentDecorator, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, AssignmentPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, StringLiteral, SuperInitializer, TemplateLiteral, TemplateLiteralTypeAnnotation, UnaryExpression,
 } from '../../ast.zena';
 import {
-  WasmStruct, WasmField, WasmGlobal, WasmFunction, WasmSignature, RecordDispatchInfo, TypeTestSite, isWasmConstGlobalInit, singletonClassOfConstNew,
+  WasmStruct, WasmField, WasmGlobal, WasmFunction, WasmSignature, RecordDispatchInfo, TypeTestSite, isWasmConstGlobalInit, singletonClassOfConstNew, MessageRole,
 } from '../wasm-module.zena';
 import {
   ValType, ValTypeVoid, ValTypeRefNull, ValTypeAnyRef, ValTypeEqRef, ValTypeStructRef, ValTypeRef, ValTypeI32, ValTypeI64, ValTypeF32, ValTypeF64, ValTypeExternRef, ValTypeRefExtern, isRefValType,
@@ -1496,6 +1499,10 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           this.queueStdlibFunction(messageLibrary, messageCountFunction);
         }
         this.noteMessageCodec(element, buffer, model, encodes);
+        // Elements that can hold instances come after every instance.
+        if (messageHoldsObject(wasm, element)) {
+          this.#noteMessageLate(type, buffer, model, encodes);
+        }
       }
       case ObjectPart {classType}: {
         if (!wasm.classesHoldMessageNumbers) {
@@ -1515,12 +1522,81 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           this.pass.specializer.instantiateClassType(classType,
               this.pass.getClassModel(classType));
         }
-        for (let fieldType in messageClassFieldTypes(wasm, classType)) {
-          this.noteMessageCodec(fieldType, buffer, model, encodes);
+        var late = false;
+        for (let field in messageClassFieldTypes(wasm, classType)) {
+          this.noteMessageCodec(field.type, buffer, model, encodes);
+          late = late || field.late;
         }
+        if (late) {
+          this.#noteMessageLate(type, buffer, model, encodes);
+        }
+        this.#noteMessageDrain(buffer, model, encodes);
       }
       case _: {}
     }
+  }
+
+  /**
+   * Registers the function that writes, or reads, the parts of a holder
+   * of `type` that come after every instance of the message: the late
+   * fields of a class instance, or the elements of an array
+   * (docs/design/concurrency.md, "Cycles").
+   */
+  #noteMessageLate(type: Type, buffer: Type, model: SemanticModel, encodes: boolean): void {
+    let wasm = this.pass.wasm;
+    let key = messageKey(type);
+    let numbers = if (encodes) wasm.messageLateEncoderNumbers
+        else wasm.messageLateDecoderNumbers;
+    if (numbers.has(key)) {
+      return;
+    }
+    let functions = if (encodes) wasm.messageLateEncoders else wasm.messageLateDecoders;
+    let params = growable<ValType>([typeToValType(wasm, buffer), typeToValType(wasm, type)]);
+    let fn = new WasmFunction(wasm.getSignature(params, new Array<ValType>()), null, model);
+    fn.messageRole = MessageRole.Late;
+    if (encodes) {
+      fn.name = '$messageEncodeLate';
+      fn.messageEncodeType = type;
+    } else {
+      fn.name = '$messageDecodeLate';
+      fn.messageDecodeType = type;
+    }
+    numbers[key] = functions.length;
+    functions.push(fn);
+    wasm.addFunction(fn);
+    this.pass.markFunctionReached(fn);
+    this.queueStdlibFunction(messageLibrary,
+        if (encodes) messageWriteLaterFunction else messageReadLaterFunction);
+  }
+
+  /**
+   * Registers the function that a call of `encode` or `decode` ends
+   * with when its type can hold an instance: it calls the late function
+   * of each holder that waits.
+   */
+  #noteMessageDrain(buffer: Type, model: SemanticModel, encodes: boolean): void {
+    let wasm = this.pass.wasm;
+    if ((if (encodes) wasm.messageEncodeDrain else wasm.messageDecodeDrain) != null) {
+      return;
+    }
+    let params = growable<ValType>([typeToValType(wasm, buffer)]);
+    let fn = new WasmFunction(wasm.getSignature(params, new Array<ValType>()), null, model);
+    fn.messageRole = MessageRole.Drain;
+    if (encodes) {
+      fn.name = '$messageEncodeDrain';
+      fn.messageEncodeType = buffer;
+      wasm.messageEncodeDrain = fn;
+      this.queueStdlibFunction(messageLibrary, messageNextWriteFunction);
+      this.queueStdlibFunction(messageLibrary, messageWriteHolderFunction);
+    } else {
+      fn.name = '$messageDecodeDrain';
+      fn.messageDecodeType = buffer;
+      wasm.messageDecodeDrain = fn;
+      this.queueStdlibFunction(messageLibrary, messageNextReadFunction);
+      this.queueStdlibFunction(messageLibrary, messageReadHolderFunction);
+    }
+    wasm.addFunction(fn);
+    this.pass.markFunctionReached(fn);
   }
 
   #queueMessageHelper(encodes: boolean, text: boolean): void {

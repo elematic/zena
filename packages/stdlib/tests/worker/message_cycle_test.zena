@@ -1,0 +1,269 @@
+// Cycles in worker messages. A field that can be assigned and can be
+// null, and an element of an array, are written after every instance of
+// the message, so an instance can point back at one that holds it
+// (docs/design/concurrency.md, "Cycles").
+import { suite, test } from 'zena:test';
+import { equal, isTrue } from 'zena:assert';
+import {
+  MessageReader,
+  MessageWriter,
+  Sendable,
+  byteChannel,
+  channel,
+  decode,
+  encode,
+} from 'zena:worker';
+
+final class Knot {
+  var other: Knot | null = null;
+}
+
+/** A tree whose nodes point at their parents. */
+final class Folder {
+  name: String;
+  var parent: Folder | null = null;
+  children: FixedArray<Folder | null>;
+  new(this.name, this.children);
+}
+
+/** Points at its owner through a field that cannot be assigned. */
+final class Leaf {
+  tree: Tree;
+  id: i32;
+  new(this.tree, this.id);
+}
+
+final class Tree {
+  leaves: FixedArray<Leaf | null>;
+  new(this.leaves);
+}
+
+/** Holds a part that is written with it; the part points back late. */
+final class Engine {
+  var car: Car | null = null;
+  power: i32;
+  new(this.power);
+}
+
+final class Car {
+  engine: Engine;
+  new(this.engine);
+}
+
+/** A list with links both ways. */
+final class Item {
+  value: i32;
+  var next: Item | null = null;
+  var previous: Item | null = null;
+  new(this.value);
+}
+
+/** Holds its array inside a record. */
+final class Shelf {
+  slots: {books: FixedArray<Book | null>, label: String};
+  new(this.slots);
+}
+
+final class Book {
+  shelf: Shelf;
+  title: String;
+  new(this.shelf, this.title);
+}
+
+/** Writes `value`, sends the message through a channel, and reads it back. */
+async function crossing<T extends Sendable>(value: T): Future<T> {
+  let (sender, receiver) = byteChannel(1);
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  await sender.sendMessage(writer);
+  using reader = new MessageReader();
+  await receiver.receiveMessage(reader);
+  let result = decode<T>(reader);
+  equal(reader.remaining, 0);
+  return result;
+}
+
+function folder(name: String, count: i32) {
+  let made = new Folder(name, new FixedArray<Folder | null>(count, null));
+  for (var i = 0; i < count; i += 1) {
+    let child = new Folder(`${name}/${i}`, new FixedArray<Folder | null>(0, null));
+    child.parent = made;
+    made.children[i] = child;
+  }
+  return made;
+}
+
+export let tests = suite('cycles in worker messages', () => {
+  test('an instance that points at itself arrives pointing at itself', async () => {
+    let knot = new Knot();
+    knot.other = knot;
+    let received = await crossing(knot);
+    isTrue(received.other === received);
+    isTrue(received !== knot);
+  });
+
+  test('two instances that point at each other arrive as two', async () => {
+    let left = new Knot();
+    let right = new Knot();
+    left.other = right;
+    right.other = left;
+    let received = await crossing(left);
+    let other = received.other;
+    isTrue(other != null);
+    if (other != null) {
+      isTrue(other !== received);
+      isTrue(other.other === received);
+    }
+  });
+
+  test('children arrive pointing at their parent', async () => {
+    let received = await crossing(folder('root', 3));
+    equal(received.name, 'root');
+    isTrue(received.parent == null);
+    equal(received.children.length, 3);
+    var seen = 0;
+    for (let child in received.children) {
+      if (child != null) {
+        equal(child.name, `root/${seen}`);
+        isTrue(child.parent === received);
+        seen += 1;
+      }
+    }
+    equal(seen, 3);
+  });
+
+  test('a child sent alone brings its parent and its siblings', async () => {
+    let root = folder('root', 2);
+    let child = root.children[1];
+    if (child != null) {
+      let received = await crossing(child);
+      equal(received.name, 'root/1');
+      let parent = received.parent;
+      isTrue(parent != null);
+      if (parent != null) {
+        isTrue(parent.children[1] === received);
+        equal(parent.children[0]?.name ?? '', 'root/0');
+      }
+    }
+  });
+
+  test('a cycle through an array and a field that cannot be assigned arrives', async () => {
+    let tree = new Tree(new FixedArray<Leaf | null>(2, null));
+    tree.leaves[0] = new Leaf(tree, 10);
+    tree.leaves[1] = new Leaf(tree, 11);
+    let received = await crossing(tree);
+    let first = received.leaves[0];
+    let second = received.leaves[1];
+    isTrue(first != null && second != null);
+    if (first != null && second != null) {
+      equal(first.id, 10);
+      equal(second.id, 11);
+      isTrue(first.tree === received);
+      isTrue(second.tree === received);
+    }
+  });
+
+  test('a part written with its owner points back at the owner', async () => {
+    let engine = new Engine(90);
+    let car = new Car(engine);
+    engine.car = car;
+    let received = await crossing(car);
+    equal(received.engine.power, 90);
+    isTrue(received.engine.car === received);
+
+    // The same two, reached from the part.
+    let part = await crossing(engine);
+    isTrue(part.car?.engine === part);
+  });
+
+  test('a cycle through an array inside a record arrives', async () => {
+    let shelf = new Shelf({books: new FixedArray<Book | null>(1, null), label: 'top'});
+    shelf.slots.books[0] = new Book(shelf, 'Dune');
+    let received = await crossing(shelf);
+    equal(received.slots.label, 'top');
+    let book = received.slots.books[0];
+    isTrue(book != null);
+    if (book != null) {
+      equal(book.title, 'Dune');
+      isTrue(book.shelf === received);
+    }
+  });
+
+  test('a long list with links both ways arrives in order', async () => {
+    let count = 50000;
+    let head = new Item(0);
+    var last = head;
+    for (var i = 1; i < count; i += 1) {
+      let item = new Item(i);
+      item.previous = last;
+      last.next = item;
+      last = item;
+    }
+    let received = await crossing(head);
+    var at: Item | null = received;
+    var before: Item | null = null;
+    var seen = 0;
+    while (at != null) {
+      let item = at;
+      equal(item.value, seen);
+      isTrue(item.previous === before);
+      before = item;
+      at = item.next;
+      seen += 1;
+    }
+    equal(seen, count);
+  });
+
+  test('arrays of arrays of instances arrive', async () => {
+    let shared = new Knot();
+    let rows = new FixedArray<FixedArray<Knot>>(2, new FixedArray<Knot>(2, shared));
+    rows[1] = new FixedArray<Knot>(3, new Knot());
+    let received = await crossing(rows);
+    equal(received.length, 2);
+    equal(received[0].length, 2);
+    equal(received[1].length, 3);
+    isTrue(received[0][0] === received[0][1]);
+    isTrue(received[1][0] === received[1][2]);
+    isTrue(received[0][0] !== received[1][0]);
+  });
+
+  test('two values written to one message by hand are read one after the other', async () => {
+    let knot = new Knot();
+    knot.other = knot;
+    let (sender, receiver) = byteChannel(1);
+    using writer = new MessageWriter();
+    encode(writer, knot);
+    encode(writer, 7);
+    encode(writer, folder('second', 1));
+    await sender.sendMessage(writer);
+    using reader = new MessageReader();
+    await receiver.receiveMessage(reader);
+    let first = decode<Knot>(reader);
+    isTrue(first.other === first);
+    equal(decode<i32>(reader), 7);
+    let second = decode<Folder>(reader);
+    isTrue(second.children[0]?.parent === second);
+    equal(reader.remaining, 0);
+  });
+
+  test('a writer that is cleared writes the same message again', () => {
+    let knot = new Knot();
+    knot.other = knot;
+    using writer = new MessageWriter();
+    encode(writer, knot);
+    let length = writer.length;
+    writer.clear();
+    encode(writer, knot);
+    equal(writer.length, length);
+  });
+
+  test('a cycle crosses a channel of values', async () => {
+    let (sender, receiver) = channel<Folder>();
+    await sender.send(folder('sent', 2));
+    if (let (true, received) = await receiver.receive()) {
+      isTrue(received.children[1]?.parent === received);
+    } else {
+      isTrue(false, 'the value is missing');
+    }
+  });
+});
