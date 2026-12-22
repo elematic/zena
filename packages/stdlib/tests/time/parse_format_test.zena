@@ -1,0 +1,120 @@
+import { suite, test } from 'zena:test';
+import { equal, isNull, throws } from 'zena:assert';
+import {
+  Date, DateTime, Duration, Instant, MonthDay, RoundingMode,
+  Time, TimeUnit, YearMonth,
+} from 'zena:time';
+
+export let tests = suite('zena:time RFC 9557 parsing and formatting', () => {
+  test('Date.parse and Date.from', () => {
+    equal(Date.from('2026-12-22'), new Date(2026, 12, 22));
+    equal(Date.from('20261222'), new Date(2026, 12, 22));
+    equal(Date.from('+002026-12-22'), new Date(2026, 12, 22));
+    equal(Date.from('-000044-03-15'), new Date(-44, 3, 15));
+    equal(Date.from('2026-12-22T14:30:00'), new Date(2026, 12, 22));
+    equal(Date.from('2026-12-22T14:30:00+02:00[Europe/Berlin][u-ca=iso8601]'), new Date(2026, 12, 22));
+    equal(Date.from('2026-12-22[foo=bar]'), new Date(2026, 12, 22));
+
+    // Rejects Z on plain Date (Temporal spec).
+    isNull(Date.parse('2026-12-22T14:30:00Z'));
+    // Rejects -000000.
+    isNull(Date.parse('-000000-01-01'));
+    // Rejects invalid calendar day.
+    isNull(Date.parse('2025-02-29'));
+    // Rejects critical unknown annotation and non-ISO calendar.
+    isNull(Date.parse('2026-12-22[!foo=bar]'));
+    isNull(Date.parse('2026-12-22[u-ca=hebrew]'));
+    // Throws TimeError on from().
+    throws(() => {
+      Date.from('not-a-date');
+    });
+  });
+
+  test('Time.parse and Time.from', () => {
+    equal(Time.from('14:30:05.123456789'), new Time(14, 30, 5, 123, 456, 789));
+    equal(Time.from('14:30:05,5'), new Time(14, 30, 5, 500));
+    equal(Time.from('T14:30'), new Time(14, 30, 0));
+    equal(Time.from('143005'), new Time(14, 30, 5));
+    equal(Time.from('09'), new Time(9, 0, 0));
+    equal(Time.from('2026-12-22T09:15:30'), new Time(9, 15, 30));
+    // Leap second 60 constrains to 59 per Temporal.
+    equal(Time.from('23:59:60'), new Time(23, 59, 59));
+
+    isNull(Time.parse('24:00:00'));
+    isNull(Time.parse('14:30:00Z'));
+    isNull(Time.parse('14:30:00.1234567890')); // >9 fractional digits
+  });
+
+  test('DateTime.parse and DateTime.from', () => {
+    equal(DateTime.from('2026-12-22T14:30:05.25'), new DateTime(2026, 12, 22, 14, 30, 5, 250));
+    equal(DateTime.from('2026-12-22 14:30'), new DateTime(2026, 12, 22, 14, 30));
+    equal(DateTime.from('2026-12-22'), new DateTime(2026, 12, 22, 0, 0, 0));
+    equal(DateTime.from('2026-12-22T14:30-05:00[America/New_York]'), new DateTime(2026, 12, 22, 14, 30));
+
+    isNull(DateTime.parse('2026-12-22T14:30:00Z'));
+    isNull(DateTime.parse('2026-12-22+02:00'));
+  });
+
+  test('YearMonth and MonthDay parse', () => {
+    equal(YearMonth.from('2026-12'), new YearMonth(2026, 12));
+    equal(YearMonth.from('-000044-03'), new YearMonth(-44, 3));
+    equal(YearMonth.from('2026-12-22'), new YearMonth(2026, 12));
+    isNull(YearMonth.parse('2026-13'));
+
+    equal(MonthDay.from('12-22'), new MonthDay(12, 22));
+    equal(MonthDay.from('--02-29'), new MonthDay(2, 29));
+    equal(MonthDay.from('2026-07-04'), new MonthDay(7, 4));
+    isNull(MonthDay.parse('02-30'));
+  });
+
+  test('Instant.parse and Instant.from', () => {
+    equal(Instant.from('1970-01-01T00:00:00Z'), Instant.EPOCH);
+    equal(Instant.from('1970-01-01T02:00:00+02:00'), Instant.EPOCH);
+    equal(Instant.from('1969-12-31T19:00:00-05:00[America/New_York]'), Instant.EPOCH);
+    equal(Instant.from('1970-01-01T00:00:00.123456789Z').subsecondNanoseconds, 123456789);
+    // Sub-second numeric offset
+    let subOff = Instant.from('1970-01-01T00:00:01.5+00:00:00.5');
+    equal(subOff.epochSeconds, 1 as i64);
+    equal(subOff.subsecondNanoseconds, 0);
+
+    // Requires Z or numeric offset
+    isNull(Instant.parse('2026-12-22T14:30:00'));
+    isNull(Instant.parse('2026-12-22'));
+  });
+
+  test('Duration.parse and Duration.from', () => {
+    equal(Duration.from('P1Y2M3W4DT5H6M7.123456789S'), new Duration(1, 2, 3, 4, 5, 6, 7, 123, 456, 789));
+    equal(Duration.from('-PT1H30M'), new Duration(0, 0, 0, 0, -1, -30));
+    equal(Duration.from('PT0S'), Duration.ZERO);
+    // Fractional hours and minutes
+    equal(Duration.from('PT1.5H'), new Duration(0, 0, 0, 0, 1, 30));
+    equal(Duration.from('PT2.5M'), new Duration(0, 0, 0, 0, 0, 2, 30));
+    equal(Duration.from('pt1,25s'), new Duration(0, 0, 0, 0, 0, 0, 1, 250));
+
+    isNull(Duration.parse('P'));
+    isNull(Duration.parse('PT'));
+    isNull(Duration.parse('PT1.5H30M')); // Fractional not last
+    isNull(Duration.parse('P1D2Y'));     // Out of order
+  });
+
+  test('toString(options) precision and rounding', () => {
+    let t = new Time(14, 30, 5, 123, 456, 789);
+    equal(t.toString({ fractionalSecondDigits: 0 }), '14:30:05');
+    equal(t.toString({ fractionalSecondDigits: 3 }), '14:30:05.123');
+    equal(t.toString({ fractionalSecondDigits: 3, roundingMode: RoundingMode.HalfExpand }), '14:30:05.123');
+    equal(t.toString({ fractionalSecondDigits: 2, roundingMode: RoundingMode.Ceil }), '14:30:05.13');
+    equal(t.toString({ smallestUnit: TimeUnit.Minute }), '14:30');
+    equal(t.toString({ smallestUnit: TimeUnit.Millisecond }), '14:30:05.123');
+    equal(t.toString({ smallestUnit: TimeUnit.Microsecond }), '14:30:05.123456');
+    equal(t.toString({ smallestUnit: TimeUnit.Nanosecond }), '14:30:05.123456789');
+
+    let dt = new DateTime(2026, 12, 31, 23, 59, 59, 900);
+    equal(dt.toString({ smallestUnit: TimeUnit.Second, roundingMode: RoundingMode.HalfExpand }), '2027-01-01T00:00:00');
+    equal(dt.toString({ smallestUnit: TimeUnit.Minute }), '2026-12-31T23:59');
+
+    let inst = Instant.fromEpochSeconds(1700000000 as i64, 500000000);
+    equal(inst.toString({ fractionalSecondDigits: 3 }), '2023-11-14T22:13:20.500Z');
+    equal(inst.toString({ smallestUnit: TimeUnit.Second, roundingMode: RoundingMode.HalfExpand }), '2023-11-14T22:13:21Z');
+    equal(inst.toString({ smallestUnit: TimeUnit.Minute }), '2023-11-14T22:13Z');
+  });
+});

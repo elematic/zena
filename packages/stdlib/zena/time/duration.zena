@@ -9,6 +9,7 @@ import { div } from 'zena:math';
 import { NS_PER_MS, NS_PER_SECOND, NS_PER_US } from './iso.zena';
 import { TimeSpan } from './monotonic.zena';
 import { RoundingMode, TimeError, TimeUnit } from './options.zena';
+import { parseDurationParts } from './parse.zena';
 import { normalizeSecNanos, roundSecNanos } from './rounding.zena';
 
 /** Optional fields for constructing or updating a `Duration`. */
@@ -222,6 +223,26 @@ export final class Duration implements Hashable, Stringable {
       fields.microseconds ?? (0 as i64),
       fields.nanoseconds ?? (0 as i64)
     );
+  }
+
+  /** Parses an ISO 8601 duration string (for example, `P1DT2H30M`), returning `null` if invalid. */
+  static parse(text: String): Duration | null {
+    let (ok, y, mo, w, d, h, min, s, ms, us, ns) = parseDurationParts(text);
+    if (!ok) return null;
+    try {
+      return new Duration(y, mo, w, d, h, min, s, ms, us, ns);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** Parses an ISO 8601 duration string, throwing `TimeError` if invalid. */
+  static from(text: String): Duration {
+    let parsed = Duration.parse(text);
+    if (parsed == null) {
+      throw new TimeError(`Invalid ISO 8601 Duration: ${text}`);
+    }
+    return parsed;
   }
 
   /** Converts a `TimeSpan` (exact `i64` nanoseconds) to a `Duration`. */
