@@ -1,0 +1,179 @@
+import { suite, test } from 'zena:test';
+import { equal, isNull, isTrue, throws } from 'zena:assert';
+import {
+  Date, DateTime, Disambiguation, Duration, FixedTimeZone, Instant,
+  OffsetDisambiguation, Time, TimeZone, UtcOffset, ZonedDateTime,
+  now, nowZonedDateTime, wallDateTimeToInstant,
+} from 'zena:time';
+
+/**
+ * Synthetic US-Eastern-like DST zone for 2026:
+ * - Standard time (-05:00) before 2026-03-08T07:00:00Z (02:00 EST -> 03:00 EDT)
+ * - Daylight time (-04:00) from 2026-03-08T07:00:00Z until 2026-11-01T06:00:00Z (02:00 EDT -> 01:00 EST)
+ * - Standard time (-05:00) from 2026-11-01T06:00:00Z onward
+ */
+final class MockEasternZone implements TimeZone {
+  #spring: Instant = Instant.from('2026-03-08T07:00:00Z');
+  #fall: Instant = Instant.from('2026-11-01T06:00:00Z');
+  #stdNanos: i64 = -18000000000000;
+  #dstNanos: i64 = -14400000000000;
+
+  id: String { get { return 'Mock/Eastern'; } }
+
+  offsetNanosAt(instant: Instant): i64 {
+    if (instant >= this.#spring && instant < this.#fall) {
+      return this.#dstNanos;
+    }
+    return this.#stdNanos;
+  }
+
+  possibleInstantsFor(dt: DateTime): inline (i32, Instant | null, Instant | null) {
+    let asDst = wallDateTimeToInstant(dt, this.#dstNanos);
+    let asStd = wallDateTimeToInstant(dt, this.#stdNanos);
+    let dstValid = this.offsetNanosAt(asDst) == this.#dstNanos;
+    let stdValid = this.offsetNanosAt(asStd) == this.#stdNanos;
+    if (dstValid && stdValid) {
+      // Fold: earlier instant is DST (-04:00), later is STD (-05:00).
+      return (2, asDst, asStd);
+    }
+    if (dstValid) return (1, asDst, null);
+    if (stdValid) return (1, asStd, null);
+    return (0, null, null);
+  }
+
+  nextTransition(instant: Instant): Instant | null {
+    if (instant < this.#spring) return this.#spring;
+    if (instant < this.#fall) return this.#fall;
+    return null;
+  }
+
+  previousTransition(instant: Instant): Instant | null {
+    if (instant > this.#fall) return this.#fall;
+    if (instant > this.#spring) return this.#spring;
+    return null;
+  }
+}
+
+export let tests = suite('zena:time UtcOffset, TimeZone, ZonedDateTime, and Now', () => {
+  test('UtcOffset construction, parsing, ordering, and formatting', () => {
+    equal(UtcOffset.UTC.toString(), '+00:00');
+    equal(UtcOffset.fromHoursMinutes(-5, 0).toString(), '-05:00');
+    equal(UtcOffset.fromHoursMinutes(5, 30).toString(), '+05:30');
+    equal(UtcOffset.fromHoursMinutes(1, 2, 3).toString(), '+01:02:03');
+
+    equal(UtcOffset.from('Z'), UtcOffset.UTC);
+    equal(UtcOffset.from('-05:00').totalSeconds, -18000);
+    equal(UtcOffset.from('+0530').totalSeconds, 19800);
+    isTrue(UtcOffset.from('-05:00') < UtcOffset.UTC);
+    isNull(UtcOffset.parse('+24:00'));
+
+    throws(() => {
+      UtcOffset.fromHoursMinutes(5, -30);
+    });
+  });
+
+  test('FixedTimeZone and ZonedDateTime basics', () => {
+    let tz = FixedTimeZone.fromOffset(UtcOffset.from('+05:30'));
+    let zdt = ZonedDateTime.fromInstant(Instant.EPOCH, tz);
+    equal(zdt.toString(), '1970-01-01T05:30:00+05:30[+05:30]');
+    equal(zdt.hour as i32, 5);
+    equal(zdt.minute as i32, 30);
+    equal(zdt.offset, '+05:30');
+    equal(zdt.hoursInDay, 24.0);
+    equal(zdt.startOfDay().toString(), '1970-01-01T00:00:00+05:30[+05:30]');
+
+    let inUtc = zdt.withTimeZone(FixedTimeZone.UTC);
+    equal(inUtc.toString(), '1970-01-01T00:00:00+00:00[UTC]');
+    // Same exact instant -> compareTo == 0, but different zone -> equals == false.
+    equal(zdt.compareTo(inUtc), 0);
+    isTrue(zdt != inUtc);
+
+    let parsed = ZonedDateTime.from('2026-12-22T14:30:00-05:00[-05:00]');
+    equal(parsed.year as i32, 2026);
+    equal(parsed.hour as i32, 14);
+    equal(parsed.offset, '-05:00');
+  });
+
+  test('DST spring-forward gap disambiguation and 23-hour day', () => {
+    let tz = new MockEasternZone();
+    let gapTime = new DateTime(2026, 3, 8, 2, 30, 0);
+
+    let compat = ZonedDateTime.fromDateTime(gapTime, tz, Disambiguation.Compatible);
+    equal(compat.toString(), '2026-03-08T03:30:00-04:00[Mock/Eastern]');
+
+    let later = ZonedDateTime.fromDateTime(gapTime, tz, Disambiguation.Later);
+    equal(later, compat);
+
+    let earlier = ZonedDateTime.fromDateTime(gapTime, tz, Disambiguation.Earlier);
+    equal(earlier.toString(), '2026-03-08T01:30:00-05:00[Mock/Eastern]');
+
+    throws(() => {
+      ZonedDateTime.fromDateTime(gapTime, tz, Disambiguation.Reject);
+    });
+
+    equal(compat.hoursInDay, 23.0);
+  });
+
+  test('DST fall-back fold disambiguation and 25-hour day', () => {
+    let tz = new MockEasternZone();
+    let foldTime = new DateTime(2026, 11, 1, 1, 30, 0);
+
+    let compat = ZonedDateTime.fromDateTime(foldTime, tz, Disambiguation.Compatible);
+    equal(compat.toString(), '2026-11-01T01:30:00-04:00[Mock/Eastern]');
+
+    let earlier = ZonedDateTime.fromDateTime(foldTime, tz, Disambiguation.Earlier);
+    equal(earlier, compat);
+
+    let later = ZonedDateTime.fromDateTime(foldTime, tz, Disambiguation.Later);
+    equal(later.toString(), '2026-11-01T01:30:00-05:00[Mock/Eastern]');
+    equal((later - earlier).toString(), 'PT1H');
+
+    throws(() => {
+      ZonedDateTime.fromDateTime(foldTime, tz, Disambiguation.Reject);
+    });
+
+    equal(compat.hoursInDay, 25.0);
+  });
+
+  test('ZonedDateTime calendar vs exact arithmetic across DST', () => {
+    let tz = new MockEasternZone();
+    let beforeSpring = ZonedDateTime.fromDateTime(new DateTime(2026, 3, 7, 12, 0, 0), tz);
+
+    // +1 day keeps wall-clock 12:00 (23 elapsed hours).
+    let plusDay = beforeSpring + Duration { days: 1 };
+    equal(plusDay.toString(), '2026-03-08T12:00:00-04:00[Mock/Eastern]');
+    equal((plusDay - beforeSpring).toString(), 'PT23H');
+
+    // +24 hours adds 24 exact hours -> 13:00 EDT.
+    let plus24h = beforeSpring + Duration { hours: 24 };
+    equal(plus24h.toString(), '2026-03-08T13:00:00-04:00[Mock/Eastern]');
+    equal((plus24h - beforeSpring).toString(), 'PT24H');
+  });
+
+  test('ZonedDateTime.parse with OffsetDisambiguation and custom zone resolver', () => {
+    let tz = new MockEasternZone();
+    let resolver = (id: String): TimeZone | null => if (id == 'Mock/Eastern') tz else null;
+
+    // Matching offset succeeds with Reject (default).
+    let ok = ZonedDateTime.from('2026-06-15T10:00:00-04:00[Mock/Eastern]', resolver);
+    equal(ok.offset, '-04:00');
+
+    // Mismatched offset (-05:00 during summer) fails under Reject, succeeds under Prefer/Use.
+    isNull(ZonedDateTime.parse('2026-06-15T10:00:00-05:00[Mock/Eastern]', resolver, OffsetDisambiguation.Reject));
+
+    let preferred = ZonedDateTime.from('2026-06-15T10:00:00-05:00[Mock/Eastern]', resolver, OffsetDisambiguation.Prefer);
+    equal(preferred.toString(), '2026-06-15T10:00:00-04:00[Mock/Eastern]');
+
+    let used = ZonedDateTime.from('2026-06-15T10:00:00-05:00[Mock/Eastern]', resolver, OffsetDisambiguation.Use);
+    equal(used.toString(), '2026-06-15T11:00:00-04:00[Mock/Eastern]');
+  });
+
+  test('now() reads WASI system clock', () => {
+    let inst = now();
+    // Sanity check: after 2020-01-01T00:00:00Z
+    isTrue(inst.epochSeconds > (1577836800 as i64));
+    let zdt = nowZonedDateTime();
+    equal(zdt.timeZoneId, 'UTC');
+    isTrue((zdt.year as i32) >= 2020);
+  });
+});

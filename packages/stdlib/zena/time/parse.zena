@@ -622,6 +622,52 @@ export function parseInstantParts(text: String): inline (boolean, i64, i32) {
 }
 
 /**
+ * Parses an RFC 9557 zoned date-time string into
+ * `(ok, dateBits, timeNanos, hasZ, hasOffset, offsetNanos, timeZoneId)`.
+ */
+export function parseZonedParts(
+  text: String
+): inline (boolean, i32, i64, boolean, boolean, i64, String | null) {
+  let r = new StringReader(text);
+  let (dOk, year, month, day) = readDateParts(r);
+  if (!dOk) return (false, 0, 0 as i64, false, false, 0 as i64, null);
+
+  var timeNanos = 0 as i64;
+  var hasZ = false;
+  var hasOffset = false;
+  var offsetNanos = 0 as i64;
+
+  let sep = r.peekByte();
+  if (sep == 84 || sep == 116 || sep == BYTE_SPACE) {
+    r.advanceByte();
+    let (tOk, n) = readTimeParts(r);
+    if (!tOk) return (false, 0, 0 as i64, false, false, 0 as i64, null);
+    timeNanos = n;
+
+    let offByte = r.peekByte();
+    if (offByte == 90 || offByte == 122) {
+      hasZ = true;
+      r.advanceByte();
+    } else if (offByte == BYTE_PLUS || offByte == BYTE_MINUS) {
+      let (oOk, off) = readNumericOffsetNanos(r);
+      if (!oOk) return (false, 0, 0 as i64, false, false, 0 as i64, null);
+      hasOffset = true;
+      offsetNanos = off;
+    }
+  }
+
+  let (aOk, tzId) = readAnnotations(r);
+  if (!aOk || tzId == null) return (false, 0, 0 as i64, false, false, 0 as i64, null);
+
+  try {
+    let bits = regulateIsoDate(year, month, day, Overflow.Reject);
+    return (true, bits, timeNanos, hasZ, hasOffset, offsetNanos, tzId);
+  } catch (e) {
+    return (false, 0, 0 as i64, false, false, 0 as i64, null);
+  }
+}
+
+/**
  * Parses an ISO 8601 duration string (`[+-]P[nY][nM][nW][nD][T[nH][nM][nS]]`)
  * with optional fractional last time component.
  * Returns `(ok, years, months, weeks, days, hours, minutes, seconds, ms, us, ns)`.

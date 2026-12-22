@@ -1,0 +1,137 @@
+/**
+ * `UtcOffset`: a fixed signed offset from UTC in seconds (`-86399..+86399`).
+ */
+
+import { StringBuilder, StringReader } from 'zena:core';
+import { div } from 'zena:math';
+import { NS_PER_SECOND, appendTwoDigits } from './iso.zena';
+import { TimeError } from './options.zena';
+import { readNumericOffsetNanos } from './parse.zena';
+
+let MAX_OFFSET_SECONDS = 86399;
+
+function validateOffsetSeconds(seconds: i32) {
+  if (seconds < -MAX_OFFSET_SECONDS || seconds > MAX_OFFSET_SECONDS) {
+    throw new TimeError(`UTC offset ${seconds}s is out of range (-86399..86399)`);
+  }
+  return seconds;
+}
+
+/** Formats a signed offset in seconds as `±HH:MM` (or `±HH:MM:SS` if seconds != 0). */
+export function formatOffsetSeconds(seconds: i32): String {
+  let sb = new StringBuilder(9);
+  if (seconds < 0) {
+    sb.appendByte(45); // '-'
+  } else {
+    sb.appendByte(43); // '+'
+  }
+  let mag = if (seconds < 0) -seconds else seconds;
+  let h = div(mag, 3600);
+  let rem = mag - h * 3600;
+  let m = div(rem, 60);
+  let s = rem - m * 60;
+  appendTwoDigits(sb, h);
+  sb.appendByte(58); // ':'
+  appendTwoDigits(sb, m);
+  if (s != 0) {
+    sb.appendByte(58); // ':'
+    appendTwoDigits(sb, s);
+  }
+  return sb.toString();
+}
+
+/**
+ * An immutable fixed UTC offset in whole seconds (`-23:59:59` to `+23:59:59`).
+ */
+export final class UtcOffset implements Hashable, Stringable {
+  #seconds: i32;
+
+  new #raw(this.#seconds);
+
+  /** Zero offset (`+00:00`). */
+  static UTC: UtcOffset = new UtcOffset.#raw(0);
+
+  /** Constructs a `UtcOffset` from signed seconds (`-86399..+86399`). */
+  static fromSeconds(seconds: i32): UtcOffset {
+    return new UtcOffset.#raw(validateOffsetSeconds(seconds));
+  }
+
+  /**
+   * Constructs a `UtcOffset` from hours, optional minutes, and optional seconds.
+   * Non-zero components must share the same sign.
+   */
+  static fromHoursMinutes(hours: i32, minutes: i32 = 0, seconds: i32 = 0): UtcOffset {
+    if ((hours > 0 && (minutes < 0 || seconds < 0)) ||
+        (hours < 0 && (minutes > 0 || seconds > 0)) ||
+        (minutes > 0 && seconds < 0) ||
+        (minutes < 0 && seconds > 0)) {
+      throw new TimeError('UtcOffset components must not have mixed signs');
+    }
+    let total = hours * 3600 + minutes * 60 + seconds;
+    return new UtcOffset.#raw(validateOffsetSeconds(total));
+  }
+
+  /** Parses a UTC offset string (`Z`, `±HH`, `±HH:MM`, `±HHMM`, `±HH:MM:SS`), returning `null` if invalid. */
+  static parse(text: String): UtcOffset | null {
+    if (text == 'Z' || text == 'z') {
+      return UtcOffset.UTC;
+    }
+    let r = new StringReader(text);
+    let (ok, nanos) = readNumericOffsetNanos(r);
+    if (!ok || !r.isAtEnd) {
+      return null;
+    }
+    // Reject sub-second offsets on UtcOffset.
+    if (nanos % NS_PER_SECOND != (0 as i64)) {
+      return null;
+    }
+    let secs = div(nanos, NS_PER_SECOND) as i32;
+    return new UtcOffset.#raw(secs);
+  }
+
+  /** Parses a UTC offset string, throwing `TimeError` if invalid. */
+  static from(text: String): UtcOffset {
+    let parsed = UtcOffset.parse(text);
+    if (parsed == null) {
+      throw new TimeError(`Invalid UTC offset: ${text}`);
+    }
+    return parsed;
+  }
+
+  /** Total signed offset in seconds (`-86399..+86399`). */
+  totalSeconds: i32 { get { return this.#seconds; } }
+
+  /** Total signed offset in nanoseconds. */
+  totalNanoseconds: i64 { get { return (this.#seconds as i64) * NS_PER_SECOND; } }
+
+  /** `-1` for west of UTC, `0` for UTC, `1` for east of UTC. */
+  sign: i32 {
+    get {
+      return if (this.#seconds > 0) 1 else if (this.#seconds < 0) -1 else 0;
+    }
+  }
+
+  equals(other: UtcOffset): boolean {
+    return this.#seconds == other.#seconds;
+  }
+
+  operator ==(other: UtcOffset): boolean {
+    return this.#seconds == other.#seconds;
+  }
+
+  compareTo(other: UtcOffset): i32 {
+    return if (this.#seconds < other.#seconds) -1 else if (this.#seconds > other.#seconds) 1 else 0;
+  }
+
+  hashCode(): i32 {
+    return this.#seconds;
+  }
+
+  toString(): String {
+    return formatOffsetSeconds(this.#seconds);
+  }
+
+  [Stringable.toString](): String {
+    return this.toString();
+  }
+}
