@@ -44,6 +44,7 @@ zena build [target] [options]
 | `--compact-imports`           | Group core-module imports by module and type (compact import section proposal).                                                                                              |
 | `--host-refinements <mode>`   | A refinement type in a signature the host sees: `refuse` (default), `check` or `trust`.                                                                                      |
 | `--verify[=default\|strict]`  | Verify reached clauses and refinement casts, fail on faults, and omit proved checks; `--verify=strict` also fails on any unproved clause, refinement cast, or provable trap. |
+| `--report[=text\|json]`       | With `--verify`, print a verification coverage report (including runtime checks eliminated vs kept).                                                                         |
 | `--trust-spec`                | Skip the SMT solver on uncached `spec` clauses, assume them, and print skipped items.                                                                                        |
 | `--replay`                    | With `--verify`, ignore `zena-proofs.json` records and re-verify dependencies.                                                                                               |
 | `--time`                      | Print the compiler's phase timings.                                                                                                                                          |
@@ -80,6 +81,7 @@ zena check [paths...] [options]
 | `-t`, `--target <name>`      | Which target decides virtual modules: `zena-component` (default), `component`, `core`, `js`, or `zena-js`.                                                         |
 | `--time`                     | Print the compiler's phase timings. Not with `--verify`.                                                                                                           |
 | `--verify[=default\|strict]` | Also ask the static verifier whether contract clauses can fail; `--verify=strict` fails if any clause, refinement cast, or provable trap remains unproved (below). |
+| `--report[=text\|json]`      | With `--verify`, print a verification coverage report in text or JSON format (below).                                                                              |
 | `--trust-spec`               | Skip the SMT solver on uncached `spec` clauses, assume them for this run, and print skipped obligations.                                                           |
 | `--replay`                   | With `--verify`, ignore recorded `zena-proofs.json` files and re-run the solver to confirm them.                                                                   |
 | `-v`, `--verbose`            | Print what was checked on success. With `--verify`, print proved and unproved clauses as well as faults.                                                           |
@@ -104,6 +106,15 @@ zena check --verify [paths...] [options]
 - With `--verify=strict` (or `"verify": "strict"` in `zena-package.json`), exits `1` if
   any clause, explicit `as` refinement cast, or provable trap (raw array bounds,
   integer division by zero or signed overflow) remains unproved.
+- With `--report[=text|json]`, prints a coverage report along separate axes:
+  SPARK Silver safety obligations (array bounds, integer division and remainder,
+  explicit `as` refinement and template-literal casts, call-site `requires`, and
+  declared clauses), prover breakdown (`ValueAnalysis`, SMT solver, proof
+  records, `--trust-spec`, unproved, and solver query count), analysis reach
+  (functions analyzed vs skipped and clauses waiting on specialization), and
+  informational public API specification coverage. Passing `--report` without
+  `--verify=strict` still collects trap statistics without turning unproved
+  traps into faults. `--report=json` writes machine-readable JSON to stdout.
 - Builds and checks trust valid dependency `zena-proofs.json` records for
   `spec` clauses across compiler upgrades without re-running the solver, and
   keep dependency runtime checks by default. Pass `--replay` with `--verify` to

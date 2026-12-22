@@ -1,0 +1,218 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {JsonObject, parseJson} from 'zena:json';
+import {openCompileSession} from 'compiler/compile-file';
+import {Program} from 'compiler/program';
+import {
+  BuildCheckElimination,
+  REPORT_SCHEMA_VERSION,
+  VerificationReport,
+  Verifier,
+  computeReport,
+  emptyReport,
+  formatReportJson,
+  formatReportText,
+} from 'zena-lang:verifier';
+
+final class VerifiedFixture(
+  verifier: Verifier,
+  program: Program,
+  files: GrowableArray<String>,
+)
+
+async function runFixture(
+  file: String,
+  checkTraps: boolean = true,
+  trustSpec: boolean = false,
+): Future<VerifiedFixture> {
+  let path = `packages/verifier/test-files/${file}`;
+  let session = await openCompileSession({
+    entry: '',
+    outPath: '',
+    target: 'core',
+    stdlibRoot: 'packages/stdlib/zena',
+  });
+  if (session == null) {
+    throw new Error('the compile session did not open');
+  }
+  let verifier = new Verifier(3000);
+  verifier.checkTraps = checkTraps;
+  verifier.trustSpec = trustSpec;
+  verifier.includes = (compiled) => compiled == path;
+  let files = new GrowableArray<String>();
+  files.push(path);
+  let check = await session.compileLibrariesForVerification(files, verifier);
+  if (check == null) {
+    throw new Error(`${file} did not compile`);
+  }
+  return new VerifiedFixture(verifier, check.program(), files);
+}
+
+function assertProverAccounting(report: VerificationReport, label: String) {
+  let totalObligations =
+    report.safety.arrayBounds.total +
+    report.safety.division.total +
+    report.safety.casts.total +
+    report.safety.callRequires.total +
+    report.safety.clauses.total;
+  let totalProved =
+    report.safety.arrayBounds.proved +
+    report.safety.division.proved +
+    report.safety.casts.proved +
+    report.safety.callRequires.proved +
+    report.safety.clauses.proved;
+  let proverTotal =
+    report.provers.provedByValueAnalysis +
+    report.provers.provedBySmt +
+    report.provers.fromProofRecord +
+    report.provers.trustedSpec +
+    report.provers.unproved;
+  let proverProved =
+    report.provers.provedByValueAnalysis +
+    report.provers.provedBySmt +
+    report.provers.fromProofRecord;
+  equal(proverTotal, totalObligations, `${label}: prover breakdown sums to total obligations`);
+  equal(proverProved, totalProved, `${label}: proved provers sum to proved obligations`);
+}
+
+function jsonInt(obj: JsonObject, key: String): i32 {
+  let val = obj[key];
+  if (val is Box<f64>) {
+    return val.value as i32;
+  }
+  throw new Error(`expected number for key '${key}'`);
+}
+
+export let tests = suite('verification coverage report', () => {
+  test('reports array bounds traps and ValueAnalysis vs SMT split on ranges.zena', async () => {
+    let fixture = await runFixture('ranges.zena', true);
+    let report = computeReport(fixture.verifier, fixture.program, fixture.files);
+
+    equal(report.schemaVersion, REPORT_SCHEMA_VERSION);
+    equal(report.files, 1);
+    isTrue(report.safety.arrayBounds.total > 0, 'expected array bounds checks');
+    isTrue(report.safety.arrayBounds.proved > 0, 'expected proved array bounds checks');
+    isTrue(
+      report.safety.arrayBounds.proved < report.safety.arrayBounds.total,
+      'expected at least one unproved array bounds check',
+    );
+    isTrue(report.provers.provedByValueAnalysis > 0, 'expected ValueAnalysis proofs');
+    isTrue(report.provers.unproved > 0, 'expected unproved obligations');
+    isTrue(report.reach.functionsAnalyzed > 0, 'expected analyzed functions');
+    equal(report.reach.functionsSkipped, 0);
+    assertProverAccounting(report, 'ranges.zena');
+
+    let text = formatReportText(report);
+    isTrue(text.contains('Verification coverage report (1 file)'), text);
+    isTrue(text.contains('Safety obligations (SPARK Silver):'), text);
+    isTrue(text.contains('Raw array bounds'), text);
+    isTrue(text.contains('Prover breakdown:'), text);
+    isTrue(text.contains('ValueAnalysis'), text);
+    isTrue(text.contains('SMT solver'), text);
+    isTrue(text.contains('Analysis reach:'), text);
+    isTrue(text.contains('Public API specification (informational):'), text);
+    isFalse(text.contains('Runtime checks eliminated / kept'), text);
+  });
+
+  test('reports explicit refinement casts and refinement return types on casts.zena', async () => {
+    let fixture = await runFixture('casts.zena', true);
+    let report = computeReport(fixture.verifier, fixture.program, fixture.files);
+
+    equal(report.safety.casts.total, 5, 'expected 5 explicit as Positive casts');
+    equal(report.safety.casts.proved, 1, 'expected 1 proved cast (guarded)');
+    equal(report.apiSpec.exportedFunctionsAndMethods, 7);
+    equal(
+      report.apiSpec.functionsWithPostconditionOrRefinedReturn,
+      5,
+      'checked/guarded return Positive; afterCast/tested/testedWrong have ensures',
+    );
+    assertProverAccounting(report, 'casts.zena');
+  });
+
+  test('reports template-literal casts, call-site requires, and template returns', async () => {
+    let fixture = await runFixture('template-literals.zena', true);
+    let report = computeReport(fixture.verifier, fixture.program, fixture.files);
+
+    equal(report.safety.casts.total, 1);
+    equal(report.safety.casts.proved, 1);
+    equal(report.safety.callRequires.total, 2);
+    equal(report.safety.callRequires.proved, 2);
+    equal(report.apiSpec.exportedFunctionsAndMethods, 6);
+    equal(
+      report.apiSpec.functionsWithPostconditionOrRefinedReturn,
+      5,
+      '4 functions have ensures and provedTemplateCast returns AbsolutePath',
+    );
+    assertProverAccounting(report, 'template-literals.zena');
+  });
+
+  test('counts exported classes with mutable #-private fields declaring invariants', async () => {
+    let fixture = await runFixture('class-invariants.zena', true);
+    let report = computeReport(fixture.verifier, fixture.program, fixture.files);
+
+    equal(report.apiSpec.classesWithMutablePrivateFields, 2);
+    equal(report.apiSpec.classesWithInvariant, 2);
+    assertProverAccounting(report, 'class-invariants.zena');
+  });
+
+  test('formats JSON with exact schema and optional buildChecks', async () => {
+    let fixture = await runFixture('casts.zena', true);
+    let checkReport = computeReport(fixture.verifier, fixture.program, fixture.files);
+    let checkJson = parseJson(formatReportJson(checkReport)) as JsonObject;
+    equal(jsonInt(checkJson, 'schemaVersion'), REPORT_SCHEMA_VERSION);
+    equal(jsonInt(checkJson, 'files'), 1);
+
+    let safety = checkJson['safety'] as JsonObject;
+    let casts = safety['casts'] as JsonObject;
+    equal(jsonInt(casts, 'proved'), checkReport.safety.casts.proved);
+    equal(jsonInt(casts, 'total'), checkReport.safety.casts.total);
+
+    let provers = checkJson['provers'] as JsonObject;
+    equal(jsonInt(provers, 'valueAnalysis'), checkReport.provers.provedByValueAnalysis);
+    equal(jsonInt(provers, 'smt'), checkReport.provers.provedBySmt);
+    equal(jsonInt(provers, 'proofRecords'), checkReport.provers.fromProofRecord);
+    equal(jsonInt(provers, 'trustedSpec'), checkReport.provers.trustedSpec);
+    equal(jsonInt(provers, 'unproved'), checkReport.provers.unproved);
+    equal(jsonInt(provers, 'solverQueries'), checkReport.provers.solverQueries);
+
+    let reach = checkJson['reach'] as JsonObject;
+    equal(jsonInt(reach, 'functionsAnalyzed'), checkReport.reach.functionsAnalyzed);
+    isFalse(reach.has('buildChecks'), 'check report omits buildChecks');
+
+    let apiSpec = checkJson['apiSpec'] as JsonObject;
+    let fns = apiSpec['exportedFunctionsAndMethods'] as JsonObject;
+    equal(jsonInt(fns, 'specified'), 5);
+    equal(jsonInt(fns, 'total'), 7);
+
+    // With buildChecks populated (as for `zena build --verify --report`).
+    let buildReport = computeReport(
+      fixture.verifier,
+      fixture.program,
+      fixture.files,
+      false,
+      false,
+      null,
+      new BuildCheckElimination(3, 2),
+      false,
+    );
+    let buildText = formatReportText(buildReport);
+    isTrue(buildText.contains('Runtime checks eliminated / kept'), buildText);
+    isTrue(buildText.contains('3 / 2'), buildText);
+
+    let buildJson = parseJson(formatReportJson(buildReport)) as JsonObject;
+    let buildReach = buildJson['reach'] as JsonObject;
+    let bc = buildReach['buildChecks'] as JsonObject;
+    equal(jsonInt(bc, 'eliminated'), 3);
+    equal(jsonInt(bc, 'kept'), 2);
+  });
+
+  test('emptyReport formats cleanly in text and JSON', () => {
+    let report = emptyReport();
+    equal(report.files, 0);
+    let text = formatReportText(report);
+    isTrue(text.contains('Verification coverage report (0 files)'), text);
+    isTrue(text.contains('0 / 0 (-)'), text);
+    let parsed = parseJson(formatReportJson(report)) as JsonObject;
+    equal(jsonInt(parsed, 'files'), 0);
+  });
+});
