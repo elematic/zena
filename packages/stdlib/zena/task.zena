@@ -21,7 +21,7 @@ import {
   Completer, TaskGroup, scheduleMicrotask,
 } from 'zena:async';
 import {
-  sleep, monotonic, milliseconds, Instant, Duration,
+  sleep, monotonic, milliseconds, Mark, TimeSpan,
 } from 'zena:time';
 import { div } from 'zena:math';
 
@@ -30,7 +30,7 @@ import { div } from 'zena:math';
 export type Op<T> = () => Future<T>;
 
 /** `d` as whole milliseconds, for error messages. */
-function wholeMs(d: Duration) {
+function wholeMs(d: TimeSpan) {
   let ns = d as i64;
   let perMs: i64 = 1000000;
   return div(ns, perMs);
@@ -39,7 +39,7 @@ function wholeMs(d: Duration) {
 /** How `timeout` and `deadline` report an attempt that ran out of
  * budget. Carries the budget so a retry layer's log can say which. */
 export class TimeoutError extends Error {
-  budget: Duration;
+  budget: TimeSpan;
   new(this.budget)
     : super(`timed out after ${i64ToString(wholeMs(budget))}ms`);
 }
@@ -50,7 +50,7 @@ export class TimeoutError extends Error {
  * the budget fails with `TimeoutError` — a failure like any other, so
  * an outer `retry` treats a timeout as retryable.
  */
-export function timeout<T>(budget: Duration, op: Op<T>): Op<T> {
+export function timeout<T>(budget: TimeSpan, op: Op<T>): Op<T> {
   // The budget arm's annotation is load-bearing: its body only
   // throws, which infers `Future<void>` rather than the race's `T`.
   return () => TaskGroup.race([op, async (): Future<T> => {
@@ -66,7 +66,7 @@ export function timeout<T>(budget: Duration, op: Op<T>): Op<T> {
  * spends one budget across all of them. An attempt starting past the
  * deadline fails immediately, without running the operation.
  */
-export function deadline<T>(at: Instant, op: Op<T>): Op<T> {
+export function deadline<T>(at: Mark, op: Op<T>): Op<T> {
   return () => {
   let remaining = at - monotonic();
   if (!remaining.isPositive()) {
@@ -81,7 +81,7 @@ export function deadline<T>(at: Instant, op: Op<T>): Op<T> {
  * closure position (issue #453); fold it into `retry` when that is
  * fixed. */
 async function retryImpl<T>(
-    attempts: i32, firstDelay: Duration, op: Op<T>): Future<T> {
+    attempts: i32, firstDelay: TimeSpan, op: Op<T>): Future<T> {
   var delay = firstDelay;
   var failed = 0;
   while (failed < attempts - 1) {
@@ -111,7 +111,7 @@ async function retryImpl<T>(
  */
 export function retry<T>(
     attempts: i32, op: Op<T>,
-    firstDelay: Duration = milliseconds(0)): Op<T> {
+    firstDelay: TimeSpan = milliseconds(0)): Op<T> {
   if (attempts < 1) {
     throw new Error('retry: needs at least one attempt');
   }
@@ -142,7 +142,7 @@ export function fallback<T>(op: Op<T>, alt: Op<T>): Op<T> {
  * occasionally very slow. The loser is cancelled. A hedge trims
  * slowness and does not mask errors; layer `retry` on top for that.
  */
-export function hedge<T>(delay: Duration, op: Op<T>): Op<T> {
+export function hedge<T>(delay: TimeSpan, op: Op<T>): Op<T> {
   return () => TaskGroup.race([op, async () => {
   await sleep(delay);
   return await op();

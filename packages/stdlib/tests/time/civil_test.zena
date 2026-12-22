@@ -1,0 +1,189 @@
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue, throws } from 'zena:assert';
+import { HashMap } from 'zena:collections';
+import {
+  Date, DateTime, MonthDay, Overflow, Time, TimeError, YearMonth,
+} from 'zena:time';
+
+export let tests = suite('zena:time civil types', () => {
+  test('Date construction, getters, and toString', () => {
+    let d = new Date(2026, 12, 22);
+    equal(d.year as i32, 2026);
+    equal(d.month as i32, 12);
+    equal(d.day as i32, 22);
+    equal(d.dayOfWeek as i32, 2); // Tuesday
+    equal(d.dayOfYear as i32, 356);
+    equal(d.weekOfYear, 52);
+    equal(d.yearOfWeek, 2026);
+    equal(d.daysInWeek, 7);
+    equal(d.daysInMonth, 31);
+    equal(d.daysInYear, 365);
+    equal(d.monthsInYear, 12);
+    isFalse(d.inLeapYear);
+    equal(d.toString(), '2026-12-22');
+    equal(`${d}`, '2026-12-22');
+  });
+
+  test('Date builder syntax and from()', () => {
+    let d = Date { year: 2024, month: 2, day: 29 };
+    isTrue(d.inLeapYear);
+    equal(d.daysInMonth, 29);
+    equal(d.daysInYear, 366);
+    equal(d.dayOfYear as i32, 60);
+    equal(d.toString(), '2024-02-29');
+
+    // Constrain clamps Feb 30 to Feb 28 in non-leap year.
+    let clamped = Date.from({ year: 2025, month: 2, day: 30 });
+    equal(clamped.toString(), '2025-02-28');
+
+    // Reject throws TimeError.
+    throws(() => {
+      Date.from({ year: 2025, month: 2, day: 29 }, { overflow: Overflow.Reject });
+    });
+    throws(() => {
+      new Date(2025, 2, 29);
+    });
+  });
+
+  test('Date epochDays round-trip including negative and boundary years', () => {
+    let epoch = new Date(1970, 1, 1);
+    equal(epoch.epochDays, 0 as i64);
+    equal(epoch.dayOfWeek as i32, 4); // Thursday
+
+    let before = new Date(1969, 12, 31);
+    equal(before.epochDays, -1 as i64);
+    equal(Date.fromEpochDays(-1 as i64), before);
+
+    let yearZero = new Date(0, 1, 1);
+    isTrue(yearZero.inLeapYear);
+    equal(yearZero.toString(), '0000-01-01');
+    equal(Date.fromEpochDays(yearZero.epochDays), yearZero);
+
+    let neg = new Date(-44, 3, 15);
+    equal(neg.toString(), '-000044-03-15');
+    equal(Date.fromEpochDays(neg.epochDays), neg);
+
+    let minDate = new Date(-271821, 4, 19);
+    equal(minDate.toString(), '-271821-04-19');
+    equal(Date.fromEpochDays(minDate.epochDays), minDate);
+
+    let maxDate = new Date(275760, 9, 13);
+    equal(maxDate.toString(), '+275760-09-13');
+    equal(Date.fromEpochDays(maxDate.epochDays), maxDate);
+
+    throws(() => {
+      new Date(-271821, 4, 18);
+    });
+    throws(() => {
+      new Date(275760, 9, 14);
+    });
+  });
+
+  test('Date ordering, equality, HashMap keys, and with()', () => {
+    let a = new Date(-100, 12, 31);
+    let b = new Date(0, 1, 1);
+    let c = new Date(2026, 1, 1);
+    let d = new Date(2026, 12, 22);
+
+    isTrue(a < b);
+    isTrue(b < c);
+    isTrue(c < d);
+    isTrue(d > c);
+    isTrue(c <= c);
+    isTrue(c >= c);
+    equal(c, new Date(2026, 1, 1));
+
+    let patched = d.with({ month: 2, day: 31 });
+    equal(patched.toString(), '2026-02-28');
+
+    let map: HashMap<Date, String> = {d => 'release'};
+    equal(map.get(new Date(2026, 12, 22)) ?? '', 'release');
+  });
+
+  test('Date ISO week numbering edge cases', () => {
+    // 2020-12-31 is Thursday of ISO week 53 of 2020.
+    let d1 = new Date(2020, 12, 31);
+    equal(d1.weekOfYear, 53);
+    equal(d1.yearOfWeek, 2020);
+
+    // 2021-01-01 is Friday of ISO week 53 of 2020.
+    let d2 = new Date(2021, 1, 1);
+    equal(d2.weekOfYear, 53);
+    equal(d2.yearOfWeek, 2020);
+
+    // 2019-12-30 is Monday of ISO week 1 of 2020.
+    let d3 = new Date(2019, 12, 30);
+    equal(d3.weekOfYear, 1);
+    equal(d3.yearOfWeek, 2020);
+  });
+
+  test('Time construction, builder, getters, ordering, and toString', () => {
+    let t = new Time(14, 30, 5, 123, 456, 789);
+    equal(t.hour as i32, 14);
+    equal(t.minute as i32, 30);
+    equal(t.second as i32, 5);
+    equal(t.millisecond as i32, 123);
+    equal(t.microsecond as i32, 456);
+    equal(t.nanosecond as i32, 789);
+    equal(t.toString(), '14:30:05.123456789');
+
+    let b = Time { hour: 9, minute: 5 };
+    equal(b.toString(), '09:05:00');
+    isTrue(b < t);
+    equal(Time.MIDNIGHT.toString(), '00:00:00');
+
+    let half = Time { hour: 12, millisecond: 500 };
+    equal(half.toString(), '12:00:00.5');
+
+    let clamped = Time.from({ hour: 25, minute: 90 });
+    equal(clamped.toString(), '23:59:00');
+
+    throws(() => {
+      new Time(24, 0, 0);
+    });
+  });
+
+  test('YearMonth and MonthDay', () => {
+    let ym = YearMonth { year: 2024, month: 2 };
+    equal(ym.year as i32, 2024);
+    equal(ym.month as i32, 2);
+    equal(ym.daysInMonth, 29);
+    isTrue(ym.inLeapYear);
+    equal(ym.toString(), '2024-02');
+    equal(ym.toDate(29).toString(), '2024-02-29');
+    isTrue(new YearMonth(2023, 12) < ym);
+
+    let md = MonthDay { month: 2, day: 29 };
+    equal(md.month as i32, 2);
+    equal(md.day as i32, 29);
+    equal(md.toString(), '02-29');
+    equal(md.toDate(2024).toString(), '2024-02-29');
+    equal(md.toDate(2025).toString(), '2025-02-28');
+    throws(() => {
+      md.toDate(2025, { overflow: Overflow.Reject });
+    });
+  });
+
+  test('DateTime construction, builder, conversions, and ordering', () => {
+    let dt = DateTime { year: 2026, month: 12, day: 22, hour: 14, minute: 30 };
+    equal(dt.year as i32, 2026);
+    equal(dt.month as i32, 12);
+    equal(dt.day as i32, 22);
+    equal(dt.hour as i32, 14);
+    equal(dt.minute as i32, 30);
+    equal(dt.second as i32, 0);
+    equal(dt.toString(), '2026-12-22T14:30:00');
+    equal(dt.toDate(), new Date(2026, 12, 22));
+    equal(dt.toTime(), new Time(14, 30));
+
+    let earlier = dt.withTime(new Time(9, 0));
+    isTrue(earlier < dt);
+    equal(earlier.toString(), '2026-12-22T09:00:00');
+
+    let patched = dt.with({ day: 31, second: 45 });
+    equal(patched.toString(), '2026-12-31T14:30:45');
+
+    let roundTrip = dt.toDate().toDateTime(dt.toTime());
+    equal(roundTrip, dt);
+  });
+});
