@@ -35,7 +35,7 @@ import {
   typeToValTypeWithSub, InlineLayout, inlineLayoutOf, inlineRecordUnionMembers, iteratorInterfaceOf,
   stepInlineValue, scopedFieldTypesAt, getCellStruct,
 } from '../type-mapping.zena';
-import { IrBody, IrOp, IrRefField, IrRefFunc, IrRefGlobal, IrRefTag } from './ir.zena';
+import { IrBody, IrOp, IrRefField, IrRefFunc, IrRefGlobal, IrRefOpenMethod, IrRefTag } from './ir.zena';
 import { isStringLikeType } from '../../checker/template-literals.zena';
 import { lowerLoopInvariants } from './contracts.zena';
 import { emitGeneratorDispose } from './generators.zena';
@@ -2273,18 +2273,15 @@ function emitDispose(cx: LoweringContext, value: i32, ownerClass: ClassType) {
   let args = growable<i32>([receiver]);
 
   let isExact = cx.exactValues.has(value);
-  // A client's subclass can override the release of an open class,
-  // unless the value's class is known exactly (`IrSources.calls`).
-  let first = if (isExact) -1 else cx.callSiteStart(ct, member);
-  if (!isExact && cx.memberProvidedBySubclass(classInfo, member)) {
-    if (cx.vtableSlotIndex(classInfo, member) < 0) {
-      bail(cx, 'overridden dispose without vtable slot');
-    }
-    cx.lowerVtableCall(receiver, classInfo, member, sig, args, null);
-  } else {
+  if (isExact) {
     cx.b.callFunc(cx.b.addRef(new IrRefFunc(method)), args, null);
+  } else {
+    cx.b.openMethodCall(
+      cx.b.addRef(new IrRefOpenMethod(ct, member, member, null, null, null)),
+      args,
+      null,
+    );
   }
-  cx.noteCallSite(first, null, member, method, ct, args, noValues());
 }
 
 /**

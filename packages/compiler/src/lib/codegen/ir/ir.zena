@@ -334,13 +334,19 @@ export enum IrOp {
    * hierarchy-dependent operations emitted by lowering without querying
    * RTA, and expanded by `runConcretize` into concrete WasmGC ops.
    *
-   *   open_eq:        a -> [left, right], b = ref (IrRefOpenClass)
-   *   open_type_test: a = value,          b = ref (IrRefOpenTypeTest)
-   *   open_type_cast: a = value,          b = ref (IrRefOpenTypeTest)
+   *   open_eq:          a -> [left, right],       b = ref (IrRefOpenClass)
+   *   open_type_test:   a = value,                b = ref (IrRefOpenTypeTest)
+   *   open_type_cast:   a = value,                b = ref (IrRefOpenTypeTest)
+   *   open_member_get:  a = receiver,             b = ref (IrRefOpenMember)
+   *   open_member_set:  a -> [receiver, value],   b = ref (IrRefOpenMember)
+   *   open_method_call: a -> [argc, recv, args*], b = ref (IrRefOpenMethod)
    */
   open_eq,
   open_type_test,
   open_type_cast,
+  open_member_get,
+  open_member_set,
+  open_method_call,
   // Terminators. These must stay last and contiguous: isIrTerminator does a
   // band check against IrOp.br.
   br,
@@ -366,6 +372,8 @@ export enum IrOp {
   /** Tail call through a funcref: `return_call_ref`. Encoded exactly
    * as `call_ref`. */
   ret_call_ref,
+  /** Tail-position open class method call; concretizes to `ret_call` or `ret_call_ref`. */
+  open_ret_method_call,
   throw,
   unreachable,
   /** Generator suspension (presplit form only, generators.md §4.1):
@@ -389,7 +397,9 @@ export function isIrTerminator(op: IrOp): boolean {
 
 /** Whether `op` is a pre-concretization open ZIR operation (docs/design/open-zir.md). */
 export function isOpenOp(op: IrOp): boolean {
-  return op == IrOp.open_eq || op == IrOp.open_type_test || op == IrOp.open_type_cast;
+  let v = op as i32;
+  return (v >= IrOp.open_eq as i32 && v <= IrOp.open_method_call as i32) ||
+      op == IrOp.open_ret_method_call;
 }
 
 /**
@@ -507,6 +517,7 @@ function definesSingleValueOp(op: IrOp): boolean {
       op == IrOp.iface_vtable || op == IrOp.iface_instance ||
       op == IrOp.mv_get ||
       op == IrOp.open_type_test || op == IrOp.open_type_cast ||
+      op == IrOp.open_member_get ||
       // The one-operand SIMD shapes. Their slot b holds the opcode
       // (plus, for the other two, an extra index to the lane or
       // alignment immediates) — never a value.
@@ -653,6 +664,7 @@ function operandShapeOf(op: IrOp): OperandShape {
     return OperandShape.ArrayNew;
   }
   if (op == IrOp.struct_new || op == IrOp.struct_new_desc || op == IrOp.call || op == IrOp.ret_call ||
+      op == IrOp.open_method_call || op == IrOp.open_ret_method_call ||
       op == IrOp.throw || op == IrOp.array_new_fixed || op == IrOp.ret_multi) {
     return OperandShape.Counted;
   }
@@ -679,8 +691,9 @@ function extraOperandCountOf(op: IrOp): i32 {
   if (op == IrOp.i64_add128 || op == IrOp.i64_sub128) {
     return 4;
   }
-  // struct_set, open_eq, and the memory stores: [lhs/receiver, rhs/value].
-  if (op == IrOp.struct_set || op == IrOp.open_eq || op == IrOp.i32_store ||
+  // struct_set, open_eq, open_member_set, and the memory stores: [lhs/receiver, rhs/value].
+  if (op == IrOp.struct_set || op == IrOp.open_eq || op == IrOp.open_member_set ||
+      op == IrOp.i32_store ||
       op == IrOp.i32_store8 || op == IrOp.i64_store ||
       op == IrOp.f32_store || op == IrOp.f64_store) {
     return 2;
@@ -722,6 +735,22 @@ export sealed class IrRef {
   case IrRefOpenClass(classType: ClassType)
   /** An interface test/cast target carried by `open_type_test` / `open_type_cast`. */
   case IrRefOpenTypeTest(interfaceType: InterfaceType, isCast: boolean, nullable: boolean)
+  /** A public class member access carried by `open_member_get` / `open_member_set`. */
+  case IrRefOpenMember(classType: ClassType, key: String, takes: boolean)
+  /**
+   * A public class method call carried by `open_method_call`.
+   * During AST lowering `method` and `declaration` are null so templates
+   * do not depend on which class in the hierarchy owns the method;
+   * `runConcretize` fills them in for open calls kept for the verifier.
+   */
+  case IrRefOpenMethod(
+    classType: ClassType,
+    key: String,
+    slotName: String,
+    access: Node | null,
+    method: WasmFunction | null,
+    declaration: Node | null,
+  )
 }
 
 /**
@@ -996,6 +1025,50 @@ export final class IrCallSite {
 
   new(this.access, this.key, this.method, this.declaration, this.receiverClass,
       this.args, this.results, this.first, this.last);
+}
+
+/**
+ * Builds an `IrCallSite` view for a surviving `open_method_call` instruction
+ * whose ref was populated by `runConcretize`, or null when `inst` is not one.
+ */
+export function openMethodCallSite(body: IrBody, inst: i32): IrCallSite | null {
+  let op = body.op(inst);
+  if (op != IrOp.open_method_call && op != IrOp.open_ret_method_call) {
+    return null;
+  }
+  let r = body.refTable[body.b[inst]];
+  if (!(r is IrRefOpenMethod)) {
+    return null;
+  }
+  let method = r.method;
+  if (method == null) {
+    return null;
+  }
+  let ex = body.a[inst];
+  let argc = body.extra[ex];
+  let args = new Array<i32>(argc);
+  for (var i = 0; i < argc; i += 1) {
+    args.push(body.extra[ex + 1 + i]);
+  }
+  let results = new Array<i32>();
+  if (body.resultType(inst) != null) {
+    results.push(inst);
+  } else {
+    var p = inst + 1;
+    let total = body.instCount();
+    while (p < total && body.op(p) == IrOp.mv_get && body.a[p] == inst) {
+      results.push(p);
+      p += 1;
+    }
+  }
+  let sources = body.sources;
+  let access = r.access ?? (if (sources != null && inst < sources.nodes.length) {
+    sources.nodes[inst]
+  } else {
+    null
+  });
+  return new IrCallSite(access, r.key, method, r.declaration, r.classType,
+      args, results, inst, inst);
 }
 
 /**
@@ -1676,7 +1749,8 @@ export final class IrBody {
 
     if (op == IrOp.param || op == IrOp.nop || op == IrOp.ret ||
         op == IrOp.ret_multi || op == IrOp.ret_call ||
-        op == IrOp.ret_call_ref || op == IrOp.try_br ||
+        op == IrOp.ret_call_ref || op == IrOp.open_ret_method_call ||
+        op == IrOp.try_br ||
         op == IrOp.yield_ || op == IrOp.await_) {
       // Params are definitions the caller creates itself; returns
       // become branches to a continuation the caller owns; tail calls,
@@ -1921,7 +1995,7 @@ export final class IrBody {
     }
     if (op == IrOp.ret || op == IrOp.ret_multi || op == IrOp.throw ||
         op == IrOp.ret_call || op == IrOp.ret_call_ref ||
-        op == IrOp.unreachable) {
+        op == IrOp.open_ret_method_call || op == IrOp.unreachable) {
       return -1;
     }
     throw new Error(`successors: not a terminator: ${irOpName(op)}`);
@@ -1942,7 +2016,7 @@ export final class IrBody {
     }
     if (op == IrOp.ret || op == IrOp.ret_multi || op == IrOp.throw ||
         op == IrOp.ret_call || op == IrOp.ret_call_ref ||
-        op == IrOp.unreachable) {
+        op == IrOp.open_ret_method_call || op == IrOp.unreachable) {
       return 0;
     }
     throw new Error(`successors: not a terminator: ${irOpName(op)}`);
@@ -2186,6 +2260,9 @@ function buildIrOpNames() {
   n[IrOp.open_eq as i32] = 'open.eq';
   n[IrOp.open_type_test as i32] = 'open.type_test';
   n[IrOp.open_type_cast as i32] = 'open.type_cast';
+  n[IrOp.open_member_get as i32] = 'open.member_get';
+  n[IrOp.open_member_set as i32] = 'open.member_set';
+  n[IrOp.open_method_call as i32] = 'open.method_call';
   n[IrOp.br as i32] = 'br';
   n[IrOp.br_if as i32] = 'br_if';
   n[IrOp.br_table as i32] = 'br_table';
@@ -2196,6 +2273,7 @@ function buildIrOpNames() {
   n[IrOp.ret_multi as i32] = 'ret.multi';
   n[IrOp.ret_call as i32] = 'ret.call';
   n[IrOp.ret_call_ref as i32] = 'ret.call_ref';
+  n[IrOp.open_ret_method_call as i32] = 'open.ret_method_call';
   n[IrOp.throw as i32] = 'throw';
   n[IrOp.unreachable as i32] = 'unreachable';
   n[IrOp.yield_ as i32] = 'yield';

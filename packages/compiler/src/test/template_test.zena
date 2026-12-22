@@ -333,13 +333,13 @@ export let tests = suite('template lowering', () => {
     isTrue(families.specialized >= 6);
   });
 
-  test('a method overridden in one specialization is not copied into it', async () => {
+  test('a method overridden in one specialization shares a template via open_method_call', async () => {
     // Base<A> has a subclass that overrides `weight`, so `this.weight()`
     // in Base<A>.score dispatches through the vtable; in Base<B>,
-    // Base<C> and Base<D> it is a direct call. Whichever members the
-    // template was learned from, Base<A>'s body must not be copied
-    // from the others: the guard on `memberProvidedBySubclass` declines
-    // it, or the two representatives disagree and there is no template.
+    // Base<C> and Base<D> it is a direct call. Because lowering emits
+    // `open_method_call` and `runConcretize` resolves dispatch per
+    // specialization, all four specializations share one template and
+    // concretize cleanly with check mode matching direct lowering.
     let families = await compileBothWays(`
       class A { n: i32; new(this.n); }
       class B { n: i32; new(this.n); }
@@ -364,16 +364,17 @@ export let tests = suite('template lowering', () => {
         return plain.score() + heavy.score() + b.score() + c.score() + d.score();
       };
     `);
-    let declined = families.declined.format();
-    let stopped = families.stopped.format();
-    isTrue(declined.contains('guard') || stopped.contains('differ'));
+    isTrue(families.templates >= 1);
+    isTrue(families.specialized >= 2);
   });
 
-  test('a key class with its own hashCode and == is not copied into', async () => {
+  test('a key class with its own hashCode and == shares templates via open ops', async () => {
     // A, B and C inherit hashCode from Keyed and compare by identity,
-    // so a template learned from two of them calls Keyed.hashCode and
-    // compares with ref.eq. D declares both, and the guards on the
-    // method's owner and on identity equality decline its copies.
+    // while D declares both hashCode and operator ==. Because lowering
+    // emits `open_method_call` and `open_eq` and `runConcretize` resolves
+    // each specialization afterwards, all four specializations share the
+    // same templates for `slot`, `same`, and `holds` with zero guards
+    // declined and check mode matching direct lowering.
     let families = await compileBothWaysWithStdlib(`
       @intrinsic('hash')
       declare function hash<T>(value: T): i32;
@@ -416,10 +417,7 @@ export let tests = suite('template lowering', () => {
         return n;
       };
     `);
-    isTrue(families.specialized >= 3);
-    let declined = families.declined.format();
-    let stopped = families.stopped.format();
-    isTrue(declined.contains('guard') || stopped.contains('differ') ||
-        stopped.contains('class equality'));
+    isTrue(families.templates >= 3);
+    isTrue(families.specialized >= 6);
   });
 });

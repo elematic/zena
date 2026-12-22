@@ -23,7 +23,7 @@
 
 import {HashMap} from 'zena:collections';
 import {SourceLocation} from 'compiler/ast';
-import {IrBody, IrOp, IrRefFunc} from 'compiler/codegen/ir/ir';
+import {IrBody, IrOp, IrRefFunc, IrRefOpenMember, IrRefOpenMethod} from 'compiler/codegen/ir/ir';
 import {WasmFunction} from 'compiler/codegen/wasm-module';
 import {displayName} from './translate.zena';
 import {Cause, SiteKind, Sites, WriteBound, fieldOf, globalOf} from './writes.zena';
@@ -184,6 +184,18 @@ function describeInstruction(body: IrBody, inst: i32, isRead: boolean): String {
  * a client's class can declare, or a call through an interface.
  */
 function describeSite(body: IrBody, sites: Sites, inst: i32): String {
+  let op = body.op(inst);
+  if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
+    if (let IrRefOpenMethod {key} = body.refTable[body.b[inst]]) {
+      return `calls '${key}', which a subclass can override`;
+    }
+  }
+  if (op == IrOp.open_member_get || op == IrOp.open_member_set) {
+    if (let IrRefOpenMember {key} = body.refTable[body.b[inst]]) {
+      let verb = if (op == IrOp.open_member_set) 'assigns' else 'reads';
+      return `${verb} '${key}', which a client's class can declare`;
+    }
+  }
   let sources = body.sources;
   if (sources != null) {
     for (let site in sources.interfaceCalls) {

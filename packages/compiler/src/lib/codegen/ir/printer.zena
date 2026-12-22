@@ -13,7 +13,7 @@ import { StringBuilder } from 'zena:core';
 import { ValType, ValTypeVoid, ValTypeFunc, ValTypeI32, ValTypeI64, ValTypeF32, ValTypeF64, ValTypeV128, ValTypeFuncRef, ValTypeExternRef, ValTypeRefExtern, ValTypeAnyRef, ValTypeEqRef, ValTypeStructRef, ValTypeNullRef, ValTypeOptRef, ValTypeRef, ValTypeRefNull, ValTypeExactRef, ValTypeExactRefNull, ValTypeI8, ValTypeI16 } from '../wasm.zena';
 import { WasmType } from '../wasm.zena';
 import { WasmStruct } from '../wasm-module.zena';
-import { IrBody, IrOp, IrRef, IrRefFunc, IrRefGlobal, IrRefTag, IrRefType, IrRefField, IrRefClassInterface, IrRefStringLit, IrRefOpenClass, IrRefOpenTypeTest, irOpName, isSimdOp, simdExtraOperandCount } from './ir.zena';
+import { IrBody, IrOp, IrRef, IrRefFunc, IrRefGlobal, IrRefTag, IrRefType, IrRefField, IrRefClassInterface, IrRefStringLit, IrRefOpenClass, IrRefOpenTypeTest, IrRefOpenMember, IrRefOpenMethod, irOpName, isSimdOp, simdExtraOperandCount } from './ir.zena';
 import { simdName } from '../../simd.zena';
 
 function typeName(t: ValType) {
@@ -67,6 +67,8 @@ function refName(r: IrRef) {
     case IrRefStringLit as s: `"${s.value}"`
     case IrRefOpenClass as c: c.classType.name
     case IrRefOpenTypeTest as t: (if (t.isCast) 'as ' else 'is ') + t.interfaceType.name + (if (t.nullable) '?' else '')
+    case IrRefOpenMember as m: `${m.classType.name}.${m.key}` + (if (m.takes) ' (take)' else '')
+    case IrRefOpenMethod as m: `${m.classType.name}.${m.slotName}`
   };
 }
 
@@ -168,7 +170,7 @@ export final class IrPrinter {
     }
     if (op == IrOp.struct_get || op == IrOp.ref_get_desc ||
         op == IrOp.iface_pack || op == IrOp.open_type_test ||
-        op == IrOp.open_type_cast) {
+        op == IrOp.open_type_cast || op == IrOp.open_member_get) {
       this.#value(av);
       this.sb.append(', ').append(refName(body.refTable[bv]));
       return;
@@ -187,7 +189,7 @@ export final class IrPrinter {
       this.#value(body.extra[av + 1]);
       return;
     }
-    if (op == IrOp.struct_set || op == IrOp.open_eq) {
+    if (op == IrOp.struct_set || op == IrOp.open_eq || op == IrOp.open_member_set) {
       this.#value(body.extra[av]);
       this.sb.append(',');
       this.#value(body.extra[av + 1]);
@@ -226,7 +228,8 @@ export final class IrPrinter {
       }
       return;
     }
-    if (op == IrOp.call || op == IrOp.ret_call) {
+    if (op == IrOp.call || op == IrOp.ret_call || op == IrOp.open_method_call ||
+        op == IrOp.open_ret_method_call) {
       this.sb.append(' ').append(refName(body.refTable[bv]));
       this.#argList(av + 1, body.extra[av]);
       return;

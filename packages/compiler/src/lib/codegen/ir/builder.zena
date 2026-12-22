@@ -259,6 +259,28 @@ export final class IrBuilder {
     return projections;
   }
 
+  /** Open class method call (`IrOp.open_method_call`), single-value or void. */
+  openMethodCall(methodRef: i32, args: GrowableArray<i32>, resultType: ValType | null): i32 {
+    let argsIdx = this.pushArgList(args);
+    if (resultType == null) {
+      return this.#emitInCurrent(IrOp.open_method_call, -1, argsIdx, methodRef);
+    }
+    return this.#emitInCurrent(IrOp.open_method_call, this.internType(resultType),
+        argsIdx, methodRef);
+  }
+
+  /** Multi-result open class method call; same `mv_get` projection contract as `callFuncMulti`. */
+  openMethodCallMulti(methodRef: i32, args: GrowableArray<i32>, resultTypes: GrowableArray<ValType>): GrowableArray<i32> {
+    let argsIdx = this.pushArgList(args);
+    let call = this.#emitInCurrent(IrOp.open_method_call, -1, argsIdx, methodRef);
+    let projections = new Array<i32>(resultTypes.length);
+    for (var k = 0; k < resultTypes.length; k += 1) {
+      projections.push(this.#emitInCurrent(IrOp.mv_get,
+          this.internType(resultTypes[k]), call, k));
+    }
+    return projections;
+  }
+
   /**
    * A wide-arithmetic instruction: two i64 results, low half first,
    * read through mv_get projections under the same contract as a
@@ -433,21 +455,21 @@ export final class IrBuilder {
    * (docs/design/tail-calls.md). The caller owes the wasm rule that
    * the callee's results are subtypes of this function's.
    */
-  retCall(funcRef: i32, args: GrowableArray<i32>): void {
+  retCall(funcRef: i32, args: GrowableArray<i32>): i32 {
     let argsIdx = this.pushArgList(args);
-    this.#emitInCurrent(IrOp.ret_call, -1, argsIdx, funcRef);
+    return this.#emitInCurrent(IrOp.ret_call, -1, argsIdx, funcRef);
   }
 
   /** `ret_call_ref`: the same, through a funcref. Encoded exactly as
    * `call_ref` — [callee, argc, arg*] — and terminating. */
-  retCallRef(callee: i32, args: GrowableArray<i32>): void {
+  retCallRef(callee: i32, args: GrowableArray<i32>): i32 {
     let start = this.body.extra.length;
     this.body.extra.push(callee);
     this.body.extra.push(args.length);
     for (let v in args) {
       this.body.extra.push(v);
     }
-    this.#emitInCurrent(IrOp.ret_call_ref, -1, start, -1);
+    return this.#emitInCurrent(IrOp.ret_call_ref, -1, start, -1);
   }
 
   /** yield_: a = yielded value, b = [resumeTarget, argc, arg*].

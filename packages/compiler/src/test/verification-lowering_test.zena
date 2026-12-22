@@ -10,8 +10,9 @@ import { equal, isTrue, isFalse } from 'zena:assert';
 import { compileForVerification, LibraryRoots } from '../lib/codegen/verification.zena';
 import {
   BuildVerifier, IrBody, IrCallSite, IrClauseCheck, IrInterfaceCallSite,
-  IrMemberSite, IrOp, IrRecordReadSite, IrRefFunc, IrRefOpenClass, IrRefOpenTypeTest,
-  IrTypeTestSite, LoweredBodySink, ProvedChecks, isOpenOp,
+  IrMemberSite, IrOp, IrRecordReadSite, IrRefFunc, IrRefOpenClass,
+  IrRefOpenMember, IrRefOpenMethod, IrRefOpenTypeTest,
+  IrTypeTestSite, LoweredBodySink, ProvedChecks, isOpenOp, openMethodCallSite,
 } from '../lib/codegen/ir/ir.zena';
 import { WatGenerator } from '../lib/codegen/wat-generator.zena';
 import { HashMap, HashSet } from 'zena:collections';
@@ -698,9 +699,20 @@ function standInOf(lowered: Lowered) {
   return args[0] as ClassType;
 }
 
-/** Each member access recorded in `body`, as `read Account.balance`. */
+/** Each open member access in `body`, as `read Account.balance`. */
 function sitesOf(body: IrBody) {
   let sites = new Array<String>();
+  for (let block in body.blocks) {
+    for (let inst in block.insts) {
+      let op = body.op(inst);
+      if (op == IrOp.open_member_get || op == IrOp.open_member_set) {
+        if (let IrRefOpenMember {classType, key} = body.refTable[body.b[inst]]) {
+          let kind = if (op == IrOp.open_member_set) 'write' else 'read';
+          sites.push(`${kind} ${classType.name}.${key}`);
+        }
+      }
+    }
+  }
   for (let site in sourcesOf(body).members) {
     let kind = if (site.isWrite) 'write' else 'read';
     sites.push(`${kind} ${site.receiverClass.name}.${site.key}`);
@@ -708,9 +720,18 @@ function sitesOf(body: IrBody) {
   return sites;
 }
 
-/** Each method call recorded in `body`, as `call Account.fee`. */
+/** Each open or dispatched method call in `body`, as `call Account.fee`. */
 function callsOf(body: IrBody) {
   let calls = new Array<String>();
+  for (let block in body.blocks) {
+    for (let inst in block.insts) {
+      if (body.op(inst) == IrOp.open_method_call) {
+        if (let IrRefOpenMethod {classType, key} = body.refTable[body.b[inst]]) {
+          calls.push(`call ${classType.name}.${key}`);
+        }
+      }
+    }
+  }
   for (let site in sourcesOf(body).calls) {
     calls.push(`call ${site.receiverClass.name}.${site.key}`);
   }
@@ -1972,58 +1993,46 @@ export function run(): i32 {
     collector.only('isPositive');
   });
 
-  test("records each access of a member a client's subclass could override", async () => {
+  test("keeps open_member_get/open_member_set for members a client's subclass could override", async () => {
     let collector = await loweredPackage(bankSource);
     let deposit = collector.only('deposit');
     equal(joined(sitesOf(deposit)), 'read Account.balance, write Account.balance');
-    let sites = sourcesOf(deposit).members;
-    for (let site in sites) {
-      expectSiteShape(deposit, site);
-    }
-    // In this compile no subclass overrides `balance`, so the read is a
-    // field read, and the sum of it and `amount` is what the write stores.
-    let read = sites[0];
-    isTrue(makes(deposit, read.first, read.last, IrOp.struct_get), 'the read is a field read');
-    let write = sites[1];
-    equal(write.receiver, read.receiver);
-    isTrue(operandsOf(deposit, write.value).contains(read.result),
-        'the value written is computed from the value read');
+    isTrue(makes(deposit, 0, deposit.instCount() - 1, IrOp.open_member_get),
+        'open read stays open_member_get');
+    isTrue(makes(deposit, 0, deposit.instCount() - 1, IrOp.open_member_set),
+        'open write stays open_member_set');
 
     // A compound assignment is a read, the operation, then a write, and
     // `??=` a read, a test, then a write where the value was null.
     let add = collector.only('add');
     equal(joined(sitesOf(add)), 'read Account.balance, write Account.balance');
-    for (let site in sourcesOf(add).members) {
-      expectSiteShape(add, site);
-    }
     let name = collector.only('name');
     equal(joined(sitesOf(name)), 'read Account.title, write Account.title');
-    for (let site in sourcesOf(name).members) {
-      expectSiteShape(name, site);
-    }
     // A pattern's property reads the member as `.` does.
     let balanceOf = collector.only('balanceOf');
     equal(joined(sitesOf(balanceOf)), 'read Account.balance, read Account.title');
-    for (let site in sourcesOf(balanceOf).members) {
-      expectSiteShape(balanceOf, site);
-    }
   });
 
-  test("records each call of a method a client's subclass could override", async () => {
+  test("keeps open_method_call for calls a client's subclass could override", async () => {
     let collector = await loweredPackage(bankSource);
     let charge = collector.only('charge');
     equal(joined(callsOf(charge)), 'call Account.fee');
-    let site = sourcesOf(charge).calls[0];
-    expectCallShape(charge, site);
-    // In this compile no subclass overrides `fee`, so the call is direct,
-    // and it passes the receiver and `amount`.
-    isTrue(makes(charge, site.first, site.last, IrOp.call), 'the call is direct');
+    var chargeSite: IrCallSite | null = null;
+    for (let block in charge.blocks) {
+      for (let inst in block.insts) {
+        if (charge.op(inst) == IrOp.open_method_call) {
+          chargeSite = openMethodCallSite(charge, inst);
+        }
+      }
+    }
+    isTrue(chargeSite != null, 'charge keeps open_method_call with resolved metadata');
+    let site = chargeSite as IrCallSite;
     equal(site.args.length, 2);
     equal(site.results.length, 1);
     isTrue(site.method.node != null, "the method's declaration is known");
 
     // A class's operator, a template's `:toString`, and the `dispose` a
-    // `using` makes are calls of the class's methods too.
+    // `using` makes are open method calls too.
     for (let {name, call} in [
       {name: 'plus', call: 'call Account.+'},
       {name: 'label', call: 'call Account.:toString'},
@@ -2032,7 +2041,8 @@ export function run(): i32 {
     ]) {
       let body = collector.only(name);
       equal(joined(callsOf(body)), call, name);
-      expectCallShape(body, sourcesOf(body).calls[0]);
+      isTrue(makes(body, 0, body.instCount() - 1, IrOp.open_method_call),
+          `${name} keeps open_method_call`);
     }
   });
 
@@ -2121,6 +2131,8 @@ export function run(): i32 {
     }
     let sides = collector.atStandIn('sidesOf').body;
     equal(joined(sitesOf(sides)), 'read T$standIn.sides');
+    isTrue(makes(sides, 0, sides.instCount() - 1, IrOp.open_member_get),
+        'stand-in member read stays open_member_get');
     for (let {name, call} in [
       {name: 'areaOf', call: 'call T$standIn.area'},
       {name: 'keyOf', call: 'call T$standIn.hashCode'},
@@ -2128,7 +2140,8 @@ export function run(): i32 {
     ]) {
       let body = collector.atStandIn(name).body;
       equal(joined(callsOf(body)), call, name);
-      expectCallShape(body, sourcesOf(body).calls[0]);
+      isTrue(makes(body, 0, body.instCount() - 1, IrOp.open_method_call),
+          `${name} keeps open_method_call`);
     }
   });
 

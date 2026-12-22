@@ -49,8 +49,8 @@ import {
   typeToValType, typeToValTypeWithSub, eraseTypeParameters, substituteTypeParamsInClassContext, substituteTypeParamsInFunctionContext, InlineLayout, inlineLayoutOf, inlineParamLayoutOf, inlineRecordParamOf, inlineRecordResultOf, getInterfaceTypeParameters, substituteTypeParamsInCodegen, nestedInlineTuple, nestedInlineRecord, nestedInlineUnion, inlineRecordUnionMembers, flattenInlineTuple, recordFieldsTuple, recordFieldNames, inlineRecordFieldsLayout, boxedRecordWithFields, boxedFieldType, pathIndex, getClosureStruct, getClosureKey, getNonNullableType, recordWasmFields, recordsShareLayout, sortedOptionalNames, interfaceCallSlotName, findImplementedInterfaceType, unwrapExtensionType,
 } from '../type-mapping.zena';
 
-import { IrBody, IrOp, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag, IrRefOpenTypeTest, IrSources, IrOldValue, IrMemberSite } from './ir.zena';
-import { runConcretize } from './concretize.zena';
+import { IrBody, IrOp, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag, IrRefOpenMember, IrRefOpenMethod, IrRefOpenTypeTest, IrSources, IrOldValue } from './ir.zena';
+import { accessorRedefinedIn, resolveClassMethodIn, runConcretize, synthesizedAccessorField } from './concretize.zena';
 import {
   getClassKey, getClassMethodKey, getClassPrivateFieldKey, getMemberRootClass, getInterfaceKey, InterfaceKey, getInterfaceConstructorBaseName, getClosureSpecializationKey, getSignatureKey, ClassKey, getTypeKeyForSpecialization, getTypeUniqueKey, collectMixinFields, findMixinDeclaration, mixinScopeOfNode, MixinKey, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal, unwrapAliases, isPresentWordName, presentWordCount, presentWordName, declaringInterfaceOf,
 } from '../codegen-utils.zena';
@@ -679,20 +679,6 @@ function trampolineDispatchClass(wasm: WasmModule, func: WasmFunction): ClassCod
     }
   }
   return null;
-}
-
-/** The field `f` reads or writes when it is a synthesized accessor for `slot`, or null. */
-function synthesizedAccessorField(f: WasmFunction, slot: String): String | null {
-  let isGetter = slot.startsWith('get#');
-  if (f.node != null || (!isGetter && !slot.startsWith('set#'))) {
-    return null;
-  }
-  let st = if (isGetter) f.getterStruct else f.setterStruct;
-  let idx = if (isGetter) f.getterFieldIndex else f.setterFieldIndex;
-  if (st == null || idx < 0 || idx >= st.fields.length) {
-    return null;
-  }
-  return st.fields[idx].name;
 }
 
 /**
@@ -5202,7 +5188,7 @@ export final class FunctionLowerer {
     }
     let last = blk.insts[blk.insts.length - 1];
     let op = body.op(last);
-    if (op != IrOp.call && op != IrOp.call_ref) {
+    if (op != IrOp.call && op != IrOp.call_ref && op != IrOp.open_method_call) {
       this.#bail('tail return: the operand did not lower to one wasm ' +
           'call (an @intrinsic, or a call through a union of function ' +
           'types, cannot be a tail call)');
@@ -5225,8 +5211,10 @@ export final class FunctionLowerer {
     }
     body.opcode[last] = (if (op == IrOp.call) {
       IrOp.ret_call
-    } else {
+    } else if (op == IrOp.call_ref) {
       IrOp.ret_call_ref
+    } else {
+      IrOp.open_ret_method_call
     }) as i32;
     body.typeId[last] = -1;
   }
@@ -8142,8 +8130,8 @@ export final class FunctionLowerer {
     // called, so a `DeferredFuture`-typed await calls its own directly.
     var virtualCallee = -1;
     if (let (true, info) = this.wasm.classInfos.get(getClassKey(subOwner))) {
-      if (this.#cx().memberProvidedBySubclass(info, ':subscribe')) {
-        if (this.#vtableSlotIndex(info, ':subscribe') < 0) {
+      if (memberProvidedIn(this.wasm, info, ':subscribe')) {
+        if (vtableSlotIn(info, ':subscribe') < 0) {
           this.#bail('overridden subscribe without vtable slot');
         }
         virtualCallee = this.#cx().vtableSlotCallee(
@@ -10005,72 +9993,91 @@ export final class FunctionLowerer {
   }
 
   /**
-   * A write of a class member on `receiver`, already evaluated: a direct
-   * struct.set when the property is a physical field and no subclass
-   * overrides its setter, else a call of the setter, direct or through
-   * the vtable.
+   * A write of a class member on `receiver`, already evaluated: private
+   * members lower directly to `struct_set` or a private setter call;
+   * public members emit `open_member_set` for `runConcretize` to expand
+   * once subclasses are known (except affine/scoped resource-field
+   * replacements, which release the replaced physical value).
    */
   #lowerMemberWriteOn(assign: AssignmentExpression, member: MemberExpression,
       receiver: i32): i32 {
     let receiverCt = this.#receiverClass(receiver, member);
-    let target = this.#resolveMemberTarget(member, receiverCt);
-    let {fieldName} = target;
-    if (fieldName == null) {
-      return this.#lowerSetterWrite(assign, member, receiver, receiverCt,
-          target.getter as WasmFunction, target.vtSlot != null);
-    }
-    // Setter-side override checks (the read-side resolve checked get#):
-    // neither a redefined setter between receiver and declarer nor a
-    // transitive-subclass setter may exist for a direct struct.set.
     let propName = accessKeyOf(this.func.model, member);
-    let isPrivateWrite = propName.length > 0 && propName.sliceBytes(0, 1) == "#";
-    var infoOpt: ClassCodegenInfo | null = null;
-    if (let (true, info) = this.wasm.classInfos.get(getClassKey(receiverCt))) {
-      infoOpt = info;
+    let isPrivate = propName.length > 0 && propName.sliceBytes(0, 1) == "#";
+    if (isPrivate) {
+      return this.#lowerPrivateMemberWrite(assign, member, receiver, receiverCt, propName);
     }
-    // A synthesized default setter on a subclass targets this same
-    // physical field, so it is not an override — see
-    // accessorOverriddenBySubclass. Safe to use the field-name form
-    // here because this branch already established a physical field.
-    if (!isPrivateWrite &&
-        (this.#accessorRedefined(receiverCt, propName, 'set#' + propName) ||
-         (infoOpt != null && this.#cx().accessorOverriddenBySubclass(
-             infoOpt, 'set#' + propName, fieldName)))) {
-      // An accessor shadows the physical field somewhere between the
-      // receiver and a subclass: the write must dispatch.
-      return this.#lowerVirtualSetterWrite(
-          assign, member, receiver, receiverCt, propName);
+    let classInfo = if (let (true, info) = this.wasm.classInfos.get(getClassKey(receiverCt))) {
+      info
+    } else {
+      null
+    };
+    if (classInfo == null) {
+      this.#bail('receiver class not discovered');
+    }
+    let {structType} = classInfo;
+    let hasField = structType.fieldIndexByName(propName) >= 0;
+    let isPhysical = hasField && !accessorRedefinedIn(this.wasm, receiverCt, propName, 'set#' + propName);
+    if (!isPhysical) {
+      if (this.#cx().watchedFieldDirty) {
+        lowerActiveMutableInvariants(this.#cx());
+      }
+      let setter = resolveClassMethodIn(this.wasm, receiverCt, 'set#' + propName);
+      if (setter == null) {
+        this.#bail('setter not found');
+      }
+      if (setter.isStatic ||
+          (setter.typeParameters != null && setter.typeArguments == null) ||
+          setter.intrinsic != null) {
+        this.#bail('setter shape');
+      }
+      let sig = setter.signature;
+      if (sig.params.length != 2 || sig.returns.length != 0) {
+        this.#bail('setter shape');
+      }
+      let valueVt = sig.params[1];
+      this.#requireSupported(valueVt, 'setter param type');
+      var value = -1;
+      if (this.#storesRightSide(assign)) {
+        value = this.#lowerExpressionCtx(assign.value, valueVt);
+      } else {
+        let current = this.#readClassMember(propName, receiverCt, receiver, receiverCt,
+            this.#exprValType(member), false);
+        value = this.#combineCompound(current, assign, member as Expression);
+      }
+      if (!isValSubtype(this.#valueType(value), valueVt)) {
+        this.#failConformance(value, valueVt, 'setter value type');
+      }
+      if (receiverCt.isExtension) {
+        let recv = this.#conformReceiver(receiver, sig.params[0], 'setter receiver type');
+        this.b.callFunc(this.b.addRef(new IrRefFunc(setter)), growable<i32>([recv, value]), null);
+        return value;
+      }
+      let pairIdx = this.b.pushExtra(this.#twoValues(receiver, value));
+      this.b.emitVoid(IrOp.open_member_set, pairIdx,
+          this.b.addRef(new IrRefOpenMember(receiverCt, propName, false)));
+      return value;
     }
 
     if (!isValSubtype(this.#valueType(receiver),
-        new ValTypeRefNull(target.owner) as ValType)) {
+        new ValTypeRefNull(structType) as ValType)) {
       this.#bail('member receiver struct mismatch');
     }
-    let fieldVt = this.#fieldValType(target.owner, fieldName);
+    let fieldVt = this.#fieldValType(structType, propName);
     var value = -1;
     if (this.#storesRightSide(assign)) {
       value = this.#lowerExpressionCtx(assign.value, fieldVt);
     } else {
-      let readFirst = this.#memberSiteStart(receiverCt, member, false);
-      let fieldRefRead = this.b.addRef(new IrRefField(target.owner, fieldName));
-      let readVt = this.#exprValType(member);
-      let current = this.b.emit(IrOp.struct_get, readVt, receiver, fieldRefRead);
-      this.#noteMemberSite(readFirst, member, receiverCt, false, receiver, -1, current);
+      let current = this.#readClassMember(propName, receiverCt, receiver, receiverCt,
+          this.#exprValType(member), false);
       value = this.#combineCompound(current, assign, member as Expression);
     }
-    let first = this.#memberSiteStart(receiverCt, member, true);
-    let stored = value;
     // Conform, not just check: a non-null field takes narrowed and
     // `as`-cast nullable values whose re-assert the consumers own
     // (lowerAs passes same-target values through raw).
     value = this.#conformToSlot(value, fieldVt, 'member write type');
-    let fieldRef = this.b.addRef(new IrRefField(target.owner, fieldName));
-    // A store into an owner field releases the value it replaces
-    // (ownership.md §Affine fields): the new value is computed first,
-    // so a throwing right-hand side leaves the field intact, then the
-    // old value is read and disposed — null-guarded for a nullable
-    // field — and the store lands. The checker rooted the dispose. A
-    // store into a field a dispose moved out replaces nothing.
+    var needsResourceReplace = false;
+    var resourceFieldT: Type | null = null;
     if (assign.operator == null && receiverCt.isResource &&
         receiverCt.members.has(propName) &&
         !this.func.model.isRevivingStore(assign as Node)) {
@@ -10079,22 +10086,38 @@ export final class FunctionLowerer {
         let fieldT = fieldMember.type;
         let coreT = soleNonNullMember(fieldT) ?? fieldT;
         if (ownershipHandleOf(coreT) == OwnershipHandle.Own) {
-          let old = this.b.emit(IrOp.struct_get, fieldVt, receiver, fieldRef);
-          let owners = disposeOwnerClasses(this.#cx(), fieldT);
-          emitMaybeDispose(this.#cx(), old, owners);
+          needsResourceReplace = true;
+          resourceFieldT = fieldT;
         }
       }
     }
-    // A store into a `scoped T` field does with the value it replaces
-    // what its type at this specialization says.
-    if (assign.operator == null && this.func.model.isScopedFieldStore(assign as Node)) {
-      let storedT = this.#substitutedNodeType(member);
-      if (storedT != null) {
-        emitScopedFieldReplace(this.#cx(), storedT, receiver, fieldRef, fieldVt);
+    let needsScopedReplace = assign.operator == null &&
+        this.func.model.isScopedFieldStore(assign as Node);
+    if (needsResourceReplace || needsScopedReplace) {
+      let fieldRef = this.b.addRef(new IrRefField(structType, propName));
+      if (needsResourceReplace && resourceFieldT != null) {
+        let old = this.b.emit(IrOp.struct_get, fieldVt, receiver, fieldRef);
+        let owners = disposeOwnerClasses(this.#cx(), resourceFieldT);
+        emitMaybeDispose(this.#cx(), old, owners);
       }
+      if (needsScopedReplace) {
+        let storedT = this.#substitutedNodeType(member);
+        if (storedT != null) {
+          emitScopedFieldReplace(this.#cx(), storedT, receiver, fieldRef, fieldVt);
+        }
+      }
+      let pairIdx = this.b.pushExtra(this.#twoValues(receiver, value));
+      this.b.emitVoid(IrOp.struct_set, pairIdx, fieldRef);
+    } else {
+      let pairIdx = this.b.pushExtra(this.#twoValues(receiver, value));
+      this.b.emitVoid(IrOp.open_member_set, pairIdx,
+          this.b.addRef(new IrRefOpenMember(receiverCt, propName, false)));
     }
-    let pairIdx = this.b.pushExtra(this.#twoValues(receiver, value));
-    this.b.emitVoid(IrOp.struct_set, pairIdx, fieldRef);
+    this.#markWatchedFieldDirty(propName, propName);
+    return value;
+  }
+
+  #markWatchedFieldDirty(propName: String, fieldName: String): void {
     let watched = this.#cx().watchedFields;
     if (watched != null) {
       var isWatched = watched.has(propName) || watched.has(fieldName);
@@ -10110,205 +10133,104 @@ export final class FunctionLowerer {
         this.#cx().watchedFieldDirty = true;
       }
     }
-    this.#noteMemberSite(first, member, receiverCt, true, receiver, stored, value);
+  }
+
+  /** Direct lowering for `#` private fields and private setters (never virtual). */
+  #lowerPrivateMemberWrite(assign: AssignmentExpression, member: MemberExpression,
+      receiver: i32, receiverCt: ClassType, propName: String): i32 {
+    let target = this.#resolvePrivateOrExtensionTarget(propName, receiverCt,
+        this.#lexicalClassOf(member, receiverCt));
+    let {fieldName} = target;
+    if (fieldName == null) {
+      let isSelfPrivateHelper = member.object is ThisExpression;
+      if (!isSelfPrivateHelper && this.#cx().watchedFieldDirty) {
+        lowerActiveMutableInvariants(this.#cx());
+      }
+      if (this.func.classType == null) {
+        this.#bail('private access outside class');
+      }
+      let lexicalCt = this.#lexicalClassOf(member, receiverCt);
+      let setter = this.#resolvePrivateAccessor(receiverCt, lexicalCt, 'set#' + propName);
+      if (setter == null) {
+        this.#bail('setter not found');
+      }
+      if (setter.isStatic ||
+          (setter.typeParameters != null && setter.typeArguments == null) ||
+          setter.intrinsic != null) {
+        this.#bail('setter shape');
+      }
+      let sig = setter.signature;
+      if (sig.params.length != 2 || sig.returns.length != 0) {
+        this.#bail('setter shape');
+      }
+      let valueVt = sig.params[1];
+      this.#requireSupported(valueVt, 'setter param type');
+      var value = -1;
+      if (this.#storesRightSide(assign)) {
+        value = this.#lowerExpressionCtx(assign.value, valueVt);
+      } else {
+        let getter = target.getter as WasmFunction;
+        let gsig = getter.signature;
+        if (gsig.returns.length != 1) {
+          this.#bail('getter shape');
+        }
+        let grecv = this.#conformReceiver(receiver, sig.params[0], 'setter receiver type');
+        var current = this.b.callFunc(this.b.addRef(new IrRefFunc(getter)),
+            this.#oneArg(grecv), gsig.returns[0]);
+        current = this.#reassertNonNull(current, this.#exprValType(member));
+        value = this.#combineCompound(current, assign, member as Expression);
+      }
+      if (!isValSubtype(this.#valueType(value), valueVt)) {
+        this.#failConformance(value, valueVt, 'setter value type');
+      }
+      let recv = this.#conformReceiver(receiver, sig.params[0], 'setter receiver type');
+      this.b.callFunc(this.b.addRef(new IrRefFunc(setter)), growable<i32>([recv, value]), null);
+      return value;
+    }
+    if (!isValSubtype(this.#valueType(receiver),
+        new ValTypeRefNull(target.owner) as ValType)) {
+      this.#bail('member receiver struct mismatch');
+    }
+    let fieldVt = this.#fieldValType(target.owner, fieldName);
+    var value = -1;
+    if (this.#storesRightSide(assign)) {
+      value = this.#lowerExpressionCtx(assign.value, fieldVt);
+    } else {
+      let fieldRefRead = this.b.addRef(new IrRefField(target.owner, fieldName));
+      let readVt = this.#exprValType(member);
+      let current = this.b.emit(IrOp.struct_get, readVt, receiver, fieldRefRead);
+      value = this.#combineCompound(current, assign, member as Expression);
+    }
+    value = this.#conformToSlot(value, fieldVt, 'member write type');
+    let fieldRef = this.b.addRef(new IrRefField(target.owner, fieldName));
+    if (assign.operator == null && receiverCt.isResource &&
+        receiverCt.members.has(propName) &&
+        !this.func.model.isRevivingStore(assign as Node)) {
+      let fieldMember = receiverCt.members[propName];
+      if (fieldMember is FieldInfo) {
+        let fieldT = fieldMember.type;
+        let coreT = soleNonNullMember(fieldT) ?? fieldT;
+        if (ownershipHandleOf(coreT) == OwnershipHandle.Own) {
+          let old = this.b.emit(IrOp.struct_get, fieldVt, receiver, fieldRef);
+          let owners = disposeOwnerClasses(this.#cx(), fieldT);
+          emitMaybeDispose(this.#cx(), old, owners);
+        }
+      }
+    }
+    if (assign.operator == null && this.func.model.isScopedFieldStore(assign as Node)) {
+      let storedT = this.#substitutedNodeType(member);
+      if (storedT != null) {
+        emitScopedFieldReplace(this.#cx(), storedT, receiver, fieldRef, fieldVt);
+      }
+    }
+    let pairIdx = this.b.pushExtra(this.#twoValues(receiver, value));
+    this.b.emitVoid(IrOp.struct_set, pairIdx, fieldRef);
+    this.#markWatchedFieldDirty(propName, fieldName);
     return value;
   }
 
   #fieldValType(owner: WasmStruct, name: String): ValType {
     return this.#cx().fieldValType(owner, name);
-  }
-
-  /**
-   * Writes through an accessor: a direct call to a non-overridden
-   * setter. Private setters resolve lexically (never virtual); public
-   * setters walk the receiver's super chain (through generic sources),
-   * bailing when any transitive subclass overrides the slot — the same
-   * devirt-safety rule as method calls. Compound assignments read the
-   * current value through the already-resolved getter, so the receiver
-   * evaluates once.
-   */
-  #lowerSetterWrite(assign: AssignmentExpression, member: MemberExpression,
-      receiver: i32, receiverCt: ClassType, getter: WasmFunction,
-      getterVirtual: boolean): i32 {
-    let propName = accessKeyOf(this.func.model, member);
-    let isPrivate = propName.length > 0 && propName.sliceBytes(0, 1) == "#";
-    let isSelfPrivateHelper = isPrivate && member.object is ThisExpression;
-    if (!isSelfPrivateHelper && this.#cx().watchedFieldDirty) {
-      lowerActiveMutableInvariants(this.#cx());
-    }
-    var setterVirtual = false;
-    var vtInfoOpt: ClassCodegenInfo | null = null;
-    var setter: WasmFunction | null = null;
-    if (isPrivate) {
-      if (this.func.classType == null) {
-        this.#bail('private access outside class');
-      }
-      let lexicalCt = this.#lexicalClassOf(member, receiverCt);
-      setter = this.#resolvePrivateAccessor(
-          receiverCt, lexicalCt, 'set#' + propName);
-    } else {
-      var currClass: ClassType | null = receiverCt;
-      while (currClass != null && setter == null) {
-        var g: ClassType | null = currClass;
-        while (g != null && setter == null) {
-          let key = getClassMethodKey(
-              getClassKey(g), 'set#' + propName);
-          if (let (true, f) = this.wasm.classMethodMap.get(key)) {
-            setter = f;
-          }
-          g = g.genericSource;
-        }
-        currClass = currClass.superType;
-      }
-      if (let (true, info) = this.wasm.classInfos.get(getClassKey(receiverCt))) {
-        vtInfoOpt = info;
-        if (this.#cx().memberProvidedBySubclass(info, 'set#' + propName)) {
-          // A subclass overrides the setter: the write must dispatch.
-          if (this.#vtableSlotIndex(info, 'set#' + propName) < 0) {
-            this.#bail('overridden setter without vtable slot');
-          }
-          setterVirtual = true;
-        }
-      }
-    }
-    if (setter == null) {
-      this.#bail('setter not found');
-    }
-    if (setter.isStatic ||
-        (setter.typeParameters != null && setter.typeArguments == null) ||
-        setter.intrinsic != null) {
-      this.#bail('setter shape');
-    }
-    let sig = setter.signature;
-    if (sig.params.length != 2 || sig.returns.length != 0) {
-      this.#bail('setter shape');
-    }
-    let valueVt = sig.params[1];
-    this.#requireSupported(valueVt, 'setter param type');
-    var value = -1;
-    if (this.#storesRightSide(assign)) {
-      value = this.#lowerExpressionCtx(assign.value, valueVt);
-    } else {
-      let gsig = getter.signature;
-      if (gsig.returns.length != 1) {
-        this.#bail('getter shape');
-      }
-      let readFirst = this.#memberSiteStart(receiverCt, member, false);
-      let grecv = this.#conformReceiver(receiver, sig.params[0], 'setter receiver type');
-      var current = if (getterVirtual) {
-        this.#lowerVtableCall(grecv, vtInfoOpt as ClassCodegenInfo,
-            'get#' + propName, gsig, this.#oneArg(grecv), gsig.returns[0])
-      } else {
-        this.b.callFunc(this.b.addRef(new IrRefFunc(getter)),
-            this.#oneArg(grecv), gsig.returns[0])
-      };
-      current = this.#reassertNonNull(current, this.#exprValType(member));
-      this.#noteMemberSite(readFirst, member, receiverCt, false, receiver, -1, current);
-      value = this.#combineCompound(current, assign, member as Expression);
-    }
-    if (!isValSubtype(this.#valueType(value), valueVt)) {
-      this.#failConformance(value, valueVt, 'setter value type');
-    }
-    // The receiver is re-asserted here, after the value, so that the
-    // write's own instructions follow the value's as a field write's do.
-    let first = this.#memberSiteStart(receiverCt, member, true);
-    let recv = this.#conformReceiver(receiver, sig.params[0], 'setter receiver type');
-    let args = growable<i32>([recv, value]);
-    if (setterVirtual) {
-      this.#lowerVtableCall(recv, vtInfoOpt as ClassCodegenInfo,
-          'set#' + propName, sig, args, null);
-    } else {
-      this.b.callFunc(this.b.addRef(new IrRefFunc(setter)), args, null);
-    }
-    this.#noteMemberSite(first, member, receiverCt, true, receiver, value, value);
-    return value;
-  }
-
-  /**
-   * A write whose physical field is shadowed by an accessor somewhere
-   * between the receiver and a subclass: resolve the nearest default
-   * setter for the slot signature and dispatch through the vtable.
-   * Compound assignments read the current value through the get# slot.
-   */
-  #lowerVirtualSetterWrite(assign: AssignmentExpression,
-      member: MemberExpression, receiver: i32, receiverCt: ClassType,
-      propName: String): i32 {
-    var infoOpt: ClassCodegenInfo | null = null;
-    if (let (true, info) = this.wasm.classInfos.get(getClassKey(receiverCt))) {
-      infoOpt = info;
-    }
-    if (infoOpt == null) {
-      this.#bail('method receiver not discovered');
-    }
-    let info = infoOpt;
-    if (this.#vtableSlotIndex(info, 'set#' + propName) < 0) {
-      this.#bail('overridden field without setter slot');
-    }
-    var setter: WasmFunction | null = null;
-    var currClass: ClassType | null = receiverCt;
-    while (currClass != null && setter == null) {
-      var g: ClassType | null = currClass;
-      while (g != null && setter == null) {
-        let key = getClassMethodKey(
-            getClassKey(g), 'set#' + propName);
-        if (let (true, f) = this.wasm.classMethodMap.get(key)) {
-          setter = f;
-        }
-        g = g.genericSource;
-      }
-      currClass = currClass.superType;
-    }
-    if (setter == null) {
-      this.#bail('overridden field without setter slot');
-    }
-    let sig = setter.signature;
-    if (sig.params.length != 2 || sig.returns.length != 0) {
-      this.#bail('setter shape');
-    }
-    let valueVt = sig.params[1];
-    this.#requireSupported(valueVt, 'setter param type');
-    var value = -1;
-    if (this.#storesRightSide(assign)) {
-      value = this.#lowerExpressionCtx(assign.value, valueVt);
-    } else {
-      if (this.#vtableSlotIndex(info, 'get#' + propName) < 0) {
-        this.#bail('overridden field without getter slot');
-      }
-      var getterOpt: WasmFunction | null = null;
-      var gc: ClassType | null = receiverCt;
-      while (gc != null && getterOpt == null) {
-        let key = getClassMethodKey(
-            getClassKey(gc), 'get#' + propName);
-        if (let (true, g) = this.wasm.classMethodMap.get(key)) {
-          getterOpt = g;
-        }
-        gc = gc.superType;
-      }
-      if (getterOpt == null) {
-        this.#bail('overridden field without getter slot');
-      }
-      let gsig = getterOpt.signature;
-      if (gsig.returns.length != 1) {
-        this.#bail('getter shape');
-      }
-      let readFirst = this.#memberSiteStart(receiverCt, member, false);
-      let grecv = this.#conformReceiver(receiver, gsig.params[0],
-          'setter receiver type');
-      var current = this.#lowerVtableCall(grecv, info,
-          'get#' + propName, gsig, this.#oneArg(grecv), gsig.returns[0]);
-      current = this.#reassertNonNull(current, this.#exprValType(member));
-      this.#noteMemberSite(readFirst, member, receiverCt, false, receiver, -1, current);
-      value = this.#combineCompound(current, assign, member as Expression);
-    }
-    if (!isValSubtype(this.#valueType(value), valueVt)) {
-      this.#failConformance(value, valueVt, 'setter value type');
-    }
-    let first = this.#memberSiteStart(receiverCt, member, true);
-    let recv = this.#conformReceiver(receiver, sig.params[0], 'setter receiver type');
-    let args = growable<i32>([recv, value]);
-    this.#lowerVtableCall(recv, info, 'set#' + propName, sig, args, null);
-    this.#noteMemberSite(first, member, receiverCt, true, receiver, value, value);
-    return value;
   }
 
   /**
@@ -10932,7 +10854,8 @@ export final class FunctionLowerer {
     if (extCt == null) {
       return -1;
     }
-    let extTarget = this.#resolveMemberTarget(member, extCt);
+    let extTarget = this.#resolvePrivateOrExtensionTarget(
+        accessKeyOf(this.func.model, member), extCt, extCt);
     if (extTarget.fieldName != null || extTarget.vtSlot != null ||
         extTarget.getter == null) {
       this.#bail(what);
@@ -10984,12 +10907,9 @@ export final class FunctionLowerer {
     }
     let receiverCt = this.#receiverClass(receiver, member);
     let key = accessKeyOf(this.func.model, member);
-    let first = this.#siteStart(receiverCt, key, false);
     let takes = this.func.model.isFieldTake(member as Node) && this.#takesHere(member);
-    let result = this.#readClassMember(key, this.#lexicalClassOf(member, receiverCt),
+    return this.#readClassMember(key, this.#lexicalClassOf(member, receiverCt),
         receiver, receiverCt, this.#exprValType(member), takes);
-    this.#noteSite(first, member as Node, key, receiverCt, false, receiver, -1, result);
-    return result;
   }
 
   /**
@@ -10999,101 +10919,73 @@ export final class FunctionLowerer {
    */
   hostReadClassMember(access: Node, key: String, receiver: i32, ct: ClassType): i32 {
     let receiverCt = eraseTypeParameters(this.wasm, ct) as ClassType;
-    let first = this.#siteStart(receiverCt, key, false);
-    let result = this.#readClassMember(key, receiverCt, receiver, receiverCt, null, false);
-    this.#noteSite(first, access, key, receiverCt, false, receiver, -1, result);
-    return result;
+    return this.#readClassMember(key, receiverCt, receiver, receiverCt, null, false);
   }
 
   /**
-   * The id the next instruction gets, when an access of `member` on a
-   * value of `ct` is one a client's subclass could resolve differently
-   * and the body records it (`IrSources.members`); otherwise -1. The
-   * receiver, and the value a write stores, are made before it.
-   */
-  #memberSiteStart(ct: ClassType, member: MemberExpression, isWrite: boolean): i32 {
-    return this.#siteStart(ct, accessKeyOf(this.func.model, member), isWrite);
-  }
-
-  /** `#memberSiteStart` for the member `key`. */
-  #siteStart(ct: ClassType, key: String, isWrite: boolean): i32 {
-    let world = this.wasm.openWorld;
-    if (world == null || this.b.body.sources == null) {
-      return -1;
-    }
-    if (!world.isOpenMember(ct, key, isWrite)) {
-      return -1;
-    }
-    return this.b.body.instCount();
-  }
-
-  /**
-   * Records the access that `#memberSiteStart` returned `first` for,
-   * whose instructions are the ones made since.
-   */
-  #noteMemberSite(first: i32, member: MemberExpression, ct: ClassType,
-      isWrite: boolean, receiver: i32, value: i32, result: i32): void {
-    this.#noteSite(first, member as Node, accessKeyOf(this.func.model, member), ct,
-        isWrite, receiver, value, result);
-  }
-
-  /** `#noteMemberSite` for an access of the member `key`. */
-  #noteSite(first: i32, access: Node, key: String, ct: ClassType,
-      isWrite: boolean, receiver: i32, value: i32, result: i32): void {
-    if (first < 0) {
-      return;
-    }
-    let sources = this.b.body.sources as IrSources;
-    sources.members.push(new IrMemberSite(access, key, ct, isWrite, receiver,
-        value, result, first, this.b.body.instCount() - 1));
-  }
-
-  /**
-   * A read of the member `key` of `receiver`, a value of `receiverCt`,
-   * resolved against the classes of the compile: a field read, a direct
-   * call of a getter, or a call through the vtable when a subclass
-   * overrides it. `lexicalCt` is the class a `#` member is looked up in.
-   * The result is re-asserted to `want` when given, and `takes` moves an
+   * A read of the member `key` of `receiver`, a value of `receiverCt`.
+   * Private and extension reads lower directly; public class reads emit
+   * `open_member_get` for `runConcretize` to expand once subclasses are
+   * known. `lexicalCt` is the class a `#` member is looked up in. The
+   * result is re-asserted to `want` when given, and `takes` moves an
    * owner field out (ownership.md §Affine fields).
    */
   #readClassMember(key: String, lexicalCt: ClassType, receiver: i32,
       receiverCt: ClassType, want: ValType | null, takes: boolean): i32 {
-    let target = this.#resolveMemberTargetByKey(key, receiverCt, lexicalCt);
+    let isPrivate = key.length > 0 && key.sliceBytes(0, 1) == "#";
+    if (!isPrivate && !receiverCt.isExtension) {
+      let classInfo = if (let (true, info) = this.wasm.classInfos.get(getClassKey(receiverCt))) {
+        info
+      } else {
+        null
+      };
+      if (classInfo == null) {
+        this.#bail('receiver class not discovered');
+      }
+      let {structType} = classInfo;
+      let receiverVt = this.#valueType(receiver);
+      if (!isValSubtype(receiverVt, new ValTypeRefNull(structType) as ValType)) {
+        this.#bail('member receiver struct mismatch');
+      }
+      let hasField = structType.fieldIndexByName(key) >= 0;
+      var rawVt: ValType | null = null;
+      if (hasField && !accessorRedefinedIn(this.wasm, receiverCt, key, 'get#' + key)) {
+        rawVt = this.#fieldValType(structType, key);
+      } else {
+        let getter = resolveClassMethodIn(this.wasm, receiverCt, 'get#' + key);
+        if (getter == null) {
+          this.#bail(`member not found: ${key} on ${receiverCt.name}`);
+        }
+        if (getter.isStatic) {
+          this.#bail('static member');
+        }
+        let sig = getter.signature;
+        if (sig.returns.length != 1) {
+          this.#bail('getter shape');
+        }
+        rawVt = sig.returns[0];
+      }
+      let read = this.b.emit(
+        IrOp.open_member_get,
+        rawVt,
+        receiver,
+        this.b.addRef(new IrRefOpenMember(receiverCt, key, takes)),
+      );
+      return this.#reassertWanted(read, want);
+    }
+    let target = this.#resolvePrivateOrExtensionTarget(key, receiverCt, lexicalCt);
     let receiverVt = this.#valueType(receiver);
-    // The receiver value must actually be (a subtype of) the struct the
-    // member resolved against — mismatched specialization keys (e.g.
-    // intrinsic array classes) would otherwise emit invalid struct.gets.
-    // Extension receivers are exempt: their getters take the onType
-    // value, checked at the call below.
     if (!receiverCt.isExtension &&
         !isValSubtype(receiverVt,
         new ValTypeRefNull(target.owner) as ValType)) {
       this.#bail('member receiver struct mismatch');
     }
-    let {vtSlot} = target;
-    if (vtSlot != null) {
-      let vgetter = target.getter as WasmFunction;
-      let vsig = vgetter.signature;
-      if (vsig.returns.length != 1) {
-        this.#bail('getter shape');
-      }
-      let recv = this.#conformReceiver(receiver, vsig.params[0],
-          'member receiver type');
-      let vresult = this.#lowerVtableCall(recv,
-          target.vtInfo as ClassCodegenInfo, vtSlot,
-          vsig, this.#oneArg(recv), vsig.returns[0]);
-      return this.#reassertWanted(vresult, want);
-    }
     if (target.fieldName != null) {
       let fieldName = target.fieldName as String;
       let fieldRef = this.b.addRef(new IrRefField(target.owner, fieldName));
-      // The struct.get result carries the field's STORAGE type; the
-      // member's checked type may be narrower (non-null).
       let fieldVt = this.#fieldValType(target.owner, fieldName);
       let read = this.b.emit(IrOp.struct_get, fieldVt, receiver, fieldRef);
       if (takes) {
-        // A take: the owner moves out and the field is left null, which
-        // the release glue skips (ownership.md §Affine fields).
         let nullValue = this.b.emit(IrOp.ref_null, fieldVt, -1, -1);
         let pairIdx = this.b.pushExtra(this.#twoValues(receiver, nullValue));
         this.b.emitVoid(IrOp.struct_set, pairIdx, fieldRef);
@@ -11108,8 +11000,6 @@ export final class FunctionLowerer {
     let recv = this.#conformReceiver(receiver, sig.params[0], 'member receiver type');
     let getterRef = this.b.addRef(new IrRefFunc(getter));
     let call = this.b.callFunc(getterRef, this.#oneArg(recv), sig.returns[0]);
-    // Getter signatures return the field's (nullable) storage type; the
-    // member's checked type may be non-null.
     return this.#reassertWanted(call, want);
   }
 
@@ -11771,15 +11661,8 @@ export final class FunctionLowerer {
     // follows the static type of the receiver, as the language
     // reference specifies. Without this the call tried to dispatch and
     // hit the missing slot as an internal error.
-    var isVirtual = false;
     let receiverIsExact = this.#cx().exactValues.has(receiver);
-    if (!isPrivate && !ct.isExtension && !receiverIsExact &&
-        this.#cx().memberProvidedBySubclass(classInfo, slotName)) {
-      if (this.#vtableSlotIndex(classInfo, slotName) < 0) {
-        this.#bail('overridden method without vtable slot');
-      }
-      isVirtual = true;
-    }
+    let isDirectOnly = isPrivate || ct.isExtension || receiverIsExact;
     let sig = method.signature;
     if (sig.returns.length > 1 && multiOut == null) {
       this.#bail('method multi-value return');
@@ -11805,32 +11688,37 @@ export final class FunctionLowerer {
     // call reaches the method through its vtable slot, which keeps the
     // record signature.
     let explosion = method.explosion;
-    if (!isVirtual && defaults == null && explosion != null &&
+    if (defaults == null && explosion != null &&
         explosion.forwarder === method &&
         (this.#passesUnpackedArg(call.args, explosion) ||
          this.#wantsResultFields(call, explosion))) {
-      let core = explosion.core;
-      let coreArgs = growable<i32>([
-        this.#conformToSlot(receiver, core.signature.params[0],
-            'method receiver type'),
-      ]);
-      for (let value in this.#lowerExplodedArgs(call.args, explosion, 1)) {
-        coreArgs.push(value);
+      if (!isDirectOnly && this.b.recorder != null) {
+        throw new TemplateAbandon('exploded method');
       }
-      let explodedResult = explosion.result;
-      if (explodedResult != null) {
-        return this.#callForFields(core, coreArgs, explodedResult);
+      if (isDirectOnly || !memberProvidedIn(this.wasm, classInfo, slotName)) {
+        let core = explosion.core;
+        let coreArgs = growable<i32>([
+          this.#conformToSlot(receiver, core.signature.params[0],
+              'method receiver type'),
+        ]);
+        for (let value in this.#lowerExplodedArgs(call.args, explosion, 1)) {
+          coreArgs.push(value);
+        }
+        let explodedResult = explosion.result;
+        if (explodedResult != null) {
+          return this.#callForFields(core, coreArgs, explodedResult);
+        }
+        let coreReturns = core.signature.returns;
+        if (coreReturns.length > 1) {
+          let outs = multiOut as GrowableArray<i32>;
+          let projs = this.b.callFuncMulti(this.b.addRef(new IrRefFunc(core)),
+              coreArgs, coreReturns);
+          this.#pushMultiResults(call, projs, outs);
+          return projs[0];
+        }
+        return this.b.callFunc(this.b.addRef(new IrRefFunc(core)), coreArgs,
+            if (coreReturns.length == 1) coreReturns[0] else null);
       }
-      let coreReturns = core.signature.returns;
-      if (coreReturns.length > 1) {
-        let outs = multiOut as GrowableArray<i32>;
-        let projs = this.b.callFuncMulti(this.b.addRef(new IrRefFunc(core)),
-            coreArgs, coreReturns);
-        this.#pushMultiResults(call, projs, outs);
-        return projs[0];
-      }
-      return this.b.callFunc(this.b.addRef(new IrRefFunc(core)), coreArgs,
-          if (coreReturns.length == 1) coreReturns[0] else null);
     }
     let args = growable<i32>([receiver]);
     var sIdx = 1;
@@ -11851,21 +11739,19 @@ export final class FunctionLowerer {
       value = this.#conformToSlot(value, paramVt, 'method argument type');
       args.push(value);
     }
-    // In a compile of libraries, whether the call dispatches is a fact
-    // about this compile's subclasses: from here to the call's last
-    // instruction is what another program can lower differently. A
-    // receiver whose class is known exactly dispatches in no program.
-    let first = if (receiverIsExact) -1 else this.#cx().callSiteStart(ct, propName);
     if (sig.returns.length > 1) {
       for (let r in sig.returns) {
         this.#requireSupported(r, 'method result type');
       }
-      let projs = if (isVirtual) {
-        this.#cx().lowerVtableCallMulti(receiver, classInfo, slotName, sig, args)
-      } else {
+      let projs = if (isDirectOnly) {
         this.b.callFuncMulti(this.b.addRef(new IrRefFunc(method)), args, sig.returns)
+      } else {
+        this.b.openMethodCallMulti(
+          this.b.addRef(new IrRefOpenMethod(ct, propName, slotName, call as Node, null, null)),
+          args,
+          sig.returns,
+        )
       };
-      this.#cx().noteCallSite(first, call, propName, method, ct, args, projs);
       let outs = multiOut as GrowableArray<i32>;
       this.#pushMultiResults(call, projs, outs);
       return projs[0];
@@ -11875,7 +11761,7 @@ export final class FunctionLowerer {
       this.#requireSupported(resultType, 'method result type');
     }
     let mutInfo = this.#cx().classMutationInfo;
-    let wrapPrivateThrow = isSelfPrivateHelper && !isVirtual &&
+    let wrapPrivateThrow = isSelfPrivateHelper &&
         this.#cx().tryCatchDepth == 0 && !this.wasm.isVerifyOnly &&
         this.wasm.exceptionTag != null &&
         hasActiveRuntimeMutableInvariants(this.#cx()) &&
@@ -11908,10 +11794,14 @@ export final class FunctionLowerer {
       this.b.switchTo(joinB);
       this.#cx().reachable = true;
       result = joinParam;
-    } else if (isVirtual) {
-      result = this.#lowerVtableCall(receiver, classInfo, slotName, sig, args, resultType);
-    } else {
+    } else if (isDirectOnly) {
       result = this.b.callFunc(this.b.addRef(new IrRefFunc(method)), args, resultType);
+    } else {
+      result = this.b.openMethodCall(
+        this.b.addRef(new IrRefOpenMethod(ct, propName, slotName, call as Node, null, null)),
+        args,
+        resultType,
+      );
     }
     if (isSelfPrivateHelper && mutInfo != null && mutInfo.mutatesWatchedField(propName)) {
       this.#cx().watchedFieldDirty = true;
@@ -11927,8 +11817,6 @@ export final class FunctionLowerer {
         }
       }
     }
-    let results = if (resultType != null) growable<i32>([result]) else new GrowableArray<i32>();
-    this.#cx().noteCallSite(first, call, propName, method, ct, args, results);
     return result;
   }
 
@@ -12575,10 +12463,6 @@ export final class FunctionLowerer {
     return eraseTypeParameters(this.wasm, selfResolved) as ClassType;
   }
 
-  #vtableSlotIndex(classInfo: ClassCodegenInfo, slotName: String): i32 {
-    return this.#cx().vtableSlotIndex(classInfo, slotName);
-  }
-
   #lowerVtableCall(receiver: i32, classInfo: ClassCodegenInfo,
       slotName: String, sig: WasmSignature, args: GrowableArray<i32>,
       resultType: ValType | null): i32 {
@@ -12587,19 +12471,10 @@ export final class FunctionLowerer {
   }
 
   /**
-   * Resolves a member read against the receiver's class: either a
-   * physical field (fieldName set) or a non-overridden getter function.
+   * Resolves a `#` private member or extension-class getter against `ct`
+   * (never virtual, never depends on subclasses).
    */
-  #resolveMemberTarget(member: MemberExpression, ct: ClassType): MemberTarget {
-    return this.#resolveMemberTargetByKey(accessKeyOf(this.func.model, member), ct,
-        this.#lexicalClassOf(member, ct));
-  }
-
-  /**
-   * `#resolveMemberTarget` for the member `propName` of `ct`, where a `#`
-   * member is looked up in `lexicalCt`.
-   */
-  #resolveMemberTargetByKey(propName: String, ct: ClassType,
+  #resolvePrivateOrExtensionTarget(propName: String, ct: ClassType,
       lexicalCt: ClassType): MemberTarget {
     let cKey = getClassKey(ct);
     let classInfo = if (let (true, info) = this.wasm.classInfos.get(cKey)) info else null;
@@ -12607,148 +12482,28 @@ export final class FunctionLowerer {
       this.#bail('receiver class not discovered');
     }
     let {structType} = classInfo;
-    var lookupName = propName;
     if (propName.length > 0 && propName.sliceBytes(0, 1) == "#") {
       if (this.func.classType == null) {
         this.#bail('private access outside class');
       }
       let resolved = this.#privateLookupName(structType, lexicalCt, propName);
-      if (resolved != null) {
-        lookupName = resolved;
-      } else {
-        // No physical field: a private ACCESSOR. Resolve the getter
-        // LEXICALLY (never against the receiver chain — copied-down
-        // method bodies are lowered with the subclass as receiver
-        // class, and a subclass's shadowing private accessor must not
-        // win): mixin scope key first, then the lexical class and its
-        // generic sources.
-        let privGetter = this.#resolvePrivateAccessor(ct, lexicalCt, 'get#' + propName);
-        if (privGetter != null) {
-          return new MemberTarget(structType, null, privGetter);
-        }
-        // Never fall through to the receiver-chain getter walk below:
-        // it could bind a subclass's shadowing private accessor.
-        this.#bail('private member not found');
+      if (resolved != null && structType.fieldIndexByName(resolved) >= 0) {
+        return new MemberTarget(structType, resolved, null);
       }
-    }
-
-    // Physical field with the property's name? (Memoized on the
-    // struct: this runs once per member access.) A direct read is only
-    // sound when no class between the receiver and the field's declarer
-    // redefined the accessor (a subclass shadowing an inherited field
-    // with a getter leaves the parent's physical field in the struct),
-    // and no transitive subclass overrides it either. Private access
-    // is never virtual, so those checks only apply to public members.
-    let isPrivate = propName.length > 0 && propName.sliceBytes(0, 1) == "#";
-    let hasField = structType.fieldIndexByName(lookupName) >= 0;
-    if (hasField && isPrivate) {
-      return new MemberTarget(structType, lookupName, null);
-    }
-    if (hasField && !this.#accessorRedefined(ct, propName, 'get#' + propName)) {
-      if (this.#cx().accessorOverriddenBySubclass(
-              classInfo, 'get#' + propName, lookupName)) {
-        // A subclass overrides the accessor: the read must dispatch.
-        // The slot signature is the DEFAULT getter registered by the
-        // declaring class (present whenever the slot is).
-        return this.#virtualGetterTarget(
-            structType, classInfo, ct, propName);
+      let privGetter = this.#resolvePrivateAccessor(ct, lexicalCt, 'get#' + propName);
+      if (privGetter != null) {
+        return new MemberTarget(structType, null, privGetter);
       }
-      return new MemberTarget(structType, lookupName, null);
+      this.#bail('private member not found');
     }
-
-    // Getter?
-    getClassMethodKey(cKey, 'get#' + propName);
-    var getter: WasmFunction | null = null;
-    var currClass: ClassType | null = ct;
-    while (currClass != null && getter == null) {
-      let key = getClassMethodKey(getClassKey(currClass), 'get#' + propName);
-      if (let (true, g) = this.wasm.classMethodMap.get(key)) {
-        getter = g;
-      }
-      currClass = currClass.superType;
-    }
+    let getter = resolveClassMethodIn(this.wasm, ct, 'get#' + propName);
     if (getter == null) {
       this.#bail(`member not found: ${propName} on ${ct.name}`);
     }
     if (getter.isStatic) {
       this.#bail('static member');
     }
-    if (!isPrivate && this.#cx().memberProvidedBySubclass(classInfo, 'get#' + propName)) {
-      let target = new MemberTarget(structType, null, getter);
-      if (this.#vtableSlotIndex(classInfo, 'get#' + propName) < 0) {
-        this.#bail('overridden getter without vtable slot');
-      }
-      target.vtSlot = 'get#' + propName;
-      target.vtInfo = classInfo;
-      return target;
-    }
     return new MemberTarget(structType, null, getter);
-  }
-
-  /**
-   * A virtual-getter member target: resolves the slot's signature
-   * from the nearest registered getter and marks the target for
-   * vtable dispatch.
-   */
-  #virtualGetterTarget(structType: WasmStruct, classInfo: ClassCodegenInfo,
-      ct: ClassType, propName: String): MemberTarget {
-    var getter: WasmFunction | null = null;
-    var currClass: ClassType | null = ct;
-    while (currClass != null && getter == null) {
-      let key = getClassMethodKey(
-          getClassKey(currClass), 'get#' + propName);
-      if (let (true, g) = this.wasm.classMethodMap.get(key)) {
-        getter = g;
-      }
-      currClass = currClass.superType;
-    }
-    if (getter == null) {
-      this.#bail('overridden field without getter slot');
-    }
-    if (this.#vtableSlotIndex(classInfo, 'get#' + propName) < 0) {
-      this.#bail('overridden field without vtable slot');
-    }
-    let target = new MemberTarget(structType, null, getter);
-    target.vtSlot = 'get#' + propName;
-    target.vtInfo = classInfo;
-    return target;
-  }
-
-  /**
-   * True when a class between the receiver and the property's declaring
-   * class redefines the accessor: the field-declaring class provides the
-   * DEFAULT accessor, and if the nearest definition walking up from the
-   * receiver differs, physical field access is wrong (mirrors the
-   * streaming generator's hasOverride computation).
-   */
-  #accessorRedefined(ct: ClassType, propName: String, accessorName: String): boolean {
-    var fieldDeclaringClass = ct;
-    var curr: ClassType | null = ct;
-    while (curr != null) {
-      let c = curr;
-      if (c.members.has(propName) && c.members[propName] is FieldInfo) {
-        fieldDeclaringClass = c;
-      }
-      curr = c.superType;
-    }
-    let defKey = getClassMethodKey(getClassKey(fieldDeclaringClass), accessorName);
-    let defaultAccessor = if (let (true, d) = this.wasm.classMethodMap.get(defKey)) d else null;
-    var resolved: WasmFunction | null = null;
-    var currClass: ClassType | null = ct;
-    while (currClass != null && resolved == null) {
-      let key = getClassMethodKey(
-          getClassKey(currClass), accessorName);
-      if (let (true, r) = this.wasm.classMethodMap.get(key)) {
-        resolved = r;
-      }
-      currClass = currClass.superType;
-    }
-    if (resolved == null || defaultAccessor == null || resolved == defaultAccessor) {
-      return false;
-    }
-    let resolvedSynth = synthesizedAccessorField(resolved, accessorName);
-    let defaultSynth = synthesizedAccessorField(defaultAccessor, accessorName);
-    return !(resolvedSynth != null && defaultSynth != null && resolvedSynth == defaultSynth);
   }
 
   /**
@@ -13128,10 +12883,6 @@ export final class FunctionLowerer {
 
   #coerceTo(value: i32, target: ValType): i32 {
     return this.#cx().coerceTo(value, target);
-  }
-
-  #resolveDevirtualizedMethod(ct: ClassType, methName: String): WasmFunction | null {
-    return this.#cx().resolveDevirtualizedMethod(ct, methName);
   }
 
   /** Enum member constants (see the streaming generator's enum
