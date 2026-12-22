@@ -3,8 +3,13 @@
  */
 
 import { awaitPacked, cancelPacked } from 'zena:wasi';
-import { Mark, TimeSpan } from './monotonic.zena';
+import { now as wallClockNow } from 'wasi:clocks/system-clock';
+import { Date, DateTime, Time } from './civil.zena';
 import { Duration } from './duration.zena';
+import { Instant } from './instant.zena';
+import { Mark, TimeSpan } from './monotonic.zena';
+import { FixedTimeZone, TimeZone } from './timezone.zena';
+import { ZonedDateTime } from './zoned.zena';
 
 export * from './core-time.zena';
 
@@ -44,4 +49,30 @@ async function sleepFor(d: TimeSpan): Future<void> {
 export function monotonic(): Mark {
   let ns = monotonicNow() as i64;
   return ns as Mark;
+}
+
+/** Current exact UTC `Instant` from `wasi:clocks/system-clock@0.3.0`. */
+export function now(): Instant {
+  let at = wallClockNow();
+  return Instant.fromEpochSeconds(at.seconds, at.nanoseconds as i32);
+}
+
+/** Current `ZonedDateTime` in `tz` (defaults to `FixedTimeZone.UTC`). */
+export function nowZonedDateTime(tz: TimeZone = FixedTimeZone.UTC): ZonedDateTime {
+  return ZonedDateTime.fromInstant(now(), tz);
+}
+
+/** Current civil `DateTime` in `tz` (defaults to `FixedTimeZone.UTC`). */
+export function nowDateTime(tz: TimeZone = FixedTimeZone.UTC): DateTime {
+  return nowZonedDateTime(tz).toDateTime();
+}
+
+/** Current civil `Date` in `tz` (defaults to `FixedTimeZone.UTC`). */
+export function nowDate(tz: TimeZone = FixedTimeZone.UTC): Date {
+  return nowZonedDateTime(tz).toDate();
+}
+
+/** Current civil `Time` in `tz` (defaults to `FixedTimeZone.UTC`). */
+export function nowTime(tz: TimeZone = FixedTimeZone.UTC): Time {
+  return nowZonedDateTime(tz).toTime();
 }

@@ -1,0 +1,385 @@
+/**
+ * `ZonedDateTime`: an exact `Instant` paired with a `TimeZone` (and cached UTC
+ * offset), supporting DST-aware calendar arithmetic, disambiguation, and
+ * RFC 9557 serialization (`2026-12-22T14:30:00-05:00[America/New_York]`).
+ */
+
+import { BigInt } from 'zena:bigint';
+import { StringBuilder } from 'zena:core';
+import { div } from 'zena:math';
+import {
+  Date, DateTime, DateTimePatch, MonthDay, Time, TimeRoundOptions, YearMonth,
+} from './civil.zena';
+import { Duration } from './duration.zena';
+import { Instant } from './instant.zena';
+import {
+  NS_PER_SECOND,
+  appendIsoDate, appendIsoTime, civilFromDays, floorDivI64,
+} from './iso.zena';
+import { TimeSpan } from './monotonic.zena';
+import { formatOffsetSeconds } from './offset.zena';
+import {
+  DateTimeUnit, DayOfMonth, DayOfWeek, DayOfYear, Disambiguation, Hour,
+  IsoYear, Microsecond, Millisecond, Minute, Month, Nanosecond,
+  OffsetDisambiguation, Overflow, OverflowOptions, RoundingMode, Second,
+  TimeError, TimeUnit,
+} from './options.zena';
+import { parseZonedParts } from './parse.zena';
+import { normalizeSecNanos } from './rounding.zena';
+import {
+  FixedTimeZone, TimeZone, resolveWallDateTime, wallDateTimeToInstant,
+} from './timezone.zena';
+
+/** Options for `ZonedDateTime.with(...)`. */
+export type ZonedOptions = {
+  overflow?: Overflow,
+  disambiguation?: Disambiguation,
+  offset?: OffsetDisambiguation,
+};
+
+/** Options for `ZonedDateTime.until(...)` and `ZonedDateTime.since(...)`. */
+export type ZonedDifferenceOptions = {
+  largestUnit?: DateTimeUnit,
+  smallestUnit?: TimeUnit,
+  roundingIncrement?: i32,
+  roundingMode?: RoundingMode,
+};
+
+function instantToWallDateTime(instant: Instant, offsetNanos: i64) {
+  let offSecs = div(offsetNanos, NS_PER_SECOND);
+  let offSubNanos = offsetNanos - offSecs * NS_PER_SECOND;
+  let (localSecs, localSubNanos) = normalizeSecNanos(
+    instant.epochSeconds + offSecs,
+    (instant.subsecondNanoseconds as i64) + offSubNanos
+  );
+  let days = floorDivI64(localSecs, 86400 as i64);
+  let secOfDay = localSecs - days * (86400 as i64);
+  let (y, m, d) = civilFromDays(days);
+  let h = div(secOfDay, 3600 as i64) as i32;
+  let remH = (secOfDay - (h as i64) * (3600 as i64)) as i32;
+  let min = div(remH, 60);
+  let s = remH - min * 60;
+  let ms = div(localSubNanos, 1000000);
+  let remMs = localSubNanos - ms * 1000000;
+  let us = div(remMs, 1000);
+  let ns = remMs - us * 1000;
+  return new DateTime(y, m, d, h, min, s, ms, us, ns);
+}
+
+/**
+ * An exact point in time with an associated `TimeZone`, providing both exact
+ * epoch properties and wall-clock calendar/time properties.
+ */
+export final class ZonedDateTime implements Hashable, Stringable {
+  #instant: Instant;
+  #timeZone: TimeZone;
+  #offsetNanos: i64;
+
+  new #raw(this.#instant, this.#timeZone, this.#offsetNanos);
+
+  /** Constructs a `ZonedDateTime` from an `Instant` and a `TimeZone`. */
+  static fromInstant(instant: Instant, timeZone: TimeZone): ZonedDateTime {
+    return new ZonedDateTime.#raw(instant, timeZone, timeZone.offsetNanosAt(instant));
+  }
+
+  /** Constructs a `ZonedDateTime` from a civil `DateTime` and `TimeZone`. */
+  static fromDateTime(
+    dt: DateTime,
+    timeZone: TimeZone,
+    disambiguation: Disambiguation = Disambiguation.Compatible
+  ): ZonedDateTime {
+    let inst = resolveWallDateTime(timeZone, dt, disambiguation);
+    return ZonedDateTime.fromInstant(inst, timeZone);
+  }
+
+  /**
+   * Parses an RFC 9557 zoned date-time string (requiring a bracketed time zone
+   * annotation, for example `2026-12-22T14:30:00-05:00[-05:00]` or
+   * `2026-12-22T14:30:00Z[UTC]`).
+   *
+   * Built-in `UTC` and fixed numeric offsets resolve automatically; pass
+   * `resolveZone` to resolve IANA zone names.
+   */
+  static parse(
+    text: String,
+    resolveZone: ((id: String) => TimeZone | null) | null = null,
+    offsetMode: OffsetDisambiguation = OffsetDisambiguation.Reject,
+    disambiguation: Disambiguation = Disambiguation.Compatible
+  ): ZonedDateTime | null {
+    let (ok, dateBits, timeNanos, hasZ, hasOffset, offsetNanos, tzId) = parseZonedParts(text);
+    if (!ok || tzId == null) return null;
+
+    var tz: TimeZone | null = FixedTimeZone.parse(tzId);
+    if (tz == null && resolveZone != null) {
+      tz = resolveZone(tzId);
+    }
+    if (tz == null) return null;
+
+    let dt = DateTime.from({
+      year: dateBits >> 9,
+      month: (dateBits >> 5) & 0xF,
+      day: dateBits & 0x1F,
+      hour: (div(timeNanos, 3600000000000 as i64)) as i32,
+      minute: ((div(timeNanos, 60000000000 as i64)) % (60 as i64)) as i32,
+      second: ((div(timeNanos, NS_PER_SECOND)) % (60 as i64)) as i32,
+      millisecond: ((div(timeNanos, 1000000 as i64)) % (1000 as i64)) as i32,
+      microsecond: ((div(timeNanos, 1000 as i64)) % (1000 as i64)) as i32,
+      nanosecond: (timeNanos % (1000 as i64)) as i32,
+    });
+
+    try {
+      if (hasZ) {
+        let inst = wallDateTimeToInstant(dt, 0 as i64);
+        return ZonedDateTime.fromInstant(inst, tz);
+      }
+      if (!hasOffset || offsetMode == OffsetDisambiguation.Ignore) {
+        return ZonedDateTime.fromDateTime(dt, tz, disambiguation);
+      }
+      let candidate = wallDateTimeToInstant(dt, offsetNanos);
+      if (offsetMode == OffsetDisambiguation.Use) {
+        return ZonedDateTime.fromInstant(candidate, tz);
+      }
+      let actualOffset = tz.offsetNanosAt(candidate);
+      if (actualOffset == offsetNanos) {
+        return ZonedDateTime.fromInstant(candidate, tz);
+      }
+      if (offsetMode == OffsetDisambiguation.Prefer) {
+        return ZonedDateTime.fromDateTime(dt, tz, disambiguation);
+      }
+      // OffsetDisambiguation.Reject
+      return null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** Parses an RFC 9557 zoned date-time string, throwing `TimeError` if invalid. */
+  static from(
+    text: String,
+    resolveZone: ((id: String) => TimeZone | null) | null = null,
+    offsetMode: OffsetDisambiguation = OffsetDisambiguation.Reject,
+    disambiguation: Disambiguation = Disambiguation.Compatible
+  ): ZonedDateTime {
+    let parsed = ZonedDateTime.parse(text, resolveZone, offsetMode, disambiguation);
+    if (parsed == null) {
+      throw new TimeError(`Invalid RFC 9557 ZonedDateTime: ${text}`);
+    }
+    return parsed;
+  }
+
+  // Exact-time properties
+  instant: Instant { get { return this.#instant; } }
+  timeZone: TimeZone { get { return this.#timeZone; } }
+  timeZoneId: String { get { return this.#timeZone.id; } }
+  offsetNanoseconds: i64 { get { return this.#offsetNanos; } }
+  offset: String { get { return formatOffsetSeconds(div(this.#offsetNanos, NS_PER_SECOND) as i32); } }
+  epochSeconds: i64 { get { return this.#instant.epochSeconds; } }
+  epochMilliseconds: i64 { get { return this.#instant.epochMilliseconds; } }
+  subsecondNanoseconds: i32 { get { return this.#instant.subsecondNanoseconds; } }
+
+  epochNanoseconds(): BigInt {
+    return this.#instant.epochNanoseconds();
+  }
+
+  // Wall-clock civil properties
+  toDateTime(): DateTime {
+    return instantToWallDateTime(this.#instant, this.#offsetNanos);
+  }
+
+  toDate(): Date { return this.toDateTime().toDate(); }
+  toTime(): Time { return this.toDateTime().toTime(); }
+  toYearMonth(): YearMonth { return this.toDateTime().toYearMonth(); }
+  toMonthDay(): MonthDay { return this.toDateTime().toMonthDay(); }
+  toInstant(): Instant { return this.#instant; }
+
+  year: IsoYear { get { return this.toDateTime().year; } }
+  month: Month { get { return this.toDateTime().month; } }
+  day: DayOfMonth { get { return this.toDateTime().day; } }
+  hour: Hour { get { return this.toDateTime().hour; } }
+  minute: Minute { get { return this.toDateTime().minute; } }
+  second: Second { get { return this.toDateTime().second; } }
+  millisecond: Millisecond { get { return this.toDateTime().millisecond; } }
+  microsecond: Microsecond { get { return this.toDateTime().microsecond; } }
+  nanosecond: Nanosecond { get { return this.toDateTime().nanosecond; } }
+  dayOfWeek: DayOfWeek { get { return this.toDateTime().dayOfWeek; } }
+  dayOfYear: DayOfYear { get { return this.toDateTime().dayOfYear; } }
+  weekOfYear: i32 { get { return this.toDateTime().weekOfYear; } }
+  yearOfWeek: i32 { get { return this.toDateTime().yearOfWeek; } }
+  daysInMonth: i32 { get { return this.toDateTime().daysInMonth; } }
+  daysInYear: i32 { get { return this.toDateTime().daysInYear; } }
+  inLeapYear: boolean { get { return this.toDateTime().inLeapYear; } }
+
+  /** The first instant of this calendar day in this time zone (normally `00:00:00`). */
+  startOfDay(): ZonedDateTime {
+    let midnight = this.toDate().toDateTime();
+    return ZonedDateTime.fromDateTime(midnight, this.#timeZone, Disambiguation.Compatible);
+  }
+
+  /** Exact length of this calendar day in hours (`24.0` normally, `23.0` or `25.0` across DST). */
+  hoursInDay: f64 {
+    get {
+      let today = this.toDate();
+      let start = ZonedDateTime.fromDateTime(today.toDateTime(), this.#timeZone, Disambiguation.Compatible);
+      let nextDay = today.add(new Duration(0, 0, 0, 1));
+      let end = ZonedDateTime.fromDateTime(nextDay.toDateTime(), this.#timeZone, Disambiguation.Compatible);
+      let diffSecs = (end.#instant.epochSeconds - start.#instant.epochSeconds) as f64;
+      let diffNanos = (end.#instant.subsecondNanoseconds - start.#instant.subsecondNanoseconds) as f64;
+      return (diffSecs + diffNanos / 1000000000.0) / 3600.0;
+    }
+  }
+
+  /** Returns the same exact instant viewed in `timeZone`. */
+  withTimeZone(timeZone: TimeZone): ZonedDateTime {
+    return ZonedDateTime.fromInstant(this.#instant, timeZone);
+  }
+
+  /** Returns a copy with the wall-clock time replaced by `time` (or start of day if `null`). */
+  withTime(time: Time | null = null, disambiguation: Disambiguation = Disambiguation.Compatible): ZonedDateTime {
+    if (time == null) {
+      return this.startOfDay();
+    }
+    return ZonedDateTime.fromDateTime(this.toDate().toDateTime(time), this.#timeZone, disambiguation);
+  }
+
+  /** Returns a copy with the wall-clock date replaced by `date`. */
+  withDate(date: Date, disambiguation: Disambiguation = Disambiguation.Compatible): ZonedDateTime {
+    return ZonedDateTime.fromDateTime(date.toDateTime(this.toTime()), this.#timeZone, disambiguation);
+  }
+
+  /** Returns a copy with specified civil fields replaced. */
+  with(fields: DateTimePatch, options: ZonedOptions | null = null): ZonedDateTime {
+    let ov = if (options == null) Overflow.Constrain else options.overflow ?? Overflow.Constrain;
+    let dis = if (options == null) Disambiguation.Compatible else options.disambiguation ?? Disambiguation.Compatible;
+    let newDt = this.toDateTime().with(fields, { overflow: ov });
+    return ZonedDateTime.fromDateTime(newDt, this.#timeZone, dis);
+  }
+
+  /**
+   * Adds `duration` per Temporal's `AddZonedDateTime`:
+   * 1. Add calendar fields (`years`, `months`, `weeks`, `days`) in wall-clock time and disambiguate.
+   * 2. Add exact time fields (`hours`..`nanoseconds`) to the resulting `Instant`.
+   */
+  add(duration: Duration, options: OverflowOptions | null = null): ZonedDateTime {
+    var baseInstant = this.#instant;
+    if (duration.hasDateFields) {
+      let calOnly = new Duration(duration.years, duration.months, duration.weeks, duration.days);
+      let newWall = this.toDateTime().add(calOnly, options);
+      baseInstant = resolveWallDateTime(this.#timeZone, newWall, Disambiguation.Compatible);
+    }
+    let timeOnly = new Duration(
+      0, 0, 0, 0,
+      duration.hours, duration.minutes, duration.seconds,
+      duration.milliseconds, duration.microseconds, duration.nanoseconds
+    );
+    let finalInstant = baseInstant.add(timeOnly);
+    return ZonedDateTime.fromInstant(finalInstant, this.#timeZone);
+  }
+
+  operator +(duration: Duration): ZonedDateTime {
+    return this.add(duration);
+  }
+
+  operator +(span: TimeSpan): ZonedDateTime {
+    return ZonedDateTime.fromInstant(this.#instant + span, this.#timeZone);
+  }
+
+  subtract(duration: Duration, options: OverflowOptions | null = null): ZonedDateTime {
+    return this.add(duration.negated(), options);
+  }
+
+  operator -(duration: Duration): ZonedDateTime {
+    return this.subtract(duration);
+  }
+
+  operator -(span: TimeSpan): ZonedDateTime {
+    return ZonedDateTime.fromInstant(this.#instant - span, this.#timeZone);
+  }
+
+  /**
+   * Returns the duration from `this` to `other`.
+   * Defaults to `largestUnit: DateTimeUnit.Hour` (exact elapsed time, per Temporal).
+   */
+  until(other: ZonedDateTime, options: ZonedDifferenceOptions | null = null): Duration {
+    let largest = if (options == null) DateTimeUnit.Hour else options.largestUnit ?? DateTimeUnit.Hour;
+    let smallest = if (options == null) TimeUnit.Nanosecond else options.smallestUnit ?? TimeUnit.Nanosecond;
+    let inc = if (options == null) 1 else options.roundingIncrement ?? 1;
+    let mode = if (options == null) RoundingMode.Trunc else options.roundingMode ?? RoundingMode.Trunc;
+
+    if (largest == DateTimeUnit.Hour || largest == DateTimeUnit.Minute ||
+        largest == DateTimeUnit.Second || largest == DateTimeUnit.Millisecond ||
+        largest == DateTimeUnit.Microsecond || largest == DateTimeUnit.Nanosecond) {
+      let timeLargest = match (largest) {
+        case DateTimeUnit.Hour: TimeUnit.Hour
+        case DateTimeUnit.Minute: TimeUnit.Minute
+        case DateTimeUnit.Second: TimeUnit.Second
+        case DateTimeUnit.Millisecond: TimeUnit.Millisecond
+        case DateTimeUnit.Microsecond: TimeUnit.Microsecond
+        case _: TimeUnit.Nanosecond
+      };
+      return this.#instant.until(other.#instant, {
+        largestUnit: timeLargest,
+        smallestUnit: smallest,
+        roundingIncrement: inc,
+        roundingMode: mode,
+      });
+    }
+
+    // Calendar-unit difference requires matching time zones.
+    if (this.#timeZone.id != other.#timeZone.id) {
+      throw new TimeError(
+        `Cannot compute calendar difference across different time zones (${this.#timeZone.id} vs ${other.#timeZone.id})`
+      );
+    }
+    return this.toDateTime().until(other.toDateTime(), options);
+  }
+
+  since(other: ZonedDateTime, options: ZonedDifferenceOptions | null = null): Duration {
+    return other.until(this, options);
+  }
+
+  operator -(other: ZonedDateTime): Duration {
+    return this.since(other);
+  }
+
+  /** Rounds the wall-clock time in this time zone. */
+  round(options: TimeRoundOptions): ZonedDateTime {
+    let roundedDt = this.toDateTime().round(options);
+    return ZonedDateTime.fromDateTime(roundedDt, this.#timeZone, Disambiguation.Compatible);
+  }
+
+  /** True if both have the same exact `Instant` and the same `timeZoneId`. */
+  equals(other: ZonedDateTime): boolean {
+    return this.#instant == other.#instant && this.#timeZone.id == other.#timeZone.id;
+  }
+
+  operator ==(other: ZonedDateTime): boolean {
+    return this.equals(other);
+  }
+
+  /** Orders by exact `Instant` (matching TC39 Temporal). */
+  compareTo(other: ZonedDateTime): i32 {
+    return this.#instant.compareTo(other.#instant);
+  }
+
+  hashCode(): i32 {
+    return this.#instant.hashCode() ^ (this.#timeZone.id.hashCode() * 31);
+  }
+
+  /** Formats in RFC 9557 format: `YYYY-MM-DDTHH:MM:SS[.fff...]±HH:MM[ZoneId]`. */
+  toString(): String {
+    let dt = this.toDateTime();
+    let sb = new StringBuilder(48);
+    appendIsoDate(sb, dt.year as i32, dt.month as i32, dt.day as i32);
+    sb.appendByte(84); // 'T'
+    appendIsoTime(sb, dt.toTime().nanosecondsSinceMidnight);
+    sb.append(this.offset);
+    sb.appendByte(91); // '['
+    sb.append(this.#timeZone.id);
+    sb.appendByte(93); // ']'
+    return sb.toString();
+  }
+
+  [Stringable.toString](): String {
+    return this.toString();
+  }
+}

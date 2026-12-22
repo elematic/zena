@@ -1,0 +1,146 @@
+/**
+ * `TimeZone` interface, built-in `FixedTimeZone` (`UTC` and fixed UTC offsets),
+ * and wall-clock disambiguation across DST gaps and folds.
+ */
+
+import { div } from 'zena:math';
+import { DateTime } from './civil.zena';
+import { Duration } from './duration.zena';
+import { Instant } from './instant.zena';
+import { NS_PER_SECOND, daysFromCivil } from './iso.zena';
+import { UtcOffset } from './offset.zena';
+import { Disambiguation, TimeError } from './options.zena';
+import { normalizeSecNanos } from './rounding.zena';
+
+/**
+ * Maps between exact `Instant`s and civil `DateTime`s.
+ *
+ * Built-in `FixedTimeZone` (`UTC` and fixed offsets) carries zero TZDB data.
+ * IANA time zone providers (host JS `Temporal` on `zena-js`, TZif reader, or
+ * opt-in `zena-lang:tzdata`) implement this interface.
+ */
+export interface TimeZone {
+  /** Canonical identifier (for example, `'UTC'`, `'+05:30'`, `'America/New_York'`). */
+  id: String { get; }
+
+  /** Signed UTC offset in nanoseconds at `instant`. */
+  offsetNanosAt(instant: Instant): i64;
+
+  /**
+   * Returns `(count, first, second)` of exact instants matching wall-clock `dt`:
+   * - `count == 0`: DST spring-forward gap (no instant has this wall time)
+   * - `count == 1`: unambiguous (`first != null`)
+   * - `count == 2`: DST fall-back fold (`first != null`, `second != null`, `first < second`)
+   */
+  possibleInstantsFor(dt: DateTime): inline (i32, Instant | null, Instant | null);
+
+  /** Next UTC offset transition strictly after `instant`, or `null` if none. */
+  nextTransition(instant: Instant): Instant | null;
+
+  /** Previous UTC offset transition strictly before `instant`, or `null` if none. */
+  previousTransition(instant: Instant): Instant | null;
+}
+
+/** Converts a civil `DateTime` to an `Instant` as if its offset were `offsetNanos`. */
+export function wallDateTimeToInstant(dt: DateTime, offsetNanos: i64): Instant {
+  let days = daysFromCivil(dt.year as i32, dt.month as i32, dt.day as i32);
+  let timeNanos = dt.toTime().nanosecondsSinceMidnight;
+  let timeSecs = div(timeNanos, NS_PER_SECOND);
+  let timeSubNanos = timeNanos - timeSecs * NS_PER_SECOND;
+  let offSecs = div(offsetNanos, NS_PER_SECOND);
+  let offSubNanos = offsetNanos - offSecs * NS_PER_SECOND;
+  let (s, n) = normalizeSecNanos(days * (86400 as i64) + timeSecs - offSecs, timeSubNanos - offSubNanos);
+  return Instant.fromEpochSeconds(s, n);
+}
+
+/**
+ * A fixed-offset `TimeZone` with no DST transitions (zero TZDB data).
+ */
+export final class FixedTimeZone implements TimeZone {
+  #id: String;
+  #offsetNanos: i64;
+
+  new #raw(this.#id, this.#offsetNanos);
+
+  /** Coordinated Universal Time (`UTC`, `+00:00`). */
+  static UTC: FixedTimeZone = new FixedTimeZone.#raw('UTC', 0 as i64);
+
+  /** Creates a fixed-offset `TimeZone` from a `UtcOffset`. */
+  static fromOffset(offset: UtcOffset): FixedTimeZone {
+    return new FixedTimeZone.#raw(offset.toString(), offset.totalNanoseconds);
+  }
+
+  /** Parses `'UTC'`, `'Z'`, or a numeric offset (`±HH:MM`) into a `FixedTimeZone`. */
+  static parse(id: String): FixedTimeZone | null {
+    if (id == 'UTC' || id == 'Etc/UTC' || id == 'Z' || id == 'z') {
+      return FixedTimeZone.UTC;
+    }
+    let off = UtcOffset.parse(id);
+    if (off == null) return null;
+    return FixedTimeZone.fromOffset(off);
+  }
+
+  id: String { get { return this.#id; } }
+
+  offsetNanosAt(_instant: Instant): i64 {
+    return this.#offsetNanos;
+  }
+
+  possibleInstantsFor(dt: DateTime): inline (i32, Instant | null, Instant | null) {
+    return (1, wallDateTimeToInstant(dt, this.#offsetNanos), null);
+  }
+
+  nextTransition(_instant: Instant): Instant | null {
+    return null;
+  }
+
+  previousTransition(_instant: Instant): Instant | null {
+    return null;
+  }
+}
+
+/**
+ * Resolves a wall-clock `DateTime` in `tz` using `disambiguation`, handling
+ * DST spring-forward gaps and fall-back folds per TC39 Temporal.
+ */
+export function resolveWallDateTime(
+  tz: TimeZone,
+  dt: DateTime,
+  disambiguation: Disambiguation
+): Instant {
+  let (count, first, second) = tz.possibleInstantsFor(dt);
+  if (count == 1 && first != null) {
+    return first;
+  }
+  if (count == 2 && first != null && second != null) {
+    return match (disambiguation) {
+      case Disambiguation.Compatible | Disambiguation.Earlier: first
+      case Disambiguation.Later: second
+      case Disambiguation.Reject:
+        throw new TimeError(`Ambiguous wall-clock time ${dt} in time zone ${tz.id}`)
+    };
+  }
+
+  // count == 0: DST spring-forward gap.
+  if (disambiguation == Disambiguation.Reject) {
+    throw new TimeError(`Skipped wall-clock time ${dt} in time zone ${tz.id}`);
+  }
+
+  // Probe 1 day before and 1 day after to determine the gap length (offsetAfter - offsetBefore).
+  let approx = wallDateTimeToInstant(dt, 0 as i64);
+  let daySecs = 86400 as i64;
+  let offBefore = tz.offsetNanosAt(Instant.fromEpochSeconds(approx.epochSeconds - daySecs, approx.subsecondNanoseconds));
+  let offAfter = tz.offsetNanosAt(Instant.fromEpochSeconds(approx.epochSeconds + daySecs, approx.subsecondNanoseconds));
+  let gapNanos = offAfter - offBefore;
+  let shiftNanos = if (disambiguation == Disambiguation.Earlier) -gapNanos else gapNanos;
+
+  let shifted = dt.add(new Duration(0, 0, 0, 0, 0, 0, 0, 0, 0, shiftNanos));
+  let (c2, f2, s2) = tz.possibleInstantsFor(shifted);
+  if (c2 == 1 && f2 != null) {
+    return f2;
+  }
+  if (c2 == 2 && f2 != null && s2 != null) {
+    return if (disambiguation == Disambiguation.Earlier) f2 else s2;
+  }
+  throw new TimeError(`Could not resolve wall-clock time ${dt} in time zone ${tz.id}`);
+}
