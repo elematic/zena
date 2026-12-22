@@ -61,15 +61,32 @@ export {
   ZenaTestRule,
 } from './wireit-config.zena';
 
-/** Captured command output and wall-clock duration for a step that executed. */
+/**
+ * Captured command output and wall-clock duration for a step that executed.
+ *
+ * `workMs` is the time spent on the step's own work. For a command it is
+ * the duration. A step that runs its parts under concurrency groups of
+ * their own, as a `zena:test` step runs its compiles and its test files,
+ * gives the sum of its parts' times, without the time each part waited
+ * for its turn. That sum is more than the duration when parts ran side by
+ * side, and far less when the step waited behind another step's parts.
+ */
 export class StepExecution {
   command: String;
   exitCode: i32;
   stdout: String;
   stderr: String;
   durationMs: i64;
+  workMs: i64;
 
-  new(this.command, this.exitCode, this.stdout, this.stderr, this.durationMs);
+  new(
+    this.command,
+    this.exitCode,
+    this.stdout,
+    this.stderr,
+    this.durationMs,
+    workMs: i64 = -1 as i64,
+  ) : workMs = if (workMs < (0 as i64)) durationMs else workMs;
 
   combinedOutput(): String {
     if (this.stdout == '') {
@@ -219,17 +236,19 @@ function appendEnvSegments(
 }
 
 /**
- * Cache variables consumed by the outer Zebra process. Child scripts and
- * services strip these from their inherited environment unless their own
- * `env` config declares them, so nested builds and test suites do not read or
- * write the outer run's shared or remote cache.
+ * Variables that are for the outer Zebra process alone: where its cache is,
+ * and the file it writes its timings to. Child scripts and services strip
+ * these from their inherited environment unless their own `env` config
+ * declares them, so nested builds and test suites do not read or write the
+ * outer run's shared or remote cache, or write their timings over its file.
  */
-export let REMOTE_CACHE_ENV_VARS = [
+export let OUTER_BUILD_ENV_VARS = [
   'ZEBRA_CACHE',
   'ZEBRA_CACHE_DIR',
   'ZEBRA_CACHE_READ_ONLY',
   'ZEBRA_GITHUB_CUSTODIAN_URL',
   'WIREIT_CACHE_GITHUB_CUSTODIAN_PORT',
+  'ZEBRA_TIMINGS',
 ];
 
 /** Concrete `(name, value)` pairs to pass in `SpawnOptions.env`. */
@@ -255,12 +274,12 @@ function resolveEnvOverrides(
   return overrides;
 }
 
-/** Remote-cache variables to omit from `SpawnOptions.envRemove`. */
+/** The outer build's variables that `env` does not declare, for `SpawnOptions.envRemove`. */
 function resolveEnvRemovals(
   env: Array<(String, EnvBinding)>,
 ): Array<String> {
   let removals = new GrowableArray<String>();
-  for (let candidate in REMOTE_CACHE_ENV_VARS) {
+  for (let candidate in OUTER_BUILD_ENV_VARS) {
     var declared = false;
     for (let (name, _) in env) {
       if (name == candidate) {

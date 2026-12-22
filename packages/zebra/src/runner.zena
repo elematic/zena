@@ -58,6 +58,7 @@ import {
 } from './github-cache.zena';
 import {RailLayout, StepKind, formatDuration} from 'terminal/layout';
 import {PlanLoadStats, loadOrCollectConfigs} from './plan-cache.zena';
+import {BuildTimings, StepResult, StepTiming} from './timings.zena';
 import {CARGO_CONCURRENCY_GROUP} from './wireit-config.zena';
 import {sha256HexOfString} from 'zena:crypto';
 import {appendShellArgs} from './shell.zena';
@@ -366,6 +367,13 @@ export class BuildOutcome {
   target: String;
   durationMs: i64;
   executions: HashMap<String, StepExecution>;
+  /**
+   * When each step that ran started its command, in milliseconds from the
+   * build's start.
+   */
+  starts: HashMap<String, i64>;
+  /** When each step's outcome was recorded, counted the same way. */
+  ends: HashMap<String, i64>;
 
   new(
     this.result,
@@ -373,6 +381,8 @@ export class BuildOutcome {
     this.target = '',
     this.durationMs = 0 as i64,
     this.executions = new HashMap<String, StepExecution>(),
+    this.starts = new HashMap<String, i64>(),
+    this.ends = new HashMap<String, i64>(),
   );
 }
 
@@ -783,6 +793,8 @@ async function runTargetOnce(
     cache,
   );
   let spinner = new Spinner();
+  let starts = new HashMap<String, i64>();
+  let ends = new HashMap<String, i64>();
   let inFlight = new GrowableArray<String>();
   var completed = 0;
   let filesetKeys = new HashSet<String>();
@@ -808,6 +820,7 @@ async function runTargetOnce(
           if (filesetKeys.has(step.value)) {
             return;
           }
+          starts[step.value] = millisecondsSince(startNs);
           if (foregroundServiceKey != null && step.value == foregroundServiceKey) {
             spinner.stop();
             return;
@@ -819,6 +832,7 @@ async function runTargetOnce(
           if (filesetKeys.has(step.value)) {
             return;
           }
+          ends[step.value] = millisecondsSince(startNs);
           completed += 1;
           let remaining = new GrowableArray<String>();
           for (let k in inFlight) {
@@ -853,14 +867,76 @@ async function runTargetOnce(
       stepKeys.push(k);
     }
   }
-  let durationMs = div((monotonic() as i64) - startNs, 1000000 as i64);
-  return new BuildOutcome(
+  let outcome = new BuildOutcome(
     runResult,
     stepKeys,
     entryKey,
-    durationMs,
+    millisecondsSince(startNs),
     plan.executions,
+    starts,
+    ends,
   );
+  await writeTimings(root, outcome, envLookup);
+  return outcome;
+}
+
+function millisecondsSince(startNs: i64): i64 {
+  return div((monotonic() as i64) - startNs, 1000000 as i64);
+}
+
+/**
+ * A finished build's timings (`timings.zena`): each step with what became
+ * of it. A step that ran has when its command started and how long it
+ * took. Any other step has when the build settled it.
+ */
+export function timingsOf(outcome: BuildOutcome): BuildTimings {
+  let timings = new BuildTimings(outcome.target, outcome.durationMs);
+  for (let key in outcome.stepKeys) {
+    let stepOutcome = outcome.result.outcomeOf(new StepKey(key));
+    let result = if (stepOutcome is Succeeded) {
+      if (stepOutcome.source == StepSource.Fresh) StepResult.Fresh
+      else if (stepOutcome.source == StepSource.Cache) StepResult.Restored
+      else StepResult.Ran
+    } else if (stepOutcome is Failed) {
+      StepResult.Failed
+    } else {
+      StepResult.Skipped
+    };
+    let end = outcome.ends.get(key) ?? (0 as i64);
+    if (result == StepResult.Ran || result == StepResult.Failed) {
+      let start = outcome.starts.get(key) ?? end;
+      let duration = end - start;
+      let work = if (let (true, execution) = outcome.executions.get(key))
+        execution.workMs
+      else
+        duration;
+      timings.steps.push(new StepTiming(key, result, start, duration, work));
+    } else {
+      timings.steps.push(new StepTiming(key, result, end, 0 as i64, 0 as i64));
+    }
+  }
+  return timings;
+}
+
+/** The variable that names the file a build writes its timings to. */
+export let TIMINGS_VARIABLE = 'ZEBRA_TIMINGS';
+
+/**
+ * Writes the build's timings to the file `ZEBRA_TIMINGS` names, when it
+ * names one. A relative path is resolved against the workspace root.
+ */
+async function writeTimings(
+  root: String,
+  outcome: BuildOutcome,
+  lookupEnv: (name: String) => String?,
+): Future<void> {
+  let named = lookupEnv(TIMINGS_VARIABLE);
+  if (named == null || named == '') {
+    return;
+  }
+  let path = withRoot(root, named);
+  await ensureParentDir(path);
+  await writeFile(path, timingsOf(outcome).toJson());
 }
 
 /**

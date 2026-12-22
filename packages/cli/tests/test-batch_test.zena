@@ -9,7 +9,8 @@
  */
 
 import {suite, test} from 'zena:test';
-import {isTrue} from 'zena:assert';
+import {equal, isTrue} from 'zena:assert';
+import {parseI64} from 'zena:core';
 import {Scratch, described, write, zenaIn} from './cli-support.zena';
 
 /** A test file asserting that `value()`, from `./<lib>.zena`, is 1. */
@@ -58,6 +59,41 @@ export let tests = suite('zena test: files compiled together', () => {
           result.stdout.contains('c_test.zena'), described(result));
       isTrue(result.stdout.contains('FAIL') && result.stdout.contains('missing.zena'), described(result));
       isTrue(result.stdout.contains('Test Summary: 2 passed, 1 failed'), described(result));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('--compile prints how long each file it compiled took', async (ctx) => {
+    let scratch = await Scratch.create('test-batch-times');
+    try {
+      await write(scratch.at('ws/shared.zena'), 'export function value(): i32 { return 1; }\n');
+      await write(scratch.at('ws/a_test.zena'), valueTest('shared'));
+      await write(scratch.at('ws/b_test.zena'), valueTest('shared'));
+      let zena = zenaIn(scratch, 'ws');
+      let first = await zena.run(['test', '--compile', 'a_test.zena', 'b_test.zena']);
+      isTrue(first.succeeded(), described(first));
+      // `compiled <place among the arguments> <nanoseconds>`
+      var compiled = 0;
+      for (let line in first.stdout.split('\n')) {
+        if (!line.startsWith('compiled ')) {
+          continue;
+        }
+        let fields = line.split(' ');
+        equal(fields.length, 3, described(first));
+        equal(fields[1], `${compiled}`, described(first));
+        if (let (true, nanoseconds) = parseI64(fields[2])) {
+          isTrue(nanoseconds > (0 as i64), described(first));
+        } else {
+          isTrue(false, described(first));
+        }
+        compiled += 1;
+      }
+      equal(compiled, 2, described(first));
+      // Both are in the cache now, so nothing is compiled.
+      let second = await zena.run(['test', '--compile', 'a_test.zena', 'b_test.zena']);
+      isTrue(second.succeeded(), described(second));
+      isTrue(!second.stdout.contains('compiled '), described(second));
     } finally {
       await scratch.remove();
     }

@@ -117,6 +117,45 @@ Setting `ZEBRA_CACHE=github` layers `GitHubActionsCache` behind the local `.zebr
 
 In GitHub Actions workflows, run `.github/actions/setup-zebra-cache` before build steps so `ACTIONS_RESULTS_URL` and `ACTIONS_RUNTIME_TOKEN` are served to `run:` steps over a `127.0.0.1` token custodian (`ZEBRA_GITHUB_CUSTODIAN_URL`).
 
+### Build Timings
+
+Setting `ZEBRA_TIMINGS=<file>` makes a build write what each of its steps took to that file, as JSON, whether the build succeeded or failed. A relative path is resolved against the workspace root.
+
+```json
+{
+  "version": 1,
+  "target": "packages/app:test",
+  "durationMs": 23675,
+  "steps": [
+    {
+      "step": "packages/app:build",
+      "result": "ran",
+      "startMs": 180,
+      "durationMs": 626,
+      "workMs": 626
+    },
+    {
+      "step": "packages/app:test",
+      "result": "ran",
+      "startMs": 3299,
+      "durationMs": 20073,
+      "workMs": 39000
+    }
+  ]
+}
+```
+
+A step's `result` is `ran`, `restored` (its outputs came from the cache), `fresh`, `failed` or `skipped`. `startMs` counts from the start of the build, and `durationMs` is the time from the step's start to its end. `workMs` is the time spent on the step's own work. For a command the two are the same. For a `zena:test` step, `workMs` is the time its test files took to compile plus the time their tests ran, summed over the files: it leaves out the time the step waited for a turn to compile or run, and it exceeds `durationMs` when files ran at the same time. A step that did not run has 0 for both.
+
+`dev/timings-summary.zena` prints a timings file as Markdown, with each step beside the median `workMs` of the same step in earlier files, counting only the builds in which the step ran:
+
+```sh
+ZEBRA_TIMINGS=out/timings.json zena build test
+zena run --dir . packages/zebra/dev/timings-summary.zena out/timings.json [earlier.json ...]
+```
+
+Machines differ in speed, so the summary first takes the median, over the steps with an earlier time of 5 s or more, of this build's time divided by the earlier one, and calls it the build's pace. The earlier time multiplied by the pace is what a step would take had it only followed the build. The summary names a step when its time is more than 1.5 times that, or less than that divided by 1.5, and 10 s or more away from it. The repository's CI writes this summary to each run's summary page, with the last five builds of `main` as the earlier files (`.github/workflows/test.yml`).
+
 ## Libraries
 
 - `zebra` (`zebra/main`) — CLI entry point (`main`).
@@ -127,6 +166,7 @@ In GitHub Actions workflows, run `.github/actions/setup-zebra-cache` before buil
 - `zebra/zebra-config` — `zena-package.json` and `zebra.json` parsing (`ZebraWorkspace`), synthesized `source` filesets, and Wireit migration (`migrateWorkspaceToZebra`, `convertPackageJsonToZebraJson`, `mergeWireitIntoZenaPackageJson`).
 - `zebra/wireit-config` — `package.json` Wireit parsing (`WireitWorkspace`) and shared script configuration types (`ScriptConfig`, `ScriptRef`, `DependencySpec`, `ServiceConfig`, `EnvBinding`, `ConfigError`, `refKey`, `resolveDependency`).
 - `zebra/plan-cache` — `.zebra/plans/` snapshot serialization and `stat`-verified warm plan loading (`loadOrCollectConfigs`, `PlanLoadStats`, `ConfigProbe`).
+- `zebra/timings` — What each step of a build took (`BuildTimings`, `StepTiming`, `StepResult`), the `ZEBRA_TIMINGS` file's JSON, and `summarizeTimings`, which sets one build beside earlier ones.
 - `zebra/builder` — Translates `ScriptConfig` closures into `workflow` steps and execution callbacks (`planScripts`, `StepExecution`, `lockfileCandidates`).
 - `zebra/disk-cache`, `zebra/github-cache`, and `zebra/state-json` — `.zebra/` blob/manifest storage (`DiskCache`, `TieredCache`, `stateDirOf`), GitHub Actions remote caching (`GitHubActionsCache`, `GitHubCacheConfig`, `CacheMode`, `resolveCacheMode`, `resolveGitHubCacheConfig`), and JSON serialization for state, manifests, and hash memos.
 - `zebra/fs-walk` and `zebra/fs-util` — Input glob discovery (`FileHasher`, `expandGlobs`, `hashFile`, `validateGlobs`, `splitBase`) and workspace path utilities.

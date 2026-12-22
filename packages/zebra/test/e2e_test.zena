@@ -12,7 +12,7 @@ import {
   Succeeded,
 } from 'workflow/engine';
 import {StepKey} from 'workflow/step';
-import {REMOTE_CACHE_ENV_VARS, StepExecution} from 'zebra/builder';
+import {OUTER_BUILD_ENV_VARS, StepExecution} from 'zebra/builder';
 import {Colors} from 'terminal/colors';
 import {ensureDir, ensureParentDir, withRoot} from 'zebra/fs-util';
 import {FileHasher} from 'zebra/fs-walk';
@@ -30,6 +30,7 @@ import {
   formatBuildReport,
   watchTarget as runWatchTarget,
 } from 'zebra/runner';
+import {BuildTimings, StepResult, StepTiming} from 'zebra/timings';
 import {ScriptRef} from 'zebra/wireit-config';
 
 /**
@@ -38,7 +39,7 @@ import {ScriptRef} from 'zebra/wireit-config';
  */
 
 function localEnv(name: String): String? {
-  for (let excluded in REMOTE_CACHE_ENV_VARS) {
+  for (let excluded in OUTER_BUILD_ENV_VARS) {
     if (name == excluded) {
       return null;
     }
@@ -217,6 +218,15 @@ function sourceOf(result: RunResult, key: String): StepSource {
   fail('step did not succeed: ' + key);
 }
 
+function timingOf(timings: BuildTimings, step: String): StepTiming {
+  for (let timing in timings.steps) {
+    if (timing.step == step) {
+      return timing;
+    }
+  }
+  fail('no timing for step: ' + step);
+}
+
 export let tests = suite('zebra end to end', () => {
   test('build, rebuild fresh, incremental change, cache restore', async () => {
     let root = '/tmp/zebra-e2e-' + i64ToString(monotonic() as i64);
@@ -260,6 +270,58 @@ export let tests = suite('zebra end to end', () => {
     isTrue(sourceOf(fifth.result, 'packages/lib:build') == StepSource.Ran);
     isTrue(sourceOf(fifth.result, 'packages/app:build') == StepSource.Ran);
     equal(await readFile(withRoot(root, 'packages/app/out/app.txt')), 'lib-v2\nhello-v2\n');
+  });
+
+  test('ZEBRA_TIMINGS names a file the build writes its timings to', async () => {
+    let root = '/tmp/zebra-timings-' + i64ToString(monotonic() as i64);
+    await mkFixture(root);
+    let entry = new ScriptRef('', 'build');
+    let lookupEnv = (name: String): String? =>
+      if (name == 'ZEBRA_TIMINGS') 'reports/timings.json' else localEnv(name);
+    let file = withRoot(root, 'reports/timings.json');
+
+    let first = await buildTarget(root, entry, {lookupEnv});
+    isTrue(first.result.allSucceeded);
+    let ran = BuildTimings.parse(await readFile(file));
+    equal(ran.target, first.target);
+    equal(ran.durationMs, first.durationMs);
+    let lib = timingOf(ran, 'packages/lib:build');
+    let app = timingOf(ran, 'packages/app:build');
+    isTrue(lib.result == StepResult.Ran);
+    isTrue(app.result == StepResult.Ran);
+    // `app` depends on `lib`, so it starts once `lib` has ended.
+    isTrue(app.startMs >= lib.startMs + lib.durationMs);
+    isTrue(app.startMs + app.durationMs <= ran.durationMs);
+
+    // The next build overwrites the file. Nothing runs in it.
+    let second = await buildTarget(root, entry, {lookupEnv});
+    isTrue(second.result.allSucceeded);
+    let fresh = BuildTimings.parse(await readFile(file));
+    isTrue(timingOf(fresh, 'packages/lib:build').result == StepResult.Fresh);
+    isTrue(timingOf(fresh, 'packages/app:build').result == StepResult.Fresh);
+    equal(timingOf(fresh, 'packages/app:build').durationMs, 0 as i64);
+
+    // A step that fails is in the file with the time it took.
+    await write(root, 'packages/app/package.json', `{
+      "scripts": {"build": "wireit"},
+      "wireit": {
+        "build": {
+          "command": "exit 3",
+          "files": ["greeting.txt"],
+          "dependencies": ["../lib:build"]
+        }
+      }
+    }`);
+    let third = await buildTarget(root, entry, {lookupEnv});
+    isFalse(third.result.allSucceeded);
+    let failed = BuildTimings.parse(await readFile(file));
+    isTrue(timingOf(failed, 'packages/app:build').result == StepResult.Failed);
+    isTrue(timingOf(failed, 'packages/lib:build').result == StepResult.Fresh);
+
+    // Without the variable, no file is written.
+    await unlink(file);
+    await buildTarget(root, entry);
+    isFalse(await isFile(file));
   });
 
   test('a state file cut short is reported and its scripts come from the cache', async () => {
@@ -1054,7 +1116,7 @@ export let tests = suite('zebra end to end', () => {
     let zenaBin = (getEnv('ZENA_WORKSPACE_ROOT') ?? '.') + '/target/release/zena';
     let proc = spawnWith([zenaBin, 'build', '--watch', 'app'], {
       cwd: root,
-      envRemove: REMOTE_CACHE_ENV_VARS,
+      envRemove: OUTER_BUILD_ENV_VARS,
     });
     var sawSucceeded = false;
     while (true) {
@@ -1092,7 +1154,7 @@ export let tests = suite('zebra end to end', () => {
     let zenaBin = (getEnv('ZENA_WORKSPACE_ROOT') ?? '.') + '/target/release/zena';
     let proc = spawnWith([zenaBin, 'build', 'serve'], {
       cwd: root,
-      envRemove: REMOTE_CACHE_ENV_VARS,
+      envRemove: OUTER_BUILD_ENV_VARS,
     });
     let firstLine = await proc.readLine();
     equal(firstLine, 'SERVING');
@@ -1127,7 +1189,7 @@ export let tests = suite('zebra end to end', () => {
     let zenaBin = (getEnv('ZENA_WORKSPACE_ROOT') ?? '.') + '/target/release/zena';
     let proc = spawnWith([zenaBin, 'build', 'app'], {
       cwd: root,
-      envRemove: REMOTE_CACHE_ENV_VARS,
+      envRemove: OUTER_BUILD_ENV_VARS,
     });
     while (!(await isFile(withRoot(root, 'app.running')))) {
       await sleep(milliseconds(20));
