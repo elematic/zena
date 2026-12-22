@@ -1,0 +1,856 @@
+/**
+ * Pre-reachability Open ZIR data structures (docs/design/open-zir.md, Stage 3).
+ *
+ * Strictly free of `wasm.zena` and `wasm-module.zena` imports: every type in
+ * `typeTable` is a semantic `OpenType` and every reference in `refTable` is a
+ * symbolic `OpenRef`. Instructions reuse the flat `i32` array encoding and
+ * `IrOp` enum from `opcodes.zena`.
+ */
+import { HashMap } from 'zena:collections';
+import { StringBuilder, f64ToString, i32ToString, i64ToString, growable } from 'zena:core';
+import { CallExpression, ContractClause, Node, NodeId } from '../../ast.zena';
+import { Symbol, SymbolId } from '../../scope/symbol.zena';
+import {
+  ClassType, InterfaceType, RecordType, Type, TypeParameterType, typeToString,
+} from '../../types.zena';
+import {
+  IrBlock, IrOp, IrSuccessor, OperandShape, extraOperandCounts, irOpName,
+  isBinaryNumericOp, isIrTerminator, isUnaryNumericOp, operandShapes,
+} from './opcodes.zena';
+
+/** A symbolic type stored in `OpenBody.typeTable`. */
+export sealed class OpenType {
+  /** Any checker semantic `Type` (primitives, classes, interfaces, arrays, TypeParameterType, etc.). */
+  case OpenSemantic(type: Type)
+  /** Heap cell wrapping a mutably captured variable. */
+  case OpenCell(inner: OpenType)
+  /** Closure environment struct for a closure AST node. */
+  case OpenClosureEnv(closureNodeId: NodeId)
+  /** Multi-value inline tuple/record lane layout. */
+  case OpenInlineSlots(elemTypes: Array<OpenType>)
+  /** Explicit void sentinel (kept for uniform generic arity before specialization drops void lanes). */
+  case OpenVoid
+}
+
+/** Which runtime exception tag an `OpenRefTag` names. */
+export enum OpenTagKind {
+  Exception,
+  Cancellation,
+}
+
+/** A symbolic module/program entity stored in `OpenBody.refTable`. */
+export sealed class OpenRef {
+  /** Top-level function call or reference. */
+  case OpenRefFunc(
+    unitPath: String,
+    symbolId: SymbolId,
+    name: String,
+    typeArgs: Array<Type> | null,
+  )
+  /** Module-level global variable or module accessor. */
+  case OpenRefGlobal(
+    unitPath: String,
+    symbolId: SymbolId,
+    name: String,
+  )
+  /** Class target (for `open_eq`, etc.). */
+  case OpenRefClass(classType: ClassType)
+  /** Interface type test/cast target (`open_type_test`, `open_type_cast`). */
+  case OpenRefTypeTest(interfaceType: InterfaceType, isCast: boolean, nullable: boolean)
+  /** Public class member access (`open_member_get`, `open_member_set`). */
+  case OpenRefMember(classType: ClassType, key: String, takes: boolean)
+  /** Public class method call (`open_method_call`, `open_ret_method_call`). */
+  case OpenRefMethod(
+    classType: ClassType,
+    key: String,
+    slotName: String,
+    access: Node | null,
+    typeArgs: Array<Type> | null,
+  )
+  /** Interface method call target. */
+  case OpenRefInterfaceMethod(
+    interfaceType: InterfaceType,
+    key: String,
+    typeArgs: Array<Type> | null,
+  )
+  /** Record field read target. */
+  case OpenRefRecordField(recordType: RecordType, fieldName: String)
+  /** Symbolic type payload (for `array_new`, `array_new_fixed`, etc.). */
+  case OpenRefType(target: OpenType)
+  /** String literal payload. */
+  case OpenRefStringLit(value: String)
+  /** Exception or cancellation tag. */
+  case OpenRefTag(kind: OpenTagKind)
+  /** Runtime exception payload global (used by `throw` and `catch`). */
+  case OpenRefExceptionPayload
+  /** Contract failure helper (`$contractFailed`) with failure message text. */
+  case OpenRefContractFail(message: String)
+}
+
+/** A contract clause check recorded in `OpenSources.clauses`. */
+export final class OpenClauseCheck {
+  clause: ContractClause;
+  var condition: i32;
+  first: i32;
+  check: i32;
+  passes: i32;
+  var entryBlock: i32;
+  var entryPos: i32;
+  isFact: boolean;
+  isHostCheck: boolean;
+  new(
+    this.clause,
+    this.condition,
+    this.first,
+    this.check,
+    this.passes,
+    this.entryBlock,
+    this.entryPos,
+    this.isFact = false,
+    this.isHostCheck = false,
+  );
+}
+
+/** An `old(e)` evaluation recorded in `OpenSources.olds`. */
+export final class OpenOldValue {
+  call: CallExpression;
+  clause: ContractClause;
+  var value: i32;
+  first: i32;
+  last: i32;
+  var startBlock: i32;
+  var startPos: i32;
+  var endBlock: i32;
+  var endPos: i32;
+  new(
+    this.call,
+    this.clause,
+    this.value,
+    this.first,
+    this.last,
+    this.startBlock,
+    this.startPos,
+    this.endBlock,
+    this.endPos,
+  );
+}
+
+/** Source-level metadata attached to an `OpenBody` for flow checks and verification. */
+export final class OpenSources {
+  nodes = new Array<Node | null>();
+  names = new HashMap<i32, GrowableArray<Symbol>>();
+  variables = new HashMap<i32, Symbol>();
+  clauses = new Array<OpenClauseCheck>();
+  olds = new Array<OpenOldValue>();
+
+  noteInstruction(inst: i32, node: Node | null): void {
+    while (this.nodes.length < inst) {
+      this.nodes.push(null);
+    }
+    this.nodes.push(node);
+  }
+
+  name(value: i32, sym: Symbol): void {
+    if (let (true, existing) = this.names.get(value)) {
+      for (let s in existing) {
+        if (s.id == sym.id) {
+          return;
+        }
+      }
+      existing.push(sym);
+      return;
+    }
+    let list = growable<Symbol>([sym]);
+    this.names[value] = list;
+  }
+}
+
+/**
+ * One function body in pre-reachability Open ZIR.
+ *
+ * Uses the same flat parallel `i32` arrays as `IrBody` (`opcode`, `typeId`,
+ * `a`, `b`, `extra`, `blocks`, `instBlock`, `tryJoin`), with symbolic
+ * `typeTable: Array<OpenType>` and `refTable: Array<OpenRef>`.
+ */
+export final class OpenBody {
+  name: String;
+  unitPath: String;
+  paramCount: i32;
+  returnType: OpenType;
+  typeParameters: Array<TypeParameterType> | null;
+
+  opcode = new Array<i32>();
+  typeId = new Array<i32>();
+  a = new Array<i32>();
+  b = new Array<i32>();
+  extra = new Array<i32>();
+
+  constI64 = new Array<i64>();
+  constF64 = new Array<f64>();
+
+  typeTable = new Array<OpenType>();
+  refTable = new Array<OpenRef>();
+
+  /** Mutable variable storage slots, each storing a `typeTable` index. */
+  varTypes = new Array<i32>();
+
+  blocks = new Array<IrBlock>();
+  instBlock = new Array<i32>();
+  tryJoin = new HashMap<i32, i32>();
+
+  var sources: OpenSources | null = null;
+
+  new(
+    this.name,
+    this.unitPath,
+    this.paramCount,
+    this.returnType,
+    this.typeParameters = null,
+  );
+
+  op(inst: i32): IrOp {
+    return this.opcode[inst] as IrOp;
+  }
+
+  instCount(): i32 {
+    return this.opcode.length;
+  }
+
+  producesValue(inst: i32): boolean {
+    return this.typeId[inst] >= 0;
+  }
+
+  resultType(inst: i32): OpenType | null {
+    let tid = this.typeId[inst];
+    return if (tid >= 0) this.typeTable[tid] else null;
+  }
+
+  #successorDataStart(inst: i32): i32 {
+    let op = this.op(inst);
+    if (op == IrOp.br) {
+      return this.a[inst];
+    }
+    if (op == IrOp.br_if || op == IrOp.try_br ||
+        op == IrOp.yield_ || op == IrOp.await_) {
+      return this.b[inst];
+    }
+    if (op == IrOp.br_on_cast || op == IrOp.br_on_cast_fail) {
+      return this.b[inst] + 1;
+    }
+    if (op == IrOp.br_table) {
+      return this.b[inst] + 1;
+    }
+    if (op == IrOp.ret || op == IrOp.ret_multi || op == IrOp.throw ||
+        op == IrOp.ret_call || op == IrOp.ret_call_ref ||
+        op == IrOp.open_ret_method_call || op == IrOp.unreachable) {
+      return -1;
+    }
+    throw new Error(`OpenBody.successors: not a terminator: ${irOpName(op)}`);
+  }
+
+  successorCount(inst: i32): i32 {
+    let op = this.op(inst);
+    if (op == IrOp.br || op == IrOp.yield_ || op == IrOp.await_) {
+      return 1;
+    }
+    if (op == IrOp.br_if || op == IrOp.try_br ||
+        op == IrOp.br_on_cast || op == IrOp.br_on_cast_fail) {
+      return 2;
+    }
+    if (op == IrOp.br_table) {
+      return this.extra[this.b[inst]];
+    }
+    if (op == IrOp.ret || op == IrOp.ret_multi || op == IrOp.throw ||
+        op == IrOp.ret_call || op == IrOp.ret_call_ref ||
+        op == IrOp.open_ret_method_call || op == IrOp.unreachable) {
+      return 0;
+    }
+    throw new Error(`OpenBody.successorCount: not a terminator: ${irOpName(op)}`);
+  }
+
+  successors(inst: i32): GrowableArray<IrSuccessor> {
+    let result = new Array<IrSuccessor>();
+    let count = this.successorCount(inst);
+    if (count == 0) {
+      return result;
+    }
+    var idx = this.#successorDataStart(inst);
+    var i = 0;
+    while (i < count) {
+      let argc = this.extra[idx + 1];
+      result.push(new IrSuccessor(this.extra[idx], idx + 2, argc));
+      idx += 2 + argc;
+      i += 1;
+    }
+    return result;
+  }
+
+  appendValueOperands(inst: i32, out: GrowableArray<i32>): void {
+    let op = this.op(inst);
+    let shape = operandShapes[op as i32];
+    let a = this.a[inst];
+    if (shape == OperandShape.None) {
+      return;
+    }
+    if (shape == OperandShape.InA) {
+      if (a >= 0) { out.push(a); }
+      return;
+    }
+    if (shape == OperandShape.InAB) {
+      let b = this.b[inst];
+      if (a >= 0) { out.push(a); }
+      if (b >= 0) { out.push(b); }
+      return;
+    }
+    if (shape == OperandShape.InExtra) {
+      let n = extraOperandCounts[op as i32];
+      for (var i = 0; i < n; i += 1) {
+        let v = this.extra[a + i];
+        if (v >= 0) { out.push(v); }
+      }
+      return;
+    }
+    if (shape == OperandShape.ArrayNew) {
+      let len = this.extra[a];
+      let init = this.extra[a + 1];
+      if (len >= 0) { out.push(len); }
+      if (init >= 0) { out.push(init); }
+      return;
+    }
+    if (shape == OperandShape.Counted) {
+      let argc = this.extra[a];
+      for (var i = 0; i < argc; i += 1) {
+        let v = this.extra[a + 1 + i];
+        if (v >= 0) { out.push(v); }
+      }
+      return;
+    }
+    if (shape == OperandShape.CalleeThenCounted) {
+      let callee = this.extra[a];
+      if (callee >= 0) { out.push(callee); }
+      let argc = this.extra[a + 1];
+      for (var i = 0; i < argc; i += 1) {
+        let v = this.extra[a + 2 + i];
+        if (v >= 0) { out.push(v); }
+      }
+      return;
+    }
+    if (shape == OperandShape.Ret) {
+      if (a >= 0) { out.push(a); }
+      return;
+    }
+    if (shape == OperandShape.InAThenSuccessors) {
+      if (a >= 0) { out.push(a); }
+    }
+    if (shape == OperandShape.Successors || shape == OperandShape.InAThenSuccessors) {
+      for (let s in this.successors(inst)) {
+        for (var i = 0; i < s.argCount; i += 1) {
+          let v = this.extra[s.argStart + i];
+          if (v >= 0) { out.push(v); }
+        }
+      }
+      return;
+    }
+  }
+}
+
+/** Append-only SSA builder for `OpenBody`. */
+export final class OpenBuilder {
+  body: OpenBody;
+  var #curBlock: i32 = -1;
+  var sourceNode: Node | null = null;
+  #typeKeys = new HashMap<String, i32>();
+
+  new(this.body);
+
+  newBlock(): i32 {
+    let id = this.body.blocks.length;
+    this.body.blocks.push(new IrBlock());
+    return id;
+  }
+
+  switchTo(blockId: i32): void {
+    this.#curBlock = blockId;
+  }
+
+  currentBlock(): i32 {
+    return this.#curBlock;
+  }
+
+  internType(t: OpenType): i32 {
+    let key = openTypeKey(t);
+    if (let (true, existing) = this.#typeKeys.get(key)) {
+      return existing;
+    }
+    let idx = this.body.typeTable.length;
+    this.body.typeTable.push(t);
+    this.#typeKeys[key] = idx;
+    return idx;
+  }
+
+  addRef(r: OpenRef): i32 {
+    let idx = this.body.refTable.length;
+    this.body.refTable.push(r);
+    return idx;
+  }
+
+  newVar(t: OpenType): i32 {
+    let idx = this.body.varTypes.length;
+    this.body.varTypes.push(this.internType(t));
+    return idx;
+  }
+
+  blockParam(blockId: i32, t: OpenType): i32 {
+    let id = this.#allocInst(IrOp.param, this.internType(t), -1, -1, blockId);
+    this.body.blocks[blockId].params.push(id);
+    return id;
+  }
+
+  emit(op: IrOp, t: OpenType, a: i32, b: i32): i32 {
+    return this.#emitInCurrent(op, this.internType(t), a, b);
+  }
+
+  emitVoid(op: IrOp, a: i32, b: i32): i32 {
+    return this.#emitInCurrent(op, -1, a, b);
+  }
+
+  constI32(value: i32, t: OpenType): i32 {
+    return this.emit(IrOp.const_i32, t, value, -1);
+  }
+
+  constI64(value: i64, t: OpenType): i32 {
+    let idx = this.body.constI64.length;
+    this.body.constI64.push(value);
+    return this.emit(IrOp.const_i64, t, idx, -1);
+  }
+
+  constF32(value: f64, t: OpenType): i32 {
+    let idx = this.body.constF64.length;
+    this.body.constF64.push(value);
+    return this.emit(IrOp.const_f32, t, idx, -1);
+  }
+
+  constF64(value: f64, t: OpenType): i32 {
+    let idx = this.body.constF64.length;
+    this.body.constF64.push(value);
+    return this.emit(IrOp.const_f64, t, idx, -1);
+  }
+
+  unary(op: IrOp, t: OpenType, x: i32): i32 {
+    return this.emit(op, t, x, -1);
+  }
+
+  binary(op: IrOp, t: OpenType, x: i32, y: i32): i32 {
+    return this.emit(op, t, x, y);
+  }
+
+  varGet(varIdx: i32, t: OpenType): i32 {
+    return this.emit(IrOp.var_get, t, -1, varIdx);
+  }
+
+  varSet(varIdx: i32, value: i32): void {
+    this.emitVoid(IrOp.var_set, value, varIdx);
+  }
+
+  globalGet(globalRef: i32, t: OpenType): i32 {
+    return this.emit(IrOp.global_get, t, -1, globalRef);
+  }
+
+  globalSet(globalRef: i32, value: i32): void {
+    this.emitVoid(IrOp.global_set, value, globalRef);
+  }
+
+  strLit(strRef: i32, t: OpenType): i32 {
+    return this.emit(IrOp.str_lit, t, -1, strRef);
+  }
+
+  pushExtra(values: GrowableArray<i32>): i32 {
+    let idx = this.body.extra.length;
+    for (let v in values) {
+      this.body.extra.push(v);
+    }
+    return idx;
+  }
+
+  pushArgList(args: GrowableArray<i32>): i32 {
+    let idx = this.body.extra.length;
+    this.body.extra.push(args.length);
+    for (let v in args) {
+      this.body.extra.push(v);
+    }
+    return idx;
+  }
+
+  callFunc(funcRef: i32, args: GrowableArray<i32>, resultType: OpenType | null): i32 {
+    let argsIdx = this.pushArgList(args);
+    if (resultType == null) {
+      return this.#emitInCurrent(IrOp.call, -1, argsIdx, funcRef);
+    }
+    return this.#emitInCurrent(IrOp.call, this.internType(resultType), argsIdx, funcRef);
+  }
+
+  retCall(funcRef: i32, args: GrowableArray<i32>): i32 {
+    let argsIdx = this.pushArgList(args);
+    return this.#emitInCurrent(IrOp.ret_call, -1, argsIdx, funcRef);
+  }
+
+  br(target: i32, args: GrowableArray<i32>): i32 {
+    let idx = this.#pushSucc(target, args);
+    return this.#emitInCurrent(IrOp.br, -1, idx, -1);
+  }
+
+  brIf(
+    cond: i32,
+    thenTarget: i32,
+    thenArgs: GrowableArray<i32>,
+    elseTarget: i32,
+    elseArgs: GrowableArray<i32>,
+  ): i32 {
+    let idx = this.#pushSucc(thenTarget, thenArgs);
+    this.#pushSucc(elseTarget, elseArgs);
+    return this.#emitInCurrent(IrOp.br_if, -1, cond, idx);
+  }
+
+  tryBr(
+    tagRef: i32,
+    bodyTarget: i32,
+    bodyArgs: GrowableArray<i32>,
+    catchTarget: i32,
+    catchArgs: GrowableArray<i32>,
+  ): i32 {
+    let idx = this.#pushSucc(bodyTarget, bodyArgs);
+    this.#pushSucc(catchTarget, catchArgs);
+    return this.#emitInCurrent(IrOp.try_br, -1, tagRef, idx);
+  }
+
+  ret(value: i32): i32 {
+    return this.#emitInCurrent(IrOp.ret, -1, value, -1);
+  }
+
+  retVoid(): i32 {
+    return this.#emitInCurrent(IrOp.ret, -1, -1, -1);
+  }
+
+  throwWithTag(args: GrowableArray<i32>, tagRef: i32): i32 {
+    let argsIdx = this.pushArgList(args);
+    return this.#emitInCurrent(IrOp.throw, -1, argsIdx, tagRef);
+  }
+
+  unreachable(): i32 {
+    return this.#emitInCurrent(IrOp.unreachable, -1, -1, -1);
+  }
+
+  #pushSucc(target: i32, args: GrowableArray<i32>): i32 {
+    let idx = this.body.extra.length;
+    this.body.extra.push(target);
+    this.body.extra.push(args.length);
+    for (let v in args) {
+      this.body.extra.push(v);
+    }
+    return idx;
+  }
+
+  #emitInCurrent(op: IrOp, tid: i32, a: i32, b: i32): i32 {
+    let id = this.#allocInst(op, tid, a, b, this.#curBlock);
+    this.body.blocks[this.#curBlock].insts.push(id);
+    return id;
+  }
+
+  #allocInst(op: IrOp, tid: i32, a: i32, b: i32, blockId: i32): i32 {
+    let id = this.body.opcode.length;
+    this.body.opcode.push(op as i32);
+    this.body.typeId.push(tid);
+    this.body.a.push(a);
+    this.body.b.push(b);
+    this.body.instBlock.push(blockId);
+    let sources = this.body.sources;
+    if (sources != null) {
+      sources.noteInstruction(id, this.sourceNode);
+    }
+    return id;
+  }
+}
+
+/** Deterministic string key for `OpenType` interning. */
+export function openTypeKey(t: OpenType): String {
+  return match (t) {
+    case OpenSemantic {type}: 'S:' + typeToString(type)
+    case OpenCell {inner}: `C(${openTypeKey(inner)})`
+    case OpenClosureEnv {closureNodeId}: 'E#' + i32ToString(closureNodeId as i32)
+    case OpenInlineSlots {elemTypes}: {
+      let sb = new StringBuilder();
+      sb.append('I(');
+      for (var i = 0; i < elemTypes.length; i += 1) {
+        if (i > 0) { sb.append(','); }
+        sb.append(openTypeKey(elemTypes[i]));
+      }
+      sb.append(')');
+      sb.toString()
+    }
+    case OpenVoid: 'V'
+  };
+}
+
+/** Human-readable name of an `OpenType`. */
+export function openTypeName(t: OpenType): String {
+  return match (t) {
+    case OpenSemantic {type}: typeToString(type)
+    case OpenCell {inner}: `cell<${openTypeName(inner)}>`
+    case OpenClosureEnv {closureNodeId}: `env#${i32ToString(closureNodeId as i32)}`
+    case OpenInlineSlots {elemTypes}: {
+      let sb = new StringBuilder();
+      sb.append('inline(');
+      for (var i = 0; i < elemTypes.length; i += 1) {
+        if (i > 0) { sb.append(', '); }
+        sb.append(openTypeName(elemTypes[i]));
+      }
+      sb.append(')');
+      sb.toString()
+    }
+    case OpenVoid: 'void'
+  };
+}
+
+/** Human-readable name of an `OpenRef`. */
+export function openRefName(r: OpenRef): String {
+  return match (r) {
+    case OpenRefFunc {name}: '@' + name
+    case OpenRefGlobal {name}: '$' + name
+    case OpenRefClass {classType}: classType.name
+    case OpenRefTypeTest {interfaceType, isCast, nullable}:
+      (if (isCast) 'as ' else 'is ') + interfaceType.name + (if (nullable) '?' else '')
+    case OpenRefMember {classType, key, takes}:
+      `${classType.name}.${key}` + (if (takes) ' (take)' else '')
+    case OpenRefMethod {classType, slotName}: `${classType.name}.${slotName}`
+    case OpenRefInterfaceMethod {interfaceType, key}: `${interfaceType.name}.${key}`
+    case OpenRefRecordField {fieldName}: `.${fieldName}`
+    case OpenRefType {target}: openTypeName(target)
+    case OpenRefStringLit {value}: `"${value}"`
+    case OpenRefTag {kind}: if (kind == OpenTagKind.Exception) 'tag#exception' else 'tag#cancel'
+    case OpenRefExceptionPayload: '$exception_payload'
+    case OpenRefContractFail {message}: `contract_fail("${message}")`
+  };
+}
+
+/** Formats an `OpenBody` as human-readable pseudo-IR text. */
+export function printOpenBody(body: OpenBody): String {
+  let sb = new StringBuilder();
+  sb.append('open fn ').append(body.name).append(' -> ')
+      .append(openTypeName(body.returnType)).append(' {\n');
+  for (var vi = 0; vi < body.varTypes.length; vi += 1) {
+    sb.append('  var $v').append(i32ToString(vi)).append(': ')
+        .append(openTypeName(body.typeTable[body.varTypes[vi]])).append('\n');
+  }
+  for (var bi = 0; bi < body.blocks.length; bi += 1) {
+    let blk = body.blocks[bi];
+    sb.append('  b').append(i32ToString(bi)).append('(');
+    for (var pi = 0; pi < blk.params.length; pi += 1) {
+      if (pi > 0) { sb.append(', '); }
+      let p = blk.params[pi];
+      sb.append('%').append(i32ToString(p)).append(': ')
+          .append(openTypeName(body.typeTable[body.typeId[p]]));
+    }
+    sb.append('):\n');
+    for (let inst in blk.insts) {
+      sb.append('    ');
+      if (body.producesValue(inst)) {
+        sb.append('%').append(i32ToString(inst)).append(': ')
+            .append(openTypeName(body.typeTable[body.typeId[inst]])).append(' = ');
+      }
+      let op = body.op(inst);
+      sb.append(irOpName(op));
+      printOpenOperands(body, inst, op, sb);
+      sb.append('\n');
+    }
+  }
+  sb.append('}\n');
+  return sb.toString();
+}
+
+function printOpenOperands(body: OpenBody, inst: i32, op: IrOp, sb: StringBuilder): void {
+  let av = body.a[inst];
+  let bv = body.b[inst];
+  if (op == IrOp.nop || op == IrOp.unreachable || op == IrOp.ref_null) {
+    return;
+  }
+  if (op == IrOp.const_i32) {
+    sb.append(' ').append(i32ToString(av));
+    return;
+  }
+  if (op == IrOp.const_i64) {
+    sb.append(' ').append(i64ToString(body.constI64[av]));
+    return;
+  }
+  if (op == IrOp.const_f32 || op == IrOp.const_f64) {
+    sb.append(' ').append(f64ToString(body.constF64[av]));
+    return;
+  }
+  if (op == IrOp.var_get) {
+    sb.append(' $v').append(i32ToString(bv));
+    return;
+  }
+  if (op == IrOp.var_set) {
+    sb.append(' $v').append(i32ToString(bv)).append(', %').append(i32ToString(av));
+    return;
+  }
+  if (op == IrOp.global_get || op == IrOp.str_lit || op == IrOp.ref_func) {
+    sb.append(' ').append(openRefName(body.refTable[bv]));
+    return;
+  }
+  if (op == IrOp.global_set) {
+    sb.append(' %').append(i32ToString(av)).append(', ').append(openRefName(body.refTable[bv]));
+    return;
+  }
+  if (op == IrOp.call || op == IrOp.ret_call || op == IrOp.open_method_call ||
+      op == IrOp.open_ret_method_call) {
+    sb.append(' ').append(openRefName(body.refTable[bv])).append('(');
+    let argc = body.extra[av];
+    for (var i = 0; i < argc; i += 1) {
+      if (i > 0) { sb.append(', '); }
+      sb.append('%').append(i32ToString(body.extra[av + 1 + i]));
+    }
+    sb.append(')');
+    return;
+  }
+  if (op == IrOp.ret) {
+    if (av >= 0) { sb.append(' %').append(i32ToString(av)); }
+    return;
+  }
+  if (op == IrOp.br || op == IrOp.br_if || op == IrOp.try_br) {
+    if (op == IrOp.br_if) {
+      sb.append(' %').append(i32ToString(av));
+    } else if (op == IrOp.try_br) {
+      sb.append(' ').append(openRefName(body.refTable[av]));
+    }
+    for (let s in body.successors(inst)) {
+      sb.append(' b').append(i32ToString(s.target)).append('(');
+      for (var i = 0; i < s.argCount; i += 1) {
+        if (i > 0) { sb.append(', '); }
+        sb.append('%').append(i32ToString(body.extra[s.argStart + i]));
+      }
+      sb.append(')');
+    }
+    return;
+  }
+  if (isUnaryNumericOp(op) || op == IrOp.array_len || op == IrOp.ref_is_null ||
+      op == IrOp.ref_as_non_null) {
+    sb.append(' %').append(i32ToString(av));
+    return;
+  }
+  if (isBinaryNumericOp(op) || op == IrOp.ref_eq || op == IrOp.array_get ||
+      op == IrOp.array_get_s || op == IrOp.array_get_u) {
+    sb.append(' %').append(i32ToString(av)).append(', %').append(i32ToString(bv));
+    return;
+  }
+  let ops = new Array<i32>();
+  body.appendValueOperands(inst, ops);
+  for (var i = 0; i < ops.length; i += 1) {
+    sb.append(if (i == 0) ' %' else ', %').append(i32ToString(ops[i]));
+  }
+}
+
+/**
+ * Verifies structural invariants of an `OpenBody`. Returns a list of error
+ * messages (empty when valid).
+ */
+export function checkOpenIr(body: OpenBody): GrowableArray<String> {
+  let errors = new Array<String>();
+  if (body.blocks.length == 0) {
+    errors.push('body has no blocks');
+    return errors;
+  }
+  let nInst = body.instCount();
+  let nBlocks = body.blocks.length;
+  let nTypes = body.typeTable.length;
+  let nVars = body.varTypes.length;
+  let nRefs = body.refTable.length;
+
+  // Check every block's params, instructions, terminator, and edge arity.
+  for (var bi = 0; bi < nBlocks; bi += 1) {
+    let blk = body.blocks[bi];
+    for (let p in blk.params) {
+      if (p < 0 || p >= nInst) {
+        errors.push(`b${bi}: param %${p} out of range`);
+      } else if (body.op(p) != IrOp.param) {
+        errors.push(`b${bi}: param %${p} has op ${irOpName(body.op(p))}`);
+      } else if (body.typeId[p] < 0 || body.typeId[p] >= nTypes) {
+        errors.push(`b${bi}: param %${p} has invalid typeId ${body.typeId[p]}`);
+      }
+    }
+    if (blk.insts.length == 0) {
+      errors.push(`b${bi}: empty block (missing terminator)`);
+      continue;
+    }
+    let lastPos = blk.insts.length - 1;
+    for (var pos = 0; pos < blk.insts.length; pos += 1) {
+      let inst = blk.insts[pos];
+      if (inst < 0 || inst >= nInst) {
+        errors.push(`b${bi}[${pos}]: inst %${inst} out of range`);
+        continue;
+      }
+      let op = body.op(inst);
+      if (pos < lastPos && isIrTerminator(op)) {
+        errors.push(`b${bi}[${pos}]: terminator ${irOpName(op)} before end of block`);
+      }
+      if (pos == lastPos && !isIrTerminator(op)) {
+        errors.push(`b${bi}: ends with non-terminator ${irOpName(op)}`);
+      }
+      let tid = body.typeId[inst];
+      if (tid < -1 || tid >= nTypes) {
+        errors.push(`%${inst}: invalid typeId ${tid}`);
+      }
+      if (op == IrOp.var_get || op == IrOp.var_set) {
+        let vi = body.b[inst];
+        if (vi < 0 || vi >= nVars) {
+          errors.push(`%${inst}: invalid var index ${vi}`);
+        }
+      }
+      if (op == IrOp.global_get || op == IrOp.global_set || op == IrOp.call ||
+          op == IrOp.ret_call || op == IrOp.str_lit || op == IrOp.array_new ||
+          op == IrOp.array_new_fixed || op == IrOp.open_eq ||
+          op == IrOp.open_type_test || op == IrOp.open_type_cast ||
+          op == IrOp.open_member_get || op == IrOp.open_member_set ||
+          op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
+        let ri = body.b[inst];
+        if (ri < 0 || ri >= nRefs) {
+          errors.push(`%${inst} (${irOpName(op)}): invalid ref index ${ri}`);
+        }
+      }
+      let ops = new Array<i32>();
+      body.appendValueOperands(inst, ops);
+      for (let v in ops) {
+        if (v < 0 || v >= nInst) {
+          errors.push(`%${inst}: operand %${v} out of range`);
+        } else if (body.typeId[v] < 0) {
+          errors.push(`%${inst}: operand %${v} produces no value`);
+        }
+      }
+      if (isIrTerminator(op)) {
+        for (let s in body.successors(inst)) {
+          if (s.target < 0 || s.target >= nBlocks) {
+            errors.push(`%${inst}: successor block b${s.target} out of range`);
+          } else {
+            let want = body.blocks[s.target].params.length;
+            if (s.argCount != want) {
+              errors.push(`%${inst}: edge to b${s.target} passes ${s.argCount} args, expected ${want}`);
+            }
+          }
+        }
+      }
+    }
+  }
+  return errors;
+}
+
+/** Verifies `body` and throws on any structural error. */
+export function verifyOpenIr(body: OpenBody): void {
+  let errors = checkOpenIr(body);
+  if (errors.length > 0) {
+    let sb = new StringBuilder();
+    sb.append('open-zir verify failed for ').append(body.name).append(':\n');
+    for (let e in errors) {
+      sb.append('  ').append(e).append('\n');
+    }
+    throw new Error(sb.toString());
+  }
+}
