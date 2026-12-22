@@ -21,7 +21,8 @@ Each topic has one authoritative design document:
 | [class-invariants.md](./class-invariants.md)               | Constructor facts, immutable invariants, mutable `#`-private invariants              |
 | [pure-functions.md](./pure-functions.md)                   | Purity inference and cross-package `readonly` declarations                           |
 | [verifier.md](./verifier.md)                               | SMT verification conditions, obligations, assumptions, `spec assert`, caching        |
-| [library-proofs.md](./library-proofs.md)                   | Open ZIR, open-world library verification, source-hashed published proof records     |
+| [library-proofs.md](./library-proofs.md)                   | Open-world library verification, source-hashed published proof records               |
+| [open-zir.md](./open-zir.md)                               | Open ZIR instruction set, concretization pass, pre-reachability lowering roadmap     |
 | [ir.md](./ir.md) & [template-zir.md](./template-zir.md)    | ZIR representation, lowering pipeline, optimization, post-optimize layout            |
 | [verification-background.md](./verification-background.md) | Survey of other languages (Ada/SPARK, Wuffs, Dafny, Flux, Go, Rust) and reading list |
 
