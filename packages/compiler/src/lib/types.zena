@@ -1970,6 +1970,46 @@ export function sameAliasDeclaration(a: TypeAliasType, b: TypeAliasType): boolea
 }
 
 /**
+ * Whether two instantiations of one alias have equal type arguments
+ * for every type parameter the alias's target does not mention.
+ * `distinct type Ptr<T> = i32` is an `i32` whatever `T` is, so
+ * comparing the targets of `Ptr<i32>` and `Ptr<String>` says nothing
+ * about `T`, and the arguments have to be compared themselves. They
+ * have to be equal, and a subtype is not enough: no value of the type
+ * holds a `T` for the wider type to be true of.
+ */
+export function unmentionedArgumentsEqual(a: TypeAliasType, b: TypeAliasType): boolean {
+  let parameters = a.typeParameters;
+  let argumentsOfA = a.typeArguments;
+  let argumentsOfB = b.typeArguments;
+  if (parameters == null || argumentsOfA == null || argumentsOfB == null) {
+    return true;
+  }
+  if (argumentsOfA.length != argumentsOfB.length) {
+    return false;
+  }
+  let declared = (a.declaration ?? a).target;
+  if (parameters.length == 1) {
+    // The ownership handles (`Own<T>`) come through here on every
+    // assignment of one, and their target is their parameter.
+    return mentionsTypeParams(declared, parameters) ||
+        typesEqual(argumentsOfA[0], argumentsOfB[0]);
+  }
+  var i = 0;
+  for (let parameter in parameters) {
+    if (i >= argumentsOfA.length) {
+      break;
+    }
+    if (!mentionsTypeParams(declared, [parameter]) &&
+        !typesEqual(argumentsOfA[i], argumentsOfB[i])) {
+      return false;
+    }
+    i += 1;
+  }
+  return true;
+}
+
+/**
  * Whether `ta` stands for its target: not `distinct`, which names a
  * nominal type of its own, and not a type operator (`Awaited<T>`),
  * whose placeholder target is its operand and which compares
@@ -2282,9 +2322,11 @@ export function mergeHandleMembers(
         let alias = m as TypeAliasType;
         let mergedInner = combineInner(inners);
         let mergedArgs = growable<Type>([mergedInner]);
-        result.push(new TypeAliasType(
+        let merged = new TypeAliasType(
           alias.name, alias.typeParameters, mergedInner, true, mergedArgs,
-          alias.isOpaque, alias.declaringModule));
+          alias.isOpaque, alias.declaringModule);
+        merged.declaration = alias.declaration ?? alias;
+        result.push(merged);
       }
     }
   }
@@ -2948,6 +2990,7 @@ function substituteInType(
         inst.intrinsicName = alias.intrinsicName;
         inst.predicate = alias.predicate;
         inst.isStructuralRefinement = alias.isStructuralRefinement;
+        inst.declaration = alias.declaration ?? alias;
         // A substitution that closes an intrinsic alias's argument
         // normalizes the alias away; applyTypeIntrinsic is a no-op
         // for ordinary aliases and while the argument is still open.
@@ -3696,6 +3739,13 @@ export final class TypeAliasType(
    * `opaque` refinement keeps its nominal domain barrier.
    */
   var isStructuralRefinement: boolean = false;
+  /**
+   * The alias the `type` declaration made, on an alias made from it by
+   * giving it type arguments, and null on the declaration's own. Its
+   * `target` is the target as written, which says which type parameters
+   * the target mentions (`unmentionedArgumentsEqual`).
+   */
+  var declaration: TypeAliasType | null = null;
 }
 
 
@@ -4418,6 +4468,7 @@ export function instantiateTypeAliasType(
   inst.intrinsicName = source.intrinsicName;
   inst.predicate = source.predicate;
   inst.isStructuralRefinement = source.isStructuralRefinement;
+  inst.declaration = source.declaration ?? source;
   return inst;
 }
 

@@ -481,6 +481,26 @@ Distinct types are erased at runtime, so they have no performance overhead.
 Casting between a distinct type and its underlying type is a zero-cost
 operation.
 
+A distinct type can take type parameters, and its underlying type does not
+have to use them. A parameter that is not used still makes two types
+different, so it can record what a plain value stands for:
+
+```zena
+distinct type Id<T> = i32;
+
+class User {}
+class Order {}
+
+let user = 7 as Id<User>;
+// let order: Id<Order> = user; // Error: Type mismatch
+```
+
+Two types made from one distinct type with different arguments for such a
+parameter are never assignable to each other, whether or not one argument is
+a subclass of the other. For a parameter the underlying type does use,
+`distinct type Wrapped<T> = T`, `Wrapped<Dog>` is assignable to
+`Wrapped<Animal>` as `Dog` is to `Animal`.
+
 ### Opaque Types
 
 An **opaque type** is a distinct type that cannot be forged. Anyone can write
