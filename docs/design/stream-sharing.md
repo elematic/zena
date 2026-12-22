@@ -151,7 +151,7 @@ single-subscriber conflating case, task.md's `changed()`), and
 ## Sequencing
 
 Library-only; no compiler work. It wants `Subscription` as a
-`resource class` with a synthesized dispose (Track O stage 1,
+`resource class` with a synthesized dispose (ownership.md;
 merged), and its tests want `Task.changed()`'s pattern for the
 conflating case. Implementation order: `Policy`/`Subscription`
 skeleton and the pump under `Waits`, then `Conflate`, then

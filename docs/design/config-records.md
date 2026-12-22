@@ -16,8 +16,7 @@ reshaped. None of it is planned work.
 The original abstract follows.
 
 This document is the full design for the proposal sketched in
-[row-types.md](row-types.md) §3.5 (track A3 in
-[implementation-plan.md](implementation-plan.md)): record types whose
+[row-types.md](row-types.md) §3.5: record types whose
 fields carry default values, so that a record literal may omit them and
 the compiler fills them in at the construction site. It resolves the
 open points §3.5 deferred — where defaults live, where they are
@@ -328,7 +327,7 @@ receives a complete record.
 
 ### 2.9 Interaction with argument explosion
 
-Explosion (records-and-tuples.md Phase 7, Track B) rewrites a
+Explosion (records-and-tuples.md Phase 7) rewrites a
 record-typed parameter into individual scalar parameters. Filling is
 complete before that lowering runs — the call site passes full-shape
 values — so exploded signatures are unaffected. The combination is the

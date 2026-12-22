@@ -616,6 +616,5 @@ exhaustiveness over literal `true`/`false` tags (see
 - [filesystem.md](../filesystem.md) — filesystem design
 - [exceptions.md](../exceptions.md) — `try`/`finally`, whose lowering scope-exit release shares
 - [concurrency.md](../concurrency.md) — concurrency overview and workers
-- [implementation-plan.md](../implementation-plan.md) — language implementation plan
 - [linear-memory.md](../linear-memory.md) — `zena:memory`
 - [package-manifest.md](../package-manifest.md) — specifier and resolution machinery

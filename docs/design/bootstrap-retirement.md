@@ -377,4 +377,3 @@ ordered.
 - PLAN.md Phase 1 — the retirement goal
 - [self-hosted-compiler.md](./self-hosted-compiler.md) — architecture, §8 LSP
 - [ir.md](./ir.md) §14 — the ZIR M-track; M4 flips the default backend
-- [implementation-plan.md](./implementation-plan.md) — R3 gates on retirement
