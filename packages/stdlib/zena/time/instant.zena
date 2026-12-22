@@ -11,12 +11,14 @@ import { BigInt } from 'zena:bigint';
 import { StringBuilder } from 'zena:core';
 import { div } from 'zena:math';
 import { Duration, balanceTimeSecNanos } from './duration.zena';
+import { TimeFormatOptions, formatInstantWithOptions } from './format.zena';
 import {
   NS_PER_SECOND,
   appendIsoDate, appendIsoTime, civilFromDays, floorDivI64,
 } from './iso.zena';
 import { TimeSpan } from './monotonic.zena';
 import { RoundingMode, TimeError, TimeUnit } from './options.zena';
+import { parseInstantParts } from './parse.zena';
 import { normalizeSecNanos, roundSecNanos, validateTimeIncrement } from './rounding.zena';
 
 /** Minimum `Instant` epoch seconds: `-10^8` days (`-271821-04-20T00:00:00Z`). */
@@ -61,6 +63,27 @@ export final class Instant implements Hashable, Stringable {
 
   /** The Unix epoch: `1970-01-01T00:00:00Z`. */
   static EPOCH: Instant = new Instant.#raw(0 as i64, 0);
+
+  /** Parses an RFC 9557 / ISO 8601 instant string (with `Z` or numeric offset), returning `null` if invalid. */
+  static parse(text: String): Instant | null {
+    let (ok, secs, nanos) = parseInstantParts(text);
+    if (!ok) return null;
+    try {
+      checkInstantLimits(secs, nanos);
+      return new Instant.#raw(secs, nanos);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** Parses an RFC 9557 / ISO 8601 instant string, throwing `TimeError` if invalid. */
+  static from(text: String): Instant {
+    let parsed = Instant.parse(text);
+    if (parsed == null) {
+      throw new TimeError(`Invalid ISO 8601 Instant: ${text}`);
+    }
+    return parsed;
+  }
 
   /** Constructs an `Instant` from Unix epoch seconds and optional nanoseconds (`0..999_999_999`). */
   static fromEpochSeconds(seconds: i64, nanoseconds: i32 = 0): Instant {
@@ -224,6 +247,11 @@ export final class Instant implements Hashable, Stringable {
     appendIsoTime(sb, timeNanos);
     sb.appendByte(90); // 'Z'
     return sb.toString();
+  }
+
+  /** Formats this instant in UTC with configurable precision and rounding. */
+  toString(options: TimeFormatOptions): String {
+    return formatInstantWithOptions(this.#seconds, this.#nanos, options);
   }
 
   [Stringable.toString](): String {

@@ -1,0 +1,164 @@
+/**
+ * Configurable RFC 9557 / ISO 8601 formatting for `Time`, `DateTime`, and `Instant`.
+ */
+
+import { StringBuilder } from 'zena:core';
+import { div } from 'zena:math';
+import {
+  NS_PER_DAY, NS_PER_SECOND,
+  appendIsoDate, appendIsoTime, appendTwoDigits,
+  civilFromDays, floorDivI64, floorModI64,
+} from './iso.zena';
+import { RoundingMode, TimeError, TimeUnit } from './options.zena';
+import { roundI64, roundSecNanos } from './rounding.zena';
+
+/**
+ * Formatting options for `Time.toString(options)`, `DateTime.toString(options)`,
+ * and `Instant.toString(options)`.
+ *
+ * - `fractionalSecondDigits`: `0..9` fixed digits after `.` (`0` omits `.`).
+ *   When omitted, defaults to minimal digits (omitting trailing zeros).
+ * - `smallestUnit`: overrides `fractionalSecondDigits` (`Minute` omits seconds,
+ *   `Second` = 0 digits, `Millisecond` = 3, `Microsecond` = 6, `Nanosecond` = 9).
+ * - `roundingMode`: defaults to `RoundingMode.Trunc`.
+ */
+export type TimeFormatOptions = {
+  fractionalSecondDigits?: i32,
+  smallestUnit?: TimeUnit,
+  roundingMode?: RoundingMode,
+};
+
+function resolveFormatPrecision(options: TimeFormatOptions): inline (TimeUnit, i32) {
+  // Returns (roundingUnit, precision) where precision is:
+  // -2 = minute precision (omit seconds)
+  // -1 = auto (minimal trimmed digits)
+  // 0..9 = fixed fractional second digits
+  if (let { smallestUnit } = options) {
+    return match (smallestUnit) {
+      case TimeUnit.Minute: (TimeUnit.Minute, -2)
+      case TimeUnit.Second: (TimeUnit.Second, 0)
+      case TimeUnit.Millisecond: (TimeUnit.Millisecond, 3)
+      case TimeUnit.Microsecond: (TimeUnit.Microsecond, 6)
+      case TimeUnit.Nanosecond: (TimeUnit.Nanosecond, 9)
+      case TimeUnit.Hour: throw new TimeError('smallestUnit cannot be Hour in toString()')
+    };
+  }
+  if (let { fractionalSecondDigits } = options) {
+    if (fractionalSecondDigits < 0 || fractionalSecondDigits > 9) {
+      throw new TimeError(`fractionalSecondDigits ${fractionalSecondDigits} must be in 0..9`);
+    }
+    return (TimeUnit.Nanosecond, fractionalSecondDigits);
+  }
+  return (TimeUnit.Nanosecond, -1);
+}
+
+function appendTimeWithPrecision(sb: StringBuilder, timeNanos: i64, precision: i32) {
+  if (precision == -1) {
+    appendIsoTime(sb, timeNanos);
+    return;
+  }
+  let totalSec = div(timeNanos, NS_PER_SECOND) as i32;
+  let subsecNs = (timeNanos - (totalSec as i64) * NS_PER_SECOND) as i32;
+  let h = div(totalSec, 3600);
+  let rem = totalSec - h * 3600;
+  let min = div(rem, 60);
+  let s = rem - min * 60;
+
+  appendTwoDigits(sb, h);
+  sb.appendByte(58); // ':'
+  appendTwoDigits(sb, min);
+  if (precision == -2) {
+    return;
+  }
+  sb.appendByte(58); // ':'
+  appendTwoDigits(sb, s);
+  if (precision == 0) {
+    return;
+  }
+
+  sb.appendByte(46); // '.'
+  var divisor = 100000000;
+  var remNs = subsecNs;
+  var i = 0;
+  while (i < precision) {
+    sb.appendByte((48 + div(remNs, divisor)));
+    remNs = remNs % divisor;
+    divisor = div(divisor, 10);
+    i += 1;
+  }
+}
+
+function stepForPrecision(precision: i32) {
+  if (precision == -2) return 60000000000 as i64;
+  if (precision == -1 || precision == 9) return 1 as i64;
+  var step: i64 = 1;
+  var i = precision;
+  while (i < 9) {
+    step *= 10 as i64;
+    i += 1;
+  }
+  return step;
+}
+
+/** Formats a `Time` (`0..86_399_999_999_999` ns) according to `options`. */
+export function formatTimeWithOptions(timeNanos: i64, options: TimeFormatOptions): String {
+  let (_, precision) = resolveFormatPrecision(options);
+  let mode = options.roundingMode ?? RoundingMode.Trunc;
+  let step = stepForPrecision(precision);
+  let rounded = floorModI64(roundI64(timeNanos, step, mode), NS_PER_DAY);
+  let sb = new StringBuilder(20);
+  appendTimeWithPrecision(sb, rounded, precision);
+  return sb.toString();
+}
+
+/** Formats a `DateTime` (`(year, month, day)` + `timeNanos`) according to `options`. */
+export function formatDateTimeWithOptions(
+  epochDays: i64,
+  timeNanos: i64,
+  options: TimeFormatOptions
+): String {
+  let (_, precision) = resolveFormatPrecision(options);
+  let mode = options.roundingMode ?? RoundingMode.Trunc;
+  let step = stepForPrecision(precision);
+  let rounded = roundI64(timeNanos, step, mode);
+  let dayCarry = floorDivI64(rounded, NS_PER_DAY);
+  let finalTime = rounded - dayCarry * NS_PER_DAY;
+  let (y, m, d) = civilFromDays(epochDays + dayCarry);
+
+  let sb = new StringBuilder(32);
+  appendIsoDate(sb, y, m, d);
+  sb.appendByte(84); // 'T'
+  appendTimeWithPrecision(sb, finalTime, precision);
+  return sb.toString();
+}
+
+/** Formats an `Instant` (`(seconds, nanos)`) in UTC according to `options`. */
+export function formatInstantWithOptions(
+  seconds: i64,
+  nanos: i32,
+  options: TimeFormatOptions
+): String {
+  let (unit, precision) = resolveFormatPrecision(options);
+  let mode = options.roundingMode ?? RoundingMode.Trunc;
+  let (rs, rn) = if (precision == -1 || precision == 9) {
+    (seconds, nanos)
+  } else if (precision <= 0) {
+    roundSecNanos(seconds, nanos, unit, 1, mode)
+  } else {
+    // Fixed fractional digits 1..8: round subsecond nanos to 10^(9-precision).
+    let step = stepForPrecision(precision) as i32;
+    roundSecNanos(seconds, nanos, TimeUnit.Nanosecond, step, mode)
+  };
+
+  let days = floorDivI64(rs, 86400 as i64);
+  let secOfDay = rs - days * (86400 as i64);
+  let timeNanos = secOfDay * NS_PER_SECOND + (rn as i64);
+  let (y, m, d) = civilFromDays(days);
+
+  let sb = new StringBuilder(32);
+  appendIsoDate(sb, y, m, d);
+  sb.appendByte(84); // 'T'
+  appendTimeWithPrecision(sb, timeNanos, precision);
+  sb.appendByte(90); // 'Z'
+  return sb.toString();
+}

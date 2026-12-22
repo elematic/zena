@@ -24,10 +24,17 @@ import {
 } from './iso.zena';
 import { Duration, balanceTimeSecNanos } from './duration.zena';
 import {
+  TimeFormatOptions, formatDateTimeWithOptions, formatTimeWithOptions,
+} from './format.zena';
+import {
   DateTimeUnit, DateUnit, DayOfMonth, DayOfWeek, DayOfYear, Hour, IsoYear,
   Microsecond, Millisecond, Minute, Month, Nanosecond,
   Overflow, OverflowOptions, RoundingMode, Second, TimeError, TimeUnit,
 } from './options.zena';
+import {
+  parseDateBits, parseDateTimeParts, parseMonthDayParts,
+  parseTimeNanos, parseYearMonthParts,
+} from './parse.zena';
 import {
   normalizeSecNanos, roundI64, roundSecNanos, timeUnitNanos, validateTimeIncrement,
 } from './rounding.zena';
@@ -357,6 +364,21 @@ export final class Date implements Hashable, Stringable {
     return new Date.#raw(regulateIsoDate(fields.year, fields.month, fields.day, overflowFrom(options)));
   }
 
+  /** Parses an ISO 8601 / RFC 9557 date string, returning `null` if invalid. */
+  static parse(text: String): Date | null {
+    let (ok, bits) = parseDateBits(text);
+    return if (ok) new Date.#raw(bits) else null;
+  }
+
+  /** Parses an ISO 8601 / RFC 9557 date string, throwing `TimeError` if invalid. */
+  static from(text: String): Date {
+    let parsed = Date.parse(text);
+    if (parsed == null) {
+      throw new TimeError(`Invalid ISO 8601 Date: ${text}`);
+    }
+    return parsed;
+  }
+
   /** Constructs a `Date` from a signed count of days since `1970-01-01`. */
   static fromEpochDays(days: i64): Date {
     let (y, m, d) = civilFromDays(days);
@@ -573,6 +595,21 @@ export final class Time implements Hashable, Stringable {
     return new Time.#raw(timeNanosFromFields(fields, overflowFrom(options)));
   }
 
+  /** Parses an ISO 8601 / RFC 9557 time string, returning `null` if invalid. */
+  static parse(text: String): Time | null {
+    let (ok, nanos) = parseTimeNanos(text);
+    return if (ok) new Time.#raw(nanos) else null;
+  }
+
+  /** Parses an ISO 8601 / RFC 9557 time string, throwing `TimeError` if invalid. */
+  static from(text: String): Time {
+    let parsed = Time.parse(text);
+    if (parsed == null) {
+      throw new TimeError(`Invalid ISO 8601 Time: ${text}`);
+    }
+    return parsed;
+  }
+
   /** Hour of day in `0..23`. */
   hour: Hour { get { return (div(this.#nanos, NS_PER_HOUR) as i32) as Hour; } }
 
@@ -694,6 +731,11 @@ export final class Time implements Hashable, Stringable {
     return sb.toString();
   }
 
+  /** Formats this time with configurable precision and rounding. */
+  toString(options: TimeFormatOptions): String {
+    return formatTimeWithOptions(this.#nanos, options);
+  }
+
   [Stringable.toString](): String {
     return this.toString();
   }
@@ -722,6 +764,26 @@ export final class YearMonth implements Hashable, Stringable {
   /** Constructs a `YearMonth` from fields (`Overflow.Constrain` by default). */
   static from(fields: YearMonthFields, options: OverflowOptions | null = null): YearMonth {
     return new YearMonth.#raw(regulateYearMonth(fields.year, fields.month, overflowFrom(options)));
+  }
+
+  /** Parses an ISO 8601 year-month string, returning `null` if invalid. */
+  static parse(text: String): YearMonth | null {
+    let (ok, y, m) = parseYearMonthParts(text);
+    if (!ok) return null;
+    try {
+      return new YearMonth.#raw(regulateYearMonth(y, m, Overflow.Reject));
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** Parses an ISO 8601 year-month string, throwing `TimeError` if invalid. */
+  static from(text: String): YearMonth {
+    let parsed = YearMonth.parse(text);
+    if (parsed == null) {
+      throw new TimeError(`Invalid ISO 8601 YearMonth: ${text}`);
+    }
+    return parsed;
   }
 
   year: IsoYear { get { return unpackYmYear(this.#bits) as IsoYear; } }
@@ -859,6 +921,26 @@ export final class MonthDay implements Hashable, Stringable {
     return new MonthDay.#raw(regulateMonthDay(fields.month, fields.day, overflowFrom(options)));
   }
 
+  /** Parses an ISO 8601 month-day string, returning `null` if invalid. */
+  static parse(text: String): MonthDay | null {
+    let (ok, m, d) = parseMonthDayParts(text);
+    if (!ok) return null;
+    try {
+      return new MonthDay.#raw(regulateMonthDay(m, d, Overflow.Reject));
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** Parses an ISO 8601 month-day string, throwing `TimeError` if invalid. */
+  static from(text: String): MonthDay {
+    let parsed = MonthDay.parse(text);
+    if (parsed == null) {
+      throw new TimeError(`Invalid ISO 8601 MonthDay: ${text}`);
+    }
+    return parsed;
+  }
+
   month: Month { get { return unpackMdMonth(this.#bits) as Month; } }
   day: DayOfMonth { get { return unpackMdDay(this.#bits) as DayOfMonth; } }
 
@@ -946,6 +1028,21 @@ export final class DateTime implements Hashable, Stringable {
       dtDateBitsFromFields(fields, ov),
       dtTimeNanosFromFields(fields, ov)
     );
+  }
+
+  /** Parses an ISO 8601 / RFC 9557 date-time string, returning `null` if invalid. */
+  static parse(text: String): DateTime | null {
+    let (ok, dateBits, timeNanos) = parseDateTimeParts(text);
+    return if (ok) new DateTime.#raw(dateBits, timeNanos) else null;
+  }
+
+  /** Parses an ISO 8601 / RFC 9557 date-time string, throwing `TimeError` if invalid. */
+  static from(text: String): DateTime {
+    let parsed = DateTime.parse(text);
+    if (parsed == null) {
+      throw new TimeError(`Invalid ISO 8601 DateTime: ${text}`);
+    }
+    return parsed;
   }
 
   year: IsoYear { get { return unpackYear(this.#dateBits) as IsoYear; } }
@@ -1206,6 +1303,12 @@ export final class DateTime implements Hashable, Stringable {
     sb.appendByte(84); // 'T'
     appendIsoTime(sb, this.#timeNanos);
     return sb.toString();
+  }
+
+  /** Formats this date-time with configurable precision and rounding. */
+  toString(options: TimeFormatOptions): String {
+    let days = daysFromCivil(unpackYear(this.#dateBits), unpackMonth(this.#dateBits), unpackDay(this.#dateBits));
+    return formatDateTimeWithOptions(days, this.#timeNanos, options);
   }
 
   [Stringable.toString](): String {

@@ -1,0 +1,786 @@
+/**
+ * Strict RFC 9557 / ISO 8601 parser for `Date`, `Time`, `YearMonth`,
+ * `MonthDay`, `DateTime`, `Instant`, `Duration`, and UTC offsets.
+ *
+ * Uses `StringReader` from `zena:core` so byte scanning works identically on
+ * UTF-8 (`core`, `component`, `zena-component`) and UTF-16 (`js`, `zena-js`)
+ * targets.
+ */
+
+import { StringReader } from 'zena:core';
+import { div } from 'zena:math';
+import {
+  NS_PER_HOUR, NS_PER_MINUTE, NS_PER_MS, NS_PER_SECOND, NS_PER_US,
+  daysFromCivil, regulateIsoDate,
+  unpackDay, unpackMonth, unpackYear,
+} from './iso.zena';
+import { Overflow } from './options.zena';
+import { normalizeSecNanos } from './rounding.zena';
+
+// ASCII byte constants.
+let BYTE_PLUS = 43;       // '+'
+let BYTE_COMMA = 44;      // ','
+let BYTE_MINUS = 45;      // '-'
+let BYTE_DOT = 46;        // '.'
+let BYTE_0 = 48;          // '0'
+let BYTE_9 = 57;          // '9'
+let BYTE_COLON = 58;      // ':'
+let BYTE_EQ = 61;         // '='
+let BYTE_BANG = 33;       // '!'
+let BYTE_SPACE = 32;      // ' '
+let BYTE_LBRACKET = 91;   // '['
+let BYTE_RBRACKET = 93;   // ']'
+let BYTE_UNDERSCORE = 95; // '_'
+let BYTE_LOWER_A = 97;
+let BYTE_LOWER_Z = 122;
+
+function isDigit(b: i32) {
+  return b >= BYTE_0 && b <= BYTE_9;
+}
+
+function isLowerAlpha(b: i32) {
+  return b >= BYTE_LOWER_A && b <= BYTE_LOWER_Z;
+}
+
+function toUpperAscii(b: i32) {
+  return if (b >= BYTE_LOWER_A && b <= BYTE_LOWER_Z) b - 32 else b;
+}
+
+/** Reads exactly `count` ASCII digits, returning `(true, value)` or `(false, 0)`. */
+function readExactDigits(r: StringReader, count: i32): inline (boolean, i32) {
+  var value = 0;
+  var i = 0;
+  while (i < count) {
+    let b = r.peekByte();
+    if (!isDigit(b)) {
+      return (false, 0);
+    }
+    r.advanceByte();
+    value = value * 10 + (b - BYTE_0);
+    i += 1;
+  }
+  return (true, value);
+}
+
+/** Reads 1 or more ASCII digits into `i64`, returning `(true, value)` or `(false, 0)`. */
+function readUnsignedI64(r: StringReader): inline (boolean, i64) {
+  let first = r.peekByte();
+  if (!isDigit(first)) {
+    return (false, 0 as i64);
+  }
+  var value: i64 = 0;
+  while (isDigit(r.peekByte())) {
+    let d = (r.advanceByte() - BYTE_0) as i64;
+    if (value > (922337203685477580 as i64)) {
+      return (false, 0 as i64);
+    }
+    value = value * (10 as i64) + d;
+  }
+  return (true, value);
+}
+
+/**
+ * Reads an ISO 8601 year: `YYYY` or `[+-]YYYYYY` (rejecting `-000000`).
+ * Returns `(true, year)` or `(false, 0)`.
+ */
+function readYear(r: StringReader): inline (boolean, i32) {
+  let first = r.peekByte();
+  if (first == BYTE_PLUS || first == BYTE_MINUS) {
+    r.advanceByte();
+    let (ok, mag) = readExactDigits(r, 6);
+    if (!ok) return (false, 0);
+    if (first == BYTE_MINUS && mag == 0) {
+      // Temporal forbids -000000.
+      return (false, 0);
+    }
+    return (true, if (first == BYTE_MINUS) -mag else mag);
+  }
+  return readExactDigits(r, 4);
+}
+
+/**
+ * Reads an ISO date (`YYYY-MM-DD`, `±YYYYYY-MM-DD`, or basic `YYYYMMDD` / `±YYYYYYMMDD`).
+ * Returns `(true, year, month, day)` or `(false, 0, 0, 0)`.
+ */
+function readDateParts(r: StringReader): inline (boolean, i32, i32, i32) {
+  let (yOk, year) = readYear(r);
+  if (!yOk) return (false, 0, 0, 0);
+
+  let extended = r.peekByte() == BYTE_MINUS;
+  if (extended) {
+    r.advanceByte();
+  }
+  let (mOk, month) = readExactDigits(r, 2);
+  if (!mOk) return (false, 0, 0, 0);
+
+  if (extended) {
+    if (r.peekByte() != BYTE_MINUS) return (false, 0, 0, 0);
+    r.advanceByte();
+  }
+  let (dOk, day) = readExactDigits(r, 2);
+  if (!dOk) return (false, 0, 0, 0);
+
+  return (true, year, month, day);
+}
+
+/**
+ * Reads 1..9 fractional digits after `.` or `,`, scaled to nanoseconds (`0..999_999_999`).
+ */
+function readFractionNanos(r: StringReader): inline (boolean, i32) {
+  let first = r.peekByte();
+  if (!isDigit(first)) {
+    return (false, 0);
+  }
+  var nanos = 0;
+  var scale = 100000000;
+  var count = 0;
+  while (isDigit(r.peekByte())) {
+    let d = r.advanceByte() - BYTE_0;
+    count += 1;
+    if (count > 9) {
+      return (false, 0);
+    }
+    nanos += d * scale;
+    scale = div(scale, 10);
+  }
+  return (true, nanos);
+}
+
+/**
+ * Reads an ISO time (`HH`, `HH:MM`, `HH:MM:SS[.fff...]`, or basic `HHMM`, `HHMMSS[.fff...]`).
+ * Constrains leap second `60` to `59` per TC39 Temporal.
+ * Returns `(true, nanosSinceMidnight)` or `(false, 0)`.
+ */
+function readTimeParts(r: StringReader): inline (boolean, i64) {
+  let (hOk, hour) = readExactDigits(r, 2);
+  if (!hOk || hour > 23) return (false, 0 as i64);
+
+  var minute = 0;
+  var second = 0;
+  var subNanos = 0;
+
+  let b1 = r.peekByte();
+  if (b1 == BYTE_COLON) {
+    r.advanceByte();
+    let (mOk, m) = readExactDigits(r, 2);
+    if (!mOk || m > 59) return (false, 0 as i64);
+    minute = m;
+
+    if (r.peekByte() == BYTE_COLON) {
+      r.advanceByte();
+      let (sOk, s) = readExactDigits(r, 2);
+      if (!sOk || s > 60) return (false, 0 as i64);
+      second = if (s == 60) 59 else s;
+
+      let sep = r.peekByte();
+      if (sep == BYTE_DOT || sep == BYTE_COMMA) {
+        r.advanceByte();
+        let (fOk, f) = readFractionNanos(r);
+        if (!fOk) return (false, 0 as i64);
+        subNanos = f;
+      }
+    }
+  } else if (isDigit(b1)) {
+    let (mOk, m) = readExactDigits(r, 2);
+    if (!mOk || m > 59) return (false, 0 as i64);
+    minute = m;
+
+    if (isDigit(r.peekByte())) {
+      let (sOk, s) = readExactDigits(r, 2);
+      if (!sOk || s > 60) return (false, 0 as i64);
+      second = if (s == 60) 59 else s;
+
+      let sep = r.peekByte();
+      if (sep == BYTE_DOT || sep == BYTE_COMMA) {
+        r.advanceByte();
+        let (fOk, f) = readFractionNanos(r);
+        if (!fOk) return (false, 0 as i64);
+        subNanos = f;
+      }
+    }
+  }
+
+  let total = (hour as i64) * NS_PER_HOUR +
+    (minute as i64) * NS_PER_MINUTE +
+    (second as i64) * NS_PER_SECOND +
+    (subNanos as i64);
+  return (true, total);
+}
+
+/**
+ * Reads a numeric UTC offset (`[+-]HH`, `[+-]HH:MM`, `[+-]HHMM`,
+ * `[+-]HH:MM:SS[.fff...]`, or `[+-]HHMMSS[.fff...]`).
+ * Returns `(true, offsetNanos)` or `(false, 0)`.
+ */
+export function readNumericOffsetNanos(r: StringReader): inline (boolean, i64) {
+  let signByte = r.peekByte();
+  if (signByte != BYTE_PLUS && signByte != BYTE_MINUS) {
+    return (false, 0 as i64);
+  }
+  r.advanceByte();
+  let sign = if (signByte == BYTE_MINUS) -1 as i64 else 1 as i64;
+
+  let (hOk, hour) = readExactDigits(r, 2);
+  if (!hOk || hour > 23) return (false, 0 as i64);
+
+  var minute = 0;
+  var second = 0;
+  var subNanos = 0;
+
+  let b1 = r.peekByte();
+  if (b1 == BYTE_COLON) {
+    r.advanceByte();
+    let (mOk, m) = readExactDigits(r, 2);
+    if (!mOk || m > 59) return (false, 0 as i64);
+    minute = m;
+
+    if (r.peekByte() == BYTE_COLON) {
+      r.advanceByte();
+      let (sOk, s) = readExactDigits(r, 2);
+      if (!sOk || s > 59) return (false, 0 as i64);
+      second = s;
+
+      let sep = r.peekByte();
+      if (sep == BYTE_DOT || sep == BYTE_COMMA) {
+        r.advanceByte();
+        let (fOk, f) = readFractionNanos(r);
+        if (!fOk) return (false, 0 as i64);
+        subNanos = f;
+      }
+    }
+  } else if (isDigit(b1)) {
+    let (mOk, m) = readExactDigits(r, 2);
+    if (!mOk || m > 59) return (false, 0 as i64);
+    minute = m;
+
+    if (isDigit(r.peekByte())) {
+      let (sOk, s) = readExactDigits(r, 2);
+      if (!sOk || s > 59) return (false, 0 as i64);
+      second = s;
+
+      let sep = r.peekByte();
+      if (sep == BYTE_DOT || sep == BYTE_COMMA) {
+        r.advanceByte();
+        let (fOk, f) = readFractionNanos(r);
+        if (!fOk) return (false, 0 as i64);
+        subNanos = f;
+      }
+    }
+  }
+
+  let mag = (hour as i64) * NS_PER_HOUR +
+    (minute as i64) * NS_PER_MINUTE +
+    (second as i64) * NS_PER_SECOND +
+    (subNanos as i64);
+  return (true, sign * mag);
+}
+
+/**
+ * Reads trailing RFC 9557 bracket annotations (`[TimeZone]`, `[key=val]`, `[!key=val]`).
+ * Returns `(ok, timeZoneIdOrNull)`.
+ * Rejects unknown critical annotations (`[!...]`) and non-`iso8601` calendars.
+ */
+export function readAnnotations(r: StringReader): inline (boolean, String | null) {
+  var tzId: String | null = null;
+  var seenTag = false;
+  var seenCalendar = false;
+
+  while (r.peekByte() == BYTE_LBRACKET) {
+    r.advanceByte(); // '['
+    var critical = false;
+    if (r.peekByte() == BYTE_BANG) {
+      critical = true;
+      r.advanceByte();
+    }
+
+    let start = r.mark();
+    var eqPos = -1;
+    while (!r.isAtEnd && r.peekByte() != BYTE_RBRACKET) {
+      let b = r.peekByte();
+      if (b == BYTE_EQ && eqPos < 0) {
+        eqPos = r.position;
+      }
+      if (b < 33 || b > 126 || b == BYTE_LBRACKET) {
+        return (false, null);
+      }
+      r.advanceByte();
+    }
+    if (r.peekByte() != BYTE_RBRACKET) {
+      return (false, null);
+    }
+    let content = r.sliceFrom(start);
+    r.advanceByte(); // ']'
+
+    if (content.length == 0) {
+      return (false, null);
+    }
+
+    if (eqPos < 0) {
+      // Time zone annotation: must appear at most once and before any key=value tag.
+      if (tzId != null || seenTag) {
+        return (false, null);
+      }
+      tzId = content;
+    } else {
+      seenTag = true;
+      let keyLen = eqPos - start;
+      let key = content.sliceBytes(0, keyLen);
+      let val = content.sliceBytes(keyLen + 1, content.length);
+      if (key.length == 0 || val.length == 0) {
+        return (false, null);
+      }
+      // Key must start with a lowercase ASCII letter or '_'.
+      let k0 = key.getByteAt(0);
+      if (!isLowerAlpha(k0) && k0 != BYTE_UNDERSCORE) {
+        return (false, null);
+      }
+      if (key == 'u-ca') {
+        if (seenCalendar && critical) {
+          return (false, null);
+        }
+        seenCalendar = true;
+        if (val != 'iso8601') {
+          // Core zena:time types are ISO 8601 only.
+          return (false, null);
+        }
+      } else if (critical) {
+        // RFC 9557: unknown critical suffix tag must be rejected.
+        return (false, null);
+      }
+    }
+  }
+
+  return (r.isAtEnd, tzId);
+}
+
+// ---------------------------------------------------------------------------
+// Public internal parse entrypoints
+// ---------------------------------------------------------------------------
+
+/**
+ * Parses an ISO 8601 / RFC 9557 `Date` string into packed date bits.
+ * Rejects `Z` designators (per Temporal, UTC timestamps cannot be parsed as plain `Date`).
+ * Returns `(true, dateBits)` or `(false, 0)`.
+ */
+export function parseDateBits(text: String): inline (boolean, i32) {
+  let r = new StringReader(text);
+  let (dOk, year, month, day) = readDateParts(r);
+  if (!dOk) return (false, 0);
+
+  // Optional time part: T/t/space followed by time, optional numeric offset (NOT Z).
+  let sep = r.peekByte();
+  if (sep == 84 || sep == 116 || sep == BYTE_SPACE) { // 'T', 't', ' '
+    r.advanceByte();
+    let (tOk, _) = readTimeParts(r);
+    if (!tOk) return (false, 0);
+    let next = r.peekByte();
+    if (next == 90 || next == 122) { // 'Z' or 'z' forbidden on plain Date
+      return (false, 0);
+    }
+    if (next == BYTE_PLUS || next == BYTE_MINUS) {
+      let (oOk, _) = readNumericOffsetNanos(r);
+      if (!oOk) return (false, 0);
+    }
+  } else if (sep == 90 || sep == 122 || sep == BYTE_PLUS || sep == BYTE_MINUS) {
+    return (false, 0);
+  }
+
+  let (aOk, _) = readAnnotations(r);
+  if (!aOk) return (false, 0);
+
+  try {
+    let bits = regulateIsoDate(year, month, day, Overflow.Reject);
+    return (true, bits);
+  } catch (e) {
+    return (false, 0);
+  }
+}
+
+/**
+ * Parses an ISO 8601 / RFC 9557 `Time` string into nanoseconds since midnight.
+ * Accepts standalone time (`14:30:00`), `T`-prefixed time (`T14:30`), or full
+ * date-time without `Z` (`2026-12-22T14:30:00`).
+ * Returns `(true, timeNanos)` or `(false, 0)`.
+ */
+export function parseTimeNanos(text: String): inline (boolean, i64) {
+  let r = new StringReader(text);
+  var nanos: i64 = 0;
+
+  let b0 = r.peekByte();
+  if (b0 == 84 || b0 == 116) { // 'T' or 't'
+    r.advanceByte();
+    let (tOk, n) = readTimeParts(r);
+    if (!tOk) return (false, 0 as i64);
+    nanos = n;
+  } else {
+    // Try standalone time first; if followed by '-', it may be a full date-time.
+    let (dOk, year, month, day) = readDateParts(r);
+    let afterDate = r.peekByte();
+    if (dOk && (afterDate == 84 || afterDate == 116 || afterDate == BYTE_SPACE)) {
+      // Validate the date portion too!
+      try {
+        regulateIsoDate(year, month, day, Overflow.Reject);
+      } catch (e) {
+        return (false, 0 as i64);
+      }
+      r.advanceByte();
+      let (tOk, n) = readTimeParts(r);
+      if (!tOk) return (false, 0 as i64);
+      nanos = n;
+    } else {
+      let r2 = new StringReader(text);
+      let (tOk, n) = readTimeParts(r2);
+      if (!tOk) return (false, 0 as i64);
+      let next = r2.peekByte();
+      if (next == 90 || next == 122) return (false, 0 as i64);
+      if (next == BYTE_PLUS || next == BYTE_MINUS) {
+        let (oOk, _) = readNumericOffsetNanos(r2);
+        if (!oOk) return (false, 0 as i64);
+      }
+      let (aOk, _) = readAnnotations(r2);
+      if (!aOk) return (false, 0 as i64);
+      return (true, n);
+    }
+  }
+
+  let next = r.peekByte();
+  if (next == 90 || next == 122) return (false, 0 as i64);
+  if (next == BYTE_PLUS || next == BYTE_MINUS) {
+    let (oOk, _) = readNumericOffsetNanos(r);
+    if (!oOk) return (false, 0 as i64);
+  }
+  let (aOk, _) = readAnnotations(r);
+  if (!aOk) return (false, 0 as i64);
+  return (true, nanos);
+}
+
+/**
+ * Parses an ISO 8601 / RFC 9557 `DateTime` string into `(ok, dateBits, timeNanos)`.
+ * Rejects `Z` designators.
+ */
+export function parseDateTimeParts(text: String): inline (boolean, i32, i64) {
+  let r = new StringReader(text);
+  let (dOk, year, month, day) = readDateParts(r);
+  if (!dOk) return (false, 0, 0 as i64);
+
+  var timeNanos: i64 = 0;
+  let sep = r.peekByte();
+  if (sep == 84 || sep == 116 || sep == BYTE_SPACE) {
+    r.advanceByte();
+    let (tOk, n) = readTimeParts(r);
+    if (!tOk) return (false, 0, 0 as i64);
+    timeNanos = n;
+  }
+
+  let next = r.peekByte();
+  if (next == 90 || next == 122) {
+    return (false, 0, 0 as i64);
+  }
+  if (next == BYTE_PLUS || next == BYTE_MINUS) {
+    if (sep != 84 && sep != 116 && sep != BYTE_SPACE) {
+      return (false, 0, 0 as i64);
+    }
+    let (oOk, _) = readNumericOffsetNanos(r);
+    if (!oOk) return (false, 0, 0 as i64);
+  }
+
+  let (aOk, _) = readAnnotations(r);
+  if (!aOk) return (false, 0, 0 as i64);
+
+  try {
+    let bits = regulateIsoDate(year, month, day, Overflow.Reject);
+    return (true, bits, timeNanos);
+  } catch (e) {
+    return (false, 0, 0 as i64);
+  }
+}
+
+/**
+ * Parses an ISO 8601 `YearMonth` string (`YYYY-MM`, `±YYYYYY-MM`, `YYYYMM`, or full date).
+ * Returns `(ok, year, month)`.
+ */
+export function parseYearMonthParts(text: String): inline (boolean, i32, i32) {
+  let r = new StringReader(text);
+  let (yOk, year) = readYear(r);
+  if (!yOk) return (false, 0, 0);
+
+  let extended = r.peekByte() == BYTE_MINUS;
+  if (extended) r.advanceByte();
+
+  let (mOk, month) = readExactDigits(r, 2);
+  if (!mOk || month < 1 || month > 12) return (false, 0, 0);
+
+  if (r.isAtEnd) {
+    return (true, year, month);
+  }
+  if (r.peekByte() == BYTE_LBRACKET) {
+    let (aOk, _) = readAnnotations(r);
+    return if (aOk) (true, year, month) else (false, 0, 0);
+  }
+  // Fall back to full ISO date string.
+  let (dOk, bits) = parseDateBits(text);
+  if (!dOk) return (false, 0, 0);
+  return (true, unpackYear(bits), unpackMonth(bits));
+}
+
+/**
+ * Parses an ISO 8601 `MonthDay` string (`MM-DD`, `--MM-DD`, `--MMDD`, `MMDD`, or full date).
+ * Returns `(ok, month, day)`.
+ */
+export function parseMonthDayParts(text: String): inline (boolean, i32, i32) {
+  let r = new StringReader(text);
+  if (r.peekByte() == BYTE_MINUS && r.peekByteAt(1) == BYTE_MINUS) {
+    r.advanceByte();
+    r.advanceByte();
+    let (mOk, month) = readExactDigits(r, 2);
+    if (!mOk) return (false, 0, 0);
+    if (r.peekByte() == BYTE_MINUS) r.advanceByte();
+    let (dOk, day) = readExactDigits(r, 2);
+    if (!dOk) return (false, 0, 0);
+    let (aOk, _) = readAnnotations(r);
+    if (!aOk) return (false, 0, 0);
+    return (true, month, day);
+  }
+
+  // Try MM-DD (5 chars or followed by '[')
+  if (isDigit(r.peekByte()) && isDigit(r.peekByteAt(1)) && r.peekByteAt(2) == BYTE_MINUS) {
+    let (mOk, month) = readExactDigits(r, 2);
+    r.advanceByte(); // '-'
+    let (dOk, day) = readExactDigits(r, 2);
+    if (mOk && dOk) {
+      let (aOk, _) = readAnnotations(r);
+      if (aOk) return (true, month, day);
+    }
+  }
+
+  // Try MMDD (4 digits)
+  if (text.length == 4) {
+    let r2 = new StringReader(text);
+    let (mOk, month) = readExactDigits(r2, 2);
+    let (dOk, day) = readExactDigits(r2, 2);
+    if (mOk && dOk && r2.isAtEnd) {
+      return (true, month, day);
+    }
+  }
+
+  // Fall back to full ISO date string.
+  let (dOk, bits) = parseDateBits(text);
+  if (!dOk) return (false, 0, 0);
+  return (true, unpackMonth(bits), unpackDay(bits));
+}
+
+/**
+ * Parses an RFC 9557 / ISO 8601 `Instant` string (requires `Z` or numeric UTC offset).
+ * Returns `(ok, epochSeconds, subsecondNanos)`.
+ */
+export function parseInstantParts(text: String): inline (boolean, i64, i32) {
+  let r = new StringReader(text);
+  let (dOk, year, month, day) = readDateParts(r);
+  if (!dOk) return (false, 0 as i64, 0);
+
+  let sep = r.peekByte();
+  if (sep != 84 && sep != 116 && sep != BYTE_SPACE) {
+    return (false, 0 as i64, 0);
+  }
+  r.advanceByte();
+
+  let (tOk, timeNanos) = readTimeParts(r);
+  if (!tOk) return (false, 0 as i64, 0);
+
+  var offsetNanos: i64 = 0;
+  let offByte = r.peekByte();
+  if (offByte == 90 || offByte == 122) { // 'Z' or 'z'
+    r.advanceByte();
+  } else if (offByte == BYTE_PLUS || offByte == BYTE_MINUS) {
+    let (oOk, off) = readNumericOffsetNanos(r);
+    if (!oOk) return (false, 0 as i64, 0);
+    offsetNanos = off;
+  } else {
+    // Instant requires Z or a numeric offset.
+    return (false, 0 as i64, 0);
+  }
+
+  let (aOk, _) = readAnnotations(r);
+  if (!aOk) return (false, 0 as i64, 0);
+
+  try {
+    regulateIsoDate(year, month, day, Overflow.Reject);
+  } catch (e) {
+    return (false, 0 as i64, 0);
+  }
+
+  let epochDays = daysFromCivil(year, month, day);
+  let timeSecs = div(timeNanos, NS_PER_SECOND);
+  let timeSubNanos = timeNanos - timeSecs * NS_PER_SECOND;
+  let offSecs = div(offsetNanos, NS_PER_SECOND);
+  let offSubNanos = offsetNanos - offSecs * NS_PER_SECOND;
+
+  let rawSecs = epochDays * (86400 as i64) + timeSecs - offSecs;
+  let rawSubNanos = timeSubNanos - offSubNanos;
+  let (secs, nanos) = normalizeSecNanos(rawSecs, rawSubNanos);
+  return (true, secs, nanos);
+}
+
+/**
+ * Parses an ISO 8601 duration string (`[+-]P[nY][nM][nW][nD][T[nH][nM][nS]]`)
+ * with optional fractional last time component.
+ * Returns `(ok, years, months, weeks, days, hours, minutes, seconds, ms, us, ns)`.
+ */
+export function parseDurationParts(
+  text: String
+): inline (boolean, i32, i32, i32, i32, i64, i64, i64, i64, i64, i64) {
+  let r = new StringReader(text);
+  var sign: i64 = 1;
+  let first = r.peekByte();
+  if (first == BYTE_MINUS) {
+    sign = -1 as i64;
+    r.advanceByte();
+  } else if (first == BYTE_PLUS) {
+    r.advanceByte();
+  }
+
+  if (toUpperAscii(r.peekByte()) != 80) { // 'P'
+    return (false, 0, 0, 0, 0, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64);
+  }
+  r.advanceByte();
+
+  var years = 0;
+  var months = 0;
+  var weeks = 0;
+  var days = 0;
+  var hours: i64 = 0;
+  var minutes: i64 = 0;
+  var seconds: i64 = 0;
+  var milliseconds: i64 = 0;
+  var microseconds: i64 = 0;
+  var nanoseconds: i64 = 0;
+
+  var anyPart = false;
+  var dateStage = 0; // 0=none, 1=Y, 2=M, 3=W, 4=D
+
+  // Date part before 'T'
+  while (!r.isAtEnd && toUpperAscii(r.peekByte()) != 84) {
+    let (nOk, val) = readUnsignedI64(r);
+    if (!nOk) {
+      return (false, 0, 0, 0, 0, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64);
+    }
+    let unit = toUpperAscii(r.advanceByte());
+    if (unit == 89 && dateStage < 1) { // 'Y'
+      years = (val * sign) as i32;
+      dateStage = 1;
+      anyPart = true;
+    } else if (unit == 77 && dateStage < 2) { // 'M'
+      months = (val * sign) as i32;
+      dateStage = 2;
+      anyPart = true;
+    } else if (unit == 87 && dateStage < 3) { // 'W'
+      weeks = (val * sign) as i32;
+      dateStage = 3;
+      anyPart = true;
+    } else if (unit == 68 && dateStage < 4) { // 'D'
+      days = (val * sign) as i32;
+      dateStage = 4;
+      anyPart = true;
+    } else {
+      return (false, 0, 0, 0, 0, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64);
+    }
+  }
+
+  // Time part after 'T'
+  if (toUpperAscii(r.peekByte()) == 84) { // 'T'
+    r.advanceByte();
+    var anyTime = false;
+    var timeStage = 0; // 0=none, 1=H, 2=M, 3=S
+    var hadFraction = false;
+
+    while (!r.isAtEnd) {
+      if (hadFraction) {
+        // Fractional component must be the last component.
+        return (false, 0, 0, 0, 0, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64);
+      }
+      let (nOk, val) = readUnsignedI64(r);
+      if (!nOk) {
+        return (false, 0, 0, 0, 0, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64);
+      }
+      var fracNanos = 0;
+      let sep = r.peekByte();
+      if (sep == BYTE_DOT || sep == BYTE_COMMA) {
+        r.advanceByte();
+        let (fOk, fn) = readFractionNanos(r);
+        if (!fOk) {
+          return (false, 0, 0, 0, 0, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64);
+        }
+        fracNanos = fn;
+        hadFraction = true;
+      }
+
+      let unit = toUpperAscii(r.advanceByte());
+      if (unit == 72 && timeStage < 1) { // 'H'
+        hours = val * sign;
+        if (fracNanos != 0) {
+          // fracNanos / 1e9 hours = fracNanos * 3600 ns
+          let totalNs = (fracNanos as i64) * (3600 as i64);
+          let m = div(totalNs, NS_PER_MINUTE);
+          let remM = totalNs - m * NS_PER_MINUTE;
+          let s = div(remM, NS_PER_SECOND);
+          let remS = remM - s * NS_PER_SECOND;
+          let ms = div(remS, NS_PER_MS);
+          let remMs = remS - ms * NS_PER_MS;
+          let us = div(remMs, NS_PER_US);
+          let ns = remMs - us * NS_PER_US;
+          minutes = m * sign;
+          seconds = s * sign;
+          milliseconds = ms * sign;
+          microseconds = us * sign;
+          nanoseconds = ns * sign;
+        }
+        timeStage = 1;
+        anyTime = true;
+      } else if (unit == 77 && timeStage < 2) { // 'M'
+        minutes = val * sign;
+        if (fracNanos != 0) {
+          // fracNanos / 1e9 minutes = fracNanos * 60 ns
+          let totalNs = (fracNanos as i64) * (60 as i64);
+          let s = div(totalNs, NS_PER_SECOND);
+          let remS = totalNs - s * NS_PER_SECOND;
+          let ms = div(remS, NS_PER_MS);
+          let remMs = remS - ms * NS_PER_MS;
+          let us = div(remMs, NS_PER_US);
+          let ns = remMs - us * NS_PER_US;
+          seconds = s * sign;
+          milliseconds = ms * sign;
+          microseconds = us * sign;
+          nanoseconds = ns * sign;
+        }
+        timeStage = 2;
+        anyTime = true;
+      } else if (unit == 83 && timeStage < 3) { // 'S'
+        seconds = val * sign;
+        if (fracNanos != 0) {
+          let totalNs = fracNanos as i64;
+          let ms = div(totalNs, NS_PER_MS);
+          let remMs = totalNs - ms * NS_PER_MS;
+          let us = div(remMs, NS_PER_US);
+          let ns = remMs - us * NS_PER_US;
+          milliseconds = ms * sign;
+          microseconds = us * sign;
+          nanoseconds = ns * sign;
+        }
+        timeStage = 3;
+        anyTime = true;
+      } else {
+        return (false, 0, 0, 0, 0, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64);
+      }
+    }
+
+    if (!anyTime) {
+      return (false, 0, 0, 0, 0, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64);
+    }
+    anyPart = true;
+  }
+
+  if (!anyPart || !r.isAtEnd) {
+    return (false, 0, 0, 0, 0, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64);
+  }
+  return (true, years, months, weeks, days, hours, minutes, seconds, milliseconds, microseconds, nanoseconds);
+}
