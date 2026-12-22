@@ -17,7 +17,7 @@
  * are.
  */
 
-import { Disposable, Encoding, newByteArray } from 'zena:core';
+import { Disposable, Encoding, Sendable, newByteArray } from 'zena:core';
 import { Memory, defaultAllocator } from 'zena:memory';
 
 let mem = Memory.default;
@@ -52,9 +52,18 @@ function copyMemory(target: i32, source: i32, length: i32) {
   }
 }
 
-function endedEarly(wanted: i32, left: i32): never {
+function endedEarly(wanted: i64, left: i32): never {
   throw new Error(`a message ended early: ${wanted} bytes wanted, ${left} left`);
 }
+
+/** The most bytes a message holds: addresses are `i32`s. */
+let longestMessage: i64 = 2147483647;
+
+// What the compiler's encoders and decoders call (`encode`, `decode`),
+// through the `$message…` functions at the end of this file.
+symbol room;
+symbol take;
+symbol count;
 
 /**
  * A message being written. It owns a buffer in linear memory, which the
@@ -175,6 +184,25 @@ export final class MessageWriter implements Disposable {
     return this.#start;
   }
 
+  /**
+   * Makes room for `count` more values of `size` bytes each, counts
+   * them as written, and returns the address of the first. The caller
+   * stores every byte of them before it asks the writer for anything
+   * else, since more room can move the message.
+   */
+  [room](count: i32, size: i32): i32 {
+    let at = this.length;
+    let needed = (at as i64) + (count as i64) * (size as i64);
+    if (needed > (this.#capacity as i64)) {
+      if (needed > longestMessage) {
+        throw new Error('a message cannot be longer than 2 GiB');
+      }
+      this.#grow(needed as i32);
+    }
+    this.#length = needed as i32;
+    return this.#start + at;
+  }
+
   [Disposable.dispose](): void {
     if (this.#capacity > 0) {
       defaultAllocator.free(this.#start);
@@ -211,7 +239,7 @@ export final class MessageReader implements Disposable {
   #take(count: i32): i32 {
     let left = this.#length - this.#position;
     if (count < 0 || count > left) {
-      endedEarly(count, left);
+      endedEarly(count as i64, left);
     }
     let at = this.#start + this.#position;
     this.#position += count;
@@ -293,6 +321,37 @@ export final class MessageReader implements Disposable {
     this.#length = length;
   }
 
+  /**
+   * The address of the next `count` values of `size` bytes each, after
+   * stepping over them. Throws when the message does not hold them.
+   */
+  [take](count: i32, size: i32): i32 {
+    let bytes = (count as i64) * (size as i64);
+    let left = this.#length - this.#position;
+    if (count < 0 || bytes > (left as i64)) {
+      endedEarly(bytes, left);
+    }
+    let at = this.#start + this.#position;
+    this.#position += bytes as i32;
+    return at;
+  }
+
+  /**
+   * Reads the length of an array whose elements take at least `size`
+   * bytes each. Throws when the rest of the message cannot hold that
+   * many, so that a wrong length does not become a huge array.
+   */
+  [count](size: i32): i32 {
+    let length = this.readI32();
+    let left = this.#length - this.#position;
+    if (length < 0 || (length as i64) * (size as i64) > (left as i64)) {
+      throw new Error(
+        `a message ended early: an array of ${length} elements, ${left} bytes left`,
+      );
+    }
+    return length;
+  }
+
   [Disposable.dispose](): void {
     if (this.#length > 0) {
       defaultAllocator.free(this.#start);
@@ -301,4 +360,56 @@ export final class MessageReader implements Disposable {
     this.#length = 0;
     this.#position = 0;
   }
+}
+
+/**
+ * Writes `value` to `writer`. The compiler writes the code for the type
+ * `T`: a store for each number, and a function for each tuple, record
+ * and array type in it. So a message is written without a description
+ * of its type, and `decode` of the same type reads it back.
+ *
+ * What a message can hold so far: numbers, booleans, enums, strings,
+ * tuples, records without optional fields, arrays, and `T | null` of
+ * these. Any other type is an error where the program is compiled.
+ *
+ * ```zena
+ * using writer = new MessageWriter();
+ * encode(writer, {name: 'origin', at: (0.0, 0.0)});
+ * ```
+ */
+@intrinsic('message.encode')
+export declare function encode<T extends Sendable>(writer: MessageWriter, value: T): void;
+
+/**
+ * Reads a value of type `T` from `reader`, which `encode` wrote with
+ * the same type. The bytes do not say what they are: reading another
+ * type gives other values, or throws when the message ends early.
+ *
+ * ```zena
+ * let place = decode<{name: String, at: (f64, f64)}>(reader);
+ * ```
+ */
+@intrinsic('message.decode')
+export declare function decode<T extends Sendable>(reader: MessageReader): T;
+
+// The compiler finds these four by name (codegen/message-codec.zena).
+
+export function $messageRoom(writer: MessageWriter, count: i32, size: i32): i32 {
+  return writer.[room](count, size);
+}
+
+export function $messageTake(reader: MessageReader, count: i32, size: i32): i32 {
+  return reader.[take](count, size);
+}
+
+export function $messageCount(reader: MessageReader, size: i32): i32 {
+  return reader.[count](size);
+}
+
+export function $messageWriteString(writer: MessageWriter, text: String): void {
+  writer.writeString(text);
+}
+
+export function $messageReadString(reader: MessageReader): String {
+  return reader.readString();
 }

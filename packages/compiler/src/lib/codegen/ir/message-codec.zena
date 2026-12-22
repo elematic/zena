@@ -1,0 +1,601 @@
+/**
+ * Lowering of worker messages (docs/design/concurrency.md, "How
+ * encoders are built"): the intrinsics `message.encode<T>` and
+ * `message.decode<T>` of `zena:worker`, and the function per tuple,
+ * record and array type that they call. ../message-codec.zena says
+ * which part of a message each type is; reachability registers the
+ * functions (`noteMessageCodec`).
+ *
+ * A message is bytes in linear memory, which the standard library's
+ * `MessageWriter` and `MessageReader` own. The code here asks them for
+ * the address of a run of bytes, `$messageRoom` to write and
+ * `$messageTake` to read, and stores or loads at offsets from it. A
+ * value whose size is known here, a number or a tuple or record of
+ * numbers, is one such request. So is an array of such values.
+ */
+import { CallExpression } from '../../ast.zena';
+import {
+  FunctionType, RecordType, TupleType, Type, isSignedNarrowIntType,
+} from '../../types.zena';
+import {
+  ValType, ValTypeF32, ValTypeF64, ValTypeI16, ValTypeI32, ValTypeI64, ValTypeI8,
+  ValTypeRef, isNullableAnyRef, isRefValType, refTargetOf,
+} from '../wasm.zena';
+import { WasmArray, WasmFunction, WasmStruct, asWasmArray } from '../wasm-module.zena';
+import { typeToValType } from '../type-mapping.zena';
+import {
+  ElementsPart, MessagePart, MessageScalar, NotBuiltPart, NullablePart, RecordPart,
+  ScalarPart, TextPart, TuplePart, messageCountFunction, messageFixedSize,
+  messageFunctionType, messageKey, messageLibrary, messagePartOf,
+  messageReadStringFunction, messageRecordFields,
+  messageRoomFunction, messageScalarSize, messageTakeFunction,
+  messageWriteStringFunction,
+} from '../message-codec.zena';
+import { IrBody, IrOp, IrRefField, IrRefFunc, IrRefType } from './ir.zena';
+import { lowerExpr } from './lowering.zena';
+import {
+  LoweringContext, ZirUnsupported, noValues, oneValue, twoValues,
+} from './lowering-context.zena';
+import { growable } from 'zena:core';
+
+function bail(cx: LoweringContext, reason: String): never {
+  throw new ZirUnsupported(`${reason} @${cx.func.name ?? '?'}`);
+}
+
+function i32Type(): ValType {
+  return new ValTypeI32();
+}
+
+function constant(cx: LoweringContext, value: i32) {
+  return cx.b.constI32(value, i32Type());
+}
+
+/** One of the standard library's functions, which reachability queued. */
+function helper(cx: LoweringContext, name: String) {
+  let found = cx.wasm.getStdlibFunc(messageLibrary, name);
+  if (found == null) {
+    bail(cx, `message helper ${name} was not reached`);
+  }
+  return found;
+}
+
+/**
+ * The address of `count` values of `size` bytes each: room for them in
+ * a writer, or the next ones of a reader, which checks that the
+ * message holds them.
+ */
+function region(cx: LoweringContext, encodes: boolean, buffer: i32, count: i32, size: i32) {
+  let fn = helper(cx, if (encodes) messageRoomFunction else messageTakeFunction);
+  let sig = fn.signature;
+  if (sig.params.length != 3 || sig.returns.length != 1) {
+    bail(cx, 'message helper shape');
+  }
+  let args = growable<i32>([cx.coerceTo(buffer, sig.params[0]), count, constant(cx, size)]);
+  return cx.b.callFunc(cx.b.addRef(new IrRefFunc(fn)), args, sig.returns[0]);
+}
+
+function addressAt(cx: LoweringContext, base: i32, offset: i32) {
+  if (offset == 0) {
+    return base;
+  }
+  return cx.b.binary(IrOp.i32_add, i32Type(), base, constant(cx, offset));
+}
+
+function store(cx: LoweringContext, op: IrOp, at: i32, value: i32) {
+  cx.b.emitVoid(op, cx.b.pushExtra(twoValues(at, value)), 0);
+}
+
+/** Stores a number or boolean at `at`, little-endian and not aligned. */
+function storeScalar(cx: LoweringContext, scalar: MessageScalar, at: i32, value: i32) {
+  match (scalar) {
+    case MessageScalar.Bool: { store(cx, IrOp.i32_store8, at, value); }
+    case MessageScalar.U8: { store(cx, IrOp.i32_store8, at, value); }
+    case MessageScalar.I8: { store(cx, IrOp.i32_store8, at, value); }
+    case MessageScalar.U16: { storeTwoBytes(cx, at, value); }
+    case MessageScalar.I16: { storeTwoBytes(cx, at, value); }
+    case MessageScalar.I32: { store(cx, IrOp.i32_store, at, value); }
+    case MessageScalar.I64: { store(cx, IrOp.i64_store, at, value); }
+    case MessageScalar.F32: { store(cx, IrOp.f32_store, at, value); }
+    case MessageScalar.F64: { store(cx, IrOp.f64_store, at, value); }
+  }
+}
+
+// ZIR has no 16-bit store or load, so a 16-bit number is two bytes.
+function storeTwoBytes(cx: LoweringContext, at: i32, value: i32): void {
+  store(cx, IrOp.i32_store8, at, value);
+  let high = cx.b.binary(IrOp.i32_shr_u, i32Type(), value, constant(cx, 8));
+  store(cx, IrOp.i32_store8, addressAt(cx, at, 1), high);
+}
+
+/** `value`'s low `bits` bits, with the sign of the top one of them. */
+function signExtend(cx: LoweringContext, value: i32, bits: i32) {
+  let shift = constant(cx, 32 - bits);
+  let up = cx.b.binary(IrOp.i32_shl, i32Type(), value, shift);
+  return cx.b.binary(IrOp.i32_shr_s, i32Type(), up, shift);
+}
+
+function loadTwoBytes(cx: LoweringContext, at: i32) {
+  let low = cx.b.emit(IrOp.i32_load8_u, i32Type(), at, 0);
+  let high = cx.b.emit(IrOp.i32_load8_u, i32Type(), addressAt(cx, at, 1), 0);
+  let shifted = cx.b.binary(IrOp.i32_shl, i32Type(), high, constant(cx, 8));
+  return cx.b.binary(IrOp.i32_or, i32Type(), low, shifted);
+}
+
+/** Loads what `storeScalar` stored, in the form the value is carried in. */
+function loadScalar(cx: LoweringContext, scalar: MessageScalar, at: i32) {
+  return match (scalar) {
+    case MessageScalar.Bool: cx.b.emit(IrOp.i32_load8_u, i32Type(), at, 0)
+    case MessageScalar.U8: cx.b.emit(IrOp.i32_load8_u, i32Type(), at, 0)
+    case MessageScalar.I8: signExtend(cx, cx.b.emit(IrOp.i32_load8_u, i32Type(), at, 0), 8)
+    case MessageScalar.U16: loadTwoBytes(cx, at)
+    case MessageScalar.I16: signExtend(cx, loadTwoBytes(cx, at), 16)
+    case MessageScalar.I32: cx.b.emit(IrOp.i32_load, i32Type(), at, 0)
+    case MessageScalar.I64: cx.b.emit(IrOp.i64_load, new ValTypeI64(), at, 0)
+    case MessageScalar.F32: cx.b.emit(IrOp.f32_load, new ValTypeF32(), at, 0)
+    case MessageScalar.F64: cx.b.emit(IrOp.f64_load, new ValTypeF64(), at, 0)
+  };
+}
+
+/** Element `index` of the tuple value `tuple`. */
+function tupleElement(cx: LoweringContext, tuple: i32, index: i32) {
+  let target = refTargetOf(cx.valueTypeOf(tuple));
+  if (!(target is WasmStruct)) {
+    bail(cx, 'message tuple value');
+  }
+  let tupleStruct = target;
+  let name = `${index}`;
+  let field = tupleStruct.fieldIndexByName(name);
+  if (field < 0) {
+    bail(cx, 'message tuple element');
+  }
+  return cx.b.emit(IrOp.struct_get, tupleStruct.fields[field].type, tuple,
+      cx.b.addRef(new IrRefField(tupleStruct, name)));
+}
+
+/**
+ * The parts of the tuple or record value `value` of type `t`, in the
+ * order a message has them, each with its type.
+ */
+function partsOf(cx: LoweringContext, part: MessagePart, value: i32) {
+  let parts = new GrowableArray<(Type, i32)>();
+  match (part) {
+    case TuplePart {tuple}: {
+      let held = cx.coerceTo(value, typeToValType(cx.wasm, tuple));
+      var index = 0;
+      for (let element in tuple.elementTypes) {
+        parts.push((element, tupleElement(cx, held, index)));
+        index += 1;
+      }
+    }
+    case RecordPart {record}: {
+      let dispatch = cx.recordDispatchOf(record);
+      for (let (name, fieldType) in messageRecordFields(record)) {
+        parts.push((fieldType, cx.recordDispatchRead(dispatch, name, value)));
+      }
+    }
+    case _: {
+      bail(cx, 'message parts of a type without parts');
+    }
+  }
+  return parts;
+}
+
+/**
+ * Stores the value `value` of type `t`, whose size is fixed, at
+ * `at + offset`.
+ */
+function storeFixed(cx: LoweringContext, t: Type, at: i32, offset: i32, value: i32): void {
+  let part = messagePartOf(cx.wasm, t);
+  if (part is ScalarPart) {
+    storeScalar(cx, part.scalar, addressAt(cx, at, offset), value);
+    return;
+  }
+  var position = offset;
+  for (let (partType, partValue) in partsOf(cx, part, value)) {
+    storeFixed(cx, partType, at, position, partValue);
+    position += messageFixedSize(cx.wasm, partType);
+  }
+}
+
+/** Calls the encoder of `made`, a tuple, record or array type. */
+function callEncoder(cx: LoweringContext, made: Type, writer: i32, value: i32) {
+  if (let (true, fn) = cx.wasm.messageEncoders.get(messageKey(made))) {
+    let sig = fn.signature;
+    let args = twoValues(cx.coerceTo(writer, sig.params[0]),
+        cx.coerceTo(value, sig.params[1]));
+    cx.b.callFunc(cx.b.addRef(new IrRefFunc(fn)), args, null);
+    return;
+  }
+  bail(cx, 'message encoder not reached');
+}
+
+/** Writes `value`, of type `t`, to the message of `writer`. */
+function encodeValue(cx: LoweringContext, t: Type, writer: i32, value: i32): void {
+  match (messagePartOf(cx.wasm, t)) {
+    case ScalarPart {scalar}: {
+      let at = region(cx, true, writer, constant(cx, 1), messageScalarSize(scalar));
+      storeScalar(cx, scalar, at, value);
+    }
+    case TextPart: {
+      let fn = helper(cx, messageWriteStringFunction);
+      let sig = fn.signature;
+      let args = twoValues(cx.coerceTo(writer, sig.params[0]),
+          cx.coerceTo(value, sig.params[1]));
+      cx.b.callFunc(cx.b.addRef(new IrRefFunc(fn)), args, null);
+    }
+    case NullablePart {inner}: {
+      let flag = region(cx, true, writer, constant(cx, 1), 1);
+      if (!isNullableAnyRef(cx.valueTypeOf(value))) {
+        store(cx, IrOp.i32_store8, flag, constant(cx, 1));
+        encodeValue(cx, inner, writer, value);
+        return;
+      }
+      let isNull = cx.b.emit(IrOp.ref_is_null, i32Type(), value, -1);
+      store(cx, IrOp.i32_store8, flag,
+          cx.b.binary(IrOp.i32_eq, i32Type(), isNull, constant(cx, 0)));
+      let presentB = cx.b.newBlock();
+      let doneB = cx.b.newBlock();
+      cx.b.brIf(isNull, doneB, noValues(), presentB, noValues());
+      cx.b.switchTo(presentB);
+      encodeValue(cx, inner, writer, cx.coerceTo(value, typeToValType(cx.wasm, inner)));
+      cx.b.br(doneB, noValues());
+      cx.b.switchTo(doneB);
+    }
+    case NotBuiltPart {what}: {
+      bail(cx, `message of ${what}`);
+    }
+    case _: {
+      let made = messageFunctionType(cx.wasm, t);
+      if (made == null) {
+        bail(cx, 'message function type');
+      }
+      callEncoder(cx, made, writer, value);
+    }
+  }
+}
+
+/**
+ * A loop over `0..count`, whose body `each` gets the index. Leaves the
+ * builder in the block after the loop.
+ */
+function countedLoop(cx: LoweringContext, from: i32, count: i32, each: (index: i32) => void) {
+  let header = cx.b.newBlock();
+  let index = cx.b.blockParam(header, i32Type());
+  cx.b.br(header, oneValue(constant(cx, from)));
+  cx.b.switchTo(header);
+  let done = cx.b.binary(IrOp.i32_ge_u, i32Type(), index, count);
+  let bodyB = cx.b.newBlock();
+  let exitB = cx.b.newBlock();
+  cx.b.brIf(done, exitB, noValues(), bodyB, noValues());
+  cx.b.switchTo(bodyB);
+  each(index);
+  let next = cx.b.binary(IrOp.i32_add, i32Type(), index, constant(cx, 1));
+  cx.b.br(header, oneValue(next));
+  cx.b.switchTo(exitB);
+}
+
+function arrayOf(cx: LoweringContext, vt: ValType) {
+  let found = asWasmArray(vt);
+  if (found == null) {
+    bail(cx, 'message array type');
+  }
+  return found;
+}
+
+function isPacked(vt: ValType) {
+  return vt is ValTypeI8 || vt is ValTypeI16;
+}
+
+/**
+ * The body of a type's encoder (`messageEncodeType` set): a function of
+ * the writer and the value.
+ */
+export function lowerMessageEncodeFunction(cx: LoweringContext): IrBody {
+  let t = cx.func.messageEncodeType as Type;
+  let sig = cx.func.signature;
+  if (sig.params.length != 2 || sig.returns.length != 0) {
+    bail(cx, 'message encoder shape');
+  }
+  let entry = cx.b.newBlock();
+  let writer = cx.b.blockParam(entry, sig.params[0]);
+  let value = cx.b.blockParam(entry, sig.params[1]);
+  cx.b.switchTo(entry);
+  let part = messagePartOf(cx.wasm, t);
+  if (let ElementsPart {element} = part) {
+    let array = arrayOf(cx, sig.params[1]);
+    let length = cx.b.emit(IrOp.array_len, i32Type(), value, -1);
+    store(cx, IrOp.i32_store, region(cx, true, writer, constant(cx, 1), 4), length);
+    let size = messageFixedSize(cx.wasm, element);
+    let base = if (size >= 0) region(cx, true, writer, length, size) else -1;
+    let elementVt = typeToValType(cx.wasm, element);
+    countedLoop(cx, 0, length, (index) => {
+      var item = -1;
+      if (isPacked(array.elementType)) {
+        let op = if (isSignedNarrowIntType(element)) IrOp.array_get_s else IrOp.array_get_u;
+        item = cx.b.emit(op, i32Type(), value, index);
+      } else {
+        item = cx.reassertNonNull(
+            cx.b.emit(IrOp.array_get, array.elementType, value, index), elementVt);
+      }
+      if (size >= 0) {
+        let offset = cx.b.binary(IrOp.i32_mul, i32Type(), index, constant(cx, size));
+        storeFixed(cx, element, cx.b.binary(IrOp.i32_add, i32Type(), base, offset), 0, item);
+      } else {
+        encodeValue(cx, element, writer, item);
+      }
+    });
+  } else {
+    let size = messageFixedSize(cx.wasm, t);
+    if (size >= 0) {
+      storeFixed(cx, t, region(cx, true, writer, constant(cx, 1), size), 0, value);
+    } else {
+      for (let (partType, partValue) in partsOf(cx, part, value)) {
+        encodeValue(cx, partType, writer, partValue);
+      }
+    }
+  }
+  cx.b.retVoid();
+  return cx.b.finish();
+}
+
+/** The tuple value of type `tuple` with the elements `values`. */
+function buildTuple(cx: LoweringContext, tuple: TupleType, values: GrowableArray<i32>) {
+  let target = refTargetOf(typeToValType(cx.wasm, tuple));
+  if (!(target is WasmStruct)) {
+    bail(cx, 'message tuple type');
+  }
+  let tupleStruct = target;
+  let fields = new GrowableArray<i32>();
+  var index = 0;
+  for (let value in values) {
+    let field = tupleStruct.fieldIndexByName(`${index}`);
+    if (field < 0) {
+      bail(cx, 'message tuple field');
+    }
+    fields.push(cx.coerceTo(value, tupleStruct.fields[field].type));
+    index += 1;
+  }
+  return cx.b.emit(IrOp.struct_new, new ValTypeRef(tupleStruct) as ValType,
+      cx.b.pushArgList(fields), cx.b.addRef(new IrRefType(tupleStruct)));
+}
+
+/**
+ * The record value of type `record` whose fields, in the order of
+ * `messageRecordFields`, are `values`.
+ */
+function buildRecord(cx: LoweringContext, record: RecordType, values: GrowableArray<i32>) {
+  let dispatch = cx.recordDispatchOf(record);
+  let names = messageRecordFields(record);
+  let slots = new GrowableArray<i32>();
+  for (let field in dispatch.fields) {
+    var found = -1;
+    var index = 0;
+    for (let (name, _) in names) {
+      if (field.name != null && (field.name as String) == name) {
+        found = values[index];
+      }
+      index += 1;
+    }
+    if (found < 0) {
+      bail(cx, 'message record field');
+    }
+    slots.push(cx.coerceTo(found, field.type));
+  }
+  return cx.packRecord(dispatch, slots);
+}
+
+/**
+ * The tuple or record of type `t` whose parts `read` gives: called
+ * with each part's type, in the order a message has them.
+ */
+function buildFrom(cx: LoweringContext, t: Type, read: (partType: Type) => i32): i32 {
+  let values = new GrowableArray<i32>();
+  return match (messagePartOf(cx.wasm, t)) {
+    case TuplePart {tuple}: {
+      for (let element in tuple.elementTypes) {
+        values.push(read(element));
+      }
+      buildTuple(cx, tuple, values)
+    }
+    case RecordPart {record}: {
+      for (let (_, fieldType) in messageRecordFields(record)) {
+        values.push(read(fieldType));
+      }
+      buildRecord(cx, record, values)
+    }
+    case _: bail(cx, 'message value without parts')
+  };
+}
+
+/** The value of type `t`, whose size is fixed, that is at `at + offset`. */
+function loadFixed(cx: LoweringContext, t: Type, at: i32, offset: i32): i32 {
+  let part = messagePartOf(cx.wasm, t);
+  if (part is ScalarPart) {
+    return loadScalar(cx, part.scalar, addressAt(cx, at, offset));
+  }
+  var position = offset;
+  return buildFrom(cx, t, (partType) => {
+    let value = loadFixed(cx, partType, at, position);
+    position += messageFixedSize(cx.wasm, partType);
+    return value;
+  });
+}
+
+/** Calls the decoder of `made`, a tuple, record or array type. */
+function callDecoder(cx: LoweringContext, made: Type, reader: i32): i32 {
+  if (let (true, fn) = cx.wasm.messageDecoders.get(messageKey(made))) {
+    let sig = fn.signature;
+    return cx.b.callFunc(cx.b.addRef(new IrRefFunc(fn)),
+        oneValue(cx.coerceTo(reader, sig.params[0])), sig.returns[0]);
+  }
+  bail(cx, 'message decoder not reached');
+}
+
+/** Reads the next value, of type `t`, from the message of `reader`. */
+function decodeValue(cx: LoweringContext, t: Type, reader: i32): i32 {
+  return match (messagePartOf(cx.wasm, t)) {
+    case ScalarPart {scalar}: {
+      let at = region(cx, false, reader, constant(cx, 1), messageScalarSize(scalar));
+      loadScalar(cx, scalar, at)
+    }
+    case TextPart: {
+      let fn = helper(cx, messageReadStringFunction);
+      let sig = fn.signature;
+      cx.b.callFunc(cx.b.addRef(new IrRefFunc(fn)),
+          oneValue(cx.coerceTo(reader, sig.params[0])), sig.returns[0])
+    }
+    case NullablePart {inner}: {
+      let want = typeToValType(cx.wasm, t);
+      if (!isNullableAnyRef(want)) {
+        bail(cx, 'message nullable value type');
+      }
+      let flag = cx.b.emit(IrOp.i32_load8_u, i32Type(),
+          region(cx, false, reader, constant(cx, 1), 1), 0);
+      let presentB = cx.b.newBlock();
+      let absentB = cx.b.newBlock();
+      let mergeB = cx.b.newBlock();
+      let merged = cx.b.blockParam(mergeB, want);
+      cx.b.brIf(flag, presentB, noValues(), absentB, noValues());
+      cx.b.switchTo(presentB);
+      let present = decodeValue(cx, inner, reader);
+      cx.b.br(mergeB, oneValue(cx.coerceTo(present, want)));
+      cx.b.switchTo(absentB);
+      cx.b.br(mergeB, oneValue(cx.b.emit(IrOp.ref_null, want, -1, -1)));
+      cx.b.switchTo(mergeB);
+      merged
+    }
+    case NotBuiltPart {what}: bail(cx, `message of ${what}`)
+    case _: {
+      let made = messageFunctionType(cx.wasm, t);
+      if (made == null) {
+        bail(cx, 'message function type');
+      }
+      callDecoder(cx, made, reader)
+    }
+  };
+}
+
+/**
+ * The body of a type's decoder (`messageDecodeType` set): a function of
+ * the reader that returns the value.
+ */
+export function lowerMessageDecodeFunction(cx: LoweringContext): IrBody {
+  let t = cx.func.messageDecodeType as Type;
+  let sig = cx.func.signature;
+  if (sig.params.length != 1 || sig.returns.length != 1) {
+    bail(cx, 'message decoder shape');
+  }
+  let entry = cx.b.newBlock();
+  let reader = cx.b.blockParam(entry, sig.params[0]);
+  cx.b.switchTo(entry);
+  let part = messagePartOf(cx.wasm, t);
+  var result = -1;
+  if (let ElementsPart {element} = part) {
+    result = decodeElements(cx, element, reader, sig.returns[0]);
+  } else {
+    let size = messageFixedSize(cx.wasm, t);
+    if (size >= 0) {
+      result = loadFixed(cx, t, region(cx, false, reader, constant(cx, 1), size), 0);
+    } else {
+      result = buildFrom(cx, t, (partType) => decodeValue(cx, partType, reader));
+    }
+  }
+  cx.b.ret(cx.coerceTo(result, sig.returns[0]));
+  return cx.b.finish();
+}
+
+/** Reads an array of `element`s into a new array of type `resultVt`. */
+function decodeElements(cx: LoweringContext, element: Type, reader: i32, resultVt: ValType): i32 {
+  let array = arrayOf(cx, resultVt);
+  let arrayVt = new ValTypeRef(array) as ValType;
+  let arrayRef = cx.b.addRef(new IrRefType(array));
+  let size = messageFixedSize(cx.wasm, element);
+  // The length, which the reader checks against the bytes that are
+  // left: an element takes `size` bytes, or at least one.
+  let counter = helper(cx, messageCountFunction);
+  let counterSig = counter.signature;
+  let length = cx.b.callFunc(cx.b.addRef(new IrRefFunc(counter)),
+      twoValues(cx.coerceTo(reader, counterSig.params[0]),
+          constant(cx, if (size >= 0) size else 1)),
+      counterSig.returns[0]);
+  let base = if (size >= 0) region(cx, false, reader, length, size) else -1;
+  let elementVt = array.elementType;
+  let readItem = (index: i32) => {
+    var item = -1;
+    if (size >= 0) {
+      let offset = cx.b.binary(IrOp.i32_mul, i32Type(), index, constant(cx, size));
+      item = loadFixed(cx, element, cx.b.binary(IrOp.i32_add, i32Type(), base, offset), 0);
+    } else {
+      item = decodeValue(cx, element, reader);
+    }
+    return if (isPacked(elementVt)) item else cx.coerceTo(item, elementVt);
+  };
+  let fill = (target: i32, from: i32) => {
+    countedLoop(cx, from, length, (index) => {
+      let item = readItem(index);
+      let triple = growable<i32>([target, index, item]);
+      cx.b.emitVoid(IrOp.array_set, cx.b.pushExtra(triple), -1);
+    });
+  };
+  if (!isRefValType(elementVt) || isNullableAnyRef(elementVt)) {
+    // The elements have a default, so the array starts filled with it.
+    let made = cx.b.emit(IrOp.array_new, arrayVt,
+        cx.b.pushExtra(twoValues(length, -1)), arrayRef);
+    fill(made, 0);
+    return made;
+  }
+  // An element that cannot be null has no default: the array starts
+  // filled with its first element, and an empty one is made empty.
+  let emptyB = cx.b.newBlock();
+  let someB = cx.b.newBlock();
+  let mergeB = cx.b.newBlock();
+  let merged = cx.b.blockParam(mergeB, arrayVt);
+  let none = cx.b.binary(IrOp.i32_eq, i32Type(), length, constant(cx, 0));
+  cx.b.brIf(none, emptyB, noValues(), someB, noValues());
+  cx.b.switchTo(emptyB);
+  let empty = cx.b.emit(IrOp.array_new_fixed, arrayVt,
+      cx.b.pushArgList(new GrowableArray<i32>()), arrayRef);
+  cx.b.br(mergeB, oneValue(empty));
+  cx.b.switchTo(someB);
+  let first = readItem(constant(cx, 0));
+  let made = cx.b.emit(IrOp.array_new, arrayVt,
+      cx.b.pushExtra(twoValues(length, first)), arrayRef);
+  fill(made, 1);
+  cx.b.br(mergeB, oneValue(made));
+  cx.b.switchTo(mergeB);
+  return merged;
+}
+
+/** The type argument of a call of one of the two intrinsics. */
+function typeArgumentOf(cx: LoweringContext, call: CallExpression): Type {
+  let calleeType = cx.substitutedNodeType(call.callee);
+  if (calleeType is FunctionType) {
+    let args = calleeType.typeArguments;
+    if (args != null && args.length == 1) {
+      return args[0];
+    }
+  }
+  bail(cx, 'message intrinsic type argument');
+}
+
+/** `message.encode<T>(writer, value)`. */
+export function lowerMessageEncodeIntrinsic(cx: LoweringContext, call: CallExpression): i32 {
+  if (call.args.length != 2) {
+    bail(cx, 'message.encode arguments');
+  }
+  let t = typeArgumentOf(cx, call);
+  let writer = lowerExpr(cx, call.args[0], null);
+  let value = lowerExpr(cx, call.args[1], null);
+  encodeValue(cx, t, writer, value);
+  return -1;
+}
+
+/** `message.decode<T>(reader)`. */
+export function lowerMessageDecodeIntrinsic(cx: LoweringContext, call: CallExpression): i32 {
+  if (call.args.length != 1) {
+    bail(cx, 'message.decode arguments');
+  }
+  let t = typeArgumentOf(cx, call);
+  let reader = lowerExpr(cx, call.args[0], null);
+  return cx.coerceTo(decodeValue(cx, t, reader), cx.exprVt(call));
+}

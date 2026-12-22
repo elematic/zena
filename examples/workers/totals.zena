@@ -1,0 +1,35 @@
+// Typed channels (docs/design/concurrency.md, stage 2): a worker reads
+// arrays of records and answers each with a number. The values are
+// copied to the worker by code the compiler writes for their types.
+//
+//   ./target/release/zena run examples/workers/totals.zena
+import {Future} from 'zena:async';
+import {Own, fixed} from 'zena:core';
+import {ByteReceiver, ByteSender, Receiver, Sender, channel, startWorker} from 'zena:worker';
+
+type Line = {name: String, count: i32};
+
+async function total(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  let lines = new Receiver<FixedArray<Line>>(input);
+  let totals = new Sender<i32>(output);
+  while (let (true, batch) = await lines.receive()) {
+    var sum = 0;
+    for (let line in batch) {
+      sum += line.count;
+    }
+    await totals.send(sum);
+  }
+}
+
+export async function main(): Future<i32> {
+  let (lines, workerInput) = channel<FixedArray<Line>>();
+  let (workerOutput, totals) = channel<i32>();
+  let worker = startWorker(total, workerInput.takeBytes(), workerOutput.takeBytes());
+  await lines.send(fixed<Line>([{name: 'bolt', count: 40}, {name: 'nut', count: 2}]));
+  if (let (true, sum) = await totals.receive()) {
+    console.log(`${sum} parts`);
+  }
+  lines.close();
+  await worker.wait();
+  return 0;
+}

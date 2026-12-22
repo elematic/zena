@@ -32,19 +32,27 @@ Built, with the document that describes each:
   small binary that runs one compiled program. Function ids
   (`FunctionId<F>`, `functionId`, `functionOf`) need no host, so
   `zena:worker` has them in a program compiled for JavaScript too.
-- The first part of
-  [stage 2](#stage-2-sendable-values-and-typed-channels): the compiler
-  knows which types are [Sendable](#sendable-types), and a program can
-  bound a type parameter with `Sendable`. No channel uses the bound yet,
-  and an `Own<T>` does not satisfy it yet.
-- Messages written and read in linear memory, which stage 2's encoders
-  will write into: `MessageWriter` and `MessageReader` in `zena:worker`,
-  with `sendMessage` and `receiveMessage` on a channel's ends and on a
-  worker.
+- The first parts of
+  [stage 2](#stage-2-sendable-values-and-typed-channels):
+  - The compiler knows which types are [Sendable](#sendable-types), and
+    a program can bound a type parameter with `Sendable`. An `Own<T>`
+    does not satisfy it yet.
+  - Messages written and read in linear memory: `MessageWriter` and
+    `MessageReader` in `zena:worker`, with `sendMessage` and
+    `receiveMessage` on a channel's ends and on a worker.
+  - [Encoders and decoders](#how-encoders-are-built) that the compiler
+    writes for a type: `encode(writer, value)` and `decode<T>(reader)`.
+    A message can hold numbers, booleans, enums, strings, tuples,
+    records, arrays, and `T | null` of these. A class in a message is an
+    error for now, and so is a record with an optional field, and a
+    union other than `T | null`.
+  - Channels of values: `Sender<T>`, `Receiver<T>` and `channel<T>()`.
+    A worker's entry still takes byte channel ends, and wraps them:
+    `new Receiver<Order>(input)`.
 
-Not built: the rest of stage 2 (encoders, typed channels and `spawn`),
-stages 3 to 8 under [Design](#design), and starting a worker on a
-JavaScript host. The choices that are still open are listed under
+Not built: the rest of stage 2 (encoders for classes, handles in
+messages, and `spawn` with an entry that takes typed ends), stages 3 to
+8 under [Design](#design), and starting a worker on a JavaScript host. The choices that are still open are listed under
 [Decisions](#decisions), each with a recommendation.
 
 ## Overview
@@ -553,8 +561,37 @@ stores the new length.
 Even so, the megabyte of numbers takes two thirds of the 2.86 ms that
 the megabyte `FixedArray<u8>` of the first table takes, and the
 2.86 ms does not include turning numbers into bytes and back.
-[How encoders are built](#how-encoders-are-built) says what stage 2's
-encoders do about the cost of each number.
+
+The compiler's encoders ([How encoders are built](#how-encoders-are-built))
+do not call the writer for each number. `echo.zena` sends a
+`FixedArray<f64>` on a `Sender<FixedArray<f64>>`, and the worker sends
+back the array it received. Each side's encoder asks the writer once for
+the room of the whole array and stores the elements in a loop, and each
+side's decoder makes a new array and loads into it. As in the tables
+above, a time is for one round trip and a rate counts the bytes of both
+directions:
+
+| Measured                                                                                     | Time    | Rate       |
+| -------------------------------------------------------------------------------------------- | ------- | ---------- |
+| An array of 512 numbers (4,096 bytes) to a worker and back                                   | 41 µs   | 200 MB/s   |
+| An array of 8,192 numbers (65,536 bytes), the same way                                       | 78 µs   | 1,690 MB/s |
+| An array of 131,072 numbers (1,048,576 bytes), the same way                                  | 0.72 ms | 2,900 MB/s |
+| An array of 1,000 records `{id: i32, at: (f64, f64), station: String}`, to a worker and back | 0.26 ms |            |
+| An array of 100,000 such records, the same way                                               | 32 ms   |            |
+
+The megabyte of numbers takes 0.72 ms. That is a quarter of the 2.86 ms
+of the megabyte `FixedArray<u8>` in the first table, and under half of
+the 1.94 ms of the same numbers written one `writeF64` at a time in the
+second table. The 0.72 ms also includes making two arrays of a megabyte,
+one on each side, which the 1.94 ms does not.
+
+The records each hold a string of about ten bytes. A record with a
+string does not take the same number of bytes each time, so the encoder
+of the array cannot work out where each record goes from its index. It
+calls the record type's encoder for each record, and the array's
+decoder calls the record type's decoder. A record arrives as three
+objects: the record, the pair and the string. That takes about 130 ns
+for a record in each direction, and 160 ns when the array is large.
 
 A `String` or a `FixedArray<u8>` inside a message is still copied by a
 loop on each side, because its bytes are in the GC heap.
@@ -752,15 +789,80 @@ An encoder writes into a `MessageWriter`, which holds the message in
 linear memory, and a decoder reads from a `MessageReader`
 ([What a worker and a message cost](#what-a-worker-and-a-message-cost)).
 The measurements there say what an encoder should not do: call the
-writer once for each field. The writer gets an operation for the
+writer once for each field. The writer has an operation for the
 compiler's encoders, which programs cannot call: it makes room for a
 number of bytes and returns the address of the room. For a value whose
 size is known when the program is compiled, such as a record of numbers,
 the encoder makes room once and stores each field at a fixed offset from
-that address. For an array of numbers it makes room once for all of them
-and stores the elements in a loop, so the writer's fields are read
+that address. For an array of such values it makes room once for all of
+them and stores the elements in a loop, so the writer's fields are read
 before the loop and written after it, and not for each element. A
 decoder checks once that the bytes are there and loads the same way.
+
+##### What is built
+
+A program reaches the encoders through two functions of `zena:worker`
+(`packages/stdlib/zena/worker/message.zena`):
+
+```zena
+using writer = new MessageWriter();
+encode(writer, {name: 'origin', at: (0.0, 0.0)});
+// ... the message crosses ...
+let place = decode<{name: String, at: (f64, f64)}>(reader);
+```
+
+`encode<T>` and `decode<T>` have no body. Where a program calls one, the
+compiler emits the code for `T`, as it does for `==` on a record. The
+code for a number is emitted at the call: to encode, it asks the writer
+for room and stores the number there; to decode, it asks the reader for
+the next bytes and loads the number. A tuple, record or array type gets
+one function to encode it and one to decode it, whatever the number of
+calls, and the call site calls that function.
+`Sender<T>.send` and `Receiver<T>.receive` call `encode<T>` and
+`decode<T>` with their own type parameter, so each specialization of a
+channel gets the code for its type. The rules for each type are in
+`packages/compiler/src/lib/codegen/message-codec.zena`, and the code
+that emits the encoders and decoders is in `ir/message-codec.zena`
+beside it.
+
+A message does not describe itself. It holds, for each type:
+
+| Type                                           | Bytes                                                              |
+| ---------------------------------------------- | ------------------------------------------------------------------ |
+| A number                                       | Its bytes, little-endian, with no padding before it                |
+| `boolean`                                      | One byte                                                           |
+| An enum                                        | The number or string that its member stands for                    |
+| `String`                                       | A byte for its encoding, the count of its bytes as an `i32`, bytes |
+| A tuple                                        | Its elements, in order                                             |
+| A record                                       | Its fields, sorted by name                                         |
+| An array                                       | Its length as an `i32`, then its elements                          |
+| `T \| null`                                    | A byte that says whether a value follows, then the value           |
+| An alias, a distinct type or a refinement type | The bytes of the type it is declared over                          |
+
+The decoder of `T` reads what the encoder of `T` wrote, and a message
+read as another type gives other values or throws when it ends early. A
+`Receiver<T>` also throws when a message has bytes left after its value,
+which catches most pairs of ends that were wrapped with different types.
+An array's length is checked against the bytes left in the message
+before the array is made, so a wrong length cannot ask for a huge array.
+
+A decoder does not run the check of a refinement type, for the reason in
+[What a copy skips](#what-a-copy-skips).
+
+##### An array whose elements cannot be assigned
+
+An `ImmutableArray<T>`, which is what an array literal is, can be
+written to a message and cannot be read from one. WebAssembly makes such
+an array with all of its elements, by an instruction that has the number
+of elements in it, so no decoder can make one of a length it reads from
+a message. `decode<ImmutableArray<i32>>` is an error when the program
+is compiled, and so is a `Receiver` of a type that holds one. The same
+bytes read as a `FixedArray<i32>`. Whether such an array should be
+Sendable at all is [decision 10](#decisions).
+
+The error is thrown while the compiler generates code, as is the error
+for a type that has no encoder yet, so it is printed without the place
+in the source that asked for the type.
 
 ### Stage 3: lifetime
 
@@ -1314,8 +1416,11 @@ stage it needs.
    `channels` and `workers` host interfaces on wasmtime, and
    `zena:worker` over them, with byte messages. The echo and Mandelbrot
    workloads, with their measurements recorded in this document.
-2. `Sendable` in the checker; encoders and decoders; class numbers;
-   handles in messages; `Sender<T>`, `Receiver<T>` and `spawn(entry)`.
+2. Built in part: `Sendable` in the checker; encoders and decoders for
+   numbers, strings, tuples, records and arrays; `Sender<T>` and
+   `Receiver<T>`. Left: encoders for classes, with a number for each
+   class and identity within a message; handles in messages; `spawn`
+   with an entry that takes typed ends.
 3. Stop on drop and on cancellation, `join()`, errors across, and
    interruption of a worker that does not await.
 4. `WorkerPool`, `run` and `map` for top-level functions; then closures.
@@ -1333,20 +1438,21 @@ needs stage 4.
 
 ## Decisions
 
-Each row is a choice that is still open. The first option is the
-recommendation.
+Each row is a choice. The first option is the recommendation. Rows 2
+and 3 are decided, as their first option; the others are still open.
 
-| #   | Question                                            | Options                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| --- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | What code a worker runs                             | **A second instance of the program.** One build, and types agree by construction. / A module emitted per entry from the start: smaller, which matters in browsers, and nothing works until the compiler can do it (stage 8 adds it later). / A separately compiled program: that is an extension.                                                                                                                                                                                                                                                                |
-| 2   | How a type becomes Sendable                         | **Inferred for `final`, sealed and case classes and records; declared for extendable classes and interfaces.** / Always declared: every data class says so. / Always inferred from the whole program: errors appear far from their cause.                                                                                                                                                                                                                                                                                                                        |
-| 3   | Whether a message keeps object identity             | **Yes, for every class instance, with a per-class opt-out if it measures slow.** Needed for a symbol that points at a node. / Trees only: simpler and faster, and a cycle is an error.                                                                                                                                                                                                                                                                                                                                                                           |
-| 4   | What the compiler rejects in a closure that crosses | **A captured `var` and a write through a captured value; module variables are allowed.** / Also any use of a module variable: rules out per-worker caches. / Only non-Sendable captures: lost writes compile.                                                                                                                                                                                                                                                                                                                                                    |
-| 5   | Which interfaces get handles                        | **Interfaces that extend `Remote`.** The declaration says the object stays where it is. / Any interface whose methods all return futures: less to write, and whether a value is copied or referenced follows from a rule the reader has to know.                                                                                                                                                                                                                                                                                                                 |
-| 6   | Ending a worker that never awaits                   | **An option at spawn and on a pool, off by default, and an error at spawn on a host that cannot interrupt.** On wasmtime, code that can be interrupted checks a counter in every loop, which slows it, and the program is compiled a second time with those checks. / Always on. / Never: such a worker runs until `main` returns.                                                                                                                                                                                                                               |
-| 7   | What compiler workers exchange first                | **A library's `.zir` bytes: a worker checks and lowers a library and sends back its open ZIR and outline.** One format for the cache and for workers, and byte messages are enough; it waits for open ZIR that is lowered before reachability. / Each worker runs today's compiler through reachability and takes a range of functions to lower and emit: possible now, shows how the per-function work scales, and is thrown away afterwards. / The parent runs reachability and sends what it decided to every worker as a frozen value: needs stages 2 and 7. |
-| 8   | Names                                               | **`zena:worker`, `Sendable`, `Remote`, `Frozen<T>`.** [isolated-functions.md](./isolated-functions.md) already uses `Sendable` and `Frozen<T>`.                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| 9   | What a channel is at the host boundary              | **A queue the host holds, with async `send` and `receive` on its ends.** Many senders, many receivers, and ends that move inside messages. / The same queue, with a receiver's messages read as a `stream<list<u8>>`: one read can take several messages; not measured yet. / A WIT stream as the channel: one writer and one reader, no buffer, and only the readable end can be passed on.                                                                                                                                                                     |
+| #   | Question                                            | Options                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| --- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | What code a worker runs                             | **A second instance of the program.** One build, and types agree by construction. / A module emitted per entry from the start: smaller, which matters in browsers, and nothing works until the compiler can do it (stage 8 adds it later). / A separately compiled program: that is an extension.                                                                                                                                                                                                                                                                                                                                           |
+| 2   | How a type becomes Sendable                         | **Inferred for `final`, sealed and case classes and records; declared for extendable classes and interfaces.** / Always declared: every data class says so. / Always inferred from the whole program: errors appear far from their cause.                                                                                                                                                                                                                                                                                                                                                                                                   |
+| 3   | Whether a message keeps object identity             | **Yes, for every class instance, with a per-class opt-out if it measures slow.** Needed for a symbol that points at a node. / Trees only: simpler and faster, and a cycle is an error.                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| 4   | What the compiler rejects in a closure that crosses | **A captured `var` and a write through a captured value; module variables are allowed.** / Also any use of a module variable: rules out per-worker caches. / Only non-Sendable captures: lost writes compile.                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| 5   | Which interfaces get handles                        | **Interfaces that extend `Remote`.** The declaration says the object stays where it is. / Any interface whose methods all return futures: less to write, and whether a value is copied or referenced follows from a rule the reader has to know.                                                                                                                                                                                                                                                                                                                                                                                            |
+| 6   | Ending a worker that never awaits                   | **An option at spawn and on a pool, off by default, and an error at spawn on a host that cannot interrupt.** On wasmtime, code that can be interrupted checks a counter in every loop, which slows it, and the program is compiled a second time with those checks. / Always on. / Never: such a worker runs until `main` returns.                                                                                                                                                                                                                                                                                                          |
+| 7   | What compiler workers exchange first                | **A library's `.zir` bytes: a worker checks and lowers a library and sends back its open ZIR and outline.** One format for the cache and for workers, and byte messages are enough; it waits for open ZIR that is lowered before reachability. / Each worker runs today's compiler through reachability and takes a range of functions to lower and emit: possible now, shows how the per-function work scales, and is thrown away afterwards. / The parent runs reachability and sends what it decided to every worker as a frozen value: needs stages 2 and 7.                                                                            |
+| 8   | Names                                               | **`zena:worker`, `Sendable`, `Remote`, `Frozen<T>`.** [isolated-functions.md](./isolated-functions.md) already uses `Sendable` and `Frozen<T>`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| 9   | What a channel is at the host boundary              | **A queue the host holds, with async `send` and `receive` on its ends.** Many senders, many receivers, and ends that move inside messages. / The same queue, with a receiver's messages read as a `stream<list<u8>>`: one read can take several messages; not measured yet. / A WIT stream as the channel: one writer and one reader, no buffer, and only the readable end can be passed on.                                                                                                                                                                                                                                                |
+| 10  | Whether an `ImmutableArray` can be in a message     | **It is not Sendable.** The checker reports it where the type is named, with its place in the source, and a program sends `fixed([1, 2, 3])`. A class with an `ImmutableArray` field is then not Sendable either. / It is Sendable, a message can be written from one, and reading one is an error when the compiler generates code. This is what is built: [An array whose elements cannot be assigned](#an-array-whose-elements-cannot-be-assigned). / `ImmutableArray` is built over a Wasm array that can be assigned, so a decoder can fill it: an `ImmutableArray<Dog>` is then no longer an `ImmutableArray<Animal>` without a copy. |
 
 ## Alternatives considered
 

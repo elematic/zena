@@ -2,7 +2,8 @@
 // the time to start a worker, the time for a message to go to a worker
 // and come back, and how many bytes a second a channel carries: as a
 // byte array, as numbers each side writes into linear memory and reads
-// from it, and as bytes that are in linear memory already.
+// from it, as bytes that are in linear memory already, and as values on
+// typed channels, which the compiler's encoders write.
 //
 //   ./target/release/zena run examples/workers/echo.zena
 import {Future} from 'zena:async';
@@ -13,7 +14,11 @@ import {
   ByteSender,
   MessageReader,
   MessageWriter,
+  Receiver,
+  Sender,
+  channel,
   spawnWorker,
+  startWorker,
 } from 'zena:worker';
 
 async function echo(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
@@ -161,6 +166,106 @@ async function measureCrossing(numbers: i32, count: i32): Future<void> {
   );
 }
 
+/** Answers each array of numbers with the array it read. */
+async function echoArrays(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  let arrays = new Receiver<FixedArray<f64>>(input);
+  let replies = new Sender<FixedArray<f64>>(output);
+  while (let (true, numbers) = await arrays.receive()) {
+    await replies.send(numbers);
+  }
+}
+
+/**
+ * The round trip of an array of `numbers` numbers on typed channels:
+ * the compiler's encoder writes the array and its decoder makes a new
+ * one, on both sides. The arrays are garbage-collected objects, so
+ * unlike `measureNumbers` this includes allocating two of them.
+ */
+async function measureArrays(numbers: i32, count: i32): Future<void> {
+  let (arrays, workerInput) = channel<FixedArray<f64>>();
+  let (workerOutput, replies) = channel<FixedArray<f64>>();
+  let worker = startWorker(echoArrays, workerInput.takeBytes(), workerOutput.takeBytes());
+  let sent = new FixedArray<f64>(numbers, 0.0);
+  for (let i in 0..numbers) {
+    sent[i] = i as f64;
+  }
+  let roundTrip = async () => {
+    await arrays.send(sent);
+    if (let (true, back) = await replies.receive()) {
+      return back[back.length - 1];
+    }
+    throw new Error('the worker stopped answering');
+  };
+  await roundTrip();
+  let start = monotonic();
+  var total = 0.0;
+  for (let i in 0..count) {
+    total += await roundTrip();
+  }
+  let each = microsecondsSince(start) / (count as f64);
+  let size = numbers * 8;
+  let megabytesPerSecond = (size as f64) * 2.0 / each;
+  if (total != ((numbers - 1) as f64) * (count as f64)) {
+    throw new Error(`the numbers changed on the way: ${total}`);
+  }
+  console.log(
+    `an array of ${numbers} numbers (${size} bytes) on typed channels, there and back: `
+      + `${each} us, ${megabytesPerSecond} MB/s`
+  );
+  arrays.close();
+  await worker.wait();
+}
+
+type Reading = {id: i32, at: (f64, f64), station: String};
+
+/** Answers each array of readings with the array it read. */
+async function echoReadings(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  let readings = new Receiver<FixedArray<Reading>>(input);
+  let replies = new Sender<FixedArray<Reading>>(output);
+  while (let (true, batch) = await readings.receive()) {
+    await replies.send(batch);
+  }
+}
+
+/**
+ * The round trip of an array of `count` records that each hold a
+ * string, so each is written and read by a call of its type's function
+ * and made as an object of its own on the other side.
+ */
+async function measureReadings(readings: i32, count: i32): Future<void> {
+  let (batches, workerInput) = channel<FixedArray<Reading>>();
+  let (workerOutput, replies) = channel<FixedArray<Reading>>();
+  let worker = startWorker(echoReadings, workerInput.takeBytes(), workerOutput.takeBytes());
+  let first: Reading = {id: 0, at: (0.0, 0.0), station: 'station 0'};
+  let sent = new FixedArray<Reading>(readings, first);
+  for (let i in 0..readings) {
+    sent[i] = {id: i, at: (i as f64, 0.5), station: `station ${i % 100}`};
+  }
+  let roundTrip = async () => {
+    await batches.send(sent);
+    if (let (true, back) = await replies.receive()) {
+      return back[back.length - 1].id;
+    }
+    throw new Error('the worker stopped answering');
+  };
+  await roundTrip();
+  let start = monotonic();
+  var total = 0;
+  for (let i in 0..count) {
+    total += await roundTrip();
+  }
+  let each = microsecondsSince(start) / (count as f64);
+  if (total != (readings - 1) * count) {
+    throw new Error(`the readings changed on the way: ${total}`);
+  }
+  console.log(
+    `an array of ${readings} records with a string on typed channels, there and back: `
+      + `${each} us, ${each * 1000.0 / ((readings * 2) as f64)} ns a record each way`
+  );
+  batches.close();
+  await worker.wait();
+}
+
 export async function main(): Future<i32> {
   await measureStart();
   await measureRoundTrip(0, 20000);
@@ -174,5 +279,10 @@ export async function main(): Future<i32> {
   await measureCrossing(512, 5000);
   await measureCrossing(8192, 1000);
   await measureCrossing(131072, 100);
+  await measureArrays(512, 5000);
+  await measureArrays(8192, 1000);
+  await measureArrays(131072, 100);
+  await measureReadings(1000, 500);
+  await measureReadings(100000, 10);
   return 0;
 }

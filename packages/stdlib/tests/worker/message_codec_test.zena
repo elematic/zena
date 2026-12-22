@@ -1,0 +1,250 @@
+// `encode` and `decode` of zena:worker: the code the compiler writes for
+// a type, which turns a value into the bytes of a message and back.
+// Every value here crosses a channel between the two, so the bytes are
+// read from another buffer than the one they were written to.
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue } from 'zena:assert';
+import { Own, fixed } from 'zena:core';
+import {
+  ByteReceiver,
+  ByteSender,
+  MessageReader,
+  MessageWriter,
+  Sendable,
+  byteChannel,
+  decode,
+  encode,
+  spawnWorker,
+} from 'zena:worker';
+
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+type Place = {name: String, at: (f64, f64)};
+type Pixel = {x: i32, y: i32, shade: u8};
+type Order = {id: i64, lines: FixedArray<(String, i32)>, note: String | null};
+
+/** Writes `value`, sends the message through a channel, and reads it back. */
+async function crossing<T extends Sendable>(value: T): Future<T> {
+  let (sender, receiver) = byteChannel(1);
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  await sender.sendMessage(writer);
+  using reader = new MessageReader();
+  await receiver.receiveMessage(reader);
+  let result = decode<T>(reader);
+  equal(reader.remaining, 0);
+  return result;
+}
+
+/** The bytes of a message that holds `value`. */
+function lengthOf<T extends Sendable>(value: T) {
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  return writer.length;
+}
+
+/** Answers each order with its id and the sum of its lines' counts. */
+async function total(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  using message = new MessageReader();
+  using reply = new MessageWriter();
+  while (await input.receiveMessage(message)) {
+    let order = decode<Order>(message);
+    var sum = 0;
+    for (let (_, count) in order.lines) {
+      sum += count;
+    }
+    reply.clear();
+    encode(reply, (order.id, sum, order.note ?? 'no note'));
+    await output.sendMessage(reply);
+  }
+}
+
+export let tests = suite('worker message encoders', () => {
+  test('a number of each width comes back as it was', async () => {
+    equal(await crossing(-7), -7);
+    equal(await crossing(4000000000 as u32), 4000000000 as u32);
+    equal(await crossing(-9000000000 as i64), -9000000000 as i64);
+    equal(await crossing(1.5 as f32), 1.5 as f32);
+    equal(await crossing(-0.25), -0.25);
+    equal(await crossing(-5 as i8), -5 as i8);
+    equal(await crossing(250 as u8), 250 as u8);
+    equal(await crossing(-30000 as i16), -30000 as i16);
+    equal(await crossing(60000 as u16), 60000 as u16);
+    isTrue(await crossing(true));
+    isFalse(await crossing(false));
+  });
+
+  test('a number takes the bytes of its type', () => {
+    equal(lengthOf(1), 4);
+    equal(lengthOf(1 as i64), 8);
+    equal(lengthOf(1 as u8), 1);
+    equal(lengthOf(1 as i16), 2);
+    equal(lengthOf(true), 1);
+    equal(lengthOf((1, 2.0, 3 as u8)), 13);
+    equal(lengthOf({x: 1, y: 2, shade: 3 as u8} as Pixel), 9);
+  });
+
+  test('an enum comes back as the same member', async () => {
+    isTrue((await crossing(Color.Blue)) == Color.Blue);
+    isTrue((await crossing(Color.Red)) == Color.Red);
+  });
+
+  test('a string comes back equal', async () => {
+    equal(await crossing('hello'), 'hello');
+    equal(await crossing(''), '');
+    equal(await crossing('naïve café ☕'), 'naïve café ☕');
+  });
+
+  test('a tuple of numbers comes back equal', async () => {
+    isTrue((await crossing((1, 2.5, true))) == (1, 2.5, true));
+    isTrue((await crossing(((1, 2), (3 as i64, -4 as i8)))) == ((1, 2), (3 as i64, -4 as i8)));
+  });
+
+  test('a tuple with a string comes back equal', async () => {
+    isTrue((await crossing(('a', 1, 'bc'))) == ('a', 1, 'bc'));
+  });
+
+  test('a record comes back equal', async () => {
+    let pixel: Pixel = {x: 3, y: -4, shade: 200 as u8};
+    isTrue((await crossing(pixel)) == pixel);
+    let place: Place = {name: 'origin', at: (0.5, -0.5)};
+    let back = await crossing(place);
+    equal(back.name, 'origin');
+    isTrue(back.at == (0.5, -0.5));
+  });
+
+  test('a value or null comes back as the one it was', async () => {
+    let some: String | null = 'here';
+    let none: String | null = null;
+    isTrue((await crossing(some)) == 'here');
+    isTrue((await crossing(none)) == null);
+    let pair: (i32, i32) | null = (1, 2);
+    let back = await crossing(pair);
+    isTrue(back != null && (back as (i32, i32)) == (1, 2));
+    let (first, second) = await crossing<(String | null, String | null)>((null, 'x'));
+    isTrue(first == null);
+    isTrue(second == 'x');
+  });
+
+  test('an array of numbers comes back with its elements', async () => {
+    let numbers = new FixedArray<f64>(1000, 0.0);
+    for (let i in 0..numbers.length) {
+      numbers[i] = (i as f64) * 0.5;
+    }
+    equal(lengthOf(numbers), 4 + 8 * 1000);
+    let back = await crossing(numbers);
+    equal(back.length, 1000);
+    equal(back[0], 0.0);
+    equal(back[999], 499.5);
+    let halves = new FixedArray<i16>(3, 2 as i16);
+    halves[0] = -1 as i16;
+    halves[2] = -300 as i16;
+    let small = await crossing(halves);
+    equal(small.length, 3);
+    equal(small[0], -1 as i16);
+    equal(small[2], -300 as i16);
+    let bytes = await crossing(fixed<u8>([255, 0, 7]));
+    equal(bytes[0], 255 as u8);
+    equal(bytes[2], 7 as u8);
+  });
+
+  test('an array of tuples of numbers is one run of bytes', async () => {
+    let points = fixed<(i32, f64)>([(1, 1.5), (2, 2.5), (3, 3.5)]);
+    equal(lengthOf(points), 4 + 3 * 12);
+    let back = await crossing(points);
+    equal(back.length, 3);
+    isTrue(back[0] == (1, 1.5));
+    isTrue(back[2] == (3, 3.5));
+  });
+
+  test('an array of strings, and of arrays, comes back with its elements', async () => {
+    let words = await crossing(fixed<String>(['one', '', 'three']));
+    equal(words.length, 3);
+    equal(words[0], 'one');
+    equal(words[1], '');
+    equal(words[2], 'three');
+    let rows = await crossing(fixed<FixedArray<i32>>([fixed<i32>([1]), fixed<i32>([]), fixed<i32>([2, 3])]));
+    equal(rows.length, 3);
+    equal(rows[1].length, 0);
+    equal(rows[2][1], 3);
+  });
+
+  test('an empty array comes back empty', async () => {
+    equal((await crossing(new FixedArray<f64>(0, 0.0))).length, 0);
+    equal((await crossing(fixed<String>([]))).length, 0);
+    equal((await crossing(fixed<(i32, f64)>([]))).length, 0);
+  });
+
+  test('an array literal is read as a FixedArray', async () => {
+    // An array literal's elements cannot be assigned, so a decoder
+    // cannot make one. The same bytes are a `FixedArray`.
+    let (sender, receiver) = byteChannel(1);
+    using writer = new MessageWriter();
+    encode(writer, [10, 20, 30]);
+    await sender.sendMessage(writer);
+    using reader = new MessageReader();
+    await receiver.receiveMessage(reader);
+    let back = decode<FixedArray<i32>>(reader);
+    equal(back.length, 3);
+    equal(back[1], 20);
+  });
+
+  test('a message that ends early throws', () => {
+    using writer = new MessageWriter();
+    encode(writer, (1, 2));
+    var thrown = false;
+    try {
+      using short = new MessageWriter();
+      encode(short, 1 as u8);
+      using empty = new MessageReader();
+      decode<i32>(empty);
+    } catch (e) {
+      thrown = true;
+    }
+    isTrue(thrown);
+  });
+
+  test('an array length that the message cannot hold throws', async () => {
+    let (sender, receiver) = byteChannel(1);
+    using writer = new MessageWriter();
+    // The length of an array of a million numbers, and none of them.
+    encode(writer, 1000000);
+    await sender.sendMessage(writer);
+    using reader = new MessageReader();
+    await receiver.receiveMessage(reader);
+    var thrown = false;
+    try {
+      decode<FixedArray<f64>>(reader);
+    } catch (e) {
+      thrown = true;
+    }
+    isTrue(thrown);
+  });
+
+  test('a worker reads a record and answers with a tuple', async () => {
+    let worker = spawnWorker(total);
+    using message = new MessageWriter();
+    using reply = new MessageReader();
+    let first: Order = {
+      id: 7 as i64,
+      lines: fixed<(String, i32)>([('bolt', 40), ('nut', 2)]),
+      note: null,
+    };
+    encode(message, first);
+    await worker.sendMessage(message);
+    isTrue(await worker.receiveMessage(reply));
+    isTrue(decode<(i64, i32, String)>(reply) == (7 as i64, 42, 'no note'));
+    let second: Order = {id: 8 as i64, lines: fixed<(String, i32)>([]), note: 'rush'};
+    message.clear();
+    encode(message, second);
+    await worker.sendMessage(message);
+    isTrue(await worker.receiveMessage(reply));
+    isTrue(decode<(i64, i32, String)>(reply) == (8 as i64, 0, 'rush'));
+    worker.close();
+    await worker.wait();
+  });
+});

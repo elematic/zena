@@ -1,0 +1,252 @@
+/**
+ * How a value is written into a worker message and read out of one
+ * (docs/design/concurrency.md, "How encoders are built"). The
+ * intrinsics `message.encode<T>` and `message.decode<T>` of
+ * `zena:worker` lower to stores into and loads from the message's
+ * bytes, and to a call of a function per tuple, record and array type
+ * (ir/message-codec.zena), which reachability registers. This library
+ * is what the two agree on: which part of a message a type is, how
+ * many bytes a part takes, and a function's key.
+ */
+import {
+  ArrayType, BooleanType, BoolLiteralType, ClassType, EnumType, F32Type, F64Type,
+  I16Type, I32Type, I64Type, I8Type, NullType, NumLiteralType, RecordType,
+  StringLiteralType, TemplateLiteralType, TupleType, Type, U16Type, U32Type, U64Type,
+  U8Type, UnionType, baseType, isVoidOrNeverType, typeToString,
+} from '../types.zena';
+import { WellKnown, isWellKnown } from '../well-known.zena';
+import { getTypeUniqueKey, unwrapAliases } from './codegen-utils.zena';
+import { sortedOptionalNames, unwrapExtensionType } from './type-mapping.zena';
+import { WasmModule } from './wasm-module.zena';
+
+/** The standard library that declares the message classes and helpers. */
+export let messageLibrary = 'worker';
+
+/**
+ * `$messageRoom(writer, count, size)`: makes room for `count` more
+ * values of `size` bytes each, and returns its address.
+ */
+export let messageRoomFunction = '$messageRoom';
+
+/**
+ * `$messageTake(reader, count, size)`: the address of the next `count`
+ * values of `size` bytes each, which the reader moves past. Throws when
+ * the message does not hold them.
+ */
+export let messageTakeFunction = '$messageTake';
+
+/**
+ * `$messageCount(reader, size)`: reads the length of an array whose
+ * elements take at least `size` bytes each. Throws when the rest of
+ * the message cannot hold that many.
+ */
+export let messageCountFunction = '$messageCount';
+
+export let messageWriteStringFunction = '$messageWriteString';
+export let messageReadStringFunction = '$messageReadString';
+
+/** A number or a boolean in a message, by the bytes it is stored in. */
+export enum MessageScalar {
+  Bool,
+  U8,
+  I8,
+  U16,
+  I16,
+  /** `i32` and `u32`: the same four bytes. */
+  I32,
+  /** `i64` and `u64`. */
+  I64,
+  F32,
+  F64,
+}
+
+export function messageScalarSize(scalar: MessageScalar): i32 {
+  return match (scalar) {
+    case MessageScalar.Bool: 1
+    case MessageScalar.U8: 1
+    case MessageScalar.I8: 1
+    case MessageScalar.U16: 2
+    case MessageScalar.I16: 2
+    case MessageScalar.I32: 4
+    case MessageScalar.I64: 8
+    case MessageScalar.F32: 4
+    case MessageScalar.F64: 8
+  };
+}
+
+/** What a value of some type is in a message. */
+export sealed class MessagePart {
+  /** A number or a boolean: its bytes. */
+  case ScalarPart(scalar: MessageScalar)
+  /** A `String`: its encoding, its byte count and its bytes. */
+  case TextPart
+  /** `T | null`: a byte that says whether a value follows, then the value. */
+  case NullablePart(inner: Type)
+  /** A tuple: its elements in order. */
+  case TuplePart(tuple: TupleType)
+  /** A record: its fields in the order of their names. */
+  case RecordPart(record: RecordType)
+  /**
+   * An array: its length, then its elements. `fillable` is whether a
+   * decoder can make one: an array whose elements cannot be assigned
+   * (`ImmutableArray<T>`, an array literal) can be written and not
+   * read, because WebAssembly makes such an array only with a length
+   * that is in the instruction.
+   */
+  case ElementsPart(element: Type, fillable: boolean)
+  /** A Sendable type that has no encoder yet. */
+  case NotBuiltPart(what: String)
+}
+
+/**
+ * What a value of type `t` is in a message. An alias, a distinct or
+ * refinement type, an enum and an extension class are the type they
+ * are made of.
+ */
+export function messagePartOf(wasm: WasmModule, t: Type): MessagePart {
+  var cur = baseType(unwrapAliases(t));
+  var depth = 0;
+  while (cur is EnumType && depth < 8) {
+    cur = baseType(unwrapAliases(cur.backingType));
+    depth += 1;
+  }
+  return match (cur) {
+    case BooleanType | BoolLiteralType: new ScalarPart(MessageScalar.Bool)
+    case U8Type: new ScalarPart(MessageScalar.U8)
+    case I8Type: new ScalarPart(MessageScalar.I8)
+    case U16Type: new ScalarPart(MessageScalar.U16)
+    case I16Type: new ScalarPart(MessageScalar.I16)
+    case I32Type | U32Type: new ScalarPart(MessageScalar.I32)
+    case I64Type | U64Type: new ScalarPart(MessageScalar.I64)
+    case F32Type: new ScalarPart(MessageScalar.F32)
+    case F64Type: new ScalarPart(MessageScalar.F64)
+    case NumLiteralType: new ScalarPart(MessageScalar.I32)
+    case StringLiteralType | TemplateLiteralType: new TextPart()
+    case ArrayType {elementType, elementsMutable}: new ElementsPart(elementType, elementsMutable)
+    case TupleType as tuple: {
+      var plain = tuple.row == null;
+      for (let element in tuple.elementTypes) {
+        if (isVoidOrNeverType(element)) {
+          plain = false;
+        }
+      }
+      if (plain) new TuplePart(tuple) else new NotBuiltPart(`the tuple '${typeToString(tuple)}'`)
+    }
+    case RecordType as record: {
+      if (record.row != null || record.isExistential ||
+          sortedOptionalNames(record).length > 0) {
+        new NotBuiltPart(`the record '${typeToString(record)}', which has optional fields`)
+      } else {
+        new RecordPart(record)
+      }
+    }
+    case UnionType {types}: {
+      var only: Type | null = null;
+      var others = 0;
+      var nullable = false;
+      for (let member in types) {
+        if (member is NullType) {
+          nullable = true;
+        } else {
+          only = member;
+          others += 1;
+        }
+      }
+      if (nullable && others == 1 && only != null) {
+        new NullablePart(only)
+      } else {
+        new NotBuiltPart(`the union '${typeToString(cur)}'`)
+      }
+    }
+    case ClassType as classType: {
+      if (isWellKnown(WellKnown.StringClass, classType.name, classType.sourcePath)) {
+        new TextPart()
+      } else if (classType.isExtension && classType.onType != null) {
+        let under = unwrapExtensionType(wasm, classType);
+        if (under is ClassType) {
+          new NotBuiltPart(`the class '${typeToString(classType)}'`)
+        } else {
+          messagePartOf(wasm, under)
+        }
+      } else {
+        new NotBuiltPart(`the class '${typeToString(classType)}'`)
+      }
+    }
+    case _: new NotBuiltPart(`'${typeToString(cur)}'`)
+  };
+}
+
+/** The types of a record's fields, by name, in the order a message has them. */
+export function messageRecordFields(record: RecordType): GrowableArray<(String, Type)> {
+  let names = new GrowableArray<String>();
+  for (let name in record.properties.keys()) {
+    names.push(name);
+  }
+  names.sort((a, b) => a.compareTo(b));
+  let fields = new GrowableArray<(String, Type)>();
+  for (let name in names) {
+    fields.push((name, record.properties[name]));
+  }
+  return fields;
+}
+
+/**
+ * The bytes a value of type `t` takes in a message when every value of
+ * the type takes the same number, or -1: a number, or a tuple or record
+ * of such types. Such a value is written with one request for room.
+ */
+export function messageFixedSize(wasm: WasmModule, t: Type): i32 {
+  return match (messagePartOf(wasm, t)) {
+    case ScalarPart {scalar}: messageScalarSize(scalar)
+    case TuplePart {tuple}: {
+      var total = 0;
+      for (let element in tuple.elementTypes) {
+        let size = messageFixedSize(wasm, element);
+        if (size < 0 || total < 0) {
+          total = -1;
+        } else {
+          total += size;
+        }
+      }
+      total
+    }
+    case RecordPart {record}: {
+      var total = 0;
+      for (let (_, fieldType) in messageRecordFields(record)) {
+        let size = messageFixedSize(wasm, fieldType);
+        if (size < 0 || total < 0) {
+          total = -1;
+        } else {
+          total += size;
+        }
+      }
+      total
+    }
+    case _: -1
+  };
+}
+
+/**
+ * The type whose encoder and decoder are functions, for a value of
+ * type `t`: a tuple, record or array type, without aliases. Null for a
+ * type that is written where it is used.
+ */
+export function messageFunctionType(wasm: WasmModule, t: Type): Type | null {
+  return match (messagePartOf(wasm, t)) {
+    case TuplePart {tuple}: tuple
+    case RecordPart {record}: record
+    case ElementsPart: {
+      var cur = baseType(unwrapAliases(t));
+      if (cur is ClassType) {
+        cur = unwrapExtensionType(wasm, cur);
+      }
+      cur
+    }
+    case _: null
+  };
+}
+
+/** The key of the encoder and of the decoder of `t`, a `messageFunctionType`. */
+export function messageKey(t: Type): String {
+  return getTypeUniqueKey(t);
+}
