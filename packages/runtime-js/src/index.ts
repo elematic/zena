@@ -1,6 +1,7 @@
 import {numberImports} from './number-format.js';
+import {hostTimeImports} from './time-host.js';
 
-export {numberImports};
+export {numberImports, hostTimeImports};
 
 /**
  * `zena:host:string`: the `String` methods a `--target zena-js` module calls
@@ -1322,6 +1323,7 @@ export function createImports(userImports: ZenaImports = {}): ZenaImportObject {
     'zena:host:string': stringImports,
     'zena:host:number': numberImports,
     'zena:host:url': urlImports,
+    'zena:host:time': hostTimeImports,
     'zena:host:random': randomImports,
     'zena:host:fs': fsImports,
   };
@@ -1363,6 +1365,10 @@ export function createImports(userImports: ZenaImports = {}): ZenaImportObject {
     'zena:host:url': {
       ...defaultImports['zena:host:url'],
       ...userImports['zena:host:url'],
+    },
+    'zena:host:time': {
+      ...defaultImports['zena:host:time'],
+      ...userImports['zena:host:time'],
     },
     'zena:host:random': {
       ...defaultImports['zena:host:random'],

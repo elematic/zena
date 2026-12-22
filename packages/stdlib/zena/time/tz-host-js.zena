@@ -1,0 +1,228 @@
+/**
+ * JS host `TimeZone`, `Now`, locale formatting, and JS `Temporal` interop
+ * for `--target zena-js`, backed by `@zena-lang/runtime`'s `zena:host:time`
+ * imports (0 bytes of TZDB in Wasm).
+ */
+
+import { I64_MIN } from 'zena:math';
+import { Date, DateTime, Time } from './civil.zena';
+import { Duration } from './duration.zena';
+import { Instant } from './instant.zena';
+import { FixedTimeZone, TimeZone, wallDateTimeToInstant } from './timezone.zena';
+import { ZonedDateTime } from './zoned.zena';
+
+@external("zena:host:time", "wall_now_ms")
+declare function __host_wall_now_ms(): f64;
+
+@external("zena:host:time", "system_time_zone_id")
+declare function __host_system_time_zone_id(): externref;
+
+@external("zena:host:time", "tz_canonicalize")
+declare function __host_tz_canonicalize(id: externref): externref | null;
+
+@external("zena:host:time", "tz_offset_nanos")
+declare function __host_tz_offset_nanos(id: externref, epochSeconds: i64, nanos: i32): i64;
+
+@external("zena:host:time", "tz_next_transition_sec")
+declare function __host_tz_next_transition_sec(id: externref, epochSeconds: i64, nanos: i32): i64;
+
+@external("zena:host:time", "tz_prev_transition_sec")
+declare function __host_tz_prev_transition_sec(id: externref, epochSeconds: i64, nanos: i32): i64;
+
+@external("zena:host:time", "format_locale")
+declare function __host_format_locale(epochSeconds: i64, nanos: i32, tzId: externref, locale: externref): externref;
+
+@external("zena:host:time", "to_js_date")
+declare function __host_to_js_date(y: i32, m: i32, d: i32): externref;
+
+@external("zena:host:time", "to_js_time")
+declare function __host_to_js_time(h: i32, min: i32, s: i32, ms: i32, us: i32, ns: i32): externref;
+
+@external("zena:host:time", "to_js_datetime")
+declare function __host_to_js_datetime(
+  y: i32, m: i32, d: i32, h: i32, min: i32, s: i32, ms: i32, us: i32, ns: i32
+): externref;
+
+@external("zena:host:time", "to_js_instant")
+declare function __host_to_js_instant(epochSeconds: i64, nanos: i32): externref;
+
+@external("zena:host:time", "to_js_zoned")
+declare function __host_to_js_zoned(epochSeconds: i64, nanos: i32, tzId: externref): externref;
+
+@external("zena:host:time", "to_js_duration")
+declare function __host_to_js_duration(
+  years: i32, months: i32, weeks: i32, days: i32,
+  hours: i64, minutes: i64, seconds: i64, ms: i64, us: i64, ns: i64
+): externref;
+
+@external("zena:host:time", "from_js_iso_string")
+declare function __host_from_js_iso_string(obj: externref): externref;
+
+/**
+ * An IANA `TimeZone` delegated to the host JavaScript engine's `Temporal` /
+ * `Intl` implementation (zero TZDB data in Wasm).
+ */
+final class HostTimeZone implements TimeZone {
+  #id: String;
+
+  new #raw(this.#id);
+
+  /** Resolves an IANA time zone identifier via the JS host, returning `null` if unknown. */
+  static parse(id: String): HostTimeZone | null {
+    let canonical = __host_tz_canonicalize(id.handle);
+    if (canonical == null) return null;
+    return new HostTimeZone.#raw(String.fromHandle(canonical));
+  }
+
+  id: String { get { return this.#id; } }
+
+  offsetNanosAt(instant: Instant): i64 {
+    return __host_tz_offset_nanos(this.#id.handle, instant.epochSeconds, instant.subsecondNanoseconds);
+  }
+
+  possibleInstantsFor(dt: DateTime): inline (i32, Instant | null, Instant | null) {
+    let approx = wallDateTimeToInstant(dt, 0 as i64);
+    let daySecs = 86400 as i64;
+    let off1 = this.offsetNanosAt(Instant.fromEpochSeconds(approx.epochSeconds - daySecs, approx.subsecondNanoseconds));
+    let off2 = this.offsetNanosAt(Instant.fromEpochSeconds(approx.epochSeconds + daySecs, approx.subsecondNanoseconds));
+    if (off1 == off2) {
+      let cand = wallDateTimeToInstant(dt, off1);
+      return if (this.offsetNanosAt(cand) == off1) (1, cand, null) else (0, null, null);
+    }
+    let c1 = wallDateTimeToInstant(dt, off1);
+    let c2 = wallDateTimeToInstant(dt, off2);
+    let v1 = this.offsetNanosAt(c1) == off1;
+    let v2 = this.offsetNanosAt(c2) == off2;
+    if (v1 && v2) {
+      return if (c1 < c2) (2, c1, c2) else (2, c2, c1);
+    }
+    if (v1) return (1, c1, null);
+    if (v2) return (1, c2, null);
+    return (0, null, null);
+  }
+
+  nextTransition(instant: Instant): Instant | null {
+    let sec = __host_tz_next_transition_sec(this.#id.handle, instant.epochSeconds, instant.subsecondNanoseconds);
+    return if (sec == I64_MIN) null else Instant.fromEpochSeconds(sec);
+  }
+
+  previousTransition(instant: Instant): Instant | null {
+    let sec = __host_tz_prev_transition_sec(this.#id.handle, instant.epochSeconds, instant.subsecondNanoseconds);
+    return if (sec == I64_MIN) null else Instant.fromEpochSeconds(sec);
+  }
+}
+
+/**
+ * Resolves `UTC`, a fixed UTC offset (`±HH:MM`), or an IANA time zone name
+ * via the JS host. Returns `null` if unrecognized.
+ */
+export function timeZone(id: String): TimeZone | null {
+  let fixed = FixedTimeZone.parse(id);
+  if (fixed != null) return fixed;
+  return HostTimeZone.parse(id);
+}
+
+/** Current exact UTC `Instant` from the JS host clock. */
+export function now(): Instant {
+  return Instant.fromEpochMilliseconds(__host_wall_now_ms() as i64);
+}
+
+/** System local IANA time zone identifier. */
+export function systemTimeZoneId(): String {
+  return String.fromHandle(__host_system_time_zone_id());
+}
+
+/** System local `TimeZone`. */
+export function systemTimeZone(): TimeZone {
+  return timeZone(systemTimeZoneId()) ?? FixedTimeZone.UTC;
+}
+
+/** Current `ZonedDateTime` in `tz` (defaults to system local time zone). */
+export function nowZonedDateTime(tz: TimeZone = systemTimeZone()): ZonedDateTime {
+  return ZonedDateTime.fromInstant(now(), tz);
+}
+
+/** Current civil `DateTime` in `tz` (defaults to system local time zone). */
+export function nowDateTime(tz: TimeZone = systemTimeZone()): DateTime {
+  return nowZonedDateTime(tz).toDateTime();
+}
+
+/** Current civil `Date` in `tz` (defaults to system local time zone). */
+export function nowDate(tz: TimeZone = systemTimeZone()): Date {
+  return nowZonedDateTime(tz).toDate();
+}
+
+/** Current civil `Time` in `tz` (defaults to system local time zone). */
+export function nowTime(tz: TimeZone = systemTimeZone()): Time {
+  return nowZonedDateTime(tz).toTime();
+}
+
+/** Formats `instant` in `tz` using the host's `Intl.DateTimeFormat`. */
+export function formatLocale(instant: Instant, tz: TimeZone, locale: String = 'en-US'): String {
+  return String.fromHandle(
+    __host_format_locale(instant.epochSeconds, instant.subsecondNanoseconds, tz.id.handle, locale.handle)
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Explicit JS `Temporal.*` interop
+// ---------------------------------------------------------------------------
+
+export function toJsDate(d: Date): externref {
+  return __host_to_js_date(d.year as i32, d.month as i32, d.day as i32);
+}
+
+export function fromJsDate(value: externref): Date {
+  return Date.from(String.fromHandle(__host_from_js_iso_string(value)));
+}
+
+export function toJsTime(t: Time): externref {
+  return __host_to_js_time(
+    t.hour as i32, t.minute as i32, t.second as i32,
+    t.millisecond as i32, t.microsecond as i32, t.nanosecond as i32
+  );
+}
+
+export function fromJsTime(value: externref): Time {
+  return Time.from(String.fromHandle(__host_from_js_iso_string(value)));
+}
+
+export function toJsDateTime(dt: DateTime): externref {
+  return __host_to_js_datetime(
+    dt.year as i32, dt.month as i32, dt.day as i32,
+    dt.hour as i32, dt.minute as i32, dt.second as i32,
+    dt.millisecond as i32, dt.microsecond as i32, dt.nanosecond as i32
+  );
+}
+
+export function fromJsDateTime(value: externref): DateTime {
+  return DateTime.from(String.fromHandle(__host_from_js_iso_string(value)));
+}
+
+export function toJsInstant(inst: Instant): externref {
+  return __host_to_js_instant(inst.epochSeconds, inst.subsecondNanoseconds);
+}
+
+export function fromJsInstant(value: externref): Instant {
+  return Instant.from(String.fromHandle(__host_from_js_iso_string(value)));
+}
+
+export function toJsDuration(dur: Duration): externref {
+  return __host_to_js_duration(
+    dur.years, dur.months, dur.weeks, dur.days,
+    dur.hours, dur.minutes, dur.seconds,
+    dur.milliseconds, dur.microseconds, dur.nanoseconds
+  );
+}
+
+export function fromJsDuration(value: externref): Duration {
+  return Duration.from(String.fromHandle(__host_from_js_iso_string(value)));
+}
+
+export function toJsZonedDateTime(zdt: ZonedDateTime): externref {
+  return __host_to_js_zoned(zdt.epochSeconds, zdt.subsecondNanoseconds, zdt.timeZoneId.handle);
+}
+
+export function fromJsZonedDateTime(value: externref): ZonedDateTime {
+  return ZonedDateTime.from(String.fromHandle(__host_from_js_iso_string(value)), timeZone);
+}

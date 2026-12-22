@@ -243,4 +243,119 @@ suite('Runtime - zena:time host integration', () => {
     await waiting;
     assert.strictEqual(settled, true);
   });
+
+  test('IANA TimeZone delegates DST transitions to host JS Temporal', async () => {
+    const main = await run_(`
+      import {
+        DateTime, Disambiguation, Duration, ZonedDateTime, timeZone,
+      } from 'zena:time';
+
+      export function main(): i32 {
+        let ny = timeZone('America/New_York');
+        if (ny == null) return -1;
+
+        // 2026-03-08 02:30 is a spring-forward gap in America/New_York (EST -> EDT).
+        let gap = ZonedDateTime.fromDateTime(
+          new DateTime(2026, 3, 8, 2, 30, 0),
+          ny,
+          Disambiguation.Compatible
+        );
+        if (gap.toString() != '2026-03-08T03:30:00-04:00[America/New_York]') return -2;
+        if (gap.hoursInDay != 23.0) return -3;
+
+        // 2026-11-01 01:30 is a fall-back fold (EDT -> EST).
+        let earlier = ZonedDateTime.fromDateTime(
+          new DateTime(2026, 11, 1, 1, 30, 0),
+          ny,
+          Disambiguation.Earlier
+        );
+        let later = ZonedDateTime.fromDateTime(
+          new DateTime(2026, 11, 1, 1, 30, 0),
+          ny,
+          Disambiguation.Later
+        );
+        if (earlier.offset != '-04:00') return -4;
+        if (later.offset != '-05:00') return -5;
+        if ((later - earlier).hours != (1 as i64)) return -6;
+        if (earlier.hoursInDay != 25.0) return -7;
+
+        // Calendar +1 day across spring forward keeps wall clock (23 elapsed hours).
+        let beforeSpring = ZonedDateTime.fromDateTime(new DateTime(2026, 3, 7, 12, 0, 0), ny);
+        let afterSpring = beforeSpring + Duration { days: 1 };
+        if (afterSpring.hour as i32 != 12) return -8;
+        if ((afterSpring - beforeSpring).hours != (23 as i64)) return -9;
+
+        return 1;
+      }
+    `);
+    assert.strictEqual(await main(), 1);
+  });
+
+  test('now() reads JS host wall clock and system timezone', async () => {
+    const main = await run_(`
+      import { now, systemTimeZoneId, nowZonedDateTime } from 'zena:time';
+
+      export function main(): i32 {
+        let inst = now();
+        if (inst.epochSeconds <= (1577836800 as i64)) return -1;
+        let tzId = systemTimeZoneId();
+        if (tzId.length == 0) return -2;
+        let zdt = nowZonedDateTime();
+        if ((zdt.year as i32) < 2020) return -3;
+        return 1;
+      }
+    `);
+    assert.strictEqual(await main(), 1);
+  });
+
+  test('JS Temporal interop round-trips Date, Instant, Duration, and ZonedDateTime', async () => {
+    const main = await run_(`
+      import {
+        Date, Duration, Instant, ZonedDateTime, timeZone,
+        toJsDate, fromJsDate, toJsInstant, fromJsInstant,
+        toJsDuration, fromJsDuration, toJsZonedDateTime, fromJsZonedDateTime,
+      } from 'zena:time';
+
+      export function main(): i32 {
+        let d = new Date(2026, 12, 22);
+        if (fromJsDate(toJsDate(d)) != d) return -1;
+
+        let inst = Instant.from('2026-12-22T12:58:37.123456789Z');
+        if (fromJsInstant(toJsInstant(inst)) != inst) return -2;
+
+        let dur = Duration { hours: 2, minutes: 30, seconds: 15 };
+        if (fromJsDuration(toJsDuration(dur)) != dur) return -3;
+
+        let ny = timeZone('America/New_York');
+        if (ny == null) return -4;
+        let zdt = ZonedDateTime.fromInstant(inst, ny);
+        if (fromJsZonedDateTime(toJsZonedDateTime(zdt)) != zdt) return -5;
+
+        return 1;
+      }
+    `);
+    assert.strictEqual(await main(), 1);
+  });
+
+  test('pure --target js executes zena:time with zero host imports', async () => {
+    const wasm = await compile(
+      `
+        import { Date, Duration, Instant, FixedTimeZone, ZonedDateTime } from 'zena:time';
+
+        export function main(): i32 {
+          let d = Date.from('2026-01-31') + Duration { months: 1 };
+          if (d.toString() != '2026-02-28') return -1;
+          let zdt = ZonedDateTime.fromInstant(Instant.EPOCH, FixedTimeZone.UTC);
+          if (zdt.toString() != '1970-01-01T00:00:00+00:00[UTC]') return -2;
+          return d.dayOfYear as i32;
+        }
+      `,
+      'js',
+    );
+    const {instance} = await WebAssembly.instantiate(wasm as BufferSource, {}, {
+      builtins: ['js-string'],
+      importedStringConstants: '_',
+    } as any);
+    assert.strictEqual((instance.exports.main as () => number)(), 59);
+  });
 });
