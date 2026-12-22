@@ -24,8 +24,9 @@ Built, with the document that describes each:
   (`zena:wasm`), loading a component as an extension on its own thread
   (`zena:extensions`), and spawning processes (`zena:process`).
 
-Not built: everything under [Design](#design). Its first stage needs no
-compiler change. The choices that are still open are listed under
+Not built: everything under [Design](#design). Its first stage needs
+compiler work: a number for each function a worker can be given to run.
+The choices that are still open are listed under
 [Decisions](#decisions), each with a recommendation.
 
 ## Overview
@@ -70,7 +71,7 @@ it.
 
 | Stage | What a program can do                                                       | Changes                          |
 | ----- | --------------------------------------------------------------------------- | -------------------------------- |
-| 1     | Start a worker and exchange byte messages with it                           | host, standard library           |
+| 1     | Start a worker at a function and exchange byte messages with it             | host, compiler, standard library |
 | 2     | Send typed values, including its own classes, over typed channels           | host, compiler, standard library |
 | 3     | Have workers stop when their owner drops them or their group is cancelled   | host, standard library           |
 | 4     | Run a function or a closure on a pool of workers and await the result       | compiler, standard library       |
@@ -118,19 +119,21 @@ it.
 ## Constraints
 
 **An object lives in one instance.** A Wasm GC reference belongs to the
-instance that allocated it. In wasmtime an instance's heap is held by a
-`Store`, and one thread uses a `Store` at a time. The proposal that would let two threads share GC
-objects, shared-everything-threads, is not implemented in wasmtime
+instance that allocated it, and no engine Zena runs on lets two threads
+use one instance's heap. The proposal that would let two threads share
+GC objects, shared-everything-threads, is not implemented in wasmtime
 ([its proposal status page](https://docs.wasmtime.dev/stability-wasm-proposals.html)
-lists it as unimplemented), and `zena` does not enable the older threads
-proposal either. So a value reaches another worker by being copied, or,
+lists it as unimplemented), no browser has it turned on, and the older
+threads proposal shares linear memory only, which a Zena program does
+not keep its objects in. So a value reaches another worker by being copied, or,
 when the value is a handle, by the host moving what the handle stands
 for. The design is written so that a shared heap, when one exists, makes
 copies cheaper without changing what programs mean; see
 [A shared heap](#a-shared-heap).
 
-**The host already runs children on threads.** `zena:wasm` runs a program
-on a new thread with a `Store` of its own and returns its exit status and
+**The `zena` command already runs children on threads.** `zena:wasm` runs
+a program on a new thread, as an instance with a heap of its own, and
+returns its exit status and
 captured output; `zena test -j` is built on it. `zena:extensions` loads a
 component on a thread of its own and forwards calls to it as WIT values
 ([extensions.rs](../../packages/runtime-wasmtime/src/extensions.rs)).
@@ -158,10 +161,11 @@ Suppose `main.zena` builds to `main.wasm`. The parent is an instance of
 
 This has four consequences.
 
-1. **No second build.** There is one output file, and the host compiles
-   it to machine code once. Starting a worker instantiates a module the
-   host already holds. Stage 3 has the one exception, for workers that
-   the host can end by force.
+1. **No second build.** There is one output file. Starting a worker
+   makes another instance of a program the host already holds, so a
+   host that compiles to machine code does that once. Stage 3 has the
+   one exception on wasmtime, for workers that the host can end by
+   force.
 2. **The two sides agree on every type.** A `Point` in the parent and a
    `Point` in the worker are the same class with the same fields in the
    same order. The decoder in the worker was compiled from the same
@@ -189,9 +193,59 @@ compiled program is an extension, which exists today and speaks WIT.
 
 ## Design
 
+### What a host provides
+
+Workers need two interfaces from the host, `channels` and `workers`,
+outlined under stage 1. They are Zena's own: no WASI interface starts a
+second instance of the calling program. Any host that runs components
+with async functions can implement them, and the JavaScript runtime
+implements the same contract in its own way (stage 6). This section is
+that contract. What a Zena program can observe about workers has to
+follow from it and from nothing else about a host.
+
+- **A worker is another instance of the calling program**, with a heap
+  and module variables of its own. It gets the WASI world its parent
+  has: the same arguments, environment variables and directories, and
+  the parent's standard output and error. A worker can do nothing its
+  parent cannot.
+- **Workers may run at the same time as their parent.** A host with
+  threads runs each worker on one. A host without threads can still run
+  workers, one instance at a time, switching when the running instance
+  waits. A program computes the same results there, because instances
+  share nothing a program can write to. It gains no speed, and a worker
+  that never awaits holds up its parent.
+- **A channel is a bounded queue of messages that the host holds.** It
+  keeps the order of the messages one sender sent. A message goes to
+  exactly one receiver. `send` waits while the queue is full, and
+  `receive` waits while it is empty. The channel closes when its last
+  sender is dropped.
+- **The host reports how a worker ended**: its entry returned, it
+  exited with a code, it trapped, the host ended it by force (stage 3),
+  or it could not be started. The text that comes with a trap is for
+  people to read. Its wording differs between hosts, and a program must
+  not parse it.
+- **A worker can be asked to stop.** Stage 3 adds a function `stop` to
+  the `worker` resource, and the worker sees a call of it as
+  cancellation at its next `await`. Every host can do that much. Ending
+  a worker that never awaits needs a host that can interrupt running
+  code, and not every host can. Stage 3 says what a program gets on a
+  host that cannot.
+
+The interfaces use resources, async functions and plain data: records,
+options, tuples and lists of bytes. They use no `stream` and no
+`future`, so a host needs async functions from the component model's
+async support and nothing more.
+
+What the `zena` command does on wasmtime is one implementation and not
+part of the contract. A worker there is an operating system thread with
+a wasmtime `Store` of its own, as an extension is. The host keeps the
+compiled component each instance was made from, so starting a worker
+compiles nothing, with the one exception in stage 3. A channel is a
+queue in the host process.
+
 ### Stage 1: workers and byte channels
 
-The host gets two new interfaces. In outline:
+The two host interfaces, in outline:
 
 ```wit
 interface channels {
@@ -213,47 +267,40 @@ interface channels {
 interface workers {
   /// How a worker ended: its entry returned, it called `exit`, it
   /// trapped, or it could not be started.
+  enum outcome { returned, exited, trapped, failed }
   record finished { outcome: outcome, exit-code: s32, message: string }
 
   resource worker {
-    /// Starts another instance of the calling program and calls the
-    /// export of the program that `entry` names.
-    start: static func(entry: string, input: receiver, output: sender) -> worker;
+    /// Starts another instance of the calling program, which runs the
+    /// function with the number `entry`.
+    start: static func(entry: u32, input: receiver, output: sender) -> worker;
     /// Waits until the worker has ended.
     wait: async func() -> finished;
   }
 
-  /// In a worker: the `input` and `output` its parent passed to `start`.
-  connection: func() -> option<tuple<receiver, sender>>;
+  /// In a worker: the `entry`, `input` and `output` its parent passed
+  /// to `start`.
+  connection: func() -> option<tuple<u32, receiver, sender>>;
 }
 ```
 
-A channel is a bounded queue in the host. `send` waits when the queue is
-full, so a fast producer cannot fill memory. A channel with several
-receivers hands each message to one of them; that is all a worker pool
-needs for a shared job queue. A channel closes when its last sender is
-dropped, and a receiver then reads what is left and gets `none`.
+A channel with several receivers hands each message to one of them;
+that is all a worker pool needs for a shared job queue. A receiver of a
+closed channel reads what is left and then gets `none`.
 
 In stage 1 a message is bytes. From stage 2 a message also carries
 senders and receivers, which move to the instance that receives the
 message.
 
-On wasmtime a worker is a thread with a `Store` of its own, as an
-extension is. The host keeps the component each instance was made from,
-so `start` needs only the name of an export. The worker gets its parent's
-arguments, environment and directories, and writes to its parent's
-standard output. `--allow-spawn` is not needed: a worker can do nothing
-its parent cannot.
-
 The standard library wraps this as `zena:worker`:
 
 ```zena
-import {spawnWorker, connection} from 'zena:worker';
+import {spawnWorker, ByteReceiver, ByteSender} from 'zena:worker';
 
 export async function main(): Future<i32> {
   // Makes two channels and starts the worker with one end of each.
   // `worker` keeps the other two ends.
-  using worker = spawnWorker('shout');
+  using worker = spawnWorker(shout);
   await worker.send(request); // request: FixedArray<u8>
   // `receive` gives (true, bytes), or (false, _) once the channel closed.
   if (let (true, reply) = await worker.receive()) {
@@ -262,10 +309,11 @@ export async function main(): Future<i32> {
   return 0;
 }
 
-// The worker's entry: an export of the program's entry library.
-export async function shout(): Future<void> {
-  // Throws in an instance that is not a worker.
-  let (input, output) = connection();
+// The worker's entry: any top-level function with these parameters.
+async function shout(
+  input: Own<ByteReceiver>,
+  output: Own<ByteSender>,
+): Future<void> {
   for await (let message in input) {
     await output.send(uppercase(message)); // any function from bytes to bytes
   }
@@ -278,6 +326,93 @@ returns. In stages 1 and 2 that is the only way a parent ends a worker:
 a worker that does not read its input runs until the program exits.
 Stage 3 adds a request to stop.
 
+#### How a function reference reaches the worker
+
+`spawnWorker(shout)` names the function, and the compiler checks the
+name and the function's type as it does for any call. A name in a
+string would be checked by nobody until a worker failed to start.
+
+A reference to a function is an object in the parent's heap, so the
+reference itself cannot cross. The compiler gives a number to each
+function that some call passes to `spawnWorker`. The parent sends the
+number, and the worker looks the function up in a table that the
+compiler built into the program. Parent and worker are the same
+program, so they have the same table.
+
+The parameter of `spawnWorker` says that it takes such a function. Its
+type is `Isolated<Worker, F>`, the type that
+[isolated-functions.md](./isolated-functions.md) proposes for a function
+that runs somewhere else:
+
+```zena
+export function spawnWorker(
+  entry: Isolated<Worker, WorkerEntry>,
+  capacity: i32 = 16,
+): Own<Worker>
+```
+
+`WorkerEntry` is the type of `shout`:
+`(input: Own<ByteReceiver>, output: Own<ByteSender>) => Future<void>`.
+The `Worker` inside `Isolated<Worker, F>` says where the function runs.
+It is not the class `Worker` that `spawnWorker` returns.
+
+A top-level function named where an `Isolated<Worker, F>` is expected
+becomes one: the compiler puts the function in the table and passes its
+number. This stage builds that much of the type. An ordinary function
+value does not convert, because the compiler cannot tell which function
+a variable of type `WorkerEntry` holds:
+
+```zena
+spawnWorker(shout); // a top-level function, named here: accepted
+
+let entry: WorkerEntry = if (loud) shout else whisper;
+spawnWorker(entry); // error: not an Isolated<Worker, WorkerEntry>
+
+let chosen: Isolated<Worker, WorkerEntry> = if (loud) shout else whisper;
+spawnWorker(chosen); // accepted: each branch converts where it is written
+```
+
+A closure that captures variables becomes an `Isolated` in stage 4,
+where its captures are copied.
+
+The host never calls `shout` itself. In the new instance it calls one
+function of `zena:worker`, which the compiler exports from a program
+that can reach `spawnWorker`. That function asks the host for its
+`connection`, finds the function with the number in it, and calls that
+function with the two channel ends. An export per entry function would
+put a program's internal functions in its component's interface, and
+would not extend to closures.
+
+#### Why a channel is not a WIT stream
+
+The component model has a type for values that arrive over time,
+`stream<T>`, and one for a value that arrives later, `future<T>`. Zena
+binds both: a `stream<u8>` from WASI is a `Stream<u8>` in a program. A
+channel is something else, for three reasons.
+
+- A stream has one writer and one reader. A pool's job queue has many
+  readers, and many workers write results to one queue.
+- Only the readable end of a stream can be passed to another component,
+  and only as an argument or a result of a call. A `PoolHandle`
+  (stage 4) holds a sender and travels inside a message, which a
+  stream's writable end cannot do.
+- A stream has no buffer. Each write waits for a read, so a parent that
+  sends ten jobs waits ten times for a worker to be ready.
+
+So the channel is a queue that the host holds, and `send` and `receive`
+are async functions on its ends. An async function already returns its
+result the way a `future<T>` does, which is why `receive` and `wait` do
+not return one.
+
+A stream could still carry the messages out of a receiver that has one
+reader. With `messages: func() -> stream<list<u8>>` the host writes
+queued messages to the stream, and a read with room for several takes
+as many as the host has ready, where `receive` takes one message per
+call. Whether that is faster is a measurement for this stage, and
+[decision 9](#decisions) records the choice. A stream of bytes between
+a worker and a file or a socket is an ordinary `Stream<u8>` and needs
+nothing from this design.
+
 This stage is where the cost of a message is measured: the time to start
 a worker, the time for a round trip of an empty message, and the
 megabytes per second of a large one.
@@ -285,8 +420,8 @@ megabytes per second of a large one.
 ### Stage 2: Sendable values and typed channels
 
 The compiler learns which types can be put in a message and writes their
-encoders. Channels get a type parameter, and an entry is a function
-reference:
+encoders. Channels get a type parameter, and an entry's parameters say
+what the worker receives and sends:
 
 ```zena
 import {spawn, Receiver, Sender} from 'zena:worker';
@@ -318,13 +453,11 @@ export async function main(): Future<i32> {
 `In` and a sender of `Out`. `FileHash` is a class the program wrote, and
 it arrives in the parent as a `FileHash`, with its methods.
 
-A function reference is a Sendable value (the list is below), and the
-compiler gives a number to each function that is passed to `spawn` or
-used as a Sendable value anywhere else. From this stage on, every worker
-starts at one export that `zena:worker` provides. `spawn` writes the
-function's number as a byte message on the worker's input channel,
-before any typed message. The export reads that message and calls the
-function with the two channel ends.
+`spawn` takes an `Isolated<Worker, F>`, as stage 1's `spawnWorker`
+does, and the function's number reaches the worker the same way. An
+`Isolated<Worker, F>` is itself a Sendable value (the list is below):
+its number is what crosses, so a message can name a function for the
+receiver to call.
 
 #### Sendable types
 
@@ -345,8 +478,8 @@ types are Sendable:
 - `Own<R>` for a resource class the host can move: `Own<Sender<T>>` and
   `Own<Receiver<T>>`, and later remote objects and byte buffers. The
   value moves.
-- A reference to a top-level function or a static method. It crosses as
-  its number.
+- An `Isolated<Worker, F>` made from a top-level function or a static
+  method. It crosses as its number.
 - An `Error`. A subclass whose fields are all Sendable arrives as that
   subclass. Any other arrives as a plain `Error` with the same message
   and the name of its class. The stack trace crosses as text in both
@@ -459,20 +592,34 @@ run.
 Cancellation is delivered at an `await`. A worker in a loop that never
 awaits does not notice. For a worker that was spawned with the option
 `interruptible`, the host waits a short time after the request to stop
-and then ends the worker by force: wasmtime's epoch interruption makes
-the worker trap at its next loop iteration or call, and the host
-discards the instance. Nothing is left half-done that another instance
-can see, because no other instance can see the worker's heap. A byte
-buffer the worker was writing (stage 7) is dropped with the worker's
-other handles, since the worker owned it.
+and then ends the worker by force: the worker stops wherever it is, and
+the host discards the instance. Nothing is left half-done in memory
+that another instance can see, because no other instance can see the
+worker's heap. A byte buffer the worker was writing (stage 7) is
+dropped with the worker's other handles, since the worker owned it. A
+file the worker was writing stays as far as it got, as when a process
+is killed.
 
-Interruption needs machine code that checks a counter in every loop,
-which is slower. `zena` compiles a program that way today only for a run
-with a time limit. So the first interruptible worker makes the host
-compile the program a second time, and interruptible workers run that
-slower code. A pool takes the option too, for all of its workers.
-Whether the option exists, and whether it is on by default, is
-[decision 6](#decisions).
+Not every host can interrupt running code. On a host that cannot,
+spawning with `interruptible` throws, so a program that depends on
+interruption finds out when it starts the worker and not when the
+worker fails to stop. A program asks first with
+`Worker.canInterrupt`.
+
+The host's part of this stage is small. The `worker` resource gets
+`stop`, `start` gets the `interruptible` flag, and one more function
+says whether the host can interrupt. In the worker, a future from the
+host settles when `stop` is called. The `outcome` enum gets one more
+case, for a worker the host ended by force.
+
+On wasmtime, interruption is epoch interruption: the worker traps at its
+next loop iteration or call. It needs machine code that checks a
+counter in every loop, which is slower. `zena` compiles a program that
+way today only for a run with a time limit. So the first interruptible
+worker makes the host compile the program a second time, and
+interruptible workers run that slower code. A pool takes the option
+too, for all of its workers. Whether the option exists, and whether it
+is on by default, is [decision 6](#decisions).
 
 ### Stage 4: calls and pools
 
@@ -509,8 +656,8 @@ inside a worker. While the job awaits those results, its worker takes
 other jobs. That gives fork and join: split a problem, run the parts on
 the pool, combine the results, at any depth.
 
-When a worker of a pool is lost, to a trap or to an interruption
-(stage 3), the futures of its jobs fail with a `WorkerError` and the pool starts a
+When a worker of a pool traps, or the host ends it by force (stage 3),
+the futures of its jobs fail with a `WorkerError` and the pool starts a
 replacement.
 
 How finely to split is bounded by the cost of a message. Hashing one file
@@ -766,73 +913,162 @@ The first large client is the compiler. `zena build --time` on the
 `zena` command's own program, 367 files at `-O1`, measured for
 [async-compiler.md](./async-compiler.md): load 0.34 s, parse 0.91 s,
 scope analysis 0.65 s, check 1.7 s, code generation 69.7 s of 73.3 s.
+In that measurement "code generation" is everything after the check:
+deciding what the program reaches, lowering each function from its AST
+to the compiler's intermediate representation (ZIR), optimizing, and
+emitting Wasm bytes. How the 69.7 s divides between those is not
+measured, and it decides which of the splits below pays most.
 
-**Parsing in workers.** The AST suits transfer: about 110 node classes,
-nearly all case classes with immutable fields, no parent pointers, and
-no types or symbols on the nodes (those live in tables keyed by node
-id). One thing blocks it. Every parse numbers its nodes from one counter,
-which belongs to the library loader, so a file's ids depend on which
-files were parsed before it. Later phases index tables by those ids, and
-the order of ids affects the bytes the compiler emits. Ids have to become
-per file first: each file numbers its nodes from zero, and the loader
-gives each file a base. The string table is no obstacle. Interning is a
-fast path for equality and nothing depends on it, so each worker keeps
-its own table and identifiers cross as text. Parsing is 1% of the
-compile, so this is more a test of sending a large tree of user classes
-than a speedup.
+### Where the pipeline can be parallel
 
-**Scope analysis in workers.** `ScopeBuilder.build` reads one file. Its
-result holds `Symbol` objects that point to their declaring `Node`s, so
-the result and the AST travel in one message and the pointers arrive
-intact ([What a copy preserves](#what-a-copy-preserves)). Connecting
-each import to the library it names stays in the parent.
+The compiler is moving to the pipeline in
+[checks-and-proofs.md](./checks-and-proofs.md#compiler-pipeline-overview).
+Each function is checked and then lowered to **open ZIR** on its own,
+before the compiler knows which functions the program reaches. Open ZIR
+leaves open what depends on the whole program: whether reading a field
+is a load or a call through a vtable, and what a type parameter stands
+for. One step for the whole program then picks the reached functions,
+decides those things, which gives **concrete ZIR**, and emits them.
+[open-zir.md](./open-zir.md) has the four stages of that move, and its
+first is built. Until its third stage is, lowering still runs after
+reachability and reads the whole-program `WasmModule` object.
 
-**Code generation in workers.** This is where the time is. After the
-compiler has decided which functions are reachable, `layout()` fixes the
-index of every type, function and global. Then, for each function, the
-compiler lowers its AST to the compiler's intermediate representation
-(ZIR), runs the per-function optimization passes, and emits Wasm bytes.
-How the 69.7 s divides between those three is not measured. At `-O2`,
-passes that look at every function at once run between the second and
-the third. They need every function's ZIR in one instance, so the two
-splits below are for `-O1`, and `-O2` is a later question.
+The table lists that pipeline's steps, the unit each works on, and
+whether two units can be worked on at the same time.
 
-Three things tie that per-function work to one instance today:
+| Step                                            | Unit                   | At the same time?                         | What the work reads                                                        |
+| ----------------------------------------------- | ---------------------- | ----------------------------------------- | -------------------------------------------------------------------------- |
+| Parse, build scopes                             | library                | yes                                       | the file                                                                   |
+| Check signatures                                | group of libraries     | groups that do not import each other      | the interfaces of the libraries the group imports                          |
+| Check a body, lower it to open ZIR, check moves | function               | yes                                       | the function's library and the interfaces that library imports             |
+| Work out what each function reads and writes    | package                | packages that do not depend on each other | the package's open ZIR                                                     |
+| Value analysis, the solver (`--verify`)         | function               | yes                                       | the function's open ZIR, its callees' clauses and what they read and write |
+| Reachability                                    | program                | no                                        | every library's outline (defined below)                                    |
+| Open ZIR to concrete ZIR, per-function cleanup  | function               | yes                                       | the function's open ZIR and what reachability decided                      |
+| Inlining and the other `-O2` passes, pruning    | program                | no                                        | every reached body                                                         |
+| Layout, then emitting bytes                     | program, then function | emitting, yes                             | the function's concrete ZIR and the final layout                           |
 
-- Lowering adds types and globals to the one `WasmModule` object in a
-  few places: the exception tag, and the state machines of `async`
-  functions and generators.
-- A function's ZIR is flat `i32` arrays for instructions, but its
-  `refTable` and `typeTable` point at live type and function objects.
-- Lowering can ask the checker to check a function body that has not
-  been checked yet.
+A group of libraries is a set that import each other in a cycle; most
+groups are one library. A clause is a `requires` or `ensures` of a
+function, and the solver is what `--verify` proves clauses with. Every
+step above reachability in the table depends on the source of one
+library or one package and on what its imports declare. That is the
+part the new pipeline means to cache per file, as a `.zir` file
+([ir.md](./ir.md#13-zir-as-a-disk-format-for-incremental-compilation)).
+The same independence lets a worker do it.
 
-There are two ways to split the work:
+### The front half: a library per worker
 
-1. **Send ZIR.** The parent lowers every function itself. It sends each
-   worker a batch of functions as ZIR, with the two tables turned into
-   numbers, the form [ir.md](./ir.md) describes for ZIR on disk. The
-   workers optimize and emit. Workers need the types those numbers name,
-   so the type graph goes to each worker once, as a frozen value. This
-   parallelizes only what comes after lowering, and needs stages 2
-   and 7.
-2. **Recompute.** Each worker runs the whole compiler itself, from the
-   same files, up to `layout()`. The compiler's output already has to
-   depend on its input alone: the test suite builds the compiler with
-   itself twice and fails unless the two outputs are the same bytes
-   ([bootstrapping.md](./bootstrapping.md)). So every worker arrives at
-   the same indexes. The parent then sends ranges of function
-   indexes, and each worker lowers, optimizes and emits its range and
-   sends bytes back. This costs each worker at least the 3.6 s of the
-   phases before code generation, and their memory, and needs only
-   stage 1.
+A worker is given a library. It parses the file, checks it, lowers each
+function to open ZIR, and sends back the library's `.zir` bytes. They
+hold the open ZIR bodies and the library's **outline**: its interface,
+which is what checking another library against it needs, and what
+reachability needs without the bodies (the classes it declares and what
+they extend and implement). The parent, or the cache, keeps the bytes.
 
-The second is the cheaper experiment and could come first. It requires
-that lowering no longer adds to the `WasmModule`, since two workers
-would add different things at the same index. It also requires that a
-body checked for the first time during lowering gets the same types and
-node ids in whichever worker checks it, whatever that worker lowered
-before. The first requires ZIR without object references. This is [decision 7](#decisions).
+This needs byte messages and nothing more, so stage 1 is enough. The
+worker's protocol and the cache are one format with one writer and one
+reader, and a library that is in the cache is one no worker has to
+compile.
+
+To check a library a worker needs the interfaces of the libraries it
+imports, as checker objects in its own heap. It can get them in two
+ways. It can load them from those libraries' outlines, which is what
+compiling against a cached library needs in any case. Or it can
+recompute them, by parsing the imports and checking their signatures,
+which costs each worker some of the 3.6 s that come before code
+generation today.
+
+Open ZIR has to meet three conditions to be sent, and the cache needs
+the same three:
+
+- **Its tables hold keys, not objects.** An open ZIR body is flat `i32`
+  arrays for instructions, plus two tables for everything the
+  instructions name: types (`OpenType`) and functions, classes and
+  fields (`OpenRef`). In memory the entries point at the checker's
+  `Type` objects. The written form needs a description of each type
+  that the reader turns back into its own `Type` object, and a symbol
+  written as the path of its library and its id.
+- **Ids do not depend on what was compiled before.** Every parse numbers
+  its nodes from one counter today, which belongs to the library
+  loader, so a file's node ids depend on which files were parsed before
+  it. Symbols are numbered the same way. Each file has to number its
+  nodes and symbols from zero.
+- **A body's output depends on its input alone.** The compiler already
+  has to produce the same bytes from the same sources: the test suite
+  builds the compiler with itself twice and fails unless the two
+  outputs are equal ([bootstrapping.md](./bootstrapping.md)). The same
+  has to hold for each library's `.zir`.
+
+The solver can be spread over workers in the same way. With `--verify`
+each function's clauses are proved from that function's open ZIR and
+its callees' clauses, one function at a time, and a proof can take far
+longer than compiling the function. Workers that each take a function
+and return verdicts need byte messages and the written form of open
+ZIR, as a library per worker does.
+
+### The back half: after reachability
+
+Reachability reads every library's outline and stays in one instance.
+After it, turning a function's open ZIR into concrete ZIR and running
+the per-function cleanup passes is work on one function, and so is
+emitting its bytes at the end. Between those two sit the passes that
+read and change every body: inlining and devirtualization at `-O2`, and
+at every level the passes that delete what nothing uses and then fix
+the layout of every struct and vtable.
+
+So a worker in the back half needs what reachability decided: the
+classes, their vtables and the index of everything. There are two ways
+to give it that.
+
+1. **Each worker runs reachability itself**, from the same outlines.
+   Reachability gives the same answer from the same input, so every
+   worker decides the same things. The parent sends ranges of
+   functions and gets concrete ZIR or bytes back. This needs stage 1
+   only, and costs each worker the time and memory of reachability.
+2. **The parent sends what reachability decided**, as a frozen value
+   (stage 7). This needs stages 2 and 7.
+
+The whole-program passes in the middle need every body in one instance.
+So with either way the bodies return to the parent as concrete ZIR and
+go out again to be emitted, or the passes themselves are split, which
+is not designed. Whether the back half is worth building depends on how
+the 69.7 s divides, which has to be measured first.
+
+Before open ZIR is finished there is a cruder experiment with the
+compiler as it is, where reachability comes before lowering. Each
+worker runs the whole compiler from the same files through
+reachability, and the parent hands out ranges of functions to lower,
+optimize and emit at `-O1`. It needs stage 1 only. Two things in the
+compiler have to change for it. Lowering adds types and globals to the
+`WasmModule` today, for the exception tag and for the state machines of
+`async` functions and generators, and two workers would add different
+things at the same index. And the body of a standard library function
+is checked only when something reaches it
+([lazy-body-checking.md](./lazy-body-checking.md)), so it has to get
+the same types and ids in whichever worker checks it. The experiment
+would show how far the per-function work scales. Its own code is thrown
+away once libraries are lowered one at a time. Which of these to build
+first is [decision 7](#decisions).
+
+### Sending the AST
+
+With a library per worker, a build never sends an AST: the worker that
+parses a file also checks and lowers it. An AST crosses when a tool
+parses in workers and uses the trees in one instance, as the language
+service could. It is also a good first large message to test stage 2
+with. It has about 110 node classes, nearly all case classes with
+immutable fields, no parent pointers, and no types or symbols on the
+nodes (those live in tables keyed by node id). The parser interns
+identifiers in a string table, as a fast path for equality that nothing
+else depends on, so each worker keeps its own table and identifiers
+cross as text. `ScopeBuilder.build` reads one
+file too, and its result holds `Symbol` objects that point to their
+declaring `Node`s, so the result and the AST travel in one message and
+the pointers arrive intact
+([What a copy preserves](#what-a-copy-preserves)). Both need the
+per-file ids above. Parsing is 1% of a compile, so this is a test of
+sending a large tree of user classes more than a speedup.
 
 ## Example workloads
 
@@ -848,17 +1084,19 @@ stage it needs.
 | `zena fmt --check` and `zena lint` over a workspace                | 4     | A pool, `map`, errors and diagnostics crossing; a real tool                               |
 | SAT portfolio: one formula, several solver settings, first wins    | 4     | An interruptible pool: the losers never await; a formula is integer arrays, cheap to send |
 | Parallel parse of the compiler's own sources                       | 4     | 110 node classes, tens of megabytes of tree                                               |
+| Check and lower the compiler's libraries, one library per worker   | 1     | `.zir` bytes back to the parent; needs open ZIR lowered before reachability               |
 | A search index served by one worker                                | 5     | A remote object, results over a channel, release on drop                                  |
 
 ## Implementation order
 
-1. The `channels` and `workers` host interfaces on wasmtime, and
-   `zena:worker` over them, with byte messages and entries named by
-   export. The echo and Mandelbrot workloads, with their measurements
-   recorded in this document.
-2. `Sendable` in the checker; encoders and decoders; class and function
-   numbers; handles in messages; `Sender<T>`, `Receiver<T>` and
-   `spawn(entry)`.
+1. In the compiler, `Isolated<Worker, F>` for a top-level function
+   named where one is expected, the table of function numbers, and the
+   export every worker starts at. The `channels` and `workers` host
+   interfaces on wasmtime, and `zena:worker` over them, with byte
+   messages. The echo and Mandelbrot workloads, with their
+   measurements recorded in this document.
+2. `Sendable` in the checker; encoders and decoders; class numbers;
+   handles in messages; `Sender<T>`, `Receiver<T>` and `spawn(entry)`.
 3. Stop on drop and on cancellation, `join()`, errors across, and
    interruption of a worker that does not await.
 4. `WorkerPool`, `run` and `map` for top-level functions; then closures.
@@ -867,9 +1105,11 @@ stage it needs.
 7. Frozen values; `SharedBytes`.
 8. Worker modules.
 
-In the compiler, per-file node ids and lowering that leaves the
-`WasmModule` alone are changes of their own and can start at any time.
-The recompute experiment can follow stage 1, and parsing in workers
+In the compiler, per-file node and symbol ids and a written form for
+open ZIR's tables are changes of their own, which the `.zir` cache
+needs too, and can start at any time. A library per worker can follow
+stage 1 once lowering no longer waits for reachability
+([open-zir.md](./open-zir.md), stage 3). Sending ASTs to one instance
 needs stage 4.
 
 ## Decisions
@@ -877,16 +1117,18 @@ needs stage 4.
 Each row is a choice that is still open. The first option is the
 recommendation.
 
-| #   | Question                                            | Options                                                                                                                                                                                                                                                                                           |
-| --- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | What code a worker runs                             | **A second instance of the program.** One build, and types agree by construction. / A module emitted per entry from the start: smaller, which matters in browsers, and nothing works until the compiler can do it (stage 8 adds it later). / A separately compiled program: that is an extension. |
-| 2   | How a type becomes Sendable                         | **Inferred for `final`, sealed and case classes and records; declared for extendable classes and interfaces.** / Always declared: every data class says so. / Always inferred from the whole program: errors appear far from their cause.                                                         |
-| 3   | Whether a message keeps object identity             | **Yes, for every class instance, with a per-class opt-out if it measures slow.** Needed for a symbol that points at a node. / Trees only: simpler and faster, and a cycle is an error.                                                                                                            |
-| 4   | What the compiler rejects in a closure that crosses | **A captured `var` and a write through a captured value; module variables are allowed.** / Also any use of a module variable: rules out per-worker caches. / Only non-Sendable captures: lost writes compile.                                                                                     |
-| 5   | Which interfaces get handles                        | **Interfaces that extend `Remote`.** The declaration says the object stays where it is. / Any interface whose methods all return futures: less to write, and whether a value is copied or referenced follows from a rule the reader has to know.                                                  |
-| 6   | Ending a worker that never awaits                   | **An option at spawn and on a pool, off by default.** The checks slow every loop, and the program is compiled a second time. / Always on. / Never: such a worker runs until `main` returns.                                                                                                       |
-| 7   | The first code generation experiment                | **Each worker recomputes up to `layout()`.** Needs stage 1 only. / Send ZIR and a frozen type graph: less memory, needs stages 2 and 7, parallelizes less.                                                                                                                                        |
-| 8   | Names                                               | **`zena:worker`, `Sendable`, `Remote`, `Frozen<T>`.** [isolated-functions.md](./isolated-functions.md) already uses `Sendable` and `Frozen<T>`.                                                                                                                                                   |
+| #   | Question                                            | Options                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| --- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | What code a worker runs                             | **A second instance of the program.** One build, and types agree by construction. / A module emitted per entry from the start: smaller, which matters in browsers, and nothing works until the compiler can do it (stage 8 adds it later). / A separately compiled program: that is an extension.                                                                                                                                                                                                                                                                |
+| 2   | How a type becomes Sendable                         | **Inferred for `final`, sealed and case classes and records; declared for extendable classes and interfaces.** / Always declared: every data class says so. / Always inferred from the whole program: errors appear far from their cause.                                                                                                                                                                                                                                                                                                                        |
+| 3   | Whether a message keeps object identity             | **Yes, for every class instance, with a per-class opt-out if it measures slow.** Needed for a symbol that points at a node. / Trees only: simpler and faster, and a cycle is an error.                                                                                                                                                                                                                                                                                                                                                                           |
+| 4   | What the compiler rejects in a closure that crosses | **A captured `var` and a write through a captured value; module variables are allowed.** / Also any use of a module variable: rules out per-worker caches. / Only non-Sendable captures: lost writes compile.                                                                                                                                                                                                                                                                                                                                                    |
+| 5   | Which interfaces get handles                        | **Interfaces that extend `Remote`.** The declaration says the object stays where it is. / Any interface whose methods all return futures: less to write, and whether a value is copied or referenced follows from a rule the reader has to know.                                                                                                                                                                                                                                                                                                                 |
+| 6   | Ending a worker that never awaits                   | **An option at spawn and on a pool, off by default, and an error at spawn on a host that cannot interrupt.** On wasmtime, code that can be interrupted checks a counter in every loop, which slows it, and the program is compiled a second time with those checks. / Always on. / Never: such a worker runs until `main` returns.                                                                                                                                                                                                                               |
+| 7   | What compiler workers exchange first                | **A library's `.zir` bytes: a worker checks and lowers a library and sends back its open ZIR and outline.** One format for the cache and for workers, and byte messages are enough; it waits for open ZIR that is lowered before reachability. / Each worker runs today's compiler through reachability and takes a range of functions to lower and emit: possible now, shows how the per-function work scales, and is thrown away afterwards. / The parent runs reachability and sends what it decided to every worker as a frozen value: needs stages 2 and 7. |
+| 8   | Names                                               | **`zena:worker`, `Sendable`, `Remote`, `Frozen<T>`.** [isolated-functions.md](./isolated-functions.md) already uses `Sendable` and `Frozen<T>`.                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| 9   | What a channel is at the host boundary              | **A queue the host holds, with async `send` and `receive` on its ends.** Many senders, many receivers, and ends that move inside messages. / The same queue, with a receiver's messages read as a `stream<list<u8>>`: one read can take several messages; to be measured in stage 1. / A WIT stream as the channel: one writer and one reader, no buffer, and only the readable end can be passed on.                                                                                                                                                            |
+| 10  | How a program names the function a worker starts at | **A reference, converted to a number by the compiler (`Isolated<Worker, F>`).** Checked like any call, and extends to closures in stage 4. / The name of an export of the program, as a string, which the host calls: needs no compiler change, a wrong name fails when the worker starts, and every entry function is in the component's interface. / A name the worker looks up in a table the program fills: the same failure, and the table is one more thing to keep in step with the code.                                                                 |
 
 ## Alternatives considered
 
@@ -894,6 +1136,19 @@ recommendation.
 would make most copies unnecessary. No engine Zena runs on has them, and
 a design that needs them cannot be used until one does. Workers are
 useful now, and their rules were chosen to stay true with a shared heap.
+
+**WIT streams as channels.** A `stream<T>` connects one writer to one
+reader with no buffer, and only its readable end can be passed on. A
+channel here has many senders and receivers, a bounded buffer, and ends
+that travel in messages.
+[Why a channel is not a WIT stream](#why-a-channel-is-not-a-wit-stream)
+has the comparison and the one place a stream may still be used.
+
+**A worker's entry named by a string.** `spawnWorker('shout')` with
+`shout` an export of the program needs no compiler change. Nothing
+checks the name until a worker fails to start, and it works only for
+exported functions of the entry library, not for a function of a
+package or for a closure.
 
 **Processes.** `zena:process` can start `zena` again and talk over
 pipes. A worker in the same process starts from a module that is already
