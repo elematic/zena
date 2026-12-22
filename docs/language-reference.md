@@ -2649,13 +2649,23 @@ The compiler rejects `@transparent` on non-`readonly` functions or methods,
 signatures, constructors, fields, classes, variables, and `async` or `gen`
 functions and methods.
 
-Two checks enforce encapsulation and purity:
+Three rules enforce body shape, encapsulation, and purity:
 
+- A `@transparent` body must be a single `return <expr>;` statement (or a
+  single expression body). Because `if` and `match` are expressions in Zena,
+  conditional and pattern logic still fits in one `return` expression; multi-statement
+  bodies with local variables or loops use an explicit `spec ensures` clause.
 - A `@transparent` body cannot access `#`-private fields, methods, accessors,
   constructors, or class-pattern bindings, so unfolding the body never exposes
   private implementation details across packages.
 - A `@transparent` non-`mutating` getter is checked by purity analysis and
   must change no observable state, matching `readonly` functions and methods.
+
+In generated API documentation (`zenadoc`) and IDE hover, a `@transparent`
+declaration renders with a synthesized `spec ensures (result == (<expr>))`
+clause and omits `@transparent`. Callers see the contract guarantee directly,
+and replacing `@transparent` with an explicit `spec ensures` clause leaves
+the rendered documentation identical.
 
 When a downstream proof unfolds a `@transparent` callee, `zena-proofs.json`
 hashes the callee's full normalized body so edits to that body invalidate

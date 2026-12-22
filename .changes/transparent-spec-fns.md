@@ -10,9 +10,13 @@
   methods, `mutating` getters, setters, `declare`/`abstract` declarations,
   interface signatures, constructors, fields, classes, variables, and
   `async`/`gen` functions or methods.
-- Encapsulation check rejecting `#`-private member accesses inside
-  `@transparent` bodies, and read-only purity obligations for `@transparent`
-  non-`mutating` getters.
+- Encapsulation and body-shape checks requiring `@transparent` bodies to be
+  a single `return <expr>;` (or expression body), rejecting `#`-private member
+  accesses inside `@transparent` bodies, and enforcing read-only purity
+  obligations for `@transparent` non-`mutating` getters. Generated API
+  documentation (`zenadoc`) and IDE hover render `@transparent` declarations
+  as a synthesized `spec ensures (result == (<expr>))` clause and omit
+  `@transparent`.
 - `@transparent` annotations on `BoundedRange.contains`, `FromRange.contains`,
   `ToRange.contains`, and `FullRange.contains` in `zena:core`, with constructor
   field `spec ensures` clauses so callers prove range membership across the

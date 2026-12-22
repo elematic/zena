@@ -1182,11 +1182,18 @@ Across a package boundary, non-`@transparent` callees remain opaque: the
 verifier uses only their signatures, write bounds, and contract clauses.
 A dependency can opt a concrete `readonly` function, `readonly` method,
 or non-`mutating` getter into cross-package unfolding with the
-`@transparent` decorator. The checker forbids `#`-private member accesses
-in a `@transparent` body and enforces read-only purity on `@transparent`
-getters. When a proof reads a `@transparent` callee, the verifier records
-it in `ClauseResult.bodiesRead` and `zena-proofs.json` hashes the callee's
-full normalized body so edits to it invalidate downstream proof records.
+`@transparent` decorator. A `@transparent` body must be a single
+`return <expr>;` statement (or expression body); multi-statement bodies
+use an explicit `spec ensures` clause. The checker also forbids `#`-private
+member accesses in a `@transparent` body and enforces read-only purity on
+`@transparent` getters. In generated API documentation (`zenadoc`) and IDE
+hover, a `@transparent` declaration is rendered as a synthesized
+`spec ensures (result == (<expr>))` clause with `@transparent` omitted, so
+callers see the guarantee directly and refactors to an explicit `spec ensures`
+keep rendered docs identical. When a proof reads a `@transparent` callee,
+the verifier records it in `ClauseResult.bodiesRead` and `zena-proofs.json`
+hashes the callee's full normalized body so edits to it invalidate
+downstream proof records.
 
 #### The same call gives the same result
 

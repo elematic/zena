@@ -619,9 +619,11 @@ proof record committed beside the lockfile and shipped with a release
   and the contracts or bodies the proof depended on, and stores the
   compiler version and solver limit as **metadata**. For an opaque
   callee in another package, the hash includes only its signature and
-  contract clauses; for a `@transparent` callee or any callee whose body
-  was unfolded (`bodiesRead`), the hash includes the callee's full
-  normalized body so editing that body invalidates downstream proof
+  contract clauses; for a `@transparent` callee (whose body is a single
+  `return <expr>;` expression, rendered in API docs and IDE hover as a
+  synthesized `spec ensures (result == (<expr>))` clause) or any callee
+  whose body was unfolded (`bodiesRead`), the hash includes the callee's
+  full normalized body so editing that body invalidates downstream proof
   records. Upgrading the Zena compiler therefore does not invalidate
   dependency proof records or force consumers to re-run the solver
   across their dependencies.

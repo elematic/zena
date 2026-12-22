@@ -1006,14 +1006,34 @@ export function validateOnlyTransparentDecorators(
 }
 
 /**
- * Checks that a `@transparent` body does not access `#`-private fields,
- * methods, accessors, constructors, or class-pattern bindings, so unfolding
- * its body across package boundaries never leaks private implementation details.
+ * Checks that a `@transparent` body is a single `return <expr>;` (or
+ * expression body) and does not access `#`-private fields, methods,
+ * accessors, constructors, or class-pattern bindings, so unfolding its
+ * body across package boundaries never leaks private implementation
+ * details.
  */
 export function checkTransparentEncapsulation(
   ctx: CheckerContext,
   body: Node,
 ): void {
+  var isSingleReturn = false;
+  if (body is Expression) {
+    isSingleReturn = true;
+  } else if (body is BlockStatement) {
+    if (body.body.length == 1) {
+      let first = body.body[0];
+      if (first is ReturnStatement && first.argument != null) {
+        isSingleReturn = true;
+      }
+    }
+  }
+  if (!isSingleReturn) {
+    ctx.errorOnceAt(
+      "'@transparent' body must be a single 'return' expression; use an explicit 'spec ensures' clause for multi-statement bodies.",
+      DiagnosticCode.TypeMismatch,
+      body.loc,
+    );
+  }
   walkEnter(body, (n) => {
     if (n is MemberExpression) {
       if (n.property.name.startsWith('#')) {
