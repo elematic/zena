@@ -37,6 +37,10 @@ Built, with the document that describes each:
   knows which types are [Sendable](#sendable-types), and a program can
   bound a type parameter with `Sendable`. No channel uses the bound yet,
   and an `Own<T>` does not satisfy it yet.
+- Messages written and read in linear memory, which stage 2's encoders
+  will write into: `MessageWriter` and `MessageReader` in `zena:worker`,
+  with `sendMessage` and `receiveMessage` on a channel's ends and on a
+  worker.
 
 Not built: the rest of stage 2 (encoders, typed channels and `spawn`),
 stages 3 to 8 under [Design](#design), and starting a worker on a
@@ -160,10 +164,11 @@ GC heap. Sending a `FixedArray<u8>` copies it into linear memory with a
 loop over single bytes, and receiving one copies it out the same way
 ([memory.zena](../../packages/stdlib/zena/component-runtime/memory.zena)).
 Wasm has no instruction that copies between linear memory and a GC array
-in bulk. Stage 1 measures what the two loops cost. From stage 2 an
-encoder writes an object's fields straight into linear memory and a
-decoder reads them from it, so a typed message is never built as a byte
-array first and copied a second time.
+in bulk. Stage 1 measures what the two loops cost
+([What a worker and a message cost](#what-a-worker-and-a-message-cost)).
+From stage 2 an encoder writes an object's fields straight into linear
+memory and a decoder reads them from it, so a typed message is never
+built as a byte array first and copied a second time.
 
 ## Model
 
@@ -502,6 +507,58 @@ bytes: two `send` calls and two `receive` calls into the host, and each
 message wakes the thread that waits for it. A job that takes less time
 than that is cheaper to run where it is.
 
+Most of the time for a large message goes to two loops in the program,
+and little of it to the channel. A `FixedArray<u8>` lives in the GC heap, and the host reads
+and writes linear memory. So a message is copied four times in each
+direction: by a loop in the sender from the array into linear memory, by
+the host out of that memory, by the host into the receiver's memory, and
+by a loop in the receiver into a new array. The host's two copies are
+`memcpy`. The two loops are Wasm code that moves at most four bytes each
+time around, because Wasm has no instruction that copies between a GC
+array and linear memory.
+
+`MessageWriter` and `MessageReader` of `zena:worker` leave the loops
+out. A writer keeps a message in linear memory from the start:
+`writeF64` is one store there. `sendMessage` hands the host the
+writer's bytes, `receiveMessage` gives a reader the bytes the host
+wrote, and `readF64` is one load. `echo.zena` measures them with
+messages of `f64` numbers. As in the table above, a time is for one
+round trip and a rate counts the bytes of both directions:
+
+| Measured                                                                    | Time    | Rate        |
+| --------------------------------------------------------------------------- | ------- | ----------- |
+| 4,096 bytes that are in linear memory already, to a worker and back, unread | 36 µs   | 225 MB/s    |
+| 65,536 bytes, the same way                                                  | 41 µs   | 3,200 MB/s  |
+| 1,048,576 bytes, the same way                                               | 119 µs  | 17,700 MB/s |
+| 512 numbers (4,096 bytes): written, sent, read and written back, sent, read | 45 µs   | 183 MB/s    |
+| 8,192 numbers (65,536 bytes), the same way                                  | 155 µs  | 850 MB/s    |
+| 131,072 numbers (1,048,576 bytes), the same way                             | 1.94 ms | 1,080 MB/s  |
+
+The first three rows are the channel alone. The parent sends a message
+it wrote before the clock started, and the worker answers with one it
+wrote once, so nobody writes or reads a number. A megabyte there and
+back then takes 83 µs more than the empty message of the first table.
+
+In the last three rows the parent writes every number, the worker reads
+every number and writes it into its answer, and the parent reads every
+number of the answer. That is four passes over the numbers for a round
+trip, and they take nearly all of the time. The megabyte takes 1.82 ms
+longer written and read than unread, which is about 3.5 ns for each of
+its 524,288 writes and reads. The store or load is a fraction of that.
+The rest is the call of `writeF64` or `readF64`, which happens once for
+each number, and what the call does around the store: it loads the
+writer's length and capacity from the writer object, compares them, and
+stores the new length.
+
+Even so, the megabyte of numbers takes two thirds of the 2.86 ms that
+the megabyte `FixedArray<u8>` of the first table takes, and the
+2.86 ms does not include turning numbers into bytes and back.
+[How encoders are built](#how-encoders-are-built) says what stage 2's
+encoders do about the cost of each number.
+
+A `String` or a `FixedArray<u8>` inside a message is still copied by a
+loop on each side, because its bytes are in the GC heap.
+
 `mandelbrot.zena` renders a picture of 1024 by 1024 pixels a row at a
 time. The parent puts the row numbers on one channel that every worker
 reads, 4 bytes each. Each worker puts a row's pixels, 1024 bytes, on one
@@ -690,6 +747,20 @@ A class gets an encoder when one of its values can appear in a message:
 it is the type of a channel, or of a field of such a type, and so on
 down; or it implements a Sendable interface that appears there. A
 program that starts no worker has no encoders.
+
+An encoder writes into a `MessageWriter`, which holds the message in
+linear memory, and a decoder reads from a `MessageReader`
+([What a worker and a message cost](#what-a-worker-and-a-message-cost)).
+The measurements there say what an encoder should not do: call the
+writer once for each field. The writer gets an operation for the
+compiler's encoders, which programs cannot call: it makes room for a
+number of bytes and returns the address of the room. For a value whose
+size is known when the program is compiled, such as a record of numbers,
+the encoder makes room once and stores each field at a fixed offset from
+that address. For an array of numbers it makes room once for all of them
+and stores the elements in a loop, so the writer's fields are read
+before the loop and written after it, and not for each element. A
+decoder checks once that the bytes are there and loads the same way.
 
 ### Stage 3: lifetime
 
