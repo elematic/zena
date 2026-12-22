@@ -9,7 +9,7 @@
 
 import {suite, test} from 'zena:test';
 import {equal, isTrue} from 'zena:assert';
-import {StringBuilder} from 'zena:core';
+import {StringBuilder, growable} from 'zena:core';
 import {AGENTS_FILE, SKILL_FILE, agentsSection, withSection} from '../dev/skill-section.zena';
 import {Scratch, described, read, write, zenaIn} from './cli-support.zena';
 
@@ -53,21 +53,37 @@ export let tests = suite('the zena skill', () => {
     try {
       await write(scratch.at('ws/zena-package.json'), '{"name": "skill", "version": "0.1.0"}\n');
       let zena = zenaIn(scratch, 'ws');
-      let failures = new StringBuilder();
-      var count = 0;
+      // Where each block is in the skill, by the number in its file's name.
+      let places = new GrowableArray<String>();
+      let batch = growable(['build', '--batch']);
       for (let file in FILES) {
         for (let {line, source} in zenaBlocks(await read(`skills/zena/${file}`))) {
-          count += 1;
+          places.push(`skills/zena/${file}:${line}`);
+          let count = places.length;
           await write(scratch.at(`ws/src/block${count}.zena`), source);
-          let built = await zena.run(['build', `src/block${count}.zena`, '-o', `block${count}.wasm`]);
-          if (!built.succeeded()) {
-            failures.append(`skills/zena/${file}:${line}\n${described(built)}\n`);
-          }
+          batch.push(`src/block${count}.zena`);
+          batch.push(`block${count}.wasm`);
         }
       }
-      isTrue(count > 10, `found only ${count} zena blocks in the skill`);
-      let report = failures.toString();
-      isTrue(report.isEmpty, report);
+      isTrue(places.length > 10, `found only ${places.length} zena blocks in the skill`);
+      // One compiler builds them all, so the standard library is loaded
+      // and checked once and not once for each block. It stops at the
+      // first block that does not compile, so when it fails, each block
+      // is built alone to name every one that is wrong.
+      let together = await zena.run(batch);
+      if (!together.succeeded()) {
+        let failures = new StringBuilder();
+        var count = 0;
+        for (let place in places) {
+          count += 1;
+          let built = await zena.run(['build', `src/block${count}.zena`, '-o', `block${count}.wasm`]);
+          if (!built.succeeded()) {
+            failures.append(`${place}\n${described(built)}\n`);
+          }
+        }
+        let report = failures.toString();
+        isTrue(false, if (report.isEmpty) described(together) else report);
+      }
 
       // TODO(#1236): drop the --skip once the rule leaves the return types
       // of declarations alone; the examples keep theirs.
