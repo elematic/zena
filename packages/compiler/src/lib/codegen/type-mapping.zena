@@ -9,7 +9,7 @@ import {
   RecordType, TupleType, MixinType, ErasedType, erasedType, countCodegenFunctionType,
   countCodegenSubstitution, classShapeStamp, interfaceShapeStamp, internFunctionType, mergeRow, mergeTupleRow,
   copyRecursiveAliasKeys, hasRecursiveAliasKeys, scopedFieldNames, typeContainsTypeParameter,
-  instantiateTypeAliasType, normalizeUnionType } from '../types.zena';
+  instantiateTypeAliasType, isOwnershipWrapper, normalizeUnionType } from '../types.zena';
 import { 
   WasmModule, WasmStruct, WasmField, WasmSignature, WasmFunction, RecordDispatchInfo,
   sortWasmFields, WasmArray
@@ -186,6 +186,149 @@ function concreteSatisfiesStringable(
   };
 }
 
+/**
+ * Whether the concrete type `arg` satisfies `Sendable` without
+ * declaring it: the checker's rule (checker/sendable.zena), for a
+ * `when (T extends Sendable)` block at one specialization. `walked`
+ * holds the classes of this one question whose fields are being read
+ * or were read and are Sendable.
+ */
+function concreteSatisfiesSendable(
+  wasm: WasmModule,
+  arg: Type,
+  constraint: InterfaceType,
+  seen: Set<String>,
+  walked: Set<String>
+): boolean {
+  if (!isWellKnown(WellKnown.SendableInterface, constraint.name, constraint.sourcePath)) {
+    return false;
+  }
+  var t = arg;
+  while (true) {
+    if (isOwnershipWrapper(t)) {
+      return false;
+    }
+    if (t is TypeAliasType) {
+      t = t.target;
+    } else {
+      break;
+    }
+  }
+  return match (t) {
+    case FunctionType | AnyRefType | EqRefType | ExternRefType | MixinType |
+        TypeParameterType | ErasedType: false
+    case ArrayType {elementType}:
+      concreteSatisfiesSendable(wasm, elementType, constraint, seen, walked)
+    case TupleType {elementTypes}:
+      allSatisfySendable(wasm, elementTypes, constraint, seen, walked)
+    case InlineTupleType {elementTypes}:
+      allSatisfySendable(wasm, elementTypes, constraint, seen, walked)
+    case InlineRecordType {record}:
+      concreteSatisfiesSendable(wasm, record, constraint, seen, walked)
+    case UnionType {types}: allSatisfySendable(wasm, types, constraint, seen, walked)
+    case RecordType as record: {
+      var all = !record.isExistential;
+      if (all) {
+        for (let {value} in record.properties) {
+          if (!concreteSatisfiesSendable(wasm, value, constraint, seen, walked)) {
+            all = false;
+            break;
+          }
+        }
+      }
+      all
+    }
+    case InterfaceType as declared: concreteInterfaceExtends(wasm, declared, constraint)
+    case ClassType as ct: concreteClassSatisfiesSendable(wasm, ct, constraint, seen, walked)
+    case _: true
+  };
+}
+
+function allSatisfySendable(
+  wasm: WasmModule,
+  types: Array<Type>,
+  constraint: InterfaceType,
+  seen: Set<String>,
+  walked: Set<String>
+): boolean {
+  for (let part in types) {
+    if (!concreteSatisfiesSendable(wasm, part, constraint, seen, walked)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function concreteClassSatisfiesSendable(
+  wasm: WasmModule,
+  ct: ClassType,
+  constraint: InterfaceType,
+  seen: Set<String>,
+  walked: Set<String>
+): boolean {
+  if (isWellKnown(WellKnown.StringClass, ct.name, ct.sourcePath)) {
+    return true;
+  }
+  let onType = ct.onType;
+  if (ct.isExtension && onType != null) {
+    return concreteSatisfiesSendable(wasm, onType, constraint, seen, walked);
+  }
+  if (ct.isResource) {
+    return false;
+  }
+  var ancestor: ClassType | null = ct;
+  while (ancestor != null) {
+    if (isWellKnown(WellKnown.ErrorClass, ancestor.name, ancestor.sourcePath)) {
+      return true;
+    }
+    ancestor = ancestor.superType;
+  }
+  if (concreteClassImplements(wasm, ct, constraint, seen)) {
+    return true;
+  }
+  if (!ct.isFinal && !ct.isSealed) {
+    return false;
+  }
+  // A class reached again, through its own fields or through another
+  // field, is judged by the other fields. The key stays in `walked`
+  // while the answer is yes, so a class many fields lead to is read
+  // once; a no ends the whole walk.
+  let guardKey = getClassKey(ct) as String;
+  if (walked.has(guardKey)) {
+    return true;
+  }
+  walked.add(guardKey);
+  var all = true;
+  var level: ClassType | null = ct;
+  while (all && level != null) {
+    let current = level;
+    let source = current.genericSource ?? current;
+    for (let {value} in current.members) {
+      if (!(value is FieldInfo) || value.isStatic) {
+        continue;
+      }
+      let fieldType = substituteTypeParamsInCodegen(
+        wasm, source.typeParameters, current.typeArguments, value.type
+      );
+      if (!concreteSatisfiesSendable(wasm, fieldType, constraint, seen, walked)) {
+        all = false;
+        break;
+      }
+    }
+    level = current.superType;
+  }
+  let variants = ct.sealedVariants;
+  if (all && variants != null) {
+    for (let variant in variants) {
+      if (!concreteSatisfiesSendable(wasm, variant, constraint, seen, walked)) {
+        all = false;
+        break;
+      }
+    }
+  }
+  return all;
+}
+
 function concreteClassImplements(
   wasm: WasmModule,
   ct: ClassType,
@@ -243,7 +386,8 @@ function concreteSatisfiesConstraint(
   }
   if (uExp is InterfaceType) {
     if (concreteSatisfiesHashable(wasm, arg, uExp, seen) ||
-        concreteSatisfiesStringable(wasm, arg, uExp, seen)) {
+        concreteSatisfiesStringable(wasm, arg, uExp, seen) ||
+        concreteSatisfiesSendable(wasm, arg, uExp, seen, new Set<String>())) {
       return true;
     }
     if (uArg is ClassType) {

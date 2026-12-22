@@ -1,0 +1,439 @@
+import { HashSet } from 'zena:collections';
+import { ClassDeclaration, FieldDefinition, Identifier, SourceLocation } from '../ast.zena';
+import {
+  AnyRefType, ArrayType, ClassType, EqRefType, ExternRefType, FieldInfo, FunctionType,
+  InlineParamType, InlineRecordType, InlineTupleType, InterfaceType, MixinType, RecordType,
+  SymbolType, TupleType, Type, TypeAliasType, TypeParameterType, UnionType, isOwnershipWrapper,
+  typeToString
+} from '../types.zena';
+import { DiagnosticCode } from '../diagnostics.zena';
+import { WellKnown, isWellKnown } from '../well-known.zena';
+import { CheckerContext } from './context.zena';
+import { substituteTypeParams } from './generics.zena';
+import { isAssignableTo, isWellKnownClassType } from './relations.zena';
+import { subtractNullFromType } from './unions.zena';
+
+/**
+ * `Sendable` (docs/design/concurrency.md, "Sendable types"): which
+ * types' values can be put in a message to a worker.
+ *
+ * Most types are Sendable without declaring it, by what they are made
+ * of: `sendableObstacle` is that rule. A class that can be extended and
+ * an interface have to declare it, and `checkSendableDeclaration`
+ * checks the fields of each class that does.
+ */
+
+/** Whether `constraint` is the `Sendable` interface. */
+function isSendableInterface(constraint: Type) {
+  return constraint is InterfaceType &&
+      isWellKnown(WellKnown.SendableInterface, constraint.name, constraint.sourcePath);
+}
+
+/**
+ * Whether `arg` satisfies the bound `constraint` because `constraint`
+ * is `Sendable` and `arg` is Sendable without declaring it.
+ */
+export function satisfiesSendableConstraint(ctx: CheckerContext, arg: Type,
+    constraint: Type): boolean {
+  if (!isSendableInterface(constraint)) {
+    return false;
+  }
+  // A type parameter is judged by its bounds, which the caller reads.
+  if (arg is TypeParameterType) {
+    return false;
+  }
+  return obstacleIn(ctx, arg, constraint, new HashSet<Type>()) == null;
+}
+
+/**
+ * Why a value of `type` cannot be sent to a worker, as the end of a
+ * sentence, or null when it can. `constraint` is the bound that was not
+ * satisfied: the answer is null when that is not `Sendable`.
+ */
+export function sendableObstacle(ctx: CheckerContext, type: Type,
+    constraint: Type): String | null {
+  if (!isSendableInterface(constraint)) {
+    return null;
+  }
+  return obstacleIn(ctx, type, constraint, new HashSet<Type>());
+}
+
+/**
+ * The rule. `visiting` holds the classes whose fields are being read or
+ * were read without finding an obstacle: a class that is reached again,
+ * through its own fields as a list's node is through `next`, or through
+ * another field, is taken to be Sendable there, so the answer comes
+ * from the other fields. An obstacle anywhere ends the whole walk, so a
+ * class taken to be Sendable while it was still being read is never
+ * relied on after it turns out not to be.
+ */
+function obstacleIn(ctx: CheckerContext, type: Type, sendable: Type,
+    visiting: HashSet<Type>): String | null {
+  var t = type;
+  while (true) {
+    if (isOwnershipWrapper(t)) {
+      return `'${typeToString(t)}' is a handle to a resource`;
+    }
+    if (t is TypeAliasType && !t.resolving) {
+      // A distinct type, an opaque type and a refinement type are sent
+      // as the type they are made of.
+      t = t.target;
+    } else {
+      break;
+    }
+  }
+  match (t) {
+    case FunctionType: {
+      return `'${typeToString(t)}' is a function`;
+    }
+    case AnyRefType: { return `'anyref' can hold any object`; }
+    case EqRefType: { return `'eqref' can hold any object`; }
+    case ExternRefType: { return `'externref' is a reference to an object of the host`; }
+    case SymbolType: { return `'${typeToString(t)}' is a symbol`; }
+    case MixinType: { return `'${typeToString(t)}' is a mixin`; }
+    case ArrayType {elementType}: {
+      return obstacleIn(ctx, elementType, sendable, visiting);
+    }
+    case TupleType {elementTypes, row}: {
+      if (row != null) {
+        return `'${typeToString(t)}' has elements that it does not name`;
+      }
+      return firstObstacle(ctx, elementTypes, sendable, visiting);
+    }
+    case InlineTupleType {elementTypes}: {
+      return firstObstacle(ctx, elementTypes, sendable, visiting);
+    }
+    case InlineParamType {param}: {
+      return obstacleIn(ctx, param, sendable, visiting);
+    }
+    case InlineRecordType {record}: {
+      return obstacleIn(ctx, record, sendable, visiting);
+    }
+    case UnionType {types}: {
+      return firstObstacle(ctx, types, sendable, visiting);
+    }
+    case RecordType as record: {
+      if (record.row != null || record.isExistential) {
+        return `'${typeToString(t)}' has fields that it does not name`;
+      }
+      for (let {key, value} in record.properties) {
+        let inner = obstacleIn(ctx, value, sendable, visiting);
+        if (inner != null) {
+          return `its field '${key}' cannot be sent: ${inner}`;
+        }
+      }
+      return null;
+    }
+    case TypeParameterType as parameter: {
+      return typeParameterObstacle(ctx, parameter, sendable);
+    }
+    case InterfaceType as declared: {
+      if (isAssignableTo(ctx, declared, sendable)) {
+        return null;
+      }
+      return `interface '${declared.name}' does not extend 'Sendable'`;
+    }
+    case ClassType as classType: {
+      return classObstacle(ctx, classType, sendable, visiting);
+    }
+    // Numbers, booleans, enums, literal types and `null` are values.
+    case _: { return null; }
+  }
+}
+
+function firstObstacle(ctx: CheckerContext, types: Array<Type>, sendable: Type,
+    visiting: HashSet<Type>): String | null {
+  for (let part in types) {
+    let inner = obstacleIn(ctx, part, sendable, visiting);
+    if (inner != null) {
+      return inner;
+    }
+  }
+  return null;
+}
+
+/**
+ * A type parameter is Sendable when a bound says so: its declared
+ * bound, or the bound of the `when` block being checked.
+ */
+function typeParameterObstacle(ctx: CheckerContext, parameter: TypeParameterType,
+    sendable: Type): String | null {
+  let declared = parameter.constraint;
+  if (declared != null && boundIsSendable(ctx, declared, sendable)) {
+    return null;
+  }
+  for (let active in ctx.activeParamBounds) {
+    if (active.param === parameter && boundIsSendable(ctx, active.constraint, sendable)) {
+      return null;
+    }
+  }
+  return `type parameter '${parameter.name}' is not bounded by 'Sendable'`;
+}
+
+function boundIsSendable(ctx: CheckerContext, bound: Type, sendable: Type): boolean {
+  // An obstacle in the bound does not end the walk, so the bound is
+  // read with a set of its own.
+  return isAssignableTo(ctx, bound, sendable) ||
+      (!(bound is TypeParameterType) &&
+          obstacleIn(ctx, bound, sendable, new HashSet<Type>()) == null);
+}
+
+function classObstacle(ctx: CheckerContext, classType: ClassType, sendable: Type,
+    visiting: HashSet<Type>): String | null {
+  if (isWellKnownClassType(ctx, classType, WellKnown.StringClass)) {
+    return null;
+  }
+  let onType = classType.onType;
+  if (classType.isExtension && onType != null) {
+    // An extension class is a view of a value of another type.
+    return obstacleIn(ctx, onType, sendable, visiting);
+  }
+  if (classType.isResource) {
+    return `'${classType.name}' is a resource class`;
+  }
+  // An error is sent as its class when the class's fields can be sent,
+  // and as a plain `Error` with its message when they cannot.
+  let error = ctx.tryResolveWellKnownType(WellKnown.ErrorClass);
+  if (error != null && isAssignableTo(ctx, classType, error)) {
+    return null;
+  }
+  // The class, a superclass or an interface it implements declares it,
+  // and `checkSendableDeclaration` has checked the fields.
+  if (isAssignableTo(ctx, classType, sendable)) {
+    return null;
+  }
+  var declaring: ClassType | null = classType;
+  while (declaring != null) {
+    if (declaresSendableConditionally(ctx, declaring, sendable)) {
+      return `class '${declaring.name}' is 'Sendable' only for the type arguments its ` +
+          `'when' block names, and '${typeToString(declaring)}' is not one of them`;
+    }
+    declaring = declaring.superType;
+  }
+  if (!classType.isFinal && !classType.isSealed) {
+    return `class '${classType.name}' can be extended, so it has to declare ` +
+        `'implements Sendable'`;
+  }
+  if (visiting.has(classType)) {
+    return null;
+  }
+  visiting.add(classType);
+  var found = fieldObstacle(ctx, classType, sendable, visiting);
+  let variants = classType.sealedVariants;
+  if (found == null && variants != null) {
+    for (let variant in variants) {
+      let inner = obstacleIn(ctx, variant, sendable, visiting);
+      if (inner != null) {
+        found = `its case '${variant.name}' cannot be sent: ${inner}`;
+        break;
+      }
+    }
+  }
+  // A class with no obstacle stays in the set, so a class that many
+  // fields lead to is read once. Without that, a walk takes time
+  // exponential in the depth of the types.
+  if (found != null) {
+    visiting.delete(classType);
+  }
+  return found;
+}
+
+/** A field an object stores, with its type at the object's type arguments. */
+final class StoredField(name: String, type: Type)
+
+/**
+ * The fields an object of `classType` stores: the class's own and its
+ * superclasses', private ones included. With `declared`, which is
+ * `Sendable`, the fields of a superclass that declares it are left out,
+ * and so are those of the classes above it.
+ *
+ * A class's member table does not have the private fields of its
+ * superclasses, so each class of the chain is read.
+ */
+function storedFields(ctx: CheckerContext, classType: ClassType,
+    declared: Type | null) {
+  let fields = new GrowableArray<StoredField>();
+  var level: ClassType | null = classType;
+  while (level != null) {
+    let current = level;
+    if (current !== classType && declared != null &&
+        (isAssignableTo(ctx, current, declared) ||
+            declaresSendableConditionally(ctx, current, declared))) {
+      break;
+    }
+    // The fields of `Pair<i32, String>` are declared with `Pair<A, B>`'s
+    // type parameters, and so is its superclass.
+    let source = current.genericSource ?? current;
+    var parent: ClassType | null = null;
+    let declaredParent = source.superType;
+    if (declaredParent != null) {
+      let parentHere = substituteTypeParams(
+        source.typeParameters, current.typeArguments, declaredParent
+      );
+      if (parentHere is ClassType) {
+        parent = parentHere;
+      }
+    }
+    for (let {key, value} in current.members) {
+      if (!(value is FieldInfo) || value.isStatic) {
+        continue;
+      }
+      // A public field of a superclass is in this class's table too. It
+      // is read where the walk reaches the superclass.
+      if (!value.isPrivate && parent != null && parent.members.has(key)) {
+        continue;
+      }
+      fields.push(new StoredField(key, substituteTypeParams(
+        source.typeParameters, current.typeArguments, settledFieldType(value)
+      )));
+    }
+    level = parent;
+  }
+  return fields;
+}
+
+/** The first field an object of `classType` stores whose type is not Sendable. */
+function fieldObstacle(ctx: CheckerContext, classType: ClassType, sendable: Type,
+    visiting: HashSet<Type>): String | null {
+  for (let field in storedFields(ctx, classType, null)) {
+    let inner = obstacleIn(ctx, field.type, sendable, visiting);
+    if (inner != null) {
+      return `field '${field.name}' of '${classType.name}' cannot be sent: ${inner}`;
+    }
+  }
+  return null;
+}
+
+/** Whether `classType` declares `Sendable` in a `when` block. */
+function declaresSendableConditionally(ctx: CheckerContext, classType: ClassType,
+    sendable: Type): boolean {
+  let source = classType.genericSource ?? classType;
+  for (let conformance in source.conditionalConformances) {
+    for (let declared in conformance.implementsList) {
+      if (isAssignableTo(ctx, declared, sendable)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** A field's type, inferred from its initializer now if it was not yet. */
+function settledFieldType(field: FieldInfo): Type {
+  let pending = field.pendingInit;
+  if (pending != null) {
+    field.pendingInit = null;
+    field.type = pending();
+  }
+  return field.type;
+}
+
+/**
+ * The check of a class that declares `Sendable`: each of its fields has
+ * to be Sendable. A use of the class in a message relies on this check
+ * and does not read the fields again. A class declares it
+ *
+ * - by its own `implements` clause, through an interface it implements,
+ *   or through a superclass;
+ * - in a `when` block, `when (T extends Sendable) implements Sendable`,
+ *   and its fields are then checked under that block's bounds;
+ * - by extending a class that declares it in a `when` block. Its fields
+ *   are then checked under no bounds, since the superclass's bounds are
+ *   on the superclass's type parameters. A subclass with a field of its
+ *   own type parameter's type writes a `when` block of its own.
+ */
+export function checkSendableDeclaration(ctx: CheckerContext, classType: ClassType,
+    declaration: ClassDeclaration): void {
+  let sendable = ctx.tryResolveWellKnownType(WellKnown.SendableInterface);
+  if (sendable == null) {
+    return;
+  }
+  if (isAssignableTo(ctx, classType, sendable)) {
+    checkSendableFields(ctx, classType, declaration, sendable);
+    return;
+  }
+  var inBlock = false;
+  for (let conformance in classType.conditionalConformances) {
+    var declares = false;
+    for (let declared in conformance.implementsList) {
+      if (isAssignableTo(ctx, declared, sendable)) {
+        declares = true;
+      }
+    }
+    if (declares) {
+      inBlock = true;
+      ctx.pushActiveParamBounds(conformance.constraints);
+      checkSendableFields(ctx, classType, declaration, sendable);
+      ctx.popActiveParamBounds(conformance.constraints.length);
+    }
+  }
+  if (inBlock) {
+    return;
+  }
+  var parent = classType.superType;
+  while (parent != null) {
+    if (declaresSendableConditionally(ctx, parent, sendable)) {
+      checkSendableFields(ctx, classType, declaration, sendable);
+      return;
+    }
+    parent = parent.superType;
+  }
+}
+
+function checkSendableFields(ctx: CheckerContext, classType: ClassType,
+    declaration: ClassDeclaration, sendable: Type): void {
+  // A superclass that declares it has had its own fields checked.
+  for (let field in storedFields(ctx, classType, sendable)) {
+    // Each field is a walk of its own, since an obstacle in one does
+    // not end the others.
+    let visiting = new HashSet<Type>();
+    visiting.add(classType);
+    let inner = obstacleIn(ctx, field.type, sendable, visiting);
+    if (inner != null) {
+      ctx.error(
+        `Class '${classType.name}' is declared 'Sendable', but its field '${field.name}' ` +
+            `cannot be sent to a worker: ${inner}.`,
+        DiagnosticCode.TypeMismatch,
+        fieldLocation(declaration, field.name)
+      );
+    }
+  }
+}
+
+/**
+ * Reports `value is Sendable`, `value as Sendable` and `case Sendable`
+ * where the value's type does not already say so. A `final` class with
+ * Sendable fields is Sendable without implementing the interface, so a
+ * test when the program runs would answer no for a value that a
+ * `T extends Sendable` parameter accepts.
+ */
+export function rejectSendableTest(ctx: CheckerContext, operand: Type, target: Type,
+    loc: SourceLocation | null): void {
+  var tested = target;
+  while (tested is TypeAliasType) {
+    tested = tested.target;
+  }
+  if (!isSendableInterface(tested) ||
+      isAssignableTo(ctx, subtractNullFromType(operand), target)) {
+    return;
+  }
+  ctx.error(
+    "Cannot test for 'Sendable' when the program runs: a class can be Sendable without " +
+        "declaring it. Bound a type parameter with 'extends Sendable' instead.",
+    DiagnosticCode.TypeMismatch,
+    loc
+  );
+}
+
+/** Where `declaration` declares the field `name`, or the class's own place. */
+function fieldLocation(declaration: ClassDeclaration, name: String): SourceLocation | null {
+  for (let member in declaration.body) {
+    if (member is FieldDefinition) {
+      let fieldName = member.name;
+      if (fieldName is Identifier && fieldName.name == name) {
+        return member.loc;
+      }
+    }
+  }
+  return declaration.loc;
+}

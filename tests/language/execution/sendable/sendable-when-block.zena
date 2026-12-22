@@ -1,0 +1,79 @@
+// @mode: run
+// @stdlib: true
+// @result: 127
+
+// A `when (T extends Sendable)` block is part of a class for exactly the
+// type arguments the checker calls Sendable: code generation decides it
+// again for each specialization.
+
+import { HashMap } from 'zena:collections';
+import { Sendable } from 'zena:worker';
+
+final class Point {
+  x: i32;
+  y: i32;
+  new(this.x, this.y);
+}
+
+class Shape(name: String)
+
+sealed class Job {
+  case Add(left: i32, right: i32)
+  case Stop
+}
+
+class Open {
+  x: i32;
+  new(this.x);
+}
+
+class Declared implements Sendable {
+  x: i32;
+  new(this.x);
+}
+
+final class Extended extends Declared {
+  more: i32;
+  new(x: i32, this.more) : super(x);
+}
+
+enum Color { Red, Green }
+
+class Packet<T> {
+  value: T;
+  new(this.value);
+
+  when (T extends Sendable) implements Sendable {
+    sendable(): i32 {
+      return 1;
+    }
+  }
+}
+
+function count<T extends Sendable>(value: T): i32 {
+  return new Packet(value).sendable();
+}
+
+export function main(): i32 {
+  var total = 0;
+  total += count(1);
+  total += count('text');
+  total += count(Color.Green);
+  total += count(new Point(1, 2));
+  total += count(new Shape('circle'));
+  let job: Job = new Add(1, 2);
+  total += count(job);
+  total += count(new Declared(3));
+  total += count(new Extended(3, 4));
+  total += count({x: 1, point: new Point(1, 2)});
+  total += count((1, 'two'));
+  total += count([new Point(1, 2)]);
+  let map = new HashMap<String, Point>();
+  total += count(map);
+  total += count(new Packet(new Point(1, 2)));
+  // A specialization the block is not part of still compiles.
+  let closed = new Packet(new Open(100));
+  let action = new Packet(() => 14);
+  let run = action.value;
+  return total + closed.value.x + run();
+}

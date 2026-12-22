@@ -1,0 +1,145 @@
+// @mode: check
+// Which types satisfy a `Sendable` bound without declaring it, which
+// have to declare it, and which cannot.
+import { Sendable } from 'zena:worker';
+
+function send<T extends Sendable>(value: T): void {}
+
+enum Color { Red, Green }
+
+final class Point {
+  x: f64;
+  y: f64;
+  new(this.x, this.y);
+}
+
+class FileHash(path: String, digest: FixedArray<u8>)
+
+sealed class Shape {
+  case Circle(radius: f64)
+  case Square(side: f64)
+}
+
+// A class reached through its own field.
+final class Link {
+  value: i32;
+  var next: Link | null = null;
+  new(this.value);
+}
+
+final class Pair<A, B> {
+  first: A;
+  second: B;
+  new(this.first, this.second);
+}
+
+final class Secret {
+  #digits: GrowableArray<i32>;
+  new(this.#digits);
+}
+
+class Open {
+  count: i32 = 0;
+}
+
+class Declared implements Sendable {
+  count: i32 = 0;
+}
+
+class Derived extends Declared {
+  label: String = '';
+}
+
+interface Named {
+  name(): String;
+}
+
+interface Drawable extends Sendable {
+  draw(): void;
+}
+
+final class Callback {
+  run: () => void;
+  new(this.run);
+}
+
+final class Holder {
+  open: Open;
+  new(this.open);
+}
+
+sealed class Job {
+  case Wait(seconds: i32)
+  case Run(action: () => void)
+}
+
+distinct type Meters = f64;
+
+function accepted(
+  point: Point,
+  hash: FileHash,
+  shape: Shape,
+  link: Link,
+  secret: Secret,
+  declared: Declared,
+  derived: Derived,
+  drawable: Drawable,
+  maybe: Point | null,
+  bytes: FixedArray<u8>,
+  points: GrowableArray<Point>,
+  length: Meters,
+): void {
+  send(1);
+  send(1.5);
+  send(true);
+  send('text');
+  send(Color.Red);
+  send({x: 1, label: 'a'});
+  send((1, 'a'));
+  send([1, 2, 3]);
+  send(point);
+  send(hash);
+  send(shape);
+  send(link);
+  send(secret);
+  send(new Pair(1, 'a'));
+  send(new Pair(point, [hash]));
+  send(declared);
+  send(derived);
+  send(drawable);
+  send(maybe);
+  send(bytes);
+  send(points);
+  send(length);
+  send(new Error('failed'));
+}
+
+function rejected(
+  open: Open,
+  named: Named,
+  callback: Callback,
+  holder: Holder,
+  job: Job,
+  opens: FixedArray<Open>,
+): void {
+  send(open); // @error: class 'Open' can be extended, so it has to declare 'implements Sendable'
+  send(named); // @error: interface 'Named' does not extend 'Sendable'
+  send(callback); // @error: field 'run' of 'Callback' cannot be sent: '() => void' is a function
+  send(holder); // @error: field 'open' of 'Holder' cannot be sent: class 'Open' can be extended
+  send(job); // @error: its case 'Run' cannot be sent: field 'action' of 'Run' cannot be sent
+  send(opens); // @error: class 'Open' can be extended
+  send(() => {}); // @error: '() => void' is a function
+  send(new Pair(1, named)); // @error: field 'second' of 'Pair' cannot be sent: interface 'Named' does not extend 'Sendable'
+  send({count: 1, open: open}); // @error: its field 'open' cannot be sent: class 'Open' can be extended
+  send((1, open)); // @error: class 'Open' can be extended
+}
+
+// A type parameter is Sendable when its bound says so.
+function forward<T extends Sendable>(value: T): void {
+  send(value);
+  send([value]);
+}
+
+function unbounded<T>(value: T): void {
+  send(value); // @error: does not satisfy constraint 'Sendable'
+}
