@@ -4,18 +4,21 @@ import { walk } from '../visitor.zena';
 import {
   AssignmentExpression, BinaryExpression, BlockStatement, BooleanLiteral,
   BreakStatement, CallExpression, ClassDeclaration, ContinueStatement,
+  ContractClause, ContractKind, ContractMode,
   Expression, ExpressionStatement, ForInStatement, ForStatement,
-  FunctionExpression, Identifier, IfExpression, IfStatement, IsExpression,
-  MatchExpression, MemberExpression, ModuleAccessorDeclaration, Node, NullLiteral, NumberLiteral, ReturnStatement,
+  FunctionDeclaration, FunctionExpression, Identifier, IfExpression, IfStatement, IsExpression,
+  MatchExpression, MemberExpression, MethodDefinition, MethodSignature, Module,
+  ModuleAccessorDeclaration, Node, NullLiteral, NumberLiteral, Parameter, ReturnStatement,
   StringLiteral,
   ShieldedStatement, Statement, TemplateLiteral, ThisExpression, ThrowExpression, TryExpression,
-  UnaryExpression,
-  WhileStatement, getMemberPropertyName
+  UnaryExpression, VariableDeclaration,
+  WhileStatement, getMemberPropertyName, isOldCallee
 } from '../ast.zena';
 import {
-  ClassType, FieldInfo, InterfaceType, NeverType, NullType,
-  RecordType as RecordT, StringLiteralType, TemplateLiteralType, Type,
-  TypeAliasType, UnionType as UnionT, baseType
+  BoolLiteralType, BooleanType, ClassType, ErrorType, FieldInfo, FunctionType,
+  InterfaceType, NeverType, NullType, RecordType as RecordT, StringLiteralType,
+  TemplateLiteralType, Type, TypeAliasType, TypeParameterType, UnionType as UnionT,
+  UnknownType, baseType, declaringModuleOf, typesEqual, unwrapAliases
 } from '../types.zena';
 import { WellKnown } from '../well-known.zena';
 import { SemanticModel } from '../semantic-model.zena';
@@ -23,8 +26,9 @@ import { Symbol, SymbolId, noSymbolId } from '../scope/symbol.zena';
 import { resolveTypeAnnotation } from './annotations.zena';
 import { CheckerContext } from './context.zena';
 import { checkExpression, resolveTypeTestTarget } from './expressions.zena';
+import { substituteTypeParams } from './generics.zena';
 import { literalFits, recordUnionMembersOf } from './members.zena';
-import { isAssignableTo } from './relations.zena';
+import { isAssignableTo, isWellKnownClassType } from './relations.zena';
 import {
   filterStringLiteralsByLength, intersectStringPatternForIs, intersectStringWithContains,
   intersectStringWithPrefix, intersectStringWithSuffix, isStringLikeType,
@@ -535,6 +539,10 @@ export function conditionNarrowings(ctx: CheckerContext, condition: Expression):
       if (strCall != null) {
         return strCall;
       }
+      let guardCall = contractGuardNarrowings(ctx, call);
+      if (guardCall != null) {
+        return guardCall;
+      }
     }
     case MemberExpression as mem: {
       let emptyNarrow = stringIsEmptyNarrowings(ctx, mem);
@@ -857,6 +865,933 @@ function stringLengthNarrowings(
     return null;
   }
   return new BranchNarrowings(whenTrue, whenFalse);
+}
+
+// ============================================================================
+// Verified Type Guards via `ensures` / `spec ensures` Postconditions
+// ============================================================================
+
+/**
+ * How a postcondition conjunct relates `result` to a boolean predicate `P`.
+ */
+export enum GuardRelation {
+  /** `result => P` (for example `!result || P`). */
+  ImpliesTrue,
+  /** `!result => P` (for example `result || P`). */
+  ImpliesFalse,
+  /** `result <=> P` (for example `result == P`). */
+  IffTrue,
+  /** `result <=> !P` (for example `result != P` or `!result == P`). */
+  IffFalse,
+}
+
+/** One guard relationship extracted from an `ensures` / `spec ensures` clause. */
+export final class GuardClauseFact {
+  relation: GuardRelation;
+  predicate: Expression;
+  new(this.relation, this.predicate);
+}
+
+/**
+ * One declaration contributing `ensures` clauses to a call: the AST clauses,
+ * value parameters (excluding any explicit `this` parameter), owning
+ * `SemanticModel`, receiver expression for instance methods, readonly flag,
+ * and optional generic type-parameter substitutions.
+ */
+export final class CallContractSource {
+  contracts: GrowableArray<ContractClause>;
+  params: GrowableArray<Parameter>;
+  model: SemanticModel;
+  receiverExpr: Expression | null;
+  isReadonly: boolean;
+  typeParams: Array<TypeParameterType> | null;
+  typeArgs: Array<Type> | null;
+  methodTypeParams: Array<TypeParameterType> | null;
+  methodTypeArgs: Array<Type> | null;
+
+  new(
+    this.contracts,
+    this.params,
+    this.model,
+    this.receiverExpr,
+    this.isReadonly,
+    this.typeParams,
+    this.typeArgs,
+    this.methodTypeParams,
+    this.methodTypeArgs
+  );
+}
+
+/** Whether `contracts` contains at least one unmarked or `spec` `ensures` clause. */
+function hasUsableEnsures(contracts: GrowableArray<ContractClause> | null): boolean {
+  if (contracts == null) { return false; }
+  for (let clause in contracts) {
+    if (clause.kind == ContractKind.Ensures &&
+        (clause.mode == ContractMode.Checked || clause.mode == ContractMode.Spec)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Value parameters of a function or method (excluding any explicit `this` param). */
+function valueParamsOf(params: GrowableArray<Parameter>) {
+  let out = new Array<Parameter>();
+  for (let p in params) {
+    if (!p.isThisParam) {
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+/** Find the `SemanticModel` owning `node`, falling back to `fallbackPath` or `ctx.model`. */
+function ownerModelOfNode(
+  ctx: CheckerContext,
+  node: Node,
+  fallbackPath: String | null = null
+) {
+  let locPath = node.loc?.path;
+  if (locPath != null && locPath != "") {
+    let m = ctx.modelOfLibrary(locPath);
+    if (m != null) { return m; }
+  }
+  if (fallbackPath != null && fallbackPath != "") {
+    let m = ctx.modelOfLibrary(fallbackPath);
+    if (m != null) { return m; }
+  }
+  let idx = ctx.model.index;
+  if (idx != null) {
+    let owner = idx.ownerOfNode(node.id);
+    if (owner != null) { return owner; }
+  }
+  return ctx.model;
+}
+
+/** Whether `candType` matches the resolved overload `chosenFt`. */
+function overloadMatchesType(candType: Type | null, chosenFt: FunctionType): boolean {
+  if (!(candType is FunctionType)) { return false; }
+  if (candType === chosenFt) { return true; }
+  let chosenSrc = chosenFt.genericSource ?? chosenFt;
+  if (candType === chosenSrc) { return true; }
+  if (candType.info != null && chosenSrc.info != null && candType.info === chosenSrc.info) {
+    return true;
+  }
+  return typesEqual(candType, chosenSrc);
+}
+
+/** Finds the matching `FunctionExpression` for a top-level (possibly overloaded) call. */
+function resolveTopLevelFunctionExpr(
+  ctx: CheckerContext,
+  call: CallExpression,
+  target: Symbol,
+  homeModel: SemanticModel,
+  chosenFt: FunctionType | null
+): inline (FunctionExpression | null, boolean) {
+  let decl = target.declaration;
+  if (decl == null) { return (null, false); }
+  let parent = homeModel.getParent(decl);
+  if (parent is FunctionDeclaration) {
+    if (chosenFt == null) {
+      return (parent.func, parent.isReadonly);
+    }
+    if (target.modulePath == ctx.filePath) {
+      let pendingOvs = ctx.pendingFunctionOverloads(target.id);
+      if (pendingOvs != null) {
+        for (let ov in pendingOvs) {
+          if (ov is FunctionExpression) {
+            if (overloadMatchesType(homeModel.getNodeType(ov), chosenFt)) {
+              let ovParent = homeModel.getParent(ov);
+              let ro = if (ovParent is FunctionDeclaration) ovParent.isReadonly else false;
+              return (ov, ro);
+            }
+          }
+        }
+      }
+    }
+    let mod = homeModel.getParent(parent);
+    if (mod is Module) {
+      for (let stmt in mod.body) {
+        if (stmt is FunctionDeclaration && stmt.name.name == target.name) {
+          if (overloadMatchesType(homeModel.getNodeType(stmt.func), chosenFt)) {
+            return (stmt.func, stmt.isReadonly);
+          }
+        }
+      }
+    }
+    return (null, false);
+  }
+  if (parent is VariableDeclaration) {
+    if (parent.init is FunctionExpression) {
+      return (parent.init as FunctionExpression, false);
+    }
+  }
+  return (null, false);
+}
+
+/**
+ * Resolves the `ensures` / `spec ensures` contract sources for a boolean
+ * function or method call `call`, or null when `call` has none.
+ * Triggers deferred body checking on cross-module callees only when they
+ * actually declare an unmarked or `spec` `ensures` clause.
+ */
+export function resolveCallContractSources(
+  ctx: CheckerContext,
+  call: CallExpression
+): GrowableArray<CallContractSource> | null {
+  if (call.optional) { return null; }
+  let callType = ctx.model.getNodeType(call);
+  if (callType != null) {
+    let bareRet = unwrapAliases(callType);
+    if (!(bareRet is BooleanType || bareRet is BoolLiteralType)) {
+      return null;
+    }
+  }
+  let chosenOverload = ctx.model.getResolvedOverload(call);
+  let rawFt = chosenOverload ?? ctx.model.getNodeType(call.callee);
+  if (!(rawFt is FunctionType)) { return null; }
+  let ft = rawFt;
+  let mTp = ft.typeParameters;
+  let mTa = ft.typeArguments;
+
+  let callee = call.callee;
+  if (callee is MemberExpression) {
+    if (callee.optional) { return null; }
+    let decl = ft.info?.declaration;
+    if (decl == null) { return null; }
+    let isStatic = ctx.model.isStaticAccess(callee);
+    let receiverExpr: Expression | null = if (isStatic) null else callee.object;
+    var ownerTp: Array<TypeParameterType> | null = null;
+    var ownerTa: Array<Type> | null = null;
+    var ownerPath: String | null = null;
+    var receiverIsImmutableStdlib = false;
+    let objType = ctx.model.getNodeType(callee.object);
+    if (objType != null) {
+      let baseObj = baseType(unwrapAliases(subtractNullFromType(objType)));
+      ownerPath = declaringModuleOf(baseObj);
+      if (baseObj is ClassType) {
+        if (isWellKnownClassType(ctx, baseObj, WellKnown.StringClass) ||
+            isWellKnownClassType(ctx, baseObj, WellKnown.ImmutableArrayClass)) {
+          receiverIsImmutableStdlib = true;
+        }
+        if (!isStatic) {
+          let src = baseObj.genericSource ?? baseObj;
+          ownerTp = src.typeParameters;
+          ownerTa = baseObj.typeArguments;
+        }
+      } else if (baseObj is InterfaceType && !isStatic) {
+        let src = baseObj.genericSource ?? baseObj;
+        ownerTp = src.typeParameters;
+        ownerTa = baseObj.typeArguments;
+      }
+    }
+
+    let declModel = ownerModelOfNode(ctx, decl, ownerPath);
+    let sources = new Array<CallContractSource>();
+    if (decl is MethodDefinition) {
+      if (hasUsableEnsures(decl.contracts)) {
+        let deferred = declModel.deferredBodies;
+        if (deferred != null) {
+          deferred.checkBodyOfNode(decl.id as i32);
+        }
+        sources.push(new CallContractSource(
+          decl.contracts as GrowableArray<ContractClause>,
+          valueParamsOf(decl.params),
+          declModel,
+          receiverExpr,
+          decl.isReadonly || receiverIsImmutableStdlib,
+          ownerTp, ownerTa, mTp, mTa
+        ));
+      }
+      let inherited = declModel.inheritedContractsOf(decl);
+      if (inherited != null) {
+        for (let inh in inherited) {
+          let inhModel = ownerModelOfNode(ctx, inh, ownerPath);
+          if (inh is MethodDefinition && hasUsableEnsures(inh.contracts)) {
+            let inhDef = inhModel.deferredBodies;
+            if (inhDef != null) {
+              inhDef.checkBodyOfNode(inh.id as i32);
+            }
+            sources.push(new CallContractSource(
+              inh.contracts as GrowableArray<ContractClause>,
+              valueParamsOf(inh.params),
+              inhModel,
+              receiverExpr,
+              decl.isReadonly || inh.isReadonly || receiverIsImmutableStdlib,
+              ownerTp, ownerTa, mTp, mTa
+            ));
+          } else if (inh is MethodSignature && hasUsableEnsures(inh.contracts)) {
+            sources.push(new CallContractSource(
+              inh.contracts as GrowableArray<ContractClause>,
+              valueParamsOf(inh.params),
+              inhModel,
+              receiverExpr,
+              decl.isReadonly || inh.isReadonly || receiverIsImmutableStdlib,
+              ownerTp, ownerTa, mTp, mTa
+            ));
+          }
+        }
+      }
+    } else if (decl is MethodSignature) {
+      if (hasUsableEnsures(decl.contracts)) {
+        sources.push(new CallContractSource(
+          decl.contracts as GrowableArray<ContractClause>,
+          valueParamsOf(decl.params),
+          declModel,
+          receiverExpr,
+          decl.isReadonly || receiverIsImmutableStdlib,
+          ownerTp, ownerTa, mTp, mTa
+        ));
+      }
+    }
+    return if (sources.length > 0) sources else null;
+  }
+
+  if (callee is Identifier) {
+    let sym = ctx.model.resolve(callee);
+    if (sym == null) { return null; }
+    let target = sym.resolveTarget();
+    // Never narrow from a mutable function binding (`var f = ...`) that can be reassigned.
+    if (sym.isMutable || target.isMutable) { return null; }
+    let homeModel = ctx.modelOfLibrary(target.modulePath) ?? ctx.model;
+    let (fe, isReadonly) = resolveTopLevelFunctionExpr(ctx, call, target, homeModel, chosenOverload);
+    if (fe == null || !hasUsableEnsures(fe.contracts)) { return null; }
+    let deferred = homeModel.deferredBodies;
+    if (deferred != null) {
+      deferred.checkGlobalBody(target.id);
+    }
+    return growable<CallContractSource>([
+      new CallContractSource(
+        fe.contracts as GrowableArray<ContractClause>,
+        valueParamsOf(fe.params),
+        homeModel,
+        null,
+        isReadonly,
+        null, null, mTp, mTa
+      )
+    ]);
+  }
+
+  return null;
+}
+
+/** Whether `expr` references `resultSym` or invokes `old(...)`. */
+function exprMentionsResultOrOld(expr: Expression, model: SemanticModel, resultSym: Symbol) {
+  var found = false;
+  walk(expr, (n) => {
+    if (found) { return false; }
+    if (n is Identifier) {
+      let resolved = model.resolveDirect(n);
+      if (resolved != null && resolved.resolveTarget().id == resultSym.id) {
+        found = true;
+        return false;
+      }
+    } else if (n is CallExpression && isOldCallee(n.callee)) {
+      found = true;
+      return false;
+    }
+    return !(n is FunctionExpression);
+  }, (_) => {});
+  return found;
+}
+
+/**
+ * Returns `1` if `expr` is equivalent to `result`, `-1` if equivalent to
+ * `!result`, or `0` otherwise.
+ */
+function matchResultPolarity(expr: Expression, model: SemanticModel, resultSym: Symbol): i32 {
+  if (expr is Identifier) {
+    let resolved = model.resolveDirect(expr);
+    if (resolved != null && resolved.resolveTarget().id == resultSym.id) {
+      return 1;
+    }
+    return 0;
+  }
+  if (let UnaryExpression {operator, argument} = expr) {
+    if (operator == '!') {
+      return -matchResultPolarity(argument, model, resultSym);
+    }
+    return 0;
+  }
+  if (let BinaryExpression {operator, left, right} = expr) {
+    if (operator == '==' || operator == '!=' || operator == '===' || operator == '!==') {
+      let isEq = operator == '==' || operator == '===';
+      if (right is BooleanLiteral) {
+        let lp = matchResultPolarity(left, model, resultSym);
+        if (lp != 0) {
+          let flip = if (right.value == isEq) 1 else -1;
+          return lp * flip;
+        }
+      }
+      if (left is BooleanLiteral) {
+        let rp = matchResultPolarity(right, model, resultSym);
+        if (rp != 0) {
+          let flip = if (left.value == isEq) 1 else -1;
+          return rp * flip;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+/** Collects guard facts from one `ensures` / `spec ensures` condition expression. */
+function collectGuardFactsFromExpr(
+  expr: Expression,
+  model: SemanticModel,
+  resultSym: Symbol,
+  out: GrowableArray<GuardClauseFact>,
+  depth: i32
+): void {
+  if (depth <= 0) { return; }
+  if (let BinaryExpression {operator, left, right} = expr) {
+    if (operator == '&&') {
+      collectGuardFactsFromExpr(left, model, resultSym, out, depth - 1);
+      collectGuardFactsFromExpr(right, model, resultSym, out, depth - 1);
+      return;
+    }
+    if (operator == '||') {
+      let lp = matchResultPolarity(left, model, resultSym);
+      if (lp != 0 && !exprMentionsResultOrOld(right, model, resultSym)) {
+        out.push(new GuardClauseFact(
+          if (lp < 0) GuardRelation.ImpliesTrue else GuardRelation.ImpliesFalse,
+          right
+        ));
+        return;
+      }
+      let rp = matchResultPolarity(right, model, resultSym);
+      if (rp != 0 && !exprMentionsResultOrOld(left, model, resultSym)) {
+        out.push(new GuardClauseFact(
+          if (rp < 0) GuardRelation.ImpliesTrue else GuardRelation.ImpliesFalse,
+          left
+        ));
+        return;
+      }
+      return;
+    }
+    if (operator == '==' || operator == '!=' || operator == '===' || operator == '!==') {
+      let isEq = operator == '==' || operator == '===';
+      let lp = matchResultPolarity(left, model, resultSym);
+      if (lp != 0 && !exprMentionsResultOrOld(right, model, resultSym)) {
+        let same = (lp > 0) == isEq;
+        out.push(new GuardClauseFact(
+          if (same) GuardRelation.IffTrue else GuardRelation.IffFalse,
+          right
+        ));
+        return;
+      }
+      let rp = matchResultPolarity(right, model, resultSym);
+      if (rp != 0 && !exprMentionsResultOrOld(left, model, resultSym)) {
+        let same = (rp > 0) == isEq;
+        out.push(new GuardClauseFact(
+          if (same) GuardRelation.IffTrue else GuardRelation.IffFalse,
+          left
+        ));
+        return;
+      }
+    }
+  }
+}
+
+/**
+ * Extracts all verified-guard facts from `source`'s unmarked and `spec`
+ * `ensures` clauses (`debug ensures` clauses are skipped).
+ */
+export function extractGuardClauseFacts(source: CallContractSource): GrowableArray<GuardClauseFact> {
+  let out = new Array<GuardClauseFact>();
+  for (let clause in source.contracts) {
+    if (clause.kind != ContractKind.Ensures) { continue; }
+    // NEVER narrow from `debug ensures` (omitted in release builds without proof).
+    if (clause.mode != ContractMode.Checked && clause.mode != ContractMode.Spec) {
+      continue;
+    }
+    let resultSym = source.model.resolveDeclaration(clause);
+    if (resultSym == null) { continue; }
+    collectGuardFactsFromExpr(clause.condition, source.model, resultSym, out, 8);
+  }
+  return out;
+}
+
+/** Caller-written argument count for `call`, excluding spliced default initializers. */
+export function callerArgCountOf(ctx: CheckerContext, call: CallExpression): i32 {
+  let previousOriginal = ctx.splicedArgCountOf(call);
+  return if (previousOriginal != -1 && previousOriginal < call.args.length) {
+    previousOriginal
+  } else {
+    call.args.length
+  };
+}
+
+/** Whether a non-readonly call could mutate `expr` if `expr` is a mutable root binding. */
+function isSafeGuardArgument(ctx: CheckerContext, expr: Expression, isReadonly: boolean): boolean {
+  if (isReadonly) { return true; }
+  var cur = expr;
+  while (let MemberExpression {object} = cur) {
+    cur = object;
+  }
+  if (cur is Identifier) {
+    let sym = ctx.model.resolve(cur);
+    if (sym == null) { return false; }
+    if (sym.isMutable || sym.resolveTarget().isMutable) {
+      return ctx.isStableBindingForFlow(sym);
+    }
+  }
+  return true;
+}
+
+/** Looks up the immutable field type of `propName` on `objectType`, substituting class/interface type args. */
+function immutableFieldTypeOf(objectType: Type, propName: String): Type | null {
+  let base = unwrapNullableForMemberLookup(objectType);
+  if (base == null) { return null; }
+  return match (base) {
+    case ClassType as ct: {
+      if (!ct.members.has(propName)) { return null; }
+      let m = ct.members[propName];
+      if (m is FieldInfo && !m.isMutable) {
+        let src = ct.genericSource ?? ct;
+        if (src.typeParameters != null && ct.typeArguments != null) {
+          substituteTypeParams(src.typeParameters, ct.typeArguments, m.type)
+        } else {
+          m.type
+        }
+      } else {
+        null
+      }
+    }
+    case InterfaceType as it: {
+      if (!it.members.has(propName)) { return null; }
+      let m = it.members[propName];
+      if (m is FieldInfo && !m.isMutable) {
+        let src = it.genericSource ?? it;
+        if (src.typeParameters != null && it.typeArguments != null) {
+          substituteTypeParams(src.typeParameters, it.typeArguments, m.type)
+        } else {
+          m.type
+        }
+      } else {
+        null
+      }
+    }
+    case RecordT {properties}: {
+      if (properties.has(propName)) { properties[propName] } else { null }
+    }
+    case _: null
+  };
+}
+
+/** Finds parameter index in `source.params` matching `sym`, or -1. */
+export function findCalleeParamIndex(source: CallContractSource, sym: Symbol): i32 {
+  let targetId = sym.resolveTarget().id;
+  for (var i = 0; i < source.params.length; i += 1) {
+    let ps = source.model.resolveDeclaration(source.params[i]);
+    if (ps != null && ps.resolveTarget().id == targetId) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+final class MappedPath(key: String, type: Type)
+
+/** Maps a callee parameter / `this` / immutable member path to a caller path key and type. */
+function calleePathToCaller(
+  ctx: CheckerContext,
+  expr: Expression,
+  source: CallContractSource,
+  call: CallExpression,
+  callerArgCount: i32
+): MappedPath | null {
+  match (expr) {
+    case Identifier: {
+      let sym = source.model.resolveDirect(expr);
+      if (sym == null) { return null; }
+      let idx = findCalleeParamIndex(source, sym);
+      if (idx < 0 || idx >= callerArgCount) { return null; }
+      let arg = call.args[idx];
+      if (!isSafeGuardArgument(ctx, arg, source.isReadonly)) { return null; }
+      if (arg is MemberExpression && !isImmutableMemberPath(ctx, arg)) { return null; }
+      if (!(arg is Identifier || arg is ThisExpression || arg is MemberExpression)) {
+        return null;
+      }
+      let key = getMemberPathKey(ctx, arg);
+      if (key == null) { return null; }
+      let t = ctx.model.getNodeType(arg) ?? (if (arg is Identifier) ctx.resolveIdentifier(arg) else null);
+      if (t == null) { return null; }
+      return new MappedPath(key, t);
+    }
+    case ThisExpression: {
+      let recv = source.receiverExpr;
+      if (recv == null) { return null; }
+      if (!isSafeGuardArgument(ctx, recv, source.isReadonly)) { return null; }
+      if (recv is MemberExpression && !isImmutableMemberPath(ctx, recv)) { return null; }
+      if (!(recv is Identifier || recv is ThisExpression || recv is MemberExpression)) {
+        return null;
+      }
+      let key = getMemberPathKey(ctx, recv);
+      if (key == null) { return null; }
+      let t = ctx.model.getNodeType(recv) ?? (if (recv is Identifier) ctx.resolveIdentifier(recv) else null);
+      if (t == null) { return null; }
+      return new MappedPath(key, t);
+    }
+    case MemberExpression {object, property, isSymbolAccess, optional}: {
+      if (optional) { return null; }
+      let base = calleePathToCaller(ctx, object, source, call, callerArgCount);
+      if (base == null) { return null; }
+      let propName = getMemberPropertyName(isSymbolAccess, property.name);
+      let fieldType = immutableFieldTypeOf(base.type, propName);
+      if (fieldType == null) { return null; }
+      return new MappedPath(`${base.key}.${propName}`, fieldType);
+    }
+    case _: { return null; }
+  }
+}
+
+/** Maps a callee expression (`param`, `this`, or immutable member path) to a caller `NarrowingSubject`. */
+function calleeExprToCallerSubject(
+  ctx: CheckerContext,
+  expr: Expression,
+  source: CallContractSource,
+  call: CallExpression,
+  callerArgCount: i32
+): NarrowingSubject | null {
+  match (expr) {
+    case Identifier: {
+      let sym = source.model.resolveDirect(expr);
+      if (sym == null) { return null; }
+      let idx = findCalleeParamIndex(source, sym);
+      if (idx < 0 || idx >= callerArgCount) { return null; }
+      let arg = call.args[idx];
+      if (!isSafeGuardArgument(ctx, arg, source.isReadonly)) { return null; }
+      return narrowingSubject(ctx, arg);
+    }
+    case ThisExpression: {
+      let recv = source.receiverExpr;
+      if (recv == null) { return null; }
+      if (!isSafeGuardArgument(ctx, recv, source.isReadonly)) { return null; }
+      return narrowingSubject(ctx, recv);
+    }
+    case MemberExpression: {
+      let mapped = calleePathToCaller(ctx, expr, source, call, callerArgCount);
+      if (mapped == null) { return null; }
+      let flowT = ctx.flowTypeOfPath(mapped.key);
+      return new NarrowingSubject(noSymbolId, mapped.key, flowT ?? mapped.type);
+    }
+    case _: { return null; }
+  }
+}
+
+/** Extracts `s.utf8.length` or `s.length` subject from a callee expression. */
+function calleeUtf8LengthSubject(
+  ctx: CheckerContext,
+  expr: Expression,
+  source: CallContractSource,
+  call: CallExpression,
+  callerArgCount: i32
+): NarrowingSubject | null {
+  if (!(expr is MemberExpression) || expr.optional || expr.isSymbolAccess ||
+      expr.property.name != 'length') {
+    return null;
+  }
+  let obj = expr.object;
+  if (obj is MemberExpression && !obj.optional && !obj.isSymbolAccess &&
+      obj.property.name == 'utf8') {
+    let subj = calleeExprToCallerSubject(ctx, obj.object, source, call, callerArgCount);
+    if (subj != null && isNarrowableStringType(subj.type)) {
+      return subj;
+    }
+    return null;
+  }
+  let direct = calleeExprToCallerSubject(ctx, obj, source, call, callerArgCount);
+  if (direct != null && isNarrowableStringType(direct.type)) {
+    return direct;
+  }
+  return null;
+}
+
+/** Extracts branch narrowings from a guard predicate expression `expr` in `source`. */
+function extractGuardPredicateNarrowings(
+  ctx: CheckerContext,
+  expr: Expression,
+  source: CallContractSource,
+  call: CallExpression,
+  callerArgCount: i32,
+  depth: i32
+): BranchNarrowings {
+  if (depth <= 0) {
+    return new BranchNarrowings(new ConditionNarrowings(), new ConditionNarrowings());
+  }
+  match (expr) {
+    case UnaryExpression {operator, argument}: {
+      if (operator == '!') {
+        let inner = extractGuardPredicateNarrowings(
+            ctx, argument, source, call, callerArgCount, depth - 1);
+        return new BranchNarrowings(inner.whenFalse, inner.whenTrue);
+      }
+    }
+    case BinaryExpression {operator, left, right}: {
+      if (operator == '&&' || operator == '||') {
+        let isAnd = operator == '&&';
+        let a = extractGuardPredicateNarrowings(ctx, left, source, call, callerArgCount, depth - 1);
+        let savedFlow = ctx.currentFlow;
+        ctx.pushFlowNarrowings(if (isAnd) a.whenTrue else a.whenFalse);
+        let b = extractGuardPredicateNarrowings(ctx, right, source, call, callerArgCount, depth - 1);
+        ctx.setFlow(savedFlow);
+        return if (isAnd) {
+          new BranchNarrowings(both(ctx, a.whenTrue, b.whenTrue), either(ctx, a.whenFalse, b.whenFalse))
+        } else {
+          new BranchNarrowings(either(ctx, a.whenTrue, b.whenTrue), both(ctx, a.whenFalse, b.whenFalse))
+        };
+      }
+      if (operator == '==' || operator == '!=' || operator == '===' || operator == '!==') {
+        let tested: Expression | null = if (right is NullLiteral) {
+          left
+        } else if (left is NullLiteral) {
+          right
+        } else {
+          null
+        };
+        if (tested != null) {
+          let subject = calleeExprToCallerSubject(ctx, tested, source, call, callerArgCount);
+          if (subject != null) {
+            let isNull = new ConditionNarrowings();
+            isNull.narrow(subject, new NullType());
+            let isNotNull = new ConditionNarrowings();
+            let nonNullT = subtractNullFromType(subject.type);
+            if (!typesEqual(nonNullT, subject.type)) {
+              isNotNull.narrow(subject, nonNullT);
+            }
+            return if (operator == '==' || operator == '===') {
+              new BranchNarrowings(isNull, isNotNull)
+            } else {
+              new BranchNarrowings(isNotNull, isNull)
+            };
+          }
+          return new BranchNarrowings(new ConditionNarrowings(), new ConditionNarrowings());
+        }
+        // String equality (`param == 'lit'`)
+        let eqLit = constStringLiteralValue(right);
+        let eqExpr = if (eqLit != null) left else right;
+        let litVal = eqLit ?? constStringLiteralValue(left);
+        if (litVal != null) {
+          let subject = calleeExprToCallerSubject(ctx, eqExpr, source, call, callerArgCount);
+          if (subject != null && isNarrowableStringType(subject.type)) {
+            let litType = new StringLiteralType(litVal);
+            let canMatch = isAssignableTo(ctx, litType, subject.type) ||
+                matchStringAgainstPatternTri(ctx, litVal, subject.type) != 0;
+            let whenTrue = new ConditionNarrowings();
+            whenTrue.narrow(subject, if (canMatch) litType as Type else new NeverType() as Type);
+            let whenFalse = new ConditionNarrowings();
+            let falseT = subtractStringPatternFromUnion(ctx, subject.type, litType);
+            if (falseT !== subject.type) {
+              whenFalse.narrow(subject, falseT);
+            }
+            return if (operator == '==' || operator == '===') {
+              new BranchNarrowings(whenTrue, whenFalse)
+            } else {
+              new BranchNarrowings(whenFalse, whenTrue)
+            };
+          }
+        }
+      }
+      if (operator == '>=' || operator == '>' || operator == '<=' || operator == '<' ||
+          operator == '==' || operator == '===' || operator == '!=' || operator == '!==') {
+        var subj = calleeUtf8LengthSubject(ctx, left, source, call, callerArgCount);
+        var bound = nonNegIntLiteral(right);
+        var op = operator;
+        if (subj == null || bound < 0) {
+          subj = calleeUtf8LengthSubject(ctx, right, source, call, callerArgCount);
+          bound = nonNegIntLiteral(left);
+          op = if (operator == '<') '>'
+              else if (operator == '<=') '>='
+              else if (operator == '>') '<'
+              else if (operator == '>=') '<='
+              else operator;
+        }
+        if (subj != null && bound >= 0) {
+          let isNeq = op == '!=' || op == '!==';
+          let normOp = if (isNeq) '==' else op;
+          var trueMin = 0;
+          var trueMax = -1;
+          var falseMin = 0;
+          var falseMax = -1;
+          if (normOp == '>=') {
+            trueMin = bound;
+            falseMax = bound - 1;
+          } else if (normOp == '>') {
+            trueMin = bound + 1;
+            falseMax = bound;
+          } else if (normOp == '<=') {
+            trueMax = bound;
+            falseMin = bound + 1;
+          } else if (normOp == '<') {
+            trueMax = bound - 1;
+            falseMin = bound;
+          } else if (normOp == '==' || normOp == '===') {
+            trueMin = bound;
+            trueMax = bound;
+          }
+          let trueT = filterStringLiteralsByLength(ctx, subj.type, trueMin, trueMax);
+          let falseT = if (normOp == '==' || normOp == '===') {
+            subj.type
+          } else {
+            filterStringLiteralsByLength(ctx, subj.type, falseMin, falseMax)
+          };
+          let whenTrue = new ConditionNarrowings();
+          if (trueT !== subj.type) { whenTrue.narrow(subj, trueT); }
+          let whenFalse = new ConditionNarrowings();
+          if (falseT !== subj.type) { whenFalse.narrow(subj, falseT); }
+          return if (isNeq) {
+            new BranchNarrowings(whenFalse, whenTrue)
+          } else {
+            new BranchNarrowings(whenTrue, whenFalse)
+          };
+        }
+      }
+    }
+    case CallExpression as innerCall: {
+      if (!innerCall.optional && innerCall.args.length == 1 &&
+          innerCall.callee is MemberExpression) {
+        let mem = innerCall.callee as MemberExpression;
+        if (!mem.optional && !mem.isSymbolAccess) {
+          let methodName = mem.property.name;
+          if (methodName == 'startsWith' || methodName == 'endsWith' || methodName == 'contains') {
+            let argText = constStringLiteralValue(innerCall.args[0]);
+            if (argText != null && argText.length > 0) {
+              let subject = calleeExprToCallerSubject(ctx, mem.object, source, call, callerArgCount);
+              let stringType = ctx.tryResolveWellKnownType(WellKnown.StringClass);
+              if (subject != null && stringType != null && isNarrowableStringType(subject.type)) {
+                let trueT = if (methodName == 'startsWith') {
+                  intersectStringWithPrefix(ctx, subject.type, argText)
+                } else if (methodName == 'endsWith') {
+                  intersectStringWithSuffix(ctx, subject.type, argText)
+                } else {
+                  intersectStringWithContains(ctx, subject.type, argText)
+                };
+                let predPattern: Type = if (methodName == 'startsWith') {
+                  new TemplateLiteralType(growable<String>([argText, '']), growable<Type>([stringType]))
+                } else if (methodName == 'endsWith') {
+                  new TemplateLiteralType(growable<String>(['', argText]), growable<Type>([stringType]))
+                } else {
+                  new TemplateLiteralType(growable<String>(['', argText, '']), growable<Type>([stringType, stringType]))
+                };
+                let falseT = subtractStringPatternFromUnion(ctx, subject.type, predPattern);
+                let whenTrue = new ConditionNarrowings();
+                if (trueT !== subject.type) { whenTrue.narrow(subject, trueT); }
+                let whenFalse = new ConditionNarrowings();
+                if (falseT !== subject.type) { whenFalse.narrow(subject, falseT); }
+                return new BranchNarrowings(whenTrue, whenFalse);
+              }
+            }
+          }
+        }
+      }
+    }
+    case MemberExpression as mem: {
+      if (!mem.optional && !mem.isSymbolAccess && mem.property.name == 'isEmpty') {
+        let subject = calleeExprToCallerSubject(ctx, mem.object, source, call, callerArgCount);
+        if (subject != null && isNarrowableStringType(subject.type)) {
+          let emptyLit = new StringLiteralType('');
+          let canBeEmpty = isAssignableTo(ctx, emptyLit, subject.type) ||
+              matchStringAgainstPatternTri(ctx, '', subject.type) != 0;
+          let whenTrue = new ConditionNarrowings();
+          whenTrue.narrow(subject, if (canBeEmpty) emptyLit as Type else new NeverType() as Type);
+          let whenFalse = new ConditionNarrowings();
+          let nonEmpty = filterStringLiteralsByLength(ctx, subject.type, 1, -1);
+          if (nonEmpty !== subject.type) { whenFalse.narrow(subject, nonEmpty); }
+          return new BranchNarrowings(whenTrue, whenFalse);
+        }
+      }
+    }
+    case IsExpression {expression, typeAnnotation}: {
+      let subject = calleeExprToCallerSubject(ctx, expression, source, call, callerArgCount);
+      if (subject == null) {
+        return new BranchNarrowings(new ConditionNarrowings(), new ConditionNarrowings());
+      }
+      var target = source.model.getNodeType(typeAnnotation);
+      if (target == null && source.model === ctx.model) {
+        target = resolveTypeTestTarget(ctx, typeAnnotation, subject.type);
+      }
+      if (target == null) {
+        return new BranchNarrowings(new ConditionNarrowings(), new ConditionNarrowings());
+      }
+      if (source.typeParams != null && source.typeArgs != null) {
+        target = substituteTypeParams(source.typeParams, source.typeArgs, target);
+      }
+      if (source.methodTypeParams != null && source.methodTypeArgs != null) {
+        target = substituteTypeParams(source.methodTypeParams, source.methodTypeArgs, target);
+      }
+      if (target is ErrorType || target is UnknownType) {
+        return new BranchNarrowings(new ConditionNarrowings(), new ConditionNarrowings());
+      }
+      let whenTrue = new ConditionNarrowings();
+      let trueType = if (underlyingStringPattern(target) != null &&
+          !(target is TypeAliasType && target.isDistinct && !target.isStructuralRefinement)) {
+        intersectStringPatternForIs(ctx, subject.type, target)
+      } else {
+        target
+      };
+      if (!typesEqual(trueType, subject.type)) {
+        whenTrue.narrow(subject, trueType);
+      }
+      let whenFalse = new ConditionNarrowings();
+      let falseType = if (underlyingStringPattern(target) != null) {
+        subtractStringPatternFromUnion(ctx, subject.type, target)
+      } else {
+        subtractTypeFromUnion(subject.type, target)
+      };
+      if (!typesEqual(falseType, subject.type)) {
+        whenFalse.narrow(subject, falseType);
+      }
+      return new BranchNarrowings(whenTrue, whenFalse);
+    }
+    case _: {}
+  }
+  return new BranchNarrowings(new ConditionNarrowings(), new ConditionNarrowings());
+}
+
+/**
+ * Narrowing derived from a callee's `ensures` / `spec ensures` postconditions:
+ *
+ * - One-way (`!result || P` or `P || !result`): narrows on the true branch only.
+ * - Inverse one-way (`result || P` or `P || result`): narrows on the false branch only.
+ * - Bidirectional (`result == P`, `result != P`): narrows on both branches.
+ *
+ * `debug ensures` clauses are ignored because release builds omit them.
+ */
+function contractGuardNarrowings(ctx: CheckerContext, call: CallExpression): BranchNarrowings | null {
+  let sources = resolveCallContractSources(ctx, call);
+  if (sources == null) { return null; }
+  let callerArgCount = callerArgCountOf(ctx, call);
+  let totalTrue = new ConditionNarrowings();
+  let totalFalse = new ConditionNarrowings();
+  for (let source in sources) {
+    let facts = extractGuardClauseFacts(source);
+    for (let fact in facts) {
+      let branches = extractGuardPredicateNarrowings(
+          ctx, fact.predicate, source, call, callerArgCount, 8);
+      match (fact.relation) {
+        case GuardRelation.ImpliesTrue: {
+          mergeNarrowings(ctx, totalTrue, branches.whenTrue);
+        }
+        case GuardRelation.ImpliesFalse: {
+          mergeNarrowings(ctx, totalFalse, branches.whenTrue);
+        }
+        case GuardRelation.IffTrue: {
+          mergeNarrowings(ctx, totalTrue, branches.whenTrue);
+          mergeNarrowings(ctx, totalFalse, branches.whenFalse);
+        }
+        case GuardRelation.IffFalse: {
+          mergeNarrowings(ctx, totalTrue, branches.whenFalse);
+          mergeNarrowings(ctx, totalFalse, branches.whenTrue);
+        }
+      }
+    }
+  }
+  if (totalTrue.bindings.size == 0 && totalTrue.paths.size == 0 &&
+      totalFalse.bindings.size == 0 && totalFalse.paths.size == 0) {
+    return null;
+  }
+  return new BranchNarrowings(totalTrue, totalFalse);
 }
 
 /** Puts `condition`'s true-branch narrowings on the flow: for a

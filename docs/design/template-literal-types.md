@@ -616,6 +616,13 @@ All narrowing from `String` methods obeys the `#keepsRefinement` mutability rule
 for `var` bindings ([refinement-types.md](./refinement-types.md), "Narrowing a
 variable that can change").
 
+Functions and methods with verified postconditions — such as `isAbsolute(path)`
+in `zena:path`, which declares
+`spec ensures (result == (path is AbsolutePathString))` — narrow callers into
+template literal types on the true branch and subtract matched template arms on
+the false branch under the same rules ([contracts.md](./contracts.md),
+"Verified type guards").
+
 ### Length and content facts for value analysis and the verifier
 
 A Zena `String` has no integer index (`s[0]` is an error) and `s.length` is

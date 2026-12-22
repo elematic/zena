@@ -1,0 +1,74 @@
+// Static verification fixtures for verified type guards via `spec ensures`.
+
+import {AbsolutePathString, isAbsolute} from 'zena:path';
+
+export type Port = i32 where (self > 0 && self < 65536);
+export type ZenaFile = `${String}.zena`;
+
+// Proved user-defined string template literal type guard.
+export readonly function isSlashPath(path: String): boolean
+  spec ensures (result == (path is `/${String}`))
+{
+  return path.startsWith('/');
+}
+
+// Proved suffix template literal type guard.
+export readonly function isZenaFile(path: String): boolean
+  spec ensures (result == (path is ZenaFile))
+{
+  return path.endsWith('.zena');
+}
+
+// Proved integer predicate guard.
+export readonly function isPositive(n: i32): boolean
+  spec ensures (result == (n > 0))
+{
+  return n > 0;
+}
+
+// Proved structural `where` refinement type guard.
+export readonly function isPort(n: i32): boolean
+  spec ensures (result == (n is Port))
+{
+  return n > 0 && n < 65536;
+}
+
+// Caller relying on `zena:path`'s verified `isAbsolute` postcondition.
+export function callerUsesIsAbsolute(p: String): i32 {
+  if (isAbsolute(p)) {
+    spec assert (p is AbsolutePathString);
+    return 1;
+  }
+  return 0;
+}
+
+// Caller relying on user-defined `isPositive` postcondition.
+export function callerUsesIsPositive(n: i32): i32 {
+  if (isPositive(n)) {
+    spec assert (n > 0);
+    return n;
+  }
+  spec assert (n <= 0);
+  return 0;
+}
+
+// Failing guard: body checks `endsWith` while `spec ensures` promises `startsWith`.
+export readonly function lyingAbsolute(path: String): boolean
+  spec ensures (result == (path is `/${String}`))
+{
+  return path.endsWith('/');
+}
+
+// Failing guard: body uses `>=` while `spec ensures` promises `>` (counterexample n = 0).
+export readonly function lyingPositive(n: i32): boolean
+  spec ensures (result == (n > 0))
+{
+  return n >= 0;
+}
+
+// Failing guard: body omits the upper bound `< 65536`.
+export readonly function lyingPort(n: i32): boolean
+  spec ensures (result == (n is Port))
+{
+  return n > 0;
+}

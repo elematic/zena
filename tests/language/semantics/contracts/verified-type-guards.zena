@@ -1,0 +1,408 @@
+// @mode: check
+
+// Verified type guards via `ensures` / `spec ensures` postconditions.
+
+import {
+  AbsolutePath, AbsolutePathString, RelativePath, RelativePathString, isAbsolute,
+} from 'zena:path';
+
+class Animal {
+  name: String = '';
+}
+
+class Cat extends Animal {
+  meow(): i32 { return 1; }
+}
+
+class Dog extends Animal {
+  bark(): i32 { return 2; }
+}
+
+type Positive = i32 where (self > 0);
+type NonPositive = i32 where (self <= 0);
+type Port = i32 where (self > 0 && self < 65536);
+type NonEmpty = String where (!self.isEmpty);
+type Route = `GET /${String}` | `POST /${String}`;
+
+// --- One-way type guards (`!result || P` and `P || !result`) ---
+
+function maybeCat(a: Animal): boolean
+  ensures (!result || (a is Cat))
+{
+  return a is Cat;
+}
+
+function maybeCatReversed(a: Animal): boolean
+  ensures ((a is Cat) || !result)
+{
+  return a is Cat;
+}
+
+function testOneWay(pet: Cat | Dog): i32 {
+  if (maybeCat(pet)) {
+    return pet.meow();
+  }
+  // One-way guard does NOT subtract `Cat` on the false branch.
+  return pet.bark(); // @error: Property access not supported on type 'Cat | Dog'
+}
+
+function testOneWayReversed(a: Animal): i32 {
+  if (maybeCatReversed(a)) {
+    return a.meow();
+  }
+  return 0;
+}
+
+// --- Inverse one-way guard (`result || P`) ---
+
+function notCatOnly(a: Animal): boolean
+  ensures (result || (a is Cat))
+{
+  return !(a is Cat);
+}
+
+function testInverseOneWay(a: Animal): i32 {
+  if (notCatOnly(a)) {
+    return a.meow(); // @error: Property 'meow' does not exist
+  }
+  return a.meow();
+}
+
+// --- Bidirectional type guards (`result == P`, `P == result`, `result != P`) ---
+
+function isCat(a: Animal): boolean
+  spec ensures (result == (a is Cat))
+{
+  return a is Cat;
+}
+
+function isCatFlipped(a: Animal): boolean
+  spec ensures ((a is Cat) == result)
+{
+  return a is Cat;
+}
+
+function isNotCat(a: Animal): boolean
+  spec ensures (result != (a is Cat))
+{
+  return !(a is Cat);
+}
+
+function testBidirectionalClasses(pet: Cat | Dog): i32 {
+  if (isCat(pet)) {
+    return pet.meow();
+  } else {
+    return pet.bark();
+  }
+}
+
+function testBidirectionalFlipped(pet: Cat | Dog): i32 {
+  if (isCatFlipped(pet)) {
+    return pet.meow();
+  }
+  return pet.bark();
+}
+
+function testBidirectionalNegated(pet: Cat | Dog): i32 {
+  if (isNotCat(pet)) {
+    return pet.bark();
+  }
+  return pet.meow();
+}
+
+function testEarlyExitAndLogical(pet: Cat | Dog, other: Animal): i32 {
+  if (!isCat(pet)) {
+    return pet.bark();
+  }
+  let m = pet.meow();
+  if (isCat(other) && other.meow() > 0) {
+    return m + other.meow();
+  }
+  return m;
+}
+
+// --- Nullable guard ---
+
+function hasText(s: String | null): boolean
+  spec ensures (result == (s != null))
+{
+  return s != null;
+}
+
+function testNullable(s: String | null): i32 {
+  if (hasText(s)) {
+    return s.length;
+  }
+  return 0;
+}
+
+// --- Template literal types and `zena:path`'s `isAbsolute` ---
+
+function isGetRoute(r: Route): boolean
+  spec ensures (result == (r is `GET /${String}`))
+{
+  return r.startsWith('GET /');
+}
+
+function testTemplateUnion(r: Route): String {
+  if (isGetRoute(r)) {
+    let g: `GET /${String}` = r;
+    return g;
+  } else {
+    let p: `POST /${String}` = r;
+    return p;
+  }
+}
+
+function testPathIsAbsolute(p: String): AbsolutePath | null {
+  if (isAbsolute(p)) {
+    let abs: AbsolutePathString = p;
+    return AbsolutePath.fromAbsolute(abs);
+  } else {
+    let rel: RelativePathString = p;
+    let _ = RelativePath.fromRelative(rel);
+    return null;
+  }
+}
+
+function testPathIsAbsoluteUnion(p: `/${String}` | `rel/${String}`): String {
+  if (isAbsolute(p)) {
+    let abs: `/${String}` = p;
+    return abs;
+  } else {
+    let rel: `rel/${String}` = p;
+    return rel;
+  }
+}
+
+// --- Predicate-fact guards feeding cast-free structural `where` refinements ---
+
+function isPositive(n: i32): boolean
+  spec ensures (result == (n > 0))
+{
+  return n > 0;
+}
+
+function maybePositive(n: i32): boolean
+  spec ensures (!result || (n > 0))
+{
+  return n > 0;
+}
+
+function isPort(n: i32): boolean
+  spec ensures (result == (n > 0 && n < 65536))
+{
+  return n > 0 && n < 65536;
+}
+
+function testPredicateFactTrueAndFalse(n: i32): i32 {
+  if (isPositive(n)) {
+    let pos: Positive = n;
+    return pos;
+  } else {
+    let nonPos: NonPositive = n;
+    return nonPos;
+  }
+}
+
+function testPredicateFactOneWayFalseRejected(n: i32): NonPositive {
+  if (maybePositive(n)) {
+    return 0;
+  }
+  return n; // @error: Type mismatch
+}
+
+function testPredicateFactEarlyExit(n: i32): Port {
+  if (!isPort(n)) {
+    return 80;
+  }
+  return n;
+}
+
+// --- Receiver `this` and immutable member paths ---
+
+class PetHolder {
+  pet: Cat | Dog;
+  var mutablePet: Cat | Dog;
+  text: String;
+  new(this.pet, this.mutablePet, this.text);
+
+  readonly hasCat(): boolean
+    spec ensures (result == (this.pet is Cat))
+  {
+    return this.pet is Cat;
+  }
+
+  readonly isNonEmpty(): boolean
+    spec ensures (result == !this.text.isEmpty)
+  {
+    return !this.text.isEmpty;
+  }
+}
+
+function testReceiverAndPaths(h: PetHolder): i32 {
+  if (h.hasCat()) {
+    let m = h.pet.meow();
+    if (h.isNonEmpty()) {
+      let ne: NonEmpty = h.text;
+      return m + ne.length;
+    }
+    return m;
+  }
+  return h.pet.bark();
+}
+
+function testMutableFieldNotNarrowed(h: PetHolder): i32 {
+  if (isCat(h.mutablePet)) {
+    return h.mutablePet.meow(); // @error: Property access not supported on type 'Cat | Dog'
+  }
+  return 0;
+}
+
+class SelfGuardBase {
+  readonly isDerived(): boolean
+    ensures (result == (this is SelfGuardDerived))
+  {
+    return this is SelfGuardDerived;
+  }
+}
+
+class SelfGuardDerived extends SelfGuardBase {
+  value: i32 = 42;
+}
+
+function testThisIsSub(x: SelfGuardBase): i32 {
+  if (x.isDerived()) {
+    return x.value;
+  }
+  return 0;
+}
+
+// --- Interface and inherited method contracts ---
+
+interface Checkable {
+  value: String;
+  readonly isReady(): boolean spec ensures (result == !this.value.isEmpty);
+}
+
+class ReadyImpl implements Checkable {
+  value: String;
+  new(this.value);
+  readonly isReady(): boolean {
+    return !this.value.isEmpty;
+  }
+}
+
+function testInterfaceGuard(c: Checkable): NonEmpty {
+  if (c.isReady()) {
+    return c.value;
+  }
+  return 'default' as NonEmpty;
+}
+
+function testInheritedGuard(r: ReadyImpl): NonEmpty {
+  if (r.isReady()) {
+    return r.value;
+  }
+  return 'default' as NonEmpty;
+}
+
+// --- `debug ensures` MUST NOT narrow ---
+
+function debugIsCat(a: Animal): boolean
+  debug ensures (result == (a is Cat))
+{
+  return a is Cat;
+}
+
+function debugIsPositive(n: i32): boolean
+  debug ensures (result == (n > 0))
+{
+  return n > 0;
+}
+
+function testDebugEnsuresDoesNotNarrow(a: Animal, n: i32): i32 {
+  if (debugIsCat(a)) {
+    return a.meow(); // @error: Property 'meow' does not exist
+  }
+  if (debugIsPositive(n)) {
+    let p: Positive = n; // @error: Type mismatch
+    return p;
+  }
+  return 0;
+}
+
+// --- Mutability invalidation (`var` reassignment, module `var`, closure capture) ---
+
+var globalPath: String = '/ok';
+var globalNum: i32 = 5;
+
+function testVarReassignmentInvalidates(initial: String, initialN: i32): i32 {
+  var p = initial;
+  if (isAbsolute(p)) {
+    let ok: AbsolutePathString = p;
+    let _ = ok;
+    p = 'relative';
+    let bad: AbsolutePathString = p; // @error: Type mismatch
+    let _2 = bad;
+  }
+  var n = initialN;
+  if (isPositive(n)) {
+    let okN: Positive = n;
+    let _3 = okN;
+    n = -1;
+    let badN: Positive = n; // @error: Type mismatch
+    return badN;
+  }
+  return 0;
+}
+
+function testModuleVarDoesNotNarrow(): void {
+  if (isAbsolute(globalPath)) {
+    let bad: AbsolutePathString = globalPath; // @error: Type mismatch
+    let _ = bad;
+  }
+  if (isPositive(globalNum)) {
+    let badN: Positive = globalNum; // @error: Type mismatch
+    let _ = badN;
+  }
+}
+
+function testCapturedVarDoesNotNarrow(initial: String, initialN: i32): void {
+  var p = initial;
+  let mutateP = () => { p = 'relative'; };
+  if (isAbsolute(p)) {
+    mutateP();
+    let bad: AbsolutePathString = p; // @error: Type mismatch
+    let _ = bad;
+  }
+  var n = initialN;
+  let mutateN = () => { n = -5; };
+  if (isPositive(n)) {
+    mutateN();
+    let badN: Positive = n; // @error: Type mismatch
+    let _ = badN;
+  }
+}
+
+// --- Overloaded guard functions ---
+
+function checkGuard(x: Animal): boolean
+  spec ensures (result == (x is Cat))
+{
+  return x is Cat;
+}
+
+function checkGuard(x: i32): boolean
+  spec ensures (result == (x > 0))
+{
+  return x > 0;
+}
+
+function testOverloadedGuard(a: Animal, n: i32): i32 {
+  if (checkGuard(a) && checkGuard(n)) {
+    let p: Positive = n;
+    return a.meow() + p;
+  }
+  return 0;
+}

@@ -27,6 +27,7 @@
  * these rules.
  */
 import {HashMap, HashSet, Set} from 'zena:collections';
+import {growable} from 'zena:core';
 import {
   FlowAssign,
   FlowFactKind,
@@ -53,6 +54,7 @@ import {
   Identifier,
   IdentifierPattern,
   IndexExpression,
+  IsExpression,
   MemberExpression,
   Node,
   NullLiteral,
@@ -99,7 +101,16 @@ import {
 import {walk} from '../visitor.zena';
 import {WellKnown} from '../well-known.zena';
 import {CheckerContext} from './context.zena';
+import {substituteTypeParams} from './generics.zena';
 import {isCheckedArrayType} from './members.zena';
+import {
+  CallContractSource,
+  GuardRelation,
+  callerArgCountOf,
+  extractGuardClauseFacts,
+  findCalleeParamIndex,
+  resolveCallContractSources,
+} from './narrowing.zena';
 import {
   FloatBounds,
   FloatComparison,
@@ -120,7 +131,7 @@ import {
   subjectNumericType,
 } from './refinement-subtyping.zena';
 import {isAssignableTo, isWellKnownClassType} from './relations.zena';
-import {isStringLikeType} from './template-literals.zena';
+import {isPlainStringType, isStringLikeType} from './template-literals.zena';
 import {subtractNullFromType} from './unions.zena';
 
 function isStringLikeInFlow(ctx: CheckerContext, t: Type) {
@@ -1095,6 +1106,336 @@ function applyConditionFact(ctx: CheckerContext, env: FlowEnv, expr: Expression,
 
   // General boolean atom (e.g. `p.startsWith('/')`, `s.isEmpty`, `isValid(x)`).
   env.addAtom(new PredicateAtom(expr, model, null), !isTrue);
+
+  // Verified guard postconditions: expand `ensures` / `spec ensures` facts
+  // from a boolean call (e.g. `isPositive(x)` -> `x > 0`, `isAbsolute(p)` -> `p.startsWith('/')`).
+  if (expr is CallExpression && model === ctx.model) {
+    applyGuardCallFacts(ctx, env, expr, isTrue, model, depth - 1);
+  }
+}
+
+function applyGuardCallFacts(
+  ctx: CheckerContext,
+  env: FlowEnv,
+  call: CallExpression,
+  isTrue: boolean,
+  callerModel: SemanticModel,
+  depth: i32
+): void {
+  if (depth <= 0) {
+    return;
+  }
+  let sources = resolveCallContractSources(ctx, call);
+  if (sources == null) {
+    return;
+  }
+  let callerArgCount = callerArgCountOf(ctx, call);
+  for (let source in sources) {
+    let facts = extractGuardClauseFacts(source);
+    for (let fact in facts) {
+      if (isTrue) {
+        match (fact.relation) {
+          case GuardRelation.ImpliesTrue | GuardRelation.IffTrue: {
+            applyGuardPredicateFact(
+              ctx, env, fact.predicate, true, source, call, callerArgCount, callerModel, depth
+            );
+          }
+          case GuardRelation.IffFalse: {
+            applyGuardPredicateFact(
+              ctx, env, fact.predicate, false, source, call, callerArgCount, callerModel, depth
+            );
+          }
+          case GuardRelation.ImpliesFalse: {}
+        }
+      } else {
+        match (fact.relation) {
+          case GuardRelation.ImpliesFalse | GuardRelation.IffFalse: {
+            applyGuardPredicateFact(
+              ctx, env, fact.predicate, true, source, call, callerArgCount, callerModel, depth
+            );
+          }
+          case GuardRelation.IffTrue: {
+            applyGuardPredicateFact(
+              ctx, env, fact.predicate, false, source, call, callerArgCount, callerModel, depth
+            );
+          }
+          case GuardRelation.ImpliesTrue: {}
+        }
+      }
+    }
+  }
+}
+
+function substituteGuardExpr(
+  ctx: CheckerContext,
+  expr: Expression,
+  source: CallContractSource,
+  call: CallExpression,
+  callerArgCount: i32,
+  callerModel: SemanticModel,
+  selfSym: Symbol | null,
+  selfExpr: Expression | null,
+  depth: i32
+): Expression | null {
+  if (depth <= 0) {
+    return null;
+  }
+  return match (expr) {
+    case NumberLiteral | StringLiteral | BooleanLiteral | NullLiteral: expr
+    case ThisExpression: source.receiverExpr
+    case Identifier as id: {
+      if (selfSym != null && selfExpr != null) {
+        let resolved = source.model.resolveDirect(id);
+        if (resolved != null && resolved.resolveTarget().id == selfSym.id) {
+          return selfExpr;
+        }
+      }
+      let sym = source.model.resolveDirect(id);
+      if (sym == null) {
+        return null;
+      }
+      let idx = findCalleeParamIndex(source, sym);
+      if (idx >= 0) {
+        if (idx >= callerArgCount) {
+          return null;
+        }
+        let arg = call.args[idx];
+        // A non-readonly callee can mutate mutable heap/field state during the
+        // call, so parameter expressions that read mutable heap state may no
+        // longer match the parameter value after the call returns.
+        if (!source.isReadonly) {
+          if (!isExprStable(
+            ctx, arg, callerModel, new Set<i32>(), new Set<String>(),
+            true, true, new GrowableArray<Symbol>()
+          )) {
+            return null;
+          }
+        }
+        return arg;
+      }
+      // Inline cross-module integer constants (e.g. `let MAX_PORT = 65535`).
+      if (let (true, k) = extractIntConstant(ctx, id, source.model, selfSym)) {
+        if (k >= 0) {
+          return new NumberLiteral(i64ToString(k), null);
+        }
+        if (k > I64_MIN) {
+          return new UnaryExpression('-', new NumberLiteral(i64ToString(-k), null), true, null);
+        }
+      }
+      if (source.model === callerModel) {
+        return id;
+      }
+      null
+    }
+    case UnaryExpression {operator, argument, prefix}: {
+      let sa = substituteGuardExpr(
+        ctx, argument, source, call, callerArgCount, callerModel, selfSym, selfExpr, depth - 1
+      );
+      if (sa == null) { null } else { new UnaryExpression(operator, sa, prefix, null) }
+    }
+    case BinaryExpression {operator, left, right}: {
+      let sl = substituteGuardExpr(
+        ctx, left, source, call, callerArgCount, callerModel, selfSym, selfExpr, depth - 1
+      );
+      let sr = substituteGuardExpr(
+        ctx, right, source, call, callerArgCount, callerModel, selfSym, selfExpr, depth - 1
+      );
+      if (sl == null || sr == null) { null } else { new BinaryExpression(operator, sl, sr, null) }
+    }
+    case MemberExpression {object, property, optional, isSymbolAccess}: {
+      if (optional || isSymbolAccess) { return null; }
+      let so = substituteGuardExpr(
+        ctx, object, source, call, callerArgCount, callerModel, selfSym, selfExpr, depth - 1
+      );
+      if (so == null) { null } else { new MemberExpression(so, property, false, false, null, null) }
+    }
+    case CallExpression {callee, args, optional}: {
+      if (optional) { return null; }
+      let sc = substituteGuardExpr(
+        ctx, callee, source, call, callerArgCount, callerModel, selfSym, selfExpr, depth - 1
+      );
+      if (sc == null) { return null; }
+      let substArgs = new GrowableArray<Expression>();
+      for (let a in args) {
+        let sa = substituteGuardExpr(
+          ctx, a, source, call, callerArgCount, callerModel, selfSym, selfExpr, depth - 1
+        );
+        if (sa == null) { return null; }
+        substArgs.push(sa);
+      }
+      new CallExpression(sc, substArgs, null, false, null)
+    }
+    case IndexExpression {object, index, optional}: {
+      if (optional) { return null; }
+      let so = substituteGuardExpr(
+        ctx, object, source, call, callerArgCount, callerModel, selfSym, selfExpr, depth - 1
+      );
+      let si = substituteGuardExpr(
+        ctx, index, source, call, callerArgCount, callerModel, selfSym, selfExpr, depth - 1
+      );
+      if (so == null || si == null) { null } else { new IndexExpression(so, si, false, null) }
+    }
+    case _: null
+  };
+}
+
+function applyGuardPredicateFact(
+  ctx: CheckerContext,
+  env: FlowEnv,
+  origExpr: Expression,
+  isTrue: boolean,
+  source: CallContractSource,
+  call: CallExpression,
+  callerArgCount: i32,
+  callerModel: SemanticModel,
+  depth: i32,
+  selfSym: Symbol | null = null,
+  selfExpr: Expression | null = null
+): void {
+  if (depth <= 0) {
+    return;
+  }
+
+  if (let UnaryExpression {operator, argument} = origExpr) {
+    if (operator == '!') {
+      applyGuardPredicateFact(
+        ctx, env, argument, !isTrue, source, call, callerArgCount, callerModel,
+        depth - 1, selfSym, selfExpr
+      );
+      return;
+    }
+  }
+
+  if (let BinaryExpression {operator, left, right} = origExpr) {
+    if (operator == '&&' && isTrue || operator == '||' && !isTrue) {
+      applyGuardPredicateFact(
+        ctx, env, left, isTrue, source, call, callerArgCount, callerModel,
+        depth - 1, selfSym, selfExpr
+      );
+      applyGuardPredicateFact(
+        ctx, env, right, isTrue, source, call, callerArgCount, callerModel,
+        depth - 1, selfSym, selfExpr
+      );
+      return;
+    }
+    if (operator == '||' && isTrue || operator == '&&' && !isTrue) {
+      let leftEnv = new FlowEnv();
+      let rightEnv = new FlowEnv();
+      applyGuardPredicateFact(
+        ctx, leftEnv, left, isTrue, source, call, callerArgCount, callerModel,
+        depth - 1, selfSym, selfExpr
+      );
+      applyGuardPredicateFact(
+        ctx, rightEnv, right, isTrue, source, call, callerArgCount, callerModel,
+        depth - 1, selfSym, selfExpr
+      );
+      let branches = new GrowableArray<FlowEnv>();
+      branches.push(leftEnv);
+      branches.push(rightEnv);
+      let joined = joinFlowEnvs(ctx, branches);
+      env.mergeFrom(ctx, joined);
+      let substDisj = substituteGuardExpr(
+        ctx, origExpr, source, call, callerArgCount, callerModel, selfSym, selfExpr, 8
+      );
+      if (substDisj != null) {
+        env.addAtom(new PredicateAtom(substDisj, callerModel, null), !isTrue);
+      }
+      return;
+    }
+    if (isComparisonOp(operator)) {
+      let substLeft = substituteGuardExpr(
+        ctx, left, source, call, callerArgCount, callerModel, selfSym, selfExpr, 8
+      );
+      let substRight = substituteGuardExpr(
+        ctx, right, source, call, callerArgCount, callerModel, selfSym, selfExpr, 8
+      );
+      if (substLeft == null || substRight == null) {
+        return;
+      }
+      let leftNum = subjectNumericType(new PredicateAtom(substLeft, callerModel, null), null) ??
+          subjectNumericType(new PredicateAtom(left, source.model, selfSym), null);
+      let rightNum = subjectNumericType(new PredicateAtom(substRight, callerModel, null), null) ??
+          subjectNumericType(new PredicateAtom(right, source.model, selfSym), null);
+      applyComparisonFactWithTypes(
+        ctx, env, operator, substLeft, substRight, leftNum, rightNum, isTrue, callerModel
+      );
+      return;
+    }
+  }
+
+  // `param is TemplateLiteralType` or `param is StructuralRefinement`:
+  // bridge into string/refinement flow facts (for example `!isAbsolute(p)`
+  // supplies `!p.startsWith('/')` for `RelativePathString`).
+  if (let IsExpression {expression, typeAnnotation} = origExpr) {
+    let substSubj = substituteGuardExpr(
+      ctx, expression, source, call, callerArgCount, callerModel, selfSym, selfExpr, 8
+    );
+    if (substSubj == null) {
+      return;
+    }
+    var target = source.model.getNodeType(typeAnnotation);
+    if (target == null) {
+      return;
+    }
+    if (source.typeParams != null && source.typeArgs != null) {
+      target = substituteTypeParams(source.typeParams, source.typeArgs, target);
+    }
+    if (source.methodTypeParams != null && source.methodTypeArgs != null) {
+      target = substituteTypeParams(source.methodTypeParams, source.methodTypeArgs, target);
+    }
+    if (target is TypeAliasType && target.isStructuralRefinement) {
+      let clause = target.predicate;
+      if (clause != null) {
+        let refModel = ctx.modelOfLibrary(target.declaringModule) ?? source.model;
+        let refSelf = refModel.resolveDirect(clause);
+        let singleLayer = !(target.target is TypeAliasType &&
+            (target.target as TypeAliasType).isStructuralRefinement);
+        if (refSelf != null && (isTrue || singleLayer)) {
+          let refSource = new CallContractSource(
+            source.contracts, source.params, refModel, source.receiverExpr, source.isReadonly,
+            source.typeParams, source.typeArgs, source.methodTypeParams, source.methodTypeArgs
+          );
+          applyGuardPredicateFact(
+            ctx, env, clause.condition, isTrue, refSource, call, callerArgCount,
+            callerModel, depth - 1, refSelf, substSubj
+          );
+          return;
+        }
+      }
+    }
+    let unwrapped = unwrapAliases(target);
+    if (unwrapped is TemplateLiteralType && unwrapped.types.length == 1 &&
+        isPlainStringType(unwrapped.types[0])) {
+      let p = unwrapped.texts[0];
+      let q = unwrapped.texts[1];
+      if (p.length > 0 && q.length == 0) {
+        let callExpr = new CallExpression(
+          new MemberExpression(substSubj, new Identifier('startsWith', null), false, false, null, null),
+          growable<Expression>([new StringLiteral(p, null)]),
+          null, false, null
+        );
+        env.addAtom(new PredicateAtom(callExpr, callerModel, null), !isTrue);
+        return;
+      }
+      if (p.length == 0 && q.length > 0) {
+        let callExpr = new CallExpression(
+          new MemberExpression(substSubj, new Identifier('endsWith', null), false, false, null, null),
+          growable<Expression>([new StringLiteral(q, null)]),
+          null, false, null
+        );
+        env.addAtom(new PredicateAtom(callExpr, callerModel, null), !isTrue);
+        return;
+      }
+    }
+    return;
+  }
+
+  let substAtom = substituteGuardExpr(
+    ctx, origExpr, source, call, callerArgCount, callerModel, selfSym, selfExpr, 8
+  );
+  if (substAtom != null) {
+    env.addAtom(new PredicateAtom(substAtom, callerModel, null), !isTrue);
+  }
 }
 
 function applyComparisonFact(ctx: CheckerContext, env: FlowEnv, rawOp: String, left: Expression, right: Expression, isTrue: boolean, model: SemanticModel): void {
@@ -1102,6 +1443,22 @@ function applyComparisonFact(ctx: CheckerContext, env: FlowEnv, rawOp: String, l
   let rightAtom = new PredicateAtom(right, model, null);
   let leftNum = subjectNumericType(leftAtom, null);
   let rightNum = subjectNumericType(rightAtom, null);
+  applyComparisonFactWithTypes(ctx, env, rawOp, left, right, leftNum, rightNum, isTrue, model);
+}
+
+function applyComparisonFactWithTypes(
+  ctx: CheckerContext,
+  env: FlowEnv,
+  rawOp: String,
+  left: Expression,
+  right: Expression,
+  leftNum: Type | null,
+  rightNum: Type | null,
+  isTrue: boolean,
+  model: SemanticModel
+): void {
+  let leftAtom = new PredicateAtom(left, model, null);
+  let rightAtom = new PredicateAtom(right, model, null);
   let isInt = leftNum != null && isIntegerType(leftNum)
     || rightNum != null && isIntegerType(rightNum);
   let isFloat = !isInt
@@ -1114,7 +1471,7 @@ function applyComparisonFact(ctx: CheckerContext, env: FlowEnv, rawOp: String, l
     if (!isTrue) {
       if (rawOp == '==' || rawOp == '!=') {
         let negOp = if (rawOp == '==') '!=' else '==';
-        applyFloatCmpOp(ctx, env, negOp, left, right, model);
+        applyFloatCmpOpWithTypes(ctx, env, negOp, left, right, leftNum, rightNum, model);
       }
       env.addAtom(
         new PredicateAtom(
@@ -1126,7 +1483,7 @@ function applyComparisonFact(ctx: CheckerContext, env: FlowEnv, rawOp: String, l
       );
       return;
     }
-    applyFloatCmpOp(ctx, env, rawOp, left, right, model);
+    applyFloatCmpOpWithTypes(ctx, env, rawOp, left, right, leftNum, rightNum, model);
     env.addAtom(
       new PredicateAtom(
         new BinaryExpression(rawOp, left, right, null),
@@ -1175,23 +1532,21 @@ function applyComparisonFact(ctx: CheckerContext, env: FlowEnv, rawOp: String, l
 
   // Try constant-bound integer comparison: `subject op k` or `k op subject`.
   if (let (true, k) = extractIntConstant(ctx, right, model, null)) {
-    let subjType = subjectNumericType(leftAtom, null);
-    if (subjType != null
-      && isIntegerType(subjType)
-      && !(baseType(subjType) is U64Type && k < 0)) {
-      let b = env.getOrCreateIntBounds(ctx, leftAtom, subjType);
+    if (leftNum != null
+      && isIntegerType(leftNum)
+      && !(baseType(leftNum) is U64Type && k < 0)) {
+      let b = env.getOrCreateIntBounds(ctx, leftAtom, leftNum);
       b.apply(op, k);
       return;
     }
   }
   if (let (true, k) = extractIntConstant(ctx, left, model, null)) {
     let flipped = flipComparison(op);
-    let subjType = subjectNumericType(rightAtom, null);
     if (flipped != null
-      && subjType != null
-      && isIntegerType(subjType)
-      && !(baseType(subjType) is U64Type && k < 0)) {
-      let b = env.getOrCreateIntBounds(ctx, rightAtom, subjType);
+      && rightNum != null
+      && isIntegerType(rightNum)
+      && !(baseType(rightNum) is U64Type && k < 0)) {
+      let b = env.getOrCreateIntBounds(ctx, rightAtom, rightNum);
       b.apply(flipped, k);
       return;
     }
@@ -1208,19 +1563,26 @@ function applyComparisonFact(ctx: CheckerContext, env: FlowEnv, rawOp: String, l
   }
 }
 
-function applyFloatCmpOp(ctx: CheckerContext, env: FlowEnv, op: String, left: Expression, right: Expression, model: SemanticModel): void {
+function applyFloatCmpOpWithTypes(
+  ctx: CheckerContext,
+  env: FlowEnv,
+  op: String,
+  left: Expression,
+  right: Expression,
+  leftNum: Type | null,
+  rightNum: Type | null,
+  model: SemanticModel
+): void {
   if (let (true, k) = extractFloatConstant(ctx, right, model, null)) {
     let leftAtom = new PredicateAtom(left, model, null);
-    let subjType = subjectNumericType(leftAtom, null);
-    if (subjType != null && isFloatType(subjType)) {
+    if (leftNum != null && isFloatType(leftNum)) {
       let b = env.getOrCreateFloatBounds(ctx, leftAtom);
       b.apply(op, k);
     }
   } else if (let (true, k) = extractFloatConstant(ctx, left, model, null)) {
     let flipped = flipComparison(op);
     let rightAtom = new PredicateAtom(right, model, null);
-    let subjType = subjectNumericType(rightAtom, null);
-    if (flipped != null && subjType != null && isFloatType(subjType)) {
+    if (flipped != null && rightNum != null && isFloatType(rightNum)) {
       let b = env.getOrCreateFloatBounds(ctx, rightAtom);
       b.apply(flipped, k);
     }

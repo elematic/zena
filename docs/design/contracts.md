@@ -255,6 +255,47 @@ function length(text: String | null): i32
 The condition's own tests narrow as usual:
 `ensures (text == null || result == text.length)` is accepted.
 
+### Verified type guards
+
+A `boolean`-returning function or method whose `ensures` or `spec ensures`
+clause links `result` to a type test or predicate narrows its caller's control
+flow wherever a call appears in a condition (`if`, `while`, `for`, `&&`, `||`,
+`!`, and `match` guards).
+
+```zena
+export readonly function isAbsolute(path: String): boolean
+  spec ensures (result == (path is AbsolutePathString))
+{
+  return path.startsWith('/');
+}
+
+function isPositive(n: i32): boolean
+  spec ensures (result == (n > 0))
+{
+  return n > 0;
+}
+```
+
+- **One-way implication** (`!result || P` or `P || !result`): when the call
+  returns `true`, `P` holds with the call's arguments substituted for the
+  callee's parameters (and the receiver for `this`). The false branch receives
+  no narrowing. The inverse (`result || P`) applies `P` on the false branch.
+- **Bidirectional equivalence** (`result == P`, `P == result`, or `result != P`
+  with branches swapped): `P` narrows the true branch, and its negation narrows
+  the false branch — subtracting `T` from unions for `param is T` and negating
+  predicate facts for structural `where` refinements.
+- **Type tests and predicate facts**: `param is T` narrows bindings and
+  immutable member paths using the same rules as `is` (including classes,
+  interfaces, unions, template literal types, `where` refinements, and
+  library-exported `distinct`/`opaque` types). Boolean predicates such as
+  `param > 0`, `param.startsWith('/')`, and `!this.text.isEmpty` enter
+  `refinement-flow.zena` as flow facts for cast-free structural refinements.
+- **Soundness**: `debug ensures` clauses never narrow callers because release
+  builds omit them without proof. All refinement and template literal
+  narrowings follow `#keepsRefinement` mutability invalidation for `var`
+  bindings, and non-`readonly` callees reject mutable heap arguments when
+  substituting parameters.
+
 ### Where clauses are not supported yet
 
 The checker reports each of these:
