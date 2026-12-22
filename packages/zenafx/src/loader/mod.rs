@@ -26,8 +26,7 @@
 //!   and a frame draws from those without entering the component at all.
 //!
 //! The window therefore keeps the main thread (winit requires it on macOS) and
-//! the component gets a worker, which is the arrangement `zfx`'s webgpu path
-//! already uses.
+//! the component gets a worker.
 
 pub mod devtools;
 pub mod driver_host;

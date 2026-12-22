@@ -414,7 +414,7 @@ impl StreamProducer<UiHostState> for MessageStream {
         mut dst: Destination<'a, Self::Item, Self::Buffer>,
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        if dst.remaining(&mut store) == Some(0) {
+        if dst.remaining(&mut store)? == Some(0) {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
         match self.rx.poll_recv(cx) {

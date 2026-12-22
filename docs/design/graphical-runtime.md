@@ -1,5 +1,18 @@
 # Graphical Runtime Design
 
+## Status
+
+`zfx` does not serve `wasi:webgpu` or `wasi-gfx:surface`. Phase 1 below was
+built and then removed. Its only guest was a triangle component compiled from
+Rust, and the `wasi-gfx-runtime` crates accept a range of Wasmtime versions
+that ends one or two releases behind the newest, so linking them kept the
+whole repository, the compiler's host included, on an old Wasmtime.
+
+`zfx` now runs ZenaFX applications only ([zenafx-ui.md](./zenafx-ui.md)). The
+rest of this document is the design as it was built, kept for the WebGPU
+viewport of ZenaFX's Tier 3, which needs `wasi:webgpu` served again. The
+compiler work under "Guest Compiler Prerequisites" landed and stays.
+
 ## Overview
 
 This document designs `zenafx` (command: `zfx`), an experimental runtime for
@@ -39,8 +52,6 @@ Rust crates that register graphics capabilities with a Wasmtime component
 - `surface-wasmtime`: host implementation of `wasi-gfx:surface`, backed by
   `winit` for window management and event loops.
 - `frame-buffer-wasmtime`: host implementation of 2D software framebuffers.
-
-Both Zena and `wasi-gfx-runtime` use Wasmtime 50.
 
 `zenafx` wraps Wasmtime, combining Zena's engine configuration with the
 `wasi-gfx` host extensions.

@@ -1,39 +1,20 @@
 # zenafx (`zfx`)
 
-An experimental runtime for running graphical WebAssembly components with
-Wasmtime, `wasi-gfx`, and `wasi:webgpu`.
+An experimental runtime for graphical WebAssembly components on Wasmtime.
 
 ```bash
-zfx app.wasm
-zfx --invoke start app.wasm
+zfx app.wasm                # the same as zfx --app app.wasm
 zfx -g app.wasm             # turn off Cranelift inlining for readable backtraces
 zfx --ui                    # the ZenaFX host primitives, no component
 ```
 
-## Overview
-
-`zenafx` (`zfx`) runs WebAssembly components that target graphical interfaces.
-It provides host-side support for:
-
-- **`wasi:webgpu`**: GPU compute, shader modules, pipelines, command buffers,
-  and render passes (backed by `wasi-webgpu-wasmtime` and `wgpu-core`).
-- **`wasi-gfx:surface`**: OS window creation, sizing, and event handling
-  (`on-frame`, `on-pointer-down`, `on-resize`, etc., backed by
-  `surface-wasmtime` and `winit`).
-- **`surface-webgpu`**: Presentation context connecting a `Surface` to a WebGPU
-  `Device` to present rendered textures.
-- **`frame-buffer-wasmtime`**: 2D software framebuffer presentation.
-- **`wasi:cli`**: WASI 0.3 CLI and stdio, the same surface the zena host links.
-
-Design document:
-[docs/design/graphical-runtime.md](../../docs/design/graphical-runtime.md).
-
 ## The ZenaFX UI stack
 
-A second, independent layer is being built alongside the `wasi-gfx` path: a
-retained-mode UI whose applications are trees of components linked at run
-time. Its interfaces are declared in [`wit/zenafx.wit`](wit/zenafx.wit) and
-designed in [docs/design/zenafx-ui.md](../../docs/design/zenafx-ui.md).
+`zfx` runs ZenaFX applications: a retained-mode UI whose applications are
+trees of components linked at run time. Its interfaces are declared in
+[`wit/zenafx.wit`](wit/zenafx.wit) and designed in
+[docs/design/zenafx-ui.md](../../docs/design/zenafx-ui.md). A component also
+gets WASI 0.3, the same surface the zena host links.
 
 `src/ui/` holds the Rust side — the four `zenafx:host` primitives:
 
@@ -54,10 +35,8 @@ depends on the width flexbox gives it. `layout::solve` hands taffy a closure
 over the text engine, so a container that is too narrow makes its label wrap
 and the solve sees the new height.
 
-This stack does not use `wasi-gfx:surface`, which wakes every surface 60 times
-a second whether or not anything changed. `ui::surface` runs its own `winit`
-loop under `ControlFlow::Wait`: a frame happens when a redraw was requested,
-and never otherwise.
+`ui::surface` runs its own `winit` loop under `ControlFlow::Wait`: a frame
+happens when a redraw was requested, and never otherwise.
 
 `src/loader/` loads an application component and runs it in that window. It
 compiles the component, builds a `Linker` for it, defines the `zenafx:host`
@@ -756,13 +735,10 @@ Component Model async ABI runs cooperatively on an asynchronous executor.
 
 `zfx` separates these responsibilities across two threads:
 
-1. **Main Thread**: Runs the `winit` window event loop via
-   `surface_wasmtime::winit::create_wasi_winit_event_loop()`.
-2. **Background Thread**: Runs a Tokio runtime that initializes Wasmtime,
-   instantiates the guest component, and executes its asynchronous entry point.
-3. **Cross-Thread Dispatch**: `WasiWinitEventLoopProxy` forwards window
-   creation, resizing, and input events across threads without blocking the main
-   event loop.
+1. **Main Thread**: Runs the `winit` window event loop (`src/ui/surface.rs`).
+2. **Worker Thread**: Holds the Wasmtime store and runs the component. The
+   tree and the text engine live behind locks outside the store, so a frame
+   draws without entering the component (`src/loader/mod.rs`).
 
 ## Engine Configuration
 
@@ -778,17 +754,9 @@ cargo build --release -p zenafx            # builds target/release/zfx
 cargo test -p zenafx                       # runs CLI integration tests (headless-safe)
 npm test -w @zena-lang/zenafx              # runs test suite via Wireit
 
-# Run the end-to-end graphical smoke test (opens native window, requires display & GPU):
+# Run the end-to-end graphical smoke tests (they open native windows, so they need a display):
 cargo test -p zenafx -- --ignored
 npm run test:gui -w @zena-lang/zenafx
-```
-
-## Running the Demo Component
-
-To run the reference WebGPU triangle component:
-
-```bash
-./target/release/zfx packages/zenafx/fixtures/triangle.wasm
 ```
 
 ## Headless Driver, Screenshots, and DevTools

@@ -76,23 +76,8 @@ fn app_component_presents_a_frame() {
     );
 }
 
-#[test]
-#[ignore = "requires graphical display and GPU; run with: cargo test -p zenafx -- --ignored"]
-fn runs_triangle_component_smoke_test() {
-    use std::path::PathBuf;
-
-    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/triangle.wasm");
-    assert!(fixture.exists(), "fixture {} must exist", fixture.display());
-
-    assert!(
-        wait_for_line(&[fixture.to_str().unwrap()], "frame event"),
-        "timed out waiting for 'frame event' from triangle.wasm"
-    );
-}
-
 /// Run `zfx` with `args` and wait up to five seconds for a line containing
-/// `needle` on either stream, then kill it. Both streams are watched because
-/// `wasi-gfx` prints to stdout while `zfx`'s own logging goes to stderr.
+/// `needle` on either stream, then kill it.
 fn wait_for_line(args: &[&str], needle: &str) -> bool {
     use std::io::{BufRead, BufReader, Read};
     use std::process::Stdio;

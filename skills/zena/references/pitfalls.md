@@ -91,16 +91,16 @@ with.
 A trap or an uncaught error prints a backtrace of function numbers. Run
 again with `zena -g run …` to get function names.
 
-| Output                                  | Usual cause                                                                                                                         |
-| :-------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------- |
-| `wasm trap: out of bounds array access` | An index past the end of an array                                                                                                   |
-| `wasm trap: null reference`             | A `null` cast with `as T` and then used                                                                                             |
-| `wasm trap: cast failure`               | `x as T` where `x` is not a `T`. Test with `is` first                                                                               |
-| `thrown Wasm exception`                 | An uncaught `Error`: `throw`, `map[k]` for a missing key (`KeyNotFoundError`), a failed clause or refinement cast (`ContractError`) |
+| Output                                                      | Usual cause                                                                                                                         |
+| :---------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------- |
+| `wasm trap: out of bounds array access`                     | An index past the end of an array                                                                                                   |
+| `wasm trap: null reference`                                 | A `null` cast with `as T` and then used                                                                                             |
+| `wasm trap: cast failure`                                   | `x as T` where `x` is not a `T`. Test with `is` first                                                                               |
+| `wasm trap: uncaught exception propagated out of component` | An uncaught `Error`: `throw`, `map[k]` for a missing key (`KeyNotFoundError`), a failed clause or refinement cast (`ContractError`) |
 
-`thrown Wasm exception` does not print the error's message. To see it,
-catch the error in `main` and log `e.message`, or reproduce the failure in
-a test: `zena test` prints the message of the error that failed a test.
+The last of these does not print the error's message. To see it, catch the
+error in `main` and log `e.message`, or reproduce the failure in a test:
+`zena test` prints the message of the error that failed a test.
 
 ## Compiler limits
 

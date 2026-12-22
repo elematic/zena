@@ -33,8 +33,8 @@
   a window showing centred text.
 - **Relationship to [graphical-runtime.md](./graphical-runtime.md)**: that
   document designs `zfx`, the host binary that runs graphical components,
-  and the `wasi-gfx` and `wasi:webgpu` interfaces it serves today. ZenaFX
-  is a layer above it and adds host interfaces of its own. `zfx` stays the
+  and the `wasi-gfx` and `wasi:webgpu` interfaces it first served and no
+  longer does. ZenaFX adds host interfaces of its own. `zfx` stays the
   binary; ZenaFX is the UI architecture it serves.
 
 ## Contents
@@ -255,24 +255,24 @@ applies the two rules to the tree itself.
 
 ### The split
 
-| Concern                                     | Where          | Reason                                                              |
-| ------------------------------------------- | -------------- | ------------------------------------------------------------------- |
-| Window, OS input, vsync                     | Rust, in `zfx` | [`winit`][winit]; macOS requires the event loop on the main thread  |
-| Text layout, shaping, line breaking         | Rust           | [`parley`][parley]: Unicode and OpenType tables                     |
-| Flexbox and grid solving                    | Rust           | [`taffy`][taffy]                                                    |
-| Vector and glyph rasterization              | Rust           | [`vello_cpu`][vello-cpu] first, [`vello`][vello] on the GPU later   |
-| GPU pipelines for Tier 3                    | Rust           | [`wgpu`][wgpu], already served through [`wasi:webgpu`][wasi-webgpu] |
-| Retained node tree, slots and their content | Rust           | layout, paint and hit testing all read it on every frame            |
-| Dirty tracking, when to solve and paint     | Rust           | follows from holding the tree                                       |
-| Hit testing, hover and pressed state        | Rust           | needs rectangles; runs on pointer moves that reach no listener      |
-| Scroll offsets, transitions, text editing   | Rust           | have to reach the screen without entering a component               |
-| The accessibility tree                      | Rust           | derived from the node tree, sent to the OS by the host              |
-| Which component may reach which node        | Rust           | the host mints every `node` handle                                  |
-| View instances, props, state, lifecycle     | Zena           | application semantics; no external dependency                       |
-| Templates and which holes changed           | Zena           | the target `html` blocks lower to                                   |
-| Update order among views                    | Zena           | ordering policy over the view tree                                  |
-| Event handlers, key bindings, focus policy  | Zena           | closures and policy; the host delivers events as data               |
-| The view library                            | Zena           | versioned with the application that uses it                         |
+| Concern                                     | Where          | Reason                                                             |
+| ------------------------------------------- | -------------- | ------------------------------------------------------------------ |
+| Window, OS input, vsync                     | Rust, in `zfx` | [`winit`][winit]; macOS requires the event loop on the main thread |
+| Text layout, shaping, line breaking         | Rust           | [`parley`][parley]: Unicode and OpenType tables                    |
+| Flexbox and grid solving                    | Rust           | [`taffy`][taffy]                                                   |
+| Vector and glyph rasterization              | Rust           | [`vello_cpu`][vello-cpu] first, [`vello`][vello] on the GPU later  |
+| GPU pipelines for Tier 3                    | Rust           | [`wgpu`][wgpu], served through [`wasi:webgpu`][wasi-webgpu]        |
+| Retained node tree, slots and their content | Rust           | layout, paint and hit testing all read it on every frame           |
+| Dirty tracking, when to solve and paint     | Rust           | follows from holding the tree                                      |
+| Hit testing, hover and pressed state        | Rust           | needs rectangles; runs on pointer moves that reach no listener     |
+| Scroll offsets, transitions, text editing   | Rust           | have to reach the screen without entering a component              |
+| The accessibility tree                      | Rust           | derived from the node tree, sent to the OS by the host             |
+| Which component may reach which node        | Rust           | the host mints every `node` handle                                 |
+| View instances, props, state, lifecycle     | Zena           | application semantics; no external dependency                      |
+| Templates and which holes changed           | Zena           | the target `html` blocks lower to                                  |
+| Update order among views                    | Zena           | ordering policy over the view tree                                 |
+| Event handlers, key bindings, focus policy  | Zena           | closures and policy; the host delivers events as data              |
+| The view library                            | Zena           | versioned with the application that uses it                        |
 
 Transitions, text editing and the accessibility tree are not built. The table
 says where each goes.
@@ -382,8 +382,7 @@ nothing a component calls carries a display list.
 |  the node tree: solve, paint, hit test, hover, listeners              |
 |                                                                       |
 |  fetches components, binds their imports one instance at a time,      |
-|  serves zenafx:host/{scene, events} and                               |
-|         wasi:webgpu, wasi-gfx:surface, wasi:cli                       |
+|  serves zenafx:host/{scene, events} and wasi:cli                      |
 +-----------------------------------------------------------------------+
             ^                                  ^
             | zenafx:host/scene                | zenafx:host/scene
@@ -1818,12 +1817,10 @@ the next frame produce one frame.
 ZenaFX does not use [`wasi-gfx:surface`][wasi-gfx] for this, for a concrete
 reason: [`surface-wasmtime`][wasi-gfx-runtime] spawns a thread that calls
 `animation_frame()` on every surface and then sleeps 16 ms, whether or not
-anything was invalidated (`crates/surface-wasmtime/src/winit.rs:53-57` in the
-pinned revision). The interval is a constant with no option to change or
+anything was invalidated (`crates/surface-wasmtime/src/winit.rs`). The interval is a constant with no option to change or
 disable it, so a ZenaFX application on that path would wake 60 times a second
 while idle. `zfx` runs its own `winit` loop under
-[`ControlFlow::Wait`][control-flow] for ZenaFX and keeps `wasi-gfx:surface`
-available for components that want a raw surface.
+[`ControlFlow::Wait`][control-flow].
 
 [wasi-gfx]: https://wasi-gfx.dev/
 [wasi-gfx-runtime]: https://github.com/wasi-gfx/wasi-gfx-runtime
@@ -2464,9 +2461,11 @@ less than fully, arriving here for free.
 
 [webgpu]: https://www.w3.org/TR/webgpu/
 
-`zfx` already serves `wasi:webgpu` and the surface-to-device bridge
-([graphical-runtime.md](./graphical-runtime.md)), so Tier 3 is mostly a matter
-of giving a node a texture rather than new host machinery.
+`zfx` served `wasi:webgpu` and the surface-to-device bridge once
+([graphical-runtime.md](./graphical-runtime.md)), through the
+`wasi-gfx-runtime` crates, which were removed because they hold the
+repository to an older Wasmtime. Tier 3 starts by serving `wasi:webgpu`
+again, and then gives a node a texture.
 
 Pluggable layout algorithms belong here too: a component exporting a layout
 interface, imported lexically by the component that wants it, with a
@@ -2723,8 +2722,8 @@ be written in something other than Zena, so that the dispatch choice in [Events]
 exercised rather than assumed.
 
 **Milestone 5: Tier 2 and Tier 3.** Path commands in the display list, and a
-GPU viewport node backed by `wasi:webgpu`. The existing `zfx` triangle fixture
-becomes a node inside a ZenaFX tree instead of owning the window.
+GPU viewport node backed by `wasi:webgpu`. The first one shows the triangle
+example of `wasi-gfx-runtime` as a node inside a ZenaFX tree.
 
 ## Repository layout
 
@@ -2733,7 +2732,7 @@ packages/zenafx/
   wit/
     zenafx.wit                # zenafx:ui@0.1.0, zenafx:host@0.1.0 nested
   src/
-    main.rs                   # engine, wasi-gfx, and `--ui`
+    main.rs                   # the command line: `--app`, `--ui`, the driver
     lib.rs
     loader/
       mod.rs                  # compile, instantiate, run a component
@@ -3075,7 +3074,7 @@ button then coexist.
 ## Related
 
 - [graphical-runtime.md](./graphical-runtime.md) — `zfx`, the host binary,
-  and the `wasi-gfx` / `wasi:webgpu` interfaces it serves today
+  and the `wasi-gfx` / `wasi:webgpu` interfaces it first served
 - [components/wit-interop.md](./components/wit-interop.md) — WIT interop: what an
   `import ... from` a WIT means, resource lifetime, and the type mapping
 - [components/emission.md](./components/emission.md) — how components are

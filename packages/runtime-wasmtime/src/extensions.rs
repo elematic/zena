@@ -336,23 +336,21 @@ fn incoming(
 /// Ends the proxies made for a call's borrowed values: their entries go
 /// first, so the proxy's destructor has nothing to forward, and then
 /// the handles.
-fn release_borrowed(store: &mut StoreContextMut<'_, ComponentState>, borrowed: &[(u32, ResourceAny)]) {
+async fn release_borrowed(accessor: &Accessor<ComponentState>, borrowed: &[(u32, ResourceAny)]) {
     for (rep, any) in borrowed {
-        store.data_mut().proxies.remove(*rep);
-        let _ = drop_now(store, *any);
+        accessor.with(|mut a| {
+            a.get().proxies.remove(*rep);
+        });
+        let _ = drop_now(accessor, *any).await;
     }
 }
 
-/// Drops a handle through the async path within one poll, which is
-/// enough for a host-defined resource and for a guest destructor,
-/// which is synchronous guest code on a fiber wasmtime makes for it.
-fn drop_now(store: &mut StoreContextMut<'_, ComponentState>, any: ResourceAny) -> Result<()> {
-    let mut future = Box::pin(any.resource_drop_async(&mut *store));
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    match future.as_mut().poll(&mut cx) {
-        std::task::Poll::Ready(result) => result,
-        std::task::Poll::Pending => bail!("the destructor did not finish"),
-    }
+/// Drops a handle from inside the store's `run_concurrent`, and waits
+/// until its destructor has run. The store's event loop runs the drop,
+/// since `resource_drop_async` would start a second loop inside the
+/// first, which wasmtime refuses.
+async fn drop_now(accessor: &Accessor<ComponentState>, any: ResourceAny) -> Result<()> {
+    any.resource_drop_concurrent(accessor).await
 }
 
 /// Defines `name` in `li` as a proxied resource: dropping one drops the
@@ -1048,14 +1046,14 @@ async fn forward_call(
         tokio::select! {
             biased;
             Some(callback) = callbacks_rx.recv() => {
-                serve_callback(&mut ctx, callback)?;
+                serve_callback(&mut ctx, callback).await?;
             }
             answered = &mut answer => break answered,
         }
     };
     callbacks_rx.close();
     while let Ok(callback) = callbacks_rx.try_recv() {
-        serve_callback(&mut ctx, callback)?;
+        serve_callback(&mut ctx, callback).await?;
     }
     match answered {
         Ok(Ok(carried)) => {
@@ -1081,7 +1079,7 @@ async fn forward_call(
 /// handle the program owns, done here and now so that it is finished
 /// before the call returns. Neither can run while a synchronous import
 /// holds the store.
-fn serve_callback(ctx: &mut Ctx<'_>, callback: Callback) -> Result<()> {
+async fn serve_callback(ctx: &mut Ctx<'_>, callback: Callback) -> Result<()> {
     match callback {
         Callback::Call {
             extension,
@@ -1113,11 +1111,7 @@ fn serve_callback(ctx: &mut Ctx<'_>, callback: Callback) -> Result<()> {
         },
         Callback::Drop(any) => match ctx {
             Ctx::Accessor(accessor) => {
-                let dropped = accessor.with(|mut a| {
-                    let mut store = a.as_context_mut();
-                    drop_now(&mut store, any)
-                });
-                if let Err(e) = dropped {
+                if let Err(e) = drop_now(accessor, any).await {
                     eprintln!("dropping a resource an extension released: {e:#}");
                 }
             }
@@ -1145,14 +1139,9 @@ impl DropOwn {
     }
 
     async fn run(self, accessor: &Accessor<ComponentState>) -> Result<()> {
-        // The store is reachable only inside `with`. A failure is
-        // reported, not returned: an error from a spawned task ends the
-        // program's run.
-        let dropped = accessor.with(|mut a| {
-            let mut store = a.as_context_mut();
-            drop_now(&mut store, self.any)
-        });
-        if let Err(e) = dropped {
+        // A failure is reported, not returned: an error from a spawned
+        // task ends the program's run.
+        if let Err(e) = drop_now(accessor, self.any).await {
             eprintln!("dropping a resource an extension released: {e:#}");
         }
         Ok(())
@@ -1272,9 +1261,9 @@ impl ServeCallback {
             let result_types: Vec<Type> = callee_ty.results().collect();
             let mut results = vec![Val::Bool(false); result_types.len()];
             let called = callee.call_concurrent(accessor, &full, &mut results).await;
+            release_borrowed(accessor, &borrowed).await;
             accessor.with(|mut a| {
                 let mut store = a.as_context_mut();
-                release_borrowed(&mut store, &borrowed);
                 called?;
                 outgoing(&mut store, &results, &result_types, &from)
             })
@@ -1914,8 +1903,10 @@ async fn run_call(
                 callbacks_map.remove(&group);
             }
         }
+    });
+    release_borrowed(accessor, &borrowed).await;
+    accessor.with(|mut a| {
         let mut store = a.as_context_mut();
-        release_borrowed(&mut store, &borrowed);
         called?;
         outgoing(&mut store, &results, &result_types, &from)
             .map_err(|e| format_err!("passing back the results: {e:#}"))
@@ -2024,9 +2015,9 @@ fn serve(
                             },
                         };
                         match message {
-                            ToExtension::Drop(any) => accessor.with(|mut a| {
-                                let _ = drop_now(&mut a.as_context_mut(), any);
-                            }),
+                            ToExtension::Drop(any) => {
+                                let _ = drop_now(accessor, any).await;
+                            }
                             ToExtension::Call(mut call) => {
                                 let reply =
                                     std::mem::replace(&mut call.reply, oneshot::channel().0);
@@ -2334,12 +2325,18 @@ pub fn check_world(
     let world_id = resolve
         .select_world(&[package], Some(world))
         .with_context(|| format!("{} has no world {world}", wit.display()))?;
-    let mut module = wit_component::dummy_module(&resolve, world_id, ManglingAndAbi::Standard32);
+    let mut module = wit_component::dummy_module(
+        &resolve,
+        world_id,
+        ManglingAndAbi::Standard32,
+        wit_component::IndexType::I32,
+    );
     wit_component::embed_component_metadata(
         &mut module,
         &resolve,
         world_id,
         wit_component::StringEncoding::UTF8,
+        false,
     )?;
     let stand_in = wit_component::ComponentEncoder::default()
         .module(&module)?

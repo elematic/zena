@@ -2054,7 +2054,7 @@ impl<D> wasmtime::component::StreamProducer<D> for BytesChannelProducer {
         mut dst: wasmtime::component::Destination<'a, Self::Item, Self::Buffer>,
         finish: bool,
     ) -> Poll<Result<wasmtime::component::StreamResult>> {
-        if dst.remaining(&mut store) == Some(0) {
+        if dst.remaining(&mut store)? == Some(0) {
             return Poll::Ready(Ok(wasmtime::component::StreamResult::Completed));
         }
         match self.rx.poll_recv(cx) {
@@ -2087,7 +2087,7 @@ impl<D> wasmtime::component::StreamProducer<D> for BoolChannelProducer {
         mut dst: wasmtime::component::Destination<'a, Self::Item, Self::Buffer>,
         finish: bool,
     ) -> Poll<Result<wasmtime::component::StreamResult>> {
-        let max_items = dst.remaining(&mut store).unwrap_or(16);
+        let max_items = dst.remaining(&mut store)?.unwrap_or(16);
         if max_items == 0 {
             return Poll::Ready(Ok(wasmtime::component::StreamResult::Completed));
         }
@@ -2968,7 +2968,7 @@ impl wasmtime::component::StreamProducer<ComponentState> for RequestStreamProduc
         mut destination: wasmtime::component::Destination<'a, Self::Item, Self::Buffer>,
         _finish: bool,
     ) -> std::task::Poll<Result<wasmtime::component::StreamResult>> {
-        let max_items = destination.remaining(&mut store).unwrap_or(64).max(1);
+        let max_items = destination.remaining(&mut store)?.unwrap_or(64).max(1);
         let mut rx = self.rx.lock().unwrap();
         let first = match rx.poll_recv(cx) {
             std::task::Poll::Ready(Some(item)) => item,
