@@ -103,7 +103,8 @@ import {
   lowerShieldedRegion, lowerUsingRegion, lowerValueNode, lowerWhile,
 } from './control-flow.zena';
 import {
-  ClassMutationInfo, isPrivateMemberName, lowerActiveMutableInvariants,
+  ClassMutationInfo, hasActiveRuntimeMutableInvariants, isPrivateMemberName,
+  lowerActiveMutableInvariants, lowerActiveRuntimeMutableInvariants,
   lowerClassInvariantBody, lowerImmutableInvariantsAtCheckpoint,
   lowerMutableInvariantsFor, ownMutableInvariants, watchedFieldsOf,
 } from './invariants.zena';
@@ -1243,7 +1244,7 @@ function handOverMade(wasm: WasmModule, func: WasmFunction, body: IrBody) {
   let sources = body.sources ?? new IrSources();
   body.sources = sources;
   sources.coverInstructions(body.instCount());
-  sink.receive(func, body.clone());
+  sink.receive(func, body.clone(wasm.keepSourcesAfterSink));
   return body;
 }
 
@@ -1673,7 +1674,7 @@ export final class FunctionLowerer {
     let sink = this.wasm.loweredBodySink;
     if (sink != null) {
       // A copy, since the passes after lowering change the body in place.
-      sink.receive(this.func, body.clone());
+      sink.receive(this.func, body.clone(this.wasm.keepSourcesAfterSink));
     }
     return body;
   }
@@ -1759,7 +1760,7 @@ export final class FunctionLowerer {
     let body = this.b.finish();
     let sink = this.wasm.loweredBodySink;
     if (sink != null) {
-      sink.receive(this.func, body.clone());
+      sink.receive(this.func, body.clone(this.wasm.keepSourcesAfterSink));
     }
     return body;
   }
@@ -1769,7 +1770,7 @@ export final class FunctionLowerer {
     let body = lowerClassInvariantBody(this.#cx());
     let sink = this.wasm.loweredBodySink;
     if (sink != null) {
-      sink.receive(this.func, body.clone());
+      sink.receive(this.func, body.clone(this.wasm.keepSourcesAfterSink));
     }
     return body;
   }
@@ -1943,15 +1944,21 @@ export final class FunctionLowerer {
         if (n is FunctionExpression) { return false; }
         if (n is CallExpression && isOldCallee(n.callee) && n.args.length == 1) {
           if (this.#cx().reachable) {
+            let startBlock = this.b.currentBlock();
+            let startPos = this.b.body.blocks[startBlock].insts.length;
             let first = this.b.body.instCount();
             let cx = this.#cx();
             cx.thisAsInterface = cx.interfaceClauses.get(clause) ?? null;
             let value = lowerExpr(cx, n.args[0], null);
             cx.thisAsInterface = null;
+            let endBlock = this.b.currentBlock();
+            let endPos = this.b.body.blocks[endBlock].insts.length;
+            let last = this.b.body.instCount() - 1;
             values[n.id as i32] = value;
             let {sources} = this.b.body;
             if (sources != null) {
-              sources.olds.push(new IrOldValue(n, first, value));
+              sources.olds.push(new IrOldValue(n, first, value, clause,
+                  startBlock, startPos, endBlock, endPos, last));
             }
           }
           return false;
@@ -2291,7 +2298,7 @@ export final class FunctionLowerer {
     // clauses, which may rest on them.
     // A function the host can call, in a build that checks the host,
     // runs the same conditions as checks of what it was handed.
-    let checksHost = this.func.checksHostArguments && !this.wasm.lowersEveryClause;
+    let checksHost = this.func.checksHostArguments;
     if (this.wasm.lowersEveryClause || checksHost) {
       for (var i = 0; i < params.length; i += 1) {
         let value = entryValues[i];
@@ -3321,7 +3328,7 @@ export final class FunctionLowerer {
     let sink = this.wasm.loweredBodySink;
     if (sink != null) {
       // As `lower` hands over a declared constructor's (#1627).
-      sink.receive(this.func, body.clone());
+      sink.receive(this.func, body.clone(this.wasm.keepSourcesAfterSink));
     }
     return body;
   }
@@ -11869,9 +11876,9 @@ export final class FunctionLowerer {
     }
     let mutInfo = this.#cx().classMutationInfo;
     let wrapPrivateThrow = isSelfPrivateHelper && !isVirtual &&
-        this.#cx().tryCatchDepth == 0 && !this.wasm.lowersEveryClause &&
+        this.#cx().tryCatchDepth == 0 && !this.wasm.isVerifyOnly &&
         this.wasm.exceptionTag != null &&
-        this.#cx().activeMutableInvariants != null &&
+        hasActiveRuntimeMutableInvariants(this.#cx()) &&
         !this.#cx().inInvariantCheck &&
         mutInfo != null &&
         (this.#cx().watchedFieldDirty || mutInfo.mutatesWatchedField(propName)) &&
@@ -11894,7 +11901,7 @@ export final class FunctionLowerer {
       }
       this.b.switchTo(catchB);
       this.#cx().reachable = true;
-      lowerActiveMutableInvariants(this.#cx());
+      lowerActiveRuntimeMutableInvariants(this.#cx());
       if (this.#cx().reachable) {
         this.b.throwWithTag(this.#noArgs(), tagRef);
       }

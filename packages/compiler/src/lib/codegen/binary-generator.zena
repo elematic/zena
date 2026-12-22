@@ -4,6 +4,7 @@ import { ByteBuffer } from 'zena:core';
 import { NodeId } from '../ast.zena';
 import { Program } from '../program.zena';
 import { BinaryEmitter } from './binary-emitter.zena';
+import { BuildVerifier } from './ir/ir.zena';
 import { ModuleGenerator } from './module-generator.zena';
 import { TypeInterner } from '../types.zena';
 import { emitComponent, ComponentShape, ImportTypeEncoder } from './component-emitter.zena';
@@ -55,6 +56,10 @@ export final class BinaryGenerator implements CodeGenerator<ByteBuffer> {
   var provedClauses: HashSet<NodeId> | null = null;
   /** `WasmModule.provedCasts`. */
   var provedCasts: HashMap<NodeId, HashSet<NodeId>> | null = null;
+  /** `ModuleGenerator.buildVerifier`. */
+  var buildVerifier: BuildVerifier | null = null;
+  /** True when `buildVerifier.finish()` aborted emission. */
+  var abortedByVerifier: boolean = false;
 
   /** `WasmModule.checksHostRefinements`. */
   var checksHostRefinements: boolean = false;
@@ -98,6 +103,7 @@ export final class BinaryGenerator implements CodeGenerator<ByteBuffer> {
     generator.debugContracts = this.debugContracts;
     generator.provedClauses = this.provedClauses;
     generator.provedCasts = this.provedCasts;
+    generator.buildVerifier = this.buildVerifier;
     generator.checksHostRefinements = this.checksHostRefinements;
     generator.importedStringConstants = this.importedStringConstants;
     generator.compactImports = this.compactImports;
@@ -109,6 +115,10 @@ export final class BinaryGenerator implements CodeGenerator<ByteBuffer> {
     generator.interner = this.interner;
     generator.importEncoder = this.importEncoder;
     generator.compile();
+    this.abortedByVerifier = generator.abortedByVerifier;
+    if (this.abortedByVerifier) {
+      return bb;
+    }
     // A component is the same core module with a wrapper around it: the
     // module is embedded verbatim, and the component contributes only
     // types, instantiation and the lift/lower adapters.

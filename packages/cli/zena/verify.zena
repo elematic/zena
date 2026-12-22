@@ -27,9 +27,9 @@ import { exists, isFile, readFile, writeFile } from 'zena:fs';
 import { AbsolutePath, RelativePath, dirname, isAbsolute } from 'zena:path';
 import { ContractClause, ContractKind, ContractMode, NodeId } from 'compiler/ast';
 import {
-  CheckedProgram, CompileSession, ProvedChecks, defaultTarget, openCompileSession,
+  BuildVerifier, CheckedProgram, CompileSession, ProvedChecks, defaultTarget, openCompileSession,
 } from 'compiler/compile-file';
-import { IrBody, IrOp, IrRefFunc } from 'compiler/codegen/ir/ir';
+import { IrBody, IrOp, IrRefFunc, LoweredBodySink } from 'compiler/codegen/ir/ir';
 import { LibraryRoots, compileForVerification } from 'compiler/codegen/verification';
 import { WasmFunction } from 'compiler/codegen/wasm-module';
 import { columnAt, lineAt } from 'compiler/line-index';
@@ -409,7 +409,6 @@ export async function buildFileWithVerification(
   let target = request.target ?? defaultTarget;
   let hasSpec = hasSpecClauses(program, (path) => !path.startsWith('zena:'));
 
-  var provedChecks: ProvedChecks | null = null;
   if (request.verify || hasSpec) {
     let workspace = await readWorkspace(workspaceRoot().value, new DiskFiles());
     let own = workspace.packageAt(dirname(request.source.value));
@@ -422,6 +421,11 @@ export async function buildFileWithVerification(
       new ProofStore()
     } else {
       await loadProofStore(workspace, own.dir, program, pkgCache)
+    };
+    let replayDepStore = if (request.verify && request.replay) {
+      await loadProofStore(workspace, own.dir, program, pkgCache)
+    } else {
+      null
     };
 
     let verifier = new Verifier();
@@ -442,8 +446,6 @@ export async function buildFileWithVerification(
         store.matchClause(program, verifier.bodies, func, clause, calleeFunc, occ, depsOnly) != null;
     }
 
-    compileForVerification(program, target, interner, verifier);
-
     let isJsonReport = request.reportFormat == 'json';
     let logLine = (msg: String) => {
       if (isJsonReport) {
@@ -453,102 +455,9 @@ export async function buildFileWithVerification(
       }
     };
 
-    // Report faults and skipped `--trust-spec` obligations.
-    var faults = 0;
-    let trusted = new GrowableArray<ClauseResult>();
+    var provedChecks: ProvedChecks | null = null;
     let depKeptByPackage = new HashMap<String, i32>();
-    let replayDepStore = if (request.verify && request.replay) {
-      await loadProofStore(workspace, own.dir, program, pkgCache)
-    } else {
-      null
-    };
-    for (let result in verifier.results) {
-      let func = result.func;
-      let isDep = func != null && !isOwn(func.model.sourcePath);
-      if (result.isTrustedSpec) {
-        trusted.push(result);
-        continue;
-      }
-      if (replayDepStore != null && isDep && func != null) {
-        // Confirm recorded dependency proofs under `--replay`.
-        if (!replayDepStore.isEmpty) {
-          let recordedPkg = replayDepStore.matchPackage(
-            program, verifier.bodies, func, result.clause, result.calleeFunc,
-            result.occurrence, true,
-          );
-          if (recordedPkg != null && result.verdict != Verdict.Proved) {
-            let place = if (result.line == 0) result.path else `${result.path}:${result.line}:${result.column}`;
-            logLine(
-              `${place}: replay failed for recorded proof in '${recordedPkg}': ${result.describe()}`
-            );
-            faults += 1;
-            continue;
-          }
-        }
-      }
-      let isFault = if (request.verify) {
-        if (request.strict && !isDep) result.isStrictFault else result.isFault
-      } else {
-        result.isObligation && result.verdict != Verdict.Proved
-      };
-      if (isFault) {
-        let place = if (result.line == 0) result.path else `${result.path}:${result.line}:${result.column}`;
-        logLine(`${place}: ${result.describe()}`);
-        faults += 1;
-      } else if (options.verbose && request.verify) {
-        let place = if (result.line == 0) result.path else `${result.path}:${result.line}:${result.column}`;
-        logLine(`${place}: ${result.describe()}`);
-      }
-    }
-    // Without `--replay`, report unverified dependency runtime checks
-    // (including ones with recorded proofs) that were kept rather than
-    // stripped, so users know `--replay` can verify and remove them.
-    if (request.verify && !request.replay) {
-      for (let {key, value} in verifier.bodies) {
-        if (key.isClauseOnly || key.model.sourcePath.startsWith('zena:') || isOwn(key.model.sourcePath)) {
-          continue;
-        }
-        let sources = value.sources;
-        if (sources == null) {
-          continue;
-        }
-        var kept = 0;
-        for (let rec in sources.clauses) {
-          if (!rec.isFact && rec.clause.mode != ContractMode.Spec) {
-            kept += 1;
-          }
-        }
-        if (kept > 0) {
-          let depDir = packageDirForPath(workspace, root, key.model.sourcePath, pkgCache);
-          let depPkg = workspace.packageAt(depDir);
-          let depName = workspace.localNameOf(depPkg) ?? depDir;
-          depKeptByPackage[depName] = (depKeptByPackage.get(depName) ?? 0) + kept;
-        }
-      }
-    }
-    if (request.verify && request.strict) {
-      for (let trap in verifier.trapResults) {
-        let isTrapFault = trap.verdict != Verdict.Proved;
-        if (isTrapFault || options.verbose) {
-          let place = if (trap.line == 0) trap.path else `${trap.path}:${trap.line}:${trap.column}`;
-          logLine(`${place}: ${trap.describe()}`);
-        }
-        if (isTrapFault) {
-          faults += 1;
-        }
-      }
-    }
-    printTrustedSpec(trusted, isJsonReport);
-    for (let skipped in verifier.skipped) {
-      console.error(`${skipped.functionName}: not read (${skipped.reason})`);
-      faults += 1;
-    }
-
-    if (request.verify) {
-      provedChecks = collectProvedChecksForBuild(
-        verifier, program, isOwn, request.replay
-      );
-    }
+    var verificationFaults = 0;
 
     let emitCoverageReport = () => {
       let checks = provedChecks;
@@ -574,23 +483,127 @@ export async function buildFileWithVerification(
       }
     };
 
-    if (faults > 0) {
-      emitCoverageReport();
-      throw new CompileFailure(
-        `${request.source.value} failed verification (${counted(faults, 'fault')})`
-      );
-    }
+    // Single-lowering build+verify hook: runs verification on the bodies
+    // lowered by `ModuleGenerator`, reports faults or returns proved checks
+    // for `stripClauses` to eliminate in place before optimization & emission.
+    let hook = new BuildVerifierAdapter(verifier, () => {
+      var faults = 0;
+      let trusted = new GrowableArray<ClauseResult>();
+      for (let result in verifier.results) {
+        let func = result.func;
+        let isDep = func != null && !isOwn(func.model.sourcePath);
+        if (result.isTrustedSpec) {
+          trusted.push(result);
+          continue;
+        }
+        if (replayDepStore != null && isDep && func != null) {
+          // Confirm recorded dependency proofs under `--replay`.
+          if (!replayDepStore.isEmpty) {
+            let recordedPkg = replayDepStore.matchPackage(
+              program, verifier.bodies, func, result.clause, result.calleeFunc,
+              result.occurrence, true,
+            );
+            if (recordedPkg != null && result.verdict != Verdict.Proved) {
+              let place = if (result.line == 0) result.path else `${result.path}:${result.line}:${result.column}`;
+              logLine(
+                `${place}: replay failed for recorded proof in '${recordedPkg}': ${result.describe()}`
+              );
+              faults += 1;
+              continue;
+            }
+          }
+        }
+        let isFault = if (request.verify) {
+          if (request.strict && !isDep) result.isStrictFault else result.isFault
+        } else {
+          result.isObligation && result.verdict != Verdict.Proved
+        };
+        if (isFault) {
+          let place = if (result.line == 0) result.path else `${result.path}:${result.line}:${result.column}`;
+          logLine(`${place}: ${result.describe()}`);
+          faults += 1;
+        } else if (options.verbose && request.verify) {
+          let place = if (result.line == 0) result.path else `${result.path}:${result.line}:${result.column}`;
+          logLine(`${place}: ${result.describe()}`);
+        }
+      }
+      // Without `--replay`, report unverified dependency runtime checks
+      // (including ones with recorded proofs) that were kept rather than
+      // stripped, so users know `--replay` can verify and remove them.
+      if (request.verify && !request.replay) {
+        for (let {key, value} in verifier.bodies) {
+          if (key.isClauseOnly || key.model.sourcePath.startsWith('zena:') || isOwn(key.model.sourcePath)) {
+            continue;
+          }
+          let sources = value.sources;
+          if (sources == null) {
+            continue;
+          }
+          var kept = 0;
+          for (let rec in sources.clauses) {
+            if (!rec.isFact && rec.clause.mode != ContractMode.Spec) {
+              kept += 1;
+            }
+          }
+          if (kept > 0) {
+            let depDir = packageDirForPath(workspace, root, key.model.sourcePath, pkgCache);
+            let depPkg = workspace.packageAt(depDir);
+            let depName = workspace.localNameOf(depPkg) ?? depDir;
+            depKeptByPackage[depName] = (depKeptByPackage.get(depName) ?? 0) + kept;
+          }
+        }
+      }
+      if (request.verify && request.strict) {
+        for (let trap in verifier.trapResults) {
+          let isTrapFault = trap.verdict != Verdict.Proved;
+          if (isTrapFault || options.verbose) {
+            let place = if (trap.line == 0) trap.path else `${trap.path}:${trap.line}:${trap.column}`;
+            logLine(`${place}: ${trap.describe()}`);
+          }
+          if (isTrapFault) {
+            faults += 1;
+          }
+        }
+      }
+      printTrustedSpec(trusted, isJsonReport);
+      for (let skipped in verifier.skipped) {
+        console.error(`${skipped.functionName}: not read (${skipped.reason})`);
+        faults += 1;
+      }
 
-    if (request.verify) {
-      for (let {key, value} in depKeptByPackage) {
-        logLine(
-          `Note: ${counted(value, 'runtime check')} in dependency '${key}' could be removed ` +
-          'if verified (pass --replay to verify dependencies and eliminate proved checks).'
+      if (request.verify) {
+        provedChecks = collectProvedChecksForBuild(
+          verifier, program, isOwn, request.replay
         );
       }
-    }
 
-    let status = await session.emitChecked(entryRel, out.value, checked, provedChecks);
+      if (faults > 0) {
+        verificationFaults = faults;
+        emitCoverageReport();
+        return null;
+      }
+
+      if (request.verify) {
+        for (let {key, value} in depKeptByPackage) {
+          logLine(
+            `Note: ${counted(value, 'runtime check')} in dependency '${key}' could be removed ` +
+            'if verified (pass --replay to verify dependencies and eliminate proved checks).'
+          );
+        }
+      }
+
+      return provedChecks ?? new ProvedChecks(
+        new HashSet<NodeId>(),
+        new HashMap<NodeId, HashSet<NodeId>>(),
+      );
+    });
+
+    let status = await session.emitChecked(entryRel, out.value, checked, null, hook);
+    if (verificationFaults > 0) {
+      throw new CompileFailure(
+        `${request.source.value} failed verification (${counted(verificationFaults, 'fault')})`
+      );
+    }
     if (status != 0) {
       throw new CompileFailure(`${request.source.value} did not compile`);
     }
@@ -598,9 +611,21 @@ export async function buildFileWithVerification(
     return;
   }
 
-  let status = await session.emitChecked(entryRel, out.value, checked, provedChecks);
+  let status = await session.emitChecked(entryRel, out.value, checked, null);
   if (status != 0) {
     throw new CompileFailure(`${request.source.value} did not compile`);
+  }
+}
+
+final class BuildVerifierAdapter implements BuildVerifier {
+  sink: LoweredBodySink;
+  #onFinish: () => ProvedChecks | null;
+
+  new(this.sink, this.#onFinish);
+
+  finish(): ProvedChecks | null {
+    let fn = this.#onFinish;
+    return fn();
   }
 }
 

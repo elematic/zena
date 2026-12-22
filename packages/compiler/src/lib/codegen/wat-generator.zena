@@ -4,6 +4,7 @@ import { NodeId } from '../ast.zena';
 import { Program } from '../program.zena';
 import { CodeGenerator } from './code-generator.zena';
 import { ModuleGenerator } from './module-generator.zena';
+import { BuildVerifier } from './ir/ir.zena';
 import { TemplateFamilies } from './ir/template.zena';
 import { TypeInterner } from '../types.zena';
 import { WatEmitter } from './wat-emitter.zena';
@@ -32,6 +33,10 @@ export class WatGenerator implements CodeGenerator<String> {
   var provedClauses: HashSet<NodeId> | null = null;
   /** `WasmModule.provedCasts`. */
   var provedCasts: HashMap<NodeId, HashSet<NodeId>> | null = null;
+  /** `ModuleGenerator.buildVerifier`. */
+  var buildVerifier: BuildVerifier | null = null;
+  /** True when `buildVerifier.finish()` aborted emission. */
+  var abortedByVerifier: boolean = false;
 
   /** `WasmModule.checksHostRefinements`. */
   var checksHostRefinements: boolean = false;
@@ -84,6 +89,7 @@ export class WatGenerator implements CodeGenerator<String> {
     generator.debugContracts = this.debugContracts;
     generator.provedClauses = this.provedClauses;
     generator.provedCasts = this.provedCasts;
+    generator.buildVerifier = this.buildVerifier;
     generator.checksHostRefinements = this.checksHostRefinements;
     generator.importedStringConstants = this.importedStringConstants;
     generator.compactImports = this.compactImports;
@@ -95,6 +101,7 @@ export class WatGenerator implements CodeGenerator<String> {
     generator.interner = this.interner;
     generator.importEncoder = this.importEncoder;
     generator.compile();
+    this.abortedByVerifier = generator.abortedByVerifier;
     this.templateFamilies = generator.templateFamilies;
     return this.sb.toString();
   }

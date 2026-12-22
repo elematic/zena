@@ -9,15 +9,16 @@ import { suite, test } from 'zena:test';
 import { equal, isTrue, isFalse } from 'zena:assert';
 import { compileForVerification, LibraryRoots } from '../lib/codegen/verification.zena';
 import {
-  IrBody, IrCallSite, IrClauseCheck, IrEqualitySite, IrInterfaceCallSite, IrMemberSite, IrOp,
-  IrRecordReadSite, IrRefFunc, IrTypeTestSite, LoweredBodySink,
+  BuildVerifier, IrBody, IrCallSite, IrClauseCheck, IrEqualitySite, IrInterfaceCallSite,
+  IrMemberSite, IrOp, IrRecordReadSite, IrRefFunc, IrTypeTestSite, LoweredBodySink, ProvedChecks,
 } from '../lib/codegen/ir/ir.zena';
+import { WatGenerator } from '../lib/codegen/wat-generator.zena';
 import { HashMap, HashSet } from 'zena:collections';
 import { growable } from 'zena:core';
 import { WasmFunction } from '../lib/codegen/wasm-module.zena';
 import {
   BinaryExpression, ContractClause, ContractMode, MethodDefinition, MethodSignature,
-  Node, contractFailureMessage, contractKeyword,
+  Node, NodeId, contractFailureMessage, contractKeyword,
 } from '../lib/ast.zena';
 import { Program, CompilationUnit } from '../lib/program.zena';
 import { makeStdlibCompiler, PlainHost, errorDiagnostics, stdlibRoot } from './test-utils.zena';
@@ -2518,4 +2519,104 @@ export function open(): i32 {
       }
     }
   });
+
+  test('single-lowering buildVerifier strips spec/isFact/multi-block old(e) and keeps host checks', async () => {
+    let source = `
+export type Positive = i32 where (self > 0);
+
+readonly function specHelper(x: i32): i32 {
+  return x + 1;
+}
+
+export class Box {
+  var value: i32;
+  new(this.value);
+
+  bump(delta: i32): i32
+    spec requires (specHelper(delta) > 0)
+    spec ensures (result == old(if (delta > 0) this.value else 0) + delta)
+  {
+    this.value += delta;
+    return this.value;
+  }
+}
+
+export class Holder {
+  count: Positive;
+  new(this.count);
+}
+
+export function checkNestedFact(h: Holder): i32
+  requires (h.count > 1)
+{
+  return h.count;
+}
+
+export function hostChecked(p: Positive): i32 {
+  return p;
+}
+
+export function run(): i32 {
+  let b = new Box(3);
+  return b.bump(2) + checkNestedFact(new Holder(2 as Positive)) + hostChecked(4 as Positive);
+}
+`;
+    let host = new PlainHost();
+    host.addFile('main.zena', source);
+    let compiler = makeStdlibCompiler(host);
+    let comp = await compiler.compile({entry: 'main.zena', target: 'core'});
+    let checked = checkCompilation(comp);
+    equal(errorDiagnostics(checked.diagnostics).length, 0);
+    let units = new Array<CompilationUnit>();
+    var entryUnit: CompilationUnit | null = null;
+    for (let file in comp.files) {
+      let res = checked.results[file.path];
+      if (res != null) {
+        let unit = {ast: file.ast, model: res.model};
+        units.push(unit);
+        if (file.ast.path == comp.entry.ast.path) {
+          entryUnit = unit;
+        }
+      }
+    }
+    let program = new Program(units, entryUnit);
+
+    let collector = new Collector();
+    let hook = new TestBuildVerifier(collector, () =>
+      new ProvedChecks(new HashSet<NodeId>(), new HashMap<NodeId, HashSet<NodeId>>())
+    );
+    let watGen = new WatGenerator('core', false, 0);
+    watGen.interner = checked.sharedState.interner;
+    watGen.checksHostRefinements = true;
+    watGen.buildVerifier = hook;
+    let wat = watGen.generate(program);
+    isFalse(watGen.abortedByVerifier, 'buildVerifier succeeded');
+    // Verifier saw specHelper and all clause checks (including spec and isFact).
+    collector.only('specHelper');
+    isTrue(collector.hasNameContaining('.bump'));
+    isTrue(collector.only('checkNestedFact').sources != null);
+    // Stripped `spec` clauses and multi-block `old(if ...)` left `specHelper`
+    // unreachable, so `-O0` harvest removed it from the emitted module.
+    isFalse(wat.contains('specHelper'), 'spec-only helper stripped from WAT');
+    // Unproved runtime `requires (h.count > 1)` and host check on `hostChecked` remain.
+    isTrue(wat.contains('call $$contractFailed'), 'kept runtime and host checks remain');
+
+    // Aborting in `buildVerifier.finish()` stops emission cleanly.
+    let abortGen = new WatGenerator('core', false, 0);
+    abortGen.interner = checked.sharedState.interner;
+    abortGen.buildVerifier = new TestBuildVerifier(new Collector(), () => null);
+    let emptyWat = abortGen.generate(program);
+    isTrue(abortGen.abortedByVerifier, 'abortedByVerifier set on null finish()');
+    equal(emptyWat, '');
+  });
 });
+
+final class TestBuildVerifier implements BuildVerifier {
+  sink: LoweredBodySink;
+  #onFinish: () => ProvedChecks | null;
+  new(this.sink, this.#onFinish);
+  finish(): ProvedChecks | null {
+    let fn = this.#onFinish;
+    return fn();
+  }
+}

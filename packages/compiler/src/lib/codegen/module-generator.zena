@@ -50,7 +50,8 @@ import { dirName, normalizePath } from '../module-resolver.zena';
 import { lowerFunction, lowerWithTemplates } from './ir/lowering.zena';
 import { StandInAbandon } from './ir/lowering-context.zena';
 import { TemplateFamilies } from './ir/template.zena';
-import { IrBody, IrScratch, LoweredBodySink } from './ir/ir.zena';
+import { BuildVerifier, IrBody, IrScratch, LoweredBodySink } from './ir/ir.zena';
+import { stripClauses } from './ir/strip-clauses.zena';
 import { verifyIr } from './ir/verifier.zena';
 import { runGvn } from './ir/gvn.zena';
 import { runSimplify } from './ir/simplify.zena';
@@ -204,6 +205,18 @@ export final class ModuleGenerator {
    * stops before any pass runs or anything is emitted.
    */
   var loweredBodySink: LoweredBodySink | null = null;
+
+  /**
+   * Optional single-lowering verification hook (`zena build --verify` or a
+   * build with `spec` clauses). When set, `compile()` lowers every body once
+   * with all contract clauses and refinement facts recorded, invokes
+   * `buildVerifier.finish()`, strips non-runtime and proved checks via
+   * `stripClauses`, and continues straight into optimization and emission
+   * (or aborts with `abortedByVerifier = true` if `finish()` returns null).
+   */
+  var buildVerifier: BuildVerifier | null = null;
+  /** True when `buildVerifier.finish()` aborted emission. */
+  var abortedByVerifier: boolean = false;
 
   /**
    * Where reachability starts in a compile of libraries for the verifier
@@ -530,7 +543,9 @@ export final class ModuleGenerator {
     wasm.provedCasts = this.provedCasts;
     wasm.checksHostRefinements = this.checksHostRefinements;
     wasm.importedStringConstants = this.importedStringConstants;
-    let sink = this.loweredBodySink;
+    let verifyHook = this.buildVerifier;
+    let verifyOnly = this.loweredBodySink != null && verifyHook == null;
+    let sink = this.loweredBodySink ?? verifyHook?.sink;
     // A sink that wants class flow gets it over the bodies it received,
     // which carry the records of what a client's class could change
     // (`IrBody.sources`): lowering hands the sink a copy and keeps none.
@@ -543,6 +558,8 @@ export final class ModuleGenerator {
     }
     wasm.loweredBodySink = kept ?? sink;
     wasm.lowersEveryClause = sink != null;
+    wasm.isVerifyOnly = verifyOnly;
+    wasm.keepSourcesAfterSink = verifyHook != null;
     let libraryRoots = this.libraryRoots;
     if (libraryRoots != null) {
       wasm.openWorld = new OpenWorld(this.program, libraryRoots);
@@ -843,7 +860,7 @@ export final class ModuleGenerator {
     let scratch = new IrScratch();
     var zirBlocksRemoved = 0;
     var zirDceRemoved = 0;
-    let bodies = new Array<IrBody>();
+    var bodies = new Array<IrBody>();
     // In the verifier's compile, per function: whether the body kept
     // here has the instructions of the one the sink received.
     let sinkBodiesAreExact = new GrowableArray<boolean>();
@@ -860,47 +877,7 @@ export final class ModuleGenerator {
       null
     };
     this.templateFamilies = families;
-    for (let wasmFunc in wasm.functions) {
-      let tLowerStart = if (templateStats != null) nowMs() else 0.0;
-      if (sink != null) {
-        // Lowering hands the sink its copy, unless the body is lowered
-        // at a stand-in and abandoned (`StandInAbandon`). The bodies are
-        // kept for class flow, an abandoned one as a function with no
-        // body, which the analysis reads as code it cannot see.
-        try {
-          let lowered = lowerFunction(wasm, wasmFunc);
-          // A `gen` or `async` function's body is the state machine the
-          // split made, which is what the rest of the module calls. The
-          // sink received the body from before the split.
-          let isSplit = wasmFunc.isGeneratorRamp || wasmFunc.isGeneratorNext ||
-              wasmFunc.isAsyncRamp || wasmFunc.isAsyncStep || wasmFunc.isAsyncMainWrapper;
-          let handed = if (kept == null || isSplit) null else kept.of(wasmFunc);
-          bodies.push(handed ?? lowered);
-          sinkBodiesAreExact.push(handed != null);
-        } catch (e) {
-          if (e is StandInAbandon) {
-            sink.leftOut(wasmFunc, e.node, e.reason);
-          } else {
-            throw e;
-          }
-          bodies.push(new IrBody());
-          sinkBodiesAreExact.push(false);
-          abandonedIn[wasmFunc.model.sourcePath] = 'a body abandoned at a stand-in type argument';
-        }
-        continue;
-      }
-      // Lowering failures throw: a bail is a compiler bug, not a
-      // coverage gap.
-      let body = if (families != null) {
-        lowerWithTemplates(wasm, families, wasmFunc)
-      } else {
-        lowerFunction(wasm, wasmFunc)
-      };
-      let tLowered = if (templateStats != null) nowMs() else 0.0;
-      if (templateStats != null) {
-        templateStats.compare(wasmFunc, body);
-      }
-      let tCleanupStart = if (templateStats != null) nowMs() else 0.0;
+    let runPerFunctionCleanup = (wasmFunc: WasmFunction, body: IrBody) => {
       // Cleanup order: simplify folds (and may strand blocks via
       // branch folding), block cleanup removes what it stranded,
       // GVN deduplicates the folded constants, DCE sweeps whatever
@@ -930,6 +907,58 @@ export final class ModuleGenerator {
         }
         throw new Error(message);
       }
+    };
+    for (let wasmFunc in wasm.functions) {
+      let tLowerStart = if (templateStats != null) nowMs() else 0.0;
+      if (verifyOnly) {
+        // Lowering hands the sink its copy, unless the body is lowered
+        // at a stand-in and abandoned (`StandInAbandon`). The bodies are
+        // kept for class flow, an abandoned one as a function with no
+        // body, which the analysis reads as code it cannot see.
+        try {
+          let lowered = lowerFunction(wasm, wasmFunc);
+          // A `gen` or `async` function's body is the state machine the
+          // split made, which is what the rest of the module calls. The
+          // sink received the body from before the split.
+          let isSplit = wasmFunc.isGeneratorRamp || wasmFunc.isGeneratorNext ||
+              wasmFunc.isAsyncRamp || wasmFunc.isAsyncStep || wasmFunc.isAsyncMainWrapper;
+          let handed = if (kept == null || isSplit) null else kept.of(wasmFunc);
+          bodies.push(handed ?? lowered);
+          sinkBodiesAreExact.push(handed != null);
+        } catch (e) {
+          if (e is StandInAbandon) {
+            (sink as LoweredBodySink).leftOut(wasmFunc, e.node, e.reason);
+          } else {
+            throw e;
+          }
+          bodies.push(new IrBody());
+          sinkBodiesAreExact.push(false);
+          abandonedIn[wasmFunc.model.sourcePath] = 'a body abandoned at a stand-in type argument';
+        }
+        continue;
+      }
+      if (verifyHook != null) {
+        // Single-lowering verification build: lower directly with every
+        // clause recorded, deferring check-stripping and cleanup until
+        // `verifyHook.finish()` returns the proved checks.
+        let lowered = lowerFunction(wasm, wasmFunc);
+        bodies.push(lowered);
+        zirLowered += 1;
+        continue;
+      }
+      // Lowering failures throw: a bail is a compiler bug, not a
+      // coverage gap.
+      let body = if (families != null) {
+        lowerWithTemplates(wasm, families, wasmFunc)
+      } else {
+        lowerFunction(wasm, wasmFunc)
+      };
+      let tLowered = if (templateStats != null) nowMs() else 0.0;
+      if (templateStats != null) {
+        templateStats.compare(wasmFunc, body);
+      }
+      let tCleanupStart = if (templateStats != null) nowMs() else 0.0;
+      runPerFunctionCleanup(wasmFunc, body);
       if (templateStats != null) {
         templateStats.record(wasmFunc, tLowered - tLowerStart,
             nowMs() - tCleanupStart, body.instCount());
@@ -938,7 +967,7 @@ export final class ModuleGenerator {
       zirLowered += 1;
     }
     performance.end(tLower);
-    if (sink != null) {
+    if (verifyOnly) {
       // The verifier's compile ends here. A sink that wants class flow
       // gets it over the bodies as lowering made them
       // (docs/design/unit-analysis.md, "The unit analyses").
@@ -962,6 +991,38 @@ export final class ModuleGenerator {
         sink.receiveClassFlow(flow);
       }
       return;
+    }
+    if (verifyHook != null) {
+      let proved = verifyHook.finish();
+      if (proved == null) {
+        this.abortedByVerifier = true;
+        return;
+      }
+      wasm.provedClauses = proved.clauses;
+      wasm.provedCasts = proved.casts;
+      wasm.lowersEveryClause = false;
+      wasm.loweredBodySink = null;
+      wasm.keepSourcesAfterSink = false;
+      // Drop verifier-only clause-only bodies (interface/abstract clause
+      // stubs and per-class invariant bodies) before cleanup and emission.
+      let importFuncCount = wasm.functionImports.length;
+      let keptFuncs = new Array<WasmFunction>();
+      let keptBodies = new Array<IrBody>();
+      for (var i = 0; i < wasm.functions.length; i += 1) {
+        let f = wasm.functions[i];
+        if (f.isClauseOnly) {
+          continue;
+        }
+        f.index = importFuncCount + keptFuncs.length;
+        keptFuncs.push(f);
+        keptBodies.push(bodies[i]);
+      }
+      wasm.functions = keptFuncs;
+      bodies = keptBodies;
+      for (var i = 0; i < wasm.functions.length; i += 1) {
+        stripClauses(bodies[i], this.debugContracts, proved.clauses, proved.casts, scratch);
+        runPerFunctionCleanup(wasm.functions[i], bodies[i]);
+      }
     }
     if (templateStats != null) {
       for (let line in templateStats.report()) {
@@ -1216,6 +1277,13 @@ export final class ModuleGenerator {
         zirHarvestedFunctions += harvested2.functions;
         zirHarvestedGlobals += harvested2.globals;
       }
+    } else if (verifyHook != null) {
+      // At `-O0` in a single-lowering verified build, harvest unreachable
+      // functions/globals (such as `$contractFailed` and `spec`-only helpers)
+      // stranded by `stripClauses`.
+      let harvested = pruneUnreached(wasm, bodies, roots);
+      zirHarvestedFunctions = harvested.functions;
+      zirHarvestedGlobals = harvested.globals;
     }
 
     // Vtable slots no surviving body reads go (ir/deadslots.zena): the

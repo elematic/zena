@@ -18,7 +18,7 @@
 import { HashMap, HashSet } from 'zena:collections';
 import {
   AccessorDeclaration, AsExpression, AssignmentExpression, CallExpression,
-  ClassDeclaration, ContractClause, Expression, Identifier, MemberExpression,
+  ClassDeclaration, ContractClause, ContractMode, Expression, Identifier, MemberExpression,
   MethodDefinition, Node, SetterInfo, ThisExpression, ThrowExpression,
 } from '../../ast.zena';
 import { SemanticModel, accessKeyOf, memberKeyOf } from '../../semantic-model.zena';
@@ -419,6 +419,62 @@ export function lowerActiveMutableInvariants(cx: LoweringContext): void {
     cx.func.model = modelForInvariant(cx, info);
     lowerContractClause(cx, info.clause, -1);
   }
+  cx.func.classType = savedClass;
+  cx.func.declaringType = savedDeclaring;
+  cx.func.model = savedModel;
+  cx.inInvariantCheck = false;
+}
+
+/**
+ * Whether the current method/constructor has any active mutable `#`-private
+ * invariant that runs at runtime (not `spec`, and not `debug` in a non-debug
+ * build).
+ */
+export function hasActiveRuntimeMutableInvariants(cx: LoweringContext): boolean {
+  let invs = cx.activeMutableInvariants;
+  if (invs == null) { return false; }
+  for (let info in invs) {
+    let mode = info.clause.mode;
+    if (mode == ContractMode.Checked ||
+        (mode == ContractMode.Debug && cx.wasm.debugContracts)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Emits only the runtime active mutable `#`-private invariant checks (skipping
+ * `spec` and non-debug `debug` clauses, and not recording into `sources.clauses`).
+ * Used on synthesized throw-wrapper catch edges (`wrapPrivateThrow`) so single-
+ * lowering `build --verify` preserves runtime invariant enforcement on uncaught
+ * private-helper throws without tripping the verifier on the synthetic catch.
+ */
+export function lowerActiveRuntimeMutableInvariants(cx: LoweringContext): void {
+  let invs = cx.activeMutableInvariants;
+  let ct = cx.mutableInvariantsClass;
+  if (invs == null || ct == null || cx.inInvariantCheck || !cx.reachable || cx.thisValue < 0) {
+    return;
+  }
+  let savedClass = cx.func.classType;
+  let savedDeclaring = cx.func.declaringType;
+  let savedModel = cx.func.model;
+  let savedSources = cx.b.body.sources;
+  cx.b.body.sources = null;
+  cx.inInvariantCheck = true;
+  for (let info in invs) {
+    if (!cx.reachable) { break; }
+    let mode = info.clause.mode;
+    if (mode == ContractMode.Spec ||
+        (mode == ContractMode.Debug && !cx.wasm.debugContracts)) {
+      continue;
+    }
+    cx.func.classType = ct;
+    cx.func.declaringType = ct;
+    cx.func.model = modelForInvariant(cx, info);
+    lowerContractClause(cx, info.clause, -1);
+  }
+  cx.b.body.sources = savedSources;
   cx.func.classType = savedClass;
   cx.func.declaringType = savedDeclaring;
   cx.func.model = savedModel;
