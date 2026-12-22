@@ -27,7 +27,8 @@ import {
   eraseTypeParameters, findExtendedWellKnownInterface, findImplementedWellKnownInterface,
   getNonNullableType, substituteTypeParamsInFunctionContext, typeToValTypeWithSub,
 } from '../type-mapping.zena';
-import { IrOp, IrRefField, IrRefFunc, IrRefGlobal, IrRefType } from './ir.zena';
+import { IrOp, IrRefField, IrRefFunc, IrRefGlobal, IrRefOpenMethod, IrRefType } from './ir.zena';
+import { resolveClassMethodIn } from './concretize.zena';
 import { lowerExpr } from './lowering.zena';
 import {
   LoweringContext, StandInAbandon, noValues, oneValue, twoValues, typeParameterNameOf,
@@ -314,38 +315,18 @@ function convertClassToString(cx: LoweringContext, value: i32, ct: ClassType, lo
   }
   let stringableIface = findImplementedWellKnownInterface(cx.wasm, ct, WellKnown.StringableInterface);
   if (stringableIface != null) {
-    // A client's subclass can override `:toString` of an open class: the
-    // call, and the receiver's conversion a direct call makes, are what
-    // another program can lower differently (`IrSources.calls`).
-    let first = cx.callSiteStart(ct, ':toString');
-    let toStringMethod = cx.resolveDevirtualizedMethod(ct, ':toString');
-    if (toStringMethod != null) {
-      let text = callUnaryToString(cx, toStringMethod, value);
-      cx.noteCallSite(first, null, ':toString', toStringMethod, ct, oneValue(value),
-          oneValue(text));
-      return text;
-    }
-    var resolvedOpt: WasmFunction | null = null;
-    var hc: ClassType | null = ct;
-    while (hc != null && resolvedOpt == null) {
-      var hg: ClassType | null = hc;
-      while (hg != null && resolvedOpt == null) {
-        let key = getClassMethodKey(getClassKey(hg), ':toString');
-        if (let (true, m) = cx.wasm.classMethodMap.get(key)) {
-          resolvedOpt = m;
-        }
-        hg = hg.genericSource;
-      }
-      hc = hc.superType;
-    }
+    let resolvedOpt = resolveClassMethodIn(cx.wasm, ct, ':toString');
     let ci = if (let (true, info) = cx.wasm.classInfos.get(getClassKey(ct))) info else null;
-    if (resolvedOpt != null && ci != null && cx.vtableSlotIndex(ci, ':toString') >= 0) {
+    if (resolvedOpt != null && ci != null) {
       let hsig = resolvedOpt.signature;
-      let text = cx.lowerVtableCall(value, ci, ':toString', hsig,
-          oneValue(value), hsig.returns[0]);
-      cx.noteCallSite(first, null, ':toString', resolvedOpt, ct, oneValue(value),
-          oneValue(text));
-      return text;
+      if (hsig.params.length != 1 || hsig.returns.length != 1) {
+        cx.fail('unary method shape');
+      }
+      return cx.b.openMethodCall(
+        cx.b.addRef(new IrRefOpenMethod(ct, ':toString', ':toString', null, null, null)),
+        oneValue(value),
+        hsig.returns[0],
+      );
     }
   }
   if (cx.isStandIn(ct)) {

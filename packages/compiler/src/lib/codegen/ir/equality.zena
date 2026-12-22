@@ -32,7 +32,8 @@ import {
 import {
   ValueEqField, isExistentialRecord, valueEqFields, valueEqKey, valueEqOperand, valueHashKey,
 } from '../value-equality.zena';
-import { IrBody, IrOp, IrRefField, IrRefFunc, IrRefOpenClass } from './ir.zena';
+import { IrBody, IrOp, IrRefField, IrRefFunc, IrRefOpenClass, IrRefOpenMethod } from './ir.zena';
+import { resolveClassMethodIn } from './concretize.zena';
 import { existentialHash, existentialUnderlying } from './existential.zena';
 import { lowerExpr, unboxTuples } from './lowering.zena';
 import {
@@ -623,41 +624,18 @@ function synthFieldHash(cx: LoweringContext, st: WasmStruct, f: WasmField,
     } else {
       null
     };
-    var hashVtInfo: ClassCodegenInfo | null = null;
-    var hashSlotSig: WasmSignature | null = null;
+    var hashOpenCt: ClassType | null = null;
     if (hashFunc == null && fieldStruct.classType != null) {
       let fct = fieldStruct.classType as ClassType;
       if (fct.members.has("hashCode")) {
-        hashFunc = cx.resolveDevirtualizedMethod(fct, "hashCode");
-        if (hashFunc == null) {
-          // Overridden in some subclass: dispatch through the
-          // field class's vtable, like any virtual method call.
-          var resolvedOpt: WasmFunction | null = null;
-          var hc: ClassType | null = fct;
-          while (hc != null && resolvedOpt == null) {
-            var hg: ClassType | null = hc;
-            while (hg != null && resolvedOpt == null) {
-              let key = getClassMethodKey(getClassKey(hg), 'hashCode');
-              if (let (true, m) = cx.wasm.classMethodMap.get(key)) {
-                resolvedOpt = m;
-              }
-              hg = hg.genericSource;
-            }
-            hc = hc.superType;
-          }
-          let infoOpt2 = if (let (true, info) = cx.wasm.classInfos.get(getClassKey(fct))) info else null;
-          if (resolvedOpt == null || infoOpt2 == null) {
-            bail(cx, 'case hash field dispatch');
-          }
-          if (cx.vtableSlotIndex(infoOpt2, 'hashCode') < 0) {
-            bail(cx, 'case hash field dispatch');
-          }
-          hashVtInfo = infoOpt2;
-          hashSlotSig = resolvedOpt.signature;
+        let resolvedOpt = resolveClassMethodIn(cx.wasm, fct, 'hashCode');
+        if (resolvedOpt == null) {
+          bail(cx, 'case hash field dispatch');
         }
+        hashOpenCt = fct;
       }
     }
-    if (hashFunc != null || hashSlotSig != null) {
+    if (hashFunc != null || hashOpenCt != null) {
       let fieldRef = cx.b.addRef(new IrRefField(st, f.name as String));
       let v = cx.b.emit(IrOp.struct_get, ft, selfC, fieldRef);
       // Null-safe: null hashes to 0.
@@ -673,10 +651,13 @@ function synthFieldHash(cx: LoweringContext, st: WasmStruct, f: WasmField,
       cx.b.br(mergeB, oneValue(zero));
 
       cx.b.switchTo(callB);
-      let called = if (hashSlotSig != null) {
+      let called = if (hashOpenCt != null) {
         let nonNullV = cx.stripNonNull(v);
-        cx.lowerVtableCall(nonNullV, hashVtInfo as ClassCodegenInfo,
-            'hashCode', hashSlotSig, oneValue(nonNullV), hashSlotSig.returns[0])
+        cx.b.openMethodCall(
+          cx.b.addRef(new IrRefOpenMethod(hashOpenCt, 'hashCode', 'hashCode', null, null, null)),
+          oneValue(nonNullV),
+          i32vt,
+        )
       } else {
         callUnary(cx, hashFunc as WasmFunction, v)
       };
@@ -1802,36 +1783,7 @@ function hashClassValue(cx: LoweringContext, ctV: ClassType, v: i32): i32 {
   if (isNullableRef(vv)) {
     bail(cx, 'nullable hash operand');
   }
-  // A client's subclass can override `hashCode` of an open class: the
-  // call, and the receiver's conversion before it, are what another
-  // program can lower differently (`IrSources.calls`).
-  let first = cx.callSiteStart(ctV, 'hashCode');
-  let hashMethod = cx.resolveDevirtualizedMethod(ctV, "hashCode");
-  if (hashMethod != null) {
-    let direct = callUnary(cx, hashMethod, v);
-    cx.noteCallSite(first, null, 'hashCode', hashMethod, ctV, oneValue(v), oneValue(direct));
-    return direct;
-  }
-  if (cx.b.recorder != null) {
-    // The dispatch below finds its slot's signature by its own walk of
-    // the class chain, which template mode does not record.
-    throw new TemplateAbandon('overridden hashCode');
-  }
-  // Overridden hashCode: dispatch through the vtable, like the
-  // case-class hash synthesizer does for its fields.
-  var resolvedOpt: WasmFunction | null = null;
-  var hc: ClassType | null = ctV;
-  while (hc != null && resolvedOpt == null) {
-    var hg: ClassType | null = hc;
-    while (hg != null && resolvedOpt == null) {
-      let key = getClassMethodKey(getClassKey(hg), 'hashCode');
-      if (let (true, m) = cx.wasm.classMethodMap.get(key)) {
-        resolvedOpt = m;
-      }
-      hg = hg.genericSource;
-    }
-    hc = hc.superType;
-  }
+  let resolvedOpt = resolveClassMethodIn(cx.wasm, ctV, 'hashCode');
   let ci = if (let (true, info) = cx.wasm.classInfos.get(getClassKey(ctV))) info else null;
   if (resolvedOpt == null || ci == null) {
     if (cx.isStandIn(ctV)) {
@@ -1842,13 +1794,13 @@ function hashClassValue(cx: LoweringContext, ctV: ClassType, v: i32): i32 {
     }
     bail(cx, 'hash operand type');
   }
-  if (cx.vtableSlotIndex(ci, 'hashCode') < 0) {
-    bail(cx, 'hash operand type');
-  }
   let hsig = resolvedOpt.signature;
-  let recv = cx.conformReceiver(v, hsig.params[0], 'hash receiver type');
-  let dispatched = cx.lowerVtableCall(recv, ci, 'hashCode', hsig,
-      oneValue(recv), hsig.returns[0]);
-  cx.noteCallSite(first, null, 'hashCode', resolvedOpt, ctV, oneValue(v), oneValue(dispatched));
-  return dispatched;
+  if (hsig.params.length != 1 || hsig.returns.length != 1) {
+    bail(cx, 'unary method shape');
+  }
+  return cx.b.openMethodCall(
+    cx.b.addRef(new IrRefOpenMethod(ctV, 'hashCode', 'hashCode', null, null, null)),
+    oneValue(v),
+    hsig.returns[0],
+  );
 }

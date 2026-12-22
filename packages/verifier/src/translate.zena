@@ -56,7 +56,8 @@ import {
   IrOp,
   IrRefFunc,
   IrRefType,
-  isIrTerminator
+  isIrTerminator,
+  openMethodCallSite,
 } from 'compiler/codegen/ir/ir';
 import {
   ValType,
@@ -1172,7 +1173,7 @@ function returnsPlainly(body: IrBody): boolean {
   for (let block in body.blocks) {
     for (let inst in block.insts) {
       let op = body.op(inst);
-      if (op == IrOp.ret_call || op == IrOp.ret_call_ref) {
+      if (op == IrOp.ret_call || op == IrOp.ret_call_ref || op == IrOp.open_ret_method_call) {
         return false;
       }
     }
@@ -2207,6 +2208,17 @@ final class Translator {
         this.#recordReads[read.last] = read;
       }
     }
+    for (let block in body.blocks) {
+      for (let inst in block.insts) {
+        let op = body.op(inst);
+        if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
+          let call = openMethodCallSite(body, inst);
+          if (call != null) {
+            this.#openCalls[inst] = call;
+          }
+        }
+      }
+    }
     for (let block in this.#orderBlocks()) {
       this.#block = block;
       this.#translateBlock(block);
@@ -2920,6 +2932,22 @@ final class Translator {
     }
     // The clauses read at a call that dispatches name fields too.
     let sources = body.sources;
+    if (withCallees) {
+      for (let block in body.blocks) {
+        for (let inst in block.insts) {
+          let op = body.op(inst);
+          if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
+            let site = openMethodCallSite(body, inst);
+            if (site != null) {
+              let calleeBody = this.#bodyWithClauses(this.#openCallee(site));
+              if (calleeBody != null) {
+                this.#collectState(calleeBody, false, reading?.ofClauses(inst));
+              }
+            }
+          }
+        }
+      }
+    }
     if (withCallees && sources != null) {
       for (let site in sources.calls) {
         let calleeBody = this.#bodyWithClauses(this.#openCallee(site));

@@ -22,7 +22,7 @@ import {
   AsExpression, ContractClause, ContractKind, ContractMode, FunctionExpression,
   MethodDefinition, MethodSignature, Node, NodeId, SourceLocation,
 } from 'compiler/ast';
-import {IrBody, IrClauseCheck, IrOp, LoweredBodySink} from 'compiler/codegen/ir/ir';
+import {IrBody, IrClauseCheck, IrOp, IrRefOpenMethod, LoweredBodySink} from 'compiler/codegen/ir/ir';
 import {ClassInvariantSummaries, FunctionEffects, ValueAnalysis, ValueVerdict} from 'compiler/codegen/ir/value-analysis';
 import {ValTypeRefNull} from 'compiler/codegen/wasm';
 import {WasmFunction, WasmStruct} from 'compiler/codegen/wasm-module';
@@ -1513,14 +1513,22 @@ export final class Verifier implements LoweredBodySink {
       }
     }
     let targetSet = if (isSpecOnly) funcsWithSpecRequires else funcsWithRequires;
-    if (targetSet.size > 0) {
-      for (let block in body.blocks) {
-        for (let inst in block.insts) {
-          if (body.op(inst) == IrOp.call) {
-            let target = calleeIn(body, inst);
-            if (target != null && targetSet.has(target)) {
+    for (let block in body.blocks) {
+      for (let inst in block.insts) {
+        let op = body.op(inst);
+        if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
+          if (!isSpecOnly) {
+            return true;
+          }
+          if (let IrRefOpenMethod {declaration} = body.refTable[body.b[inst]]) {
+            if (declaration != null && hasSpecRequiresOnNode(declaration)) {
               return true;
             }
+          }
+        } else if (op == IrOp.call && targetSet.size > 0) {
+          let target = calleeIn(body, inst);
+          if (target != null && targetSet.has(target)) {
+            return true;
           }
         }
       }
@@ -1588,7 +1596,8 @@ export final class Verifier implements LoweredBodySink {
       return false;
     }
     // Count expected checks: every own non-fact non-requires clause, plus
-    // every direct call to a callee with `requires`.
+    // every direct call to a callee with `requires`. Bail if any surviving
+    // `open_method_call` exists (handled by the full translator).
     var expected = 0;
     for (let rec in sources.clauses) {
       if (!rec.isFact && rec.clause.kind != ContractKind.Requires) {
@@ -1597,7 +1606,11 @@ export final class Verifier implements LoweredBodySink {
     }
     for (let block in body.blocks) {
       for (let inst in block.insts) {
-        if (body.op(inst) == IrOp.call) {
+        let op = body.op(inst);
+        if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
+          return false;
+        }
+        if (op == IrOp.call) {
           let target = calleeIn(body, inst);
           if (target != null && funcsWithRequires.has(target)) {
             let cSources = this.#bodies[target].sources;

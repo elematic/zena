@@ -38,7 +38,7 @@ import {
 import {
   IrBody, IrBlock, IrOp, IrRef, IrRefFunc, IrRefGlobal, IrRefTag, IrRefType,
   IrRefField, IrRefClassInterface, IrRefStringLit, IrRefOpenClass,
-  IrRefOpenTypeTest, irOpName,
+  IrRefOpenTypeTest, IrRefOpenMember, IrRefOpenMethod, irOpName,
 } from './ir.zena';
 import { valTypesStrictlyEqual } from './builder.zena';
 import { hasAnyDeclaredInvariants } from './invariants.zena';
@@ -54,17 +54,13 @@ import {
 
 /**
  * The decisions lowering makes from a specialization that template mode
- * records: three queries about the specialization's place in the module
- * (its subclasses' overrides, its vtable), whether a cast's operand
- * already conforms to its target, and whether `==` on a class is
- * identity.
+ * records: whether a cast's operand already conforms to its target.
+ * Whole-program hierarchy decisions (`open_eq`, `open_type_test`,
+ * `open_type_cast`, `open_member_get`, `open_member_set`, `open_method_call`)
+ * are deferred to `runConcretize` and need no template guards.
  */
 export enum GuardKind {
-  AccessorOverridden,
-  MemberProvided,
-  VTableSlot,
   Conforms,
-  MethodOwner,
 }
 
 /** One decision's arguments and the answer it got. */
@@ -87,25 +83,12 @@ export final class Guard {
 export final class TemplateRecorder {
   guards = new GrowableArray<Guard>();
 
-  note(kind: GuardKind, info: ClassCodegenInfo, name: String, field: String,
-      answer: i32): void {
-    let ct = info.structType.classType;
-    let key = if (ct != null) getClassKey(ct) as String else '';
-    this.guards.push(new Guard(kind, key, name, field, answer));
-  }
-
   /** Records whether `have` conforms to `want` (`refConformsTo`). */
   noteConforms(have: ValType, want: ValType, answer: boolean): void {
     let g = new Guard(GuardKind.Conforms, '', '', '', if (answer) 1 else 0);
     g.have = have;
     g.want = want;
     this.guards.push(g);
-  }
-
-  /** Records which class's `methName` serves `ct` (`methodOwnerIn`). */
-  noteMethodOwner(ct: ClassType, methName: String, owner: String): void {
-    this.guards.push(new Guard(GuardKind.MethodOwner,
-        getClassKey(ct) as String, methName, owner, 1));
   }
 }
 
@@ -260,6 +243,8 @@ sealed class RefRecipe {
   case RPair(classStruct: WasmRecipe, ifaceStruct: WasmRecipe)
   case ROpenClass(classKey: KeyPattern)
   case ROpenTypeTest(ifaceKey: KeyPattern, isCast: boolean, nullable: boolean)
+  case ROpenMember(classKey: KeyPattern, key: String, takes: boolean)
+  case ROpenMethod(classKey: KeyPattern, key: String, slotName: KeyPattern, access: Node | null)
 }
 
 /** A guard whose keys are patterns, and the answer every member must get. */
@@ -489,6 +474,14 @@ function sameRef(x: IrRef, y: IrRef): boolean {
         y.isCast == a.isCast &&
         y.nullable == a.nullable &&
         getInterfaceKey(y.interfaceType) == getInterfaceKey(a.interfaceType)
+    case IrRefOpenMember as a: y is IrRefOpenMember &&
+        y.key == a.key &&
+        y.takes == a.takes &&
+        getClassKey(y.classType) == getClassKey(a.classType)
+    case IrRefOpenMethod as a: y is IrRefOpenMethod &&
+        y.key == a.key &&
+        y.slotName == a.slotName &&
+        getClassKey(y.classType) == getClassKey(a.classType)
   };
 }
 
@@ -1217,6 +1210,30 @@ final class Learner {
       let ik = this.#pattern(k1, k2);
       return if (ik == null) null else new ROpenTypeTest(ik, r1.isCast, r1.nullable);
     }
+    if (r1 is IrRefOpenMember && r2 is IrRefOpenMember) {
+      if (r1.key != r2.key || r1.takes != r2.takes) {
+        this.why = 'open member flags differ';
+        return null;
+      }
+      let k1 = getClassKey(r1.classType) as String;
+      let k2 = getClassKey(r2.classType) as String;
+      let ck = this.#pattern(k1, k2);
+      return if (ck == null) null else new ROpenMember(ck, r1.key, r1.takes);
+    }
+    if (r1 is IrRefOpenMethod && r2 is IrRefOpenMethod) {
+      if (r1.key != r2.key) {
+        this.why = 'open method keys differ';
+        return null;
+      }
+      let k1 = getClassKey(r1.classType) as String;
+      let k2 = getClassKey(r2.classType) as String;
+      let ck = this.#pattern(k1, k2);
+      if (ck == null) {
+        return null;
+      }
+      let sp = this.#pattern(r1.slotName, r2.slotName);
+      return if (sp == null) null else new ROpenMethod(ck, r1.key, sp, r1.access);
+    }
     this.why = 'refs differ';
     return null;
   }
@@ -1436,6 +1453,24 @@ final class Resolver {
         }
         null
       }
+      case ROpenMember as m: {
+        let info = this.#classInfo(m.classKey);
+        if (info == null) {
+          return null;
+        }
+        let ct = info.structType.classType;
+        if (ct == null) null else new IrRefOpenMember(ct, m.key, m.takes) as IrRef
+      }
+      case ROpenMethod as m: {
+        let info = this.#classInfo(m.classKey);
+        if (info == null) {
+          return null;
+        }
+        let ct = info.structType.classType;
+        if (ct == null) null else new IrRefOpenMethod(
+          ct, m.key, m.slotName.apply(this.args), m.access, null, null,
+        ) as IrRef
+      }
     };
   }
 
@@ -1454,28 +1489,7 @@ final class Resolver {
       let conforms = refConformsTo(have as ValType, want as ValType);
       return (if (conforms) 1 else 0) == g.answer;
     }
-    let info = this.#classInfo(g.classKey);
-    if (info == null) {
-      return false;
-    }
-    let ci = info as ClassCodegenInfo;
-    if (g.kind == GuardKind.MethodOwner) {
-      let ct = ci.structType.classType;
-      return ct != null &&
-          methodOwnerIn(this.families.wasm, ct as ClassType, g.name.apply(this.args)) ==
-              g.field.apply(this.args);
-    }
-    let name = g.name.apply(this.args);
-    var answer = 0;
-    if (g.kind == GuardKind.AccessorOverridden) {
-      answer = if (accessorOverriddenIn(this.families.wasm, ci, name,
-          g.field.apply(this.args))) 1 else 0;
-    } else if (g.kind == GuardKind.MemberProvided) {
-      answer = if (memberProvidedIn(this.families.wasm, ci, name)) 1 else 0;
-    } else {
-      answer = vtableSlotIn(ci, name);
-    }
-    return answer == g.answer;
+    return false;
   }
 }
 
@@ -1547,27 +1561,6 @@ export function refConformsTo(have: ValType, want: ValType): boolean {
     return false;
   }
   return isValSubtype(have, want);
-}
-
-/**
- * The key of the class whose `methName` serves `ct`: `ct`, one of its
- * generic sources, or a superclass, nearest first; '' when none has
- * one registered.
- */
-export function methodOwnerIn(wasm: WasmModule, ct: ClassType, methName: String): String {
-  var c: ClassType | null = ct;
-  while (c != null) {
-    var g: ClassType | null = c;
-    while (g != null) {
-      let key = getClassKey(g as ClassType);
-      if (wasm.classMethodMap.has(new ClassMethodKey(key, methName))) {
-        return key as String;
-      }
-      g = (g as ClassType).genericSource;
-    }
-    c = (c as ClassType).superType;
-  }
-  return '';
 }
 
 /** The index of `slotName` in the class's vtable struct, or -1. */

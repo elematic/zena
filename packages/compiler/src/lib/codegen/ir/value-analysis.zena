@@ -614,7 +614,8 @@ function blocksThatReturn(body: IrBody) {
       if (op == IrOp.ret
         || op == IrOp.ret_multi
         || op == IrOp.ret_call
-        || op == IrOp.ret_call_ref) {
+        || op == IrOp.ret_call_ref
+        || op == IrOp.open_ret_method_call) {
         returns[0] = true;
       }
     }
@@ -635,7 +636,8 @@ function blocksThatReturn(body: IrBody) {
     if (op == IrOp.ret
       || op == IrOp.ret_multi
       || op == IrOp.ret_call
-      || op == IrOp.ret_call_ref) {
+      || op == IrOp.ret_call_ref
+      || op == IrOp.open_ret_method_call) {
       returns[b] = true;
       work.push(b);
     }
@@ -926,8 +928,13 @@ final class OpenSites {
     let count = body.instCount();
     for (var inst = 0; inst < count; inst += 1) {
       let op = body.op(inst);
-      if (op == IrOp.open_eq || op == IrOp.open_type_test || op == IrOp.open_type_cast) {
+      if (op == IrOp.open_eq || op == IrOp.open_type_test || op == IrOp.open_type_cast ||
+          op == IrOp.open_member_get) {
         this.kinds[inst] = OpenSiteKind.Read;
+      } else if (op == IrOp.open_member_set) {
+        this.kinds[inst] = OpenSiteKind.Write;
+      } else if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
+        this.kinds[inst] = OpenSiteKind.Call;
       }
     }
   }
@@ -1141,7 +1148,8 @@ function getterRead(body: IrBody): i32 {
       read = val;
     } else if (lastOp == IrOp.ret_multi
       || lastOp == IrOp.ret_call
-      || lastOp == IrOp.ret_call_ref) {
+      || lastOp == IrOp.ret_call_ref
+      || lastOp == IrOp.open_ret_method_call) {
       return -1;
     }
   }

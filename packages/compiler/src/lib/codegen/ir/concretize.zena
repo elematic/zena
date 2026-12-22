@@ -1,34 +1,115 @@
 /**
  * Open ZIR concretization pass (docs/design/open-zir.md, Stage 2):
  * expands whole-program hierarchy-dependent open instructions (`open_eq`,
- * `open_type_test`, `open_type_cast`) into concrete WasmGC ZIR using the
- * module's RTA tables.
+ * `open_type_test`, `open_type_cast`, `open_member_get`, `open_member_set`,
+ * `open_method_call`) into concrete WasmGC ZIR using the module's RTA tables.
  *
  * - In ordinary builds and closed-world program compiles (`openWorld == null`),
  *   every open op is concretized; `verifyIr` rejects any surviving open op.
  * - In open-world library compiles (`openWorld != null`), operations on closed
- *   classes and interfaces are concretized while genuinely open operations
- *   remain as `open_*` instructions for `packages/verifier`, `value-analysis`,
- *   and `propagate` to read directly.
+ *   classes, members, methods, and interfaces are concretized while genuinely
+ *   open operations remain as `open_*` instructions for `packages/verifier`,
+ *   `value-analysis`, and `propagate` to read directly.
  */
 import { HashMap } from 'zena:collections';
 import { growable } from 'zena:core';
-import { getInterfaceKey } from '../codegen-utils.zena';
+import { getClassKey, getClassMethodKey, getInterfaceKey } from '../codegen-utils.zena';
 import { OpenWorld } from '../open-world.zena';
+import { ClassType, FieldInfo } from '../../types.zena';
 import { ValType, ValTypeI32, ValTypeRef } from '../wasm.zena';
-import { WasmFunction, WasmModule } from '../wasm-module.zena';
+import { ClassCodegenInfo, WasmFunction, WasmModule } from '../wasm-module.zena';
 import { IrBuilder } from './builder.zena';
 import { concretizeClassEquality } from './equality.zena';
 import {
-  IrBody, IrClauseCheck, IrOp, IrRefOpenClass, IrRefOpenTypeTest,
-  isIrTerminator, isOpenOp,
+  IrBody, IrCallSite, IrClauseCheck, IrOp, IrRefField, IrRefFunc,
+  IrRefOpenClass, IrRefOpenMember, IrRefOpenMethod, IrRefOpenTypeTest,
+  isOpenOp,
 } from './ir.zena';
 import { LoweringContext } from './lowering-context.zena';
+import { accessorOverriddenIn, memberProvidedIn, vtableSlotIn } from './template.zena';
+
+/**
+ * Resolves `slotName` on `ct` by walking `ct` up its `superType` chain
+ * (checking each class's `genericSource` chain for shared template methods).
+ */
+export function resolveClassMethodIn(
+  wasm: WasmModule,
+  ct: ClassType,
+  slotName: String,
+): WasmFunction | null {
+  var currClass: ClassType | null = ct;
+  while (currClass != null) {
+    var g: ClassType | null = currClass;
+    while (g != null) {
+      let key = getClassMethodKey(getClassKey(g), slotName);
+      if (let (true, m) = wasm.classMethodMap.get(key)) {
+        return m;
+      }
+      g = g.genericSource;
+    }
+    currClass = currClass.superType;
+  }
+  return null;
+}
+
+/** The field `f` reads or writes when it is a synthesized accessor for `slot`, or null. */
+export function synthesizedAccessorField(f: WasmFunction, slot: String): String | null {
+  let isGetter = slot.startsWith('get#');
+  if (f.node != null || (!isGetter && !slot.startsWith('set#'))) {
+    return null;
+  }
+  let st = if (isGetter) f.getterStruct else f.setterStruct;
+  let idx = if (isGetter) f.getterFieldIndex else f.setterFieldIndex;
+  if (st == null || idx < 0 || idx >= st.fields.length) {
+    return null;
+  }
+  return st.fields[idx].name;
+}
+
+/**
+ * True when a class between `ct` and the property's field-declaring class
+ * redefines `accessorName` (`get#<prop>` or `set#<prop>`), making direct
+ * physical field access unsound.
+ */
+export function accessorRedefinedIn(
+  wasm: WasmModule,
+  ct: ClassType,
+  propName: String,
+  accessorName: String,
+): boolean {
+  var fieldDeclaringClass = ct;
+  var curr: ClassType | null = ct;
+  while (curr != null) {
+    let c = curr;
+    if (c.members.has(propName) && c.members[propName] is FieldInfo) {
+      fieldDeclaringClass = c;
+    }
+    curr = c.superType;
+  }
+  let defKey = getClassMethodKey(getClassKey(fieldDeclaringClass), accessorName);
+  let defaultAccessor = if (let (true, d) = wasm.classMethodMap.get(defKey)) d else null;
+  var resolved: WasmFunction | null = null;
+  var currClass: ClassType | null = ct;
+  while (currClass != null && resolved == null) {
+    let key = getClassMethodKey(getClassKey(currClass), accessorName);
+    if (let (true, r) = wasm.classMethodMap.get(key)) {
+      resolved = r;
+    }
+    currClass = currClass.superType;
+  }
+  if (resolved == null || defaultAccessor == null || resolved == defaultAccessor) {
+    return false;
+  }
+  let resolvedSynth = synthesizedAccessorField(resolved, accessorName);
+  let defaultSynth = synthesizedAccessorField(defaultAccessor, accessorName);
+  return !(resolvedSynth != null && defaultSynth != null && resolvedSynth == defaultSynth);
+}
 
 /**
  * Concretizes open ZIR ops in `body`. When `openWorld` is non-null, leaves
- * operations on open classes and open interfaces intact for library-level
- * analysis; otherwise concretizes every open op in `body`.
+ * operations on open classes, open members, open methods, and open interfaces
+ * intact for library-level analysis (populating method resolution metadata on
+ * surviving `open_method_call` ops); otherwise concretizes every open op.
  *
  * Returns the number of open ops concretized.
  */
@@ -60,14 +141,19 @@ export function runConcretize(
     while (pos < body.blocks[bi].insts.length) {
       let openInst = body.blocks[bi].insts[pos];
       let op = body.op(openInst);
-      if (!isOpenOp(op) || !shouldConcretize(body, openInst, op, openWorld)) {
+      if (!isOpenOp(op)) {
+        pos += 1;
+        continue;
+      }
+      if (!shouldConcretize(body, openInst, op, openWorld)) {
+        populateKeptOpenOp(wasm, body, openInst, op);
         pos += 1;
         continue;
       }
       count += 1;
-      let expandedInSameBlock = expandOpenInst(wasm, func, body, bi, pos, openInst, op, repl);
-      if (expandedInSameBlock) {
-        pos += 1;
+      let nextPos = expandOpenInst(wasm, func, body, bi, pos, openInst, op, repl);
+      if (nextPos >= 0) {
+        pos = nextPos;
       } else {
         // The suffix of block `bi` after `pos` moved to `expExit`, which is
         // visited later by the outer `bi` loop.
@@ -99,7 +185,40 @@ function shouldConcretize(
   if ((op == IrOp.open_type_test || op == IrOp.open_type_cast) && ref is IrRefOpenTypeTest) {
     return !openWorld.isOpenInterface(ref.interfaceType);
   }
+  if (op == IrOp.open_member_get && ref is IrRefOpenMember) {
+    return !openWorld.isOpenMember(ref.classType, ref.key, false);
+  }
+  if (op == IrOp.open_member_set && ref is IrRefOpenMember) {
+    return !openWorld.isOpenMember(ref.classType, ref.key, true);
+  }
+  if ((op == IrOp.open_method_call || op == IrOp.open_ret_method_call) && ref is IrRefOpenMethod) {
+    return !openWorld.isOpenMethod(ref.classType, ref.key);
+  }
   return true;
+}
+
+/**
+ * Populates static resolution metadata on an open op kept for the verifier
+ * in an open-world library compile.
+ */
+function populateKeptOpenOp(wasm: WasmModule, body: IrBody, inst: i32, op: IrOp): void {
+  if (op != IrOp.open_method_call && op != IrOp.open_ret_method_call) {
+    return;
+  }
+  let r = body.refTable[body.b[inst]];
+  if (!(r is IrRefOpenMethod) || r.method != null) {
+    return;
+  }
+  let method = resolveClassMethodIn(wasm, r.classType, r.slotName);
+  if (method == null) {
+    return;
+  }
+  let decl = method.node ?? wasm.classMemberDeclaration(r.classType, r.key);
+  let newIdx = body.refTable.length;
+  body.refTable.push(new IrRefOpenMethod(
+    r.classType, r.key, r.slotName, r.access, method, decl,
+  ));
+  body.b[inst] = newIdx;
 }
 
 function resolveRepl(v: i32, repl: HashMap<i32, i32>) {
@@ -112,9 +231,9 @@ function resolveRepl(v: i32, repl: HashMap<i32, i32>) {
 }
 
 /**
- * Expands `openInst` at `(bi, pos)` inside `body`. Returns true when the
- * expansion stayed within block `bi` (so scanning of `bi` continues at
- * `pos + 1`), or false when `bi`'s suffix moved to a new exit block.
+ * Expands `openInst` at `(bi, pos)` inside `body`. Returns the next scan
+ * index in block `bi` when the expansion stayed in `bi`, or -1 when `bi`'s
+ * suffix moved to a new exit block.
  */
 function expandOpenInst(
   wasm: WasmModule,
@@ -125,7 +244,7 @@ function expandOpenInst(
   openInst: i32,
   op: IrOp,
   repl: HashMap<i32, i32>,
-): boolean {
+): i32 {
   let sources = body.sources;
   let openNode = if (sources != null && openInst < sources.nodes.length) {
     sources.nodes[openInst]
@@ -178,6 +297,9 @@ function expandOpenInst(
   let cx = new LoweringContext(b, wasm, func);
 
   var resultVal = -1;
+  var isMultiCall = false;
+  var consumedSuffix = 0;
+
   if (op == IrOp.open_eq) {
     let ct = (openRef as IrRefOpenClass).classType;
     let left = resolveRepl(body.extra[openA], repl);
@@ -224,6 +346,99 @@ function expandOpenInst(
     } else {
       resultVal = b.emit(IrOp.ref_cast, want, value, b.internType(want));
     }
+  } else if (op == IrOp.open_member_get) {
+    let ref = openRef as IrRefOpenMember;
+    let receiver = resolveRepl(openA, repl);
+    resultVal = concretizeMemberGet(cx, wasm, receiver, ref.classType, ref.key, ref.takes);
+  } else if (op == IrOp.open_member_set) {
+    let ref = openRef as IrRefOpenMember;
+    let receiver = resolveRepl(body.extra[openA], repl);
+    let value = resolveRepl(body.extra[openA + 1], repl);
+    resultVal = concretizeMemberSet(cx, wasm, receiver, value, ref.classType, ref.key);
+  } else if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
+    let ref = openRef as IrRefOpenMethod;
+    let isTail = op == IrOp.open_ret_method_call;
+    let argc = body.extra[openA];
+    let origArgs = new Array<i32>(argc);
+    for (var i = 0; i < argc; i += 1) {
+      origArgs.push(resolveRepl(body.extra[openA + 1 + i], repl));
+    }
+    let classInfo = if (let (true, info) = wasm.classInfos.get(getClassKey(ref.classType))) {
+      info
+    } else {
+      null
+    };
+    let method = resolveClassMethodIn(wasm, ref.classType, ref.slotName);
+    if (classInfo == null || method == null) {
+      cx.fail(`open_method_call: method '${ref.slotName}' not found on ${ref.classType.name}`);
+    }
+    let sig = method.signature;
+    isMultiCall = !isTail && sig.returns.length > 1;
+    let isVirtual = memberProvidedIn(wasm, classInfo, ref.slotName);
+    let callArgs = new Array<i32>(argc);
+    if (argc > 0) {
+      callArgs.push(cx.conformReceiver(origArgs[0], sig.params[0], 'method receiver type'));
+      for (var i = 1; i < argc; i += 1) {
+        callArgs.push(origArgs[i]);
+      }
+    }
+    if (isVirtual) {
+      if (vtableSlotIn(classInfo, ref.slotName) < 0) {
+        cx.fail(`overridden method '${ref.slotName}' without vtable slot`);
+      }
+      if (isTail) {
+        let slot = cx.vtableSlotCallee(callArgs[0], classInfo, ref.slotName, sig);
+        resultVal = b.retCallRef(slot, callArgs);
+        if (sources != null) {
+          let decl = method.node ?? wasm.classMemberDeclaration(ref.classType, ref.key);
+          sources.calls.push(new IrCallSite(
+            ref.access ?? openNode, ref.key, method, decl, ref.classType,
+            origArgs, new Array<i32>(), firstNewInst, body.opcode.length - 1,
+          ));
+        }
+      } else if (isMultiCall) {
+        let slot = cx.vtableSlotCallee(callArgs[0], classInfo, ref.slotName, sig);
+        if (sources != null) {
+          let newProjs = b.callRefMulti(slot, callArgs, sig.returns);
+          // Replace the existing `mv_get` projections at the start of `suffix`.
+          while (consumedSuffix < suffix.length && consumedSuffix < newProjs.length &&
+                 body.op(suffix[consumedSuffix]) == IrOp.mv_get &&
+                 body.a[suffix[consumedSuffix]] == openInst) {
+            let oldProj = suffix[consumedSuffix];
+            repl[oldProj] = newProjs[consumedSuffix];
+            body.opcode[oldProj] = IrOp.nop as i32;
+            body.typeId[oldProj] = -1;
+            body.a[oldProj] = -1;
+            body.b[oldProj] = -1;
+            consumedSuffix += 1;
+          }
+          let decl = method.node ?? wasm.classMemberDeclaration(ref.classType, ref.key);
+          sources.calls.push(new IrCallSite(
+            ref.access ?? openNode, ref.key, method, decl, ref.classType,
+            origArgs, newProjs, firstNewInst, body.opcode.length - 1,
+          ));
+          resultVal = -1;
+        } else {
+          resultVal = b.callRef(slot, callArgs, null);
+        }
+      } else {
+        let retVt = if (sig.returns.length == 1) sig.returns[0] else null;
+        resultVal = cx.lowerVtableCall(callArgs[0], classInfo, ref.slotName, sig, callArgs, retVt);
+        if (sources != null) {
+          let results = if (retVt != null) growable<i32>([resultVal]) else new Array<i32>();
+          let decl = method.node ?? wasm.classMemberDeclaration(ref.classType, ref.key);
+          sources.calls.push(new IrCallSite(
+            ref.access ?? openNode, ref.key, method, decl, ref.classType,
+            origArgs, results, firstNewInst, body.opcode.length - 1,
+          ));
+        }
+      }
+    } else if (isTail) {
+      resultVal = b.retCall(b.addRef(new IrRefFunc(method)), callArgs);
+    } else {
+      let retVt = if (sig.returns.length == 1) sig.returns[0] else null;
+      resultVal = b.callFunc(b.addRef(new IrRefFunc(method)), callArgs, retVt);
+    }
   }
 
   let expExit = b.currentBlock();
@@ -233,8 +448,9 @@ function expandOpenInst(
   // one instruction in block `bi` and returned that instruction, fold it back
   // into `openInst` so `openInst` keeps its exact SSA id and zero uses need
   // rewriting.
-  if (expExit == bi && lastNewInst == firstNewInst && resultVal == firstNewInst &&
-      blk.insts.length == targetLen + 1 && blk.insts[targetLen] == firstNewInst) {
+  if (expExit == bi && consumedSuffix == 0 && lastNewInst == firstNewInst &&
+      resultVal == firstNewInst && blk.insts.length == targetLen + 1 &&
+      blk.insts[targetLen] == firstNewInst) {
     body.opcode[openInst] = body.opcode[firstNewInst];
     body.typeId[openInst] = body.typeId[firstNewInst];
     body.a[openInst] = body.a[firstNewInst];
@@ -254,7 +470,7 @@ function expandOpenInst(
     for (let inst in suffix) {
       blk.insts.push(inst);
     }
-    return true;
+    return if (isOpenOp(body.op(openInst))) pos else pos + 1;
   }
 
   // Record expanded instruction ids for any enclosing clause check.
@@ -273,35 +489,149 @@ function expandOpenInst(
 
   let exitBlock = body.blocks[expExit];
   let exitPrefixLen = exitBlock.insts.length;
-  for (let inst in suffix) {
+  var idx = consumedSuffix;
+  while (idx < suffix.length) {
+    let inst = suffix[idx];
     exitBlock.insts.push(inst);
     body.instBlock[inst] = expExit;
+    idx += 1;
   }
 
-  repl[openInst] = resultVal;
+  if (resultVal >= 0 && (openResVt != null || isMultiCall)) {
+    repl[openInst] = resultVal;
+  }
 
   // Update `IrSources` block/position metadata for any clause or `old(e)`
   // recorded after `pos` in block `bi`.
   if (sources != null) {
+    let suffixBase = pos + 1 + consumedSuffix;
     for (let rec in sources.clauses) {
-      if (rec.entryBlock == bi && rec.entryPos > pos) {
+      if (rec.entryBlock == bi && rec.entryPos >= suffixBase) {
         rec.entryBlock = expExit;
-        rec.entryPos = exitPrefixLen + (rec.entryPos - (pos + 1));
+        rec.entryPos = exitPrefixLen + (rec.entryPos - suffixBase);
       }
     }
     for (let old in sources.olds) {
-      if (old.startBlock == bi && old.startPos > pos) {
+      if (old.startBlock == bi && old.startPos >= suffixBase) {
         old.startBlock = expExit;
-        old.startPos = exitPrefixLen + (old.startPos - (pos + 1));
+        old.startPos = exitPrefixLen + (old.startPos - suffixBase);
       }
-      if (old.endBlock == bi && old.endPos > pos) {
+      if (old.endBlock == bi && old.endPos >= suffixBase) {
         old.endBlock = expExit;
-        old.endPos = exitPrefixLen + (old.endPos - (pos + 1));
+        old.endPos = exitPrefixLen + (old.endPos - suffixBase);
       }
     }
   }
 
-  return expExit == bi;
+  return if (expExit == bi) (if (keepNop) pos + 1 else pos) else -1;
+}
+
+function concretizeMemberGet(
+  cx: LoweringContext,
+  wasm: WasmModule,
+  receiver: i32,
+  ct: ClassType,
+  propName: String,
+  takes: boolean,
+): i32 {
+  let classInfo = if (let (true, info) = wasm.classInfos.get(getClassKey(ct))) info else null;
+  if (classInfo == null) {
+    cx.fail('open_member_get: receiver class not discovered');
+  }
+  let {structType} = classInfo;
+  let {b} = cx;
+  let hasField = structType.fieldIndexByName(propName) >= 0;
+  let getSlot = 'get#' + propName;
+  if (hasField && !accessorRedefinedIn(wasm, ct, propName, getSlot)) {
+    if (accessorOverriddenIn(wasm, classInfo, getSlot, propName)) {
+      let getter = resolveClassMethodIn(wasm, ct, getSlot);
+      if (getter == null || vtableSlotIn(classInfo, getSlot) < 0) {
+        cx.fail('overridden field without getter slot');
+      }
+      let sig = getter.signature;
+      if (sig.returns.length != 1) {
+        cx.fail('getter shape');
+      }
+      let recv = cx.conformReceiver(receiver, sig.params[0], 'member receiver type');
+      return cx.lowerVtableCall(recv, classInfo, getSlot, sig, growable<i32>([recv]), sig.returns[0]);
+    }
+    let fieldRef = b.addRef(new IrRefField(structType, propName));
+    let fieldVt = cx.fieldValType(structType, propName);
+    let read = b.emit(IrOp.struct_get, fieldVt, receiver, fieldRef);
+    if (takes) {
+      let nullValue = b.emit(IrOp.ref_null, fieldVt, -1, -1);
+      let pairIdx = b.pushExtra(growable<i32>([receiver, nullValue]));
+      b.emitVoid(IrOp.struct_set, pairIdx, fieldRef);
+    }
+    return read;
+  }
+  let getter = resolveClassMethodIn(wasm, ct, getSlot);
+  if (getter == null) {
+    cx.fail(`open_member_get: member not found: ${propName} on ${ct.name}`);
+  }
+  let sig = getter.signature;
+  if (sig.returns.length != 1) {
+    cx.fail('getter shape');
+  }
+  let recv = cx.conformReceiver(receiver, sig.params[0], 'member receiver type');
+  if (memberProvidedIn(wasm, classInfo, getSlot)) {
+    if (vtableSlotIn(classInfo, getSlot) < 0) {
+      cx.fail('overridden getter without vtable slot');
+    }
+    return cx.lowerVtableCall(recv, classInfo, getSlot, sig, growable<i32>([recv]), sig.returns[0]);
+  }
+  return b.callFunc(b.addRef(new IrRefFunc(getter)), growable<i32>([recv]), sig.returns[0]);
+}
+
+function concretizeMemberSet(
+  cx: LoweringContext,
+  wasm: WasmModule,
+  receiver: i32,
+  value: i32,
+  ct: ClassType,
+  propName: String,
+): i32 {
+  let classInfo = if (let (true, info) = wasm.classInfos.get(getClassKey(ct))) info else null;
+  if (classInfo == null) {
+    cx.fail('open_member_set: receiver class not discovered');
+  }
+  let {structType} = classInfo;
+  let {b} = cx;
+  let hasField = structType.fieldIndexByName(propName) >= 0;
+  let setSlot = 'set#' + propName;
+  if (hasField && !accessorRedefinedIn(wasm, ct, propName, setSlot)) {
+    if (accessorOverriddenIn(wasm, classInfo, setSlot, propName)) {
+      let setter = resolveClassMethodIn(wasm, ct, setSlot);
+      if (setter == null || vtableSlotIn(classInfo, setSlot) < 0) {
+        cx.fail('overridden field without setter slot');
+      }
+      let sig = setter.signature;
+      if (sig.params.length != 2 || sig.returns.length != 0) {
+        cx.fail('setter shape');
+      }
+      let recv = cx.conformReceiver(receiver, sig.params[0], 'setter receiver type');
+      return cx.lowerVtableCall(recv, classInfo, setSlot, sig, growable<i32>([recv, value]), null);
+    }
+    let fieldRef = b.addRef(new IrRefField(structType, propName));
+    let pairIdx = b.pushExtra(growable<i32>([receiver, value]));
+    return b.emitVoid(IrOp.struct_set, pairIdx, fieldRef);
+  }
+  let setter = resolveClassMethodIn(wasm, ct, setSlot);
+  if (setter == null) {
+    cx.fail(`open_member_set: setter not found: ${propName} on ${ct.name}`);
+  }
+  let sig = setter.signature;
+  if (sig.params.length != 2 || sig.returns.length != 0) {
+    cx.fail('setter shape');
+  }
+  let recv = cx.conformReceiver(receiver, sig.params[0], 'setter receiver type');
+  if (memberProvidedIn(wasm, classInfo, setSlot)) {
+    if (vtableSlotIn(classInfo, setSlot) < 0) {
+      cx.fail('overridden setter without vtable slot');
+    }
+    return cx.lowerVtableCall(recv, classInfo, setSlot, sig, growable<i32>([recv, value]), null);
+  }
+  return b.callFunc(b.addRef(new IrRefFunc(setter)), growable<i32>([recv, value]), null);
 }
 
 function rewriteUses(body: IrBody, repl: HashMap<i32, i32>): void {

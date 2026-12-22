@@ -147,14 +147,20 @@ export final class Sites {
         );
       }
     }
-    // Open ZIR ops left un-concretized in open-world library compiles
-    // (`open_eq`, `open_type_test`, `open_type_cast`) are read-only operations
-    // whose concrete result depends on classes a client can add.
+    // Open ZIR ops left un-concretized in open-world library compiles:
+    // `open_eq`, `open_type_test`, `open_type_cast`, and `open_member_get`
+    // are read-only; `open_member_set` may run a client's setter (write);
+    // `open_method_call` may run a client's override (call).
     let count = body.instCount();
     for (var inst = 0; inst < count; inst += 1) {
       let op = body.op(inst);
-      if (op == IrOp.open_eq || op == IrOp.open_type_test || op == IrOp.open_type_cast) {
+      if (op == IrOp.open_eq || op == IrOp.open_type_test || op == IrOp.open_type_cast ||
+          op == IrOp.open_member_get) {
         this.#mark(inst, inst, SiteKind.Read);
+      } else if (op == IrOp.open_member_set) {
+        this.#mark(inst, inst, SiteKind.Write);
+      } else if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
+        this.#mark(inst, inst, SiteKind.Call);
       }
     }
   }
@@ -1089,7 +1095,8 @@ function blocksThatReturn(body: IrBody): FixedArray<boolean> {
     let terminator = insts[insts.length - 1];
     let op = body.op(terminator);
     if (
-      op == IrOp.ret || op == IrOp.ret_call || op == IrOp.ret_call_ref || op == IrOp.ret_multi
+      op == IrOp.ret || op == IrOp.ret_call || op == IrOp.ret_call_ref ||
+      op == IrOp.open_ret_method_call || op == IrOp.ret_multi
     ) {
       returns[block] = true;
       waiting.push(block);
