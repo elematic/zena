@@ -6911,6 +6911,94 @@ The parameter's type is `this`, so `==` is a binary method: both operands are
 the same `T`. Two values that are each some `Equatable` may be different
 classes, and cannot be compared through the interface.
 
+### The `Sendable` Interface
+
+`Sendable`, from `zena:worker`, is the bound for a type whose values can be
+copied to a worker. It has no members:
+
+```zena
+import {Sendable} from 'zena:worker';
+
+function send<T extends Sendable>(value: T): void {
+  // ...
+}
+
+final class Point {
+  x: i32;
+  y: i32;
+  new(this.x, this.y);
+}
+
+send(new Point(1, 2)); // OK
+send(() => 1); // Error: '() => i32' is a function
+```
+
+A worker is another instance of the program with its own heap, so a value
+reaches it as a copy, and the copy has to be made from data alone. Most
+types satisfy the bound by what they are made of, without declaring it:
+
+- Primitives, `boolean`, enums, `String`, and distinct and opaque types over
+  these (a `FunctionId<F>` is one).
+- Records, tuples, arrays and unions whose parts are Sendable.
+- A `final` class, a sealed class or a case class whose fields are all
+  Sendable. Private fields and the fields of its superclasses count. A
+  generic class is Sendable for the type arguments that make its fields
+  Sendable: `HashSet<String>` is, and `GrowableArray<() => void>` is not.
+- `Error` and its subclasses.
+
+A class that other classes can extend, and an interface, satisfy the bound
+only if they declare it. A field of such a type can hold an object of any
+subclass, written in any library, so the compiler cannot decide from the
+declared class alone:
+
+```zena
+class Shape implements Sendable {
+  name: String;
+  new(this.name);
+}
+
+interface Named extends Sendable {
+  name(): String;
+}
+```
+
+The compiler then checks the fields of the class, and of every class that
+extends it or implements the interface:
+
+```zena
+class Button extends Shape {
+  onClick: () => void; // Error: Class 'Button' is declared 'Sendable', but
+                       // its field 'onClick' cannot be sent to a worker:
+                       // '() => void' is a function.
+  new(name: String, this.onClick) : super(name);
+}
+```
+
+A generic class that can be extended declares it for the type arguments it
+holds for, in a `when` block. `HashMap`, `Box` and `MapEntry` do:
+
+```zena
+class Box<T> {
+  value: T;
+  new(this.value);
+
+  when (T extends Sendable) implements Sendable {}
+}
+```
+
+A subclass of such a class has its own fields checked with no bounds in
+force, so a subclass with a field of its own type parameter's type writes a
+`when` block of its own.
+
+These types never satisfy the bound: a function, `Own<T>` and `Borrow<T>`, a
+resource class, `anyref`, `eqref`, `externref` and a symbol.
+
+Whether a value is Sendable is decided from its type when the program is
+compiled. `value is Sendable`, `value as Sendable` and `case Sendable` are
+errors unless the value's type already says so, because a `final` class
+that is Sendable by its fields does not implement the interface, and a test
+when the program runs would answer no for it.
+
 ### Write-only fields and the `@pure` decorator
 
 At `-O1` and above, a class field that nothing in the compiled program

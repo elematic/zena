@@ -32,9 +32,15 @@ Built, with the document that describes each:
   small binary that runs one compiled program. Function ids
   (`FunctionId<F>`, `functionId`, `functionOf`) need no host, so
   `zena:worker` has them in a program compiled for JavaScript too.
+- The first part of
+  [stage 2](#stage-2-sendable-values-and-typed-channels): the compiler
+  knows which types are [Sendable](#sendable-types), and a program can
+  bound a type parameter with `Sendable`. No channel uses the bound yet,
+  and an `Own<T>` does not satisfy it yet.
 
-Not built: stages 2 to 8 under [Design](#design), and starting a worker
-on a JavaScript host. The choices that are still open are listed under
+Not built: the rest of stage 2 (encoders, typed channels and `spawn`),
+stages 3 to 8 under [Design](#design), and starting a worker on a
+JavaScript host. The choices that are still open are listed under
 [Decisions](#decisions), each with a recommendation.
 
 ## Overview
@@ -569,20 +575,33 @@ instance that gets the message to call.
 
 #### Sendable types
 
-`Sendable` is an interface the compiler knows, like `Hashable`. These
-types are Sendable:
+`Sendable` is an interface the compiler knows, like `Hashable`. It has
+no members, and a program uses it as the bound of a type parameter:
+`function send<T extends Sendable>(value: T)`. It is declared in
+`zena:core`, so that the standard library's classes can declare it, and
+programs import it from `zena:worker`. These types are Sendable:
 
 - Primitives, enums, `String` and `BigInt`.
-- Records, tuples and arrays whose parts are Sendable.
+- Records, tuples, arrays and unions whose parts are Sendable.
 - A `final` class, a sealed class or a case class whose fields are all
-  Sendable, private fields included. The class does not have to declare
-  it. A generic class is Sendable for the type arguments that make its
-  fields Sendable, so `HashMap<String, FileHash>` is and
-  `HashMap<String, () => void>` is not.
+  Sendable, private fields and the fields of its superclasses included.
+  The class does not have to declare it. A generic class is Sendable for
+  the type arguments that make its fields Sendable, so
+  `HashSet<FileHash>` is and `HashSet<() => void>` is not.
 - A class that other classes can extend, or an interface, when its
   declaration says so: `interface Shape extends Sendable`. The compiler
   then checks, at each class that extends or implements it, that the
   class's fields are Sendable.
+- A generic class that other classes can extend, for the type arguments
+  its declaration names in a `when` block:
+  `when (K extends Sendable, V extends Sendable) implements Sendable {}`.
+  `HashMap`, `MapEntry` and `Box` declare it this way, so
+  `HashMap<String, FileHash>` is Sendable and
+  `HashMap<String, () => void>` is not. The compiler checks the class's
+  fields under the block's bounds. A subclass's own fields are checked
+  with no bounds, because the block's bounds are on the superclass's
+  type parameters: a subclass with a field of its own type parameter's
+  type writes a `when` block of its own.
 - `Own<R>` for a resource class the host can move: `Own<Sender<T>>` and
   `Own<Receiver<T>>`, and later remote objects and byte buffers. The
   value moves.
@@ -601,6 +620,12 @@ For a `final` class the compiler can decide by looking at the class
 alone. For a field of type `Shape`, the object in the field can be any
 implementation, written in any library, which is why an extendable class
 or an interface has to declare it. This is [decision 2](#decisions).
+
+A `final` class that is Sendable by its fields does not implement the
+interface, so a test when the program runs, `value is Sendable`, would
+answer no for one of its objects. The compiler therefore refuses
+`is Sendable`, `as Sendable` and `case Sendable` unless the value's type
+already says so. Swift treats its `Sendable` the same way.
 
 #### What a copy preserves
 

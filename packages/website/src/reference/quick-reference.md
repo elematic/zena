@@ -379,6 +379,38 @@ let id: FunctionId<Speak> = functionId(shout);
 say(id, 'hey'); // 'hey!'
 ```
 
+### Sendable
+
+`Sendable`, from `zena:worker`, is the bound for a type whose values can be
+copied to a worker. Primitives, enums, `String`, and records, tuples and
+arrays of Sendable parts satisfy it, and so does a `final`, sealed or case
+class whose fields are all Sendable. A class that can be extended, or an
+interface, has to declare it, and the compiler then checks the fields of
+every class under it. A function is never Sendable.
+
+```zena
+import {Sendable} from 'zena:worker';
+
+function send<T extends Sendable>(value: T): void {}
+
+final class Point {
+  x: i32;
+  y: i32;
+  new(this.x, this.y);
+}
+
+class Shape implements Sendable {
+  name: String;
+  new(this.name);
+}
+
+send(new Point(1, 2));
+send({shape: new Shape('circle'), sides: [3, 4]});
+```
+
+A generic class that can be extended declares it in a `when` block:
+`when (T extends Sendable) implements Sendable {}`.
+
 ### Generic Functions
 
 Generic functions work with multiple types while preserving type safety. Type

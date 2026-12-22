@@ -1,0 +1,105 @@
+// @mode: check
+// A class that declares `Sendable`, or inherits the declaration, has
+// fields that can be sent.
+import { Sendable } from 'zena:worker';
+
+function send<T extends Sendable>(value: T): void {}
+
+class Open {
+  count: i32 = 0;
+}
+
+class Counter implements Sendable {
+  count: i32 = 0;
+  label: String = '';
+}
+
+class Task implements Sendable {
+  name: String;
+  run: () => void; // @error: Class 'Task' is declared 'Sendable', but its field 'run' cannot be sent to a worker: '() => void' is a function.
+  new(this.name, this.run);
+}
+
+// The declaration is inherited, and so is the check.
+class Timed extends Counter {
+  open: Open | null = null; // @error: Class 'Timed' is declared 'Sendable', but its field 'open' cannot be sent to a worker: class 'Open' can be extended, so it has to declare 'implements Sendable'.
+}
+
+// A field of a superclass that does not declare it is a field of the
+// class that does.
+class Base {
+  action: (() => void) | null = null;
+}
+
+class Leaf extends Base implements Sendable { // @error: Class 'Leaf' is declared 'Sendable', but its field 'action' cannot be sent to a worker
+  count: i32 = 0;
+}
+
+interface Shape extends Sendable {
+  area(): f64;
+}
+
+class Circle implements Shape {
+  radius: f64;
+  #cache: Open | null = null; // @error: Class 'Circle' is declared 'Sendable', but its field '#cache' cannot be sent to a worker
+  new(this.radius);
+  area(): f64 {
+    return 3.14159 * this.radius * this.radius;
+  }
+}
+
+class Box1<T> implements Sendable {
+  value: T; // @error: Class 'Box1' is declared 'Sendable', but its field 'value' cannot be sent to a worker: type parameter 'T' is not bounded by 'Sendable'.
+  new(this.value);
+}
+
+class Box2<T extends Sendable> implements Sendable {
+  value: T;
+  new(this.value);
+}
+
+// Sendable for the type arguments that are.
+class Box3<T> {
+  value: T;
+  new(this.value);
+
+  when (T extends Sendable) implements Sendable {}
+}
+
+class Box4<T> {
+  value: T;
+  open: Open; // @error: Class 'Box4' is declared 'Sendable', but its field 'open' cannot be sent to a worker
+  new(this.value, this.open);
+
+  when (T extends Sendable) implements Sendable {}
+}
+
+// A subclass of a class that declares it in a `when` block is checked
+// without that block's bounds, which are the superclass's.
+class Labeled<T> extends Box3<T> {
+  label: String;
+  new(value: T, this.label) : super(value);
+}
+
+class Second<T> extends Box3<T> {
+  second: T; // @error: Class 'Second' is declared 'Sendable', but its field 'second' cannot be sent to a worker: type parameter 'T' is not bounded by 'Sendable'.
+  new(value: T, this.second) : super(value);
+}
+
+// It can declare its own.
+class Third<T> extends Box3<T> {
+  third: T;
+  new(value: T, this.third) : super(value);
+
+  when (T extends Sendable) implements Sendable {}
+}
+
+function uses(open: Open): void {
+  send(new Box2(1));
+  send(new Box3('text'));
+  send(new Labeled(1, 'one'));
+  send(new Third(1, 2));
+  send(new Labeled(open, 'one')); // @error: class 'Box3' is 'Sendable' only for the type arguments its 'when' block names, and 'Box3<Open>' is not one of them
+  send(new Box3(open)); // @error: class 'Box3' is 'Sendable' only for the type arguments its 'when' block names, and 'Box3<Open>' is not one of them
+  let refused = new Box2(open); // @error: Type 'Open' does not satisfy constraint 'Sendable' for type parameter 'T'
+}

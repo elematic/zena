@@ -1,0 +1,46 @@
+// @mode: check
+// @stdlib: true
+
+// `Sendable` is decided from a value's type. A `final` class with
+// Sendable fields is Sendable without implementing the interface, so a
+// test when the program runs would answer no for it.
+
+import { Sendable } from 'zena:worker';
+
+final class Point {
+  x: i32;
+  new(this.x);
+}
+
+class Declared implements Sendable {
+  x: i32;
+  new(this.x);
+}
+
+class Open {
+  x: i32;
+  new(this.x);
+}
+
+function tests(open: Open, declared: Declared, maybe: Declared | null): i32 {
+  var count = 0;
+  if (open is Sendable) { // @error: Cannot test for 'Sendable' when the program runs
+    count += 1;
+  }
+  let cast = open as Sendable; // @error: Cannot test for 'Sendable' when the program runs
+  count += match (open) {
+    case Sendable: 1 // @error: Cannot test for 'Sendable' when the program runs
+    case _: 0
+  };
+  // A value whose type says so is no test.
+  let known: Sendable = declared;
+  let alsoKnown = declared as Sendable;
+  if (maybe is Sendable) {
+    count += 1;
+  }
+  return count;
+}
+
+export function main(): i32 {
+  return tests(new Open(1), new Declared(2), null);
+}

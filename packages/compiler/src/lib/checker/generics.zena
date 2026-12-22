@@ -21,6 +21,7 @@ import { CheckerContext } from './context.zena';
 import { checkExpression } from './expressions.zena';
 import { rejectSecondClassTypeArguments } from './ownership.zena';
 import { isAssignableTo } from './relations.zena';
+import { satisfiesSendableConstraint, sendableObstacle } from './sendable.zena';
 import {
   isPlainStringType, isStringLikeType, isStringPatternConstraint, isStructuralStringPattern,
   normalizeTemplateLiteralType
@@ -615,9 +616,14 @@ export function applyAndCheckTypeArguments(
       let expectedConstraint = substituteTypeParams(typeParams, typeArgs, param.constraint as Type);
 
       if (!satisfiesTypeConstraint(ctx, typeArgs[j], expectedConstraint)) {
+        // For `Sendable`, which most types satisfy by what they are made
+        // of, say which part of this one does not.
+        let obstacle = sendableObstacle(ctx, typeArgs[j], expectedConstraint);
+        let reason = if (obstacle != null) ` It cannot be sent to a worker: ${obstacle}.` else '';
         ctx.error(
           "Type '" + typeToString(typeArgs[j]) + "' does not satisfy constraint '" +
-            typeToString(expectedConstraint) + "' for type parameter '" + param.name + "'.",
+            typeToString(expectedConstraint) + "' for type parameter '" + param.name + "'." +
+            reason,
           DiagnosticCode.TypeMismatch,
           loc
         );
@@ -698,7 +704,8 @@ export function satisfiesTypeConstraint(
   if (isAssignableTo(ctx, arg, expectedConstraint) ||
       satisfiesHashableConstraint(ctx, arg, expectedConstraint) ||
       satisfiesStringableConstraint(ctx, arg, expectedConstraint) ||
-      satisfiesResourceConstraint(ctx, arg, expectedConstraint)) {
+      satisfiesResourceConstraint(ctx, arg, expectedConstraint) ||
+      satisfiesSendableConstraint(ctx, arg, expectedConstraint)) {
     return true;
   }
   if (arg is TypeParameterType) {
@@ -708,7 +715,8 @@ export function satisfiesTypeConstraint(
       if (isAssignableTo(ctx, bound, expectedConstraint) ||
           satisfiesHashableConstraint(ctx, bound, expectedConstraint) ||
           satisfiesStringableConstraint(ctx, bound, expectedConstraint) ||
-          satisfiesResourceConstraint(ctx, bound, expectedConstraint)) {
+          satisfiesResourceConstraint(ctx, bound, expectedConstraint) ||
+          satisfiesSendableConstraint(ctx, bound, expectedConstraint)) {
         return true;
       }
     }
@@ -718,7 +726,8 @@ export function satisfiesTypeConstraint(
         if (isAssignableTo(ctx, bound, expectedConstraint) ||
             satisfiesHashableConstraint(ctx, bound, expectedConstraint) ||
             satisfiesStringableConstraint(ctx, bound, expectedConstraint) ||
-            satisfiesResourceConstraint(ctx, bound, expectedConstraint)) {
+            satisfiesResourceConstraint(ctx, bound, expectedConstraint) ||
+            satisfiesSendableConstraint(ctx, bound, expectedConstraint)) {
           return true;
         }
       }
