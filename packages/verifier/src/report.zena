@@ -1,0 +1,696 @@
+/**
+ * Verification coverage reporting (`zena check --verify --report[=text|json]`
+ * and `zena build --verify --report[=text|json]`).
+ *
+ * Computes coverage along four orthogonal axes without collapsing them into
+ * a single percentage:
+ *
+ * - **Safety obligations (SPARK Silver)**: raw array bounds, integer division
+ *   and remainder safety, explicit `as` refinement and template-literal casts,
+ *   call-site `requires` obligations, and declared contract clauses.
+ * - **Prover breakdown**: obligations settled by `ValueAnalysis`, by the SMT
+ *   solver, from `zena-proofs.json` proof records, skipped via `--trust-spec`,
+ *   or left unproved, plus total SMT solver queries.
+ * - **Analysis reach**: own-scope functions analyzed vs skipped, clauses
+ *   waiting on specialization (`clausesWithoutBody`), and (for `zena build`)
+ *   runtime checks eliminated vs kept.
+ * - **Public API specification coverage (informational)**: exported classes
+ *   with mutable `#`-private fields declaring at least one `invariant`, and
+ *   exported functions and methods with postconditions or refined /
+ *   template-literal return types.
+ */
+
+import {HashSet} from 'zena:collections';
+import {StringBuilder, i32ToString} from 'zena:core';
+import {JsonObject, stringify} from 'zena:json';
+import {
+  ClassDeclaration,
+  ConditionalBlock,
+  ContractClause,
+  ContractKind,
+  ContractMode,
+  FieldDefinition,
+  FunctionDeclaration,
+  FunctionExpression,
+  Identifier,
+  MethodDefinition,
+  Node,
+  TemplateLiteralTypeAnnotation,
+  TypeAnnotation,
+  VariableDeclaration,
+  hasEnsuresClause,
+} from 'compiler/ast';
+import {Program} from 'compiler/program';
+import {SemanticModel} from 'compiler/semantic-model';
+import {
+  FunctionType,
+  NullType,
+  TemplateLiteralType,
+  Type,
+  TypeAliasType,
+  UnionType,
+} from 'compiler/types';
+import {clausesWithoutBody} from './coverage.zena';
+import {TrapKind} from './translate.zena';
+import {Verdict, Verifier} from './verify.zena';
+
+/** Current JSON schema version for verification coverage reports. */
+export let REPORT_SCHEMA_VERSION = 1;
+
+/** A proved / total ratio for one category of obligations. */
+export final class Ratio {
+  proved: i32;
+  total: i32;
+
+  new(this.proved, this.total);
+}
+
+/** SPARK Silver safety obligation counts, split by category. */
+export final class SafetyObligations {
+  /** Raw array index bounds checks (`TrapKind.ArrayBounds`). */
+  arrayBounds: Ratio;
+  /** Integer division and remainder checks (`DivisionByZero`, `DivisionOverflow`). */
+  division: Ratio;
+  /** Explicit `as` refinement and template-literal casts (`ClauseResult.isCast`). */
+  casts: Ratio;
+  /** Callee `requires` obligations checked at call sites (`ClauseResult.callee != null`). */
+  callRequires: Ratio;
+  /** Declared clauses (`ensures`, loop/class `invariant`, `assert`, `spec`). */
+  clauses: Ratio;
+
+  new(
+    this.arrayBounds,
+    this.division,
+    this.casts,
+    this.callRequires,
+    this.clauses,
+  );
+}
+
+/** Breakdown of how safety obligations were settled. */
+export final class ProverBreakdown {
+  /** Obligations proved by `ValueAnalysis` without invoking the SMT solver. */
+  provedByValueAnalysis: i32;
+  /** Obligations proved by the SMT solver. */
+  provedBySmt: i32;
+  /** Obligations satisfied from a recorded `zena-proofs.json` file. */
+  fromProofRecord: i32;
+  /** `spec` obligations skipped via `--trust-spec`. */
+  trustedSpec: i32;
+  /** Obligations left unproved or unknown (including reachable missing clauses). */
+  unproved: i32;
+  /** Total SMT solver queries issued during verification. */
+  solverQueries: i32;
+
+  new(
+    this.provedByValueAnalysis,
+    this.provedBySmt,
+    this.fromProofRecord,
+    this.trustedSpec,
+    this.unproved,
+    this.solverQueries,
+  );
+}
+
+/** Runtime contract and cast checks eliminated vs kept in `zena build --verify`. */
+export final class BuildCheckElimination {
+  eliminated: i32;
+  kept: i32;
+
+  new(this.eliminated, this.kept);
+}
+
+/** Reach of the verifier across functions and clauses. */
+export final class AnalysisReach {
+  /** Own-scope non-clause-only function bodies handed to the verifier. */
+  functionsAnalyzed: i32;
+  /** Functions the verifier could not read (`Verifier.skipped`). */
+  functionsSkipped: i32;
+  /** Clauses in generics, mixins, or interfaces waiting on specialization. */
+  clausesWaitingForSpecialization: i32;
+  /** Runtime checks eliminated vs kept (non-null for `zena build --verify`). */
+  buildChecks: BuildCheckElimination | null;
+
+  new(
+    this.functionsAnalyzed,
+    this.functionsSkipped,
+    this.clausesWaitingForSpecialization,
+    this.buildChecks = null,
+  );
+}
+
+/** Informational public API specification coverage from the AST of own files. */
+export final class ApiSpecCoverage {
+  /** Exported classes with mutable `#`-private fields declaring at least one `invariant`. */
+  classesWithInvariant: i32;
+  /** Total exported classes with mutable `#`-private fields. */
+  classesWithMutablePrivateFields: i32;
+  /** Exported functions and methods with postconditions or refined/template-literal return types. */
+  functionsWithPostconditionOrRefinedReturn: i32;
+  /** Total exported functions and methods. */
+  exportedFunctionsAndMethods: i32;
+
+  new(
+    this.classesWithInvariant,
+    this.classesWithMutablePrivateFields,
+    this.functionsWithPostconditionOrRefinedReturn,
+    this.exportedFunctionsAndMethods,
+  );
+}
+
+/** Structured verification coverage report across orthogonal axes. */
+export final class VerificationReport {
+  schemaVersion: i32;
+  files: i32;
+  safety: SafetyObligations;
+  provers: ProverBreakdown;
+  reach: AnalysisReach;
+  apiSpec: ApiSpecCoverage;
+
+  new(
+    this.schemaVersion,
+    this.files,
+    this.safety,
+    this.provers,
+    this.reach,
+    this.apiSpec,
+  );
+}
+
+/**
+ * Computes a `VerificationReport` from a completed `Verifier` and its
+ * `Program`.
+ *
+ * - `files` lists the source paths verified (named files, package files, or
+ *   own build files).
+ * - `isPackage` indicates package-root verification (where unreachable
+ *   non-generic functions in `clausesWithoutBody` are not reachable
+ *   obligations).
+ * - `trustSpec` indicates `--trust-spec` was active.
+ * - `isOwn` (optional) selects own-package files for `functionsAnalyzed` and
+ *   public API specification coverage when `files` also includes replayed
+ *   dependencies.
+ * - `buildChecks` (optional) records runtime checks eliminated vs kept for
+ *   `zena build --verify --report`.
+ * - `includeMissingClauses` controls whether `clausesWithoutBody` is scanned
+ *   (true for `zena check --verify`, false for whole-program `zena build`).
+ */
+export function computeReport(
+  verifier: Verifier,
+  program: Program,
+  files: GrowableArray<String>,
+  isPackage: boolean = false,
+  trustSpec: boolean = false,
+  isOwn: ((path: String) => boolean)? = null,
+  buildChecks: BuildCheckElimination | null = null,
+  includeMissingClauses: boolean = true,
+): VerificationReport {
+  // Trigger lazy verification before inspecting counts and solver queries.
+  let results = verifier.results;
+  let traps = verifier.trapResults;
+  let skipped = verifier.skipped;
+
+  let fileSet = new HashSet<String>();
+  let ownFiles = new GrowableArray<String>();
+  for (let file in files) {
+    fileSet.add(file);
+    if (isOwn == null || isOwn(file)) {
+      ownFiles.push(file);
+    }
+  }
+  let inOwnScope = (path: String) => if (isOwn != null) isOwn(path) else fileSet.has(path);
+
+  var arrayBoundsProved = 0;
+  var arrayBoundsTotal = 0;
+  var divisionProved = 0;
+  var divisionTotal = 0;
+  var castsProved = 0;
+  var castsTotal = 0;
+  var callRequiresProved = 0;
+  var callRequiresTotal = 0;
+  var clausesProved = 0;
+  var clausesTotal = 0;
+
+  var provedByVa = 0;
+  var provedBySmt = 0;
+  var fromProofRecord = 0;
+  var trustedSpec = 0;
+  var unproved = 0;
+
+  // Trap safety obligations (SPARK Silver: array bounds, division/remainder).
+  for (let trap in traps) {
+    let isProved = trap.verdict == Verdict.Proved;
+    match (trap.kind) {
+      case TrapKind.ArrayBounds: {
+        arrayBoundsTotal += 1;
+        if (isProved) {
+          arrayBoundsProved += 1;
+        }
+      }
+      case TrapKind.DivisionByZero | TrapKind.DivisionOverflow: {
+        divisionTotal += 1;
+        if (isProved) {
+          divisionProved += 1;
+        }
+      }
+    }
+    if (isProved) {
+      if (trap.provedByValueAnalysis) {
+        provedByVa += 1;
+      } else {
+        provedBySmt += 1;
+      }
+    } else {
+      unproved += 1;
+    }
+  }
+
+  // Contract clause, call-site `requires`, and explicit `as` cast obligations.
+  for (let result in results) {
+    let isProved = result.verdict == Verdict.Proved && !result.isTrustedSpec;
+    if (result.isCast) {
+      castsTotal += 1;
+      if (isProved) {
+        castsProved += 1;
+      }
+    } else if (result.callee != null) {
+      callRequiresTotal += 1;
+      if (isProved) {
+        callRequiresProved += 1;
+      }
+    } else {
+      clausesTotal += 1;
+      if (isProved) {
+        clausesProved += 1;
+      }
+    }
+
+    if (result.isTrustedSpec) {
+      trustedSpec += 1;
+    } else if (result.isFromProofRecord) {
+      fromProofRecord += 1;
+    } else if (result.verdict == Verdict.Proved) {
+      if (result.provedByValueAnalysis) {
+        provedByVa += 1;
+      } else {
+        provedBySmt += 1;
+      }
+    } else {
+      unproved += 1;
+    }
+  }
+
+  // Missing clauses (unspecialized generics/mixins/interfaces or unreached code).
+  var waitingForSpec = 0;
+  if (includeMissingClauses) {
+    for (let missing in clausesWithoutBody(program, files, verifier)) {
+      if (missing.waitsForUse || missing.leftOut != null) {
+        waitingForSpec += 1;
+      }
+      let isReachable = missing.waitsForUse || !isPackage;
+      if (isReachable) {
+        clausesTotal += 1;
+        if (trustSpec && missing.clause.mode == ContractMode.Spec) {
+          trustedSpec += 1;
+        } else {
+          unproved += 1;
+        }
+      }
+    }
+  }
+
+  // Own-scope non-clause-only function bodies analyzed.
+  var functionsAnalyzed = 0;
+  for (let {key} in verifier.bodies) {
+    if (key.isClauseOnly || key.isClassInvariant) {
+      continue;
+    }
+    let ct = key.classType;
+    let mName = key.methodName;
+    if (
+      ct != null && !ct.isAbstract &&
+      mName != null && (mName == '<ctor-body>' || mName.startsWith('<ctor-body>.'))
+    ) {
+      continue;
+    }
+    if (inOwnScope(key.model.sourcePath)) {
+      functionsAnalyzed += 1;
+    }
+  }
+
+  let apiSpec = computeApiSpecCoverage(program, ownFiles);
+
+  return new VerificationReport(
+    REPORT_SCHEMA_VERSION,
+    files.length,
+    new SafetyObligations(
+      new Ratio(arrayBoundsProved, arrayBoundsTotal),
+      new Ratio(divisionProved, divisionTotal),
+      new Ratio(castsProved, castsTotal),
+      new Ratio(callRequiresProved, callRequiresTotal),
+      new Ratio(clausesProved, clausesTotal),
+    ),
+    new ProverBreakdown(
+      provedByVa,
+      provedBySmt,
+      fromProofRecord,
+      trustedSpec,
+      unproved,
+      verifier.solverQueries,
+    ),
+    new AnalysisReach(
+      functionsAnalyzed,
+      skipped.length,
+      waitingForSpec,
+      buildChecks,
+    ),
+    apiSpec,
+  );
+}
+
+/** An empty report, for commands invoked on zero source files. */
+export function emptyReport(): VerificationReport {
+  return new VerificationReport(
+    REPORT_SCHEMA_VERSION,
+    0,
+    new SafetyObligations(
+      new Ratio(0, 0),
+      new Ratio(0, 0),
+      new Ratio(0, 0),
+      new Ratio(0, 0),
+      new Ratio(0, 0),
+    ),
+    new ProverBreakdown(0, 0, 0, 0, 0, 0),
+    new AnalysisReach(0, 0, 0, null),
+    new ApiSpecCoverage(0, 0, 0, 0),
+  );
+}
+
+/**
+ * Computes informational public API specification coverage from the AST and
+ * semantic models of `ownFiles`.
+ */
+function computeApiSpecCoverage(
+  program: Program,
+  ownFiles: GrowableArray<String>,
+): ApiSpecCoverage {
+  var classesWithInvariant = 0;
+  var classesWithMutablePrivateFields = 0;
+  var functionsWithSpec = 0;
+  var exportedFunctionsAndMethods = 0;
+
+  for (let file in ownFiles) {
+    let unit = program.unitFor(file);
+    if (unit == null) {
+      continue;
+    }
+    let {model} = unit;
+    for (let stmt in unit.ast.body) {
+      match (stmt) {
+        case ClassDeclaration as cd: {
+          if (!cd.exported) {
+            continue;
+          }
+          var hasMutablePrivate = false;
+          var hasInvariant = false;
+          let scanMember = (member: Node) => {
+            match (member) {
+              case FieldDefinition as fd: {
+                if (
+                  !fd.isStatic && fd.mutability == 'var' &&
+                  (isPrivateNameNode(fd.name) || isPrivateNameNode(fd.setterName))
+                ) {
+                  hasMutablePrivate = true;
+                }
+              }
+              case ContractClause as clause: {
+                if (clause.kind == ContractKind.Invariant) {
+                  hasInvariant = true;
+                }
+              }
+              case MethodDefinition as md: {
+                if (!md.isConstructor && !isPrivateNameNode(md.name)) {
+                  exportedFunctionsAndMethods += 1;
+                  if (
+                    hasEnsuresClause(md.contracts) ||
+                    hasRefinedOrTemplateReturn(model, md, md.returnType)
+                  ) {
+                    functionsWithSpec += 1;
+                  }
+                }
+              }
+              case _: {}
+            }
+          };
+          for (let member in cd.body) {
+            if (member is ConditionalBlock) {
+              for (let condMember in member.body) {
+                scanMember(condMember);
+              }
+            } else {
+              scanMember(member);
+            }
+          }
+          if (hasMutablePrivate) {
+            classesWithMutablePrivateFields += 1;
+            if (hasInvariant) {
+              classesWithInvariant += 1;
+            }
+          }
+        }
+        case FunctionDeclaration as fd: {
+          if (!fd.exported) {
+            continue;
+          }
+          exportedFunctionsAndMethods += 1;
+          if (
+            hasEnsuresClause(fd.func.contracts) ||
+            hasRefinedOrTemplateReturn(model, fd.func, fd.func.returnType) ||
+            hasRefinedOrTemplateReturn(model, fd.name, fd.func.returnType)
+          ) {
+            functionsWithSpec += 1;
+          }
+        }
+        case VariableDeclaration as vd: {
+          if (!vd.exported) {
+            continue;
+          }
+          let init = vd.init;
+          if (init is FunctionExpression) {
+            exportedFunctionsAndMethods += 1;
+            if (
+              hasEnsuresClause(init.contracts) ||
+              hasRefinedOrTemplateReturn(model, init, init.returnType)
+            ) {
+              functionsWithSpec += 1;
+            }
+          }
+        }
+        case _: {}
+      }
+    }
+  }
+
+  return new ApiSpecCoverage(
+    classesWithInvariant,
+    classesWithMutablePrivateFields,
+    functionsWithSpec,
+    exportedFunctionsAndMethods,
+  );
+}
+
+function isPrivateNameNode(node: Node | null): boolean {
+  if (node is Identifier) {
+    return node.name.startsWith('#');
+  }
+  return false;
+}
+
+function hasRefinedOrTemplateReturn(
+  model: SemanticModel,
+  declNode: Node,
+  returnAnnotation: TypeAnnotation | null,
+): boolean {
+  let nodeType = model.getNodeType(declNode);
+  if (nodeType is FunctionType) {
+    if (isRefinedOrTemplateType(nodeType.returnType)) {
+      return true;
+    }
+  }
+  return returnAnnotation is TemplateLiteralTypeAnnotation;
+}
+
+function isRefinedOrTemplateType(t: Type): boolean {
+  return match (t) {
+    case TemplateLiteralType: true
+    case TypeAliasType as alias: {
+      if (alias.predicate != null) {
+        true
+      } else if (!alias.isDistinct && !alias.resolving && alias.intrinsicName == null) {
+        isRefinedOrTemplateType(alias.target)
+      } else {
+        false
+      }
+    }
+    case UnionType as u: {
+      var hasNonNull = false;
+      for (let branch in u.types) {
+        if (branch is NullType) {
+          continue;
+        }
+        hasNonNull = true;
+        if (!isRefinedOrTemplateType(branch)) {
+          return false;
+        }
+      }
+      hasNonNull
+    }
+    case _: false
+  };
+}
+
+/** Formats `report` as an aligned human-readable text table. */
+export function formatReportText(report: VerificationReport): String {
+  let sb = new StringBuilder(512);
+  let fileNoun = if (report.files == 1) 'file' else 'files';
+  sb.append(`Verification coverage report (${i32ToString(report.files)} ${fileNoun})\n`);
+
+  sb.append('\nSafety obligations (SPARK Silver):\n');
+  appendRow(sb, 'Raw array bounds', formatRatio(report.safety.arrayBounds));
+  appendRow(sb, 'Integer division & remainder', formatRatio(report.safety.division));
+  appendRow(sb, 'Refinement & template casts', formatRatio(report.safety.casts));
+  appendRow(sb, 'Call-site requires', formatRatio(report.safety.callRequires));
+  appendRow(sb, 'Declared clauses', formatRatio(report.safety.clauses));
+
+  sb.append('\nProver breakdown:\n');
+  appendRow(sb, 'ValueAnalysis', i32ToString(report.provers.provedByValueAnalysis));
+  appendRow(sb, 'SMT solver', i32ToString(report.provers.provedBySmt));
+  appendRow(sb, 'Proof records (zena-proofs.json)', i32ToString(report.provers.fromProofRecord));
+  appendRow(sb, 'Skipped (--trust-spec)', i32ToString(report.provers.trustedSpec));
+  appendRow(sb, 'Unproved / unknown', i32ToString(report.provers.unproved));
+  appendRow(sb, 'SMT solver queries', i32ToString(report.provers.solverQueries));
+
+  sb.append('\nAnalysis reach:\n');
+  appendRow(sb, 'Functions analyzed', i32ToString(report.reach.functionsAnalyzed));
+  appendRow(sb, 'Functions skipped', i32ToString(report.reach.functionsSkipped));
+  appendRow(
+    sb,
+    'Clauses waiting on specialization',
+    i32ToString(report.reach.clausesWaitingForSpecialization),
+  );
+  let buildChecks = report.reach.buildChecks;
+  if (buildChecks != null) {
+    appendRow(
+      sb,
+      'Runtime checks eliminated / kept',
+      `${i32ToString(buildChecks.eliminated)} / ${i32ToString(buildChecks.kept)}`,
+    );
+  }
+
+  sb.append('\nPublic API specification (informational):\n');
+  appendRow(
+    sb,
+    'Classes with mutable # fields declaring invariant',
+    formatRatio(
+      new Ratio(
+        report.apiSpec.classesWithInvariant,
+        report.apiSpec.classesWithMutablePrivateFields,
+      ),
+    ),
+    52,
+  );
+  appendRow(
+    sb,
+    'Exported functions & methods with postcondition',
+    formatRatio(
+      new Ratio(
+        report.apiSpec.functionsWithPostconditionOrRefinedReturn,
+        report.apiSpec.exportedFunctionsAndMethods,
+      ),
+    ),
+    52,
+  );
+
+  let text = sb.toString();
+  return if (text.endsWith('\n')) text.sliceBytes(0, text.length - 1) else text;
+}
+
+function appendRow(sb: StringBuilder, label: String, value: String, width: i32 = 36): void {
+  sb.append('  ');
+  sb.append(label);
+  let pad = width - label.length;
+  let spaces = if (pad > 1) pad else 2;
+  for (var i = 0; i < spaces; i += 1) {
+    sb.appendByte(32);
+  }
+  sb.append(value);
+  sb.appendByte(10);
+}
+
+function formatRatio(ratio: Ratio): String {
+  if (ratio.total == 0) {
+    return '0 / 0 (-)';
+  }
+  let pct = ((ratio.proved as i64) * 100 / (ratio.total as i64)) as i32;
+  return `${i32ToString(ratio.proved)} / ${i32ToString(ratio.total)} (${i32ToString(pct)}%)`;
+}
+
+/** Formats `report` as deterministic pretty-printed JSON. */
+export function formatReportJson(report: VerificationReport): String {
+  let root = new JsonObject();
+  root['schemaVersion'] = new Box<f64>(report.schemaVersion as f64);
+  root['files'] = new Box<f64>(report.files as f64);
+
+  let safety = new JsonObject();
+  safety['arrayBounds'] = ratioToJson(report.safety.arrayBounds);
+  safety['division'] = ratioToJson(report.safety.division);
+  safety['casts'] = ratioToJson(report.safety.casts);
+  safety['callRequires'] = ratioToJson(report.safety.callRequires);
+  safety['clauses'] = ratioToJson(report.safety.clauses);
+  root['safety'] = safety;
+
+  let provers = new JsonObject();
+  provers['valueAnalysis'] = new Box<f64>(report.provers.provedByValueAnalysis as f64);
+  provers['smt'] = new Box<f64>(report.provers.provedBySmt as f64);
+  provers['proofRecords'] = new Box<f64>(report.provers.fromProofRecord as f64);
+  provers['trustedSpec'] = new Box<f64>(report.provers.trustedSpec as f64);
+  provers['unproved'] = new Box<f64>(report.provers.unproved as f64);
+  provers['solverQueries'] = new Box<f64>(report.provers.solverQueries as f64);
+  root['provers'] = provers;
+
+  let reach = new JsonObject();
+  reach['functionsAnalyzed'] = new Box<f64>(report.reach.functionsAnalyzed as f64);
+  reach['functionsSkipped'] = new Box<f64>(report.reach.functionsSkipped as f64);
+  reach['clausesWaitingForSpecialization'] =
+    new Box<f64>(report.reach.clausesWaitingForSpecialization as f64);
+  let buildChecks = report.reach.buildChecks;
+  if (buildChecks != null) {
+    let bc = new JsonObject();
+    bc['eliminated'] = new Box<f64>(buildChecks.eliminated as f64);
+    bc['kept'] = new Box<f64>(buildChecks.kept as f64);
+    reach['buildChecks'] = bc;
+  }
+  root['reach'] = reach;
+
+  let apiSpec = new JsonObject();
+  let classesObj = new JsonObject();
+  classesObj['specified'] = new Box<f64>(report.apiSpec.classesWithInvariant as f64);
+  classesObj['total'] = new Box<f64>(report.apiSpec.classesWithMutablePrivateFields as f64);
+  apiSpec['classesWithMutablePrivateFields'] = classesObj;
+
+  let fnsObj = new JsonObject();
+  fnsObj['specified'] =
+    new Box<f64>(report.apiSpec.functionsWithPostconditionOrRefinedReturn as f64);
+  fnsObj['total'] = new Box<f64>(report.apiSpec.exportedFunctionsAndMethods as f64);
+  apiSpec['exportedFunctionsAndMethods'] = fnsObj;
+  root['apiSpec'] = apiSpec;
+
+  return stringify(root, '  ');
+}
+
+function ratioToJson(ratio: Ratio): JsonObject {
+  let obj = new JsonObject();
+  obj['proved'] = new Box<f64>(ratio.proved as f64);
+  obj['total'] = new Box<f64>(ratio.total as f64);
+  return obj;
+}

@@ -453,6 +453,10 @@ Subcommands (`./target/release/zena <subcommand>`):
   - `--replay`: With `--verify`, ignore recorded `zena-proofs.json` files
     and re-run the solver to confirm dependency proofs and allow
     eliminating proved dependency runtime checks.
+  - `--report[=text|json]`: With `--verify`, print a verification coverage
+    report showing SPARK Silver safety obligations, prover breakdown,
+    analysis reach (including runtime checks eliminated vs kept), and
+    public API specification coverage.
   - `--time`: Print compiler phase timings.
   - Global flags before subcommand: `-g` / `--debug` (emit WASM name section,
     disable inlining on run, and compile `debug` contract clauses),
@@ -484,14 +488,14 @@ Subcommands (`./target/release/zena <subcommand>`):
   `path:line:column: message [rule]`, exiting 1 when there are findings;
   `--fix` rewrites the files, keeping each fix the type checker accepts.
   `--list-rules` prints the rules.
-- **`check [--verify[=strict]] [--trust-spec] [--replay] [--verbose] [paths...]`**:
+- **`check [--verify[=strict]] [--report[=text|json]] [--trust-spec] [--replay] [--verbose] [paths...]`**:
   Type-check `.zena` files and directories, or with no paths the package
   the command is run in (its public libraries and what they import),
   without emitting WebAssembly. `-t` picks the target and `--time` prints
   phase timings. When the checked program contains `spec` contract
   clauses, enforces them (trusting valid `zena-proofs.json` records, or
   skipping them with `--trust-spec` and printing the skipped list).
-- **`check --verify[=strict] [--trust-spec] [--replay] [--verbose] [paths...]`**:
+- **`check --verify[=strict] [--report[=text|json]] [--trust-spec] [--replay] [--verbose] [paths...]`**:
   Also ask the static verifier (`packages/verifier`) whether the `ensures`
   and `invariant` clauses of the functions written in `.zena` files can
   fail: every function of the named files and directories, or with no
@@ -506,6 +510,10 @@ Subcommands (`./target/release/zena <subcommand>`):
   `--verify=strict` (or `"verify": "strict"` in `zena-package.json`), any
   unproved clause, explicit `as` refinement cast, or provable trap (raw
   array bounds, integer division by zero or overflow) is a fault.
+  `--report[=text|json]` prints a coverage report along separate axes
+  (SPARK Silver safety obligations including traps even without
+  `--verify=strict`, prover breakdown, analysis reach, and informational
+  public API specification coverage).
   `--trust-spec` skips the solver on uncached `spec` clauses and
   prints them; `--replay` ignores recorded `zena-proofs.json` files and
   re-runs the solver on dependencies to confirm them. A callee's

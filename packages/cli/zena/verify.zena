@@ -39,6 +39,7 @@ import { collectZenaFiles } from 'lint/files';
 import { DiskFiles, Workspace, readWorkspace } from 'package-manager/workspace';
 import {
   Boundary,
+  BuildCheckElimination,
   ClauseResult,
   MissingClause,
   PROOFS_FILE,
@@ -48,7 +49,11 @@ import {
   Verifier,
   buildProofRecord,
   clausesWithoutBody,
+  computeReport,
   displayName,
+  emptyReport,
+  formatReportJson,
+  formatReportText,
   hasSpecClauses,
   parseProofRecord,
   stringifyProofRecord,
@@ -79,18 +84,27 @@ export final class VerifyFlags {
   trustSpec: boolean;
   replay: boolean;
   listAll: boolean;
+  reportFormat: String | null;
 
-  new(this.strict, this.trustSpec, this.replay, this.listAll);
+  new(
+    this.strict,
+    this.trustSpec,
+    this.replay,
+    this.listAll,
+    this.reportFormat = null,
+  );
 }
 
 export async function verifyCommand(args: ParsedArgs, options: Options): Future<i32> {
   let target = args.getOption('target') ?? defaultTarget;
   let verifyMode = args.getOption('verify') ?? 'default';
+  let reportFormat = args.getOption('report') ?? null;
   let flags = new VerifyFlags(
     verifyMode == 'strict',
     args.getFlag('trust-spec'),
     args.getFlag('replay'),
     options.verbose || args.getFlag('verbose'),
+    reportFormat,
   );
   if (args.rest.length == 0) {
     return await verifyPackage(target, flags);
@@ -105,7 +119,15 @@ export async function verifyCommand(args: ParsedArgs, options: Options): Future<
     await collectZenaFiles(repoRelative(path), files);
   }
   if (files.length == 0) {
-    console.log('0 clauses in 0 files: 0 proved, 0 faults');
+    if (flags.reportFormat == 'json') {
+      console.log(formatReportJson(emptyReport()));
+    } else {
+      console.log('0 clauses in 0 files: 0 proved, 0 faults');
+      if (flags.reportFormat == 'text') {
+        console.log('');
+        console.log(formatReportText(emptyReport()));
+      }
+    }
     return 0;
   }
   let session = await openSession(target);
@@ -117,7 +139,7 @@ export async function verifyCommand(args: ParsedArgs, options: Options): Future<
     named.add(file);
   }
   let verifier = new Verifier();
-  verifier.checkTraps = flags.strict;
+  verifier.checkTraps = flags.strict || flags.reportFormat != null;
   verifier.trustSpec = flags.trustSpec;
   // The compile hands over the bodies of everything the files reach, the
   // standard library's included. Those are verified when they are named.
@@ -153,7 +175,7 @@ async function verifyPackage(target: String, flags: VerifyFlags): Future<i32> {
   // Manifest `"verify": "strict"` enables the Silver gate for the package.
   let effectiveStrict = flags.strict || own.manifest.verify == 'strict';
   let effectiveFlags = new VerifyFlags(
-    effectiveStrict, flags.trustSpec, flags.replay, flags.listAll
+    effectiveStrict, flags.trustSpec, flags.replay, flags.listAll, flags.reportFormat
   );
   // The compiler knows a package by its name as the manifest writes it,
   // with its scope.
@@ -172,7 +194,7 @@ async function verifyPackage(target: String, flags: VerifyFlags): Future<i32> {
   // enforced (trusting `zena-proofs.json` unless `--replay` is passed).
   // Without `--replay`, skip dependency non-`spec` runtime checks.
   let verifier = new Verifier();
-  verifier.checkTraps = effectiveFlags.strict;
+  verifier.checkTraps = effectiveFlags.strict || effectiveFlags.reportFormat != null;
   verifier.trustSpec = effectiveFlags.trustSpec;
   verifier.includes = (path: String) => !path.startsWith('zena:');
   if (!effectiveFlags.replay) {
@@ -223,9 +245,12 @@ async function verifyPackage(target: String, flags: VerifyFlags): Future<i32> {
         );
         if (recordedPkg != null && result.verdict != Verdict.Proved) {
           let place = if (result.line == 0) result.path else `${result.path}:${result.line}:${result.column}`;
-          console.log(
-            `${place}: replay failed for recorded proof in '${recordedPkg}': ${result.describe()}`
-          );
+          let msg = `${place}: replay failed for recorded proof in '${recordedPkg}': ${result.describe()}`;
+          if (effectiveFlags.reportFormat == 'json') {
+            console.error(msg);
+          } else {
+            console.log(msg);
+          }
           replayFailed = true;
         }
       }
@@ -248,10 +273,14 @@ async function verifyPackage(target: String, flags: VerifyFlags): Future<i32> {
   // and tests against an interface, on a class a client can extend and
   // on a stand-in for a type parameter (docs/design/library-proofs.md,
   // "Open operations").
-  console.log(
+  let openNote =
     `${name} was verified as it is compiled on its own. What a client's subclass overrides, ` +
-    'and the class a client passes for a type parameter, are read as unknown.'
-  );
+    'and the class a client passes for a type parameter, are read as unknown.';
+  if (effectiveFlags.reportFormat == 'json') {
+    console.error(openNote);
+  } else {
+    console.log(openNote);
+  }
   return finalCode;
 }
 
@@ -397,7 +426,7 @@ export async function buildFileWithVerification(
 
     let verifier = new Verifier();
     verifier.specOnly = !request.verify;
-    verifier.checkTraps = request.verify && request.strict;
+    verifier.checkTraps = request.verify && (request.strict || request.reportFormat != null);
     verifier.trustSpec = request.trustSpec;
     verifier.includes = (path) => !path.startsWith('zena:');
     if (request.verify && !request.replay) {
@@ -414,6 +443,15 @@ export async function buildFileWithVerification(
     }
 
     compileForVerification(program, target, interner, verifier);
+
+    let isJsonReport = request.reportFormat == 'json';
+    let logLine = (msg: String) => {
+      if (isJsonReport) {
+        console.error(msg);
+      } else {
+        console.log(msg);
+      }
+    };
 
     // Report faults and skipped `--trust-spec` obligations.
     var faults = 0;
@@ -440,7 +478,7 @@ export async function buildFileWithVerification(
           );
           if (recordedPkg != null && result.verdict != Verdict.Proved) {
             let place = if (result.line == 0) result.path else `${result.path}:${result.line}:${result.column}`;
-            console.log(
+            logLine(
               `${place}: replay failed for recorded proof in '${recordedPkg}': ${result.describe()}`
             );
             faults += 1;
@@ -455,11 +493,11 @@ export async function buildFileWithVerification(
       };
       if (isFault) {
         let place = if (result.line == 0) result.path else `${result.path}:${result.line}:${result.column}`;
-        console.log(`${place}: ${result.describe()}`);
+        logLine(`${place}: ${result.describe()}`);
         faults += 1;
       } else if (options.verbose && request.verify) {
         let place = if (result.line == 0) result.path else `${result.path}:${result.line}:${result.column}`;
-        console.log(`${place}: ${result.describe()}`);
+        logLine(`${place}: ${result.describe()}`);
       }
     }
     // Without `--replay`, report unverified dependency runtime checks
@@ -493,35 +531,71 @@ export async function buildFileWithVerification(
         let isTrapFault = trap.verdict != Verdict.Proved;
         if (isTrapFault || options.verbose) {
           let place = if (trap.line == 0) trap.path else `${trap.path}:${trap.line}:${trap.column}`;
-          console.log(`${place}: ${trap.describe()}`);
+          logLine(`${place}: ${trap.describe()}`);
         }
         if (isTrapFault) {
           faults += 1;
         }
       }
     }
-    printTrustedSpec(trusted);
+    printTrustedSpec(trusted, isJsonReport);
     for (let skipped in verifier.skipped) {
       console.error(`${skipped.functionName}: not read (${skipped.reason})`);
       faults += 1;
-    }
-    if (faults > 0) {
-      throw new CompileFailure(
-        `${request.source.value} failed verification (${counted(faults, 'fault')})`
-      );
     }
 
     if (request.verify) {
       provedChecks = collectProvedChecksForBuild(
         verifier, program, isOwn, request.replay
       );
+    }
+
+    let emitCoverageReport = () => {
+      let checks = provedChecks;
+      if (request.verify && request.reportFormat != null && checks != null) {
+        let ownFiles = new GrowableArray<String>();
+        for (let unit in program.units) {
+          if (isOwn(unit.ast.path)) {
+            ownFiles.push(unit.ast.path);
+          }
+        }
+        ownFiles.sort((a, b) => a.compareTo(b));
+        let buildChecks = countBuildChecks(
+          verifier, checks, depKeptByPackage, options.debug
+        );
+        let cov = computeReport(
+          verifier, program, ownFiles, false, request.trustSpec, isOwn, buildChecks, false
+        );
+        if (isJsonReport) {
+          console.log(formatReportJson(cov));
+        } else {
+          console.log(formatReportText(cov));
+        }
+      }
+    };
+
+    if (faults > 0) {
+      emitCoverageReport();
+      throw new CompileFailure(
+        `${request.source.value} failed verification (${counted(faults, 'fault')})`
+      );
+    }
+
+    if (request.verify) {
       for (let {key, value} in depKeptByPackage) {
-        console.log(
+        logLine(
           `Note: ${counted(value, 'runtime check')} in dependency '${key}' could be removed ` +
           'if verified (pass --replay to verify dependencies and eliminate proved checks).'
         );
       }
     }
+
+    let status = await session.emitChecked(entryRel, out.value, checked, provedChecks);
+    if (status != 0) {
+      throw new CompileFailure(`${request.source.value} did not compile`);
+    }
+    emitCoverageReport();
+    return;
   }
 
   let status = await session.emitChecked(entryRel, out.value, checked, provedChecks);
@@ -654,6 +728,66 @@ function collectProvedChecksForBuild(
   return new ProvedChecks(provedClauses, provedCasts);
 }
 
+/**
+ * Counts distinct runtime contract and refinement-cast checks eliminated
+ * vs kept by `zena build --verify`.
+ */
+function countBuildChecks(
+  verifier: Verifier,
+  provedChecks: ProvedChecks,
+  depKeptByPackage: HashMap<String, i32>,
+  debugBuild: boolean,
+): BuildCheckElimination {
+  let seenClauses = new HashSet<NodeId>();
+  let seenCasts = new HashSet<String>();
+  var eliminated = 0;
+  var kept = 0;
+
+  for (let result in verifier.results) {
+    let clause = result.clause;
+    if (clause.mode == ContractMode.Spec) {
+      continue;
+    }
+    if (clause.mode == ContractMode.Debug && !debugBuild) {
+      continue;
+    }
+    let cast = result.castNode;
+    if (cast != null) {
+      let castKey = `${cast.id as i32}:${clause.id as i32}`;
+      if (seenCasts.has(castKey)) {
+        continue;
+      }
+      seenCasts.add(castKey);
+      let isEliminated = if (let (true, set) = provedChecks.casts.get(cast.id)) {
+        set.has(clause.id)
+      } else {
+        false
+      };
+      if (isEliminated) {
+        eliminated += 1;
+      } else {
+        kept += 1;
+      }
+      continue;
+    }
+    if (seenClauses.has(clause.id)) {
+      continue;
+    }
+    seenClauses.add(clause.id);
+    if (provedChecks.clauses.has(clause.id)) {
+      eliminated += 1;
+    } else {
+      kept += 1;
+    }
+  }
+
+  for (let {value} in depKeptByPackage) {
+    kept += value;
+  }
+
+  return new BuildCheckElimination(eliminated, kept);
+}
+
 function calleeFromBody(body: IrBody, inst: i32): WasmFunction | null {
   let refIdx = body.b[inst];
   if (refIdx < 0 || refIdx >= body.refTable.length) {
@@ -729,11 +863,18 @@ function packageDirForPath(
 }
 
 /** Prints skipped `spec` obligations under `--trust-spec`. */
-function printTrustedSpec(trusted: GrowableArray<ClauseResult>): void {
+function printTrustedSpec(trusted: GrowableArray<ClauseResult>, toStderr: boolean = false): void {
   if (trusted.length == 0) {
     return;
   }
-  console.log(
+  let writeLine = (msg: String) => {
+    if (toStderr) {
+      console.error(msg);
+    } else {
+      console.log(msg);
+    }
+  };
+  writeLine(
     `Skipped ${counted(trusted.length, 'spec obligation')} (--trust-spec):`
   );
   for (let result in trusted) {
@@ -743,7 +884,7 @@ function printTrustedSpec(trusted: GrowableArray<ClauseResult>): void {
     } else {
       `${result.functionName}: the call of '${result.callee}': '${result.clause.text}'`
     };
-    console.log(`  ${place}: ${subject}`);
+    writeLine(`  ${place}: ${subject}`);
   }
 }
 
@@ -774,6 +915,14 @@ function report(
   flags: VerifyFlags,
   isOwn: ((path: String) => boolean)? = null,
 ): i32 {
+  let isJson = flags.reportFormat == 'json';
+  let logLine = (msg: String) => {
+    if (isJson) {
+      console.error(msg);
+    } else {
+      console.log(msg);
+    }
+  };
   let lines = new GrowableArray<ReportLine>();
   let trusted = new GrowableArray<ClauseResult>();
   var proved = 0;
@@ -810,7 +959,7 @@ function report(
       let l = if (loc == null) 0 else lineAt(loc.path, loc.start);
       let c = if (loc == null) 0 else columnAt(loc.path, loc.start);
       let place = if (l == 0) p else `${p}:${l}:${c}`;
-      console.log(`Skipped spec obligation (--trust-spec): ${place}: '${missing.clause.text}'`);
+      logLine(`Skipped spec obligation (--trust-spec): ${place}: '${missing.clause.text}'`);
       continue;
     }
     let isFault = isReachable && (isSpec || flags.strict);
@@ -855,7 +1004,7 @@ function report(
     for (let line in sorted(lines, file)) {
       if (line.isFault || flags.listAll) {
         let place = if (line.line == 0) file else `${line.path}:${line.line}:${line.column}`;
-        console.log(`${place}: ${line.text}`);
+        logLine(`${place}: ${line.text}`);
       }
     }
   }
@@ -863,11 +1012,11 @@ function report(
     for (let line in sorted(lines, file)) {
       if (line.isFault || flags.listAll) {
         let place = if (line.line == 0) file else `${line.path}:${line.line}:${line.column}`;
-        console.log(`${place}: ${line.text}`);
+        logLine(`${place}: ${line.text}`);
       }
     }
   }
-  printTrustedSpec(trusted);
+  printTrustedSpec(trusted, isJson);
   for (let skipped in verifier.skipped) {
     console.error(`${skipped.functionName}: not read (${skipped.reason})`);
   }
@@ -884,7 +1033,20 @@ function report(
   if (verifier.skipped.length > 0) {
     summary = `${summary}, ${counted(verifier.skipped.length, 'function')} not read`;
   }
-  console.log(summary);
+  if (!isJson) {
+    console.log(summary);
+  }
+  if (flags.reportFormat != null) {
+    let cov = computeReport(
+      verifier, program, files, isPackage, flags.trustSpec, isOwn, null, true
+    );
+    if (isJson) {
+      console.log(formatReportJson(cov));
+    } else {
+      console.log('');
+      console.log(formatReportText(cov));
+    }
+  }
   return if (faults > 0 || verifier.skipped.length > 0) 1 else 0;
 }
 

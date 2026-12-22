@@ -142,6 +142,12 @@ function describe() {
             type: OptionType.Flag,
             help: 'With --verify, ignore recorded proof files and re-run the solver to confirm them',
           },
+          'report' => {
+            type: OptionType.OptionalString,
+            implicitVal: 'text',
+            allowed: ['text', 'json'],
+            help: 'With --verify, print a verification coverage report (text or json)',
+          },
           'batch' => {
             type: OptionType.Flag,
             help: 'Compile multiple (entry, output) pairs on one compiler session',
@@ -170,6 +176,12 @@ function describe() {
           'replay' => {
             type: OptionType.Flag,
             help: 'With --verify, ignore recorded proof files and re-run the solver to confirm them',
+          },
+          'report' => {
+            type: OptionType.OptionalString,
+            implicitVal: 'text',
+            allowed: ['text', 'json'],
+            help: 'With --verify, print a verification coverage report (text or json)',
           },
           'verbose' => {
             type: OptionType.Flag,
@@ -541,8 +553,11 @@ async function build(
       return await buildFile(args, options, argument, path);
     }
   }
-  if (args.hasOption('verify') || args.getFlag('trust-spec') || args.getFlag('replay')) {
-    console.error('Error: --verify, --trust-spec, and --replay are only supported when building a .zena file');
+  if (
+    args.hasOption('verify') || args.hasOption('report') ||
+    args.getFlag('trust-spec') || args.getFlag('replay')
+  ) {
+    console.error('Error: --verify, --report, --trust-spec, and --replay are only supported when building a .zena file');
     return 2;
   }
   let jobs = parseJobsOption(args);
@@ -620,8 +635,11 @@ async function run(args: ParsedArgs, options: Options): Future<i32> {
     console.error('Error: --time is only supported when running a .zena file');
     return 2;
   }
-  if (args.hasOption('verify') || args.getFlag('trust-spec') || args.getFlag('replay')) {
-    console.error('Error: --verify, --trust-spec, and --replay are only supported when building a .zena file');
+  if (
+    args.hasOption('verify') || args.hasOption('report') ||
+    args.getFlag('trust-spec') || args.getFlag('replay')
+  ) {
+    console.error('Error: --verify, --report, --trust-spec, and --replay are only supported when building a .zena file');
     return 2;
   }
   let jobs = parseJobsOption(args);
@@ -660,8 +678,11 @@ async function test(
   let splitArgs = splitBuildExtraArgs(rawArgs, args.rest);
   let positional = splitArgs.positional;
   let extraArgs = splitArgs.extra;
-  if (args.hasOption('verify') || args.getFlag('trust-spec') || args.getFlag('replay')) {
-    console.error('Error: --verify, --trust-spec, and --replay are only supported when building a .zena file');
+  if (
+    args.hasOption('verify') || args.hasOption('report') ||
+    args.getFlag('trust-spec') || args.getFlag('replay')
+  ) {
+    console.error('Error: --verify, --report, --trust-spec, and --replay are only supported when building a .zena file');
     return 2;
   }
   let jobs = parseJobsOption(args);
@@ -773,12 +794,18 @@ async function buildFile(
     console.error('Error: --replay requires --verify');
     return 2;
   }
+  let reportFormat = args.getOption('report') ?? null;
+  if (reportFormat != null && !verify) {
+    console.error('Error: --report requires --verify');
+    return 2;
+  }
   let request = new CompileRequest(path);
   request.time = args.getFlag('time');
   request.verify = verify;
   request.strict = strict;
   request.trustSpec = args.getFlag('trust-spec');
   request.replay = replay;
+  request.reportFormat = reportFormat;
   if (let (true, target) = args.getOption('target')) {
     request.target = target;
   }

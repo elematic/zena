@@ -22,11 +22,11 @@ the `zena` command. The design is in
      for `zena check --verify`, `spec` clause enforcement on plain `check`
      and `build`, and `zena build --verify`: it runs `zena-lang:verifier` with
      `--verify=strict` (also enabled by `"verify": "strict"` in `zena-package.json`),
-     `--trust-spec`, and `--replay`, reads and writes source-hashed
-     `zena-proofs.json` files beside `zena-package.json`, and passes proved
-     checks into codegen check elimination (`emitChecked` / `ProvedChecks`)
-     without stripping dependency runtime checks unless `--replay` re-verifies
-     them.
+     `--report[=text|json]`, `--trust-spec`, and `--replay`, reads and writes
+     source-hashed `zena-proofs.json` files beside `zena-package.json`, and
+     passes proved checks into codegen check elimination (`emitChecked` /
+     `ProvedChecks`) without stripping dependency runtime checks unless
+     `--replay` re-verifies them.
    - `zena/pkg/` holds the `zena pkg` commands. `command.zena` describes
      their options (`describePkg`, which `main.zena`'s description
      includes) and runs the one given (`pkgCommand`). Beside it:

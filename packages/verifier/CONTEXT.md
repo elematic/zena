@@ -32,6 +32,10 @@ use the language as it is now.
   (`ProofRecord`, `ProofStore`, `normalizeSource`, `proofHashFor`,
   `buildProofRecord`, `parseProofRecord`, `stringifyProofRecord`,
   `hasSpecClauses`).
+- `src/report.zena`: verification coverage reports (`VerificationReport`,
+  `computeReport`, `emptyReport`, `formatReportText`, `formatReportJson`)
+  reporting SPARK Silver safety obligations, prover breakdown, analysis
+  reach, and informational public API specification coverage.
 - `src/main.zena`: the main library, which re-exports the others.
 - `test-files/`: Zena programs the tests verify.
 - `packages/cli/zena/verify.zena`, outside this package: the
