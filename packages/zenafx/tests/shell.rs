@@ -144,14 +144,15 @@ fn settle(scene: &GuestScene) {
     }
 }
 
+/// The text runs a frame draws. A run that is gone by the time the text is
+/// read is left out, as the renderer draws nothing for it: see
+/// `drawn_texts` in `native_terminal.rs`.
 fn drawn_texts(scene: &mut GuestScene) -> Vec<String> {
     with_frame(scene, |commands, text| {
         commands
             .iter()
             .filter_map(|c| match c {
-                Command::Glyphs(g) => {
-                    Some(text.get(g.run).expect("live text run").content().to_owned())
-                }
+                Command::Glyphs(g) => text.get(g.run).map(|run| run.content().to_owned()),
                 _ => None,
             })
             .collect()
