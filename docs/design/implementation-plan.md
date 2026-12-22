@@ -202,8 +202,9 @@ Error>` becomes writable.
 - **O3.5 — `affine T` type parameters** and container opt-in, landing lazily one
   container at a time. The one cross-track dependency: needs **A0's member-level
   `where` bounds**. `Array<Unmanaged<Conn>>` covers the interim.
-- **O4 — `isolated<T>`/`frozen<T>`/regions**, reusing O2. Reconcile
-  concurrency.md's vocabulary first.
+- **O4 — `Frozen<T>`, `Own<C>` over ordinary classes, regions**, reusing O2.
+  [concurrency.md](./concurrency.md) says which of these workers need and
+  when (its stage 7).
 
 ## R3 — the flip (one migration event)
 

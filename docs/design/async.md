@@ -2,11 +2,9 @@
 
 Status: **Proposal** (2026-08). The focused v1 design for asynchronous
 functions, building directly on the generator split pass
-([generators.md](generators.md) §5, implemented). Supersedes the v1
-portions of [concurrency.md](concurrency.md), which remains the wider
-exploration (workers, channels, shared memory, WASI P3 threading);
-its stackless-only decision and its JS-style semantics survey carry
-over unchanged.
+([generators.md](generators.md) §5, implemented).
+[concurrency.md](concurrency.md) is the overview of concurrency and the
+plan for parallelism with workers.
 
 The organizing claim: **async needs no new compilation machinery and
 almost no host machinery.** The split pass already turns suspendable
@@ -507,7 +505,7 @@ we choose to expose. It is _not_ needed for v1.
   is still uneven, and mixing it with our own executor buys two
   schedulers. It stays interesting later for one thing only:
   sync-looking FFI over promise-returning imports in JS-only builds
-  (concurrency.md's survey stands). Revisit post-v1 if that need
+  (concurrency.md, "Alternatives considered"). Revisit post-v1 if that need
   materializes.
 - **WASI P3 / component-model async**: the callback ABI (export
   returns EXIT/YIELD/WAIT + companion callback) maps almost 1:1 onto

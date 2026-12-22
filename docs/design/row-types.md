@@ -12,8 +12,7 @@ a new `ρ`-variable calculus. It revises parts of
 [records-and-tuples.md](records-and-tuples.md) (width subtyping, exact
 record types, spread) and [destructuring.md](destructuring.md) (rest
 patterns, exhaustiveness), and lays shared foundations for a possible
-future effect-row system (see [generators.md](generators.md) §8 and the
-sequencing note in [concurrency.md](concurrency.md)).
+future effect-row system (see [generators.md](generators.md) §8).
 
 The headline claims, defended below:
 

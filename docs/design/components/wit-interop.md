@@ -436,8 +436,8 @@ Three hazards, specific to WIT:
 
 This is not a WIT-specific problem. `zena:fs` descriptors, `zena:memory`
 allocations, and FFI handles all have the same shape, and
-[concurrency.md](../concurrency.md)'s `isolated<T>`/`frozen<T>`/`borrow` is the
-same machinery from the parallelism side. The unified ownership system lives in
+[concurrency.md](../concurrency.md)'s workers use the same machinery for
+channel ends and remote objects. The unified ownership system lives in
 **[ownership.md](../ownership.md)**.
 
 ### How synthesized wrappers use ownership
@@ -615,7 +615,7 @@ exhaustiveness over literal `true`/`false` tags (see
 - [ownership.md](../ownership.md) — unified resource-management model (Part 6)
 - [filesystem.md](../filesystem.md) — filesystem design
 - [exceptions.md](../exceptions.md) — `try`/`finally`, whose lowering scope-exit release shares
-- [concurrency.md](../concurrency.md) — async/CPS and `isolated<T>`/`frozen<T>`/`borrow`
+- [concurrency.md](../concurrency.md) — concurrency overview and workers
 - [implementation-plan.md](../implementation-plan.md) — language implementation plan
 - [linear-memory.md](../linear-memory.md) — `zena:memory`
 - [package-manifest.md](../package-manifest.md) — specifier and resolution machinery
