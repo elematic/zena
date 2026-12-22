@@ -32,7 +32,7 @@ import {
 } from '../wasm.zena';
 import { SymbolId, Symbol, noSymbolId } from '../../scope/symbol.zena';
 import {
-  getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeTuple, pendingNoneTuple, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases, setStringClassSpecializationKey,
+  getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, functionIdWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeTuple, pendingNoneTuple, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases, setStringClassSpecializationKey,
 } from '../codegen-utils.zena';
 import {
   allClassMembers, typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, recordsShareLayout, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf, boxedTupleUnionLayout, isTupleOrTupleUnion, unwrapExtensionForEq, unwrapExtensionType,
@@ -4460,6 +4460,29 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         }
       }
     }
+    // A name an id is taken of, as the argument for a `FunctionId<F>`
+    // parameter or of a `functionId(f)` call: the function also gets a
+    // number.
+    if (model.getFunctionIdReference(ident) != null) {
+      this.#numberFunction(ident, model, nodeType);
+    }
+  }
+
+  /**
+   * Numbers the function `ident` names, a name an id is taken of
+   * (`WasmModule.numberedFunctions`). The key is
+   * the one `discoverIdentifierReferenceAsValue` registered the
+   * function's wrapper under, and lowering looks it up by the same key.
+   */
+  #numberFunction(ident: Identifier, model: SemanticModel, type: FunctionType): void {
+    let key = functionIdWrapperKey(model, ident, type);
+    if (key != null) {
+      if (let (true, wrapper) = this.pass.wasm.functionValueWrappers.get(key)) {
+        this.pass.wasm.addNumberedFunction(wrapper, type);
+        return;
+      }
+    }
+    throw new Error(`no function value was registered for '${ident.name}', which a function id is taken of`);
   }
 
   registerWrapper(keyName: String, ft: FunctionType, targetWasmFunc: WasmFunction, model: SemanticModel): void {

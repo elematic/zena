@@ -1840,6 +1840,63 @@ reads[2](); // 2
 A variable declared inside a loop body is likewise a new variable each time the
 declaration runs.
 
+### Function Ids
+
+A function value is an object in the heap of the instance that made it, so it
+cannot be handed to another instance of the program, such as a worker. What
+crosses is the function's id: a number that names a top-level function, and
+that every instance of one build of the program finds the same function
+with. Its type is `FunctionId<F>`, from `zena:worker`.
+
+The name of a top-level function, written as the argument for a parameter of
+type `FunctionId<F>`, becomes the function's id. `functionOf` gives the
+function back from an id:
+
+```zena
+import {FunctionId, functionId, functionOf} from 'zena:worker';
+
+type Speak = (text: String) => String;
+
+function shout(text: String): String {
+  return text + '!';
+}
+
+function say(speak: FunctionId<Speak>, text: String): String {
+  return functionOf(speak)(text);
+}
+
+say(shout, 'hey'); // 'hey!'
+```
+
+The argument has to be the function's name, because the compiler picks the
+number where the function is named. A variable that holds a function has no
+id, since the compiler cannot tell which function it holds. Neither has an
+arrow function, a generic function, or a function declared with `declare`.
+The function's type has to be `F` itself, and not a type that is only
+assignable to `F`.
+
+```zena
+let held: Speak = shout;
+say(held, 'hey'); // Error: 'held' is a variable, and the compiler cannot
+                  // tell which function it holds.
+```
+
+Only an argument of a call or of `new` becomes an id. Anywhere else a
+function's name is the function value, so assigning one to a variable of
+type `FunctionId<Speak>`, or returning one, is a type error. `functionId`
+gives the id there, under the same rule for its argument:
+
+```zena
+let id: FunctionId<Speak> = functionId(shout);
+say(id, 'hey'); // 'hey!'
+```
+
+`FunctionId<F>` is an opaque type over `i32`. A `FunctionId<Speak>` is not
+an `i32` and not a `FunctionId` of another function type, and a program
+cannot make one from a number: every id it holds came from a function's
+name, so `functionOf` always finds a function of type `F`. `id as i32` gives
+the number, which means nothing to another build of the program.
+
 ### Generic Functions
 
 Functions can be generic by specifying type parameters before the parameter

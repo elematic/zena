@@ -35,13 +35,14 @@ classes (`Range`, `BoundedRange`, `FromRange`, `ToRange`, `FullRange`) and
 
 ## Async
 
-| Library        | What it holds                                                                                                                   |
-| :------------- | :------------------------------------------------------------------------------------------------------------------------------ |
-| `zena:async`   | `Future`, `Completer`, `TaskGroup`, `AsyncScope`, `currentScope`, `checkCancellation`, `AsyncIterator`, `AsyncIterable`         |
-| `zena:task`    | Policies over an operation `() => Future<T>`: `timeout`, `deadline`, `retry`, `fallback`, `hedge`; `Task` with observable state |
-| `zena:stream`  | `Stream<T>` and `StreamWriter<T>` with backpressure, `readAllBytes`, `readAllText`, `Multicast`                                 |
-| `zena:time`    | `sleep`, `monotonic`, `Instant`, `Duration`, `milliseconds`                                                                     |
-| `zena:signals` | `State`, `Computed`, `effect`, `batch`, `Watcher`: the TC39 signals proposal. `AsyncComputed`, `isPending` for async values     |
+| Library        | What it holds                                                                                                                                                                                 |
+| :------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zena:async`   | `Future`, `Completer`, `TaskGroup`, `AsyncScope`, `currentScope`, `checkCancellation`, `AsyncIterator`, `AsyncIterable`                                                                       |
+| `zena:task`    | Policies over an operation `() => Future<T>`: `timeout`, `deadline`, `retry`, `fallback`, `hedge`; `Task` with observable state                                                               |
+| `zena:stream`  | `Stream<T>` and `StreamWriter<T>` with backpressure, `readAllBytes`, `readAllText`, `Multicast`                                                                                               |
+| `zena:time`    | `sleep`, `monotonic`, `Instant`, `Duration`, `milliseconds`                                                                                                                                   |
+| `zena:signals` | `State`, `Computed`, `effect`, `batch`, `Watcher`: the TC39 signals proposal. `AsyncComputed`, `isPending` for async values                                                                   |
+| `zena:worker`  | `FunctionId<F>`: a number that names a top-level function in every instance of the program, made from the function's name where a parameter has the type, or by `functionId(f)`; `functionOf` |
 
 ## Data and text
 

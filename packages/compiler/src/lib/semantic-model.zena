@@ -129,6 +129,7 @@ export final class ModelIndex {
    */
   #ranges = new GrowableArray<ModelRange>();
   var hasFunctionValueRefs = false;
+  var hasFunctionIdReferences = false;
 
   /**
    * Nodes minted after parsing — by the scope builder or the checker —
@@ -259,6 +260,9 @@ export final class ModelIndex {
     this.#addRange(model);
     if (model.hasFunctionValueRefs()) {
       this.hasFunctionValueRefs = true;
+    }
+    if (model.hasFunctionIdReferences()) {
+      this.hasFunctionIdReferences = true;
     }
 
     // The range answers for every parsed node; what is left to record
@@ -993,6 +997,54 @@ export final class SemanticModel {
 
   hasFunctionValueRefs(): boolean {
     return this.#functionValueRefs != null;
+  }
+
+  /**
+   * Each `Identifier` whose function an id is taken of, with the type
+   * of the function it names (checker/function-id.zena): a name written
+   * as the argument for a `FunctionId<F>` parameter, and the argument
+   * of a `functionId(f)` call. Reachability numbers the function when
+   * it registers this reference to it, as it registers any function
+   * used as a value. The first kind of name lowers to the number, and
+   * so does the `functionId` call around the second.
+   */
+  var #functionIdReferences: NodeMap<FunctionType> | null = null;
+
+  setFunctionIdReference(node: Node, type: FunctionType): void {
+    var references = this.#functionIdReferences;
+    if (references == null) {
+      references = new NodeMap<FunctionType>();
+      this.#functionIdReferences = references;
+    }
+    references[node] = type;
+    let {index} = this;
+    if (index != null) {
+      index.hasFunctionIdReferences = true;
+    }
+  }
+
+  hasFunctionIdReferences(): boolean {
+    return this.#functionIdReferences != null;
+  }
+
+  getFunctionIdReferenceDirect(node: Node): FunctionType | null {
+    let references = this.#functionIdReferences;
+    if (references == null) { return null; }
+    return references.get(node) ?? null;
+  }
+
+  /** The function type recorded by `setFunctionIdReference`, or null. */
+  getFunctionIdReference(node: Node): FunctionType | null {
+    let type = this.getFunctionIdReferenceDirect(node);
+    if (type != null) { return type; }
+    let {index} = this;
+    if (index != null && index.hasFunctionIdReferences) {
+      let owner = index.ownerOfNode(node.id);
+      if (owner != null && owner != this) {
+        return owner.getFunctionIdReferenceDirect(node);
+      }
+    }
+    return null;
   }
 
   isFunctionValueRefDirect(node: Node): boolean {

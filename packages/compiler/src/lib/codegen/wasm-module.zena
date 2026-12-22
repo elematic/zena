@@ -1612,6 +1612,16 @@ export final class ClassSubstitutions {
 }
 
 /**
+ * A function an id is taken of: the wrapper a function value of it is
+ * made around, and the function's type.
+ */
+export final class NumberedFunction {
+  wrapper: WasmFunction;
+  type: FunctionType;
+  new(this.wrapper, this.type);
+}
+
+/**
  * One async export on the component target other than the entry: its
  * kebab-case export name, and the adapter the component lifts.
  *
@@ -2561,6 +2571,16 @@ export final class WasmModule {
   closureFunctions = new NodeMap<WasmFunction>();
   specializedClosures = new Map<ClosureSpecializationKey, WasmFunction>();
   functionValueWrappers = new Map<FunctionValueWrapperKey, WasmFunction>();
+  /**
+   * The functions that reached code takes an id of, by a name passed
+   * for a `FunctionId<F>` parameter or a `functionId(f)` call, each by
+   * the wrapper a value of it is made around. A function's
+   * number is its index here, so the numbers follow the order
+   * reachability finds the uses in, which is the same for every
+   * compile of one program.
+   */
+  numberedFunctions = new Array<NumberedFunction>();
+  #functionNumbers = new Map<WasmFunction, i32>();
   templateLiteralGlobals = new NodeMap<WasmGlobal>();
   uiTemplateGlobals = new NodeMap<WasmGlobal>();
   genericFunctions = new Map<SymbolId, FunctionExpression>();
@@ -3441,6 +3461,23 @@ export final class WasmModule {
   /** To call after replacing or reordering `functions` in place. */
   invalidateFunctionIndex(): void {
     this.#functionIndex = null;
+  }
+
+  /**
+   * Gives the function behind `wrapper` a number, if it has none, for a
+   * name that an id is taken of (`numberedFunctions`).
+   */
+  addNumberedFunction(wrapper: WasmFunction, type: FunctionType): void {
+    if (this.#functionNumbers.has(wrapper)) {
+      return;
+    }
+    this.#functionNumbers[wrapper] = this.numberedFunctions.length;
+    this.numberedFunctions.push(new NumberedFunction(wrapper, type));
+  }
+
+  /** The number `addNumberedFunction` gave, or -1. */
+  functionNumberOf(wrapper: WasmFunction): i32 {
+    return this.#functionNumbers.get(wrapper) ?? -1;
   }
 
   addFunction(func: WasmFunction): void {

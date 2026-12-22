@@ -1,0 +1,92 @@
+// @mode: run
+// @stdout: hey!\nhey...\ntrue true false\n42\n42\n7 seven\nhey!\nhey...\nspeak! plain
+
+// Ids of functions imported from another library, of functions of
+// several types, and of an async function; as an argument of a function,
+// of a method, of an overloaded method, of a constructor and of a
+// generic function. Numbers are per program, and one function has one
+// number however its id is taken.
+
+import {FunctionId, functionId, functionOf} from 'zena:worker';
+
+import {later, shout, whisper} from './function_id_entries.zena';
+
+type Speak = (text: String) => String;
+type Later = (n: i32) => Future<i32>;
+
+function local(text: String): String {
+  return text;
+}
+
+function twice(n: i32): i32 {
+  return n * 2;
+}
+
+function word(n: i32): String {
+  return if (n == 7) 'seven' else 'other';
+}
+
+function say(id: FunctionId<Speak>, text: String): String {
+  return functionOf(id)(text);
+}
+
+function numberOf(id: FunctionId<Speak>): i32 {
+  return id as i32;
+}
+
+function pick(loud: boolean): FunctionId<Speak> {
+  return if (loud) functionId(shout) else functionId(whisper);
+}
+
+/** The type arguments come from the function that is named. */
+function apply<A, R>(id: FunctionId<(a: A) => R>, argument: A): R {
+  return functionOf(id)(argument);
+}
+
+class Speaker {
+  #id: FunctionId<Speak>;
+
+  new(this.#id);
+
+  say(text: String): String {
+    return functionOf(this.#id)(text);
+  }
+
+  sayWith(id: FunctionId<Speak>, text: String): String {
+    return functionOf(id)(text);
+  }
+
+  // Overloads: the function's type selects one.
+  describe(id: FunctionId<Speak>): String {
+    return functionOf(id)('speak');
+  }
+
+  describe(text: String): String {
+    return text;
+  }
+}
+
+export async function main(): Future<void> {
+  console.log(say(shout, 'hey'));
+  console.log(say(pick(false), 'hey'));
+
+  // One function has one number, wherever and however it is named.
+  let first = functionId(shout);
+  let sameAsCall = (first as i32) == numberOf(shout);
+  let sameTwice = numberOf(shout) == numberOf(shout);
+  let sameAsOther = numberOf(shout) == numberOf(local);
+  console.log(`${sameAsCall} ${sameTwice} ${sameAsOther}`);
+
+  let asynchronous: FunctionId<Later> = functionId(later);
+  console.log(await functionOf(asynchronous)(41));
+
+  // Two more function types, so that `functionOf` has four
+  // specializations.
+  console.log(apply(twice, 21));
+  console.log(`${apply(twice, 3) + 1} ${apply(word, 7)}`);
+
+  let speaker = new Speaker(whisper);
+  console.log(speaker.sayWith(shout, 'hey'));
+  console.log(speaker.say('hey'));
+  console.log(`${speaker.describe(shout)} ${speaker.describe('plain')}`);
+}

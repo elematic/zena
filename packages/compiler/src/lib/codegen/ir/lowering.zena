@@ -9358,6 +9358,22 @@ export final class FunctionLowerer {
         };
         let wrapperKey = getFunctionValueWrapperKey(keyName, identT);
         if (let (true, wrapper) = this.wasm.functionValueWrappers.get(wrapperKey)) {
+          if (this.func.model.getFunctionIdReference(ident) != null) {
+            // The name is an argument for a `FunctionId<F>` parameter,
+            // where it stands for the function's id
+            // (checker/function-id.zena): the number reachability gave
+            // the function, as `functionId(f)` lowers to.
+            if (this.b.recorder != null) {
+              // A number belongs to the program, not to the family a
+              // template is learned from.
+              throw new TemplateAbandon('function id');
+            }
+            let number = this.wasm.functionNumberOf(wrapper);
+            if (number < 0) {
+              this.#bail('function id of a function without a number: ' + ident.name);
+            }
+            return this.b.constI32(number, new ValTypeI32());
+          }
           let closureStruct = getClosureStruct(this.wasm, identT);
           let funcVal = this.b.emit(IrOp.ref_func,
               closureStruct.fields[0].type, -1,

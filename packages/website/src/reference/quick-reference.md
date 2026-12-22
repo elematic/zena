@@ -351,6 +351,34 @@ function bad(y: i32): i32 {
 `async function load(): Future<i32>`. Type parameters go after the name:
 `function identity<T>(x: T): T`.
 
+### Function Ids
+
+A function's id is a number that names a top-level function in every
+instance of the program, such as a worker. The function's name, written as
+the argument for a `FunctionId<F>` parameter (from `zena:worker`), becomes
+its id, and `functionOf` gives the function back. It has to be the name: a
+variable that holds a function has no id. `functionId(shout)` is the same
+id, for a variable to hold.
+
+```zena
+import {FunctionId, functionId, functionOf} from 'zena:worker';
+
+type Speak = (text: String) => String;
+
+function shout(text: String): String {
+  return text + '!';
+}
+
+function say(speak: FunctionId<Speak>, text: String): String {
+  return functionOf(speak)(text);
+}
+
+say(shout, 'hey'); // 'hey!'
+
+let id: FunctionId<Speak> = functionId(shout);
+say(id, 'hey'); // 'hey!'
+```
+
 ### Generic Functions
 
 Generic functions work with multiple types while preserving type safety. Type

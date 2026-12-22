@@ -1,0 +1,103 @@
+// @mode: check
+// What becomes a function id: the name of a top-level function that has
+// a body and no type parameters, written as the argument for a
+// FunctionId parameter or passed to functionId.
+
+import {FunctionId, functionId} from 'zena:worker';
+
+type Unary = (n: i32) => i32;
+
+function double(n: i32): i32 {
+  return n * 2;
+}
+
+function half(n: i32): i32 {
+  return n >> 1;
+}
+
+function name(n: i32): String {
+  return `${n}`;
+}
+
+function same<T>(value: T): T {
+  return value;
+}
+
+class Animal {}
+class Dog extends Animal {}
+
+function makeDog(): Dog {
+  return new Dog();
+}
+
+var replaceable = (n: i32): i32 => n;
+
+@external("env", "host_function")
+declare function hostFunction(n: i32): i32;
+
+function take(id: FunctionId<Unary>): void {}
+
+function takeMaker(id: FunctionId<() => Animal>): void {}
+
+function takeAny<A, R>(id: FunctionId<(a: A) => R>): void {}
+
+class Taker {
+  new(id: FunctionId<Unary>);
+
+  take(id: FunctionId<Unary>): void {}
+}
+
+function check(big: boolean, passed: Unary): void {
+  // A name as the argument, of a function, a method and a constructor.
+  take(double);
+  takeAny(double);
+  let taker = new Taker(half);
+  taker.take(double);
+
+  // functionId, for a variable to hold, and an id passed on.
+  take(functionId(double));
+  let kept = functionId(half);
+  take(kept);
+  let chosen = if (big) functionId(double) else functionId(half);
+  take(chosen);
+
+  // Only an argument becomes an id.
+  let declared: FunctionId<Unary> = double; // @error: Type mismatch
+  take(if (big) double else half); // @error: The compiler cannot tell which function this expression gives
+
+  // A variable that holds a function.
+  let held: Unary = double;
+  take(held); // @error: 'held' is a variable, and the compiler cannot tell which function it holds
+  take(passed); // @error: 'passed' is a variable
+  take(replaceable); // @error: 'replaceable' is a variable
+  taker.take(held); // @error: 'held' is a variable
+  let other = new Taker(held); // @error: 'held' is a variable
+  take(functionId(held)); // @error: functionId takes the name of a top-level function. 'held' is a variable
+  take(functionId(passed)); // @error: 'passed' is a variable
+
+  // A function of another type.
+  take(name); // @error: The two have to be the same type
+  take(functionId(name)); // @error: Type mismatch
+
+  // A function type the function is only assignable to.
+  takeMaker(makeDog); // @error: The two have to be the same type
+  let wider = functionId<() => Animal>(makeDog); // @error: The two have to be the same type
+
+  // A generic function.
+  take(same); // @error: The generic function 'same' has no function id
+  let generic = functionId(same); // @error: The generic function 'same' has no function id
+
+  // An arrow function, and a function the host provides.
+  take((n: i32): i32 => n + 1); // @error: takes a function id or the name of a top-level function
+  let arrow = functionId((n: i32): i32 => n + 1); // @error: functionId takes the name of a top-level function
+  take(hostFunction); // @error: 'hostFunction' is declared without a body
+  let host = functionId(hostFunction); // @error: 'hostFunction' is declared without a body
+
+  // An ordinary value is not an id, and an id gives its number.
+  take(7); // @error: Type mismatch
+  let number: i32 = kept as i32;
+}
+
+function returned(): FunctionId<Unary> {
+  return double; // @error: Type mismatch
+}
