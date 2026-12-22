@@ -1,0 +1,107 @@
+/**
+ * The code the compiler writes for `encode` and `decode` of zena:worker
+ * (lib/codegen/ir/message-codec.zena), read from the emitted module.
+ * What the code does to a value is tested where it runs,
+ * packages/stdlib/tests/worker/message_codec_test.zena. Here: how many
+ * functions a type gets, how often an encoder asks the writer for
+ * room, and the types a message cannot hold.
+ */
+import { suite, test } from 'zena:test';
+import { equal, isTrue } from 'zena:assert';
+import { Compiler, checkCompilation, createCompiler } from '../lib/compiler.zena';
+import { loadWorkspace } from '../lib/package-manifest.zena';
+import { DiagnosticSeverity } from '../lib/diagnostics.zena';
+import { WatGenerator } from '../lib/codegen/wat-generator.zena';
+import { Program, CompilationUnit } from '../lib/program.zena';
+import { PlainHost, stdlibRoot } from './test-utils.zena';
+import { assertFunctionUses, assertFunctionUsesTimes } from './wat-invariants.zena';
+
+let fixtures = 'packages/compiler/test-files/messages';
+
+/** The module of the program at `path`, as text. */
+async function watOf(path: String): Future<String> {
+  let host = new PlainHost();
+  let compiler = createCompiler(host, {
+    stdlibRoot,
+    packages: await loadWorkspace(host, '.'),
+  });
+  let result = await compiler.compile({entry: path, target: 'core'});
+  let checked = checkCompilation(result);
+  for (let diagnostic in checked.diagnostics) {
+    if (diagnostic.severity == DiagnosticSeverity.Error) {
+      throw new Error(`${path}: ${diagnostic.message}`);
+    }
+  }
+  let units = new Array<CompilationUnit>();
+  var entryUnit: CompilationUnit | null = null;
+  for (let file in result.files) {
+    let checkedFile = checked.results[file.path];
+    if (checkedFile != null) {
+      let unit = {ast: file.ast, model: checkedFile.model};
+      units.push(unit);
+      if (file.ast.path == result.entry.ast.path) {
+        entryUnit = unit;
+      }
+    }
+  }
+  return new WatGenerator('core', false, 1).generate(new Program(units, entryUnit));
+}
+
+/** The message of the error that compiling `path` throws, or ''. */
+async function compileError(path: String): Future<String> {
+  try {
+    await watOf(path);
+  } catch (e) {
+    return e.message;
+  }
+  return '';
+}
+
+/** The functions the module defines whose names start with `prefix`. */
+function definitions(wat: String, prefix: String) {
+  var count = 0;
+  for (let chunk in wat.split('(func ')) {
+    if (chunk.startsWith(prefix)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export let tests = suite('worker message encoders, as emitted', () => {
+  test('a type gets one encoder and one decoder, whatever the number of calls', async () => {
+    let wat = await watOf(`${fixtures}/numbers.zena`);
+    equal(definitions(wat, '$$messageEncode'), 1);
+    equal(definitions(wat, '$$messageDecode'), 1);
+  });
+
+  test('an array of numbers is two requests for room and a store for each', async () => {
+    let wat = await watOf(`${fixtures}/numbers.zena`);
+    // One request for the length and one for every element together.
+    // A request for each element is what made a message of numbers
+    // slow (docs/design/concurrency.md, "What a worker and a message
+    // cost").
+    assertFunctionUsesTimes(wat, '$$messageEncode', 'call $$messageRoom', 2,
+      'an encoder asks for the room of an array of numbers once');
+    assertFunctionUses(wat, '$$messageEncode', ['f64.store', 'array.get'],
+      'an element is read from the array and stored in the message');
+    assertFunctionUsesTimes(wat, '$$messageDecode', 'call $$messageTake', 1,
+      'a decoder takes the bytes of an array of numbers once');
+    assertFunctionUses(wat, '$$messageDecode', ['call $$messageCount', 'f64.load', 'array.set'],
+      'the length is checked against the message, and an element is loaded into the array');
+  });
+
+  test('reading an array whose elements cannot be assigned is an error', async () => {
+    let message = await compileError(`${fixtures}/read-array-literal.zena`);
+    isTrue(message.contains("cannot be read as 'ImmutableArray<i32>'"),
+      `expected the error to name the type, got: ${message}`);
+    isTrue(message.contains("'FixedArray'"),
+      `expected the error to name the type to read instead, got: ${message}`);
+  });
+
+  test('a class in a message is an error until classes have encoders', async () => {
+    let message = await compileError(`${fixtures}/class-in-message.zena`);
+    isTrue(message.contains("A worker message cannot hold the class 'Point' yet"),
+      `expected the error to name the class, got: ${message}`);
+  });
+});

@@ -1,0 +1,162 @@
+// `Sender<T>` and `Receiver<T>` of zena:worker: channels of values, over
+// the byte channels that `channel_test.zena` covers and the encoders
+// that `message_codec_test.zena` covers.
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue } from 'zena:assert';
+import { Own, fixed } from 'zena:core';
+import {
+  ByteReceiver,
+  ByteSender,
+  Receiver,
+  Sender,
+  WorkerOutcome,
+  byteChannel,
+  channel,
+  startWorker,
+} from 'zena:worker';
+
+type Order = {id: i32, lines: FixedArray<(String, i32)>};
+type Reply = {id: i32, total: i32, biggest: String | null};
+
+/** Answers each order with the sum of its lines and the name of the biggest. */
+async function totals(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  let orders = new Receiver<Order>(input);
+  let replies = new Sender<Reply>(output);
+  while (let (true, order) = await orders.receive()) {
+    var total = 0;
+    var most = 0;
+    var biggest: String | null = null;
+    for (let (name, count) in order.lines) {
+      total += count;
+      if (count > most) {
+        most = count;
+        biggest = name;
+      }
+    }
+    await replies.send({id: order.id, total, biggest});
+  }
+}
+
+export let tests = suite('worker typed channels', () => {
+  test('a channel carries values in order and closes with its sender', async () => {
+    let (sender, receiver) = channel<(String, i32)>(4);
+    isTrue(await sender.send(('bolt', 40)));
+    isTrue(await sender.send(('nut', 2)));
+    sender.close();
+    isTrue(sender.isClosed);
+    isFalse(await sender.send(('late', 0)));
+    if (let (true, (name, count)) = await receiver.receive()) {
+      equal(name, 'bolt');
+      equal(count, 40);
+    } else {
+      isTrue(false, 'the first value is missing');
+    }
+    if (let (true, (name, count)) = await receiver.receive()) {
+      equal(name, 'nut');
+      equal(count, 2);
+    } else {
+      isTrue(false, 'the second value is missing');
+    }
+    if (let (true, _) = await receiver.receive()) {
+      isTrue(false, 'a closed channel gave a value');
+    }
+  });
+
+  test('a channel of numbers gives numbers', async () => {
+    let (sender, receiver) = channel<f64>();
+    await sender.send(1.5);
+    await sender.send(-2.5);
+    sender.close();
+    var sum = 0.0;
+    while (let (true, value) = await receiver.receive()) {
+      sum += value;
+    }
+    equal(sum, -1.0);
+  });
+
+  test('sends that wait at the same time each keep their own message', async () => {
+    // The channel holds one message, so the second and third sends wait
+    // while the first is in it, each with its message written.
+    let (sender, receiver) = channel<String>(1);
+    let first = sender.send('one');
+    let second = sender.send('two');
+    let third = sender.send('three, which is longer than the others');
+    var seen = '';
+    var received = 0;
+    while (received < 3) {
+      if (let (true, text) = await receiver.receive()) {
+        seen = `${seen}[${text}]`;
+      }
+      received += 1;
+    }
+    equal(seen, '[one][two][three, which is longer than the others]');
+    isTrue(await first);
+    isTrue(await second);
+    isTrue(await third);
+    // The next send takes a writer one of those left behind.
+    isTrue(await sender.send('four'));
+    if (let (true, text) = await receiver.receive()) {
+      equal(text, 'four');
+    } else {
+      isTrue(false, 'the fourth value is missing');
+    }
+  });
+
+  test('clones of a sender write to one channel', async () => {
+    let (sender, receiver) = channel<i32>(4);
+    let other = sender.clone();
+    await sender.send(1);
+    await other.send(2);
+    sender.close();
+    await other.send(3);
+    other.close();
+    var sum = 0;
+    while (let (true, value) = await receiver.receive()) {
+      sum += value;
+    }
+    equal(sum, 6);
+  });
+
+  test('a message read as another type than it was sent as throws', async () => {
+    let (bytesIn, bytesOut) = byteChannel(2);
+    let sender = new Sender<(i32, i32)>(bytesIn);
+    let receiver = new Receiver<i32>(bytesOut);
+    await sender.send((1, 2));
+    var message = '';
+    try {
+      await receiver.receive();
+    } catch (e) {
+      message = e.message;
+    }
+    isTrue(message.contains('4 bytes after its value'), `got: ${message}`);
+  });
+
+  test('a worker reads orders and sends replies', async () => {
+    let (orders, workerInput) = channel<Order>();
+    let (workerOutput, replies) = channel<Reply>();
+    let worker = startWorker(totals, workerInput.takeBytes(), workerOutput.takeBytes());
+    isTrue(workerInput.isClosed);
+    await orders.send({id: 1, lines: fixed<(String, i32)>([('bolt', 40), ('nut', 2)])});
+    await orders.send({id: 2, lines: fixed<(String, i32)>([])});
+    if (let (true, reply) = await replies.receive()) {
+      equal(reply.id, 1);
+      equal(reply.total, 42);
+      isTrue(reply.biggest == 'bolt');
+    } else {
+      isTrue(false, 'the first reply is missing');
+    }
+    if (let (true, reply) = await replies.receive()) {
+      equal(reply.id, 2);
+      equal(reply.total, 0);
+      isTrue(reply.biggest == null);
+    } else {
+      isTrue(false, 'the second reply is missing');
+    }
+    orders.close();
+    let finished = await worker.wait();
+    isTrue(finished.outcome == WorkerOutcome.Returned);
+    if (let (true, _) = await replies.receive()) {
+      isTrue(false, 'a worker that ended sent a reply');
+    }
+  });
+});

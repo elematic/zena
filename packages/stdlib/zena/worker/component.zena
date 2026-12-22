@@ -25,7 +25,50 @@
  * the host reads the message from, and `sendMessage` sends what it
  * holds. `receiveMessage` fills a `MessageReader` (./message.zena).
  *
+ * A `Sender<T>` and a `Receiver<T>` are a channel of values of a
+ * `Sendable` type, over a byte channel: `send` writes the value to a
+ * message with code the compiler writes for `T` (`encode`), and
+ * `receive` makes an equal value from the message (`decode`). A message
+ * can hold numbers, booleans, enums, strings, tuples, records, arrays
+ * and `T | null` of these. A worker's entry takes byte ends and wraps
+ * them.
+ *
  * ## Examples
+ *
+ * ```zena
+ * import { Future } from 'zena:async';
+ * import { Own, fixed } from 'zena:core';
+ * import { ByteReceiver, ByteSender, Receiver, Sender, channel, startWorker } from 'zena:worker';
+ *
+ * type Line = {name: String, count: i32};
+ *
+ * async function total(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+ *   let lines = new Receiver<FixedArray<Line>>(input);
+ *   let totals = new Sender<i32>(output);
+ *   while (let (true, batch) = await lines.receive()) {
+ *     var sum = 0;
+ *     for (let line in batch) {
+ *       sum += line.count;
+ *     }
+ *     await totals.send(sum);
+ *   }
+ * }
+ *
+ * export async function main(): Future<i32> {
+ *   let (lines, workerInput) = channel<FixedArray<Line>>();
+ *   let (workerOutput, totals) = channel<i32>();
+ *   let worker = startWorker(total, workerInput.takeBytes(), workerOutput.takeBytes());
+ *   await lines.send(fixed<Line>([{name: 'bolt', count: 40}, {name: 'nut', count: 2}]));
+ *   if (let (true, sum) = await totals.receive()) {
+ *     console.log(`${sum} parts`);
+ *   }
+ *   lines.close();
+ *   await worker.wait();
+ *   return 0;
+ * }
+ * ```
+ *
+ * Byte messages, without the encoders:
  *
  * ```zena
  * import { Future } from 'zena:async';
@@ -50,7 +93,7 @@
  */
 
 import {Future} from 'zena:async';
-import {Disposable, Option, Own, ResourceCell, none} from 'zena:core';
+import {Disposable, Option, Own, ResourceCell, Sendable, none, some} from 'zena:core';
 import {
   Receiver as HostReceiver,
   Sender as HostSender,
@@ -73,10 +116,17 @@ import {
   resultArea,
 } from 'zena:wasi';
 import {FunctionId, functionIdFromNumber, functionOf} from './function-id.zena';
-import {MessageReader, MessageWriter, adoptMessage, messageStart} from './message.zena';
+import {
+  MessageReader,
+  MessageWriter,
+  adoptMessage,
+  decode,
+  encode,
+  messageStart,
+} from './message.zena';
 
 export {Finished, WorkerOutcome} from 'zena:host/workers';
-export {MessageReader, MessageWriter} from './message.zena';
+export {MessageReader, MessageWriter, decode, encode} from './message.zena';
 export {Sendable} from 'zena:core';
 export {FunctionId, functionId, functionOf} from './function-id.zena';
 
@@ -269,6 +319,168 @@ export function byteChannel(capacity: i32 = defaultCapacity): inline (Own<ByteSe
 {
   let (sender, receiver) = hostChannel(capacity as u32);
   return (new ByteSender(sender), new ByteReceiver(receiver));
+}
+
+/**
+ * The sending end of a channel of values of type `T`. A value is
+ * written to a message with `encode`, so it is copied: the receiver
+ * gets a value equal to the one sent, in its own heap.
+ *
+ * `new Sender<T>(bytes)` makes one of a byte sender. The receiving end
+ * has to read the same type: a message does not say what it holds.
+ */
+export resource class Sender<T extends Sendable> {
+  #bytes: ResourceCell<ByteSender>;
+
+  // The writer of the last send that finished, kept for its buffer. A
+  // send that starts while another waits writes to a writer of its own.
+  var #spare: MessageWriter | null = null;
+
+  new(bytes: Own<ByteSender>) : #bytes = new ResourceCell<ByteSender>(bytes) {}
+
+  /**
+   * Puts `value` in the channel as one message, waiting while the
+   * channel is full. False when the message went nowhere: every
+   * receiver is gone, or this sender is closed.
+   */
+  async send(value: T): Future<boolean> {
+    if (!this.#bytes.hasValue) {
+      return false;
+    }
+    let writer = this.#spare ?? new MessageWriter();
+    this.#spare = null;
+    try {
+      writer.clear();
+      encode<T>(writer, value);
+      return await this.#bytes.borrow((bytes) => bytes.sendMessage(writer));
+    } finally {
+      if (this.#spare == null) {
+        this.#spare = writer;
+      } else {
+        writer.[Disposable.dispose]();
+      }
+    }
+  }
+
+  /** Another sender of the same channel. */
+  clone(): Own<Sender<T>> requires (!this.isClosed) {
+    return new Sender<T>(this.#bytes.borrow((bytes) => bytes.clone()));
+  }
+
+  /** Whether `close` or `takeBytes` was called. */
+  isClosed: boolean {
+    get {
+      return !this.#bytes.hasValue;
+    }
+  }
+
+  /** Stops sending. Closing again does nothing. */
+  close(): void {
+    this.#bytes.[Disposable.dispose]();
+  }
+
+  /**
+   * The byte sender under this one, which this sender gives up: it is
+   * closed afterwards. For `startWorker`, which takes byte ends.
+   */
+  takeBytes(): Own<ByteSender> requires (!this.isClosed) {
+    return this.#bytes.take();
+  }
+
+  [Disposable.dispose](this: Own<this>): void {
+    this.#bytes.[Disposable.dispose]();
+    let spare = this.#spare;
+    if (spare != null) {
+      this.#spare = null;
+      spare.[Disposable.dispose]();
+    }
+  }
+}
+
+/**
+ * The receiving end of a channel of values of type `T`. Each message
+ * goes to one receiver.
+ *
+ * `new Receiver<T>(bytes)` makes one of a byte receiver, whose messages
+ * have to be values of type `T` that a `Sender<T>` or `encode` wrote.
+ */
+export resource class Receiver<T extends Sendable> {
+  #bytes: ResourceCell<ByteReceiver>;
+
+  new(bytes: Own<ByteReceiver>) : #bytes = new ResourceCell<ByteReceiver>(bytes) {}
+
+  /**
+   * Takes the next value, waiting while the channel is empty. Nothing
+   * when the channel is empty and every sender is gone, or when this
+   * receiver is closed.
+   *
+   * Throws when the message is not a value of type `T`: it ends before
+   * the value does, or has bytes left after it.
+   */
+  async receive(): Future<Option<T>> {
+    if (!this.#bytes.hasValue) {
+      return none;
+    }
+    using reader = new MessageReader();
+    if (!(await this.#bytes.borrow((bytes) => bytes.receiveMessage(reader)))) {
+      return none;
+    }
+    let value = decode<T>(reader);
+    if (reader.remaining != 0) {
+      throw new Error(
+        `a message has ${reader.remaining} bytes after its value: it was sent as another type`,
+      );
+    }
+    return some(value);
+  }
+
+  /** Another receiver of the same channel. */
+  clone(): Own<Receiver<T>> requires (!this.isClosed) {
+    return new Receiver<T>(this.#bytes.borrow((bytes) => bytes.clone()));
+  }
+
+  /** Whether `close` or `takeBytes` was called. */
+  isClosed: boolean {
+    get {
+      return !this.#bytes.hasValue;
+    }
+  }
+
+  /** Stops receiving. Closing again does nothing. */
+  close(): void {
+    this.#bytes.[Disposable.dispose]();
+  }
+
+  /**
+   * The byte receiver under this one, which this receiver gives up: it
+   * is closed afterwards. For `startWorker`, which takes byte ends.
+   */
+  takeBytes(): Own<ByteReceiver> requires (!this.isClosed) {
+    return this.#bytes.take();
+  }
+
+  [Disposable.dispose](this: Own<this>): void {
+    this.#bytes.[Disposable.dispose]();
+  }
+}
+
+/**
+ * A channel of values of type `T` that holds up to `capacity` of them.
+ * A sender waits while it is full.
+ *
+ * ```zena
+ * let (sender, receiver) = channel<(String, i32)>();
+ * await sender.send(('bolt', 40));
+ * if (let (true, (name, count)) = await receiver.receive()) { ... }
+ * ```
+ */
+export function channel<T extends Sendable>(
+  capacity: i32 = defaultCapacity
+): inline (Own<Sender<T>>, Own<Receiver<T>>)
+  requires (capacity > 0)
+{
+  let (sender, receiver) = byteChannel(capacity);
+  return (new Sender<T>(sender), new Receiver<T>(receiver));
 }
 
 /**

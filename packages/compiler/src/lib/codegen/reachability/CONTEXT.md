@@ -371,6 +371,22 @@ takes that one's `WasmFunction` (`#declaredImport`). Declarations that
 differ in any of those stay two imports; `buildComponentShape` reports
 them on the component targets.
 
+## A Message's Encoders Are Reached From Calls
+
+`encode<T>` and `decode<T>` of `zena:worker` are intrinsics, and
+lowering emits the code for `T` where one is called
+(`ir/message-codec.zena`). The code calls functions that nothing in the
+source names: the standard library's `$message…` helpers, and one
+function for each tuple, record and array type in `T`. So the visitor,
+at each call (`noteMessageCodec`, from `#noteIntrinsicEqTargets`, which
+both body walks run), queues the helpers and registers the functions,
+going down through elements and fields. A walk of a generic body under
+its own type parameters registers nothing: the walk of each
+specialization names the type. `codegen/message-codec.zena` holds what
+the visitor and lowering have to agree on: which part of a message a
+type is, and a function's key. A type that has no encoder is reported
+here, as a thrown error.
+
 ## A Library Compile Declares Stand-ins
 
 The verifier's compile of a package (`libraryRoots`) lowers each public

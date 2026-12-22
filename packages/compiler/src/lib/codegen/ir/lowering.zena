@@ -78,6 +78,7 @@ import {
   lowerErasedEqDispatch, lowerEqIntrinsic, lowerHashIntrinsic,
   lowerValueEqFunction, lowerValueHash, lowerValueHashFunction,
 } from './equality.zena';
+import { lowerMessageDecodeFunction, lowerMessageEncodeFunction } from './message-codec.zena';
 import {
   existentialAs, existentialHash, existentialIs, existentialUnderlying, lowerExistentialForward,
   packExistential, projectExistential,
@@ -462,6 +463,7 @@ function usesSynthesizedMachinery(func: WasmFunction) {
       func.getterStruct != null || func.setterStruct != null ||
       func.isCaseClassEq || func.isCaseClassHash || func.valueEqLeft != null ||
       func.valueHashType != null ||
+      func.messageEncodeType != null || func.messageDecodeType != null ||
       func.typeParameters != null || func.typeArguments != null ||
       func.intrinsic != null;
 }
@@ -1275,6 +1277,15 @@ function lowerFunctionOrThrow(wasm: WasmModule, func: WasmFunction): IrBody {
   if (func.valueHashType != null) {
     let lowerer = new FunctionLowerer(wasm, func);
     return handOverMade(wasm, func, lowerer.lowerValueHashFunction());
+  }
+  // The encoder or decoder of a type in a worker message.
+  if (func.messageEncodeType != null) {
+    let lowerer = new FunctionLowerer(wasm, func);
+    return handOverMade(wasm, func, lowerer.lowerMessageEncodeFunction());
+  }
+  if (func.messageDecodeType != null) {
+    let lowerer = new FunctionLowerer(wasm, func);
+    return handOverMade(wasm, func, lowerer.lowerMessageDecodeFunction());
   }
   if (func === wasm.erasedEqFunc) {
     let lowerer = new FunctionLowerer(wasm, func);
@@ -2716,6 +2727,16 @@ export final class FunctionLowerer {
   /** Synthesized hash of a record or tuple type (see ir/equality.zena). */
   lowerValueHashFunction(): IrBody {
     return lowerValueHashFunction(this.#cx());
+  }
+
+  /** A type's encoder for worker messages (see ir/message-codec.zena). */
+  lowerMessageEncodeFunction(): IrBody {
+    return lowerMessageEncodeFunction(this.#cx());
+  }
+
+  /** A type's decoder for worker messages (see ir/message-codec.zena). */
+  lowerMessageDecodeFunction(): IrBody {
+    return lowerMessageDecodeFunction(this.#cx());
   }
 
   /** A synthesized release member (see ir/control-flow.zena). */

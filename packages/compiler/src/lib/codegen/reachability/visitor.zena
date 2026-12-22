@@ -4,6 +4,12 @@ import {
   isExistentialRecord, isValueHashCodeCall, valueEqFields, valueEqKey, valueEqOperand, valueHashKey,
 } from '../value-equality.zena';
 import {
+  ElementsPart, NotBuiltPart, NullablePart, RecordPart, ScalarPart, TextPart, TuplePart,
+  messageCountFunction, messageFunctionType, messageKey, messageLibrary, messagePartOf,
+  messageReadStringFunction,
+  messageRecordFields, messageRoomFunction, messageTakeFunction, messageWriteStringFunction,
+} from '../message-codec.zena';
+import {
   Referrer, ReachabilityContext, TypeLowererInterface, ReachabilityVisitorInterface,
   recordLiteralArgKey, recordLiteralCtorArgKey, recordLiteralMethodArgKey,
   recordLiteralSpecArgKey, RecordResultCall,
@@ -15,7 +21,7 @@ import {
   Type, ClassType, InterfaceType, FunctionType, TypeParameterType, RecordType, TupleType, InlineTupleType, HoleType, InlineRecordType, UnionType, TypeAliasType, EnumType, ArrayType, NullType, I32Type, I64Type, U64Type, MethodInfo, FieldInfo, instantiateClassType, instantiateInterfaceType, ThisType, baseType, ErasedType, AnyRefType, StringLiteralType, TemplateLiteralType,
   isBigIntLiteralRaw, isIntegerType, isScopedType, scopedInner, soleNonNullMember, internFunctionType, forInLowersToIndexLoop,
   isIterableRangeClass, holdsOwner, typeContainsScoped, erasedType, isNullableType,
-  refinementBase, refinementConditions } from '../../types.zena';
+  refinementBase, refinementConditions, typeToString } from '../../types.zena';
 import {
   isDirectTemplateCheckType, isPlainStringType, isStringLikeType, isStringPatternType,
   templateFailureMessage, underlyingStringPattern
@@ -1373,6 +1379,119 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         else this.pass.wasm.getRecordDispatch(model, fields, sortedOptionalNames(rec));
   }
 
+  /**
+   * Reaches what writing a value of type `t` into a worker message
+   * needs, or reading one when `encodes` is false: the standard
+   * library's helpers, and a function for each tuple, record and array
+   * type in `t` (codegen/message-codec.zena). `buffer` is the type of
+   * the writer or the reader, the function's first parameter.
+   */
+  noteMessageCodec(t: Type, buffer: Type, model: SemanticModel, encodes: boolean): void {
+    // A walk of a generic body under its own type parameters names no
+    // type to write: the walk of each specialization does.
+    if (!this.pass.currentReachable || containsErasedType(t) ||
+        containsErasedType(buffer)) {
+      return;
+    }
+    let wasm = this.pass.wasm;
+    match (messagePartOf(wasm, t)) {
+      case NotBuiltPart {what}: {
+        throw new Error(
+          `A worker message cannot hold ${what} yet: the compiler writes ` +
+            "encoders for numbers, booleans, enums, strings, tuples, records " +
+            "without optional fields, arrays, and 'T | null' of these " +
+            "(docs/design/concurrency.md, stage 2)."
+        );
+      }
+      case ScalarPart: {
+        this.#queueMessageHelper(encodes, false);
+        return;
+      }
+      case TextPart: {
+        this.#queueMessageHelper(encodes, true);
+        return;
+      }
+      case NullablePart {inner}: {
+        this.#queueMessageHelper(encodes, false);
+        this.noteMessageCodec(inner, buffer, model, encodes);
+        return;
+      }
+      case ElementsPart {fillable}: {
+        if (!encodes && !fillable) {
+          throw new Error(
+            `A worker message cannot be read as '${typeToString(t)}': an ` +
+              "array whose elements cannot be assigned is made with all of " +
+              "its elements, and WebAssembly has no instruction that makes " +
+              "one of a length read from a message. Read it as a " +
+              "'FixedArray', which a message holds the same way."
+          );
+        }
+      }
+      case _: {}
+    }
+    let type = messageFunctionType(wasm, t);
+    if (type == null) {
+      return;
+    }
+    let key = messageKey(type);
+    let functions = if (encodes) wasm.messageEncoders else wasm.messageDecoders;
+    if (let (true, existing) = functions.get(key)) {
+      this.pass.markFunctionReached(existing);
+      return;
+    }
+    this.pass.typeLowerer.discoverType(type, model);
+    this.pass.typeLowerer.discoverType(buffer, model);
+    let valueType = typeToValType(wasm, type);
+    let bufferType = typeToValType(wasm, buffer);
+    let params = if (encodes) growable<ValType>([bufferType, valueType])
+        else growable<ValType>([bufferType]);
+    let returns = if (encodes) new Array<ValType>() else growable<ValType>([valueType]);
+    let fn = new WasmFunction(wasm.getSignature(params, returns), null, model);
+    if (encodes) {
+      fn.name = '$messageEncode';
+      fn.messageEncodeType = type;
+    } else {
+      fn.name = '$messageDecode';
+      fn.messageDecodeType = type;
+    }
+    functions[key] = fn;
+    wasm.addFunction(fn);
+    this.pass.markFunctionReached(fn);
+    // The length of an array, and each run of numbers, is written with
+    // a request for room.
+    this.#queueMessageHelper(encodes, false);
+    match (messagePartOf(wasm, type)) {
+      case TuplePart {tuple}: {
+        for (let element in tuple.elementTypes) {
+          this.noteMessageCodec(element, buffer, model, encodes);
+        }
+      }
+      case RecordPart {record}: {
+        // A decoder makes the record, which needs its table.
+        this.#dispatchOf(record, model);
+        for (let (_, fieldType) in messageRecordFields(record)) {
+          this.noteMessageCodec(fieldType, buffer, model, encodes);
+        }
+      }
+      case ElementsPart {element}: {
+        if (!encodes) {
+          this.queueStdlibFunction(messageLibrary, messageCountFunction);
+        }
+        this.noteMessageCodec(element, buffer, model, encodes);
+      }
+      case _: {}
+    }
+  }
+
+  #queueMessageHelper(encodes: boolean, text: boolean): void {
+    let name = if (encodes) {
+      if (text) messageWriteStringFunction else messageRoomFunction
+    } else {
+      if (text) messageReadStringFunction else messageTakeFunction
+    };
+    this.queueStdlibFunction(messageLibrary, name);
+  }
+
   noteValueHash(t: Type, model: SemanticModel): void {
     let v = valueEqOperand(t);
     if (v == null || !this.pass.currentReachable) {
@@ -2538,6 +2657,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     }
     var opName = "";
     var releases = false;
+    var encodes = false;
+    var decodes = false;
     for (let dec in decl.decorators) {
       if (dec.name == "intrinsic" && dec.args.length == 1) {
         let intrinsicName = decoratorStringArg(dec, 0) ?? "";
@@ -2547,8 +2668,23 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           opName = "hashCode";
         } else if (intrinsicName == "release_owned") {
           releases = true;
+        } else if (intrinsicName == "message.encode") {
+          encodes = true;
+        } else if (intrinsicName == "message.decode") {
+          decodes = true;
         }
       }
+    }
+    // `message.encode<T>(writer, value)` and `message.decode<T>(reader)`
+    // of `zena:worker` call the functions that write and read `T`'s
+    // tuples, records and arrays (ir/message-codec.zena).
+    if ((encodes || decodes) && calleeFt != null) {
+      let codecArgs = calleeFt.typeArguments;
+      if (codecArgs != null && codecArgs.length == 1 && calleeFt.parameters.length > 0) {
+        this.noteMessageCodec(resolveType(codecArgs[0]),
+            resolveType(calleeFt.parameters[0]), model, encodes);
+      }
+      return;
     }
     // `releaseOwned<T>` calls a resource's `:dispose`, or a future's
     // `[release]`, on what its type argument owns.
