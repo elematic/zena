@@ -4,9 +4,10 @@ import {
   isExistentialRecord, isValueHashCodeCall, valueEqFields, valueEqKey, valueEqOperand, valueHashKey,
 } from '../value-equality.zena';
 import {
-  ElementsPart, MessagePart, NotBuiltPart, NullablePart, ObjectPart, OpenPart, RecordPart,
-  ScalarPart, TextPart, TuplePart, messageClassFieldTypes, messageCountFunction,
-  messageCountedElement, messageDefineFunction, messageRefusedClassFunction,
+  ElementsPart, EndPart, MessagePart, NotBuiltPart, NullablePart, ObjectPart, OpenPart,
+  RecordPart, ScalarPart, TextPart, TuplePart, messageClassFieldTypes, messageCountFunction,
+  messageCountedElement, messageDefineFunction, messageEndFunction, messageEndIsTyped,
+  messageRefusedClassFunction,
   messageEnterFunction, messageFunctionType, messageHoldsObject, messageKey,
   messageLeaveFunction, messageLibrary, messageNextReadFunction,
   messageNextWriteFunction, messageObjectFunction, messageOpenFunction, messagePartOf,
@@ -1432,6 +1433,10 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         this.#noteMessageOpen(type, buffer, model, encodes);
         return;
       }
+      case EndPart {end}: {
+        this.#noteMessageEnd(end, encodes);
+        return;
+      }
       case ScalarPart: {
         this.#queueMessageHelper(encodes, false);
         return;
@@ -1463,6 +1468,36 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       return;
     }
     this.#noteMessageFunction(type, messagePartOf(wasm, type), buffer, model, encodes);
+  }
+
+  /**
+   * Reaches the function of the standard library that moves a channel
+   * end of the class `end` into a message, or takes one out
+   * (`messageEndFunction`). The function for a `Sender<T>` or a
+   * `Receiver<T>` is generic: its specialization for the end's type
+   * argument is made here and kept under the class's key, where
+   * lowering finds it.
+   */
+  #noteMessageEnd(end: ClassType, encodes: boolean): void {
+    let wasm = this.pass.wasm;
+    let name = messageEndFunction(end, encodes);
+    if (!messageEndIsTyped(end)) {
+      this.queueStdlibFunction(messageLibrary, name);
+      return;
+    }
+    let functions = if (encodes) wasm.messageEncoders else wasm.messageDecoders;
+    let key = messageKey(end);
+    if (let (true, existing) = functions.get(key)) {
+      this.pass.markFunctionReached(existing);
+      return;
+    }
+    let declared = this.#findStdlibFunction(messageLibrary, name);
+    let carried = end.typeArguments;
+    if (declared == null || carried == null) {
+      throw new Error(`No file of standard library '${messageLibrary}' declares '${name}'`);
+    }
+    let (generic, _) = declared;
+    functions[key] = this.pass.specializer.instantiateGenericFunction(generic.id, carried);
   }
 
   /**
@@ -3499,6 +3534,21 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
   }
 
   #tryQueueStdlibFunction(library: String, exportName: String): boolean {
+    let declared = this.#findStdlibFunction(library, exportName);
+    if (declared == null) {
+      return false;
+    }
+    let (found, declaredIn) = declared;
+    this.pass.queueReferrer(new Referrer(true, found.id, -1, declaredIn, null, true));
+    return true;
+  }
+
+  /**
+   * The function `exportName` that a file of the standard library
+   * `library` declares at its top level, with the file's model. Null
+   * when no file of the library declares it.
+   */
+  #findStdlibFunction(library: String, exportName: String): (Symbol, SemanticModel) | null {
     let prog = this.pass.program;
     var found: Symbol | null = null;
     var foundModel: SemanticModel | null = null;
@@ -3529,12 +3579,10 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         }
       }
     }
-    if (found == null) {
-      return false;
+    if (found == null || foundModel == null) {
+      return null;
     }
-    this.pass.queueReferrer(new Referrer(true, (found as Symbol).id,
-        -1, foundModel as SemanticModel, null, true));
-    return true;
+    return (found, foundModel);
   }
 
   /**

@@ -396,6 +396,18 @@ of the standard library has one only when it declares `Sendable`
 (`declaresSendable`): the checker's rule for `final` classes would let
 in a class that holds an address in linear memory.
 
+An owned end of a channel (`EndPart`: `Sender<T>`, `Receiver<T>`,
+`ByteSender` or `ByteReceiver`, found by `isChannelEndClass` in
+`well-known.zena`) has no function of its own kind. Its encoder and
+decoder are functions written in the standard library's
+`worker/component.zena`, `$messageMoveSender<A>` and
+`$messageTakeSender<A>` and the like, which call `moveInto` and
+`takeFrom` (`messageEndFunction` gives the name). `#noteMessageEnd`
+queues the two for a byte end by name, and for a typed end specializes
+the generic one at the end's type argument and stores it in
+`messageEncoders` or `messageDecoders` under the end's key, where
+lowering finds it.
+
 A class's function is registered before its fields are walked, which is
 what ends the walk of a class that holds its own type. A decoder makes
 the instance without a constructor, so the visitor instantiates the

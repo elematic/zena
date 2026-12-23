@@ -1,0 +1,297 @@
+// Channel ends in typed messages: a value sent on a `Sender<T>` can
+// hold an `Own` of a channel end, which moves to whoever receives the
+// value (docs/design/concurrency.md, "Channel ends in a message").
+// `message_ends_test.zena` covers the messages that a program writes
+// field by field.
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue } from 'zena:assert';
+import { Own, fixed } from 'zena:core';
+import {
+  ByteSender,
+  MessageReader,
+  MessageWriter,
+  Receiver,
+  Sender,
+  byteChannel,
+  channel,
+  decode,
+  encode,
+  spawn,
+} from 'zena:worker';
+
+/** A question, and where its answer goes. */
+type Request = (String, Own<Sender<String>>);
+
+/** Answers each request on the sender that came with it. */
+async function answer(requests: Own<Receiver<Request>>, done: Own<Sender<i32>>): Future<void> {
+  var answered = 0;
+  while (let (true, (question, reply)) = await requests.receive()) {
+    await reply.send(`${question}!`);
+    answered += 1;
+  }
+  await done.send(answered);
+}
+
+/** Sends the numbers below `limit` on the sender it is given, and closes it. */
+async function countTo(
+  jobs: Own<Receiver<(i32, Own<Sender<i32>>)>>,
+  done: Own<Sender<boolean>>
+): Future<void> {
+  while (let (true, (limit, numbers)) = await jobs.receive()) {
+    for (let n in 0..limit) {
+      await numbers.send(n);
+    }
+  }
+  await done.send(true);
+}
+
+export let tests = suite('channel ends in typed messages', () => {
+  test('a sender sent on a typed channel sends to its own channel', async () => {
+    let (carrier, carried) = channel<Own<Sender<i32>>>();
+    let (numbers, received) = channel<i32>();
+    isTrue(await carrier.send(numbers));
+
+    if (let (true, moved) = await carried.receive()) {
+      isTrue(await moved.send(41));
+      // The sender that moved was the channel's only one.
+      moved.close();
+    } else {
+      isTrue(false, 'the sender did not arrive');
+    }
+    if (let (true, number) = await received.receive()) {
+      equal(number, 41);
+    } else {
+      isTrue(false, 'nothing arrived from the sender that moved');
+    }
+    let (more, _) = await received.receive();
+    isFalse(more);
+  });
+
+  test('a receiver moves the same way', async () => {
+    let (carrier, carried) = channel<Own<Receiver<String>>>();
+    let (texts, received) = channel<String>();
+    isTrue(await carrier.send(received));
+    isTrue(await texts.send('through'));
+
+    if (let (true, moved) = await carried.receive()) {
+      if (let (true, text) = await moved.receive()) {
+        equal(text, 'through');
+      } else {
+        isTrue(false, 'nothing arrived at the receiver that moved');
+      }
+    } else {
+      isTrue(false, 'the receiver did not arrive');
+    }
+  });
+
+  test('a tuple carries a value and the sender for its answer', async () => {
+    let (requests, incoming) = channel<Request>();
+    let (reply, replies) = channel<String>();
+    isTrue(await requests.send(('ready', reply)));
+
+    if (let (true, (question, answerTo)) = await incoming.receive()) {
+      equal(question, 'ready');
+      isTrue(await answerTo.send('yes'));
+    } else {
+      isTrue(false, 'the request did not arrive');
+    }
+    if (let (true, text) = await replies.receive()) {
+      equal(text, 'yes');
+    } else {
+      isTrue(false, 'no answer arrived');
+    }
+  });
+
+  test('a worker answers on the sender each request brings', async () => {
+    using worker = spawn(answer);
+    let (first, firstReplies) = channel<String>();
+    let (second, secondReplies) = channel<String>();
+    isTrue(await worker.send(('one', first)));
+    isTrue(await worker.send(('two', second)));
+
+    if (let (true, text) = await secondReplies.receive()) {
+      equal(text, 'two!');
+    } else {
+      isTrue(false, 'no answer to the second request');
+    }
+    if (let (true, text) = await firstReplies.receive()) {
+      equal(text, 'one!');
+    } else {
+      isTrue(false, 'no answer to the first request');
+    }
+    worker.close();
+    if (let (true, answered) = await worker.receive()) {
+      equal(answered, 2);
+    } else {
+      isTrue(false, 'the worker did not say how many it answered');
+    }
+  });
+
+  test('a worker closes the sender it was given when it drops it', async () => {
+    using worker = spawn(countTo);
+    let (numbers, counted) = channel<i32>();
+    isTrue(await worker.send((3, numbers)));
+
+    var sum = 0;
+    var count = 0;
+    // The loop ends because the worker dropped the only sender.
+    for await (let n in counted) {
+      sum += n;
+      count += 1;
+    }
+    equal(count, 3);
+    equal(sum, 3);
+    worker.close();
+    if (let (true, finished) = await worker.receive()) {
+      isTrue(finished);
+    } else {
+      isTrue(false, 'the worker did not finish');
+    }
+  });
+
+  test('senders and receivers in one value keep their places', async () => {
+    let (carrier, carried) = channel<(Own<Receiver<i32>>, i32, Own<Sender<i32>>)>();
+    let (toFirst, first) = channel<i32>();
+    let (second, fromSecond) = channel<i32>();
+    isTrue(await carrier.send((first, 5, second)));
+    isTrue(await toFirst.send(1));
+
+    if (let (true, (receiver, number, sender)) = await carried.receive()) {
+      equal(number, 5);
+      if (let (true, got) = await receiver.receive()) {
+        isTrue(await sender.send(got + number));
+      } else {
+        isTrue(false, 'nothing arrived at the receiver that moved');
+      }
+    } else {
+      isTrue(false, 'the ends did not arrive');
+    }
+    if (let (true, sum) = await fromSecond.receive()) {
+      equal(sum, 6);
+    } else {
+      isTrue(false, 'nothing arrived from the sender that moved');
+    }
+  });
+
+  test('two senders in one value arrive in the order they were written', async () => {
+    let (carrier, carried) = channel<(Own<Sender<String>>, Own<Sender<String>>)>();
+    let (left, fromLeft) = channel<String>();
+    let (right, fromRight) = channel<String>();
+    isTrue(await carrier.send((left, right)));
+
+    if (let (true, (first, second)) = await carried.receive()) {
+      isTrue(await first.send('left'));
+      isTrue(await second.send('right'));
+    } else {
+      isTrue(false, 'the senders did not arrive');
+    }
+    if (let (true, text) = await fromLeft.receive()) {
+      equal(text, 'left');
+    } else {
+      isTrue(false, 'nothing arrived from the first sender');
+    }
+    if (let (true, text) = await fromRight.receive()) {
+      equal(text, 'right');
+    } else {
+      isTrue(false, 'nothing arrived from the second sender');
+    }
+  });
+
+  test('an end that may be absent is taken out only when it was moved in', async () => {
+    let (carrier, carried) = channel<(Own<Sender<i32>> | null, Own<Sender<i32>>)>();
+    let (numbers, received) = channel<i32>();
+    isTrue(await carrier.send((null, numbers)));
+
+    if (let (true, (absent, present)) = await carried.receive()) {
+      isTrue(absent == null);
+      isTrue(await present.send(9));
+    } else {
+      isTrue(false, 'the value did not arrive');
+    }
+    if (let (true, number) = await received.receive()) {
+      equal(number, 9);
+    } else {
+      isTrue(false, 'nothing arrived from the sender that moved');
+    }
+
+    let (first, fromFirst) = channel<i32>();
+    let (second, fromSecond) = channel<i32>();
+    isTrue(await carrier.send((first, second)));
+    if (let (true, (maybe, always)) = await carried.receive()) {
+      if (maybe != null) {
+        isTrue(await maybe.send(1));
+      } else {
+        isTrue(false, 'the sender that may be absent did not arrive');
+      }
+      isTrue(await always.send(2));
+    } else {
+      isTrue(false, 'the second value did not arrive');
+    }
+    if (let (true, number) = await fromFirst.receive()) {
+      equal(number, 1);
+    } else {
+      isTrue(false, 'nothing arrived from the first sender');
+    }
+    if (let (true, number) = await fromSecond.receive()) {
+      equal(number, 2);
+    } else {
+      isTrue(false, 'nothing arrived from the second sender');
+    }
+  });
+
+  test('a byte end moves in a typed message', async () => {
+    let (carrier, carried) = channel<(i32, Own<ByteSender>)>();
+    let (bytes, received) = byteChannel();
+    isTrue(await carrier.send((2, bytes)));
+
+    if (let (true, (count, moved)) = await carried.receive()) {
+      isTrue(await moved.send(fixed<u8>([7, 8])));
+      equal(count, 2);
+    } else {
+      isTrue(false, 'the byte sender did not arrive');
+    }
+    if (let (true, message) = await received.receive()) {
+      equal(message.length, 2);
+      equal(message[1], 8 as u8);
+    } else {
+      isTrue(false, 'nothing arrived from the byte sender that moved');
+    }
+  });
+
+  test('a value that is not sent closes the ends in it', async () => {
+    let (carrier, carried) = channel<Own<Sender<i32>>>();
+    let (numbers, received) = channel<i32>();
+    carrier.close();
+    // A closed sender sends nothing, and drops the value.
+    isFalse(await carrier.send(numbers));
+    let (more, _) = await received.receive();
+    isFalse(more);
+
+    // Every receiver of the carrying channel is gone.
+    let (lost, lostTo) = channel<Own<Sender<i32>>>();
+    let (others, othersReceived) = channel<i32>();
+    lostTo.close();
+    isFalse(await lost.send(others));
+    let (moreOthers, _) = await othersReceived.receive();
+    isFalse(moreOthers);
+  });
+
+  test('encode moves an end into a writer and decode takes it out', async () => {
+    let (numbers, received) = channel<i32>();
+    using writer = new MessageWriter();
+    encode<(String, Own<Sender<i32>>)>(writer, ('label', numbers));
+    using reader = new MessageReader();
+    let (carrier, carried) = byteChannel();
+    isTrue(await carrier.sendMessage(writer));
+    isTrue(await carried.receiveMessage(reader));
+
+    let (label, moved) = decode<(String, Own<Sender<i32>>)>(reader);
+    equal(label, 'label');
+    isTrue(await moved.send(12));
+    if (let (true, number) = await received.receive()) {
+      equal(number, 12);
+    } else {
+      isTrue(false, 'nothing arrived from the sender that moved');
+    }
+  });
+});

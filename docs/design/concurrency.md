@@ -59,13 +59,15 @@ Built, with the document that describes each:
   - `spawn`, which starts a worker at a function that takes a
     `Receiver<In>` and a `Sender<Out>`, and gives a `Worker<In, Out>`
     ([How a typed worker starts](#how-a-typed-worker-starts)).
-  - Channel ends in a message that a program writes field by field:
-    `moveInto` puts a sender or a receiver in a `MessageWriter`, and
-    `takeFrom` takes it out of the `MessageReader` on the other side
-    ([Channel ends in a message](#channel-ends-in-a-message)).
+  - [Channel ends in a message](#channel-ends-in-a-message). A value
+    sent on a `Sender<T>` can hold an owned sender or receiver, as in
+    `Sender<(String, Own<Sender<FileHash>>)>`, and the end moves to
+    whoever receives the value. In a message that a program writes
+    field by field, `moveInto` puts an end in the `MessageWriter` and
+    `takeFrom` takes it out of the `MessageReader` on the other side.
   - `for await` over a `Receiver<T>` and over a `Worker<In, Out>`.
 
-Not built: the rest of stage 2 (handles in messages, and an encoder
+Not built: the rest of stage 2 (an `Error` in a message, and an encoder
 that a class writes for itself), stages 3 to
 8 under [Design](#design), and starting a worker on a JavaScript host. The choices that are still open are listed under
 [Decisions](#decisions), each with a recommendation.
@@ -779,7 +781,7 @@ serves every worker of the program, so it does not know those types.
 A generic function of `zena:worker` does the wrapping:
 
 ```zena
-async function runTyped<In extends Sendable, Out extends Sendable>(
+async function runTyped<scoped In extends Sendable, scoped Out extends Sendable>(
   entry: FunctionId<(input: Own<Receiver<In>>, output: Own<Sender<Out>>) => Future<void>>,
   input: Own<ByteReceiver>,
   output: Own<ByteSender>,
@@ -836,6 +838,53 @@ requests to a worker can make a channel for each answer and send that
 channel's sender along with the request:
 
 ```zena
+type Request = (String, Own<Sender<FileHash>>);
+
+using worker = spawn(hashFiles);
+let (reply, replies) = channel<FileHash>();
+await worker.send(('README.md', reply));
+// The answer arrives on `replies`.
+```
+
+The worker reads each request from the receiver its entry function was
+given, and answers on the sender that came with it. Its second
+parameter, `answered`, sends to the parent, which reads it with
+`worker.receive()`. The worker says there, at the end, how many
+requests it served:
+
+```zena
+async function hashFiles(
+  requests: Own<Receiver<Request>>,
+  answered: Own<Sender<i32>>
+): Future<void> {
+  var count = 0;
+  while (let (true, (path, reply)) = await requests.receive()) {
+    await reply.send(new FileHash(path, sha256(await readFile(path))));
+    count += 1;
+  }
+  await answered.send(count);
+}
+```
+
+`worker.send` takes `reply` from the parent, as passing an `Own` value
+to any function does, so the compiler rejects a use of `reply` after the
+call. The `reply` that the worker's `receive` returns is the worker's.
+The worker drops it at the end of each turn of the loop. It was the only
+sender of the channel that the parent made for the answer, so that
+channel is closed then: the parent's `replies.receive()` gives the
+answer, and the call after that returns `(false, _)`.
+
+Four classes can be in a message this way, each as an `Own`:
+`Sender<T>`, `Receiver<T>`, `ByteSender` and `ByteReceiver`. A
+`Borrow` of one cannot, because a borrow does not own the end it would
+give away.
+
+##### Ends in a message written field by field
+
+A program that writes its messages with a `MessageWriter` moves an end
+in with `moveInto`:
+
+```zena
 let (reply, replies) = byteChannel(1);
 using request = new MessageWriter();
 request.writeString('README.md');
@@ -845,8 +894,8 @@ await worker.sendMessage(request);
 ```
 
 The worker reads each request from `input`, the receiver its entry
-function was given. It takes the sender out of the request and answers
-on it:
+function was given. It takes the sender out of the request with
+`takeFrom` and answers on it:
 
 ```zena
 using request = new MessageReader();
@@ -876,6 +925,8 @@ the program that reads a message calls `takeFrom` in the order the
 program that wrote it called `moveInto`, just as it reads the fields in
 the order they were written. Where a call of `takeFrom` falls between
 the reads of fields makes no difference.
+
+##### When a message is given up
 
 `sendMessage` calls the host's `send`, which takes the bytes and the
 list of ends in one call. The ends leave the sending instance at that
@@ -916,15 +967,6 @@ never dropped, so the channel never closes: a `send` to it succeeds
 until it is full and waits forever after that. The host does not look
 for this.
 
-Three things in this section are built: what the host does, `moveInto`,
-and `takeFrom`. They serve a message that a program writes field by
-field with a `MessageWriter`. A message that a `Sender<T>` encodes
-cannot hold an end yet: `Sender<(String, Own<Sender<FileHash>>)>` is
-rejected, because the checker's rule for Sendable does not accept
-`Own<Sender<FileHash>>` so far. Once it does, the encoder that the
-compiler writes for the tuple calls `moveInto`, and the decoder calls
-`takeFrom`.
-
 The alternative was a number in the bytes. An instance would hand an
 end to the host for a number, write the number into the message, and
 the receiving instance would hand the number back for the end. The
@@ -932,6 +974,64 @@ host's `send` and `receive` would take and give bytes alone. But the
 host would not know which numbers a message holds, so it could not drop
 the ends of a message that is given up, and any instance could ask for
 an end by a number it made up.
+
+##### What the compiler writes for an end
+
+`Sender<T>.send` writes its value with the encoder that the compiler
+makes for `T`, and `Receiver<T>.receive` reads it with the decoder
+([How encoders are built](#how-encoders-are-built)). Where `T` has an
+owned end in it, the encoder calls `moveInto` on the end, with the
+writer that the value is written to, and the decoder calls `takeFrom`
+with the reader. Both visit the elements of a tuple in the order the
+type lists them. So the two ends of
+`(Own<Receiver<i32>>, i32, Own<Sender<i32>>)` are moved in and taken
+out in the same order, and each arrives in its place. The encoder
+writes no bytes for an end.
+
+An end in a typed message is the value itself or an element of a tuple,
+at any depth. The ownership rules allow an `Own` value in neither a
+record nor a class that is not a resource class, so a request with a
+sender for its answer is a tuple today, and not a case class.
+
+For `Own<Sender<i32>> | null` the encoder writes one byte that says
+whether there is a sender, as it does for any `T | null`, and moves the
+sender in only when there is one. The decoder reads the byte and takes
+an end out only then.
+
+Only `Sender<T>`, `Receiver<T>`, `ByteSender` and `ByteReceiver` can be
+in a message as an `Own`. The compiler finds the four by their
+declarations in `zena:worker`. A class that a program names `Sender` is
+not one of them, and neither is any other resource class: the checker
+reports `'Own<File>' is a handle to a resource` where a type that holds
+an `Own<File>` is given for a `Sendable` type parameter.
+
+A type parameter takes a type with an `Own` value in it only when it is
+declared `scoped` ([ownership.md](./ownership.md)). So the type
+parameters of `Sender`, `Receiver`, `Worker`, `channel`, `spawn`,
+`encode` and `decode` are `scoped T extends Sendable`. The same code
+serves a `T` with no `Own` value in it, which is most of them.
+
+Inside a function or class with a `scoped T`, a value of type `T` has
+to be passed on or dropped on every path, and the compiler reports a
+path that does neither. `send` has one such path. A program can close a
+sender with `close()` and still hold it. `send` on it returns false
+without encoding the value, and it drops the value there, which drops
+each end in it. A value that was encoded and then not delivered, because the
+channel has no receiver left, is a message that is given up, and its
+ends are dropped as
+[When a message is given up](#when-a-message-is-given-up) says. Either
+way, a channel whose only sender was in the value is closed, and a
+`receive` that waits on it returns `(false, _)`.
+
+One case leaves an end open longer than it should be. A decoder takes
+the ends out of the message as it goes. If it then throws, because the
+bytes that follow are not a value of the type, the ends it has taken
+are in objects that no variable holds. Nothing drops them, so they stay
+open until the instance ends. A message that a `Sender<T>` wrote is
+always a value of `T`. So this happens only where a program names the
+type itself, with `new Receiver<T>(byteReceiver)` or
+`Receiver.takeFrom<T>(message)`, and the channel's senders write
+something that is not a `T`.
 
 #### Sendable types
 
@@ -962,9 +1062,11 @@ programs import it from `zena:worker`. These types are Sendable:
   with no bounds, because the block's bounds are on the superclass's
   type parameters: a subclass with a field of its own type parameter's
   type writes a `when` block of its own.
-- `Own<R>` for a resource class the host can move: `Own<Sender<T>>` and
-  `Own<Receiver<T>>`, and later remote objects and byte buffers. The
-  value moves.
+- `Own<R>` for a resource class the host can move. Today these are the
+  ends of a channel: `Own<Sender<T>>`, `Own<Receiver<T>>`,
+  `Own<ByteSender>` and `Own<ByteReceiver>`
+  ([Channel ends in a message](#channel-ends-in-a-message)). Remote
+  objects and byte buffers come later. The value moves.
 - A `FunctionId<F>`. It crosses as its number.
 - An `Error`. A subclass whose fields are all Sendable arrives as that
   subclass. Any other arrives as a plain `Error` with the same message
@@ -1983,9 +2085,9 @@ stage it needs.
    interfaces of a program, with identity within a message and cycles;
    the standard library's collections; `Sender<T>` and `Receiver<T>`;
    `spawn` with an entry that takes typed ends; `for await` over a
-   receiver or a worker. Left, in this order: handles in messages, and
-   an encoder that a class writes for itself
-   ([decision 12](#decisions)).
+   receiver or a worker; channel ends in messages. Left, in this order:
+   an `Error` in a message, and an encoder that a class writes for
+   itself ([decision 12](#decisions)).
 3. Stop on drop and on cancellation, `join()`, errors across, and
    interruption of a worker that does not await.
 4. `WorkerPool`, `run` and `map` for top-level functions; then closures.
