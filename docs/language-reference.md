@@ -7012,6 +7012,22 @@ A subclass of such a class has its own fields checked with no bounds in
 force, so a subclass with a field of its own type parameter's type writes a
 `when` block of its own.
 
+A class can lead back to itself through such a class. Here a scope holds a
+map of its names, and each name points at its scope. Both are Sendable,
+because none of their other fields stands against it:
+
+```zena
+final class Scope {
+  names: HashMap<String, Name> = new HashMap<String, Name>();
+}
+
+final class Name {
+  text: String;
+  var scope: Scope | null;
+  new(this.text, this.scope);
+}
+```
+
 These types never satisfy the bound: a function, `Own<T>` and `Borrow<T>`, a
 resource class, `anyref`, `eqref`, `externref` and a symbol.
 

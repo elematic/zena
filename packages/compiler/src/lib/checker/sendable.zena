@@ -1,7 +1,8 @@
 import { HashSet } from 'zena:collections';
 import { ClassDeclaration, FieldDefinition, Identifier, SourceLocation } from '../ast.zena';
 import {
-  AnyRefType, ArrayType, ClassType, EqRefType, ExternRefType, FieldInfo, FunctionType,
+  AnyRefType, ArrayType, ClassType, ConditionalConstraintInfo, EqRefType, ExternRefType,
+  FieldInfo, FunctionType,
   InlineParamType, InlineRecordType, InlineTupleType, InterfaceType, MixinType, RecordType,
   SymbolType, TupleType, Type, TypeAliasType, TypeParameterType, UnionType, isOwnershipWrapper,
   typeToString
@@ -24,9 +25,32 @@ import { subtractNullFromType } from './unions.zena';
  */
 
 /** Whether `constraint` is the `Sendable` interface. */
-function isSendableInterface(constraint: Type) {
+export function isSendableInterface(constraint: Type): boolean {
   return constraint is InterfaceType &&
       isWellKnown(WellKnown.SendableInterface, constraint.name, constraint.sourcePath);
+}
+
+/**
+ * Whether a `when` block bounds its type parameters with `Sendable`
+ * and with nothing else: `when (K extends Sendable, V extends Sendable)`.
+ *
+ * Deciding such a block for `HashMap<String, Name>` asks whether `Name`
+ * is Sendable. A `Name` that points at a scope, which holds a
+ * `HashMap<String, Name>`, leads back to the same block. The block is
+ * then taken to hold, as a class that is reached again is
+ * (`obstacleIn`): the answer comes from the other fields on the way,
+ * and an obstacle among them still fails the walk that found it.
+ * `satisfiesConditionalConstraints` asks this when a block is reached
+ * while it is being decided. A block with any other bound answers no
+ * there, as it did before `Sendable`.
+ */
+export function boundsAreSendable(constraints: GrowableArray<ConditionalConstraintInfo>): boolean {
+  for (let bound in constraints) {
+    if (!isSendableInterface(bound.constraint)) {
+      return false;
+    }
+  }
+  return constraints.length > 0;
 }
 
 /**

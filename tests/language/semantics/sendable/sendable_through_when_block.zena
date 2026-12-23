@@ -1,0 +1,74 @@
+// @mode: check
+// A class can lead back to itself through a class whose `when` block
+// declares `Sendable`: a scope holds a map of its symbols, and each
+// symbol points at its scope. Such a class is Sendable when nothing on
+// the way stands against it.
+import { HashMap } from 'zena:collections';
+import { Sendable } from 'zena:worker';
+
+function send<T extends Sendable>(value: T): void {}
+
+final class Scope {
+  var parent: Scope | null = null;
+  names: HashMap<String, Name> = new HashMap<String, Name>();
+}
+
+final class Name {
+  text: String;
+  var scope: Scope | null;
+  new(this.text, this.scope);
+}
+
+class Holder<T> {
+  held: T;
+  new(this.held);
+
+  when (T extends Sendable) implements Sendable {}
+}
+
+final class Link {
+  var next: Holder<Link> | null = null;
+}
+
+// The same shapes with a function on the way.
+final class Watched {
+  listeners: HashMap<String, Listener> = new HashMap<String, Listener>();
+}
+
+final class Listener {
+  var owner: Watched | null = null;
+  action: () => void;
+  new(this.action);
+}
+
+final class Task {
+  var next: Holder<Task> | null = null;
+  run: () => void;
+  new(this.run);
+}
+
+function accepted(
+  scope: Scope,
+  name: Name,
+  names: HashMap<String, Name>,
+  link: Link,
+  holder: Holder<Link>,
+): void {
+  send(scope);
+  send(name);
+  send(names);
+  send(link);
+  send(holder);
+}
+
+function rejected(
+  watched: Watched,
+  listeners: HashMap<String, Listener>,
+  task: Task,
+  holder: Holder<Task>,
+): void {
+  send(watched); // @error: does not satisfy constraint 'Sendable'
+  send(listeners); // @error: does not satisfy constraint 'Sendable'
+  send(task); // @error: does not satisfy constraint 'Sendable'
+  send(holder); // @error: does not satisfy constraint 'Sendable'
+}

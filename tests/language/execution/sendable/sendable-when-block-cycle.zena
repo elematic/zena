@@ -1,0 +1,62 @@
+// @mode: run
+// @stdlib: true
+// @result: 1111
+
+// A class that leads back to itself through a class with a
+// `when (T extends Sendable)` block: the block is part of the
+// specialization, as the checker says, and is not for a class with a
+// function on the way.
+
+import { HashMap } from 'zena:collections';
+import { Sendable } from 'zena:worker';
+
+interface Marked {
+  mark(): i32;
+}
+
+class Packet<T> {
+  value: T;
+  new(this.value);
+
+  when (T extends Sendable) implements Sendable, Marked {
+    mark(): i32 {
+      return 1;
+    }
+  }
+}
+
+final class Link {
+  next: Packet<Link> | null = null;
+}
+
+final class Scope {
+  names: HashMap<String, Name> = new HashMap<String, Name>();
+}
+
+final class Name {
+  scope: Scope | null = null;
+}
+
+final class Task {
+  next: Packet<Task> | null = null;
+  run: (() => void) | null = null;
+}
+
+function count<T extends Sendable>(value: T) {
+  return new Packet(value).mark();
+}
+
+function marks(value: anyref): i32 {
+  return if (value is Marked) value.mark() else 0;
+}
+
+export function main(): i32 {
+  var total = 0;
+  total += count(new Link());
+  total += count(new Scope()) * 10;
+  total += count(new Name()) * 100;
+  total += marks(new Packet(new Link())) * 1000;
+  // The block is not part of this one.
+  total += marks(new Packet(new Task())) * 10000;
+  return total;
+}
