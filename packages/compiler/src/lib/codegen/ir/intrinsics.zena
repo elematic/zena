@@ -333,8 +333,16 @@ function lowerFunctionId(cx: LoweringContext, call: CallExpression) {
  * are held: `() => String` and `() => Password` are held the same way
  * when `Password` is an opaque type over `String`, and an id made from
  * a number must not turn one into the other.
+ *
+ * With `exact` false this is `functionHeldAs<F>(number)`, which
+ * `zena:worker` keeps to itself: the function with the number among
+ * those whose values are held as an `F`'s are, whatever their types.
+ * A worker finds the function it starts at this way. That function is
+ * a specialization for the types of the worker's channels, which are
+ * in its type only as the type argument of a function id, and the
+ * worker does not know them.
  */
-function lowerFunctionOfId(cx: LoweringContext, call: CallExpression): i32 {
+function lowerFunctionOfId(cx: LoweringContext, call: CallExpression, exact: boolean): i32 {
   if (cx.b.recorder != null) {
     // The functions depend on the type argument, which a template's
     // recipes do not record.
@@ -350,7 +358,7 @@ function lowerFunctionOfId(cx: LoweringContext, call: CallExpression): i32 {
   let entries = cx.wasm.numberedFunctions;
   let numbers = new GrowableArray<i32>();
   for (let i in 0..entries.length) {
-    if (typesEqual(entries[i].type, type) &&
+    if ((!exact || typesEqual(entries[i].type, type)) &&
         getClosureStruct(cx.wasm, entries[i].type) === closure) {
       numbers.push(i);
     }
@@ -976,7 +984,8 @@ export function lowerIntrinsic(cx: LoweringContext, name: String, call: CallExpr
     case 'default_value': lowerDefaultValue(cx, call)
     case 'is_first_class': lowerIsFirstClass(cx, call)
     case 'function_id': lowerFunctionId(cx, call)
-    case 'function_of_id': lowerFunctionOfId(cx, call)
+    case 'function_of_id': lowerFunctionOfId(cx, call, true)
+    case 'function_held_as': lowerFunctionOfId(cx, call, false)
     case 'message.encode': lowerMessageEncodeIntrinsic(cx, call)
     case 'message.decode': lowerMessageDecodeIntrinsic(cx, call)
     case 'release_owned': lowerReleaseOwned(cx, call)

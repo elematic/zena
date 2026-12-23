@@ -1,13 +1,13 @@
 /**
  * Workers: other instances of this program, each on a thread of its own,
- * and the channels of byte messages between them. This is the first
- * stage of docs/design/concurrency.md, over `zena:host/channels` and
- * `zena:host/workers`.
+ * and the channels of messages between them. This is stage 1 and part
+ * of stage 2 of docs/design/concurrency.md, over `zena:host/channels`
+ * and `zena:host/workers`.
  *
  * A worker is the same compiled program as its parent. It has a heap of
  * its own and its own copy of every library variable, so nothing the
  * parent holds is visible to it. The two exchange messages, and a
- * message is bytes.
+ * message is a copy of a value.
  *
  * A worker starts at a function the parent names: a top-level function
  * that takes the two channel ends. The parent's `main` does not run in
@@ -16,35 +16,43 @@
  * function with (./function-id.zena). A variable that holds a function
  * cannot be passed.
  *
+ * `spawn(entry)` starts a worker at a function that takes a
+ * `Receiver<In>` and a `Sender<Out>`, and gives a `Worker<In, Out>`.
+ * `spawnWorker(entry)` is the same for a function that takes a
+ * `ByteReceiver` and a `ByteSender`, whose messages are bytes, and gives
+ * a `ByteWorker`.
+ *
  * A worker ends when its entry returns. An entry that reads its input
  * until the channel closes returns when the parent closes the input or
- * drops the `Worker`. Nothing stops a worker that does not read.
+ * drops the worker. Nothing stops a worker that does not read.
+ *
+ * A `Sender<T>` and a `Receiver<T>` are a channel of values of a
+ * `Sendable` type, over a byte channel: `send` writes the value to a
+ * message with code the compiler writes for `T` (`encode`), and
+ * `receive` makes an equal value from the message (`decode`). A message
+ * can hold numbers, booleans, enums, strings, tuples, records, arrays,
+ * the classes and interfaces a program declares, and `T | null` of
+ * these. `channel<T>()` makes a channel that is not a worker's input or
+ * output.
  *
  * A message of numbers is cheaper to write than to build as a byte
  * array: a `MessageWriter` stores each number in linear memory, where
  * the host reads the message from, and `sendMessage` sends what it
  * holds. `receiveMessage` fills a `MessageReader` (./message.zena).
  *
- * A `Sender<T>` and a `Receiver<T>` are a channel of values of a
- * `Sendable` type, over a byte channel: `send` writes the value to a
- * message with code the compiler writes for `T` (`encode`), and
- * `receive` makes an equal value from the message (`decode`). A message
- * can hold numbers, booleans, enums, strings, tuples, records, arrays
- * and `T | null` of these. A worker's entry takes byte ends and wraps
- * them.
- *
  * ## Examples
  *
  * ```zena
  * import { Future } from 'zena:async';
  * import { Own, fixed } from 'zena:core';
- * import { ByteReceiver, ByteSender, Receiver, Sender, channel, startWorker } from 'zena:worker';
+ * import { Receiver, Sender, spawn } from 'zena:worker';
  *
  * type Line = {name: String, count: i32};
  *
- * async function total(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
- *   let lines = new Receiver<FixedArray<Line>>(input);
- *   let totals = new Sender<i32>(output);
+ * async function total(
+ *   lines: Own<Receiver<FixedArray<Line>>>,
+ *   totals: Own<Sender<i32>>
+ * ): Future<void> {
  *   while (let (true, batch) = await lines.receive()) {
  *     var sum = 0;
  *     for (let line in batch) {
@@ -55,14 +63,12 @@
  * }
  *
  * export async function main(): Future<i32> {
- *   let (lines, workerInput) = channel<FixedArray<Line>>();
- *   let (workerOutput, totals) = channel<i32>();
- *   let worker = startWorker(total, workerInput.takeBytes(), workerOutput.takeBytes());
- *   await lines.send(fixed<Line>([{name: 'bolt', count: 40}, {name: 'nut', count: 2}]));
- *   if (let (true, sum) = await totals.receive()) {
+ *   let worker = spawn(total); // an Own<Worker<FixedArray<Line>, i32>>
+ *   await worker.send(fixed<Line>([{name: 'bolt', count: 40}, {name: 'nut', count: 2}]));
+ *   if (let (true, sum) = await worker.receive()) {
  *     console.log(`${sum} parts`);
  *   }
- *   lines.close();
+ *   worker.close();
  *   await worker.wait();
  *   return 0;
  * }
@@ -115,7 +121,13 @@ import {
   rawHandle,
   resultArea,
 } from 'zena:wasi';
-import {FunctionId, functionIdFromNumber, functionOf} from './function-id.zena';
+import {
+  FunctionId,
+  functionHeldAs,
+  functionId,
+  functionIdFromNumber,
+  functionOf,
+} from './function-id.zena';
 import {
   MessageReader,
   MessageWriter,
@@ -504,11 +516,17 @@ export resource class WorkerHandle {
  * program that reaches this function.
  */
 function startHostWorker(
-  entry: FunctionId<WorkerEntry>,
+  entry: i32,
+  message: FixedArray<u8>,
   input: Own<HostReceiver>,
   output: Own<HostSender>
 ) {
-  return HostWorker.start((entry as i32) as u32, input, output);
+  return HostWorker.start(entry as u32, message, input, output);
+}
+
+/** The start message of a worker whose entry takes byte ends: nothing. */
+function noStartMessage() {
+  return new FixedArray<u8>(0, 0 as u8);
 }
 
 /**
@@ -526,16 +544,16 @@ export function startWorker(
   requires (!input.isClosed && !output.isClosed)
 {
   return new WorkerHandle(
-    startHostWorker(entry, input.[takeHost](), output.[takeHost]())
+    startHostWorker(entry as i32, noStartMessage(), input.[takeHost](), output.[takeHost]())
   );
 }
 
 /**
- * A worker this program started with channels of its own
+ * A worker this program started with byte channels of its own
  * (`spawnWorker`): the sending end of its input and the receiving end
  * of its output. Dropping it closes both ends.
  */
-export resource class Worker {
+export resource class ByteWorker {
   #host: Own<HostWorker>;
   #input: Own<ByteSender>;
   #output: Own<ByteReceiver>;
@@ -586,13 +604,13 @@ export resource class Worker {
 export function spawnWorker(
   entry: FunctionId<WorkerEntry>,
   capacity: i32 = defaultCapacity
-): Own<Worker>
+): Own<ByteWorker>
   requires (capacity > 0)
 {
   let (toWorker, workerInput) = hostChannel(capacity as u32);
   let (workerOutput, fromWorker) = hostChannel(capacity as u32);
-  let host = startHostWorker(entry, workerInput, workerOutput);
-  return new Worker(
+  let host = startHostWorker(entry as i32, noStartMessage(), workerInput, workerOutput);
+  return new ByteWorker(
     host,
     new ByteSender(toWorker),
     new ByteReceiver(fromWorker)
@@ -600,8 +618,137 @@ export function spawnWorker(
 }
 
 /**
+ * A worker this program started with `spawn`: it takes values of type
+ * `In` and gives values of type `Out`. Dropping it closes the worker's
+ * input and stops reading its output.
+ */
+export resource class Worker<In extends Sendable, Out extends Sendable> {
+  #host: Own<HostWorker>;
+  #input: Own<Sender<In>>;
+  #output: Own<Receiver<Out>>;
+
+  new(this.#host, this.#input, this.#output) {}
+
+  /**
+   * Sends the worker a value, waiting while its input is full. False
+   * when the worker no longer reads.
+   */
+  async send(value: In): Future<boolean> {
+    return await this.#input.send(value);
+  }
+
+  /**
+   * The next value from the worker. Nothing once the worker has dropped
+   * its output, as it has when it ended, and every value it sent has
+   * been received.
+   */
+  async receive(): Future<Option<Out>> {
+    return await this.#output.receive();
+  }
+
+  /** Closes the worker's input: it reads what is left, then nothing. */
+  close(): void {
+    this.#input.close();
+  }
+
+  /** Waits for the worker to end. Waiting again gives the same answer. */
+  async wait(): Future<Finished> {
+    return await this.#host.wait();
+  }
+}
+
+/**
+ * A function `spawn` can start a worker at: it gets the receiving end
+ * of the worker's input and the sending end of its output, and the
+ * worker ends when it returns.
+ */
+type TypedEntry<In extends Sendable, Out extends Sendable> =
+    (input: Own<Receiver<In>>, output: Own<Sender<Out>>) => Future<void>;
+
+/**
+ * `runTyped<In, Out>` as a function type. `In` and `Out` are in it only
+ * as the type of the entry's id, which is a number, so the values of
+ * every specialization are held the same way: as a `HeldRunner`'s.
+ */
+type TypedRunner<In extends Sendable, Out extends Sendable> = (
+  entry: FunctionId<TypedEntry<In, Out>>,
+  input: Own<ByteReceiver>,
+  output: Own<ByteSender>
+) => Future<void>;
+
+/** What a worker calls a `runTyped<In, Out>` as, whatever `In` and `Out` are. */
+type HeldRunner = (entry: i32, input: Own<ByteReceiver>, output: Own<ByteSender>) => Future<void>;
+
+/**
+ * What a worker that `spawn<In, Out>` started runs: it wraps the byte
+ * ends as a receiver of `In` and a sender of `Out` and calls the entry.
+ * The worker itself cannot do that, because it serves the workers of
+ * every pair of types.
+ */
+async function runTyped<In extends Sendable, Out extends Sendable>(
+  entry: FunctionId<TypedEntry<In, Out>>,
+  input: Own<ByteReceiver>,
+  output: Own<ByteSender>
+): Future<void> {
+  await functionOf(entry)(new Receiver<In>(input), new Sender<Out>(output));
+}
+
+/** The four bytes of `number`, the lowest first. */
+function bytesOfNumber(number: i32) {
+  let bytes = new FixedArray<u8>(4, 0 as u8);
+  for (let i in 0..4) {
+    bytes[i] = ((number >> (8 * i)) & 0xff) as u8;
+  }
+  return bytes;
+}
+
+/** The number that `bytesOfNumber` wrote to `bytes`. */
+function numberOfBytes(bytes: FixedArray<u8>) requires (bytes.length == 4) {
+  var number = 0;
+  for (let i in 0..4) {
+    number = number | ((bytes[i] as i32) << (8 * i));
+  }
+  return number;
+}
+
+/**
+ * Starts a worker that runs the function `entry` names, a top-level
+ * function that takes a receiver of the worker's input and a sender of
+ * its output: `spawn(hashFiles)`. The function's parameters say what
+ * the worker takes and gives: for
+ * `hashFiles(paths: Own<Receiver<String>>, hashes: Own<Sender<FileHash>>)`
+ * the result is an `Own<Worker<String, FileHash>>`.
+ *
+ * The worker's input and output each hold up to `capacity` values. A
+ * worker that could not start is reported by `wait()`, as
+ * `WorkerOutcome.Failed`.
+ */
+export function spawn<In extends Sendable, Out extends Sendable>(
+  entry: FunctionId<(input: Own<Receiver<In>>, output: Own<Sender<Out>>) => Future<void>>,
+  capacity: i32 = defaultCapacity
+): Own<Worker<In, Out>>
+  requires (capacity > 0)
+{
+  let (toWorker, workerInput) = hostChannel(capacity as u32);
+  let (workerOutput, fromWorker) = hostChannel(capacity as u32);
+  // The worker starts at the runner for these two types, and gets the
+  // entry's number as its start message.
+  let runner = functionId<TypedRunner<In, Out>>(runTyped);
+  let host = startHostWorker(runner as i32, bytesOfNumber(entry as i32), workerInput, workerOutput);
+  return new Worker<In, Out>(
+    host,
+    new Sender<In>(new ByteSender(toWorker)),
+    new Receiver<Out>(new ByteReceiver(fromWorker))
+  );
+}
+
+/**
  * What a worker runs: the function its parent named, to its end, with
- * the channel ends its parent gave it.
+ * the channel ends its parent gave it. A worker that `spawnWorker` or
+ * `startWorker` started has no start message, and its number is the
+ * entry's. A worker that `spawn` started has the entry's number as its
+ * start message, and its own number is that of the `runTyped` for the
+ * entry's types.
  *
  * An error the function throws ends the worker as
  * `WorkerOutcome.Trapped`. A trap does not carry an error's message, so
@@ -609,10 +756,15 @@ export function spawnWorker(
  */
 async function runWorkerEntry(): Future<void> {
   if (let (true, started) = hostConnection()) {
-    let (number, input, output) = started;
-    let entry = functionOf(functionIdFromNumber<WorkerEntry>(number as i32));
+    let (number, message, input, output) = started;
     try {
-      await entry(new ByteReceiver(input), new ByteSender(output));
+      if (message.length == 0) {
+        let entry = functionOf(functionIdFromNumber<WorkerEntry>(number as i32));
+        await entry(new ByteReceiver(input), new ByteSender(output));
+      } else {
+        let run = functionHeldAs<HeldRunner>(number as i32);
+        await run(numberOfBytes(message), new ByteReceiver(input), new ByteSender(output));
+      }
     } catch (e) {
       console.error(`worker: ${e.message}`);
       throw e;

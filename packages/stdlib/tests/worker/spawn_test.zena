@@ -1,0 +1,136 @@
+// `spawn` of zena:worker: a worker whose entry takes a `Receiver<In>` and
+// a `Sender<Out>`, and the `Worker<In, Out>` its parent holds.
+// `typed_channel_test.zena` covers the channels, and `worker_test.zena`
+// how a worker ends.
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue } from 'zena:assert';
+import { Own } from 'zena:core';
+import { Receiver, Sender, WorkerOutcome, spawn } from 'zena:worker';
+
+type Order = {id: i32, lines: FixedArray<(String, i32)>};
+type Reply = {id: i32, total: i32};
+
+/** Answers each order with the sum of its lines. */
+async function totals(orders: Own<Receiver<Order>>, replies: Own<Sender<Reply>>): Future<void> {
+  while (let (true, order) = await orders.receive()) {
+    var total = 0;
+    for (let (_, count) in order.lines) {
+      total += count;
+    }
+    await replies.send({id: order.id, total});
+  }
+}
+
+/** Answers each text with its text twice. Another pair of types than `totals`. */
+async function twice(texts: Own<Receiver<String>>, replies: Own<Sender<String>>): Future<void> {
+  while (let (true, text) = await texts.receive()) {
+    await replies.send(text + text);
+  }
+}
+
+/** The same pair of types as `twice`, so the two share the code that starts them. */
+async function shout(texts: Own<Receiver<String>>, replies: Own<Sender<String>>): Future<void> {
+  while (let (true, text) = await texts.receive()) {
+    await replies.send(text + '!');
+  }
+}
+
+sealed class Shape {
+  case Circle(radius: i32)
+  case Square(side: i32)
+}
+
+/** Answers each shape with a number that says which shape it was. */
+async function measure(shapes: Own<Receiver<Shape>>, sizes: Own<Sender<i32>>): Future<void> {
+  while (let (true, shape) = await shapes.receive()) {
+    await sizes.send(match (shape) {
+      case Circle {radius}: radius * 3
+      case Square {side}: side * 4
+    });
+  }
+}
+
+/** Sends three numbers without reading anything. */
+async function count(input: Own<Receiver<i32>>, numbers: Own<Sender<i32>>): Future<void> {
+  for (let n in 1..4) {
+    await numbers.send(n);
+  }
+}
+
+async function fail(input: Own<Receiver<i32>>, output: Own<Sender<i32>>): Future<void> {
+  throw new Error('the worker failed on purpose');
+}
+
+export let tests = suite('worker spawn', () => {
+  test('a worker receives and sends values of the types its entry names', async () => {
+    let worker = spawn(totals);
+    let lines = new FixedArray<(String, i32)>(2, ('bolt', 40));
+    lines[1] = ('nut', 2);
+    isTrue(await worker.send({id: 7, lines}));
+    if (let (true, reply) = await worker.receive()) {
+      equal(reply.id, 7);
+      equal(reply.total, 42);
+    } else {
+      isTrue(false, 'the reply is missing');
+    }
+    worker.close();
+    let finished = await worker.wait();
+    equal(finished.outcome, WorkerOutcome.Returned, finished.message);
+  });
+
+  test('two entries of the same types are two workers', async () => {
+    let first = spawn(twice);
+    let second = spawn(shout);
+    isTrue(await first.send('ab'));
+    isTrue(await second.send('ab'));
+    if (let (true, reply) = await first.receive()) {
+      equal(reply, 'abab');
+    } else {
+      isTrue(false, 'the first reply is missing');
+    }
+    if (let (true, reply) = await second.receive()) {
+      equal(reply, 'ab!');
+    } else {
+      isTrue(false, 'the second reply is missing');
+    }
+    first.close();
+    second.close();
+    equal((await first.wait()).outcome, WorkerOutcome.Returned);
+    equal((await second.wait()).outcome, WorkerOutcome.Returned);
+  });
+
+  test('a worker takes a sealed class', async () => {
+    let worker = spawn(measure);
+    isTrue(await worker.send(new Circle(5)));
+    isTrue(await worker.send(new Square(5)));
+    if (let (true, size) = await worker.receive()) {
+      equal(size, 15);
+    } else {
+      isTrue(false, 'the first size is missing');
+    }
+    if (let (true, size) = await worker.receive()) {
+      equal(size, 20);
+    } else {
+      isTrue(false, 'the second size is missing');
+    }
+    worker.close();
+    equal((await worker.wait()).outcome, WorkerOutcome.Returned);
+  });
+
+  test('receive gives nothing once the worker has ended', async () => {
+    let worker = spawn(count);
+    var sum = 0;
+    while (let (true, n) = await worker.receive()) {
+      sum += n;
+    }
+    equal(sum, 6);
+    equal((await worker.wait()).outcome, WorkerOutcome.Returned);
+    isFalse(await worker.send(1));
+  });
+
+  test('a worker whose entry throws is reported as trapped', async () => {
+    let worker = spawn(fail);
+    let finished = await worker.wait();
+    equal(finished.outcome, WorkerOutcome.Trapped);
+  });
+});

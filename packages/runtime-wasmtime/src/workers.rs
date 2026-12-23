@@ -95,12 +95,14 @@ const WORKER_EXPORT: &str = "zena-worker";
 
 /// Instantiates `component` again in a store of its own and calls its
 /// worker export, on the calling thread, and reports how that ended.
-/// `entry` is the program's own number for what the worker runs.
+/// `entry` is the program's own number for what the worker runs, and
+/// `message` is bytes the program sends along with it.
 fn run_worker(
     engine: &Engine,
     component: &Component,
     seed: &WorkerSeed,
     entry: u32,
+    message: Vec<u8>,
     input: ReceiverState,
     output: SenderState,
 ) -> workers::Finished {
@@ -111,7 +113,7 @@ fn run_worker(
         Ok(state) => state,
         Err(e) => return failed(format!("{e:#}")),
     };
-    state.worker_connection = Some((entry, input, output));
+    state.worker_connection = Some((entry, message, input, output));
     state.worker_seed = Some(seed.clone());
     let mut store = Store::new(engine, state);
     if crate::engine::is_interruptible(engine) {
@@ -217,13 +219,13 @@ impl channels::HostReceiverWithStore<ComponentState> for HasSelf<ComponentState>
 impl workers::Host for ComponentState {
     fn connection(
         &mut self,
-    ) -> Result<Option<(u32, Resource<ReceiverState>, Resource<SenderState>)>> {
-        let Some((entry, input, output)) = self.worker_connection.take() else {
+    ) -> Result<Option<(u32, Vec<u8>, Resource<ReceiverState>, Resource<SenderState>)>> {
+        let Some((entry, message, input, output)) = self.worker_connection.take() else {
             return Ok(None);
         };
         let input = self.table.push(input).context("receiver")?;
         let output = self.table.push(output).context("sender")?;
-        Ok(Some((entry, input, output)))
+        Ok(Some((entry, message, input, output)))
     }
 }
 
@@ -231,6 +233,7 @@ impl workers::HostWorker for ComponentState {
     fn start(
         &mut self,
         entry: u32,
+        message: Vec<u8>,
         input: Resource<ReceiverState>,
         output: Resource<SenderState>,
     ) -> Result<Resource<WorkerState>> {
@@ -245,7 +248,7 @@ impl workers::HostWorker for ComponentState {
                     .stack_size(crate::engine::DEFAULT_ASYNC_STACK_SIZE)
                     .spawn(move || {
                         let finished =
-                            run_worker(&engine, &component, &seed, entry, input, output);
+                            run_worker(&engine, &component, &seed, entry, message, input, output);
                         let _ = tx.send(Some(finished));
                     })
                     .context("failed to spawn a worker thread")?;

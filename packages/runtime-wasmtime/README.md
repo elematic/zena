@@ -74,8 +74,9 @@ it:
     [docs/design/concurrency.md](../../docs/design/concurrency.md)). A
     worker is another instance of the calling program's own component,
     with a store on a thread of its own. The host calls its export
-    `zena-worker`, and hands it the number its parent passed to `start`,
-    which says what the worker runs and which the host does not read. It
+    `zena-worker`, and hands it the number and the bytes its parent
+    passed to `start`, which say what the worker runs and which the host
+    does not read. It
     needs no grant, since it is the caller's code with the
     caller's access. The store data of a worker is built by the
     `WorkerSeed` the embedder gave the caller's store

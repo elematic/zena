@@ -157,10 +157,12 @@ pub struct ComponentState {
     /// What builds the store data of this program's workers
     /// (`zena:worker`); without one, its workers fail to start.
     pub(crate) worker_seed: Option<crate::workers::WorkerSeed>,
-    /// In a worker's store: the entry number and the channel ends its
-    /// parent started it with, until the worker takes them.
+    /// In a worker's store: the entry number, the start message and the
+    /// channel ends its parent started it with, until the worker takes
+    /// them.
     pub(crate) worker_connection: Option<(
         u32,
+        Vec<u8>,
         crate::workers::ReceiverState,
         crate::workers::SenderState,
     )>,
