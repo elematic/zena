@@ -56,10 +56,10 @@ Built, with the document that describes each:
   - `spawn`, which starts a worker at a function that takes a
     `Receiver<In>` and a `Sender<Out>`, and gives a `Worker<In, Out>`
     ([How a typed worker starts](#how-a-typed-worker-starts)).
+  - `for await` over a `Receiver<T>` and over a `Worker<In, Out>`.
 
-Not built: the rest of stage 2 (`for await` over a receiver or a
-worker, handles in messages, and encoders for the standard library's
-collections), stages 3 to
+Not built: the rest of stage 2 (handles in messages, and encoders for
+the standard library's collections), stages 3 to
 8 under [Design](#design), and starting a worker on a JavaScript host. The choices that are still open are listed under
 [Decisions](#decisions), each with a recommendation.
 
@@ -732,11 +732,19 @@ wrote, and a value of it arrives in the parent as a `FileHash`, with its
 methods.
 
 `spawn` is built, and so is `Worker<In, Out>` with the methods `send`,
-`receive`, `close` and `wait`. The example's `for await` loops are not
-built yet: a program writes
-`while (let (true, path) = await paths.receive())`. Neither is `join`,
-which is [stage 3](#stage-3-lifetime)'s and throws when the worker
-failed. `await worker.wait()` gives how the worker ended as a value.
+`receive`, `close` and `wait`. The `join` of the example is not built:
+it is [stage 3](#stage-3-lifetime)'s, and throws when the worker failed.
+`await worker.wait()` gives how the worker ended as a value.
+
+A `for await` over a `Receiver<T>` takes values until the channel is
+empty and every sender is gone. A `for await` over a `Worker<In, Out>`
+does the same with the worker's output, so it ends when the worker has
+ended and everything it sent is read. The loop uses the receiver or the
+worker and does not take it. It does not close it either: a loop that
+`break`s leaves the rest of the values in the channel, and a later loop
+or `receive` takes them. Each step of the loop is a `receive`, because
+the host has no way to ask whether a message is there without waiting
+for one.
 
 `spawnWorker` keeps its name and its byte channels, and what it returns
 is now called a `ByteWorker`. `spawn` is a second function, and not
@@ -1749,7 +1757,7 @@ stage it needs.
    numbers, strings, tuples, records, arrays, and the classes and
    interfaces of a program, with identity within a message and cycles;
    `Sender<T>` and `Receiver<T>`; `spawn` with an entry that takes typed
-   ends. Left, in this order: `for await` over a receiver or a worker;
+   ends; `for await` over a receiver or a worker. Left, in this order:
    handles in messages, and a class's own `[Sendable.encode]`, which the
    standard library's collections need.
 3. Stop on drop and on cancellation, `join()`, errors across, and

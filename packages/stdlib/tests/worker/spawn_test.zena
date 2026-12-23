@@ -57,6 +57,13 @@ async function count(input: Own<Receiver<i32>>, numbers: Own<Sender<i32>>): Futu
   }
 }
 
+/** Answers each number with its square, reading its input with `for await`. */
+async function squares(numbers: Own<Receiver<i32>>, replies: Own<Sender<i32>>): Future<void> {
+  for await (let n in numbers) {
+    await replies.send(n * n);
+  }
+}
+
 async function fail(input: Own<Receiver<i32>>, output: Own<Sender<i32>>): Future<void> {
   throw new Error('the worker failed on purpose');
 }
@@ -126,6 +133,19 @@ export let tests = suite('worker spawn', () => {
     equal(sum, 6);
     equal((await worker.wait()).outcome, WorkerOutcome.Returned);
     isFalse(await worker.send(1));
+  });
+
+  test('for await over a worker takes what it sends until it ends', async () => {
+    let worker = spawn(squares);
+    isTrue(await worker.send(3));
+    isTrue(await worker.send(4));
+    worker.close();
+    var sum = 0;
+    for await (let square in worker) {
+      sum += square;
+    }
+    equal(sum, 25);
+    equal((await worker.wait()).outcome, WorkerOutcome.Returned);
   });
 
   test('a worker whose entry throws is reported as trapped', async () => {

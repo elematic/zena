@@ -131,6 +131,42 @@ export let tests = suite('worker typed channels', () => {
     isTrue(message.contains('4 bytes after its value'), `got: ${message}`);
   });
 
+  test('for await takes values until the channel closes', async () => {
+    let (sender, receiver) = channel<(String, i32)>();
+    await sender.send(('bolt', 40));
+    await sender.send(('nut', 2));
+    sender.close();
+    var names = '';
+    var total = 0;
+    for await (let (name, count) in receiver) {
+      names = names + name;
+      total += count;
+    }
+    equal(names, 'boltnut');
+    equal(total, 42);
+    // The loop does not close the receiver: it found the channel closed.
+    isFalse(receiver.isClosed);
+  });
+
+  test('a for await that breaks leaves the rest in the channel', async () => {
+    let (sender, receiver) = channel<i32>();
+    await sender.send(1);
+    await sender.send(2);
+    await sender.send(3);
+    sender.close();
+    var first = 0;
+    for await (let n in receiver) {
+      first = n;
+      break;
+    }
+    equal(first, 1);
+    var rest = 0;
+    for await (let n in receiver) {
+      rest += n;
+    }
+    equal(rest, 5);
+  });
+
   test('a worker reads orders and sends replies', async () => {
     let (orders, workerInput) = channel<Order>();
     let (workerOutput, replies) = channel<Reply>();

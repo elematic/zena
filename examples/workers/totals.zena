@@ -13,7 +13,7 @@ async function total(
   lines: Own<Receiver<FixedArray<Line>>>,
   totals: Own<Sender<i32>>
 ): Future<void> {
-  while (let (true, batch) = await lines.receive()) {
+  for await (let batch in lines) {
     var sum = 0;
     for (let line in batch) {
       sum += line.count;
@@ -26,10 +26,12 @@ export async function main(): Future<i32> {
   // An Own<Worker<FixedArray<Line>, i32>>: what `total` receives and sends.
   let worker = spawn(total);
   await worker.send(fixed<Line>([{name: 'bolt', count: 40}, {name: 'nut', count: 2}]));
-  if (let (true, sum) = await worker.receive()) {
+  await worker.send(fixed<Line>([{name: 'washer', count: 7}]));
+  // No more batches: the worker's loop ends, and with it the loop below.
+  worker.close();
+  for await (let sum in worker) {
     console.log(`${sum} parts`);
   }
-  worker.close();
   await worker.wait();
   return 0;
 }

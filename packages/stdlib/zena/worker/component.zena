@@ -33,7 +33,9 @@
  * can hold numbers, booleans, enums, strings, tuples, records, arrays,
  * the classes and interfaces a program declares, and `T | null` of
  * these. `channel<T>()` makes a channel that is not a worker's input or
- * output.
+ * output. `for await (let value in receiver)` takes values until the
+ * channel is empty and every sender is gone, and a `for await` over a
+ * `Worker` does the same with what the worker sends.
  *
  * A message of numbers is cheaper to write than to build as a byte
  * array: a `MessageWriter` stores each number in linear memory, where
@@ -53,7 +55,7 @@
  *   lines: Own<Receiver<FixedArray<Line>>>,
  *   totals: Own<Sender<i32>>
  * ): Future<void> {
- *   while (let (true, batch) = await lines.receive()) {
+ *   for await (let batch in lines) {
  *     var sum = 0;
  *     for (let line in batch) {
  *       sum += line.count;
@@ -65,10 +67,10 @@
  * export async function main(): Future<i32> {
  *   let worker = spawn(total); // an Own<Worker<FixedArray<Line>, i32>>
  *   await worker.send(fixed<Line>([{name: 'bolt', count: 40}, {name: 'nut', count: 2}]));
- *   if (let (true, sum) = await worker.receive()) {
+ *   worker.close(); // no more batches: the worker's loop ends
+ *   for await (let sum in worker) {
  *     console.log(`${sum} parts`);
  *   }
- *   worker.close();
  *   await worker.wait();
  *   return 0;
  * }
@@ -98,7 +100,7 @@
  * ```
  */
 
-import {Future} from 'zena:async';
+import {AsyncIterable, AsyncIterator, AsyncStep, Future} from 'zena:async';
 import {Disposable, Option, Own, ResourceCell, Sendable, none, some} from 'zena:core';
 import {
   Receiver as HostReceiver,
@@ -416,7 +418,7 @@ export resource class Sender<T extends Sendable> {
  * `new Receiver<T>(bytes)` makes one of a byte receiver, whose messages
  * have to be values of type `T` that a `Sender<T>` or `encode` wrote.
  */
-export resource class Receiver<T extends Sendable> {
+export resource class Receiver<T extends Sendable> implements AsyncIterable<T> {
   #bytes: ResourceCell<ByteReceiver>;
 
   new(bytes: Own<ByteReceiver>) : #bytes = new ResourceCell<ByteReceiver>(bytes) {}
@@ -429,21 +431,17 @@ export resource class Receiver<T extends Sendable> {
    * Throws when the message is not a value of type `T`: it ends before
    * the value does, or has bytes left after it.
    */
-  async receive(): Future<Option<T>> {
-    if (!this.#bytes.hasValue) {
-      return none;
-    }
-    using reader = new MessageReader();
-    if (!(await this.#bytes.borrow((bytes) => bytes.receiveMessage(reader)))) {
-      return none;
-    }
-    let value = decode<T>(reader);
-    if (reader.remaining != 0) {
-      throw new Error(
-        `a message has ${reader.remaining} bytes after its value: it was sent as another type`,
-      );
-    }
-    return some(value);
+  receive(): Future<Option<T>> {
+    return receiveValue<T>(this.#bytes);
+  }
+
+  /**
+   * `for await (let value in receiver)` takes values until the channel
+   * is empty and every sender is gone. The loop does not close the
+   * receiver, and one that ends early leaves the rest in the channel.
+   */
+  [AsyncIterable.asyncIterator](): AsyncIterator<T> {
+    return new ReceiverIterator<T>(this.#bytes);
   }
 
   /** Another receiver of the same channel. */
@@ -473,6 +471,42 @@ export resource class Receiver<T extends Sendable> {
 
   [Disposable.dispose](this: Own<this>): void {
     this.#bytes.[Disposable.dispose]();
+  }
+}
+
+/** The next value of the channel that `bytes` holds the receiver of. */
+async function receiveValue<T extends Sendable>(
+  bytes: ResourceCell<ByteReceiver>
+): Future<Option<T>> {
+  if (!bytes.hasValue) {
+    return none;
+  }
+  using reader = new MessageReader();
+  if (!(await bytes.borrow((receiver) => receiver.receiveMessage(reader)))) {
+    return none;
+  }
+  let value = decode<T>(reader);
+  if (reader.remaining != 0) {
+    throw new Error(
+      `a message has ${reader.remaining} bytes after its value: it was sent as another type`,
+    );
+  }
+  return some(value);
+}
+
+/**
+ * A `for await` over a `Receiver<T>`. It reads through the receiver's
+ * cell, so the receiver stays its owner's to close.
+ */
+final class ReceiverIterator<T extends Sendable> implements AsyncIterator<T> {
+  #bytes: ResourceCell<ByteReceiver>;
+
+  new(this.#bytes) {}
+
+  // A step always waits: the host has no way to ask whether a message
+  // is there without waiting for one.
+  next(): AsyncStep<T> {
+    return (2, _, receiveValue<T>(this.#bytes));
   }
 }
 
@@ -622,7 +656,8 @@ export function spawnWorker(
  * `In` and gives values of type `Out`. Dropping it closes the worker's
  * input and stops reading its output.
  */
-export resource class Worker<In extends Sendable, Out extends Sendable> {
+export resource class Worker<In extends Sendable, Out extends Sendable>
+    implements AsyncIterable<Out> {
   #host: Own<HostWorker>;
   #input: Own<Sender<In>>;
   #output: Own<Receiver<Out>>;
@@ -644,6 +679,14 @@ export resource class Worker<In extends Sendable, Out extends Sendable> {
    */
   async receive(): Future<Option<Out>> {
     return await this.#output.receive();
+  }
+
+  /**
+   * `for await (let value in worker)` takes what the worker sends until
+   * the worker has dropped its output, as it has when it ended.
+   */
+  [AsyncIterable.asyncIterator](): AsyncIterator<Out> {
+    return this.#output.[AsyncIterable.asyncIterator]();
   }
 
   /** Closes the worker's input: it reads what is left, then nothing. */
