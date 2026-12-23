@@ -1,0 +1,87 @@
+// @mode: run
+// @result: 11111111
+// @skip: a class test on a union that holds an interface value tests the pair and not the instance (#1922)
+
+// A value of the type `Marker | String` is either a string or a value
+// held as the interface `Marker`, which is a pair of the instance and a
+// table of methods. A test for a class that implements `Marker` has to
+// look at the instance inside the pair. Each function below is one way
+// to write the test, and returns 1 when it answers as it should.
+
+interface Marker {}
+
+final class Note implements Marker {
+  length: i32;
+  new(this.length);
+}
+
+final class Count implements Marker {
+  count: i32;
+  new(this.count);
+}
+
+function held(): Marker | String {
+  let note: Marker = new Note(7);
+  return note;
+}
+
+function text(): Marker | String {
+  return 'text';
+}
+
+/** `is` with the class the instance has. */
+export function isClass(): i32 {
+  return if (held() is Note) 1 else 0;
+}
+
+/** `is` with another class, and with a string. */
+export function isOther(): i32 {
+  return if (held() is Count || held() is String || text() is Note) 0 else 1;
+}
+
+/** `is` with the interface. */
+export function isInterface(): i32 {
+  return if (held() is Marker && !(text() is Marker)) 1 else 0;
+}
+
+/** `is String` for the string. */
+export function isString(): i32 {
+  return if (text() is String) 1 else 0;
+}
+
+/** A pattern that names the class. */
+export function namePattern(): i32 {
+  return match (held()) {
+    case Count: 0
+    case Note: 1
+    case _: 0
+  };
+}
+
+/** A pattern that reads a field of the class. */
+export function fieldPattern(): i32 {
+  return match (held()) {
+    case Note {length}: if (length == 7) 1 else 0
+    case _: 0
+  };
+}
+
+/** A read of the value after `is` narrowed it. */
+export function narrowedRead(): i32 {
+  let value = held();
+  if (value is Note) {
+    return if (value.length == 7) 1 else 0;
+  }
+  return 0;
+}
+
+/** A cast to the class. */
+export function castToClass(): i32 {
+  return if ((held() as Note).length == 7) 1 else 0;
+}
+
+export function main(): i32 {
+  return isClass() + 10 * isOther() + 100 * isInterface() + 1000 * isString() +
+      10000 * namePattern() + 100000 * fieldPattern() + 1000000 * narrowedRead() +
+      10000000 * castToClass();
+}

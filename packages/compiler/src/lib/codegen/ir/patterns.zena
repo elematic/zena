@@ -102,14 +102,67 @@ function refTestValue(cx: LoweringContext, value: i32, st: WasmStruct) {
  * as `is` records it (`LoweringContext.standInClassTest`): a program
  * knows the class it passes, and may know the answer.
  */
-function emitRefTest(cx: LoweringContext, value: i32, tested: ClassType, st: WasmStruct,
+function emitRefTest(cx: LoweringContext, held: i32, tested: ClassType, st: WasmStruct,
     failB: i32) {
+  let value = instanceToTest(cx, held, failB);
   let records = cx.atStandIns &&
       (cx.standInHeldBy(value) != null || mentionsClassIn(tested, cx.wasm.standIns));
   let first = if (records) cx.typeTestSiteStart() else -1;
   let cond = refTestValue(cx, value, st);
   cx.noteTypeTestSite(first, tested, false, false, value, cond);
   branchUnless(cx, cond, failB);
+}
+
+/**
+ * The struct of `value` when `value` is held as an interface, or null.
+ * A value held as an interface is a pair of the instance and a table of
+ * methods, in a struct of the interface's own.
+ */
+function interfacePairOf(cx: LoweringContext, value: i32): WasmStruct | null {
+  let st = asWasmStruct(cx.valueTypeOf(value));
+  // A class's own struct, which most patterns test, is no pair.
+  if (st == null || st.classType != null) {
+    return null;
+  }
+  for (let pair in cx.wasm.interfaceStructs) {
+    if (pair.value == st) {
+      return st;
+    }
+  }
+  return null;
+}
+
+/**
+ * What a pattern that names a class tests: `held`, or the instance
+ * behind it when `held` is held as an interface. The pair is no class's
+ * instance, so a test of it would fail for every class, where `is`
+ * answers for the instance. A pair that is null branches to `failB`.
+ */
+function instanceToTest(cx: LoweringContext, held: i32, failB: i32): i32 {
+  let st = interfacePairOf(cx, held);
+  if (st == null) {
+    return held;
+  }
+  let vt = cx.valueTypeOf(held);
+  if (!(vt is ValTypeRefNull)) {
+    return cx.fatPointerInstance(st, held);
+  }
+  let isNull = cx.b.emit(IrOp.ref_is_null, new ValTypeI32(), held, -1);
+  let presentB = cx.b.newBlock();
+  cx.b.brIf(isNull, failB, noValues(), presentB, noValues());
+  cx.b.switchTo(presentB);
+  return cx.fatPointerInstance(st,
+      cx.b.emit(IrOp.ref_as_non_null, cx.nonNullOf(vt), held, -1));
+}
+
+/**
+ * What a pattern that names a class reads its fields from, once the
+ * pattern's test has passed: `held`, or the instance behind it when
+ * `held` is held as an interface.
+ */
+function instanceMatched(cx: LoweringContext, held: i32) {
+  let st = interfacePairOf(cx, held);
+  return if (st == null) held else cx.fatPointerInstance(st, held);
 }
 
 /**
@@ -801,7 +854,7 @@ export let lowerPatternTest = (cx: LoweringContext, pattern: Node,
         // property reads as `.` reads it, accessor or field.
         if (patternRefutable(cx, prop.value)) {
           if (casted < 0) {
-            casted = cx.b.emit(IrOp.ref_cast, castVt, value,
+            casted = cx.b.emit(IrOp.ref_cast, castVt, instanceMatched(cx, value),
                 cx.b.internType(castVt));
           }
           let propValue = readClassMember(cx, prop, prop.name.name, casted, ct as ClassType);
@@ -1064,6 +1117,20 @@ export let lowerPatternBindings = (cx: LoweringContext, pattern: Node,
             }
           }
         }
+        // `case Note as note` on a value held as an interface: the name
+        // is a `Note`, so it is bound to the instance and not to the pair.
+        if (interfacePairOf(cx, value) != null) {
+          let named = match (ap.pattern) {
+            case ClassPattern as cp: cx.substitutedNodeType(cp.name)
+            case Identifier as ident: cx.substitutedNodeType(ident)
+            case _: null
+          };
+          if (named is ClassType) {
+            let classVt = new ValTypeRef(classStructOf(cx, named)) as ValType;
+            boundVal = cx.b.emit(IrOp.ref_cast, classVt, instanceMatched(cx, value),
+                cx.b.internType(classVt));
+          }
+        }
         cx.bindPatternSym(sym, boundVal);
       }
       lowerPatternBindings(cx, ap.pattern, value);
@@ -1086,7 +1153,7 @@ export let lowerPatternBindings = (cx: LoweringContext, pattern: Node,
       for (let prop in cp.properties) {
         if (patternBinds(cx, prop.value)) {
           if (casted < 0) {
-            casted = cx.b.emit(IrOp.ref_cast, castVt, value,
+            casted = cx.b.emit(IrOp.ref_cast, castVt, instanceMatched(cx, value),
                 cx.b.internType(castVt));
           }
           let propValue = readClassMember(cx, prop, prop.name.name, casted, ct as ClassType);
