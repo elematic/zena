@@ -55,6 +55,26 @@ const gh = (...argv) =>
 
 const repo = gh('repo', 'view', '--json', 'nameWithOwner').nameWithOwner;
 
+/**
+ * The latest run of each check. A push to a branch whose checks are still
+ * running cancels them, and GitHub goes on listing each cancelled run
+ * beside the run that replaced it.
+ */
+const latestRuns = (rollup) => {
+  const latest = new Map();
+  for (const check of rollup) {
+    const key = `${check.workflowName ?? ''}/${check.name ?? check.context}`;
+    const seen = latest.get(key);
+    if (
+      seen === undefined ||
+      (check.startedAt ?? '') >= (seen.startedAt ?? '')
+    ) {
+      latest.set(key, check);
+    }
+  }
+  return [...latest.values()];
+};
+
 /** The fields of a PR this script compares between polls. */
 const snapshot = (number) => {
   const pr = gh(
@@ -69,7 +89,7 @@ const snapshot = (number) => {
     `repos/${repo}/pulls/${number}/comments`,
     '--paginate',
   );
-  const checks = pr.statusCheckRollup.map((check) => ({
+  const checks = latestRuns(pr.statusCheckRollup).map((check) => ({
     name: check.name ?? check.context,
     done: (check.status ?? 'COMPLETED') === 'COMPLETED',
     result: check.conclusion ?? check.state,
