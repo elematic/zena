@@ -51,7 +51,10 @@ Built, with the document that describes each:
     [cycles](#cycles) arrive as cycles. A message can also hold
     [the standard library's collections](#the-standard-librarys-collections):
     `GrowableArray`, `HashMap`, `OrderedHashMap`, `HashSet`,
-    `OrderedHashSet` and `Box`, and
+    `OrderedHashSet` and `Box`, and its
+    [value classes](#the-standard-librarys-value-classes): `BigInt`,
+    `Decimal`, and eight classes of `zena:time`, `Instant` and `Date`
+    among them. It can hold
     [unions of tuples](#unions-of-tuples) such as `Option<T>` and
     `Result<T, E>`. A record can have
     [optional fields](#optional-fields-of-a-record), and a field can
@@ -1708,6 +1711,61 @@ Not built: writing only the fields that are present. A message would be
 shorter by the absent fields. But a `{low?: i32, high?: i32}` would then
 take 8, 12 or 16 bytes, and the encoder of an array of them would have
 to ask for room for each record.
+
+##### The standard library's value classes
+
+```zena
+final class Job {
+  name: String;
+  due: Instant;
+  every: Duration;
+  budget: Decimal;
+  new(this.name, this.due, this.every, this.budget);
+}
+```
+
+A program can send a `Job`. `Job` itself declares nothing: it is a
+`final` class of the program, and its fields are Sendable. A class of
+the standard library is different. The compiler copies its fields only
+when the class declares `Sendable`
+([The standard library's collections](#the-standard-librarys-collections)
+says why). These classes declare it. This document calls them value
+classes: an instance stands for one date, time or number, and never
+changes.
+
+- in `zena:time`: `Instant`, `Duration`, `Date`, `Time`, `DateTime`,
+  `YearMonth`, `MonthDay` and `UtcOffset`;
+- `BigInt` in `zena:bigint`, and `Decimal` in `zena:decimal`.
+
+The fields of each are integers, such as an `i32` or an `i64`, and a
+`BigInt` has an array of `u64` for its digits as well. None of the
+integers is an address or a handle, which would mean something only in
+the sender. So the fields, copied, are the same value in the receiver.
+The compiler writes the encoder and the decoder of such a class as it
+does for a class that a program declares: the encoder writes the
+fields, and the decoder makes an instance from them without calling a
+constructor. Each of these classes defines `==`, and the instance that
+arrives is equal to the one sent. It is not the same instance.
+
+A `Date` takes 8 bytes the first time the encoder comes to it in a
+message: four bytes that say the instance is new to the message, and
+the four bytes of its one field. An `Instant` takes 16 bytes that way,
+and a `Decimal` 20. When the encoder comes to the same instance again
+in that message, the instance takes four bytes
+([How the encoder knows an instance](#how-the-encoder-knows-an-instance)).
+
+A `ZonedDateTime` is not Sendable, and the checker reports a message
+type that holds one. It has an `Instant` and a `TimeZone`, and
+`TimeZone` is an interface that does not extend `Sendable`. The
+interface could extend it, and does not for this reason: the class
+behind a zone such as `America/New_York` holds the table of the times
+at which the zone's offset changes. Every message with a
+`ZonedDateTime` in it would carry that table, and every such message
+received would leave the receiver with one more copy of the zone. A
+program sends the `instant` and the `timeZoneId` of the `ZonedDateTime`
+in its place, which are an `Instant` and a `String`. The receiver looks
+the zone up by that name, with `loadTimeZone`, and calls
+`ZonedDateTime.fromInstant`.
 
 ##### An array whose elements cannot be assigned
 

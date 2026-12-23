@@ -1,0 +1,160 @@
+// The standard library's value classes in worker messages: the times and
+// dates of `zena:time`, a `BigInt` and a `Decimal` arrive equal to what
+// was sent. `message_collection_test.zena` covers the collections.
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue } from 'zena:assert';
+import { BigInt } from 'zena:bigint';
+import { HashMap } from 'zena:collections';
+import { Decimal } from 'zena:decimal';
+import {
+  Date,
+  DateTime,
+  Duration,
+  Instant,
+  MonthDay,
+  Time,
+  UtcOffset,
+  YearMonth,
+} from 'zena:time';
+import {
+  MessageReader,
+  MessageWriter,
+  Sendable,
+  byteChannel,
+  channel,
+  decode,
+  encode,
+} from 'zena:worker';
+
+/** Writes `value`, sends the message through a channel, and reads it back. */
+async function crossing<T extends Sendable>(value: T): Future<T> {
+  let (sender, receiver) = byteChannel(1);
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  await sender.sendMessage(writer);
+  using reader = new MessageReader();
+  await receiver.receiveMessage(reader);
+  let result = decode<T>(reader);
+  equal(reader.remaining, 0);
+  return result;
+}
+
+/** The bytes of a message that holds `value`. */
+function lengthOf<T extends Sendable>(value: T) {
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  return writer.length;
+}
+
+/** A job for a worker, with the values a schedule is made of. */
+final class Job {
+  name: String;
+  due: Instant;
+  every: Duration;
+  budget: Decimal;
+  new(this.name, this.due, this.every, this.budget);
+}
+
+export let tests = suite("the standard library's value classes in worker messages", () => {
+  test('an Instant arrives as the same moment', async () => {
+    let sent = Instant.fromEpochSeconds(1_800_000_000 as i64, 123_456_789);
+    let received = await crossing(sent);
+    isTrue(received == sent);
+    isFalse(received === sent, 'the receiver has its own instance');
+    equal(received.toString(), sent.toString());
+  });
+
+  test('a Duration arrives with every field', async () => {
+    let sent = Duration.from('P1Y2M3W4DT5H6M7.008009010S');
+    let received = await crossing(sent);
+    isTrue(received == sent);
+    equal(received.toString(), sent.toString());
+  });
+
+  test('a date, a time and a date with a time arrive equal', async () => {
+    let date = new Date(2026, 12, 23);
+    let time = Time.from('08:59:33.250');
+    let both = DateTime.from('2026-12-23T08:59:33.250');
+    isTrue(await crossing(date) == date);
+    isTrue(await crossing(time) == time);
+    isTrue(await crossing(both) == both);
+  });
+
+  test('a year with a month, a month with a day and an offset arrive equal', async () => {
+    let yearMonth = new YearMonth(2026, 12);
+    let monthDay = new MonthDay(2, 29);
+    let offset = UtcOffset.fromHoursMinutes(-5, -30);
+    isTrue(await crossing(yearMonth) == yearMonth);
+    isTrue(await crossing(monthDay) == monthDay);
+    isTrue(await crossing(offset) == offset);
+  });
+
+  test('a BigInt arrives with every digit, and its sign', async () => {
+    let large = BigInt.from('-123456789012345678901234567890123456789012345678901234567890');
+    let received = await crossing(large);
+    isTrue(received == large);
+    equal(received.toString(), large.toString());
+    isTrue(await crossing(BigInt.from(0)) == BigInt.from(0));
+  });
+
+  test('a Decimal arrives with its scale', async () => {
+    let price = Decimal.from('1234.5600');
+    let received = await crossing(price);
+    isTrue(received == price);
+    equal(received.toString(), '1234.5600');
+  });
+
+  test('a class of the program can hold them', async () => {
+    let job = new Job('backup', Instant.fromEpochSeconds(86_400 as i64), Duration.from('PT6H'),
+        Decimal.from('0.25'));
+    let received = await crossing(job);
+    equal(received.name, 'backup');
+    isTrue(received.due == job.due);
+    isTrue(received.every == job.every);
+    isTrue(received.budget == job.budget);
+  });
+
+  test('a tuple, an array and a map can hold them', async () => {
+    let first = new Date(2026, 1, 1);
+    let second = new Date(2027, 1, 1);
+    let (date, count) = await crossing((first, BigInt.from(42)));
+    isTrue(date == first);
+    isTrue(count == BigInt.from(42));
+
+    let dates = new GrowableArray<Date>();
+    dates.push(first);
+    dates.push(second);
+    let received = await crossing(dates);
+    equal(received.length, 2);
+    isTrue(received[1] == second);
+
+    let holidays: HashMap<String, Date> = {'new year' => second};
+    let arrived = await crossing(holidays);
+    isTrue(arrived['new year'] == second);
+  });
+
+  test('one Instant that a message reaches twice arrives as one instance', async () => {
+    let moment = Instant.fromEpochSeconds(5 as i64);
+    let (a, b) = await crossing((moment, moment));
+    isTrue(a === b);
+  });
+
+  test('a value takes a tag and the bytes of its fields', () => {
+    // A tag of four bytes, which says that the instance is new to the
+    // message, then the fields.
+    equal(lengthOf(new Date(2026, 12, 23)), 4 + 4);
+    equal(lengthOf(Instant.fromEpochSeconds(5 as i64, 6)), 4 + 8 + 4);
+    equal(lengthOf(Decimal.from('1.5')), 4 + 8 + 8);
+  });
+
+  test('a channel of Instants carries them', async () => {
+    let (sender, receiver) = channel<Instant>(2);
+    let sent = Instant.fromEpochSeconds(7 as i64, 9);
+    await sender.send(sent);
+    if (let (true, received) = await receiver.receive()) {
+      isTrue(received == sent);
+    } else {
+      isTrue(false, 'the channel gave no value');
+    }
+  });
+});
