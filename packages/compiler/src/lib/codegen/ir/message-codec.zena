@@ -15,7 +15,7 @@
  */
 import { CallExpression } from '../../ast.zena';
 import {
-  ClassType, FunctionType, RecordType, TupleType, Type, isSignedNarrowIntType,
+  ClassType, FunctionType, InterfaceType, RecordType, TupleType, Type, isSignedNarrowIntType,
 } from '../../types.zena';
 import { getClassKey } from '../codegen-utils.zena';
 import {
@@ -28,15 +28,16 @@ import {
 import { typeToValType } from '../type-mapping.zena';
 import {
   ElementsPart, MessagePart, MessageScalar, NotBuiltPart, NullablePart, ObjectPart,
-  RecordPart, ScalarPart, TextPart, TuplePart, messageClassFields,
+  OpenPart, RecordPart, ScalarPart, TextPart, TuplePart, messageClassFields,
   messageCountFunction, messageDefineFunction, messageEnterFunction,
-  messageFixedSize, messageFunctionType, messageHoldsObject, messageKey,
-  messageLeaveFunction, messageLibrary, messageNextReadFunction,
+  messageExactPartOf, messageFixedSize, messageFunctionType, messageHoldsObject,
+  messageKey, messageLeaveFunction, messageLibrary, messageNextReadFunction,
   messageNextWriteFunction, messageObjectFunction, messageOpenFunction,
   messagePartOf, messageReadHolderFunction, messageReadLaterFunction,
-  messageReadStringFunction, messageRecordFields, messageRoomFunction,
-  messageScalarSize, messageTakeFunction, messageWriteHolderFunction,
-  messageWriteLaterFunction, messageWriteStringFunction, messageWrongObjectFunction,
+  messageReadStringFunction, messageRecordFields, messageRefusedClassFunction,
+  messageRoomFunction, messageScalarSize, messageTakeFunction,
+  messageWriteHolderFunction, messageWriteLaterFunction, messageWriteStringFunction,
+  messageWrongObjectFunction,
 } from '../message-codec.zena';
 import {
   IrBody, IrOp, IrRefField, IrRefFunc, IrRefGlobal, IrRefType,
@@ -207,9 +208,31 @@ function storeFixed(cx: LoweringContext, t: Type, at: i32, offset: i32, value: i
   }
 }
 
-/** Calls the encoder of `made`, a tuple, record or array type. */
-function callEncoder(cx: LoweringContext, made: Type, writer: i32, value: i32) {
-  if (let (true, fn) = cx.wasm.messageEncoders.get(messageKey(made))) {
+/**
+ * The part that a function of the type `t` writes or reads. The
+ * function of a class is for an instance of exactly that class, whether
+ * or not other classes extend it: a value of the class as an open type
+ * has a function of its own, with the role `Open`.
+ */
+function functionPartOf(cx: LoweringContext, t: Type): MessagePart {
+  if (t is ClassType) {
+    let exact = messageExactPartOf(cx.wasm, t);
+    if (exact != null) {
+      return exact;
+    }
+  }
+  return messagePartOf(cx.wasm, t);
+}
+
+/**
+ * Calls the encoder of `made`: a tuple, record or array type, or a
+ * class for an instance of exactly that class. With `open`, the encoder
+ * of `made` as an open type.
+ */
+function callEncoder(cx: LoweringContext, made: Type, writer: i32, value: i32,
+    open: boolean = false) {
+  let functions = if (open) cx.wasm.messageOpenEncoders else cx.wasm.messageEncoders;
+  if (let (true, fn) = functions.get(messageKey(made))) {
     let sig = fn.signature;
     let args = twoValues(cx.coerceTo(writer, sig.params[0]),
         cx.coerceTo(value, sig.params[1]));
@@ -253,6 +276,9 @@ function encodeValue(cx: LoweringContext, t: Type, writer: i32, value: i32): voi
     }
     case NotBuiltPart {what}: {
       bail(cx, `message of ${what}`);
+    }
+    case OpenPart {type}: {
+      callEncoder(cx, type, writer, value, true);
     }
     case _: {
       let made = messageFunctionType(cx.wasm, t);
@@ -330,7 +356,13 @@ function classInfoOf(cx: LoweringContext, ct: ClassType) {
  * (`WasmModule.classesHoldMessageNumbers`), and the writer checks it.
  */
 function encodeObject(cx: LoweringContext, ct: ClassType, writer: i32, value: i32) {
-  let st = classInfoOf(cx, ct).structType;
+  let info = classInfoOf(cx, ct);
+  if (info.singletonGlobal != null) {
+    // The class has one instance, and the receiver has its own
+    // (`decodeObject`): there is nothing to write.
+    return;
+  }
+  let st = info.structType;
   if (st.fieldIndexByName(messageNumberField) < 0) {
     bail(cx, 'message of a class without a message number');
   }
@@ -508,6 +540,9 @@ export function lowerMessageEncodeFunction(cx: LoweringContext): IrBody {
   if (cx.func.messageRole == MessageRole.Drain) {
     return lowerDrain(cx, true);
   }
+  if (cx.func.messageRole == MessageRole.Open) {
+    return lowerOpenEncodeFunction(cx);
+  }
   let t = cx.func.messageEncodeType as Type;
   let sig = cx.func.signature;
   if (sig.params.length != 2 || sig.returns.length != 0) {
@@ -518,7 +553,7 @@ export function lowerMessageEncodeFunction(cx: LoweringContext): IrBody {
   let writer = cx.b.blockParam(entry, sig.params[0]);
   let value = cx.b.blockParam(entry, sig.params[1]);
   cx.b.switchTo(entry);
-  let part = messagePartOf(cx.wasm, t);
+  let part = functionPartOf(cx, t);
   if (let ObjectPart {classType} = part) {
     if (late) {
       let st = classInfoOf(cx, classType).structType;
@@ -574,6 +609,168 @@ export function lowerMessageEncodeFunction(cx: LoweringContext): IrBody {
   }
   cx.b.retVoid();
   return cx.b.finish();
+}
+
+/**
+ * The classes that an instance of the open type `t` can be of. A
+ * class's place in the list is its number in a message
+ * (`WasmModule.messageOpenClasses`).
+ */
+function openClassesOf(cx: LoweringContext, t: Type) {
+  if (let (true, classes) = cx.wasm.messageOpenClasses.get(messageKey(t))) {
+    return classes;
+  }
+  return new GrowableArray<ClassType>();
+}
+
+/** How many classes `ct` extends, one after the other. */
+function depthOf(ct: ClassType) {
+  var depth = 0;
+  var level = ct.superType;
+  while (level != null) {
+    let current = level;
+    depth += 1;
+    level = current.superType;
+  }
+  return depth;
+}
+
+/** Throws: the class of the instance being written has no encoder. */
+function refuseClass(cx: LoweringContext) {
+  callHelper(cx, messageRefusedClassFunction, new GrowableArray<i32>());
+  cx.b.unreachable();
+}
+
+/**
+ * The body of the encoder of an open type: a function of the writer and
+ * a value whose class is one of `openClassesOf`. It tests the instance
+ * against each class, writes the number of the class it is, and calls
+ * that class's encoder.
+ */
+function lowerOpenEncodeFunction(cx: LoweringContext): IrBody {
+  let t = cx.func.messageEncodeType as Type;
+  let sig = cx.func.signature;
+  if (sig.params.length != 2 || sig.returns.length != 0) {
+    bail(cx, 'message open encoder shape');
+  }
+  let entry = cx.b.newBlock();
+  let writer = cx.b.blockParam(entry, sig.params[0]);
+  let value = cx.b.blockParam(entry, sig.params[1]);
+  cx.b.switchTo(entry);
+  var instance = value;
+  if (t is InterfaceType) {
+    // An interface value holds the instance and a table of its methods.
+    let pair = refTargetOf(sig.params[1]);
+    if (!(pair is WasmStruct) || pair.fields.length == 0) {
+      bail(cx, 'message interface value');
+    }
+    instance = cx.b.emit(IrOp.iface_instance, pair.fields[0].type, value, -1);
+  }
+  let classes = openClassesOf(cx, t);
+  // A test for a class passes for the classes that extend it too. So a
+  // class is tested after every class that extends it, and the first
+  // test that passes names the instance's own class.
+  let order = new GrowableArray<i32>();
+  for (let number in 0..classes.length) {
+    var at = order.length;
+    order.push(number);
+    while (at > 0 && depthOf(classes[order[at - 1]]) < depthOf(classes[number])) {
+      order[at] = order[at - 1];
+      at -= 1;
+    }
+    order[at] = number;
+  }
+  for (let number in order) {
+    let ct = classes[number];
+    let classVt = new ValTypeRef(classInfoOf(cx, ct).structType) as ValType;
+    let fits = cx.b.emit(IrOp.ref_test, i32Type(), instance, cx.b.internType(classVt));
+    let isB = cx.b.newBlock();
+    let isNotB = cx.b.newBlock();
+    cx.b.brIf(fits, isB, noValues(), isNotB, noValues());
+    cx.b.switchTo(isB);
+    if (messageExactPartOf(cx.wasm, ct) == null) {
+      refuseClass(cx);
+    } else {
+      store(cx, IrOp.i32_store, region(cx, true, writer, constant(cx, 1), 4),
+          constant(cx, number));
+      let typed = cx.b.emit(IrOp.ref_cast, classVt, instance, cx.b.internType(classVt));
+      callEncoder(cx, ct, writer, typed);
+      cx.b.retVoid();
+    }
+    cx.b.switchTo(isNotB);
+  }
+  // Every class the program makes instances of is in the list.
+  refuseClass(cx);
+  return cx.b.finish();
+}
+
+/** The values of an open decoder, for `decodeOpenClass`. */
+type OpenRead = {type: Type, classes: GrowableArray<ClassType>, reader: i32, number: i32};
+
+/**
+ * The body of the decoder of an open type: a function of the reader. It
+ * reads the number of the instance's class, calls that class's decoder,
+ * and returns the instance as a value of the open type.
+ */
+function lowerOpenDecodeFunction(cx: LoweringContext) {
+  let t = cx.func.messageDecodeType as Type;
+  let sig = cx.func.signature;
+  if (sig.params.length != 1 || sig.returns.length != 1) {
+    bail(cx, 'message open decoder shape');
+  }
+  let entry = cx.b.newBlock();
+  let reader = cx.b.blockParam(entry, sig.params[0]);
+  cx.b.switchTo(entry);
+  let classes = openClassesOf(cx, t);
+  let number = cx.b.emit(IrOp.i32_load, i32Type(),
+      region(cx, false, reader, constant(cx, 1), 4), 0);
+  if (classes.length == 0) {
+    callHelper(cx, messageWrongObjectFunction, new GrowableArray<i32>());
+    cx.b.unreachable();
+    return cx.b.finish();
+  }
+  let listed = cx.b.binary(IrOp.i32_lt_u, i32Type(), number, constant(cx, classes.length));
+  let listedB = cx.b.newBlock();
+  let wrongB = cx.b.newBlock();
+  cx.b.brIf(listed, listedB, noValues(), wrongB, noValues());
+  cx.b.switchTo(wrongB);
+  callHelper(cx, messageWrongObjectFunction, new GrowableArray<i32>());
+  cx.b.unreachable();
+  cx.b.switchTo(listedB);
+  decodeOpenClass(cx, {type: t, classes, reader, number}, 0, classes.length - 1);
+  return cx.b.finish();
+}
+
+/**
+ * Reads an instance of the class whose number is `read.number`, among
+ * `read.classes[low..high]`, and returns it from the function. A search
+ * by halves, as `callLateFunction` is.
+ */
+function decodeOpenClass(cx: LoweringContext, read: OpenRead, low: i32, high: i32): void {
+  if (low == high) {
+    let ct = read.classes[low];
+    if (messageExactPartOf(cx.wasm, ct) == null) {
+      callHelper(cx, messageWrongObjectFunction, new GrowableArray<i32>());
+      cx.b.unreachable();
+      return;
+    }
+    var result = callDecoder(cx, ct, read.reader);
+    let bound = read.type;
+    if (bound is InterfaceType) {
+      result = cx.packInterface(result, ct, bound);
+    }
+    cx.b.ret(cx.coerceTo(result, cx.func.signature.returns[0]));
+    return;
+  }
+  let middle = (low + high + 1) >> 1;
+  let below = cx.b.binary(IrOp.i32_lt_s, i32Type(), read.number, constant(cx, middle));
+  let lowB = cx.b.newBlock();
+  let highB = cx.b.newBlock();
+  cx.b.brIf(below, lowB, noValues(), highB, noValues());
+  cx.b.switchTo(lowB);
+  decodeOpenClass(cx, read, low, middle - 1);
+  cx.b.switchTo(highB);
+  decodeOpenClass(cx, read, middle, high);
 }
 
 /** The tuple value of type `tuple` with the elements `values`. */
@@ -659,9 +856,10 @@ function loadFixed(cx: LoweringContext, t: Type, at: i32, offset: i32): i32 {
   });
 }
 
-/** Calls the decoder of `made`, a tuple, record or array type. */
-function callDecoder(cx: LoweringContext, made: Type, reader: i32): i32 {
-  if (let (true, fn) = cx.wasm.messageDecoders.get(messageKey(made))) {
+/** Calls the decoder of `made`, which is what `callEncoder` takes. */
+function callDecoder(cx: LoweringContext, made: Type, reader: i32, open: boolean = false): i32 {
+  let functions = if (open) cx.wasm.messageOpenDecoders else cx.wasm.messageDecoders;
+  if (let (true, fn) = functions.get(messageKey(made))) {
     let sig = fn.signature;
     return cx.b.callFunc(cx.b.addRef(new IrRefFunc(fn)),
         oneValue(cx.coerceTo(reader, sig.params[0])), sig.returns[0]);
@@ -703,6 +901,7 @@ function decodeValue(cx: LoweringContext, t: Type, reader: i32): i32 {
       merged
     }
     case NotBuiltPart {what}: bail(cx, `message of ${what}`)
+    case OpenPart {type}: callDecoder(cx, type, reader, true)
     case _: {
       let made = messageFunctionType(cx.wasm, t);
       if (made == null) {
@@ -724,6 +923,9 @@ export function lowerMessageDecodeFunction(cx: LoweringContext): IrBody {
   if (cx.func.messageRole == MessageRole.Late) {
     return lowerLateDecodeFunction(cx);
   }
+  if (cx.func.messageRole == MessageRole.Open) {
+    return lowerOpenDecodeFunction(cx);
+  }
   let t = cx.func.messageDecodeType as Type;
   let sig = cx.func.signature;
   if (sig.params.length != 1 || sig.returns.length != 1) {
@@ -732,7 +934,7 @@ export function lowerMessageDecodeFunction(cx: LoweringContext): IrBody {
   let entry = cx.b.newBlock();
   let reader = cx.b.blockParam(entry, sig.params[0]);
   cx.b.switchTo(entry);
-  let part = messagePartOf(cx.wasm, t);
+  let part = functionPartOf(cx, t);
   if (let ObjectPart {classType} = part) {
     decodeObject(cx, classType, reader, sig.returns[0]);
     return cx.b.finish();
@@ -788,7 +990,7 @@ function lowerLateDecodeFunction(cx: LoweringContext): IrBody {
   let reader = cx.b.blockParam(entry, sig.params[0]);
   let holder = cx.b.blockParam(entry, sig.params[1]);
   cx.b.switchTo(entry);
-  let part = messagePartOf(cx.wasm, t);
+  let part = functionPartOf(cx, t);
   if (let ObjectPart {classType} = part) {
     let st = classInfoOf(cx, classType).structType;
     let names = new GrowableArray<String>();
@@ -865,6 +1067,15 @@ function decodeParts(cx: LoweringContext, reader: i32, types: GrowableArray<Type
  */
 function decodeObject(cx: LoweringContext, ct: ClassType, reader: i32, resultVt: ValType): void {
   let info = classInfoOf(cx, ct);
+  let singleton = info.singletonGlobal;
+  if (singleton != null) {
+    // The class has one instance, which `new` gives too: the message
+    // holds nothing for it (`encodeObject`).
+    let one = cx.b.emit(IrOp.global_get, singleton.type, -1,
+        cx.b.addRef(new IrRefGlobal(singleton)));
+    cx.b.ret(cx.coerceTo(one, resultVt));
+    return;
+  }
   let st = info.structType;
   let stVt = new ValTypeRef(st) as ValType;
   let tag = callHelper(cx, messageOpenFunction, oneValue(reader));

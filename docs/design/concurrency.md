@@ -43,19 +43,22 @@ Built, with the document that describes each:
   - [Encoders and decoders](#how-encoders-are-built) that the compiler
     writes for a type: `encode(writer, value)` and `decode<T>(reader)`.
     A message can hold numbers, booleans, enums, strings, tuples,
-    records, arrays, `final` classes that a program declares, and
-    `T | null` of these. An instance that a message reaches twice
-    arrives as one object, and [cycles](#cycles) arrive as cycles.
-    These do not work yet: a class that other classes can extend, a
-    class of the standard library other than `String`, a record with an
-    optional field, and a union other than `T | null`.
+    records, arrays, the classes and interfaces that a program
+    declares, and `T | null` of these. A field whose type is a sealed
+    class, a class that others extend, or an interface arrives as an
+    instance of the class it had in the sender. An instance that a
+    message reaches twice arrives as one object, and
+    [cycles](#cycles) arrive as cycles. These do not work yet: a class
+    or an interface of the standard library other than `String` and
+    the array types, a record with an optional field, and a union other
+    than `T | null`.
   - Channels of values: `Sender<T>`, `Receiver<T>` and `channel<T>()`.
     A worker's entry still takes byte channel ends, and wraps them:
     `new Receiver<Order>(input)`.
 
-Not built: the rest of stage 2 (encoders for classes that can
-be extended and for the standard library's collections, handles in
-messages, and `spawn` with an entry that takes typed ends), stages 3 to
+Not built: the rest of stage 2 (`spawn` with an entry that takes typed
+ends, handles in messages, and encoders for the standard library's
+collections), stages 3 to
 8 under [Design](#design), and starting a worker on a JavaScript host. The choices that are still open are listed under
 [Decisions](#decisions), each with a recommendation.
 
@@ -626,6 +629,28 @@ these never are.
 These times give no reason to add what [decision 3](#decisions) keeps
 open, a class whose instances are written without a number.
 
+`echo.zena` also sends values whose class the receiver learns from the
+message ([Types with several classes](#types-with-several-classes)).
+The tree is the same tree, declared as a sealed class with a case for
+a leaf and a case for a node. The array holds instances of one case of
+a sealed class that has sixteen cases, each with one `i32` field, and
+the workload sends such an array for each of the sixteen cases:
+
+| Measured                                                      | Time    | For an instance, each way |
+| ------------------------------------------------------------- | ------- | ------------------------- |
+| A tree of 1,023 instances of the sealed class, there and back | 0.13 ms | 65 ns                     |
+| A tree of 65,535 such instances                               | 6.5 ms  | 49 ns                     |
+| An array of 1,000 instances of the case that is fastest       | 0.14 ms | 68 ns                     |
+| An array of 1,000 instances of the case that is slowest       | 0.15 ms | 77 ns                     |
+
+The sealed tree takes the same time as the tree of `final` classes:
+the large trees take between 6.4 and 8.4 ms from run to run, whichever
+of the two they are. The sender finds an instance's case by testing for
+one case after another. It tests an instance of one of the sixteen
+cases once and an instance of another sixteen times. The fastest and
+the slowest case differ by 9 ns for an instance, so fifteen tests cost
+9 ns or less, and one test about half a nanosecond.
+
 A `String` or a `FixedArray<u8>` inside a message is still copied by a
 loop on each side, because its bytes are in the GC heap.
 
@@ -904,16 +929,68 @@ everything but the cache.
 
 The compiler already writes members for a class from its fields: `==`
 and `hashCode` for a case class, and the code that drops the fields of a
-resource class. Encoders are a third case. For a field whose type is an
-extendable class or an interface, the encoder calls the encoder of the object's
-own class, as a virtual method. Each class that has an encoder gets a
-number, the same in every instance, which the encoder writes first and
-the decoder branches on.
+resource class. Encoders are a third case.
 
 A class gets an encoder when one of its values can appear in a message:
 it is the type of a channel, or of a field of such a type, and so on
 down; or it implements a Sendable interface that appears there. A
 program that starts no worker has no encoders.
+
+##### Types with several classes
+
+A value of some types can be an instance of more than one class:
+
+```zena
+sealed class Shape {
+  case Circle(radius: f64)
+  case Square(side: f64)
+}
+
+class Drawing(shapes: FixedArray<Shape>)
+```
+
+The decoder of a `Drawing` has to learn from the message whether an
+element is a `Circle` or a `Square`. The same holds for a field whose
+type is a class that others extend, an abstract class, or an interface.
+This document calls such a type an open type.
+
+For each open type in a message, the compiler lists the classes whose
+instances a value of the type can be: the type itself when it is a
+class that can have instances, and the classes that extend or implement
+it. A class that the program never makes an instance of is not in the
+list, and neither is an abstract class. A class's place in the list is
+its number. The sender and the receiver have the same list, because
+both run the same module.
+
+The encoder of an open type writes the number of the instance's class
+as an `i32`, and then calls the encoder of that class, which writes
+the instance as it would for a `final` class. To find the class, the
+encoder tests the instance against each class of the list with
+WebAssembly's `ref.test`. That test also passes for an instance of a
+subclass, so a class is tested after the classes that extend it. The
+list has every class the program can make, so one test passes. The
+decoder reads the number and calls the decoder of that class. It
+throws when the list has no such number, which a message that was
+written as another type can cause.
+
+So the classes of a hierarchy need no method for this, and an instance
+is no larger for it. The cost is the tests: about half a nanosecond for
+each class tested before the instance's own
+([What a worker and a message cost](#what-a-worker-and-a-message-cost)).
+
+The alternative is to give each class with an encoder a number in its
+type information. Every instance points to the type information of its
+class, and a test for an interface already reads it
+([interface-type-tests.md](interface-type-tests.md)). The encoder
+would read the number and branch on it, in the same time for a
+hierarchy of any size. It costs a word for each class with an encoder.
+It is worth building when a program with a large hierarchy measures
+slow, and an AST of a few hundred node classes is the first candidate.
+
+A case without fields, such as `case Empty` in a sealed class, has one
+instance in each worker. The encoder writes nothing for it after its
+number, and the decoder returns the receiver's own instance of the
+case. So `===` on two such values still holds after a message.
 
 An encoder writes into a `MessageWriter`, which holds the message in
 linear memory, and a decoder reads from a `MessageReader`
@@ -969,6 +1046,8 @@ A message does not describe itself. It holds, for each type:
 | An array                                       | Its length as an `i32`, then its elements, or its length alone when the elements are late |
 | `T \| null`                                    | A byte that says whether a value follows, then the value                                  |
 | A `final` class                                | An `i32`: -1, then its fields that are not late; or the number of an earlier instance     |
+| An open type                                   | The number of the instance's class as an `i32`, then the instance as its class writes it  |
+| A case without fields                          | Nothing; in an open type, the number of its class alone                                   |
 | An alias, a distinct type or a refinement type | The bytes of the type it is declared over                                                 |
 
 The fields of a class instance are written in the order the object has
@@ -994,19 +1073,25 @@ fields it has read, and runs no constructor
 earlier instance, the decoder checks that the instance is of the class
 being read, and throws when it is not.
 
-Two groups of types have no encoder yet. A program that puts one in a
-message gets an error when the compiler generates code:
+An [open type](#types-with-several-classes) gets a second pair of
+functions when it is a class that can have instances of its own. One
+pair writes and reads an instance whose own class it is. The other
+writes and reads the number of the instance's class first, and is the
+one that a field of the type calls. Each is made only when a message
+needs it.
 
-- A class that other classes can extend, a sealed class, and an
-  interface. A value of such a type can be an instance of any class
-  under it. So its encoder has to write which class the instance is,
-  and call that class's encoder.
-- A class of the standard library other than `String`. A
-  `GrowableArray<T>` keeps room for elements it does not hold yet. An
-  encoder that copied its fields would write that unused room too. When
-  `T` cannot be `null`, such an encoder would trap there, because the
-  unused room holds `null`. These classes need encoders of their own
-  ([What a copy skips](#what-a-copy-skips)).
+The classes and interfaces of the standard library other than `String`
+have no encoder yet. A program that puts one in a message gets an error
+when the compiler generates code. A `GrowableArray<T>` keeps room for
+elements it does not hold yet. An encoder that copied its fields would
+write that unused room too. When `T` cannot be `null`, such an encoder
+would trap there, because the unused room holds `null`. The library's
+collections need encoders of their own
+([What a copy skips](#what-a-copy-skips)).
+A field whose type is an interface of the standard library is refused
+the same way. The only such interface that the checker lets into a
+message today is `Sendable` itself. Any Sendable class can be under it,
+the library's included, so it waits for the library's encoders.
 
 The decoder of `T` reads what the encoder of `T` wrote, and a message
 read as another type gives other values or throws when it ends early. A
@@ -1586,12 +1671,11 @@ stage it needs.
    `zena:worker` over them, with byte messages. The echo and Mandelbrot
    workloads, with their measurements recorded in this document.
 2. Built in part: `Sendable` in the checker; encoders and decoders for
-   numbers, strings, tuples, records, arrays and `final` classes, with
-   identity within a message and cycles; `Sender<T>` and `Receiver<T>`.
-   Left, in this order: encoders for classes that can be extended, which
-   write the class of each instance; `spawn` with an entry that takes typed
-   ends; handles in messages, and a class's own `[Sendable.encode]`,
-   which the standard library's collections need.
+   numbers, strings, tuples, records, arrays, and the classes and
+   interfaces of a program, with identity within a message and cycles;
+   `Sender<T>` and `Receiver<T>`. Left, in this order: `spawn` with an
+   entry that takes typed ends; handles in messages, and a class's own
+   `[Sendable.encode]`, which the standard library's collections need.
 3. Stop on drop and on cancellation, `join()`, errors across, and
    interruption of a worker that does not await.
 4. `WorkerPool`, `run` and `map` for top-level functions; then closures.

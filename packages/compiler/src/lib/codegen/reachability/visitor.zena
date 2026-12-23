@@ -4,8 +4,9 @@ import {
   isExistentialRecord, isValueHashCodeCall, valueEqFields, valueEqKey, valueEqOperand, valueHashKey,
 } from '../value-equality.zena';
 import {
-  ElementsPart, NotBuiltPart, NullablePart, ObjectPart, RecordPart, ScalarPart, TextPart,
-  TuplePart, messageClassFieldTypes, messageCountFunction, messageDefineFunction,
+  ElementsPart, MessagePart, NotBuiltPart, NullablePart, ObjectPart, OpenPart, RecordPart,
+  ScalarPart, TextPart, TuplePart, messageClassFieldTypes, messageCountFunction,
+  messageDefineFunction, messageRefusedClassFunction,
   messageEnterFunction, messageFunctionType, messageHoldsObject, messageKey,
   messageLeaveFunction, messageLibrary, messageNextReadFunction,
   messageNextWriteFunction, messageObjectFunction, messageOpenFunction, messagePartOf,
@@ -36,7 +37,7 @@ import {
   Node, Parameter, decoratorStringArg, hasTransparentDecorator, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, AssignmentPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, StringLiteral, SuperInitializer, TemplateLiteral, TemplateLiteralTypeAnnotation, UnaryExpression,
 } from '../../ast.zena';
 import {
-  WasmStruct, WasmField, WasmGlobal, WasmFunction, WasmSignature, RecordDispatchInfo, TypeTestSite, isWasmConstGlobalInit, singletonClassOfConstNew, MessageRole,
+  WasmStruct, WasmField, WasmGlobal, WasmFunction, WasmSignature, RecordDispatchInfo, TypeTestSite, isWasmConstGlobalInit, singletonClassOfConstNew, MessageOpenUse, MessageRole,
 } from '../wasm-module.zena';
 import {
   ValType, ValTypeVoid, ValTypeRefNull, ValTypeAnyRef, ValTypeEqRef, ValTypeStructRef, ValTypeRef, ValTypeI32, ValTypeI64, ValTypeF32, ValTypeF64, ValTypeExternRef, ValTypeRefExtern, isRefValType,
@@ -1420,9 +1421,14 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         throw new Error(
           `A worker message cannot hold ${what} yet: the compiler writes ` +
             "encoders for numbers, booleans, enums, strings, tuples, records " +
-            "without optional fields, arrays, final classes of the program, " +
-            "and 'T | null' of these (docs/design/concurrency.md, stage 2)."
+            "without optional fields, arrays, classes and interfaces of the " +
+            "program, and 'T | null' of these (docs/design/concurrency.md, " +
+            "stage 2)."
         );
+      }
+      case OpenPart {type}: {
+        this.#noteMessageOpen(type, buffer, model, encodes);
+        return;
       }
       case ScalarPart: {
         this.#queueMessageHelper(encodes, false);
@@ -1454,6 +1460,27 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     if (type == null) {
       return;
     }
+    this.#noteMessageFunction(type, messagePartOf(wasm, type), buffer, model, encodes);
+  }
+
+  /**
+   * Registers the function that writes, or reads, an instance whose
+   * class is exactly `classType`, for a message of an open type that the
+   * class is under (`ReachabilityAnalysis.#markMessageClasses`).
+   */
+  noteMessageClass(classType: ClassType, buffer: Type, model: SemanticModel,
+      encodes: boolean): void {
+    this.#noteMessageFunction(classType, new ObjectPart(classType), buffer, model, encodes);
+  }
+
+  /**
+   * Registers the function that writes, or reads, a value of `type`,
+   * which is the `part` of a message, and reaches what the function
+   * needs.
+   */
+  #noteMessageFunction(type: Type, part: MessagePart, buffer: Type, model: SemanticModel,
+      encodes: boolean): void {
+    let wasm = this.pass.wasm;
     let key = messageKey(type);
     let functions = if (encodes) wasm.messageEncoders else wasm.messageDecoders;
     if (let (true, existing) = functions.get(key)) {
@@ -1481,7 +1508,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     // The length of an array, and each run of numbers, is written with
     // a request for room.
     this.#queueMessageHelper(encodes, false);
-    match (messagePartOf(wasm, type)) {
+    match (part) {
       case TuplePart {tuple}: {
         for (let element in tuple.elementTypes) {
           this.noteMessageCodec(element, buffer, model, encodes);
@@ -1534,6 +1561,57 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
       case _: {}
     }
+  }
+
+  /**
+   * Registers the function that writes, or reads, a value of the open
+   * type `type`: a class that other classes can extend, a sealed class
+   * or an interface. The function chooses among the classes under the
+   * type that the program makes instances of, which are known only once
+   * discovery has settled. So the use is recorded here, and
+   * `ReachabilityAnalysis.#markMessageClasses` gives each class its own
+   * function (`noteMessageClass`).
+   */
+  #noteMessageOpen(type: Type, buffer: Type, model: SemanticModel, encodes: boolean): void {
+    let wasm = this.pass.wasm;
+    if (!wasm.classesHoldMessageNumbers) {
+      throw new Error(
+        `a message of '${typeToString(type)}' in a program whose ` +
+          'classes have no message numbers');
+    }
+    let key = messageKey(type);
+    let functions = if (encodes) wasm.messageOpenEncoders else wasm.messageOpenDecoders;
+    if (let (true, existing) = functions.get(key)) {
+      this.pass.markFunctionReached(existing);
+      return;
+    }
+    this.pass.typeLowerer.discoverType(type, model);
+    this.pass.typeLowerer.discoverType(buffer, model);
+    let valueType = typeToValType(wasm, type);
+    let bufferType = typeToValType(wasm, buffer);
+    let params = if (encodes) growable<ValType>([bufferType, valueType])
+        else growable<ValType>([bufferType]);
+    let returns = if (encodes) new Array<ValType>() else growable<ValType>([valueType]);
+    let fn = new WasmFunction(wasm.getSignature(params, returns), null, model);
+    fn.messageRole = MessageRole.Open;
+    if (encodes) {
+      fn.name = '$messageEncodeOpen';
+      fn.messageEncodeType = type;
+    } else {
+      fn.name = '$messageDecodeOpen';
+      fn.messageDecodeType = type;
+    }
+    functions[key] = fn;
+    wasm.addFunction(fn);
+    this.pass.markFunctionReached(fn);
+    wasm.messageOpenUses.push(new MessageOpenUse(type, buffer, model, encodes));
+    // The number of the instance's class is four bytes.
+    this.#queueMessageHelper(encodes, false);
+    this.queueStdlibFunction(messageLibrary,
+        if (encodes) messageRefusedClassFunction else messageWrongObjectFunction);
+    // A call of `encode` or `decode` with this type ends with the drain
+    // function, whichever classes are under the type.
+    this.#noteMessageDrain(buffer, model, encodes);
   }
 
   /**

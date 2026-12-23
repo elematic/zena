@@ -1,0 +1,376 @@
+// Values whose class is known only when the program runs, in worker
+// messages: a value of a sealed class, of a class that other classes
+// extend, or of an interface. `encode` writes which class the instance
+// is, and `decode` makes an instance of that class.
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue } from 'zena:assert';
+import { Own } from 'zena:core';
+import {
+  ByteReceiver,
+  ByteSender,
+  MessageReader,
+  MessageWriter,
+  Sendable,
+  byteChannel,
+  decode,
+  encode,
+  spawnWorker,
+} from 'zena:worker';
+
+/** A sum type. Each case is a class of its own. */
+sealed class Expr {
+  case Num(value: f64)
+  case Add(left: Expr, right: Expr)
+  case Neg(inner: Expr)
+}
+
+function evaluate(e: Expr): f64 {
+  return match (e) {
+    case Num {value}: value
+    case Add {left, right}: evaluate(left) + evaluate(right)
+    case Neg {inner}: 0.0 - evaluate(inner)
+  };
+}
+
+/** `Red` and `Green` have no fields: the program has one instance of each. */
+sealed class Light {
+  case Red, Green
+  case Blinking(period: i32)
+}
+
+// In an async function, `==` on a sealed class compares references
+// (#1886). The tests are async, so they compare with these.
+function sameExpr(a: Expr, b: Expr) {
+  return a == b;
+}
+
+function sameLight(a: Light, b: Light) {
+  return a == b;
+}
+
+/**
+ * A sealed class with type parameters, and cases declared after it.
+ * The bounds are there because of #1889: without them the checker
+ * finds `Outcome<i32>` not Sendable.
+ */
+sealed class Outcome<T extends Sendable> {
+  case Ok, Failed
+}
+
+final class Ok<T extends Sendable>(value: T) extends Outcome<T>
+final class Failed<T extends Sendable>(reason: String) extends Outcome<T>
+
+/** A class that others extend says that it is Sendable. */
+class Animal implements Sendable {
+  name: String;
+  new(this.name);
+
+  sound(): String {
+    return '...';
+  }
+}
+
+class Dog extends Animal {
+  tricks: i32;
+  new(name: String, this.tricks) : super(name);
+
+  sound(): String {
+    return 'woof';
+  }
+}
+
+final class Puppy extends Dog {
+  var age: i32;
+  new(name: String, this.age) : super(name, 0);
+
+  sound(): String {
+    return 'yip';
+  }
+}
+
+/** No instance is a `Vehicle` and nothing more. */
+abstract class Vehicle implements Sendable {
+  wheels: i32;
+  new(this.wheels);
+
+  abstract label(): String;
+}
+
+final class Bike extends Vehicle {
+  new() : super(2);
+
+  label(): String {
+    return 'bike';
+  }
+}
+
+final class Truck extends Vehicle {
+  load: i32;
+  new(this.load) : super(6);
+
+  label(): String {
+    return `truck of ${this.load}`;
+  }
+}
+
+interface Shape extends Sendable {
+  area(): f64;
+}
+
+final class Circle implements Shape {
+  radius: f64;
+  new(this.radius);
+
+  area(): f64 {
+    return 3.0 * this.radius * this.radius;
+  }
+}
+
+final class Square implements Shape {
+  side: f64;
+  new(this.side);
+
+  area(): f64 {
+    return this.side * this.side;
+  }
+}
+
+/** A shape made of shapes, which can point at the shape it is part of. */
+final class Group implements Shape {
+  parts: FixedArray<Shape>;
+  var parent: Shape | null = null;
+  new(this.parts);
+
+  area(): f64 {
+    var total = 0.0;
+    for (let part in this.parts) {
+      total += part.area();
+    }
+    return total;
+  }
+}
+
+/** Writes `value`, sends the message through a channel, and reads it back. */
+async function crossing<T extends Sendable>(value: T): Future<T> {
+  let (sender, receiver) = byteChannel(1);
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  await sender.sendMessage(writer);
+  using reader = new MessageReader();
+  await receiver.receiveMessage(reader);
+  let result = decode<T>(reader);
+  equal(reader.remaining, 0);
+  return result;
+}
+
+/** The bytes of a message that holds `value`. */
+function lengthOf<T extends Sendable>(value: T) {
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  return writer.length;
+}
+
+/** Answers each expression with its negation. */
+async function negated(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  using message = new MessageReader();
+  using reply = new MessageWriter();
+  while (await input.receiveMessage(message)) {
+    let expr = decode<Expr>(message);
+    reply.clear();
+    encode<Expr>(reply, new Neg(expr));
+    await output.sendMessage(reply);
+  }
+}
+
+export let tests = suite('values of open types in worker messages', () => {
+  test('a value of a sealed class arrives as its case', async () => {
+    let number: Expr = new Num(4.0);
+    let received = await crossing(number);
+    isTrue(received is Num);
+    equal(evaluate(received), 4.0);
+
+    let negation: Expr = new Neg(new Num(1.5));
+    let back = await crossing(negation);
+    isTrue(back is Neg);
+    equal(evaluate(back), -1.5);
+  });
+
+  test('a tree of a sealed class arrives whole', async () => {
+    let tree: Expr = new Add(new Add(new Num(1.0), new Num(2.0)), new Neg(new Num(0.5)));
+    let received = await crossing(tree);
+    equal(evaluate(received), 2.5);
+    isTrue(sameExpr(received, tree));
+    isFalse(received === tree);
+  });
+
+  test('a case without fields arrives as the one instance of its class', async () => {
+    let green: Light = new Green();
+    let received = await crossing(green);
+    isTrue(received === new Green());
+    let name = match (received) {
+      case Red: 'red'
+      case Green: 'green'
+      case Blinking {period}: `blinking ${period}`
+    };
+    equal(name, 'green');
+
+    let blinking: Light = new Blinking(250);
+    let back = await crossing(blinking);
+    isTrue(sameLight(back, new Blinking(250)));
+
+    let lights = new FixedArray<Light>(3, new Red());
+    lights[1] = new Green();
+    let row = await crossing(lights);
+    isTrue(row[0] === new Red());
+    isTrue(row[1] === new Green());
+    isTrue(row[2] === row[0]);
+  });
+
+  test('a sealed class with type parameters arrives at each type it is used with', async () => {
+    let number: Outcome<i32> = new Ok<i32>(7);
+    let received = await crossing(number);
+    isTrue(received is Ok<i32>);
+    equal((received as Ok<i32>).value, 7);
+
+    let text: Outcome<String> = new Ok<String>('seven');
+    let back = await crossing(text);
+    equal((back as Ok<String>).value, 'seven');
+
+    let failed: Outcome<i32> = new Failed<i32>('none left');
+    let third = await crossing(failed);
+    isTrue(third is Failed<i32>);
+    equal((third as Failed<i32>).reason, 'none left');
+  });
+
+  test('an instance of a subclass arrives as that subclass', async () => {
+    let pet: Animal = new Dog('rex', 3);
+    let received = await crossing(pet);
+    equal(received.name, 'rex');
+    equal(received.sound(), 'woof');
+    isTrue(received is Dog);
+    isFalse(received is Puppy);
+    equal((received as Dog).tricks, 3);
+
+    let young: Animal = new Puppy('pip', 1);
+    let back = await crossing(young);
+    equal(back.sound(), 'yip');
+    isTrue(back is Puppy);
+    equal((back as Puppy).age, 1);
+    equal((back as Puppy).tricks, 0);
+  });
+
+  test('an instance of the class itself arrives as the class', async () => {
+    let received = await crossing(new Animal('cat'));
+    equal(received.sound(), '...');
+    isFalse(received is Dog);
+
+    // `Dog` has a subclass too.
+    let dog = await crossing(new Dog('fido', 2));
+    equal(dog.tricks, 2);
+    isFalse(dog is Puppy);
+    let puppy = await crossing<Dog>(new Puppy('dot', 2));
+    isTrue(puppy is Puppy);
+  });
+
+  test('an instance of a subclass of an abstract class arrives', async () => {
+    let bike: Vehicle = new Bike();
+    let received = await crossing(bike);
+    equal(received.wheels, 2);
+    equal(received.label(), 'bike');
+
+    let truck: Vehicle = new Truck(12);
+    let back = await crossing(truck);
+    equal(back.wheels, 6);
+    equal(back.label(), 'truck of 12');
+  });
+
+  test('a value of an interface arrives as an instance of its class', async () => {
+    let shape: Shape = new Circle(2.0);
+    let received = await crossing(shape);
+    equal(received.area(), 12.0);
+    isTrue(received is Circle);
+    isFalse(received is Square);
+
+    let square: Shape = new Square(3.0);
+    let back = await crossing(square);
+    equal(back.area(), 9.0);
+    equal((back as Square).side, 3.0);
+  });
+
+  test('an array of an interface holds an instance of each class', async () => {
+    let shapes = new FixedArray<Shape>(3, new Circle(1.0));
+    shapes[1] = new Square(2.0);
+    shapes[2] = new Group(new FixedArray<Shape>(2, new Square(1.0)));
+    let received = await crossing(shapes);
+    equal(received.length, 3);
+    equal(received[0].area(), 3.0);
+    equal(received[1].area(), 4.0);
+    equal(received[2].area(), 2.0);
+    isTrue(received[2] is Group);
+  });
+
+  test('null and a value arrive in a slot that can hold either', async () => {
+    let missing: Animal | null = null;
+    isTrue(await crossing(missing) == null);
+    let present: Animal | null = new Dog('ace', 9);
+    let back = await crossing(present);
+    isTrue(back != null && back.sound() == 'woof');
+  });
+
+  test('an instance reached through two types arrives as one object', async () => {
+    let circle = new Circle(1.0);
+    let asShape: Shape = circle;
+    let (first, second) = await crossing((asShape, circle));
+    isTrue(first === second);
+
+    // The same instance twice in an array of the interface.
+    let received = await crossing(new FixedArray<Shape>(2, circle));
+    isTrue(received[0] === received[1]);
+
+    let puppy = new Puppy('duo', 4);
+    let asAnimal: Animal = puppy;
+    let asDog: Dog = puppy;
+    let (animal, dog, same) = await crossing((asAnimal, asDog, puppy));
+    isTrue(animal === same);
+    isTrue(dog === same);
+    same.age = 5;
+    equal((animal as Puppy).age, 5);
+  });
+
+  test('instances that point at each other through an interface arrive that way', async () => {
+    let inner = new Group(new FixedArray<Shape>(1, new Square(2.0)));
+    let outer = new Group(new FixedArray<Shape>(1, inner));
+    inner.parent = outer;
+    outer.parent = outer;
+    let sent: Shape = outer;
+    let received = await crossing(sent);
+    equal(received.area(), 4.0);
+    let group = received as Group;
+    isTrue(group.parent === group);
+    let part = group.parts[0] as Group;
+    isTrue(part.parent === group);
+  });
+
+  test('a value of an open type says which class it is in four bytes', () => {
+    let puppy = new Puppy('len', 1);
+    let asAnimal: Animal = puppy;
+    equal(lengthOf(asAnimal), lengthOf(puppy) + 4);
+    // A case without fields is the number of its class and nothing more.
+    let red: Light = new Red();
+    equal(lengthOf(red), 4);
+  });
+
+  test('a worker gets a value of a sealed class and answers with one', async () => {
+    let worker = spawnWorker(negated);
+    using writer = new MessageWriter();
+    encode<Expr>(writer, new Add(new Num(1.0), new Num(2.0)));
+    await worker.sendMessage(writer);
+    using reader = new MessageReader();
+    isTrue(await worker.receiveMessage(reader));
+    let answer = decode<Expr>(reader);
+    isTrue(answer is Neg);
+    equal(evaluate(answer), -3.0);
+    worker.close();
+    await worker.wait();
+  });
+});

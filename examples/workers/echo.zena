@@ -8,7 +8,7 @@
 //   ./target/release/zena run examples/workers/echo.zena
 import {Future} from 'zena:async';
 import {Own} from 'zena:core';
-import {Instant, monotonic} from 'zena:time';
+import {Mark, monotonic} from 'zena:time';
 import {
   ByteReceiver,
   ByteSender,
@@ -27,8 +27,8 @@ async function echo(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<v
   }
 }
 
-function microsecondsSince(start: Instant) {
-  return (monotonic() - start as i64 as f64) / 1000.0;
+function microsecondsSince(start: Mark) {
+  return ((monotonic() - start) as i64 as f64) / 1000.0;
 }
 
 /** Starts a worker and waits for its first reply. */
@@ -386,6 +386,181 @@ async function measureTree(depth: i32, count: i32): Future<void> {
   await worker.wait();
 }
 
+/**
+ * The same tree as a sum type. A link's type is the sealed class, so a
+ * message says for each node which case it is.
+ */
+sealed class Twig {
+  case Leaf(value: i32)
+  case Fork(value: i32, left: Twig, right: Twig)
+}
+
+function growTwig(depth: i32, from: i32): Twig {
+  if (depth == 1) {
+    return new Leaf(from);
+  }
+  let half = (1 << (depth - 1)) - 1;
+  return new Fork(from, growTwig(depth - 1, from + 1), growTwig(depth - 1, from + 1 + half));
+}
+
+function sumOfTwig(twig: Twig): i64 {
+  return match (twig) {
+    case Leaf {value}: value as i64
+    case Fork {value, left, right}: (value as i64) + sumOfTwig(left) + sumOfTwig(right)
+  };
+}
+
+/** Answers each tree with the tree it read. */
+async function echoTwigs(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  let trees = new Receiver<Twig>(input);
+  let replies = new Sender<Twig>(output);
+  while (let (true, tree) = await trees.receive()) {
+    await replies.send(tree);
+  }
+}
+
+/** The round trip of a full binary tree of `depth` levels, as a sum type. */
+async function measureTwigs(depth: i32, count: i32): Future<void> {
+  let (trees, workerInput) = channel<Twig>();
+  let (workerOutput, replies) = channel<Twig>();
+  let worker = startWorker(echoTwigs, workerInput.takeBytes(), workerOutput.takeBytes());
+  let sent = growTwig(depth, 0);
+  let nodes = (1 << depth) - 1;
+  let expected = sumOfTwig(sent);
+  let roundTrip = async () => {
+    await trees.send(sent);
+    if (let (true, back) = await replies.receive()) {
+      return back;
+    }
+    throw new Error('the worker stopped answering');
+  };
+  if (sumOfTwig(await roundTrip()) != expected) {
+    throw new Error('the tree changed on the way');
+  }
+  let start = monotonic();
+  for (let i in 0..count) {
+    await roundTrip();
+  }
+  let each = microsecondsSince(start) / (count as f64);
+  console.log(
+    `a tree of ${nodes} instances of a sealed class on typed channels, there and back: `
+      + `${each} us, ${each * 1000.0 / ((nodes * 2) as f64)} ns an instance each way`
+  );
+  trees.close();
+  await worker.wait();
+}
+
+/**
+ * A sum type with sixteen cases. An encoder tests an instance for one
+ * case after the other, in an order the compiler picks, so an instance
+ * of the case it tests last costs fifteen tests more than an instance
+ * of the case it tests first.
+ */
+sealed class Token {
+  case T00(at: i32)
+  case T01(at: i32)
+  case T02(at: i32)
+  case T03(at: i32)
+  case T04(at: i32)
+  case T05(at: i32)
+  case T06(at: i32)
+  case T07(at: i32)
+  case T08(at: i32)
+  case T09(at: i32)
+  case T10(at: i32)
+  case T11(at: i32)
+  case T12(at: i32)
+  case T13(at: i32)
+  case T14(at: i32)
+  case T15(at: i32)
+}
+
+/** A token of the case with the number `which`. */
+function tokenOf(which: i32, at: i32): Token {
+  return match (which) {
+    case 0: new T00(at)
+    case 1: new T01(at)
+    case 2: new T02(at)
+    case 3: new T03(at)
+    case 4: new T04(at)
+    case 5: new T05(at)
+    case 6: new T06(at)
+    case 7: new T07(at)
+    case 8: new T08(at)
+    case 9: new T09(at)
+    case 10: new T10(at)
+    case 11: new T11(at)
+    case 12: new T12(at)
+    case 13: new T13(at)
+    case 14: new T14(at)
+    case _: new T15(at)
+  };
+}
+
+/** Answers each array of tokens with the array it read. */
+async function echoTokens(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  let batches = new Receiver<FixedArray<Token>>(input);
+  let replies = new Sender<FixedArray<Token>>(output);
+  while (let (true, batch) = await batches.receive()) {
+    await replies.send(batch);
+  }
+}
+
+/**
+ * The round trip of an array of `tokens` new instances that are all of
+ * the case with the number `which`: the nanoseconds for an instance in
+ * each direction.
+ */
+async function measureTokens(which: i32, tokens: i32, count: i32): Future<f64> {
+  let (batches, workerInput) = channel<FixedArray<Token>>();
+  let (workerOutput, replies) = channel<FixedArray<Token>>();
+  let worker = startWorker(echoTokens, workerInput.takeBytes(), workerOutput.takeBytes());
+  let sent = new FixedArray<Token>(tokens, tokenOf(which, 0));
+  for (let i in 0..tokens) {
+    // Not `sent[i] = match ...`: #1887.
+    sent[i] = tokenOf(which, i);
+  }
+  let start = monotonic();
+  for (let i in 0..count) {
+    await batches.send(sent);
+    if (let (true, back) = await replies.receive()) {
+      if (back.length != tokens) {
+        throw new Error('the array changed on the way');
+      }
+    } else {
+      throw new Error('the worker stopped answering');
+    }
+  }
+  let each = microsecondsSince(start) / (count as f64);
+  batches.close();
+  await worker.wait();
+  return each * 1000.0 / ((tokens * 2) as f64);
+}
+
+/**
+ * The same round trip for each of the sixteen cases in turn. The
+ * encoder tests an instance of one of them once and an instance of
+ * another sixteen times, so the fastest and the slowest case differ by
+ * at least what fifteen tests cost.
+ */
+async function measureEveryToken(tokens: i32, count: i32): Future<void> {
+  var fastest = 0.0;
+  var slowest = 0.0;
+  for (let which in 0..16) {
+    let each = await measureTokens(which, tokens, count);
+    if (which == 0 || each < fastest) {
+      fastest = each;
+    }
+    if (each > slowest) {
+      slowest = each;
+    }
+  }
+  console.log(
+    `an array of ${tokens} instances of one case of sixteen on typed channels, there and back: `
+      + `${fastest} ns an instance each way for the fastest case, ${slowest} ns for the slowest`
+  );
+}
+
 export async function main(): Future<i32> {
   await measureStart();
   await measureRoundTrip(0, 20000);
@@ -408,5 +583,8 @@ export async function main(): Future<i32> {
   await measureSamples(100000, 10);
   await measureTree(10, 500);
   await measureTree(16, 10);
+  await measureTwigs(10, 500);
+  await measureTwigs(16, 10);
+  await measureEveryToken(1000, 500);
   return 0;
 }

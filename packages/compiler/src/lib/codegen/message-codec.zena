@@ -10,7 +10,8 @@
  */
 import {
   ArrayType, BooleanType, BoolLiteralType, ClassType, EnumType, F32Type, F64Type,
-  FieldInfo, I16Type, I32Type, I64Type, I8Type, NullType, NumLiteralType, RecordType,
+  FieldInfo, I16Type, I32Type, I64Type, I8Type, InterfaceType, NullType, NumLiteralType,
+  RecordType,
   StringLiteralType, TemplateLiteralType, TupleType, Type, U16Type, U32Type, U64Type,
   U8Type, UnionType, baseType, isVoidOrNeverType, typeToString,
 } from '../types.zena';
@@ -48,6 +49,9 @@ export let messageDefineFunction = '$messageDefine';
 
 /** `$messageWrongObject()`: throws; an object is not of the class read. */
 export let messageWrongObjectFunction = '$messageWrongObject';
+
+/** `$messageRefusedClass()`: throws; an instance's class has no encoder. */
+export let messageRefusedClassFunction = '$messageRefusedClass';
 
 /**
  * `$messageWriteLater(writer, holder, id)`: `holder`, an instance or an
@@ -146,13 +150,23 @@ export sealed class MessagePart {
    */
   case ElementsPart(element: Type, fillable: boolean)
   /**
-   * An instance of a class no other class extends: the number of an
-   * object the message already has, or the mark of a new object and
-   * then its fields, a superclass's first. An instance that is reached
-   * twice is written once, so the receiver gets one object. The late
-   * fields (`messageFieldIsLate`) are written after every instance.
+   * An instance of the class `classType` and of no class that extends
+   * it: the number of an object the message already has, or the mark of
+   * a new object and then its fields, a superclass's first. An instance
+   * that is reached twice is written once, so the receiver gets one
+   * object. The late fields (`messageFieldIsLate`) are written after
+   * every instance.
    */
   case ObjectPart(classType: ClassType)
+  /**
+   * A value whose class is known only when the program runs: `type` is
+   * a class that other classes can extend, a sealed class, or an
+   * interface. The number of the instance's class among the classes
+   * under `type` that the program makes instances of
+   * (`WasmModule.messageOpenClasses`), and then the instance as an
+   * `ObjectPart` of that class.
+   */
+  case OpenPart(type: Type)
   /** A Sendable type that has no encoder yet. */
   case NotBuiltPart(what: String)
 }
@@ -236,14 +250,35 @@ export function messagePartOf(wasm: WasmModule, t: Type): MessagePart {
         // skips").
         new NotBuiltPart(`the standard library's class '${typeToString(classType)}'`)
       } else if (!classType.isFinal || classType.isAbstract) {
-        new NotBuiltPart(
-          `the class '${typeToString(classType)}', which other classes can extend,`,
-        )
+        new OpenPart(classType)
       } else {
         new ObjectPart(classType)
       }
     }
+    case InterfaceType as declared: {
+      if (declared.sourcePath.startsWith('zena:')) {
+        // The classes under it are the standard library's.
+        new NotBuiltPart(`the standard library's interface '${typeToString(declared)}'`)
+      } else {
+        new OpenPart(declared)
+      }
+    }
     case _: new NotBuiltPart(`'${typeToString(cur)}'`)
+  };
+}
+
+/**
+ * What an instance whose class is exactly `ct` is in a message, whether
+ * or not other classes extend `ct`. Null for a class that has no
+ * instances of its own, and for one that has no encoder.
+ */
+export function messageExactPartOf(wasm: WasmModule, ct: ClassType): ObjectPart | null {
+  return match (messagePartOf(wasm, ct)) {
+    case ObjectPart as exact: exact
+    case OpenPart {type}: {
+      if (type is ClassType && !type.isAbstract && !type.isSealed) new ObjectPart(type) else null
+    }
+    case _: null
   };
 }
 
@@ -269,6 +304,7 @@ export function messageRecordFields(record: RecordType): GrowableArray<(String, 
 export function messageHoldsObject(wasm: WasmModule, t: Type): boolean {
   return match (messagePartOf(wasm, t)) {
     case ObjectPart: true
+    case OpenPart: true
     case NullablePart {inner}: messageHoldsObject(wasm, inner)
     case ElementsPart {element}: messageHoldsObject(wasm, element)
     case TuplePart {tuple}: {
@@ -430,14 +466,15 @@ export function messageFixedSize(wasm: WasmModule, t: Type): i32 {
 
 /**
  * The type whose encoder and decoder are functions, for a value of
- * type `t`: a tuple, record, array or class type, without aliases. Null
- * for a type that is written where it is used.
+ * type `t`: a tuple, record, array, class or interface type, without
+ * aliases. Null for a type that is written where it is used.
  */
 export function messageFunctionType(wasm: WasmModule, t: Type): Type | null {
   return match (messagePartOf(wasm, t)) {
     case TuplePart {tuple}: tuple
     case RecordPart {record}: record
     case ObjectPart {classType}: classType
+    case OpenPart {type}: type
     case ElementsPart: {
       var cur = baseType(unwrapAliases(t));
       if (cur is ClassType) {
@@ -449,7 +486,13 @@ export function messageFunctionType(wasm: WasmModule, t: Type): Type | null {
   };
 }
 
-/** The key of the encoder and of the decoder of `t`, a `messageFunctionType`. */
+/**
+ * The key of the encoder and of the decoder of `t`, a
+ * `messageFunctionType`. A class that other classes extend has two of
+ * each under the one key: for an instance of exactly the class
+ * (`WasmModule.messageEncoders`), and for a value of the class as an
+ * open type (`messageOpenEncoders`).
+ */
 export function messageKey(t: Type): String {
   return getTypeUniqueKey(t);
 }

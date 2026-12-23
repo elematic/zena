@@ -198,10 +198,39 @@ export let tests = suite('worker message encoders, as emitted', () => {
     equal(definitions(wat, '$$messageEncodeLate'), 0);
   });
 
-  test('a class that others can extend is an error until it has an encoder', async () => {
-    let message = await compileError(`${fixtures}/open-class-in-message.zena`);
-    isTrue(message.contains("A worker message cannot hold the class 'Shape', which other " +
-        'classes can extend, yet'),
-      `expected the error to name the class, got: ${message}`);
+  test('a class that others extend gets a function that picks the class', async () => {
+    let wat = await watOf(`${fixtures}/open-class-in-message.zena`);
+    equal(definitions(wat, '$$messageEncodeOpen'), 1);
+    // `Shape` and `Box` are made. `Unused` is not, and gets no encoder.
+    equal(definitions(wat, '$$messageEncode '), 2);
+    assertFunctionUsesTimes(wat, '$$messageEncodeOpen', 'ref.test', 1,
+      'the instance is tested for Box, and is a Shape and no more when it is not one');
+    assertFunctionUsesTimes(wat, '$$messageEncodeOpen', 'i32.store', 2,
+      'the number of the class is written before the instance');
+    assertFunctionUsesTimes(wat, '$$messageEncodeOpen', 'call $$messageEncode', 2,
+      'each class has an encoder of its own');
+    assertFunctionUsesTimes(wat, '$main', 'call $$messageEncodeOpen', 2,
+      'a value of the class is written by the function that picks the class');
+  });
+
+  test('a sealed class and an interface are read by the number of the class', async () => {
+    let wat = await watOf(`${fixtures}/open-types.zena`);
+    // Light and Shape.
+    equal(definitions(wat, '$$messageEncodeOpen'), 2);
+    equal(definitions(wat, '$$messageDecodeOpen'), 2);
+    assertFunctionUses(wat, '$$messageEncodeOpen', ['ref.test', 'call $$messageRefusedClass'],
+      'an instance of none of the classes is an error');
+    assertFunctionUses(wat, '$$messageDecodeOpen',
+      ['i32.load', 'call $$messageDecode', 'call $$messageWrongObject'],
+      'the number is read and checked, and the class\'s decoder is called');
+    assertFunctionOmits(wat, '$$messageDecodeOpen', ['ref.test'],
+      'a decoder branches on the number, and tests no class');
+  });
+
+  test('an interface of the standard library is an error', async () => {
+    let message = await compileError(`${fixtures}/library-interface-in-message.zena`);
+    isTrue(message.contains("A worker message cannot hold the standard library's " +
+        "interface 'Sendable' yet"),
+      `expected the error to name the interface, got: ${message}`);
   });
 });
