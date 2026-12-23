@@ -1,0 +1,589 @@
+/**
+ * Pure-Zena RFC 8536 TZif (v1/v2/v3) binary time zone parser and POSIX TZ
+ * string evaluator (`EST5EDT,M3.2.0,M11.1.0`, etc.).
+ *
+ * Carries zero bundled TZDB data: callers pass TZif bytes from the OS
+ * (`/usr/share/zoneinfo`), an opt-in `zena-lang:tzdata` package, or a POSIX
+ * TZ rule string. Works on all five compilation targets (`core`, `js`,
+ * `zena-js`, `component`, `zena-component`).
+ */
+
+import { StringBuilder, StringReader } from 'zena:core';
+import { div } from 'zena:math';
+import { DateTime } from './civil.zena';
+import { Instant } from './instant.zena';
+import {
+  NS_PER_SECOND, civilFromDays, daysFromCivil, floorDivI64,
+  isIsoLeapYear, isoDayOfWeek, isoDaysInMonth,
+} from './iso.zena';
+import { TimeError } from './options.zena';
+import { TimeZone, wallDateTimeToInstant } from './timezone.zena';
+
+// ---------------------------------------------------------------------------
+// POSIX TZ rule data structures and evaluation (RFC 8536 §3.3.1)
+// ---------------------------------------------------------------------------
+
+// Rule kind tags: 0 = Mm.n.d, 1 = Jn (1..365 no Feb 29), 2 = n (0..365 with Feb 29)
+let RULE_MONTH_WEEK_DAY = 0;
+let RULE_JULIAN_NO_LEAP = 1;
+let RULE_JULIAN_ZERO = 2;
+
+final class PosixDateRule {
+  kind: i32;
+  /** Month `1..12` (for `Mm.n.d`) or day number (for `Jn` / `n`). */
+  a: i32;
+  /** Week `1..5` (for `Mm.n.d`). */
+  b: i32;
+  /** Day of week `0=Sun..6=Sat` (for `Mm.n.d`). */
+  c: i32;
+  /** Transition time of day in signed seconds (default `7200` = `02:00:00`). */
+  timeSecs: i32;
+
+  new(this.kind, this.a, this.b, this.c, this.timeSecs);
+
+  /** Computes the UTC epoch seconds of this transition in `year` given `prevOffsetSecs`. */
+  transitionEpochSecs(year: i32, prevOffsetSecs: i32): i64 {
+    let dayStart = if (this.kind == RULE_MONTH_WEEK_DAY) {
+      monthWeekDayEpochDays(year, this.a, this.b, this.c)
+    } else if (this.kind == RULE_JULIAN_NO_LEAP) {
+      let jan1 = daysFromCivil(year, 1, 1);
+      let extra = if (isIsoLeapYear(year) && this.a >= 60) 1 else 0;
+      jan1 + ((this.a - 1 + extra) as i64)
+    } else {
+      daysFromCivil(year, 1, 1) + (this.a as i64)
+    };
+    return dayStart * (86400 as i64) + (this.timeSecs as i64) - (prevOffsetSecs as i64);
+  }
+}
+
+/**
+ * Computes days since 1970-01-01 for the `week`-th (`1..5`, where `5` = last)
+ * occurrence of `posixDow` (`0=Sun..6=Sat`) in `(year, month)`.
+ */
+function monthWeekDayEpochDays(year: i32, month: i32, week: i32, posixDow: i32): i64 {
+  // isoDayOfWeek returns 1=Mon..7=Sun; convert to 0=Sun..6=Sat via `% 7`.
+  let firstDow = isoDayOfWeek(year, month, 1) % 7;
+  let delta = (posixDow - firstDow + 7) % 7;
+  var day = 1 + delta + (week - 1) * 7;
+  let maxDay = isoDaysInMonth(year, month);
+  if (day > maxDay) {
+    day -= 7;
+  }
+  return daysFromCivil(year, month, day);
+}
+
+final class PosixRule {
+  stdOffsetSecs: i32;
+  dstOffsetSecs: i32;
+  hasDst: boolean;
+  start: PosixDateRule | null;
+  end: PosixDateRule | null;
+
+  new(this.stdOffsetSecs, this.dstOffsetSecs, this.hasDst, this.start, this.end);
+
+  /** Offset in seconds at `epochSecs`. */
+  offsetSecsAt(epochSecs: i64): i32 {
+    if (!this.hasDst || this.start == null || this.end == null) {
+      return this.stdOffsetSecs;
+    }
+    let startRule = this.start;
+    let endRule = this.end;
+    // Approximate civil year using standard offset (transitions are never on Jan 1 00:00
+    // in a way that spans more than 1 year; check boundary if needed).
+    let (year, _, _) = civilFromDays(floorDivI64(epochSecs + (this.stdOffsetSecs as i64), 86400 as i64));
+    let s = startRule.transitionEpochSecs(year, this.stdOffsetSecs);
+    let e = endRule.transitionEpochSecs(year, this.dstOffsetSecs);
+    if (s < e) {
+      // Northern hemisphere: DST between [s, e).
+      return if (epochSecs >= s && epochSecs < e) this.dstOffsetSecs else this.stdOffsetSecs;
+    }
+    // Southern hemisphere: DST in [0, e) U [s, end of year).
+    return if (epochSecs >= s || epochSecs < e) this.dstOffsetSecs else this.stdOffsetSecs;
+  }
+
+  /** Next transition strictly after `epochSecs`, returned as `(found, epochSecs)`. */
+  nextTransitionSecs(epochSecs: i64): inline (boolean, i64) {
+    if (!this.hasDst || this.start == null || this.end == null) {
+      return (false, 0 as i64);
+    }
+    let startRule = this.start;
+    let endRule = this.end;
+    let (baseYear, _, _) = civilFromDays(floorDivI64(epochSecs + (this.stdOffsetSecs as i64), 86400 as i64));
+    var best = 0 as i64;
+    var found = false;
+    var y = baseYear - 1;
+    while (y <= baseYear + 1) {
+      let s = startRule.transitionEpochSecs(y, this.stdOffsetSecs);
+      if (s > epochSecs && (!found || s < best)) {
+        best = s;
+        found = true;
+      }
+      let e = endRule.transitionEpochSecs(y, this.dstOffsetSecs);
+      if (e > epochSecs && (!found || e < best)) {
+        best = e;
+        found = true;
+      }
+      y += 1;
+    }
+    return (found, best);
+  }
+
+  /** Previous transition strictly before `epochSecs`, returned as `(found, epochSecs)`. */
+  prevTransitionSecs(epochSecs: i64): inline (boolean, i64) {
+    if (!this.hasDst || this.start == null || this.end == null) {
+      return (false, 0 as i64);
+    }
+    let startRule = this.start;
+    let endRule = this.end;
+    let (baseYear, _, _) = civilFromDays(floorDivI64(epochSecs + (this.stdOffsetSecs as i64), 86400 as i64));
+    var best = 0 as i64;
+    var found = false;
+    var y = baseYear - 1;
+    while (y <= baseYear + 1) {
+      let s = startRule.transitionEpochSecs(y, this.stdOffsetSecs);
+      if (s < epochSecs && (!found || s > best)) {
+        best = s;
+        found = true;
+      }
+      let e = endRule.transitionEpochSecs(y, this.dstOffsetSecs);
+      if (e < epochSecs && (!found || e > best)) {
+        best = e;
+        found = true;
+      }
+      y += 1;
+    }
+    return (found, best);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// POSIX TZ string parser
+// ---------------------------------------------------------------------------
+
+function isDigit(b: i32) {
+  return b >= 48 && b <= 57;
+}
+
+function readUInt(r: StringReader): inline (boolean, i32) {
+  if (!isDigit(r.peekByte())) return (false, 0);
+  var v = 0;
+  while (isDigit(r.peekByte())) {
+    v = v * 10 + (r.advanceByte() - 48);
+  }
+  return (true, v);
+}
+
+/** Skips a POSIX TZ zone abbreviation (`EST` or `<+0530>`). */
+function skipTzName(r: StringReader): boolean {
+  if (r.peekByte() == 60) { // '<'
+    r.advanceByte();
+    var len = 0;
+    while (!r.isAtEnd && r.peekByte() != 62) { // '>'
+      r.advanceByte();
+      len += 1;
+    }
+    if (r.peekByte() != 62 || len < 3) return false;
+    r.advanceByte();
+    return true;
+  }
+  var len = 0;
+  while (!r.isAtEnd) {
+    let b = r.peekByte();
+    if ((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) {
+      r.advanceByte();
+      len += 1;
+    } else {
+      break;
+    }
+  }
+  return len >= 3;
+}
+
+/**
+ * Reads a POSIX `[+-]hh[:mm[:ss]]` offset/time.
+ * If `invertSign` is true (zone offsets), `+` is west of UTC (negative ISO offset).
+ */
+function readPosixDurationSecs(r: StringReader, invertSign: boolean): inline (boolean, i32) {
+  var sign = 1;
+  let b = r.peekByte();
+  if (b == 43) { // '+'
+    r.advanceByte();
+  } else if (b == 45) { // '-'
+    sign = -1;
+    r.advanceByte();
+  }
+  let (hOk, h) = readUInt(r);
+  if (!hOk) return (false, 0);
+  var m = 0;
+  var s = 0;
+  if (r.peekByte() == 58) { // ':'
+    r.advanceByte();
+    let (mOk, mv) = readUInt(r);
+    if (!mOk || mv > 59) return (false, 0);
+    m = mv;
+    if (r.peekByte() == 58) { // ':'
+      r.advanceByte();
+      let (sOk, sv) = readUInt(r);
+      if (!sOk || sv > 59) return (false, 0);
+      s = sv;
+    }
+  }
+  let total = h * 3600 + m * 60 + s;
+  let signed = if (invertSign) -sign * total else sign * total;
+  return (true, signed);
+}
+
+function readPosixDateRule(r: StringReader): PosixDateRule | null {
+  var kind = RULE_JULIAN_ZERO;
+  var a = 0;
+  var b = 0;
+  var c = 0;
+
+  let first = r.peekByte();
+  if (first == 77 || first == 109) { // 'M' or 'm'
+    r.advanceByte();
+    kind = RULE_MONTH_WEEK_DAY;
+    let (mOk, mv) = readUInt(r);
+    if (!mOk || mv < 1 || mv > 12 || r.peekByte() != 46) return null; // '.'
+    r.advanceByte();
+    let (wOk, wv) = readUInt(r);
+    if (!wOk || wv < 1 || wv > 5 || r.peekByte() != 46) return null; // '.'
+    r.advanceByte();
+    let (dOk, dv) = readUInt(r);
+    if (!dOk || dv < 0 || dv > 6) return null;
+    a = mv;
+    b = wv;
+    c = dv;
+  } else if (first == 74 || first == 106) { // 'J' or 'j'
+    r.advanceByte();
+    kind = RULE_JULIAN_NO_LEAP;
+    let (jOk, jv) = readUInt(r);
+    if (!jOk || jv < 1 || jv > 365) return null;
+    a = jv;
+  } else {
+    let (nOk, nv) = readUInt(r);
+    if (!nOk || nv < 0 || nv > 365) return null;
+    a = nv;
+  }
+
+  var timeSecs = 7200; // Default 02:00:00
+  if (r.peekByte() == 47) { // '/'
+    r.advanceByte();
+    let (tOk, tv) = readPosixDurationSecs(r, false);
+    if (!tOk) return null;
+    timeSecs = tv;
+  }
+
+  return new PosixDateRule(kind, a, b, c, timeSecs);
+}
+
+function parsePosixRuleString(text: String): PosixRule | null {
+  if (text.length == 0) return null;
+  let r = new StringReader(text);
+  if (!skipTzName(r)) return null;
+  let (stdOk, stdOff) = readPosixDurationSecs(r, true);
+  if (!stdOk) return null;
+
+  if (r.isAtEnd) {
+    return new PosixRule(stdOff, stdOff, false, null, null);
+  }
+
+  if (!skipTzName(r)) return null;
+  var dstOff = stdOff + 3600;
+  let next = r.peekByte();
+  if (next != 44 && !r.isAtEnd) { // not ','
+    let (dstOk, dOff) = readPosixDurationSecs(r, true);
+    if (!dstOk) return null;
+    dstOff = dOff;
+  }
+
+  if (r.peekByte() != 44) return null; // ','
+  r.advanceByte();
+  let startRule = readPosixDateRule(r);
+  if (startRule == null) return null;
+
+  if (r.peekByte() != 44) return null; // ','
+  r.advanceByte();
+  let endRule = readPosixDateRule(r);
+  if (endRule == null || !r.isAtEnd) return null;
+
+  return new PosixRule(stdOff, dstOff, true, startRule, endRule);
+}
+
+// ---------------------------------------------------------------------------
+// Big-endian binary readers over FixedArray<u8>
+// ---------------------------------------------------------------------------
+
+function readBeI32(bytes: FixedArray<u8>, off: i32) {
+  let b0 = bytes[off] as i32;
+  let b1 = bytes[off + 1] as i32;
+  let b2 = bytes[off + 2] as i32;
+  let b3 = bytes[off + 3] as i32;
+  return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+}
+
+function readBeI64(bytes: FixedArray<u8>, off: i32) {
+  let hi = (readBeI32(bytes, off) as i64) << (32 as i64);
+  let lo = (readBeI32(bytes, off + 4) as u32) as i64;
+  return hi | lo;
+}
+
+// ---------------------------------------------------------------------------
+// TzifTimeZone implementation
+// ---------------------------------------------------------------------------
+
+/**
+ * A `TimeZone` backed by parsed RFC 8536 TZif transition tables and/or a
+ * POSIX TZ footer rule.
+ */
+export final class TzifTimeZone implements TimeZone {
+  #id: String;
+  /** Sorted Unix epoch seconds of each transition. */
+  #transitions: FixedArray<i64>;
+  /** UTC offset in seconds effective from each transition onward. */
+  #transitionOffsets: FixedArray<i32>;
+  /** UTC offset in seconds prior to the first transition (or when no transitions). */
+  #initialOffsetSecs: i32;
+  /** Optional POSIX TZ rule for instants at or after the final transition. */
+  #footer: PosixRule | null;
+
+  new #raw(
+    this.#id,
+    this.#transitions,
+    this.#transitionOffsets,
+    this.#initialOffsetSecs,
+    this.#footer
+  );
+
+  /** Parses an RFC 8536 TZif v1/v2/v3 binary buffer into a `TzifTimeZone`, or `null` if invalid. */
+  static parse(id: String, bytes: FixedArray<u8>): TzifTimeZone | null {
+    if (!checkMagic(bytes, 0)) return null;
+    let version = bytes[4] as i32;
+    if (version != 0 && version != 50 && version != 51 && version != 52) {
+      return null;
+    }
+
+    let v1Isut = readBeI32(bytes, 20);
+    let v1Isstd = readBeI32(bytes, 24);
+    let v1Leap = readBeI32(bytes, 28);
+    let v1Time = readBeI32(bytes, 32);
+    let v1Type = readBeI32(bytes, 36);
+    let v1Char = readBeI32(bytes, 40);
+    if (v1Isut < 0 || v1Isstd < 0 || v1Leap < 0 || v1Time < 0 || v1Type <= 0 || v1Char < 0) {
+      return null;
+    }
+
+    var headerOff = 0;
+    var is64 = false;
+
+    if (version >= 50) {
+      let v1Size = v1Time * 4 + v1Time + v1Type * 6 + v1Char + v1Leap * 8 + v1Isstd + v1Isut;
+      headerOff = 44 + v1Size;
+      if (!checkMagic(bytes, headerOff)) return null;
+      is64 = true;
+    }
+
+    let isut = readBeI32(bytes, headerOff + 20);
+    let isstd = readBeI32(bytes, headerOff + 24);
+    let leap = readBeI32(bytes, headerOff + 28);
+    let timecnt = readBeI32(bytes, headerOff + 32);
+    let typecnt = readBeI32(bytes, headerOff + 36);
+    let charcnt = readBeI32(bytes, headerOff + 40);
+    if (isut < 0 || isstd < 0 || leap < 0 || timecnt < 0 || typecnt <= 0 || charcnt < 0) {
+      return null;
+    }
+
+    let timeSize = if (is64) 8 else 4;
+    let leapEntrySize = if (is64) 12 else 8;
+    let dataStart = headerOff + 44;
+    let timesEnd = dataStart + timecnt * timeSize;
+    let indicesEnd = timesEnd + timecnt;
+    let ttinfoEnd = indicesEnd + typecnt * 6;
+    let blockEnd = ttinfoEnd + charcnt + leap * leapEntrySize + isstd + isut;
+    if (blockEnd > bytes.length) return null;
+
+    let typeOffsets = new FixedArray<i32>(typecnt, 0);
+    var firstStdIdx = -1;
+    var ti = 0;
+    while (ti < typecnt) {
+      let tOff = indicesEnd + ti * 6;
+      typeOffsets[ti] = readBeI32(bytes, tOff);
+      let isDst = bytes[tOff + 4] as i32;
+      if (isDst == 0 && firstStdIdx < 0) {
+        firstStdIdx = ti;
+      }
+      ti += 1;
+    }
+    let initialOffset = typeOffsets[if (firstStdIdx >= 0) firstStdIdx else 0];
+
+    let transitions = new FixedArray<i64>(timecnt, 0 as i64);
+    let transitionOffsets = new FixedArray<i32>(timecnt, 0);
+    var i = 0;
+    while (i < timecnt) {
+      let tVal = if (is64) {
+        readBeI64(bytes, dataStart + i * 8)
+      } else {
+        readBeI32(bytes, dataStart + i * 4) as i64
+      };
+      let typeIdx = bytes[timesEnd + i] as i32;
+      if (typeIdx < 0 || typeIdx >= typecnt) return null;
+      transitions[i] = tVal;
+      transitionOffsets[i] = typeOffsets[typeIdx];
+      i += 1;
+    }
+
+    var footer: PosixRule | null = null;
+    if (is64 && blockEnd < bytes.length && bytes[blockEnd] == (10 as u8)) {
+      let footerStart = blockEnd + 1;
+      var footerEnd = footerStart;
+      while (footerEnd < bytes.length && bytes[footerEnd] != (10 as u8)) {
+        footerEnd += 1;
+      }
+      if (footerEnd > footerStart) {
+        let sb = new StringBuilder(footerEnd - footerStart);
+        var k = footerStart;
+        while (k < footerEnd) {
+          sb.appendByte(bytes[k] as i32);
+          k += 1;
+        }
+        footer = parsePosixRuleString(sb.toString());
+      }
+    }
+
+    return new TzifTimeZone.#raw(id, transitions, transitionOffsets, initialOffset, footer);
+  }
+
+  /** Parses an RFC 8536 TZif binary buffer, throwing `TimeError` if invalid. */
+  static fromBytes(id: String, bytes: FixedArray<u8>): TzifTimeZone {
+    let tz = TzifTimeZone.parse(id, bytes);
+    if (tz == null) {
+      throw new TimeError(`Invalid TZif data for time zone ${id}`);
+    }
+    return tz;
+  }
+
+  /** Parses a standalone POSIX TZ rule string (for example, `'EST5EDT,M3.2.0,M11.1.0'`), returning `null` if invalid. */
+  static parsePosix(id: String, rule: String): TzifTimeZone | null {
+    let parsed = parsePosixRuleString(rule);
+    if (parsed == null) return null;
+    return new TzifTimeZone.#raw(
+      id,
+      new FixedArray<i64>(0, 0 as i64),
+      new FixedArray<i32>(0, 0),
+      parsed.stdOffsetSecs,
+      parsed
+    );
+  }
+
+  id: String { get { return this.#id; } }
+
+  /** Binary search: index of the last transition `<= epochSecs`, or `-1` if before all transitions. */
+  #findTransitionIndex(epochSecs: i64): i32 {
+    let n = this.#transitions.length;
+    if (n == 0 || epochSecs < this.#transitions[0]) {
+      return -1;
+    }
+    var lo = 0;
+    var hi = n - 1;
+    while (lo < hi) {
+      let mid = lo + div(hi - lo + 1, 2);
+      if (this.#transitions[mid] <= epochSecs) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return lo;
+  }
+
+  offsetNanosAt(instant: Instant): i64 {
+    let secs = instant.epochSeconds;
+    let n = this.#transitions.length;
+    let footer = this.#footer;
+    if (n == 0) {
+      let offSecs = if (footer != null) footer.offsetSecsAt(secs) else this.#initialOffsetSecs;
+      return (offSecs as i64) * NS_PER_SECOND;
+    }
+    if (secs >= this.#transitions[n - 1] && footer != null) {
+      return (footer.offsetSecsAt(secs) as i64) * NS_PER_SECOND;
+    }
+    let idx = this.#findTransitionIndex(secs);
+    let offSecs = if (idx < 0) this.#initialOffsetSecs else this.#transitionOffsets[idx];
+    return (offSecs as i64) * NS_PER_SECOND;
+  }
+
+  possibleInstantsFor(dt: DateTime): inline (i32, Instant | null, Instant | null) {
+    let approx = wallDateTimeToInstant(dt, 0 as i64);
+    let daySecs = 86400 as i64;
+    let off1 = this.offsetNanosAt(Instant.fromEpochSeconds(approx.epochSeconds - daySecs, approx.subsecondNanoseconds));
+    let off2 = this.offsetNanosAt(Instant.fromEpochSeconds(approx.epochSeconds + daySecs, approx.subsecondNanoseconds));
+    if (off1 == off2) {
+      let cand = wallDateTimeToInstant(dt, off1);
+      return if (this.offsetNanosAt(cand) == off1) (1, cand, null) else (0, null, null);
+    }
+    let c1 = wallDateTimeToInstant(dt, off1);
+    let c2 = wallDateTimeToInstant(dt, off2);
+    let v1 = this.offsetNanosAt(c1) == off1;
+    let v2 = this.offsetNanosAt(c2) == off2;
+    if (v1 && v2) {
+      return if (c1 < c2) (2, c1, c2) else (2, c2, c1);
+    }
+    if (v1) return (1, c1, null);
+    if (v2) return (1, c2, null);
+    return (0, null, null);
+  }
+
+  nextTransition(instant: Instant): Instant | null {
+    let secs = instant.epochSeconds;
+    let n = this.#transitions.length;
+    if (n > 0) {
+      let idx = this.#findTransitionIndex(secs);
+      let nextIdx = idx + 1;
+      if (nextIdx < n) {
+        return Instant.fromEpochSeconds(this.#transitions[nextIdx]);
+      }
+    }
+    let footer = this.#footer;
+    if (footer != null) {
+      let (found, nextSec) = footer.nextTransitionSecs(secs);
+      if (found) {
+        return Instant.fromEpochSeconds(nextSec);
+      }
+    }
+    return null;
+  }
+
+  previousTransition(instant: Instant): Instant | null {
+    // Strictly before `instant`: if subsecondNanoseconds > 0, transitions at
+    // `instant.epochSeconds` are strictly earlier than `instant`.
+    let querySecs = if (instant.subsecondNanoseconds > 0) instant.epochSeconds else instant.epochSeconds - (1 as i64);
+    let n = this.#transitions.length;
+    let footer = this.#footer;
+    if (n == 0 || querySecs >= this.#transitions[n - 1]) {
+      if (footer != null) {
+        let (found, prevSec) = footer.prevTransitionSecs(querySecs + (1 as i64));
+        if (found && (n == 0 || prevSec > this.#transitions[n - 1])) {
+          return Instant.fromEpochSeconds(prevSec);
+        }
+      }
+      if (n > 0 && this.#transitions[n - 1] <= querySecs) {
+        return Instant.fromEpochSeconds(this.#transitions[n - 1]);
+      }
+      return null;
+    }
+    let idx = this.#findTransitionIndex(querySecs);
+    return if (idx >= 0) Instant.fromEpochSeconds(this.#transitions[idx]) else null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 8536 TZif v1/v2/v3 binary decoder
+// ---------------------------------------------------------------------------
+
+function checkMagic(bytes: FixedArray<u8>, off: i32): boolean {
+  if (off + 44 > bytes.length) return false;
+  return bytes[off] == (0x54 as u8) &&     // 'T'
+    bytes[off + 1] == (0x5A as u8) &&      // 'Z'
+    bytes[off + 2] == (0x69 as u8) &&      // 'i'
+    bytes[off + 3] == (0x66 as u8);        // 'f'
+}

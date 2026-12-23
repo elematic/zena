@@ -3,12 +3,15 @@
  */
 
 import { awaitPacked, cancelPacked } from 'zena:wasi';
+import { getEnv } from 'zena:cli';
+import { readFileBytes } from 'zena:fs';
 import { now as wallClockNow } from 'wasi:clocks/system-clock';
 import { Date, DateTime, Time } from './civil.zena';
 import { Duration } from './duration.zena';
 import { Instant } from './instant.zena';
 import { Mark, TimeSpan } from './monotonic.zena';
 import { FixedTimeZone, TimeZone } from './timezone.zena';
+import { TzifTimeZone } from './tz-tzif.zena';
 import { ZonedDateTime } from './zoned.zena';
 
 export * from './core-time.zena';
@@ -75,4 +78,38 @@ export function nowDate(tz: TimeZone = FixedTimeZone.UTC): Date {
 /** Current civil `Time` in `tz` (defaults to `FixedTimeZone.UTC`). */
 export function nowTime(tz: TimeZone = FixedTimeZone.UTC): Time {
   return nowZonedDateTime(tz).toTime();
+}
+
+async function tryReadZoneFile(id: String, path: String): Future<TimeZone | null> {
+  try {
+    let bytes = await readFileBytes(path);
+    return TzifTimeZone.parse(id, bytes);
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * Loads a `TimeZone` on demand: resolves `UTC` and fixed numeric offsets
+ * immediately, or reads a compiled TZif file from `$TZDIR`,
+ * `/usr/share/zoneinfo`, or `/etc/zoneinfo` when the host grants filesystem
+ * access. Returns `null` if the zone is invalid or unavailable.
+ */
+export async function loadTimeZone(id: String): Future<TimeZone | null> {
+  let fixed = FixedTimeZone.parse(id);
+  if (fixed != null) return fixed;
+
+  // Reject path traversal in IANA identifiers.
+  if (id.length == 0 || id.startsWith('/') || id.contains('..')) {
+    return null;
+  }
+
+  let tzdir = getEnv('TZDIR');
+  if (tzdir != null && tzdir.length > 0) {
+    let tz = await tryReadZoneFile(id, `${tzdir}/${id}`);
+    if (tz != null) return tz;
+  }
+
+  let usr = await tryReadZoneFile(id, `/usr/share/zoneinfo/${id}`);
+  return usr ?? await tryReadZoneFile(id, `/etc/zoneinfo/${id}`);
 }

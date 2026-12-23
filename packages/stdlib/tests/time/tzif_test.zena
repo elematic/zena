@@ -1,0 +1,152 @@
+import { suite, test } from 'zena:test';
+import { equal, isNull, throws } from 'zena:assert';
+import {
+  DateTime, Disambiguation, Instant, TzifTimeZone, ZonedDateTime,
+  loadTimeZone,
+} from 'zena:time';
+
+/** Helper to write a big-endian 32-bit integer into `buf` at `off`. */
+function putBeI32(buf: FixedArray<u8>, off: i32, val: i32) {
+  buf[off] = ((val >> 24) & 0xFF) as u8;
+  buf[off + 1] = ((val >> 16) & 0xFF) as u8;
+  buf[off + 2] = ((val >> 8) & 0xFF) as u8;
+  buf[off + 3] = (val & 0xFF) as u8;
+}
+
+/** Helper to write a big-endian 64-bit integer into `buf` at `off`. */
+function putBeI64(buf: FixedArray<u8>, off: i32, val: i64) {
+  putBeI32(buf, off, (val >> (32 as i64)) as i32);
+  putBeI32(buf, off + 4, val as i32);
+}
+
+/** Builds a minimal valid RFC 8536 TZif v2 buffer with 2 transitions and a POSIX footer. */
+function buildSampleTzifV2() {
+  // v1 block: 0 transitions, 1 ttinfo (6 bytes), 4 char bytes ("EST\0") -> 44 + 10 = 54 bytes
+  // v2 header: 44 bytes (timecnt=2, typecnt=2, charcnt=8)
+  // v2 data: 2*8 (times) + 2 (indices) + 2*6 (ttinfo) + 8 (chars) = 38 bytes
+  // footer: "\nEST5EDT,M3.2.0,M11.1.0\n" = 24 bytes
+  let footer = '\nEST5EDT,M3.2.0,M11.1.0\n';
+  let totalLen = 54 + 44 + 38 + footer.length;
+  let buf = new FixedArray<u8>(totalLen, 0 as u8);
+
+  // v1 header
+  buf[0] = 0x54 as u8; buf[1] = 0x5A as u8; buf[2] = 0x69 as u8; buf[3] = 0x66 as u8; // "TZif"
+  buf[4] = 0x32 as u8; // '2'
+  putBeI32(buf, 36, 1); // typecnt = 1
+  putBeI32(buf, 40, 4); // charcnt = 4
+  putBeI32(buf, 44, -18000); // ttinfo[0].utoff = -5h
+
+  // v2 header at offset 54
+  let h2 = 54;
+  buf[h2] = 0x54 as u8; buf[h2 + 1] = 0x5A as u8; buf[h2 + 2] = 0x69 as u8; buf[h2 + 3] = 0x66 as u8;
+  buf[h2 + 4] = 0x32 as u8;
+  putBeI32(buf, h2 + 32, 2); // timecnt = 2
+  putBeI32(buf, h2 + 36, 2); // typecnt = 2
+  putBeI32(buf, h2 + 40, 8); // charcnt = 8
+
+  let d2 = h2 + 44;
+  // Transition 0: 2020-03-08T07:00:00Z (1583650800) -> EDT (-14400)
+  // Transition 1: 2020-11-01T06:00:00Z (1604210400) -> EST (-18000)
+  putBeI64(buf, d2, 1583650800 as i64);
+  putBeI64(buf, d2 + 8, 1604210400 as i64);
+  buf[d2 + 16] = 1 as u8; // type 1 (EDT)
+  buf[d2 + 17] = 0 as u8; // type 0 (EST)
+
+  // ttinfo[0]: EST (-18000, isdst=0)
+  putBeI32(buf, d2 + 18, -18000);
+  buf[d2 + 22] = 0 as u8;
+  // ttinfo[1]: EDT (-14400, isdst=1)
+  putBeI32(buf, d2 + 24, -14400);
+  buf[d2 + 28] = 1 as u8;
+
+  // Footer starts at d2 + 38
+  let fOff = d2 + 38;
+  var i = 0;
+  while (i < footer.length) {
+    buf[fOff + i] = footer.getByteAt(i) as u8;
+    i += 1;
+  }
+  return buf;
+}
+
+export let tests = suite('zena:time TZif and POSIX TZ parser', () => {
+  test('POSIX TZ Northern hemisphere (US Eastern)', () => {
+    let ny = TzifTimeZone.parsePosix('America/New_York', 'EST5EDT,M3.2.0,M11.1.0');
+    if (ny == null) {
+      throw new Error('Expected valid POSIX TZ');
+    }
+
+    // 2026-03-08 02:30 is a spring-forward gap -> 03:30 EDT (-04:00)
+    let gap = ZonedDateTime.fromDateTime(
+      new DateTime(2026, 3, 8, 2, 30, 0),
+      ny,
+      Disambiguation.Compatible
+    );
+    equal(gap.toString(), '2026-03-08T03:30:00-04:00[America/New_York]');
+    equal(gap.hoursInDay, 23.0);
+
+    // 2026-11-01 01:30 is a fall-back fold (EDT then EST)
+    let earlier = ZonedDateTime.fromDateTime(new DateTime(2026, 11, 1, 1, 30, 0), ny, Disambiguation.Earlier);
+    let later = ZonedDateTime.fromDateTime(new DateTime(2026, 11, 1, 1, 30, 0), ny, Disambiguation.Later);
+    equal(earlier.offset, '-04:00');
+    equal(later.offset, '-05:00');
+    equal((later - earlier).hours, 1 as i64);
+    equal(earlier.hoursInDay, 25.0);
+
+    // Post-2038 year 2050 transitions
+    let spring2050 = ny.nextTransition(Instant.from('2050-01-01T00:00:00Z'));
+    equal(spring2050?.toString() ?? '', '2050-03-13T07:00:00Z');
+  });
+
+  test('POSIX TZ European, Southern hemisphere, and angle-bracket fixed offset', () => {
+    let berlin = TzifTimeZone.parsePosix('Europe/Berlin', 'CET-1CEST,M3.5.0,M10.5.0/3');
+    if (berlin == null) throw new Error('Expected valid Berlin rule');
+    let summer = ZonedDateTime.fromInstant(Instant.from('2026-07-01T12:00:00Z'), berlin);
+    equal(summer.offset, '+02:00');
+    let winter = ZonedDateTime.fromInstant(Instant.from('2026-01-15T12:00:00Z'), berlin);
+    equal(winter.offset, '+01:00');
+
+    // Southern hemisphere: Australia/Sydney (DST Oct..Apr)
+    let sydney = TzifTimeZone.parsePosix('Australia/Sydney', 'AEST-10AEDT,M10.1.0,M4.1.0/3');
+    if (sydney == null) throw new Error('Expected valid Sydney rule');
+    equal(ZonedDateTime.fromInstant(Instant.from('2026-01-15T00:00:00Z'), sydney).offset, '+11:00');
+    equal(ZonedDateTime.fromInstant(Instant.from('2026-07-15T00:00:00Z'), sydney).offset, '+10:00');
+
+    // Angle-bracket fixed offset (India +05:30)
+    let kolkata = TzifTimeZone.parsePosix('Asia/Kolkata', '<+0530>-5:30');
+    if (kolkata == null) throw new Error('Expected valid Kolkata rule');
+    equal(ZonedDateTime.fromInstant(Instant.EPOCH, kolkata).offset, '+05:30');
+    isNull(kolkata.nextTransition(Instant.EPOCH));
+  });
+
+  test('RFC 8536 TZif v2 binary buffer transitions and POSIX footer handoff', () => {
+    let tz = TzifTimeZone.fromBytes('America/New_York', buildSampleTzifV2());
+
+    // Historical transition table (2020)
+    equal(ZonedDateTime.fromInstant(Instant.from('2020-01-15T12:00:00Z'), tz).offset, '-05:00');
+    equal(ZonedDateTime.fromInstant(Instant.from('2020-07-15T12:00:00Z'), tz).offset, '-04:00');
+    equal(tz.nextTransition(Instant.from('2020-01-01T00:00:00Z'))?.toString() ?? '', '2020-03-08T07:00:00Z');
+    equal(tz.previousTransition(Instant.from('2020-12-01T00:00:00Z'))?.toString() ?? '', '2020-11-01T06:00:00Z');
+
+    // Post-table handoff to POSIX footer (2026)
+    equal(ZonedDateTime.fromInstant(Instant.from('2026-07-15T12:00:00Z'), tz).offset, '-04:00');
+    equal(ZonedDateTime.fromInstant(Instant.from('2026-12-22T12:00:00Z'), tz).offset, '-05:00');
+  });
+
+  test('Invalid TZif buffers return null or throw', () => {
+    let bad = new FixedArray<u8>(10, 0 as u8);
+    isNull(TzifTimeZone.parse('Bad/Zone', bad));
+    throws(() => {
+      TzifTimeZone.fromBytes('Bad/Zone', bad);
+    });
+  });
+
+  test('loadTimeZone resolves UTC, fixed offsets, and rejects path traversal', async () => {
+    let utc = await loadTimeZone('UTC');
+    equal(utc?.id ?? '', 'UTC');
+    let fixed = await loadTimeZone('+05:30');
+    equal(fixed?.id ?? '', '+05:30');
+    isNull(await loadTimeZone('../etc/passwd'));
+    isNull(await loadTimeZone('/etc/passwd'));
+  });
+});
