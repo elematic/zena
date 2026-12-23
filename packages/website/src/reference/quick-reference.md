@@ -358,7 +358,8 @@ instance of the program, such as a worker. The function's name, written as
 the argument for a `FunctionId<F>` parameter (from `zena:worker`), becomes
 its id, and `functionOf` gives the function back. It has to be the name: a
 variable that holds a function has no id. `functionId(shout)` is the same
-id, for a variable to hold.
+id, for a variable to hold. A generic function has an id for each
+specialization, and `F` says which: `functionId<(value: i32) => i32>(same)`.
 
 ```zena
 import {FunctionId, functionId, functionOf} from 'zena:worker';

@@ -2,11 +2,13 @@ import {
   CallExpression, DeclareFunction, Expression, Identifier, decoratorStringArg
 } from '../ast.zena';
 import {
-  FunctionType, Type, TypeAliasType, typeToString, typesEqual, unwrapAliases
+  FunctionType, Type, TypeAliasType, mentionsTypeParams, typeToString, typesEqual, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown, isWellKnown } from '../well-known.zena';
 import { CheckerContext } from './context.zena';
+import { tryInstantiateGenericFunction } from './generics.zena';
+import { isAssignableTo } from './relations.zena';
 
 /** The intrinsic behind `functionId` of `zena:worker`. */
 let functionIdIntrinsic = 'function_id';
@@ -44,7 +46,8 @@ export function checkFunctionIdCall(ctx: CheckerContext, call: CallExpression,
     // Not a function: the call's own argument check has reported it.
     return;
   }
-  checkFunctionName(ctx, argument, type, functionIdTypeArgument(result), 'functionId takes');
+  // The call has checked the argument against `F`.
+  checkFunctionName(ctx, argument, type, functionIdTypeArgument(result), 'functionId takes', true);
 }
 
 /**
@@ -68,7 +71,7 @@ export function functionIdArgument(ctx: CheckerContext, argument: Expression, ty
   let functionType = unwrapAliases(type);
   if (!(functionType is FunctionType)) { return type; }
   checkFunctionName(ctx, argument, functionType, wanted,
-      `A parameter of type '${typeToString(parameter)}' takes a function id or`);
+      `A parameter of type '${typeToString(parameter)}' takes a function id or`, false);
   return parameter;
 }
 
@@ -86,6 +89,39 @@ export function functionIdAccepts(type: Type, parameter: Type): boolean {
   return functionType is FunctionType && typesEqual(functionType, unwrapAliases(wanted));
 }
 
+/** Whether `type` has type parameters of its own. */
+function isGeneric(type: FunctionType) {
+  let {typeParameters} = type;
+  return typeParameters != null && typeParameters.length > 0;
+}
+
+/**
+ * The specialization of the generic function type `source` that an id
+ * of the type `wanted` names, or null when `wanted` does not say every
+ * type argument. A generic function is many functions, each with an id
+ * of its own, and the type the id is asked for says which one: `same`
+ * as a `(value: i32) => i32` is `same<i32>`.
+ *
+ * `functionId(same)` with nothing that says a type asks for an id of
+ * the generic type itself, and `takeAny(same)` for a parameter
+ * `FunctionId<(a: A) => R>` infers `A` and `R` from `same`: both give
+ * type arguments that are the function's own type parameters, which
+ * name no specialization.
+ */
+function specializationAskedFor(ctx: CheckerContext, source: FunctionType,
+    wanted: Type | null): FunctionType | null {
+  if (!(wanted is FunctionType) || isGeneric(wanted)) { return null; }
+  let specialization = tryInstantiateGenericFunction(ctx, source, wanted);
+  if (!(specialization is FunctionType)) { return null; }
+  let {typeArguments} = specialization;
+  let {typeParameters} = source;
+  if (typeArguments == null || typeParameters == null) { return null; }
+  for (let argument in typeArguments) {
+    if (mentionsTypeParams(argument, typeParameters)) { return null; }
+  }
+  return specialization;
+}
+
 /**
  * Checks that `argument`, an expression of the function type `type`, is
  * the name of a top-level function whose type is `wanted`, and records
@@ -95,11 +131,16 @@ export function functionIdAccepts(type: Type, parameter: Type): boolean {
  * number is given where the function is named: the compiler cannot
  * tell which function a variable holds.
  *
+ * For a generic function, what is recorded is the specialization that
+ * `wanted` names (`specializationAskedFor`), and the name's node gets
+ * that type.
+ *
  * `what` starts the message for an argument that is not such a name:
- * "functionId takes".
+ * "functionId takes". `reported` says that the caller has already
+ * reported a function that is not assignable to `wanted`.
  */
 function checkFunctionName(ctx: CheckerContext, argument: Expression, type: FunctionType,
-    wanted: Type | null, what: String): void {
+    wanted: Type | null, what: String, reported: boolean): void {
   if (!(argument is Identifier)) {
     ctx.error(
         `${what} the name of a top-level function. The compiler cannot tell which function this expression gives.`,
@@ -119,26 +160,37 @@ function checkFunctionName(ctx: CheckerContext, argument: Expression, type: Func
         DiagnosticCode.TypeMismatch, argument.loc);
     return;
   }
+  let wantedFunction = if (wanted != null) unwrapAliases(wanted) else null;
   // The declared type: the call's inference may have given the name's
   // node an instantiation.
   let declared = ctx.model.getBindingType(target);
-  let typeParameters = if (declared is FunctionType) declared.typeParameters else type.typeParameters;
-  if (typeParameters != null && typeParameters.length > 0) {
-    ctx.error(`The generic function '${argument.name}' has no function id.`,
-        DiagnosticCode.TypeMismatch, argument.loc);
-    return;
+  var named = type;
+  let source = if (declared is FunctionType) declared else type;
+  if (isGeneric(source)) {
+    let specialization = specializationAskedFor(ctx, source, wantedFunction);
+    if (specialization == null) {
+      ctx.error(
+          `'${argument.name}' is a generic function, and each of its specializations has an id of its own. Say which one is meant with the type of the id, as in 'functionId<(value: i32) => i32>(${argument.name})'.`,
+          DiagnosticCode.TypeMismatch, argument.loc);
+      return;
+    }
+    named = specialization;
+    // Reachability and lowering read the specialization from the name.
+    ctx.setNodeType(argument, named);
   }
   // `functionOf` finds the function among those of type `F`, so `F`
   // has to be the function's own type and not a type it is assignable
   // to.
-  let wantedFunction = if (wanted != null) unwrapAliases(wanted) else null;
-  if (wantedFunction is FunctionType && !typesEqual(type, wantedFunction)) {
+  if (wantedFunction is FunctionType && !typesEqual(named, wantedFunction)) {
+    if (reported && !isAssignableTo(ctx, named, wantedFunction)) {
+      return;
+    }
     ctx.error(
-        `'${argument.name}' has the type '${typeToString(type)}', and a function id of the type '${typeToString(wantedFunction)}' is asked for. The two have to be the same type.`,
+        `'${argument.name}' has the type '${typeToString(named)}', and a function id of the type '${typeToString(wantedFunction)}' is asked for. The two have to be the same type.`,
         DiagnosticCode.TypeMismatch, argument.loc);
     return;
   }
-  ctx.model.setFunctionIdReference(argument, type);
+  ctx.model.setFunctionIdReference(argument, named);
 }
 
 /**
