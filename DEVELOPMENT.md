@@ -92,6 +92,20 @@ CI runs both with `--diff`/`--dry-run` and fails when either would change
 something. [packages/workspace-hack/README.md](./packages/workspace-hack/README.md)
 has more, including how to check that the binaries share their build.
 
+The flake's `wasmtime` command has the version that `Cargo.lock` pins for
+the `wasmtime` crate, and `flake.nix` has a hash of that release's archive
+for each platform. After updating the crate, run this for each platform in
+`flake.nix` and put in the new hash; until then the dev shell does not
+build:
+
+```bash
+nix store prefetch-file https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.1/wasmtime-v52.0.1-x86_64-linux.tar.xz
+```
+
+An update of nixpkgs that changes `rustc` also needs a new hash for
+`darwinLinuxStd` in `flake.nix`, which only a Mac builds, so CI does not
+notice a stale one.
+
 ## CI
 
 The GitHub workflow (`.github/workflows/test.yml`) runs
