@@ -1621,14 +1621,26 @@ other slots hold zero or null. An element that is itself a tuple or a
 union of tuples is one slot, a reference: in `Result<Reading, String>`
 the `Reading` is one slot, and its own encoder writes it.
 
-A message holds the value of each slot, in the order of the layout's
-list. The encoder takes the value apart into its slots and writes each
-slot. The decoder reads each slot, and then makes the tuple that the
-constants say the value is. So `(false, 'the sensor is off')` as a
-`Result<i32, String>` is three parts: the byte 0 for `false`; four
-bytes of zero for the `i32` slot, which this value does not use; and
-the `String` slot, which is a byte that says a string follows and then
-the string.
+The slots of a layout follow the order of the union's tuples, and a
+program can write a union with its tuples in either order. Every value
+of `(true, i32) | (false, String)` is a value of
+`(false, String) | (true, i32)`, so a program can write a message as
+one of them and read it as the other. A message therefore does not use
+the layout of the union as the program wrote it. The compiler sorts the
+union's tuples by their types as it prints them, which puts
+`(false, String)` before `(true, i32)`, and a message uses the layout
+of the sorted union. Every tuple of a union starts with a different
+constant, so the constants decide the order. In a `Result<i32, String>`
+the slot of the `String` is then before the slot of the `i32`.
+
+A message holds the value of each slot, in the order of that layout's
+list. The encoder takes the value apart into those slots and writes
+each slot. The decoder reads each slot, and then makes the tuple that
+the constants say the value is. So `(false, 'the sensor is off')` as a
+`Result<i32, String>` is written in three steps: the byte 0 for
+`false`; the `String` slot, which a `(true, i32)` leaves empty, so it
+is a byte that says a string follows and then the string; and four
+bytes of zero for the `i32` slot, which this value does not use.
 
 What a slot is written as depends on what the tuples put in it:
 

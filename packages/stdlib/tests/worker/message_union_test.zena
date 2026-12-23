@@ -21,6 +21,9 @@ import {
 /** A reading: a count, a name, or a point. */
 type Reading = (0, i32, _) | (1, String, _) | (2, f64, f64);
 
+/** The members of `Reading` in another order. */
+type Reordered = (2, f64, f64) | (1, String, _) | (0, i32, _);
+
 /** Two members whose second elements are numbers of different widths. */
 type Width = (0, i8) | (1, i32);
 
@@ -117,6 +120,37 @@ export let tests = suite('worker messages of tuple unions', () => {
     isTrue((await crossing(count)) == count);
     isTrue((await crossing(name)) == name);
     isTrue((await crossing(point)) == point);
+  });
+
+  test('a union written in another order reads the same message', async () => {
+    let (sender, receiver) = byteChannel(1);
+    using writer = new MessageWriter();
+    let name: Reading = (1, 'north', _);
+    encode<Reading>(writer, name);
+    await sender.sendMessage(writer);
+    using reader = new MessageReader();
+    await receiver.receiveMessage(reader);
+    let read = decode<Reordered>(reader);
+    equal(reader.remaining, 0);
+    let expected: Reordered = (1, 'north', _);
+    isTrue(read == expected);
+  });
+
+  test('a Result has the slot of its error before the slot of its value', async () => {
+    // The union's tuples are sorted by the text of their types, and
+    // `(false, String)` is before `(true, i32)`.
+    let (sender, receiver) = byteChannel(1);
+    using writer = new MessageWriter();
+    let failed: Result<i32, String> = (false, 'off');
+    encode<Result<i32, String>>(writer, failed);
+    await sender.sendMessage(writer);
+    using reader = new MessageReader();
+    await receiver.receiveMessage(reader);
+    isFalse(reader.readBoolean());
+    isTrue(reader.readBoolean(), 'a byte says that a string follows');
+    equal(reader.readString(), 'off');
+    equal(reader.readI32(), 0);
+    equal(reader.remaining, 0);
   });
 
   test('numbers of two widths in one place come back whole', async () => {
