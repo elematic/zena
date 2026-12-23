@@ -69,7 +69,7 @@ it:
     memory limit and a per-call time limit when asked for, and a trap
     fails one call and restarts the instance. It is granted on its own
     (`Grant::extensions`, `--allow-extensions`).
-  - `channels` and `workers`: bounded queues of byte messages, and
+  - `channels` and `workers`: bounded queues of messages, and
     workers, behind `zena:worker` (`src/workers.rs`,
     [docs/design/concurrency.md](../../docs/design/concurrency.md)). A
     worker is another instance of the calling program's own component,
@@ -84,7 +84,10 @@ it:
     arguments, environment, directories and standard streams; a store
     without a seed cannot start workers. A channel end is a plain Rust
     value in a store's resource table, and passing one to a worker moves
-    it to the worker's table.
+    it to the worker's table. A message is bytes and the channel ends
+    sent with them, which are in no table while the message waits; the
+    messages still waiting when a channel's last receiver is dropped are
+    dropped with it, which closes their ends.
   - `http-server`: the server behind `zena:http`'s `Server`, which
     listens on `HOST` (127.0.0.1 by default) and speaks HTTP/1.1. A
     connection must send each request's headers within
