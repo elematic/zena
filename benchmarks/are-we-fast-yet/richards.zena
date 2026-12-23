@@ -1,0 +1,463 @@
+/*
+ * This benchmark is derived from Mario Wolczko's Java and Smalltalk version of
+ * Richards.
+ *
+ * It is modified based on the SOM version and to use Java 8 features.
+ * License details:
+ *   http://web.archive.org/web/20050825101121/http://www.sunlabs.com/people/mario/java_benchmarking/index.html
+ */
+
+import {div} from 'zena:math';
+
+import {ResultBenchmark} from './benchmark.zena';
+
+let IDLER = 0;
+let WORKER = 1;
+let HANDLER_A = 2;
+let HANDLER_B = 3;
+let DEVICE_A = 4;
+let DEVICE_B = 5;
+let NUM_TYPES = 6;
+
+let DEVICE_PACKET_KIND = 0;
+let WORK_PACKET_KIND = 1;
+
+let DATA_SIZE = 4;
+
+let TRACING = false;
+
+/** What a task does with the packet it was given and its own data. */
+type ProcessFunction = (work: Packet?, word: RBObject) => TaskControlBlock?;
+
+/** In this port `null` stands for the other ports' `NO_WORK` and `NO_TASK`. */
+abstract class RBObject {
+  append(packet: Packet, queueHead: Packet?): Packet {
+    packet.link = null;
+    if (queueHead == null) {
+      return packet;
+    }
+
+    var mouse = queueHead;
+    var link = mouse.link;
+    while (link != null) {
+      mouse = link;
+      link = mouse.link;
+    }
+    mouse.link = packet;
+    return queueHead;
+  }
+}
+
+final class Packet extends RBObject {
+  var link: Packet?;
+  var identity: i32;
+  kind: i32;
+  var datum = 0;
+  data = new FixedArray<i32>(DATA_SIZE, 0);
+
+  new(this.link, this.identity, this.kind) : super();
+
+  toString(): String {
+    return `Packet id: ${this.identity} kind: ${this.kind}`;
+  }
+}
+
+final class DeviceTaskDataRecord extends RBObject {
+  var pending: Packet? = null;
+}
+
+final class HandlerTaskDataRecord extends RBObject {
+  var workIn: Packet? = null;
+  var deviceIn: Packet? = null;
+
+  deviceInAdd(packet: Packet): void {
+    this.deviceIn = this.append(packet, this.deviceIn);
+  }
+
+  workInAdd(packet: Packet): void {
+    this.workIn = this.append(packet, this.workIn);
+  }
+}
+
+final class IdleTaskDataRecord extends RBObject {
+  var control = 1;
+  var count = 10000;
+}
+
+final class WorkerTaskDataRecord extends RBObject {
+  var destination = HANDLER_A;
+  var count = 0;
+}
+
+class TaskState extends RBObject {
+  var packetPending = false;
+  var taskWaiting = false;
+  var taskHolding = false;
+
+  markPacketPending(): void {
+    this.packetPending = true;
+    this.taskWaiting = false;
+    this.taskHolding = false;
+  }
+
+  running(): void {
+    this.packetPending = false;
+    this.taskWaiting = false;
+    this.taskHolding = false;
+  }
+
+  waiting(): void {
+    this.packetPending = false;
+    this.taskHolding = false;
+    this.taskWaiting = true;
+  }
+
+  waitingWithPacket(): void {
+    this.taskHolding = false;
+    this.taskWaiting = true;
+    this.packetPending = true;
+  }
+
+  isTaskHoldingOrWaiting(): boolean {
+    return this.taskHolding || (!this.packetPending && this.taskWaiting);
+  }
+
+  isWaitingWithPacket(): boolean {
+    return this.packetPending && this.taskWaiting && !this.taskHolding;
+  }
+
+  static createRunning(): TaskState {
+    let t = new TaskState();
+    t.running();
+    return t;
+  }
+
+  static createWaiting(): TaskState {
+    let t = new TaskState();
+    t.waiting();
+    return t;
+  }
+
+  static createWaitingWithPacket(): TaskState {
+    let t = new TaskState();
+    t.waitingWithPacket();
+    return t;
+  }
+}
+
+final class TaskControlBlock extends TaskState {
+  link: TaskControlBlock?;
+  identity: i32;
+  priority: i32;
+  var #input: Packet?;
+  #block: ProcessFunction;
+  #handle: RBObject;
+
+  new(
+    aLink: TaskControlBlock?,
+    anIdentity: i32,
+    aPriority: i32,
+    anInitialWorkQueue: Packet?,
+    anInitialState: TaskState,
+    aBlock: ProcessFunction,
+    aPrivateData: RBObject,
+  )
+    : link = aLink,
+      identity = anIdentity,
+      priority = aPriority,
+      #input = anInitialWorkQueue,
+      #block = aBlock,
+      #handle = aPrivateData,
+      super()
+  {
+    this.packetPending = anInitialState.packetPending;
+    this.taskWaiting = anInitialState.taskWaiting;
+    this.taskHolding = anInitialState.taskHolding;
+  }
+
+  addInputAndCheckPriority(packet: Packet, oldTask: TaskControlBlock): TaskControlBlock {
+    if (this.#input == null) {
+      this.#input = packet;
+      this.packetPending = true;
+      if (this.priority > oldTask.priority) {
+        return this;
+      }
+    } else {
+      this.#input = this.append(packet, this.#input);
+    }
+    return oldTask;
+  }
+
+  runTask(): TaskControlBlock? {
+    var message: Packet? = null;
+    if (this.isWaitingWithPacket()) {
+      message = this.#input;
+      this.#input = (message as Packet).link;
+      if (this.#input == null) {
+        this.running();
+      } else {
+        this.markPacketPending();
+      }
+    }
+    return this.#block(message, this.#handle);
+  }
+}
+
+final class Scheduler extends RBObject {
+  var #taskList: TaskControlBlock? = null;
+  var #currentTask: TaskControlBlock? = null;
+  var #currentTaskIdentity = 0;
+  #taskTable = new FixedArray<TaskControlBlock?>(NUM_TYPES, null);
+
+  var #queuePacketCount = 0;
+  var #holdCount = 0;
+
+  var #layout = 0;
+
+  createDevice(identity: i32, priority: i32, workPacket: Packet?, state: TaskState): void {
+    let data = new DeviceTaskDataRecord();
+
+    this.createTask(
+      identity,
+      priority,
+      workPacket,
+      state,
+      (workArg, wordArg) => {
+        let dataRecord = wordArg as DeviceTaskDataRecord;
+        var functionWork = workArg;
+        if (functionWork == null) {
+          functionWork = dataRecord.pending;
+          if (functionWork == null) {
+            return this.markWaiting();
+          } else {
+            dataRecord.pending = null;
+            return this.queuePacket(functionWork);
+          }
+        } else {
+          dataRecord.pending = functionWork;
+          if (TRACING) {
+            this.trace(functionWork.datum);
+          }
+          return this.holdSelf();
+        }
+      },
+      data,
+    );
+  }
+
+  createHandler(identity: i32, priority: i32, workPaket: Packet?, state: TaskState): void {
+    let data = new HandlerTaskDataRecord();
+    this.createTask(
+      identity,
+      priority,
+      workPaket,
+      state,
+      (work, word) => {
+        let dataRecord = word as HandlerTaskDataRecord;
+        if (work != null) {
+          if (WORK_PACKET_KIND == work.kind) {
+            dataRecord.workInAdd(work);
+          } else {
+            dataRecord.deviceInAdd(work);
+          }
+        }
+
+        let workPacket = dataRecord.workIn;
+        if (workPacket == null) {
+          return this.markWaiting();
+        } else {
+          let count = workPacket.datum;
+          if (count >= DATA_SIZE) {
+            dataRecord.workIn = workPacket.link;
+            return this.queuePacket(workPacket);
+          } else {
+            let devicePacket = dataRecord.deviceIn;
+            if (devicePacket == null) {
+              return this.markWaiting();
+            } else {
+              dataRecord.deviceIn = devicePacket.link;
+              devicePacket.datum = workPacket.data[count];
+              workPacket.datum = count + 1;
+              return this.queuePacket(devicePacket);
+            }
+          }
+        }
+      },
+      data,
+    );
+  }
+
+  createIdler(identity: i32, priority: i32, work: Packet?, state: TaskState): void {
+    let data = new IdleTaskDataRecord();
+    this.createTask(
+      identity,
+      priority,
+      work,
+      state,
+      (workArg, wordArg) => {
+        let dataRecord = wordArg as IdleTaskDataRecord;
+        dataRecord.count = dataRecord.count - 1;
+        if (0 == dataRecord.count) {
+          return this.holdSelf();
+        } else if (0 == (dataRecord.control & 1)) {
+          dataRecord.control = div(dataRecord.control, 2);
+          return this.release(DEVICE_A);
+        } else {
+          dataRecord.control = div(dataRecord.control, 2) ^ 53256;
+          return this.release(DEVICE_B);
+        }
+      },
+      data,
+    );
+  }
+
+  createPacket(link: Packet?, identity: i32, kind: i32): Packet {
+    return new Packet(link, identity, kind);
+  }
+
+  createTask(
+    identity: i32,
+    priority: i32,
+    work: Packet?,
+    state: TaskState,
+    aBlock: ProcessFunction,
+    data: RBObject,
+  ): void {
+    let t = new TaskControlBlock(this.#taskList, identity, priority, work, state, aBlock, data);
+    this.#taskList = t;
+    this.#taskTable[identity] = t;
+  }
+
+  createWorker(identity: i32, priority: i32, workPaket: Packet?, state: TaskState): void {
+    let dataRecord = new WorkerTaskDataRecord();
+    this.createTask(
+      identity,
+      priority,
+      workPaket,
+      state,
+      (work, word) => {
+        let data = word as WorkerTaskDataRecord;
+        if (work == null) {
+          return this.markWaiting();
+        } else {
+          data.destination = if (HANDLER_A == data.destination) HANDLER_B else HANDLER_A;
+          work.identity = data.destination;
+          work.datum = 0;
+          for (let i in 0..DATA_SIZE) {
+            data.count = data.count + 1;
+            if (data.count > 26) {
+              data.count = 1;
+            }
+            work.data[i] = 65 + data.count - 1;
+          }
+          return this.queuePacket(work);
+        }
+      },
+      dataRecord,
+    );
+  }
+
+  start(): boolean {
+    var workQ: Packet? = null;
+
+    this.createIdler(IDLER, 0, null, TaskState.createRunning());
+    workQ = this.createPacket(null, WORKER, WORK_PACKET_KIND);
+    workQ = this.createPacket(workQ, WORKER, WORK_PACKET_KIND);
+
+    this.createWorker(WORKER, 1000, workQ, TaskState.createWaitingWithPacket());
+    workQ = this.createPacket(null, DEVICE_A, DEVICE_PACKET_KIND);
+    workQ = this.createPacket(workQ, DEVICE_A, DEVICE_PACKET_KIND);
+    workQ = this.createPacket(workQ, DEVICE_A, DEVICE_PACKET_KIND);
+
+    this.createHandler(HANDLER_A, 2000, workQ, TaskState.createWaitingWithPacket());
+    workQ = this.createPacket(null, DEVICE_B, DEVICE_PACKET_KIND);
+    workQ = this.createPacket(workQ, DEVICE_B, DEVICE_PACKET_KIND);
+    workQ = this.createPacket(workQ, DEVICE_B, DEVICE_PACKET_KIND);
+
+    this.createHandler(HANDLER_B, 3000, workQ, TaskState.createWaitingWithPacket());
+    this.createDevice(DEVICE_A, 4000, null, TaskState.createWaiting());
+    this.createDevice(DEVICE_B, 5000, null, TaskState.createWaiting());
+
+    this.schedule();
+
+    return this.#queuePacketCount == 23246 && this.#holdCount == 9297;
+  }
+
+  findTask(identity: i32): TaskControlBlock {
+    let t = this.#taskTable[identity];
+    if (t == null) {
+      throw new Error('findTask failed');
+    }
+    return t;
+  }
+
+  holdSelf(): TaskControlBlock? {
+    this.#holdCount = this.#holdCount + 1;
+    let currentTask = this.#currentTask as TaskControlBlock;
+    currentTask.taskHolding = true;
+    return currentTask.link;
+  }
+
+  queuePacket(packet: Packet): TaskControlBlock? {
+    let t = this.findTask(packet.identity);
+
+    this.#queuePacketCount = this.#queuePacketCount + 1;
+
+    packet.link = null;
+    packet.identity = this.#currentTaskIdentity;
+    return t.addInputAndCheckPriority(packet, this.#currentTask as TaskControlBlock);
+  }
+
+  release(identity: i32): TaskControlBlock? {
+    let t = this.findTask(identity);
+    let currentTask = this.#currentTask as TaskControlBlock;
+    t.taskHolding = false;
+    if (t.priority > currentTask.priority) {
+      return t;
+    } else {
+      return currentTask;
+    }
+  }
+
+  trace(id: i32): void {
+    this.#layout = this.#layout - 1;
+    if (0 >= this.#layout) {
+      console.log('');
+      this.#layout = 50;
+    }
+    console.log(id);
+  }
+
+  markWaiting(): TaskControlBlock? {
+    let currentTask = this.#currentTask as TaskControlBlock;
+    currentTask.taskWaiting = true;
+    return currentTask;
+  }
+
+  schedule(): void {
+    var currentTask = this.#taskList;
+    this.#currentTask = currentTask;
+    while (currentTask != null) {
+      if (currentTask.isTaskHoldingOrWaiting()) {
+        currentTask = currentTask.link;
+      } else {
+        this.#currentTaskIdentity = currentTask.identity;
+        if (TRACING) {
+          this.trace(this.#currentTaskIdentity);
+        }
+        currentTask = currentTask.runTask();
+      }
+      this.#currentTask = currentTask;
+    }
+  }
+}
+
+export final class Richards extends ResultBenchmark<boolean> {
+  benchmark(): boolean {
+    return new Scheduler().start();
+  }
+
+  verifyResult(result: boolean): boolean {
+    return result;
+  }
+}

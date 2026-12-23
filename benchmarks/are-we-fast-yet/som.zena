@@ -1,0 +1,555 @@
+/* This code is based on the SOM class library.
+ *
+ * Copyright (c) 2001-2016 see AUTHORS.md file
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the 'Software'), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED 'AS IS', WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+/**
+ * The collections and the random number generator that the benchmarks share.
+ * The benchmarks use these in place of the standard library's, so that every
+ * language runs the same algorithms.
+ *
+ * A slot that Java's version leaves `null` is a `WithDefault<E>` here: `null`
+ * for a reference type and zero for a primitive. `at` and the other methods
+ * that return `null` in Java return that empty value.
+ */
+
+import {WithDefault, defaultValue} from 'zena:core';
+import {div, max} from 'zena:math';
+
+let INITIAL_SIZE = 10;
+let INITIAL_CAPACITY = 16;
+
+export class Vector<E> {
+  var #storage: FixedArray<WithDefault<E>>?;
+  var #firstIdx = 0;
+  var #lastIdx = 0;
+
+  new(size: i32 = 0) : #storage = if (size == 0) null else emptySlots<E>(size);
+
+  static with<T>(elem: T): Vector<T> {
+    let v = new Vector<T>(1);
+    v.append(elem);
+    return v;
+  }
+
+  at(idx: i32): WithDefault<E> {
+    let storage = this.#storage;
+    if (storage == null || idx >= storage.length) {
+      return defaultValue<E>();
+    }
+    return storage[idx];
+  }
+
+  atPut(idx: i32, val: E): void {
+    var storage = this.#storage;
+    if (storage == null) {
+      storage = emptySlots<E>(max(idx + 1, INITIAL_SIZE));
+      this.#storage = storage;
+    } else if (idx >= storage.length) {
+      var newLength = storage.length;
+      while (newLength <= idx) {
+        newLength *= 2;
+      }
+      storage = copyOf<E>(storage, newLength);
+      this.#storage = storage;
+    }
+    storage[idx] = val;
+    if (this.#lastIdx < idx + 1) {
+      this.#lastIdx = idx + 1;
+    }
+  }
+
+  append(elem: E): void {
+    var storage = this.#storage;
+    if (storage == null) {
+      storage = emptySlots<E>(INITIAL_SIZE);
+      this.#storage = storage;
+    } else if (this.#lastIdx >= storage.length) {
+      // Need to expand capacity first
+      storage = copyOf<E>(storage, 2 * storage.length);
+      this.#storage = storage;
+    }
+
+    storage[this.#lastIdx] = elem;
+    this.#lastIdx += 1;
+  }
+
+  isEmpty(): boolean {
+    return this.#lastIdx == this.#firstIdx;
+  }
+
+  forEach(fn: (elem: E) => void): void {
+    let storage = this.#storage;
+    if (storage != null) {
+      for (var i = this.#firstIdx; i < this.#lastIdx; i += 1) {
+        fn(storage[i] as E);
+      }
+    }
+  }
+
+  hasSome(fn: (elem: E) => boolean): boolean {
+    let storage = this.#storage;
+    if (storage != null) {
+      for (var i = this.#firstIdx; i < this.#lastIdx; i += 1) {
+        if (fn(storage[i] as E)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  getOne(fn: (elem: E) => boolean): WithDefault<E> {
+    let storage = this.#storage;
+    if (storage != null) {
+      for (var i = this.#firstIdx; i < this.#lastIdx; i += 1) {
+        let e = storage[i];
+        if (fn(e as E)) {
+          return e;
+        }
+      }
+    }
+    return defaultValue<E>();
+  }
+
+  first(): WithDefault<E> {
+    let storage = this.#storage;
+    if (storage == null || this.isEmpty()) {
+      return defaultValue<E>();
+    }
+    return storage[this.#firstIdx];
+  }
+
+  removeFirst(): WithDefault<E> {
+    let storage = this.#storage;
+    if (storage == null || this.isEmpty()) {
+      return defaultValue<E>();
+    }
+    this.#firstIdx += 1;
+    return storage[this.#firstIdx - 1];
+  }
+
+  remove(obj: E): boolean {
+    if (this.#storage == null || this.isEmpty()) {
+      return false;
+    }
+
+    let newArray = emptySlots<E>(this.capacity());
+    var newLast = 0;
+    var found = false;
+
+    this.forEach((it) => {
+      if (it === obj) {
+        found = true;
+      } else {
+        newArray[newLast] = it;
+        newLast += 1;
+      }
+    });
+
+    this.#storage = newArray;
+    this.#lastIdx = newLast;
+    this.#firstIdx = 0;
+    return found;
+  }
+
+  removeAll(): void {
+    this.#firstIdx = 0;
+    this.#lastIdx = 0;
+    let storage = this.#storage;
+    if (storage != null) {
+      this.#storage = emptySlots<E>(storage.length);
+    }
+  }
+
+  size(): i32 {
+    return this.#lastIdx - this.#firstIdx;
+  }
+
+  capacity(): i32 {
+    let storage = this.#storage;
+    return if (storage == null) 0 else storage.length;
+  }
+
+  sort(c: (a: E, b: E) => i32): void {
+    if (this.size() > 0) {
+      this.#sort(this.#firstIdx, this.#lastIdx - 1, c);
+    }
+  }
+
+  #sort(i: i32, j: i32, c: (a: E, b: E) => i32): void {
+    let storage = this.#storage as FixedArray<WithDefault<E>>;
+    let n = j + 1 - i;
+    if (n <= 1) {
+      return;
+    }
+
+    var di = storage[i] as E;
+    var dj = storage[j] as E;
+
+    if (c(di, dj) > 0) {
+      swap<E>(storage, i, j);
+      let tt = di;
+      di = dj;
+      dj = tt;
+    }
+
+    if (n > 2) {
+      let ij = div(i + j, 2);
+      var dij = storage[ij] as E;
+
+      if (c(di, dij) <= 0) {
+        if (c(dij, dj) > 0) {
+          swap<E>(storage, j, ij);
+          dij = dj;
+        }
+      } else {
+        swap<E>(storage, i, ij);
+        dij = di;
+      }
+
+      if (n > 3) {
+        var k = i;
+        var l = j - 1;
+
+        while (true) {
+          while (k <= l && c(dij, storage[l] as E) <= 0) {
+            l -= 1;
+          }
+
+          k += 1;
+          while (k <= l && c(storage[k] as E, dij) <= 0) {
+            k += 1;
+          }
+
+          if (k > l) {
+            break;
+          }
+          swap<E>(storage, k, l);
+        }
+
+        this.#sort(i, l, c);
+        this.#sort(k, j, c);
+      }
+    }
+  }
+}
+
+function emptySlots<E>(size: i32): FixedArray<WithDefault<E>> {
+  return new FixedArray<WithDefault<E>>(size, defaultValue<E>());
+}
+
+function copyOf<E>(
+  original: FixedArray<WithDefault<E>>,
+  newLength: i32,
+): FixedArray<WithDefault<E>> {
+  let copy = emptySlots<E>(newLength);
+  for (let i in 0..original.length) {
+    copy[i] = original[i];
+  }
+  return copy;
+}
+
+function swap<E>(storage: FixedArray<WithDefault<E>>, i: i32, j: i32): void {
+  throw new NotImplemented();
+}
+
+/**
+ * Thrown by the parts of this library that no benchmark needs, and that are
+ * therefore not written.
+ */
+export class NotImplemented extends Error {
+  new() : super('not implemented');
+}
+
+export class Set<E> {
+  #items: Vector<E>;
+
+  new(size: i32 = INITIAL_SIZE) : #items = new Vector<E>(size);
+
+  size(): i32 {
+    return this.#items.size();
+  }
+
+  forEach(fn: (elem: E) => void): void {
+    this.#items.forEach(fn);
+  }
+
+  hasSome(fn: (elem: E) => boolean): boolean {
+    return this.#items.hasSome(fn);
+  }
+
+  getOne(fn: (elem: E) => boolean): WithDefault<E> {
+    return this.#items.getOne(fn);
+  }
+
+  add(obj: E): void {
+    if (!this.contains(obj)) {
+      this.#items.append(obj);
+    }
+  }
+
+  collect<T>(fn: (elem: E) => T): Vector<T> {
+    let coll = new Vector<T>();
+    this.forEach((e) => {
+      coll.append(fn(e));
+    });
+    return coll;
+  }
+
+  contains(obj: E): boolean {
+    return this.hasSome((e) => e == obj);
+  }
+
+  removeAll(): void {
+    this.#items.removeAll();
+  }
+}
+
+export final class IdentitySet<E> extends Set<E> {
+  new(size: i32 = INITIAL_SIZE) : super(size);
+
+  contains(obj: E): boolean {
+    return this.hasSome((e) => e === obj);
+  }
+}
+
+export interface CustomHash {
+  customHash(): i32;
+}
+
+class Entry<K, V> {
+  hash: i32;
+  key: K;
+  var value: V;
+  var next: Entry<K, V>?;
+
+  new(this.hash, this.key, this.value, this.next);
+
+  match(hash: i32, key: K): boolean {
+    return this.hash == hash && key == this.key;
+  }
+}
+
+final class IdEntry<K, V> extends Entry<K, V> {
+  new(hash: i32, key: K, value: V, next: Entry<K, V>?) : super(hash, key, value, next);
+
+  match(hash: i32, key: K): boolean {
+    return this.hash == hash && this.key === key;
+  }
+}
+
+export class Dictionary<K extends CustomHash, V> {
+  var #buckets: FixedArray<Entry<K, V>?>;
+  var #size = 0;
+
+  new(size: i32 = INITIAL_CAPACITY) : #buckets = new FixedArray<Entry<K, V>?>(size, null);
+
+  size(): i32 {
+    return this.#size;
+  }
+
+  isEmpty(): boolean {
+    return this.#size == 0;
+  }
+
+  at(key: K): WithDefault<V> {
+    let hash = hashOf(key);
+    var e = this.#getBucket(hash);
+
+    while (e != null) {
+      if (e.match(hash, key)) {
+        return e.value;
+      }
+      e = e.next;
+    }
+    return defaultValue<V>();
+  }
+
+  containsKey(key: K): boolean {
+    let hash = hashOf(key);
+    var e = this.#getBucket(hash);
+
+    while (e != null) {
+      if (e.match(hash, key)) {
+        return true;
+      }
+      e = e.next;
+    }
+    return false;
+  }
+
+  atPut(key: K, value: V): void {
+    let hash = hashOf(key);
+    let i = this.#getBucketIdx(hash);
+
+    let current = this.#buckets[i];
+
+    if (current == null) {
+      this.#buckets[i] = this.newEntry(key, value, hash);
+      this.#size += 1;
+    } else {
+      this.#insertBucketEntry(key, value, hash, current);
+    }
+
+    if (this.#size > this.#buckets.length) {
+      this.#resize();
+    }
+  }
+
+  newEntry(key: K, value: V, hash: i32): Entry<K, V> {
+    return new Entry<K, V>(hash, key, value, null);
+  }
+
+  removeAll(): void {
+    this.#buckets = new FixedArray<Entry<K, V>?>(this.#buckets.length, null);
+    this.#size = 0;
+  }
+
+  getKeys(): Vector<K> {
+    let keys = new Vector<K>(this.#size);
+    for (let bucket in this.#buckets) {
+      var current = bucket;
+      while (current != null) {
+        keys.append(current.key);
+        current = current.next;
+      }
+    }
+    return keys;
+  }
+
+  getValues(): Vector<V> {
+    let values = new Vector<V>(this.#size);
+    for (let bucket in this.#buckets) {
+      var current = bucket;
+      while (current != null) {
+        values.append(current.value);
+        current = current.next;
+      }
+    }
+    return values;
+  }
+
+  #getBucketIdx(hash: i32): i32 {
+    return (this.#buckets.length - 1) & hash;
+  }
+
+  #getBucket(hash: i32): Entry<K, V>? {
+    return this.#buckets[this.#getBucketIdx(hash)];
+  }
+
+  #insertBucketEntry(key: K, value: V, hash: i32, head: Entry<K, V>): void {
+    var current = head;
+
+    while (true) {
+      if (current.match(hash, key)) {
+        current.value = value;
+        return;
+      }
+      let next = current.next;
+      if (next == null) {
+        this.#size += 1;
+        current.next = this.newEntry(key, value, hash);
+        return;
+      }
+      current = next;
+    }
+  }
+
+  #resize(): void {
+    let oldStorage = this.#buckets;
+    this.#buckets = new FixedArray<Entry<K, V>?>(oldStorage.length * 2, null);
+    this.#transferEntries(oldStorage);
+  }
+
+  #transferEntries(oldStorage: FixedArray<Entry<K, V>?>): void {
+    for (let i in 0..oldStorage.length) {
+      let current = oldStorage[i];
+      if (current != null) {
+        oldStorage[i] = null;
+
+        if (current.next == null) {
+          this.#buckets[current.hash & (this.#buckets.length - 1)] = current;
+        } else {
+          this.#splitBucket(oldStorage, i, current);
+        }
+      }
+    }
+  }
+
+  #splitBucket(oldStorage: FixedArray<Entry<K, V>?>, i: i32, head: Entry<K, V>): void {
+    var loHead: Entry<K, V>? = null;
+    var loTail: Entry<K, V>? = null;
+    var hiHead: Entry<K, V>? = null;
+    var hiTail: Entry<K, V>? = null;
+    var current: Entry<K, V>? = head;
+
+    while (current != null) {
+      if ((current.hash & oldStorage.length) == 0) {
+        if (loTail == null) {
+          loHead = current;
+        } else {
+          loTail.next = current;
+        }
+        loTail = current;
+      } else {
+        if (hiTail == null) {
+          hiHead = current;
+        } else {
+          hiTail.next = current;
+        }
+        hiTail = current;
+      }
+      current = current.next;
+    }
+
+    if (loTail != null) {
+      loTail.next = null;
+      this.#buckets[i] = loHead;
+    }
+    if (hiTail != null) {
+      hiTail.next = null;
+      this.#buckets[i + oldStorage.length] = hiHead;
+    }
+  }
+}
+
+function hashOf<K extends CustomHash>(key: K): i32 {
+  let hash = key.customHash();
+  return hash ^ (hash >>> 16);
+}
+
+export class IdentityDictionary<K extends CustomHash, V> extends Dictionary<K, V> {
+  new(size: i32 = INITIAL_CAPACITY) : super(size);
+
+  newEntry(key: K, value: V, hash: i32): Entry<K, V> {
+    return new IdEntry<K, V>(hash, key, value, null);
+  }
+}
+
+export class Random {
+  var #seed = 74755;
+
+  next(): i32 {
+    this.#seed = ((this.#seed * 1309) + 13849) & 65535;
+    return this.#seed;
+  }
+}

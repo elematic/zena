@@ -1,0 +1,168 @@
+import {equal, isFalse, isNull, isTrue, same, throws} from 'zena:assert';
+import {suite, test} from 'zena:test';
+
+import {
+  CustomHash,
+  Dictionary,
+  IdentityDictionary,
+  IdentitySet,
+  Random,
+  Set,
+  Vector,
+} from '../som.zena';
+
+class Key implements CustomHash {
+  hash: i32;
+  new(this.hash);
+
+  customHash(): i32 {
+    return this.hash;
+  }
+}
+
+export let tests = suite('som', () => {
+  test('Random gives the sequence every port gives', () => {
+    let random = new Random();
+    let expected = [22896, 34761, 34014, 39231, 52540, 41445, 1546, 5947, 65224];
+    for (let value in expected) {
+      equal(random.next(), value);
+    }
+  });
+
+  test('Vector appends, grows and reads', () => {
+    let v = new Vector<i32>();
+    isTrue(v.isEmpty());
+    for (let i in 0..25) {
+      v.append(i * 2);
+    }
+    equal(v.size(), 25);
+    equal(v.capacity(), 40);
+    equal(v.at(24), 48);
+    equal(v.at(100), 0);
+    equal(v.first(), 0);
+    equal(v.removeFirst(), 0);
+    equal(v.removeFirst(), 2);
+    equal(v.size(), 23);
+
+    var sum = 0;
+    v.forEach((e) => {
+      sum += e;
+    });
+    equal(sum, 598);
+    isTrue(v.hasSome((e) => e == 48));
+    isFalse(v.hasSome((e) => e == 2));
+    equal(v.getOne((e) => e > 10), 12);
+  });
+
+  test('Vector of references is empty as null', () => {
+    let v = new Vector<Key>();
+    isNull(v.at(3));
+    isNull(v.first());
+    isNull(v.removeFirst());
+    let a = new Key(1);
+    let b = new Key(2);
+    v.atPut(12, a);
+    equal(v.size(), 13);
+    equal(v.capacity(), 13);
+    same(v.at(12), a);
+    isNull(v.at(11));
+    v.atPut(30, b);
+    equal(v.capacity(), 52);
+    same(v.at(30), b);
+    same(v.at(12), a);
+  });
+
+  test('Vector removes by identity', () => {
+    let a = new Key(1);
+    let b = new Key(1);
+    let c = new Key(3);
+    let v = Vector.with(a);
+    v.append(b);
+    v.append(c);
+    isTrue(v.remove(b));
+    isFalse(v.remove(b));
+    equal(v.size(), 2);
+    same(v.at(0), a);
+    same(v.at(1), c);
+    v.removeAll();
+    isTrue(v.isEmpty());
+    isNull(v.at(0));
+  });
+
+  // Every port leaves `swap` unwritten: DeltaBlue, the one caller of `sort`,
+  // only sorts vectors that are already in order.
+  test('Vector sorts what is in order, and cannot swap', () => {
+    let v = new Vector<i32>();
+    for (let i in 0..200) {
+      v.append(i);
+    }
+    v.sort((a, b) => a - b);
+    equal(v.at(0), 0);
+    equal(v.at(199), 199);
+
+    let unordered = new Vector<i32>();
+    unordered.append(2);
+    unordered.append(1);
+    throws(() => {
+      unordered.sort((a, b) => a - b);
+    });
+  });
+
+  test('Set keeps one of each value', () => {
+    let set = new Set<i32>();
+    set.add(3);
+    set.add(4);
+    set.add(3);
+    equal(set.size(), 2);
+    isTrue(set.contains(4));
+    isFalse(set.contains(5));
+    let doubled = set.collect((e) => e * 2);
+    equal(doubled.at(1), 8);
+  });
+
+  test('IdentitySet compares references', () => {
+    let a = new Key(1);
+    let b = new Key(1);
+    let set = new IdentitySet<Key>();
+    set.add(a);
+    set.add(a);
+    set.add(b);
+    equal(set.size(), 2);
+    isTrue(set.contains(b));
+    isFalse(set.contains(new Key(1)));
+  });
+
+  test('Dictionary stores, replaces and resizes', () => {
+    let dictionary = new Dictionary<Key, i32>();
+    let keys = new Vector<Key>();
+    for (let i in 0..100) {
+      let key = new Key(i * 7);
+      keys.append(key);
+      dictionary.atPut(key, i);
+    }
+    equal(dictionary.size(), 100);
+    for (let i in 0..100) {
+      equal(dictionary.at(keys.at(i) as Key), i);
+    }
+    dictionary.atPut(keys.at(5) as Key, -5);
+    equal(dictionary.at(keys.at(5) as Key), -5);
+    equal(dictionary.size(), 100);
+    isFalse(dictionary.containsKey(new Key(7)));
+    equal(dictionary.at(new Key(7)), 0);
+    equal(dictionary.getKeys().size(), 100);
+    equal(dictionary.getValues().size(), 100);
+    dictionary.removeAll();
+    isTrue(dictionary.isEmpty());
+  });
+
+  test('IdentityDictionary holds references', () => {
+    let dictionary = new IdentityDictionary<Key, Key>();
+    let a = new Key(1);
+    let b = new Key(1);
+    dictionary.atPut(a, b);
+    same(dictionary.at(a), b);
+    isNull(dictionary.at(b));
+    isTrue(dictionary.containsKey(a));
+    isFalse(dictionary.containsKey(b));
+  });
+});

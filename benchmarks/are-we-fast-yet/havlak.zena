@@ -1,0 +1,737 @@
+// Adapted based on SOM and Java benchmark.
+// Copyright 2011 Google Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+import {max} from 'zena:math';
+
+import {Benchmark} from './benchmark.zena';
+import {CustomHash, IdentityDictionary, IdentitySet, Set, Vector} from './som.zena';
+
+/**
+ * A simple class simulating the concept of Basic Blocks
+ *
+ * BasicBlock only maintains a vector of in-edges and
+ * a vector of out-edges.
+ *
+ * @author rhundt
+ */
+final class BasicBlock implements CustomHash {
+  inEdges = new Vector<BasicBlock>(2);
+  outEdges = new Vector<BasicBlock>(2);
+  #name: i32;
+
+  new(this.#name);
+
+  getNumPred(): i32 {
+    return this.inEdges.size();
+  }
+
+  addOutEdge(to: BasicBlock): void {
+    this.outEdges.append(to);
+  }
+
+  addInEdge(from: BasicBlock): void {
+    this.inEdges.append(from);
+  }
+
+  customHash(): i32 {
+    return this.#name;
+  }
+}
+
+/**
+ * A simple class simulating the concept of Edges
+ * between Basic Blocks.
+ *
+ * @author rhundt
+ */
+final class BasicBlockEdge {
+  #from: BasicBlock;
+  #to: BasicBlock;
+
+  new(cfg: ControlFlowGraph, fromName: i32, toName: i32)
+    : #from = cfg.createNode(fromName),
+      #to = cfg.createNode(toName)
+  {
+    this.#from.addOutEdge(this.#to);
+    this.#to.addInEdge(this.#from);
+
+    cfg.addEdge(this);
+  }
+}
+
+/**
+ * A simple class simulating the concept of
+ * a control flow graph.
+ *
+ * CFG maintains a list of nodes, plus a start node.
+ * That's it.
+ *
+ * @author rhundt
+ */
+final class ControlFlowGraph {
+  #basicBlockMap = new Vector<BasicBlock>();
+  var #startNode: BasicBlock? = null;
+  #edgeList = new Vector<BasicBlockEdge>();
+
+  createNode(name: i32): BasicBlock {
+    let existing = this.#basicBlockMap.at(name);
+    let node = if (existing != null) {
+      existing
+    } else {
+      let created = new BasicBlock(name);
+      this.#basicBlockMap.atPut(name, created);
+      created
+    };
+
+    if (this.getNumNodes() == 1) {
+      this.#startNode = node;
+    }
+    return node;
+  }
+
+  addEdge(edge: BasicBlockEdge): void {
+    this.#edgeList.append(edge);
+  }
+
+  getNumNodes(): i32 {
+    return this.#basicBlockMap.size();
+  }
+
+  getStartBasicBlock(): BasicBlock? {
+    return this.#startNode;
+  }
+
+  getBasicBlocks(): Vector<BasicBlock> {
+    return this.#basicBlockMap;
+  }
+}
+
+/**
+ * class SimpleLoop
+ *
+ * Basic representation of loops, a loop has an entry point,
+ * one or more exit edges, a set of basic blocks, and potentially
+ * an outer loop - a "parent" loop.
+ *
+ * Furthermore, it can have any set of properties, e.g.,
+ * it can be an irreducible loop, have control flow, be
+ * a candidate for transformations, and what not.
+ */
+final class SimpleLoop {
+  #basicBlocks = new IdentitySet<BasicBlock>();
+  children = new IdentitySet<SimpleLoop>();
+  var(#parent) parent: SimpleLoop? = null;
+  header: BasicBlock?;
+  isReducible: boolean;
+  var(#isRoot) isRoot: boolean = false;
+  var(#nestingLevel) nestingLevel: i32 = 0;
+  var counter = 0;
+  var depthLevel = 0;
+
+  new(bb: BasicBlock?, this.isReducible) : header = bb {
+    if (bb != null) {
+      this.#basicBlocks.add(bb);
+    }
+  }
+
+  addNode(bb: BasicBlock): void {
+    this.#basicBlocks.add(bb);
+  }
+
+  #addChildLoop(loop: SimpleLoop): void {
+    this.children.add(loop);
+  }
+
+  setParent(parent: SimpleLoop): void {
+    this.#parent = parent;
+    parent.#addChildLoop(this);
+  }
+
+  setIsRoot(): void {
+    this.#isRoot = true;
+  }
+
+  setNestingLevel(level: i32): void {
+    this.#nestingLevel = level;
+    if (level == 0) {
+      this.setIsRoot();
+    }
+  }
+}
+
+/**
+ * LoopStructureGraph
+ *
+ * Maintain loop structure for a given CFG.
+ *
+ * Two values are maintained for this loop graph, depth, and nesting level.
+ * For example:
+ *
+ * loop        nesting level    depth
+ *----------------------------------------
+ * loop-0      2                0
+ *   loop-1    1                1
+ *   loop-3    1                1
+ *     loop-2  0                2
+ *
+ * @author rhundt
+ */
+final class LoopStructureGraph {
+  #root = new SimpleLoop(null, true);
+  #loops = new Vector<SimpleLoop>();
+  var #loopCounter = 0;
+
+  new() {
+    this.#root.setNestingLevel(0);
+    this.#root.counter = this.#loopCounter;
+    this.#loopCounter += 1;
+    this.#loops.append(this.#root);
+  }
+
+  createNewLoop(bb: BasicBlock, isReducible: boolean): SimpleLoop {
+    let loop = new SimpleLoop(bb, isReducible);
+    loop.counter = this.#loopCounter;
+    this.#loopCounter += 1;
+    this.#loops.append(loop);
+    return loop;
+  }
+
+  calculateNestingLevel(): void {
+    // link up all 1st level loops to artificial root node.
+    this.#loops.forEach((liter) => {
+      if (!liter.isRoot) {
+        if (liter.parent == null) {
+          liter.setParent(this.#root);
+        }
+      }
+    });
+
+    // recursively traverse the tree and assign levels.
+    this.#calculateNestingLevelRec(this.#root, 0);
+  }
+
+  #calculateNestingLevelRec(loop: SimpleLoop, depth: i32): void {
+    loop.depthLevel = depth;
+    loop.children.forEach((liter) => {
+      this.#calculateNestingLevelRec(liter, depth + 1);
+
+      loop.setNestingLevel(max(loop.nestingLevel, 1 + liter.nestingLevel));
+    });
+  }
+
+  getNumLoops(): i32 {
+    return this.#loops.size();
+  }
+}
+
+/**
+ * class UnionFindNode
+ *
+ * The algorithm uses the Union/Find algorithm to collapse
+ * complete loops into a single node. These nodes and the
+ * corresponding functionality are implemented with this class
+ */
+final class UnionFindNode {
+  var #parent: UnionFindNode? = null;
+  var bb: BasicBlock? = null;
+  var loop: SimpleLoop? = null;
+  var dfsNumber = 0;
+
+  // Initialize this node.
+  //
+  initNode(bb: BasicBlock, dfsNumber: i32): void {
+    this.#parent = this;
+    this.bb = bb;
+    this.dfsNumber = dfsNumber;
+    this.loop = null;
+  }
+
+  // Union/Find Algorithm - The find routine.
+  //
+  // Implemented with Path Compression (inner loops are only
+  // visited and collapsed once, however, deep nests would still
+  // result in significant traversals).
+  //
+  findSet(): UnionFindNode {
+    let nodeList = new Vector<UnionFindNode>();
+
+    var node = this;
+    while (node !== node.#parent) {
+      let parent = node.#parent as UnionFindNode;
+      if (parent !== parent.#parent) {
+        nodeList.append(node);
+      }
+      node = parent;
+    }
+
+    // Path Compression, all nodes' parents point to the 1st level parent.
+    nodeList.forEach((iter) => {
+      iter.union(this.#parent as UnionFindNode);
+    });
+    return node;
+  }
+
+  // Union/Find Algorithm - The union routine.
+  //
+  // Trivial. Assigning parent pointer is enough,
+  // we rely on path compression.
+  //
+  union(basicBlock: UnionFindNode): void {
+    this.#parent = basicBlock;
+  }
+}
+
+/**
+ * enum BasicBlockClass
+ *
+ * Basic Blocks and Loops are being classified as regular, irreducible,
+ * and so on. This enum contains a symbolic name for all these classifications
+ */
+enum BasicBlockClass {
+  BbTop, // uninitialized
+  BbNonHeader, // a regular BB
+  BbReducible, // reducible loop
+  BbSelf, // single BB loop
+  BbIrreducible, // irreducible loop
+  BbDead, // a dead BB
+  BbLast, // Sentinel
+}
+
+// Marker for uninitialized nodes.
+let UNVISITED = 2147483647;
+
+// Safeguard against pathological algorithm behavior.
+let MAXNONBACKPREDS = 32 * 1024;
+
+/**
+ * The Havlak loop finding algorithm.
+ *
+ * This class encapsulates the complete finder algorithm
+ *
+ * @author rhundt
+ */
+final class HavlakLoopFinder {
+  #cfg: ControlFlowGraph; // Control Flow Graph
+  #lsg: LoopStructureGraph; // Loop Structure Graph
+
+  #nonBackPreds = new Vector<Set<i32>>();
+  #backPreds = new Vector<Vector<i32>>();
+  #number = new IdentityDictionary<BasicBlock, i32>();
+  var #maxSize = 0;
+  var #header: FixedArray<i32> = [];
+  var #type: FixedArray<BasicBlockClass> = [];
+  var #last: FixedArray<i32> = [];
+  var #nodes: FixedArray<UnionFindNode?> = [];
+
+  new(this.#cfg, this.#lsg);
+
+  //
+  // IsAncestor
+  //
+  // As described in the paper, determine whether a node 'w' is a
+  // "true" ancestor for node 'v'.
+  //
+  // Dominance can be tested quickly using a pre-order trick
+  // for depth-first spanning trees. This is why DFS is the first
+  // thing we run below.
+  //
+  #isAncestor(w: i32, v: i32): boolean {
+    return w <= v && v <= this.#last[w];
+  }
+
+  //
+  // DFS - Depth-First-Search
+  //
+  // DESCRIPTION:
+  // Simple depth first traversal along out edges with node numbering.
+  //
+  #doDFS(currentNode: BasicBlock, current: i32): i32 {
+    (this.#nodes[current] as UnionFindNode).initNode(currentNode, current);
+    this.#number.atPut(currentNode, current);
+
+    var lastId = current;
+    let outerBlocks = currentNode.outEdges;
+
+    for (var i = 0; i < outerBlocks.size(); i += 1) {
+      let target = outerBlocks.at(i) as BasicBlock;
+      if (this.#number.at(target) == UNVISITED) {
+        lastId = this.#doDFS(target, lastId + 1);
+      }
+    }
+
+    this.#last[current] = lastId;
+    return lastId;
+  }
+
+  #initAllNodes(): void {
+    // Step a:
+    //   - initialize all nodes as unvisited.
+    //   - depth-first traversal and numbering.
+    //   - unreached BB's are marked as dead.
+    //
+    this.#cfg.getBasicBlocks().forEach((bb) => {
+      this.#number.atPut(bb, UNVISITED);
+    });
+
+    this.#doDFS(this.#cfg.getStartBasicBlock() as BasicBlock, 0);
+  }
+
+  #identifyEdges(size: i32): void {
+    // Step b:
+    //   - iterate over all nodes.
+    //
+    //   A backedge comes from a descendant in the DFS tree, and non-backedges
+    //   from non-descendants (following Tarjan).
+    //
+    //   - check incoming edges 'v' and add them to either
+    //     - the list of backedges (backPreds) or
+    //     - the list of non-backedges (nonBackPreds)
+    //
+    for (let w in 0..size) {
+      this.#header[w] = 0;
+      this.#type[w] = BasicBlockClass.BbNonHeader;
+
+      let nodeW = (this.#nodes[w] as UnionFindNode).bb;
+      if (nodeW == null) {
+        this.#type[w] = BasicBlockClass.BbDead;
+      } else {
+        this.#processEdges(nodeW, w);
+      }
+    }
+  }
+
+  #processEdges(nodeW: BasicBlock, w: i32): void {
+    if (nodeW.getNumPred() > 0) {
+      nodeW.inEdges.forEach((nodeV) => {
+        let v = this.#number.at(nodeV);
+        if (v != UNVISITED) {
+          if (this.#isAncestor(w, v)) {
+            (this.#backPreds.at(w) as Vector<i32>).append(v);
+          } else {
+            (this.#nonBackPreds.at(w) as Set<i32>).add(v);
+          }
+        }
+      });
+    }
+  }
+
+  //
+  // findLoops
+  //
+  // Find loops and build loop forest using Havlak's algorithm, which
+  // is derived from Tarjan. Variable names and step numbering has
+  // been chosen to be identical to the nomenclature in Havlak's
+  // paper (which, in turn, is similar to the one used by Tarjan).
+  //
+  findLoops(): void {
+    if (this.#cfg.getStartBasicBlock() == null) {
+      return;
+    }
+
+    let size = this.#cfg.getNumNodes();
+
+    this.#nonBackPreds.removeAll();
+    this.#backPreds.removeAll();
+    this.#number.removeAll();
+    if (size > this.#maxSize) {
+      this.#header = new FixedArray<i32>(size, 0);
+      this.#type = new FixedArray<BasicBlockClass>(size, BasicBlockClass.BbTop);
+      this.#last = new FixedArray<i32>(size, 0);
+      this.#nodes = new FixedArray<UnionFindNode?>(size, null);
+      this.#maxSize = size;
+    }
+
+    for (let i in 0..size) {
+      this.#nonBackPreds.append(new Set<i32>());
+      this.#backPreds.append(new Vector<i32>());
+      this.#nodes[i] = new UnionFindNode();
+    }
+
+    this.#initAllNodes();
+    this.#identifyEdges(size);
+
+    // Start node is root of all other loops.
+    this.#header[0] = 0;
+
+    // Step c:
+    //
+    // The outer loop, unchanged from Tarjan. It does nothing except
+    // for those nodes which are the destinations of backedges.
+    // For a header node w, we chase backward from the sources of the
+    // backedges adding nodes to the set P, representing the body of
+    // the loop headed by w.
+    //
+    // By running through the nodes in reverse of the DFST preorder,
+    // we ensure that inner loop headers will be processed before the
+    // headers for surrounding loops.
+    //
+    for (var w = size - 1; w >= 0; w -= 1) {
+      // this is 'P' in Havlak's paper
+      let nodePool = new Vector<UnionFindNode>();
+
+      let nodeW = (this.#nodes[w] as UnionFindNode).bb;
+      if (nodeW != null) {
+        this.#stepD(w, nodePool);
+
+        // Copy nodePool to workList.
+        //
+        let workList = new Vector<UnionFindNode>();
+        nodePool.forEach((niter) => {
+          workList.append(niter);
+        });
+
+        if (nodePool.size() != 0) {
+          this.#type[w] = BasicBlockClass.BbReducible;
+        }
+
+        // work the list...
+        //
+        while (!workList.isEmpty()) {
+          let x = workList.removeFirst() as UnionFindNode;
+
+          // Step e:
+          //
+          // Step e represents the main difference from Tarjan's method.
+          // Chasing upwards from the sources of a node w's backedges. If
+          // there is a node y' that is not a descendant of w, w is marked
+          // the header of an irreducible loop, there is another entry
+          // into this loop that avoids w.
+          //
+
+          // The algorithm has degenerated. Break and
+          // return in this case.
+          //
+          let nonBackSize = (this.#nonBackPreds.at(x.dfsNumber) as Set<i32>).size();
+          if (nonBackSize > MAXNONBACKPREDS) {
+            return;
+          }
+          this.#stepEProcessNonBackPreds(w, nodePool, workList, x);
+        }
+
+        // Collapse/Unionize nodes in a SCC to a single node
+        // For every SCC found, create a loop descriptor and link it in.
+        //
+        if (nodePool.size() > 0 || this.#type[w] == BasicBlockClass.BbSelf) {
+          let loop =
+            this.#lsg.createNewLoop(nodeW, this.#type[w] != BasicBlockClass.BbIrreducible);
+          this.#setLoopAttributes(w, nodePool, loop);
+        }
+      }
+    } // Step c
+  } // findLoops
+
+  #stepEProcessNonBackPreds(
+    w: i32,
+    nodePool: Vector<UnionFindNode>,
+    workList: Vector<UnionFindNode>,
+    x: UnionFindNode,
+  ): void {
+    (this.#nonBackPreds.at(x.dfsNumber) as Set<i32>).forEach((iter) => {
+      let y = this.#nodes[iter] as UnionFindNode;
+      let ydash = y.findSet();
+
+      if (!this.#isAncestor(w, ydash.dfsNumber)) {
+        this.#type[w] = BasicBlockClass.BbIrreducible;
+        (this.#nonBackPreds.at(w) as Set<i32>).add(ydash.dfsNumber);
+      } else if (ydash.dfsNumber != w) {
+        if (!nodePool.hasSome((e) => e === ydash)) {
+          workList.append(ydash);
+          nodePool.append(ydash);
+        }
+      }
+    });
+  }
+
+  #setLoopAttributes(w: i32, nodePool: Vector<UnionFindNode>, loop: SimpleLoop): void {
+    // At this point, one can set attributes to the loop, such as:
+    //
+    // the bottom node:
+    //    iter  = backPreds[w].begin();
+    //    loop bottom is: nodes[iter].node);
+    //
+    // the number of backedges:
+    //    backPreds[w].size()
+    //
+    // whether this loop is reducible:
+    //    type[w] != BasicBlockClass.BB_IRREDUCIBLE
+    //
+    let nodeW = this.#nodes[w] as UnionFindNode;
+    nodeW.loop = loop;
+
+    nodePool.forEach((node) => {
+      // Add nodes to loop descriptor.
+      this.#header[node.dfsNumber] = w;
+      node.union(nodeW);
+
+      // Nested loops are not added, but linked together.
+      let nodeLoop = node.loop;
+      if (nodeLoop != null) {
+        nodeLoop.setParent(loop);
+      } else {
+        loop.addNode(node.bb as BasicBlock);
+      }
+    });
+  }
+
+  #stepD(w: i32, nodePool: Vector<UnionFindNode>): void {
+    (this.#backPreds.at(w) as Vector<i32>).forEach((v) => {
+      if (v != w) {
+        nodePool.append((this.#nodes[v] as UnionFindNode).findSet());
+      } else {
+        this.#type[w] = BasicBlockClass.BbSelf;
+      }
+    });
+  }
+}
+
+final class LoopTesterApp {
+  #cfg = new ControlFlowGraph();
+  #lsg = new LoopStructureGraph();
+
+  new() {
+    this.#cfg.createNode(0);
+  }
+
+  // Create 4 basic blocks, corresponding to and if/then/else clause
+  // with a CFG that looks like a diamond
+  #buildDiamond(start: i32): i32 {
+    let bb0 = start;
+    new BasicBlockEdge(this.#cfg, bb0, bb0 + 1);
+    new BasicBlockEdge(this.#cfg, bb0, bb0 + 2);
+    new BasicBlockEdge(this.#cfg, bb0 + 1, bb0 + 3);
+    new BasicBlockEdge(this.#cfg, bb0 + 2, bb0 + 3);
+
+    return bb0 + 3;
+  }
+
+  // Connect two existing nodes
+  #buildConnect(start: i32, end: i32): void {
+    new BasicBlockEdge(this.#cfg, start, end);
+  }
+
+  // Form a straight connected sequence of n basic blocks
+  #buildStraight(start: i32, n: i32): i32 {
+    for (let i in 0..n) {
+      this.#buildConnect(start + i, start + i + 1);
+    }
+    return start + n;
+  }
+
+  // Construct a simple loop with two diamonds in it
+  #buildBaseLoop(from: i32): i32 {
+    let header = this.#buildStraight(from, 1);
+    let diamond1 = this.#buildDiamond(header);
+    let d11 = this.#buildStraight(diamond1, 1);
+    let diamond2 = this.#buildDiamond(d11);
+    var footer = this.#buildStraight(diamond2, 1);
+    this.#buildConnect(diamond2, d11);
+    this.#buildConnect(diamond1, header);
+
+    this.#buildConnect(footer, from);
+    footer = this.#buildStraight(footer, 1);
+    return footer;
+  }
+
+  /** The number of loops found and the number of basic blocks. */
+  main(
+    numDummyLoops: i32,
+    findLoopIterations: i32,
+    parLoops: i32,
+    pparLoops: i32,
+    ppparLoops: i32,
+  ): inline (i32, i32) {
+    this.#constructSimpleCFG();
+    this.#addDummyLoops(numDummyLoops);
+    this.#constructCFG(parLoops, pparLoops, ppparLoops);
+
+    // Performing Loop Recognition, 1 Iteration, then findLoopIteration
+    this.#findLoops(this.#lsg);
+    for (let i in 0..findLoopIterations) {
+      this.#findLoops(new LoopStructureGraph());
+    }
+
+    this.#lsg.calculateNestingLevel();
+    return (this.#lsg.getNumLoops(), this.#cfg.getNumNodes());
+  }
+
+  #constructCFG(parLoops: i32, pparLoops: i32, ppparLoops: i32): void {
+    var n = 2;
+
+    for (let parlooptrees in 0..parLoops) {
+      this.#cfg.createNode(n + 1);
+      this.#buildConnect(2, n + 1);
+      n += 1;
+
+      for (let i in 0..pparLoops) {
+        let top = n;
+        n = this.#buildStraight(n, 1);
+        for (let j in 0..ppparLoops) {
+          n = this.#buildBaseLoop(n);
+        }
+        let bottom = this.#buildStraight(n, 1);
+        this.#buildConnect(n, top);
+        n = bottom;
+      }
+      this.#buildConnect(n, 1);
+    }
+  }
+
+  #addDummyLoops(numDummyLoops: i32): void {
+    for (let dummyloop in 0..numDummyLoops) {
+      this.#findLoops(this.#lsg);
+    }
+  }
+
+  #findLoops(loopStructure: LoopStructureGraph): void {
+    let finder = new HavlakLoopFinder(this.#cfg, loopStructure);
+    finder.findLoops();
+  }
+
+  #constructSimpleCFG(): void {
+    this.#cfg.createNode(0);
+    this.#buildBaseLoop(0);
+    this.#cfg.createNode(1);
+    new BasicBlockEdge(this.#cfg, 0, 2);
+  }
+}
+
+export final class Havlak extends Benchmark {
+  innerBenchmarkLoop(innerIterations: i32): boolean {
+    let (numLoops, numNodes) = new LoopTesterApp().main(innerIterations, 50, 10 /* was 100 */, 10, 5);
+    return this.verifyResult(numLoops, numNodes, innerIterations);
+  }
+
+  verifyResult(numLoops: i32, numNodes: i32, innerIterations: i32): boolean {
+    if (innerIterations == 15000) {
+      return numLoops == 46602 && numNodes == 5213;
+    }
+    if (innerIterations == 1500) {
+      return numLoops == 6102 && numNodes == 5213;
+    }
+    if (innerIterations == 150) {
+      return numLoops == 2052 && numNodes == 5213;
+    }
+    if (innerIterations == 15) {
+      return numLoops == 1647 && numNodes == 5213;
+    }
+    if (innerIterations == 1) {
+      return numLoops == 1605 && numNodes == 5213;
+    }
+
+    console.log(`No verification result for ${innerIterations} found`);
+    console.log(`Result is: ${numLoops}, ${numNodes}`);
+    return false;
+  }
+}

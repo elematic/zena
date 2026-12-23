@@ -1,0 +1,89 @@
+/* This code is based on the SOM class library.
+ *
+ * Copyright (c) 2001-2016 see AUTHORS.md file
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the 'Software'), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED 'AS IS', WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+import {ResultBenchmark} from './benchmark.zena';
+
+export final class Queens extends ResultBenchmark<boolean> {
+  var #freeMaxs: FixedArray<boolean> = [];
+  var #freeRows: FixedArray<boolean> = [];
+  var #freeMins: FixedArray<boolean> = [];
+  var #queenRows: FixedArray<i32> = [];
+  var #count = 0;
+  var #checksum = 0;
+
+  benchmark(): boolean {
+    this.#count = 0;
+    this.#checksum = 0;
+    var result = true;
+    for (let i in 0..10) {
+      result = result && this.#queens();
+    }
+    return result;
+  }
+
+  #queens(): boolean {
+    this.#freeRows = new FixedArray<boolean>(8, true);
+    this.#freeMaxs = new FixedArray<boolean>(16, true);
+    this.#freeMins = new FixedArray<boolean>(16, true);
+    this.#queenRows = new FixedArray<i32>(8, -1);
+
+    let result = this.#placeQueen(0);
+    this.#checksum =
+      ((((this.#checksum * 31) + this.#queenRows[0]) * 31) + this.#queenRows[7]) & 65535;
+    return result;
+  }
+
+  #placeQueen(c: i32): boolean {
+    this.#count += 1;
+    for (let r in 0..8) {
+      if (this.#getRowColumn(r, c)) {
+        this.#queenRows[r] = c;
+        this.#setRowColumn(r, c, false);
+
+        if (c == 7) {
+          return true;
+        }
+
+        if (this.#placeQueen(c + 1)) {
+          return true;
+        }
+        this.#setRowColumn(r, c, true);
+      }
+    }
+    return false;
+  }
+
+  #getRowColumn(r: i32, c: i32): boolean {
+    return this.#freeRows[r] && this.#freeMaxs[c + r] && this.#freeMins[c - r + 7];
+  }
+
+  #setRowColumn(r: i32, c: i32, v: boolean): void {
+    this.#freeRows[r] = v;
+    this.#freeMaxs[c + r] = v;
+    this.#freeMins[c - r + 7] = v;
+  }
+
+  verifyResult(result: boolean): boolean {
+    return result && 1130 == this.#count && 20884 == this.#checksum;
+  }
+}
