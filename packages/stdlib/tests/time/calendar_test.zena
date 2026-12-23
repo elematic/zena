@@ -1,0 +1,83 @@
+import { suite, test } from 'zena:test';
+import { equal, isNull, isTrue, throws } from 'zena:assert';
+import {
+  BuddhistCalendar, CalendarDate, Date, DateUnit, Duration,
+  GregorianCalendar, IsoCalendar, JapaneseCalendar,
+} from 'zena:time';
+
+export let tests = suite('zena:time Calendar and CalendarDate', () => {
+  test('IsoCalendar projection, arithmetic, and toString', () => {
+    let d = new Date(2026, 12, 22);
+    let cd = CalendarDate.fromIso(d, IsoCalendar.INSTANCE);
+    equal(cd.calendarId, 'iso8601');
+    isNull(cd.era);
+    equal(cd.year, 2026);
+    equal(cd.month, 12);
+    equal(cd.monthCode, 'M12');
+    equal(cd.day, 22);
+    equal(cd.toString(), '2026-12-22');
+    equal((cd + Duration { months: 1 }).toString(), '2027-01-22');
+    equal(cd.until(cd + Duration { days: 10 }).days, 10);
+  });
+
+  test('GregorianCalendar CE and BCE eras', () => {
+    let ce = CalendarDate.fromIso(new Date(2026, 12, 22), GregorianCalendar.INSTANCE);
+    equal(ce.era ?? '', 'ce');
+    equal(ce.eraYear, 2026);
+    equal(ce.toString(), '2026-12-22[u-ca=gregory]');
+
+    // ISO year 0 is 1 BCE; ISO year -43 is 44 BCE.
+    let bce1 = CalendarDate.fromIso(new Date(0, 1, 1), GregorianCalendar.INSTANCE);
+    equal(bce1.era ?? '', 'bce');
+    equal(bce1.eraYear, 1);
+
+    let constructed = CalendarDate.fromFields(
+      { era: 'bce', eraYear: 44, monthCode: 'M03', day: 15 },
+      GregorianCalendar.INSTANCE
+    );
+    equal(constructed.toIsoDate(), new Date(-43, 3, 15));
+  });
+
+  test('BuddhistCalendar year offset and round-trip', () => {
+    let be = CalendarDate.fromIso(new Date(2026, 12, 22), BuddhistCalendar.INSTANCE);
+    equal(be.era ?? '', 'be');
+    equal(be.eraYear, 2569);
+    equal(be.year, 2569);
+    equal(be.toString(), '2026-12-22[u-ca=buddhist]');
+
+    let fromBe = CalendarDate.fromFields(
+      { era: 'be', eraYear: 2569, month: 12, day: 22 },
+      BuddhistCalendar.INSTANCE
+    );
+    equal(fromBe.toIsoDate(), new Date(2026, 12, 22));
+  });
+
+  test('JapaneseCalendar era transitions and cross-calendar conversion', () => {
+    // Reiwa began 2019-05-01; Heisei ended 2019-04-30.
+    let reiwa1 = CalendarDate.fromIso(new Date(2019, 5, 1), JapaneseCalendar.INSTANCE);
+    equal(reiwa1.era ?? '', 'reiwa');
+    equal(reiwa1.eraYear, 1);
+    equal(reiwa1.toString(), '2019-05-01[u-ca=japanese]');
+
+    let heiseiLast = CalendarDate.fromIso(new Date(2019, 4, 30), JapaneseCalendar.INSTANCE);
+    equal(heiseiLast.era ?? '', 'heisei');
+    equal(heiseiLast.eraYear, 31);
+
+    let reiwa8 = CalendarDate.fromFields(
+      { era: 'reiwa', eraYear: 8, month: 12, day: 22 },
+      JapaneseCalendar.INSTANCE
+    );
+    equal(reiwa8.toIsoDate(), new Date(2026, 12, 22));
+
+    // withCalendar projects to another calendar; until across different calendars throws.
+    let asGreg = reiwa8.withCalendar(GregorianCalendar.INSTANCE);
+    equal(asGreg.era ?? '', 'ce');
+    equal(asGreg.eraYear, 2026);
+    isTrue(reiwa8 != asGreg);
+    equal(reiwa8.compareTo(asGreg), 0);
+
+    throws(() => {
+      reiwa8.until(asGreg, { largestUnit: DateUnit.Day });
+    });
+  });
+});

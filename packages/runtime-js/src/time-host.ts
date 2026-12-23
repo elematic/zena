@@ -25,7 +25,30 @@ type TemporalLike = {
       };
     };
   };
-  PlainDate: new (year: number, month: number, day: number) => object;
+  PlainDate: {
+    new (
+      year: number,
+      month: number,
+      day: number,
+    ): {
+      withCalendar(id: string): {
+        calendarId: string;
+        era: string | undefined;
+        eraYear: number | undefined;
+        year: number;
+        month: number;
+        monthCode: string;
+        day: number;
+        daysInMonth: number;
+        daysInYear: number;
+        monthsInYear: number;
+        inLeapYear: boolean;
+        add(dur: object, opts?: object): {toString(): string};
+        until(other: object, opts?: object): {toString(): string};
+      };
+    };
+    from(item: object, opts?: object): {toString(): string};
+  };
   PlainTime: new (
     hour: number,
     minute: number,
@@ -262,4 +285,114 @@ export const hostTimeImports: Record<string, Function> = {
   },
 
   from_js_iso_string: (obj: unknown): string => String(obj),
+
+  // Host JS Temporal Calendar delegation (0 bytes of calendar tables in Wasm)
+  cal_canonicalize: (id: string): string | null => {
+    try {
+      const T = getTemporal();
+      if (!T) return null;
+      return new T.PlainDate(1970, 1, 1).withCalendar(id).calendarId;
+    } catch {
+      return null;
+    }
+  },
+
+  cal_fields_from_iso: (
+    calId: string,
+    y: number,
+    m: number,
+    d: number,
+  ): string => {
+    const T = getTemporal();
+    if (!T) throw new Error('globalThis.Temporal is not available');
+    const p = new T.PlainDate(y, m, d).withCalendar(calId);
+    // Compact tab-separated serialization to avoid per-field host calls:
+    // era\teraYear\tyear\tmonth\tmonthCode\tday\tdaysInMonth\tdaysInYear\tmonthsInYear\tinLeapYear
+    return [
+      p.era ?? '',
+      p.eraYear ?? '',
+      p.year,
+      p.month,
+      p.monthCode,
+      p.day,
+      p.daysInMonth,
+      p.daysInYear,
+      p.monthsInYear,
+      p.inLeapYear ? '1' : '0',
+    ].join('\t');
+  },
+
+  cal_iso_from_fields: (
+    calId: string,
+    era: string,
+    hasEraYear: number,
+    eraYear: number,
+    hasYear: number,
+    year: number,
+    hasMonth: number,
+    month: number,
+    monthCode: string,
+    day: number,
+    reject: number,
+  ): string => {
+    const T = getTemporal();
+    if (!T) throw new Error('globalThis.Temporal is not available');
+    const bag: Record<string, unknown> = {calendar: calId, day};
+    if (era.length > 0) bag.era = era;
+    if (hasEraYear !== 0) bag.eraYear = eraYear;
+    if (hasYear !== 0) bag.year = year;
+    if (hasMonth !== 0) bag.month = month;
+    if (monthCode.length > 0) bag.monthCode = monthCode;
+    const p = T.PlainDate.from(bag, {
+      overflow: reject !== 0 ? 'reject' : 'constrain',
+    });
+    // Strip [u-ca=...] suffix so Zena's Date.from parses the ISO date part.
+    const s = p.toString();
+    const bracket = s.indexOf('[');
+    return bracket >= 0 ? s.slice(0, bracket) : s;
+  },
+
+  cal_date_add: (
+    calId: string,
+    y: number,
+    m: number,
+    d: number,
+    years: number,
+    months: number,
+    weeks: number,
+    days: number,
+    reject: number,
+  ): string => {
+    const T = getTemporal();
+    if (!T) throw new Error('globalThis.Temporal is not available');
+    const p = new T.PlainDate(y, m, d)
+      .withCalendar(calId)
+      .add(
+        {years, months, weeks, days},
+        {overflow: reject !== 0 ? 'reject' : 'constrain'},
+      );
+    const s = p.toString();
+    const bracket = s.indexOf('[');
+    return bracket >= 0 ? s.slice(0, bracket) : s;
+  },
+
+  cal_date_until: (
+    calId: string,
+    y1: number,
+    m1: number,
+    d1: number,
+    y2: number,
+    m2: number,
+    d2: number,
+    largestUnit: number,
+  ): string => {
+    const T = getTemporal();
+    if (!T) throw new Error('globalThis.Temporal is not available');
+    const unitNames = ['year', 'month', 'week', 'day'];
+    const p1 = new T.PlainDate(y1, m1, d1).withCalendar(calId);
+    const p2 = new T.PlainDate(y2, m2, d2).withCalendar(calId);
+    return p1
+      .until(p2, {largestUnit: unitNames[largestUnit] ?? 'day'})
+      .toString();
+  },
 };

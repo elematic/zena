@@ -358,4 +358,37 @@ suite('Runtime - zena:time host integration', () => {
     } as any);
     assert.strictEqual((instance.exports.main as () => number)(), 59);
   });
+
+  test('calendar(id) delegates non-ISO calendars to host JS Temporal', async () => {
+    const main = await run_(`
+      import { CalendarDate, Date, Duration, calendar } from 'zena:time';
+
+      export function main(): i32 {
+        let hebrew = calendar('hebrew');
+        if (hebrew == null) return -1;
+
+        // 2026-09-12 is 1 Tishrei 5787 (Rosh Hashanah) in the Hebrew calendar.
+        let rh = CalendarDate.fromIso(new Date(2026, 9, 12), hebrew);
+        if (rh.year != 5787) return -2;
+        if (rh.month != 1) return -3;
+        if (rh.day != 1) return -4;
+
+        let fromHebrew = CalendarDate.fromFields(
+          { year: 5787, monthCode: 'M01', day: 1 },
+          hebrew
+        );
+        if (fromHebrew.toIsoDate() != new Date(2026, 9, 12)) return -5;
+
+        let nextYear = rh + Duration { years: 1 };
+        if (nextYear.year != 5788) return -6;
+        if (nextYear.day != 1) return -7;
+
+        let unknown = calendar('not-a-calendar');
+        if (unknown != null) return -8;
+
+        return 1;
+      }
+    `);
+    assert.strictEqual(await main(), 1);
+  });
 });

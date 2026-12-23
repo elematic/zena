@@ -5,9 +5,11 @@
  */
 
 import { I64_MIN } from 'zena:math';
+import { Calendar, CalendarDateInput, CalendarFields, IsoCalendar } from './calendar.zena';
 import { Date, DateTime, Time } from './civil.zena';
 import { Duration } from './duration.zena';
 import { Instant } from './instant.zena';
+import { DateUnit, Overflow } from './options.zena';
 import { FixedTimeZone, TimeZone, wallDateTimeToInstant } from './timezone.zena';
 import { ZonedDateTime } from './zoned.zena';
 
@@ -57,6 +59,30 @@ declare function __host_to_js_duration(
 
 @external("zena:host:time", "from_js_iso_string")
 declare function __host_from_js_iso_string(obj: externref): externref;
+
+@external("zena:host:time", "cal_canonicalize")
+declare function __host_cal_canonicalize(id: externref): externref | null;
+
+@external("zena:host:time", "cal_fields_from_iso")
+declare function __host_cal_fields_from_iso(id: externref, y: i32, m: i32, d: i32): externref;
+
+@external("zena:host:time", "cal_iso_from_fields")
+declare function __host_cal_iso_from_fields(
+  id: externref, era: externref, hasEraYear: i32, eraYear: i32,
+  hasYear: i32, year: i32, hasMonth: i32, month: i32,
+  monthCode: externref, day: i32, reject: i32
+): externref;
+
+@external("zena:host:time", "cal_date_add")
+declare function __host_cal_date_add(
+  id: externref, y: i32, m: i32, d: i32,
+  years: i32, months: i32, weeks: i32, days: i32, reject: i32
+): externref;
+
+@external("zena:host:time", "cal_date_until")
+declare function __host_cal_date_until(
+  id: externref, y1: i32, m1: i32, d1: i32, y2: i32, m2: i32, d2: i32, largestUnit: i32
+): externref;
 
 /**
  * An IANA `TimeZone` delegated to the host JavaScript engine's `Temporal` /
@@ -225,4 +251,137 @@ export function toJsZonedDateTime(zdt: ZonedDateTime): externref {
 
 export function fromJsZonedDateTime(value: externref): ZonedDateTime {
   return ZonedDateTime.from(String.fromHandle(__host_from_js_iso_string(value)), timeZone);
+}
+
+// ---------------------------------------------------------------------------
+// Host JS Temporal Calendar delegation (0 bytes of calendar tables in Wasm)
+// ---------------------------------------------------------------------------
+
+function parseSignedI32(s: String): i32 {
+  if (s.length == 0) return 0;
+  var neg = false;
+  var i = 0;
+  if (s.getByteAt(0) == 45) { // '-'
+    neg = true;
+    i = 1;
+  }
+  var v = 0;
+  while (i < s.length) {
+    let b = s.getByteAt(i);
+    if (b >= 48 && b <= 57) {
+      v = v * 10 + (b - 48);
+    }
+    i += 1;
+  }
+  return if (neg) -v else v;
+}
+
+final class HostCalendar implements Calendar {
+  #id: String;
+
+  new #raw(this.#id);
+
+  static parse(id: String): HostCalendar | null {
+    let canonical = __host_cal_canonicalize(id.handle);
+    if (canonical == null) return null;
+    return new HostCalendar.#raw(String.fromHandle(canonical));
+  }
+
+  id: String { get { return this.#id; } }
+
+  fieldsFromIso(iso: Date): CalendarFields {
+    let raw = String.fromHandle(
+      __host_cal_fields_from_iso(this.#id.handle, iso.year as i32, iso.month as i32, iso.day as i32)
+    );
+    let parts = raw.split('\t');
+    let eraStr = parts[0];
+    let eraYearStr = parts[1];
+    let year = parseSignedI32(parts[2]);
+    let month = parseSignedI32(parts[3]);
+    let monthCode = parts[4];
+    let day = parseSignedI32(parts[5]);
+    let daysInMonth = parseSignedI32(parts[6]);
+    let daysInYear = parseSignedI32(parts[7]);
+    let monthsInYear = parseSignedI32(parts[8]);
+    let inLeapYear = parts[9] == '1';
+    if (eraStr.length > 0 && eraYearStr.length > 0) {
+      return {
+        era: eraStr,
+        eraYear: parseSignedI32(eraYearStr),
+        year: year,
+        month: month,
+        monthCode: monthCode,
+        day: day,
+        daysInMonth: daysInMonth,
+        daysInYear: daysInYear,
+        monthsInYear: monthsInYear,
+        inLeapYear: inLeapYear,
+      };
+    }
+    return {
+      year: year,
+      month: month,
+      monthCode: monthCode,
+      day: day,
+      daysInMonth: daysInMonth,
+      daysInYear: daysInYear,
+      monthsInYear: monthsInYear,
+      inLeapYear: inLeapYear,
+    };
+  }
+
+  isoFromFields(fields: CalendarDateInput, overflow: Overflow): Date {
+    let era = fields.era ?? '';
+    var hasEraYear = 0;
+    var eraYear = 0;
+    if (let { eraYear as ey } = fields) { hasEraYear = 1; eraYear = ey; }
+    var hasYear = 0;
+    var year = 0;
+    if (let { year as y } = fields) { hasYear = 1; year = y; }
+    var hasMonth = 0;
+    var month = 0;
+    if (let { month as m } = fields) { hasMonth = 1; month = m; }
+    let monthCode = fields.monthCode ?? '';
+    let reject = if (overflow == Overflow.Reject) 1 else 0;
+    let isoStr = String.fromHandle(
+      __host_cal_iso_from_fields(
+        this.#id.handle, era.handle, hasEraYear, eraYear,
+        hasYear, year, hasMonth, month, monthCode.handle, fields.day, reject
+      )
+    );
+    return Date.from(isoStr);
+  }
+
+  dateAdd(iso: Date, duration: Duration, overflow: Overflow): Date {
+    let reject = if (overflow == Overflow.Reject) 1 else 0;
+    let isoStr = String.fromHandle(
+      __host_cal_date_add(
+        this.#id.handle, iso.year as i32, iso.month as i32, iso.day as i32,
+        duration.years, duration.months, duration.weeks, duration.days, reject
+      )
+    );
+    return Date.from(isoStr);
+  }
+
+  dateUntil(a: Date, b: Date, largestUnit: DateUnit): Duration {
+    let durStr = String.fromHandle(
+      __host_cal_date_until(
+        this.#id.handle,
+        a.year as i32, a.month as i32, a.day as i32,
+        b.year as i32, b.month as i32, b.day as i32,
+        largestUnit as i32
+      )
+    );
+    return Duration.from(durStr);
+  }
+}
+
+/**
+ * Resolves a calendar identifier (for example `'hebrew'`, `'japanese'`,
+ * `'islamic-civil'`, `'chinese'`, `'persian'`) via the host JS `Temporal`
+ * engine. Returns `null` if unknown.
+ */
+export function calendar(id: String): Calendar | null {
+  if (id == 'iso8601') return IsoCalendar.INSTANCE;
+  return HostCalendar.parse(id);
 }

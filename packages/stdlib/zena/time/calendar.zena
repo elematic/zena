@@ -1,0 +1,455 @@
+/**
+ * Opt-in `Calendar` protocol and `CalendarDate` wrapper for non-ISO calendars.
+ *
+ * Core `Date`, `DateTime`, and `ZonedDateTime` stay ISO 8601 (proleptic
+ * Gregorian) with zero calendar overhead. Programs needing Gregorian eras,
+ * Japanese eras, Buddhist years, or host JS `Temporal` calendars (`hebrew`,
+ * `islamic-civil`, `chinese`, `persian`, etc.) project an ISO `Date` through
+ * `CalendarDate.fromIso(date, calendar)`.
+ */
+
+import { StringBuilder } from 'zena:core';
+import { Date, DateDifferenceOptions } from './civil.zena';
+import { Duration } from './duration.zena';
+import { appendTwoDigits } from './iso.zena';
+import {
+  DateUnit, DayOfWeek, DayOfYear, Overflow, OverflowOptions, TimeError,
+} from './options.zena';
+
+/** Calendar-projected fields of a date. */
+export type CalendarFields = {
+  era?: String,
+  eraYear?: i32,
+  year: i32,
+  month: i32,
+  monthCode: String,
+  day: i32,
+  daysInMonth: i32,
+  daysInYear: i32,
+  monthsInYear: i32,
+  inLeapYear: boolean,
+};
+
+/** Input fields for constructing a `CalendarDate` from calendar components. */
+export type CalendarDateInput = {
+  era?: String,
+  eraYear?: i32,
+  year?: i32,
+  month?: i32,
+  monthCode?: String,
+  day: i32,
+};
+
+/**
+ * Pluggable calendar protocol mapping between ISO 8601 `Date` values and
+ * calendar-specific fields and arithmetic.
+ */
+export interface Calendar {
+  /** Canonical CLDR/Temporal calendar identifier (for example, `'iso8601'`, `'gregory'`, `'japanese'`, `'hebrew'`). */
+  id: String { get; }
+
+  /** Projects an ISO 8601 `Date` into this calendar's fields. */
+  fieldsFromIso(iso: Date): CalendarFields;
+
+  /** Converts calendar fields into an ISO 8601 `Date`. */
+  isoFromFields(fields: CalendarDateInput, overflow: Overflow): Date;
+
+  /** Adds `duration` to `iso` according to this calendar's rules. */
+  dateAdd(iso: Date, duration: Duration, overflow: Overflow): Date;
+
+  /** Computes the calendar duration from `a` to `b` in this calendar. */
+  dateUntil(a: Date, b: Date, largestUnit: DateUnit): Duration;
+}
+
+/** Formats an ISO month `1..12` as `'M01'`..`'M12'`. */
+export function isoMonthCode(month: i32): String {
+  let sb = new StringBuilder(3);
+  sb.appendByte(77); // 'M'
+  appendTwoDigits(sb, month);
+  return sb.toString();
+}
+
+/** Parses `'M01'`..`'M12'` to `1..12`, or returns `-1` if invalid. */
+function parseSimpleMonthCode(code: String): i32 {
+  if (code.length != 3 || code.getByteAt(0) != 77) return -1;
+  let d1 = code.getByteAt(1) - 48;
+  let d2 = code.getByteAt(2) - 48;
+  if (d1 < 0 || d1 > 9 || d2 < 0 || d2 > 9) return -1;
+  let m = d1 * 10 + d2;
+  return if (m >= 1 && m <= 12) m else -1;
+}
+
+function resolveSimpleMonth(fields: CalendarDateInput): i32 {
+  if (let { month } = fields) {
+    return month;
+  }
+  if (let { monthCode } = fields) {
+    let m = parseSimpleMonthCode(monthCode);
+    if (m < 0) {
+      throw new TimeError(`Invalid monthCode: ${monthCode}`);
+    }
+    return m;
+  }
+  throw new TimeError('CalendarDateInput requires month or monthCode');
+}
+
+function overflowFrom(options: OverflowOptions | null) {
+  if (options == null) return Overflow.Constrain;
+  return options.overflow ?? Overflow.Constrain;
+}
+
+// ---------------------------------------------------------------------------
+// Built-in pure-Zena calendars (pruned by RTA unless referenced)
+// ---------------------------------------------------------------------------
+
+/** The ISO 8601 proleptic Gregorian calendar (`'iso8601'`). */
+export final class IsoCalendar implements Calendar {
+  static INSTANCE: IsoCalendar = new IsoCalendar();
+
+  id: String { get { return 'iso8601'; } }
+
+  fieldsFromIso(iso: Date): CalendarFields {
+    let m = iso.month as i32;
+    return {
+      year: iso.year as i32,
+      month: m,
+      monthCode: isoMonthCode(m),
+      day: iso.day as i32,
+      daysInMonth: iso.daysInMonth,
+      daysInYear: iso.daysInYear,
+      monthsInYear: 12,
+      inLeapYear: iso.inLeapYear,
+    };
+  }
+
+  isoFromFields(fields: CalendarDateInput, overflow: Overflow): Date {
+    let y = fields.year ?? throw new TimeError('IsoCalendar requires year');
+    let m = resolveSimpleMonth(fields);
+    return Date.from({ year: y, month: m, day: fields.day }, { overflow: overflow });
+  }
+
+  dateAdd(iso: Date, duration: Duration, overflow: Overflow): Date {
+    return iso.add(duration, { overflow: overflow });
+  }
+
+  dateUntil(a: Date, b: Date, largestUnit: DateUnit): Duration {
+    return a.until(b, { largestUnit: largestUnit });
+  }
+}
+
+/** The proleptic Gregorian calendar with `'ce'` / `'bce'` eras (`'gregory'`). */
+export final class GregorianCalendar implements Calendar {
+  static INSTANCE: GregorianCalendar = new GregorianCalendar();
+
+  id: String { get { return 'gregory'; } }
+
+  fieldsFromIso(iso: Date): CalendarFields {
+    let y = iso.year as i32;
+    let m = iso.month as i32;
+    let era = if (y >= 1) 'ce' else 'bce';
+    let eraYear = if (y >= 1) y else 1 - y;
+    return {
+      era: era,
+      eraYear: eraYear,
+      year: y,
+      month: m,
+      monthCode: isoMonthCode(m),
+      day: iso.day as i32,
+      daysInMonth: iso.daysInMonth,
+      daysInYear: iso.daysInYear,
+      monthsInYear: 12,
+      inLeapYear: iso.inLeapYear,
+    };
+  }
+
+  isoFromFields(fields: CalendarDateInput, overflow: Overflow): Date {
+    let isoYear = if (let { year } = fields) {
+      year
+    } else if (let { era, eraYear } = fields) {
+      if (era == 'ce') {
+        eraYear
+      } else if (era == 'bce') {
+        1 - eraYear
+      } else {
+        throw new TimeError(`Unknown Gregorian era: ${era}`);
+      }
+    } else {
+      throw new TimeError('GregorianCalendar requires year or (era, eraYear)');
+    };
+    let m = resolveSimpleMonth(fields);
+    return Date.from({ year: isoYear, month: m, day: fields.day }, { overflow: overflow });
+  }
+
+  dateAdd(iso: Date, duration: Duration, overflow: Overflow): Date {
+    return iso.add(duration, { overflow: overflow });
+  }
+
+  dateUntil(a: Date, b: Date, largestUnit: DateUnit): Duration {
+    return a.until(b, { largestUnit: largestUnit });
+  }
+}
+
+/** The Thai Buddhist calendar (`'buddhist'`, era `'be'`, `year = isoYear + 543`). */
+export final class BuddhistCalendar implements Calendar {
+  static INSTANCE: BuddhistCalendar = new BuddhistCalendar();
+
+  id: String { get { return 'buddhist'; } }
+
+  fieldsFromIso(iso: Date): CalendarFields {
+    let beYear = (iso.year as i32) + 543;
+    let m = iso.month as i32;
+    return {
+      era: 'be',
+      eraYear: beYear,
+      year: beYear,
+      month: m,
+      monthCode: isoMonthCode(m),
+      day: iso.day as i32,
+      daysInMonth: iso.daysInMonth,
+      daysInYear: iso.daysInYear,
+      monthsInYear: 12,
+      inLeapYear: iso.inLeapYear,
+    };
+  }
+
+  isoFromFields(fields: CalendarDateInput, overflow: Overflow): Date {
+    let beYear = if (let { year } = fields) {
+      year
+    } else if (let { era, eraYear } = fields) {
+      if (era != 'be') {
+        throw new TimeError(`Unknown Buddhist era: ${era}`);
+      }
+      eraYear
+    } else {
+      throw new TimeError('BuddhistCalendar requires year or (era, eraYear)');
+    };
+    let m = resolveSimpleMonth(fields);
+    return Date.from({ year: beYear - 543, month: m, day: fields.day }, { overflow: overflow });
+  }
+
+  dateAdd(iso: Date, duration: Duration, overflow: Overflow): Date {
+    return iso.add(duration, { overflow: overflow });
+  }
+
+  dateUntil(a: Date, b: Date, largestUnit: DateUnit): Duration {
+    return a.until(b, { largestUnit: largestUnit });
+  }
+}
+
+/**
+ * The Japanese imperial era calendar (`'japanese'`), covering modern eras
+ * (`reiwa`, `heisei`, `showa`, `taisho`, `meiji`) and `'ce'`/`'bce'` prior to
+ * Meiji.
+ */
+export final class JapaneseCalendar implements Calendar {
+  static INSTANCE: JapaneseCalendar = new JapaneseCalendar();
+
+  static #REIWA: Date = new Date(2019, 5, 1);
+  static #HEISEI: Date = new Date(1989, 1, 8);
+  static #SHOWA: Date = new Date(1926, 12, 25);
+  static #TAISHO: Date = new Date(1912, 7, 30);
+  static #MEIJI: Date = new Date(1868, 1, 25);
+
+  id: String { get { return 'japanese'; } }
+
+  fieldsFromIso(iso: Date): CalendarFields {
+    let y = iso.year as i32;
+    let m = iso.month as i32;
+    var era = 'ce';
+    var eraYear = y;
+    if (iso >= JapaneseCalendar.#REIWA) {
+      era = 'reiwa';
+      eraYear = y - 2018;
+    } else if (iso >= JapaneseCalendar.#HEISEI) {
+      era = 'heisei';
+      eraYear = y - 1988;
+    } else if (iso >= JapaneseCalendar.#SHOWA) {
+      era = 'showa';
+      eraYear = y - 1925;
+    } else if (iso >= JapaneseCalendar.#TAISHO) {
+      era = 'taisho';
+      eraYear = y - 1911;
+    } else if (iso >= JapaneseCalendar.#MEIJI) {
+      era = 'meiji';
+      eraYear = y - 1867;
+    } else if (y < 1) {
+      era = 'bce';
+      eraYear = 1 - y;
+    }
+    return {
+      era: era,
+      eraYear: eraYear,
+      year: y,
+      month: m,
+      monthCode: isoMonthCode(m),
+      day: iso.day as i32,
+      daysInMonth: iso.daysInMonth,
+      daysInYear: iso.daysInYear,
+      monthsInYear: 12,
+      inLeapYear: iso.inLeapYear,
+    };
+  }
+
+  isoFromFields(fields: CalendarDateInput, overflow: Overflow): Date {
+    let isoYear = if (let { year } = fields) {
+      year
+    } else if (let { era, eraYear } = fields) {
+      if (era == 'reiwa') eraYear + 2018
+      else if (era == 'heisei') eraYear + 1988
+      else if (era == 'showa') eraYear + 1925
+      else if (era == 'taisho') eraYear + 1911
+      else if (era == 'meiji') eraYear + 1867
+      else if (era == 'ce') eraYear
+      else if (era == 'bce') 1 - eraYear
+      else throw new TimeError(`Unknown Japanese era: ${era}`)
+    } else {
+      throw new TimeError('JapaneseCalendar requires year or (era, eraYear)');
+    };
+    let m = resolveSimpleMonth(fields);
+    return Date.from({ year: isoYear, month: m, day: fields.day }, { overflow: overflow });
+  }
+
+  dateAdd(iso: Date, duration: Duration, overflow: Overflow): Date {
+    return iso.add(duration, { overflow: overflow });
+  }
+
+  dateUntil(a: Date, b: Date, largestUnit: DateUnit): Duration {
+    return a.until(b, { largestUnit: largestUnit });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CalendarDate
+// ---------------------------------------------------------------------------
+
+/**
+ * A calendar date paired with an explicit `Calendar` implementation.
+ */
+export final class CalendarDate implements Hashable, Stringable {
+  #isoDate: Date;
+  #calendar: Calendar;
+  #fields: CalendarFields;
+
+  new #raw(this.#isoDate, this.#calendar, this.#fields);
+
+  /** Projects an ISO 8601 `Date` into `calendar`. */
+  static fromIso(iso: Date, calendar: Calendar): CalendarDate {
+    return new CalendarDate.#raw(iso, calendar, calendar.fieldsFromIso(iso));
+  }
+
+  /** Constructs a `CalendarDate` from calendar-specific fields. */
+  static fromFields(
+    fields: CalendarDateInput,
+    calendar: Calendar,
+    options: OverflowOptions | null = null
+  ): CalendarDate {
+    let iso = calendar.isoFromFields(fields, overflowFrom(options));
+    return CalendarDate.fromIso(iso, calendar);
+  }
+
+  calendar: Calendar { get { return this.#calendar; } }
+  calendarId: String { get { return this.#calendar.id; } }
+  isoDate: Date { get { return this.#isoDate; } }
+
+  era: String | null {
+    get {
+      if (let { era } = this.#fields) return era;
+      return null;
+    }
+  }
+
+  eraYear: i32 {
+    get {
+      return this.#fields.eraYear ?? this.#fields.year;
+    }
+  }
+
+  year: i32 { get { return this.#fields.year; } }
+  month: i32 { get { return this.#fields.month; } }
+  monthCode: String { get { return this.#fields.monthCode; } }
+  day: i32 { get { return this.#fields.day; } }
+  daysInMonth: i32 { get { return this.#fields.daysInMonth; } }
+  daysInYear: i32 { get { return this.#fields.daysInYear; } }
+  monthsInYear: i32 { get { return this.#fields.monthsInYear; } }
+  inLeapYear: boolean { get { return this.#fields.inLeapYear; } }
+  dayOfWeek: DayOfWeek { get { return this.#isoDate.dayOfWeek; } }
+  dayOfYear: DayOfYear { get { return this.#isoDate.dayOfYear; } }
+
+  /** Returns the underlying ISO 8601 `Date`. */
+  toIsoDate(): Date {
+    return this.#isoDate;
+  }
+
+  /** Projects the same calendar date into another `Calendar`. */
+  withCalendar(calendar: Calendar): CalendarDate {
+    return CalendarDate.fromIso(this.#isoDate, calendar);
+  }
+
+  /** Adds `duration` according to this date's `Calendar`. */
+  add(duration: Duration, options: OverflowOptions | null = null): CalendarDate {
+    let nextIso = this.#calendar.dateAdd(this.#isoDate, duration, overflowFrom(options));
+    return CalendarDate.fromIso(nextIso, this.#calendar);
+  }
+
+  operator +(duration: Duration): CalendarDate {
+    return this.add(duration);
+  }
+
+  /** Subtracts `duration` according to this date's `Calendar`. */
+  subtract(duration: Duration, options: OverflowOptions | null = null): CalendarDate {
+    return this.add(duration.negated(), options);
+  }
+
+  operator -(duration: Duration): CalendarDate {
+    return this.subtract(duration);
+  }
+
+  /** Computes the duration from `this` to `other` (must share the same `calendarId`). */
+  until(other: CalendarDate, options: DateDifferenceOptions | null = null): Duration {
+    if (this.#calendar.id != other.#calendar.id) {
+      throw new TimeError(
+        `Cannot compute difference across different calendars (${this.#calendar.id} vs ${other.#calendar.id})`
+      );
+    }
+    let largest = if (options == null) DateUnit.Day else options.largestUnit ?? DateUnit.Day;
+    return this.#calendar.dateUntil(this.#isoDate, other.#isoDate, largest);
+  }
+
+  since(other: CalendarDate, options: DateDifferenceOptions | null = null): Duration {
+    return other.until(this, options);
+  }
+
+  operator -(other: CalendarDate): Duration {
+    return this.since(other);
+  }
+
+  equals(other: CalendarDate): boolean {
+    return this.#isoDate == other.#isoDate && this.#calendar.id == other.#calendar.id;
+  }
+
+  operator ==(other: CalendarDate): boolean {
+    return this.equals(other);
+  }
+
+  compareTo(other: CalendarDate): i32 {
+    return this.#isoDate.compareTo(other.#isoDate);
+  }
+
+  hashCode(): i32 {
+    return this.#isoDate.hashCode() ^ (this.#calendar.id.hashCode() * 31);
+  }
+
+  /** Formats as `YYYY-MM-DD` for ISO 8601 or `YYYY-MM-DD[u-ca=<id>]` for non-ISO calendars. */
+  toString(): String {
+    let isoStr = this.#isoDate.toString();
+    let calId = this.#calendar.id;
+    if (calId == 'iso8601') {
+      return isoStr;
+    }
+    return `${isoStr}[u-ca=${calId}]`;
+  }
+
+  [Stringable.toString](): String {
+    return this.toString();
+  }
+}
