@@ -2498,6 +2498,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         this.registerGenericMethodUse(n, model, resolveType);
         this.#noteMemberStaticTarget(n, model, resolveType);
         this.#discoverStaticMethodAsValue(n, model, resolveType);
+        this.#reachStaticField(n, model, resolveType);
       }
       // A primitive interpolation the checker boxed for its tag
       // (`setBoxAdaptation`): the box class appears on no expression
@@ -3042,6 +3043,38 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     if (parent is AssignmentExpression &&
         (parent.left as Node).id == (n as Node).id) {
       this.pass.notePendingStaticTargets(resolved, "set#" + propName);
+    }
+  }
+
+  /**
+   * A read or a write of a static field, `Literal.NULL`, reaches the
+   * field, and reaching the field is what makes its global
+   * (`discoverStaticFields`). The dependency records name no fields, so
+   * the walk that goes by them queues the field here, as
+   * `discoverNodeTypes` does in its member arm. Without this, a static
+   * field that only method bodies name had no global unless something
+   * else instantiated its class.
+   */
+  #reachStaticField(n: MemberExpression, model: SemanticModel,
+      resolveType: (t: Type) => Type): void {
+    if (n.isSymbolAccess || !model.isStaticAccess(n)) {
+      return;
+    }
+    let objType = model.getNodeType(n.object);
+    if (objType == null) {
+      return;
+    }
+    let resolvedObj = resolveType(objType);
+    if (!(resolvedObj is ClassType)) {
+      return;
+    }
+    let targetModel = this.pass.getClassModel(resolvedObj);
+    for (let fd in this.pass.cha.findImplementingFields(resolvedObj, n.property.name)) {
+      if (fd.isStatic) {
+        this.pass.queueReferrer(new Referrer(false, noSymbolId, (fd as Node).id as i32,
+            this.pass.getNodeModel(fd as Node, targetModel), resolvedObj,
+            this.pass.currentReachable));
+      }
     }
   }
 
