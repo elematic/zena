@@ -26,10 +26,11 @@ import {
 import {
   MessageRole, WasmArray, WasmFunction, WasmStruct, asWasmArray, messageNumberField,
 } from '../wasm-module.zena';
-import { typeToValType } from '../type-mapping.zena';
+import { boxedTupleUnionLayout, typeToValType } from '../type-mapping.zena';
 import {
   ElementsPart, EndPart, MessagePart, MessageScalar, NotBuiltPart, NothingPart, NullablePart,
-  ObjectPart, OpenPart, RecordPart, ScalarPart, TextPart, TuplePart, messageClassFields,
+  ObjectPart, OpenPart, RecordPart, ScalarPart, TextPart, TuplePart, TupleUnionPart,
+  messageClassFields,
   messageCountFunction, messageCountedElement, messageDefineFunction, messageEndFunction,
   messageEndIsTyped, messageEnterFunction,
   messageExactPartOf, messageFixedSize, messageFunctionType, messageHoldsObject,
@@ -37,14 +38,14 @@ import {
   messageNextWriteFunction, messageObjectFunction, messageOpenFunction,
   messagePartOf, messageReadHolderFunction, messageReadLaterFunction,
   messageReadStringFunction, messageRecordFields, messageRefusedClassFunction,
-  messageRoomFunction, messageScalarSize, messageTakeFunction,
+  messageRoomFunction, messageScalarSize, messageTakeFunction, messageUnionParts,
   messageWriteHolderFunction, messageWriteLaterFunction, messageWriteStringFunction,
   messageWrongObjectFunction,
 } from '../message-codec.zena';
 import {
   IrBody, IrOp, IrRefField, IrRefFunc, IrRefGlobal, IrRefType,
 } from './ir.zena';
-import { lowerExpr } from './lowering.zena';
+import { MultiValues, boxInline, lowerExpr, unboxTuples } from './lowering.zena';
 import {
   LoweringContext, ZirUnsupported, noValues, oneValue, twoValues,
 } from './lowering-context.zena';
@@ -184,6 +185,17 @@ function partsOf(cx: LoweringContext, part: MessagePart, value: i32) {
       let dispatch = cx.recordDispatchOf(record);
       for (let (name, fieldType) in messageRecordFields(record)) {
         parts.push((fieldType, cx.recordDispatchRead(dispatch, name, value)));
+      }
+    }
+    case TupleUnionPart {union}: {
+      // The value is a reference to the tuple of one member. Its slots
+      // are that tuple's elements, and zero or null for the rest.
+      let source = unboxTuples(cx, value, union);
+      if (source == null) {
+        bail(cx, 'message union value');
+      }
+      for (let (slot, written) in messageUnionParts(cx.wasm, union)) {
+        parts.push((written, source.values[slot]));
       }
     }
     case _: {
@@ -919,6 +931,22 @@ function buildFrom(cx: LoweringContext, t: Type, read: (partType: Type) => i32):
       }
       buildRecord(cx, record, values)
     }
+    case TupleUnionPart {union}: {
+      let layout = boxedTupleUnionLayout(cx.wasm, union);
+      if (layout == null) {
+        bail(cx, 'message union layout');
+      }
+      // Every slot of the layout, with null in the ones that a message
+      // has nothing for. The literals among them say which member's
+      // tuple to make.
+      for (let slotVt in layout.slots) {
+        values.push(cx.b.emit(IrOp.ref_null, slotVt, -1, -1));
+      }
+      for (let (slot, written) in messageUnionParts(cx.wasm, union)) {
+        values[slot] = cx.coerceTo(read(written), layout.slots[slot]);
+      }
+      boxInline(cx, new MultiValues(values, layout))
+    }
     case _: bail(cx, 'message value without parts')
   };
 }
@@ -1045,6 +1073,11 @@ export function lowerMessageDecodeFunction(cx: LoweringContext): IrBody {
         case RecordPart {record}: {
           for (let (_, fieldType) in messageRecordFields(record)) {
             types.push(fieldType);
+          }
+        }
+        case TupleUnionPart {union}: {
+          for (let (_, written) in messageUnionParts(cx.wasm, union)) {
+            types.push(written);
           }
         }
         case _: {
