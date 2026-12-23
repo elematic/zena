@@ -1833,12 +1833,12 @@ class User {
 }
 ```
 
-| Syntax                  | Getter | Setter                  | Mutability |
-| ----------------------- | ------ | ----------------------- | ---------- |
-| `name: Type`            | Public | None (constructor only) | Immutable  |
-| `let name: Type`        | Public | None (constructor only) | Immutable  |
-| `var name: Type`        | Public | Public                  | Mutable    |
-| `var(#name) name: Type` | Public | Private (`#name`)       | Mutable    |
+| Syntax                  | Getter | Setter            | Mutability |
+| ----------------------- | ------ | ----------------- | ---------- |
+| `name: Type`            | Public | None              | Immutable  |
+| `let name: Type`        | Public | None              | Immutable  |
+| `var name: Type`        | Public | Public            | Mutable    |
+| `var(#name) name: Type` | Public | Private (`#name`) | Mutable    |
 
 The `var(#name)` syntax creates a publicly readable field with a private setter:
 
@@ -2870,7 +2870,7 @@ class Data {
     get { return this.#backing; }
     set(v) { this.#backing = v; }
   }
-  #backing: i32;
+  var #backing: i32 = 0;
 }
 ```
 
