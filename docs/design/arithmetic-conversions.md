@@ -74,6 +74,9 @@ sign-extend for signed ones (`array.get_s`), so the unpacked value always
 carries the mathematically correct number, never a bit pattern needing
 interpretation.
 
+A `boolean` array element is packed the same way. It is 0 or 1, so it is
+stored in an `i8` and read with `array.get_u`.
+
 Packing is a storage-size optimization, not a semantic one, so it was
 deliberately left out of the first implementation: it changes no observable
 behaviour, and it belongs with the array work that needs it (`FixedArray<u8>`
