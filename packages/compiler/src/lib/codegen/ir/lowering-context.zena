@@ -13,7 +13,7 @@ import {
 } from '../../ast.zena';
 import {
   ClassInvariantInfo, ClassType, FunctionType, InterfaceType, MethodInfo, NullType, RecordType, ThisType, TupleType,
-  Type, UnionType, baseType, typeContainsTypeParameter,
+  Type, UnionType, baseType, typeContainsTypeParameter, typeToString,
 } from '../../types.zena';
 import {
   ValType, ValTypeAnyRef, ValTypeEqRef, ValTypeF32, ValTypeF64,
@@ -24,6 +24,7 @@ import {
 import {
   substituteTypeParamsInFunctionContext, typeToValTypeWithSub,
   recordWasmFields, sortedOptionalNames, InlineLayout, unwrapExtensionType,
+  classCanBeHeldIn, getNonNullableType, unionInterfaces,
 } from '../type-mapping.zena';
 import { IrOp } from './ir.zena';
 import {
@@ -42,7 +43,7 @@ import { IrInterfaceCallSite, IrRecordReadSite, IrRefField, IrRefFunc, IrRefGlob
 import { resolveClassMethodIn } from './concretize.zena';
 import { IrBuilder } from './builder.zena';
 import { ClassMutationInfo } from './invariants.zena';
-import { refConformsTo } from './template.zena';
+import { TemplateAbandon, refConformsTo } from './template.zena';
 import { Symbol, SymbolId } from '../../scope/symbol.zena';
 import { walkEnter } from '../../visitor.zena';
 import { NodeMap } from '../../node-map.zena';
@@ -214,6 +215,12 @@ export final class LetCondBinds {
   var ownerSource: MultiValues | null = null;
   var ownerAllowed: GrowableArray<boolean> | null = null;
   var ownerKept: HashSet<String> | null = null;
+  /**
+   * The type of the value a whole-value pattern tests (`if (let Note
+   * {length} = held)`), for `openPatternSubject`; null for the patterns
+   * of elements and fields.
+   */
+  var subjectType: Type | null = null;
   new(this.cond, this.syms, this.values, this.vts, this.patterns,
       this.patternValues);
 }
@@ -271,6 +278,12 @@ export final class LoweringContext {
    * it.
    */
   explodedRecords = new Map<i32, ExplodedRecord>();
+  /**
+   * The instance behind a value that the patterns of a `match` or of a
+   * `let` condition are testing, by the value's id, when the value can
+   * hold a fat pointer of any interface (`openPatternSubject`).
+   */
+  patternInstances = new HashMap<i32, i32>();
 
   /**
    * An inline parameter or `let`'s slots, by its symbol
@@ -1606,6 +1619,177 @@ export final class LoweringContext {
         this.b.emit(IrOp.ref_cast, eqVt, inner, this.b.internType(eqVt))));
     this.b.switchTo(merge);
     return result;
+  }
+
+  /**
+   * Whether a value of type `source` is a fat pointer in some runs and
+   * something else in others, while its type does not say which
+   * (`unionInterfaces`). A value of the type `Marker | String` is a
+   * string in one run and a pair around a `Note` in another.
+   */
+  holdsUnionPair(source: Type | null): boolean {
+    return source != null && unionInterfaces(this.wasm, source) != null;
+  }
+
+  /**
+   * Whether a test or cast of a value of type `source` for the class
+   * `target` has to look for the instance behind a fat pointer where
+   * the program runs: `source` is a type such as `Marker | String`,
+   * and an instance of `target` can be behind a `Marker`
+   * (`classCanBeHeldIn`). `ref.test` of the pair answers no for every
+   * class.
+   *
+   * Reachability asks the same question of every `is`, `as` and
+   * pattern, and lays out `FatPtrBase` when one answers yes
+   * (`WasmModule.classTestOpenSite`). `seenByReachability` says that
+   * the caller lowers one of those, so a yes without the struct is a
+   * site that reachability did not count, and fails the compile. A read
+   * of a narrowed variable is not one of them, and gets no look when the
+   * struct is not there.
+   *
+   * The answer depends on `source` and `target` alone, and either can
+   * be a type argument. So a body lowered as a template is abandoned
+   * here, and so is one lowered at stand-ins: a program that passes a
+   * class which implements `Marker` gets other code than the stand-in
+   * did. Both are abandoned for every such test, whether or not it
+   * names a type parameter. `pinOf` keeps a type argument that is such a
+   * union out of the families of the ones that are not.
+   */
+  looksForPair(source: Type | null, target: Type | null,
+      seenByReachability: boolean): boolean {
+    if (source == null || target == null || !this.holdsUnionPair(source)) {
+      return false;
+    }
+    let targetClass = getNonNullableType(baseType(target));
+    if (!(targetClass is ClassType)) {
+      return false;
+    }
+    if (this.b.recorder != null) {
+      throw new TemplateAbandon('class test of a value that can be held as an interface');
+    }
+    if (this.atStandIns) {
+      throw new StandInAbandon(this.b.sourceNode,
+          'tests a value that can be held as an interface for a class');
+    }
+    if (!classCanBeHeldIn(this.wasm, source, targetClass)) {
+      return false;
+    }
+    if (this.wasm.fatPointerBaseStruct != null) {
+      return true;
+    }
+    if (seenByReachability && this.wasm.interfaceStructs.size > 0) {
+      throw new ZirUnsupported(
+          `class test through a union: reachability did not count the test of ` +
+          `'${typeToString(source)}' for '${typeToString(targetClass)}'`);
+    }
+    return false;
+  }
+
+  /**
+   * The value to test or cast for the class struct `target`, where
+   * `value` can hold a fat pointer around a `target` (`looksForPair`):
+   * the instance inside `value` when it is a fat pointer, and `value`
+   * itself when it is anything else, null included.
+   *
+   * A value that is a `target` already is no fat pointer, and is tested
+   * for first: `FatPtrBase` is an open type, so wasmtime answers a
+   * failing test against it with the `is_subtype` libcall
+   * (docs/design/struct-finality.md), and a test that hits should not
+   * pay that.
+   */
+  instanceForClass(value: i32, target: WasmStruct): i32 {
+    let base = this.wasm.fatPointerBaseStruct as WasmStruct;
+    let i32vt = new ValTypeI32() as ValType;
+    let targetVt = new ValTypeRef(target) as ValType;
+    let baseVt = new ValTypeRef(base) as ValType;
+    let merge = this.b.newBlock();
+    let result = this.b.blockParam(merge, this.#heldValType(value));
+    let isTarget = this.b.emit(IrOp.ref_test, i32vt, value, this.b.internType(targetVt));
+    let miss = this.b.newBlock();
+    this.b.brIf(isTarget, merge, oneValue(value), miss, noValues());
+    this.b.switchTo(miss);
+    let isFat = this.b.emit(IrOp.ref_test, i32vt, value, this.b.internType(baseVt));
+    let unwrap = this.b.newBlock();
+    this.b.brIf(isFat, unwrap, noValues(), merge, oneValue(value));
+    this.b.switchTo(unwrap);
+    this.b.br(merge, oneValue(this.#instanceInsidePair(value)));
+    this.b.switchTo(merge);
+    return result;
+  }
+
+  /**
+   * Records the instance behind `value` for the patterns about to test
+   * it, when `namesHeldClass` says that one of them names a class whose
+   * instance can be behind a fat pointer in `value` (`looksForPair`,
+   * which `patternNamesHeldClass` asks). Returns whether it did: the
+   * caller then calls `closePatternSubject` after the last pattern,
+   * since the instance is computed here and is not there for a later
+   * test of the same value.
+   *
+   * The patterns have the lowered value and not its type
+   * (ir/patterns.zena), and each arm of a `match` tests the same value,
+   * so the look for a fat pointer is made once, ahead of the arms.
+   */
+  openPatternSubject(value: i32, namesHeldClass: boolean): boolean {
+    if (!namesHeldClass || value < 0 ||
+        !isRefValType(this.valueTypeOf(value)) ||
+        asWasmStruct(this.valueTypeOf(value)) != null) {
+      return false;
+    }
+    if (this.patternInstances.has(value)) {
+      // A `match` inside an arm of a `match` on the same value: the
+      // outer one's instance is there for both, and the outer one
+      // closes it.
+      return false;
+    }
+    let base = this.wasm.fatPointerBaseStruct as WasmStruct;
+    let baseVt = new ValTypeRef(base) as ValType;
+    let merge = this.b.newBlock();
+    let result = this.b.blockParam(merge, this.#heldValType(value));
+    let isFat = this.b.emit(IrOp.ref_test, new ValTypeI32() as ValType, value,
+        this.b.internType(baseVt));
+    let unwrap = this.b.newBlock();
+    this.b.brIf(isFat, unwrap, noValues(), merge, oneValue(value));
+    this.b.switchTo(unwrap);
+    this.b.br(merge, oneValue(this.#instanceInsidePair(value)));
+    this.b.switchTo(merge);
+    this.patternInstances[value] = result;
+    return true;
+  }
+
+  closePatternSubject(value: i32): void {
+    this.patternInstances.delete(value);
+  }
+
+  /** The instance `openPatternSubject` recorded for `value`, or -1. */
+  patternInstanceOf(value: i32): i32 {
+    return if (let (true, instance) = this.patternInstances.get(value)) instance else -1;
+  }
+
+  /** `anyref` for a value held as one, and `eqref` for any other reference. */
+  #heldValType(value: i32): ValType {
+    return if (this.valueTypeOf(value) is ValTypeAnyRef) {
+      new ValTypeAnyRef() as ValType
+    } else {
+      new ValTypeEqRef() as ValType
+    };
+  }
+
+  /**
+   * The instance inside `value`, which a test has shown to be a fat
+   * pointer of some interface, typed as `#heldValType(value)`.
+   */
+  #instanceInsidePair(value: i32): i32 {
+    let base = this.wasm.fatPointerBaseStruct as WasmStruct;
+    let baseVt = new ValTypeRef(base) as ValType;
+    let fat = this.b.emit(IrOp.ref_cast, baseVt, value, this.b.internType(baseVt));
+    let inner = this.b.emit(IrOp.struct_get, new ValTypeAnyRef(), fat,
+        this.b.addRef(new IrRefField(base, 'instance')));
+    if (this.valueTypeOf(value) is ValTypeAnyRef) {
+      return inner;
+    }
+    let eqVt = new ValTypeEqRef() as ValType;
+    return this.b.emit(IrOp.ref_cast, eqVt, inner, this.b.internType(eqVt));
   }
 
   fatPointerInstance(fatPtr: WasmStruct, value: i32): i32 {

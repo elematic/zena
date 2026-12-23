@@ -51,7 +51,8 @@ nothing extra.
 - **`FatPtrBase`**: a struct with the `instance` field alone, the
   supertype of every interface fat pointer struct, so one cast unwraps
   a fat pointer of any interface. It exists only when the operand of
-  some test, or of some `===` ("Identity" below), can hold one.
+  some interface test, of some `===` ("Identity" below) or of some test
+  for a class ("A test for a class" below) can hold one.
 
 The sequence for `x is I` on an `anyref` is then: test for `I`'s own
 fat pointer (true at once), unwrap through `FatPtrBase` if the value is
@@ -154,10 +155,87 @@ its instance before the compare. `identity-anyref-method.zena` has its
 only such compare in a method: reachability finds the compares of a
 function's body and of a method's body in two different walks.
 
+## A test for a class
+
+`value is Note`, `value as Note` and a pattern that names `Note` test
+the value against the struct of the class `Note`. A value held as an
+interface is a fat pointer, and a `ref.test` of a fat pointer against a
+class's struct answers false, whatever instance is inside.
+
+An operand whose static type is an interface is unwrapped by that type,
+as it is for `===`: the code reads the instance out of the fat pointer
+and tests the instance. An operand of a union type with an interface
+among its members is different. Take an interface `Marker`, a class
+`Note` that implements it, and a variable of the type
+`Marker | String`. The variable holds a fat pointer at one time and a
+string at another, and its type does not say which. So the code of the
+test finds out when the program runs, with a `ref.test` of the value
+against `FatPtrBase`.
+
+`FatPtrBase` is an open type, so a test against it calls `is_subtype`
+("The layout" above). Two things keep that call away from tests that
+do not need it.
+
+First, the test against `FatPtrBase` is added only where a fat pointer
+can hold an instance of the class (`classCanBeHeldIn` in
+`type-mapping.zena`). That is so when the class implements one of the
+union's interfaces. It is also so when the class is not `final`,
+because a class that extends it can implement one.
+`waiters is GrowableArray<Waiter>` on a value of the type
+`Waiter | GrowableArray<Waiter>`, where `Waiter` is an interface, stays
+one `ref.test`: `GrowableArray` is `final` and does not implement
+`Waiter`.
+
+Second, `is` and `as` test for the class before they test for a fat
+pointer (`instanceForClass` in `lowering-context.zena`):
+
+1. A `ref.test` of the value against the class's struct. An instance of
+   the class is not a fat pointer. So when this test answers true, the
+   value is kept as it is and step 2 is not run.
+2. A `ref.test` of the value against `FatPtrBase`. A value that is a
+   fat pointer is replaced by the instance inside it, and any other
+   value is kept as it is.
+
+After the two steps, `is` answers with a `ref.test` against the class's
+struct of the value it now has, and `as` casts that value to the
+class's struct. `is` makes this last test in every case, also after
+step 1 answered true. A variable that `value is Note` narrowed is cast
+to `Note` where it is read, and that cast is made after the same two
+steps.
+
+A `match` tests one value with the pattern of each arm, and
+`if (let Note {length} = value)` tests one value with its pattern.
+Patterns have no step 1, because each arm can name another class. When
+at least one pattern names a class that a fat pointer in the value can
+hold, the value is tested against `FatPtrBase` once, before the first
+pattern, and a fat pointer is replaced by the instance inside it
+(`openPatternSubject`). Each pattern that names a class, such as
+`case Note:`, `case Note {length}` or `case Note as note`, then tests
+the instance, or the value itself when it was no fat pointer. A pattern
+that names an interface is not changed by this. It tests the value the
+`match` was given, in the way "The layout" describes.
+
+`FatPtrBase` has to be in the module for the test against it.
+Reachability is the pass that decides which types and functions a
+module has, before any code is generated. It asks `classCanBeHeldIn` of
+every `is`, `as` and pattern in the code it reaches. When one answers
+yes, it sets the flag `WasmModule.classTestOpenSite`, and
+`#layoutTypeTests` then makes `FatPtrBase`.
+
+`tests/language/execution/interfaces/class-test-through-union.zena`
+has each way to write the test.
+`class-test-through-union-classes.zena`, beside it, has classes that
+get the test against `FatPtrBase` and classes that do not. A unit test
+in `codegen-wat_test.zena` counts the `ref.test` instructions in the
+code of an `is`, an `as` and a pattern: three, two and two where the
+test against `FatPtrBase` is added, and one, none and one where it is
+not.
+
 ## What exists only when needed
 
-Nothing above is emitted for a program that tests no interface. The
-discovery walks record each test site with the operand's static type
+None of the structs above is emitted for a program that tests no
+interface, with one exception: `FatPtrBase`, when a `===` or a test for
+a class has an operand that can hold a fat pointer. The discovery walks record each test site with the operand's static type
 (`ReachabilityVisitor.noteTypeTestSites`); a site whose operand is
 statically `I` is not recorded, since the fat pointer test is right for
 it. Once discovery has settled, `#markTypeTestPairs` turns the sites
@@ -199,11 +277,22 @@ codegen with no vtable to pack through, now reaches the type-info path.
 
 ## Limits
 
-- A class-typed operand tested against a class, `y is Square` for `y:
-anyref` holding a `Named` fat pointer around a `Square`, is still a
-  `ref.test` against the class struct and answers false. Seeing
-  through a fat pointer there would unwrap through `FatPtrBase` first,
-  and `FatPtrBase` exists only when an interface test needs it.
+- An `anyref` operand tested against a class, `y is Square` for `y:
+anyref` holding a `Named` fat pointer around a `Square`, is still one
+  `ref.test` against the class struct and answers false
+  (elematic/zena#1928). It is left so because of the cost. An `anyref`
+  names no interface, so `classCanBeHeldIn` could rule out no class,
+  and every test for a class on an `anyref` would get the code of "A
+  test for a class". Each `x as String` would grow by that code, and
+  each `x is Square` that answers false and each `match` would call
+  `is_subtype`.
+- A pattern for a field of a class or a record, or for an element of a
+  tuple, that names a class does not match a value held as an interface
+  either (elematic/zena#1929): `case Box {item: Note {length}}` for an
+  `item` of the type `Marker | String` that holds a `Note` as a
+  `Marker`. The functions that compile a pattern (`ir/patterns.zena`)
+  are given the field's value and not its type, so they cannot ask
+  whether a fat pointer can be there.
 - `==` on two `anyref`s does not unwrap a fat pointer as `===` does. It
   compares the pairs, and does not call the class's `operator ==`
   (elematic/zena#1881).

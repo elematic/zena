@@ -1,0 +1,108 @@
+// @mode: run
+// @result: 111
+// @skip: a pattern for a field or element that names a class does not look inside a value held as an interface (#1929)
+
+// A field or an element of the type `Marker | String` can hold a value
+// held as the interface `Marker`, which is a pair of the instance and a
+// table of methods. A pattern for the field or element that names a
+// class has to look at the instance inside the pair, as a pattern for
+// the whole value does (class-test-through-union.zena). Each function
+// below that takes an `item` is one such pattern.
+//
+// As in that file, a pattern gets its value as a parameter, from a
+// loop over an array of a `Note` and a `Count`, each held as a
+// `Marker`, and a string. So nothing where a pattern is written says
+// which of the three its value is, and a compiler that follows types
+// through the program cannot say before the program runs whether the
+// pattern matches.
+
+interface Marker {}
+
+final class Note implements Marker {
+  length: i32;
+  new(this.length);
+}
+
+final class Count implements Marker {
+  count: i32;
+  new(this.count);
+}
+
+final class Box {
+  item: Marker | String;
+  new(this.item);
+}
+
+/** A `Note` of length 7 held as a `Marker`, a `Count` of 3 held as one, and a string. */
+function values() {
+  let note: Marker = new Note(7);
+  let count: Marker = new Count(3);
+  let all = new FixedArray<Marker | String>(3, 'text');
+  all[0] = note;
+  all[1] = count;
+  return all;
+}
+
+/**
+ * 1 when `test` answers 7 for the first of `values()`, 3 for the
+ * second and 0 for the third, and 0 when any answer is another.
+ */
+function answers(test: (item: Marker | String) => i32): i32 {
+  let all = values();
+  let expected = [7, 3, 0];
+  var right = 0;
+  for (let index in 0..all.length) {
+    if (test(all[index]) == expected[index]) {
+      right += 1;
+    }
+  }
+  return if (right == all.length) 1 else 0;
+}
+
+function numberInClassField(item: Marker | String): i32 {
+  let box = new Box(item);
+  if (let Box {item: Note {length}} = box) {
+    return length;
+  }
+  if (let Box {item: Count {count}} = box) {
+    return count;
+  }
+  return 0;
+}
+
+function numberInRecordField(item: Marker | String): i32 {
+  let record = {item};
+  return match (record) {
+    case {item: Note {length}}: length
+    case {item: Count {count}}: count
+    case _: 0
+  };
+}
+
+function numberInTupleElement(item: Marker | String): i32 {
+  let pair = (item, 1);
+  return match (pair) {
+    case (Note {length}, _): length
+    case (Count {count}, _): count
+    case _: 0
+  };
+}
+
+/** A pattern for a field of a class. */
+export function classField(): i32 {
+  return answers(numberInClassField);
+}
+
+/** A pattern for a field of a record. */
+export function recordField(): i32 {
+  return answers(numberInRecordField);
+}
+
+/** A pattern for an element of a tuple. */
+export function tupleElement(): i32 {
+  return answers(numberInTupleElement);
+}
+
+export function main(): i32 {
+  return classField() + 10 * recordField() + 100 * tupleElement();
+}
