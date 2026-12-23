@@ -2598,6 +2598,31 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
   }
 
   /**
+   * Asks for the check of the function or member that `node` is
+   * written in, when its library left its bodies for reachability to
+   * ask for. A default value is such a node: it is checked with its
+   * function, and a call that leaves the argument out can be walked
+   * before the function is. Whether the check has run by then would
+   * otherwise depend on what the compiler compiled before, and the
+   * function values the walk registers with it.
+   */
+  #checkBodyAround(node: Node, model: SemanticModel): void {
+    let owner = model.index?.ownerOfNode(node.id);
+    if (owner == null) {
+      return;
+    }
+    let deferred = owner.deferredBodies;
+    if (deferred == null) {
+      return;
+    }
+    var around = owner.getParent(node);
+    while (around != null && !(around is Module)) {
+      deferred.checkBodyOfNode(around.id as i32);
+      around = owner.getParent(around);
+    }
+  }
+
+  /**
    * Default argument expressions are spliced from the callee's AST into
    * the caller's argument list without re-checking them in the caller, so
    * globals they name are absent from the caller's dependency records and
@@ -2614,6 +2639,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     }
     var i = orig;
     while (i < args.length) {
+      this.#checkBodyAround(args[i], model);
       walkEnter(args[i], (n) => {
         if (n is Identifier) {
           let sym = model.resolve(n);

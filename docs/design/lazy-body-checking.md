@@ -86,7 +86,7 @@ walking, not of the whole program, which is what makes the two fuse into
 one worklist: dequeue a function, check its body if it is not checked
 yet, walk it, enqueue what it reaches.
 
-The checker is asked for a body at six call sites, each one just before
+The checker is asked for a body at seven call sites, each one just before
 something reads node types that only a body check writes:
 
 - `processQueues`, both branches — a symbol referrer before
@@ -99,6 +99,18 @@ something reads node types that only a body check writes:
   visitor, which a use site reaches on demand as well as the queue walk.
 - `Specializer.instantiateGenericFunction`, which reads the generic
   arrow's checked type to build the specialization's signature.
+- The visitor's walk of a call that leaves out an argument with a
+  default value (`#noteSplicedDefaultGlobals`). The default value is
+  part of the callee, is checked with the callee's body, and is in the
+  call's argument list. The walk reads its types to register a function
+  it names as a function value, and the call can be walked before the
+  callee is dequeued.
+
+A read that does not ask first still finds the types when something
+else asked earlier, and one compiler can compile several programs
+(`CompileSession`). So a missing call shows up as a module whose bytes
+depend on the programs compiled before it:
+`codegen-determinism_test.zena` has that case for the last call site.
 
 Each call is a no-op for a body already checked and for an id that names
 nothing the module deferred, so the hot loop pays one null field read on
