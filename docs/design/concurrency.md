@@ -1495,12 +1495,26 @@ no encoder, and a program that puts an instance of one in a message
 gets an error when the compiler generates code. The checker refuses
 such a class earlier only when the class can be extended. A `final`
 class it takes to be Sendable when the types of its fields are
-([Sendable types](#sendable-types)). By that rule a `MessageWriter` is
-Sendable:
-its fields are numbers. One of them is an address in the sender's
-linear memory, which means nothing in the receiver. The library has
-several classes like it, so the compiler copies the fields of a library
-class only when the class has declared `Sendable`.
+([Sendable types](#sendable-types)). By that rule a `BumpAllocator` of
+`zena:memory` is Sendable: its fields are numbers. They are addresses
+in the sender's linear memory, which mean nothing in the receiver.
+
+The library has more classes that would arrive wrong if their fields
+were copied. Most of them hold an address or a handle of the host, as
+an `Extension` does. A `Regex` holds neither, and would still arrive
+wrong. Each state of its compiled
+pattern has a number that says when the matcher last visited the state,
+and the numbers come from a counter in a library variable. The
+receiver's counter starts at 0, so in time it reaches a number that a
+copied state already has. The matcher then takes that state for
+visited and skips it, and nothing reports the wrong match.
+
+So the compiler copies the fields of a library class only when the
+class has declared `Sendable`. A library class that should have
+declared it and did not is a compile error in the program that sends
+one. The other rule would copy every `final` library class unless the
+class says that it cannot be sent. A class that should have said so
+and did not would be copied wrongly, with no error.
 
 A `GrowableArray<T>` is the one class whose fields are not all copied
 as they are. It keeps its elements in an array that is longer than the
