@@ -35,8 +35,7 @@ import { FileType, exists, listDir, readFile, readFileBytes, writeFile } from 'z
 import { hex } from 'zena:encoding';
 import { JsonArray, JsonObject } from 'zena:json';
 import { join2 } from 'zena:path';
-import { formatTimestamp } from 'zena:time';
-import { now } from 'wasi:clocks/system-clock';
+import { now } from 'zena:time';
 import { Cid } from 'atproto/cid';
 import { BlobRef, fromJson, toJson } from 'atproto/data';
 import { KeyType, formatDidKey, publicKeyFor } from 'atproto/didkey';
@@ -618,7 +617,7 @@ async function prepareRelease(target: WorkspacePackage, manifest: Manifest, did:
   // checked as the registry and every fetch will check it before anything is
   // uploaded.
   let blob = new BlobRef(Cid.forBlob(archive), SOURCE_MIME_TYPE, archive.length as i64);
-  let release = new Release(manifest.version as Version, formatTimestamp(nowNanos()),
+  let release = new Release(manifest.version as Version, now().toString({ fractionalSecondDigits: 3 }),
       new FixedArray<Artifact>(1, Artifact.whole(SOURCE, blob)), await dependenciesOf(target, manifest),
       // The language version it was published with: this zena's compiler's
       // (docs/design/language-versions.md).
@@ -701,7 +700,7 @@ export function approvals(answer: JsonObject): String {
 
 /** Writes the maintainer's attestation of the record at `uri` to their own repository. */
 export async function attest(session: AccountSession, uri: String, cid: Cid): Future<void> {
-  let attestation = new Attestation(uri, cid, formatTimestamp(nowNanos()));
+  let attestation = new Attestation(uri, cid, now().toString({ fractionalSecondDigits: 3 }));
   let input = new JsonObject();
   input['repo'] = session.did;
   input['collection'] = ATTESTATION_TYPE;
@@ -777,11 +776,6 @@ async function addFiles(dir: String, prefix: String, published: PublishedFiles,
       files[relative] = await readFileBytes(path);
     }
   }
-}
-
-function nowNanos(): i64 {
-  let instant = now();
-  return instant.seconds * (1000000000 as i64) + (instant.nanoseconds as i64);
 }
 
 function strings(items: Array<String>): JsonArray {
