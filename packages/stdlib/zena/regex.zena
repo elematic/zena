@@ -1025,7 +1025,8 @@ final class State {
   var cap = 0;
   var out1: State | null = null;
   var out2: State | null = null;
-  var lastList = 0;
+  /** The number of the step that last visited this state (`nextStep`). */
+  var lastList: i64 = 0;
 
   new(kind: StateType) : kind = kind;
 }
@@ -1511,8 +1512,23 @@ final class NfaCompiler {
 // NFA Simulation - Thompson's algorithm for NFA execution with captures
 // ============================================================================
 
-// Global epoch counter to ensure unique listIds across all NFA simulations
-var nfaEpoch = 0;
+/**
+ * The number of the last step of any simulation. A simulation marks
+ * each state it visits in a step with the step's number
+ * (`State.lastList`), and does not visit a state again that already
+ * has it. The marks stay on the states when the simulation ends. So a
+ * step's number has to be one that no step had before, in this
+ * simulation or an earlier one: with a number that an earlier step had,
+ * a state that was last visited in that step would count as visited.
+ * It is an `i64` so that it never comes back to a number it had.
+ */
+var lastStep: i64 = 0;
+
+/** A number for a new step, which no step had before. */
+function nextStep() {
+  lastStep = lastStep + 1;
+  return lastStep;
+}
 
 // A Thread represents the state of a single path through the NFA.
 // Following Go's implementation, each thread carries its own capture array.
@@ -1549,7 +1565,8 @@ final class QueueEntry {
 final class NfaRunner {
   var #start: State;
   #matchState: State;
-  var #listId = 0;
+  /** The number of the step being run (`nextStep`). */
+  var #listId: i64 = 0;
   var #numCap: i32;
   var #matched = false;
   #matchCap = new Array<i32>();
@@ -1562,9 +1579,6 @@ final class NfaRunner {
       this.#matchCap.push(0 - 1);
       i += 1;
     }
-    // Start from global epoch to avoid conflicts with previous simulations
-    nfaEpoch = nfaEpoch + 1000;
-    this.#listId = nfaEpoch;
   }
 
   // Check if the NFA matches anywhere in the input, starting search from startSearchPos
@@ -1603,7 +1617,7 @@ final class NfaRunner {
     var nextq = new Array<Thread>();
 
     // Create initial thread and set capture 0 (whole match start) to startPos
-    this.#listId = this.#listId + 1;
+    this.#listId = nextStep();
     let initCap = new Array<i32>();
     var i = 0;
     while (i < this.#numCap) {
@@ -1624,7 +1638,7 @@ final class NfaRunner {
         break;
       }
 
-      this.#listId = this.#listId + 1;
+      this.#listId = nextStep();
       nextq = new Array<Thread>();
 
       // Process each thread in current queue
@@ -2096,10 +2110,7 @@ export final class Regex {
     let inputLen = input.length;
     var clist = new Array<State>();
     var nlist = new Array<State>();
-    // Use global epoch to avoid conflicts with NfaRunner's listId
-    nfaEpoch = nfaEpoch + 1000;
-    var listId = nfaEpoch;
-    listId = listId + 1;
+    var listId = nextStep();
     this.#addStateForLength(clist, this.#start as State, listId);
     var pos = startPos;
     var lastMatchPos = 0 - 1;
@@ -2114,7 +2125,7 @@ export final class Regex {
     }
     while (pos < inputLen && clist.length > 0) {
       let c = input.getByteAt(pos);
-      listId = listId + 1;
+      listId = nextStep();
       nlist = new Array<State>();
       i = 0;
       while (i < clist.length) {
@@ -2157,7 +2168,7 @@ export final class Regex {
     return lastMatchPos - startPos;
   }
 
-  #addStateForLength(list: GrowableArray<State>, s: State, listId: i32): void {
+  #addStateForLength(list: GrowableArray<State>, s: State, listId: i64): void {
     if (s.lastList == listId) {
       return;
     }
