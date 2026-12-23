@@ -1,0 +1,41 @@
+// @mode: run
+// @result: 33
+// A generic resource class without a `dispose` of its own, made only
+// inside a generic function and dropped by that function's caller. The
+// compiler writes the class's `dispose` from its owned fields, and
+// registers it for `Pair<i32, String>` when the caller's drop is found,
+// which is before `make<i32, String>` is walked and the class laid out.
+import {Disposable, Own} from 'zena:core';
+
+var released = 0;
+
+resource class Part {
+  #weight: i32;
+
+  new(weight: i32) : #weight = weight;
+
+  [Disposable.dispose](this: Own<this>): void {
+    released += this.#weight;
+  }
+}
+
+resource class Pair<A, B> {
+  #first: Own<Part>;
+  #second: Own<Part>;
+
+  new(this.#first, this.#second) {}
+}
+
+function make<A, B>(first: i32, second: i32): Own<Pair<A, B>> {
+  return new Pair<A, B>(new Part(first), new Part(second));
+}
+
+export function main(): i32 {
+  if (true) {
+    let pair = make<i32, String>(1, 2);
+  }
+  if (true) {
+    let pair = make<boolean, i32>(10, 20);
+  }
+  return released;
+}

@@ -3236,6 +3236,22 @@ export function lowerSyntheticDispose(cx: LoweringContext): IrBody {
   let thisParam = cx.b.blockParam(entry, sig.params[0]);
   cx.b.switchTo(entry);
   cx.thisValue = thisParam;
+  // The receiver is `structref` when the function was registered before
+  // its class had a struct: a drop of a generic class's specialization
+  // can be walked before the code that makes the instance. The fields
+  // are read from the class's struct, so the receiver is cast to it.
+  if (!(sig.params[0] is ValTypeRef)) {
+    let ctOpt = cx.func.classType;
+    if (ctOpt == null) {
+      bail(cx, 'synthetic dispose without class');
+    }
+    let info = if (let (true, ci) = cx.wasm.classInfos.get(getClassKey(ctOpt))) ci else null;
+    if (info == null) {
+      bail(cx, 'synthetic dispose class not discovered');
+    }
+    let castVt = new ValTypeRef(info.structType) as ValType;
+    cx.thisValue = cx.b.emit(IrOp.ref_cast, castVt, thisParam, cx.b.internType(castVt));
+  }
   emitMarkDropped(cx);
 
   let names = new Array<String>();
