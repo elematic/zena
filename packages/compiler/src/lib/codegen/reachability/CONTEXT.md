@@ -423,7 +423,10 @@ a function as a tuple does. Its parts are the slots of the union's
 layout and not the elements of its tuples, so the visitor goes down
 through the types that `messageUnionParts` gives: a slot that some
 tuple leaves empty is written as `T | null`, and a slot that tuples
-fill with numbers of different types as an `i32`.
+fill with numbers of different types as an `i32`. The union of a
+`TupleUnionPart` has its tuples sorted (`tupleUnionOf`), and the
+function's key is that union's. So `A | B` and `B | A` get one
+function, and a message written as one can be read as the other.
 
 A class's function is registered before its fields are walked, which is
 what ends the walk of a class that holds its own type. A decoder makes
