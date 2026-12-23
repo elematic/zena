@@ -81,6 +81,8 @@ let implementations = [
   ('zena-v8', 'the Zena port at -O2 for the zena-js target, on Node'),
   ('rust-wasmtime', 'the Rust port at opt-level 3, on Wasmtime (`wasmtime run`)'),
   ('rust-v8', 'the Rust port at opt-level 3, on Node'),
+  ('assemblyscript-wasmtime', 'the AssemblyScript port at -O3, on Wasmtime (`wasmtime run`)'),
+  ('assemblyscript-v8', 'the AssemblyScript port at -O3, on Node'),
 ];
 
 async function mustRun(argv: GrowableArray<String>, what: String): Future<void> {
@@ -162,6 +164,31 @@ async function buildRust(): Future<String> {
 }
 
 /**
+ * Builds the AssemblyScript port as a Wasm module and returns the module's
+ * path. The module is a WASI preview 1 command (see
+ * `assemblyscript/wasi_snapshot_preview1.ts`).
+ */
+async function buildAssemblyScript(): Future<String> {
+  let module = `${outDirectory}/assemblyscript.wasm`;
+  await mustRun(
+    growable([
+      './node_modules/.bin/asc',
+      `${sourceDirectory}/assemblyscript/harness.ts`,
+      '-o',
+      module,
+      '-O3',
+      '--runtime',
+      'incremental',
+      // What a `throw` calls, in place of an `abort` imported from the host.
+      '--use',
+      `abort=${sourceDirectory}/assemblyscript/harness/onAbort`,
+    ]),
+    'the build of the AssemblyScript port',
+  );
+  return module;
+}
+
+/**
  * The command that runs `module`, a WASI preview 1 command, on the engine
  * that the implementation called `name` ends with.
  */
@@ -185,6 +212,9 @@ function wasiCommand(name: String, module: String): GrowableArray<String> {
 async function prepare(name: String): Future<GrowableArray<String>> {
   if (name.startsWith('rust-')) {
     return wasiCommand(name, await buildRust());
+  }
+  if (name.startsWith('assemblyscript-')) {
+    return wasiCommand(name, await buildAssemblyScript());
   }
   if (name == 'js-v8') {
     let upstream = await fetchUpstream();
@@ -466,7 +496,7 @@ export async function main(): Future<void> {
       console.log(parser.formatHelp());
       console.log('\nImplementations:');
       for (let (name, description) in implementations) {
-        console.log(`  ${padRight(name, nameWidth)} ${description}`);
+        console.log(`  ${padRight(name, cellWidth)} ${description}`);
       }
       return;
     }

@@ -1,0 +1,105 @@
+// This code is derived from the SOM benchmarks, see AUTHORS.md file.
+//
+// Copyright (c) 2015-2016 Stefan Marr <git@stefan-marr.de>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the 'Software'), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED 'AS IS', WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+// Ported to AssemblyScript from the JavaScript version of Are We Fast Yet.
+
+import {Benchmark, ResultBenchmark} from './benchmark';
+import {Random} from './som';
+
+class Ball {
+  x: i32;
+  y: i32;
+  xVel: i32;
+  yVel: i32;
+
+  constructor(random: Random) {
+    this.x = random.next() % 500;
+    this.y = random.next() % 500;
+    this.xVel = (random.next() % 300) - 150;
+    this.yVel = (random.next() % 300) - 150;
+  }
+
+  bounce(): bool {
+    const xLimit = 500;
+    const yLimit = 500;
+    let bounced = false;
+
+    this.x += this.xVel;
+    this.y += this.yVel;
+
+    if (this.x > xLimit) {
+      this.x = xLimit;
+      this.xVel = -abs(this.xVel);
+      bounced = true;
+    }
+
+    if (this.x < 0) {
+      this.x = 0;
+      this.xVel = abs(this.xVel);
+      bounced = true;
+    }
+
+    if (this.y > yLimit) {
+      this.y = yLimit;
+      this.yVel = -abs(this.yVel);
+      bounced = true;
+    }
+
+    if (this.y < 0) {
+      this.y = 0;
+      this.yVel = abs(this.yVel);
+      bounced = true;
+    }
+
+    return bounced;
+  }
+}
+
+class Bounce extends ResultBenchmark<i32> {
+  benchmark(): i32 {
+    const random = new Random();
+    const ballCount = 100;
+    let bounces = 0;
+    const balls = new StaticArray<Ball>(ballCount);
+
+    for (let i = 0; i < ballCount; i += 1) {
+      balls[i] = new Ball(random);
+    }
+
+    for (let i = 0; i < 50; i += 1) {
+      for (let j = 0; j < balls.length; j += 1) {
+        if (balls[j].bounce()) {
+          bounces += 1;
+        }
+      }
+    }
+    return bounces;
+  }
+
+  verifyResult(result: i32): bool {
+    return result == 1331;
+  }
+}
+
+export function newInstance(): Benchmark {
+  return new Bounce();
+}

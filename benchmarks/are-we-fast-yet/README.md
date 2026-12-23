@@ -96,13 +96,15 @@ no `--implementations` it runs every implementation. Run it from the
 repository's root, on a machine that is doing nothing else: it prints the
 load average it started at.
 
-| Implementation  | What runs                                                             |
-| :-------------- | :-------------------------------------------------------------------- |
-| `js-v8`         | The suite's JavaScript version, on Node                               |
-| `zena-wasmtime` | This port at `-O2`, on Wasmtime (`zena run`)                          |
-| `zena-v8`       | This port at `-O2` for the `zena-js` target (`harness-js.zena`), Node |
-| `rust-wasmtime` | The Rust version in `rust/` at `opt-level=3`, on `wasmtime run`       |
-| `rust-v8`       | The same module, on Node                                              |
+| Implementation            | What runs                                                                   |
+| :------------------------ | :-------------------------------------------------------------------------- |
+| `js-v8`                   | The suite's JavaScript version, on Node                                     |
+| `zena-wasmtime`           | This port at `-O2`, on Wasmtime (`zena run`)                                |
+| `zena-v8`                 | This port at `-O2` for the `zena-js` target (`harness-js.zena`), Node       |
+| `rust-wasmtime`           | The Rust version in `rust/` at `opt-level=3`, on `wasmtime run`             |
+| `rust-v8`                 | The same module, on Node                                                    |
+| `assemblyscript-wasmtime` | The AssemblyScript version in `assemblyscript/` at `-O3`, on `wasmtime run` |
+| `assemblyscript-v8`       | The same module, on Node                                                    |
 
 How a time is taken:
 
@@ -250,6 +252,44 @@ object is held the way a Rust program would hold it:
 An object is freed when its owner is dropped, so an iteration's time has
 the freeing of everything it allocated in it. Storage shows this most: it
 allocates 5.5 million small arrays in an iteration and frees each one.
+
+## The AssemblyScript version
+
+`assemblyscript/` holds a version in
+[AssemblyScript](https://www.assemblyscript.org), also ported from the
+JavaScript version file by file. `asc` is one of the repository's npm
+dependencies:
+
+```sh
+./node_modules/.bin/asc benchmarks/are-we-fast-yet/assemblyscript/harness.ts \
+  -o benchmarks/out/are-we-fast-yet/assemblyscript.wasm -O3 --runtime incremental \
+  --use abort=benchmarks/are-we-fast-yet/assemblyscript/harness/onAbort
+wasmtime run benchmarks/out/are-we-fast-yet/assemblyscript.wasm Richards 3 100
+```
+
+- **It is a WASI command**, like the Rust version, with the same five
+  imports. AssemblyScript names the module of an import after the file
+  that declares the function, so the declarations are in a file called
+  `wasi_snapshot_preview1.ts`.
+- **Its garbage collector is its own.** AssemblyScript does not use Wasm's
+  garbage-collected types. Objects are in linear memory, and the collector
+  is compiled into the module: `--runtime incremental`, which is `asc`'s
+  default.
+- **A `throw` ends the program.** AssemblyScript has no `catch`, and
+  compiles `throw` to a call of an `abort` function that it imports from
+  the host. `--use abort=…` gives it `onAbort` in `harness.ts` in its place,
+  which prints the error and exits with status 1.
+- **It has no closures.** A function expression cannot use the variables
+  around it. Each method of `som.ts` that takes a function has a second
+  form, such as `forEachWith`, that also takes a context object and passes
+  it to the function, and a caller puts the variables its function needs
+  in the context. Richards' task functions take the scheduler as a
+  parameter.
+- **A typed result**, as in the Zena port: `ResultBenchmark<T>` in
+  `benchmark.ts`.
+- **Arrays of a fixed size are `StaticArray<T>`**, the storage of `Vector`
+  and the buckets of `Dictionary` included. Index checks are on: the port
+  does not use `unchecked()`.
 
 ## Workarounds
 
