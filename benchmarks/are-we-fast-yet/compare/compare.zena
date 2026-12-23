@@ -1,0 +1,587 @@
+/**
+ * Runs the Are We Fast Yet benchmarks on several implementations and prints
+ * their times side by side. Run it from the repository's root:
+ *
+ *   ./target/release/zena run --allow-spawn --dir .::. --dir /proc::/proc \
+ *     benchmarks/are-we-fast-yet/compare/compare.zena [options] [benchmark...]
+ *
+ * or `npm run bench:awfy -- [options] [benchmark...]`. With no benchmark
+ * named it runs all 14. `--help` lists the options and the implementations.
+ *
+ * An implementation is a command that takes the harness's arguments,
+ * `<benchmark> <num-iterations> <inner-iter>`, and prints a line for each
+ * iteration: `Richards: iterations=1 runtime: 99338us`. The program times
+ * its own iterations, so starting the process and the engine, and compiling
+ * and instantiating a Wasm module, are not in those times.
+ *
+ * A sample is one process: the tool starts the command, reads those lines,
+ * leaves out the first iterations, in which a just-in-time compiler is still
+ * warming up, and takes the mean of the rest. It takes the samples of a
+ * benchmark in rounds, one process of each implementation per round, and
+ * hands them to `zena:bench`, which gives each implementation's mean time
+ * with a 95% confidence interval and the interval of the difference between
+ * each pair. A second table shows how much the iterations of a process, and
+ * the processes, differ among themselves.
+ */
+
+import {ArgParser, OptionType} from 'zena:args';
+import {
+  analyze,
+  BenchOptions,
+  BenchReport,
+  BenchResult,
+  collectMachineInfo,
+  formatFixed,
+  NamedSamples,
+  nowMs,
+  reportToJson,
+  reportToString,
+  summarize,
+} from 'zena:bench';
+import {exit, getArguments} from 'zena:cli';
+import {growable, join, StringBuilder} from 'zena:core';
+import {HashSet} from 'zena:collections';
+import {exists, mkdir, writeFile} from 'zena:fs';
+import {JsonBuilder} from 'zena:json';
+import {exp, log, sqrt} from 'zena:math';
+import {run} from 'zena:process';
+
+import {iterationTimes} from './harness-output.zena';
+
+let sourceDirectory = 'benchmarks/are-we-fast-yet';
+let outDirectory = 'benchmarks/out/are-we-fast-yet';
+let zena = './target/release/zena';
+
+/** Where the versions in other languages come from, and at which commit. */
+let upstreamRepository = 'https://github.com/smarr/are-we-fast-yet.git';
+let upstreamCommit = '18be3568b637d26f84fb6b2d2aa108436cd7cfb9';
+
+/** Each benchmark with the `inner-iter` the suite's `rebench.conf` gives it. */
+let benchmarks = [
+  ('CD', 250),
+  ('DeltaBlue', 12000),
+  ('Havlak', 1500),
+  ('Json', 100),
+  ('Richards', 100),
+  ('Bounce', 1500),
+  ('List', 1500),
+  ('Mandelbrot', 500),
+  ('NBody', 250000),
+  ('Permute', 1000),
+  ('Queens', 1000),
+  ('Sieve', 3000),
+  ('Storage', 1000),
+  ('Towers', 600),
+];
+
+/** Each implementation's name, and what it is. */
+let implementations = [
+  ('js-v8', "the suite's JavaScript version, on Node"),
+  ('zena-wasmtime', 'the Zena port at -O2, on Wasmtime (`zena run`)'),
+  ('zena-v8', 'the Zena port at -O2 for the zena-js target, on Node'),
+];
+
+async function mustRun(argv: GrowableArray<String>, what: String): Future<void> {
+  let result = await run(argv);
+  if (!result.succeeded()) {
+    throw new Error(`${what} failed (${join(argv, ' ')}):\n${result.stdout}${result.stderr}`);
+  }
+}
+
+async function ensureDirectory(path: String): Future<void> {
+  if (!await exists(path)) {
+    await mkdir(path);
+  }
+}
+
+/**
+ * Fetches the suite's repository at `upstreamCommit` into the output
+ * directory, once, and returns the directory of its checkout.
+ */
+async function fetchUpstream(): Future<String> {
+  let directory = `${outDirectory}/upstream-${upstreamCommit}`;
+  if (!await exists(`${directory}/benchmarks`)) {
+    console.log(`Fetching ${upstreamRepository} at ${upstreamCommit} ...`);
+    await mustRun(growable(['git', 'init', '--quiet', directory]), 'git init');
+    await mustRun(
+      growable([
+        'git',
+        '-C',
+        directory,
+        'fetch',
+        '--quiet',
+        '--depth',
+        '1',
+        upstreamRepository,
+        upstreamCommit,
+      ]),
+      'git fetch',
+    );
+    await mustRun(
+      growable(['git', '-C', directory, 'checkout', '--quiet', 'FETCH_HEAD']),
+      'git checkout',
+    );
+  }
+  return directory;
+}
+
+/**
+ * Builds what the implementation called `name` needs and returns the
+ * command that runs its harness, to which the harness's arguments are
+ * appended.
+ */
+async function prepare(name: String): Future<GrowableArray<String>> {
+  if (name == 'js-v8') {
+    let upstream = await fetchUpstream();
+    return growable(['node', `${upstream}/benchmarks/JavaScript/harness.js`]);
+  }
+  if (name == 'zena-wasmtime') {
+    let module = `${outDirectory}/zena.wasm`;
+    await mustRun(
+      growable([zena, '-O2', 'build', `${sourceDirectory}/harness.zena`, '-o', module]),
+      'the build for Wasmtime',
+    );
+    return growable([zena, 'run', module]);
+  }
+  if (name == 'zena-v8') {
+    let module = `${outDirectory}/zena-js.wasm`;
+    await mustRun(
+      growable([
+        zena,
+        '-O2',
+        'build',
+        '--target',
+        'zena-js',
+        `${sourceDirectory}/harness-js.zena`,
+        '-o',
+        module,
+      ]),
+      'the build for the zena-js target',
+    );
+    // `run-on-node.js` imports the JavaScript runtime's build output.
+    await mustRun(
+      growable([zena, 'build', './packages/runtime-js:build']),
+      'the build of the JavaScript runtime',
+    );
+    return growable(['node', `${sourceDirectory}/compare/run-on-node.js`, module]);
+  }
+  throw new Error(`No implementation is called ${name}`);
+}
+
+/**
+ * Runs `command` once for `iterations` iterations of `benchmark` and returns
+ * the time of each, in milliseconds.
+ */
+async function measure(
+  command: GrowableArray<String>,
+  benchmark: String,
+  iterations: i32,
+  innerIterations: i32,
+): Future<GrowableArray<f64>> {
+  let argv = new GrowableArray<String>();
+  for (let part in command) {
+    argv.push(part);
+  }
+  argv.push(benchmark);
+  argv.push(`${iterations}`);
+  argv.push(`${innerIterations}`);
+
+  let result = await run(argv);
+  if (!result.succeeded()) {
+    throw new Error(`${join(argv, ' ')} failed:\n${result.stdout}${result.stderr}`);
+  }
+
+  let times = iterationTimes(result.stdout);
+  if (times.length != iterations) {
+    throw new Error(
+      `${join(argv, ' ')} printed ${times.length} times, not ${iterations}:\n${result.stdout}`,
+    );
+  }
+  return times;
+}
+
+/** `text`, `count` times over. */
+function repeated(text: String, count: i32) {
+  let all = new StringBuilder();
+  // The loop variable has a name because `for (let _ in ...)` does not
+  // compile before #1941.
+  for (let i in 0..count) {
+    all.append(text);
+  }
+  return all.toString();
+}
+
+/**
+ * The columns `text` takes on a terminal line. Every character the table
+ * prints, `±` included, is one UTF-16 unit and one column wide.
+ */
+function columns(text: String) {
+  return text.utf16.length;
+}
+
+function padLeft(text: String, width: i32) {
+  return repeated(' ', width - columns(text)) + text;
+}
+
+function padRight(text: String, width: i32) {
+  return text + repeated(' ', width - columns(text));
+}
+
+function dashes(count: i32) {
+  return repeated('-', count);
+}
+
+let nameWidth = 14;
+let cellWidth = 24;
+
+function row(name: String, cells: GrowableArray<String>) {
+  let line = new StringBuilder();
+  line.append(`| ${padRight(name, nameWidth)} |`);
+  for (let cell in cells) {
+    line.append(` ${padLeft(cell, cellWidth)} |`);
+  }
+  return line.toString();
+}
+
+/** The processes of one implementation that ran one benchmark. */
+final class Processes {
+  /** The time of every iteration of each process, the warm-up included. */
+  iterations = new GrowableArray<GrowableArray<f64>>();
+  /** Each process's sample: the mean of its iterations after the warm-up. */
+  samples = new GrowableArray<f64>();
+  /** The sum of the variances of each process's iterations after the warm-up. */
+  var #variances = 0.0;
+
+  add(times: GrowableArray<f64>, warmup: i32): void {
+    let stats = summarize(times.slice(warmup, times.length));
+    this.iterations.push(times);
+    this.samples.push(stats.mean);
+    this.#variances += stats.variance;
+  }
+
+  /**
+   * The standard deviation of an iteration's time within a process: the
+   * square root of the mean of the processes' variances.
+   */
+  deviationWithinProcess: f64 {
+    get {
+      return sqrt(this.#variances / (this.samples.length as f64));
+    }
+  }
+}
+
+/** One benchmark's samples on every implementation, analyzed. */
+final class Comparison {
+  benchmark: String;
+  innerIterations: i32;
+  processes: HashMap<String, Processes>;
+  report: BenchReport;
+
+  new(this.benchmark, this.innerIterations, this.processes, this.report);
+}
+
+function resultOf(report: BenchReport, name: String): BenchResult {
+  for (let result in report.results) {
+    if (result.name == name) {
+      return result;
+    }
+  }
+  throw new Error(`There are no samples of ${name}`);
+}
+
+/**
+ * A cell of the table: the mean, half the width of its confidence interval
+ * as a percentage of the mean and, when there is a `baseline` other than
+ * `result`, the mean relative to the baseline's. A `~` before that ratio
+ * says that the interval of the difference between the two includes zero.
+ */
+function cell(result: BenchResult, baseline: BenchResult?): String {
+  let stats = result.stats;
+  let halfWidth = (stats.ciHigh - stats.ciLow) / 2.0 / stats.mean * 100.0;
+  let time = `${formatFixed(stats.mean, 2)} ±${formatFixed(halfWidth, 1)}%`;
+  if (baseline == null || baseline === result) {
+    return time;
+  }
+  var unsure = '';
+  for (let difference in result.differences) {
+    if (difference.vs == baseline.name && !difference.diff.excludesZero()) {
+      unsure = '~';
+    }
+  }
+  return `${time} (${unsure}${formatFixed(stats.mean / baseline.stats.mean, 2)}x)`;
+}
+
+/**
+ * A cell of the table of spreads: the standard deviation of an iteration
+ * within a process, then that of the processes' means, each as a percentage
+ * of the mean.
+ */
+function spreadCell(result: BenchResult, processes: Processes): String {
+  let mean = result.stats.mean;
+  let within = processes.deviationWithinProcess / mean * 100.0;
+  let between = result.stats.stdDev / mean * 100.0;
+  return `${formatFixed(within, 1)}% / ${formatFixed(between, 1)}%`;
+}
+
+function toJson(comparisons: GrowableArray<Comparison>, iterations: i32, warmup: i32) {
+  let json = new JsonBuilder();
+  json
+    .beginObject()
+    .key('upstreamCommit')
+    .string(upstreamCommit)
+    .key('iterations')
+    .i32(iterations)
+    .key('warmup')
+    .i32(warmup)
+    .key('benchmarks')
+    .beginArray();
+  for (let comparison in comparisons) {
+    json
+      .beginObject()
+      .key('benchmark')
+      .string(comparison.benchmark)
+      .key('innerIterations')
+      .i32(comparison.innerIterations)
+      .key('report')
+      .raw(reportToJson(comparison.report))
+      .key('iterationsMs')
+      .beginObject();
+    for (let {key as name, value as processes} in comparison.processes) {
+      json.key(name).beginArray();
+      for (let times in processes.iterations) {
+        json.beginArray();
+        for (let time in times) {
+          json.f64(time);
+        }
+        json.endArray();
+      }
+      json.endArray();
+    }
+    json.endObject().endObject();
+  }
+  json.endArray().endObject();
+  return json.toString();
+}
+
+export async function main(): Future<void> {
+  let allNames = new GrowableArray<String>();
+  for (let (name, _) in implementations) {
+    allNames.push(name);
+  }
+  let parser = new ArgParser({
+    name: 'compare.zena',
+    help: 'Times the Are We Fast Yet benchmarks on several implementations.\n' +
+      'Arguments: the benchmarks to run (default: all).',
+    options: {
+      'implementations' => {
+        defaultVal: join(allNames, ','),
+        help: 'The implementations to run, separated by commas',
+      },
+      'samples' => {
+        type: OptionType.Int,
+        defaultVal: '10',
+        help: 'Processes started for each benchmark on each implementation',
+      },
+      'iterations' => {
+        type: OptionType.Int,
+        defaultVal: '20',
+        help: 'Iterations of a benchmark in one process',
+      },
+      'warmup' => {
+        type: OptionType.Int,
+        defaultVal: '10',
+        help: 'Leading iterations of a process left out of its sample',
+      },
+      'baseline' => {
+        defaultVal: 'js-v8',
+        help: 'The implementation the other times are shown relative to',
+      },
+      'details' => {
+        type: OptionType.Flag,
+        help: 'Also print the difference between each pair of implementations',
+      },
+      'json' => {help: 'Also write every statistic and iteration to this file'},
+      'help' => {type: OptionType.Flag, abbr: 'h', help: 'Print this text'},
+    },
+  });
+
+  try {
+    let parsed = parser.parse(getArguments(), 1);
+    if (parsed.getFlag('help')) {
+      console.log(parser.formatHelp());
+      console.log('\nImplementations:');
+      for (let (name, description) in implementations) {
+        console.log(`  ${padRight(name, nameWidth)} ${description}`);
+      }
+      return;
+    }
+
+    let sampleCount = parsed.getInt('samples') ?? 10;
+    let iterations = parsed.getInt('iterations') ?? 20;
+    let warmup = parsed.getInt('warmup') ?? 10;
+    let baseline = parsed.getOption('baseline') ?? 'js-v8';
+    if (warmup < 0 || warmup >= iterations) {
+      throw new Error('--warmup must be less than --iterations');
+    }
+    if (sampleCount < 2) {
+      throw new Error('--samples must be at least 2: one sample has no confidence interval');
+    }
+
+    let selected = growable((parsed.getOption('implementations') ?? '').split(','));
+    for (let name in selected) {
+      if (!allNames.contains(name)) {
+        throw new Error(`No implementation is called ${name}`);
+      }
+    }
+
+    let chosen = new GrowableArray<(String, i32)>();
+    let known = new HashSet<String>();
+    for (let (benchmark, innerIterations) in benchmarks) {
+      known.add(benchmark);
+      if (parsed.rest.length == 0 || parsed.rest.contains(benchmark)) {
+        chosen.push((benchmark, innerIterations));
+      }
+    }
+    for (let requested in parsed.rest) {
+      if (!known.has(requested)) {
+        throw new Error(`No benchmark is called ${requested}`);
+      }
+    }
+
+    await ensureDirectory('benchmarks/out');
+    await ensureDirectory(outDirectory);
+    let commands = new HashMap<String, GrowableArray<String>>();
+    for (let name in selected) {
+      console.log(`Preparing ${name} ...`);
+      commands[name] = await prepare(name);
+    }
+
+    let hasBaseline = selected.contains(baseline);
+    console.log('');
+    console.log(
+      'Mean milliseconds per iteration, with half the width of its 95% confidence interval.',
+    );
+    console.log(
+      `A sample is one process: ${iterations} iterations, of which the first ${warmup} are ` +
+        `left out. ${sampleCount} samples of each implementation, taken in rounds.`,
+    );
+    if (hasBaseline) {
+      console.log(
+        `In parentheses: the mean relative to ${baseline}'s. A ~ marks a difference from ` +
+          `${baseline} whose interval includes zero.`,
+      );
+    }
+    let machine = await collectMachineInfo();
+    if (machine.load1 >= 0.0) {
+      console.log(
+        `Load average at the start: ${formatFixed(machine.load1, 2)} ` +
+          `${formatFixed(machine.load5, 2)} ${formatFixed(machine.load15, 2)}.`,
+      );
+    }
+    console.log('');
+    let headers = new GrowableArray<String>();
+    let rules = new GrowableArray<String>();
+    for (let name in selected) {
+      headers.push(name);
+      rules.push(`${dashes(cellWidth - 1)}:`);
+    }
+    console.log(row('Benchmark', headers));
+    console.log(row(`:${dashes(nameWidth - 1)}`, rules));
+
+    let options = new BenchOptions();
+    options.minSamples = sampleCount;
+    options.extraSamples = 0;
+    options.warmupRuns = 0;
+
+    let comparisons = new GrowableArray<Comparison>();
+    let spreadRows = new GrowableArray<String>();
+    // The sum of the logarithms of each implementation's ratios to the
+    // baseline, for the geometric mean.
+    let logRatios = new HashMap<String, f64>();
+
+    for (let (benchmark, innerIterations) in chosen) {
+      let processes = new HashMap<String, Processes>();
+      for (let name in selected) {
+        processes[name] = new Processes();
+      }
+      // A round is one process of each implementation in turn, so that a
+      // change in the machine's load during the run falls on all of them.
+      let started = nowMs();
+      var round = 0;
+      while (round < sampleCount) {
+        for (let name in selected) {
+          let times = await measure(commands[name], benchmark, iterations, innerIterations);
+          processes[name].add(times, warmup);
+        }
+        round += 1;
+      }
+      let cases = new GrowableArray<NamedSamples>();
+      for (let name in selected) {
+        cases.push(new NamedSamples(name, processes[name].samples));
+      }
+
+      let report = await analyze(
+        `Are We Fast Yet, ${benchmark}`,
+        cases,
+        options,
+        nowMs() - started,
+      );
+      comparisons.push(new Comparison(benchmark, innerIterations, processes, report));
+
+      let baselineResult = if (hasBaseline) resultOf(report, baseline) else null;
+      let cells = new GrowableArray<String>();
+      let spreads = new GrowableArray<String>();
+      for (let result in report.results) {
+        cells.push(cell(result, baselineResult));
+        spreads.push(spreadCell(result, processes[result.name]));
+        if (baselineResult != null && result !== baselineResult) {
+          let ratio = result.stats.mean / baselineResult.stats.mean;
+          logRatios[result.name] = (logRatios.get(result.name) ?? 0.0) + log(ratio);
+        }
+      }
+      console.log(row(benchmark, cells));
+      spreadRows.push(row(benchmark, spreads));
+    }
+
+    if (hasBaseline && chosen.length > 1) {
+      let cells = new GrowableArray<String>();
+      for (let name in selected) {
+        if (name == baseline) {
+          cells.push('1.00x');
+        } else {
+          let mean = exp((logRatios.get(name) ?? 0.0) / (chosen.length as f64));
+          cells.push(`${formatFixed(mean, 2)}x`);
+        }
+      }
+      console.log(row('geometric mean', cells));
+    }
+
+    console.log('');
+    console.log(
+      'Standard deviation as a percentage of the mean: of the iterations within a ' +
+        "process, then of the processes' means.",
+    );
+    console.log('');
+    console.log(row('Benchmark', headers));
+    console.log(row(`:${dashes(nameWidth - 1)}`, rules));
+    for (let spreadRow in spreadRows) {
+      console.log(spreadRow);
+    }
+
+    if (parsed.getFlag('details')) {
+      for (let comparison in comparisons) {
+        console.log('');
+        console.log(reportToString(comparison.report));
+      }
+    }
+
+    if (let (true, path) = parsed.getOption('json')) {
+      await writeFile(path, toJson(comparisons, iterations, warmup));
+      console.log(`\nWrote ${path}`);
+    }
+  } catch (e) {
+    console.error(e.message);
+    exit(1);
+  }
+}
+

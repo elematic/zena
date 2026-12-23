@@ -62,9 +62,95 @@ The other files:
   `Dictionary`, their identity variants, and `Random`. The suite's rules
   have every port use it in place of the language's standard collections,
   so that all ports run the same collection code.
-- `test/` runs every benchmark once and tests `som.zena`:
+- `test/` runs every benchmark once, and tests `som.zena` and the reading of a
+  harness's output:
   `./target/release/zena test benchmarks/are-we-fast-yet/test` from the
   repository's root.
+
+## Comparing implementations
+
+```sh
+npm run bench:awfy -- Richards Sieve
+```
+
+```
+| Benchmark      |                    js-v8 |            zena-wasmtime |                  zena-v8 |
+| :------------- | -----------------------: | -----------------------: | -----------------------: |
+| Richards       |              54.02 ±0.9% |     100.75 ±2.1% (1.86x) |      40.03 ±0.9% (0.74x) |
+| Sieve          |              34.85 ±3.8% |      42.05 ±0.3% (1.21x) |      17.14 ±0.6% (0.49x) |
+| geometric mean |                    1.00x |                    1.50x |                    0.60x |
+
+Standard deviation as a percentage of the mean: of the iterations within a process, then of the processes' means.
+
+| Benchmark      |                    js-v8 |            zena-wasmtime |                  zena-v8 |
+| :------------- | -----------------------: | -----------------------: | -----------------------: |
+| Richards       |              3.1% / 1.2% |              2.1% / 2.9% |              0.5% / 1.2% |
+| Sieve          |              5.6% / 5.3% |              1.0% / 0.4% |              5.5% / 0.8% |
+```
+
+`compare/compare.zena` runs the benchmarks on several implementations. A
+cell is the mean time of an iteration in milliseconds, half the width of
+that mean's 95% confidence interval and, in parentheses, the mean relative
+to one implementation's. With no benchmark named it runs all 14. Run it
+from the repository's root, on a machine that is doing nothing else: it
+prints the load average it started at.
+
+| Implementation  | What runs                                                             |
+| :-------------- | :-------------------------------------------------------------------- |
+| `js-v8`         | The suite's JavaScript version, on Node                               |
+| `zena-wasmtime` | This port at `-O2`, on Wasmtime (`zena run`)                          |
+| `zena-v8`       | This port at `-O2` for the `zena-js` target (`harness-js.zena`), Node |
+
+How a time is taken:
+
+- **The program times itself.** Each implementation is a command that takes
+  the harness's arguments and prints the harness's lines. It reads a
+  monotonic clock before and after each iteration, so the time to start the
+  process and the engine, and to compile and instantiate a Wasm module, is
+  in no iteration.
+- **A process warms up.** A process runs 20 iterations, with the
+  `inner-iter` of the table above, and the tool leaves out the first 10, in
+  which V8 is still compiling the code it runs. Wasmtime compiles the whole
+  module before the first iteration, so its first iterations are like its
+  last.
+- **A sample is one process**: the mean of the iterations that are left.
+  Iterations of one process share its heap and its compiled code, so they
+  are not independent measurements, and processes are.
+- **Samples are taken in rounds.** A round starts one process of each
+  implementation in turn, and a benchmark gets 10 rounds, so a change in
+  the machine's load falls on every implementation.
+- **`zena:bench` does the statistics**, as it does for `zena bench`: the
+  mean and its 95% confidence interval for each implementation, and the
+  interval of the difference between each pair. A `~` before a ratio says
+  that the interval of the difference from the baseline includes zero, so
+  the samples do not show which of the two is faster. `--details` prints
+  every pair.
+- **The second table is the spread.** Its first number is the standard
+  deviation of an iteration's time within a process, after the warm-up: it
+  is high where some iterations stop for a collection, or where the engine
+  is still compiling after the warm-up. Its second number is the standard
+  deviation of the samples, which is how much one process differs from the
+  next.
+
+The tool takes a fixed number of samples. It does not keep sampling until
+every difference is resolved, as `zena bench` does.
+
+| Option                      | Default | Meaning                                             |
+| :-------------------------- | :------ | :-------------------------------------------------- |
+| `--implementations <names>` | all     | The implementations to run, separated by commas     |
+| `--samples <n>`             | 10      | Processes for each benchmark on each implementation |
+| `--iterations <n>`          | 20      | Iterations of a benchmark in one process            |
+| `--warmup <n>`              | 10      | Leading iterations of a process left out            |
+| `--baseline <name>`         | `js-v8` | The implementation the other times are relative to  |
+| `--details`                 |         | Also print the difference between each pair         |
+| `--json <path>`             |         | Also write every statistic and iteration to a file  |
+
+The suite's versions in other languages are not in this repository. The
+tool fetches the suite at the commit `upstreamCommit` names into
+`benchmarks/out/are-we-fast-yet/`, once.
+
+`zena-v8` runs through `compare/run-on-node.js`, which instantiates the
+module with `@zena-lang/runtime` and passes the three arguments to `main`.
 
 ## How the port follows the suite's rules
 
