@@ -44,29 +44,38 @@
             witCorpusPin.sources)}
         '';
 
+        # The `wasmtime` command, which packages/compiler's component tests
+        # run what `--target component` emits on. Its version is the one
+        # Cargo.lock pins for the crates, so the tests and the `zena` host
+        # are on the same Wasmtime. After updating the crates, update the
+        # three hashes below: until then this derivation fails to build. It is
+        # not `pkgs.wasmtime` because nixpkgs is often a release behind.
+        wasmtimeVersion = (pkgs.lib.findSingle (p: p.name == "wasmtime")
+          (throw "Cargo.lock has no wasmtime")
+          (throw "Cargo.lock has more than one wasmtime")
+          (pkgs.lib.importTOML ./Cargo.lock).package).version;
+
         wasmtime =
           let
             suffix = {
               "x86_64-linux" = "x86_64-linux";
               "aarch64-linux" = "aarch64-linux";
-              "x86_64-darwin" = "x86_64-macos";
               "aarch64-darwin" = "aarch64-macos";
             }.${system} or (throw "Unsupported system: ${system}");
 
             hash = {
-              "x86_64-linux" = "03f4y0vimbkh635jxzvza1x25i9r90hjy6b99pisw86a7vxs0czm";
-              "aarch64-linux" = "1xbr8ji1zqdapv77jpavkqv7lnaqd95m2jvs1l9fn9wldyydq4w7";
-              "x86_64-darwin" = "03kd9a1zp77vyykvfb2vrlyzvqqjqgkn1p63kp9ihnmsws3kk2xj";
-              "aarch64-darwin" = "0iyg62js6j0vpv5v6i6aia37x4rxmh4354wy1c6g99f8lpqqrmrn";
-            }.${system} or "";
+              "x86_64-linux" = "sha256-2boopExe7wfGypKQJkQzCHiVpgGu9Iun6jfZKSL9yps=";
+              "aarch64-linux" = "sha256-WBSa55Mz6FmQgATf7qw0ZIv0e2moLiVaeXFpM2X4Kco=";
+              "aarch64-darwin" = "sha256-O025die29Yc3+f2plKhhpJo4BEOC6vNXYlIzNh+lfvM=";
+            }.${system};
           in
           pkgs.stdenv.mkDerivation rec {
             pname = "wasmtime";
-            version = "48.0.5";
+            version = wasmtimeVersion;
 
             src = pkgs.fetchurl {
               url = "https://github.com/bytecodealliance/wasmtime/releases/download/v${version}/wasmtime-v${version}-${suffix}.tar.xz";
-              sha256 = hash;
+              inherit hash;
             };
 
             dontBuild = true;
@@ -130,7 +139,10 @@
             # building packages/zenafx-web's rendering engine.
             pkgs.lld
           ];
-          buildInputs = pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.fontconfig ];
+          # cargoSetupHook has zstd-sys link the system zstd rather than build
+          # the copy in the crate.
+          buildInputs = [ pkgs.zstd ]
+            ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.fontconfig ];
 
           buildPhase = ''
             runHook preBuild
@@ -214,7 +226,7 @@
         # regression on zstd-sys).
         darwinLinuxStd = pkgs.fetchzip {
           url = "https://static.rust-lang.org/dist/rust-std-${pkgs.rustc.version}-x86_64-unknown-linux-gnu.tar.xz";
-          hash = "sha256-vOns6L8nwZKocWFJaE1yb3nc6ugDwJJNRacdmAxdl2A=";
+          hash = "sha256-PUX2Y+R9wXrWxoT73cu7xNiWrhI0n0ffbN53D7Z3wls=";
         };
 
         darwinPrebuiltRustc = pkgs.rust.packages.prebuilt.rustc-unwrapped;
