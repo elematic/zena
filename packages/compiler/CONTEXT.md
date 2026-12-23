@@ -470,6 +470,19 @@ is only looked up stays a plain hash map. The second test in
 `codegen-determinism_test.zena` compiles a program alone and after
 another program on the same compiler.
 
+Which bodies of a dependency are already checked is state too, because
+they are checked as programs reach them. A function with no return
+annotation has its body checked by the first body that calls it, to
+learn its type. That check used to record the function as a closure of
+the calling body, and which body calls first depends on what the
+programs before reached. The closure was never emitted, but its
+signature was made when it was registered, so a real closure with the
+same signature had its type at another place in the module. The check
+of a body for its return type now records nothing for reachability
+(`CheckerContext.#inferFunctionType`): the function's own statement is
+checked afterwards and records it. The third test compiles a program
+after one that reached such a function through another caller.
+
 **Discovery has no allow-list.** A test runs because the file exists.
 The only way to hold one back is an explicit directive in the file:
 

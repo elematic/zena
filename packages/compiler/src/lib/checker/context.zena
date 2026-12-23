@@ -8,7 +8,7 @@ import {
 import {
   ClassDeclaration, DeclareFunction, EnumDeclaration, Expression,
   FunctionExpression, Identifier, ImportSpecifier, InterfaceDeclaration, MixinDeclaration,
-  Node, NodeId, Parameter, SealedVariant, SourceLocation, StringLiteral,
+  Module, Node, NodeId, Parameter, SealedVariant, SourceLocation, StringLiteral,
   TypeAliasDeclaration, TypeAnnotation, TypeParameter, decoratorStringArg,
   makeNodeIdGenerator
 } from '../ast.zena';
@@ -906,10 +906,10 @@ export final class CheckerContext {
    */
   #pipelineStack = new Array<Type>();
 
-  #referrerStack = new Array<String>();
+  var #referrerStack = new Array<String>();
   #referrerSymbolStack = new Array<SymbolId>();
   #referrerNodeStack = new Array<i32>();
-  #dependencyStack = new Array<SymbolDependencies>();
+  var #dependencyStack = new Array<SymbolDependencies>();
 
   enterSymbolReferrer(symId: SymbolId): void {
     this.#referrerStack.push("sym");
@@ -1389,6 +1389,39 @@ export final class CheckerContext {
   }
 
   /**
+   * Checks the body of `fe` to learn its return type, for a reference
+   * that comes before the check of the function's own statement.
+   *
+   * The reference is in some other body, and the function is no part
+   * of that body. So the check runs as the statement's check does: a
+   * function declared at the top level is checked as one, and not as a
+   * closure, and what the check records for reachability goes to a
+   * record of its own. That record is dropped: the statement's check
+   * makes it again, where reachability reads it.
+   *
+   * Recorded with the body that asked, a top-level function was a
+   * closure of that body, and an inline parameter of it was an error.
+   * A dependency's bodies are checked as programs reach them, so which
+   * body asks first there depends on what the compiler compiled before,
+   * and the module's types came out in another order.
+   */
+  #inferFunctionType(fe: FunctionExpression): Type {
+    let referrers = this.#referrerStack;
+    let dependencies = this.#dependencyStack;
+    this.#referrerStack = new Array<String>();
+    this.#dependencyStack = new Array<SymbolDependencies>();
+    this.#dependencyStack.push(new SymbolDependencies());
+    let declaration = this.model.getParent(fe);
+    if (declaration != null && this.model.getParent(declaration) is Module) {
+      this.#referrerStack.push("sym");
+    }
+    let type = checkFunctionExpression(this, fe, null);
+    this.#referrerStack = referrers;
+    this.#dependencyStack = dependencies;
+    return type;
+  }
+
+  /**
    * Lazily resolve a function's type from its annotations or body.
    *
    * If the function is fully annotated (all params + return type),
@@ -1409,7 +1442,7 @@ export final class CheckerContext {
               this.resolveFunctionFromAnnotations(
                   ovFe.typeParameters, ovFe.params, ovFe.returnType as TypeAnnotation, si)
             } else {
-              checkFunctionExpression(this, ovFe, null)
+              this.#inferFunctionType(ovFe)
             };
             this.setNodeType(ovFe as Node, ovType);
             if (ovType is FunctionType) {
@@ -1463,7 +1496,7 @@ export final class CheckerContext {
           this.resolveFunctionFromAnnotations(typeParameters, params, returnType, si)
         } else {
           // No return type annotation — eagerly check the function body.
-          checkFunctionExpression(this, fe, null)
+          this.#inferFunctionType(fe)
         };
 
         // Store result so subsequent references find it immediately.
