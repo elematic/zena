@@ -419,11 +419,18 @@ function's name is the function value, as it is in the rest of the
 language: `let id: FunctionId<WorkerEntry> = shout` is a type error.
 `functionId(shout)` gives the id in those places. Its argument has to
 be a name too, because the compiler has to see which function is named.
-A generic function and a function declared without a body have no id.
-Neither has an arrow function: stage 4 has a type of its own for a
-closure that crosses. The function's type has to be `F` itself, and not
-a type that is only assignable to `F`, because `functionOf<F>` gives
-back only a function whose type is `F`.
+A function declared without a body has no id. Neither has an arrow
+function: stage 4 has a type of its own for a closure that crosses. The
+function's type has to be `F` itself, and not a type that is only
+assignable to `F`, because `functionOf<F>` gives back only a function
+whose type is `F`.
+
+A generic function has an id for each of its specializations, and `F`
+says which one is meant: `functionId<(value: i32) => i32>(same)` is the
+id of `same<i32>`. Inside a generic function `F` can name that
+function's type parameters, and the id is then of another
+specialization in each specialization of the function around it.
+`functionId(same)`, where nothing says a type, is an error.
 
 When the program runs, a `FunctionId<F>` is the number and nothing
 else. `F`, the function's type, exists for the checker, so
@@ -718,8 +725,10 @@ serves every worker of the program, so it does not know those types.
 `spawn<In, Out>` therefore starts the worker at a function of
 `zena:worker` that is specialized for `In` and `Out`, and sends the id
 of `hashFiles` as the first message. That function wraps the two ends
-and calls `hashFiles`. It needs one thing stage 1 does not have: an id
-for a specialization of a generic function.
+and calls `hashFiles`. It needs an id for a specialization of a generic
+function, which `functionId` gives when the id's type says the
+specialization
+([How a function reference reaches the worker](#how-a-function-reference-reaches-the-worker)).
 
 A `FunctionId<F>` is itself a Sendable value (the list is below): its
 number is what crosses, so a message can name a function for the

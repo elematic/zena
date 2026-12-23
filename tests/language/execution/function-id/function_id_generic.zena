@@ -1,0 +1,78 @@
+// @mode: run
+// @result: 42
+
+// A generic function has an id for each of its specializations. The
+// type that the id is asked for says which one: `same` asked for as a
+// `(value: i32) => i32` is `same<i32>`.
+
+import {FunctionId, functionId, functionOf} from 'zena:worker';
+
+function same<T>(value: T) {
+  return value;
+}
+
+function second<A, B>(a: A, b: B) {
+  return b;
+}
+
+function callNumber(id: FunctionId<(value: i32) => i32>, n: i32) {
+  return functionOf(id)(n);
+}
+
+function callText(id: FunctionId<(value: String) => String>, text: String) {
+  return functionOf(id)(text);
+}
+
+// In a generic function, the specialization follows the function's own
+// type arguments.
+function idOfSame<T>() {
+  return functionId<(value: T) => T>(same);
+}
+
+function throughId<T>(value: T) {
+  return functionOf(idOfSame<T>())(value);
+}
+
+// A type parameter that is only in the type of an id that the function
+// takes: the id's type still says the specialization.
+function callTwice<T>(id: FunctionId<(value: T) => T>, value: T) {
+  let f = functionOf(id);
+  return f(f(value));
+}
+
+function double(n: i32) {
+  return n * 2;
+}
+
+type TwiceOf<T> = (id: FunctionId<(value: T) => T>, value: T) => T;
+
+function twiceThroughId<T>(id: FunctionId<(value: T) => T>, value: T) {
+  let twice = functionId<TwiceOf<T>>(callTwice);
+  return functionOf(twice)(id, value);
+}
+
+export function main(): i32 {
+  var total = 0;
+  // The name as an argument.
+  total += callNumber(same, 20);
+  if (callText(same, 'text') == 'text') {
+    total += 1;
+  }
+  // Two specializations are two functions, with two numbers.
+  let ofNumber = functionId<(value: i32) => i32>(same);
+  let ofText = functionId<(value: String) => String>(same);
+  if ((ofNumber as i32) != (ofText as i32)) {
+    total += 1;
+  }
+  // A function with two type parameters.
+  let pick = functionId<(a: String, b: i32) => i32>(second);
+  total += functionOf(pick)('first', 10);
+  // Inside generic functions.
+  total += throughId(5);
+  if (throughId('five') == 'five') {
+    total += 1;
+  }
+  // 1 * 2 * 2 = 4
+  total += twiceThroughId(double, 1);
+  return total;
+}
