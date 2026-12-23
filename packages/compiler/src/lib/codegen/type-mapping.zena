@@ -1,6 +1,7 @@
 import { Node, ConditionalBlock } from '../ast.zena';
 import { 
-  Type, FunctionType, I32Type, F32Type, F64Type, VoidType, BooleanType, ClassType, ConditionalConstraintInfo,
+  Type, FunctionType, I32Type, F32Type, F64Type, VoidType, BooleanType, ClassType, ConditionalConformance,
+  ConditionalConstraintInfo,
   InterfaceType, TypeAliasType, EnumType, applyTypeIntrinsic, U32Type, I64Type, U64Type, ArrayType, NullType,
   U8Type, U16Type, I8Type, I16Type, V128Type,
   UnknownType, ErrorType, AnyRefType, EqRefType, ExternRefType, NeverType, HoleType,
@@ -283,17 +284,44 @@ function concreteClassSatisfiesSendable(
     }
     ancestor = ancestor.superType;
   }
-  if (concreteClassImplements(wasm, ct, constraint, seen)) {
+  if (concreteClassDeclaresSendable(wasm, ct, constraint)) {
     return true;
+  }
+  // A class reached again, through its own fields, through another
+  // field or through the bound of a `when` block, is judged by the
+  // rest of the walk. The key stays in `walked` while the answer is
+  // yes, so a class many fields lead to is read once; a no ends the
+  // whole walk.
+  let guardKey = getClassKey(ct) as String;
+  // The class or a superclass declares it in a `when` block, which
+  // this walk decides, as the checker's does (`blocksObstacle`).
+  let blocks = sendableBlocksInCodegen(wasm, ct, constraint);
+  if (blocks.length == 1) {
+    if (walked.has(guardKey)) {
+      return true;
+    }
+    walked.add(guardKey);
+    return sendableBlockHolds(wasm, blocks[0], constraint, seen, walked);
+  }
+  if (blocks.length > 1) {
+    if (walked.has(guardKey)) {
+      return true;
+    }
+    // A block that does not hold does not end the walk while another
+    // can hold, so each is read with a set of its own.
+    for (let block in blocks) {
+      let apart = new Set<String>();
+      apart.add(guardKey);
+      if (sendableBlockHolds(wasm, block, constraint, seen, apart)) {
+        walked.add(guardKey);
+        return true;
+      }
+    }
+    return false;
   }
   if (!ct.isFinal && !ct.isSealed) {
     return false;
   }
-  // A class reached again, through its own fields or through another
-  // field, is judged by the other fields. The key stays in `walked`
-  // while the answer is yes, so a class many fields lead to is read
-  // once; a no ends the whole walk.
-  let guardKey = getClassKey(ct) as String;
   if (walked.has(guardKey)) {
     return true;
   }
@@ -327,6 +355,107 @@ function concreteClassSatisfiesSendable(
     }
   }
   return all;
+}
+
+/**
+ * Whether `ct`, a superclass or an interface one of them implements
+ * declares `Sendable` outside every `when` block.
+ */
+function concreteClassDeclaresSendable(
+  wasm: WasmModule,
+  ct: ClassType,
+  sendable: InterfaceType
+): boolean {
+  var level: ClassType | null = ct;
+  while (level != null) {
+    let current = level;
+    let source = current.genericSource ?? current;
+    let declared = if (current.implementsList.length == 0 && current.typeArguments != null) {
+      source.implementsList
+    } else {
+      current.implementsList
+    };
+    for (let implemented in declared) {
+      if (concreteInterfaceExtends(wasm, implemented, sendable)) {
+        return true;
+      }
+    }
+    level = current.superType;
+  }
+  return false;
+}
+
+/** A `when` block that declares `Sendable`, and the class it is on. */
+final class SendableBlock(declaring: ClassType, conformance: ConditionalConformance)
+
+/** The `when` blocks of `ct` and its superclasses that declare `Sendable`. */
+function sendableBlocksInCodegen(
+  wasm: WasmModule,
+  ct: ClassType,
+  sendable: InterfaceType
+): GrowableArray<SendableBlock> {
+  let blocks = new GrowableArray<SendableBlock>();
+  var level: ClassType | null = ct;
+  while (level != null) {
+    let current = level;
+    let source = current.genericSource ?? current;
+    for (let conformance in source.conditionalConformances) {
+      for (let declared in conformance.implementsList) {
+        if (concreteInterfaceExtends(wasm, declared, sendable)) {
+          blocks.push(new SendableBlock(current, conformance));
+          break;
+        }
+      }
+    }
+    level = current.superType;
+  }
+  return blocks;
+}
+
+/**
+ * Whether every bound of `block` holds for the type arguments of its
+ * class. A `Sendable` bound is decided with `walked`, the set of the
+ * walk that reached the class.
+ */
+function sendableBlockHolds(
+  wasm: WasmModule,
+  block: SendableBlock,
+  sendable: InterfaceType,
+  seen: Set<String>,
+  walked: Set<String>
+): boolean {
+  let declaring = block.declaring;
+  let parameters = (declaring.genericSource ?? declaring).typeParameters;
+  let typeArguments = declaring.typeArguments;
+  if (parameters == null || typeArguments == null) {
+    return false;
+  }
+  for (let bound in block.conformance.constraints) {
+    var index = -1;
+    for (var i = 0; i < parameters.length; i += 1) {
+      if (parameters[i] === bound.param) {
+        index = i;
+        break;
+      }
+    }
+    if (index < 0 || index >= typeArguments.length) {
+      return false;
+    }
+    let argument = typeArguments[index];
+    let expected = unwrapAliases(baseType(
+      substituteTypeParamsInCodegen(wasm, parameters, typeArguments, bound.constraint)
+    ));
+    let holds = if (expected is InterfaceType &&
+        isWellKnown(WellKnown.SendableInterface, expected.name, expected.sourcePath)) {
+      concreteSatisfiesSendable(wasm, argument, sendable, seen, walked)
+    } else {
+      concreteSatisfiesConstraint(wasm, argument, expected, seen)
+    };
+    if (!holds) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function concreteClassImplements(
@@ -431,18 +560,7 @@ function satisfiesConditionalWithSeen(
     `${getClassKey(ct) as String}::0`
   };
   if (seen.has(guardKey)) {
-    // Deciding the block led back to it. A block of `Sendable` bounds
-    // holds there, as in the checker (`boundsAreSendable` in
-    // checker/sendable.zena), and the walk that led here decides.
-    var sendable = constraints.length > 0;
-    for (let cc in constraints) {
-      let bound = cc.constraint;
-      if (!(bound is InterfaceType) ||
-          !isWellKnown(WellKnown.SendableInterface, bound.name, bound.sourcePath)) {
-        sendable = false;
-      }
-    }
-    return sendable;
+    return false;
   }
   seen.add(guardKey);
   var ok = true;
