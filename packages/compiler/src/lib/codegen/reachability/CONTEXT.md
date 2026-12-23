@@ -428,6 +428,20 @@ fill with numbers of different types as an `i32`. The union of a
 function's key is that union's. So `A | B` and `B | A` get one
 function, and a message written as one can be read as the other.
 
+A union of classes, with or without text among its members
+(`ClassUnionPart`: `Start | Stop`, `Stop | String`), gets a function
+too. `classUnionPart` gives the union its members in an order of their
+own, text first and then the classes by name, and a member's place in
+that union is its number in a message. The visitor registers the
+function of each member (`#noteMessageFunction`), and for a decoder
+queues the standard library function that throws for a number no
+member has. In lowering, `encodeClassUnion` tests the value against
+each member with `ref_test`, a class after the classes that extend it,
+and `decodeClassUnion` finds the member by a search by halves on the
+number. A member that is a class others extend is written by its open
+function, so the classes under it are found as they are for any open
+type.
+
 A class's function is registered before its fields are walked, which is
 what ends the walk of a class that holds its own type. A decoder makes
 the instance without a constructor, so the visitor instantiates the

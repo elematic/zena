@@ -15,8 +15,8 @@
  */
 import { CallExpression } from '../../ast.zena';
 import {
-  ClassType, FunctionType, InterfaceType, RecordType, TupleType, Type, isSignedNarrowIntType,
-  typeToString,
+  ClassType, FunctionType, InterfaceType, RecordType, TupleType, Type, UnionType,
+  isSignedNarrowIntType, typeToString,
 } from '../../types.zena';
 import { getClassKey } from '../codegen-utils.zena';
 import {
@@ -28,7 +28,8 @@ import {
 } from '../wasm-module.zena';
 import { boxedTupleUnionLayout, typeToValType } from '../type-mapping.zena';
 import {
-  ElementsPart, EndPart, MessagePart, MessageScalar, NotBuiltPart, NothingPart, NullablePart,
+  ClassUnionPart, ElementsPart, EndPart, MessagePart, MessageScalar, NotBuiltPart, NothingPart,
+  NullablePart,
   ObjectPart, OpenPart, RecordPart, ScalarPart, TextPart, TuplePart, TupleUnionPart,
   messageClassFields,
   messageCountFunction, messageCountedElement, messageDefineFunction, messageEndFunction,
@@ -690,6 +691,12 @@ export function lowerMessageEncodeFunction(cx: LoweringContext): IrBody {
       bail(cx, 'message late function of an array that does not wait');
     }
     encodeElements(cx, writer, value, array, element, length);
+  } else if (let ClassUnionPart {union} = part) {
+    if (late) {
+      bail(cx, 'message late function of a union');
+    }
+    encodeClassUnion(cx, union, writer, value);
+    return cx.b.finish();
   } else if (late) {
     bail(cx, 'message late function of a type without late parts');
   } else {
@@ -702,6 +709,112 @@ export function lowerMessageEncodeFunction(cx: LoweringContext): IrBody {
   }
   cx.b.retVoid();
   return cx.b.finish();
+}
+
+/**
+ * The numbers 0 to `count - 1` in the order to test them in, where
+ * `depth` gives how many classes the class with a number extends. A
+ * test for a class passes for the classes that extend it too. So a
+ * class is tested after every class that extends it, and the first test
+ * that passes names the instance's own class.
+ */
+function deepestFirst(count: i32, depth: (number: i32) => i32) {
+  let order = new GrowableArray<i32>();
+  for (let number in 0..count) {
+    var at = order.length;
+    order.push(number);
+    while (at > 0 && depth(order[at - 1]) < depth(number)) {
+      order[at] = order[at - 1];
+      at -= 1;
+    }
+    order[at] = number;
+  }
+  return order;
+}
+
+/** The type of a reference to a value of the union's member `member`, which is not null. */
+function memberValType(cx: LoweringContext, member: Type): ValType {
+  let target = refTargetOf(typeToValType(cx.wasm, member));
+  if (!(target is WasmStruct)) {
+    bail(cx, `message union member ${typeToString(member)}`);
+  }
+  return new ValTypeRef(target);
+}
+
+/**
+ * The body of the encoder of a `ClassUnionPart`, after its entry:
+ * tests `value` against each member of `union`, writes the number of
+ * the member it is, and writes the value as that member. Every member
+ * returns from the function.
+ */
+function encodeClassUnion(cx: LoweringContext, union: UnionType, writer: i32, value: i32): void {
+  let members = union.types;
+  let order = deepestFirst(members.length, (number) => {
+    let member = members[number];
+    return if (member is ClassType) depthOf(member) else 0;
+  });
+  for (let number in order) {
+    let member = members[number];
+    let memberVt = memberValType(cx, member);
+    let fits = cx.b.emit(IrOp.ref_test, i32Type(), value, cx.b.internType(memberVt));
+    let isB = cx.b.newBlock();
+    let isNotB = cx.b.newBlock();
+    cx.b.brIf(fits, isB, noValues(), isNotB, noValues());
+    cx.b.switchTo(isB);
+    store(cx, IrOp.i32_store, region(cx, true, writer, constant(cx, 1), 4),
+        constant(cx, number));
+    let typed = cx.b.emit(IrOp.ref_cast, memberVt, value, cx.b.internType(memberVt));
+    encodeValue(cx, member, writer, typed);
+    cx.b.retVoid();
+    cx.b.switchTo(isNotB);
+  }
+  // A value of the union is a value of one of its members.
+  cx.b.unreachable();
+}
+
+/**
+ * The body of the decoder of a `ClassUnionPart`, after its entry: reads
+ * the number of a member of `union`, reads a value of that member, and
+ * returns it from the function.
+ */
+function decodeClassUnion(cx: LoweringContext, union: UnionType, reader: i32) {
+  let members = union.types;
+  let number = cx.b.emit(IrOp.i32_load, i32Type(),
+      region(cx, false, reader, constant(cx, 1), 4), 0);
+  let listed = cx.b.binary(IrOp.i32_lt_u, i32Type(), number, constant(cx, members.length));
+  let listedB = cx.b.newBlock();
+  let wrongB = cx.b.newBlock();
+  cx.b.brIf(listed, listedB, noValues(), wrongB, noValues());
+  cx.b.switchTo(wrongB);
+  callHelper(cx, messageWrongObjectFunction, new GrowableArray<i32>());
+  cx.b.unreachable();
+  cx.b.switchTo(listedB);
+  decodeUnionMember(cx, {members, reader, number}, 0, members.length - 1);
+}
+
+/** The values of a union's decoder, for `decodeUnionMember`. */
+type UnionRead = {members: Array<Type>, reader: i32, number: i32};
+
+/**
+ * Reads a value of the member whose number is `read.number`, among
+ * `read.members[low..high]`, and returns it from the function. A search
+ * by halves, as `decodeOpenClass` is.
+ */
+function decodeUnionMember(cx: LoweringContext, read: UnionRead, low: i32, high: i32): void {
+  if (low == high) {
+    let result = decodeValue(cx, read.members[low], read.reader);
+    cx.b.ret(cx.coerceTo(result, cx.func.signature.returns[0]));
+    return;
+  }
+  let middle = (low + high + 1) >> 1;
+  let below = cx.b.binary(IrOp.i32_lt_s, i32Type(), read.number, constant(cx, middle));
+  let lowB = cx.b.newBlock();
+  let highB = cx.b.newBlock();
+  cx.b.brIf(below, lowB, noValues(), highB, noValues());
+  cx.b.switchTo(lowB);
+  decodeUnionMember(cx, read, low, middle - 1);
+  cx.b.switchTo(highB);
+  decodeUnionMember(cx, read, middle, high);
 }
 
 /**
@@ -760,19 +873,7 @@ function lowerOpenEncodeFunction(cx: LoweringContext): IrBody {
     instance = cx.b.emit(IrOp.iface_instance, pair.fields[0].type, value, -1);
   }
   let classes = openClassesOf(cx, t);
-  // A test for a class passes for the classes that extend it too. So a
-  // class is tested after every class that extends it, and the first
-  // test that passes names the instance's own class.
-  let order = new GrowableArray<i32>();
-  for (let number in 0..classes.length) {
-    var at = order.length;
-    order.push(number);
-    while (at > 0 && depthOf(classes[order[at - 1]]) < depthOf(classes[number])) {
-      order[at] = order[at - 1];
-      at -= 1;
-    }
-    order[at] = number;
-  }
+  let order = deepestFirst(classes.length, (number) => depthOf(classes[number]));
   for (let number in order) {
     let ct = classes[number];
     let classVt = new ValTypeRef(classInfoOf(cx, ct).structType) as ValType;
@@ -1053,6 +1154,10 @@ export function lowerMessageDecodeFunction(cx: LoweringContext): IrBody {
   let part = functionPartOf(cx, t);
   if (let ObjectPart {classType} = part) {
     decodeObject(cx, classType, reader, sig.returns[0]);
+    return cx.b.finish();
+  }
+  if (let ClassUnionPart {union} = part) {
+    decodeClassUnion(cx, union, reader);
     return cx.b.finish();
   }
   var result = -1;

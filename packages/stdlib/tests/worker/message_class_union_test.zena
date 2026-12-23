@@ -1,0 +1,262 @@
+// A union of classes in a worker message, `Start | Stop`, with or
+// without text among its members, through `encode` and `decode` of
+// zena:worker and through a typed channel. `message_union_test.zena`
+// covers unions of tuples, and `message_open_test.zena` the types whose
+// values can be instances of several classes.
+import { suite, test } from 'zena:test';
+import { equal, isTrue } from 'zena:assert';
+import { Own } from 'zena:core';
+import {
+  MessageReader,
+  MessageWriter,
+  Receiver,
+  Sendable,
+  Sender,
+  byteChannel,
+  decode,
+  encode,
+  spawn,
+} from 'zena:worker';
+
+final class Start {
+  name: String;
+  at: i64;
+  new(this.name, this.at);
+}
+
+final class Stop {
+  code: i32;
+  new(this.code);
+}
+
+final class Resize {
+  width: i32;
+  height: i32;
+  new(this.width, this.height);
+}
+
+/** A class that another extends. */
+class Note implements Sendable {
+  text: String;
+  new(this.text);
+}
+
+final class Reminder extends Note {
+  due: i64;
+  new(text: String, this.due) : super(text);
+}
+
+final class Box2<T> {
+  value: T;
+  new(this.value);
+}
+
+type Command = Start | Stop | Resize;
+
+/** The members of `Command` in another order. */
+type Reordered = Resize | Start | Stop;
+
+type Mode = 'read' | 'write';
+
+final class Job {
+  command: Command;
+  var next: Start | Stop | null = null;
+  mode: Mode;
+  new(this.command, this.mode);
+}
+
+/** Writes `value`, sends the message through a channel, and reads it back. */
+async function crossing<T extends Sendable>(value: T): Future<T> {
+  let (sender, receiver) = byteChannel(1);
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  await sender.sendMessage(writer);
+  using reader = new MessageReader();
+  await receiver.receiveMessage(reader);
+  let result = decode<T>(reader);
+  equal(reader.remaining, 0);
+  return result;
+}
+
+/** The bytes of a message that holds `value`. */
+function lengthOf<T extends Sendable>(value: T) {
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  return writer.length;
+}
+
+/** What `command` is, as text. */
+function describe(command: Command) {
+  return match (command) {
+    case Start {name, at}: `start ${name} at ${at}`
+    case Stop {code}: `stop ${code}`
+    case Resize {width, height}: `resize ${width}x${height}`
+  };
+}
+
+/** Answers each command with a `Stop` that has the command's number, or with its name. */
+async function answer(commands: Own<Receiver<Command>>,
+    answers: Own<Sender<Stop | String>>): Future<void> {
+  for await (let command in commands) {
+    if (command is Start) {
+      await answers.send(command.name);
+    } else if (command is Stop) {
+      await answers.send(new Stop(command.code + 1));
+    } else {
+      await answers.send(new Stop(0));
+    }
+  }
+}
+
+export let tests = suite('unions of classes in worker messages', () => {
+  test('each member of a union of classes arrives as its class', async () => {
+    let start: Command = new Start('build', 12 as i64);
+    let stop: Command = new Stop(3);
+    let resize: Command = new Resize(80, 24);
+    equal(describe(await crossing<Command>(start)), 'start build at 12');
+    equal(describe(await crossing<Command>(stop)), 'stop 3');
+    equal(describe(await crossing<Command>(resize)), 'resize 80x24');
+  });
+
+  test('the number of the member is four bytes before the instance', () => {
+    let stop: Command = new Stop(3);
+    equal(lengthOf<Command>(stop), 4 + lengthOf<Stop>(new Stop(3)));
+  });
+
+  test('a union written in another order is read as the same members', async () => {
+    let (sender, receiver) = byteChannel(1);
+    using writer = new MessageWriter();
+    let resize: Command = new Resize(80, 24);
+    encode<Command>(writer, resize);
+    await sender.sendMessage(writer);
+    using reader = new MessageReader();
+    await receiver.receiveMessage(reader);
+    let read = decode<Reordered>(reader);
+    equal(describe(read), 'resize 80x24');
+  });
+
+  test('null and a member arrive in a slot that can hold either', async () => {
+    let none: Command | null = null;
+    let some: Command | null = new Stop(7);
+    isTrue(await crossing<Command | null>(none) == null);
+    let arrived = await crossing<Command | null>(some);
+    isTrue(arrived != null);
+    if (arrived != null) {
+      equal(describe(arrived), 'stop 7');
+    }
+  });
+
+  test('text and a class share a union', async () => {
+    let name: Stop | String = 'later';
+    let stop: Stop | String = new Stop(9);
+    let first = await crossing<Stop | String>(name);
+    isTrue(first is String);
+    if (first is String) {
+      equal(first, 'later');
+    }
+    let second = await crossing<Stop | String>(stop);
+    isTrue(second is Stop);
+    if (second is Stop) {
+      equal(second.code, 9);
+    }
+  });
+
+  test('a union of text literals is text', async () => {
+    let mode: Mode = 'write';
+    equal(await crossing<Mode>(mode), 'write');
+    equal(lengthOf<Mode>(mode), lengthOf<String>('write'));
+  });
+
+  test('a text literal and a class share a union', async () => {
+    let none: 'none' | Stop = 'none';
+    let stop: 'none' | Stop = new Stop(4);
+    let first = await crossing<'none' | Stop>(none);
+    isTrue(first is String);
+    let second = await crossing<'none' | Stop>(stop);
+    isTrue(second is Stop);
+    if (second is Stop) {
+      equal(second.code, 4);
+    }
+  });
+
+  test('a member that other classes extend arrives as the class it is', async () => {
+    let note: Note | Stop = new Note('plain');
+    let reminder: Note | Stop = new Reminder('timed', 99 as i64);
+    let first = await crossing<Note | Stop>(note);
+    isTrue(first is Note);
+    isTrue(!(first is Reminder));
+    let second = await crossing<Note | Stop>(reminder);
+    isTrue(second is Reminder);
+    if (second is Reminder) {
+      equal(second.text, 'timed');
+      equal(second.due, 99 as i64);
+    }
+  });
+
+  test('a class and a class that extends it share a union', async () => {
+    let reminder: Reminder | Stop = new Reminder('timed', 5 as i64);
+    let arrived = await crossing<Reminder | Stop>(reminder);
+    isTrue(arrived is Reminder);
+  });
+
+  test('two classes made from one generic class are two members', async () => {
+    let number: Box2<i32> | Box2<String> = new Box2<i32>(41);
+    let text: Box2<i32> | Box2<String> = new Box2<String>('forty-one');
+    let first = await crossing<Box2<i32> | Box2<String>>(number);
+    isTrue(first is Box2<i32>);
+    if (first is Box2<i32>) {
+      equal(first.value, 41);
+    }
+    let second = await crossing<Box2<i32> | Box2<String>>(text);
+    isTrue(second is Box2<String>);
+    if (second is Box2<String>) {
+      equal(second.value, 'forty-one');
+    }
+  });
+
+  test('fields and array elements hold unions', async () => {
+    let job = new Job(new Resize(3, 4), 'read');
+    job.next = new Stop(1);
+    let arrived = await crossing<Job>(job);
+    equal(describe(arrived.command), 'resize 3x4');
+    equal(arrived.mode, 'read');
+    let next = arrived.next;
+    isTrue(next is Stop);
+    let commands = new FixedArray<Command>(2, new Stop(1));
+    commands[1] = new Start('a', 2 as i64);
+    let list = await crossing<FixedArray<Command>>(commands);
+    equal(list.length, 2);
+    equal(describe(list[0]), 'stop 1');
+    equal(describe(list[1]), 'start a at 2');
+  });
+
+  test('an instance reached twice through a union arrives as one object', async () => {
+    let stop = new Stop(2);
+    let pair = new FixedArray<Command>(2, stop);
+    let arrived = await crossing<FixedArray<Command>>(pair);
+    isTrue(arrived[0] === arrived[1]);
+  });
+
+  test('a worker gets a union of classes and answers with one', async () => {
+    let worker = spawn(answer);
+    isTrue(await worker.send(new Start('first', 1 as i64)));
+    isTrue(await worker.send(new Stop(41)));
+    if (let (true, named) = await worker.receive()) {
+      isTrue(named is String);
+      if (named is String) {
+        equal(named, 'first');
+      }
+    } else {
+      isTrue(false);
+    }
+    if (let (true, stopped) = await worker.receive()) {
+      isTrue(stopped is Stop);
+      if (stopped is Stop) {
+        equal(stopped.code, 42);
+      }
+    } else {
+      isTrue(false);
+    }
+    worker.close();
+  });
+});

@@ -5,7 +5,8 @@ import {
 } from '../value-equality.zena';
 import {
   ElementsPart, EndPart, MessagePart, NotBuiltPart, NullablePart, ObjectPart, OpenPart,
-  RecordPart, ScalarPart, TextPart, TuplePart, TupleUnionPart, messageClassFieldTypes,
+  ClassUnionPart, RecordPart, ScalarPart, TextPart, TuplePart, TupleUnionPart,
+  messageClassFieldTypes,
   messageCountFunction,
   messageCountedElement, messageDefineFunction, messageEndFunction, messageEndIsTyped,
   messageRefusedClassFunction,
@@ -1437,7 +1438,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         throw new Error(
           `A worker message cannot hold ${what} yet: the compiler writes ` +
             "encoders for numbers, booleans, enums, strings, tuples, unions of " +
-            "tuples, records, arrays, classes and " +
+            "tuples, unions of classes, records, arrays, classes and " +
             "interfaces of the program, 'Sendable' itself, the standard library's classes that " +
             "declare 'Sendable' (its collections and 'Box'), and 'T | null' " +
             "of these " +
@@ -1576,6 +1577,15 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       case TupleUnionPart {union}: {
         for (let (_, written) in messageUnionParts(wasm, union)) {
           this.noteMessageCodec(written, buffer, model, encodes);
+        }
+      }
+      case ClassUnionPart {union}: {
+        for (let member in union.types) {
+          this.noteMessageCodec(member, buffer, model, encodes);
+        }
+        if (!encodes) {
+          // What the decoder calls for a number that no member has.
+          this.queueStdlibFunction(messageLibrary, messageWrongObjectFunction);
         }
       }
       case ElementsPart {element}: {
