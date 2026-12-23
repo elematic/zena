@@ -6,6 +6,7 @@ import {
   heapTypeToSigned, HeapType, isRefValType,
 } from './wasm.zena';
 import { simdInstruction } from '../simd.zena';
+import { ModuleNames } from '../name-ids.zena';
 import {
   WasmModule, WasmFunction, WasmSignature, WasmExport, WasmGlobal, WasmStruct, VTableInit, WasmArray, StringLiteralLocation, unwrapConstGlobalExpr, isWasmConstGlobalInit,
 } from './wasm-module.zena';
@@ -128,6 +129,32 @@ final class FirstOccurrences {
     }
     return this.#first.get(wanted) ?? -1;
   }
+}
+
+/**
+ * What `wasm`'s names are written with: the numbers for the ids in
+ * them (`lib/name-ids.zena`), counted over its types and then its
+ * functions. They are counted here, before anything is written,
+ * because a name section and WAT text have the names in other orders,
+ * and a class has to have one number in both.
+ */
+function namesOf(wasm: WasmModule) {
+  let names = new ModuleNames();
+  for (let type in wasm.types) {
+    if (type is WasmStruct) {
+      let name = type.name;
+      if (name != null) {
+        names.note(name);
+      }
+    }
+  }
+  for (let func in wasm.functions) {
+    let name = func.name;
+    if (name != null) {
+      names.note(name);
+    }
+  }
+  return names;
 }
 
 export final class ModuleGenerator {
@@ -1410,7 +1437,7 @@ export final class ModuleGenerator {
 
     markTypes("lower, optimize");
     let tEmitOther = performance.start("codegen-emit-other");
-    this.emitter.emitModuleStart();
+    this.emitter.emitModuleStart(namesOf(wasm));
     // Rec groups come from layout()'s SCC pass: one group per
     // strongly-connected component of the type-reference graph, in
     // dependency order. A type-section entry is a GROUP (a singleton

@@ -17,13 +17,13 @@ const categories = [
   ],
   [
     'string building (asciiLower, css, StringBuilder)',
-    /^(StringBuilder_|GrowableArray_s\d+_arr_u8|String_s\d+\.(copyBytesTo|fromByteArray)|asciiLower|css$)/,
+    /^(StringBuilder~|GrowableArray~\d+_arr_u8|String~\d+\.(copyBytesTo|fromByteArray)|asciiLower|css$)/,
   ],
   [
     'Iterable vtable members never called',
-    /(FilteredIterable|FilterIterator|GrowableArray_s\d+_TemplateValue.*\.(contains|find|all|some|filter)$|_trampoline$)/,
+    /(FilteredIterable|FilterIterator|GrowableArray~\d+_TemplateValue.*\.(contains|find|all|some|filter)$|_trampoline$)/,
   ],
-  ['GrowableArray specializations (other)', /^GrowableArray(Iterator)?_s\d+_/],
+  ['GrowableArray specializations (other)', /^GrowableArray(Iterator)?~\d+_/],
   ['protocol accessor exports', /^webui_/],
   [
     'property registration and decorator context',

@@ -46,7 +46,7 @@ class P(sd.Profile):
                 m = re.search(r'wasm\[(\d+)\]::function\[(\d+)\]', self.pm[i][2])
                 if m:
                     raw = self.mnames.get(int(m.group(1)), {}).get(int(m.group(2)), self.pm[i][2])
-                    return 'wasm ' + re.sub(r'_s\d+', '', raw)
+                    return 'wasm ' + re.sub(r'~\d+', '', raw)
                 return 'wasm ' + self.pm[i][2]
             return 'wasm ?'
         if lib.startswith('zena-run') or lib.startswith('zena'):

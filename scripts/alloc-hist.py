@@ -14,7 +14,7 @@ import re, sys, collections, argparse
 ap = argparse.ArgumentParser()
 ap.add_argument('log'); ap.add_argument('wat')
 ap.add_argument('--top', type=int, default=60)
-ap.add_argument('--group', action='store_true', help='fold _s<n> suffixes and vtables')
+ap.add_argument('--group', action='store_true', help='fold ~<n> ids and vtables')
 args = ap.parse_args()
 
 # type-map blocks: choose the largest
@@ -54,7 +54,7 @@ for ty, (n, b) in hist.items():
 if args.group:
     g = collections.defaultdict(lambda: [0, 0])
     for b, n, nm in rows:
-        key = re.sub(r'_s\d+', '', nm.split('|')[0])
+        key = re.sub(r'~\d+', '', nm.split('|')[0])
         g[key][0] += b; g[key][1] += n
     rows = [(b, n, k) for k, (b, n) in g.items()]
 rows.sort(reverse=True)

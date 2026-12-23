@@ -4,6 +4,7 @@ import { WasmEmitter, ImportItem } from './wasm-emitter.zena';
 import { ValType, ImportDesc, FuncImport, GlobalImport, MemoryImport } from "./wasm.zena";
 import { WasmFunction } from "./wasm-module.zena";
 import { simdName } from '../simd.zena';
+import { ModuleNames } from '../name-ids.zena';
 import { wideArithName } from './wasm.zena';
 
 export final class WatEmitter implements WasmEmitter {
@@ -29,6 +30,8 @@ export final class WatEmitter implements WasmEmitter {
   #removableEnds = new Array<i32>();
   #removableLocals = new Array<i32>();
   var #graduatedLocals: GrowableArray<boolean> | null = null;
+  /** What this module's names are written with, from `emitModuleStart`. */
+  var #names = new ModuleNames();
 
   new(this.sb);
 
@@ -39,7 +42,8 @@ export final class WatEmitter implements WasmEmitter {
   }
 
   // Module lifecycle
-  emitModuleStart(): void {
+  emitModuleStart(names: ModuleNames): void {
+    this.#names = names;
     this.sb.append('(module\n');
   }
   
@@ -90,7 +94,7 @@ export final class WatEmitter implements WasmEmitter {
       isFinal: boolean, descriptorIndex: i32, describesIndex: i32): void {
     this.indent();
     if (name != null) {
-      this.sb.append('(type $').append(name).append(' (;').append(i32ToString(index)).append(';) ');
+      this.sb.append('(type $').append(this.#names.of(name)).append(' (;').append(i32ToString(index)).append(';) ');
     } else {
       this.sb.append('(type (;').append(i32ToString(index)).append(';) ');
     }
@@ -231,7 +235,7 @@ export final class WatEmitter implements WasmEmitter {
         .append('(export "')
         .append(name)
         .append('" (func $')
-        .append(getFunctionName(func))
+        .append(this.#names.of(getFunctionName(func)))
         .append('))\n');
   }
 
@@ -346,7 +350,7 @@ export final class WatEmitter implements WasmEmitter {
   emitFunctionSignatureStart(name: String, typeIndex: i32): void {
     this.currentFunctionName = name;
     this.indent();
-    this.sb.append('(func $').append(name).append(' (type ').append(i32ToString(typeIndex)).append(')');
+    this.sb.append('(func $').append(this.#names.of(name)).append(' (type ').append(i32ToString(typeIndex)).append(')');
   }
 
 
@@ -452,7 +456,7 @@ export final class WatEmitter implements WasmEmitter {
 
   emitCall(target: WasmFunction): void {
     this.indent();
-    this.sb.append('call $').append(getFunctionName(target)).append('\n');
+    this.sb.append('call $').append(this.#names.of(getFunctionName(target))).append('\n');
   }
 
   emitCallRef(typeIndex: i32): void {
@@ -462,7 +466,7 @@ export final class WatEmitter implements WasmEmitter {
 
   emitReturnCall(target: WasmFunction): void {
     this.indent();
-    this.sb.append('return_call $').append(getFunctionName(target)).append('\n');
+    this.sb.append('return_call $').append(this.#names.of(getFunctionName(target))).append('\n');
   }
 
   emitReturnCallRef(typeIndex: i32): void {

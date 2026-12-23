@@ -36,6 +36,7 @@ import { loadWorkspace } from '../lib/package-manifest.zena';
 import { PackageConfig } from '../lib/module-resolver.zena';
 import { DiagnosticSeverity } from '../lib/diagnostics.zena';
 import { BinaryGenerator } from '../lib/codegen/binary-generator.zena';
+import { WatGenerator } from '../lib/codegen/wat-generator.zena';
 import { Program, CompilationUnit } from '../lib/program.zena';
 import { PlainHost, stdlibRoot } from './test-utils.zena';
 
@@ -59,17 +60,29 @@ async function newCompiler(files: HashMap<String, String> | null = null) {
 }
 
 /** Compiles to wasm with a fresh compiler, throwing on any check error. */
-async function compileFresh(path: String, files: HashMap<String, String> | null = null) {
-  let (bytes, _) = await compileWith(await newCompiler(files), path, null);
+async function compileFresh(path: String, files: HashMap<String, String> | null = null,
+    debugNames: boolean = false) {
+  let (bytes, _) = await compileWith(await newCompiler(files), path, null, debugNames);
   return bytes;
 }
 
 /**
  * Compiles to wasm with `c`, which may have compiled other programs, as
  * `CompileSession` does: `previous` is the check of the program before
- * this one. Returns the module and this program's check.
+ * this one. Returns the module and this program's check. With
+ * `debugNames` the module has a name section, as a `-g` build has.
  */
-async function compileWith(c: Compiler, path: String, previous: ProgramCheckResult | null) {
+async function compileWith(c: Compiler, path: String, previous: ProgramCheckResult | null,
+    debugNames: boolean = false) {
+  let (program, checked) = await checkWith(c, path, previous);
+  let bytes = new BinaryGenerator('core', false, debugNames)
+    .generate(program)
+    .toByteArray();
+  return (bytes, checked);
+}
+
+/** Checks the program at `path` with `c`, throwing on any check error. */
+async function checkWith(c: Compiler, path: String, previous: ProgramCheckResult | null) {
   let result = await c.compile({entry: path, target: 'core'});
   let checked = checkCompilation(result, previous);
   for (let diag in checked.diagnostics) {
@@ -88,10 +101,35 @@ async function compileWith(c: Compiler, path: String, previous: ProgramCheckResu
       if (file.ast.path == entryAst.path) { entryUnit = unit; }
     }
   }
-  let bytes = new BinaryGenerator('core', false)
-    .generate(new Program(units, entryUnit))
-    .toByteArray();
-  return (bytes, checked);
+  return (new Program(units, entryUnit), checked);
+}
+
+/** The names of the functions that `wat` defines which have `part` in them. */
+function functionNamesWith(wat: String, part: String): Array<String> {
+  let names = new Array<String>();
+  let chunks = wat.split('(func $');
+  for (var i = 1; i < chunks.length; i += 1) {
+    let name = chunks[i].split(' ')[0];
+    if (name.contains(part)) {
+      names.push(name);
+    }
+  }
+  return names;
+}
+
+/** Whether `bytes` has the bytes of `text` somewhere in it. */
+function hasText(bytes: ByteArray, text: String): boolean {
+  let length = text.length;
+  var start = 0;
+  while (start + length <= bytes.length) {
+    var i = 0;
+    while (i < length && (bytes[start + i] as i32) == text.getByteAt(i)) {
+      i += 1;
+    }
+    if (i == length) { return true; }
+    start += 1;
+  }
+  return false;
 }
 
 /** Index of the first differing byte, or -1 when the two are equal. */
@@ -234,6 +272,35 @@ export let tests = suite('Codegen determinism', () => {
     isTrue(firstDiff(alone, after) < 0,
       `${sharedSecond} is not the same module compiled alone and ` +
       `compiled after ${sharedFirst} with the same compiler`);
+  });
+
+  test('writes the same names after its compiler compiled another program', async (ctx) => {
+    let alone = await compileFresh(sharedSecond, null, true);
+    // The key of a class has the id of its symbol in it, and names are
+    // made from keys. The second program declares a class, whose symbol
+    // gets another id after the first program. A name section holds
+    // numbers that are counted in the module instead.
+    let shared = await newCompiler();
+    let (_, checkedFirst) = await compileWith(shared, sharedFirst, null, true);
+    let (after, _) = await compileWith(shared, sharedSecond, checkedFirst, true);
+    isTrue(firstDiff(alone, after) < 0,
+      `${sharedSecond}, with a name section, is not the same module ` +
+      `compiled alone and compiled after ${sharedFirst} with the same compiler`);
+  });
+
+  test('writes a name the same in a name section and as WAT', async (ctx) => {
+    // A stack trace of a `-g` build is read beside the program's
+    // `.wat`, so a class has one number in both. The two are written
+    // in other orders: WAT has a callee's name in a `call` before the
+    // callee's own function, and its types before its functions.
+    let (forWat, _) = await checkWith(await newCompiler(), sharedSecond, null);
+    let wat = new WatGenerator('core', false).generate(forWat);
+    let bytes = await compileFresh(sharedSecond, null, true);
+    let names = functionNamesWith(wat, 'Item~');
+    isTrue(names.length > 1, 'the WAT names no function of `Item`');
+    for (let name in names) {
+      isTrue(hasText(bytes, name), `the name section has no \`${name}\`, which the WAT has`);
+    }
   });
 
   test('emits the same module when an earlier program inferred a return type', async (ctx) => {

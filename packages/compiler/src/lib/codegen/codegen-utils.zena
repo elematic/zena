@@ -15,6 +15,7 @@ import {
   scopedInner, sortedFieldNames, normalizeUnionType } from '../types.zena';
 import { SemanticModel } from '../semantic-model.zena';
 import { Symbol, SymbolId, noSymbolId } from '../scope/symbol.zena';
+import { symbolIdPart, typeIdPart } from '../name-ids.zena';
 import { Program, CompilationUnit } from '../program.zena';
 import { HashMap, HashSet } from 'zena:collections';
 
@@ -369,7 +370,7 @@ export function isConcrete(t: Type): boolean {
 
 
 /**
- * Specialization key of the current compilation's `String` class (`String_s<id>`),
+ * Specialization key of the current compilation's `String` class (`String~s<id>`),
  * so `TemplateLiteralType`, `StringLiteralType`, and string-pattern unions
  * share the exact specialization key of `String` even before type erasure.
  */
@@ -421,10 +422,10 @@ function getTypeKeyForSpecializationRaw(type: Type): String {
     case ClassType as ct: {
       let symId = (ct.genericSource ?? ct).symbolId;
       let base = if (symId != noSymbolId) {
-        `${ct.name}_s${i32ToString(symId as i32)}`
+        ct.name + symbolIdPart(symId as i32)
       } else {
         let baseId = if (ct.genericSource != null) (ct.genericSource as ClassType).id else ct.id;
-        `${ct.name}_t${i32ToString(baseId as i32)}`
+        ct.name + typeIdPart(baseId as i32)
       };
       let {typeArguments} = ct;
       if (typeArguments != null && typeArguments.length > 0 && isConcrete(ct)) {
@@ -445,10 +446,10 @@ function getTypeKeyForSpecializationRaw(type: Type): String {
     case InterfaceType as it: {
       let symId = (it.genericSource ?? it).symbolId;
       let base = if (symId != noSymbolId) {
-        `${it.name}_s${i32ToString(symId as i32)}`
+        it.name + symbolIdPart(symId as i32)
       } else {
         let baseId = if (it.genericSource != null) (it.genericSource as InterfaceType).id else it.id;
-        `${it.name}_t${i32ToString(baseId as i32)}`
+        it.name + typeIdPart(baseId as i32)
       };
       let {typeArguments} = it;
       if (typeArguments != null && typeArguments.length > 0 && isConcrete(it)) {
@@ -625,7 +626,7 @@ export function containsErasedType(t: Type): boolean {
     case ErasedType: true
     // A type parameter still standing and its erasure key the SAME
     // (getTypeKeyForSpecialization), so `Array<T>` and `Array<erased>`
-    // ARE one class — `Array_s777_erased`. They must classify the same
+    // ARE one class — `Array~s777_erased`. They must classify the same
     // here too: a mention carrying a bare `T` is an erasure that has
     // not been spelled yet, not a specialization.
     case TypeParameterType: true

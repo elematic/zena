@@ -514,6 +514,23 @@ another library it did not. A body that is asked for is now checked
 with records of its own (`CheckerContext.checkApart`, called by
 `DeferredModule`), and the fifth test has the case.
 
+A `-g` build and a `.wat` build write names, and a name can have an id
+in it: a class's key has the id of the class's symbol, a library
+variable's name has the id of its symbol, and the key of a member
+declared with a symbol has the id of the symbol's type. A key keeps
+the compiler's id, because it is cached on a type that programs share.
+So every such id is written by a function of `lib/name-ids.zena`,
+after a `~`, which no identifier has: `Item~s8224`. Where a module
+writes a name (`BinaryEmitter`'s name section, `WatEmitter`'s text),
+`ModuleNames` writes a number counted in that module in the id's
+place: `Item~3`. `ModuleGenerator` counts them over the module's types
+and functions before anything is written (`namesOf`), so a `.wat` and
+a `-g` build of one program have the same names. A new name that needs
+an id gets it from the functions of `lib/name-ids.zena`. An id joined
+into a name any other way is written as the compiler numbered it, and
+the module then differs after another program. The sixth and seventh
+tests compile with names.
+
 **Discovery has no allow-list.** A test runs because the file exists.
 The only way to hold one back is an explicit directive in the file:
 

@@ -1,6 +1,7 @@
 import { ValTypeRef, ValTypeRefNull, ValTypeExactRef, ValTypeExactRefNull, ValTypeRefExtern } from './wasm.zena';
 import { ByteBuffer, Encoding } from 'zena:core';
 import { WasmEmitter, ImportItem } from './wasm-emitter.zena';
+import { ModuleNames } from '../name-ids.zena';
 import {
   WasmSignature, WasmFunction, WasmStruct, WasmArray,
 } from './wasm-module.zena';
@@ -187,6 +188,8 @@ export final class BinaryEmitter implements WasmEmitter {
   // without one.
   #typeNameIndices = new Array<i32>();
   #typeNames = new Array<String>();
+  /** What the name section is written with, from `emitModuleStart`. */
+  var #names = new ModuleNames();
   /**
    * Emit the `name` custom section. Debug metadata only, and by far the
    * largest section of a small module — so it is opt-in (`-g`) rather
@@ -197,7 +200,8 @@ export final class BinaryEmitter implements WasmEmitter {
   new(this.mainBuffer, this.debugNames = false);
 
   // Module lifecycle
-  emitModuleStart(): void {
+  emitModuleStart(names: ModuleNames): void {
+    this.#names = names;
     // Magic: \0asm
     this.mainBuffer.writeU32(0x6D736100);
     // Version: 1
@@ -585,6 +589,7 @@ export final class BinaryEmitter implements WasmEmitter {
     }
 
     if (namedFuncs.length > 0) {
+      let names = this.#names;
       let payload = new ByteBuffer();
       // Write section name: "name"
       payload.writeULEB128(4);
@@ -603,8 +608,7 @@ export final class BinaryEmitter implements WasmEmitter {
         if (name == null && f.methodName != null) {
           name = f.methodName;
         }
-        let nameStr = name as String;
-        writeWasmString(subPayload, nameStr);
+        writeWasmString(subPayload, names.of(name as String));
       }
 
       payload.writeByte(1); // subsection id for function names
@@ -617,7 +621,7 @@ export final class BinaryEmitter implements WasmEmitter {
         typePayload.writeULEB128(this.#typeNames.length);
         for (var t = 0; t < this.#typeNames.length; t += 1) {
           typePayload.writeULEB128(this.#typeNameIndices[t]);
-          writeWasmString(typePayload, this.#typeNames[t]);
+          writeWasmString(typePayload, names.of(this.#typeNames[t]));
         }
         payload.writeByte(4);
         payload.writeULEB128(typePayload.length);
