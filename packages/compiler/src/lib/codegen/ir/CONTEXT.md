@@ -278,11 +278,13 @@ UPDATE_SNAPSHOTS=1 npm run test:unit         # regenerate zir WAT snapshots
 ```
 
 Snapshot tests fail on _any_ emission change — regenerate and eyeball
-the diff rather than fighting them. A change to how symbols are
-allocated renames the `_s<id>` functions in
-`test-files/snapshots/console_target_js.snap` (the id is the class or
-interface declaration's symbol id); check that the regenerated diff
-changes only those ids.
+the diff rather than fighting them. A name in
+`test-files/snapshots/console_target_js.snap` has a number after `~`
+where two declarations could have one name (`$String~2.length`). The
+numbers are counted over the module's types and functions
+(`ModuleNames`, `lib/name-ids.zena`), so they move when a class or a
+variable comes earlier in the module, and not when the compiler
+numbers its symbols another way.
 
 **That is exactly why a snapshot alone cannot guard a property.** The
 regression and the innocent reformat produce the same failure, and

@@ -109,7 +109,7 @@ class Profile:
             if i >= 0 and a < self.pm[i][0] + self.pm[i][1]:
                 m = re.search(r'function\[(\d+)\]', self.pm[i][2])
                 raw = self.names.get(int(m.group(1)), self.pm[i][2]) if m else self.pm[i][2]
-                return 'wasm ' + re.sub(r'_s\d+', '', raw)
+                return 'wasm ' + re.sub(r'~\d+', '', raw)
             return 'wasm ?'
         if lib.startswith('zena-run') or lib.startswith('zena'):
             i = bisect.bisect_right(self.symaddrs, a) - 1

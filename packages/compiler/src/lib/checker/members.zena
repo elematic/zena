@@ -14,6 +14,7 @@ import {
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { noSymbolId } from '../scope/symbol.zena';
+import { trailingIdStart, typeIdPart } from '../name-ids.zena';
 import { WellKnown, protocolSymbolKey, wellKnownName } from '../well-known.zena';
 import { boxedFormOf } from './annotations.zena';
 import { CheckerContext } from './context.zena';
@@ -39,50 +40,36 @@ import { createUnionType, stripNull, subtractNullFromType } from './unions.zena'
  * where most calls to an inherited protocol method are.
  */
 /**
- * The member key a symbol makes: its name, then its identity.
+ * The member key a symbol makes: its name, then its identity
+ * (`:act~t87`).
  *
- * Shaped like `getTypeUniqueKey`'s `Name_id`, for the same reason — the
- * name is what a reader needs and the id is what keeps two of them
- * apart. `displayMemberName` takes the id back off for diagnostics, so
- * the mangling never reaches a message.
+ * The name is what a reader needs and the id is what keeps two symbols
+ * of one name apart. `displayMemberName` takes the id back off for
+ * diagnostics, so the mangling never reaches a message.
  *
  * The protocol symbols the compiler invokes itself carry a fixed key
  * instead (see `SymbolType.protocolKey`). No id-keyed symbol can collide
- * with one, because every id-keyed key ends in `_<digits>`.
+ * with one, because every id-keyed key ends in an id as `typeIdPart`
+ * writes it, which no name can hold.
  */
 function symbolMemberKey(sym: SymbolType) {
   let fixed = sym.protocolKey;
-  return fixed ?? `:${sym.name}_${i32ToString(sym.id as i32)}`;
+  return fixed ?? `:${sym.name}${typeIdPart(sym.id as i32)}`;
 }
 
 /**
  * A member key as a reader should see it: `:dispose` rather than
- * `:dispose_87`. The identity suffix exists so two same-named symbols
+ * `:dispose~t87`. The identity suffix exists so two same-named symbols
  * key two members, and it is never what someone wrote.
  */
 export function displayMemberName(key: String): String {
   if (key.length == 0 || key.sliceBytes(0, 1) != ":") {
     return key;
   }
-  // Scan back over the trailing digits to the underscore that precedes
-  // them. Anything else — no underscore, no digits, a name-keyed member
-  // — is already what a reader should see.
-  let zero = 48;
-  let nine = 57;
-  let underscore = 95;
-  var i = key.length;
-  while (i > 0) {
-    let c = key.getByteAt(i - 1);
-    if (c < zero || c > nine) { break; }
-    i -= 1;
-  }
-  if (i == key.length || i == 0) {
-    return key;
-  }
-  if (key.getByteAt(i - 1) != underscore) {
-    return key;
-  }
-  return key.sliceBytes(0, i - 1);
+  // Anything without an id at its end, a name-keyed member or a
+  // protocol symbol's key, is already what a reader should see.
+  let id = trailingIdStart(key);
+  return if (id < 0) key else key.sliceBytes(0, id);
 }
 
 /**

@@ -1,0 +1,149 @@
+/**
+ * Ids in names.
+ *
+ * Two declarations can have one name: a class `Item` in each of two
+ * libraries, a variable `cache` in each. The compiler tells them apart
+ * by an id in the key or the name it makes for each: the id of the
+ * declaration's symbol, of its type, or of its node. The functions
+ * here write that id after `~`, a character no identifier has, so
+ * that the id can be found in a name again: `Item~s8224`.
+ *
+ * A compiler gives ids out as it loads libraries, so a program compiled
+ * after other programs has other ids than it has in a compiler of its
+ * own. Keys keep those ids: a key is cached on a type that programs
+ * share. A name that a module writes, in its name section or as WAT,
+ * has a number counted in that module instead (`ModuleNames`), and no
+ * letter, so that the module is the same bytes whatever was compiled
+ * before it.
+ */
+
+import { StringBuilder } from 'zena:core';
+import { HashMap } from 'zena:collections';
+
+let marker = 126; // '~'
+
+/** The id of a symbol, as part of a key or a name: `~s8224`. */
+export function symbolIdPart(id: i32): String {
+  return `~s${i32ToString(id)}`;
+}
+
+/** The id of a type, as part of a key or a name: `~t406`. */
+export function typeIdPart(id: i32): String {
+  return `~t${i32ToString(id)}`;
+}
+
+/** The id of a node, as part of a key or a name: `~n52429`. */
+export function nodeIdPart(id: i32): String {
+  return `~n${i32ToString(id)}`;
+}
+
+/**
+ * Where the id that ends `text` starts, at its `~`, or -1 when `text`
+ * does not end with an id.
+ */
+export function trailingIdStart(text: String): i32 {
+  var i = text.length;
+  while (i > 0 && isDigit(text.getByteAt(i - 1))) {
+    i -= 1;
+  }
+  if (i == text.length || i < 2 || !isKind(text.getByteAt(i - 1))) {
+    return -1;
+  }
+  return if (text.getByteAt(i - 2) == marker) i - 2 else -1;
+}
+
+function isDigit(b: i32): boolean {
+  return b >= 48 && b <= 57;
+}
+
+/** Whether `b` is the letter of a kind of id: `s`, `t` or `n`. */
+function isKind(b: i32): boolean {
+  return b == 115 || b == 116 || b == 110;
+}
+
+/**
+ * The names of one module, as it writes them.
+ *
+ * Each id in a name becomes a number: 1 for the first id the module's
+ * names have, 2 for the next one, whatever the id is of. So
+ * `Item~s8224` is written `Item~3` when two other ids come before it,
+ * in every compiler. The names have to come in an order that is the
+ * same in every compiler. `ModuleGenerator` counts the ids of a
+ * module's types and functions (`note`) before anything is written,
+ * so the name section and the WAT text of one program have the same
+ * numbers, though they write names in other orders.
+ */
+export final class ModuleNames {
+  /** The number of each id seen, by its kind letter and digits. */
+  #numbers = new HashMap<String, String>();
+
+  /** Gives a number to each id in `name` that has none yet. */
+  note(name: String): void {
+    var at = nextMarker(name, 0);
+    while (at >= 0) {
+      let end = idEnd(name, at);
+      if (end >= 0) {
+        this.#numberOf(name.sliceBytes(at + 1, end));
+      }
+      at = nextMarker(name, at + 1);
+    }
+  }
+
+  /** `name` with the module's number in place of each id. */
+  of(name: String): String {
+    var at = nextMarker(name, 0);
+    if (at < 0) {
+      return name;
+    }
+    let written = new StringBuilder();
+    var copied = 0;
+    while (at >= 0) {
+      let end = idEnd(name, at);
+      if (end >= 0) {
+        written.append(name.sliceBytes(copied, at + 1));
+        written.append(this.#numberOf(name.sliceBytes(at + 1, end)));
+        copied = end;
+      }
+      at = nextMarker(name, at + 1);
+    }
+    written.append(name.sliceBytes(copied, name.length));
+    return written.toString();
+  }
+
+  #numberOf(id: String): String {
+    if (let (true, number) = this.#numbers.get(id)) {
+      return number;
+    }
+    let number = i32ToString(this.#numbers.size + 1);
+    this.#numbers[id] = number;
+    return number;
+  }
+}
+
+/**
+ * Where the id ends that starts with the `~` at `at`: an id is `~`, a
+ * kind letter, and digits. -1 when no id follows that `~`.
+ */
+function idEnd(text: String, at: i32): i32 {
+  let length = text.length;
+  if (at + 1 >= length || !isKind(text.getByteAt(at + 1))) {
+    return -1;
+  }
+  var end = at + 2;
+  while (end < length && isDigit(text.getByteAt(end))) {
+    end += 1;
+  }
+  return if (end > at + 2) end else -1;
+}
+
+/** The place of the first `~` in `text` from `from` on, or -1. */
+function nextMarker(text: String, from: i32): i32 {
+  var i = from;
+  while (i < text.length) {
+    if (text.getByteAt(i) == marker) {
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}

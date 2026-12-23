@@ -61,7 +61,7 @@ graph TD
   registers a body's string payloads on its first walk only.
 - **Look a member access up by `accessKeyOf(model, expr)`**
   (`semantic-model.zena`). A member declared with a symbol is keyed by
-  that symbol's identity (`:act_368`), which only the checker can
+  that symbol's identity (`:act~t368`), which only the checker can
   resolve and which it records on the access node. A key built as
   `":" + property.name` matches only the symbols the compiler invokes
   itself (`:dispose`, `:iterator`), whose keys are fixed
@@ -122,7 +122,7 @@ signatures and fields name it.
 
 The two halves check each other. Mint an erased function specialization
 without the class half and lowering fails loudly — `constructor missing
-for Full_s867_erased @fill_spec_erased` — instead of emitting a dead
+for Full~s867_erased @fill_spec_erased` — instead of emitting a dead
 body that happens not to be called. In the compiler's own module this
 removed 87 functions (15,155 → 15,068), every one of them unreferenced
 from any non-erased body.
@@ -132,7 +132,7 @@ A trap when measuring this: `getTypeKeyForSpecialization` maps a bare
 `fill_spec_erased` may have been minted with a raw `T` and never an
 `ErasedType` at all, and a `containsErasedType` probe will not see it.
 `Array<T>` and `Array<erased>` are likewise one class,
-`Array_s777_erased` — which is why `containsErasedType` answers true for
+`Array~s777_erased` — which is why `containsErasedType` answers true for
 a bare type parameter too.
 
 ## A Specialization Is Keyed by Representation and Ownership

@@ -18,7 +18,7 @@
       the D frames above the outermost frame matching, as one line
 
 Function names lose their `wasm[1]::function[N]::` prefix and the
-`_s<N>` symbol ids, so two builds of the compiler can be compared.
+`~<N>` ids, so two builds of the compiler can be compared.
 """
 import collections
 import re
@@ -27,7 +27,7 @@ import sys
 
 def short(sym):
     sym = re.sub(r'^wasm\[\d+\]::function\[\d+\]::', '', sym)
-    return re.sub(r'_s\d+', '', sym)
+    return re.sub(r'~\d+', '', sym)
 
 
 def load(path):

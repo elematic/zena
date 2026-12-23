@@ -1,0 +1,74 @@
+/**
+ * Ids in keys and names (`lib/name-ids.zena`): how one is written, how
+ * one is found again, and the numbers a module writes in their place.
+ */
+import { suite, test } from 'zena:test';
+import { equal, equalText } from 'zena:assert';
+import {
+  ModuleNames,
+  nodeIdPart,
+  symbolIdPart,
+  trailingIdStart,
+  typeIdPart,
+} from '../lib/name-ids.zena';
+
+export let tests = suite('ids in names', () => {
+  test('an id is written after a tilde, with its kind', (ctx) => {
+    equalText(`Item${symbolIdPart(8224)}`, 'Item~s8224');
+    equalText(`:act${typeIdPart(87)}`, ':act~t87');
+    equalText(`destruct${nodeIdPart(52429)}$init`, 'destruct~n52429$init');
+  });
+
+  test('the id that ends a text is found', (ctx) => {
+    equal(trailingIdStart(':act~t87'), 4);
+    equal(trailingIdStart('Item~s8224'), 4);
+    // An id that something follows does not end the text.
+    equal(trailingIdStart('Item~s8224_i32'), -1);
+    // Digits and a letter without the tilde are a name.
+    equal(trailingIdStart(':total_s2'), -1);
+    equal(trailingIdStart(':s2'), -1);
+    equal(trailingIdStart(':dispose'), -1);
+    equal(trailingIdStart(''), -1);
+  });
+
+  test('a module numbers ids in the order its names have them', (ctx) => {
+    let names = new ModuleNames();
+    equalText(names.of('Item~s8224.total'), 'Item~1.total');
+    equalText(names.of('usage~s25179$get'), 'usage~2$get');
+    // The same id has the same number wherever it comes again.
+    equalText(names.of('Box~s700_Item~s8224.get'), 'Box~3_Item~1.get');
+    // A symbol and a type can have one number as their ids.
+    equalText(names.of('Host.:op~t700'), 'Host.:op~4');
+    equalText(names.of('destruct~n700$init'), 'destruct~5$init');
+  });
+
+  test('a name without an id is written as it is', (ctx) => {
+    let names = new ModuleNames();
+    equalText(names.of('main'), 'main');
+    equalText(names.of('total_s2'), 'total_s2');
+    // A tilde that no id follows is part of the name.
+    equalText(names.of('a~b'), 'a~b');
+    equalText(names.of('a~s'), 'a~s');
+    equalText(names.of('a~'), 'a~');
+    equalText(names.of('a~x12~s5'), 'a~x12~1');
+  });
+
+  test('an id counted ahead keeps its number', (ctx) => {
+    let names = new ModuleNames();
+    names.note('Box~s700_Item~s8224.get');
+    names.note('main');
+    names.note('Box~s700.size');
+    // Written in another order than they were counted in.
+    equalText(names.of('Item~s8224.total'), 'Item~2.total');
+    equalText(names.of('Box~s700.size'), 'Box~1.size');
+    equalText(names.of('Late~s9'), 'Late~3');
+  });
+
+  test('two modules count for themselves', (ctx) => {
+    let first = new ModuleNames();
+    equalText(first.of('A~s10'), 'A~1');
+    equalText(first.of('B~s20'), 'B~2');
+    let second = new ModuleNames();
+    equalText(second.of('B~s20'), 'B~1');
+  });
+});

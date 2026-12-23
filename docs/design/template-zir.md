@@ -91,7 +91,7 @@ Lowering decides three kinds of things from the substitution.
    hashing, string conversion, `is` and `as`.
 3. **Facts about the specialization in the module.** A private field's
    name carries the key of the specialization's class
-   (`GrowableArray_s3141_Diagnostic_s9392::#length`). Whether a read of
+   (`GrowableArray~s3141_Diagnostic~s9392::#length`). Whether a read of
    a public field is a `struct.get` or a virtual getter call depends on
    whether some subclass of that specialization overrides the accessor
    (`accessorOverriddenBySubclass`). Whether a call is direct or through
@@ -160,7 +160,7 @@ Then, position by position:
   specialization keys that name it, generalized into **key patterns**.
 
 Specialization keys join their type arguments' keys with `_`
-(`GrowableArray_s3141_Diagnostic_s9392`), so a key derived from a type
+(`GrowableArray~s3141_Diagnostic~s9392`), so a key derived from a type
 argument contains that argument's key. A pattern is the first
 representative's key with a hole wherever the argument's key appears,
 checked by filling the holes with the second representative's keys and

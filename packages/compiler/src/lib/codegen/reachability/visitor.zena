@@ -43,6 +43,7 @@ import {
   ValType, ValTypeVoid, ValTypeRefNull, ValTypeAnyRef, ValTypeEqRef, ValTypeStructRef, ValTypeRef, ValTypeI32, ValTypeI64, ValTypeF32, ValTypeF64, ValTypeExternRef, ValTypeRefExtern, isRefValType,
 } from '../wasm.zena';
 import { SymbolId, Symbol, noSymbolId } from '../../scope/symbol.zena';
+import { symbolIdPart, nodeIdPart } from '../../name-ids.zena';
 import {
   getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, functionIdWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeTuple, pendingNoneTuple, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases, setStringClassSpecializationKey, holdsAnyInterfaceValue,
 } from '../codegen-utils.zena';
@@ -3907,7 +3908,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     } else {
       vt
     };
-    let globalName = "ui_tpl_cache_" + i32ToString(expr.id as i32);
+    let globalName = "ui_tpl_cache" + nodeIdPart(expr.id as i32);
     let g = new WasmGlobal(
       globalName,
       globalName,
@@ -3954,7 +3955,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
             throw new Error("TemplateStringsArray class struct not found during tagged template literal discovery!");
           }
           
-          let globalName = "tsa_cache_" + i32ToString(expr.id as i32);
+          let globalName = "tsa_cache" + nodeIdPart(expr.id as i32);
           let globalType = new ValTypeRefNull(tsaStruct);
           let g = new WasmGlobal(
             globalName,
@@ -5174,7 +5175,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
 
           let sym = moduleModel.resolveDeclaration(ident);
           if (sym != null && !this.pass.wasm.globalMap.has(sym.id)) {
-            let name = `${ident.name}_${i32ToString(sym.id as i32)}`;
+            let name = ident.name + symbolIdPart(sym.id as i32);
             let wasmGlobal = new WasmGlobal(
                 name, ident.name, vType, isMutable,
                 if (singletonCt != null) null else expr, null, moduleModel);
@@ -5279,7 +5280,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     if (vType is ValTypeVoid) {
       return;
     }
-    let name = `${bindingName}_${i32ToString(sym.id as i32)}`;
+    let name = bindingName + symbolIdPart(sym.id as i32);
     let isLet = varDecl.kind == 'let';
     let wasmGlobal = new WasmGlobal(name, bindingName, vType, true, null, null, moduleModel);
     wasmGlobal.symbolId = sym.id;
@@ -5292,9 +5293,9 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     let flag = if (let (true, existing) = this.pass.wasm.destructuredInitFlags.get(declId)) {
       existing
     } else {
+      let flagName = `destruct${nodeIdPart(declId)}$init`;
       let f = new WasmGlobal(
-          `destruct_${i32ToString(declId)}$init`, `destruct_${i32ToString(declId)}$init`,
-          new ValTypeI32(), true, null, null, moduleModel);
+          flagName, flagName, new ValTypeI32(), true, null, null, moduleModel);
       this.pass.wasm.globals.push(f);
       this.pass.wasm.destructuredInitFlags[declId] = f;
       f
@@ -5304,7 +5305,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     } else {
       let sig = this.pass.wasm.getSignature(new Array<ValType>(), new Array<ValType>());
       let fn = new WasmFunction(sig, null, moduleModel);
-      fn.name = `destruct_${i32ToString(declId)}$init_fn`;
+      fn.name = `destruct${nodeIdPart(declId)}$init_fn`;
       fn.lazyDestructuredDecl = varDecl;
       fn.lazyDestructuredFlag = flag;
       this.pass.wasm.addFunction(fn);
@@ -5341,7 +5342,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     if (acc.getter != null && !this.pass.wasm.moduleAccessorGetters.has(symId)) {
       let sig = this.pass.wasm.getSignature(new Array<ValType>(), growable<ValType>([vType]));
       let gf = new WasmFunction(sig, null, moduleModel);
-      gf.name = `${acc.name.name}_${i32ToString(symId as i32)}$get`;
+      gf.name = `${acc.name.name}${symbolIdPart(symId as i32)}$get`;
       gf.moduleAccessorDecl = acc;
       gf.isModuleAccessorSetter = false;
       if (!acc.isMutating && acc.setter == null && hasTransparentDecorator(acc.decorators)) {
@@ -5357,7 +5358,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     if (acc.setter != null && !this.pass.wasm.moduleAccessorSetters.has(symId)) {
       let sig = this.pass.wasm.getSignature(growable<ValType>([vType]), new Array<ValType>());
       let sf = new WasmFunction(sig, null, moduleModel);
-      sf.name = `${acc.name.name}_${i32ToString(symId as i32)}$set`;
+      sf.name = `${acc.name.name}${symbolIdPart(symId as i32)}$set`;
       sf.moduleAccessorDecl = acc;
       sf.isModuleAccessorSetter = true;
       this.pass.wasm.addFunction(sf);
@@ -5491,7 +5492,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           if (nodeType != null) {
             this.pass.typeLowerer.discoverType(nodeType, moduleModel);
             let vType = typeToValType(this.pass.wasm, nodeType);
-            let name = `${localIdent.name}_${i32ToString(sym.id as i32)}`;
+            let name = localIdent.name + symbolIdPart(sym.id as i32);
             
             let wasmGlobal = new WasmGlobal(name, localIdent.name, vType, true, null, null, moduleModel);
             wasmGlobal.namespaceImport = spec;

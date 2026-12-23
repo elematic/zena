@@ -11,6 +11,7 @@ import { WasmModule } from '../lib/codegen/wasm-module.zena';
 import { ReachabilityAnalysis } from '../lib/codegen/reachability/analysis.zena';
 import { makeCompiler, MockHost, errorDiagnostics } from './test-utils.zena';
 import { checkCompilation } from '../lib/compiler.zena';
+import { trailingIdStart } from '../lib/name-ids.zena';
 
 /** Runs reachability over `source` and returns the module it fills in. */
 async function reach(source: String) {
@@ -45,27 +46,13 @@ async function reach(source: String) {
   return wasm;
 }
 
-/** Whether `part` is a declaration id, like the `s611` in `Box_s611_i32`. */
-function isId(part: String): boolean {
-  if (part.length < 2 || !part.startsWith('s')) {
-    return false;
-  }
-  for (var i = 1; i < part.length; i += 1) {
-    let b = part.getByteAt(i);
-    if (b < 48 || b > 57) {
-      return false;
-    }
-  }
-  return true;
-}
-
-/** A specialization key without its declaration ids: `Box_s611_i32` reads `Box_i32`. */
+/** A specialization key without its declaration ids: `Box~s611_i32` reads `Box_i32`. */
 function withoutIds(key: String) {
   var out = '';
   for (let part in key.split('_')) {
-    if (!isId(part)) {
-      out = if (out.length == 0) part else `${out}_${part}`;
-    }
+    let id = trailingIdStart(part);
+    let name = if (id < 0) part else part.sliceBytes(0, id);
+    out = if (out.length == 0) name else `${out}_${name}`;
   }
   return out;
 }
