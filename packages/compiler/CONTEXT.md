@@ -430,6 +430,19 @@ cache.
 arrangement for other drivers, with the same cap; `zena test` compiles
 its files through it (`packages/cli/CONTEXT.md`, "Tests").
 
+**A library is checked once, whichever programs load it.** Each check
+is handed the check before and carries its results. A library can sit
+out a program: the first and third programs of a batch import
+`zena:json` and the second does not. The second check keeps the
+library's result aside (`ProgramCheckResult.resting`), and the third
+carries it from there. A check does not leave a library as it found
+it: default values are spliced into the arguments of calls, and each
+class has its one type object. So a second check of the same AST is
+not the first check again, and before results rested, programs failed
+in a batch that compile alone. `src/test/incremental-check_test.zena`
+has the cases, and `src/test/session-probe_test.zena` the ones that
+still differ from a compile alone.
+
 Batching needed one compiler fix first, and it was not a codegen bug:
 generic instantiations are interned on the generic source, and the key
 was the type argument's _name_, so two entry points that each declared a
