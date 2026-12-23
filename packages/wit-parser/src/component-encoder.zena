@@ -282,6 +282,28 @@ final class Scope {
   var nestedDeclare: ((body: ByteBuffer) => void) | null = null;
   var nestedNamed: ((name: String) => i32) | null = null;
 
+  /**
+   * How many definitions of a record, variant or alias are being
+   * encoded: one, and one more for each definition that a type inside
+   * another named and that is therefore encoded first.
+   */
+  var openDefinitions = 0;
+  /**
+   * The resources that were declared while such a definition was open.
+   * A function of the resource may name the type being defined, which
+   * has no index yet, so the functions are encoded when the outermost
+   * definition is done. `functionsEncoded` counts the resources at the
+   * front of the list whose functions are encoded or being encoded.
+   */
+  waitingResources = new GrowableArray<WaitingResource>();
+  var functionsEncoded = 0;
+}
+
+/** A resource whose functions are not encoded yet, and its type index. */
+final class WaitingResource {
+  definition: TypeDef;
+  index: i32;
+  new(this.definition, this.index);
 }
 
 /**
@@ -1800,22 +1822,49 @@ export final class ComponentTypeEncoder {
       scope.typeCount += 1;
       scope.named[name] = resourceIndex;
       scope.resourceIndices[resourceIndex] = true;
-      // Emit non-setter resource functions before setters so `[get]`
-      // always precedes `[set]` in the binary.
-      let setters = new GrowableArray<ResourceFunc>();
-      for (let rf in td.resourceFuncs as GrowableArray<ResourceFunc>) {
-        if (rf.func.func.accessor == FuncAccessor.Set) {
-          setters.push(rf);
-        } else {
-          this.#encodeResourceFunc(scope, rf, name, resourceIndex);
-        }
-      }
-      for (let rf in setters) {
-        this.#encodeResourceFunc(scope, rf, name, resourceIndex);
+      scope.waitingResources.push(new WaitingResource(td, resourceIndex));
+      if (scope.openDefinitions == 0) {
+        this.#encodeWaitingResourceFuncs(scope);
       }
       return;
     }
+    scope.openDefinitions += 1;
+    this.#encodeValueTypeDef(scope, td, name, extId);
+    scope.openDefinitions -= 1;
+    if (scope.openDefinitions == 0) {
+      this.#encodeWaitingResourceFuncs(scope);
+    }
+  }
 
+  /**
+   * Encodes the functions of the resources that waited for a definition
+   * to finish. Encoding a function can define more types and declare
+   * more resources, and so call this again: the count of resources that
+   * are done is in the scope for that reason.
+   */
+  #encodeWaitingResourceFuncs(scope: Scope): void {
+    while (scope.functionsEncoded < scope.waitingResources.length) {
+      let waiting = scope.waitingResources[scope.functionsEncoded];
+      scope.functionsEncoded += 1;
+      let name = waiting.definition.name.name;
+      // Emit non-setter resource functions before setters so `[get]`
+      // always precedes `[set]` in the binary.
+      let setters = new GrowableArray<ResourceFunc>();
+      for (let rf in waiting.definition.resourceFuncs as GrowableArray<ResourceFunc>) {
+        if (rf.func.func.accessor == FuncAccessor.Set) {
+          setters.push(rf);
+        } else {
+          this.#encodeResourceFunc(scope, rf, name, waiting.index);
+        }
+      }
+      for (let rf in setters) {
+        this.#encodeResourceFunc(scope, rf, name, waiting.index);
+      }
+    }
+  }
+
+  /** A record, variant, enum, flags or alias definition. */
+  #encodeValueTypeDef(scope: Scope, td: TypeDef, name: String, extId: String | null): void {
     var code = 0;
     if (td.tag == TypeDefTag.Record || td.tag == TypeDefTag.Variant ||
         td.tag == TypeDefTag.Enum || td.tag == TypeDefTag.Flags) {
