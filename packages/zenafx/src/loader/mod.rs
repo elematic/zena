@@ -279,6 +279,7 @@ impl SharedHost {
 struct ComponentHandle {
     stop: Option<oneshot::Sender<()>>,
     cancelled: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -470,6 +471,7 @@ impl EmbedController {
 
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let cancelled = Arc::new(AtomicBool::new(false));
+        let ready = state.ready.clone();
         let thread_cancelled = Arc::clone(&cancelled);
         let engine = self.engine.clone();
         let thread_channel = Arc::clone(&channel);
@@ -529,6 +531,7 @@ impl EmbedController {
         let handle = ComponentHandle {
             stop: Some(stop_tx),
             cancelled,
+            ready,
             thread: Some(thread),
         };
 
@@ -1036,6 +1039,15 @@ impl GuestScene {
         self.undelivered.load(Ordering::Relaxed)
     }
 
+    /// Whether every currently mounted embedded component has called `ready()`.
+    pub fn all_embedded_ready(&self) -> bool {
+        self.embedded_apps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .all(|h| h.ready.load(Ordering::Acquire))
+    }
+
     /// Return `(solves, last_draw_stats)` from the underlying [`RenderCore`].
     pub fn render_stats(&self) -> (u32, zenafx_render::core::DrawStats) {
         let core = self.core.lock().unwrap();
@@ -1316,6 +1328,7 @@ fn spawn_component(
     let mut handle = ComponentHandle {
         stop: Some(stop_tx),
         cancelled: Arc::new(AtomicBool::new(false)),
+        ready: ready.clone(),
         thread: Some(thread),
     };
 
@@ -1324,7 +1337,7 @@ fn spawn_component(
         if let Ok(e) = failed_rx.try_recv() {
             return Err(e);
         }
-        if ready.load(Ordering::Relaxed) {
+        if ready.load(Ordering::Acquire) {
             return Ok(handle);
         }
         if std::time::Instant::now() > deadline {
@@ -2283,6 +2296,7 @@ mod tests {
             ComponentHandle {
                 stop: Some(stop_tx),
                 cancelled: Arc::clone(&cancelled),
+                ready: Arc::new(AtomicBool::new(false)),
                 thread: Some(worker),
             },
         );
