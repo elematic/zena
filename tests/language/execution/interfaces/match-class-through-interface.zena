@@ -1,0 +1,159 @@
+// @mode: run
+// @result: 1111111
+
+// A pattern that names a class matches a value held as an interface
+// when the value is an instance of the class, as `is` does. A value
+// held as an interface is a pair of the instance and a table of
+// methods, and a pattern used to test the pair, which is no class's
+// instance: every arm below fell through to `case _`.
+//
+// Each function that takes a `value` is one way to write the pattern.
+// It gets its value as a parameter, from a loop over an array of
+// instances of two classes that implement the interface. So nothing
+// where a pattern is written says which class its value has, and a
+// compiler that follows types through the program cannot say before
+// the program runs which arm matches.
+
+interface Marker {}
+
+interface Sized {
+  size(): i32;
+}
+
+final class Note implements Marker, Sized {
+  length: i32;
+  new(this.length);
+  size(): i32 {
+    return this.length;
+  }
+}
+
+final class Count implements Marker, Sized {
+  count: i32;
+  new(this.count);
+  size(): i32 {
+    return 1;
+  }
+}
+
+/** A `Note` of length 2 and a `Count` of 7. */
+function markers() {
+  let all = new FixedArray<Marker>(2, new Note(2));
+  all[1] = new Count(7);
+  return all;
+}
+
+/** A `Note` of length 2, a `Count` of 7, a `Count` of 8 and a `Note` of length 7. */
+function sized() {
+  let all = new FixedArray<Sized>(4, new Note(2));
+  all[1] = new Count(7);
+  all[2] = new Count(8);
+  all[3] = new Note(7);
+  return all;
+}
+
+/** A `Note` of length 5, a `Count` of 1 and `null`. */
+function markersOrNull() {
+  let all = new FixedArray<Marker | null>(3, null);
+  all[0] = new Note(5);
+  all[1] = new Count(1);
+  return all;
+}
+
+/**
+ * 1 when `test` answers each of `expected` for the value at the same
+ * place in `values`, and 0 when any answer is another.
+ */
+function answers<T>(values: FixedArray<T>, test: (value: T) => i32,
+    expected: ImmutableArray<i32>): i32 {
+  var right = 0;
+  for (let index in 0..values.length) {
+    if (test(values[index]) == expected[index]) {
+      right += 1;
+    }
+  }
+  return if (right == values.length) 1 else 0;
+}
+
+function byName(value: Marker): i32 {
+  return match (value) {
+    case Note: 1
+    case Count: 2
+    case _: -1
+  };
+}
+
+function byField(value: Marker): i32 {
+  return match (value) {
+    case Note {length}: length
+    case Count {count}: count
+    case _: -1
+  };
+}
+
+function byBinding(value: Sized): i32 {
+  return match (value) {
+    case Note as note: note.length + note.size()
+    case Count as count: count.count
+    case _: -1
+  };
+}
+
+function byNarrowing(value: Sized): i32 {
+  return match (value) {
+    case Note: value.length + value.size()
+    case Count: value.count
+    case _: -1
+  };
+}
+
+function byLiteralField(value: Sized): i32 {
+  return match (value) {
+    case Count {count: 7}: 70
+    case Count {count}: count
+    case _: -1
+  };
+}
+
+function orNull(value: Marker | null): i32 {
+  return match (value) {
+    case Note {length}: length
+    case Count: 2
+    case null: 0
+  };
+}
+
+function ifLet(value: Sized): i32 {
+  if (let Note {length} = value) {
+    return length;
+  }
+  return -1;
+}
+
+function byIs(value: Marker): i32 {
+  if (value is Count) {
+    return 2;
+  }
+  if (value is Note) {
+    return 1;
+  }
+  return -1;
+}
+
+export function main(): i32 {
+  // 1: a pattern that is a class name.
+  // 10: a pattern that reads a field.
+  // 100: `as`, which binds the instance as its class, and the matched
+  // value itself, which is an instance of the class inside the arm.
+  // 1000: a field that is tested against a literal.
+  // 10000: a value that can be null.
+  // 100000: `if (let …)`.
+  // 1000000: `is` gives the same answers.
+  return answers(markers(), byName, [1, 2]) + 10 * answers(markers(), byField, [2, 7]) +
+      100 * answers(sized(), byBinding, [4, 7, 8, 14]) *
+          answers(sized(), byNarrowing, [4, 7, 8, 14]) +
+      1000 * answers(sized(), byLiteralField, [-1, 70, 8, -1]) +
+      10000 * answers(markersOrNull(), orNull, [5, 2, 0]) +
+      100000 * answers(sized(), ifLet, [2, -1, -1, 7]) +
+      1000000 * answers(markers(), byIs, [1, 2]);
+}

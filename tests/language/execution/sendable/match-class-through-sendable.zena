@@ -1,0 +1,80 @@
+// @mode: run
+// @stdlib: true
+// @result: 111
+
+// A value whose type is the interface `Sendable` is tested for the
+// class it is an instance of: by `match`, with a class pattern and with
+// a pattern that also reads a field, and by `is`.
+//
+// Each test gets its value as a parameter, from a loop over an array
+// of instances of two classes. So nothing where a test is written says
+// which class its value has, and a compiler that follows types through
+// the program cannot answer the test before the program runs.
+
+import { Sendable } from 'zena:worker';
+
+final class Note implements Sendable {
+  text: String;
+  new(this.text);
+}
+
+final class Count implements Sendable {
+  count: i32;
+  new(this.count);
+}
+
+/** A `Note` of the text 'ab' and a `Count` of 7. */
+function values() {
+  let all = new FixedArray<Sendable>(2, new Note('ab'));
+  all[1] = new Count(7);
+  return all;
+}
+
+/**
+ * 1 when `test` answers `forNote` for the first of `values()` and
+ * `forCount` for the second, and 0 when either answer is another.
+ */
+function answers(test: (value: Sendable) => i32, forNote: i32, forCount: i32): i32 {
+  let all = values();
+  let expected = [forNote, forCount];
+  var right = 0;
+  for (let index in 0..all.length) {
+    if (test(all[index]) == expected[index]) {
+      right += 1;
+    }
+  }
+  return if (right == all.length) 1 else 0;
+}
+
+function kindOf(value: Sendable): i32 {
+  return match (value) {
+    case Note {text}: text.utf8.length
+    case Count {count}: count
+    case _: -1
+  };
+}
+
+function byName(value: Sendable): i32 {
+  return match (value) {
+    case Note: 1
+    case Count: 2
+    case _: -1
+  };
+}
+
+function byIs(value: Sendable): i32 {
+  if (value is Count) {
+    return 2;
+  }
+  if (value is Note) {
+    return 1;
+  }
+  return -1;
+}
+
+export function main(): i32 {
+  // 1: a class pattern.
+  // 10: a pattern that reads a field.
+  // 100: `is`.
+  return answers(byName, 1, 2) + 10 * answers(kindOf, 2, 7) + 100 * answers(byIs, 1, 2);
+}
