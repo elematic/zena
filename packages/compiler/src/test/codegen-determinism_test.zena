@@ -164,11 +164,32 @@ let sessionFiles: HashMap<String, String> = {
   '/session/defaults-second.zena' =>
     "import {apply, other} from 'session-dep/defaults';\n" +
     'export function run(): i32 {\n  return apply(2) + other(2);\n}\n',
+  // `positive` has an `ensures` clause, and each program tests it in a
+  // condition: the first in its own library, the second in `viaSecond`,
+  // which is in the library of `positive`. `positive` has the
+  // signature of the closure `narrow`, as `twice` has above.
+  '/session-dep/ensured.zena' =>
+    'export function positive(n: i32): boolean\n  ensures (result == (n > 0))\n{\n' +
+    '  return n > 0;\n}\n' +
+    'function later(n: i32): i32 {\n' +
+    '  let wide = (a: i64) => a > 1;\n' +
+    '  let narrow = (a: i32) => a > n;\n' +
+    '  return if (narrow(n) || wide(n as i64)) 1 else 0;\n}\n' +
+    'export function viaSecond(n: i32): i32 {\n' +
+    '  if (positive(n)) {\n    return later(n);\n  }\n  return 0;\n}\n',
+  '/session/ensured-first.zena' =>
+    "import {positive} from 'session-dep/ensured';\n" +
+    'export function run(): i32 {\n  if (positive(1)) {\n    return 1;\n  }\n  return 0;\n}\n',
+  '/session/ensured-second.zena' =>
+    "import {viaSecond} from 'session-dep/ensured';\n" +
+    'export function run(): i32 {\n  return viaSecond(1);\n}\n',
 };
 let inferredFirst = '/session/inferred-first.zena';
 let inferredSecond = '/session/inferred-second.zena';
 let defaultsFirst = '/session/defaults-first.zena';
 let defaultsSecond = '/session/defaults-second.zena';
+let ensuredFirst = '/session/ensured-first.zena';
+let ensuredSecond = '/session/ensured-second.zena';
 
 /**
  * How many times to compile it. Every compile leaves the process with
@@ -242,5 +263,22 @@ export let tests = suite('Codegen determinism', () => {
     isTrue(firstDiff(alone, after) < 0,
       `${defaultsSecond} is not the same module compiled alone and ` +
       `compiled after ${defaultsFirst} with the same compiler`);
+  });
+
+  test('emits the same module when an earlier program checked a callee with an ensures clause', async (ctx) => {
+    let alone = await compileFresh(ensuredSecond, sessionFiles);
+    // The check of a condition that calls a function reads what the
+    // function's `ensures` says about the result, and asks for the
+    // function's body first. In a compiler of its own the second
+    // program has `positive` checked in the middle of `viaSecond`,
+    // which the same library declares. After the first program the
+    // body is already checked, and no other body was being checked
+    // when it was.
+    let shared = await newCompiler(sessionFiles);
+    let (_, checkedFirst) = await compileWith(shared, ensuredFirst, null);
+    let (after, _) = await compileWith(shared, ensuredSecond, checkedFirst);
+    isTrue(firstDiff(alone, after) < 0,
+      `${ensuredSecond} is not the same module compiled alone and ` +
+      `compiled after ${ensuredFirst} with the same compiler`);
   });
 });

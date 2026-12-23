@@ -116,6 +116,18 @@ Each call is a no-op for a body already checked and for an id that names
 nothing the module deferred, so the hot loop pays one null field read on
 a model that defers nothing, which is every local module.
 
+The checker asks for a body too. A condition that calls a function
+reads what the function's `ensures` says about the result
+(`resolveCallContractSources` in `checker/narrowing.zena`), and asks
+for the function's body first. When the condition and the function are
+in one library, the request arrives while that library's context is in
+the middle of the body with the condition. The function is no part of
+that body, so `DeferredModule` checks it with records of its own for
+reachability (`CheckerContext.checkApart`). Checked with the other
+body's records in place, a top-level function was recorded as a closure
+of itself, and only when no earlier program had checked it.
+`codegen-determinism_test.zena` has that case as well.
+
 One index had to stop depending on a checked body: reachability decided
 whether a global was a generic function by asking whether its checked
 type carried type parameters, and that index is built before the walk.
