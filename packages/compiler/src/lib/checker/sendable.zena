@@ -1,7 +1,7 @@
 import { HashSet } from 'zena:collections';
 import { ClassDeclaration, FieldDefinition, Identifier, SourceLocation } from '../ast.zena';
 import {
-  AnyRefType, ArrayType, ClassType, ConditionalConstraintInfo, EqRefType, ExternRefType,
+  AnyRefType, ArrayType, ClassType, ConditionalConformance, EqRefType, ExternRefType,
   FieldInfo, FunctionType,
   InlineParamType, InlineRecordType, InlineTupleType, InterfaceType, MixinType, RecordType,
   SymbolType, TupleType, Type, TypeAliasType, TypeParameterType, UnionType, isOwnershipWrapper,
@@ -10,7 +10,7 @@ import {
 import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown, isWellKnown } from '../well-known.zena';
 import { CheckerContext } from './context.zena';
-import { substituteTypeParams } from './generics.zena';
+import { satisfiesTypeConstraint, substituteTypeParams } from './generics.zena';
 import { isAssignableTo, isWellKnownClassType } from './relations.zena';
 import { subtractNullFromType } from './unions.zena';
 
@@ -28,29 +28,6 @@ import { subtractNullFromType } from './unions.zena';
 export function isSendableInterface(constraint: Type): boolean {
   return constraint is InterfaceType &&
       isWellKnown(WellKnown.SendableInterface, constraint.name, constraint.sourcePath);
-}
-
-/**
- * Whether a `when` block bounds its type parameters with `Sendable`
- * and with nothing else: `when (K extends Sendable, V extends Sendable)`.
- *
- * Deciding such a block for `HashMap<String, Name>` asks whether `Name`
- * is Sendable. A `Name` that points at a scope, which holds a
- * `HashMap<String, Name>`, leads back to the same block. The block is
- * then taken to hold, as a class that is reached again is
- * (`obstacleIn`): the answer comes from the other fields on the way,
- * and an obstacle among them still fails the walk that found it.
- * `satisfiesConditionalConstraints` asks this when a block is reached
- * while it is being decided. A block with any other bound answers no
- * there, as it did before `Sendable`.
- */
-export function boundsAreSendable(constraints: GrowableArray<ConditionalConstraintInfo>): boolean {
-  for (let bound in constraints) {
-    if (!isSendableInterface(bound.constraint)) {
-      return false;
-    }
-  }
-  return constraints.length > 0;
 }
 
 /**
@@ -223,16 +200,13 @@ function classObstacle(ctx: CheckerContext, classType: ClassType, sendable: Type
   }
   // The class, a superclass or an interface it implements declares it,
   // and `checkSendableDeclaration` has checked the fields.
-  if (isAssignableTo(ctx, classType, sendable)) {
+  if (declaresSendablePlainly(ctx, classType, sendable)) {
     return null;
   }
-  var declaring: ClassType | null = classType;
-  while (declaring != null) {
-    if (declaresSendableConditionally(ctx, declaring, sendable)) {
-      return `class '${declaring.name}' is 'Sendable' only for the type arguments its ` +
-          `'when' block names, and '${typeToString(declaring)}' is not one of them`;
-    }
-    declaring = declaring.superType;
+  // The class or a superclass declares it in a `when` block.
+  let blocks = sendableBlocksOf(ctx, classType, sendable);
+  if (blocks.length > 0) {
+    return blocksObstacle(ctx, classType, blocks, sendable, visiting);
   }
   if (!classType.isFinal && !classType.isSealed) {
     return `class '${classType.name}' can be extended, so it has to declare ` +
@@ -260,6 +234,141 @@ function classObstacle(ctx: CheckerContext, classType: ClassType, sendable: Type
     visiting.delete(classType);
   }
   return found;
+}
+
+/**
+ * Whether `classType`, a superclass or an interface one of them
+ * implements declares `Sendable` outside every `when` block.
+ *
+ * `isAssignableTo` would answer for the `when` blocks too, and decide
+ * each with a walk of its own. `blocksObstacle` decides them inside the
+ * walk that is going on.
+ */
+function declaresSendablePlainly(ctx: CheckerContext, classType: ClassType,
+    sendable: Type): boolean {
+  var level: ClassType | null = classType;
+  while (level != null) {
+    let current = level;
+    var declared = current.implementsList;
+    let source = current.genericSource;
+    // An instantiation made before its class registered its list has
+    // an empty copy (`implementedInterfaces`).
+    if (declared.length == 0 && source != null) {
+      declared = source.implementsList;
+    }
+    for (let implemented in declared) {
+      if (isAssignableTo(ctx, implemented, sendable)) {
+        return true;
+      }
+    }
+    level = current.superType;
+  }
+  return false;
+}
+
+/** A `when` block that declares `Sendable`, and the class it is on. */
+final class SendableBlock(declaring: ClassType, conformance: ConditionalConformance)
+
+/** The `when` blocks of `classType` and its superclasses that declare `Sendable`. */
+function sendableBlocksOf(ctx: CheckerContext, classType: ClassType, sendable: Type) {
+  let blocks = new GrowableArray<SendableBlock>();
+  var level: ClassType | null = classType;
+  while (level != null) {
+    let current = level;
+    let source = current.genericSource ?? current;
+    for (let conformance in source.conditionalConformances) {
+      for (let declared in conformance.implementsList) {
+        if (isAssignableTo(ctx, declared, sendable)) {
+          blocks.push(new SendableBlock(current, conformance));
+          break;
+        }
+      }
+    }
+    level = current.superType;
+  }
+  return blocks;
+}
+
+/**
+ * Decides a class that declares `Sendable` in `when` blocks: one of
+ * `blocks` has to hold for the class's type arguments.
+ *
+ * A `Sendable` bound is decided by the walk that reached the class,
+ * with the class in `visiting`. So `HashMap<String, Name>`, whose block
+ * asks whether `Name` is Sendable, is Sendable when a `Name` points at
+ * a scope that holds a `HashMap<String, Name>`: the second time the map
+ * is reached it is in the set. And a class that many fields lead to
+ * through such blocks is still read once.
+ */
+function blocksObstacle(ctx: CheckerContext, classType: ClassType,
+    blocks: GrowableArray<SendableBlock>, sendable: Type,
+    visiting: HashSet<Type>): String | null {
+  if (visiting.has(classType)) {
+    return null;
+  }
+  if (blocks.length == 1) {
+    visiting.add(classType);
+    if (blockHolds(ctx, blocks[0], sendable, visiting)) {
+      return null;
+    }
+    visiting.delete(classType);
+  } else {
+    // A block that does not hold is no obstacle while another can, so
+    // each is read with a set of its own (`obstacleIn`).
+    for (let block in blocks) {
+      let apart = new HashSet<Type>();
+      apart.add(classType);
+      if (blockHolds(ctx, block, sendable, apart)) {
+        visiting.add(classType);
+        return null;
+      }
+    }
+  }
+  let declaring = blocks[0].declaring;
+  return `class '${declaring.name}' is 'Sendable' only for the type arguments its ` +
+      `'when' block names, and '${typeToString(declaring)}' is not one of them`;
+}
+
+/** Whether every bound of `block` holds for the type arguments of its class. */
+function blockHolds(ctx: CheckerContext, block: SendableBlock, sendable: Type,
+    visiting: HashSet<Type>): boolean {
+  let declaring = block.declaring;
+  let parameters = (declaring.genericSource ?? declaring).typeParameters;
+  if (parameters == null) {
+    return false;
+  }
+  let typeArguments = declaring.typeArguments;
+  for (let bound in block.conformance.constraints) {
+    var index = -1;
+    for (var i = 0; i < parameters.length; i += 1) {
+      if (parameters[i] === bound.param) {
+        index = i;
+        break;
+      }
+    }
+    if (index < 0) {
+      return false;
+    }
+    // Inside the class's own body there are no type arguments, and a
+    // parameter is judged by its bounds.
+    var argument: Type = parameters[index];
+    var expected = bound.constraint;
+    if (typeArguments != null) {
+      if (index < typeArguments.length) {
+        argument = typeArguments[index];
+      }
+      expected = substituteTypeParams(parameters, typeArguments, expected);
+    }
+    let holds = if (isSendableInterface(expected)) {
+      obstacleIn(ctx, argument, sendable, visiting) == null
+    } else {
+      satisfiesTypeConstraint(ctx, argument, expected)
+    };
+    if (!holds) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** A field an object stores, with its type at the object's type arguments. */
