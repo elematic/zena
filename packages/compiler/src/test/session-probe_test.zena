@@ -1,0 +1,80 @@
+/**
+ * One compiler used for several programs: the cases where a check that
+ * is handed the check before still answers differently from a check
+ * that starts from nothing. Each is skipped until its issue is fixed,
+ * and fails when run.
+ */
+
+import { suite, testSkip } from 'zena:test';
+import { equal } from 'zena:assert';
+import { PackageConfig } from '../lib/module-resolver.zena';
+import { checkCompilation, ProgramCheckResult } from '../lib/compiler.zena';
+import { MockHost, makeCompiler, errorDiagnostics } from './test-utils.zena';
+
+function firstError(check: ProgramCheckResult) {
+  let errors = errorDiagnostics(check.diagnostics);
+  return if (errors.length > 0) errors[0].message else '';
+}
+
+function depPackage(): Map<String, PackageConfig> {
+  let packages: HashMap<String, PackageConfig> = {
+    "dep" => new PackageConfig("/dep", null),
+  };
+  return packages;
+}
+
+export let tests = suite('One compiler, several programs', () => {
+
+  // #1882: the second check reports "Variable 'first' not found."
+  testSkip('an importer is checked again after its call got a default value', async () => {
+    let host = new MockHost();
+    host.addFile("/project/lib.zena",
+      "export let pad = (first: i32, count: i32 = first + 1): i32 => count;\n" +
+      "export let unit: i32 = 1;");
+    host.addFile("/project/main.zena",
+      "import { pad, unit } from './lib.zena';\n" +
+      "let padded = (n: i32): i32 => pad(n);\nlet u = unit;");
+
+    let compiler = makeCompiler(host);
+    let check1 = checkCompilation(await compiler.compile({entry: "/project/main.zena", target: 'js'}));
+    equal(firstError(check1), '');
+
+    // `unit` changes type, so `main.zena` is checked again, over the
+    // tree in which `pad(n)` already has `first + 1` as an argument.
+    host.addFile("/project/lib.zena",
+      "export let pad = (first: i32, count: i32 = first + 1): i32 => count;\n" +
+      "export let unit: i64 = 1;");
+    await compiler.invalidate("/project/lib.zena");
+    let check2 = checkCompilation(
+        await compiler.compile({entry: "/project/main.zena", target: 'js'}), check1);
+    equal(firstError(check2), '');
+  });
+
+  // #1883: the second check reports no error.
+  testSkip('a dependency of one program is the local project of the next', async () => {
+    // Nothing calls `unused`. As a dependency its body is not checked;
+    // as the entry it is.
+    let mod = "export let unused = (): i32 => {\n  let s: i32 = true;\n  return s;\n};\n" +
+      "export let used = (): i32 => 2;\n";
+
+    let aloneHost = new MockHost();
+    aloneHost.addFile("/dep/mod.zena", mod);
+    let aloneCompiler = makeCompiler(aloneHost, depPackage());
+    let aloneCheck = checkCompilation(
+        await aloneCompiler.compile({entry: "/dep/mod.zena", target: 'js'}));
+    equal(errorDiagnostics(aloneCheck.diagnostics).length, 1);
+
+    // `start` and not the usual name for an entry: `zena test` reads
+    // that name in a test file's text as the file's own entry point.
+    let host = new MockHost();
+    host.addFile("/dep/mod.zena", mod);
+    host.addFile("/project/main.zena",
+      "import { used } from 'dep/mod';\nexport let start = (): i32 => used();\n");
+    let compiler = makeCompiler(host, depPackage());
+    let check1 = checkCompilation(await compiler.compile({entry: "/project/main.zena", target: 'js'}));
+    equal(firstError(check1), '');
+    let check2 = checkCompilation(
+        await compiler.compile({entry: "/dep/mod.zena", target: 'js'}), check1);
+    equal(errorDiagnostics(check2.diagnostics).length, 1);
+  });
+});

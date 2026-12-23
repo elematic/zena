@@ -151,6 +151,25 @@ export final class ProgramCheckResult {
    */
   var scopes = new Map<String, ScopeResult>();
 
+  /**
+   * What an earlier check found for each library that this check's
+   * program does not load, keyed by file path. One compiler compiles
+   * one program after another, and a library can sit out a program
+   * and come back in the next. Its result is kept here meanwhile, and
+   * the check that loads it again carries it as it would carry a
+   * result from `results`.
+   *
+   * Without this the library was checked a second time over the AST,
+   * scope tree and declared types of its first check, which a check
+   * does not leave as it found them: default values are spliced into
+   * call arguments, and each class has its one type object.
+   *
+   * Every entry is dropped when a check has to check again a library
+   * that the check before knew: a resting result may depend on that
+   * library, and nothing here records which do.
+   */
+  var resting = new Map<String, RestingCheck>();
+
   new(
     this.settings: CheckSettings,
     this.results: HashMap<String, CheckResult>,
@@ -167,6 +186,70 @@ export final class ProgramCheckResult {
       }
     }
   }
+}
+
+/**
+ * One library's part of a `ProgramCheckResult`, kept while no program
+ * loads the library (`ProgramCheckResult.resting`).
+ */
+final class RestingCheck(
+  result: CheckResult,
+  source: String,
+  ast: Module,
+  exportSignature: HashMap<String, Type> | null,
+  scope: ScopeResult | null
+)
+
+/**
+ * What the check before has for the files of this one: its own results,
+ * and the resting results of the libraries that this program loads
+ * again.
+ */
+final class PriorChecks(
+  results: HashMap<String, CheckResult>,
+  sources: HashMap<String, String>,
+  asts: HashMap<String, Module>,
+  exportSignatures: HashMap<String, HashMap<String, Type>>,
+  scopes: HashMap<String, ScopeResult>
+)
+
+function priorChecksOf(previous: ProgramCheckResult, files: GrowableArray<SourceFile>) {
+  var wakes = false;
+  for (let file in files) {
+    if (previous.resting.has(file.path)) {
+      wakes = true;
+      break;
+    }
+  }
+  if (!wakes) {
+    return new PriorChecks(previous.results, previous.sources, previous.asts,
+        previous.exportSignatures, previous.scopes);
+  }
+  let results = new Map<String, CheckResult>();
+  let sources = new Map<String, String>();
+  let asts = new Map<String, Module>();
+  let exportSignatures = new Map<String, HashMap<String, Type>>();
+  let scopes = new Map<String, ScopeResult>();
+  for (let {key, value} in previous.results) { results[key] = value; }
+  for (let {key, value} in previous.sources) { sources[key] = value; }
+  for (let {key, value} in previous.asts) { asts[key] = value; }
+  for (let {key, value} in previous.exportSignatures) { exportSignatures[key] = value; }
+  for (let {key, value} in previous.scopes) { scopes[key] = value; }
+  for (let file in files) {
+    if (let (true, rested) = previous.resting.get(file.path)) {
+      results[file.path] = rested.result;
+      sources[file.path] = rested.source;
+      asts[file.path] = rested.ast;
+      let {exportSignature, scope} = rested;
+      if (exportSignature != null) {
+        exportSignatures[file.path] = exportSignature;
+      }
+      if (scope != null) {
+        scopes[file.path] = scope;
+      }
+    }
+  }
+  return new PriorChecks(results, sources, asts, exportSignatures, scopes);
 }
 
 /** One target's check of a package (`Compiler.checkPackage`). */
@@ -1681,21 +1764,25 @@ function checkFiles(
 
   let sharedState = previous?.sharedState ?? new SharedCheckerState();
 
+  // The check before, for each of this compile's files: a library that
+  // sat out the program before has its result in `previous.resting`.
+  let prior = if (previous != null) priorChecksOf(previous, result.files) else null;
+
   // Build reverse dependency map for invalidation propagation.
   let reverseDeps = buildReverseDeps(result.files);
 
   // Set of file paths that must be (re-)checked. Start with files whose
   // source text changed or that are new, or that import missing/deleted files.
   let mustCheck = new Set<String>();
-  if (previous != null) {
+  if (previous != null && prior != null) {
     let currentPaths = new Set<String>();
     for (let file in result.files) {
       currentPaths.add(file.path);
     }
 
     for (let file in result.files) {
-      if (!previous.sources.has(file.path) || previous.sources[file.path] != file.source ||
-          !previous.asts.has(file.path) || previous.asts[file.path] != file.ast) {
+      if (!prior.sources.has(file.path) || prior.sources[file.path] != file.source ||
+          !prior.asts.has(file.path) || prior.asts[file.path] != file.ast) {
         mustCheck.add(file.path);
       } else if (!file.isStdlib) {
         for (let spec in file.imports.keys()) {
@@ -1886,7 +1973,15 @@ function checkFiles(
     }
   };
 
+  // Whether this check checked a library that the check before knew,
+  // loaded or resting (ProgramCheckResult.resting).
+  var checkedAgain = false;
+
   let recordChecked = (file: SourceFile, checkResult: CheckResult) => {
+    if (previous != null &&
+        (previous.sources.has(file.path) || previous.resting.has(file.path))) {
+      checkedAgain = true;
+    }
     checkResult.model.packageName = file.packageName;
     allResults[file.path] = checkResult;
     allSources[file.path] = file.source;
@@ -1903,9 +1998,9 @@ function checkFiles(
       // If the signature changed, invalidate dependents that import
       // affected names. A dependent is only invalidated if at least one
       // of the names it imports from this file actually changed type.
-      if (previous != null && reverseDeps.has(file.path)) {
-        let oldSig = if (previous.exportSignatures.has(file.path)) {
-          previous.exportSignatures[file.path]
+      if (prior != null && reverseDeps.has(file.path)) {
+        let oldSig = if (prior.exportSignatures.has(file.path)) {
+          prior.exportSignatures[file.path]
         } else {
           new Map<String, Type>()  // new file — all names are "changed"
         };
@@ -1953,17 +2048,17 @@ function checkFiles(
     // dependency AND checked against this same scope tree (see
     // ProgramCheckResult.scopes).
     let inCycleNow = recheckPaths != null && recheckPaths.has(file.path);
-    let sameScope = previous != null && file.scopeResult != null &&
-        previous.scopes.has(file.path) &&
-        previous.scopes[file.path] === (file.scopeResult as ScopeResult);
-    if (previous != null && !mustCheck.has(file.path) && sameScope) {
-      if (previous.sources.has(file.path) && previous.results.has(file.path) &&
-          previous.asts.has(file.path) && previous.asts[file.path] == file.ast) {
-        allResults[file.path] = previous.results[file.path];
+    let sameScope = prior != null && file.scopeResult != null &&
+        prior.scopes.has(file.path) &&
+        prior.scopes[file.path] === (file.scopeResult as ScopeResult);
+    if (prior != null && !mustCheck.has(file.path) && sameScope) {
+      if (prior.sources.has(file.path) && prior.results.has(file.path) &&
+          prior.asts.has(file.path) && prior.asts[file.path] == file.ast) {
+        allResults[file.path] = prior.results[file.path];
         allSources[file.path] = file.source;
         allAsts[file.path] = file.ast;
-        if (previous.exportSignatures.has(file.path)) {
-          allSignatures[file.path] = previous.exportSignatures[file.path];
+        if (prior.exportSignatures.has(file.path)) {
+          allSignatures[file.path] = prior.exportSignatures[file.path];
         }
         // Counted, not timed: how many files a warm compiler carried
         // forward is what says whether the incremental path is working.
@@ -2061,6 +2156,30 @@ function checkFiles(
   let checked = new ProgramCheckResult(settings, allResults, allSources,
       allAsts, allSignatures, entryResult, sharedState);
   checked.scopes = allScopes;
+
+  // The libraries this program does not load rest, the ones that were
+  // resting already and the ones the program before loaded. A resting
+  // result may depend on any library the check before knew, so none is
+  // kept past a check that checked one of those again.
+  if (previous != null && !checkedAgain) {
+    for (let {key, value} in previous.resting) {
+      if (!allResults.has(key)) {
+        checked.resting[key] = value;
+      }
+    }
+    for (let {key, value} in previous.results) {
+      if (allResults.has(key)) {
+        continue;
+      }
+      if (let (true, source) = previous.sources.get(key)) {
+        if (let (true, ast) = previous.asts.get(key)) {
+          let exportSignature = if (let (true, signature) = previous.exportSignatures.get(key)) signature else null;
+          let scope = if (let (true, tree) = previous.scopes.get(key)) tree else null;
+          checked.resting[key] = new RestingCheck(value, source, ast, exportSignature, scope);
+        }
+      }
+    }
+  }
   return checked;
 }
 
