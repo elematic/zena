@@ -1,0 +1,22 @@
+// @mode: check
+// @skip: the cases of a generic sealed class are checked at their own type parameters (#1889)
+// A sealed class with a type parameter is Sendable for the type
+// arguments that make the fields of its cases Sendable.
+import { Sendable } from 'zena:worker';
+
+function send<T extends Sendable>(value: T): void {}
+
+sealed class Outcome<T> {
+  case Ok, Failed
+}
+
+final class Ok<T>(value: T) extends Outcome<T>
+final class Failed<T>(reason: String) extends Outcome<T>
+
+export let main = (): i32 => {
+  let number: Outcome<i32> = new Ok<i32>(7);
+  send(number);
+  let action: Outcome<() => void> = new Ok<() => void>(() => {});
+  send(action); // @error: field 'value' of 'Ok' cannot be sent: '() => void' is a function
+  return 0;
+};

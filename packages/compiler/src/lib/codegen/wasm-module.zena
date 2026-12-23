@@ -1452,6 +1452,28 @@ export enum MessageRole {
   Late,
   /** Calls the late function of each holder that waits. */
   Drain,
+  /**
+   * Writes or reads a value of an open type: the number of the
+   * instance's class, and then the instance.
+   */
+  Open,
+}
+
+/**
+ * A use of an open type in worker messages, in one direction
+ * (codegen/message-codec.zena, `OpenPart`). Reachability gives each
+ * class under the type that direction's function, once it knows which
+ * classes the program makes instances of.
+ */
+export final class MessageOpenUse {
+  type: Type;
+  /** The type of the writer or the reader. */
+  buffer: Type;
+  model: SemanticModel;
+  encodes: boolean;
+  /** How many of the type's classes (`messageOpenClasses`) have the function. */
+  var registered = 0;
+  new(this.type, this.buffer, this.model, this.encodes);
 }
 
 /** What a forwarding slot computes (`ExistentialForward`). */
@@ -2515,6 +2537,27 @@ export final class WasmModule {
   /** The functions that call the late functions of the holders that wait. */
   var messageEncodeDrain: WasmFunction | null = null;
   var messageDecodeDrain: WasmFunction | null = null;
+  /**
+   * The functions that write and that read a value of an open type: a
+   * class that other classes can extend, a sealed class or an
+   * interface, by `messageKey`. Such a function writes or reads which
+   * class the instance is, and calls that class's function in
+   * `messageEncoders` or `messageDecoders`.
+   */
+  messageOpenEncoders = new Map<String, WasmFunction>();
+  messageOpenDecoders = new Map<String, WasmFunction>();
+  /** Each open type in a message, once for each direction it is used in. */
+  messageOpenUses = new GrowableArray<MessageOpenUse>();
+  /**
+   * The classes an instance of an open type can be of, by the type's
+   * `messageKey`: the classes under the type that the program makes
+   * instances of, in the order reachability found them. A class's place
+   * in the list is the number a message has for it, so the two
+   * directions share the list. `messageOpenClassPairs` has the type's
+   * key and the class's key of each entry.
+   */
+  messageOpenClasses = new Map<String, GrowableArray<ClassType>>();
+  messageOpenClassPairs = new HashSet<String>();
 
   // -1 until asked, then 0 or 1.
   var #holdsMessageNumbers = -1;

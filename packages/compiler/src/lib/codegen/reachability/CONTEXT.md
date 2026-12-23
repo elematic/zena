@@ -414,6 +414,27 @@ and by nothing about the rest of the module. All of these are
 `WasmFunction`s with `messageEncodeType` or `messageDecodeType` set, as
 the functions of whole values are; `messageRole` tells them apart.
 
+A type whose value can be an instance of several classes (a sealed
+class, a class that others extend, an abstract class, an interface:
+`OpenPart`) gets a function that writes or reads the number of the
+instance's class and calls that class's function
+(docs/design/concurrency.md, "Types with several classes"). The
+visitor cannot register the classes at the call, because a class under
+the type can be instantiated later in the walk. It registers the open
+function and records a `MessageOpenUse` (`#noteMessageOpen`), and
+`#markMessageClasses` goes through the uses in both late loops, beside
+`#markTypeTestPairs`: every instantiated class under a use's type is
+added to `WasmModule.messageOpenClasses` under the type's key, and its
+own function is registered (`noteMessageClass`). A class's place in
+that list is its number in a message, for the encoder and the decoder
+alike. `ClassHierarchyAnalysis.isSubclassOf` does not tell `Ok<i32>`
+under `Outcome<i32>` from `Ok<i32>` under `Outcome<String>`, so the
+pass compares class keys up the `superType` chain (`#extendsExactly`).
+A decoder of an interface also demands the pair that packs each class
+into the interface (`demandPackPair`). A class that can have instances
+of its own and is extended has both functions under one key: the exact
+one in `messageEncoders` and the open one in `messageOpenEncoders`.
+
 An encoder knows an instance it has already written by a number the
 instance holds (docs/design/concurrency.md, "How the encoder knows an
 instance"). Which classes are in messages is not known when class

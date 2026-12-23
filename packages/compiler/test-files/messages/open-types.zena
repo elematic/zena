@@ -1,0 +1,52 @@
+// Writes and reads values whose class is known only when the program
+// runs: a sealed class with a case that has no fields, and an interface.
+import { MessageReader, MessageWriter, Sendable, decode, encode } from 'zena:worker';
+
+sealed class Light {
+  case Off
+  case On(level: i32)
+}
+
+interface Shape extends Sendable {
+  area(): i32;
+}
+
+final class Square implements Shape {
+  side: i32;
+  new(this.side);
+
+  area(): i32 {
+    return this.side * this.side;
+  }
+}
+
+final class Strip implements Shape {
+  length: i32;
+  new(this.length);
+
+  area(): i32 {
+    return this.length;
+  }
+}
+
+export function main(): i32 {
+  using writer = new MessageWriter();
+  let off: Light = new Off();
+  let on: Light = new On(3);
+  encode(writer, off);
+  encode(writer, on);
+  let square: Shape = new Square(2);
+  let strip: Shape = new Strip(5);
+  encode(writer, square);
+  encode(writer, strip);
+
+  using reader = new MessageReader();
+  var total = writer.length;
+  if (reader.remaining > 0) {
+    if (decode<Light>(reader) is Off) {
+      total += 1;
+    }
+    total += decode<Shape>(reader).area();
+  }
+  return total;
+}

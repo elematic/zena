@@ -26,6 +26,7 @@ import {
   ValType, ValTypeVoid, ValTypeI32, ValTypeRefNull, ValTypeAnyRef, ValTypeRef, ValTypeStructRef, WasmType, ValTypeFuncRef, valTypeToOpcode, refTargetOf,
 } from '../wasm.zena';
 import { Referrer, RecordResultCall, ReachabilityContext, SpecializerInterface, TypeLowererInterface, ReachabilityVisitorInterface, GenericInterfaceMethodDemand, GenericClassMethodDemand } from './context.zena';
+import { messageExactPartOf, messageKey } from '../message-codec.zena';
 import { ClassHierarchyAnalysis } from './hierarchy.zena';
 import { Specializer, applyMixinPrivateScope } from './specialization.zena';
 import { ReachabilityVisitor, TypeLowerer } from './visitor.zena';
@@ -2166,6 +2167,13 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       if (this.#markTypeTestPairs()) {
         lateVtRound = true;
       }
+      // The classes a worker message of an open type can hold are known
+      // only now too. A class's encoder names the types of its fields,
+      // and a decoder of an interface packs through a class-interface
+      // vtable.
+      if (this.#markMessageClasses()) {
+        lateVtRound = true;
+      }
       this.#settleQueues();
       let wasCancelActive = this.cancellationMachineryActive;
       let wasDisposeActive = this.wasm.generatorDisposalActive;
@@ -2201,6 +2209,9 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       while (lateOverrideVtRound) {
         lateOverrideVtRound = this.#buildClassInterfaceVTables();
         if (this.#markTypeTestPairs()) {
+          lateOverrideVtRound = true;
+        }
+        if (this.#markMessageClasses()) {
           lateOverrideVtRound = true;
         }
         this.#settleQueues();
@@ -2989,6 +3000,104 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       }
     }
     return marked;
+  }
+
+  /**
+   * Gives each open type in a worker message
+   * (`WasmModule.messageOpenUses`) the classes a value of it can be an
+   * instance of: every instantiated class under the type. A class's
+   * place in the type's list is its number in a message. Each class
+   * gets its own encoder or decoder, and a decoder of an interface also
+   * the pair it packs the instance through. Returns whether it
+   * registered anything: the walk of a class's fields can instantiate
+   * classes and name more open types, and a pair needs its vtable, so
+   * the caller runs its round again.
+   */
+  #markMessageClasses(): boolean {
+    var marked = false;
+    let wasm = this.wasm;
+    // A class's function can add a use, so the list can grow here.
+    var next = 0;
+    while (next < wasm.messageOpenUses.length) {
+      let use = wasm.messageOpenUses[next];
+      next += 1;
+      let bound = use.type;
+      let key = messageKey(bound);
+      if (!wasm.messageOpenClasses.has(key)) {
+        wasm.messageOpenClasses[key] = new GrowableArray<ClassType>();
+      }
+      let classes = wasm.messageOpenClasses[key];
+      for (let cPair in wasm.classInfos) {
+        let ctOpt = cPair.value.structType.classType;
+        if (ctOpt == null) {
+          continue;
+        }
+        let ct = ctOpt;
+        let cName = cPair.key;
+        if (ct.isExtension || ct.isAbstract || ct.isSealed || containsErasedType(ct as Type)) {
+          continue;
+        }
+        let {typeParameters} = ct;
+        if (typeParameters != null && typeParameters.length > 0 &&
+            (ct.typeArguments == null || !isConcrete(ct))) {
+          continue;
+        }
+        if (!this.instantiatedSpecializedClasses.has(cName as String)) {
+          continue;
+        }
+        if (bound is ClassType) {
+          if (!this.#extendsExactly(ct, bound)) {
+            continue;
+          }
+        } else if (bound is InterfaceType) {
+          if (!this.#classImplementsKey(ct, getInterfaceKey(bound))) {
+            continue;
+          }
+        } else {
+          continue;
+        }
+        let pair = `${key} ${cName as String}`;
+        if (!wasm.messageOpenClassPairs.has(pair)) {
+          wasm.messageOpenClassPairs.add(pair);
+          classes.push(ct);
+        }
+      }
+      // After the walk of `classInfos`: a class's function can add to it.
+      while (use.registered < classes.length) {
+        let ct = classes[use.registered];
+        use.registered += 1;
+        marked = true;
+        // A class without an encoder keeps its number, and lowering
+        // throws where an instance of it is written or read.
+        if (messageExactPartOf(wasm, ct) == null) {
+          continue;
+        }
+        this.currentReachable = true;
+        this.visitor.noteMessageClass(ct, use.buffer, use.model, use.encodes);
+        if (!use.encodes && bound is InterfaceType) {
+          this.demandPackPair(ct, bound);
+        }
+      }
+    }
+    return marked;
+  }
+
+  /**
+   * Whether `ct` is `base` or extends it, type arguments included:
+   * `Ok<i32>` extends `Outcome<i32>` and not `Outcome<String>`, which
+   * `ClassHierarchyAnalysis.isSubclassOf` does not tell apart.
+   */
+  #extendsExactly(ct: ClassType, base: ClassType): boolean {
+    let baseKey = getClassKey(base);
+    var level: ClassType | null = ct;
+    while (level != null) {
+      let current = level;
+      if (getClassKey(current) == baseKey) {
+        return true;
+      }
+      level = current.superType;
+    }
+    return false;
   }
 
   #classImplementsKey(ct: ClassType, iKey: InterfaceKey): boolean {
