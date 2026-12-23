@@ -1,5 +1,5 @@
 /**
- * Pre-reachability Open ZIR data structures (docs/design/open-zir.md, Stage 3).
+ * Pre-reachability Open ZIR data structures (docs/design/open-zir.md).
  *
  * Strictly free of `wasm.zena` and `wasm-module.zena` imports: every type in
  * `typeTable` is a semantic `OpenType` and every reference in `refTable` is a
@@ -11,8 +11,8 @@ import { StringBuilder, f64ToString, i32ToString, i64ToString, growable } from '
 import { CallExpression, ContractClause, Node, NodeId } from '../../ast.zena';
 import { Symbol, SymbolId } from '../../scope/symbol.zena';
 import {
-  ClassType, InterfaceType, RecordType, TupleType, Type, TypeParameterType,
-  typeToString,
+  ClassType, FunctionType, InterfaceType, RecordType, TupleType, Type,
+  TypeParameterType, typeToString,
 } from '../../types.zena';
 import {
   IrBlock, IrOp, IrSuccessor, OperandShape, extraOperandCounts, irOpName,
@@ -29,6 +29,8 @@ export sealed class OpenType {
   case OpenClosureEnv(closureNodeId: NodeId)
   /** Multi-value inline tuple/record lane layout. */
   case OpenInlineSlots(elemTypes: Array<OpenType>)
+  /** Opaque iterator fat-pointer handle returned by `OpenRefIterInit`. */
+  case OpenIter(sourceType: Type)
   /** Explicit void sentinel (kept for uniform generic arity before specialization drops void lanes). */
   case OpenVoid
 }
@@ -85,6 +87,7 @@ export sealed class OpenRef {
     interfaceType: InterfaceType,
     key: String,
     typeArgs: Array<Type> | null,
+    chosenOverload: FunctionType | null = null,
   )
   /** Boxed tuple construction (`(a, b, ...)`). */
   case OpenRefTupleNew(tupleType: TupleType)
@@ -96,6 +99,12 @@ export sealed class OpenRef {
   case OpenRefRecordField(recordType: RecordType, fieldName: String)
   /** Template literal join over quasis and lowered interpolation values. */
   case OpenRefTemplateLit(quasis: Array<String>, argTypes: Array<Type>)
+  /** Synchronous `for-in` iterator acquisition (`:iterator` or `Iterator` pack). */
+  case OpenRefIterInit(sourceType: Type)
+  /** Synchronous `for-in` iterator step (`iter.next()` returning `(ok, elem)` via `mv_get`). */
+  case OpenRefIterNext(sourceType: Type, elemType: Type)
+  /** Narrows/conforms the iterator step element inside the loop body after `ok` is confirmed. */
+  case OpenRefIterElem(elemType: Type)
   /** Class constructor allocation (`new Foo(...)` / `new Foo.named(...)`). */
   case OpenRefNew(classType: ClassType, ctorName: String)
   /** Static class field or static accessor (`Foo.x`). */
@@ -674,6 +683,7 @@ export function openTypeKey(t: OpenType): String {
       sb.append(')');
       sb.toString()
     }
+    case OpenIter {sourceType}: 'IT:' + typeToString(sourceType)
     case OpenVoid: 'V'
   };
 }
@@ -694,6 +704,7 @@ export function openTypeName(t: OpenType): String {
       sb.append(')');
       sb.toString()
     }
+    case OpenIter {sourceType}: `iter<${typeToString(sourceType)}>`
     case OpenVoid: 'void'
   };
 }
@@ -719,6 +730,9 @@ export function openRefName(r: OpenRef): String {
     case OpenRefRecordNew {recordType}: `record(${typeToString(recordType)})`
     case OpenRefRecordField {fieldName}: `.${fieldName}`
     case OpenRefTemplateLit {quasis}: `template(${i32ToString(quasis.length)} quasis)`
+    case OpenRefIterInit {sourceType}: `iter.init(${typeToString(sourceType)})`
+    case OpenRefIterNext {elemType}: `iter.next(${typeToString(elemType)})`
+    case OpenRefIterElem {elemType}: `iter.elem(${typeToString(elemType)})`
     case OpenRefNew {classType, ctorName}: `new ${classType.name}.${ctorName}`
     case OpenRefStaticField {classType, fieldName}: `${classType.name}::${fieldName}`
     case OpenRefStaticMethod {classType, slotName}: `${classType.name}::${slotName}`
@@ -939,7 +953,7 @@ export function checkOpenIr(body: OpenBody): GrowableArray<String> {
       for (let v in ops) {
         if (v < 0 || v >= nInst) {
           errors.push(`%${inst}: operand %${v} out of range`);
-        } else if (body.typeId[v] < 0) {
+        } else if (body.typeId[v] < 0 && op != IrOp.mv_get) {
           errors.push(`%${inst}: operand %${v} produces no value`);
         }
       }

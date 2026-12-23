@@ -23,7 +23,7 @@ import {
 } from './ir/component-adapters.zena';
 import { getClassKey, getInterfaceKey, sortStringsByLengthDescending, parseFloatLiteral, parseI64OrU64Literal, parseI32WithHex } from './codegen-utils.zena';
 import { ClassType, TypeInterner, markTypes } from '../types.zena';
-import { FunctionExpression, MethodDefinition } from '../ast.zena';
+import { AccessorDeclaration, FunctionExpression, MethodDefinition, Node, SetterInfo } from '../ast.zena';
 import { Program } from '../program.zena';
 import {
   NodeId, NumberLiteral, StringLiteral, BooleanLiteral, NullLiteral, EnumDeclaration, ImportDeclaration, Module,
@@ -53,8 +53,8 @@ import { StandInAbandon } from './ir/lowering-context.zena';
 import { TemplateFamilies } from './ir/template.zena';
 import { BuildVerifier, IrBody, IrScratch, LoweredBodySink } from './ir/ir.zena';
 import { runConcretize } from './ir/concretize.zena';
-import { verifyOpenIr } from './ir/open-ir.zena';
-import { lowerFunctionToOpenIr, lowerMethodToOpenIr } from './ir/open-lower.zena';
+import { OpenBody, OpenRefIterInit, verifyOpenIr } from './ir/open-ir.zena';
+import { lowerAccessorToOpenIr, lowerFunctionToOpenIr, lowerMethodToOpenIr } from './ir/open-lower.zena';
 import { specializeOpenBody } from './ir/open-specialize.zena';
 import { stripClauses } from './ir/strip-clauses.zena';
 import { verifyIr } from './ir/verifier.zena';
@@ -204,7 +204,7 @@ export final class ModuleGenerator {
   var templateFamilies: TemplateFamilies | null = null;
 
   /**
-   * Differential check for Stage 3 pre-reachability Open ZIR lowering
+   * Differential check for pre-reachability Open ZIR lowering
    * (`docs/design/open-zir.md`): when true, also lowers every eligible
    * function via `lowerFunctionToOpenIr` -> `verifyOpenIr` -> `specializeOpenBody`
    * and verifies the specialized `IrBody`.
@@ -1913,13 +1913,25 @@ export final class ModuleGenerator {
     return if (summaries.hasAny) summaries else null;
   }
 
+  #openBodyBlockedByGenDisposal(wasm: WasmModule, body: OpenBody): boolean {
+    if (!wasm.generatorDisposalActive || wasm.generatorFrameSuper == null) {
+      return false;
+    }
+    for (let r in body.refTable) {
+      if (r is OpenRefIterInit) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * Attempts to lower `func` via pre-reachability Open ZIR and specialize it
    * to a concrete `IrBody`, returning null when `func` is outside the current
    * Open ZIR coverage slice.
    */
   #tryOpenLower(wasm: WasmModule, func: WasmFunction): IrBody | null {
-    if (func.isImport || func.intrinsic != null || func.isStatic ||
+    if (func.isImport || func.intrinsic != null ||
         func.isClosure || func.contextStruct != null ||
         func.capturesThis || func.explosion != null ||
         func.typeParameters != null || func.typeArguments != null ||
@@ -1940,7 +1952,7 @@ export final class ModuleGenerator {
       return null;
     }
     let node = func.node;
-    if (node is FunctionExpression && func.classType == null && func.structType == null) {
+    if (node is FunctionExpression && !func.isStatic && func.classType == null && func.structType == null) {
       let openBody = lowerFunctionToOpenIr(
         node,
         func.name ?? '<anon>',
@@ -1948,7 +1960,7 @@ export final class ModuleGenerator {
         func.model,
         true,
       );
-      if (openBody == null) {
+      if (openBody == null || this.#openBodyBlockedByGenDisposal(wasm, openBody)) {
         return null;
       }
       verifyOpenIr(openBody);
@@ -1956,21 +1968,43 @@ export final class ModuleGenerator {
     }
     let ct = func.classType;
     if (node is MethodDefinition && ct != null &&
-        (func.declaringType == null || func.declaringType === ct) &&
-        func.signature.params.length == node.params.length + 1) {
-      let openBody = lowerMethodToOpenIr(
-        node,
-        ct,
-        func.name ?? '<method>',
-        func.model.sourcePath,
-        func.model,
-        true,
-      );
-      if (openBody == null) {
-        return null;
+        (func.declaringType == null || func.declaringType === ct)) {
+      let expectedParams = node.params.length + (if (func.isStatic) 0 else 1);
+      if (func.signature.params.length == expectedParams) {
+        let openBody = lowerMethodToOpenIr(
+          node,
+          ct,
+          func.name ?? '<method>',
+          func.model.sourcePath,
+          func.model,
+          true,
+        );
+        if (openBody == null || this.#openBodyBlockedByGenDisposal(wasm, openBody)) {
+          return null;
+        }
+        verifyOpenIr(openBody);
+        return specializeOpenBody(openBody, wasm, func);
       }
-      verifyOpenIr(openBody);
-      return specializeOpenBody(openBody, wasm, func);
+    }
+    if ((node is AccessorDeclaration || node is SetterInfo) && ct != null &&
+        (func.declaringType == null || func.declaringType === ct)) {
+      let expectedParams = (if (func.isStatic) 0 else 1) + (if (node is SetterInfo) 1 else 0);
+      if (func.signature.params.length == expectedParams) {
+        let openBody = lowerAccessorToOpenIr(
+          node as Node,
+          ct,
+          func.isStatic,
+          func.name ?? '<accessor>',
+          func.model.sourcePath,
+          func.model,
+          true,
+        );
+        if (openBody == null || this.#openBodyBlockedByGenDisposal(wasm, openBody)) {
+          return null;
+        }
+        verifyOpenIr(openBody);
+        return specializeOpenBody(openBody, wasm, func);
+      }
     }
     return null;
   }
