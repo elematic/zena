@@ -23,18 +23,22 @@ import {
   arrayElementType,
 } from '../../types.zena';
 import { WellKnown, isWellKnown } from '../../well-known.zena';
-import { getClassKey, getClassMethodKey, getInterfaceKey } from '../codegen-utils.zena';
+import {
+  ClassKey, getClassKey, getClassMethodKey, getClosureSpecializationKey,
+  getFunctionValueWrapperKey, getInterfaceKey, getStaticMethodWrapperKeyName,
+} from '../codegen-utils.zena';
 import {
   eraseTypeParameters, findExtendedWellKnownInterface,
-  findImplementedWellKnownInterface, interfaceCallSlotName,
-  typeToValTypeWithSub,
+  findImplementedWellKnownInterface, getCellKey, getCellStruct, getClosureKey,
+  getClosureStruct, interfaceCallSlotName, typeToValTypeWithSub,
 } from '../type-mapping.zena';
 import {
   ValType, ValTypeExternRef, ValTypeI16, ValTypeI32, ValTypeI8, ValTypeRef,
-  ValTypeRefExtern, ValTypeRefNull, WasmType, isRefValType, refTargetOf,
+  ValTypeRefExtern, ValTypeRefNull, ValTypeStructRef, WasmType, isRefValType,
+  refTargetOf,
 } from '../wasm.zena';
 import {
-  WasmArray, WasmFunction, WasmGlobal, WasmModule, asWasmSignature,
+  WasmArray, WasmFunction, WasmGlobal, WasmModule, WasmStruct, asWasmSignature,
   asWasmStruct, isValSubtype,
 } from '../wasm-module.zena';
 import { runBlockCleanup } from './blockmerge.zena';
@@ -51,13 +55,16 @@ import {
 import { LoweringContext, ZirUnsupported, noValues, oneValue } from './lowering-context.zena';
 import {
   OpenBody, OpenCell, OpenClosureEnv, OpenInlineSlots, OpenIter, OpenRef,
-  OpenRefClass, OpenRefContractFail, OpenRefExceptionPayload, OpenRefFunc,
+  OpenRefCellEmpty, OpenRefCellGet, OpenRefCellNew, OpenRefCellSet,
+  OpenRefClass, OpenRefClosureCall, OpenRefClosureCtxGet, OpenRefClosureNew,
+  OpenRefContractFail, OpenRefExceptionPayload, OpenRefFunc, OpenRefFuncValue,
   OpenRefGlobal, OpenRefIfacePack, OpenRefIfaceRepack, OpenRefInterfaceMethod,
   OpenRefIterElem, OpenRefIterInit, OpenRefIterNext, OpenRefMember,
   OpenRefMethod, OpenRefNew, OpenRefRecordField, OpenRefRecordNew,
-  OpenRefStaticField, OpenRefStaticMethod, OpenRefStringLit, OpenRefTag,
-  OpenRefTemplateLit, OpenRefTupleGet, OpenRefTupleNew, OpenRefType,
-  OpenRefTypeTest, OpenSemantic, OpenTagKind, OpenType, OpenVoid,
+  OpenRefStaticField, OpenRefStaticFuncValue, OpenRefStaticMethod,
+  OpenRefStringLit, OpenRefTag, OpenRefTemplateLit, OpenRefTupleGet,
+  OpenRefTupleNew, OpenRefType, OpenRefTypeTest, OpenSemantic, OpenTagKind,
+  OpenType, OpenVoid,
 } from './open-ir.zena';
 import { stripClauses } from './strip-clauses.zena';
 import {
@@ -94,6 +101,7 @@ export function specializeOpenBody(
   let blockMap = new HashMap<i32, i32>();
   let valMap = new HashMap<i32, i32>();
   let multiValMap = new HashMap<i32, GrowableArray<i32>>();
+  let castedCtxMap = new HashMap<i32, i32>();
 
   // Pre-allocate concrete blocks and their parameters.
   // For entry block 0, use `func.signature.params` so overriding methods accept
@@ -183,8 +191,8 @@ export function specializeOpenBody(
 
       let op = openBody.op(oi);
       let resVal = emitConcreteInst(
-        openBody, oi, op, obi, mappedTypes, blockMap, valMap, multiValMap, varMap,
-        inactiveFailBlocks, b, cx, wasm, func,
+        openBody, oi, op, obi, mappedTypes, blockMap, valMap, multiValMap,
+        castedCtxMap, varMap, inactiveFailBlocks, b, cx, wasm, func,
       );
       if (resVal >= 0) {
         valMap[oi] = resVal;
@@ -268,8 +276,17 @@ function mapOpenType(ot: OpenType, wasm: WasmModule, func: WasmFunction): ValTyp
     case OpenVoid: null
     case OpenIter: null
     case OpenSemantic {type}: typeToValTypeWithSub(wasm, type, func)
-    case OpenCell: throw new ZirUnsupported('open-specialize: OpenCell not yet implemented')
-    case OpenClosureEnv: throw new ZirUnsupported('open-specialize: OpenClosureEnv not yet implemented')
+    case OpenCell {inner}: {
+      let innerVt = mapOpenType(inner, wasm, func);
+      if (innerVt == null) {
+        throw new ZirUnsupported('open-specialize: void OpenCell');
+      }
+      if (wasm.isLayoutLocked && !wasm.cellStructs.has(getCellKey(innerVt))) {
+        throw new ZirUnsupported('open-specialize: cell struct not laid out');
+      }
+      new ValTypeRef(getCellStruct(wasm, innerVt)) as ValType
+    }
+    case OpenClosureEnv: new ValTypeStructRef() as ValType
     case OpenInlineSlots: throw new ZirUnsupported('open-specialize: OpenInlineSlots not yet implemented')
   };
 }
@@ -340,6 +357,7 @@ function emitConcreteInst(
   blockMap: HashMap<i32, i32>,
   valMap: HashMap<i32, i32>,
   multiValMap: HashMap<i32, GrowableArray<i32>>,
+  castedCtxMap: HashMap<i32, i32>,
   varMap: HashMap<i32, i32>,
   inactiveFailBlocks: HashMap<i32, boolean>,
   b: IrBuilder,
@@ -968,6 +986,251 @@ function emitConcreteInst(
     if (ref is OpenRefIterElem) {
       let raw = lookupVal(openBody.extra[av + 1], valMap);
       return if (vt != null) coerceToExpectedRef(b, cx, raw, vt) else raw;
+    }
+    if (ref is OpenRefCellNew) {
+      let innerVt = typeToValTypeWithSub(wasm, ref.innerType, func);
+      if (wasm.isLayoutLocked && !wasm.cellStructs.has(getCellKey(innerVt))) {
+        throw new ZirUnsupported('open-specialize: cell struct not laid out');
+      }
+      let cellStruct = getCellStruct(wasm, innerVt);
+      let initVal = lookupVal(openBody.extra[av + 1], valMap);
+      let conformed = cx.conformToSlot(initVal, cellStruct.fields[0].type, 'open cell init');
+      return b.emit(
+        IrOp.struct_new,
+        new ValTypeRef(cellStruct) as ValType,
+        b.pushArgList(oneValue(conformed)),
+        b.addRef(new IrRefType(cellStruct)),
+      );
+    }
+    if (ref is OpenRefCellEmpty) {
+      let innerVt = typeToValTypeWithSub(wasm, ref.innerType, func);
+      if (wasm.isLayoutLocked && !wasm.cellStructs.has(getCellKey(innerVt))) {
+        throw new ZirUnsupported('open-specialize: empty cell struct not laid out');
+      }
+      let cellStruct = getCellStruct(wasm, innerVt);
+      let fieldVt = cellStruct.fields[0].type;
+      if (!(fieldVt is ValTypeRefNull)) {
+        throw new ZirUnsupported('open-specialize: non-nullable empty cell');
+      }
+      let nullVal = b.emit(IrOp.ref_null, fieldVt, -1, -1);
+      return b.emit(
+        IrOp.struct_new,
+        new ValTypeRef(cellStruct) as ValType,
+        b.pushArgList(oneValue(nullVal)),
+        b.addRef(new IrRefType(cellStruct)),
+      );
+    }
+    if (ref is OpenRefCellGet) {
+      let cellVal = lookupVal(openBody.extra[av + 1], valMap);
+      let cs = asWasmStruct(cx.valueTypeOf(cellVal));
+      if (cs == null || cs.fields.length == 0) {
+        throw new ZirUnsupported('open-specialize: cell get on non-struct');
+      }
+      let raw = b.emit(IrOp.struct_get, cs.fields[0].type, cellVal, b.addRef(new IrRefField(cs, 'value')));
+      return if (vt != null) coerceToExpectedRef(b, cx, raw, vt) else raw;
+    }
+    if (ref is OpenRefCellSet) {
+      let cellVal = lookupVal(openBody.extra[av + 1], valMap);
+      let newVal = lookupVal(openBody.extra[av + 2], valMap);
+      let cs = asWasmStruct(cx.valueTypeOf(cellVal));
+      if (cs == null || cs.fields.length == 0) {
+        throw new ZirUnsupported('open-specialize: cell set on non-struct');
+      }
+      let conformed = cx.conformToSlot(newVal, cs.fields[0].type, 'open cell write');
+      let pair = b.pushExtra(growable<i32>([cellVal, conformed]));
+      b.emitVoid(IrOp.struct_set, pair, b.addRef(new IrRefField(cs, 'value')));
+      return -1;
+    }
+    if (ref is OpenRefFuncValue) {
+      let keyName = i32ToString(ref.symbolId as i32);
+      let wrapperKey = getFunctionValueWrapperKey(keyName, ref.fnType);
+      let wrapper = if (let (true, w) = wasm.functionValueWrappers.get(wrapperKey)) w else null;
+      if (wrapper == null) {
+        throw new ZirUnsupported(`open-specialize: function value wrapper '${ref.name}' missing`);
+      }
+      let closureStruct = getClosureStruct(wasm, ref.fnType);
+      let funcVal = b.emit(
+        IrOp.ref_func, closureStruct.fields[0].type, -1, b.addRef(new IrRefFunc(wrapper)),
+      );
+      let nullCtx = b.emit(IrOp.ref_null, new ValTypeStructRef() as ValType, -1, -1);
+      let pair = b.emit(
+        IrOp.struct_new,
+        new ValTypeRef(closureStruct) as ValType,
+        b.pushArgList(growable<i32>([funcVal, nullCtx])),
+        b.addRef(new IrRefType(closureStruct)),
+      );
+      return if (vt != null) coerceToExpectedRef(b, cx, pair, vt) else pair;
+    }
+    if (ref is OpenRefStaticFuncValue) {
+      let target = resolveStaticMethod(wasm, ref.classType, ref.slotName);
+      if (target == null || target.classType == null || target.methodName == null) {
+        throw new ZirUnsupported(`open-specialize: static method '${ref.classType.name}.${ref.slotName}' not found`);
+      }
+      let keyName = getStaticMethodWrapperKeyName(
+        target.classType as ClassType, target.methodName as String,
+      );
+      let wrapperKey = getFunctionValueWrapperKey(keyName, ref.fnType);
+      let wrapper = if (let (true, w) = wasm.functionValueWrappers.get(wrapperKey)) w else null;
+      if (wrapper == null) {
+        throw new ZirUnsupported(`open-specialize: static method wrapper '${ref.classType.name}.${ref.slotName}' missing`);
+      }
+      let closureStruct = getClosureStruct(wasm, ref.fnType);
+      let funcVal = b.emit(
+        IrOp.ref_func, closureStruct.fields[0].type, -1, b.addRef(new IrRefFunc(wrapper)),
+      );
+      let nullCtx = b.emit(IrOp.ref_null, new ValTypeStructRef() as ValType, -1, -1);
+      let pair = b.emit(
+        IrOp.struct_new,
+        new ValTypeRef(closureStruct) as ValType,
+        b.pushArgList(growable<i32>([funcVal, nullCtx])),
+        b.addRef(new IrRefType(closureStruct)),
+      );
+      return if (vt != null) coerceToExpectedRef(b, cx, pair, vt) else pair;
+    }
+    if (ref is OpenRefClosureNew) {
+      let classKey = if (func.classType != null) {
+        getClassKey(func.classType as ClassType)
+      } else {
+        '' as ClassKey
+      };
+      let closureKey = getClosureSpecializationKey(
+        ref.closureNode.id, classKey, func.typeParameters, func.typeArguments,
+      );
+      var impl: WasmFunction | null = null;
+      if (let (true, sc) = wasm.specializedClosures.get(closureKey)) {
+        impl = sc;
+      } else if (!closureKey.specializesFunction()) {
+        if (let (true, cf) = wasm.closureFunctions.get(ref.closureNode)) {
+          impl = cf;
+        }
+      }
+      if (impl == null) {
+        throw new ZirUnsupported('open-specialize: closure impl not registered');
+      }
+      let pairKey = getClosureKey(impl.signature.params, impl.signature.returns);
+      let closureStruct = if (let (true, st) = wasm.closureStructs.get(pairKey)) st else null;
+      if (closureStruct == null || impl.contextStruct == null) {
+        throw new ZirUnsupported('open-specialize: closure struct missing');
+      }
+      let contextStruct = impl.contextStruct as WasmStruct;
+      let argc = openBody.extra[av];
+      if (impl.capturesThis != ref.capturesThis ||
+          (impl.captures?.length ?? 0) != ref.captureSyms.length ||
+          contextStruct.fields.length != argc) {
+        throw new ZirUnsupported('open-specialize: closure capture layout mismatch');
+      }
+      var ctxVal = -1;
+      if (argc > 0) {
+        let ctxArgs = new Array<i32>(argc);
+        for (var i = 0; i < argc; i += 1) {
+          let v = lookupVal(openBody.extra[av + 1 + i], valMap);
+          let fieldVt = contextStruct.fields[i].type;
+          if (!isValSubtype(cx.valueTypeOf(v), fieldVt)) {
+            throw new ZirUnsupported('open-specialize: closure capture type mismatch');
+          }
+          ctxArgs.push(cx.conformToSlot(v, fieldVt, 'open closure capture'));
+        }
+        ctxVal = b.emit(
+          IrOp.struct_new,
+          new ValTypeRef(contextStruct) as ValType,
+          b.pushArgList(ctxArgs),
+          b.addRef(new IrRefType(contextStruct)),
+        );
+      } else {
+        ctxVal = b.emit(IrOp.ref_null, new ValTypeStructRef() as ValType, -1, -1);
+      }
+      let slotSig = asWasmSignature(closureStruct.fields[0].type);
+      if (slotSig == null || slotSig != impl.signature) {
+        throw new ZirUnsupported('open-specialize: closure signature adaptation');
+      }
+      let funcVal = b.emit(
+        IrOp.ref_func, closureStruct.fields[0].type, -1, b.addRef(new IrRefFunc(impl)),
+      );
+      let pairVt = new ValTypeRef(closureStruct) as ValType;
+      if (vt != null && !isStrictValSubtype(pairVt, vt)) {
+        throw new ZirUnsupported('open-specialize: closure pair type mismatch');
+      }
+      return b.emit(
+        IrOp.struct_new,
+        pairVt,
+        b.pushArgList(growable<i32>([funcVal, ctxVal])),
+        b.addRef(new IrRefType(closureStruct)),
+      );
+    }
+    if (ref is OpenRefClosureCtxGet) {
+      let ctxVal = lookupVal(openBody.extra[av + 1], valMap);
+      let cs = func.contextStruct;
+      if (cs == null || ref.fieldIndex < 0 || ref.fieldIndex >= cs.fields.length) {
+        throw new ZirUnsupported('open-specialize: closure context field out of range');
+      }
+      let field = cs.fields[ref.fieldIndex];
+      let fieldName = field.name;
+      let expectedName = if (ref.isThis) {
+        'this'
+      } else {
+        'capture_' + i32ToString(ref.symbolId as i32)
+      };
+      if (fieldName == null || fieldName != expectedName) {
+        throw new ZirUnsupported('open-specialize: closure context field mismatch');
+      }
+      var casted = -1;
+      if (let (true, cached) = castedCtxMap.get(ctxVal)) {
+        casted = cached;
+      } else {
+        let castVt = new ValTypeRef(cs) as ValType;
+        casted = b.emit(IrOp.ref_cast, castVt, ctxVal, b.internType(castVt));
+        castedCtxMap[ctxVal] = casted;
+      }
+      let raw = b.emit(IrOp.struct_get, field.type, casted, b.addRef(new IrRefField(cs, fieldName)));
+      return if (vt != null) coerceToExpectedRef(b, cx, raw, vt) else raw;
+    }
+    if (ref is OpenRefClosureCall) {
+      let argc = openBody.extra[av];
+      if (argc < 1) {
+        throw new ZirUnsupported('open-specialize: closure call missing callee');
+      }
+      let callee = lookupVal(openBody.extra[av + 1], valMap);
+      let closureStruct = asWasmStruct(cx.valueTypeOf(callee));
+      if (closureStruct == null || closureStruct.fields.length != 2) {
+        throw new ZirUnsupported('open-specialize: closure call callee shape');
+      }
+      let sig = asWasmSignature(closureStruct.fields[0].type);
+      if (sig == null || sig.returns.length > 1) {
+        throw new ZirUnsupported('open-specialize: closure call signature shape');
+      }
+      let ctxVal = b.emit(
+        IrOp.struct_get, closureStruct.fields[1].type, callee,
+        b.addRef(new IrRefField(closureStruct, 'ctx')),
+      );
+      let callArgs = growable<i32>([ctxVal]);
+      var pIdx = 1;
+      for (var i = 1; i < argc; i += 1) {
+        let ov = openBody.extra[av + 1 + i];
+        if (let (true, cv) = valMap.get(ov)) {
+          if (pIdx >= sig.params.length) {
+            throw new ZirUnsupported('open-specialize: closure call arity mismatch');
+          }
+          callArgs.push(cx.conformToSlot(cv, sig.params[pIdx], 'open closure call arg'));
+          pIdx += 1;
+        }
+      }
+      if (pIdx != sig.params.length) {
+        throw new ZirUnsupported('open-specialize: closure call arity mismatch');
+      }
+      let funcVal = b.emit(
+        IrOp.struct_get, closureStruct.fields[0].type, callee,
+        b.addRef(new IrRefField(closureStruct, 'func')),
+      );
+      if (isTail) {
+        b.retCallRef(funcVal, callArgs);
+        return -1;
+      }
+      let retVt = if (sig.returns.length == 1) sig.returns[0] else null;
+      let res = b.callRef(funcVal, callArgs, retVt);
+      if (retVt != null && vt != null) {
+        return coerceToExpectedRef(b, cx, res, vt);
+      }
+      return if (retVt != null) res else -1;
     }
     throw new ZirUnsupported('open-specialize: call ref mismatch');
   }

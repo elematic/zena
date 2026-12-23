@@ -8,12 +8,13 @@
  */
 import { HashMap } from 'zena:collections';
 import { StringBuilder, f64ToString, i32ToString, i64ToString, growable } from 'zena:core';
-import { CallExpression, ContractClause, Node, NodeId } from '../../ast.zena';
+import { CallExpression, ContractClause, FunctionExpression, Node, NodeId } from '../../ast.zena';
 import { Symbol, SymbolId } from '../../scope/symbol.zena';
 import {
   ClassType, FunctionType, InterfaceType, RecordType, TupleType, Type,
   TypeParameterType, typeToString,
 } from '../../types.zena';
+import { getTypeUniqueKey } from '../codegen-utils.zena';
 import {
   IrBlock, IrOp, IrSuccessor, OperandShape, extraOperandCounts, irOpName,
   isBinaryNumericOp, isIrTerminator, isUnaryNumericOp, operandShapes,
@@ -111,6 +112,41 @@ export sealed class OpenRef {
   case OpenRefStaticField(classType: ClassType, fieldName: String)
   /** Static class method call (`Foo.bar(...)`). */
   case OpenRefStaticMethod(classType: ClassType, slotName: String)
+  /** Heap cell allocation initialized with a value. */
+  case OpenRefCellNew(innerType: Type)
+  /** Empty nullable-ref heap cell allocation for self/forward-referencing closures. */
+  case OpenRefCellEmpty(innerType: Type)
+  /** Heap cell value read. */
+  case OpenRefCellGet(innerType: Type)
+  /** Heap cell value write. */
+  case OpenRefCellSet(innerType: Type)
+  /** Top-level function wrapped as a closure pair value. */
+  case OpenRefFuncValue(
+    unitPath: String,
+    symbolId: SymbolId,
+    name: String,
+    fnType: FunctionType,
+  )
+  /** Static class method wrapped as a closure pair value. */
+  case OpenRefStaticFuncValue(
+    classType: ClassType,
+    slotName: String,
+    fnType: FunctionType,
+  )
+  /** Closure context and pair allocation for a `FunctionExpression`. */
+  case OpenRefClosureNew(
+    closureNode: FunctionExpression,
+    capturesThis: boolean,
+    captureSyms: Array<SymbolId>,
+  )
+  /** Unpack `this` or a captured binding from a closure's context parameter. */
+  case OpenRefClosureCtxGet(
+    fieldIndex: i32,
+    isThis: boolean,
+    symbolId: SymbolId,
+  )
+  /** Indirect call through a closure pair (`{func, ctx}`). */
+  case OpenRefClosureCall(fnType: FunctionType)
   /** Symbolic type payload (for `array_new`, `array_new_fixed`, etc.). */
   case OpenRefType(target: OpenType)
   /** String literal payload. */
@@ -670,7 +706,7 @@ export final class OpenBuilder {
 /** Deterministic string key for `OpenType` interning. */
 export function openTypeKey(t: OpenType): String {
   return match (t) {
-    case OpenSemantic {type}: 'S:' + typeToString(type)
+    case OpenSemantic {type}: 'S:' + getTypeUniqueKey(type)
     case OpenCell {inner}: `C(${openTypeKey(inner)})`
     case OpenClosureEnv {closureNodeId}: 'E#' + i32ToString(closureNodeId as i32)
     case OpenInlineSlots {elemTypes}: {
@@ -683,7 +719,7 @@ export function openTypeKey(t: OpenType): String {
       sb.append(')');
       sb.toString()
     }
-    case OpenIter {sourceType}: 'IT:' + typeToString(sourceType)
+    case OpenIter {sourceType}: 'IT:' + getTypeUniqueKey(sourceType)
     case OpenVoid: 'V'
   };
 }
@@ -736,6 +772,16 @@ export function openRefName(r: OpenRef): String {
     case OpenRefNew {classType, ctorName}: `new ${classType.name}.${ctorName}`
     case OpenRefStaticField {classType, fieldName}: `${classType.name}::${fieldName}`
     case OpenRefStaticMethod {classType, slotName}: `${classType.name}::${slotName}`
+    case OpenRefCellNew {innerType}: `cell.new<${typeToString(innerType)}>`
+    case OpenRefCellEmpty {innerType}: `cell.empty<${typeToString(innerType)}>`
+    case OpenRefCellGet {innerType}: `cell.get<${typeToString(innerType)}>`
+    case OpenRefCellSet {innerType}: `cell.set<${typeToString(innerType)}>`
+    case OpenRefFuncValue {name}: `fnval(@${name})`
+    case OpenRefStaticFuncValue {classType, slotName}: `fnval(${classType.name}::${slotName})`
+    case OpenRefClosureNew {closureNode}: `closure#${i32ToString(closureNode.id as i32)}`
+    case OpenRefClosureCtxGet {fieldIndex, isThis}:
+      if (isThis) 'ctx.this' else `ctx[${i32ToString(fieldIndex)}]`
+    case OpenRefClosureCall {fnType}: `call_closure(${typeToString(fnType)})`
     case OpenRefType {target}: openTypeName(target)
     case OpenRefStringLit {value}: `"${value}"`
     case OpenRefTag {kind}: if (kind == OpenTagKind.Exception) 'tag#exception' else 'tag#cancel'
