@@ -5078,8 +5078,6 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
   }
 
   #traverseDependenciesFor(deps: SymbolDependencies, model: SemanticModel, classType: ClassType | null, typeArguments: Array<Type> | null, node: Node | null, decoratorApp: ClassType | null): void {
-    let ctParams: Array<TypeParameterType> | null = if (classType != null) getClassTypeParameters(classType) else null;
-    let ctArgs = classType?.typeArguments;
     let decParams: Array<TypeParameterType> | null = if (decoratorApp != null && decoratorApp.typeArguments != null) {
       getClassTypeParameters(decoratorApp)
     } else {
@@ -5470,8 +5468,12 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       }
 
       let rawFuncTypeNode = model.getNodeType(funcExpr);
-      var funcTypeNode = if (classType != null && ctParams != null) {
-        substituteTypeParamsInCodegen(this.wasm, ctParams, ctArgs, rawFuncTypeNode as Type)
+      // In the class's context, and not with the class's own type
+      // arguments alone: the closure can be in a method that `classType`
+      // inherits from a generic class, `Names extends Bag<String>`, and
+      // then its types name `Bag`'s parameter.
+      var funcTypeNode = if (classType != null && rawFuncTypeNode != null) {
+        substituteTypeParamsInClassContext(this.wasm, classType, rawFuncTypeNode)
       } else {
         rawFuncTypeNode
       };
@@ -5587,8 +5589,8 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       
       for (let symId in closureDep.captures) {
         let rawSymType = model.getBindingTypeById(symId);
-        var symType = if (classType != null && ctParams != null) {
-          substituteTypeParamsInCodegen(this.wasm, ctParams, ctArgs, rawSymType as Type)
+        var symType = if (classType != null && rawSymType != null) {
+          substituteTypeParamsInClassContext(this.wasm, classType, rawSymType)
         } else {
           rawSymType
         };
