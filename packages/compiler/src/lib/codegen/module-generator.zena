@@ -54,7 +54,10 @@ import { TemplateFamilies } from './ir/template.zena';
 import { BuildVerifier, IrBody, IrScratch, LoweredBodySink } from './ir/ir.zena';
 import { runConcretize } from './ir/concretize.zena';
 import { OpenBody, OpenRefIterInit, verifyOpenIr } from './ir/open-ir.zena';
-import { lowerAccessorToOpenIr, lowerFunctionToOpenIr, lowerMethodToOpenIr } from './ir/open-lower.zena';
+import {
+  lowerAccessorToOpenIr, lowerClosureToOpenIr, lowerFunctionToOpenIr,
+  lowerMethodToOpenIr,
+} from './ir/open-lower.zena';
 import { specializeOpenBody } from './ir/open-specialize.zena';
 import { stripClauses } from './ir/strip-clauses.zena';
 import { verifyIr } from './ir/verifier.zena';
@@ -1932,8 +1935,7 @@ export final class ModuleGenerator {
    */
   #tryOpenLower(wasm: WasmModule, func: WasmFunction): IrBody | null {
     if (func.isImport || func.intrinsic != null ||
-        func.isClosure || func.contextStruct != null ||
-        func.capturesThis || func.explosion != null ||
+        func.explosion != null ||
         func.typeParameters != null || func.typeArguments != null ||
         func.isClauseOnly || func.isClassInvariant ||
         func.isGeneratorRamp || func.isAsyncRamp ||
@@ -1952,6 +1954,29 @@ export final class ModuleGenerator {
       return null;
     }
     let node = func.node;
+    if (func.isClosure) {
+      if (node is FunctionExpression && func.contextStruct != null &&
+          (func.declaringType == null || func.declaringType === func.classType) &&
+          func.signature.params.length == node.params.length + 1) {
+        let openBody = lowerClosureToOpenIr(
+          node,
+          func.classType,
+          func.name ?? '<closure>',
+          func.model.sourcePath,
+          func.model,
+          true,
+        );
+        if (openBody == null || this.#openBodyBlockedByGenDisposal(wasm, openBody)) {
+          return null;
+        }
+        verifyOpenIr(openBody);
+        return specializeOpenBody(openBody, wasm, func);
+      }
+      return null;
+    }
+    if (func.contextStruct != null || func.capturesThis) {
+      return null;
+    }
     if (node is FunctionExpression && !func.isStatic && func.classType == null && func.structType == null) {
       let openBody = lowerFunctionToOpenIr(
         node,

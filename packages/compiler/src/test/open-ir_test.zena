@@ -9,15 +9,17 @@ import { suite, test } from 'zena:test';
 import { equal, isTrue } from 'zena:assert';
 import {
   AccessorDeclaration, ClassDeclaration, FunctionDeclaration, FunctionExpression,
-  MethodDefinition, SetterInfo, VariableDeclaration,
+  MethodDefinition, Node, SetterInfo, VariableDeclaration,
 } from '../lib/ast.zena';
+import { walkEnter } from '../lib/visitor.zena';
 import { checkCompilation } from '../lib/compiler.zena';
 import { BinaryGenerator } from '../lib/codegen/binary-generator.zena';
 import { WatGenerator } from '../lib/codegen/wat-generator.zena';
 import { printOpenBody, verifyOpenIr } from '../lib/codegen/ir/open-ir.zena';
 import {
-  lowerAccessorToOpenIrResult, lowerFunctionToOpenIr,
-  lowerFunctionToOpenIrResult, lowerMethodToOpenIrResult,
+  lowerAccessorToOpenIrResult, lowerClosureToOpenIrResult,
+  lowerFunctionToOpenIr, lowerFunctionToOpenIrResult,
+  lowerMethodToOpenIrResult,
 } from '../lib/codegen/ir/open-lower.zena';
 import { CompilationUnit, Program } from '../lib/program.zena';
 import { ClassType, TypeInterner } from '../lib/types.zena';
@@ -746,6 +748,145 @@ export function sumCollections(
     isTrue(dumps[0].contains('iter.init'));
     isTrue(dumps[0].contains('iter.next'));
     isTrue(dumps[0].contains('iter.elem'));
+
+    await compileWithOpenLower(source, 1, true);
+  });
+
+  test('lowers function values, static tear-offs, and indirect closure calls', async () => {
+    let source = `
+function add(a: i32, b: i32): i32 {
+  return a + b;
+}
+
+class MathOps {
+  static mul(a: i32, b: i32): i32 {
+    return a * b;
+  }
+}
+
+class Holder {
+  cb: (x: i32) => i32;
+  new(this.cb);
+}
+
+function applyPair(f: (a: i32, b: i32) => i32, x: i32, y: i32): i32 {
+  tail return f(x, y);
+}
+
+export function runCallbacks(h: Holder | null, opt: ((x: i32) => i32) | null): i32 {
+  let f: (a: i32, b: i32) => i32 = add;
+  let g: (a: i32, b: i32) => i32 = MathOps.mul;
+  let rec = { fn: (x: i32): i32 => x + 10 };
+  let a = applyPair(f, 2, 3);
+  let b = applyPair(g, 4, 5);
+  let c = rec.fn(7);
+  let d = h?.cb(8) ?? 0;
+  let e = opt?(9) ?? 0;
+  return a + b + c + d + e;
+}
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let dumps = lowerAllEntryFunctionsToOpen(prog);
+    equal(dumps.length, 3);
+    isTrue(dumps[1].contains('ret.call'));
+    isTrue(dumps[1].contains('call_closure('));
+    isTrue(dumps[2].contains('fnval(@add)'));
+    isTrue(dumps[2].contains('fnval(MathOps::mul)'));
+    isTrue(dumps[2].contains('closure#'));
+    isTrue(dumps[2].contains('call_closure('));
+
+    let wat = await compileWithOpenLower(source, 3, true);
+    isTrue(wat.contains('call_ref'));
+  });
+
+  test('lowers capturing closures, captured cells, recursive closures, and this capture', async () => {
+    let source = `
+class Adder {
+  #base: i32;
+  new(this.#base);
+
+  makeAdder(delta: i32): (x: i32) => i32 {
+    return (x: i32): i32 => this.#base + delta + x;
+  }
+}
+
+export function runClosures(seed: i32): i32 {
+  var total = seed;
+  let inc = (n: i32): i32 => {
+    total += n;
+    return total;
+  };
+  let nested = (k: i32): () => i32 => {
+    return (): i32 => {
+      total += k;
+      return total;
+    };
+  };
+  let fact = (n: i32): i32 => if (n <= 1) 1 else n * fact(n - 1);
+  let getters: FixedArray<(() => i32) | null> = [null, null, null];
+  for (var i = 0; i < 3; i += 1) {
+    getters[i] = (): i32 => i;
+  }
+  let a = inc(5);
+  let b = nested(2)();
+  let c = fact(5);
+  let d = (getters[1] as () => i32)();
+  let e = new Adder(10).makeAdder(3)(4);
+  return a + b + c + d + e;
+}
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let entry = prog.entryPoint as CompilationUnit;
+    let dumps = lowerAllEntryFunctionsToOpen(prog);
+    equal(dumps.length, 1);
+    isTrue(dumps[0].contains('cell.new<'));
+    isTrue(dumps[0].contains('cell.empty<'));
+    isTrue(dumps[0].contains('cell.get<'));
+    isTrue(dumps[0].contains('cell.set<'));
+
+    // Also verify every nested closure body lowers directly to Open ZIR.
+    let runDecl = entry.ast.body[1] as FunctionDeclaration;
+    var closureCount = 0;
+    walkEnter(runDecl.func.body, (n) => {
+      if (n is FunctionExpression) {
+        let res = lowerClosureToOpenIrResult(n, null, 'cl', entry.ast.path, entry.model, true);
+        if (res.body == null) {
+          throw new Error(`open-lower bailed on closure: ${res.reason}`);
+        }
+        verifyOpenIr(res.body);
+        let text = printOpenBody(res.body);
+        isTrue(text.contains('env#'));
+        closureCount += 1;
+      }
+    });
+    equal(closureCount, 5);
+
+    let clsDecl = entry.ast.body[0] as ClassDeclaration;
+    let clsType = entry.model.getNodeType(clsDecl) as ClassType;
+    var methodClosures = 0;
+    for (let m in clsDecl.body) {
+      if (m is MethodDefinition && !m.isConstructor && m.body != null) {
+        let mRes = lowerMethodToOpenIrResult(m, clsType, 'Adder.makeAdder', entry.ast.path, entry.model, true);
+        if (mRes.body == null) {
+          throw new Error(`open-lower bailed on makeAdder: ${mRes.reason}`);
+        }
+        verifyOpenIr(mRes.body);
+        walkEnter(m.body as Node, (n) => {
+          if (n is FunctionExpression) {
+            let res = lowerClosureToOpenIrResult(n, clsType, 'Adder.cl', entry.ast.path, entry.model, true);
+            if (res.body == null) {
+              throw new Error(`open-lower bailed on method closure: ${res.reason}`);
+            }
+            verifyOpenIr(res.body);
+            let text = printOpenBody(res.body);
+            isTrue(text.contains('ctx.this'));
+            isTrue(text.contains('#base'));
+            methodClosures += 1;
+          }
+        });
+      }
+    }
+    equal(methodClosures, 1);
 
     await compileWithOpenLower(source, 1, true);
   });
