@@ -33,22 +33,34 @@ import {
   Compiler, ProgramCheckResult, createCompiler, checkCompilation
 } from '../lib/compiler.zena';
 import { loadWorkspace } from '../lib/package-manifest.zena';
+import { PackageConfig } from '../lib/module-resolver.zena';
 import { DiagnosticSeverity } from '../lib/diagnostics.zena';
 import { BinaryGenerator } from '../lib/codegen/binary-generator.zena';
 import { Program, CompilationUnit } from '../lib/program.zena';
 import { PlainHost, stdlibRoot } from './test-utils.zena';
 
-async function newCompiler() {
+/**
+ * A compiler over the repository's files and `files`, which the host
+ * holds by path. The package `inferred-dep` is the directory of that
+ * name among them.
+ */
+async function newCompiler(files: HashMap<String, String> | null = null) {
   let host = new PlainHost();
   let packages = await loadWorkspace(host, '.');
+  if (files != null) {
+    for (let {key, value} in files) {
+      host.addFile(key, value);
+    }
+    packages['inferred-dep'] = new PackageConfig('/inferred-dep', null);
+  }
   // The core module with no host beneath it: the bytes compared are
   // the program's own.
   return createCompiler(host, {stdlibRoot, packages});
 }
 
 /** Compiles to wasm with a fresh compiler, throwing on any check error. */
-async function compileFresh(path: String) {
-  let (bytes, _) = await compileWith(await newCompiler(), path, null);
+async function compileFresh(path: String, files: HashMap<String, String> | null = null) {
+  let (bytes, _) = await compileWith(await newCompiler(files), path, null);
   return bytes;
 }
 
@@ -109,6 +121,36 @@ let sharedFirst = 'packages/compiler/test-files/console-log-and-return.zena';
 let sharedSecond = 'packages/compiler/test-files/shared-compiler-second.zena';
 
 /**
+ * Two programs and a package both import, as files the host holds. The
+ * package is a dependency of each program, so its bodies are checked
+ * when a program reaches them. Each program reaches `twice`, whose
+ * return type is inferred, through another function. `twice` has the
+ * signature of the closure `narrow`, and `wide` is there so that the
+ * place of that signature among the module's types can differ.
+ *
+ * The entry function is `run`: `zena test` reads the usual name for an
+ * entry in a test file's text as the file's own entry point.
+ */
+let inferredFirst = '/inferred/via-first.zena';
+let inferredSecond = '/inferred/via-second.zena';
+let inferredFiles: HashMap<String, String> = {
+  '/inferred-dep/lib.zena' =>
+    'function twice(n: i32) {\n  return n + n;\n}\n' +
+    'function later(n: i32): i32 {\n' +
+    '  let wide = (a: i64) => a + 1;\n' +
+    '  let narrow = (a: i32) => a + n;\n' +
+    '  return narrow(n) + (wide(n as i64) as i32);\n}\n' +
+    'export function viaFirst(n: i32): i32 {\n  return twice(n) + 1;\n}\n' +
+    'export function viaSecond(n: i32): i32 {\n  return twice(n) + later(n);\n}\n',
+  '/inferred/via-first.zena' =>
+    "import {viaFirst} from 'inferred-dep/lib';\n" +
+    'export function run(): i32 {\n  return viaFirst(1);\n}\n',
+  '/inferred/via-second.zena' =>
+    "import {viaSecond} from 'inferred-dep/lib';\n" +
+    'export function run(): i32 {\n  return viaSecond(1);\n}\n',
+};
+
+/**
  * How many times to compile it. Every compile leaves the process with
  * more `Type` objects than the last, so each one is a different
  * position in the batch — and the divergence was never monotonic in
@@ -151,5 +193,19 @@ export let tests = suite('Codegen determinism', () => {
     isTrue(firstDiff(alone, after) < 0,
       `${sharedSecond} is not the same module compiled alone and ` +
       `compiled after ${sharedFirst} with the same compiler`);
+  });
+
+  test('emits the same module when an earlier program inferred a return type', async (ctx) => {
+    let alone = await compileFresh(inferredSecond, inferredFiles);
+    // `twice` has no return annotation, so the first body that calls it
+    // checks its body to learn its type. In a dependency that is the
+    // first body a program reaches: `viaFirst` when the first program
+    // has run, `viaSecond` in a compiler of its own.
+    let shared = await newCompiler(inferredFiles);
+    let (_, checkedFirst) = await compileWith(shared, inferredFirst, null);
+    let (after, _) = await compileWith(shared, inferredSecond, checkedFirst);
+    isTrue(firstDiff(alone, after) < 0,
+      `${inferredSecond} is not the same module compiled alone and ` +
+      `compiled after ${inferredFirst} with the same compiler`);
   });
 });
