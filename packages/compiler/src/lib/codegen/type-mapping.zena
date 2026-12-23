@@ -10,7 +10,8 @@ import {
   RecordType, TupleType, MixinType, ErasedType, erasedType, countCodegenFunctionType,
   countCodegenSubstitution, classShapeStamp, interfaceShapeStamp, internFunctionType, mergeRow, mergeTupleRow,
   copyRecursiveAliasKeys, hasRecursiveAliasKeys, scopedFieldNames, typeContainsTypeParameter,
-  instantiateTypeAliasType, isOwnershipWrapper, normalizeUnionType } from '../types.zena';
+  instantiateTypeAliasType, isOwnershipWrapper, normalizeUnionType, OwnershipHandle,
+  ownershipHandleInner, ownershipHandleOf } from '../types.zena';
 import { 
   WasmModule, WasmStruct, WasmField, WasmSignature, WasmFunction, RecordDispatchInfo,
   sortWasmFields, WasmArray
@@ -25,7 +26,7 @@ import {
 } from './codegen-utils.zena';
 import { HashMap, Set } from 'zena:collections';
 import { growable } from 'zena:core';
-import { WellKnown, isWellKnown } from '../well-known.zena';
+import { WellKnown, isChannelEndClass, isWellKnown } from '../well-known.zena';
 
 export function getClassTypeParameters(ct: ClassType): Array<TypeParameterType> | null {
   return (ct.genericSource ?? ct).typeParameters;
@@ -207,7 +208,11 @@ function concreteSatisfiesSendable(
   var t = arg;
   while (true) {
     if (isOwnershipWrapper(t)) {
-      return false;
+      // An owner of a channel end moves with the message. No other
+      // handle is Sendable.
+      let end = ownershipHandleInner(t);
+      return ownershipHandleOf(t) == OwnershipHandle.Own && end is ClassType &&
+          isChannelEndClass(end.name, end.sourcePath);
     }
     if (t is TypeAliasType) {
       t = t.target;
@@ -275,7 +280,9 @@ function concreteClassSatisfiesSendable(
     return concreteSatisfiesSendable(wasm, onType, constraint, seen, walked);
   }
   if (ct.isResource) {
-    return false;
+    // A type argument that is an `Own<R>` reads as `R` here
+    // (`eraseTypeArgument`), and the other handles do not.
+    return isChannelEndClass(ct.name, ct.sourcePath);
   }
   var ancestor: ClassType | null = ct;
   while (ancestor != null) {

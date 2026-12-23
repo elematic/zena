@@ -169,6 +169,15 @@ export {FunctionId, functionId, functionOf} from './function-id.zena';
 /** Takes the host's handle out of one of this library's wrappers. */
 symbol takeHost;
 
+/**
+ * Drops a value that was to be sent and is not: the channel ends in it
+ * are closed. A function that takes a `scoped T` has to do something
+ * with the value on every path, and this is what a path that does not
+ * send it does.
+ */
+@intrinsic('release_owned')
+declare function releaseOwned<scoped T>(value: T): void;
+
 // `sender.send` and `receiver.receive` of `zena:host/channels` again,
 // declared by hand. The declarations the compiler makes from the WIT
 // take and give a `FixedArray<u8>`, which is two more copies of the
@@ -571,7 +580,7 @@ export function byteChannel(capacity: i32 = defaultCapacity): inline (Own<ByteSe
  * `new Sender<T>(bytes)` makes one of a byte sender. The receiving end
  * has to read the same type: a message does not say what it holds.
  */
-export resource class Sender<T extends Sendable> {
+export resource class Sender<scoped T extends Sendable> {
   #bytes: ResourceCell<ByteSender>;
 
   // The writer of the last send that finished, kept for its buffer. A
@@ -587,13 +596,18 @@ export resource class Sender<T extends Sendable> {
    */
   async send(value: T): Future<boolean> {
     if (!this.#bytes.hasValue) {
+      releaseOwned(value);
       return false;
     }
+    // The writer stays the spare one while the value is written, so
+    // that an encoder that throws does not lose the writer's buffer.
+    // Nothing else runs in between: the first wait is the send below.
     let writer = this.#spare ?? new MessageWriter();
+    this.#spare = writer;
+    writer.clear();
+    encode<T>(writer, value);
     this.#spare = null;
     try {
-      writer.clear();
-      encode<T>(writer, value);
       return await this.#bytes.borrow((bytes) => bytes.sendMessage(writer));
     } finally {
       if (this.#spare == null) {
@@ -644,7 +658,7 @@ export resource class Sender<T extends Sendable> {
    * does not say what a sender in it sends. Throws when the message has
    * no end left, or its next end is a receiver.
    */
-  static takeFrom<A extends Sendable>(message: MessageReader): Own<Sender<A>> {
+  static takeFrom<scoped A extends Sendable>(message: MessageReader): Own<Sender<A>> {
     return new Sender<A>(ByteSender.takeFrom(message));
   }
 
@@ -665,7 +679,7 @@ export resource class Sender<T extends Sendable> {
  * `new Receiver<T>(bytes)` makes one of a byte receiver, whose messages
  * have to be values of type `T` that a `Sender<T>` or `encode` wrote.
  */
-export resource class Receiver<T extends Sendable> implements AsyncIterable<T> {
+export resource class Receiver<scoped T extends Sendable> implements AsyncIterable<T> {
   #bytes: ResourceCell<ByteReceiver>;
 
   new(bytes: Own<ByteReceiver>) : #bytes = new ResourceCell<ByteReceiver>(bytes) {}
@@ -731,7 +745,7 @@ export resource class Receiver<T extends Sendable> implements AsyncIterable<T> {
    * message does not say what a receiver in it receives. Throws when
    * the message has no end left, or its next end is a sender.
    */
-  static takeFrom<A extends Sendable>(message: MessageReader): Own<Receiver<A>> {
+  static takeFrom<scoped A extends Sendable>(message: MessageReader): Own<Receiver<A>> {
     return new Receiver<A>(ByteReceiver.takeFrom(message));
   }
 
@@ -741,7 +755,7 @@ export resource class Receiver<T extends Sendable> implements AsyncIterable<T> {
 }
 
 /** The next value of the channel that `bytes` holds the receiver of. */
-async function receiveValue<T extends Sendable>(
+async function receiveValue<scoped T extends Sendable>(
   bytes: ResourceCell<ByteReceiver>
 ): Future<Option<T>> {
   if (!bytes.hasValue) {
@@ -764,7 +778,7 @@ async function receiveValue<T extends Sendable>(
  * A `for await` over a `Receiver<T>`. It reads through the receiver's
  * cell, so the receiver stays its owner's to close.
  */
-final class ReceiverIterator<T extends Sendable> implements AsyncIterator<T> {
+final class ReceiverIterator<scoped T extends Sendable> implements AsyncIterator<T> {
   #bytes: ResourceCell<ByteReceiver>;
 
   new(this.#bytes) {}
@@ -786,7 +800,7 @@ final class ReceiverIterator<T extends Sendable> implements AsyncIterator<T> {
  * if (let (true, (name, count)) = await receiver.receive()) { ... }
  * ```
  */
-export function channel<T extends Sendable>(
+export function channel<scoped T extends Sendable>(
   capacity: i32 = defaultCapacity
 ): inline (Own<Sender<T>>, Own<Receiver<T>>)
   requires (capacity > 0)
@@ -922,7 +936,7 @@ export function spawnWorker(
  * `In` and gives values of type `Out`. Dropping it closes the worker's
  * input and stops reading its output.
  */
-export resource class Worker<In extends Sendable, Out extends Sendable>
+export resource class Worker<scoped In extends Sendable, scoped Out extends Sendable>
     implements AsyncIterable<Out> {
   #host: Own<HostWorker>;
   #input: Own<Sender<In>>;
@@ -971,7 +985,7 @@ export resource class Worker<In extends Sendable, Out extends Sendable>
  * of the worker's input and the sending end of its output, and the
  * worker ends when it returns.
  */
-type TypedEntry<In extends Sendable, Out extends Sendable> =
+type TypedEntry<scoped In extends Sendable, scoped Out extends Sendable> =
     (input: Own<Receiver<In>>, output: Own<Sender<Out>>) => Future<void>;
 
 /**
@@ -979,7 +993,7 @@ type TypedEntry<In extends Sendable, Out extends Sendable> =
  * as the type of the entry's id, which is a number, so the values of
  * every specialization are held the same way: as a `HeldRunner`'s.
  */
-type TypedRunner<In extends Sendable, Out extends Sendable> = (
+type TypedRunner<scoped In extends Sendable, scoped Out extends Sendable> = (
   entry: FunctionId<TypedEntry<In, Out>>,
   input: Own<ByteReceiver>,
   output: Own<ByteSender>
@@ -994,7 +1008,7 @@ type HeldRunner = (entry: i32, input: Own<ByteReceiver>, output: Own<ByteSender>
  * The worker itself cannot do that, because it serves the workers of
  * every pair of types.
  */
-async function runTyped<In extends Sendable, Out extends Sendable>(
+async function runTyped<scoped In extends Sendable, scoped Out extends Sendable>(
   entry: FunctionId<TypedEntry<In, Out>>,
   input: Own<ByteReceiver>,
   output: Own<ByteSender>
@@ -1032,7 +1046,7 @@ function numberOfBytes(bytes: FixedArray<u8>) requires (bytes.length == 4) {
  * worker that could not start is reported by `wait()`, as
  * `WorkerOutcome.Failed`.
  */
-export function spawn<In extends Sendable, Out extends Sendable>(
+export function spawn<scoped In extends Sendable, scoped Out extends Sendable>(
   entry: FunctionId<(input: Own<Receiver<In>>, output: Own<Sender<Out>>) => Future<void>>,
   capacity: i32 = defaultCapacity
 ): Own<Worker<In, Out>>
@@ -1091,4 +1105,49 @@ async function runWorkerEntry(): Future<void> {
  */
 function workerExport() {
   finishVoidTask(runWorkerEntry());
+}
+
+// What the compiler calls for a channel end in a typed message: an
+// encoder moves the end into the message, and a decoder takes the next
+// end out (`messageEndFunction` in the compiler's
+// codegen/message-codec.zena, which finds these by name).
+
+function $messageMoveSender<scoped A extends Sendable>(
+  message: MessageWriter,
+  sender: Own<Sender<A>>
+) {
+  sender.moveInto(message);
+}
+
+function $messageTakeSender<scoped A extends Sendable>(message: MessageReader) {
+  return Sender.takeFrom<A>(message);
+}
+
+function $messageMoveReceiver<scoped A extends Sendable>(
+  message: MessageWriter,
+  receiver: Own<Receiver<A>>
+) {
+  receiver.moveInto(message);
+}
+
+function $messageTakeReceiver<scoped A extends Sendable>(
+  message: MessageReader
+) {
+  return Receiver.takeFrom<A>(message);
+}
+
+function $messageMoveByteSender(message: MessageWriter, sender: Own<ByteSender>) {
+  sender.moveInto(message);
+}
+
+function $messageTakeByteSender(message: MessageReader) {
+  return ByteSender.takeFrom(message);
+}
+
+function $messageMoveByteReceiver(message: MessageWriter, receiver: Own<ByteReceiver>) {
+  receiver.moveInto(message);
+}
+
+function $messageTakeByteReceiver(message: MessageReader) {
+  return ByteReceiver.takeFrom(message);
 }

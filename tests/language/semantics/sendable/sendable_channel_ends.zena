@@ -1,0 +1,52 @@
+// @mode: check
+// @compileTarget: zena-component
+// An owned channel end is Sendable: it moves with the message it is in.
+// A borrowed one is not, and neither is an owner of any other resource.
+import { Borrow, Own } from 'zena:core';
+import { ByteReceiver, ByteSender, Receiver, Sendable, Sender, channel } from 'zena:worker';
+
+resource class Handle {
+  number: i32;
+  new(this.number);
+
+  dispose(): void {}
+}
+
+final class Labelled {
+  label: String;
+  new(this.label);
+}
+
+function accepted(): void {
+  let (senders, _) = channel<Own<Sender<i32>>>();
+  let (receivers, _) = channel<Own<Receiver<String>>>();
+  let (bytes, _) = channel<(Own<ByteSender>, Own<ByteReceiver>)>();
+  let (requests, _) = channel<(Labelled, Own<Sender<Labelled>>)>();
+  let (nested, _) = channel<Own<Sender<Own<Receiver<i32>>>>>();
+  let (optional, _) = channel<(i32, Own<Sender<i32>> | null)>();
+}
+
+// The ownership rules, and not the rule for Sendable, keep an end out
+// of a record and out of a class that is not a resource class. So an
+// end in a message is an element of a tuple.
+function inRecord(): void {
+  let (records, _) = channel<{path: String, reply: Own<Sender<i32>>}>(); // @error: may not be a record member
+}
+
+final class Job {
+  path: String;
+  reply: Own<Sender<i32>>; // @error: only a resource class may hold one
+  new(this.path, this.reply);
+}
+
+// A type parameter that is not `scoped` names a type without owners,
+// which a channel takes as before.
+function plain<T extends Sendable>(): void {
+  let (values, _) = channel<T>();
+}
+
+function rejected(): void {
+  let (handles, _) = channel<Own<Handle>>(); // @error: does not satisfy constraint 'Sendable'
+  let (borrowed, _) = channel<Borrow<Sender<i32>>>(); // @error: does not satisfy constraint 'Sendable'
+  let (inside, _) = channel<(i32, Own<Handle>)>(); // @error: does not satisfy constraint 'Sendable'
+}

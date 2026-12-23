@@ -4,11 +4,11 @@ import {
   AnyRefType, ArrayType, ClassType, ConditionalConformance, EqRefType, ExternRefType,
   FieldInfo, FunctionType,
   InlineParamType, InlineRecordType, InlineTupleType, InterfaceType, MixinType, RecordType,
-  SymbolType, TupleType, Type, TypeAliasType, TypeParameterType, UnionType, isOwnershipWrapper,
-  typeToString
+  OwnershipHandle, SymbolType, TupleType, Type, TypeAliasType, TypeParameterType, UnionType,
+  isOwnershipWrapper, ownershipHandleInner, ownershipHandleOf, typeToString
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
-import { WellKnown, isWellKnown } from '../well-known.zena';
+import { WellKnown, isChannelEndClass, isWellKnown } from '../well-known.zena';
 import { CheckerContext } from './context.zena';
 import { satisfiesTypeConstraint, substituteTypeParams } from './generics.zena';
 import { isAssignableTo, isWellKnownClassType } from './relations.zena';
@@ -60,6 +60,23 @@ export function sendableObstacle(ctx: CheckerContext, type: Type,
 }
 
 /**
+ * Whether `t` is an `Own` of an end of a channel between workers: a
+ * `Sender<T>`, `Receiver<T>`, `ByteSender` or `ByteReceiver` of
+ * `zena:worker`. These are the resources a message can hold. An end is
+ * not copied: sending it moves it to whoever receives the message
+ * (docs/design/concurrency.md, "Channel ends in a message"). What a
+ * typed end carries is Sendable already, by the bound on the class's
+ * type parameter.
+ */
+function isOwnedChannelEnd(t: Type): boolean {
+  if (ownershipHandleOf(t) != OwnershipHandle.Own) {
+    return false;
+  }
+  let end = ownershipHandleInner(t);
+  return end is ClassType && isChannelEndClass(end.name, end.sourcePath);
+}
+
+/**
  * The rule. `visiting` holds the classes whose fields are being read or
  * were read without finding an obstacle: a class that is reached again,
  * through its own fields as a list's node is through `next`, or through
@@ -73,6 +90,9 @@ function obstacleIn(ctx: CheckerContext, type: Type, sendable: Type,
   var t = type;
   while (true) {
     if (isOwnershipWrapper(t)) {
+      if (isOwnedChannelEnd(t)) {
+        return null;
+      }
       return `'${typeToString(t)}' is a handle to a resource`;
     }
     if (t is TypeAliasType && !t.resolving) {

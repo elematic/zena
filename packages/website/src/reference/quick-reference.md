@@ -412,6 +412,9 @@ send({shape: new Shape('circle'), sides: [3, 4]});
 A generic class that can be extended declares it in a `when` block:
 `when (T extends Sendable) implements Sendable {}`.
 
+An owned end of a channel, such as `Own<Sender<i32>>`, is Sendable too:
+it moves to whoever receives the value. No other `Own<T>` is.
+
 ### Generic Functions
 
 Generic functions work with multiple types while preserving type safety. Type

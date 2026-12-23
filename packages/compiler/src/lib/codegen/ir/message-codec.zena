@@ -16,6 +16,7 @@
 import { CallExpression } from '../../ast.zena';
 import {
   ClassType, FunctionType, InterfaceType, RecordType, TupleType, Type, isSignedNarrowIntType,
+  typeToString,
 } from '../../types.zena';
 import { getClassKey } from '../codegen-utils.zena';
 import {
@@ -27,9 +28,10 @@ import {
 } from '../wasm-module.zena';
 import { typeToValType } from '../type-mapping.zena';
 import {
-  ElementsPart, MessagePart, MessageScalar, NotBuiltPart, NothingPart, NullablePart,
+  ElementsPart, EndPart, MessagePart, MessageScalar, NotBuiltPart, NothingPart, NullablePart,
   ObjectPart, OpenPart, RecordPart, ScalarPart, TextPart, TuplePart, messageClassFields,
-  messageCountFunction, messageCountedElement, messageDefineFunction, messageEnterFunction,
+  messageCountFunction, messageCountedElement, messageDefineFunction, messageEndFunction,
+  messageEndIsTyped, messageEnterFunction,
   messageExactPartOf, messageFixedSize, messageFunctionType, messageHoldsObject,
   messageKey, messageLeaveFunction, messageLibrary, messageNextReadFunction,
   messageNextWriteFunction, messageObjectFunction, messageOpenFunction,
@@ -242,9 +244,32 @@ function callEncoder(cx: LoweringContext, made: Type, writer: i32, value: i32,
   bail(cx, 'message encoder not reached');
 }
 
+/**
+ * The function of the standard library that moves a channel end of the
+ * class `end` into a message, or takes one out of a message
+ * (`messageEndFunction`).
+ */
+function endFunction(cx: LoweringContext, end: ClassType, encodes: boolean) {
+  if (!messageEndIsTyped(end)) {
+    return helper(cx, messageEndFunction(end, encodes));
+  }
+  let functions = if (encodes) cx.wasm.messageEncoders else cx.wasm.messageDecoders;
+  if (let (true, fn) = functions.get(messageKey(end))) {
+    return fn;
+  }
+  bail(cx, `message end function of ${typeToString(end)} was not reached`);
+}
+
 /** Writes `value`, of type `t`, to the message of `writer`. */
 function encodeValue(cx: LoweringContext, t: Type, writer: i32, value: i32): void {
   match (messagePartOf(cx.wasm, t)) {
+    case EndPart {end}: {
+      let fn = endFunction(cx, end, true);
+      let sig = fn.signature;
+      let args = twoValues(cx.coerceTo(writer, sig.params[0]),
+          cx.coerceTo(value, sig.params[1]));
+      cx.b.callFunc(cx.b.addRef(new IrRefFunc(fn)), args, null);
+    }
     case ScalarPart {scalar}: {
       let at = region(cx, true, writer, constant(cx, 1), messageScalarSize(scalar));
       storeScalar(cx, scalar, at, value);
@@ -959,6 +984,12 @@ function decodeValue(cx: LoweringContext, t: Type, reader: i32): i32 {
     case NothingPart: cx.b.emit(IrOp.ref_null, typeToValType(cx.wasm, t), -1, -1)
     case NotBuiltPart {what}: bail(cx, `message of ${what}`)
     case OpenPart {type}: callDecoder(cx, type, reader, true)
+    case EndPart {end}: {
+      let fn = endFunction(cx, end, false);
+      let sig = fn.signature;
+      cx.b.callFunc(cx.b.addRef(new IrRefFunc(fn)),
+          oneValue(cx.coerceTo(reader, sig.params[0])), sig.returns[0])
+    }
     case _: {
       let made = messageFunctionType(cx.wasm, t);
       if (made == null) {

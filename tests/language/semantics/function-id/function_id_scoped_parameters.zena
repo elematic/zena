@@ -1,0 +1,43 @@
+// @mode: check
+// @compileTarget: zena-component
+// A specialization of a generic function whose type parameters are
+// `scoped` is named the same way as any other: by the type of the id.
+// The standard library's `spawn` names its runner this way.
+
+import {Own} from 'zena:core';
+import {ByteReceiver, ByteSender, FunctionId, Receiver, Sendable, Sender, functionId, functionOf} from 'zena:worker';
+
+@intrinsic('release_owned')
+declare function releaseOwned<scoped T>(value: T): void;
+
+function drop<scoped T>(value: T): void {
+  releaseOwned(value);
+}
+
+type Dropper<scoped T> = (value: T) => void;
+
+function dropperOf<scoped T>(): FunctionId<Dropper<T>> {
+  return functionId<Dropper<T>>(drop);
+}
+
+class Box2<scoped T> {
+  count = 0;
+}
+
+type Entry<scoped A extends Sendable, scoped B extends Sendable> = (input: Own<Receiver<A>>, output: Own<Sender<B>>) => Future<void>;
+
+type Runner<scoped A extends Sendable, scoped B extends Sendable> = (entry: FunctionId<Entry<A, B>>, input: Own<ByteReceiver>, output: Own<ByteSender>) => Future<void>;
+
+async function run<scoped A extends Sendable, scoped B extends Sendable>(entry: FunctionId<Entry<A, B>>, input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  await functionOf(entry)(new Receiver<A>(input), new Sender<B>(output));
+}
+
+function runnerOf<scoped A extends Sendable, scoped B extends Sendable>(): FunctionId<Runner<A, B>> {
+  return functionId<Runner<A, B>>(run);
+}
+
+export let main = (): void => {
+  let ofNumbers = functionId<(value: i32) => void>(drop);
+  let ofStrings: FunctionId<Dropper<String>> = dropperOf<String>();
+  let runner: FunctionId<Runner<i32, String>> = runnerOf<i32, String>();
+};

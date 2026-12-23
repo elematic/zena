@@ -15,7 +15,7 @@ import {
   StringLiteralType, TemplateLiteralType, TupleType, Type, U16Type, U32Type, U64Type,
   U8Type, UnionType, baseType, isVoidOrNeverType, typeToString,
 } from '../types.zena';
-import { WellKnown, isWellKnown } from '../well-known.zena';
+import { WellKnown, isChannelEndClass, isWellKnown } from '../well-known.zena';
 import { getClassKey, getTypeUniqueKey, unwrapAliases } from './codegen-utils.zena';
 import {
   effectiveImplementsListInCodegen, sortedOptionalNames, substituteTypeParamsInCodegen,
@@ -99,6 +99,26 @@ export let messageCountFunction = '$messageCount';
 export let messageWriteStringFunction = '$messageWriteString';
 export let messageReadStringFunction = '$messageReadString';
 
+/**
+ * The function of the standard library that moves an end of the class
+ * `end` into a writer's message, `(writer, end)`, or takes the next end
+ * out of a reader's message as one, `(reader) => end`. The functions
+ * for `Sender<T>` and `Receiver<T>` are generic in `T`: reachability
+ * makes the specialization for the end's type argument and keeps it
+ * under the class's `messageKey`, in `WasmModule.messageEncoders` or
+ * `messageDecoders`. The other two are found by name.
+ */
+export function messageEndFunction(end: ClassType, encodes: boolean): String {
+  let verb = if (encodes) 'Move' else 'Take';
+  return `$message${verb}${end.name}`;
+}
+
+/** Whether `messageEndFunction` of `end` is generic: `end` is a typed end. */
+export function messageEndIsTyped(end: ClassType): boolean {
+  return isWellKnown(WellKnown.SenderClass, end.name, end.sourcePath) ||
+      isWellKnown(WellKnown.ReceiverClass, end.name, end.sourcePath);
+}
+
 /** A number or a boolean in a message, by the bytes it is stored in. */
 export enum MessageScalar {
   Bool,
@@ -173,6 +193,17 @@ export sealed class MessagePart {
    * `ObjectPart` of that class.
    */
   case OpenPart(type: Type)
+  /**
+   * An owner of an end of a channel between workers, which moves with
+   * the message: `end` is a `Sender<T>`, `Receiver<T>`, `ByteSender` or
+   * `ByteReceiver` of `zena:worker`. The bytes hold nothing for it. The
+   * message has its ends beside its bytes, in the order they were moved
+   * in, and a decoder takes the next one
+   * (docs/design/concurrency.md, "Channel ends in a message"). Both
+   * are a call of a function of the standard library
+   * (`messageEndFunction`).
+   */
+  case EndPart(end: ClassType)
   /** A Sendable type that has no encoder yet. */
   case NotBuiltPart(what: String)
 }
@@ -248,6 +279,8 @@ export function messagePartOf(wasm: WasmModule, t: Type): MessagePart {
         } else {
           messagePartOf(wasm, under)
         }
+      } else if (isChannelEndClass(classType.name, classType.sourcePath)) {
+        new EndPart(classType)
       } else if (classType.isResource) {
         new NotBuiltPart(`the resource class '${typeToString(classType)}'`)
       } else if (classType.sourcePath.startsWith('zena:') && !declaresSendable(wasm, classType)) {

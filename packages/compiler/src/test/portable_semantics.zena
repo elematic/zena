@@ -99,6 +99,22 @@ final class SharedCompiler {
 let plain = new SharedCompiler(false);
 let warningCasts = new SharedCompiler(true);
 
+/**
+ * The compilers of the tests that name a target
+ * (`@compileTarget:`), one per target: a check result is of one
+ * target and cannot carry into a compile at another.
+ */
+let byTarget = new Map<String, SharedCompiler>();
+
+function sharedFor(target: String) {
+  if (let (true, existing) = byTarget.get(target)) {
+    return existing;
+  }
+  let fresh = new SharedCompiler(false);
+  byTarget[target] = fresh;
+  return fresh;
+}
+
 /** Renders diagnostics one per line for a failure message. */
 function formatAll(diagnostics: Array<Diagnostic>, source: String) {
   if (diagnostics.length == 0) {
@@ -179,12 +195,22 @@ async function runSemanticTest(f: TestFile) {
   host.filePathOverride = f.path;
   host.fileSourceOverride = f.source;
 
-  let shared = if (warnUnnecessaryCasts) { warningCasts } else { plain };
+  // `@compileTarget: zena-component` checks a test against the
+  // standard library of another target, for what only that target has
+  // (the channel classes of `zena:worker`).
+  let target = f.directive('compileTarget') ?? 'zena-js';
+  let shared = if (target != 'zena-js') {
+    sharedFor(target)
+  } else if (warnUnnecessaryCasts) {
+    warningCasts
+  } else {
+    plain
+  };
   // Invalidate the loader cache for this path so the file is re-read.
   let compiler = await shared.compiler();
   await compiler.invalidate(f.path);
 
-  let result = await compiler.compile({entry: f.path, target: 'zena-js'});
+  let result = await compiler.compile({entry: f.path, target});
   let checkResult = checkCompilation(result, shared.checked);
   shared.checked = checkResult;
 

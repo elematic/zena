@@ -6967,6 +6967,11 @@ types satisfy the bound by what they are made of, without declaring it:
   generic class is Sendable for the type arguments that make its fields
   Sendable: `HashSet<String>` is, and `GrowableArray<() => void>` is not.
 - `Error` and its subclasses.
+- An owned end of a channel of `zena:worker`: `Own<Sender<T>>`,
+  `Own<Receiver<T>>`, `Own<ByteSender>` and `Own<ByteReceiver>`. The end
+  is not copied. It moves to whoever receives the value. A type parameter
+  that takes such a type is declared `scoped`, as for any owner:
+  `function send<scoped T extends Sendable>(value: T)`.
 
 A class that other classes can extend, and an interface, satisfy the bound
 only if they declare it. A field of such a type can hold an object of any
@@ -7028,8 +7033,9 @@ final class Name {
 }
 ```
 
-These types never satisfy the bound: a function, `Own<T>` and `Borrow<T>`, a
-resource class, `anyref`, `eqref`, `externref` and a symbol.
+These types never satisfy the bound: a function, `Borrow<T>`, an `Own<T>` of
+any resource class other than a channel's ends, a resource class itself,
+`anyref`, `eqref`, `externref` and a symbol.
 
 Whether a value is Sendable is decided from its type when the program is
 compiled. `value is Sendable`, `value as Sendable` and `case Sendable` are
