@@ -1,0 +1,74 @@
+/* This code is based on the SOM class library.
+ *
+ * Copyright (c) 2001-2016 see AUTHORS.md file
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the 'Software'), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED 'AS IS', WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+import {exit, getArguments} from 'zena:cli';
+import {parseI32} from 'zena:core';
+
+import {Run} from './run.zena';
+
+function printUsage() {
+  console.log('Harness benchmark [num-iterations [inner-iter]]');
+  console.log('');
+  console.log('  benchmark      - benchmark class name ');
+  console.log('  num-iterations - number of times to execute benchmark, default: 1');
+  console.log('  inner-iter     - number of times the benchmark is executed in an inner loop, ');
+  console.log('                   which is measured in total, default: 1');
+}
+
+function numberArgument(text: String): i32 {
+  if (let (true, n) = parseI32(text)) {
+    return n;
+  }
+  throw new Error(`Not a number: ${text}`);
+}
+
+/** `args` is the command line: the program's name comes first. */
+function processArguments(args: Array<String>) {
+  let run = new Run(args[1]);
+
+  if (args.length > 2) {
+    run.numIterations = numberArgument(args[2]);
+    if (args.length > 3) {
+      run.innerIterations = numberArgument(args[3]);
+    }
+  }
+  return run;
+}
+
+export function main(): void {
+  let args = getArguments();
+  if (args.length < 2) {
+    printUsage();
+    exit(1);
+    return;
+  }
+
+  try {
+    let run = processArguments(args);
+    run.runBenchmark();
+    run.printTotal();
+  } catch (e) {
+    console.error(e.message);
+    exit(1);
+  }
+}

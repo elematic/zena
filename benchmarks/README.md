@@ -95,6 +95,15 @@ Speed benchmarks use `zena bench` (powered by `zena:bench`):
 
 ---
 
+## Are We Fast Yet
+
+`benchmarks/are-we-fast-yet/` is a port of the 14 benchmarks of the
+[Are We Fast Yet](https://github.com/smarr/are-we-fast-yet) suite, with the
+suite's own harness and collection library. Its README says how to run
+them.
+
+---
+
 ## HTTP File Serving
 
 `benchmarks/http/file-serving.sh` times serving one file over HTTP from

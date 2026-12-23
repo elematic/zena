@@ -1,0 +1,117 @@
+/* This code is based on the SOM class library.
+ *
+ * Copyright (c) 2001-2016 see AUTHORS.md file
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the 'Software'), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED 'AS IS', WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+import {div} from 'zena:math';
+import {monotonic} from 'zena:time';
+
+import {Benchmark} from './benchmark.zena';
+import {Bounce} from './bounce.zena';
+import {CD} from './cd.zena';
+import {DeltaBlue} from './deltablue.zena';
+import {Havlak} from './havlak.zena';
+import {Json} from './json.zena';
+import {List} from './list.zena';
+import {Mandelbrot} from './mandelbrot.zena';
+import {NBody} from './nbody.zena';
+import {Permute} from './permute.zena';
+import {Queens} from './queens.zena';
+import {Richards} from './richards.zena';
+import {Sieve} from './sieve.zena';
+import {Storage} from './storage.zena';
+import {Towers} from './towers.zena';
+
+/** A function that makes the benchmark called `name`. Throws when there is none. */
+export function getSuiteFromName(name: String): () => Benchmark {
+  // The arrows' return types are written out because of #1932: without
+  // them the program traps here.
+  return match (name) {
+    case 'Bounce': (): Benchmark => new Bounce()
+    case 'CD': (): Benchmark => new CD()
+    case 'DeltaBlue': (): Benchmark => new DeltaBlue()
+    case 'Havlak': (): Benchmark => new Havlak()
+    case 'Json': (): Benchmark => new Json()
+    case 'List': (): Benchmark => new List()
+    case 'Mandelbrot': (): Benchmark => new Mandelbrot()
+    case 'NBody': (): Benchmark => new NBody()
+    case 'Permute': (): Benchmark => new Permute()
+    case 'Queens': (): Benchmark => new Queens()
+    case 'Richards': (): Benchmark => new Richards()
+    case 'Sieve': (): Benchmark => new Sieve()
+    case 'Storage': (): Benchmark => new Storage()
+    case 'Towers': (): Benchmark => new Towers()
+    case _: throw new Error(`No benchmark found with the name: ${name}`)
+  };
+}
+
+export final class Run {
+  #name: String;
+  #benchmarkSuite: () => Benchmark;
+  var numIterations = 1;
+  var innerIterations = 1;
+  var #total: i64 = 0;
+
+  new(name: String) : #name = name, #benchmarkSuite = getSuiteFromName(name);
+
+  runBenchmark(): void {
+    console.log(`Starting ${this.#name} benchmark ...`);
+
+    this.#doRuns(this.#benchmarkSuite());
+    this.#reportBenchmark();
+
+    console.log('');
+  }
+
+  #measure(bench: Benchmark): void {
+    let startTime = monotonic();
+    if (!bench.innerBenchmarkLoop(this.innerIterations)) {
+      throw new Error('Benchmark failed with incorrect result');
+    }
+    let endTime = monotonic();
+    let runTime = div((endTime - startTime) as i64, 1000);
+
+    this.#printResult(runTime);
+
+    this.#total += runTime;
+  }
+
+  #doRuns(bench: Benchmark): void {
+    for (let i in 0..this.numIterations) {
+      this.#measure(bench);
+    }
+  }
+
+  #reportBenchmark(): void {
+    let average = div(this.#total, this.numIterations as i64);
+    console.log(
+      `${this.#name}: iterations=${this.numIterations} average: ${average}us total: ${this.#total}us\n`,
+    );
+  }
+
+  #printResult(runTime: i64): void {
+    console.log(`${this.#name}: iterations=1 runtime: ${runTime}us`);
+  }
+
+  printTotal(): void {
+    console.log(`Total Runtime: ${this.#total}us`);
+  }
+}

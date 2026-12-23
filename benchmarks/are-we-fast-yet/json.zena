@@ -1,0 +1,570 @@
+// This code is derived from the SOM benchmark, which is itself based on the
+// Java version, a variant of the minimal-json parser.
+//
+// Copyright (c) 2013, 2015 EclipseSource.
+// Copyright (c) 2015-2016 Stefan Marr <git@stefan-marr.de>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the 'Software'), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED 'AS IS', WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+import {StringIndex} from 'zena:core';
+
+import {ResultBenchmark} from './benchmark.zena';
+import {rapBenchmarkMinified} from './json-input.zena';
+import {NotImplemented, Vector} from './som.zena';
+
+/**
+ * This benchmark uses a variant of the JsonParser that operates only on
+ * Strings, which is not very efficient. However, this is a more direct
+ * comparison of what the SOM implementation does.
+ */
+export final class Json extends ResultBenchmark<JsonValue> {
+  benchmark(): JsonValue {
+    return new JsonPureStringParser(rapBenchmarkMinified).parse();
+  }
+
+  verifyResult(result: JsonValue): boolean {
+    if (!result.isObject()) {
+      return false;
+    }
+    let head = result.asObject().get('head');
+    if (head == null || !head.isObject()) {
+      return false;
+    }
+    let operations = result.asObject().get('operations');
+    if (operations == null || !operations.isArray()) {
+      return false;
+    }
+    return operations.asArray().size() == 156;
+  }
+}
+
+let BACKSPACE = String.fromCodePoint(8);
+let FORM_FEED = String.fromCodePoint(12);
+
+final class JsonPureStringParser {
+  #input: String;
+  /** Where `#current` starts in the input, or the input's end. */
+  var #index: StringIndex;
+  /** Where the character after `#current` starts. */
+  var #nextIndex: StringIndex;
+  var #line = 1;
+  var #column = 0;
+  /** The character at `#index`, or `null` at the end of the input. */
+  var #current: String? = null;
+  var #captureBuffer = '';
+  var #captureStart: StringIndex;
+
+  new(string: String)
+    : #input = string,
+      #index = string.startIndex,
+      #nextIndex = string.startIndex,
+      #captureStart = string.startIndex;
+
+  parse(): JsonValue {
+    this.#read();
+    this.#skipWhiteSpace();
+    let result = this.#readValue();
+    this.#skipWhiteSpace();
+    if (!this.#isEndOfText()) {
+      throw this.#error('Unexpected character');
+    }
+    return result;
+  }
+
+  #readValue(): JsonValue {
+    return match (this.#current) {
+      case 'n': this.#readNull()
+      case 't': this.#readTrue()
+      case 'f': this.#readFalse()
+      case '"': this.#readString()
+      case '[': this.#readArray()
+      case '{': this.#readObject()
+      case '-' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9': this.#readNumber()
+      case _: throw this.#expected('value')
+    };
+  }
+
+  #readArray(): JsonArray {
+    this.#read();
+    let array = new JsonArray();
+    this.#skipWhiteSpace();
+    if (this.#readChar(']')) {
+      return array;
+    }
+    while (true) {
+      this.#skipWhiteSpace();
+      array.add(this.#readValue());
+      this.#skipWhiteSpace();
+      if (!this.#readChar(',')) {
+        break;
+      }
+    }
+    if (!this.#readChar(']')) {
+      throw this.#expected("',' or ']'");
+    }
+    return array;
+  }
+
+  #readObject(): JsonObject {
+    this.#read();
+    let object = new JsonObject();
+    this.#skipWhiteSpace();
+    if (this.#readChar('}')) {
+      return object;
+    }
+    while (true) {
+      this.#skipWhiteSpace();
+      let name = this.#readName();
+      this.#skipWhiteSpace();
+      if (!this.#readChar(':')) {
+        throw this.#expected("':'");
+      }
+      this.#skipWhiteSpace();
+      object.add(name, this.#readValue());
+      this.#skipWhiteSpace();
+      if (!this.#readChar(',')) {
+        break;
+      }
+    }
+    if (!this.#readChar('}')) {
+      throw this.#expected("',' or '}'");
+    }
+    return object;
+  }
+
+  #readName(): String {
+    if (this.#current != '"') {
+      throw this.#expected('name');
+    }
+    return this.#readStringInternal();
+  }
+
+  #readNull(): JsonValue {
+    this.#read();
+    this.#readRequiredChar('u');
+    this.#readRequiredChar('l');
+    this.#readRequiredChar('l');
+    return JsonLiteral.NULL;
+  }
+
+  #readTrue(): JsonValue {
+    this.#read();
+    this.#readRequiredChar('r');
+    this.#readRequiredChar('u');
+    this.#readRequiredChar('e');
+    return JsonLiteral.TRUE;
+  }
+
+  #readFalse(): JsonValue {
+    this.#read();
+    this.#readRequiredChar('a');
+    this.#readRequiredChar('l');
+    this.#readRequiredChar('s');
+    this.#readRequiredChar('e');
+    return JsonLiteral.FALSE;
+  }
+
+  #readRequiredChar(ch: String): void {
+    if (!this.#readChar(ch)) {
+      throw this.#expected(`'${ch}'`);
+    }
+  }
+
+  #readString(): JsonValue {
+    return new JsonString(this.#readStringInternal());
+  }
+
+  #readStringInternal(): String {
+    this.#read();
+    this.#startCapture();
+    while (this.#current != '"') {
+      if (this.#current == '\\') {
+        this.#pauseCapture();
+        this.#readEscape();
+        this.#startCapture();
+      } else {
+        this.#read();
+      }
+    }
+    let string = this.#endCapture();
+    this.#read();
+    return string;
+  }
+
+  #readEscape(): void {
+    this.#read();
+    this.#captureBuffer += match (this.#current) {
+      case '"': '"'
+      case '/': '/'
+      case '\\': '\\'
+      case 'b': BACKSPACE
+      case 'f': FORM_FEED
+      case 'n': '\n'
+      case 'r': '\r'
+      case 't': '\t'
+      case _: throw this.#expected('valid escape sequence')
+    };
+    this.#read();
+  }
+
+  #readNumber(): JsonValue {
+    this.#startCapture();
+    this.#readChar('-');
+    let firstDigit = this.#current;
+    if (!this.#readDigit()) {
+      throw this.#expected('digit');
+    }
+    if (firstDigit != '0') {
+      while (this.#readDigit()) {}
+    }
+    this.#readFraction();
+    this.#readExponent();
+    return new JsonNumber(this.#endCapture());
+  }
+
+  #readFraction(): boolean {
+    if (!this.#readChar('.')) {
+      return false;
+    }
+    if (!this.#readDigit()) {
+      throw this.#expected('digit');
+    }
+    while (this.#readDigit()) {}
+    return true;
+  }
+
+  #readExponent(): boolean {
+    if (!this.#readChar('e') && !this.#readChar('E')) {
+      return false;
+    }
+    if (!this.#readChar('+')) {
+      this.#readChar('-');
+    }
+    if (!this.#readDigit()) {
+      throw this.#expected('digit');
+    }
+    while (this.#readDigit()) {}
+    return true;
+  }
+
+  #readChar(ch: String): boolean {
+    if (this.#current != ch) {
+      return false;
+    }
+    this.#read();
+    return true;
+  }
+
+  #readDigit(): boolean {
+    if (!this.#isDigit()) {
+      return false;
+    }
+    this.#read();
+    return true;
+  }
+
+  #skipWhiteSpace(): void {
+    while (this.#isWhiteSpace()) {
+      this.#read();
+    }
+  }
+
+  #read(): void {
+    if (this.#current == '\n') {
+      this.#line += 1;
+      this.#column = 0;
+    }
+    this.#index = this.#nextIndex;
+    if (this.#index != this.#input.endIndex) {
+      this.#nextIndex = this.#input.indexAfter(this.#index);
+      this.#current = this.#input[this.#index..this.#nextIndex];
+    } else {
+      this.#current = null;
+    }
+  }
+
+  #startCapture(): void {
+    this.#captureStart = this.#index;
+  }
+
+  #pauseCapture(): void {
+    this.#captureBuffer += this.#input[this.#captureStart..this.#index];
+  }
+
+  #endCapture(): String {
+    if (this.#captureBuffer == '') {
+      return this.#input[this.#captureStart..this.#index];
+    }
+    let captured = this.#captureBuffer + this.#input[this.#captureStart..this.#index];
+    this.#captureBuffer = '';
+    return captured;
+  }
+
+  #expected(expected: String): ParseException {
+    if (this.#isEndOfText()) {
+      return this.#error('Unexpected end of input');
+    }
+    return this.#error(`Expected ${expected}`);
+  }
+
+  #error(message: String): ParseException {
+    return new ParseException(message, this.#index as i32, this.#line, this.#column - 1);
+  }
+
+  #isWhiteSpace(): boolean {
+    let current = this.#current;
+    return current == ' ' || current == '\t' || current == '\n' || current == '\r';
+  }
+
+  #isDigit(): boolean {
+    let current = this.#current;
+    return (
+      current == '0' ||
+      current == '1' ||
+      current == '2' ||
+      current == '3' ||
+      current == '4' ||
+      current == '5' ||
+      current == '6' ||
+      current == '7' ||
+      current == '8' ||
+      current == '9'
+    );
+  }
+
+  #isEndOfText(): boolean {
+    return this.#current == null;
+  }
+}
+
+/** An exception to indicate that an input does not qualify as valid JSON. */
+class ParseException extends Error {
+  /** The index of the character at which the error occurred. */
+  offset: i32;
+  /** The number of the line in which the error occurred. The first line counts as 1. */
+  line: i32;
+  /** The index of the character at which the error occurred, relative to the line. */
+  column: i32;
+
+  new(message: String, this.offset, this.line, this.column)
+    : super(`${message} at ${line}:${column}`);
+}
+
+abstract class JsonValue {
+  isObject(): boolean {
+    return false;
+  }
+
+  isArray(): boolean {
+    return false;
+  }
+
+  isNumber(): boolean {
+    return false;
+  }
+
+  isString(): boolean {
+    return false;
+  }
+
+  isBoolean(): boolean {
+    return false;
+  }
+
+  isTrue(): boolean {
+    return false;
+  }
+
+  isFalse(): boolean {
+    return false;
+  }
+
+  isNull(): boolean {
+    return false;
+  }
+
+  asObject(): JsonObject {
+    throw new Error('Not an object');
+  }
+
+  asArray(): JsonArray {
+    throw new Error('Not an array');
+  }
+}
+
+final class JsonArray extends JsonValue {
+  #values = new Vector<JsonValue>();
+
+  add(value: JsonValue): JsonArray {
+    this.#values.append(value);
+    return this;
+  }
+
+  size(): i32 {
+    return this.#values.size();
+  }
+
+  get(index: i32): JsonValue? {
+    return this.#values.at(index);
+  }
+
+  isArray(): boolean {
+    return true;
+  }
+
+  asArray(): JsonArray {
+    return this;
+  }
+}
+
+final class JsonLiteral extends JsonValue {
+  static NULL: JsonValue = new JsonLiteral('null');
+  static TRUE: JsonValue = new JsonLiteral('true');
+  static FALSE: JsonValue = new JsonLiteral('false');
+
+  #value: String;
+  #isNull: boolean;
+  #isTrue: boolean;
+  #isFalse: boolean;
+
+  new(value: String)
+    : #value = value,
+      #isNull = value == 'null',
+      #isTrue = value == 'true',
+      #isFalse = value == 'false',
+      super();
+
+  toString(): String {
+    return this.#value;
+  }
+
+  isNull(): boolean {
+    return this.#isNull;
+  }
+
+  isTrue(): boolean {
+    return this.#isTrue;
+  }
+
+  isFalse(): boolean {
+    return this.#isFalse;
+  }
+
+  isBoolean(): boolean {
+    return this.#isTrue || this.#isFalse;
+  }
+}
+
+final class JsonNumber extends JsonValue {
+  #string: String;
+
+  new(this.#string) : super();
+
+  toString(): String {
+    return this.#string;
+  }
+
+  isNumber(): boolean {
+    return true;
+  }
+}
+
+final class JsonObject extends JsonValue {
+  #names = new Vector<String>();
+  #values = new Vector<JsonValue>();
+  #table = new HashIndexTable();
+
+  add(name: String, value: JsonValue): JsonObject {
+    this.#table.add(name, this.#names.size());
+    this.#names.append(name);
+    this.#values.append(value);
+    return this;
+  }
+
+  get(name: String): JsonValue? {
+    let index = this.#indexOf(name);
+    return if (index == -1) null else this.#values.at(index);
+  }
+
+  size(): i32 {
+    return this.#names.size();
+  }
+
+  isEmpty(): boolean {
+    return this.#names.isEmpty();
+  }
+
+  isObject(): boolean {
+    return true;
+  }
+
+  asObject(): JsonObject {
+    return this;
+  }
+
+  #indexOf(name: String): i32 {
+    let index = this.#table.get(name);
+    if (index != -1 && name == this.#names.at(index)) {
+      return index;
+    }
+    throw new NotImplemented(); // Not needed for benchmark
+  }
+}
+
+final class HashIndexTable {
+  #hashTable = new FixedArray<i32>(32, 0); // must be a power of two
+
+  add(name: String, index: i32): void {
+    let slot = this.#hashSlotFor(name);
+
+    if (index < 0xff) {
+      // increment by 1, 0 stands for empty
+      this.#hashTable[slot] = (index + 1) & 0xff;
+    } else {
+      this.#hashTable[slot] = 0;
+    }
+  }
+
+  get(name: String): i32 {
+    let slot = this.#hashSlotFor(name);
+
+    // subtract 1, 0 stands for empty
+    return (this.#hashTable[slot] & 0xff) - 1;
+  }
+
+  #stringHash(s: String): i32 {
+    // this is not a proper hash, but sufficient for the benchmark,
+    // and very portable!
+    return s.utf8.length * 1402589;
+  }
+
+  #hashSlotFor(element: String): i32 {
+    return this.#stringHash(element) & (this.#hashTable.length - 1);
+  }
+}
+
+final class JsonString extends JsonValue {
+  #string: String;
+
+  new(this.#string) : super();
+
+  isString(): boolean {
+    return true;
+  }
+}

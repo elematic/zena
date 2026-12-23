@@ -1,0 +1,919 @@
+// Copyright (c) 2001-2010, Purdue University. All rights reserved.
+// Copyright (C) 2015 Apple Inc. All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of the Purdue University nor the
+//    names of its contributors may be used to endorse or promote products
+//    derived from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+// ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+// WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY
+// DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+// (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+// LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+// ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+// SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+import {WithDefault, defaultValue} from 'zena:core';
+import {cos, sin, sqrt} from 'zena:math';
+
+import {Benchmark} from './benchmark.zena';
+import {Vector} from './som.zena';
+
+let MIN_X = 0.0;
+let MIN_Y = 0.0;
+let MAX_X = 1000.0;
+let MAX_Y = 1000.0;
+let MIN_Z = 0.0;
+let MAX_Z = 10.0;
+let PROXIMITY_RADIUS = 1.0;
+let GOOD_VOXEL_SIZE = PROXIMITY_RADIUS * 2.0;
+
+interface Comparable<T> {
+  compareTo(other: T): i32;
+}
+
+final class Vector2D implements Comparable<Vector2D> {
+  x: f64;
+  y: f64;
+
+  new(this.x, this.y);
+
+  plus(other: Vector2D): Vector2D {
+    return new Vector2D(this.x + other.x, this.y + other.y);
+  }
+
+  minus(other: Vector2D): Vector2D {
+    return new Vector2D(this.x - other.x, this.y - other.y);
+  }
+
+  compareTo(other: Vector2D): i32 {
+    let result = compareNumbers(this.x, other.x);
+    if (result != 0) {
+      return result;
+    }
+    return compareNumbers(this.y, other.y);
+  }
+}
+
+function compareNumbers(a: f64, b: f64): i32 {
+  if (a == b) {
+    return 0;
+  }
+  if (a < b) {
+    return -1;
+  }
+  if (a > b) {
+    return 1;
+  }
+
+  // We say that NaN is smaller than non-NaN.
+  if (a == a) {
+    return 1;
+  }
+  return -1;
+}
+
+final class Vector3D {
+  x: f64;
+  y: f64;
+  z: f64;
+
+  new(this.x, this.y, this.z);
+
+  plus(other: Vector3D): Vector3D {
+    return new Vector3D(this.x + other.x, this.y + other.y, this.z + other.z);
+  }
+
+  minus(other: Vector3D): Vector3D {
+    return new Vector3D(this.x - other.x, this.y - other.y, this.z - other.z);
+  }
+
+  dot(other: Vector3D): f64 {
+    return this.x * other.x + this.y * other.y + this.z * other.z;
+  }
+
+  squaredMagnitude(): f64 {
+    return this.dot(this);
+  }
+
+  magnitude(): f64 {
+    return sqrt(this.squaredMagnitude());
+  }
+
+  times(amount: f64): Vector3D {
+    return new Vector3D(this.x * amount, this.y * amount, this.z * amount);
+  }
+}
+
+enum Color {
+  Red,
+  Black,
+}
+
+final class Node<K, V> {
+  key: K;
+  var value: V;
+  var left: Node<K, V>? = null;
+  var right: Node<K, V>? = null;
+  var parent: Node<K, V>? = null;
+  var color = Color.Red;
+
+  new(this.key, this.value);
+
+  treeMinimum(): Node<K, V> {
+    var current = this;
+    var left = current.left;
+    while (left != null) {
+      current = left;
+      left = current.left;
+    }
+    return current;
+  }
+
+  successor(): Node<K, V>? {
+    var x = this;
+    let right = x.right;
+    if (right != null) {
+      return right.treeMinimum();
+    }
+    var y = x.parent;
+    while (y != null && x === y.right) {
+      x = y;
+      y = y.parent;
+    }
+    return y;
+  }
+}
+
+final class Entry<K, V> {
+  key: K;
+  value: V;
+
+  new(this.key, this.value);
+}
+
+final class InsertResult<K, V> {
+  isNewEntry: boolean;
+  newNode: Node<K, V>?;
+  oldValue: WithDefault<V>;
+
+  new(this.isNewEntry, this.newNode, this.oldValue);
+}
+
+/**
+ * `put`, `remove` and `get` return the value a key had, and where Java's
+ * version returns `null` for a key without one, they return the empty
+ * `WithDefault<V>`: `null` for a reference type, `false` for a `boolean`.
+ */
+final class RedBlackTree<K extends Comparable<K>, V> {
+  var #root: Node<K, V>? = null;
+
+  put(key: K, value: V): WithDefault<V> {
+    let insertionResult = this.#treeInsert(key, value);
+    if (!insertionResult.isNewEntry) {
+      return insertionResult.oldValue;
+    }
+
+    var x = insertionResult.newNode as Node<K, V>;
+
+    while (x !== this.#root && (x.parent as Node<K, V>).color == Color.Red) {
+      let parent = x.parent as Node<K, V>;
+      let grandparent = parent.parent as Node<K, V>;
+      if (parent === grandparent.left) {
+        let y = grandparent.right;
+        if (y != null && y.color == Color.Red) {
+          // Case 1
+          parent.color = Color.Black;
+          y.color = Color.Black;
+          grandparent.color = Color.Red;
+          x = grandparent;
+        } else {
+          if (x === parent.right) {
+            // Case 2
+            x = parent;
+            this.#leftRotate(x);
+          }
+          // Case 3
+          let newParent = x.parent as Node<K, V>;
+          let newGrandparent = newParent.parent as Node<K, V>;
+          newParent.color = Color.Black;
+          newGrandparent.color = Color.Red;
+          this.#rightRotate(newGrandparent);
+        }
+      } else {
+        // Same as "then" clause with "right" and "left" exchanged.
+        let y = grandparent.left;
+        if (y != null && y.color == Color.Red) {
+          // Case 1
+          parent.color = Color.Black;
+          y.color = Color.Black;
+          grandparent.color = Color.Red;
+          x = grandparent;
+        } else {
+          if (x === parent.left) {
+            // Case 2
+            x = parent;
+            this.#rightRotate(x);
+          }
+          // Case 3
+          let newParent = x.parent as Node<K, V>;
+          let newGrandparent = newParent.parent as Node<K, V>;
+          newParent.color = Color.Black;
+          newGrandparent.color = Color.Red;
+          this.#leftRotate(newGrandparent);
+        }
+      }
+    }
+
+    (this.#root as Node<K, V>).color = Color.Black;
+    return defaultValue<V>();
+  }
+
+  remove(key: K): WithDefault<V> {
+    let z = this.#findNode(key);
+    if (z == null) {
+      return defaultValue<V>();
+    }
+
+    // Y is the node to be unlinked from the tree.
+    let y = if (z.left == null || z.right == null) z else (z.successor() as Node<K, V>);
+
+    // Y is guaranteed to be non-null at this point.
+    let x = y.left ?? y.right;
+
+    // X is the child of y which might potentially replace y in the tree. X might be null at
+    // this point.
+    let yParent = y.parent;
+    if (x != null) {
+      x.parent = yParent;
+    }
+    let xParent = yParent;
+
+    if (yParent == null) {
+      this.#root = x;
+    } else if (y === yParent.left) {
+      yParent.left = x;
+    } else {
+      yParent.right = x;
+    }
+
+    if (y !== z) {
+      if (y.color == Color.Black) {
+        this.#removeFixup(x, xParent);
+      }
+
+      y.parent = z.parent;
+      y.color = z.color;
+      y.left = z.left;
+      y.right = z.right;
+
+      let zLeft = z.left;
+      if (zLeft != null) {
+        zLeft.parent = y;
+      }
+      let zRight = z.right;
+      if (zRight != null) {
+        zRight.parent = y;
+      }
+      let zParent = z.parent;
+      if (zParent != null) {
+        if (zParent.left === z) {
+          zParent.left = y;
+        } else {
+          zParent.right = y;
+        }
+      } else {
+        this.#root = y;
+      }
+    } else if (y.color == Color.Black) {
+      this.#removeFixup(x, xParent);
+    }
+
+    return z.value;
+  }
+
+  get(key: K): WithDefault<V> {
+    let node = this.#findNode(key);
+    if (node == null) {
+      return defaultValue<V>();
+    }
+    return node.value;
+  }
+
+  forEach(fn: (entry: Entry<K, V>) => void): void {
+    let root = this.#root;
+    if (root == null) {
+      return;
+    }
+    var current: Node<K, V>? = root.treeMinimum();
+    while (current != null) {
+      fn(new Entry<K, V>(current.key, current.value));
+      current = current.successor();
+    }
+  }
+
+  #findNode(key: K): Node<K, V>? {
+    var current = this.#root;
+    while (current != null) {
+      let comparisonResult = key.compareTo(current.key);
+      if (comparisonResult == 0) {
+        return current;
+      }
+      if (comparisonResult < 0) {
+        current = current.left;
+      } else {
+        current = current.right;
+      }
+    }
+    return null;
+  }
+
+  #treeInsert(key: K, value: V): InsertResult<K, V> {
+    var y: Node<K, V>? = null;
+    var x = this.#root;
+
+    while (x != null) {
+      y = x;
+      let comparisonResult = key.compareTo(x.key);
+      if (comparisonResult < 0) {
+        x = x.left;
+      } else if (comparisonResult > 0) {
+        x = x.right;
+      } else {
+        let oldValue = x.value;
+        x.value = value;
+        return new InsertResult<K, V>(false, null, oldValue);
+      }
+    }
+
+    let z = new Node<K, V>(key, value);
+    z.parent = y;
+    if (y == null) {
+      this.#root = z;
+    } else if (key.compareTo(y.key) < 0) {
+      y.left = z;
+    } else {
+      y.right = z;
+    }
+    return new InsertResult<K, V>(true, z, defaultValue<V>());
+  }
+
+  #leftRotate(x: Node<K, V>): Node<K, V> {
+    let y = x.right as Node<K, V>;
+
+    // Turn y's left subtree into x's right subtree.
+    let yLeft = y.left;
+    x.right = yLeft;
+    if (yLeft != null) {
+      yLeft.parent = x;
+    }
+
+    // Link x's parent to y.
+    let xParent = x.parent;
+    y.parent = xParent;
+    if (xParent == null) {
+      this.#root = y;
+    } else if (x === xParent.left) {
+      xParent.left = y;
+    } else {
+      xParent.right = y;
+    }
+
+    // Put x on y's left.
+    y.left = x;
+    x.parent = y;
+
+    return y;
+  }
+
+  #rightRotate(y: Node<K, V>): Node<K, V> {
+    let x = y.left as Node<K, V>;
+
+    // Turn x's right subtree into y's left subtree.
+    let xRight = x.right;
+    y.left = xRight;
+    if (xRight != null) {
+      xRight.parent = y;
+    }
+
+    // Link y's parent to x;
+    let yParent = y.parent;
+    x.parent = yParent;
+    if (yParent == null) {
+      this.#root = x;
+    } else if (y === yParent.left) {
+      yParent.left = x;
+    } else {
+      yParent.right = x;
+    }
+
+    x.right = y;
+    y.parent = x;
+
+    return x;
+  }
+
+  #removeFixup(node: Node<K, V>?, nodeParent: Node<K, V>?): void {
+    var x = node;
+    var xParent = nodeParent;
+    while (x !== this.#root && (x == null || x.color == Color.Black)) {
+      let parent = xParent as Node<K, V>;
+      if (x === parent.left) {
+        // Note: the text points out that w cannot be null. The reason is not obvious from
+        // simply looking at the code; it comes about from the properties of the red-black
+        // tree.
+        var w = parent.right as Node<K, V>;
+        if (w.color == Color.Red) {
+          // Case 1
+          w.color = Color.Black;
+          parent.color = Color.Red;
+          this.#leftRotate(parent);
+          w = parent.right as Node<K, V>;
+        }
+        let wLeft = w.left;
+        let wRight = w.right;
+        if (
+          (wLeft == null || wLeft.color == Color.Black) &&
+          (wRight == null || wRight.color == Color.Black)
+        ) {
+          // Case 2
+          w.color = Color.Red;
+          x = parent;
+          xParent = parent.parent;
+        } else {
+          if (wRight == null || wRight.color == Color.Black) {
+            // Case 3
+            (wLeft as Node<K, V>).color = Color.Black;
+            w.color = Color.Red;
+            this.#rightRotate(w);
+            w = parent.right as Node<K, V>;
+          }
+          // Case 4
+          w.color = parent.color;
+          parent.color = Color.Black;
+          let farChild = w.right;
+          if (farChild != null) {
+            farChild.color = Color.Black;
+          }
+          this.#leftRotate(parent);
+          let root = this.#root as Node<K, V>;
+          x = root;
+          xParent = root.parent;
+        }
+      } else {
+        // Same as "then" clause with "right" and "left" exchanged.
+        var w = parent.left as Node<K, V>;
+        if (w.color == Color.Red) {
+          // Case 1
+          w.color = Color.Black;
+          parent.color = Color.Red;
+          this.#rightRotate(parent);
+          w = parent.left as Node<K, V>;
+        }
+        let wLeft = w.left;
+        let wRight = w.right;
+        if (
+          (wRight == null || wRight.color == Color.Black) &&
+          (wLeft == null || wLeft.color == Color.Black)
+        ) {
+          // Case 2
+          w.color = Color.Red;
+          x = parent;
+          xParent = parent.parent;
+        } else {
+          if (wLeft == null || wLeft.color == Color.Black) {
+            // Case 3
+            (wRight as Node<K, V>).color = Color.Black;
+            w.color = Color.Red;
+            this.#leftRotate(w);
+            w = parent.left as Node<K, V>;
+          }
+          // Case 4
+          w.color = parent.color;
+          parent.color = Color.Black;
+          let farChild = w.left;
+          if (farChild != null) {
+            farChild.color = Color.Black;
+          }
+          this.#rightRotate(parent);
+          let root = this.#root as Node<K, V>;
+          x = root;
+          xParent = root.parent;
+        }
+      }
+    }
+    if (x != null) {
+      x.color = Color.Black;
+    }
+  }
+}
+
+final class CallSign implements Comparable<CallSign> {
+  #value: i32;
+
+  new(this.#value);
+
+  compareTo(other: CallSign): i32 {
+    return if (this.#value == other.#value) 0 else if (this.#value < other.#value) -1 else 1;
+  }
+}
+
+final class Collision {
+  aircraftA: CallSign;
+  aircraftB: CallSign;
+  position: Vector3D;
+
+  new(this.aircraftA, this.aircraftB, this.position);
+}
+
+final class Aircraft {
+  callsign: CallSign;
+  position: Vector3D;
+
+  new(this.callsign, this.position);
+}
+
+final class Motion {
+  callsign: CallSign;
+  posOne: Vector3D;
+  posTwo: Vector3D;
+
+  new(this.callsign, this.posOne, this.posTwo);
+
+  #delta(): Vector3D {
+    return this.posTwo.minus(this.posOne);
+  }
+
+  findIntersection(other: Motion): Vector3D? {
+    let init1 = this.posOne;
+    let init2 = other.posOne;
+    let vec1 = this.#delta();
+    let vec2 = other.#delta();
+    let radius = PROXIMITY_RADIUS;
+
+    // this test is not geometrical 3-d intersection test, it takes the fact that the aircraft move
+    // into account ; so it is more like a 4d test
+    // (it assumes that both of the aircraft have a constant speed over the tested interval)
+
+    // we thus have two points, each of them moving on its line segment at constant speed ; we are
+    // looking
+    // for times when the distance between these two points is smaller than r
+
+    // vec1 is vector of aircraft 1
+    // vec2 is vector of aircraft 2
+
+    // a = (V2 - V1)^T * (V2 - V1)
+    let a = vec2.minus(vec1).squaredMagnitude();
+
+    if (a != 0.0) {
+      // we are first looking for instances of time when the planes are exactly r from each other
+      // at least one plane is moving ; if the planes are moving in parallel, they do not have
+      // constant speed
+
+      // if the planes are moving in parallel, then
+      //   if the faster starts behind the slower, we can have 2, 1, or 0 solutions
+      //   if the faster plane starts in front of the slower, we can have 0 or 1 solutions
+
+      // if the planes are not moving in parallel, then
+
+      // point P1 = I1 + vV1
+      // point P2 = I2 + vV2
+      //   - looking for v, such that dist(P1,P2) = || P1 - P2 || = r
+
+      // it follows that || P1 - P2 || = sqrt( < P1-P2, P1-P2 > )
+      //   0 = -r^2 + < P1 - P2, P1 - P2 >
+      //  from properties of dot product
+      //   0 = -r^2 + <I1-I2,I1-I2> + v * 2<I1-I2, V1-V2> + v^2 *<V1-V2,V1-V2>
+      //   so we calculate a, b, c - and solve the quadratic equation
+      //   0 = c + bv + av^2
+
+      // b = 2 * <I1-I2, V1-V2>
+      let b = 2.0 * init1.minus(init2).dot(vec1.minus(vec2));
+
+      // c = -r^2 + (I2 - I1)^T * (I2 - I1)
+      let c = -radius * radius + init2.minus(init1).squaredMagnitude();
+
+      let discr = b * b - 4.0 * a * c;
+      if (discr < 0.0) {
+        return null;
+      }
+
+      let v1 = (-b - sqrt(discr)) / (2.0 * a);
+      let v2 = (-b + sqrt(discr)) / (2.0 * a);
+
+      if (
+        v1 <= v2 &&
+        ((v1 <= 1.0 && 1.0 <= v2) || (v1 <= 0.0 && 0.0 <= v2) || (0.0 <= v1 && v2 <= 1.0))
+      ) {
+        // Pick a good "time" at which to report the collision.
+        // If the collision started before this frame, report it at the start
+        // of the frame. Otherwise report it at the moment it started.
+        let v = if (v1 <= 0.0) 0.0 else v1;
+
+        let result1 = init1.plus(vec1.times(v));
+        let result2 = init2.plus(vec2.times(v));
+
+        let result = result1.plus(result2).times(0.5);
+        if (
+          result.x >= MIN_X &&
+          result.x <= MAX_X &&
+          result.y >= MIN_Y &&
+          result.y <= MAX_Y &&
+          result.z >= MIN_Z &&
+          result.z <= MAX_Z
+        ) {
+          return result;
+        }
+      }
+
+      return null;
+    }
+
+    // the planes have the same speeds and are moving in parallel (or they are not moving at all)
+    // they  thus have the same distance all the time ; we calculate it from the initial point
+
+    // dist = || i2 - i1 || = sqrt(  ( i2 - i1 )^T * ( i2 - i1 ) )
+    let dist = init2.minus(init1).magnitude();
+    if (dist <= radius) {
+      return init1.plus(init2).times(0.5);
+    }
+
+    return null;
+  }
+}
+
+let horizontal = new Vector2D(GOOD_VOXEL_SIZE, 0.0);
+let vertical = new Vector2D(0.0, GOOD_VOXEL_SIZE);
+
+function isInVoxel(voxel: Vector2D, motion: Motion): boolean {
+  if (voxel.x > MAX_X || voxel.x < MIN_X || voxel.y > MAX_Y || voxel.y < MIN_Y) {
+    return false;
+  }
+
+  let init = motion.posOne;
+  let fin = motion.posTwo;
+
+  let v_s = GOOD_VOXEL_SIZE;
+  let r = PROXIMITY_RADIUS / 2.0;
+
+  let v_x = voxel.x;
+  let x0 = init.x;
+  let xv = fin.x - init.x;
+
+  let v_y = voxel.y;
+  let y0 = init.y;
+  let yv = fin.y - init.y;
+
+  var low_x = (v_x - r - x0) / xv;
+  var high_x = (v_x + v_s + r - x0) / xv;
+
+  if (xv < 0.0) {
+    let tmp = low_x;
+    low_x = high_x;
+    high_x = tmp;
+  }
+
+  var low_y = (v_y - r - y0) / yv;
+  var high_y = (v_y + v_s + r - y0) / yv;
+
+  if (yv < 0.0) {
+    let tmp = low_y;
+    low_y = high_y;
+    high_y = tmp;
+  }
+
+  return (
+    ((xv == 0.0 && v_x <= x0 + r && x0 - r <= v_x + v_s) /* no motion in x */ ||
+      (low_x <= 1.0 && 1.0 <= high_x) ||
+      (low_x <= 0.0 && 0.0 <= high_x) ||
+      (0.0 <= low_x && high_x <= 1.0)) &&
+    ((yv == 0.0 && v_y <= y0 + r && y0 - r <= v_y + v_s) /* no motion in y */ ||
+      (low_y <= 1.0 && 1.0 <= high_y) ||
+      (low_y <= 0.0 && 0.0 <= high_y) ||
+      (0.0 <= low_y && high_y <= 1.0)) &&
+    (xv == 0.0 ||
+      yv == 0.0 /* no motion in x or y or both */ ||
+      (low_y <= high_x && high_x <= high_y) ||
+      (low_y <= low_x && low_x <= high_y) ||
+      (low_x <= low_y && high_y <= high_x))
+  );
+}
+
+function putIntoMap(
+  voxelMap: RedBlackTree<Vector2D, Vector<Motion>>,
+  voxel: Vector2D,
+  motion: Motion,
+) {
+  let existing = voxelMap.get(voxel);
+  let array = if (existing != null) {
+    existing
+  } else {
+    let created = new Vector<Motion>();
+    voxelMap.put(voxel, created);
+    created
+  };
+  array.append(motion);
+}
+
+function recurse(
+  voxelMap: RedBlackTree<Vector2D, Vector<Motion>>,
+  seen: RedBlackTree<Vector2D, boolean>,
+  nextVoxel: Vector2D,
+  motion: Motion,
+): void {
+  if (!isInVoxel(nextVoxel, motion)) {
+    return;
+  }
+
+  if (seen.put(nextVoxel, true)) {
+    return;
+  }
+
+  putIntoMap(voxelMap, nextVoxel, motion);
+
+  recurse(voxelMap, seen, nextVoxel.minus(horizontal), motion);
+  recurse(voxelMap, seen, nextVoxel.plus(horizontal), motion);
+  recurse(voxelMap, seen, nextVoxel.minus(vertical), motion);
+  recurse(voxelMap, seen, nextVoxel.plus(vertical), motion);
+  recurse(voxelMap, seen, nextVoxel.minus(horizontal).minus(vertical), motion);
+  recurse(voxelMap, seen, nextVoxel.minus(horizontal).plus(vertical), motion);
+  recurse(voxelMap, seen, nextVoxel.plus(horizontal).minus(vertical), motion);
+  recurse(voxelMap, seen, nextVoxel.plus(horizontal).plus(vertical), motion);
+}
+
+function reduceCollisionSet(motions: Vector<Motion>) {
+  let voxelMap = new RedBlackTree<Vector2D, Vector<Motion>>();
+  motions.forEach((motion) => {
+    drawMotionOnVoxelMap(voxelMap, motion);
+  });
+
+  let result = new Vector<Vector<Motion>>();
+  voxelMap.forEach((e) => {
+    if (e.value.size() > 1) {
+      result.append(e.value);
+    }
+  });
+  return result;
+}
+
+function voxelHash(position: Vector3D) {
+  let xDiv = (position.x / GOOD_VOXEL_SIZE) as i32;
+  let yDiv = (position.y / GOOD_VOXEL_SIZE) as i32;
+
+  var x = GOOD_VOXEL_SIZE * (xDiv as f64);
+  var y = GOOD_VOXEL_SIZE * (yDiv as f64);
+
+  if (position.x < 0.0) {
+    x -= GOOD_VOXEL_SIZE;
+  }
+  if (position.y < 0.0) {
+    y -= GOOD_VOXEL_SIZE;
+  }
+
+  return new Vector2D(x, y);
+}
+
+function drawMotionOnVoxelMap(
+  voxelMap: RedBlackTree<Vector2D, Vector<Motion>>,
+  motion: Motion,
+): void {
+  let seen = new RedBlackTree<Vector2D, boolean>();
+  recurse(voxelMap, seen, voxelHash(motion.posOne), motion);
+}
+
+final class CollisionDetector {
+  #state = new RedBlackTree<CallSign, Vector3D>();
+
+  handleNewFrame(frame: Vector<Aircraft>): Vector<Collision> {
+    let motions = new Vector<Motion>();
+    let seen = new RedBlackTree<CallSign, boolean>();
+
+    frame.forEach((aircraft) => {
+      let newPosition = aircraft.position;
+      // Treat newly introduced aircraft as if they were stationary.
+      let oldPosition = this.#state.put(aircraft.callsign, aircraft.position) ?? newPosition;
+      seen.put(aircraft.callsign, true);
+
+      motions.append(new Motion(aircraft.callsign, oldPosition, newPosition));
+    });
+
+    // Remove aircraft that are no longer present.
+    let toRemove = new Vector<CallSign>();
+    this.#state.forEach((e) => {
+      if (!seen.get(e.key)) {
+        toRemove.append(e.key);
+      }
+    });
+
+    toRemove.forEach((e) => {
+      this.#state.remove(e);
+    });
+
+    let allReduced = reduceCollisionSet(motions);
+    let collisions = new Vector<Collision>();
+    allReduced.forEach((reduced) => {
+      for (var i = 0; i < reduced.size(); i += 1) {
+        let motion1 = reduced.at(i) as Motion;
+        for (var j = i + 1; j < reduced.size(); j += 1) {
+          let motion2 = reduced.at(j) as Motion;
+          let collision = motion1.findIntersection(motion2);
+          if (collision != null) {
+            collisions.append(new Collision(motion1.callsign, motion2.callsign, collision));
+          }
+        }
+      }
+    });
+
+    return collisions;
+  }
+}
+
+final class Simulator {
+  #aircraft = new Vector<CallSign>();
+
+  new(numAircraft: i32) {
+    for (let i in 0..numAircraft) {
+      this.#aircraft.append(new CallSign(i));
+    }
+  }
+
+  simulate(time: f64): Vector<Aircraft> {
+    let frame = new Vector<Aircraft>();
+    for (var i = 0; i < this.#aircraft.size(); i += 2) {
+      frame.append(
+        new Aircraft(
+          this.#aircraft.at(i) as CallSign,
+          new Vector3D(time, cos(time) * 2.0 + ((i * 3) as f64), 10.0),
+        ),
+      );
+      frame.append(
+        new Aircraft(
+          this.#aircraft.at(i + 1) as CallSign,
+          new Vector3D(time, sin(time) * 2.0 + ((i * 3) as f64), 10.0),
+        ),
+      );
+    }
+    return frame;
+  }
+}
+
+export final class CD extends Benchmark {
+  #benchmark(numAircrafts: i32): i32 {
+    let numFrames = 200;
+
+    let simulator = new Simulator(numAircrafts);
+    let detector = new CollisionDetector();
+
+    var actualCollisions = 0;
+
+    for (let i in 0..numFrames) {
+      let time = (i as f64) / 10.0;
+      let collisions = detector.handleNewFrame(simulator.simulate(time));
+      actualCollisions += collisions.size();
+    }
+
+    return actualCollisions;
+  }
+
+  innerBenchmarkLoop(innerIterations: i32): boolean {
+    return this.verifyResult(this.#benchmark(innerIterations), innerIterations);
+  }
+
+  verifyResult(actualCollisions: i32, numAircrafts: i32): boolean {
+    if (numAircrafts == 1000) {
+      return actualCollisions == 14484;
+    }
+    if (numAircrafts == 500) {
+      return actualCollisions == 14484;
+    }
+    if (numAircrafts == 250) {
+      return actualCollisions == 10830;
+    }
+    if (numAircrafts == 200) {
+      return actualCollisions == 8655;
+    }
+    if (numAircrafts == 100) {
+      return actualCollisions == 4305;
+    }
+    if (numAircrafts == 10) {
+      return actualCollisions == 390;
+    }
+    if (numAircrafts == 2) {
+      return actualCollisions == 42;
+    }
+
+    console.log(`No verification result for ${numAircrafts} found`);
+    console.log(`Result is: ${actualCollisions}`);
+    return false;
+  }
+}
