@@ -24,7 +24,7 @@ import {
   ValTypeI64, ValTypeNullRef, ValTypeRef, ValTypeRefExtern, ValTypeRefNull, ValTypeV128,
   isExternValType, isRefValType, refTargetOf, valTypeEquals,
 } from '../wasm.zena';
-import { WasmStruct } from '../wasm-module.zena';
+import { WasmStruct, asWasmStruct } from '../wasm-module.zena';
 import {
   InlineLayout, boxedTupleUnionLayout, eraseTypeParameters, getNonNullableType,
   inlineLayoutOf, isTupleOrTupleUnion, typeToValTypeWithSub,
@@ -1315,7 +1315,13 @@ function castValue(cx: LoweringContext, expr: AsExpression, value: i32, dstVt: V
     // class: interface-to-interface is a re-pack, not a cast.
     if (dstSemOpt != null && baseType(dstSemOpt) is ClassType) {
       let srcSemOpt = cx.substitutedNodeType(expr.expression);
-      if (srcSemOpt != null) {
+      let dstStruct = asWasmStruct(dstVt);
+      if (dstStruct != null && cx.looksForPair(srcSemOpt, dstSemOpt, true)) {
+        // A union such as `Marker | String` holds a string in one run
+        // and a fat pointer in another: the look is made where the
+        // program runs.
+        operand = cx.instanceForClass(value, dstStruct);
+      } else if (srcSemOpt != null) {
         operand = cx.unwrapFatPointer(baseType(srcSemOpt), value);
       }
     }

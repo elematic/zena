@@ -320,6 +320,16 @@ when the program runs. `noteEqualityUse` records that such a compare is
 reached (`WasmModule.identityOpenSite`), and `#layoutFatPointerBase`
 then makes the base, tested interfaces or not.
 
+A test for a class is a third user. `value is Note`, `value as Note` or
+a pattern that names `Note`, on a value of a type such as
+`Marker | String`, looks for the instance behind a fat pointer when one
+can hold a `Note` (`classCanBeHeldIn` in `type-mapping.zena`).
+`#noteTypeTest` records that such a test is reached
+(`WasmModule.classTestOpenSite`). Lowering asks `classCanBeHeldIn` of
+the same two types (`LoweringContext.looksForPair`), and fails the
+compile when it needs the base and reachability did not make it, so a
+new kind of test for a class has to be counted here too.
+
 ## A Refinement's Condition Is Reached From Its Casts
 
 `n as Positive` and `n is Positive` run the `where` condition of

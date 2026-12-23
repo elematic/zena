@@ -3113,8 +3113,9 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
   /**
    * Makes `FatPtrBase` the supertype of every interface fat pointer
    * struct, so that one cast unwraps a fat pointer of any interface:
-   * for an interface test (#layoutTypeTests) and for a `===` whose
-   * operand can hold one (`WasmModule.identityOpenSite`). A program
+   * for an interface test (#layoutTypeTests), and for a `===` or a test
+   * for a class whose operand can hold one
+   * (`WasmModule.identityOpenSite`, `classTestOpenSite`). A program
    * with no interface has no fat pointer to unwrap, and gets no base.
    */
   #layoutFatPointerBase(): void {
@@ -3164,9 +3165,10 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
   #layoutTypeTests(): void {
     let wasm = this.wasm;
     if (wasm.typeTestSlotInterfaces.length == 0) {
-      // No interface is tested. A `===` with an operand that can hold
-      // a fat pointer of any interface still unwraps it.
-      if (wasm.identityOpenSite) {
+      // No interface is tested. A `===` or a test for a class with an
+      // operand that can hold a fat pointer of any interface still
+      // unwraps it.
+      if (wasm.identityOpenSite || wasm.classTestOpenSite) {
         this.#layoutFatPointerBase();
       }
       return;
@@ -3177,7 +3179,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     // A chained test on an operand that can hold a fat pointer of any
     // interface unwraps it through `FatPtrBase` on its miss path, so
     // the base exists whenever such an operand does, slots or not.
-    if (wasm.typeTestOpenSite || wasm.identityOpenSite) {
+    if (wasm.typeTestOpenSite || wasm.identityOpenSite || wasm.classTestOpenSite) {
       this.#layoutFatPointerBase();
     }
 

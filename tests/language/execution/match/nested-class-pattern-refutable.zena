@@ -1,0 +1,38 @@
+// @mode: run
+// @result: 11
+// @skip: the checker takes a class pattern with a pattern for a field to cover the whole class, and reports "Unreachable case" for the next arm (#1841)
+
+// A pattern for a field that names a class matches only when the field
+// holds an instance of the class, so a `match` whose only other arm is
+// `case _` needs that arm. Each function below returns 1 when the
+// `match` takes the arm it should.
+
+final class Note {
+  length: i32;
+  new(this.length);
+}
+
+final class Box {
+  item: Note | String;
+  new(this.item);
+}
+
+/** The field holds the class the pattern names. */
+export function matches(): i32 {
+  return match (new Box(new Note(7))) {
+    case Box {item: Note {length}}: if (length == 7) 1 else 0
+    case _: 0
+  };
+}
+
+/** The field holds a string, and the pattern does not match. */
+export function falls(): i32 {
+  return match (new Box('text')) {
+    case Box {item: Note {length}}: 0
+    case _: 1
+  };
+}
+
+export function main(): i32 {
+  return matches() + 10 * falls();
+}

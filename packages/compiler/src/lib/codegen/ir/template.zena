@@ -30,7 +30,7 @@ import {
   ValType, ValTypeRef, ValTypeRefNull, ValTypeExternRef, ValTypeRefExtern, WasmType,
   isRefValType,
 } from '../wasm.zena';
-import { typeToValType, getValTypeKey } from '../type-mapping.zena';
+import { typeToValType, getValTypeKey, unionInterfaces } from '../type-mapping.zena';
 import {
   WasmModule, WasmFunction, WasmStruct, WasmArray, WasmSignature, WasmField,
   ClassCodegenInfo, isValSubtype,
@@ -49,7 +49,7 @@ import {
 import {
   ClassKey, InterfaceKey, ClassMethodKey, ClassInterfaceKey, getClassKey,
   getInterfaceKey, getTypeKeyForSpecialization, compareStrings,
-  SpecializedFunctionKey, getSpecializedName,
+  SpecializedFunctionKey, getSpecializedName, holdsAnyInterfaceValue,
 } from '../codegen-utils.zena';
 
 /**
@@ -426,7 +426,19 @@ function pinOf(wasm: WasmModule, t: Type): String {
       null
     };
     if (vt != null && isRefValType(vt as ValType)) {
-      return 'R' + getValTypeKey(vt as ValType);
+      // `Marker | String` and `Note | String` are both an `anyref`, and
+      // only the first can hold a value held as an interface. A test
+      // or cast for a class looks for one there (`unionInterfaces`),
+      // and a `===` there and in a union with an `anyref` member
+      // (`holdsAnyInterfaceValue`).
+      let pairs = if (unionInterfaces(wasm, t) != null) {
+        '+pair'
+      } else if (holdsAnyInterfaceValue(t)) {
+        '+any'
+      } else {
+        ''
+      };
+      return `R${getValTypeKey(vt)}${pairs}`;
     }
   }
   return '=' + getTypeKeyForSpecialization(t);

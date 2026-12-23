@@ -1,12 +1,18 @@
 // @mode: run
-// @result: 11111111
-// @skip: a class test on a union that holds an interface value tests the pair and not the instance (#1922)
+// @result: 111111111
 
 // A value of the type `Marker | String` is either a string or a value
 // held as the interface `Marker`, which is a pair of the instance and a
 // table of methods. A test for a class that implements `Marker` has to
 // look at the instance inside the pair. Each function below is one way
-// to write the test, and returns 1 when it answers as it should.
+// to write the test.
+//
+// Every test is asked about the same three values: a `Note` and a
+// `Count`, each held as a `Marker`, and a string. A test gets its value
+// as a parameter, from one loop over an array of the three. So nothing
+// where a test is written says which of the three its value is, and
+// two classes implement `Marker`. A compiler that follows types through
+// the program can then not answer a test before the program runs.
 
 interface Marker {}
 
@@ -20,68 +26,174 @@ final class Count implements Marker {
   new(this.count);
 }
 
-function held(): Marker | String {
+/** A `Note` of length 7 held as a `Marker`, a `Count` of 3 held as one, and a string. */
+function values() {
   let note: Marker = new Note(7);
-  return note;
+  let count: Marker = new Count(3);
+  let all = new FixedArray<Marker | String>(3, 'text');
+  all[0] = note;
+  all[1] = count;
+  return all;
 }
 
-function text(): Marker | String {
-  return 'text';
+/**
+ * 1 when `test` answers `forNote` for the first of `values()`,
+ * `forCount` for the second and `forText` for the third, and 0 when
+ * any answer is another.
+ */
+function answers(test: (value: Marker | String) => i32, forNote: i32, forCount: i32,
+    forText: i32): i32 {
+  let all = values();
+  let expected = [forNote, forCount, forText];
+  var right = 0;
+  for (let index in 0..all.length) {
+    if (test(all[index]) == expected[index]) {
+      right += 1;
+    }
+  }
+  return if (right == all.length) 1 else 0;
 }
 
-/** `is` with the class the instance has. */
-export function isClass(): i32 {
-  return if (held() is Note) 1 else 0;
-}
-
-/** `is` with another class, and with a string. */
-export function isOther(): i32 {
-  return if (held() is Count || held() is String || text() is Note) 0 else 1;
-}
-
-/** `is` with the interface. */
-export function isInterface(): i32 {
-  return if (held() is Marker && !(text() is Marker)) 1 else 0;
-}
-
-/** `is String` for the string. */
-export function isString(): i32 {
-  return if (text() is String) 1 else 0;
-}
-
-/** A pattern that names the class. */
-export function namePattern(): i32 {
-  return match (held()) {
-    case Count: 0
-    case Note: 1
-    case _: 0
-  };
-}
-
-/** A pattern that reads a field of the class. */
-export function fieldPattern(): i32 {
-  return match (held()) {
-    case Note {length}: if (length == 7) 1 else 0
-    case _: 0
-  };
-}
-
-/** A read of the value after `is` narrowed it. */
-export function narrowedRead(): i32 {
-  let value = held();
+function classByIs(value: Marker | String): i32 {
   if (value is Note) {
-    return if (value.length == 7) 1 else 0;
+    return 1;
+  }
+  if (value is Count) {
+    return 2;
   }
   return 0;
 }
 
-/** A cast to the class. */
+function kindByIs(value: Marker | String): i32 {
+  if (value is Count) {
+    return 2;
+  }
+  if (value is String) {
+    return 3;
+  }
+  if (value is Note) {
+    return 1;
+  }
+  return 0;
+}
+
+function interfaceByIs(value: Marker | String): i32 {
+  return if (value is Marker) 1 else 0;
+}
+
+function stringByIs(value: Marker | String): i32 {
+  return if (value is String) 1 else 0;
+}
+
+function kindByName(value: Marker | String): i32 {
+  return match (value) {
+    case Count: 2
+    case Note: 1
+    case String as found: if (found == 'text') 3 else 0
+    case _: 0
+  };
+}
+
+function numberByField(value: Marker | String): i32 {
+  return match (value) {
+    case Note {length}: length
+    case Count {count}: count
+    case _: 0
+  };
+}
+
+function numberByRead(value: Marker | String): i32 {
+  if (value is Note) {
+    return value.length;
+  }
+  if (value is Count) {
+    return value.count;
+  }
+  return 0;
+}
+
+function numberByLet(value: Marker | String): i32 {
+  if (let Note {length} = value) {
+    return match (value) {
+      case Count: 0
+      case Note as note: if (note.length == length) 1 else 0
+      case _: 0
+    };
+  }
+  if (let Count {count} = value) {
+    return count;
+  }
+  return 0;
+}
+
+/** `is` with each class. */
+export function isClass(): i32 {
+  return answers(classByIs, 1, 2, 0);
+}
+
+/** `is` with each class and with `String`, in another order. */
+export function isOther(): i32 {
+  return answers(kindByIs, 1, 2, 3);
+}
+
+/** `is` with the interface. */
+export function isInterface(): i32 {
+  return answers(interfaceByIs, 1, 1, 0);
+}
+
+/** `is String`. */
+export function isString(): i32 {
+  return answers(stringByIs, 0, 0, 1);
+}
+
+/** Patterns that name a class, and one that names `String` and binds it. */
+export function namePattern(): i32 {
+  return answers(kindByName, 1, 2, 3);
+}
+
+/** Patterns that read a field of the class. */
+export function fieldPattern(): i32 {
+  return answers(numberByField, 7, 3, 0);
+}
+
+/** A read of the value after `is` narrowed it. */
+export function narrowedRead(): i32 {
+  return answers(numberByRead, 7, 3, 0);
+}
+
+/**
+ * A cast to the class the value is an instance of. A cast to another
+ * class traps, so which cast runs goes by the value's place in the
+ * array.
+ */
 export function castToClass(): i32 {
-  return if ((held() as Note).length == 7) 1 else 0;
+  let all = values();
+  var right = 0;
+  for (let index in 0..all.length) {
+    let value = all[index];
+    if (index == 0 && (value as Note).length == 7) {
+      right += 1;
+    }
+    if (index == 1 && (value as Count).count == 3) {
+      right += 1;
+    }
+    if (index == 2 && (value as String) == 'text') {
+      right += 1;
+    }
+  }
+  return if (right == all.length) 1 else 0;
+}
+
+/**
+ * A `let` condition whose pattern names the class, and inside it a
+ * `match` on the same value that binds the instance.
+ */
+export function letPattern(): i32 {
+  return answers(numberByLet, 1, 3, 0);
 }
 
 export function main(): i32 {
   return isClass() + 10 * isOther() + 100 * isInterface() + 1000 * isString() +
       10000 * namePattern() + 100000 * fieldPattern() + 1000000 * narrowedRead() +
-      10000000 * castToClass();
+      10000000 * castToClass() + 100000000 * letPattern();
 }

@@ -924,6 +924,102 @@ export let tests = suite('WatGenerator', () => {
         'tail-call elimination is opt-in; nothing infers it');
   });
 
+  // A value of the type `Marker | String` can be held as an interface,
+  // which is a pair of the instance and a table of methods. A test for
+  // a class that implements `Marker` then looks for a pair, through the
+  // type every pair extends (`FatPtrBase`), and tests the instance
+  // inside. Wasmtime answers a test against that type with a call out
+  // of compiled code when the value is not a pair. So a test gets the
+  // look only where a pair can hold the class: not on a union of
+  // classes, and not for a `final` class that does not implement the
+  // union's interface. Each function returns the right answer with or
+  // without the look where none is needed, so only the number of
+  // `ref.test`s says that a test got slower. The module names a type
+  // by its index, so the tests are counted and not looked for by name.
+  test('a class test looks for an interface pair only where one can hold the class', async (ctx) => {
+    let result = await compileAndGenerateWat(`
+      interface Marker {}
+      final class Note implements Marker {
+        length: i32;
+        new(this.length);
+      }
+      final class Count {
+        count: i32;
+        new(this.count);
+      }
+      function held(): Marker | String {
+        let note: Marker = new Note(7);
+        return note;
+      }
+      function plain(): Count | String {
+        return new Count(1);
+      }
+      function mixed(): Marker | Count {
+        return new Count(1);
+      }
+      export function matchesHeld(): i32 {
+        return match (held()) {
+          case Note {length}: length
+          case _: 0
+        };
+      }
+      export function matchesPlain(): i32 {
+        return match (plain()) {
+          case Count {count}: count
+          case _: 0
+        };
+      }
+      export function matchesMixed(): i32 {
+        return match (mixed()) {
+          case Count {count}: count
+          case _: 0
+        };
+      }
+      export function testsHeld(): i32 {
+        return if (held() is Note) 1 else 0;
+      }
+      export function testsPlain(): i32 {
+        return if (plain() is Count) 1 else 0;
+      }
+      export function testsMixed(): i32 {
+        return if (mixed() is Count) 1 else 0;
+      }
+      export function castsHeld(): i32 {
+        return (held() as Note).length;
+      }
+      export function castsPlain(): i32 {
+        return (plain() as Count).count;
+      }
+      export function castsMixed(): i32 {
+        return (mixed() as Count).count;
+      }
+      export let main = (): i32 => matchesHeld() + matchesPlain() + matchesMixed() +
+          testsHeld() + testsPlain() + testsMixed() +
+          castsHeld() + castsPlain() + castsMixed();
+    `);
+    // `is`: the class, then a pair, then the class of the instance.
+    assertFunctionUsesTimes(result, '$testsHeld', 'ref.test', 3,
+        'a Marker | String can be a pair around a Note');
+    // A pattern: a pair, once ahead of the arms, then the class.
+    assertFunctionUsesTimes(result, '$matchesHeld', 'ref.test', 2,
+        'a Marker | String can be a pair around a Note');
+    // `as`: the class, then a pair. The cast is a `ref.cast`.
+    assertFunctionUsesTimes(result, '$castsHeld', 'ref.test', 2,
+        'a Marker | String can be a pair around a Note');
+    for (let name in ['$testsPlain', '$matchesPlain']) {
+      assertFunctionUsesTimes(result, name, 'ref.test', 1,
+          'a Count | String is never a pair, so nothing looks for one');
+    }
+    for (let name in ['$testsMixed', '$matchesMixed']) {
+      assertFunctionUsesTimes(result, name, 'ref.test', 1,
+          'Count is final and no Marker, so a pair never holds one');
+    }
+    for (let name in ['$castsPlain', '$castsMixed']) {
+      assertFunctionUsesTimes(result, name, 'ref.test', 0,
+          'a cast to a class that no pair holds is one ref.cast');
+    }
+  });
+
   // A `function` declaration imported across a package specifier and
   // handed to a higher-order function. The value needs a wrapper that
   // reachability registers, and the wrapper is keyed by the declaration

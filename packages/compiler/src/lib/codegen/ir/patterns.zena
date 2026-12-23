@@ -139,6 +139,12 @@ function interfacePairOf(cx: LoweringContext, value: i32): WasmStruct | null {
  * answers for the instance. A pair that is null branches to `failB`.
  */
 function instanceToTest(cx: LoweringContext, held: i32, failB: i32): i32 {
+  // A value whose type can hold a fat pointer of any interface: the
+  // `match` or the `let` condition looked for one ahead of its patterns.
+  let known = cx.patternInstanceOf(held);
+  if (known >= 0) {
+    return known;
+  }
   let st = interfacePairOf(cx, held);
   if (st == null) {
     return held;
@@ -161,8 +167,37 @@ function instanceToTest(cx: LoweringContext, held: i32, failB: i32): i32 {
  * `held` is held as an interface.
  */
 function instanceMatched(cx: LoweringContext, held: i32) {
+  let known = cx.patternInstanceOf(held);
+  if (known >= 0) {
+    return known;
+  }
   let st = interfacePairOf(cx, held);
   return if (st == null) held else cx.fatPointerInstance(st, held);
+}
+
+/**
+ * Whether `pattern` tests the value it is given, of type `subject`, for
+ * a class whose instance can be behind a fat pointer in that value
+ * (`LoweringContext.looksForPair`): it names such a class, or a pattern
+ * that it wraps or that is one of its alternatives does. A pattern for
+ * an element or a field tests another value.
+ */
+export function patternNamesHeldClass(cx: LoweringContext, pattern: Node,
+    subject: Type | null): boolean {
+  return match (pattern) {
+    case Identifier as ident:
+      ident.name != '_' && cx.func.model.templateCheckOf(pattern) == null &&
+          cx.func.model.refinementChecksOf(pattern) == null &&
+          cx.looksForPair(subject, cx.substitutedNodeType(pattern), true)
+    case ClassPattern as cp:
+      cx.looksForPair(subject, cx.substitutedNodeType(cp.name), true)
+    case AsPattern as ap: patternNamesHeldClass(cx, ap.pattern, subject)
+    case BindingPattern as bp: patternNamesHeldClass(cx, bp.pattern, subject)
+    case LogicalPattern as lp:
+      patternNamesHeldClass(cx, lp.left, subject) ||
+          patternNamesHeldClass(cx, lp.right, subject)
+    case _: false
+  };
 }
 
 /**
@@ -1119,7 +1154,7 @@ export let lowerPatternBindings = (cx: LoweringContext, pattern: Node,
         }
         // `case Note as note` on a value held as an interface: the name
         // is a `Note`, so it is bound to the instance and not to the pair.
-        if (interfacePairOf(cx, value) != null) {
+        if (interfacePairOf(cx, value) != null || cx.patternInstanceOf(value) >= 0) {
           let named = match (ap.pattern) {
             case ClassPattern as cp: cx.substitutedNodeType(cp.name)
             case Identifier as ident: cx.substitutedNodeType(ident)

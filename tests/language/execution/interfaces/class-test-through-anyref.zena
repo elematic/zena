@@ -1,0 +1,93 @@
+// @mode: run
+// @result: 111
+// @skip: a test for a class on an `anyref` does not look inside a value held as an interface (#1928)
+
+// An `anyref` can hold a value held as an interface, which is a pair of
+// the instance and a table of methods. A test for a class has to look
+// at the instance inside the pair, as it does for a value of the type
+// `Marker | String` (class-test-through-union.zena). Each function
+// below that takes a `value` is one way to write the test.
+//
+// As in that file, a test gets its value as a parameter, from a loop
+// over an array of values of different classes. So nothing where a
+// test is written says which class its value has, and a compiler that
+// follows types through the program cannot answer the test before the
+// program runs.
+
+interface Marker {}
+
+final class Note implements Marker {
+  length: i32;
+  new(this.length);
+}
+
+final class Count implements Marker {
+  count: i32;
+  new(this.count);
+}
+
+/**
+ * A `Note` of length 7 held as a `Marker`, a `Count` of 3 held as one,
+ * a string, and a `Note` of length 9 that is not held as an interface.
+ */
+function values() {
+  let note: Marker = new Note(7);
+  let count: Marker = new Count(3);
+  let all = new FixedArray<anyref>(4, 'text');
+  all[0] = note;
+  all[1] = count;
+  all[3] = new Note(9);
+  return all;
+}
+
+/**
+ * 1 when `test` answers each of `expected` for the value at the same
+ * place in `values()`, and 0 when any answer is another.
+ */
+function answers(test: (value: anyref) => i32, expected: ImmutableArray<i32>): i32 {
+  let all = values();
+  var right = 0;
+  for (let index in 0..all.length) {
+    if (test(all[index]) == expected[index]) {
+      right += 1;
+    }
+  }
+  return if (right == all.length) 1 else 0;
+}
+
+function noteByIs(value: anyref): i32 {
+  return if (value is Note) 1 else 0;
+}
+
+function numberByPattern(value: anyref): i32 {
+  return match (value) {
+    case Note {length}: length
+    case Count {count}: count
+    case _: 0
+  };
+}
+
+/** Traps when `value` is not a `Note`. */
+function lengthByCast(value: anyref) {
+  return (value as Note).length;
+}
+
+/** `is` with the class the instance has. */
+export function isClass(): i32 {
+  return answers(noteByIs, [1, 0, 0, 1]);
+}
+
+/** Patterns that read a field of the class. */
+export function fieldPattern(): i32 {
+  return answers(numberByPattern, [7, 3, 0, 9]);
+}
+
+/** A cast to the class. */
+export function castToClass(): i32 {
+  let all = values();
+  return if (lengthByCast(all[0]) == 7 && lengthByCast(all[3]) == 9) 1 else 0;
+}
+
+export function main(): i32 {
+  return isClass() + 10 * fieldPattern() + 100 * castToClass();
+}

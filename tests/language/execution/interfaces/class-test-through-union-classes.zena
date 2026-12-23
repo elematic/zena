@@ -1,0 +1,242 @@
+// @mode: run
+// @result: 111111
+
+// A test for a class on a value of a type such as `Marker | Base` looks
+// inside a value held as the interface only when an instance of the
+// class can be there (class-test-through-union.zena has the tests where
+// it always can). Each function below that takes an `item` is one way
+// to write such a test.
+//
+// As in that file, a test gets its value as a parameter, from a loop
+// over an array whose values have different classes. So nothing where
+// a test is written says which class its value has, and a compiler
+// that follows types through the program cannot answer the test before
+// the program runs.
+
+interface Marker {}
+
+interface Other {}
+
+interface Third {}
+
+/** A class that can be extended, and that does not implement `Marker`. */
+class Base {
+  value: i32;
+  new(this.value);
+}
+
+final class Tagged extends Base implements Marker {
+  new(value: i32) : super(value);
+}
+
+/** A class that no value held as a `Marker` can be. */
+final class Count {
+  count: i32;
+  new(this.count);
+}
+
+final class Note implements Marker {
+  length: i32;
+  new(this.length);
+}
+
+/**
+ * A `Tagged` of 3 held as a `Marker`, a `Base` of 4, and a `Note` of
+ * length 7 held as a `Marker`.
+ */
+function basesAndMarkers() {
+  let tagged: Marker = new Tagged(3);
+  let note: Marker = new Note(7);
+  let all = new FixedArray<Marker | Base>(3, new Base(4));
+  all[0] = tagged;
+  all[2] = note;
+  return all;
+}
+
+/**
+ * A `Note` of length 7 held as a `Marker`, a `Count` of 5, and a
+ * `Tagged` of 3 held as a `Marker`.
+ */
+function countsAndMarkers() {
+  let note: Marker = new Note(7);
+  let tagged: Marker = new Tagged(3);
+  let all = new FixedArray<Marker | Count>(3, new Count(5));
+  all[0] = note;
+  all[2] = tagged;
+  return all;
+}
+
+/**
+ * 1 when `test` answers each of `expected` for the value at the same
+ * place in `values`, and 0 when any answer is another.
+ */
+function answers<T>(values: FixedArray<T>, test: (item: T) => i32,
+    expected: ImmutableArray<i32>): i32 {
+  var right = 0;
+  for (let index in 0..values.length) {
+    if (test(values[index]) == expected[index]) {
+      right += 1;
+    }
+  }
+  return if (right == values.length) 1 else 0;
+}
+
+function valueByIs(item: Marker | Base): i32 {
+  if (item is Base) {
+    return item.value;
+  }
+  return 0;
+}
+
+function valueByPattern(item: Marker | Base): i32 {
+  return match (item) {
+    case Base {value}: value
+    case _: 0
+  };
+}
+
+/** Traps when `item` is not a `Base`. */
+function valueByCast(item: Marker | Base) {
+  return (item as Base).value;
+}
+
+function countByIs(item: Marker | Count): i32 {
+  if (item is Count) {
+    return item.count;
+  }
+  return 0;
+}
+
+function countByPattern(item: Marker | Count): i32 {
+  return match (item) {
+    case Count {count}: count
+    case _: 0
+  };
+}
+
+/** Traps when `item` is not a `Count`. */
+function countByCast(item: Marker | Count) {
+  return (item as Count).count;
+}
+
+function noteByIs(item: Marker | Count): i32 {
+  return if (item is Note) 1 else 0;
+}
+
+function lengthByPattern(item: Marker | Count): i32 {
+  return match (item) {
+    case Count: -1
+    case Note {length}: length
+    case _: 0
+  };
+}
+
+function classBeforeInterface(item: Marker | Count): i32 {
+  return match (item) {
+    case Count: 2
+    case Marker: 1
+  };
+}
+
+function classesAroundInterface(item: Marker | Count): i32 {
+  return match (item) {
+    case Note: 1
+    case Marker: 2
+    case Count: 3
+  };
+}
+
+/** A class that a subclass implements the interface for. */
+export function extendedClass(): i32 {
+  return answers(basesAndMarkers(), valueByIs, [3, 4, 0]);
+}
+
+/** The same class in a pattern and in a cast. */
+export function extendedClassPattern(): i32 {
+  let all = basesAndMarkers();
+  return if (answers(all, valueByPattern, [3, 4, 0]) == 1 && valueByCast(all[0]) == 3 &&
+      valueByCast(all[1]) == 4) 1 else 0;
+}
+
+/** A `final` class that does not implement the interface. */
+export function unrelatedClass(): i32 {
+  let all = countsAndMarkers();
+  return if (answers(all, countByIs, [0, 5, 0]) == 1 &&
+      answers(all, countByPattern, [0, 5, 0]) == 1 && countByCast(all[1]) == 5) 1 else 0;
+}
+
+/** Beside it in the same union, a class that does implement it. */
+export function relatedClass(): i32 {
+  let all = countsAndMarkers();
+  return if (answers(all, noteByIs, [1, 0, 0]) == 1 &&
+      answers(all, lengthByPattern, [7, -1, 0]) == 1) 1 else 0;
+}
+
+/** Arms that name a class beside arms that name the interface. */
+export function interfaceArms(): i32 {
+  let all = countsAndMarkers();
+  return if (answers(all, classBeforeInterface, [1, 2, 1]) == 1 &&
+      answers(all, classesAroundInterface, [1, 3, 2]) == 1) 1 else 0;
+}
+
+final class Holder<T extends anyref> {
+  item: T | String;
+  new(this.item);
+
+  /**
+   * The length of the item when it is a `Note`, whatever it is held
+   * as, -1 when it is a string, and 0 when it is anything else.
+   */
+  noteLength(): i32 {
+    return match (this.item) {
+      case Note {length}: length
+      case String: -1
+      case _: 0
+    };
+  }
+
+  /** A test that does not name `T`, in a body compiled for each `T`. */
+  isNote(value: Marker | String): i32 {
+    return if (value is Note) 1 else 0;
+  }
+}
+
+final class Plain implements Other, Third {}
+
+/**
+ * A generic class with the interface as its type argument, beside two
+ * interfaces that `Note` does not implement.
+ */
+export function genericHolder(): i32 {
+  let note: Marker = new Note(7);
+  let tagged: Marker = new Tagged(3);
+  let other: Other = new Plain();
+  let third: Third = new Plain();
+
+  let markers = new FixedArray<Holder<Marker>>(3, new Holder<Marker>('text'));
+  markers[0] = new Holder<Marker>(note);
+  markers[2] = new Holder<Marker>(tagged);
+  let others = new FixedArray<Holder<Other>>(2, new Holder<Other>('text'));
+  others[0] = new Holder<Other>(other);
+  let thirds = new FixedArray<Holder<Third>>(2, new Holder<Third>('text'));
+  thirds[0] = new Holder<Third>(third);
+
+  let values = new FixedArray<Marker | String>(3, 'text');
+  values[0] = note;
+  values[2] = tagged;
+  let byMarker = new Holder<Marker>('a');
+  let byOther = new Holder<Other>('b');
+  let byThird = new Holder<Third>('c');
+
+  return if (answers(markers, (holder) => holder.noteLength(), [7, -1, 0]) == 1 &&
+      answers(others, (holder) => holder.noteLength(), [0, -1]) == 1 &&
+      answers(thirds, (holder) => holder.noteLength(), [0, -1]) == 1 &&
+      answers(values, (value) => byMarker.isNote(value), [1, 0, 0]) == 1 &&
+      answers(values, (value) => byOther.isNote(value), [1, 0, 0]) == 1 &&
+      answers(values, (value) => byThird.isNote(value), [1, 0, 0]) == 1) 1 else 0;
+}
+
+export function main(): i32 {
+  return extendedClass() + 10 * extendedClassPattern() + 100 * unrelatedClass() +
+      1000 * relatedClass() + 10000 * genericHolder() + 100000 * interfaceArms();
+}

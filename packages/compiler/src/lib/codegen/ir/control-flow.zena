@@ -45,7 +45,7 @@ import {
 } from './lowering-context.zena';
 import {
   branchUnless, lowerPatternBindings, lowerPatternTest, maskBitTest,
-  patternBinds, patternRefutable, propTypeAdmitsNull,
+  patternBinds, patternNamesHeldClass, patternRefutable, propTypeAdmitsNull,
   recordDispatchOfValue,
 } from './patterns.zena';
 import { WellKnown, isWellKnown } from '../../well-known.zena';
@@ -107,8 +107,10 @@ export function lowerLetCondition(cx: LoweringContext, lpc: LetPatternCondition)
     let patterns = growable<Node>([pat]);
     let patternValues = growable<i32>([value]);
     let cond = cx.b.constI32(1, new ValTypeI32() as ValType);
-    return new LetCondBinds(cond, new Array<Symbol>(), new Array<i32>(),
+    let binds = new LetCondBinds(cond, new Array<Symbol>(), new Array<i32>(),
         new Array<ValType>(), patterns, patternValues);
+    binds.subjectType = cx.substitutedNodeType(lpc.init);
+    return binds;
   }
   // One value per element, a nested tuple pattern at a nested inline
   // position read leaf by leaf.
@@ -331,10 +333,18 @@ export function applyLetBinds(cx: LoweringContext, binds: LetCondBinds, failB: i
   }
   for (var i = 0; i < binds.patterns.length; i += 1) {
     let value = cx.stripNonNull(binds.patternValues[i]);
+    // A value of a type such as `Marker | String` can be held as an
+    // interface, and a pattern that names a class tests the instance.
+    let openSubject = cx.holdsUnionPair(binds.subjectType) &&
+        cx.openPatternSubject(value,
+            patternNamesHeldClass(cx, binds.patterns[i], binds.subjectType));
     if (patternRefutable(cx, binds.patterns[i])) {
       lowerPatternTest(cx, binds.patterns[i], value, failB);
     }
     lowerPatternBindings(cx, binds.patterns[i], value);
+    if (openSubject) {
+      cx.closePatternSubject(value);
+    }
   }
 }
 
@@ -745,6 +755,19 @@ export function lowerMatch(cx: LoweringContext, expr: MatchExpression): i32 {
     null
   };
   let disc = if (lanes == null) lowerExpr(cx, expr.discriminant, null) else -1;
+  // A discriminant of a type such as `Marker | String` can hold a value
+  // held as an interface, and an arm that names a class tests the
+  // instance behind it.
+  var openSubject = false;
+  if (lanes == null && cx.reachable && cx.holdsUnionPair(discType)) {
+    var namesHeldClass = false;
+    for (let mc in expr.cases) {
+      if (patternNamesHeldClass(cx, mc.pattern, discType)) {
+        namesHeldClass = true;
+      }
+    }
+    openSubject = cx.openPatternSubject(disc, namesHeldClass);
+  }
 
   let mergeSyms = new Array<SymbolId>();
   for (let mc in expr.cases) {
@@ -847,6 +870,9 @@ export function lowerMatch(cx: LoweringContext, expr: MatchExpression): i32 {
       cx.reachable = true;
     }
     i += 1;
+  }
+  if (openSubject) {
+    cx.closePatternSubject(disc);
   }
 
   if (!exhausted) {

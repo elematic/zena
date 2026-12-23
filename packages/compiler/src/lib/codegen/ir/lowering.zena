@@ -9116,10 +9116,17 @@ export final class FunctionLowerer {
     // already do. Only when the target is a class: interface-to-
     // interface is a question about vtables, not representation, and
     // `ref.test` cannot answer it either way.
-    let tested = if (targetBase is ClassType) {
-      this.#cx().unwrapFatPointer(sourceBase, value)
-    } else {
+    // A union such as `Marker | String` holds a string in one run and a
+    // fat pointer in another, so there the look is made where the
+    // program runs.
+    let targetStruct = asWasmStruct(targetVt);
+    let tested = if (!(targetBase is ClassType)) {
       value
+    } else if (targetStruct != null &&
+        this.#cx().looksForPair(sourceBase, targetBase, true)) {
+      this.#cx().instanceForClass(value, targetStruct)
+    } else {
+      this.#cx().unwrapFatPointer(sourceBase, value)
     };
     // Streaming emits a plain (non-null) ref.test either way.
     return this.b.emit(IrOp.ref_test, new ValTypeI32(), tested,
@@ -9473,7 +9480,16 @@ export final class FunctionLowerer {
     // casts qualify — any other mismatch stays a loud bail.
     if ((wantVt is ValTypeRef || wantVt is ValTypeRefNull) &&
         isRefValType(haveVt) && isValSubtype(wantVt, haveVt)) {
-      return this.b.emit(IrOp.ref_cast, wantVt, value,
+      // A binding of a type such as `Marker | String`, narrowed to a
+      // class by `x is Note`, can still hold the fat pointer the test
+      // looked inside.
+      var held = value;
+      let wantStruct = asWasmStruct(wantVt);
+      if (wantStruct != null &&
+          this.#cx().looksForPair(this.#cx().bindingTypeOf(resolved.id), nodeType, false)) {
+        held = this.#cx().instanceForClass(value, wantStruct);
+      }
+      return this.b.emit(IrOp.ref_cast, wantVt, held,
           this.b.internType(wantVt));
     }
     // The same narrowing, one representation further out: an

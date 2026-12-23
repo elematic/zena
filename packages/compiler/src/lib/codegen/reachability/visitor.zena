@@ -50,7 +50,7 @@ import {
   getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, functionIdWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeTuple, pendingNoneTuple, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases, setStringClassSpecializationKey, holdsAnyInterfaceValue,
 } from '../codegen-utils.zena';
 import {
-  allClassMembers, typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, recordsShareLayout, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf, boxedTupleUnionLayout, isTupleOrTupleUnion, unwrapExtensionForEq, unwrapExtensionType,
+  allClassMembers, typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, recordsShareLayout, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf, boxedTupleUnionLayout, isTupleOrTupleUnion, unwrapExtensionForEq, unwrapExtensionType, classCanBeHeldIn,
 } from '../type-mapping.zena';
 
 import { dirName, normalizePath } from '../../module-resolver.zena';
@@ -945,6 +945,19 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       return;
     }
     let target = getNonNullableType(baseType(resolveType(targetOpt)));
+    if (target is ClassType) {
+      // A test for a class on an operand of a type such as
+      // `Marker | String` looks for the instance behind a fat pointer
+      // when one can be there (`classCanBeHeldIn`), through
+      // `FatPtrBase` (#layoutTypeTests). Lowering asks the same
+      // question (`LoweringContext.looksForPair`). A nested pattern is
+      // not counted: lowering does not know its operand's type either.
+      if (sourceOpt != null &&
+          classCanBeHeldIn(this.pass.wasm, resolveType(sourceOpt), target)) {
+        this.pass.wasm.classTestOpenSite = true;
+      }
+      return;
+    }
     if (!(target is InterfaceType)) {
       return;
     }

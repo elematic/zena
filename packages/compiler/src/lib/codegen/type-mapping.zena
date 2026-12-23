@@ -1562,6 +1562,84 @@ export function findImplementedInterfaceType(wasm: WasmModule, ct: ClassType, ta
 }
 
 /**
+ * The interfaces a value of type `source` can be held as while its type
+ * does not say which: the interface members of a union that has two or
+ * more members besides `null`, such as `Marker | String`. A value of
+ * such a type is a string in one run and a fat pointer, the instance
+ * paired with a table of methods, in another. Null for any other type.
+ *
+ * An `anyref` holds a fat pointer of any interface too, and is not
+ * counted here: see `classCanBeHeldIn`.
+ */
+export function unionInterfaces(wasm: WasmModule, source: Type): GrowableArray<InterfaceType> | null {
+  let base = unwrapAliases(unwrapExtensionType(wasm, baseType(source)));
+  if (!(base is UnionType)) {
+    return null;
+  }
+  let interfaces = new GrowableArray<InterfaceType>();
+  let members = countUnionMembers(base, interfaces);
+  return if (members < 2 || interfaces.length == 0) null else interfaces;
+}
+
+/**
+ * The number of members of `union` besides `null`, with the interfaces
+ * among them added to `interfaces`. A member that is a union itself
+ * counts as its members.
+ */
+function countUnionMembers(union: UnionType, interfaces: GrowableArray<InterfaceType>): i32 {
+  var members = 0;
+  for (let m in union.types) {
+    let member = unwrapAliases(m);
+    if (member is NullType) {
+      continue;
+    }
+    if (member is UnionType) {
+      members += countUnionMembers(member, interfaces);
+      continue;
+    }
+    members += 1;
+    if (member is InterfaceType) {
+      interfaces.push(member);
+    }
+  }
+  return members;
+}
+
+/**
+ * Whether an instance of the class `target` can be behind a fat pointer
+ * in a value of type `source`, so that a test for the class (`is`,
+ * `as`, a pattern that names it) has to look inside one: `source` is a
+ * union with an interface member (`unionInterfaces`) that `target`
+ * implements, or that a class extending `target` could.
+ *
+ * `w is GrowableArray<Waiter>` on a `Waiter | GrowableArray<Waiter>` is
+ * the case this rules out: a `Waiter` fat pointer never holds the
+ * array, so the test is one `ref.test`, as it is on a union of classes.
+ * The look costs a test against `FatPtrBase`, an open type, which
+ * wasmtime answers with a call out of compiled code when it misses
+ * (docs/design/struct-finality.md).
+ *
+ * A value typed `anyref` can hold a fat pointer as well, and a test of
+ * one for a class does not look (#1928): every `anyref as String` in
+ * the standard library would pay for it.
+ */
+export function classCanBeHeldIn(wasm: WasmModule, source: Type, target: ClassType): boolean {
+  let interfaces = unionInterfaces(wasm, source);
+  if (interfaces == null) {
+    return false;
+  }
+  if (!target.isFinal) {
+    return true;
+  }
+  for (let held in interfaces) {
+    if (findImplementedInterfaceType(wasm, target, held) != null) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * The (substituted) well-known interface `w` that `it` is or extends,
  * transitively — findImplementedWellKnownInterface for a receiver that
  * is an interface value rather than a class.
