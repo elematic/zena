@@ -239,7 +239,7 @@ name and type declaration:
 
 ```zena
 class Circle {
-  radius: f64;
+  var radius: f64;
 
   new(this.radius);
 
@@ -277,7 +277,7 @@ contain both:
 
 ```zena
 class Temperature {
-  kelvin: f64;
+  var kelvin: f64;
 
   new(this.kelvin);
 

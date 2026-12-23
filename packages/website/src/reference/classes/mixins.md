@@ -32,7 +32,7 @@ bodies:
 
 ```zena
 mixin Timestamped {
-  timestamp: i64 = now();
+  var timestamp: i64 = now();
 
   touch(): void {
     this.timestamp = now();

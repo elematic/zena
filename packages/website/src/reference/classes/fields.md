@@ -182,10 +182,7 @@ class Point {
   x: f64;
   y: f64;
 
-  new(x: f64, y: f64) {
-    this.x = x;
-    this.y = y;
-  }
+  new(x: f64, y: f64) : x = x, y = y {}
 }
 ```
 

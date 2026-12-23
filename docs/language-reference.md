@@ -1060,10 +1060,7 @@ class Node {
   value: i32;
   next: Node?;
 
-  new(value: i32) {
-    this.value = value;
-    this.next = null;
-  }
+  new(this.value);
 }
 
 let process = (node: Node?): void => {
@@ -2070,9 +2067,7 @@ greet('Bob', 'Hi'); // "Hi, Bob"
    class Reader {
      #currentPos: i32;
 
-     new(pos: i32) {
-       this.#currentPos = pos;
-     }
+     new(pos: i32) : #currentPos = pos;
 
      // Default uses this.#currentPos
      read(start: i32 = this.#currentPos): i32 {
@@ -2161,7 +2156,7 @@ Destructured parameters work in class methods as well:
 ```zena
 class Calculator {
   offset: i32;
-  new(offset: i32) { this.offset = offset; }
+  new(this.offset);
   add({x: i32, y: i32}): i32 {
     return this.offset + x + y;
   }
@@ -3255,7 +3250,7 @@ methods on values that may be `null`. If the value before the operator is
 ```zena
 class User {
   name: String;
-  new(name: String) { this.name = name; }
+  new(this.name);
   greet(): String { return `Hi, ${this.name}`; }
   log(): void {}
 }
@@ -3652,8 +3647,7 @@ This is particularly useful for iterating over discriminated union iterators:
 
 ```zena
 class Counter {
-  value: i32;
-  new() { this.value = 0; }
+  var value: i32 = 0;
 
   next(): Step<i32> {
     this.value = this.value + 1;
@@ -3738,7 +3732,7 @@ for (let n in numbers) {
 class Counter with IterableUtils<i32> implements Iterable<i32> {
   #max: i32;
 
-  new(max: i32) { this.#max = max; }
+  new(max: i32) : #max = max;
 
   [Iterable.iterator](): Iterator<i32> {
     return new CounterIterator(this.#max);
@@ -4117,10 +4111,7 @@ class Point {
   x: i32;       // Immutable field (default)
   var y: i32;   // Mutable field
 
-  new(x: i32, y: i32) {
-    this.x = x;
-    this.y = y;
-  }
+  new(this.x, this.y);
 
   moveY(dy: i32) {
     this.y = this.y + dy;  // OK - y is mutable
@@ -4308,12 +4299,16 @@ class User {
 }
 ```
 
-| Syntax                  | Getter | Setter                  | Mutability |
-| ----------------------- | ------ | ----------------------- | ---------- |
-| `name: Type`            | Public | None (constructor only) | Immutable  |
-| `let name: Type`        | Public | None (constructor only) | Immutable  |
-| `var name: Type`        | Public | Public                  | Mutable    |
-| `var(#name) name: Type` | Public | Private (`#name`)       | Mutable    |
+| Syntax                  | Getter | Setter            | Mutability |
+| ----------------------- | ------ | ----------------- | ---------- |
+| `name: Type`            | Public | None              | Immutable  |
+| `let name: Type`        | Public | None              | Immutable  |
+| `var name: Type`        | Public | Public            | Mutable    |
+| `var(#name) name: Type` | Public | Private (`#name`) | Mutable    |
+
+A constructor's body cannot assign a field declared without `var`. Set such a
+field with a `this.` parameter, with its own initializer, or in an
+[initializer list](#initializer-lists).
 
 #### Private Setters
 
@@ -4806,17 +4801,13 @@ Generic type parameters can be constrained using the `extends` keyword:
 ```zena
 class Animal {
   name: String;
-  new(name: String) {
-    this.name = name;
-  }
+  new(this.name);
 }
 
 class Zoo<T extends Animal> {
   animals: array<T>;
 
-  new() {
-    this.animals = [];
-  }
+  new(this.animals);
 }
 ```
 
@@ -4826,9 +4817,7 @@ Multiple type parameters can have constraints that reference other type paramete
 class Container<T extends Box<V>, V> {
   item: T;
 
-  new(item: T) {
-    this.item = item;
-  }
+  new(this.item);
 }
 ```
 
@@ -4997,6 +4986,8 @@ Classes and Mixins can define generic methods. Type parameters are specified aft
 class Container {
   value: i32;
 
+  new(this.value);
+
   map<T>(fn: (val: i32) => T): T {
     return fn(this.value);
   }
@@ -5006,9 +4997,8 @@ class Container {
 Generic methods can be called with explicit type arguments or inferred.
 
 ```zena
-let c = new Container();
-c.value = 10;
-let s = c.map<String>((v) => 'Value: ' + v); // Explicit
+let c = new Container(10);
+let s = c.map<String>((v) => `Value: ${v}`); // Explicit
 let n = c.map((v) => v * 2); // Inferred
 ```
 
@@ -5091,10 +5081,7 @@ class Vector {
   x: i32;
   y: i32;
 
-  new(x: i32, y: i32) {
-    this.x = x;
-    this.y = y;
-  }
+  new(this.x, this.y);
 
   operator +(other: Vector): Vector {
     return new Vector(this.x + other.x, this.y + other.y);
@@ -6103,7 +6090,7 @@ check and its use.
 ```zena
 class Container {
   value: i32;
-  new(value: i32) { this.value = value; }
+  new(this.value);
 }
 
 let process = (t: (Container?, i32)): i32 => {
@@ -6482,7 +6469,7 @@ Mixins in Zena allow reuse of code across class hierarchies. A mixin is declared
 
 ```zena
 mixin Timestamped {
-  createdAt: i64;
+  var createdAt: i64;
   touch() {
     this.createdAt = now();
   }
@@ -6821,10 +6808,7 @@ class Point {
   x: i32;
   y: i32;
 
-  new(x: i32, y: i32) {
-    this.x = x;
-    this.y = y;
-  }
+  new(this.x, this.y);
 
   operator ==(other: Point): boolean {
     return this.x == other.x && this.y == other.y;
@@ -7478,7 +7462,7 @@ The `Error` class is part of the standard library and is available globally.
 ```zena
 class Error {
   message: String;
-  new(message: String) { this.message = message; }
+  new(message: String) : message = message;
 }
 ```
 
