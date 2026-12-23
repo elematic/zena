@@ -1,0 +1,40 @@
+// @mode: run
+// @result: 33
+// A generic resource class whose type parameters are `scoped`, without
+// a `dispose` of its own. The compiler writes the class's `dispose`
+// from its owned fields, and a drop of the class calls it: a resource
+// class is released by `dispose` whatever its type parameters are.
+import {Disposable, Own} from 'zena:core';
+
+var released = 0;
+
+resource class Part {
+  #weight: i32;
+
+  new(weight: i32) : #weight = weight;
+
+  [Disposable.dispose](this: Own<this>): void {
+    released += this.#weight;
+  }
+}
+
+resource class Pair<scoped A, scoped B> {
+  #first: Own<Part>;
+  #second: Own<Part>;
+
+  new(this.#first, this.#second) {}
+}
+
+function make<scoped A, scoped B>(first: i32, second: i32): Own<Pair<A, B>> {
+  return new Pair<A, B>(new Part(first), new Part(second));
+}
+
+export function main(): i32 {
+  if (true) {
+    using pair = make<i32, String>(1, 2);
+  }
+  if (true) {
+    let pair = make<boolean, i32>(10, 20);
+  }
+  return released;
+}
