@@ -53,10 +53,11 @@ Built, with the document that describes each:
     `GrowableArray`, `HashMap`, `OrderedHashMap`, `HashSet`,
     `OrderedHashSet` and `Box`, and
     [unions of tuples](#unions-of-tuples) such as `Option<T>` and
-    `Result<T, E>`. These do not work yet: the other
-    classes of the standard library, a field of the type `Sendable`
-    itself, a record with an optional field, and a union that is
-    neither `T | null` nor a union of tuples.
+    `Result<T, E>`. A record can have
+    [optional fields](#optional-fields-of-a-record). These do not work
+    yet: the other classes of the standard library, a field of the type
+    `Sendable` itself, and a union that is neither `T | null` nor a
+    union of tuples.
   - Channels of values: `Sender<T>`, `Receiver<T>` and `channel<T>()`.
   - `spawn`, which starts a worker at a function that takes a
     `Receiver<In>` and a `Sender<Out>`, and gives a `Worker<In, Out>`
@@ -1356,23 +1357,24 @@ beside it.
 
 A message does not describe itself. It holds, for each type:
 
-| Type                                           | Bytes                                                                                                |
-| ---------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| A number                                       | Its bytes, little-endian, with no padding before it                                                  |
-| `boolean`                                      | One byte                                                                                             |
-| An enum                                        | The number or string that its member stands for                                                      |
-| `String`                                       | A byte for its encoding, the count of its bytes as an `i32`, bytes                                   |
-| A tuple                                        | Its elements, in order                                                                               |
-| A union of tuples                              | The slots of the union's layout, in order ([Unions of tuples](#unions-of-tuples))                    |
-| A record                                       | Its fields, sorted by name                                                                           |
-| An array                                       | Its length as an `i32`, then its elements, or its length alone when the elements are late            |
-| `T \| null`                                    | A byte that says whether a value follows, then the value                                             |
-| A `final` class                                | An `i32`: -1, then its fields that are not late; or the number of an earlier instance                |
-| An open type                                   | The number of the instance's class as an `i32`, then the instance as its class writes it             |
-| A case without fields                          | Nothing; in an open type, the number of its class alone                                              |
-| A `GrowableArray`                              | As a `final` class, but its array of elements is written without the room it keeps for more elements |
-| The type `null`                                | Nothing                                                                                              |
-| An alias, a distinct type or a refinement type | The bytes of the type it is declared over                                                            |
+| Type                                           | Bytes                                                                                                               |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| A number                                       | Its bytes, little-endian, with no padding before it                                                                 |
+| `boolean`                                      | One byte                                                                                                            |
+| An enum                                        | The number or string that its member stands for                                                                     |
+| `String`                                       | A byte for its encoding, the count of its bytes as an `i32`, bytes                                                  |
+| A tuple                                        | Its elements, in order                                                                                              |
+| A union of tuples                              | The slots of the union's layout, in order ([Unions of tuples](#unions-of-tuples))                                   |
+| A record                                       | Its fields, sorted by name                                                                                          |
+| A record with optional fields                  | Its presence words, eight bytes each, then its fields ([Optional fields of a record](#optional-fields-of-a-record)) |
+| An array                                       | Its length as an `i32`, then its elements, or its length alone when the elements are late                           |
+| `T \| null`                                    | A byte that says whether a value follows, then the value                                                            |
+| A `final` class                                | An `i32`: -1, then its fields that are not late; or the number of an earlier instance                               |
+| An open type                                   | The number of the instance's class as an `i32`, then the instance as its class writes it                            |
+| A case without fields                          | Nothing; in an open type, the number of its class alone                                                             |
+| A `GrowableArray`                              | As a `final` class, but its array of elements is written without the room it keeps for more elements                |
+| The type `null`                                | Nothing                                                                                                             |
+| An alias, a distinct type or a refinement type | The bytes of the type it is declared over                                                                           |
 
 The fields of a class instance are written in the order the object has
 them: a superclass's fields first, then the class's own, private fields
@@ -1603,6 +1605,60 @@ Two limits:
   in a message or out of one
   ([#1915](https://github.com/elematic/zena/issues/1915)). With the
   element in a `Box<Chain>` it compiles and can be sent.
+
+##### Optional fields of a record
+
+```zena
+type Server = {host: String, port?: i32};
+
+await sender.send({host: 'example.org'});
+```
+
+The receiver gets a `Server` that has no `port`. A field that is absent
+is different from a field that is present and holds zero or `null`, and
+a message keeps the difference: `{low: 0}` and `{}` of the type
+`{low?: i32}` arrive as two records that are not equal.
+
+In the heap, a record with optional fields is an object that has a field
+for every field of the record type, the optional ones too, whether they
+are present or not. It also has one bit for each optional field, which
+says whether that field is present
+([record-presence.md](record-presence.md)). The bits are in `i64`
+fields of the object, the presence words: one word for up to 64
+optional fields, two for up to 128. The object's field for an absent
+optional field holds zero when the type is a number, a boolean or an
+enum of numbers, and `null` for every other type.
+
+A message has the same parts. The encoder writes the presence words
+first, eight bytes each. Then it writes every field of the record,
+required and optional together, sorted by name. An optional field is
+written whether it is present or not:
+
+- An optional field of a number type, a boolean or an enum of numbers
+  is written as a required field of that type is. When the field is
+  absent, the bytes are zeros.
+- An optional field of any other type `T` is written as a required
+  field of the type `T | null` is. When the field is absent, that is
+  the one byte that says no value follows.
+
+The decoder reads the presence words and the fields and makes the
+object from them. It puts the presence words in the object as it read
+them, and does not look at the bits.
+
+So for the record `{host: String, port?: i32, owner?: String}` the
+compiler generates what it generates for a record
+`{host: String, port: i32, owner: String | null}` with one more field,
+an `i64`, in front.
+
+A `{low?: i32, high?: i32}` takes 16 bytes whichever of its fields are
+present: one presence word and two numbers. So the encoder of an array
+of them asks the writer for room once, for the whole array, as it does
+for an array of `{low: i32, high: i32}`.
+
+Not built: writing only the fields that are present. A message would be
+shorter by the absent fields. But a `{low?: i32, high?: i32}` would then
+take 8, 12 or 16 bytes, and the encoder of an array of them would have
+to ask for room for each record.
 
 ##### An array whose elements cannot be assigned
 
@@ -2176,7 +2232,8 @@ stage it needs.
    interfaces of a program, with identity within a message and cycles;
    the standard library's collections; `Sender<T>` and `Receiver<T>`;
    `spawn` with an entry that takes typed ends; `for await` over a
-   receiver or a worker; channel ends in messages; unions of tuples.
+   receiver or a worker; channel ends in messages; unions of tuples;
+   records with optional fields.
    Left, in this order:
    an `Error` in a message, and an encoder that a class writes for
    itself ([decision 12](#decisions)).

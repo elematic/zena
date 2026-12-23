@@ -1,0 +1,225 @@
+// A record with optional fields in a worker message, through `encode`
+// and `decode` of zena:worker and through a typed channel. A field that
+// is absent arrives absent, which is different from a field that is
+// present and zero or `null`.
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue } from 'zena:assert';
+import { fixed } from 'zena:core';
+import {
+  MessageReader,
+  MessageWriter,
+  Sendable,
+  byteChannel,
+  channel,
+  decode,
+  encode,
+} from 'zena:worker';
+
+type Server = {host: String, port?: i32};
+
+type Person = {name: String, nickname?: String};
+
+type Limits = {low?: i32, high?: i32};
+
+/** `note` has three states: absent, `null`, and a text. */
+type Entry = {id: i32, note?: String | null};
+
+type Page = {title: String, next?: Option<i32>};
+
+final class Item {
+  name: String;
+  count: i32;
+  new(this.name, this.count);
+}
+
+type Pair = {first: Item, second?: Item};
+
+/** More optional fields than one word of presence bits holds. */
+type Wide = {
+  a00?: i32, a01?: i32, a02?: i32, a03?: i32, a04?: i32, a05?: i32, a06?: i32, a07?: i32,
+  a08?: i32, a09?: i32, a10?: i32, a11?: i32, a12?: i32, a13?: i32, a14?: i32, a15?: i32,
+  a16?: i32, a17?: i32, a18?: i32, a19?: i32, a20?: i32, a21?: i32, a22?: i32, a23?: i32,
+  a24?: i32, a25?: i32, a26?: i32, a27?: i32, a28?: i32, a29?: i32, a30?: i32, a31?: i32,
+  a32?: i32, a33?: i32, a34?: i32, a35?: i32, a36?: i32, a37?: i32, a38?: i32, a39?: i32,
+  a40?: i32, a41?: i32, a42?: i32, a43?: i32, a44?: i32, a45?: i32, a46?: i32, a47?: i32,
+  a48?: i32, a49?: i32, a50?: i32, a51?: i32, a52?: i32, a53?: i32, a54?: i32, a55?: i32,
+  a56?: i32, a57?: i32, a58?: i32, a59?: i32, a60?: i32, a61?: i32, a62?: i32, a63?: i32,
+  a64?: i32, a65?: String,
+};
+
+/** Writes `value`, sends the message through a channel, and reads it back. */
+async function crossing<T extends Sendable>(value: T): Future<T> {
+  let (sender, receiver) = byteChannel(1);
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  await sender.sendMessage(writer);
+  using reader = new MessageReader();
+  await receiver.receiveMessage(reader);
+  let result = decode<T>(reader);
+  equal(reader.remaining, 0);
+  return result;
+}
+
+/** The bytes of a message that holds `value`. */
+function lengthOf<T extends Sendable>(value: T) {
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  return writer.length;
+}
+
+export let tests = suite('worker messages of records with optional fields', () => {
+  test('a number that is present comes back present', async () => {
+    let server: Server = {host: 'example.org', port: 8080};
+    let back = await crossing<Server>(server);
+    equal(back.host, 'example.org');
+    let {port = -1} = back;
+    equal(port, 8080);
+    isTrue(back == server);
+  });
+
+  test('a number that is absent comes back absent', async () => {
+    let server: Server = {host: 'example.org'};
+    let back = await crossing<Server>(server);
+    equal(back.host, 'example.org');
+    let {port = -1} = back;
+    equal(port, -1);
+    isTrue(back == server);
+  });
+
+  test('a text that is present or absent', async () => {
+    let named: Person = {name: 'Ada', nickname: 'Countess'};
+    let plain: Person = {name: 'Grace'};
+    let backNamed = await crossing<Person>(named);
+    let backPlain = await crossing<Person>(plain);
+    let {nickname = 'none'} = backNamed;
+    equal(nickname, 'Countess');
+    let {nickname as other = 'none'} = backPlain;
+    equal(other, 'none');
+    isTrue(backNamed == named);
+    isTrue(backPlain == plain);
+  });
+
+  test('absent is not zero', async () => {
+    let zero: Limits = {low: 0};
+    let none: Limits = {};
+    let backZero = await crossing<Limits>(zero);
+    let backNone = await crossing<Limits>(none);
+    isTrue(backZero == zero);
+    isTrue(backNone == none);
+    isFalse(backZero == backNone);
+    if (let {low} = backZero) {
+      equal(low, 0);
+    } else {
+      isTrue(false);
+    }
+    if (let {low} = backNone) {
+      isTrue(false);
+    }
+  });
+
+  test('absent is not null', async () => {
+    let absent: Entry = {id: 1};
+    let empty: Entry = {id: 1, note: null};
+    let full: Entry = {id: 1, note: 'seen'};
+    let backAbsent = await crossing<Entry>(absent);
+    let backEmpty = await crossing<Entry>(empty);
+    let backFull = await crossing<Entry>(full);
+    isTrue(backAbsent == absent);
+    isTrue(backEmpty == empty);
+    isTrue(backFull == full);
+    isFalse(backAbsent == backEmpty);
+    isFalse(backEmpty == backFull);
+  });
+
+  test('a record of optional numbers has one size', () => {
+    let both: Limits = {low: 1, high: 9};
+    let none: Limits = {};
+    // A word of presence bits and the two numbers.
+    equal(lengthOf<Limits>(both), 16);
+    equal(lengthOf<Limits>(none), 16);
+    let limits = fixed<Limits>([both, none, {high: 3}]);
+    equal(lengthOf<FixedArray<Limits>>(limits), 4 + 3 * 16);
+  });
+
+  test('an array of records keeps which fields each has', async () => {
+    let limits = fixed<Limits>([{low: 1, high: 9}, {}, {high: 3}]);
+    let back = await crossing<FixedArray<Limits>>(limits);
+    equal(back.length, 3);
+    isTrue(back[0] == limits[0]);
+    isTrue(back[1] == limits[1]);
+    isTrue(back[2] == limits[2]);
+  });
+
+  test('an optional field that is an Option', async () => {
+    let last: Page = {title: 'Z', next: (false, _)};
+    let middle: Page = {title: 'M', next: (true, 14)};
+    let alone: Page = {title: 'A'};
+    isTrue(await crossing<Page>(last) == last);
+    isTrue(await crossing<Page>(middle) == middle);
+    isTrue(await crossing<Page>(alone) == alone);
+  });
+
+  test('an instance in an optional field is the one in another field', async () => {
+    let item = new Item('pen', 2);
+    let twice: Pair = {first: item, second: item};
+    let once: Pair = {first: item};
+    let backTwice = await crossing<Pair>(twice);
+    if (let {second} = backTwice) {
+      isTrue(backTwice.first === second);
+      equal(second.name, 'pen');
+      equal(second.count, 2);
+    } else {
+      isTrue(false);
+    }
+    let backOnce = await crossing<Pair>(once);
+    equal(backOnce.first.name, 'pen');
+    if (let {second} = backOnce) {
+      isTrue(false);
+    }
+  });
+
+  test('a record inside a tuple and inside an Option', async () => {
+    let value: (i32, Option<Server>) = (7, (true, {host: 'h'}));
+    let (number, server) = await crossing<(i32, Option<Server>)>(value);
+    equal(number, 7);
+    if (let (true, found) = server) {
+      equal(found.host, 'h');
+      let {port = -1} = found;
+      equal(port, -1);
+    } else {
+      isTrue(false);
+    }
+  });
+
+  test('more optional fields than one word of presence bits', async () => {
+    let wide: Wide = {a00: 1, a63: 63, a64: 64, a65: 'last'};
+    let back = await crossing<Wide>(wide);
+    isTrue(back == wide);
+    let {a00 = -1, a01 = -1, a63 = -1, a64 = -1, a65 = 'none'} = back;
+    equal(a00, 1);
+    equal(a01, -1);
+    equal(a63, 63);
+    equal(a64, 64);
+    equal(a65, 'last');
+    let empty: Wide = {};
+    let backEmpty = await crossing<Wide>(empty);
+    isTrue(backEmpty == empty);
+    isFalse(backEmpty == back);
+  });
+
+  test('a record with an optional field crosses a typed channel', async () => {
+    let (sender, receiver) = channel<Server>(2);
+    await sender.send({host: 'a', port: 1});
+    await sender.send({host: 'b'});
+    sender.close();
+    var hosts = '';
+    var ports = 0;
+    for await (let server in receiver) {
+      hosts = hosts + server.host;
+      let {port = 100} = server;
+      ports += port;
+    }
+    equal(hosts, 'ab');
+    equal(ports, 101);
+  });
+});
