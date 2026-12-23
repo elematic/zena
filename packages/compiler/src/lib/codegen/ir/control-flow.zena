@@ -3931,6 +3931,33 @@ export function lowerNullishCoalesce(cx: LoweringContext, bin: BinaryExpression)
 }
 
 /**
+ * The symbol a for-in loop's pattern declares when the pattern is one
+ * name. Null for `_`, which binds nothing, and for a destructuring
+ * pattern, whose names `lowerPatternBindings` binds.
+ */
+function forInSymbol(cx: LoweringContext, pat: Node): Symbol | null {
+  if (pat is IdentifierPattern) {
+    if (pat.name == '_') {
+      return null;
+    }
+  } else if (pat is Identifier) {
+    if (pat.name == '_') {
+      return null;
+    }
+  } else {
+    if (!patternBinds(cx, pat)) {
+      bail(cx, 'for-in pattern');
+    }
+    return null;
+  }
+  let sym = cx.func.model.resolveDeclaration(pat);
+  if (sym == null) {
+    bail(cx, 'for-in pattern');
+  }
+  return sym;
+}
+
+/**
  * for-in via the iterator protocol, mirroring streaming: class
  * iterables pack into their Iterable (or Iterator) fat pointer here
  * — skipping any checker-recorded top-level adaptation, like the
@@ -4015,15 +4042,7 @@ export function lowerForInIterator(cx: LoweringContext, stmt: ForInStatement, it
   if (pat is BindingPattern) {
     pat = pat.pattern;
   }
-  var symOpt: Symbol | null = null;
-  if (pat is IdentifierPattern || pat is Identifier) {
-    symOpt = cx.func.model.resolveDeclaration(pat);
-    if (symOpt == null) {
-      bail(cx, 'for-in pattern');
-    }
-  } else if (!patternBinds(cx, pat)) {
-    bail(cx, 'for-in pattern');
-  }
+  let symOpt = forInSymbol(cx, pat);
   var bindVtOpt: ValType | null = null;
   if (symOpt != null) {
     let bindingType = cx.func.model.getBindingType(symOpt);
@@ -4360,15 +4379,7 @@ function lowerForInRange(cx: LoweringContext, stmt: ForInStatement,
   if (pat is BindingPattern) {
     pat = pat.pattern;
   }
-  var symOpt: Symbol | null = null;
-  if (pat is IdentifierPattern || pat is Identifier) {
-    symOpt = cx.func.model.resolveDeclaration(pat);
-    if (symOpt == null) {
-      bail(cx, 'for-in pattern');
-    }
-  } else if (!patternBinds(cx, pat)) {
-    bail(cx, 'for-in pattern');
-  }
+  let symOpt = forInSymbol(cx, pat);
 
   // The counter rides as the header block's first param, ahead of the
   // loop-carried env symbols (which work as in #lowerFor). First is
@@ -4588,15 +4599,7 @@ export function lowerForIn(cx: LoweringContext, stmt: ForInStatement): void {
   if (pat is BindingPattern) {
     pat = pat.pattern;
   }
-  var symOpt: Symbol | null = null;
-  if (pat is IdentifierPattern || pat is Identifier) {
-    symOpt = cx.func.model.resolveDeclaration(pat);
-    if (symOpt == null) {
-      bail(cx, 'for-in pattern');
-    }
-  } else if (!patternBinds(cx, pat)) {
-    bail(cx, 'for-in pattern');
-  }
+  let symOpt = forInSymbol(cx, pat);
 
   // Index loop. The index rides as an extra header/update block param
   // (it is not an env symbol); loop-carried env symbols work as in
