@@ -56,13 +56,13 @@ Built, with the document that describes each:
     `Decimal`, and eight classes of `zena:time`, `Instant` and `Date`
     among them. It can hold
     [unions of tuples](#unions-of-tuples) such as `Option<T>` and
-    `Result<T, E>`, and [unions of classes](#unions-of-classes) such
-    as `Start | Stop`. A record can have
+    `Result<T, E>`, and
+    [unions of classes and interfaces](#unions-of-classes) such as
+    `Start | Stop` and `Shape | String`. A record can have
     [optional fields](#optional-fields-of-a-record), and a field can
     have the type `Sendable` itself. These do not work yet: the other
-    classes of the standard library, and a union that has an
-    interface, an array or a record among its members, or a tuple
-    beside a class.
+    classes of the standard library, and a union that has an array or
+    a record among its members, or a tuple beside a class.
   - Channels of values: `Sender<T>`, `Receiver<T>` and `channel<T>()`.
   - `spawn`, which starts a worker at a function that takes a
     `Receiver<In>` and a `Sender<Out>`, and gives a `Worker<In, Out>`
@@ -1370,7 +1370,7 @@ A message does not describe itself. It holds, for each type:
 | `String`                                       | A byte for its encoding, the count of its bytes as an `i32`, bytes                                                  |
 | A tuple                                        | Its elements, in order                                                                                              |
 | A union of tuples                              | The slots of the union's layout, in order ([Unions of tuples](#unions-of-tuples))                                   |
-| A union of classes                             | The number of the value's member as an `i32`, then the value ([Unions of classes](#unions-of-classes))              |
+| A union of classes or interfaces               | The number of the value's member as an `i32`, then the value ([Unions of classes](#unions-of-classes))              |
 | A record                                       | Its fields, sorted by name                                                                                          |
 | A record with optional fields                  | Its presence words, eight bytes each, then its fields ([Optional fields of a record](#optional-fields-of-a-record)) |
 | An array                                       | Its length as an `i32`, then its elements, or its length alone when the elements are late                           |
@@ -1714,7 +1714,8 @@ await sender.send(new Stop(3));
 ```
 
 A message can hold a union of classes, as `Command` is. The union can
-also have text among its members: `Stop | String`, or `'none' | Stop`.
+also have text among its members, `Stop | String` or `'none' | Stop`,
+and interfaces, `Shape | String`.
 The union gets one function to encode it and one to decode it.
 `Command | null` is written as any `T | null` is: a byte that says
 whether a value follows, and then the `Command`.
@@ -1739,20 +1740,21 @@ program can write a message with `encode` of one and read it with
 1. Text, when the union has any. Every `String`, text literal and
    template literal type among the members is this one member, and it
    is written as a `String`.
-2. The classes, sorted by name. A generic class's name has its type
-   arguments, so `Box<i32>` and `Box<String>` are two members. Two
-   classes of one name are sorted by the paths of the source files
-   that declare them.
+2. The classes and interfaces, sorted by name. A generic class's name
+   has its type arguments, so `Box<i32>` and `Box<String>` are two
+   members. Two members of one name are sorted by the paths of the
+   source files that declare them.
 
 So in `Command`, `Resize` is 0, `Start` is 1 and `Stop` is 2, and they
 are in `Stop | Resize | Start` too. All the ways to write one union
 share one encoder and one decoder.
 
-The encoder finds the value's member with a test for `String` and for
-each class. A test for a class passes for the classes that extend it,
-so a class is tested after every class that extends it. The decoder
-goes by the number, and throws when the message has a number that the
-union has no member for.
+The encoder finds the value's member with WebAssembly's `ref.test`:
+one test for `String`, and one for each class and interface. A test
+for a class passes for the classes that extend it, so a class is
+tested after every class that extends it. The decoder goes by the
+number, and throws when the message has a number that the union has no
+member for.
 
 A member can be a class that other classes extend. With
 `class Note` and `final class Reminder extends Note`, a value of
@@ -1761,6 +1763,63 @@ plain `Note` too, is written as a value of an
 [open type](#types-with-several-classes) is: after the number of the
 member comes the number of the instance's class, and then the
 instance. So a `Reminder` arrives as a `Reminder`.
+
+A member can be an interface as well:
+
+```zena
+interface Shape extends Sendable {
+  area(): i32;
+}
+
+final class Square implements Shape {
+  side: i32;
+  new(this.side);
+  area(): i32 {
+    return this.side * this.side;
+  }
+}
+
+let (sender, receiver) = channel<Shape | String>();
+await sender.send(new Square(3));
+await sender.send('no shape');
+```
+
+An interface is a member as a class is: it is sorted among the classes
+by its name and has a number, and a union can have several interfaces.
+In `Shape | String` the text is the member 0 and `Shape` is the
+member 1. `Shape` is an open type, so a value of the member `Shape` is
+written as a value of the member `Note` is. The `Square` above is the
+number 1, then the number of `Square` among the classes that implement
+`Shape`, and then what the encoder of `Square` writes.
+
+A value of the type `Shape` is not the instance itself. It is a
+wrapper that holds the instance and the methods of `Shape` for it. The
+compiler makes one where the program uses an instance as a `Shape`:
+where it assigns a `Square` to a variable of the type `Shape`, or to a
+union that has `Shape` and not `Square` among its members, as
+`send(new Square(3))` does above. The encoder's test for the member
+`Shape` is a test for that wrapper. It does not pass for a `Square`
+that has no wrapper.
+
+Some instances are values of two members: a `Square` in
+`Shape | Square`, and in `Shape | Named` an instance of a class `Tile`
+that implements both interfaces. Which member's number the message
+gets depends on the wrapper. A value from a variable of the type
+`Shape` has the wrapper of `Shape`, and is written as the member
+`Shape`. A `Square` assigned to a `Shape | Square` has none, and is
+written as the member `Square`. A new `Tile` assigned to a
+`Shape | Named` gets the wrapper of `Shape`, and assigned to a
+`Named | Shape` the wrapper of `Named`: the compiler takes the first
+interface that `Tile` implements, in the order the program wrote the
+members.
+
+The decoder makes a wrapper again for the member `Shape`, and none for
+the member `Square`. The program that receives the value gets the same
+result from it either way. The instance is written by the encoder of
+its own class under every member's number, so it arrives as a `Square`
+with the same fields, and `is` and `match` go by the instance's class.
+For the same reason, an instance that one message holds in two places,
+as two different members, arrives as one object.
 
 A union whose members are all text, `'read' | 'write'`, is written as a
 `String`, with no number. The decoder does not check that the text it
@@ -1786,10 +1845,9 @@ where the type is written. A union names its members, so the compiler
 numbers them where it meets the union. A member that other classes
 extend, as `Note` is, still has the list of its own classes.
 
-Not built: a union with an interface among its members, such as
-`Shape | String`; a union with an array or a record among its members;
-and a union of tuples and classes together. The compiler reports an
-error that names the union.
+Not built: a union with an array or a record among its members, such
+as `FixedArray<i32> | Stop`, and a union of tuples and classes
+together. The compiler reports an error that names the union.
 
 ##### Optional fields of a record
 
@@ -2473,7 +2531,8 @@ stage it needs.
    the standard library's collections; `Sender<T>` and `Receiver<T>`;
    `spawn` with an entry that takes typed ends; `for await` over a
    receiver or a worker; channel ends in messages; unions of tuples;
-   unions of classes; records with optional fields; a field of the
+   unions of classes and interfaces; records with optional fields; a
+   field of the
    type `Sendable`.
    Left, in this order:
    an `Error` in a message, and an encoder that a class writes for

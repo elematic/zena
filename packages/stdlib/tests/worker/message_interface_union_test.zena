@@ -1,0 +1,321 @@
+// A union with an interface among its members in a worker message,
+// `Shape | String`, through `encode` and `decode` of zena:worker and
+// through a typed channel. `message_class_union_test.zena` covers
+// unions of classes.
+//
+// A test sends the values of an array one after the other, so that
+// nothing where a value is written or read says which class it has.
+import { suite, test } from 'zena:test';
+import { equal, isTrue } from 'zena:assert';
+import { Own } from 'zena:core';
+import {
+  MessageReader,
+  MessageWriter,
+  Receiver,
+  Sendable,
+  Sender,
+  byteChannel,
+  decode,
+  encode,
+  spawn,
+} from 'zena:worker';
+
+interface Shape extends Sendable {
+  area(): i32;
+}
+
+interface Named extends Sendable {
+  name(): String;
+}
+
+final class Square implements Shape {
+  side: i32;
+  new(this.side);
+  area(): i32 {
+    return this.side * this.side;
+  }
+}
+
+final class Strip implements Shape {
+  length: i32;
+  new(this.length);
+  area(): i32 {
+    return this.length;
+  }
+}
+
+final class Label implements Named {
+  text: String;
+  new(this.text);
+  name(): String {
+    return this.text;
+  }
+}
+
+/** A class that implements both interfaces. */
+final class Tile implements Shape, Named {
+  side: i32;
+  title: String;
+  new(this.side, this.title);
+  area(): i32 {
+    return this.side * this.side;
+  }
+  name(): String {
+    return this.title;
+  }
+}
+
+interface Solid extends Shape {
+  volume(): i32;
+}
+
+final class Cube implements Solid {
+  edge: i32;
+  new(this.edge);
+  area(): i32 {
+    return 6 * this.edge * this.edge;
+  }
+  volume(): i32 {
+    return this.edge * this.edge * this.edge;
+  }
+}
+
+/** A class that implements neither. */
+final class Stop {
+  code: i32;
+  new(this.code);
+}
+
+final class Sheet {
+  first: Shape | String;
+  var second: Shape | Stop | null = null;
+  plain: Square;
+  new(this.first, this.plain);
+}
+
+/** Writes `value`, sends the message through a channel, and reads it back. */
+async function crossing<T extends Sendable>(value: T): Future<T> {
+  let (sender, receiver) = byteChannel(1);
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  await sender.sendMessage(writer);
+  using reader = new MessageReader();
+  await receiver.receiveMessage(reader);
+  let result = decode<T>(reader);
+  equal(reader.remaining, 0);
+  return result;
+}
+
+/** The number of the member of `Named | Shape` that a message has for `value`. */
+async function memberNumber(value: Named | Shape): Future<i32> {
+  let (sender, receiver) = byteChannel(1);
+  using writer = new MessageWriter();
+  encode<Named | Shape>(writer, value);
+  await sender.sendMessage(writer);
+  using reader = new MessageReader();
+  await receiver.receiveMessage(reader);
+  return reader.readI32();
+}
+
+/** What `value` is, as text. */
+function describe(value: Shape | Named | Stop | String): String {
+  return match (value) {
+    case Square {side}: `square ${side}`
+    case Strip {length}: `strip ${length}`
+    case Tile {side, title}: `tile ${side} ${title}`
+    case Label {text}: `label ${text}`
+    case Cube {edge}: `cube ${edge}`
+    case Stop {code}: `stop ${code}`
+    case String as text: `text ${text}`
+    case _: 'other'
+  };
+}
+
+/** The area of `value` when it is held as a `Shape`, and -1 when it is not. */
+function areaOf(value: Shape | Named | Stop | String): i32 {
+  if (value is Shape) {
+    return value.area();
+  }
+  return -1;
+}
+
+/** Answers each value with its area, or with the text it is. */
+async function measure(values: Own<Receiver<Shape | String>>,
+    answers: Own<Sender<Shape | String>>): Future<void> {
+  for await (let value in values) {
+    if (value is Shape) {
+      await answers.send(new Strip(value.area()));
+    } else if (value is String) {
+      await answers.send(`${value}!`);
+    }
+  }
+}
+
+export let tests = suite('unions with an interface in worker messages', () => {
+  test('an interface and text share a union', async () => {
+    let values = new FixedArray<Shape | String>(3, 'plain');
+    values[0] = new Square(3);
+    values[1] = new Strip(5);
+    let expected = ['square 3', 'strip 5', 'text plain'];
+    let areas = [9, 5, -1];
+    for (let index in 0..values.length) {
+      let arrived = await crossing<Shape | String>(values[index]);
+      equal(describe(arrived), expected[index]);
+      equal(areaOf(arrived), areas[index]);
+    }
+  });
+
+  test('an interface and a class that does not implement it share a union', async () => {
+    let values = new FixedArray<Shape | Stop>(3, new Stop(4));
+    values[0] = new Square(2);
+    values[2] = new Tile(3, 'slate');
+    let expected = ['square 2', 'stop 4', 'tile 3 slate'];
+    let areas = [4, -1, 9];
+    for (let index in 0..values.length) {
+      let arrived = await crossing<Shape | Stop>(values[index]);
+      equal(describe(arrived), expected[index]);
+      equal(areaOf(arrived), areas[index]);
+    }
+  });
+
+  test('an interface and a class that implements it share a union', async () => {
+    let held: Shape = new Square(2);
+    let values = new FixedArray<Shape | Square>(3, new Square(6));
+    values[0] = held;
+    values[2] = new Strip(7);
+    let expected = ['square 2', 'square 6', 'strip 7'];
+    for (let index in 0..values.length) {
+      let arrived = await crossing<Shape | Square>(values[index]);
+      equal(describe(arrived), expected[index]);
+    }
+  });
+
+  test('two interfaces share a union', async () => {
+    let asShape: Shape = new Tile(2, 'clay');
+    let asNamed: Named = new Tile(4, 'glass');
+    let values = new FixedArray<Shape | Named>(4, new Label('exit'));
+    values[0] = asShape;
+    values[1] = asNamed;
+    values[3] = new Strip(8);
+    let expected = ['tile 2 clay', 'tile 4 glass', 'label exit', 'strip 8'];
+    for (let index in 0..values.length) {
+      let arrived = await crossing<Shape | Named>(values[index]);
+      equal(describe(arrived), expected[index]);
+    }
+    // A `Tile` is both, whichever of the two it was held as.
+    let first = await crossing<Shape | Named>(values[0]);
+    isTrue(first is Shape);
+    let second = await crossing<Shape | Named>(values[1]);
+    isTrue(second is Named);
+    if (second is Named) {
+      equal(second.name(), 'glass');
+    }
+  });
+
+  test('the number in a message is of the interface the value was held as', async () => {
+    // The members are sorted by name: `Named` is 0 and `Shape` is 1.
+    let asShape: Shape = new Tile(2, 'clay');
+    let asNamed: Named = new Tile(4, 'glass');
+    let values = new FixedArray<Named | Shape>(5, new Label('exit'));
+    values[0] = asShape;
+    values[1] = asNamed;
+    values[3] = new Strip(8);
+    values[4] = new Tile(1, 'new');
+    let expected = [1, 0, 0, 1, 0];
+    for (let index in 0..values.length) {
+      equal(await memberNumber(values[index]), expected[index]);
+    }
+    // A new `Tile` is held as the first interface of the union it is
+    // put in that it implements, which is `Named` above and `Shape`
+    // here.
+    let reversed = new FixedArray<Shape | Named>(2, new Label('exit'));
+    reversed[1] = new Tile(1, 'new');
+    equal(await memberNumber(reversed[0]), 0);
+    equal(await memberNumber(reversed[1]), 1);
+  });
+
+  test('a value held as an interface that extends the member', async () => {
+    let solid: Solid = new Cube(2);
+    let values = new FixedArray<Shape | Stop>(3, new Stop(4));
+    values[0] = solid;
+    values[2] = new Cube(3);
+    let expected = ['cube 2', 'stop 4', 'cube 3'];
+    let areas = [24, -1, 54];
+    for (let index in 0..values.length) {
+      let arrived = await crossing<Shape | Stop>(values[index]);
+      equal(describe(arrived), expected[index]);
+      equal(areaOf(arrived), areas[index]);
+    }
+
+    // Both interfaces are members.
+    let both = new FixedArray<Shape | Solid>(2, new Strip(4));
+    both[0] = solid;
+    let first = await crossing<Shape | Solid>(both[0]);
+    equal(describe(first), 'cube 2');
+    if (first is Solid) {
+      equal(first.volume(), 8);
+    } else {
+      isTrue(false, 'the cube did not arrive held as a Solid');
+    }
+    equal(describe(await crossing<Shape | Solid>(both[1])), 'strip 4');
+  });
+
+  test('a union written in another order is read as the same members', async () => {
+    let values = new FixedArray<Shape | Stop | String>(3, 'plain');
+    values[0] = new Square(3);
+    values[1] = new Stop(1);
+    let expected = ['square 3', 'stop 1', 'text plain'];
+    for (let index in 0..values.length) {
+      let (sender, receiver) = byteChannel(1);
+      using writer = new MessageWriter();
+      encode<Shape | Stop | String>(writer, values[index]);
+      await sender.sendMessage(writer);
+      using reader = new MessageReader();
+      await receiver.receiveMessage(reader);
+      let read = decode<String | Stop | Shape>(reader);
+      equal(reader.remaining, 0);
+      equal(describe(read), expected[index]);
+    }
+  });
+
+  test('null, fields and array elements', async () => {
+    let none: Shape | String | null = null;
+    isTrue(await crossing<Shape | String | null>(none) == null);
+
+    let sheet = new Sheet(new Strip(2), new Square(5));
+    sheet.second = sheet.plain;
+    let arrived = await crossing<Sheet>(sheet);
+    equal(describe(arrived.first), 'strip 2');
+    let second = arrived.second;
+    isTrue(second != null);
+    if (second != null) {
+      equal(describe(second), 'square 5');
+      // The square that the field `plain` holds, held as a `Shape`.
+      isTrue(second === arrived.plain);
+    }
+
+    let values = new FixedArray<Shape | String>(3, 'plain');
+    values[0] = new Square(3);
+    values[2] = values[0];
+    let list = await crossing<FixedArray<Shape | String>>(values);
+    equal(list.length, 3);
+    equal(describe(list[0]), 'square 3');
+    equal(describe(list[1]), 'text plain');
+    isTrue(list[0] === list[2]);
+  });
+
+  test('a worker gets a union with an interface and answers with one', async () => {
+    let worker = spawn(measure);
+    isTrue(await worker.send(new Square(4)));
+    isTrue(await worker.send('ready'));
+    let expected = ['strip 16', 'text ready!'];
+    for (let index in 0..expected.length) {
+      if (let (true, answer) = await worker.receive()) {
+        equal(describe(answer), expected[index]);
+      } else {
+        isTrue(false, 'the worker closed before its answer');
+      }
+    }
+    worker.close();
+  });
+});

@@ -380,21 +380,21 @@ function tupleUnionOf(members: GrowableArray<Type>): UnionType | null {
  * What a value of `union` is in a message when its members other than
  * `null`, `members`, are not all tuples.
  *
- * A union of classes is a `ClassUnionPart`, and so is a union of
- * classes and text. A union whose members are all text,
+ * A union of classes and interfaces is a `ClassUnionPart`, with or
+ * without text among its members. A union whose members are all text,
  * `'read' | 'write'`, is text. Any other union has no encoder yet: one
- * with an interface, an array or a record among its members.
+ * with an array or a record among its members.
  *
  * The members of a `ClassUnionPart` get an order here that does not
- * depend on how the union was written: text first, then the classes by
- * name. Every value of `Start | Stop` is a value of `Stop | Start`, so
- * a program can write a message as one and read it as the other, and
- * a member has to have the same number in both.
+ * depend on how the union was written: text first, then the classes
+ * and interfaces by name. Every value of `Start | Stop` is a value of
+ * `Stop | Start`, so a program can write a message as one and read it
+ * as the other, and a member has to have the same number in both.
  */
 function classUnionPart(wasm: WasmModule, union: UnionType, members: GrowableArray<Type>,
     nullable: boolean): MessagePart {
   var text: Type | null = null;
-  let classes = new GrowableArray<ClassType>();
+  let declared = new GrowableArray<(String, Type)>();
   var fits = true;
   for (let member in members) {
     match (messagePartOf(wasm, member)) {
@@ -404,11 +404,13 @@ function classUnionPart(wasm: WasmModule, union: UnionType, members: GrowableArr
         }
       }
       case ObjectPart {classType}: {
-        addClassOnce(classes, classType);
+        addMemberOnce(declared, declaredOrderOf(classType, classType.sourcePath), classType);
       }
       case OpenPart {type}: {
         if (type is ClassType) {
-          addClassOnce(classes, type);
+          addMemberOnce(declared, declaredOrderOf(type, type.sourcePath), type);
+        } else if (type is InterfaceType) {
+          addMemberOnce(declared, declaredOrderOf(type, type.sourcePath), type);
         } else {
           fits = false;
         }
@@ -421,14 +423,18 @@ function classUnionPart(wasm: WasmModule, union: UnionType, members: GrowableArr
   if (!fits) {
     return new NotBuiltPart(`the union '${typeToString(union)}'`);
   }
-  classes.sort((a, b) => classOrderOf(a).compareTo(classOrderOf(b)));
+  declared.sort((a, b) => {
+    let (first, _) = a;
+    let (second, _) = b;
+    return first.compareTo(second);
+  });
   let ordered = new GrowableArray<Type>();
   let shared = text;
   if (shared != null) {
     ordered.push(shared);
   }
-  for (let classType in classes) {
-    ordered.push(classType);
+  for (let (_, member) in declared) {
+    ordered.push(member);
   }
   if (ordered.length == 1) {
     // Every member is text, or the members were one class written twice.
@@ -438,26 +444,26 @@ function classUnionPart(wasm: WasmModule, union: UnionType, members: GrowableArr
   return if (nullable) new NullablePart(made) else new ClassUnionPart(made);
 }
 
-/** Adds `classType` to `classes` unless it is there. */
-function addClassOnce(classes: GrowableArray<ClassType>, classType: ClassType): void {
-  let key = messageKey(classType);
-  for (let listed in classes) {
+/** Adds the class or interface `member` to `members`, with what it is sorted by, unless it is there. */
+function addMemberOnce(members: GrowableArray<(String, Type)>, order: String, member: Type): void {
+  let key = messageKey(member);
+  for (let (_, listed) in members) {
     if (messageKey(listed) == key) {
       return;
     }
   }
-  classes.push(classType);
+  members.push((order, member));
 }
 
 /**
- * What the classes of a union are sorted by: the class's name with its
- * type arguments, then the library that declares it. A class's key
- * would not do: it has the number the compiler gave the class's symbol,
- * which is another number in another compile of the same program
- * (`lib/name-ids.zena`).
+ * What the classes and interfaces of a union are sorted by: the name of
+ * `declared` with its type arguments, then `sourcePath`, the library
+ * that declares it. The type's key would not do: it has the number the
+ * compiler gave the declaration, which is another number in another
+ * compile of the same program (`lib/name-ids.zena`).
  */
-function classOrderOf(classType: ClassType): String {
-  return `${typeToString(classType)} ${classType.sourcePath}`;
+function declaredOrderOf(declared: Type, sourcePath: String): String {
+  return `${typeToString(declared)} ${sourcePath}`;
 }
 
 /** `t`, and `null`. */
