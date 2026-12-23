@@ -1,0 +1,116 @@
+// @mode: run
+// @result: 1133
+// A loop over a resource that its holder owns or borrows: `for` over an
+// `Iterable<T>` and `for await` over an `AsyncIterable<T>`. The loop
+// uses the resource and does not take it, so the holder can loop again
+// and still releases it once.
+import {Borrow, Disposable, Iterator, Own, Step} from 'zena:core';
+import {AsyncIterable, AsyncIterator, AsyncStep, Completer, Future, scheduleMicrotask} from 'zena:async';
+
+var released = 0;
+
+function later(value: Option<i32>): Future<Option<i32>> {
+  let completer = new Completer<Option<i32>>();
+  scheduleMicrotask(() => {
+    completer.complete(value);
+  });
+  return completer.future;
+}
+
+/** Counts from 1 to `limit`, each number through a future. */
+final class Counter implements AsyncIterator<i32> {
+  var #at = 0;
+  #limit: i32;
+
+  new(limit: i32) : #limit = limit;
+
+  next(): AsyncStep<i32> {
+    if (this.#at >= this.#limit) {
+      return (0, _, _);
+    }
+    this.#at += 1;
+    return (2, _, later(some(this.#at)));
+  }
+}
+
+resource class Numbers implements AsyncIterable<i32> {
+  #limit: i32;
+
+  new(limit: i32) : #limit = limit;
+
+  [AsyncIterable.asyncIterator](): AsyncIterator<i32> {
+    return new Counter(this.#limit);
+  }
+
+  [Disposable.dispose](this: Own<this>): void {
+    released += 1000;
+  }
+}
+
+/** Counts down from `from` to 1. */
+final class Countdown implements Iterator<i32> {
+  var #left: i32;
+
+  new(from: i32) : #left = from;
+
+  next(): Step<i32> {
+    if (this.#left == 0) {
+      return (0, _, _);
+    }
+    this.#left -= 1;
+    return (1, this.#left + 1, _);
+  }
+}
+
+resource class Fuse implements Iterator<i32> {
+  #steps: Countdown;
+
+  new(from: i32) : #steps = new Countdown(from);
+
+  next(): Step<i32> {
+    return this.#steps.next();
+  }
+
+  [Disposable.dispose](this: Own<this>): void {
+    released += 100;
+  }
+}
+
+async function sumOwned(numbers: Own<Numbers>): Future<i32> {
+  var sum = 0;
+  for await (let n in numbers) {
+    sum += n;
+  }
+  return sum;
+}
+
+async function sumBorrowed(numbers: Borrow<Numbers>): Future<i32> {
+  var sum = 0;
+  for await (let n in numbers) {
+    sum += n;
+  }
+  return sum;
+}
+
+export async function main(): Future<i32> {
+  var total = 0;
+  if (true) {
+    let numbers = new Numbers(3);
+    // Twice over one resource: 6 + 6.
+    for await (let n in numbers) {
+      total += n;
+    }
+    total += await sumBorrowed(numbers);
+    // The callee owns it from here, and releases it: 6 more.
+    total += await sumOwned(numbers);
+  }
+  if (true) {
+    let fuse = new Fuse(5);
+    // 5 + 4 + 3 + 2 + 1.
+    for (let n in fuse) {
+      total += n;
+    }
+  }
+  // 18 + 15 = 33, and each resource released once: 1000 + 100.
+  return released + total;
+}
