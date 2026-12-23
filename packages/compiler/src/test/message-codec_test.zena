@@ -241,6 +241,20 @@ export let tests = suite('worker message encoders, as emitted', () => {
       'the tuple is made from the literal and the number');
   });
 
+  test('a record of optional numbers is one run of bytes', async () => {
+    let wat = await watOf(`${fixtures}/optional-record.zena`);
+    equal(definitions(wat, '$$messageEncode'), 1);
+    equal(definitions(wat, '$$messageDecode'), 1);
+    assertFunctionUsesTimes(wat, '$$messageEncode', 'call $$messageRoom', 1,
+      'the presence bits and both numbers are stored in one run of bytes');
+    assertFunctionUses(wat, '$$messageEncode', ['i64.store', 'i32.store'],
+      'the presence bits are a word of eight bytes');
+    assertFunctionUsesTimes(wat, '$$messageDecode', 'call $$messageTake', 1,
+      'a decoder takes the bytes of all three at once');
+    assertFunctionUses(wat, '$$messageDecode', ['i64.load', 'i32.load', 'struct.new'],
+      'the record is made from the presence bits and the numbers');
+  });
+
   test('a union of tuples that holds its own type through a class compiles', async () => {
     let wat = await watOf(`${fixtures}/tuple-union-of-itself.zena`);
     // The union's function and the function of `Box<Chain>`.

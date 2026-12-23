@@ -16,7 +16,9 @@ import {
   U8Type, UnionType, baseType, isVoidOrNeverType, typeToString,
 } from '../types.zena';
 import { WellKnown, isChannelEndClass, isWellKnown } from '../well-known.zena';
-import { getClassKey, getTypeUniqueKey, unwrapAliases } from './codegen-utils.zena';
+import {
+  getClassKey, getTypeUniqueKey, presentWordCount, presentWordName, unwrapAliases,
+} from './codegen-utils.zena';
 import {
   boxedTupleUnionLayout, effectiveImplementsListInCodegen, sortedOptionalNames,
   substituteTypeParamsInCodegen, unwrapExtensionType,
@@ -255,9 +257,8 @@ export function messagePartOf(wasm: WasmModule, t: Type): MessagePart {
       if (plain) new TuplePart(tuple) else new NotBuiltPart(`the tuple '${typeToString(tuple)}'`)
     }
     case RecordType as record: {
-      if (record.row != null || record.isExistential ||
-          sortedOptionalNames(record).length > 0) {
-        new NotBuiltPart(`the record '${typeToString(record)}', which has optional fields,`)
+      if (record.row != null || record.isExistential) {
+        new NotBuiltPart(`the record '${typeToString(record)}', which can have other fields,`)
       } else {
         new RecordPart(record)
       }
@@ -535,18 +536,45 @@ export function messageExactPartOf(wasm: WasmModule, ct: ClassType): ObjectPart 
   };
 }
 
-/** The types of a record's fields, by name, in the order a message has them. */
-export function messageRecordFields(record: RecordType): GrowableArray<(String, Type)> {
+/**
+ * What a message has for a record, in order, each with the name of the
+ * field of the record's struct it is read from and the type it is
+ * written as. A record with optional fields has its words of presence
+ * bits first (`presentWordName`), each an `i64`, which is how a decoder
+ * knows which fields the record has. The record's fields follow in the
+ * order of their names, an optional one included when it is absent: its
+ * slot then holds zero or null (docs/design/record-presence.md), so an
+ * optional field that is a reference is written as `T | null`.
+ */
+export function messageRecordFields(wasm: WasmModule,
+    record: RecordType): GrowableArray<(String, Type)> {
+  let fields = new GrowableArray<(String, Type)>();
+  let words = presentWordCount(sortedOptionalNames(record).length);
+  for (let word in 0..words) {
+    fields.push((presentWordName(word), new I64Type()));
+  }
   let names = new GrowableArray<String>();
   for (let name in record.properties.keys()) {
     names.push(name);
   }
   names.sort((a, b) => a.compareTo(b));
-  let fields = new GrowableArray<(String, Type)>();
   for (let name in names) {
-    fields.push((name, record.properties[name]));
+    let declared = record.properties[name];
+    fields.push((name, if (record.isOptional(name)) absentAsNull(wasm, declared) else declared));
   }
   return fields;
+}
+
+/**
+ * The type an optional field of type `t` is written as: `t | null` for
+ * a reference, whose slot is null when the field is absent, and `t` for
+ * a number or a boolean, whose slot is then zero.
+ */
+function absentAsNull(wasm: WasmModule, t: Type): Type {
+  return match (messagePartOf(wasm, t)) {
+    case ScalarPart | NothingPart | NullablePart | NotBuiltPart: t
+    case _: orNull(t)
+  };
 }
 
 /**
@@ -569,7 +597,7 @@ export function messageHoldsObject(wasm: WasmModule, t: Type): boolean {
     }
     case RecordPart {record}: {
       var holds = false;
-      for (let (_, fieldType) in messageRecordFields(record)) {
+      for (let (_, fieldType) in messageRecordFields(wasm, record)) {
         holds = holds || messageHoldsObject(wasm, fieldType);
       }
       holds
@@ -753,7 +781,7 @@ export function messageFixedSize(wasm: WasmModule, t: Type): i32 {
     }
     case RecordPart {record}: {
       var total = 0;
-      for (let (_, fieldType) in messageRecordFields(record)) {
+      for (let (_, fieldType) in messageRecordFields(wasm, record)) {
         let size = messageFixedSize(wasm, fieldType);
         if (size < 0 || total < 0) {
           total = -1;
