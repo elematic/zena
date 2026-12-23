@@ -4601,15 +4601,25 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
                 if (!noOpenTypeParameters(methodTypeArgs)) {
                   continue;
                 }
-                let unspecCdId = (resolvedObj.genericSource ?? resolvedObj).symbolId;
+                // A static's receiver is the class's name, so on a
+                // generic class `resolvedObj` is the template. Lowering
+                // looks the copy up under the erased class's key, as
+                // registerGenericMethodUse says.
+                var targetClass = resolvedObj;
+                if (isStaticMethod && !isConcrete(targetClass)) {
+                  let erased = eraseTypeParameters(this.pass.wasm, targetClass as Type);
+                  if (!(erased is ClassType)) { continue; }
+                  targetClass = erased;
+                }
+                let unspecCdId = (targetClass.genericSource ?? targetClass).symbolId;
                 let cd = if (let (true, decl) = this.pass.classDecls.get(unspecCdId)) decl else null;
                 // Reach it, not merely register it — layout() rebuilds
                 // classMethodMap from the pruned function list. See
                 // registerGenericMethodUse.
                 this.pass.markFunctionReached(
-                  specializer.instantiateGenericMethod(resolvedObj, cd, propName, md as Node, methodTypeArgs, this.pass.getNodeModel(md as Node, targetModel)));
+                  specializer.instantiateGenericMethod(targetClass, cd, propName, md as Node, methodTypeArgs, this.pass.getNodeModel(md as Node, targetModel)));
                 this.pass.queueReferrer(new Referrer(false, noSymbolId, (md as Node).id as i32,
-                    this.pass.getNodeModel(md as Node, targetModel), resolvedObj,
+                    this.pass.getNodeModel(md as Node, targetModel), targetClass,
                     this.pass.currentReachable, methodTypeArgs));
               } else {
                 this.pass.queueReferrer(new Referrer(false, noSymbolId, (md as Node).id as i32, this.pass.getNodeModel(md as Node, targetModel), resolvedObj, this.pass.currentReachable));
