@@ -227,6 +227,35 @@ export let tests = suite('worker message encoders, as emitted', () => {
       'a decoder branches on the number, and tests no class');
   });
 
+  test('an Option of a number is one run of bytes', async () => {
+    let wat = await watOf(`${fixtures}/tuple-union.zena`);
+    equal(definitions(wat, '$$messageEncode'), 1);
+    equal(definitions(wat, '$$messageDecode'), 1);
+    assertFunctionUsesTimes(wat, '$$messageEncode', 'call $$messageRoom', 1,
+      'the literal and the number are stored in one run of bytes');
+    assertFunctionUses(wat, '$$messageEncode', ['i32.store8', 'i32.store'],
+      'the literal is a byte and the number is four');
+    assertFunctionUsesTimes(wat, '$$messageDecode', 'call $$messageTake', 1,
+      'a decoder takes the bytes of both at once');
+    assertFunctionUses(wat, '$$messageDecode', ['i32.load8_u', 'i32.load', 'struct.new'],
+      'the tuple is made from the literal and the number');
+  });
+
+  test('a union of tuples that holds its own type through a class compiles', async () => {
+    let wat = await watOf(`${fixtures}/tuple-union-of-itself.zena`);
+    // The union's function and the function of `Box<Chain>`.
+    isTrue(definitions(wat, '$$messageEncode') >= 2,
+      'the union and the class each have an encoder');
+  });
+
+  test('a union whose tuples hold two types in one field is an error', async () => {
+    let message = await compileError(`${fixtures}/tuple-union-one-slot.zena`);
+    isTrue(message.contains("A worker message cannot hold the union"),
+      `expected the error to name the union, got: ${message}`);
+    isTrue(message.contains('holds in one field'),
+      `expected the error to say why, got: ${message}`);
+  });
+
   test('an interface of the standard library is an error', async () => {
     let message = await compileError(`${fixtures}/library-interface-in-message.zena`);
     isTrue(message.contains("A worker message cannot hold the standard library's " +

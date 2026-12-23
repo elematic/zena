@@ -1,0 +1,255 @@
+// A union of tuples in a worker message: `Option<T>`, `Result<T, E>` and
+// unions a program writes, through `encode` and `decode` of zena:worker
+// and through a typed channel. `message_codec_test.zena` covers the
+// types these are made of.
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue } from 'zena:assert';
+import { Own, Result, fixed } from 'zena:core';
+import {
+  MessageReader,
+  MessageWriter,
+  Receiver,
+  Sendable,
+  Sender,
+  byteChannel,
+  channel,
+  decode,
+  encode,
+  spawn,
+} from 'zena:worker';
+
+/** A reading: a count, a name, or a point. */
+type Reading = (0, i32, _) | (1, String, _) | (2, f64, f64);
+
+/** Two members whose second elements are numbers of different widths. */
+type Width = (0, i8) | (1, i32);
+
+type Page = {title: String, next: Option<i32>};
+
+final class Item {
+  name: String;
+  var count: i32;
+  new(this.name, this.count);
+}
+
+final class Shelf {
+  first: Option<Item>;
+  second: Option<Item>;
+  new(this.first, this.second);
+}
+
+/** Writes `value`, sends the message through a channel, and reads it back. */
+async function crossing<T extends Sendable>(value: T): Future<T> {
+  let (sender, receiver) = byteChannel(1);
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  await sender.sendMessage(writer);
+  using reader = new MessageReader();
+  await receiver.receiveMessage(reader);
+  let result = decode<T>(reader);
+  equal(reader.remaining, 0);
+  return result;
+}
+
+/** The bytes of a message that holds `value`. */
+function lengthOf<T extends Sendable>(value: T) {
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  return writer.length;
+}
+
+/** Halves each number it is sent, and says why when a number is odd. */
+async function halve(numbers: Own<Receiver<i32>>,
+    halves: Own<Sender<Result<i32, String>>>): Future<void> {
+  for await (let n in numbers) {
+    if (n % 2 == 0) {
+      await halves.send((true, n >> 1));
+    } else {
+      await halves.send((false, `${n} is odd`));
+    }
+  }
+}
+
+export let tests = suite('worker messages of tuple unions', () => {
+  test('an Option of a number comes back as the one it was', async () => {
+    let some: Option<i32> = (true, 41);
+    let none: Option<i32> = (false, _);
+    isTrue((await crossing(some)) == some);
+    isTrue((await crossing(none)) == none);
+    if (let (true, value) = await crossing(some)) {
+      equal(value, 41);
+    } else {
+      isTrue(false);
+    }
+  });
+
+  test('an Option of a string comes back as the one it was', async () => {
+    let some: Option<String> = (true, 'here');
+    let none: Option<String> = (false, _);
+    isTrue((await crossing(some)) == some);
+    isTrue((await crossing(none)) == none);
+  });
+
+  test('a Result comes back with its value or its error', async () => {
+    let ok: Result<i32, String> = (true, 7);
+    let failed: Result<i32, String> = (false, 'no room');
+    isTrue((await crossing(ok)) == ok);
+    let back = await crossing(failed);
+    if (let (false, reason) = back) {
+      equal(reason, 'no room');
+    } else {
+      isTrue(false);
+    }
+  });
+
+  test('a Result whose value and error are one type keeps which it was', async () => {
+    let ok: Result<String, String> = (true, 'same');
+    let failed: Result<String, String> = (false, 'same');
+    isTrue((await crossing(ok)) == ok);
+    isTrue((await crossing(failed)) == failed);
+    isFalse((await crossing(ok)) == failed);
+  });
+
+  test('a union of three tuples comes back as the member it was', async () => {
+    let count: Reading = (0, 12, _);
+    let name: Reading = (1, 'north', _);
+    let point: Reading = (2, 0.5, -2.25);
+    isTrue((await crossing(count)) == count);
+    isTrue((await crossing(name)) == name);
+    isTrue((await crossing(point)) == point);
+  });
+
+  test('numbers of two widths in one place come back whole', async () => {
+    let small: Width = (0, -3 as i8);
+    let large: Width = (1, 70000);
+    isTrue((await crossing(small)) == small);
+    isTrue((await crossing(large)) == large);
+  });
+
+  test('an Option in a tuple, a record and an array', async () => {
+    let pair: (Option<i32>, String) = ((true, 3), 'three');
+    isTrue((await crossing(pair)) == pair);
+    let page: Page = {title: 'first', next: (true, 2)};
+    isTrue((await crossing(page)) == page);
+    let last: Page = {title: 'last', next: (false, _)};
+    isTrue((await crossing(last)) == last);
+    let steps = fixed<Option<i32>>([(true, 1), (false, _), (true, 3)]);
+    let back = await crossing(steps);
+    equal(back.length, 3);
+    isTrue(back[0] == steps[0]);
+    isTrue(back[1] == steps[1]);
+    isTrue(back[2] == steps[2]);
+  });
+
+  test('an Option of a number has a fixed size', () => {
+    let some: Option<i32> = (true, 41);
+    let none: Option<i32> = (false, _);
+    equal(lengthOf(some), 5);
+    equal(lengthOf(none), 5);
+    equal(lengthOf(fixed<Option<i32>>([some, none, some])), 4 + 3 * 5);
+  });
+
+  test('an Option that may be null, and an Option in an Option', async () => {
+    let absent: Option<i32> | null = null;
+    let present: Option<i32> | null = (true, 9);
+    isTrue((await crossing(absent)) == null);
+    let back = await crossing(present);
+    if (back != null) {
+      isTrue(back == (true, 9));
+    } else {
+      isTrue(false);
+    }
+    let inner: Option<Option<String>> = (true, (true, 'deep'));
+    let hollow: Option<Option<String>> = (true, (false, _));
+    let outer: Option<Option<String>> = (false, _);
+    isTrue((await crossing(inner)) == inner);
+    isTrue((await crossing(hollow)) == hollow);
+    isTrue((await crossing(outer)) == outer);
+  });
+
+  test('an instance in two Options arrives as one instance', async () => {
+    let item = new Item('lamp', 2);
+    let back = await crossing(new Shelf((true, item), (true, item)));
+    if (let (true, first) = back.first) {
+      if (let (true, second) = back.second) {
+        equal(first.name, 'lamp');
+        isTrue(first === second);
+        first.count = 5;
+        equal(second.count, 5);
+        return;
+      }
+    }
+    isTrue(false);
+  });
+
+  test('a Result of a record or a class instance', async () => {
+    let found: Result<Page, Item> = (true, {title: 'index', next: (false, _)});
+    let other: Result<Page, Item> = (false, new Item('stray', 1));
+    if (let (true, page) = await crossing(found)) {
+      equal(page.title, 'index');
+    } else {
+      isTrue(false);
+    }
+    if (let (false, stray) = await crossing(other)) {
+      equal(stray.name, 'stray');
+      equal(stray.count, 1);
+    } else {
+      isTrue(false);
+    }
+  });
+
+  test('a worker answers with a Result on a typed channel', async () => {
+    let worker = spawn(halve);
+    isTrue(await worker.send(10));
+    isTrue(await worker.send(7));
+    if (let (true, (true, half)) = await worker.receive()) {
+      equal(half, 5);
+    } else {
+      isTrue(false);
+    }
+    if (let (true, (false, reason)) = await worker.receive()) {
+      equal(reason, '7 is odd');
+    } else {
+      isTrue(false);
+    }
+    worker.close();
+  });
+
+  test('an Option of a sender moves the sender', async () => {
+    let (carrier, carried) = channel<Option<Own<Sender<i32>>>>(2);
+    let (numbers, received) = channel<i32>(1);
+    isTrue(await carrier.send((true, numbers)));
+    isTrue(await carrier.send((false, _)));
+    if (let (true, (true, moved)) = await carried.receive()) {
+      isTrue(await moved.send(9));
+    } else {
+      isTrue(false, 'the sender did not arrive');
+    }
+    if (let (true, number) = await received.receive()) {
+      equal(number, 9);
+    } else {
+      isTrue(false, 'nothing arrived from the sender that moved');
+    }
+    if (let (true, (false, _)) = await carried.receive()) {
+      isTrue(true);
+    } else {
+      isTrue(false, 'the Option without a sender did not arrive');
+    }
+  });
+
+  test('an Option crosses a typed channel', async () => {
+    let (sender, receiver) = channel<Option<String>>(2);
+    await sender.send((true, 'first'));
+    await sender.send((false, _));
+    if (let (true, (true, text)) = await receiver.receive()) {
+      equal(text, 'first');
+    } else {
+      isTrue(false);
+    }
+    if (let (true, (false, _)) = await receiver.receive()) {
+      isTrue(true);
+    } else {
+      isTrue(false);
+    }
+  });
+});

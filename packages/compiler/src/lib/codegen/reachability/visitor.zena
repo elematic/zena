@@ -5,14 +5,15 @@ import {
 } from '../value-equality.zena';
 import {
   ElementsPart, EndPart, MessagePart, NotBuiltPart, NullablePart, ObjectPart, OpenPart,
-  RecordPart, ScalarPart, TextPart, TuplePart, messageClassFieldTypes, messageCountFunction,
+  RecordPart, ScalarPart, TextPart, TuplePart, TupleUnionPart, messageClassFieldTypes,
+  messageCountFunction,
   messageCountedElement, messageDefineFunction, messageEndFunction, messageEndIsTyped,
   messageRefusedClassFunction,
   messageEnterFunction, messageFunctionType, messageHoldsObject, messageKey,
   messageLeaveFunction, messageLibrary, messageNextReadFunction,
   messageNextWriteFunction, messageObjectFunction, messageOpenFunction, messagePartOf,
   messageReadHolderFunction, messageReadLaterFunction, messageReadStringFunction,
-  messageRecordFields, messageRoomFunction, messageTakeFunction,
+  messageRecordFields, messageRoomFunction, messageTakeFunction, messageUnionParts,
   messageWriteHolderFunction, messageWriteLaterFunction, messageWriteStringFunction,
   messageWrongObjectFunction,
 } from '../message-codec.zena';
@@ -1422,10 +1423,11 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       case NotBuiltPart {what}: {
         throw new Error(
           `A worker message cannot hold ${what} yet: the compiler writes ` +
-            "encoders for numbers, booleans, enums, strings, tuples, records " +
-            "without optional fields, arrays, classes and interfaces of the " +
-            "program, the standard library's classes that declare 'Sendable' " +
-            "(its collections and 'Box'), and 'T | null' of these " +
+            "encoders for numbers, booleans, enums, strings, tuples, unions of " +
+            "tuples, records without optional fields, arrays, classes and " +
+            "interfaces of the program, the standard library's classes that " +
+            "declare 'Sendable' (its collections and 'Box'), and 'T | null' " +
+            "of these " +
             "(docs/design/concurrency.md, stage 2)."
         );
       }
@@ -1556,6 +1558,11 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         this.#dispatchOf(record, model);
         for (let (_, fieldType) in messageRecordFields(record)) {
           this.noteMessageCodec(fieldType, buffer, model, encodes);
+        }
+      }
+      case TupleUnionPart {union}: {
+        for (let (_, written) in messageUnionParts(wasm, union)) {
+          this.noteMessageCodec(written, buffer, model, encodes);
         }
       }
       case ElementsPart {element}: {

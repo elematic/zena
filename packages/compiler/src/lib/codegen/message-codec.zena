@@ -10,18 +10,19 @@
  */
 import {
   ArrayType, BooleanType, BoolLiteralType, ClassType, EnumType, F32Type, F64Type,
-  FieldInfo, I16Type, I32Type, I64Type, I8Type, InterfaceType, NullType, NumLiteralType,
-  RecordType,
+  FieldInfo, HoleType, I16Type, I32Type, I64Type, I8Type, InterfaceType, NullType,
+  NumLiteralType, RecordType,
   StringLiteralType, TemplateLiteralType, TupleType, Type, U16Type, U32Type, U64Type,
   U8Type, UnionType, baseType, isVoidOrNeverType, typeToString,
 } from '../types.zena';
 import { WellKnown, isChannelEndClass, isWellKnown } from '../well-known.zena';
 import { getClassKey, getTypeUniqueKey, unwrapAliases } from './codegen-utils.zena';
 import {
-  effectiveImplementsListInCodegen, sortedOptionalNames, substituteTypeParamsInCodegen,
-  unwrapExtensionType,
+  boxedTupleUnionLayout, effectiveImplementsListInCodegen, sortedOptionalNames,
+  substituteTypeParamsInCodegen, unwrapExtensionType,
 } from './type-mapping.zena';
 import { WasmModule, WasmStruct } from './wasm-module.zena';
+import { ValTypeI32 } from './wasm.zena';
 
 export { messageLibrary } from './wasm-module.zena';
 
@@ -166,6 +167,16 @@ export sealed class MessagePart {
   /** A record: its fields in the order of their names. */
   case RecordPart(record: RecordType)
   /**
+   * A union of tuples (`Option<T>`, `Result<T, E>`): the slots that a
+   * value of the union is laid out in (`boxedTupleUnionLayout`), in the
+   * layout's order, each as the type `messageUnionSlots` gives it. The
+   * literals that tell the members apart are in slots too, so the bytes
+   * say which member the value is. A member leaves the slots it does
+   * not use at zero or null, and those are written like any value.
+   * `union` has tuples for its members, without aliases.
+   */
+  case TupleUnionPart(union: UnionType)
+  /**
    * An array: its length, then its elements. `fillable` is whether a
    * decoder can make one: an array whose elements cannot be assigned
    * (`ImmutableArray<T>`, an array literal) can be written and not
@@ -251,22 +262,23 @@ export function messagePartOf(wasm: WasmModule, t: Type): MessagePart {
         new RecordPart(record)
       }
     }
-    case UnionType {types}: {
-      var only: Type | null = null;
-      var others = 0;
-      var nullable = false;
-      for (let member in types) {
-        if (member is NullType) {
-          nullable = true;
-        } else {
-          only = member;
-          others += 1;
-        }
-      }
-      if (nullable && others == 1 && only != null) {
-        new NullablePart(only)
+    case UnionType as union: {
+      let others = new GrowableArray<Type>();
+      let nullable = unionMembers(union, others);
+      if (others.length == 1) {
+        if (nullable) new NullablePart(others[0]) else messagePartOf(wasm, others[0])
       } else {
-        new NotBuiltPart(`the union '${typeToString(cur)}'`)
+        let tuples = tupleUnionOf(others);
+        if (tuples == null) {
+          new NotBuiltPart(`the union '${typeToString(union)}'`)
+        } else if (messageUnionSlots(wasm, tuples) == null) {
+          new NotBuiltPart(`the union '${typeToString(union)}', two of whose tuples have ` +
+              'elements of different types that a value of the union holds in one field,')
+        } else if (nullable) {
+          new NullablePart(tuples)
+        } else {
+          new TupleUnionPart(tuples)
+        }
       }
     }
     case ClassType as classType: {
@@ -303,6 +315,170 @@ export function messagePartOf(wasm: WasmModule, t: Type): MessagePart {
     }
     case _: new NotBuiltPart(`'${typeToString(cur)}'`)
   };
+}
+
+/**
+ * Adds the members of `union` that are not `null` to `into`, with the
+ * members of a member that is itself a union in its place. Whether
+ * `null` was one of them.
+ */
+function unionMembers(union: UnionType, into: GrowableArray<Type>): boolean {
+  var nullable = false;
+  for (let member in union.types) {
+    let under = unwrapAliases(member);
+    if (under is NullType) {
+      nullable = true;
+    } else if (under is UnionType) {
+      nullable = unionMembers(under, into) || nullable;
+    } else {
+      into.push(member);
+    }
+  }
+  return nullable;
+}
+
+/**
+ * The union of `members` without aliases, when every member is a tuple
+ * that names all of its elements, or null.
+ */
+function tupleUnionOf(members: GrowableArray<Type>): UnionType | null {
+  let tuples = new GrowableArray<Type>();
+  for (let member in members) {
+    let under = unwrapAliases(member);
+    if (!(under is TupleType) || under.row != null) {
+      return null;
+    }
+    tuples.push(under);
+  }
+  return new UnionType(tuples);
+}
+
+/** `t`, and `null`. */
+function orNull(t: Type): Type {
+  let members = new GrowableArray<Type>();
+  let under = unwrapAliases(t);
+  if (under is UnionType) {
+    unionMembers(under, members);
+  } else {
+    members.push(t);
+  }
+  members.push(new NullType());
+  return new UnionType(members);
+}
+
+/** Whether a message writes a value of type `a` as it writes one of type `b`. */
+function writtenAlike(wasm: WasmModule, a: Type, b: Type): boolean {
+  let partA = messagePartOf(wasm, a);
+  let partB = messagePartOf(wasm, b);
+  if (let ScalarPart {scalar} = partA) {
+    return if (let ScalarPart {scalar as other} = partB) scalar == other else false;
+  }
+  if (partA is TextPart) {
+    return partB is TextPart;
+  }
+  if (let EndPart {end} = partA) {
+    return if (let EndPart {end as other} = partB) messageKey(end) == messageKey(other) else false;
+  }
+  let madeA = messageFunctionType(wasm, a);
+  let madeB = messageFunctionType(wasm, b);
+  if (madeA == null || madeB == null) {
+    return false;
+  }
+  if ((partA is OpenPart) != (partB is OpenPart)) {
+    return false;
+  }
+  return messageKey(madeA) == messageKey(madeB);
+}
+
+/**
+ * The type that each slot of a union of tuples is written as, in the
+ * order of the slots of `boxedTupleUnionLayout`, or null when `union`
+ * is not a union of tuples.
+ *
+ * A slot is written as the type that the members put in it. Where it
+ * holds a reference and some member leaves it empty, or puts `null` in
+ * it, that is the type and `null`. A slot that members fill with
+ * numbers of different types, `(0, i8) | (1, i32)`, holds each of them
+ * as an `i32` and is written as one. A slot that no member puts a
+ * value in has null here: nothing is written for it.
+ *
+ * Members share a slot when their elements have the same WebAssembly
+ * type, and two types of the language can have one: `(0, (i32, i32))`
+ * and `(1, (u32, u32))`. A message writes those two tuples through two
+ * functions, so such a union has no slots here (null), and no encoder.
+ */
+export function messageUnionSlots(wasm: WasmModule, union: Type): GrowableArray<Type | null> | null {
+  let layout = boxedTupleUnionLayout(wasm, union);
+  if (layout == null) {
+    return null;
+  }
+  let slots = new GrowableArray<Type | null>();
+  for (var s = 0; s < layout.slots.length; s += 1) {
+    var found: Type | null = null;
+    var empty = false;
+    for (var m = 0; m < layout.members.length; m += 1) {
+      let row = layout.memberSlots[m];
+      var filled = false;
+      for (var i = 0; i < row.length; i += 1) {
+        if (row[i] != s) {
+          continue;
+        }
+        var element = layout.members[m].elementTypes[i];
+        if (element is HoleType) {
+          continue;
+        }
+        match (messagePartOf(wasm, element)) {
+          case NothingPart: {
+            continue;
+          }
+          case NullablePart {inner}: {
+            empty = true;
+            element = inner;
+          }
+          case _: {}
+        }
+        filled = true;
+        let before = found;
+        if (before == null) {
+          found = element;
+        } else if (!writtenAlike(wasm, before, element)) {
+          let numbers = messagePartOf(wasm, before) is ScalarPart &&
+              messagePartOf(wasm, element) is ScalarPart;
+          if (!numbers || !(layout.slots[s] is ValTypeI32)) {
+            return null;
+          }
+          found = new I32Type();
+        }
+      }
+      empty = empty || !filled;
+    }
+    let written = found;
+    if (written == null || !empty || messagePartOf(wasm, written) is ScalarPart) {
+      slots.push(written);
+    } else {
+      slots.push(orNull(written));
+    }
+  }
+  return slots;
+}
+
+/**
+ * The slots of the union of a `TupleUnionPart` that a message has, in
+ * order: each slot's place in the layout, and the type it is written
+ * as (`messageUnionSlots`).
+ */
+export function messageUnionParts(wasm: WasmModule, union: UnionType): GrowableArray<(i32, Type)> {
+  let parts = new GrowableArray<(i32, Type)>();
+  let slots = messageUnionSlots(wasm, union);
+  if (slots != null) {
+    for (var s = 0; s < slots.length; s += 1) {
+      let written = slots[s];
+      if (written != null) {
+        parts.push((s, written));
+      }
+    }
+  }
+  return parts;
 }
 
 function extendsSendable(declared: InterfaceType): boolean {
@@ -395,6 +571,13 @@ export function messageHoldsObject(wasm: WasmModule, t: Type): boolean {
       var holds = false;
       for (let (_, fieldType) in messageRecordFields(record)) {
         holds = holds || messageHoldsObject(wasm, fieldType);
+      }
+      holds
+    }
+    case TupleUnionPart {union}: {
+      var holds = false;
+      for (let (_, written) in messageUnionParts(wasm, union)) {
+        holds = holds || messageHoldsObject(wasm, written);
       }
       holds
     }
@@ -580,6 +763,18 @@ export function messageFixedSize(wasm: WasmModule, t: Type): i32 {
       }
       total
     }
+    case TupleUnionPart {union}: {
+      var total = 0;
+      for (let (_, written) in messageUnionParts(wasm, union)) {
+        let size = messageFixedSize(wasm, written);
+        if (size < 0 || total < 0) {
+          total = -1;
+        } else {
+          total += size;
+        }
+      }
+      total
+    }
     case _: -1
   };
 }
@@ -593,6 +788,7 @@ export function messageFunctionType(wasm: WasmModule, t: Type): Type | null {
   return match (messagePartOf(wasm, t)) {
     case TuplePart {tuple}: tuple
     case RecordPart {record}: record
+    case TupleUnionPart {union}: union
     case ObjectPart {classType}: classType
     case OpenPart {type}: type
     case ElementsPart: {

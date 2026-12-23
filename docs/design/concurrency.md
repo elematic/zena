@@ -51,10 +51,12 @@ Built, with the document that describes each:
     [cycles](#cycles) arrive as cycles. A message can also hold
     [the standard library's collections](#the-standard-librarys-collections):
     `GrowableArray`, `HashMap`, `OrderedHashMap`, `HashSet`,
-    `OrderedHashSet` and `Box`. These do not work yet: the other
+    `OrderedHashSet` and `Box`, and
+    [unions of tuples](#unions-of-tuples) such as `Option<T>` and
+    `Result<T, E>`. These do not work yet: the other
     classes of the standard library, a field of the type `Sendable`
-    itself, a record with an optional field, and a union other than
-    `T | null`.
+    itself, a record with an optional field, and a union that is
+    neither `T | null` nor a union of tuples.
   - Channels of values: `Sender<T>`, `Receiver<T>` and `channel<T>()`.
   - `spawn`, which starts a worker at a function that takes a
     `Receiver<In>` and a `Sender<Out>`, and gives a `Worker<In, Out>`
@@ -1361,6 +1363,7 @@ A message does not describe itself. It holds, for each type:
 | An enum                                        | The number or string that its member stands for                                                      |
 | `String`                                       | A byte for its encoding, the count of its bytes as an `i32`, bytes                                   |
 | A tuple                                        | Its elements, in order                                                                               |
+| A union of tuples                              | The slots of the union's layout, in order ([Unions of tuples](#unions-of-tuples))                    |
 | A record                                       | Its fields, sorted by name                                                                           |
 | An array                                       | Its length as an `i32`, then its elements, or its length alone when the elements are late            |
 | `T \| null`                                    | A byte that says whether a value follows, then the value                                             |
@@ -1510,8 +1513,96 @@ be `null`, so it is written after every class instance in the message
 exists, and the encoder and the decoder come back to each entry for it. How much of the 60 to 110 ns that is
 has not been measured.
 
-Not built: `Option<T>` and `Result<T, E>`, which are unions of tuples,
-and the library's other classes.
+Not built: the library's other classes.
+
+##### Unions of tuples
+
+```zena
+type Reading = (0, i32, _) | (1, String, _) | (2, f64, f64);
+
+let (sender, receiver) = channel<Result<Reading, String>>();
+await sender.send((true, (1, 'north', _)));
+await sender.send((false, 'the sensor is off'));
+```
+
+`Option<T>` is the union `(true, T) | (false, _)`, `Result<T, E>` is
+`(true, T) | (false, E)`, and a program can declare a union of tuples
+of its own, as `Reading` is. A message can hold any of them, and
+`| null` of one. The union gets one function to encode it and one to
+decode it, as a tuple does.
+
+A value of such a union is one of the union's tuples. The constants at
+the front of the tuples say which one: `true` and `false` in a
+`Result`, and 0, 1 and 2 in `Reading`.
+
+A variable or a field holds such a value as a reference to one tuple.
+The compiler has a second form for the value, and a message is written
+from that form. A function that returns an `inline Result<T, E>`
+allocates no tuple. It returns several WebAssembly values, and each of
+them is called a slot here. The list of a union's slots is its layout
+(`InlineLayout` in
+`packages/compiler/src/lib/codegen/type-mapping.zena`).
+
+The compiler makes the layout from the elements of the tuples. Elements
+at the same place in two tuples share a slot when they have the same
+WebAssembly type, and otherwise each gets a slot of its own.
+`Result<i32, String>` has three slots: one for the `true` or `false`,
+one for the `i32` of `(true, i32)` and one for the `String` of
+`(false, String)`. A value fills the slots of its own tuple, and its
+other slots hold zero or null. An element that is itself a tuple or a
+union of tuples is one slot, a reference: in `Result<Reading, String>`
+the `Reading` is one slot, and its own encoder writes it.
+
+A message holds the value of each slot, in the order of the layout's
+list. The encoder takes the value apart into its slots and writes each
+slot. The decoder reads each slot, and then makes the tuple that the
+constants say the value is. So `(false, 'the sensor is off')` as a
+`Result<i32, String>` is three parts: the byte 0 for `false`; four
+bytes of zero for the `i32` slot, which this value does not use; and
+the `String` slot, which is a byte that says a string follows and then
+the string.
+
+What a slot is written as depends on what the tuples put in it:
+
+| What the tuples put in the slot                                                                        | The slot is written as |
+| ------------------------------------------------------------------------------------------------------ | ---------------------- |
+| Numbers of one type, or `true` and `false`. A tuple that puts nothing in it leaves a zero              | That type              |
+| A reference of one type `T`, from every tuple: the two `String`s of `Result<String, String>`           | `T`                    |
+| A reference of one type `T`, such as a `String`, and some tuple puts nothing in it, or has `T \| null` | `T \| null`            |
+| Numbers of different types that are one type in WebAssembly: an `i8` and an `i32` are both an `i32`    | An `i32`               |
+| Nothing: the third place of `(0, i32, _) \| (1, String, _)`. The layout keeps a slot for such a place  | Nothing                |
+
+An `Option<i32>` takes five bytes whether or not it has a value: one
+for the boolean and four for the number. So the encoder of an array of
+them asks the writer for room once, for all the elements, as the
+encoder of an array of numbers does.
+
+One alternative was not built. A message could hold the number of the
+value's tuple and then only that tuple's elements, which leaves out the
+bytes of the slots that the value does not use. That needs code for
+each tuple in the encoder and in the decoder. The slots were chosen
+because the compiler already had code that takes a value apart into its
+slots, which pattern matching and `==` use, and code that makes a value
+from its slots, which runs when an `inline` result is stored in a
+field.
+
+Two limits:
+
+- The compiler reports an error for a message of the union
+  `(0, (i32, i32)) | (1, (u32, u32))`. The tuple types `(i32, i32)` and
+  `(u32, u32)` are one struct in WebAssembly, so they share a slot.
+  Each of the two types has an encoder of its own, and the compiler
+  does not yet compare the two encoders to see that one would do for
+  both. Numbers that share a slot need no such comparison, because the
+  slot holds every one of them as an `i32`. The checker accepts the
+  union as Sendable. The error comes when the compiler generates code,
+  as it does for every Sendable type that has no encoder yet, and it
+  names the union.
+- A union of tuples that has itself as an element,
+  `type Chain = (true, i32, Chain) | (false, _, _)`, does not compile,
+  in a message or out of one
+  ([#1915](https://github.com/elematic/zena/issues/1915)). With the
+  element in a `Box<Chain>` it compiles and can be sent.
 
 ##### An array whose elements cannot be assigned
 
@@ -2085,7 +2176,8 @@ stage it needs.
    interfaces of a program, with identity within a message and cycles;
    the standard library's collections; `Sender<T>` and `Receiver<T>`;
    `spawn` with an entry that takes typed ends; `for await` over a
-   receiver or a worker; channel ends in messages. Left, in this order:
+   receiver or a worker; channel ends in messages; unions of tuples.
+   Left, in this order:
    an `Error` in a message, and an encoder that a class writes for
    itself ([decision 12](#decisions)).
 3. Stop on drop and on cancellation, `join()`, errors across, and

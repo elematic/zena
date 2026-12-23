@@ -408,6 +408,13 @@ the generic one at the end's type argument and stores it in
 `messageEncoders` or `messageDecoders` under the end's key, where
 lowering finds it.
 
+A union of tuples (`TupleUnionPart`: `Option<T>`, `Result<T, E>`) gets
+a function as a tuple does. Its parts are the slots of the union's
+layout and not the elements of its tuples, so the visitor goes down
+through the types that `messageUnionParts` gives: a slot that some
+tuple leaves empty is written as `T | null`, and a slot that tuples
+fill with numbers of different types as an `i32`.
+
 A class's function is registered before its fields are walked, which is
 what ends the walk of a class that holds its own type. A decoder makes
 the instance without a constructor, so the visitor instantiates the
