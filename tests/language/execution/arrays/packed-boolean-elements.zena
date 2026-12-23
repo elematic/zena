@@ -1,0 +1,87 @@
+// @mode: run
+// @invoke: main
+// @result: 0
+// An array of `boolean` stores each element in a byte, like an array of
+// `u8`, and reads it back as `true` or `false`. This goes through each way
+// an element is read or written: the index operators, the fill of a new
+// array, a literal, `for`/`in`, a buffer that grows, and an array behind
+// the `Array` interface.
+
+import { FixedArray, GrowableArray, growable } from 'zena:core';
+
+function countTrue(flags: Array<boolean>) {
+  var count = 0;
+  for (var i = 0; i < flags.length; i += 1) {
+    if (flags[i]) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function sieve(size: i32) {
+  let flags = new FixedArray<boolean>(size, true);
+  var primes = 0;
+  for (var i = 2; i <= size; i += 1) {
+    if (flags[i - 1]) {
+      primes += 1;
+      var k = i + i;
+      while (k <= size) {
+        flags[k - 1] = false;
+        k += i;
+      }
+    }
+  }
+  return primes;
+}
+
+export function main(): i32 {
+  // A new array is filled with its initial value.
+  let set = new FixedArray<boolean>(5, true);
+  if (!set[0] || !set[4]) return 1;
+  let clear = new FixedArray<boolean>(5, false);
+  if (clear[0] || clear[4]) return 2;
+
+  // A write is read back, and leaves its neighbours alone.
+  clear[2] = true;
+  if (!clear[2]) return 3;
+  if (clear[1] || clear[3]) return 4;
+  set[2] = false;
+  if (set[2]) return 5;
+  if (!set[1] || !set[3]) return 6;
+
+  // An element is a boolean wherever a boolean is: `!`, `&&`, `==`.
+  if (!(set[1] && !set[2])) return 7;
+  if (set[1] != clear[2]) return 8;
+
+  // `for`/`in` reads each element.
+  var seen = 0;
+  for (let flag in set) {
+    if (flag) {
+      seen += 1;
+    }
+  }
+  if (seen != 4) return 9;
+
+  // A literal, and an array that grows past its first buffer.
+  let flags = growable([true, false, true]);
+  for (let i in 0..40) {
+    flags.push(i % 3 == 0);
+  }
+  if (flags.length != 43) return 10;
+  if (!flags[0] || flags[1] || !flags[2]) return 11;
+  if (!flags[3] || flags[4] || flags[5] || !flags[6]) return 12;
+  if (!flags[42]) return 13;
+
+  // Behind the interface, where the element is read through a method.
+  if (countTrue(set) != 4) return 14;
+  if (countTrue(flags) != 16) return 15;
+  let empty = new GrowableArray<boolean>();
+  if (countTrue(empty) != 0) return 16;
+
+  // 25 primes up to 100, 669 up to 5000.
+  if (sieve(100) != 25) return 17;
+  if (sieve(5000) != 669) return 18;
+
+  return 0;
+}

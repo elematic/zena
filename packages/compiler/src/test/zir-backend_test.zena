@@ -2750,6 +2750,28 @@ export let tests = suite('zir backend', () => {
       'tuple-Option async gen should not instantiate Some or None classes');
   });
 
+  test('a boolean array element is stored in a byte', async (ctx) => {
+    // A packed element is read with array.get_u, and a full-width one
+    // with array.get. The size and the index are parameters, so the
+    // array cannot be replaced by its elements.
+    let result = await compileWithZirStdlibAt(dedentRaw`
+        export function countSet(size: i32, cleared: i32): i32 {
+          let flags = new FixedArray<boolean>(size, true);
+          flags[cleared] = false;
+          var count = 0;
+          for (var i = 0; i < size; i += 1) {
+            if (flags[i]) {
+              count += 1;
+            }
+          }
+          return count;
+        }
+        `, 2);
+    let packedRead = growable<String>(['array.get_u']);
+    assertFunctionUses(result, '$countSet', packedRead,
+        'a boolean element is an i8, read unsigned');
+  });
+
   test('emits 600+ sequential merge blocks and conditional globals in O(1) call stack', async (ctx) => {
     // Regression test for ZirFunctionEmitter.#wrapMerges O(N) wasm call-stack
     // exhaustion on large modules / long chains of sequential branches and
