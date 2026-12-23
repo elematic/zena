@@ -70,7 +70,7 @@ The other files:
 ## Comparing implementations
 
 ```sh
-npm run bench:awfy -- Richards Sieve
+npm run bench:awfy -- --implementations js-v8,zena-wasmtime,zena-v8 Richards Sieve
 ```
 
 ```
@@ -91,15 +91,18 @@ Standard deviation as a percentage of the mean: of the iterations within a proce
 `compare/compare.zena` runs the benchmarks on several implementations. A
 cell is the mean time of an iteration in milliseconds, half the width of
 that mean's 95% confidence interval and, in parentheses, the mean relative
-to one implementation's. With no benchmark named it runs all 14. Run it
-from the repository's root, on a machine that is doing nothing else: it
-prints the load average it started at.
+to one implementation's. With no benchmark named it runs all 14, and with
+no `--implementations` it runs every implementation. Run it from the
+repository's root, on a machine that is doing nothing else: it prints the
+load average it started at.
 
 | Implementation  | What runs                                                             |
 | :-------------- | :-------------------------------------------------------------------- |
 | `js-v8`         | The suite's JavaScript version, on Node                               |
 | `zena-wasmtime` | This port at `-O2`, on Wasmtime (`zena run`)                          |
 | `zena-v8`       | This port at `-O2` for the `zena-js` target (`harness-js.zena`), Node |
+| `rust-wasmtime` | The Rust version in `rust/` at `opt-level=3`, on `wasmtime run`       |
+| `rust-v8`       | The same module, on Node                                              |
 
 How a time is taken:
 
@@ -190,6 +193,63 @@ Where the Java version throws `NotImplemented`, so does this one: in the
 `json-input.zena` holds the Json benchmark's input, a single line of 25,820
 characters. It was copied from the JavaScript version by a command, not
 typed.
+
+## The Rust version
+
+The suite has no version in Rust, so `rust/` holds one, ported from the
+JavaScript version file by file. It is one crate with no dependencies, and
+`rustc` builds it without Cargo:
+
+```sh
+rustc --edition 2021 --target wasm32-unknown-unknown --crate-type cdylib \
+  -C opt-level=3 -C lto=fat -C codegen-units=1 -C panic=abort -C strip=symbols \
+  benchmarks/are-we-fast-yet/rust/harness.rs -o benchmarks/out/are-we-fast-yet/rust.wasm
+wasmtime run benchmarks/out/are-we-fast-yet/rust.wasm Richards 3 100
+```
+
+**How it reaches the system.** Rust's standard library for
+`wasm32-unknown-unknown` has no arguments, no clock and no output.
+`rust/host.rs` imports the five functions of WASI preview 1 that the
+harness needs (`args_sizes_get`, `args_get`, `fd_write`, `clock_time_get`
+and `proc_exit`), and the module exports `_start` and `memory`, which makes
+it a WASI command. It runs under `wasmtime run`, and on Node through
+`compare/run-wasi-on-node.js`, which uses `node:wasi`. `zena run` cannot
+run it, because `zena` gives a core module no imports. So `rust-wasmtime`
+runs on the `wasmtime` command of the development shell and
+`zena-wasmtime` on the Wasmtime that `zena` embeds. The repository's flake
+pins both to one version; check `wasmtime --version` against the
+`wasmtime` entry of `Cargo.lock` when the command comes from elsewhere.
+
+**How it holds objects.** Rust has no garbage collector, so each kind of
+object is held the way a Rust program would hold it:
+
+- An object with one owner is owned by it. Towers' disks, Richards'
+  packets and Storage's tree are in a `Box`, and Bounce's balls, NBody's
+  bodies and Queens' boards are inline in an array.
+- An object that several others refer to is reference-counted (`Rc`), with
+  a `Cell` or `RefCell` around each field that changes: List's elements,
+  DeltaBlue's variables and constraints, and Havlak's blocks, loops and
+  union-find nodes.
+- Reference counting never frees a cycle, so the port breaks each one.
+  Havlak's graph empties its blocks' edge lists when it is dropped, and
+  DeltaBlue empties its variables' constraint lists at the end of a run,
+  where the suite's C++ version deletes the objects it has tracked. A
+  loop's reference to its parent is a weak one.
+- Richards' tasks are in the scheduler's table, and refer to each other by
+  their index in it.
+- CD's red-black tree holds its nodes by raw pointer, in `unsafe` code, as
+  the standard library's linked list does: a node points to its parent and
+  its children. Apart from that tree and the WASI calls of `host.rs`, the
+  port is safe Rust.
+- A small value is copied where the other versions share an object: CD's
+  vectors and call signs, and DeltaBlue's strengths.
+- Where the other versions have subclasses of one class, or a field of any
+  type, there is an `enum`: the kinds of JSON value, and the data of a
+  Richards task.
+
+An object is freed when its owner is dropped, so an iteration's time has
+the freeing of everything it allocated in it. Storage shows this most: it
+allocates 5.5 million small arrays in an iteration and frees each one.
 
 ## Workarounds
 

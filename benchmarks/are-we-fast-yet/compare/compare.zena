@@ -79,6 +79,8 @@ let implementations = [
   ('js-v8', "the suite's JavaScript version, on Node"),
   ('zena-wasmtime', 'the Zena port at -O2, on Wasmtime (`zena run`)'),
   ('zena-v8', 'the Zena port at -O2 for the zena-js target, on Node'),
+  ('rust-wasmtime', 'the Rust port at opt-level 3, on Wasmtime (`wasmtime run`)'),
+  ('rust-v8', 'the Rust port at opt-level 3, on Node'),
 ];
 
 async function mustRun(argv: GrowableArray<String>, what: String): Future<void> {
@@ -126,11 +128,64 @@ async function fetchUpstream(): Future<String> {
 }
 
 /**
+ * Builds the Rust port as a Wasm module and returns the module's path. The
+ * module is a WASI preview 1 command (see `rust/host.rs`).
+ */
+async function buildRust(): Future<String> {
+  let module = `${outDirectory}/rust.wasm`;
+  await mustRun(
+    growable([
+      'rustc',
+      '--edition',
+      '2021',
+      '--target',
+      'wasm32-unknown-unknown',
+      '--crate-type',
+      'cdylib',
+      '-C',
+      'opt-level=3',
+      '-C',
+      'lto=fat',
+      '-C',
+      'codegen-units=1',
+      '-C',
+      'panic=abort',
+      '-C',
+      'strip=symbols',
+      `${sourceDirectory}/rust/harness.rs`,
+      '-o',
+      module,
+    ]),
+    'the build of the Rust port',
+  );
+  return module;
+}
+
+/**
+ * The command that runs `module`, a WASI preview 1 command, on the engine
+ * that the implementation called `name` ends with.
+ */
+function wasiCommand(name: String, module: String): GrowableArray<String> {
+  if (name.endsWith('-v8')) {
+    return growable([
+      'node',
+      '--no-warnings',
+      `${sourceDirectory}/compare/run-wasi-on-node.js`,
+      module,
+    ]);
+  }
+  return growable(['wasmtime', 'run', module]);
+}
+
+/**
  * Builds what the implementation called `name` needs and returns the
  * command that runs its harness, to which the harness's arguments are
  * appended.
  */
 async function prepare(name: String): Future<GrowableArray<String>> {
+  if (name.startsWith('rust-')) {
+    return wasiCommand(name, await buildRust());
+  }
   if (name == 'js-v8') {
     let upstream = await fetchUpstream();
     return growable(['node', `${upstream}/benchmarks/JavaScript/harness.js`]);
