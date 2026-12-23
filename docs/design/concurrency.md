@@ -56,11 +56,13 @@ Built, with the document that describes each:
     `Decimal`, and eight classes of `zena:time`, `Instant` and `Date`
     among them. It can hold
     [unions of tuples](#unions-of-tuples) such as `Option<T>` and
-    `Result<T, E>`. A record can have
+    `Result<T, E>`, and [unions of classes](#unions-of-classes) such
+    as `Start | Stop`. A record can have
     [optional fields](#optional-fields-of-a-record), and a field can
     have the type `Sendable` itself. These do not work yet: the other
-    classes of the standard library, and a union that is neither
-    `T | null` nor a union of tuples.
+    classes of the standard library, and a union that has an
+    interface, an array or a record among its members, or a tuple
+    beside a class.
   - Channels of values: `Sender<T>`, `Receiver<T>` and `channel<T>()`.
   - `spawn`, which starts a worker at a function that takes a
     `Receiver<In>` and a `Sender<Out>`, and gives a `Worker<In, Out>`
@@ -1368,6 +1370,7 @@ A message does not describe itself. It holds, for each type:
 | `String`                                       | A byte for its encoding, the count of its bytes as an `i32`, bytes                                                  |
 | A tuple                                        | Its elements, in order                                                                                              |
 | A union of tuples                              | The slots of the union's layout, in order ([Unions of tuples](#unions-of-tuples))                                   |
+| A union of classes                             | The number of the value's member as an `i32`, then the value ([Unions of classes](#unions-of-classes))              |
 | A record                                       | Its fields, sorted by name                                                                                          |
 | A record with optional fields                  | Its presence words, eight bytes each, then its fields ([Optional fields of a record](#optional-fields-of-a-record)) |
 | An array                                       | Its length as an `i32`, then its elements, or its length alone when the elements are late                           |
@@ -1454,8 +1457,8 @@ including the classes whose instances the program never puts in a
 message.
 
 For the same reason, one class of the list can stop the program from
-compiling. Some Sendable types have no encoder yet: a union that is
-neither `T | null` nor a union of tuples is one. A class that declares
+compiling. Some Sendable types have no encoder yet: a union with an
+array among its members is one. A class that declares
 `Sendable` and has a field of such a type passes the checker. When the
 class is in the list, the compiler reports the missing encoder, also
 when the program never puts an instance of the class in a message.
@@ -1624,12 +1627,12 @@ the `Reading` is one slot, and its own encoder writes it.
 The slots of a layout follow the order of the union's tuples, and a
 program can write a union with its tuples in either order. Every value
 of `(true, i32) | (false, String)` is a value of
-`(false, String) | (true, i32)`, so a program can write a message as
-one of them and read it as the other. A message therefore does not use
-the layout of the union as the program wrote it. The compiler sorts the
-union's tuples by their types as it prints them, which puts
-`(false, String)` before `(true, i32)`, and a message uses the layout
-of the sorted union. Every tuple of a union starts with a different
+`(false, String) | (true, i32)`, so a program can write a message with
+`encode` of one of them and read it with `decode` of the other. A
+message therefore does not use the layout of the union as the program
+wrote it. The compiler prints the type of each tuple as text and sorts
+the tuples by that text, which puts `(false, String)` before
+`(true, i32)`, and a message uses the layout of the sorted union. Every tuple of a union starts with a different
 constant, so the constants decide the order. In a `Result<i32, String>`
 the slot of the `String` is then before the slot of the `i32`.
 
@@ -1638,9 +1641,10 @@ list. The encoder takes the value apart into those slots and writes
 each slot. The decoder reads each slot, and then makes the tuple that
 the constants say the value is. So `(false, 'the sensor is off')` as a
 `Result<i32, String>` is written in three steps: the byte 0 for
-`false`; the `String` slot, which a `(true, i32)` leaves empty, so it
-is a byte that says a string follows and then the string; and four
-bytes of zero for the `i32` slot, which this value does not use.
+`false`; the `String` slot, which is written as a `String | null`
+because a `(true, i32)` leaves it empty, so here a byte that says a
+string follows and then the string; and four bytes of zero for the
+`i32` slot, which this value does not use.
 
 What a slot is written as depends on what the tuples put in it:
 
@@ -1683,6 +1687,109 @@ Two limits:
   in a message or out of one
   ([#1915](https://github.com/elematic/zena/issues/1915)). With the
   element in a `Box<Chain>` it compiles and can be sent.
+
+##### Unions of classes
+
+```zena
+final class Start {
+  name: String;
+  new(this.name);
+}
+
+final class Stop {
+  code: i32;
+  new(this.code);
+}
+
+final class Resize {
+  width: i32;
+  height: i32;
+  new(this.width, this.height);
+}
+
+type Command = Start | Stop | Resize;
+
+let (sender, receiver) = channel<Command>();
+await sender.send(new Stop(3));
+```
+
+A message can hold a union of classes, as `Command` is. The union can
+also have text among its members: `Stop | String`, or `'none' | Stop`.
+The union gets one function to encode it and one to decode it.
+`Command | null` is written as any `T | null` is: a byte that says
+whether a value follows, and then the `Command`.
+
+The members of the union are numbered from 0, in an order given below
+that makes `Stop` the number 2. A message holds the number of the
+value's member as an `i32`, and then the value, written as it is in a
+message whose type is that member. The `Stop` above is the number 2 and
+then what a message of the type `Stop` holds: the `i32` -1, which says
+that the message has not held this instance before, and its `code`.
+The encoder of `Stop` writes that part, as it does for a `Stop`
+anywhere in a message. So when the message holds the same instance in
+two places, it arrives as one object, whether or not both places are
+unions.
+
+The numbers do not depend on the order the program wrote the members
+in, for the reason given for [unions of tuples](#unions-of-tuples):
+every value of `Start | Stop` is a value of `Stop | Start`, and a
+program can write a message with `encode` of one and read it with
+`decode` of the other. The compiler puts the members in this order:
+
+1. Text, when the union has any. Every `String`, text literal and
+   template literal type among the members is this one member, and it
+   is written as a `String`.
+2. The classes, sorted by name. A generic class's name has its type
+   arguments, so `Box<i32>` and `Box<String>` are two members. Two
+   classes of one name are sorted by the paths of the source files
+   that declare them.
+
+So in `Command`, `Resize` is 0, `Start` is 1 and `Stop` is 2, and they
+are in `Stop | Resize | Start` too. All the ways to write one union
+share one encoder and one decoder.
+
+The encoder finds the value's member with a test for `String` and for
+each class. A test for a class passes for the classes that extend it,
+so a class is tested after every class that extends it. The decoder
+goes by the number, and throws when the message has a number that the
+union has no member for.
+
+A member can be a class that other classes extend. With
+`class Note` and `final class Reminder extends Note`, a value of
+`Note | Stop` can be a `Reminder`. Every value of the member `Note`, a
+plain `Note` too, is written as a value of an
+[open type](#types-with-several-classes) is: after the number of the
+member comes the number of the instance's class, and then the
+instance. So a `Reminder` arrives as a `Reminder`.
+
+A union whose members are all text, `'read' | 'write'`, is written as a
+`String`, with no number. The decoder does not check that the text it
+reads is one of the union's literals. The sender had a value of the
+type, and the encoder for that type wrote the message. A decoder leaves
+out the condition of a refinement type for the same reason
+([What a copy skips](#what-a-copy-skips)).
+
+Two alternatives were not built. One was to number the members in the
+order the program wrote them, which needs no sorting. Then a `Stop`
+would have one number in `Start | Stop` and another in `Stop | Start`,
+and a message written as one and read as the other would give a wrong
+value. The checker reports no error for such a program, because a
+value of one union is a value of the other.
+
+The other was to treat the union as an open type: to write no number
+for the member, and in its place the number of the instance's class in
+a list of all the classes that a value of the union can be. A class is
+in such a list only when the program makes an instance of it, so the
+compiler can finish the list only after it has seen the whole program.
+An open type needs that, because the classes under it are not named
+where the type is written. A union names its members, so the compiler
+numbers them where it meets the union. A member that other classes
+extend, as `Note` is, still has the list of its own classes.
+
+Not built: a union with an interface among its members, such as
+`Shape | String`; a union with an array or a record among its members;
+and a union of tuples and classes together. The compiler reports an
+error that names the union.
 
 ##### Optional fields of a record
 
@@ -2366,7 +2473,8 @@ stage it needs.
    the standard library's collections; `Sender<T>` and `Receiver<T>`;
    `spawn` with an entry that takes typed ends; `for await` over a
    receiver or a worker; channel ends in messages; unions of tuples;
-   records with optional fields; a field of the type `Sendable`.
+   unions of classes; records with optional fields; a field of the
+   type `Sendable`.
    Left, in this order:
    an `Error` in a message, and an encoder that a class writes for
    itself ([decision 12](#decisions)).
