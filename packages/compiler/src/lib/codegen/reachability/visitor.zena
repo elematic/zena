@@ -6,7 +6,7 @@ import {
 import {
   ElementsPart, MessagePart, NotBuiltPart, NullablePart, ObjectPart, OpenPart, RecordPart,
   ScalarPart, TextPart, TuplePart, messageClassFieldTypes, messageCountFunction,
-  messageDefineFunction, messageRefusedClassFunction,
+  messageCountedElement, messageDefineFunction, messageRefusedClassFunction,
   messageEnterFunction, messageFunctionType, messageHoldsObject, messageKey,
   messageLeaveFunction, messageLibrary, messageNextReadFunction,
   messageNextWriteFunction, messageObjectFunction, messageOpenFunction, messagePartOf,
@@ -1422,8 +1422,9 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           `A worker message cannot hold ${what} yet: the compiler writes ` +
             "encoders for numbers, booleans, enums, strings, tuples, records " +
             "without optional fields, arrays, classes and interfaces of the " +
-            "program, and 'T | null' of these (docs/design/concurrency.md, " +
-            "stage 2)."
+            "program, the standard library's classes that declare 'Sendable' " +
+            "(its collections and 'Box'), and 'T | null' of these " +
+            "(docs/design/concurrency.md, stage 2)."
         );
       }
       case OpenPart {type}: {
@@ -1553,6 +1554,14 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         for (let field in messageClassFieldTypes(wasm, classType)) {
           this.noteMessageCodec(field.type, buffer, model, encodes);
           late = late || field.late;
+          if (encodes && field.countedBy != null) {
+            // The elements a counted array holds are written by the
+            // class's late function when they can hold instances. A
+            // decoder reads the array as any array, with that array's
+            // own late function.
+            let (_, waits) = messageCountedElement(wasm, field);
+            late = late || waits;
+          }
         }
         if (late) {
           this.#noteMessageLate(type, buffer, model, encodes);

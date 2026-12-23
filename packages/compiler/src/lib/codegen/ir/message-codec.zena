@@ -27,9 +27,9 @@ import {
 } from '../wasm-module.zena';
 import { typeToValType } from '../type-mapping.zena';
 import {
-  ElementsPart, MessagePart, MessageScalar, NotBuiltPart, NullablePart, ObjectPart,
-  OpenPart, RecordPart, ScalarPart, TextPart, TuplePart, messageClassFields,
-  messageCountFunction, messageDefineFunction, messageEnterFunction,
+  ElementsPart, MessagePart, MessageScalar, NotBuiltPart, NothingPart, NullablePart,
+  ObjectPart, OpenPart, RecordPart, ScalarPart, TextPart, TuplePart, messageClassFields,
+  messageCountFunction, messageCountedElement, messageDefineFunction, messageEnterFunction,
   messageExactPartOf, messageFixedSize, messageFunctionType, messageHoldsObject,
   messageKey, messageLeaveFunction, messageLibrary, messageNextReadFunction,
   messageNextWriteFunction, messageObjectFunction, messageOpenFunction,
@@ -274,6 +274,7 @@ function encodeValue(cx: LoweringContext, t: Type, writer: i32, value: i32): voi
       cx.b.br(doneB, noValues());
       cx.b.switchTo(doneB);
     }
+    case NothingPart: {}
     case NotBuiltPart {what}: {
       bail(cx, `message of ${what}`);
     }
@@ -376,34 +377,80 @@ function encodeObject(cx: LoweringContext, ct: ClassType, writer: i32, value: i3
   cx.b.switchTo(newB);
   cx.b.emitVoid(IrOp.struct_set, cx.b.pushExtra(twoValues(value, number)), numberRef);
   var late = false;
+  var countedWaits = false;
+  // The fields that are written with the instance, in runs that
+  // `encodeParts` writes together. A counted array ends a run.
+  var run = new GrowableArray<(Type, i32)>();
   for (let field in messageClassFields(cx.wasm, ct, st)) {
-    late = late || field.late;
+    if (field.late) {
+      late = true;
+      continue;
+    }
+    let held = fieldOf(cx, st, value, field.name);
+    let counter = field.countedBy;
+    if (counter == null) {
+      run.push((field.type, held));
+      continue;
+    }
+    encodeParts(cx, writer, run);
+    run = new GrowableArray<(Type, i32)>();
+    // The array is written as an array of the elements it holds: their
+    // count, which is what a decoder of the array's type reads as its
+    // length, and then the elements, or nothing when they wait.
+    let (element, waits) = messageCountedElement(cx.wasm, field);
+    let count = fieldOf(cx, st, value, counter);
+    store(cx, IrOp.i32_store, region(cx, true, writer, constant(cx, 1), 4), count);
+    if (waits) {
+      // A decoder makes the array here and hands it to the reader, so
+      // the instance is handed to the writer here: its late function
+      // writes the elements.
+      countedWaits = true;
+      writeLater(cx, true, ct, writer, value);
+    } else {
+      encodeElements(cx, writer, held, arrayOf(cx, cx.valueTypeOf(held)), element, count);
+    }
   }
-  encodeParts(cx, writer, fieldParts(cx, ct, st, value, false));
+  encodeParts(cx, writer, run);
   callHelper(cx, messageLeaveFunction, twoValues(writer, number));
   if (late) {
+    if (countedWaits) {
+      // The class's one late function would be handed the instance twice.
+      bail(cx, 'message of a class with a counted array and late fields');
+    }
     writeLater(cx, true, ct, writer, value);
   }
   cx.b.br(doneB, noValues());
   cx.b.switchTo(doneB);
 }
 
+/** The field `name` of the instance `value`, whose struct is `st`. */
+function fieldOf(cx: LoweringContext, st: WasmStruct, value: i32, name: String) {
+  let slot = st.fields[st.fieldIndexByName(name)];
+  return cx.b.emit(IrOp.struct_get, slot.type, value, cx.b.addRef(new IrRefField(st, name)));
+}
+
 /**
- * The fields of the instance `value` that are written with it, or the
- * ones that are written late: the type of each, and its value.
+ * Writes what the late function of the class `ct` writes for the
+ * instance `value`: the elements that a counted array holds, when they
+ * wait, and the late fields.
  */
-function fieldParts(cx: LoweringContext, ct: ClassType, st: WasmStruct, value: i32,
-    late: boolean) {
+function encodeLateParts(cx: LoweringContext, ct: ClassType, st: WasmStruct, writer: i32,
+    value: i32) {
   let parts = new GrowableArray<(Type, i32)>();
   for (let field in messageClassFields(cx.wasm, ct, st)) {
-    if (field.late != late) {
-      continue;
+    let counter = field.countedBy;
+    if (counter != null) {
+      let (element, waits) = messageCountedElement(cx.wasm, field);
+      if (waits) {
+        let held = fieldOf(cx, st, value, field.name);
+        encodeElements(cx, writer, held, arrayOf(cx, cx.valueTypeOf(held)), element,
+            fieldOf(cx, st, value, counter));
+      }
+    } else if (field.late) {
+      parts.push((field.type, fieldOf(cx, st, value, field.name)));
     }
-    let slot = st.fields[st.fieldIndexByName(field.name)];
-    parts.push((field.type, cx.b.emit(IrOp.struct_get, slot.type, value,
-        cx.b.addRef(new IrRefField(st, field.name)))));
   }
-  return parts;
+  encodeParts(cx, writer, parts);
 }
 
 /**
@@ -533,6 +580,34 @@ function isPacked(vt: ValType) {
 }
 
 /**
+ * Writes the first `length` elements of `value`, an array of the wasm
+ * type `array` whose elements are of the type `element`: with one
+ * request for room when every element takes the same number of bytes.
+ */
+function encodeElements(cx: LoweringContext, writer: i32, value: i32, array: WasmArray,
+    element: Type, length: i32): void {
+  let size = messageFixedSize(cx.wasm, element);
+  let base = if (size >= 0) region(cx, true, writer, length, size) else -1;
+  let elementVt = typeToValType(cx.wasm, element);
+  countedLoop(cx, 0, length, (index) => {
+    var item = -1;
+    if (isPacked(array.elementType)) {
+      let op = if (isSignedNarrowIntType(element)) IrOp.array_get_s else IrOp.array_get_u;
+      item = cx.b.emit(op, i32Type(), value, index);
+    } else {
+      item = cx.reassertNonNull(
+          cx.b.emit(IrOp.array_get, array.elementType, value, index), elementVt);
+    }
+    if (size >= 0) {
+      let offset = cx.b.binary(IrOp.i32_mul, i32Type(), index, constant(cx, size));
+      storeFixed(cx, element, cx.b.binary(IrOp.i32_add, i32Type(), base, offset), 0, item);
+    } else {
+      encodeValue(cx, element, writer, item);
+    }
+  });
+}
+
+/**
  * The body of a type's encoder (`messageEncodeType` set): a function of
  * the writer and the value.
  */
@@ -556,8 +631,7 @@ export function lowerMessageEncodeFunction(cx: LoweringContext): IrBody {
   let part = functionPartOf(cx, t);
   if (let ObjectPart {classType} = part) {
     if (late) {
-      let st = classInfoOf(cx, classType).structType;
-      encodeParts(cx, writer, fieldParts(cx, classType, st, value, true));
+      encodeLateParts(cx, classType, classInfoOf(cx, classType).structType, writer, value);
     } else {
       encodeObject(cx, classType, writer, value);
     }
@@ -578,25 +652,7 @@ export function lowerMessageEncodeFunction(cx: LoweringContext): IrBody {
     if (late && !waits) {
       bail(cx, 'message late function of an array that does not wait');
     }
-    let size = messageFixedSize(cx.wasm, element);
-    let base = if (size >= 0) region(cx, true, writer, length, size) else -1;
-    let elementVt = typeToValType(cx.wasm, element);
-    countedLoop(cx, 0, length, (index) => {
-      var item = -1;
-      if (isPacked(array.elementType)) {
-        let op = if (isSignedNarrowIntType(element)) IrOp.array_get_s else IrOp.array_get_u;
-        item = cx.b.emit(op, i32Type(), value, index);
-      } else {
-        item = cx.reassertNonNull(
-            cx.b.emit(IrOp.array_get, array.elementType, value, index), elementVt);
-      }
-      if (size >= 0) {
-        let offset = cx.b.binary(IrOp.i32_mul, i32Type(), index, constant(cx, size));
-        storeFixed(cx, element, cx.b.binary(IrOp.i32_add, i32Type(), base, offset), 0, item);
-      } else {
-        encodeValue(cx, element, writer, item);
-      }
-    });
+    encodeElements(cx, writer, value, array, element, length);
   } else if (late) {
     bail(cx, 'message late function of a type without late parts');
   } else {
@@ -900,6 +956,7 @@ function decodeValue(cx: LoweringContext, t: Type, reader: i32): i32 {
       cx.b.switchTo(mergeB);
       merged
     }
+    case NothingPart: cx.b.emit(IrOp.ref_null, typeToValType(cx.wasm, t), -1, -1)
     case NotBuiltPart {what}: bail(cx, `message of ${what}`)
     case OpenPart {type}: callDecoder(cx, type, reader, true)
     case _: {

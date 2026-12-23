@@ -1,0 +1,329 @@
+// The standard library's collections in worker messages: a
+// `GrowableArray`, a `HashMap`, an ordered map, the sets and a `Box`
+// arrive with what they hold, and keep working in the receiver.
+// `message_object_test.zena` covers the classes a program declares, and
+// `message_cycle_test.zena` the cycles.
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue } from 'zena:assert';
+import { HashMap, HashSet, OrderedHashMap, OrderedHashSet } from 'zena:collections';
+import { Box, Own } from 'zena:core';
+import {
+  MessageReader,
+  MessageWriter,
+  Receiver,
+  Sendable,
+  Sender,
+  byteChannel,
+  decode,
+  encode,
+  spawn,
+} from 'zena:worker';
+
+/** Writes `value`, sends the message through a channel, and reads it back. */
+async function crossing<T extends Sendable>(value: T): Future<T> {
+  let (sender, receiver) = byteChannel(1);
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  await sender.sendMessage(writer);
+  using reader = new MessageReader();
+  await receiver.receiveMessage(reader);
+  let result = decode<T>(reader);
+  equal(reader.remaining, 0);
+  return result;
+}
+
+/** The bytes of a message that holds `value`. */
+function lengthOf<T extends Sendable>(value: T) {
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  return writer.length;
+}
+
+class Point(x: i32, y: i32)
+
+/** A scope of a program: its names, and the scopes inside it. */
+final class Scope {
+  name: String;
+  var parent: Scope | null = null;
+  symbols: HashMap<String, Symbol> = new HashMap<String, Symbol>();
+  children: GrowableArray<Scope> = new GrowableArray<Scope>();
+  new(this.name);
+
+  declare(name: String): Symbol {
+    let declared = new Symbol(name, this);
+    this.symbols[name] = declared;
+    return declared;
+  }
+
+  nest(name: String): Scope {
+    let child = new Scope(name);
+    child.parent = this;
+    this.children.push(child);
+    return child;
+  }
+}
+
+/** A name, which points back at the scope that declares it. */
+final class Symbol {
+  name: String;
+  scope: Scope | null;
+  new(this.name, this.scope);
+}
+
+/** A key that two instances never share: its hash is a number it was given. */
+final class Token implements Hashable {
+  #id: i32;
+  text: String;
+  new(this.#id, this.text);
+
+  operator ==(other: Token): boolean {
+    return this === other;
+  }
+
+  hashCode(): i32 {
+    return this.#id;
+  }
+}
+
+/** Holds one list twice. */
+final class Twice {
+  first: GrowableArray<i32>;
+  second: GrowableArray<i32>;
+  new(this.first, this.second);
+}
+
+/** Counts the words of each list it is sent. */
+async function countWords(
+  lists: Own<Receiver<GrowableArray<String>>>,
+  counts: Own<Sender<HashMap<String, i32>>>,
+): Future<void> {
+  for await (let words in lists) {
+    let seen = new HashMap<String, i32>();
+    for (let word in words) {
+      seen[word] = seen.getOr(word, 0) + 1;
+    }
+    await counts.send(seen);
+  }
+}
+
+export let tests = suite('collections in worker messages', () => {
+  test('a growable array arrives with the elements it holds', async () => {
+    let sent = new GrowableArray<i32>();
+    for (let i in 0..5) {
+      sent.push(i * i);
+    }
+    let received = await crossing(sent);
+    isFalse(received === sent);
+    equal(received.length, 5);
+    equal(received[0], 0);
+    equal(received[4], 16);
+    received.push(25);
+    equal(received.length, 6);
+    equal(received[5], 25);
+    equal(sent.length, 5);
+  });
+
+  test('the room a growable array keeps for more elements is not written', async () => {
+    let few = new GrowableArray<i64>();
+    few.push(1 as i64);
+    let before = lengthOf(few);
+    // Grows the array's room well past what it holds.
+    for (let i in 0..100) {
+      few.push(i as i64);
+    }
+    while (few.length > 1) {
+      few.pop();
+    }
+    equal(lengthOf(few), before);
+    let received = await crossing(few);
+    equal(received.length, 1);
+    equal(received[0], 1 as i64);
+  });
+
+  test('an empty growable array arrives empty and can grow', async () => {
+    let numbers = await crossing(new GrowableArray<i32>());
+    equal(numbers.length, 0);
+    numbers.push(7);
+    equal(numbers[0], 7);
+
+    let texts = await crossing(new GrowableArray<String>());
+    equal(texts.length, 0);
+    texts.push('first');
+    equal(texts[0], 'first');
+  });
+
+  test('growable arrays of strings, tuples and instances arrive', async () => {
+    let texts = new GrowableArray<String>();
+    texts.push('bolt');
+    texts.push('nut');
+    texts.push('washer');
+    texts.pop();
+    let receivedTexts = await crossing(texts);
+    equal(receivedTexts.length, 2);
+    equal(receivedTexts[1], 'nut');
+
+    let pairs = new GrowableArray<(String, i32)>();
+    pairs.push(('a', 1));
+    pairs.push(('b', 2));
+    let receivedPairs = await crossing(pairs);
+    let (name, count) = receivedPairs[1];
+    equal(name, 'b');
+    equal(count, 2);
+
+    let points = new GrowableArray<Point>();
+    points.push(new Point(1, 2));
+    points.push(new Point(3, 4));
+    let receivedPoints = await crossing(points);
+    equal(receivedPoints.length, 2);
+    isTrue(receivedPoints[1] == new Point(3, 4));
+    receivedPoints.push(new Point(5, 6));
+    equal(receivedPoints[2].x, 5);
+  });
+
+  test('a growable array that a message reaches twice arrives as one array', async () => {
+    let shared = new GrowableArray<i32>();
+    shared.push(1);
+    let received = await crossing(new Twice(shared, shared));
+    isTrue(received.first === received.second);
+    received.first.push(2);
+    equal(received.second.length, 2);
+  });
+
+  test('a map arrives with its entries and finds them', async () => {
+    let sent = new HashMap<String, i32>();
+    for (let i in 0..100) {
+      sent[`key ${i}`] = i;
+    }
+    sent.delete('key 50');
+    let received = await crossing(sent);
+    equal(received.size, 99);
+    equal(received.getOr('key 0', -1), 0);
+    equal(received.getOr('key 99', -1), 99);
+    isFalse(received.has('key 50'));
+    received['key 50'] = 50;
+    received['more'] = 100;
+    equal(received.size, 101);
+    equal(received.getOr('more', -1), 100);
+    var total = 0;
+    for (let {value} in received) {
+      total += value;
+    }
+    equal(total, 5050);
+  });
+
+  test('a map with number keys and array values arrives', async () => {
+    let sent = new HashMap<i32, GrowableArray<String>>();
+    let evens = new GrowableArray<String>();
+    evens.push('two');
+    evens.push('four');
+    sent[0] = evens;
+    sent[1] = new GrowableArray<String>();
+    let received = await crossing(sent);
+    equal(received.size, 2);
+    equal(received[0].length, 2);
+    equal(received[0][1], 'four');
+    equal(received[1].length, 0);
+  });
+
+  test('an ordered map keeps the order of its entries', async () => {
+    let sent = new OrderedHashMap<String, i32>();
+    sent['zebra'] = 1;
+    sent['apple'] = 2;
+    sent['mango'] = 3;
+    sent.delete('apple');
+    sent['apple'] = 4;
+    let received = await crossing(sent);
+    equal(received.size, 3);
+    var order = '';
+    for (let {key, value} in received) {
+      order = `${order}${key}=${value} `;
+    }
+    equal(order, 'zebra=1 mango=3 apple=4 ');
+    received['kiwi'] = 5;
+    var keys = '';
+    for (let key in received.keys()) {
+      keys = `${keys}${key} `;
+    }
+    equal(keys, 'zebra mango apple kiwi ');
+  });
+
+  test('sets arrive with their members', async () => {
+    let sent = new HashSet<String>();
+    sent.add('red');
+    sent.add('green');
+    let received = await crossing(sent);
+    equal(received.size, 2);
+    isTrue(received.has('red'));
+    isFalse(received.has('blue'));
+    received.add('blue');
+    equal(received.size, 3);
+
+    let ordered = new OrderedHashSet<i32>();
+    ordered.add(30);
+    ordered.add(10);
+    ordered.add(20);
+    let receivedOrdered = await crossing(ordered);
+    var order = '';
+    for (let member in receivedOrdered) {
+      order = `${order}${member} `;
+    }
+    equal(order, '30 10 20 ');
+  });
+
+  test('a box arrives with its value', async () => {
+    let received = await crossing(new Box<i32>(42));
+    equal(received.value, 42);
+    let text = await crossing(new Box<String>('boxed'));
+    equal(text.value, 'boxed');
+  });
+
+  test('a key that hashes by a number it holds is found in the received map', async () => {
+    let first = new Token(7, 'first');
+    let second = new Token(7, 'second');
+    let sent: HashMap<Token, i32> = {first => 1, second => 2};
+    let (map, one, two) = await crossing((sent, first, second));
+    equal(map.size, 2);
+    equal(map.getOr(one, -1), 1);
+    equal(map.getOr(two, -1), 2);
+    isFalse(map.has(new Token(7, 'first')));
+  });
+
+  test('cycles through a map and a growable array arrive', async () => {
+    let root = new Scope('root');
+    let inner = root.nest('inner');
+    root.declare('x');
+    inner.declare('y');
+    inner.declare('z');
+    let received = await crossing(root);
+    equal(received.name, 'root');
+    equal(received.children.length, 1);
+    let child = received.children[0];
+    isTrue(child.parent === received);
+    equal(child.symbols.size, 2);
+    isTrue(child.symbols['y'].scope === child);
+    isTrue(received.symbols['x'].scope === received);
+    // The received scopes keep working as the sent ones do.
+    let more = child.nest('more');
+    more.declare('w');
+    equal(child.children.length, 1);
+    isTrue(child.children[0].symbols.has('w'));
+  });
+
+  test('a worker takes growable arrays and answers with maps', async () => {
+    let worker = spawn(countWords);
+    let words = new GrowableArray<String>();
+    words.push('a');
+    words.push('b');
+    words.push('a');
+    isTrue(await worker.send(words));
+    worker.close();
+    if (let (true, counts) = await worker.receive()) {
+      equal(counts.size, 2);
+      equal(counts.getOr('a', 0), 2);
+      equal(counts.getOr('b', 0), 1);
+    } else {
+      isTrue(false, 'the counts are missing');
+    }
+    await worker.wait();
+  });
+});

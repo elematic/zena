@@ -7,6 +7,7 @@
 //
 //   ./target/release/zena run examples/workers/echo.zena
 import {Future} from 'zena:async';
+import {HashMap} from 'zena:collections';
 import {Own} from 'zena:core';
 import {Mark, monotonic} from 'zena:time';
 import {
@@ -561,6 +562,103 @@ async function measureEveryToken(tokens: i32, count: i32): Future<void> {
   );
 }
 
+/** Answers each growable array with the array it read. */
+async function echoGrowable(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  let arrays = new Receiver<GrowableArray<f64>>(input);
+  let replies = new Sender<GrowableArray<f64>>(output);
+  while (let (true, numbers) = await arrays.receive()) {
+    await replies.send(numbers);
+  }
+}
+
+/**
+ * The round trip of a `GrowableArray` of `numbers` numbers, to set
+ * beside `measureArrays`: a message holds the elements the array has
+ * and not the room it keeps for more.
+ */
+async function measureGrowable(numbers: i32, count: i32): Future<void> {
+  let (arrays, workerInput) = channel<GrowableArray<f64>>();
+  let (workerOutput, replies) = channel<GrowableArray<f64>>();
+  let worker = startWorker(echoGrowable, workerInput.takeBytes(), workerOutput.takeBytes());
+  let sent = new GrowableArray<f64>();
+  for (let i in 0..numbers) {
+    sent.push(i as f64);
+  }
+  let roundTrip = async () => {
+    await arrays.send(sent);
+    if (let (true, back) = await replies.receive()) {
+      return back[back.length - 1];
+    }
+    throw new Error('the worker stopped answering');
+  };
+  await roundTrip();
+  let start = monotonic();
+  var total = 0.0;
+  for (let i in 0..count) {
+    total += await roundTrip();
+  }
+  let each = microsecondsSince(start) / (count as f64);
+  let size = numbers * 8;
+  let megabytesPerSecond = (size as f64) * 2.0 / each;
+  if (total != ((numbers - 1) as f64) * (count as f64)) {
+    throw new Error(`the numbers changed on the way: ${total}`);
+  }
+  console.log(
+    `a growable array of ${numbers} numbers (${size} bytes) on typed channels, there and back: `
+      + `${each} us, ${megabytesPerSecond} MB/s`
+  );
+  arrays.close();
+  await worker.wait();
+}
+
+/** Answers each map with the map it read. */
+async function echoMaps(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  let maps = new Receiver<HashMap<String, i32>>(input);
+  let replies = new Sender<HashMap<String, i32>>(output);
+  while (let (true, map) = await maps.receive()) {
+    await replies.send(map);
+  }
+}
+
+/**
+ * The round trip of a map of `entries` strings to numbers. An entry is
+ * a class instance, so a message numbers it, and the receiver puts it
+ * in the bucket it was in without hashing its key.
+ */
+async function measureMap(entries: i32, count: i32): Future<void> {
+  let (maps, workerInput) = channel<HashMap<String, i32>>();
+  let (workerOutput, replies) = channel<HashMap<String, i32>>();
+  let worker = startWorker(echoMaps, workerInput.takeBytes(), workerOutput.takeBytes());
+  let sent = new HashMap<String, i32>();
+  for (let i in 0..entries) {
+    sent[`word ${i}`] = i;
+  }
+  let last = `word ${entries - 1}`;
+  let roundTrip = async () => {
+    await maps.send(sent);
+    if (let (true, back) = await replies.receive()) {
+      return back.size + back.getOr(last, -1);
+    }
+    throw new Error('the worker stopped answering');
+  };
+  await roundTrip();
+  let start = monotonic();
+  var total = 0;
+  for (let i in 0..count) {
+    total += await roundTrip();
+  }
+  let each = microsecondsSince(start) / (count as f64);
+  if (total != (entries * 2 - 1) * count) {
+    throw new Error(`the map changed on the way: ${total}`);
+  }
+  console.log(
+    `a map of ${entries} strings to numbers on typed channels, there and back: `
+      + `${each} us, ${each * 1000.0 / ((entries * 2) as f64)} ns an entry each way`
+  );
+  maps.close();
+  await worker.wait();
+}
+
 export async function main(): Future<i32> {
   await measureStart();
   await measureRoundTrip(0, 20000);
@@ -586,5 +684,9 @@ export async function main(): Future<i32> {
   await measureTwigs(10, 500);
   await measureTwigs(16, 10);
   await measureEveryToken(1000, 500);
+  await measureGrowable(8192, 1000);
+  await measureGrowable(131072, 100);
+  await measureMap(1000, 500);
+  await measureMap(100000, 10);
   return 0;
 }
