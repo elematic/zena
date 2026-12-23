@@ -1,0 +1,81 @@
+// A `FunctionId<F>` in a message: the id crosses as its number, and the
+// worker calls the function that the id names in its own instance.
+// `function_id_test.zena` covers the ids, and `spawn_test.zena` the
+// workers.
+import { suite, test } from 'zena:test';
+import { equal, isTrue } from 'zena:assert';
+import { Own } from 'zena:core';
+import { FunctionId, Receiver, Sender, functionId, functionOf, spawn } from 'zena:worker';
+
+type Step = (value: i32) => i32;
+
+function double(value: i32) {
+  return value * 2;
+}
+
+function negate(value: i32) {
+  return 0 - value;
+}
+
+/** A call for a worker to make: the function and its argument. */
+type Call = {step: FunctionId<Step>, argument: i32};
+
+/** Makes each call it is sent and answers with the result. */
+async function callEach(calls: Own<Receiver<Call>>, results: Own<Sender<i32>>): Future<void> {
+  while (let (true, call) = await calls.receive()) {
+    await results.send(functionOf(call.step)(call.argument));
+  }
+}
+
+/** A job that names the steps to run, in a class and in an array. */
+final class Job {
+  steps: FixedArray<FunctionId<Step>>;
+  start: i32;
+  new(this.steps, this.start);
+}
+
+/** Runs the steps of each job in order and answers with the last result. */
+async function runJobs(jobs: Own<Receiver<Job>>, results: Own<Sender<i32>>): Future<void> {
+  while (let (true, job) = await jobs.receive()) {
+    var value = job.start;
+    for (let step in job.steps) {
+      value = functionOf(step)(value);
+    }
+    await results.send(value);
+  }
+}
+
+export let tests = suite('worker function ids in messages', () => {
+  test('a worker calls the function whose id a message holds', async () => {
+    let worker = spawn(callEach);
+    isTrue(await worker.send({step: functionId<Step>(double), argument: 21}));
+    isTrue(await worker.send({step: functionId<Step>(negate), argument: 5}));
+    worker.close();
+    if (let (true, first) = await worker.receive()) {
+      equal(first, 42);
+    } else {
+      isTrue(false, 'the first result is missing');
+    }
+    if (let (true, second) = await worker.receive()) {
+      equal(second, -5);
+    } else {
+      isTrue(false, 'the second result is missing');
+    }
+    await worker.wait();
+  });
+
+  test('ids cross in an array that a class instance holds', async () => {
+    let worker = spawn(runJobs);
+    let steps = new FixedArray<FunctionId<Step>>(3, functionId<Step>(double));
+    steps[1] = functionId<Step>(negate);
+    isTrue(await worker.send(new Job(steps, 4)));
+    worker.close();
+    if (let (true, result) = await worker.receive()) {
+      // double, negate, double
+      equal(result, -16);
+    } else {
+      isTrue(false, 'the result is missing');
+    }
+    await worker.wait();
+  });
+});

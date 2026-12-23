@@ -18,7 +18,8 @@ import {
 import { WellKnown, isWellKnown } from '../well-known.zena';
 import { getClassKey, getTypeUniqueKey, unwrapAliases } from './codegen-utils.zena';
 import {
-  sortedOptionalNames, substituteTypeParamsInCodegen, unwrapExtensionType,
+  effectiveImplementsListInCodegen, sortedOptionalNames, substituteTypeParamsInCodegen,
+  unwrapExtensionType,
 } from './type-mapping.zena';
 import { WasmModule, WasmStruct } from './wasm-module.zena';
 
@@ -133,6 +134,11 @@ export sealed class MessagePart {
   case ScalarPart(scalar: MessageScalar)
   /** A `String`: its encoding, its byte count and its bytes. */
   case TextPart
+  /**
+   * The type `null`, which has one value: nothing. A set of the
+   * standard library is a map whose values have this type.
+   */
+  case NothingPart
   /** `T | null`: a byte that says whether a value follows, then the value. */
   case NullablePart(inner: Type)
   /** A tuple: its elements in order. */
@@ -194,6 +200,7 @@ export function messagePartOf(wasm: WasmModule, t: Type): MessagePart {
     case F32Type: new ScalarPart(MessageScalar.F32)
     case F64Type: new ScalarPart(MessageScalar.F64)
     case NumLiteralType: new ScalarPart(MessageScalar.I32)
+    case NullType: new NothingPart()
     case StringLiteralType | TemplateLiteralType: new TextPart()
     case ArrayType {elementType, elementsMutable}: new ElementsPart(elementType, elementsMutable)
     case TupleType as tuple: {
@@ -243,11 +250,9 @@ export function messagePartOf(wasm: WasmModule, t: Type): MessagePart {
         }
       } else if (classType.isResource) {
         new NotBuiltPart(`the resource class '${typeToString(classType)}'`)
-      } else if (classType.sourcePath.startsWith('zena:')) {
-        // A collection of the standard library keeps unused room in its
-        // arrays, which a copy of its fields would write: each gets an
-        // encoder of its own (docs/design/concurrency.md, "What a copy
-        // skips").
+      } else if (classType.sourcePath.startsWith('zena:') && !declaresSendable(wasm, classType)) {
+        // A class of the standard library is written by its fields only
+        // when it says that its fields are what it is (`declaresSendable`).
         new NotBuiltPart(`the standard library's class '${typeToString(classType)}'`)
       } else if (!classType.isFinal || classType.isAbstract) {
         new OpenPart(classType)
@@ -265,6 +270,45 @@ export function messagePartOf(wasm: WasmModule, t: Type): MessagePart {
     }
     case _: new NotBuiltPart(`'${typeToString(cur)}'`)
   };
+}
+
+function extendsSendable(declared: InterfaceType): boolean {
+  if (isWellKnown(WellKnown.SendableInterface, declared.name, declared.sourcePath)) {
+    return true;
+  }
+  for (let parent in declared.extendsList) {
+    if (extendsSendable(parent)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether `ct` or a class it extends declares `Sendable`: in an
+ * `implements` clause, or in a `when` block that holds for `ct`'s type
+ * arguments.
+ *
+ * The standard library's classes are asked this. Many of them are
+ * `final` classes of numbers, which the checker calls Sendable without
+ * a declaration, and a copy of the fields is wrong for some: a
+ * `MessageWriter` holds an address in the linear memory of its own
+ * instance. So a class of the library is written by its fields only
+ * when its declaration says so, as `HashMap`, `GrowableArray` and `Box`
+ * do. A class of the library that does not is still refused when a
+ * program puts one in a message.
+ */
+function declaresSendable(wasm: WasmModule, ct: ClassType): boolean {
+  var level: ClassType | null = ct;
+  while (level != null) {
+    for (let declared in effectiveImplementsListInCodegen(wasm, level)) {
+      if (extendsSendable(declared)) {
+        return true;
+      }
+    }
+    level = level.superType;
+  }
+  return false;
 }
 
 /**
@@ -350,7 +394,31 @@ export type MessageField = {
   type: Type,
   /** Whether the field is written late (`messageFieldIsLate`). */
   late: boolean,
+  /**
+   * For an array that keeps room for elements it does not hold yet: the
+   * name of the field that counts the elements it holds, which are the
+   * ones written. Null for every other field. A `GrowableArray`'s
+   * buffer is the one such field (`messageCountedElement`).
+   */
+  countedBy: String | null,
 };
+
+/** The names a `GrowableArray` has for its array and for its count. */
+let growableBuffer = '#buffer';
+let growableLength = '#length';
+
+/**
+ * The type of the elements of a field that `countedBy` is set for, and
+ * whether they are written after every instance of the message, as the
+ * elements of any array that can hold instances are.
+ */
+export function messageCountedElement(wasm: WasmModule,
+    field: MessageField): inline (Type, boolean) {
+  if (let ElementsPart {element} = messagePartOf(wasm, field.type)) {
+    return (element, messageHoldsObject(wasm, element));
+  }
+  throw new Error(`the counted field '${field.name}' is not an array`);
+}
 
 /**
  * The fields of an instance of `ct`, its superclasses' included, by the
@@ -362,6 +430,11 @@ function classFieldTypes(wasm: WasmModule, ct: ClassType, st: WasmStruct | null)
   while (level != null) {
     let current = level;
     let source = current.genericSource ?? current;
+    // A `GrowableArray` keeps room in its array for elements it does not
+    // hold yet, and that room is not part of its value.
+    let growable = isWellKnown(WellKnown.GrowableArrayClass, current.name, current.sourcePath);
+    var buffer: String | null = null;
+    var length: String | null = null;
     for (let {key, value} in current.members) {
       if (!(value is FieldInfo) || value.isStatic || value.isAbstract) {
         continue;
@@ -380,7 +453,21 @@ function classFieldTypes(wasm: WasmModule, ct: ClassType, st: WasmStruct | null)
       }
       let type = substituteTypeParamsInCodegen(
         wasm, source.typeParameters, current.typeArguments, value.type);
-      types[name] = {name, type, late: messageFieldIsLate(wasm, type, value.isMutable)};
+      types[name] = {
+        name, type, late: messageFieldIsLate(wasm, type, value.isMutable), countedBy: null,
+      };
+      if (growable && key == growableBuffer) {
+        buffer = name;
+      } else if (growable && key == growableLength) {
+        length = name;
+      }
+    }
+    if (growable) {
+      if (buffer == null || length == null) {
+        throw new Error("a 'GrowableArray' without the fields a message is written from");
+      }
+      let held = types[buffer];
+      types[buffer] = {name: held.name, type: held.type, late: false, countedBy: length};
     }
     level = current.superType;
   }

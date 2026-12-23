@@ -391,7 +391,10 @@ fields. A walk of a generic body under its own type parameters
 registers nothing: the walk of each specialization names the type.
 `codegen/message-codec.zena` holds what the visitor and lowering have to
 agree on: which part of a message a type is, and a function's key. A
-type that has no encoder is reported here, as a thrown error.
+type that has no encoder is reported here, as a thrown error. A class
+of the standard library has one only when it declares `Sendable`
+(`declaresSendable`): the checker's rule for `final` classes would let
+in a class that holds an address in linear memory.
 
 A class's function is registered before its fields are walked, which is
 what ends the walk of a class that holds its own type. A decoder makes
@@ -399,8 +402,10 @@ the instance without a constructor, so the visitor instantiates the
 class itself for a decoder: a class that a program only ever receives
 is otherwise never allocated, and has no struct.
 
-A class with a field that is written late, and an array whose elements
-can hold instances, get a second function for each direction
+A class with a field that is written late, a `GrowableArray` whose
+elements can hold instances (`messageCountedElement`), and an array
+whose elements can hold instances, get a second function for each
+direction
 (`#noteMessageLate`; `messageFieldIsLate` and `messageHoldsObject` in
 `codegen/message-codec.zena` say which). Its place in
 `WasmModule.messageLateEncoders` or `messageLateDecoders` is the number
