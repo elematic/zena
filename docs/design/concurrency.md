@@ -53,11 +53,12 @@ Built, with the document that describes each:
     the array types, a record with an optional field, and a union other
     than `T | null`.
   - Channels of values: `Sender<T>`, `Receiver<T>` and `channel<T>()`.
-    A worker's entry still takes byte channel ends, and wraps them:
-    `new Receiver<Order>(input)`.
+  - `spawn`, which starts a worker at a function that takes a
+    `Receiver<In>` and a `Sender<Out>`, and gives a `Worker<In, Out>`
+    ([How a typed worker starts](#how-a-typed-worker-starts)).
 
-Not built: the rest of stage 2 (`spawn` with an entry that takes typed
-ends, handles in messages, and encoders for the standard library's
+Not built: the rest of stage 2 (`for await` over a receiver or a
+worker, handles in messages, and encoders for the standard library's
 collections), stages 3 to
 8 under [Design](#design), and starting a worker on a JavaScript host. The choices that are still open are listed under
 [Decisions](#decisions), each with a recommendation.
@@ -307,18 +308,27 @@ interface workers {
   record finished { outcome: outcome, exit-code: s32, message: string }
 
   resource worker {
-    /// Starts another instance of the calling program, which runs the
-    /// function with the number `entry`.
-    start: static func(entry: u32, input: receiver, output: sender) -> worker;
+    /// Starts another instance of the calling program. `entry` is a
+    /// number and `message` is bytes that the program chose: the host
+    /// passes both on and reads neither.
+    start: static func(entry: u32, message: list<u8>, input: receiver, output: sender) -> worker;
     /// Waits until the worker has ended.
     wait: async func() -> finished;
   }
 
-  /// In a worker: the `entry`, `input` and `output` its parent passed
-  /// to `start`.
-  connection: func() -> option<tuple<u32, receiver, sender>>;
+  /// In a worker: the `entry`, `message`, `input` and `output` its
+  /// parent passed to `start`.
+  connection: func() -> option<tuple<u32, list<u8>, receiver, sender>>;
 }
 ```
+
+`entry` is the number of the function the worker starts at
+([How a function reference reaches the worker](#how-a-function-reference-reaches-the-worker)).
+`message` is the worker's **start message**: bytes the worker has
+before it reads anything from a channel. `spawnWorker` passes an empty
+one. Stage 2's `spawn` starts the worker at a function of `zena:worker`,
+and the start message tells that function which function of the program
+to call ([How a typed worker starts](#how-a-typed-worker-starts)).
 
 A channel with several receivers hands each message to one of them;
 that is all a worker pool needs for a shared job queue. A receiver of a
@@ -454,10 +464,12 @@ reach takes its id, so a program that takes none has no table.
 
 The host never calls `shout` itself. In the new instance it calls one
 function of `zena:worker`, which the compiler exports as `zena-worker`
-from a program that can reach `spawnWorker`. `zena-worker` asks the
-host for the worker's `connection`, which holds the number and the two
-channel ends. It looks the number up in the table and calls the
-function it finds, `shout`, with the two ends.
+from a program that can start a worker. `zena-worker` asks the
+host for the worker's `connection`, which holds the number, the start
+message and the two channel ends. For a worker that `spawnWorker`
+started, the start message is empty: `zena-worker` looks the number up
+in the table and calls the function it finds, `shout`, with the two
+ends.
 
 A number in the table does what the name of an export does: it names a
 function to code outside the instance. The program could export each
@@ -719,16 +731,70 @@ say what the worker receives and what it sends: here a receiver of
 wrote, and a value of it arrives in the parent as a `FileHash`, with its
 methods.
 
+`spawn` is built, and so is `Worker<In, Out>` with the methods `send`,
+`receive`, `close` and `wait`. The example's `for await` loops are not
+built yet: a program writes
+`while (let (true, path) = await paths.receive())`. Neither is `join`,
+which is [stage 3](#stage-3-lifetime)'s and throws when the worker
+failed. `await worker.wait()` gives how the worker ended as a value.
+
+`spawnWorker` keeps its name and its byte channels, and what it returns
+is now called a `ByteWorker`. `spawn` is a second function, and not
+`spawnWorker` with a second signature. The two signatures would differ
+only in the type of the id they take, and the compiler cannot yet
+generate code for two such signatures of one function
+([#1816](https://github.com/elematic/zena/issues/1816)).
+
+##### How a typed worker starts
+
 The worker has to wrap its two byte channel ends as a `Receiver<String>`
 and a `Sender<FileHash>` before it calls `hashFiles`. `zena-worker`
 serves every worker of the program, so it does not know those types.
-`spawn<In, Out>` therefore starts the worker at a function of
-`zena:worker` that is specialized for `In` and `Out`, and sends the id
-of `hashFiles` as the first message. That function wraps the two ends
-and calls `hashFiles`. It needs an id for a specialization of a generic
-function, which `functionId` gives when the id's type says the
-specialization
+A generic function of `zena:worker` does the wrapping:
+
+```zena
+async function runTyped<In extends Sendable, Out extends Sendable>(
+  entry: FunctionId<(input: Own<Receiver<In>>, output: Own<Sender<Out>>) => Future<void>>,
+  input: Own<ByteReceiver>,
+  output: Own<ByteSender>,
+): Future<void> {
+  await functionOf(entry)(new Receiver<In>(input), new Sender<Out>(output));
+}
+```
+
+A generic function has an id for each of its specializations, and the
+type of the id says which one
 ([How a function reference reaches the worker](#how-a-function-reference-reaches-the-worker)).
+`spawn<In, Out>` asks for the id of `runTyped` at a type that has its
+own `In` and `Out` in it, so `spawn<String, FileHash>(hashFiles)` gets
+the id of `runTyped<String, FileHash>`. Two numbers then go to the
+worker. `spawn` passes the number of `runTyped<String, FileHash>` to the
+host as `entry`, and the number of `hashFiles` as the start message, in
+four bytes.
+
+In the worker, `zena-worker` sees a start message that is not empty. It
+looks up the function that has the number `entry`, and calls it with
+the number from the start message and the two byte ends. `zena-worker`
+is one function for every worker of the program, so it has no `In` and
+`Out` to write the type of `runTyped<String, FileHash>` with. It does
+not need that type. `In` and `Out` appear in the type of `runTyped`
+only inside the type of an id, and an id is a number when the program
+runs. So every specialization of `runTyped` takes a number and two byte
+ends, and `zena-worker` calls whichever one it finds as a function that
+takes those.
+
+The lookup is `functionHeldAs`, a function of `zena:worker` that a
+program cannot import. It does not let a program call a function by a
+number of its choice. Like `functionOf`, it finds a function only if
+code that the program can reach takes the function's id. And the only
+number it is ever given is the `entry` of a worker that `spawn` started.
+
+The number of `hashFiles` is a start message and not the first message
+on the worker's input channel, for two reasons. `spawn` is not an async
+function, so it could not wait for a `send` to finish. And `runTyped`
+would have to read one message that is not an `In` from the byte
+receiver before wrapping it as a `Receiver<In>`. With a start message,
+the channel holds only values of `In`.
 
 A `FunctionId<F>` is itself a Sendable value (the list is below): its
 number is what crosses, so a message can name a function for the
@@ -1682,9 +1748,10 @@ stage it needs.
 2. Built in part: `Sendable` in the checker; encoders and decoders for
    numbers, strings, tuples, records, arrays, and the classes and
    interfaces of a program, with identity within a message and cycles;
-   `Sender<T>` and `Receiver<T>`. Left, in this order: `spawn` with an
-   entry that takes typed ends; handles in messages, and a class's own
-   `[Sendable.encode]`, which the standard library's collections need.
+   `Sender<T>` and `Receiver<T>`; `spawn` with an entry that takes typed
+   ends. Left, in this order: `for await` over a receiver or a worker;
+   handles in messages, and a class's own `[Sendable.encode]`, which the
+   standard library's collections need.
 3. Stop on drop and on cancellation, `join()`, errors across, and
    interruption of a worker that does not await.
 4. `WorkerPool`, `run` and `map` for top-level functions; then closures.
