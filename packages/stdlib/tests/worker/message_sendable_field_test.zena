@@ -1,0 +1,193 @@
+// A value whose type is the interface `Sendable` itself, in a worker
+// message: a field, an element, and the value that is sent. It can be
+// an instance of any class that declares `Sendable`, and it arrives as
+// an instance of the class it had.
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue } from 'zena:assert';
+import { fixed } from 'zena:core';
+import {
+  MessageReader,
+  MessageWriter,
+  Sendable,
+  byteChannel,
+  channel,
+  decode,
+  encode,
+} from 'zena:worker';
+
+final class Note implements Sendable {
+  text: String;
+  new(this.text);
+}
+
+final class Count implements Sendable {
+  var count: i32;
+  new(this.count);
+}
+
+/** An interface of the program that is Sendable. */
+interface Shape extends Sendable {
+  area(): f64;
+}
+
+final class Square implements Shape {
+  side: f64;
+  new(this.side);
+  area(): f64 {
+    return this.side * this.side;
+  }
+}
+
+/** A class that others extend. A class that extends it is Sendable too. */
+class Tagged implements Sendable {
+  tag: String;
+  new(this.tag);
+}
+
+final class Priced extends Tagged {
+  price: i32;
+  new(tag: String, this.price) : super(tag);
+}
+
+/** Holds a value of any class that declares `Sendable`. */
+final class Envelope {
+  to: String;
+  payload: Sendable;
+  new(this.to, this.payload);
+}
+
+/** Writes `value`, sends the message through a channel, and reads it back. */
+async function crossing<T extends Sendable>(value: T): Future<T> {
+  let (sender, receiver) = byteChannel(1);
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  await sender.sendMessage(writer);
+  using reader = new MessageReader();
+  await receiver.receiveMessage(reader);
+  let result = decode<T>(reader);
+  equal(reader.remaining, 0);
+  return result;
+}
+
+/**
+ * What `value` is, as a text. Tested with `is` and not with a `match`:
+ * a pattern that names a class does not match a value held as an
+ * interface until #1920.
+ */
+function describe(value: Sendable): String {
+  if (value is Note) {
+    return `note ${value.text}`;
+  }
+  if (value is Count) {
+    return `count ${value.count}`;
+  }
+  if (value is Square) {
+    return `square ${value.area()}`;
+  }
+  if (value is GrowableArray<i32>) {
+    return `numbers ${value.length}`;
+  }
+  return 'other';
+}
+
+export let tests = suite('worker messages of values typed Sendable', () => {
+  test('the classes are told apart before any message', () => {
+    equal(describe(new Note('hello')), 'note hello');
+    equal(describe(new Count(3)), 'count 3');
+    let numbers = new GrowableArray<i32>();
+    equal(describe(numbers), 'numbers 0');
+  });
+
+  test('a field typed Sendable arrives as the class it had', async () => {
+    let back = await crossing<Envelope>(new Envelope('ada', new Note('hello')));
+    equal(back.to, 'ada');
+    equal(describe(back.payload), 'note hello');
+    let other = await crossing<Envelope>(new Envelope('bob', new Count(3)));
+    equal(describe(other.payload), 'count 3');
+  });
+
+  test('a class that implements a Sendable interface of the program', async () => {
+    let back = await crossing<Envelope>(new Envelope('c', new Square(3.0)));
+    equal(describe(back.payload), 'square 9');
+  });
+
+  test('a class that extends a class that declares Sendable', async () => {
+    let back = await crossing<Envelope>(new Envelope('e', new Priced('pen', 3)));
+    let payload = back.payload;
+    if (payload is Priced) {
+      equal(payload.tag, 'pen');
+      equal(payload.price, 3);
+    } else {
+      isTrue(false);
+    }
+    let plain = await crossing<Envelope>(new Envelope('f', new Tagged('cap')));
+    let other = plain.payload;
+    isTrue(other is Tagged);
+    isFalse(other is Priced);
+  });
+
+  test('a collection of the standard library', async () => {
+    let numbers = new GrowableArray<i32>();
+    numbers.push(4);
+    numbers.push(5);
+    let back = await crossing<Envelope>(new Envelope('d', numbers));
+    equal(describe(back.payload), 'numbers 2');
+    let payload = back.payload;
+    if (payload is GrowableArray<i32>) {
+      equal(payload[0], 4);
+      equal(payload[1], 5);
+    } else {
+      isTrue(false);
+    }
+  });
+
+  test('a value typed Sendable is sent as it is', async () => {
+    let value: Sendable = new Note('alone');
+    let back = await crossing<Sendable>(value);
+    equal(describe(back), 'note alone');
+  });
+
+  test('an instance in two Sendable fields is one instance', async () => {
+    let count = new Count(1);
+    let pair: (Sendable, Sendable) = (count, count);
+    let (first, second) = await crossing<(Sendable, Sendable)>(pair);
+    isTrue(first === second);
+    if (first is Count) {
+      first.count = 8;
+    }
+    equal(describe(second), 'count 8');
+  });
+
+  test('an array of values typed Sendable', async () => {
+    let values = fixed<Sendable>([new Note('a'), new Count(2), new Square(2.0)]);
+    let back = await crossing<FixedArray<Sendable>>(values);
+    equal(back.length, 3);
+    equal(describe(back[0]), 'note a');
+    equal(describe(back[1]), 'count 2');
+    equal(describe(back[2]), 'square 4');
+  });
+
+  test('a value typed Sendable or null', async () => {
+    let none: Sendable | null = null;
+    let some: Sendable | null = new Count(5);
+    isTrue(await crossing<Sendable | null>(none) == null);
+    let back = await crossing<Sendable | null>(some);
+    if (back != null) {
+      equal(describe(back), 'count 5');
+    } else {
+      isTrue(false);
+    }
+  });
+
+  test('values typed Sendable cross a typed channel', async () => {
+    let (sender, receiver) = channel<Sendable>(2);
+    await sender.send(new Note('first'));
+    await sender.send(new Count(2));
+    sender.close();
+    var seen = '';
+    for await (let value in receiver) {
+      seen = `${seen}[${describe(value)}]`;
+    }
+    equal(seen, '[note first][count 2]');
+  });
+});

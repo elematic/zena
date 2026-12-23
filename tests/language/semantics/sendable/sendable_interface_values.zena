@@ -1,0 +1,58 @@
+// @mode: check
+// What a variable of the type `Sendable` itself can hold: an instance
+// of a class that declares `Sendable`. A type that is Sendable without
+// declaring it satisfies `T extends Sendable`, and is not assignable to
+// the interface.
+import { Sendable } from 'zena:worker';
+
+final class Declared implements Sendable {
+  count: i32;
+  new(this.count);
+}
+
+class Open implements Sendable {
+  count: i32;
+  new(this.count);
+}
+
+final class Under extends Open {
+  new(count: i32) : super(count);
+}
+
+interface Shape extends Sendable {
+  area(): f64;
+}
+
+final class Square implements Shape {
+  side: f64;
+  new(this.side);
+  area(): f64 {
+    return this.side * this.side;
+  }
+}
+
+/** Sendable by its fields, without saying so. */
+final class Inferred {
+  count: i32;
+  new(this.count);
+}
+
+function takes<T extends Sendable>(value: T): void {}
+
+export function accepted(): void {
+  let a: Sendable = new Declared(1);
+  let b: Sendable = new Open(1);
+  let c: Sendable = new Under(1);
+  let d: Sendable = new Square(1.0);
+  let e: Sendable = new GrowableArray<i32>();
+  takes(new Inferred(1));
+  takes('text');
+  takes((1, 'text'));
+}
+
+export function rejected(): void {
+  let a: Sendable = new Inferred(1); // @error: 'Inferred' is not assignable to 'Sendable'
+  let b: Sendable = 'text'; // @error: 'String' is not assignable to 'Sendable'
+  let c: Sendable = (1, 'text'); // @error: '[i32, String]' is not assignable to 'Sendable'
+  let d: Sendable = {count: 1}; // @error: '{ count: i32 }' is not assignable to 'Sendable'
+}

@@ -270,10 +270,17 @@ export let tests = suite('worker message encoders, as emitted', () => {
       `expected the error to say why, got: ${message}`);
   });
 
-  test('an interface of the standard library is an error', async () => {
-    let message = await compileError(`${fixtures}/library-interface-in-message.zena`);
-    isTrue(message.contains("A worker message cannot hold the standard library's " +
-        "interface 'Sendable' yet"),
-      `expected the error to name the interface, got: ${message}`);
+  test('a value typed Sendable is written by the class it has', async () => {
+    let wat = await watOf(`${fixtures}/sendable-in-message.zena`);
+    equal(definitions(wat, '$$messageEncodeOpen'), 1);
+    // `Note` and `Count`. `Unused` is never made, and `Plain` does not
+    // declare `Sendable`.
+    equal(definitions(wat, '$$messageEncode '), 2);
+    assertFunctionUses(wat, '$$messageEncodeOpen', ['ref.test', 'call $$messageRefusedClass'],
+      'an instance of neither class is an error');
+    assertFunctionUsesTimes(wat, '$$messageEncodeOpen', 'call $$messageEncode', 2,
+      'each class has an encoder of its own');
+    assertFunctionUsesTimes(wat, '$main', 'call $$messageEncodeOpen', 2,
+      'a value of the type is written by the function that picks the class');
   });
 });
