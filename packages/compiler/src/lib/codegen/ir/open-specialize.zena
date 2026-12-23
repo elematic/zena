@@ -1,5 +1,5 @@
 /**
- * Open ZIR specialization & concretization (docs/design/open-zir.md, Stage 3).
+ * Open ZIR specialization & concretization (docs/design/open-zir.md).
  *
  * Converts a pre-reachability `OpenBody` (symbolic `OpenType` and `OpenRef`
  * tables, zero `WasmModule` dependency) into a concrete `IrBody` bound to a
@@ -10,22 +10,28 @@
  *    zero-width `void` parameter/argument slots when present.
  * 3. Resolves `OpenRef` entries (`OpenRefFunc`, `OpenRefGlobal`,
  *    `OpenRefStringLit`, `OpenRefTag`, `OpenRefExceptionPayload`,
- *    `OpenRefType`, `OpenRefContractFail`, and Stage 2 open refs) to concrete
+ *    `OpenRefType`, `OpenRefContractFail`, and open-world refs) to concrete
  *    `IrRef` entries and WasmGC instructions.
  * 4. Runs `stripClauses` for non-runtime clauses when `!wasm.lowersEveryClause`,
- *    then runs `runConcretize` to expand any remaining Stage 2 open ops.
+ *    then runs `runConcretize` to expand any remaining open ops.
  */
 import { HashMap } from 'zena:collections';
 import { growable, i32ToString } from 'zena:core';
 import { StringLiteral } from '../../ast.zena';
 import {
-  ArrayType, ClassType, I16Type, I8Type, Type, U16Type, U8Type, arrayElementType,
+  ArrayType, ClassType, I16Type, I8Type, InterfaceType, Type, U16Type, U8Type,
+  arrayElementType,
 } from '../../types.zena';
+import { WellKnown, isWellKnown } from '../../well-known.zena';
 import { getClassKey, getClassMethodKey, getInterfaceKey } from '../codegen-utils.zena';
-import { typeToValTypeWithSub } from '../type-mapping.zena';
 import {
-  ValType, ValTypeI16, ValTypeI32, ValTypeI8, ValTypeRef, ValTypeRefNull,
-  WasmType, isRefValType, refTargetOf,
+  eraseTypeParameters, findExtendedWellKnownInterface,
+  findImplementedWellKnownInterface, interfaceCallSlotName,
+  typeToValTypeWithSub,
+} from '../type-mapping.zena';
+import {
+  ValType, ValTypeExternRef, ValTypeI16, ValTypeI32, ValTypeI8, ValTypeRef,
+  ValTypeRefExtern, ValTypeRefNull, WasmType, isRefValType, refTargetOf,
 } from '../wasm.zena';
 import {
   WasmArray, WasmFunction, WasmGlobal, WasmModule, asWasmSignature,
@@ -44,13 +50,14 @@ import {
 } from './ir.zena';
 import { LoweringContext, ZirUnsupported, noValues, oneValue } from './lowering-context.zena';
 import {
-  OpenBody, OpenCell, OpenClosureEnv, OpenInlineSlots, OpenRef,
+  OpenBody, OpenCell, OpenClosureEnv, OpenInlineSlots, OpenIter, OpenRef,
   OpenRefClass, OpenRefContractFail, OpenRefExceptionPayload, OpenRefFunc,
   OpenRefGlobal, OpenRefIfacePack, OpenRefIfaceRepack, OpenRefInterfaceMethod,
-  OpenRefMember, OpenRefMethod, OpenRefNew, OpenRefRecordField,
-  OpenRefRecordNew, OpenRefStaticField, OpenRefStaticMethod, OpenRefStringLit,
-  OpenRefTag, OpenRefTemplateLit, OpenRefTupleGet, OpenRefTupleNew,
-  OpenRefType, OpenRefTypeTest, OpenSemantic, OpenTagKind, OpenType, OpenVoid,
+  OpenRefIterElem, OpenRefIterInit, OpenRefIterNext, OpenRefMember,
+  OpenRefMethod, OpenRefNew, OpenRefRecordField, OpenRefRecordNew,
+  OpenRefStaticField, OpenRefStaticMethod, OpenRefStringLit, OpenRefTag,
+  OpenRefTemplateLit, OpenRefTupleGet, OpenRefTupleNew, OpenRefType,
+  OpenRefTypeTest, OpenSemantic, OpenTagKind, OpenType, OpenVoid,
 } from './open-ir.zena';
 import { stripClauses } from './strip-clauses.zena';
 import {
@@ -86,6 +93,7 @@ export function specializeOpenBody(
   let rpo = computeRpo(openBody);
   let blockMap = new HashMap<i32, i32>();
   let valMap = new HashMap<i32, i32>();
+  let multiValMap = new HashMap<i32, GrowableArray<i32>>();
 
   // Pre-allocate concrete blocks and their parameters.
   // For entry block 0, use `func.signature.params` so overriding methods accept
@@ -109,7 +117,7 @@ export function specializeOpenBody(
         };
         let cp = b.blockParam(cbi, paramVt);
         valMap[opId] = cp;
-        if (obi == 0 && !isValSubtype(paramVt, vt)) {
+        if (obi == 0 && !isStrictValSubtype(paramVt, vt)) {
           entryCastOpenIds.push(opId);
           entryCastParams.push(cp);
           entryCastTargets.push(vt);
@@ -175,7 +183,7 @@ export function specializeOpenBody(
 
       let op = openBody.op(oi);
       let resVal = emitConcreteInst(
-        openBody, oi, op, obi, mappedTypes, blockMap, valMap, varMap,
+        openBody, oi, op, obi, mappedTypes, blockMap, valMap, multiValMap, varMap,
         inactiveFailBlocks, b, cx, wasm, func,
       );
       if (resVal >= 0) {
@@ -244,7 +252,7 @@ export function specializeOpenBody(
     irBody.sources = null;
   }
 
-  // Expand any Stage 2 open ops (e.g. open_eq, open_member_get, open_method_call).
+  // Expand any open ops (e.g. open_eq, open_member_get, open_method_call).
   runConcretize(wasm, func, irBody, wasm.openWorld);
   if (wasm.openWorld == null) {
     // `concretize.zena` can leave unreachable empty merge blocks when expanding
@@ -258,6 +266,7 @@ export function specializeOpenBody(
 function mapOpenType(ot: OpenType, wasm: WasmModule, func: WasmFunction): ValType | null {
   return match (ot) {
     case OpenVoid: null
+    case OpenIter: null
     case OpenSemantic {type}: typeToValTypeWithSub(wasm, type, func)
     case OpenCell: throw new ZirUnsupported('open-specialize: OpenCell not yet implemented')
     case OpenClosureEnv: throw new ZirUnsupported('open-specialize: OpenClosureEnv not yet implemented')
@@ -330,6 +339,7 @@ function emitConcreteInst(
   mappedTypes: GrowableArray<ValType | null>,
   blockMap: HashMap<i32, i32>,
   valMap: HashMap<i32, i32>,
+  multiValMap: HashMap<i32, GrowableArray<i32>>,
   varMap: HashMap<i32, i32>,
   inactiveFailBlocks: HashMap<i32, boolean>,
   b: IrBuilder,
@@ -344,6 +354,14 @@ function emitConcreteInst(
 
   if (op == IrOp.nop) {
     return -1;
+  }
+  if (op == IrOp.mv_get) {
+    if (let (true, results) = multiValMap.get(av)) {
+      if (bv >= 0 && bv < results.length) {
+        return results[bv];
+      }
+    }
+    throw new ZirUnsupported('open-specialize: mv_get producer missing');
   }
   if (op == IrOp.const_i32) {
     return b.constI32(av, vt as ValType);
@@ -426,7 +444,7 @@ function emitConcreteInst(
     let val = lookupVal(av, valMap);
     let targetVt = mappedTypes[bv] as ValType;
     let curVt = cx.valueTypeOf(val);
-    if (isValSubtype(curVt, targetVt)) {
+    if (isStrictValSubtype(curVt, targetVt)) {
       return val;
     }
     return b.emit(IrOp.ref_cast, targetVt, val, b.internType(targetVt));
@@ -577,8 +595,12 @@ function emitConcreteInst(
     if (arrWasm is WasmArray) {
       let elemVt = arrWasm.elementType;
       if (elemVt is ValTypeI8 || elemVt is ValTypeI16) {
+        let openResT = openBody.resultType(oi);
         let openObjT = openBody.resultType(av);
-        let isSigned = if (openObjT is OpenSemantic) {
+        let isSigned = if (openResT is OpenSemantic &&
+            (openResT.type is I8Type || openResT.type is I16Type)) {
+          true
+        } else if (openObjT is OpenSemantic) {
           let elemSem = arrayElementType(openObjT.type);
           elemSem is I8Type || elemSem is I16Type
         } else {
@@ -785,9 +807,10 @@ function emitConcreteInst(
       if (vst == null || fatPtr == null) {
         throw new ZirUnsupported(`open-specialize: interface '${ref.interfaceType.name}' not discovered`);
       }
-      let slot = vst.fieldIndexByName(ref.key);
+      let slotName = interfaceCallSlotName(wasm, ref.interfaceType, ref.key, ref.chosenOverload);
+      let slot = vst.fieldIndexByName(slotName);
       if (slot < 0) {
-        throw new ZirUnsupported(`open-specialize: interface member '${ref.interfaceType.name}.${ref.key}' not in vtable`);
+        throw new ZirUnsupported(`open-specialize: interface member '${ref.interfaceType.name}.${slotName}' not in vtable`);
       }
       let sig = asWasmSignature(vst.fields[slot].type);
       if (sig == null) {
@@ -819,7 +842,7 @@ function emitConcreteInst(
         IrOp.struct_get,
         vst.fields[slot].type,
         vtbl,
-        b.addRef(new IrRefField(vst, ref.key)),
+        b.addRef(new IrRefField(vst, slotName)),
       );
       let retVt = if (sig.returns.length == 1) sig.returns[0] else null;
       let res = b.callRef(callee, args, retVt);
@@ -905,6 +928,47 @@ function emitConcreteInst(
       parts.push(lowerStringLiteral(cx, new StringLiteral(ref.quasis[ref.quasis.length - 1], loc)));
       return joinTemplateParts(cx, parts, vt as ValType);
     }
+    if (ref is OpenRefIterInit) {
+      let src = lookupVal(openBody.extra[av + 1], valMap);
+      let srcT = ref.sourceType;
+      if (srcT is ClassType) {
+        let ct = eraseTypeParameters(wasm, srcT) as ClassType;
+        let iterIface = findImplementedWellKnownInterface(wasm, ct, WellKnown.IteratorInterface);
+        if (iterIface != null) {
+          return cx.packInterface(cx.stripNonNull(src), ct, iterIface);
+        }
+        let iterableIface = findImplementedWellKnownInterface(wasm, ct, WellKnown.IterableInterface);
+        if (iterableIface != null) {
+          let packed = cx.packInterface(cx.stripNonNull(src), ct, iterableIface);
+          return cx.slotCallSingle(packed, ':iterator');
+        }
+        throw new ZirUnsupported(`open-specialize: class '${ct.name}' is not Iterable/Iterator`);
+      }
+      if (srcT is InterfaceType) {
+        let nonNull = cx.stripNonNull(src);
+        if (isWellKnown(WellKnown.IteratorInterface, srcT.name, srcT.sourcePath)) {
+          return nonNull;
+        }
+        if (findExtendedWellKnownInterface(wasm, srcT, WellKnown.IterableInterface) != null) {
+          return cx.slotCallSingle(nonNull, ':iterator');
+        }
+        throw new ZirUnsupported(`open-specialize: interface '${srcT.name}' is not Iterable/Iterator`);
+      }
+      throw new ZirUnsupported('open-specialize: unsupported iter.init source');
+    }
+    if (ref is OpenRefIterNext) {
+      let iter = lookupVal(openBody.extra[av + 1], valMap);
+      let results = cx.slotCallMulti(iter, 'next');
+      if (results.length < 2) {
+        throw new ZirUnsupported('open-specialize: iterator next shape');
+      }
+      multiValMap[oi] = results;
+      return -1;
+    }
+    if (ref is OpenRefIterElem) {
+      let raw = lookupVal(openBody.extra[av + 1], valMap);
+      return if (vt != null) coerceToExpectedRef(b, cx, raw, vt) else raw;
+    }
     throw new ZirUnsupported('open-specialize: call ref mismatch');
   }
   if (op == IrOp.br) {
@@ -987,19 +1051,29 @@ function emitConcreteInst(
     return -1;
   }
   if (isOpenOp(op)) {
-    return emitOpenStage2Op(openBody, oi, op, vt, av, bv, valMap, b, cx, wasm);
+    return emitOpenOp(openBody, oi, op, vt, av, bv, valMap, b, cx, wasm);
   }
   throw new ZirUnsupported(`open-specialize: unsupported op ${op as i32}`);
 }
 
+function isStrictValSubtype(a: ValType, b: ValType): boolean {
+  if (a is ValTypeRefNull && b is ValTypeRef) {
+    return false;
+  }
+  if (a is ValTypeExternRef && b is ValTypeRefExtern) {
+    return false;
+  }
+  return isValSubtype(a, b);
+}
+
 function coerceToExpectedRef(b: IrBuilder, cx: LoweringContext, val: i32, want: ValType): i32 {
   let rawVt = cx.valueTypeOf(val);
-  if (isValSubtype(rawVt, want)) {
+  if (isStrictValSubtype(rawVt, want)) {
     return val;
   }
   if (isRefValType(want) && isRefValType(rawVt)) {
     let reasserted = cx.reassertNonNull(val, want);
-    if (isValSubtype(cx.valueTypeOf(reasserted), want)) {
+    if (isStrictValSubtype(cx.valueTypeOf(reasserted), want)) {
       return reasserted;
     }
     return b.emit(IrOp.ref_cast, want, val, b.internType(want));
@@ -1047,6 +1121,12 @@ function resolveMemberSlotValType(
     return null;
   }
   let {structType} = classInfo;
+  if (propName.startsWith('#')) {
+    let privField = structType.resolvePrivateFieldName(ct, propName);
+    if (privField != null) {
+      return cx.fieldValType(structType, privField);
+    }
+  }
   let slot = (if (isWrite) 'set#' else 'get#') + propName;
   if (structType.fieldIndexByName(propName) >= 0 && !accessorRedefinedIn(wasm, ct, propName, slot)) {
     return cx.fieldValType(structType, propName);
@@ -1063,7 +1143,7 @@ function resolveMemberSlotValType(
   return null;
 }
 
-function emitOpenStage2Op(
+function emitOpenOp(
   openBody: OpenBody,
   oi: i32,
   op: IrOp,

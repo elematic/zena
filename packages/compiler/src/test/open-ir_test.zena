@@ -1,22 +1,23 @@
 /**
- * Pre-reachability Open ZIR tests (docs/design/open-zir.md, Stage 3a):
+ * Pre-reachability Open ZIR tests (docs/design/open-zir.md):
  * verifies that checked non-generic functions lower directly to symbolic
  * `OpenBody` without `WasmModule`, pass `verifyOpenIr`, print cleanly,
  * specialize into valid concrete `IrBody` accepted by `verifyIr`, and emit
- * valid Wasm matching concrete lowering across Slice 1 constructs.
+ * valid Wasm matching concrete lowering.
  */
 import { suite, test } from 'zena:test';
 import { equal, isTrue } from 'zena:assert';
 import {
-  ClassDeclaration, FunctionDeclaration, FunctionExpression, MethodDefinition,
-  VariableDeclaration,
+  AccessorDeclaration, ClassDeclaration, FunctionDeclaration, FunctionExpression,
+  MethodDefinition, SetterInfo, VariableDeclaration,
 } from '../lib/ast.zena';
 import { checkCompilation } from '../lib/compiler.zena';
 import { BinaryGenerator } from '../lib/codegen/binary-generator.zena';
 import { WatGenerator } from '../lib/codegen/wat-generator.zena';
 import { printOpenBody, verifyOpenIr } from '../lib/codegen/ir/open-ir.zena';
 import {
-  lowerFunctionToOpenIr, lowerFunctionToOpenIrResult, lowerMethodToOpenIrResult,
+  lowerAccessorToOpenIrResult, lowerFunctionToOpenIr,
+  lowerFunctionToOpenIrResult, lowerMethodToOpenIrResult,
 } from '../lib/codegen/ir/open-lower.zena';
 import { CompilationUnit, Program } from '../lib/program.zena';
 import { ClassType, TypeInterner } from '../lib/types.zena';
@@ -120,7 +121,7 @@ async function compileWithOpenLower(source: String, expectedOpenCount: i32, with
   return openWat;
 }
 
-export let tests = suite('pre-reachability open ZIR (Stage 3)', () => {
+export let tests = suite('pre-reachability open ZIR', () => {
   test('lowers arithmetic, locals, unsigned ops, bitwise ops, and numeric casts without WasmModule', async () => {
     let wat = await compileWithOpenLower(`
 export function arith(a: i32, b: i32): i32 {
@@ -293,10 +294,10 @@ export function id<T>(x: T): T {
     let entry = prog.entryPoint as CompilationUnit;
     let decl = entry.ast.body[0] as FunctionDeclaration;
     let body = lowerFunctionToOpenIr(decl.func, 'id', entry.ast.path, entry.model, true);
-    isTrue(body == null, 'generic function bails cleanly in Stage 3');
+    isTrue(body == null, 'generic function bails cleanly when unsupported');
   });
 
-  test('lowers classes, new, named constructors, fields, static members, and instance methods (Stage 3b-1)', async () => {
+  test('lowers classes, new, named constructors, fields, static members, and instance methods', async () => {
     let source = `
 class Counter {
   var value: i32;
@@ -350,7 +351,7 @@ export function run(n: i32): i32 {
     isTrue(wat.contains('struct.set'));
   });
 
-  test('lowers nullable refs, nullish coalescing, flow narrowing, is/as, and open_eq (Stage 3b-1)', async () => {
+  test('lowers nullable refs, nullish coalescing, flow narrowing, is/as, and open_eq', async () => {
     let wat = await compileWithOpenLower(`
 interface Named {
   label(): String;
@@ -392,7 +393,7 @@ export function classify(a: Animal | null, fallback: Dog): i32 {
     isTrue(wat.contains('ref.cast'));
   });
 
-  test('lowers numeric and string enums with equality and casts (Stage 3b-1)', async () => {
+  test('lowers numeric and string enums with equality and casts', async () => {
     await compileWithOpenLower(`
 enum Dir { North, East = 10, South }
 enum Tag { Ok = 'ok', Err = 'err' }
@@ -412,7 +413,7 @@ export function checkEnums(d: Dir, t: Tag): i32 {
 `, 1, true);
   });
 
-  test('lowers interfaces, packing/repacking, getters/setters, and narrowing (Stage 3b-2)', async () => {
+  test('lowers interfaces, packing/repacking, getters/setters, and narrowing', async () => {
     let source = `
 interface Counter {
   var count: i32;
@@ -474,7 +475,7 @@ export function runInterfaces(s: Simple | null, u: Unrelated): i32 {
     isTrue(wat.contains('call_ref'));
   });
 
-  test('lowers boxed tuples, boxed records, and destructuring, while bailing on inline aggregates (Stage 3b-2)', async () => {
+  test('lowers boxed tuples, boxed records, and destructuring, while bailing on inline aggregates', async () => {
     let source = `
 export function aggregates(a: i32, b: i32): i32 {
   let pair: (i32, (i32, String)) = (a, (b, 'ok'));
@@ -507,7 +508,7 @@ function sumPt(p: Pt): i32 {
     isTrue(lowerFunctionToOpenIr(decl.func, 'sumPt', entry.ast.path, entry.model, true) == null);
   });
 
-  test('lowers template literals and for-in over FixedArray (Stage 3b-2)', async () => {
+  test('lowers template literals and for-in over FixedArray', async () => {
     let source = `
 enum Kind { A, B }
 
@@ -537,7 +538,7 @@ export function formatAndSum(xs: FixedArray<i32>, k: Kind, flag: boolean): i32 {
     await compileWithOpenLower(source, 1, true);
   });
 
-  test('lowers match expressions, patterns, guards, and if-let (Stage 3b-2)', async () => {
+  test('lowers match expressions, patterns, guards, and if-let', async () => {
     let source = `
 enum Color { Red, Green, Blue }
 
@@ -583,6 +584,168 @@ export function matchAll(
     isTrue(dumps[0].contains('ref.test'));
     isTrue(dumps[0].contains('tuple[0]'));
     isTrue(dumps[0].contains('.tag'));
+
+    await compileWithOpenLower(source, 1, true);
+  });
+
+  test('lowers static methods, accessors, and private fields/methods', async () => {
+    let source = `
+class Vault {
+  var #secret: i32;
+  new(this.#secret);
+
+  #double(): i32 {
+    return this.#secret * 2;
+  }
+
+  value: i32 {
+    get { return this.#double(); }
+    set(v) { this.#secret = v; }
+  }
+
+  static make(n: i32): i32 {
+    let v = new Vault(n);
+    v.value = v.value + 1;
+    return v.value;
+  }
+}
+
+export function runVault(n: i32): i32 {
+  return Vault.make(n);
+}
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let entry = prog.entryPoint as CompilationUnit;
+    let clsDecl = entry.ast.body[0] as ClassDeclaration;
+    let clsType = entry.model.getNodeType(clsDecl) as ClassType;
+    var loweredMembers = 0;
+    for (let m in clsDecl.body) {
+      if (m is MethodDefinition && !m.isConstructor) {
+        let res = lowerMethodToOpenIrResult(m, clsType, 'Vault.m', entry.ast.path, entry.model, true);
+        if (res.body == null) {
+          throw new Error(`open-lower bailed on method: ${res.reason}`);
+        }
+        verifyOpenIr(res.body);
+        loweredMembers += 1;
+      } else if (m is AccessorDeclaration) {
+        let gRes = lowerAccessorToOpenIrResult(m, clsType, false, 'Vault.get#value', entry.ast.path, entry.model, true);
+        if (gRes.body == null) {
+          throw new Error(`open-lower bailed on getter: ${gRes.reason}`);
+        }
+        verifyOpenIr(gRes.body);
+        isTrue(printOpenBody(gRes.body).contains('#double'));
+        loweredMembers += 1;
+        if (m.setter is SetterInfo) {
+          let sRes = lowerAccessorToOpenIrResult(m.setter, clsType, false, 'Vault.set#value', entry.ast.path, entry.model, true);
+          if (sRes.body == null) {
+            throw new Error(`open-lower bailed on setter: ${sRes.reason}`);
+          }
+          verifyOpenIr(sRes.body);
+          isTrue(printOpenBody(sRes.body).contains('#secret'));
+          loweredMembers += 1;
+        }
+      }
+    }
+    equal(loweredMembers, 4);
+
+    await compileWithOpenLower(source, 1, true);
+  });
+
+  test('lowers overloaded methods, operator []/[]=, and custom binary operators', async () => {
+    let source = `
+class Vec2 {
+  x: i32;
+  y: i32;
+  new(this.x, this.y);
+  operator +(other: Vec2): Vec2 {
+    return new Vec2(this.x + other.x, this.y + other.y);
+  }
+}
+
+class Formatter {
+  fmt(n: i32): i32 { return n + 1; }
+  fmt(s: String): i32 { return s.length; }
+}
+
+export function runOps(xs: GrowableArray<i32>, a: Vec2, b: Vec2): i32 {
+  xs[0] = xs[0] + 5;
+  let sum = a + b;
+  let f = new Formatter();
+  return xs[0] + sum.x + sum.y + f.fmt(2) + f.fmt('abc');
+}
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let dumps = lowerAllEntryFunctionsToOpen(prog);
+    equal(dumps.length, 1);
+    isTrue(dumps[0].contains('[]'));
+    isTrue(dumps[0].contains('[]='));
+    isTrue(dumps[0].contains('Vec2.+'));
+
+    await compileWithOpenLower(source, 1, true);
+  });
+
+  test('lowers optional chaining and optional-chain coalescing', async () => {
+    let source = `
+class Profile {
+  count: i32;
+  license: String | null;
+  new(this.count, this.license);
+  tag(): String | null { return this.license; }
+}
+
+export function inspectProfile(p: Profile | null, items: Array<String> | null): i32 {
+  let lic = p?.license ?? '-';
+  let cnt = p?.count ?? 0;
+  let tag = p?.tag();
+  let first = items?[0] ?? 'none';
+  return lic.length + cnt + (tag?.length ?? 0) + first.length;
+}
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let dumps = lowerAllEntryFunctionsToOpen(prog);
+    equal(dumps.length, 1);
+    isTrue(dumps[0].contains('ref.is_null'));
+    isTrue(dumps[0].contains('ref.as_non_null'));
+
+    let wat = await compileWithOpenLower(source, 1, true);
+    isTrue(wat.contains('ref.is_null'));
+  });
+
+  test('lowers while-let and for-in over GrowableArray and Iterable', async () => {
+    let source = `
+class Node {
+  value: i32;
+  next: Node | null;
+  new(this.value, this.next);
+}
+
+export function sumCollections(
+  head: Node | null,
+  ga: GrowableArray<i32>,
+  it: Iterable<i32>,
+): i32 {
+  var total = 0;
+  var cur = head;
+  while (let Node {value, next} = cur) {
+    total += value;
+    cur = next;
+  }
+  for (let x in ga) {
+    total += x;
+  }
+  for (let y in it) {
+    total += y;
+  }
+  return total;
+}
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let dumps = lowerAllEntryFunctionsToOpen(prog);
+    equal(dumps.length, 1);
+    isTrue(dumps[0].contains('#buffer'));
+    isTrue(dumps[0].contains('iter.init'));
+    isTrue(dumps[0].contains('iter.next'));
+    isTrue(dumps[0].contains('iter.elem'));
 
     await compileWithOpenLower(source, 1, true);
   });

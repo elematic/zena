@@ -1,5 +1,5 @@
 /**
- * Open ZIR concretization pass (docs/design/open-zir.md, Stage 2):
+ * Open ZIR concretization pass (docs/design/open-zir.md):
  * expands whole-program hierarchy-dependent open instructions (`open_eq`,
  * `open_type_test`, `open_type_cast`, `open_member_get`, `open_member_set`,
  * `open_method_call`) into concrete WasmGC ZIR using the module's RTA tables.
@@ -374,7 +374,7 @@ function expandOpenInst(
     }
     let sig = method.signature;
     isMultiCall = !isTail && sig.returns.length > 1;
-    let isVirtual = memberProvidedIn(wasm, classInfo, ref.slotName);
+    let isVirtual = !ref.slotName.startsWith('#') && memberProvidedIn(wasm, classInfo, ref.slotName);
     let callArgs = new Array<i32>(argc);
     if (argc > 0) {
       callArgs.push(cx.conformReceiver(origArgs[0], sig.params[0], 'method receiver type'));
@@ -540,6 +540,30 @@ function concretizeMemberGet(
   }
   let {structType} = classInfo;
   let {b} = cx;
+  if (propName.startsWith('#')) {
+    let privField = structType.resolvePrivateFieldName(ct, propName);
+    if (privField != null) {
+      let fieldRef = b.addRef(new IrRefField(structType, privField));
+      let fieldVt = cx.fieldValType(structType, privField);
+      let read = b.emit(IrOp.struct_get, fieldVt, receiver, fieldRef);
+      if (takes) {
+        let nullValue = b.emit(IrOp.ref_null, fieldVt, -1, -1);
+        let pairIdx = b.pushExtra(growable<i32>([receiver, nullValue]));
+        b.emitVoid(IrOp.struct_set, pairIdx, fieldRef);
+      }
+      return read;
+    }
+    let privGetter = resolveClassMethodIn(wasm, ct, 'get#' + propName);
+    if (privGetter != null) {
+      let sig = privGetter.signature;
+      if (sig.returns.length != 1) {
+        cx.fail('private getter shape');
+      }
+      let recv = cx.conformReceiver(receiver, sig.params[0], 'member receiver type');
+      return b.callFunc(b.addRef(new IrRefFunc(privGetter)), growable<i32>([recv]), sig.returns[0]);
+    }
+    cx.fail(`open_member_get: private member not found: ${propName} on ${ct.name}`);
+  }
   let hasField = structType.fieldIndexByName(propName) >= 0;
   let getSlot = 'get#' + propName;
   if (hasField && !accessorRedefinedIn(wasm, ct, propName, getSlot)) {
@@ -597,6 +621,24 @@ function concretizeMemberSet(
   }
   let {structType} = classInfo;
   let {b} = cx;
+  if (propName.startsWith('#')) {
+    let privField = structType.resolvePrivateFieldName(ct, propName);
+    if (privField != null) {
+      let fieldRef = b.addRef(new IrRefField(structType, privField));
+      let pairIdx = b.pushExtra(growable<i32>([receiver, value]));
+      return b.emitVoid(IrOp.struct_set, pairIdx, fieldRef);
+    }
+    let privSetter = resolveClassMethodIn(wasm, ct, 'set#' + propName);
+    if (privSetter != null) {
+      let sig = privSetter.signature;
+      if (sig.params.length != 2 || sig.returns.length != 0) {
+        cx.fail('private setter shape');
+      }
+      let recv = cx.conformReceiver(receiver, sig.params[0], 'setter receiver type');
+      return b.callFunc(b.addRef(new IrRefFunc(privSetter)), growable<i32>([recv, value]), null);
+    }
+    cx.fail(`open_member_set: private member not found: ${propName} on ${ct.name}`);
+  }
   let hasField = structType.fieldIndexByName(propName) >= 0;
   let setSlot = 'set#' + propName;
   if (hasField && !accessorRedefinedIn(wasm, ct, propName, setSlot)) {
