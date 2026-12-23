@@ -1,0 +1,51 @@
+import {suite, test} from 'zena:test';
+import {equal, isTrue} from 'zena:assert';
+import {StringBuilder} from 'zena:core';
+import {Regex} from 'zena:regex';
+
+/** `count` copies of `text`. */
+function repeated(text: String, count: i32) {
+  let builder = new StringBuilder();
+  // `for (let _ in …)` does not compile yet (#457).
+  for (let copy in 0..count) {
+    builder.append(text);
+  }
+  return builder.toString();
+}
+
+// The matcher marks each state it visits in a step with the number of
+// that step, and a state that already has the step's number is not
+// visited again. A run over an input longer than a thousand bytes used
+// to leave numbers on its states that a later run counted up to. The
+// later run then took a state for visited when it first came to it.
+//
+// In each test the second input is a thousand bytes shorter than the
+// first, which is where the numbers of two runs in a row used to meet.
+export let tests = suite('Regex over long inputs', () => {
+  test('test() matches a shorter input after a long one', () => {
+    let regex = new Regex('^a+b$');
+    isTrue(regex.test(`${repeated('a', 1700)}b`));
+    isTrue(regex.test(`${repeated('a', 700)}b`));
+  });
+
+  test('exec() finds the match at the start of a shorter input after a long one', () => {
+    let regex = new Regex('a+b');
+    let long = regex.exec(`${repeated('a', 1700)}b`);
+    isTrue(long != null);
+    let short = regex.exec(`${repeated('a', 700)}b`);
+    isTrue(short != null);
+    if (short != null) {
+      equal(short.index, 0);
+      equal(short.value.length, 701);
+    }
+  });
+
+  test('two regexes do not disturb each other', () => {
+    let first = new Regex('^a+b$');
+    let second = new Regex('^c+d$');
+    isTrue(first.test(`${repeated('a', 1700)}b`));
+    isTrue(second.test(`${repeated('c', 2700)}d`));
+    isTrue(first.test(`${repeated('a', 1700)}b`));
+    isTrue(second.test(`${repeated('c', 700)}d`));
+  });
+});
