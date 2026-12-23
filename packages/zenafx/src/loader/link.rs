@@ -977,7 +977,8 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
     scene.func_wrap(
         "ready",
         |mut caller: StoreContextMut<'_, UiHostState>, (): ()| {
-            caller.data_mut().ready.store(true, Ordering::Relaxed);
+            caller.data_mut().ready.store(true, Ordering::Release);
+            caller.data().changed();
             Ok(())
         },
     )?;
