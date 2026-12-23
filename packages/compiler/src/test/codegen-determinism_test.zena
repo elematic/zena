@@ -41,7 +41,7 @@ import { PlainHost, stdlibRoot } from './test-utils.zena';
 
 /**
  * A compiler over the repository's files and `files`, which the host
- * holds by path. The package `inferred-dep` is the directory of that
+ * holds by path. The package `session-dep` is the directory of that
  * name among them.
  */
 async function newCompiler(files: HashMap<String, String> | null = null) {
@@ -51,7 +51,7 @@ async function newCompiler(files: HashMap<String, String> | null = null) {
     for (let {key, value} in files) {
       host.addFile(key, value);
     }
-    packages['inferred-dep'] = new PackageConfig('/inferred-dep', null);
+    packages['session-dep'] = new PackageConfig('/session-dep', null);
   }
   // The core module with no host beneath it: the bytes compared are
   // the program's own.
@@ -121,20 +121,21 @@ let sharedFirst = 'packages/compiler/test-files/console-log-and-return.zena';
 let sharedSecond = 'packages/compiler/test-files/shared-compiler-second.zena';
 
 /**
- * Two programs and a package both import, as files the host holds. The
- * package is a dependency of each program, so its bodies are checked
- * when a program reaches them. Each program reaches `twice`, whose
- * return type is inferred, through another function. `twice` has the
- * signature of the closure `narrow`, and `wide` is there so that the
- * place of that signature among the module's types can differ.
+ * Pairs of programs, and the package `session-dep` that both programs
+ * of a pair import, as files the host holds. The package is a
+ * dependency of each program, so its bodies are checked when a program
+ * reaches them, and the first program of a pair leaves bodies checked
+ * that the second program reaches another way.
  *
  * The entry function is `run`: `zena test` reads the usual name for an
  * entry in a test file's text as the file's own entry point.
  */
-let inferredFirst = '/inferred/via-first.zena';
-let inferredSecond = '/inferred/via-second.zena';
-let inferredFiles: HashMap<String, String> = {
-  '/inferred-dep/lib.zena' =>
+let sessionFiles: HashMap<String, String> = {
+  // Each program reaches `twice`, whose return type is inferred,
+  // through another function. `twice` has the signature of the closure
+  // `narrow`, and `wide` is there so that the place of that signature
+  // among the module's types can differ.
+  '/session-dep/inferred.zena' =>
     'function twice(n: i32) {\n  return n + n;\n}\n' +
     'function later(n: i32): i32 {\n' +
     '  let wide = (a: i64) => a + 1;\n' +
@@ -142,13 +143,32 @@ let inferredFiles: HashMap<String, String> = {
     '  return narrow(n) + (wide(n as i64) as i32);\n}\n' +
     'export function viaFirst(n: i32): i32 {\n  return twice(n) + 1;\n}\n' +
     'export function viaSecond(n: i32): i32 {\n  return twice(n) + later(n);\n}\n',
-  '/inferred/via-first.zena' =>
-    "import {viaFirst} from 'inferred-dep/lib';\n" +
+  '/session/inferred-first.zena' =>
+    "import {viaFirst} from 'session-dep/inferred';\n" +
     'export function run(): i32 {\n  return viaFirst(1);\n}\n',
-  '/inferred/via-second.zena' =>
-    "import {viaSecond} from 'inferred-dep/lib';\n" +
+  '/session/inferred-second.zena' =>
+    "import {viaSecond} from 'session-dep/inferred';\n" +
     'export function run(): i32 {\n  return viaSecond(1);\n}\n',
+  // The first program reaches `apply` through `viaApply`. The second
+  // calls `apply` without its second argument, which has the function
+  // `fallback` as its default value.
+  '/session-dep/defaults.zena' =>
+    'function fallback(n: i32): i32 {\n  return n + 1;\n}\n' +
+    'export function apply(n: i32, f: (n: i32) => i32 = fallback): i32 {\n' +
+    '  return f(n);\n}\n' +
+    'export function viaApply(n: i32): i32 {\n  return apply(n);\n}\n' +
+    'export function other(n: i32): i32 {\n  return n * 3;\n}\n',
+  '/session/defaults-first.zena' =>
+    "import {viaApply} from 'session-dep/defaults';\n" +
+    'export function run(): i32 {\n  return viaApply(1);\n}\n',
+  '/session/defaults-second.zena' =>
+    "import {apply, other} from 'session-dep/defaults';\n" +
+    'export function run(): i32 {\n  return apply(2) + other(2);\n}\n',
 };
+let inferredFirst = '/session/inferred-first.zena';
+let inferredSecond = '/session/inferred-second.zena';
+let defaultsFirst = '/session/defaults-first.zena';
+let defaultsSecond = '/session/defaults-second.zena';
 
 /**
  * How many times to compile it. Every compile leaves the process with
@@ -196,16 +216,31 @@ export let tests = suite('Codegen determinism', () => {
   });
 
   test('emits the same module when an earlier program inferred a return type', async (ctx) => {
-    let alone = await compileFresh(inferredSecond, inferredFiles);
+    let alone = await compileFresh(inferredSecond, sessionFiles);
     // `twice` has no return annotation, so the first body that calls it
     // checks its body to learn its type. In a dependency that is the
     // first body a program reaches: `viaFirst` when the first program
     // has run, `viaSecond` in a compiler of its own.
-    let shared = await newCompiler(inferredFiles);
+    let shared = await newCompiler(sessionFiles);
     let (_, checkedFirst) = await compileWith(shared, inferredFirst, null);
     let (after, _) = await compileWith(shared, inferredSecond, checkedFirst);
     isTrue(firstDiff(alone, after) < 0,
       `${inferredSecond} is not the same module compiled alone and ` +
       `compiled after ${inferredFirst} with the same compiler`);
+  });
+
+  test('emits the same module when an earlier program checked a default value', async (ctx) => {
+    let alone = await compileFresh(defaultsSecond, sessionFiles);
+    // A default value is checked with the body of its function. The
+    // walk of `run` reads the type of `fallback` in the call
+    // `apply(2)`, to register `fallback` as a function value. The
+    // first program has checked the body of `apply` by then, and a
+    // compiler of its own has not.
+    let shared = await newCompiler(sessionFiles);
+    let (_, checkedFirst) = await compileWith(shared, defaultsFirst, null);
+    let (after, _) = await compileWith(shared, defaultsSecond, checkedFirst);
+    isTrue(firstDiff(alone, after) < 0,
+      `${defaultsSecond} is not the same module compiled alone and ` +
+      `compiled after ${defaultsFirst} with the same compiler`);
   });
 });

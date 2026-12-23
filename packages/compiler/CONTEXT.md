@@ -483,6 +483,15 @@ of a body for its return type now records nothing for reachability
 checked afterwards and records it. The third test compiles a program
 after one that reached such a function through another caller.
 
+A default value is checked with its function's body, and reachability
+reads its type at a call that leaves the argument out, to register a
+function the default names as a function value. Without a check of the
+callee's body first, the type was there only when an earlier program
+had reached the callee, and the function was registered at another
+place. The walk of such a call asks for the body
+(`#checkBodyAround` in `reachability/visitor.zena`), and the fourth
+test has the case.
+
 **Discovery has no allow-list.** A test runs because the file exists.
 The only way to hold one back is an explicit directive in the file:
 
