@@ -56,6 +56,10 @@ Built, with the document that describes each:
   - `spawn`, which starts a worker at a function that takes a
     `Receiver<In>` and a `Sender<Out>`, and gives a `Worker<In, Out>`
     ([How a typed worker starts](#how-a-typed-worker-starts)).
+  - Channel ends in a message that a program writes field by field:
+    `moveInto` puts a sender or a receiver in a `MessageWriter`, and
+    `takeFrom` takes it out of the `MessageReader` on the other side
+    ([Channel ends in a message](#channel-ends-in-a-message)).
   - `for await` over a `Receiver<T>` and over a `Worker<In, Out>`.
 
 Not built: the rest of stage 2 (handles in messages, and encoders for
@@ -256,6 +260,12 @@ follow from it and from nothing else about a host.
   exactly one receiver. `send` waits while the queue is full, and
   `receive` waits while it is empty. The channel closes when its last
   sender is dropped.
+- **A message is bytes, and the channel ends that move with them.** An
+  end that is sent leaves the sending instance at the call of `send`,
+  and belongs to no instance until an instance receives the message.
+  When the last receiver of a channel is dropped, the host drops the
+  messages still waiting in it, and with them their ends
+  ([Channel ends in a message](#channel-ends-in-a-message)).
 - **The host reports how a worker ended**: its entry returned, it
   exited with a code, it trapped, the host ended it by force (stage 3),
   or it could not be started. The text that comes with a trap is for
@@ -269,7 +279,7 @@ follow from it and from nothing else about a host.
   host that cannot.
 
 The interfaces use resources, async functions and plain data: records,
-options, tuples and lists of bytes. They use no `stream` and no
+a variant, options, tuples and lists. They use no `stream` and no
 `future`, so a host needs async functions from the component model's
 async support and nothing more.
 
@@ -286,15 +296,19 @@ The two host interfaces, in outline:
 
 ```wit
 interface channels {
+  /// A channel end that a message carries.
+  variant end { sender(sender), receiver(receiver) }
+  record message { bytes: list<u8>, ends: list<end> }
+
   resource sender {
     /// Waits while the channel is full. False when no receiver is left.
-    send: async func(bytes: list<u8>) -> bool;
+    send: async func(bytes: list<u8>, ends: list<end>) -> bool;
     clone: func() -> sender;
   }
 
   resource receiver {
     /// None when the channel is empty and no sender is left.
-    receive: async func() -> option<list<u8>>;
+    receive: async func() -> option<message>;
     clone: func() -> receiver;
   }
 
@@ -334,9 +348,10 @@ A channel with several receivers hands each message to one of them;
 that is all a worker pool needs for a shared job queue. A receiver of a
 closed channel reads what is left and then gets `none`.
 
-In stage 1 a message is bytes. From stage 2 a message also carries
-senders and receivers, which move to the instance that receives the
-message.
+A stage 1 program sends bytes, and the list of ends is empty. Stage 2
+uses the list: a message there also carries senders and receivers,
+which move to the instance that receives the message
+([Channel ends in a message](#channel-ends-in-a-message)).
 
 The standard library wraps this as `zena:worker`:
 
@@ -807,6 +822,113 @@ the channel holds only values of `In`.
 A `FunctionId<F>` is itself a Sendable value (the list is below): its
 number is what crosses, so a message can name a function for the
 instance that gets the message to call.
+
+#### Channel ends in a message
+
+A sender or a receiver is an **end** of its channel, and an end can
+travel in a message.
+
+A request often has to say where its answer goes. A parent that sends
+requests to a worker can make a channel for each answer and send that
+channel's sender along with the request:
+
+```zena
+let (reply, replies) = byteChannel(1);
+using request = new MessageWriter();
+request.writeString('README.md');
+reply.moveInto(request);
+await worker.sendMessage(request);
+// The answer arrives on `replies`.
+```
+
+The worker reads each request from `input`, the receiver its entry
+function was given. It takes the sender out of the request and answers
+on it:
+
+```zena
+using request = new MessageReader();
+while (await input.receiveMessage(request)) {
+  let path = request.readString();
+  let reply = ByteSender.takeFrom(request);
+  await reply.send(sha256(await readFile(path)));
+}
+```
+
+`moveInto` is a method of `ByteSender`, `ByteReceiver`, `Sender<T>` and
+`Receiver<T>`. It takes the end it is called on, so after
+`reply.moveInto(request)` the compiler rejects a use of `reply`, as it
+does after any move. `takeFrom` is a static method that the receiving
+instance calls with the message it received. The end it returns is that
+instance's from then on. For a `Sender<T>` or a `Receiver<T>` the
+caller names the type, `Sender.takeFrom<FileHash>(request)`, because a
+message does not say what a sender in it sends. Nothing checks the type
+the caller names, as nothing checks it in `new Sender<T>(bytes)`.
+
+A message keeps its ends in a list beside its bytes, in the order they
+were moved in, senders and receivers together. `takeFrom` takes the
+next end of that list. It throws when the list has no end left, and
+when the next end is a receiver where a sender was asked for, or the
+other way round. The bytes do not mark where an end was moved in. So
+the program that reads a message calls `takeFrom` in the order the
+program that wrote it called `moveInto`, just as it reads the fields in
+the order they were written. Where a call of `takeFrom` falls between
+the reads of fields makes no difference.
+
+`sendMessage` calls the host's `send`, which takes the bytes and the
+list of ends in one call. The ends leave the sending instance at that
+call, even when the call then returns false because the channel has no
+receiver left. From the call until an instance receives the message,
+the host holds the ends, and no instance can use them.
+
+**When a message is given up, the ends still in it are dropped**, as a
+variable that goes out of scope drops the end it holds. A sender that
+is dropped no longer keeps its channel open, and a receiver that is
+dropped no longer counts as someone who can read. A message is given up
+in each of these cases:
+
+- The writer is cleared or disposed before the message is sent.
+- `sendMessage` returns false, because the channel has no receiver
+  left.
+- The message waits in a channel, and the channel's last receiver is
+  dropped. A channel can have several receivers, since `clone` gives
+  another. The host drops the waiting messages when the last one goes.
+- The message is received with `ByteReceiver.receive()`, which gives
+  the bytes alone, and not with `receiveMessage`.
+- The reader receives the next message, or is disposed, before the end
+  is taken out.
+
+The host drops the waiting messages so that their ends are dropped, and
+whoever waits at the other end of one of those channels stops waiting.
+The design that was turned down keeps a channel, and what waits in it,
+until the channel's last sender is dropped too. A request that nobody
+will read would then keep its reply sender until the last sender of
+requests is gone, and the instance that waits for the reply would wait
+that long. And a message that holds a sender of the channel it waits in
+would keep that channel for good, because that sender is never dropped.
+
+One case is not handled. A program can move the only receiver of a
+channel into a message and send that message on the same channel.
+Nobody can read the channel then, and the receiver in the message is
+never dropped, so the channel never closes: a `send` to it succeeds
+until it is full and waits forever after that. The host does not look
+for this.
+
+Three things in this section are built: what the host does, `moveInto`,
+and `takeFrom`. They serve a message that a program writes field by
+field with a `MessageWriter`. A message that a `Sender<T>` encodes
+cannot hold an end yet: `Sender<(String, Own<Sender<FileHash>>)>` is
+rejected, because the checker's rule for Sendable does not accept
+`Own<Sender<FileHash>>` so far. Once it does, the encoder that the
+compiler writes for the tuple calls `moveInto`, and the decoder calls
+`takeFrom`.
+
+The alternative was a number in the bytes. An instance would hand an
+end to the host for a number, write the number into the message, and
+the receiving instance would hand the number back for the end. The
+host's `send` and `receive` would take and give bytes alone. But the
+host would not know which numbers a message holds, so it could not drop
+the ends of a message that is given up, and any instance could ask for
+an end by a number it made up.
 
 #### Sendable types
 

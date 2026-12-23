@@ -98,13 +98,30 @@
  *   return 0;
  * }
  * ```
+ *
+ * A sender or a receiver can go to another instance inside a message
+ * that is written field by field: `reply.moveInto(writer)` on one side,
+ * and `ByteSender.takeFrom(reader)` on the other.
  */
 
 import {AsyncIterable, AsyncIterator, AsyncStep, Future} from 'zena:async';
-import {Disposable, Option, Own, ResourceCell, Sendable, none, some} from 'zena:core';
 import {
+  Disposable,
+  Option,
+  Own,
+  ResourceCell,
+  Sendable,
+  adopt,
+  disown,
+  none,
+  some,
+} from 'zena:core';
+import {
+  End as HostEnd,
   Receiver as HostReceiver,
+  EndReceiver,
   Sender as HostSender,
+  EndSender,
   channel as hostChannel,
 } from 'zena:host/channels';
 import {
@@ -122,6 +139,8 @@ import {
   loadU8,
   rawHandle,
   resultArea,
+  storeI32,
+  storeU8,
 } from 'zena:wasi';
 import {
   FunctionId,
@@ -131,11 +150,14 @@ import {
   functionOf,
 } from './function-id.zena';
 import {
+  MessageEnds,
   MessageReader,
   MessageWriter,
   adoptMessage,
   decode,
   encode,
+  holdEnds,
+  messageEnds,
   messageStart,
 } from './message.zena';
 
@@ -155,23 +177,161 @@ symbol takeHost;
 // `"async"` is the lowering, as for `wait-for` in zena:time.
 
 /**
- * `send: async func(bytes: list<u8>) -> bool`. The host copies the bytes
- * out before this returns. The result is written to `result`.
+ * `send: async func(bytes: list<u8>, ends: list<end>) -> bool`. An
+ * async function with more than four parameters takes them from linear
+ * memory. At `parameters`: the sender's handle, the address and length
+ * of the bytes at offsets 4 and 8, and the address and count of the
+ * ends at offsets 12 and 16. The host copies the bytes out and takes
+ * the ends before this returns. The result is written to `result`.
  */
 @external("zena:host/channels@1.0.0", "[method]sender.send", "async")
-declare function sendFromMemory(sender: i32, start: i32, length: i32, result: i32): i32;
+declare function sendFromMemory(parameters: i32, result: i32): i32;
+
+/** The size of `send`'s parameters in linear memory. */
+let sendParametersSize = 20;
 
 /**
- * `receive: async func() -> option<list<u8>>`. The host writes the
+ * `receive: async func() -> option<message>`. The host writes the
  * option to `result`: a byte that says whether there is a message, then
- * the message's address at offset 4 and its length at offset 8. The
- * bytes are in a buffer of this instance's allocator.
+ * the address and length of the message's bytes at offsets 4 and 8, and
+ * the address and count of its ends at offsets 12 and 16. Both lists
+ * are in buffers of this instance's allocator.
  */
 @external("zena:host/channels@1.0.0", "[method]receiver.receive", "async")
 declare function receiveToMemory(receiver: i32, result: i32): i32;
 
-/** The size of an `option<list<u8>>` in linear memory. */
-let optionOfBytesSize = 12;
+/** The size of an `option<message>` in linear memory. */
+let optionOfMessageSize = 20;
+
+// An `end` in a `list<end>` is eight bytes: a byte that says which end
+// it is, and the handle at offset 4.
+let endSize = 8;
+let sendingEnd = 0;
+let receivingEnd = 1;
+
+/**
+ * The channel ends of one message, as the handles the host knows them
+ * by, in the layout of a `list<end>`. A writer's list is filled as ends
+ * are moved into the message and handed to the host by `send`. A
+ * reader's list is the one the host wrote, and ends are taken from its
+ * front.
+ */
+final class ChannelEnds extends MessageEnds {
+  var(#start) start = 0;
+  var #capacity = 0;
+  var(#count) count = 0;
+  var #taken = 0;
+
+  /** Adds an end, whose handle this list now owns. */
+  add(kind: i32, handle: i32): void {
+    if (this.count == this.#capacity) {
+      let capacity = if (this.#capacity == 0) 4 else this.#capacity * 2;
+      let fresh = resultArea(capacity * endSize);
+      for (let i in 0..this.count * endSize) {
+        storeU8(fresh + i, loadU8(this.start + i));
+      }
+      if (this.#capacity > 0) {
+        freeLifted(this.start);
+      }
+      this.#start = fresh;
+      this.#capacity = capacity;
+    }
+    let at = this.start + this.count * endSize;
+    storeU8(at, kind);
+    storeI32(at + 4, handle);
+    this.#count = this.count + 1;
+  }
+
+  /** The host took the ends: they are no longer this list's to close. */
+  given(): void {
+    this.#count = 0;
+  }
+
+  /** Takes the `count` ends the host wrote at `start`, and the buffer. */
+  adopt(start: i32, count: i32): void requires (count > 0) {
+    this.release();
+    this.#start = start;
+    this.#capacity = count;
+    this.#count = count;
+  }
+
+  /**
+   * The handle of the next end, which the caller now owns. Throws when
+   * the message has no end left, or the next one is the other kind.
+   */
+  take(kind: i32): i32 {
+    if (this.#taken == this.count) {
+      throw new Error('the message holds no more channel ends');
+    }
+    let at = this.start + this.#taken * endSize;
+    if (loadU8(at) != kind) {
+      throw new Error(
+        if (kind == sendingEnd) {
+          'the next channel end in the message is a receiver, not a sender'
+        } else {
+          'the next channel end in the message is a sender, not a receiver'
+        },
+      );
+    }
+    this.#taken += 1;
+    return loadI32(at + 4);
+  }
+
+  release(): void {
+    for (let i in this.#taken..this.count) {
+      let at = this.start + i * endSize;
+      let handle = loadI32(at + 4);
+      if (loadU8(at) == sendingEnd) {
+        let sender = new HostSender(handle);
+        sender.[Disposable.dispose]();
+      } else {
+        let receiver = new HostReceiver(handle);
+        receiver.[Disposable.dispose]();
+      }
+    }
+    if (this.#capacity > 0) {
+      freeLifted(this.start);
+    }
+    this.#start = 0;
+    this.#capacity = 0;
+    this.#count = 0;
+    this.#taken = 0;
+  }
+}
+
+/** The list of ends `message` carries, made if it has none yet. */
+function endsToSend(message: MessageWriter) {
+  let held = message.[messageEnds]();
+  if (held != null) {
+    return held as ChannelEnds;
+  }
+  let ends = new ChannelEnds();
+  message.[holdEnds](ends);
+  return ends;
+}
+
+/** Closes an end of a message that was received as bytes alone. */
+function closeEnd(end: HostEnd) {
+  match (end) {
+    case EndSender {value}: {
+      let sender = adopt(value);
+      sender.[Disposable.dispose]();
+    }
+    case EndReceiver {value}: {
+      let receiver = adopt(value);
+      receiver.[Disposable.dispose]();
+    }
+  }
+}
+
+/** The handle of the next end of `message`, which has to be of `kind`. */
+function takeEnd(message: MessageReader, kind: i32) {
+  let ends = message.[messageEnds]();
+  if (ends == null) {
+    throw new Error('the message holds no channel ends');
+  }
+  return (ends as ChannelEnds).take(kind);
+}
 
 /**
  * A function a worker can start at: it gets the receiving end of the
@@ -201,7 +361,7 @@ export resource class ByteSender {
     if (!this.#host.hasValue) {
       return false;
     }
-    return await this.#host.borrow((host) => host.send(bytes));
+    return await this.#host.borrow((host) => host.send(bytes, []));
   }
 
   /**
@@ -209,26 +369,56 @@ export resource class ByteSender {
    * as `send` does, without copying them into an array first. Leave the
    * writer as it is until the future completes: the bytes are read from
    * the writer's buffer.
+   *
+   * The channel ends that were moved into `message` go with it. When
+   * the message goes nowhere they are closed.
    */
   async sendMessage(message: MessageWriter): Future<boolean> {
+    let held = message.[messageEnds]();
     if (!this.#host.hasValue) {
+      held?.release();
       return false;
     }
-    let sender = this.#host.borrow((host) => host.[rawHandle]());
-    let result = resultArea(1);
-    let call = sendFromMemory(sender, message.[messageStart](), message.length, result);
+    let ends = if (held == null) null else held as ChannelEnds;
+    let parameters = resultArea(sendParametersSize + 1);
+    let result = parameters + sendParametersSize;
+    storeI32(parameters, this.#host.borrow((host) => host.[rawHandle]()));
+    storeI32(parameters + 4, message.[messageStart]());
+    storeI32(parameters + 8, message.length);
+    storeI32(parameters + 12, ends?.start ?? 0);
+    storeI32(parameters + 16, ends?.count ?? 0);
+    let call = sendFromMemory(parameters, result);
+    ends?.given();
     try {
       await awaitPacked(call);
       return loadU8(result) != 0;
     } finally {
       cancelPacked(call);
-      freeLifted(result);
+      freeLifted(parameters);
     }
   }
 
   /** Another sender of the same channel. */
   clone(): Own<ByteSender> requires (!this.isClosed) {
     return new ByteSender(this.#host.borrow((host) => host.clone()));
+  }
+
+  /**
+   * Moves this sender into `message`. Whoever receives the message
+   * takes it out with `ByteSender.takeFrom`, in the order the message's
+   * senders and receivers were moved in.
+   */
+  moveInto(this: Own<this>, message: MessageWriter): void requires (!this.isClosed) {
+    let host = this.#host.take();
+    endsToSend(message).add(sendingEnd, disown(host).[rawHandle]());
+  }
+
+  /**
+   * The sender that is the next channel end of `message`. Throws when
+   * the message has no end left, or its next end is a receiver.
+   */
+  static takeFrom(message: MessageReader): Own<ByteSender> {
+    return new ByteSender(new HostSender(takeEnd(message, sendingEnd)));
   }
 
   /** Whether `close` was called. */
@@ -270,20 +460,29 @@ export resource class ByteReceiver {
     if (!this.#host.hasValue) {
       return none;
     }
-    return await this.#host.borrow((host) => host.receive());
+    if (let (true, message) = await this.#host.borrow((host) => host.receive())) {
+      for (let end in message.ends) {
+        closeEnd(end);
+      }
+      return some(message.bytes);
+    }
+    return none;
   }
 
   /**
-   * Takes the next message as `receive` does and gives its bytes to
-   * `message` to read, without copying them into an array. False when
+   * Takes the next message as `receive` does and gives it to `message`
+   * to read, without copying its bytes into an array. False when
    * `receive` would return nothing; `message` then keeps what it had.
+   *
+   * The channel ends that came with the message are taken out of
+   * `message` with `ByteSender.takeFrom` and `ByteReceiver.takeFrom`.
    */
   async receiveMessage(message: MessageReader): Future<boolean> {
     if (!this.#host.hasValue) {
       return false;
     }
     let receiver = this.#host.borrow((host) => host.[rawHandle]());
-    let result = resultArea(optionOfBytesSize);
+    let result = resultArea(optionOfMessageSize);
     let call = receiveToMemory(receiver, result);
     try {
       await awaitPacked(call);
@@ -291,6 +490,17 @@ export resource class ByteReceiver {
         return false;
       }
       message.[adoptMessage](loadI32(result + 4), loadI32(result + 8));
+      let count = loadI32(result + 16);
+      if (count > 0) {
+        let held = message.[messageEnds]();
+        if (held == null) {
+          let ends = new ChannelEnds();
+          ends.adopt(loadI32(result + 12), count);
+          message.[holdEnds](ends);
+        } else {
+          (held as ChannelEnds).adopt(loadI32(result + 12), count);
+        }
+      }
       return true;
     } finally {
       cancelPacked(call);
@@ -301,6 +511,24 @@ export resource class ByteReceiver {
   /** Another receiver of the same channel. */
   clone(): Own<ByteReceiver> requires (!this.isClosed) {
     return new ByteReceiver(this.#host.borrow((host) => host.clone()));
+  }
+
+  /**
+   * Moves this receiver into `message`. Whoever receives the message
+   * takes it out with `ByteReceiver.takeFrom`, in the order the
+   * message's senders and receivers were moved in.
+   */
+  moveInto(this: Own<this>, message: MessageWriter): void requires (!this.isClosed) {
+    let host = this.#host.take();
+    endsToSend(message).add(receivingEnd, disown(host).[rawHandle]());
+  }
+
+  /**
+   * The receiver that is the next channel end of `message`. Throws when
+   * the message has no end left, or its next end is a sender.
+   */
+  static takeFrom(message: MessageReader): Own<ByteReceiver> {
+    return new ByteReceiver(new HostReceiver(takeEnd(message, receivingEnd)));
   }
 
   /** Whether `close` was called. */
@@ -401,6 +629,25 @@ export resource class Sender<T extends Sendable> {
     return this.#bytes.take();
   }
 
+  /**
+   * Moves this sender into `message`. Whoever receives the message
+   * takes it out with `Sender.takeFrom`, in the order the message's
+   * senders and receivers were moved in.
+   */
+  moveInto(this: Own<this>, message: MessageWriter): void requires (!this.isClosed) {
+    this.#bytes.take().moveInto(message);
+  }
+
+  /**
+   * The sender that is the next channel end of `message`, as a sender
+   * of values of type `A`, which is for the caller to know: a message
+   * does not say what a sender in it sends. Throws when the message has
+   * no end left, or its next end is a receiver.
+   */
+  static takeFrom<A extends Sendable>(message: MessageReader): Own<Sender<A>> {
+    return new Sender<A>(ByteSender.takeFrom(message));
+  }
+
   [Disposable.dispose](this: Own<this>): void {
     this.#bytes.[Disposable.dispose]();
     let spare = this.#spare;
@@ -467,6 +714,25 @@ export resource class Receiver<T extends Sendable> implements AsyncIterable<T> {
    */
   takeBytes(): Own<ByteReceiver> requires (!this.isClosed) {
     return this.#bytes.take();
+  }
+
+  /**
+   * Moves this receiver into `message`. Whoever receives the message
+   * takes it out with `Receiver.takeFrom`, in the order the message's
+   * senders and receivers were moved in.
+   */
+  moveInto(this: Own<this>, message: MessageWriter): void requires (!this.isClosed) {
+    this.#bytes.take().moveInto(message);
+  }
+
+  /**
+   * The receiver that is the next channel end of `message`, as a
+   * receiver of values of type `A`, which is for the caller to know: a
+   * message does not say what a receiver in it receives. Throws when
+   * the message has no end left, or its next end is a sender.
+   */
+  static takeFrom<A extends Sendable>(message: MessageReader): Own<Receiver<A>> {
+    return new Receiver<A>(ByteReceiver.takeFrom(message));
   }
 
   [Disposable.dispose](this: Own<this>): void {

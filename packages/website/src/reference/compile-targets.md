@@ -135,7 +135,7 @@ Default target. Emits a WebAssembly Component for `zena-runtime` (`zena`,
     `ZENA_ALLOW_EXTENSIONS=1`).
   - `zena:host/channels@1.0.0` and `zena:host/workers@1.0.0`: Other
     instances of the program on threads of their own, and channels of
-    byte messages between them (`zena:worker`). A program that can
+    messages between them (`zena:worker`). A program that can
     start a worker also exports `zena-worker: async func()`, which the
     host calls in each worker.
   - `zena:host/http-server@1.0.0`: HTTP/1.1 server (`zena:http`).

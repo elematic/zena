@@ -1,0 +1,214 @@
+// Channel ends that move inside a message: a sender or a receiver is
+// moved into a `MessageWriter`, goes with the message, and is taken out
+// of the `MessageReader` on the other side
+// (docs/design/concurrency.md, "Channel ends in a message").
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue, throws } from 'zena:assert';
+import { Own, fixed } from 'zena:core';
+import {
+  ByteReceiver,
+  ByteSender,
+  MessageReader,
+  MessageWriter,
+  Receiver,
+  Sender,
+  byteChannel,
+  channel,
+  spawnWorker,
+} from 'zena:worker';
+
+/**
+ * Answers each message on the sender that came with it: a number, and
+ * the sender for twice the number.
+ */
+async function double(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  using message = new MessageReader();
+  using answer = new MessageWriter();
+  while (await input.receiveMessage(message)) {
+    let number = message.readI32();
+    let reply = ByteSender.takeFrom(message);
+    answer.clear();
+    answer.writeI32(number * 2);
+    await reply.sendMessage(answer);
+  }
+}
+
+/** Whether `receiver`'s channel is closed and empty. */
+async function isClosed(receiver: Own<ByteReceiver>): Future<boolean> {
+  let (more, _) = await receiver.receive();
+  return !more;
+}
+
+export let tests = suite('channel ends in messages', () => {
+  test('a sender moved into a message sends to the same channel', async () => {
+    let (carrier, carried) = byteChannel();
+    let (reply, replies) = byteChannel();
+    using message = new MessageWriter();
+    message.writeI32(7);
+    reply.moveInto(message);
+    isTrue(await carrier.sendMessage(message));
+
+    using received = new MessageReader();
+    isTrue(await carried.receiveMessage(received));
+    equal(received.readI32(), 7);
+    let moved = ByteSender.takeFrom(received);
+    isTrue(await moved.send(fixed<u8>([9])));
+    if (let (true, bytes) = await replies.receive()) {
+      equal(bytes[0], 9 as u8);
+    } else {
+      isTrue(false, 'nothing arrived from the sender that moved');
+    }
+    // The sender that moved was the channel's only one.
+    moved.close();
+    isTrue(await isClosed(replies));
+  });
+
+  test('senders and receivers come out in the order they went in', async () => {
+    let (carrier, carried) = byteChannel();
+    let (firstSender, firstReceiver) = byteChannel();
+    let (secondSender, secondReceiver) = byteChannel();
+    using message = new MessageWriter();
+    firstReceiver.moveInto(message);
+    secondSender.moveInto(message);
+    isTrue(await carrier.sendMessage(message));
+
+    using received = new MessageReader();
+    isTrue(await carried.receiveMessage(received));
+    throws(() => {
+      ByteSender.takeFrom(received);
+    });
+    let receiver = ByteReceiver.takeFrom(received);
+    throws(() => {
+      ByteReceiver.takeFrom(received);
+    });
+    let sender = ByteSender.takeFrom(received);
+    throws(() => {
+      ByteSender.takeFrom(received);
+    });
+
+    isTrue(await firstSender.send(fixed<u8>([1])));
+    let (gotFirst, _) = await receiver.receive();
+    isTrue(gotFirst);
+    isTrue(await sender.send(fixed<u8>([2])));
+    let (gotSecond, _) = await secondReceiver.receive();
+    isTrue(gotSecond);
+  });
+
+  test('a worker answers on the sender each request brings', async () => {
+    let worker = spawnWorker(double);
+    using request = new MessageWriter();
+    using answer = new MessageReader();
+    for (let number in 1..4) {
+      let (reply, replies) = byteChannel(1);
+      request.clear();
+      request.writeI32(number);
+      reply.moveInto(request);
+      isTrue(await worker.sendMessage(request));
+      isTrue(await replies.receiveMessage(answer));
+      equal(answer.readI32(), number * 2);
+      // The worker dropped the sender after its answer.
+      isTrue(await isClosed(replies));
+    }
+    worker.close();
+    let finished = await worker.wait();
+    equal(finished.message, '');
+  });
+
+  test('an end nobody takes out of a message is closed', async () => {
+    let (carrier, carried) = byteChannel();
+    let (reply, replies) = byteChannel();
+    using message = new MessageWriter();
+    reply.moveInto(message);
+    isTrue(await carrier.sendMessage(message));
+    message.clear();
+    isTrue(await carrier.sendMessage(message));
+
+    using received = new MessageReader();
+    isTrue(await carried.receiveMessage(received));
+    // The next message replaces the one whose sender was not taken.
+    isTrue(await carried.receiveMessage(received));
+    isTrue(await isClosed(replies));
+  });
+
+  test('an end in a message read as bytes is closed', async () => {
+    let (carrier, carried) = byteChannel();
+    let (reply, replies) = byteChannel();
+    using message = new MessageWriter();
+    message.writeU8(5);
+    reply.moveInto(message);
+    isTrue(await carrier.sendMessage(message));
+    if (let (true, bytes) = await carried.receive()) {
+      equal(bytes.length, 1);
+    } else {
+      isTrue(false, 'the message is missing');
+    }
+    isTrue(await isClosed(replies));
+  });
+
+  test('an end in a message that is not sent is closed', async () => {
+    let (reply, replies) = byteChannel();
+    using message = new MessageWriter();
+    reply.moveInto(message);
+    message.clear();
+    isTrue(await isClosed(replies));
+
+    let (carrier, carried) = byteChannel();
+    let (second, secondReplies) = byteChannel();
+    carried.close();
+    second.moveInto(message);
+    isFalse(await carrier.sendMessage(message));
+    isTrue(await isClosed(secondReplies));
+  });
+
+  test('an end in a message that waits is closed with the channel', async () => {
+    let (carrier, carried) = byteChannel();
+    let (reply, replies) = byteChannel();
+    using message = new MessageWriter();
+    reply.moveInto(message);
+    isTrue(await carrier.sendMessage(message));
+    // The message waits in the channel, and nobody can read it now.
+    carried.close();
+    isTrue(await isClosed(replies));
+    isFalse(await carrier.send(fixed<u8>([1])));
+  });
+
+  test('a channel can carry a sender of itself', async () => {
+    let (carrier, carried) = byteChannel();
+    using message = new MessageWriter();
+    carrier.clone().moveInto(message);
+    isTrue(await carrier.sendMessage(message));
+    carrier.close();
+
+    using received = new MessageReader();
+    isTrue(await carried.receiveMessage(received));
+    let again = ByteSender.takeFrom(received);
+    isTrue(await again.send(fixed<u8>([3])));
+    again.close();
+    let (more, _) = await carried.receive();
+    isTrue(more);
+    isTrue(await isClosed(carried));
+  });
+
+  test('typed ends move as the byte ends under them', async () => {
+    let (carrier, carried) = byteChannel();
+    let (numbers, received) = channel<i32>();
+    let (names, sent) = channel<String>();
+    using message = new MessageWriter();
+    numbers.moveInto(message);
+    sent.moveInto(message);
+    isTrue(await carrier.sendMessage(message));
+
+    using reader = new MessageReader();
+    isTrue(await carried.receiveMessage(reader));
+    let movedNumbers = Sender.takeFrom<i32>(reader);
+    let movedNames = Receiver.takeFrom<String>(reader);
+    isTrue(await movedNumbers.send(41));
+    isTrue(await names.send('a name'));
+    let (gotNumber, number) = await received.receive();
+    isTrue(gotNumber);
+    equal(number, 41);
+    let (gotName, name) = await movedNames.receive();
+    isTrue(gotName);
+    equal(name, 'a name');
+  });
+});

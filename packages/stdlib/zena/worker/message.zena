@@ -31,6 +31,25 @@ export symbol messageStart;
 /** Gives a reader the buffer the host wrote, for the library's own receive. */
 export symbol adoptMessage;
 
+/** The ends a writer or a reader holds, for the library's own send and receive. */
+export symbol messageEnds;
+
+/** Gives a writer or a reader its ends. */
+export symbol holdEnds;
+
+/**
+ * The channel ends a message carries beside its bytes. What an end is
+ * depends on who sends messages (./component.zena), so a writer or a
+ * reader only keeps the list, and tells it when the message is given up.
+ */
+export abstract class MessageEnds {
+  /**
+   * Closes the ends that are still in the list, and frees what the list
+   * holds outside the garbage-collected heap.
+   */
+  abstract release(): void;
+}
+
 function allocate(size: i32): i32 {
   if (let (true, ptr) = defaultAllocator.alloc(size)) {
     return ptr;
@@ -179,6 +198,9 @@ export final class MessageWriter implements Disposable {
   // The instances and arrays whose late parts are not written yet.
   var #late: LateQueue | null = null;
 
+  // The channel ends moved into this message. Made for the first one.
+  var #ends: MessageEnds | null = null;
+
   /** Moves the message to a buffer that holds at least `needed` bytes. */
   #grow(needed: i32): void {
     var capacity = if (this.#capacity == 0) firstCapacity else this.#capacity * 2;
@@ -278,7 +300,10 @@ export final class MessageWriter implements Disposable {
     this.#length = this.length + count;
   }
 
-  /** Empties the message and keeps the buffer. */
+  /**
+   * Empties the message and keeps the buffer. A channel end that was
+   * moved into the message and not sent is closed.
+   */
   clear(): void {
     this.#length = 0;
     let objects = this.#objects;
@@ -290,10 +315,19 @@ export final class MessageWriter implements Disposable {
     }
     this.#objectCount = 0;
     this.#late?.clear();
+    this.#ends?.release();
   }
 
   [messageStart](): i32 {
     return this.#start;
+  }
+
+  [messageEnds](): MessageEnds | null {
+    return this.#ends;
+  }
+
+  [holdEnds](ends: MessageEnds): void {
+    this.#ends = ends;
   }
 
   /**
@@ -409,13 +443,15 @@ export final class MessageWriter implements Disposable {
     this.#writing = null;
     this.#objectCount = 0;
     this.#late = null;
+    this.#ends?.release();
   }
 }
 
 /**
  * A message being read. Like a writer it owns a buffer in linear memory
  * once it holds a message, so dispose it or declare it with `using`.
- * Receiving the next message into the same reader frees the one before.
+ * Receiving the next message into the same reader frees the one before,
+ * and closes the channel ends that came with it and were not taken out.
  *
  * Reading past the end of the message throws.
  */
@@ -430,6 +466,10 @@ export final class MessageReader implements Disposable {
 
   // The instances and arrays whose late parts are not read yet.
   var #late: LateQueue | null = null;
+
+  // The channel ends that came with this message and were not taken
+  // out of it yet. Made for the first message that has one.
+  var #ends: MessageEnds | null = null;
 
   /** The bytes not read yet. */
   remaining: i32 {
@@ -525,6 +565,14 @@ export final class MessageReader implements Disposable {
     this.[Disposable.dispose]();
     this.#start = start;
     this.#length = length;
+  }
+
+  [messageEnds](): MessageEnds | null {
+    return this.#ends;
+  }
+
+  [holdEnds](ends: MessageEnds): void {
+    this.#ends = ends;
   }
 
   /**
@@ -647,6 +695,7 @@ export final class MessageReader implements Disposable {
     this.#objects = null;
     this.#objectCount = 0;
     this.#late = null;
+    this.#ends?.release();
   }
 }
 

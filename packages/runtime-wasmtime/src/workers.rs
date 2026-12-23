@@ -1,6 +1,6 @@
-//! `zena:host/channels` and `zena:host/workers`: channels of byte
-//! messages, and workers, which are other instances of the calling
-//! program on threads of their own. The WIT is in
+//! `zena:host/channels` and `zena:host/workers`: channels of messages,
+//! and workers, which are other instances of the calling program on
+//! threads of their own. The WIT is in
 //! `packages/stdlib/zena/host-wit/host.wit`, the guest side is
 //! `packages/stdlib/zena/worker/component.zena`, and the design is
 //! `docs/design/concurrency.md`.
@@ -8,7 +8,9 @@
 //! A channel is a bounded queue that both ends can clone. Its ends are
 //! plain Rust values in a store's resource table, so moving one to
 //! another instance is taking it out of one table and putting it in
-//! another.
+//! another. A message is bytes and the ends that move with them: `send`
+//! takes those ends out of the sender's table, and `receive` puts them
+//! in the receiver's.
 //!
 //! A worker has a store of its own on a thread of its own, with a
 //! current-thread tokio runtime ([`crate::component::run_main`]), as a
@@ -31,14 +33,48 @@ use crate::component::ComponentState;
 use crate::component::bindings::zena::host::{channels, workers};
 use crate::engine::NO_DEADLINE;
 
-/// The sending end of a channel, in a store's resource table.
-pub struct SenderState {
-    tx: async_channel::Sender<Vec<u8>>,
+/// One message in a channel: its bytes, and the channel ends that move
+/// with them. While the message waits, its ends are in no store's
+/// table, so dropping the message closes them.
+struct Message {
+    bytes: Vec<u8>,
+    ends: Vec<End>,
 }
 
-/// The receiving end of a channel, in a store's resource table.
+/// A channel end inside a [`Message`].
+enum End {
+    Sender(SenderState),
+    Receiver(ReceiverState),
+}
+
+/// The sending end of a channel, in a store's resource table.
+pub struct SenderState {
+    tx: async_channel::Sender<Message>,
+}
+
+/// The receiving end of a channel, in a store's resource table. Every
+/// handle to the end shares one [`ReceivingEnd`].
 pub struct ReceiverState {
-    rx: async_channel::Receiver<Vec<u8>>,
+    end: Arc<ReceivingEnd>,
+}
+
+/// The receiving end of a channel, which lasts until its last handle is
+/// dropped. The messages still waiting then are dropped with it. Left
+/// in the queue they would keep their ends open for as long as a sender
+/// of the channel exists, and a waiting message that holds a sender of
+/// its own channel would keep the channel for good.
+///
+/// The other loop is not broken: a channel whose only receiver waits in
+/// the channel itself is never freed.
+struct ReceivingEnd {
+    rx: async_channel::Receiver<Message>,
+}
+
+impl Drop for ReceivingEnd {
+    fn drop(&mut self) {
+        self.rx.close();
+        while self.rx.try_recv().is_ok() {}
+    }
 }
 
 /// A worker, to the instance that started it: how it ended, once it
@@ -156,7 +192,8 @@ impl channels::Host for ComponentState {
     ) -> Result<(Resource<SenderState>, Resource<ReceiverState>)> {
         let (tx, rx) = async_channel::bounded(capacity.max(1) as usize);
         let sender = self.table.push(SenderState { tx }).context("sender")?;
-        let receiver = self.table.push(ReceiverState { rx }).context("receiver")?;
+        let end = Arc::new(ReceivingEnd { rx });
+        let receiver = self.table.push(ReceiverState { end }).context("receiver")?;
         Ok((sender, receiver))
     }
 }
@@ -178,18 +215,34 @@ impl channels::HostSenderWithStore<ComponentState> for HasSelf<ComponentState> {
         accessor: &Accessor<ComponentState, Self>,
         this: Resource<SenderState>,
         bytes: Vec<u8>,
+        ends: Vec<channels::End>,
     ) -> Result<bool> {
-        let tx = accessor.with(|mut access| -> Result<_> {
-            Ok(access.get().table.get(&this).context("sender")?.tx.clone())
+        // The ends leave this store's table before the wait, so they
+        // are the message's whether or not it arrives.
+        let (tx, ends) = accessor.with(|mut access| -> Result<_> {
+            let table = &mut access.get().table;
+            let tx = table.get(&this).context("sender")?.tx.clone();
+            let mut moved = Vec::with_capacity(ends.len());
+            for end in ends {
+                moved.push(match end {
+                    channels::End::Sender(sender) => {
+                        End::Sender(table.delete(sender).context("sender in a message")?)
+                    }
+                    channels::End::Receiver(receiver) => {
+                        End::Receiver(table.delete(receiver).context("receiver in a message")?)
+                    }
+                });
+            }
+            Ok((tx, moved))
         })?;
-        Ok(tx.send(bytes).await.is_ok())
+        Ok(tx.send(Message { bytes, ends }).await.is_ok())
     }
 }
 
 impl channels::HostReceiver for ComponentState {
     fn clone(&mut self, this: Resource<ReceiverState>) -> Result<Resource<ReceiverState>> {
-        let rx = self.table.get(&this).context("receiver")?.rx.clone();
-        self.table.push(ReceiverState { rx }).context("receiver")
+        let end = self.table.get(&this).context("receiver")?.end.clone();
+        self.table.push(ReceiverState { end }).context("receiver")
     }
 
     fn drop(&mut self, rep: Resource<ReceiverState>) -> Result<()> {
@@ -202,17 +255,37 @@ impl channels::HostReceiverWithStore<ComponentState> for HasSelf<ComponentState>
     async fn receive(
         accessor: &Accessor<ComponentState, Self>,
         this: Resource<ReceiverState>,
-    ) -> Result<Option<Vec<u8>>> {
-        let rx = accessor.with(|mut access| -> Result<_> {
+    ) -> Result<Option<channels::Message>> {
+        let end = accessor.with(|mut access| -> Result<_> {
             Ok(access
                 .get()
                 .table
                 .get(&this)
                 .context("receiver")?
-                .rx
+                .end
                 .clone())
         })?;
-        Ok(rx.recv().await.ok())
+        let Ok(message) = end.rx.recv().await else {
+            return Ok(None);
+        };
+        accessor.with(|mut access| -> Result<_> {
+            let table = &mut access.get().table;
+            let mut ends = Vec::with_capacity(message.ends.len());
+            for end in message.ends {
+                ends.push(match end {
+                    End::Sender(sender) => {
+                        channels::End::Sender(table.push(sender).context("sender")?)
+                    }
+                    End::Receiver(receiver) => {
+                        channels::End::Receiver(table.push(receiver).context("receiver")?)
+                    }
+                });
+            }
+            Ok(Some(channels::Message {
+                bytes: message.bytes,
+                ends,
+            }))
+        })
     }
 }
 
