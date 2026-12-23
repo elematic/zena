@@ -458,6 +458,11 @@ A decoder of an interface also demands the pair that packs each class
 into the interface (`demandPackPair`). A class that can have instances
 of its own and is extended has both functions under one key: the exact
 one in `messageEncoders` and the open one in `messageOpenEncoders`.
+The interface `Sendable` itself is an open type too, and the only
+interface of the standard library that is one: the classes under it
+are every instantiated class that declares `Sendable`, the standard
+library's collections included, so one field of that type registers a
+function for each of them.
 
 An encoder knows an instance it has already written by a number the
 instance holds (docs/design/concurrency.md, "How the encoder knows an

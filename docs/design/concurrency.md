@@ -54,10 +54,10 @@ Built, with the document that describes each:
     `OrderedHashSet` and `Box`, and
     [unions of tuples](#unions-of-tuples) such as `Option<T>` and
     `Result<T, E>`. A record can have
-    [optional fields](#optional-fields-of-a-record). These do not work
-    yet: the other classes of the standard library, a field of the type
-    `Sendable` itself, and a union that is neither `T | null` nor a
-    union of tuples.
+    [optional fields](#optional-fields-of-a-record), and a field can
+    have the type `Sendable` itself. These do not work yet: the other
+    classes of the standard library, and a union that is neither
+    `T | null` nor a union of tuples.
   - Channels of values: `Sender<T>`, `Receiver<T>` and `channel<T>()`.
   - `spawn`, which starts a worker at a function that takes a
     `Receiver<In>` and a `Sender<Out>`, and gives a `Worker<In, Out>`
@@ -1406,11 +1406,60 @@ writes and reads the number of the instance's class first, and is the
 one that a field of the type calls. Each is made only when a message
 needs it.
 
-A field whose type is the interface `Sendable` itself has no encoder
-yet. The checker accepts a message type with such a field, and the
-program gets an error when the compiler generates code. `Sendable` is
-the only interface of the standard library that the checker lets into a
+A field can have the interface `Sendable` itself as its type:
+
+```zena
+final class Envelope {
+  to: String;
+  payload: Sendable;
+  new(this.to, this.payload);
+}
+```
+
+`Sendable` is then an [open type](#types-with-several-classes) like any
+interface. Its list of classes is every class that declares `Sendable`
+and that the program makes an instance of. A class declares `Sendable`
+in one of these ways:
+
+- in its `implements` clause;
+- by extending a class that declares it;
+- by implementing an interface that extends `Sendable`;
+- in a `when` block. `GrowableArray<T>` has the block
+  `when (T extends Sendable) implements Sendable {}`, so
+  `GrowableArray<i32>` declares `Sendable`, and a `GrowableArray` of
+  functions does not.
+
+The classes of the standard library that declare `Sendable` are in the
+list with the program's. A generic class is in the list once for each
+set of type arguments that the program makes an instance with:
+`GrowableArray<i32>` and `GrowableArray<String>` are two classes of the
+list.
+
+A `payload` cannot hold a number, a `String`, a tuple or a record. It
+also cannot hold an instance of a `final` class that does not declare
+`Sendable`, although the checker takes such a class to be Sendable when
+its fields are ([Sendable types](#sendable-types)). All of these can be
+the `T` of a `T extends Sendable`. None of them can be assigned to a
+variable of the type `Sendable`: the checker reports an error, as it
+does for any value whose class does not implement the variable's
+interface.
+
+A program pays for a field of this type in the size of its module. The
+compiler cannot tell which classes of the list a `payload` will hold.
+So it generates an encoder and a decoder for every class of the list,
+including the classes whose instances the program never puts in a
 message.
+
+For the same reason, one class of the list can stop the program from
+compiling. Some Sendable types have no encoder yet: a union that is
+neither `T | null` nor a union of tuples is one. A class that declares
+`Sendable` and has a field of such a type passes the checker. When the
+class is in the list, the compiler reports the missing encoder, also
+when the program never puts an instance of the class in a message.
+
+Any other interface can be the type of a value in a message only when
+it extends `Sendable`, which the checker tests. No interface of the
+standard library extends it today.
 
 The decoder of `T` reads what the encoder of `T` wrote, and a message
 read as another type gives other values or throws when it ends early. A
@@ -2233,7 +2282,7 @@ stage it needs.
    the standard library's collections; `Sender<T>` and `Receiver<T>`;
    `spawn` with an entry that takes typed ends; `for await` over a
    receiver or a worker; channel ends in messages; unions of tuples;
-   records with optional fields.
+   records with optional fields; a field of the type `Sendable`.
    Left, in this order:
    an `Error` in a message, and an encoder that a class writes for
    itself ([decision 12](#decisions)).
