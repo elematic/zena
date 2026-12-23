@@ -17,7 +17,8 @@ import {
   InlineTupleType as InlineTupleT, InterfaceType, NeverType, NullType,
   RecordType as RecordT, Type, TypeParameterType, VoidType,
   forInLowersToIndexLoop, isNullableType, isScopedType, isScopedValueType,
-  isSecondClass, scopedInner, typeCarriesOwner, typeToString, unwrapAliases
+  isSecondClass, ownershipHandleInner, scopedInner, typeCarriesOwner,
+  typeToString, unwrapAliases
 } from '../types.zena';
 import { ReadOnlyObligation, SemanticModel } from '../semantic-model.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
@@ -923,6 +924,13 @@ case _: {
           }
           iterableType = scopedIt;
         }
+      }
+      // A loop over a resource uses it and does not take it: the holder
+      // keeps an `Own<T>`, and a `Borrow<T>` stays a borrow. What the
+      // loop drives is the resource behind the handle.
+      let held = ownershipHandleInner(iterableType);
+      if (held != null) {
+        iterableType = held;
       }
       let baseT = unwrapAliases(iterableType);
       // Half of the generator-disposal gate: a loop that iterates

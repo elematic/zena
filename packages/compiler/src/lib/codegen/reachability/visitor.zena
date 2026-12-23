@@ -26,7 +26,7 @@ import { NodeMap } from '../../node-map.zena';
 import {
   Type, ClassType, InterfaceType, FunctionType, TypeParameterType, RecordType, TupleType, InlineTupleType, HoleType, InlineRecordType, UnionType, TypeAliasType, EnumType, ArrayType, NullType, I32Type, I64Type, U64Type, MethodInfo, FieldInfo, instantiateClassType, instantiateInterfaceType, ThisType, baseType, ErasedType, AnyRefType, StringLiteralType, TemplateLiteralType,
   isBigIntLiteralRaw, isIntegerType, isScopedType, scopedInner, soleNonNullMember, internFunctionType, forInLowersToIndexLoop,
-  isIterableRangeClass, holdsOwner, typeContainsScoped, erasedType, isNullableType,
+  isIterableRangeClass, holdsOwner, ownershipHandleInner, typeContainsScoped, erasedType, isNullableType,
   refinementBase, refinementConditions, typeToString } from '../../types.zena';
 import {
   isDirectTemplateCheckType, isPlainStringType, isStringLikeType, isStringPatternType,
@@ -4349,6 +4349,9 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         let iterableType = model.getNodeType(n.iterable);
         if (iterableType != null) {
           var resolvedIterable = resolveType(iterableType);
+          // A loop over a resource drives the resource behind its
+          // holder's `Own<T>` or `Borrow<T>`.
+          resolvedIterable = ownershipHandleInner(resolvedIterable) ?? resolvedIterable;
           if (!(resolvedIterable is ClassType) && isStringLikeType(resolvedIterable)) {
             let sc = this.pass.wasm.stringClass;
             if (sc != null) { resolvedIterable = sc; }

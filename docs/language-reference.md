@@ -7526,6 +7526,19 @@ is computed, and in reverse declaration order when several bindings release
 at one exit. A `using` on a resource is therefore redundant rather than
 wrong: disposal is idempotent, so the second release does nothing.
 
+A loop over a resource that is an `Iterable<T>`, an `Iterator<T>` or one
+of their asynchronous forms is a borrow too. The loop reads the
+resource's elements, and the binding stays live and is released where
+its block exits:
+
+```zena
+let lines = openLines(path);   // lines: Own<Lines>, an AsyncIterable<String>
+for await (let line in lines) {
+  console.log(line);
+}
+                               // lines.[Disposable.dispose]() runs here
+```
+
 An `Own<R> | null` binding releases the same way, skipping the dispose
 when the value is null — except a `let` initialized to literal `null`,
 which can never hold anything to release.
