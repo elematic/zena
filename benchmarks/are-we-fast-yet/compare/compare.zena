@@ -41,7 +41,7 @@ import {
 import {exit, getArguments} from 'zena:cli';
 import {growable, join, StringBuilder} from 'zena:core';
 import {HashSet} from 'zena:collections';
-import {exists, mkdir, writeFile} from 'zena:fs';
+import {exists, mkdir, readFile, writeFile} from 'zena:fs';
 import {JsonBuilder} from 'zena:json';
 import {exp, log, sqrt} from 'zena:math';
 import {run} from 'zena:process';
@@ -83,7 +83,27 @@ let implementations = [
   ('rust-v8', 'the Rust port at opt-level 3, on Node'),
   ('assemblyscript-wasmtime', 'the AssemblyScript port at -O3, on Wasmtime (`wasmtime run`)'),
   ('assemblyscript-v8', 'the AssemblyScript port at -O3, on Node'),
+  ('wat-wasmtime', 'nine of the benchmarks written in Wasm text, on Wasmtime (`wasmtime run`)'),
+  ('wat-v8', 'nine of the benchmarks written in Wasm text, on Node'),
 ];
+
+/** The benchmarks the version in Wasm text has, in the order of its files. */
+let watBenchmarks = [
+  'Bounce',
+  'List',
+  'Mandelbrot',
+  'NBody',
+  'Permute',
+  'Queens',
+  'Sieve',
+  'Storage',
+  'Towers',
+];
+
+/** Whether the implementation called `name` has `benchmark`. */
+function has(name: String, benchmark: String) {
+  return !name.startsWith('wat-') || watBenchmarks.contains(benchmark);
+}
 
 async function mustRun(argv: GrowableArray<String>, what: String): Future<void> {
   let result = await run(argv);
@@ -189,6 +209,32 @@ async function buildAssemblyScript(): Future<String> {
 }
 
 /**
+ * Assembles the version in Wasm text and returns the module's path. Its
+ * source files hold the fields of one module, with no `(module ...)` around
+ * them, so the module's text is the files one after another:
+ * `benchmark.wat` first, because a type is declared before it is used, then
+ * the harness, then the benchmarks.
+ */
+async function buildWat(): Future<String> {
+  let text = new StringBuilder();
+  let files = growable(['benchmark', 'harness', 'som']);
+  for (let benchmark in watBenchmarks) {
+    files.push(benchmark.toLowerCase());
+  }
+  for (let file in files) {
+    text.append(await readFile(`${sourceDirectory}/wat/${file}.wat`));
+  }
+  let source = `${outDirectory}/wat.wat`;
+  let module = `${outDirectory}/wat.wasm`;
+  await writeFile(source, text.toString());
+  await mustRun(
+    growable(['wasm-tools', 'parse', source, '-o', module]),
+    'assembling the Wasm text',
+  );
+  return module;
+}
+
+/**
  * The command that runs `module`, a WASI preview 1 command, on the engine
  * that the implementation called `name` ends with.
  */
@@ -215,6 +261,9 @@ async function prepare(name: String): Future<GrowableArray<String>> {
   }
   if (name.startsWith('assemblyscript-')) {
     return wasiCommand(name, await buildAssemblyScript());
+  }
+  if (name.startsWith('wat-')) {
+    return wasiCommand(name, await buildWat());
   }
   if (name == 'js-v8') {
     let upstream = await fetchUpstream();
@@ -355,7 +404,24 @@ final class Processes {
   }
 }
 
-/** One benchmark's samples on every implementation, analyzed. */
+/** The geometric mean of the ratios added to it. */
+final class GeometricMean {
+  var #logarithms = 0.0;
+  var count = 0;
+
+  add(ratio: f64): void {
+    this.#logarithms += log(ratio);
+    this.count += 1;
+  }
+
+  value: f64 {
+    get {
+      return exp(this.#logarithms / (this.count as f64));
+    }
+  }
+}
+
+/** One benchmark's samples on every implementation that has it, analyzed. */
 final class Comparison {
   benchmark: String;
   innerIterations: i32;
@@ -556,6 +622,23 @@ export async function main(): Future<void> {
           `${baseline} whose interval includes zero.`,
       );
     }
+    // How many of the chosen benchmarks every implementation has.
+    var sharedCount = 0;
+    for (let (benchmark, _) in chosen) {
+      var shared = true;
+      for (let name in selected) {
+        shared = shared && has(name, benchmark);
+      }
+      if (shared) {
+        sharedCount += 1;
+      }
+    }
+    if (hasBaseline && sharedCount > 1 && sharedCount < chosen.length) {
+      console.log(
+        `The last row is the geometric mean over the ${sharedCount} benchmarks that every ` +
+          'implementation has.',
+      );
+    }
     let machine = await collectMachineInfo();
     if (machine.load1 >= 0.0) {
       console.log(
@@ -580,28 +663,37 @@ export async function main(): Future<void> {
 
     let comparisons = new GrowableArray<Comparison>();
     let spreadRows = new GrowableArray<String>();
-    // The sum of the logarithms of each implementation's ratios to the
-    // baseline, for the geometric mean.
-    let logRatios = new HashMap<String, f64>();
+    // Each implementation's ratios to the baseline: over every benchmark,
+    // and over the benchmarks that all the implementations have.
+    let ratios = new HashMap<String, GeometricMean>();
+    let sharedRatios = new HashMap<String, GeometricMean>();
+    for (let name in selected) {
+      ratios[name] = new GeometricMean();
+      sharedRatios[name] = new GeometricMean();
+    }
 
     for (let (benchmark, innerIterations) in chosen) {
+      let running = new GrowableArray<String>();
       let processes = new HashMap<String, Processes>();
       for (let name in selected) {
-        processes[name] = new Processes();
+        if (has(name, benchmark)) {
+          running.push(name);
+          processes[name] = new Processes();
+        }
       }
       // A round is one process of each implementation in turn, so that a
       // change in the machine's load during the run falls on all of them.
       let started = nowMs();
       var round = 0;
       while (round < sampleCount) {
-        for (let name in selected) {
+        for (let name in running) {
           let times = await measure(commands[name], benchmark, iterations, innerIterations);
           processes[name].add(times, warmup);
         }
         round += 1;
       }
       let cases = new GrowableArray<NamedSamples>();
-      for (let name in selected) {
+      for (let name in running) {
         cases.push(new NamedSamples(name, processes[name].samples));
       }
 
@@ -613,15 +705,24 @@ export async function main(): Future<void> {
       );
       comparisons.push(new Comparison(benchmark, innerIterations, processes, report));
 
-      let baselineResult = if (hasBaseline) resultOf(report, baseline) else null;
+      let baselineResult = if (running.contains(baseline)) resultOf(report, baseline) else null;
       let cells = new GrowableArray<String>();
       let spreads = new GrowableArray<String>();
-      for (let result in report.results) {
-        cells.push(cell(result, baselineResult));
-        spreads.push(spreadCell(result, processes[result.name]));
-        if (baselineResult != null && result !== baselineResult) {
-          let ratio = result.stats.mean / baselineResult.stats.mean;
-          logRatios[result.name] = (logRatios.get(result.name) ?? 0.0) + log(ratio);
+      for (let name in selected) {
+        if (running.contains(name)) {
+          let result = resultOf(report, name);
+          cells.push(cell(result, baselineResult));
+          spreads.push(spreadCell(result, processes[name]));
+          if (baselineResult != null) {
+            let ratio = result.stats.mean / baselineResult.stats.mean;
+            ratios[name].add(ratio);
+            if (running.length == selected.length) {
+              sharedRatios[name].add(ratio);
+            }
+          }
+        } else {
+          cells.push('-');
+          spreads.push('-');
         }
       }
       console.log(row(benchmark, cells));
@@ -629,16 +730,21 @@ export async function main(): Future<void> {
     }
 
     if (hasBaseline && chosen.length > 1) {
+      // An implementation without one of the benchmarks has no mean over
+      // all of them.
       let cells = new GrowableArray<String>();
       for (let name in selected) {
-        if (name == baseline) {
-          cells.push('1.00x');
-        } else {
-          let mean = exp((logRatios.get(name) ?? 0.0) / (chosen.length as f64));
-          cells.push(`${formatFixed(mean, 2)}x`);
-        }
+        let mean = ratios[name];
+        cells.push(if (mean.count == chosen.length) `${formatFixed(mean.value, 2)}x` else '-');
       }
       console.log(row('geometric mean', cells));
+    }
+    if (hasBaseline && sharedCount > 1 && sharedCount < chosen.length) {
+      let cells = new GrowableArray<String>();
+      for (let name in selected) {
+        cells.push(`${formatFixed(sharedRatios[name].value, 2)}x`);
+      }
+      console.log(row(`mean of ${sharedCount}`, cells));
     }
 
     console.log('');

@@ -105,6 +105,14 @@ load average it started at.
 | `rust-v8`                 | The same module, on Node                                                    |
 | `assemblyscript-wasmtime` | The AssemblyScript version in `assemblyscript/` at `-O3`, on `wasmtime run` |
 | `assemblyscript-v8`       | The same module, on Node                                                    |
+| `wat-wasmtime`            | Nine of the benchmarks written in Wasm text in `wat/`, on `wasmtime run`    |
+| `wat-v8`                  | The same module, on Node                                                    |
+
+An implementation that does not have a benchmark gets a `-` in that
+benchmark's row and in the row of the geometric mean, which is over all
+the benchmarks that ran. When some implementation lacks a benchmark, a
+last row has the geometric mean over the benchmarks that every
+implementation has, so that its numbers can be compared along the row.
 
 How a time is taken:
 
@@ -290,6 +298,65 @@ wasmtime run benchmarks/out/are-we-fast-yet/assemblyscript.wasm Richards 3 100
 - **Arrays of a fixed size are `StaticArray<T>`**, the storage of `Vector`
   and the buckets of `Dictionary` included. Index checks are on: the port
   does not use `unchecked()`.
+
+## The Wasm text version
+
+`wat/` holds nine of the benchmarks written by hand in WebAssembly text,
+following the JavaScript version: Bounce, List, Mandelbrot, NBody, Permute,
+Queens, Sieve, Storage and Towers. It uses the instructions that Zena
+compiles to, so its times on an engine are times that Zena's output could
+have on that engine. CD, DeltaBlue, Havlak, Json and Richards are not
+written.
+
+```sh
+(cd benchmarks/are-we-fast-yet/wat && cat benchmark.wat harness.wat som.wat \
+  bounce.wat list.wat mandelbrot.wat nbody.wat permute.wat queens.wat \
+  sieve.wat storage.wat towers.wat) > benchmarks/out/are-we-fast-yet/wat.wat
+wasm-tools parse benchmarks/out/are-we-fast-yet/wat.wat -o benchmarks/out/are-we-fast-yet/wat.wasm
+wasmtime run benchmarks/out/are-we-fast-yet/wat.wasm Sieve 3 3000
+```
+
+- **Its files are joined into one module.** The text format cannot import
+  another file, so no file has `(module …)` around it, and the build
+  concatenates them. `benchmark.wat` is first, because a type can refer
+  only to the types before it, and `harness.wat` second, because imports
+  come before the other functions.
+- **Objects are Wasm's garbage-collected structs and arrays**, as in Zena's
+  output, and the engine collects them. The linear memory holds only what
+  the harness passes to WASI: the arguments and the text it prints.
+- **A method is a function**, named as in the JavaScript version
+  (`$Towers.moveDisks`), and a caller calls it: nothing is inlined by
+  hand. The one call through an object is the timing loop's call of
+  `innerBenchmarkLoop`, through a function reference in the benchmark's
+  struct. A function that the JavaScript version passes to `forEach` is
+  the body of a loop.
+- **Numbers have the type the values need.** A JavaScript number that is
+  always an integer is an `i32`, as in the Zena and Rust versions: a ball's
+  position and speed in Bounce, for one. Sieve's flags are bytes; Zena's
+  `FixedArray<boolean>` has an `i32` for each element (#1952).
+- **It is a WASI command**, like the Rust and AssemblyScript versions, with
+  the same five imports.
+
+The module runs with the engine's default settings, as the other
+implementations do. Two things about Wasmtime's defaults decide more of
+the difference between this version and Zena's than the code does:
+
+- **Wasmtime does not inline one Wasm function into another** unless it is
+  asked to (`wasmtime run -C inlining=y`, or `ZENA_CRANELIFT_INLINING=1`
+  for `zena run`), so each call of a small method is a call. Zena at `-O2`
+  has inlined some of those calls itself, and is faster than this version
+  on Towers, Queens, Permute and Bounce. With Wasmtime's inlining on, both
+  versions take about half the time on Towers and two thirds on Bounce
+  (#1953).
+- **Storage's time depends on the size of the heap.** Every tree that
+  Storage builds is the same size, and Wasmtime's collector keeps the heap
+  just above what is live, so each collection falls at the same place in
+  the building of a tree, and how much it copies is decided by the heap's
+  size. This module takes between 36 and 119 ms as
+  `-O gc-heap-initial-size` goes from 256 KiB to 1.5 MiB. Zena's version
+  takes 66 ms, and 34 ms with `ZENA_GC_RESERVE_MB=16` (#1954). A
+  difference between two versions on Storage on Wasmtime is first a
+  difference in where their heaps happened to start.
 
 ## Workarounds
 
