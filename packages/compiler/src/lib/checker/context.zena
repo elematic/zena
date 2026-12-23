@@ -944,6 +944,36 @@ export final class CheckerContext {
     }
   }
 
+  /**
+   * Runs `check`, the check of a top-level statement or of a class
+   * member, which a caller asked for while this context may be in the
+   * middle of another body of the same library.
+   *
+   * The statement is no part of that body. So what its check records
+   * for reachability goes to records of its own, and a function
+   * declared at the top level is checked as one, and not as a closure.
+   *
+   * With the other body's records in place, the function was a closure
+   * of itself: its record held one closure, and reachability registered
+   * a function for it that nothing called. A dependency's bodies are
+   * checked as programs reach them, so whether the check falls inside
+   * another body depends on what the compiler compiled before, and the
+   * module's types came out in another order.
+   */
+  checkApart(check: () => void): void {
+    if (this.#referrerStack.length == 0) {
+      check();
+      return;
+    }
+    let referrers = this.#referrerStack;
+    let dependencies = this.#dependencyStack;
+    this.#referrerStack = new Array<String>();
+    this.#dependencyStack = new Array<SymbolDependencies>();
+    check();
+    this.#referrerStack = referrers;
+    this.#dependencyStack = dependencies;
+  }
+
   currentDependencies(): SymbolDependencies | null {
     if (this.#dependencyStack.length > 0) {
       return this.#dependencyStack[this.#dependencyStack.length - 1];

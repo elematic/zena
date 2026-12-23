@@ -505,6 +505,15 @@ place. The walk of such a call asks for the body
 (`#checkBodyAround` in `reachability/visitor.zena`), and the fourth
 test has the case.
 
+The checker asks for a body as well: a condition that calls a function
+with an `ensures` clause has the function's body checked first. In the
+function's own library that check starts in the middle of the body
+with the condition, and it used to record the function as a closure of
+itself. In a compiler that had already checked the function from
+another library it did not. A body that is asked for is now checked
+with records of its own (`CheckerContext.checkApart`, called by
+`DeferredModule`), and the fifth test has the case.
+
 **Discovery has no allow-list.** A test runs because the file exists.
 The only way to hold one back is an explicit directive in the file:
 
