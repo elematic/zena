@@ -28,11 +28,11 @@ Zena controls field visibility and mutability through field modifiers:
 
 | Declaration Syntax      | Read Visibility   | Write Visibility  | Mutability          |
 | :---------------------- | :---------------- | :---------------- | :------------------ |
-| `name: Type`            | Public            | Constructor only  | Immutable (default) |
-| `let name: Type`        | Public            | Constructor only  | Immutable           |
+| `name: Type`            | Public            | None              | Immutable (default) |
+| `let name: Type`        | Public            | None              | Immutable           |
 | `var name: Type`        | Public            | Public            | Mutable             |
 | `var(#name) name: Type` | Public (`name`)   | Private (`#name`) | Mutable             |
-| `#name: Type`           | Private (`#name`) | Constructor only  | Immutable           |
+| `#name: Type`           | Private (`#name`) | None              | Immutable           |
 | `var #name: Type`       | Private (`#name`) | Private (`#name`) | Mutable             |
 
 ### Private setters with `var(#name)`
