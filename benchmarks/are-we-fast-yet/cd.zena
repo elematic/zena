@@ -155,20 +155,9 @@ final class Node<K, V> {
   }
 }
 
-final class Entry<K, V> {
-  key: K;
-  value: V;
+type Entry<K, V> = {key: K, value: V};
 
-  new(this.key, this.value);
-}
-
-final class InsertResult<K, V> {
-  isNewEntry: boolean;
-  newNode: Node<K, V>?;
-  oldValue: WithDefault<V>;
-
-  new(this.isNewEntry, this.newNode, this.oldValue);
-}
+type InsertResult<K, V> = {isNewEntry: boolean, newNode: Node<K, V>?, oldValue: WithDefault<V>};
 
 /**
  * `put`, `remove` and `get` return the value a key had, and where Java's
@@ -317,7 +306,7 @@ final class RedBlackTree<K extends Comparable<K>, V> {
     }
     var current: Node<K, V>? = root.treeMinimum();
     while (current != null) {
-      fn(new Entry<K, V>(current.key, current.value));
+      fn({key: current.key, value: current.value});
       current = current.successor();
     }
   }
@@ -352,7 +341,7 @@ final class RedBlackTree<K extends Comparable<K>, V> {
       } else {
         let oldValue = x.value;
         x.value = value;
-        return new InsertResult<K, V>(false, null, oldValue);
+        return {isNewEntry: false, newNode: null, oldValue};
       }
     }
 
@@ -365,7 +354,7 @@ final class RedBlackTree<K extends Comparable<K>, V> {
     } else {
       y.right = z;
     }
-    return new InsertResult<K, V>(true, z, defaultValue<V>());
+    return {isNewEntry: true, newNode: z, oldValue: defaultValue<V>()};
   }
 
   #leftRotate(x: Node<K, V>): Node<K, V> {
@@ -528,20 +517,9 @@ final class CallSign implements Comparable<CallSign> {
   }
 }
 
-final class Collision {
-  aircraftA: CallSign;
-  aircraftB: CallSign;
-  position: Vector3D;
+type Collision = {aircraftA: CallSign, aircraftB: CallSign, position: Vector3D};
 
-  new(this.aircraftA, this.aircraftB, this.position);
-}
-
-final class Aircraft {
-  callsign: CallSign;
-  position: Vector3D;
-
-  new(this.callsign, this.position);
-}
+type Aircraft = {callsign: CallSign, position: Vector3D};
 
 final class Motion {
   callsign: CallSign;
@@ -828,7 +806,11 @@ final class CollisionDetector {
           let motion2 = reduced.at(j) as Motion;
           let collision = motion1.findIntersection(motion2);
           if (collision != null) {
-            collisions.append(new Collision(motion1.callsign, motion2.callsign, collision));
+            collisions.append({
+              aircraftA: motion1.callsign,
+              aircraftB: motion2.callsign,
+              position: collision,
+            });
           }
         }
       }
@@ -850,18 +832,14 @@ final class Simulator {
   simulate(time: f64): Vector<Aircraft> {
     let frame = new Vector<Aircraft>();
     for (var i = 0; i < this.#aircraft.size(); i += 2) {
-      frame.append(
-        new Aircraft(
-          this.#aircraft.at(i) as CallSign,
-          new Vector3D(time, cos(time) * 2.0 + ((i * 3) as f64), 10.0),
-        ),
-      );
-      frame.append(
-        new Aircraft(
-          this.#aircraft.at(i + 1) as CallSign,
-          new Vector3D(time, sin(time) * 2.0 + ((i * 3) as f64), 10.0),
-        ),
-      );
+      frame.append({
+        callsign: this.#aircraft.at(i) as CallSign,
+        position: new Vector3D(time, cos(time) * 2.0 + ((i * 3) as f64), 10.0),
+      });
+      frame.append({
+        callsign: this.#aircraft.at(i + 1) as CallSign,
+        position: new Vector3D(time, sin(time) * 2.0 + ((i * 3) as f64), 10.0),
+      });
     }
     return frame;
   }
