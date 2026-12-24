@@ -58,10 +58,10 @@ import {
   I64Type, I8Type, InlineParamType, InlineRecordType, InlineTupleType,
   InterfaceType, MethodInfo, NeverType, NullType, NumLiteralType, RecordType,
   StringLiteralType, TemplateLiteralType, TupleType, Type, TypeAliasType,
-  U16Type, U32Type, U64Type, U8Type, UnionType, VoidType, arrayElementType,
-  baseType, holdsOwner, isFloatType, isIntegerType, isVoidOrNeverType,
-  parseTupleIndexLiteral, refinementConditions, sameNumericLiteralRaw,
-  soleNonNullMember, typeContainsTypeParameter,
+  TypeParameterType, U16Type, U32Type, U64Type, U8Type, UnionType, VoidType,
+  arrayElementType, baseType, holdsOwner, isFloatType, isIntegerType,
+  isVoidOrNeverType, parseTupleIndexLiteral, refinementConditions,
+  sameNumericLiteralRaw, soleNonNullMember, typeContainsTypeParameter,
 } from '../../types.zena';
 import { walk } from '../../visitor.zena';
 import { WellKnown, isWellKnown } from '../../well-known.zena';
@@ -72,15 +72,16 @@ import {
 import { IrOp } from './opcodes.zena';
 import {
   OpenBody, OpenBuilder, OpenCell, OpenClauseCheck, OpenClosureEnv,
-  OpenInlineSlots, OpenIter, OpenOldValue, OpenRef, OpenRefCellEmpty,
-  OpenRefCellGet, OpenRefCellNew, OpenRefCellSet, OpenRefClass,
-  OpenRefClosureCall, OpenRefClosureCtxGet, OpenRefClosureNew,
+  OpenInlineSlots, OpenIter, OpenOldValue, OpenRef, OpenRefArrayMethod,
+  OpenRefCellEmpty, OpenRefCellGet, OpenRefCellNew, OpenRefCellSet,
+  OpenRefClass, OpenRefClosureCall, OpenRefClosureCtxGet, OpenRefClosureNew,
   OpenRefContractFail, OpenRefCtorAlloc, OpenRefCtorInitRet,
-  OpenRefExceptionPayload, OpenRefFunc, OpenRefFuncValue, OpenRefGlobal,
-  OpenRefIfacePack, OpenRefIfaceRepack, OpenRefIfaceUnwrap,
-  OpenRefInlineBox, OpenRefInlineConvert, OpenRefInlineEq, OpenRefInlineGet,
-  OpenRefInlineIs, OpenRefInlinePresent, OpenRefInlineRecordNew,
-  OpenRefInlineTupleNew, OpenRefInlineUnbox, OpenRefInterfaceMethod,
+  OpenRefExceptionPayload, OpenRefFunc, OpenRefFuncValue, OpenRefGenericAs,
+  OpenRefGenericEq, OpenRefGenericIs, OpenRefGlobal, OpenRefIfacePack,
+  OpenRefIfaceRepack, OpenRefIfaceUnwrap, OpenRefInlineBox,
+  OpenRefInlineConvert, OpenRefInlineEq, OpenRefInlineGet, OpenRefInlineIs,
+  OpenRefInlinePresent, OpenRefInlineRecordNew, OpenRefInlineTupleNew,
+  OpenRefInlineUnbox, OpenRefInterfaceMethod, OpenRefInterfaceNew,
   OpenRefIterElem, OpenRefIterInit, OpenRefIterNext, OpenRefMember,
   OpenRefMethod, OpenRefNew, OpenRefRecordField, OpenRefRecordNew,
   OpenRefStaticField, OpenRefStaticFuncValue, OpenRefStaticMethod,
@@ -135,15 +136,15 @@ export function lowerFunctionToOpenIrResult(
   recordSources: boolean = true,
 ): OpenLowerResult {
   try {
-    if (funcExpr.typeParameters != null && funcExpr.typeParameters.length > 0) {
-      return new OpenLowerResult(null, 'generic function');
-    }
     if (funcExpr.isAsync || funcExpr.isGenerator) {
       return new OpenLowerResult(null, 'async or generator function');
     }
     let fnType = model.getNodeType(funcExpr as Node);
     if (!(fnType is FunctionType)) {
       return new OpenLowerResult(null, 'non-function type on function expression');
+    }
+    if (hasScopedTypeParam(fnType.typeParameters)) {
+      return new OpenLowerResult(null, 'scoped type parameter');
     }
     let lowerer = new OpenFunctionLowerer(
       funcExpr as Node,
@@ -198,9 +199,6 @@ export function lowerClosureToOpenIrResult(
   recordSources: boolean = true,
 ): OpenLowerResult {
   try {
-    if (funcExpr.typeParameters != null && funcExpr.typeParameters.length > 0) {
-      return new OpenLowerResult(null, 'generic closure');
-    }
     if (funcExpr.isAsync || funcExpr.isGenerator) {
       return new OpenLowerResult(null, 'async or generator closure');
     }
@@ -225,10 +223,9 @@ export function lowerClosureToOpenIrResult(
       }
     }
     if (lexClass != null) {
-      let tps = lexClass.typeParameters;
       if (!isConcreteClass(lexClass) || lexClass.isAbstract ||
-          lexClass.isMixinIntermediate || (tps != null && tps.length > 0)) {
-        return new OpenLowerResult(null, 'closure inside generic or unsupported class');
+          lexClass.isMixinIntermediate || hasScopedTypeParam(lexClass.typeParameters)) {
+        return new OpenLowerResult(null, 'closure inside unsupported class');
       }
     }
     let lowerer = new OpenFunctionLowerer(
@@ -286,19 +283,18 @@ export function lowerMethodToOpenIrResult(
 ): OpenLowerResult {
   try {
     let methName = if (md.name is Identifier) (md.name as Identifier).name else '';
-    let mdTypeParams = md.typeParameters;
     if (md.isConstructor || methName == '<constructor>' || methName == '==' ||
         md.isDeclare || md.isAbstract || md.body == null ||
         md.receiver != null || md.decorators.length > 0 ||
         md.isAsync || md.isGenerator ||
         md.initializerList != null || md.superInitializer != null ||
-        (mdTypeParams != null && mdTypeParams.length > 0) ||
         model.inheritedContractsOf(md) != null) {
       return new OpenLowerResult(null, 'unsupported method kind');
     }
     let invs = classType.invariants;
     if (!isConcreteClass(classType) || classType.isAbstract ||
-        (invs != null && invs.length > 0) || classType.isMixinIntermediate) {
+        (invs != null && invs.length > 0) || classType.isMixinIntermediate ||
+        hasScopedTypeParam(classType.typeParameters)) {
       return new OpenLowerResult(null, 'unsupported method owner class');
     }
     let rawT = model.getNodeType(md as Node);
@@ -322,6 +318,9 @@ export function lowerMethodToOpenIrResult(
     }
     if (fnType == null) {
       return new OpenLowerResult(null, 'missing method FunctionType');
+    }
+    if (hasScopedTypeParam(fnType.typeParameters)) {
+      return new OpenLowerResult(null, 'scoped method type parameter');
     }
     let lowerer = new OpenFunctionLowerer(
       md as Node,
@@ -389,11 +388,10 @@ export function lowerConstructorToOpenIrResult(
       return new OpenLowerResult(null, 'unsupported constructor kind');
     }
     let invs = classType.invariants;
-    let tps = classType.typeParameters;
     let decFields = classType.decoratedFields;
     if (!isConcreteClass(classType) || classType.isAbstract ||
         classType.isExtension || classType.isMixinIntermediate ||
-        (tps != null && tps.length > 0) ||
+        hasScopedTypeParam(classType.typeParameters) ||
         (invs != null && invs.length > 0) ||
         (classDecl.mixins != null && classDecl.mixins.length > 0) ||
         (decFields != null && decFields.size > 0)) {
@@ -483,7 +481,8 @@ export function lowerAccessorToOpenIrResult(
   try {
     let invs = classType.invariants;
     if (!isConcreteClass(classType) || classType.isAbstract ||
-        (invs != null && invs.length > 0) || classType.isMixinIntermediate) {
+        (invs != null && invs.length > 0) || classType.isMixinIntermediate ||
+        hasScopedTypeParam(classType.typeParameters)) {
       return new OpenLowerResult(null, 'unsupported accessor owner class');
     }
     let thisCt = if (isStatic) null else classType;
@@ -647,7 +646,7 @@ function isSupportedArrayElement(t: Type) {
   return isSupportedScalar(c) || isNumericEnum(c) || isStringClassType(c) ||
       isStringEnum(c) || isConcreteClass(c) || isConcreteInterface(c) ||
       isConcreteTuple(c) || isConcreteRecord(c) || isConcreteFunction(c) ||
-      nullableInner(c) != null;
+      c is TypeParameterType || nullableInner(c) != null;
 }
 
 function underlyingArrayInfo(t: Type): (Type | null, boolean) {
@@ -683,13 +682,12 @@ function isStringEnum(t: Type): boolean {
 
 function isConcreteClass(t: Type): boolean {
   let c = canonicalType(t);
-  return c is ClassType && !c.isExtension && !c.isResource &&
-      !typeContainsTypeParameter(c);
+  return c is ClassType && !c.isExtension && !c.isResource;
 }
 
 function isConcreteInterface(t: Type): boolean {
   let c = canonicalType(t);
-  return c is InterfaceType && !typeContainsTypeParameter(c);
+  return c is InterfaceType;
 }
 
 function unwrapAliasesPreservingInline(t: Type) {
@@ -711,7 +709,7 @@ function isSupportedTupleElem(el: Type): boolean {
 
 function isConcreteTuple(t: Type): boolean {
   let c = canonicalType(t);
-  if (!(c is TupleType) || c.row != null || typeContainsTypeParameter(c) || c.elementTypes.length == 0) {
+  if (!(c is TupleType) || c.row != null || c.elementTypes.length == 0) {
     return false;
   }
   for (let el in c.elementTypes) {
@@ -725,7 +723,7 @@ function isConcreteTuple(t: Type): boolean {
 function isConcreteRecord(t: Type): boolean {
   let c = canonicalType(t);
   if (!(c is RecordType) || c.isExistential || c.row != null ||
-      typeContainsTypeParameter(c) || c.properties.size == 0) {
+      c.properties.size == 0) {
     return false;
   }
   for (let {value as pt} in c.properties) {
@@ -738,7 +736,7 @@ function isConcreteRecord(t: Type): boolean {
 
 function isInlineTupleType(t: Type): boolean {
   let u = unwrapAliasesPreservingInline(t);
-  if (!(u is InlineTupleType) || typeContainsTypeParameter(u) || holdsOwner(u)) {
+  if (!(u is InlineTupleType) || holdsOwner(u)) {
     return false;
   }
   for (let el in u.elementTypes) {
@@ -751,7 +749,7 @@ function isInlineTupleType(t: Type): boolean {
 
 function isInlineRecordType(t: Type): boolean {
   let u = unwrapAliasesPreservingInline(t);
-  if (!(u is InlineRecordType) || typeContainsTypeParameter(u) || holdsOwner(u)) {
+  if (!(u is InlineRecordType) || holdsOwner(u)) {
     return false;
   }
   let rec = u.record;
@@ -768,7 +766,7 @@ function isInlineRecordType(t: Type): boolean {
 
 function isInlineTupleUnion(t: Type): boolean {
   let u = unwrapAliasesPreservingInline(t);
-  if (!(u is UnionType) || u.types.length == 0 || typeContainsTypeParameter(u) || holdsOwner(u)) {
+  if (!(u is UnionType) || u.types.length == 0 || holdsOwner(u)) {
     return false;
   }
   for (let m in u.types) {
@@ -781,7 +779,7 @@ function isInlineTupleUnion(t: Type): boolean {
 
 function isInlineRecordUnion(t: Type): boolean {
   let u = unwrapAliasesPreservingInline(t);
-  if (!(u is UnionType) || u.types.length == 0 || typeContainsTypeParameter(u) || holdsOwner(u)) {
+  if (!(u is UnionType) || u.types.length == 0 || holdsOwner(u)) {
     return false;
   }
   for (let m in u.types) {
@@ -806,7 +804,7 @@ function isInlineValueType(t: Type) {
 
 function isBoxedTupleUnion(t: Type): boolean {
   let u = unwrapAliasesPreservingInline(t);
-  if (!(u is UnionType) || u.types.length < 2 || typeContainsTypeParameter(u) || holdsOwner(u)) {
+  if (!(u is UnionType) || u.types.length < 2 || holdsOwner(u)) {
     return false;
   }
   for (let m in u.types) {
@@ -819,7 +817,7 @@ function isBoxedTupleUnion(t: Type): boolean {
 
 function isBoxedRecordUnion(t: Type): boolean {
   let u = unwrapAliasesPreservingInline(t);
-  if (!(u is UnionType) || u.types.length < 2 || typeContainsTypeParameter(u) || holdsOwner(u)) {
+  if (!(u is UnionType) || u.types.length < 2 || holdsOwner(u)) {
     return false;
   }
   for (let m in u.types) {
@@ -922,7 +920,7 @@ function protocolTruePayload(t: Type): (Type | null, Type | null) {
 
 function isConcreteRefUnion(t: Type): boolean {
   let u = unwrapAliasesPreservingInline(t);
-  if (!(u is UnionType) || u.types.length < 2 || typeContainsTypeParameter(u) || holdsOwner(u)) {
+  if (!(u is UnionType) || u.types.length < 2 || holdsOwner(u)) {
     return false;
   }
   if (isInlineValueType(u) || soleNonNullMember(u) != null) {
@@ -943,15 +941,17 @@ function isConcreteRefUnion(t: Type): boolean {
 
 function isConcreteFunction(t: Type): boolean {
   let c = canonicalType(t);
-  if (!(c is FunctionType) || typeContainsTypeParameter(c) || c.overloads != null) {
+  if (!(c is FunctionType) || c.overloads != null) {
     return false;
   }
   let tps = c.typeParameters;
-  if (tps != null && tps.length > 0) {
+  let targs = c.typeArguments;
+  if (tps != null && tps.length > 0 && (targs == null || targs.length == 0)) {
     return false;
   }
   for (let p in c.parameters) {
-    if (isVoidOrNeverType(canonicalType(p)) || !isSupportedValueType(p)) {
+    let pc = canonicalType(p);
+    if (!(pc is VoidType) && !isSupportedValueType(p)) {
       return false;
     }
   }
@@ -972,12 +972,12 @@ function isSupportedRefType(t: Type): boolean {
   return false;
 }
 
-/** Non-null inner type when `t` is a nullable reference union (`T | null`), else null. */
+/** Non-null inner type when `t` is a nullable reference or type-parameter union (`T | null`), else null. */
 function nullableInner(t: Type): Type | null {
   let c = canonicalType(t);
   if (c is UnionType) {
     let inner = soleNonNullMember(c);
-    if (inner != null && isSupportedRefType(inner)) {
+    if (inner != null && (isSupportedRefType(inner) || canonicalType(inner) is TypeParameterType)) {
       return canonicalType(inner);
     }
   }
@@ -1001,12 +1001,46 @@ function unwrapOptionalScalar(t: Type) {
   return t;
 }
 
+function hasScopedTypeParam(tps: Array<TypeParameterType> | null): boolean {
+  if (tps == null) {
+    return false;
+  }
+  for (let tp in tps) {
+    if (tp.isScoped) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isBuiltInArrayClass(t: Type): boolean {
+  let c = canonicalType(t);
+  if (c is ArrayType) {
+    return true;
+  }
+  if (c is ClassType && c.isExtension) {
+    var base = c;
+    while (base.genericSource != null) {
+      base = base.genericSource as ClassType;
+    }
+    return isWellKnown(WellKnown.FixedArrayClass, base.name, base.sourcePath) ||
+        isWellKnown(WellKnown.ImmutableArrayClass, base.name, base.sourcePath);
+  }
+  return false;
+}
+
 /** Whether `t` is supported in Open ZIR lowering. */
 function isSupportedValueType(t: Type): boolean {
   if (holdsOwner(t)) {
     return false;
   }
   let c = canonicalType(t);
+  if (c is TypeParameterType) {
+    return !c.isScoped;
+  }
+  if (c is InlineParamType) {
+    return true;
+  }
   if (isInlineValueType(c) || isSupportedScalar(c) || isNumericEnum(c) || isSupportedRefType(c)) {
     return true;
   }
@@ -1347,11 +1381,22 @@ final class OpenFunctionLowerer {
     let thisCt = this.thisClassType;
     let extraParamCount = if (closureFe != null || thisCt != null) 1 else 0;
     let totalParams = expectedCount + extraParamCount;
+    var bodyTypeParams = fnType.typeParameters;
+    let lexTps = this.lexicalClassType?.typeParameters ?? null;
+    if (lexTps != null && lexTps.length > 0) {
+      let combined = new Array<TypeParameterType>(lexTps.length + (bodyTypeParams?.length ?? 0));
+      for (let tp in lexTps) { combined.push(tp); }
+      if (bodyTypeParams != null) {
+        for (let tp in bodyTypeParams) { combined.push(tp); }
+      }
+      bodyTypeParams = combined;
+    }
     this.body = new OpenBody(
       this.name,
       this.unitPath,
       totalParams,
       this.#openTypeOf(this.returnSemType),
+      bodyTypeParams,
     );
     if (this.recordSources) {
       this.body.sources = new OpenSources();
@@ -1971,8 +2016,8 @@ final class OpenFunctionLowerer {
         srcT = this.thisClassType as Type;
       }
     }
-    if (typeContainsTypeParameter(srcT) || !isConcreteInterface(tgtT)) {
-      this.#bail('generic interface adaptation');
+    if (!isConcreteInterface(tgtT)) {
+      this.#bail('non-interface interface adaptation');
     }
     let srcNullable = if (forceNonNull) false else ia.sourceNullable;
     let dstT: Type = if (srcNullable) {
@@ -2005,6 +2050,17 @@ final class OpenFunctionLowerer {
     }
     let src = this.#typeOfVal(val);
     let dst = canonicalType(targetType);
+    if (src is InlineParamType || dst is InlineParamType) {
+      if (src is InlineParamType && dst is InlineParamType) {
+        return val;
+      }
+      if ((src is InlineParamType && isInlineValueType(dst)) ||
+          (dst is InlineParamType && isInlineValueType(src))) {
+        return val;
+      }
+      let aref = this.b.addRef(new OpenRefGenericAs(src, dst));
+      return this.#recordValType(this.b.callFunc(aref, oneArg(val), this.#openTypeOf(dst)), dst);
+    }
     let srcInline = isInlineValueType(src);
     let dstInline = isInlineValueType(dst);
     if (srcInline && dstInline) {
@@ -2015,10 +2071,16 @@ final class OpenFunctionLowerer {
       return val;
     }
     if (srcInline && !dstInline) {
+      if (dst is TypeParameterType) {
+        return val;
+      }
       let bref = this.b.addRef(new OpenRefInlineBox(src, dst));
       return this.#recordValType(this.b.callFunc(bref, oneArg(val), this.#openTypeOf(dst)), dst);
     }
     if (!srcInline && dstInline) {
+      if (src is TypeParameterType) {
+        return val;
+      }
       let uref = this.b.addRef(new OpenRefInlineUnbox(src, dst));
       return this.#recordValType(this.b.callFunc(uref, oneArg(val), this.#openTypeOf(dst)), dst);
     }
@@ -2026,6 +2088,12 @@ final class OpenFunctionLowerer {
     let dstInner = nullableInner(dst) ?? dst;
     let srcNullable = nullableInner(src) != null;
     let dstNullable = nullableInner(dst) != null;
+    if (srcInner is TypeParameterType || dstInner is TypeParameterType) {
+      if (srcNullable && !dstNullable) {
+        return this.#recordValType(this.b.refAsNonNull(val, this.#openTypeOf(dst)), dst);
+      }
+      return val;
+    }
     if (isConcreteInterface(dstInner)) {
       if (isConcreteInterface(srcInner)) {
         let sIt = srcInner as InterfaceType;
@@ -3033,6 +3101,13 @@ final class OpenFunctionLowerer {
       }
       return this.#recordValType(this.b.refAsNonNull(val, this.#openTypeOf(want)), want);
     }
+    if (cur is TypeParameterType || cur is InlineParamType || want is TypeParameterType || want is InlineParamType) {
+      if (getTypeUniqueKey(cur) != getTypeUniqueKey(want)) {
+        let aref = this.b.addRef(new OpenRefGenericAs(cur, want));
+        return this.#recordValType(this.b.callFunc(aref, oneArg(val), this.#openTypeOf(want)), want);
+      }
+      return val;
+    }
     if (isConcreteRefUnion(cur) && !isConcreteRefUnion(want)) {
       if (isConcreteInterface(want)) {
         let tref = this.b.addRef(new OpenRefTypeTest(want as InterfaceType, true, false));
@@ -3108,11 +3183,8 @@ final class OpenFunctionLowerer {
       }
       if (nodeOpt is FunctionType && isConcreteFunction(nodeOpt)) {
         let targs = nodeOpt.typeArguments;
-        if (targs != null && targs.length > 0) {
-          this.#bail('specialized generic function value');
-        }
         let fvRef = this.b.addRef(
-          new OpenRefFuncValue(target.modulePath, target.id, target.name, nodeOpt),
+          new OpenRefFuncValue(target.modulePath, target.id, target.name, nodeOpt, targs),
         );
         return this.#recordValType(
           this.b.callFunc(fvRef, emptyArgs(), this.#openTypeOf(nodeOpt)),
@@ -3210,7 +3282,7 @@ final class OpenFunctionLowerer {
         let v = this.#lowerExpr(other, null);
         if (!this.reachable) { return -1; }
         let vt = this.#typeOfVal(v);
-        if (!isSupportedRefType(vt) && nullableInner(vt) == null) {
+        if (!isSupportedRefType(vt) && nullableInner(vt) == null && !(vt is TypeParameterType)) {
           this.#bail('null compare on non-ref type');
         }
         let bt = new BooleanType();
@@ -3241,6 +3313,16 @@ final class OpenFunctionLowerer {
         let eqRef = this.b.addRef(new OpenRefInlineEq(layoutT, op == '!='));
         return this.#recordValType(
           this.b.callFunc(eqRef, twoArgs(lInline, rInline), this.#openTypeOf(bt)),
+          bt,
+        );
+      }
+      if (lt is TypeParameterType || rt is TypeParameterType ||
+          lt is InlineParamType || rt is InlineParamType ||
+          typeContainsTypeParameter(lt) || typeContainsTypeParameter(rt)) {
+        let bt = new BooleanType();
+        let eqRef = this.b.addRef(new OpenRefGenericEq(lt, rt, op == '!='));
+        return this.#recordValType(
+          this.b.callFunc(eqRef, twoArgs(left, right), this.#openTypeOf(bt)),
           bt,
         );
       }
@@ -3877,7 +3959,7 @@ final class OpenFunctionLowerer {
       this.#bail('super outside class');
     }
     let sup = ct.superType;
-    if (sup == null || sup.isExtension || sup.isResource || typeContainsTypeParameter(sup)) {
+    if (sup == null || sup.isExtension || sup.isResource) {
       this.#bail('super without concrete superclass');
     }
     return sup;
@@ -4058,6 +4140,11 @@ final class OpenFunctionLowerer {
       let iref = this.b.addRef(new OpenRefInlineIs(inlineU, targetC));
       return this.#recordValType(this.b.callFunc(iref, oneArg(unboxed), bOpen), bt);
     }
+    if (srcT is TypeParameterType || srcT is InlineParamType ||
+        targetC is TypeParameterType || targetC is InlineParamType) {
+      let iref = this.b.addRef(new OpenRefGenericIs(srcT, targetC));
+      return this.#recordValType(this.b.callFunc(iref, oneArg(val), bOpen), bt);
+    }
     if (!isSupportedRefType(srcT) && nullableInner(srcT) == null) {
       this.#bail('non-ref is operand');
     }
@@ -4065,7 +4152,7 @@ final class OpenFunctionLowerer {
       let subject = this.#unwrapInterfaceIfNeeded(val, srcT);
       return this.#recordValType(this.b.refTest(subject, this.#openTypeOf(targetC), bOpen), bt);
     }
-    if (targetC is InterfaceType && !typeContainsTypeParameter(targetC)) {
+    if (targetC is InterfaceType) {
       let tref = this.b.addRef(new OpenRefTypeTest(targetC, false, false));
       return this.#recordValType(this.b.openTypeTest(val, tref, bOpen), bt);
     }
@@ -4100,6 +4187,11 @@ final class OpenFunctionLowerer {
       return -1;
     }
     let src = this.#exprSemType(asExpr.expression, val);
+    if (src is TypeParameterType || src is InlineParamType ||
+        dst is TypeParameterType || dst is InlineParamType) {
+      let aref = this.b.addRef(new OpenRefGenericAs(src, dst));
+      return this.#recordValType(this.b.callFunc(aref, oneArg(val), this.#openTypeOf(dst)), dst);
+    }
     // Numeric and numeric-enum casts.
     let srcEff = if (isNumericEnum(src)) canonicalType((src as EnumType).backingType) else src;
     let dstEff = if (isNumericEnum(dst)) canonicalType((dst as EnumType).backingType) else dst;
@@ -4151,8 +4243,7 @@ final class OpenFunctionLowerer {
       let subject = this.#unwrapInterfaceIfNeeded(val, src);
       return this.#recordValType(this.b.refCast(subject, this.#openTypeOf(dst)), dst);
     }
-    if ((isSupportedRefType(srcInner)) &&
-        dstInner is InterfaceType && !typeContainsTypeParameter(dstInner)) {
+    if ((isSupportedRefType(srcInner)) && dstInner is InterfaceType) {
       if (this.model.getInterfaceAdaptation(asExpr as Expression) != null) {
         // `#lowerExpr` applies `#applyInterfaceAdaptation(asExpr, val)` right
         // after `#lowerAs` returns; return the uncast operand so it is packed
@@ -4190,13 +4281,18 @@ final class OpenFunctionLowerer {
     let ownerClass = if (ownerT is ClassType) ownerT else null;
     let computedVals = new Array<i32>(argExprs.length);
     for (var i = 0; i < argExprs.length; i += 1) {
-      let paramT = if (fnType != null && i < fnType.parameters.length &&
-          !typeContainsTypeParameter(fnType.parameters[i])) {
+      let paramT = if (fnType != null && i < fnType.parameters.length) {
         fnType.parameters[i]
       } else {
         this.#nodeType(argExprs[i] as Node)
       };
       let pt = canonicalType(paramT);
+      if (pt is VoidType) {
+        this.#lowerExpr(argExprs[i], null);
+        if (!this.reachable) { return; }
+        computedVals.push(-1);
+        continue;
+      }
       if (!isSupportedValueType(pt)) {
         this.#bail('unsupported call arg type');
       }
@@ -4277,6 +4373,22 @@ final class OpenFunctionLowerer {
   #lowerNew(ne: NewExpression): i32 {
     let rawT = this.#nodeType(ne as Node);
     let dst = canonicalType(rawT);
+    if (isConcreteInterface(dst)) {
+      let it = dst as InterfaceType;
+      var ctorName = '<constructor>';
+      let cnameNode = ne.constructorName;
+      if (cnameNode != null) {
+        if (!(cnameNode is Identifier)) {
+          this.#bail('non-identifier interface constructor name');
+        }
+        ctorName = cnameNode.name;
+      }
+      let args = new Array<i32>(ne.args.length);
+      this.#lowerCallArgs(ne as Node, ne.args, null, -1, args);
+      if (!this.reachable) { return -1; }
+      let nref = this.b.addRef(new OpenRefInterfaceNew(it, ctorName));
+      return this.#recordValType(this.b.callFunc(nref, args, this.#openTypeOf(it)), it);
+    }
     if (!isConcreteClass(dst) || (dst as ClassType).isAbstract) {
       this.#bail('new of non-concrete class');
     }
@@ -4354,9 +4466,6 @@ final class OpenFunctionLowerer {
     if (this.model.getUnionCallCalleeType(ce.callee) != null) {
       this.#bail('union callee call');
     }
-    if (ce.typeArguments != null && ce.typeArguments.length > 0) {
-      this.#bail('generic call');
-    }
     if (hasOptionalChainStep(ce as Expression)) {
       if (isTail) {
         this.#bail('tail optional call');
@@ -4402,23 +4511,28 @@ final class OpenFunctionLowerer {
     } else if (!target.isFunctionBinding) {
       this.#bail('closure value callee');
     }
-    if (this.model.getResolvedOverload(ce) != null) {
-      this.#bail('overloaded callee');
-    }
+    let resolvedOv = this.model.getResolvedOverload(ce as Node);
     if (decl is FunctionDeclaration && decl.decorators.length > 0) {
       this.#bail('decorated function callee');
     }
-    let fnType = this.model.getNodeType(calleeId as Node);
-    if (!(fnType is FunctionType)) {
-      this.#bail('non-function callee type');
-    }
-    if (fnType.typeParameters != null && fnType.typeParameters.length > 0) {
-      this.#bail('generic callee');
+    let calleeFt = this.model.getNodeType(calleeId as Node);
+    let fnType = if (calleeFt is FunctionType) {
+      calleeFt
+    } else resolvedOv ?? this.#bail('non-function callee type');
+    let solvedTargs = fnType.typeArguments;
+    let hasTargs = solvedTargs != null && solvedTargs.length > 0;
+    if (ce.typeArguments != null && ce.typeArguments.length > 0 && !hasTargs) {
+      this.#bail('unsolved generic call');
     }
     if (fnType.parameters.length != ce.args.length) {
       this.#bail('default or rest call arguments');
     }
-    if (!isSupportedReturnType(fnType.returnType)) {
+    let callResRaw = if (isInlineValueType(fnType.returnType)) {
+      fnType.returnType
+    } else {
+      this.model.getNodeType(ce as Node) ?? fnType.returnType
+    };
+    if (!isSupportedReturnType(fnType.returnType) || !isSupportedReturnType(callResRaw)) {
       this.#bail('unsupported call return type');
     }
     let args = new Array<i32>(ce.args.length);
@@ -4426,8 +4540,10 @@ final class OpenFunctionLowerer {
     if (!this.reachable) {
       return -1;
     }
-    let retT = canonicalType(fnType.returnType);
-    let fref = this.b.addRef(new OpenRefFunc(target.modulePath, target.id, target.name, null));
+    let retT = canonicalType(callResRaw);
+    let fref = this.b.addRef(new OpenRefFunc(
+      target.modulePath, target.id, target.name, if (hasTargs) solvedTargs else null, resolvedOv,
+    ));
     if (isTail) {
       return this.b.retCall(fref, args);
     }
@@ -4456,16 +4572,11 @@ final class OpenFunctionLowerer {
     }
     let resolvedOv = this.model.getResolvedOverload(ce as Node);
     let rawCalleeT = this.model.getNodeType(me as Node);
-    let fnType = if (resolvedOv != null && !typeContainsTypeParameter(resolvedOv)) {
-      resolvedOv
-    } else if (rawCalleeT is FunctionType) {
+    let fnType = if (rawCalleeT is FunctionType) {
       rawCalleeT
-    } else {
-      this.#bail('non-function super method callee type');
-    };
-    if (fnType.typeParameters != null && fnType.typeParameters.length > 0) {
-      this.#bail('generic super method call');
-    }
+    } else resolvedOv ?? this.#bail('non-function super method callee type');
+    let solvedTargs = fnType.typeArguments;
+    let hasTargs = solvedTargs != null && solvedTargs.length > 0;
     if (fnType.parameters.length != ce.args.length) {
       this.#bail('arity-mismatched super method call');
     }
@@ -4482,7 +4593,9 @@ final class OpenFunctionLowerer {
     this.#lowerCallArgs(ce as Node, ce.args, fnType, this.thisVal, args);
     if (!this.reachable) { return -1; }
     let slotName = if (resolvedOv != null) propName + getSignatureKey(resolvedOv) else propName;
-    let sref = this.b.addRef(new OpenRefSuperMethod(superCt, slotName));
+    let sref = this.b.addRef(new OpenRefSuperMethod(
+      superCt, propName, slotName, if (hasTargs) solvedTargs else null,
+    ));
     if (isVoidOrNeverType(retT)) {
       this.b.callFunc(sref, args, null);
       if (retT is NeverType) {
@@ -4510,16 +4623,11 @@ final class OpenFunctionLowerer {
     let propName = accessKeyOf(this.model, me);
     let resolvedOv = this.model.getResolvedOverload(ce as Node);
     let rawCalleeT = this.model.getNodeType(me as Node);
-    let fnType = if (resolvedOv != null && !typeContainsTypeParameter(resolvedOv)) {
-      resolvedOv
-    } else if (rawCalleeT is FunctionType) {
+    let fnType = if (rawCalleeT is FunctionType) {
       rawCalleeT
-    } else {
-      this.#bail('non-function method callee type');
-    };
-    if (fnType.typeParameters != null && fnType.typeParameters.length > 0) {
-      this.#bail('generic method call');
-    }
+    } else resolvedOv ?? this.#bail('non-function method callee type');
+    let solvedTargs = fnType.typeArguments;
+    let hasTargs = solvedTargs != null && solvedTargs.length > 0;
     if (fnType.parameters.length != ce.args.length) {
       this.#bail('arity-mismatched method call');
     }
@@ -4550,8 +4658,13 @@ final class OpenFunctionLowerer {
         if (!this.reachable) { return -1; }
         return this.#lowerClosureCallOn(ce, calleeVal, isTail);
       }
+      var isGenericMethod = false;
       if (mi.type is FunctionType) {
         let miFt = mi.type as FunctionType;
+        let miTps = miFt.typeParameters;
+        if (miTps != null && miTps.length > 0) {
+          isGenericMethod = true;
+        }
         let decl = miFt.info?.declaration ?? null;
         if (decl is MethodDefinition) {
           if (decl.isDeclare) {
@@ -4564,11 +4677,16 @@ final class OpenFunctionLowerer {
           }
         }
       }
+      if (isGenericMethod && !hasTargs) {
+        this.#bail('unsolved generic static method call');
+      }
       let args = new Array<i32>(ce.args.length);
       this.#lowerCallArgs(ce as Node, ce.args, fnType, -1, args);
       if (!this.reachable) { return -1; }
       let slotName = if (resolvedOv != null) propName + getSignatureKey(resolvedOv) else propName;
-      let sref = this.b.addRef(new OpenRefStaticMethod(ct, slotName));
+      let sref = this.b.addRef(new OpenRefStaticMethod(
+        ct, propName, slotName, if (isGenericMethod) solvedTargs else null,
+      ));
       if (isTail) {
         return this.b.retCall(sref, args);
       }
@@ -4634,16 +4752,11 @@ final class OpenFunctionLowerer {
     }
     let resolvedOv = this.model.getResolvedOverload(ce as Node);
     let rawCalleeT = this.model.getNodeType(me as Node);
-    let fnType = if (resolvedOv != null && !typeContainsTypeParameter(resolvedOv)) {
-      resolvedOv
-    } else if (rawCalleeT is FunctionType) {
+    let fnType = if (rawCalleeT is FunctionType) {
       rawCalleeT
-    } else {
-      this.#bail('non-function method callee type');
-    };
-    if (fnType.typeParameters != null && fnType.typeParameters.length > 0) {
-      this.#bail('generic method call');
-    }
+    } else resolvedOv ?? this.#bail('non-function method callee type');
+    let solvedTargs = fnType.typeArguments;
+    let hasTargs = solvedTargs != null && solvedTargs.length > 0;
     if (fnType.parameters.length != ce.args.length) {
       this.#bail('arity-mismatched method call');
     }
@@ -4666,6 +4779,30 @@ final class OpenFunctionLowerer {
     }
     let retT = canonicalType(effectiveRes);
 
+    // Array extension method calls (`FixedArray<T>` / `ImmutableArray<T>`).
+    let (arrElem, arrMut) = underlyingArrayInfo(objT);
+    if (arrElem != null && isBuiltInArrayClass(objT)) {
+      if (isTail) {
+        this.#bail('tail array extension method call');
+      }
+      let args = growable<i32>([obj]);
+      this.#lowerCallArgs(ce as Node, ce.args, fnType, obj, args);
+      if (!this.reachable) { return -1; }
+      let slotName = if (resolvedOv != null) propName + getSignatureKey(resolvedOv) else propName;
+      let aref = this.b.addRef(new OpenRefArrayMethod(
+        arrElem, arrMut, propName, slotName, if (hasTargs) solvedTargs else null,
+      ));
+      if (isVoidOrNeverType(retT)) {
+        this.b.callFunc(aref, args, null);
+        if (retT is NeverType) {
+          this.b.unreachable();
+          this.reachable = false;
+        }
+        return -1;
+      }
+      return this.#recordValType(this.b.callFunc(aref, args, this.#openTypeOf(retT)), retT);
+    }
+
     if (isConcreteInterface(objT)) {
       if (propName.startsWith('#')) {
         this.#bail('private interface method call');
@@ -4674,10 +4811,24 @@ final class OpenFunctionLowerer {
       if (isTail) {
         this.#bail('tail interface method call');
       }
+      var isGenericMethod = false;
+      if (let (true, declInfo) = it.members.get(propName)) {
+        if (declInfo.type is FunctionType) {
+          let declTps = (declInfo.type as FunctionType).typeParameters;
+          if (declTps != null && declTps.length > 0) {
+            isGenericMethod = true;
+          }
+        }
+      }
+      if (isGenericMethod && !hasTargs) {
+        this.#bail('unsolved generic interface method call');
+      }
       let args = growable<i32>([obj]);
       this.#lowerCallArgs(ce as Node, ce.args, fnType, obj, args);
       if (!this.reachable) { return -1; }
-      let iref = this.b.addRef(new OpenRefInterfaceMethod(it, propName, null, resolvedOv));
+      let iref = this.b.addRef(new OpenRefInterfaceMethod(
+        it, propName, if (isGenericMethod) solvedTargs else null, resolvedOv,
+      ));
       if (isVoidOrNeverType(retT)) {
         this.b.callFunc(iref, args, null);
         if (retT is NeverType) {
@@ -4701,8 +4852,13 @@ final class OpenFunctionLowerer {
       if (!this.reachable) { return -1; }
       return this.#lowerClosureCallOn(ce, calleeVal, isTail);
     }
+    var isGenericMethod = false;
     if (mi.type is FunctionType) {
       let miFt = mi.type as FunctionType;
+      let miTps = miFt.typeParameters;
+      if (miTps != null && miTps.length > 0) {
+        isGenericMethod = true;
+      }
       if (resolvedOv == null && miFt.overloads != null) {
         this.#bail('unresolved overloaded instance method');
       }
@@ -4719,11 +4875,16 @@ final class OpenFunctionLowerer {
         }
       }
     }
+    if (isGenericMethod && !hasTargs) {
+      this.#bail('unsolved generic instance method call');
+    }
     let args = growable<i32>([obj]);
     this.#lowerCallArgs(ce as Node, ce.args, fnType, obj, args);
     if (!this.reachable) { return -1; }
     let slotName = if (resolvedOv != null) propName + getSignatureKey(resolvedOv) else propName;
-    let mref = this.b.addRef(new OpenRefMethod(ct, propName, slotName, me as Node, null));
+    let mref = this.b.addRef(new OpenRefMethod(
+      ct, propName, slotName, me as Node, if (isGenericMethod) solvedTargs else null,
+    ));
     if (isTail) {
       return this.b.openRetMethodCall(mref, args);
     }
@@ -5104,10 +5265,7 @@ final class OpenFunctionLowerer {
       return;
     }
     if (pat is ClassPattern) {
-      if (pat.typeArguments != null && pat.typeArguments.length > 0) {
-        this.#bail('generic class pattern');
-      }
-      let targetRaw = this.model.getNodeType(pat.name as Node) ?? this.model.getNodeType(pat as Node);
+      let targetRaw = this.model.getNodeType(pat as Node) ?? this.model.getNodeType(pat.name as Node);
       if (targetRaw == null) {
         this.#bail('untyped class pattern');
       }
@@ -5132,7 +5290,8 @@ final class OpenFunctionLowerer {
           if (mi == null || mi is MethodInfo) {
             this.#bail('unsupported class pattern property');
           }
-          let fieldT = canonicalType(mi.type);
+          let propNodeT = this.model.getNodeType(prop.value) ?? this.model.getNodeType(prop.name as Node);
+          let fieldT = canonicalType(propNodeT ?? mi.type);
           if (!isSupportedValueType(fieldT)) {
             this.#bail('unsupported class pattern field type');
           }
@@ -5875,15 +6034,12 @@ final class OpenFunctionLowerer {
             this.#bail('unsupported static method value');
           }
           let targs = rawRes.typeArguments;
-          if (targs != null && targs.length > 0) {
-            this.#bail('specialized generic static method value');
-          }
           let slotName = if (smi.type is FunctionType && (smi.type as FunctionType).overloads != null) {
             propName + getSignatureKey(rawRes)
           } else {
             propName
           };
-          let sfRef = this.b.addRef(new OpenRefStaticFuncValue(ct, slotName, rawRes));
+          let sfRef = this.b.addRef(new OpenRefStaticFuncValue(ct, propName, slotName, rawRes, targs));
           return this.#recordValType(
             this.b.callFunc(sfRef, emptyArgs(), this.#openTypeOf(rawRes)),
             rawRes,
@@ -5965,8 +6121,7 @@ final class OpenFunctionLowerer {
       if (propName.startsWith('#')) {
         this.#bail('private interface member read');
       }
-      let ifaceRes = if (hasOptionalChainStep(me as Expression) && it.members.has(propName) &&
-          !typeContainsTypeParameter(it.members[propName].type)) {
+      let ifaceRes = if (hasOptionalChainStep(me as Expression) && it.members.has(propName)) {
         it.members[propName].type
       } else {
         effRes
@@ -5988,8 +6143,7 @@ final class OpenFunctionLowerer {
       if (mi is MethodInfo) {
         this.#bail('method tear-off');
       }
-      let clsRes = if (hasOptionalChainStep(me as Expression) && mi != null &&
-          !typeContainsTypeParameter(mi.type)) {
+      let clsRes = if (hasOptionalChainStep(me as Expression) && mi != null) {
         mi.type
       } else {
         effRes
@@ -6554,11 +6708,7 @@ function findIterableElementType(t: Type): Type | null {
   if (targs == null || targs.length != 1) {
     return null;
   }
-  let elem = targs[0];
-  if (typeContainsTypeParameter(elem)) {
-    return null;
-  }
-  return elem;
+  return targs[0];
 }
 
 function isIgnoredTuplePatternEl(elPat: Node): boolean {

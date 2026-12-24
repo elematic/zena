@@ -287,16 +287,16 @@ export function safeCall(flag: boolean, err: Error): i32 {
 `, 3, true);
   });
 
-  test('bails cleanly to null on out-of-slice constructs like generics and classes', async () => {
+  test('bails cleanly to null on unsupported constructs like generators', async () => {
     let (prog, _) = await checkedProgram(`
-export function id<T>(x: T): T {
-  return x;
+export gen function count(): Iterator<i32> {
+  yield 1;
 }
-`);
+`, true);
     let entry = prog.entryPoint as CompilationUnit;
     let decl = entry.ast.body[0] as FunctionDeclaration;
-    let body = lowerFunctionToOpenIr(decl.func, 'id', entry.ast.path, entry.model, true);
-    isTrue(body == null, 'generic function bails cleanly when unsupported');
+    let body = lowerFunctionToOpenIr(decl.func, 'count', entry.ast.path, entry.model, true);
+    isTrue(body == null, 'generator function bails cleanly when unsupported');
   });
 
   test('lowers classes, new, named constructors, fields, static members, and instance methods', async () => {
@@ -1105,5 +1105,66 @@ export function runRangesAndParams(n: i32): i32 {
     // `sumPair`'s record parameter is exploded at -O1 (`func.explosion != null`),
     // so `scale` and `runRangesAndParams` lower through `#tryOpenLower`.
     await compileWithOpenLower(source, 2, true);
+  });
+
+  test('lowers generic functions, generic classes, generic methods, void args, and inline? T', async () => {
+    let source = `
+function id<T>(x: T): T {
+  return x;
+}
+
+function same<T>(a: T, b: T): boolean {
+  return a == b;
+}
+
+function makeOpt<T>(flag: boolean, x: T): inline (true, T) | (false, _) {
+  return if (flag) (true, x) else (false, _);
+}
+
+class Box<T> {
+  var value: T;
+  new(this.value);
+
+  get(): T {
+    return this.value;
+  }
+
+  map<U>(f: (x: T) => U): Box<U> {
+    return new Box<U>(f(this.value));
+  }
+
+  static wrap<V>(v: V): Box<V> {
+    return new Box<V>(v);
+  }
+}
+
+function runVoid(): void {}
+
+export function runGenerics(): i32 {
+  let n = id<i32>(40);
+  let s = id<String>('hi');
+  id<void>(runVoid());
+  let b = Box.wrap<i32>(n);
+  let b2 = b.map<i32>((x: i32) => x + s.length);
+  let opt = makeOpt<i32>(true, 3);
+  let v = opt ?? 0;
+  let eq = if (same<i32>(b2.get(), 42) && same<String>(s, 'hi')) 1 else 0;
+  return b2.get() + v + eq;
+}
+`;
+    let (prog, interner) = await checkedProgram(source, true);
+    let dumps = lowerAllEntryFunctionsToOpen(prog);
+    equal(dumps.length, 5);
+    isTrue(dumps[1].contains('generic.eq'));
+    await compileWithOpenLower(source, 5, true);
+
+    let openWatGen = new WatGenerator('core', false, 1);
+    openWatGen.interner = interner;
+    openWatGen.useOpenLower = true;
+    openWatGen.generate(prog);
+    isTrue(openWatGen.openLoweredCount >= 12,
+        `expected >= 12 specialized open functions, got ${openWatGen.openLoweredCount}`);
+    isTrue(openWatGen.openBodyLowerCount < openWatGen.openLoweredCount,
+        `expected shared generic OpenBody caching (${openWatGen.openBodyLowerCount} < ${openWatGen.openLoweredCount})`);
   });
 });
