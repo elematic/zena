@@ -457,14 +457,10 @@ function templateOperandString(cx: LoweringContext, expr: Expression): i32 {
 }
 
 /**
- * Tagged templates: the TemplateStringsArray is built once and
- * cached in the expression's pre-registered global (discovery
- * created it); the interpolated values become a FixedArray typed by
- * the tag's second parameter; then the tag is called — directly for
- * top-level functions, through the closure pair for local values.
- * Streaming's shape throughout, including the lazy-init null check.
+ * Builds or loads the lazily-initialized `TemplateStringsArray` cached in
+ * `expr`'s pre-registered global (`wasm.templateLiteralGlobals`).
  */
-export function lowerTaggedTemplate(cx: LoweringContext,
+export function lowerTaggedTemplateTsa(cx: LoweringContext,
     expr: TaggedTemplateExpression): i32 {
   let tsaClassOpt = cx.wasm.templateStringsArrayClass;
   if (tsaClassOpt == null) {
@@ -569,8 +565,21 @@ export function lowerTaggedTemplate(cx: LoweringContext,
   cx.b.switchTo(doneB);
   let tsaLoaded = cx.b.emit(IrOp.global_get, g.type, -1,
       cx.b.addRef(new IrRefGlobal(g)));
-  let tsa = cx.b.emit(IrOp.ref_as_non_null,
+  return cx.b.emit(IrOp.ref_as_non_null,
       new ValTypeRef(tsaStruct) as ValType, tsaLoaded, -1);
+}
+
+/**
+ * Tagged templates: the TemplateStringsArray is built once and
+ * cached in the expression's pre-registered global (discovery
+ * created it); the interpolated values become a FixedArray typed by
+ * the tag's second parameter; then the tag is called — directly for
+ * top-level functions, through the closure pair for local values.
+ * Streaming's shape throughout, including the lazy-init null check.
+ */
+export function lowerTaggedTemplate(cx: LoweringContext,
+    expr: TaggedTemplateExpression): i32 {
+  let tsa = lowerTaggedTemplateTsa(cx, expr);
 
   // Interpolated values, typed by the tag's second parameter.
   let calleeType = cx.func.model.getNodeType(expr.tag);

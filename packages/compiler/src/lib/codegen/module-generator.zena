@@ -57,10 +57,11 @@ import { StandInAbandon } from './ir/lowering-context.zena';
 import { TemplateFamilies } from './ir/template.zena';
 import { BuildVerifier, IrBody, IrScratch, LoweredBodySink } from './ir/ir.zena';
 import { runConcretize } from './ir/concretize.zena';
-import { OpenBody, OpenRefIterInit, verifyOpenIr } from './ir/open-ir.zena';
+import { OpenBody, verifyOpenIr } from './ir/open-ir.zena';
 import {
-  lowerAccessorToOpenIr, lowerClosureToOpenIr, lowerConstructorToOpenIr,
-  lowerFunctionToOpenIr, lowerMethodToOpenIr, lowerModuleAccessorToOpenIr,
+  OpenLowerResult, lowerAccessorToOpenIrResult, lowerClosureToOpenIrResult,
+  lowerConstructorToOpenIrResult, lowerFunctionToOpenIrResult,
+  lowerMethodToOpenIrResult, lowerModuleAccessorToOpenIrResult,
 } from './ir/open-lower.zena';
 import { specializeOpenBody } from './ir/open-specialize.zena';
 import { stripClauses } from './ir/strip-clauses.zena';
@@ -270,6 +271,9 @@ export final class ModuleGenerator {
 
   /** Per-compile cache of AST declaration -> pre-reachability `OpenBody` (shared across generic instantiations). */
   var #openBodyCache = new HashMap<String, OpenBody | null>();
+  /** Per-compile bailout reason histogram (populated when `zirStats` is true). */
+  var #openBailCounts = new HashMap<String, i32>();
+  var #openBailExamples = new HashMap<String, String>();
 
   /**
    * The verifier's sink (`compileForVerification`). When it is set, the
@@ -1911,6 +1915,13 @@ export final class ModuleGenerator {
     if (this.zirStats) {
       console.log(`zir backend: ${i32ToString(zirLowered)} lowered`);
       console.log(`zir open-lower: ${i32ToString(this.openLoweredCount)}/${i32ToString(zirLowered)} lowered (${i32ToString(this.openBodyLowerCount)} unique open bodies)`);
+      if (this.#openBailCounts.size > 0) {
+        console.log('zir open-lower bails:');
+        for (let {key as reason, value as count} in this.#openBailCounts) {
+          let ex = if (let (true, e) = this.#openBailExamples.get(reason)) e else '';
+          console.log(`  ${i32ToString(count)}x ${reason} (e.g. ${ex})`);
+        }
+      }
       console.log("zir simplify: " + i32ToString(zirSimplified) +
           " instructions rewritten");
       console.log("zir cleanup: " + i32ToString(zirBlocksRemoved) +
@@ -1997,14 +2008,22 @@ export final class ModuleGenerator {
     return if (summaries.hasAny) summaries else null;
   }
 
-  #getOrBuildOpenBody(key: String, build: () => OpenBody | null): OpenBody | null {
+  #getOrBuildOpenBody(key: String, label: String, build: () => OpenLowerResult): OpenBody | null {
     if (let (true, cached) = this.#openBodyCache.get(key)) {
       return cached;
     }
-    let built = build();
+    let res = build();
+    let built = res.body;
     if (built != null) {
       verifyOpenIr(built);
       this.openBodyLowerCount += 1;
+    } else if (this.zirStats) {
+      let reason = if (res.reason != '') res.reason else 'unknown';
+      let prev = if (let (true, n) = this.#openBailCounts.get(reason)) n else 0;
+      this.#openBailCounts[reason] = prev + 1;
+      if (!this.#openBailExamples.has(reason)) {
+        this.#openBailExamples[reason] = label;
+      }
     }
     this.#openBodyCache[key] = built;
     return built;
@@ -2036,7 +2055,7 @@ export final class ModuleGenerator {
     let modAcc = func.moduleAccessorDecl;
     if (modAcc != null) {
       let key = `ma:${i32ToString((modAcc as Node).id as i32)}${if (func.isModuleAccessorSetter) ':s' else ':g'}`;
-      let openBody = this.#getOrBuildOpenBody(key, () => lowerModuleAccessorToOpenIr(
+      let openBody = this.#getOrBuildOpenBody(key, func.name ?? '<module-accessor>', () => lowerModuleAccessorToOpenIrResult(
         modAcc,
         func.isModuleAccessorSetter,
         func.name ?? '<module-accessor>',
@@ -2069,7 +2088,7 @@ export final class ModuleGenerator {
         } else {
           'cl:' + i32ToString(node.id as i32)
         };
-        let openBody = this.#getOrBuildOpenBody(key, () => lowerClosureToOpenIr(
+        let openBody = this.#getOrBuildOpenBody(key, func.name ?? '<closure>', () => lowerClosureToOpenIrResult(
           node,
           openLex,
           func.name ?? '<closure>',
@@ -2090,7 +2109,7 @@ export final class ModuleGenerator {
     }
     if (node is FunctionExpression && !func.isStatic && func.classType == null && func.structType == null) {
       let key = 'fn:' + i32ToString(node.id as i32);
-      let openBody = this.#getOrBuildOpenBody(key, () => lowerFunctionToOpenIr(
+      let openBody = this.#getOrBuildOpenBody(key, func.name ?? '<anon>', () => lowerFunctionToOpenIrResult(
         node,
         func.name ?? '<anon>',
         func.model.sourcePath,
@@ -2126,7 +2145,7 @@ export final class ModuleGenerator {
         };
         if (func.classDecl is ClassDeclaration) {
           let key = `c:${i32ToString(node.id as i32)}:${i32ToString(ctorPhase)}:${getClassKey(openCt) as String}`;
-          let openBody = this.#getOrBuildOpenBody(key, () => lowerConstructorToOpenIr(
+          let openBody = this.#getOrBuildOpenBody(key, func.name ?? '<ctor>', () => lowerConstructorToOpenIrResult(
             node,
             func.classDecl as ClassDeclaration,
             openCt,
@@ -2144,7 +2163,7 @@ export final class ModuleGenerator {
         return null;
       }
       let key = `m:${i32ToString(node.id as i32)}:${getClassKey(openCt) as String}`;
-      let openBody = this.#getOrBuildOpenBody(key, () => lowerMethodToOpenIr(
+      let openBody = this.#getOrBuildOpenBody(key, func.name ?? '<method>', () => lowerMethodToOpenIrResult(
         node,
         openCt,
         func.name ?? '<method>',
@@ -2169,7 +2188,7 @@ export final class ModuleGenerator {
         null
       };
       let key = `a:${i32ToString((node as Node).id as i32)}${if (func.isStatic) ':s' else ':i'}:${getClassKey(openCt) as String}`;
-      let openBody = this.#getOrBuildOpenBody(key, () => lowerAccessorToOpenIr(
+      let openBody = this.#getOrBuildOpenBody(key, func.name ?? '<accessor>', () => lowerAccessorToOpenIrResult(
         node as Node,
         openCt,
         func.isStatic,
