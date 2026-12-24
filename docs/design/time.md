@@ -35,39 +35,37 @@ Civil types drop Temporal's `Plain` prefix, matching Rust's `jiff::civil` (`Date
 `zena:time` is importable on all five compilation targets (`core`, `js`, `zena-js`, `component`, `zena-component`):
 
 - Pure value types (`Date`, `Time`, `DateTime`, `YearMonth`, `MonthDay`, `Instant`, `Duration`, `TimeSpan`, `UtcOffset`, `TimeZone`, `ZonedDateTime`) require no host imports and run on every target.
-- Host-dependent functions (`monotonic()`, `sleep()`, `Now`) live behind internal virtual submodules (`clock-component.zena`, `clock-js.zena`, `clock-none.zena`). Zena's reachability analysis (RTA) prunes unreferenced functions, so a `core` or `js` program using date and time types links zero clock code, and a program calling only `sleep()` and `monotonic()` links zero calendar or parsing code.
+- Host-dependent functions (`monotonic()`, `sleep()`, `now()`, `nowZonedDateTime()`, `nowDateTime()`, `nowDate()`, `nowTime()`, `systemTimeZoneId()`, `loadTimeZone()`, `timeZone()`, `calendar()`, `formatLocale()`, and JS interop helpers) live in target entry points (`core.zena`, `component.zena`, `host.zena`) backed by `core-time.zena`. Zena's reachability analysis (RTA) prunes unreferenced functions, so a `core` or `js` program using date and time types links zero clock code, and a program calling only `sleep()` and `monotonic()` links zero calendar or parsing code.
 
 ### Package and Submodule Layout
 
 ```text
 packages/stdlib/zena/time/
-  index.zena           # Public facade
+  core-time.zena       # Shared pure-Zena exports re-exported by every target
+  core.zena            # Virtual entry (core, js): hostless pure-Zena implementation
+  component.zena       # Virtual entry (component, zena-component): WASI clocks + loadTimeZone()
+  host.zena            # Virtual entry (zena-js): @zena-lang/runtime host delegation
   monotonic.zena       # Mark and TimeSpan (extension classes on i64), milliseconds(), nanoseconds()
   iso.zena             # Proleptic Gregorian / Hinnant civil-date & time integer kernels
-  date.zena            # Date (packed i32 field)
-  time.zena            # Time (packed i64 field)
-  year-month.zena      # YearMonth (packed i32), MonthDay (packed i32)
-  datetime.zena        # DateTime
+  rounding.zena        # Exact 128-bit integer rounding across all 9 RoundingMode variants
+  civil.zena           # Date, Time, YearMonth, MonthDay, DateTime
   instant.zena         # Instant (seconds: i64, nanoseconds: i32)
   duration.zena        # Duration (10-field signed duration)
   offset.zena          # UtcOffset (packed i32 seconds)
-  timezone.zena        # TimeZone interface, UTC, FixedTimeZone
+  timezone.zena        # TimeZone interface and FixedTimeZone (UTC + fixed offsets)
   zoned.zena           # ZonedDateTime
   parse.zena           # RFC 9557 / ISO 8601 parser
   format.zena          # RFC 9557 / ISO 8601 formatter
   options.zena         # Enums (TimeUnit, Overflow, Disambiguation, RoundingMode) and option records
-  clock-component.zena # Virtual: wasi:clocks/{monotonic-clock,system-clock,timezone}@0.3.0
-  clock-js.zena        # Virtual: @zena-lang/runtime -> JS performance/setTimeout + Temporal.Now
-  clock-none.zena      # Virtual (core, js): throws if host clock is called
-  tz-host-js.zena      # Virtual (zena-js): IANA TimeZone backed by JS Temporal
-  tz-tzif.zena         # Pure-Zena RFC 8536 TZif v2/v3 + POSIX TZ string parser
-  js-interop.zena      # zena-js only: toJs() / fromJs() conversions with JS Temporal.*
+  calendar.zena        # Opt-in Calendar interface, CalendarDate, and Iso/Gregorian/Buddhist/Japanese calendars
+  tz-host-js.zena      # zena-js host glue: IANA TimeZone, Calendar, now*(), formatLocale(), JS Temporal interop
+  tz-tzif.zena         # Pure-Zena RFC 8536 TZif v1/v2/v3 + POSIX TZ string parser (TzifTimeZone)
 ```
 
 Separate opt-in packages (outside `zena:stdlib`, zero cost unless added as dependencies):
 
-- **`zena-lang:tzdata`**: Compact TZif data with per-zone exports (for example, `import { America_New_York } from 'zena-lang:tzdata/america'`) so RTA retains only the zones a program references.
-- **`zena-lang:calendars`**: Non-ISO calendar implementations (`Gregorian`, `Hebrew`, `Islamic`, `Japanese`, `Persian`, `Chinese`, etc.) implementing `Calendar` for non-JS targets.
+- **`zena-lang:tzdata`** (`packages/tzdata`): IANA TZif data with per-zone exports grouped by region (for example, `import { newYork } from 'zena-lang:tzdata/america'`) so RTA retains only the zones a program references, plus dynamic `timeZone(id)` lookup with IANA link aliases.
+- **`zena-lang:calendars`** (`packages/calendars`): Pure-Zena `Calendar` implementations (`roc`, `hebrew`, `islamic-civil`, `islamic-tbla`, `persian`, `coptic`, `ethiopic`, `ethioaa`, `indian`) with per-calendar subpath exports for non-JS targets.
 
 ---
 
@@ -119,7 +117,7 @@ Five types (`Date`, `Time`, `YearMonth`, `MonthDay`, `UtcOffset`) fit in a singl
 
 ### ISO 8601 Core with Opt-In Non-ISO Calendars
 
-`Date`, `DateTime`, `YearMonth`, `MonthDay`, and `ZonedDateTime` are ISO 8601 (proleptic Gregorian). Non-ISO calendars are supported via an opt-in `Calendar` interface and `CalendarDate` wrapper (`date.toCalendar(calendar)`).
+`Date`, `DateTime`, `YearMonth`, `MonthDay`, and `ZonedDateTime` are ISO 8601 (proleptic Gregorian). Non-ISO calendars are supported via an opt-in `Calendar` interface and `CalendarDate` wrapper (`CalendarDate.fromIso(date, calendar)` / `CalendarDate.fromFields(fields, calendar)`). `zena:time` includes `IsoCalendar`, `GregorianCalendar`, `BuddhistCalendar`, and `JapaneseCalendar`; `zena-lang:calendars` provides additional algorithmic calendars for standalone Wasm targets, and `calendar(id)` on `zena-js` delegates to host JS `Temporal`.
 
 An alternative considered was storing `#calendar: Calendar` on every `Date` and relying on Zena's closed-world devirtualization (`devirt.zena`) and dead-field elimination (`deadfields.zena`) to strip `#calendar` when only `IsoCalendar` is instantiated. While those passes do eliminate `#calendar` in strictly ISO-only binaries, instantiating a single non-ISO calendar anywhere in a program disables single-implementation devirtualization globally, causing every `Date` in the binary to keep the extra field and dispatch dynamically. Separating `CalendarDate` guarantees zero overhead for ISO dates even in mixed programs.
 
@@ -131,40 +129,39 @@ An alternative considered was storing `#calendar: Calendar` on every `Date` and 
 export interface TimeZone {
   id: String { get; }
   offsetNanosAt(instant: Instant): i64;
-  possibleInstantsFor(dt: DateTime): inline (i32, Instant?, Instant?);
-  nextTransition(instant: Instant): Instant?;
-  previousTransition(instant: Instant): Instant?;
+  possibleInstantsFor(dt: DateTime): inline (i32, Instant | null, Instant | null);
+  nextTransition(instant: Instant): Instant | null;
+  previousTransition(instant: Instant): Instant | null;
 }
 ```
 
 Built-in implementations in `zena:time` carry zero TZDB data:
 
-- `TimeZone.UTC`: Constant singleton (`+00:00`).
-- `TimeZone.fixed(offset: UtcOffset)`: Fixed offset (`+05:30`, `-08:00`, etc.).
+- `FixedTimeZone.UTC`: Constant singleton (`+00:00`).
+- `FixedTimeZone.fromOffset(offset: UtcOffset)`: Fixed offset (`+05:30`, `-08:00`, etc.).
+- `TzifTimeZone.fromBytes(id, bytes)` / `TzifTimeZone.parsePosix(id, rule)`: Pure-Zena RFC 8536 TZif v1/v2/v3 and POSIX TZ evaluator.
 
-IANA time zone resolution (`TimeZone.from('America/New_York')`) varies by target:
+IANA time zone resolution varies by target:
 
-| Target                             | `TimeZone.from(ianaId)` Source                                                                                                                                                                     | Binary Size Cost                                                                                                   |
-| :--------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------- |
-| **`zena-js`**                      | Host JS `Temporal` / `Intl` via `@zena-lang/runtime`                                                                                                                                               | ~0.5 KB glue, 0 bytes TZDB                                                                                         |
-| **`component` / `zena-component`** | 1. Local zone via `wasi:clocks/timezone@0.3.0` (when exposed by host)<br>2. On-demand TZif load from `/usr/share/zoneinfo` (when fs grant exists)<br>3. Optional `zena-lang:tzdata` embedded zones | 0 bytes TZDB if using host/fs; ~3 KB for TZif parser; ~200–600 bytes per imported zone if using `zena-lang:tzdata` |
-| **`core` / `js`**                  | `UTC` and fixed offsets built in; pass `TzifTimeZone.fromBytes(bytes)` or a `zena-lang:tzdata` zone explicitly                                                                                     | 0 bytes TZDB                                                                                                       |
+| Target                             | IANA Time Zone Source                                                                                                            | Binary Size Cost                                                                                                 |
+| :--------------------------------- | :------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------- |
+| **`zena-js`**                      | `timeZone(id)` via host JS `Temporal` / `Intl` in `@zena-lang/runtime`                                                           | ~0.5 KB glue, 0 bytes TZDB                                                                                       |
+| **`component` / `zena-component`** | 1. `loadTimeZone(id)` reading `$TZDIR` or `/usr/share/zoneinfo` on demand<br>2. Optional `zena-lang:tzdata` embedded zones       | 0 bytes TZDB if using host fs; ~3 KB for TZif parser; per-zone TZif bytes when importing from `zena-lang:tzdata` |
+| **`core` / `js`**                  | `FixedTimeZone.UTC` and fixed offsets built in; pass `TzifTimeZone.fromBytes(id, bytes)` or a `zena-lang:tzdata` zone explicitly | 0 bytes TZDB                                                                                                     |
 
 ---
 
 ## Target Architecture: Hybrid JS Temporal Integration
 
-On `--target zena-js`, core ISO classes (`Date`, `Time`, `YearMonth`, `MonthDay`, `DateTime`, `Instant`, `Duration`, `UtcOffset`) use the same pure-Wasm implementation as all other targets, while heavyweight and host-dependent services delegate to JS `Temporal` and `Intl`:
+On `--target zena-js`, core ISO classes (`Date`, `Time`, `YearMonth`, `MonthDay`, `DateTime`, `Instant`, `Duration`, `UtcOffset`) use the same pure-Wasm implementation as all other targets, while heavyweight and host-dependent services delegate to JS `Temporal` and `Intl` through `zena:host:time` in `@zena-lang/runtime`:
 
-- **`Now`** (`Now.instant()`, `Now.timeZoneId()`, `Now.zonedDateTime()`, etc.) via `zena:host:time`.
-- **IANA `TimeZone`** resolution (`offsetNanosAt`, `possibleInstantsFor`, `nextTransition`, `previousTransition`) via host JS `Temporal` (falling back to `Intl.DateTimeFormat` when `globalThis.Temporal` is absent).
-- **Non-ISO `Calendar`** operations via host JS `Temporal`.
-- **Locale-aware formatting** (`toLocaleString`) via host `Intl.DateTimeFormat`.
-- **Explicit JS interop**: `toJs()` / `fromJs()` helpers convert between Zena's classes and JS `Temporal.*` `externref` values at JS API boundaries.
+- **Wall-clock queries**: `now()`, `systemTimeZoneId()`, `nowZonedDateTime()`, `nowDateTime()`, `nowDate()`, and `nowTime()`.
+- **IANA `TimeZone`**: `timeZone(id)` delegates `offsetNanosAt`, `possibleInstantsFor`, `nextTransition`, and `previousTransition` to host JS `Temporal` (falling back to `Intl.DateTimeFormat` when `globalThis.Temporal` is absent).
+- **Non-ISO `Calendar`**: `calendar(id)` delegates calendar field projection and arithmetic to host JS `Temporal`.
+- **Locale-aware formatting**: `formatLocale(instant, timeZone, locale, options)` delegates to host `Intl.DateTimeFormat`.
+- **Explicit JS interop**: `toJsDate`/`fromJsDate`, `toJsInstant`/`fromJsInstant`, `toJsDuration`/`fromJsDuration`, and `toJsZonedDateTime`/`fromJsZonedDateTime` convert between Zena's classes and JS `Temporal.*` `anyref` values at JS API boundaries.
 
-On `--target js` (zero `@zena-lang/runtime` imports), all pure ISO types, `Duration`, `Instant`, `UtcOffset`, and `ZonedDateTime` run with zero host imports.
-
-Follow-up benchmark issue: measure binary size and runtime performance of this hybrid layout against a full-JS-`externref` wrapper on `zena-js`.
+On `--target js` (zero `@zena-lang/runtime` imports), all pure ISO types, `Duration`, `Instant`, `UtcOffset`, `ZonedDateTime`, `TzifTimeZone`, and `CalendarDate` run with zero host imports.
 
 ---
 
@@ -193,49 +190,7 @@ Follow-up benchmark issue: measure binary size and runtime performance of this h
 
 ---
 
-## Phased Implementation Plan
+## Open Follow-ups
 
-### Phase 1: Manifest, Monotonic Unification, and ISO Core Types
-
-1. Update `zena:time` in `packages/stdlib/stdlib-manifest.json` and `packages/compiler/src/lib/stdlib-manifest.zena` so `zena:time` resolves to `time/index.zena` on all five targets, with internal virtual submodules (`time/clock.zena`).
-2. Move monotonic clock/timer types to `monotonic.zena` (`Mark`, `TimeSpan`, `milliseconds`, `nanoseconds`) and migrate existing `zena:time` callers.
-3. Implement `iso.zena` (Howard Hinnant's `daysFromCivil` / `civilFromDays`, leap-year checks, `daysInMonth`, `dayOfWeek`, `dayOfYear`, ISO `weekOfYear` / `yearOfWeek`, date clamping).
-4. Implement `Date`, `Time`, `YearMonth`, `MonthDay`, and `DateTime` as bit-packed `final class`es implementing `Hashable` and `Stringable`, with `new [Builder.construct]`, `.with(...)`, getter refinement types, and comparison operators.
-5. Add unit tests in `packages/stdlib/tests/time/`.
-
-### Phase 2: `Duration`, `Instant`, Arithmetic, and Rounding
-
-1. Implement `Duration` (10 signed fields, sign consistency, `new [Builder.construct]`, `negated()`, `abs()`, `blank`, `with()`, `add()`, `subtract()`, `round()`, `total()`).
-2. Implement `Instant` (`seconds: i64`, `nanos: i32`, `fromEpochMilliseconds`, `fromEpochNanoseconds(BigInt)`, `epochSeconds`, `epochMilliseconds`, `epochNanoseconds(): BigInt`, `add`, `subtract`, `until`, `since`, `round`, plus `TimeSpan` operators).
-3. Implement `add` / `subtract` / `until` / `since` / `round` on `Date`, `Time`, `DateTime`, and `YearMonth`, using 128-bit integer helpers from `zena:math` with all 9 `RoundingMode` variants.
-4. Wire `+`, `-`, and unary `-` operators across all types, and overload `sleep()` for both `TimeSpan` and `Duration`.
-
-### Phase 3: RFC 9557 / ISO 8601 Parsing and Formatting
-
-1. Implement strict RFC 9557 parser (`parse.zena`) supporting extended years (`±YYYYYY`), fractional seconds (1–9 digits), `Z`, numeric offsets (`±HH:MM[:SS[.fff]]`), IANA bracket annotations (`[America/New_York]`, `[!...]`), and ISO 8601 durations (`P...T...`).
-2. Implement `parse(): T | null` and `from(): T` (throwing `TimeError`) on every type.
-3. Implement `toString()` and `toString(options)` formatting for every type.
-
-### Phase 4: `UtcOffset`, `TimeZone`, `ZonedDateTime`, and `Now`
-
-1. Implement `UtcOffset`, `TimeZone` interface, `TimeZone.UTC`, and `TimeZone.fixed(offset)`.
-2. Implement `ZonedDateTime` with DST gap/fold disambiguation, `OffsetDisambiguation`, `startOfDay()`, `hoursInDay`, `add`/`subtract`, `until`/`since`, and `round`.
-3. Implement virtualized `Now` (`wasi:clocks/system-clock@0.3.0` + `wasi:clocks/timezone@0.3.0` on component targets, `@zena-lang/runtime` on `zena-js`, hostless stub on `core`/`js`).
-
-### Phase 5: `zena-js` Host Integration and JS `Temporal` Interop
-
-1. Add `zena:host:time` imports to `packages/runtime-js/src/index.ts` delegating `Now`, IANA `TimeZone`, and `toLocaleString` to JS `Temporal` (with `Intl.DateTimeFormat` fallback).
-2. Implement `tz-host-js.zena`, `clock-js.zena`, and `js-interop.zena` (`toJs()` / `fromJs()`).
-3. Add cross-target tests in `packages/runtime-js/src/test/time_test.ts` and benchmark hybrid vs full-JS-wrapper on `zena-js`.
-
-### Phase 6: Pure-Zena TZif Reader and Opt-In `zena-lang:tzdata`
-
-1. Implement RFC 8536 TZif v2/v3 parser (`tz-tzif.zena`) with POSIX TZ footer rule evaluation.
-2. Add optional filesystem loader on `component`/`zena-component` (`/usr/share/zoneinfo` / `TZDIR`).
-3. Create `packages/tzdata` (`zena-lang:tzdata`) with per-zone exports for tree-shaken embedding.
-
-### Phase 7: Opt-In Non-ISO Calendars
-
-1. Export `Calendar` and `CalendarDate` in `zena:time`.
-2. Wire `zena-js` host delegation to JS `Temporal` calendars.
-3. Build `packages/calendars` (`zena-lang:calendars`) for WASI/core targets.
+- **Hybrid vs. full-JS-wrapper benchmark on `zena-js`**: Measure binary size and runtime performance of the hybrid pure-Wasm ISO + JS host delegation architecture against wrapping JS `Temporal.*` `anyref` objects directly.
+- **`value class` migration**: Convert bit-packed `final class`es (`Date`, `Time`, `YearMonth`, `MonthDay`, `UtcOffset`, `DateTime`, `Instant`, `Duration`) to `value class`es once Zena's `value class` feature lands.
