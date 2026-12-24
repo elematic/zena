@@ -22,6 +22,7 @@
 import { ValType, ValTypeVoid, ValTypeRef, ValTypeRefNull, ValTypeExactRef, ValTypeExactRefNull, ValTypeRefExtern, ValTypeExternRef, ValTypeAnyRef, ValTypeEqRef, ValTypeStructRef, ValTypeNullRef, WasmType, heapTypeToSigned, HeapType, valTypeEquals } from '../wasm.zena';
 import { WasmModule, WasmFunction, WasmSignature, WasmArray } from '../wasm-module.zena';
 import { WasmEmitter } from '../wasm-emitter.zena';
+import { refTargetOf } from '../wasm.zena';
 import {
   IrBody, IrOp, IrSuccessor, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag, irOpName, isUnaryNumericOp, isBinaryNumericOp, isCommutativeOp, isIrTerminator, simdExtraOperandCount, isWideArithOp, isWideMulOp, wideArithOpcode, IrScratch } from './ir.zena';
 import { WasmStruct } from '../wasm-module.zena';
@@ -966,6 +967,7 @@ export final class ZirFunctionEmitter {
       // opens control structure before any operand.
       // ret_call_ref is off for the same reason call_ref is: wasm
       // pushes the callee funcref after the arguments, not before.
+      // ret_call_indirect is off for its table index likewise.
       return op == IrOp.br_if || op == IrOp.ret || op == IrOp.ret_multi ||
           op == IrOp.throw || op == IrOp.ret_call;
     }
@@ -1409,6 +1411,11 @@ export final class ZirFunctionEmitter {
       this.emitter.emitReturnCallRef(this.#signatureOf(callee).index);
       return;
     }
+    if (op == IrOp.ret_call_indirect) {
+      this.#pushIndirectOperands(inst);
+      this.emitter.emitReturnCallIndirect(this.#indirectSignatureOf(inst).index);
+      return;
+    }
     if (op == IrOp.unreachable) {
       this.emitter.emitUnreachable();
       return;
@@ -1650,6 +1657,11 @@ export final class ZirFunctionEmitter {
       }
       case IrOp.call: { this.#emitCallInst(inst); }
       case IrOp.call_ref: { this.#emitCallRefInst(inst); }
+      case IrOp.call_indirect: {
+        this.#pushIndirectOperands(inst);
+        this.emitter.emitCallIndirect(this.#indirectSignatureOf(inst).index);
+        this.#storeMultiResults(inst);
+      }
       case IrOp.global_get: {
         this.emitter.emitGlobalGet(this.#globalIndexOf(inst));
       }
@@ -1905,6 +1917,29 @@ export final class ZirFunctionEmitter {
     this.#pushValue(callee);
     this.emitter.emitCallRef(this.#signatureOf(callee).index);
     this.#storeMultiResults(inst);
+  }
+
+  /**
+   * Pushes what a `call_indirect` or `ret_call_indirect` takes: the
+   * arguments, then the table index, which wasm reads last.
+   */
+  #pushIndirectOperands(inst: i32): void {
+    let {body} = this;
+    let idx = body.a[inst];
+    let argc = body.extra[idx + 1];
+    for (var k = 0; k < argc; k += 1) {
+      this.#pushValue(body.extra[idx + 2 + k]);
+    }
+    this.#pushValue(body.extra[idx]);
+  }
+
+  /** The signature a `call_indirect` or `ret_call_indirect` names in slot b. */
+  #indirectSignatureOf(inst: i32): WasmSignature {
+    let target = refTargetOf(this.body.typeTable[this.body.b[inst]]);
+    if (target is WasmSignature) {
+      return target;
+    }
+    throw new Error('zir emit: call_indirect names no signature');
   }
 
   #emitStructNewInst(inst: i32): void {

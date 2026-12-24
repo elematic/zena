@@ -442,6 +442,13 @@ Subcommands (`./target/release/zena <subcommand>`):
     value the host hands it, and is still an error for a refinement type
     inside another type; `trust` builds the program as written
     (`docs/design/refinement-types.md`, "The host").
+  - `--dispatch <ref|table>`: How a call through a class's method table
+    reaches its function. With `ref`, the default, the method table
+    holds function references and the call is a `call_ref`. With `table`
+    it holds indices into one function table and the call is a
+    `call_indirect`, which Wasmtime runs faster
+    (`docs/design/table-dispatch.md`). `ZENA_DISPATCH=table` does the
+    same for a build that has no flag for it.
   - `--verify[=default|strict]`: Run the static verifier on reached contract
     clauses and refinement casts, failing on broken clauses or unproved
     `spec` clauses and omitting proved runtime checks from codegen. Does

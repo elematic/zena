@@ -1,0 +1,94 @@
+/**
+ * `--dispatch table` (`Dispatch.Table`) turns a call through a class's
+ * method table into a `call_indirect` (`docs/design/table-dispatch.md`).
+ * Asserts the emitted WAT: the function table and its element segment,
+ * `i32` method slots, the two call instructions, the interface call that
+ * keeps its function reference, and that none of it appears by default.
+ * What the calls do when run is the execution suite's to check
+ * (`test:execution:table`).
+ */
+
+import { suite, test, TestContext } from 'zena:test';
+import { equal, isTrue, isFalse } from 'zena:assert';
+import { readFile } from 'zena:fs';
+import { compileFile, Dispatch } from '../lib/compile-file.zena';
+import { stdlibRoot } from './test-utils.zena';
+
+let entry = 'packages/compiler/test-files/table-dispatch.zena';
+
+async function emitWat(name: String, dispatch: Dispatch, optLevel: i32): Future<String> {
+  let outPath = `packages/compiler/out/table-dispatch-test-${name}.wat`;
+  equal(
+    await compileFile({
+      entry,
+      outPath,
+      target: 'core',
+      stdlibRoot,
+      dispatch,
+      optLevel,
+    }),
+    0,
+  );
+  return await readFile(outPath);
+}
+
+/** What a build with table dispatch has and a default build does not. */
+function expectTableDispatch(text: String) {
+  // One table, filled by one active element segment.
+  isTrue(text.contains('(table (;0;) '));
+  isTrue(text.contains('(elem (table 0) (i32.const 0) func '));
+
+  // A method table's slot is an index into it, and no struct of this
+  // program has another `funcref` field.
+  isTrue(text.contains('$Shape_VTable'));
+  isFalse(text.contains('(field funcref)'));
+
+  // `shape.area(scale)`, and the `tail return` of it.
+  isTrue(text.contains('call_indirect 0 (type '));
+  isTrue(text.contains('return_call_indirect 0 (type '));
+
+  // `coded[index].code()` goes through an interface's table, which
+  // still holds function references.
+  isTrue(text.contains('call_ref '));
+}
+
+export let tests = suite('table dispatch', () => {
+  test('a call through a class method table is a call_indirect', async (ctx) => {
+    expectTableDispatch(await emitWat('table', Dispatch.Table, 1));
+  });
+
+  test('the optimizer leaves the calls for the table', async (ctx) => {
+    expectTableDispatch(await emitWat('table-O2', Dispatch.Table, 2));
+  });
+
+  test('without optimization too', async (ctx) => {
+    expectTableDispatch(await emitWat('table-O0', Dispatch.Table, 0));
+  });
+
+  test('by default there is no table', async (ctx) => {
+    let outPath = 'packages/compiler/out/table-dispatch-test-default.wat';
+    equal(await compileFile({entry, outPath, target: 'core', stdlibRoot}), 0);
+    let text = await readFile(outPath);
+    isFalse(text.contains('(table '));
+    isFalse(text.contains('(elem (table '));
+    isFalse(text.contains('call_indirect '));
+    isTrue(text.contains('(field funcref)'));
+    isTrue(text.contains('call_ref '));
+    isTrue(text.contains('return_call_ref '));
+  });
+
+  test('table dispatch is refused with custom descriptors', async (ctx) => {
+    let outPath = 'packages/compiler/out/table-dispatch-test-descriptors.wat';
+    equal(
+      await compileFile({
+        entry,
+        outPath,
+        target: 'core',
+        stdlibRoot,
+        dispatch: Dispatch.Table,
+        customDescriptors: true,
+      }),
+      1,
+    );
+  });
+});

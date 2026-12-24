@@ -82,6 +82,8 @@ import { runSpecialize } from './ir/specialize.zena';
 import { pruneTypes } from './ir/typeprune.zena';
 import { eliminateDeadFields, removeEmptyCalls } from './ir/deadfields.zena';
 import { lowerCustomDescriptors } from './ir/custom-descriptors.zena';
+import { lowerTableDispatch } from './ir/table-dispatch.zena';
+import { Dispatch } from './dispatch.zena';
 import { addJsPrototypeHarvestRoots, lowerJsPrototypes } from './ir/js-prototypes.zena';
 import { eliminateDeadSlots } from './ir/deadslots.zena';
 import { printIr } from './ir/printer.zena';
@@ -218,6 +220,14 @@ export final class ModuleGenerator {
    * `wasm:js-prototypes` (`configureAll`). Implies `customDescriptors`.
    */
   var jsPrototypes = false;
+
+  /**
+   * How a call through a class's method table reaches its function
+   * (`docs/design/table-dispatch.md`). `Dispatch.Table` is refused with
+   * `customDescriptors`, which rewrites the same structs and has not
+   * been tried with it.
+   */
+  var dispatch = Dispatch.FunctionReference;
 
   /**
    * Make the bodies of a generic class's methods from one template per
@@ -1417,6 +1427,19 @@ export final class ModuleGenerator {
       }
     }
 
+    // Table dispatch (docs/design/table-dispatch.md): class method
+    // tables hold indices into a function table, and the calls through
+    // them become `call_indirect`. After every pass that reads the
+    // `call_ref` form of a virtual call, and after the slots and
+    // functions nothing reaches are gone.
+    var zirTableCalls = 0;
+    if (this.dispatch == Dispatch.Table) {
+      if (this.customDescriptors) {
+        throw new Error('table dispatch cannot be combined with custom descriptors');
+      }
+      zirTableCalls = lowerTableDispatch(wasm, bodies, scratch);
+    }
+
     // Custom descriptors lowering (docs/design/custom-descriptors.md):
     // pairs class structs that retained `<vtable>` with their vtable
     // structs as `(descriptor ...)` / `(describes ...)`, strips field 0,
@@ -1443,7 +1466,8 @@ export final class ModuleGenerator {
     if (this.optLevel >= 1) {
       zirTypesRemoved = pruneTypes(wasm, bodies);
       wasm.layoutTypes();
-    } else if (customDescriptorPairs > 0 || jsPrototypeCount > 0) {
+    } else if (customDescriptorPairs > 0 || jsPrototypeCount > 0 ||
+        wasm.hasDispatchTable) {
       wasm.layoutTypes();
     }
 
@@ -1643,6 +1667,10 @@ export final class ModuleGenerator {
     }
     this.emitter.emitFunctionSectionEnd();
 
+    if (wasm.hasDispatchTable) {
+      this.emitter.emitTableSection(wasm.dispatchTable.length);
+    }
+
     if (wasm.hasMemory && !memoryImported) {
       this.emitter.emitMemorySection(1);
     }
@@ -1723,7 +1751,11 @@ export final class ModuleGenerator {
           if (func.index == -1) {
             throw new Error(`DIAGNOSTIC VTABLE INIT ERROR: func.name=${if (func.name == null) "null" else func.name as String} has index -1`);
           }
-          this.emitter.emitRefFunc(func.index);
+          if (vtableInit.storesTableIndices) {
+            this.emitter.emitI32Const(func.tableIndex);
+          } else {
+            this.emitter.emitRefFunc(func.index);
+          }
         }
         if (vtableInit.shapeTag >= 0) {
           this.emitter.emitI32Const(vtableInit.shapeTag);
@@ -1836,15 +1868,20 @@ export final class ModuleGenerator {
       this.emitter.emitStartSection(sf.index);
     }
 
+    // A function the table holds is named outside a function body by
+    // that, which is what `ref.func` asks for, so only the others are
+    // declared.
+    let tableIndices = new Array<i32>();
+    for (let f in wasm.dispatchTable) {
+      tableIndices.push(f.index);
+    }
     let elemIndices = new Array<i32>();
     for (let f in wasm.functions) {
-      if (f.isReferenceTaken) {
+      if (f.isReferenceTaken && f.tableIndex < 0) {
         elemIndices.push(f.index);
       }
     }
-    if (elemIndices.length > 0) {
-      this.emitter.emitElementSection(elemIndices);
-    }
+    this.emitter.emitElementSection(tableIndices, elemIndices);
     
     performance.end(tEmitOther);
 
@@ -1899,6 +1936,10 @@ export final class ModuleGenerator {
           " unreachable functions and " + i32ToString(zirHarvestedGlobals) +
           " globals removed");
       console.log(`zir slots: ${i32ToString(zirSlotsRemoved)} vtable slots removed`);
+      if (this.dispatch == Dispatch.Table) {
+        console.log(`zir table dispatch: ${i32ToString(zirTableCalls)} calls through ` +
+            `a table of ${i32ToString(wasm.dispatchTable.length)} functions`);
+      }
       console.log("zir fields: " + i32ToString(zirFieldsRemoved) + " removed, " +
           i32ToString(zirEmptyCallsRemoved) + " calls to emptied functions removed");
       console.log("zir types: " + i32ToString(zirTypesRemoved) +

@@ -957,6 +957,8 @@ export final class WasmFunction implements Hashable {
   var isAdded: boolean = false;
   var isClosure: boolean = false;
   var isReferenceTaken: boolean = false;
+  /** Where `WasmModule.dispatchTable` holds this function, or -1. */
+  var tableIndex: i32 = -1;
   var contextStruct: WasmStruct | null = null;
   /**
    * The symbols a closure captures, null for the great majority of
@@ -1226,6 +1228,12 @@ export final class VTableInit {
    * that holds (#orderGlobalInitializers).
    */
   var slotGlobals: GrowableArray<WasmGlobal | null> | null = null;
+  /**
+   * Whether the table's fields hold each function's index in the
+   * module's function table (`WasmFunction.tableIndex`) where they
+   * would hold a reference to it (ir/table-dispatch.zena).
+   */
+  var storesTableIndices = false;
 
   new(this.structType, this.funcs, markReferences: boolean = true) {
     if (markReferences) {
@@ -1810,6 +1818,20 @@ export final class WasmModule {
   var jsPrototypes: boolean = false;
   /** Entry-module exported classes rooted for `--js-prototypes`. */
   jsExportedClasses = new Array<ClassType>();
+  /**
+   * The functions the module's function table holds, in the table's
+   * order, when calls through class method tables go through it
+   * (ir/table-dispatch.zena). A function's place here is its
+   * `WasmFunction.tableIndex`.
+   */
+  dispatchTable = new Array<WasmFunction>();
+  /**
+   * Whether the module has that function table: whether some class
+   * method table holds indices into it. The table can then be empty,
+   * when no method table is ever filled and a call through one remains.
+   * Such a call cannot run, but it names the table.
+   */
+  var hasDispatchTable = false;
 
   /**
    * Whether `debug` contract clauses are compiled

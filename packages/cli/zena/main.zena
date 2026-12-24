@@ -27,7 +27,7 @@ import { benchCommand } from './bench-run.zena';
 import { CliBuildStepRunner } from './build-run.zena';
 import { checkCommand } from './check.zena';
 import {
-  CompileFailure, CompileRequest, compileBatch, compileTo, readHostRefinements
+  CompileFailure, CompileRequest, compileBatch, compileTo, readDispatch, readHostRefinements
 } from './compile.zena';
 import { Options, repoRelative, resolveUserPath, userCwd } from './env.zena';
 import { runCommand } from './run.zena';
@@ -99,6 +99,9 @@ function describe() {
             help: 'Expose exported classes as JS classes via wasm:js-prototypes (experimental: V8 only, implies --custom-descriptors)',
           },
           'host-refinements' => hostRefinements,
+          'dispatch' => {
+            help: 'How a call through a method table reaches its function: ref (default, call_ref) or table (call_indirect)',
+          },
           'jobs' => {
             abbr: 'j',
             help: 'Maximum concurrent target scripts to run',
@@ -757,7 +760,7 @@ async function buildBatch(args: ParsedArgs, options: Options): Future<i32> {
   template.compactImports = args.getFlag('compact-imports');
   template.customDescriptors = args.getFlag('custom-descriptors');
   template.jsPrototypes = args.getFlag('js-prototypes');
-  if (!readHostRefinements(args, template)) {
+  if (!readHostRefinements(args, template) || !readDispatch(args, template)) {
     return 2;
   }
   await compileBatch(pairs, template, options);
@@ -824,7 +827,7 @@ async function buildFile(
   request.compactImports = args.getFlag('compact-imports');
   request.customDescriptors = args.getFlag('custom-descriptors');
   request.jsPrototypes = args.getFlag('js-prototypes');
-  if (!readHostRefinements(args, request)) {
+  if (!readHostRefinements(args, request) || !readDispatch(args, request)) {
     return 2;
   }
   await buildFileWithVerification(request, options, resolveUserPath(output));

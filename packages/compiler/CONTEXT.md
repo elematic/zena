@@ -557,3 +557,10 @@ devirtualization, scalar replacement, type propagation — runs only at
 put it in front of a small program: five tests failed there unnoticed
 (#526). The `-O2` run follows the `-O1` one rather than running beside
 it, to keep CI's peak memory where it was.
+
+A third run, `test:execution:table`, is the `-O2` run with
+`ZENA_DISPATCH=table`: calls through class method tables are
+`call_indirect`s (`docs/design/table-dispatch.md`). It writes to
+`out/test-exec-O2-table`. A code generator option that changes how
+every program is compiled needs a run like it, since no unit test sees
+what the option does to a program nobody thought of.

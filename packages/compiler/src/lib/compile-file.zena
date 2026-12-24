@@ -25,6 +25,7 @@ import {
   Diagnostic, DiagnosticCode, DiagnosticSeverity, SourceSpan, SyntaxError
 } from './diagnostics.zena';
 import { HostRefinements, refinementsAtHostBoundary } from './analysis/host-boundary.zena';
+import { Dispatch, parseDispatch } from './codegen/dispatch.zena';
 import { BinaryGenerator } from './codegen/binary-generator.zena';
 import { WatGenerator } from './codegen/wat-generator.zena';
 import { Program, CompilationUnit } from './program.zena';
@@ -58,6 +59,7 @@ export { BuildVerifier, ProvedChecks } from './codegen/ir/ir.zena';
 export {
   HostRefinements, hostRefinementsName, parseHostRefinements,
 } from './analysis/host-boundary.zena';
+export { Dispatch, dispatchName, parseDispatch } from './codegen/dispatch.zena';
 
 /**
  * "-O" levels: 0, 1, 2, and s (size — the loop with budgets down,
@@ -126,6 +128,13 @@ export type CompileFileOptions = {
    */
   jsPrototypes?: boolean,
   /**
+   * How a call through a class's method table reaches its function
+   * (`ModuleGenerator.dispatch`). A function reference when absent.
+   * `ZENA_DISPATCH=table` in the environment chooses the table for a
+   * build that does not say.
+   */
+  dispatch?: Dispatch,
+  /**
    * What a build does about a refinement type in a signature the host
    * sees (`analysis/host-boundary.zena`): refuse it, have the module
    * check the values the host hands it, or trust the host. It refuses
@@ -180,6 +189,23 @@ export type CompileFileOptions = {
 
 /** The default `onRead`: a compile nothing is caching ignores it. */
 function ignoreRead(path: String) {}
+
+/**
+ * The dispatch a build with `options` uses: the one it names, or else
+ * the one `ZENA_DISPATCH` names, or else a function reference.
+ */
+function dispatchOf(options: CompileFileOptions) {
+  if (let {dispatch} = options) {
+    return dispatch;
+  }
+  let fromEnvironment = getEnv("ZENA_DISPATCH");
+  if (fromEnvironment != null) {
+    if (let (true, named) = parseDispatch(fromEnvironment)) {
+      return named;
+    }
+  }
+  return Dispatch.FunctionReference;
+}
 
 /**
  * The host the compiler reads source through: files from the working
@@ -579,6 +605,22 @@ export async function openCompileSession(options: CompileFileOptions): Future<Co
     console.error("Error: --js-prototypes emits JavaScript prototype descriptors " +
         `via wasm:js-prototypes, and the target is '${target}'. ` +
         "Use --target js or --target zena-js.");
+    return null;
+  }
+  let dispatchFromEnvironment = getEnv("ZENA_DISPATCH");
+  if (dispatchFromEnvironment != null) {
+    let (known, _) = parseDispatch(dispatchFromEnvironment);
+    if (!known) {
+      console.error(`Error: invalid ZENA_DISPATCH '${dispatchFromEnvironment}' ` +
+          "(expected ref or table)");
+      return null;
+    }
+  }
+  if (dispatchOf(options) == Dispatch.Table &&
+      (customDescriptors || jsPrototypes ||
+       getEnv("ZENA_CUSTOM_DESCRIPTORS") != null || getEnv("ZENA_JS_PROTOTYPES") != null)) {
+    console.error("Error: --dispatch table cannot be combined with --custom-descriptors " +
+        "or --js-prototypes, which rewrite the same method tables.");
     return null;
   }
 
@@ -1216,6 +1258,7 @@ export final class CompileSession {
       let useCustomDescriptors =
           customDescriptors || useJsPrototypes ||
           getEnv("ZENA_CUSTOM_DESCRIPTORS") != null;
+      let dispatch = dispatchOf(options);
       let templatesEnv = getEnv("ZENA_TEMPLATES");
       let templates = templatesEnv == null || templatesEnv as String != "0";
       let templateCheck = getEnv("ZENA_TEMPLATE_CHECK") != null;
@@ -1244,6 +1287,7 @@ export final class CompileSession {
         watOnly.compactImports = compactImports;
         watOnly.customDescriptors = useCustomDescriptors;
         watOnly.jsPrototypes = useJsPrototypes;
+        watOnly.dispatch = dispatch;
         watOnly.templates = templates;
         watOnly.templateCheck = templateCheck;
         watOnly.openLowerCheck = openLowerCheck;
@@ -1274,6 +1318,7 @@ export final class CompileSession {
       generator.compactImports = compactImports;
       generator.customDescriptors = useCustomDescriptors;
       generator.jsPrototypes = useJsPrototypes;
+      generator.dispatch = dispatch;
       generator.templates = templates;
       generator.templateCheck = templateCheck;
       generator.openLowerCheck = openLowerCheck;
@@ -1308,6 +1353,7 @@ export final class CompileSession {
         watGenerator.compactImports = compactImports;
         watGenerator.customDescriptors = useCustomDescriptors;
         watGenerator.jsPrototypes = useJsPrototypes;
+        watGenerator.dispatch = dispatch;
         watGenerator.importEncoder = importEncoder;
         let watString = watGenerator.generate(program);
         await writeFile(outPath + ".wat", watString);

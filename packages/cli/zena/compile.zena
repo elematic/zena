@@ -32,8 +32,9 @@ import { randomBytes } from 'zena:random';
 import { monotonic } from 'zena:time';
 import { runModule } from 'zena:wasm';
 import {
-  CompileFileOptions, CompileSession, HostRefinements, compileFile, defaultOptLevel,
-  defaultTarget, hostRefinementsName, openCompileSession, parseHostRefinements, parseOptLevel
+  CompileFileOptions, CompileSession, Dispatch, HostRefinements, compileFile, defaultOptLevel,
+  defaultTarget, dispatchName, hostRefinementsName, openCompileSession, parseDispatch,
+  parseHostRefinements, parseOptLevel
 } from 'compiler/compile-file';
 import { targetEmitsComponent } from 'compiler/targets';
 import { resolveGitCommonDir } from 'zebra/disk-cache';
@@ -64,6 +65,12 @@ export final class CompileRequest {
   var jsPrototypes = false;
   /** A refinement type in a signature the host sees; see `CompileFileOptions.hostRefinements`. */
   var hostRefinements = HostRefinements.Refuse;
+  /**
+   * How a call through a class's method table reaches its function; see
+   * `CompileFileOptions.dispatch`. None when the command did not say, and
+   * `ZENA_DISPATCH` or the compiler's default then decides.
+   */
+  var dispatch: Option<Dispatch> = none;
   /** Compile a test suite, giving it a `main` that runs `tests`. */
   var testMode = false;
   /** Print the compiler's phase timings. */
@@ -97,6 +104,34 @@ export function readHostRefinements(args: ParsedArgs, request: CompileRequest): 
     }
   }
   return true;
+}
+
+/**
+ * Sets how `request` dispatches through method tables from
+ * `--dispatch`. Returns false, with the error printed, when the option's
+ * value names no way.
+ */
+export function readDispatch(args: ParsedArgs, request: CompileRequest): boolean {
+  if (let (true, value) = args.getOption('dispatch')) {
+    if (let (true, parsed) = parseDispatch(value)) {
+      request.dispatch = some(parsed);
+    } else {
+      console.error(`Error: invalid --dispatch '${value}' (expected ref or table)`);
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * The word for the dispatch a compile of `request` uses, for the compile
+ * cache's key: the request's own, or else what `ZENA_DISPATCH` holds.
+ */
+function dispatchKey(request: CompileRequest) {
+  if (let (true, dispatch) = request.dispatch) {
+    return dispatchName(dispatch);
+  }
+  return getEnv('ZENA_DISPATCH') ?? '';
 }
 
 /** A compile that failed. Its diagnostics have already been printed. */
@@ -172,6 +207,7 @@ export async function compileBatch(
       req.customDescriptors = template.customDescriptors;
       req.jsPrototypes = template.jsPrototypes;
       req.hostRefinements = template.hostRefinements;
+      req.dispatch = template.dispatch;
       req.testMode = template.testMode;
       req.time = template.time;
       await compileWith(compiler, req, options, out, quiet);
@@ -189,6 +225,7 @@ export async function compileBatch(
   firstReq.customDescriptors = template.customDescriptors;
   firstReq.jsPrototypes = template.jsPrototypes;
   firstReq.hostRefinements = template.hostRefinements;
+  firstReq.dispatch = template.dispatch;
   firstReq.testMode = template.testMode;
   firstReq.time = template.time;
   let session = await openCompileSession(
@@ -413,11 +450,15 @@ export async function compileFileOptions(
     hostRefinements: request.hostRefinements,
   };
   let stringConstants = request.importedStringConstants;
-  return if (stringConstants == null) {
+  let withStrings: CompileFileOptions = if (stringConstants == null) {
     baseOptions
   } else {
     {...baseOptions, importedStringConstants: stringConstants}
   };
+  if (let (true, dispatch) = request.dispatch) {
+    return {...withStrings, dispatch};
+  }
+  return withStrings;
 }
 
 /**
@@ -475,6 +516,12 @@ async function compileWith(
   }
   if (request.jsPrototypes) {
     args.push('--js-prototypes');
+  }
+  // Only when the command said: a compiler built before the option
+  // would read it as the input file.
+  if (let (true, dispatch) = request.dispatch) {
+    args.push('--dispatch');
+    args.push(dispatchName(dispatch));
   }
   // Only when it is not the default: a compiler built before the option
   // would read it as the input file.
@@ -847,6 +894,7 @@ async function cacheKey(
   sb.append(`customDescriptors=${request.customDescriptors || envSet('ZENA_CUSTOM_DESCRIPTORS')}\n`);
   sb.append(`jsPrototypes=${request.jsPrototypes || envSet('ZENA_JS_PROTOTYPES')}\n`);
   sb.append(`hostRefinements=${hostRefinementsName(request.hostRefinements)}\n`);
+  sb.append(`dispatch=${dispatchKey(request)}\n`);
   sb.append(`wide=${envSet('ZENA_WIDE_ARITHMETIC')}\n`);
   sb.append('compiler=');
   sb.append(compilerHash);
@@ -1000,7 +1048,7 @@ export async function compilerFingerprint(
     resolveUserPath(getEnv('ZENA_COMPILER_WASM') ?? defaultCli).value;
   let stdlibRoot = stdlibDir().value;
   let flagsKey =
-    `debug=${options.debug} opt=${optLevelText(options)} wide=${envSet('ZENA_WIDE_ARITHMETIC')} desc=${envSet('ZENA_CUSTOM_DESCRIPTORS')} jsproto=${envSet('ZENA_JS_PROTOTYPES')}`;
+    `debug=${options.debug} opt=${optLevelText(options)} wide=${envSet('ZENA_WIDE_ARITHMETIC')} desc=${envSet('ZENA_CUSTOM_DESCRIPTORS')} jsproto=${envSet('ZENA_JS_PROTOTYPES')} dispatch=${getEnv('ZENA_DISPATCH') ?? ''}`;
 
   let globOpts = new GlobOptions();
   globOpts.cwd = stdlibDir();
