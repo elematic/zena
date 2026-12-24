@@ -390,6 +390,63 @@ function lowerLogical(cx: LoweringContext, bin: BinaryExpression) {
   return result;
 }
 
+/**
+ * Reference identity (`===` / `!==`), shared by direct IR lowering and
+ * Open ZIR specialization. Unwraps fat pointers (interfaces and adapted
+ * records) before `ref.eq`, handles `anyref` operands that may hold
+ * interface fat pointers, and falls back to scalar equality for primitives.
+ */
+export function lowerIdentityEq(
+  cx: LoweringContext,
+  leftIn: i32,
+  lb: Type | null,
+  rightIn: i32,
+  rb: Type | null,
+  negate: boolean,
+): i32 {
+  var left = leftIn;
+  var right = rightIn;
+  if (lb != null) {
+    left = cx.unwrapFatPointer(lb, left);
+  }
+  if (rb != null) {
+    right = cx.unwrapFatPointer(rb, right);
+  }
+  let lt = cx.valueTypeOf(left);
+  let rt = cx.valueTypeOf(right);
+  if (!isRefValType(lt) || !isRefValType(rt)) {
+    if (isRefValType(lt) || isRefValType(rt) || !valTypeEquals(lt, rt)) {
+      bail(cx, 'identity compare on non-refs');
+    }
+    let eqOp = mapBinaryOp(cx, '==', lt, false);
+    let sameScalar = cx.b.binary(eqOp, new ValTypeI32(), left, right);
+    if (negate) {
+      return cx.b.emit(IrOp.i32_eqz, new ValTypeI32(), sameScalar, -1);
+    }
+    return sameScalar;
+  }
+  let eqVt = new ValTypeEqRef() as ValType;
+  if (lt is ValTypeAnyRef) {
+    left = cx.b.emit(IrOp.ref_cast, eqVt, left, cx.b.internType(eqVt));
+  }
+  if (rt is ValTypeAnyRef) {
+    right = cx.b.emit(IrOp.ref_cast, eqVt, right, cx.b.internType(eqVt));
+  }
+  let leftOpen = lb != null &&
+      holdsAnyInterfaceValue(unwrapExtensionType(cx.wasm, lb));
+  let rightOpen = rb != null &&
+      holdsAnyInterfaceValue(unwrapExtensionType(cx.wasm, rb));
+  let same = if (leftOpen || rightOpen) {
+    cx.identityThroughFatPointers(left, leftOpen, right, rightOpen)
+  } else {
+    cx.b.binary(IrOp.ref_eq, new ValTypeI32(), left, right)
+  };
+  if (negate) {
+    return cx.b.emit(IrOp.i32_eqz, new ValTypeI32(), same, -1);
+  }
+  return same;
+}
+
 export function lowerBinary(cx: LoweringContext, bin: BinaryExpression): i32 {
   if (bin.operator == "&&" || bin.operator == "||") {
     return lowerLogical(cx, bin);
@@ -440,61 +497,13 @@ export function lowerBinary(cx: LoweringContext, bin: BinaryExpression): i32 {
   }
   // Reference identity: === / !== between eq-typed references.
   if (bin.operator == "===" || bin.operator == "!==") {
-    var left = lowerExpr(cx, bin.left, null);
-    var right = lowerExpr(cx, bin.right, null);
-    // Fat-pointer identity is the INSTANCE's, not the pointer's: an
-    // adapted record view or a re-packed interface value IS the same
-    // object (the bootstrap compiler unwraps both the same way).
-    let lb = substitutedBaseType(cx, bin.left);
-    if (lb != null) {
-      left = cx.unwrapFatPointer(lb, left);
-    }
-    let rb = substitutedBaseType(cx, bin.right);
-    if (rb != null) {
-      right = cx.unwrapFatPointer(rb, right);
-    }
-    let lt = cx.valueTypeOf(left);
-    let rt = cx.valueTypeOf(right);
-    if (!isRefValType(lt) || !isRefValType(rt)) {
-      // Scalar identity is plain numeric equality (streaming emits
-      // the same eq instruction for == and ===).
-      if (isRefValType(lt) || isRefValType(rt) || !valTypeEquals(lt, rt)) {
-        bail(cx, 'identity compare on non-refs');
-      }
-      let eqOp = mapBinaryOp(cx, '==', lt, false);
-      let sameScalar = cx.b.binary(eqOp, new ValTypeI32(), left, right);
-      if (bin.operator == "!==") {
-        return cx.b.emit(IrOp.i32_eqz, new ValTypeI32(), sameScalar, -1);
-      }
-      return sameScalar;
-    }
-    // `ref.eq` takes `eqref` operands, and a value held as `anyref` is
-    // not typed as one. Everything a Zena `anyref` holds can be
-    // compared, so the cast passes, as it does for `==` on erased
-    // operands (lowerErasedEq).
-    let eqVt = new ValTypeEqRef() as ValType;
-    if (lt is ValTypeAnyRef) {
-      left = cx.b.emit(IrOp.ref_cast, eqVt, left, cx.b.internType(eqVt));
-    }
-    if (rt is ValTypeAnyRef) {
-      right = cx.b.emit(IrOp.ref_cast, eqVt, right, cx.b.internType(eqVt));
-    }
-    // An `anyref` operand may hold a value of an interface type, which
-    // is a fat pointer too, of an interface the operand's type does not
-    // name. That one is unwrapped where the program runs.
-    let leftOpen = lb != null &&
-        holdsAnyInterfaceValue(unwrapExtensionType(cx.wasm, lb));
-    let rightOpen = rb != null &&
-        holdsAnyInterfaceValue(unwrapExtensionType(cx.wasm, rb));
-    let same = if (leftOpen || rightOpen) {
-      cx.identityThroughFatPointers(left, leftOpen, right, rightOpen)
-    } else {
-      cx.b.binary(IrOp.ref_eq, new ValTypeI32(), left, right)
-    };
-    if (bin.operator == "!==") {
-      return cx.b.emit(IrOp.i32_eqz, new ValTypeI32(), same, -1);
-    }
-    return same;
+    let left = lowerExpr(cx, bin.left, null);
+    let right = lowerExpr(cx, bin.right, null);
+    return lowerIdentityEq(
+      cx, left, substitutedBaseType(cx, bin.left),
+      right, substitutedBaseType(cx, bin.right),
+      bin.operator == "!==",
+    );
   }
   // Class operator members: `a + b` / `a == b` where the left
   // operand's class declares the operator resolve to a method call

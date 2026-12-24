@@ -177,8 +177,8 @@ export sealed class OpenRef {
     slotName: String,
     typeArgs: Array<Type> | null = null,
   )
-  /** Type-directed equality (`==` / `!=`) when either operand depends on type parameters. */
-  case OpenRefGenericEq(leftType: Type, rightType: Type, negated: boolean)
+  /** Type-directed equality (`==`/`!=`) or identity (`===`/`!==`). */
+  case OpenRefGenericEq(leftType: Type, rightType: Type, negated: boolean, isIdentity: boolean = false)
   /** Type-directed runtime type test (`is`) when source or target depends on type parameters. */
   case OpenRefGenericIs(sourceType: Type, targetType: Type)
   /** Type-directed conversion/cast (`as`) when source or target depends on type parameters. */
@@ -925,7 +925,9 @@ export function openRefName(r: OpenRef): String {
     case OpenRefStaticField {classType, fieldName}: `${classType.name}::${fieldName}`
     case OpenRefStaticMethod {classType, slotName}: `${classType.name}::${slotName}`
     case OpenRefArrayMethod {slotName}: `array.${slotName}`
-    case OpenRefGenericEq {negated}: if (negated) 'generic.ne' else 'generic.eq'
+    case OpenRefGenericEq {negated, isIdentity}:
+      if (isIdentity) (if (negated) 'generic.ref_ne' else 'generic.ref_eq')
+      else (if (negated) 'generic.ne' else 'generic.eq')
     case OpenRefGenericIs {targetType}: `generic.is(${typeToString(targetType)})`
     case OpenRefGenericAs {targetType}: `generic.as(${typeToString(targetType)})`
     case OpenRefCellNew {innerType}: `cell.new<${typeToString(innerType)}>`

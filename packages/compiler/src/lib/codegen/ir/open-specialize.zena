@@ -68,6 +68,7 @@ import {
   emitSlotsDrop,
 } from './control-flow.zena';
 import { exactClassTest, lowerTypedEq } from './equality.zena';
+import { lowerIdentityEq } from './operators.zena';
 import { emitGeneratorDispose } from './generators.zena';
 import { collectImmutableInvariants } from './invariant-analysis.zena';
 import { lowerIntrinsic } from './intrinsics.zena';
@@ -1390,6 +1391,9 @@ function emitConcreteInst(
       if (lLanes.length == 0 && rLanes.length == 0) {
         return b.constI32(if (ref.negated) 0 else 1, i32vt);
       }
+      if (ref.isIdentity) {
+        return lowerIdentityEq(cx, lLanes[0], baseType(lt), rLanes[0], baseType(rt), ref.negated);
+      }
       if (isConcreteInlineAfterSub(wasm, func, lt) || isConcreteInlineAfterSub(wasm, func, rt)) {
         let layoutT = if (isConcreteInlineAfterSub(wasm, func, lt)) lt else rt;
         return specializeInlineEq(
@@ -1714,12 +1718,17 @@ function emitConcreteInst(
       let parts = new Array<i32>(argc * 2 + 1);
       for (var i = 0; i < argc; i += 1) {
         parts.push(lowerStringLiteral(cx, new StringLiteral(ref.quasis[i], loc)));
-        let argVal = lookupVal(openBody.extra[av + 1 + i], valMap);
+        var argVal = lookupVal(openBody.extra[av + 1 + i], valMap);
         var argT = subType(wasm, func, ref.argTypes[i]);
         while (argT is ClassType && argT.isExtension && argT.onType != null) {
           argT = substituteTypeParamsInCodegen(
             wasm, getClassTypeParameters(argT), argT.typeArguments, argT.onType as Type,
           );
+        }
+        let argHasNull = argT is NullType ||
+            (argT is UnionType && argT.types.some((m) => m is NullType));
+        if (!argHasNull && cx.valueTypeOf(argVal) is ValTypeRefNull) {
+          argVal = cx.stripNonNull(argVal);
         }
         parts.push(convertValueToString(cx, argVal, argT, loc));
       }
@@ -2028,7 +2037,11 @@ function emitConcreteInst(
       };
       let fIdx = cs.fieldIndexByName(expectedName);
       if (fIdx < 0) {
-        throw new ZirUnsupported('open-specialize: closure context field mismatch');
+        var have = '';
+        for (let f in cs.fields) {
+          have = if (have == '') (f.name ?? '<unnamed>') else `${have},${f.name ?? '<unnamed>'}`;
+        }
+        throw new ZirUnsupported(`open-specialize: closure context field mismatch: want ${expectedName}, have [${have}] in ${cs.name}`);
       }
       let field = cs.fields[fIdx];
       var casted = -1;

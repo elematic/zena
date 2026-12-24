@@ -4774,14 +4774,15 @@ final class OpenFunctionLowerer {
     if (op == '??') {
       return this.#lowerNullishCoalesce(be, expected);
     }
-    // Null comparisons: `x == null`, `x != null`, `null == x`, `null != x`.
-    if (op == '==' || op == '!=') {
+    // Null comparisons: `x == null`, `x != null`, `x === null`, `x !== null`.
+    if (op == '==' || op == '!=' || op == '===' || op == '!==') {
       let leftNull = be.left is NullLiteral;
       let rightNull = be.right is NullLiteral;
+      let isEq = op == '==' || op == '===';
       if (leftNull && rightNull) {
         let bt = new BooleanType();
         return this.#recordValType(
-          this.b.constI32(if (op == '==') 1 else 0, this.#openTypeOf(bt)),
+          this.b.constI32(if (isEq) 1 else 0, this.#openTypeOf(bt)),
           bt,
         );
       }
@@ -4796,7 +4797,7 @@ final class OpenFunctionLowerer {
         let bt = new BooleanType();
         let bOpen = this.#openTypeOf(bt);
         let isN = this.#recordValType(this.b.refIsNull(v, bOpen), bt);
-        if (op == '!=') {
+        if (!isEq) {
           return this.#recordValType(this.b.unary(IrOp.i32_eqz, bOpen, isN), bt);
         }
         return isN;
@@ -4812,6 +4813,20 @@ final class OpenFunctionLowerer {
       return -1;
     }
     let rt = this.#exprSemType(be.right, right);
+    if (op == '===' || op == '!==') {
+      let bt = new BooleanType();
+      if (isVoidOrNeverType(lt) && isVoidOrNeverType(rt)) {
+        return this.#recordValType(
+          this.b.constI32(if (op == '===') 1 else 0, this.#openTypeOf(bt)),
+          bt,
+        );
+      }
+      let eqRef = this.b.addRef(new OpenRefGenericEq(lt, rt, op == '!==', true));
+      return this.#recordValType(
+        this.b.callFunc(eqRef, twoArgs(left, right), this.#openTypeOf(bt)),
+        bt,
+      );
+    }
     if (op == '==' || op == '!=') {
       if (isInlineValueType(lt) || isInlineValueType(rt)) {
         let layoutT = if (isInlineValueType(lt)) lt else rt;
@@ -7682,11 +7697,7 @@ final class OpenFunctionLowerer {
       let v = this.#lowerExpr(e, null);
       if (!this.reachable) { return -1; }
       let rawT = this.model.getNodeType(e as Node);
-      let semT = if (rawT != null && baseType(rawT) is EnumType) {
-        baseType(rawT)
-      } else {
-        this.#exprSemType(e, v)
-      };
+      let semT = rawT ?? this.#exprSemType(e, v);
       argVals.push(v);
       argTypes.push(semT);
     }
