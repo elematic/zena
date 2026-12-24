@@ -1,14 +1,16 @@
 // @mode: check
-// @skip: whether the order of a union's members is part of its type is not decided (#1942)
 
-// A union's members can be written in any order. A value of
-// `Start | Stop` is a value of `Stop | Start`, which the checker
-// accepts in `first`. It reports an error for `held` and for `tuples`:
-// as a type argument, the two unions are different types.
+// The order a union's members are written in is not part of the type
+// (#1942). A value of `Start | Stop` is a value of `Stop | Start`, and
+// a `Holder<Start | Stop>` is a `Holder<Stop | Start>`: as a type
+// argument, the two unions are one type. A union with another member is
+// another type.
 
 final class Start {}
 
 final class Stop {}
+
+final class Pause {}
 
 final class Holder<T> {
   item: T;
@@ -23,8 +25,31 @@ function held(holder: Holder<Start | Stop>): Holder<Stop | Start> {
   return holder;
 }
 
+function nullable(holder: Holder<Start | null>): Holder<null | Start> {
+  return holder;
+}
+
+function three(holder: Holder<Start | Stop | Pause>): Holder<Pause | Start | Stop> {
+  return holder;
+}
+
 function tuples(holder: Holder<(0, i32) | (1, String)>): Holder<(1, String) | (0, i32)> {
   return holder;
+}
+
+function results(make: () => inline (true, i32) | (false, String)): () => inline (false, String) | (true, i32) {
+  return make;
+}
+
+function other(holder: Holder<Start | Stop>): Holder<Stop | Pause> {
+  return holder; // @error: Type mismatch: cannot return 'Holder<Start | Stop>' from function expecting 'Holder<Stop | Pause>'.
+}
+
+// `Holder<Stop | Start>` is the type that `held` first wrote as
+// `Holder<Start | Stop>`, and a message prints it as it was first
+// written.
+function fewer(holder: Holder<Start | Stop | Pause>): Holder<Stop | Start> {
+  return holder; // @error: Type mismatch: cannot return 'Holder<Start | Stop | Pause>' from function expecting 'Holder<Start | Stop>'.
 }
 
 export function main(): i32 {

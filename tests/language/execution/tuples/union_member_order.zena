@@ -1,0 +1,109 @@
+// @mode: run
+// @result: 0
+// A union's members can be written in any order (#1942). Each function
+// here takes a value under one spelling and hands it on under the
+// other: as a type argument, as the result of a function value, and as
+// an operand of `==`. Every value comes out of an array, and `main`
+// counts the ones that arrive changed.
+import { fixed } from 'zena:core';
+
+final class Start {
+  at: i32;
+  new(this.at);
+}
+
+final class Stop {
+  code: i32;
+  new(this.code);
+}
+
+final class Holder<T> {
+  item: T;
+  new(this.item);
+}
+
+type NumberFirst = (0, i32) | (1, String);
+type TextFirst = (1, String) | (0, i32);
+
+function swapClasses(holder: Holder<Start | Stop>): Holder<Stop | Start> {
+  return holder;
+}
+
+function swapTuples(holder: Holder<NumberFirst>): Holder<TextFirst> {
+  return holder;
+}
+
+function classWeight(item: Stop | Start): i32 {
+  return match (item) {
+    case Start {at}: at
+    case Stop {code}: code * 100
+  };
+}
+
+function tupleWeight(item: TextFirst): i32 {
+  return match (item) {
+    case (0, let n): n
+    case (1, let text): text.utf8.length * 100
+  };
+}
+
+let words = ['', 'a', 'ab', 'abc', 'abcd'];
+
+function inlineNumberFirst(n: i32): inline (0, i32) | (1, String) {
+  return if (n % 2 == 0) (0, n) else (1, words[n]);
+}
+
+function inlineTextFirst(n: i32): inline (1, String) | (0, i32) {
+  return if (n % 2 == 0) (0, n) else (1, words[n]);
+}
+
+function inlineWeight(make: (n: i32) => inline (1, String) | (0, i32), n: i32): i32 {
+  return match (make(n)) {
+    case (0, let value): value
+    case (1, let text): text.utf8.length * 100
+  };
+}
+
+export function main(): i32 {
+  var wrong = 0;
+
+  let classes = fixed<Start | Stop>([new Start(3), new Stop(4), new Start(5)]);
+  let classWeights = fixed<i32>([3, 400, 5]);
+  var i = 0;
+  for (let item in classes) {
+    let held = swapClasses(new Holder<Start | Stop>(item));
+    if (classWeight(held.item) != classWeights[i]) {
+      wrong += 1;
+    }
+    i += 1;
+  }
+
+  let tuples = fixed<NumberFirst>([(0, 7), (1, 'ab'), (0, 9)]);
+  let others = fixed<TextFirst>([(0, 7), (1, 'ab'), (0, 8)]);
+  let tupleWeights = fixed<i32>([7, 200, 9]);
+  let equal = fixed<boolean>([true, true, false]);
+  i = 0;
+  for (let item in tuples) {
+    let held = swapTuples(new Holder<NumberFirst>(item));
+    if (tupleWeight(held.item) != tupleWeights[i]) {
+      wrong += 1;
+    }
+    if ((item == others[i]) != equal[i]) {
+      wrong += 1;
+    }
+    i += 1;
+  }
+
+  let makers = fixed<(n: i32) => inline (0, i32) | (1, String)>([inlineNumberFirst, inlineTextFirst]);
+  let inlineWeights = fixed<i32>([2, 300, 4]);
+  for (let make in makers) {
+    i = 0;
+    for (let n in 2..5) {
+      if (inlineWeight(make, n) != inlineWeights[i]) {
+        wrong += 1;
+      }
+      i += 1;
+    }
+  }
+  return wrong;
+}

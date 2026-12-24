@@ -106,6 +106,13 @@ parameter it overrides.
 An inline tuple parameter is its `InlineLayout` slots, as wasm
 parameters, the same slots an inline result of that type returns.
 
+The slots of a union do not depend on the order its tuples are written
+in. `inline (0, i32) | (1, String)` and `inline (1, String) | (0, i32)`
+are one type, and a function value of one is called as a function value
+of the other, so both have the same wasm signature. `inlineLayoutOf`
+sorts the tuples by how each prints (`layoutMemberOrder`) before it
+gives them slots.
+
 - **Signatures:** `mapParamTypeToWasmParams` expands an inline parameter
   to its slots. Every parameter list goes through it.
 - **The body** binds the parameter's symbol to the `MultiValues` of its
