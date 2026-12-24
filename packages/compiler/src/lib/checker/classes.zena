@@ -4145,48 +4145,51 @@ export function checkMethodBody(
   }
 
   // Check body.
-  match (md.body as Node) {
-    case BlockStatement as block: {
-      ctx.enterOwnScope();
-      if (!isCtor) {
-        registerReceiverCandidate(ctx, md, classType, isDispose);
-        registerOwnParamCandidates(ctx, md.params, methodType.parameters);
+  let mb = md.body;
+  if (mb != null) {
+    match (mb) {
+      case BlockStatement as block: {
+        ctx.enterOwnScope();
+        if (!isCtor) {
+          registerReceiverCandidate(ctx, md, classType, isDispose);
+          registerOwnParamCandidates(ctx, md.params, methodType.parameters);
+        }
+        prescanPendingFunctions(ctx, block.body);
+        var j = 0;
+        while (j < block.body.length) {
+          ctx.beginOwnStatement();
+          checkStatement(ctx, block.body[j]);
+          ctx.endOwnStatement(j, block.body[j]);
+          j = j + 1;
+        }
+        ctx.exitOwnScope(block as Node);
       }
-      prescanPendingFunctions(ctx, block.body);
-      var j = 0;
-      while (j < block.body.length) {
-        ctx.beginOwnStatement();
-        checkStatement(ctx, block.body[j]);
-        ctx.endOwnStatement(j, block.body[j]);
-        j = j + 1;
+      case Expression as bodyExpr: {
+        ctx.enterOwnScope();
+        // Async expression bodies stay out: their lowering completes the
+        // frame's future directly, before the parameter regions exist.
+        if (!isCtor && ctx.asyncValueType == null) {
+          registerReceiverCandidate(ctx, md, classType, isDispose);
+          registerOwnParamCandidates(ctx, md.params, methodType.parameters);
+        }
+        let bodyType = checkExpression(ctx, bodyExpr, effectiveReturnType);
+        if (!isAssignableTo(ctx, bodyType, effectiveReturnType)) {
+          ctx.error(
+            "Type mismatch: method body returns '" + typeToString(bodyType) +
+            "' but expects '" + typeToString(effectiveReturnType) + "'.",
+            DiagnosticCode.TypeMismatch,
+            md.loc
+          );
+        } else {
+          // The body's value is the return, adapted to the declared type
+          // the way a `return` statement's argument is.
+          checkAndRegisterInterfaceAdaptation(ctx, bodyExpr, bodyType,
+              effectiveReturnType);
+        }
+        ctx.exitOwnScope(bodyExpr as Node);
       }
-      ctx.exitOwnScope(block as Node);
+      case _: {}
     }
-    case Expression as bodyExpr: {
-      ctx.enterOwnScope();
-      // Async expression bodies stay out: their lowering completes the
-      // frame's future directly, before the parameter regions exist.
-      if (!isCtor && ctx.asyncValueType == null) {
-        registerReceiverCandidate(ctx, md, classType, isDispose);
-        registerOwnParamCandidates(ctx, md.params, methodType.parameters);
-      }
-      let bodyType = checkExpression(ctx, bodyExpr, effectiveReturnType);
-      if (!isAssignableTo(ctx, bodyType, effectiveReturnType)) {
-        ctx.error(
-          "Type mismatch: method body returns '" + typeToString(bodyType) +
-          "' but expects '" + typeToString(effectiveReturnType) + "'.",
-          DiagnosticCode.TypeMismatch,
-          md.loc
-        );
-      } else {
-        // The body's value is the return, adapted to the declared type
-        // the way a `return` statement's argument is.
-        checkAndRegisterInterfaceAdaptation(ctx, bodyExpr, bodyType,
-            effectiveReturnType);
-      }
-      ctx.exitOwnScope(bodyExpr as Node);
-    }
-    case _: {}
   }
 
   // Decide field move-outs while the body's flow state is still live;

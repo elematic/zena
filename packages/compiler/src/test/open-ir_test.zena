@@ -1617,4 +1617,82 @@ export function checkAll(flag: boolean): i32 {
     let wat = await compileWithOpenLower(source, 1, true);
     isTrue(wat.length > 0);
   });
+
+  test('open-lower covers map literals, pipelines, tagged templates, class destructuring, and union pair tests', async (ctx) => {
+    let source = `
+import { HashMap, Map } from 'zena:collections';
+import { Array, TemplateStringsArray, fixed } from 'zena:core';
+
+symbol secret;
+
+interface Marker {
+  score: i32;
+}
+
+final class Item implements Marker {
+  score: i32;
+  var label: String | null = null;
+  var [secret]: i32;
+  new(this.score, s: i32) {
+    this.[secret] = s;
+  }
+  readSecret(): i32 { return this.[secret]; }
+}
+
+function tagJoin(strings: TemplateStringsArray, values: FixedArray<anyref>): String {
+  var out = strings[0];
+  var i = 0;
+  while (i < values.length) {
+    let v = values[i];
+    if (v is String) {
+      out += v as String;
+    }
+    out += strings[i + 1];
+    i += 1;
+  }
+  return out;
+}
+
+function sumLengths<A extends Array<String>>(parts: A): i32 {
+  var total = 0;
+  var i = 0;
+  while (i < parts.length) {
+    total += parts[i].length;
+    i += 1;
+  }
+  return total;
+}
+
+function addOne(x: i32): i32 { return x + 1; }
+
+export function exercise(flag: boolean): i32 {
+  let m = {'a' => 1, 'b' => 2};
+  let m2 = new Map<String, i32>();
+  m2['x'] = 10;
+  m2['x'] += 5;
+
+  let item = new Item(7, 3);
+  let {score} = item;
+  let lbl = (item.label ??= 'ok');
+
+  let piped = score |> addOne($) |> ($ * 2);
+  let rendered = tagJoin\`[\${lbl}]\`;
+
+  let u: Marker | String = if (flag) (item as Marker) else 'hi';
+  let matched = match (u) {
+    case Item {score as s}: s
+    case _: 0
+  };
+  let tested = if (u is Item) (u as Item).score else 0;
+
+  let big = -42n;
+  let parts = fixed(['ab', 'cde']);
+
+  return m['a'] + m2['x'] + item.readSecret() + piped + rendered.length +
+      matched + tested + (if (big < 0n) 1 else 0) + sumLengths(parts);
+}
+`;
+    let wat = await compileWithOpenLower(source, 1, true);
+    isTrue(wat.length > 0);
+  });
 });

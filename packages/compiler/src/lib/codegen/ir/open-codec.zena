@@ -40,13 +40,14 @@ import {
   OpenRefInlineIs, OpenRefInlinePresent, OpenRefInlineRecordNew,
   OpenRefInlineTupleNew, OpenRefInlineUnbox, OpenRefInterfaceMethod,
   OpenRefInterfaceNew, OpenRefIterElem, OpenRefIterInit, OpenRefIterNext,
-  OpenRefMarkDropped, OpenRefMember, OpenRefMethod, OpenRefNew,
+  OpenRefIterPendingFuture, OpenRefMarkDropped, OpenRefMember, OpenRefMethod,
+  OpenRefNew, OpenRefPendingIsSome, OpenRefPendingUnwrap, OpenRefBigIntLit,
   OpenRefRecordField, OpenRefRecordNew, OpenRefScopedFieldReplace,
   OpenRefShieldEnter, OpenRefShieldExit, OpenRefStaticField,
   OpenRefStaticFuncValue, OpenRefStaticMethod, OpenRefStringLit,
   OpenRefSuperMember, OpenRefSuperMethod, OpenRefTag, OpenRefTemplateCheck,
   OpenRefTemplateLit, OpenRefTupleGet, OpenRefTupleNew, OpenRefType,
-  OpenRefTypeTest, OpenRefUnionCall, OpenSemantic, OpenShieldScope, OpenTagKind,
+  OpenRefTypeTest, OpenRefUnionCall, OpenRefUnwrapUnionPair, OpenSemantic, OpenShieldScope, OpenTagKind,
   OpenType, OpenVoid,
 } from './open-ir.zena';
 
@@ -230,6 +231,11 @@ let REF_STRING_LIT = 61;
 let REF_TAG = 62;
 let REF_EXC_PAYLOAD = 63;
 let REF_CONTRACT_FAIL = 64;
+let REF_ITER_PENDING_FUTURE = 65;
+let REF_PENDING_IS_SOME = 66;
+let REF_PENDING_UNWRAP = 67;
+let REF_BIGINT_LIT = 68;
+let REF_UNWRAP_UNION_PAIR = 69;
 
 final class BinaryWriter {
   buf = new ByteBuffer();
@@ -649,9 +655,41 @@ function encodeOpenRef(w: BinaryWriter, ref: OpenRef, pool: OpenZirTypePool): bo
       w.optTypeList(argTypes, pool);
       return true;
     }
-    case OpenRefIterInit {sourceType}: {
+    case OpenRefIterInit {sourceType, isAwait}: {
       w.u8(REF_ITER_INIT);
       w.semType(sourceType, pool);
+      w.bool(isAwait);
+      return true;
+    }
+    case OpenRefIterPendingFuture {futureType}: {
+      w.u8(REF_ITER_PENDING_FUTURE);
+      w.semType(futureType, pool);
+      return true;
+    }
+    case OpenRefPendingIsSome {futureType}: {
+      w.u8(REF_PENDING_IS_SOME);
+      w.semType(futureType, pool);
+      return true;
+    }
+    case OpenRefPendingUnwrap {futureType, elemType}: {
+      w.u8(REF_PENDING_UNWRAP);
+      w.semType(futureType, pool);
+      w.semType(elemType, pool);
+      return true;
+    }
+    case OpenRefBigIntLit {raw, negative}: {
+      w.u8(REF_BIGINT_LIT);
+      w.str(raw);
+      w.bool(negative);
+      return true;
+    }
+    case OpenRefUnwrapUnionPair {sourceType, targetClasses}: {
+      w.u8(REF_UNWRAP_UNION_PAIR);
+      w.semType(sourceType, pool);
+      w.i32(targetClasses.length);
+      for (let ct in targetClasses) {
+        w.semType(ct as Type, pool);
+      }
       return true;
     }
     case OpenRefIterNext {sourceType, elemType}: {
@@ -1003,7 +1041,22 @@ function decodeOpenRef(r: BinaryReader, pool: OpenZirTypePool): OpenRef | null {
     let argTypes = r.optTypeList(pool) ?? new Array<Type>();
     return new OpenRefTemplateLit(quasis, argTypes);
   }
-  if (tag == REF_ITER_INIT) { return new OpenRefIterInit(r.semType(pool)); }
+  if (tag == REF_ITER_INIT) { return new OpenRefIterInit(r.semType(pool), r.bool()); }
+  if (tag == REF_ITER_PENDING_FUTURE) { return new OpenRefIterPendingFuture(r.semType(pool)); }
+  if (tag == REF_PENDING_IS_SOME) { return new OpenRefPendingIsSome(r.semType(pool)); }
+  if (tag == REF_PENDING_UNWRAP) { return new OpenRefPendingUnwrap(r.semType(pool), r.semType(pool)); }
+  if (tag == REF_BIGINT_LIT) { return new OpenRefBigIntLit(r.str(), r.bool()); }
+  if (tag == REF_UNWRAP_UNION_PAIR) {
+    let srcT = r.semType(pool);
+    let n = r.i32();
+    let targets = new Array<ClassType>(n);
+    for (var i = 0; i < n; i += 1) {
+      let ct = r.semType(pool);
+      if (!(ct is ClassType)) { return null; }
+      targets.push(ct);
+    }
+    return new OpenRefUnwrapUnionPair(srcT, targets);
+  }
   if (tag == REF_ITER_NEXT) { return new OpenRefIterNext(r.semType(pool), r.semType(pool)); }
   if (tag == REF_ITER_ELEM) { return new OpenRefIterElem(r.semType(pool)); }
   if (tag == REF_NEW) {

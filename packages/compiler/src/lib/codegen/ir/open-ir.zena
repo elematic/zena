@@ -9,8 +9,8 @@
 import { HashMap } from 'zena:collections';
 import { StringBuilder, f64ToString, i32ToString, i64ToString, growable } from 'zena:core';
 import {
-  AsExpression, CallExpression, ContractClause, Expression, FunctionExpression,
-  Node, NodeId, Parameter,
+  AsExpression, CallExpression, ContractClause, DecoratedExpression, Expression,
+  FunctionExpression, Node, NodeId, Parameter, TaggedTemplateExpression,
 } from '../../ast.zena';
 import {
   BooleanTupleAdaptation, BoxAdaptation, FunctionAdaptation, RecordAdaptation,
@@ -150,12 +150,24 @@ export sealed class OpenRef {
   case OpenRefInlineIs(sourceType: Type, testType: Type)
   /** Template literal join over quasis and lowered interpolation values. */
   case OpenRefTemplateLit(quasis: Array<String>, argTypes: Array<Type>)
-  /** Synchronous `for-in` iterator acquisition (`:iterator` or `Iterator` pack). */
-  case OpenRefIterInit(sourceType: Type)
-  /** Synchronous `for-in` iterator step (`iter.next()` returning `(ok, elem)` via `mv_get`). */
+  /** `for-in` / `for-await` iterator acquisition (`:iterator` / `:asyncIterator` or interface pack). */
+  case OpenRefIterInit(sourceType: Type, isAwait: boolean = false)
+  /** `for-in` / `for-await` iterator step (`iter.next()` returning step lanes via `mv_get`). */
   case OpenRefIterNext(sourceType: Type, elemType: Type)
   /** Narrows/conforms the iterator step element inside the loop body after `ok` is confirmed. */
   case OpenRefIterElem(elemType: Type)
+  /** Extracts the trailing `Future<Option<T>>` lane from a Pending `AsyncStep`. */
+  case OpenRefIterPendingFuture(futureType: Type)
+  /** Tests whether a settled `for-await` `Option<T>` value is the `Some` arm. */
+  case OpenRefPendingIsSome(futureType: Type)
+  /** Extracts the element payload (single or inline lanes) from a settled `for-await` `Some` value. */
+  case OpenRefPendingUnwrap(futureType: Type, elemType: Type)
+  /** Lazily cached `BigInt` literal (`42n` / `-42n`). */
+  case OpenRefBigIntLit(raw: String, negative: boolean)
+  /** Lazily cached `TemplateStringsArray` for a tagged template literal. */
+  case OpenRefTaggedTemplateTsa(expr: TaggedTemplateExpression)
+  /** Lazily cached UI template global for a decorated UI expression. */
+  case OpenRefUiTemplateGlobal(expr: DecoratedExpression)
   /** Class constructor allocation (`new Foo(...)` / `new Foo.named(...)`). */
   case OpenRefNew(classType: ClassType, ctorName: String)
   /** Interface constructor factory call (`new I<T>.name(...)`). */
@@ -289,6 +301,8 @@ export sealed class OpenRef {
     fieldNames: Array<String>,
     superArgCount: i32,
   )
+  /** Unwraps a union value that may hold a fat-pointer pair before class pattern tests. */
+  case OpenRefUnwrapUnionPair(sourceType: Type, targetClasses: Array<ClassType>)
   /** Symbolic type payload (for `array_new`, `array_new_fixed`, etc.). */
   case OpenRefType(target: OpenType)
   /** String literal payload. */
@@ -917,9 +931,16 @@ export function openRefName(r: OpenRef): String {
     case OpenRefInlineEq {negated}: if (negated) 'inline.ne' else 'inline.eq'
     case OpenRefInlineIs {testType}: `inline.is(${typeToString(testType)})`
     case OpenRefTemplateLit {quasis}: `template(${i32ToString(quasis.length)} quasis)`
-    case OpenRefIterInit {sourceType}: `iter.init(${typeToString(sourceType)})`
+    case OpenRefIterInit {sourceType, isAwait}:
+      `${if (isAwait) 'iter.async_init(' else 'iter.init('}${typeToString(sourceType)})`
     case OpenRefIterNext {elemType}: `iter.next(${typeToString(elemType)})`
     case OpenRefIterElem {elemType}: `iter.elem(${typeToString(elemType)})`
+    case OpenRefIterPendingFuture {futureType}: `iter.pending_future(${typeToString(futureType)})`
+    case OpenRefPendingIsSome {futureType}: `iter.pending_is_some(${typeToString(futureType)})`
+    case OpenRefPendingUnwrap {elemType}: `iter.pending_unwrap(${typeToString(elemType)})`
+    case OpenRefBigIntLit {raw, negative}: `bigint(${if (negative) '-' else ''}${raw})`
+    case OpenRefTaggedTemplateTsa: 'tagged_template.tsa'
+    case OpenRefUiTemplateGlobal: 'ui_template.global'
     case OpenRefNew {classType, ctorName}: `new ${classType.name}.${ctorName}`
     case OpenRefInterfaceNew {interfaceType, ctorName}: `new ${interfaceType.name}.${ctorName}`
     case OpenRefStaticField {classType, fieldName}: `${classType.name}::${fieldName}`
@@ -967,6 +988,7 @@ export function openRefName(r: OpenRef): String {
       `super(${superClass.name}).${key}` + (if (isWrite) '=' else '')
     case OpenRefCtorAlloc {classType}: `ctor.alloc(${classType.name})`
     case OpenRefCtorInitRet {classType}: `ctor.init_ret(${classType.name})`
+    case OpenRefUnwrapUnionPair {sourceType}: `unwrap.union_pair(${typeToString(sourceType)})`
     case OpenRefType {target}: openTypeName(target)
     case OpenRefStringLit {value}: `"${value}"`
     case OpenRefTag {kind}: if (kind == OpenTagKind.Exception) 'tag#exception' else 'tag#cancel'
