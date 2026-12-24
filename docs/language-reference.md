@@ -4807,7 +4807,7 @@ class Animal {
 class Zoo<T extends Animal> {
   animals: array<T>;
 
-  new(this.animals);
+  new() : animals = [];
 }
 ```
 
