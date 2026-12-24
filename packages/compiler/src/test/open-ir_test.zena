@@ -1572,4 +1572,49 @@ export function sumScaled(n: i32, scale: f64): f64 {
     badBuf.writeU32(0);
     isTrue(decodeOpenBody(badBuf.toByteArray(), pool) == null);
   });
+
+  test('lowers interface identity, template-union interpolation, and closures calling default-arg methods', async () => {
+    let source = `
+interface Tag {
+  label(): String;
+}
+
+final class Badge implements Tag {
+  name: String;
+  new(this.name);
+  label(): String { return this.name; }
+}
+
+final class Sink {
+  var total: i32 = 0;
+  writeLen(s: String, count: i32 = s.length): i32 {
+    this.total += count;
+    return this.total;
+  }
+}
+
+export function checkAll(flag: boolean): i32 {
+  let b1 = new Badge('a');
+  let b2 = new Badge('a');
+  let t1: Tag = b1;
+  let t2: Tag = b1;
+  let t3: Tag = b2;
+  let same = if (t1 === t2 && t1 !== t3) 1 else 0;
+
+  let a = \`\${b1.name}/one\`;
+  let b = \`\${b1.name}/two\`;
+  let chosen = if (flag) a else if (!flag) b else null;
+  var msgLen = 0;
+  if (chosen != null) {
+    msgLen = \`picked:\${chosen}\`.length;
+  }
+
+  let sink = new Sink();
+  let run = () => sink.writeLen('hello');
+  return same * 100 + msgLen + run();
+}
+`;
+    let wat = await compileWithOpenLower(source, 1, true);
+    isTrue(wat.length > 0);
+  });
 });

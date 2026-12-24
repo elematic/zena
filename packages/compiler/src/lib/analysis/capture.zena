@@ -1,10 +1,10 @@
 import { Set } from 'zena:collections';
 import {
-  Node, Identifier, ThisExpression, AssignmentExpression, FunctionExpression, Parameter, VariableDeclaration, IdentifierPattern, Module, ClassDeclaration, InterfaceDeclaration, EnumDeclaration, MixinDeclaration, MethodDefinition, BlockStatement, WhileStatement, ForStatement, ForInStatement,
+  Node, Identifier, ThisExpression, AssignmentExpression, FunctionExpression, Parameter, VariableDeclaration, IdentifierPattern, Module, ClassDeclaration, InterfaceDeclaration, EnumDeclaration, MixinDeclaration, MethodDefinition, BlockStatement, WhileStatement, ForStatement, ForInStatement, CallExpression, NewExpression, SuperInitializer,
 } from '../ast.zena';
 import { SemanticModel } from '../semantic-model.zena';
 import { Symbol, SymbolId } from '../scope/symbol.zena';
-import { walkEnter } from '../visitor.zena';
+import { walk, walkEnter } from '../visitor.zena';
 
 export class CaptureInfo {
   captures = new Array<Symbol>();
@@ -228,9 +228,54 @@ export function analyzeCaptures(func: FunctionExpression, model: SemanticModel):
 
   // Collect the referenced variables that are declared outside, from
   // the body and from the conditions of the function's contract
-  // clauses, which run in its frame too.
-  let visit = (n: Node) => {
+  // clauses, which run in its frame too. Spliced default arguments on
+  // call / `new` / `super` nodes belong to the callee's declaration
+  // scope (they can reference the callee's earlier parameters or its
+  // `this`) and are skipped so they never masquerade as caller captures.
+  let noop = (_: Node) => {};
+  let visit = (n: Node): boolean => {
     match (n) {
+      case CallExpression as ce: {
+        let orig = model.getOriginalArgCount(n);
+        if (orig >= 0 && orig < ce.args.length) {
+          walk(ce.callee, visit, noop);
+          for (var i = 0; i < orig; i += 1) {
+            walk(ce.args[i], visit, noop);
+          }
+          let targs = ce.typeArguments;
+          if (targs != null) {
+            for (let t in targs) { walk(t, visit, noop); }
+          }
+          return false;
+        }
+      }
+      case NewExpression as ne: {
+        let orig = model.getOriginalArgCount(n);
+        if (orig >= 0 && orig < ne.args.length) {
+          walk(ne.callee, visit, noop);
+          let targs = ne.typeArguments;
+          if (targs != null) {
+            for (let t in targs) { walk(t, visit, noop); }
+          }
+          let cname = ne.constructorName;
+          if (cname != null) { walk(cname, visit, noop); }
+          for (var i = 0; i < orig; i += 1) {
+            walk(ne.args[i], visit, noop);
+          }
+          return false;
+        }
+      }
+      case SuperInitializer as si: {
+        let orig = model.getOriginalArgCount(n);
+        if (orig >= 0 && orig < si.args.length) {
+          let cname = si.constructorName;
+          if (cname != null) { walk(cname, visit, noop); }
+          for (var i = 0; i < orig; i += 1) {
+            walk(si.args[i], visit, noop);
+          }
+          return false;
+        }
+      }
       case Identifier as ident: {
         let sym = model.resolve(ident);
         if (sym != null && isLocalSymbol(sym, model)) {
@@ -265,12 +310,13 @@ export function analyzeCaptures(func: FunctionExpression, model: SemanticModel):
       }
       case _: {}
     }
+    return true;
   };
-  walkEnter(func.body, visit);
+  walk(func.body, visit, noop);
   let {contracts} = func;
   if (contracts != null) {
     for (let clause in contracts) {
-      walkEnter(clause, visit);
+      walk(clause, visit, noop);
     }
   }
 
