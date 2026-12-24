@@ -8,16 +8,11 @@ import { Sendable } from 'zena:worker';
 
 function send<T extends Sendable>(value: T): void {}
 
-final class Scope {
-  var parent: Scope | null = null;
-  names: HashMap<String, Name> = new HashMap<String, Name>();
-}
+// Case classes, which are Sendable by their fields: the compiler reads
+// the fields of each, and so comes back to the class it started from.
+class Scope(parent: Scope | null, names: HashMap<String, Name>)
 
-final class Name {
-  text: String;
-  var scope: Scope | null;
-  new(this.text, this.scope);
-}
+class Name(text: String, scope: Scope | null)
 
 class Holder<T> {
   held: T;
@@ -26,25 +21,20 @@ class Holder<T> {
   when (T extends Sendable) implements Sendable {}
 }
 
-final class Link {
-  var next: Holder<Link> | null = null;
-}
+class Link(next: Holder<Link> | null)
 
 // The same shapes with a function on the way.
-final class Watched {
-  listeners: HashMap<String, Listener> = new HashMap<String, Listener>();
-}
+class Watched(listeners: HashMap<String, Listener>)
 
-final class Listener {
-  var owner: Watched | null = null;
-  action: () => void;
-  new(this.action);
-}
+class Listener(owner: Watched | null, action: () => void)
 
-final class Task {
-  var next: Holder<Task> | null = null;
-  run: () => void;
-  new(this.run);
+class Task(next: Holder<Task> | null, run: () => void)
+
+// A class that declares it is checked where it is declared, and a
+// class that is reached through it is not read again.
+final class Folder implements Sendable {
+  var parent: Folder | null = null;
+  children: HashMap<String, Folder> = new HashMap<String, Folder>();
 }
 
 function accepted(
@@ -53,12 +43,14 @@ function accepted(
   names: HashMap<String, Name>,
   link: Link,
   holder: Holder<Link>,
+  folder: Folder,
 ): void {
   send(scope);
   send(name);
   send(names);
   send(link);
   send(holder);
+  send(folder);
 }
 
 function rejected(
@@ -67,8 +59,8 @@ function rejected(
   task: Task,
   holder: Holder<Task>,
 ): void {
-  send(watched); // @error: does not satisfy constraint 'Sendable'
-  send(listeners); // @error: does not satisfy constraint 'Sendable'
-  send(task); // @error: does not satisfy constraint 'Sendable'
-  send(holder); // @error: does not satisfy constraint 'Sendable'
+  send(watched); // @error: field 'action' of 'Listener' cannot be sent: '() => void' is a function
+  send(listeners); // @error: field 'action' of 'Listener' cannot be sent: '() => void' is a function
+  send(task); // @error: field 'run' of 'Task' cannot be sent: '() => void' is a function
+  send(holder); // @error: field 'run' of 'Task' cannot be sent: '() => void' is a function
 }

@@ -7,21 +7,24 @@ function send<T extends Sendable>(value: T): void {}
 
 enum Color { Red, Green }
 
-final class Point {
-  x: f64;
-  y: f64;
-  new(this.x, this.y);
-}
-
+// A case class none of whose fields can be assigned declares nothing.
 class FileHash(path: String, digest: FixedArray<u8>)
 
+// Neither does a sealed class whose variants are Sendable.
 sealed class Shape {
   case Circle(radius: f64)
   case Square(side: f64)
 }
 
+// Any other class declares it, a `final` class too.
+final class Point implements Sendable {
+  x: f64;
+  y: f64;
+  new(this.x, this.y);
+}
+
 // A class reached through its own field.
-final class Link {
+final class Link implements Sendable {
   value: i32;
   var next: Link | null = null;
   new(this.value);
@@ -31,9 +34,11 @@ final class Pair<A, B> {
   first: A;
   second: B;
   new(this.first, this.second);
+
+  when (A extends Sendable, B extends Sendable) implements Sendable {}
 }
 
-final class Secret {
+final class Secret implements Sendable {
   #digits: GrowableArray<i32>;
   new(this.#digits);
 }
@@ -41,6 +46,24 @@ final class Secret {
 class Open {
   count: i32 = 0;
 }
+
+final class Plain {
+  x: f64;
+  y: f64;
+  new(this.x, this.y);
+}
+
+// A case class with a field that can be assigned is no value.
+class Counter(name: String, var count: i32)
+
+class Tally(name: String, var count: i32) implements Sendable
+
+// The field can be a superclass's.
+class Marked {
+  var mark: i32 = 0;
+}
+
+class Leaf(value: i32) extends Marked
 
 class Declared implements Sendable {
   count: i32 = 0;
@@ -58,15 +81,9 @@ interface Drawable extends Sendable {
   draw(): void;
 }
 
-final class Callback {
-  run: () => void;
-  new(this.run);
-}
+class Callback(run: () => void)
 
-final class Holder {
-  open: Open;
-  new(this.open);
-}
+class Holder(open: Open)
 
 sealed class Job {
   case Wait(seconds: i32)
@@ -81,6 +98,7 @@ function accepted(
   shape: Shape,
   link: Link,
   secret: Secret,
+  tally: Tally,
   declared: Declared,
   derived: Derived,
   drawable: Drawable,
@@ -102,6 +120,7 @@ function accepted(
   send(shape);
   send(link);
   send(secret);
+  send(tally);
   send(new Pair(1, 'a'));
   send(new Pair(point, [hash]));
   send(declared);
@@ -116,22 +135,30 @@ function accepted(
 
 function rejected(
   open: Open,
+  plain: Plain,
+  counter: Counter,
+  leaf: Leaf,
   named: Named,
   callback: Callback,
   holder: Holder,
   job: Job,
   opens: FixedArray<Open>,
+  plains: GrowableArray<Plain>,
 ): void {
-  send(open); // @error: class 'Open' can be extended, so it has to declare 'implements Sendable'
+  send(open); // @error: class 'Open' does not declare 'implements Sendable'
+  send(plain); // @error: class 'Plain' does not declare 'implements Sendable'
+  send(counter); // @error: case class 'Counter' has a field that can be assigned, 'count', so it has to declare 'implements Sendable'
+  send(leaf); // @error: case class 'Leaf' has a field that can be assigned, 'mark', so it has to declare 'implements Sendable'
   send(named); // @error: interface 'Named' does not extend 'Sendable'
   send(callback); // @error: field 'run' of 'Callback' cannot be sent: '() => void' is a function
-  send(holder); // @error: field 'open' of 'Holder' cannot be sent: class 'Open' can be extended
+  send(holder); // @error: field 'open' of 'Holder' cannot be sent: class 'Open' does not declare 'implements Sendable'
   send(job); // @error: its case 'Run' cannot be sent: field 'action' of 'Run' cannot be sent
-  send(opens); // @error: class 'Open' can be extended
+  send(opens); // @error: class 'Open' does not declare 'implements Sendable'
+  send(plains); // @error: 'GrowableArray<Plain>' is not one of them: class 'Plain' does not declare 'implements Sendable'
   send(() => {}); // @error: '() => void' is a function
-  send(new Pair(1, named)); // @error: field 'second' of 'Pair' cannot be sent: interface 'Named' does not extend 'Sendable'
-  send({count: 1, open: open}); // @error: its field 'open' cannot be sent: class 'Open' can be extended
-  send((1, open)); // @error: class 'Open' can be extended
+  send(new Pair(1, named)); // @error: 'Pair<i32, Named>' is not one of them: interface 'Named' does not extend 'Sendable'
+  send({count: 1, open: open}); // @error: its field 'open' cannot be sent: class 'Open' does not declare 'implements Sendable'
+  send((1, open)); // @error: class 'Open' does not declare 'implements Sendable'
 }
 
 // A type parameter is Sendable when its bound says so.

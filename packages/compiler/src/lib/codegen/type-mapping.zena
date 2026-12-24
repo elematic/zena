@@ -360,7 +360,9 @@ function concreteClassSatisfiesSendable(
   // `Error` and a class under it go by their fields though other
   // classes can extend them, as the checker has it (`classObstacle`).
   let sliced = !ct.isAbstract && isErrorClassInCodegen(ct);
-  if (!ct.isFinal && !ct.isSealed && !sliced) {
+  // Any other class declares it, but for a sealed class and a case
+  // class none of whose fields can be assigned.
+  if (!sliced && !ct.isSealed && (!ct.isCaseClass || storesAssignedField(ct))) {
     return false;
   }
   if (walked.has(guardKey)) {
@@ -396,6 +398,21 @@ function concreteClassSatisfiesSendable(
     }
   }
   return all;
+}
+
+/** Whether an object of `ct` stores a `var` field, its superclasses' included. */
+function storesAssignedField(ct: ClassType): boolean {
+  var level: ClassType | null = ct;
+  while (level != null) {
+    let current = level;
+    for (let {value} in current.members) {
+      if (value is FieldInfo && !value.isStatic && value.isMutable) {
+        return true;
+      }
+    }
+    level = current.superType;
+  }
+  return false;
 }
 
 /**

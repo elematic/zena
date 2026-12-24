@@ -1,0 +1,65 @@
+// @mode: run
+// @stdlib: true
+// @result: 10101
+
+// Which classes are Sendable without declaring it, as code generation
+// decides it for a `when (T extends Sendable)` block: a case class none
+// of whose fields can be assigned. Every other class declares it, a
+// `final` class too.
+
+import { Sendable } from 'zena:worker';
+
+interface Marked {
+  mark(): i32;
+}
+
+class Packet<T> {
+  value: T;
+  new(this.value);
+
+  when (T extends Sendable) implements Sendable, Marked {
+    mark(): i32 {
+      return 1;
+    }
+  }
+}
+
+final class Plain {
+  x: i32;
+  new(this.x);
+}
+
+final class Declared implements Sendable {
+  x: i32;
+  new(this.x);
+}
+
+class Value(x: i32)
+
+class Counter(name: String, var count: i32)
+
+class Tally(name: String, var count: i32) implements Sendable
+
+class Stamped {
+  var stamp: i32 = 0;
+}
+
+class Leaf(x: i32) extends Stamped
+
+function marks(value: anyref): i32 {
+  return if (value is Marked) value.mark() else 0;
+}
+
+export function main(): i32 {
+  var total = 0;
+  total += marks(new Packet(new Declared(1)));
+  // Its fields are Sendable, and it does not say that it is.
+  total += marks(new Packet(new Plain(1))) * 10;
+  total += marks(new Packet(new Value(1))) * 100;
+  // A case class with a field that can be assigned.
+  total += marks(new Packet(new Counter('a', 1))) * 1000;
+  total += marks(new Packet(new Tally('a', 1))) * 10000;
+  // The field is its superclass's.
+  total += marks(new Packet(new Leaf(1))) * 100000;
+  return total;
+}

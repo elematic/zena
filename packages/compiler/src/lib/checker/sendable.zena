@@ -11,6 +11,7 @@ import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown, isChannelEndClass, isWellKnown } from '../well-known.zena';
 import { CheckerContext } from './context.zena';
 import { satisfiesTypeConstraint, substituteTypeParams } from './generics.zena';
+import { displayMemberName } from './members.zena';
 import { isAssignableTo, isWellKnownClassType } from './relations.zena';
 import { subtractNullFromType } from './unions.zena';
 
@@ -18,10 +19,12 @@ import { subtractNullFromType } from './unions.zena';
  * `Sendable` (docs/design/concurrency.md, "Sendable types"): which
  * types' values can be put in a message to a worker.
  *
- * Most types are Sendable without declaring it, by what they are made
- * of: `sendableObstacle` is that rule. A class that can be extended and
- * an interface have to declare it, and `checkSendableDeclaration`
- * checks the fields of each class that does.
+ * Values that are compared by what they hold are Sendable without
+ * declaring it: records, tuples, arrays, enums, and a case class none
+ * of whose fields can be assigned. So are errors. `sendableObstacle` is
+ * that rule. Every other class has to declare it, and so does an
+ * interface. `checkSendableDeclaration` checks the fields of each class
+ * that does.
  */
 
 /** Whether `constraint` is the `Sendable` interface. */
@@ -235,9 +238,19 @@ function classObstacle(ctx: CheckerContext, classType: ClassType, sendable: Type
   let error = ctx.tryResolveWellKnownType(WellKnown.ErrorClass);
   let sliced = error != null && !classType.isAbstract &&
       isAssignableTo(ctx, classType, error);
-  if (!classType.isFinal && !classType.isSealed && !sliced) {
-    return `class '${classType.name}' can be extended, so it has to declare ` +
-        `'implements Sendable'`;
+  // Any other class declares it, `final` or not, with two exceptions.
+  // A case class none of whose fields can be assigned is compared by
+  // its fields, so a copy is the same value. A sealed class is Sendable
+  // when each of its variants is.
+  if (!sliced && !classType.isSealed) {
+    if (!classType.isCaseClass) {
+      return `class '${classType.name}' does not declare 'implements Sendable'`;
+    }
+    let assigned = firstAssignedField(classType);
+    if (assigned != null) {
+      return `case class '${classType.name}' has a field that can be assigned, ` +
+          `'${assigned}', so it has to declare 'implements Sendable'`;
+    }
   }
   if (visiting.has(classType)) {
     return null;
@@ -261,6 +274,24 @@ function classObstacle(ctx: CheckerContext, classType: ClassType, sendable: Type
     visiting.delete(classType);
   }
   return found;
+}
+
+/**
+ * The name of a `var` field that an object of `classType` stores, its
+ * superclasses' included, or null when it stores none.
+ */
+function firstAssignedField(classType: ClassType): String | null {
+  var level: ClassType | null = classType;
+  while (level != null) {
+    let current = level;
+    for (let {key, value} in current.members) {
+      if (value is FieldInfo && !value.isStatic && value.isMutable) {
+        return key;
+      }
+    }
+    level = current.superType;
+  }
+  return null;
 }
 
 /**
@@ -333,11 +364,16 @@ function blocksObstacle(ctx: CheckerContext, classType: ClassType,
   if (visiting.has(classType)) {
     return null;
   }
+  // Why the one block does not hold. With several blocks there is no
+  // one reason.
+  var reason = '';
   if (blocks.length == 1) {
     visiting.add(classType);
-    if (blockHolds(ctx, blocks[0], sendable, visiting)) {
+    let inner = blockObstacle(ctx, blocks[0], sendable, visiting);
+    if (inner == null) {
       return null;
     }
+    reason = inner;
     visiting.delete(classType);
   } else {
     // A block that does not hold is no obstacle while another can, so
@@ -345,24 +381,32 @@ function blocksObstacle(ctx: CheckerContext, classType: ClassType,
     for (let block in blocks) {
       let apart = new HashSet<Type>();
       apart.add(classType);
-      if (blockHolds(ctx, block, sendable, apart)) {
+      if (blockObstacle(ctx, block, sendable, apart) == null) {
         visiting.add(classType);
         return null;
       }
     }
   }
   let declaring = blocks[0].declaring;
-  return `class '${declaring.name}' is 'Sendable' only for the type arguments its ` +
+  let refused = `class '${declaring.name}' is 'Sendable' only for the type arguments its ` +
       `'when' block names, and '${typeToString(declaring)}' is not one of them`;
+  if (reason == '') {
+    return refused;
+  }
+  return `${refused}: ${reason}`;
 }
 
-/** Whether every bound of `block` holds for the type arguments of its class. */
-function blockHolds(ctx: CheckerContext, block: SendableBlock, sendable: Type,
-    visiting: HashSet<Type>): boolean {
+/**
+ * Why a bound of `block` does not hold for the type arguments of its
+ * class, or null when every bound holds. The reason is empty when the
+ * block names a type parameter that the class does not have.
+ */
+function blockObstacle(ctx: CheckerContext, block: SendableBlock, sendable: Type,
+    visiting: HashSet<Type>): String | null {
   let declaring = block.declaring;
   let parameters = (declaring.genericSource ?? declaring).typeParameters;
   if (parameters == null) {
-    return false;
+    return '';
   }
   let typeArguments = declaring.typeArguments;
   for (let bound in block.conformance.constraints) {
@@ -374,7 +418,7 @@ function blockHolds(ctx: CheckerContext, block: SendableBlock, sendable: Type,
       }
     }
     if (index < 0) {
-      return false;
+      return '';
     }
     // Inside the class's own body there are no type arguments, and a
     // parameter is judged by its bounds.
@@ -386,16 +430,16 @@ function blockHolds(ctx: CheckerContext, block: SendableBlock, sendable: Type,
       }
       expected = substituteTypeParams(parameters, typeArguments, expected);
     }
-    let holds = if (isSendableInterface(expected)) {
-      obstacleIn(ctx, argument, sendable, visiting) == null
-    } else {
-      satisfiesTypeConstraint(ctx, argument, expected)
-    };
-    if (!holds) {
-      return false;
+    if (isSendableInterface(expected)) {
+      let inner = obstacleIn(ctx, argument, sendable, visiting);
+      if (inner != null) {
+        return inner;
+      }
+    } else if (!satisfiesTypeConstraint(ctx, argument, expected)) {
+      return `'${typeToString(argument)}' does not satisfy '${typeToString(expected)}'`;
     }
   }
-  return true;
+  return null;
 }
 
 /** A field an object stores, with its type at the object's type arguments. */
@@ -407,6 +451,11 @@ final class StoredField(name: String, type: Type)
  * `Sendable`, the fields of a superclass that declares it are left out,
  * and so are those of the classes above it.
  *
+ * `class Fancy extends Counter with Clickable` has a class between
+ * `Fancy` and `Counter` that holds the mixin's fields. That class has
+ * no declaration of its own to be checked at, so the walk does not end
+ * there, and its fields are read as fields of `Fancy`.
+ *
  * A class's member table does not have the private fields of its
  * superclasses, so each class of the chain is read.
  */
@@ -416,7 +465,7 @@ function storedFields(ctx: CheckerContext, classType: ClassType,
   var level: ClassType | null = classType;
   while (level != null) {
     let current = level;
-    if (current !== classType && declared != null &&
+    if (current !== classType && declared != null && !current.isMixinIntermediate &&
         (isAssignableTo(ctx, current, declared) ||
             declaresSendableConditionally(ctx, current, declared))) {
       break;
@@ -438,9 +487,11 @@ function storedFields(ctx: CheckerContext, classType: ClassType,
       if (!(value is FieldInfo) || value.isStatic) {
         continue;
       }
-      // A public field of a superclass is in this class's table too. It
-      // is read where the walk reaches the superclass.
-      if (!value.isPrivate && parent != null && parent.members.has(key)) {
+      // A public field of a superclass is in this class's table too, and
+      // so is a private field of the class that holds a mixin's fields.
+      // Each is read where the walk reaches the class above.
+      if (parent != null && parent.members.has(key) &&
+          (!value.isPrivate || parent.isMixinIntermediate)) {
         continue;
       }
       fields.push(new StoredField(key, substituteTypeParams(
@@ -458,7 +509,8 @@ function fieldObstacle(ctx: CheckerContext, classType: ClassType, sendable: Type
   for (let field in storedFields(ctx, classType, null)) {
     let inner = obstacleIn(ctx, field.type, sendable, visiting);
     if (inner != null) {
-      return `field '${field.name}' of '${classType.name}' cannot be sent: ${inner}`;
+      return `field '${fieldDisplayName(field.name)}' of '${classType.name}' ` +
+          `cannot be sent: ${inner}`;
     }
   }
   return null;
@@ -476,6 +528,20 @@ function declaresSendableConditionally(ctx: CheckerContext, classType: ClassType
     }
   }
   return false;
+}
+
+/**
+ * A field's key as the program wrote the field. A field that a symbol
+ * names is keyed with the symbol's id, and a mixin's private field
+ * under the mixin's scope, `<scope>::#cache`.
+ */
+function fieldDisplayName(key: String): String {
+  let shown = displayMemberName(key);
+  if (!shown.contains('::')) {
+    return shown;
+  }
+  let parts = shown.split('::');
+  return parts[parts.length - 1];
 }
 
 /** A field's type, inferred from its initializer now if it was not yet. */
@@ -551,7 +617,8 @@ function checkSendableFields(ctx: CheckerContext, classType: ClassType,
     let inner = obstacleIn(ctx, field.type, sendable, visiting);
     if (inner != null) {
       ctx.error(
-        `Class '${classType.name}' is declared 'Sendable', but its field '${field.name}' ` +
+        `Class '${classType.name}' is declared 'Sendable', but its field ` +
+            `'${fieldDisplayName(field.name)}' ` +
             `cannot be sent to a worker: ${inner}.`,
         DiagnosticCode.TypeMismatch,
         fieldLocation(declaration, field.name)
@@ -562,10 +629,10 @@ function checkSendableFields(ctx: CheckerContext, classType: ClassType,
 
 /**
  * Reports `value is Sendable`, `value as Sendable` and `case Sendable`
- * where the value's type does not already say so. A `final` class with
- * Sendable fields is Sendable without implementing the interface, so a
- * test when the program runs would answer no for a value that a
- * `T extends Sendable` parameter accepts.
+ * where the value's type does not already say so. A case class, an
+ * error class and a record can be Sendable without implementing the
+ * interface, so a test when the program runs would answer no for a
+ * value that a `T extends Sendable` parameter accepts.
  */
 export function rejectSendableTest(ctx: CheckerContext, operand: Type, target: Type,
     loc: SourceLocation | null): void {
@@ -578,7 +645,7 @@ export function rejectSendableTest(ctx: CheckerContext, operand: Type, target: T
     return;
   }
   ctx.error(
-    "Cannot test for 'Sendable' when the program runs: a class can be Sendable without " +
+    "Cannot test for 'Sendable' when the program runs: a type can be Sendable without " +
         "declaring it. Bound a type parameter with 'extends Sendable' instead.",
     DiagnosticCode.TypeMismatch,
     loc

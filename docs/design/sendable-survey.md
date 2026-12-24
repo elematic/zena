@@ -4,11 +4,20 @@
 
 A survey of how other languages decide what a program may send to
 another thread, actor or process, and a recommendation for Zena's
-workers. None of the recommendation is built. It makes three choices,
-which are decisions 14 to 16 in the
+workers. The recommendation makes three choices, which are decisions
+14 to 16 in the
 [table of decisions in concurrency.md](./concurrency.md#decisions).
-Decision 2 of that table is made: a `final` class is Sendable when its
-fields are. Decision 14 would change that.
+
+- Decision 14 is made as recommended, and built: a class is Sendable
+  only when it declares `Sendable`. Case classes with no `var` field
+  and error classes are the exceptions.
+- Decision 15 is made, and not as recommended. The recommendation was
+  no warning for a Sendable class whose objects can change. The
+  decision is a lint rule that a program turns on, which is not written
+  yet ([#1980](https://github.com/elematic/zena/issues/1980)).
+- Decision 16 is made as recommended, and not built: a handle to a
+  remote object holds a copy of a field that is never assigned again,
+  and has no field that it reads from the object without `await`.
 
 Each statement about another language was read in the source that is
 linked after it.
@@ -19,13 +28,15 @@ A Zena program can run a function in a **worker**: a second instance of
 the program on another thread ([concurrency.md](./concurrency.md)). Two
 instances share no memory, so a value that is sent to a worker is
 copied. The instance that started a worker is its **parent**. A type
-whose values can be sent is **Sendable**. A class that other classes
-can extend is Sendable only when its declaration says so, and so is a
-class of the standard library. For a `final` class of a program the
-compiler finds out by itself: the class is Sendable when all of its
-fields are, and its declaration does not mention `Sendable`.
+whose values can be sent is **Sendable**.
 
-That rule accepts this program:
+The survey asks how a class should become Sendable. Zena's first rule
+let the compiler find out by itself for a `final` class of a program:
+the class was Sendable when all of its fields were, and its declaration
+did not mention `Sendable`. Only a class that other classes can extend,
+and a class of the standard library, had to say so.
+
+That rule accepted this program:
 
 ```zena
 final class Log {
@@ -66,7 +77,9 @@ copy of the `Job`, and with it a copy of the `Log`. The line the worker
 adds is in the copy, and the parent's `log` stays empty. Nothing in the
 program says that a `Log` is copied. Neither class mentions `Sendable`,
 and a `Log` is in the message only because `Job` has a field of that
-type.
+type. The compiler now rejects the program, because `Job` does not
+declare `Sendable`
+([A class declares `Sendable`](#a-class-declares-sendable)).
 
 The survey was made to answer three questions about this:
 
@@ -292,7 +305,7 @@ to their users:
   was closed as "an inevitable, and documented, consequence"
   ([bug 36119](https://bugs.python.org/issue36119)).
 
-For a `final` class, Zena is in the last group today.
+With its first rule, Zena was in the last group for a `final` class.
 
 ## What Zena can use
 
@@ -331,9 +344,10 @@ section says what it would be.
 
 ### A class declares `Sendable`
 
-This is decision 14. A class is Sendable only when its
-declaration says so, or the declaration of a class or an interface
-above it does. That holds for a `final` class too:
+This is decision 14, which is made as this section recommends, and
+built. A class is Sendable only when its declaration says so, or the
+declaration of a class or an interface above it does. That holds for a
+`final` class too:
 
 ```zena
 final class Job implements Sendable {
@@ -343,9 +357,8 @@ final class Job implements Sendable {
 }
 ```
 
-The compiler then checks the fields, as it does today for a class that
-others can extend. Here it reports that `log` is of type `Log`, which is
-not Sendable. The author of `Job` now decides, and has two choices.
+The compiler then checks the fields. Here it reports that `log` is of
+type `Log`, which is not Sendable. The author of `Job` now decides, and has two choices.
 The first is to declare `Log` Sendable as well, which says in the
 program that a `Log` is copied. The second is to give `Job` something
 that reaches the parent's log: the sender of a channel of lines,
@@ -382,8 +395,9 @@ and two from Zena:
   declaration, and each had to explain the copy to its users
   afterwards. The systems that ask for a declaration put the decision
   with the author of the class, who knows whether a copy of it works.
-- The standard library's classes already follow this rule. The compiler
-  copies an object of one only when the class declares `Sendable`
+- The standard library's classes followed this rule before the classes
+  of programs did. The compiler copied an object of one only when the
+  class declared `Sendable`
   ([The standard library's value classes](./concurrency.md#the-standard-librarys-value-classes)).
   The rule was added because fields alone gave wrong answers. Of the
   standard library's `final` and sealed classes that declare nothing,
@@ -412,6 +426,9 @@ and two from Zena:
   sent. That is Swift's reason for asking public structs
   to declare.
 
+The last point decided it: a library should not be held to a promise
+that it did not make.
+
 The cost is one clause on each class that is sent and is not a case
 class. A class hierarchy has it once: when a class or an interface
 declares `Sendable`, the classes under it are Sendable and are checked
@@ -422,7 +439,7 @@ classes, and nearly all are case classes without `var` fields
 
 Alternatives:
 
-- **The rule as it is.** A `final` class is Sendable by its fields.
+- **The first rule.** A `final` class is Sendable by its fields.
   Nothing to write, and the program in the overview compiles.
 - **Swift's rule for structs, applied to classes.** A class that its
   package does not export is Sendable by its fields, and an exported
@@ -430,11 +447,18 @@ Alternatives:
   and leaves the program in the overview as it is, because `Log` and
   `Job` can be in one package.
 
-### No warning for a class that can change
+### A lint rule for a class that can change
 
 This is decision 15. The question was whether the compiler or the linter
 should report a Sendable class whose objects can change, for example
-one with a `var` field.
+one with a `var` field. The decision is a lint rule that is off by
+default, so that a program which wants the report can turn it on. The
+rule is not written yet
+([#1980](https://github.com/elematic/zena/issues/1980)). The compiler
+reports nothing.
+
+This section recommended no report at all, and its reasons are why the
+rule is off by default.
 
 A rule about `var` fields does not find the program in the overview.
 `Log` has no `var` field. Its field `lines` always holds the same
@@ -453,15 +477,16 @@ share an object that can change, which they must, because two threads
 would then write to one object. The systems that copy such an object
 report nothing where it is sent.
 
-So the recommendation is to add no warning along with the declaration
-rule, and to look again if programs still get this wrong.
+A lint rule that is off by default costs a program nothing until it
+asks for it. It reports a `var` field in a class that declares
+`Sendable`. It does not report `Log`, which has no `var` field. Each of
+the linter's rules has a fix that the tool applies, and this one would
+have none.
 
 Alternatives:
 
-- **A lint rule, off by default**, that reports a `var` field in a
-  class that declares `Sendable`. It does not report `Log`. Each of the
-  linter's rules has a fix that the tool applies, and this one would
-  have none.
+- **No report.** The question comes back if programs keep changing an
+  object after sending it and expecting the receiver to see the change.
 - **The same rule, on by default.** It reports every tree whose nodes
   have a `var parent`.
 - **An error for using a value after it was sent**, as in Swift and
@@ -518,19 +543,26 @@ the same module as the actor is defined", and "the property type must
 conform to `Sendable`"
 ([SE-0306](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0306-actors.md)).
 The value never changes, so no call is needed to read it. For Zena that
-would be a field of a `Remote` interface, without `var` and of a
-Sendable type, such as a `name` on `Index`. The value would be copied
-into each handle when the handle is made. The recommendation is to
-leave this out of the first version of stage 5. A Zena interface's
-field can be implemented by a getter, which can give a different value
-each time, so the rule needs a way to say that the class implements the
-field as a field.
+would be a getter of a `Remote` interface, such as a `name` on `Index`.
+The value would be copied into each handle when the handle is made. A
+Zena interface's getter can be implemented by a getter with a body,
+which can give a different value each time. So the compiler would
+check, at each class that implements the interface, that the member is
+a field without `var` and of a Sendable type.
+
+[What a handle offers](./concurrency.md#what-a-handle-offers) in
+concurrency.md works this out, and compares it with two other ways to
+give a handle fields: a handle type that the compiler computes from the
+class, as TypeScript computes Comlink's `Remote<T>`, and a field that
+is read from the object without `await`. The decision is the copied
+getter, on an interface that the author writes, and no field that is
+read without `await`.
 
 ## Decisions
 
 The three choices are decisions 14, 15 and 16 in the
-[table of decisions in concurrency.md](./concurrency.md#decisions), each with
-the recommendation above as its first option.
+[table of decisions in concurrency.md](./concurrency.md#decisions).
+The first option of each row is what was decided.
 
 ## References
 

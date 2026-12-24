@@ -6934,44 +6934,34 @@ function send<T extends Sendable>(value: T): void {
   // ...
 }
 
-final class Point {
+class Point implements Sendable {
+  x: i32;
+  y: i32;
+  new(this.x, this.y);
+}
+
+class Cursor {
   x: i32;
   y: i32;
   new(this.x, this.y);
 }
 
 send(new Point(1, 2)); // OK
+send(new Cursor(1, 2)); // Error: class 'Cursor' does not declare
+                        // 'implements Sendable'
 send(() => 1); // Error: '() => i32' is a function
 ```
 
 A worker is another instance of the program with its own heap, so a value
-reaches it as a copy, and the copy has to be made from data alone. Most
-types satisfy the bound by what they are made of, without declaring it:
+reaches it as a copy. The receiver gets an object of the same class with
+equal fields, made without running a constructor, and what it changes in
+the copy does not change the original. A class is Sendable when its author
+says that such a copy works as the object does, by declaring `Sendable`.
+That holds for a `final` class too. A class that says nothing is not
+Sendable, even when all of its fields are.
 
-- Primitives, `boolean`, enums, `String`, and distinct and opaque types over
-  these (a `FunctionId<F>` is one).
-- Records, tuples, arrays and unions whose parts are Sendable.
-- A `final` class, a sealed class or a case class whose fields are all
-  Sendable. Private fields and the fields of its superclasses count. A
-  generic class is Sendable for the type arguments that make its fields
-  Sendable: `HashSet<String>` is, and `GrowableArray<() => void>` is not.
-- `Error`, and a class under it whose fields are all Sendable, whether or
-  not other classes can extend it. A value of the type `Error` can be an
-  instance of a class with a field that is not Sendable, such as a
-  function. The receiver gets it as the nearest class above its own whose
-  fields are Sendable, which is a plain `Error` at the least. An abstract
-  class under `Error` declares `Sendable`, as any class that others extend
-  does.
-- An owned end of a channel of `zena:worker`: `Own<Sender<T>>`,
-  `Own<Receiver<T>>`, `Own<ByteSender>` and `Own<ByteReceiver>`. The end
-  is not copied. It moves to whoever receives the value. A type parameter
-  that takes such a type is declared `scoped`, as for any owner:
-  `function send<scoped T extends Sendable>(value: T)`.
-
-A class that other classes can extend, and an interface, satisfy the bound
-only if they declare it. A field of such a type can hold an object of any
-subclass, written in any library, so the compiler cannot decide from the
-declared class alone:
+A class declares it in its `implements` clause, by extending a class that
+declares it, or by implementing an interface that extends `Sendable`:
 
 ```zena
 class Shape implements Sendable {
@@ -6985,7 +6975,8 @@ interface Named extends Sendable {
 ```
 
 The compiler then checks the fields of the class, and of every class that
-extends it or implements the interface:
+extends it or implements the interface. Private fields and the fields of
+its superclasses count:
 
 ```zena
 class Button extends Shape {
@@ -6996,8 +6987,33 @@ class Button extends Shape {
 }
 ```
 
-A generic class that can be extended declares it for the type arguments it
-holds for, in a `when` block. `HashMap`, `Box` and `MapEntry` do:
+These types satisfy the bound by what they are made of, without declaring
+it:
+
+- Primitives, `boolean`, enums, `String`, and distinct and opaque types over
+  these (a `FunctionId<F>` is one).
+- Records, tuples, arrays and unions whose parts are Sendable.
+- A case class whose fields are all Sendable and none of whose fields is a
+  `var`, its superclasses' fields included: `class Point(x: i32, y: i32)`.
+  `==` compares two of them by their fields, so a copy is the same value. A
+  case class with a `var` field declares `Sendable` as any class does:
+  `class Counter(name: String, var count: i32) implements Sendable`.
+- A sealed class each of whose variants is Sendable.
+- `Error`, and a class under it whose fields are all Sendable, whether or
+  not other classes can extend it. A value of the type `Error` can be an
+  instance of a class with a field that is not Sendable, such as a
+  function. The receiver gets it as the nearest class above its own whose
+  fields are Sendable, which is a plain `Error` at the least. An abstract
+  class under `Error` declares `Sendable`, as any other class does.
+- An owned end of a channel of `zena:worker`: `Own<Sender<T>>`,
+  `Own<Receiver<T>>`, `Own<ByteSender>` and `Own<ByteReceiver>`. The end
+  is not copied. It moves to whoever receives the value. A type parameter
+  that takes such a type is declared `scoped`, as for any owner:
+  `function send<scoped T extends Sendable>(value: T)`.
+
+A generic class declares it for the type arguments it holds for, in a
+`when` block. `HashMap`, `GrowableArray`, `Box` and `MapEntry` do, so
+`HashSet<String>` is Sendable and `GrowableArray<() => void>` is not:
 
 ```zena
 class Box<T> {
@@ -7013,20 +7029,24 @@ force, so a subclass with a field of its own type parameter's type writes a
 `when` block of its own.
 
 A class can lead back to itself through such a class. Here a scope holds a
-map of its names, and each name points at its scope. Both are Sendable,
-because none of their other fields stands against it:
+map of its names, and each name points at its scope. Both can declare
+`Sendable`, because none of their other fields stands against it:
 
 ```zena
-final class Scope {
+class Scope implements Sendable {
   names: HashMap<String, Name> = new HashMap<String, Name>();
 }
 
-final class Name {
+class Name implements Sendable {
   text: String;
   var scope: Scope | null;
   new(this.text, this.scope);
 }
 ```
+
+A class of the standard library is Sendable when it declares it, as the
+collections, `Box`, `BigInt`, `Decimal` and the date and time classes of
+`zena:time` without a time zone do.
 
 These types never satisfy the bound: a function, `Borrow<T>`, an `Own<T>` of
 any resource class other than a channel's ends, a resource class itself,
@@ -7034,9 +7054,9 @@ any resource class other than a channel's ends, a resource class itself,
 
 Whether a value is Sendable is decided from its type when the program is
 compiled. `value is Sendable`, `value as Sendable` and `case Sendable` are
-errors unless the value's type already says so, because a `final` class
-that is Sendable by its fields does not implement the interface, and a test
-when the program runs would answer no for it.
+errors unless the value's type already says so, because a case class, an
+error or a record that is Sendable by its fields does not implement the
+interface, and a test when the program runs would answer no for it.
 
 ### Write-only fields and the `@pure` decorator
 
