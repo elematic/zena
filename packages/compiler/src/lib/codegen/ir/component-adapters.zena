@@ -121,23 +121,31 @@ export function prepareComponentEntry(
     return;
   }
 
+  let key = 'main' as ExportKey;
+  let hasMain = wasm.exportMap.has(key);
+  let install = wasm.getStdlibFunc('host-setup', 'installHost');
+  prepareAsyncExports(wasm, pass, begin, install, poll);
+  let hasAsyncExports = wasm.componentAsyncExports.length > 0;
+  if (!hasMain && !hasAsyncExports) {
+    // A synchronous service with no `main` and no async exports has no
+    // callback-lifted entry to drive, so leave `componentCallbackFunc`
+    // unset and avoid pinning the driver and host-setup hooks.
+    return;
+  }
+
   // The callback is one function for every task, whichever export
   // started it.
   wasm.componentCallbackFunc = resume;
   pass.markFunctionReached(resume);
   pass.markFunctionReached(begin);
   pass.markFunctionReached(markReturned);
-  let install = hostSetupInstall(wasm, pass);
-  prepareAsyncExports(wasm, pass, begin, install, poll);
+  if (install != null) {
+    pass.markFunctionReached(install);
+  }
 
-  let key = 'main' as ExportKey;
-  if (!wasm.exportMap.has(key)) {
-    // A service: entered through its exports, with no main to run. The
-    // driver is rooted by the wrapper module a declared world synthesizes,
-    // whether or not any export of it is async, so a component whose
-    // exports are all synchronous arrives here too. There is nothing to
-    // drive in either case; the difference is only that a synchronous one
-    // leaves the driver unused.
+  if (!hasMain) {
+    // A service with async exports and no `main`: its adapters are
+    // already prepared above.
     return;
   }
   let main = wasm.exportMap[key];
@@ -292,23 +300,6 @@ function mainTaskReturn(wasm: WasmModule, main: WasmFunction): WasmFunction {
   f.importName = 'task.return#main';
   wasm.functionImports.push(f);
   return f;
-}
-
-/**
- * `zena:host-setup`'s `installHost`, when the target loads that module
- * (the zena command's host): called by every entry before the program
- * runs, so `Error`'s stack traces come from the host. Null on a
- * portable component, which has no host to ask.
- */
-function hostSetupInstall(
-  wasm: WasmModule,
-  pass: ReachabilityAnalysis
-): WasmFunction | null {
-  let install = wasm.getStdlibFunc('host-setup', 'installHost');
-  if (install != null) {
-    pass.markFunctionReached(install as WasmFunction);
-  }
-  return install;
 }
 
 /**
