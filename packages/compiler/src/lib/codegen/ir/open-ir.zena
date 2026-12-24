@@ -8,7 +8,10 @@
  */
 import { HashMap } from 'zena:collections';
 import { StringBuilder, f64ToString, i32ToString, i64ToString, growable } from 'zena:core';
-import { CallExpression, ContractClause, FunctionExpression, Node, NodeId } from '../../ast.zena';
+import {
+  CallExpression, ContractClause, Expression, FunctionExpression, Node, NodeId,
+  Parameter,
+} from '../../ast.zena';
 import { Symbol, SymbolId } from '../../scope/symbol.zena';
 import {
   ClassType, FunctionType, InterfaceType, RecordType, TupleType, Type,
@@ -83,6 +86,11 @@ export sealed class OpenRef {
     targetInterface: InterfaceType,
     nullable: boolean,
   )
+  /** Extracts the underlying instance reference (`anyref`) from an interface fat pointer. */
+  case OpenRefIfaceUnwrap(
+    interfaceType: InterfaceType,
+    nullable: boolean,
+  )
   /** Interface method/accessor call target. */
   case OpenRefInterfaceMethod(
     interfaceType: InterfaceType,
@@ -147,6 +155,23 @@ export sealed class OpenRef {
   )
   /** Indirect call through a closure pair (`{func, ctx}`). */
   case OpenRefClosureCall(fnType: FunctionType)
+  /** Non-virtual `super.method(...)` call on a superclass chain. */
+  case OpenRefSuperMethod(superClass: ClassType, slotName: String)
+  /** Non-virtual `super.prop` read or write on a superclass chain. */
+  case OpenRefSuperMember(superClass: ClassType, key: String, isWrite: boolean)
+  /** Constructor factory allocation (runs ancestor init/body phases and `struct_new`). */
+  case OpenRefCtorAlloc(
+    classType: ClassType,
+    fieldNames: Array<String>,
+    superCtorName: String | null,
+    superArgCount: i32,
+  )
+  /** Constructor value-phase return (`<ctor-init>`, returns own fields + super args via `ret_multi`). */
+  case OpenRefCtorInitRet(
+    classType: ClassType,
+    fieldNames: Array<String>,
+    superArgCount: i32,
+  )
   /** Symbolic type payload (for `array_new`, `array_new_fixed`, etc.). */
   case OpenRefType(target: OpenType)
   /** String literal payload. */
@@ -168,6 +193,8 @@ export final class OpenClauseCheck {
   passes: i32;
   var entryBlock: i32;
   var entryPos: i32;
+  header: i32;
+  subject: Parameter | Expression | null;
   isFact: boolean;
   isHostCheck: boolean;
   new(
@@ -178,6 +205,8 @@ export final class OpenClauseCheck {
     this.passes,
     this.entryBlock,
     this.entryPos,
+    this.header = -1,
+    this.subject = null,
     this.isFact = false,
     this.isHostCheck = false,
   );
@@ -760,6 +789,8 @@ export function openRefName(r: OpenRef): String {
       `pack(${sourceClass.name} -> ${targetInterface.name}${if (nullable) '?' else ''})`
     case OpenRefIfaceRepack {sourceInterface, targetInterface, nullable}:
       `repack(${sourceInterface.name} -> ${targetInterface.name}${if (nullable) '?' else ''})`
+    case OpenRefIfaceUnwrap {interfaceType, nullable}:
+      `unwrap(${interfaceType.name}${if (nullable) '?' else ''})`
     case OpenRefInterfaceMethod {interfaceType, key}: `${interfaceType.name}.${key}`
     case OpenRefTupleNew {tupleType}: `tuple(${typeToString(tupleType)})`
     case OpenRefTupleGet {index}: `tuple[${i32ToString(index)}]`
@@ -782,6 +813,11 @@ export function openRefName(r: OpenRef): String {
     case OpenRefClosureCtxGet {fieldIndex, isThis}:
       if (isThis) 'ctx.this' else `ctx[${i32ToString(fieldIndex)}]`
     case OpenRefClosureCall {fnType}: `call_closure(${typeToString(fnType)})`
+    case OpenRefSuperMethod {superClass, slotName}: `super(${superClass.name}).${slotName}`
+    case OpenRefSuperMember {superClass, key, isWrite}:
+      `super(${superClass.name}).${key}` + (if (isWrite) '=' else '')
+    case OpenRefCtorAlloc {classType}: `ctor.alloc(${classType.name})`
+    case OpenRefCtorInitRet {classType}: `ctor.init_ret(${classType.name})`
     case OpenRefType {target}: openTypeName(target)
     case OpenRefStringLit {value}: `"${value}"`
     case OpenRefTag {kind}: if (kind == OpenTagKind.Exception) 'tag#exception' else 'tag#cancel'
