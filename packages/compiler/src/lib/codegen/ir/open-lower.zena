@@ -36,29 +36,31 @@ import {
   BlockStatement, BooleanLiteral, BreakStatement, CallExpression,
   ClassDeclaration, ClassPattern, ContractClause, ContractKind, ContractMode,
   ContinueStatement, DeclareFunction, EnumDeclaration, Expression,
-  ExpressionStatement, ForInStatement, ForStatement, FunctionDeclaration,
-  FunctionExpression, Identifier, IdentifierPattern, IfExpression, IfStatement,
-  IndexExpression, IsExpression, LetPatternCondition, LiteralPattern,
-  LogicalPattern, MatchCase, MatchExpression, MemberExpression,
-  MethodDefinition, NewExpression, Node, NullLiteral, NumberLiteral, Parameter,
-  Pattern, PropertyAssignment, RecordLiteral, RecordPattern, ReturnStatement,
-  SetterInfo, Statement, StringLiteral, SuperExpression, TemplateLiteral,
+  ExpressionStatement, FieldDefinition, FieldInitializer, ForInStatement,
+  ForStatement, FunctionDeclaration, FunctionExpression, Identifier,
+  IdentifierPattern, IfExpression, IfStatement, IndexExpression, IsExpression,
+  LetPatternCondition, LiteralPattern, LogicalPattern, MatchCase,
+  MatchExpression, MemberExpression, MethodDefinition, NewExpression, Node,
+  NullLiteral, NumberLiteral, Parameter, Pattern, PropertyAssignment,
+  RangeExpression, RecordLiteral, RecordPattern, ReturnStatement, SetterInfo,
+  Statement, StringLiteral, SuperExpression, SuperInitializer, TemplateLiteral,
   ThisExpression, ThrowExpression, TryExpression, TupleLiteral, TuplePattern,
   UnaryExpression, VariableDeclaration, WhileStatement, contractFailureMessage,
   hasOptionalChainStep, isMethodCallStep, isOldCallee, isOptionalPostfixStep,
   postfixStepTarget, samePostfixChain,
 } from '../../ast.zena';
 import { InterfaceAdaptation, SemanticModel, accessKeyOf } from '../../semantic-model.zena';
-import { Symbol, SymbolId } from '../../scope/symbol.zena';
+import { Symbol, SymbolId, noSymbolId } from '../../scope/symbol.zena';
 import {
-  ArrayType, BoolLiteralType, BooleanType, ClassType, EnumType, F32Type,
-  F64Type, FieldInfo, FunctionType, I16Type, I32Type, I64Type, I8Type,
+  AnyRefType, ArrayType, BoolLiteralType, BooleanType, ClassType, EnumType,
+  F32Type, F64Type, FieldInfo, FunctionType, I16Type, I32Type, I64Type, I8Type,
   InlineParamType, InlineRecordType, InlineTupleType, InterfaceType,
   MethodInfo, NeverType, NullType, NumLiteralType, RecordType,
-  StringLiteralType, TemplateLiteralType, TupleType, Type, TypeAliasType, U16Type, U32Type,
-  U64Type, U8Type, UnionType, VoidType, arrayElementType, baseType, holdsOwner,
-  isFloatType, isIntegerType, isVoidOrNeverType, parseTupleIndexLiteral,
-  refinementConditions, soleNonNullMember, typeContainsTypeParameter,
+  StringLiteralType, TemplateLiteralType, TupleType, Type, TypeAliasType,
+  U16Type, U32Type, U64Type, U8Type, UnionType, VoidType, arrayElementType,
+  baseType, holdsOwner, isFloatType, isIntegerType, isVoidOrNeverType,
+  parseTupleIndexLiteral, refinementConditions, soleNonNullMember,
+  typeContainsTypeParameter,
 } from '../../types.zena';
 import { walk } from '../../visitor.zena';
 import { WellKnown, isWellKnown } from '../../well-known.zena';
@@ -71,14 +73,16 @@ import {
   OpenBody, OpenBuilder, OpenCell, OpenClauseCheck, OpenClosureEnv, OpenIter,
   OpenOldValue, OpenRef, OpenRefCellEmpty, OpenRefCellGet, OpenRefCellNew,
   OpenRefCellSet, OpenRefClass, OpenRefClosureCall, OpenRefClosureCtxGet,
-  OpenRefClosureNew, OpenRefContractFail, OpenRefExceptionPayload, OpenRefFunc,
-  OpenRefFuncValue, OpenRefGlobal, OpenRefIfacePack, OpenRefIfaceRepack,
-  OpenRefInterfaceMethod, OpenRefIterElem, OpenRefIterInit, OpenRefIterNext,
-  OpenRefMember, OpenRefMethod, OpenRefNew, OpenRefRecordField,
-  OpenRefRecordNew, OpenRefStaticField, OpenRefStaticFuncValue,
-  OpenRefStaticMethod, OpenRefStringLit, OpenRefTag, OpenRefTemplateLit,
-  OpenRefTupleGet, OpenRefTupleNew, OpenRefType, OpenRefTypeTest, OpenSemantic,
-  OpenSources, OpenTagKind, OpenType, OpenVoid, openTypeKey,
+  OpenRefClosureNew, OpenRefContractFail, OpenRefCtorAlloc,
+  OpenRefCtorInitRet, OpenRefExceptionPayload, OpenRefFunc, OpenRefFuncValue,
+  OpenRefGlobal, OpenRefIfacePack, OpenRefIfaceRepack, OpenRefIfaceUnwrap,
+  OpenRefInterfaceMethod, OpenRefIterElem, OpenRefIterInit, OpenRefIterNext, OpenRefMember,
+  OpenRefMethod, OpenRefNew, OpenRefRecordField, OpenRefRecordNew,
+  OpenRefStaticField, OpenRefStaticFuncValue, OpenRefStaticMethod,
+  OpenRefStringLit, OpenRefSuperMember, OpenRefSuperMethod, OpenRefTag,
+  OpenRefTemplateLit, OpenRefTupleGet, OpenRefTupleNew, OpenRefType,
+  OpenRefTypeTest, OpenSemantic, OpenSources, OpenTagKind, OpenType, OpenVoid,
+  openTypeKey,
 } from './open-ir.zena';
 
 /** Result of attempting to lower a function to Open ZIR. */
@@ -327,6 +331,110 @@ export function lowerMethodToOpenIrResult(
       if (md.isStatic) null else classType,
       classType,
       null,
+    );
+    return new OpenLowerResult(lowerer.lower(), '');
+  } catch (e) {
+    if (e is OpenLowerUnsupported) {
+      return new OpenLowerResult(null, e.reason);
+    }
+    throw e;
+  }
+}
+
+/**
+ * Lowers a checked non-generic class constructor (`ctorPhase`: 0 = factory
+ * `<constructor>`, 1 = superclass value phase `<ctor-init>`, 2 = superclass
+ * written body `<ctor-body>`) to pre-reachability Open ZIR.
+ */
+export function lowerConstructorToOpenIr(
+  md: MethodDefinition,
+  classDecl: ClassDeclaration,
+  classType: ClassType,
+  ctorPhase: i32,
+  name: String,
+  unitPath: String,
+  model: SemanticModel,
+  recordSources: boolean = true,
+): OpenBody | null {
+  return lowerConstructorToOpenIrResult(
+    md, classDecl, classType, ctorPhase, name, unitPath, model, recordSources,
+  ).body;
+}
+
+/**
+ * Lowers a checked non-generic class constructor to pre-reachability Open ZIR,
+ * returning the bail reason when unsupported.
+ */
+export function lowerConstructorToOpenIrResult(
+  md: MethodDefinition,
+  classDecl: ClassDeclaration,
+  classType: ClassType,
+  ctorPhase: i32,
+  name: String,
+  unitPath: String,
+  model: SemanticModel,
+  recordSources: boolean = true,
+): OpenLowerResult {
+  try {
+    let mdTypeParams = md.typeParameters;
+    if (md.isDeclare || md.isAbstract || md.decorators.length > 0 ||
+        md.isAsync || md.isGenerator || md.receiver != null ||
+        (mdTypeParams != null && mdTypeParams.length > 0) ||
+        model.inheritedContractsOf(md) != null) {
+      return new OpenLowerResult(null, 'unsupported constructor kind');
+    }
+    let invs = classType.invariants;
+    let tps = classType.typeParameters;
+    let decFields = classType.decoratedFields;
+    if (!isConcreteClass(classType) || classType.isAbstract ||
+        classType.isExtension || classType.isMixinIntermediate ||
+        (tps != null && tps.length > 0) ||
+        (invs != null && invs.length > 0) ||
+        (classDecl.mixins != null && classDecl.mixins.length > 0) ||
+        (decFields != null && decFields.size > 0)) {
+      return new OpenLowerResult(null, 'unsupported constructor owner class');
+    }
+    var anc = classType.superType;
+    while (anc != null) {
+      let aInvs = anc.invariants;
+      if (anc.isMixinIntermediate || (aInvs != null && aInvs.length > 0)) {
+        return new OpenLowerResult(null, 'constructor superclass has mixins or invariants');
+      }
+      anc = anc.superType;
+    }
+    let paramTypes = new Array<Type>(md.params.length);
+    for (let p in md.params) {
+      let pt = if (p.pattern != null) {
+        model.getNodeType(p as Node)
+      } else {
+        let sym = model.resolveDeclaration(p as Node);
+        if (sym != null) model.getBindingType(sym) else model.getNodeType(p as Node)
+      };
+      if (pt == null) {
+        return new OpenLowerResult(null, 'missing constructor parameter type');
+      }
+      paramTypes.push(pt);
+    }
+    let retT = if (ctorPhase == 0) classType as Type else new VoidType() as Type;
+    let fnType = new FunctionType(paramTypes, retT);
+    let bodyNode = md.body ?? (md as Node);
+    let lowerer = new OpenFunctionLowerer(
+      md as Node,
+      md.params,
+      bodyNode,
+      md.contracts,
+      fnType,
+      name,
+      unitPath,
+      model,
+      recordSources,
+      if (ctorPhase == 2) classType else null,
+      classType,
+      null,
+      null,
+      md,
+      classDecl,
+      ctorPhase,
     );
     return new OpenLowerResult(lowerer.lower(), '');
   } catch (e) {
@@ -620,11 +728,11 @@ function isConcreteFunction(t: Type): boolean {
     return false;
   }
   for (let p in c.parameters) {
-    if (hasRefinement(p) || isVoidOrNeverType(canonicalType(p)) || !isSupportedValueType(p)) {
+    if (isVoidOrNeverType(canonicalType(p)) || !isSupportedValueType(p)) {
       return false;
     }
   }
-  return !(hasRefinement(c.returnType) || !isSupportedReturnType(c.returnType));
+  return isSupportedReturnType(c.returnType);
 }
 
 function isSupportedRefType(t: Type): boolean {
@@ -730,10 +838,6 @@ function isSupportedReturnType(t: Type): boolean {
   return isSupportedValueType(c);
 }
 
-function hasRefinement(t: Type) {
-  return refinementConditions(t).length > 0;
-}
-
 final class OpenFunctionLowerer {
   sourceNode: Node;
   params: GrowableArray<Parameter>;
@@ -745,15 +849,21 @@ final class OpenFunctionLowerer {
   model: SemanticModel;
   recordSources: boolean;
   thisClassType: ClassType | null;
-  lexicalClassType: ClassType | null;
+  var lexicalClassType: ClassType | null;
   setterParamIdent: Identifier | null;
   closureNode: FunctionExpression | null;
+  ctorDef: MethodDefinition | null;
+  ctorClassDecl: ClassDeclaration | null;
+  ctorPhase: i32;
 
   var body: OpenBody;
   var b: OpenBuilder;
   var returnSemType: Type = new VoidType();
   var reachable: boolean = true;
   var thisVal: i32 = -1;
+  var ctorFactoryThis: i32 = -1;
+  var ctorLevelFields: HashMap<String, i32> | null = null;
+  var inRefinementFact: boolean = false;
 
   /** Immutable locals and entry parameters (SymbolId -> SSA value id). */
   env = new HashMap<SymbolId, i32>();
@@ -798,6 +908,9 @@ final class OpenFunctionLowerer {
     this.lexicalClassType,
     this.setterParamIdent,
     this.closureNode = null,
+    this.ctorDef = null,
+    this.ctorClassDecl = null,
+    this.ctorPhase = 0,
   ) : body = new OpenBody(name, unitPath, params.length, new OpenVoid()),
       b = new OpenBuilder(new OpenBody(name, unitPath, params.length, new OpenVoid()));
 
@@ -846,7 +959,7 @@ final class OpenFunctionLowerer {
         continue;
       }
       let rawT = this.model.getBindingType(sym);
-      if (rawT == null || hasRefinement(rawT) || !isSupportedValueType(rawT)) { continue; }
+      if (rawT == null || !isSupportedValueType(rawT)) { continue; }
       let t = canonicalType(rawT);
       if (!isSupportedRefType(t) && nullableInner(t) == null) { continue; }
       let cref = this.b.addRef(new OpenRefCellEmpty(t));
@@ -955,9 +1068,6 @@ final class OpenFunctionLowerer {
     if (fnType.parameters.length != expectedCount) {
       this.#bail('parameter count mismatch');
     }
-    if (hasRefinement(fnType.returnType)) {
-      this.#bail('refinement return type');
-    }
     if (!isSupportedReturnType(fnType.returnType)) {
       this.#bail('unsupported return type');
     }
@@ -966,24 +1076,23 @@ final class OpenFunctionLowerer {
     // Check parameter support before allocating body.
     for (var i = 0; i < params.length; i += 1) {
       let p = params[i];
-      if (p.pattern != null || p.optional || p.defaultValue != null || p.isThisParam) {
-        this.#bail('non-plain parameter');
+      if (p.isThisParam && this.ctorDef == null) {
+        this.#bail('this parameter outside constructor');
       }
       let pt = fnType.parameters[i];
-      if (hasRefinement(pt)) {
-        this.#bail('refinement parameter type');
-      }
       if (!isSupportedValueType(pt)) {
         this.#bail('unsupported parameter type');
       }
-      let pSym = this.model.resolveDeclaration(p as Node);
-      if (pSym == null) {
-        this.#bail('unresolved parameter symbol');
+      if (p.pattern == null) {
+        let pSym = this.model.resolveDeclaration(p as Node);
+        if (pSym == null) {
+          this.#bail('unresolved parameter symbol');
+        }
       }
     }
     if (setterIdent != null) {
       let pt = fnType.parameters[0];
-      if (hasRefinement(pt) || !isSupportedValueType(pt)) {
+      if (!isSupportedValueType(pt)) {
         this.#bail('unsupported setter parameter type');
       }
       let sSym = this.model.resolveDeclaration(setterIdent as Node);
@@ -1000,7 +1109,7 @@ final class OpenFunctionLowerer {
       }
       for (let capSym in closureInfo.captures) {
         let rawCapT = this.#bindingType(capSym);
-        if (hasRefinement(rawCapT) || !isSupportedValueType(rawCapT)) {
+        if (!isSupportedValueType(rawCapT)) {
           this.#bail('unsupported closure capture type');
         }
       }
@@ -1034,14 +1143,33 @@ final class OpenFunctionLowerer {
       this.#recordValType(this.thisVal, thisCt);
     }
 
-    // Bind entry block parameters.
+    // Allocate entry block parameters and bind symbols/patterns/refinement facts.
+    let paramVals = new Array<i32>(params.length);
+    for (var i = 0; i < params.length; i += 1) {
+      let pt = canonicalType(fnType.parameters[i]);
+      let pVal = this.b.blockParam(entry, this.#openTypeOf(pt));
+      this.#recordValType(pVal, pt);
+      paramVals.push(pVal);
+    }
     for (var i = 0; i < params.length; i += 1) {
       let p = params[i];
       let pt = canonicalType(fnType.parameters[i]);
-      let pSym = this.model.resolveDeclaration(p as Node) as Symbol;
-      let pVal = this.b.blockParam(entry, this.#openTypeOf(pt));
-      this.#recordValType(pVal, pt);
-      this.#bindEntryParam(pSym, pVal, pt);
+      let pVal = paramVals[i];
+      let pSym = this.model.resolveDeclaration(p as Node);
+      if (pSym != null) {
+        this.#bindEntryParam(pSym, pVal, pt);
+        let declared = this.model.getBindingType(pSym);
+        if (declared != null) {
+          let conds = refinementConditions(declared);
+          if (conds.length > 0) {
+            this.#lowerRefinementFact(p, conds, pVal);
+          }
+        }
+      }
+      let pat = p.pattern;
+      if (pat != null) {
+        this.#bindIrrefutablePattern(pat as Node, pVal, pt);
+      }
     }
     if (setterIdent != null) {
       let pt = canonicalType(fnType.parameters[0]);
@@ -1090,11 +1218,19 @@ final class OpenFunctionLowerer {
     // Lower `requires` contract clauses and `old(e)` snapshots for `ensures`.
     let contracts = this.contracts;
     if (contracts != null) {
-      for (let clause in contracts) {
-        if (clause.kind == ContractKind.Requires) {
-          this.#lowerContractClause(clause);
-        } else if (clause.kind == ContractKind.Ensures) {
-          this.hasEnsures = true;
+      if (this.ctorPhase != 2) {
+        for (let clause in contracts) {
+          if (clause.kind == ContractKind.Requires) {
+            this.#lowerContractClause(clause);
+          } else if (clause.kind == ContractKind.Ensures && this.ctorPhase != 1) {
+            this.hasEnsures = true;
+          }
+        }
+      } else {
+        for (let clause in contracts) {
+          if (clause.kind == ContractKind.Ensures) {
+            this.hasEnsures = true;
+          }
         }
       }
       if (this.hasEnsures) {
@@ -1108,6 +1244,16 @@ final class OpenFunctionLowerer {
           this.#recordValType(this.ensuresResultParam, this.returnSemType);
         }
       }
+    }
+
+    // Constructors have three roles: factory (0), value phase (1), body phase (2).
+    let ctorMd = this.ctorDef;
+    if (ctorMd != null) {
+      this.#lowerConstructorBody(ctorMd);
+      if (this.hasEnsures && contracts != null) {
+        this.#emitEnsuresEpilogue(contracts);
+      }
+      return this.body;
     }
 
     // Lower function/method body (expression or block statement).
@@ -1126,27 +1272,186 @@ final class OpenFunctionLowerer {
 
     // Lower `ensures` block if present.
     if (this.hasEnsures && contracts != null) {
-      this.b.switchTo(this.ensuresBlock);
-      this.reachable = true;
-      this.inEnsures = true;
-      this.ensuresResultVal = this.ensuresResultParam;
-      for (let clause in contracts) {
-        if (clause.kind == ContractKind.Ensures) {
-          this.#lowerContractClause(clause);
-        }
-      }
-      this.inEnsures = false;
-      if (this.reachable) {
-        if (isVoidOrNeverType(this.returnSemType)) {
-          this.b.retVoid();
-        } else {
-          this.b.ret(this.ensuresResultParam);
-        }
-        this.reachable = false;
-      }
+      this.#emitEnsuresEpilogue(contracts);
     }
 
     return this.body;
+  }
+
+  #emitEnsuresEpilogue(contracts: GrowableArray<ContractClause>): void {
+    this.b.switchTo(this.ensuresBlock);
+    this.reachable = true;
+    this.inEnsures = true;
+    this.ensuresResultVal = this.ensuresResultParam;
+    for (let clause in contracts) {
+      if (clause.kind == ContractKind.Ensures) {
+        this.#lowerContractClause(clause);
+      }
+    }
+    this.inEnsures = false;
+    if (this.reachable) {
+      if (isVoidOrNeverType(this.returnSemType)) {
+        this.b.retVoid();
+      } else {
+        this.b.ret(this.ensuresResultParam);
+      }
+      this.reachable = false;
+    }
+  }
+
+  #lowerConstructorBody(md: MethodDefinition): void {
+    let ct = this.lexicalClassType as ClassType;
+    if (this.ctorPhase == 2) {
+      if (md.body != null) {
+        this.#lowerStmt(md.body as Statement);
+      }
+      if (this.reachable) {
+        this.#emitReturn(-1);
+      }
+      return;
+    }
+    let classDecl = this.ctorClassDecl as ClassDeclaration;
+    let fieldOrder = new Array<String>();
+    let fieldMap = new HashMap<String, i32>();
+    let prevFields = this.ctorLevelFields;
+    this.ctorLevelFields = fieldMap;
+
+    // 1. Own non-static field defaults in declaration order.
+    for (let member in classDecl.body) {
+      if (member is FieldDefinition && member.value != null && !member.isStatic) {
+        if (!(member.name is Identifier)) {
+          this.#bail('non-identifier field default name');
+        }
+        let fname = (member.name as Identifier).name;
+        this.#evalCtorField(ct, fname, member.value as Expression, fieldOrder, fieldMap);
+        if (!this.reachable) {
+          this.ctorLevelFields = prevFields;
+          return;
+        }
+      }
+    }
+
+    // 2. Initializer list (including desugared `this.x` parameters).
+    let initList = md.initializerList;
+    if (initList != null) {
+      for (let init in initList) {
+        if (init is FieldInitializer) {
+          this.#evalCtorField(ct, init.field.name, init.value, fieldOrder, fieldMap);
+          if (!this.reachable) {
+            this.ctorLevelFields = prevFields;
+            return;
+          }
+        } else {
+          this.#bail('unsupported constructor initializer');
+        }
+      }
+    }
+
+    // 3. `super(...)` arguments (when present).
+    var superCtorName: String | null = null;
+    let superArgs = new Array<i32>();
+    let siNode = md.superInitializer;
+    if (siNode is SuperInitializer) {
+      let si = siNode;
+      var superCt = ct.superType;
+      while (superCt != null && superCt.isMixinIntermediate) {
+        superCt = superCt.superType;
+      }
+      if (superCt == null) {
+        this.#bail('super initializer without superclass');
+      }
+      var ctorFt: FunctionType | null = null;
+      if (si.constructorName != null) {
+        if (!(si.constructorName is Identifier)) {
+          this.#bail('non-identifier super constructor name');
+        }
+        let cname = (si.constructorName as Identifier).name;
+        superCtorName = cname;
+        ctorFt = superCt.constructors.get(cname) ?? null;
+      } else {
+        ctorFt = superCt.constructorType;
+      }
+      if (ctorFt != null && ctorFt.parameters.length != si.args.length) {
+        this.#bail('super initializer arity mismatch');
+      }
+      for (var i = 0; i < si.args.length; i += 1) {
+        let paramT = if (ctorFt != null && i < ctorFt.parameters.length) {
+          canonicalType(ctorFt.parameters[i])
+        } else {
+          canonicalType(this.#nodeType(si.args[i] as Node))
+        };
+        if (!isSupportedValueType(paramT)) {
+          this.#bail('unsupported super initializer arg type');
+        }
+        let v = this.#lowerExpr(si.args[i], paramT);
+        if (!this.reachable) {
+          this.ctorLevelFields = prevFields;
+          return;
+        }
+        superArgs.push(this.#coerceValue(v, paramT));
+      }
+    }
+    this.ctorLevelFields = prevFields;
+
+    let allArgs = new Array<i32>(fieldOrder.length + superArgs.length);
+    for (let fname in fieldOrder) {
+      allArgs.push(fieldMap[fname]);
+    }
+    for (let sa in superArgs) {
+      allArgs.push(sa);
+    }
+
+    if (this.ctorPhase == 1) {
+      let iref = this.b.addRef(new OpenRefCtorInitRet(ct, fieldOrder, superArgs.length));
+      this.b.retCall(iref, allArgs);
+      this.reachable = false;
+      return;
+    }
+
+    let aref = this.b.addRef(new OpenRefCtorAlloc(ct, fieldOrder, superCtorName, superArgs.length));
+    let inst = this.#recordValType(this.b.callFunc(aref, allArgs, this.#openTypeOf(ct)), ct);
+    this.thisVal = inst;
+    this.ctorFactoryThis = inst;
+    if (md.body != null) {
+      this.#lowerStmt(md.body as Statement);
+    }
+    if (this.reachable) {
+      this.#emitReturn(inst);
+    }
+  }
+
+  #evalCtorField(
+    ct: ClassType,
+    rawName: String,
+    valueExpr: Expression,
+    fieldOrder: GrowableArray<String>,
+    fieldMap: HashMap<String, i32>,
+  ): void {
+    var actualName = rawName;
+    if (ct.fieldSetterNames != null) {
+      let mapping = ct.fieldSetterNames as HashMap<String, String>;
+      if (let (true, mapped) = mapping.get(rawName)) {
+        actualName = mapped;
+      }
+    }
+    let mi = lookupClassMember(ct, actualName) ?? lookupClassMember(ct, rawName);
+    let fieldT = if (mi != null) {
+      canonicalType(mi.type)
+    } else {
+      canonicalType(this.#nodeType(valueExpr as Node))
+    };
+    if (!isSupportedValueType(fieldT)) {
+      this.#bail('unsupported constructor field type');
+    }
+    let v = this.#lowerExpr(valueExpr, fieldT);
+    if (!this.reachable) {
+      return;
+    }
+    let coerced = this.#coerceValue(v, fieldT);
+    if (!fieldMap.has(actualName)) {
+      fieldOrder.push(actualName);
+    }
+    fieldMap[actualName] = coerced;
   }
 
   #collectAndLowerOlds(contracts: GrowableArray<ContractClause>): void {
@@ -1183,14 +1488,24 @@ final class OpenFunctionLowerer {
     }
   }
 
-  #lowerContractClause(clause: ContractClause): void {
+  #lowerContractClause(
+    clause: ContractClause,
+    header: i32 = -1,
+    subject: Parameter | Expression | null = null,
+    isFact: boolean = false,
+  ): void {
     if (!this.reachable) {
       return;
     }
     let prevNode = this.b.sourceNode;
     this.b.sourceNode = clause as Node;
-    let entryBlock = this.b.currentBlock();
-    let entryPos = this.body.blocks[entryBlock].insts.length;
+    // Isolate each clause check in its own `clauseB` entry block so specialization
+    // can bypass inactive `spec`/`debug`/`isFact` or proved-cast clauses without
+    // touching unreached symbols inside their conditions.
+    let clauseB = this.b.newBlock();
+    this.b.br(clauseB, emptyArgs());
+    this.b.switchTo(clauseB);
+    this.reachable = true;
     let first = this.body.instCount();
     let cond = this.#lowerExpr(clause.condition, new BooleanType());
     if (!this.reachable) {
@@ -1209,7 +1524,8 @@ final class OpenFunctionLowerer {
     let sources = this.body.sources;
     if (sources != null) {
       sources.clauses.push(new OpenClauseCheck(
-        clause, cond, first, checkInst, passB, entryBlock, entryPos,
+        clause, cond, first, checkInst, passB, clauseB, 0,
+        header, subject, isFact, false,
       ));
     }
 
@@ -1218,11 +1534,107 @@ final class OpenFunctionLowerer {
     this.b.sourceNode = prevNode;
   }
 
+  #bindClauseSelf(clause: ContractClause, value: i32): void {
+    let selfSym = this.model.resolveDeclaration(clause as Node);
+    if (selfSym == null) {
+      this.#bail('refinement clause missing self symbol');
+    }
+    let selfT = this.#typeOfVal(value);
+    this.bindingTypes[selfSym.id] = selfT;
+    this.env[selfSym.id] = value;
+  }
+
+  #lowerRefinementChecks(cast: AsExpression, clauses: GrowableArray<ContractClause>, value: i32): void {
+    for (let clause in clauses) {
+      if (!this.reachable) { return; }
+      this.#bindClauseSelf(clause, value);
+      this.#lowerContractClause(clause, -1, cast as Expression, false);
+    }
+  }
+
+  #lowerRefinementFact(subject: Parameter | Expression, clauses: GrowableArray<ContractClause>, value: i32): void {
+    if (this.inRefinementFact || !this.reachable) { return; }
+    this.inRefinementFact = true;
+    for (let clause in clauses) {
+      if (!this.reachable) { break; }
+      this.#bindClauseSelf(clause, value);
+      this.#lowerContractClause(clause, -1, subject, true);
+    }
+    this.inRefinementFact = false;
+  }
+
+  #lowerRefinementTest(clauses: GrowableArray<ContractClause>, value: i32): i32 {
+    let bt = new BooleanType();
+    let bOpen = this.#openTypeOf(bt);
+    var mergeB = -1;
+    var answer = -1;
+    for (var i = 0; i < clauses.length; i += 1) {
+      let clause = clauses[i];
+      this.#bindClauseSelf(clause, value);
+      let prevNode = this.b.sourceNode;
+      this.b.sourceNode = clause as Node;
+      let holds = this.#lowerExpr(clause.condition, bt);
+      this.b.sourceNode = prevNode;
+      if (!this.reachable) { break; }
+      if (clauses.length == 1) {
+        return holds;
+      }
+      if (mergeB < 0) {
+        mergeB = this.b.newBlock();
+        answer = this.b.blockParam(mergeB, bOpen);
+        this.#recordValType(answer, bt);
+      }
+      if (i == clauses.length - 1) {
+        this.b.br(mergeB, oneArg(holds));
+      } else {
+        let nextB = this.b.newBlock();
+        let zero = this.#recordValType(this.b.constI32(0, bOpen), bt);
+        this.b.brIf(holds, nextB, emptyArgs(), mergeB, oneArg(zero));
+        this.b.switchTo(nextB);
+        this.reachable = true;
+      }
+    }
+    if (mergeB < 0) {
+      return -1;
+    }
+    this.b.switchTo(mergeB);
+    this.reachable = true;
+    return answer;
+  }
+
+  #lowerValueRefinement(expr: Expression, value: i32): void {
+    if (!this.reachable || this.inRefinementFact || value < 0) { return; }
+    if (expr is NumberLiteral || expr is StringLiteral || expr is BooleanLiteral ||
+        expr is AsExpression || expr is AssignmentExpression) {
+      return;
+    }
+    if (expr is Identifier) {
+      let sym = this.model.resolve(expr as Node);
+      if (sym != null) {
+        let {isMutable, declaration} = sym.resolveTarget();
+        if (!isMutable && (declaration is Parameter || declaration is ContractClause)) {
+          return;
+        }
+      }
+    }
+    let written = this.model.valueTypeOf(expr);
+    if (!(written is TypeAliasType)) { return; }
+    let conds = refinementConditions(written);
+    if (conds.length > 0) {
+      this.#lowerRefinementFact(expr, conds, value);
+    }
+  }
+
   #emitReturn(valIn: i32): void {
-    let val = if (valIn >= 0 && !isVoidOrNeverType(this.returnSemType)) {
-      this.#coerceValue(valIn, this.returnSemType)
+    let effVal = if (valIn < 0 && this.ctorFactoryThis >= 0) {
+      this.ctorFactoryThis
     } else {
       valIn
+    };
+    let val = if (effVal >= 0 && !isVoidOrNeverType(this.returnSemType)) {
+      this.#coerceValue(effVal, this.returnSemType)
+    } else {
+      effVal
     };
     if (this.hasEnsures) {
       if (isVoidOrNeverType(this.returnSemType)) {
@@ -1399,9 +1811,6 @@ final class OpenFunctionLowerer {
         this.#bail('unresolved local declaration');
       }
       let rawT = this.#bindingType(sym);
-      if (hasRefinement(rawT)) {
-        this.#bail('refinement local variable');
-      }
       if (!isSupportedValueType(rawT)) {
         this.#bail('unsupported local variable type');
       }
@@ -1468,7 +1877,7 @@ final class OpenFunctionLowerer {
         this.#bail('unresolved pattern identifier');
       }
       let rawT = this.#bindingType(sym);
-      if (hasRefinement(rawT) || !isSupportedValueType(rawT)) {
+      if (!isSupportedValueType(rawT)) {
         this.#bail('unsupported pattern binding type');
       }
       this.#bindSymbol(sym, val, canonicalType(rawT));
@@ -1641,13 +2050,13 @@ final class OpenFunctionLowerer {
     this.reachable = true;
     if (ws.invariants != null) {
       for (let inv in ws.invariants) {
-        this.#lowerContractClause(inv);
+        this.#lowerContractClause(inv, headB);
       }
     }
     if (ws.test is LetPatternCondition) {
       let cond = ws.test as LetPatternCondition;
       let initRaw = this.#nodeType(cond.init as Node);
-      if (hasRefinement(initRaw) || !isSupportedValueType(initRaw)) {
+      if (!isSupportedValueType(initRaw)) {
         this.#bail('unsupported while-let init type');
       }
       let initT = canonicalType(initRaw);
@@ -1720,7 +2129,7 @@ final class OpenFunctionLowerer {
     this.reachable = true;
     if (fs.invariants != null) {
       for (let inv in fs.invariants) {
-        this.#lowerContractClause(inv);
+        this.#lowerContractClause(inv, headB);
       }
     }
     let test = fs.test;
@@ -1765,19 +2174,21 @@ final class OpenFunctionLowerer {
   }
 
   #lowerForIn(fis: ForInStatement): void {
-    let invs = fis.invariants;
-    if (fis.isAwait || (invs != null && invs.length > 0)) {
-      this.#bail('for-await or for-in invariants');
+    if (fis.isAwait) {
+      this.#bail('for-await');
     }
+    let invs = fis.invariants;
     let rawIterNodeT = canonicalType(this.#nodeType(fis.iterable as Node));
     if (rawIterNodeT is ClassType) {
       var canonCls = rawIterNodeT;
       while (canonCls.genericSource != null) {
         canonCls = canonCls.genericSource as ClassType;
       }
-      if (isWellKnown(WellKnown.BoundedRangeClass, canonCls.name, canonCls.sourcePath) ||
-          isWellKnown(WellKnown.FromRangeClass, canonCls.name, canonCls.sourcePath)) {
-        this.#bail('for-in over range');
+      let isBounded = isWellKnown(WellKnown.BoundedRangeClass, canonCls.name, canonCls.sourcePath);
+      let isFrom = isWellKnown(WellKnown.FromRangeClass, canonCls.name, canonCls.sourcePath);
+      if (isBounded || isFrom) {
+        this.#lowerForInRange(fis, rawIterNodeT, isBounded);
+        return;
       }
       if (isWellKnown(WellKnown.GrowableArrayClass, canonCls.name, canonCls.sourcePath)) {
         let targs = rawIterNodeT.typeArguments;
@@ -1808,6 +2219,11 @@ final class OpenFunctionLowerer {
 
         this.b.switchTo(headB);
         this.reachable = true;
+        if (invs != null) {
+          for (let inv in invs) {
+            this.#lowerContractClause(inv, headB);
+          }
+        }
         let curIdx = this.#recordValType(this.b.varGet(idxVar, i32Open), i32t);
         let cond = this.#recordValType(
           this.b.binary(IrOp.i32_lt_s, this.#openTypeOf(bt), curIdx, len),
@@ -1870,6 +2286,11 @@ final class OpenFunctionLowerer {
 
       this.b.switchTo(headB);
       this.reachable = true;
+      if (invs != null) {
+        for (let inv in invs) {
+          this.#lowerContractClause(inv, headB);
+        }
+      }
       let curIdx = this.#recordValType(this.b.varGet(idxVar, i32Open), i32t);
       let cond = this.#recordValType(
         this.b.binary(IrOp.i32_lt_s, this.#openTypeOf(bt), curIdx, len),
@@ -1907,7 +2328,7 @@ final class OpenFunctionLowerer {
 
     // Synchronous Iterable / Iterator protocol loop.
     let rawIterElem = findIterableElementType(srcT);
-    if (rawIterElem == null || hasRefinement(rawIterElem) ||
+    if (rawIterElem == null ||
         !isSupportedValueType(rawIterElem) || isVoidOrNeverType(canonicalType(rawIterElem))) {
       this.#bail('for-in on unsupported iterable');
     }
@@ -1931,6 +2352,11 @@ final class OpenFunctionLowerer {
 
     this.b.switchTo(headB);
     this.reachable = true;
+    if (invs != null) {
+      for (let inv in invs) {
+        this.#lowerContractClause(inv, headB);
+      }
+    }
     let nextRef = this.b.addRef(new OpenRefIterNext(srcT, elemC));
     let step = this.b.callFunc(nextRef, oneArg(iter), null);
     let ok = this.#recordValType(this.b.emit(IrOp.mv_get, bOpen, step, 0), bt);
@@ -1948,6 +2374,94 @@ final class OpenFunctionLowerer {
       this.b.br(headB, emptyArgs());
     }
     this.loopStack.pop();
+
+    this.b.switchTo(exitB);
+    this.reachable = true;
+  }
+
+  #lowerForInRange(fis: ForInStatement, rangeCt: ClassType, bounded: boolean): void {
+    let i32t = new I32Type();
+    let i32Open = this.#openTypeOf(i32t);
+    let bt = new BooleanType();
+    let bOpen = this.#openTypeOf(bt);
+    var start = -1;
+    var end = -1;
+    let iterableExpr = fis.iterable;
+    if (iterableExpr is RangeExpression) {
+      let startExpr = iterableExpr.start;
+      let endExpr = iterableExpr.end;
+      if (startExpr == null || (bounded && endExpr == null)) {
+        this.#bail('for-in range literal shape');
+      }
+      start = this.#lowerExpr(startExpr, i32t);
+      if (!this.reachable) { return; }
+      if (bounded) {
+        end = this.#lowerExpr(endExpr as Expression, i32t);
+        if (!this.reachable) { return; }
+      }
+    } else {
+      let rangeVal = this.#lowerExpr(iterableExpr, null, true);
+      if (!this.reachable) { return; }
+      let startRef = this.b.addRef(new OpenRefMember(rangeCt, 'start', false));
+      start = this.#recordValType(this.b.openMemberGet(rangeVal, startRef, i32Open), i32t);
+      if (bounded) {
+        let endRef = this.b.addRef(new OpenRefMember(rangeCt, 'end', false));
+        end = this.#recordValType(this.b.openMemberGet(rangeVal, endRef, i32Open), i32t);
+      }
+    }
+    let idxVar = this.b.newVar(i32Open);
+    this.b.varSet(idxVar, start);
+
+    let headB = this.b.newBlock();
+    let bodyB = this.b.newBlock();
+    let stepB = this.b.newBlock();
+    let exitB = this.b.newBlock();
+    this.b.br(headB, emptyArgs());
+
+    this.b.switchTo(headB);
+    this.reachable = true;
+    let invs = fis.invariants;
+    if (invs != null) {
+      for (let inv in invs) {
+        this.#lowerContractClause(inv, headB);
+      }
+    }
+    let curIdx = this.#recordValType(this.b.varGet(idxVar, i32Open), i32t);
+    if (bounded) {
+      let done = this.#recordValType(this.b.binary(IrOp.i32_ge_s, bOpen, curIdx, end), bt);
+      this.b.brIf(done, exitB, emptyArgs(), bodyB, emptyArgs());
+      this.b.switchTo(bodyB);
+      this.reachable = true;
+    } else {
+      this.b.br(bodyB, emptyArgs());
+      this.b.switchTo(bodyB);
+      this.reachable = true;
+    }
+    this.#bindIrrefutablePattern(fis.pattern as Node, curIdx, i32t);
+    this.loopStack.push(new LoopTargets(stepB, exitB));
+    this.#lowerStmt(fis.body);
+    if (this.reachable) {
+      this.b.br(stepB, emptyArgs());
+    }
+    this.loopStack.pop();
+
+    this.b.switchTo(stepB);
+    this.reachable = true;
+    let stepIdx = this.#recordValType(this.b.varGet(idxVar, i32Open), i32t);
+    if (!bounded) {
+      let maxVal = this.b.constI32(2147483647, i32Open);
+      let atMax = this.#recordValType(this.b.binary(IrOp.i32_eq, bOpen, stepIdx, maxVal), bt);
+      let contB = this.b.newBlock();
+      this.b.brIf(atMax, exitB, emptyArgs(), contB, emptyArgs());
+      this.b.switchTo(contB);
+      this.reachable = true;
+    }
+    let nextIdx = this.#recordValType(
+      this.b.binary(IrOp.i32_add, i32Open, stepIdx, this.b.constI32(1, i32Open)),
+      i32t,
+    );
+    this.b.varSet(idxVar, nextIdx);
+    this.b.br(headB, emptyArgs());
 
     this.b.switchTo(exitB);
     this.reachable = true;
@@ -1997,6 +2511,7 @@ final class OpenFunctionLowerer {
       case IndexExpression as ie: this.#lowerIndexRead(ie)
       case MemberExpression as me: this.#lowerMemberRead(me)
       case FunctionExpression as fe: this.#lowerFunctionExpression(fe)
+      case RangeExpression as re: this.#lowerRangeExpr(re)
       case ThrowExpression as te: this.#lowerThrow(te)
       case TryExpression as tryE: this.#lowerTry(tryE, expected)
       case _: this.#bail('unsupported expression')
@@ -2006,8 +2521,34 @@ final class OpenFunctionLowerer {
     } else {
       result
     };
+    if (this.reachable && adapted >= 0) {
+      this.#lowerValueRefinement(expr, adapted);
+    }
     this.b.sourceNode = prevNode;
     return adapted;
+  }
+
+  #lowerRangeExpr(re: RangeExpression): i32 {
+    let rawT = this.#nodeType(re as Node);
+    let dst = canonicalType(rawT);
+    if (!isConcreteClass(dst)) {
+      this.#bail('range of non-concrete class');
+    }
+    let ct = dst as ClassType;
+    let i32t = new I32Type();
+    let args = new Array<i32>();
+    if (re.start != null) {
+      let s = this.#lowerExpr(re.start as Expression, i32t);
+      if (!this.reachable) { return -1; }
+      args.push(s);
+    }
+    if (re.end != null) {
+      let e = this.#lowerExpr(re.end as Expression, i32t);
+      if (!this.reachable) { return -1; }
+      args.push(e);
+    }
+    let nref = this.b.addRef(new OpenRefNew(ct, '<constructor>'));
+    return this.#recordValType(this.b.callFunc(nref, args, this.#openTypeOf(ct)), ct);
   }
 
   #lowerNumberLiteral(lit: NumberLiteral, expected: Type | null): i32 {
@@ -2066,6 +2607,18 @@ final class OpenFunctionLowerer {
     return this.thisVal;
   }
 
+  #unwrapInterfaceIfNeeded(val: i32, valT: Type): i32 {
+    let inner = nullableInner(valT) ?? valT;
+    if (isConcreteInterface(inner)) {
+      let it = inner as InterfaceType;
+      let isNull = nullableInner(valT) != null;
+      let uref = this.b.addRef(new OpenRefIfaceUnwrap(it, isNull));
+      let anyT = new AnyRefType();
+      return this.#recordValType(this.b.callFunc(uref, oneArg(val), this.#openTypeOf(anyT)), anyT);
+    }
+    return val;
+  }
+
   /**
    * Emits `ref_as_non_null` or `ref_cast` when flow narrowing gave an
    * expression a narrower type than the SSA value's static type.
@@ -2083,6 +2636,10 @@ final class OpenFunctionLowerer {
           return this.#recordValType(this.b.refCast(val, this.#openTypeOf(want)), want);
         }
       }
+      if (isConcreteInterface(curInner) && isConcreteClass(want)) {
+        let inst = this.#unwrapInterfaceIfNeeded(val, cur);
+        return this.#recordValType(this.b.refCast(inst, this.#openTypeOf(want)), want);
+      }
       if (isConcreteInterface(want) &&
           !(isConcreteInterface(curInner) &&
             getInterfaceKey(curInner as InterfaceType) == getInterfaceKey(want as InterfaceType))) {
@@ -2090,6 +2647,10 @@ final class OpenFunctionLowerer {
         return this.#recordValType(this.b.openTypeCast(val, tref, this.#openTypeOf(want)), want);
       }
       return this.#recordValType(this.b.refAsNonNull(val, this.#openTypeOf(want)), want);
+    }
+    if (isConcreteInterface(cur) && isConcreteClass(want)) {
+      let inst = this.#unwrapInterfaceIfNeeded(val, cur);
+      return this.#recordValType(this.b.refCast(inst, this.#openTypeOf(want)), want);
     }
     if (isConcreteClass(cur) && isConcreteClass(want)) {
       let curCt = cur as ClassType;
@@ -2288,7 +2849,7 @@ final class OpenFunctionLowerer {
     if (!isSupportedScalar(lt) || !isSupportedScalar(rt)) {
       if (op != '==' && op != '!=') {
         let rawBinRes = this.#nodeType(be as Node);
-        if (!hasRefinement(rawBinRes) && isSupportedValueType(rawBinRes)) {
+        if (isSupportedValueType(rawBinRes)) {
           let binResT = canonicalType(rawBinRes);
           let ov = this.model.getResolvedOverload(be as Node);
           if (isConcreteInterface(lt)) {
@@ -2639,14 +3200,14 @@ final class OpenFunctionLowerer {
       }
       let ov = this.model.getResolvedOverload(ae as Node);
       let idxRawT = this.#nodeType(lhs.index as Node);
-      if (hasRefinement(idxRawT) || !isSupportedValueType(idxRawT)) {
+      if (!isSupportedValueType(idxRawT)) {
         this.#bail('unsupported operator index key type');
       }
       let idxC = canonicalType(idxRawT);
       let idxVal = this.#coerceValue(this.#lowerExpr(lhs.index, idxC), idxC);
       if (!this.reachable) { return -1; }
       let valRawT = this.#nodeType(ae.value as Node);
-      if (hasRefinement(valRawT) || !isSupportedValueType(valRawT)) {
+      if (!isSupportedValueType(valRawT)) {
         this.#bail('unsupported operator index value type');
       }
       let valC = canonicalType(valRawT);
@@ -2783,9 +3344,74 @@ final class OpenFunctionLowerer {
     return param;
   }
 
+  #superClassOfThis(): ClassType {
+    let ct = this.lexicalClassType;
+    if (ct == null) {
+      this.#bail('super outside class');
+    }
+    let sup = ct.superType;
+    if (sup == null || sup.isExtension || sup.isResource || typeContainsTypeParameter(sup)) {
+      this.#bail('super without concrete superclass');
+    }
+    return sup;
+  }
+
+  #lowerSuperRead(me: MemberExpression): i32 {
+    if (this.thisVal < 0) {
+      this.#bail('super read without this');
+    }
+    let superCt = this.#superClassOfThis();
+    let propName = accessKeyOf(this.model, me);
+    if (propName.startsWith('#')) {
+      this.#bail('super private read');
+    }
+    let rawRes = this.#nodeType(me as Node);
+    if (!isSupportedValueType(rawRes)) {
+      this.#bail('unsupported super read type');
+    }
+    let resT = canonicalType(rawRes);
+    let sref = this.b.addRef(new OpenRefSuperMember(superCt, propName, false));
+    return this.#recordValType(this.b.callFunc(sref, oneArg(this.thisVal), this.#openTypeOf(resT)), resT);
+  }
+
+  #lowerSuperWrite(ae: AssignmentExpression, me: MemberExpression, op: String | null): i32 {
+    if (this.thisVal < 0) {
+      this.#bail('super write without this');
+    }
+    let superCt = this.#superClassOfThis();
+    let propName = accessKeyOf(this.model, me);
+    if (propName.startsWith('#')) {
+      this.#bail('super private write');
+    }
+    let rawMemT = this.#nodeType(me as Node);
+    if (!isSupportedValueType(rawMemT)) {
+      this.#bail('unsupported super write type');
+    }
+    let memT = canonicalType(rawMemT);
+    var val = -1;
+    if (op == null) {
+      val = this.#lowerExpr(ae.value, memT);
+    } else {
+      let cur = this.#lowerSuperRead(me);
+      if (!this.reachable) { return -1; }
+      let rhs = this.#lowerExpr(ae.value, memT);
+      if (!this.reachable) { return -1; }
+      if (!isSupportedScalar(memT)) { this.#bail('non-scalar super compound assign'); }
+      val = this.#emitScalarBinary(op, cur, rhs, memT);
+    }
+    if (!this.reachable) { return -1; }
+    val = this.#coerceValue(val, memT);
+    let sref = this.b.addRef(new OpenRefSuperMember(superCt, propName, true));
+    this.b.callFunc(sref, twoArgs(this.thisVal, val), null);
+    return val;
+  }
+
   #lowerMemberAssign(ae: AssignmentExpression, me: MemberExpression, op: String | null): i32 {
-    if (hasOptionalChainStep(me as Expression) || me.isSymbolAccess || me.object is SuperExpression) {
-      this.#bail('optional, symbol, or super member assign');
+    if (hasOptionalChainStep(me as Expression) || me.isSymbolAccess) {
+      this.#bail('optional or symbol member assign');
+    }
+    if (me.object is SuperExpression) {
+      return this.#lowerSuperWrite(ae, me, op);
     }
     let propName = accessKeyOf(this.model, me);
     if (this.model.isStaticAccess(me as Node)) {
@@ -2799,7 +3425,7 @@ final class OpenFunctionLowerer {
       }
       let ct = objC as ClassType;
       let rawMemT = this.#nodeType(me as Node);
-      if (hasRefinement(rawMemT) || !isSupportedValueType(rawMemT)) {
+      if (!isSupportedValueType(rawMemT)) {
         this.#bail('unsupported static member assign type');
       }
       let memT = canonicalType(rawMemT);
@@ -2831,7 +3457,7 @@ final class OpenFunctionLowerer {
       }
       let it = objT as InterfaceType;
       let rawMemT = this.#nodeType(me as Node);
-      if (hasRefinement(rawMemT) || !isSupportedValueType(rawMemT)) {
+      if (!isSupportedValueType(rawMemT)) {
         this.#bail('unsupported interface member assign type');
       }
       let memT = canonicalType(rawMemT);
@@ -2850,7 +3476,7 @@ final class OpenFunctionLowerer {
       this.#bail('unsupported private member assign');
     }
     let rawMemT = this.#nodeType(me as Node);
-    if (hasRefinement(rawMemT) || !isSupportedValueType(rawMemT)) {
+    if (!isSupportedValueType(rawMemT)) {
       this.#bail('unsupported member assign type');
     }
     let memT = canonicalType(rawMemT);
@@ -2872,13 +3498,20 @@ final class OpenFunctionLowerer {
   }
 
   #lowerIs(isExpr: IsExpression): i32 {
-    if (this.model.templateCheckOf(isExpr) != null ||
-        this.model.refinementChecksOf(isExpr) != null) {
-      this.#bail('template or refinement is check');
+    if (this.model.templateCheckOf(isExpr) != null) {
+      this.#bail('template is check');
+    }
+    let refClauses = this.model.refinementChecksOf(isExpr);
+    if (refClauses != null) {
+      let operand = this.#lowerExpr(isExpr.expression, null);
+      if (!this.reachable) {
+        return -1;
+      }
+      return this.#lowerRefinementTest(refClauses, operand);
     }
     let targetRaw = this.model.getNodeType(isExpr.typeAnnotation as Node);
-    if (targetRaw == null || hasRefinement(targetRaw)) {
-      this.#bail('untyped or refined is target');
+    if (targetRaw == null) {
+      this.#bail('untyped is target');
     }
     let targetC = canonicalType(targetRaw);
     let val = this.#lowerExpr(isExpr.expression, null);
@@ -2892,7 +3525,8 @@ final class OpenFunctionLowerer {
     let bt = new BooleanType();
     let bOpen = this.#openTypeOf(bt);
     if (isConcreteClass(targetC)) {
-      return this.#recordValType(this.b.refTest(val, this.#openTypeOf(targetC), bOpen), bt);
+      let subject = this.#unwrapInterfaceIfNeeded(val, srcT);
+      return this.#recordValType(this.b.refTest(subject, this.#openTypeOf(targetC), bOpen), bt);
     }
     if (targetC is InterfaceType && !typeContainsTypeParameter(targetC)) {
       let tref = this.b.addRef(new OpenRefTypeTest(targetC, false, false));
@@ -2902,10 +3536,19 @@ final class OpenFunctionLowerer {
   }
 
   #lowerAs(asExpr: AsExpression): i32 {
-    let rawTarget = this.#nodeType(asExpr as Node);
-    if (hasRefinement(rawTarget)) {
-      this.#bail('refinement as cast');
+    if (this.model.templateCheckOf(asExpr) != null) {
+      this.#bail('template as cast');
     }
+    let result = this.#lowerAsValue(asExpr);
+    let refClauses = this.model.refinementChecksOf(asExpr);
+    if (refClauses != null && this.reachable && result >= 0) {
+      this.#lowerRefinementChecks(asExpr, refClauses, result);
+    }
+    return result;
+  }
+
+  #lowerAsValue(asExpr: AsExpression): i32 {
+    let rawTarget = this.#nodeType(asExpr as Node);
     let dst = canonicalType(rawTarget);
     let litCtx: Type | null = if (isSupportedScalar(dst) && !(dst is BooleanType) &&
         (asExpr.expression is NumberLiteral ||
@@ -2960,6 +3603,10 @@ final class OpenFunctionLowerer {
       }
       return this.#recordValType(this.b.refCast(val, this.#openTypeOf(dst)), dst);
     }
+    if (isConcreteInterface(srcInner) && isConcreteClass(dstInner)) {
+      let subject = this.#unwrapInterfaceIfNeeded(val, src);
+      return this.#recordValType(this.b.refCast(subject, this.#openTypeOf(dst)), dst);
+    }
     if ((isSupportedRefType(srcInner)) &&
         dstInner is InterfaceType && !typeContainsTypeParameter(dstInner)) {
       if (this.model.getInterfaceAdaptation(asExpr as Expression) != null) {
@@ -2985,20 +3632,111 @@ final class OpenFunctionLowerer {
     this.#bail('unsupported as conversion');
   }
 
+  #lowerCallArgs(
+    callNode: Node,
+    argExprs: GrowableArray<Expression>,
+    fnType: FunctionType | null,
+    receiverVal: i32,
+    outArgs: GrowableArray<i32>,
+  ): void {
+    let orig = this.model.getOriginalArgCount(callNode);
+    let hasDefaults = orig >= 0 && orig < argExprs.length;
+    let paramSyms = if (hasDefaults && fnType != null) fnType.parameterSymbols else null;
+    let ownerT = if (hasDefaults) this.model.getDefaultArgsOwner(callNode) else null;
+    let ownerClass = if (ownerT is ClassType) ownerT else null;
+    let computedVals = new Array<i32>(argExprs.length);
+    for (var i = 0; i < argExprs.length; i += 1) {
+      let paramT = if (fnType != null && i < fnType.parameters.length &&
+          !typeContainsTypeParameter(fnType.parameters[i])) {
+        fnType.parameters[i]
+      } else {
+        this.#nodeType(argExprs[i] as Node)
+      };
+      let pt = canonicalType(paramT);
+      if (!isSupportedValueType(pt)) {
+        this.#bail('unsupported call arg type');
+      }
+      var v = -1;
+      if (!hasDefaults || i < orig) {
+        v = this.#lowerExpr(argExprs[i], pt);
+      } else {
+        let savedThis = this.thisVal;
+        let savedLex = this.lexicalClassType;
+        let savedSyms = new Array<SymbolId>();
+        let savedHasEnv = new Array<boolean>();
+        let savedEnv = new Array<i32>();
+        let savedHasType = new Array<boolean>();
+        let savedTypes = new Array<Type>();
+        if (paramSyms != null) {
+          for (var j = 0; j < computedVals.length && j < paramSyms.length; j += 1) {
+            let sid = paramSyms[j];
+            if (sid == noSymbolId) { continue; }
+            savedSyms.push(sid);
+            if (let (true, prevV) = this.env.get(sid)) {
+              savedHasEnv.push(true);
+              savedEnv.push(prevV);
+            } else {
+              savedHasEnv.push(false);
+              savedEnv.push(-1);
+            }
+            if (let (true, prevT) = this.bindingTypes.get(sid)) {
+              savedHasType.push(true);
+              savedTypes.push(prevT);
+            } else {
+              savedHasType.push(false);
+              savedTypes.push(new VoidType());
+            }
+            this.env[sid] = computedVals[j];
+            this.bindingTypes[sid] = this.#typeOfVal(computedVals[j]);
+          }
+        }
+        if (receiverVal >= 0) {
+          this.thisVal = receiverVal;
+        }
+        if (ownerClass != null) {
+          this.lexicalClassType = ownerClass;
+        }
+        var lowerErr: Error | null = null;
+        try {
+          v = this.#lowerExpr(argExprs[i], pt);
+        } catch (e) {
+          lowerErr = e;
+        }
+        this.thisVal = savedThis;
+        this.lexicalClassType = savedLex;
+        for (var j = 0; j < savedSyms.length; j += 1) {
+          let sid = savedSyms[j];
+          if (savedHasEnv[j]) {
+            this.env[sid] = savedEnv[j];
+          } else {
+            this.env.delete(sid);
+          }
+          if (savedHasType[j]) {
+            this.bindingTypes[sid] = savedTypes[j];
+          } else {
+            this.bindingTypes.delete(sid);
+          }
+        }
+        if (lowerErr != null) {
+          throw lowerErr;
+        }
+      }
+      if (!this.reachable) {
+        return;
+      }
+      let coerced = this.#coerceValue(v, pt);
+      computedVals.push(coerced);
+      outArgs.push(coerced);
+    }
+  }
+
   #lowerNew(ne: NewExpression): i32 {
     let rawT = this.#nodeType(ne as Node);
-    if (hasRefinement(rawT)) {
-      this.#bail('refinement new');
-    }
     let dst = canonicalType(rawT);
     if (!isConcreteClass(dst) || (dst as ClassType).isAbstract) {
       this.#bail('new of non-concrete class');
     }
     let ct = dst as ClassType;
-    let origArgs = this.model.getOriginalArgCount(ne as Node);
-    if (origArgs >= 0 && origArgs < ne.args.length) {
-      this.#bail('new with injected default arguments');
-    }
     if (this.model.getResolvedOverload(ne as Node) != null) {
       this.#bail('overloaded constructor');
     }
@@ -3033,16 +3771,8 @@ final class OpenFunctionLowerer {
       this.#bail('constructor overload or arity mismatch');
     }
     let args = new Array<i32>(ne.args.length);
-    for (var i = 0; i < ne.args.length; i += 1) {
-      let pt = ctorType.parameters[i];
-      if (hasRefinement(pt) || !isSupportedValueType(pt)) {
-        this.#bail('unsupported constructor arg type');
-      }
-      let ptC = canonicalType(pt);
-      let v = this.#lowerExpr(ne.args[i], ptC);
-      if (!this.reachable) { return -1; }
-      args.push(this.#coerceValue(v, ptC));
-    }
+    this.#lowerCallArgs(ne as Node, ne.args, ctorType, -1, args);
+    if (!this.reachable) { return -1; }
     let nref = this.b.addRef(new OpenRefNew(ct, ctorName));
     return this.#recordValType(this.b.callFunc(nref, args, this.#openTypeOf(ct)), ct);
   }
@@ -3141,10 +3871,6 @@ final class OpenFunctionLowerer {
     if (fnType.typeParameters != null && fnType.typeParameters.length > 0) {
       this.#bail('generic callee');
     }
-    let origArgs = this.model.getOriginalArgCount(ce as Node);
-    if (origArgs >= 0 && origArgs < ce.args.length) {
-      this.#bail('call with injected default arguments');
-    }
     if (fnType.parameters.length != ce.args.length) {
       this.#bail('default or rest call arguments');
     }
@@ -3152,16 +3878,9 @@ final class OpenFunctionLowerer {
       this.#bail('unsupported call return type');
     }
     let args = new Array<i32>(ce.args.length);
-    for (var i = 0; i < ce.args.length; i += 1) {
-      let pt = canonicalType(fnType.parameters[i]);
-      if (!isSupportedValueType(pt)) {
-        this.#bail('unsupported call arg type');
-      }
-      let v = this.#lowerExpr(ce.args[i], pt);
-      if (!this.reachable) {
-        return -1;
-      }
-      args.push(this.#coerceValue(v, pt));
+    this.#lowerCallArgs(ce as Node, ce.args, fnType, -1, args);
+    if (!this.reachable) {
+      return -1;
     }
     let retT = canonicalType(fnType.returnType);
     let fref = this.b.addRef(new OpenRefFunc(target.modulePath, target.id, target.name, null));
@@ -3179,6 +3898,54 @@ final class OpenFunctionLowerer {
     return this.#recordValType(this.b.callFunc(fref, args, this.#openTypeOf(retT)), retT);
   }
 
+  #lowerSuperMethodCall(ce: CallExpression, me: MemberExpression, isTail: boolean): i32 {
+    if (isTail) {
+      this.#bail('tail super method call');
+    }
+    if (this.thisVal < 0) {
+      this.#bail('super method call without this');
+    }
+    let superCt = this.#superClassOfThis();
+    let propName = accessKeyOf(this.model, me);
+    if (propName.startsWith('#')) {
+      this.#bail('super private method call');
+    }
+    let resolvedOv = this.model.getResolvedOverload(ce as Node);
+    let rawCalleeT = this.model.getNodeType(me as Node);
+    let fnType = if (resolvedOv != null && !typeContainsTypeParameter(resolvedOv)) {
+      resolvedOv
+    } else if (rawCalleeT is FunctionType) {
+      rawCalleeT
+    } else {
+      this.#bail('non-function super method callee type');
+    };
+    if (fnType.typeParameters != null && fnType.typeParameters.length > 0) {
+      this.#bail('generic super method call');
+    }
+    if (fnType.parameters.length != ce.args.length) {
+      this.#bail('arity-mismatched super method call');
+    }
+    let callResRaw = this.model.getNodeType(ce as Node) ?? fnType.returnType;
+    if (!isSupportedReturnType(fnType.returnType) || !isSupportedReturnType(callResRaw)) {
+      this.#bail('unsupported super method call return type');
+    }
+    let retT = canonicalType(callResRaw);
+    let args = growable<i32>([this.thisVal]);
+    this.#lowerCallArgs(ce as Node, ce.args, fnType, this.thisVal, args);
+    if (!this.reachable) { return -1; }
+    let slotName = if (resolvedOv != null) propName + getSignatureKey(resolvedOv) else propName;
+    let sref = this.b.addRef(new OpenRefSuperMethod(superCt, slotName));
+    if (isVoidOrNeverType(retT)) {
+      this.b.callFunc(sref, args, null);
+      if (retT is NeverType) {
+        this.b.unreachable();
+        this.reachable = false;
+      }
+      return -1;
+    }
+    return this.#recordValType(this.b.callFunc(sref, args, this.#openTypeOf(retT)), retT);
+  }
+
   #lowerMemberCall(ce: CallExpression, me: MemberExpression, isTail: boolean): i32 {
     if (hasOptionalChainStep(ce as Expression)) {
       if (isTail) {
@@ -3186,12 +3953,11 @@ final class OpenFunctionLowerer {
       }
       return this.#lowerOptionalChainExpr(ce as Expression);
     }
-    if (me.isSymbolAccess || me.object is SuperExpression) {
-      this.#bail('symbol or super method call');
+    if (me.isSymbolAccess) {
+      this.#bail('symbol method call');
     }
-    let origArgs = this.model.getOriginalArgCount(ce as Node);
-    if (origArgs >= 0 && origArgs < ce.args.length) {
-      this.#bail('method call with injected default arguments');
+    if (me.object is SuperExpression) {
+      return this.#lowerSuperMethodCall(ce, me, isTail);
     }
     let propName = accessKeyOf(this.model, me);
     let resolvedOv = this.model.getResolvedOverload(ce as Node);
@@ -3247,15 +4013,8 @@ final class OpenFunctionLowerer {
         }
       }
       let args = new Array<i32>(ce.args.length);
-      for (var i = 0; i < ce.args.length; i += 1) {
-        let pt = canonicalType(fnType.parameters[i]);
-        if (!isSupportedValueType(pt)) {
-          this.#bail('unsupported static method arg type');
-        }
-        let v = this.#lowerExpr(ce.args[i], pt);
-        if (!this.reachable) { return -1; }
-        args.push(this.#coerceValue(v, pt));
-      }
+      this.#lowerCallArgs(ce as Node, ce.args, fnType, -1, args);
+      if (!this.reachable) { return -1; }
       let slotName = if (resolvedOv != null) propName + getSignatureKey(resolvedOv) else propName;
       let sref = this.b.addRef(new OpenRefStaticMethod(ct, slotName));
       if (isTail) {
@@ -3295,10 +4054,6 @@ final class OpenFunctionLowerer {
   ): i32 {
     if (me.isSymbolAccess || me.object is SuperExpression) {
       this.#bail('symbol or super method call');
-    }
-    let origArgs = this.model.getOriginalArgCount(ce as Node);
-    if (origArgs >= 0 && origArgs < ce.args.length) {
-      this.#bail('method call with injected default arguments');
     }
     let propName = accessKeyOf(this.model, me);
     // Record fields and non-method class/interface fields/getters holding a
@@ -3364,20 +4119,8 @@ final class OpenFunctionLowerer {
         this.#bail('tail interface method call');
       }
       let args = growable<i32>([obj]);
-      for (var i = 0; i < ce.args.length; i += 1) {
-        let paramT = if (i < fnType.parameters.length && !typeContainsTypeParameter(fnType.parameters[i])) {
-          fnType.parameters[i]
-        } else {
-          this.#nodeType(ce.args[i] as Node)
-        };
-        let pt = canonicalType(paramT);
-        if (!isSupportedValueType(pt)) {
-          this.#bail('unsupported interface method arg type');
-        }
-        let v = this.#lowerExpr(ce.args[i], pt);
-        if (!this.reachable) { return -1; }
-        args.push(this.#coerceValue(v, pt));
-      }
+      this.#lowerCallArgs(ce as Node, ce.args, fnType, obj, args);
+      if (!this.reachable) { return -1; }
       let iref = this.b.addRef(new OpenRefInterfaceMethod(it, propName, null, resolvedOv));
       if (isVoidOrNeverType(retT)) {
         this.b.callFunc(iref, args, null);
@@ -3421,20 +4164,8 @@ final class OpenFunctionLowerer {
       }
     }
     let args = growable<i32>([obj]);
-    for (var i = 0; i < ce.args.length; i += 1) {
-      let paramT = if (i < fnType.parameters.length && !typeContainsTypeParameter(fnType.parameters[i])) {
-        fnType.parameters[i]
-      } else {
-        this.#nodeType(ce.args[i] as Node)
-      };
-      let pt = canonicalType(paramT);
-      if (!isSupportedValueType(pt)) {
-        this.#bail('unsupported method arg type');
-      }
-      let v = this.#lowerExpr(ce.args[i], pt);
-      if (!this.reachable) { return -1; }
-      args.push(this.#coerceValue(v, pt));
-    }
+    this.#lowerCallArgs(ce as Node, ce.args, fnType, obj, args);
+    if (!this.reachable) { return -1; }
     let slotName = if (resolvedOv != null) propName + getSignatureKey(resolvedOv) else propName;
     let mref = this.b.addRef(new OpenRefMethod(ct, propName, slotName, me as Node, null));
     if (isTail) {
@@ -3458,10 +4189,6 @@ final class OpenFunctionLowerer {
   }
 
   #lowerClosureCallOn(ce: CallExpression, callee: i32, isTail: boolean): i32 {
-    let origArgs = this.model.getOriginalArgCount(ce as Node);
-    if (origArgs >= 0 && origArgs < ce.args.length) {
-      this.#bail('closure call with injected default arguments');
-    }
     let calleeT = this.#typeOfVal(callee);
     if (!isConcreteFunction(calleeT)) {
       this.#bail('closure call on non-function type');
@@ -3485,15 +4212,8 @@ final class OpenFunctionLowerer {
     }
     let retT = canonicalType(effectiveRes);
     let allArgs = growable<i32>([callee]);
-    for (var i = 0; i < ce.args.length; i += 1) {
-      let pt = canonicalType(fnType.parameters[i]);
-      if (!isSupportedValueType(pt)) {
-        this.#bail('unsupported closure call arg type');
-      }
-      let v = this.#lowerExpr(ce.args[i], pt);
-      if (!this.reachable) { return -1; }
-      allArgs.push(this.#coerceValue(v, pt));
-    }
+    this.#lowerCallArgs(ce as Node, ce.args, fnType, -1, allArgs);
+    if (!this.reachable) { return -1; }
     let cref = this.b.addRef(new OpenRefClosureCall(fnType));
     if (isTail) {
       return this.b.retCall(cref, allArgs);
@@ -3714,7 +4434,7 @@ final class OpenFunctionLowerer {
         this.#bail('unresolved match identifier pattern');
       }
       let rawT = this.#bindingType(sym);
-      if (hasRefinement(rawT) || !isSupportedValueType(rawT)) {
+      if (!isSupportedValueType(rawT)) {
         this.#bail('unsupported match binding type');
       }
       this.#bindSymbol(sym, val, canonicalType(rawT));
@@ -3724,22 +4444,32 @@ final class OpenFunctionLowerer {
       if (pat.name == '_') {
         return;
       }
-      if (this.model.templateCheckOf(pat as Node) != null ||
-          this.model.refinementChecksOf(pat as Node) != null) {
-        this.#bail('template or refinement identifier pattern');
+      if (this.model.templateCheckOf(pat as Node) != null) {
+        this.#bail('template identifier pattern');
+      }
+      let refClauses = this.model.refinementChecksOf(pat as Node);
+      if (refClauses != null) {
+        let holds = this.#lowerRefinementTest(refClauses, val);
+        if (!this.reachable) { return; }
+        let okB = this.b.newBlock();
+        this.b.brIf(holds, okB, emptyArgs(), failBlock, emptyArgs());
+        this.b.switchTo(okB);
+        this.reachable = true;
+        return;
       }
       // Bare `Identifier` in pattern position (`case Foo:` or `case Foo as f:`)
       // is always a named type test (class or interface); variable bindings use
       // `IdentifierPattern` / `BindingPattern`.
       let targetRaw = this.model.getNodeType(pat as Node);
-      if (targetRaw == null || hasRefinement(targetRaw)) {
-        this.#bail('untyped or refined identifier type pattern');
+      if (targetRaw == null) {
+        this.#bail('untyped identifier type pattern');
       }
       let targetC = canonicalType(targetRaw);
       let bt = new BooleanType();
       let bOpen = this.#openTypeOf(bt);
       if (isConcreteClass(targetC)) {
-        let test = this.#recordValType(this.b.refTest(val, this.#openTypeOf(targetC), bOpen), bt);
+        let subject = this.#unwrapInterfaceIfNeeded(val, valT);
+        let test = this.#recordValType(this.b.refTest(subject, this.#openTypeOf(targetC), bOpen), bt);
         let okB = this.b.newBlock();
         this.b.brIf(test, okB, emptyArgs(), failBlock, emptyArgs());
         this.b.switchTo(okB);
@@ -3818,20 +4548,21 @@ final class OpenFunctionLowerer {
         this.#bail('generic class pattern');
       }
       let targetRaw = this.model.getNodeType(pat.name as Node) ?? this.model.getNodeType(pat as Node);
-      if (targetRaw == null || hasRefinement(targetRaw)) {
-        this.#bail('untyped or refined class pattern');
+      if (targetRaw == null) {
+        this.#bail('untyped class pattern');
       }
       let targetC = canonicalType(targetRaw);
       let bt = new BooleanType();
       let bOpen = this.#openTypeOf(bt);
       var narrowedVal = val;
       if (isConcreteClass(targetC)) {
-        let test = this.#recordValType(this.b.refTest(val, this.#openTypeOf(targetC), bOpen), bt);
+        let subject = this.#unwrapInterfaceIfNeeded(val, valT);
+        let test = this.#recordValType(this.b.refTest(subject, this.#openTypeOf(targetC), bOpen), bt);
         let okB = this.b.newBlock();
         this.b.brIf(test, okB, emptyArgs(), failBlock, emptyArgs());
         this.b.switchTo(okB);
         this.reachable = true;
-        narrowedVal = this.#recordValType(this.b.refCast(val, this.#openTypeOf(targetC)), targetC);
+        narrowedVal = this.#recordValType(this.b.refCast(subject, this.#openTypeOf(targetC)), targetC);
         for (let prop in pat.properties) {
           let pname = prop.name.name;
           if (pname.startsWith('#')) {
@@ -3875,13 +4606,14 @@ final class OpenFunctionLowerer {
         this.#bail('unresolved as-pattern binding');
       }
       let rawT = this.#bindingType(sym);
-      if (hasRefinement(rawT) || !isSupportedValueType(rawT)) {
+      if (!isSupportedValueType(rawT)) {
         this.#bail('unsupported as-pattern binding type');
       }
       let targetT = canonicalType(rawT);
       var boundVal = val;
       if (isConcreteClass(targetT)) {
-        boundVal = this.#recordValType(this.b.refCast(val, this.#openTypeOf(targetT)), targetT);
+        let subject = this.#unwrapInterfaceIfNeeded(val, valT);
+        boundVal = this.#recordValType(this.b.refCast(subject, this.#openTypeOf(targetT)), targetT);
       } else if (isConcreteInterface(targetT)) {
         let srcInner = nullableInner(valT) ?? valT;
         if (isConcreteInterface(srcInner) &&
@@ -4148,12 +4880,12 @@ final class OpenFunctionLowerer {
     } else {
       rawRes
     };
-    if (hasRefinement(effRes) || !isSupportedValueType(effRes)) {
+    if (!isSupportedValueType(effRes)) {
       this.#bail('unsupported operator [] return type');
     }
     let resT = canonicalType(effRes);
     let idxRawT = this.#nodeType(ie.index as Node);
-    if (hasRefinement(idxRawT) || !isSupportedValueType(idxRawT)) {
+    if (!isSupportedValueType(idxRawT)) {
       this.#bail('unsupported operator [] key type');
     }
     let idxC = canonicalType(idxRawT);
@@ -4197,8 +4929,28 @@ final class OpenFunctionLowerer {
     if (hasOptionalChainStep(me as Expression)) {
       return this.#lowerOptionalChainExpr(me as Expression);
     }
-    if (me.isSymbolAccess || me.object is SuperExpression) {
-      this.#bail('symbol or super member read');
+    if (me.isSymbolAccess) {
+      this.#bail('symbol member read');
+    }
+    if (me.object is SuperExpression) {
+      return this.#lowerSuperRead(me);
+    }
+    // `this.f` inside a constructor field default reads the already-evaluated
+    // level field value (before the instance struct is allocated).
+    let levelFields = this.ctorLevelFields;
+    if (levelFields != null && me.object is ThisExpression) {
+      let ct = this.lexicalClassType as ClassType;
+      var fname = accessKeyOf(this.model, me);
+      if (ct.fieldSetterNames != null) {
+        let mapping = ct.fieldSetterNames as HashMap<String, String>;
+        if (let (true, mapped) = mapping.get(fname)) {
+          fname = mapped;
+        }
+      }
+      if (let (true, fv) = levelFields.get(fname)) {
+        return fv;
+      }
+      this.#bail('constructor field default reads uninitialized field: ' + fname);
     }
     let objRawOpt = this.model.getNodeType(me.object as Node);
     if (objRawOpt != null) {
@@ -4240,7 +4992,7 @@ final class OpenFunctionLowerer {
           );
         }
         let rawRes = this.#nodeType(me as Node);
-        if (hasRefinement(rawRes) || !isSupportedValueType(rawRes)) {
+        if (!isSupportedValueType(rawRes)) {
           this.#bail('unsupported static member read type');
         }
         let resT = canonicalType(rawRes);
@@ -4286,7 +5038,7 @@ final class OpenFunctionLowerer {
       } else {
         effRes
       };
-      if (hasRefinement(fieldRes) || !isSupportedValueType(fieldRes)) {
+      if (!isSupportedValueType(fieldRes)) {
         this.#bail('unsupported record field read type');
       }
       let resT = canonicalType(fieldRes);
@@ -4305,7 +5057,7 @@ final class OpenFunctionLowerer {
       } else {
         effRes
       };
-      if (hasRefinement(ifaceRes) || !isSupportedValueType(ifaceRes)) {
+      if (!isSupportedValueType(ifaceRes)) {
         this.#bail('unsupported interface member read type');
       }
       let resT = canonicalType(ifaceRes);
@@ -4328,7 +5080,7 @@ final class OpenFunctionLowerer {
       } else {
         effRes
       };
-      if (hasRefinement(clsRes) || !isSupportedValueType(clsRes)) {
+      if (!isSupportedValueType(clsRes)) {
         this.#bail('unsupported member read type');
       }
       let resT = canonicalType(clsRes);

@@ -18,8 +18,8 @@ import { WatGenerator } from '../lib/codegen/wat-generator.zena';
 import { printOpenBody, verifyOpenIr } from '../lib/codegen/ir/open-ir.zena';
 import {
   lowerAccessorToOpenIrResult, lowerClosureToOpenIrResult,
-  lowerFunctionToOpenIr, lowerFunctionToOpenIrResult,
-  lowerMethodToOpenIrResult,
+  lowerConstructorToOpenIrResult, lowerFunctionToOpenIr,
+  lowerFunctionToOpenIrResult, lowerMethodToOpenIrResult,
 } from '../lib/codegen/ir/open-lower.zena';
 import { CompilationUnit, Program } from '../lib/program.zena';
 import { ClassType, TypeInterner } from '../lib/types.zena';
@@ -889,5 +889,156 @@ export function runClosures(seed: i32): i32 {
     equal(methodClosures, 1);
 
     await compileWithOpenLower(source, 1, true);
+  });
+
+  test('lowers constructors, super calls, and super member access', async () => {
+    let source = `
+class Base {
+  var baseVal: i32 = 10;
+  var tag: i32;
+  new(x: i32) : tag = x + 1 {
+    this.baseVal += x;
+  }
+  new named(x: i32) : tag = x * 2 {
+    this.baseVal = x;
+  }
+  score(): i32 {
+    return this.baseVal + this.tag;
+  }
+}
+
+class Child extends Base {
+  extra: i32;
+  new(x: i32, this.extra) : super(x) {
+    super.baseVal += this.extra;
+  }
+  new fromNamed(x: i32) : extra = 5, super.named(x) {}
+  score(): i32 {
+    return super.score() + super.baseVal + this.extra;
+  }
+}
+
+export function runCtor(n: i32): i32 {
+  let c1 = new Child(n, 3);
+  let c2 = new Child.fromNamed(n);
+  return c1.score() + c2.score();
+}
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let entry = prog.entryPoint as CompilationUnit;
+    let childDecl = entry.ast.body[1] as ClassDeclaration;
+    let childType = entry.model.getNodeType(childDecl) as ClassType;
+    var loweredCtors = 0;
+    for (let m in childDecl.body) {
+      if (m is MethodDefinition && m.isConstructor) {
+        let res = lowerConstructorToOpenIrResult(
+          m, childDecl, childType, 0, 'Child.ctor', entry.ast.path, entry.model, true,
+        );
+        if (res.body == null) {
+          throw new Error(`open-lower bailed on ctor: ${res.reason}`);
+        }
+        verifyOpenIr(res.body);
+        isTrue(printOpenBody(res.body).contains('ctor.alloc(Child)'));
+        loweredCtors += 1;
+      }
+    }
+    equal(loweredCtors, 2);
+
+    let baseDecl = entry.ast.body[0] as ClassDeclaration;
+    let baseType = entry.model.getNodeType(baseDecl) as ClassType;
+    var initPhases = 0;
+    for (let m in baseDecl.body) {
+      if (m is MethodDefinition && m.isConstructor) {
+        let initRes = lowerConstructorToOpenIrResult(
+          m, baseDecl, baseType, 1, 'Base.ctor-init', entry.ast.path, entry.model, true,
+        );
+        if (initRes.body == null) {
+          throw new Error(`open-lower bailed on ctor-init: ${initRes.reason}`);
+        }
+        verifyOpenIr(initRes.body);
+        isTrue(printOpenBody(initRes.body).contains('ctor.init_ret(Base)'));
+        let bodyRes = lowerConstructorToOpenIrResult(
+          m, baseDecl, baseType, 2, 'Base.ctor-body', entry.ast.path, entry.model, true,
+        );
+        if (bodyRes.body == null) {
+          throw new Error(`open-lower bailed on ctor-body: ${bodyRes.reason}`);
+        }
+        verifyOpenIr(bodyRes.body);
+        initPhases += 1;
+      }
+    }
+    equal(initPhases, 2);
+
+    await compileWithOpenLower(source, 1, true);
+  });
+
+  test('lowers refinement types, casts, tests, and pattern checks', async () => {
+    let source = `
+type Positive = i32 where (self > 0);
+type EvenPositive = Positive where (self % 2 == 0);
+
+function addPos(a: Positive, b: Positive): Positive {
+  return (a + b) as Positive;
+}
+
+export function runRefined(x: i32): i32 {
+  let ok = x is EvenPositive;
+  let viaMatch = match (x) {
+    case EvenPositive: 100
+    case Positive: 50
+    case _: 0
+  };
+  if (ok) {
+    let p = x as Positive;
+    return addPos(p, 2 as Positive) + viaMatch;
+  }
+  return viaMatch;
+}
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let dumps = lowerAllEntryFunctionsToOpen(prog);
+    equal(dumps.length, 2);
+    isTrue(dumps[0].contains('contract_fail('));
+    isTrue(dumps[1].contains('contract_fail('));
+
+    await compileWithOpenLower(source, 2, true);
+  });
+
+  test('lowers ranges, for-in over ranges, default parameters, and parameter destructuring', async () => {
+    let source = `
+function scale(x: i32, factor: i32 = x + 1): i32 {
+  return x * factor;
+}
+
+function sumPair((a, b): (i32, i32), {bonus}: {bonus: i32}): i32 {
+  return a + b + bonus;
+}
+
+export function runRangesAndParams(n: i32): i32 {
+  var total = 0;
+  for (let i in 0..n) {
+    total += i;
+  }
+  let r = 1..4;
+  for (let j in r) {
+    total += j;
+  }
+  for (let k in 10..) {
+    if (k >= 13) {
+      break;
+    }
+    total += k;
+  }
+  return total + scale(3) + scale(3, 10) + sumPair((4, 5), {bonus: 6});
+}
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let dumps = lowerAllEntryFunctionsToOpen(prog);
+    equal(dumps.length, 3);
+    isTrue(dumps[2].contains('new BoundedRange'));
+
+    // `sumPair`'s record parameter is exploded at -O1 (`func.explosion != null`),
+    // so `scale` and `runRangesAndParams` lower through `#tryOpenLower`.
+    await compileWithOpenLower(source, 2, true);
   });
 });
