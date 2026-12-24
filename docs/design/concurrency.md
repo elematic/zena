@@ -1624,17 +1624,17 @@ other slots hold zero or null. An element that is itself a tuple or a
 union of tuples is one slot, a reference: in `Result<Reading, String>`
 the `Reading` is one slot, and its own encoder writes it.
 
-The slots of a layout follow the order of the union's tuples, and a
-program can write a union with its tuples in either order. Every value
-of `(true, i32) | (false, String)` is a value of
-`(false, String) | (true, i32)`, so a program can write a message with
-`encode` of one of them and read it with `decode` of the other. A
-message therefore does not use the layout of the union as the program
-wrote it. The compiler prints the type of each tuple as text and sorts
-the tuples by that text, which puts `(false, String)` before
-`(true, i32)`, and a message uses the layout of the sorted union. Every tuple of a union starts with a different
-constant, so the constants decide the order. In a `Result<i32, String>`
-the slot of the `String` is then before the slot of the `i32`.
+A program can write a union with its tuples in either order, and the
+order is not part of the type: `(true, i32) | (false, String)` is
+`(false, String) | (true, i32)`. So a program can write a message with
+`encode` of one of them and read it with `decode` of the other. The
+slots of a layout therefore do not follow the order the union was
+written in. The compiler prints the type of each tuple as text and
+sorts the tuples by that text, which puts `(false, String)` before
+`(true, i32)`, and the layout is of the sorted union. Every tuple of a
+union starts with a different constant, so the constants decide the
+order. In a `Result<i32, String>` the slot of the `String` is then
+before the slot of the `i32`.
 
 A message holds the value of each slot, in the order of that layout's
 list. The encoder takes the value apart into those slots and writes

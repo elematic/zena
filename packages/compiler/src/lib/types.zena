@@ -1896,9 +1896,11 @@ export function unionFreshByKind(kind: i32): i32 {
 /**
  * The interned types of one compiler.
  *
- * A union is a value: equal member lists are equal types (`typesEqual`
- * compares members in order), and nothing changes a union's members
- * after construction, so one object per member list can serve every
+ * A union is a value: equal member lists are equal types, and nothing
+ * changes a union's members after construction. (Two lists of the same
+ * members in another order are equal types too, by `typesEqual`. They
+ * stay two objects here, so each keeps the order it was written in for
+ * messages.) So one object per member list can serve every
  * site that would build it — `T | null` for one `T` is built once
  * rather than at every mention and every substitution — and the
  * identity-keyed caches downstream (`substCache`, `substitutionsFor`)
@@ -2035,9 +2037,64 @@ function typeListsEqual(a: Array<Type> | null, b: Array<Type> | null): boolean {
 }
 
 /**
+ * Sorts the keys of a union's members, so that the key of the union is
+ * the same for every order its members can be written in. A union has
+ * few members, and most arrive sorted.
+ */
+export function sortKeys(keys: GrowableArray<String>): void {
+  for (var i = 1; i < keys.length; i += 1) {
+    let key = keys[i];
+    var j = i - 1;
+    while (j >= 0 && keys[j].compareTo(key) > 0) {
+      keys[j + 1] = keys[j];
+      j -= 1;
+    }
+    keys[j + 1] = key;
+  }
+}
+
+/**
+ * Whether two unions have the same members, in whatever order each was
+ * written: `A | B` is `B | A`. Two unions of one length are equal when
+ * every member of each equals some member of the other. Both
+ * directions are checked because not every union has distinct members:
+ * only `normalizeUnionType` removes a member that is there twice.
+ */
+function unionMembersEqual(a: Array<Type>, b: Array<Type>): boolean {
+  if (a.length != b.length) { return false; }
+  // Most unions that are compared were written in the same order.
+  var inOrder = true;
+  for (let i in 0..a.length) {
+    if (!typesEqual(a[i], b[i])) {
+      inOrder = false;
+      break;
+    }
+  }
+  return inOrder || (eachMemberIn(a, b) && eachMemberIn(b, a));
+}
+
+/** Whether every type of `members` equals some type of `others`. */
+function eachMemberIn(members: Array<Type>, others: Array<Type>): boolean {
+  for (let member in members) {
+    var found = false;
+    for (let other in others) {
+      if (typesEqual(member, other)) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) { return false; }
+  }
+  return true;
+}
+
+/**
  * The same equality for checking a type and choosing the members of a
  * union after substitution. Nominal types must also name the same
- * declaration. Union member order matters to the specialization key.
+ * declaration. The order of a union's members is not part of the type,
+ * and the keys that stand for a type (`instantiationKeyOf` here, and
+ * `getTypeUniqueKey` and `getTypeKeyForSpecialization` in code
+ * generation) sort the members for that reason.
  */
 export function typesEqual(a: Type, b: Type): boolean {
   if (a === b) { return true; }
@@ -2170,7 +2227,7 @@ export function typesEqual(a: Type, b: Type): boolean {
       }
     }
     case UnionType {types as ua}: {
-      if (let UnionType {types as ub} = b) typeListsEqual(ua, ub) else false
+      if (let UnionType {types as ub} = b) unionMembersEqual(ua, ub) else false
     }
     case RecordType as ra: {
       match (b) {
@@ -3125,12 +3182,18 @@ function instantiationKeyOf(t: Type): String {
     s + ")"
   }
   case UnionType {types}: {
+    // Sorted: `Holder<A | B>` and `Holder<B | A>` are one instantiation.
+    let keys = new GrowableArray<String>();
+    for (let member in types) {
+      keys.push(instantiationKeyOf(member));
+    }
+    sortKeys(keys);
     var s = "";
     var first = true;
-    for (let member in types) {
+    for (let key in keys) {
       if (!first) { s = s + "|"; }
       first = false;
-      s = s + instantiationKeyOf(member);
+      s = s + key;
     }
     s
   }

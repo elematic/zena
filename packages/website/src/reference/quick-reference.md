@@ -1427,6 +1427,9 @@ if (x is MyClass) {
 }
 ```
 
+The order of the members is not part of the type: `Start | Stop` is
+`Stop | Start`, and a `Box<Start | Stop>` is a `Box<Stop | Start>`.
+
 **Union restrictions:**
 
 - Primitives cannot mix with other types: `i32?` is not allowed - Literal

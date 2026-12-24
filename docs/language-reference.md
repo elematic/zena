@@ -983,6 +983,11 @@ let x: String | null = null;
 x = 'hello';
 ```
 
+The order the members are written in is not part of the type:
+`Start | Stop` and `Stop | Start` are one type. That holds for a type
+argument too, so a `Box<Start | Stop>` is a `Box<Stop | Start>`, and for
+a union of tuples: `(0, i32) | (1, String)` is `(1, String) | (0, i32)`.
+
 #### Nullable Shorthand
 
 A trailing `?` is shorthand for a union with `null`: `String?` is exactly

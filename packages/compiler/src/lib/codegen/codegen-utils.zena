@@ -12,7 +12,7 @@ import {
   MethodInfo, countTypeKey, countCodegenFunctionType, internFunctionType, mergeRow, mergeTupleRow,
   recursiveAliasKey, integerLiteralMagnitude, integerLiteralRadix, stripNumericUnderscores,
   OwnershipHandle, ownershipHandleOf, ownershipHandleInner, representsRestricted, isScopedType,
-  scopedInner, sortedFieldNames, normalizeUnionType } from '../types.zena';
+  scopedInner, sortedFieldNames, sortKeys, normalizeUnionType } from '../types.zena';
 import { SemanticModel } from '../semantic-model.zena';
 import { Symbol, SymbolId, noSymbolId } from '../scope/symbol.zena';
 import { symbolIdPart, typeIdPart } from '../name-ids.zena';
@@ -531,6 +531,9 @@ function getTypeKeyForSpecializationRaw(type: Type): String {
       if (unique.length == 1) {
         unique[0]
       } else {
+        // Sorted: the order a union's members are written in is not
+        // part of the type (`typesEqual`).
+        sortKeys(unique);
         let parts = new Array<String>.fixed(1 + 2 * unique.length, "");
         parts[0] = "union";
         var i = 0;
@@ -874,6 +877,28 @@ function typeListKey(types: Array<Type>) {
   return key;
 }
 
+/**
+ * The keys of a union's members, sorted: the order the members are
+ * written in is not part of the type (`typesEqual`).
+ */
+function unionListKey(types: Array<Type>) {
+  let keys = new GrowableArray<String>();
+  for (let member in types) {
+    keys.push(getTypeKey(member));
+  }
+  sortKeys(keys);
+  var key = "";
+  var first = true;
+  for (let memberKey in keys) {
+    if (!first) {
+      key = key + ",";
+    }
+    first = false;
+    key = key + memberKey;
+  }
+  return key;
+}
+
 /** `rec{a:i32,b?:String}` for a record type, keyed like `getTypeKey`. */
 function recordTypeKey(rec: RecordType) {
   // An existential lowers to a fat pointer of its own.
@@ -925,7 +950,7 @@ export function getTypeKey(type: Type): String {
     case InlineParamType {param}: getTypeKey(param)
     case InlineRecordType {record}: `inline ${getTypeKey(record)}`
     case InlineTupleType {elementTypes}: `tup(${typeListKey(elementTypes)})`
-    case UnionType {types}: `union(${typeListKey(types)})`
+    case UnionType {types}: `union(${unionListKey(types)})`
     case FunctionType as ft:
       `fn(${typeListKey(ft.parameters)})=>${getTypeKey(ft.returnType)}`
     // A type parameter and its erasure key the SAME — a specialization
@@ -1496,12 +1521,19 @@ function getTypeUniqueKeyRaw(t: Type): String {
   case UnionType {types}: {
     let len = types.length;
     if (len > 0) {
+      // Sorted: the order a union's members are written in is not part
+      // of the type (`typesEqual`).
+      let keys = new GrowableArray<String>();
+      for (let member in types) {
+        keys.push(getTypeUniqueKey(member));
+      }
+      sortKeys(keys);
       let parts = new Array<String>.fixed(2 * len - 1, "");
-      parts[0] = getTypeUniqueKey(types[0]);
+      parts[0] = keys[0];
       var i = 1;
       while (i < len) {
         parts[2 * i - 1] = " | ";
-        parts[2 * i] = getTypeUniqueKey(types[i]);
+        parts[2 * i] = keys[i];
         i += 1;
       }
       String.fromParts(parts)

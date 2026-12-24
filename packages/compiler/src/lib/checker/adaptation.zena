@@ -1,6 +1,6 @@
 import { BlockStatement, Expression, ExpressionStatement, Node } from '../ast.zena';
 import {
-  ArrayType as ArrayT, BoolLiteralType, BooleanType, ClassType, ErrorType, FunctionType, HoleType, InlineTupleType as InlineTupleT, InterfaceType, RecordType as RecordT, TupleType as TupleT, Type, TypeParameterType, UnionType as UnionT, baseType, holdsOwner, instantiateClassType, isNullableType, isNumericType, isOwnershipWrapper, ownershipHandleInner, typeContainsTypeParameter, typeToString, unwrapAliases
+  ArrayType as ArrayT, BoolLiteralType, BooleanType, ClassType, ErrorType, FunctionType, HoleType, InlineTupleType as InlineTupleT, InterfaceType, RecordType as RecordT, TupleType as TupleT, Type, TypeParameterType, UnionType as UnionT, baseType, declaringModuleOf, holdsOwner, instantiateClassType, isNullableType, isNumericType, isOwnershipWrapper, ownershipHandleInner, typeContainsTypeParameter, typeToString, unwrapAliases
 } from '../types.zena';
 import { BoxAdaptation, FunctionAdaptationDependency, TupleWidening } from '../semantic-model.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
@@ -237,12 +237,7 @@ export function boxForTemplateValue(ctx: CheckerContext, primitive: Type, valueT
   // pair and lowering packs the boxed instance into the interface fat pointer.
   var effectiveTarget = unwrapAliases(valueType);
   if (let UnionT {types} = effectiveTarget) {
-    for (let member in types) {
-      if (isAssignableTo(ctx, boxed, member)) {
-        effectiveTarget = unwrapAliases(member);
-        break;
-      }
-    }
+    effectiveTarget = memberHeldAs(ctx, boxed, types) ?? effectiveTarget;
   }
   var targetInterface: InterfaceType | null = null;
   if (effectiveTarget is InterfaceType && isAssignableTo(ctx, boxed, effectiveTarget)) {
@@ -255,6 +250,38 @@ export function boxForTemplateValue(ctx: CheckerContext, primitive: Type, valueT
     }
   }
   return new BoxAdaptation(boxed, targetInterface);
+}
+
+/**
+ * The member of a union that a value of type `source` is held as, without
+ * aliases, or null when it is assignable to none of `members`.
+ *
+ * The order the members are written in does not decide it:
+ * `Named | Shape` and `Shape | Named` are one type (`typesEqual`), and a
+ * class that implements both interfaces is held as a `Named` in either.
+ * A member that is the value's own type, or that is not an interface,
+ * comes first, since a value is held as one as it is. Among the
+ * interfaces it would be packed into, it is the first by name, and then
+ * by the library that declares it.
+ */
+function memberHeldAs(ctx: CheckerContext, source: Type, members: Array<Type>): Type | null {
+  var held: Type | null = null;
+  var heldName = '';
+  for (let member in members) {
+    if (!isAssignableTo(ctx, source, member)) {
+      continue;
+    }
+    let candidate = unwrapAliases(member);
+    if (!(candidate is InterfaceType) || typesEqual(source, candidate)) {
+      return candidate;
+    }
+    let name = `${typeToString(candidate)} ${declaringModuleOf(candidate) ?? ''}`;
+    if (held == null || name.compareTo(heldName) < 0) {
+      held = candidate;
+      heldName = name;
+    }
+  }
+  return held;
 }
 
 export function checkAndRegisterInterfaceAdaptation(ctx: CheckerContext, node: Node, sourceType: Type, targetType: Type): void {
@@ -271,12 +298,7 @@ export function checkAndRegisterInterfaceAdaptation(ctx: CheckerContext, node: N
 
   var effectiveTarget = unwrapAliases(targetType);
   if (let UnionT {types} = effectiveTarget) {
-    for (let member in types) {
-      if (isAssignableTo(ctx, effectiveSource, member)) {
-        effectiveTarget = unwrapAliases(member);
-        break;
-      }
-    }
+    effectiveTarget = memberHeldAs(ctx, effectiveSource, types) ?? effectiveTarget;
   }
 
   // A class that does not implement the interface has no pack: a

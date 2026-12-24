@@ -3079,7 +3079,10 @@ export final class InlineLayout {
   /**
    * The members with their nested inline tuples spliced in
    * (`flattenInlineTuple`): positions below, and in `memberSlots`, are
-   * positions of these.
+   * positions of these. They are sorted by how they print
+   * (`layoutMemberOrder`), and not in the order the union was written,
+   * so code that has the union's members in a list of its own puts
+   * that list in the same order before it indexes both.
    */
   members: GrowableArray<InlineTupleType>;
   /**
@@ -3259,7 +3262,7 @@ export function inlineLayoutOf(wasm: WasmModule, type: Type): InlineLayout | nul
       }
     }
     sortStrings(names);
-    let tuples = new Array<Type>();
+    let tuples = new Array<InlineTupleType>();
     for (let rec in records) {
       let elements = new Array<Type>();
       for (let name in names) {
@@ -3267,26 +3270,73 @@ export function inlineLayoutOf(wasm: WasmModule, type: Type): InlineLayout | nul
       }
       tuples.push(new InlineTupleType(elements));
     }
-    let layout = inlineLayoutOf(wasm, new UnionType(tuples));
-    if (layout != null) {
-      layout.fieldNames = names;
-      layout.records = records;
+    // The records in the order of their tuples, which `layoutOfMembers`
+    // keeps: member `m` of the layout is record `m`.
+    let order = layoutMemberOrder(tuples);
+    let orderedTuples = new Array<InlineTupleType>();
+    let orderedRecords = new Array<RecordType>();
+    for (let at in order) {
+      orderedTuples.push(tuples[at]);
+      orderedRecords.push(records[at]);
     }
+    let layout = layoutOfMembers(wasm, orderedTuples);
+    layout.fieldNames = names;
+    layout.records = orderedRecords;
     return layout;
   }
-  let writtenMembers = new Array<InlineTupleType>();
+  let unordered = new Array<InlineTupleType>();
   if (type is InlineTupleType) {
-    writtenMembers.push(type);
+    unordered.push(type);
   } else if (type is UnionType) {
     for (let t in type.types) {
       if (t is InlineTupleType) {
-        writtenMembers.push(t);
+        unordered.push(t);
       }
     }
   }
-  if (writtenMembers.length == 0) {
+  if (unordered.length == 0) {
     return null;
   }
+  if (unordered.length == 1) {
+    return layoutOfMembers(wasm, unordered);
+  }
+  let writtenMembers = new Array<InlineTupleType>();
+  for (let at in layoutMemberOrder(unordered)) {
+    writtenMembers.push(unordered[at]);
+  }
+  return layoutOfMembers(wasm, writtenMembers);
+}
+
+/**
+ * The positions of `members` in the order a union's layout takes them:
+ * sorted by how each member prints, and not as the union was written.
+ * `(0, i32) | (1, String)` and `(1, String) | (0, i32)` are one type
+ * (`typesEqual`), so a value of one is handed on as a value of the
+ * other with no conversion, and the two have to have one layout. The
+ * sort is stable, so members that print alike keep their written order.
+ */
+export function layoutMemberOrder(members: GrowableArray<InlineTupleType>): GrowableArray<i32> {
+  let printed = new Array<String>();
+  let order = new Array<i32>();
+  for (let member in members) {
+    order.push(printed.length);
+    printed.push(typeToString(member));
+  }
+  for (var i = 1; i < order.length; i += 1) {
+    let at = order[i];
+    var j = i - 1;
+    while (j >= 0 && compareStrings(printed[order[j]], printed[at]) > 0) {
+      order[j + 1] = order[j];
+      j -= 1;
+    }
+    order[j + 1] = at;
+  }
+  return order;
+}
+
+/** The layout of a union with the inline tuples `writtenMembers`, in that order. */
+function layoutOfMembers(wasm: WasmModule,
+    writtenMembers: GrowableArray<InlineTupleType>): InlineLayout {
   // A nested inline union is distributed: one member per choice of its
   // members (#811).
   let originals = new Array<InlineTupleType>();

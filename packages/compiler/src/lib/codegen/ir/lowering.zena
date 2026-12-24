@@ -46,7 +46,7 @@ import {
   noCaptures,
 } from '../wasm-module.zena';
 import {
-  typeToValType, typeToValTypeWithSub, eraseTypeParameters, substituteTypeParamsInClassContext, substituteTypeParamsInFunctionContext, InlineLayout, inlineLayoutOf, inlineParamLayoutOf, inlineRecordParamOf, inlineRecordResultOf, getInterfaceTypeParameters, substituteTypeParamsInCodegen, nestedInlineTuple, nestedInlineRecord, nestedInlineUnion, inlineRecordUnionMembers, flattenInlineTuple, recordFieldsTuple, recordFieldNames, inlineRecordFieldsLayout, boxedRecordWithFields, boxedFieldType, pathIndex, getClosureStruct, getClosureKey, getNonNullableType, recordWasmFields, recordsShareLayout, sortedOptionalNames, interfaceCallSlotName, findImplementedInterfaceType, unwrapExtensionType,
+  typeToValType, typeToValTypeWithSub, eraseTypeParameters, substituteTypeParamsInClassContext, substituteTypeParamsInFunctionContext, InlineLayout, inlineLayoutOf, layoutMemberOrder, inlineParamLayoutOf, inlineRecordParamOf, inlineRecordResultOf, getInterfaceTypeParameters, substituteTypeParamsInCodegen, nestedInlineTuple, nestedInlineRecord, nestedInlineUnion, inlineRecordUnionMembers, flattenInlineTuple, recordFieldsTuple, recordFieldNames, inlineRecordFieldsLayout, boxedRecordWithFields, boxedFieldType, pathIndex, getClosureStruct, getClosureKey, getNonNullableType, recordWasmFields, recordsShareLayout, sortedOptionalNames, interfaceCallSlotName, findImplementedInterfaceType, unwrapExtensionType,
 } from '../type-mapping.zena';
 
 import { IrBody, IrOp, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag, IrRefOpenMember, IrRefOpenMethod, IrRefOpenTypeTest, IrSources, IrOldValue } from './ir.zena';
@@ -5729,26 +5729,34 @@ export final class FunctionLowerer {
    * slots a struct does not fill at their default.
    */
   #unboxTuples(value: i32, t: Type): MultiValues | null {
-    let tuples = new Array<TupleType>();
+    let resolvedTuples = new Array<TupleType>();
     let resolved = unwrapAliases(t);
     if (resolved is TupleType) {
-      tuples.push(resolved);
+      resolvedTuples.push(resolved);
     } else if (resolved is UnionType) {
       for (let member in resolved.types) {
         if (!(member is TupleType)) {
           return null;
         }
-        tuples.push(member);
+        resolvedTuples.push(member);
       }
     } else {
       return null;
     }
-    let inlineMembers = new Array<Type>();
-    for (let tuple in tuples) {
+    let written = new Array<InlineTupleType>();
+    for (let tuple in resolvedTuples) {
       if (tuple.row != null) {
         return null;
       }
-      inlineMembers.push(new InlineTupleType(tuple.elementTypes));
+      written.push(new InlineTupleType(tuple.elementTypes));
+    }
+    // In the order of the layout's members, which is not the order the
+    // union was written in: member `m` of the layout is `tuples[m]`.
+    let tuples = new Array<TupleType>();
+    let inlineMembers = new Array<Type>();
+    for (let at in layoutMemberOrder(written)) {
+      tuples.push(resolvedTuples[at]);
+      inlineMembers.push(written[at]);
     }
     let layoutType = if (inlineMembers.length == 1) {
       inlineMembers[0]
@@ -15225,9 +15233,24 @@ function membersWithShapeAt(layout: InlineLayout, path: String, shape: Type,
 
 /**
  * The distinct tuples the members `allowed` keeps put at `path`, a
- * position where a nested inline union is distributed.
+ * position where a nested inline union is distributed. They are in the
+ * order a layout of them takes its members (`layoutMemberOrder`), so
+ * tuple `m` is member `m` of `#nestedUnionLayout` of the result.
  */
 function shapesAt(layout: InlineLayout, path: String,
+    allowed: GrowableArray<boolean> | null): GrowableArray<InlineTupleType> {
+  let found = shapesFoundAt(layout, path, allowed);
+  if (found.length < 2) {
+    return found;
+  }
+  let shapes = new Array<InlineTupleType>();
+  for (let at in layoutMemberOrder(found)) {
+    shapes.push(found[at]);
+  }
+  return shapes;
+}
+
+function shapesFoundAt(layout: InlineLayout, path: String,
     allowed: GrowableArray<boolean> | null): GrowableArray<InlineTupleType> {
   let shapes = new Array<InlineTupleType>();
   for (var m = 0; m < layout.originals.length; m += 1) {
