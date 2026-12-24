@@ -189,10 +189,16 @@ the suite's guidelines say and uses the nearest idiomatic form:
   `Direction.None` stands for Java's `null`, as in the C++ port.
 - **Two results.** Havlak's check takes two numbers, which Java returns in
   an array. Here they are an inline tuple, `inline (i32, i32)`.
-- **Strings.** A Zena `String` has no integer index. The Json parser keeps
-  a `StringIndex` where the Java parser keeps an `int`, and reads the text
-  one grapheme at a time. All of the input is ASCII, so it reads the same
-  characters.
+- **Strings.** A Zena `String` has no integer index, and a parser in Zena
+  reads its text through a `StringReader`. So the Json parser keeps a
+  reader where the Java parser keeps the text and an `int`, and its
+  current character is a code point, where Java's is a string of one
+  character that it compares with other strings. Its methods are the
+  Java parser's, one for each rule of the grammar. Kept as strings, the
+  benchmark takes five times as long on both engines: a `String` object
+  for each character, and a call of `==` for each comparison.
+- **Records.** A Java class with `final` fields and no methods is a record
+  type: CD's `Entry`, `InsertResult`, `Collision` and `Aircraft`.
 - **`Comparable`.** CD's red-black tree needs keys it can compare. The
   standard library has no such interface, so `cd.zena` declares one.
 

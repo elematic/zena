@@ -22,20 +22,23 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
-import {StringIndex} from 'zena:core';
+import {StringReader} from 'zena:core';
 
 import {ResultBenchmark} from './benchmark.zena';
 import {rapBenchmarkMinified} from './json-input.zena';
 import {NotImplemented, Vector} from './som.zena';
 
 /**
- * This benchmark uses a variant of the JsonParser that operates only on
- * Strings, which is not very efficient. However, this is a more direct
- * comparison of what the SOM implementation does.
+ * The suite's parser, `JsonPureStringParser`, keeps the current character
+ * as a string of one character and compares it with other strings, as the
+ * SOM implementation does. This one reads the text through a
+ * `StringReader` and keeps the current character as a code point, which is
+ * how a parser is written in Zena. Its methods are the suite's, one for
+ * each rule of the grammar.
  */
 export final class Json extends ResultBenchmark<JsonValue> {
   benchmark(): JsonValue {
-    return new JsonPureStringParser(rapBenchmarkMinified).parse();
+    return new JsonParser(rapBenchmarkMinified).parse();
   }
 
   verifyResult(result: JsonValue): boolean {
@@ -57,27 +60,51 @@ export final class Json extends ResultBenchmark<JsonValue> {
 let BACKSPACE = String.fromCodePoint(8);
 let FORM_FEED = String.fromCodePoint(12);
 
-final class JsonPureStringParser {
-  #input: String;
-  /** Where `#current` starts in the input, or the input's end. */
-  var #index: StringIndex;
-  /** Where the character after `#current` starts. */
-  var #nextIndex: StringIndex;
+// The code points of the characters the parser looks for.
+let TAB = 9;
+let LINE_FEED = 10;
+let CARRIAGE_RETURN = 13;
+let SPACE = 32;
+let QUOTE = 34;
+let PLUS = 43;
+let COMMA = 44;
+let MINUS = 45;
+let DOT = 46;
+let SLASH = 47;
+let ZERO = 48;
+let NINE = 57;
+let COLON = 58;
+let UPPER_E = 69;
+let LEFT_BRACKET = 91;
+let BACKSLASH = 92;
+let RIGHT_BRACKET = 93;
+let LOWER_A = 97;
+let LOWER_B = 98;
+let LOWER_E = 101;
+let LOWER_F = 102;
+let LOWER_L = 108;
+let LOWER_N = 110;
+let LOWER_R = 114;
+let LOWER_S = 115;
+let LOWER_T = 116;
+let LOWER_U = 117;
+let LEFT_BRACE = 123;
+let RIGHT_BRACE = 125;
+
+final class JsonParser {
+  #reader: StringReader;
   var #line = 1;
   var #column = 0;
-  /** The character at `#index`, or `null` at the end of the input. */
-  var #current: String? = null;
+  /** The code point at the reader's position, or -1 at the end of the input. */
+  var #current = -1;
   var #captureBuffer = '';
-  var #captureStart: StringIndex;
+  /** The reader's position where the text being captured starts. */
+  var #captureStart = 0;
 
-  new(string: String)
-    : #input = string,
-      #index = string.startIndex,
-      #nextIndex = string.startIndex,
-      #captureStart = string.startIndex;
+  new(string: String) : #reader = new StringReader(string);
 
   parse(): JsonValue {
-    this.#read();
+    this.#current = this.#reader.peek();
     this.#skipWhiteSpace();
     let result = this.#readValue();
     this.#skipWhiteSpace();
@@ -88,34 +115,47 @@ final class JsonPureStringParser {
   }
 
   #readValue(): JsonValue {
-    return match (this.#current) {
-      case 'n': this.#readNull()
-      case 't': this.#readTrue()
-      case 'f': this.#readFalse()
-      case '"': this.#readString()
-      case '[': this.#readArray()
-      case '{': this.#readObject()
-      case '-' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9': this.#readNumber()
-      case _: throw this.#expected('value')
-    };
+    let current = this.#current;
+    if (current == LOWER_N) {
+      return this.#readNull();
+    }
+    if (current == LOWER_T) {
+      return this.#readTrue();
+    }
+    if (current == LOWER_F) {
+      return this.#readFalse();
+    }
+    if (current == QUOTE) {
+      return this.#readString();
+    }
+    if (current == LEFT_BRACKET) {
+      return this.#readArray();
+    }
+    if (current == LEFT_BRACE) {
+      return this.#readObject();
+    }
+    if (current == MINUS || this.#isDigit()) {
+      return this.#readNumber();
+    }
+    throw this.#expected('value');
   }
 
   #readArray(): JsonArray {
     this.#read();
     let array = new JsonArray();
     this.#skipWhiteSpace();
-    if (this.#readChar(']')) {
+    if (this.#readChar(RIGHT_BRACKET)) {
       return array;
     }
     while (true) {
       this.#skipWhiteSpace();
       array.add(this.#readValue());
       this.#skipWhiteSpace();
-      if (!this.#readChar(',')) {
+      if (!this.#readChar(COMMA)) {
         break;
       }
     }
-    if (!this.#readChar(']')) {
+    if (!this.#readChar(RIGHT_BRACKET)) {
       throw this.#expected("',' or ']'");
     }
     return array;
@@ -125,31 +165,31 @@ final class JsonPureStringParser {
     this.#read();
     let object = new JsonObject();
     this.#skipWhiteSpace();
-    if (this.#readChar('}')) {
+    if (this.#readChar(RIGHT_BRACE)) {
       return object;
     }
     while (true) {
       this.#skipWhiteSpace();
       let name = this.#readName();
       this.#skipWhiteSpace();
-      if (!this.#readChar(':')) {
+      if (!this.#readChar(COLON)) {
         throw this.#expected("':'");
       }
       this.#skipWhiteSpace();
       object.add(name, this.#readValue());
       this.#skipWhiteSpace();
-      if (!this.#readChar(',')) {
+      if (!this.#readChar(COMMA)) {
         break;
       }
     }
-    if (!this.#readChar('}')) {
+    if (!this.#readChar(RIGHT_BRACE)) {
       throw this.#expected("',' or '}'");
     }
     return object;
   }
 
   #readName(): String {
-    if (this.#current != '"') {
+    if (this.#current != QUOTE) {
       throw this.#expected('name');
     }
     return this.#readStringInternal();
@@ -157,32 +197,32 @@ final class JsonPureStringParser {
 
   #readNull(): JsonValue {
     this.#read();
-    this.#readRequiredChar('u');
-    this.#readRequiredChar('l');
-    this.#readRequiredChar('l');
+    this.#readRequiredChar(LOWER_U);
+    this.#readRequiredChar(LOWER_L);
+    this.#readRequiredChar(LOWER_L);
     return JsonLiteral.NULL;
   }
 
   #readTrue(): JsonValue {
     this.#read();
-    this.#readRequiredChar('r');
-    this.#readRequiredChar('u');
-    this.#readRequiredChar('e');
+    this.#readRequiredChar(LOWER_R);
+    this.#readRequiredChar(LOWER_U);
+    this.#readRequiredChar(LOWER_E);
     return JsonLiteral.TRUE;
   }
 
   #readFalse(): JsonValue {
     this.#read();
-    this.#readRequiredChar('a');
-    this.#readRequiredChar('l');
-    this.#readRequiredChar('s');
-    this.#readRequiredChar('e');
+    this.#readRequiredChar(LOWER_A);
+    this.#readRequiredChar(LOWER_L);
+    this.#readRequiredChar(LOWER_S);
+    this.#readRequiredChar(LOWER_E);
     return JsonLiteral.FALSE;
   }
 
-  #readRequiredChar(ch: String): void {
+  #readRequiredChar(ch: i32): void {
     if (!this.#readChar(ch)) {
-      throw this.#expected(`'${ch}'`);
+      throw this.#expected(`'${String.fromCodePoint(ch)}'`);
     }
   }
 
@@ -193,8 +233,8 @@ final class JsonPureStringParser {
   #readStringInternal(): String {
     this.#read();
     this.#startCapture();
-    while (this.#current != '"') {
-      if (this.#current == '\\') {
+    while (this.#current != QUOTE) {
+      if (this.#current == BACKSLASH) {
         this.#pauseCapture();
         this.#readEscape();
         this.#startCapture();
@@ -209,28 +249,48 @@ final class JsonPureStringParser {
 
   #readEscape(): void {
     this.#read();
-    this.#captureBuffer += match (this.#current) {
-      case '"': '"'
-      case '/': '/'
-      case '\\': '\\'
-      case 'b': BACKSPACE
-      case 'f': FORM_FEED
-      case 'n': '\n'
-      case 'r': '\r'
-      case 't': '\t'
-      case _: throw this.#expected('valid escape sequence')
-    };
+    this.#captureBuffer += this.#escaped();
     this.#read();
+  }
+
+  /** The character that a backslash and the current character stand for. */
+  #escaped(): String {
+    let current = this.#current;
+    if (current == QUOTE) {
+      return '"';
+    }
+    if (current == SLASH) {
+      return '/';
+    }
+    if (current == BACKSLASH) {
+      return '\\';
+    }
+    if (current == LOWER_B) {
+      return BACKSPACE;
+    }
+    if (current == LOWER_F) {
+      return FORM_FEED;
+    }
+    if (current == LOWER_N) {
+      return '\n';
+    }
+    if (current == LOWER_R) {
+      return '\r';
+    }
+    if (current == LOWER_T) {
+      return '\t';
+    }
+    throw this.#expected('valid escape sequence');
   }
 
   #readNumber(): JsonValue {
     this.#startCapture();
-    this.#readChar('-');
+    this.#readChar(MINUS);
     let firstDigit = this.#current;
     if (!this.#readDigit()) {
       throw this.#expected('digit');
     }
-    if (firstDigit != '0') {
+    if (firstDigit != ZERO) {
       while (this.#readDigit()) {}
     }
     this.#readFraction();
@@ -239,7 +299,7 @@ final class JsonPureStringParser {
   }
 
   #readFraction(): boolean {
-    if (!this.#readChar('.')) {
+    if (!this.#readChar(DOT)) {
       return false;
     }
     if (!this.#readDigit()) {
@@ -250,11 +310,11 @@ final class JsonPureStringParser {
   }
 
   #readExponent(): boolean {
-    if (!this.#readChar('e') && !this.#readChar('E')) {
+    if (!this.#readChar(LOWER_E) && !this.#readChar(UPPER_E)) {
       return false;
     }
-    if (!this.#readChar('+')) {
-      this.#readChar('-');
+    if (!this.#readChar(PLUS)) {
+      this.#readChar(MINUS);
     }
     if (!this.#readDigit()) {
       throw this.#expected('digit');
@@ -263,7 +323,7 @@ final class JsonPureStringParser {
     return true;
   }
 
-  #readChar(ch: String): boolean {
+  #readChar(ch: i32): boolean {
     if (this.#current != ch) {
       return false;
     }
@@ -286,32 +346,27 @@ final class JsonPureStringParser {
   }
 
   #read(): void {
-    if (this.#current == '\n') {
+    if (this.#current == LINE_FEED) {
       this.#line += 1;
       this.#column = 0;
     }
-    this.#index = this.#nextIndex;
-    if (this.#index != this.#input.endIndex) {
-      this.#nextIndex = this.#input.indexAfter(this.#index);
-      this.#current = this.#input[this.#index..this.#nextIndex];
-    } else {
-      this.#current = null;
-    }
+    this.#reader.advance();
+    this.#current = this.#reader.peek();
   }
 
   #startCapture(): void {
-    this.#captureStart = this.#index;
+    this.#captureStart = this.#reader.position;
   }
 
   #pauseCapture(): void {
-    this.#captureBuffer += this.#input[this.#captureStart..this.#index];
+    this.#captureBuffer += this.#reader.sliceFrom(this.#captureStart);
   }
 
   #endCapture(): String {
     if (this.#captureBuffer == '') {
-      return this.#input[this.#captureStart..this.#index];
+      return this.#reader.sliceFrom(this.#captureStart);
     }
-    let captured = this.#captureBuffer + this.#input[this.#captureStart..this.#index];
+    let captured = this.#captureBuffer + this.#reader.sliceFrom(this.#captureStart);
     this.#captureBuffer = '';
     return captured;
   }
@@ -324,32 +379,21 @@ final class JsonPureStringParser {
   }
 
   #error(message: String): ParseException {
-    return new ParseException(message, this.#index as i32, this.#line, this.#column - 1);
+    return new ParseException(message, this.#reader.position, this.#line, this.#column - 1);
   }
 
   #isWhiteSpace(): boolean {
     let current = this.#current;
-    return current == ' ' || current == '\t' || current == '\n' || current == '\r';
+    return current == SPACE || current == TAB || current == LINE_FEED || current == CARRIAGE_RETURN;
   }
 
   #isDigit(): boolean {
     let current = this.#current;
-    return (
-      current == '0' ||
-      current == '1' ||
-      current == '2' ||
-      current == '3' ||
-      current == '4' ||
-      current == '5' ||
-      current == '6' ||
-      current == '7' ||
-      current == '8' ||
-      current == '9'
-    );
+    return current >= ZERO && current <= NINE;
   }
 
   #isEndOfText(): boolean {
-    return this.#current == null;
+    return this.#current < 0;
   }
 }
 
