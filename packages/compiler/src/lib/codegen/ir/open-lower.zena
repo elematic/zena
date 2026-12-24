@@ -28,17 +28,18 @@
  * `lowerClosureToOpenIr` / `lowerMethodToOpenIr` / `lowerAccessorToOpenIr`.
  */
 import { HashMap, HashSet } from 'zena:collections';
-import { growable } from 'zena:core';
+import { growable, i32ToString } from 'zena:core';
 import { analyzeCaptures, capturedInCell } from '../../analysis/capture.zena';
 import {
-  AccessorDeclaration, ArrayLiteral, AsExpression, AsPattern, AssertStatement,
-  AssignmentExpression, BinaryExpression, BindingPattern, BindingProperty,
-  BlockStatement, BooleanLiteral, BreakStatement, CallExpression,
-  ClassDeclaration, ClassPattern, ContractClause, ContractKind, ContractMode,
-  ContinueStatement, DeclareFunction, EnumDeclaration, Expression,
-  ExpressionStatement, FieldDefinition, FieldInitializer, ForInStatement,
-  ForStatement, FunctionDeclaration, FunctionExpression, Identifier,
-  IdentifierPattern, IfExpression, IfStatement, IndexExpression, IsExpression,
+  AbsencePattern, AccessorDeclaration, ArrayLiteral, AsExpression, AsPattern,
+  AssertStatement, AssignmentExpression, AssignmentPattern, BinaryExpression,
+  BindingPattern, BindingProperty, BlockStatement, BooleanLiteral,
+  BreakStatement, CallExpression, ClassDeclaration, ClassPattern,
+  ContractClause, ContractKind, ContractMode, ContinueStatement,
+  DeclareFunction, EnumDeclaration, Expression, ExpressionStatement,
+  FieldDefinition, FieldInitializer, ForInStatement, ForStatement,
+  FunctionDeclaration, FunctionExpression, Identifier, IdentifierPattern,
+  IfExpression, IfStatement, IndexExpression, IsExpression,
   LetPatternCondition, LiteralPattern, LogicalPattern, MatchCase,
   MatchExpression, MemberExpression, MethodDefinition, NewExpression, Node,
   NullLiteral, NumberLiteral, Parameter, Pattern, PropertyAssignment,
@@ -53,30 +54,34 @@ import { InterfaceAdaptation, SemanticModel, accessKeyOf } from '../../semantic-
 import { Symbol, SymbolId, noSymbolId } from '../../scope/symbol.zena';
 import {
   AnyRefType, ArrayType, BoolLiteralType, BooleanType, ClassType, EnumType,
-  F32Type, F64Type, FieldInfo, FunctionType, I16Type, I32Type, I64Type, I8Type,
-  InlineParamType, InlineRecordType, InlineTupleType, InterfaceType,
-  MethodInfo, NeverType, NullType, NumLiteralType, RecordType,
+  F32Type, F64Type, FieldInfo, FunctionType, HoleType, I16Type, I32Type,
+  I64Type, I8Type, InlineParamType, InlineRecordType, InlineTupleType,
+  InterfaceType, MethodInfo, NeverType, NullType, NumLiteralType, RecordType,
   StringLiteralType, TemplateLiteralType, TupleType, Type, TypeAliasType,
   U16Type, U32Type, U64Type, U8Type, UnionType, VoidType, arrayElementType,
   baseType, holdsOwner, isFloatType, isIntegerType, isVoidOrNeverType,
-  parseTupleIndexLiteral, refinementConditions, soleNonNullMember,
-  typeContainsTypeParameter,
+  parseTupleIndexLiteral, refinementConditions, sameNumericLiteralRaw,
+  soleNonNullMember, typeContainsTypeParameter,
 } from '../../types.zena';
 import { walk } from '../../visitor.zena';
 import { WellKnown, isWellKnown } from '../../well-known.zena';
 import {
-  getInterfaceKey, getSignatureKey, parseFloatLiteral, parseI32WithHex,
-  parseI64OrU64Literal,
+  getInterfaceKey, getSignatureKey, getTypeUniqueKey, parseFloatLiteral,
+  parseI32WithHex, parseI64OrU64Literal,
 } from '../codegen-utils.zena';
 import { IrOp } from './opcodes.zena';
 import {
-  OpenBody, OpenBuilder, OpenCell, OpenClauseCheck, OpenClosureEnv, OpenIter,
-  OpenOldValue, OpenRef, OpenRefCellEmpty, OpenRefCellGet, OpenRefCellNew,
-  OpenRefCellSet, OpenRefClass, OpenRefClosureCall, OpenRefClosureCtxGet,
-  OpenRefClosureNew, OpenRefContractFail, OpenRefCtorAlloc,
-  OpenRefCtorInitRet, OpenRefExceptionPayload, OpenRefFunc, OpenRefFuncValue,
-  OpenRefGlobal, OpenRefIfacePack, OpenRefIfaceRepack, OpenRefIfaceUnwrap,
-  OpenRefInterfaceMethod, OpenRefIterElem, OpenRefIterInit, OpenRefIterNext, OpenRefMember,
+  OpenBody, OpenBuilder, OpenCell, OpenClauseCheck, OpenClosureEnv,
+  OpenInlineSlots, OpenIter, OpenOldValue, OpenRef, OpenRefCellEmpty,
+  OpenRefCellGet, OpenRefCellNew, OpenRefCellSet, OpenRefClass,
+  OpenRefClosureCall, OpenRefClosureCtxGet, OpenRefClosureNew,
+  OpenRefContractFail, OpenRefCtorAlloc, OpenRefCtorInitRet,
+  OpenRefExceptionPayload, OpenRefFunc, OpenRefFuncValue, OpenRefGlobal,
+  OpenRefIfacePack, OpenRefIfaceRepack, OpenRefIfaceUnwrap,
+  OpenRefInlineBox, OpenRefInlineConvert, OpenRefInlineEq, OpenRefInlineGet,
+  OpenRefInlineIs, OpenRefInlinePresent, OpenRefInlineRecordNew,
+  OpenRefInlineTupleNew, OpenRefInlineUnbox, OpenRefInterfaceMethod,
+  OpenRefIterElem, OpenRefIterInit, OpenRefIterNext, OpenRefMember,
   OpenRefMethod, OpenRefNew, OpenRefRecordField, OpenRefRecordNew,
   OpenRefStaticField, OpenRefStaticFuncValue, OpenRefStaticMethod,
   OpenRefStringLit, OpenRefSuperMember, OpenRefSuperMethod, OpenRefTag,
@@ -687,13 +692,30 @@ function isConcreteInterface(t: Type): boolean {
   return c is InterfaceType && !typeContainsTypeParameter(c);
 }
 
+function unwrapAliasesPreservingInline(t: Type) {
+  var curr = t;
+  while (curr is TypeAliasType) {
+    curr = curr.target;
+  }
+  return curr;
+}
+
+function isSupportedTupleElem(el: Type): boolean {
+  let u = unwrapAliasesPreservingInline(el);
+  if (u is HoleType || u is VoidType || u is NullType ||
+      u is BoolLiteralType || u is NumLiteralType || u is StringLiteralType) {
+    return true;
+  }
+  return isSupportedValueType(el);
+}
+
 function isConcreteTuple(t: Type): boolean {
   let c = canonicalType(t);
-  if (!(c is TupleType) || typeContainsTypeParameter(c) || c.elementTypes.length == 0) {
+  if (!(c is TupleType) || c.row != null || typeContainsTypeParameter(c) || c.elementTypes.length == 0) {
     return false;
   }
   for (let el in c.elementTypes) {
-    if (isVoidOrNeverType(canonicalType(el)) || !isSupportedValueType(el)) {
+    if (!isSupportedTupleElem(el)) {
       return false;
     }
   }
@@ -702,16 +724,217 @@ function isConcreteTuple(t: Type): boolean {
 
 function isConcreteRecord(t: Type): boolean {
   let c = canonicalType(t);
-  if (!(c is RecordType) || c.isExistential || typeContainsTypeParameter(c) ||
-      c.properties.size == 0) {
-    return false;
-  }
-  let opt = c.optionalProperties;
-  if (opt != null && opt.size > 0) {
+  if (!(c is RecordType) || c.isExistential || c.row != null ||
+      typeContainsTypeParameter(c) || c.properties.size == 0) {
     return false;
   }
   for (let {value as pt} in c.properties) {
-    if (isVoidOrNeverType(canonicalType(pt)) || !isSupportedValueType(pt)) {
+    if (!isSupportedTupleElem(pt)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isInlineTupleType(t: Type): boolean {
+  let u = unwrapAliasesPreservingInline(t);
+  if (!(u is InlineTupleType) || typeContainsTypeParameter(u) || holdsOwner(u)) {
+    return false;
+  }
+  for (let el in u.elementTypes) {
+    if (!isSupportedTupleElem(el)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isInlineRecordType(t: Type): boolean {
+  let u = unwrapAliasesPreservingInline(t);
+  if (!(u is InlineRecordType) || typeContainsTypeParameter(u) || holdsOwner(u)) {
+    return false;
+  }
+  let rec = u.record;
+  if (rec.isExistential || rec.row != null || rec.properties.size == 0) {
+    return false;
+  }
+  for (let {value as pt} in rec.properties) {
+    if (!isSupportedTupleElem(pt)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isInlineTupleUnion(t: Type): boolean {
+  let u = unwrapAliasesPreservingInline(t);
+  if (!(u is UnionType) || u.types.length == 0 || typeContainsTypeParameter(u) || holdsOwner(u)) {
+    return false;
+  }
+  for (let m in u.types) {
+    if (!isInlineTupleType(m)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isInlineRecordUnion(t: Type): boolean {
+  let u = unwrapAliasesPreservingInline(t);
+  if (!(u is UnionType) || u.types.length == 0 || typeContainsTypeParameter(u) || holdsOwner(u)) {
+    return false;
+  }
+  for (let m in u.types) {
+    if (!isInlineRecordType(m)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isInlineTupleOrUnion(t: Type) {
+  return isInlineTupleType(t) || isInlineTupleUnion(t);
+}
+
+function isInlineRecordOrUnion(t: Type) {
+  return isInlineRecordType(t) || isInlineRecordUnion(t);
+}
+
+function isInlineValueType(t: Type) {
+  return isInlineTupleOrUnion(t) || isInlineRecordOrUnion(t);
+}
+
+function isBoxedTupleUnion(t: Type): boolean {
+  let u = unwrapAliasesPreservingInline(t);
+  if (!(u is UnionType) || u.types.length < 2 || typeContainsTypeParameter(u) || holdsOwner(u)) {
+    return false;
+  }
+  for (let m in u.types) {
+    if (!isConcreteTuple(m)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isBoxedRecordUnion(t: Type): boolean {
+  let u = unwrapAliasesPreservingInline(t);
+  if (!(u is UnionType) || u.types.length < 2 || typeContainsTypeParameter(u) || holdsOwner(u)) {
+    return false;
+  }
+  for (let m in u.types) {
+    if (!isConcreteRecord(m)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function recordUnionHasDiscriminant(types: Array<Type>): boolean {
+  // Check whether some field name has a BoolLiteralType or NumLiteralType in every member.
+  let firstRec = canonicalType(types[0]) as RecordType;
+  for (let {key as fname, value as ft} in firstRec.properties) {
+    let fu = unwrapAliasesPreservingInline(ft);
+    if (!(fu is BoolLiteralType) && !(fu is NumLiteralType)) {
+      continue;
+    }
+    var allLit = true;
+    for (var i = 1; i < types.length; i += 1) {
+      let rec = canonicalType(types[i]) as RecordType;
+      if (!rec.properties.has(fname)) {
+        allLit = false;
+        break;
+      }
+      let mu = unwrapAliasesPreservingInline(rec.properties[fname]);
+      if (!(mu is BoolLiteralType) && !(mu is NumLiteralType)) {
+        allLit = false;
+        break;
+      }
+    }
+    if (allLit) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function boxedUnionToInlineUnion(t: Type): Type | null {
+  let u = unwrapAliasesPreservingInline(t);
+  if (!(u is UnionType) || u.types.length < 2) {
+    return null;
+  }
+  if (isBoxedTupleUnion(u)) {
+    let members = new Array<Type>(u.types.length);
+    for (let m in u.types) {
+      let tt = canonicalType(m) as TupleType;
+      members.push(new InlineTupleType(tt.elementTypes));
+    }
+    return new UnionType(members);
+  }
+  if (isBoxedRecordUnion(u) && recordUnionHasDiscriminant(u.types)) {
+    let members = new Array<Type>(u.types.length);
+    for (let m in u.types) {
+      let rt = canonicalType(m) as RecordType;
+      members.push(new InlineRecordType(rt));
+    }
+    return new UnionType(members);
+  }
+  return null;
+}
+
+/** True when `t` is an inline protocol union: all members are `(true, V, ...)` or `(false, ...)`. */
+function isProtocolInlineUnion(t: Type): boolean {
+  let u = unwrapAliasesPreservingInline(t);
+  if (!(u is UnionType) || u.types.length < 2) {
+    return false;
+  }
+  var hasTrue = false;
+  var hasFalse = false;
+  for (let m in u.types) {
+    let mu = unwrapAliasesPreservingInline(m);
+    if (!(mu is InlineTupleType) || mu.elementTypes.length < 2) {
+      return false;
+    }
+    let head = unwrapAliasesPreservingInline(mu.elementTypes[0]);
+    if (let BoolLiteralType {value} = head) {
+      if (value) { hasTrue = true; } else { hasFalse = true; }
+    } else {
+      return false;
+    }
+  }
+  return hasTrue && hasFalse;
+}
+
+/** Returns `(trueMemberType, truePayloadType)` for a protocol inline union. */
+function protocolTruePayload(t: Type): (Type | null, Type | null) {
+  let u = unwrapAliasesPreservingInline(t) as UnionType;
+  for (let m in u.types) {
+    let mu = unwrapAliasesPreservingInline(m) as InlineTupleType;
+    let head = unwrapAliasesPreservingInline(mu.elementTypes[0]);
+    if (let BoolLiteralType {value} = head) {
+      if (value) {
+        return (mu as Type, mu.elementTypes[1]);
+      }
+    }
+  }
+  return (null, null);
+}
+
+function isConcreteRefUnion(t: Type): boolean {
+  let u = unwrapAliasesPreservingInline(t);
+  if (!(u is UnionType) || u.types.length < 2 || typeContainsTypeParameter(u) || holdsOwner(u)) {
+    return false;
+  }
+  if (isInlineValueType(u) || soleNonNullMember(u) != null) {
+    return false;
+  }
+  for (let m in u.types) {
+    let mu = canonicalType(m);
+    if (mu is NullType) { continue; }
+    if (isConcreteInterface(mu)) {
+      return false;
+    }
+    if (!isSupportedRefType(mu)) {
       return false;
     }
   }
@@ -739,7 +962,7 @@ function isSupportedRefType(t: Type): boolean {
   let c = canonicalType(t);
   if (isStringClassType(c) || isStringEnum(c) || isConcreteClass(c) ||
       isConcreteInterface(c) || isConcreteTuple(c) || isConcreteRecord(c) ||
-      isConcreteFunction(c)) {
+      isConcreteFunction(c) || isConcreteRefUnion(c)) {
     return true;
   }
   let (arrElem, _) = underlyingArrayInfo(c);
@@ -784,7 +1007,7 @@ function isSupportedValueType(t: Type): boolean {
     return false;
   }
   let c = canonicalType(t);
-  if (isSupportedScalar(c) || isNumericEnum(c) || isSupportedRefType(c)) {
+  if (isInlineValueType(c) || isSupportedScalar(c) || isNumericEnum(c) || isSupportedRefType(c)) {
     return true;
   }
   return nullableInner(c) != null;
@@ -977,6 +1200,9 @@ final class OpenFunctionLowerer {
       sources.name(pVal, sym);
     }
     if (this.#isCelled(sym.id)) {
+      if (isInlineValueType(pt)) {
+        this.#bail('celled inline variable');
+      }
       this.cells[sym.id] = this.#cellAlloc(pt, pVal);
     } else if (sym.isMutable) {
       let vi = this.b.newVar(this.#openTypeOf(pt));
@@ -1007,6 +1233,9 @@ final class OpenFunctionLowerer {
     let c = canonicalType(t);
     if (c is VoidType || c is NeverType) {
       return new OpenVoid();
+    }
+    if (isInlineValueType(c)) {
+      return new OpenInlineSlots(c);
     }
     return new OpenSemantic(c);
   }
@@ -1776,6 +2005,23 @@ final class OpenFunctionLowerer {
     }
     let src = this.#typeOfVal(val);
     let dst = canonicalType(targetType);
+    let srcInline = isInlineValueType(src);
+    let dstInline = isInlineValueType(dst);
+    if (srcInline && dstInline) {
+      if (getTypeUniqueKey(src) != getTypeUniqueKey(dst)) {
+        let cref = this.b.addRef(new OpenRefInlineConvert(src, dst));
+        return this.#recordValType(this.b.callFunc(cref, oneArg(val), this.#openTypeOf(dst)), dst);
+      }
+      return val;
+    }
+    if (srcInline && !dstInline) {
+      let bref = this.b.addRef(new OpenRefInlineBox(src, dst));
+      return this.#recordValType(this.b.callFunc(bref, oneArg(val), this.#openTypeOf(dst)), dst);
+    }
+    if (!srcInline && dstInline) {
+      let uref = this.b.addRef(new OpenRefInlineUnbox(src, dst));
+      return this.#recordValType(this.b.callFunc(uref, oneArg(val), this.#openTypeOf(dst)), dst);
+    }
     let srcInner = nullableInner(src) ?? src;
     let dstInner = nullableInner(dst) ?? dst;
     let srcNullable = nullableInner(src) != null;
@@ -1831,7 +2077,9 @@ final class OpenFunctionLowerer {
     if (!this.reachable) {
       return;
     }
-    this.#bindIrrefutablePattern(pat as Node, val, initT);
+    let actualT = this.#typeOfVal(val);
+    let narrowedT = if (getTypeUniqueKey(actualT) != getTypeUniqueKey(initT)) initT else null;
+    this.#bindIrrefutablePattern(pat as Node, val, actualT, narrowedT);
   }
 
   #bindSymbol(sym: Symbol, valIn: i32, t: Type): void {
@@ -1839,6 +2087,9 @@ final class OpenFunctionLowerer {
     this.bindingTypes[sym.id] = t;
     let sources = this.body.sources;
     if (this.#isCelled(sym.id)) {
+      if (isInlineValueType(t)) {
+        this.#bail('celled inline variable');
+      }
       if (this.precelled.has(sym.id)) {
         this.precelled.delete(sym.id);
         this.#cellWrite(this.cells[sym.id], t, val);
@@ -1863,9 +2114,14 @@ final class OpenFunctionLowerer {
     }
   }
 
-  #bindIrrefutablePattern(pat: Node, val: i32, valT: Type): void {
+  #bindIrrefutablePattern(
+    pat: Node,
+    val: i32,
+    valT: Type,
+    narrowedT: Type | null = null,
+  ): void {
     if (pat is BindingPattern) {
-      this.#bindIrrefutablePattern(pat.pattern as Node, val, valT);
+      this.#bindIrrefutablePattern(pat.pattern as Node, val, valT, narrowedT);
       return;
     }
     if (pat is IdentifierPattern) {
@@ -1884,6 +2140,16 @@ final class OpenFunctionLowerer {
       return;
     }
     if (pat is TuplePattern) {
+      if (isInlineTupleOrUnion(valT)) {
+        this.#bindInlineTuplePattern(pat, val, valT, narrowedT);
+        return;
+      }
+      let inlineU = boxedUnionToInlineUnion(valT);
+      if (inlineU != null && isInlineTupleOrUnion(inlineU)) {
+        let unboxed = this.#coerceValue(val, inlineU);
+        this.#bindInlineTuplePattern(pat, unboxed, inlineU, narrowedT);
+        return;
+      }
       if (!isConcreteTuple(valT)) {
         this.#bail('tuple pattern on non-tuple');
       }
@@ -1893,7 +2159,7 @@ final class OpenFunctionLowerer {
       }
       for (var i = 0; i < pat.elements.length; i += 1) {
         let elPat = pat.elements[i];
-        if (elPat == null) { continue; }
+        if (elPat == null || isIgnoredTuplePatternEl(elPat)) { continue; }
         let elemT = canonicalType(tt.elementTypes[i]);
         let tref = this.b.addRef(new OpenRefTupleGet(tt, i));
         let elemVal = this.#recordValType(
@@ -1905,8 +2171,21 @@ final class OpenFunctionLowerer {
       return;
     }
     if (pat is RecordPattern) {
-      if (pat.rest != null || !isConcreteRecord(valT)) {
-        this.#bail('record pattern rest or non-record');
+      if (pat.rest != null) {
+        this.#bail('record pattern rest');
+      }
+      if (isInlineRecordOrUnion(valT)) {
+        this.#bindInlineRecordPattern(pat, val, valT, narrowedT);
+        return;
+      }
+      let inlineU = boxedUnionToInlineUnion(valT);
+      if (inlineU != null && isInlineRecordOrUnion(inlineU)) {
+        let unboxed = this.#coerceValue(val, inlineU);
+        this.#bindInlineRecordPattern(pat, unboxed, inlineU, narrowedT);
+        return;
+      }
+      if (!isConcreteRecord(valT)) {
+        this.#bail('record pattern on non-record');
       }
       let rt = valT as RecordType;
       for (let prop in pat.properties) {
@@ -1915,16 +2194,113 @@ final class OpenFunctionLowerer {
           this.#bail('record pattern missing field: ' + pname);
         }
         let fieldT = canonicalType(rt.properties[pname]);
-        let rref = this.b.addRef(new OpenRefRecordField(rt, pname));
-        let fieldVal = this.#recordValType(
-          this.b.callFunc(rref, oneArg(val), this.#openTypeOf(fieldT)),
-          fieldT,
-        );
-        this.#bindIrrefutablePattern(prop.value, fieldVal, fieldT);
+        let fieldVal = this.#lowerRecordPatternPropRead(val, rt, pname, fieldT, prop.value, false, null);
+        if (!this.reachable) { return; }
+        let innerPat = if (prop.value is AssignmentPattern) (prop.value as AssignmentPattern).left else prop.value;
+        this.#bindIrrefutablePattern(innerPat, fieldVal, this.#typeOfVal(fieldVal));
       }
       return;
     }
     this.#bail('unsupported destructuring pattern');
+  }
+
+  #bindInlineTuplePattern(
+    pat: TuplePattern,
+    val: i32,
+    valT: Type,
+    narrowedT: Type | null,
+  ): void {
+    let effT = narrowedT ?? valT;
+    for (var i = 0; i < pat.elements.length; i += 1) {
+      let elPat = pat.elements[i];
+      if (elPat == null || isIgnoredTuplePatternEl(elPat)) { continue; }
+      let elemT = this.#inlineTupleElementType(effT, i, elPat);
+      if (isVoidOrNeverType(elemT)) { continue; }
+      let gref = this.b.addRef(new OpenRefInlineGet(valT, i32ToString(i), elemT, narrowedT));
+      let elemVal = this.#recordValType(
+        this.b.callFunc(gref, oneArg(val), this.#openTypeOf(elemT)),
+        elemT,
+      );
+      this.#bindIrrefutablePattern(elPat, elemVal, elemT);
+    }
+  }
+
+  #bindInlineRecordPattern(
+    pat: RecordPattern,
+    val: i32,
+    valT: Type,
+    narrowedT: Type | null,
+  ): void {
+    let effT = narrowedT ?? valT;
+    let singleRec = if (unwrapAliasesPreservingInline(valT) is InlineRecordType) {
+      (unwrapAliasesPreservingInline(valT) as InlineRecordType).record
+    } else {
+      null
+    };
+    for (let prop in pat.properties) {
+      let pname = prop.name.name;
+      let fieldT = this.#inlineRecordFieldType(effT, pname, prop.value);
+      if (singleRec != null && singleRec.isOptional(pname) && prop.value is AssignmentPattern) {
+        let fieldVal = this.#lowerRecordPatternPropRead(val, singleRec, pname, fieldT, prop.value, true, valT);
+        if (!this.reachable) { return; }
+        this.#bindIrrefutablePattern((prop.value as AssignmentPattern).left, fieldVal, this.#typeOfVal(fieldVal));
+        continue;
+      }
+      let gref = this.b.addRef(new OpenRefInlineGet(valT, pname, fieldT, narrowedT));
+      let fieldVal = this.#recordValType(
+        this.b.callFunc(gref, oneArg(val), this.#openTypeOf(fieldT)),
+        fieldT,
+      );
+      let innerPat = if (prop.value is AssignmentPattern) (prop.value as AssignmentPattern).left else prop.value;
+      this.#bindIrrefutablePattern(innerPat, fieldVal, fieldT);
+    }
+  }
+
+  #lowerRecordPatternPropRead(
+    recVal: i32,
+    rt: RecordType,
+    pname: String,
+    fieldT: Type,
+    propPat: Node,
+    isInlineRec: boolean,
+    inlineSrcT: Type | null,
+  ): i32 {
+    if (propPat is AssignmentPattern && rt.isOptional(pname)) {
+      let ap = propPat;
+      let bt = new BooleanType();
+      let pref = this.b.addRef(new OpenRefInlinePresent(rt, pname));
+      let isPres = this.#recordValType(this.b.callFunc(pref, oneArg(recVal), this.#openTypeOf(bt)), bt);
+      let resT = canonicalType(fieldT);
+      let hitB = this.b.newBlock();
+      let missB = this.b.newBlock();
+      let mergeB = this.b.newBlock();
+      let param = this.b.blockParam(mergeB, this.#openTypeOf(resT));
+      this.#recordValType(param, resT);
+      this.b.brIf(isPres, hitB, emptyArgs(), missB, emptyArgs());
+
+      this.b.switchTo(hitB);
+      this.reachable = true;
+      let readVal = if (isInlineRec) {
+        let gref = this.b.addRef(new OpenRefInlineGet(inlineSrcT as Type, pname, resT, null));
+        this.#recordValType(this.b.callFunc(gref, oneArg(recVal), this.#openTypeOf(resT)), resT)
+      } else {
+        let rref = this.b.addRef(new OpenRefRecordField(rt, pname));
+        this.#recordValType(this.b.callFunc(rref, oneArg(recVal), this.#openTypeOf(resT)), resT)
+      };
+      this.b.br(mergeB, oneArg(this.#coerceValue(readVal, resT)));
+
+      this.b.switchTo(missB);
+      this.reachable = true;
+      let dfltVal = this.#lowerExpr(ap.right, resT);
+      if (this.reachable) {
+        this.b.br(mergeB, oneArg(this.#coerceValue(dfltVal, resT)));
+      }
+      this.b.switchTo(mergeB);
+      this.reachable = true;
+      return param;
+    }
+    let rref = this.b.addRef(new OpenRefRecordField(rt, pname));
+    return this.#recordValType(this.b.callFunc(rref, oneArg(recVal), this.#openTypeOf(fieldT)), fieldT);
   }
 
   #lowerReturn(rs: ReturnStatement): void {
@@ -2333,8 +2709,9 @@ final class OpenFunctionLowerer {
       this.#bail('for-in on unsupported iterable');
     }
     let elemC = canonicalType(rawIterElem);
-    // `Iterator<Tuple>` unboxes tuple elements into multi-value `next()` lanes;
-    // keep that on concrete lowering until inline slots land in Open ZIR.
+    // `Iterator<Tuple>` unboxes boxed tuple elements into multi-value `next()`
+    // lanes when `next()` returns `inline (true, inline (...))`; keep boxed
+    // tuple iterators on concrete lowering until `Iterator.next` unboxes them.
     if (isConcreteTuple(elemC)) {
       this.#bail('for-in iterable with tuple element');
     }
@@ -2358,16 +2735,21 @@ final class OpenFunctionLowerer {
       }
     }
     let nextRef = this.b.addRef(new OpenRefIterNext(srcT, elemC));
-    let step = this.b.callFunc(nextRef, oneArg(iter), null);
+    let step = this.b.callFunc(nextRef, oneArg(iter), new OpenIter(srcT));
     let ok = this.#recordValType(this.b.emit(IrOp.mv_get, bOpen, step, 0), bt);
-    let rawElem = this.#recordValType(this.b.emit(IrOp.mv_get, elemOpen, step, 1), elemC);
+    let rawElem = if (isInlineValueType(elemC)) {
+      -1
+    } else {
+      this.#recordValType(this.b.emit(IrOp.mv_get, elemOpen, step, 1), elemC)
+    };
     this.b.brIf(ok, bodyB, emptyArgs(), exitB, emptyArgs());
 
     this.loopStack.push(new LoopTargets(headB, exitB));
     this.b.switchTo(bodyB);
     this.reachable = true;
     let elemRef = this.b.addRef(new OpenRefIterElem(elemC));
-    let elem = this.#recordValType(this.b.callFunc(elemRef, oneArg(rawElem), elemOpen), elemC);
+    let elemArg = if (isInlineValueType(elemC)) step else rawElem;
+    let elem = this.#recordValType(this.b.callFunc(elemRef, oneArg(elemArg), elemOpen), elemC);
     this.#bindIrrefutablePattern(fis.pattern as Node, elem, elemC);
     this.#lowerStmt(fis.body);
     if (this.reachable) {
@@ -2505,8 +2887,8 @@ final class OpenFunctionLowerer {
       case IfExpression as ife: this.#lowerIfExpr(ife, expected)
       case MatchExpression as me: this.#lowerMatch(me, expected)
       case ArrayLiteral as al: this.#lowerArrayLiteral(al)
-      case TupleLiteral as tl: this.#lowerTupleLiteral(tl)
-      case RecordLiteral as rl: this.#lowerRecordLiteral(rl)
+      case TupleLiteral as tl: this.#lowerTupleLiteral(tl, expected)
+      case RecordLiteral as rl: this.#lowerRecordLiteral(rl, expected)
       case TemplateLiteral as tpl: this.#lowerTemplateLiteral(tpl)
       case IndexExpression as ie: this.#lowerIndexRead(ie)
       case MemberExpression as me: this.#lowerMemberRead(me)
@@ -2625,6 +3007,9 @@ final class OpenFunctionLowerer {
    */
   #applyNarrowing(val: i32, want: Type): i32 {
     let cur = this.#typeOfVal(val);
+    if (isInlineValueType(cur)) {
+      return val;
+    }
     let curInner = nullableInner(cur);
     let wantInner = nullableInner(want);
     if (curInner != null && wantInner == null) {
@@ -2647,6 +3032,19 @@ final class OpenFunctionLowerer {
         return this.#recordValType(this.b.openTypeCast(val, tref, this.#openTypeOf(want)), want);
       }
       return this.#recordValType(this.b.refAsNonNull(val, this.#openTypeOf(want)), want);
+    }
+    if (isConcreteRefUnion(cur) && !isConcreteRefUnion(want)) {
+      if (isConcreteInterface(want)) {
+        let tref = this.b.addRef(new OpenRefTypeTest(want as InterfaceType, true, false));
+        return this.#recordValType(this.b.openTypeCast(val, tref, this.#openTypeOf(want)), want);
+      }
+      if (wantInner != null && isConcreteInterface(wantInner)) {
+        let tref = this.b.addRef(new OpenRefTypeTest(wantInner as InterfaceType, true, true));
+        return this.#recordValType(this.b.openTypeCast(val, tref, this.#openTypeOf(want)), want);
+      }
+      if (isSupportedRefType(want) || wantInner != null) {
+        return this.#recordValType(this.b.refCast(val, this.#openTypeOf(want)), want);
+      }
     }
     if (isConcreteInterface(cur) && isConcreteClass(want)) {
       let inst = this.#unwrapInterfaceIfNeeded(val, cur);
@@ -2835,6 +3233,17 @@ final class OpenFunctionLowerer {
     }
     let rt = this.#exprSemType(be.right, right);
     if (op == '==' || op == '!=') {
+      if (isInlineValueType(lt) || isInlineValueType(rt)) {
+        let layoutT = if (isInlineValueType(lt)) lt else rt;
+        let lInline = this.#coerceValue(left, layoutT);
+        let rInline = this.#coerceValue(right, layoutT);
+        let bt = new BooleanType();
+        let eqRef = this.b.addRef(new OpenRefInlineEq(layoutT, op == '!='));
+        return this.#recordValType(
+          this.b.callFunc(eqRef, twoArgs(lInline, rInline), this.#openTypeOf(bt)),
+          bt,
+        );
+      }
       if (isNumericEnum(lt) && isNumericEnum(rt)) {
         let bt = new BooleanType();
         let irOp = if (op == '==') IrOp.i32_eq else IrOp.i32_ne;
@@ -2947,6 +3356,124 @@ final class OpenFunctionLowerer {
   #lowerNullishCoalesce(be: BinaryExpression, expected: Type | null): i32 {
     if (hasOptionalChainStep(be.left)) {
       return this.#lowerOptionalChainCoalesce(be, expected);
+    }
+    // Optional record field: `opts.f ?? d` (inline or boxed record).
+    if (be.left is MemberExpression) {
+      let mem = be.left as MemberExpression;
+      if (!mem.optional && !mem.isSymbolAccess) {
+        let objRaw = this.model.getNodeType(mem.object as Node);
+        if (objRaw != null) {
+          let objC = canonicalType(objRaw);
+          let optRec: RecordType | null = if (isInlineRecordType(objC)) {
+            (unwrapAliasesPreservingInline(objC) as InlineRecordType).record
+          } else if (isConcreteRecord(objC)) {
+            objC as RecordType
+          } else {
+            null
+          };
+          let pname = mem.property.name;
+          if (optRec != null && optRec.isOptional(pname)) {
+            let recVal = this.#lowerExpr(mem.object, null);
+            if (!this.reachable) { return -1; }
+            let rawRes = this.#nodeType(be as Node);
+            let resT = if (expected != null && isSupportedValueType(expected)) {
+              canonicalType(expected)
+            } else {
+              canonicalType(rawRes)
+            };
+            if (!isSupportedValueType(resT)) {
+              this.#bail('unsupported presence coalesce result type');
+            }
+            let bt = new BooleanType();
+            let pref = this.b.addRef(new OpenRefInlinePresent(optRec, pname));
+            let isPres = this.#recordValType(this.b.callFunc(pref, oneArg(recVal), this.#openTypeOf(bt)), bt);
+            let okB = this.b.newBlock();
+            let rhsB = this.b.newBlock();
+            let mergeB = this.b.newBlock();
+            let param = this.b.blockParam(mergeB, this.#openTypeOf(resT));
+            this.#recordValType(param, resT);
+            this.b.brIf(isPres, okB, emptyArgs(), rhsB, emptyArgs());
+
+            this.b.switchTo(okB);
+            this.reachable = true;
+            let recValT = this.#typeOfVal(recVal);
+            let fieldT = canonicalType(optRec.properties[pname]);
+            let readVal = if (isInlineRecordType(recValT)) {
+              let gref = this.b.addRef(new OpenRefInlineGet(recValT, pname, fieldT, null));
+              this.#recordValType(this.b.callFunc(gref, oneArg(recVal), this.#openTypeOf(fieldT)), fieldT)
+            } else {
+              let rref = this.b.addRef(new OpenRefRecordField(optRec, pname));
+              this.#recordValType(this.b.callFunc(rref, oneArg(recVal), this.#openTypeOf(fieldT)), fieldT)
+            };
+            this.b.br(mergeB, oneArg(this.#coerceValue(readVal, resT)));
+
+            this.b.switchTo(rhsB);
+            this.reachable = true;
+            let rhsVal = this.#lowerExpr(be.right, resT);
+            if (this.reachable) {
+              this.b.br(mergeB, oneArg(this.#coerceValue(rhsVal, resT)));
+            }
+            this.b.switchTo(mergeB);
+            this.reachable = true;
+            return param;
+          }
+        }
+      }
+    }
+    // Protocol tuple union (`(true, T) | (false, ...)`): inline or boxed.
+    let leftRawOpt = this.model.getNodeType(be.left as Node);
+    if (leftRawOpt != null) {
+      let leftC = canonicalType(leftRawOpt);
+      let protoInlineT: Type | null = if (isProtocolInlineUnion(leftC)) {
+        leftC
+      } else {
+        let conv = boxedUnionToInlineUnion(leftC);
+        if (conv != null && isProtocolInlineUnion(conv)) conv else null
+      };
+      if (protoInlineT != null) {
+        let lvRaw = this.#lowerExpr(be.left, null);
+        if (!this.reachable) { return -1; }
+        let lv = this.#coerceValue(lvRaw, protoInlineT);
+        let rawRes = this.#nodeType(be as Node);
+        let resT = if (expected != null && isSupportedValueType(expected)) {
+          canonicalType(expected)
+        } else {
+          canonicalType(rawRes)
+        };
+        if (!isSupportedValueType(resT)) {
+          this.#bail('unsupported protocol coalesce result type');
+        }
+        let bt = new BooleanType();
+        let flagRef = this.b.addRef(new OpenRefInlineGet(protoInlineT, '0', bt, null));
+        let flag = this.#recordValType(this.b.callFunc(flagRef, oneArg(lv), this.#openTypeOf(bt)), bt);
+        let (trueMem, truePayloadRaw) = protocolTruePayload(protoInlineT);
+        if (trueMem == null || truePayloadRaw == null) {
+          this.#bail('protocol coalesce missing true arm');
+        }
+        let payloadT = canonicalType(truePayloadRaw);
+        let okB = this.b.newBlock();
+        let rhsB = this.b.newBlock();
+        let mergeB = this.b.newBlock();
+        let param = this.b.blockParam(mergeB, this.#openTypeOf(resT));
+        this.#recordValType(param, resT);
+        this.b.brIf(flag, okB, emptyArgs(), rhsB, emptyArgs());
+
+        this.b.switchTo(okB);
+        this.reachable = true;
+        let payRef = this.b.addRef(new OpenRefInlineGet(protoInlineT, '1', payloadT, trueMem));
+        let payVal = this.#recordValType(this.b.callFunc(payRef, oneArg(lv), this.#openTypeOf(payloadT)), payloadT);
+        this.b.br(mergeB, oneArg(this.#coerceValue(payVal, resT)));
+
+        this.b.switchTo(rhsB);
+        this.reachable = true;
+        let rhsVal = this.#lowerExpr(be.right, resT);
+        if (this.reachable) {
+          this.b.br(mergeB, oneArg(this.#coerceValue(rhsVal, resT)));
+        }
+        this.b.switchTo(mergeB);
+        this.reachable = true;
+        return param;
+      }
     }
     let left = this.#lowerExpr(be.left, null);
     if (!this.reachable) {
@@ -3519,11 +4046,21 @@ final class OpenFunctionLowerer {
       return -1;
     }
     let srcT = this.#typeOfVal(val);
+    let bt = new BooleanType();
+    let bOpen = this.#openTypeOf(bt);
+    if (isInlineValueType(srcT)) {
+      let iref = this.b.addRef(new OpenRefInlineIs(srcT, targetC));
+      return this.#recordValType(this.b.callFunc(iref, oneArg(val), bOpen), bt);
+    }
+    let inlineU = boxedUnionToInlineUnion(srcT);
+    if (inlineU != null) {
+      let unboxed = this.#coerceValue(val, inlineU);
+      let iref = this.b.addRef(new OpenRefInlineIs(inlineU, targetC));
+      return this.#recordValType(this.b.callFunc(iref, oneArg(unboxed), bOpen), bt);
+    }
     if (!isSupportedRefType(srcT) && nullableInner(srcT) == null) {
       this.#bail('non-ref is operand');
     }
-    let bt = new BooleanType();
-    let bOpen = this.#openTypeOf(bt);
     if (isConcreteClass(targetC)) {
       let subject = this.#unwrapInterfaceIfNeeded(val, srcT);
       return this.#recordValType(this.b.refTest(subject, this.#openTypeOf(targetC), bOpen), bt);
@@ -3592,6 +4129,13 @@ final class OpenFunctionLowerer {
     let dstInner = nullableInner(dst) ?? dst;
     let srcNullable = nullableInner(src) != null;
     let dstNullable = nullableInner(dst) != null;
+    if (isConcreteRefUnion(srcInner) && !isConcreteRefUnion(dstInner) && isSupportedRefType(dstInner)) {
+      if (isConcreteInterface(dstInner)) {
+        let tref = this.b.addRef(new OpenRefTypeTest(dstInner as InterfaceType, true, dstNullable));
+        return this.#recordValType(this.b.openTypeCast(val, tref, this.#openTypeOf(dst)), dst);
+      }
+      return this.#recordValType(this.b.refCast(val, this.#openTypeOf(dst)), dst);
+    }
     if (isConcreteClass(srcInner) && isConcreteClass(dstInner)) {
       let sCt = srcInner as ClassType;
       let dCt = dstInner as ClassType;
@@ -3925,7 +4469,11 @@ final class OpenFunctionLowerer {
     if (fnType.parameters.length != ce.args.length) {
       this.#bail('arity-mismatched super method call');
     }
-    let callResRaw = this.model.getNodeType(ce as Node) ?? fnType.returnType;
+    let callResRaw = if (isInlineValueType(fnType.returnType)) {
+      fnType.returnType
+    } else {
+      this.model.getNodeType(ce as Node) ?? fnType.returnType
+    };
     if (!isSupportedReturnType(fnType.returnType) || !isSupportedReturnType(callResRaw)) {
       this.#bail('unsupported super method call return type');
     }
@@ -3975,7 +4523,11 @@ final class OpenFunctionLowerer {
     if (fnType.parameters.length != ce.args.length) {
       this.#bail('arity-mismatched method call');
     }
-    let callResRaw = this.model.getNodeType(ce as Node) ?? fnType.returnType;
+    let callResRaw = if (isInlineValueType(fnType.returnType)) {
+      fnType.returnType
+    } else {
+      this.model.getNodeType(ce as Node) ?? fnType.returnType
+    };
     if (!isSupportedReturnType(fnType.returnType) || !isSupportedReturnType(callResRaw)) {
       this.#bail('unsupported method call return type');
     }
@@ -4058,7 +4610,7 @@ final class OpenFunctionLowerer {
     let propName = accessKeyOf(this.model, me);
     // Record fields and non-method class/interface fields/getters holding a
     // function value are read as members and invoked via `call_ref`.
-    if (isConcreteRecord(objT)) {
+    if (isInlineRecordOrUnion(objT) || isConcreteRecord(objT)) {
       let calleeVal = this.#lowerMemberReadOn(me, obj, objT);
       if (!this.reachable) { return -1; }
       return this.#lowerClosureCallOn(ce, calleeVal, isTail);
@@ -4095,7 +4647,11 @@ final class OpenFunctionLowerer {
     if (fnType.parameters.length != ce.args.length) {
       this.#bail('arity-mismatched method call');
     }
-    let callResRaw = this.model.getNodeType(ce as Node) ?? fnType.returnType;
+    let callResRaw = if (isInlineValueType(fnType.returnType)) {
+      fnType.returnType
+    } else {
+      this.model.getNodeType(ce as Node) ?? fnType.returnType
+    };
     let effectiveRes = if (hasOptionalChainStep(ce as Expression)) {
       if (!typeContainsTypeParameter(fnType.returnType)) {
         fnType.returnType
@@ -4197,7 +4753,11 @@ final class OpenFunctionLowerer {
     if (fnType.parameters.length != ce.args.length) {
       this.#bail('closure call arity mismatch');
     }
-    let callResRaw = this.model.getNodeType(ce as Node) ?? fnType.returnType;
+    let callResRaw = if (isInlineValueType(fnType.returnType)) {
+      fnType.returnType
+    } else {
+      this.model.getNodeType(ce as Node) ?? fnType.returnType
+    };
     let effectiveRes = if (hasOptionalChainStep(ce as Expression)) {
       if (!typeContainsTypeParameter(fnType.returnType)) {
         fnType.returnType
@@ -4628,6 +5188,16 @@ final class OpenFunctionLowerer {
       return;
     }
     if (pat is TuplePattern) {
+      if (isInlineTupleOrUnion(valT)) {
+        this.#matchInlineTuplePattern(pat, val, valT, failBlock);
+        return;
+      }
+      let inlineU = boxedUnionToInlineUnion(valT);
+      if (inlineU != null && isInlineTupleOrUnion(inlineU)) {
+        let unboxed = this.#coerceValue(val, inlineU);
+        this.#matchInlineTuplePattern(pat, unboxed, inlineU, failBlock);
+        return;
+      }
       if (!isConcreteTuple(valT)) {
         this.#bail('tuple pattern on non-tuple');
       }
@@ -4637,7 +5207,7 @@ final class OpenFunctionLowerer {
       }
       for (var i = 0; i < pat.elements.length; i += 1) {
         let elPat = pat.elements[i];
-        if (elPat == null) { continue; }
+        if (elPat == null || isIgnoredTuplePatternEl(elPat)) { continue; }
         let elemT = canonicalType(tt.elementTypes[i]);
         let tref = this.b.addRef(new OpenRefTupleGet(tt, i));
         let elemVal = this.#recordValType(
@@ -4650,8 +5220,21 @@ final class OpenFunctionLowerer {
       return;
     }
     if (pat is RecordPattern) {
-      if (pat.rest != null || !isConcreteRecord(valT)) {
-        this.#bail('record pattern rest or non-record');
+      if (pat.rest != null) {
+        this.#bail('record pattern rest');
+      }
+      if (isInlineRecordOrUnion(valT)) {
+        this.#matchInlineRecordPattern(pat, val, valT, failBlock);
+        return;
+      }
+      let inlineU = boxedUnionToInlineUnion(valT);
+      if (inlineU != null && isInlineRecordOrUnion(inlineU)) {
+        let unboxed = this.#coerceValue(val, inlineU);
+        this.#matchInlineRecordPattern(pat, unboxed, inlineU, failBlock);
+        return;
+      }
+      if (!isConcreteRecord(valT)) {
+        this.#bail('record pattern on non-record');
       }
       let rt = valT as RecordType;
       for (let prop in pat.properties) {
@@ -4659,13 +5242,35 @@ final class OpenFunctionLowerer {
         if (!rt.properties.has(pname)) {
           this.#bail('record pattern missing field: ' + pname);
         }
+        if (prop.value is AbsencePattern) {
+          if (!rt.isOptional(pname)) {
+            this.b.br(failBlock, emptyArgs());
+            this.reachable = false;
+            return;
+          }
+          let bt = new BooleanType();
+          let pref = this.b.addRef(new OpenRefInlinePresent(rt, pname));
+          let isPres = this.#recordValType(this.b.callFunc(pref, oneArg(val), this.#openTypeOf(bt)), bt);
+          let okB = this.b.newBlock();
+          this.b.brIf(isPres, failBlock, emptyArgs(), okB, emptyArgs());
+          this.b.switchTo(okB);
+          this.reachable = true;
+          continue;
+        }
         let fieldT = canonicalType(rt.properties[pname]);
-        let rref = this.b.addRef(new OpenRefRecordField(rt, pname));
-        let fieldVal = this.#recordValType(
-          this.b.callFunc(rref, oneArg(val), this.#openTypeOf(fieldT)),
-          fieldT,
-        );
-        this.#lowerPatternMatch(prop.value, fieldVal, fieldT, failBlock);
+        if (rt.isOptional(pname) && !(prop.value is AssignmentPattern)) {
+          let bt = new BooleanType();
+          let pref = this.b.addRef(new OpenRefInlinePresent(rt, pname));
+          let isPres = this.#recordValType(this.b.callFunc(pref, oneArg(val), this.#openTypeOf(bt)), bt);
+          let okB = this.b.newBlock();
+          this.b.brIf(isPres, okB, emptyArgs(), failBlock, emptyArgs());
+          this.b.switchTo(okB);
+          this.reachable = true;
+        }
+        let fieldVal = this.#lowerRecordPatternPropRead(val, rt, pname, fieldT, prop.value, false, null);
+        if (!this.reachable) { return; }
+        let innerPat = if (prop.value is AssignmentPattern) (prop.value as AssignmentPattern).left else prop.value;
+        this.#lowerPatternMatch(innerPat, fieldVal, this.#typeOfVal(fieldVal), failBlock);
         if (!this.reachable) { return; }
       }
       return;
@@ -4744,13 +5349,232 @@ final class OpenFunctionLowerer {
     );
   }
 
-  #lowerTupleLiteral(tl: TupleLiteral): i32 {
+  #matchInlineTuplePattern(
+    pat: TuplePattern,
+    val: i32,
+    valT: Type,
+    failBlock: i32,
+  ): void {
+    // Pass 1: test all top-level literal elements (discriminants) first so
+    // payload elements are only read after the active union member is confirmed.
+    for (var i = 0; i < pat.elements.length; i += 1) {
+      let elPat = pat.elements[i];
+      if (elPat == null) { continue; }
+      let litT = literalPatternType(elPat);
+      if (litT == null) { continue; }
+      let elemT = this.#inlineTupleElementType(valT, i, elPat);
+      let gref = this.b.addRef(new OpenRefInlineGet(valT, i32ToString(i), elemT, null));
+      let elemVal = this.#recordValType(
+        this.b.callFunc(gref, oneArg(val), this.#openTypeOf(elemT)),
+        elemT,
+      );
+      this.#lowerPatternMatch(elPat, elemVal, elemT, failBlock);
+      if (!this.reachable) { return; }
+    }
+    let narrowedT = narrowInlineTupleByPattern(valT, pat);
+    let effT = narrowedT ?? valT;
+    // Pass 2: match and bind non-literal payload elements under `narrowedT`.
+    for (var i = 0; i < pat.elements.length; i += 1) {
+      let elPat = pat.elements[i];
+      if (elPat == null || isIgnoredTuplePatternEl(elPat) || literalPatternType(elPat) != null) {
+        continue;
+      }
+      let elemT = this.#inlineTupleElementType(effT, i, elPat);
+      if (isVoidOrNeverType(elemT)) { continue; }
+      let gref = this.b.addRef(new OpenRefInlineGet(valT, i32ToString(i), elemT, narrowedT));
+      let elemVal = this.#recordValType(
+        this.b.callFunc(gref, oneArg(val), this.#openTypeOf(elemT)),
+        elemT,
+      );
+      this.#lowerPatternMatch(elPat, elemVal, elemT, failBlock);
+      if (!this.reachable) { return; }
+    }
+  }
+
+  #matchInlineRecordPattern(
+    pat: RecordPattern,
+    val: i32,
+    valT: Type,
+    failBlock: i32,
+  ): void {
+    let singleRec = if (unwrapAliasesPreservingInline(valT) is InlineRecordType) {
+      (unwrapAliasesPreservingInline(valT) as InlineRecordType).record
+    } else {
+      null
+    };
+    // Pass 1: test all literal property patterns (discriminants) first.
+    for (let prop in pat.properties) {
+      if (literalPatternType(prop.value) == null) { continue; }
+      let pname = prop.name.name;
+      let fieldT = this.#inlineRecordFieldType(valT, pname, prop.value);
+      let gref = this.b.addRef(new OpenRefInlineGet(valT, pname, fieldT, null));
+      let fieldVal = this.#recordValType(
+        this.b.callFunc(gref, oneArg(val), this.#openTypeOf(fieldT)),
+        fieldT,
+      );
+      this.#lowerPatternMatch(prop.value, fieldVal, fieldT, failBlock);
+      if (!this.reachable) { return; }
+    }
+    let narrowedT = narrowInlineRecordByPattern(valT, pat);
+    let effT = narrowedT ?? valT;
+    // Pass 2: test remaining properties and bind variables under `narrowedT`.
+    for (let prop in pat.properties) {
+      if (literalPatternType(prop.value) != null) { continue; }
+      let pname = prop.name.name;
+      if (prop.value is AbsencePattern) {
+        if (singleRec == null || !singleRec.isOptional(pname)) {
+          this.b.br(failBlock, emptyArgs());
+          this.reachable = false;
+          return;
+        }
+        let bt = new BooleanType();
+        let pref = this.b.addRef(new OpenRefInlinePresent(singleRec, pname));
+        let isPres = this.#recordValType(this.b.callFunc(pref, oneArg(val), this.#openTypeOf(bt)), bt);
+        let okB = this.b.newBlock();
+        this.b.brIf(isPres, failBlock, emptyArgs(), okB, emptyArgs());
+        this.b.switchTo(okB);
+        this.reachable = true;
+        continue;
+      }
+      let fieldT = this.#inlineRecordFieldType(effT, pname, prop.value);
+      if (singleRec != null && singleRec.isOptional(pname)) {
+        if (prop.value is AssignmentPattern) {
+          let fieldVal = this.#lowerRecordPatternPropRead(val, singleRec, pname, fieldT, prop.value, true, valT);
+          if (!this.reachable) { return; }
+          this.#lowerPatternMatch((prop.value as AssignmentPattern).left, fieldVal, this.#typeOfVal(fieldVal), failBlock);
+          if (!this.reachable) { return; }
+          continue;
+        }
+        let bt = new BooleanType();
+        let pref = this.b.addRef(new OpenRefInlinePresent(singleRec, pname));
+        let isPres = this.#recordValType(this.b.callFunc(pref, oneArg(val), this.#openTypeOf(bt)), bt);
+        let okB = this.b.newBlock();
+        this.b.brIf(isPres, okB, emptyArgs(), failBlock, emptyArgs());
+        this.b.switchTo(okB);
+        this.reachable = true;
+      }
+      let gref = this.b.addRef(new OpenRefInlineGet(valT, pname, fieldT, narrowedT));
+      let fieldVal = this.#recordValType(
+        this.b.callFunc(gref, oneArg(val), this.#openTypeOf(fieldT)),
+        fieldT,
+      );
+      this.#lowerPatternMatch(prop.value, fieldVal, fieldT, failBlock);
+      if (!this.reachable) { return; }
+    }
+  }
+
+  #inlineTupleElementType(tupleOrUnion: Type, index: i32, elPat: Node): Type {
+    let u = unwrapAliasesPreservingInline(tupleOrUnion);
+    if (u is InlineTupleType && index < u.elementTypes.length) {
+      let el = u.elementTypes[index];
+      let c = canonicalType(el);
+      if (isInlineValueType(c)) {
+        return c;
+      }
+    }
+    let patT = this.model.getNodeType(elPat);
+    if (patT != null && isSupportedValueType(patT)) {
+      return canonicalType(patT);
+    }
+    if (u is InlineTupleType && index < u.elementTypes.length) {
+      let el = u.elementTypes[index];
+      let c = canonicalType(el);
+      return if (c is HoleType) new VoidType() as Type else c;
+    }
+    if (u is UnionType) {
+      let collected = new Array<Type>();
+      for (let m in u.types) {
+        let mu = unwrapAliasesPreservingInline(m);
+        if (mu is InlineTupleType && index < mu.elementTypes.length) {
+          let el = canonicalType(mu.elementTypes[index]);
+          if (!(el is HoleType) && !(el is VoidType)) {
+            var dup = false;
+            let k = getTypeUniqueKey(el);
+            for (let ex in collected) {
+              if (getTypeUniqueKey(ex) == k) { dup = true; break; }
+            }
+            if (!dup) { collected.push(el); }
+          }
+        }
+      }
+      if (collected.length == 1) { return collected[0]; }
+      if (collected.length > 1) { return new UnionType(collected); }
+    }
+    this.#bail('inline tuple element type');
+  }
+
+  #inlineRecordFieldType(recOrUnion: Type, fieldName: String, propPat: Node): Type {
+    let patNode = if (propPat is AssignmentPattern) propPat.left else propPat;
+    let patT = this.model.getNodeType(patNode);
+    if (patT != null && isSupportedValueType(patT)) {
+      return canonicalType(patT);
+    }
+    let u = unwrapAliasesPreservingInline(recOrUnion);
+    if (u is InlineRecordType && u.record.properties.has(fieldName)) {
+      return canonicalType(u.record.properties[fieldName]);
+    }
+    if (u is UnionType) {
+      let collected = new Array<Type>();
+      for (let m in u.types) {
+        let mu = unwrapAliasesPreservingInline(m);
+        if (mu is InlineRecordType && mu.record.properties.has(fieldName)) {
+          let ft = canonicalType(mu.record.properties[fieldName]);
+          var dup = false;
+          let k = getTypeUniqueKey(ft);
+          for (let ex in collected) {
+            if (getTypeUniqueKey(ex) == k) { dup = true; break; }
+          }
+          if (!dup) { collected.push(ft); }
+        }
+      }
+      if (collected.length == 1) { return collected[0]; }
+      if (collected.length > 1) { return new UnionType(collected); }
+    }
+    this.#bail('inline record field type: ' + fieldName);
+  }
+
+  #lowerTupleLiteral(tl: TupleLiteral, expected: Type | null): i32 {
     let spreads = tl.spreadIndices;
     if (spreads != null && spreads.length > 0) {
       this.#bail('tuple literal with spread');
     }
     let rawT = this.#nodeType(tl as Node);
     let t = canonicalType(rawT);
+    let expC = if (expected != null) canonicalType(expected) else null;
+    let inlineTarget: Type | null = if (expC != null && isInlineTupleOrUnion(expC)) {
+      expC
+    } else if (isInlineTupleOrUnion(t)) {
+      t
+    } else {
+      null
+    };
+    if (inlineTarget != null) {
+      let elemVals = new Array<i32>();
+      let elemTypes = new Array<Type>(tl.elements.length);
+      for (var i = 0; i < tl.elements.length; i += 1) {
+        let el = tl.elements[i];
+        if (el is Identifier && el.name == '_') {
+          elemTypes.push(new HoleType());
+          continue;
+        }
+        let elExp = inlineTupleExpectedElem(inlineTarget, tl, i);
+        let v = this.#lowerExpr(el, elExp);
+        if (!this.reachable) { return -1; }
+        let coerced = if (elExp != null && isSupportedValueType(elExp)) {
+          this.#coerceValue(v, elExp)
+        } else {
+          v
+        };
+        elemVals.push(coerced);
+        let litT = literalExprType(el);
+        elemTypes.push(litT ?? this.#typeOfVal(coerced));
+      }
+      let iref = this.b.addRef(new OpenRefInlineTupleNew(inlineTarget, elemTypes));
+      return this.#recordValType(
+        this.b.callFunc(iref, elemVals, this.#openTypeOf(inlineTarget)),
+        inlineTarget,
+      );
+    }
     if (!isConcreteTuple(t)) {
       this.#bail('inline or unsupported tuple literal');
     }
@@ -4760,8 +5584,20 @@ final class OpenFunctionLowerer {
     }
     let elems = new Array<i32>(tl.elements.length);
     for (var i = 0; i < tl.elements.length; i += 1) {
+      let el = tl.elements[i];
+      let elemRaw = unwrapAliasesPreservingInline(tt.elementTypes[i]);
+      if (el is Identifier && el.name == '_') {
+        let ht = new HoleType();
+        elems.push(this.#recordValType(this.b.constI32(0, this.#openTypeOf(ht)), ht));
+        continue;
+      }
+      if (elemRaw is VoidType) {
+        this.#lowerExpr(el, null);
+        if (!this.reachable) { return -1; }
+        continue;
+      }
       let elemC = canonicalType(tt.elementTypes[i]);
-      let v = this.#lowerExpr(tl.elements[i], elemC);
+      let v = this.#lowerExpr(el, elemC);
       if (!this.reachable) { return -1; }
       elems.push(this.#coerceValue(v, elemC));
     }
@@ -4769,9 +5605,45 @@ final class OpenFunctionLowerer {
     return this.#recordValType(this.b.callFunc(tref, elems, this.#openTypeOf(tt)), tt);
   }
 
-  #lowerRecordLiteral(rl: RecordLiteral): i32 {
+  #lowerRecordLiteral(rl: RecordLiteral, expected: Type | null): i32 {
     let rawT = this.#nodeType(rl as Node);
     let t = canonicalType(rawT);
+    let expC = if (expected != null) canonicalType(expected) else null;
+    let inlineTarget: Type | null = if (expC != null && isInlineRecordOrUnion(expC)) {
+      expC
+    } else if (isInlineRecordOrUnion(t)) {
+      t
+    } else {
+      null
+    };
+    if (inlineTarget != null) {
+      let propNames = new Array<String>(rl.properties.length);
+      let propVals = new Array<i32>(rl.properties.length);
+      let propTypes = new Array<Type>(rl.properties.length);
+      for (let prop in rl.properties) {
+        if (!(prop is PropertyAssignment)) {
+          this.#bail('inline record literal with spread');
+        }
+        let pname = prop.name.name;
+        let pExp = inlineRecordExpectedField(inlineTarget, rl, pname);
+        let v = this.#lowerExpr(prop.value, pExp);
+        if (!this.reachable) { return -1; }
+        let coerced = if (pExp != null && isSupportedValueType(pExp)) {
+          this.#coerceValue(v, pExp)
+        } else {
+          v
+        };
+        propNames.push(pname);
+        propVals.push(coerced);
+        let litT = literalExprType(prop.value);
+        propTypes.push(litT ?? this.#typeOfVal(coerced));
+      }
+      let iref = this.b.addRef(new OpenRefInlineRecordNew(inlineTarget, propNames, propTypes));
+      return this.#recordValType(
+        this.b.callFunc(iref, propVals, this.#openTypeOf(inlineTarget)),
+        inlineTarget,
+      );
+    }
     if (!isConcreteRecord(t)) {
       this.#bail('unsupported record literal');
     }
@@ -4792,8 +5664,11 @@ final class OpenFunctionLowerer {
       propNames.push(pname);
       propVals.push(this.#coerceValue(v, pt));
     }
-    if (propNames.length != rt.properties.size) {
-      this.#bail('record literal field count mismatch');
+    // Check that all non-optional properties are provided.
+    for (let {key as reqName} in rt.properties) {
+      if (!rt.isOptional(reqName) && !propNames.contains(reqName)) {
+        this.#bail('record literal missing required field: ' + reqName);
+      }
     }
     let rref = this.b.addRef(new OpenRefRecordNew(rt, propNames));
     return this.#recordValType(this.b.callFunc(rref, propVals, this.#openTypeOf(rt)), rt);
@@ -4841,6 +5716,29 @@ final class OpenFunctionLowerer {
   }
 
   #lowerIndexReadOn(ie: IndexExpression, obj: i32, objT: Type): i32 {
+    if (isInlineTupleOrUnion(objT)) {
+      if (!(ie.index is NumberLiteral)) {
+        this.#bail('dynamic inline tuple index read');
+      }
+      let k = if (let (true, n) = parseTupleIndexLiteral((ie.index as NumberLiteral).raw)) n else -1;
+      if (k < 0) {
+        this.#bail('inline tuple index out of bounds');
+      }
+      let rawRes = this.#nodeType(ie as Node);
+      if (!isSupportedValueType(rawRes)) {
+        this.#bail('unsupported inline tuple index result type');
+      }
+      let resT = canonicalType(rawRes);
+      let objNodeT = this.model.getNodeType(ie.object as Node);
+      let narrowed = if (objNodeT != null &&
+          getTypeUniqueKey(canonicalType(objNodeT)) != getTypeUniqueKey(objT)) {
+        canonicalType(objNodeT)
+      } else {
+        null
+      };
+      let gref = this.b.addRef(new OpenRefInlineGet(objT, i32ToString(k), resT, narrowed));
+      return this.#recordValType(this.b.callFunc(gref, oneArg(obj), this.#openTypeOf(resT)), resT);
+    }
     if (isConcreteTuple(objT)) {
       if (!(ie.index is NumberLiteral)) {
         this.#bail('dynamic tuple index read');
@@ -5030,6 +5928,22 @@ final class OpenFunctionLowerer {
     } else {
       rawRes
     };
+    if (isInlineRecordOrUnion(objT)) {
+      let propName = accessKeyOf(this.model, me);
+      if (!isSupportedValueType(effRes)) {
+        this.#bail('unsupported inline record field read type');
+      }
+      let resT = canonicalType(effRes);
+      let objNodeT = this.model.getNodeType(me.object as Node);
+      let narrowed = if (objNodeT != null &&
+          getTypeUniqueKey(canonicalType(objNodeT)) != getTypeUniqueKey(objT)) {
+        canonicalType(objNodeT)
+      } else {
+        null
+      };
+      let gref = this.b.addRef(new OpenRefInlineGet(objT, propName, resT, narrowed));
+      return this.#recordValType(this.b.callFunc(gref, oneArg(obj), this.#openTypeOf(resT)), resT);
+    }
     if (isConcreteRecord(objT)) {
       let rt = objT as RecordType;
       let propName = accessKeyOf(this.model, me);
@@ -5645,4 +6559,209 @@ function findIterableElementType(t: Type): Type | null {
     return null;
   }
   return elem;
+}
+
+function isIgnoredTuplePatternEl(elPat: Node): boolean {
+  return elPat is IdentifierPattern && elPat.name == '_';
+}
+
+function literalExprType(e: Expression): Type | null {
+  if (let BooleanLiteral {value} = e) {
+    return new BoolLiteralType(value);
+  }
+  if (let NumberLiteral {raw} = e) {
+    return new NumLiteralType(raw);
+  }
+  if (let StringLiteral {value} = e) {
+    return new StringLiteralType(value);
+  }
+  if (e is NullLiteral) {
+    return new NullType();
+  }
+  return null;
+}
+
+function literalPatternType(pat: Node): Type | null {
+  if (pat is LiteralPattern) {
+    return literalExprType(pat.value);
+  }
+  if (pat is Expression) {
+    return literalExprType(pat);
+  }
+  return null;
+}
+
+function literalTypeMatches(lit: Type, memberType: Type): boolean {
+  let mu = unwrapAliasesPreservingInline(memberType);
+  if (let BoolLiteralType {value as lv} = lit) {
+    if (let BoolLiteralType {value as mv} = mu) { return lv == mv; }
+    return mu is BooleanType;
+  }
+  if (let NumLiteralType {raw as lr} = lit) {
+    if (let NumLiteralType {raw as mr} = mu) { return sameNumericLiteralRaw(lr, mr); }
+    return isSupportedScalar(mu);
+  }
+  if (let StringLiteralType {value as lv} = lit) {
+    if (let StringLiteralType {value as mv} = mu) { return lv == mv; }
+    return isStringClassType(mu);
+  }
+  if (lit is NullType) {
+    return mu is NullType || nullableInner(mu) != null;
+  }
+  return true;
+}
+
+function narrowInlineTupleByPattern(valT: Type, pat: TuplePattern): Type | null {
+  let u = unwrapAliasesPreservingInline(valT);
+  if (!(u is UnionType)) {
+    return null;
+  }
+  let matched = new Array<Type>();
+  for (let m in u.types) {
+    let mu = unwrapAliasesPreservingInline(m);
+    if (!(mu is InlineTupleType) || mu.elementTypes.length != pat.elements.length) {
+      continue;
+    }
+    var ok = true;
+    for (var i = 0; i < pat.elements.length; i += 1) {
+      let elPat = pat.elements[i];
+      if (elPat == null) { continue; }
+      let litT = literalPatternType(elPat);
+      if (litT != null && !literalTypeMatches(litT, mu.elementTypes[i])) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      matched.push(mu as Type);
+    }
+  }
+  if (matched.length == 0 || matched.length == u.types.length) {
+    return null;
+  }
+  if (matched.length == 1) {
+    return matched[0];
+  }
+  return new UnionType(matched);
+}
+
+function narrowInlineRecordByPattern(valT: Type, pat: RecordPattern): Type | null {
+  let u = unwrapAliasesPreservingInline(valT);
+  if (!(u is UnionType)) {
+    return null;
+  }
+  let matched = new Array<Type>();
+  for (let m in u.types) {
+    let mu = unwrapAliasesPreservingInline(m);
+    if (!(mu is InlineRecordType)) {
+      continue;
+    }
+    let rec = mu.record;
+    var ok = true;
+    for (let prop in pat.properties) {
+      let pname = prop.name.name;
+      if (!rec.properties.has(pname)) {
+        ok = false;
+        break;
+      }
+      let litT = literalPatternType(prop.value);
+      if (litT != null && !literalTypeMatches(litT, rec.properties[pname])) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      matched.push(mu as Type);
+    }
+  }
+  if (matched.length == 0 || matched.length == u.types.length) {
+    return null;
+  }
+  if (matched.length == 1) {
+    return matched[0];
+  }
+  return new UnionType(matched);
+}
+
+function inlineTupleExpectedElem(target: Type, tl: TupleLiteral, index: i32): Type | null {
+  let u = unwrapAliasesPreservingInline(target);
+  if (u is InlineTupleType) {
+    if (index < u.elementTypes.length) {
+      let el = u.elementTypes[index];
+      let c = canonicalType(el);
+      return if (c is HoleType || c is VoidType) null else c;
+    }
+    return null;
+  }
+  if (u is UnionType) {
+    let matching = new Array<Type>();
+    for (let m in u.types) {
+      let mu = unwrapAliasesPreservingInline(m);
+      if (!(mu is InlineTupleType) || mu.elementTypes.length != tl.elements.length) {
+        continue;
+      }
+      var ok = true;
+      for (var i = 0; i < tl.elements.length; i += 1) {
+        let el = tl.elements[i];
+        let memEl = unwrapAliasesPreservingInline(mu.elementTypes[i]);
+        if (el is Identifier && el.name == '_') {
+          if (!(memEl is HoleType)) { ok = false; break; }
+          continue;
+        }
+        if (memEl is HoleType) { ok = false; break; }
+        let litT = literalExprType(el);
+        if (litT != null && !literalTypeMatches(litT, memEl)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok && index < mu.elementTypes.length) {
+        let c = canonicalType(mu.elementTypes[index]);
+        if (!(c is HoleType) && !(c is VoidType)) {
+          matching.push(c);
+        }
+      }
+    }
+    if (matching.length == 1) {
+      return matching[0];
+    }
+  }
+  return null;
+}
+
+function inlineRecordExpectedField(target: Type, rl: RecordLiteral, fieldName: String): Type | null {
+  let u = unwrapAliasesPreservingInline(target);
+  if (u is InlineRecordType) {
+    if (u.record.properties.has(fieldName)) {
+      return canonicalType(u.record.properties[fieldName]);
+    }
+    return null;
+  }
+  if (u is UnionType) {
+    let matching = new Array<Type>();
+    for (let m in u.types) {
+      let mu = unwrapAliasesPreservingInline(m);
+      if (!(mu is InlineRecordType)) { continue; }
+      let rec = mu.record;
+      if (!rec.properties.has(fieldName)) { continue; }
+      var ok = true;
+      for (let prop in rl.properties) {
+        if (!(prop is PropertyAssignment)) { continue; }
+        let pname = prop.name.name;
+        if (!rec.properties.has(pname)) { ok = false; break; }
+        let litT = literalExprType(prop.value);
+        if (litT != null && !literalTypeMatches(litT, rec.properties[pname])) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        matching.push(canonicalType(rec.properties[fieldName]));
+      }
+    }
+    if (matching.length == 1) {
+      return matching[0];
+    }
+  }
+  return null;
 }

@@ -28,12 +28,13 @@ import { WellKnown, isWellKnown } from '../../well-known.zena';
 import {
   ClassKey, getClassKey, getClassMethodKey, getClassPrivateFieldKey,
   getClosureSpecializationKey, getFunctionValueWrapperKey, getInterfaceKey,
-  getStaticMethodWrapperKeyName,
+  getStaticMethodWrapperKeyName, presentWordCount,
 } from '../codegen-utils.zena';
 import {
   eraseTypeParameters, findExtendedWellKnownInterface,
   findImplementedWellKnownInterface, getCellKey, getCellStruct, getClosureKey,
-  getClosureStruct, interfaceCallSlotName, typeToValTypeWithSub,
+  getClosureStruct, interfaceCallSlotName, sortedOptionalNames,
+  typeToValTypeWithSub,
 } from '../type-mapping.zena';
 import {
   ValType, ValTypeAnyRef, ValTypeExternRef, ValTypeF32, ValTypeF64, ValTypeI16,
@@ -64,6 +65,9 @@ import {
   OpenRefContractFail, OpenRefCtorAlloc, OpenRefCtorInitRet,
   OpenRefExceptionPayload, OpenRefFunc, OpenRefFuncValue, OpenRefGlobal,
   OpenRefIfacePack, OpenRefIfaceRepack, OpenRefIfaceUnwrap,
+  OpenRefInlineBox, OpenRefInlineConvert, OpenRefInlineEq, OpenRefInlineGet,
+  OpenRefInlineIs, OpenRefInlinePresent, OpenRefInlineRecordNew,
+  OpenRefInlineTupleNew, OpenRefInlineUnbox,
   OpenRefInterfaceMethod, OpenRefIterElem,
   OpenRefIterInit, OpenRefIterNext, OpenRefMember, OpenRefMethod, OpenRefNew,
   OpenRefRecordField, OpenRefRecordNew, OpenRefStaticField,
@@ -72,6 +76,12 @@ import {
   OpenRefTupleGet, OpenRefTupleNew, OpenRefType, OpenRefTypeTest, OpenSemantic,
   OpenTagKind, OpenType, OpenVoid,
 } from './open-ir.zena';
+import {
+  inlineSlotValTypes, lookupOpenLanes, specializeInlineBox,
+  specializeInlineConvert, specializeInlineEq, specializeInlineGet,
+  specializeInlineIs, specializeInlinePresent, specializeInlineRecordNew,
+  specializeInlineTupleNew, specializeInlineUnbox,
+} from './open-inline.zena';
 import { stripClauses } from './strip-clauses.zena';
 import {
   convertValueToString, joinTemplateParts, lowerStringLiteral,
@@ -96,10 +106,18 @@ export function specializeOpenBody(
   let b = new IrBuilder(irBody);
   let cx = new LoweringContext(b, wasm, func);
 
-  // Map each OpenType table entry to a concrete ValType (null for zero-width void).
+  // Map each OpenType table entry to a concrete ValType (null for zero-width
+  // void or multi-lane OpenInlineSlots) and optional multi-lane ValTypes.
   let mappedTypes = new Array<ValType | null>(openBody.typeTable.length);
+  let mappedLanes = new Array<GrowableArray<ValType> | null>(openBody.typeTable.length);
   for (let ot in openBody.typeTable) {
-    mappedTypes.push(mapOpenType(ot, wasm, func));
+    if (ot is OpenInlineSlots) {
+      mappedTypes.push(null);
+      mappedLanes.push(inlineSlotValTypes(wasm, func, ot.inlineType));
+    } else {
+      mappedTypes.push(mapOpenType(ot, wasm, func));
+      mappedLanes.push(null);
+    }
   }
 
   // Build bypass map for inactive clause blocks (verifier-only `isFact` checks,
@@ -147,7 +165,24 @@ export function specializeOpenBody(
     let ob = openBody.blocks[obi];
     var sigIdx = 0;
     for (let opId in ob.params) {
-      let vt = mappedTypes[openBody.typeId[opId]];
+      let tid = openBody.typeId[opId];
+      let lanes = mappedLanes[tid];
+      if (lanes != null) {
+        let paramIds = new Array<i32>(lanes.length);
+        for (let laneVt in lanes) {
+          let paramVt = if (obi == 0 && sigIdx < func.signature.params.length) {
+            func.signature.params[sigIdx]
+          } else {
+            laneVt
+          };
+          let cp = b.blockParam(cbi, paramVt);
+          paramIds.push(cp);
+          sigIdx += 1;
+        }
+        multiValMap[opId] = paramIds;
+        continue;
+      }
+      let vt = mappedTypes[tid];
       if (vt != null) {
         let paramVt = if (obi == 0 && sigIdx < func.signature.params.length) {
           func.signature.params[sigIdx]
@@ -164,12 +199,26 @@ export function specializeOpenBody(
         sigIdx += 1;
       }
     }
+    if (obi == 0 && sigIdx != func.signature.params.length) {
+      throw new ZirUnsupported('open-specialize: entry param count mismatch');
+    }
   }
 
   // Pre-allocate concrete mutable variable slots.
   let varMap = new HashMap<i32, i32>();
+  let varMultiMap = new HashMap<i32, GrowableArray<i32>>();
   for (var vi = 0; vi < openBody.varTypes.length; vi += 1) {
-    let vt = mappedTypes[openBody.varTypes[vi]];
+    let tid = openBody.varTypes[vi];
+    let lanes = mappedLanes[tid];
+    if (lanes != null) {
+      let cvis = new Array<i32>(lanes.length);
+      for (let laneVt in lanes) {
+        cvis.push(b.newVar(laneVt));
+      }
+      varMultiMap[vi] = cvis;
+      continue;
+    }
+    let vt = mappedTypes[tid];
     if (vt != null) {
       varMap[vi] = b.newVar(vt);
     }
@@ -209,7 +258,7 @@ export function specializeOpenBody(
       let op = openBody.op(oi);
       let resVal = emitConcreteInst(
         openBody, oi, op, obi, mappedTypes, blockMap, skipBlock, valMap, multiValMap,
-        castedCtxMap, varMap, inactiveFailBlocks, b, cx, wasm, func,
+        castedCtxMap, varMap, varMultiMap, inactiveFailBlocks, b, cx, wasm, func,
       );
       if (resVal >= 0) {
         valMap[oi] = resVal;
@@ -368,16 +417,58 @@ function mapEdgeArgs(
   body: OpenBody,
   argStart: i32,
   argCount: i32,
+  targetBlockId: i32,
   valMap: HashMap<i32, i32>,
+  multiValMap: HashMap<i32, GrowableArray<i32>>,
+  b: IrBuilder,
+  cx: LoweringContext,
 ) {
-  let out = new Array<i32>(argCount);
+  let targetParams = b.body.blocks[targetBlockId].params;
+  let out = new Array<i32>(targetParams.length);
+  var pIdx = 0;
   for (var i = 0; i < argCount; i += 1) {
     let ov = body.extra[argStart + i];
-    if (let (true, cv) = valMap.get(ov)) {
-      out.push(cv);
+    for (let cv in lookupOpenLanes(ov, valMap, multiValMap)) {
+      let conformed = if (pIdx < targetParams.length) {
+        let wantVt = b.body.typeTable[b.body.typeId[targetParams[pIdx]]];
+        cx.conformToSlot(cv, wantVt, 'open edge arg')
+      } else {
+        cv
+      };
+      out.push(conformed);
+      pIdx += 1;
     }
   }
   return out;
+}
+
+function appendExpandedCallArgs(
+  openBody: OpenBody,
+  av: i32,
+  startIdx: i32,
+  sigParams: GrowableArray<ValType>,
+  pIdxStart: i32,
+  valMap: HashMap<i32, i32>,
+  multiValMap: HashMap<i32, GrowableArray<i32>>,
+  cx: LoweringContext,
+  out: GrowableArray<i32>,
+  reason: String,
+) {
+  let argc = openBody.extra[av];
+  var pIdx = pIdxStart;
+  for (var i = startIdx; i < argc; i += 1) {
+    let ov = openBody.extra[av + 1 + i];
+    for (let cv in lookupOpenLanes(ov, valMap, multiValMap)) {
+      let conformed = if (pIdx < sigParams.length) {
+        cx.conformToSlot(cv, sigParams[pIdx], reason)
+      } else {
+        cv
+      };
+      out.push(conformed);
+      pIdx += 1;
+    }
+  }
+  return pIdx;
 }
 
 function emitConcreteInst(
@@ -392,6 +483,7 @@ function emitConcreteInst(
   multiValMap: HashMap<i32, GrowableArray<i32>>,
   castedCtxMap: HashMap<i32, i32>,
   varMap: HashMap<i32, i32>,
+  varMultiMap: HashMap<i32, GrowableArray<i32>>,
   inactiveFailBlocks: HashMap<i32, boolean>,
   b: IrBuilder,
   cx: LoweringContext,
@@ -433,9 +525,29 @@ function emitConcreteInst(
     return b.binary(op, vt as ValType, lookupVal(av, valMap), lookupVal(bv, valMap));
   }
   if (op == IrOp.var_get) {
+    if (let (true, cvis) = varMultiMap.get(bv)) {
+      let vals = new Array<i32>(cvis.length);
+      for (let cvi in cvis) {
+        vals.push(b.varGet(cvi));
+      }
+      multiValMap[oi] = vals;
+      return -1;
+    }
     return b.varGet(varMap[bv]);
   }
   if (op == IrOp.var_set) {
+    if (let (true, cvis) = varMultiMap.get(bv)) {
+      let lanes = lookupOpenLanes(av, valMap, multiValMap);
+      if (lanes.length != cvis.length) {
+        throw new ZirUnsupported('open-specialize: inline var_set lane mismatch');
+      }
+      for (var i = 0; i < cvis.length; i += 1) {
+        let cvi = cvis[i];
+        let conformed = cx.conformToSlot(lanes[i], b.body.varTypes[cvi], 'open inline var_set');
+        b.varSet(cvi, conformed);
+      }
+      return -1;
+    }
     let cvi = varMap[bv];
     let val = cx.conformToSlot(lookupVal(av, valMap), b.body.varTypes[cvi], 'open var_set');
     b.varSet(cvi, val);
@@ -449,6 +561,9 @@ function emitConcreteInst(
     throw new ZirUnsupported('open-specialize: str_lit ref mismatch');
   }
   if (op == IrOp.ref_null) {
+    if (vt is ValTypeI32) {
+      return b.constI32(0, vt);
+    }
     return b.emit(IrOp.ref_null, vt as ValType, -1, -1);
   }
   if (op == IrOp.ref_is_null) {
@@ -518,7 +633,16 @@ function emitConcreteInst(
     if (ref is OpenRefGlobal) {
       if (let (true, getter) = wasm.moduleAccessorGetters.get(ref.symbolId)) {
         let sig = getter.signature;
-        let res = b.callFunc(b.addRef(new IrRefFunc(getter)), new Array<i32>(), sig.returns[0]);
+        let fref = b.addRef(new IrRefFunc(getter));
+        if (sig.returns.length > 1) {
+          multiValMap[oi] = b.callFuncMulti(fref, new Array<i32>(), sig.returns);
+          return -1;
+        }
+        let res = b.callFunc(fref, new Array<i32>(), sig.returns[0]);
+        if (openBody.resultType(oi) is OpenInlineSlots) {
+          multiValMap[oi] = oneValue(res);
+          return -1;
+        }
         return if (vt != null) coerceToExpectedRef(b, cx, res, vt) else res;
       }
       if (let (true, g) = wasm.globalMap.get(ref.symbolId)) {
@@ -536,7 +660,16 @@ function emitConcreteInst(
       let getter = resolveStaticMethod(wasm, ref.classType, 'get#' + ref.fieldName);
       if (getter != null) {
         let sig = getter.signature;
-        let res = b.callFunc(b.addRef(new IrRefFunc(getter)), new Array<i32>(), sig.returns[0]);
+        let fref = b.addRef(new IrRefFunc(getter));
+        if (sig.returns.length > 1) {
+          multiValMap[oi] = b.callFuncMulti(fref, new Array<i32>(), sig.returns);
+          return -1;
+        }
+        let res = b.callFunc(fref, new Array<i32>(), sig.returns[0]);
+        if (openBody.resultType(oi) is OpenInlineSlots) {
+          multiValMap[oi] = oneValue(res);
+          return -1;
+        }
         return if (vt != null) coerceToExpectedRef(b, cx, res, vt) else res;
       }
       let g = findStaticFieldGlobal(wasm, ref.classType, ref.fieldName);
@@ -703,28 +836,24 @@ function emitConcreteInst(
         throw new ZirUnsupported(`open-specialize: function '${ref.name}' not found`);
       }
       let sig = target.signature;
-      let argc = openBody.extra[av];
-      let args = new Array<i32>(argc);
-      var pIdx = 0;
-      for (var i = 0; i < argc; i += 1) {
-        let ov = openBody.extra[av + 1 + i];
-        if (let (true, cv) = valMap.get(ov)) {
-          let conformed = if (pIdx < sig.params.length) {
-            cx.conformToSlot(cv, sig.params[pIdx], 'open call arg')
-          } else {
-            cv
-          };
-          args.push(conformed);
-          pIdx += 1;
-        }
-      }
+      let args = new Array<i32>(sig.params.length);
+      appendExpandedCallArgs(openBody, av, 0, sig.params, 0, valMap, multiValMap, cx, args, 'open call arg');
       let fref = b.addRef(new IrRefFunc(target));
       if (isTail) {
         b.retCall(fref, args);
         return -1;
       }
+      let resIsInline = openBody.resultType(oi) is OpenInlineSlots;
+      if (sig.returns.length > 1) {
+        multiValMap[oi] = b.callFuncMulti(fref, args, sig.returns);
+        return -1;
+      }
       let retVt = if (sig.returns.length == 1) sig.returns[0] else null;
       let res = b.callFunc(fref, args, retVt);
+      if (resIsInline) {
+        multiValMap[oi] = if (retVt != null) oneValue(res) else new Array<i32>();
+        return -1;
+      }
       if (retVt != null && vt != null) {
         return coerceToExpectedRef(b, cx, res, vt);
       }
@@ -746,21 +875,8 @@ function emitConcreteInst(
         throw new ZirUnsupported(`open-specialize: constructor '${ref.ctorName}' missing for ${ref.classType.name}`);
       }
       let sig = ctor.signature;
-      let argc = openBody.extra[av];
-      let args = new Array<i32>(argc);
-      var pIdx = 0;
-      for (var i = 0; i < argc; i += 1) {
-        let ov = openBody.extra[av + 1 + i];
-        if (let (true, cv) = valMap.get(ov)) {
-          let conformed = if (pIdx < sig.params.length) {
-            cx.conformToSlot(cv, sig.params[pIdx], 'open new arg')
-          } else {
-            cv
-          };
-          args.push(conformed);
-          pIdx += 1;
-        }
-      }
+      let args = new Array<i32>(sig.params.length);
+      appendExpandedCallArgs(openBody, av, 0, sig.params, 0, valMap, multiValMap, cx, args, 'open new arg');
       return b.callFunc(b.addRef(new IrRefFunc(ctor)), args, sig.returns[0]);
     }
     if (ref is OpenRefStaticMethod) {
@@ -772,28 +888,24 @@ function emitConcreteInst(
         throw new ZirUnsupported(`open-specialize: intrinsic static method '${ref.classType.name}.${ref.slotName}'`);
       }
       let sig = target.signature;
-      let argc = openBody.extra[av];
-      let args = new Array<i32>(argc);
-      var pIdx = 0;
-      for (var i = 0; i < argc; i += 1) {
-        let ov = openBody.extra[av + 1 + i];
-        if (let (true, cv) = valMap.get(ov)) {
-          let conformed = if (pIdx < sig.params.length) {
-            cx.conformToSlot(cv, sig.params[pIdx], 'open static call arg')
-          } else {
-            cv
-          };
-          args.push(conformed);
-          pIdx += 1;
-        }
-      }
+      let args = new Array<i32>(sig.params.length);
+      appendExpandedCallArgs(openBody, av, 0, sig.params, 0, valMap, multiValMap, cx, args, 'open static call arg');
       let fref = b.addRef(new IrRefFunc(target));
       if (isTail) {
         b.retCall(fref, args);
         return -1;
       }
+      let resIsInline = openBody.resultType(oi) is OpenInlineSlots;
+      if (sig.returns.length > 1) {
+        multiValMap[oi] = b.callFuncMulti(fref, args, sig.returns);
+        return -1;
+      }
       let retVt = if (sig.returns.length == 1) sig.returns[0] else null;
       let res = b.callFunc(fref, args, retVt);
+      if (resIsInline) {
+        multiValMap[oi] = if (retVt != null) oneValue(res) else new Array<i32>();
+        return -1;
+      }
       if (retVt != null && vt != null) {
         return coerceToExpectedRef(b, cx, res, vt);
       }
@@ -896,7 +1008,6 @@ function emitConcreteInst(
       if (sig == null) {
         throw new ZirUnsupported('open-specialize: interface slot shape');
       }
-      let argc = openBody.extra[av];
       let recv = cx.conformToSlot(
         lookupVal(openBody.extra[av + 1], valMap),
         new ValTypeRefNull(fatPtr) as ValType,
@@ -904,19 +1015,7 @@ function emitConcreteInst(
       );
       let inst = b.emit(IrOp.iface_instance, fatPtr.fields[0].type, recv, -1);
       let args = growable<i32>([cx.conformToSlot(inst, sig.params[0], 'interface inst')]);
-      var pIdx = 1;
-      for (var i = 1; i < argc; i += 1) {
-        let ov = openBody.extra[av + 1 + i];
-        if (let (true, cv) = valMap.get(ov)) {
-          let conformed = if (pIdx < sig.params.length) {
-            cx.conformToSlot(cv, sig.params[pIdx], 'interface arg')
-          } else {
-            cv
-          };
-          args.push(conformed);
-          pIdx += 1;
-        }
-      }
+      appendExpandedCallArgs(openBody, av, 1, sig.params, 1, valMap, multiValMap, cx, args, 'interface arg');
       let vtbl = b.emit(IrOp.iface_vtable, fatPtr.fields[1].type, recv, -1);
       let callee = b.emit(
         IrOp.struct_get,
@@ -924,8 +1023,17 @@ function emitConcreteInst(
         vtbl,
         b.addRef(new IrRefField(vst, slotName)),
       );
+      let resIsInline = openBody.resultType(oi) is OpenInlineSlots;
+      if (sig.returns.length > 1) {
+        multiValMap[oi] = b.callRefMulti(callee, args, sig.returns);
+        return -1;
+      }
       let retVt = if (sig.returns.length == 1) sig.returns[0] else null;
       let res = b.callRef(callee, args, retVt);
+      if (resIsInline) {
+        multiValMap[oi] = if (retVt != null) oneValue(res) else new Array<i32>();
+        return -1;
+      }
       if (retVt != null && vt != null) {
         return coerceToExpectedRef(b, cx, res, vt);
       }
@@ -978,13 +1086,32 @@ function emitConcreteInst(
       for (var i = 0; i < argc; i += 1) {
         byName[ref.propNames[i]] = lookupVal(openBody.extra[av + 1 + i], valMap);
       }
+      let optNames = sortedOptionalNames(ref.recordType);
+      let wordCount = presentWordCount(optNames.length);
+      let masks = new Array<i64>(wordCount);
+      for (var w = 0; w < wordCount; w += 1) {
+        masks.push(0 as i64);
+      }
+      for (var optIdx = 0; optIdx < optNames.length; optIdx += 1) {
+        if (byName.has(optNames[optIdx])) {
+          let w = optIdx >> 6;
+          let bit = optIdx & 63;
+          masks[w] = masks[w] | ((1 as i64) << (bit as i64));
+        }
+      }
       let ordered = new Array<i32>(dispatch.fields.length);
       for (let f in dispatch.fields) {
         let fname = f.name ?? '';
         if (let (true, fv) = byName.get(fname)) {
           ordered.push(cx.conformToSlot(fv, f.type, 'record field'));
+        } else if (fname.startsWith('$present')) {
+          var wIdx = 0;
+          for (var k = 8; k < fname.length; k += 1) {
+            wIdx = wIdx * 10 + (fname.getByteAt(k) - 48);
+          }
+          ordered.push(b.constI64(masks[wIdx], new ValTypeI64()));
         } else {
-          throw new ZirUnsupported(`open-specialize: record field '${fname}' missing`);
+          ordered.push(defaultValueFor(b, f.type));
         }
       }
       return cx.packRecord(dispatch, ordered);
@@ -995,6 +1122,55 @@ function emitConcreteInst(
       let recv = cx.conformToSlot(rawRecv, new ValTypeRef(dispatch.fatPtrType) as ValType, 'record receiver');
       let read = cx.recordDispatchRead(dispatch, ref.fieldName, recv);
       return if (vt != null) coerceToExpectedRef(b, cx, read, vt) else read;
+    }
+    if (ref is OpenRefInlineTupleNew) {
+      multiValMap[oi] = specializeInlineTupleNew(
+        openBody, av, ref, valMap, multiValMap, b, cx, wasm, func,
+      );
+      return -1;
+    }
+    if (ref is OpenRefInlineRecordNew) {
+      multiValMap[oi] = specializeInlineRecordNew(
+        openBody, av, ref, valMap, multiValMap, b, cx, wasm, func,
+      );
+      return -1;
+    }
+    if (ref is OpenRefInlineGet) {
+      return specializeInlineGet(
+        openBody, oi, av, vt, ref, valMap, multiValMap, b, cx, wasm, func,
+      );
+    }
+    if (ref is OpenRefInlinePresent) {
+      return specializeInlinePresent(
+        openBody, av, ref, valMap, multiValMap, b, cx, wasm, func,
+      );
+    }
+    if (ref is OpenRefInlineConvert) {
+      multiValMap[oi] = specializeInlineConvert(
+        openBody, av, ref, valMap, multiValMap, b, cx, wasm, func,
+      );
+      return -1;
+    }
+    if (ref is OpenRefInlineBox) {
+      return specializeInlineBox(
+        openBody, av, vt, ref, valMap, multiValMap, b, cx, wasm, func,
+      );
+    }
+    if (ref is OpenRefInlineUnbox) {
+      multiValMap[oi] = specializeInlineUnbox(
+        openBody, av, ref, valMap, b, cx, wasm, func,
+      );
+      return -1;
+    }
+    if (ref is OpenRefInlineEq) {
+      return specializeInlineEq(
+        openBody, av, ref, valMap, multiValMap, b, cx, wasm, func,
+      );
+    }
+    if (ref is OpenRefInlineIs) {
+      return specializeInlineIs(
+        openBody, av, ref, valMap, multiValMap, b, cx, wasm, func,
+      );
     }
     if (ref is OpenRefTemplateLit) {
       let argc = openBody.extra[av];
@@ -1046,7 +1222,18 @@ function emitConcreteInst(
       return -1;
     }
     if (ref is OpenRefIterElem) {
-      let raw = lookupVal(openBody.extra[av + 1], valMap);
+      let argOv = openBody.extra[av + 1];
+      if (openBody.resultType(oi) is OpenInlineSlots) {
+        if (let (true, results) = multiValMap.get(argOv)) {
+          let elemLanes = new Array<i32>(results.length - 1);
+          for (var ri = 1; ri < results.length; ri += 1) {
+            elemLanes.push(results[ri]);
+          }
+          multiValMap[oi] = elemLanes;
+          return -1;
+        }
+      }
+      let raw = lookupVal(argOv, valMap);
       return if (vt != null) coerceToExpectedRef(b, cx, raw, vt) else raw;
     }
     if (ref is OpenRefCellNew) {
@@ -1257,7 +1444,7 @@ function emitConcreteInst(
         throw new ZirUnsupported('open-specialize: closure call callee shape');
       }
       let sig = asWasmSignature(closureStruct.fields[0].type);
-      if (sig == null || sig.returns.length > 1) {
+      if (sig == null) {
         throw new ZirUnsupported('open-specialize: closure call signature shape');
       }
       let ctxVal = b.emit(
@@ -1265,17 +1452,9 @@ function emitConcreteInst(
         b.addRef(new IrRefField(closureStruct, 'ctx')),
       );
       let callArgs = growable<i32>([ctxVal]);
-      var pIdx = 1;
-      for (var i = 1; i < argc; i += 1) {
-        let ov = openBody.extra[av + 1 + i];
-        if (let (true, cv) = valMap.get(ov)) {
-          if (pIdx >= sig.params.length) {
-            throw new ZirUnsupported('open-specialize: closure call arity mismatch');
-          }
-          callArgs.push(cx.conformToSlot(cv, sig.params[pIdx], 'open closure call arg'));
-          pIdx += 1;
-        }
-      }
+      let pIdx = appendExpandedCallArgs(
+        openBody, av, 1, sig.params, 1, valMap, multiValMap, cx, callArgs, 'open closure call arg',
+      );
       if (pIdx != sig.params.length) {
         throw new ZirUnsupported('open-specialize: closure call arity mismatch');
       }
@@ -1287,8 +1466,17 @@ function emitConcreteInst(
         b.retCallRef(funcVal, callArgs);
         return -1;
       }
+      let resIsInline = openBody.resultType(oi) is OpenInlineSlots;
+      if (sig.returns.length > 1) {
+        multiValMap[oi] = b.callRefMulti(funcVal, callArgs, sig.returns);
+        return -1;
+      }
       let retVt = if (sig.returns.length == 1) sig.returns[0] else null;
       let res = b.callRef(funcVal, callArgs, retVt);
+      if (resIsInline) {
+        multiValMap[oi] = if (retVt != null) oneValue(res) else new Array<i32>();
+        return -1;
+      }
       if (retVt != null && vt != null) {
         return coerceToExpectedRef(b, cx, res, vt);
       }
@@ -1301,27 +1489,25 @@ function emitConcreteInst(
         throw new ZirUnsupported(`open-specialize: super method '${ref.superClass.name}.${ref.slotName}' unavailable`);
       }
       let sig = method.signature;
-      if (sig.returns.length > 1) {
-        throw new ZirUnsupported('open-specialize: super multi-value call');
-      }
-      let argc = openBody.extra[av];
-      let args = new Array<i32>(argc);
-      var pIdx = 0;
-      for (var i = 0; i < argc; i += 1) {
-        let ov = openBody.extra[av + 1 + i];
-        if (let (true, cv) = valMap.get(ov)) {
-          if (pIdx >= sig.params.length) {
-            throw new ZirUnsupported('open-specialize: super method arity mismatch');
-          }
-          args.push(cx.conformToSlot(cv, sig.params[pIdx], 'open super arg'));
-          pIdx += 1;
-        }
-      }
+      let args = new Array<i32>(sig.params.length);
+      let pIdx = appendExpandedCallArgs(
+        openBody, av, 0, sig.params, 0, valMap, multiValMap, cx, args, 'open super arg',
+      );
       if (pIdx != sig.params.length) {
         throw new ZirUnsupported('open-specialize: super method arity mismatch');
       }
+      let resIsInline = openBody.resultType(oi) is OpenInlineSlots;
+      let fref = b.addRef(new IrRefFunc(method));
+      if (sig.returns.length > 1) {
+        multiValMap[oi] = b.callFuncMulti(fref, args, sig.returns);
+        return -1;
+      }
       let retVt = if (sig.returns.length == 1) sig.returns[0] else null;
-      let res = b.callFunc(b.addRef(new IrRefFunc(method)), args, retVt);
+      let res = b.callFunc(fref, args, retVt);
+      if (resIsInline) {
+        multiValMap[oi] = if (retVt != null) oneValue(res) else new Array<i32>();
+        return -1;
+      }
       if (retVt != null && vt != null) {
         return coerceToExpectedRef(b, cx, res, vt);
       }
@@ -1333,11 +1519,20 @@ function emitConcreteInst(
         let getter = resolveSuperMethod(wasm, ref.superClass, 'get#' + ref.key);
         if (getter != null) {
           let sig = getter.signature;
-          if (sig.params.length != 1 || sig.returns.length != 1) {
+          if (sig.params.length != 1) {
             throw new ZirUnsupported('open-specialize: super getter shape');
           }
           let r = cx.conformToSlot(recv, sig.params[0], 'open super getter recv');
-          let res = b.callFunc(b.addRef(new IrRefFunc(getter)), oneValue(r), sig.returns[0]);
+          let fref = b.addRef(new IrRefFunc(getter));
+          if (sig.returns.length > 1) {
+            multiValMap[oi] = b.callFuncMulti(fref, oneValue(r), sig.returns);
+            return -1;
+          }
+          let res = b.callFunc(fref, oneValue(r), sig.returns[0]);
+          if (openBody.resultType(oi) is OpenInlineSlots) {
+            multiValMap[oi] = oneValue(res);
+            return -1;
+          }
           return if (vt != null) coerceToExpectedRef(b, cx, res, vt) else res;
         }
         let info = if (let (true, ci) = wasm.classInfos.get(getClassKey(ref.superClass))) ci else null;
@@ -1350,18 +1545,19 @@ function emitConcreteInst(
         );
         return if (vt != null) coerceToExpectedRef(b, cx, read, vt) else read;
       }
-      let val = lookupVal(openBody.extra[av + 2], valMap);
       let setter = resolveSuperMethod(wasm, ref.superClass, 'set#' + ref.key);
       if (setter != null) {
         let sig = setter.signature;
-        if (sig.params.length != 2 || sig.returns.length != 0) {
-          throw new ZirUnsupported('open-specialize: super setter shape');
-        }
         let r = cx.conformToSlot(recv, sig.params[0], 'open super setter recv');
-        let cv = cx.conformToSlot(val, sig.params[1], 'open super setter val');
-        b.callFunc(b.addRef(new IrRefFunc(setter)), growable<i32>([r, cv]), null);
+        let sArgs = growable<i32>([r]);
+        let valLanes = lookupOpenLanes(openBody.extra[av + 2], valMap, multiValMap);
+        for (var vi = 0; vi < valLanes.length; vi += 1) {
+          sArgs.push(cx.conformToSlot(valLanes[vi], sig.params[1 + vi], 'open super setter val'));
+        }
+        b.callFunc(b.addRef(new IrRefFunc(setter)), sArgs, null);
         return -1;
       }
+      let val = lookupVal(openBody.extra[av + 2], valMap);
       let info = if (let (true, ci) = wasm.classInfos.get(getClassKey(ref.superClass))) ci else null;
       if (info == null || info.structType.fieldIndexByName(ref.key) < 0) {
         throw new ZirUnsupported(`open-specialize: super field '${ref.superClass.name}.${ref.key}' missing`);
@@ -1377,7 +1573,7 @@ function emitConcreteInst(
         throw new ZirUnsupported('open-specialize: ctor-init without structType');
       }
       let (fieldMap, superArgs) = unpackCtorArgs(
-        openBody, av, ref.classType, ref.fieldNames, ref.superArgCount, valMap,
+        openBody, av, ref.classType, ref.fieldNames, ref.superArgCount, valMap, multiValMap,
       );
       let list = buildCtorOwnFieldValues(b, cx, structType, fieldMap);
       for (let sa in superArgs) {
@@ -1401,7 +1597,7 @@ function emitConcreteInst(
       }
       let structType = info.structType;
       let (fieldMap, initSuperArgs) = unpackCtorArgs(
-        openBody, av, ct, ref.fieldNames, ref.superArgCount, valMap,
+        openBody, av, ct, ref.fieldNames, ref.superArgCount, valMap, multiValMap,
       );
       let levelValues = growable<GrowableArray<i32>>([
         buildCtorOwnFieldValues(b, cx, structType, fieldMap),
@@ -1503,18 +1699,21 @@ function emitConcreteInst(
   }
   if (op == IrOp.br) {
     let s = openBody.successors(oi)[0];
-    b.br(blockMap[resolveTarget(s.target, skipBlock)], mapEdgeArgs(openBody, s.argStart, s.argCount, valMap));
+    let targetCbi = blockMap[resolveTarget(s.target, skipBlock)];
+    b.br(targetCbi, mapEdgeArgs(openBody, s.argStart, s.argCount, targetCbi, valMap, multiValMap, b, cx));
     return -1;
   }
   if (op == IrOp.br_if) {
     let succs = openBody.successors(oi);
     let cond = lookupVal(av, valMap);
+    let thenCbi = blockMap[resolveTarget(succs[0].target, skipBlock)];
+    let elseCbi = blockMap[resolveTarget(succs[1].target, skipBlock)];
     b.brIf(
       cond,
-      blockMap[resolveTarget(succs[0].target, skipBlock)],
-      mapEdgeArgs(openBody, succs[0].argStart, succs[0].argCount, valMap),
-      blockMap[resolveTarget(succs[1].target, skipBlock)],
-      mapEdgeArgs(openBody, succs[1].argStart, succs[1].argCount, valMap),
+      thenCbi,
+      mapEdgeArgs(openBody, succs[0].argStart, succs[0].argCount, thenCbi, valMap, multiValMap, b, cx),
+      elseCbi,
+      mapEdgeArgs(openBody, succs[1].argStart, succs[1].argCount, elseCbi, valMap, multiValMap, b, cx),
     );
     return -1;
   }
@@ -1530,12 +1729,14 @@ function emitConcreteInst(
     }
     let succs = openBody.successors(oi);
     let tagRef = b.addRef(new IrRefTag(tag));
+    let bodyCbi = blockMap[resolveTarget(succs[0].target, skipBlock)];
+    let catchCbi = blockMap[resolveTarget(succs[1].target, skipBlock)];
     let cTry = b.tryBr(
       tagRef,
-      blockMap[resolveTarget(succs[0].target, skipBlock)],
-      mapEdgeArgs(openBody, succs[0].argStart, succs[0].argCount, valMap),
-      blockMap[resolveTarget(succs[1].target, skipBlock)],
-      mapEdgeArgs(openBody, succs[1].argStart, succs[1].argCount, valMap),
+      bodyCbi,
+      mapEdgeArgs(openBody, succs[0].argStart, succs[0].argCount, bodyCbi, valMap, multiValMap, b, cx),
+      catchCbi,
+      mapEdgeArgs(openBody, succs[1].argStart, succs[1].argCount, catchCbi, valMap, multiValMap, b, cx),
     );
     if (let (true, oJoin) = openBody.tryJoin.get(oi)) {
       if (let (true, cJoin) = blockMap.get(resolveTarget(oJoin, skipBlock))) {
@@ -1565,6 +1766,22 @@ function emitConcreteInst(
   if (op == IrOp.ret) {
     if (av < 0) {
       b.retVoid();
+    } else if (let (true, lanes) = multiValMap.get(av)) {
+      let rets = func.signature.returns;
+      if (lanes.length != rets.length) {
+        throw new ZirUnsupported('open-specialize: multi-value return arity mismatch');
+      }
+      if (lanes.length == 0) {
+        b.retVoid();
+      } else if (lanes.length == 1) {
+        b.ret(cx.conformToSlot(lanes[0], rets[0], 'open inline return value'));
+      } else {
+        let conformed = new Array<i32>(lanes.length);
+        for (var ri = 0; ri < lanes.length; ri += 1) {
+          conformed.push(cx.conformToSlot(lanes[ri], rets[ri], 'open inline return lane'));
+        }
+        b.retMulti(conformed);
+      }
     } else {
       let rv = lookupVal(av, valMap);
       let conformed = if (func.signature.returns.length == 1) {
@@ -1581,7 +1798,7 @@ function emitConcreteInst(
     return -1;
   }
   if (isOpenOp(op)) {
-    return emitOpenOp(openBody, oi, op, vt, av, bv, valMap, b, cx, wasm);
+    return emitOpenOp(openBody, oi, op, vt, av, bv, valMap, multiValMap, b, cx, wasm);
   }
   throw new ZirUnsupported(`open-specialize: unsupported op ${op as i32}`);
 }
@@ -1664,6 +1881,7 @@ function unpackCtorArgs(
   fieldNames: Array<String>,
   superArgCount: i32,
   valMap: HashMap<i32, i32>,
+  multiValMap: HashMap<i32, GrowableArray<i32>>,
 ): (HashMap<String, i32>, GrowableArray<i32>) {
   let argc = openBody.extra[av];
   let nFields = fieldNames.length;
@@ -1683,7 +1901,10 @@ function unpackCtorArgs(
   }
   let superArgs = new Array<i32>(superArgCount);
   for (var j = 0; j < superArgCount; j += 1) {
-    superArgs.push(lookupVal(openBody.extra[av + 1 + nFields + j], valMap));
+    let ov = openBody.extra[av + 1 + nFields + j];
+    for (let cv in lookupOpenLanes(ov, valMap, multiValMap)) {
+      superArgs.push(cv);
+    }
   }
   return (fieldMap, superArgs);
 }
@@ -1793,6 +2014,7 @@ function emitOpenOp(
   av: i32,
   bv: i32,
   valMap: HashMap<i32, i32>,
+  multiValMap: HashMap<i32, GrowableArray<i32>>,
   b: IrBuilder,
   cx: LoweringContext,
   wasm: WasmModule,
@@ -1815,6 +2037,22 @@ function emitOpenOp(
   }
   if (op == IrOp.open_member_get && ref is OpenRefMember) {
     let recv = lookupVal(av, valMap);
+    if (openBody.resultType(oi) is OpenInlineSlots) {
+      let slotName = 'get#' + ref.key;
+      let getter = resolveClassMethodIn(wasm, ref.classType, slotName);
+      if (getter == null) {
+        throw new ZirUnsupported(`open-specialize: inline getter '${ref.classType.name}.${ref.key}' missing`);
+      }
+      let mref = b.addRef(new IrRefOpenMethod(ref.classType, ref.key, slotName, null, null, null));
+      if (getter.signature.returns.length > 1) {
+        multiValMap[oi] = b.openMethodCallMulti(mref, oneValue(recv), getter.signature.returns);
+      } else {
+        let retVt = if (getter.signature.returns.length == 1) getter.signature.returns[0] else null;
+        let res = b.openMethodCall(mref, oneValue(recv), retVt);
+        multiValMap[oi] = if (retVt != null) oneValue(res) else new Array<i32>();
+      }
+      return -1;
+    }
     let rawVt = resolveMemberSlotValType(cx, wasm, ref.classType, ref.key, false) ?? (vt as ValType);
     let read = b.emit(
       IrOp.open_member_get,
@@ -1826,7 +2064,25 @@ function emitOpenOp(
   }
   if (op == IrOp.open_member_set && ref is OpenRefMember) {
     let recv = lookupVal(openBody.extra[av], valMap);
-    var val = lookupVal(openBody.extra[av + 1], valMap);
+    let valOv = openBody.extra[av + 1];
+    if (multiValMap.has(valOv)) {
+      let slotName = 'set#' + ref.key;
+      let setter = resolveClassMethodIn(wasm, ref.classType, slotName);
+      let args = growable<i32>([recv]);
+      let lanes = multiValMap[valOv];
+      for (var i = 0; i < lanes.length; i += 1) {
+        let cv = if (setter != null && 1 + i < setter.signature.params.length) {
+          cx.conformToSlot(lanes[i], setter.signature.params[1 + i], 'open inline setter arg')
+        } else {
+          lanes[i]
+        };
+        args.push(cv);
+      }
+      let mref = b.addRef(new IrRefOpenMethod(ref.classType, ref.key, slotName, null, null, null));
+      b.openMethodCall(mref, args, null);
+      return -1;
+    }
+    var val = lookupVal(valOv, valMap);
     let slotVt = resolveMemberSlotValType(cx, wasm, ref.classType, ref.key, true);
     if (slotVt != null) {
       val = cx.conformToSlot(val, slotVt, 'open_member_set value');
@@ -1845,18 +2101,20 @@ function emitOpenOp(
       throw new ZirUnsupported(`open-specialize: intrinsic method '${ref.classType.name}.${ref.slotName}'`);
     }
     let argc = openBody.extra[av];
-    let args = new Array<i32>(argc);
-    var pIdx = 0;
-    for (var i = 0; i < argc; i += 1) {
-      let ov = openBody.extra[av + 1 + i];
-      if (let (true, cv) = valMap.get(ov)) {
-        let conformed = if (i > 0 && method != null && pIdx < method.signature.params.length) {
-          cx.conformToSlot(cv, method.signature.params[pIdx], 'open_method_call arg')
-        } else {
-          cv
-        };
-        args.push(conformed);
-        pIdx += 1;
+    let args = new Array<i32>(if (method != null) method.signature.params.length else argc);
+    if (argc > 0) {
+      args.push(lookupVal(openBody.extra[av + 1], valMap));
+    }
+    if (method != null) {
+      appendExpandedCallArgs(
+        openBody, av, 1, method.signature.params, 1, valMap, multiValMap, cx, args, 'open_method_call arg',
+      );
+    } else {
+      for (var i = 1; i < argc; i += 1) {
+        let ov = openBody.extra[av + 1 + i];
+        for (let cv in lookupOpenLanes(ov, valMap, multiValMap)) {
+          args.push(cv);
+        }
       }
     }
     let mref = b.addRef(new IrRefOpenMethod(
@@ -1867,12 +2125,21 @@ function emitOpenOp(
       b.emitVoid(IrOp.open_ret_method_call, argsIdx, mref);
       return -1;
     }
+    let resIsInline = openBody.resultType(oi) is OpenInlineSlots;
+    if (method != null && method.signature.returns.length > 1) {
+      multiValMap[oi] = b.openMethodCallMulti(mref, args, method.signature.returns);
+      return -1;
+    }
     let retVt = if (method != null) {
       if (method.signature.returns.length == 1) method.signature.returns[0] else null
     } else {
       vt
     };
     let res = b.openMethodCall(mref, args, retVt);
+    if (resIsInline) {
+      multiValMap[oi] = if (retVt != null) oneValue(res) else new Array<i32>();
+      return -1;
+    }
     if (retVt != null && vt != null) {
       return coerceToExpectedRef(b, cx, res, vt);
     }

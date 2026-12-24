@@ -1986,8 +1986,7 @@ export final class ModuleGenerator {
     let node = func.node;
     if (func.isClosure) {
       if (node is FunctionExpression && func.contextStruct != null &&
-          (func.declaringType == null || func.declaringType === func.classType) &&
-          func.signature.params.length == node.params.length + 1) {
+          (func.declaringType == null || func.declaringType === func.classType)) {
         let openBody = lowerClosureToOpenIr(
           node,
           func.classType,
@@ -2035,8 +2034,7 @@ export final class ModuleGenerator {
         } else {
           0
         };
-        let expectedParams = node.params.length + (if (ctorPhase == 2) 1 else 0);
-        if (func.classDecl is ClassDeclaration && func.signature.params.length == expectedParams) {
+        if (func.classDecl is ClassDeclaration) {
           let openBody = lowerConstructorToOpenIr(
             node,
             func.classDecl as ClassDeclaration,
@@ -2055,42 +2053,36 @@ export final class ModuleGenerator {
         }
         return null;
       }
-      let expectedParams = node.params.length + (if (func.isStatic) 0 else 1);
-      if (func.signature.params.length == expectedParams) {
-        let openBody = lowerMethodToOpenIr(
-          node,
-          ct,
-          func.name ?? '<method>',
-          func.model.sourcePath,
-          func.model,
-          true,
-        );
-        if (openBody == null || this.#openBodyBlockedByGenDisposal(wasm, openBody)) {
-          return null;
-        }
-        verifyOpenIr(openBody);
-        return specializeOpenBody(openBody, wasm, func);
+      let openBody = lowerMethodToOpenIr(
+        node,
+        ct,
+        func.name ?? '<method>',
+        func.model.sourcePath,
+        func.model,
+        true,
+      );
+      if (openBody == null || this.#openBodyBlockedByGenDisposal(wasm, openBody)) {
+        return null;
       }
+      verifyOpenIr(openBody);
+      return specializeOpenBody(openBody, wasm, func);
     }
     if ((node is AccessorDeclaration || node is SetterInfo) && ct != null &&
         (func.declaringType == null || func.declaringType === ct)) {
-      let expectedParams = (if (func.isStatic) 0 else 1) + (if (node is SetterInfo) 1 else 0);
-      if (func.signature.params.length == expectedParams) {
-        let openBody = lowerAccessorToOpenIr(
-          node as Node,
-          ct,
-          func.isStatic,
-          func.name ?? '<accessor>',
-          func.model.sourcePath,
-          func.model,
-          true,
-        );
-        if (openBody == null || this.#openBodyBlockedByGenDisposal(wasm, openBody)) {
-          return null;
-        }
-        verifyOpenIr(openBody);
-        return specializeOpenBody(openBody, wasm, func);
+      let openBody = lowerAccessorToOpenIr(
+        node as Node,
+        ct,
+        func.isStatic,
+        func.name ?? '<accessor>',
+        func.model.sourcePath,
+        func.model,
+        true,
+      );
+      if (openBody == null || this.#openBodyBlockedByGenDisposal(wasm, openBody)) {
+        return null;
       }
+      verifyOpenIr(openBody);
+      return specializeOpenBody(openBody, wasm, func);
     }
     return null;
   }
