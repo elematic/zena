@@ -1,0 +1,101 @@
+import { suite, test, TestContext } from 'zena:test';
+import { equal } from 'zena:assert';
+import { DateTime, Duration, Instant, TimeZone, ZonedDateTime } from 'zena:time';
+import { TZDATA_VERSION, canonicalId, timeZone, zoneIds } from 'zena-lang:tzdata';
+import { newYork, losAngeles, argentinaBuenosAires } from 'zena-lang:tzdata/america';
+import { london, paris } from 'zena-lang:tzdata/europe';
+import { tokyo, kolkata } from 'zena-lang:tzdata/asia';
+import { sydney } from 'zena-lang:tzdata/australia';
+import { utc, gmtPlus5, gmtMinus9 } from 'zena-lang:tzdata/etc';
+
+export let tests = suite('zena-lang:tzdata', () => {
+  test('metadata and zone list', (t: TestContext) => {
+    equal(TZDATA_VERSION.length > 0, true);
+    let ids = zoneIds();
+    equal(ids.length > 300, true);
+  });
+
+  test('per-zone imports handle DST transitions accurately', (t: TestContext) => {
+    let ny = newYork();
+    equal(ny.id, 'America/New_York');
+
+    // Winter (EST = -05:00)
+    let winter = Instant.from('2026-01-15T12:00:00Z');
+    let nyWinter = ZonedDateTime.fromInstant(winter, ny);
+    equal(nyWinter.offset, '-05:00');
+    equal(nyWinter.hour, 7);
+
+    // Summer (EDT = -04:00)
+    let summer = Instant.from('2026-07-15T12:00:00Z');
+    let nySummer = ZonedDateTime.fromInstant(summer, ny);
+    equal(nySummer.offset, '-04:00');
+    equal(nySummer.hour, 8);
+
+    // Spring-forward transition in 2026: 2026-03-08T07:00:00Z (02:00 EST -> 03:00 EDT)
+    let next = ny.nextTransition(winter);
+    equal(next != null, true);
+    equal((next as Instant).toString(), '2026-03-08T07:00:00Z');
+
+    // Caching returns the same instance on repeated calls.
+    equal(newYork() === ny, true);
+  });
+
+  test('other regions and Southern Hemisphere DST', (t: TestContext) => {
+    let la = losAngeles();
+    let ba = argentinaBuenosAires();
+    let lon = london();
+    let par = paris();
+    let tok = tokyo();
+    let kol = kolkata();
+    let syd = sydney();
+
+    let jul = Instant.from('2026-07-01T12:00:00Z');
+    let jan = Instant.from('2026-01-01T12:00:00Z');
+
+    equal(ZonedDateTime.fromInstant(jul, la).offset, '-07:00');
+    equal(ZonedDateTime.fromInstant(jul, ba).offset, '-03:00');
+    equal(ZonedDateTime.fromInstant(jul, lon).offset, '+01:00');
+    equal(ZonedDateTime.fromInstant(jan, lon).offset, '+00:00');
+    equal(ZonedDateTime.fromInstant(jul, par).offset, '+02:00');
+    equal(ZonedDateTime.fromInstant(jul, tok).offset, '+09:00');
+    equal(ZonedDateTime.fromInstant(jul, kol).offset, '+05:30');
+    // Sydney: AEDT (+11:00) in January, AEST (+10:00) in July.
+    equal(ZonedDateTime.fromInstant(jan, syd).offset, '+11:00');
+    equal(ZonedDateTime.fromInstant(jul, syd).offset, '+10:00');
+  });
+
+  test('Etc fixed zones', (t: TestContext) => {
+    let inst = Instant.from('2026-06-01T00:00:00Z');
+    equal(ZonedDateTime.fromInstant(inst, utc()).offset, '+00:00');
+    // POSIX/IANA sign convention: Etc/GMT+5 is UTC-5, Etc/GMT-9 is UTC+9.
+    equal(ZonedDateTime.fromInstant(inst, gmtPlus5()).offset, '-05:00');
+    equal(ZonedDateTime.fromInstant(inst, gmtMinus9()).offset, '+09:00');
+  });
+
+  test('dynamic timeZone lookup and IANA link aliases', (t: TestContext) => {
+    equal(canonicalId('America/New_York'), 'America/New_York');
+    equal(canonicalId('US/Eastern'), 'America/New_York');
+    equal(canonicalId('Asia/Calcutta'), 'Asia/Kolkata');
+    equal(canonicalId('Europe/Kiev'), 'Europe/Kyiv');
+    equal(canonicalId('UTC'), 'Etc/UTC');
+    equal(canonicalId('Not/A_Zone'), null);
+
+    let tz = timeZone('US/Eastern');
+    equal(tz != null, true);
+    equal((tz as TimeZone).id, 'America/New_York');
+
+    equal(timeZone('Not/A_Zone'), null);
+
+    // Integrates directly as the resolver callback for ZonedDateTime.from.
+    let zdt = ZonedDateTime.from('2026-07-04T12:00:00-04:00[America/New_York]', timeZone);
+    equal(zdt.timeZoneId, 'America/New_York');
+    equal(zdt.toDateTime().toString(), '2026-07-04T12:00:00');
+
+    // DST-aware calendar arithmetic.
+    let beforeDst = ZonedDateTime.fromDateTime(new DateTime(2026, 3, 8, 1, 30), newYork());
+    let afterDst = beforeDst.add(Duration { hours: 1 });
+    equal(afterDst.hour, 3);
+    equal(afterDst.minute, 30);
+    equal(afterDst.offset, '-04:00');
+  });
+});
