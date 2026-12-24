@@ -1,0 +1,267 @@
+/**
+ * Shared internal helpers for pure-Zena `Calendar` implementations:
+ * epoch-day conversions, Rata Die (RD) arithmetic, month-code parsing, and
+ * generic calendar-aware `dateAdd` / `dateUntil`.
+ */
+
+import { StringBuilder } from 'zena:core';
+import { div } from 'zena:math';
+import {
+  Calendar, CalendarDateInput, Date, DateUnit, Duration, Overflow, TimeError,
+} from 'zena:time';
+
+/** Rata Die (RD) of the Unix epoch 1970-01-01 (days since 0001-01-01 proleptic Gregorian = 1). */
+export let UNIX_EPOCH_RD = 719163 as i64;
+
+/** Floor division `floor(a / b)` for `b > 0`. */
+export function floorDiv(a: i64, b: i64): i64 {
+  let q = div(a, b);
+  let r = a - q * b;
+  return if (r < (0 as i64)) q - (1 as i64) else q;
+}
+
+/** Floor remainder `a mod b` in `[0, b)` for `b > 0`. */
+export function floorMod(a: i64, b: i64): i64 {
+  return a - floorDiv(a, b) * b;
+}
+
+/** Converts an ISO proleptic Gregorian `(year, month, day)` to Rata Die (RD 1 = 0001-01-01). */
+export function rdFromIso(year: i32, month: i32, day: i32): i64 {
+  let y = (if (month <= 2) year - 1 else year) as i64;
+  let era = floorDiv(y, 400 as i64);
+  let yoe = y - era * (400 as i64);
+  let mAdj = (if (month > 2) month - 3 else month + 9) as i64;
+  let doy = div((153 as i64) * mAdj + (2 as i64), 5 as i64) + (day as i64) - (1 as i64);
+  let doe = yoe * (365 as i64) + div(yoe, 4 as i64) - div(yoe, 100 as i64) + doy;
+  return era * (146097 as i64) + doe - (305 as i64);
+}
+
+/** Converts an ISO `Date` to Rata Die (RD 1 = 0001-01-01). */
+export function rdFromDate(d: Date): i64 {
+  return rdFromIso(d.year as i32, d.month as i32, d.day as i32);
+}
+
+/** Converts Rata Die (RD 1 = 0001-01-01) to an ISO `Date`. */
+export function dateFromRd(rd: i64): Date {
+  let z = rd + (305 as i64);
+  let era = floorDiv(z, 146097 as i64);
+  let doe = z - era * (146097 as i64);
+  let yoe = div(doe - div(doe, 1460 as i64) + div(doe, 36524 as i64) - div(doe, 146096 as i64), 365 as i64);
+  let y = yoe + era * (400 as i64);
+  let doy = doe - ((365 as i64) * yoe + div(yoe, 4 as i64) - div(yoe, 100 as i64));
+  let mp = div((5 as i64) * doy + (2 as i64), 153 as i64);
+  let d = (doy - div((153 as i64) * mp + (2 as i64), 5 as i64) + (1 as i64)) as i32;
+  let m = (if (mp < (10 as i64)) mp + (3 as i64) else mp - (9 as i64)) as i32;
+  let year = (if (m <= 2) y + (1 as i64) else y) as i32;
+  return new Date(year, m, d);
+}
+
+/** Formats a month number `1..13` as `'M01'`..`'M13'` (or `'M05L'` when `isLeap` is true). */
+export function formatMonthCode(month: i32, isLeap: boolean = false): String {
+  let sb = new StringBuilder(if (isLeap) 4 else 3);
+  sb.appendByte(77); // 'M'
+  let tens = div(month, 10);
+  let ones = month - tens * 10;
+  sb.appendByte(48 + tens);
+  sb.appendByte(48 + ones);
+  if (isLeap) {
+    sb.appendByte(76); // 'L'
+  }
+  return sb.toString();
+}
+
+/**
+ * Parses a Temporal month code like `'M01'`..`'M13'` or `'M05L'`.
+ * Returns `(-1, false)` if invalid.
+ */
+export function parseMonthCode(code: String): inline (i32, boolean) {
+  let len = code.length;
+  if ((len != 3 && len != 4) || code.getByteAt(0) != 77) {
+    return (-1, false);
+  }
+  let d1 = code.getByteAt(1) - 48;
+  let d2 = code.getByteAt(2) - 48;
+  if (d1 < 0 || d1 > 9 || d2 < 0 || d2 > 9) {
+    return (-1, false);
+  }
+  var isLeap = false;
+  if (len == 4) {
+    if (code.getByteAt(3) != 76) return (-1, false);
+    isLeap = true;
+  }
+  let m = d1 * 10 + d2;
+  if (m < 1 || m > 13) return (-1, false);
+  return (m, isLeap);
+}
+
+/** Resolves a simple non-leap month (`1..maxMonth`) from `CalendarDateInput`. */
+export function resolveOrdinalMonth(fields: CalendarDateInput, maxMonth: i32, overflow: Overflow): i32 {
+  var m = -1;
+  if (let { month } = fields) {
+    m = month;
+  } else if (let { monthCode } = fields) {
+    let (parsed, isLeap) = parseMonthCode(monthCode);
+    if (parsed < 1 || isLeap) {
+      throw new TimeError(`Invalid monthCode: ${monthCode}`);
+    }
+    m = parsed;
+  } else {
+    throw new TimeError('CalendarDateInput requires month or monthCode');
+  }
+  if (m < 1 || m > maxMonth) {
+    if (overflow == Overflow.Reject) {
+      throw new TimeError(`Month ${m} out of range 1..${maxMonth}`);
+    }
+    if (m < 1) return 1;
+    return maxMonth;
+  }
+  return m;
+}
+
+/** Clamps or rejects `day` against `1..maxDay`. */
+export function constrainDay(day: i32, maxDay: i32, overflow: Overflow): i32 {
+  if (day < 1 || day > maxDay) {
+    if (overflow == Overflow.Reject) {
+      throw new TimeError(`Day ${day} out of range 1..${maxDay}`);
+    }
+    if (day < 1) return 1;
+    return maxDay;
+  }
+  return day;
+}
+
+/**
+ * Generic calendar-aware `dateAdd` for calendars where months are indexed
+ * `1..monthsInYear(year)` without special leap-month codes (or where
+ * `fieldsFromIso` / `isoFromFields` handle ordinal months).
+ */
+export function addCalendarDuration(
+  cal: Calendar,
+  iso: Date,
+  duration: Duration,
+  overflow: Overflow,
+  monthsInYearFn: (year: i32) => i32
+): Date {
+  var cur = iso;
+  let years = duration.years;
+  let months = duration.months;
+  if (years != 0 || months != 0) {
+    let f = cal.fieldsFromIso(cur);
+    var y = f.year + years;
+    var m = f.month + months;
+    while (m > monthsInYearFn(y)) {
+      m -= monthsInYearFn(y);
+      y += 1;
+    }
+    while (m < 1) {
+      y -= 1;
+      m += monthsInYearFn(y);
+    }
+    cur = cal.isoFromFields({ year: y, month: m, day: f.day }, overflow);
+  }
+  let extraDays = (duration.weeks as i64) * (7 as i64) + (duration.days as i64);
+  if (extraDays != (0 as i64)) {
+    cur = dateFromRd(rdFromDate(cur) + extraDays);
+  }
+  return cur;
+}
+
+/**
+ * Generic calendar-aware `dateUntil` computing the difference from `a` to `b`
+ * according to `cal`.
+ */
+export function diffCalendarDates(
+  cal: Calendar,
+  a: Date,
+  b: Date,
+  largestUnit: DateUnit,
+  monthsInYearFn: (year: i32) => i32
+): Duration {
+  let rdA = rdFromDate(a);
+  let rdB = rdFromDate(b);
+  let totalDays = rdB - rdA;
+  if (totalDays == (0 as i64)) {
+    return Duration.ZERO;
+  }
+  if (largestUnit == DateUnit.Day) {
+    return new Duration(0, 0, 0, totalDays as i32);
+  }
+  if (largestUnit == DateUnit.Week) {
+    let weeks = div(totalDays, 7 as i64);
+    let remDays = totalDays - weeks * (7 as i64);
+    return new Duration(0, 0, weeks as i32, remDays as i32);
+  }
+
+  let sign = if (totalDays > (0 as i64)) 1 else -1;
+  let fa = cal.fieldsFromIso(a);
+  let fb = cal.fieldsFromIso(b);
+
+  var years = 0;
+  var months = 0;
+  if (largestUnit == DateUnit.Year) {
+    years = fb.year - fa.year;
+    if (years != 0) {
+      let probe = addCalendarDuration(cal, a, new Duration(years), Overflow.Constrain, monthsInYearFn);
+      if ((sign > 0 && rdFromDate(probe) > rdB) || (sign < 0 && rdFromDate(probe) < rdB)) {
+        years -= sign;
+      }
+    }
+    let intermediate = if (years != 0) {
+      addCalendarDuration(cal, a, new Duration(years), Overflow.Constrain, monthsInYearFn)
+    } else {
+      a
+    };
+    while (true) {
+      let nextM = months + sign;
+      let probe = addCalendarDuration(cal, intermediate, new Duration(0, nextM), Overflow.Constrain, monthsInYearFn);
+      let pRd = rdFromDate(probe);
+      if ((sign > 0 && pRd <= rdB) || (sign < 0 && pRd >= rdB)) {
+        months = nextM;
+      } else {
+        break;
+      }
+    }
+    let afterYM = addCalendarDuration(cal, a, new Duration(years, months), Overflow.Constrain, monthsInYearFn);
+    let days = (rdB - rdFromDate(afterYM)) as i32;
+    return new Duration(years, months, 0, days);
+  }
+
+  // DateUnit.Month
+  // Estimate months first so distant dates don't step one month at a time.
+  var approxMonths = (fb.year - fa.year) * 12 + (fb.month - fa.month);
+  var probe = addCalendarDuration(cal, a, new Duration(0, approxMonths), Overflow.Constrain, monthsInYearFn);
+  var pRd = rdFromDate(probe);
+  if (sign > 0) {
+    while (pRd > rdB) {
+      approxMonths -= 1;
+      probe = addCalendarDuration(cal, a, new Duration(0, approxMonths), Overflow.Constrain, monthsInYearFn);
+      pRd = rdFromDate(probe);
+    }
+    while (true) {
+      let nextProbe = addCalendarDuration(cal, a, new Duration(0, approxMonths + 1), Overflow.Constrain, monthsInYearFn);
+      if (rdFromDate(nextProbe) <= rdB) {
+        approxMonths += 1;
+        pRd = rdFromDate(nextProbe);
+      } else {
+        break;
+      }
+    }
+  } else {
+    while (pRd < rdB) {
+      approxMonths += 1;
+      probe = addCalendarDuration(cal, a, new Duration(0, approxMonths), Overflow.Constrain, monthsInYearFn);
+      pRd = rdFromDate(probe);
+    }
+    while (true) {
+      let nextProbe = addCalendarDuration(cal, a, new Duration(0, approxMonths - 1), Overflow.Constrain, monthsInYearFn);
+      if (rdFromDate(nextProbe) >= rdB) {
+        approxMonths -= 1;
+        pRd = rdFromDate(nextProbe);
+      } else {
+        break;
+      }
+    }
+  }
+  let days = (rdB - pRd) as i32;
+  return new Duration(0, approxMonths, 0, days);
+}

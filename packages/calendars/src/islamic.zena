@@ -1,0 +1,143 @@
+/** Tabular Islamic calendars (`'islamic-civil'` and `'islamic-tbla'`). */
+
+import { div } from 'zena:math';
+import {
+  Calendar, CalendarDateInput, CalendarFields, Date, DateUnit, Duration,
+  Overflow, TimeError, isoMonthCode,
+} from 'zena:time';
+import {
+  addCalendarDuration, constrainDay, dateFromRd, diffCalendarDates,
+  floorDiv, floorMod, rdFromDate, resolveOrdinalMonth,
+} from './common.zena';
+
+/** RD of Islamic Civil epoch 0001-01-01 (Friday, July 16, 622 CE Julian). */
+let ISLAMIC_CIVIL_EPOCH_RD = 227015 as i64;
+/** RD of Islamic Astronomical/TBLA epoch 0001-01-01 (Thursday, July 15, 622 CE Julian). */
+let ISLAMIC_TBLA_EPOCH_RD = 227014 as i64;
+
+function isIslamicLeapYear(year: i32) {
+  return floorMod((11 as i64) * (year as i64) + (14 as i64), 30 as i64) < (11 as i64);
+}
+
+function islamicDaysInMonth(year: i32, month: i32): i32 {
+  if (month == 12 && isIslamicLeapYear(year)) return 30;
+  return if (month % 2 == 1) 30 else 29;
+}
+
+function islamicToRd(epochRd: i64, year: i32, month: i32, day: i32) {
+  let y = year as i64;
+  let m = month as i64;
+  return epochRd - (1 as i64)
+    + (354 as i64) * (y - (1 as i64))
+    + floorDiv((3 as i64) + (11 as i64) * y, 30 as i64)
+    + (29 as i64) * (m - (1 as i64))
+    + div(m, 2 as i64)
+    + (day as i64);
+}
+
+function islamicFieldsFromIso(epochRd: i64, iso: Date): CalendarFields {
+  let rd = rdFromDate(iso);
+  let year = (floorDiv((30 as i64) * (rd - epochRd) + (10646 as i64), 10631 as i64)) as i32;
+  let priorDays = rd - islamicToRd(epochRd, year, 1, 1);
+  var month = (div((11 as i64) * priorDays + (330 as i64), 325 as i64)) as i32;
+  if (month > 12) month = 12;
+  if (month < 1) month = 1;
+  while (month > 1 && rd < islamicToRd(epochRd, year, month, 1)) {
+    month -= 1;
+  }
+  while (month < 12 && rd >= islamicToRd(epochRd, year, month + 1, 1)) {
+    month += 1;
+  }
+  let day = (rd - islamicToRd(epochRd, year, month, 1) + (1 as i64)) as i32;
+  let leap = isIslamicLeapYear(year);
+  let era = if (year >= 1) 'ah' else 'bh';
+  let eraYear = if (year >= 1) year else 1 - year;
+  return {
+    era,
+    eraYear,
+    year,
+    month,
+    monthCode: isoMonthCode(month),
+    day,
+    daysInMonth: islamicDaysInMonth(year, month),
+    daysInYear: if (leap) 355 else 354,
+    monthsInYear: 12,
+    inLeapYear: leap,
+  };
+}
+
+function islamicIsoFromFields(epochRd: i64, fields: CalendarDateInput, overflow: Overflow) {
+  var year = 0;
+  if (let { year as y } = fields) {
+    year = y;
+  } else if (let { era, eraYear } = fields) {
+    if (era == 'ah') {
+      year = eraYear;
+    } else if (era == 'bh') {
+      year = 1 - eraYear;
+    } else {
+      throw new TimeError(`Unknown Islamic era: ${era}`);
+    }
+  } else {
+    throw new TimeError('Islamic calendar requires year or (era, eraYear)');
+  }
+  let m = resolveOrdinalMonth(fields, 12, overflow);
+  let d = constrainDay(fields.day, islamicDaysInMonth(year, m), overflow);
+  return dateFromRd(islamicToRd(epochRd, year, m, d));
+}
+
+function islamicMonthsInYear(year: i32): i32 {
+  return 12;
+}
+
+/**
+ * The tabular Islamic civil calendar (`'islamic-civil'`, Friday epoch
+ * July 16, 622 CE Julian).
+ */
+export final class IslamicCivilCalendar implements Calendar {
+  static INSTANCE: IslamicCivilCalendar = new IslamicCivilCalendar();
+
+  id: String { get { return 'islamic-civil'; } }
+
+  fieldsFromIso(iso: Date): CalendarFields {
+    return islamicFieldsFromIso(ISLAMIC_CIVIL_EPOCH_RD, iso);
+  }
+
+  isoFromFields(fields: CalendarDateInput, overflow: Overflow): Date {
+    return islamicIsoFromFields(ISLAMIC_CIVIL_EPOCH_RD, fields, overflow);
+  }
+
+  dateAdd(iso: Date, duration: Duration, overflow: Overflow): Date {
+    return addCalendarDuration(this, iso, duration, overflow, islamicMonthsInYear);
+  }
+
+  dateUntil(a: Date, b: Date, largestUnit: DateUnit): Duration {
+    return diffCalendarDates(this, a, b, largestUnit, islamicMonthsInYear);
+  }
+}
+
+/**
+ * The tabular Islamic astronomical calendar (`'islamic-tbla'`, Thursday epoch
+ * July 15, 622 CE Julian).
+ */
+export final class IslamicTblaCalendar implements Calendar {
+  static INSTANCE: IslamicTblaCalendar = new IslamicTblaCalendar();
+
+  id: String { get { return 'islamic-tbla'; } }
+
+  fieldsFromIso(iso: Date): CalendarFields {
+    return islamicFieldsFromIso(ISLAMIC_TBLA_EPOCH_RD, iso);
+  }
+
+  isoFromFields(fields: CalendarDateInput, overflow: Overflow): Date {
+    return islamicIsoFromFields(ISLAMIC_TBLA_EPOCH_RD, fields, overflow);
+  }
+
+  dateAdd(iso: Date, duration: Duration, overflow: Overflow): Date {
+    return addCalendarDuration(this, iso, duration, overflow, islamicMonthsInYear);
+  }
+
+  dateUntil(a: Date, b: Date, largestUnit: DateUnit): Duration {
+    return diffCalendarDates(this, a, b, largestUnit, islamicMonthsInYear);
+  }
+}

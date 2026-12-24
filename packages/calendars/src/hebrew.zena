@@ -1,0 +1,200 @@
+/** Hebrew (lunisolar) calendar (`'hebrew'`). */
+
+import {
+  Calendar, CalendarDateInput, CalendarFields, Date, DateUnit, Duration,
+  Overflow, TimeError,
+} from 'zena:time';
+import {
+  addCalendarDuration, constrainDay, dateFromRd, diffCalendarDates,
+  floorDiv, floorMod, formatMonthCode, parseMonthCode, rdFromDate,
+} from './common.zena';
+
+/** RD of Hebrew epoch Tishrei 1, 1 AM (Monday, October 7, 3761 BCE Julian). */
+let HEBREW_EPOCH_RD = -1373427 as i64;
+
+function isHebrewLeapYear(year: i32) {
+  return floorMod((7 as i64) * (year as i64) + (1 as i64), 19 as i64) < (7 as i64);
+}
+
+function hebrewMonthsInYear(year: i32): i32 {
+  return if (isHebrewLeapYear(year)) 13 else 12;
+}
+
+/** Days elapsed from Hebrew epoch to Rosh Hashanah of `year` (before dehiyyot 3 & 4). */
+function hebrewElapsedDays(year: i32) {
+  let y = year as i64;
+  let monthsElapsed = floorDiv((235 as i64) * y - (234 as i64), 19 as i64);
+  let partsElapsed = (12084 as i64) + (13753 as i64) * monthsElapsed;
+  var days = (29 as i64) * monthsElapsed + floorDiv(partsElapsed, 25920 as i64);
+  if (floorMod((3 as i64) * (days + (1 as i64)), 7 as i64) < (3 as i64)) {
+    days += (1 as i64);
+  }
+  return days;
+}
+
+function hebrewNewYearDelay(year: i32) {
+  let ny0 = hebrewElapsedDays(year - 1);
+  let ny1 = hebrewElapsedDays(year);
+  let ny2 = hebrewElapsedDays(year + 1);
+  if (ny2 - ny1 == (356 as i64)) return 2 as i64;
+  if (ny1 - ny0 == (382 as i64)) return 1 as i64;
+  return 0 as i64;
+}
+
+function hebrewNewYearRd(year: i32) {
+  return HEBREW_EPOCH_RD + hebrewElapsedDays(year) + hebrewNewYearDelay(year);
+}
+
+function hebrewDaysInYear(year: i32) {
+  return (hebrewNewYearRd(year + 1) - hebrewNewYearRd(year)) as i32;
+}
+
+/**
+ * Days in ordinal month `month` (`1..12` or `1..13`, where month 1 = Tishrei)
+ * of Hebrew `year`.
+ */
+function hebrewDaysInMonth(year: i32, month: i32): i32 {
+  let diy = hebrewDaysInYear(year);
+  let leap = isHebrewLeapYear(year);
+  if (month == 1) return 30; // Tishrei
+  if (month == 2) return if (diy == 355 || diy == 385) 30 else 29; // Heshvan
+  if (month == 3) return if (diy == 353 || diy == 383) 29 else 30; // Kislev
+  if (month == 4) return 29; // Tevet
+  if (month == 5) return 30; // Shevat
+  if (leap) {
+    if (month == 6) return 30; // Adar I (M05L)
+    if (month == 7) return 29; // Adar II (M06)
+    // Months 8..13: Nisan(30), Iyar(29), Sivan(30), Tammuz(29), Av(30), Elul(29)
+    return if (month % 2 == 0) 30 else 29;
+  }
+  // Common year months 6..12: Adar(29), Nisan(30), Iyar(29), Sivan(30), Tammuz(29), Av(30), Elul(29)
+  return if (month % 2 == 1) 30 else 29;
+}
+
+/** Temporal month code for ordinal month `1..13` (month 1 = Tishrei = `'M01'`). */
+function hebrewMonthCode(year: i32, month: i32) {
+  if (isHebrewLeapYear(year)) {
+    if (month == 6) return 'M05L';
+    if (month > 6) return formatMonthCode(month - 1);
+  }
+  return formatMonthCode(month);
+}
+
+/** Resolves a Hebrew ordinal month (`1..monthsInYear`) from `CalendarDateInput`. */
+function resolveHebrewMonth(year: i32, fields: CalendarDateInput, overflow: Overflow): i32 {
+  let leap = isHebrewLeapYear(year);
+  let maxMonth = if (leap) 13 else 12;
+  if (let { month } = fields) {
+    if (month < 1 || month > maxMonth) {
+      if (overflow == Overflow.Reject) {
+        throw new TimeError(`Hebrew month ${month} out of range 1..${maxMonth}`);
+      }
+      return if (month < 1) 1 else maxMonth;
+    }
+    return month;
+  }
+  if (let { monthCode } = fields) {
+    let (m, isLeapCode) = parseMonthCode(monthCode);
+    if (m < 1 || m > 12) {
+      throw new TimeError(`Invalid Hebrew monthCode: ${monthCode}`);
+    }
+    if (isLeapCode) {
+      if (m != 5) {
+        throw new TimeError(`Invalid Hebrew leap monthCode: ${monthCode}`);
+      }
+      if (leap) return 6;
+      if (overflow == Overflow.Reject) {
+        throw new TimeError(`Hebrew year ${year} has no leap month M05L`);
+      }
+      return 6; // Constrain M05L -> M06 (Adar) in common years per Temporal
+    }
+    if (leap && m >= 6) {
+      return m + 1;
+    }
+    return m;
+  }
+  throw new TimeError('HebrewCalendar requires month or monthCode');
+}
+
+function hebrewToRd(year: i32, month: i32, day: i32) {
+  var rd = hebrewNewYearRd(year);
+  var m = 1;
+  while (m < month) {
+    rd += hebrewDaysInMonth(year, m) as i64;
+    m += 1;
+  }
+  return rd + ((day - 1) as i64);
+}
+
+/**
+ * The arithmetical Hebrew lunisolar calendar (`'hebrew'`).
+ *
+ * Uses Temporal's Tishrei-based ordinal numbering (`1` = Tishrei / `M01`).
+ * In 13-month leap years, month `6` is Adar I (`M05L`, 30 days) and month `7`
+ * is Adar II (`M06`, 29 days).
+ */
+export final class HebrewCalendar implements Calendar {
+  static INSTANCE: HebrewCalendar = new HebrewCalendar();
+
+  id: String { get { return 'hebrew'; } }
+
+  fieldsFromIso(iso: Date): CalendarFields {
+    let rd = rdFromDate(iso);
+    var year = (floorDiv((98496 as i64) * (rd - HEBREW_EPOCH_RD), 35975351 as i64) + (1 as i64)) as i32;
+    while (rd < hebrewNewYearRd(year)) {
+      year -= 1;
+    }
+    while (rd >= hebrewNewYearRd(year + 1)) {
+      year += 1;
+    }
+    var rem = (rd - hebrewNewYearRd(year)) as i32;
+    var month = 1;
+    let miy = hebrewMonthsInYear(year);
+    while (month < miy) {
+      let dim = hebrewDaysInMonth(year, month);
+      if (rem < dim) break;
+      rem -= dim;
+      month += 1;
+    }
+    let day = rem + 1;
+    let leap = isHebrewLeapYear(year);
+    return {
+      era: 'am',
+      eraYear: year,
+      year,
+      month,
+      monthCode: hebrewMonthCode(year, month),
+      day,
+      daysInMonth: hebrewDaysInMonth(year, month),
+      daysInYear: hebrewDaysInYear(year),
+      monthsInYear: miy,
+      inLeapYear: leap,
+    };
+  }
+
+  isoFromFields(fields: CalendarDateInput, overflow: Overflow): Date {
+    var year = 0;
+    if (let { year as y } = fields) {
+      year = y;
+    } else if (let { era, eraYear } = fields) {
+      if (era == 'am') {
+        year = eraYear;
+      } else {
+        throw new TimeError(`Unknown Hebrew era: ${era}`);
+      }
+    } else {
+      throw new TimeError('HebrewCalendar requires year or (era, eraYear)');
+    }
+    let m = resolveHebrewMonth(year, fields, overflow);
+    let d = constrainDay(fields.day, hebrewDaysInMonth(year, m), overflow);
+    return dateFromRd(hebrewToRd(year, m, d));
+  }
+
+  dateAdd(iso: Date, duration: Duration, overflow: Overflow): Date {
+    return addCalendarDuration(this, iso, duration, overflow, hebrewMonthsInYear);
+  }
+
+  dateUntil(a: Date, b: Date, largestUnit: DateUnit): Duration {
+    return diffCalendarDates(this, a, b, largestUnit, hebrewMonthsInYear);
+  }
+}

@@ -1,0 +1,67 @@
+/** Republic of China (Minguo) calendar (`'roc'`). */
+
+import {
+  Calendar, CalendarDateInput, CalendarFields, Date, DateUnit, Duration,
+  IsoCalendar, Overflow, TimeError, isoMonthCode,
+} from 'zena:time';
+import { resolveOrdinalMonth } from './common.zena';
+
+/**
+ * The Republic of China (Minguo) calendar (`'roc'`).
+ *
+ * Uses Gregorian months and leap-year rules with epoch 1912-01-01:
+ * - `roc` era: `isoYear >= 1912`, `eraYear = isoYear - 1911`
+ * - `broc` era: `isoYear <= 1911`, `eraYear = 1912 - isoYear`
+ */
+export final class RocCalendar implements Calendar {
+  static INSTANCE: RocCalendar = new RocCalendar();
+
+  id: String { get { return 'roc'; } }
+
+  fieldsFromIso(iso: Date): CalendarFields {
+    let isoYear = iso.year as i32;
+    let rocYear = isoYear - 1911;
+    let era = if (isoYear >= 1912) 'roc' else 'broc';
+    let eraYear = if (isoYear >= 1912) rocYear else 1912 - isoYear;
+    let m = iso.month as i32;
+    return {
+      era,
+      eraYear,
+      year: rocYear,
+      month: m,
+      monthCode: isoMonthCode(m),
+      day: iso.day as i32,
+      daysInMonth: iso.daysInMonth,
+      daysInYear: iso.daysInYear,
+      monthsInYear: 12,
+      inLeapYear: iso.inLeapYear,
+    };
+  }
+
+  isoFromFields(fields: CalendarDateInput, overflow: Overflow): Date {
+    var isoYear = 0;
+    if (let { year } = fields) {
+      isoYear = year + 1911;
+    } else if (let { era, eraYear } = fields) {
+      if (era == 'roc') {
+        isoYear = eraYear + 1911;
+      } else if (era == 'broc') {
+        isoYear = 1912 - eraYear;
+      } else {
+        throw new TimeError(`Unknown ROC era: ${era}`);
+      }
+    } else {
+      throw new TimeError('RocCalendar requires year or (era, eraYear)');
+    }
+    let m = resolveOrdinalMonth(fields, 12, overflow);
+    return IsoCalendar.INSTANCE.isoFromFields({ year: isoYear, month: m, day: fields.day }, overflow);
+  }
+
+  dateAdd(iso: Date, duration: Duration, overflow: Overflow): Date {
+    return IsoCalendar.INSTANCE.dateAdd(iso, duration, overflow);
+  }
+
+  dateUntil(a: Date, b: Date, largestUnit: DateUnit): Duration {
+    return IsoCalendar.INSTANCE.dateUntil(a, b, largestUnit);
+  }
+}
