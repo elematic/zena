@@ -1,0 +1,1985 @@
+/**
+ * Open ZIR specialization helpers for inline tuples, inline records, inline
+ * unions, and multi-value slots (`OpenInlineSlots` and `OpenRefInline*`).
+ */
+import { HashMap } from 'zena:collections';
+import { growable, i32ToString } from 'zena:core';
+import {
+  BoolLiteralType, BooleanType, F32Type, F64Type, HoleType, I16Type, I32Type,
+  I64Type, I8Type, InlineRecordType, InlineTupleType, NullType, NumLiteralType,
+  RecordType, StringLiteralType, TupleType, Type, TypeAliasType, U16Type,
+  U32Type, U64Type, U8Type, UnionType, VoidType, baseType,
+  sameNumericLiteralRaw,
+} from '../../types.zena';
+import {
+  parseFloatLiteral, presentWordCount, presentWordName,
+} from '../codegen-utils.zena';
+import {
+  InlineLayout, boxedFieldType, boxedRecordWithFields, inlineLayoutOf,
+  inlineParamLayoutOf, inlineRecordFieldsLayout, inlineRecordParamOf,
+  inlineRecordUnionMembers, nestedInlineRecord, nestedInlineTuple, pathIndex,
+  recordFieldNames, recordFieldsTuple, recordWasmFields, sortedOptionalNames,
+  substituteTypeParamsInFunctionContext, typeToValType, typeToValTypeWithSub,
+} from '../type-mapping.zena';
+import {
+  ValType, ValTypeF32, ValTypeF64, ValTypeI16, ValTypeI32, ValTypeI64,
+  ValTypeI8, ValTypeNullRef, ValTypeRef, ValTypeRefNull, ValTypeV128,
+  ValTypeVoid, isRefValType, refTargetOf,
+} from '../wasm.zena';
+import {
+  WasmFunction, WasmModule, WasmStruct, asWasmStruct, isValSubtype,
+} from '../wasm-module.zena';
+import { IrBuilder } from './builder.zena';
+import { lowerInlineEq, lowerValueEq } from './equality.zena';
+import { IrOp, IrRefField, IrRefType } from './ir.zena';
+import { LoweringContext, ZirUnsupported, noValues, oneValue } from './lowering-context.zena';
+import {
+  OpenBody, OpenInlineSlots, OpenRefInlineBox, OpenRefInlineConvert,
+  OpenRefInlineEq, OpenRefInlineGet, OpenRefInlineIs, OpenRefInlinePresent,
+  OpenRefInlineRecordNew, OpenRefInlineTupleNew, OpenRefInlineUnbox,
+} from './open-ir.zena';
+
+/** Unwraps only `TypeAliasType`, preserving `InlineRecordType` and literal types. */
+function unwrapAliases(t: Type) {
+  var curr = t;
+  while (curr is TypeAliasType) {
+    curr = curr.target;
+  }
+  return curr;
+}
+
+/** Boxes inline tuples, inline records, and nested inline unions recursively. */
+function deepBoxedType(t: Type): Type {
+  let u = unwrapAliases(t);
+  let rec = inlineRecordParamOf(u);
+  if (rec != null) {
+    return boxedRecordWithFields(rec);
+  }
+  if (u is InlineTupleType) {
+    let elements = new Array<Type>(u.elementTypes.length);
+    for (let el in u.elementTypes) {
+      elements.push(deepBoxedType(el));
+    }
+    return new TupleType(elements, null, 0);
+  }
+  if (u is UnionType) {
+    let members = new Array<Type>(u.types.length);
+    for (let m in u.types) {
+      members.push(deepBoxedType(m));
+    }
+    return new UnionType(members);
+  }
+  return boxedFieldType(u);
+}
+
+/** Concrete Wasm lane `ValType`s for an `OpenInlineSlots` semantic type. */
+export function inlineSlotValTypes(
+  wasm: WasmModule,
+  func: WasmFunction,
+  type: Type,
+): GrowableArray<ValType> {
+  let sub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, type));
+  let layout = inlineParamLayoutOf(wasm, sub);
+  if (layout != null) {
+    return layout.slots;
+  }
+  let rec = inlineRecordParamOf(sub);
+  if (rec != null) {
+    let leaves = inlineRecordFieldsLayout(wasm, rec);
+    if (leaves != null) {
+      return leaves.slots;
+    }
+    let fields = recordWasmFields(wasm, rec, func);
+    let out = new Array<ValType>(fields.length);
+    for (let f in fields) {
+      out.push(f.type);
+    }
+    return out;
+  }
+  throw new ZirUnsupported('open-specialize: non-inline type in OpenInlineSlots');
+}
+
+/** Looks up the concrete lane(s) for an `OpenBody` SSA value id (0, 1, or N). */
+export function lookupOpenLanes(
+  ov: i32,
+  valMap: HashMap<i32, i32>,
+  multiValMap: HashMap<i32, GrowableArray<i32>>,
+): GrowableArray<i32> {
+  if (ov < 0) {
+    return new Array<i32>();
+  }
+  if (let (true, lanes) = multiValMap.get(ov)) {
+    return lanes;
+  }
+  if (let (true, cv) = valMap.get(ov)) {
+    return oneValue(cv);
+  }
+  return new Array<i32>();
+}
+
+function defaultLaneValue(b: IrBuilder, vt: ValType): i32 {
+  return match (vt) {
+    case ValTypeI32: b.constI32(0, vt)
+    case ValTypeI8: b.constI32(0, new ValTypeI32())
+    case ValTypeI16: b.constI32(0, new ValTypeI32())
+    case ValTypeI64: b.constI64(0 as i64, vt)
+    case ValTypeF32: b.constF32(0.0, vt)
+    case ValTypeF64: b.constF64(0.0, vt)
+    case ValTypeV128: b.constV128Zero(vt)
+    case ValTypeRef: throw new ZirUnsupported('open-specialize: non-defaultable inline slot')
+    case ValTypeVoid: throw new ZirUnsupported('open-specialize: zero-width inline slot')
+    case _: b.emit(IrOp.ref_null, vt, -1, -1)
+  };
+}
+
+function isStrictValSub(a: ValType, b: ValType): boolean {
+  if (a is ValTypeRefNull && b is ValTypeRef) {
+    return false;
+  }
+  return isValSubtype(a, b);
+}
+
+function coerceLane(b: IrBuilder, cx: LoweringContext, val: i32, want: ValType) {
+  let have = cx.valueTypeOf(val);
+  if (isStrictValSub(have, want)) {
+    return val;
+  }
+  if (have is ValTypeNullRef && !isValSubtype(have, want)) {
+    return defaultLaneValue(b, want);
+  }
+  if (isRefValType(want) && isRefValType(have)) {
+    let reasserted = cx.reassertNonNull(val, want);
+    if (isStrictValSub(cx.valueTypeOf(reasserted), want)) {
+      return reasserted;
+    }
+    return b.emit(IrOp.ref_cast, want, val, b.internType(want));
+  }
+  return cx.conformToSlot(val, want, 'inline slot value');
+}
+
+function sameLiteral(a: Type, b: Type): boolean {
+  if (let BoolLiteralType {value as av} = a) {
+    return if (let BoolLiteralType {value as bv} = b) av == bv else false;
+  }
+  if (let NumLiteralType {raw as ar} = a) {
+    return if (let NumLiteralType {raw as br} = b) sameNumericLiteralRaw(ar, br) else false;
+  }
+  if (let StringLiteralType {value as av} = a) {
+    return if (let StringLiteralType {value as bv} = b) av == bv else false;
+  }
+  return false;
+}
+
+/** Whether `elemType` (possibly literal/hole/inline) is compatible with member element `memType`. */
+function elementMatchesMember(elemType: Type, memType: Type): boolean {
+  let eu = unwrapAliases(elemType);
+  let mu = unwrapAliases(memType);
+  if (mu is HoleType) {
+    return eu is HoleType;
+  }
+  if (eu is HoleType) {
+    return false;
+  }
+  if (mu is BoolLiteralType) {
+    if (eu is BoolLiteralType) {
+      return eu.value == mu.value;
+    }
+    return true;
+  }
+  if (mu is NumLiteralType) {
+    if (eu is NumLiteralType) {
+      return sameNumericLiteralRaw(eu.raw, mu.raw);
+    }
+    return true;
+  }
+  if (mu is StringLiteralType) {
+    if (eu is StringLiteralType) {
+      return eu.value == mu.value;
+    }
+    return true;
+  }
+  if (mu is InlineTupleType && eu is InlineTupleType) {
+    if (mu.elementTypes.length != eu.elementTypes.length) {
+      return false;
+    }
+    for (var i = 0; i < mu.elementTypes.length; i += 1) {
+      if (!elementMatchesMember(eu.elementTypes[i], mu.elementTypes[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return true;
+}
+
+/** Computes the boolean mask of members in `layout` consistent with `elemTypes`. */
+function matchingTupleMembers(
+  layout: InlineLayout,
+  elemTypes: Array<Type>,
+) {
+  let mask = new Array<boolean>(layout.originals.length);
+  var any = false;
+  for (let orig in layout.originals) {
+    var ok = orig.elementTypes.length == elemTypes.length;
+    if (ok) {
+      for (var i = 0; i < elemTypes.length; i += 1) {
+        if (!elementMatchesMember(elemTypes[i], orig.elementTypes[i])) {
+          ok = false;
+          break;
+        }
+      }
+    }
+    mask.push(ok);
+    if (ok) { any = true; }
+  }
+  if (!any) {
+    // Fall back to all members when literal types were widened by the checker.
+    let all = new Array<boolean>(layout.originals.length);
+    for (var i = 0; i < layout.originals.length; i += 1) {
+      all.push(true);
+    }
+    return all;
+  }
+  return mask;
+}
+
+/** Computes the boolean mask of members in `layout` matching `narrowedSub`. */
+function narrowedMemberMask(
+  layout: InlineLayout,
+  narrowedSub: Type | null,
+): GrowableArray<boolean> | null {
+  if (narrowedSub == null) {
+    return null;
+  }
+  let u = unwrapAliases(narrowedSub);
+  if (layout.records != null) {
+    let recs = layout.records as GrowableArray<RecordType>;
+    let wanted = new Array<RecordType>();
+    let singleRec = inlineRecordParamOf(u) ?? (if (u is RecordType) u else null);
+    if (singleRec != null) {
+      wanted.push(singleRec);
+    } else if (u is UnionType) {
+      for (let m in u.types) {
+        let mu = unwrapAliases(m);
+        let mr = inlineRecordParamOf(mu) ?? (if (mu is RecordType) mu else null);
+        if (mr != null) {
+          wanted.push(mr);
+        }
+      }
+    }
+    if (wanted.length == 0) {
+      return null;
+    }
+    let mask = new Array<boolean>(recs.length);
+    var any = false;
+    for (let rec in recs) {
+      var ok = false;
+      for (let w in wanted) {
+        if (recordMatchesRecord(w, rec)) {
+          ok = true;
+          break;
+        }
+      }
+      mask.push(ok);
+      if (ok) { any = true; }
+    }
+    return if (any) mask else null;
+  }
+  let wantedTuples = new Array<InlineTupleType>();
+  if (u is InlineTupleType) {
+    wantedTuples.push(u);
+  } else if (u is TupleType) {
+    wantedTuples.push(new InlineTupleType(u.elementTypes));
+  } else if (u is UnionType) {
+    for (let m in u.types) {
+      let mu = unwrapAliases(m);
+      if (mu is InlineTupleType) {
+        wantedTuples.push(mu);
+      } else if (mu is TupleType) {
+        wantedTuples.push(new InlineTupleType(mu.elementTypes));
+      }
+    }
+  }
+  if (wantedTuples.length == 0) {
+    return null;
+  }
+  let mask = new Array<boolean>(layout.originals.length);
+  var any = false;
+  for (let orig in layout.originals) {
+    var ok = false;
+    for (let w in wantedTuples) {
+      if (w.elementTypes.length == orig.elementTypes.length) {
+        var allMatch = true;
+        for (var i = 0; i < w.elementTypes.length; i += 1) {
+          if (!elementMatchesMember(w.elementTypes[i], orig.elementTypes[i])) {
+            allMatch = false;
+            break;
+          }
+        }
+        if (allMatch) {
+          ok = true;
+          break;
+        }
+      }
+    }
+    mask.push(ok);
+    if (ok) { any = true; }
+  }
+  return if (any) mask else null;
+}
+
+function recordMatchesRecord(candidate: RecordType, member: RecordType): boolean {
+  if (candidate.properties.size != member.properties.size) {
+    return false;
+  }
+  for (let {key, value as memT} in member.properties) {
+    if (!candidate.properties.has(key)) {
+      return false;
+    }
+    if (!elementMatchesMember(candidate.properties[key], memT)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Emits a test checking that `lanes` match member `m`'s discriminant(s) in `layout`. */
+function emitMemberDiscriminantTest(
+  b: IrBuilder,
+  cx: LoweringContext,
+  layout: InlineLayout,
+  lanes: GrowableArray<i32>,
+  m: i32,
+) {
+  let i32vt = new ValTypeI32() as ValType;
+  var acc = -1;
+  for (let dpath in layout.discriminantPaths) {
+    let idx = pathIndex(layout.memberPaths[m], dpath);
+    if (idx < 0) {
+      continue;
+    }
+    let lit = layout.members[m].elementTypes[idx];
+    let slot = layout.memberSlots[m][idx];
+    if (slot < 0) {
+      continue;
+    }
+    let test = emitLiteralEq(b, cx, lanes[slot], lit);
+    acc = if (acc < 0) test else b.binary(IrOp.i32_and, i32vt, acc, test);
+  }
+  return if (acc >= 0) acc else b.constI32(1, i32vt);
+}
+
+function emitLiteralEq(b: IrBuilder, cx: LoweringContext, val: i32, lit: Type): i32 {
+  let i32vt = new ValTypeI32() as ValType;
+  if (let BoolLiteralType {value} = lit) {
+    return if (value) val else b.emit(IrOp.i32_eqz, i32vt, val, -1);
+  }
+  if (let NumLiteralType {raw} = lit) {
+    let vt = cx.valueTypeOf(val);
+    if (vt is ValTypeI64) {
+      return b.binary(IrOp.i64_eq, i32vt, val, b.constI64(parseI64Lit(raw), vt));
+    }
+    if (vt is ValTypeF32) {
+      return b.binary(IrOp.f32_eq, i32vt, val, b.constF32(parseFloatLiteral(raw), vt));
+    }
+    if (vt is ValTypeF64) {
+      return b.binary(IrOp.f64_eq, i32vt, val, b.constF64(parseFloatLiteral(raw), vt));
+    }
+    return b.binary(IrOp.i32_eq, i32vt, val, b.constI32(parseI32Lit(raw), i32vt));
+  }
+  throw new ZirUnsupported('open-specialize: unsupported inline literal discriminant');
+}
+
+function parseI32Lit(raw: String): i32 {
+  var neg = false;
+  var start = 0;
+  if (raw.length > 0 && raw.getByteAt(0) == 45) {
+    neg = true;
+    start = 1;
+  }
+  var acc = 0;
+  for (var i = start; i < raw.length; i += 1) {
+    let ch = raw.getByteAt(i);
+    if (ch == 95) { continue; } // '_'
+    if (ch >= 48 && ch <= 57) {
+      acc = acc * 10 + (ch - 48);
+    } else {
+      break;
+    }
+  }
+  return if (neg) -acc else acc;
+}
+
+function parseI64Lit(raw: String): i64 {
+  var neg = false;
+  var start = 0;
+  if (raw.length > 0 && raw.getByteAt(0) == 45) {
+    neg = true;
+    start = 1;
+  }
+  var acc: i64 = 0;
+  for (var i = start; i < raw.length; i += 1) {
+    let ch = raw.getByteAt(i);
+    if (ch == 95) { continue; }
+    if (ch >= 48 && ch <= 57) {
+      acc = acc * (10 as i64) + ((ch - 48) as i64);
+    } else {
+      break;
+    }
+  }
+  return if (neg) -acc else acc;
+}
+
+function narrowOuterCandidatesForSubMember(
+  layout: InlineLayout,
+  candidates: GrowableArray<boolean>,
+  prefix: String,
+  subLayout: InlineLayout,
+  sm: i32,
+) {
+  let out = new Array<boolean>(layout.members.length);
+  for (var om = 0; om < layout.members.length; om += 1) {
+    if (!candidates[om]) {
+      out.push(false);
+      continue;
+    }
+    var ok = true;
+    for (let dpath in subLayout.discriminantPaths) {
+      let sIdx = pathIndex(subLayout.memberPaths[sm], dpath);
+      let oIdx = pathIndex(layout.memberPaths[om], `${prefix}.${dpath}`);
+      if (sIdx >= 0 && oIdx >= 0) {
+        if (!sameLiteral(
+            unwrapAliases(subLayout.members[sm].elementTypes[sIdx]),
+            unwrapAliases(layout.members[om].elementTypes[oIdx]))) {
+          ok = false;
+          break;
+        }
+      }
+    }
+    out.push(ok);
+  }
+  return out;
+}
+
+function narrowSubCandidatesForOuterMember(
+  layout: InlineLayout,
+  om: i32,
+  prefix: String,
+  subLayout: InlineLayout,
+) {
+  let out = new Array<boolean>(subLayout.members.length);
+  for (var sm = 0; sm < subLayout.members.length; sm += 1) {
+    var ok = true;
+    for (let dpath in subLayout.discriminantPaths) {
+      let sIdx = pathIndex(subLayout.memberPaths[sm], dpath);
+      let oIdx = pathIndex(layout.memberPaths[om], `${prefix}.${dpath}`);
+      if (sIdx >= 0 && oIdx >= 0) {
+        if (!sameLiteral(
+            unwrapAliases(subLayout.members[sm].elementTypes[sIdx]),
+            unwrapAliases(layout.members[om].elementTypes[oIdx]))) {
+          ok = false;
+          break;
+        }
+      }
+    }
+    out.push(ok);
+  }
+  return out;
+}
+
+/** Places a single value or nested inline value at `prefix` into `out` of `layout`. */
+function placeElementIntoLayout(
+  wasm: WasmModule,
+  func: WasmFunction,
+  b: IrBuilder,
+  cx: LoweringContext,
+  layout: InlineLayout,
+  candidates: GrowableArray<boolean>,
+  prefix: String,
+  elemType: Type,
+  elemLanes: GrowableArray<i32>,
+  out: GrowableArray<i32>,
+): void {
+  let eu = unwrapAliases(elemType);
+  if (eu is HoleType || eu is VoidType) {
+    return;
+  }
+  // Check if `elemType` itself is an inline tuple, inline record, or inline union.
+  let subLayout = inlineParamLayoutOf(wasm, eu);
+  let subRec = if (subLayout == null) inlineRecordParamOf(eu) else null;
+  if (subLayout != null) {
+    // Map each leaf path `q` of `subLayout` to `${prefix}.${q}` in `layout`,
+    // narrowing outer candidates per inner member when `subLayout` is a union.
+    for (var sm = 0; sm < subLayout.members.length; sm += 1) {
+      let smCandidates = if (subLayout.members.length > 1) {
+        narrowOuterCandidatesForSubMember(layout, candidates, prefix, subLayout, sm)
+      } else {
+        candidates
+      };
+      let spaths = subLayout.memberPaths[sm];
+      for (var si = 0; si < spaths.length; si += 1) {
+        let sslot = subLayout.memberSlots[sm][si];
+        if (sslot < 0 || subLayout.members[sm].elementTypes[si] is HoleType) {
+          continue;
+        }
+        let targetPath = `${prefix}.${spaths[si]}`;
+        let dslot = layout.pathSlot(targetPath, smCandidates);
+        if (dslot >= 0) {
+          out[dslot] = coerceLane(b, cx, elemLanes[sslot], layout.slots[dslot]);
+        }
+      }
+    }
+    return;
+  }
+  if (subRec != null) {
+    let recLeaves = inlineRecordFieldsLayout(wasm, subRec);
+    if (recLeaves != null) {
+      for (var sm = 0; sm < recLeaves.members.length; sm += 1) {
+        let spaths = recLeaves.memberPaths[sm];
+        for (var si = 0; si < spaths.length; si += 1) {
+          let sslot = recLeaves.memberSlots[sm][si];
+          if (sslot < 0) { continue; }
+          let targetPath = `${prefix}.${spaths[si]}`;
+          let dslot = layout.pathSlot(targetPath, candidates);
+          if (dslot >= 0) {
+            out[dslot] = coerceLane(b, cx, elemLanes[sslot], layout.slots[dslot]);
+          }
+        }
+      }
+      return;
+    }
+    let names = recordFieldNames(subRec);
+    for (var fi = 0; fi < names.length; fi += 1) {
+      let targetPath = `${prefix}.${fi}`;
+      let dslot = layout.pathSlot(targetPath, candidates);
+      if (dslot >= 0 && fi < elemLanes.length) {
+        out[dslot] = coerceLane(b, cx, elemLanes[fi], layout.slots[dslot]);
+      }
+    }
+    return;
+  }
+  // Scalar or single reference element.
+  let dslot = layout.pathSlot(prefix, candidates);
+  if (dslot >= 0 && elemLanes.length == 1) {
+    out[dslot] = coerceLane(b, cx, elemLanes[0], layout.slots[dslot]);
+    return;
+  }
+  if (dslot == -1 && elemLanes.length == 1) {
+    // Check if the target layout expects a nested inline tuple/record at `prefix`
+    // while the operand arrived boxed: unbox into the nested prefix slots.
+    let nestedPrefix = `${prefix}.`;
+    var hasNested = false;
+    for (let sp in layout.slotPaths) {
+      if (sp.startsWith(nestedPrefix)) {
+        hasNested = true;
+        break;
+      }
+    }
+    if (hasNested) {
+      if (eu is TupleType) {
+        let innerInline = new InlineTupleType(eu.elementTypes);
+        let unboxed = unboxSingleValueToInline(wasm, func, b, cx, elemLanes[0], eu, innerInline);
+        placeElementIntoLayout(wasm, func, b, cx, layout, candidates, prefix, innerInline, unboxed, out);
+        return;
+      }
+      if (eu is RecordType) {
+        let innerInline = new InlineRecordType(eu);
+        let unboxed = unboxSingleValueToInline(wasm, func, b, cx, elemLanes[0], eu, innerInline);
+        placeElementIntoLayout(wasm, func, b, cx, layout, candidates, prefix, innerInline, unboxed, out);
+        return;
+      }
+    }
+  }
+}
+
+/** Specializes `OpenRefInlineTupleNew` into concrete `layout.slots` lanes. */
+export function specializeInlineTupleNew(
+  openBody: OpenBody,
+  av: i32,
+  ref: OpenRefInlineTupleNew,
+  valMap: HashMap<i32, i32>,
+  multiValMap: HashMap<i32, GrowableArray<i32>>,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): GrowableArray<i32> {
+  let targetSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.targetType));
+  let layout = inlineLayoutOf(wasm, targetSub);
+  if (layout == null) {
+    throw new ZirUnsupported('open-specialize: inline tuple new target has no layout');
+  }
+  let subElems = new Array<Type>(ref.elemTypes.length);
+  for (let et in ref.elemTypes) {
+    subElems.push(substituteTypeParamsInFunctionContext(wasm, func, et));
+  }
+  let candidates = matchingTupleMembers(layout, subElems);
+  let out = new Array<i32>(layout.slots.length);
+  for (var s = 0; s < layout.slots.length; s += 1) {
+    out.push(-1);
+  }
+  var argCursor = 0;
+  let argc = openBody.extra[av];
+  for (var i = 0; i < subElems.length; i += 1) {
+    let et = subElems[i];
+    if (unwrapAliases(et) is HoleType) {
+      continue;
+    }
+    if (argCursor >= argc) {
+      throw new ZirUnsupported('open-specialize: inline tuple new operand underflow');
+    }
+    let ov = openBody.extra[av + 1 + argCursor];
+    argCursor += 1;
+    let lanes = lookupOpenLanes(ov, valMap, multiValMap);
+    placeElementIntoLayout(wasm, func, b, cx, layout, candidates, `${i}`, et, lanes, out);
+  }
+  for (var s = 0; s < out.length; s += 1) {
+    if (out[s] < 0) {
+      out[s] = defaultLaneValue(b, layout.slots[s]);
+    }
+  }
+  return out;
+}
+
+/** Specializes `OpenRefInlineRecordNew` into concrete inline record / union lanes. */
+export function specializeInlineRecordNew(
+  openBody: OpenBody,
+  av: i32,
+  ref: OpenRefInlineRecordNew,
+  valMap: HashMap<i32, i32>,
+  multiValMap: HashMap<i32, GrowableArray<i32>>,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): GrowableArray<i32> {
+  let targetSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.targetType));
+  let argc = openBody.extra[av];
+  let byNameLanes = new HashMap<String, GrowableArray<i32>>();
+  let byNameTypes = new HashMap<String, Type>();
+  for (var i = 0; i < argc; i += 1) {
+    let pname = ref.propNames[i];
+    let ov = openBody.extra[av + 1 + i];
+    byNameLanes[pname] = lookupOpenLanes(ov, valMap, multiValMap);
+    byNameTypes[pname] = substituteTypeParamsInFunctionContext(wasm, func, ref.propTypes[i]);
+  }
+
+  let singleRec = inlineRecordParamOf(targetSub);
+  if (singleRec != null) {
+    let leaves = inlineRecordFieldsLayout(wasm, singleRec);
+    if (leaves != null) {
+      let names = recordFieldNames(singleRec);
+      let out = new Array<i32>(leaves.slots.length);
+      for (var s = 0; s < leaves.slots.length; s += 1) {
+        out.push(-1);
+      }
+      let allMask = growable<boolean>([true]);
+      for (var fi = 0; fi < names.length; fi += 1) {
+        let name = names[fi];
+        if (let (true, lanes) = byNameLanes.get(name)) {
+          let pt = byNameTypes[name];
+          placeElementIntoLayout(wasm, func, b, cx, leaves, allMask, `${fi}`, pt, lanes, out);
+        }
+      }
+      for (var s = 0; s < out.length; s += 1) {
+        if (out[s] < 0) {
+          out[s] = defaultLaneValue(b, leaves.slots[s]);
+        }
+      }
+      return out;
+    }
+    let fields = recordWasmFields(wasm, singleRec, func);
+    let optNames = sortedOptionalNames(singleRec);
+    let wordCount = presentWordCount(optNames.length);
+    let masks = new Array<i64>(wordCount);
+    for (var w = 0; w < wordCount; w += 1) {
+      masks.push(0 as i64);
+    }
+    for (var oi = 0; oi < optNames.length; oi += 1) {
+      if (byNameLanes.has(optNames[oi])) {
+        let w = oi >> 6;
+        let bit = oi & 63;
+        masks[w] = masks[w] | ((1 as i64) << (bit as i64));
+      }
+    }
+    let out = new Array<i32>(fields.length);
+    for (let f in fields) {
+      let fname = f.name ?? '';
+      if (let (true, lanes) = byNameLanes.get(fname)) {
+        if (lanes.length != 1) {
+          throw new ZirUnsupported('open-specialize: inline record field lane count');
+        }
+        out.push(coerceLane(b, cx, lanes[0], f.type));
+      } else if (fname.startsWith('$present')) {
+        let wIdx = parseI32Lit(fname.sliceBytes(8, fname.length));
+        out.push(b.constI64(masks[wIdx], new ValTypeI64()));
+      } else {
+        out.push(defaultLaneValue(b, f.type));
+      }
+    }
+    return out;
+  }
+
+  // Union of inline records.
+  let layout = inlineLayoutOf(wasm, targetSub);
+  if (layout == null || layout.records == null) {
+    throw new ZirUnsupported('open-specialize: inline record new has no layout');
+  }
+  let recs = layout.records as GrowableArray<RecordType>;
+  let candidates = new Array<boolean>(recs.length);
+  var anyMatch = false;
+  for (let rec in recs) {
+    var ok = rec.properties.size == byNameTypes.size;
+    if (ok) {
+      for (let {key, value as memT} in rec.properties) {
+        if (!byNameTypes.has(key)) {
+          ok = false;
+          break;
+        }
+        if (!elementMatchesMember(byNameTypes[key], memT)) {
+          ok = false;
+          break;
+        }
+      }
+    }
+    candidates.push(ok);
+    if (ok) { anyMatch = true; }
+  }
+  if (!anyMatch) {
+    for (var i = 0; i < candidates.length; i += 1) {
+      candidates[i] = true;
+    }
+  }
+  let out = new Array<i32>(layout.slots.length);
+  for (var s = 0; s < layout.slots.length; s += 1) {
+    out.push(-1);
+  }
+  for (let {key as pname, value as lanes} in byNameLanes) {
+    let pos = layout.fieldPosition(pname);
+    if (pos < 0) {
+      throw new ZirUnsupported(`open-specialize: inline record union missing field '${pname}'`);
+    }
+    let pt = byNameTypes[pname];
+    placeElementIntoLayout(wasm, func, b, cx, layout, candidates, `${pos}`, pt, lanes, out);
+  }
+  for (var s = 0; s < out.length; s += 1) {
+    if (out[s] < 0) {
+      out[s] = defaultLaneValue(b, layout.slots[s]);
+    }
+  }
+  return out;
+}
+
+/** Specializes `OpenRefInlineGet` (producing a single value or storing sub-lanes in `multiValMap`). */
+export function specializeInlineGet(
+  openBody: OpenBody,
+  oi: i32,
+  av: i32,
+  vt: ValType | null,
+  ref: OpenRefInlineGet,
+  valMap: HashMap<i32, i32>,
+  multiValMap: HashMap<i32, GrowableArray<i32>>,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): i32 {
+  let srcOv = openBody.extra[av + 1];
+  let srcLanes = lookupOpenLanes(srcOv, valMap, multiValMap);
+  let sourceSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.sourceType));
+  let elemSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.elemType));
+  let resIsInline = openBody.resultType(oi) is OpenInlineSlots;
+
+  // Case 1: Single InlineRecordType.
+  let singleRec = inlineRecordParamOf(sourceSub);
+  if (singleRec != null) {
+    let leaves = inlineRecordFieldsLayout(wasm, singleRec);
+    if (leaves == null) {
+      let fields = recordWasmFields(wasm, singleRec, func);
+      for (var fi = 0; fi < fields.length; fi += 1) {
+        if ((fields[fi].name ?? '') == ref.path) {
+          let raw = srcLanes[fi];
+          if (resIsInline) {
+            multiValMap[oi] = oneValue(raw);
+            return -1;
+          }
+          return if (vt != null) coerceLane(b, cx, raw, vt) else raw;
+        }
+      }
+      throw new ZirUnsupported(`open-specialize: inline record field '${ref.path}' not found`);
+    }
+    // Single InlineRecordType with nested inline fields: map field name to position.
+    let names = recordFieldNames(singleRec);
+    var pos = -1;
+    for (var fi = 0; fi < names.length; fi += 1) {
+      if (names[fi] == ref.path) {
+        pos = fi;
+        break;
+      }
+    }
+    if (pos < 0) {
+      throw new ZirUnsupported(`open-specialize: inline record field '${ref.path}' not found`);
+    }
+    return readFromLayoutPath(
+      wasm, func, b, cx, leaves, srcLanes, `${pos}`, null, elemSub, vt, resIsInline, oi, multiValMap,
+    );
+  }
+
+  // Case 2: InlineTupleType or union of inline tuples / inline records.
+  let layout = inlineLayoutOf(wasm, sourceSub);
+  if (layout == null) {
+    throw new ZirUnsupported('open-specialize: inline get source has no layout');
+  }
+  var resolvedPath = ref.path;
+  if (layout.records != null) {
+    let dotIdx = indexOfByte(ref.path, 46); // '.'
+    let head = if (dotIdx >= 0) ref.path.sliceBytes(0, dotIdx) else ref.path;
+    let pos = layout.fieldPosition(head);
+    if (pos >= 0) {
+      resolvedPath = if (dotIdx >= 0) {
+        `${pos}${ref.path.sliceBytes(dotIdx, ref.path.length)}`
+      } else {
+        `${pos}`
+      };
+    }
+  }
+  let narrowedSub = if (ref.narrowedType != null) {
+    substituteTypeParamsInFunctionContext(wasm, func, ref.narrowedType as Type)
+  } else {
+    null
+  };
+  let allowed = narrowedMemberMask(layout, narrowedSub);
+  return readFromLayoutPath(
+    wasm, func, b, cx, layout, srcLanes, resolvedPath, allowed, elemSub, vt, resIsInline, oi, multiValMap,
+  );
+}
+
+function indexOfByte(s: String, byteVal: i32): i32 {
+  for (var i = 0; i < s.length; i += 1) {
+    if (s.getByteAt(i) == byteVal) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function readFromLayoutPath(
+  wasm: WasmModule,
+  func: WasmFunction,
+  b: IrBuilder,
+  cx: LoweringContext,
+  layout: InlineLayout,
+  srcLanes: GrowableArray<i32>,
+  path: String,
+  allowed: GrowableArray<boolean> | null,
+  elemSub: Type,
+  vt: ValType | null,
+  resIsInline: boolean,
+  oi: i32,
+  multiValMap: HashMap<i32, GrowableArray<i32>>,
+): i32 {
+  if (resIsInline) {
+    let dstLanes = extractSubInlineFromLayout(wasm, func, b, cx, layout, srcLanes, path, allowed, elemSub);
+    multiValMap[oi] = dstLanes;
+    return -1;
+  }
+  if (elemSub is VoidType || vt == null) {
+    return -1;
+  }
+  if (elemSub is NullType) {
+    return b.emit(IrOp.ref_null, vt, -1, -1);
+  }
+  let slot = layout.pathSlot(path, allowed);
+  if (slot >= 0) {
+    return coerceLane(b, cx, srcLanes[slot], vt);
+  }
+  if (slot == -1) {
+    // Check if the layout holds a nested inline tuple/record at `path` while the
+    // caller asked for its boxed form!
+    let prefix = `${path}.`;
+    var hasNested = false;
+    for (let sp in layout.slotPaths) {
+      if (sp.startsWith(prefix)) {
+        hasNested = true;
+        break;
+      }
+    }
+    if (hasNested) {
+      if (elemSub is TupleType) {
+        let innerInline = new InlineTupleType(elemSub.elementTypes);
+        let subLanes = extractSubInlineFromLayout(wasm, func, b, cx, layout, srcLanes, path, allowed, innerInline);
+        return boxInlineLanes(wasm, func, b, cx, innerInline, elemSub, subLanes, vt);
+      }
+      if (elemSub is RecordType) {
+        let innerInline = new InlineRecordType(elemSub);
+        let subLanes = extractSubInlineFromLayout(wasm, func, b, cx, layout, srcLanes, path, allowed, innerInline);
+        return boxInlineLanes(wasm, func, b, cx, innerInline, elemSub, subLanes, vt);
+      }
+      if (elemSub is UnionType && elemSub.types.length > 0) {
+        let inlineMembers = new Array<Type>(elemSub.types.length);
+        var allConvertible = true;
+        for (let m in elemSub.types) {
+          let mu = unwrapAliases(m);
+          if (mu is TupleType) {
+            inlineMembers.push(new InlineTupleType(mu.elementTypes));
+          } else if (mu is RecordType) {
+            inlineMembers.push(new InlineRecordType(mu));
+          } else if (mu is InlineTupleType || mu is InlineRecordType) {
+            inlineMembers.push(mu);
+          } else {
+            allConvertible = false;
+            break;
+          }
+        }
+        if (allConvertible) {
+          let innerInline = new UnionType(inlineMembers) as Type;
+          let subLanes = extractSubInlineFromLayout(wasm, func, b, cx, layout, srcLanes, path, allowed, innerInline);
+          return boxInlineLanes(wasm, func, b, cx, innerInline, elemSub, subLanes, vt);
+        }
+      }
+    }
+    return defaultLaneValue(b, vt);
+  }
+  // `slot == -2`: different allowed members store `path` in different slots.
+  // Dispatch on member discriminants and merge into `vt`.
+  let activeMembers = new Array<i32>();
+  for (var m = 0; m < layout.members.length; m += 1) {
+    if (allowed != null && !allowed[m]) { continue; }
+    if (layout.slotAt(m, path) >= 0) {
+      activeMembers.push(m);
+    }
+  }
+  if (activeMembers.length == 0) {
+    return defaultLaneValue(b, vt);
+  }
+  let mergeB = b.newBlock();
+  let resultParam = b.blockParam(mergeB, vt);
+  for (var k = 0; k < activeMembers.length; k += 1) {
+    let m = activeMembers[k];
+    let s = layout.slotAt(m, path);
+    if (k == activeMembers.length - 1) {
+      b.br(mergeB, oneValue(coerceLane(b, cx, srcLanes[s], vt)));
+    } else {
+      let cond = emitMemberDiscriminantTest(b, cx, layout, srcLanes, m);
+      let hitB = b.newBlock();
+      let nextB = b.newBlock();
+      b.brIf(cond, hitB, noValues(), nextB, noValues());
+      b.switchTo(hitB);
+      b.br(mergeB, oneValue(coerceLane(b, cx, srcLanes[s], vt)));
+      b.switchTo(nextB);
+    }
+  }
+  b.switchTo(mergeB);
+  return resultParam;
+}
+
+/** Extracts a nested inline tuple/record/union at `prefix` from `layout`. */
+function extractSubInlineFromLayout(
+  wasm: WasmModule,
+  func: WasmFunction,
+  b: IrBuilder,
+  cx: LoweringContext,
+  layout: InlineLayout,
+  srcLanes: GrowableArray<i32>,
+  prefix: String,
+  allowed: GrowableArray<boolean> | null,
+  subType: Type,
+): GrowableArray<i32> {
+  let subU = unwrapAliases(subType);
+  let subRec = inlineRecordParamOf(subU);
+  if (subRec != null) {
+    let recLeaves = inlineRecordFieldsLayout(wasm, subRec);
+    if (recLeaves != null) {
+      let out = new Array<i32>(recLeaves.slots.length);
+      for (var d = 0; d < recLeaves.slots.length; d += 1) {
+        let fullPath = `${prefix}.${recLeaves.slotPaths[d]}`;
+        let s = layout.pathSlot(fullPath, allowed);
+        if (s >= 0) {
+          out.push(coerceLane(b, cx, srcLanes[s], recLeaves.slots[d]));
+        } else {
+          out.push(defaultLaneValue(b, recLeaves.slots[d]));
+        }
+      }
+      return out;
+    }
+    let fields = recordWasmFields(wasm, subRec, func);
+    let names = recordFieldNames(subRec);
+    let out = new Array<i32>(fields.length);
+    for (var fi = 0; fi < fields.length; fi += 1) {
+      let fname = fields[fi].name ?? '';
+      var pos = -1;
+      for (var ni = 0; ni < names.length; ni += 1) {
+        if (names[ni] == fname) { pos = ni; break; }
+      }
+      let s = if (pos >= 0) layout.pathSlot(`${prefix}.${pos}`, allowed) else -1;
+      if (s >= 0) {
+        out.push(coerceLane(b, cx, srcLanes[s], fields[fi].type));
+      } else if (pos >= 0 && subRec.properties.has(fname)) {
+        let ft = unwrapAliases(subRec.properties[fname]);
+        let nestedVal = readFromLayoutPath(
+          wasm, func, b, cx, layout, srcLanes, `${prefix}.${pos}`, allowed, ft,
+          fields[fi].type, false, -1, new HashMap<i32, GrowableArray<i32>>(),
+        );
+        out.push(coerceLane(b, cx, nestedVal, fields[fi].type));
+      } else {
+        out.push(defaultLaneValue(b, fields[fi].type));
+      }
+    }
+    return out;
+  }
+  let subLayout = inlineLayoutOf(wasm, subU);
+  if (subLayout == null) {
+    throw new ZirUnsupported('open-specialize: nested inline sub-type has no layout');
+  }
+  let out = new Array<i32>(subLayout.slots.length);
+  for (var d = 0; d < subLayout.slots.length; d += 1) {
+    out.push(-1);
+  }
+  for (var m = 0; m < layout.members.length; m += 1) {
+    if (allowed != null && !allowed[m]) { continue; }
+    let subCandidates = if (subLayout.members.length > 1) {
+      narrowSubCandidatesForOuterMember(layout, m, prefix, subLayout)
+    } else {
+      null
+    };
+    let subPrefix = `${prefix}.`;
+    let mpaths = layout.memberPaths[m];
+    for (var i = 0; i < mpaths.length; i += 1) {
+      let mp = mpaths[i];
+      if (!mp.startsWith(subPrefix)) { continue; }
+      let s = layout.memberSlots[m][i];
+      if (s < 0 || layout.members[m].elementTypes[i] is HoleType) { continue; }
+      let relPath = mp.sliceBytes(subPrefix.length, mp.length);
+      let dslot = subLayout.pathSlot(relPath, subCandidates);
+      if (dslot >= 0 && out[dslot] < 0) {
+        out[dslot] = coerceLane(b, cx, srcLanes[s], subLayout.slots[dslot]);
+      }
+    }
+  }
+  for (var d = 0; d < out.length; d += 1) {
+    if (out[d] < 0) {
+      out[d] = defaultLaneValue(b, subLayout.slots[d]);
+    }
+  }
+  return out;
+}
+
+/** Specializes `OpenRefInlinePresent`: tests an optional record field's presence bit. */
+export function specializeInlinePresent(
+  openBody: OpenBody,
+  av: i32,
+  ref: OpenRefInlinePresent,
+  valMap: HashMap<i32, i32>,
+  multiValMap: HashMap<i32, GrowableArray<i32>>,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): i32 {
+  let recOv = openBody.extra[av + 1];
+  let recSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.recordType)) as RecordType;
+  let optNames = sortedOptionalNames(recSub);
+  var bit = -1;
+  for (var i = 0; i < optNames.length; i += 1) {
+    if (optNames[i] == ref.fieldName) {
+      bit = i;
+      break;
+    }
+  }
+  let i32vt = new ValTypeI32() as ValType;
+  if (bit < 0) {
+    return b.constI32(1, i32vt);
+  }
+  let wordName = presentWordName(bit >> 6);
+  var wordVal = -1;
+  if (let (true, lanes) = multiValMap.get(recOv)) {
+    let fields = recordWasmFields(wasm, recSub, func);
+    for (var fi = 0; fi < fields.length; fi += 1) {
+      if ((fields[fi].name ?? '') == wordName) {
+        wordVal = lanes[fi];
+        break;
+      }
+    }
+  } else {
+    let recv = valMap[recOv];
+    let dispatch = cx.recordDispatchOf(recSub);
+    let conformed = cx.conformToSlot(recv, new ValTypeRef(dispatch.fatPtrType) as ValType, 'present recv');
+    wordVal = cx.recordDispatchRead(dispatch, wordName, conformed);
+  }
+  if (wordVal < 0) {
+    throw new ZirUnsupported(`open-specialize: presence word '${wordName}' missing`);
+  }
+  let i64vt = new ValTypeI64() as ValType;
+  let shifted = b.binary(IrOp.i64_shr_u, i64vt, wordVal, b.constI64((bit & 63) as i64, i64vt));
+  let masked = b.binary(IrOp.i64_and, i64vt, shifted, b.constI64(1 as i64, i64vt));
+  return b.emit(IrOp.i32_wrap_i64, i32vt, masked, -1);
+}
+
+/** Specializes `OpenRefInlineConvert`: converts inline lanes from `fromType` to `toType`. */
+export function specializeInlineConvert(
+  openBody: OpenBody,
+  av: i32,
+  ref: OpenRefInlineConvert,
+  valMap: HashMap<i32, i32>,
+  multiValMap: HashMap<i32, GrowableArray<i32>>,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): GrowableArray<i32> {
+  let srcOv = openBody.extra[av + 1];
+  let srcLanes = lookupOpenLanes(srcOv, valMap, multiValMap);
+  let fromSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.fromType));
+  let toSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.toType));
+
+  // Single inline record -> single inline record (e.g. identical or alias).
+  let fromRec = inlineRecordParamOf(fromSub);
+  let toRec = inlineRecordParamOf(toSub);
+  if (fromRec != null && toRec != null) {
+    let toVts = inlineSlotValTypes(wasm, func, toSub);
+    if (srcLanes.length == toVts.length) {
+      let out = new Array<i32>(toVts.length);
+      for (var i = 0; i < toVts.length; i += 1) {
+        out.push(coerceLane(b, cx, srcLanes[i], toVts[i]));
+      }
+      return out;
+    }
+  }
+  // Single inline record -> union of inline records.
+  if (fromRec != null && toRec == null) {
+    let toLayout = inlineLayoutOf(wasm, toSub);
+    if (toLayout != null && toLayout.records != null) {
+      let candidates = narrowedMemberMask(toLayout, fromSub);
+      let mask = candidates ?? growable<boolean>([]);
+      if (candidates == null) {
+        for (var i = 0; i < toLayout.members.length; i += 1) { mask.push(true); }
+      }
+      let out = new Array<i32>(toLayout.slots.length);
+      for (var s = 0; s < toLayout.slots.length; s += 1) { out.push(-1); }
+      let fromLeaves = inlineRecordFieldsLayout(wasm, fromRec);
+      let names = recordFieldNames(fromRec);
+      if (fromLeaves != null) {
+        for (var fi = 0; fi < names.length; fi += 1) {
+          let pos = toLayout.fieldPosition(names[fi]);
+          if (pos < 0) { continue; }
+          let pfx = `${fi}.`;
+          for (var si = 0; si < fromLeaves.slotPaths.length; si += 1) {
+            let sp = fromLeaves.slotPaths[si];
+            if (sp == `${fi}`) {
+              let d = toLayout.pathSlot(`${pos}`, mask);
+              if (d >= 0) { out[d] = coerceLane(b, cx, srcLanes[si], toLayout.slots[d]); }
+            } else if (sp.startsWith(pfx)) {
+              let d = toLayout.pathSlot(`${pos}.${sp.sliceBytes(pfx.length, sp.length)}`, mask);
+              if (d >= 0) { out[d] = coerceLane(b, cx, srcLanes[si], toLayout.slots[d]); }
+            }
+          }
+        }
+      } else {
+        let fields = recordWasmFields(wasm, fromRec, func);
+        for (var fi = 0; fi < fields.length; fi += 1) {
+          let fname = fields[fi].name ?? '';
+          let pos = toLayout.fieldPosition(fname);
+          if (pos >= 0) {
+            let d = toLayout.pathSlot(`${pos}`, mask);
+            if (d >= 0) { out[d] = coerceLane(b, cx, srcLanes[fi], toLayout.slots[d]); }
+          }
+        }
+      }
+      for (var s = 0; s < out.length; s += 1) {
+        if (out[s] < 0) { out[s] = defaultLaneValue(b, toLayout.slots[s]); }
+      }
+      return out;
+    }
+  }
+
+  let fromLayout = inlineLayoutOf(wasm, fromSub);
+  let toLayout = inlineLayoutOf(wasm, toSub);
+  if (fromLayout == null || toLayout == null) {
+    throw new ZirUnsupported('open-specialize: inline convert layout missing');
+  }
+  return convertInlineLayoutLanes(wasm, func, b, cx, fromLayout, toLayout, srcLanes);
+}
+
+function convertInlineLayoutLanes(
+  wasm: WasmModule,
+  func: WasmFunction,
+  b: IrBuilder,
+  cx: LoweringContext,
+  from: InlineLayout,
+  to: InlineLayout,
+  srcLanes: GrowableArray<i32>,
+): GrowableArray<i32> {
+  // Fast path: identical slot shapes and member paths.
+  if (from.slots.length == to.slots.length && from.members.length == to.members.length) {
+    var same = true;
+    for (var s = 0; s < from.slots.length; s += 1) {
+      if (from.slotPaths[s] != to.slotPaths[s] || !isValSubtype(from.slots[s], to.slots[s])) {
+        same = false;
+        break;
+      }
+    }
+    if (same) {
+      let out = new Array<i32>(to.slots.length);
+      for (var s = 0; s < to.slots.length; s += 1) {
+        out.push(coerceLane(b, cx, srcLanes[s], to.slots[s]));
+      }
+      return out;
+    }
+  }
+  let targetSlot = new Array<i32>(to.slots.length);
+  for (var d = 0; d < to.slots.length; d += 1) {
+    targetSlot.push(-1);
+  }
+  let direct = new Array<i32>(to.slots.length);
+  for (var d = 0; d < to.slots.length; d += 1) {
+    direct.push(-1);
+  }
+  var needsBranch = false;
+  for (var m = 0; m < from.members.length; m += 1) {
+    let candidates = matchingMembersForOriginal(from, to, m);
+    let paths = from.memberPaths[m];
+    for (var i = 0; i < paths.length; i += 1) {
+      let s = from.memberSlots[m][i];
+      if (s < 0 || from.members[m].elementTypes[i] is HoleType) {
+        continue;
+      }
+      let dstPath = translatePathBetweenLayouts(from, to, paths[i]);
+      if (dstPath == '') { continue; }
+      let d = to.pathSlot(dstPath, candidates);
+      if (d == -2) {
+        needsBranch = true;
+        break;
+      }
+      if (d >= 0) {
+        if (targetSlot[d] == -1) {
+          targetSlot[d] = s;
+        } else if (targetSlot[d] != s) {
+          needsBranch = true;
+          break;
+        }
+      } else if (d < 0) {
+        // Source may hold a boxed tuple/record/union at `paths[i]` where `to` holds it inline.
+        let srcElemT = unwrapAliases(from.members[m].elementTypes[i]);
+        let subPrefix = `${dstPath}.`;
+        var hasDstNested = false;
+        for (let sp in to.slotPaths) {
+          if (sp.startsWith(subPrefix)) {
+            hasDstNested = true;
+            break;
+          }
+        }
+        if (hasDstNested) {
+          let innerTarget = targetSubTypeAt(to, dstPath, candidates);
+          if (innerTarget != null) {
+            let unboxed = unboxSingleValueToInline(wasm, func, b, cx, srcLanes[s], srcElemT, innerTarget);
+            placeElementIntoLayout(wasm, func, b, cx, to, candidates, dstPath, innerTarget, unboxed, direct);
+          }
+        }
+      }
+    }
+    if (needsBranch) { break; }
+  }
+  if (!needsBranch) {
+    let out = new Array<i32>(to.slots.length);
+    for (var d = 0; d < to.slots.length; d += 1) {
+      if (direct[d] >= 0) {
+        out.push(coerceLane(b, cx, direct[d], to.slots[d]));
+      } else if (targetSlot[d] >= 0) {
+        out.push(coerceLane(b, cx, srcLanes[targetSlot[d]], to.slots[d]));
+      } else {
+        out.push(defaultLaneValue(b, to.slots[d]));
+      }
+    }
+    return out;
+  }
+  // Multi-member branch fallback: dispatch on source member discriminant and merge `to.slots`.
+  let mergeB = b.newBlock();
+  let mergeParams = new Array<i32>(to.slots.length);
+  for (let svt in to.slots) {
+    mergeParams.push(b.blockParam(mergeB, svt));
+  }
+  for (var m = 0; m < from.members.length; m += 1) {
+    let emitMember = () => {
+      let candidates = matchingMembersForOriginal(from, to, m);
+      let vals = new Array<i32>(to.slots.length);
+      for (var d = 0; d < to.slots.length; d += 1) { vals.push(-1); }
+      let paths = from.memberPaths[m];
+      for (var i = 0; i < paths.length; i += 1) {
+        let s = from.memberSlots[m][i];
+        if (s < 0 || from.members[m].elementTypes[i] is HoleType) { continue; }
+        let dstPath = translatePathBetweenLayouts(from, to, paths[i]);
+        let d = to.pathSlot(dstPath, candidates);
+        if (d >= 0) {
+          vals[d] = coerceLane(b, cx, srcLanes[s], to.slots[d]);
+        }
+      }
+      for (var d = 0; d < vals.length; d += 1) {
+        if (vals[d] < 0) { vals[d] = defaultLaneValue(b, to.slots[d]); }
+      }
+      b.br(mergeB, vals);
+    };
+    if (m == from.members.length - 1) {
+      emitMember();
+    } else {
+      let cond = emitMemberDiscriminantTest(b, cx, from, srcLanes, m);
+      let hitB = b.newBlock();
+      let nextB = b.newBlock();
+      b.brIf(cond, hitB, noValues(), nextB, noValues());
+      b.switchTo(hitB);
+      emitMember();
+      b.switchTo(nextB);
+    }
+  }
+  b.switchTo(mergeB);
+  return mergeParams;
+}
+
+function matchingMembersForOriginal(
+  from: InlineLayout,
+  to: InlineLayout,
+  m: i32,
+): GrowableArray<boolean> {
+  if (from.records != null && to.records != null) {
+    let fromRec = (from.records as GrowableArray<RecordType>)[m];
+    let toRecs = to.records as GrowableArray<RecordType>;
+    let mask = new Array<boolean>(toRecs.length);
+    for (let tr in toRecs) {
+      mask.push(recordMatchesRecord(fromRec, tr));
+    }
+    return mask;
+  }
+  let orig = from.originals[m];
+  return matchingTupleMembers(to, orig.elementTypes);
+}
+
+function translatePathBetweenLayouts(from: InlineLayout, to: InlineLayout, path: String): String {
+  if (from.fieldNames == null || to.fieldNames == null) {
+    return path;
+  }
+  let fNames = from.fieldNames as GrowableArray<String>;
+  let dotIdx = indexOfByte(path, 46);
+  let headStr = if (dotIdx >= 0) path.sliceBytes(0, dotIdx) else path;
+  let headPos = parseI32Lit(headStr);
+  if (headPos < 0 || headPos >= fNames.length) {
+    return '';
+  }
+  let dstPos = to.fieldPosition(fNames[headPos]);
+  if (dstPos < 0) {
+    return '';
+  }
+  return if (dotIdx >= 0) `${dstPos}${path.sliceBytes(dotIdx, path.length)}` else `${dstPos}`;
+}
+
+function targetSubTypeAt(
+  layout: InlineLayout,
+  path: String,
+  candidates: GrowableArray<boolean>,
+): Type | null {
+  let pos = parseI32Lit(path);
+  let members = new Array<Type>();
+  for (var m = 0; m < layout.originals.length; m += 1) {
+    if (!candidates[m]) { continue; }
+    let orig = layout.originals[m];
+    if (pos >= 0 && pos < orig.elementTypes.length) {
+      let el = orig.elementTypes[pos];
+      if (nestedInlineTuple(el) != null || inlineRecordParamOf(el) != null) {
+        members.push(el);
+      }
+    }
+  }
+  if (members.length == 0) { return null; }
+  if (members.length == 1) { return members[0]; }
+  return new UnionType(members);
+}
+
+/** Specializes `OpenRefInlineBox`: boxes an inline slot bundle into a single Wasm value. */
+export function specializeInlineBox(
+  openBody: OpenBody,
+  av: i32,
+  vt: ValType | null,
+  ref: OpenRefInlineBox,
+  valMap: HashMap<i32, i32>,
+  multiValMap: HashMap<i32, GrowableArray<i32>>,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): i32 {
+  let srcOv = openBody.extra[av + 1];
+  let srcLanes = lookupOpenLanes(srcOv, valMap, multiValMap);
+  let fromSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.fromType));
+  let toSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.toType));
+  let wantVt = vt ?? typeToValTypeWithSub(wasm, toSub, func);
+  return boxInlineLanes(wasm, func, b, cx, fromSub, toSub, srcLanes, wantVt);
+}
+
+function boxInlineLanes(
+  wasm: WasmModule,
+  func: WasmFunction,
+  b: IrBuilder,
+  cx: LoweringContext,
+  fromSub: Type,
+  toSub: Type,
+  srcLanes: GrowableArray<i32>,
+  wantVt: ValType,
+): i32 {
+  let singleRec = inlineRecordParamOf(fromSub);
+  if (singleRec != null) {
+    let boxedRec = boxedRecordWithFields(singleRec);
+    let dispatch = cx.recordDispatchOf(boxedRec);
+    let leaves = inlineRecordFieldsLayout(wasm, singleRec);
+    if (leaves == null) {
+      let ordered = new Array<i32>(dispatch.fields.length);
+      for (var i = 0; i < dispatch.fields.length; i += 1) {
+        ordered.push(coerceLane(b, cx, srcLanes[i], dispatch.fields[i].type));
+      }
+      let packed = cx.packRecord(dispatch, ordered);
+      return coerceLane(b, cx, packed, wantVt);
+    }
+    // Single inline record with nested inline fields: box each nested inline field.
+    let names = recordFieldNames(singleRec);
+    let byName = new HashMap<String, i32>();
+    for (var fi = 0; fi < names.length; fi += 1) {
+      let name = names[fi];
+      let ft = singleRec.properties[name];
+      let boxedFt = deepBoxedType(ft);
+      let fieldVt = typeToValTypeWithSub(wasm, boxedFt, func);
+      let innerRec = inlineRecordParamOf(unwrapAliases(ft));
+      let innerTup = if (innerRec == null) nestedInlineTuple(ft) else null;
+      if (innerRec != null) {
+        let subLanes = extractSubInlineFromLayout(wasm, func, b, cx, leaves, srcLanes, `${fi}`, null, ft);
+        byName[name] = boxInlineLanes(wasm, func, b, cx, ft, boxedFt, subLanes, fieldVt);
+      } else if (innerTup != null) {
+        let subLanes = extractSubInlineFromLayout(wasm, func, b, cx, leaves, srcLanes, `${fi}`, null, ft);
+        byName[name] = boxInlineLanes(wasm, func, b, cx, ft, boxedFt, subLanes, fieldVt);
+      } else {
+        let s = leaves.pathSlot(`${fi}`, null);
+        byName[name] = if (s >= 0) coerceLane(b, cx, srcLanes[s], fieldVt) else defaultLaneValue(b, fieldVt);
+      }
+    }
+    let ordered = new Array<i32>(dispatch.fields.length);
+    for (let f in dispatch.fields) {
+      let fname = f.name ?? '';
+      ordered.push(coerceLane(b, cx, byName[fname], f.type));
+    }
+    let packed = cx.packRecord(dispatch, ordered);
+    return coerceLane(b, cx, packed, wantVt);
+  }
+
+  let layout = inlineLayoutOf(wasm, fromSub);
+  if (layout == null) {
+    throw new ZirUnsupported('open-specialize: inline box source has no layout');
+  }
+  if (layout.members.length == 1) {
+    let boxed = boxLayoutMember(wasm, func, b, cx, layout, srcLanes, 0);
+    return coerceLane(b, cx, boxed, wantVt);
+  }
+  let mergeB = b.newBlock();
+  let resultParam = b.blockParam(mergeB, wantVt);
+  for (var m = 0; m < layout.members.length; m += 1) {
+    if (m == layout.members.length - 1) {
+      let boxed = boxLayoutMember(wasm, func, b, cx, layout, srcLanes, m);
+      b.br(mergeB, oneValue(coerceLane(b, cx, boxed, wantVt)));
+    } else {
+      let cond = emitMemberDiscriminantTest(b, cx, layout, srcLanes, m);
+      let hitB = b.newBlock();
+      let nextB = b.newBlock();
+      b.brIf(cond, hitB, noValues(), nextB, noValues());
+      b.switchTo(hitB);
+      let boxed = boxLayoutMember(wasm, func, b, cx, layout, srcLanes, m);
+      b.br(mergeB, oneValue(coerceLane(b, cx, boxed, wantVt)));
+      b.switchTo(nextB);
+    }
+  }
+  b.switchTo(mergeB);
+  return resultParam;
+}
+
+function boxLayoutMember(
+  wasm: WasmModule,
+  func: WasmFunction,
+  b: IrBuilder,
+  cx: LoweringContext,
+  layout: InlineLayout,
+  srcLanes: GrowableArray<i32>,
+  m: i32,
+): i32 {
+  if (layout.records != null) {
+    let rec = (layout.records as GrowableArray<RecordType>)[m];
+    let boxedRec = boxedRecordWithFields(rec);
+    let dispatch = cx.recordDispatchOf(boxedRec);
+    let byName = new HashMap<String, i32>();
+    for (let {key as fname, value as ft} in rec.properties) {
+      let pos = layout.fieldPosition(fname);
+      let boxedFt = deepBoxedType(ft);
+      let fieldVt = typeToValTypeWithSub(wasm, boxedFt, func);
+      let innerRec = inlineRecordParamOf(unwrapAliases(ft));
+      let innerTup = if (innerRec == null) nestedInlineTuple(ft) else null;
+      if (innerRec != null || innerTup != null) {
+        let mask = singleMemberMask(layout.members.length, m);
+        let subLanes = extractSubInlineFromLayout(wasm, func, b, cx, layout, srcLanes, `${pos}`, mask, ft);
+        byName[fname] = boxInlineLanes(wasm, func, b, cx, ft, boxedFt, subLanes, fieldVt);
+      } else {
+        let s = layout.slotAt(m, `${pos}`);
+        byName[fname] = if (s >= 0) coerceLane(b, cx, srcLanes[s], fieldVt) else defaultLaneValue(b, fieldVt);
+      }
+    }
+    let ordered = new Array<i32>(dispatch.fields.length);
+    for (let f in dispatch.fields) {
+      let fname = f.name ?? '';
+      ordered.push(coerceLane(b, cx, byName[fname], f.type));
+    }
+    return cx.packRecord(dispatch, ordered);
+  }
+  let written = layout.written[m];
+  let boxedElems = new Array<Type>(written.elementTypes.length);
+  for (let el in written.elementTypes) {
+    boxedElems.push(deepBoxedType(el));
+  }
+  let boxedTup = new TupleType(boxedElems, null, 0);
+  let tupVt = typeToValTypeWithSub(wasm, boxedTup, func);
+  let st = asWasmStruct(tupVt);
+  if (st == null) {
+    throw new ZirUnsupported('open-specialize: boxed tuple struct missing');
+  }
+  let mask = singleMemberMask(layout.members.length, m);
+  let fields = new Array<i32>(st.fields.length);
+  var fi = 0;
+  for (var p = 0; p < written.elementTypes.length; p += 1) {
+    let origEl = layout.originals[m].elementTypes[p];
+    let boxedEl = boxedElems[p];
+    let elVt = typeToValTypeWithSub(wasm, boxedEl, func);
+    if (elVt is ValTypeVoid) {
+      continue;
+    }
+    let fVt = st.fields[fi].type;
+    fi += 1;
+    if (unwrapAliases(origEl) is HoleType) {
+      fields.push(defaultLaneValue(b, fVt));
+      continue;
+    }
+    let innerRec = inlineRecordParamOf(unwrapAliases(origEl));
+    let innerTup = if (innerRec == null) nestedInlineTuple(origEl) else null;
+    if (innerRec != null || innerTup != null) {
+      let subLanes = extractSubInlineFromLayout(wasm, func, b, cx, layout, srcLanes, `${p}`, mask, origEl);
+      fields.push(coerceLane(b, cx, boxInlineLanes(wasm, func, b, cx, origEl, boxedEl, subLanes, fVt), fVt));
+    } else {
+      let s = layout.slotAt(m, `${p}`);
+      fields.push(if (s >= 0) coerceLane(b, cx, srcLanes[s], fVt) else defaultLaneValue(b, fVt));
+    }
+  }
+  return b.emit(
+    IrOp.struct_new,
+    new ValTypeRef(st) as ValType,
+    b.pushArgList(fields),
+    b.addRef(new IrRefType(st)),
+  );
+}
+
+function singleMemberMask(len: i32, active: i32): GrowableArray<boolean> {
+  let mask = new Array<boolean>(len);
+  for (var i = 0; i < len; i += 1) {
+    mask.push(i == active);
+  }
+  return mask;
+}
+
+/** Specializes `OpenRefInlineUnbox`: unboxes a single boxed value into inline lanes. */
+export function specializeInlineUnbox(
+  openBody: OpenBody,
+  av: i32,
+  ref: OpenRefInlineUnbox,
+  valMap: HashMap<i32, i32>,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): GrowableArray<i32> {
+  let srcVal = valMap[openBody.extra[av + 1]];
+  let fromSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.fromType));
+  let toSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.toType));
+  return unboxSingleValueToInline(wasm, func, b, cx, srcVal, fromSub, toSub);
+}
+
+function unboxSingleValueToInline(
+  wasm: WasmModule,
+  func: WasmFunction,
+  b: IrBuilder,
+  cx: LoweringContext,
+  srcVal: i32,
+  fromSub: Type,
+  toSub: Type,
+): GrowableArray<i32> {
+  // Case 1: Single boxed RecordType -> single InlineRecordType.
+  let toRec = inlineRecordParamOf(toSub);
+  if (toRec != null && fromSub is RecordType) {
+    let boxedRec = boxedRecordWithFields(fromSub);
+    let dispatch = cx.recordDispatchOf(boxedRec);
+    let recv = cx.conformToSlot(srcVal, new ValTypeRef(dispatch.fatPtrType) as ValType, 'unbox record recv');
+    let leaves = inlineRecordFieldsLayout(wasm, toRec);
+    if (leaves == null) {
+      let fields = recordWasmFields(wasm, toRec, func);
+      let out = new Array<i32>(fields.length);
+      for (let f in fields) {
+        let fname = f.name ?? '';
+        let v = cx.recordDispatchRead(dispatch, fname, recv);
+        out.push(coerceLane(b, cx, v, f.type));
+      }
+      return out;
+    }
+    let names = recordFieldNames(toRec);
+    let out = new Array<i32>(leaves.slots.length);
+    for (var s = 0; s < leaves.slots.length; s += 1) { out.push(-1); }
+    let allMask = growable<boolean>([true]);
+    for (var fi = 0; fi < names.length; fi += 1) {
+      let name = names[fi];
+      let raw = cx.recordDispatchRead(dispatch, name, recv);
+      let srcFt = fromSub.properties[name];
+      let dstFt = toRec.properties[name];
+      let innerRec = inlineRecordParamOf(unwrapAliases(dstFt));
+      let innerTup = if (innerRec == null) nestedInlineTuple(dstFt) else null;
+      if (innerRec != null || innerTup != null) {
+        let subLanes = unboxSingleValueToInline(wasm, func, b, cx, raw, unwrapAliases(srcFt), unwrapAliases(dstFt));
+        placeElementIntoLayout(wasm, func, b, cx, leaves, allMask, `${fi}`, dstFt, subLanes, out);
+      } else {
+        placeElementIntoLayout(wasm, func, b, cx, leaves, allMask, `${fi}`, dstFt, oneValue(raw), out);
+      }
+    }
+    for (var s = 0; s < out.length; s += 1) {
+      if (out[s] < 0) { out[s] = defaultLaneValue(b, leaves.slots[s]); }
+    }
+    return out;
+  }
+
+  let toLayout = inlineLayoutOf(wasm, toSub);
+  if (toLayout == null) {
+    throw new ZirUnsupported('open-specialize: inline unbox target has no layout');
+  }
+
+  // Case 2: Boxed union of records (or single boxed record) -> union of inline records.
+  if (toLayout.records != null) {
+    let boxedMembers = new Array<RecordType>();
+    if (fromSub is RecordType) {
+      boxedMembers.push(fromSub);
+    } else if (fromSub is UnionType) {
+      for (let m in fromSub.types) {
+        let mu = unwrapAliases(m);
+        if (mu is RecordType) { boxedMembers.push(mu); }
+      }
+    }
+    if (boxedMembers.length == 0) {
+      throw new ZirUnsupported('open-specialize: unbox non-record into inline record union');
+    }
+    return unboxRecordUnionToLayout(wasm, func, b, cx, srcVal, boxedMembers, toLayout);
+  }
+
+  // Case 3: Single boxed TupleType -> InlineTupleType / inline tuple union.
+  if (fromSub is TupleType) {
+    return unboxTupleStructToLayout(wasm, func, b, cx, srcVal, fromSub, toLayout);
+  }
+
+  // Case 4: Boxed union of tuples -> inline tuple union.
+  if (fromSub is UnionType) {
+    let members = new Array<TupleType>();
+    for (let m in fromSub.types) {
+      let mu = unwrapAliases(m);
+      if (mu is TupleType) { members.push(mu); }
+    }
+    if (members.length == 0) {
+      throw new ZirUnsupported('open-specialize: unbox non-tuple union into inline tuple union');
+    }
+    return unboxTupleUnionToLayout(wasm, func, b, cx, srcVal, members, toLayout);
+  }
+
+  throw new ZirUnsupported('open-specialize: unsupported inline unbox source');
+}
+
+function unboxTupleStructToLayout(
+  wasm: WasmModule,
+  func: WasmFunction,
+  b: IrBuilder,
+  cx: LoweringContext,
+  srcVal: i32,
+  tupType: TupleType,
+  toLayout: InlineLayout,
+): GrowableArray<i32> {
+  let tupVt = typeToValTypeWithSub(wasm, tupType, func);
+  let st = asWasmStruct(tupVt);
+  if (st == null) {
+    throw new ZirUnsupported('open-specialize: boxed tuple struct missing for unbox');
+  }
+  let casted = coerceLane(b, cx, srcVal, new ValTypeRef(st) as ValType);
+  let candidates = matchingTupleMembers(toLayout, tupType.elementTypes);
+  let out = new Array<i32>(toLayout.slots.length);
+  for (var s = 0; s < toLayout.slots.length; s += 1) { out.push(-1); }
+  for (var p = 0; p < tupType.elementTypes.length; p += 1) {
+    let elT = unwrapAliases(tupType.elementTypes[p]);
+    if (elT is HoleType || elT is VoidType) { continue; }
+    let fname = i32ToString(p);
+    if (st.fieldIndexByName(fname) < 0) { continue; }
+    let fVt = cx.fieldValType(st, fname);
+    let raw = b.emit(IrOp.struct_get, fVt, casted, b.addRef(new IrRefField(st, fname)));
+    let dstSub = targetSubTypeAt(toLayout, `${p}`, candidates);
+    if (dstSub != null) {
+      let subLanes = unboxSingleValueToInline(wasm, func, b, cx, raw, elT, unwrapAliases(dstSub));
+      placeElementIntoLayout(wasm, func, b, cx, toLayout, candidates, `${p}`, dstSub, subLanes, out);
+    } else {
+      placeElementIntoLayout(wasm, func, b, cx, toLayout, candidates, `${p}`, elT, oneValue(raw), out);
+    }
+  }
+  for (var s = 0; s < out.length; s += 1) {
+    if (out[s] < 0) { out[s] = defaultLaneValue(b, toLayout.slots[s]); }
+  }
+  return out;
+}
+
+function unboxTupleUnionToLayout(
+  wasm: WasmModule,
+  func: WasmFunction,
+  b: IrBuilder,
+  cx: LoweringContext,
+  srcVal: i32,
+  members: GrowableArray<TupleType>,
+  toLayout: InlineLayout,
+): GrowableArray<i32> {
+  if (members.length == 1) {
+    return unboxTupleStructToLayout(wasm, func, b, cx, srcVal, members[0], toLayout);
+  }
+  let mergeB = b.newBlock();
+  let mergeParams = new Array<i32>(toLayout.slots.length);
+  for (let svt in toLayout.slots) {
+    mergeParams.push(b.blockParam(mergeB, svt));
+  }
+  let i32vt = new ValTypeI32() as ValType;
+  for (var i = 0; i < members.length; i += 1) {
+    let mem = members[i];
+    if (i == members.length - 1) {
+      let lanes = unboxTupleStructToLayout(wasm, func, b, cx, srcVal, mem, toLayout);
+      b.br(mergeB, lanes);
+    } else {
+      let tupVt = typeToValTypeWithSub(wasm, mem, func);
+      let st = asWasmStruct(tupVt);
+      if (st == null) {
+        throw new ZirUnsupported('open-specialize: boxed union tuple struct missing');
+      }
+      let refVt = new ValTypeRef(st) as ValType;
+      let isSt = b.emit(IrOp.ref_test, i32vt, srcVal, b.internType(refVt));
+      let checkLitB = b.newBlock();
+      let nextB = b.newBlock();
+      b.brIf(isSt, checkLitB, noValues(), nextB, noValues());
+      b.switchTo(checkLitB);
+      let casted = b.emit(IrOp.ref_cast, refVt, srcVal, b.internType(refVt));
+      // Also check any literal discriminant element (two union members can share a struct shape!).
+      var litCond = -1;
+      for (var p = 0; p < mem.elementTypes.length; p += 1) {
+        let elT = unwrapAliases(mem.elementTypes[p]);
+        if (elT is BoolLiteralType || elT is NumLiteralType) {
+          let fname = i32ToString(p);
+          if (st.fieldIndexByName(fname) >= 0) {
+            let fVal = b.emit(IrOp.struct_get, cx.fieldValType(st, fname), casted, b.addRef(new IrRefField(st, fname)));
+            let eq = emitLiteralEq(b, cx, fVal, elT);
+            litCond = if (litCond < 0) eq else b.binary(IrOp.i32_and, i32vt, litCond, eq);
+          }
+        }
+      }
+      if (litCond >= 0) {
+        let hitB = b.newBlock();
+        b.brIf(litCond, hitB, noValues(), nextB, noValues());
+        b.switchTo(hitB);
+      }
+      let lanes = unboxTupleStructToLayout(wasm, func, b, cx, casted, mem, toLayout);
+      b.br(mergeB, lanes);
+      b.switchTo(nextB);
+    }
+  }
+  b.switchTo(mergeB);
+  return mergeParams;
+}
+
+function unboxRecordUnionToLayout(
+  wasm: WasmModule,
+  func: WasmFunction,
+  b: IrBuilder,
+  cx: LoweringContext,
+  srcVal: i32,
+  boxedMembers: GrowableArray<RecordType>,
+  toLayout: InlineLayout,
+): GrowableArray<i32> {
+  let mergeB = b.newBlock();
+  let mergeParams = new Array<i32>(toLayout.slots.length);
+  for (let svt in toLayout.slots) {
+    mergeParams.push(b.blockParam(mergeB, svt));
+  }
+  let i32vt = new ValTypeI32() as ValType;
+  let recs = toLayout.records as GrowableArray<RecordType>;
+  let unpackOne = (casted: i32, mem: RecordType, dispatch: anyref) => {
+    let d = cx.recordDispatchOf(boxedRecordWithFields(mem));
+    let mask = new Array<boolean>(recs.length);
+    for (let tr in recs) {
+      mask.push(recordMatchesRecord(mem, tr));
+    }
+    let out = new Array<i32>(toLayout.slots.length);
+    for (var s = 0; s < toLayout.slots.length; s += 1) { out.push(-1); }
+    for (let {key as pname, value as pt} in mem.properties) {
+      let pos = toLayout.fieldPosition(pname);
+      if (pos < 0) { continue; }
+      let raw = cx.recordDispatchRead(d, pname, casted);
+      let dstSub = targetSubTypeAt(toLayout, `${pos}`, mask);
+      if (dstSub != null) {
+        let subLanes = unboxSingleValueToInline(wasm, func, b, cx, raw, unwrapAliases(pt), unwrapAliases(dstSub));
+        placeElementIntoLayout(wasm, func, b, cx, toLayout, mask, `${pos}`, dstSub, subLanes, out);
+      } else {
+        placeElementIntoLayout(wasm, func, b, cx, toLayout, mask, `${pos}`, pt, oneValue(raw), out);
+      }
+    }
+    for (var s = 0; s < out.length; s += 1) {
+      if (out[s] < 0) { out[s] = defaultLaneValue(b, toLayout.slots[s]); }
+    }
+    return out;
+  };
+
+  if (boxedMembers.length == 1) {
+    let mem = boxedMembers[0];
+    let d = cx.recordDispatchOf(boxedRecordWithFields(mem));
+    let casted = coerceLane(b, cx, srcVal, new ValTypeRef(d.fatPtrType) as ValType);
+    return unpackOne(casted, mem, d);
+  }
+  for (var i = 0; i < boxedMembers.length; i += 1) {
+    let mem = boxedMembers[i];
+    let d = cx.recordDispatchOf(boxedRecordWithFields(mem));
+    let fatVt = new ValTypeRef(d.fatPtrType) as ValType;
+    if (i == boxedMembers.length - 1) {
+      let casted = coerceLane(b, cx, srcVal, fatVt);
+      b.br(mergeB, unpackOne(casted, mem, d));
+    } else {
+      let isFat = b.emit(IrOp.ref_test, i32vt, srcVal, b.internType(fatVt));
+      let checkLitB = b.newBlock();
+      let nextB = b.newBlock();
+      b.brIf(isFat, checkLitB, noValues(), nextB, noValues());
+      b.switchTo(checkLitB);
+      let casted = b.emit(IrOp.ref_cast, fatVt, srcVal, b.internType(fatVt));
+      // Check literal discriminant fields (handles same-shape records like `{kind: 0, n} | {kind: 1, n}`).
+      var litCond = -1;
+      for (let {key as pname, value as pt} in mem.properties) {
+        let pu = unwrapAliases(pt);
+        if (pu is BoolLiteralType || pu is NumLiteralType) {
+          let fVal = cx.recordDispatchRead(d, pname, casted);
+          let eq = emitLiteralEq(b, cx, fVal, pu);
+          litCond = if (litCond < 0) eq else b.binary(IrOp.i32_and, i32vt, litCond, eq);
+        }
+      }
+      if (litCond >= 0) {
+        let hitB = b.newBlock();
+        b.brIf(litCond, hitB, noValues(), nextB, noValues());
+        b.switchTo(hitB);
+      }
+      b.br(mergeB, unpackOne(casted, mem, d));
+      b.switchTo(nextB);
+    }
+  }
+  b.switchTo(mergeB);
+  return mergeParams;
+}
+
+/** Specializes `OpenRefInlineEq`: compares two inline slot bundles of `ref.layoutType`. */
+export function specializeInlineEq(
+  openBody: OpenBody,
+  av: i32,
+  ref: OpenRefInlineEq,
+  valMap: HashMap<i32, i32>,
+  multiValMap: HashMap<i32, GrowableArray<i32>>,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): i32 {
+  let leftLanes = lookupOpenLanes(openBody.extra[av + 1], valMap, multiValMap);
+  let rightLanes = lookupOpenLanes(openBody.extra[av + 2], valMap, multiValMap);
+  let layoutSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.layoutType));
+  let i32vt = new ValTypeI32() as ValType;
+  var eqVal = -1;
+  let singleRec = inlineRecordParamOf(layoutSub);
+  if (singleRec != null) {
+    let leaves = inlineRecordFieldsLayout(wasm, singleRec);
+    if (leaves != null) {
+      eqVal = lowerInlineEq(cx, leaves, leftLanes, rightLanes);
+    } else {
+      let recLayout = inlineLayoutOf(wasm, recordFieldsTuple(singleRec));
+      if (recLayout != null && sortedOptionalNames(singleRec).length == 0) {
+        eqVal = lowerInlineEq(cx, recLayout, leftLanes, rightLanes);
+      } else {
+        // Fallback: compare field-by-field including presence words.
+        let fields = recordWasmFields(wasm, singleRec, func);
+        let falseB = b.newBlock();
+        let mergeB = b.newBlock();
+        let resParam = b.blockParam(mergeB, i32vt);
+        for (var fi = 0; fi < fields.length; fi += 1) {
+          let fname = fields[fi].name ?? '';
+          let same = if (singleRec.properties.has(fname)) {
+            lowerValueEq(cx, singleRec.properties[fname], leftLanes[fi], singleRec.properties[fname], rightLanes[fi])
+          } else {
+            b.binary(IrOp.i64_eq, i32vt, leftLanes[fi], rightLanes[fi])
+          };
+          let nextB = b.newBlock();
+          b.brIf(same, nextB, noValues(), falseB, noValues());
+          b.switchTo(nextB);
+        }
+        b.br(mergeB, oneValue(b.constI32(1, i32vt)));
+        b.switchTo(falseB);
+        b.br(mergeB, oneValue(b.constI32(0, i32vt)));
+        b.switchTo(mergeB);
+        eqVal = resParam;
+      }
+    }
+  } else {
+    let layout = inlineLayoutOf(wasm, layoutSub);
+    if (layout == null) {
+      throw new ZirUnsupported('open-specialize: inline eq has no layout');
+    }
+    eqVal = lowerInlineEq(cx, layout, leftLanes, rightLanes);
+  }
+  if (ref.negated) {
+    return b.emit(IrOp.i32_eqz, i32vt, eqVal, -1);
+  }
+  return eqVal;
+}
+
+/** Specializes `OpenRefInlineIs`: tests whether an inline value matches `ref.testType`. */
+export function specializeInlineIs(
+  openBody: OpenBody,
+  av: i32,
+  ref: OpenRefInlineIs,
+  valMap: HashMap<i32, i32>,
+  multiValMap: HashMap<i32, GrowableArray<i32>>,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): i32 {
+  let srcLanes = lookupOpenLanes(openBody.extra[av + 1], valMap, multiValMap);
+  let sourceSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.sourceType));
+  let testSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.testType));
+  let i32vt = new ValTypeI32() as ValType;
+  let layout = inlineLayoutOf(wasm, sourceSub);
+  if (layout == null) {
+    throw new ZirUnsupported('open-specialize: inline is source has no layout');
+  }
+  let mask = narrowedMemberMask(layout, testSub);
+  if (mask == null) {
+    return b.constI32(0, i32vt);
+  }
+  var acc = -1;
+  var allMatch = true;
+  for (var m = 0; m < layout.members.length; m += 1) {
+    if (!mask[m]) {
+      allMatch = false;
+      continue;
+    }
+    let test = emitMemberDiscriminantTest(b, cx, layout, srcLanes, m);
+    acc = if (acc < 0) test else b.binary(IrOp.i32_or, i32vt, acc, test);
+  }
+  if (allMatch) {
+    return b.constI32(1, i32vt);
+  }
+  return if (acc >= 0) acc else b.constI32(0, i32vt);
+}

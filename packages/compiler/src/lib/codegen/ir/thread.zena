@@ -175,11 +175,21 @@ function eligible(body: IrBody, cfg: IrCfg, c: i32, scratch: IrScratch): boolean
   // a target that would need parameters has no other predecessor.
   let users = buildUseLists(body, scratch);
   if (cond != p) {
-    // The eqz belongs to the branch alone.
+    // The eqz belongs to the branch condition alone — not to any other
+    // instruction, and not to this branch's successor edge arguments.
     for (var k = 0; k < users.count(cond); k += 1) {
       let u = users.at(cond, k);
       if (u != term) {
         return false;
+      }
+    }
+    for (var side = 0; side < 2; side += 1) {
+      let rec = body.successorRecord(term, side);
+      let argc = body.extra[rec + 1];
+      for (var i = 0; i < argc; i += 1) {
+        if (body.extra[rec + 2 + i] == cond) {
+          return false;
+        }
       }
     }
   }

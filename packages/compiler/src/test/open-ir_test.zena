@@ -477,7 +477,7 @@ export function runInterfaces(s: Simple | null, u: Unrelated): i32 {
     isTrue(wat.contains('call_ref'));
   });
 
-  test('lowers boxed tuples, boxed records, and destructuring, while bailing on inline aggregates', async () => {
+  test('lowers boxed tuples, boxed records, and destructuring', async () => {
     let source = `
 export function aggregates(a: i32, b: i32): i32 {
   let pair: (i32, (i32, String)) = (a, (b, 'ok'));
@@ -497,17 +497,82 @@ export function aggregates(a: i32, b: i32): i32 {
     isTrue(dumps[0].contains('.w'));
 
     await compileWithOpenLower(source, 1, true);
+  });
 
-    // Inline records/tuples still bail cleanly.
-    let (inlineProg, _) = await checkedProgram(`
-type Pt = inline {x: i32, y: i32};
-function sumPt(p: Pt): i32 {
-  return p.x + p.y;
+  test('lowers inline tuples, inline records, inline unions, protocol coalescing, and inline vars', async () => {
+    let source = `
+type Span = (i32, i32);
+type Reply = inline (true, i32) | (false, String);
+type Point = inline {x: i32, y: i32};
+type Outcome = inline {kind: 0, ok: i32} | {kind: 1, err: String};
+
+function makeReply(n: i32): Reply {
+  return if (n >= 0) (true, n) else (false, 'bad');
 }
-`, true);
-    let entry = inlineProg.entryPoint as CompilationUnit;
-    let decl = entry.ast.body[1] as FunctionDeclaration;
-    isTrue(lowerFunctionToOpenIr(decl.func, 'sumPt', entry.ast.path, entry.model, true) == null);
+
+function stepSpan(s: inline Span): inline Span {
+  return (s[1], s[0] + s[1]);
+}
+
+function sumPoint(p: Point): i32 {
+  let {x, y} = p;
+  return x + y;
+}
+
+function scoreOutcome(o: Outcome): i32 {
+  return match (o) {
+    case {kind: 0, ok}: ok
+    case {kind: 1, err}: err.length
+  };
+}
+
+export function runInline(n: i32): i32 {
+  var pair: inline Span = (0, 1);
+  for (var i = 0; i < n; i += 1) {
+    pair = stepSpan(pair);
+  }
+  let (a, b) = pair;
+  let r = makeReply(n);
+  let viaCoalesce = r ?? -1;
+  let viaIs = if (r is (true, i32)) 1 else 0;
+  let eq = pair == (a, b);
+  let pt: Point = {x: a, y: b};
+  let out: Outcome = if (n > 0) ({kind: 0, ok: sumPoint(pt)}) else ({kind: 1, err: 'no'});
+  return viaCoalesce + viaIs + (if (eq) 10 else 0) + scoreOutcome(out);
+}
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let dumps = lowerAllEntryFunctionsToOpen(prog);
+    equal(dumps.length, 5);
+    isTrue(dumps[0].contains('inline.tuple('));
+    isTrue(dumps[1].contains('inline.get(0)'));
+    isTrue(dumps[2].contains('inline<'));
+    isTrue(dumps[3].contains('inline.get(kind)'));
+    isTrue(dumps[4].contains('inline.eq'));
+    isTrue(dumps[4].contains('inline.is('));
+
+    await compileWithOpenLower(source, 5, true);
+  });
+
+  test('compiles nested record equality at -O2', async () => {
+    let source = `
+type V = {x: i32, y: i32};
+type N = {name: String, at: V};
+let sameNamed = (a: N, b: N): boolean => a == b;
+export let runNestedRecEq = (): i32 => {
+  if (!sameNamed({name: 'a', at: {x: 1, y: 1}}, {name: 'a', at: {x: 1, y: 1}}) ||
+      sameNamed({name: 'a', at: {x: 1, y: 1}}, {name: 'b', at: {x: 1, y: 1}})) {
+    return 15;
+  }
+  return 1;
+};
+`;
+    let (prog, interner) = await checkedProgram(source, true);
+    let openBinGen = new BinaryGenerator('core', false, false, 2);
+    openBinGen.interner = interner;
+    openBinGen.useOpenLower = true;
+    let bytes = openBinGen.generate(prog).toByteArray();
+    isTrue(bytes.length > 0);
   });
 
   test('lowers template literals and for-in over FixedArray', async () => {

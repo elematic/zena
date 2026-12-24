@@ -31,8 +31,8 @@ export sealed class OpenType {
   case OpenCell(inner: OpenType)
   /** Closure environment struct for a closure AST node. */
   case OpenClosureEnv(closureNodeId: NodeId)
-  /** Multi-value inline tuple/record lane layout. */
-  case OpenInlineSlots(elemTypes: Array<OpenType>)
+  /** Multi-value inline tuple, inline record, or inline union slot bundle. */
+  case OpenInlineSlots(inlineType: Type)
   /** Opaque iterator fat-pointer handle returned by `OpenRefIterInit`. */
   case OpenIter(sourceType: Type)
   /** Explicit void sentinel (kept for uniform generic arity before specialization drops void lanes). */
@@ -106,6 +106,33 @@ export sealed class OpenRef {
   case OpenRefRecordNew(recordType: RecordType, propNames: Array<String>)
   /** Record field read target. */
   case OpenRefRecordField(recordType: RecordType, fieldName: String)
+  /** Inline tuple (or union of inline tuples) slot construction. */
+  case OpenRefInlineTupleNew(targetType: Type, elemTypes: Array<Type>)
+  /** Inline record (or union of inline records) slot construction. */
+  case OpenRefInlineRecordNew(
+    targetType: Type,
+    propNames: Array<String>,
+    propTypes: Array<Type>,
+  )
+  /** Reads a leaf or nested inline sub-value at `path` from an inline slot bundle. */
+  case OpenRefInlineGet(
+    sourceType: Type,
+    path: String,
+    elemType: Type,
+    narrowedType: Type | null,
+  )
+  /** Tests the presence bit of an optional field on an inline or boxed record. */
+  case OpenRefInlinePresent(recordType: RecordType, fieldName: String)
+  /** Converts an inline slot bundle from `fromType` to `toType`. */
+  case OpenRefInlineConvert(fromType: Type, toType: Type)
+  /** Boxes an inline slot bundle (`fromType`) into a single boxed value (`toType`). */
+  case OpenRefInlineBox(fromType: Type, toType: Type)
+  /** Unboxes a single boxed tuple/record/union (`fromType`) into an inline slot bundle (`toType`). */
+  case OpenRefInlineUnbox(fromType: Type, toType: Type)
+  /** Slot-by-slot equality (`==` / `!=`) on two inline slot bundles of `layoutType`. */
+  case OpenRefInlineEq(layoutType: Type, negated: boolean)
+  /** Discriminant/type test (`is`) on an inline slot bundle (`sourceType` against `testType`). */
+  case OpenRefInlineIs(sourceType: Type, testType: Type)
   /** Template literal join over quasis and lowered interpolation values. */
   case OpenRefTemplateLit(quasis: Array<String>, argTypes: Array<Type>)
   /** Synchronous `for-in` iterator acquisition (`:iterator` or `Iterator` pack). */
@@ -738,16 +765,7 @@ export function openTypeKey(t: OpenType): String {
     case OpenSemantic {type}: 'S:' + getTypeUniqueKey(type)
     case OpenCell {inner}: `C(${openTypeKey(inner)})`
     case OpenClosureEnv {closureNodeId}: 'E#' + i32ToString(closureNodeId as i32)
-    case OpenInlineSlots {elemTypes}: {
-      let sb = new StringBuilder();
-      sb.append('I(');
-      for (var i = 0; i < elemTypes.length; i += 1) {
-        if (i > 0) { sb.append(','); }
-        sb.append(openTypeKey(elemTypes[i]));
-      }
-      sb.append(')');
-      sb.toString()
-    }
+    case OpenInlineSlots {inlineType}: 'I:' + getTypeUniqueKey(inlineType)
     case OpenIter {sourceType}: 'IT:' + getTypeUniqueKey(sourceType)
     case OpenVoid: 'V'
   };
@@ -759,16 +777,7 @@ export function openTypeName(t: OpenType): String {
     case OpenSemantic {type}: typeToString(type)
     case OpenCell {inner}: `cell<${openTypeName(inner)}>`
     case OpenClosureEnv {closureNodeId}: `env#${i32ToString(closureNodeId as i32)}`
-    case OpenInlineSlots {elemTypes}: {
-      let sb = new StringBuilder();
-      sb.append('inline(');
-      for (var i = 0; i < elemTypes.length; i += 1) {
-        if (i > 0) { sb.append(', '); }
-        sb.append(openTypeName(elemTypes[i]));
-      }
-      sb.append(')');
-      sb.toString()
-    }
+    case OpenInlineSlots {inlineType}: `inline<${typeToString(inlineType)}>`
     case OpenIter {sourceType}: `iter<${typeToString(sourceType)}>`
     case OpenVoid: 'void'
   };
@@ -796,6 +805,16 @@ export function openRefName(r: OpenRef): String {
     case OpenRefTupleGet {index}: `tuple[${i32ToString(index)}]`
     case OpenRefRecordNew {recordType}: `record(${typeToString(recordType)})`
     case OpenRefRecordField {fieldName}: `.${fieldName}`
+    case OpenRefInlineTupleNew {targetType}: `inline.tuple(${typeToString(targetType)})`
+    case OpenRefInlineRecordNew {targetType}: `inline.record(${typeToString(targetType)})`
+    case OpenRefInlineGet {path}: `inline.get(${path})`
+    case OpenRefInlinePresent {fieldName}: `inline.present(${fieldName})`
+    case OpenRefInlineConvert {fromType, toType}:
+      `inline.convert(${typeToString(fromType)} -> ${typeToString(toType)})`
+    case OpenRefInlineBox {toType}: `inline.box(${typeToString(toType)})`
+    case OpenRefInlineUnbox {toType}: `inline.unbox(${typeToString(toType)})`
+    case OpenRefInlineEq {negated}: if (negated) 'inline.ne' else 'inline.eq'
+    case OpenRefInlineIs {testType}: `inline.is(${typeToString(testType)})`
     case OpenRefTemplateLit {quasis}: `template(${i32ToString(quasis.length)} quasis)`
     case OpenRefIterInit {sourceType}: `iter.init(${typeToString(sourceType)})`
     case OpenRefIterNext {elemType}: `iter.next(${typeToString(elemType)})`
