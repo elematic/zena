@@ -53,6 +53,7 @@ export sealed class OpenRef {
     symbolId: SymbolId,
     name: String,
     typeArgs: Array<Type> | null,
+    chosenOverload: FunctionType | null = null,
   )
   /** Module-level global variable or module accessor. */
   case OpenRefGlobal(
@@ -143,10 +144,31 @@ export sealed class OpenRef {
   case OpenRefIterElem(elemType: Type)
   /** Class constructor allocation (`new Foo(...)` / `new Foo.named(...)`). */
   case OpenRefNew(classType: ClassType, ctorName: String)
+  /** Interface constructor factory call (`new I<T>.name(...)`). */
+  case OpenRefInterfaceNew(interfaceType: InterfaceType, ctorName: String)
   /** Static class field or static accessor (`Foo.x`). */
   case OpenRefStaticField(classType: ClassType, fieldName: String)
   /** Static class method call (`Foo.bar(...)`). */
-  case OpenRefStaticMethod(classType: ClassType, slotName: String)
+  case OpenRefStaticMethod(
+    classType: ClassType,
+    key: String,
+    slotName: String,
+    typeArgs: Array<Type> | null = null,
+  )
+  /** Extension method call on `FixedArray<T>` or `ImmutableArray<T>`. */
+  case OpenRefArrayMethod(
+    elemType: Type,
+    elemsMutable: boolean,
+    key: String,
+    slotName: String,
+    typeArgs: Array<Type> | null = null,
+  )
+  /** Type-directed equality (`==` / `!=`) when either operand depends on type parameters. */
+  case OpenRefGenericEq(leftType: Type, rightType: Type, negated: boolean)
+  /** Type-directed runtime type test (`is`) when source or target depends on type parameters. */
+  case OpenRefGenericIs(sourceType: Type, targetType: Type)
+  /** Type-directed conversion/cast (`as`) when source or target depends on type parameters. */
+  case OpenRefGenericAs(sourceType: Type, targetType: Type)
   /** Heap cell allocation initialized with a value. */
   case OpenRefCellNew(innerType: Type)
   /** Empty nullable-ref heap cell allocation for self/forward-referencing closures. */
@@ -161,12 +183,15 @@ export sealed class OpenRef {
     symbolId: SymbolId,
     name: String,
     fnType: FunctionType,
+    typeArgs: Array<Type> | null = null,
   )
   /** Static class method wrapped as a closure pair value. */
   case OpenRefStaticFuncValue(
     classType: ClassType,
+    key: String,
     slotName: String,
     fnType: FunctionType,
+    typeArgs: Array<Type> | null = null,
   )
   /** Closure context and pair allocation for a `FunctionExpression`. */
   case OpenRefClosureNew(
@@ -183,7 +208,12 @@ export sealed class OpenRef {
   /** Indirect call through a closure pair (`{func, ctx}`). */
   case OpenRefClosureCall(fnType: FunctionType)
   /** Non-virtual `super.method(...)` call on a superclass chain. */
-  case OpenRefSuperMethod(superClass: ClassType, slotName: String)
+  case OpenRefSuperMethod(
+    superClass: ClassType,
+    key: String,
+    slotName: String,
+    typeArgs: Array<Type> | null = null,
+  )
   /** Non-virtual `super.prop` read or write on a superclass chain. */
   case OpenRefSuperMember(superClass: ClassType, key: String, isWrite: boolean)
   /** Constructor factory allocation (runs ancestor init/body phases and `struct_new`). */
@@ -820,8 +850,13 @@ export function openRefName(r: OpenRef): String {
     case OpenRefIterNext {elemType}: `iter.next(${typeToString(elemType)})`
     case OpenRefIterElem {elemType}: `iter.elem(${typeToString(elemType)})`
     case OpenRefNew {classType, ctorName}: `new ${classType.name}.${ctorName}`
+    case OpenRefInterfaceNew {interfaceType, ctorName}: `new ${interfaceType.name}.${ctorName}`
     case OpenRefStaticField {classType, fieldName}: `${classType.name}::${fieldName}`
     case OpenRefStaticMethod {classType, slotName}: `${classType.name}::${slotName}`
+    case OpenRefArrayMethod {slotName}: `array.${slotName}`
+    case OpenRefGenericEq {negated}: if (negated) 'generic.ne' else 'generic.eq'
+    case OpenRefGenericIs {targetType}: `generic.is(${typeToString(targetType)})`
+    case OpenRefGenericAs {targetType}: `generic.as(${typeToString(targetType)})`
     case OpenRefCellNew {innerType}: `cell.new<${typeToString(innerType)}>`
     case OpenRefCellEmpty {innerType}: `cell.empty<${typeToString(innerType)}>`
     case OpenRefCellGet {innerType}: `cell.get<${typeToString(innerType)}>`
