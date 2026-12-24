@@ -293,6 +293,53 @@ function emitArmOwnerDrops(cx: LoweringContext, source: MultiValues, pattern: No
   }
 }
 
+/**
+ * Releases owners from a tuple/union pattern match in Open ZIR specialization:
+ * on the taken side, owners under `_` (or all owners for `case _`); on the
+ * not-taken side, the owners held by the unmatched members (or all members when
+ * an inner element pattern can refute).
+ */
+export function emitOpenPatternOwnerDrops(
+  cx: LoweringContext,
+  source: MultiValues,
+  pattern: Node,
+  isNotTaken: boolean,
+): void {
+  let layout = source.layout;
+  if (layout == null || !layoutHoldsOwner(layout)) {
+    return;
+  }
+  let innerPat = if (pattern is BindingPattern) pattern.pattern as Node else pattern;
+  if (isNotTaken) {
+    if (let TuplePattern {elements} = innerPat) {
+      let allowed = inlineMembersMatching(layout, elements);
+      var innerRefutable = false;
+      for (let el in elements) {
+        if (el == null) { continue; }
+        if (el is LiteralPattern || el is BooleanLiteral || el is NumberLiteral ||
+            el is StringLiteral || el is NullLiteral) {
+          continue;
+        }
+        if (patternRefutable(cx, el)) {
+          innerRefutable = true;
+          break;
+        }
+      }
+      if (!innerRefutable) {
+        let notAllowed = new Array<boolean>(allowed.length);
+        for (let matched in allowed) {
+          notAllowed.push(!matched);
+        }
+        emitSlotsDropExcept(cx, source, notAllowed, null);
+        return;
+      }
+    }
+    emitSlotsDrop(cx, source);
+    return;
+  }
+  emitArmOwnerDrops(cx, source, innerPat);
+}
+
 /** Whether a let-condition owes its source a release on either side. */
 function letBindsOwnSource(binds: LetCondBinds | null) {
   return binds != null && binds.ownerSource != null;

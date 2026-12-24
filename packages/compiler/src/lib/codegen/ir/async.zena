@@ -71,6 +71,7 @@ import { stripClauses } from './strip-clauses.zena';
 import { IrBuilder, valTypesStrictlyEqual } from './builder.zena';
 import { IrCfg } from './cfg.zena';
 import { FunctionLowerer } from './lowering.zena';
+import { OpenPresplitContext, tryOpenLowerPresplit } from './open-specialize.zena';
 import {
   truncate, replaceContents, internVt, addRawRef, rawInst, placeInst,
   rawParam, rawDefaultOf, computeLiveIn, weakenToNullable, loopContainsSuspend,
@@ -587,18 +588,33 @@ function prepareOne(
   // Presplit lowering: the body as an ordinary CFG with await_
   // terminators. A bail inside an async body is a hard error
   // (ZirUnsupported propagates; there is no fallback backend).
-  let fl = new FunctionLowerer(wasm, func);
-  fl.presplitAsync = true;
-  fl.presplitAsyncValueVt = valueVt;
-  let presplit = fl.lower();
+  var presplitOpt: IrBody | null = null;
+  var openPs: OpenPresplitContext | null = null;
+  if (wasm.useOpenLower) {
+    let ps = new OpenPresplitContext(false, null, null, true, valueVt);
+    presplitOpt = tryOpenLowerPresplit(wasm, func, ps);
+    if (presplitOpt != null) {
+      openPs = ps;
+    }
+  }
+  var fallbackFl: FunctionLowerer | null = null;
+  let presplit = if (presplitOpt != null) {
+    presplitOpt
+  } else {
+    let fl = new FunctionLowerer(wasm, func);
+    fl.presplitAsync = true;
+    fl.presplitAsyncValueVt = valueVt;
+    fallbackFl = fl;
+    fl.lower()
+  };
+  let subscribeOf = openPs?.awaitSubscribeTargets ?? (fallbackFl as FunctionLowerer).awaitSubscribeTargets;
+  let subscribeCalleeOf = openPs?.awaitSubscribeCallees ?? (fallbackFl as FunctionLowerer).awaitSubscribeCallees;
+  let hopTerms = openPs?.awaitHopTerms ?? (fallbackFl as FunctionLowerer).awaitHopTerms;
+  let shieldedAwaits = openPs?.shieldedAwaits ?? (fallbackFl as FunctionLowerer).shieldedAwaits;
   if (wasm.lowersEveryClause && !wasm.isVerifyOnly) {
     stripClauses(presplit, wasm.debugContracts, null, null, new IrScratch());
   }
   runConcretize(wasm, func, presplit, null);
-  let subscribeOf = fl.awaitSubscribeTargets;
-  let subscribeCalleeOf = fl.awaitSubscribeCallees;
-  let hopTerms = fl.awaitHopTerms;
-  let shieldedAwaits = fl.shieldedAwaits;
   // A union await's bare arm parks the frame directly on the queue
   // (async.md §1); the stdlib entry for that is only linked when a
   // program contains one.

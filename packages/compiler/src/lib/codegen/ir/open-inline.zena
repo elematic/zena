@@ -8,7 +8,7 @@ import {
   BoolLiteralType, BooleanType, F32Type, F64Type, HoleType, I16Type, I32Type,
   I64Type, I8Type, InlineRecordType, InlineTupleType, NullType, NumLiteralType,
   RecordType, StringLiteralType, TupleType, Type, TypeAliasType, U16Type,
-  U32Type, U64Type, U8Type, UnionType, VoidType, baseType,
+  U32Type, U64Type, U8Type, UnionType, VoidType, baseType, holdsOwner,
   sameNumericLiteralRaw,
 } from '../../types.zena';
 import {
@@ -30,6 +30,7 @@ import {
   WasmFunction, WasmModule, WasmStruct, asWasmStruct, isValSubtype,
 } from '../wasm-module.zena';
 import { IrBuilder } from './builder.zena';
+import { emitReleaseOwned } from './control-flow.zena';
 import { lowerInlineEq, lowerValueEq } from './equality.zena';
 import { IrOp, IrRefField, IrRefType } from './ir.zena';
 import { LoweringContext, ZirUnsupported, noValues, oneValue } from './lowering-context.zena';
@@ -217,12 +218,17 @@ function matchingTupleMembers(
   layout: InlineLayout,
   elemTypes: Array<Type>,
 ) {
+  let isDynamicBoolTuple = elemTypes.length >= 2 && unwrapAliases(elemTypes[0]) is BooleanType;
   let mask = new Array<boolean>(layout.originals.length);
   var any = false;
   for (let orig in layout.originals) {
     var ok = orig.elementTypes.length == elemTypes.length;
     if (ok) {
+      let allowHoleDrop = isDynamicBoolTuple && unwrapAliases(orig.elementTypes[0]) is BoolLiteralType;
       for (var i = 0; i < elemTypes.length; i += 1) {
+        if (allowHoleDrop && i > 0 && unwrapAliases(orig.elementTypes[i]) is HoleType) {
+          continue;
+        }
         if (!elementMatchesMember(elemTypes[i], orig.elementTypes[i])) {
           ok = false;
           break;
@@ -638,7 +644,113 @@ export function specializeInlineTupleNew(
       out[s] = defaultLaneValue(b, layout.slots[s]);
     }
   }
-  return out;
+  return emitOpenBooleanTupleHoleDrops(cx, b, layout, candidates, out);
+}
+
+function emitOpenBooleanTupleHoleDrops(
+  cx: LoweringContext,
+  b: IrBuilder,
+  layout: InlineLayout,
+  candidates: GrowableArray<boolean>,
+  values: GrowableArray<i32>,
+): GrowableArray<i32> {
+  var trueMember = -1;
+  var falseMember = -1;
+  for (var m = 0; m < layout.originals.length && m < candidates.length; m += 1) {
+    if (!candidates[m]) { continue; }
+    let orig = layout.originals[m];
+    if (orig.elementTypes.length < 2) { continue; }
+    if (let BoolLiteralType {value} = orig.elementTypes[0]) {
+      if (value) { trueMember = m; } else { falseMember = m; }
+    }
+  }
+  if (trueMember < 0 || falseMember < 0) {
+    return values;
+  }
+  let tagSlot = layout.slotOf(trueMember, 0);
+  if (tagSlot < 0 || tagSlot >= values.length) {
+    return values;
+  }
+  let dropWhenFalseSlots = new Array<i32>();
+  let dropWhenFalseTypes = new Array<Type>();
+  let trueFlat = layout.members[trueMember].elementTypes;
+  for (var p = 0; p < trueFlat.length; p += 1) {
+    let s = layout.memberSlots[trueMember][p];
+    let path = layout.memberPaths[trueMember][p];
+    if (s >= 0 && s != tagSlot && holdsOwner(trueFlat[p]) &&
+        layout.slotAt(falseMember, path) < 0) {
+      dropWhenFalseSlots.push(s);
+      dropWhenFalseTypes.push(trueFlat[p]);
+    }
+  }
+  let dropWhenTrueSlots = new Array<i32>();
+  let dropWhenTrueTypes = new Array<Type>();
+  let falseFlat = layout.members[falseMember].elementTypes;
+  for (var p = 0; p < falseFlat.length; p += 1) {
+    let s = layout.memberSlots[falseMember][p];
+    let path = layout.memberPaths[falseMember][p];
+    if (s >= 0 && s != tagSlot && holdsOwner(falseFlat[p]) &&
+        layout.slotAt(trueMember, path) < 0) {
+      dropWhenTrueSlots.push(s);
+      dropWhenTrueTypes.push(falseFlat[p]);
+    }
+  }
+  if (dropWhenFalseSlots.length == 0 && dropWhenTrueSlots.length == 0) {
+    return values;
+  }
+  let clearedSlots = new Array<i32>();
+  for (let s in dropWhenFalseSlots) {
+    if (!clearedSlots.contains(s)) { clearedSlots.push(s); }
+  }
+  for (let s in dropWhenTrueSlots) {
+    if (!clearedSlots.contains(s)) { clearedSlots.push(s); }
+  }
+  let trueB = b.newBlock();
+  let falseB = b.newBlock();
+  let joinB = b.newBlock();
+  let merged = new Array<i32>(values.length);
+  for (var s = 0; s < values.length; s += 1) {
+    merged.push(values[s]);
+  }
+  for (let s in clearedSlots) {
+    merged[s] = b.blockParam(joinB, layout.slots[s]);
+  }
+  b.brIf(values[tagSlot], trueB, noValues(), falseB, noValues());
+
+  b.switchTo(trueB);
+  var di = dropWhenTrueSlots.length - 1;
+  while (di >= 0) {
+    emitReleaseOwned(cx, values[dropWhenTrueSlots[di]], dropWhenTrueTypes[di]);
+    di -= 1;
+  }
+  let trueArgs = new Array<i32>(clearedSlots.length);
+  for (let s in clearedSlots) {
+    if (dropWhenTrueSlots.contains(s)) {
+      trueArgs.push(defaultLaneValue(b, layout.slots[s]));
+    } else {
+      trueArgs.push(coerceLane(b, cx, values[s], layout.slots[s]));
+    }
+  }
+  b.br(joinB, trueArgs);
+
+  b.switchTo(falseB);
+  di = dropWhenFalseSlots.length - 1;
+  while (di >= 0) {
+    emitReleaseOwned(cx, values[dropWhenFalseSlots[di]], dropWhenFalseTypes[di]);
+    di -= 1;
+  }
+  let falseArgs = new Array<i32>(clearedSlots.length);
+  for (let s in clearedSlots) {
+    if (dropWhenFalseSlots.contains(s)) {
+      falseArgs.push(defaultLaneValue(b, layout.slots[s]));
+    } else {
+      falseArgs.push(coerceLane(b, cx, values[s], layout.slots[s]));
+    }
+  }
+  b.br(joinB, falseArgs);
+
+  b.switchTo(joinB);
+  return merged;
 }
 
 /** Specializes `OpenRefInlineRecordNew` into concrete inline record / union lanes. */
@@ -1290,6 +1402,11 @@ function convertInlineLayoutLanes(
         out.push(defaultLaneValue(b, to.slots[d]));
       }
     }
+    if (from.originals.length == 1 && from.originals[0].elementTypes.length >= 2 &&
+        from.originals[0].elementTypes[0] is BooleanType) {
+      let cands = matchingMembersForOriginal(from, to, 0);
+      return emitOpenBooleanTupleHoleDrops(cx, b, to, cands, out);
+    }
     return out;
   }
   // Multi-member branch fallback: dispatch on source member discriminant and merge `to.slots`.
@@ -1413,7 +1530,7 @@ export function specializeInlineBox(
   return boxInlineLanes(wasm, func, b, cx, fromSub, toSub, srcLanes, wantVt);
 }
 
-function boxInlineLanes(
+export function boxInlineLanes(
   wasm: WasmModule,
   func: WasmFunction,
   b: IrBuilder,
@@ -1730,7 +1847,7 @@ function unboxTupleStructToLayout(
   for (var s = 0; s < out.length; s += 1) {
     if (out[s] < 0) { out[s] = defaultLaneValue(b, toLayout.slots[s]); }
   }
-  return out;
+  return emitOpenBooleanTupleHoleDrops(cx, b, toLayout, candidates, out);
 }
 
 function unboxTupleUnionToLayout(

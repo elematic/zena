@@ -60,7 +60,7 @@ import { runConcretize } from './ir/concretize.zena';
 import { OpenBody, OpenRefIterInit, verifyOpenIr } from './ir/open-ir.zena';
 import {
   lowerAccessorToOpenIr, lowerClosureToOpenIr, lowerConstructorToOpenIr,
-  lowerFunctionToOpenIr, lowerMethodToOpenIr,
+  lowerFunctionToOpenIr, lowerMethodToOpenIr, lowerModuleAccessorToOpenIr,
 } from './ir/open-lower.zena';
 import { specializeOpenBody } from './ir/open-specialize.zena';
 import { stripClauses } from './ir/strip-clauses.zena';
@@ -600,6 +600,7 @@ export final class ModuleGenerator {
       this.customDescriptors = true;
     }
     wasm.debugContracts = this.debugContracts;
+    wasm.useOpenLower = this.useOpenLower;
     wasm.provedClauses = this.provedClauses;
     wasm.provedCasts = this.provedCasts;
     wasm.checksHostRefinements = this.checksHostRefinements;
@@ -1952,18 +1953,6 @@ export final class ModuleGenerator {
     return if (summaries.hasAny) summaries else null;
   }
 
-  #openBodyBlockedByGenDisposal(wasm: WasmModule, body: OpenBody): boolean {
-    if (!wasm.generatorDisposalActive || wasm.generatorFrameSuper == null) {
-      return false;
-    }
-    for (let r in body.refTable) {
-      if (r is OpenRefIterInit) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   #getOrBuildOpenBody(key: String, build: () => OpenBody | null): OpenBody | null {
     if (let (true, cached) = this.#openBodyCache.get(key)) {
       return cached;
@@ -1977,32 +1966,6 @@ export final class ModuleGenerator {
     return built;
   }
 
-  #funcInvolvesOwner(func: WasmFunction): boolean {
-    let ct = func.classType;
-    if (ct != null) {
-      if (holdsOwner(ct)) {
-        return true;
-      }
-      let ctArgs = ct.typeArguments;
-      if (ctArgs != null) {
-        for (let ta in ctArgs) {
-          if (holdsOwner(ta)) {
-            return true;
-          }
-        }
-      }
-    }
-    let fArgs = func.typeArguments;
-    if (fArgs != null) {
-      for (let ta in fArgs) {
-        if (holdsOwner(ta)) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
   /**
    * Attempts to lower `func` via pre-reachability Open ZIR and specialize it
    * to a concrete `IrBody`, returning null when `func` is outside the current
@@ -2011,10 +1974,8 @@ export final class ModuleGenerator {
   #tryOpenLower(wasm: WasmModule, func: WasmFunction): IrBody | null {
     if (func.isImport || func.intrinsic != null ||
         func.explosion != null ||
-        this.#funcInvolvesOwner(func) ||
         func.isClauseOnly || func.isClassInvariant ||
         func.isGeneratorRamp || func.isAsyncRamp ||
-        func.moduleAccessorDecl != null ||
         func.interfaceTrampolineTarget != null ||
         func.importWrapperTarget != null ||
         func.closureForwarder != null ||
@@ -2028,15 +1989,42 @@ export final class ModuleGenerator {
         func.checksHostArguments || func.hostCheckedImport != null) {
       return null;
     }
+    let modAcc = func.moduleAccessorDecl;
+    if (modAcc != null) {
+      let key = `ma:${i32ToString((modAcc as Node).id as i32)}${if (func.isModuleAccessorSetter) ':s' else ':g'}`;
+      let openBody = this.#getOrBuildOpenBody(key, () => lowerModuleAccessorToOpenIr(
+        modAcc,
+        func.isModuleAccessorSetter,
+        func.name ?? '<module-accessor>',
+        func.model.sourcePath,
+        func.model,
+        true,
+      ));
+      if (openBody == null) {
+        return null;
+      }
+      return specializeOpenBody(openBody, wasm, func);
+    }
     let node = func.node;
+    let allowDeclaring = func.declaringType == null || func.declaringType === func.classType ||
+        ((func.declaringType as ClassType).isMixinIntermediate &&
+         (func.declaringType as ClassType).decoratorFieldName == null);
     if (func.isClosure) {
-      if (node is FunctionExpression && func.contextStruct != null &&
-          (func.declaringType == null || func.declaringType === func.classType)) {
+      if (node is FunctionExpression && func.contextStruct != null && allowDeclaring) {
         var openLex = func.classType;
         while (openLex != null && openLex.genericSource != null) {
           openLex = openLex.genericSource;
         }
-        let key = 'cl:' + i32ToString(node.id as i32);
+        let openDecl: ClassType | null = if (func.declaringType != null && func.declaringType !== func.classType) {
+          (func.declaringType as ClassType).canonical()
+        } else {
+          null
+        };
+        let key = if (openLex != null) {
+          `cl:${i32ToString(node.id as i32)}:${getClassKey(openLex) as String}`
+        } else {
+          'cl:' + i32ToString(node.id as i32)
+        };
         let openBody = this.#getOrBuildOpenBody(key, () => lowerClosureToOpenIr(
           node,
           openLex,
@@ -2044,8 +2032,9 @@ export final class ModuleGenerator {
           func.model.sourcePath,
           func.model,
           true,
+          openDecl,
         ));
-        if (openBody == null || this.#openBodyBlockedByGenDisposal(wasm, openBody)) {
+        if (openBody == null) {
           return null;
         }
         return specializeOpenBody(openBody, wasm, func);
@@ -2064,18 +2053,22 @@ export final class ModuleGenerator {
         func.model,
         true,
       ));
-      if (openBody == null || this.#openBodyBlockedByGenDisposal(wasm, openBody)) {
+      if (openBody == null) {
         return null;
       }
       return specializeOpenBody(openBody, wasm, func);
     }
     let ct = func.classType;
-    if (node is MethodDefinition && ct != null &&
-        (func.declaringType == null || func.declaringType === ct)) {
+    if (node is MethodDefinition && ct != null && allowDeclaring) {
       var openCt = ct;
       while (openCt.genericSource != null) {
         openCt = openCt.genericSource as ClassType;
       }
+      let openDecl: ClassType | null = if (func.declaringType != null && func.declaringType !== ct) {
+        (func.declaringType as ClassType).canonical()
+      } else {
+        null
+      };
       let methName = if (node.name is Identifier) (node.name as Identifier).name else '';
       let isCtor = node.isConstructor || methName == '<constructor>';
       if (isCtor) {
@@ -2088,7 +2081,7 @@ export final class ModuleGenerator {
           0
         };
         if (func.classDecl is ClassDeclaration) {
-          let key = `c:${i32ToString(node.id as i32)}:${i32ToString(ctorPhase)}`;
+          let key = `c:${i32ToString(node.id as i32)}:${i32ToString(ctorPhase)}:${getClassKey(openCt) as String}`;
           let openBody = this.#getOrBuildOpenBody(key, () => lowerConstructorToOpenIr(
             node,
             func.classDecl as ClassDeclaration,
@@ -2099,14 +2092,14 @@ export final class ModuleGenerator {
             func.model,
             true,
           ));
-          if (openBody == null || this.#openBodyBlockedByGenDisposal(wasm, openBody)) {
+          if (openBody == null) {
             return null;
           }
           return specializeOpenBody(openBody, wasm, func);
         }
         return null;
       }
-      let key = 'm:' + i32ToString(node.id as i32);
+      let key = `m:${i32ToString(node.id as i32)}:${getClassKey(openCt) as String}`;
       let openBody = this.#getOrBuildOpenBody(key, () => lowerMethodToOpenIr(
         node,
         openCt,
@@ -2114,19 +2107,24 @@ export final class ModuleGenerator {
         func.model.sourcePath,
         func.model,
         true,
+        openDecl,
       ));
-      if (openBody == null || this.#openBodyBlockedByGenDisposal(wasm, openBody)) {
+      if (openBody == null) {
         return null;
       }
       return specializeOpenBody(openBody, wasm, func);
     }
-    if ((node is AccessorDeclaration || node is SetterInfo) && ct != null &&
-        (func.declaringType == null || func.declaringType === ct)) {
+    if ((node is AccessorDeclaration || node is SetterInfo) && ct != null && allowDeclaring) {
       var openCt = ct;
       while (openCt.genericSource != null) {
         openCt = openCt.genericSource as ClassType;
       }
-      let key = `a:${i32ToString((node as Node).id as i32)}${if (func.isStatic) ':s' else ':i'}`;
+      let openDecl: ClassType | null = if (func.declaringType != null && func.declaringType !== ct) {
+        (func.declaringType as ClassType).canonical()
+      } else {
+        null
+      };
+      let key = `a:${i32ToString((node as Node).id as i32)}${if (func.isStatic) ':s' else ':i'}:${getClassKey(openCt) as String}`;
       let openBody = this.#getOrBuildOpenBody(key, () => lowerAccessorToOpenIr(
         node as Node,
         openCt,
@@ -2135,8 +2133,9 @@ export final class ModuleGenerator {
         func.model.sourcePath,
         func.model,
         true,
+        openDecl,
       ));
-      if (openBody == null || this.#openBodyBlockedByGenDisposal(wasm, openBody)) {
+      if (openBody == null) {
         return null;
       }
       return specializeOpenBody(openBody, wasm, func);

@@ -5729,98 +5729,7 @@ export final class FunctionLowerer {
    * slots a struct does not fill at their default.
    */
   #unboxTuples(value: i32, t: Type): MultiValues | null {
-    let resolvedTuples = new Array<TupleType>();
-    let resolved = unwrapAliases(t);
-    if (resolved is TupleType) {
-      resolvedTuples.push(resolved);
-    } else if (resolved is UnionType) {
-      for (let member in resolved.types) {
-        if (!(member is TupleType)) {
-          return null;
-        }
-        resolvedTuples.push(member);
-      }
-    } else {
-      return null;
-    }
-    let written = new Array<InlineTupleType>();
-    for (let tuple in resolvedTuples) {
-      if (tuple.row != null) {
-        return null;
-      }
-      written.push(new InlineTupleType(tuple.elementTypes));
-    }
-    // In the order of the layout's members, which is not the order the
-    // union was written in: member `m` of the layout is `tuples[m]`.
-    let tuples = new Array<TupleType>();
-    let inlineMembers = new Array<Type>();
-    for (let at in layoutMemberOrder(written)) {
-      tuples.push(resolvedTuples[at]);
-      inlineMembers.push(written[at]);
-    }
-    let layoutType = if (inlineMembers.length == 1) {
-      inlineMembers[0]
-    } else {
-      new UnionType(inlineMembers) as Type
-    };
-    let layoutOpt = inlineLayoutOf(this.wasm, layoutType);
-    if (layoutOpt == null) {
-      return null;
-    }
-    let layout = layoutOpt;
-    // Each distinct struct, with the members that have it.
-    let structs = new Array<WasmStruct>();
-    let structMembers = new Array<GrowableArray<i32>>();
-    for (var m = 0; m < tuples.length; m += 1) {
-      let st = this.#tupleStruct(tuples[m]);
-      var seen = -1;
-      for (var i = 0; i < structs.length; i += 1) {
-        if (structs[i] === st) {
-          seen = i;
-        }
-      }
-      if (seen >= 0) {
-        structMembers[seen].push(m);
-      } else {
-        structs.push(st);
-        structMembers.push(growable<i32>([m]));
-      }
-    }
-    let have = this.#valueType(value);
-    if (structs.length == 1 &&
-        isValSubtype(have, new ValTypeRef(structs[0]) as ValType)) {
-      return new MultiValues(
-          this.#tupleFieldsToSlots(value, structs[0], layout, structMembers[0]),
-          layout);
-    }
-    let join = this.b.newBlock();
-    let params = new Array<i32>();
-    for (let slotVt in layout.slots) {
-      params.push(this.b.blockParam(join, slotVt));
-    }
-    for (var i = 0; i < structs.length; i += 1) {
-      let structVt = new ValTypeRef(structs[i]) as ValType;
-      let isLast = i == structs.length - 1;
-      var next = -1;
-      if (!isLast) {
-        let test = this.b.emit(IrOp.ref_test, new ValTypeI32() as ValType,
-            value, this.b.internType(structVt));
-        let hit = this.b.newBlock();
-        next = this.b.newBlock();
-        this.b.brIf(test, hit, this.#noArgs(), next, this.#noArgs());
-        this.b.switchTo(hit);
-      }
-      // The last struct is the only one left, so its cast cannot fail.
-      let cast = this.b.emit(IrOp.ref_cast, structVt, value,
-          this.b.internType(structVt));
-      this.b.br(join,
-          this.#tupleFieldsToSlots(cast, structs[i], layout, structMembers[i]));
-      if (!isLast) {
-        this.b.switchTo(next);
-      }
-    }
-    this.b.switchTo(join);
-    return new MultiValues(params, layout);
+    return unboxTuples(this.#cx(), value, t);
   }
 
   /**
@@ -14833,6 +14742,15 @@ function hostOf(cx: LoweringContext) {
 
 /** Lower `e` as a value; a non-null `want` supplies the context type. */
 export function lowerExpr(cx: LoweringContext, e: Expression, want: ValType | null): i32 {
+  let pre = cx.preloweredExprs;
+  if (pre != null) {
+    if (let (true, val) = pre.get((e as Node).id as i32)) {
+      if (val >= 0 && want != null && !isValSubtype(cx.valueTypeOf(val), want)) {
+        return cx.conformToSlot(val, want, 'open intrinsic arg');
+      }
+      return val;
+    }
+  }
   return hostOf(cx).hostLowerExpr(e, want);
 }
 
@@ -14899,8 +14817,152 @@ export function throwStmt(cx: LoweringContext, thr: ThrowExpression): void {
  * A boxed tuple, or a union of them, read into the slots its inline form
  * occupies; null when `t` is not tuples. See `#unboxTuples`.
  */
+function defaultValueOfCtx(cx: LoweringContext, vt: ValType) {
+  if (vt is ValTypeI32) {
+    return cx.b.constI32(0, vt);
+  }
+  if (vt is ValTypeI64) {
+    return cx.b.constI64(0 as i64, vt);
+  }
+  if (vt is ValTypeF64) {
+    return cx.b.constF64(0.0, vt);
+  }
+  if (vt is ValTypeF32) {
+    return cx.b.constF32(0.0, vt);
+  }
+  if (vt is ValTypeV128) {
+    return cx.b.constV128Zero(vt);
+  }
+  if (isNullableAnyRef(vt) || vt is ValTypeExternRef) {
+    return cx.b.emit(IrOp.ref_null, vt, -1, -1);
+  }
+  return cx.failValue('placeholder type');
+}
+
+function tupleFieldsToSlotsCtx(cx: LoweringContext, value: i32, st: WasmStruct,
+    layout: InlineLayout, members: GrowableArray<i32>) {
+  let slots = new Array<i32>();
+  for (var s = 0; s < layout.slots.length; s += 1) {
+    slots.push(NO_VALUE);
+  }
+  for (let m in members) {
+    let n = layout.members[m].elementTypes.length;
+    for (var k = 0; k < n; k += 1) {
+      let slot = layout.slotOf(m, k);
+      let fieldName = i32ToString(k);
+      if (slot < 0 || slots[slot] != NO_VALUE ||
+          layout.slots[slot] is ValTypeNullRef ||
+          st.fieldIndexByName(fieldName) < 0) {
+        continue;
+      }
+      let fieldRef = cx.b.addRef(new IrRefField(st, fieldName));
+      let field = cx.b.emit(IrOp.struct_get,
+          cx.fieldValType(st, fieldName), value, fieldRef);
+      slots[slot] = cx.conformToSlot(field, layout.slots[slot],
+          'unboxing a tuple');
+    }
+  }
+  for (var s = 0; s < slots.length; s += 1) {
+    if (slots[s] == NO_VALUE) {
+      slots[s] = defaultValueOfCtx(cx, layout.slots[s]);
+    }
+  }
+  return slots;
+}
+
 export function unboxTuples(cx: LoweringContext, value: i32, t: Type): MultiValues | null {
-  return hostOf(cx).hostUnboxTuples(value, t);
+  let resolvedTuples = new Array<TupleType>();
+  let resolved = unwrapAliases(t);
+  if (resolved is TupleType) {
+    resolvedTuples.push(resolved);
+  } else if (resolved is UnionType) {
+    for (let member in resolved.types) {
+      if (!(member is TupleType)) {
+        return null;
+      }
+      resolvedTuples.push(member);
+    }
+  } else {
+    return null;
+  }
+  let written = new Array<InlineTupleType>();
+  for (let tuple in resolvedTuples) {
+    if (tuple.row != null) {
+      return null;
+    }
+    written.push(new InlineTupleType(tuple.elementTypes));
+  }
+  let tuples = new Array<TupleType>();
+  let inlineMembers = new Array<Type>();
+  for (let at in layoutMemberOrder(written)) {
+    tuples.push(resolvedTuples[at]);
+    inlineMembers.push(written[at]);
+  }
+  let layoutType = if (inlineMembers.length == 1) {
+    inlineMembers[0]
+  } else {
+    new UnionType(inlineMembers) as Type
+  };
+  let layoutOpt = inlineLayoutOf(cx.wasm, layoutType);
+  if (layoutOpt == null) {
+    return null;
+  }
+  let layout = layoutOpt;
+  let structs = new Array<WasmStruct>();
+  let structMembers = new Array<GrowableArray<i32>>();
+  for (var m = 0; m < tuples.length; m += 1) {
+    let elemVts = new Array<ValType>();
+    for (let el in tuples[m].elementTypes) {
+      elemVts.push(typeToValTypeWithSub(cx.wasm, el, cx.func));
+    }
+    let st = cx.wasm.getTupleStruct(tuples[m], elemVts);
+    var seen = -1;
+    for (var i = 0; i < structs.length; i += 1) {
+      if (structs[i] === st) {
+        seen = i;
+      }
+    }
+    if (seen >= 0) {
+      structMembers[seen].push(m);
+    } else {
+      structs.push(st);
+      structMembers.push(growable<i32>([m]));
+    }
+  }
+  let have = cx.valueTypeOf(value);
+  if (structs.length == 1 &&
+      isValSubtype(have, new ValTypeRef(structs[0]) as ValType)) {
+    return new MultiValues(
+        tupleFieldsToSlotsCtx(cx, value, structs[0], layout, structMembers[0]),
+        layout);
+  }
+  let join = cx.b.newBlock();
+  let params = new Array<i32>();
+  for (let slotVt in layout.slots) {
+    params.push(cx.b.blockParam(join, slotVt));
+  }
+  for (var i = 0; i < structs.length; i += 1) {
+    let structVt = new ValTypeRef(structs[i]) as ValType;
+    let isLast = i == structs.length - 1;
+    var next = -1;
+    if (!isLast) {
+      let test = cx.b.emit(IrOp.ref_test, new ValTypeI32() as ValType,
+          value, cx.b.internType(structVt));
+      let hit = cx.b.newBlock();
+      next = cx.b.newBlock();
+      cx.b.brIf(test, hit, noValues(), next, noValues());
+      cx.b.switchTo(hit);
+    }
+    let cast = cx.b.emit(IrOp.ref_cast, structVt, value,
+        cx.b.internType(structVt));
+    cx.b.br(join,
+        tupleFieldsToSlotsCtx(cx, cast, structs[i], layout, structMembers[i]));
+    if (!isLast) {
+      cx.b.switchTo(next);
+    }
+  }
+  cx.b.switchTo(join);
+  return new MultiValues(params, layout);
 }
 
 /** Whether `value` is a tuple of type `tt`, which starts with a literal. */

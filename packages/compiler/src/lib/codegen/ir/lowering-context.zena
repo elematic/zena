@@ -77,8 +77,8 @@ export final class StandInAbandon extends Error {
   node: Node | null;
   /** What the body does, as a phrase that follows "the body". */
   reason: String;
-  new(node: Node | null, reason: String)
-      : node = node, reason = reason, super('stand-in abandoned: ' + reason);
+  new(this.node, this.reason)
+      : super('stand-in abandoned: ' + reason);
 }
 
 /**
@@ -259,6 +259,8 @@ export final class LoweringContext {
   // instance). SSA construction is the structured-AST form: `env`
   // maps each variable symbol to its current value.
   var env = new Map<SymbolId, i32>();
+  /** Pre-lowered expression values injected by Open ZIR specialization when delegating to `intrinsics.zena`. */
+  var preloweredExprs: HashMap<i32, i32> | null = null;
   /**
    * While a host constructor lowers a field decorator's initializers:
    * the application (the intermediate class) they belong to, which is
@@ -1110,7 +1112,7 @@ export final class LoweringContext {
     let zero = this.b.constI32(0, i32vt);
     this.#typeTestFatPointer(value, it, merge, oneValue(one), false);
     if (this.wasm.typeTestChained.has(getInterfaceKey(it))) {
-      this.#typeTestChain(value, it, (inst: i32, c: TypeTestCandidate): void => {
+      this.#typeTestChain(value, it, (inst, c) => {
         this.b.br(merge, oneValue(one));
       });
       this.b.br(merge, oneValue(zero));
@@ -1158,7 +1160,7 @@ export final class LoweringContext {
     let fatTested = this.#typeTestFatPointer(value, it, merge, noValues(), true);
     if (this.wasm.typeTestChained.has(iKey)) {
       let fatStruct = fat;
-      let tested = this.#typeTestChain(value, it, (inst: i32, c: TypeTestCandidate): void => {
+      let tested = this.#typeTestChain(value, it, (inst, c) => {
         let classVt = new ValTypeRef(c.structType) as ValType;
         let cast = this.b.emit(IrOp.ref_cast, classVt, inst, this.b.internType(classVt));
         let packed = this.b.emit(IrOp.iface_pack, new ValTypeRef(fatStruct) as ValType,

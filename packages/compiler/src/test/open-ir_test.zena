@@ -9,7 +9,7 @@ import { suite, test } from 'zena:test';
 import { equal, isTrue } from 'zena:assert';
 import {
   AccessorDeclaration, ClassDeclaration, FunctionDeclaration, FunctionExpression,
-  MethodDefinition, Node, SetterInfo, VariableDeclaration,
+  MethodDefinition, ModuleAccessorDeclaration, Node, SetterInfo, VariableDeclaration,
 } from '../lib/ast.zena';
 import { walkEnter } from '../lib/visitor.zena';
 import { checkCompilation } from '../lib/compiler.zena';
@@ -20,6 +20,7 @@ import {
   lowerAccessorToOpenIrResult, lowerClosureToOpenIrResult,
   lowerConstructorToOpenIrResult, lowerFunctionToOpenIr,
   lowerFunctionToOpenIrResult, lowerMethodToOpenIrResult,
+  lowerModuleAccessorToOpenIrResult,
 } from '../lib/codegen/ir/open-lower.zena';
 import { CompilationUnit, Program } from '../lib/program.zena';
 import { ClassType, TypeInterner } from '../lib/types.zena';
@@ -287,16 +288,18 @@ export function safeCall(flag: boolean, err: Error): i32 {
 `, 3, true);
   });
 
-  test('bails cleanly to null on unsupported constructs like generators', async () => {
+  test('bails cleanly to null on unsupported constructs like async generators', async () => {
     let (prog, _) = await checkedProgram(`
-export gen function count(): Iterator<i32> {
+import { AsyncIterator } from 'zena:async';
+
+export async gen function count(): AsyncIterator<i32> {
   yield 1;
 }
 `, true);
     let entry = prog.entryPoint as CompilationUnit;
-    let decl = entry.ast.body[0] as FunctionDeclaration;
+    let decl = entry.ast.body[1] as FunctionDeclaration;
     let body = lowerFunctionToOpenIr(decl.func, 'count', entry.ast.path, entry.model, true);
-    isTrue(body == null, 'generator function bails cleanly when unsupported');
+    isTrue(body == null, 'async generator function bails cleanly when unsupported');
   });
 
   test('lowers classes, new, named constructors, fields, static members, and instance methods', async () => {
@@ -1166,5 +1169,236 @@ export function runGenerics(): i32 {
         `expected >= 12 specialized open functions, got ${openWatGen.openLoweredCount}`);
     isTrue(openWatGen.openBodyLowerCount < openWatGen.openLoweredCount,
         `expected shared generic OpenBody caching (${openWatGen.openBodyLowerCount} < ${openWatGen.openLoweredCount})`);
+  });
+
+  test('lowers try/finally, adaptations, union calls, template literal checks, operator ==, and module accessors', async () => {
+    let source = `
+var counterStore: i32 = 0;
+
+counter: i32 {
+  get { return counterStore; }
+  set(v) { counterStore = v; }
+}
+
+class Tag {
+  id: i32;
+  new(this.id);
+  operator ==(other: Tag): boolean {
+    return this.id == other.id;
+  }
+}
+
+type Path = \`/\${String}\`;
+
+function takeBase(r: {x: i32}): i32 {
+  return r.x;
+}
+
+function callUnion(f: ((a: i32) => i32) | ((a: i32, b: i32) => i32)): i32 {
+  return f(4, 5);
+}
+
+export function runAdaptAndFinally(s: String, flag: boolean): i32 {
+  var acc = 0;
+  try {
+    counter = 3;
+    let wide = {x: counter, y: 9};
+    acc += takeBase(wide);
+    let {x, ...rest} = wide;
+    acc += x + rest.y;
+    let cb: ((a: i32) => i32) | ((a: i32, b: i32) => i32) =
+        if (flag) ((a: i32): i32 => a + 1) else ((a: i32, b: i32): i32 => a + b);
+    acc += callUnion(cb);
+    if (s is Path) {
+      let p = s as Path;
+      acc += p.length;
+    }
+    if (new Tag(1) == new Tag(1)) {
+      acc += 10;
+    }
+  } finally {
+    acc += 1;
+  }
+  return acc;
+}
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let entry = prog.entryPoint as CompilationUnit;
+    let modAcc = entry.ast.body[1] as ModuleAccessorDeclaration;
+    let gRes = lowerModuleAccessorToOpenIrResult(modAcc, false, 'get#counter', entry.ast.path, entry.model, true);
+    if (gRes.body == null) {
+      throw new Error(`open-lower bailed on module getter: ${gRes.reason}`);
+    }
+    verifyOpenIr(gRes.body);
+    let sRes = lowerModuleAccessorToOpenIrResult(modAcc, true, 'set#counter', entry.ast.path, entry.model, true);
+    if (sRes.body == null) {
+      throw new Error(`open-lower bailed on module setter: ${sRes.reason}`);
+    }
+    verifyOpenIr(sRes.body);
+
+    let dumps = lowerAllEntryFunctionsToOpen(prog);
+    equal(dumps.length, 3);
+    isTrue(dumps[1].contains('call_union('));
+    isTrue(dumps[2].contains('adapt.record('));
+    isTrue(dumps[2].contains('template.is'));
+    isTrue(dumps[2].contains('tag#exception'));
+
+    await compileWithOpenLower(source, 3, true);
+  });
+
+  test('lowers class invariants, inherited contracts, abstract/extension classes, and shared mixins', async () => {
+    let source = `
+interface Scorer {
+  score(n: i32): i32
+    requires (n >= 0)
+    ensures (result >= n);
+}
+
+abstract class Base implements Scorer {
+  final base: i32;
+  invariant (this.base >= 0);
+  new(this.base);
+  abstract extra(): i32;
+  score(n: i32): i32 {
+    return this.base + n + this.extra();
+  }
+}
+
+mixin Counter {
+  var #count: i32 = 0;
+  #step(): i32 {
+    this.#count += 1;
+    return this.#count;
+  }
+  bump(): i32 {
+    return this.#step();
+  }
+}
+
+class HostA extends Base with Counter {
+  var #balance: i32 = 0;
+  invariant (this.#balance >= 0);
+  new(base: i32) : super(base);
+  extra(): i32 { return this.bump(); }
+  deposit(d: i32): i32 {
+    this.#balance += d;
+    return this.#balance;
+  }
+}
+
+class HostB extends Base with Counter {
+  var #count: i32 = 100;
+  new(base: i32) : super(base);
+  extra(): i32 { return this.bump() + this.#count; }
+}
+
+extension class IntWrap on i32 {
+  doubled(): i32 { return (this as i32) * 2; }
+}
+
+export function runClasses(n: i32): i32 {
+  let a = new HostA(1);
+  let b = new HostB(2);
+  let w = n as IntWrap;
+  return a.score(n) + a.deposit(5) + b.score(n) + w.doubled();
+}
+`;
+    let (prog, interner) = await checkedProgram(source, true);
+    let dumps = lowerAllEntryFunctionsToOpen(prog);
+    equal(dumps.length, 1);
+
+    let openWatGen = new WatGenerator('core', false, 1);
+    openWatGen.interner = interner;
+    openWatGen.useOpenLower = true;
+    let wat = openWatGen.generate(prog);
+    isTrue(wat.length > 0);
+    isTrue(openWatGen.openLoweredCount >= 10,
+        `expected >= 10 open-lowered class/mixin/extension functions, got ${openWatGen.openLoweredCount}`);
+  });
+
+  test('lowers Own<T>, scoped parameters, using, and resource disposal', async () => {
+    let source = `
+import { Own, Borrow, Disposable } from 'zena:core';
+
+var disposed: i32 = 0;
+
+resource class Handle {
+  id: i32;
+  new(this.id);
+  [Disposable.dispose](this: Own<this>): void {
+    disposed += this.id;
+  }
+}
+
+function peek(h: Borrow<Handle>): i32 {
+  return h.id;
+}
+
+function consume(h: Own<Handle>): i32 {
+  return h.id;
+}
+
+export function runOwnership(n: i32): i32 {
+  var total = 0;
+  {
+    using a = new Handle(n);
+    total += peek(a);
+  }
+  let b = new Handle(n + 1);
+  total += consume(b);
+  return total + disposed;
+}
+`;
+    let (prog, interner) = await checkedProgram(source, true);
+    let dumps = lowerAllEntryFunctionsToOpen(prog);
+    equal(dumps.length, 3);
+    isTrue(dumps[1].contains('drop('));
+    isTrue(dumps[2].contains('drop.using('));
+
+    let openWatGen = new WatGenerator('core', false, 1);
+    openWatGen.interner = interner;
+    openWatGen.useOpenLower = true;
+    openWatGen.generate(prog);
+    isTrue(openWatGen.openLoweredCount >= 4,
+        `expected >= 4 open-lowered ownership functions, got ${openWatGen.openLoweredCount}`);
+  });
+
+  test('lowers presplit generators, generator disposal, and presplit async functions', async () => {
+    let source = `
+let countUp = gen (n: i32): Iterator<i32> => {
+  for (var i = 0; i < n; i += 1) {
+    yield i;
+  }
+};
+
+let computeAsync = async (x: i32): Future<i32> => {
+  var acc = 0;
+  for (let v in countUp(x)) {
+    acc += v;
+    if (v == 2) {
+      break;
+    }
+  }
+  shielded {
+    acc += 1;
+  }
+  return acc;
+};
+
+let chainAsync = async (x: i32): Future<i32> => {
+  let first = await computeAsync(x);
+  return first + 10;
+};
+
+export let runGenAndAsync = async (): Future<i32> => {
+  tail return chainAsync(5);
+};
+`;
+    let (prog, interner) = await checkedProgram(source, true);
+    let openBinGen = new BinaryGenerator('core', false, false, 1);
+    openBinGen.interner = interner;
+    openBinGen.useOpenLower = true;
+    let bytes = openBinGen.generate(prog).toByteArray();
+    isTrue(bytes.length > 0);
   });
 });
