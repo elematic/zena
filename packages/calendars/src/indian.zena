@@ -1,0 +1,127 @@
+/** Indian National (Saka) calendar (`'indian'`). */
+
+import { div } from 'zena:math';
+import {
+  Calendar, CalendarDateInput, CalendarFields, Date, DateUnit, Duration,
+  Overflow, TimeError, isoMonthCode,
+} from 'zena:time';
+import {
+  addCalendarDuration, constrainDay, dateFromRd, diffCalendarDates,
+  rdFromDate, rdFromIso, resolveOrdinalMonth,
+} from './common.zena';
+
+function isGregorianLeapYear(isoYear: i32) {
+  return (isoYear % 4 == 0 && isoYear % 100 != 0) || isoYear % 400 == 0;
+}
+
+function isIndianLeapYear(sakaYear: i32) {
+  return isGregorianLeapYear(sakaYear + 78);
+}
+
+function indianDaysInMonth(sakaYear: i32, month: i32): i32 {
+  if (month == 1) return if (isIndianLeapYear(sakaYear)) 31 else 30;
+  if (month <= 6) return 31;
+  return 30;
+}
+
+function indianNewYearRd(sakaYear: i32) {
+  let isoYear = sakaYear + 78;
+  let day = if (isGregorianLeapYear(isoYear)) 21 else 22;
+  return rdFromIso(isoYear, 3, day);
+}
+
+function indianToRd(sakaYear: i32, month: i32, day: i32) {
+  let start = indianNewYearRd(sakaYear);
+  let m1Days = if (isIndianLeapYear(sakaYear)) 31 else 30;
+  let offset = if (month == 1) {
+    day - 1
+  } else if (month <= 6) {
+    m1Days + (month - 2) * 31 + (day - 1)
+  } else {
+    m1Days + 5 * 31 + (month - 7) * 30 + (day - 1)
+  };
+  return start + (offset as i64);
+}
+
+function indianMonthsInYear(year: i32): i32 {
+  return 12;
+}
+
+/**
+ * The Indian National (Saka) calendar (`'indian'`).
+ *
+ * Month 1 (Chaitra) begins on March 22 (March 21 in Gregorian leap years) of
+ * `sakaYear + 78`. Month 1 has 30 days (31 in leap years), months 2–6 have
+ * 31 days, and months 7–12 have 30 days.
+ */
+export final class IndianCalendar implements Calendar {
+  static INSTANCE: IndianCalendar = new IndianCalendar();
+
+  id: String { get { return 'indian'; } }
+
+  fieldsFromIso(iso: Date): CalendarFields {
+    let rd = rdFromDate(iso);
+    let isoYear = iso.year as i32;
+    var sakaYear = isoYear - 78;
+    var start = indianNewYearRd(sakaYear);
+    if (rd < start) {
+      sakaYear -= 1;
+      start = indianNewYearRd(sakaYear);
+    }
+    let doy = (rd - start) as i32; // 0-based
+    let leap = isIndianLeapYear(sakaYear);
+    let m1Days = if (leap) 31 else 30;
+    var month = 1;
+    var day = 1;
+    if (doy < m1Days) {
+      month = 1;
+      day = doy + 1;
+    } else if (doy < m1Days + 5 * 31) {
+      let rem = doy - m1Days;
+      month = 2 + div(rem, 31);
+      day = (rem % 31) + 1;
+    } else {
+      let rem = doy - m1Days - 5 * 31;
+      month = 7 + div(rem, 30);
+      day = (rem % 30) + 1;
+    }
+    return {
+      era: 'shaka',
+      eraYear: sakaYear,
+      year: sakaYear,
+      month,
+      monthCode: isoMonthCode(month),
+      day,
+      daysInMonth: indianDaysInMonth(sakaYear, month),
+      daysInYear: if (leap) 366 else 365,
+      monthsInYear: 12,
+      inLeapYear: leap,
+    };
+  }
+
+  isoFromFields(fields: CalendarDateInput, overflow: Overflow): Date {
+    var year = 0;
+    if (let { year as y } = fields) {
+      year = y;
+    } else if (let { era, eraYear } = fields) {
+      if (era == 'shaka') {
+        year = eraYear;
+      } else {
+        throw new TimeError(`Unknown Indian era: ${era}`);
+      }
+    } else {
+      throw new TimeError('IndianCalendar requires year or (era, eraYear)');
+    }
+    let m = resolveOrdinalMonth(fields, 12, overflow);
+    let d = constrainDay(fields.day, indianDaysInMonth(year, m), overflow);
+    return dateFromRd(indianToRd(year, m, d));
+  }
+
+  dateAdd(iso: Date, duration: Duration, overflow: Overflow): Date {
+    return addCalendarDuration(this, iso, duration, overflow, indianMonthsInYear);
+  }
+
+  dateUntil(a: Date, b: Date, largestUnit: DateUnit): Duration {
+    return diffCalendarDates(this, a, b, largestUnit, indianMonthsInYear);
+  }
+}

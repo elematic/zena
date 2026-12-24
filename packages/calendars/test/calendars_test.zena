@@ -1,0 +1,206 @@
+import { suite, test, TestContext } from 'zena:test';
+import { equal, throws } from 'zena:assert';
+import { Calendar, CalendarDate, Date, DateUnit, Duration, Overflow } from 'zena:time';
+import { calendar } from 'zena-lang:calendars';
+import { CopticCalendar } from 'zena-lang:calendars/coptic';
+import { EthioaaCalendar, EthiopicCalendar } from 'zena-lang:calendars/ethiopic';
+import { HebrewCalendar } from 'zena-lang:calendars/hebrew';
+import { IndianCalendar } from 'zena-lang:calendars/indian';
+import { IslamicCivilCalendar, IslamicTblaCalendar } from 'zena-lang:calendars/islamic';
+import { PersianCalendar } from 'zena-lang:calendars/persian';
+import { RocCalendar } from 'zena-lang:calendars/roc';
+
+export let tests = suite('zena-lang:calendars', () => {
+  test('RocCalendar matches Temporal reference dates and eras', (t: TestContext) => {
+    let d = CalendarDate.fromIso(new Date(2024, 2, 29), RocCalendar.INSTANCE);
+    equal(d.era, 'roc');
+    equal(d.eraYear, 113);
+    equal(d.year, 113);
+    equal(d.month, 2);
+    equal(d.monthCode, 'M02');
+    equal(d.day, 29);
+    equal(d.inLeapYear, true);
+
+    // Pre-1912 uses broc era.
+    let pre = CalendarDate.fromIso(new Date(1911, 10, 10), RocCalendar.INSTANCE);
+    equal(pre.era, 'broc');
+    equal(pre.eraYear, 1);
+    equal(pre.year, 0);
+
+    let rt = CalendarDate.fromFields({ era: 'roc', eraYear: 115, month: 12, day: 24 }, RocCalendar.INSTANCE);
+    equal(rt.isoDate.toString(), '2026-12-24');
+  });
+
+  test('HebrewCalendar matches Temporal reference dates including leap month M05L', (t: TestContext) => {
+    // 2024-02-29 -> 5784-M05L-20 (Adar I, leap year, 383 days)
+    let adar1 = CalendarDate.fromIso(new Date(2024, 2, 29), HebrewCalendar.INSTANCE);
+    equal(adar1.era, 'am');
+    equal(adar1.year, 5784);
+    equal(adar1.month, 6);
+    equal(adar1.monthCode, 'M05L');
+    equal(adar1.day, 20);
+    equal(adar1.daysInMonth, 30);
+    equal(adar1.daysInYear, 383);
+    equal(adar1.monthsInYear, 13);
+    equal(adar1.inLeapYear, true);
+
+    // 2024-03-21 -> 5784-M06-11 (Adar II, month 7)
+    let adar2 = CalendarDate.fromIso(new Date(2024, 3, 21), HebrewCalendar.INSTANCE);
+    equal(adar2.month, 7);
+    equal(adar2.monthCode, 'M06');
+    equal(adar2.day, 11);
+    equal(adar2.daysInMonth, 29);
+
+    // 2026-09-12 -> Rosh Hashanah 5787 (leap year, 385 days)
+    let rh = CalendarDate.fromIso(new Date(2026, 9, 12), HebrewCalendar.INSTANCE);
+    equal(rh.year, 5787);
+    equal(rh.month, 1);
+    equal(rh.monthCode, 'M01');
+    equal(rh.day, 1);
+    equal(rh.daysInYear, 385);
+    equal(rh.monthsInYear, 13);
+
+    // 1970-01-01 -> 5730-M04-23
+    let epoch = CalendarDate.fromIso(new Date(1970, 1, 1), HebrewCalendar.INSTANCE);
+    equal(epoch.year, 5730);
+    equal(epoch.month, 4);
+    equal(epoch.day, 23);
+
+    // Round-trip via monthCode M05L.
+    let rt = CalendarDate.fromFields({ year: 5784, monthCode: 'M05L', day: 20 }, HebrewCalendar.INSTANCE);
+    equal(rt.isoDate.toString(), '2024-02-29');
+
+    // M05L in common year 5786 rejects with Overflow.Reject.
+    throws(() => {
+      CalendarDate.fromFields(
+        { year: 5786, monthCode: 'M05L', day: 1 },
+        HebrewCalendar.INSTANCE,
+        { overflow: Overflow.Reject }
+      );
+    });
+  });
+
+  test('IslamicCivilCalendar and IslamicTblaCalendar match Temporal reference dates', (t: TestContext) => {
+    let civil = CalendarDate.fromIso(new Date(2024, 2, 29), IslamicCivilCalendar.INSTANCE);
+    equal(civil.era, 'ah');
+    equal(civil.year, 1445);
+    equal(civil.month, 8);
+    equal(civil.day, 19);
+    equal(civil.daysInYear, 355);
+    equal(civil.inLeapYear, true);
+
+    let civil26 = CalendarDate.fromIso(new Date(2026, 12, 24), IslamicCivilCalendar.INSTANCE);
+    equal(civil26.year, 1448);
+    equal(civil26.month, 7);
+    equal(civil26.day, 14);
+    equal(civil26.daysInYear, 354);
+    equal(civil26.inLeapYear, false);
+
+    let tbla = CalendarDate.fromIso(new Date(2026, 12, 24), IslamicTblaCalendar.INSTANCE);
+    equal(tbla.year, 1448);
+    equal(tbla.month, 7);
+    equal(tbla.day, 15);
+
+    let rt = CalendarDate.fromFields({ era: 'ah', eraYear: 1445, month: 9, day: 11 }, IslamicCivilCalendar.INSTANCE);
+    equal(rt.isoDate.toString(), '2024-03-21');
+  });
+
+  test('PersianCalendar matches Temporal 33-year cycle reference dates', (t: TestContext) => {
+    let p1 = CalendarDate.fromIso(new Date(2024, 2, 29), PersianCalendar.INSTANCE);
+    equal(p1.era, 'ap');
+    equal(p1.year, 1402);
+    equal(p1.month, 12);
+    equal(p1.day, 10);
+    equal(p1.daysInMonth, 29);
+    equal(p1.inLeapYear, false);
+
+    let p2 = CalendarDate.fromIso(new Date(2024, 3, 21), PersianCalendar.INSTANCE);
+    equal(p2.year, 1403);
+    equal(p2.month, 1);
+    equal(p2.day, 2);
+    equal(p2.daysInYear, 366);
+    equal(p2.inLeapYear, true);
+
+    let p3 = CalendarDate.fromIso(new Date(2026, 12, 24), PersianCalendar.INSTANCE);
+    equal(p3.year, 1405);
+    equal(p3.month, 10);
+    equal(p3.day, 3);
+
+    let rt = CalendarDate.fromFields({ year: 1348, month: 10, day: 11 }, PersianCalendar.INSTANCE);
+    equal(rt.isoDate.toString(), '1970-01-01');
+  });
+
+  test('CopticCalendar, EthiopicCalendar, and EthioaaCalendar match Temporal reference dates', (t: TestContext) => {
+    let cop = CalendarDate.fromIso(new Date(2026, 9, 12), CopticCalendar.INSTANCE);
+    equal(cop.era, 'am');
+    equal(cop.year, 1743);
+    equal(cop.month, 1);
+    equal(cop.day, 2);
+    equal(cop.daysInYear, 366);
+    equal(cop.monthsInYear, 13);
+    equal(cop.inLeapYear, true);
+
+    let eth = CalendarDate.fromIso(new Date(2026, 12, 24), EthiopicCalendar.INSTANCE);
+    equal(eth.era, 'am');
+    equal(eth.year, 2019);
+    equal(eth.month, 4);
+    equal(eth.day, 15);
+    equal(eth.inLeapYear, true);
+
+    let aa = CalendarDate.fromIso(new Date(2026, 12, 24), EthioaaCalendar.INSTANCE);
+    equal(aa.era, 'aa');
+    equal(aa.year, 7519);
+    equal(aa.month, 4);
+    equal(aa.day, 15);
+
+    // 13th epagomenal month round-trip.
+    let epag = CalendarDate.fromFields({ year: 1743, monthCode: 'M13', day: 6 }, CopticCalendar.INSTANCE);
+    equal(epag.month, 13);
+    equal(epag.day, 6);
+  });
+
+  test('IndianCalendar matches Temporal reference dates', (t: TestContext) => {
+    let newYear = CalendarDate.fromIso(new Date(2024, 3, 21), IndianCalendar.INSTANCE);
+    equal(newYear.era, 'shaka');
+    equal(newYear.year, 1946);
+    equal(newYear.month, 1);
+    equal(newYear.day, 1);
+    equal(newYear.daysInMonth, 31);
+    equal(newYear.daysInYear, 366);
+    equal(newYear.inLeapYear, true);
+
+    let d26 = CalendarDate.fromIso(new Date(2026, 12, 24), IndianCalendar.INSTANCE);
+    equal(d26.year, 1948);
+    equal(d26.month, 10);
+    equal(d26.day, 3);
+
+    let rt = CalendarDate.fromFields({ era: 'shaka', eraYear: 1891, month: 10, day: 11 }, IndianCalendar.INSTANCE);
+    equal(rt.isoDate.toString(), '1970-01-01');
+  });
+
+  test('calendar arithmetic (add/subtract/until) and dynamic lookup', (t: TestContext) => {
+    let pStart = CalendarDate.fromFields({ year: 1403, month: 1, day: 31 }, PersianCalendar.INSTANCE);
+    let pPlus6 = pStart.add(Duration { months: 6 });
+    // Month 7 has 30 days, so day 31 constrains to 30.
+    equal(pPlus6.month, 7);
+    equal(pPlus6.day, 30);
+
+    let pPlusYear = pStart.add(Duration { years: 1 });
+    equal(pPlusYear.year, 1404);
+    equal(pPlusYear.month, 1);
+    equal(pPlusYear.day, 31);
+
+    let diff = pStart.until(pPlusYear, { largestUnit: DateUnit.Year });
+    equal(diff.years, 1);
+    equal(diff.months, 0);
+    equal(diff.days, 0);
+
+    // Dynamic calendar(id) resolves all bundled calendars + stdlib calendars + aliases.
+    equal((calendar('hebrew') as Calendar).id, 'hebrew');
+    equal((calendar('persian') as Calendar).id, 'persian');
+    equal((calendar('islamicc') as Calendar).id, 'islamic-civil');
+    equal((calendar('ethiopic-amete-alem') as Calendar).id, 'ethioaa');
+    equal((calendar('gregory') as Calendar).id, 'gregory');
+    equal(calendar('unknown-cal'), null);
+  });
+});

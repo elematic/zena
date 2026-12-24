@@ -1,0 +1,94 @@
+/** Coptic calendar (`'coptic'`). */
+
+import { div } from 'zena:math';
+import {
+  Calendar, CalendarDateInput, CalendarFields, Date, DateUnit, Duration,
+  Overflow, TimeError,
+} from 'zena:time';
+import {
+  addCalendarDuration, constrainDay, dateFromRd, diffCalendarDates,
+  floorDiv, floorMod, formatMonthCode, rdFromDate, resolveOrdinalMonth,
+} from './common.zena';
+
+/** RD of Coptic epoch 0001-01-01 (August 29, 284 CE Julian). */
+let COPTIC_EPOCH_RD = 103605 as i64;
+
+function isCopticLeapYear(year: i32) {
+  return floorMod(year as i64, 4 as i64) == (3 as i64);
+}
+
+function copticDaysInMonth(year: i32, month: i32): i32 {
+  if (month <= 12) return 30;
+  return if (isCopticLeapYear(year)) 6 else 5;
+}
+
+function copticToRd(year: i32, month: i32, day: i32) {
+  let y = year as i64;
+  return COPTIC_EPOCH_RD - (1 as i64)
+    + (365 as i64) * (y - (1 as i64))
+    + floorDiv(y, 4 as i64)
+    + (30 as i64) * ((month - 1) as i64)
+    + (day as i64);
+}
+
+function copticMonthsInYear(year: i32): i32 {
+  return 13;
+}
+
+/**
+ * The Coptic calendar (`'coptic'`).
+ *
+ * Twelve 30-day months (`M01`–`M12`) followed by a 5- or 6-day epagomenal
+ * month (`M13`). Leap years occur when `year mod 4 == 3`.
+ */
+export final class CopticCalendar implements Calendar {
+  static INSTANCE: CopticCalendar = new CopticCalendar();
+
+  id: String { get { return 'coptic'; } }
+
+  fieldsFromIso(iso: Date): CalendarFields {
+    let rd = rdFromDate(iso);
+    let year = (floorDiv((4 as i64) * (rd - COPTIC_EPOCH_RD) + (1463 as i64), 1461 as i64)) as i32;
+    let month = (div(rd - copticToRd(year, 1, 1), 30 as i64) + (1 as i64)) as i32;
+    let day = (rd + (1 as i64) - copticToRd(year, month, 1)) as i32;
+    let leap = isCopticLeapYear(year);
+    return {
+      era: 'am',
+      eraYear: year,
+      year,
+      month,
+      monthCode: formatMonthCode(month),
+      day,
+      daysInMonth: copticDaysInMonth(year, month),
+      daysInYear: if (leap) 366 else 365,
+      monthsInYear: 13,
+      inLeapYear: leap,
+    };
+  }
+
+  isoFromFields(fields: CalendarDateInput, overflow: Overflow): Date {
+    var year = 0;
+    if (let { year as y } = fields) {
+      year = y;
+    } else if (let { era, eraYear } = fields) {
+      if (era == 'am') {
+        year = eraYear;
+      } else {
+        throw new TimeError(`Unknown Coptic era: ${era}`);
+      }
+    } else {
+      throw new TimeError('CopticCalendar requires year or (era, eraYear)');
+    }
+    let m = resolveOrdinalMonth(fields, 13, overflow);
+    let d = constrainDay(fields.day, copticDaysInMonth(year, m), overflow);
+    return dateFromRd(copticToRd(year, m, d));
+  }
+
+  dateAdd(iso: Date, duration: Duration, overflow: Overflow): Date {
+    return addCalendarDuration(this, iso, duration, overflow, copticMonthsInYear);
+  }
+
+  dateUntil(a: Date, b: Date, largestUnit: DateUnit): Duration {
+    return diffCalendarDates(this, a, b, largestUnit, copticMonthsInYear);
+  }
+}

@@ -1,0 +1,152 @@
+/** Ethiopic (`'ethiopic'`) and Ethiopic Amete Alem (`'ethioaa'`) calendars. */
+
+import { div } from 'zena:math';
+import {
+  Calendar, CalendarDateInput, CalendarFields, Date, DateUnit, Duration,
+  Overflow, TimeError,
+} from 'zena:time';
+import {
+  addCalendarDuration, constrainDay, dateFromRd, diffCalendarDates,
+  floorDiv, floorMod, formatMonthCode, rdFromDate, resolveOrdinalMonth,
+} from './common.zena';
+
+/** RD of Ethiopic Amete Mihret epoch 0001-01-01 (August 29, 8 CE Julian). */
+let ETHIOPIC_EPOCH_RD = 2796 as i64;
+/** Offset between Amete Alem (`aa`) and Amete Mihret (`am`) year numbers. */
+let AMETE_ALEM_OFFSET: i32 = 5500;
+
+function isEthiopicLeapYear(year: i32) {
+  return floorMod(year as i64, 4 as i64) == (3 as i64);
+}
+
+function ethiopicDaysInMonth(year: i32, month: i32): i32 {
+  if (month <= 12) return 30;
+  return if (isEthiopicLeapYear(year)) 6 else 5;
+}
+
+function ethiopicToRd(year: i32, month: i32, day: i32) {
+  let y = year as i64;
+  return ETHIOPIC_EPOCH_RD - (1 as i64)
+    + (365 as i64) * (y - (1 as i64))
+    + floorDiv(y, 4 as i64)
+    + (30 as i64) * ((month - 1) as i64)
+    + (day as i64);
+}
+
+function ethiopicMonthsInYear(year: i32): i32 {
+  return 13;
+}
+
+/**
+ * The Ethiopic calendar (`'ethiopic'`), using Amete Mihret (`'am'`) for
+ * `year >= 1` and Amete Alem (`'aa'`) for `year <= 0`.
+ */
+export final class EthiopicCalendar implements Calendar {
+  static INSTANCE: EthiopicCalendar = new EthiopicCalendar();
+
+  id: String { get { return 'ethiopic'; } }
+
+  fieldsFromIso(iso: Date): CalendarFields {
+    let rd = rdFromDate(iso);
+    let year = (floorDiv((4 as i64) * (rd - ETHIOPIC_EPOCH_RD) + (1463 as i64), 1461 as i64)) as i32;
+    let month = (div(rd - ethiopicToRd(year, 1, 1), 30 as i64) + (1 as i64)) as i32;
+    let day = (rd + (1 as i64) - ethiopicToRd(year, month, 1)) as i32;
+    let leap = isEthiopicLeapYear(year);
+    let era = if (year >= 1) 'am' else 'aa';
+    let eraYear = if (year >= 1) year else year + AMETE_ALEM_OFFSET;
+    return {
+      era,
+      eraYear,
+      year,
+      month,
+      monthCode: formatMonthCode(month),
+      day,
+      daysInMonth: ethiopicDaysInMonth(year, month),
+      daysInYear: if (leap) 366 else 365,
+      monthsInYear: 13,
+      inLeapYear: leap,
+    };
+  }
+
+  isoFromFields(fields: CalendarDateInput, overflow: Overflow): Date {
+    var year = 0;
+    if (let { year as y } = fields) {
+      year = y;
+    } else if (let { era, eraYear } = fields) {
+      if (era == 'am') {
+        year = eraYear;
+      } else if (era == 'aa') {
+        year = eraYear - AMETE_ALEM_OFFSET;
+      } else {
+        throw new TimeError(`Unknown Ethiopic era: ${era}`);
+      }
+    } else {
+      throw new TimeError('EthiopicCalendar requires year or (era, eraYear)');
+    }
+    let m = resolveOrdinalMonth(fields, 13, overflow);
+    let d = constrainDay(fields.day, ethiopicDaysInMonth(year, m), overflow);
+    return dateFromRd(ethiopicToRd(year, m, d));
+  }
+
+  dateAdd(iso: Date, duration: Duration, overflow: Overflow): Date {
+    return addCalendarDuration(this, iso, duration, overflow, ethiopicMonthsInYear);
+  }
+
+  dateUntil(a: Date, b: Date, largestUnit: DateUnit): Duration {
+    return diffCalendarDates(this, a, b, largestUnit, ethiopicMonthsInYear);
+  }
+}
+
+/**
+ * The Ethiopic Amete Alem calendar (`'ethioaa'`), counting continuously from
+ * Amete Alem (`year = ethiopicYear + 5500`, era `'aa'`).
+ */
+export final class EthioaaCalendar implements Calendar {
+  static INSTANCE: EthioaaCalendar = new EthioaaCalendar();
+
+  id: String { get { return 'ethioaa'; } }
+
+  fieldsFromIso(iso: Date): CalendarFields {
+    let f = EthiopicCalendar.INSTANCE.fieldsFromIso(iso);
+    let aaYear = f.year + AMETE_ALEM_OFFSET;
+    return {
+      era: 'aa',
+      eraYear: aaYear,
+      year: aaYear,
+      month: f.month,
+      monthCode: f.monthCode,
+      day: f.day,
+      daysInMonth: f.daysInMonth,
+      daysInYear: f.daysInYear,
+      monthsInYear: 13,
+      inLeapYear: f.inLeapYear,
+    };
+  }
+
+  isoFromFields(fields: CalendarDateInput, overflow: Overflow): Date {
+    var aaYear = 0;
+    if (let { year as y } = fields) {
+      aaYear = y;
+    } else if (let { era, eraYear } = fields) {
+      if (era == 'aa') {
+        aaYear = eraYear;
+      } else {
+        throw new TimeError(`Unknown Ethioaa era: ${era}`);
+      }
+    } else {
+      throw new TimeError('EthioaaCalendar requires year or (era, eraYear)');
+    }
+    let amYear = aaYear - AMETE_ALEM_OFFSET;
+    let m = resolveOrdinalMonth(fields, 13, overflow);
+    let d = constrainDay(fields.day, ethiopicDaysInMonth(amYear, m), overflow);
+    return dateFromRd(ethiopicToRd(amYear, m, d));
+  }
+
+  dateAdd(iso: Date, duration: Duration, overflow: Overflow): Date {
+    return addCalendarDuration(this, iso, duration, overflow, ethiopicMonthsInYear);
+  }
+
+  dateUntil(a: Date, b: Date, largestUnit: DateUnit): Duration {
+    return diffCalendarDates(this, a, b, largestUnit, ethiopicMonthsInYear);
+  }
+}

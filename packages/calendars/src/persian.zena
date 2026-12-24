@@ -1,0 +1,113 @@
+/** Persian (Solar Hijri) calendar (`'persian'`). */
+
+import { div } from 'zena:math';
+import {
+  Calendar, CalendarDateInput, CalendarFields, Date, DateUnit, Duration,
+  Overflow, TimeError, isoMonthCode,
+} from 'zena:time';
+import {
+  addCalendarDuration, constrainDay, dateFromRd, diffCalendarDates,
+  floorDiv, floorMod, rdFromDate, resolveOrdinalMonth,
+} from './common.zena';
+
+/** RD of Persian epoch 0001-01-01 (March 19, 622 CE Julian). */
+let PERSIAN_EPOCH_RD = 226895 as i64;
+
+/** 33-year algorithmic leap cycle matching ICU4X / CLDR. */
+function isPersianLeapYear(year: i32) {
+  return floorMod((25 as i64) * (year as i64) + (11 as i64), 33 as i64) < (8 as i64);
+}
+
+function persianDaysInMonth(year: i32, month: i32): i32 {
+  if (month <= 6) return 31;
+  if (month <= 11) return 30;
+  return if (isPersianLeapYear(year)) 30 else 29;
+}
+
+function persianNewYearRd(year: i32) {
+  let y = year as i64;
+  return PERSIAN_EPOCH_RD + (365 as i64) * (y - (1 as i64)) + floorDiv((8 as i64) * y + (21 as i64), 33 as i64);
+}
+
+function persianToRd(year: i32, month: i32, day: i32) {
+  let start = persianNewYearRd(year);
+  let monthDays = if (month <= 7) (month - 1) * 31 else 186 + (month - 7) * 30;
+  return start + ((monthDays + day - 1) as i64);
+}
+
+function persianMonthsInYear(year: i32): i32 {
+  return 12;
+}
+
+/**
+ * The Persian (Solar Hijri) calendar (`'persian'`).
+ *
+ * Months 1–6 have 31 days, months 7–11 have 30 days, and month 12 has 29 days
+ * (30 in leap years), using the 33-year algorithmic leap cycle (`ap` era).
+ */
+export final class PersianCalendar implements Calendar {
+  static INSTANCE: PersianCalendar = new PersianCalendar();
+
+  id: String { get { return 'persian'; } }
+
+  fieldsFromIso(iso: Date): CalendarFields {
+    let rd = rdFromDate(iso);
+    var year = (floorDiv((33 as i64) * (rd - PERSIAN_EPOCH_RD) + (3 as i64), 12053 as i64) + (1 as i64)) as i32;
+    while (rd < persianNewYearRd(year)) {
+      year -= 1;
+    }
+    while (rd >= persianNewYearRd(year + 1)) {
+      year += 1;
+    }
+    let doy = (rd - persianNewYearRd(year)) as i32; // 0-based
+    var month = 1;
+    var day = 1;
+    if (doy < 186) {
+      month = 1 + div(doy, 31);
+      day = (doy % 31) + 1;
+    } else {
+      let rem = doy - 186;
+      month = 7 + div(rem, 30);
+      day = (rem % 30) + 1;
+    }
+    let leap = isPersianLeapYear(year);
+    return {
+      era: 'ap',
+      eraYear: year,
+      year,
+      month,
+      monthCode: isoMonthCode(month),
+      day,
+      daysInMonth: persianDaysInMonth(year, month),
+      daysInYear: if (leap) 366 else 365,
+      monthsInYear: 12,
+      inLeapYear: leap,
+    };
+  }
+
+  isoFromFields(fields: CalendarDateInput, overflow: Overflow): Date {
+    var year = 0;
+    if (let { year as y } = fields) {
+      year = y;
+    } else if (let { era, eraYear } = fields) {
+      if (era == 'ap') {
+        year = eraYear;
+      } else {
+        throw new TimeError(`Unknown Persian era: ${era}`);
+      }
+    } else {
+      throw new TimeError('PersianCalendar requires year or (era, eraYear)');
+    }
+    let m = resolveOrdinalMonth(fields, 12, overflow);
+    let d = constrainDay(fields.day, persianDaysInMonth(year, m), overflow);
+    return dateFromRd(persianToRd(year, m, d));
+  }
+
+  dateAdd(iso: Date, duration: Duration, overflow: Overflow): Date {
+    return addCalendarDuration(this, iso, duration, overflow, persianMonthsInYear);
+  }
+
+  dateUntil(a: Date, b: Date, largestUnit: DateUnit): Duration {
+    return diffCalendarDates(this, a, b, largestUnit, persianMonthsInYear);
+  }
+}
