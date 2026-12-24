@@ -223,6 +223,19 @@ const guide = [
         ],
       },
       {
+        text: 'Dates and Times',
+        link: '/guide/dates-and-times/',
+        outline: [
+          'Choosing the right type',
+          'Civil dates and times',
+          'Exact instants, durations, and monotonic clocks',
+          'Parsing and formatting',
+          'Time zones and ZonedDateTime',
+          'Non-ISO calendars',
+          'JavaScript Temporal interop',
+        ],
+      },
+      {
         text: 'Errors',
         link: '/guide/errors/',
         outline: [
