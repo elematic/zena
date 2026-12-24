@@ -1,0 +1,450 @@
+/**
+ * SSA variable promotion (`mem2reg`) for ZIR `IrBody.vars`.
+ *
+ * Pre-reachability Open ZIR emits mutable local variables (`var`, loop
+ * counters, conditional assignments) as `var_get`/`var_set` against
+ * `IrBody.vars` so lowering stays simple and linear. Promoting safe local
+ * variables into minimal SSA block parameters right after specialization
+ * restores full SSA form for downstream passes (`simplify`, `sccp`,
+ * `value-analysis`, `dce`, `emit`) with minimal Wasm locals.
+ *
+ * A variable is skipped (left as a Wasm local) when:
+ * - It is live-in at the entry block (possibly read before any write).
+ * - It is written inside a `try_br` body region and read in a block reachable
+ *   from that `try_br`'s catch target (implicit throw edges are not modeled
+ *   explicitly in the CFG, so exception-visible state stays in a Wasm local).
+ * - Its iterated dominance frontier places a phi at a `try_br` target block
+ *   (whose edges carry no extra arguments).
+ */
+import { HashMap, HashSet } from 'zena:collections';
+import { growable } from 'zena:core';
+import { Symbol } from '../../scope/symbol.zena';
+import { ValType } from '../wasm.zena';
+import { retarget } from './blockmerge.zena';
+import { IrBuilder } from './builder.zena';
+import { IrCfg } from './cfg.zena';
+import { IrBody, IrOp, IrScratch } from './ir.zena';
+
+/**
+ * Promotes eligible `IrBody.vars` entries into SSA block parameters.
+ * Returns the number of variables promoted.
+ */
+export function runPromoteVars(body: IrBody, scratch: IrScratch | null = null): i32 {
+  let numVars = body.varTypes.length;
+  let numBlocks = body.blocks.length;
+  if (numVars == 0 || numBlocks == 0) {
+    return 0;
+  }
+
+  let cfg = new IrCfg(body, scratch);
+
+  // Identify `try_br` regions and their targets so exception-visible mutable
+  // locals stay as Wasm locals rather than losing implicit throw edges.
+  let isTryTarget = new FixedArray<boolean>(numBlocks, false);
+  let unsafeVar = new FixedArray<boolean>(numVars, false);
+  for (let b in cfg.rpo) {
+    let insts = body.blocks[b].insts;
+    if (insts.length == 0) { continue; }
+    let term = insts[insts.length - 1];
+    if (body.op(term) != IrOp.try_br) { continue; }
+    let succs = body.successors(term);
+    let tryBody = succs[0].target;
+    let catchHead = succs[1].target;
+    isTryTarget[tryBody] = true;
+    isTryTarget[catchHead] = true;
+    let joinBlock = body.tryJoin.get(term) ?? -1;
+
+    // Collect blocks reachable from `tryBody` without crossing `joinBlock`.
+    let inTry = new FixedArray<boolean>(numBlocks, false);
+    let q = growable<i32>([tryBody]);
+    inTry[tryBody] = true;
+    var qi = 0;
+    while (qi < q.length) {
+      let cur = q[qi];
+      qi += 1;
+      for (var sk = 0; sk < cfg.succCount(cur); sk += 1) {
+        let nxt = cfg.succ(cur, sk);
+        if (nxt != joinBlock && !inTry[nxt]) {
+          inTry[nxt] = true;
+          q.push(nxt);
+        }
+      }
+    }
+
+    // Collect blocks reachable from `catchHead`.
+    let inCatch = new FixedArray<boolean>(numBlocks, false);
+    let cq = growable<i32>([catchHead]);
+    inCatch[catchHead] = true;
+    var cqi = 0;
+    while (cqi < cq.length) {
+      let cur = cq[cqi];
+      cqi += 1;
+      for (var sk = 0; sk < cfg.succCount(cur); sk += 1) {
+        let nxt = cfg.succ(cur, sk);
+        if (!inCatch[nxt]) {
+          inCatch[nxt] = true;
+          cq.push(nxt);
+        }
+      }
+    }
+
+    let writtenInTry = new FixedArray<boolean>(numVars, false);
+    for (let blk in cfg.rpo) {
+      if (!inTry[blk]) { continue; }
+      for (let inst in body.blocks[blk].insts) {
+        if (body.op(inst) == IrOp.var_set) {
+          let v = body.b[inst];
+          if (v >= 0 && v < numVars) {
+            writtenInTry[v] = true;
+          }
+        }
+      }
+    }
+    for (let blk in cfg.rpo) {
+      if (!inCatch[blk]) { continue; }
+      for (let inst in body.blocks[blk].insts) {
+        if (body.op(inst) == IrOp.var_get) {
+          let v = body.b[inst];
+          if (v >= 0 && v < numVars && writtenInTry[v]) {
+            unsafeVar[v] = true;
+          }
+        }
+      }
+    }
+  }
+
+  // Per-block def/use summaries and per-var def block lists.
+  let defBlocks = new Array<GrowableArray<i32>>(numVars);
+  let hasUse = new FixedArray<boolean>(numVars, false);
+  let hasDef = new FixedArray<boolean>(numVars, false);
+  for (var v = 0; v < numVars; v += 1) {
+    defBlocks.push(new Array<i32>());
+  }
+
+  // Upward-exposed uses (`useBeforeDef[b]`) and block kills (`defInBlock[b]`)
+  // for backward liveness so we only insert pruned SSA block parameters.
+  let useBeforeDef = new Array<HashSet<i32>>(numBlocks);
+  let defInBlock = new Array<HashSet<i32>>(numBlocks);
+  for (var b = 0; b < numBlocks; b += 1) {
+    useBeforeDef.push(new HashSet<i32>());
+    defInBlock.push(new HashSet<i32>());
+  }
+
+  for (let b in cfg.rpo) {
+    let ubd = useBeforeDef[b];
+    let dib = defInBlock[b];
+    for (let inst in body.blocks[b].insts) {
+      let op = body.op(inst);
+      if (op == IrOp.var_get) {
+        let v = body.b[inst];
+        if (v >= 0 && v < numVars) {
+          hasUse[v] = true;
+          if (!dib.has(v)) {
+            ubd.add(v);
+          }
+        }
+      } else if (op == IrOp.var_set) {
+        let v = body.b[inst];
+        if (v >= 0 && v < numVars) {
+          hasDef[v] = true;
+          if (!dib.has(v)) {
+            dib.add(v);
+            defBlocks[v].push(b);
+          }
+        }
+      }
+    }
+  }
+
+  // Backward liveness over reachable blocks.
+  let liveIn = new Array<HashSet<i32>>(numBlocks);
+  for (var b = 0; b < numBlocks; b += 1) {
+    let s = new HashSet<i32>();
+    for (let v in useBeforeDef[b]) {
+      s.add(v);
+    }
+    liveIn.push(s);
+  }
+  var changed = true;
+  while (changed) {
+    changed = false;
+    var ri = cfg.rpo.length - 1;
+    while (ri >= 0) {
+      let b = cfg.rpo[ri];
+      let li = liveIn[b];
+      let dib = defInBlock[b];
+      for (var sk = 0; sk < cfg.succCount(b); sk += 1) {
+        let succ = cfg.succ(b, sk);
+        for (let v in liveIn[succ]) {
+          if (!dib.has(v) && !li.has(v)) {
+            li.add(v);
+            changed = true;
+          }
+        }
+      }
+      ri -= 1;
+    }
+  }
+
+  // Compute dominance frontiers from `cfg.idom` (Cooper–Harvey–Kennedy).
+  let df = new Array<GrowableArray<i32>>(numBlocks);
+  let dfSeen = new Array<HashSet<i32>>(numBlocks);
+  for (var b = 0; b < numBlocks; b += 1) {
+    df.push(new Array<i32>());
+    dfSeen.push(new HashSet<i32>());
+  }
+  for (let b in cfg.rpo) {
+    if (cfg.predCount(b) < 2) { continue; }
+    let idomB = cfg.idom[b];
+    for (var pk = 0; pk < cfg.predCount(b); pk += 1) {
+      var runner = cfg.pred(b, pk);
+      if (!cfg.isReachable(runner)) { continue; }
+      while (runner != idomB && runner >= 0) {
+        if (!dfSeen[runner].has(b)) {
+          dfSeen[runner].add(b);
+          df[runner].push(b);
+        }
+        if (runner == cfg.idom[runner]) { break; }
+        runner = cfg.idom[runner];
+      }
+    }
+  }
+
+  // Decide which variables to promote and compute their pruned phi blocks.
+  let promote = new FixedArray<boolean>(numVars, false);
+  let blockPhiVars = new Array<GrowableArray<i32>>(numBlocks);
+  for (var b = 0; b < numBlocks; b += 1) {
+    blockPhiVars.push(new Array<i32>());
+  }
+
+  var promotedCount = 0;
+  for (var v = 0; v < numVars; v += 1) {
+    if (unsafeVar[v]) { continue; }
+    if (!hasUse[v] && !hasDef[v]) { continue; }
+    if (liveIn[0].has(v)) { continue; }
+
+    // Iterated dominance frontier restricted to blocks where `v` is live-in.
+    let phiBlocks = new Array<i32>();
+    let hasPhi = new FixedArray<boolean>(numBlocks, false);
+    let inWork = new FixedArray<boolean>(numBlocks, false);
+    let work = new Array<i32>();
+    for (let db in defBlocks[v]) {
+      if (!inWork[db]) {
+        inWork[db] = true;
+        work.push(db);
+      }
+    }
+    var ok = true;
+    var wi = 0;
+    while (wi < work.length) {
+      let x = work[wi];
+      wi += 1;
+      for (let y in df[x]) {
+        if (!hasPhi[y] && liveIn[y].has(v)) {
+          if (isTryTarget[y]) {
+            ok = false;
+            break;
+          }
+          hasPhi[y] = true;
+          phiBlocks.push(y);
+          if (!inWork[y]) {
+            inWork[y] = true;
+            work.push(y);
+          }
+        }
+      }
+      if (!ok) { break; }
+    }
+    if (!ok) { continue; }
+
+    promote[v] = true;
+    promotedCount += 1;
+    for (let pb in phiBlocks) {
+      blockPhiVars[pb].push(v);
+    }
+  }
+
+  if (promotedCount == 0) {
+    return 0;
+  }
+
+  // Allocate SSA block parameters for each promoted variable's phi sites.
+  let builder = new IrBuilder(body);
+  let blockPhiParams = new Array<GrowableArray<i32>>(numBlocks);
+  for (var b = 0; b < numBlocks; b += 1) {
+    let vars = blockPhiVars[b];
+    let params = new Array<i32>(vars.length);
+    for (let v in vars) {
+      let vt = body.varTypes[v];
+      let tid = builder.internType(vt);
+      let pid = body.opcode.length;
+      body.opcode.push(IrOp.param as i32);
+      body.typeId.push(tid);
+      body.a.push(b);
+      body.b.push(body.blocks[b].params.length);
+      body.instBlock.push(b);
+      body.blocks[b].params.push(pid);
+      params.push(pid);
+    }
+    blockPhiParams.push(params);
+  }
+
+  // Dominator-tree DFS renaming pass.
+  let curVal = new FixedArray<i32>(numVars, -1);
+  let repl = new HashMap<i32, i32>();
+  let resolve = (id: i32) => {
+    var cur = id;
+    while (let (true, next) = repl.get(cur)) {
+      if (next == cur) { break; }
+      cur = next;
+    }
+    return cur;
+  };
+
+  // Iterative dominator-tree DFS with explicit save stack to avoid deep recursion.
+  let dfsBlock = growable<i32>([0]);
+  let dfsChildIdx = growable<i32>([0]);
+  let dfsEntered = growable<boolean>([false]);
+  let savedVarStack = new Array<i32>();
+  let savedValStack = new Array<i32>();
+  let savedMarkStack = new Array<i32>();
+
+  while (dfsBlock.length > 0) {
+    let depth = dfsBlock.length - 1;
+    let b = dfsBlock[depth];
+    if (!dfsEntered[depth]) {
+      dfsEntered[depth] = true;
+      savedMarkStack.push(savedVarStack.length);
+
+      // Push block parameters for phi sites at `b`.
+      let pVars = blockPhiVars[b];
+      let pIds = blockPhiParams[b];
+      for (var pi = 0; pi < pVars.length; pi += 1) {
+        let v = pVars[pi];
+        savedVarStack.push(v);
+        savedValStack.push(curVal[v]);
+        curVal[v] = pIds[pi];
+      }
+
+      // Rewrite `var_get` and `var_set` instructions in `b`.
+      let blk = body.blocks[b];
+      for (let inst in blk.insts) {
+        let op = body.op(inst);
+        if (op == IrOp.var_get) {
+          let v = body.b[inst];
+          if (v >= 0 && v < numVars && promote[v]) {
+            repl[inst] = curVal[v];
+            body.opcode[inst] = IrOp.nop as i32;
+            body.typeId[inst] = -1;
+            body.a[inst] = -1;
+            body.b[inst] = -1;
+          }
+        } else if (op == IrOp.var_set) {
+          let v = body.b[inst];
+          if (v >= 0 && v < numVars && promote[v]) {
+            let rhs = resolve(body.a[inst]);
+            savedVarStack.push(v);
+            savedValStack.push(curVal[v]);
+            curVal[v] = rhs;
+            body.opcode[inst] = IrOp.nop as i32;
+            body.typeId[inst] = -1;
+            body.a[inst] = -1;
+            body.b[inst] = -1;
+          }
+        }
+      }
+
+      // Append current SSA values to outgoing edges whose target has phis.
+      if (blk.insts.length > 0) {
+        let term = blk.insts[blk.insts.length - 1];
+        let sCount = body.successorCount(term);
+        for (var sk = 0; sk < sCount; sk += 1) {
+          let rec = body.successorRecord(term, sk);
+          let target = body.extra[rec];
+          let tVars = blockPhiVars[target];
+          if (tVars.length == 0) { continue; }
+          let existingArgc = body.extra[rec + 1];
+          let args = new Array<i32>(existingArgc + tVars.length);
+          for (var ai = 0; ai < existingArgc; ai += 1) {
+            args.push(resolve(body.extra[rec + 2 + ai]));
+          }
+          for (let v in tVars) {
+            args.push(resolve(curVal[v]));
+          }
+          retarget(body, term, sk, target, args);
+        }
+      }
+    }
+
+    let ci = dfsChildIdx[depth];
+    if (ci < cfg.domChildCount(b)) {
+      dfsChildIdx[depth] = ci + 1;
+      dfsBlock.push(cfg.domChild(b, ci));
+      dfsChildIdx.push(0);
+      dfsEntered.push(false);
+    } else {
+      // Restore saved variable bindings on leaving `b`.
+      let mark = savedMarkStack.pop();
+      while (savedVarStack.length > mark) {
+        let v = savedVarStack.pop();
+        curVal[v] = savedValStack.pop();
+      }
+      dfsBlock.pop();
+      dfsChildIdx.pop();
+      dfsEntered.pop();
+    }
+  }
+
+  // Rewrite all value uses to their promoted SSA definitions.
+  if (repl.size > 0) {
+    let total = body.instCount();
+    for (var i = 0; i < total; i += 1) {
+      if (body.op(i) != IrOp.nop) {
+        body.rewriteValueOperands(i, resolve);
+      }
+    }
+  }
+
+  // Compact `body.varTypes` to drop promoted variables so `emit.zena` does not
+  // declare dead Wasm locals for them, remapping surviving `var_get`/`var_set`
+  // indices (and `sources.variables` when present).
+  let varRemap = new FixedArray<i32>(numVars, -1);
+  let keptTypes = new Array<ValType>();
+  for (var v = 0; v < numVars; v += 1) {
+    if (!promote[v] && (hasUse[v] || hasDef[v])) {
+      varRemap[v] = keptTypes.length;
+      keptTypes.push(body.varTypes[v]);
+    }
+  }
+  while (body.varTypes.length > 0) {
+    body.varTypes.pop();
+  }
+  for (let vt in keptTypes) {
+    body.varTypes.push(vt);
+  }
+  let totalInsts = body.instCount();
+  for (var i = 0; i < totalInsts; i += 1) {
+    let op = body.op(i);
+    if (op == IrOp.var_get || op == IrOp.var_set) {
+      let oldV = body.b[i];
+      if (oldV >= 0 && oldV < numVars) {
+        body.b[i] = varRemap[oldV];
+      }
+    }
+  }
+  let sources = body.sources;
+  if (sources != null && sources.variables.size > 0) {
+    let newVars = new HashMap<i32, Symbol>();
+    for (let {key as oldV, value as sym} in sources.variables) {
+      if (oldV >= 0 && oldV < numVars && varRemap[oldV] >= 0) {
+        newVars[varRemap[oldV]] = sym;
+      }
+    }
+    sources.variables.clear();
+    for (let {key as newV, value as sym} in newVars) {
+      sources.variables[newV] = sym;
+    }
+  }
+
+  return promotedCount;
+}

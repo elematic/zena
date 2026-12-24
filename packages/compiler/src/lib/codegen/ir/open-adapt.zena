@@ -10,7 +10,7 @@ import {
 } from '../../types.zena';
 import { RecordAdaptation } from '../../semantic-model.zena';
 import {
-  getClassKey, getClassMethodKey, getInterfaceKey, unwrapAliases,
+  getClassKey, getClassMethodKey, getInterfaceKey, presentWordCount, unwrapAliases,
 } from '../codegen-utils.zena';
 import {
   eraseTypeParameters, getClosureStruct, getNonNullableType, recordWasmFields,
@@ -30,7 +30,7 @@ import { emitReleaseOwned } from './control-flow.zena';
 import { existentialAs, packExistential, projectExistential } from './existential.zena';
 import { IrOp, IrRefField, IrRefFunc, IrRefGlobal, IrRefType } from './ir.zena';
 import {
-  LoweringContext, ZirUnsupported, noValues, oneValue,
+  ExplodedRecord, LoweringContext, ZirUnsupported, noValues, oneValue,
 } from './lowering-context.zena';
 import {
   OpenBody, OpenRefBoolTupleAdapt, OpenRefBoxAdapt, OpenRefFuncAdapt,
@@ -127,12 +127,62 @@ function copyRecord(
     src = b.emit(IrOp.ref_cast, inVt, src, b.internType(inVt));
   }
   let inst = b.emit(IrOp.iface_instance, inInfo.fatPtrType.fields[0].type, src, -1);
-  return b.emit(
+  let packed = b.emit(
     IrOp.iface_pack,
     new ValTypeRef(outInfo.fatPtrType) as ValType,
     inst,
     b.addRef(new IrRefGlobal(outInfo.vtableGlobal)),
   );
+  if (inInfo.optionalNames.length == 0) {
+    if (let (true, held) = cx.explodedRecords.get(value)) {
+      if (held.dispatch === inInfo) {
+        let targetD = cx.recordDispatchOf(targetRec);
+        let byName = new HashMap<String, i32>();
+        for (var i = 0; i < inInfo.fields.length && i < held.values.length; i += 1) {
+          let fname = inInfo.fields[i].name ?? '';
+          if (fname.length > 0) {
+            byName[fname] = held.values[i];
+          }
+        }
+        let optNames = sortedOptionalNames(targetRec);
+        let wordCount = presentWordCount(optNames.length);
+        let masks = new Array<i64>(wordCount);
+        for (var w = 0; w < wordCount; w += 1) {
+          masks.push(0 as i64);
+        }
+        for (var optIdx = 0; optIdx < optNames.length; optIdx += 1) {
+          if (byName.has(optNames[optIdx])) {
+            let w = optIdx >> 6;
+            let bit = optIdx & 63;
+            masks[w] = masks[w] | ((1 as i64) << (bit as i64));
+          }
+        }
+        let adapted = new Array<i32>(targetD.fields.length);
+        var ok = true;
+        for (let f in targetD.fields) {
+          let fname = f.name ?? '';
+          if (let (true, fv) = byName.get(fname)) {
+            adapted.push(cx.conformToSlot(fv, f.type, 'adapted record field'));
+          } else if (fname.startsWith('$present')) {
+            var wIdx = 0;
+            for (var k = 8; k < fname.length; k += 1) {
+              wIdx = wIdx * 10 + (fname.getByteAt(k) - 48);
+            }
+            adapted.push(b.constI64(masks[wIdx], new ValTypeI64()));
+          } else if (f.type is ValTypeRef) {
+            ok = false;
+            break;
+          } else {
+            adapted.push(defaultVal(b, f.type));
+          }
+        }
+        if (ok) {
+          cx.explodedRecords[packed] = new ExplodedRecord(targetD, adapted);
+        }
+      }
+    }
+  }
+  return packed;
 }
 
 function applyRecordAdaptValue(

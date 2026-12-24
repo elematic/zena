@@ -64,7 +64,7 @@ import {
   OwnershipHandle, RecordType,
   StringLiteralType, TemplateLiteralType, TupleType, Type, TypeAliasType,
   TypeParameterType, U16Type, U32Type, U64Type, U8Type, UnionType, UnknownType, V128Type,
-  VoidType, arrayElementType, baseType, isFloatType, isIntegerType,
+  VoidType, arrayElementType, baseType, instantiateInterfaceType, isFloatType, isIntegerType,
   isVoidOrNeverType, isWithDefaultType, ownershipHandleOf, parseTupleIndexLiteral,
   refinementConditions, sameNumericLiteralRaw, soleNonNullMember,
   typeContainsTypeParameter,
@@ -73,7 +73,7 @@ import { walk } from '../../visitor.zena';
 import { WellKnown, isWellKnown } from '../../well-known.zena';
 import {
   declaringInterfaceOf, getInterfaceKey, getSignatureKey, getTypeUniqueKey,
-  parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal,
+  parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal, substituteTypeParams,
 } from '../codegen-utils.zena';
 import {
   ClassMutationInfo, isPrivateMemberName, ownMutableInvariants, watchedFieldsOf,
@@ -1170,6 +1170,21 @@ function isSupportedRefType(t: Type): boolean {
 }
 
 /** Non-null inner type when `t` is a nullable reference or type-parameter union (`T | null`), else null. */
+function isNullableRefType(t: Type): boolean {
+  let c = canonicalType(t);
+  if (c is NullType) {
+    return true;
+  }
+  if (c is UnionType) {
+    for (let m in c.types) {
+      if (canonicalType(m) is NullType) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function nullableInner(t: Type): Type | null {
   let c = canonicalType(t);
   if (c is UnionType) {
@@ -3475,7 +3490,7 @@ final class OpenFunctionLowerer {
     let srcInner = nullableInner(src) ?? src;
     let dstInner = nullableInner(dst) ?? dst;
     let srcNullable = nullableInner(src) != null;
-    let dstNullable = nullableInner(dst) != null;
+    let dstNullable = isNullableRefType(dst);
     if (srcInner is TypeParameterType || dstInner is TypeParameterType) {
       if (srcNullable && !dstNullable) {
         return this.#recordValType(this.b.refAsNonNull(val, this.#openTypeOf(dst)), dst);
@@ -3593,7 +3608,9 @@ final class OpenFunctionLowerer {
       if (!isSupportedValueType(rawT)) {
         this.#bail('unsupported pattern binding type');
       }
-      this.#bindSymbol(sym, val, canonicalType(rawT));
+      let rawC = canonicalType(rawT);
+      let bindT = if (isInlineValueType(valT) && !isInlineValueType(rawC)) valT else rawC;
+      this.#bindSymbol(sym, val, bindT);
       return;
     }
     if (pat is TuplePattern) {
@@ -3687,13 +3704,15 @@ final class OpenFunctionLowerer {
     valT: Type,
     narrowedT: Type | null,
   ): void {
-    let effT = narrowedT ?? valT;
+    let singleTuple = unwrapAliasesPreservingInline(valT) is InlineTupleType;
+    let effNarrowed = if (singleTuple) null else narrowedT;
+    let effT = effNarrowed ?? valT;
     for (var i = 0; i < pat.elements.length; i += 1) {
       let elPat = pat.elements[i];
       if (elPat == null || isIgnoredTuplePatternEl(elPat)) { continue; }
       let elemT = this.#inlineTupleElementType(effT, i, elPat);
       if (isVoidOrNeverType(elemT)) { continue; }
-      let gref = this.b.addRef(new OpenRefInlineGet(valT, i32ToString(i), elemT, narrowedT));
+      let gref = this.b.addRef(new OpenRefInlineGet(valT, i32ToString(i), elemT, effNarrowed));
       let elemVal = this.#recordValType(
         this.b.callFunc(gref, oneArg(val), this.#openTypeOf(elemT)),
         elemT,
@@ -3708,12 +3727,13 @@ final class OpenFunctionLowerer {
     valT: Type,
     narrowedT: Type | null,
   ): void {
-    let effT = narrowedT ?? valT;
     let singleRec = if (unwrapAliasesPreservingInline(valT) is InlineRecordType) {
       (unwrapAliasesPreservingInline(valT) as InlineRecordType).record
     } else {
       null
     };
+    let effNarrowed = if (singleRec != null) null else narrowedT;
+    let effT = effNarrowed ?? valT;
     for (let prop in pat.properties) {
       let pname = prop.name.name;
       let fieldT = this.#inlineRecordFieldType(effT, pname, prop.value);
@@ -3723,7 +3743,7 @@ final class OpenFunctionLowerer {
         this.#bindIrrefutablePattern((prop.value as AssignmentPattern).left, fieldVal, this.#typeOfVal(fieldVal));
         continue;
       }
-      let gref = this.b.addRef(new OpenRefInlineGet(valT, pname, fieldT, narrowedT));
+      let gref = this.b.addRef(new OpenRefInlineGet(valT, pname, fieldT, effNarrowed));
       let fieldVal = this.#recordValType(
         this.b.callFunc(gref, oneArg(val), this.#openTypeOf(fieldT)),
         fieldT,
@@ -4363,8 +4383,8 @@ final class OpenFunctionLowerer {
     }
     let curIdx = this.#recordValType(this.b.varGet(idxVar, i32Open), i32t);
     if (bounded) {
-      let done = this.#recordValType(this.b.binary(IrOp.i32_ge_s, bOpen, curIdx, end), bt);
-      this.b.brIf(done, exitB, emptyArgs(), bodyB, emptyArgs());
+      let cond = this.#recordValType(this.b.binary(IrOp.i32_lt_s, bOpen, curIdx, end), bt);
+      this.b.brIf(cond, bodyB, emptyArgs(), exitB, emptyArgs());
       this.b.switchTo(bodyB);
       this.reachable = true;
     } else {
@@ -4518,7 +4538,7 @@ final class OpenFunctionLowerer {
       this.#bail('null literal without expected type');
     }
     let expC = canonicalType(expected);
-    if (nullableInner(expC) == null) {
+    if (!isNullableRefType(expC)) {
       this.#bail('null literal with non-nullable expected type');
     }
     return this.#recordValType(this.b.refNull(this.#openTypeOf(expC)), expC);
@@ -5079,7 +5099,7 @@ final class OpenFunctionLowerer {
     let resBase = nullableInner(resT) ?? resT;
     let adaptArm = ia != null && isConcreteInterface(resBase) &&
         getInterfaceKey(resBase as InterfaceType) == getInterfaceKey(ia.target);
-    var present = if (nullableInner(resT) == null || adaptArm) {
+    var present = if (!isNullableRefType(resT) || adaptArm) {
       this.#recordValType(this.b.refAsNonNull(left, this.#openTypeOf(inner)), inner)
     } else {
       left
@@ -5782,11 +5802,15 @@ final class OpenFunctionLowerer {
     let srcInner = nullableInner(srcUnwrapped) ?? srcUnwrapped;
     let dstInner = nullableInner(dstUnwrapped) ?? dstUnwrapped;
     let srcNullable = nullableInner(srcUnwrapped) != null;
-    let dstNullable = nullableInner(dstUnwrapped) != null;
+    let dstNullable = isNullableRefType(dstUnwrapped);
     if (isConcreteRefUnion(srcInner) && !isConcreteRefUnion(dstInner) && isSupportedRefType(dstInner)) {
       if (isConcreteInterface(dstInner)) {
         let tref = this.b.addRef(new OpenRefTypeTest(dstInner as InterfaceType, true, dstNullable));
         return this.#recordValType(this.b.openTypeCast(val, tref, this.#openTypeOf(dst)), dst);
+      }
+      if (dstInner is TupleType) {
+        let aref = this.b.addRef(new OpenRefGenericAs(src, dst));
+        return this.#recordValType(this.b.callFunc(aref, oneArg(val), this.#openTypeOf(dst)), dst);
       }
       return this.#recordValType(this.b.refCast(val, this.#openTypeOf(dst)), dst);
     }
@@ -6421,9 +6445,22 @@ final class OpenFunctionLowerer {
     }
     let retT = canonicalType(effectiveRes);
 
-    // Array extension method calls (`FixedArray<T>` / `ImmutableArray<T>`).
-    let (arrElem, arrMut) = underlyingArrayInfo(objT);
-    if (arrElem != null && isBuiltInArrayClass(objT)) {
+    // Array extension method calls on bare `array<T>` values.
+    // `FixedArray<T>` / `ImmutableArray<T>` `ClassType` receivers go through
+    // the standard extension-class method path below (`OpenRefMethod`), matching
+    // `lowering.zena`.
+    var rawArrElem: Type | null = null;
+    var rawArrMut = true;
+    let objCanon = canonicalType(objT);
+    if (objCanon is ArrayType) {
+      rawArrElem = objCanon.elementType;
+      rawArrMut = objCanon.elementsMutable;
+    } else if (objCanon is ClassType && objCanon.name == 'array' &&
+        objCanon.typeArguments != null &&
+        (objCanon.typeArguments as GrowableArray<Type>).length > 0) {
+      rawArrElem = (objCanon.typeArguments as GrowableArray<Type>)[0];
+    }
+    if (rawArrElem != null) {
       if (isTail) {
         this.#bail('tail array extension method call');
       }
@@ -6432,7 +6469,7 @@ final class OpenFunctionLowerer {
       if (!this.reachable) { return -1; }
       let slotName = if (resolvedOv != null) propName + getSignatureKey(resolvedOv) else propName;
       let aref = this.b.addRef(new OpenRefArrayMethod(
-        arrElem, arrMut, propName, slotName, if (hasTargs) solvedTargs else null,
+        rawArrElem, rawArrMut, propName, slotName, if (hasTargs) solvedTargs else null,
       ));
       if (isVoidOrNeverType(retT)) {
         this.b.callFunc(aref, args, null);
@@ -6558,7 +6595,8 @@ final class OpenFunctionLowerer {
     this.#lowerCallArgs(ce as Node, ce.args, fnType, obj, args);
     if (!this.reachable) { return -1; }
     let isSelfPrivateHelper = me.object is ThisExpression && propName.startsWith('#');
-    if (!isSelfPrivateHelper && this.watchedFieldDirty) {
+    if (!isSelfPrivateHelper && this.watchedFieldDirty &&
+        !isStringClassType(ct) && !isBuiltInArrayClass(ct)) {
       this.#lowerActiveMutableInvariants(false);
     }
     let slotName = if (resolvedOv != null) propName + getSignatureKey(resolvedOv) else propName;
@@ -6983,6 +7021,17 @@ final class OpenFunctionLowerer {
       let isN = this.#recordValType(this.b.refIsNull(val, this.#openTypeOf(bt)), bt);
       let okB = this.b.newBlock();
       this.b.brIf(isN, okB, emptyArgs(), failBlock, emptyArgs());
+      this.b.switchTo(okB);
+      this.reachable = true;
+      return;
+    }
+    if (pat is BooleanLiteral && canonicalType(valT) is BooleanType) {
+      let okB = this.b.newBlock();
+      if (pat.value) {
+        this.b.brIf(val, okB, emptyArgs(), failBlock, emptyArgs());
+      } else {
+        this.b.brIf(val, failBlock, emptyArgs(), okB, emptyArgs());
+      }
       this.b.switchTo(okB);
       this.reachable = true;
       return;
@@ -7436,12 +7485,19 @@ final class OpenFunctionLowerer {
   }
 
   #inlineRecordFieldType(recOrUnion: Type, fieldName: String, propPat: Node): Type {
+    let u = unwrapAliasesPreservingInline(recOrUnion);
+    let uRec = if (u is InlineRecordType) u.record else if (u is RecordType) u else null;
+    if (uRec != null && uRec.properties.has(fieldName)) {
+      let fc = canonicalType(uRec.properties[fieldName]);
+      if (isInlineValueType(fc)) {
+        return fc;
+      }
+    }
     let patNode = if (propPat is AssignmentPattern) propPat.left else propPat;
     let patT = this.model.getNodeType(patNode);
     if (patT != null && isSupportedValueType(patT)) {
       return canonicalType(patT);
     }
-    let u = unwrapAliasesPreservingInline(recOrUnion);
     if (u is InlineRecordType && u.record.properties.has(fieldName)) {
       return canonicalType(u.record.properties[fieldName]);
     }
@@ -7657,10 +7713,17 @@ final class OpenFunctionLowerer {
         this.#bail('inline tuple index out of bounds');
       }
       let rawRes = this.#nodeType(ie as Node);
-      if (!isSupportedValueType(rawRes)) {
+      let uObj = unwrapAliasesPreservingInline(objT);
+      let inlineElem: Type | null = if (uObj is InlineTupleType && k < uObj.elementTypes.length) {
+        let ec = canonicalType(uObj.elementTypes[k]);
+        if (isInlineValueType(ec)) ec else null
+      } else {
+        null
+      };
+      if (inlineElem == null && !isSupportedValueType(rawRes)) {
         this.#bail('unsupported inline tuple index result type');
       }
-      let resT = canonicalType(rawRes);
+      let resT = inlineElem ?? canonicalType(rawRes);
       let objNodeT = this.model.getNodeType(ie.object as Node);
       let narrowed = if (objNodeT != null &&
           getTypeUniqueKey(canonicalType(objNodeT)) != getTypeUniqueKey(objT)) {
@@ -7855,10 +7918,17 @@ final class OpenFunctionLowerer {
     };
     if (isInlineRecordOrUnion(objT)) {
       let propName = accessKeyOf(this.model, me);
-      if (!isSupportedValueType(effRes)) {
+      let uObj = unwrapAliasesPreservingInline(objT);
+      let inlineField: Type | null = if (uObj is InlineRecordType && uObj.record.properties.has(propName)) {
+        let fc = canonicalType(uObj.record.properties[propName]);
+        if (isInlineValueType(fc)) fc else null
+      } else {
+        null
+      };
+      if (inlineField == null && !isSupportedValueType(effRes)) {
         this.#bail('unsupported inline record field read type');
       }
-      let resT = canonicalType(effRes);
+      let resT = inlineField ?? canonicalType(effRes);
       let objNodeT = this.model.getNodeType(me.object as Node);
       let narrowed = if (objNodeT != null &&
           getTypeUniqueKey(canonicalType(objNodeT)) != getTypeUniqueKey(objT)) {
@@ -8041,7 +8111,7 @@ final class OpenFunctionLowerer {
       this.reachable = true;
       return -1;
     }
-    let nullableRes: Type = if (nullableInner(resC) != null) {
+    let nullableRes: Type = if (isNullableRefType(resC)) {
       resC
     } else if (isSupportedRefType(resC)) {
       new UnionType(growable<Type>([resC, new NullType() as Type])) as Type
@@ -8095,7 +8165,7 @@ final class OpenFunctionLowerer {
         this.b.brIf(isN, missB, emptyArgs(), presentB, emptyArgs());
         this.b.switchTo(presentB);
         this.reachable = true;
-        if (nullableInner(resT) == null) {
+        if (!isNullableRefType(resT)) {
           hitVal = this.#recordValType(
             this.b.refAsNonNull(hitVal, this.#openTypeOf(hitInner)),
             hitInner,
@@ -8770,33 +8840,67 @@ function mapNumericConversion(src: Type, dst: Type): IrOp {
   return IrOp.nop;
 }
 
-function findWellKnownInInterface(it: InterfaceType, w: WellKnown): InterfaceType | null {
+function subIterElemType(
+  tps: Array<TypeParameterType> | null,
+  targs: Array<Type> | null,
+  t: Type,
+): Type {
+  if (tps == null || targs == null) {
+    return t;
+  }
+  if (t is InterfaceType) {
+    let iArgs = t.typeArguments;
+    if (iArgs != null) {
+      let subArgs = new Array<Type>(iArgs.length);
+      for (let a in iArgs) {
+        subArgs.push(subIterElemType(tps, targs, a));
+      }
+      return instantiateInterfaceType(t.genericSource ?? t, subArgs);
+    }
+    return t;
+  }
+  return substituteTypeParams(tps, targs, t);
+}
+
+function findWellKnownElemInInterface(it: InterfaceType, w: WellKnown): Type | null {
   var canon = it;
   while (canon.genericSource != null) {
     canon = canon.genericSource as InterfaceType;
   }
   if (isWellKnown(w, canon.name, canon.sourcePath)) {
-    return it;
+    let targs = it.typeArguments;
+    return if (targs != null && targs.length == 1) targs[0] else null;
   }
+  let tps = canon.typeParameters;
+  let targs = it.typeArguments;
   for (let parent in it.extendsList) {
-    let found = findWellKnownInInterface(parent, w);
+    let found = findWellKnownElemInInterface(parent, w);
     if (found != null) {
-      return found;
+      return subIterElemType(tps, targs, found);
     }
   }
   return null;
 }
 
-function findWellKnownInClass(ct: ClassType, w: WellKnown): InterfaceType | null {
-  var cur: ClassType | null = ct;
-  while (cur != null) {
-    for (let iface in cur.implementsList) {
-      let found = findWellKnownInInterface(iface, w);
-      if (found != null) {
-        return found;
-      }
+function findWellKnownElemInClass(ct: ClassType, w: WellKnown): Type | null {
+  var canon = ct;
+  while (canon.genericSource != null) {
+    canon = canon.genericSource as ClassType;
+  }
+  let tps = canon.typeParameters;
+  let targs = ct.typeArguments;
+  for (let iface in ct.implementsList) {
+    let found = findWellKnownElemInInterface(iface, w);
+    if (found != null) {
+      return subIterElemType(tps, targs, found);
     }
-    cur = cur.superType;
+  }
+  let sup = ct.superType;
+  if (sup != null) {
+    let found = findWellKnownElemInClass(sup, w);
+    if (found != null) {
+      return subIterElemType(tps, targs, found);
+    }
   }
   return null;
 }
@@ -8807,24 +8911,17 @@ function findWellKnownInClass(ct: ClassType, w: WellKnown): InterfaceType | null
  */
 function findIterableElementType(t: Type): Type | null {
   let c = canonicalType(t);
-  var found: InterfaceType | null = null;
   if (isConcreteClass(c)) {
     let ct = c as ClassType;
-    found = findWellKnownInClass(ct, WellKnown.IteratorInterface) ??
-        findWellKnownInClass(ct, WellKnown.IterableInterface);
-  } else if (isConcreteInterface(c)) {
+    return findWellKnownElemInClass(ct, WellKnown.IteratorInterface) ??
+        findWellKnownElemInClass(ct, WellKnown.IterableInterface);
+  }
+  if (isConcreteInterface(c)) {
     let it = c as InterfaceType;
-    found = findWellKnownInInterface(it, WellKnown.IteratorInterface) ??
-        findWellKnownInInterface(it, WellKnown.IterableInterface);
+    return findWellKnownElemInInterface(it, WellKnown.IteratorInterface) ??
+        findWellKnownElemInInterface(it, WellKnown.IterableInterface);
   }
-  if (found == null) {
-    return null;
-  }
-  let targs = found.typeArguments;
-  if (targs == null || targs.length != 1) {
-    return null;
-  }
-  return targs[0];
+  return null;
 }
 
 function isIgnoredTuplePatternEl(elPat: Node): boolean {

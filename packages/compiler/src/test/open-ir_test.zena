@@ -7,6 +7,7 @@
  */
 import { suite, test } from 'zena:test';
 import { equal, isTrue } from 'zena:assert';
+import { ByteBuffer } from 'zena:core';
 import {
   AccessorDeclaration, ClassDeclaration, FunctionDeclaration, FunctionExpression,
   MethodDefinition, ModuleAccessorDeclaration, Node, SetterInfo, VariableDeclaration,
@@ -15,7 +16,13 @@ import { walkEnter } from '../lib/visitor.zena';
 import { checkCompilation } from '../lib/compiler.zena';
 import { BinaryGenerator } from '../lib/codegen/binary-generator.zena';
 import { WatGenerator } from '../lib/codegen/wat-generator.zena';
-import { printOpenBody, verifyOpenIr } from '../lib/codegen/ir/open-ir.zena';
+import { OpenBody, printOpenBody, verifyOpenIr } from '../lib/codegen/ir/open-ir.zena';
+import {
+  DecodedOpenZir, OPEN_ZIR_FORMAT_VERSION, OpenZirTypePool, computeOpenZirCacheKey,
+  decodeOpenBody, encodeOpenBody,
+} from '../lib/codegen/ir/open-codec.zena';
+import { analyzeOpenFlow } from '../lib/codegen/ir/open-flow.zena';
+import { printOpenSummary, summarizeOpenBody } from '../lib/codegen/ir/open-summary.zena';
 import {
   lowerAccessorToOpenIrResult, lowerClosureToOpenIrResult,
   lowerConstructorToOpenIrResult, lowerFunctionToOpenIr,
@@ -100,6 +107,7 @@ async function compileWithOpenLower(source: String, expectedOpenCount: i32, with
   // Differential check mode (validates concrete + open side by side).
   let checkGen = new WatGenerator('core', false, 1);
   checkGen.interner = interner;
+  checkGen.useOpenLower = false;
   checkGen.openLowerCheck = true;
   let baselineWat = checkGen.generate(prog);
   isTrue(baselineWat.length > 0);
@@ -1400,5 +1408,168 @@ export let runGenAndAsync = async (): Future<i32> => {
     openBinGen.useOpenLower = true;
     let bytes = openBinGen.generate(prog).toByteArray();
     isTrue(bytes.length > 0);
+  });
+
+  test('extracts symbolic dependencies and effect summaries from Open ZIR', async () => {
+    let source = `
+var counter: i32 = 0;
+
+interface Named {
+  label(): String;
+}
+
+class Item implements Named {
+  name: String;
+  new(this.name);
+  label(): String { return this.name; }
+}
+
+function pureAdd(a: i32, b: i32): i32 {
+  return a + b;
+}
+
+export function buildAndBump(n: i32): i32 {
+  counter = pureAdd(counter, n);
+  let item: Named = new Item('widget');
+  return item.label().length;
+}
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let entry = prog.entryPoint as CompilationUnit;
+    let pureDecl = entry.ast.body[3] as FunctionDeclaration;
+    let pureBody = lowerFunctionToOpenIr(
+      pureDecl.func, 'pureAdd', entry.ast.path, entry.model, true,
+    );
+    isTrue(pureBody != null);
+    let pureSummary = summarizeOpenBody(pureBody as OpenBody);
+    isTrue(pureSummary.isLocallyPure());
+    equal(pureSummary.calledFunctions.length, 0);
+
+    let mainDecl = entry.ast.body[4] as FunctionDeclaration;
+    let mainBody = lowerFunctionToOpenIr(
+      mainDecl.func, 'buildAndBump', entry.ast.path, entry.model, true,
+    );
+    isTrue(mainBody != null);
+    let summary = summarizeOpenBody(mainBody as OpenBody);
+    isTrue(!summary.isLocallyPure());
+    isTrue(summary.hasGlobalWrite);
+    isTrue(summary.hasCall);
+    equal(summary.calledFunctions.length, 1);
+    equal(summary.calledFunctions[0].name, 'pureAdd');
+    equal(summary.instantiatedClasses.length, 1);
+    equal(summary.instantiatedClasses[0].name, 'Item');
+    isTrue(summary.referencedInterfaces.length >= 1);
+    isTrue(summary.stringLiterals.length >= 1);
+    equal(summary.stringLiterals[0], 'widget');
+    isTrue(printOpenSummary(summary).contains('summary buildAndBump'));
+  });
+
+  test('analyzes Open ZIR CFG, loop headers, drops, and suspension points', async () => {
+    let source = `
+import { Disposable } from 'zena:core';
+
+resource class Res implements Disposable {
+  id: i32;
+  new(this.id);
+  [Disposable.dispose](this: Own<this>): void {}
+}
+
+export function loopWithUsing(n: i32): i32 {
+  var acc = 0;
+  for (var i = 0; i < n; i += 1) {
+    using r = new Res(i);
+    acc += r.id;
+  }
+  return acc;
+}
+
+export let genItems = gen (n: i32): Iterator<i32> => {
+  for (var i = 0; i < n; i += 1) {
+    yield i;
+  }
+};
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let entry = prog.entryPoint as CompilationUnit;
+    let loopDecl = entry.ast.body[2] as FunctionDeclaration;
+    let loopBody = lowerFunctionToOpenIr(
+      loopDecl.func, 'loopWithUsing', entry.ast.path, entry.model, true,
+    );
+    isTrue(loopBody != null);
+    let loopFlow = analyzeOpenFlow(loopBody as OpenBody);
+    isTrue(loopFlow.reachableCount > 0);
+    isTrue(loopFlow.loopHeaders.length >= 1);
+    isTrue(loopFlow.dropInsts.length >= 1);
+    equal(loopFlow.suspendInsts.length, 0);
+
+    let genDecl = entry.ast.body[3] as VariableDeclaration;
+    let genExpr = genDecl.init as FunctionExpression;
+    let genBody = lowerFunctionToOpenIr(
+      genExpr, 'genItems', entry.ast.path, entry.model, true,
+    );
+    isTrue(genBody != null);
+    let genFlow = analyzeOpenFlow(genBody as OpenBody);
+    isTrue(genFlow.loopHeaders.length >= 1);
+    equal(genFlow.suspendInsts.length, 1);
+  });
+
+  test('round-trips OpenBody through binary .zir codec and deterministic cache keys', async () => {
+    let k1 = computeOpenZirCacheKey('src-aaa', 'dep-111', '0.1.0');
+    let k2 = computeOpenZirCacheKey('src-aaa', 'dep-111', '0.1.0');
+    let k3 = computeOpenZirCacheKey('src-bbb', 'dep-111', '0.1.0');
+    let k4 = computeOpenZirCacheKey('src-aaa', 'dep-222', '0.1.0');
+    equal(k1.length, 16);
+    equal(k1, k2);
+    isTrue(k1 != k3);
+    isTrue(k1 != k4);
+
+    let source = `
+class Box<T> {
+  value: T;
+  new(this.value);
+}
+
+export function sumScaled(n: i32, scale: f64): f64 {
+  var acc: f64 = 0.0;
+  for (var i = 0; i < n; i += 1) {
+    let b = new Box<i32>(i);
+    acc += (b.value as f64) * scale;
+  }
+  return acc;
+}
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let entry = prog.entryPoint as CompilationUnit;
+    let fnDecl = entry.ast.body[1] as FunctionDeclaration;
+    let orig = lowerFunctionToOpenIr(
+      fnDecl.func, 'sumScaled', entry.ast.path, entry.model, true,
+    );
+    isTrue(orig != null);
+    let origBody = orig as OpenBody;
+    verifyOpenIr(origBody);
+
+    let pool = new OpenZirTypePool();
+    let encoded = encodeOpenBody(origBody, pool, 'hash-src', 'hash-dep', 'test-ver');
+    isTrue(encoded != null);
+    let bytes = encoded as ByteArray;
+    equal(bytes[0] as i32, 0x5A);
+    equal(bytes[1] as i32, 0x49);
+    equal(bytes[2] as i32, 0x52);
+    equal(bytes[3] as i32, 0x00);
+
+    let decoded = decodeOpenBody(bytes, pool);
+    isTrue(decoded != null);
+    let dec = decoded as DecodedOpenZir;
+    equal(dec.formatVersion, OPEN_ZIR_FORMAT_VERSION);
+    equal(dec.sourceHash, 'hash-src');
+    equal(dec.depInterfaceHash, 'hash-dep');
+    equal(dec.compilerVersion, 'test-ver');
+    verifyOpenIr(dec.body);
+    equal(printOpenBody(dec.body), printOpenBody(origBody));
+
+    // Reject corrupted magic bytes cleanly.
+    let badBuf = new ByteBuffer();
+    badBuf.writeU32(0);
+    isTrue(decodeOpenBody(badBuf.toByteArray(), pool) == null);
   });
 });
