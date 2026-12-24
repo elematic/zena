@@ -13,18 +13,19 @@ import {
   FieldInfo, HoleType, I16Type, I32Type, I64Type, I8Type, InterfaceType, NullType,
   NumLiteralType, RecordType,
   StringLiteralType, TemplateLiteralType, TupleType, Type, U16Type, U32Type, U64Type,
-  U8Type, UnionType, baseType, isVoidOrNeverType, typeToString,
+  U8Type, UnionType, baseType, isStackRef, isVoidOrNeverType, typeToString,
 } from '../types.zena';
 import { WellKnown, isChannelEndClass, isWellKnown } from '../well-known.zena';
 import {
   getClassKey, getTypeUniqueKey, presentWordCount, presentWordName, unwrapAliases,
 } from './codegen-utils.zena';
 import {
-  boxedTupleUnionLayout, effectiveImplementsListInCodegen, sortedOptionalNames,
-  substituteTypeParamsInCodegen, unwrapExtensionType,
+  boxedTupleUnionLayout, concreteIsSendable, effectiveImplementsListInCodegen,
+  isErrorClassInCodegen, sortedOptionalNames, substituteTypeParamsInCodegen, unwrapExtensionType,
 } from './type-mapping.zena';
 import { WasmModule, WasmStruct } from './wasm-module.zena';
 import { ValTypeI32 } from './wasm.zena';
+import { HashSet } from 'zena:collections';
 
 export { messageLibrary } from './wasm-module.zena';
 
@@ -101,6 +102,13 @@ export let messageCountFunction = '$messageCount';
 
 export let messageWriteStringFunction = '$messageWriteString';
 export let messageReadStringFunction = '$messageReadString';
+
+/**
+ * `$messageWriteStack(writer, stack)` and `$messageReadStack(reader)`:
+ * what an `Error` keeps of the stack it was made on (`StackPart`).
+ */
+export let messageWriteStackFunction = '$messageWriteStack';
+export let messageReadStackFunction = '$messageReadStack';
 
 /**
  * The function of the standard library that moves an end of the class
@@ -226,6 +234,15 @@ export sealed class MessagePart {
    * (`messageEndFunction`).
    */
   case EndPart(end: ClassType)
+  /**
+   * `StackRef | null`, what an `Error` keeps of the stack it was made
+   * on: a byte that says whether there is a stack trace, and then its
+   * text. What a `StackRef` is belongs to the host, so both are a call
+   * of a function of the standard library
+   * (`messageWriteStackFunction`), and the copy gives the sender's
+   * stack trace (docs/design/concurrency.md, "Errors").
+   */
+  case StackPart
   /** A Sendable type that has no encoder yet. */
   case NotBuiltPart(what: String)
 }
@@ -236,6 +253,11 @@ export sealed class MessagePart {
  * are made of.
  */
 export function messagePartOf(wasm: WasmModule, t: Type): MessagePart {
+  if (isStackRef(t)) {
+    // The function that reads one returns null where the host cannot
+    // make a stack trace from a text.
+    return new NotBuiltPart("a 'StackRef' that is not a 'StackRef | null'");
+  }
   var cur = baseType(unwrapAliases(t));
   var depth = 0;
   while (cur is EnumType && depth < 8) {
@@ -275,7 +297,9 @@ export function messagePartOf(wasm: WasmModule, t: Type): MessagePart {
     case UnionType as union: {
       let others = new GrowableArray<Type>();
       let nullable = unionMembers(union, others);
-      if (others.length == 1) {
+      if (others.length == 1 && nullable && isStackRef(others[0])) {
+        new StackPart()
+      } else if (others.length == 1) {
         if (nullable) new NullablePart(others[0]) else messagePartOf(wasm, others[0])
       } else {
         let tuples = tupleUnionOf(others);
@@ -305,9 +329,12 @@ export function messagePartOf(wasm: WasmModule, t: Type): MessagePart {
         new EndPart(classType)
       } else if (classType.isResource) {
         new NotBuiltPart(`the resource class '${typeToString(classType)}'`)
-      } else if (classType.sourcePath.startsWith('zena:') && !declaresSendable(wasm, classType)) {
+      } else if (classType.sourcePath.startsWith('zena:') && !declaresSendable(wasm, classType) &&
+          !isErrorClassInCodegen(classType)) {
         // A class of the standard library is written by its fields only
-        // when it says that its fields are what it is (`declaresSendable`).
+        // when it says that its fields are what it is (`declaresSendable`),
+        // or when it is `Error` or a class under it, whose fields are
+        // what an error says about what went wrong.
         new NotBuiltPart(`the standard library's class '${typeToString(classType)}'`)
       } else if (!classType.isFinal || classType.isAbstract) {
         new OpenPart(classType)
@@ -489,6 +516,9 @@ function writtenAlike(wasm: WasmModule, a: Type, b: Type): boolean {
   if (partA is TextPart) {
     return partB is TextPart;
   }
+  if (partA is StackPart) {
+    return partB is StackPart;
+  }
   if (let EndPart {end} = partA) {
     return if (let EndPart {end as other} = partB) messageKey(end) == messageKey(other) else false;
   }
@@ -650,6 +680,102 @@ export function messageExactPartOf(wasm: WasmModule, ct: ClassType): ObjectPart 
 }
 
 /**
+ * Whether the compiler has an encoder and a decoder for a value of type
+ * `t`, with the types of its elements and fields: what
+ * `ReachabilityVisitor.noteMessageCodec` would register without an
+ * error. A field whose value can be an instance of several classes
+ * (`OpenPart`) counts as built, whatever classes the program has under
+ * it. `walked` has the keys of the classes that the walk is inside.
+ */
+function messageIsBuilt(wasm: WasmModule, t: Type, walked: HashSet<String>): boolean {
+  return match (messagePartOf(wasm, t)) {
+    case NotBuiltPart: false
+    case NullablePart {inner}: messageIsBuilt(wasm, inner, walked)
+    // A decoder cannot make an array whose elements cannot be assigned.
+    case ElementsPart {element, fillable}: fillable && messageIsBuilt(wasm, element, walked)
+    case TuplePart {tuple}: {
+      var built = true;
+      for (let element in tuple.elementTypes) {
+        built = built && messageIsBuilt(wasm, element, walked);
+      }
+      built
+    }
+    case RecordPart {record}: {
+      var built = true;
+      for (let (_, fieldType) in messageRecordFields(wasm, record)) {
+        built = built && messageIsBuilt(wasm, fieldType, walked);
+      }
+      built
+    }
+    case TupleUnionPart {union}: {
+      var built = true;
+      for (let (_, written) in messageUnionParts(wasm, union)) {
+        built = built && messageIsBuilt(wasm, written, walked);
+      }
+      built
+    }
+    case ClassUnionPart {union}: {
+      var built = true;
+      for (let member in union.types) {
+        built = built && messageIsBuilt(wasm, member, walked);
+      }
+      built
+    }
+    case ObjectPart {classType}: messageClassIsBuilt(wasm, classType, walked)
+    case _: true
+  };
+}
+
+/** `messageIsBuilt` of each field of an instance of exactly `ct`. */
+function messageClassIsBuilt(wasm: WasmModule, ct: ClassType, walked: HashSet<String>): boolean {
+  let key = messageKey(ct);
+  if (walked.has(key)) {
+    return true;
+  }
+  walked.add(key);
+  for (let field in messageClassFieldTypes(wasm, ct)) {
+    if (!messageIsBuilt(wasm, field.type, walked)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * The class that an instance of the error class `ct` is written as in a
+ * message whose type is the open type `bound`, `Error` or a class under
+ * it (docs/design/concurrency.md, "Errors"). That is `ct` when a
+ * message can hold its fields: the checker's rule for `Sendable` holds
+ * for them (`concreteIsSendable`), and the compiler has an encoder and
+ * a decoder for each. Otherwise it is the nearest class above `ct`, up
+ * to `bound`, that can have instances and whose fields a message can
+ * hold, and the copy is an instance of that class: it has lost the
+ * fields that `ct` and the classes between them add. `Error` itself can
+ * always be held. Null when no class up to `bound` can be, which leaves
+ * `ct` to be written, or reported, as any class is.
+ *
+ * So a program that sends an `Error` compiles whatever error classes it
+ * has, a class with a function in a field among them.
+ */
+export function messageErrorWrittenAs(wasm: WasmModule, ct: ClassType,
+    bound: ClassType): ClassType | null {
+  let top = getClassKey(bound);
+  var level: ClassType | null = ct;
+  while (level != null) {
+    let current = level;
+    if (!current.isAbstract && !current.isSealed && concreteIsSendable(wasm, current) &&
+        messageClassIsBuilt(wasm, current, new HashSet<String>())) {
+      return current;
+    }
+    if (getClassKey(current) == top) {
+      return null;
+    }
+    level = current.superType;
+  }
+  return null;
+}
+
+/**
  * What a message has for a record, in order, each with the name of the
  * field of the record's struct it is read from and the type it is
  * written as. A record with optional fields has its words of presence
@@ -685,7 +811,7 @@ export function messageRecordFields(wasm: WasmModule,
  */
 function absentAsNull(wasm: WasmModule, t: Type): Type {
   return match (messagePartOf(wasm, t)) {
-    case ScalarPart | NothingPart | NullablePart | NotBuiltPart: t
+    case ScalarPart | NothingPart | NullablePart | StackPart | NotBuiltPart: t
     case _: orNull(t)
   };
 }

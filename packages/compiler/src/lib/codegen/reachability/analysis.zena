@@ -20,6 +20,7 @@ import {
 } from '../codegen-utils.zena';
 import {
   allClassMembers, classHasActiveMemberInCodegen, classMemberNodeIsActiveInCodegen, typeToValType, getClosureStruct, getInterfaceMemberSignature, interfaceMethodOverloads, pushInterfaceMethodSlots, interfaceSlotOverload, interfaceOverloadSignature, InterfaceSlotOverload, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClassTypeParameters, scopedFieldTypesAt, getInterfaceTypeParameters, getCellStruct, substituteTypeParamsInClassContext, getGenericInterfaceMemberSignature, getGenericInterfaceMethodType, substituteThisTypeInCodegen, getNonNullableType, findImplementedInterfaceType,
+  isErrorClassInCodegen,
 } from '../type-mapping.zena';
 import { SymbolId, Symbol, noSymbolId, makeSymbolIdGenerator } from '../../scope/symbol.zena';
 import { nodeIdPart } from '../../name-ids.zena';
@@ -27,7 +28,7 @@ import {
   ValType, ValTypeVoid, ValTypeI32, ValTypeRefNull, ValTypeAnyRef, ValTypeRef, ValTypeStructRef, WasmType, ValTypeFuncRef, valTypeToOpcode, refTargetOf,
 } from '../wasm.zena';
 import { Referrer, RecordResultCall, ReachabilityContext, SpecializerInterface, TypeLowererInterface, ReachabilityVisitorInterface, GenericInterfaceMethodDemand, GenericClassMethodDemand } from './context.zena';
-import { messageExactPartOf, messageKey } from '../message-codec.zena';
+import { messageErrorWrittenAs, messageExactPartOf, messageKey } from '../message-codec.zena';
 import { ClassHierarchyAnalysis } from './hierarchy.zena';
 import { Specializer, applyMixinPrivateScope } from './specialization.zena';
 import { ReachabilityVisitor, TypeLowerer } from './visitor.zena';
@@ -3058,9 +3059,29 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
           continue;
         }
         let pair = `${key} ${cName as String}`;
-        if (!wasm.messageOpenClassPairs.has(pair)) {
-          wasm.messageOpenClassPairs.add(pair);
+        if (wasm.messageOpenClassPairs.has(pair)) {
+          continue;
+        }
+        wasm.messageOpenClassPairs.add(pair);
+        if (!(bound is ClassType) || !isErrorClassInCodegen(bound)) {
           classes.push(ct);
+          continue;
+        }
+        // An error whose fields a message cannot hold is written as the
+        // nearest class above it that a message can hold, so that class
+        // is in the list in its place, instantiated or not. The encoder
+        // tests an instance against the classes of the list, and an
+        // instance of a class that is not in it passes the test for the
+        // class above.
+        let written = messageErrorWrittenAs(wasm, ct, bound);
+        if (written == null || getClassKey(written) == cName) {
+          classes.push(ct);
+          continue;
+        }
+        let above = `${key} ${getClassKey(written) as String}`;
+        if (!wasm.messageOpenClassPairs.has(above)) {
+          wasm.messageOpenClassPairs.add(above);
+          classes.push(written);
         }
       }
       // After the walk of `classInfos`: a class's function can add to it.

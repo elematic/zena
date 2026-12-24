@@ -2,7 +2,7 @@
 // (`zena-component` target). `Error` is in `zena:core`, and every module that
 // could reach the host's `zena:host/stack-trace` import — through
 // `zena:wasi` or `zena:memory` — imports `zena:core` back, a cycle a
-// module-level value cannot cross. So this module holds two hooks and
+// module-level value cannot cross. So this module holds three hooks and
 // nothing else; `zena:host-setup`, loaded as one of the target's
 // runtime modules and called by the component entry before `main`,
 // installs the host's capture into them. Until then, and on any other
@@ -18,14 +18,20 @@ export { StackRef } from './stack-ref.zena';
 
 var captureHook: (() => StackRef | null) | null = null;
 var formatHook: ((stack: StackRef | null) => String | null) | null = null;
+var textHook: ((text: String) => StackRef | null) | null = null;
 
-/** Install the host's capture and format. */
+/**
+ * Install the host's capture and format, and `ofText`, which makes the
+ * stack trace that `format` gives a text for (`stackTraceOfText`).
+ */
 export function installStackTraceHooks(
   capture: () => StackRef | null,
-  format: (stack: StackRef | null) => String | null
+  format: (stack: StackRef | null) => String | null,
+  ofText: (text: String) => StackRef | null
 ): void {
   captureHook = capture;
   formatHook = format;
+  textHook = ofText;
 }
 
 export function captureStackTrace(): StackRef | null {
@@ -42,4 +48,18 @@ export function formatStackTrace(stack: StackRef | null): String | null {
     return null;
   }
   return hook(stack);
+}
+
+/**
+ * A stack trace that `formatStackTrace` gives `text` for, or null where
+ * the host cannot make one. A copy of an `Error` that came from another
+ * worker keeps the text of the stack it was made on there
+ * (docs/design/concurrency.md, "Errors").
+ */
+export function stackTraceOfText(text: String): StackRef | null {
+  let hook = textHook;
+  if (hook == null) {
+    return null;
+  }
+  return hook(text);
 }

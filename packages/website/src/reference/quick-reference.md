@@ -415,6 +415,10 @@ A generic class that can be extended declares it in a `when` block:
 An owned end of a channel, such as `Own<Sender<i32>>`, is Sendable too:
 it moves to whoever receives the value. No other `Own<T>` is.
 
+`Error` is Sendable, and so is a class under it whose fields are. An
+error of a class with a field that is not Sendable arrives as the nearest
+class above its own whose fields are.
+
 ### Generic Functions
 
 Generic functions work with multiple types while preserving type safety. Type

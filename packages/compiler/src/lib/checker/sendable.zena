@@ -5,7 +5,7 @@ import {
   FieldInfo, FunctionType,
   InlineParamType, InlineRecordType, InlineTupleType, InterfaceType, MixinType, RecordType,
   OwnershipHandle, SymbolType, TupleType, Type, TypeAliasType, TypeParameterType, UnionType,
-  isOwnershipWrapper, ownershipHandleInner, ownershipHandleOf, typeToString
+  isOwnershipWrapper, isStackRef, ownershipHandleInner, ownershipHandleOf, typeToString
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown, isChannelEndClass, isWellKnown } from '../well-known.zena';
@@ -94,6 +94,10 @@ function obstacleIn(ctx: CheckerContext, type: Type, sendable: Type,
         return null;
       }
       return `'${typeToString(t)}' is a handle to a resource`;
+    }
+    if (isStackRef(t)) {
+      // The stack an `Error` was made on is sent as its text.
+      return null;
     }
     if (t is TypeAliasType && !t.resolving) {
       // A distinct type, an opaque type and a refinement type are sent
@@ -212,12 +216,6 @@ function classObstacle(ctx: CheckerContext, classType: ClassType, sendable: Type
   if (classType.isResource) {
     return `'${classType.name}' is a resource class`;
   }
-  // An error is sent as its class when the class's fields can be sent,
-  // and as a plain `Error` with its message when they cannot.
-  let error = ctx.tryResolveWellKnownType(WellKnown.ErrorClass);
-  if (error != null && isAssignableTo(ctx, classType, error)) {
-    return null;
-  }
   // The class, a superclass or an interface it implements declares it,
   // and `checkSendableDeclaration` has checked the fields.
   if (declaresSendablePlainly(ctx, classType, sendable)) {
@@ -228,7 +226,16 @@ function classObstacle(ctx: CheckerContext, classType: ClassType, sendable: Type
   if (blocks.length > 0) {
     return blocksObstacle(ctx, classType, blocks, sendable, visiting);
   }
-  if (!classType.isFinal && !classType.isSealed) {
+  // `Error` and a class under it go by their fields though other
+  // classes can extend them. An instance of a class under them whose
+  // fields cannot be sent is sent as the nearest class above it whose
+  // fields can (docs/design/concurrency.md, "Errors"), and that class
+  // is this one or a class under it. An abstract class has no instances
+  // to be sent as, so it declares `Sendable` like any other.
+  let error = ctx.tryResolveWellKnownType(WellKnown.ErrorClass);
+  let sliced = error != null && !classType.isAbstract &&
+      isAssignableTo(ctx, classType, error);
+  if (!classType.isFinal && !classType.isSealed && !sliced) {
     return `class '${classType.name}' can be extended, so it has to declare ` +
         `'implements Sendable'`;
   }

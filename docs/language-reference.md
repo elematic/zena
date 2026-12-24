@@ -6966,7 +6966,13 @@ types satisfy the bound by what they are made of, without declaring it:
   Sendable. Private fields and the fields of its superclasses count. A
   generic class is Sendable for the type arguments that make its fields
   Sendable: `HashSet<String>` is, and `GrowableArray<() => void>` is not.
-- `Error` and its subclasses.
+- `Error`, and a class under it whose fields are all Sendable, whether or
+  not other classes can extend it. A value of the type `Error` can be an
+  instance of a class with a field that is not Sendable, such as a
+  function. The receiver gets it as the nearest class above its own whose
+  fields are Sendable, which is a plain `Error` at the least. An abstract
+  class under `Error` declares `Sendable`, as any class that others extend
+  does.
 - An owned end of a channel of `zena:worker`: `Own<Sender<T>>`,
   `Own<Receiver<T>>`, `Own<ByteSender>` and `Own<ByteReceiver>`. The end
   is not copied. It moves to whoever receives the value. A type parameter

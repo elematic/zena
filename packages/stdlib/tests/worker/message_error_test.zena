@@ -1,0 +1,266 @@
+// An `Error` in a worker message, through `encode` and `decode` of
+// zena:worker and through a typed channel. An instance of a class of
+// errors whose fields a message can hold arrives as that class. Any
+// other arrives as the nearest class above it whose fields a message
+// can hold, which is a plain `Error` at the least.
+//
+// A test sends the errors of an array one after the other, so that
+// nothing where an error is written or read says which class it has.
+import { suite, test } from 'zena:test';
+import { equal, isTrue } from 'zena:assert';
+import { IndexOutOfBoundsError, Own, Result } from 'zena:core';
+import {
+  MessageReader,
+  MessageWriter,
+  Receiver,
+  Sendable,
+  Sender,
+  byteChannel,
+  decode,
+  encode,
+  spawn,
+} from 'zena:worker';
+
+/** A class of errors that others extend, with a field a message can hold. */
+class LineError extends Error {
+  line: i32;
+  new(message: String, this.line) : super(message);
+}
+
+final class ParseFailure extends LineError {
+  found: String;
+  new(message: String, line: i32, this.found) : super(message, line);
+}
+
+/** An error with a field that no message can hold. */
+final class Hooked extends LineError {
+  hook: () => i32;
+  new(message: String, line: i32, this.hook) : super(message, line);
+}
+
+/** The same, right under `Error`. */
+final class Callback extends Error {
+  call: () => i32;
+  new(message: String, this.call) : super(message);
+}
+
+/** An error that holds another. */
+final class Wrapped extends Error {
+  cause: Error;
+  new(message: String, this.cause) : super(message);
+}
+
+/** A class of errors that the tests make no instance of. */
+class RangeError extends Error {
+  low: i32;
+  high: i32;
+  new(message: String, this.low, this.high) : super(message);
+}
+
+/** A class that has no instances, between a class that has and `Checked`. */
+abstract class Guarded extends RangeError {
+  new(message: String, low: i32, high: i32) : super(message, low, high);
+}
+
+final class Checked extends Guarded {
+  check: (value: i32) => boolean;
+  new(message: String, low: i32, high: i32, this.check) : super(message, low, high);
+}
+
+/**
+ * An error with an array that a decoder cannot make, since its elements
+ * cannot be assigned.
+ */
+final class Tagged extends LineError {
+  tags: ImmutableArray<String>;
+  new(message: String, line: i32, this.tags) : super(message, line);
+}
+
+/** An error that a message can hold for some type arguments. */
+final class Carrying<T> extends Error {
+  carried: T;
+  new(message: String, this.carried) : super(message);
+}
+
+/** Writes `value`, sends the message through a channel, and reads it back. */
+async function crossing<T extends Sendable>(value: T): Future<T> {
+  let (sender, receiver) = byteChannel(1);
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  await sender.sendMessage(writer);
+  using reader = new MessageReader();
+  await receiver.receiveMessage(reader);
+  let result = decode<T>(reader);
+  equal(reader.remaining, 0);
+  return result;
+}
+
+/** What `error` is, as text. */
+function describe(error: Error): String {
+  return match (error) {
+    case ParseFailure {message, line, found}: `parse ${message} ${line} ${found}`
+    case Hooked {message, line, hook}: `hooked ${message} ${line} ${hook()}`
+    case Tagged {message, line, tags}: `tagged ${message} ${line} ${tags.length}`
+    case LineError {message, line}: `line ${message} ${line}`
+    case Callback {message, call}: `callback ${message} ${call()}`
+    case Wrapped {message, cause}: `wrapped ${message} (${describe(cause)})`
+    case IndexOutOfBoundsError {message, index, length}: `bounds ${message} ${index} ${length}`
+    case Checked {message, low, high, check}: `checked ${message} ${low} ${high} ${check(low)}`
+    case RangeError {message, low, high}: `range ${message} ${low} ${high}`
+    case Carrying<i32> {message, carried}: `carrying ${message} ${carried}`
+    case Carrying<() => i32> {message, carried}: `carrying a function ${message} ${carried()}`
+    case _: `error ${error.message}`
+  };
+}
+
+/** The errors of the tests, one of each class. */
+function errors() {
+  let all = new FixedArray<Error>(11, new Error('plain'));
+  all[1] = new LineError('at a line', 4);
+  all[2] = new ParseFailure('no brace', 9, ';');
+  all[3] = new Hooked('with a hook', 2, () => 5);
+  all[4] = new Callback('with a call', () => 6);
+  all[5] = new IndexOutOfBoundsError(3, 2);
+  all[6] = new Wrapped('outer', new ParseFailure('inner', 1, '}'));
+  all[7] = new Checked('out of range', 1, 8, (value) => value > 0);
+  all[8] = new Tagged('with tags', 6, ['a', 'b']);
+  all[9] = new Carrying<i32>('a number', 21);
+  all[10] = new Carrying<() => i32>('a function', () => 22);
+  return all;
+}
+
+/** What each of `errors()` is after it crossed. */
+let arrivals = [
+  'error plain',
+  'line at a line 4',
+  'parse no brace 9 ;',
+  // The nearest class above `Hooked` that a message can hold.
+  'line with a hook 2',
+  'error with a call',
+  'bounds Index out of bounds 3 2',
+  'wrapped outer (parse inner 1 })',
+  // `Guarded`, the class right above `Checked`, has no instances, so
+  // the copy is an instance of `RangeError`, which the tests never make.
+  'range out of range 1 8',
+  'line with tags 6',
+  'carrying a number 21',
+  'error a function',
+];
+
+/** Sends back each error it gets. */
+async function echoErrors(errors: Own<Receiver<Error>>,
+    answers: Own<Sender<Error>>): Future<void> {
+  for await (let error in errors) {
+    await answers.send(error);
+  }
+}
+
+/** Answers each number with an error, or with the number when it is even. */
+async function failOdd(numbers: Own<Receiver<i32>>,
+    answers: Own<Sender<Result<i32, Error>>>): Future<void> {
+  for await (let number in numbers) {
+    if (number % 2 == 0) {
+      await answers.send((true, number));
+    } else {
+      await answers.send((false, new LineError('odd', number)));
+    }
+  }
+}
+
+export let tests = suite('errors in worker messages', () => {
+  test('the errors are what the tests take them for before they cross', () => {
+    let all = errors();
+    equal(describe(all[3]), 'hooked with a hook 2 5');
+    equal(describe(all[4]), 'callback with a call 6');
+    equal(describe(all[2]), arrivals[2]);
+    equal(describe(all[7]), 'checked out of range 1 8 true');
+    equal(describe(all[8]), 'tagged with tags 6 2');
+    equal(describe(all[10]), 'carrying a function a function 22');
+  });
+
+  test('an error arrives as its class, or as the nearest class a message can hold', async () => {
+    let all = errors();
+    for (let index in 0..all.length) {
+      let arrived = await crossing<Error>(all[index]);
+      equal(describe(arrived), arrivals[index]);
+    }
+  });
+
+  test('a class of errors is the type of a message', async () => {
+    let lines = new FixedArray<LineError>(3, new LineError('at a line', 4));
+    lines[1] = new ParseFailure('no brace', 9, ';');
+    lines[2] = new Hooked('with a hook', 2, () => 5);
+    let expected = ['line at a line 4', 'parse no brace 9 ;', 'line with a hook 2'];
+    for (let index in 0..lines.length) {
+      let arrived = await crossing<LineError>(lines[index]);
+      equal(describe(arrived), expected[index]);
+    }
+    let failure = await crossing<ParseFailure>(new ParseFailure('eof', 12, ''));
+    equal(failure.line, 12);
+  });
+
+  test('the stack trace crosses as text', async () => {
+    let all = errors();
+    for (let index in 0..all.length) {
+      let sent = all[index];
+      let trace = sent.getStackTrace();
+      // The host of the tests gives every error a stack trace.
+      isTrue(trace != null);
+      let arrived = await crossing<Error>(sent);
+      equal(arrived.getStackTrace() ?? '<none>', trace ?? '<none>');
+    }
+  });
+
+  test('null, arrays and an error in two places', async () => {
+    let none: Error | null = null;
+    isTrue(await crossing<Error | null>(none) == null);
+    let some: Error | null = new LineError('there', 3);
+    let arrived = await crossing<Error | null>(some);
+    isTrue(arrived != null);
+    if (arrived != null) {
+      equal(describe(arrived), 'line there 3');
+    }
+
+    let all = errors();
+    let twice = new FixedArray<Error>(3, all[3]);
+    twice[1] = all[2];
+    let list = await crossing<FixedArray<Error>>(twice);
+    equal(list.length, 3);
+    equal(describe(list[0]), 'line with a hook 2');
+    equal(describe(list[1]), 'parse no brace 9 ;');
+    isTrue(list[0] === list[2]);
+  });
+
+  test('an error is one side of a Result', async () => {
+    let worker = spawn(failOdd);
+    let expected = ['4', 'line odd 7', '10'];
+    let numbers = [4, 7, 10];
+    for (let index in 0..numbers.length) {
+      isTrue(await worker.send(numbers[index]));
+      if (let (true, answer) = await worker.receive()) {
+        let text = match (answer) {
+          case (true, let number): `${number}`
+          case (false, let error): describe(error)
+        };
+        equal(text, expected[index]);
+      } else {
+        isTrue(false, 'the worker closed before its answer');
+      }
+    }
+    worker.close();
+  });
+
+  test('a worker gets errors and sends them back', async () => {
+    let worker = spawn(echoErrors);
+    let all = errors();
+    for (let index in 0..all.length) {
+      isTrue(await worker.send(all[index]));
+      if (let (true, answer) = await worker.receive()) {
+        equal(describe(answer), arrivals[index]);
+      } else {
+        isTrue(false, 'the worker closed before its answer');
+      }
+    }
+    worker.close();
+  });
+});

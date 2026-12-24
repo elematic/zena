@@ -60,7 +60,11 @@ Built, with the document that describes each:
     [unions of classes and interfaces](#unions-of-classes) such as
     `Start | Stop` and `Shape | String`. A record can have
     [optional fields](#optional-fields-of-a-record), and a field can
-    have the type `Sendable` itself. These do not work yet: the other
+    have the type `Sendable` itself. A message can hold an
+    [`Error`](#errors), so a worker can answer with a
+    `Result<T, Error>`. An error of any class can be sent. It arrives
+    as an instance of its class or of a class above it, with the
+    sender's stack trace as text. These do not work yet: the other
     classes of the standard library, and a union that has an array or
     a record among its members, or a tuple beside a class.
   - Channels of values: `Sender<T>`, `Receiver<T>` and `channel<T>()`.
@@ -75,9 +79,10 @@ Built, with the document that describes each:
     `takeFrom` takes it out of the `MessageReader` on the other side.
   - `for await` over a `Receiver<T>` and over a `Worker<In, Out>`.
 
-Not built: the rest of stage 2 (an `Error` in a message, and an encoder
-that a class writes for itself), stages 3 to
-8 under [Design](#design), and starting a worker on a JavaScript host. The choices that are still open are listed under
+Not built: the last part of stage 2, an encoder that a class writes for
+itself, which waits for a program that needs one
+([What a copy skips](#what-a-copy-skips)); stages 3 to
+8 under [Design](#design); and starting a worker on a JavaScript host. The choices that are still open are listed under
 [Decisions](#decisions), each with a recommendation.
 
 ## Overview
@@ -1076,10 +1081,14 @@ programs import it from `zena:worker`. These types are Sendable:
   ([Channel ends in a message](#channel-ends-in-a-message)). Remote
   objects and byte buffers come later. The value moves.
 - A `FunctionId<F>`. It crosses as its number.
-- An `Error`. A subclass whose fields are all Sendable arrives as that
-  subclass. Any other arrives as a plain `Error` with the same message
-  and the name of its class. The stack trace crosses as text in both
-  cases.
+- `Error`, and a class that extends it, directly or through other
+  classes, whose fields are all Sendable, whether or not other classes
+  can extend it. A value of the type `Error` can be an instance of a
+  class with a field that is not Sendable, such as a function. The copy
+  is then an instance of the nearest class that the original's class
+  extends and that a message can hold, without the fields declared below
+  that class. `Error` itself is always such a class. The stack trace
+  crosses as text ([Errors](#errors)).
 
 These are not: a closure, `Borrow<T>`, `Future<T>`, `Stream<T>`, a host
 reference such as a JavaScript object, and a resource class the host
@@ -1099,7 +1108,9 @@ already says so. Swift treats its `Sendable` the same way.
 
 #### What a copy preserves
 
-A copy has the same class as the original and equal fields. Within one
+A copy has the same class as the original and equal fields. The one
+exception is an error of a class that a message cannot hold
+([Errors](#errors)). Within one
 message, a class instance that is reached twice arrives as one object.
 Suppose a message holds a `Symbol` and the `Node` that declares it, and
 the `Symbol` has a field that points to that `Node`. After decoding, the
@@ -1234,15 +1245,70 @@ no version, it changes with every build, and nothing but a channel
 between instances of one build reads it. Data that is stored or leaves
 the program goes through `zena:json`, protobuf or CBOR, as it does today.
 
+For the same reason a decoder does not check that a value it reads
+belongs to its type. It does not evaluate the `where` condition of a
+refinement type, it does not compare a text with the literals of a type
+such as `'read' | 'write'`, and it runs no `invariant` of a class.
+
+The checks a decoder does make keep it from reading outside the
+message, from making an array larger than the message could fill, and
+from handing out an object as a class it is not:
+
+- The bytes it is about to read are in the message.
+- An array's length fits in the bytes that are left.
+- A message writes a number for the class of an instance of a type with
+  several classes
+  ([Types with several classes](#types-with-several-classes)), and a
+  number for the member of a union that a value is. The decoder checks
+  that the type has a class or a member with that number.
+- A message writes an instance once, and a number where the instance is
+  reached again
+  ([How the encoder knows an instance](#how-the-encoder-knows-an-instance)).
+  The decoder checks that the object it read under that number is an
+  instance of the class it is reading now.
+
+A message that is read as another type than it was written as can fail
+one of these. A program can cause that by calling `decode` on a message
+it received as bytes, or by making a `Receiver<T>` from a `ByteReceiver`
+whose senders write another type. Such a message can also pass all
+four, and then the program gets wrong values of the right types.
+
+So the rule is: the decoder of a type trusts its encoder, because one
+run of the compiler wrote both. Today the two are functions of one
+module. With the worker modules of
+[stage 8](#stage-8-worker-modules-and-parallel-loops) they can be in two
+modules, which one run of the compiler still emits from one program. The
+rule would stop holding if two modules that were compiled separately
+exchanged these messages. The module that reads would then have to check
+each value against its own declaration of the type, the conditions,
+literals and invariants included, and the two would have to agree on the
+layout of a message, which today is whatever one run of the compiler
+chose. Nothing in this design sends a message between separately
+compiled modules. Where a program works with code that was compiled
+separately, that code is an extension (`zena:extensions`), and the two
+exchange values through a WIT interface. The host copies those values
+and checks them against the interface's types as they cross.
+
 A copy cannot carry what only means something in its own instance. An
 index into a module-level table is an example: the receiver's table is a
 different table. For those cases a class declares a pair of functions,
 `[Sendable.encode]` and a static `[Sendable.decode]`, and the compiler
 calls them in place of the field-by-field ones. A class of interned
 names sends the name's text and interns it again in `decode`. A class
-that holds a cache sends everything but the cache. The pair is not
-built, and what the two functions take and return is
-[decision 12](#decisions).
+that holds a cache sends everything but the cache, and the receiver
+computes the cache again. The pair is not built. It waits until some
+class in a real program needs it, and what the two functions take and
+return, [decision 12](#decisions), stays open until then.
+
+Under the first option of that decision, `encode` returns a value of
+another Sendable type and `decode` takes one. The type that `encode`
+returns has to be the type that `decode` takes. The interface does not
+have to become `Sendable<W>`, with `W` for that type, to make sure of
+it. Both functions are declared on one class, so the compiler compares
+the two types where it checks the class. `Sendable<W>` would be needed
+only if a generic function called `encode` on a value of its own type
+parameter `T extends Sendable<W>`. No program has a reason to call the
+pair: the compiler's encoders and decoders call it.
 
 When `decode` runs is open too, whatever the pair looks like. A decoder
 fills in two kinds of parts only after every class instance in the
@@ -1958,6 +2024,140 @@ in its place, which are an `Instant` and a `String`. The receiver looks
 the zone up by that name, with `loadTimeZone`, and calls
 `ZonedDateTime.fromInstant`.
 
+##### Errors
+
+```zena
+class LineError extends Error {
+  line: i32;
+  new(message: String, this.line) : super(message);
+}
+
+final class ParseFailure extends LineError {
+  found: String;
+  new(message: String, line: i32, this.found) : super(message, line);
+}
+
+final class Rejected extends LineError {
+  retry: () => void;
+  new(message: String, line: i32, this.retry) : super(message, line);
+}
+
+async function parseAll(
+  sources: Own<Receiver<String>>,
+  results: Own<Sender<Result<i32, Error>>>,
+): Future<void> {
+  // ...
+}
+```
+
+A message can hold an `Error`, so the worker above can answer each
+source with a number or with what went wrong. `Error` is a class that
+others extend, and neither it nor `LineError` declares `Sendable`. Any
+other class that others extend has to declare it before a message can
+hold it. Errors are the exception because a program throws errors of
+classes from every library it uses, and those classes were written
+without workers in mind.
+
+In this section a class under `Error` is a class that extends it,
+directly or through other classes, and an error class is `Error` or a
+class under it. There is a rule for types and a rule for values.
+
+The rule for types is the checker's. An error class is Sendable when
+its fields are, whether or not other classes can extend it. So `Error`,
+`LineError` and `ParseFailure` can each be the type of a message.
+`Rejected` cannot: the checker reports its field `retry`, which is a
+function.
+
+An abstract class under `Error` is not Sendable by its fields. Under the
+rule for values below, an instance can arrive as an instance of the
+class that the message's type names, when a message can hold none of the
+classes between. An abstract class has no instances, so with one as the
+type there would be nothing for such an instance to arrive as. An
+abstract class under `Error` therefore declares `Sendable` before it can
+be the type of a message, as a class that is not an error class does,
+and the checker then checks the fields of every class under it.
+
+The rule for values is the encoder's. A value of the type `Error` can
+be an instance of any class under it, `Rejected` included, and the
+checker cannot know which. The encoder of `Error` is the encoder of an
+[open type](#types-with-several-classes), with one difference. When a
+message cannot hold an instance's class, the encoder goes up from that
+class through the classes it extends, and writes the instance as an
+instance of the first one that a message can hold. It passes over a
+class that has no instances of its own, which is an abstract class or a
+sealed one. The copy has the fields of the class it was written as,
+and none of the fields declared below that class. A `Rejected` arrives
+as a `LineError` with its `message` and its `line`, and without `retry`.
+An instance of a class right under `Error` with a function in a field
+arrives as an instance of `Error` itself, with its `message`. The copy
+does not say which class the original had.
+
+That rule counts a class as one that a message cannot hold in two
+cases. In the first, one of the class's fields is not Sendable. In the
+second, every field is Sendable by the checker's rule, and the compiler
+has no encoder or no decoder for the type of one of them. There are two
+such types. One is a `final` class of the standard library that does not
+declare `Sendable`: the checker takes it to be Sendable by its fields,
+and the compiler writes an encoder only for a library class that
+declares it
+([The standard library's collections](#the-standard-librarys-collections)).
+The other is an `ImmutableArray`, which
+[a decoder cannot make](#an-array-whose-elements-cannot-be-assigned).
+For a class that is not an error class, the second case is an error when
+the program is compiled. For an error class it is not. If it were, a
+program that sends an `Error` would stop compiling when a library it
+uses adds such a field to one of its error classes.
+
+The rule for values is the same when the type of the message is a class
+under `Error` and not `Error` itself. A `Rejected` in a message of the
+type `LineError` arrives as a `LineError`. The encoder goes up no
+further than the type of the message. So when the class that the type
+names is itself in the second case, there is nothing to write its
+instances as, and the compiler reports the error of the second case, as
+it does for a class that is not an error class.
+
+To build this, the compiler changes the list of classes of the open
+type. By the ordinary rule the list has each class that the program
+makes an instance of, so it would have `Rejected`. It has `LineError` in
+its place, also in a program that has no `new LineError(...)`: the
+decoder makes the instances of `LineError` that arrive. The encoder
+tests an instance against the classes of the list, and the test for
+`LineError` passes for a `Rejected`.
+
+An `Error` records the calls that were running when it was constructed,
+and `getStackTrace()` gives them as text. The copy keeps the original's
+stack trace: the encoder writes the text, and `getStackTrace()` of the
+copy returns that text. An error that a worker constructed and its
+parent logs then shows where in the worker's code that was. The text
+does not say which worker it was, and it has nothing about where the
+copy was read. On a host that gives no stack traces, neither the
+original nor the copy has one.
+
+The stack trace is most of the bytes of such a message. In a program
+compiled without `-g`, where a stack trace names each function by its
+number, a stack trace of 15 calls is 710 bytes, and the rest of an
+`Error` with a short `message` is 24. With `-g` the text has the
+functions' names and is longer. In a program that the `zena` command
+runs, an `Error` already holds its stack trace as text, so the encoder
+formats nothing. On a JavaScript host an `Error` holds a JavaScript
+object for its stack, which the host turns into text when the program
+asks, and Zena's runtime there has no function that makes such an
+object from a text. When
+workers run there ([stage 6](#stage-6-javascript-hosts)), a copy has no
+stack trace until the runtime gets that function.
+
+What a copy should have for a stack trace is
+[decision 13](#decisions). The other options are to send no stack
+trace, which makes an error in a message small and leaves a failure in
+a worker without the place it happened; to give the copy the stack of
+the place where it was read, which the code that reads it already
+knows; and to give it both, the original's text and then the stack of
+the place where it was read. Java's RMI gives both, and Python's
+`multiprocessing` sends the worker's traceback as text, as this design
+does. Giving both fits [stage 3](#stage-3-lifetime), where `join()`
+throws a copy of a worker's error in the parent: the copy's stack trace
+could have the worker's text and then the place of the `join`.
+
 ##### An array whose elements cannot be assigned
 
 An `ImmutableArray<T>`, which is what an array literal is, can be
@@ -2533,10 +2733,9 @@ stage it needs.
    receiver or a worker; channel ends in messages; unions of tuples;
    unions of classes and interfaces; records with optional fields; a
    field of the
-   type `Sendable`.
-   Left, in this order:
-   an `Error` in a message, and an encoder that a class writes for
-   itself ([decision 12](#decisions)).
+   type `Sendable`; an `Error` in a message.
+   Left: an encoder that a class writes for itself
+   ([decision 12](#decisions)), when a program needs one.
 3. Stop on drop and on cancellation, `join()`, errors across, and
    interruption of a worker that does not await.
 4. `WorkerPool`, `run` and `map` for top-level functions; then closures.
@@ -2555,8 +2754,9 @@ needs stage 4.
 ## Decisions
 
 Each row is a choice. The first option is the recommendation. Rows 2
-and 3 are decided, as their first option; the others are still open.
-What is built follows the first option of row 11.
+and 3 are decided, as their first option. Row 12 waits until some class
+needs an encoder of its own. The others are still open. Rows 11 and 13
+are open and built already, as their first option.
 
 | #   | Question                                             | Options                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | --- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -2572,6 +2772,7 @@ What is built follows the first option of row 11.
 | 10  | Whether an `ImmutableArray` can be in a message      | **It is not Sendable.** The checker reports it where the type is named, with its place in the source, and a program sends `fixed([1, 2, 3])`. A class with an `ImmutableArray` field is then not Sendable either. / It is Sendable, a message can be written from one, and reading one is an error when the compiler generates code. This is what is built: [An array whose elements cannot be assigned](#an-array-whose-elements-cannot-be-assigned). / `ImmutableArray` is built over a Wasm array that can be assigned, so a decoder can fill it: an `ImmutableArray<Dog>` is then no longer an `ImmutableArray<Animal>` without a copy.                                                                                                                                                                                                                   |
 | 11  | Whether a bare array keeps its identity in a message | **No: a `FixedArray` that a message reaches twice arrives as two arrays, and a class around an array arrives as one object.** A WebAssembly array has no field for a number, and this costs nothing per array ([Arrays](#arrays)). / Yes, with a list of the arrays written to the message, which the encoder searches for each array it reaches: a message of a thousand arrays makes half a million comparisons. / Yes, by making `FixedArray` a class around the WebAssembly array: every array is then two objects, and every element is read through one more field.                                                                                                                                                                                                                                                                                     |
 | 12  | How a class writes its own encoder                   | **It gives a value that stands for it: `[Sendable.encode](): W` returns a value of a Sendable type `W` that the class picks, and a static `[Sendable.decode](wire: W)` makes the object from one.** The compiler's encoder for `W` writes that value and its decoder reads it, so a class of interned names gives its text and a class with a cache gives a record of its other fields. The class never touches the bytes of a message. / `[Sendable.encode](writer)` and a static `[Sendable.decode](reader)`, which take the `MessageWriter` and `MessageReader` of `zena:worker`: the class chooses its bytes. `Sendable` is declared in `zena:core`, which would then have to declare the writer and the reader too, and the class calls the writer once for each field, where the compiler's encoders reserve the bytes of a whole record with one call. |
+| 13  | What a copy of an `Error` has for a stack trace      | **The sender's, as text.** `getStackTrace()` of the copy gives where in the sender's code the error was made. The text is most of the message, about 700 bytes for 15 calls ([Errors](#errors)). / None: an error in a message is small, and a failure in a worker arrives without the place it happened. / The stack of the place where the copy was read: the reader's code already knows that place. / Both, the sender's text and then the reader's stack, as Java's RMI does: fits the `join()` of stage 3, and is not built.                                                                                                                                                                                                                                                                                                                            |
 
 ## Alternatives considered
 

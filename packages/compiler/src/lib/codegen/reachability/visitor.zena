@@ -5,7 +5,7 @@ import {
 } from '../value-equality.zena';
 import {
   ElementsPart, EndPart, MessagePart, NotBuiltPart, NullablePart, ObjectPart, OpenPart,
-  ClassUnionPart, RecordPart, ScalarPart, TextPart, TuplePart, TupleUnionPart,
+  ClassUnionPart, RecordPart, ScalarPart, StackPart, TextPart, TuplePart, TupleUnionPart,
   messageClassFieldTypes,
   messageCountFunction,
   messageCountedElement, messageDefineFunction, messageEndFunction, messageEndIsTyped,
@@ -13,10 +13,11 @@ import {
   messageEnterFunction, messageFunctionType, messageHoldsObject, messageKey,
   messageLeaveFunction, messageLibrary, messageNextReadFunction,
   messageNextWriteFunction, messageObjectFunction, messageOpenFunction, messagePartOf,
-  messageReadHolderFunction, messageReadLaterFunction, messageReadStringFunction,
+  messageReadHolderFunction, messageReadLaterFunction, messageReadStackFunction,
+  messageReadStringFunction,
   messageRecordFields, messageRoomFunction, messageTakeFunction, messageUnionParts,
-  messageWriteHolderFunction, messageWriteLaterFunction, messageWriteStringFunction,
-  messageWrongObjectFunction,
+  messageWriteHolderFunction, messageWriteLaterFunction, messageWriteStackFunction,
+  messageWriteStringFunction, messageWrongObjectFunction,
 } from '../message-codec.zena';
 import {
   Referrer, ReachabilityContext, TypeLowererInterface, ReachabilityVisitorInterface,
@@ -1440,7 +1441,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
             "encoders for numbers, booleans, enums, strings, tuples, unions of " +
             "tuples, unions of classes and interfaces, records, arrays, " +
             "classes and interfaces of the program, 'Sendable' itself, the standard library's classes that " +
-            "declare 'Sendable' (its collections and 'Box'), and 'T | null' " +
+            "declare 'Sendable' (its collections and 'Box'), 'Error' and the classes " +
+            "under it, and 'T | null' " +
             "of these " +
             "(docs/design/concurrency.md, stage 2)."
         );
@@ -1459,6 +1461,11 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
       case TextPart: {
         this.#queueMessageHelper(encodes, true);
+        return;
+      }
+      case StackPart: {
+        this.queueStdlibFunction(messageLibrary,
+            if (encodes) messageWriteStackFunction else messageReadStackFunction);
         return;
       }
       case NullablePart {inner}: {

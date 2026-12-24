@@ -30,7 +30,7 @@ import { boxedTupleUnionLayout, typeToValType } from '../type-mapping.zena';
 import {
   ClassUnionPart, ElementsPart, EndPart, MessagePart, MessageScalar, NotBuiltPart, NothingPart,
   NullablePart,
-  ObjectPart, OpenPart, RecordPart, ScalarPart, TextPart, TuplePart, TupleUnionPart,
+  ObjectPart, OpenPart, RecordPart, ScalarPart, StackPart, TextPart, TuplePart, TupleUnionPart,
   messageClassFields,
   messageCountFunction, messageCountedElement, messageDefineFunction, messageEndFunction,
   messageEndIsTyped, messageEnterFunction,
@@ -38,10 +38,11 @@ import {
   messageKey, messageLeaveFunction, messageLibrary, messageNextReadFunction,
   messageNextWriteFunction, messageObjectFunction, messageOpenFunction,
   messagePartOf, messageReadHolderFunction, messageReadLaterFunction,
-  messageReadStringFunction, messageRecordFields, messageRefusedClassFunction,
+  messageReadStackFunction, messageReadStringFunction, messageRecordFields,
+  messageRefusedClassFunction,
   messageRoomFunction, messageScalarSize, messageTakeFunction, messageUnionParts,
-  messageWriteHolderFunction, messageWriteLaterFunction, messageWriteStringFunction,
-  messageWrongObjectFunction,
+  messageWriteHolderFunction, messageWriteLaterFunction, messageWriteStackFunction,
+  messageWriteStringFunction, messageWrongObjectFunction,
 } from '../message-codec.zena';
 import {
   IrBody, IrOp, IrRefField, IrRefFunc, IrRefGlobal, IrRefType,
@@ -313,6 +314,9 @@ function encodeValue(cx: LoweringContext, t: Type, writer: i32, value: i32): voi
       cx.b.switchTo(doneB);
     }
     case NothingPart: {}
+    case StackPart: {
+      callHelper(cx, messageWriteStackFunction, twoValues(writer, value));
+    }
     case NotBuiltPart {what}: {
       bail(cx, `message of ${what}`);
     }
@@ -1111,6 +1115,7 @@ function decodeValue(cx: LoweringContext, t: Type, reader: i32): i32 {
       merged
     }
     case NothingPart: cx.b.emit(IrOp.ref_null, typeToValType(cx.wasm, t), -1, -1)
+    case StackPart: callHelper(cx, messageReadStackFunction, oneValue(reader))
     case NotBuiltPart {what}: bail(cx, `message of ${what}`)
     case OpenPart {type}: callDecoder(cx, type, reader, true)
     case EndPart {end}: {
