@@ -10,7 +10,7 @@ import {
   RecordType, TupleType, MixinType, ErasedType, erasedType, countCodegenFunctionType,
   countCodegenSubstitution, classShapeStamp, interfaceShapeStamp, internFunctionType, mergeRow, mergeTupleRow,
   copyRecursiveAliasKeys, hasRecursiveAliasKeys, scopedFieldNames, typeContainsTypeParameter,
-  instantiateTypeAliasType, isOwnershipWrapper, normalizeUnionType, OwnershipHandle,
+  instantiateTypeAliasType, isOwnershipWrapper, isStackRef, normalizeUnionType, OwnershipHandle,
   ownershipHandleInner, ownershipHandleOf } from '../types.zena';
 import { 
   WasmModule, WasmStruct, WasmField, WasmSignature, WasmFunction, RecordDispatchInfo,
@@ -188,6 +188,33 @@ function concreteSatisfiesStringable(
   };
 }
 
+/** Whether `declared` is `Sendable` or extends it. */
+function extendsSendableInCodegen(wasm: WasmModule, declared: InterfaceType): boolean {
+  if (isWellKnown(WellKnown.SendableInterface, declared.name, declared.sourcePath)) {
+    return true;
+  }
+  let parameters = getInterfaceTypeParameters(declared);
+  for (let extended in declared.extendsList) {
+    let resolved = substituteTypeParamsInCodegen(
+      wasm, parameters, declared.typeArguments, extended
+    );
+    if (resolved is InterfaceType && extendsSendableInCodegen(wasm, resolved)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether a value of the concrete type `t` can be put in a worker
+ * message: the checker's rule (checker/sendable.zena), asked again
+ * where only code generation knows the type. The message encoders ask
+ * it of each class of errors (codegen/message-codec.zena).
+ */
+export function concreteIsSendable(wasm: WasmModule, t: Type): boolean {
+  return concreteSatisfiesSendable(wasm, t, new Set<String>(), new Set<String>());
+}
+
 /**
  * Whether the concrete type `arg` satisfies `Sendable` without
  * declaring it: the checker's rule (checker/sendable.zena), for a
@@ -198,13 +225,9 @@ function concreteSatisfiesStringable(
 function concreteSatisfiesSendable(
   wasm: WasmModule,
   arg: Type,
-  constraint: InterfaceType,
   seen: Set<String>,
   walked: Set<String>
 ): boolean {
-  if (!isWellKnown(WellKnown.SendableInterface, constraint.name, constraint.sourcePath)) {
-    return false;
-  }
   var t = arg;
   while (true) {
     if (isOwnershipWrapper(t)) {
@@ -213,6 +236,10 @@ function concreteSatisfiesSendable(
       let end = ownershipHandleInner(t);
       return ownershipHandleOf(t) == OwnershipHandle.Own && end is ClassType &&
           isChannelEndClass(end.name, end.sourcePath);
+    }
+    if (isStackRef(t)) {
+      // The stack an `Error` was made on is sent as its text.
+      return true;
     }
     if (t is TypeAliasType) {
       t = t.target;
@@ -224,19 +251,19 @@ function concreteSatisfiesSendable(
     case FunctionType | AnyRefType | EqRefType | ExternRefType | MixinType |
         TypeParameterType | ErasedType: false
     case ArrayType {elementType}:
-      concreteSatisfiesSendable(wasm, elementType, constraint, seen, walked)
+      concreteSatisfiesSendable(wasm, elementType, seen, walked)
     case TupleType {elementTypes}:
-      allSatisfySendable(wasm, elementTypes, constraint, seen, walked)
+      allSatisfySendable(wasm, elementTypes, seen, walked)
     case InlineTupleType {elementTypes}:
-      allSatisfySendable(wasm, elementTypes, constraint, seen, walked)
+      allSatisfySendable(wasm, elementTypes, seen, walked)
     case InlineRecordType {record}:
-      concreteSatisfiesSendable(wasm, record, constraint, seen, walked)
-    case UnionType {types}: allSatisfySendable(wasm, types, constraint, seen, walked)
+      concreteSatisfiesSendable(wasm, record, seen, walked)
+    case UnionType {types}: allSatisfySendable(wasm, types, seen, walked)
     case RecordType as record: {
       var all = !record.isExistential;
       if (all) {
         for (let {value} in record.properties) {
-          if (!concreteSatisfiesSendable(wasm, value, constraint, seen, walked)) {
+          if (!concreteSatisfiesSendable(wasm, value, seen, walked)) {
             all = false;
             break;
           }
@@ -244,8 +271,8 @@ function concreteSatisfiesSendable(
       }
       all
     }
-    case InterfaceType as declared: concreteInterfaceExtends(wasm, declared, constraint)
-    case ClassType as ct: concreteClassSatisfiesSendable(wasm, ct, constraint, seen, walked)
+    case InterfaceType as declared: extendsSendableInCodegen(wasm, declared)
+    case ClassType as ct: concreteClassSatisfiesSendable(wasm, ct, seen, walked)
     case _: true
   };
 }
@@ -253,22 +280,33 @@ function concreteSatisfiesSendable(
 function allSatisfySendable(
   wasm: WasmModule,
   types: Array<Type>,
-  constraint: InterfaceType,
   seen: Set<String>,
   walked: Set<String>
 ): boolean {
   for (let part in types) {
-    if (!concreteSatisfiesSendable(wasm, part, constraint, seen, walked)) {
+    if (!concreteSatisfiesSendable(wasm, part, seen, walked)) {
       return false;
     }
   }
   return true;
 }
 
+/** Whether `ct` is the standard library's `Error` or a class under it. */
+export function isErrorClassInCodegen(ct: ClassType): boolean {
+  var level: ClassType | null = ct;
+  while (level != null) {
+    let current = level;
+    if (isWellKnown(WellKnown.ErrorClass, current.name, current.sourcePath)) {
+      return true;
+    }
+    level = current.superType;
+  }
+  return false;
+}
+
 function concreteClassSatisfiesSendable(
   wasm: WasmModule,
   ct: ClassType,
-  constraint: InterfaceType,
   seen: Set<String>,
   walked: Set<String>
 ): boolean {
@@ -277,21 +315,14 @@ function concreteClassSatisfiesSendable(
   }
   let onType = ct.onType;
   if (ct.isExtension && onType != null) {
-    return concreteSatisfiesSendable(wasm, onType, constraint, seen, walked);
+    return concreteSatisfiesSendable(wasm, onType, seen, walked);
   }
   if (ct.isResource) {
     // A type argument that is an `Own<R>` reads as `R` here
     // (`eraseTypeArgument`), and the other handles do not.
     return isChannelEndClass(ct.name, ct.sourcePath);
   }
-  var ancestor: ClassType | null = ct;
-  while (ancestor != null) {
-    if (isWellKnown(WellKnown.ErrorClass, ancestor.name, ancestor.sourcePath)) {
-      return true;
-    }
-    ancestor = ancestor.superType;
-  }
-  if (concreteClassDeclaresSendable(wasm, ct, constraint)) {
+  if (concreteClassDeclaresSendable(wasm, ct)) {
     return true;
   }
   // A class reached again, through its own fields, through another
@@ -302,13 +333,13 @@ function concreteClassSatisfiesSendable(
   let guardKey = getClassKey(ct) as String;
   // The class or a superclass declares it in a `when` block, which
   // this walk decides, as the checker's does (`blocksObstacle`).
-  let blocks = sendableBlocksInCodegen(wasm, ct, constraint);
+  let blocks = sendableBlocksInCodegen(wasm, ct);
   if (blocks.length == 1) {
     if (walked.has(guardKey)) {
       return true;
     }
     walked.add(guardKey);
-    return sendableBlockHolds(wasm, blocks[0], constraint, seen, walked);
+    return sendableBlockHolds(wasm, blocks[0], seen, walked);
   }
   if (blocks.length > 1) {
     if (walked.has(guardKey)) {
@@ -319,14 +350,17 @@ function concreteClassSatisfiesSendable(
     for (let block in blocks) {
       let apart = new Set<String>();
       apart.add(guardKey);
-      if (sendableBlockHolds(wasm, block, constraint, seen, apart)) {
+      if (sendableBlockHolds(wasm, block, seen, apart)) {
         walked.add(guardKey);
         return true;
       }
     }
     return false;
   }
-  if (!ct.isFinal && !ct.isSealed) {
+  // `Error` and a class under it go by their fields though other
+  // classes can extend them, as the checker has it (`classObstacle`).
+  let sliced = !ct.isAbstract && isErrorClassInCodegen(ct);
+  if (!ct.isFinal && !ct.isSealed && !sliced) {
     return false;
   }
   if (walked.has(guardKey)) {
@@ -345,7 +379,7 @@ function concreteClassSatisfiesSendable(
       let fieldType = substituteTypeParamsInCodegen(
         wasm, source.typeParameters, current.typeArguments, value.type
       );
-      if (!concreteSatisfiesSendable(wasm, fieldType, constraint, seen, walked)) {
+      if (!concreteSatisfiesSendable(wasm, fieldType, seen, walked)) {
         all = false;
         break;
       }
@@ -355,7 +389,7 @@ function concreteClassSatisfiesSendable(
   let variants = ct.sealedVariants;
   if (all && variants != null) {
     for (let variant in variants) {
-      if (!concreteSatisfiesSendable(wasm, variant, constraint, seen, walked)) {
+      if (!concreteSatisfiesSendable(wasm, variant, seen, walked)) {
         all = false;
         break;
       }
@@ -368,11 +402,7 @@ function concreteClassSatisfiesSendable(
  * Whether `ct`, a superclass or an interface one of them implements
  * declares `Sendable` outside every `when` block.
  */
-function concreteClassDeclaresSendable(
-  wasm: WasmModule,
-  ct: ClassType,
-  sendable: InterfaceType
-): boolean {
+function concreteClassDeclaresSendable(wasm: WasmModule, ct: ClassType): boolean {
   var level: ClassType | null = ct;
   while (level != null) {
     let current = level;
@@ -383,7 +413,7 @@ function concreteClassDeclaresSendable(
       current.implementsList
     };
     for (let implemented in declared) {
-      if (concreteInterfaceExtends(wasm, implemented, sendable)) {
+      if (extendsSendableInCodegen(wasm, implemented)) {
         return true;
       }
     }
@@ -396,11 +426,7 @@ function concreteClassDeclaresSendable(
 final class SendableBlock(declaring: ClassType, conformance: ConditionalConformance)
 
 /** The `when` blocks of `ct` and its superclasses that declare `Sendable`. */
-function sendableBlocksInCodegen(
-  wasm: WasmModule,
-  ct: ClassType,
-  sendable: InterfaceType
-): GrowableArray<SendableBlock> {
+function sendableBlocksInCodegen(wasm: WasmModule, ct: ClassType): GrowableArray<SendableBlock> {
   let blocks = new GrowableArray<SendableBlock>();
   var level: ClassType | null = ct;
   while (level != null) {
@@ -408,7 +434,7 @@ function sendableBlocksInCodegen(
     let source = current.genericSource ?? current;
     for (let conformance in source.conditionalConformances) {
       for (let declared in conformance.implementsList) {
-        if (concreteInterfaceExtends(wasm, declared, sendable)) {
+        if (extendsSendableInCodegen(wasm, declared)) {
           blocks.push(new SendableBlock(current, conformance));
           break;
         }
@@ -427,7 +453,6 @@ function sendableBlocksInCodegen(
 function sendableBlockHolds(
   wasm: WasmModule,
   block: SendableBlock,
-  sendable: InterfaceType,
   seen: Set<String>,
   walked: Set<String>
 ): boolean {
@@ -454,7 +479,7 @@ function sendableBlockHolds(
     ));
     let holds = if (expected is InterfaceType &&
         isWellKnown(WellKnown.SendableInterface, expected.name, expected.sourcePath)) {
-      concreteSatisfiesSendable(wasm, argument, sendable, seen, walked)
+      concreteSatisfiesSendable(wasm, argument, seen, walked)
     } else {
       concreteSatisfiesConstraint(wasm, argument, expected, seen)
     };
@@ -523,7 +548,8 @@ function concreteSatisfiesConstraint(
   if (uExp is InterfaceType) {
     if (concreteSatisfiesHashable(wasm, arg, uExp, seen) ||
         concreteSatisfiesStringable(wasm, arg, uExp, seen) ||
-        concreteSatisfiesSendable(wasm, arg, uExp, seen, new Set<String>())) {
+        (isWellKnown(WellKnown.SendableInterface, uExp.name, uExp.sourcePath) &&
+            concreteSatisfiesSendable(wasm, arg, seen, new Set<String>()))) {
       return true;
     }
     if (uArg is ClassType) {

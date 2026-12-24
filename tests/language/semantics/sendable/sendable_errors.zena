@@ -1,0 +1,95 @@
+// @mode: check
+// `Error` and a class under it go by their fields though other classes
+// can extend them. An instance of a class under them whose fields
+// cannot be sent is sent as the nearest class above it whose fields can
+// (docs/design/concurrency.md, "Errors").
+import { Result } from 'zena:core';
+import { Sendable } from 'zena:worker';
+
+function send<T extends Sendable>(value: T): void {}
+
+// Other classes can extend it, and it declares nothing.
+class LineError extends Error {
+  line: i32;
+  new(message: String, this.line) : super(message);
+}
+
+final class ParseFailure extends LineError {
+  found: String;
+  new(message: String, line: i32, this.found) : super(message, line);
+}
+
+// A copy of one is a `LineError`, so the class itself is no type for a
+// message: a receiver that reads a `Hooked` would call `hook`.
+final class Hooked extends LineError {
+  hook: () => i32;
+  new(message: String, line: i32, this.hook) : super(message, line);
+}
+
+class Callback extends Error {
+  call: () => i32;
+  new(message: String, this.call) : super(message);
+}
+
+// A class that has no instances is nothing a copy can be, so it
+// declares `Sendable` as any class does.
+abstract class Guarded extends Error {
+  new(message: String) : super(message);
+}
+
+abstract class Declared extends Error implements Sendable {
+  new(message: String) : super(message);
+}
+
+// The declaration is inherited, and so is the check of the fields.
+final class Strict extends Declared {
+  action: () => void; // @error: Class 'Strict' is declared 'Sendable', but its field 'action' cannot be sent to a worker: '() => void' is a function.
+  new(message: String, this.action) : super(message);
+}
+
+final class Wrapped extends Error {
+  cause: Error;
+  new(message: String, this.cause) : super(message);
+}
+
+final class Carrying<T> extends Error {
+  carried: T;
+  new(message: String, this.carried) : super(message);
+}
+
+function accepted(
+  plain: Error,
+  line: LineError,
+  failure: ParseFailure,
+  declared: Declared,
+  wrapped: Wrapped,
+  number: Carrying<i32>,
+  maybe: Error | null,
+  outcome: Result<i32, LineError>,
+  many: FixedArray<Error>,
+): void {
+  send(plain);
+  send(line);
+  send(failure);
+  send(declared);
+  send(wrapped);
+  send(number);
+  send(maybe);
+  send(outcome);
+  send(many);
+  // A `Hooked` is an `Error`, and is sent as one.
+  let hooked: Error = new Hooked('with a hook', 2, () => 5);
+  send(hooked);
+}
+
+function rejected(
+  hooked: Hooked,
+  callback: Callback,
+  guarded: Guarded,
+  action: Carrying<() => void>,
+): void {
+  send(hooked); // @error: field 'hook' of 'Hooked' cannot be sent: '() => i32' is a function
+  send(callback); // @error: field 'call' of 'Callback' cannot be sent: '() => i32' is a function
+  send(guarded); // @error: class 'Guarded' can be extended, so it has to declare 'implements Sendable'
+  send(action); // @error: field 'carried' of 'Carrying' cannot be sent: '() => void' is a function
+}

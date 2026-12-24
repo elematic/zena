@@ -495,6 +495,22 @@ are every instantiated class that declares `Sendable`, the standard
 library's collections included, so one field of that type registers a
 function for each of them.
 
+`Error` and the classes under it are open types as well, though they
+declare nothing (docs/design/concurrency.md, "Errors"). The classes
+under one are every instantiated class of errors, and a program has
+many that no author meant for a message. So for a use whose type is a
+class of errors, `#markMessageClasses` asks `messageErrorWrittenAs` of
+`codegen/message-codec.zena` about each class: when a message cannot
+hold the class's fields, the list gets the nearest class above it that
+a message can hold, and not the class. An instance of the class then
+passes the encoder's `ref_test` for the class above, and is written as
+one. The class above may be one the program never instantiates. Its
+decoder is registered like any class's, which instantiates it. The
+field of `Error` for the stack it was made on, a `StackRef | null`, is
+a part of its own (`StackPart`): the visitor queues the standard
+library's `$messageWriteStack` or `$messageReadStack`, which write and
+read the stack trace's text.
+
 An encoder knows an instance it has already written by a number the
 instance holds (docs/design/concurrency.md, "How the encoder knows an
 instance"). Which classes are in messages is not known when class

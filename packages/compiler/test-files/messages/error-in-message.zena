@@ -1,0 +1,33 @@
+// Writes errors as values of the type `Error`. A message cannot hold a
+// `Rejected`, which has a function in a field, or a `Tagged`, whose
+// field is an array that a decoder cannot make. Each is written as a
+// `LineError`, which the program never makes itself.
+import { fixed } from 'zena:core';
+import { MessageWriter, encode } from 'zena:worker';
+
+class LineError extends Error {
+  line: i32;
+  new(message: String, this.line) : super(message);
+}
+
+final class Rejected extends LineError {
+  retry: () => i32;
+  new(message: String, line: i32, this.retry) : super(message, line);
+}
+
+final class Tagged extends LineError {
+  tags: ImmutableArray<String>;
+  new(message: String, line: i32, this.tags) : super(message, line);
+}
+
+export function main(): i32 {
+  using writer = new MessageWriter();
+  let errors = fixed<Error>([
+    new Rejected('not now', 3, () => 1),
+    new Tagged('with tags', 4, ['a', 'b']),
+  ]);
+  for (let error in errors) {
+    encode(writer, error);
+  }
+  return writer.length;
+}

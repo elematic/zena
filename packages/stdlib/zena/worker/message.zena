@@ -17,7 +17,9 @@
  * are.
  */
 
-import { Disposable, Encoding, Sendable, newByteArray } from 'zena:core';
+import {
+  Disposable, Encoding, Sendable, StackRef, formatStackTrace, newByteArray, stackTraceOfText,
+} from 'zena:core';
 import { Memory, defaultAllocator } from 'zena:memory';
 
 let mem = Memory.default;
@@ -824,4 +826,27 @@ export function $messageWriteString(writer: MessageWriter, text: String): void {
 
 export function $messageReadString(reader: MessageReader): String {
   return reader.readString();
+}
+
+/**
+ * Writes what an `Error` keeps of the stack it was made on, as the text
+ * of the stack trace: whether there is one, and then the text.
+ */
+export function $messageWriteStack(writer: MessageWriter, stack: StackRef | null): void {
+  let text = formatStackTrace(stack);
+  writer.writeBoolean(text != null);
+  if (text != null) {
+    writer.writeString(text);
+  }
+}
+
+/**
+ * Reads what `$messageWriteStack` wrote. The copy of the `Error` gives
+ * the sender's stack trace, where this host can keep one from a text.
+ */
+export function $messageReadStack(reader: MessageReader): StackRef | null {
+  if (!reader.readBoolean()) {
+    return null;
+  }
+  return stackTraceOfText(reader.readString());
 }

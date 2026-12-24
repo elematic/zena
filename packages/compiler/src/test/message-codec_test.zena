@@ -323,4 +323,22 @@ export let tests = suite('worker message encoders, as emitted', () => {
     assertFunctionUsesTimes(wat, '$main', 'call $$messageEncodeOpen', 2,
       'a value of the type is written by the function that picks the class');
   });
+
+  test('an error of a class with a function in a field compiles as an Error', async () => {
+    // `Rejected` has no encoder: a function in a field would be an
+    // error. Its instances are written by the encoder of `LineError`.
+    let wat = await watOf(`${fixtures}/error-in-message.zena`);
+    equal(definitions(wat, '$$messageEncodeOpen'), 1);
+    equal(definitions(wat, '$$messageWriteStack'), 1);
+    assertFunctionUses(wat, '$$messageEncode', ['call $$messageWriteStack'],
+      'the stack trace is written as text');
+  });
+
+  test('reading an error class with an array that no decoder makes is an error', async () => {
+    // The checker accepts the class. It is the type of the message, so
+    // there is no class above it to read its instances as.
+    let message = await compileError(`${fixtures}/error-class-not-built.zena`);
+    isTrue(message.contains("cannot be read as 'ImmutableArray<String>'"),
+      `expected the error to name the field's type, got: ${message}`);
+  });
 });

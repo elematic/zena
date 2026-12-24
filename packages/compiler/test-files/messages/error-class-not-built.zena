@@ -1,0 +1,24 @@
+// Reads a value whose type is an error class that a message cannot
+// hold. The checker accepts `Tagged`: its fields are Sendable. The
+// compiler has no decoder for its array, and there is no class between
+// `Tagged` and the type of the message to write the value as.
+import { MessageReader, decode } from 'zena:worker';
+
+class Tagged extends Error {
+  tags: ImmutableArray<String>;
+  new(message: String, this.tags) : super(message);
+}
+
+final class Numbered extends Tagged {
+  line: i32;
+  new(message: String, tags: ImmutableArray<String>, this.line) : super(message, tags);
+}
+
+function made(n: i32): Tagged {
+  return if (n == 0) new Tagged('with tags', ['a']) else new Numbered('with a line', ['b'], n);
+}
+
+export function main(): i32 {
+  using reader = new MessageReader();
+  return decode<Tagged>(reader).tags.length + made(0).tags.length + made(1).tags.length;
+}
