@@ -1,0 +1,102 @@
+// @mode: check
+// Everything that a Sendable value reaches is Sendable. The compiler
+// follows a field's type through collections, records, tuples, unions
+// and case classes, and reads the fields that a mixin adds.
+import { HashMap } from 'zena:collections';
+import { fixed } from 'zena:core';
+import { Sendable } from 'zena:worker';
+
+function send<T extends Sendable>(value: T): void {}
+
+class Open {
+  count: i32 = 0;
+}
+
+class Counter implements Sendable {
+  count: i32 = 0;
+}
+
+// Case classes that are Sendable by their fields, and are not, two
+// levels down.
+class Inner(open: Open)
+class Outer(inner: Inner)
+
+// A class that declares `Sendable` is checked where it is declared.
+class InCollections implements Sendable {
+  byName = new HashMap<String, GrowableArray<Open>>(); // @error: Class 'InCollections' is declared 'Sendable', but its field 'byName' cannot be sent to a worker
+}
+
+class InRecord implements Sendable {
+  entry: {id: i32, pair: (String, FixedArray<() => void>)}; // @error: Class 'InRecord' is declared 'Sendable', but its field 'entry' cannot be sent to a worker
+  new(this.entry);
+}
+
+class InUnion implements Sendable {
+  value: Counter | Open | null = null; // @error: Class 'InUnion' is declared 'Sendable', but its field 'value' cannot be sent to a worker
+}
+
+class InCaseClasses implements Sendable {
+  outer: Outer | null = null; // @error: Class 'InCaseClasses' is declared 'Sendable', but its field 'outer' cannot be sent to a worker
+}
+
+// A mixin's fields are fields of the class it is applied to.
+mixin Clickable {
+  var onClick: (() => void) | null = null;
+}
+
+class Button with Clickable implements Sendable { // @error: Class 'Button' is declared 'Sendable', but its field 'onClick' cannot be sent to a worker
+  label: String = '';
+}
+
+// Also when the class has the declaration from its superclass.
+class Fancy extends Counter with Clickable {} // @error: Class 'Fancy' is declared 'Sendable', but its field 'onClick' cannot be sent to a worker
+
+mixin Cached {
+  #cache: Open | null = null;
+}
+
+class Lookup extends Counter with Cached {} // @error: Class 'Lookup' is declared 'Sendable', but its field '#cache' cannot be sent to a worker: class 'Open'
+
+// A name for a type does not hide the type.
+type Callback = () => void;
+distinct type Handler = () => void;
+
+class InAlias implements Sendable {
+  callback: Callback | null = null; // @error: Class 'InAlias' is declared 'Sendable', but its field 'callback' cannot be sent to a worker
+}
+
+class InDistinct implements Sendable {
+  handler: Handler | null = null; // @error: Class 'InDistinct' is declared 'Sendable', but its field 'handler' cannot be sent to a worker
+}
+
+class InOption implements Sendable {
+  open: Option<Open>; // @error: Class 'InOption' is declared 'Sendable', but its field 'open' cannot be sent to a worker
+  new(this.open);
+}
+
+class InOptionalField implements Sendable {
+  options: {open?: Open} = {}; // @error: Class 'InOptionalField' is declared 'Sendable', but its field 'options' cannot be sent to a worker
+}
+
+interface Named {
+  name(): String;
+}
+
+class InInterface implements Sendable {
+  named: Named | null = null; // @error: Class 'InInterface' is declared 'Sendable', but its field 'named' cannot be sent to a worker: interface 'Named' does not extend 'Sendable'
+}
+
+// A field that a symbol names is a field.
+class Keyed implements Sendable { // @error: Class 'Keyed' is declared 'Sendable', but its field ':hidden' cannot be sent to a worker
+  static symbol hidden;
+  [Keyed.hidden]: Open | null = null;
+}
+
+// A type that declares nothing is checked where it is sent.
+function uses(outer: Outer, counter: Counter): void {
+  send(new HashMap<String, GrowableArray<Counter>>());
+  send({list: fixed([(1, counter)])});
+  send(outer); // @error: field 'inner' of 'Outer' cannot be sent: field 'open' of 'Inner' cannot be sent: class 'Open' does not declare 'implements Sendable'
+  send(new HashMap<String, GrowableArray<Outer>>()); // @error: class 'Open' does not declare 'implements Sendable'
+  send({list: fixed([(1, outer)])}); // @error: class 'Open' does not declare 'implements Sendable'
+}

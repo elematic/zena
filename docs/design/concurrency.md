@@ -35,8 +35,10 @@ Built, with the document that describes each:
 - The first parts of
   [stage 2](#stage-2-sendable-values-and-typed-channels):
   - The compiler knows which types are [Sendable](#sendable-types), and
-    a program can bound a type parameter with `Sendable`. An `Own<T>`
-    does not satisfy it yet.
+    a program can bound a type parameter with `Sendable`. A class is
+    Sendable only when it declares `Sendable`. Case classes with no
+    `var` field and error classes are the exceptions. Of the `Own<T>`
+    types, only an owned end of a channel satisfies the bound.
   - Messages written and read in linear memory: `MessageWriter` and
     `MessageReader` in `zena:worker`, with `sendMessage` and
     `receiveMessage` on a channel's ends and on a worker.
@@ -1056,17 +1058,16 @@ programs import it from `zena:worker`. These types are Sendable:
 
 - Primitives, enums, `String` and `BigInt`.
 - Records, tuples, arrays and unions whose parts are Sendable.
-- A `final` class, a sealed class or a case class whose fields are all
-  Sendable, private fields and the fields of its superclasses included.
-  The class does not have to declare it. A generic class is Sendable for
-  the type arguments that make its fields Sendable, so
-  `HashSet<FileHash>` is and `HashSet<() => void>` is not.
-- A class that other classes can extend, or an interface, when its
-  declaration says so: `interface Shape extends Sendable`. The compiler
-  then checks, at each class that extends or implements it, that the
-  class's fields are Sendable.
-- A generic class that other classes can extend, for the type arguments
-  its declaration names in a `when` block:
+- A class whose declaration says so: `class Job implements Sendable`.
+  The compiler then checks that the class's fields are Sendable, private
+  fields, the fields of its superclasses and the fields that a mixin
+  adds included. A `final` class declares it as any other class does.
+- A class under a class that declares it, and a class that implements
+  an interface whose declaration says so:
+  `interface Shape extends Sendable`. The compiler checks the fields of
+  each such class as well.
+- A generic class, for the type arguments its declaration names in a
+  `when` block:
   `when (K extends Sendable, V extends Sendable) implements Sendable {}`.
   `HashMap`, `MapEntry` and `Box` declare it this way, so
   `HashMap<String, FileHash>` is Sendable and
@@ -1075,6 +1076,13 @@ programs import it from `zena:worker`. These types are Sendable:
   with no bounds, because the block's bounds are on the superclass's
   type parameters: a subclass with a field of its own type parameter's
   type writes a `when` block of its own.
+- A case class whose fields are all Sendable and none of whose fields
+  is a `var`, such as
+  `class FileHash(path: String, digest: FixedArray<u8>)`. It declares
+  nothing. A generic case class is Sendable for the type
+  arguments that make its fields Sendable. A case class with a `var`
+  field declares `Sendable`, as an ordinary class does.
+- A sealed class each of whose variants is Sendable.
 - `Own<R>` for a resource class the host can move. Today these are the
   ends of a channel: `Own<Sender<T>>`, `Own<Receiver<T>>`,
   `Own<ByteSender>` and `Own<ByteReceiver>`
@@ -1095,23 +1103,29 @@ reference such as a JavaScript object, and a resource class the host
 cannot move, such as an open file. Stage 4 lets a closure cross in one
 place, as the argument of a call that runs it on a worker.
 
-For a `final` class the compiler can decide by looking at the class
-alone. For a field of type `Shape`, the object in the field can be any
-implementation, written in any library, which is why an extendable class
-or an interface has to declare it. This is [decision 2](#decisions).
+A class is not Sendable because its fields happen to be. By writing
+`implements Sendable`, the author of a class says that the receiver can
+use a copy of an object in place of the object. A class whose author
+did not write it cannot be in a message. Two things follow from that.
+A class is never copied only because another class has a field of it.
+And a package that adds a field holding a function to one of its
+classes breaks no program, unless the package had declared the class
+Sendable. [sendable-survey.md](./sendable-survey.md) compares the rule
+with what other languages do and gives the reasons in full. These are
+[decisions 2 and 14](#decisions).
 
-Under this rule a class can be copied without its author having said
-anything, because another class has a field of it.
-[sendable-survey.md](./sendable-survey.md) compares the rule with what
-other languages do, and recommends that every class declare `Sendable`,
-whether or not it is `final`. That is [decision 14](#decisions), which
-is open.
+A case class without a `var` field is the exception because a program
+already treats two of them with equal fields as the same value: `==`
+compares them by their fields, and none of the fields can be assigned.
+An error has a rule of its own because a worker has to be able to
+report any failure.
 
-A `final` class that is Sendable by its fields does not implement the
-interface, so a test when the program runs, `value is Sendable`, would
-answer no for one of its objects. The compiler therefore refuses
-`is Sendable`, `as Sendable` and `case Sendable` unless the value's type
-already says so. Swift treats its `Sendable` the same way.
+A case class, an error class and a record that are Sendable do not
+implement the interface, so a test when the program runs,
+`value is Sendable`, would answer no for one of their values. The
+compiler therefore refuses `is Sendable`, `as Sendable` and
+`case Sendable`, unless it can already tell from the value's type that
+the value is Sendable. Swift treats its `Sendable` the same way.
 
 #### What a copy preserves
 
@@ -1488,7 +1502,7 @@ needs it.
 A field can have the interface `Sendable` itself as its type:
 
 ```zena
-final class Envelope {
+final class Envelope implements Sendable {
   to: String;
   payload: Sendable;
   new(this.to, this.payload);
@@ -1515,9 +1529,10 @@ set of type arguments that the program makes an instance with:
 list.
 
 A `payload` cannot hold a number, a `String`, a tuple or a record. It
-also cannot hold an instance of a `final` class that does not declare
+also cannot hold an instance of a case class that does not declare
 `Sendable`, although the checker takes such a class to be Sendable when
-its fields are ([Sendable types](#sendable-types)). All of these can be
+its fields are and none is a `var`
+([Sendable types](#sendable-types)). All of these can be
 the `T` of a `T extends Sendable`. None of them can be assigned to a
 variable of the type `Sendable`: the checker reports an error, as it
 does for any value whose class does not implement the variable's
@@ -1553,7 +1568,7 @@ A decoder does not run the check of a refinement type, for the reason in
 ##### The standard library's collections
 
 ```zena
-final class Index {
+final class Index implements Sendable {
   words: HashMap<String, GrowableArray<i32>> = new HashMap<String, GrowableArray<i32>>();
   seen: HashSet<String> = new HashSet<String>();
 }
@@ -1569,14 +1584,13 @@ program declares. So a message keeps the identity of a collection, as
 it does of any class instance: a map that two fields point to arrives
 as one map.
 
-A class of the standard library that does not declare `Sendable` has
-no encoder, and a program that puts an instance of one in a message
-gets an error when the compiler generates code. The checker refuses
-such a class earlier only when the class can be extended. A `final`
-class it takes to be Sendable when the types of its fields are
-([Sendable types](#sendable-types)). By that rule a `BumpAllocator` of
-`zena:memory` is Sendable: its fields are numbers. They are addresses
-in the sender's linear memory, which mean nothing in the receiver.
+An ordinary class of the standard library that does not declare
+`Sendable` is not Sendable, as with a class of a program, and the
+checker reports a message type that holds one. The rule matters most in
+the library. A
+`BumpAllocator` of `zena:memory` has fields that are all numbers. They
+are addresses in the sender's linear memory, which mean nothing in the
+receiver.
 
 The library has more classes that would arrive wrong if their fields
 were copied. Most of them hold an address or a handle of the host, as
@@ -1588,12 +1602,22 @@ receiver's counter starts at 0, so in time it reaches a number that a
 copied state already has. The matcher then takes that state for
 visited and skips it, and nothing reports the wrong match.
 
-So the compiler copies the fields of a library class only when the
-class has declared `Sendable`. A library class that should have
-declared it and did not is a compile error in the program that sends
-one. The other rule would copy every `final` library class unless the
-class says that it cannot be sent. A class that should have said so
-and did not would be copied wrongly, with no error.
+A library class that should have declared `Sendable` and did not is a
+compile error in the program that sends one. A rule that copied every
+class with Sendable fields, unless the class said that it cannot be
+sent, would copy a class wrongly, with no error, whenever its author
+forgot to say so.
+
+The standard library has one rule more than a program has. In a
+program, a case class with no `var` field is Sendable without a
+declaration. In the standard library such a class has to declare
+`Sendable` too. The checker does not apply this rule. The compiler
+applies it later, when it generates the code that copies a message: a
+program that sends a library case class without the declaration fails
+to build, with an error that names the class. That later check has a
+hole. A variant that is declared inside a sealed class, such as
+`case Single(value: String)` of `zena:args`, gets through it and is
+copied ([#1982](https://github.com/elematic/zena/issues/1982)).
 
 A `GrowableArray<T>` is the one class whose fields are not all copied
 as they are. It keeps its elements in an array that is longer than the
@@ -1764,17 +1788,17 @@ Two limits:
 ##### Unions of classes
 
 ```zena
-final class Start {
+final class Start implements Sendable {
   name: String;
   new(this.name);
 }
 
-final class Stop {
+final class Stop implements Sendable {
   code: i32;
   new(this.code);
 }
 
-final class Resize {
+final class Resize implements Sendable {
   width: i32;
   height: i32;
   new(this.width, this.height);
@@ -1979,7 +2003,7 @@ to ask for room for each record.
 ##### The standard library's value classes
 
 ```zena
-final class Job {
+final class Job implements Sendable {
   name: String;
   due: Instant;
   every: Duration;
@@ -1988,14 +2012,15 @@ final class Job {
 }
 ```
 
-A program can send a `Job`. `Job` itself declares nothing: it is a
-`final` class of the program, and its fields are Sendable. A class of
-the standard library is different. The compiler copies its fields only
-when the class declares `Sendable`
+A program can send a `Job`: the class declares `Sendable`, and the
+types of its fields are Sendable. Three of them are classes of the
+standard library, and a
+class of the library is Sendable only when it declares it, as a class
+of a program is
 ([The standard library's collections](#the-standard-librarys-collections)
-says why). These classes declare it. This document calls them value
-classes: an instance stands for one date, time or number, and never
-changes.
+says why that matters most in the library). These classes declare it.
+This document calls them value classes: an instance stands for one
+date, time or number, and never changes.
 
 - in `zena:time`: `Instant`, `Duration`, `Date`, `Time`, `DateTime`,
   `YearMonth`, `MonthDay` and `UtcOffset`;
@@ -2018,9 +2043,9 @@ and a `Decimal` 20. When the encoder comes to the same instance again
 in that message, the instance takes four bytes
 ([How the encoder knows an instance](#how-the-encoder-knows-an-instance)).
 
-A `ZonedDateTime` is not Sendable, and the checker reports a message
-type that holds one. It has an `Instant` and a `TimeZone`, and
-`TimeZone` is an interface that does not extend `Sendable`. The
+A `ZonedDateTime` does not declare `Sendable`, and the checker reports
+a message type that holds one. It has an `Instant` and a `TimeZone`,
+and `TimeZone` is an interface that does not extend `Sendable`. The
 interface could extend it, and does not for this reason: the class
 behind a zone such as `America/New_York` holds the table of the times
 at which the zone's offset changes. Every message with a
@@ -2103,7 +2128,7 @@ That rule counts a class as one that a message cannot hold in two
 cases. In the first, one of the class's fields is not Sendable. In the
 second, every field is Sendable by the checker's rule, and the compiler
 has no encoder or no decoder for the type of one of them. There are two
-such types. One is a `final` class of the standard library that does not
+such types. One is a case class of the standard library that does not
 declare `Sendable`: the checker takes it to be Sendable by its fields,
 and the compiler writes an encoder only for a library class that
 declares it
@@ -2429,10 +2454,177 @@ Whether a handle is made only for a type that says `Remote`, or for any
 interface whose methods all return futures, is
 [decision 5](#decisions).
 [sendable-survey.md](./sendable-survey.md#remote-objects-and-handles)
-lists what other systems have in the place of `Remote`. It also
-describes a later addition: a field of a `Remote` interface whose value
-never changes, which a handle could hold a copy of and give without a
-call ([decision 16](#decisions)).
+lists what other systems have in the place of `Remote`.
+
+#### What a handle offers
+
+A `TrigramIndex` has fields, such as its table of trigrams and a count
+of its documents. None of them is on the handle, and the program wrote
+nothing to keep them off. The handle's type is `Own<Index>`, and
+`Index` lists three methods. A class's fields are not members of an
+interface that the class implements, so a handle offers what its
+interface lists and nothing else. Nothing in the type system has to
+remove a member.
+
+The price is that the author writes the interface next to the class,
+and each method's signature twice. The rest of this section is about
+three things a program could want beyond that: a field whose value a
+handle holds a copy of, a handle type that the compiler works out from
+the class, and a field whose value a handle fetches from the object at
+each read, without `await`. They are [decision 16](#decisions). The
+first is decided and not built, the second waits, and the third is
+decided against.
+
+##### A field that a handle holds a copy of
+
+An interface can declare a getter. On `Index` it could be the name of
+the index:
+
+```zena
+interface Index extends Remote {
+  name: String { get; }
+  // add, search and watch as before
+}
+
+using index = await serve<Index>(() => new TrigramIndex('docs'));
+console.log(index.name); // no await
+```
+
+In an interface that extends `Remote`, a getter would mean a value that
+is set when the object is made and never assigned again. The handle is
+given a copy of the value when the handle is made, and `index.name`
+reads the copy. A handle that is cloned, or sent on in a message, takes
+its copy along. Two rules make that sound, and the compiler can check
+both where a class implements the interface, which is where it checks
+the methods already:
+
+- The class implements the member as a field without `var`. A getter
+  with a body could give another value at each call, and a `var` field
+  could be assigned after the handle was made.
+- The field's type is Sendable, since the value is copied.
+
+A class that breaks a rule gets an error at its declaration, such as
+"`name` is a member of the `Remote` interface `Index`, so
+`TrigramIndex` has to declare it as a field without `var`". Swift has
+this rule for actors: code outside an actor, in the actor's module,
+reads a `let` property of the actor without `await` when the
+property's type is `Sendable`
+([SE-0306](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0306-actors.md)).
+
+The copy is made as a message's copy is. If the field holds a
+`GrowableArray`, the handle has the elements the array had when the
+handle was made, and does not see elements that are added later. A
+field of a type that cannot change, such as a `String`, a number or a
+record of those, has no such surprise.
+
+##### A handle type that the compiler works out
+
+Comlink, a JavaScript library for calling objects in a worker, needs
+no interface. A program writes `wrap<TrigramIndex>(worker)` and gets a
+value of the type `Remote<TrigramIndex>`. TypeScript computes that type
+from the class: each method stays and returns a promise, and each
+property becomes a promise of its value. The rule is written in
+TypeScript's own type language, with a mapped type and conditional
+types.
+
+Zena could have the same thing: `Handle<TrigramIndex>`, with no `Index`
+interface. The compiler would decide for each member of the class
+whether the handle has it:
+
+- A public method is on the handle when its parameters are Sendable and
+  its result is Sendable or a `Future` of a Sendable type. A result of
+  type `R` becomes `Future<R>`, and a `Future<R>` stays as it is.
+- A public field with no `var` and a Sendable type is copied into the
+  handle, as in the section above. Any other field is left off.
+- A decorator can keep a member off that would otherwise be on:
+  `@local` on a method or a field.
+- A member that is left off, such as a method that takes a function, is
+  not a member of the handle type. A call of it through a handle is an
+  error that says why the member is not there.
+
+A type cannot do this alone. In JavaScript the object behind a
+`Remote<T>` is a `Proxy`, which turns any member that is asked for into
+a message when the program runs, so TypeScript only has to describe it.
+Zena has no such object. The class behind a handle is written by the
+compiler, one method for each member, and so is the dispatcher in the
+worker. The compiler therefore has to know itself which members a
+handle has.
+
+That is why `Handle<T>` would be a builtin type operator, as
+`Awaited<T>` is ([type-operators.md](./type-operators.md)): a type with
+a name and an import, whose meaning is fixed in the compiler. The
+alternative
+is a general mapped type in the language, which takes the members of a
+class that pass a test, for example a test for a decorator, and gives
+each a new type. A program could then write `Handle<T>` itself. It
+would still describe a type that only the compiler can make a value
+of, so the compiler's rule and the program's mapped type would have to
+agree. Mapped types also have no other use in Zena so far, and
+type-operators.md asks for a general form only when several builtin
+operators turn out to have the same shape.
+
+A handle type that is worked out has one cost that the interface does
+not have. What a handle offers changes when the class changes: a
+method added to `TrigramIndex` for its own module's use is on every
+handle unless its author marks it. With an interface, the author chose
+the three methods.
+
+##### A field that is read from the object each time
+
+The third possibility is to allow every field, and to have
+`index.count` ask the object for its value at that moment, without
+`await`. The instance that reads would send a request and wait for the
+answer, with its thread stopped.
+
+On wasmtime the host can do that: workers are threads of one process,
+and a host function can block the calling thread until another
+instance answers. Four things come with it.
+
+- **Two instances can wait for each other for good.** While an
+  instance is stopped in such a read, it runs no task, and so it does
+  not run the dispatcher that answers calls to its own objects. If the
+  worker, before it answers, calls back into the reading instance, both
+  wait and neither can go on. A worker can call back as soon as the
+  reading instance has given it a handle to one of its own objects,
+  with `remote(listener)`. With `await` the reading instance's
+  dispatcher keeps running, and the call back is answered.
+- **The read waits for the worker's code.** Another thread cannot read
+  a field out of a running instance's heap, so the request is answered
+  by the worker's dispatcher, when the worker next reaches an `await`. A
+  field read then takes as long as the longest stretch the worker
+  computes without one.
+- **Nothing can cancel it.** Cancellation reaches a task at an
+  `await`, and a stopped thread is at none.
+- **A browser does not allow it on the main thread.** The page's own
+  thread may not block: `Atomics.wait` throws there. That thread is
+  where a program most often holds a handle to a worker. In a browser's
+  worker a blocking wait is allowed, and needs memory that is shared
+  with the other thread, which a page gets only when its server sends
+  the headers for cross-origin isolation. JavaScript Promise
+  Integration, with which a browser suspends a WebAssembly function
+  until a promise settles, could suspend the reading function instead
+  of the thread. Other events would then run in the instance while the
+  function is in the middle of a statement, so the program's state
+  could change at a place where it wrote no `await`.
+
+The read would also cost a round trip, 36 µs on the machine of
+[What a worker and a message cost](#what-a-worker-and-a-message-cost),
+at a place in the program that looks like a field access.
+
+##### What is decided
+
+A handle's type stays the interface that the author writes, and a
+`Remote` interface gets the copied getter. Together they cover what a
+program usually reads from a remote object without wanting to wait: its
+name, its id, the options it was made with. The getter is built with
+the rest of this stage.
+
+`Handle<T>` waits until programs show that writing the interface is a
+burden. It would then be a builtin type operator.
+
+A handle has no field that is read without `await`. Such a read works
+on wasmtime and not on a browser's main thread, and it can stop two
+instances for good.
 
 ### Stage 6: JavaScript hosts
 
@@ -2765,17 +2957,22 @@ needs stage 4.
 
 ## Decisions
 
-Each row is a choice. The first option is the recommendation. Rows 2
-and 3 are decided, as their first option. Row 12 waits until some class
-needs an encoder of its own. The others are still open. Rows 11 and 13
-are open and built already, as their first option. The reasons for rows
-14 to 16 are in [sendable-survey.md](./sendable-survey.md). Row 14
-would change what row 2 decided, and none of the three is built.
+Each row is a choice. The first option is the decision where a row is
+decided, and the recommendation where it is not. Rows 2, 3, 14, 15 and
+16 are decided. Row 14 changed what row 2 was first decided as, and row
+2 now says the same as row 14. Row 12 waits until some class needs an
+encoder of its own. The others are still open. Rows 11 and 13 are not
+decided, and their first option is what is built. The reasons for rows
+14 to 16 are in
+[sendable-survey.md](./sendable-survey.md). Row 14 is built. The lint
+rule of row 15 is not written yet
+([#1980](https://github.com/elematic/zena/issues/1980)), and the getter
+of row 16 is built with stage 5.
 
 | #   | Question                                             | Options                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | --- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 1   | What code a worker runs                              | **A second instance of the program.** One build, and types agree by construction. / A module emitted per entry from the start: smaller, which matters in browsers, and nothing works until the compiler can do it (stage 8 adds it later). / A separately compiled program: that is an extension.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| 2   | How a type becomes Sendable                          | **Inferred for `final`, sealed and case classes and records; declared for extendable classes and interfaces.** / Always declared: every data class says so. / Always inferred from the whole program: errors appear far from their cause.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| 2   | How a type becomes Sendable                          | **Declared by classes and interfaces; inferred for records, tuples, arrays, enums, sealed classes and case classes without a `var` field.** Row 14 has the reason. / Inferred for `final` classes too, which was built first: a class is then copied because another class has a field of it. / Always inferred from the whole program: errors appear far from their cause.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | 3   | Whether a message keeps object identity              | **Yes, for every class instance, with a per-class opt-out if it measures slow.** Needed for a symbol that points at a node. / Trees only: simpler and faster, and a cycle is an error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | 4   | What the compiler rejects in a closure that crosses  | **A captured `var` and a write through a captured value; module variables are allowed.** / Also any use of a module variable: rules out per-worker caches. / Only non-Sendable captures: lost writes compile.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | 5   | Which interfaces get handles                         | **Interfaces that extend `Remote`.** The declaration says the object stays where it is. / Any interface whose methods all return futures: less to write, and whether a value is copied or referenced follows from a rule the reader has to know.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
@@ -2787,9 +2984,9 @@ would change what row 2 decided, and none of the three is built.
 | 11  | Whether a bare array keeps its identity in a message | **No: a `FixedArray` that a message reaches twice arrives as two arrays, and a class around an array arrives as one object.** A WebAssembly array has no field for a number, and this costs nothing per array ([Arrays](#arrays)). / Yes, with a list of the arrays written to the message, which the encoder searches for each array it reaches: a message of a thousand arrays makes half a million comparisons. / Yes, by making `FixedArray` a class around the WebAssembly array: every array is then two objects, and every element is read through one more field.                                                                                                                                                                                                                                                                                     |
 | 12  | How a class writes its own encoder                   | **It gives a value that stands for it: `[Sendable.encode](): W` returns a value of a Sendable type `W` that the class picks, and a static `[Sendable.decode](wire: W)` makes the object from one.** The compiler's encoder for `W` writes that value and its decoder reads it, so a class of interned names gives its text and a class with a cache gives a record of its other fields. The class never touches the bytes of a message. / `[Sendable.encode](writer)` and a static `[Sendable.decode](reader)`, which take the `MessageWriter` and `MessageReader` of `zena:worker`: the class chooses its bytes. `Sendable` is declared in `zena:core`, which would then have to declare the writer and the reader too, and the class calls the writer once for each field, where the compiler's encoders reserve the bytes of a whole record with one call. |
 | 13  | What a copy of an `Error` has for a stack trace      | **The sender's, as text.** `getStackTrace()` of the copy gives where in the sender's code the error was made. The text is most of the message, about 700 bytes for 15 calls ([Errors](#errors)). / None: an error in a message is small, and a failure in a worker arrives without the place it happened. / The stack of the place where the copy was read: the reader's code already knows that place. / Both, the sender's text and then the reader's stack, as Java's RMI does: fits the `join()` of stage 3, and is not built.                                                                                                                                                                                                                                                                                                                            |
-| 14  | Whether a `final` class has to declare `Sendable`    | **Yes: a class is Sendable only when it, or a class or an interface above it, declares it.** Records, tuples, enums and case classes without a `var` field need no declaration, and errors keep their rule. A class is then copied only when its author said that a copy works, which is the rule the standard library's classes already follow. / No, as row 2 has it: nothing to write, and a class can be copied because another class has a field of it. / Only a class that its package exports declares, as in Swift: what a library promises is written down, and inside a package nothing changes.                                                                                                                                                                                                                                                    |
-| 15  | Whether a `var` field in a Sendable class warns      | **No.** Under row 14 the author has said that a copy works, and trees with links to a parent need such fields. A class can also change without one, through a collection in a field. / A lint rule that is off by default: it would be the linter's first rule without a fix. / A lint rule that is on by default. / An error for using a value after it was sent, as in Rust and Swift: it reports the mistake itself, and the compiler would have to know that nothing else refers to the value.                                                                                                                                                                                                                                                                                                                                                            |
-| 16  | Whether a handle to a remote object has fields       | **Not in the first version of stage 5: every member of a `Remote` interface is a method that returns a `Future`.** / A field without `var` of a Sendable type is copied into each handle when the handle is made, and read without `await`, as a `let` property of a Swift actor is. The interface needs a way to say that a class implements the field as a field, because a getter could give a different value each time.                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| 14  | Whether a `final` class has to declare `Sendable`    | **Yes: a class is Sendable only when it, or a class or an interface above it, declares it.** Records, tuples, arrays, enums, sealed classes and case classes without a `var` field need no declaration, and an error class is Sendable by its fields. A class is then copied only when its author said that a copy works, which is the rule the standard library's classes already follow. / No, as row 2 first had it: nothing to write, and a class can be copied because another class has a field of it. / Only a class that its package exports has to declare it, as in Swift: what a library promises is written down, and inside a package nothing changes.                                                                                                                                                                                           |
+| 15  | Whether a `var` field in a Sendable class warns      | **Only in a lint rule that is off by default** ([#1980](https://github.com/elematic/zena/issues/1980)). Under row 14 the author has said that a copy works, and a tree whose nodes point to their parent has such a field, so most reports would be for code that is right. A program that wants them turns the rule on. / No report at all. / A lint rule that is on by default. / An error for using a value after it was sent, as in Rust and Swift: it reports the mistake itself, and the compiler would have to know that nothing else refers to the value.                                                                                                                                                                                                                                                                                             |
+| 16  | Whether a handle to a remote object has fields       | **Only fields that are set once: a getter of a `Remote` interface is a field without `var`, of a Sendable type, in each class that implements it, and a handle holds a copy.** A handle offers what its interface lists, so nothing else has to be kept off it. / None: every member is a method that returns a `Future`. / A handle type that the compiler works out from a class, `Handle<T>`, as a builtin type operator: no interface to write, and what a handle offers changes with the class. / The same as a mapped type that a program writes: more language, and the compiler still writes the class behind a handle. / Every field, read without `await`: two instances can wait for each other for good, and a browser forbids the wait on its main thread. ([What a handle offers](#what-a-handle-offers))                                       |
 
 ## Alternatives considered
 
