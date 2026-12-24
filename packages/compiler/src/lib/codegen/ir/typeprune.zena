@@ -17,7 +17,8 @@
  * signature of a surviving function, import or tag; a global's type or
  * initializer (a vtable's struct, a singleton's class struct); and, in
  * each surviving body, what its live instructions name: every result
- * type, every cast target, the struct or array an allocation or a
+ * type, every cast target, the signature of a call through the
+ * function table, the struct or array an allocation or a
  * field access refers to, and the mutable-variable types. A live struct keeps its supertype
  * and its field types, a live array its element type, a live
  * signature its parameters and results.
@@ -123,7 +124,10 @@ export function pruneTypes(wasm: WasmModule, bodies: GrowableArray<IrBody>): i32
         markVal(body.typeTable[ty]);
       }
       let bv = body.b[inst];
-      if (op == IrOp.ref_test || op == IrOp.ref_cast) {
+      if (op == IrOp.ref_test || op == IrOp.ref_cast ||
+          op == IrOp.call_indirect || op == IrOp.ret_call_indirect) {
+        // A call through the table names its signature here and nowhere
+        // else: the cast that named it for `call_ref` is gone.
         if (bv >= 0) {
           markVal(body.typeTable[bv]);
         }

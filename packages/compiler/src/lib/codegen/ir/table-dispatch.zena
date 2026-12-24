@@ -1,0 +1,239 @@
+/**
+ * Table dispatch (docs/design/table-dispatch.md): a class's method table
+ * holds, for each method, the function's index in the module's function
+ * table where it would hold a reference to the function, and a call
+ * through the method table is a `call_indirect` with that index.
+ *
+ * Lowering and the optimizing passes know one form of a virtual call:
+ * a `struct_get` of the method table's slot, a `ref_cast` of the
+ * `funcref` it holds to the method's signature, and a `call_ref`. This
+ * pass runs in `ModuleGenerator.compile` after all of them, with dead
+ * slots and dead fields gone, and rewrites that form:
+ *
+ *   - a `funcref` field of a class's method table struct becomes `i32`;
+ *   - the globals that fill those structs store table indices
+ *     (`VTableInit.storesTableIndices`), and the functions they name
+ *     are listed in `WasmModule.dispatchTable`, each once;
+ *   - `struct_get slot` then yields the index, the casts of it go, and
+ *     the `call_ref` becomes a `call_indirect` naming the signature the
+ *     cast named.
+ *
+ * Interface method tables and closures keep their function references.
+ *
+ * Determinism: globals in module order, bodies and instructions in id
+ * order; the hash containers are only queried.
+ */
+import { HashSet } from 'zena:collections';
+import {
+  IrBody, IrOp, IrRefField, IrRefType, IrScratch, IrUseLists, buildUseLists,
+  irOpName,
+} from './ir.zena';
+import {
+  WasmModule, WasmStruct, WasmFunction, WasmSignature, VTableInit,
+} from '../wasm-module.zena';
+import { ValType, ValTypeFuncRef, ValTypeI32, refTargetOf } from '../wasm.zena';
+
+/**
+ * Rewrites the class method tables of `wasm` and the calls through them
+ * in `bodies`, which are parallel to `wasm.functions`. Returns the
+ * number of calls rewritten.
+ */
+export function lowerTableDispatch(wasm: WasmModule, bodies: GrowableArray<IrBody>,
+    scratch: IrScratch): i32 {
+  // The method table structs: each class's, and any struct below one,
+  // since a wasm subtype repeats its supertype's fields.
+  let tables = new HashSet<WasmStruct>();
+  for (let entry in wasm.classInfos) {
+    let table = entry.value.vtableStructType;
+    if (table != null) {
+      tables.add(table);
+    }
+  }
+  for (let t in wasm.types) {
+    if (t is WasmStruct && extendsOneOf(t, tables)) {
+      tables.add(t);
+    }
+  }
+
+  // A slot is known afterwards by its type being this object, which no
+  // other field has.
+  let index: ValType = new ValTypeI32();
+  var slotCount = 0;
+  for (let t in wasm.types) {
+    if (!(t is WasmStruct) || !tables.has(t)) {
+      continue;
+    }
+    for (let field in t.fields) {
+      if (field.type is ValTypeFuncRef) {
+        field.type = index;
+        slotCount += 1;
+      }
+    }
+  }
+  if (slotCount == 0) {
+    return 0;
+  }
+  wasm.hasDispatchTable = true;
+
+  for (let g in wasm.globals) {
+    let init = g.initVTable;
+    if (init == null || !tables.has(init.structType)) {
+      continue;
+    }
+    checkLayout(init, index, g.name);
+    init.storesTableIndices = true;
+    for (let f in init.funcs) {
+      if (f.tableIndex < 0) {
+        f.tableIndex = wasm.dispatchTable.length;
+        wasm.dispatchTable.push(f);
+      }
+    }
+  }
+
+  var rewritten = 0;
+  for (var bi = 0; bi < bodies.length; bi += 1) {
+    rewritten += rewriteBody(bodies[bi], tables, index, scratch, wasm.functions[bi]);
+  }
+  return rewritten;
+}
+
+/** Whether a supertype of `s` is in `tables`. */
+function extendsOneOf(s: WasmStruct, tables: HashSet<WasmStruct>): boolean {
+  var parent = s.superStruct;
+  while (parent != null) {
+    if (tables.has(parent)) {
+      return true;
+    }
+    parent = parent.superStruct;
+  }
+  return false;
+}
+
+/**
+ * Checks that `init` stores a function in each slot of its struct and
+ * nowhere else: the leading fields, then one function per slot.
+ */
+function checkLayout(init: VTableInit, index: ValType, name: String): void {
+  let leading = init.slotGlobals?.length ?? 0;
+  let {fields} = init.structType;
+  if (init.shapeTag >= 0 || leading + init.funcs.length != fields.length) {
+    throw new Error(`table dispatch: the method table ${name} is not leading fields then functions`);
+  }
+  for (var i = 0; i < fields.length; i += 1) {
+    if ((fields[i].type === index) != (i >= leading)) {
+      throw new Error(`table dispatch: field ${i} of the method table ${name} ` +
+          'is a function slot in the struct or in the initializer, and not in both');
+    }
+  }
+}
+
+/** Rewrites the reads of method slots in `body` and the calls through them. */
+function rewriteBody(body: IrBody, tables: HashSet<WasmStruct>, index: ValType,
+    scratch: IrScratch, func: WasmFunction): i32 {
+  let count = body.instCount();
+  var indexTypeId = -1;
+  var users: IrUseLists | null = null;
+  var rewritten = 0;
+  for (var inst = 0; inst < count; inst += 1) {
+    let op = body.op(inst);
+    if (op == IrOp.struct_new || op == IrOp.struct_new_default) {
+      let ref = body.refTable[body.b[inst]];
+      if (ref is IrRefType && ref.target is WasmStruct && tables.has(ref.target as WasmStruct)) {
+        throw new Error(`table dispatch: ${nameOf(func)} allocates a method table`);
+      }
+      continue;
+    }
+    if (op != IrOp.struct_get) {
+      continue;
+    }
+    let ref = body.refTable[body.b[inst]];
+    if (!(ref is IrRefField) || !tables.has(ref.owner)) {
+      continue;
+    }
+    let fieldIndex = ref.owner.fieldIndexByName(ref.fieldName);
+    if (fieldIndex < 0 || !(ref.owner.fields[fieldIndex].type === index)) {
+      continue;
+    }
+    if (users == null) {
+      scratch.enter();
+      users = buildUseLists(body, scratch);
+      body.typeTable.push(index);
+      indexTypeId = body.typeTable.length - 1;
+    }
+    let casts = new GrowableArray<i32>();
+    rewritten += rewriteUses(body, users, inst, inst, casts, func);
+    body.typeId[inst] = indexTypeId;
+    // A cast of a slot's value never fails: a slot only holds a
+    // function of its signature.
+    for (let cast in casts) {
+      body.opcode[cast] = IrOp.nop as i32;
+      body.typeId[cast] = -1;
+      body.a[cast] = -1;
+      body.b[cast] = -1;
+    }
+  }
+  if (users != null) {
+    scratch.exit();
+  }
+  return rewritten;
+}
+
+/**
+ * Rewrites the calls whose callee is `value`, which is the slot load
+ * `load` or a cast of it, and follows the casts of `value`, which are
+ * added to `casts`. Returns the number of calls rewritten.
+ */
+function rewriteUses(body: IrBody, users: IrUseLists, load: i32, value: i32,
+    casts: GrowableArray<i32>, func: WasmFunction): i32 {
+  var rewritten = 0;
+  for (var k = 0; k < users.count(value); k += 1) {
+    let user = users.at(value, k);
+    let op = body.op(user);
+    if ((op == IrOp.ref_cast || op == IrOp.ref_as_non_null) && body.a[user] == value) {
+      casts.push(user);
+      rewritten += rewriteUses(body, users, load, user, casts, func);
+      continue;
+    }
+    if ((op == IrOp.call_ref || op == IrOp.ret_call_ref) &&
+        isCalleeOnly(body, user, value)) {
+      let signatureTypeId = body.typeId[value];
+      if (signatureTypeId < 0 ||
+          !(refTargetOf(body.typeTable[signatureTypeId]) is WasmSignature)) {
+        throw new Error(`table dispatch: a call in ${nameOf(func)} reads a method ` +
+            'slot without a cast to a signature');
+      }
+      body.opcode[user] = if (op == IrOp.call_ref) {
+        IrOp.call_indirect as i32
+      } else {
+        IrOp.ret_call_indirect as i32
+      };
+      body.extra[body.a[user]] = load;
+      body.b[user] = signatureTypeId;
+      rewritten += 1;
+      continue;
+    }
+    // A slot's value that is stored, passed or compared would have to
+    // be a function reference, which a table index is not.
+    throw new Error(`table dispatch: a method slot is used by ${irOpName(op)} in ${nameOf(func)}`);
+  }
+  return rewritten;
+}
+
+/** Whether `value` is the callee of the `call_ref` at `call` and none of its arguments. */
+function isCalleeOnly(body: IrBody, call: i32, value: i32): boolean {
+  let start = body.a[call];
+  if (body.extra[start] != value) {
+    return false;
+  }
+  let argc = body.extra[start + 1];
+  for (var k = 0; k < argc; k += 1) {
+    if (body.extra[start + 2 + k] == value) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function nameOf(func: WasmFunction): String {
+  return func.name ?? '<unnamed>';
+}

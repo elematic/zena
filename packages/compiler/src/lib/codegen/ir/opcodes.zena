@@ -215,6 +215,14 @@ export enum IrOp {
   iface_instance,
   call,
   call_ref,
+  /**
+   * A call through the module's function table: `call_indirect`.
+   * Encoded as `call_ref`, with the callee an `i32` index into the
+   * table and slot b the type-table entry of the signature. Only
+   * ir/table-dispatch.zena makes one, after the optimizing passes, so
+   * only emission reads it.
+   */
+  call_indirect,
   /** Projects one result out of a multi-result call (which itself
    * produces no single value). Projections are emitted immediately
    * after their call, in ascending result order. */
@@ -262,6 +270,9 @@ export enum IrOp {
   /** Tail call through a funcref: `return_call_ref`. Encoded exactly
    * as `call_ref`. */
   ret_call_ref,
+  /** Tail call through the function table: `return_call_indirect`.
+   * Encoded exactly as `call_indirect`. */
+  ret_call_indirect,
   /** Tail-position open class method call; concretizes to `ret_call` or `ret_call_ref`. */
   open_ret_method_call,
   throw,
@@ -481,7 +492,8 @@ export function operandShapeOf(op: IrOp): OperandShape {
       op == IrOp.throw || op == IrOp.array_new_fixed || op == IrOp.ret_multi) {
     return OperandShape.Counted;
   }
-  if (op == IrOp.call_ref || op == IrOp.ret_call_ref) {
+  if (op == IrOp.call_ref || op == IrOp.ret_call_ref ||
+      op == IrOp.call_indirect || op == IrOp.ret_call_indirect) {
     return OperandShape.CalleeThenCounted;
   }
   if (op == IrOp.ret) {
@@ -732,6 +744,7 @@ function buildIrOpNames() {
   n[IrOp.iface_instance as i32] = 'iface.instance';
   n[IrOp.call as i32] = 'call';
   n[IrOp.call_ref as i32] = 'call_ref';
+  n[IrOp.call_indirect as i32] = 'call_indirect';
   n[IrOp.mv_get as i32] = 'mv.get';
   n[IrOp.open_eq as i32] = 'open.eq';
   n[IrOp.open_type_test as i32] = 'open.type_test';
@@ -749,6 +762,7 @@ function buildIrOpNames() {
   n[IrOp.ret_multi as i32] = 'ret.multi';
   n[IrOp.ret_call as i32] = 'ret.call';
   n[IrOp.ret_call_ref as i32] = 'ret.call_ref';
+  n[IrOp.ret_call_indirect as i32] = 'ret.call_indirect';
   n[IrOp.open_ret_method_call as i32] = 'open.ret_method_call';
   n[IrOp.throw as i32] = 'throw';
   n[IrOp.unreachable as i32] = 'unreachable';

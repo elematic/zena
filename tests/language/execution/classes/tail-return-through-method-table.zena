@@ -1,0 +1,44 @@
+// @mode: run
+// @result: 999998
+// A `tail return` through a class's method table runs in constant
+// stack: a million frames deep is a stack overflow otherwise. Three
+// classes implement `walk`, and the next receiver comes out of an array
+// at an index that changes with every call, so the call stays a call
+// through the table (`return_call_ref`, or `return_call_indirect` under
+// `--dispatch table`).
+
+class Walker {
+  walk(others: FixedArray<Walker>, remaining: i32, steps: i32): i32 {
+    if (remaining == 0) {
+      return steps;
+    }
+    tail return others[remaining % others.length].walk(others, remaining - 1, steps + 1);
+  }
+}
+
+class Strider extends Walker {
+  walk(others: FixedArray<Walker>, remaining: i32, steps: i32): i32 {
+    if (remaining == 0) {
+      return steps;
+    }
+    tail return others[remaining % others.length].walk(others, remaining - 1, steps + 2);
+  }
+}
+
+class Idler extends Walker {
+  walk(others: FixedArray<Walker>, remaining: i32, steps: i32): i32 {
+    if (remaining == 0) {
+      return steps;
+    }
+    tail return others[remaining % others.length].walk(others, remaining - 1, steps);
+  }
+}
+
+export let main = (): i32 => {
+  let walkers: FixedArray<Walker> = [new Walker(), new Strider(), new Idler()];
+  // The call with `remaining` r goes to the walker at (r + 1) % 3, but
+  // for the first, which is a `Walker`. So of the 999,998 calls after
+  // the first that add steps, 333,333 add one, 333,332 add two and
+  // 333,333 add none: 999,997, and the first call's one.
+  return walkers[0].walk(walkers, 999999, 0);
+};

@@ -68,6 +68,7 @@ import { loadWorkspace } from '../lib/package-manifest.zena';
 import { stdlibIdToRelativeFile } from '../lib/module-resolver.zena';
 import { DiagnosticSeverity, SourceSpan } from '../lib/diagnostics.zena';
 import { BinaryGenerator } from '../lib/codegen/binary-generator.zena';
+import { Dispatch, parseDispatch } from '../lib/codegen/dispatch.zena';
 import { compileComponentRuntimeModule } from '../lib/codegen/component-runtime.zena';
 import { makeImportEncoder } from '../lib/codegen/wit-imports.zena';
 import { toKebabName } from '../lib/codegen/component-emitter.zena';
@@ -101,14 +102,35 @@ function testOptLevel(): i32 {
  * Where the compile phase leaves the modules the run phase executes.
  * Under `out`, which is git-ignored and which no wireit `output`
  * glob claims — `build:tests` owns `out/test-self` alone. A level
- * other than 1 gets a directory of its own, so the two runs `npm test`
- * makes can run at once.
+ * other than 1 gets a directory of its own, and so does a run with
+ * table dispatch, so the runs `npm test` makes can run at once.
  */
-let outRoot = if (testOptLevel() == 1) {
-  'packages/compiler/out/test-exec'
-} else {
-  `packages/compiler/out/test-exec-O${i32ToString(testOptLevel())}`
-};
+let outRoot = `packages/compiler/out/test-exec${configurationSuffix()}`;
+
+/**
+ * How the suite's calls through a method table reach their functions:
+ * ZENA_DISPATCH, else by function reference. `test:execution:table`
+ * sets `table` (docs/design/table-dispatch.md).
+ */
+function testDispatch() {
+  let env = getEnv('ZENA_DISPATCH');
+  if (env != null) {
+    if (let (true, dispatch) = parseDispatch(env)) {
+      return dispatch;
+    }
+    throw new Error(`invalid ZENA_DISPATCH '${env}' (expected ref or table)`);
+  }
+  return Dispatch.FunctionReference;
+}
+
+/**
+ * What the run's level and dispatch add to the name of its output
+ * directory: nothing for the default run, `-O2`, `-table`, `-O2-table`.
+ */
+function configurationSuffix(): String {
+  let level = if (testOptLevel() == 1) '' else `-O${i32ToString(testOptLevel())}`;
+  return if (testDispatch() == Dispatch.Table) `${level}-table` else level;
+}
 
 /** ANSI SGR sequence (string literals have no escape for ESC). */
 function sgr(code: String) {
@@ -451,7 +473,8 @@ async function compileOne(
   f: TestFile,
   previous: ProgramCheckResult | null,
   settings: ComponentSettings,
-  optLevel: i32
+  optLevel: i32,
+  dispatch: Dispatch
 ) {
   return try {
     let compResult = await compiler.compile({entry: f.path, target: 'zena-component'});
@@ -511,6 +534,7 @@ async function compileOne(
       // the checks.
       generator.checksHostRefinements = f.directive('hostRefinements') == 'check';
       generator.propagate = getEnv('ZENA_PROPAGATE') != '0';
+      generator.dispatch = dispatch;
       // The component's second core module and the WIT-typed import
       // encoder, as the CLI sets them up; both are shared across the
       // slice, since they do not depend on the program.
@@ -555,6 +579,7 @@ async function compileSlice(args: Array<String>): Future<i32> {
   // ZENA_PROPAGATE=0 leaves the type propagation rewrite out of an -O2
   // run (ModuleGenerator.propagate).
   let optLevel = testOptLevel();
+  let dispatch = testDispatch();
   let host = new FsHost();
   let packages = await loadWorkspace(host, '.');
   let options: CompilerOptions = {stdlibRoot, packages};
@@ -586,7 +611,7 @@ async function compileSlice(args: Array<String>): Future<i32> {
       // the module beside it usable.
       let statusPath = statusPathOf(f.relPath);
       if (await exists(statusPath)) { await unlink(statusPath); }
-      previous = await compileOne(compiler, f, previous, settings, optLevel);
+      previous = await compileOne(compiler, f, previous, settings, optLevel, dispatch);
     }
     pos += 1;
   }
@@ -703,8 +728,9 @@ export async function runPortableExecution(args: Array<String>): Future<i32> {
   // Report what was found before running anything, so a run that stalls
   // still says what it was going to do.
   let level = testOptLevel();
+  let levelLabel = if (level == 1) 'Execution' else `Execution at -O${i32ToString(level)}`;
   discovery.report(
-      if (level == 1) 'Execution' else `Execution at -O${i32ToString(level)}`,
+      if (testDispatch() == Dispatch.Table) `${levelLabel}, table dispatch` else levelLabel,
       (s) => { console.log(s); });
   if (filter.length > 0) {
     console.log(`${dim}(filter '${filter}': ${files.length} of ${discovery.tests.length} run)${reset}`);

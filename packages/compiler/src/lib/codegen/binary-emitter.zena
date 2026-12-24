@@ -463,15 +463,38 @@ export final class BinaryEmitter implements WasmEmitter {
     }
   }
   
-  emitElementSection(indices: GrowableArray<i32>): void {
-    if (indices.length == 0) return;
+  emitTableSection(size: i32): void {
+    let payload = new ByteBuffer();
+    payload.writeULEB128(1); // 1 table
+    payload.writeByte(0x70); // funcref
+    payload.writeByte(1); // limits: min and max
+    payload.writeULEB128(size);
+    payload.writeULEB128(size);
+    this.writeSection(SectionId.Table as i32, payload);
+  }
+
+  emitElementSection(table: GrowableArray<i32>, declared: GrowableArray<i32>): void {
+    if (table.length == 0 && declared.length == 0) return;
     let section = new ByteBuffer();
-    section.writeULEB128(1); // 1 segment
-    section.writeULEB128(3); // flags: declarative (3)
-    section.writeULEB128(0); // elemkind: func (0)
-    section.writeULEB128(indices.length);
-    for (let idx in indices) {
-      section.writeULEB128(idx);
+    section.writeULEB128(
+        (if (table.length > 0) 1 else 0) + (if (declared.length > 0) 1 else 0));
+    if (table.length > 0) {
+      section.writeULEB128(0); // flags: active, table 0, function indices
+      section.writeByte(Opcode.i32_const as i32); // offset
+      section.writeSLEB128(0);
+      section.writeByte(Opcode.end as i32);
+      section.writeULEB128(table.length);
+      for (let idx in table) {
+        section.writeULEB128(idx);
+      }
+    }
+    if (declared.length > 0) {
+      section.writeULEB128(3); // flags: declarative (3)
+      section.writeULEB128(0); // elemkind: func (0)
+      section.writeULEB128(declared.length);
+      for (let idx in declared) {
+        section.writeULEB128(idx);
+      }
     }
     this.writeSection(SectionId.Element as i32, section);
   }
@@ -929,6 +952,26 @@ export final class BinaryEmitter implements WasmEmitter {
     let b = this.currentBuffer as ByteBuffer;
     b.writeByte(Opcode.return_call_ref as i32);
     b.writeULEB128(typeIndex);
+  }
+
+  emitCallIndirect(typeIndex: i32): void {
+    if (typeIndex < 0) {
+      throw new Error("Invalid call_indirect: typeIndex < 0");
+    }
+    let b = this.currentBuffer as ByteBuffer;
+    b.writeByte(Opcode.call_indirect as i32);
+    b.writeULEB128(typeIndex);
+    b.writeULEB128(0); // table 0
+  }
+
+  emitReturnCallIndirect(typeIndex: i32): void {
+    if (typeIndex < 0) {
+      throw new Error("Invalid return_call_indirect: typeIndex < 0");
+    }
+    let b = this.currentBuffer as ByteBuffer;
+    b.writeByte(Opcode.return_call_indirect as i32);
+    b.writeULEB128(typeIndex);
+    b.writeULEB128(0); // table 0
   }
 
   emitRefFunc(index: i32): void {
