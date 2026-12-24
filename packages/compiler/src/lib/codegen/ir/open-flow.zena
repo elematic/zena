@@ -1,0 +1,277 @@
+/**
+ * Pre-reachability Open ZIR CFG and suspend/drop flow analysis.
+ *
+ * Strictly free of `wasm.zena` and `wasm-module.zena` imports: operates
+ * directly on `OpenBody`'s SSA blocks, `var_get`/`var_set`, `OpenRefDrop`,
+ * `yield_`, and `OpenRefAwait` to compute:
+ * - Reverse postorder (RPO), predecessors, loop headers, and unreachable blocks.
+ * - Variable liveness (`var_get`/`var_set`) over the Open ZIR CFG.
+ * - Suspension points (`yield_` / `OpenRefAwait`) and any owned or borrowed
+ *   values (`Own<T>`, `Borrow<T>`, `scoped T`) live across a suspension point.
+ */
+import { HashSet } from 'zena:collections';
+import { growable } from 'zena:core';
+import {
+  Type, holdsOwner, isOwnershipWrapper, isScopedType,
+} from '../../types.zena';
+import { IrOp } from './opcodes.zena';
+import {
+  OpenBody, OpenInlineSlots, OpenRefAwait, OpenRefDrop, OpenRefPatternDrop,
+  OpenSemantic, OpenType,
+} from './open-ir.zena';
+
+/** A variable or SSA value of a restricted type live across a suspension point. */
+export final class OpenSuspendLiveSite {
+  suspendInst: i32;
+  suspendBlock: i32;
+  varId: i32;
+  type: Type;
+  new(this.suspendInst, this.suspendBlock, this.varId, this.type);
+}
+
+/** Structural and flow analysis report for one `OpenBody`. */
+export final class OpenFlowReport {
+  rpo: GrowableArray<i32>;
+  reachableCount: i32;
+  unreachableBlockCount: i32;
+  loopHeaders: GrowableArray<i32>;
+  suspendInsts: GrowableArray<i32>;
+  dropInsts: GrowableArray<i32>;
+  tryRegionCount: i32;
+  restrictedAcrossSuspend: GrowableArray<OpenSuspendLiveSite>;
+
+  new(
+    this.rpo,
+    this.reachableCount,
+    this.unreachableBlockCount,
+    this.loopHeaders,
+    this.suspendInsts,
+    this.dropInsts,
+    this.tryRegionCount,
+    this.restrictedAcrossSuspend,
+  );
+}
+
+function semanticTypeOfOpen(ot: OpenType): Type | null {
+  return match (ot) {
+    case OpenSemantic {type}: type
+    case OpenInlineSlots {inlineType}: inlineType
+    case _: null
+  };
+}
+
+function isRestrictedSuspendType(t: Type) {
+  return isOwnershipWrapper(t) || isScopedType(t) || holdsOwner(t);
+}
+
+/**
+ * Runs CFG, loop-header, liveness, and suspend/drop flow analysis directly on
+ * a pre-reachability `OpenBody`.
+ */
+export function analyzeOpenFlow(body: OpenBody): OpenFlowReport {
+  let numBlocks = body.blocks.length;
+  if (numBlocks == 0) {
+    return new OpenFlowReport(
+      new Array<i32>(), 0, 0, new Array<i32>(), new Array<i32>(),
+      new Array<i32>(), 0, new Array<OpenSuspendLiveSite>(),
+    );
+  }
+
+  // Compute successors per block.
+  let succs = new Array<GrowableArray<i32>>(numBlocks);
+  let preds = new Array<GrowableArray<i32>>(numBlocks);
+  for (var b = 0; b < numBlocks; b += 1) {
+    succs.push(new Array<i32>());
+    preds.push(new Array<i32>());
+  }
+  for (var b = 0; b < numBlocks; b += 1) {
+    let insts = body.blocks[b].insts;
+    if (insts.length == 0) { continue; }
+    let term = insts[insts.length - 1];
+    for (let s in body.successors(term)) {
+      if (s.target >= 0 && s.target < numBlocks) {
+        succs[b].push(s.target);
+        preds[s.target].push(b);
+      }
+    }
+  }
+
+  // Iterative DFS postorder -> RPO from entry block 0.
+  let visited = new FixedArray<boolean>(numBlocks, false);
+  let post = new Array<i32>();
+  let stkB = growable<i32>([0]);
+  let stkI = growable<i32>([0]);
+  visited[0] = true;
+  while (stkB.length > 0) {
+    let top = stkB.length - 1;
+    let b = stkB[top];
+    let si = stkI[top];
+    if (si < succs[b].length) {
+      stkI[top] = si + 1;
+      let nxt = succs[b][si];
+      if (!visited[nxt]) {
+        visited[nxt] = true;
+        stkB.push(nxt);
+        stkI.push(0);
+      }
+    } else {
+      post.push(b);
+      stkB.pop();
+      stkI.pop();
+    }
+  }
+  let rpo = new Array<i32>(post.length);
+  let rpoIndex = new FixedArray<i32>(numBlocks, -1);
+  var pi = post.length - 1;
+  while (pi >= 0) {
+    let b = post[pi];
+    rpoIndex[b] = rpo.length;
+    rpo.push(b);
+    pi -= 1;
+  }
+
+  let unreachableCount = numBlocks - rpo.length;
+
+  // Detect loop headers (any reachable block with a back-edge predecessor).
+  let loopHeaders = new Array<i32>();
+  for (let b in rpo) {
+    var isHeader = false;
+    for (let p in preds[b]) {
+      if (rpoIndex[p] >= rpoIndex[b] && rpoIndex[p] >= 0) {
+        isHeader = true;
+        break;
+      }
+    }
+    if (isHeader) {
+      loopHeaders.push(b);
+    }
+  }
+
+  // Collect suspension points, drops, try regions, and per-block var def/use.
+  let suspendInsts = new Array<i32>();
+  let dropInsts = new Array<i32>();
+  var tryCount = 0;
+
+  let numVars = body.varTypes.length;
+  let useBeforeDef = new Array<HashSet<i32>>(numBlocks);
+  let defInBlock = new Array<HashSet<i32>>(numBlocks);
+  for (var b = 0; b < numBlocks; b += 1) {
+    useBeforeDef.push(new HashSet<i32>());
+    defInBlock.push(new HashSet<i32>());
+  }
+
+  for (let b in rpo) {
+    let ubd = useBeforeDef[b];
+    let dib = defInBlock[b];
+    for (let inst in body.blocks[b].insts) {
+      let op = body.op(inst);
+      if (op == IrOp.try_br) {
+        tryCount += 1;
+      } else if (op == IrOp.yield_ || op == IrOp.await_) {
+        suspendInsts.push(inst);
+      } else if (op == IrOp.call) {
+        let refIdx = body.b[inst];
+        if (refIdx >= 0 && refIdx < body.refTable.length) {
+          let r = body.refTable[refIdx];
+          if (r is OpenRefAwait) {
+            suspendInsts.push(inst);
+          } else if (r is OpenRefDrop || r is OpenRefPatternDrop) {
+            dropInsts.push(inst);
+          }
+        }
+      } else if (op == IrOp.var_get) {
+        let v = body.b[inst];
+        if (v >= 0 && v < numVars && !dib.has(v)) {
+          ubd.add(v);
+        }
+      } else if (op == IrOp.var_set) {
+        let v = body.b[inst];
+        if (v >= 0 && v < numVars) {
+          dib.add(v);
+        }
+      }
+    }
+  }
+
+  // Backward liveness for `var`s across blocks, then scan each block containing
+  // a suspend point to report any restricted `var` live across it.
+  let restrictedAcrossSuspend = new Array<OpenSuspendLiveSite>();
+  if (suspendInsts.length > 0 && numVars > 0) {
+    let liveIn = new Array<HashSet<i32>>(numBlocks);
+    let liveOut = new Array<HashSet<i32>>(numBlocks);
+    for (var b = 0; b < numBlocks; b += 1) {
+      let li = new HashSet<i32>();
+      for (let v in useBeforeDef[b]) { li.add(v); }
+      liveIn.push(li);
+      liveOut.push(new HashSet<i32>());
+    }
+    var changed = true;
+    while (changed) {
+      changed = false;
+      var ri = rpo.length - 1;
+      while (ri >= 0) {
+        let b = rpo[ri];
+        let lo = liveOut[b];
+        let li = liveIn[b];
+        let dib = defInBlock[b];
+        for (let s in succs[b]) {
+          for (let v in liveIn[s]) {
+            if (!lo.has(v)) {
+              lo.add(v);
+            }
+            if (!dib.has(v) && !li.has(v)) {
+              li.add(v);
+              changed = true;
+            }
+          }
+        }
+        ri -= 1;
+      }
+    }
+
+    let suspendBlocks = new HashSet<i32>();
+    for (let si in suspendInsts) {
+      suspendBlocks.add(body.instBlock[si]);
+    }
+    for (let b in rpo) {
+      if (!suspendBlocks.has(b)) { continue; }
+      let live = new HashSet<i32>();
+      for (let v in liveOut[b]) { live.add(v); }
+      let insts = body.blocks[b].insts;
+      var ii = insts.length - 1;
+      while (ii >= 0) {
+        let inst = insts[ii];
+        let op = body.op(inst);
+        let isSuspend = op == IrOp.yield_ || op == IrOp.await_ ||
+            (op == IrOp.call && body.b[inst] >= 0 && body.b[inst] < body.refTable.length &&
+             body.refTable[body.b[inst]] is OpenRefAwait);
+        if (isSuspend) {
+          for (let v in live) {
+            let semT = semanticTypeOfOpen(body.typeTable[body.varTypes[v]]);
+            if (semT != null && isRestrictedSuspendType(semT)) {
+              restrictedAcrossSuspend.push(new OpenSuspendLiveSite(inst, b, v, semT));
+            }
+          }
+        }
+        if (op == IrOp.var_set) {
+          let v = body.b[inst];
+          if (live.has(v)) { live.delete(v); }
+        } else if (op == IrOp.var_get) {
+          live.add(body.b[inst]);
+        }
+        ii -= 1;
+      }
+    }
+  }
+
+  return new OpenFlowReport(
+    rpo,
+    rpo.length,
+    unreachableCount,
+    loopHeaders,
+    suspendInsts,
+    dropInsts,
+    tryCount,
+    restrictedAcrossSuspend,
+  );
+}

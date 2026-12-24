@@ -1,0 +1,1323 @@
+/**
+ * Binary `.zir` serialization and cache-key codec for pre-reachability Open ZIR
+ * (`docs/design/ir.md` §13, `docs/design/open-zir.md`).
+ *
+ * Strictly free of `wasm.zena` and `wasm-module.zena` imports.
+ *
+ * Format layout:
+ * - Header: magic `ZIR\0` (4 bytes), format version (u32), source hash,
+ *   dependency interface hash, compiler version, function name, unit path,
+ *   paramCount, returnType, typeParameters.
+ * - Flat instruction arrays: `opcode`, `typeId`, `a`, `b`, `extra`, `constI64`,
+ *   `constF64`, `varTypes`, `blocks` (params + insts), `tryJoin`.
+ * - Symbolic tables: `typeTable` (`OpenType`) and `refTable` (`OpenRef`),
+ *   with structural semantic `Type` entries keyed by an explicit
+ *   `OpenZirTypeTable` so nominal/AST-bound types resolve cleanly against the
+ *   current compilation unit without pointer fixups inside the instruction stream.
+ */
+import { HashMap } from 'zena:collections';
+import { ByteBuffer, StringBuilder } from 'zena:core';
+import { f64_reinterpret_i64, i64_reinterpret_f64 } from 'zena:math';
+import { NodeId } from '../../ast.zena';
+import { SymbolId } from '../../scope/symbol.zena';
+import {
+  AnyRefType, ArrayType, BooleanType, ClassType, EqRefType, F32Type, F64Type,
+  FunctionType, I16Type, I32Type, I64Type, I8Type, InterfaceType, NeverType,
+  NullType, RecordType, TupleType, Type, TypeParameterType, U16Type, U32Type,
+  U64Type, U8Type, UnionType, VoidType,
+} from '../../types.zena';
+import { IrBlock, IrOp } from './opcodes.zena';
+import {
+  OpenBody, OpenCell, OpenClosureEnv, OpenExceptionPayload, OpenInlineSlots,
+  OpenIter, OpenRef, OpenRefAdoptReturn, OpenRefArrayMethod, OpenRefAwait,
+  OpenRefCellEmpty, OpenRefCellGet, OpenRefCellNew, OpenRefCellSet,
+  OpenRefCheckCancel, OpenRefClass, OpenRefClosureCall, OpenRefClosureCtxGet,
+  OpenRefContractFail, OpenRefCtorAlloc, OpenRefCtorInitRet, OpenRefDrop,
+  OpenRefExactClassTest, OpenRefExceptionPayload, OpenRefFunc, OpenRefFuncValue,
+  OpenRefGenDispose, OpenRefGenericAs, OpenRefGenericEq, OpenRefGenericIs,
+  OpenRefGlobal, OpenRefIfacePack, OpenRefIfaceRepack, OpenRefIfaceUnwrap,
+  OpenRefInlineBox, OpenRefInlineConvert, OpenRefInlineEq, OpenRefInlineGet,
+  OpenRefInlineIs, OpenRefInlinePresent, OpenRefInlineRecordNew,
+  OpenRefInlineTupleNew, OpenRefInlineUnbox, OpenRefInterfaceMethod,
+  OpenRefInterfaceNew, OpenRefIterElem, OpenRefIterInit, OpenRefIterNext,
+  OpenRefMarkDropped, OpenRefMember, OpenRefMethod, OpenRefNew,
+  OpenRefRecordField, OpenRefRecordNew, OpenRefScopedFieldReplace,
+  OpenRefShieldEnter, OpenRefShieldExit, OpenRefStaticField,
+  OpenRefStaticFuncValue, OpenRefStaticMethod, OpenRefStringLit,
+  OpenRefSuperMember, OpenRefSuperMethod, OpenRefTag, OpenRefTemplateCheck,
+  OpenRefTemplateLit, OpenRefTupleGet, OpenRefTupleNew, OpenRefType,
+  OpenRefTypeTest, OpenRefUnionCall, OpenSemantic, OpenShieldScope, OpenTagKind,
+  OpenType, OpenVoid,
+} from './open-ir.zena';
+
+/** Current binary `.zir` cache artifact format version. */
+export let OPEN_ZIR_FORMAT_VERSION: i32 = 1;
+
+/**
+ * Computes a deterministic 64-bit FNV-1a hex cache key over
+ * `(formatVersion, compilerVersion, sourceHash, depInterfaceHash)`.
+ */
+export function computeOpenZirCacheKey(
+  sourceHash: String,
+  depInterfaceHash: String,
+  compilerVersion: String,
+  formatVersion: i32 = OPEN_ZIR_FORMAT_VERSION,
+): String {
+  var h = 14695981039346656037 as u64;
+  let prime = 1099511628211 as u64;
+  let mixByte = (b: i32) => {
+    h = (h ^ ((b & 0xFF) as u64)) * prime;
+  };
+  let mixStr = (s: String) => {
+    for (var i = 0; i < s.length; i += 1) {
+      mixByte(s.getByteAt(i));
+    }
+    mixByte(0);
+  };
+  mixByte(formatVersion & 0xFF);
+  mixByte((formatVersion >> 8) & 0xFF);
+  mixByte((formatVersion >> 16) & 0xFF);
+  mixByte((formatVersion >> 24) & 0xFF);
+  mixStr(compilerVersion);
+  mixStr(sourceHash);
+  mixStr(depInterfaceHash);
+
+  let hexChars = '0123456789abcdef';
+  let sb = new StringBuilder();
+  var shift = 60;
+  while (shift >= 0) {
+    let nibble = ((h >> (shift as u64)) & (15 as u64)) as i32;
+    sb.append(hexChars.sliceBytes(nibble, nibble + 1));
+    shift -= 4;
+  }
+  return sb.toString();
+}
+
+/**
+ * Side-table mapping complex semantic `Type` objects referenced inside a
+ * serialized `.zir` body by integer handle so round-trip decoding preserves
+ * exact nominal identity without reconstructing full checker tables.
+ */
+export final class OpenZirTypePool {
+  types = new Array<Type>();
+  #indexByRef = new HashMap<Type, i32>();
+
+  intern(t: Type): i32 {
+    if (let (true, existing) = this.#indexByRef.get(t)) {
+      return existing;
+    }
+    let idx = this.types.length;
+    this.types.push(t);
+    this.#indexByRef[t] = idx;
+    return idx;
+  }
+
+  get(idx: i32): Type | null {
+    if (idx < 0 || idx >= this.types.length) {
+      return null;
+    }
+    return this.types[idx];
+  }
+}
+
+/** Decoded `.zir` header metadata returned alongside the decoded `OpenBody`. */
+export final class DecodedOpenZir {
+  formatVersion: i32;
+  sourceHash: String;
+  depInterfaceHash: String;
+  compilerVersion: String;
+  body: OpenBody;
+  new(
+    this.formatVersion,
+    this.sourceHash,
+    this.depInterfaceHash,
+    this.compilerVersion,
+    this.body,
+  );
+}
+
+// Wire tags for OpenType variants.
+let OT_SEMANTIC = 1;
+let OT_CELL = 2;
+let OT_CLOSURE_ENV = 3;
+let OT_INLINE_SLOTS = 4;
+let OT_ITER = 5;
+let OT_EXC_PAYLOAD = 6;
+let OT_SHIELD_SCOPE = 7;
+let OT_VOID = 8;
+
+// Wire tags for primitive / pooled semantic Type encoding.
+let TY_POOLED = 0;
+let TY_VOID = 1;
+let TY_NEVER = 2;
+let TY_NULL = 3;
+let TY_BOOL = 4;
+let TY_I8 = 5;
+let TY_U8 = 6;
+let TY_I16 = 7;
+let TY_U16 = 8;
+let TY_I32 = 9;
+let TY_U32 = 10;
+let TY_I64 = 11;
+let TY_U64 = 12;
+let TY_F32 = 13;
+let TY_F64 = 14;
+let TY_ANYREF = 15;
+let TY_EQREF = 16;
+
+// Wire tags for symbolic OpenRef variants.
+let REF_FUNC = 1;
+let REF_GLOBAL = 2;
+let REF_CLASS = 3;
+let REF_TYPE_TEST = 4;
+let REF_MEMBER = 5;
+let REF_METHOD = 6;
+let REF_IFACE_PACK = 7;
+let REF_IFACE_REPACK = 8;
+let REF_IFACE_UNWRAP = 9;
+let REF_IFACE_METHOD = 10;
+let REF_TUPLE_NEW = 11;
+let REF_TUPLE_GET = 12;
+let REF_RECORD_NEW = 13;
+let REF_RECORD_FIELD = 14;
+let REF_INLINE_TUPLE_NEW = 15;
+let REF_INLINE_RECORD_NEW = 16;
+let REF_INLINE_GET = 17;
+let REF_INLINE_PRESENT = 18;
+let REF_INLINE_CONVERT = 19;
+let REF_INLINE_BOX = 20;
+let REF_INLINE_UNBOX = 21;
+let REF_INLINE_EQ = 22;
+let REF_INLINE_IS = 23;
+let REF_TEMPLATE_LIT = 24;
+let REF_ITER_INIT = 25;
+let REF_ITER_NEXT = 26;
+let REF_ITER_ELEM = 27;
+let REF_NEW = 28;
+let REF_IFACE_NEW = 29;
+let REF_STATIC_FIELD = 30;
+let REF_STATIC_METHOD = 31;
+let REF_ARRAY_METHOD = 32;
+let REF_GENERIC_EQ = 33;
+let REF_GENERIC_IS = 34;
+let REF_GENERIC_AS = 35;
+let REF_CELL_NEW = 36;
+let REF_CELL_EMPTY = 37;
+let REF_CELL_GET = 38;
+let REF_CELL_SET = 39;
+let REF_FUNC_VALUE = 40;
+let REF_STATIC_FUNC_VALUE = 41;
+let REF_CLOSURE_CTX_GET = 42;
+let REF_CLOSURE_CALL = 43;
+let REF_UNION_CALL = 44;
+let REF_TEMPLATE_CHECK = 45;
+let REF_EXACT_CLASS_TEST = 46;
+let REF_DROP = 47;
+let REF_SCOPED_FIELD_REPLACE = 48;
+let REF_MARK_DROPPED = 49;
+let REF_AWAIT = 50;
+let REF_GEN_DISPOSE = 51;
+let REF_SHIELD_ENTER = 52;
+let REF_SHIELD_EXIT = 53;
+let REF_CHECK_CANCEL = 54;
+let REF_ADOPT_RETURN = 55;
+let REF_SUPER_METHOD = 56;
+let REF_SUPER_MEMBER = 57;
+let REF_CTOR_ALLOC = 58;
+let REF_CTOR_INIT_RET = 59;
+let REF_TYPE = 60;
+let REF_STRING_LIT = 61;
+let REF_TAG = 62;
+let REF_EXC_PAYLOAD = 63;
+let REF_CONTRACT_FAIL = 64;
+
+final class BinaryWriter {
+  buf = new ByteBuffer();
+
+  u8(v: i32): void {
+    this.buf.writeByte(v & 0xFF);
+  }
+
+  bool(v: boolean): void {
+    this.u8(if (v) 1 else 0);
+  }
+
+  i32(v: i32): void {
+    this.u8(v & 0xFF);
+    this.u8((v >> 8) & 0xFF);
+    this.u8((v >> 16) & 0xFF);
+    this.u8((v >> 24) & 0xFF);
+  }
+
+  i64(v: i64): void {
+    this.i32((v & (0xFFFFFFFF as i64)) as i32);
+    this.i32(((v >> (32 as i64)) & (0xFFFFFFFF as i64)) as i32);
+  }
+
+  str(s: String): void {
+    this.i32(s.length);
+    for (var i = 0; i < s.length; i += 1) {
+      this.u8(s.getByteAt(i));
+    }
+  }
+
+  optStr(s: String | null): void {
+    if (s == null) {
+      this.bool(false);
+    } else {
+      this.bool(true);
+      this.str(s);
+    }
+  }
+
+  strList(list: Array<String>): void {
+    this.i32(list.length);
+    for (let s in list) {
+      this.str(s);
+    }
+  }
+
+  i32List(list: Array<i32>): void {
+    this.i32(list.length);
+    for (let v in list) {
+      this.i32(v);
+    }
+  }
+
+  semType(t: Type, pool: OpenZirTypePool): void {
+    match (t) {
+      case VoidType: this.u8(TY_VOID)
+      case NeverType: this.u8(TY_NEVER)
+      case NullType: this.u8(TY_NULL)
+      case BooleanType: this.u8(TY_BOOL)
+      case I8Type: this.u8(TY_I8)
+      case U8Type: this.u8(TY_U8)
+      case I16Type: this.u8(TY_I16)
+      case U16Type: this.u8(TY_U16)
+      case I32Type: this.u8(TY_I32)
+      case U32Type: this.u8(TY_U32)
+      case I64Type: this.u8(TY_I64)
+      case U64Type: this.u8(TY_U64)
+      case F32Type: this.u8(TY_F32)
+      case F64Type: this.u8(TY_F64)
+      case AnyRefType: this.u8(TY_ANYREF)
+      case EqRefType: this.u8(TY_EQREF)
+      case _: {
+        this.u8(TY_POOLED);
+        this.i32(pool.intern(t));
+      }
+    }
+  }
+
+  optSemType(t: Type | null, pool: OpenZirTypePool): void {
+    if (t == null) {
+      this.bool(false);
+    } else {
+      this.bool(true);
+      this.semType(t, pool);
+    }
+  }
+
+  optTypeList(list: Array<Type> | null, pool: OpenZirTypePool): void {
+    if (list == null) {
+      this.i32(-1);
+    } else {
+      this.i32(list.length);
+      for (let t in list) {
+        this.semType(t, pool);
+      }
+    }
+  }
+
+  openType(ot: OpenType, pool: OpenZirTypePool): void {
+    match (ot) {
+      case OpenSemantic {type}: {
+        this.u8(OT_SEMANTIC);
+        this.semType(type, pool);
+      }
+      case OpenCell {inner}: {
+        this.u8(OT_CELL);
+        this.openType(inner, pool);
+      }
+      case OpenClosureEnv {closureNodeId}: {
+        this.u8(OT_CLOSURE_ENV);
+        this.i32(closureNodeId as i32);
+      }
+      case OpenInlineSlots {inlineType}: {
+        this.u8(OT_INLINE_SLOTS);
+        this.semType(inlineType, pool);
+      }
+      case OpenIter {sourceType}: {
+        this.u8(OT_ITER);
+        this.semType(sourceType, pool);
+      }
+      case OpenExceptionPayload: this.u8(OT_EXC_PAYLOAD)
+      case OpenShieldScope: this.u8(OT_SHIELD_SCOPE)
+      case OpenVoid: this.u8(OT_VOID)
+    }
+  }
+}
+
+final class BinaryReader {
+  bytes: ByteArray;
+  var pos = 0;
+  var ok = true;
+
+  new(this.bytes);
+
+  u8(): i32 {
+    if (this.pos >= this.bytes.length) {
+      this.ok = false;
+      return 0;
+    }
+    let v = this.bytes[this.pos] as i32;
+    this.pos += 1;
+    return v;
+  }
+
+  bool(): boolean {
+    return this.u8() != 0;
+  }
+
+  i32(): i32 {
+    let b0 = this.u8();
+    let b1 = this.u8();
+    let b2 = this.u8();
+    let b3 = this.u8();
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+  }
+
+  i64(): i64 {
+    let lo = (this.i32() as i64) & (0xFFFFFFFF as i64);
+    let hi = (this.i32() as i64) << (32 as i64);
+    return lo | hi;
+  }
+
+  str(): String {
+    let len = this.i32();
+    if (len < 0 || this.pos + len > this.bytes.length) {
+      this.ok = false;
+      return '';
+    }
+    let sb = new StringBuilder();
+    for (var i = 0; i < len; i += 1) {
+      sb.appendByte(this.u8());
+    }
+    return sb.toString();
+  }
+
+  optStr(): String | null {
+    return if (this.bool()) this.str() else null;
+  }
+
+  strList(): Array<String> {
+    let len = this.i32();
+    if (len < 0) { this.ok = false; return new Array<String>(); }
+    let out = new Array<String>(len);
+    for (var i = 0; i < len; i += 1) {
+      out.push(this.str());
+    }
+    return out;
+  }
+
+  i32List(): Array<i32> {
+    let len = this.i32();
+    if (len < 0) { this.ok = false; return new Array<i32>(); }
+    let out = new Array<i32>(len);
+    for (var i = 0; i < len; i += 1) {
+      out.push(this.i32());
+    }
+    return out;
+  }
+
+  semType(pool: OpenZirTypePool): Type {
+    let tag = this.u8();
+    if (tag == TY_VOID) { return new VoidType(); }
+    if (tag == TY_NEVER) { return new NeverType(); }
+    if (tag == TY_NULL) { return new NullType(); }
+    if (tag == TY_BOOL) { return new BooleanType(); }
+    if (tag == TY_I8) { return new I8Type(); }
+    if (tag == TY_U8) { return new U8Type(); }
+    if (tag == TY_I16) { return new I16Type(); }
+    if (tag == TY_U16) { return new U16Type(); }
+    if (tag == TY_I32) { return new I32Type(); }
+    if (tag == TY_U32) { return new U32Type(); }
+    if (tag == TY_I64) { return new I64Type(); }
+    if (tag == TY_U64) { return new U64Type(); }
+    if (tag == TY_F32) { return new F32Type(); }
+    if (tag == TY_F64) { return new F64Type(); }
+    if (tag == TY_ANYREF) { return new AnyRefType(); }
+    if (tag == TY_EQREF) { return new EqRefType(); }
+    if (tag == TY_POOLED) {
+      let idx = this.i32();
+      let found = pool.get(idx);
+      if (found != null) {
+        return found;
+      }
+    }
+    this.ok = false;
+    return new VoidType();
+  }
+
+  optSemType(pool: OpenZirTypePool): Type | null {
+    return if (this.bool()) this.semType(pool) else null;
+  }
+
+  optTypeList(pool: OpenZirTypePool): Array<Type> | null {
+    let len = this.i32();
+    if (len < 0) { return null; }
+    let out = new Array<Type>(len);
+    for (var i = 0; i < len; i += 1) {
+      out.push(this.semType(pool));
+    }
+    return out;
+  }
+
+  openType(pool: OpenZirTypePool): OpenType {
+    let tag = this.u8();
+    if (tag == OT_SEMANTIC) { return new OpenSemantic(this.semType(pool)); }
+    if (tag == OT_CELL) { return new OpenCell(this.openType(pool)); }
+    if (tag == OT_CLOSURE_ENV) { return new OpenClosureEnv(this.i32() as NodeId); }
+    if (tag == OT_INLINE_SLOTS) { return new OpenInlineSlots(this.semType(pool)); }
+    if (tag == OT_ITER) { return new OpenIter(this.semType(pool)); }
+    if (tag == OT_EXC_PAYLOAD) { return new OpenExceptionPayload(); }
+    if (tag == OT_SHIELD_SCOPE) { return new OpenShieldScope(); }
+    if (tag == OT_VOID) { return new OpenVoid(); }
+    this.ok = false;
+    return new OpenVoid();
+  }
+}
+
+function encodeOpenRef(w: BinaryWriter, ref: OpenRef, pool: OpenZirTypePool): boolean {
+  match (ref) {
+    case OpenRefFunc {unitPath, symbolId, name, typeArgs, chosenOverload}: {
+      w.u8(REF_FUNC);
+      w.str(unitPath);
+      w.i32(symbolId as i32);
+      w.str(name);
+      w.optTypeList(typeArgs, pool);
+      w.optSemType(chosenOverload, pool);
+      return true;
+    }
+    case OpenRefGlobal {unitPath, symbolId, name, rawRead}: {
+      w.u8(REF_GLOBAL);
+      w.str(unitPath);
+      w.i32(symbolId as i32);
+      w.str(name);
+      w.bool(rawRead);
+      return true;
+    }
+    case OpenRefClass {classType}: {
+      w.u8(REF_CLASS);
+      w.semType(classType, pool);
+      return true;
+    }
+    case OpenRefTypeTest {interfaceType, isCast, nullable}: {
+      w.u8(REF_TYPE_TEST);
+      w.semType(interfaceType, pool);
+      w.bool(isCast);
+      w.bool(nullable);
+      return true;
+    }
+    case OpenRefMember {classType, key, takes, fieldType}: {
+      w.u8(REF_MEMBER);
+      w.optSemType(classType, pool);
+      w.str(key);
+      w.bool(takes);
+      w.optSemType(fieldType, pool);
+      return true;
+    }
+    case OpenRefMethod {classType, key, slotName, typeArgs}: {
+      w.u8(REF_METHOD);
+      w.optSemType(classType, pool);
+      w.str(key);
+      w.str(slotName);
+      w.optTypeList(typeArgs, pool);
+      return true;
+    }
+    case OpenRefIfacePack {sourceClass, targetInterface, nullable}: {
+      w.u8(REF_IFACE_PACK);
+      w.semType(sourceClass, pool);
+      w.semType(targetInterface, pool);
+      w.bool(nullable);
+      return true;
+    }
+    case OpenRefIfaceRepack {sourceInterface, targetInterface, nullable}: {
+      w.u8(REF_IFACE_REPACK);
+      w.semType(sourceInterface, pool);
+      w.semType(targetInterface, pool);
+      w.bool(nullable);
+      return true;
+    }
+    case OpenRefIfaceUnwrap {interfaceType, nullable}: {
+      w.u8(REF_IFACE_UNWRAP);
+      w.semType(interfaceType, pool);
+      w.bool(nullable);
+      return true;
+    }
+    case OpenRefInterfaceMethod {interfaceType, key, typeArgs, chosenOverload}: {
+      w.u8(REF_IFACE_METHOD);
+      w.semType(interfaceType, pool);
+      w.str(key);
+      w.optTypeList(typeArgs, pool);
+      w.optSemType(chosenOverload, pool);
+      return true;
+    }
+    case OpenRefTupleNew {tupleType}: {
+      w.u8(REF_TUPLE_NEW);
+      w.semType(tupleType, pool);
+      return true;
+    }
+    case OpenRefTupleGet {tupleType, index}: {
+      w.u8(REF_TUPLE_GET);
+      w.semType(tupleType, pool);
+      w.i32(index);
+      return true;
+    }
+    case OpenRefRecordNew {recordType, propNames}: {
+      w.u8(REF_RECORD_NEW);
+      w.semType(recordType, pool);
+      w.strList(propNames);
+      return true;
+    }
+    case OpenRefRecordField {recordType, fieldName}: {
+      w.u8(REF_RECORD_FIELD);
+      w.semType(recordType, pool);
+      w.str(fieldName);
+      return true;
+    }
+    case OpenRefInlineTupleNew {targetType, elemTypes}: {
+      w.u8(REF_INLINE_TUPLE_NEW);
+      w.semType(targetType, pool);
+      w.optTypeList(elemTypes, pool);
+      return true;
+    }
+    case OpenRefInlineRecordNew {targetType, propNames, propTypes}: {
+      w.u8(REF_INLINE_RECORD_NEW);
+      w.semType(targetType, pool);
+      w.strList(propNames);
+      w.optTypeList(propTypes, pool);
+      return true;
+    }
+    case OpenRefInlineGet {sourceType, path, elemType, narrowedType}: {
+      w.u8(REF_INLINE_GET);
+      w.semType(sourceType, pool);
+      w.str(path);
+      w.semType(elemType, pool);
+      w.optSemType(narrowedType, pool);
+      return true;
+    }
+    case OpenRefInlinePresent {recordType, fieldName}: {
+      w.u8(REF_INLINE_PRESENT);
+      w.semType(recordType, pool);
+      w.str(fieldName);
+      return true;
+    }
+    case OpenRefInlineConvert {fromType, toType}: {
+      w.u8(REF_INLINE_CONVERT);
+      w.semType(fromType, pool);
+      w.semType(toType, pool);
+      return true;
+    }
+    case OpenRefInlineBox {fromType, toType}: {
+      w.u8(REF_INLINE_BOX);
+      w.semType(fromType, pool);
+      w.semType(toType, pool);
+      return true;
+    }
+    case OpenRefInlineUnbox {fromType, toType}: {
+      w.u8(REF_INLINE_UNBOX);
+      w.semType(fromType, pool);
+      w.semType(toType, pool);
+      return true;
+    }
+    case OpenRefInlineEq {layoutType, negated}: {
+      w.u8(REF_INLINE_EQ);
+      w.semType(layoutType, pool);
+      w.bool(negated);
+      return true;
+    }
+    case OpenRefInlineIs {sourceType, testType}: {
+      w.u8(REF_INLINE_IS);
+      w.semType(sourceType, pool);
+      w.semType(testType, pool);
+      return true;
+    }
+    case OpenRefTemplateLit {quasis, argTypes}: {
+      w.u8(REF_TEMPLATE_LIT);
+      w.strList(quasis);
+      w.optTypeList(argTypes, pool);
+      return true;
+    }
+    case OpenRefIterInit {sourceType}: {
+      w.u8(REF_ITER_INIT);
+      w.semType(sourceType, pool);
+      return true;
+    }
+    case OpenRefIterNext {sourceType, elemType}: {
+      w.u8(REF_ITER_NEXT);
+      w.semType(sourceType, pool);
+      w.semType(elemType, pool);
+      return true;
+    }
+    case OpenRefIterElem {elemType}: {
+      w.u8(REF_ITER_ELEM);
+      w.semType(elemType, pool);
+      return true;
+    }
+    case OpenRefNew {classType, ctorName}: {
+      w.u8(REF_NEW);
+      w.semType(classType, pool);
+      w.str(ctorName);
+      return true;
+    }
+    case OpenRefInterfaceNew {interfaceType, ctorName}: {
+      w.u8(REF_IFACE_NEW);
+      w.semType(interfaceType, pool);
+      w.str(ctorName);
+      return true;
+    }
+    case OpenRefStaticField {classType, fieldName}: {
+      w.u8(REF_STATIC_FIELD);
+      w.semType(classType, pool);
+      w.str(fieldName);
+      return true;
+    }
+    case OpenRefStaticMethod {classType, key, slotName, typeArgs}: {
+      w.u8(REF_STATIC_METHOD);
+      w.semType(classType, pool);
+      w.str(key);
+      w.str(slotName);
+      w.optTypeList(typeArgs, pool);
+      return true;
+    }
+    case OpenRefArrayMethod {elemType, elemsMutable, key, slotName, typeArgs}: {
+      w.u8(REF_ARRAY_METHOD);
+      w.semType(elemType, pool);
+      w.bool(elemsMutable);
+      w.str(key);
+      w.str(slotName);
+      w.optTypeList(typeArgs, pool);
+      return true;
+    }
+    case OpenRefGenericEq {leftType, rightType, negated}: {
+      w.u8(REF_GENERIC_EQ);
+      w.semType(leftType, pool);
+      w.semType(rightType, pool);
+      w.bool(negated);
+      return true;
+    }
+    case OpenRefGenericIs {sourceType, targetType}: {
+      w.u8(REF_GENERIC_IS);
+      w.semType(sourceType, pool);
+      w.semType(targetType, pool);
+      return true;
+    }
+    case OpenRefGenericAs {sourceType, targetType}: {
+      w.u8(REF_GENERIC_AS);
+      w.semType(sourceType, pool);
+      w.semType(targetType, pool);
+      return true;
+    }
+    case OpenRefCellNew {innerType}: {
+      w.u8(REF_CELL_NEW);
+      w.semType(innerType, pool);
+      return true;
+    }
+    case OpenRefCellEmpty {innerType}: {
+      w.u8(REF_CELL_EMPTY);
+      w.semType(innerType, pool);
+      return true;
+    }
+    case OpenRefCellGet {innerType}: {
+      w.u8(REF_CELL_GET);
+      w.semType(innerType, pool);
+      return true;
+    }
+    case OpenRefCellSet {innerType}: {
+      w.u8(REF_CELL_SET);
+      w.semType(innerType, pool);
+      return true;
+    }
+    case OpenRefFuncValue {unitPath, symbolId, name, fnType, typeArgs, isFunctionId}: {
+      w.u8(REF_FUNC_VALUE);
+      w.str(unitPath);
+      w.i32(symbolId as i32);
+      w.str(name);
+      w.semType(fnType, pool);
+      w.optTypeList(typeArgs, pool);
+      w.bool(isFunctionId);
+      return true;
+    }
+    case OpenRefStaticFuncValue {classType, key, slotName, fnType, typeArgs}: {
+      w.u8(REF_STATIC_FUNC_VALUE);
+      w.semType(classType, pool);
+      w.str(key);
+      w.str(slotName);
+      w.semType(fnType, pool);
+      w.optTypeList(typeArgs, pool);
+      return true;
+    }
+    case OpenRefClosureCtxGet {fieldIndex, isThis, symbolId}: {
+      w.u8(REF_CLOSURE_CTX_GET);
+      w.i32(fieldIndex);
+      w.bool(isThis);
+      w.i32(symbolId as i32);
+      return true;
+    }
+    case OpenRefClosureCall {fnType}: {
+      w.u8(REF_CLOSURE_CALL);
+      w.semType(fnType, pool);
+      return true;
+    }
+    case OpenRefUnionCall {unionType}: {
+      w.u8(REF_UNION_CALL);
+      w.semType(unionType, pool);
+      return true;
+    }
+    case OpenRefTemplateCheck {target, isCast}: {
+      w.u8(REF_TEMPLATE_CHECK);
+      w.semType(target, pool);
+      w.bool(isCast);
+      return true;
+    }
+    case OpenRefExactClassTest {classType}: {
+      w.u8(REF_EXACT_CLASS_TEST);
+      w.semType(classType, pool);
+      return true;
+    }
+    case OpenRefDrop {type, isUsing}: {
+      w.u8(REF_DROP);
+      w.semType(type, pool);
+      w.bool(isUsing);
+      return true;
+    }
+    case OpenRefScopedFieldReplace {classType, key, fieldType}: {
+      w.u8(REF_SCOPED_FIELD_REPLACE);
+      w.semType(classType, pool);
+      w.str(key);
+      w.semType(fieldType, pool);
+      return true;
+    }
+    case OpenRefMarkDropped {classType}: {
+      w.u8(REF_MARK_DROPPED);
+      w.semType(classType, pool);
+      return true;
+    }
+    case OpenRefAwait {operandType, resultType, shielded}: {
+      w.u8(REF_AWAIT);
+      w.semType(operandType, pool);
+      w.semType(resultType, pool);
+      w.bool(shielded);
+      return true;
+    }
+    case OpenRefGenDispose: { w.u8(REF_GEN_DISPOSE); return true; }
+    case OpenRefShieldEnter: { w.u8(REF_SHIELD_ENTER); return true; }
+    case OpenRefShieldExit: { w.u8(REF_SHIELD_EXIT); return true; }
+    case OpenRefCheckCancel: { w.u8(REF_CHECK_CANCEL); return true; }
+    case OpenRefAdoptReturn: { w.u8(REF_ADOPT_RETURN); return true; }
+    case OpenRefSuperMethod {superClass, key, slotName, typeArgs}: {
+      w.u8(REF_SUPER_METHOD);
+      w.semType(superClass, pool);
+      w.str(key);
+      w.str(slotName);
+      w.optTypeList(typeArgs, pool);
+      return true;
+    }
+    case OpenRefSuperMember {superClass, key, isWrite}: {
+      w.u8(REF_SUPER_MEMBER);
+      w.semType(superClass, pool);
+      w.str(key);
+      w.bool(isWrite);
+      return true;
+    }
+    case OpenRefCtorAlloc {classType, fieldNames, superCtorName, superArgCount}: {
+      w.u8(REF_CTOR_ALLOC);
+      w.semType(classType, pool);
+      w.strList(fieldNames);
+      w.optStr(superCtorName);
+      w.i32(superArgCount);
+      return true;
+    }
+    case OpenRefCtorInitRet {classType, fieldNames, superArgCount}: {
+      w.u8(REF_CTOR_INIT_RET);
+      w.semType(classType, pool);
+      w.strList(fieldNames);
+      w.i32(superArgCount);
+      return true;
+    }
+    case OpenRefType {target}: {
+      w.u8(REF_TYPE);
+      w.openType(target, pool);
+      return true;
+    }
+    case OpenRefStringLit {value}: {
+      w.u8(REF_STRING_LIT);
+      w.str(value);
+      return true;
+    }
+    case OpenRefTag {kind}: {
+      w.u8(REF_TAG);
+      w.u8(if (kind == OpenTagKind.Exception) 0 else 1);
+      return true;
+    }
+    case OpenRefExceptionPayload: { w.u8(REF_EXC_PAYLOAD); return true; }
+    case OpenRefContractFail {message}: {
+      w.u8(REF_CONTRACT_FAIL);
+      w.str(message);
+      return true;
+    }
+    case _: {
+      // AST-node-bearing refs (closures, intrinsic calls, structural adaptations,
+      // pattern drops) require a unit AST side-table; signal unserializable cleanly.
+      return false;
+    }
+  }
+}
+
+function decodeOpenRef(r: BinaryReader, pool: OpenZirTypePool): OpenRef | null {
+  let tag = r.u8();
+  if (tag == REF_FUNC) {
+    let unitPath = r.str();
+    let symId = r.i32() as SymbolId;
+    let name = r.str();
+    let targs = r.optTypeList(pool);
+    let ov = r.optSemType(pool);
+    return new OpenRefFunc(unitPath, symId, name, targs, if (ov is FunctionType) ov else null);
+  }
+  if (tag == REF_GLOBAL) {
+    let unitPath = r.str();
+    let symId = r.i32() as SymbolId;
+    let name = r.str();
+    let rawRead = r.bool();
+    return new OpenRefGlobal(unitPath, symId, name, rawRead);
+  }
+  if (tag == REF_CLASS) {
+    let ct = r.semType(pool);
+    return if (ct is ClassType) new OpenRefClass(ct) else null;
+  }
+  if (tag == REF_TYPE_TEST) {
+    let it = r.semType(pool);
+    let isCast = r.bool();
+    let nullable = r.bool();
+    return if (it is InterfaceType) new OpenRefTypeTest(it, isCast, nullable) else null;
+  }
+  if (tag == REF_MEMBER) {
+    let ct = r.optSemType(pool);
+    let key = r.str();
+    let takes = r.bool();
+    let fieldType = r.optSemType(pool);
+    return new OpenRefMember(if (ct is ClassType) ct else null, key, takes, fieldType);
+  }
+  if (tag == REF_METHOD) {
+    let ct = r.optSemType(pool);
+    let key = r.str();
+    let slotName = r.str();
+    let targs = r.optTypeList(pool);
+    return new OpenRefMethod(if (ct is ClassType) ct else null, key, slotName, null, targs);
+  }
+  if (tag == REF_IFACE_PACK) {
+    let sc = r.semType(pool);
+    let ti = r.semType(pool);
+    let nullable = r.bool();
+    return if (sc is ClassType && ti is InterfaceType) new OpenRefIfacePack(sc, ti, nullable) else null;
+  }
+  if (tag == REF_IFACE_REPACK) {
+    let si = r.semType(pool);
+    let ti = r.semType(pool);
+    let nullable = r.bool();
+    return if (si is InterfaceType && ti is InterfaceType) new OpenRefIfaceRepack(si, ti, nullable) else null;
+  }
+  if (tag == REF_IFACE_UNWRAP) {
+    let it = r.semType(pool);
+    let nullable = r.bool();
+    return if (it is InterfaceType) new OpenRefIfaceUnwrap(it, nullable) else null;
+  }
+  if (tag == REF_IFACE_METHOD) {
+    let it = r.semType(pool);
+    let key = r.str();
+    let targs = r.optTypeList(pool);
+    let ov = r.optSemType(pool);
+    return if (it is InterfaceType) new OpenRefInterfaceMethod(it, key, targs, if (ov is FunctionType) ov else null) else null;
+  }
+  if (tag == REF_TUPLE_NEW) {
+    let tt = r.semType(pool);
+    return if (tt is TupleType) new OpenRefTupleNew(tt) else null;
+  }
+  if (tag == REF_TUPLE_GET) {
+    let tt = r.semType(pool);
+    let idx = r.i32();
+    return if (tt is TupleType) new OpenRefTupleGet(tt, idx) else null;
+  }
+  if (tag == REF_RECORD_NEW) {
+    let rt = r.semType(pool);
+    let props = r.strList();
+    return if (rt is RecordType) new OpenRefRecordNew(rt, props) else null;
+  }
+  if (tag == REF_RECORD_FIELD) {
+    let rt = r.semType(pool);
+    let fieldName = r.str();
+    return if (rt is RecordType) new OpenRefRecordField(rt, fieldName) else null;
+  }
+  if (tag == REF_INLINE_TUPLE_NEW) {
+    let targetType = r.semType(pool);
+    let elemTypes = r.optTypeList(pool) ?? new Array<Type>();
+    return new OpenRefInlineTupleNew(targetType, elemTypes);
+  }
+  if (tag == REF_INLINE_RECORD_NEW) {
+    let targetType = r.semType(pool);
+    let propNames = r.strList();
+    let propTypes = r.optTypeList(pool) ?? new Array<Type>();
+    return new OpenRefInlineRecordNew(targetType, propNames, propTypes);
+  }
+  if (tag == REF_INLINE_GET) {
+    let srcT = r.semType(pool);
+    let path = r.str();
+    let elemT = r.semType(pool);
+    let narrowedT = r.optSemType(pool);
+    return new OpenRefInlineGet(srcT, path, elemT, narrowedT);
+  }
+  if (tag == REF_INLINE_PRESENT) {
+    let rt = r.semType(pool);
+    let fieldName = r.str();
+    return if (rt is RecordType) new OpenRefInlinePresent(rt, fieldName) else null;
+  }
+  if (tag == REF_INLINE_CONVERT) {
+    return new OpenRefInlineConvert(r.semType(pool), r.semType(pool));
+  }
+  if (tag == REF_INLINE_BOX) {
+    return new OpenRefInlineBox(r.semType(pool), r.semType(pool));
+  }
+  if (tag == REF_INLINE_UNBOX) {
+    return new OpenRefInlineUnbox(r.semType(pool), r.semType(pool));
+  }
+  if (tag == REF_INLINE_EQ) {
+    return new OpenRefInlineEq(r.semType(pool), r.bool());
+  }
+  if (tag == REF_INLINE_IS) {
+    return new OpenRefInlineIs(r.semType(pool), r.semType(pool));
+  }
+  if (tag == REF_TEMPLATE_LIT) {
+    let quasis = r.strList();
+    let argTypes = r.optTypeList(pool) ?? new Array<Type>();
+    return new OpenRefTemplateLit(quasis, argTypes);
+  }
+  if (tag == REF_ITER_INIT) { return new OpenRefIterInit(r.semType(pool)); }
+  if (tag == REF_ITER_NEXT) { return new OpenRefIterNext(r.semType(pool), r.semType(pool)); }
+  if (tag == REF_ITER_ELEM) { return new OpenRefIterElem(r.semType(pool)); }
+  if (tag == REF_NEW) {
+    let ct = r.semType(pool);
+    let ctorName = r.str();
+    return if (ct is ClassType) new OpenRefNew(ct, ctorName) else null;
+  }
+  if (tag == REF_IFACE_NEW) {
+    let it = r.semType(pool);
+    let ctorName = r.str();
+    return if (it is InterfaceType) new OpenRefInterfaceNew(it, ctorName) else null;
+  }
+  if (tag == REF_STATIC_FIELD) {
+    let ct = r.semType(pool);
+    let fieldName = r.str();
+    return if (ct is ClassType) new OpenRefStaticField(ct, fieldName) else null;
+  }
+  if (tag == REF_STATIC_METHOD) {
+    let ct = r.semType(pool);
+    let key = r.str();
+    let slotName = r.str();
+    let targs = r.optTypeList(pool);
+    return if (ct is ClassType) new OpenRefStaticMethod(ct, key, slotName, targs) else null;
+  }
+  if (tag == REF_ARRAY_METHOD) {
+    let elemT = r.semType(pool);
+    let mut = r.bool();
+    let key = r.str();
+    let slotName = r.str();
+    let targs = r.optTypeList(pool);
+    return new OpenRefArrayMethod(elemT, mut, key, slotName, targs);
+  }
+  if (tag == REF_GENERIC_EQ) {
+    return new OpenRefGenericEq(r.semType(pool), r.semType(pool), r.bool());
+  }
+  if (tag == REF_GENERIC_IS) {
+    return new OpenRefGenericIs(r.semType(pool), r.semType(pool));
+  }
+  if (tag == REF_GENERIC_AS) {
+    return new OpenRefGenericAs(r.semType(pool), r.semType(pool));
+  }
+  if (tag == REF_CELL_NEW) { return new OpenRefCellNew(r.semType(pool)); }
+  if (tag == REF_CELL_EMPTY) { return new OpenRefCellEmpty(r.semType(pool)); }
+  if (tag == REF_CELL_GET) { return new OpenRefCellGet(r.semType(pool)); }
+  if (tag == REF_CELL_SET) { return new OpenRefCellSet(r.semType(pool)); }
+  if (tag == REF_FUNC_VALUE) {
+    let unitPath = r.str();
+    let symId = r.i32() as SymbolId;
+    let name = r.str();
+    let ft = r.semType(pool);
+    let targs = r.optTypeList(pool);
+    let isFnId = r.bool();
+    return if (ft is FunctionType) new OpenRefFuncValue(unitPath, symId, name, ft, targs, isFnId) else null;
+  }
+  if (tag == REF_STATIC_FUNC_VALUE) {
+    let ct = r.semType(pool);
+    let key = r.str();
+    let slotName = r.str();
+    let ft = r.semType(pool);
+    let targs = r.optTypeList(pool);
+    return if (ct is ClassType && ft is FunctionType) new OpenRefStaticFuncValue(ct, key, slotName, ft, targs) else null;
+  }
+  if (tag == REF_CLOSURE_CTX_GET) {
+    return new OpenRefClosureCtxGet(r.i32(), r.bool(), r.i32() as SymbolId);
+  }
+  if (tag == REF_CLOSURE_CALL) {
+    let ft = r.semType(pool);
+    return if (ft is FunctionType) new OpenRefClosureCall(ft) else null;
+  }
+  if (tag == REF_UNION_CALL) {
+    let ut = r.semType(pool);
+    return if (ut is UnionType) new OpenRefUnionCall(ut) else null;
+  }
+  if (tag == REF_TEMPLATE_CHECK) {
+    return new OpenRefTemplateCheck(r.semType(pool), r.bool(), null);
+  }
+  if (tag == REF_EXACT_CLASS_TEST) {
+    let ct = r.semType(pool);
+    return if (ct is ClassType) new OpenRefExactClassTest(ct) else null;
+  }
+  if (tag == REF_DROP) {
+    return new OpenRefDrop(r.semType(pool), r.bool());
+  }
+  if (tag == REF_SCOPED_FIELD_REPLACE) {
+    let ct = r.semType(pool);
+    let key = r.str();
+    let ft = r.semType(pool);
+    return if (ct is ClassType) new OpenRefScopedFieldReplace(ct, key, ft) else null;
+  }
+  if (tag == REF_MARK_DROPPED) {
+    let ct = r.semType(pool);
+    return if (ct is ClassType) new OpenRefMarkDropped(ct) else null;
+  }
+  if (tag == REF_AWAIT) {
+    return new OpenRefAwait(r.semType(pool), r.semType(pool), r.bool());
+  }
+  if (tag == REF_GEN_DISPOSE) { return new OpenRefGenDispose(); }
+  if (tag == REF_SHIELD_ENTER) { return new OpenRefShieldEnter(); }
+  if (tag == REF_SHIELD_EXIT) { return new OpenRefShieldExit(); }
+  if (tag == REF_CHECK_CANCEL) { return new OpenRefCheckCancel(); }
+  if (tag == REF_ADOPT_RETURN) { return new OpenRefAdoptReturn(); }
+  if (tag == REF_SUPER_METHOD) {
+    let ct = r.semType(pool);
+    let key = r.str();
+    let slotName = r.str();
+    let targs = r.optTypeList(pool);
+    return if (ct is ClassType) new OpenRefSuperMethod(ct, key, slotName, targs) else null;
+  }
+  if (tag == REF_SUPER_MEMBER) {
+    let ct = r.semType(pool);
+    let key = r.str();
+    let isWrite = r.bool();
+    return if (ct is ClassType) new OpenRefSuperMember(ct, key, isWrite) else null;
+  }
+  if (tag == REF_CTOR_ALLOC) {
+    let ct = r.semType(pool);
+    let fnames = r.strList();
+    let superName = r.optStr();
+    let superArgc = r.i32();
+    return if (ct is ClassType) new OpenRefCtorAlloc(ct, fnames, superName, superArgc) else null;
+  }
+  if (tag == REF_CTOR_INIT_RET) {
+    let ct = r.semType(pool);
+    let fnames = r.strList();
+    let superArgc = r.i32();
+    return if (ct is ClassType) new OpenRefCtorInitRet(ct, fnames, superArgc) else null;
+  }
+  if (tag == REF_TYPE) { return new OpenRefType(r.openType(pool)); }
+  if (tag == REF_STRING_LIT) { return new OpenRefStringLit(r.str()); }
+  if (tag == REF_TAG) {
+    let k = r.u8();
+    return new OpenRefTag(if (k == 0) OpenTagKind.Exception else OpenTagKind.Cancellation);
+  }
+  if (tag == REF_EXC_PAYLOAD) { return new OpenRefExceptionPayload(); }
+  if (tag == REF_CONTRACT_FAIL) { return new OpenRefContractFail(r.str()); }
+  return null;
+}
+
+/**
+ * Encodes `body` into a binary `.zir` cache artifact, populating `pool` with
+ * any nominal/compound semantic `Type`s referenced by `body`. Returns `null`
+ * if `body` contains AST-bound refs that cannot be serialized standalone.
+ */
+export function encodeOpenBody(
+  body: OpenBody,
+  pool: OpenZirTypePool,
+  sourceHash: String = '',
+  depInterfaceHash: String = '',
+  compilerVersion: String = '',
+): ByteArray | null {
+  let w = new BinaryWriter();
+  // Magic `ZIR\0` + version + cache metadata.
+  w.u8(0x5A);
+  w.u8(0x49);
+  w.u8(0x52);
+  w.u8(0x00);
+  w.i32(OPEN_ZIR_FORMAT_VERSION);
+  w.str(sourceHash);
+  w.str(depInterfaceHash);
+  w.str(compilerVersion);
+
+  // Body signature header.
+  w.str(body.name);
+  w.str(body.unitPath);
+  w.i32(body.paramCount);
+  w.openType(body.returnType, pool);
+  if (body.typeParameters == null) {
+    w.i32(-1);
+  } else {
+    let tps = body.typeParameters;
+    w.i32(tps.length);
+    for (let tp in tps) {
+      w.semType(tp, pool);
+    }
+  }
+
+  // Flat instruction & constant arrays.
+  w.i32List(body.opcode);
+  w.i32List(body.typeId);
+  w.i32List(body.a);
+  w.i32List(body.b);
+  w.i32List(body.extra);
+  w.i32List(body.instBlock);
+  w.i32List(body.varTypes);
+
+  w.i32(body.constI64.length);
+  for (let v in body.constI64) {
+    w.i64(v);
+  }
+  w.i32(body.constF64.length);
+  for (let v in body.constF64) {
+    w.i64(i64_reinterpret_f64(v));
+  }
+
+  // Blocks (params + insts).
+  w.i32(body.blocks.length);
+  for (let blk in body.blocks) {
+    w.i32List(blk.params);
+    w.i32List(blk.insts);
+  }
+
+  // tryJoin map.
+  w.i32(body.tryJoin.size);
+  for (let {key as k, value as v} in body.tryJoin) {
+    w.i32(k);
+    w.i32(v);
+  }
+
+  // Symbolic typeTable.
+  w.i32(body.typeTable.length);
+  for (let ot in body.typeTable) {
+    w.openType(ot, pool);
+  }
+
+  // Symbolic refTable.
+  w.i32(body.refTable.length);
+  for (let ref in body.refTable) {
+    if (!encodeOpenRef(w, ref, pool)) {
+      return null;
+    }
+  }
+
+  return w.buf.toByteArray();
+}
+
+/**
+ * Decodes a binary `.zir` artifact produced by `encodeOpenBody`, resolving
+ * pooled semantic `Type`s through `pool`. Returns `null` on magic/version
+ * mismatch or malformed input.
+ */
+export function decodeOpenBody(
+  bytes: ByteArray,
+  pool: OpenZirTypePool,
+): DecodedOpenZir | null {
+  let r = new BinaryReader(bytes);
+  if (r.u8() != 0x5A || r.u8() != 0x49 || r.u8() != 0x52 || r.u8() != 0x00) {
+    return null;
+  }
+  let version = r.i32();
+  if (version != OPEN_ZIR_FORMAT_VERSION) {
+    return null;
+  }
+  let sourceHash = r.str();
+  let depHash = r.str();
+  let compilerVersion = r.str();
+
+  let name = r.str();
+  let unitPath = r.str();
+  let paramCount = r.i32();
+  let returnType = r.openType(pool);
+  let tpCount = r.i32();
+  var tps: Array<TypeParameterType> | null = null;
+  if (tpCount >= 0) {
+    let list = new Array<TypeParameterType>(tpCount);
+    for (var i = 0; i < tpCount; i += 1) {
+      let t = r.semType(pool);
+      if (!(t is TypeParameterType)) { return null; }
+      list.push(t);
+    }
+    tps = list;
+  }
+
+  let body = new OpenBody(name, unitPath, paramCount, returnType, tps);
+  for (let v in r.i32List()) { body.opcode.push(v); }
+  for (let v in r.i32List()) { body.typeId.push(v); }
+  for (let v in r.i32List()) { body.a.push(v); }
+  for (let v in r.i32List()) { body.b.push(v); }
+  for (let v in r.i32List()) { body.extra.push(v); }
+  for (let v in r.i32List()) { body.instBlock.push(v); }
+  for (let v in r.i32List()) { body.varTypes.push(v); }
+
+  let i64Count = r.i32();
+  if (i64Count < 0) { return null; }
+  for (var i = 0; i < i64Count; i += 1) {
+    body.constI64.push(r.i64());
+  }
+  let f64Count = r.i32();
+  if (f64Count < 0) { return null; }
+  for (var i = 0; i < f64Count; i += 1) {
+    body.constF64.push(f64_reinterpret_i64(r.i64()));
+  }
+
+  let blockCount = r.i32();
+  if (blockCount < 0) { return null; }
+  for (var bi = 0; bi < blockCount; bi += 1) {
+    let blk = new IrBlock();
+    for (let p in r.i32List()) { blk.params.push(p); }
+    for (let inst in r.i32List()) { blk.insts.push(inst); }
+    body.blocks.push(blk);
+  }
+
+  let tjCount = r.i32();
+  if (tjCount < 0) { return null; }
+  for (var i = 0; i < tjCount; i += 1) {
+    let k = r.i32();
+    let v = r.i32();
+    body.tryJoin[k] = v;
+  }
+
+  let ttCount = r.i32();
+  if (ttCount < 0) { return null; }
+  for (var i = 0; i < ttCount; i += 1) {
+    body.typeTable.push(r.openType(pool));
+  }
+
+  let refCount = r.i32();
+  if (refCount < 0) { return null; }
+  for (var i = 0; i < refCount; i += 1) {
+    let ref = decodeOpenRef(r, pool);
+    if (ref == null) { return null; }
+    body.refTable.push(ref);
+  }
+
+  if (!r.ok || r.pos != bytes.length) {
+    return null;
+  }
+  return new DecodedOpenZir(version, sourceHash, depHash, compilerVersion, body);
+}

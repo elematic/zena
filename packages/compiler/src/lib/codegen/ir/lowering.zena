@@ -14967,7 +14967,55 @@ export function unboxTuples(cx: LoweringContext, value: i32, t: Type): MultiValu
 
 /** Whether `value` is a tuple of type `tt`, which starts with a literal. */
 export function tupleTagTest(cx: LoweringContext, value: i32, tt: TupleType): i32 {
-  return hostOf(cx).hostTupleTagTest(value, tt);
+  let st = asWasmStruct(typeToValTypeWithSub(cx.wasm, tt, cx.func));
+  if (st == null) {
+    cx.fail('tuple tag struct');
+  }
+  let structVt = new ValTypeRef(st) as ValType;
+  let i32Vt = new ValTypeI32() as ValType;
+  let compareTagAndElems = (v: i32) => {
+    let fieldRef = cx.b.addRef(new IrRefField(st, '0'));
+    let fieldVt = cx.fieldValType(st, '0');
+    let field = cx.b.emit(IrOp.struct_get, fieldVt, v, fieldRef);
+    let tag = tt.elementTypes[0];
+    var tagOk = -1;
+    if (let BoolLiteralType {value as expected} = tag) {
+      tagOk = if (expected) field else cx.b.emit(IrOp.i32_eqz, i32Vt, field, -1);
+    } else if (let NumLiteralType {raw} = tag) {
+      if (let (true, parsed) = parseI64OrU64Literal(raw)) {
+        if (fieldVt is ValTypeI32) {
+          tagOk = cx.b.binary(IrOp.i32_eq, i32Vt, field, cx.b.constI32(parsed as i32, i32Vt));
+        } else if (fieldVt is ValTypeI64) {
+          tagOk = cx.b.binary(IrOp.i64_eq, i32Vt, field, cx.b.constI64(parsed, fieldVt));
+        }
+      }
+    }
+    if (tagOk < 0) {
+      cx.fail('tuple tag type');
+    }
+    if (!cx.tupleNarrows(st, tt)) {
+      return tagOk;
+    }
+    let nonNull = cx.stripNonNull(v);
+    let elements = cx.tupleElementChecks(nonNull, st, tt, false);
+    return cx.b.binary(IrOp.i32_and, i32Vt, tagOk, elements);
+  };
+  if (isValSubtype(cx.valueTypeOf(value), structVt)) {
+    return compareTagAndElems(value);
+  }
+  let join = cx.b.newBlock();
+  let result = cx.b.blockParam(join, i32Vt);
+  let test = cx.b.emit(IrOp.ref_test, i32Vt, value, cx.b.internType(structVt));
+  let hit = cx.b.newBlock();
+  let miss = cx.b.newBlock();
+  cx.b.brIf(test, hit, noValues(), miss, noValues());
+  cx.b.switchTo(hit);
+  let cast = cx.b.emit(IrOp.ref_cast, structVt, value, cx.b.internType(structVt));
+  cx.b.br(join, oneValue(compareTagAndElems(cast)));
+  cx.b.switchTo(miss);
+  cx.b.br(join, oneValue(cx.b.constI32(0, i32Vt)));
+  cx.b.switchTo(join);
+  return result;
 }
 
 /** Whether a tuple's first element type is a literal that can tell it

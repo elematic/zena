@@ -25,7 +25,7 @@ import {
   ArrayType, BooleanType, ClassType, EnumType, F32Type, F64Type, FieldInfo,
   FunctionType, I16Type, I32Type, I64Type, I8Type, InlineTupleType,
   InterfaceType, NeverType, NullType, RecordType, TupleType, Type,
-  TypeAliasType, U16Type, U32Type, U64Type, U8Type, UnionType, VoidType,
+  TypeAliasType, TypeParameterType, U16Type, U32Type, U64Type, U8Type, UnionType, VoidType,
   arrayElementType, baseType, holdsOwner, representsRestricted,
   soleNonNullMember,
 } from '../../types.zena';
@@ -53,8 +53,9 @@ import {
   isRefValType, refTargetOf,
 } from '../wasm.zena';
 import {
-  ClassCodegenInfo, WasmArray, WasmFunction, WasmGlobal, WasmModule,
-  WasmStruct, asWasmSignature, asWasmStruct, isValSubtype,
+  ClassCodegenInfo, ExplosionSpec, RecordDispatchInfo, WasmArray, WasmFunction,
+  WasmGlobal, WasmModule, WasmStruct, asWasmSignature, asWasmStruct,
+  isValSubtype,
 } from '../wasm-module.zena';
 import { runBlockCleanup } from './blockmerge.zena';
 import { IrBuilder } from './builder.zena';
@@ -117,6 +118,8 @@ import {
   specializeInlineIs, specializeInlinePresent, specializeInlineRecordNew,
   specializeInlineTupleNew, specializeInlineUnbox,
 } from './open-inline.zena';
+import { checkTupleTagForTypes } from './operators.zena';
+import { runPromoteVars } from './promote-vars.zena';
 import { stripClauses } from './strip-clauses.zena';
 import {
   convertValueToString, joinTemplateParts, lowerStringLiteral,
@@ -283,6 +286,7 @@ export function specializeOpenBody(
   let valMap = new HashMap<i32, i32>();
   let multiValMap = new HashMap<i32, GrowableArray<i32>>();
   let castedCtxMap = new HashMap<i32, i32>();
+  let explodedTuples = new HashMap<i32, GrowableArray<i32>>();
 
   // Pre-allocate concrete blocks and their parameters.
   // For entry block 0, use `func.signature.params` so overriding methods accept
@@ -337,8 +341,19 @@ export function specializeOpenBody(
   }
 
   // Pre-allocate concrete mutable variable slots.
+  var openHasTryBr = false;
+  for (let obi in rpo) {
+    let ob = openBody.blocks[obi];
+    if (ob.insts.length > 0 && openBody.op(ob.insts[ob.insts.length - 1]) == IrOp.try_br) {
+      openHasTryBr = true;
+      break;
+    }
+  }
   let varMap = new HashMap<i32, i32>();
   let varMultiMap = new HashMap<i32, GrowableArray<i32>>();
+  let explodedVarRecords = new HashMap<i32, RecordDispatchInfo>();
+  let explodedVarTuples = new HashMap<i32, WasmStruct>();
+  let explodedVarSlots = new HashMap<i32, GrowableArray<i32>>();
   for (var vi = 0; vi < openBody.varTypes.length; vi += 1) {
     let tid = openBody.varTypes[vi];
     let lanes = mappedLanes[tid];
@@ -352,15 +367,50 @@ export function specializeOpenBody(
     }
     let vt = mappedTypes[tid];
     if (vt != null) {
-      varMap[vi] = b.newVar(vt);
+      var exploded = false;
+      if (presplit == null && !openHasTryBr && wasm.openWorld == null) {
+        let ot = openBody.typeTable[tid];
+        if (ot is OpenSemantic) {
+          let subT = unwrapAliasesOnly(subType(wasm, func, ot.type));
+          if (subT is RecordType && !subT.isExistential && !holdsOwner(subT)) {
+            let d = cx.recordDispatchOf(subT);
+            if (d.fields.length > 0 && d.fields.length <= 8) {
+              let slots = new Array<i32>(d.fields.length);
+              for (let f in d.fields) {
+                slots.push(b.newVar(f.type));
+              }
+              explodedVarRecords[vi] = d;
+              explodedVarSlots[vi] = slots;
+              exploded = true;
+            }
+          } else if (subT is TupleType && !holdsOwner(subT)) {
+            let st = asWasmStruct(vt);
+            if (st != null && st.fields.length > 0 && st.fields.length <= 8) {
+              let slots = new Array<i32>(st.fields.length);
+              for (let f in st.fields) {
+                slots.push(b.newVar(f.type));
+              }
+              explodedVarTuples[vi] = st;
+              explodedVarSlots[vi] = slots;
+              exploded = true;
+            }
+          }
+        }
+      }
+      if (!exploded) {
+        varMap[vi] = b.newVar(vt);
+      }
     }
   }
 
-  // Track open-inst -> first/last concrete inst for clause & old(e) mapping.
+  // Track open-inst -> first/last concrete inst and entry/exit block positions
+  // for clause & old(e) mapping.
   let instFirst = new HashMap<i32, i32>();
   let instLast = new HashMap<i32, i32>();
   let instEntryBlock = new HashMap<i32, i32>();
   let instEntryPos = new HashMap<i32, i32>();
+  let instExitBlock = new HashMap<i32, i32>();
+  let instExitPos = new HashMap<i32, i32>();
 
   // Translate instructions block by block in RPO order.
   for (let obi in rpo) {
@@ -395,7 +445,8 @@ export function specializeOpenBody(
       let resVal = try {
         emitConcreteInst(
           openBody, oi, op, obi, mappedTypes, mappedLanes, blockMap, skipBlock, valMap, multiValMap,
-          castedCtxMap, varMap, varMultiMap, inactiveFailBlocks, b, cx, wasm, func, presplit,
+          castedCtxMap, explodedTuples, varMap, varMultiMap, explodedVarRecords, explodedVarTuples,
+          explodedVarSlots, inactiveFailBlocks, b, cx, wasm, func, presplit,
         )
       } catch (e) {
         if (e is ZirUnsupported) {
@@ -407,6 +458,9 @@ export function specializeOpenBody(
         valMap[oi] = resVal;
       }
       instLast[oi] = irBody.instCount() - 1;
+      let exitB = b.currentBlock();
+      instExitBlock[oi] = exitB;
+      instExitPos[oi] = irBody.blocks[exitB].insts.length;
     }
   }
 
@@ -427,13 +481,20 @@ export function specializeOpenBody(
     }
     for (let old in openSources.olds) {
       let cVal = valMap.get(old.value) ?? -1;
+      if (cVal < 0) { continue; }
+      if (old.last < old.first) {
+        irSources.olds.push(new IrOldValue(
+          old.call, cVal, cVal, old.clause, -1, 0, -1, 0, -1,
+        ));
+        continue;
+      }
       let cFirst = instFirst.get(old.first) ?? -1;
       let cLast = instLast.get(old.last) ?? -1;
-      let cStartB = instEntryBlock.get(old.first) ?? 0;
+      let cStartB = instEntryBlock.get(old.first) ?? -1;
       let cStartP = instEntryPos.get(old.first) ?? 0;
-      let cEndB = if (cLast >= 0) irBody.instBlock[cLast] else cStartB;
-      let cEndP = if (cLast >= 0) irBody.blocks[cEndB].insts.length else cStartP;
-      if (cVal >= 0 && cFirst >= 0 && cLast >= 0) {
+      let cEndB = instExitBlock.get(old.last) ?? cStartB;
+      let cEndP = instExitPos.get(old.last) ?? cStartP;
+      if (cFirst >= 0 && cLast >= 0 && cStartB >= 0 && cEndB >= 0) {
         irSources.olds.push(new IrOldValue(
           old.call, cFirst, cVal, old.clause, cStartB, cStartP, cEndB, cEndP, cLast,
         ));
@@ -483,6 +544,7 @@ export function specializeOpenBody(
     // returned body passes `verifyIr` at `-O0` as well as `-O2`. Skip for
     // presplit `gen`/`async` bodies whose await maps are keyed by instruction id.
     runBlockCleanup(irBody, new IrScratch());
+    runPromoteVars(irBody);
   }
   return irBody;
 }
@@ -699,8 +761,12 @@ function emitConcreteInst(
   valMap: HashMap<i32, i32>,
   multiValMap: HashMap<i32, GrowableArray<i32>>,
   castedCtxMap: HashMap<i32, i32>,
+  explodedTuples: HashMap<i32, GrowableArray<i32>>,
   varMap: HashMap<i32, i32>,
   varMultiMap: HashMap<i32, GrowableArray<i32>>,
+  explodedVarRecords: HashMap<i32, RecordDispatchInfo>,
+  explodedVarTuples: HashMap<i32, WasmStruct>,
+  explodedVarSlots: HashMap<i32, GrowableArray<i32>>,
   inactiveFailBlocks: HashMap<i32, boolean>,
   b: IrBuilder,
   cx: LoweringContext,
@@ -744,6 +810,25 @@ function emitConcreteInst(
     return b.binary(op, vt as ValType, lookupVal(av, valMap), lookupVal(bv, valMap));
   }
   if (op == IrOp.var_get) {
+    if (let (true, slots) = explodedVarSlots.get(bv)) {
+      let vals = new Array<i32>(slots.length);
+      for (let cvi in slots) {
+        vals.push(b.varGet(cvi));
+      }
+      if (let (true, d) = explodedVarRecords.get(bv)) {
+        return cx.heldRecord(d, vals);
+      }
+      if (let (true, st) = explodedVarTuples.get(bv)) {
+        let tupInst = b.emit(
+          IrOp.struct_new,
+          new ValTypeRef(st) as ValType,
+          b.pushArgList(vals),
+          b.addRef(new IrRefType(st)),
+        );
+        explodedTuples[tupInst] = vals;
+        return tupInst;
+      }
+    }
     if (let (true, cvis) = varMultiMap.get(bv)) {
       let vals = new Array<i32>(cvis.length);
       for (let cvi in cvis) {
@@ -758,6 +843,37 @@ function emitConcreteInst(
     return -1;
   }
   if (op == IrOp.var_set) {
+    if (let (true, slots) = explodedVarSlots.get(bv)) {
+      let rawVal = lookupVal(av, valMap);
+      if (let (true, d) = explodedVarRecords.get(bv)) {
+        let recVal = cx.conformToSlot(rawVal, new ValTypeRef(d.fatPtrType) as ValType, 'exploded var_set');
+        let fvals = cx.heldFields(d, recVal);
+        for (var i = 0; i < slots.length && i < fvals.length; i += 1) {
+          let cvi = slots[i];
+          b.varSet(cvi, cx.conformToSlot(fvals[i], b.body.varTypes[cvi], 'exploded var field'));
+        }
+        return -1;
+      }
+      if (let (true, st) = explodedVarTuples.get(bv)) {
+        if (let (true, elems) = explodedTuples.get(rawVal)) {
+          if (elems.length == slots.length) {
+            for (var i = 0; i < slots.length; i += 1) {
+              let cvi = slots[i];
+              b.varSet(cvi, cx.conformToSlot(elems[i], b.body.varTypes[cvi], 'exploded tuple var elem'));
+            }
+            return -1;
+          }
+        }
+        let tupVal = cx.conformToSlot(rawVal, new ValTypeRef(st) as ValType, 'exploded tuple var_set');
+        for (var i = 0; i < slots.length; i += 1) {
+          let cvi = slots[i];
+          let fn = st.fields[i].name ?? i32ToString(i);
+          let fv = b.emit(IrOp.struct_get, st.fields[i].type, tupVal, b.addRef(new IrRefField(st, fn)));
+          b.varSet(cvi, cx.conformToSlot(fv, b.body.varTypes[cvi], 'exploded tuple var field'));
+        }
+        return -1;
+      }
+    }
     if (let (true, cvis) = varMultiMap.get(bv)) {
       let lanes = lookupOpenLanes(av, valMap, multiValMap);
       if (lanes.length != cvis.length) {
@@ -1115,6 +1231,14 @@ function emitConcreteInst(
       if (target == null) {
         throw new ZirUnsupported(`open-specialize: function '${ref.name}' not found`);
       }
+      if (!isTail) {
+        let (usedExp, expRes) = tryEmitExplodedCall(
+          openBody, oi, av, 0, target, vt, resIsMulti, valMap, multiValMap, explodedTuples, b, cx,
+        );
+        if (usedExp) {
+          return expRes;
+        }
+      }
       let sig = target.signature;
       let args = new Array<i32>(sig.params.length);
       appendExpandedCallArgs(openBody, av, 0, sig.params, 0, valMap, multiValMap, cx, args, 'open call arg');
@@ -1156,6 +1280,12 @@ function emitConcreteInst(
       if (ctor == null) {
         throw new ZirUnsupported(`open-specialize: constructor '${ref.ctorName}' missing for ${ct.name}`);
       }
+      let (usedExp, expRes) = tryEmitExplodedCall(
+        openBody, oi, av, 0, ctor, vt, resIsMulti, valMap, multiValMap, explodedTuples, b, cx,
+      );
+      if (usedExp) {
+        return expRes;
+      }
       let sig = ctor.signature;
       let args = new Array<i32>(sig.params.length);
       appendExpandedCallArgs(openBody, av, 0, sig.params, 0, valMap, multiValMap, cx, args, 'open new arg');
@@ -1189,6 +1319,14 @@ function emitConcreteInst(
       }
       if (target.intrinsic != null) {
         throw new ZirUnsupported(`open-specialize: intrinsic static method '${ct.name}.${slotName}'`);
+      }
+      if (!isTail) {
+        let (usedExp, expRes) = tryEmitExplodedCall(
+          openBody, oi, av, 0, target, vt, resIsMulti, valMap, multiValMap, explodedTuples, b, cx,
+        );
+        if (usedExp) {
+          return expRes;
+        }
       }
       let sig = target.signature;
       let args = new Array<i32>(sig.params.length);
@@ -1439,18 +1577,26 @@ function emitConcreteInst(
           fi += 1;
         }
       }
-      return b.emit(
+      let tupInst = b.emit(
         IrOp.struct_new,
         new ValTypeRef(st) as ValType,
         b.pushArgList(fields),
         b.addRef(new IrRefType(st)),
       );
+      explodedTuples[tupInst] = fields;
+      return tupInst;
     }
     if (ref is OpenRefTupleGet) {
       if (vt == null && !resIsMulti) {
         return -1;
       }
       let tup = lookupVal(openBody.extra[av + 1], valMap);
+      if (let (true, elems) = explodedTuples.get(tup)) {
+        if (ref.index >= 0 && ref.index < elems.length) {
+          let fv = elems[ref.index];
+          return if (vt != null) coerceToExpectedRef(b, cx, fv, vt) else fv;
+        }
+      }
       let st = asWasmStruct(cx.valueTypeOf(tup)) ??
           asWasmStruct(typeToValTypeWithSub(wasm, ref.tupleType, func));
       if (st == null) {
@@ -1500,7 +1646,7 @@ function emitConcreteInst(
           ordered.push(defaultValueFor(b, f.type));
         }
       }
-      return cx.packRecord(dispatch, ordered);
+      return cx.heldRecord(dispatch, ordered);
     }
     if (ref is OpenRefRecordField) {
       if (vt == null && !resIsMulti) {
@@ -2078,8 +2224,9 @@ function emitConcreteInst(
       }
       let cur = b.callFunc(b.addRef(new IrRefFunc(curFn)), noValues(), scopeVt);
       let shield = b.callFunc(b.addRef(new IrRefFunc(shieldFn)), oneValue(cur), scopeVt);
-      b.callFunc(b.addRef(new IrRefFunc(installFn)), oneValue(shield), null);
-      return cur;
+      let installRet = if (installFn.signature.returns.length == 1) installFn.signature.returns[0] else null;
+      let prev = b.callFunc(b.addRef(new IrRefFunc(installFn)), oneValue(shield), installRet);
+      return if (installRet != null) prev else cur;
     }
     if (ref is OpenRefShieldExit) {
       if (!wasm.scopeCancellationActive) {
@@ -2095,7 +2242,8 @@ function emitConcreteInst(
       if (installFn == null) {
         throw new ZirUnsupported('open-specialize: shielded exit install missing');
       }
-      b.callFunc(b.addRef(new IrRefFunc(installFn)), oneValue(cur), null);
+      let installRet = if (installFn.signature.returns.length == 1) installFn.signature.returns[0] else null;
+      b.callFunc(b.addRef(new IrRefFunc(installFn)), oneValue(cur), installRet);
       return -1;
     }
     if (ref is OpenRefCheckCancel) {
@@ -2190,6 +2338,12 @@ function emitConcreteInst(
       if (method == null || method.isStatic || method.intrinsic != null ||
           (method.typeParameters != null && method.typeArguments == null)) {
         throw new ZirUnsupported(`open-specialize: super method '${superCt.name}.${slotName}' unavailable`);
+      }
+      let (usedExp, expRes) = tryEmitExplodedCall(
+        openBody, oi, av, 1, method, vt, resIsMulti, valMap, multiValMap, explodedTuples, b, cx,
+      );
+      if (usedExp) {
+        return expRes;
       }
       let sig = method.signature;
       let args = new Array<i32>(sig.params.length);
@@ -2342,11 +2496,51 @@ function emitConcreteInst(
         if (args.length != initSig.params.length) {
           throw new ZirUnsupported('open-specialize: super ctor-init arg arity');
         }
-        let callArgs = new Array<i32>(args.length);
-        for (var ai = 0; ai < args.length; ai += 1) {
-          callArgs.push(cx.conformToSlot(args[ai], initSig.params[ai], 'open super ctor-init arg'));
+        let initSpec = initFn.explosion;
+        let initCoreArgs = if (initSpec != null && initSpec.forwarder === initFn) {
+          unpackArgsForExplosion(initSpec, new Array<i32>(), args, cx, explodedTuples, b)
+        } else {
+          null
+        };
+        var projs = new Array<i32>();
+        if (initCoreArgs != null) {
+          let spec = initSpec as ExplosionSpec;
+          let coreRets = spec.core.signature.returns;
+          let rawProjs = b.callFuncMulti(b.addRef(new IrRefFunc(spec.core)), initCoreArgs, coreRets);
+          let tail = spec.tail;
+          if (tail != null) {
+            var pi = 0;
+            while (pi < ownCount) {
+              projs.push(rawProjs[pi]);
+              pi += 1;
+            }
+            for (let td in tail) {
+              if (td == null) {
+                projs.push(rawProjs[pi]);
+                pi += 1;
+              } else {
+                let tVals = new Array<i32>(td.fields.length);
+                for (var fi = 0; fi < td.fields.length; fi += 1) {
+                  tVals.push(rawProjs[pi]);
+                  pi += 1;
+                }
+                let packed = cx.heldRecord(td, tVals);
+                if (td.isTuple) {
+                  explodedTuples[packed] = tVals;
+                }
+                projs.push(packed);
+              }
+            }
+          } else {
+            projs = rawProjs;
+          }
+        } else {
+          let callArgs = new Array<i32>(args.length);
+          for (var ai = 0; ai < args.length; ai += 1) {
+            callArgs.push(cx.conformToSlot(args[ai], initSig.params[ai], 'open super ctor-init arg'));
+          }
+          projs = b.callFuncMulti(b.addRef(new IrRefFunc(initFn)), callArgs, initSig.returns);
         }
-        let projs = b.callFuncMulti(b.addRef(new IrRefFunc(initFn)), callArgs, initSig.returns);
         let vals = new Array<i32>(ownCount);
         var k = 0;
         while (k < ownCount) {
@@ -2362,7 +2556,7 @@ function emitConcreteInst(
         let bodyFn = if (let (true, f) = wasm.classMethodMap.get(
             getClassMethodKey(ancKey, bodyMethName))) f else null;
         bodyFns.push(bodyFn);
-        bodyArgs.push(callArgs);
+        bodyArgs.push(args);
         args = nextArgs;
         nextSuffix = '';
         if (initFn.node is MethodDefinition) {
@@ -2396,13 +2590,23 @@ function emitConcreteInst(
       while (bi >= 0) {
         let bf = bodyFns[bi];
         if (bf != null) {
-          let bSig = bf.signature;
-          let bArgs = growable<i32>([cx.conformToSlot(inst, bSig.params[0], 'open super ctor-body this')]);
-          let ba = bodyArgs[bi];
-          for (var j = 0; j < ba.length; j += 1) {
-            bArgs.push(cx.conformToSlot(ba[j], bSig.params[j + 1], 'open super ctor-body arg'));
+          let bSpec = bf.explosion;
+          let bCoreArgs = if (bSpec != null && bSpec.forwarder === bf) {
+            unpackArgsForExplosion(bSpec, oneValue(inst), bodyArgs[bi], cx, explodedTuples, b)
+          } else {
+            null
+          };
+          if (bCoreArgs != null) {
+            b.callFunc(b.addRef(new IrRefFunc((bSpec as ExplosionSpec).core)), bCoreArgs, null);
+          } else {
+            let bSig = bf.signature;
+            let bArgs = growable<i32>([cx.conformToSlot(inst, bSig.params[0], 'open super ctor-body this')]);
+            let ba = bodyArgs[bi];
+            for (var j = 0; j < ba.length; j += 1) {
+              bArgs.push(cx.conformToSlot(ba[j], bSig.params[j + 1], 'open super ctor-body arg'));
+            }
+            b.callFunc(b.addRef(new IrRefFunc(bf)), bArgs, null);
           }
-          b.callFunc(b.addRef(new IrRefFunc(bf)), bArgs, null);
         }
         bi -= 1;
       }
@@ -2594,7 +2798,9 @@ function emitConcreteInst(
     return -1;
   }
   if (isOpenOp(op)) {
-    return emitOpenOp(openBody, oi, op, vt, resIsMulti, av, bv, valMap, multiValMap, b, cx, wasm, func);
+    return emitOpenOp(
+      openBody, oi, op, vt, resIsMulti, av, bv, valMap, multiValMap, explodedTuples, b, cx, wasm, func,
+    );
   }
   throw new ZirUnsupported(`open-specialize: unsupported op ${op as i32}`);
 }
@@ -2779,6 +2985,7 @@ function resolveArrayExtensionMethod(
     }
   }
   let backingName = if (elemsMutable) 'FixedArray' else 'ImmutableArray';
+  let isGenericElem = elemType is TypeParameterType;
   let elemKey = getTypeKeyForSpecialization(elemType);
   for (let f in wasm.arrayMethods) {
     if (f.classType == null || f.methodName == null || (f.methodName as String) != lookupName) {
@@ -2789,7 +2996,11 @@ function resolveArrayExtensionMethod(
       continue;
     }
     let fArgs = fClass.typeArguments;
-    if (fArgs != null && fArgs.length > 0 &&
+    if (isGenericElem) {
+      if (fArgs == null || fArgs.length == 0) {
+        return f;
+      }
+    } else if (fArgs != null && fArgs.length > 0 &&
         getTypeKeyForSpecialization(fArgs[0]) == elemKey) {
       return f;
     }
@@ -2829,6 +3040,7 @@ function specializeGenericIs(
     return b.constI32(if (baseType(tgtT) is VoidType) 1 else 0, i32vt);
   }
   let val = lanes[0];
+  checkTupleTagForTypes(cx, srcT, tgtT, val);
   let valVt = cx.valueTypeOf(val);
   if (tgtT is NullType) {
     return if (isRefValType(valVt)) b.emit(IrOp.ref_is_null, i32vt, val, -1) else b.constI32(0, i32vt);
@@ -2894,6 +3106,7 @@ function specializeGenericAs(
     return -1;
   }
   let val = lanes[0];
+  checkTupleTagForTypes(cx, srcT, tgtT, val);
   let valVt = cx.valueTypeOf(val);
   if (isStrictValSubtype(valVt, vt)) {
     return val;
@@ -3024,6 +3237,7 @@ function emitOpenOp(
   bv: i32,
   valMap: HashMap<i32, i32>,
   multiValMap: HashMap<i32, GrowableArray<i32>>,
+  explodedTuples: HashMap<i32, GrowableArray<i32>>,
   b: IrBuilder,
   cx: LoweringContext,
   wasm: WasmModule,
@@ -3260,6 +3474,21 @@ function emitOpenOp(
     let method = resolveClassMethodIn(wasm, ct, slotName);
     if (method != null && method.intrinsic != null) {
       throw new ZirUnsupported(`open-specialize: intrinsic method '${ct.name}.${slotName}'`);
+    }
+    let methodExp = method?.explosion ?? null;
+    if (method != null && op != IrOp.open_ret_method_call &&
+        methodExp != null && methodExp.forwarder === method) {
+      let cInfo = if (let (true, ci) = wasm.classInfos.get(getClassKey(ct))) ci else null;
+      let isVirtual = cInfo != null && !slotName.startsWith('#') &&
+          memberProvidedIn(wasm, cInfo, slotName);
+      if (!isVirtual) {
+        let (usedExp, expRes) = tryEmitExplodedCall(
+          openBody, oi, av, 1, method, vt, resIsMulti, valMap, multiValMap, explodedTuples, b, cx,
+        );
+        if (usedExp) {
+          return expRes;
+        }
+      }
     }
     let argc = openBody.extra[av];
     let args = new Array<i32>(if (method != null) method.signature.params.length else argc);
@@ -3585,6 +3814,7 @@ function inlineVoidOpenBody(
   let valMap = new HashMap<i32, i32>();
   let multiValMap = new HashMap<i32, GrowableArray<i32>>();
   let castedCtxMap = new HashMap<i32, i32>();
+  let explodedTuples = new HashMap<i32, GrowableArray<i32>>();
 
   let doneB = b.newBlock();
   let startB = b.newBlock();
@@ -3652,7 +3882,9 @@ function inlineVoidOpenBody(
       }
       let cInst = emitConcreteInst(
         openBody, oi, op, obi, mappedTypes, mappedLanes, blockMap, skipBlock, valMap, multiValMap,
-        castedCtxMap, varMap, varMultiMap, inactiveFailBlocks, b, cx, wasm, func,
+        castedCtxMap, new HashMap<i32, GrowableArray<i32>>(), varMap, varMultiMap,
+        new HashMap<i32, RecordDispatchInfo>(), new HashMap<i32, WasmStruct>(),
+        new HashMap<i32, GrowableArray<i32>>(), inactiveFailBlocks, b, cx, wasm, func,
       );
       if (cInst >= 0) {
         valMap[oi] = cInst;
@@ -3665,4 +3897,261 @@ function inlineVoidOpenBody(
   if (!anyExit) {
     b.unreachable();
   }
+}
+
+/**
+ * Redirects a direct call to `target`'s exploded `core` when `target` has an
+ * `ExplosionSpec` and either an exploded argument is already held as fields or
+ * `core` returns its record/tuple result as fields.
+ */
+function tryEmitExplodedCall(
+  openBody: OpenBody,
+  oi: i32,
+  av: i32,
+  leadingCount: i32,
+  target: WasmFunction,
+  vt: ValType | null,
+  resIsMulti: boolean,
+  valMap: HashMap<i32, i32>,
+  multiValMap: HashMap<i32, GrowableArray<i32>>,
+  explodedTuples: HashMap<i32, GrowableArray<i32>>,
+  b: IrBuilder,
+  cx: LoweringContext,
+): (boolean, i32) {
+  let explosion = target.explosion;
+  if (explosion == null || explosion.forwarder !== target || resIsMulti) {
+    return (false, -1);
+  }
+  let argc = openBody.extra[av];
+  let argCount = argc - leadingCount;
+  if (argCount != explosion.params.length) {
+    return (false, -1);
+  }
+  var shouldCallCore = explosion.result != null;
+  if (!shouldCallCore) {
+    for (var i = 0; i < argCount; i += 1) {
+      let d = explosion.params[i];
+      if (d == null) { continue; }
+      let ov = openBody.extra[av + 1 + leadingCount + i];
+      if (let (true, cv) = valMap.get(ov)) {
+        if (let (true, held) = cx.explodedRecords.get(cv)) {
+          if (held.dispatch === d) {
+            shouldCallCore = true;
+            break;
+          }
+        }
+        if (d.isTuple) {
+          if (let (true, elems) = explodedTuples.get(cv)) {
+            if (elems.length == d.fields.length) {
+              shouldCallCore = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (!shouldCallCore) {
+    return (false, -1);
+  }
+  let core = explosion.core;
+  let coreParams = core.signature.params;
+  let boxedParams = target.signature.params;
+  let coreArgs = new Array<i32>(coreParams.length);
+  var pIdx = 0;
+  for (var li = 0; li < leadingCount; li += 1) {
+    let ov = openBody.extra[av + 1 + li];
+    for (let cv in lookupOpenLanes(ov, valMap, multiValMap)) {
+      if (pIdx >= coreParams.length) { return (false, -1); }
+      coreArgs.push(cx.conformToSlot(cv, coreParams[pIdx], 'exploded leading arg'));
+      pIdx += 1;
+    }
+  }
+  var boxedIdx = pIdx;
+  for (var i = 0; i < argCount; i += 1) {
+    let ov = openBody.extra[av + 1 + leadingCount + i];
+    let d = explosion.params[i];
+    if (d == null) {
+      for (let cv in lookupOpenLanes(ov, valMap, multiValMap)) {
+        if (pIdx >= coreParams.length) { return (false, -1); }
+        coreArgs.push(cx.conformToSlot(cv, coreParams[pIdx], 'exploded call arg'));
+        pIdx += 1;
+        boxedIdx += 1;
+      }
+      continue;
+    }
+    let cv = lookupVal(ov, valMap);
+    var usedHeld = false;
+    if (let (true, held) = cx.explodedRecords.get(cv)) {
+      if (held.dispatch === d && held.values.length == d.fields.length) {
+        for (let fv in held.values) {
+          if (pIdx >= coreParams.length) { return (false, -1); }
+          coreArgs.push(cx.conformToSlot(fv, coreParams[pIdx], 'exploded field arg'));
+          pIdx += 1;
+        }
+        usedHeld = true;
+      }
+    }
+    if (!usedHeld && d.isTuple) {
+      if (let (true, elems) = explodedTuples.get(cv)) {
+        if (elems.length == d.fields.length) {
+          for (let fv in elems) {
+            if (pIdx >= coreParams.length) { return (false, -1); }
+            coreArgs.push(cx.conformToSlot(fv, coreParams[pIdx], 'exploded tuple field'));
+            pIdx += 1;
+          }
+          usedHeld = true;
+        }
+      }
+    }
+    if (!usedHeld) {
+      let rec = if (boxedIdx < boxedParams.length) {
+        cx.conformToSlot(cv, boxedParams[boxedIdx], 'exploded boxed arg')
+      } else {
+        cv
+      };
+      for (let field in d.fields) {
+        if (pIdx >= coreParams.length) { return (false, -1); }
+        let fv = if (d.isTuple) {
+          b.emit(IrOp.struct_get, field.type, rec, b.addRef(new IrRefField(d.concreteType, field.name as String)))
+        } else {
+          cx.recordDispatchRead(d, field.name as String, rec)
+        };
+        coreArgs.push(cx.conformToSlot(fv, coreParams[pIdx], 'exploded unpacked field'));
+        pIdx += 1;
+      }
+    }
+    boxedIdx += 1;
+  }
+  if (coreArgs.length != coreParams.length) {
+    return (false, -1);
+  }
+  let coreRef = b.addRef(new IrRefFunc(core));
+  let coreRets = core.signature.returns;
+  let resD = explosion.result;
+  if (resD != null) {
+    let fields = if (coreRets.length == 1) {
+      oneValue(b.callFunc(coreRef, coreArgs, coreRets[0]))
+    } else {
+      b.callFuncMulti(coreRef, coreArgs, coreRets)
+    };
+    let packed = cx.heldRecord(resD, fields);
+    if (resD.isTuple) {
+      explodedTuples[packed] = fields;
+    }
+    return (true, if (vt != null) coerceToExpectedRef(b, cx, packed, vt) else packed);
+  }
+  if (coreRets.length > 1) {
+    multiValMap[oi] = b.callFuncMulti(coreRef, coreArgs, coreRets);
+    return (true, -1);
+  }
+  let retVt = if (coreRets.length == 1) coreRets[0] else null;
+  let res = b.callFunc(coreRef, coreArgs, retVt);
+  return (true, if (retVt != null && vt != null) coerceToExpectedRef(b, cx, res, vt) else if (retVt != null) res else -1);
+}
+
+/**
+ * Unpacks `rawArgs` for an `ExplosionSpec` (`<ctor-init>` / `<ctor-body>`)
+ * when at least one exploded parameter is already held as fields or the spec
+ * has an exploded `tail`.
+ */
+function unpackArgsForExplosion(
+  spec: ExplosionSpec,
+  leading: GrowableArray<i32>,
+  rawArgs: GrowableArray<i32>,
+  cx: LoweringContext,
+  explodedTuples: HashMap<i32, GrowableArray<i32>>,
+  b: IrBuilder,
+): GrowableArray<i32> | null {
+  if (rawArgs.length != spec.params.length) {
+    return null;
+  }
+  var shouldCallCore = spec.tail != null || spec.result != null;
+  if (!shouldCallCore) {
+    for (var i = 0; i < rawArgs.length; i += 1) {
+      let d = spec.params[i];
+      if (d == null) { continue; }
+      let cv = rawArgs[i];
+      if (let (true, held) = cx.explodedRecords.get(cv)) {
+        if (held.dispatch === d) {
+          shouldCallCore = true;
+          break;
+        }
+      }
+      if (d.isTuple) {
+        if (let (true, elems) = explodedTuples.get(cv)) {
+          if (elems.length == d.fields.length) {
+            shouldCallCore = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+  if (!shouldCallCore) {
+    return null;
+  }
+  let coreParams = spec.core.signature.params;
+  let boxedParams = spec.forwarder.signature.params;
+  let out = new Array<i32>(coreParams.length);
+  var pIdx = 0;
+  for (let lv in leading) {
+    if (pIdx >= coreParams.length) { return null; }
+    out.push(cx.conformToSlot(lv, coreParams[pIdx], 'exploded ctor leading'));
+    pIdx += 1;
+  }
+  var boxedIdx = pIdx;
+  for (var i = 0; i < rawArgs.length; i += 1) {
+    let cv = rawArgs[i];
+    let d = spec.params[i];
+    if (d == null) {
+      if (pIdx >= coreParams.length) { return null; }
+      out.push(cx.conformToSlot(cv, coreParams[pIdx], 'exploded ctor arg'));
+      pIdx += 1;
+      boxedIdx += 1;
+      continue;
+    }
+    var usedHeld = false;
+    if (let (true, held) = cx.explodedRecords.get(cv)) {
+      if (held.dispatch === d && held.values.length == d.fields.length) {
+        for (let fv in held.values) {
+          if (pIdx >= coreParams.length) { return null; }
+          out.push(cx.conformToSlot(fv, coreParams[pIdx], 'exploded ctor field'));
+          pIdx += 1;
+        }
+        usedHeld = true;
+      }
+    }
+    if (!usedHeld && d.isTuple) {
+      if (let (true, elems) = explodedTuples.get(cv)) {
+        if (elems.length == d.fields.length) {
+          for (let fv in elems) {
+            if (pIdx >= coreParams.length) { return null; }
+            out.push(cx.conformToSlot(fv, coreParams[pIdx], 'exploded ctor tuple elem'));
+            pIdx += 1;
+          }
+          usedHeld = true;
+        }
+      }
+    }
+    if (!usedHeld) {
+      let rec = if (boxedIdx < boxedParams.length) {
+        cx.conformToSlot(cv, boxedParams[boxedIdx], 'exploded ctor boxed')
+      } else {
+        cv
+      };
+      for (let field in d.fields) {
+        if (pIdx >= coreParams.length) { return null; }
+        let fv = if (d.isTuple) {
+          b.emit(IrOp.struct_get, field.type, rec, b.addRef(new IrRefField(d.concreteType, field.name as String)))
+        } else {
+          cx.recordDispatchRead(d, field.name as String, rec)
+        };
+        out.push(cx.conformToSlot(fv, coreParams[pIdx], 'exploded ctor unpacked'));
+        pIdx += 1;
+      }
+    }
+    boxedIdx += 1;
+  }
+  return if (out.length == coreParams.length) out else null;
 }
