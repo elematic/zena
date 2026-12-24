@@ -64,6 +64,31 @@ async function squares(numbers: Own<Receiver<i32>>, replies: Own<Sender<i32>>): 
   }
 }
 
+final class Log {
+  lines = new GrowableArray<String>();
+
+  add(line: String): void {
+    this.lines.push(line);
+  }
+}
+
+final class Job {
+  path: String;
+  log: Log;
+  new(this.path, this.log);
+}
+
+/**
+ * Adds a line to the log of each job, and answers with the number of
+ * lines that log then has.
+ */
+async function logged(jobs: Own<Receiver<Job>>, counts: Own<Sender<i32>>): Future<void> {
+  while (let (true, job) = await jobs.receive()) {
+    job.log.add(`hashing ${job.path}`);
+    await counts.send(job.log.lines.length);
+  }
+}
+
 async function fail(input: Own<Receiver<i32>>, output: Own<Sender<i32>>): Future<void> {
   throw new Error('the worker failed on purpose');
 }
@@ -145,6 +170,25 @@ export let tests = suite('worker spawn', () => {
       sum += square;
     }
     equal(sum, 25);
+    equal((await worker.wait()).outcome, WorkerOutcome.Returned);
+  });
+
+  // The example of docs/design/sendable-survey.md.
+  test('a line a worker adds to the log of a job is in the copy of the log', async () => {
+    let log = new Log();
+    let paths = ['README.md', 'PLAN.md', 'AGENTS.md'];
+    let worker = spawn(logged);
+    for (let path in paths) {
+      log.add(`sending ${path}`);
+      isTrue(await worker.send(new Job(path, log)));
+      if (let (true, lines) = await worker.receive()) {
+        equal(lines, log.lines.length + 1);
+      } else {
+        isTrue(false, `the reply for ${path} is missing`);
+      }
+    }
+    equal(log.lines.length, paths.length);
+    worker.close();
     equal((await worker.wait()).outcome, WorkerOutcome.Returned);
   });
 

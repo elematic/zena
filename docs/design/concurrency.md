@@ -1100,6 +1100,13 @@ alone. For a field of type `Shape`, the object in the field can be any
 implementation, written in any library, which is why an extendable class
 or an interface has to declare it. This is [decision 2](#decisions).
 
+Under this rule a class can be copied without its author having said
+anything, because another class has a field of it.
+[sendable-survey.md](./sendable-survey.md) compares the rule with what
+other languages do, and recommends that every class declare `Sendable`,
+whether or not it is `final`. That is [decision 14](#decisions), which
+is open.
+
 A `final` class that is Sendable by its fields does not implement the
 interface, so a test when the program runs, `value is Sendable`, would
 answer no for one of its objects. The compiler therefore refuses
@@ -2421,6 +2428,11 @@ callbacks, because both sides were compiled from it.
 Whether a handle is made only for a type that says `Remote`, or for any
 interface whose methods all return futures, is
 [decision 5](#decisions).
+[sendable-survey.md](./sendable-survey.md#remote-objects-and-handles)
+lists what other systems have in the place of `Remote`. It also
+describes a later addition: a field of a `Remote` interface whose value
+never changes, which a handle could hold a copy of and give without a
+call ([decision 16](#decisions)).
 
 ### Stage 6: JavaScript hosts
 
@@ -2756,7 +2768,9 @@ needs stage 4.
 Each row is a choice. The first option is the recommendation. Rows 2
 and 3 are decided, as their first option. Row 12 waits until some class
 needs an encoder of its own. The others are still open. Rows 11 and 13
-are open and built already, as their first option.
+are open and built already, as their first option. The reasons for rows
+14 to 16 are in [sendable-survey.md](./sendable-survey.md). Row 14
+would change what row 2 decided, and none of the three is built.
 
 | #   | Question                                             | Options                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | --- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -2773,6 +2787,9 @@ are open and built already, as their first option.
 | 11  | Whether a bare array keeps its identity in a message | **No: a `FixedArray` that a message reaches twice arrives as two arrays, and a class around an array arrives as one object.** A WebAssembly array has no field for a number, and this costs nothing per array ([Arrays](#arrays)). / Yes, with a list of the arrays written to the message, which the encoder searches for each array it reaches: a message of a thousand arrays makes half a million comparisons. / Yes, by making `FixedArray` a class around the WebAssembly array: every array is then two objects, and every element is read through one more field.                                                                                                                                                                                                                                                                                     |
 | 12  | How a class writes its own encoder                   | **It gives a value that stands for it: `[Sendable.encode](): W` returns a value of a Sendable type `W` that the class picks, and a static `[Sendable.decode](wire: W)` makes the object from one.** The compiler's encoder for `W` writes that value and its decoder reads it, so a class of interned names gives its text and a class with a cache gives a record of its other fields. The class never touches the bytes of a message. / `[Sendable.encode](writer)` and a static `[Sendable.decode](reader)`, which take the `MessageWriter` and `MessageReader` of `zena:worker`: the class chooses its bytes. `Sendable` is declared in `zena:core`, which would then have to declare the writer and the reader too, and the class calls the writer once for each field, where the compiler's encoders reserve the bytes of a whole record with one call. |
 | 13  | What a copy of an `Error` has for a stack trace      | **The sender's, as text.** `getStackTrace()` of the copy gives where in the sender's code the error was made. The text is most of the message, about 700 bytes for 15 calls ([Errors](#errors)). / None: an error in a message is small, and a failure in a worker arrives without the place it happened. / The stack of the place where the copy was read: the reader's code already knows that place. / Both, the sender's text and then the reader's stack, as Java's RMI does: fits the `join()` of stage 3, and is not built.                                                                                                                                                                                                                                                                                                                            |
+| 14  | Whether a `final` class has to declare `Sendable`    | **Yes: a class is Sendable only when it, or a class or an interface above it, declares it.** Records, tuples, enums and case classes without a `var` field need no declaration, and errors keep their rule. A class is then copied only when its author said that a copy works, which is the rule the standard library's classes already follow. / No, as row 2 has it: nothing to write, and a class can be copied because another class has a field of it. / Only a class that its package exports declares, as in Swift: what a library promises is written down, and inside a package nothing changes.                                                                                                                                                                                                                                                    |
+| 15  | Whether a `var` field in a Sendable class warns      | **No.** Under row 14 the author has said that a copy works, and trees with links to a parent need such fields. A class can also change without one, through a collection in a field. / A lint rule that is off by default: it would be the linter's first rule without a fix. / A lint rule that is on by default. / An error for using a value after it was sent, as in Rust and Swift: it reports the mistake itself, and the compiler would have to know that nothing else refers to the value.                                                                                                                                                                                                                                                                                                                                                            |
+| 16  | Whether a handle to a remote object has fields       | **Not in the first version of stage 5: every member of a `Remote` interface is a method that returns a `Future`.** / A field without `var` of a Sendable type is copied into each handle when the handle is made, and read without `await`, as a `let` property of a Swift actor is. The interface needs a way to say that a class implements the field as a field, because a getter could give a different value each time.                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 
 ## Alternatives considered
 
@@ -2876,3 +2893,5 @@ While values are copied, a message already carries a whole graph.
   unique and immutable references as the two that can be sent.
 - [Comlink](https://github.com/GoogleChromeLabs/comlink): remote objects
   over `postMessage`.
+- [sendable-survey.md](./sendable-survey.md): what fourteen languages
+  and systems let a program send, with their sources.
