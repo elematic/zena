@@ -9,13 +9,17 @@
 import { HashMap } from 'zena:collections';
 import { StringBuilder, f64ToString, i32ToString, i64ToString, growable } from 'zena:core';
 import {
-  CallExpression, ContractClause, Expression, FunctionExpression, Node, NodeId,
-  Parameter,
+  AsExpression, CallExpression, ContractClause, Expression, FunctionExpression,
+  Node, NodeId, Parameter,
 } from '../../ast.zena';
+import {
+  BooleanTupleAdaptation, BoxAdaptation, FunctionAdaptation, RecordAdaptation,
+  RecordUnionAdaptation, TupleAdaptation,
+} from '../../semantic-model.zena';
 import { Symbol, SymbolId } from '../../scope/symbol.zena';
 import {
   ClassType, FunctionType, InterfaceType, RecordType, TupleType, Type,
-  TypeParameterType, typeToString,
+  TypeParameterType, UnionType, typeToString,
 } from '../../types.zena';
 import { getTypeUniqueKey } from '../codegen-utils.zena';
 import {
@@ -35,6 +39,10 @@ export sealed class OpenType {
   case OpenInlineSlots(inlineType: Type)
   /** Opaque iterator fat-pointer handle returned by `OpenRefIterInit`. */
   case OpenIter(sourceType: Type)
+  /** Raw exception payload global type (used to save/restore in-flight payloads across `finally`). */
+  case OpenExceptionPayload
+  /** Active async cancellation scope saved/restored across a `shielded` region. */
+  case OpenShieldScope
   /** Explicit void sentinel (kept for uniform generic arity before specialization drops void lanes). */
   case OpenVoid
 }
@@ -60,16 +68,22 @@ export sealed class OpenRef {
     unitPath: String,
     symbolId: SymbolId,
     name: String,
+    rawRead: boolean = false,
   )
   /** Class target (for `open_eq`, etc.). */
   case OpenRefClass(classType: ClassType)
   /** Interface type test/cast target (`open_type_test`, `open_type_cast`). */
   case OpenRefTypeTest(interfaceType: InterfaceType, isCast: boolean, nullable: boolean)
-  /** Public class member access (`open_member_get`, `open_member_set`). */
-  case OpenRefMember(classType: ClassType, key: String, takes: boolean)
-  /** Public class method call (`open_method_call`, `open_ret_method_call`). */
+  /** Public class member access (`open_member_get`, `open_member_set`). `classType == null` means `String`. */
+  case OpenRefMember(
+    classType: ClassType | null,
+    key: String,
+    takes: boolean,
+    fieldType: Type | null = null,
+  )
+  /** Public class method call (`open_method_call`, `open_ret_method_call`). `classType == null` means `String`. */
   case OpenRefMethod(
-    classType: ClassType,
+    classType: ClassType | null,
     key: String,
     slotName: String,
     access: Node | null,
@@ -177,13 +191,14 @@ export sealed class OpenRef {
   case OpenRefCellGet(innerType: Type)
   /** Heap cell value write. */
   case OpenRefCellSet(innerType: Type)
-  /** Top-level function wrapped as a closure pair value. */
+  /** Top-level function wrapped as a closure pair value (or `FunctionId<F>` number). */
   case OpenRefFuncValue(
     unitPath: String,
     symbolId: SymbolId,
     name: String,
     fnType: FunctionType,
     typeArgs: Array<Type> | null = null,
+    isFunctionId: boolean = false,
   )
   /** Static class method wrapped as a closure pair value. */
   case OpenRefStaticFuncValue(
@@ -207,6 +222,51 @@ export sealed class OpenRef {
   )
   /** Indirect call through a closure pair (`{func, ctx}`). */
   case OpenRefClosureCall(fnType: FunctionType)
+  /** Call through a union of function types (`f1 | f2`). */
+  case OpenRefUnionCall(unionType: UnionType)
+  /** Record shape repack or existential pack/projection/cast. */
+  case OpenRefRecordAdapt(adaptation: RecordAdaptation)
+  /** Runtime-dispatched repack from a union of record shapes. */
+  case OpenRefRecordUnionAdapt(adaptation: RecordUnionAdaptation)
+  /** Element-wise tuple adaptation (repacking interfaces/records/nested tuples). */
+  case OpenRefTupleAdapt(adaptation: TupleAdaptation)
+  /** Repack from `(boolean, ...)` to boxed `(true, ...) | (false, ...)`. */
+  case OpenRefBoolTupleAdapt(adaptation: BooleanTupleAdaptation)
+  /** Closure adaptation wrapper for arity/return variance. */
+  case OpenRefFuncAdapt(expr: Expression, adaptation: FunctionAdaptation)
+  /** Primitive boxing adaptation (`new Box<P>(val)` + optional interface pack). */
+  case OpenRefBoxAdapt(adaptation: BoxAdaptation)
+  /** Runtime template literal type test (`is`) or checked cast (`as`). */
+  case OpenRefTemplateCheck(target: Type, isCast: boolean, castNode: AsExpression | null = null)
+  /** Call to an `@intrinsic` function with pre-lowered arguments. */
+  case OpenRefIntrinsic(
+    name: String,
+    call: CallExpression,
+    sym: Symbol | null = null,
+    expectedType: FunctionType | null = null,
+  )
+  /** Exact runtime class guard at the top of a declared `operator ==`. */
+  case OpenRefExactClassTest(classType: ClassType)
+  /** Releases an owned value (`Own<T>`, `scoped T`, tuple of owners, or `using`). */
+  case OpenRefDrop(type: Type, isUsing: boolean = false)
+  /** Releases unconsumed owners from a tuple/union pattern match (taken or not-taken branch). */
+  case OpenRefPatternDrop(sourceType: Type, pattern: Node, isNotTaken: boolean)
+  /** Replaces/refuses the old value of a resource or `scoped T` field before a store. */
+  case OpenRefScopedFieldReplace(classType: ClassType, key: String, fieldType: Type)
+  /** Marks a resource instance's `#state` lifecycle field as `Dropped` in `:dispose`. */
+  case OpenRefMarkDropped(classType: ClassType)
+  /** Suspends an async body on a future, union of futures/values, or generic operand. */
+  case OpenRefAwait(operandType: Type, resultType: Type, shielded: boolean)
+  /** Marks a generator iterator disposed when a `for-in` loop exits. */
+  case OpenRefGenDispose
+  /** Installs a shielded cancellation scope and returns the previous scope. */
+  case OpenRefShieldEnter
+  /** Restores the previous cancellation scope on `shielded` exit. */
+  case OpenRefShieldExit
+  /** Checks for pending cancellation before an async tail-return call. */
+  case OpenRefCheckCancel
+  /** Terminates a presplit async body by adopting a returned `Future<T>`. */
+  case OpenRefAdoptReturn
   /** Non-virtual `super.method(...)` call on a superclass chain. */
   case OpenRefSuperMethod(
     superClass: ClassType,
@@ -254,6 +314,7 @@ export final class OpenClauseCheck {
   subject: Parameter | Expression | null;
   isFact: boolean;
   isHostCheck: boolean;
+  isRuntimeOnly: boolean;
   new(
     this.clause,
     this.condition,
@@ -266,6 +327,7 @@ export final class OpenClauseCheck {
     this.subject = null,
     this.isFact = false,
     this.isHostCheck = false,
+    this.isRuntimeOnly = false,
   );
 }
 
@@ -741,6 +803,11 @@ export final class OpenBuilder {
     return this.#emitInCurrent(IrOp.try_br, -1, tagRef, idx);
   }
 
+  yieldTo(value: i32, resumeTarget: i32, resumeArgs: GrowableArray<i32>): i32 {
+    let idx = this.#pushSucc(resumeTarget, resumeArgs);
+    return this.#emitInCurrent(IrOp.yield_, -1, value, idx);
+  }
+
   ret(value: i32): i32 {
     return this.#emitInCurrent(IrOp.ret, -1, value, -1);
   }
@@ -797,6 +864,8 @@ export function openTypeKey(t: OpenType): String {
     case OpenClosureEnv {closureNodeId}: 'E#' + i32ToString(closureNodeId as i32)
     case OpenInlineSlots {inlineType}: 'I:' + getTypeUniqueKey(inlineType)
     case OpenIter {sourceType}: 'IT:' + getTypeUniqueKey(sourceType)
+    case OpenExceptionPayload: 'EP'
+    case OpenShieldScope: 'SS'
     case OpenVoid: 'V'
   };
 }
@@ -809,6 +878,8 @@ export function openTypeName(t: OpenType): String {
     case OpenClosureEnv {closureNodeId}: `env#${i32ToString(closureNodeId as i32)}`
     case OpenInlineSlots {inlineType}: `inline<${typeToString(inlineType)}>`
     case OpenIter {sourceType}: `iter<${typeToString(sourceType)}>`
+    case OpenExceptionPayload: '$exception_payload'
+    case OpenShieldScope: '$shield_scope'
     case OpenVoid: 'void'
   };
 }
@@ -822,8 +893,8 @@ export function openRefName(r: OpenRef): String {
     case OpenRefTypeTest {interfaceType, isCast, nullable}:
       (if (isCast) 'as ' else 'is ') + interfaceType.name + (if (nullable) '?' else '')
     case OpenRefMember {classType, key, takes}:
-      `${classType.name}.${key}` + (if (takes) ' (take)' else '')
-    case OpenRefMethod {classType, slotName}: `${classType.name}.${slotName}`
+      `${classType?.name ?? 'String'}.${key}` + (if (takes) ' (take)' else '')
+    case OpenRefMethod {classType, slotName}: `${classType?.name ?? 'String'}.${slotName}`
     case OpenRefIfacePack {sourceClass, targetInterface, nullable}:
       `pack(${sourceClass.name} -> ${targetInterface.name}${if (nullable) '?' else ''})`
     case OpenRefIfaceRepack {sourceInterface, targetInterface, nullable}:
@@ -867,6 +938,28 @@ export function openRefName(r: OpenRef): String {
     case OpenRefClosureCtxGet {fieldIndex, isThis}:
       if (isThis) 'ctx.this' else `ctx[${i32ToString(fieldIndex)}]`
     case OpenRefClosureCall {fnType}: `call_closure(${typeToString(fnType)})`
+    case OpenRefUnionCall {unionType}: `call_union(${typeToString(unionType)})`
+    case OpenRefRecordAdapt {adaptation}: `adapt.record(${typeToString(adaptation.target)})`
+    case OpenRefRecordUnionAdapt {adaptation}: `adapt.record_union(${typeToString(adaptation.target)})`
+    case OpenRefTupleAdapt {adaptation}: `adapt.tuple(${typeToString(adaptation.target)})`
+    case OpenRefBoolTupleAdapt: 'adapt.bool_tuple'
+    case OpenRefFuncAdapt {adaptation}: `adapt.func(${typeToString(adaptation.target)})`
+    case OpenRefBoxAdapt {adaptation}: `adapt.box(${typeToString(adaptation.box)})`
+    case OpenRefTemplateCheck {isCast}: if (isCast) 'template.as' else 'template.is'
+    case OpenRefIntrinsic {name}: `intrinsic(${name})`
+    case OpenRefExactClassTest {classType}: `exact_class(${classType.name})`
+    case OpenRefDrop {type, isUsing}: `${if (isUsing) 'drop.using(' else 'drop('}${typeToString(type)})`
+    case OpenRefPatternDrop {sourceType, isNotTaken}:
+      `${if (isNotTaken) 'drop.pattern_miss(' else 'drop.pattern('}${typeToString(sourceType)})`
+    case OpenRefScopedFieldReplace {classType, key}: `scoped_replace(${classType.name}.${key})`
+    case OpenRefMarkDropped {classType}: `mark_dropped(${classType.name})`
+    case OpenRefAwait {operandType, shielded}:
+      `${if (shielded) 'await.shielded(' else 'await('}${typeToString(operandType)})`
+    case OpenRefGenDispose: 'gen.dispose'
+    case OpenRefShieldEnter: 'shield.enter'
+    case OpenRefShieldExit: 'shield.exit'
+    case OpenRefCheckCancel: 'cancel.check'
+    case OpenRefAdoptReturn: 'async.adopt_return'
     case OpenRefSuperMethod {superClass, slotName}: `super(${superClass.name}).${slotName}`
     case OpenRefSuperMember {superClass, key, isWrite}:
       `super(${superClass.name}).${key}` + (if (isWrite) '=' else '')

@@ -1,0 +1,652 @@
+/**
+ * Open ZIR specialization helpers for structural adaptations, union calls,
+ * primitive boxing, and template-literal type checks.
+ */
+import { HashMap } from 'zena:collections';
+import { growable, i32ToString } from 'zena:core';
+import {
+  ClassType, FunctionType, HoleType, InlineTupleType, InterfaceType, RecordType,
+  TupleType, Type, UnionType, baseType, holdsOwner, isNullableType, typeToString,
+} from '../../types.zena';
+import { RecordAdaptation } from '../../semantic-model.zena';
+import {
+  getClassKey, getClassMethodKey, getInterfaceKey, unwrapAliases,
+} from '../codegen-utils.zena';
+import {
+  eraseTypeParameters, getClosureStruct, getNonNullableType, recordWasmFields,
+  recordsShareLayout, sortedOptionalNames, substituteTypeParamsInFunctionContext,
+  typeToValTypeWithSub,
+} from '../type-mapping.zena';
+import {
+  ValType, ValTypeF32, ValTypeF64, ValTypeI16, ValTypeI32, ValTypeI64,
+  ValTypeI8, ValTypeRef, ValTypeRefNull, ValTypeV128, isRefValType, refTargetOf,
+} from '../wasm.zena';
+import {
+  RecordDispatchInfo, WasmFunction, WasmModule, WasmStruct, asWasmSignature,
+  isValSubtype,
+} from '../wasm-module.zena';
+import { IrBuilder } from './builder.zena';
+import { emitReleaseOwned } from './control-flow.zena';
+import { existentialAs, packExistential, projectExistential } from './existential.zena';
+import { IrOp, IrRefField, IrRefFunc, IrRefGlobal, IrRefType } from './ir.zena';
+import {
+  LoweringContext, ZirUnsupported, noValues, oneValue,
+} from './lowering-context.zena';
+import {
+  OpenBody, OpenRefBoolTupleAdapt, OpenRefBoxAdapt, OpenRefFuncAdapt,
+  OpenRefRecordAdapt, OpenRefRecordUnionAdapt, OpenRefTemplateCheck,
+  OpenRefTupleAdapt, OpenRefUnionCall,
+} from './open-ir.zena';
+import { lookupOpenLanes } from './open-inline.zena';
+import { templateFailureMessage } from '../../checker/template-literals.zena';
+import {
+  lowerTemplatePatternCheck, lowerTemplatePatternTest,
+} from './template-types.zena';
+
+function defaultVal(b: IrBuilder, vt: ValType): i32 {
+  return match (vt) {
+    case ValTypeI32: b.constI32(0, vt)
+    case ValTypeI8: b.constI32(0, new ValTypeI32())
+    case ValTypeI16: b.constI32(0, new ValTypeI32())
+    case ValTypeI64: b.constI64(0 as i64, vt)
+    case ValTypeF32: b.constF32(0.0, vt)
+    case ValTypeF64: b.constF64(0.0, vt)
+    case ValTypeV128: b.constV128Zero(vt)
+    case ValTypeRef: throw new ZirUnsupported('open-adapt: non-defaultable ref slot')
+    case _: b.emit(IrOp.ref_null, vt, -1, -1)
+  };
+}
+
+function convertNullable(
+  b: IrBuilder,
+  cx: LoweringContext,
+  value: i32,
+  what: String,
+  convert: (nonNull: i32) => i32,
+) {
+  if (!isRefValType(cx.valueTypeOf(value))) {
+    throw new ZirUnsupported(`open-adapt: ${what} operand`);
+  }
+  let isNull = b.emit(IrOp.ref_is_null, new ValTypeI32() as ValType, value, -1);
+  let nullB = b.newBlock();
+  let convertB = b.newBlock();
+  let mergeB = b.newBlock();
+  b.brIf(isNull, nullB, noValues(), convertB, noValues());
+
+  b.switchTo(convertB);
+  let converted = convert(cx.stripNonNull(value));
+  let convertedVt = cx.valueTypeOf(converted);
+  if (!(convertedVt is ValTypeRef)) {
+    throw new ZirUnsupported(`open-adapt: ${what} result`);
+  }
+  let mergedVt = new ValTypeRefNull(convertedVt.target) as ValType;
+  let resultParam = b.blockParam(mergeB, mergedVt);
+  b.br(mergeB, oneValue(converted));
+
+  b.switchTo(nullB);
+  b.br(mergeB, oneValue(b.emit(IrOp.ref_null, mergedVt, -1, -1)));
+
+  b.switchTo(mergeB);
+  return resultParam;
+}
+
+function copyRecord(
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+  value: i32,
+  sourceRec: RecordType,
+  targetRec: RecordType,
+) {
+  if (sourceRec.isExistential || targetRec.isExistential) {
+    let sourceD = cx.recordDispatchOf(sourceRec);
+    let targetD = cx.recordDispatchOf(targetRec);
+    if (targetRec.isExistential) {
+      return packExistential(cx, value, sourceD, targetD);
+    }
+    for (let key in targetRec.properties.keys()) {
+      if (!sourceRec.properties.has(key)) {
+        return existentialAs(cx, value, sourceD, targetD);
+      }
+    }
+    return projectExistential(cx, value, sourceD, targetD);
+  }
+  let inInfo = cx.recordDispatchOf(sourceRec);
+  let outFields = recordWasmFields(wasm, targetRec, func);
+  let outInfoOpt = wasm.findAdaptedDispatch(
+    inInfo.fields, inInfo.optionalNames, outFields, sortedOptionalNames(targetRec),
+  );
+  if (outInfoOpt == null) {
+    throw new ZirUnsupported('open-adapt: record adaptation vtable unregistered');
+  }
+  let outInfo = outInfoOpt;
+  let inVt = new ValTypeRef(inInfo.fatPtrType) as ValType;
+  var src = value;
+  if (!isValSubtype(cx.valueTypeOf(src), inVt)) {
+    src = b.emit(IrOp.ref_cast, inVt, src, b.internType(inVt));
+  }
+  let inst = b.emit(IrOp.iface_instance, inInfo.fatPtrType.fields[0].type, src, -1);
+  return b.emit(
+    IrOp.iface_pack,
+    new ValTypeRef(outInfo.fatPtrType) as ValType,
+    inst,
+    b.addRef(new IrRefGlobal(outInfo.vtableGlobal)),
+  );
+}
+
+function applyRecordAdaptValue(
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+  ra: RecordAdaptation,
+  value: i32,
+) {
+  let sourceRec = substituteTypeParamsInFunctionContext(wasm, func, ra.source);
+  let targetRec = substituteTypeParamsInFunctionContext(wasm, func, ra.target);
+  if (!(sourceRec is RecordType) || !(targetRec is RecordType)) {
+    throw new ZirUnsupported('open-adapt: record adaptation shape');
+  }
+  if (ra.sourceNullable) {
+    return convertNullable(b, cx, value, 'nullable record adaptation',
+      (rec) => copyRecord(b, cx, wasm, func, rec, sourceRec, targetRec));
+  }
+  return copyRecord(b, cx, wasm, func, value, sourceRec, targetRec);
+}
+
+/** Specializes `OpenRefRecordAdapt`. */
+export function specializeRecordAdapt(
+  openBody: OpenBody,
+  av: i32,
+  ref: OpenRefRecordAdapt,
+  valMap: HashMap<i32, i32>,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): i32 {
+  let value = valMap[openBody.extra[av + 1]];
+  return applyRecordAdaptValue(b, cx, wasm, func, ref.adaptation, value);
+}
+
+/** Specializes `OpenRefRecordUnionAdapt`. */
+export function specializeRecordUnionAdapt(
+  openBody: OpenBody,
+  av: i32,
+  ref: OpenRefRecordUnionAdapt,
+  valMap: HashMap<i32, i32>,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): i32 {
+  let ra = ref.adaptation;
+  let value = valMap[openBody.extra[av + 1]];
+  if (!isRefValType(cx.valueTypeOf(value))) {
+    throw new ZirUnsupported('open-adapt: record union adaptation operand');
+  }
+  let targetRec = substituteTypeParamsInFunctionContext(wasm, func, ra.target);
+  if (!(targetRec is RecordType)) {
+    throw new ZirUnsupported('open-adapt: record union adaptation shape');
+  }
+  let outFields = recordWasmFields(wasm, targetRec, func);
+  let outOptionals = sortedOptionalNames(targetRec);
+  let inInfos = new Array<RecordDispatchInfo>();
+  let outInfos = new Array<RecordDispatchInfo>();
+  for (let member in ra.members) {
+    let memberRec = substituteTypeParamsInFunctionContext(wasm, func, member);
+    if (!(memberRec is RecordType)) {
+      throw new ZirUnsupported('open-adapt: record union adaptation member shape');
+    }
+    let inInfo = cx.recordDispatchOf(memberRec);
+    inInfos.push(inInfo);
+    let outInfoOpt = wasm.findAdaptedDispatch(
+      inInfo.fields, inInfo.optionalNames, outFields, outOptionals,
+    );
+    if (outInfoOpt == null) {
+      throw new ZirUnsupported('open-adapt: record union adaptation vtable unregistered');
+    }
+    outInfos.push(outInfoOpt);
+  }
+  if (outInfos.length == 0) {
+    throw new ZirUnsupported('open-adapt: record union adaptation without members');
+  }
+
+  let packedVt = new ValTypeRef(outInfos[0].fatPtrType) as ValType;
+  let mergeVt = if (ra.sourceNullable) {
+    new ValTypeRefNull(outInfos[0].fatPtrType) as ValType
+  } else {
+    packedVt
+  };
+  let mergeB = b.newBlock();
+  let resultParam = b.blockParam(mergeB, mergeVt);
+
+  if (ra.sourceNullable) {
+    let isNull = b.emit(IrOp.ref_is_null, new ValTypeI32() as ValType, value, -1);
+    let nullB = b.newBlock();
+    let chainB = b.newBlock();
+    b.brIf(isNull, nullB, noValues(), chainB, noValues());
+    b.switchTo(nullB);
+    b.br(mergeB, oneValue(b.emit(IrOp.ref_null, mergeVt, -1, -1)));
+    b.switchTo(chainB);
+  }
+
+  for (var i = 0; i < outInfos.length; i += 1) {
+    let inInfo = inInfos[i];
+    let inVt = new ValTypeRef(inInfo.fatPtrType) as ValType;
+    let isMember = b.emit(IrOp.ref_test, new ValTypeI32() as ValType, value, b.internType(inVt));
+    let hitB = b.newBlock();
+    let nextB = b.newBlock();
+    b.brIf(isMember, hitB, noValues(), nextB, noValues());
+
+    b.switchTo(hitB);
+    let src = b.emit(IrOp.ref_cast, inVt, value, b.internType(inVt));
+    let inst = b.emit(IrOp.iface_instance, inInfo.fatPtrType.fields[0].type, src, -1);
+    let packed = b.emit(
+      IrOp.iface_pack, packedVt, inst, b.addRef(new IrRefGlobal(outInfos[i].vtableGlobal)),
+    );
+    b.br(mergeB, oneValue(packed));
+    b.switchTo(nextB);
+  }
+  b.unreachable();
+
+  b.switchTo(mergeB);
+  return resultParam;
+}
+
+function adaptTupleValue(
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+  value: i32,
+  source: TupleType,
+  target: TupleType,
+  nullable: boolean,
+) {
+  let sourceVt = typeToValTypeWithSub(wasm, source, func);
+  let copy = (tup: i32) => copyAdaptedTuple(
+    b, cx, wasm, func, cx.conformToSlot(tup, sourceVt, 'tuple adaptation source'), source, target,
+  );
+  if (!nullable) {
+    return copy(value);
+  }
+  return convertNullable(b, cx, value, 'nullable tuple adaptation', copy);
+}
+
+function copyAdaptedTuple(
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+  value: i32,
+  source: TupleType,
+  target: TupleType,
+): i32 {
+  let from = refTargetOf(cx.valueTypeOf(value));
+  let to = refTargetOf(typeToValTypeWithSub(wasm, target, func));
+  if (!(from is WasmStruct) || !(to is WasmStruct) ||
+      source.elementTypes.length != target.elementTypes.length) {
+    throw new ZirUnsupported('open-adapt: tuple adaptation struct');
+  }
+  let elements = new Array<i32>(to.fields.length);
+  for (var i = 0; i < to.fields.length; i += 1) {
+    let name = to.fields[i].name as String;
+    let fromIndex = from.fieldIndexByName(name);
+    var elementIndex = -1;
+    for (var j = 0; j < target.elementTypes.length; j += 1) {
+      if (i32ToString(j) == name) {
+        elementIndex = j;
+      }
+    }
+    if (fromIndex < 0 || elementIndex < 0 || elementIndex >= source.elementTypes.length) {
+      throw new ZirUnsupported('open-adapt: tuple adaptation field');
+    }
+    var element = b.emit(
+      IrOp.struct_get, from.fields[fromIndex].type, value, b.addRef(new IrRefField(from, name)),
+    );
+    let sourceElement = source.elementTypes[elementIndex];
+    let targetElement = target.elementTypes[elementIndex];
+    let elementNullable = isNullableType(sourceElement);
+    let s = getNonNullableType(baseType(unwrapAliases(sourceElement)));
+    let t = getNonNullableType(baseType(unwrapAliases(targetElement)));
+    if (s is ClassType && t is InterfaceType) {
+      let classVt = typeToValTypeWithSub(wasm, sourceElement, func);
+      let instance = cx.conformToSlot(element, classVt, 'tuple adaptation element');
+      let sCt = eraseTypeParameters(wasm, s) as ClassType;
+      let tIt = eraseTypeParameters(wasm, t) as InterfaceType;
+      element = if (elementNullable) {
+        convertNullable(b, cx, instance, 'nullable interface adaptation',
+          (inst) => cx.packInterface(inst, sCt, tIt))
+      } else {
+        cx.packInterface(instance, sCt, tIt)
+      };
+    } else if (s is InterfaceType && t is InterfaceType &&
+        getInterfaceKey(s) != getInterfaceKey(t)) {
+      let ifaceVt = typeToValTypeWithSub(wasm, sourceElement, func);
+      let held = cx.conformToSlot(element, ifaceVt, 'tuple adaptation element');
+      let sIt = eraseTypeParameters(wasm, s) as InterfaceType;
+      let tIt = eraseTypeParameters(wasm, t) as InterfaceType;
+      element = if (elementNullable) {
+        convertNullable(b, cx, held, 'nullable interface adaptation',
+          (h) => cx.repackInterface(h, sIt, tIt))
+      } else {
+        cx.repackInterface(held, sIt, tIt)
+      };
+    } else if (s is RecordType && t is RecordType &&
+        !recordsShareLayout(wasm, s, t, func)) {
+      let recordVt = typeToValTypeWithSub(wasm, sourceElement, func);
+      let held = cx.conformToSlot(element, recordVt, 'tuple adaptation element');
+      element = applyRecordAdaptValue(b, cx, wasm, func, new RecordAdaptation(s, t, elementNullable), held);
+    } else if (s is TupleType && t is TupleType) {
+      element = adaptTupleValue(b, cx, wasm, func, element, s, t, elementNullable);
+    }
+    elements.push(cx.conformToSlot(element, to.fields[i].type, 'tuple adaptation element'));
+  }
+  return b.emit(
+    IrOp.struct_new,
+    new ValTypeRef(to) as ValType,
+    b.pushArgList(elements),
+    b.addRef(new IrRefType(to)),
+  );
+}
+
+/** Specializes `OpenRefTupleAdapt`. */
+export function specializeTupleAdapt(
+  openBody: OpenBody,
+  av: i32,
+  ref: OpenRefTupleAdapt,
+  valMap: HashMap<i32, i32>,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): i32 {
+  let ta = ref.adaptation;
+  let value = valMap[openBody.extra[av + 1]];
+  let source = substituteTypeParamsInFunctionContext(wasm, func, ta.source);
+  let target = substituteTypeParamsInFunctionContext(wasm, func, ta.target);
+  if (!(source is TupleType) || !(target is TupleType)) {
+    throw new ZirUnsupported('open-adapt: tuple adaptation shape');
+  }
+  return adaptTupleValue(b, cx, wasm, func, value, source, target, ta.sourceNullable);
+}
+
+function buildBoxedArmStruct(
+  b: IrBuilder,
+  cx: LoweringContext,
+  armStruct: WasmStruct,
+  srcTuple: TupleType,
+  armTuple: TupleType,
+  srcElems: Array<i32>,
+) {
+  var di = armTuple.elementTypes.length - 1;
+  while (di >= 0) {
+    if (armTuple.elementTypes[di] is HoleType && di < srcTuple.elementTypes.length &&
+        srcElems[di] >= 0 && holdsOwner(srcTuple.elementTypes[di])) {
+      emitReleaseOwned(cx, srcElems[di], srcTuple.elementTypes[di]);
+    }
+    di -= 1;
+  }
+  let args = new Array<i32>();
+  for (var i = 0; i < armTuple.elementTypes.length; i += 1) {
+    let name = i32ToString(i);
+    let idx = armStruct.fieldIndexByName(name);
+    if (idx < 0) { continue; }
+    let fieldVt = armStruct.fields[idx].type;
+    if (armTuple.elementTypes[i] is HoleType || srcElems[i] < 0) {
+      args.push(defaultVal(b, fieldVt));
+    } else {
+      args.push(cx.conformToSlot(srcElems[i], fieldVt, 'boolean tuple field'));
+    }
+  }
+  return b.emit(
+    IrOp.struct_new,
+    new ValTypeRef(armStruct) as ValType,
+    b.pushArgList(args),
+    b.addRef(new IrRefType(armStruct)),
+  );
+}
+
+/** Specializes `OpenRefBoolTupleAdapt`. */
+export function specializeBoolTupleAdapt(
+  openBody: OpenBody,
+  av: i32,
+  ref: OpenRefBoolTupleAdapt,
+  valMap: HashMap<i32, i32>,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): i32 {
+  let bta = ref.adaptation;
+  let value = valMap[openBody.extra[av + 1]];
+  let subSrc = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, bta.source));
+  let subTrue = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, bta.trueArm));
+  let subFalse = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, bta.falseArm));
+  let srcTuple = match (subSrc) {
+    case TupleType as tt: tt
+    case InlineTupleType {elementTypes}: new TupleType(elementTypes, null, 0)
+    case _: null
+  };
+  if (srcTuple == null || !(subTrue is TupleType) || !(subFalse is TupleType)) {
+    return value;
+  }
+  let srcStruct = refTargetOf(typeToValTypeWithSub(wasm, srcTuple, func));
+  let trueStruct = refTargetOf(typeToValTypeWithSub(wasm, subTrue, func));
+  let falseStruct = refTargetOf(typeToValTypeWithSub(wasm, subFalse, func));
+  if (!(srcStruct is WasmStruct) || !(trueStruct is WasmStruct) || !(falseStruct is WasmStruct)) {
+    throw new ZirUnsupported('open-adapt: boolean tuple struct missing');
+  }
+  let srcVt = new ValTypeRef(srcStruct) as ValType;
+  let srcVal = if (isValSubtype(cx.valueTypeOf(value), srcVt)) {
+    value
+  } else {
+    b.emit(IrOp.ref_cast, srcVt, value, b.internType(srcVt))
+  };
+  let arity = srcTuple.elementTypes.length;
+  let elems = new Array<i32>(arity);
+  for (var i = 0; i < arity; i += 1) {
+    let name = i32ToString(i);
+    let idx = srcStruct.fieldIndexByName(name);
+    if (idx >= 0) {
+      elems.push(b.emit(
+        IrOp.struct_get, srcStruct.fields[idx].type, srcVal, b.addRef(new IrRefField(srcStruct, name)),
+      ));
+    } else {
+      elems.push(-1);
+    }
+  }
+  let unionType = new UnionType(growable<Type>([subTrue as Type, subFalse as Type]));
+  let resultVt = typeToValTypeWithSub(wasm, unionType, func);
+  let trueB = b.newBlock();
+  let falseB = b.newBlock();
+  let joinB = b.newBlock();
+  let result = b.blockParam(joinB, resultVt);
+  b.brIf(elems[0], trueB, noValues(), falseB, noValues());
+
+  b.switchTo(trueB);
+  let trueBox = buildBoxedArmStruct(b, cx, trueStruct, srcTuple, subTrue, elems);
+  b.br(joinB, oneValue(cx.conformToSlot(trueBox, resultVt, 'boolean tuple union merge')));
+
+  b.switchTo(falseB);
+  let falseBox = buildBoxedArmStruct(b, cx, falseStruct, srcTuple, subFalse, elems);
+  b.br(joinB, oneValue(cx.conformToSlot(falseBox, resultVt, 'boolean tuple union merge')));
+
+  b.switchTo(joinB);
+  return result;
+}
+
+/** Specializes `OpenRefFuncAdapt`. */
+export function specializeFuncAdapt(
+  openBody: OpenBody,
+  av: i32,
+  ref: OpenRefFuncAdapt,
+  valMap: HashMap<i32, i32>,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): i32 {
+  let fa = ref.adaptation;
+  let value = valMap[openBody.extra[av + 1]];
+  let wrapper = if (let (true, w) = wasm.functionAdaptationWrappers.get(ref.expr)) w else null;
+  if (wrapper == null) {
+    let source = substituteTypeParamsInFunctionContext(wasm, func, fa.source);
+    let target = substituteTypeParamsInFunctionContext(wasm, func, fa.target);
+    if (source is FunctionType && target is FunctionType &&
+        getClosureStruct(wasm, source) === getClosureStruct(wasm, target)) {
+      return value;
+    }
+    throw new ZirUnsupported('open-adapt: function adaptation wrapper unregistered');
+  }
+  let actualStruct = wrapper.functionAdaptationResolvedSourceStruct ??
+      getClosureStruct(wasm, substituteTypeParamsInFunctionContext(wasm, func, fa.source) as FunctionType);
+  let expectedStruct = wrapper.functionAdaptationResolvedTargetStruct ??
+      getClosureStruct(wasm, substituteTypeParamsInFunctionContext(wasm, func, fa.target) as FunctionType);
+  let actualVt = new ValTypeRef(actualStruct) as ValType;
+  var pair = value;
+  if (!isValSubtype(cx.valueTypeOf(pair), actualVt)) {
+    pair = b.emit(IrOp.ref_cast, actualVt, pair, b.internType(actualVt));
+  }
+  let funcVal = b.emit(
+    IrOp.ref_func, expectedStruct.fields[0].type, -1, b.addRef(new IrRefFunc(wrapper)),
+  );
+  return b.emit(
+    IrOp.struct_new,
+    new ValTypeRef(expectedStruct) as ValType,
+    b.pushArgList(growable<i32>([funcVal, pair])),
+    b.addRef(new IrRefType(expectedStruct)),
+  );
+}
+
+/** Specializes `OpenRefBoxAdapt`. */
+export function specializeBoxAdapt(
+  openBody: OpenBody,
+  av: i32,
+  ref: OpenRefBoxAdapt,
+  valMap: HashMap<i32, i32>,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): i32 {
+  let ba = ref.adaptation;
+  let value = valMap[openBody.extra[av + 1]];
+  let resolved = eraseTypeParameters(
+    wasm, substituteTypeParamsInFunctionContext(wasm, func, ba.box),
+  );
+  if (!(resolved is ClassType)) {
+    throw new ZirUnsupported('open-adapt: boxed adaptation class');
+  }
+  let ctorKey = getClassMethodKey(getClassKey(resolved), '<constructor>');
+  let ctor = if (let (true, c) = wasm.classMethodMap.get(ctorKey)) c else null;
+  if (ctor == null || ctor.signature.params.length != 1 || ctor.signature.returns.length != 1) {
+    throw new ZirUnsupported('open-adapt: boxed adaptation constructor');
+  }
+  let conformed = cx.conformToSlot(value, ctor.signature.params[0], 'box adaptation value');
+  let boxed = b.callFunc(b.addRef(new IrRefFunc(ctor)), oneValue(conformed), ctor.signature.returns[0]);
+  if (ba.targetInterface != null) {
+    let resolvedIface = eraseTypeParameters(
+      wasm, substituteTypeParamsInFunctionContext(wasm, func, ba.targetInterface as Type),
+    );
+    if (!(resolvedIface is InterfaceType)) {
+      throw new ZirUnsupported('open-adapt: boxed adaptation interface');
+    }
+    return cx.packInterface(boxed, resolved, resolvedIface);
+  }
+  return boxed;
+}
+
+/** Specializes `OpenRefUnionCall`. */
+export function specializeUnionCall(
+  openBody: OpenBody,
+  av: i32,
+  vt: ValType | null,
+  ref: OpenRefUnionCall,
+  valMap: HashMap<i32, i32>,
+  multiValMap: HashMap<i32, GrowableArray<i32>>,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): i32 {
+  let argc = openBody.extra[av];
+  if (argc < 1) {
+    throw new ZirUnsupported('open-adapt: union call missing callee');
+  }
+  let callee = valMap[openBody.extra[av + 1]];
+  let args = new Array<i32>();
+  for (var i = 1; i < argc; i += 1) {
+    for (let cv in lookupOpenLanes(openBody.extra[av + 1 + i], valMap, multiValMap)) {
+      args.push(cv);
+    }
+  }
+  let utSub = substituteTypeParamsInFunctionContext(wasm, func, ref.unionType);
+  if (!(utSub is UnionType)) {
+    throw new ZirUnsupported('open-adapt: union call non-union after sub');
+  }
+  let merge = b.newBlock();
+  let resultParam = if (vt != null) b.blockParam(merge, vt) else -1;
+  for (let member in utSub.types) {
+    if (!(member is FunctionType)) {
+      continue;
+    }
+    let cs = getClosureStruct(wasm, member);
+    let csVt = new ValTypeRef(cs) as ValType;
+    let hit = b.emit(IrOp.ref_test, new ValTypeI32() as ValType, callee, b.internType(csVt));
+    let callB = b.newBlock();
+    let nextB = b.newBlock();
+    b.brIf(hit, callB, noValues(), nextB, noValues());
+    b.switchTo(callB);
+    let cv = b.emit(IrOp.ref_cast, csVt, callee, b.internType(csVt));
+    let sig = asWasmSignature(cs.fields[0].type);
+    if (sig == null || sig.returns.length > 1) {
+      throw new ZirUnsupported('open-adapt: union call member shape');
+    }
+    let arity = sig.params.length - 1;
+    if (arity > args.length) {
+      throw new ZirUnsupported('open-adapt: union call arity');
+    }
+    let ctxVal = b.emit(IrOp.struct_get, cs.fields[1].type, cv, b.addRef(new IrRefField(cs, 'ctx')));
+    let callArgs = growable<i32>([ctxVal]);
+    for (var i = 0; i < arity; i += 1) {
+      callArgs.push(cx.conformToSlot(args[i], sig.params[i + 1], 'union call arg'));
+    }
+    let fnVal = b.emit(IrOp.struct_get, cs.fields[0].type, cv, b.addRef(new IrRefField(cs, 'func')));
+    let memberResult = if (sig.returns.length == 1) {
+      b.callRef(fnVal, callArgs, sig.returns[0])
+    } else {
+      b.callRef(fnVal, callArgs, null)
+    };
+    if (vt != null) {
+      b.br(merge, oneValue(cx.conformToSlot(memberResult, vt, 'union call result')));
+    } else {
+      b.br(merge, noValues());
+    }
+    b.switchTo(nextB);
+  }
+  b.unreachable();
+  b.switchTo(merge);
+  return resultParam;
+}
+
+/** Specializes `OpenRefTemplateCheck`. */
+export function specializeTemplateCheck(
+  openBody: OpenBody,
+  av: i32,
+  ref: OpenRefTemplateCheck,
+  valMap: HashMap<i32, i32>,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): i32 {
+  let value = valMap[openBody.extra[av + 1]];
+  let resolved = substituteTypeParamsInFunctionContext(wasm, func, ref.target);
+  if (ref.isCast) {
+    lowerTemplatePatternCheck(cx, value, resolved, templateFailureMessage(resolved), ref.castNode);
+    return value;
+  }
+  return lowerTemplatePatternTest(cx, value, resolved);
+}
