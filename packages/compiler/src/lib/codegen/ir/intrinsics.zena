@@ -26,7 +26,6 @@ import { ValTypeI64, ValTypeF32, ValTypeF64 } from '../wasm.zena';
 import { IrRefFunc } from './ir.zena';
 import { IrOp, IrRefTag, IrRefType, isWideMulOp } from './ir.zena';
 import { LoweringContext } from './lowering-context.zena';
-import { TemplateAbandon } from './template.zena';
 import { lowerEqIntrinsic, lowerHashIntrinsic } from './equality.zena';
 import { lowerMessageDecodeIntrinsic, lowerMessageEncodeIntrinsic } from './message-codec.zena';
 import { convertValueToString } from './templates.zena';
@@ -297,11 +296,6 @@ function lowerIsFirstClass(cx: LoweringContext, call: CallExpression): i32 {
  * program. `f` is not lowered as a value.
  */
 function lowerFunctionId(cx: LoweringContext, call: CallExpression) {
-  if (cx.b.recorder != null) {
-    // A number belongs to the program, not to the family a template
-    // is learned from.
-    throw new TemplateAbandon('function id');
-  }
   let {model} = cx.func;
   let argument = if (call.args.length == 1) call.args[0] else null;
   if (argument is Identifier && model.getFunctionIdReference(argument) != null) {
@@ -343,11 +337,6 @@ function lowerFunctionId(cx: LoweringContext, call: CallExpression) {
  * worker does not know them.
  */
 function lowerFunctionOfId(cx: LoweringContext, call: CallExpression, exact: boolean): i32 {
-  if (cx.b.recorder != null) {
-    // The functions depend on the type argument, which a template's
-    // recipes do not record.
-    throw new TemplateAbandon('function of id');
-  }
   let substituted = cx.substitutedNodeType(call);
   let type = if (substituted != null) unwrapAliases(substituted) else null;
   if (!(type is FunctionType) || call.args.length != 1) {

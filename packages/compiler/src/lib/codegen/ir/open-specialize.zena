@@ -67,7 +67,7 @@ import {
   emitOpenPatternOwnerDrops, emitReleaseOwned, emitScopedFieldReplace,
   emitSlotsDrop,
 } from './control-flow.zena';
-import { exactClassTest, lowerTypedEq } from './equality.zena';
+import { exactClassTest, lowerTypedEq, lowerValueHash } from './equality.zena';
 import { lowerIdentityEq } from './operators.zena';
 import { emitGeneratorDispose } from './generators.zena';
 import { collectImmutableInvariants } from './invariant-analysis.zena';
@@ -77,14 +77,16 @@ import {
   lowerClosureToOpenIr, lowerFunctionToOpenIr, lowerInvariantClauseToOpenIr,
   lowerMethodToOpenIr,
 } from './open-lower.zena';
-import { memberProvidedIn, vtableSlotIn } from './template.zena';
+import {
+  LoweringContext, ZirUnsupported, memberProvidedIn, noValues, oneValue,
+  twoValues, vtableSlotIn,
+} from './lowering-context.zena';
 import {
   IrBody, IrClauseCheck, IrOldValue, IrOp, IrRefField, IrRefFunc, IrRefGlobal,
   IrRefOpenClass, IrRefOpenMember, IrRefOpenMethod, IrRefOpenTypeTest,
   IrRefTag, IrRefType, IrScratch, IrSources, isBinaryNumericOp, isOpenOp,
   isUnaryNumericOp,
 } from './ir.zena';
-import { LoweringContext, ZirUnsupported, noValues, oneValue, twoValues } from './lowering-context.zena';
 import {
   OpenBody, OpenCell, OpenClosureEnv, OpenExceptionPayload, OpenInlineSlots,
   OpenIter, OpenRef, OpenRefArrayMethod, OpenRefAwait, OpenRefBoolTupleAdapt,
@@ -158,7 +160,8 @@ export function tryOpenLowerPresplit(
   func: WasmFunction,
   presplit: OpenPresplitContext,
 ): IrBody | null {
-  if (func.explosion != null) {
+  let exp = func.explosion;
+  if (exp != null && exp.forwarder === func) {
     return null;
   }
   let node = func.node;
@@ -295,17 +298,50 @@ export function specializeOpenBody(
   // Pre-allocate concrete blocks and their parameters.
   // For entry block 0, use `func.signature.params` so overriding methods accept
   // their vtable's base receiver type and cast to `this`'s concrete subclass in
-  // the entry prologue.
+  // the entry prologue. Exploded cores receive their exploded record/tuple
+  // parameters as individual field params and pack them as held records in the
+  // entry prologue (dead unless the record escapes).
+  let explosion = func.explosion;
+  let isExplodedCore = explosion != null && explosion.core === func;
+  let explodedParams = if (isExplodedCore) (explosion as ExplosionSpec).params else null;
   let entryCastOpenIds = new Array<i32>();
   let entryCastParams = new Array<i32>();
   let entryCastTargets = new Array<ValType>();
+  let entryExplodedOpenIds = new Array<i32>();
+  let entryExplodedDispatches = new Array<RecordDispatchInfo>();
+  let entryExplodedFields = new Array<GrowableArray<i32>>();
   for (let obi in rpo) {
     let cbi = b.newBlock();
     blockMap[obi] = cbi;
     let ob = openBody.blocks[obi];
+    let expLeading = if (obi == 0 && explodedParams != null) {
+      ob.params.length - explodedParams.length
+    } else {
+      0
+    };
     var sigIdx = 0;
-    for (let opId in ob.params) {
+    for (var opIdx = 0; opIdx < ob.params.length; opIdx += 1) {
+      let opId = ob.params[opIdx];
       let tid = openBody.typeId[opId];
+      if (obi == 0 && explodedParams != null && opIdx >= expLeading &&
+          opIdx - expLeading < explodedParams.length) {
+        let expDisp = explodedParams[opIdx - expLeading];
+        if (expDisp != null) {
+          let fCount = expDisp.fields.length;
+          let fieldParams = new Array<i32>(fCount);
+          for (var fi = 0; fi < fCount; fi += 1) {
+            if (sigIdx >= func.signature.params.length) {
+              throw new ZirUnsupported('open-specialize: exploded entry param count mismatch');
+            }
+            fieldParams.push(b.blockParam(cbi, func.signature.params[sigIdx]));
+            sigIdx += 1;
+          }
+          entryExplodedOpenIds.push(opId);
+          entryExplodedDispatches.push(expDisp);
+          entryExplodedFields.push(fieldParams);
+          continue;
+        }
+      }
       let lanes = mappedLanes[tid];
       if (lanes != null) {
         let paramIds = new Array<i32>(lanes.length);
@@ -420,12 +456,21 @@ export function specializeOpenBody(
   for (let obi in rpo) {
     let cbi = blockMap[obi];
     b.switchTo(cbi);
-    if (obi == 0 && entryCastOpenIds.length > 0) {
+    if (obi == 0 && (entryCastOpenIds.length > 0 || entryExplodedOpenIds.length > 0)) {
       b.sourceNode = null;
       for (var ci = 0; ci < entryCastOpenIds.length; ci += 1) {
         valMap[entryCastOpenIds[ci]] = coerceToExpectedRef(
           b, cx, entryCastParams[ci], entryCastTargets[ci],
         );
+      }
+      for (var ei = 0; ei < entryExplodedOpenIds.length; ei += 1) {
+        let expDisp = entryExplodedDispatches[ei];
+        let fVals = entryExplodedFields[ei];
+        let rec = cx.heldRecord(expDisp, fVals);
+        if (expDisp.isTuple) {
+          explodedTuples[rec] = fVals;
+        }
+        valMap[entryExplodedOpenIds[ei]] = rec;
       }
     }
     let ob = openBody.blocks[obi];
@@ -1588,7 +1633,8 @@ function emitConcreteInst(
       let recvOpenT = openBody.resultType(recvOv);
       if (recvOpenT is OpenSemantic && baseType(recvOpenT.type) is TypeParameterType) {
         let recvSubT = baseType(subType(wasm, func, recvOpenT.type));
-        if (recvSubT is ClassType || recvSubT is ArrayType) {
+        if (recvSubT is ClassType || recvSubT is ArrayType ||
+            recvSubT is RecordType || recvSubT is TupleType) {
           return specializeBoundedInterfaceCall(
             openBody, oi, av, vt, resIsMulti, ref, recvSubT, valMap, multiValMap, explodedTuples, b, cx, wasm, func, isTail,
           );
@@ -2640,8 +2686,23 @@ function emitConcreteInst(
         openBody, av, ct, ref.fieldNames, ref.superArgCount, valMap, multiValMap,
       );
       let list = buildCtorOwnFieldValues(b, cx, structType, fieldMap);
-      for (let sa in superArgs) {
-        list.push(sa);
+      let exp = func.explosion;
+      let tail = if (exp != null && exp.core === func) exp.tail else null;
+      for (var si = 0; si < superArgs.length; si += 1) {
+        let sa = superArgs[si];
+        let td = if (tail != null && si < tail.length) tail[si] else null;
+        if (td != null) {
+          let fVals = if (td.isTuple && explodedTuples.has(sa)) {
+            explodedTuples[sa]
+          } else {
+            cx.heldFields(td, sa)
+          };
+          for (let fv in fVals) {
+            list.push(fv);
+          }
+        } else {
+          list.push(sa);
+        }
       }
       let returns = func.signature.returns;
       if (list.length != returns.length) {
@@ -2982,6 +3043,25 @@ function emitConcreteInst(
       b.retVoid();
     } else {
       let rv = valMap[av];
+      let exp = func.explosion;
+      let expResult = if (exp != null && exp.core === func) exp.result else null;
+      if (expResult != null) {
+        let fVals = if (expResult.isTuple && explodedTuples.has(rv)) {
+          explodedTuples[rv]
+        } else {
+          cx.heldFields(expResult, rv)
+        };
+        let rets = func.signature.returns;
+        if (fVals.length != rets.length) {
+          throw new ZirUnsupported('open-specialize: exploded return arity mismatch');
+        }
+        let conformed = new Array<i32>(fVals.length);
+        for (var ri = 0; ri < fVals.length; ri += 1) {
+          conformed.push(cx.conformToSlot(fVals[ri], rets[ri], 'open exploded return field'));
+        }
+        b.retMulti(conformed);
+        return -1;
+      }
       let conformed = if (func.signature.returns.length == 1) {
         cx.conformToSlot(rv, func.signature.returns[0], 'open return value')
       } else {
@@ -4017,6 +4097,63 @@ function emitImmutableInvariantsAtOpenCheckpoint(
 }
 
 /**
+ * Specializes a per-class invariant function (`WasmFunction.isClassInvariant`)
+ * directly via Open ZIR (`lowerInvariantClauseToOpenIr` + `inlineVoidOpenBody`).
+ */
+export function specializeClassInvariantBody(
+  wasm: WasmModule,
+  func: WasmFunction,
+): IrBody {
+  let irBody = new IrBody();
+  let b = new IrBuilder(irBody);
+  let cx = new LoweringContext(b, wasm, func);
+  let ct = func.classType as ClassType;
+  let sig = func.signature;
+  let entry = b.newBlock();
+  let thisVal = b.blockParam(entry, sig.params[0]);
+  cx.thisValue = thisVal;
+  b.switchTo(entry);
+  cx.inInvariantCheck = true;
+  let invs = ct.canonical().invariants;
+  if (invs != null) {
+    let savedClass = func.classType;
+    let savedDeclaring = func.declaringType;
+    let savedModel = func.model;
+    let savedCache = func.codegenSubstCache;
+    let prog = wasm.program;
+    for (let info in invs) {
+      if (!cx.reachable) { break; }
+      if (!wasm.runsContractClause(info.clause)) { continue; }
+      let invUnit = if (prog != null) prog.unitFor(info.modelPath) else null;
+      let invModel = invUnit?.model ?? savedModel;
+      let invOpen = lowerInvariantClauseToOpenIr(
+        info.clause, ct.canonical(), invModel, false,
+      );
+      if (invOpen == null) {
+        throw new ZirUnsupported('open-specialize: class invariant lowering failed');
+      }
+      func.model = invModel;
+      func.codegenSubstCache = null;
+      inlineVoidOpenBody(invOpen, thisVal, b, cx, wasm, func);
+    }
+    func.classType = savedClass;
+    func.declaringType = savedDeclaring;
+    func.model = savedModel;
+    func.codegenSubstCache = savedCache;
+  }
+  cx.inInvariantCheck = false;
+  if (cx.reachable) {
+    b.retVoid();
+  }
+  runConcretize(wasm, func, irBody, wasm.openWorld);
+  if (wasm.openWorld == null) {
+    runBlockCleanup(irBody, new IrScratch());
+    runPromoteVars(irBody);
+  }
+  return irBody;
+}
+
+/**
  * Specializes a single-parameter void `OpenBody` (e.g. a single immutable class
  * invariant check) inline into `(b, cx)` at the current block, continuing at a
  * fresh exit block after `ret`.
@@ -4473,6 +4610,9 @@ function specializeBoundedInterfaceCall(
       b.emitVoid(IrOp.array_set, b.pushExtra(growable<i32>([recv, idx, val])), -1);
       return -1;
     }
+  }
+  if ((recvSubT is RecordType || recvSubT is TupleType) && ref.key == 'hashCode') {
+    return lowerValueHash(cx, recvSubT, recv);
   }
   if (!(recvSubT is ClassType)) {
     throw new ZirUnsupported(`open-specialize: bounded interface call '${ref.key}' on non-class`);

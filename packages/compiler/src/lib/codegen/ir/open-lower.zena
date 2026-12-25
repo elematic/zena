@@ -957,7 +957,7 @@ function unwrapAliasesPreservingInline(t: Type) {
 
 function isSupportedTupleElem(el: Type): boolean {
   let u = unwrapAliasesPreservingInline(el);
-  if (u is HoleType || u is VoidType || u is NullType ||
+  if (u is HoleType || u is VoidType || u is NeverType || u is NullType ||
       u is BoolLiteralType || u is NumLiteralType || u is StringLiteralType) {
     return true;
   }
@@ -1108,6 +1108,25 @@ function recordUnionHasDiscriminant(types: Array<Type>): boolean {
     if (allLit) {
       return true;
     }
+  }
+  return false;
+}
+
+function isBoxedTupleOrUnion(t: Type): boolean {
+  let c = canonicalType(t);
+  if (c is TupleType) {
+    return true;
+  }
+  if (c is UnionType) {
+    var hasTuple = false;
+    for (let m in c.types) {
+      if (canonicalType(m) is TupleType) {
+        hasTuple = true;
+      } else {
+        return false;
+      }
+    }
+    return hasTuple;
   }
   return false;
 }
@@ -1486,6 +1505,8 @@ final class OpenFunctionLowerer {
   var hasEnsures: boolean = false;
   var inEnsures: boolean = false;
   var ensuresResultVal: i32 = -1;
+  /** True when returning a record/tuple `if` or `match` directly from each arm. */
+  var returnTail: boolean = false;
 
   /** Interface clauses inherited from implemented interfaces (clause -> InterfaceType). */
   interfaceClauses = new HashMap<ContractClause, InterfaceType>();
@@ -2177,7 +2198,19 @@ final class OpenFunctionLowerer {
         true,
       );
     }
+    let canTailRet = (this.bodyNode is IfExpression || this.bodyNode is MatchExpression) &&
+        (this.returnSemType is RecordType || this.returnSemType is TupleType) &&
+        this.model.exitDropsOf(this.bodyNode) == null &&
+        this.finallyScopes.length == 0 &&
+        this.ensuresBlock < 0 &&
+        !this.isPresplitGen &&
+        !this.isPresplitAsync &&
+        !this.watchedFieldDirty;
+    if (canTailRet) {
+      this.returnTail = true;
+    }
     let res = this.#lowerBranchNode(this.bodyNode, if (isVoidRet) null else this.returnSemType);
+    this.returnTail = false;
     if (!(this.bodyNode is BlockStatement)) {
       this.#emitNodeExitDrops(this.bodyNode);
     }
@@ -3989,7 +4022,19 @@ final class OpenFunctionLowerer {
       }
       return;
     }
+    let canTailRet = (arg is IfExpression || arg is MatchExpression) &&
+        (this.returnSemType is RecordType || this.returnSemType is TupleType) &&
+        this.model.exitDropsOf(rs as Node) == null &&
+        this.finallyScopes.length == 0 &&
+        this.ensuresBlock < 0 &&
+        !this.isPresplitGen &&
+        !this.isPresplitAsync &&
+        !this.watchedFieldDirty;
+    if (canTailRet) {
+      this.returnTail = true;
+    }
     let v = this.#lowerExpr(arg, this.returnSemType);
+    this.returnTail = false;
     if (!this.reachable) {
       return;
     }
@@ -5314,6 +5359,22 @@ final class OpenFunctionLowerer {
           bt,
         );
       }
+      if (isBoxedTupleOrUnion(lt) && isBoxedTupleOrUnion(rt)) {
+        let lNodeT = canonicalType(this.#nodeType(be.left as Node));
+        let rNodeT = canonicalType(this.#nodeType(be.right as Node));
+        let boxedInline = boxedUnionToInlineUnion(lt) ?? boxedUnionToInlineUnion(rt) ??
+            boxedUnionToInlineUnion(lNodeT) ?? boxedUnionToInlineUnion(rNodeT);
+        if (boxedInline != null) {
+          let lInline = this.#coerceValue(left, boxedInline);
+          let rInline = this.#coerceValue(right, boxedInline);
+          let bt = new BooleanType();
+          let eqRef = this.b.addRef(new OpenRefInlineEq(boxedInline, op == '!='));
+          return this.#recordValType(
+            this.b.callFunc(eqRef, twoArgs(lInline, rInline), this.#openTypeOf(bt)),
+            bt,
+          );
+        }
+      }
       if (lt is TypeParameterType || rt is TypeParameterType ||
           lt is InlineParamType || rt is InlineParamType ||
           isWithDefaultType(lt) || isWithDefaultType(rt) ||
@@ -6136,7 +6197,7 @@ final class OpenFunctionLowerer {
     if (isSupportedScalar(targetT)) {
       return this.#emitScalarBinary(op, cur, rhs, targetT);
     }
-    let ov = this.model.getResolvedOverload(node);
+    let ov = this.model.getResolvedCompoundOperator(node) ?? this.model.getResolvedOverload(node);
     if (isStringClassType(targetT) && op == '+') {
       let strCt: ClassType | null = if (targetT is ClassType) targetT else null;
       let slotName = if (ov != null) op + getSignatureKey(ov) else op;
@@ -6450,6 +6511,14 @@ final class OpenFunctionLowerer {
     let val = this.#lowerExpr(asExpr.expression, litCtx);
     if (!this.reachable) {
       return -1;
+    }
+    if (this.model.getRecordAdaptation(asExpr as Expression) != null ||
+        this.model.getRecordUnionAdaptation(asExpr as Expression) != null ||
+        this.model.getTupleAdaptation(asExpr as Expression) != null) {
+      // `#lowerExpr` applies the recorded structural adaptation right after
+      // `#lowerAs` returns; leave `val` uncast so projection/tuple copy runs
+      // on the source shape instead of trapping in `ref.cast`.
+      return val;
     }
     let src = this.#exprSemType(asExpr.expression, val);
     if (src is TypeParameterType || src is InlineParamType ||
@@ -7513,7 +7582,19 @@ final class OpenFunctionLowerer {
     return this.#recordValType(this.b.callFunc(clRef, envArgs, this.#openTypeOf(fnType)), fnType);
   }
 
+  #hasExprAdaptations(expr: Expression): boolean {
+    return this.model.getInterfaceAdaptation(expr) != null ||
+        this.model.getRecordAdaptation(expr) != null ||
+        this.model.getRecordUnionAdaptation(expr) != null ||
+        this.model.getTupleAdaptation(expr) != null ||
+        this.model.getBooleanTupleAdaptation(expr) != null ||
+        this.model.getFunctionAdaptation(expr) != null ||
+        this.model.getBoxAdaptation(expr) != null;
+  }
+
   #lowerIfExpr(ife: IfExpression, expected: Type | null): i32 {
+    let wantTailRet = this.returnTail;
+    this.returnTail = false;
     let rawRes = this.#nodeType(ife as Node);
     let resT = if (expected != null && !isVoidOrNeverType(expected)) {
       canonicalType(expected)
@@ -7524,10 +7605,11 @@ final class OpenFunctionLowerer {
     if (!isVoid && !isSupportedValueType(resT)) {
       this.#bail('unsupported if-expr result type');
     }
+    let tailRet = wantTailRet && !isVoid && !this.#hasExprAdaptations(ife as Expression);
     let thenB = this.b.newBlock();
     let elseB = this.b.newBlock();
-    let mergeB = this.b.newBlock();
-    let mergeParam = if (!isVoid) {
+    let mergeB = if (tailRet) -1 else this.b.newBlock();
+    let mergeParam = if (!isVoid && !tailRet) {
       let p = this.b.blockParam(mergeB, this.#openTypeOf(resT));
       this.#recordValType(p, resT)
     } else {
@@ -7566,11 +7648,20 @@ final class OpenFunctionLowerer {
     if (ifLetPat != null && ifLetRawT != null && ifLetVal >= 0) {
       this.#emitPatternDrop(ifLetVal, ifLetRawT, ifLetPat, false);
     }
+    if (tailRet && ifLetPat == null && this.model.edgeDropsOf(ife as Node) == null &&
+        (ife.consequent is IfExpression || ife.consequent is MatchExpression)) {
+      this.returnTail = true;
+    }
     let thenVal = this.#lowerBranchWithPatternDrops(ifLetPat, ife.consequent, if (isVoid) null else resT);
+    this.returnTail = false;
     this.#emitEdgeDrops(ife as Node, true);
     let thenReaches = this.reachable;
     if (thenReaches) {
-      this.b.br(mergeB, if (isVoid) emptyArgs() else oneArg(this.#coerceValue(thenVal, resT)));
+      if (tailRet) {
+        this.#emitReturn(thenVal);
+      } else {
+        this.b.br(mergeB, if (isVoid) emptyArgs() else oneArg(this.#coerceValue(thenVal, resT)));
+      }
     }
 
     this.b.switchTo(elseB);
@@ -7581,16 +7672,29 @@ final class OpenFunctionLowerer {
     let alt = ife.alternate;
     var elseVal = -1;
     if (alt != null) {
+      if (tailRet && ifLetPat == null && this.model.edgeDropsOf(ife as Node) == null &&
+          (alt is IfExpression || alt is MatchExpression)) {
+        this.returnTail = true;
+      }
       elseVal = this.#lowerBranchWithPatternDrops(null, alt, if (isVoid) null else resT);
+      this.returnTail = false;
     } else if (!isVoid) {
       this.#bail('value if-expr without else');
     }
     this.#emitEdgeDrops(ife as Node, false);
     let elseReaches = this.reachable;
     if (elseReaches) {
-      this.b.br(mergeB, if (isVoid) emptyArgs() else oneArg(this.#coerceValue(elseVal, resT)));
+      if (tailRet) {
+        this.#emitReturn(elseVal);
+      } else {
+        this.b.br(mergeB, if (isVoid) emptyArgs() else oneArg(this.#coerceValue(elseVal, resT)));
+      }
     }
 
+    if (tailRet) {
+      this.reachable = false;
+      return -1;
+    }
     if (thenReaches || elseReaches) {
       this.b.switchTo(mergeB);
       this.reachable = true;
@@ -7603,6 +7707,8 @@ final class OpenFunctionLowerer {
   }
 
   #lowerMatch(me: MatchExpression, expected: Type | null): i32 {
+    let wantTailRet = this.returnTail;
+    this.returnTail = false;
     let rawDiscT = this.#nodeType(me.discriminant as Node);
     let discT = canonicalType(rawDiscT);
     if (!isSupportedValueType(discT)) {
@@ -7622,8 +7728,9 @@ final class OpenFunctionLowerer {
     if (!isVoid && !isSupportedValueType(resT)) {
       this.#bail('unsupported match result type');
     }
-    let mergeB = this.b.newBlock();
-    let mergeParam = if (!isVoid) {
+    let tailRet = wantTailRet && !isVoid && !this.#hasExprAdaptations(me as Expression);
+    let mergeB = if (tailRet) -1 else this.b.newBlock();
+    let mergeParam = if (!isVoid && !tailRet) {
       let p = this.b.blockParam(mergeB, this.#openTypeOf(resT));
       this.#recordValType(p, resT)
     } else {
@@ -7633,7 +7740,7 @@ final class OpenFunctionLowerer {
     var hadPrevUnwrap = false;
     var prevUnwrap = -1;
     var installedUnwrap = false;
-    if (unionHasInterface(discT)) {
+    if (nullableInner(discT) == null && unionHasInterface(discT)) {
       let classTargets = new Array<ClassType>();
       for (let mc in me.cases) {
         this.#collectPatternClassTargets(mc.pattern, classTargets);
@@ -7670,11 +7777,20 @@ final class OpenFunctionLowerer {
         }
         if (this.reachable) {
           this.#emitPatternDrop(discVal, rawDiscT, mc.pattern, false);
+          if (tailRet && this.model.edgeDropsOf(me as Node) == null &&
+              (mc.body is IfExpression || mc.body is MatchExpression)) {
+            this.returnTail = true;
+          }
           let armVal = this.#lowerBranchWithPatternDrops(mc.pattern, mc.body, if (isVoid) null else resT);
+          this.returnTail = false;
           this.#emitMatchArmDrops(me, caseIdx);
           if (this.reachable) {
-            anyReaches = true;
-            this.b.br(mergeB, if (isVoid) emptyArgs() else oneArg(this.#coerceValue(armVal, resT)));
+            if (tailRet) {
+              this.#emitReturn(armVal);
+            } else {
+              anyReaches = true;
+              this.b.br(mergeB, if (isVoid) emptyArgs() else oneArg(this.#coerceValue(armVal, resT)));
+            }
           }
         }
       }
@@ -7691,6 +7807,10 @@ final class OpenFunctionLowerer {
     if (this.reachable) {
       this.b.unreachable();
       this.reachable = false;
+    }
+    if (tailRet) {
+      this.reachable = false;
+      return -1;
     }
     if (anyReaches) {
       this.b.switchTo(mergeB);

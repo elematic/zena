@@ -24,10 +24,8 @@ import {
   refinementConditions, typesEqual,
 } from '../../types.zena';
 import {
-  TemplateAbandon, TemplateFamilies, TemplateRecorder, internedCopy, memberProvidedIn, vtableSlotIn,
-  accessorOverriddenIn,
-} from './template.zena';
-import { nowMs } from '../../time.zena';
+  accessorOverriddenIn, memberProvidedIn, vtableSlotIn,
+} from './lowering-context.zena';
 import {
   RecordAdaptation, RecordUnionAdaptation, BooleanTupleAdaptation, FunctionAdaptation, SemanticModel,
   memberKeyOf, accessKeyOf,
@@ -541,67 +539,6 @@ function ctorPhaseOf(func: WasmFunction): i32 {
     return 2;
   }
   return 0;
-}
-
-/**
- * `func`'s body, lowered directly or made from its family's template
- * (template.zena). A family's first two members lower in template mode
- * and teach the family its template; every later member is specialized
- * from it, or lowered directly when specialization declines.
- */
-export function lowerWithTemplates(wasm: WasmModule, families: TemplateFamilies,
-    func: WasmFunction): IrBody {
-  let plan = families.plan(func);
-  if (plan == 2) {
-    let t0 = nowMs();
-    let made = families.specialize(func);
-    families.specializeMs += nowMs() - t0;
-    if (made != null) {
-      if (families.checkMode) {
-        families.compare(func, made, lowerFunction(wasm, func));
-      }
-      return made;
-    }
-    return lowerFunction(wasm, func);
-  }
-  if (plan == 0) {
-    return lowerFunction(wasm, func);
-  }
-  let t0 = nowMs();
-  let recorder = new TemplateRecorder();
-  let lowerer = new FunctionLowerer(wasm, func);
-  // A constructor phase lowers as its phase, as in lowerFunction.
-  lowerer.ctorPhase = ctorPhaseOf(func);
-  lowerer.b.recorder = recorder;
-  var abandoned: String | null = null;
-  // (A catch arm yields null rather than rethrowing directly — see
-  // lowerFunction.)
-  let raw = try {
-    lowerer.lower()
-  } catch (e) {
-    if (e is TemplateAbandon) {
-      abandoned = e.reason;
-      null
-    } else if (e is ZirUnsupported) {
-      // Lowering it directly reports the failure the usual way.
-      abandoned = 'unsupported';
-      null
-    } else {
-      throw e
-    }
-  };
-  if (raw == null) {
-    families.stop(func, abandoned as String);
-    families.abandonedMs += nowMs() - t0;
-    return lowerFunction(wasm, func);
-  }
-  let body = internedCopy(raw);
-  families.observe(func, raw, recorder.guards);
-  families.representativeMs += nowMs() - t0;
-  if (families.checkMode) {
-    families.compare(func, body, lowerFunction(wasm, func));
-  }
-  return body;
 }
 
 /** Entry block with one param per signature slot; leaves it current. */
@@ -7811,12 +7748,6 @@ export final class FunctionLowerer {
   }
 
   #lowerExpressionDispatch(expr: Expression): i32 {
-    if (this.b.recorder != null) {
-      let reason = this.#typeArgumentDependence(expr, false);
-      if (reason != null) {
-        throw new TemplateAbandon(reason);
-      }
-    }
     if (this.#cx().atStandIns) {
       let reason = this.#typeArgumentDependence(expr, true);
       if (reason != null) {
@@ -9308,11 +9239,6 @@ export final class FunctionLowerer {
             // where it stands for the function's id
             // (checker/function-id.zena): the number reachability gave
             // the function, as `functionId(f)` lowers to.
-            if (this.b.recorder != null) {
-              // A number belongs to the program, not to the family a
-              // template is learned from.
-              throw new TemplateAbandon('function id');
-            }
             let number = this.wasm.functionNumberOf(wrapper);
             if (number < 0) {
               this.#bail('function id of a function without a number: ' + ident.name);
@@ -11672,9 +11598,6 @@ export final class FunctionLowerer {
         explosion.forwarder === method &&
         (this.#passesUnpackedArg(call.args, explosion) ||
          this.#wantsResultFields(call, explosion))) {
-      if (!isDirectOnly && this.b.recorder != null) {
-        throw new TemplateAbandon('exploded method');
-      }
       if (isDirectOnly || !memberProvidedIn(this.wasm, classInfo, slotName)) {
         let core = explosion.core;
         let coreArgs = growable<i32>([
