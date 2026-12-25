@@ -36,6 +36,91 @@ export function runPromoteVars(body: IrBody, scratch: IrScratch | null = null): 
     return 0;
   }
 
+  // Fast path for single-block bodies: no CFG, liveness, or dominance frontiers needed.
+  if (numBlocks == 1) {
+    let hasUse = new FixedArray<boolean>(numVars, false);
+    let hasDef = new FixedArray<boolean>(numVars, false);
+    let liveInEntry = new FixedArray<boolean>(numVars, false);
+    let insts = body.blocks[0].insts;
+    for (let inst in insts) {
+      let op = body.op(inst);
+      if (op == IrOp.var_get) {
+        let v = body.b[inst];
+        if (v >= 0 && v < numVars) {
+          hasUse[v] = true;
+          if (!hasDef[v]) { liveInEntry[v] = true; }
+        }
+      } else if (op == IrOp.var_set) {
+        let v = body.b[inst];
+        if (v >= 0 && v < numVars) { hasDef[v] = true; }
+      }
+    }
+    let promote = new FixedArray<boolean>(numVars, false);
+    var promotedCount = 0;
+    var unusedCount = 0;
+    for (var v = 0; v < numVars; v += 1) {
+      if (!hasUse[v] && !hasDef[v]) {
+        unusedCount += 1;
+        continue;
+      }
+      if (!liveInEntry[v]) {
+        promote[v] = true;
+        promotedCount += 1;
+      }
+    }
+    if (promotedCount == 0 && unusedCount == 0) {
+      return 0;
+    }
+    if (promotedCount > 0) {
+      let total = body.instCount();
+      let curVal = new FixedArray<i32>(numVars, -1);
+      let repl = new FixedArray<i32>(total, -1);
+      var hasRepl = false;
+      let resolve = (id: i32) => {
+        var cur = id;
+        while (cur >= 0 && cur < total && repl[cur] >= 0 && repl[cur] != cur) {
+          cur = repl[cur];
+        }
+        return cur;
+      };
+      let sourcesForNames = body.sources;
+      for (let inst in insts) {
+        let op = body.op(inst);
+        if (op == IrOp.var_get) {
+          let v = body.b[inst];
+          if (v >= 0 && v < numVars && promote[v]) {
+            repl[inst] = curVal[v];
+            hasRepl = true;
+            body.opcode[inst] = IrOp.nop as i32;
+            body.typeId[inst] = -1;
+            body.a[inst] = -1;
+            body.b[inst] = -1;
+          }
+        } else if (op == IrOp.var_set) {
+          let v = body.b[inst];
+          if (v >= 0 && v < numVars && promote[v]) {
+            let rhs = resolve(body.a[inst]);
+            curVal[v] = rhs;
+            if (sourcesForNames != null && rhs >= 0) {
+              if (let (true, sym) = sourcesForNames.variables.get(v)) {
+                sourcesForNames.name(rhs, sym);
+              }
+            }
+            body.opcode[inst] = IrOp.nop as i32;
+            body.typeId[inst] = -1;
+            body.a[inst] = -1;
+            body.b[inst] = -1;
+          }
+        }
+      }
+      if (hasRepl) {
+        rewritePromotedUses(body, resolve);
+      }
+    }
+    compactVarTypes(body, numVars, promote, hasUse, hasDef);
+    return promotedCount;
+  }
+
   let cfg = new IrCfg(body, scratch);
 
   // Identify `try_br` regions and their targets so exception-visible mutable
@@ -123,75 +208,139 @@ export function runPromoteVars(body: IrBody, scratch: IrScratch | null = null): 
 
   // Upward-exposed uses (`useBeforeDef[b]`) and block kills (`defInBlock[b]`)
   // for backward liveness so we only insert pruned SSA block parameters.
-  let useBeforeDef = new Array<HashSet<i32>>(numBlocks);
-  let defInBlock = new Array<HashSet<i32>>(numBlocks);
-  for (var b = 0; b < numBlocks; b += 1) {
-    useBeforeDef.push(new HashSet<i32>());
-    defInBlock.push(new HashSet<i32>());
+  // Use 64-bit bitmasks when `numVars <= 64` to avoid per-block HashSet churn.
+  let useBits = numVars <= 64;
+  let allOnes: i64 = -1;
+  let ubdBits = if (useBits) new FixedArray<i64>(numBlocks, 0 as i64) else new FixedArray<i64>(0, 0 as i64);
+  let dibBits = if (useBits) new FixedArray<i64>(numBlocks, 0 as i64) else new FixedArray<i64>(0, 0 as i64);
+  let liveInBits = if (useBits) new FixedArray<i64>(numBlocks, 0 as i64) else new FixedArray<i64>(0, 0 as i64);
+  let useBeforeDef = new Array<HashSet<i32>>(if (useBits) 0 else numBlocks);
+  let defInBlock = new Array<HashSet<i32>>(if (useBits) 0 else numBlocks);
+  let liveIn = new Array<HashSet<i32>>(if (useBits) 0 else numBlocks);
+  if (!useBits) {
+    for (var b = 0; b < numBlocks; b += 1) {
+      useBeforeDef.push(new HashSet<i32>());
+      defInBlock.push(new HashSet<i32>());
+    }
   }
 
-  for (let b in cfg.rpo) {
-    let ubd = useBeforeDef[b];
-    let dib = defInBlock[b];
-    for (let inst in body.blocks[b].insts) {
-      let op = body.op(inst);
-      if (op == IrOp.var_get) {
-        let v = body.b[inst];
-        if (v >= 0 && v < numVars) {
-          hasUse[v] = true;
-          if (!dib.has(v)) {
-            ubd.add(v);
+  if (useBits) {
+    for (let b in cfg.rpo) {
+      var ubd: i64 = 0;
+      var dib: i64 = 0;
+      for (let inst in body.blocks[b].insts) {
+        let op = body.op(inst);
+        if (op == IrOp.var_get) {
+          let v = body.b[inst];
+          if (v >= 0 && v < numVars) {
+            hasUse[v] = true;
+            let bit = (1 as i64) << (v as i64);
+            if ((dib & bit) == (0 as i64)) {
+              ubd = ubd | bit;
+            }
           }
-        }
-      } else if (op == IrOp.var_set) {
-        let v = body.b[inst];
-        if (v >= 0 && v < numVars) {
-          hasDef[v] = true;
-          if (!dib.has(v)) {
-            dib.add(v);
-            defBlocks[v].push(b);
+        } else if (op == IrOp.var_set) {
+          let v = body.b[inst];
+          if (v >= 0 && v < numVars) {
+            hasDef[v] = true;
+            let bit = (1 as i64) << (v as i64);
+            if ((dib & bit) == (0 as i64)) {
+              dib = dib | bit;
+              defBlocks[v].push(b);
+            }
           }
         }
       }
+      ubdBits[b] = ubd;
+      dibBits[b] = dib;
+      liveInBits[b] = ubd;
     }
-  }
-
-  // Backward liveness over reachable blocks.
-  let liveIn = new Array<HashSet<i32>>(numBlocks);
-  for (var b = 0; b < numBlocks; b += 1) {
-    let s = new HashSet<i32>();
-    for (let v in useBeforeDef[b]) {
-      s.add(v);
+    var changed = true;
+    while (changed) {
+      changed = false;
+      var ri = cfg.rpo.length - 1;
+      while (ri >= 0) {
+        let b = cfg.rpo[ri];
+        let old = liveInBits[b];
+        var next = old;
+        let notDib = dibBits[b] ^ allOnes;
+        for (var sk = 0; sk < cfg.succCount(b); sk += 1) {
+          next = next | (liveInBits[cfg.succ(b, sk)] & notDib);
+        }
+        if (next != old) {
+          liveInBits[b] = next;
+          changed = true;
+        }
+        ri -= 1;
+      }
     }
-    liveIn.push(s);
-  }
-  var changed = true;
-  while (changed) {
-    changed = false;
-    var ri = cfg.rpo.length - 1;
-    while (ri >= 0) {
-      let b = cfg.rpo[ri];
-      let li = liveIn[b];
+  } else {
+    for (let b in cfg.rpo) {
+      let ubd = useBeforeDef[b];
       let dib = defInBlock[b];
-      for (var sk = 0; sk < cfg.succCount(b); sk += 1) {
-        let succ = cfg.succ(b, sk);
-        for (let v in liveIn[succ]) {
-          if (!dib.has(v) && !li.has(v)) {
-            li.add(v);
-            changed = true;
+      for (let inst in body.blocks[b].insts) {
+        let op = body.op(inst);
+        if (op == IrOp.var_get) {
+          let v = body.b[inst];
+          if (v >= 0 && v < numVars) {
+            hasUse[v] = true;
+            if (!dib.has(v)) {
+              ubd.add(v);
+            }
+          }
+        } else if (op == IrOp.var_set) {
+          let v = body.b[inst];
+          if (v >= 0 && v < numVars) {
+            hasDef[v] = true;
+            if (!dib.has(v)) {
+              dib.add(v);
+              defBlocks[v].push(b);
+            }
           }
         }
       }
-      ri -= 1;
+    }
+    for (var b = 0; b < numBlocks; b += 1) {
+      let s = new HashSet<i32>();
+      for (let v in useBeforeDef[b]) {
+        s.add(v);
+      }
+      liveIn.push(s);
+    }
+    var changed = true;
+    while (changed) {
+      changed = false;
+      var ri = cfg.rpo.length - 1;
+      while (ri >= 0) {
+        let b = cfg.rpo[ri];
+        let li = liveIn[b];
+        let dib = defInBlock[b];
+        for (var sk = 0; sk < cfg.succCount(b); sk += 1) {
+          let succ = cfg.succ(b, sk);
+          for (let v in liveIn[succ]) {
+            if (!dib.has(v) && !li.has(v)) {
+              li.add(v);
+              changed = true;
+            }
+          }
+        }
+        ri -= 1;
+      }
     }
   }
+
+  let isLiveIn = (b: i32, v: i32) => {
+    if (useBits) {
+      return (liveInBits[b] & ((1 as i64) << (v as i64))) != (0 as i64);
+    }
+    return liveIn[b].has(v);
+  };
 
   // Compute dominance frontiers from `cfg.idom` (Cooper–Harvey–Kennedy).
   let df = new Array<GrowableArray<i32>>(numBlocks);
-  let dfSeen = new Array<HashSet<i32>>(numBlocks);
+  let dfMark = new FixedArray<i32>(numBlocks, -1);
   for (var b = 0; b < numBlocks; b += 1) {
     df.push(new Array<i32>());
-    dfSeen.push(new HashSet<i32>());
   }
   for (let b in cfg.rpo) {
     if (cfg.predCount(b) < 2) { continue; }
@@ -200,8 +349,8 @@ export function runPromoteVars(body: IrBody, scratch: IrScratch | null = null): 
       var runner = cfg.pred(b, pk);
       if (!cfg.isReachable(runner)) { continue; }
       while (runner != idomB && runner >= 0) {
-        if (!dfSeen[runner].has(b)) {
-          dfSeen[runner].add(b);
+        if (dfMark[runner] != b) {
+          dfMark[runner] = b;
           df[runner].push(b);
         }
         if (runner == cfg.idom[runner]) { break; }
@@ -218,10 +367,14 @@ export function runPromoteVars(body: IrBody, scratch: IrScratch | null = null): 
   }
 
   var promotedCount = 0;
+  var unusedCount = 0;
   for (var v = 0; v < numVars; v += 1) {
+    if (!hasUse[v] && !hasDef[v]) {
+      unusedCount += 1;
+      continue;
+    }
     if (unsafeVar[v]) { continue; }
-    if (!hasUse[v] && !hasDef[v]) { continue; }
-    if (liveIn[0].has(v)) { continue; }
+    if (isLiveIn(0, v)) { continue; }
 
     // Iterated dominance frontier restricted to blocks where `v` is live-in.
     let phiBlocks = new Array<i32>();
@@ -240,7 +393,7 @@ export function runPromoteVars(body: IrBody, scratch: IrScratch | null = null): 
       let x = work[wi];
       wi += 1;
       for (let y in df[x]) {
-        if (!hasPhi[y] && liveIn[y].has(v)) {
+        if (!hasPhi[y] && isLiveIn(y, v)) {
           if (isTryTarget[y]) {
             ok = false;
             break;
@@ -265,6 +418,9 @@ export function runPromoteVars(body: IrBody, scratch: IrScratch | null = null): 
   }
 
   if (promotedCount == 0) {
+    if (unusedCount > 0) {
+      compactVarTypes(body, numVars, promote, hasUse, hasDef);
+    }
     return 0;
   }
 
@@ -296,13 +452,14 @@ export function runPromoteVars(body: IrBody, scratch: IrScratch | null = null): 
   }
 
   // Dominator-tree DFS renaming pass.
+  let totalInsts = body.instCount();
   let curVal = new FixedArray<i32>(numVars, -1);
-  let repl = new HashMap<i32, i32>();
+  let repl = new FixedArray<i32>(totalInsts, -1);
+  var hasRepl = false;
   let resolve = (id: i32) => {
     var cur = id;
-    while (let (true, next) = repl.get(cur)) {
-      if (next == cur) { break; }
-      cur = next;
+    while (cur >= 0 && cur < totalInsts && repl[cur] >= 0 && repl[cur] != cur) {
+      cur = repl[cur];
     }
     return cur;
   };
@@ -340,6 +497,7 @@ export function runPromoteVars(body: IrBody, scratch: IrScratch | null = null): 
           let v = body.b[inst];
           if (v >= 0 && v < numVars && promote[v]) {
             repl[inst] = curVal[v];
+            hasRepl = true;
             body.opcode[inst] = IrOp.nop as i32;
             body.typeId[inst] = -1;
             body.a[inst] = -1;
@@ -407,65 +565,83 @@ export function runPromoteVars(body: IrBody, scratch: IrScratch | null = null): 
   }
 
   // Rewrite all value uses (and source metadata references) to promoted SSA definitions.
-  if (repl.size > 0) {
-    let total = body.instCount();
-    for (var i = 0; i < total; i += 1) {
-      if (body.op(i) != IrOp.nop) {
-        body.rewriteValueOperands(i, resolve);
+  if (hasRepl) {
+    rewritePromotedUses(body, resolve);
+  }
+
+  compactVarTypes(body, numVars, promote, hasUse, hasDef);
+  return promotedCount;
+}
+
+function rewritePromotedUses(body: IrBody, resolve: (id: i32) => i32): void {
+  let total = body.instCount();
+  for (var i = 0; i < total; i += 1) {
+    if (body.op(i) != IrOp.nop) {
+      body.rewriteValueOperands(i, resolve);
+    }
+  }
+  let sourcesForNames = body.sources;
+  if (sourcesForNames != null) {
+    for (let rec in sourcesForNames.clauses) {
+      if (rec.condition >= 0) {
+        rec.condition = resolve(rec.condition);
       }
     }
-    if (sourcesForNames != null) {
-      for (let rec in sourcesForNames.clauses) {
-        if (rec.condition >= 0) {
-          rec.condition = resolve(rec.condition);
-        }
+    for (let old in sourcesForNames.olds) {
+      if (old.value >= 0) {
+        old.value = resolve(old.value);
       }
-      for (let old in sourcesForNames.olds) {
-        if (old.value >= 0) {
-          old.value = resolve(old.value);
-        }
+    }
+    for (let m in sourcesForNames.members) {
+      if (m.receiver >= 0) { m.receiver = resolve(m.receiver); }
+      if (m.value >= 0) { m.value = resolve(m.value); }
+      if (m.result >= 0) { m.result = resolve(m.result); }
+    }
+    for (let c in sourcesForNames.calls) {
+      for (var ai = 0; ai < c.args.length; ai += 1) {
+        c.args[ai] = resolve(c.args[ai]);
       }
-      for (let m in sourcesForNames.members) {
-        if (m.receiver >= 0) { m.receiver = resolve(m.receiver); }
-        if (m.value >= 0) { m.value = resolve(m.value); }
-        if (m.result >= 0) { m.result = resolve(m.result); }
+      for (var ri = 0; ri < c.results.length; ri += 1) {
+        c.results[ri] = resolve(c.results[ri]);
       }
-      for (let c in sourcesForNames.calls) {
-        for (var ai = 0; ai < c.args.length; ai += 1) {
-          c.args[ai] = resolve(c.args[ai]);
-        }
-        for (var ri = 0; ri < c.results.length; ri += 1) {
-          c.results[ri] = resolve(c.results[ri]);
-        }
+    }
+    for (let eq in sourcesForNames.equalities) {
+      if (eq.left >= 0) { eq.left = resolve(eq.left); }
+      if (eq.right >= 0) { eq.right = resolve(eq.right); }
+      if (eq.result >= 0) { eq.result = resolve(eq.result); }
+    }
+    for (let tt in sourcesForNames.typeTests) {
+      if (tt.value >= 0) { tt.value = resolve(tt.value); }
+      if (tt.result >= 0) { tt.result = resolve(tt.result); }
+    }
+    for (let rr in sourcesForNames.recordReads) {
+      if (rr.record >= 0) { rr.record = resolve(rr.record); }
+      if (rr.result >= 0) { rr.result = resolve(rr.result); }
+    }
+    for (let ic in sourcesForNames.interfaceCalls) {
+      if (ic.receiver >= 0) { ic.receiver = resolve(ic.receiver); }
+      for (var ai = 0; ai < ic.args.length; ai += 1) {
+        ic.args[ai] = resolve(ic.args[ai]);
       }
-      for (let eq in sourcesForNames.equalities) {
-        if (eq.left >= 0) { eq.left = resolve(eq.left); }
-        if (eq.right >= 0) { eq.right = resolve(eq.right); }
-        if (eq.result >= 0) { eq.result = resolve(eq.result); }
-      }
-      for (let tt in sourcesForNames.typeTests) {
-        if (tt.value >= 0) { tt.value = resolve(tt.value); }
-        if (tt.result >= 0) { tt.result = resolve(tt.result); }
-      }
-      for (let rr in sourcesForNames.recordReads) {
-        if (rr.record >= 0) { rr.record = resolve(rr.record); }
-        if (rr.result >= 0) { rr.result = resolve(rr.result); }
-      }
-      for (let ic in sourcesForNames.interfaceCalls) {
-        if (ic.receiver >= 0) { ic.receiver = resolve(ic.receiver); }
-        for (var ai = 0; ai < ic.args.length; ai += 1) {
-          ic.args[ai] = resolve(ic.args[ai]);
-        }
-        for (var ri = 0; ri < ic.results.length; ri += 1) {
-          ic.results[ri] = resolve(ic.results[ri]);
-        }
+      for (var ri = 0; ri < ic.results.length; ri += 1) {
+        ic.results[ri] = resolve(ic.results[ri]);
       }
     }
   }
+}
 
-  // Compact `body.varTypes` to drop promoted variables so `emit.zena` does not
-  // declare dead Wasm locals for them, remapping surviving `var_get`/`var_set`
-  // indices (and `sources.variables` when present).
+/**
+ * Compacts `body.varTypes` to drop promoted and unused variables so `emit.zena`
+ * does not declare dead Wasm locals for them, remapping surviving
+ * `var_get`/`var_set` indices (and `sources.variables` when present).
+ */
+function compactVarTypes(
+  body: IrBody,
+  numVars: i32,
+  promote: FixedArray<boolean>,
+  hasUse: FixedArray<boolean>,
+  hasDef: FixedArray<boolean>,
+): void {
   let varRemap = new FixedArray<i32>(numVars, -1);
   let keptTypes = new Array<ValType>();
   for (var v = 0; v < numVars; v += 1) {
@@ -503,6 +679,4 @@ export function runPromoteVars(body: IrBody, scratch: IrScratch | null = null): 
       sources.variables[newV] = sym;
     }
   }
-
-  return promotedCount;
 }

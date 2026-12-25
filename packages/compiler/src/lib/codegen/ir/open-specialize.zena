@@ -119,7 +119,9 @@ import {
   OpenRefTaggedTemplateTsa, OpenRefTemplateCheck, OpenRefTemplateLit,
   OpenRefTupleAdapt, OpenRefTupleGet, OpenRefTupleNew, OpenRefType,
   OpenRefTypeTest, OpenRefUiTemplateGlobal, OpenRefUnionCall, OpenRefUnwrapUnionPair, OpenSemantic,
-  OpenShieldScope, OpenTagKind, OpenType, OpenVoid, verifyOpenIr,
+  OpenShieldScope, OpenTagKind, OpenTryGuard, OpenTryGuardDebugClauses,
+  OpenTryGuardGeneratorDisposal, OpenTryGuardScopeCancellation,
+  OpenTryGuardSpecClauses, OpenTryGuardTypeDrop, OpenType, OpenVoid, verifyOpenIr,
 } from './open-ir.zena';
 import {
   specializeBoolTupleAdapt, specializeBoxAdapt, specializeFuncAdapt,
@@ -256,6 +258,8 @@ export function specializeOpenBody(
   wasm: WasmModule,
   func: WasmFunction,
   presplit: OpenPresplitContext | null = null,
+  scratch: IrScratch | null = null,
+  skipCleanup: boolean = false,
 ): IrBody {
   let irBody = new IrBody();
   let openSources = openBody.sources;
@@ -328,8 +332,8 @@ export function specializeOpenBody(
   // Compute reachable blocks in RPO order from entry block 0, bypassing skipped clauses.
   // Clause-only stubs have an unreachable return block carrying `ensures` checks.
   let hasExceptionMachinery = wasm.exceptionTag != null && wasm.exceptionPayload != null;
-  let rpo = computeRpo(openBody, skipBlock, wasm.cancellationTag != null, hasExceptionMachinery, func.isClauseOnly);
-  let fusedBlocks = computeFusedBlocks(openBody, rpo, skipBlock, wasm.cancellationTag != null, hasExceptionMachinery);
+  let rpo = computeRpo(openBody, skipBlock, wasm.cancellationTag != null, hasExceptionMachinery, wasm, func, func.isClauseOnly);
+  let fusedBlocks = computeFusedBlocks(openBody, rpo, skipBlock, wasm.cancellationTag != null, hasExceptionMachinery, wasm, func);
   let blockMap = new HashMap<i32, i32>();
   let valMap = new HashMap<i32, i32>();
   let multiValMap = new HashMap<i32, GrowableArray<i32>>();
@@ -437,9 +441,13 @@ export function specializeOpenBody(
   var openHasTryBr = false;
   for (let obi in rpo) {
     let ob = openBody.blocks[obi];
-    if (ob.insts.length > 0 && openBody.op(ob.insts[ob.insts.length - 1]) == IrOp.try_br) {
-      openHasTryBr = true;
-      break;
+    if (ob.insts.length > 0) {
+      let term = ob.insts[ob.insts.length - 1];
+      if (openBody.op(term) == IrOp.try_br &&
+          !shouldSkipOpenTryHandler(openBody, term, wasm.cancellationTag != null, hasExceptionMachinery, wasm, func)) {
+        openHasTryBr = true;
+        break;
+      }
     }
   }
   let varMap = new HashMap<i32, i32>();
@@ -530,6 +538,12 @@ export function specializeOpenBody(
         }
         valMap[entryExplodedOpenIds[ei]] = rec;
       }
+    }
+    if (isDeadFinallyEpilogue(openBody, obi, wasm, func)) {
+      b.sourceNode = null;
+      b.unreachable();
+      cx.reachable = false;
+      continue;
     }
     let ob = openBody.blocks[obi];
     for (let oi in ob.insts) {
@@ -659,12 +673,12 @@ export function specializeOpenBody(
 
   // Strip non-runtime or proved clauses when not keeping all clauses for verification.
   if (irSources != null && irSources.clauses.length > 0 && !wasm.lowersEveryClause) {
-    let scratch = new IrScratch();
+    let sc = scratch ?? new IrScratch();
     let stripped = stripClauses(
-      irBody, wasm.debugContracts, wasm.provedClauses, wasm.provedCasts, scratch,
+      irBody, wasm.debugContracts, wasm.provedClauses, wasm.provedCasts, sc,
     );
     if (stripped > 0) {
-      runBlockCleanup(irBody, scratch);
+      runBlockCleanup(irBody, sc);
     }
   }
   if (wasm.loweredBodySink == null && !wasm.keepSourcesAfterSink) {
@@ -677,7 +691,7 @@ export function specializeOpenBody(
   if (presplit == null) {
     // Promote local `var`s to SSA block parameters before handing to the
     // verifier so loops, induction counters, and `ValueAnalysis` see clean SSA.
-    runPromoteVars(irBody);
+    runPromoteVars(irBody, scratch);
   }
   if (sink != null) {
     let sources = irBody.sources ?? new IrSources();
@@ -709,7 +723,7 @@ export function specializeOpenBody(
         for (let ic in sources.interfaceCalls) { clonedSources.interfaceCalls.push(ic); }
         forSink.sources = clonedSources;
       }
-      runPromoteVars(forSink);
+      runPromoteVars(forSink, scratch);
       let fs = forSink.sources;
       if (fs != null) {
         fs.coverInstructions(forSink.instCount());
@@ -717,13 +731,14 @@ export function specializeOpenBody(
     }
     sink.receive(func, forSink);
   }
-  if (wasm.openWorld == null && presplit == null && sink == null && !wasm.lowersEveryClause) {
+  if (!skipCleanup && wasm.openWorld == null && presplit == null && sink == null && !wasm.lowersEveryClause) {
     // `concretize.zena` can leave unreachable empty merge blocks when expanding
     // statically impossible interface casts (`typeTestPack`); prune them so the
     // returned body passes `verifyIr` at `-O0` as well as `-O2`. Skip for
-    // presplit `gen`/`async` bodies whose await maps are keyed by instruction id
-    // and for verification bodies whose clause spans must stay intact.
-    runBlockCleanup(irBody, new IrScratch());
+    // presplit `gen`/`async` bodies whose await maps are keyed by instruction id,
+    // for verification bodies whose clause spans must stay intact, and when the
+    // caller runs `runPerFunctionCleanup` immediately afterward.
+    runBlockCleanup(irBody, scratch ?? new IrScratch());
   }
   return irBody;
 }
@@ -819,11 +834,69 @@ function resolveTarget(bi: i32, skipBlock: HashMap<i32, i32>): i32 {
   return cur;
 }
 
+function isOpenTryGuardActive(
+  guard: OpenTryGuard | null,
+  wasm: WasmModule,
+  func: WasmFunction,
+): boolean {
+  if (guard == null) { return true; }
+  if (guard is OpenTryGuardGeneratorDisposal) {
+    return wasm.generatorDisposalActive && wasm.generatorFrameSuper != null;
+  }
+  if (guard is OpenTryGuardScopeCancellation) {
+    return wasm.scopeCancellationActive;
+  }
+  if (guard is OpenTryGuardTypeDrop) {
+    return holdsOwner(subType(wasm, func, guard.type));
+  }
+  if (guard is OpenTryGuardSpecClauses) {
+    return wasm.lowersEveryClause;
+  }
+  if (guard is OpenTryGuardDebugClauses) {
+    return wasm.lowersEveryClause || wasm.debugContracts;
+  }
+  return true;
+}
+
+function shouldSkipOpenTryHandler(
+  body: OpenBody,
+  term: i32,
+  hasCancelTag: boolean,
+  hasExceptionTag: boolean,
+  wasm: WasmModule,
+  func: WasmFunction,
+): boolean {
+  if (body.op(term) != IrOp.try_br) { return false; }
+  let ref = body.refTable[body.a[term]];
+  if (ref is OpenRefTag) {
+    if (!hasCancelTag && ref.kind == OpenTagKind.Cancellation) { return true; }
+    if (!hasExceptionTag && ref.kind == OpenTagKind.Exception) { return true; }
+  }
+  if (let (true, guard) = body.tryGuards.get(term)) {
+    return !isOpenTryGuardActive(guard, wasm, func);
+  }
+  return false;
+}
+
+function isDeadFinallyEpilogue(
+  body: OpenBody,
+  obi: i32,
+  wasm: WasmModule,
+  func: WasmFunction,
+): boolean {
+  if (let (true, guard) = body.finallyEpilogueGuards.get(obi)) {
+    return !isOpenTryGuardActive(guard, wasm, func);
+  }
+  return false;
+}
+
 function computeRpo(
   body: OpenBody,
   skipBlock: HashMap<i32, i32>,
   hasCancelTag: boolean,
   hasExceptionTag: boolean,
+  wasm: WasmModule,
+  func: WasmFunction,
   includeUnreachable: boolean = false,
 ): GrowableArray<i32> {
   let visited = new FixedArray<boolean>(body.blocks.length, false);
@@ -834,19 +907,20 @@ function computeRpo(
       return;
     }
     visited[target] = true;
-    let blk = body.blocks[target];
-    if (blk.insts.length > 0) {
-      let term = blk.insts[blk.insts.length - 1];
-      let succs = body.successors(term);
-      let skipHandlerEdge = body.op(term) == IrOp.try_br &&
-          body.refTable[body.a[term]] is OpenRefTag &&
-          ((!hasCancelTag && (body.refTable[body.a[term]] as OpenRefTag).kind == OpenTagKind.Cancellation) ||
-           (!hasExceptionTag && (body.refTable[body.a[term]] as OpenRefTag).kind == OpenTagKind.Exception));
-      // Visit in reverse so post-order reversal places the primary branch first.
-      var i = if (skipHandlerEdge && succs.length > 1) 0 else succs.length - 1;
-      while (i >= 0) {
-        dfs(succs[i].target);
-        i -= 1;
+    if (!isDeadFinallyEpilogue(body, target, wasm, func)) {
+      let blk = body.blocks[target];
+      if (blk.insts.length > 0) {
+        let term = blk.insts[blk.insts.length - 1];
+        let succs = body.successors(term);
+        let skipHandlerEdge = shouldSkipOpenTryHandler(
+          body, term, hasCancelTag, hasExceptionTag, wasm, func,
+        );
+        // Visit in reverse so post-order reversal places the primary branch first.
+        var i = if (skipHandlerEdge && succs.length > 1) 0 else succs.length - 1;
+        while (i >= 0) {
+          dfs(succs[i].target);
+          i -= 1;
+        }
       }
     }
     post.push(target);
@@ -887,20 +961,22 @@ function computeFusedBlocks(
   skipBlock: HashMap<i32, i32>,
   hasCancelTag: boolean,
   hasExceptionTag: boolean,
+  wasm: WasmModule,
+  func: WasmFunction,
 ): HashSet<i32> {
   let predCount = new FixedArray<i32>(body.blocks.length, 0);
   if (body.blocks.length > 0) {
     predCount[0] = 1;
   }
   for (let obi in rpo) {
+    if (isDeadFinallyEpilogue(body, obi, wasm, func)) { continue; }
     let blk = body.blocks[obi];
     if (blk.insts.length == 0) { continue; }
     let term = blk.insts[blk.insts.length - 1];
     let succs = body.successors(term);
-    let skipHandlerEdge = body.op(term) == IrOp.try_br &&
-        body.refTable[body.a[term]] is OpenRefTag &&
-        ((!hasCancelTag && (body.refTable[body.a[term]] as OpenRefTag).kind == OpenTagKind.Cancellation) ||
-         (!hasExceptionTag && (body.refTable[body.a[term]] as OpenRefTag).kind == OpenTagKind.Exception));
+    let skipHandlerEdge = shouldSkipOpenTryHandler(
+      body, term, hasCancelTag, hasExceptionTag, wasm, func,
+    );
     let limit = if (skipHandlerEdge && succs.length > 1) 1 else succs.length;
     for (var si = 0; si < limit; si += 1) {
       let target = resolveTarget(succs[si].target, skipBlock);
@@ -3135,7 +3211,12 @@ function emitConcreteInst(
     } else {
       null
     };
-    if (tag == null) {
+    let guardInactive = if (let (true, guard) = openBody.tryGuards.get(oi)) {
+      !isOpenTryGuardActive(guard, wasm, func)
+    } else {
+      false
+    };
+    if (tag == null || guardInactive) {
       b.br(
         bodyCbi,
         mapEdgeArgs(openBody, succs[0].argStart, succs[0].argCount, bodyCbi, valMap, multiValMap, b, cx),
@@ -4463,8 +4544,8 @@ function inlineVoidOpenBody(
   }
   let skipBlock = new HashMap<i32, i32>();
   let inactiveFailBlocks = new HashMap<i32, boolean>();
-  let rpo = computeRpo(openBody, skipBlock, wasm.cancellationTag != null, wasm.exceptionTag != null);
-  let fusedBlocks = computeFusedBlocks(openBody, rpo, skipBlock, wasm.cancellationTag != null, wasm.exceptionTag != null);
+  let rpo = computeRpo(openBody, skipBlock, wasm.cancellationTag != null, wasm.exceptionTag != null, wasm, func);
+  let fusedBlocks = computeFusedBlocks(openBody, rpo, skipBlock, wasm.cancellationTag != null, wasm.exceptionTag != null, wasm, func);
   let blockMap = new HashMap<i32, i32>();
   let valMap = new HashMap<i32, i32>();
   let multiValMap = new HashMap<i32, GrowableArray<i32>>();
@@ -4537,6 +4618,12 @@ function inlineVoidOpenBody(
       let cbi = blockMap[obi];
       b.switchTo(cbi);
       cx.reachable = true;
+    }
+    if (isDeadFinallyEpilogue(openBody, obi, wasm, func)) {
+      b.sourceNode = null;
+      b.unreachable();
+      cx.reachable = false;
+      continue;
     }
     let ob = openBody.blocks[obi];
     for (let oi in ob.insts) {

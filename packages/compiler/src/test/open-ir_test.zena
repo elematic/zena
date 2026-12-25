@@ -1921,4 +1921,45 @@ function movedInLoop(f: Own<File>, n: i32): void {
     equal(mlErrs[0].kind, OpenMoveErrorKind.MovedInLoop);
     equal(mlErrs[0].name, 'f');
   });
+
+  test('elides inactive conditional try_table guards and threads logical short-circuits', async () => {
+    let source = `
+import { HashMap } from 'zena:collections';
+
+export function sumKeys(limit: i32): i32 {
+  let m = new HashMap<i32, i32>();
+  let arr = new Array<i32>();
+  var i = 0;
+  while (i < limit && i >= 0) {
+    m[i] = i * 2;
+    arr.push(i);
+    i += 1;
+  }
+  var sum = 0;
+  for (let k in m.keys()) {
+    if (let (true, v) = m.get(k)) {
+      sum += v;
+    }
+  }
+  return sum + arr.length;
+}
+`;
+    let (prog, _) = await checkedProgram(source, true);
+    let entry = prog.entryPoint as CompilationUnit;
+    let fnDecl = entry.ast.body[1] as FunctionDeclaration;
+    let openBody = lowerFunctionToOpenIr(fnDecl.func, 'sumKeys', entry.ast.path, entry.model, false);
+    isTrue(openBody != null);
+    let printed = printOpenBody(openBody as OpenBody);
+    // Logical `&&` passes an explicit constant 0 on its short-circuit edge.
+    isTrue(printed.contains('const.i32 0'), 'expected logical && to pass const.i32 0 on short-circuit edge');
+    // Conditional finally regions attach OpenTryGuard metadata.
+    isTrue((openBody as OpenBody).tryGuards.size > 0, 'expected for-in finally region to attach OpenTryGuard');
+
+    // Specializing into a program without generators or runtime invariants must
+    // leave zero `try_table` wrappers in the emitted WAT.
+    let watGen = new WatGenerator('core', false, 2);
+    watGen.useOpenLower = true;
+    let wat = watGen.generate(prog);
+    isTrue(!wat.contains('try_table'), 'expected inactive tryGuards to elide all try_table blocks');
+  });
 });
