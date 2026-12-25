@@ -18,16 +18,23 @@
 import { HashMap, HashSet } from 'zena:collections';
 import { growable, i32ToString } from 'zena:core';
 import {
-  AsExpression, ContractMode, FunctionExpression, Identifier, MethodDefinition,
-  Node, StringLiteral, SuperInitializer,
+  AccessorDeclaration, AsExpression, AsPattern, AssignmentExpression,
+  BindingPattern, BooleanLiteral, CallExpression, ClassDeclaration,
+  ContractMode, DecoratedExpression, Expression, FunctionDeclaration,
+  FunctionExpression, Identifier, IsExpression, LetPatternCondition,
+  LiteralPattern, LogicalPattern, MatchExpression, MemberExpression,
+  MethodDefinition, Node, NodeLiteral, NumberLiteral, StringLiteral,
+  SuperInitializer, TaggedTemplateExpression, TemplateLiteral, ThisExpression,
 } from '../../ast.zena';
+import { walk } from '../../visitor.zena';
+import { Symbol } from '../../scope/symbol.zena';
 import {
   ArrayType, BooleanType, ClassType, EnumType, F32Type, F64Type, FieldInfo,
   FunctionType, I16Type, I32Type, I64Type, I8Type, InlineTupleType,
   InterfaceType, NeverType, NullType, RecordType, TupleType, Type,
   TypeAliasType, TypeParameterType, U16Type, U32Type, U64Type, U8Type, UnionType, VoidType,
   arrayElementType, baseType, holdsOwner, representsRestricted,
-  soleNonNullMember,
+  soleNonNullMember, typeContainsTypeParameter, typeToString, typesEqual,
 } from '../../types.zena';
 import { WellKnown, isWellKnown } from '../../well-known.zena';
 import {
@@ -35,16 +42,17 @@ import {
   getClosureSpecializationKey, getFunctionValueWrapperKey,
   getInterfaceConstructorBaseName, getInterfaceKey, getOverloadedFunctionKey,
   getSpecializedFunctionKey, getSpecializedName, getStaticMethodWrapperKeyName,
-  getTypeKeyForSpecialization, mixinScopeOfNode, pendingSomeTuple, presentWordCount,
+  getTypeKeyForSpecialization, mentionsClassIn, mixinScopeOfNode, pendingSomeTuple, presentWordCount,
 } from '../codegen-utils.zena';
-import { findDeclaration } from '../lookup.zena';
+import { findDeclaration, isArrayIntrinsic } from '../lookup.zena';
 import {
   eraseTypeParameters, findExtendedWellKnownInterface,
   findImplementedWellKnownInterface, getCellKey, getCellStruct,
-  getClassTypeParameters, getClosureKey, getClosureStruct, inlineLayoutOf,
-  inlineParamLayoutOf, inlineRecordParamOf, interfaceCallSlotName,
-  sortedOptionalNames, substituteTypeParamsInCodegen,
+  getClassTypeParameters, getClosureKey, getClosureStruct, getNonNullableType,
+  inlineLayoutOf, inlineParamLayoutOf, inlineRecordParamOf,
+  interfaceCallSlotName, sortedOptionalNames, substituteTypeParamsInCodegen,
   substituteTypeParamsInFunctionContext, typeToValTypeWithSub,
+  unwrapExtensionType,
 } from '../type-mapping.zena';
 import {
   ValType, ValTypeAnyRef, ValTypeExternRef, ValTypeF32, ValTypeF64, ValTypeI16,
@@ -52,6 +60,7 @@ import {
   ValTypeRefNull, ValTypeStructRef, ValTypeV128, ValTypeVoid, WasmType,
   isRefValType, refTargetOf,
 } from '../wasm.zena';
+import { underlyingStringPattern } from '../../checker/template-literals.zena';
 import {
   ClassCodegenInfo, ExplosionSpec, RecordDispatchInfo, WasmArray, WasmFunction,
   WasmGlobal, WasmModule, WasmStruct, asWasmSignature, asWasmStruct,
@@ -78,8 +87,8 @@ import {
   lowerMethodToOpenIr,
 } from './open-lower.zena';
 import {
-  LoweringContext, ZirUnsupported, memberProvidedIn, noValues, oneValue,
-  twoValues, vtableSlotIn,
+  LoweringContext, StandInAbandon, ZirUnsupported, memberProvidedIn, noValues,
+  oneValue, twoValues, typeParameterNameOf, vtableSlotIn,
 } from './lowering-context.zena';
 import {
   IrBody, IrClauseCheck, IrOldValue, IrOp, IrRefField, IrRefFunc, IrRefGlobal,
@@ -230,6 +239,9 @@ export function specializeOpenBody(
   }
   let b = new IrBuilder(irBody);
   let cx = new LoweringContext(b, wasm, func);
+  if (cx.atStandIns) {
+    checkStandInBody(cx, func.node);
+  }
   if (!func.privateScopeResolved) {
     func.privateScopeResolved = true;
     if (func.privateScopeKey == null && func.node != null) {
@@ -287,8 +299,10 @@ export function specializeOpenBody(
   }
 
   // Compute reachable blocks in RPO order from entry block 0, bypassing skipped clauses.
+  // Clause-only stubs have an unreachable return block carrying `ensures` checks.
   let hasExceptionMachinery = wasm.exceptionTag != null && wasm.exceptionPayload != null;
-  let rpo = computeRpo(openBody, skipBlock, wasm.cancellationTag != null, hasExceptionMachinery);
+  let rpo = computeRpo(openBody, skipBlock, wasm.cancellationTag != null, hasExceptionMachinery, func.isClauseOnly);
+  let fusedBlocks = computeFusedBlocks(openBody, rpo, skipBlock, wasm.cancellationTag != null, hasExceptionMachinery);
   let blockMap = new HashMap<i32, i32>();
   let valMap = new HashMap<i32, i32>();
   let multiValMap = new HashMap<i32, GrowableArray<i32>>();
@@ -311,6 +325,9 @@ export function specializeOpenBody(
   let entryExplodedDispatches = new Array<RecordDispatchInfo>();
   let entryExplodedFields = new Array<GrowableArray<i32>>();
   for (let obi in rpo) {
+    if (fusedBlocks.has(obi)) {
+      continue;
+    }
     let cbi = b.newBlock();
     blockMap[obi] = cbi;
     let ob = openBody.blocks[obi];
@@ -367,10 +384,19 @@ export function specializeOpenBody(
         };
         let cp = b.blockParam(cbi, paramVt);
         valMap[opId] = cp;
-        if (obi == 0 && !isStrictValSubtype(paramVt, vt)) {
-          entryCastOpenIds.push(opId);
-          entryCastParams.push(cp);
-          entryCastTargets.push(vt);
+        if (obi == 0) {
+          let openT = openBody.typeTable[tid];
+          if (openT is OpenSemantic) {
+            let pat = underlyingStringPattern(subType(wasm, func, openT.type));
+            if (pat != null) {
+              irBody.noteStringPattern(cp, pat);
+            }
+          }
+          if (!isStrictValSubtype(paramVt, vt)) {
+            entryCastOpenIds.push(opId);
+            entryCastParams.push(cp);
+            entryCastTargets.push(vt);
+          }
         }
         sigIdx += 1;
       }
@@ -454,8 +480,13 @@ export function specializeOpenBody(
 
   // Translate instructions block by block in RPO order.
   for (let obi in rpo) {
-    let cbi = blockMap[obi];
-    b.switchTo(cbi);
+    if (fusedBlocks.has(obi)) {
+      blockMap[obi] = b.currentBlock();
+    } else {
+      let cbi = blockMap[obi];
+      b.switchTo(cbi);
+      cx.reachable = true;
+    }
     if (obi == 0 && (entryCastOpenIds.length > 0 || entryExplodedOpenIds.length > 0)) {
       b.sourceNode = null;
       for (var ci = 0; ci < entryCastOpenIds.length; ci += 1) {
@@ -474,7 +505,6 @@ export function specializeOpenBody(
       }
     }
     let ob = openBody.blocks[obi];
-    cx.reachable = true;
     for (let oi in ob.insts) {
       if (!cx.reachable) {
         break;
@@ -493,7 +523,7 @@ export function specializeOpenBody(
       let op = openBody.op(oi);
       let resVal = try {
         emitConcreteInst(
-          openBody, oi, op, obi, mappedTypes, mappedLanes, blockMap, skipBlock, valMap, multiValMap,
+          openBody, oi, op, obi, mappedTypes, mappedLanes, blockMap, skipBlock, fusedBlocks, valMap, multiValMap,
           castedCtxMap, explodedTuples, varMap, varMultiMap, explodedVarRecords, explodedVarTuples,
           explodedVarSlots, inactiveFailBlocks, b, cx, wasm, func, presplit,
         )
@@ -505,6 +535,15 @@ export function specializeOpenBody(
       };
       if (resVal >= 0) {
         valMap[oi] = resVal;
+        if (resVal >= firstC && op != IrOp.str_lit) {
+          let openT = openBody.resultType(oi);
+          if (openT is OpenSemantic) {
+            let pat = underlyingStringPattern(subType(wasm, func, openT.type));
+            if (pat != null) {
+              irBody.noteStringPattern(resVal, pat);
+            }
+          }
+        }
       }
       instLast[oi] = irBody.instCount() - 1;
       let exitB = b.currentBlock();
@@ -516,40 +555,60 @@ export function specializeOpenBody(
   // Copy source names, variables, clauses, and `old(e)` metadata.
   let irSources = irBody.sources;
   if (irSources != null && openSources != null) {
-    for (let {key as oi, value as syms} in openSources.names) {
+    let irSrc = irSources;
+    let openSrc = openSources;
+    for (let {key as oi, value as syms} in openSrc.names) {
       if (let (true, ci) = valMap.get(oi)) {
         for (let sym in syms) {
-          irSources.name(ci, sym);
+          irSrc.name(ci, sym);
         }
       }
     }
-    for (let {key as ovi, value as sym} in openSources.variables) {
+    for (let {key as ovi, value as sym} in openSrc.variables) {
       if (let (true, cvi) = varMap.get(ovi)) {
-        irSources.variables[cvi] = sym;
+        irSrc.variables[cvi] = sym;
       }
     }
-    for (let old in openSources.olds) {
+    for (let old in openSrc.olds) {
       let cVal = valMap.get(old.value) ?? -1;
       if (cVal < 0) { continue; }
       if (old.last < old.first) {
-        irSources.olds.push(new IrOldValue(
+        irSrc.olds.push(new IrOldValue(
           old.call, cVal, cVal, old.clause, -1, 0, -1, 0, -1,
         ));
         continue;
       }
       let cFirst = instFirst.get(old.first) ?? -1;
-      let cLast = instLast.get(old.last) ?? -1;
+      var cLast = instLast.get(old.last) ?? -1;
       let cStartB = instEntryBlock.get(old.first) ?? -1;
       let cStartP = instEntryPos.get(old.first) ?? 0;
-      let cEndB = instExitBlock.get(old.last) ?? cStartB;
-      let cEndP = instExitPos.get(old.last) ?? cStartP;
+      var cEndB = instExitBlock.get(old.last) ?? cStartB;
+      var cEndP = instExitPos.get(old.last) ?? cStartP;
+      if (old.endBlock >= 0 && old.endBlock < openBody.blocks.length) {
+        let endOb = openBody.blocks[old.endBlock];
+        if (old.endPos >= 0 && old.endPos < endOb.insts.length) {
+          let nextOi = endOb.insts[old.endPos];
+          if (let (true, eb) = instEntryBlock.get(nextOi)) {
+            cEndB = eb;
+            cEndP = instEntryPos.get(nextOi) ?? 0;
+          }
+          if (let (true, nextFirst) = instFirst.get(nextOi)) {
+            if (nextFirst > cFirst) {
+              cLast = nextFirst - 1;
+            }
+          }
+        } else if (let (true, eb) = blockMap.get(resolveTarget(old.endBlock, skipBlock))) {
+          cEndB = eb;
+          cEndP = irBody.blocks[eb].insts.length;
+        }
+      }
       if (cFirst >= 0 && cLast >= 0 && cStartB >= 0 && cEndB >= 0) {
-        irSources.olds.push(new IrOldValue(
+        irSrc.olds.push(new IrOldValue(
           old.call, cFirst, cVal, old.clause, cStartB, cStartP, cEndB, cEndP, cLast,
         ));
       }
     }
-    for (let rec in openSources.clauses) {
+    for (let rec in openSrc.clauses) {
       if (rec.isRuntimeOnly || skipBlock.has(rec.entryBlock)) { continue; }
       let cCond = valMap.get(rec.condition) ?? -1;
       let cFirst = instFirst.get(rec.first) ?? -1;
@@ -563,7 +622,7 @@ export function specializeOpenBody(
       let cEntryB = instEntryBlock.get(rec.first) ?? 0;
       let cEntryP = instEntryPos.get(rec.first) ?? 0;
       if (cCond >= 0 && cFirst >= 0 && cCheck >= 0 && cPasses >= 0) {
-        irSources.clauses.push(new IrClauseCheck(
+        irSrc.clauses.push(new IrClauseCheck(
           rec.clause, cFirst, cCond, cCheck, cPasses, cHeader, rec.subject,
           cEntryB, cEntryP, rec.isHostCheck,
         ));
@@ -587,13 +646,57 @@ export function specializeOpenBody(
 
   // Expand any open ops (e.g. open_eq, open_member_get, open_method_call).
   runConcretize(wasm, func, irBody, wasm.openWorld);
-  if (wasm.openWorld == null && presplit == null) {
+  let sink = wasm.loweredBodySink;
+  if (presplit == null) {
+    // Promote local `var`s to SSA block parameters before handing to the
+    // verifier so loops, induction counters, and `ValueAnalysis` see clean SSA.
+    runPromoteVars(irBody);
+  }
+  if (sink != null) {
+    let sources = irBody.sources ?? new IrSources();
+    irBody.sources = sources;
+    sources.coverInstructions(irBody.instCount());
+    let forSink = irBody.clone(wasm.keepSourcesAfterSink);
+    if (presplit != null) {
+      if (wasm.keepSourcesAfterSink && irBody.sources != null) {
+        let clonedSources = new IrSources();
+        for (let n in sources.nodes) { clonedSources.nodes.push(n); }
+        for (let {key, value} in sources.names) {
+          let syms = new Array<Symbol>(value.length);
+          for (let s in value) { syms.push(s); }
+          clonedSources.names[key] = syms;
+        }
+        for (let {key, value} in sources.variables) { clonedSources.variables[key] = value; }
+        for (let rec in sources.clauses) {
+          clonedSources.clauses.push(new IrClauseCheck(
+            rec.clause, rec.first, rec.condition, rec.check, rec.passes,
+            rec.header, rec.subject, rec.entryBlock, rec.entryPos, rec.isHostCheck,
+          ));
+        }
+        for (let o in sources.olds) { clonedSources.olds.push(o); }
+        for (let m in sources.members) { clonedSources.members.push(m); }
+        for (let c in sources.calls) { clonedSources.calls.push(c); }
+        for (let eq in sources.equalities) { clonedSources.equalities.push(eq); }
+        for (let tt in sources.typeTests) { clonedSources.typeTests.push(tt); }
+        for (let rr in sources.recordReads) { clonedSources.recordReads.push(rr); }
+        for (let ic in sources.interfaceCalls) { clonedSources.interfaceCalls.push(ic); }
+        forSink.sources = clonedSources;
+      }
+      runPromoteVars(forSink);
+      let fs = forSink.sources;
+      if (fs != null) {
+        fs.coverInstructions(forSink.instCount());
+      }
+    }
+    sink.receive(func, forSink);
+  }
+  if (wasm.openWorld == null && presplit == null && sink == null && !wasm.lowersEveryClause) {
     // `concretize.zena` can leave unreachable empty merge blocks when expanding
     // statically impossible interface casts (`typeTestPack`); prune them so the
     // returned body passes `verifyIr` at `-O0` as well as `-O2`. Skip for
-    // presplit `gen`/`async` bodies whose await maps are keyed by instruction id.
+    // presplit `gen`/`async` bodies whose await maps are keyed by instruction id
+    // and for verification bodies whose clause spans must stay intact.
     runBlockCleanup(irBody, new IrScratch());
-    runPromoteVars(irBody);
   }
   return irBody;
 }
@@ -694,6 +797,7 @@ function computeRpo(
   skipBlock: HashMap<i32, i32>,
   hasCancelTag: boolean,
   hasExceptionTag: boolean,
+  includeUnreachable: boolean = false,
 ): GrowableArray<i32> {
   let visited = new FixedArray<boolean>(body.blocks.length, false);
   let post = new Array<i32>();
@@ -727,7 +831,75 @@ function computeRpo(
     rpo.push(post[i]);
     i -= 1;
   }
+  if (includeUnreachable) {
+    for (var bi = 0; bi < body.blocks.length; bi += 1) {
+      if (!visited[bi] && !skipBlock.has(bi)) {
+        post.clear();
+        dfs(bi);
+        var j = post.length - 1;
+        while (j >= 0) {
+          rpo.push(post[j]);
+          j -= 1;
+        }
+      }
+    }
+  }
   return rpo;
+}
+
+/**
+ * Finds single-predecessor, parameter-free open blocks that are jumped to via
+ * an unconditional 0-argument `br` from the immediately preceding RPO block.
+ * Fusing them during specialization eliminates the empty `br clauseB` trampoline
+ * blocks created to isolate contract clauses, keeping entry `requires`, loop
+ * `invariant`, and return `ensures` checks directly inside their owning blocks.
+ */
+function computeFusedBlocks(
+  body: OpenBody,
+  rpo: GrowableArray<i32>,
+  skipBlock: HashMap<i32, i32>,
+  hasCancelTag: boolean,
+  hasExceptionTag: boolean,
+): HashSet<i32> {
+  let predCount = new FixedArray<i32>(body.blocks.length, 0);
+  if (body.blocks.length > 0) {
+    predCount[0] = 1;
+  }
+  for (let obi in rpo) {
+    let blk = body.blocks[obi];
+    if (blk.insts.length == 0) { continue; }
+    let term = blk.insts[blk.insts.length - 1];
+    let succs = body.successors(term);
+    let skipHandlerEdge = body.op(term) == IrOp.try_br &&
+        body.refTable[body.a[term]] is OpenRefTag &&
+        ((!hasCancelTag && (body.refTable[body.a[term]] as OpenRefTag).kind == OpenTagKind.Cancellation) ||
+         (!hasExceptionTag && (body.refTable[body.a[term]] as OpenRefTag).kind == OpenTagKind.Exception));
+    let limit = if (skipHandlerEdge && succs.length > 1) 1 else succs.length;
+    for (var si = 0; si < limit; si += 1) {
+      let target = resolveTarget(succs[si].target, skipBlock);
+      predCount[target] += 1;
+    }
+  }
+  let pinned = new HashSet<i32>();
+  for (let {value as oJoin} in body.tryJoin) {
+    pinned.add(resolveTarget(oJoin, skipBlock));
+  }
+  let fused = new HashSet<i32>();
+  for (var i = 0; i + 1 < rpo.length; i += 1) {
+    let src = rpo[i];
+    let blk = body.blocks[src];
+    if (blk.insts.length == 0) { continue; }
+    let term = blk.insts[blk.insts.length - 1];
+    if (body.op(term) != IrOp.br) { continue; }
+    let s = body.successors(term)[0];
+    if (s.argCount != 0) { continue; }
+    let target = resolveTarget(s.target, skipBlock);
+    if (target != src && target != 0 && !pinned.has(target) && target == rpo[i + 1] &&
+        predCount[target] == 1 && body.blocks[target].params.length == 0) {
+      fused.add(target);
+    }
+  }
+  return fused;
 }
 
 function lookupVal(v: i32, valMap: HashMap<i32, i32>): i32 {
@@ -807,6 +979,7 @@ function emitConcreteInst(
   mappedLanes: GrowableArray<GrowableArray<ValType> | null>,
   blockMap: HashMap<i32, i32>,
   skipBlock: HashMap<i32, i32>,
+  fusedBlocks: HashSet<i32>,
   valMap: HashMap<i32, i32>,
   multiValMap: HashMap<i32, GrowableArray<i32>>,
   castedCtxMap: HashMap<i32, i32>,
@@ -1012,12 +1185,24 @@ function emitConcreteInst(
         }
       }
     }
-    return b.emit(
+    let targetCt = if (target is WasmStruct) target.classType else null;
+    let tested = if (cx.atStandIns && targetCt != null &&
+        (cx.standInHeldBy(subject) != null || mentionsClassIn(targetCt as Type, wasm.standIns))) {
+      targetCt
+    } else {
+      null
+    };
+    let first = if (tested != null) cx.typeTestSiteStart() else -1;
+    let ans = b.emit(
       IrOp.ref_test,
       new ValTypeI32() as ValType,
       subject,
       b.internType(new ValTypeRef(target) as ValType),
     );
+    if (tested != null) {
+      cx.noteTypeTestSite(first, tested, false, false, subject, ans);
+    }
+    return ans;
   }
   if (op == IrOp.ref_cast) {
     let val = lookupVal(av, valMap);
@@ -1372,7 +1557,9 @@ function emitConcreteInst(
         }
         let singleton = classInfo.singletonGlobal;
         if (singleton != null && ref.ctorName == '<constructor>') {
-          return b.emit(IrOp.global_get, singleton.type, -1, b.addRef(new IrRefGlobal(singleton)));
+          let sg = b.emit(IrOp.global_get, singleton.type, -1, b.addRef(new IrRefGlobal(singleton)));
+          cx.exactValues.add(sg);
+          return sg;
         }
       }
       let ctorKey = getClassMethodKey(cKey, ref.ctorName);
@@ -1384,12 +1571,19 @@ function emitConcreteInst(
         openBody, oi, av, 0, ctor, vt, resIsMulti, valMap, multiValMap, explodedTuples, b, cx,
       );
       if (usedExp) {
+        if (!ct.isExtension && expRes >= 0) {
+          cx.exactValues.add(expRes);
+        }
         return expRes;
       }
       let sig = ctor.signature;
       let args = new Array<i32>(sig.params.length);
       appendExpandedCallArgs(openBody, av, 0, sig.params, 0, valMap, multiValMap, cx, args, 'open new arg');
-      return b.callFunc(b.addRef(new IrRefFunc(ctor)), args, sig.returns[0]);
+      let inst = b.callFunc(b.addRef(new IrRefFunc(ctor)), args, sig.returns[0]);
+      if (!ct.isExtension) {
+        cx.exactValues.add(inst);
+      }
+      return inst;
     }
     if (ref is OpenRefInterfaceNew) {
       let it = subInterface(wasm, func, ref.interfaceType);
@@ -1668,6 +1862,7 @@ function emitConcreteInst(
       let inst = b.emit(IrOp.iface_instance, fatPtr.fields[0].type, recv, -1);
       let args = growable<i32>([cx.conformToSlot(inst, sig.params[0], 'interface inst')]);
       appendExpandedCallArgs(openBody, av, 1, sig.params, 1, valMap, multiValMap, cx, args, 'interface arg');
+      let first = cx.interfaceCallStart();
       let vtbl = b.emit(IrOp.iface_vtable, fatPtr.fields[1].type, recv, -1);
       let callee = b.emit(
         IrOp.struct_get,
@@ -1676,13 +1871,17 @@ function emitConcreteInst(
         b.addRef(new IrRefField(vst, slotName)),
       );
       if (sig.returns.length > 1) {
-        multiValMap[oi] = b.callRefMulti(callee, args, sig.returns);
+        let projs = b.callRefMulti(callee, args, sig.returns);
+        cx.noteInterfaceCall(first, iface, slotName, recv, args, projs);
+        multiValMap[oi] = projs;
         return -1;
       }
       let retVt = if (sig.returns.length == 1) sig.returns[0] else null;
       let res = b.callRef(callee, args, retVt);
+      let results = if (retVt != null) oneValue(res) else new Array<i32>();
+      cx.noteInterfaceCall(first, iface, slotName, recv, args, results);
       if (resIsMulti) {
-        multiValMap[oi] = if (retVt != null) oneValue(res) else new Array<i32>();
+        multiValMap[oi] = results;
         return -1;
       }
       if (retVt != null && vt != null) {
@@ -2875,7 +3074,11 @@ function emitConcreteInst(
   }
   if (op == IrOp.br) {
     let s = openBody.successors(oi)[0];
-    let targetCbi = blockMap[resolveTarget(s.target, skipBlock)];
+    let targetObi = resolveTarget(s.target, skipBlock);
+    if (fusedBlocks.has(targetObi)) {
+      return -1;
+    }
+    let targetCbi = blockMap[targetObi];
     b.br(targetCbi, mapEdgeArgs(openBody, s.argStart, s.argCount, targetCbi, valMap, multiValMap, b, cx));
     return -1;
   }
@@ -3345,7 +3548,19 @@ function specializeGenericIs(
   } else {
     cx.unwrapFatPointer(srcT, val)
   };
-  return b.emit(IrOp.ref_test, i32vt, subject, b.internType(new ValTypeRef(targetWasm) as ValType));
+  let targetCt = if (targetWasm is WasmStruct) targetWasm.classType else null;
+  let tested = if (cx.atStandIns && targetCt != null &&
+      (cx.standInHeldBy(subject) != null || mentionsClassIn(targetCt as Type, wasm.standIns))) {
+    targetCt
+  } else {
+    null
+  };
+  let first = if (tested != null) cx.typeTestSiteStart() else -1;
+  let ans = b.emit(IrOp.ref_test, i32vt, subject, b.internType(new ValTypeRef(targetWasm) as ValType));
+  if (tested != null) {
+    cx.noteTypeTestSite(first, tested, false, false, subject, ans);
+  }
+  return ans;
 }
 
 function specializeGenericAs(
@@ -3480,7 +3695,17 @@ function specializeGenericAs(
   } else {
     cx.unwrapFatPointer(srcT, val)
   };
-  return coerceToExpectedRef(b, cx, subject, vt);
+  let tested = if (cx.atStandIns && b.sourceNode is AsExpression) {
+    cx.standInClassTest((b.sourceNode as AsExpression).expression, b.sourceNode as AsExpression)
+  } else {
+    null
+  };
+  let first = if (tested != null) cx.typeTestSiteStart() else -1;
+  let cast = coerceToExpectedRef(b, cx, subject, vt);
+  if (tested != null && cast != val) {
+    cx.noteTypeTestSite(first, tested, true, vt is ValTypeRefNull, val, cast);
+  }
+  return cast;
 }
 
 function findStaticFieldGlobal(wasm: WasmModule, ct: ClassType, fieldName: String): WasmGlobal | null {
@@ -3561,11 +3786,10 @@ function emitOpenOp(
 ): i32 {
   let ref = openBody.refTable[bv];
   if (op == IrOp.open_eq && ref is OpenRefClass) {
-    let ct = subClass(wasm, func, ref.classType);
-    let pair = b.pushExtra(growable<i32>([
-      lookupVal(openBody.extra[av], valMap),
-      lookupVal(openBody.extra[av + 1], valMap),
-    ]));
+    let lhs = lookupVal(openBody.extra[av], valMap);
+    let rhs = lookupVal(openBody.extra[av + 1], valMap);
+    let ct = cx.standInHeldBy(lhs) ?? subClass(wasm, func, ref.classType);
+    let pair = b.pushExtra(growable<i32>([lhs, rhs]));
     return b.emit(IrOp.open_eq, vt as ValType, pair, b.addRef(new IrRefOpenClass(ct)));
   }
   if ((op == IrOp.open_type_test || op == IrOp.open_type_cast) && ref is OpenRefTypeTest) {
@@ -3578,8 +3802,9 @@ function emitOpenOp(
     );
   }
   if (op == IrOp.open_member_get && ref is OpenRefMember) {
-    let ct = if (ref.classType != null) subClass(wasm, func, ref.classType) else (wasm.stringClass as ClassType);
     let recv = lookupVal(av, valMap);
+    let ct = cx.standInHeldBy(recv) ??
+        (if (ref.classType != null) subClass(wasm, func, ref.classType) else (wasm.stringClass as ClassType));
     if (ct.isExtension) {
       let slotName = 'get#' + ref.key;
       let getter = resolveClassMethodIn(wasm, ct, slotName);
@@ -3665,8 +3890,9 @@ function emitOpenOp(
     return if (vt != null) coerceToExpectedRef(b, cx, read, vt) else read;
   }
   if (op == IrOp.open_member_set && ref is OpenRefMember) {
-    let ct = if (ref.classType != null) subClass(wasm, func, ref.classType) else (wasm.stringClass as ClassType);
     let recv = lookupVal(openBody.extra[av], valMap);
+    let ct = cx.standInHeldBy(recv) ??
+        (if (ref.classType != null) subClass(wasm, func, ref.classType) else (wasm.stringClass as ClassType));
     let valOv = openBody.extra[av + 1];
     if (ct.isExtension) {
       let slotName = 'set#' + ref.key;
@@ -3746,14 +3972,22 @@ function emitOpenOp(
     return -1;
   }
   if ((op == IrOp.open_method_call || op == IrOp.open_ret_method_call) && ref is OpenRefMethod) {
-    let ct = if (ref.classType != null) subClass(wasm, func, ref.classType) else (wasm.stringClass as ClassType);
+    let recvStandIn = if (openBody.extra[av] > 0) {
+      cx.standInHeldBy(lookupVal(openBody.extra[av + 1], valMap))
+    } else {
+      null
+    };
+    let ct = recvStandIn ??
+        (if (ref.classType != null) subClass(wasm, func, ref.classType) else (wasm.stringClass as ClassType));
     let slotName = if (ref.typeArgs != null && ref.typeArgs.length > 0) {
       getSpecializedName(ref.key, subTypeArgs(wasm, func, ref.typeArgs))
     } else {
       ref.slotName
     };
     let mScope = func.privateScopeKey;
-    let directMethod = if (ct.isExtension) {
+    let isExactRecv = openBody.extra[av] > 0 &&
+        cx.exactValues.has(lookupVal(openBody.extra[av + 1], valMap));
+    let directMethod = if (ct.isExtension || isExactRecv) {
       resolveClassMethodIn(wasm, ct, slotName)
     } else if (mScope != null && ref.key.startsWith('#')) {
       resolveScopedClassMethod(wasm, ct, `${mScope}::${slotName}`)
@@ -3763,6 +3997,16 @@ function emitOpenOp(
     if (directMethod != null) {
       if (directMethod.intrinsic != null) {
         throw new ZirUnsupported(`open-specialize: intrinsic method '${ct.name}.${slotName}'`);
+      }
+      let directExp = directMethod.explosion;
+      if (op != IrOp.open_ret_method_call &&
+          directExp != null && directExp.forwarder === directMethod) {
+        let (usedExp, expRes) = tryEmitExplodedCall(
+          openBody, oi, av, 1, directMethod, vt, resIsMulti, valMap, multiValMap, explodedTuples, b, cx,
+        );
+        if (usedExp) {
+          return expRes;
+        }
       }
       let sig = directMethod.signature;
       let args = new Array<i32>(sig.params.length);
@@ -4079,7 +4323,7 @@ function emitImmutableInvariantsAtOpenCheckpoint(
     let invUnit = if (prog != null) prog.unitFor(entry.info.modelPath) else null;
     let invModel = invUnit?.model ?? savedModel;
     let invOpen = lowerInvariantClauseToOpenIr(
-      entry.info.clause, entry.ownerClass, invModel, false,
+      entry.info.clause, entry.ownerClass, invModel, b.body.sources != null,
     );
     if (invOpen == null) {
       throw new ZirUnsupported('open-specialize: immutable invariant lowering failed');
@@ -4105,6 +4349,10 @@ export function specializeClassInvariantBody(
   func: WasmFunction,
 ): IrBody {
   let irBody = new IrBody();
+  let sink = wasm.loweredBodySink;
+  if (sink != null || wasm.lowersEveryClause) {
+    irBody.sources = new IrSources();
+  }
   let b = new IrBuilder(irBody);
   let cx = new LoweringContext(b, wasm, func);
   let ct = func.classType as ClassType;
@@ -4127,7 +4375,7 @@ export function specializeClassInvariantBody(
       let invUnit = if (prog != null) prog.unitFor(info.modelPath) else null;
       let invModel = invUnit?.model ?? savedModel;
       let invOpen = lowerInvariantClauseToOpenIr(
-        info.clause, ct.canonical(), invModel, false,
+        info.clause, ct.canonical(), invModel, irBody.sources != null,
       );
       if (invOpen == null) {
         throw new ZirUnsupported('open-specialize: class invariant lowering failed');
@@ -4146,7 +4394,13 @@ export function specializeClassInvariantBody(
     b.retVoid();
   }
   runConcretize(wasm, func, irBody, wasm.openWorld);
-  if (wasm.openWorld == null) {
+  if (sink != null) {
+    let sources = irBody.sources ?? new IrSources();
+    irBody.sources = sources;
+    sources.coverInstructions(irBody.instCount());
+    sink.receive(func, irBody.clone(wasm.keepSourcesAfterSink));
+  }
+  if (wasm.openWorld == null && sink == null && !wasm.lowersEveryClause) {
     runBlockCleanup(irBody, new IrScratch());
     runPromoteVars(irBody);
   }
@@ -4183,6 +4437,7 @@ function inlineVoidOpenBody(
   let skipBlock = new HashMap<i32, i32>();
   let inactiveFailBlocks = new HashMap<i32, boolean>();
   let rpo = computeRpo(openBody, skipBlock, wasm.cancellationTag != null, wasm.exceptionTag != null);
+  let fusedBlocks = computeFusedBlocks(openBody, rpo, skipBlock, wasm.cancellationTag != null, wasm.exceptionTag != null);
   let blockMap = new HashMap<i32, i32>();
   let valMap = new HashMap<i32, i32>();
   let multiValMap = new HashMap<i32, GrowableArray<i32>>();
@@ -4194,6 +4449,9 @@ function inlineVoidOpenBody(
   b.br(startB, noValues());
 
   for (let obi in rpo) {
+    if (fusedBlocks.has(obi)) {
+      continue;
+    }
     let cbi = if (obi == 0) startB else b.newBlock();
     blockMap[obi] = cbi;
     let ob = openBody.blocks[obi];
@@ -4238,14 +4496,33 @@ function inlineVoidOpenBody(
     }
   }
 
+  let openSources = openBody.sources;
+  let irSources = b.body.sources;
+  let instFirst = new HashMap<i32, i32>();
+  let instLast = new HashMap<i32, i32>();
+  let instEntryBlock = new HashMap<i32, i32>();
+  let instEntryPos = new HashMap<i32, i32>();
   var anyExit = false;
   for (let obi in rpo) {
-    let cbi = blockMap[obi];
-    b.switchTo(cbi);
-    cx.reachable = true;
+    if (fusedBlocks.has(obi)) {
+      blockMap[obi] = b.currentBlock();
+    } else {
+      let cbi = blockMap[obi];
+      b.switchTo(cbi);
+      cx.reachable = true;
+    }
     let ob = openBody.blocks[obi];
     for (let oi in ob.insts) {
       if (!cx.reachable) { break; }
+      if (openSources != null && oi < openSources.nodes.length) {
+        b.sourceNode = openSources.nodes[oi];
+      } else {
+        b.sourceNode = null;
+      }
+      let curB = b.currentBlock();
+      instEntryBlock[oi] = curB;
+      instEntryPos[oi] = b.body.blocks[curB].insts.length;
+      instFirst[oi] = b.body.instCount();
       let op = openBody.op(oi);
       if (op == IrOp.ret) {
         b.br(doneB, noValues());
@@ -4254,13 +4531,36 @@ function inlineVoidOpenBody(
         break;
       }
       let cInst = emitConcreteInst(
-        openBody, oi, op, obi, mappedTypes, mappedLanes, blockMap, skipBlock, valMap, multiValMap,
+        openBody, oi, op, obi, mappedTypes, mappedLanes, blockMap, skipBlock, fusedBlocks, valMap, multiValMap,
         castedCtxMap, new HashMap<i32, GrowableArray<i32>>(), varMap, varMultiMap,
         new HashMap<i32, RecordDispatchInfo>(), new HashMap<i32, WasmStruct>(),
         new HashMap<i32, GrowableArray<i32>>(), inactiveFailBlocks, b, cx, wasm, func,
       );
       if (cInst >= 0) {
         valMap[oi] = cInst;
+      }
+      instLast[oi] = b.body.instCount() - 1;
+    }
+  }
+  if (irSources != null && openSources != null) {
+    for (let rec in openSources.clauses) {
+      if (rec.isRuntimeOnly || skipBlock.has(rec.entryBlock)) { continue; }
+      let cCond = valMap.get(rec.condition) ?? -1;
+      let cFirst = instFirst.get(rec.first) ?? -1;
+      let cCheck = instLast.get(rec.check) ?? -1;
+      let cPasses = blockMap.get(resolveTarget(rec.passes, skipBlock)) ?? -1;
+      let cHeader = if (rec.header >= 0) {
+        blockMap.get(resolveTarget(rec.header, skipBlock)) ?? -1
+      } else {
+        -1
+      };
+      let cEntryB = instEntryBlock.get(rec.first) ?? 0;
+      let cEntryP = instEntryPos.get(rec.first) ?? 0;
+      if (cCond >= 0 && cFirst >= 0 && cCheck >= 0 && cPasses >= 0) {
+        irSources.clauses.push(new IrClauseCheck(
+          rec.clause, cFirst, cCond, cCheck, cPasses, cHeader, rec.subject,
+          cEntryB, cEntryP, rec.isHostCheck,
+        ));
       }
     }
   }
@@ -4721,4 +5021,186 @@ function specializeBoundedInterfaceCall(
     return -1;
   }
   return if (retVt != null && vt != null) coerceToExpectedRef(b, cx, res, vt) else if (retVt != null) res else -1;
+}
+
+function standInPathText(e: Node): String | null {
+  if (e is Identifier) {
+    return e.name;
+  }
+  if (e is ThisExpression) {
+    return 'this';
+  }
+  if (e is MemberExpression && !e.isSymbolAccess) {
+    let object = standInPathText(e.object);
+    if (object != null) {
+      return `${object}.${e.property.name}`;
+    }
+  }
+  return null;
+}
+
+function standInExpressionDependence(cx: LoweringContext, expr: Expression): String | null {
+  let model = cx.func.model;
+  let mentions = (e: Node) => {
+    let t = model.getNodeType(e);
+    return t != null && typeContainsTypeParameter(t);
+  };
+  let isInterface = (t: Type | null) =>
+      t != null && getNonNullableType(baseType(t)) is InterfaceType;
+  if (expr is IsExpression) {
+    let {typeAnnotation} = expr;
+    if ((mentions(expr.expression) || mentions(typeAnnotation)) &&
+        !isInterface(cx.substitutedNodeType(typeAnnotation)) &&
+        cx.standInClassTest(expr.expression, typeAnnotation) == null) {
+      return 'type test';
+    }
+  } else if (expr is AsExpression) {
+    if (mentions(expr) || mentions(expr.expression)) {
+      let srcNodeT = model.getNodeType(expr.expression);
+      let tgtNodeT = model.getNodeType(expr);
+      let srcBase = if (srcNodeT != null) baseType(unwrapAliasesOnly(srcNodeT)) else null;
+      let tgtBase = if (tgtNodeT != null) baseType(unwrapAliasesOnly(tgtNodeT)) else null;
+      let isExtReprCast = srcNodeT != null && tgtNodeT != null &&
+          model.refinementChecksOf(expr) == null &&
+          ((srcBase is ClassType && srcBase.isExtension) ||
+           (tgtBase is ClassType && tgtBase.isExtension)) &&
+          typesEqual(unwrapExtensionType(cx.wasm, srcNodeT),
+              unwrapExtensionType(cx.wasm, tgtNodeT));
+      if (!isExtReprCast) {
+        let target = cx.substitutedNodeType(expr);
+        if (!isInterface(target) &&
+            cx.standInClassTest(expr.expression, expr) == null) {
+          return 'cast to a non-interface';
+        }
+      }
+    }
+  } else if (expr is MatchExpression) {
+    if (mentions(expr.discriminant)) {
+      return 'match';
+    }
+  } else if (expr is TaggedTemplateExpression) {
+    return 'tagged template';
+  } else if (expr is DecoratedExpression) {
+    return 'decorated expression';
+  } else if (expr is NodeLiteral) {
+    return 'node literal';
+  } else if (expr is AssignmentExpression) {
+    if (model.isScopedFieldStore(expr as Node) && mentions(expr.left)) {
+      return 'scoped field store';
+    }
+  } else if (expr is MemberExpression) {
+    if (model.isFieldTake(expr as Node) && mentions(expr)) {
+      return 'field take';
+    }
+  } else if (expr is CallExpression) {
+    let callee = expr.callee;
+    let instantiatedAt = (e: Node): boolean => {
+      let t = model.getNodeType(e);
+      if (t is FunctionType) {
+        let targs = t.typeArguments;
+        if (targs != null) {
+          for (let a in targs) {
+            if (typeContainsTypeParameter(a)) { return true; }
+          }
+        }
+      }
+      return false;
+    };
+    if (callee is Identifier && (mentions(callee) || instantiatedAt(callee)) &&
+        !isArrayIntrinsic(callee.name)) {
+      let sym = model.resolve(callee);
+      let ct = model.getNodeType(callee);
+      if (sym != null && ct is FunctionType) {
+        let decl = findDeclaration(cx.wasm, sym.resolveTarget(), ct);
+        if (decl != null) {
+          if (let (true, name) = cx.wasm.intrinsics.get(decl.id)) {
+            if (name != 'eq' && name != 'hash') {
+              return `intrinsic ${name}`;
+            }
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function describeStandInDependence(cx: LoweringContext, expr: Expression, reason: String): String {
+  let model = cx.func.model;
+  let named = (t: Type | null) => {
+    if (t == null) { return 'a type'; }
+    let shown = `\`${typeToString(t)}\``;
+    return match (getNonNullableType(baseType(t))) {
+      case ClassType: `the class ${shown}`
+      case InterfaceType: `the interface ${shown}`
+      case _: shown
+    };
+  };
+  let operand = (e: Node) => {
+    let path = standInPathText(e);
+    if (path != null) { return `\`${path}\``; }
+    let t = model.getNodeType(e);
+    return if (t == null) 'a value' else `a value of \`${typeToString(t)}\``;
+  };
+  if (expr is IsExpression) {
+    return `tests ${operand(expr.expression)} against ${named(model.getNodeType(expr.typeAnnotation))}`;
+  }
+  if (expr is AsExpression) {
+    return `casts ${operand(expr.expression)} to ${named(model.getNodeType(expr))}`;
+  }
+  if (expr is MatchExpression) {
+    return `matches on ${operand(expr.discriminant)}`;
+  }
+  if (expr is AssignmentExpression) {
+    return `stores into ${operand(expr.left)}, a 'scoped' field of a type parameter's type`;
+  }
+  if (expr is MemberExpression) {
+    return `takes ${operand(expr)}, an owner field of a type parameter's type`;
+  }
+  if (reason.startsWith('intrinsic ')) {
+    return `calls the intrinsic \`${reason.sliceBytes(10, reason.length)}\` at a type parameter`;
+  }
+  return `uses a ${reason}`;
+}
+
+function checkStandInLiteralPattern(pat: Node, standIn: ClassType): void {
+  if (pat is LiteralPattern || pat is NumberLiteral || pat is StringLiteral || pat is BooleanLiteral) {
+    throw new StandInAbandon(pat, `tests a value of \`${typeParameterNameOf(standIn)}\` against a literal pattern`);
+  }
+  if (pat is AsPattern) {
+    checkStandInLiteralPattern(pat.pattern, standIn);
+  } else if (pat is BindingPattern) {
+    checkStandInLiteralPattern(pat.pattern, standIn);
+  } else if (pat is LogicalPattern) {
+    checkStandInLiteralPattern(pat.left, standIn);
+    checkStandInLiteralPattern(pat.right, standIn);
+  }
+}
+
+function checkStandInBody(cx: LoweringContext, root: Node | null): void {
+  if (root == null) {
+    return;
+  }
+  walk(root, (n) => {
+    if (n !== root && (n is FunctionExpression || n is FunctionDeclaration ||
+        n is ClassDeclaration || n is MethodDefinition || n is AccessorDeclaration)) {
+      return false;
+    }
+    if (n is Expression) {
+      let reason = standInExpressionDependence(cx, n);
+      if (reason != null) {
+        throw new StandInAbandon(n, describeStandInDependence(cx, n, reason));
+      }
+    }
+    if (n is LetPatternCondition) {
+      let initT = cx.substitutedNodeType(n.init);
+      if (initT != null) {
+        let base = getNonNullableType(unwrapAliasesOnly(initT));
+        if (base is ClassType && cx.isStandIn(base)) {
+          checkStandInLiteralPattern(n.pattern as Node, base);
+        }
+      }
+    }
+    return true;
+  }, (_) => {});
 }

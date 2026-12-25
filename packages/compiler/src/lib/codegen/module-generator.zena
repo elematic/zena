@@ -57,8 +57,8 @@ import { BuildVerifier, IrBody, IrScratch, LoweredBodySink } from './ir/ir.zena'
 import { runConcretize } from './ir/concretize.zena';
 import { OpenBody, verifyOpenIr } from './ir/open-ir.zena';
 import {
-  OpenLowerResult, lowerAccessorToOpenIrResult, lowerClosureToOpenIrResult,
-  lowerConstructorToOpenIrResult, lowerFunctionToOpenIrResult,
+  OpenLowerResult, lowerAccessorToOpenIrResult, lowerClauseOnlyToOpenIrResult,
+  lowerClosureToOpenIrResult, lowerConstructorToOpenIrResult, lowerFunctionToOpenIrResult,
   lowerMethodToOpenIrResult, lowerModuleAccessorToOpenIrResult,
 } from './ir/open-lower.zena';
 import { specializeClassInvariantBody, specializeOpenBody } from './ir/open-specialize.zena';
@@ -965,7 +965,11 @@ export final class ModuleGenerator {
         // kept for class flow, an abandoned one as a function with no
         // body, which the analysis reads as code it cannot see.
         try {
-          let lowered = lowerFunction(wasm, wasmFunc);
+          let openSpecialized = if (this.useOpenLower) this.#tryOpenLower(wasm, wasmFunc) else null;
+          if (openSpecialized != null) {
+            this.openLoweredCount += 1;
+          }
+          let lowered = openSpecialized ?? lowerFunction(wasm, wasmFunc);
           // A `gen` or `async` function's body is the state machine the
           // split made, which is what the rest of the module calls. The
           // sink received the body from before the split.
@@ -987,10 +991,14 @@ export final class ModuleGenerator {
         continue;
       }
       if (verifyHook != null) {
-        // Single-lowering verification build: lower directly with every
+        // Single-lowering verification build: lower via Open ZIR with every
         // clause recorded, deferring check-stripping and cleanup until
         // `verifyHook.finish()` returns the proved checks.
-        let lowered = lowerFunction(wasm, wasmFunc);
+        let openSpecialized = if (this.useOpenLower) this.#tryOpenLower(wasm, wasmFunc) else null;
+        if (openSpecialized != null) {
+          this.openLoweredCount += 1;
+        }
+        let lowered = openSpecialized ?? lowerFunction(wasm, wasmFunc);
         bodies.push(lowered);
         zirLowered += 1;
         continue;
@@ -1984,17 +1992,38 @@ export final class ModuleGenerator {
 
   /**
    * Attempts to lower `func` via pre-reachability Open ZIR and specialize it
-   * to a concrete `IrBody`, returning null when `func` is outside the current
-   * Open ZIR coverage slice.
+   * to a concrete `IrBody`, returning null for synthesized/compiler-generated
+   * functions that have no source AST body.
    */
   #tryOpenLower(wasm: WasmModule, func: WasmFunction): IrBody | null {
     if (func.isClassInvariant) {
       return specializeClassInvariantBody(wasm, func);
     }
+    if (func.isClauseOnly) {
+      let node = func.node;
+      if (node != null) {
+        var openCt = func.classType;
+        while (openCt != null && openCt.genericSource != null) {
+          openCt = openCt.genericSource;
+        }
+        let key = 'co:' + i32ToString(node.id as i32);
+        let openBody = this.#getOrBuildOpenBody(key, func.name ?? '<clause-only>', () => lowerClauseOnlyToOpenIrResult(
+          node,
+          openCt,
+          func.name ?? '<clause-only>',
+          func.model.sourcePath,
+          func.model,
+          true,
+        ));
+        if (openBody != null) {
+          return specializeOpenBody(openBody, wasm, func);
+        }
+      }
+      return null;
+    }
     let exp = func.explosion;
     if (func.isImport || func.intrinsic != null ||
         (exp != null && exp.forwarder === func) ||
-        func.isClauseOnly ||
         func.isGeneratorRamp || func.isAsyncRamp ||
         func.interfaceTrampolineTarget != null ||
         func.importWrapperTarget != null ||

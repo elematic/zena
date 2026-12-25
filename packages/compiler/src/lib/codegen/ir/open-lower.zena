@@ -302,6 +302,114 @@ export function lowerClosureToOpenIrResult(
 }
 
 /**
+ * Lowers a clause-only declaration without a body (`WasmFunction.isClauseOnly`:
+ * an interface `MethodSignature` or abstract `MethodDefinition`) to
+ * pre-reachability Open ZIR. Entry parameters and `requires` checks end in
+ * `unreachable`; an unreachable return block carries the `ensures` checks.
+ */
+export function lowerClauseOnlyToOpenIrResult(
+  node: Node,
+  ownerClass: ClassType | null,
+  name: String,
+  unitPath: String,
+  model: SemanticModel,
+  recordSources: boolean = true,
+): OpenLowerResult {
+  try {
+    var params: GrowableArray<Parameter> | null = null;
+    var contracts: GrowableArray<ContractClause> | null = null;
+    var ownerType: Type | null = ownerClass;
+    var fnType: FunctionType | null = null;
+    if (node is MethodDefinition) {
+      params = node.params;
+      contracts = node.contracts;
+      let rawT = model.getNodeType(node as Node);
+      if (rawT is FunctionType) {
+        fnType = rawT;
+      } else if (ownerClass != null) {
+        let key = memberKeyOf(model, node.name);
+        let mi = lookupClassMember(ownerClass, key);
+        if (mi is MethodInfo && mi.type is FunctionType) {
+          let miFt = mi.type as FunctionType;
+          let ovs = miFt.overloads;
+          if (ovs != null) {
+            for (let ov in ovs) {
+              if (ov.info?.declaration === node) {
+                fnType = ov;
+                break;
+              }
+            }
+          } else {
+            fnType = miFt;
+          }
+        }
+      }
+    } else if (node is MethodSignature) {
+      params = node.params;
+      contracts = node.contracts;
+      let parent = model.getParent(node as Node);
+      let pType = if (parent != null) model.getNodeType(parent) else null;
+      if (pType is InterfaceType) {
+        ownerType = pType;
+        let key = memberKeyOf(model, node.name);
+        if (let (true, mi) = pType.members.get(key)) {
+          if (mi is MethodInfo && mi.type is FunctionType) {
+            let miFt = mi.type as FunctionType;
+            let ovs = miFt.overloads;
+            if (ovs != null) {
+              for (let ov in ovs) {
+                if (ov.info?.declaration === node) {
+                  fnType = ov;
+                  break;
+                }
+              }
+            } else {
+              fnType = miFt;
+            }
+          }
+        }
+      }
+      if (fnType == null) {
+        let rawT = model.getNodeType(node as Node);
+        if (rawT is FunctionType) {
+          fnType = rawT;
+        }
+      }
+    }
+    if (params == null || ownerType == null || fnType == null) {
+      return new OpenLowerResult(null, 'unsupported clause-only declaration');
+    }
+    let lowerer = new OpenFunctionLowerer(
+      node,
+      params,
+      node,
+      contracts,
+      fnType,
+      name,
+      unitPath,
+      model,
+      recordSources,
+      ownerClass,
+      ownerClass,
+      null,
+      null,
+      null,
+      null,
+      0,
+      null,
+      false,
+      false,
+    );
+    return new OpenLowerResult(lowerer.lowerClauseOnly(ownerType), '');
+  } catch (e) {
+    if (e is OpenLowerUnsupported) {
+      return new OpenLowerResult(null, e.reason);
+    }
+    throw e;
+  }
+}
+
+/**
  * Lowers a single class invariant `clause` (taking `this: ownerClass`, returning
  * `void`) to pre-reachability Open ZIR for inline checking at construction
  * checkpoints or class-invariant verification.
@@ -2106,6 +2214,116 @@ final class OpenFunctionLowerer {
     return this.body;
   }
 
+  /**
+   * Lowers a clause-only declaration (`MethodDefinition` or `MethodSignature`):
+   * entry params + `requires` + `old(e)` -> `unreachable`, followed by an
+   * unreachable return block carrying the `ensures` clauses and `ret`.
+   */
+  lowerClauseOnly(ownerType: Type): OpenBody {
+    let fnType = this.fnType;
+    let params = this.params;
+    if (fnType.parameters.length != params.length) {
+      this.#bail('clause-only parameter count mismatch');
+    }
+    let ownerCanon = canonicalType(ownerType);
+    if (!isSupportedValueType(ownerCanon)) {
+      this.#bail('unsupported clause-only receiver type');
+    }
+    for (let pt in fnType.parameters) {
+      if (!isSupportedValueType(pt)) {
+        this.#bail('unsupported clause-only parameter type');
+      }
+    }
+    let retT = canonicalType(fnType.returnType);
+    let isVoidRet = isVoidOrNeverType(retT);
+    if (!isVoidRet && !isSupportedValueType(retT)) {
+      this.#bail('unsupported clause-only return type');
+    }
+
+    this.returnSemType = retT;
+    this.body = new OpenBody(
+      this.name,
+      this.unitPath,
+      1 + params.length,
+      if (isVoidRet) new OpenVoid() as OpenType else this.#openTypeOf(retT),
+      fnType.typeParameters,
+    );
+    if (this.recordSources) {
+      this.body.sources = new OpenSources();
+    }
+    this.b = new OpenBuilder(this.body);
+    this.b.sourceNode = this.sourceNode;
+    let entry = this.b.newBlock();
+    this.thisVal = this.b.blockParam(entry, this.#openTypeOf(ownerCanon));
+    this.#recordValType(this.thisVal, ownerCanon);
+    let paramVals = new Array<i32>(params.length);
+    for (var i = 0; i < params.length; i += 1) {
+      let pt = canonicalType(fnType.parameters[i]);
+      let pVal = this.b.blockParam(entry, this.#openTypeOf(pt));
+      this.#recordValType(pVal, pt);
+      paramVals.push(pVal);
+      let pSym = this.model.resolveDeclaration(params[i].name as Node) ??
+          this.model.resolveDeclaration(params[i] as Node);
+      if (pSym != null) {
+        this.#bindSymbol(pSym, pVal, pt);
+      }
+    }
+    this.b.switchTo(entry);
+    this.reachable = true;
+
+    var contracts = this.contracts;
+    if (this.sourceNode is MethodDefinition) {
+      contracts = this.#withInheritedContracts(this.sourceNode as MethodDefinition, contracts, paramVals);
+    }
+    if (contracts != null) {
+      for (let clause in contracts) {
+        if (!this.reachable) { break; }
+        if (clause.kind == ContractKind.Requires) {
+          this.#lowerContractClause(clause);
+        }
+      }
+      if (this.reachable) {
+        this.#collectAndLowerOlds(contracts);
+      }
+    }
+    if (this.reachable) {
+      this.b.unreachable();
+      this.reachable = false;
+    }
+
+    let returns = this.b.newBlock();
+    let resVal = if (isVoidRet) {
+      -1
+    } else {
+      let rp = this.b.blockParam(returns, this.#openTypeOf(retT));
+      this.#recordValType(rp, retT)
+    };
+    this.b.switchTo(returns);
+    this.reachable = true;
+    this.inEnsures = true;
+    if (contracts != null) {
+      for (let clause in contracts) {
+        if (!this.reachable) { break; }
+        if (clause.kind != ContractKind.Ensures) { continue; }
+        let resSym = this.model.resolveDeclaration(clause as Node);
+        if (resSym != null && resVal >= 0) {
+          this.#bindSymbol(resSym, resVal, retT);
+        }
+        this.#lowerContractClause(clause);
+      }
+    }
+    this.inEnsures = false;
+    if (this.reachable) {
+      if (resVal >= 0) {
+        this.b.ret(resVal);
+      } else {
+        this.b.retVoid();
+      }
+      this.reachable = false;
+    }
+    return this.body;
+  }
+
   #collectAffineDropFields(
     ct: ClassType,
     names: GrowableArray<String>,
@@ -2552,6 +2770,11 @@ final class OpenFunctionLowerer {
       this.ensuresResultVal = this.ensuresResultParam;
       for (let clause in contracts) {
         if (clause.kind == ContractKind.Ensures) {
+          let resSym = this.model.resolveDeclaration(clause as Node);
+          let sources = this.body.sources;
+          if (resSym != null && this.ensuresResultParam >= 0 && sources != null) {
+            sources.name(this.ensuresResultParam, resSym);
+          }
           this.#lowerContractClause(clause);
         }
       }
@@ -2801,7 +3024,6 @@ final class OpenFunctionLowerer {
     this.b.br(clauseB, emptyArgs());
     this.b.switchTo(clauseB);
     this.reachable = true;
-    let first = this.body.instCount();
     let cond = this.#lowerExpr(clause.condition, new BooleanType());
     if (!this.reachable) {
       this.thisAsInterface = prevThisIface;
@@ -2811,6 +3033,11 @@ final class OpenFunctionLowerer {
     let passB = this.b.newBlock();
     let failB = this.b.newBlock();
     let checkInst = this.b.brIf(cond, passB, emptyArgs(), failB, emptyArgs());
+    let first = if (this.body.blocks[clauseB].insts.length > 0) {
+      this.body.blocks[clauseB].insts[0]
+    } else {
+      checkInst
+    };
 
     this.b.switchTo(failB);
     let failRef = this.b.addRef(new OpenRefContractFail(contractFailureMessage(clause)));
@@ -8021,7 +8248,9 @@ final class OpenFunctionLowerer {
         this.b.brIf(test, okB, emptyArgs(), failBlock, emptyArgs());
         this.b.switchTo(okB);
         this.reachable = true;
-        narrowedVal = this.#recordValType(this.b.refCast(subject, this.#openTypeOf(targetC)), targetC);
+        if (pat.properties.length > 0) {
+          narrowedVal = this.#recordValType(this.b.refCast(subject, this.#openTypeOf(targetC)), targetC);
+        }
         for (let prop in pat.properties) {
           let pname = prop.name.name;
           if (pname.startsWith('#')) {

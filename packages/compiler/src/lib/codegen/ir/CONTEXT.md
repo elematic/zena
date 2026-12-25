@@ -32,14 +32,15 @@ removes — the verifier rejects unreachable blocks, so those two are a
 pair. DCE runs last to sweep what folding and GVN left unused.
 
 User-written functions, methods, constructors, accessors, closures,
-exploded cores, and class invariants lower once per declaration to
+exploded cores, clause-only stubs, presplit `gen`/`async` bodies, stand-in
+generics, and class invariants lower once per declaration to
 pre-reachability Open ZIR (`open-lower.zena`) and specialize per
 monomorphized `WasmFunction` via `specializeOpenBody`
-(`open-specialize.zena`). `lowerFunction` (`lowering.zena`) handles
-synthesized non-AST helpers (trampolines, wrappers, adapters, structural
-eq/hash, message codecs, explosion forwarders, module globals, and
-default/case-class constructors) as well as verification-only builds
-until `packages/verifier` runs directly on Open ZIR.
+(`open-specialize.zena`), including verification compiles
+(`compileForVerification`, `zena check --verify`, and `zena build --verify`).
+`lowerFunction` (`lowering.zena`) handles synthesized non-AST helpers
+(trampolines, wrappers, adapters, structural eq/hash, message codecs,
+explosion forwarders, module globals, and default/case-class constructors).
 
 The module pass is two-phase: every body is lowered, optimized, and
 verified (and retained) before any is emitted. Between the phases, at
