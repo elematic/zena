@@ -4013,6 +4013,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       null
     };
     let bodyScope = mixinScopeOfNode(model, root);
+    let wasm = this.pass.wasm;
+    let needSources = wasm.loweredBodySink != null || wasm.lowersEveryClause || wasm.keepSourcesAfterSink;
 
     if (root is FunctionExpression) {
       let parent = model.getParent(root);
@@ -4022,7 +4024,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       let summary = if (isTopLevelFn) {
         let key = 'fn:' + i32ToString(root.id as i32);
         this.#getOrBuildOpenSummary(key, () => lowerFunctionToOpenIrResult(
-          root, '<anon>', model.sourcePath, model, true,
+          root, '<anon>', model.sourcePath, model, needSources,
         ))
       } else {
         let key = if (openCt != null) {
@@ -4031,7 +4033,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           'cl:' + i32ToString(root.id as i32)
         };
         this.#getOrBuildOpenSummary(key, () => lowerClosureToOpenIrResult(
-          root, openCt, '<closure>', model.sourcePath, model, true, openDecl,
+          root, openCt, '<closure>', model.sourcePath, model, needSources, openDecl,
         ))
       };
       if (summary == null) {
@@ -4051,7 +4053,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           if (declNode is ClassDeclaration) {
             let key = `c:${i32ToString(root.id as i32)}:0:${getClassKey(openCt) as String}`;
             let summary = this.#getOrBuildOpenSummary(key, () => lowerConstructorToOpenIrResult(
-              root, declNode, openCt, 0, '<ctor>', model.sourcePath, model, true,
+              root, declNode, openCt, 0, '<ctor>', model.sourcePath, model, needSources,
             ));
             if (summary == null) {
               return false;
@@ -4064,7 +4066,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
       let key = `m:${i32ToString(root.id as i32)}:${getClassKey(openCt) as String}`;
       let summary = this.#getOrBuildOpenSummary(key, () => lowerMethodToOpenIrResult(
-        root, openCt, methName, model.sourcePath, model, true, openDecl,
+        root, openCt, methName, model.sourcePath, model, needSources, openDecl,
       ));
       if (summary == null) {
         return false;
@@ -4080,7 +4082,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       if (root.getter != null) {
         let key = `a:${i32ToString(root.id as i32)}${if (isStatic) ':s' else ':i'}:${getClassKey(openCt) as String}`;
         getterSummary = this.#getOrBuildOpenSummary(key, () => lowerAccessorToOpenIrResult(
-          root as Node, openCt, isStatic, '<accessor>', model.sourcePath, model, true, openDecl,
+          root as Node, openCt, isStatic, '<accessor>', model.sourcePath, model, needSources, openDecl,
         ));
         if (getterSummary == null) {
           return false;
@@ -4091,7 +4093,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       if (setter != null) {
         let sKey = `a:${i32ToString(setter.id as i32)}${if (isStatic) ':s' else ':i'}:${getClassKey(openCt) as String}`;
         setterSummary = this.#getOrBuildOpenSummary(sKey, () => lowerAccessorToOpenIrResult(
-          setter, openCt, isStatic, '<accessor>', model.sourcePath, model, true, openDecl,
+          setter, openCt, isStatic, '<accessor>', model.sourcePath, model, needSources, openDecl,
         ));
         if (setterSummary == null) {
           return false;
@@ -4111,7 +4113,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       let isStatic = parentAcc is AccessorDeclaration && parentAcc.isStatic;
       let key = `a:${i32ToString((root as Node).id as i32)}${if (isStatic) ':s' else ':i'}:${getClassKey(openCt) as String}`;
       let summary = this.#getOrBuildOpenSummary(key, () => lowerAccessorToOpenIrResult(
-        root as Node, openCt, isStatic, '<accessor>', model.sourcePath, model, true, openDecl,
+        root as Node, openCt, isStatic, '<accessor>', model.sourcePath, model, needSources, openDecl,
       ));
       if (summary == null) {
         return false;
@@ -4125,7 +4127,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       if (root.getter != null) {
         let gKey = `ma:${i32ToString(root.id as i32)}:g`;
         getterSummary = this.#getOrBuildOpenSummary(gKey, () => lowerModuleAccessorToOpenIrResult(
-          root, false, '<module-accessor>', model.sourcePath, model, true,
+          root, false, '<module-accessor>', model.sourcePath, model, needSources,
         ));
         if (getterSummary == null) {
           return false;
@@ -4135,7 +4137,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       if (root.setter != null) {
         let sKey = `ma:${i32ToString(root.id as i32)}:s`;
         setterSummary = this.#getOrBuildOpenSummary(sKey, () => lowerModuleAccessorToOpenIrResult(
-          root, true, '<module-accessor>', model.sourcePath, model, true,
+          root, true, '<module-accessor>', model.sourcePath, model, needSources,
         ));
         if (setterSummary == null) {
           return false;

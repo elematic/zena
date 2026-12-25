@@ -419,8 +419,25 @@ export final class OpenMoveEvent {
   );
 }
 
+/**
+ * Specialization guard on a conditional `#lowerFinallyRegion` (`try_br` and its
+ * cancel/throw replay epilogue). When the guard evaluates to false during
+ * specialization, handler edges and the cancel/throw replay epilogue are elided
+ * so inactive disposal/cancellation/generic-drop machinery leaves zero
+ * `try_table` or exception-payload overhead.
+ */
+export sealed class OpenTryGuard {
+  case OpenTryGuardGeneratorDisposal
+  case OpenTryGuardScopeCancellation
+  case OpenTryGuardTypeDrop(type: Type)
+  case OpenTryGuardSpecClauses
+  case OpenTryGuardDebugClauses
+}
+
 /** Source-level metadata attached to an `OpenBody` for flow checks and verification. */
 export final class OpenSources {
+  /** When false, only `clauses` and `olds` are recorded (skips per-instruction nodes, names, and flow events). */
+  recordDetails: boolean;
   nodes = new Array<Node | null>();
   names = new HashMap<i32, GrowableArray<Symbol>>();
   variables = new HashMap<i32, Symbol>();
@@ -429,35 +446,43 @@ export final class OpenSources {
   borrowEvents = new Array<OpenBorrowEvent>();
   moveEvents = new Array<OpenMoveEvent>();
 
+  new(this.recordDetails = true);
+
   noteBorrowBirth(block: i32, pos: i32, sym: Symbol): void {
+    if (!this.recordDetails) { return; }
     this.borrowEvents.push(new OpenBorrowEvent(block, pos, sym.id, sym.name, true));
   }
 
   noteBorrowUse(block: i32, pos: i32, sym: Symbol, expr: Node): void {
+    if (!this.recordDetails) { return; }
     this.borrowEvents.push(
       new OpenBorrowEvent(block, pos, sym.id, sym.name, false, expr.id as i32, expr.loc),
     );
   }
 
   noteMoveBirth(block: i32, pos: i32, sym: Symbol): void {
+    if (!this.recordDetails) { return; }
     this.moveEvents.push(
       new OpenMoveEvent(block, pos, sym.id, sym.name, OpenMoveKind.Birth),
     );
   }
 
   noteMoveUse(block: i32, pos: i32, sym: Symbol, expr: Node): void {
+    if (!this.recordDetails) { return; }
     this.moveEvents.push(
       new OpenMoveEvent(block, pos, sym.id, sym.name, OpenMoveKind.Use, expr.id as i32, expr.loc),
     );
   }
 
   noteMoveKill(block: i32, pos: i32, sym: Symbol, expr: Node): void {
+    if (!this.recordDetails) { return; }
     this.moveEvents.push(
       new OpenMoveEvent(block, pos, sym.id, sym.name, OpenMoveKind.Move, expr.id as i32, expr.loc),
     );
   }
 
   noteInstruction(inst: i32, node: Node | null): void {
+    if (!this.recordDetails) { return; }
     while (this.nodes.length < inst) {
       this.nodes.push(null);
     }
@@ -465,6 +490,7 @@ export final class OpenSources {
   }
 
   name(value: i32, sym: Symbol): void {
+    if (!this.recordDetails) { return; }
     if (let (true, existing) = this.names.get(value)) {
       for (let s in existing) {
         if (s.id == sym.id) {
@@ -511,6 +537,10 @@ export final class OpenBody {
   blocks = new Array<IrBlock>();
   instBlock = new Array<i32>();
   tryJoin = new HashMap<i32, i32>();
+  /** Optional specialization guard per `try_br` instruction id. */
+  tryGuards = new HashMap<i32, OpenTryGuard>();
+  /** Optional specialization guard per finally cancel/throw replay block id. */
+  finallyEpilogueGuards = new HashMap<i32, OpenTryGuard>();
 
   var sources: OpenSources | null = null;
 
@@ -1225,6 +1255,7 @@ export function checkOpenIr(body: OpenBody): GrowableArray<String> {
   let nRefs = body.refTable.length;
 
   // Check every block's params, instructions, terminator, and edge arity.
+  let ops = new Array<i32>();
   for (var bi = 0; bi < nBlocks; bi += 1) {
     let blk = body.blocks[bi];
     for (let p in blk.params) {
@@ -1281,7 +1312,7 @@ export function checkOpenIr(body: OpenBody): GrowableArray<String> {
           errors.push(`%${inst} (${irOpName(op)}): invalid target type index ${ti}`);
         }
       }
-      let ops = new Array<i32>();
+      ops.clear();
       body.appendValueOperands(inst, ops);
       for (let v in ops) {
         if (v < 0 || v >= nInst) {

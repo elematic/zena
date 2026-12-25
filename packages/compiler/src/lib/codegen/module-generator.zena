@@ -657,6 +657,9 @@ export final class ModuleGenerator {
     // of the bodies discovery checked on demand.
     wasm.noteTupleJoins(this.program.units);
     wasm.settleTupleSlots();
+    // Summaries are only consulted during discovery; release them before
+    // lowering and optimization so they do not inflate the live GC heap.
+    wasm.openSummaryCache.clear();
     performance.end(tDiscovery);
 
 
@@ -1012,28 +1015,36 @@ export final class ModuleGenerator {
       // Lowering failures throw: a bail is a compiler bug, not a
       // coverage gap.
       var body: IrBody | null = null;
+      var alreadyConcretized = false;
       if (this.useOpenLower) {
-        let openSpecialized = this.#tryOpenLower(wasm, wasmFunc);
+        let openSpecialized = this.#tryOpenLower(wasm, wasmFunc, scratch, this.optLevel > 0);
         if (openSpecialized != null) {
           body = openSpecialized;
+          alreadyConcretized = true;
           this.openLoweredCount += 1;
         }
       }
       if (body == null) {
         body = lowerFunction(wasm, wasmFunc);
         if (this.openLowerCheck) {
-          let openSpecialized = this.#tryOpenLower(wasm, wasmFunc);
+          let openSpecialized = this.#tryOpenLower(wasm, wasmFunc, scratch, true);
           if (openSpecialized != null) {
             runPerFunctionCleanup(wasmFunc, openSpecialized);
             this.openLoweredCount += 1;
           }
         }
       }
-      runConcretize(wasm, wasmFunc, body, null);
+      if (!alreadyConcretized) {
+        runConcretize(wasm, wasmFunc, body, null);
+      }
       runPerFunctionCleanup(wasmFunc, body);
       bodies.push(body);
       zirLowered += 1;
     }
+    // Every reached body is now specialized into concrete ZIR; drop cached
+    // OpenBody trees so the optimization loop, value analysis, and emission
+    // do not trace them on every GC cycle.
+    wasm.openBodyCache.clear();
     performance.end(tLower);
     if (verifyOnly) {
       // The verifier's compile ends here. A sink that wants class flow
@@ -2001,7 +2012,12 @@ export final class ModuleGenerator {
    * to a concrete `IrBody`, returning null for synthesized/compiler-generated
    * functions that have no source AST body.
    */
-  #tryOpenLower(wasm: WasmModule, func: WasmFunction): IrBody | null {
+  #tryOpenLower(
+    wasm: WasmModule,
+    func: WasmFunction,
+    scratch: IrScratch | null = null,
+    skipCleanup: boolean = false,
+  ): IrBody | null {
     if (func.isClassInvariant) {
       return specializeClassInvariantBody(wasm, func);
     }
@@ -2022,7 +2038,7 @@ export final class ModuleGenerator {
           true,
         ));
         if (openBody != null) {
-          return specializeOpenBody(openBody, wasm, func);
+          return specializeOpenBody(openBody, wasm, func, null, scratch, skipCleanup);
         }
       }
       return null;
@@ -2044,6 +2060,7 @@ export final class ModuleGenerator {
         func.checksHostArguments || func.hostCheckedImport != null) {
       return null;
     }
+    let needSources = wasm.loweredBodySink != null || wasm.lowersEveryClause || wasm.keepSourcesAfterSink;
     let modAcc = func.moduleAccessorDecl;
     if (modAcc != null) {
       let key = `ma:${i32ToString((modAcc as Node).id as i32)}${if (func.isModuleAccessorSetter) ':s' else ':g'}`;
@@ -2053,12 +2070,12 @@ export final class ModuleGenerator {
         func.name ?? '<module-accessor>',
         func.model.sourcePath,
         func.model,
-        true,
+        needSources,
       ));
       if (openBody == null) {
         return null;
       }
-      return specializeOpenBody(openBody, wasm, func);
+      return specializeOpenBody(openBody, wasm, func, null, scratch, skipCleanup);
     }
     let node = func.node;
     let allowDeclaring = func.declaringType == null || func.declaringType === func.classType ||
@@ -2086,13 +2103,13 @@ export final class ModuleGenerator {
           func.name ?? '<closure>',
           func.model.sourcePath,
           func.model,
-          true,
+          needSources,
           openDecl,
         ));
         if (openBody == null) {
           return null;
         }
-        return specializeOpenBody(openBody, wasm, func);
+        return specializeOpenBody(openBody, wasm, func, null, scratch, skipCleanup);
       }
       return null;
     }
@@ -2106,12 +2123,12 @@ export final class ModuleGenerator {
         func.name ?? '<anon>',
         func.model.sourcePath,
         func.model,
-        true,
+        needSources,
       ));
       if (openBody == null) {
         return null;
       }
-      return specializeOpenBody(openBody, wasm, func);
+      return specializeOpenBody(openBody, wasm, func, null, scratch, skipCleanup);
     }
     let ct = func.classType;
     if (node is MethodDefinition && ct != null && allowDeclaring) {
@@ -2145,12 +2162,12 @@ export final class ModuleGenerator {
             func.name ?? '<ctor>',
             func.model.sourcePath,
             func.model,
-            true,
+            needSources,
           ));
           if (openBody == null) {
             return null;
           }
-          return specializeOpenBody(openBody, wasm, func);
+          return specializeOpenBody(openBody, wasm, func, null, scratch, skipCleanup);
         }
         return null;
       }
@@ -2161,13 +2178,13 @@ export final class ModuleGenerator {
         func.name ?? '<method>',
         func.model.sourcePath,
         func.model,
-        true,
+        needSources,
         openDecl,
       ));
       if (openBody == null) {
         return null;
       }
-      return specializeOpenBody(openBody, wasm, func);
+      return specializeOpenBody(openBody, wasm, func, null, scratch, skipCleanup);
     }
     if ((node is AccessorDeclaration || node is SetterInfo) && ct != null && allowDeclaring) {
       var openCt = ct;
@@ -2187,13 +2204,13 @@ export final class ModuleGenerator {
         func.name ?? '<accessor>',
         func.model.sourcePath,
         func.model,
-        true,
+        needSources,
         openDecl,
       ));
       if (openBody == null) {
         return null;
       }
-      return specializeOpenBody(openBody, wasm, func);
+      return specializeOpenBody(openBody, wasm, func, null, scratch, skipCleanup);
     }
     return null;
   }

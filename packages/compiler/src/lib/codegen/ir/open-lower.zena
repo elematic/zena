@@ -106,7 +106,10 @@ import {
   OpenRefTemplateCheck, OpenRefTemplateLit, OpenRefTupleAdapt, OpenRefTupleGet,
   OpenRefTupleNew, OpenRefType, OpenRefTypeTest, OpenRefUiTemplateGlobal,
   OpenRefUnionCall, OpenRefUnwrapUnionPair, OpenRefIntrinsic, OpenRefExactClassTest,
-  OpenSemantic, OpenShieldScope, OpenSources, OpenTagKind, OpenType, OpenVoid, openTypeKey,
+  OpenSemantic, OpenShieldScope, OpenSources, OpenTagKind, OpenTryGuard,
+  OpenTryGuardDebugClauses, OpenTryGuardGeneratorDisposal,
+  OpenTryGuardScopeCancellation, OpenTryGuardSpecClauses,
+  OpenTryGuardTypeDrop, OpenType, OpenVoid, openTypeKey,
 } from './open-ir.zena';
 
 /** Result of attempting to lower a function to Open ZIR. */
@@ -1743,7 +1746,7 @@ final class OpenFunctionLowerer {
       let vi = this.b.newVar(this.#openTypeOf(pt));
       this.vars[sym.id] = vi;
       this.b.varSet(vi, pVal);
-      if (sources != null) {
+      if (sources != null && sources.recordDetails) {
         sources.variables[vi] = sym;
       }
     } else {
@@ -2410,6 +2413,7 @@ final class OpenFunctionLowerer {
           this.#emitSymbolDrop(symId);
         },
         true,
+        this.#dropGuardForSym(symId),
       );
     }
     if (fIdx < fieldNames.length) {
@@ -2441,6 +2445,7 @@ final class OpenFunctionLowerer {
           this.#emitDropVal(fVal, fType);
         },
         true,
+        this.#dropGuardForType(fType),
       );
     }
     let canTailRet = (this.bodyNode is IfExpression || this.bodyNode is MatchExpression) &&
@@ -2487,6 +2492,38 @@ final class OpenFunctionLowerer {
       return this.#cellRead(cellRef, this.bindingTypes[symId]);
     }
     return -1;
+  }
+
+  #dropGuardForType(rawT: Type): OpenTryGuard | null {
+    return if (typeContainsTypeParameter(rawT)) {
+      new OpenTryGuardTypeDrop(rawT)
+    } else {
+      null
+    };
+  }
+
+  #mutableInvariantTryGuard(): OpenTryGuard | null {
+    let invs = this.activeMutableInvariants;
+    if (invs == null || invs.length == 0) {
+      return new OpenTryGuardSpecClauses();
+    }
+    var hasDebug = false;
+    for (let inv in invs) {
+      if (inv.clause.mode != ContractMode.Spec && inv.clause.mode != ContractMode.Debug) {
+        return null;
+      }
+      if (inv.clause.mode == ContractMode.Debug) {
+        hasDebug = true;
+      }
+    }
+    return if (hasDebug) new OpenTryGuardDebugClauses() else new OpenTryGuardSpecClauses();
+  }
+
+  #dropGuardForSym(symId: SymbolId): OpenTryGuard | null {
+    let rawT = if (let (true, rt) = this.rawBindingTypes.get(symId)) rt
+      else if (let (true, bt) = this.bindingTypes.get(symId)) bt
+      else null;
+    return if (rawT != null) this.#dropGuardForType(rawT) else null;
   }
 
   #emitSymbolDrop(symId: SymbolId): void {
@@ -2615,6 +2652,7 @@ final class OpenFunctionLowerer {
         this.#emitSymbolDrop(symId);
       },
       true,
+      this.#dropGuardForSym(symId),
     );
   }
 
@@ -2666,6 +2704,7 @@ final class OpenFunctionLowerer {
         this.#emitSymbolDrop(symId);
       },
       true,
+      this.#dropGuardForSym(symId),
     );
   }
 
@@ -3016,12 +3055,14 @@ final class OpenFunctionLowerer {
             let endBlock = this.b.currentBlock();
             let endPos = this.body.blocks[endBlock].insts.length;
             this.oldValues[nid] = val;
-            let sources = this.body.sources;
-            if (sources != null) {
-              sources.olds.push(new OpenOldValue(
-                n, clause, val, first, last, startBlock, startPos, endBlock, endPos,
-              ));
+            var sources = this.body.sources;
+            if (sources == null) {
+              sources = new OpenSources(false);
+              this.body.sources = sources;
             }
+            sources.olds.push(new OpenOldValue(
+              n, clause, val, first, last, startBlock, startPos, endBlock, endPos,
+            ));
           }
           return false;
         }
@@ -3071,13 +3112,15 @@ final class OpenFunctionLowerer {
     this.b.callFunc(failRef, emptyArgs(), null);
     this.b.unreachable();
 
-    let sources = this.body.sources;
-    if (sources != null) {
-      sources.clauses.push(new OpenClauseCheck(
-        clause, cond, first, checkInst, passB, clauseB, 0,
-        header, subject, isFact, false, isRuntimeOnly,
-      ));
+    var sources = this.body.sources;
+    if (sources == null) {
+      sources = new OpenSources(false);
+      this.body.sources = sources;
     }
+    sources.clauses.push(new OpenClauseCheck(
+      clause, cond, first, checkInst, passB, clauseB, 0,
+      header, subject, isFact, false, isRuntimeOnly,
+    ));
 
     this.b.switchTo(passB);
     this.reachable = true;
@@ -3398,6 +3441,7 @@ final class OpenFunctionLowerer {
             this.#emitSymbolDrop(symId);
           },
           toBlockEnd,
+          this.#dropGuardForSym(symId),
         );
         openVars.delete(symId as i32);
         if (!this.reachable) { return -1; }
@@ -3553,6 +3597,7 @@ final class OpenFunctionLowerer {
         this.#emitSymbolDrop(symId);
       },
       true,
+      this.#dropGuardForSym(symId),
     );
   }
 
@@ -3690,6 +3735,7 @@ final class OpenFunctionLowerer {
             this.b.callFunc(exitRef, oneArg(savedScope), null);
           },
           true,
+          new OpenTryGuardScopeCancellation(),
         );
       }
       case _: {
@@ -3950,7 +3996,7 @@ final class OpenFunctionLowerer {
       let vi = this.b.newVar(this.#openTypeOf(t));
       this.vars[sym.id] = vi;
       this.b.varSet(vi, val);
-      if (sources != null) {
+      if (sources != null && sources.recordDetails) {
         sources.variables[vi] = sym;
       }
     } else {
@@ -4839,6 +4885,7 @@ final class OpenFunctionLowerer {
         this.b.callFunc(dref, oneArg(iter), null);
       },
       true,
+      new OpenTryGuardGeneratorDisposal(),
     );
   }
 
@@ -6087,9 +6134,11 @@ final class OpenFunctionLowerer {
     let param = this.b.blockParam(mergeB, bOpen);
     this.#recordValType(param, bt);
     if (isAnd) {
-      this.b.brIf(left, rhsB, emptyArgs(), mergeB, oneArg(left));
+      let zero = this.b.constI32(0, bOpen);
+      this.b.brIf(left, rhsB, emptyArgs(), mergeB, oneArg(zero));
     } else {
-      this.b.brIf(left, mergeB, oneArg(left), rhsB, emptyArgs());
+      let one = this.b.constI32(1, bOpen);
+      this.b.brIf(left, mergeB, oneArg(one), rhsB, emptyArgs());
     }
     this.b.switchTo(rhsB);
     this.reachable = true;
@@ -7792,6 +7841,10 @@ final class OpenFunctionLowerer {
       };
       let tryInst = this.b.tryBr(tagRef, callB, emptyArgs(), catchB, emptyArgs());
       this.body.tryJoin[tryInst] = joinB;
+      let invGuard = this.#mutableInvariantTryGuard();
+      if (invGuard != null) {
+        this.b.body.tryGuards[tryInst] = invGuard;
+      }
       this.b.switchTo(callB);
       this.reachable = true;
       if (isVoidRet) {
@@ -9642,6 +9695,7 @@ final class OpenFunctionLowerer {
     lowerProtected: (scope: OpenFinallyScope, resultVar: i32) => void,
     lowerFinalizer: (scope: OpenFinallyScope) => void,
     finalizeOnNormal: boolean = true,
+    guard: OpenTryGuard | null = null,
   ): i32 {
     let i32t = new I32Type();
     let i32Open = this.#openTypeOf(i32t);
@@ -9660,9 +9714,13 @@ final class OpenFunctionLowerer {
 
     let cancelTagRef = this.b.addRef(new OpenRefTag(OpenTagKind.Cancellation));
     let excTagRef = this.b.addRef(new OpenRefTag(OpenTagKind.Exception));
-    this.b.tryBr(cancelTagRef, midB, emptyArgs(), ehCancelB, emptyArgs());
+    let cancelTry = this.b.tryBr(cancelTagRef, midB, emptyArgs(), ehCancelB, emptyArgs());
     this.b.switchTo(midB);
-    this.b.tryBr(excTagRef, protectedB, emptyArgs(), ehB, emptyArgs());
+    let excTry = this.b.tryBr(excTagRef, protectedB, emptyArgs(), ehB, emptyArgs());
+    if (guard != null) {
+      this.b.body.tryGuards[cancelTry] = guard;
+      this.b.body.tryGuards[excTry] = guard;
+    }
 
     this.finallyScopes.push(scope);
     this.b.switchTo(protectedB);
@@ -9799,6 +9857,9 @@ final class OpenFunctionLowerer {
     }
 
     // Cancellation replay.
+    if (guard != null) {
+      this.b.body.finallyEpilogueGuards[elseB] = guard;
+    }
     this.b.switchTo(elseB);
     this.reachable = true;
     let cancelArmB = this.b.newBlock();
@@ -9953,6 +10014,7 @@ final class OpenFunctionLowerer {
             this.reachable = true;
           },
           false,
+          new OpenTryGuardScopeCancellation(),
         )
       } else {
         this.#lowerTryBodyAndCatch(tryE, isVoid, resT)
@@ -9999,6 +10061,7 @@ final class OpenFunctionLowerer {
           this.reachable = true;
         },
         false,
+        new OpenTryGuardScopeCancellation(),
       );
     }
     return this.#lowerFinallyRegion(
