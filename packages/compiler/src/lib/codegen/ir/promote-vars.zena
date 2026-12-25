@@ -270,6 +270,7 @@ export function runPromoteVars(body: IrBody, scratch: IrScratch | null = null): 
 
   // Allocate SSA block parameters for each promoted variable's phi sites.
   let builder = new IrBuilder(body);
+  let sourcesForNames = body.sources;
   let blockPhiParams = new Array<GrowableArray<i32>>(numBlocks);
   for (var b = 0; b < numBlocks; b += 1) {
     let vars = blockPhiVars[b];
@@ -284,6 +285,11 @@ export function runPromoteVars(body: IrBody, scratch: IrScratch | null = null): 
       body.b.push(body.blocks[b].params.length);
       body.instBlock.push(b);
       body.blocks[b].params.push(pid);
+      if (sourcesForNames != null) {
+        if (let (true, sym) = sourcesForNames.variables.get(v)) {
+          sourcesForNames.name(pid, sym);
+        }
+      }
       params.push(pid);
     }
     blockPhiParams.push(params);
@@ -346,6 +352,11 @@ export function runPromoteVars(body: IrBody, scratch: IrScratch | null = null): 
             savedVarStack.push(v);
             savedValStack.push(curVal[v]);
             curVal[v] = rhs;
+            if (sourcesForNames != null && rhs >= 0) {
+              if (let (true, sym) = sourcesForNames.variables.get(v)) {
+                sourcesForNames.name(rhs, sym);
+              }
+            }
             body.opcode[inst] = IrOp.nop as i32;
             body.typeId[inst] = -1;
             body.a[inst] = -1;
@@ -395,12 +406,59 @@ export function runPromoteVars(body: IrBody, scratch: IrScratch | null = null): 
     }
   }
 
-  // Rewrite all value uses to their promoted SSA definitions.
+  // Rewrite all value uses (and source metadata references) to promoted SSA definitions.
   if (repl.size > 0) {
     let total = body.instCount();
     for (var i = 0; i < total; i += 1) {
       if (body.op(i) != IrOp.nop) {
         body.rewriteValueOperands(i, resolve);
+      }
+    }
+    if (sourcesForNames != null) {
+      for (let rec in sourcesForNames.clauses) {
+        if (rec.condition >= 0) {
+          rec.condition = resolve(rec.condition);
+        }
+      }
+      for (let old in sourcesForNames.olds) {
+        if (old.value >= 0) {
+          old.value = resolve(old.value);
+        }
+      }
+      for (let m in sourcesForNames.members) {
+        if (m.receiver >= 0) { m.receiver = resolve(m.receiver); }
+        if (m.value >= 0) { m.value = resolve(m.value); }
+        if (m.result >= 0) { m.result = resolve(m.result); }
+      }
+      for (let c in sourcesForNames.calls) {
+        for (var ai = 0; ai < c.args.length; ai += 1) {
+          c.args[ai] = resolve(c.args[ai]);
+        }
+        for (var ri = 0; ri < c.results.length; ri += 1) {
+          c.results[ri] = resolve(c.results[ri]);
+        }
+      }
+      for (let eq in sourcesForNames.equalities) {
+        if (eq.left >= 0) { eq.left = resolve(eq.left); }
+        if (eq.right >= 0) { eq.right = resolve(eq.right); }
+        if (eq.result >= 0) { eq.result = resolve(eq.result); }
+      }
+      for (let tt in sourcesForNames.typeTests) {
+        if (tt.value >= 0) { tt.value = resolve(tt.value); }
+        if (tt.result >= 0) { tt.result = resolve(tt.result); }
+      }
+      for (let rr in sourcesForNames.recordReads) {
+        if (rr.record >= 0) { rr.record = resolve(rr.record); }
+        if (rr.result >= 0) { rr.result = resolve(rr.result); }
+      }
+      for (let ic in sourcesForNames.interfaceCalls) {
+        if (ic.receiver >= 0) { ic.receiver = resolve(ic.receiver); }
+        for (var ai = 0; ai < ic.args.length; ai += 1) {
+          ic.args[ai] = resolve(ic.args[ai]);
+        }
+        for (var ri = 0; ri < ic.results.length; ri += 1) {
+          ic.results[ri] = resolve(ic.results[ri]);
+        }
       }
     }
   }
