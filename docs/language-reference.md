@@ -1795,6 +1795,9 @@ let alias = double;
 let result = apply(double, 21);   // 42
 ```
 
+A static method is a value in the same way. An instance method is not: call it,
+or wrap the call in a closure (`() => user.greet()`).
+
 #### Generics, generators, and async
 
 `function` declarations take type parameters, and the `gen` and `async`

@@ -1,0 +1,40 @@
+// @mode: check
+
+// An instance method is called; read as a value it is an error, where it
+// used to pass the checker and crash the compiler.
+
+interface Named {
+  name(): String;
+}
+
+class Url implements Named {
+  onOpen: () => void = () => {};
+  origin: String { get { return 'o'; } }
+  static parse(text: String): Url { return new Url(); }
+
+  host(): String { return 'h'; }
+  name(): String { return this.host(); }
+
+  bad(): () => String {
+    return this.host; // @error: Method 'host' cannot be used as a value
+  }
+}
+
+function call(f: () => String): String { return f(); }
+
+function read<T extends Named>(url: Url, named: Named, maybe: Url | null, one: T): void {
+  let text = `${url.host}`; // @error: Method 'host' cannot be used as a value
+  let same = url.host == null; // @error: Method 'host' cannot be used as a value
+  let host = url.host; // @error: Method 'host' cannot be used as a value
+  call(named.name); // @error: Method 'name' cannot be used as a value
+  let far = maybe?.host; // @error: Method 'host' cannot be used as a value
+  let generic = one.name; // @error: Method 'name' cannot be used as a value
+
+  // Called, and wrapped in a closure.
+  let called = `${url.host()} ${named.name()} ${one.name()} ${maybe?.host() ?? ''}`;
+  call(() => url.host());
+  // A field that holds a function, a getter and a static method are values.
+  let open = url.onOpen;
+  let origin = url.origin;
+  let parse = Url.parse;
+}
