@@ -1089,7 +1089,8 @@ function prepareOne(
 
 /**
  * Does the natural loop of header h (any backedge into h) contain a
- * suspension? Shared by both split passes — `suspendBlocks` holds the
+ * suspension, or a `try` around one whose handler is in the loop?
+ * Shared by both split passes — `suspendBlocks` holds the
  * yield_ blocks for generators and the await_ blocks for async.
  */
 export function loopContainsSuspend(
@@ -1131,6 +1132,20 @@ export function loopContainsSuspend(
   for (let sb in suspendBlocks) {
     if (inLoop.has(sb)) {
       return true;
+    }
+  }
+  // A suspension in a `try` whose body never completes normally
+  // (`while (true) { try { await f(); return; } catch (e) {} }`) reaches
+  // no backedge itself; the handler does. A resumption enters the region
+  // again, so its throw edge would lead into the loop past the header.
+  for (let r in collectTryRegions(body)) {
+    if (inLoop.has(r.catchTarget)) {
+      let region = growable([r]);
+      for (let sb in suspendBlocks) {
+        if (enclosingRegionsOf(cfg, region, sb).length > 0) {
+          return true;
+        }
+      }
     }
   }
   return false;

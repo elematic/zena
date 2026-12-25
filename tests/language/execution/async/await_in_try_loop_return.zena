@@ -1,0 +1,98 @@
+// @mode: run
+// @result: 777
+// A `try` in a loop whose body never completes normally: it returns, so
+// only the handler goes back to the loop's header. The suspension is not
+// on a path to the backedge itself, but a resumption enters the region
+// again and its throw leads there.
+import { Future } from 'zena:async';
+
+var tries = 0;
+
+async function ask(succeedsAt: i32): Future<i32> {
+  tries += 1;
+  let current = tries;
+  await Future.of(0);
+  if (current < succeedsAt) {
+    throw new Error('not yet');
+  }
+  return current;
+}
+
+/** Leaves with a plain `return`, or when the range ends. */
+async function retry(times: i32, succeedsAt: i32): Future<void> {
+  for (let _ in 0..times) {
+    try {
+      await ask(succeedsAt);
+      return;
+    } catch (_e) {
+    }
+  }
+}
+
+/** Only the `return` leaves the loop. */
+async function untilDone(succeedsAt: i32): Future<i32> {
+  while (true) {
+    try {
+      return await ask(succeedsAt);
+    } catch (_e) {
+    }
+  }
+}
+
+/** Breaks out of the loop instead. */
+async function breaks(succeedsAt: i32): Future<i32> {
+  var failures = 0;
+  while (true) {
+    try {
+      await ask(succeedsAt);
+      break;
+    } catch (_e) {
+      failures += 1;
+    }
+  }
+  return failures;
+}
+
+/** The handler goes on with the outer loop, past the inner one. */
+async function nested(succeedsAt: i32): Future<i32> {
+  var rounds = 0;
+  while (rounds < 10) {
+    rounds += 1;
+    try {
+      var i = 0;
+      while (true) {
+        i += await ask(succeedsAt);
+        if (i > 0) {
+          return rounds;
+        }
+      }
+    } catch (_e) {
+    }
+  }
+  return -1;
+}
+
+export async function main(): Future<i32> {
+  await retry(5, 3);
+  if (tries != 3) {
+    return -1;
+  }
+  tries = 0;
+  await retry(2, 9);
+  if (tries != 2) {
+    return -2;
+  }
+  tries = 0;
+  if (await untilDone(4) != 4) {
+    return -3;
+  }
+  tries = 0;
+  if (await breaks(3) != 2) {
+    return -4;
+  }
+  tries = 0;
+  if (await nested(3) != 3) {
+    return -5;
+  }
+  return 777;
+}
