@@ -1,0 +1,44 @@
+// @mode: run
+// @result: 3
+// @skip: the error is lost when the member called the function that threw (#1996)
+// An error thrown in a `cancel` block reaches whoever joins the group:
+// when the function that threw is the group's member, and when the
+// member called it.
+
+import {Future, TaskGroup} from 'zena:async';
+
+async function work(never: Future<i32>): Future<void> {
+  try {
+    await never;
+  } cancel {
+    throw new Error('the cleanup failed');
+  }
+}
+
+async function calls(never: Future<i32>): Future<void> {
+  await work(never);
+}
+
+async function fails(member: (never: Future<i32>) => Future<void>): Future<boolean> {
+  let group = new TaskGroup();
+  let never = new Future<i32>();
+  group.spawn(() => member(never));
+  group.cancel();
+  try {
+    await group.join();
+  } catch (e) {
+    return true;
+  }
+  return false;
+}
+
+export async function main(): Future<i32> {
+  var seen = 0;
+  if (await fails(work)) {
+    seen += 1;
+  }
+  if (await fails(calls)) {
+    seen += 2;
+  }
+  return seen;
+}

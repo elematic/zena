@@ -1,0 +1,144 @@
+// Stopping a worker of zena:worker: `stop()`, and dropping the worker,
+// cancel the worker's entry at its next `await`.
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue } from 'zena:assert';
+import { Completer, TaskGroup } from 'zena:async';
+import { Own } from 'zena:core';
+import {
+  ByteReceiver,
+  ByteSender,
+  Receiver,
+  Sender,
+  WorkerOutcome,
+  byteChannel,
+  spawn,
+  spawnWorker,
+  startWorker,
+} from 'zena:worker';
+
+/** What `doubles` sends from its `cancel` block. */
+let goodbye = -1;
+
+/**
+ * Answers each number with its double. When it is cancelled it sends
+ * `goodbye` first.
+ */
+async function doubles(numbers: Own<Receiver<i32>>, replies: Own<Sender<i32>>): Future<void> {
+  try {
+    for await (let number in numbers) {
+      await replies.send(number * 2);
+    }
+  } cancel {
+    shielded {
+      await replies.send(goodbye);
+    }
+  }
+}
+
+/** Returns at the first number. */
+async function returnsAtFirst(numbers: Own<Receiver<i32>>, replies: Own<Sender<i32>>): Future<void> {
+  for await (let number in numbers) {
+    return;
+  }
+}
+
+/** Echoes byte messages. */
+async function echoes(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  while (let (true, message) = await input.receive()) {
+    await output.send(message);
+  }
+}
+
+/**
+ * Starts a worker that never ends by itself and waits for it. Tells
+ * `started` when the worker runs.
+ */
+async function joinsForever(started: Completer<void>): Future<void> {
+  let worker = spawn(doubles);
+  isTrue(await worker.send(1));
+  if (let (true, reply) = await worker.receive()) {
+    started.complete();
+  }
+  await worker.join();
+}
+
+export let tests = suite('worker stop', () => {
+  test('a task that is cancelled while it joins a worker drops the worker', async () => {
+    let group = new TaskGroup();
+    let started = new Completer<void>();
+    group.spawn(() => joinsForever(started));
+    await started.future;
+    group.cancel();
+    await group.join();
+  });
+
+  test('stop cancels the entry at its await, and its cancel block runs', async () => {
+    let worker = spawn(doubles);
+    isTrue(await worker.send(21));
+    if (let (true, reply) = await worker.receive()) {
+      equal(reply, 42);
+    } else {
+      isTrue(false, 'no reply to 21');
+    }
+    // The worker now waits for the next number, and its input is open.
+    worker.stop();
+    if (let (true, reply) = await worker.receive()) {
+      equal(reply, goodbye);
+    } else {
+      isTrue(false, 'the cancel block sent nothing');
+    }
+    if (let (true, reply) = await worker.receive()) {
+      isTrue(false, `a reply after the entry ended: ${reply}`);
+    }
+    let finished = await worker.wait();
+    equal(finished.outcome, WorkerOutcome.Stopped);
+  });
+
+  test('join returns for a worker that was stopped', async () => {
+    let worker = spawn(doubles);
+    worker.stop();
+    // Twice is once.
+    worker.stop();
+    await worker.join();
+    equal((await worker.wait()).outcome, WorkerOutcome.Stopped);
+  });
+
+  test('stopping a worker that has ended does nothing', async () => {
+    let worker = spawn(returnsAtFirst);
+    isTrue(await worker.send(1));
+    await worker.join();
+    worker.stop();
+    equal((await worker.wait()).outcome, WorkerOutcome.Returned);
+  });
+
+  test('a worker with byte channels stops the same way', async () => {
+    let worker = spawnWorker(echoes);
+    isTrue(await worker.send(new FixedArray<u8>(3, 7 as u8)));
+    if (let (true, reply) = await worker.receive()) {
+      equal(reply.length, 3);
+    } else {
+      isTrue(false, 'no echo');
+    }
+    worker.stop();
+    await worker.join();
+    equal((await worker.wait()).outcome, WorkerOutcome.Stopped);
+  });
+
+  test('dropping a worker stops it', async () => {
+    // The program keeps the sending end of the worker's input, so the
+    // input stays open and the worker has no other reason to end.
+    let (input, inputEnd) = byteChannel();
+    let (outputEnd, output) = byteChannel();
+    dropsWorker(inputEnd, outputEnd);
+    // The worker's output closes when its entry has unwound.
+    if (let (true, message) = await output.receive()) {
+      isTrue(false, `a message from a worker that was dropped: ${message.length} bytes`);
+    }
+    isFalse(input.isClosed, 'the input closed, which would end the worker too');
+  });
+});
+
+/** Starts a worker on the two ends and drops its handle at once. */
+function dropsWorker(input: Own<ByteReceiver>, output: Own<ByteSender>): void {
+  let handle = startWorker(echoes, input, output);
+}

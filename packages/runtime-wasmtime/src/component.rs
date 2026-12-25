@@ -61,6 +61,7 @@ pub(crate) mod bindings {
             "zena:host/channels.[method]sender.send": async | trappable | store,
             "zena:host/channels.[method]receiver.receive": async | trappable | store,
             "zena:host/workers.[method]worker.wait": async | trappable | store,
+            "zena:host/workers.stopped": async | trappable | store,
         },
         with: {
             "zena:host/process.command": super::CommandState,
@@ -172,6 +173,12 @@ pub struct ComponentState {
     pub(crate) worker_failure: Option<(Vec<u8>, String)>,
     /// Whether this store is a worker's.
     pub(crate) is_worker: bool,
+    /// In a worker's store: becomes true when the worker's parent asks
+    /// it to stop.
+    pub(crate) worker_stop: Option<tokio::sync::watch::Receiver<bool>>,
+    /// In a worker's store: the worker said, with `cancelled`, that its
+    /// entry ended because it was asked to stop.
+    pub(crate) worker_cancelled: bool,
 }
 
 impl ComponentState {
@@ -201,6 +208,8 @@ impl ComponentState {
             worker_connection: None,
             worker_failure: None,
             is_worker: false,
+            worker_stop: None,
+            worker_cancelled: false,
         }
     }
 

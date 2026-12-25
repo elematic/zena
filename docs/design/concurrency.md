@@ -80,17 +80,19 @@ Built, with the document that describes each:
     field by field, `moveInto` puts an end in the `MessageWriter` and
     `takeFrom` takes it out of the `MessageReader` on the other side.
   - `for await` over a `Receiver<T>` and over a `Worker<In, Out>`.
-- The first part of [stage 3](#stage-3-lifetime): `await worker.join()`
+- The first parts of [stage 3](#stage-3-lifetime): `await worker.join()`
   waits for a worker to end, and throws if the worker failed. When the
   worker's entry threw an error, `join()` throws a copy of that error.
   A worker that failed and is dropped before the program learned of the
-  failure has it written to standard error
+  failure has it written to standard error. `worker.stop()`, and
+  dropping a worker, cancel the worker's entry at its next `await`
   ([What is built of stage 3](#what-is-built-of-stage-3)).
 
 Not built: the last part of stage 2, an encoder that a class writes for
 itself, which waits for a program that needs one
 ([What a copy skips](#what-a-copy-skips)); the rest of stage 3, which is
-stopping a worker; stages 4 to
+stopping a worker when its task group is cancelled, and ending a worker
+that never awaits; stages 4 to
 8 under [Design](#design); and starting a worker on a JavaScript host. The choices that are still open are listed under
 [Decisions](#decisions), each with a recommendation.
 
@@ -412,7 +414,7 @@ When `main`'s block ends, `worker` is dropped, and with it the parent's
 sender. The channel closes, the loop in `shout` ends, and the worker
 returns. In stages 1 and 2 that is the only way a parent ends a worker:
 a worker that does not read its input runs until the program exits.
-Stage 3 adds a request to stop.
+Stage 3 adds a request to stop, which a drop makes too.
 
 #### How a function reference reaches the worker
 
@@ -2277,9 +2279,12 @@ is on by default, is [decision 6](#decisions).
 #### What is built of stage 3
 
 `join()` is built: it waits for a worker to end, and if the worker
-failed it throws the failure in the parent. Stopping a worker is not
-built: dropping a worker still only closes its input, and cancelling a
-task group does nothing to the workers its tasks started.
+failed it throws the failure in the parent. Stopping a worker at its
+next `await` is built too: `worker.stop()` asks for it, and so does
+dropping the worker. Two parts are not built. Cancelling a task group
+does nothing to the workers that its tasks started and still hold. And
+nothing ends a worker that never awaits, which is
+[decision 6](#decisions).
 
 ```zena
 let worker = spawn(parseFiles);
@@ -2305,6 +2310,7 @@ how a worker ended:
 | It trapped                                                 | `Trapped`       | Throws a `WorkerError` with the trap's text                                          |
 | It called `exit` of `zena:cli`, which ends only the worker | `Exited`        | Returns for code 0. For another code, throws a `WorkerError` whose text has the code |
 | The host could not start it                                | `Failed`        | Throws a `WorkerError` with the host's reason                                        |
+| It was asked to stop, and its entry function unwound       | `Stopped`       | Returns                                                                              |
 
 A `WorkerError` has a field `outcome` with the `WorkerOutcome`. A
 second `join()` of a worker throws again if the first one threw.
@@ -2366,6 +2372,64 @@ Nothing is written for a worker that called `exit`, whatever the code.
 A program has no way to wait for a worker that it dropped. If such a
 worker fails just as `main` returns, the program can end before the
 host has written the failure.
+
+**Stopping.** `worker.stop()` asks a worker to stop and returns at
+once. Dropping the worker asks too, and closes the worker's input.
+
+```zena
+let worker = spawn(indexFiles);
+await worker.send('src');
+// The user closed the window: the index is not needed.
+worker.stop();
+await worker.join(); // returns when indexFiles has unwound
+```
+
+In the worker, the request cancels the entry function, as
+`TaskGroup.cancel()` cancels a member of a group. The entry function
+unwinds from the `await` it is waiting at, or from the next one it
+reaches. Its `try … cancel { }` and `finally` blocks run, and the
+resources it owns are released, its ends of the channels among them. A
+`shielded { }` block finishes first. The worker then ends with the
+outcome `Stopped`. `join()` returns for it without throwing, because
+the program asked for that ending. `TaskGroup.join()` likewise does not
+throw for a member that was cancelled.
+
+A request to stop that comes before the entry function has started is
+not lost: the entry function is cancelled at its first `await`. A
+request does nothing to a worker that has ended, and a second request
+does nothing.
+
+The parts, from the parent to the entry function:
+
+1. `stop` on the host's `worker` resource records the request. A
+   handle that is dropped drops that resource, and the host records
+   the request then too. `zena:worker` therefore has no method of its
+   own that runs on a drop.
+2. In the worker, a new async function of the host, `stopped`, returns
+   once the request is recorded.
+3. `runWorkerEntry`, the function of `zena:worker` that the host calls
+   in a worker, starts two tasks. One calls the entry function, in a
+   `TaskGroup` of its own. The other awaits `stopped` and then cancels
+   that group.
+4. When the entry function has ended, `runWorkerEntry` cancels the
+   second task, which ends its call of `stopped`. If the entry function
+   ended because it was cancelled, `runWorkerEntry` calls one more new
+   function of the host, `cancelled`, and the host gives the parent the
+   outcome `Stopped`.
+
+The host does nothing to the worker's thread. A worker that is asked to
+stop and never awaits runs on, and so does one that waits inside a
+`shielded` block. Such a worker runs until `main` returns. The process
+ends there without waiting for workers, so a worker that is still
+unwinding then does not finish its `cancel` blocks.
+
+Stopping is cancellation, and cancellation has a bug that is not fixed
+(#1996). When a function throws an error while it is being cancelled,
+the error is kept only if that function is the one its task was started
+with. If another function called it, the error is lost and the task
+ends as cancelled. `runWorkerEntry`'s task calls the entry function, so
+an error that the entry function throws while the worker is being
+stopped does not reach `join()`. The worker ends as `Stopped`.
 
 ### Stage 4: calls and pools
 
@@ -3040,9 +3104,9 @@ stage it needs.
    type `Sendable`; an `Error` in a message.
    Left: an encoder that a class writes for itself
    ([decision 12](#decisions)), when a program needs one.
-3. `join()` and errors across: done. Left: stop on drop and on
-   cancellation, and interruption of a worker that does not await
-   ([decision 6](#decisions)).
+3. `join()`, errors across, `stop()` and stop on drop: done. Left: stop
+   when the spawner's task group is cancelled, and interruption of a
+   worker that does not await ([decision 6](#decisions)).
 4. `WorkerPool`, `run` and `map` for top-level functions; then closures.
 5. `Remote` interfaces: the handle and dispatcher classes.
 6. The `zena-js` runtime.
