@@ -192,6 +192,16 @@ const guide = [
         ],
       },
       {
+        text: 'Builder Syntax',
+        link: '/guide/builder-syntax/',
+        outline: [
+          'Constructing values with builder syntax',
+          'Implementing Builder.construct',
+          'Nested children and Builder.entry',
+          'Decorated builder expressions',
+        ],
+      },
+      {
         text: 'Control Flow',
         link: '/guide/control-flow/',
         outline: [
@@ -226,7 +236,9 @@ const guide = [
         text: 'Dates and Times',
         link: '/guide/dates-and-times/',
         outline: [
+          'Concepts',
           'Choosing the right type',
+          'Value semantics',
           'Civil dates and times',
           'Exact instants, durations, and monotonic clocks',
           'Parsing and formatting',

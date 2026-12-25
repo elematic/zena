@@ -5,13 +5,45 @@ description: 'Working with civil dates and times, exact instants, durations, tim
 
 Zena's `zena:time` standard library provides civil dates and times, exact
 Unix-epoch instants, calendar durations, time zones, opt-in non-ISO calendars,
-and monotonic clocks. Its data model follows [TC39 Temporal](https://tc39.es/proposal-temporal/docs/),
+and monotonic clocks. Its data model follows
+[JavaScript's Temporal API](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal),
 adapted to keep WebAssembly binaries small: ISO 8601 math is built in, while
 IANA time zone tables and non-ISO calendars are either delegated to the host or
 imported selectively from opt-in packages (`zena-lang:tzdata` and
 `zena-lang:calendars`).
 
 See the [`zena:time` API reference](/api/time/) for full signatures.
+
+## Concepts
+
+Dates and times are easy to get wrong when one type tries to represent every
+kind of temporal value. A timestamp in a log file marks a single global point in
+time that has to be converted into a time zone before displaying a local clock
+reading. A birthday or a recurring 9:00 AM standup represents the same wall-clock
+date or time regardless of time zone. Scheduling a meeting "one day from now" in
+a local time zone has to account for daylight saving time transitions, where a
+day can be 23 or 25 hours long.
+
+`zena:time` separates these into distinct types:
+
+- **Civil dates and times** (`Date`, `Time`, `DateTime`, `YearMonth`,
+  `MonthDay`): wall-clock calendar and time values with no time zone attached,
+  at the precision you need.
+- **Exact instants** (`Instant`): a single point on the global UTC timeline with
+  nanosecond precision.
+- **Zoned date-times** (`ZonedDateTime`): an exact `Instant` paired with a
+  `TimeZone`, combining exact-time identity with DST-aware calendar arithmetic.
+- **Durations and spans** (`Duration`, `TimeSpan`): calendar and wall-clock
+  durations versus exact nanosecond intervals.
+- **Monotonic clocks** (`Mark`, `monotonic()`, `sleep()`): steady elapsed timing
+  that never jumps backward when the system wall clock adjusts.
+- **Time zones and calendars** (`TimeZone`, `Calendar`, `CalendarDate`):
+  pluggable interfaces that keep heavy IANA zone tables and non-ISO calendar
+  rules out of binaries that do not need them.
+
+All date, time, duration, and zoned classes are immutable, overload arithmetic
+and comparison operators (`+`, `-`, `==`, `<`), and support
+[builder syntax](/guide/builder-syntax/) for multi-field construction.
 
 ## Choosing the right type
 
@@ -29,13 +61,30 @@ See the [`zena:time` API reference](/api/time/) for full signatures.
 | `Mark`          | Monotonic clock reading (unboxed `i64` nanoseconds)      | `monotonic()`                                 |
 | `TimeSpan`      | Exact signed nanosecond span (unboxed `i64`)             | `milliseconds(50)`                            |
 
-All civil, exact, zoned, and duration types are immutable. Operations like
-`add`, `subtract`, and `with` return new values.
+## Value semantics
+
+All civil, exact, zoned, and duration classes are strictly immutable — methods
+like `with()`, `add()`, `subtract()`, and `round()` return new values.
+
+- **Equality (`==`, `!=`, `equals`)**: Every type compares by value.
+  `ZonedDateTime` equality checks both the exact instant and the time zone ID
+  (two zoned values representing the same instant in different time zones are
+  not `==`). `Duration` compares its individual fields without balancing.
+- **Ordering (`<`, `<=`, `>`, `>=`, `compareTo`)**: `Date`, `Time`, `YearMonth`,
+  `DateTime`, `Instant`, `ZonedDateTime` (ordered by exact instant),
+  `UtcOffset`, `CalendarDate`, `Mark`, and `TimeSpan` define chronological
+  ordering. `MonthDay` and `Duration` are not directly ordered because
+  `MonthDay` has no year and calendar durations depend on a reference date.
+- **Hashing (`Hashable`)**: All class types implement `Hashable` consistently
+  with `==`, so they work directly as `HashMap` keys and `HashSet` elements.
+- **Formatting (`Stringable`)**: All class types implement `Stringable`,
+  formatting to ISO 8601 / RFC 9557 strings.
 
 ## Civil dates and times
 
 Civil types represent calendar and wall-clock values with no time zone attached.
-Construct them with builder syntax, positional constructors, or string parsing:
+Construct them with [builder syntax](/guide/builder-syntax/), positional
+constructors, or string parsing:
 
 ```zena
 import { Date, DateTime, Duration, Overflow, Time } from 'zena:time';
@@ -217,9 +266,9 @@ zones, import them from the region subpaths so only those zones are included.
 
 ## Non-ISO calendars
 
-Core `Date`, `DateTime`, and `ZonedDateTime` values are always ISO 8601
-(proleptic Gregorian), keeping their layout compact and free of calendar
-dispatch overhead.
+Core `Date`, `DateTime`, and `ZonedDateTime` values always use the ISO 8601
+Gregorian calendar, keeping their layout compact and free of calendar dispatch
+overhead.
 
 To project dates into another calendar system, wrap an ISO `Date` in
 `CalendarDate`:
