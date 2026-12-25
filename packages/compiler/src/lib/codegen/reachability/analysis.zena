@@ -6388,18 +6388,36 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
               let resolver = (t: Type) => t;
               let declList = decls;
               for (let decl in declList) {
-                visitor.discoverNodeTypes(decl, model, resolver);
-                if (decl is FunctionDeclaration) {
+                if (decl is FunctionDeclaration && model.symbolDependencies.has(symId)) {
                   visitor.discoverFunctionDeclaration(symId, decl, model);
-                } else if (decl is VariableDeclaration) {
-                  visitor.discoverVariableDeclaration(symId, decl, model);
-                  if (decl.init is FunctionExpression) {
-                    funcExpr = decl.init;
+                  if (!visitor.tryDriveFromOpenSummary(decl.func, model, resolver, null, null)) {
+                    visitor.discoverNodeTypes(decl, model, resolver);
                   }
-                } else if (decl is ModuleAccessorDeclaration) {
+                } else if (decl is VariableDeclaration && decl.init is FunctionExpression && model.symbolDependencies.has(symId)) {
+                  visitor.discoverVariableDeclaration(symId, decl, model);
+                  funcExpr = decl.init;
+                  if (!visitor.tryDriveFromOpenSummary(decl.init, model, resolver, null, null)) {
+                    visitor.discoverNodeTypes(decl, model, resolver);
+                  }
+                } else if (decl is ModuleAccessorDeclaration && model.symbolDependencies.has(symId)) {
                   visitor.discoverModuleAccessorDeclaration(symId, decl, model);
-                } else if (decl is DeclareFunction) {
-                  visitor.discoverDeclareFunction(decl, model);
+                  if (!visitor.tryDriveFromOpenSummary(decl, model, resolver, null, null)) {
+                    visitor.discoverNodeTypes(decl, model, resolver);
+                  }
+                } else {
+                  visitor.discoverNodeTypes(decl, model, resolver);
+                  if (decl is FunctionDeclaration) {
+                    visitor.discoverFunctionDeclaration(symId, decl, model);
+                  } else if (decl is VariableDeclaration) {
+                    visitor.discoverVariableDeclaration(symId, decl, model);
+                    if (decl.init is FunctionExpression) {
+                      funcExpr = decl.init;
+                    }
+                  } else if (decl is ModuleAccessorDeclaration) {
+                    visitor.discoverModuleAccessorDeclaration(symId, decl, model);
+                  } else if (decl is DeclareFunction) {
+                    visitor.discoverDeclareFunction(decl, model);
+                  }
                 }
               }
             }
@@ -6600,8 +6618,15 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
                 if (!model.nodeDependencies.has(nodeId)) {
                   visitor.discoverNodeTypes(node, model, resolver);
                 } else {
-                  visitor.registerLiterals(node);
-                  visitor.registerInstantiations(node, model, resolver, classType);
+                  let declaring = if (classType != null && !refClassIsErasure) {
+                    findDeclaringMixinIntermediate(classType, this.classDecls, node)
+                  } else {
+                    null
+                  };
+                  if (!visitor.tryDriveFromOpenSummary(node, model, resolver, classType, declaring)) {
+                    visitor.registerLiterals(node);
+                    visitor.registerInstantiations(node, model, resolver, classType);
+                  }
                 }
                 this.#walkInheritedContracts(node, model, classType, resolver);
               }

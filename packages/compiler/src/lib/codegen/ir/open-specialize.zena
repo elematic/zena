@@ -189,15 +189,35 @@ export function tryOpenLowerPresplit(
       } else {
         null
       };
-      openBody = lowerClosureToOpenIr(
-        node, openLex, func.name ?? '<closure>', func.model.sourcePath, func.model, true, openDecl,
-      );
+      let key = if (openLex != null) {
+        `cl:${i32ToString(node.id as i32)}:${getClassKey(openLex) as String}`
+      } else {
+        'cl:' + i32ToString(node.id as i32)
+      };
+      if (let (true, cached) = wasm.openBodyCache.get(key)) {
+        openBody = cached;
+      } else {
+        let built = lowerClosureToOpenIr(
+          node, openLex, func.name ?? '<closure>', func.model.sourcePath, func.model, true, openDecl,
+        );
+        if (built != null) { verifyOpenIr(built); }
+        wasm.openBodyCache[key] = built;
+        openBody = built;
+      }
     }
   } else if (node is FunctionExpression && !func.isStatic && func.classType == null && func.structType == null &&
       func.contextStruct == null && !func.capturesThis) {
-    openBody = lowerFunctionToOpenIr(
-      node, func.name ?? '<anon>', func.model.sourcePath, func.model, true,
-    );
+    let key = 'fn:' + i32ToString(node.id as i32);
+    if (let (true, cached) = wasm.openBodyCache.get(key)) {
+      openBody = cached;
+    } else {
+      let built = lowerFunctionToOpenIr(
+        node, func.name ?? '<anon>', func.model.sourcePath, func.model, true,
+      );
+      if (built != null) { verifyOpenIr(built); }
+      wasm.openBodyCache[key] = built;
+      openBody = built;
+    }
   } else if (node is MethodDefinition && func.classType != null && allowDeclaring &&
       func.contextStruct == null && !func.capturesThis) {
     var openCt = func.classType as ClassType;
@@ -209,14 +229,21 @@ export function tryOpenLowerPresplit(
     } else {
       null
     };
-    openBody = lowerMethodToOpenIr(
-      node, openCt, func.name ?? '<method>', func.model.sourcePath, func.model, true, openDecl,
-    );
+    let key = `m:${i32ToString(node.id as i32)}:${getClassKey(openCt) as String}`;
+    if (let (true, cached) = wasm.openBodyCache.get(key)) {
+      openBody = cached;
+    } else {
+      let built = lowerMethodToOpenIr(
+        node, openCt, func.name ?? '<method>', func.model.sourcePath, func.model, true, openDecl,
+      );
+      if (built != null) { verifyOpenIr(built); }
+      wasm.openBodyCache[key] = built;
+      openBody = built;
+    }
   }
   if (openBody == null) {
     return null;
   }
-  verifyOpenIr(openBody);
   return specializeOpenBody(openBody, wasm, func, presplit);
 }
 

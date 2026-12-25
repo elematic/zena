@@ -6,12 +6,23 @@
  * in O(|body|) without re-walking ASTs. Used for Open ZIR-driven reachability
  * discovery and intra-package purity/effect summaries.
  */
-import { HashSet } from 'zena:collections';
-import { StringBuilder, i32ToString } from 'zena:core';
+import { HashMap, HashSet } from 'zena:collections';
+import { StringBuilder, growable, i32ToString } from 'zena:core';
+import {
+  CallExpression, ContractClause, ContractMode, DecoratedExpression, Expression,
+  FunctionExpression, NewExpression, Node, TaggedTemplateExpression,
+} from '../../ast.zena';
+import {
+  BooleanTupleAdaptation, BoxAdaptation, FunctionAdaptation, RecordAdaptation,
+  RecordUnionAdaptation, TupleAdaptation,
+} from '../../semantic-model.zena';
 import { SymbolId } from '../../scope/symbol.zena';
 import {
-  ClassType, InterfaceType, Type, TypeParameterType, typeToString,
+  ClassType, FunctionType, InterfaceType, Type, TypeParameterType,
 } from '../../types.zena';
+import {
+  isDirectTemplateCheckType, templateFailureMessage,
+} from '../../checker/template-literals.zena';
 import { getClassKey, getInterfaceKey, getTypeUniqueKey } from '../codegen-utils.zena';
 import { IrOp } from './opcodes.zena';
 import {
@@ -47,7 +58,19 @@ export final class OpenFuncDep {
   name: String;
   typeArgs: Array<Type> | null;
   asValue: boolean;
-  new(this.unitPath, this.symbolId, this.name, this.typeArgs, this.asValue);
+  chosenOverload: FunctionType | null;
+  fnType: FunctionType | null;
+  isFunctionId: boolean;
+  new(
+    this.unitPath,
+    this.symbolId,
+    this.name,
+    this.typeArgs,
+    this.asValue,
+    this.chosenOverload = null,
+    this.fnType = null,
+    this.isFunctionId = false,
+  );
 }
 
 /** A symbolic global dependency extracted from an `OpenBody`. */
@@ -66,7 +89,132 @@ export final class OpenMemberDep {
   isMethod: boolean;
   isStatic: boolean;
   isWrite: boolean;
-  new(this.classType, this.key, this.isMethod, this.isStatic, this.isWrite);
+  slotName: String;
+  typeArgs: Array<Type> | null;
+  asValue: boolean;
+  fnType: FunctionType | null;
+  accessNode: Node | null;
+  new(
+    this.classType,
+    this.key,
+    this.isMethod,
+    this.isStatic,
+    this.isWrite,
+    this.slotName = '',
+    this.typeArgs = null,
+    this.asValue = false,
+    this.fnType = null,
+    this.accessNode = null,
+  );
+}
+
+/** A class constructor allocation (`OpenRefNew`). */
+export final class OpenCtorDep {
+  classType: ClassType;
+  ctorName: String;
+  new(this.classType, this.ctorName);
+}
+
+/** An interface constructor factory call (`OpenRefInterfaceNew`). */
+export final class OpenIfaceCtorDep {
+  interfaceType: InterfaceType;
+  ctorName: String;
+  new(this.interfaceType, this.ctorName);
+}
+
+/** A class-to-interface fat-pointer pack (`OpenRefIfacePack`). */
+export final class OpenIfacePackDep {
+  sourceClass: ClassType;
+  targetInterface: InterfaceType;
+  new(this.sourceClass, this.targetInterface);
+}
+
+/** An interface-to-interface repack (`OpenRefIfaceRepack`). */
+export final class OpenIfaceRepackDep {
+  sourceInterface: InterfaceType;
+  targetInterface: InterfaceType;
+  new(this.sourceInterface, this.targetInterface);
+}
+
+/** An interface method/accessor dispatch (`OpenRefInterfaceMethod`). */
+export final class OpenIfaceCallDep {
+  interfaceType: InterfaceType;
+  key: String;
+  typeArgs: Array<Type> | null;
+  chosenOverload: FunctionType | null;
+  receiverType: Type | null;
+  new(
+    this.interfaceType,
+    this.key,
+    this.typeArgs,
+    this.chosenOverload,
+    this.receiverType = null,
+  );
+}
+
+/** A BigInt literal reference (`OpenRefBigIntLit`). */
+export final class OpenBigIntDep {
+  raw: String;
+  negative: boolean;
+  new(this.raw, this.negative);
+}
+
+/** A function closure adaptation (`OpenRefFuncAdapt`). */
+export final class OpenFuncAdaptDep {
+  expr: Expression;
+  adaptation: FunctionAdaptation;
+  new(this.expr, this.adaptation);
+}
+
+/** A type-directed equality comparison (`OpenRefGenericEq`). */
+export final class OpenGenericEqDep {
+  leftType: Type;
+  rightType: Type;
+  isIdentity: boolean;
+  new(this.leftType, this.rightType, this.isIdentity);
+}
+
+/** A type-directed `is`/`as` test (`OpenRefGenericIs` / `OpenRefGenericAs`). */
+export final class OpenGenericTestDep {
+  sourceType: Type;
+  targetType: Type;
+  isCast: boolean;
+  new(this.sourceType, this.targetType, this.isCast);
+}
+
+/** An intrinsic call site (`OpenRefIntrinsic`). */
+export final class OpenIntrinsicDep {
+  name: String;
+  call: CallExpression;
+  new(this.name, this.call);
+}
+
+/** An interface type test/cast site (`OpenRefTypeTest`) with its operand type. */
+export final class OpenTypeTestDep {
+  targetInterface: InterfaceType;
+  sourceType: Type | null;
+  new(this.targetInterface, this.sourceType);
+}
+
+/** A template-literal / string-pattern check (`OpenRefTemplateCheck`). */
+export final class OpenTemplateCheckDep {
+  target: Type;
+  isCast: boolean;
+  new(this.target, this.isCast);
+}
+
+/** A union-pair unwrap before class pattern tests (`OpenRefUnwrapUnionPair`). */
+export final class OpenUnwrapUnionPairDep {
+  sourceType: Type;
+  targetClasses: Array<ClassType>;
+  new(this.sourceType, this.targetClasses);
+}
+
+/** A `for-in` / `for await` iteration init (`OpenRefIterInit`). */
+export final class OpenIterDep {
+  sourceType: Type;
+  isAwait: boolean;
+  new(this.sourceType, this.isAwait);
 }
 
 /** Symbolic dependency and effect summary for one `OpenBody`. */
@@ -83,6 +231,40 @@ export final class OpenBodySummary {
   referencedTypes = new Array<Type>();
   typeParameters = new Array<TypeParameterType>();
   intrinsicNames = new Array<String>();
+  ctorCalls = new Array<OpenCtorDep>();
+  ifaceCtors = new Array<OpenIfaceCtorDep>();
+  ifacePacks = new Array<OpenIfacePackDep>();
+  ifaceRepacks = new Array<OpenIfaceRepackDep>();
+  ifaceCalls = new Array<OpenIfaceCallDep>();
+  ifaceTypeTests = new Array<InterfaceType>();
+  typeTestDeps = new Array<OpenTypeTestDep>();
+  templateChecks = new Array<OpenTemplateCheckDep>();
+  unwrapUnionPairs = new Array<OpenUnwrapUnionPairDep>();
+  recordAdapts = new Array<RecordAdaptation>();
+  recordUnionAdapts = new Array<RecordUnionAdaptation>();
+  tupleAdapts = new Array<TupleAdaptation>();
+  boolTupleAdapts = new Array<BooleanTupleAdaptation>();
+  boxAdapts = new Array<BoxAdaptation>();
+  funcAdapts = new Array<OpenFuncAdaptDep>();
+  closures = new Array<FunctionExpression>();
+  taggedTemplates = new Array<TaggedTemplateExpression>();
+  bigIntLits = new Array<OpenBigIntDep>();
+  templateArgTypes = new Array<Type>();
+  templatePartCounts = new Array<i32>();
+  awaitOperandTypes = new Array<Type>();
+  pendingFutures = new Array<Type>();
+  eqClasses = new Array<ClassType>();
+  genericEqs = new Array<OpenGenericEqDep>();
+  inlineEqTypes = new Array<Type>();
+  genericTests = new Array<OpenGenericTestDep>();
+  iterInits = new Array<OpenIterDep>();
+  dropTypes = new Array<Type>();
+  scopedFieldTypes = new Array<Type>();
+  intrinsics = new Array<OpenIntrinsicDep>();
+  uiTemplates = new Array<DecoratedExpression>();
+  clauses = new Array<ContractClause>();
+  callSiteNodes = new Array<CallExpression>();
+  newSiteNodes = new Array<NewExpression>();
 
   var usesExceptionTag = false;
   var usesCancellationTag = false;
@@ -92,6 +274,7 @@ export final class OpenBodySummary {
   var hasTry = false;
   var hasDrop = false;
   var hasClause = false;
+  var hasContractFail = false;
   var hasClosure = false;
   var hasGlobalWrite = false;
   var hasMemberWrite = false;
@@ -108,11 +291,34 @@ export final class OpenBodySummary {
   }
 }
 
+function resolveSkipBlock(bi: i32, skipBlock: HashMap<i32, i32>) {
+  var cur = bi;
+  var guard = 0;
+  while (guard < 256) {
+    if (let (true, next) = skipBlock.get(cur)) {
+      cur = next;
+      guard += 1;
+    } else {
+      break;
+    }
+  }
+  return cur;
+}
+
 /**
  * Extracts a deterministic `OpenBodySummary` by scanning `body`'s symbolic
- * tables and flat instruction stream once.
+ * tables and reachable instructions once.
+ *
+ * When `includeAllClauses` is false, blocks belonging to inactive `spec`,
+ * verifier-only `isFact`, and (unless `includeDebugClauses` is true) `debug`
+ * clauses are bypassed so non-verification builds do not pull in spec-only
+ * callees or failure message strings.
  */
-export function summarizeOpenBody(body: OpenBody): OpenBodySummary {
+export function summarizeOpenBody(
+  body: OpenBody,
+  includeAllClauses: boolean = true,
+  includeDebugClauses: boolean = false,
+): OpenBodySummary {
   let summary = new OpenBodySummary(body.name, body.unitPath);
 
   let seenInstantiated = new HashSet<String>();
@@ -125,6 +331,12 @@ export function summarizeOpenBody(body: OpenBody): OpenBodySummary {
   let writtenGlobalRefs = new HashSet<i32>();
   let writtenStaticRefs = new HashSet<i32>();
   let writtenMemberRefs = new HashSet<i32>();
+  let eqClassRefs = new HashSet<i32>();
+  let ifaceCallRecvTypes = new HashMap<i32, Type>();
+  let activeRefs = new HashSet<i32>();
+  let activeTypeIds = new HashSet<i32>();
+  let seenCallNodes = new HashSet<i32>();
+  let seenNewNodes = new HashSet<i32>();
 
   let addClass = (ct: ClassType | null, instantiated: boolean) => {
     if (ct == null) { return; }
@@ -194,72 +406,246 @@ export function summarizeOpenBody(body: OpenBody): OpenBodySummary {
     }
   }
   scanOpenType(body.returnType);
-  for (let ot in body.typeTable) {
-    scanOpenType(ot);
-  }
 
+  // Build skip map for inactive clauses and `old(...)` captures when
+  // summarizing for a non-verification build.
+  let skipBlock = new HashMap<i32, i32>();
+  let skippedInsts = new HashSet<i32>();
+  let inactiveClauseIds = new HashSet<i32>();
   let sources = body.sources;
-  if (sources != null && sources.clauses.length > 0) {
-    summary.hasClause = true;
-  }
-
-  // Scan instruction opcodes for effect flags and write-targeted ref indices.
-  let count = body.instCount();
-  for (var i = 0; i < count; i += 1) {
-    let op = body.op(i);
-    if (op == IrOp.throw) {
-      summary.hasThrow = true;
-    } else if (op == IrOp.try_br) {
-      summary.hasTry = true;
-    } else if (op == IrOp.yield_) {
-      summary.hasYield = true;
-    } else if (op == IrOp.await_) {
-      summary.hasAwait = true;
-    } else if (op == IrOp.array_set) {
-      summary.hasArrayWrite = true;
-    } else if (op == IrOp.global_set) {
-      summary.hasGlobalWrite = true;
-      let rIdx = body.b[i];
-      if (rIdx >= 0 && rIdx < body.refTable.length) {
-        let r = body.refTable[rIdx];
-        if (r is OpenRefGlobal) {
-          writtenGlobalRefs.add(rIdx);
-        } else if (r is OpenRefStaticField) {
-          writtenStaticRefs.add(rIdx);
+  if (sources != null) {
+    for (let rec in sources.clauses) {
+      let isInactive = if (includeAllClauses) {
+        false
+      } else {
+        (rec.isFact && !rec.isHostCheck) ||
+            rec.clause.mode == ContractMode.Spec ||
+            (rec.clause.mode == ContractMode.Debug && !includeDebugClauses)
+      };
+      if (isInactive) {
+        inactiveClauseIds.add((rec.clause as Node).id as i32);
+        if (rec.entryBlock >= 0 && rec.entryPos == 0) {
+          skipBlock[rec.entryBlock] = rec.passes;
+        } else if (rec.first >= 0 && rec.check >= rec.first) {
+          for (var ii = rec.first; ii <= rec.check; ii += 1) {
+            skippedInsts.add(ii);
+          }
+        }
+      } else {
+        summary.hasClause = true;
+        summary.clauses.push(rec.clause);
+      }
+    }
+    if (!includeAllClauses && inactiveClauseIds.size > 0) {
+      for (let oldRec in sources.olds) {
+        if (inactiveClauseIds.has((oldRec.clause as Node).id as i32)) {
+          if (oldRec.first >= 0 && oldRec.last >= oldRec.first) {
+            for (var ii = oldRec.first; ii <= oldRec.last; ii += 1) {
+              skippedInsts.add(ii);
+            }
+          }
         }
       }
-    } else if (op == IrOp.open_member_set) {
-      summary.hasMemberWrite = true;
-      let rIdx = body.b[i];
-      if (rIdx >= 0 && rIdx < body.refTable.length) {
-        writtenMemberRefs.add(rIdx);
-      }
-    } else if (op == IrOp.call_ref || op == IrOp.ret_call_ref ||
-               op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
-      summary.hasCall = true;
     }
   }
 
-  // Scan symbolic refTable entries once.
+  // Determine active blocks (all blocks when `includeAllClauses`, or reachable
+  // blocks bypassing skipped clauses otherwise).
+  let numBlocks = body.blocks.length;
+  let activeBlock = new FixedArray<boolean>(numBlocks, includeAllClauses);
+  if (!includeAllClauses && numBlocks > 0) {
+    let start = resolveSkipBlock(0, skipBlock);
+    let work = growable<i32>([start]);
+    activeBlock[start] = true;
+    while (work.length > 0) {
+      let bi = work.pop();
+      let blk = body.blocks[bi];
+      if (blk.insts.length == 0) { continue; }
+      let term = blk.insts[blk.insts.length - 1];
+      for (let s in body.successors(term)) {
+        let tgt = resolveSkipBlock(s.target, skipBlock);
+        if (tgt >= 0 && tgt < numBlocks && !activeBlock[tgt]) {
+          activeBlock[tgt] = true;
+          work.push(tgt);
+        }
+      }
+    }
+  }
+
+  // Scan active instructions for effect flags, active refs, active types, and AST call sites.
+  for (var bi = 0; bi < numBlocks; bi += 1) {
+    if (!activeBlock[bi]) { continue; }
+    let blk = body.blocks[bi];
+    for (let p in blk.params) {
+      let tid = body.typeId[p];
+      if (tid >= 0) { activeTypeIds.add(tid); }
+    }
+    for (let i in blk.insts) {
+      if (skippedInsts.has(i)) { continue; }
+      let tid = body.typeId[i];
+      if (tid >= 0) { activeTypeIds.add(tid); }
+      let op = body.op(i);
+      if (op == IrOp.throw) {
+        summary.hasThrow = true;
+        let rIdx = body.b[i];
+        if (rIdx >= 0 && rIdx < body.refTable.length) { activeRefs.add(rIdx); }
+      } else if (op == IrOp.try_br) {
+        summary.hasTry = true;
+        let rIdx = body.a[i];
+        if (rIdx >= 0 && rIdx < body.refTable.length) { activeRefs.add(rIdx); }
+      } else if (op == IrOp.yield_) {
+        summary.hasYield = true;
+      } else if (op == IrOp.await_) {
+        summary.hasAwait = true;
+      } else if (op == IrOp.array_set) {
+        summary.hasArrayWrite = true;
+      } else if (op == IrOp.global_set) {
+        summary.hasGlobalWrite = true;
+        let rIdx = body.b[i];
+        if (rIdx >= 0 && rIdx < body.refTable.length) {
+          activeRefs.add(rIdx);
+          let r = body.refTable[rIdx];
+          if (r is OpenRefGlobal) {
+            writtenGlobalRefs.add(rIdx);
+          } else if (r is OpenRefStaticField) {
+            writtenStaticRefs.add(rIdx);
+          }
+        }
+      } else if (op == IrOp.open_member_set) {
+        summary.hasMemberWrite = true;
+        let rIdx = body.b[i];
+        if (rIdx >= 0 && rIdx < body.refTable.length) {
+          activeRefs.add(rIdx);
+          writtenMemberRefs.add(rIdx);
+        }
+      } else if (op == IrOp.open_eq) {
+        let rIdx = body.b[i];
+        if (rIdx >= 0 && rIdx < body.refTable.length) {
+          activeRefs.add(rIdx);
+          eqClassRefs.add(rIdx);
+        }
+      } else if (op == IrOp.open_type_test || op == IrOp.open_type_cast) {
+        let rIdx = body.b[i];
+        if (rIdx >= 0 && rIdx < body.refTable.length) {
+          activeRefs.add(rIdx);
+          let r = body.refTable[rIdx];
+          if (r is OpenRefTypeTest) {
+            var srcT: Type | null = null;
+            let srcVal = body.a[i];
+            if (srcVal >= 0 && srcVal < body.typeId.length) {
+              let srcTid = body.typeId[srcVal];
+              if (srcTid >= 0 && srcTid < body.typeTable.length) {
+                let ot = body.typeTable[srcTid];
+                if (ot is OpenSemantic) {
+                  srcT = ot.type;
+                }
+              }
+            }
+            summary.typeTestDeps.push(new OpenTypeTestDep(r.interfaceType, srcT));
+          }
+        }
+      } else if (op == IrOp.call || op == IrOp.ret_call ||
+                 op == IrOp.open_method_call || op == IrOp.open_ret_method_call ||
+                 op == IrOp.open_member_get ||
+                 op == IrOp.global_get ||
+                 op == IrOp.str_lit || op == IrOp.array_new ||
+                 op == IrOp.array_new_fixed || op == IrOp.array_new_data) {
+        let rIdx = body.b[i];
+        if (rIdx >= 0 && rIdx < body.refTable.length) {
+          activeRefs.add(rIdx);
+        }
+        if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
+          summary.hasCall = true;
+        }
+        if (op == IrOp.call || op == IrOp.ret_call ||
+            op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
+          if (rIdx >= 0 && rIdx < body.refTable.length && body.refTable[rIdx] is OpenRefInterfaceMethod) {
+            let av = body.a[i];
+            if (av >= 0 && av + 1 < body.extra.length && body.extra[av] >= 1) {
+              let recvVal = body.extra[av + 1];
+              if (recvVal >= 0 && recvVal < body.typeId.length) {
+                let recvTid = body.typeId[recvVal];
+                if (recvTid >= 0 && recvTid < body.typeTable.length) {
+                  let rot = body.typeTable[recvTid];
+                  if (rot is OpenSemantic) {
+                    ifaceCallRecvTypes[rIdx] = rot.type;
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else if (op == IrOp.call_ref || op == IrOp.ret_call_ref) {
+        summary.hasCall = true;
+      } else if (op == IrOp.ref_test || op == IrOp.ref_cast) {
+        let tIdx = body.b[i];
+        if (tIdx >= 0) { activeTypeIds.add(tIdx); }
+      }
+      if (sources != null && i < sources.nodes.length) {
+        let n = sources.nodes[i];
+        if (n is CallExpression) {
+          let nid = n.id as i32;
+          if (!seenCallNodes.has(nid)) {
+            seenCallNodes.add(nid);
+            summary.callSiteNodes.push(n);
+          }
+        } else if (n is NewExpression) {
+          let nid = n.id as i32;
+          if (!seenNewNodes.has(nid)) {
+            seenNewNodes.add(nid);
+            summary.newSiteNodes.push(n);
+          }
+        }
+      }
+    }
+  }
+
+  for (let tid in body.varTypes) {
+    if (tid >= 0) { activeTypeIds.add(tid); }
+  }
+  if (includeAllClauses) {
+    for (let ot in body.typeTable) {
+      scanOpenType(ot);
+    }
+  } else {
+    for (let tid in activeTypeIds) {
+      if (tid >= 0 && tid < body.typeTable.length) {
+        scanOpenType(body.typeTable[tid]);
+      }
+    }
+  }
+
+  // Scan active symbolic refTable entries once.
   for (var ri = 0; ri < body.refTable.length; ri += 1) {
+    if (!includeAllClauses && !activeRefs.has(ri)) {
+      continue;
+    }
     let ref = body.refTable[ri];
     match (ref) {
-      case OpenRefFunc {unitPath, symbolId, name, typeArgs}: {
+      case OpenRefFunc {unitPath, symbolId, name, typeArgs, chosenOverload}: {
         summary.hasCall = true;
-        summary.calledFunctions.push(new OpenFuncDep(unitPath, symbolId, name, typeArgs, false));
+        summary.calledFunctions.push(
+          new OpenFuncDep(unitPath, symbolId, name, typeArgs, false, chosenOverload),
+        );
       }
-      case OpenRefFuncValue {unitPath, symbolId, name, typeArgs}: {
-        summary.calledFunctions.push(new OpenFuncDep(unitPath, symbolId, name, typeArgs, true));
+      case OpenRefFuncValue {unitPath, symbolId, name, fnType, typeArgs, isFunctionId}: {
+        summary.calledFunctions.push(
+          new OpenFuncDep(unitPath, symbolId, name, typeArgs, true, null, fnType, isFunctionId),
+        );
       }
       case OpenRefGlobal {unitPath, symbolId, name}: {
         summary.accessedGlobals.push(new OpenGlobalDep(unitPath, symbolId, name, writtenGlobalRefs.has(ri)));
       }
       case OpenRefClass {classType}: {
         addClass(classType, false);
+        if (eqClassRefs.has(ri)) {
+          summary.eqClasses.push(classType);
+        }
       }
-      case OpenRefNew {classType}: {
+      case OpenRefNew {classType, ctorName}: {
         summary.hasCall = true;
         addClass(classType, true);
+        summary.ctorCalls.push(new OpenCtorDep(classType, ctorName));
       }
       case OpenRefCtorAlloc {classType}: {
         summary.hasCall = true;
@@ -272,28 +658,36 @@ export function summarizeOpenBody(body: OpenBody): OpenBodySummary {
         addClass(classType, false);
         summary.memberAccesses.push(new OpenMemberDep(classType, key, false, false, writtenMemberRefs.has(ri)));
       }
-      case OpenRefMethod {classType, key}: {
+      case OpenRefMethod {classType, key, slotName, access, typeArgs}: {
         summary.hasCall = true;
         addClass(classType, false);
-        summary.memberAccesses.push(new OpenMemberDep(classType, key, true, false, false));
+        summary.memberAccesses.push(
+          new OpenMemberDep(classType, key, true, false, false, slotName, typeArgs, false, null, access),
+        );
       }
       case OpenRefStaticField {classType, fieldName}: {
         addClass(classType, false);
         summary.memberAccesses.push(new OpenMemberDep(classType, fieldName, false, true, writtenStaticRefs.has(ri)));
       }
-      case OpenRefStaticMethod {classType, key}: {
+      case OpenRefStaticMethod {classType, key, slotName, typeArgs}: {
         summary.hasCall = true;
         addClass(classType, false);
-        summary.memberAccesses.push(new OpenMemberDep(classType, key, true, true, false));
+        summary.memberAccesses.push(
+          new OpenMemberDep(classType, key, true, true, false, slotName, typeArgs),
+        );
       }
-      case OpenRefStaticFuncValue {classType, key}: {
+      case OpenRefStaticFuncValue {classType, key, slotName, fnType, typeArgs}: {
         addClass(classType, false);
-        summary.memberAccesses.push(new OpenMemberDep(classType, key, true, true, false));
+        summary.memberAccesses.push(
+          new OpenMemberDep(classType, key, true, true, false, slotName, typeArgs, true, fnType),
+        );
       }
-      case OpenRefSuperMethod {superClass, key}: {
+      case OpenRefSuperMethod {superClass, key, slotName, typeArgs}: {
         summary.hasCall = true;
         addClass(superClass, false);
-        summary.memberAccesses.push(new OpenMemberDep(superClass, key, true, false, false));
+        summary.memberAccesses.push(
+          new OpenMemberDep(superClass, key, true, false, false, slotName, typeArgs),
+        );
       }
       case OpenRefSuperMember {superClass, key, isWrite}: {
         addClass(superClass, false);
@@ -303,11 +697,12 @@ export function summarizeOpenBody(body: OpenBody): OpenBodySummary {
       case OpenRefExactClassTest {classType}: {
         addClass(classType, false);
       }
-      case OpenRefScopedFieldReplace {classType, key}: {
+      case OpenRefScopedFieldReplace {classType, key, fieldType}: {
         summary.hasMemberWrite = true;
         summary.hasDrop = true;
         addClass(classType, false);
         summary.memberAccesses.push(new OpenMemberDep(classType, key, false, false, true));
+        summary.scopedFieldTypes.push(fieldType);
       }
       case OpenRefMarkDropped {classType}: {
         summary.hasMemberWrite = true;
@@ -315,25 +710,31 @@ export function summarizeOpenBody(body: OpenBody): OpenBodySummary {
       }
       case OpenRefTypeTest {interfaceType}: {
         addInterface(interfaceType);
+        summary.ifaceTypeTests.push(interfaceType);
       }
       case OpenRefIfacePack {sourceClass, targetInterface}: {
         addClass(sourceClass, false);
         addInterface(targetInterface);
+        summary.ifacePacks.push(new OpenIfacePackDep(sourceClass, targetInterface));
       }
       case OpenRefIfaceRepack {sourceInterface, targetInterface}: {
         addInterface(sourceInterface);
         addInterface(targetInterface);
+        summary.ifaceRepacks.push(new OpenIfaceRepackDep(sourceInterface, targetInterface));
       }
       case OpenRefIfaceUnwrap {interfaceType}: {
         addInterface(interfaceType);
       }
-      case OpenRefInterfaceMethod {interfaceType}: {
+      case OpenRefInterfaceMethod {interfaceType, key, typeArgs, chosenOverload}: {
         summary.hasCall = true;
         addInterface(interfaceType);
+        let recvT = if (let (true, rt) = ifaceCallRecvTypes.get(ri)) rt else null;
+        summary.ifaceCalls.push(new OpenIfaceCallDep(interfaceType, key, typeArgs, chosenOverload, recvT));
       }
-      case OpenRefInterfaceNew {interfaceType}: {
+      case OpenRefInterfaceNew {interfaceType, ctorName}: {
         summary.hasCall = true;
         addInterface(interfaceType);
+        summary.ifaceCtors.push(new OpenIfaceCtorDep(interfaceType, ctorName));
       }
       case OpenRefArrayMethod {elemType}: {
         summary.hasCall = true;
@@ -342,29 +743,139 @@ export function summarizeOpenBody(body: OpenBody): OpenBodySummary {
       case OpenRefStringLit {value}: {
         addString(value);
       }
-      case OpenRefTemplateLit {quasis}: {
+      case OpenRefTemplateLit {quasis, argTypes}: {
         summary.hasCall = true;
         for (let q in quasis) {
           addString(q);
         }
+        for (let at in argTypes) {
+          summary.templateArgTypes.push(at);
+        }
+        if (argTypes.length > 0) {
+          summary.templatePartCounts.push(argTypes.length * 2 + 1);
+        }
       }
       case OpenRefTaggedTemplateTsa {expr}: {
+        summary.taggedTemplates.push(expr);
         for (let q in expr.quasi.quasis) {
           addString(q.cooked);
           addString(q.raw);
         }
       }
-      case OpenRefBigIntLit: {
+      case OpenRefBigIntLit {raw, negative}: {
         summary.hasCall = true;
+        summary.bigIntLits.push(new OpenBigIntDep(raw, negative));
+      }
+      case OpenRefTemplateCheck {target, isCast}: {
+        addType(target);
+        summary.templateChecks.push(new OpenTemplateCheckDep(target, isCast));
+        if (isCast && isDirectTemplateCheckType(target)) {
+          addString(templateFailureMessage(target));
+        }
+      }
+      case OpenRefRecordAdapt {adaptation}: {
+        summary.recordAdapts.push(adaptation);
+      }
+      case OpenRefRecordUnionAdapt {adaptation}: {
+        summary.recordUnionAdapts.push(adaptation);
+      }
+      case OpenRefTupleAdapt {adaptation}: {
+        summary.tupleAdapts.push(adaptation);
+      }
+      case OpenRefBoolTupleAdapt {adaptation}: {
+        summary.boolTupleAdapts.push(adaptation);
+      }
+      case OpenRefBoxAdapt {adaptation}: {
+        summary.boxAdapts.push(adaptation);
+      }
+      case OpenRefFuncAdapt {expr, adaptation}: {
+        summary.funcAdapts.push(new OpenFuncAdaptDep(expr, adaptation));
+      }
+      case OpenRefGenericEq {leftType, rightType, isIdentity}: {
+        addType(leftType);
+        addType(rightType);
+        summary.genericEqs.push(new OpenGenericEqDep(leftType, rightType, isIdentity));
+      }
+      case OpenRefGenericIs {sourceType, targetType}: {
+        addType(sourceType);
+        addType(targetType);
+        summary.genericTests.push(new OpenGenericTestDep(sourceType, targetType, false));
+      }
+      case OpenRefGenericAs {sourceType, targetType}: {
+        addType(sourceType);
+        addType(targetType);
+        summary.genericTests.push(new OpenGenericTestDep(sourceType, targetType, true));
       }
       case OpenRefUnwrapUnionPair {sourceType, targetClasses}: {
         addType(sourceType);
         for (let ct in targetClasses) {
           addType(ct as Type);
         }
+        summary.unwrapUnionPairs.push(new OpenUnwrapUnionPairDep(sourceType, targetClasses));
+      }
+      case OpenRefIterInit {sourceType, isAwait}: {
+        summary.hasCall = true;
+        addType(sourceType);
+        summary.iterInits.push(new OpenIterDep(sourceType, isAwait));
+      }
+      case OpenRefIterNext {sourceType, elemType}: {
+        summary.hasCall = true;
+        addType(sourceType);
+        addType(elemType);
+      }
+      case OpenRefIterElem {elemType}: {
+        addType(elemType);
+      }
+      case OpenRefTupleNew {tupleType}: {
+        addType(tupleType);
+      }
+      case OpenRefTupleGet {tupleType}: {
+        addType(tupleType);
+      }
+      case OpenRefRecordNew {recordType}: {
+        addType(recordType);
+      }
+      case OpenRefRecordField {recordType}: {
+        addType(recordType);
+      }
+      case OpenRefInlineTupleNew {targetType, elemTypes}: {
+        addType(targetType);
+        for (let et in elemTypes) { addType(et); }
+      }
+      case OpenRefInlineRecordNew {targetType}: {
+        addType(targetType);
+      }
+      case OpenRefInlineGet {sourceType, elemType}: {
+        addType(sourceType);
+        addType(elemType);
+      }
+      case OpenRefInlinePresent {recordType}: {
+        addType(recordType);
+      }
+      case OpenRefInlineConvert {fromType, toType}: {
+        addType(fromType);
+        addType(toType);
+      }
+      case OpenRefInlineBox {fromType, toType}: {
+        addType(fromType);
+        addType(toType);
+      }
+      case OpenRefInlineUnbox {fromType, toType}: {
+        addType(fromType);
+        addType(toType);
+      }
+      case OpenRefInlineEq {layoutType}: {
+        addType(layoutType);
+        summary.inlineEqTypes.push(layoutType);
+      }
+      case OpenRefInlineIs {sourceType, testType}: {
+        addType(sourceType);
+        addType(testType);
+        summary.genericTests.push(new OpenGenericTestDep(sourceType, testType, false));
       }
       case OpenRefIterPendingFuture {futureType}: {
         addType(futureType);
+        summary.pendingFutures.push(futureType);
       }
       case OpenRefPendingIsSome {futureType}: {
         addType(futureType);
@@ -373,9 +884,12 @@ export function summarizeOpenBody(body: OpenBody): OpenBodySummary {
         addType(futureType);
         addType(elemType);
       }
-      case OpenRefUiTemplateGlobal: {}
+      case OpenRefUiTemplateGlobal {expr}: {
+        summary.uiTemplates.push(expr);
+      }
       case OpenRefContractFail {message}: {
         summary.hasCall = true;
+        summary.hasContractFail = true;
         addString(message);
       }
       case OpenRefTag {kind}: {
@@ -385,26 +899,33 @@ export function summarizeOpenBody(body: OpenBody): OpenBodySummary {
           summary.usesCancellationTag = true;
         }
       }
-      case OpenRefAwait: {
+      case OpenRefAwait {operandType}: {
         summary.hasAwait = true;
+        summary.awaitOperandTypes.push(operandType);
       }
-      case OpenRefDrop: {
+      case OpenRefDrop {type}: {
         summary.hasDrop = true;
+        addType(type);
+        summary.dropTypes.push(type);
       }
-      case OpenRefPatternDrop: {
+      case OpenRefPatternDrop {sourceType}: {
         summary.hasDrop = true;
+        addType(sourceType);
+        summary.dropTypes.push(sourceType);
       }
-      case OpenRefClosureNew: {
+      case OpenRefClosureNew {closureNode}: {
         summary.hasClosure = true;
+        summary.closures.push(closureNode);
       }
       case OpenRefClosureCall | OpenRefUnionCall: {
         summary.hasCall = true;
       }
-      case OpenRefIntrinsic {name}: {
+      case OpenRefIntrinsic {name, call}: {
         if (!seenIntrinsics.has(name)) {
           seenIntrinsics.add(name);
           summary.intrinsicNames.push(name);
         }
+        summary.intrinsics.push(new OpenIntrinsicDep(name, call));
       }
       case OpenRefType {target}: {
         scanOpenType(target);

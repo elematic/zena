@@ -38,7 +38,7 @@ import {
 } from '../../checker/template-literals.zena';
 import { canonicalIntSliceHelperName } from '../ir/template-types.zena';
 import {
-  Node, Parameter, decoratorStringArg, hasTransparentDecorator, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, AssignmentPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, StringLiteral, SuperInitializer, TemplateLiteral, TemplateLiteralTypeAnnotation, UnaryExpression,
+  Node, Parameter, decoratorStringArg, hasTransparentDecorator, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, AssignmentPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, SetterInfo, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, StringLiteral, SuperInitializer, TemplateLiteral, TemplateLiteralTypeAnnotation, UnaryExpression,
 } from '../../ast.zena';
 import {
   WasmStruct, WasmField, WasmGlobal, WasmFunction, WasmSignature, RecordDispatchInfo, TypeTestSite, isWasmConstGlobalInit, singletonClassOfConstNew, MessageOpenUse, MessageRole,
@@ -61,8 +61,17 @@ import { walkEnter } from '../../visitor.zena';
 import { resolveImportedSymbolId } from './import-resolver.zena';
 import { WellKnown, isWellKnown } from '../../well-known.zena';
 import { stdlibLibraryOf, stdlibLibraryAnswers } from '../../stdlib-manifest.zena';
-import { growable } from 'zena:core';
+import { growable, i32ToString } from 'zena:core';
 import { targetEmitsComponent, targetUsesJsStrings } from '../../targets.zena';
+import { OpenBody, verifyOpenIr } from '../ir/open-ir.zena';
+import {
+  OpenBodySummary, OpenFuncDep, summarizeOpenBody,
+} from '../ir/open-summary.zena';
+import {
+  OpenLowerResult, lowerFunctionToOpenIrResult, lowerClosureToOpenIrResult,
+  lowerMethodToOpenIrResult, lowerAccessorToOpenIrResult,
+  lowerConstructorToOpenIrResult, lowerModuleAccessorToOpenIrResult,
+} from '../ir/open-lower.zena';
 
 final class DeferredClassDiscovery {
   ct: ClassType;
@@ -224,7 +233,7 @@ export final class TypeLowerer implements TypeLowererInterface {
       t = t.target;
     }
     if (t is EnumType) {
-      t = (t as EnumType).backingType;
+      t = t.backingType;
     }
     let typeStr = getTypeUniqueKey(t);
     // Evidence is recorded BEFORE the dedup below: a type first
@@ -348,7 +357,7 @@ export final class TypeLowerer implements TypeLowererInterface {
           let targs = t.typeArguments;
           if (targs != null && targs.length > 0) {
             let erasedArgs = new Array<Type>();
-            for (let arg in (targs as Array<Type>)) {
+            for (let arg in (targs)) {
               erasedArgs.push(eraseType(arg));
             }
             let erasedFt = eraseType(t) as FunctionType;
@@ -963,7 +972,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     if (!(target is InterfaceType)) {
       return;
     }
-    let source: Type = if (sourceOpt == null) new AnyRefType() as Type
+    let source = if (sourceOpt == null) new AnyRefType() as Type
         else resolveType(sourceOpt);
     let sourceBase = getNonNullableType(baseType(source));
     if (sourceBase is InterfaceType &&
@@ -1081,20 +1090,48 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     let lt = model.getNodeType(bin.left);
     let rt = model.getNodeType(bin.right);
     if (bin.operator == "===" || bin.operator == "!==") {
+      this.#noteEqualityTypes(
+          if (lt != null) resolveType(lt) else null,
+          if (rt != null) resolveType(rt) else null,
+          true, model);
+      return;
+    }
+    if (bin.operator != "==" && bin.operator != "!=") { return; }
+    this.#noteEqualityTypes(
+        if (lt != null) resolveType(lt) else null,
+        if (rt != null) resolveType(rt) else null,
+        false, model);
+  }
+
+  #noteEqualityTypes(rawLt: Type | null, rawRt: Type | null,
+      isIdentity: boolean, model: SemanticModel): void {
+    if (isIdentity) {
       // An operand that can hold a fat pointer of any interface is
       // unwrapped through `FatPtrBase` (#layoutTypeTests), which exists
       // only when some compare has one.
-      if ((lt != null && this.#holdsAnyInterfaceValue(resolveType(lt))) ||
-          (rt != null && this.#holdsAnyInterfaceValue(resolveType(rt)))) {
+      if ((rawLt != null && this.#holdsAnyInterfaceValue(rawLt)) ||
+          (rawRt != null && this.#holdsAnyInterfaceValue(rawRt))) {
         this.pass.wasm.identityOpenSite = true;
       }
       return;
     }
-    if (bin.operator != "==" && bin.operator != "!=") { return; }
-    let rawLt = if (lt != null) resolveType(lt) else null;
-    let rawRt = if (rt != null) resolveType(rt) else null;
     let eqLt = if (rawLt != null) unwrapExtensionForEq(this.pass.wasm, rawLt) else null;
     let eqRt = if (rawRt != null) unwrapExtensionForEq(this.pass.wasm, rawRt) else null;
+    if (eqLt is InlineRecordType || eqRt is InlineRecordType) {
+      if (rawLt != null) { this.pass.typeLowerer.discoverType(rawLt, model); }
+      if (rawRt != null) { this.pass.typeLowerer.discoverType(rawRt, model); }
+      if (eqLt is InlineRecordType) {
+        for (let pair in eqLt.record.properties) {
+          this.#noteEqualityTypes(pair.value, pair.value, false, model);
+        }
+      }
+      if (eqRt is InlineRecordType && eqRt !== eqLt) {
+        for (let pair in eqRt.record.properties) {
+          this.#noteEqualityTypes(pair.value, pair.value, false, model);
+        }
+      }
+      return;
+    }
     // An inline operand or a boxed tuple union compares slot by slot
     // (#812): what each slot's type needs to compare is noted.
     let layout = if (eqLt != null && inlineLayoutOf(this.pass.wasm, eqLt) != null) {
@@ -1169,12 +1206,12 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     }
     // An existential compares the records it holds, through the erased
     // comparison (ir/existential.zena).
-    if (isExistentialRecord(l as Type) || isExistentialRecord(r as Type)) {
+    if (isExistentialRecord(l) || isExistentialRecord(r)) {
       this.pass.equalityDispatchUsed = true;
       return;
     }
-    let left = l as Type;
-    let right = r as Type;
+    let left = l;
+    let right = r;
     let fields = valueEqFields(left, right);
     if (fields == null) {
       return;
@@ -1774,10 +1811,10 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       return;
     }
     // An existential hashes the record it holds, through its table.
-    if (isExistentialRecord(v as Type)) {
+    if (isExistentialRecord(v)) {
       return;
     }
-    let type = v as Type;
+    let type = v;
     let wasm = this.pass.wasm;
     let key = valueHashKey(type);
     if (let (true, existing) = wasm.valueHashFuncs.get(key)) {
@@ -2468,7 +2505,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
               let cTargs = calleeType.typeArguments;
               if (cTargs != null && cTargs.length > 0) {
                 let resolved = new Array<Type>();
-                for (let a in (cTargs as Array<Type>)) {
+                for (let a in (cTargs)) {
                   resolved.push(resolveType(a));
                 }
                 targs = resolved;
@@ -2907,7 +2944,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     if (name == null) {
       return;
     }
-    let specName = name as String;
+    let specName = name;
     for (var i = 0; i < n.args.length; i += 1) {
       if (n.args[i] is RecordLiteral || n.args[i] is TupleLiteral) {
         this.pass.recordLiteralSpecArgs.add(recordLiteralSpecArgKey(specName, i));
@@ -3301,7 +3338,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     // constructors (every other scope); nothing queues them by key.
     let scopeCt = this.cancelScopeType();
     if (scopeCt != null) {
-      let sct = scopeCt as ClassType;
+      let sct = scopeCt;
       this.pass.specializer.instantiateClassType(sct, model);
       this.queuePrivateMethod(sct, ':install');
       this.queuePrivateMethod(sct, ':checkpoint');
@@ -3401,13 +3438,13 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     }
     let ret = resolveType(retT);
     if (isGenFn && ret is InterfaceType) {
-      let iterIface = ret as InterfaceType;
+      let iterIface = ret;
       if (!containsErasedType(iterIface as Type)) {
         this.pass.typeLowerer.discoverType(iterIface as Type, model);
         this.pass.demandInterfaceMember(iterIface, 'next');
         let stepFuture = asyncIteratorPendingFuture(this.pass.wasm, iterIface);
         if (stepFuture != null) {
-          let sf = stepFuture as ClassType;
+          let sf = stepFuture;
           this.registerAsyncFuture(sf, model, true);
           let someTuple = pendingSomeTuple(sf);
           if (someTuple != null) {
@@ -3624,7 +3661,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     var foundModel: SemanticModel | null = null;
     for (let unit in prog.units) {
       let owner = stdlibLibraryOf(unit.ast.path);
-      if (owner == null || !stdlibLibraryAnswers(owner as String, library)) {
+      if (owner == null || !stdlibLibraryAnswers(owner, library)) {
         continue;
       }
       for (let stmt in unit.ast.body) {
@@ -3639,7 +3676,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
                   exportName + "' in " + unit.ast.path +
                   " but it did not resolve to a symbol");
             }
-            if (found != null && (found as Symbol).id != sym.id) {
+            if (found != null && found.id != sym.id) {
               throw new Error("Standard library '" + library +
                   "' declares '" + exportName + "' in more than one file");
             }
@@ -3813,7 +3850,10 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       resolveType: (t: Type) => Type): void {
     let t = model.getNodeType(expr);
     if (t == null) { return; }
-    let resolvedT = resolveType(t);
+    this.#registerToStringType(resolveType(t), model);
+  }
+
+  #registerToStringType(resolvedT: Type, model: SemanticModel): void {
     if (containsErasedType(resolvedT)) {
       return;
     }
@@ -3888,7 +3928,10 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     for (let e in tpl.expressions) {
       this.registerToStringOperand(e, model, resolveType);
     }
-    let partCount = tpl.expressions.length * 2 + 1;
+    this.#registerTemplatePartCount(tpl.expressions.length * 2 + 1, model);
+  }
+
+  #registerTemplatePartCount(partCount: i32, model: SemanticModel): void {
     // `__concatN` is an optimization the standard library does not
     // currently provide, and lowering falls through to String.fromParts
     // when it is absent. Root whichever one lowering will emit, by
@@ -3912,6 +3955,950 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
       this.pass.typeLowerer.discoverType(new ArrayType(sc, true), model);
     }
+  }
+
+  #getOrBuildOpenSummary(key: String, build: () => OpenLowerResult): OpenBodySummary | null {
+    let wasm = this.pass.wasm;
+    var openBody: OpenBody | null = null;
+    if (let (true, cached) = wasm.openBodyCache.get(key)) {
+      openBody = cached;
+    } else {
+      let res = build();
+      let built = res.body;
+      if (built != null) {
+        verifyOpenIr(built);
+        wasm.rtaOpenBodyLowerCount += 1;
+      }
+      wasm.openBodyCache[key] = built;
+      openBody = built;
+    }
+    if (openBody == null) {
+      return null;
+    }
+    let allClauses = wasm.lowersEveryClause;
+    let dbgClauses = wasm.debugContracts;
+    let summaryKey = key + (if (allClauses) ':all' else if (dbgClauses) ':dbg' else ':run');
+    if (let (true, cachedSum) = wasm.openSummaryCache.get(summaryKey)) {
+      wasm.rtaOpenSummaryHits += 1;
+      return cachedSum;
+    }
+    let summary = summarizeOpenBody(openBody, allClauses, dbgClauses);
+    wasm.openSummaryCache[summaryKey] = summary;
+    return summary;
+  }
+
+  tryDriveFromOpenSummary(
+    root: Node,
+    model: SemanticModel,
+    resolveType: (t: Type) => Type,
+    classType: ClassType | null,
+    declaringType: ClassType | null = null,
+  ): boolean {
+    if (!this.pass.wasm.useOpenLower) {
+      return false;
+    }
+    let allowDeclaring = declaringType == null || declaringType === classType ||
+        (declaringType.isMixinIntermediate &&
+         declaringType.decoratorFieldName == null);
+    if (!allowDeclaring) {
+      return false;
+    }
+    var openCt = classType;
+    while (openCt != null && openCt.genericSource != null) {
+      openCt = openCt.genericSource;
+    }
+    let openDecl: ClassType | null = if (declaringType != null && declaringType !== classType) {
+      declaringType.canonical()
+    } else {
+      null
+    };
+    let bodyScope = mixinScopeOfNode(model, root);
+
+    if (root is FunctionExpression) {
+      let parent = model.getParent(root);
+      let isTopLevelFn = classType == null && parent != null &&
+          (parent is FunctionDeclaration || parent is VariableDeclaration) &&
+          model.getParent(parent) is Module;
+      let summary = if (isTopLevelFn) {
+        let key = 'fn:' + i32ToString(root.id as i32);
+        this.#getOrBuildOpenSummary(key, () => lowerFunctionToOpenIrResult(
+          root, '<anon>', model.sourcePath, model, true,
+        ))
+      } else {
+        let key = if (openCt != null) {
+          `cl:${i32ToString(root.id as i32)}:${getClassKey(openCt) as String}`
+        } else {
+          'cl:' + i32ToString(root.id as i32)
+        };
+        this.#getOrBuildOpenSummary(key, () => lowerClosureToOpenIrResult(
+          root, openCt, '<closure>', model.sourcePath, model, true, openDecl,
+        ))
+      };
+      if (summary == null) {
+        return false;
+      }
+      this.registerAsyncNode(root, model, resolveType);
+      this.#driveFromSummary(summary, model, resolveType, classType, bodyScope);
+      return true;
+    }
+
+    if (root is MethodDefinition && openCt != null) {
+      let methName = if (root.name is Identifier) (root.name as Identifier).name else '<method>';
+      let isCtor = root.isConstructor || methName == '<constructor>';
+      if (isCtor) {
+        let lookupId = (openCt.genericSource ?? openCt).symbolId;
+        if (let (true, declNode) = this.pass.classDecls.get(lookupId)) {
+          if (declNode is ClassDeclaration) {
+            let key = `c:${i32ToString(root.id as i32)}:0:${getClassKey(openCt) as String}`;
+            let summary = this.#getOrBuildOpenSummary(key, () => lowerConstructorToOpenIrResult(
+              root, declNode, openCt, 0, '<ctor>', model.sourcePath, model, true,
+            ));
+            if (summary == null) {
+              return false;
+            }
+            this.#driveFromSummary(summary, model, resolveType, classType, bodyScope);
+            return true;
+          }
+        }
+        return false;
+      }
+      let key = `m:${i32ToString(root.id as i32)}:${getClassKey(openCt) as String}`;
+      let summary = this.#getOrBuildOpenSummary(key, () => lowerMethodToOpenIrResult(
+        root, openCt, methName, model.sourcePath, model, true, openDecl,
+      ));
+      if (summary == null) {
+        return false;
+      }
+      this.registerAsyncNode(root, model, resolveType);
+      this.#driveFromSummary(summary, model, resolveType, classType, bodyScope);
+      return true;
+    }
+
+    if (root is AccessorDeclaration && openCt != null) {
+      let isStatic = root.isStatic;
+      var getterSummary: OpenBodySummary | null = null;
+      if (root.getter != null) {
+        let key = `a:${i32ToString(root.id as i32)}${if (isStatic) ':s' else ':i'}:${getClassKey(openCt) as String}`;
+        getterSummary = this.#getOrBuildOpenSummary(key, () => lowerAccessorToOpenIrResult(
+          root as Node, openCt, isStatic, '<accessor>', model.sourcePath, model, true, openDecl,
+        ));
+        if (getterSummary == null) {
+          return false;
+        }
+      }
+      var setterSummary: OpenBodySummary | null = null;
+      let {setter} = root;
+      if (setter != null) {
+        let sKey = `a:${i32ToString(setter.id as i32)}${if (isStatic) ':s' else ':i'}:${getClassKey(openCt) as String}`;
+        setterSummary = this.#getOrBuildOpenSummary(sKey, () => lowerAccessorToOpenIrResult(
+          setter, openCt, isStatic, '<accessor>', model.sourcePath, model, true, openDecl,
+        ));
+        if (setterSummary == null) {
+          return false;
+        }
+      }
+      if (getterSummary != null) {
+        this.#driveFromSummary(getterSummary, model, resolveType, classType, bodyScope);
+      }
+      if (setterSummary != null) {
+        this.#driveFromSummary(setterSummary, model, resolveType, classType, bodyScope);
+      }
+      return true;
+    }
+
+    if (root is SetterInfo && openCt != null) {
+      let parentAcc = model.getParent(root as Node);
+      let isStatic = parentAcc is AccessorDeclaration && parentAcc.isStatic;
+      let key = `a:${i32ToString((root as Node).id as i32)}${if (isStatic) ':s' else ':i'}:${getClassKey(openCt) as String}`;
+      let summary = this.#getOrBuildOpenSummary(key, () => lowerAccessorToOpenIrResult(
+        root as Node, openCt, isStatic, '<accessor>', model.sourcePath, model, true, openDecl,
+      ));
+      if (summary == null) {
+        return false;
+      }
+      this.#driveFromSummary(summary, model, resolveType, classType, bodyScope);
+      return true;
+    }
+
+    if (root is ModuleAccessorDeclaration) {
+      var getterSummary: OpenBodySummary | null = null;
+      if (root.getter != null) {
+        let gKey = `ma:${i32ToString(root.id as i32)}:g`;
+        getterSummary = this.#getOrBuildOpenSummary(gKey, () => lowerModuleAccessorToOpenIrResult(
+          root, false, '<module-accessor>', model.sourcePath, model, true,
+        ));
+        if (getterSummary == null) {
+          return false;
+        }
+      }
+      var setterSummary: OpenBodySummary | null = null;
+      if (root.setter != null) {
+        let sKey = `ma:${i32ToString(root.id as i32)}:s`;
+        setterSummary = this.#getOrBuildOpenSummary(sKey, () => lowerModuleAccessorToOpenIrResult(
+          root, true, '<module-accessor>', model.sourcePath, model, true,
+        ));
+        if (setterSummary == null) {
+          return false;
+        }
+      }
+      if (getterSummary != null) {
+        this.#driveFromSummary(getterSummary, model, resolveType, classType, bodyScope);
+      }
+      if (setterSummary != null) {
+        this.#driveFromSummary(setterSummary, model, resolveType, classType, bodyScope);
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  #driveFromSummary(
+    summary: OpenBodySummary,
+    model: SemanticModel,
+    resolveType: (t: Type) => Type,
+    classType: ClassType | null,
+    bodyScope: String | null,
+  ): void {
+    let typeLowerer = this.pass.typeLowerer;
+    let specializer = this.pass.specializer;
+
+    if (summary.usesExceptionTag || summary.hasThrow || summary.hasTry) {
+      this.pass.noteExceptionInfra(model);
+    }
+
+    // 1. String literals (replaces registerLiterals AST walk).
+    for (let s in summary.stringLiterals) {
+      this.noteStringLiteral(s);
+    }
+
+    // 2. Contract failure handler when any active clause or refinement check can fail.
+    if (summary.hasContractFail) {
+      this.queueStdlibFunction('core', '$contractFailed');
+    }
+
+    // 3. Value types referenced by active SSA values / locals / ref_test / ref_cast.
+    for (let t in summary.referencedTypes) {
+      typeLowerer.discoverType(resolveType(t), model);
+    }
+
+    // 4. Class instantiations & constructor calls (`OpenRefNew`).
+    for (let ctor in summary.ctorCalls) {
+      let resolved = resolveType(ctor.classType);
+      if (resolved is ClassType) {
+        if (isConcrete(resolved) && !containsErasedType(resolved as Type)) {
+          specializer.instantiateClassType(resolved, model);
+        }
+        let ctorKey = if (ctor.ctorName == '' || ctor.ctorName == '<constructor>') {
+          '<constructor>'
+        } else if (ctor.ctorName.startsWith('<constructor>.')) {
+          ctor.ctorName
+        } else {
+          '<constructor>.' + ctor.ctorName
+        };
+        this.queueExplicitCtor(resolved, ctorKey);
+      }
+    }
+
+    // 5. Interface constructor calls (`OpenRefInterfaceNew`).
+    for (let ic in summary.ifaceCtors) {
+      let resolvedI = resolveType(ic.interfaceType);
+      if (resolvedI is InterfaceType && isConcrete(resolvedI) && !containsErasedType(resolvedI as Type)) {
+        let ctorKey = if (ic.ctorName == '' || ic.ctorName == '<constructor>') {
+          '<constructor>'
+        } else if (ic.ctorName.startsWith('<constructor>.')) {
+          ic.ctorName
+        } else {
+          '<constructor>.' + ic.ctorName
+        };
+        this.registerInterfaceConstructorUse(resolvedI, ctorKey);
+      }
+    }
+
+    // 6. Interface packs, repacks, dispatches, and type tests.
+    for (let ip in summary.ifacePacks) {
+      var srcT = resolveType(ip.sourceClass);
+      if (!(srcT is ClassType) && isStringLikeType(srcT)) {
+        let sc = this.pass.wasm.stringClass;
+        if (sc != null) { srcT = sc; }
+      }
+      let tgtT = resolveType(ip.targetInterface);
+      if (srcT is ClassType && tgtT is InterfaceType) {
+        this.pass.demandPackPair(srcT, tgtT);
+      } else if (srcT is InterfaceType && tgtT is InterfaceType) {
+        typeLowerer.discoverType(srcT, model);
+        typeLowerer.discoverType(tgtT, model);
+      }
+    }
+    for (let ir in summary.ifaceRepacks) {
+      typeLowerer.discoverType(resolveType(ir.sourceInterface), model);
+      typeLowerer.discoverType(resolveType(ir.targetInterface), model);
+    }
+    for (let ic in summary.ifaceCalls) {
+      let resolvedI = resolveType(ic.interfaceType);
+      if (resolvedI is InterfaceType) {
+        this.pass.demandInterfaceMember(resolvedI, ic.key);
+        let rawArgs = ic.typeArgs;
+        if (rawArgs != null && rawArgs.length > 0 &&
+            isConcrete(resolvedI) && !containsErasedType(resolvedI as Type)) {
+          let resolvedArgs = new Array<Type>();
+          var hasErased = false;
+          for (let a in rawArgs) {
+            let ra = resolveType(a);
+            if (containsErasedType(ra)) { hasErased = true; }
+            resolvedArgs.push(ra);
+          }
+          if (!hasErased && noOpenTypeParameters(resolvedArgs)) {
+            this.pass.demandGenericInterfaceMethod(resolvedI, ic.key, resolvedArgs, model);
+          }
+        }
+      }
+      // When the receiver is a type parameter constrained by an interface
+      // (e.g. `K extends Comparable<K>`), specialization devirtualizes the
+      // call directly to the concrete class's method — reach that class
+      // method and any generic method specialization too.
+      if (ic.receiverType != null) {
+        let resolvedRecv = resolveType(ic.receiverType);
+        if (this.pass.currentReachable) {
+          this.pass.notePendingStaticTargets(resolvedRecv, ic.key);
+        }
+        let recvBase = baseType(getNonNullableType(resolvedRecv));
+        if (recvBase is ClassType && ic.typeArgs != null && ic.typeArgs.length > 0) {
+          this.#registerGenericClassMethod(recvBase, ic.key, false, ic.typeArgs, model, resolveType);
+        }
+      }
+    }
+    for (let td in summary.typeTestDeps) {
+      let resolvedI = resolveType(td.targetInterface);
+      typeLowerer.discoverType(resolvedI, model);
+      this.#noteTypeTest(td.targetInterface, td.sourceType, resolveType);
+    }
+    for (let uw in summary.unwrapUnionPairs) {
+      let resolvedSrc = resolveType(uw.sourceType);
+      for (let ct in uw.targetClasses) {
+        let resolvedCt = resolveType(ct);
+        if (resolvedCt is ClassType && classCanBeHeldIn(this.pass.wasm, resolvedSrc, resolvedCt)) {
+          this.pass.wasm.classTestOpenSite = true;
+        }
+      }
+    }
+    for (let gt in summary.genericTests) {
+      typeLowerer.discoverType(resolveType(gt.sourceType), model);
+      typeLowerer.discoverType(resolveType(gt.targetType), model);
+      this.#noteTypeTest(gt.targetType, gt.sourceType, resolveType);
+    }
+
+    // 7. Template-literal / string-pattern runtime matchers.
+    for (let tc in summary.templateChecks) {
+      let resolvedTarget = resolveType(tc.target);
+      this.#reachTemplatePattern(resolvedTarget, model, resolveType, tc.isCast);
+      if (tc.isCast) {
+        this.noteStringLiteral(templateFailureMessage(resolvedTarget));
+      }
+    }
+
+    // 8. Record, tuple, boolean-tuple, and box adaptations.
+    for (let ua in summary.recordUnionAdapts) {
+      let tgtRec = unwrapAliases(resolveType(ua.target)) as RecordType;
+      typeLowerer.discoverType(tgtRec, model);
+      for (let member in ua.members) {
+        let srcRec = unwrapAliases(resolveType(member)) as RecordType;
+        typeLowerer.discoverType(srcRec, model);
+        let inFields = recordWasmFields(this.pass.wasm, srcRec, null);
+        let outFields = recordWasmFields(this.pass.wasm, tgtRec, null);
+        this.pass.wasm.getAdaptedRecordDispatch(model,
+            inFields, sortedOptionalNames(srcRec),
+            outFields, sortedOptionalNames(tgtRec));
+      }
+    }
+    for (let ra in summary.recordAdapts) {
+      let srcRec = unwrapAliases(resolveType(ra.source)) as RecordType;
+      let tgtRec = unwrapAliases(resolveType(ra.target)) as RecordType;
+      this.#registerRecordCopy(srcRec, tgtRec, model);
+    }
+    for (let ta in summary.tupleAdapts) {
+      let src = resolveType(ta.source);
+      let tgt = resolveType(ta.target);
+      if (src is TupleType && tgt is TupleType) {
+        typeLowerer.discoverType(tgt, model);
+        this.#demandTuplePacks(src, tgt, model);
+      }
+    }
+    for (let bt in summary.boolTupleAdapts) {
+      let srcResolved = unwrapAliases(resolveType(bt.source));
+      let trueResolved = unwrapAliases(resolveType(bt.trueArm));
+      let falseResolved = unwrapAliases(resolveType(bt.falseArm));
+      if (bt.boxedTarget) {
+        typeLowerer.discoverType(srcResolved, model);
+        typeLowerer.discoverType(trueResolved, model);
+        typeLowerer.discoverType(falseResolved, model);
+      }
+      let srcElems = match (srcResolved) {
+        case InlineTupleType {elementTypes}: elementTypes
+        case TupleType {elementTypes}: elementTypes
+        case _: null
+      };
+      let trueElems = match (trueResolved) {
+        case InlineTupleType {elementTypes}: elementTypes
+        case TupleType {elementTypes}: elementTypes
+        case _: null
+      };
+      let falseElems = match (falseResolved) {
+        case InlineTupleType {elementTypes}: elementTypes
+        case TupleType {elementTypes}: elementTypes
+        case _: null
+      };
+      if (srcElems != null && trueElems != null && falseElems != null) {
+        for (var i = 1; i < srcElems.length && i < trueElems.length && i < falseElems.length; i += 1) {
+          if ((trueElems[i] is HoleType || falseElems[i] is HoleType) &&
+              holdsOwner(srcElems[i])) {
+            this.pass.noteReleaseTargets(srcElems[i], model);
+          }
+        }
+      }
+    }
+    for (let ba in summary.boxAdapts) {
+      let resolvedBox = resolveType(ba.box) as ClassType;
+      if (isConcrete(resolvedBox) && !containsErasedType(resolvedBox as Type)) {
+        specializer.instantiateClassType(resolvedBox, model);
+      }
+      this.queueExplicitCtor(resolvedBox, '<constructor>');
+      if (ba.targetInterface != null) {
+        let resolvedIface = resolveType(ba.targetInterface as Type);
+        if (resolvedIface is InterfaceType) {
+          this.pass.demandPackPair(resolvedBox, resolvedIface);
+        }
+      }
+    }
+
+    // 9. Called functions and function-value references.
+    for (let fnDep in summary.calledFunctions) {
+      if (fnDep.asValue) {
+        this.#registerFuncValueFromSummary(fnDep, model, resolveType);
+      } else if (fnDep.symbolId != noSymbolId) {
+        let targetModel = if (let (true, m) = this.pass.symbolIdToModel.get(fnDep.symbolId)) m else model;
+        if (targetModel.globalDeclarations.has(fnDep.symbolId)) {
+          this.pass.queueReferrer(new Referrer(true, fnDep.symbolId, -1, targetModel, null, this.pass.currentReachable));
+        }
+        let rawArgs = fnDep.typeArgs;
+        if (rawArgs != null && rawArgs.length > 0 && this.pass.wasm.genericFunctions.has(fnDep.symbolId)) {
+          let resolvedArgs = new Array<Type>();
+          for (let a in rawArgs) {
+            resolvedArgs.push(resolveType(a));
+          }
+          if (noOpenTypeParameters(resolvedArgs)) {
+            specializer.instantiateGenericFunction(fnDep.symbolId, resolvedArgs);
+          }
+        }
+      }
+    }
+
+    // 10. Global reads/writes.
+    for (let gd in summary.accessedGlobals) {
+      if (gd.symbolId != noSymbolId) {
+        let targetModel = if (let (true, m) = this.pass.symbolIdToModel.get(gd.symbolId)) m else model;
+        if (targetModel.globalDeclarations.has(gd.symbolId)) {
+          this.pass.queueReferrer(new Referrer(true, gd.symbolId, -1, targetModel, null, this.pass.currentReachable));
+        }
+      }
+    }
+
+    // 11. Class member accesses, methods, generic methods, privates, and statics.
+    for (let md in summary.memberAccesses) {
+      if (md.classType == null) { continue; }
+      let resolvedRaw = resolveType(md.classType as Type);
+      let resolvedBase = baseType(getNonNullableType(resolvedRaw));
+      if (this.pass.currentReachable) {
+        if (md.isMethod) {
+          this.pass.notePendingStaticTargets(resolvedRaw, md.key);
+        } else {
+          this.pass.notePendingStaticTargets(resolvedRaw, md.key);
+          this.pass.notePendingStaticTargets(resolvedRaw, 'get#' + md.key);
+          if (md.isWrite) {
+            this.pass.notePendingStaticTargets(resolvedRaw, 'set#' + md.key);
+          }
+        }
+      }
+      if (md.isStatic) {
+        if (resolvedBase is ClassType) {
+          if (!md.isMethod) {
+            let targetModel = this.pass.getClassModel(resolvedBase);
+            for (let fd in this.pass.cha.findImplementingFields(resolvedBase, md.key)) {
+              if (fd.isStatic) {
+                this.pass.queueReferrer(new Referrer(false, noSymbolId, (fd as Node).id as i32,
+                    this.pass.getNodeModel(fd as Node, targetModel), resolvedBase,
+                    this.pass.currentReachable));
+              }
+            }
+          } else if (md.asValue && md.fnType != null) {
+            this.#registerStaticMethodAsValue(resolvedBase, md.key, md.fnType as FunctionType, md.typeArgs, model, resolveType);
+          } else if (md.typeArgs != null && (md.typeArgs as Array<Type>).length > 0) {
+            this.#registerGenericClassMethod(resolvedBase, md.key, true, md.typeArgs as Array<Type>, model, resolveType);
+          }
+        }
+        continue;
+      }
+      // Instance member or method access.
+      if (classType != null && md.key.length > 0 && md.key.sliceBytes(0, 1) == '#') {
+        if (bodyScope != null) {
+          this.queueMixinPrivateMember(classType, bodyScope, md.key);
+        } else if (md.isMethod) {
+          var resolvedTargs: Array<Type> | null = null;
+          let rawArgs = md.typeArgs;
+          if (rawArgs != null && rawArgs.length > 0) {
+            let ra = new Array<Type>();
+            for (let a in rawArgs) { ra.push(resolveType(a)); }
+            if (noOpenTypeParameters(ra)) { resolvedTargs = ra; }
+          }
+          this.queuePrivateMethod(classType, md.key, resolvedTargs);
+        }
+      }
+      if (md.isMethod && resolvedBase is ClassType) {
+        let rawArgs = md.typeArgs;
+        if (rawArgs != null && rawArgs.length > 0) {
+          this.#registerGenericClassMethod(resolvedBase, md.key, false, rawArgs, model, resolveType);
+        }
+        // Synthetic calls emitted by Open ZIR lowering without a source
+        // MemberExpression (e.g. MapLiteral `[]=`, literal-pattern `String.==` /
+        // `BigInt.==`, for-in `:iterator`): queue the implementing method.
+        if (md.accessNode == null && isConcrete(resolvedBase) && !containsErasedType(resolvedBase as Type)) {
+          if (md.key == '==') {
+            this.#rootEqOperator(resolvedBase, model);
+          } else if (md.key == '[]=' || md.key == ':toString') {
+            this.queuePrivateMethod(resolvedBase, md.key);
+          }
+        }
+      }
+    }
+
+    // 12. Equality (`open_eq`, `OpenRefGenericEq`, and `OpenRefInlineEq`).
+    for (let eqCt in summary.eqClasses) {
+      let resolved = resolveType(eqCt);
+      this.#noteEqualityOperand(resolved, model);
+    }
+    for (let geq in summary.genericEqs) {
+      this.#noteEqualityTypes(resolveType(geq.leftType), resolveType(geq.rightType), geq.isIdentity, model);
+    }
+    for (let ieqT in summary.inlineEqTypes) {
+      let resolved = resolveType(ieqT);
+      this.#noteEqualityTypes(resolved, resolved, false, model);
+    }
+
+    // 12b. `for-in` / `for await` iteration protocols (`OpenRefIterInit`).
+    for (let iter in summary.iterInits) {
+      let resolved = resolveType(iter.sourceType);
+      if (resolved is ArrayType ||
+          (resolved is ClassType && forInLowersToIndexLoop(resolved))) {
+        continue;
+      }
+      this.#demandPreludeMember(WellKnown.IterableInterface, ':iterator');
+      this.#demandPreludeMember(WellKnown.IteratorInterface, 'next');
+      if (iter.isAwait) {
+        this.#demandPreludeMember(WellKnown.AsyncIterableInterface, ':asyncIterator');
+        this.#demandPreludeMember(WellKnown.AsyncIteratorInterface, 'next');
+      }
+      let baseIter = baseType(getNonNullableType(resolved));
+      if (baseIter is ClassType && isConcrete(baseIter) && !containsErasedType(baseIter as Type)) {
+        var handled = false;
+        if (iter.isAwait) {
+          let asyncIterIface = findImplementedWellKnownInterface(this.pass.wasm, baseIter, WellKnown.AsyncIteratorInterface);
+          if (asyncIterIface != null) {
+            this.pass.demandPackPair(baseIter, asyncIterIface);
+            typeLowerer.discoverType(asyncIterIface, model);
+            handled = true;
+          } else {
+            let asyncIterableIface = findImplementedWellKnownInterface(this.pass.wasm, baseIter, WellKnown.AsyncIterableInterface);
+            if (asyncIterableIface != null) {
+              this.rootIterationProtocol(WellKnown.AsyncIterableInterface, ':asyncIterator', growable<ClassType>([baseIter]), model);
+              handled = true;
+            }
+          }
+        }
+        if (!handled) {
+          let iterIface = findImplementedWellKnownInterface(this.pass.wasm, baseIter, WellKnown.IteratorInterface);
+          if (iterIface != null) {
+            this.pass.demandPackPair(baseIter, iterIface);
+            typeLowerer.discoverType(iterIface, model);
+          } else {
+            let iterableIface = findImplementedWellKnownInterface(this.pass.wasm, baseIter, WellKnown.IterableInterface);
+            if (iterableIface != null) {
+              this.rootIterationProtocol(WellKnown.IterableInterface, ':iterator', growable<ClassType>([baseIter]), model);
+            }
+          }
+        }
+      } else if (baseIter is InterfaceType) {
+        typeLowerer.discoverType(baseIter, model);
+        if (iter.isAwait && findExtendedWellKnownInterface(this.pass.wasm, baseIter, WellKnown.AsyncIterableInterface) != null) {
+          this.pass.demandInterfaceMember(baseIter, ':asyncIterator');
+        }
+        if (findExtendedWellKnownInterface(this.pass.wasm, baseIter, WellKnown.IterableInterface) != null) {
+          this.pass.demandInterfaceMember(baseIter, ':iterator');
+        }
+      }
+    }
+
+    // 12c. Explicit drops (`OpenRefDrop` / `OpenRefPatternDrop`).
+    for (let dropT in summary.dropTypes) {
+      let resolved = resolveType(dropT);
+      if (holdsOwner(resolved)) {
+        this.pass.noteReleaseTargets(resolved, model);
+      }
+    }
+
+    // 13. Template literals, tagged templates, UI templates, BigInt literals.
+    for (let at in summary.templateArgTypes) {
+      this.#registerToStringType(resolveType(at), model);
+    }
+    for (let pc in summary.templatePartCounts) {
+      this.#registerTemplatePartCount(pc, model);
+    }
+    for (let tt in summary.taggedTemplates) {
+      this.registerTaggedTemplate(tt, model);
+    }
+    for (let ui in summary.uiTemplates) {
+      let uiLowering = model.getUiLowering(ui);
+      if (uiLowering != null) {
+        this.registerUiTemplate(ui, uiLowering.templateType, model, resolveType);
+      }
+    }
+    for (let bi in summary.bigIntLits) {
+      this.registerBigIntLiteral(bi.raw, bi.negative, model);
+    }
+
+    // 14. Async awaits and `for await` pending futures.
+    for (let awT in summary.awaitOperandTypes) {
+      var awaited = awT;
+      if (isScopedType(awaited)) {
+        awaited = scopedInner(awaited) ?? awaited;
+      }
+      let resolved = resolveType(awaited);
+      if (resolved is ClassType) {
+        this.registerAsyncFuture(resolved, model, false);
+      } else if (resolved is UnionType) {
+        for (let arm in resolved.types) {
+          let armResolved = resolveType(arm);
+          if (armResolved is ClassType) {
+            this.registerAsyncFuture(armResolved, model, false);
+          }
+        }
+        this.queueStdlibFunction('async', 'scheduleTask');
+      }
+    }
+    for (let pfT in summary.pendingFutures) {
+      let pendingFuture = resolveType(pfT);
+      if (pendingFuture is ClassType) {
+        this.registerAsyncFuture(pendingFuture, model, false);
+        let someTuple = pendingSomeTuple(pendingFuture);
+        if (someTuple != null) {
+          typeLowerer.discoverType(someTuple as Type, model);
+        }
+      }
+    }
+
+    // 15. Scoped field stores.
+    for (let sft in summary.scopedFieldTypes) {
+      let t = resolveType(sft);
+      if (holdsOwner(t)) {
+        this.pass.noteReleaseTargets(t, model);
+      } else if (typeContainsScoped(t)) {
+        this.queueStdlibFunction('core', '$scopedValueDropped');
+      }
+    }
+
+    // 16. Intrinsics (`eq`, `hash`, `to_string`, `release_owned`, `message.encode`/`decode`).
+    for (let intr in summary.intrinsics) {
+      if (intr.name == 'to_string' && intr.call.args.length == 1) {
+        this.registerToStringOperand(intr.call.args[0], model, resolveType);
+      } else {
+        this.#noteIntrinsicEqTargets(intr.call, model, resolveType);
+      }
+    }
+
+    // 17. Argument/result explosion hints and call/new metadata (O(|calls|), no tree walk).
+    for (let callNode in summary.callSiteNodes) {
+      this.#noteMethodCall(callNode, model, resolveType);
+      let calleeExpr = callNode.callee;
+      if (calleeExpr is Identifier) {
+        let calleeSym = model.resolve(calleeExpr);
+        if (calleeSym != null) {
+          let calleeTarget = calleeSym.resolveTarget();
+          let targetModel = if (let (true, m) = this.pass.symbolIdToModel.get(calleeTarget.id)) m else model;
+          if (targetModel.globalDeclarations.has(calleeTarget.id)) {
+            this.#noteRecordLiteralArgs(callNode, calleeTarget.id);
+            this.#noteRecordResultCall(callNode, model, calleeTarget.id);
+          }
+          let rawCalleeType = model.getNodeType(calleeExpr);
+          if (rawCalleeType != null) {
+            let resolvedCallee = resolveType(rawCalleeType);
+            if (resolvedCallee is FunctionType && resolvedCallee.typeArguments != null) {
+              let targs = resolvedCallee.typeArguments as Array<Type>;
+              if (targs.length > 0 && noOpenTypeParameters(targs) &&
+                  this.pass.wasm.genericFunctions.has(calleeTarget.id)) {
+                let spec = specializer.instantiateGenericFunction(calleeTarget.id, targs);
+                this.#noteSpecializedCall(callNode, model, spec);
+              }
+            }
+          }
+        }
+      }
+    }
+    for (let newNode in summary.newSiteNodes) {
+      let neType = model.getNodeType(newNode);
+      let calleeNodeT = model.getNodeType(newNode.callee);
+      if (neType is ClassType && !(calleeNodeT is InterfaceType)) {
+        let resolved = resolveType(neType);
+        if (resolved is ClassType) {
+          let ctorName = if (newNode.constructorName != null) {
+            getNodeMemberName(model, newNode.constructorName as Node)
+          } else {
+            '<constructor>'
+          };
+          let ctorMethodKey = if (ctorName == '<constructor>') '<constructor>' else '<constructor>.' + ctorName;
+          this.#noteRecordLiteralCtorArgs(newNode, resolved, ctorMethodKey);
+        }
+      }
+    }
+  }
+
+  #registerGenericClassMethod(
+    resolvedObj: ClassType,
+    propName: String,
+    isStatic: boolean,
+    rawArgs: Array<Type>,
+    model: SemanticModel,
+    resolveType: (t: Type) => Type,
+  ): void {
+    let members = resolvedObj.memberTable(isStatic);
+    if (!members.has(propName)) { return; }
+    let mi = members[propName];
+    if (!(mi is MethodInfo)) { return; }
+    if (!isConcrete(resolvedObj) && !mi.isStatic) { return; }
+    var targetClass = resolvedObj;
+    if (!isConcrete(targetClass)) {
+      let erased = eraseTypeParameters(this.pass.wasm, targetClass as Type);
+      if (!(erased is ClassType)) { return; }
+      targetClass = erased;
+    }
+    let miType = mi.type;
+    if (!(miType is FunctionType)) { return; }
+    let {typeParameters} = miType;
+    if (typeParameters == null || typeParameters.length == 0) {
+      return;
+    }
+    let typeArgs = new Array<Type>();
+    for (let a in rawArgs) {
+      typeArgs.push(resolveType(a));
+    }
+    if (!noOpenTypeParameters(typeArgs)) { return; }
+    let isPrivate = propName.length > 0 && propName.sliceBytes(0, 1) == '#';
+    if (!mi.isStatic && !targetClass.isExtension && !isPrivate &&
+        !containsErasedType(targetClass) &&
+        !typeArgs.some((typeArg) => containsErasedType(typeArg))) {
+      this.pass.demandGenericClassMethod(targetClass, propName, typeArgs, model);
+      if (this.pass.currentReachable) {
+        this.pass.notePendingStaticTargets(
+            targetClass, getSpecializedName(propName, typeArgs));
+      }
+    }
+    let unspecId = (targetClass.genericSource ?? targetClass).symbolId;
+    let cd = if (let (true, decl) = this.pass.classDecls.get(unspecId)) decl else null;
+    let targetModel = this.pass.getClassModel(targetClass);
+    for (let md in this.pass.cha.findImplementingMethods(targetClass, propName)) {
+      if (md.isStatic != isStatic) { continue; }
+      let fn = this.pass.specializer.instantiateGenericMethod(targetClass, cd, propName, md as Node,
+          typeArgs, this.pass.getNodeModel(md as Node, targetModel));
+      this.pass.markFunctionReached(fn);
+      this.pass.queueReferrer(new Referrer(false, noSymbolId, (md as Node).id as i32,
+          this.pass.getNodeModel(md as Node, targetModel), targetClass,
+          this.pass.currentReachable, typeArgs));
+    }
+  }
+
+  #registerFuncValueFromSummary(
+    dep: OpenFuncDep,
+    model: SemanticModel,
+    resolveType: (t: Type) => Type,
+  ): void {
+    let rawFt = dep.fnType;
+    if (rawFt == null) { return; }
+    let resolved = resolveType(rawFt);
+    if (!(resolved is FunctionType)) { return; }
+    let nodeType = resolved;
+    let targetSymId = dep.symbolId;
+    if (targetSymId == noSymbolId) { return; }
+
+    let resolvedArgs = new Array<Type>();
+    let rawTargs = dep.typeArgs ?? rawFt.typeArguments;
+    if (rawTargs != null) {
+      for (let arg in rawTargs) {
+        resolvedArgs.push(resolveType(arg));
+      }
+    }
+    let isSpecialized = resolvedArgs.length > 0 && noOpenTypeParameters(resolvedArgs);
+    if (isSpecialized && this.pass.wasm.genericFunctions.has(targetSymId)) {
+      this.pass.specializer.instantiateGenericFunction(targetSymId, resolvedArgs);
+    }
+
+    var targetWasmFunc: WasmFunction | null = null;
+    var keyName = '';
+    if (isSpecialized) {
+      let specKey = getSpecializedFunctionKey(dep.name, resolvedArgs);
+      keyName = getSpecializedName(dep.name, resolvedArgs);
+      if (let (true, f) = this.pass.wasm.specializedFunctions.get(specKey)) {
+        targetWasmFunc = f;
+      }
+    } else {
+      keyName = i32ToString(targetSymId as i32);
+      let overKey = getOverloadedFunctionKey(targetSymId, nodeType);
+      if (let (true, f) = this.pass.wasm.overloadedFunctionMap.get(overKey)) {
+        targetWasmFunc = f;
+      } else if (let (true, f) = this.pass.wasm.functionMap.get(targetSymId)) {
+        targetWasmFunc = f;
+      } else if (!this.#discoveringOnDemand.has(targetSymId)) {
+        this.#discoveringOnDemand.add(targetSymId);
+        if (let (true, targetModel) = this.pass.symbolIdToModel.get(targetSymId)) {
+          let decls = targetModel.getGlobalDeclarations(targetSymId);
+          if (decls != null) {
+            let resolver = (t: Type) => t;
+            let declList = decls;
+            for (let decl in declList) {
+              if (decl is VariableDeclaration) {
+                this.discoverVariableDeclaration(targetSymId, decl, targetModel);
+              } else if (decl is FunctionDeclaration) {
+                this.discoverFunctionDeclaration(targetSymId, decl, targetModel);
+              }
+            }
+            for (let decl in declList) {
+              this.discoverNodeTypes(decl, targetModel, resolver);
+            }
+            if (let (true, f) = this.pass.wasm.overloadedFunctionMap.get(overKey)) {
+              targetWasmFunc = f;
+            } else if (let (true, f) = this.pass.wasm.functionMap.get(targetSymId)) {
+              targetWasmFunc = f;
+            }
+          }
+        }
+        this.#discoveringOnDemand.delete(targetSymId);
+      }
+    }
+    if (targetWasmFunc != null) {
+      this.registerWrapper(keyName, nodeType, targetWasmFunc, model);
+      if (resolvedArgs.length > 0 && noOpenTypeParameters(resolvedArgs)) {
+        let erasedArgs = new Array<Type>();
+        for (let arg in resolvedArgs) {
+          erasedArgs.push(eraseType(arg));
+        }
+        let erasedFt = eraseType(nodeType) as FunctionType;
+        let erasedSpecKey = getSpecializedFunctionKey(dep.name, erasedArgs);
+        var erasedTargetWasmFunc: WasmFunction | null = null;
+        if (let (true, f) = this.pass.wasm.specializedFunctions.get(erasedSpecKey)) {
+          erasedTargetWasmFunc = f;
+        } else if (this.pass.wasm.genericFunctions.has(targetSymId)) {
+          erasedTargetWasmFunc = this.pass.specializer.instantiateGenericFunction(targetSymId, erasedArgs);
+        }
+        if (erasedTargetWasmFunc != null) {
+          this.registerWrapper(getSpecializedName(dep.name, erasedArgs), erasedFt, erasedTargetWasmFunc, model);
+        }
+      }
+    }
+    if (dep.isFunctionId) {
+      if (resolvedArgs.length == 0 || noOpenTypeParameters(resolvedArgs)) {
+        let wrapperKey = getFunctionValueWrapperKey(keyName, nodeType);
+        if (let (true, wrapper) = this.pass.wasm.functionValueWrappers.get(wrapperKey)) {
+          this.pass.wasm.addNumberedFunction(wrapper, nodeType);
+        }
+      }
+    }
+  }
+
+  #registerStaticMethodAsValue(
+    resolvedObj: ClassType,
+    propName: String,
+    rawFt: FunctionType,
+    rawTypeArgs: Array<Type> | null,
+    model: SemanticModel,
+    resolveType: (t: Type) => Type,
+  ): void {
+    let resolvedNodeType = resolveType(rawFt);
+    if (!(resolvedNodeType is FunctionType)) { return; }
+    let nodeType = resolvedNodeType;
+    if (!resolvedObj.staticMembers.has(propName)) { return; }
+    let mi = resolvedObj.staticMembers[propName];
+    if (!(mi is MethodInfo) || !mi.isStatic) { return; }
+    var targetClass = resolvedObj;
+    if (!isConcrete(targetClass)) {
+      let erased = eraseTypeParameters(this.pass.wasm, targetClass as Type);
+      if (!(erased is ClassType)) { return; }
+      targetClass = erased;
+    }
+
+    var isGenericMethod = false;
+    var hasOverloads = false;
+    var methodTypeArgs: Array<Type> | null = null;
+    if (mi.type is FunctionType) {
+      let miFt = mi.type as FunctionType;
+      let {typeParameters} = miFt;
+      if (typeParameters != null && typeParameters.length > 0) {
+        isGenericMethod = true;
+        let rawArgs = rawTypeArgs ?? rawFt.typeArguments;
+        if (rawArgs == null || rawArgs.length == 0) { return; }
+        let resolvedArgs = new Array<Type>();
+        for (let a in rawArgs) {
+          resolvedArgs.push(resolveType(a));
+        }
+        if (!noOpenTypeParameters(resolvedArgs)) { return; }
+        methodTypeArgs = resolvedArgs;
+      } else if (miFt.overloads != null) {
+        hasOverloads = true;
+      }
+    }
+
+    let targetModel = this.pass.getClassModel(targetClass);
+    let mds = this.pass.cha.findImplementingMethods(targetClass, propName);
+    var chosenMd: MethodDefinition | null = null;
+    let wantSigKey = if (hasOverloads) getSignatureKey(nodeType) else '';
+    for (let md in mds) {
+      if (!md.isStatic) { continue; }
+      if (hasOverloads) {
+        let mdModel = this.pass.getNodeModel(md as Node, targetModel);
+        let mdType = mdModel.getNodeType(md as Node);
+        if (mdType is FunctionType && getSignatureKey(mdType) != wantSigKey) {
+          continue;
+        }
+      }
+      chosenMd = md;
+      break;
+    }
+    if (chosenMd == null) { return; }
+
+    let mdNode = chosenMd as Node;
+    let nodeModel = this.pass.getNodeModel(mdNode, targetModel);
+    let unspecId = (targetClass.genericSource ?? targetClass).symbolId;
+    let cd = if (let (true, decl) = this.pass.classDecls.get(unspecId)) decl else null;
+    let targetWasmFunc = if (isGenericMethod && methodTypeArgs != null) {
+      this.pass.specializer.instantiateGenericMethod(
+          targetClass, cd, propName, mdNode, methodTypeArgs, nodeModel)
+    } else {
+      this.pass.specializer.registerClassMethod(
+          targetClass, cd, propName, mdNode, false, false, null, nodeModel, null)
+    };
+
+    let ownerClass = targetWasmFunc.classType ?? targetClass;
+    let ownerId = (ownerClass.genericSource ?? ownerClass).symbolId;
+    if (let (true, ownerDecl) = this.pass.classDecls.get(ownerId)) {
+      if (ownerDecl is ClassDeclaration) {
+        this.pass.specializer.discoverStaticFields(
+            ownerClass, ownerDecl, this.pass.classModels[ownerId]);
+      }
+    }
+    this.pass.nodeIdToNode[mdNode.id as i32] = mdNode;
+    this.pass.nodeIdToModel[mdNode.id as i32] = nodeModel;
+    this.pass.queueReferrer(new Referrer(false, noSymbolId, mdNode.id as i32,
+        nodeModel, ownerClass, this.pass.currentReachable, methodTypeArgs));
+
+    let keyName = getStaticMethodWrapperKeyName(
+        ownerClass, targetWasmFunc.methodName as String);
+    this.registerWrapper(keyName, nodeType, targetWasmFunc, model);
   }
 
   /**
@@ -4912,7 +5899,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           let decls = targetModel.getGlobalDeclarations(targetSymId);
           if (decls != null) {
             let resolver = (t: Type) => t;
-            let declList = decls as GrowableArray<Node>;
+            let declList = decls;
             for (let decl in declList) {
               if (decl is VariableDeclaration) {
                 this.discoverVariableDeclaration(targetSymId, decl, targetModel);
@@ -4939,7 +5926,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       let ntArgs = nodeType.typeArguments;
       if (ntArgs != null && ntArgs.length > 0) {
         let erasedArgs = new Array<Type>();
-        for (let arg in (ntArgs as Array<Type>)) {
+        for (let arg in (ntArgs)) {
           erasedArgs.push(eraseType(arg));
         }
         let erasedFt = eraseType(nodeType) as FunctionType;
@@ -5194,7 +6181,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           let decls = targetModel.getGlobalDeclarations(targetSymId);
           if (decls != null) {
             let resolver = (t: Type) => t;
-            let declList = decls as GrowableArray<Node>;
+            let declList = decls;
             for (let decl in declList) {
               if (decl is VariableDeclaration) {
                 this.discoverVariableDeclaration(targetSymId, decl, targetModel);
@@ -5221,7 +6208,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       let ftArgs = ft.typeArguments;
       if (ftArgs != null && ftArgs.length > 0) {
         let erasedArgs = new Array<Type>();
-        for (let arg in (ftArgs as Array<Type>)) {
+        for (let arg in (ftArgs)) {
           erasedArgs.push(eraseType(arg));
         }
         let erasedFt = eraseType(ft) as FunctionType;
@@ -5574,8 +6561,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       
       if (pattern is IdentifierPattern) {
         let sym = moduleModel.resolveDeclaration(pattern);
-        let decls = if (sym != null) moduleModel.getGlobalDeclarations((sym as Symbol).id) else null;
-        let isOverloaded = decls != null && (decls as GrowableArray<Node>).length > 1;
+        let decls = if (sym != null) moduleModel.getGlobalDeclarations(sym.id) else null;
+        let isOverloaded = decls != null && decls.length > 1;
         wasmFunc.name = if (isOverloaded && funcTypeNode is FunctionType) {
           pattern.name + getSignatureKey(funcTypeNode)
         } else {
@@ -6143,7 +7130,7 @@ function matchOverloadForImport(t1: Type, t2: Type): boolean {
 
 
 function accessorMemberName(model: SemanticModel, acc: AccessorDeclaration): String {
-  return memberKeyOf(model, acc.name as Node);
+  return memberKeyOf(model, acc.name);
 }
 
 function getNodeMemberName(model: SemanticModel, node: Node): String {
@@ -6151,7 +7138,7 @@ function getNodeMemberName(model: SemanticModel, node: Node): String {
 }
 
 function ctorMethodName(model: SemanticModel, md: MethodDefinition): String {
-  return memberKeyOf(model, md.name as Node);
+  return memberKeyOf(model, md.name);
 }
 
 /**

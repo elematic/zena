@@ -39,16 +39,7 @@ graph TD
 
 - **`ReachabilityVisitor`**: Traverses reached function and method bodies, discovering global dependencies, closures, and interface usage, and queues any newly referenced virtual members.
 - **`TypeLowerer`**: Resolves structural types (`RecordType`, `TupleType`, etc.), array classes, and class/interface types to concrete WebAssembly types.
-- **A reached body is walked one of two ways.** A body the checker
-  recorded dependencies for gets `registerLiterals` and
-  `registerInstantiations`, with the records standing in for the rest;
-  any other body gets the full `discoverNodeTypes` walk. The records
-  name symbols only: they hold no instantiations, string literals or
-  interface members. So a new fact RTA collects from nodes has to be
-  collected in both walks, as `noteInterfaceDispatch` is. A method's
-  body also runs the contract clauses it takes on from the methods it
-  overrides or implements, which belong to declarations no walk visits
-  as a body; `#walkInheritedContracts` walks them with it.
+- **Open ZIR summary-driven discovery.** When `WasmModule.useOpenLower` is enabled (the default), bodies with checker dependency records — top-level functions, methods, constructors, accessors, module accessors, and closures — are lowered once per declaration to pre-reachability `OpenBody` (`open-lower.zena`), cached in `WasmModule.openBodyCache`, summarized once per active-clause mode (`WasmModule.openSummaryCache` via `summarizeOpenBody`), and driven by `ReachabilityVisitor.tryDriveFromOpenSummary` in place of `registerLiterals` and `registerInstantiations` (and `discoverNodeTypes` for top-level functions/accessors). Subsequent monomorphizations reuse the cached `OpenBodySummary`, and `ModuleGenerator.#tryOpenLower` reuses the cached `OpenBody` directly without re-lowering from AST. Inactive `spec`, `debug`, and verifier-fact clause blocks are bypassed during summarization in non-verification builds so spec-only helpers and failure strings are not reached. Bodies that do not lower to Open ZIR fall back to `registerLiterals` + `registerInstantiations` (or `discoverNodeTypes`). A method's body also runs the contract clauses it takes on from the methods it overrides or implements, which belong to declarations no walk visits as a body; `#walkInheritedContracts` walks them with it.
 - **`registerInstantiations` visits a body's sites, not its nodes.** A
   body is walked once for each specialization that reaches it, about
   seven times on average in the compiler's own compile, and two nodes
