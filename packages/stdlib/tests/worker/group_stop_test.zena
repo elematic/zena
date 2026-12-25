@@ -1,0 +1,149 @@
+// A worker of zena:worker belongs to the task group it was started in:
+// cancelling that group asks the worker to stop, wherever its handle is
+// by then.
+import { suite, test } from 'zena:test';
+import { equal, isTrue } from 'zena:assert';
+import { Completer, TaskGroup } from 'zena:async';
+import { Own } from 'zena:core';
+import {
+  ByteReceiver,
+  ByteSender,
+  ByteWorker,
+  Receiver,
+  Sender,
+  Worker,
+  WorkerOutcome,
+  spawn,
+  spawnWorker,
+} from 'zena:worker';
+
+/** What `doubles` sends from its `cancel` block. */
+let goodbye = -1;
+
+/**
+ * Answers each number with its double. When it is cancelled it sends
+ * `goodbye` first.
+ */
+async function doubles(numbers: Own<Receiver<i32>>, replies: Own<Sender<i32>>): Future<void> {
+  try {
+    for await (let number in numbers) {
+      await replies.send(number * 2);
+    }
+  } cancel {
+    shielded {
+      await replies.send(goodbye);
+    }
+  }
+}
+
+/** Echoes byte messages. */
+async function echoes(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  while (let (true, message) = await input.receive()) {
+    await output.send(message);
+  }
+}
+
+/**
+ * Starts `doubles` in a member of `group` and gives the worker to the
+ * caller, so the handle is held outside the group.
+ */
+async function startedIn(group: TaskGroup): Future<Own<Worker<i32, i32>>> {
+  let (handed, worker) = Completer.create<Own<Worker<i32, i32>>>();
+  group.spawn(async () => {
+    handed.complete(spawn(doubles));
+  });
+  return await worker;
+}
+
+/** Checks that `reply` is there and is `expected`. */
+function isReply(reply: Option<i32>, expected: i32) {
+  if (let (true, value) = reply) {
+    equal(value, expected);
+  } else {
+    isTrue(false, `no reply, expected ${expected}`);
+  }
+}
+
+export let tests = suite('worker stop by group', () => {
+  test('cancelling the group a worker was started in stops the worker', async () => {
+    let group = new TaskGroup();
+    let worker = await startedIn(group);
+    isTrue(await worker.send(21));
+    isReply(await worker.receive(), 42);
+    // The member that started the worker has returned, and the handle
+    // is this test's. The worker waits for a number.
+    group.cancel();
+    isReply(await worker.receive(), goodbye);
+    await worker.join();
+    equal((await worker.wait()).outcome, WorkerOutcome.Stopped);
+    await group.join();
+  });
+
+  test('a worker with byte channels is stopped by its group too', async () => {
+    let group = new TaskGroup();
+    let (handed, started) = Completer.create<Own<ByteWorker>>();
+    group.spawn(async () => {
+      handed.complete(spawnWorker(echoes));
+    });
+    let worker = await started;
+    isTrue(await worker.send(new FixedArray<u8>(3, 7 as u8)));
+    if (let (true, reply) = await worker.receive()) {
+      equal(reply.length, 3);
+    } else {
+      isTrue(false, 'no echo');
+    }
+    group.cancel();
+    await worker.join();
+    equal((await worker.wait()).outcome, WorkerOutcome.Stopped);
+  });
+
+  test('cancelling another group leaves a worker running', async () => {
+    let group = new TaskGroup();
+    let other = new TaskGroup();
+    let worker = await startedIn(group);
+    let bystander = spawn(doubles);
+    other.cancel();
+    isTrue(await worker.send(4));
+    isReply(await worker.receive(), 8);
+    group.cancel();
+    await worker.join();
+    // `bystander` was started in the test's own task.
+    isTrue(await bystander.send(5));
+    isReply(await bystander.receive(), 10);
+    bystander.close();
+    await bystander.join();
+    equal((await bystander.wait()).outcome, WorkerOutcome.Returned);
+  });
+
+  test('a worker started in a group inside the cancelled one is stopped', async () => {
+    let outer = new TaskGroup();
+    let (handed, started) = Completer.create<Own<Worker<i32, i32>>>();
+    outer.spawn(async () => {
+      let inner = new TaskGroup();
+      handed.complete(await startedIn(inner));
+    });
+    let worker = await started;
+    isTrue(await worker.send(1));
+    isReply(await worker.receive(), 2);
+    outer.cancel();
+    await worker.join();
+    equal((await worker.wait()).outcome, WorkerOutcome.Stopped);
+  });
+
+  test('cancelling the group after the worker ended, or was dropped, does nothing', async () => {
+    let group = new TaskGroup();
+    let ended = await startedIn(group);
+    ended.close();
+    await ended.join();
+    await droppedIn(group);
+    group.cancel();
+    equal((await ended.wait()).outcome, WorkerOutcome.Returned);
+  });
+});
+
+/** Starts a worker in `group` and drops it. */
+async function droppedIn(group: TaskGroup): Future<void> {
+  let worker = await startedIn(group);
+  isTrue(await worker.send(2));
+  isReply(await worker.receive(), 4);
+}
