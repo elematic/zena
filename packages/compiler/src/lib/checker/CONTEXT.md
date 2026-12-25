@@ -81,12 +81,16 @@ exactly one type object however many modules or passes ask for it
 ## The flow graph
 
 `CheckerContext` builds a control-flow graph (`analysis/flow.zena`) as
-it walks a body: assignments, moves, narrowings, suspensions and joins
-advance `currentFlow`. A reference's type is its declared type refined
-by a backward walk from the reference to the body's entry
-(`flowTypeOfBinding`, `flowTypeOfPath`), and use-after-move checking
-walks the same nodes (`findLiveMove`). The walks memoize per join and
-invalidate the entries a loop's back edge can change; see the comments
+it walks a body: assignments, moves, narrowings and joins advance
+`currentFlow`. A reference's type is its declared type refined by a
+backward walk from the reference to the body's entry (`flowTypeOfBinding`,
+`flowTypeOfPath`), and implicit-drop scope exit / scoped-consumption /
+field move-out checks walk `FlowMove` nodes (`findLiveMove`,
+`findLivePathMove`). Borrow-across-`await`/`yield`, use-after-move, and
+loop-back-edge move diagnostics run directly over pre-reachability
+`OpenBody` CFGs via `codegen/ir/open-flow.zena` (`checkOpenBorrowSuspension`,
+`checkOpenMoveFlow`) at body exit. The narrowing walks memoize per join
+and invalidate the entries a loop's back edge can change; see the comments
 on `#walkBindingType`.
 
 A narrowing to a class, or away from `null`, is checked again by the

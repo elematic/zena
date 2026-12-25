@@ -12,6 +12,9 @@ import {
   typeContainsSecondClass, typeToString, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
+import {
+  lowerClosureToOpenIrResult, lowerFunctionToOpenIrResult,
+} from '../codegen/ir/open-lower.zena';
 import { SymbolId, noSymbolId } from '../scope/symbol.zena';
 import { adaptToExpected } from './adaptation.zena';
 import { boxedFormOf, checkInlineParameterType, isInlineType, normalizeArmsForJoin, resolveTypeAnnotation, resolveTypeParameters } from './annotations.zena';
@@ -727,5 +730,26 @@ export function checkFunctionExpression(
     ctx.exitClosureReferrer(fe, captureInfo.capturesThis, capSyms, captureInfo.mutableCaptures);
   }
   let ignored = ctx.referrerStack.pop();
+  let checkSuspend = (isAsync || isGenerator) && !bodyCtx.suspensionRelaxed && bodyCtx.hasSecondClassBorrow;
+  if (bodyCtx.hasOwnershipMove || checkSuspend) {
+    ctx.model.setNodeType(fe as Node, fnType);
+    var openLex = ctx.currentClass;
+    while (openLex != null && openLex.genericSource != null) {
+      openLex = openLex.genericSource;
+    }
+    let openRes = if (isClosure) {
+      lowerClosureToOpenIrResult(fe, openLex, '<closure>', ctx.model.sourcePath, ctx.model, true, null, true)
+    } else {
+      lowerFunctionToOpenIrResult(fe, '<anon>', ctx.model.sourcePath, ctx.model, true, true)
+    };
+    if (openRes.body != null) {
+      if (bodyCtx.hasOwnershipMove) {
+        ctx.reportOpenMoveFlow(openRes.body);
+      }
+      if (checkSuspend) {
+        ctx.reportOpenBorrowSuspension(openRes.body);
+      }
+    }
+  }
   return fnType;
 }
