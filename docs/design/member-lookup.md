@@ -634,8 +634,9 @@ Generating a boxed runtime dispatcher instead (accept `anyref`,
 and runtime checks, and context-sensitive resolution covers static
 usage. See §10.2.
 
-> **Status.** Not implemented: an overloaded tear-off today silently
-> yields the first-declared signature, ignoring context
+> **Status.** Not implemented: an instance method read as a value is an
+> error, overloaded or not. A static method is a value; an overloaded
+> one silently yields the first-declared signature, ignoring context
 > ([#98](https://github.com/elematic/zena/issues/98)).
 
 ## 8. What codegen may assume

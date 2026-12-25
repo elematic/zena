@@ -1,7 +1,7 @@
 import { HashMap, HashSet, OrderedHashMap, Set } from 'zena:collections';
 import { StringBuilder, growable } from 'zena:core';
 import {
-  AccessorDeclaration, AccessorSignature, ClassDeclaration, ConditionalBlock, EnumDeclaration,
+  AccessorDeclaration, AccessorSignature, CallExpression, ClassDeclaration, ConditionalBlock, EnumDeclaration,
   Expression, FieldDefinition, Identifier, ImportSpecifier, IndexExpression,
   InterfaceDeclaration, MemberExpression, MethodDefinition, MethodSignature,
   MixinDeclaration, Node, NumberLiteral, PropertySignature, RecordPattern,
@@ -482,6 +482,20 @@ function namesDeclaredType(ctx: CheckerContext, object: Expression) {
   return isStaticReceiver(ctx, object);
 }
 
+/** Whether the instance member `key` of a value of type `t` is a method. */
+function isMethodOf(t: Type, key: String): boolean {
+  let handleInner = ownershipHandleInner(t);
+  if (handleInner != null) {
+    return isMethodOf(handleInner, key);
+  }
+  return match (unwrapAliases(t)) {
+    case ClassType {members}: members.has(key) && members[key] is MethodInfo
+    case InterfaceType {members}: members.has(key) && members[key] is MethodInfo
+    case TypeParameterType {constraint}: constraint != null && isMethodOf(constraint, key)
+    case _: false
+  };
+}
+
 export function checkMemberExpression(
   ctx: CheckerContext,
   expr: MemberExpression,
@@ -654,6 +668,21 @@ export function checkMemberExpression(
 
   let ownerRead = ctx.owningReceiver && object is ThisExpression;
   let resultType = resolveMemberType(ctx, receiverType, propName, loc, ownerRead, isStatic);
+
+  // An instance method is called and not read: no closure is made that
+  // would hold its receiver.
+  if (!isStatic && resultType is FunctionType && isMethodOf(receiverType, propName)) {
+    let parent = ctx.model.getParent(expr);
+    if (parent != null && !(parent is CallExpression && parent.callee === expr)) {
+      let name = displayMemberName(propName);
+      ctx.error(
+        `Method '${name}' cannot be used as a value: call it, or wrap the call in a closure.`,
+        DiagnosticCode.TypeMismatch,
+        loc
+      );
+      return new ErrorType();
+    }
+  }
   if (ownerRead && typeCarriesOwner(resultType)) {
     // The read kept its owner type for move-out; a read after the
     // field was moved is the path use-after-move.
