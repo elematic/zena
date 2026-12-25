@@ -60,8 +60,21 @@ export let tests = suite('worker', () => {
 
   test('a worker that fails or exits is reported, and its output closes', async () => {
     let result = await scenario('endings');
-    equal(result.stdout, 'trapped\nclosed\nexited:3\n');
-    isTrue(result.stderr.contains('worker: the worker failed on purpose'));
+    equal(result.stdout, 'threw\nclosed\nexited:3\n');
+    // The program waited for the worker, so nothing is printed for it.
+    isFalse(result.stderr.contains('the worker failed on purpose'), result.stderr);
+  });
+
+  test('the failure of a worker that is dropped unseen is written to standard error', async () => {
+    let result = await scenario('unseen');
+    equal(result.stdout, 'joined: the worker failed on purpose\ndropped\n');
+    // Once: for the worker that had ended when it was dropped, and not
+    // for the one joined.
+    let ended = 'a worker threw: the worker failed on purpose';
+    equal(result.stderr.split(ended).length, 2, result.stderr);
+    // And for the worker that failed after it was dropped.
+    let later = 'a worker threw: the worker failed after its parent dropped it';
+    equal(result.stderr.split(later).length, 2, result.stderr);
   });
 
   test("a worker writes to its parent's standard output", async () => {

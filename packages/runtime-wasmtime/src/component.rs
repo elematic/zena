@@ -166,6 +166,12 @@ pub struct ComponentState {
         crate::workers::ReceiverState,
         crate::workers::SenderState,
     )>,
+    /// In a worker's store: the error its entry threw, as the worker
+    /// reported it with `fail`: the bytes the program chose and the
+    /// error as text.
+    pub(crate) worker_failure: Option<(Vec<u8>, String)>,
+    /// Whether this store is a worker's.
+    pub(crate) is_worker: bool,
 }
 
 impl ComponentState {
@@ -193,6 +199,8 @@ impl ComponentState {
             mounted_vfs: None,
             worker_seed: None,
             worker_connection: None,
+            worker_failure: None,
+            is_worker: false,
         }
     }
 
@@ -1696,6 +1704,22 @@ struct StateRecipe {
 }
 
 impl StateRecipe {
+    /// Writes a line to the standard error that `build` gives an
+    /// instance: the host's own messages about the program go where the
+    /// program's do.
+    fn write_stderr_line(&self, line: &str) {
+        match (&self.captured, &self.inherited_stdio) {
+            (Some((_, err)), _) => {
+                use wasmtime_wasi::p2::OutputStream as _;
+                // A pipe that is full drops the line, as it drops what
+                // the program writes.
+                let _ = err.clone().write(bytes::Bytes::from(format!("{line}\n")));
+            }
+            (None, Some(stdio)) => stdio.stderr.push(format!("{line}\n").as_bytes()),
+            (None, None) => eprintln!("{line}"),
+        }
+    }
+
     fn build(&self, engine: &Engine) -> Result<ComponentState> {
         let mut wasi = WasiCtxBuilder::new();
         wasi.args(&self.args);
@@ -1840,10 +1864,15 @@ fn run(engine: &Engine, config: &RunConfig) -> RunFinished {
         Err(e) => return RunFinished::failed(format!("{e:#}")),
     };
     // The run's workers get store data built the same way, so they
-    // write to the same captured output.
+    // write to the same captured output, and so does the host when it
+    // reports a worker's failure.
     let seed = crate::workers::WorkerSeed::new({
         let recipe = Arc::clone(&recipe);
         move |engine| recipe.build(engine)
+    })
+    .with_report({
+        let recipe = Arc::clone(&recipe);
+        move |line| recipe.write_stderr_line(line)
     })
     .with_vfs(use_vfs);
     let mut store = Store::new(engine, state.with_worker_seed(seed));
@@ -2093,6 +2122,15 @@ impl ChannelStdout {
     ) -> Self {
         Self { tx, queued, is_tty }
     }
+
+    /// Queues `buf` for the session, or drops it when too much is
+    /// already waiting.
+    fn push(&self, buf: &[u8]) {
+        if !buf.is_empty() && self.queued.load(Ordering::Relaxed) < CAPTURE_LIMIT {
+            self.queued.fetch_add(buf.len(), Ordering::Relaxed);
+            let _ = self.tx.send(bytes::BytesMut::from(buf));
+        }
+    }
 }
 
 impl IsTerminal for ChannelStdout {
@@ -2113,10 +2151,7 @@ impl tokio::io::AsyncWrite for ChannelStdout {
         _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        if !buf.is_empty() && self.queued.load(Ordering::Relaxed) < CAPTURE_LIMIT {
-            self.queued.fetch_add(buf.len(), Ordering::Relaxed);
-            let _ = self.tx.send(bytes::BytesMut::from(buf));
-        }
+        self.push(buf);
         Poll::Ready(Ok(buf.len()))
     }
 

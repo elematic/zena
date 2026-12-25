@@ -303,6 +303,16 @@ export final class MessageWriter implements Disposable {
   }
 
   /**
+   * A copy of the message's bytes, for a message that travels some
+   * other way than through a channel. `MessageReader.load` reads it.
+   * The copy has no channel ends: the ends that were moved into the
+   * message stay with the writer.
+   */
+  toBytes(): FixedArray<u8> {
+    return mem.bytesAt(this.#start, this.length);
+  }
+
+  /**
    * Empties the message and keeps the buffer. A channel end that was
    * moved into the message and not sent is closed.
    */
@@ -557,6 +567,22 @@ export final class MessageReader implements Disposable {
     let bytes = newByteArray(count);
     mem.copyToByteArray(at, bytes, 0, count);
     return String.fromByteArray(bytes, 0, count, encoding);
+  }
+
+  /**
+   * Takes a copy of `bytes`, which `MessageWriter.toBytes` gave, as the
+   * message to read from its first byte. The message it held before is
+   * freed, as when the next message is received into the reader.
+   */
+  load(bytes: FixedArray<u8>): void {
+    let length = bytes.length;
+    if (length == 0) {
+      this.[Disposable.dispose]();
+      return;
+    }
+    let start = allocate(length);
+    mem.copyFromBytes(start, bytes, 0, length);
+    this.[adoptMessage](start, length);
   }
 
   /**

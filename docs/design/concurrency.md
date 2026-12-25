@@ -80,10 +80,17 @@ Built, with the document that describes each:
     field by field, `moveInto` puts an end in the `MessageWriter` and
     `takeFrom` takes it out of the `MessageReader` on the other side.
   - `for await` over a `Receiver<T>` and over a `Worker<In, Out>`.
+- The first part of [stage 3](#stage-3-lifetime): `await worker.join()`
+  waits for a worker to end, and throws if the worker failed. When the
+  worker's entry threw an error, `join()` throws a copy of that error.
+  A worker that failed and is dropped before the program learned of the
+  failure has it written to standard error
+  ([What is built of stage 3](#what-is-built-of-stage-3)).
 
 Not built: the last part of stage 2, an encoder that a class writes for
 itself, which waits for a program that needs one
-([What a copy skips](#what-a-copy-skips)); stages 3 to
+([What a copy skips](#what-a-copy-skips)); the rest of stage 3, which is
+stopping a worker; stages 4 to
 8 under [Design](#design); and starting a worker on a JavaScript host. The choices that are still open are listed under
 [Decisions](#decisions), each with a recommendation.
 
@@ -286,9 +293,9 @@ follow from it and from nothing else about a host.
   When the last receiver of a channel is dropped, the host drops the
   messages still waiting in it, and with them their ends
   ([Channel ends in a message](#channel-ends-in-a-message)).
-- **The host reports how a worker ended**: its entry returned, it
-  exited with a code, it trapped, the host ended it by force (stage 3),
-  or it could not be started. The text that comes with a trap is for
+- **The host reports how a worker ended**: its entry returned, its
+  entry threw an error (stage 3), it exited with a code, it trapped,
+  the host ended it by force (stage 3), or it could not be started. The text that comes with a trap is for
   people to read. Its wording differs between hosts, and a program must
   not parse it.
 - **A worker can be asked to stop.** Stage 3 adds a function `stop` to
@@ -767,8 +774,8 @@ wrote, and a value of it arrives in the parent as a `FileHash`, with its
 methods.
 
 `spawn` is built, and so is `Worker<In, Out>` with the methods `send`,
-`receive`, `close` and `wait`. The `join` of the example is not built:
-it is [stage 3](#stage-3-lifetime)'s, and throws when the worker failed.
+`receive`, `close`, `wait` and `join`. `await worker.join()` throws
+when the worker failed ([stage 3](#stage-3-lifetime)).
 `await worker.wait()` gives how the worker ended as a value.
 
 A `for await` over a `Receiver<T>` takes values until the channel is
@@ -2267,6 +2274,99 @@ interruptible workers run that slower code. A pool takes the option
 too, for all of its workers. Whether the option exists, and whether it
 is on by default, is [decision 6](#decisions).
 
+#### What is built of stage 3
+
+`join()` is built: it waits for a worker to end, and if the worker
+failed it throws the failure in the parent. Stopping a worker is not
+built: dropping a worker still only closes its input, and cancelling a
+task group does nothing to the workers its tasks started.
+
+```zena
+let worker = spawn(parseFiles);
+await worker.send('main.zena');
+worker.close();
+try {
+  await worker.join();
+} catch (e) {
+  // A copy of what parseFiles threw. If that was a ParseError, a class
+  // of this program, then `e is ParseError` here too.
+  console.error(e.message);
+}
+```
+
+`join()` gives no value. It returns or throws by how the worker ended.
+The middle column is the worker's `WorkerOutcome`, the enum that says
+how a worker ended:
+
+| How the worker ended                                       | `WorkerOutcome` | What `join()` does                                                                   |
+| :--------------------------------------------------------- | :-------------- | :----------------------------------------------------------------------------------- |
+| Its entry function returned                                | `Returned`      | Returns                                                                              |
+| Its entry function threw an error                          | `Threw`         | Throws a copy of the error                                                           |
+| It trapped                                                 | `Trapped`       | Throws a `WorkerError` with the trap's text                                          |
+| It called `exit` of `zena:cli`, which ends only the worker | `Exited`        | Returns for code 0. For another code, throws a `WorkerError` whose text has the code |
+| The host could not start it                                | `Failed`        | Throws a `WorkerError` with the host's reason                                        |
+
+A `WorkerError` has a field `outcome` with the `WorkerOutcome`. A
+second `join()` of a worker throws again if the first one threw.
+
+`spawn` does not throw for a worker that the host could not start. It
+gives a worker whose input and output are closed, and `join()` reports
+the reason.
+
+`Worker` has `wait()` as well as `join()`. `wait()` never throws,
+however the worker ended. It gives a `Finished`: a record with the
+`WorkerOutcome`, the exit code of a worker that called `exit`, and a
+field `message`: the trap's text, the host's reason, or the `message`
+and stack trace of the error that the entry function threw. A supervisor
+that restarts workers reads the outcome from it without a `try`. The
+method is named `wait` because `zena:process` has that name for
+waiting for a child process, and `zena:wasm` for waiting for a running
+module. `wait()` and `join()` both call the host's function `wait`,
+which stage 1 has.
+
+**How the error crosses.** The function of `zena:worker` that calls a
+worker's entry function catches what the entry function throws. It
+encodes the error as it would for a channel, with the encoder of
+`Error` ([Errors](#errors)). It then calls `fail`, a new function of
+the host interface `zena:host/workers`, with the encoded bytes and with
+a text: the error's `message` and its stack trace. After that it
+returns, and the worker ends.
+
+The host's `wait` gives the parent the bytes and the text. Its answer
+has a new outcome, `threw`, which is `WorkerOutcome.Threw` in Zena. It
+has the text, and a new field `error` for the bytes. `join()` decodes
+the error from the bytes. `wait()` gives a `Finished` with `Threw` and
+the text.
+
+So `join()` throws the same copy that the parent would have received
+had the worker sent the error on a channel, and the rules of
+[Errors](#errors) apply. An error of a class that a message cannot
+hold, such as one with a function in a field, arrives as an instance of
+the nearest superclass that a message can hold. If encoding the error
+itself throws, the worker calls `fail` with the text and no bytes, and
+`join()` throws a `WorkerError` with that text and the outcome `Threw`.
+
+A worker whose entry function throws prints nothing itself. Its parent
+has the error.
+
+**A failure that nobody read.** A program may drop a worker without
+calling `wait()` or `join()`, and the worker may have thrown, trapped,
+or not started. The host then writes the failure to the program's
+standard error: a line such as
+`a worker threw: the file has no header`, and after it the stack trace
+when there is one. The host writes it when the program drops the
+worker, if the worker has ended by then, and otherwise when the worker
+ends. The host writes it, and not the program, because in the second
+case no code of the program is left that holds the worker.
+
+A failure that `wait()` or `join()` gave to the program is not written.
+The program has it, and what to do with it is the program's choice.
+Nothing is written for a worker that called `exit`, whatever the code.
+
+A program has no way to wait for a worker that it dropped. If such a
+worker fails just as `main` returns, the program can end before the
+host has written the failure.
+
 ### Stage 4: calls and pools
 
 A channel is the right tool for a stream of values. Much parallel work
@@ -2940,8 +3040,9 @@ stage it needs.
    type `Sendable`; an `Error` in a message.
    Left: an encoder that a class writes for itself
    ([decision 12](#decisions)), when a program needs one.
-3. Stop on drop and on cancellation, `join()`, errors across, and
-   interruption of a worker that does not await.
+3. `join()` and errors across: done. Left: stop on drop and on
+   cancellation, and interruption of a worker that does not await
+   ([decision 6](#decisions)).
 4. `WorkerPool`, `run` and `map` for top-level functions; then closures.
 5. `Remote` interfaces: the handle and dispatcher classes.
 6. The `zena-js` runtime.

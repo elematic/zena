@@ -1,0 +1,225 @@
+// `join()` of zena:worker: it returns for a worker that ended well, and
+// throws for one that failed. `worker_test.zena` covers what a program
+// prints for a worker it did not wait for.
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue } from 'zena:assert';
+import { exit } from 'zena:cli';
+import { Own } from 'zena:core';
+import { div } from 'zena:math';
+import {
+  ByteReceiver,
+  ByteSender,
+  Receiver,
+  Sender,
+  WorkerError,
+  WorkerOutcome,
+  byteChannel,
+  spawn,
+  spawnWorker,
+  startWorker,
+} from 'zena:worker';
+
+/** An error with a field of its own, which a copy has to have too. */
+class ParseError extends Error {
+  line: i32;
+  new(message: String, this.line) : super(message);
+}
+
+/** An error that a message cannot hold: it has a function. */
+class RetryError extends ParseError {
+  again: () => void;
+  new(message: String, line: i32, this.again) : super(message, line);
+}
+
+/** Answers each number with its double. */
+async function doubles(numbers: Own<Receiver<i32>>, replies: Own<Sender<i32>>): Future<void> {
+  for await (let number in numbers) {
+    await replies.send(number * 2);
+  }
+}
+
+/** Throws a `ParseError` at the line it is sent. */
+async function parses(lines: Own<Receiver<i32>>, replies: Own<Sender<i32>>): Future<void> {
+  for await (let line in lines) {
+    throw new ParseError(`unexpected token on line ${line}`, line);
+  }
+}
+
+/** Throws an error that a message cannot hold. */
+async function retries(lines: Own<Receiver<i32>>, replies: Own<Sender<i32>>): Future<void> {
+  for await (let line in lines) {
+    throw new RetryError('try again', line, () => {});
+  }
+}
+
+/** Divides 100 by each number it is sent. Dividing by 0 traps. */
+async function divides(numbers: Own<Receiver<i32>>, replies: Own<Sender<i32>>): Future<void> {
+  for await (let number in numbers) {
+    await replies.send(div(100, number));
+  }
+}
+
+/** Ends itself with the code it is sent. */
+async function exits(codes: Own<Receiver<i32>>, replies: Own<Sender<i32>>): Future<void> {
+  for await (let code in codes) {
+    exit(code);
+  }
+}
+
+/** Throws at the first byte message. */
+async function refuses(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  while (let (true, message) = await input.receive()) {
+    throw new Error(`refused ${message.length} bytes`);
+  }
+}
+
+export let tests = suite('worker join', () => {
+  test('join returns for a worker whose entry returned', async () => {
+    let worker = spawn(doubles);
+    isTrue(await worker.send(21));
+    worker.close();
+    for await (let reply in worker) {
+      equal(reply, 42);
+    }
+    await worker.join();
+    // Again, with the same answer.
+    await worker.join();
+  });
+
+  test('join throws a copy of the error that the entry threw', async () => {
+    let worker = spawn(parses);
+    isTrue(await worker.send(7));
+    var caught: Error | null = null;
+    try {
+      await worker.join();
+    } catch (e) {
+      caught = e;
+    }
+    let error = caught;
+    if (error is ParseError) {
+      equal(error.message, 'unexpected token on line 7');
+      equal(error.line, 7);
+      isTrue(error.getStackTrace() != null, 'the copy has no stack trace');
+    } else {
+      isTrue(false, `join threw ${error?.message ?? 'nothing'}`);
+    }
+  });
+
+  test('wait gives how such a worker ended as a value', async () => {
+    let worker = spawn(parses);
+    isTrue(await worker.send(3));
+    let finished = await worker.wait();
+    equal(finished.outcome, WorkerOutcome.Threw);
+    isTrue(finished.message.startsWith('unexpected token on line 3'), finished.message);
+  });
+
+  test('joining again throws again', async () => {
+    let worker = spawn(parses);
+    isTrue(await worker.send(1));
+    for (let attempt in 0..2) {
+      var threw = false;
+      try {
+        await worker.join();
+      } catch (e) {
+        threw = true;
+        equal(e.message, 'unexpected token on line 1');
+      }
+      isTrue(threw, `join ${attempt} did not throw`);
+    }
+  });
+
+  test('an error that a message cannot hold arrives as a class above it', async () => {
+    let worker = spawn(retries);
+    isTrue(await worker.send(9));
+    var caught: Error | null = null;
+    try {
+      await worker.join();
+    } catch (e) {
+      caught = e;
+    }
+    let error = caught;
+    if (error is ParseError) {
+      isFalse(error is RetryError);
+      equal(error.message, 'try again');
+      equal(error.line, 9);
+    } else {
+      isTrue(false, `join threw ${error?.message ?? 'nothing'}`);
+    }
+  });
+
+  test('join throws a WorkerError for a worker that trapped', async () => {
+    let worker = spawn(divides);
+    isTrue(await worker.send(4));
+    if (let (true, reply) = await worker.receive()) {
+      equal(reply, 25);
+    } else {
+      isTrue(false, 'no reply to 4');
+    }
+    isTrue(await worker.send(0));
+    var caught: Error | null = null;
+    try {
+      await worker.join();
+    } catch (e) {
+      caught = e;
+    }
+    let error = caught;
+    if (error is WorkerError) {
+      equal(error.outcome, WorkerOutcome.Trapped);
+      isTrue(error.message.length > 0);
+    } else {
+      isTrue(false, `join threw ${error?.message ?? 'nothing'}`);
+    }
+  });
+
+  test('join returns for a worker that exited with 0, and throws for another code', async () => {
+    let clean = spawn(exits);
+    isTrue(await clean.send(0));
+    await clean.join();
+
+    let worker = spawn(exits);
+    isTrue(await worker.send(3));
+    var caught: Error | null = null;
+    try {
+      await worker.join();
+    } catch (e) {
+      caught = e;
+    }
+    let error = caught;
+    if (error is WorkerError) {
+      equal(error.outcome, WorkerOutcome.Exited);
+      equal(error.message, 'the worker exited with code 3');
+    } else {
+      isTrue(false, `join threw ${error?.message ?? 'nothing'}`);
+    }
+  });
+
+  test('a worker with byte channels joins the same way', async () => {
+    let worker = spawnWorker(refuses);
+    isTrue(await worker.send(new FixedArray<u8>(5, 0 as u8)));
+    var message = '';
+    try {
+      await worker.join();
+    } catch (e) {
+      message = e.message;
+    }
+    equal(message, 'refused 5 bytes');
+  });
+
+  test('a worker started on channels of the program joins the same way', async () => {
+    let (toWorker, workerInput) = byteChannel();
+    let (workerOutput, fromWorker) = byteChannel();
+    let handle = startWorker(refuses, workerInput, workerOutput);
+    isTrue(await toWorker.send(new FixedArray<u8>(2, 0 as u8)));
+    var message = '';
+    try {
+      await handle.join();
+    } catch (e) {
+      message = e.message;
+    }
+    equal(message, 'refused 2 bytes');
+    // A worker that failed has dropped its ends of its channels.
+    if (let (true, late) = await fromWorker.receive()) {
+      isTrue(false, 'a message from a worker that failed');
+    }
+  });
+});

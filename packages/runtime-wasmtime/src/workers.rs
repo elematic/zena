@@ -22,8 +22,12 @@
 //! Nothing here stops a worker. A worker ends when its entry returns,
 //! which a worker that reads its input does when the last sender of
 //! that channel is dropped, as it is when its parent's store goes away.
+//!
+//! A worker's parent learns how it ended from `wait`. A worker that
+//! failed, and whose parent dropped its handle without that answer, has
+//! its failure written to the program's standard error ([`Seen`]).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use wasmtime::component::{Accessor, Component, HasSelf, Resource};
 use wasmtime::error::Context as _;
@@ -81,6 +85,62 @@ impl Drop for ReceivingEnd {
 /// has.
 pub struct WorkerState {
     done: tokio::sync::watch::Receiver<Option<workers::Finished>>,
+    seen: Arc<Mutex<Seen>>,
+    report: Report,
+}
+
+/// Writes a line to the standard error of a program.
+type Report = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// A `Report` for a program whose standard error is the process's.
+fn report_to_process() -> Report {
+    Arc::new(|line| eprintln!("{line}"))
+}
+
+/// What decides whether a worker's failure is written to standard
+/// error. The program sees a failure when `wait` gives it. A failure
+/// the program has not seen when the handle is gone is written by
+/// whichever of the handle's drop and the worker's end comes second.
+/// Both hold the lock while they look, and the worker's thread
+/// publishes its answer under it.
+#[derive(Default)]
+struct Seen {
+    /// The program was given the answer.
+    answered: bool,
+    /// The handle was dropped.
+    dropped: bool,
+}
+
+impl Drop for WorkerState {
+    fn drop(&mut self) {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.dropped = true;
+        if !seen.answered {
+            if let Some(finished) = self.done.borrow().as_ref() {
+                report_unseen(finished, &self.report);
+            }
+        }
+    }
+}
+
+/// A worker's failure as a line of text, or none for a worker that
+/// ended well.
+fn failure_text(finished: &workers::Finished) -> Option<String> {
+    let how = match finished.outcome {
+        workers::WorkerOutcome::Threw => "threw",
+        workers::WorkerOutcome::Trapped => "trapped",
+        workers::WorkerOutcome::Failed => "did not start",
+        workers::WorkerOutcome::Returned | workers::WorkerOutcome::Exited => return None,
+    };
+    Some(format!("a worker {how}: {}", finished.message))
+}
+
+/// Writes a failure that the program did not see to the program's
+/// standard error.
+fn report_unseen(finished: &workers::Finished, report: &Report) {
+    if let Some(text) = failure_text(finished) {
+        report(&text);
+    }
 }
 
 /// Builds the store data of another instance of a program: the same
@@ -94,6 +154,9 @@ pub struct WorkerSeed {
     /// Whether the instance's file system is a mounted VFS, which
     /// changes what the linker binds `wasi:filesystem` to.
     pub(crate) use_vfs: bool,
+    /// Writes a line to the program's standard error: the failure of a
+    /// worker that the program did not wait for.
+    report: Report,
 }
 
 impl WorkerSeed {
@@ -103,7 +166,15 @@ impl WorkerSeed {
         WorkerSeed {
             make_state: Arc::new(make_state),
             use_vfs: false,
+            report: report_to_process(),
         }
+    }
+
+    /// For a program whose standard error is not the process's: what
+    /// writes a line to it.
+    pub fn with_report(mut self, report: impl Fn(&str) + Send + Sync + 'static) -> WorkerSeed {
+        self.report = Arc::new(report);
+        self
     }
 
     pub(crate) fn with_vfs(mut self, use_vfs: bool) -> WorkerSeed {
@@ -117,6 +188,7 @@ fn finished(outcome: workers::WorkerOutcome, exit_code: i32, message: String) ->
         outcome,
         exit_code,
         message,
+        error: Vec::new(),
     }
 }
 
@@ -151,6 +223,7 @@ fn run_worker(
     };
     state.worker_connection = Some((entry, message, input, output));
     state.worker_seed = Some(seed.clone());
+    state.is_worker = true;
     let mut store = Store::new(engine, state);
     if crate::engine::is_interruptible(engine) {
         // A store on the interruptible engine traps at its first call
@@ -165,7 +238,15 @@ fn run_worker(
     };
     let called = crate::component::run_main(&mut store, &linker, component, WORKER_EXPORT);
     let finished = match called {
-        Ok(_) => finished(workers::WorkerOutcome::Returned, 0, String::new()),
+        Ok(_) => match store.data_mut().worker_failure.take() {
+            Some((error, message)) => workers::Finished {
+                outcome: workers::WorkerOutcome::Threw,
+                exit_code: 0,
+                message,
+                error,
+            },
+            None => finished(workers::WorkerOutcome::Returned, 0, String::new()),
+        },
         Err(e) => {
             if let Some(code) = crate::exit_code(&e) {
                 finished(workers::WorkerOutcome::Exited, code, String::new())
@@ -300,6 +381,13 @@ impl workers::Host for ComponentState {
         let output = self.table.push(output).context("sender")?;
         Ok(Some((entry, message, input, output)))
     }
+
+    fn fail(&mut self, error: Vec<u8>, message: String) -> Result<()> {
+        if self.is_worker {
+            self.worker_failure = Some((error, message));
+        }
+        Ok(())
+    }
 }
 
 impl workers::HostWorker for ComponentState {
@@ -313,15 +401,26 @@ impl workers::HostWorker for ComponentState {
         let input = self.table.delete(input).context("receiver")?;
         let output = self.table.delete(output).context("sender")?;
         let (tx, done) = tokio::sync::watch::channel(None);
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let report = match &self.worker_seed {
+            Some(seed) => seed.report.clone(),
+            None => report_to_process(),
+        };
         match (self.worker_seed.clone(), self.component.clone()) {
             (Some(seed), Some(component)) => {
                 let engine = self.engine.clone();
+                let seen = seen.clone();
+                let report = report.clone();
                 std::thread::Builder::new()
                     .name(format!("zena-worker {entry}"))
                     .stack_size(crate::engine::DEFAULT_ASYNC_STACK_SIZE)
                     .spawn(move || {
                         let finished =
                             run_worker(&engine, &component, &seed, entry, message, input, output);
+                        let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+                        if seen.dropped {
+                            report_unseen(&finished, &report);
+                        }
                         let _ = tx.send(Some(finished));
                     })
                     .context("failed to spawn a worker thread")?;
@@ -332,7 +431,9 @@ impl workers::HostWorker for ComponentState {
                 )));
             }
         }
-        self.table.push(WorkerState { done }).context("worker")
+        self.table
+            .push(WorkerState { done, seen, report })
+            .context("worker")
     }
 
     fn drop(&mut self, rep: Resource<WorkerState>) -> Result<()> {
@@ -346,17 +447,13 @@ impl workers::HostWorkerWithStore<ComponentState> for HasSelf<ComponentState> {
         accessor: &Accessor<ComponentState, Self>,
         this: Resource<WorkerState>,
     ) -> Result<workers::Finished> {
-        let mut done = accessor.with(|mut access| -> Result<_> {
-            Ok(access
-                .get()
-                .table
-                .get(&this)
-                .context("worker")?
-                .done
-                .clone())
+        let (mut done, seen) = accessor.with(|mut access| -> Result<_> {
+            let worker = access.get().table.get(&this).context("worker")?;
+            Ok((worker.done.clone(), worker.seen.clone()))
         })?;
         loop {
             if let Some(finished) = done.borrow_and_update().as_ref() {
+                seen.lock().unwrap_or_else(|e| e.into_inner()).answered = true;
                 return Ok(finished.clone());
             }
             if done.changed().await.is_err() {
