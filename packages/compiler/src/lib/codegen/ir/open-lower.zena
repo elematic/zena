@@ -43,7 +43,7 @@ import {
   IfExpression, IfStatement, IndexExpression, IsExpression,
   LetPatternCondition, LiteralPattern, LogicalPattern, MapLiteral, MatchCase,
   MatchExpression, MemberExpression, MethodDefinition, MethodSignature,
-  MixinDeclaration, ModuleAccessorDeclaration, NewExpression, Node, NodeLiteral,
+  MixinDeclaration, Module, ModuleAccessorDeclaration, NewExpression, Node, NodeLiteral,
   NullLiteral, NumberLiteral, Parameter, Pattern, PipePlaceholder,
   PipelineExpression, PropertyAssignment,
   RangeExpression, RecordLiteral, RecordPattern, ReturnStatement, SetterInfo,
@@ -6860,6 +6860,20 @@ final class OpenFunctionLowerer {
   ): void {
     let orig = this.model.getOriginalArgCount(callNode);
     let hasDefaults = orig >= 0 && orig < argExprs.length;
+    if (hasDefaults) {
+      for (var di = orig; di < argExprs.length; di += 1) {
+        let defArg = argExprs[di] as Node;
+        let owner = this.model.index?.ownerOfNode(defArg.id);
+        let deferred = owner?.deferredBodies;
+        if (owner != null && deferred != null) {
+          var around = owner.getParent(defArg);
+          while (around != null && !(around is Module)) {
+            deferred.checkBodyOfNode(around.id as i32);
+            around = owner.getParent(around);
+          }
+        }
+      }
+    }
     let paramSyms = if (hasDefaults && fnType != null) fnType.parameterSymbols else null;
     let ownerT = if (hasDefaults) this.model.getDefaultArgsOwner(callNode) else null;
     let ownerClass = if (ownerT is ClassType) ownerT else null;

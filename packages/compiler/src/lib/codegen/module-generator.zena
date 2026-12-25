@@ -247,11 +247,15 @@ export final class ModuleGenerator {
   /** Number of functions lowered via pre-reachability Open ZIR in the last `compile()`. */
   var openLoweredCount: i32 = 0;
 
-  /** Number of unique pre-reachability `OpenBody` declarations built in the last `compile()`. */
+  /** Number of unique pre-reachability `OpenBody` declarations built during codegen (cache misses). */
   var openBodyLowerCount: i32 = 0;
 
-  /** Per-compile cache of AST declaration -> pre-reachability `OpenBody` (shared across generic instantiations). */
-  var #openBodyCache = new HashMap<String, OpenBody | null>();
+  /** Number of unique `OpenBody` declarations built during reachability discovery. */
+  var rtaOpenBodyLowerCount: i32 = 0;
+
+  /** Number of `OpenBodySummary` cache hits across specializations during reachability. */
+  var rtaOpenSummaryHits: i32 = 0;
+
   /** Per-compile bailout reason histogram (populated when `zirStats` is true). */
   var #openBailCounts = new HashMap<String, i32>();
   var #openBailExamples = new HashMap<String, String>();
@@ -636,6 +640,8 @@ export final class ModuleGenerator {
     let pass = new ReachabilityAnalysis(this.program, wasm, this.target);
     pass.libraryRoots = this.libraryRoots;
     pass.run();
+    this.rtaOpenBodyLowerCount = wasm.rtaOpenBodyLowerCount;
+    this.rtaOpenSummaryHits = wasm.rtaOpenSummaryHits;
     if (this.zirStats) {
       // Before explosion splits functions, so each counts once.
       for (let line in rowInstantiationReport(rowInstantiationCounts(wasm))) {
@@ -1969,8 +1975,8 @@ export final class ModuleGenerator {
     return if (summaries.hasAny) summaries else null;
   }
 
-  #getOrBuildOpenBody(key: String, label: String, build: () => OpenLowerResult): OpenBody | null {
-    if (let (true, cached) = this.#openBodyCache.get(key)) {
+  #getOrBuildOpenBody(wasm: WasmModule, key: String, label: String, build: () => OpenLowerResult): OpenBody | null {
+    if (let (true, cached) = wasm.openBodyCache.get(key)) {
       return cached;
     }
     let res = build();
@@ -1986,7 +1992,7 @@ export final class ModuleGenerator {
         this.#openBailExamples[reason] = label;
       }
     }
-    this.#openBodyCache[key] = built;
+    wasm.openBodyCache[key] = built;
     return built;
   }
 
@@ -2007,7 +2013,7 @@ export final class ModuleGenerator {
           openCt = openCt.genericSource;
         }
         let key = 'co:' + i32ToString(node.id as i32);
-        let openBody = this.#getOrBuildOpenBody(key, func.name ?? '<clause-only>', () => lowerClauseOnlyToOpenIrResult(
+        let openBody = this.#getOrBuildOpenBody(wasm, key, func.name ?? '<clause-only>', () => lowerClauseOnlyToOpenIrResult(
           node,
           openCt,
           func.name ?? '<clause-only>',
@@ -2041,7 +2047,7 @@ export final class ModuleGenerator {
     let modAcc = func.moduleAccessorDecl;
     if (modAcc != null) {
       let key = `ma:${i32ToString((modAcc as Node).id as i32)}${if (func.isModuleAccessorSetter) ':s' else ':g'}`;
-      let openBody = this.#getOrBuildOpenBody(key, func.name ?? '<module-accessor>', () => lowerModuleAccessorToOpenIrResult(
+      let openBody = this.#getOrBuildOpenBody(wasm, key, func.name ?? '<module-accessor>', () => lowerModuleAccessorToOpenIrResult(
         modAcc,
         func.isModuleAccessorSetter,
         func.name ?? '<module-accessor>',
@@ -2074,7 +2080,7 @@ export final class ModuleGenerator {
         } else {
           'cl:' + i32ToString(node.id as i32)
         };
-        let openBody = this.#getOrBuildOpenBody(key, func.name ?? '<closure>', () => lowerClosureToOpenIrResult(
+        let openBody = this.#getOrBuildOpenBody(wasm, key, func.name ?? '<closure>', () => lowerClosureToOpenIrResult(
           node,
           openLex,
           func.name ?? '<closure>',
@@ -2095,7 +2101,7 @@ export final class ModuleGenerator {
     }
     if (node is FunctionExpression && !func.isStatic && func.classType == null && func.structType == null) {
       let key = 'fn:' + i32ToString(node.id as i32);
-      let openBody = this.#getOrBuildOpenBody(key, func.name ?? '<anon>', () => lowerFunctionToOpenIrResult(
+      let openBody = this.#getOrBuildOpenBody(wasm, key, func.name ?? '<anon>', () => lowerFunctionToOpenIrResult(
         node,
         func.name ?? '<anon>',
         func.model.sourcePath,
@@ -2131,7 +2137,7 @@ export final class ModuleGenerator {
         };
         if (func.classDecl is ClassDeclaration) {
           let key = `c:${i32ToString(node.id as i32)}:${i32ToString(ctorPhase)}:${getClassKey(openCt) as String}`;
-          let openBody = this.#getOrBuildOpenBody(key, func.name ?? '<ctor>', () => lowerConstructorToOpenIrResult(
+          let openBody = this.#getOrBuildOpenBody(wasm, key, func.name ?? '<ctor>', () => lowerConstructorToOpenIrResult(
             node,
             func.classDecl as ClassDeclaration,
             openCt,
@@ -2149,7 +2155,7 @@ export final class ModuleGenerator {
         return null;
       }
       let key = `m:${i32ToString(node.id as i32)}:${getClassKey(openCt) as String}`;
-      let openBody = this.#getOrBuildOpenBody(key, func.name ?? '<method>', () => lowerMethodToOpenIrResult(
+      let openBody = this.#getOrBuildOpenBody(wasm, key, func.name ?? '<method>', () => lowerMethodToOpenIrResult(
         node,
         openCt,
         func.name ?? '<method>',
@@ -2174,7 +2180,7 @@ export final class ModuleGenerator {
         null
       };
       let key = `a:${i32ToString((node as Node).id as i32)}${if (func.isStatic) ':s' else ':i'}:${getClassKey(openCt) as String}`;
-      let openBody = this.#getOrBuildOpenBody(key, func.name ?? '<accessor>', () => lowerAccessorToOpenIrResult(
+      let openBody = this.#getOrBuildOpenBody(wasm, key, func.name ?? '<accessor>', () => lowerAccessorToOpenIrResult(
         node as Node,
         openCt,
         func.isStatic,

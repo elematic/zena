@@ -24,6 +24,8 @@ import { Program, CompilationUnit } from '../program.zena';
 import { stdlibLibraryOf, stdlibLibraryAnswers } from '../stdlib-manifest.zena';
 import { defaultImportedStringConstants, targetEmitsComponent, targetUsesJsStrings } from '../targets.zena';
 import { LoweredBodySink } from './ir/ir.zena';
+import { OpenBody } from './ir/open-ir.zena';
+import { OpenBodySummary } from './ir/open-summary.zena';
 import { OpenWorld } from './open-world.zena';
 
 import {
@@ -1882,6 +1884,22 @@ export final class WasmModule {
 
   /** True when `ModuleGenerator` is lowering source bodies via pre-reachability Open ZIR. */
   var useOpenLower: boolean = true;
+
+  /**
+   * Shared per-compile cache of declaration key -> pre-reachability `OpenBody`,
+   * populated during reachability and reused during specialization without
+   * re-lowering AST bodies.
+   */
+  openBodyCache = new HashMap<String, OpenBody | null>();
+
+  /** Per-compile cache of declaration summary key -> `OpenBodySummary`. */
+  openSummaryCache = new HashMap<String, OpenBodySummary | null>();
+
+  /** Number of unique `OpenBody` declarations built during reachability. */
+  var rtaOpenBodyLowerCount: i32 = 0;
+
+  /** Number of reachability body visits driven from a cached `OpenBodySummary`. */
+  var rtaOpenSummaryHits: i32 = 0;
 
   /**
    * Keep `body.sources` on the lowered body after handing a clone to

@@ -1695,4 +1695,98 @@ export function exercise(flag: boolean): i32 {
     let wat = await compileWithOpenLower(source, 1, true);
     isTrue(wat.length > 0);
   });
+
+  test('summarizeOpenBody filters inactive spec/debug clauses and RTA shares OpenBody cache with codegen', async () => {
+    let source = `
+function specHelper(x: i32): boolean {
+  return x >= 0;
+}
+
+function debugHelper(x: i32): boolean {
+  return x < 1000;
+}
+
+class Box<T> {
+  value: T;
+  new(this.value);
+  get(): T {
+    return this.value;
+  }
+}
+
+export function guarded(x: i32): i32
+  spec requires (specHelper(x))
+  debug requires (debugHelper(x))
+  requires (x != 0)
+{
+  let a = new Box<i32>(x);
+  let b = new Box<String>('ok');
+  return a.get() + b.get().length;
+}
+`;
+    let (prog, interner) = await checkedProgram(source, true);
+    let entry = prog.entryPoint as CompilationUnit;
+    var guardedFunc: FunctionExpression | null = null;
+    for (let stmt in entry.ast.body) {
+      if (stmt is FunctionDeclaration && stmt.name.name == 'guarded') {
+        guardedFunc = stmt.func;
+      }
+    }
+    isTrue(guardedFunc != null);
+    let body = lowerFunctionToOpenIr(
+      guardedFunc as FunctionExpression, 'guarded', entry.ast.path, entry.model, true,
+    );
+    isTrue(body != null);
+
+    // Non-verification, non-debug summary excludes both `specHelper` and `debugHelper`.
+    let runSum = summarizeOpenBody(body as OpenBody, false, false);
+    var sawSpecInRun = false;
+    var sawDebugInRun = false;
+    for (let f in runSum.calledFunctions) {
+      if (f.name == 'specHelper') { sawSpecInRun = true; }
+      if (f.name == 'debugHelper') { sawDebugInRun = true; }
+    }
+    equal(sawSpecInRun, false);
+    equal(sawDebugInRun, false);
+    equal(runSum.clauses.length, 1);
+
+    // Debug summary includes `debugHelper` but still excludes `specHelper`.
+    let dbgSum = summarizeOpenBody(body as OpenBody, false, true);
+    var sawSpecInDbg = false;
+    var sawDebugInDbg = false;
+    for (let f in dbgSum.calledFunctions) {
+      if (f.name == 'specHelper') { sawSpecInDbg = true; }
+      if (f.name == 'debugHelper') { sawDebugInDbg = true; }
+    }
+    equal(sawSpecInDbg, false);
+    equal(sawDebugInDbg, true);
+    equal(dbgSum.clauses.length, 2);
+
+    // Verification summary includes all three clauses and both helpers.
+    let allSum = summarizeOpenBody(body as OpenBody, true, false);
+    var sawSpecInAll = false;
+    var sawDebugInAll = false;
+    for (let f in allSum.calledFunctions) {
+      if (f.name == 'specHelper') { sawSpecInAll = true; }
+      if (f.name == 'debugHelper') { sawDebugInAll = true; }
+    }
+    equal(sawSpecInAll, true);
+    equal(sawDebugInAll, true);
+    equal(allSum.clauses.length, 3);
+
+    // Full compilation: RTA builds/caches OpenBody + OpenBodySummary once per
+    // declaration, hits the summary cache across `Box<i32>` and `Box<String>`,
+    // and codegen reuses the cached OpenBodies without re-lowering them.
+    let watGen = new WatGenerator('core', false, 1);
+    watGen.interner = interner;
+    watGen.useOpenLower = true;
+    let wat = watGen.generate(prog);
+    isTrue(wat.length > 0);
+    isTrue(!wat.contains('specHelper'), 'spec-only helper should not be reached in a normal build');
+    isTrue(!wat.contains('debugHelper'), 'debug-only helper should not be reached in a non-debug build');
+    isTrue(watGen.rtaOpenBodyLowerCount > 0, 'RTA should lower OpenBody declarations');
+    isTrue(watGen.rtaOpenSummaryHits > 0, 'RTA should hit cached OpenBodySummary across specializations');
+    isTrue(watGen.openBodyLowerCount < watGen.rtaOpenBodyLowerCount,
+        `codegen should reuse RTA OpenBody cache (codegen=${watGen.openBodyLowerCount}, rta=${watGen.rtaOpenBodyLowerCount})`);
+  });
 });
