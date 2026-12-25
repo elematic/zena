@@ -3213,10 +3213,10 @@ export async function synthesizeWitModule(host: CompilerHost, canonicalPath: Str
     sb.append("import { DeferredFuture } from 'zena:async';\n");
   }
   if (uses.hasAsync && uses.awaitWaitable) {
-    sb.append("import { awaitPacked, awaitWaitable } " +
+    sb.append("import { awaitPacked, awaitWaitable, cancelPacked } " +
         "from 'zena:wasi';\n");
   } else if (uses.hasAsync) {
-    sb.append("import { awaitPacked } from 'zena:wasi';\n");
+    sb.append("import { awaitPacked, cancelPacked } from 'zena:wasi';\n");
   } else if (uses.awaitWaitable) {
     sb.append("import { awaitWaitable } from 'zena:wasi';\n");
   }
@@ -3550,9 +3550,10 @@ function synthesizeWorldImportsModule(
     sb.append("import { DeferredFuture } from 'zena:async';\n");
   }
   if (uses.hasAsync && uses.awaitWaitable) {
-    sb.append("import { awaitPacked, awaitWaitable } from 'zena:wasi';\n");
+    sb.append("import { awaitPacked, awaitWaitable, cancelPacked } " +
+        "from 'zena:wasi';\n");
   } else if (uses.hasAsync) {
-    sb.append("import { awaitPacked } from 'zena:wasi';\n");
+    sb.append("import { awaitPacked, cancelPacked } from 'zena:wasi';\n");
   } else if (uses.awaitWaitable) {
     sb.append("import { awaitWaitable } from 'zena:wasi';\n");
   }
@@ -3726,11 +3727,14 @@ function renderFuncIn(
           .append("\", \"async\")\n");
       rawSink.append("declare function ").append(zenaName)
           .append("_raw(").append(sig.toString()).append("): i32;\n");
-      rawSink.append("export function ").append(zenaName)
+      // A frame that is cancelled while it waits ends the call, as in
+      // the wrapper below.
+      rawSink.append("export async function ").append(zenaName)
           .append("(").append(sig.toString())
-          .append("): Future<void> {\n  return awaitPacked(")
+          .append("): Future<void> {\n  let packed = ")
           .append(zenaName).append("_raw(").append(args.toString())
-          .append("));\n}\n");
+          .append(");\n  try {\n    await awaitPacked(packed);\n")
+          .append("  } cancel {\n    cancelPacked(packed);\n  }\n}\n");
       return "";
     }
     // Anything richer — and every resource function, whose `self`
@@ -4020,7 +4024,22 @@ function renderFuncIn(
     // return area holds the result and the staged arguments are
     // certainly consumed.
     sb.append("  let packed = ").append(call).append(";\n");
-    sb.append("  await awaitPacked(packed);\n");
+    // A frame that is cancelled while it waits ends the call: the
+    // host stops the work, and no longer reads the staged arguments
+    // or writes the return area, so both are freed here. A result the
+    // host had already written is dropped as it is.
+    sb.append("  try {\n");
+    sb.append("    await awaitPacked(packed);\n");
+    sb.append("  } cancel {\n");
+    sb.append("    cancelPacked(packed);\n");
+    if (anyStaging) {
+      sb.append("    releaseStagedFrom(m0);\n");
+    }
+    if (resultSpills) {
+      uses.useAbi("freeLifted");
+      sb.append("    freeLifted(ret);\n");
+    }
+    sb.append("  }\n");
   } else if (resultSpills || rawResult == "void") {
     sb.append("  ").append(call).append(";\n");
   } else {

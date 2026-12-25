@@ -391,11 +391,16 @@ timeout its work beat (`packages/cli/tests/timers_test.zena`). On the
 js target the `finally` calls `time.sleep_cancel`, which clears the host's
 `setTimeout`.
 
-What cancelling does not yet do is cancel the host's side of an async
-import. The frame unwinds, but the import's subtask is abandoned rather
-than cancelled (see "Streams and Component Model async" below, and
-#640), so the host finishes the request on its own: a `fetch` keeps its
-connection until the server answers or the runtime's own limit passes.
+Cancelling a frame that waits for an async import cancels the host's
+side of the call too. The function the compiler writes for the import
+awaits the call's subtask in a `try`, and its `cancel` block issues the
+canonical ABI's `subtask.cancel` and drops the subtask (`cancelPacked`
+in `zena:wasi`). On wasmtime that drops the host's future, so the host
+stops the work, and a resource the call had borrowed can be dropped by
+the frames that unwind next. A function that a library declares by hand
+with `@external(…, "async")` does this itself, as `sleep` does. A copy
+that is in flight on a stream or a future is not cancelled this way: its
+end is dropped, as the next section describes.
 
 ## Consumer interest
 
@@ -583,9 +588,9 @@ labor rather than a translation layer:
   cancellation unwind, and dropping the handle _is_ the Component
   Model's cancel signal to the peer. The unwind's cleanup is the wire
   protocol; no separate signaling path exists to keep consistent.
-- **In the runtime glue**, a cancelled scope with an in-flight async
-  import can additionally issue the ABI's subtask cancel rather than
-  merely abandoning the waitable, and a host cancelling one of the
+- **In the runtime glue**, a frame that is cancelled while an async
+  import is in flight issues the ABI's subtask cancel
+  ([Timeouts](#timeouts) says where), and a host cancelling one of the
   component's export tasks delivers into that task's root scope — the
   scope tree gives the host-facing cancel a place to land.
 
