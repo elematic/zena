@@ -1,6 +1,6 @@
 # Open ZIR and the Two-Phase Lowering Pipeline
 
-Status: **Proposed design (Stage 1 implemented).** This document specifies how
+Status: **In progress (pre-reachability Open ZIR lowering and specialization active by default; `template.zena` retired).** This document specifies how
 Zena moves from reachability-first concrete ZIR lowering to pre-reachability
 **open ZIR** lowering and whole-program **concretization**, as outlined in
 [checks-and-proofs.md](./checks-and-proofs.md#compiler-pipeline-overview) and

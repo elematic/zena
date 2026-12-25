@@ -37,13 +37,12 @@ import {
 import { getCellKey, getCellStruct } from '../type-mapping.zena';
 import {
   getClassInterfaceKey, getClassKey, getClassMethodKey, getInterfaceKey,
-  getSignatureKey, ClassKey, InterfaceKey, unwrapAliases, mentionsClassIn,
+  getSignatureKey, ClassKey, ClassMethodKey, InterfaceKey, unwrapAliases, mentionsClassIn,
 } from '../codegen-utils.zena';
 import { IrInterfaceCallSite, IrRecordReadSite, IrRefField, IrRefFunc, IrRefGlobal, IrRefOpenMethod, IrRefOpenTypeTest, IrRefType, IrSources, IrTypeTestSite } from './ir.zena';
 import { resolveClassMethodIn } from './concretize.zena';
 import { IrBuilder } from './builder.zena';
 import { ClassMutationInfo } from './invariants.zena';
-import { TemplateAbandon, refConformsTo } from './template.zena';
 import { Symbol, SymbolId } from '../../scope/symbol.zena';
 import { walkEnter } from '../../visitor.zena';
 import { NodeMap } from '../../node-map.zena';
@@ -1666,9 +1665,6 @@ export final class LoweringContext {
     if (!(targetClass is ClassType)) {
       return false;
     }
-    if (this.b.recorder != null) {
-      throw new TemplateAbandon('class test of a value that can be held as an interface');
-    }
     if (this.atStandIns) {
       throw new StandInAbandon(this.b.sourceNode,
           'tests a value that can be held as an interface for a class');
@@ -2790,4 +2786,80 @@ export function repackInterfaceValue(wasm: WasmModule, b: IrBuilder, value: i32,
       new ValTypeRef(tgtFat) as ValType,
       b.pushArgList(twoValues(inst, tgtVt)),
       b.addRef(new IrRefType(tgtFat)));
+}
+
+/**
+ * Whether a transitive subclass provides an accessor for `slotName`
+ * that differs from a direct read of `fieldName`
+ * (`LoweringContext.accessorOverriddenBySubclass` documents the rule).
+ */
+export function accessorOverriddenIn(wasm: WasmModule, classInfo: ClassCodegenInfo,
+    slotName: String, fieldName: String): boolean {
+  let subclasses = new GrowableArray<ClassCodegenInfo>();
+  classInfo.getTransitiveSubclasses(subclasses);
+  for (let sub in subclasses) {
+    let subClassType = sub.structType.classType;
+    if (subClassType != null) {
+      let key = new ClassMethodKey(getClassKey(subClassType), slotName);
+      if (let (true, f) = wasm.classMethodMap.get(key)) {
+        if (f.node != null) {
+          return true;
+        }
+        let isGetter = slotName.startsWith("get#");
+        let st = if (isGetter) f.getterStruct else f.setterStruct;
+        let idx = if (isGetter) f.getterFieldIndex else f.setterFieldIndex;
+        if (st == null || idx < 0) {
+          return true;
+        }
+        let {fields} = st;
+        if (idx >= fields.length || fields[idx].name != fieldName) {
+          return true;
+        }
+        if (idx != classInfo.structType.fieldIndexByName(fieldName)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/** Whether a transitive subclass provides its own `methodName`. */
+export function memberProvidedIn(wasm: WasmModule, classInfo: ClassCodegenInfo,
+    methodName: String): boolean {
+  let subclasses = new GrowableArray<ClassCodegenInfo>();
+  classInfo.getTransitiveSubclasses(subclasses);
+  for (let sub in subclasses) {
+    let subClassType = sub.structType.classType;
+    if (subClassType != null) {
+      if (wasm.classMethodMap.has(new ClassMethodKey(getClassKey(subClassType), methodName))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether a value of type `have` may stand where `want` is required
+ * without a cast (`LoweringContext.refConforms`): wasm subtyping, except
+ * that a nullable value never conforms to a non-null slot.
+ */
+export function refConformsTo(have: ValType, want: ValType): boolean {
+  if (have is ValTypeRefNull && want is ValTypeRef) {
+    return false;
+  }
+  if (have is ValTypeExternRef && want is ValTypeRefExtern) {
+    return false;
+  }
+  return isValSubtype(have, want);
+}
+
+/** The index of `slotName` in the class's vtable struct, or -1. */
+export function vtableSlotIn(classInfo: ClassCodegenInfo, slotName: String): i32 {
+  let vtOpt = classInfo.vtableStructType;
+  if (vtOpt == null) {
+    return -1;
+  }
+  return vtOpt.fieldIndexByName(slotName);
 }

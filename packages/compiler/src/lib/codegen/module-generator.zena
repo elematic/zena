@@ -45,16 +45,14 @@ import { parseF64, parseI64, i32ToString } from 'zena:core';
 
 import { WasmEmitter, ImportItem } from './wasm-emitter.zena';
 import { performance, nowMs } from '../time.zena';
-import { TemplateStats } from './template-stats.zena';
 import { DiscoveryCounts, censusReport } from './ir/census.zena';
 import {
   ClassFlowSink, KeptBodies, classFlowOf, propagationReport, runPropagationDevirt,
 } from './ir/propagate.zena';
 import { ClientEdge } from './client-edge.zena';
 import { dirName, normalizePath } from '../module-resolver.zena';
-import { lowerFunction, lowerWithTemplates } from './ir/lowering.zena';
+import { lowerFunction } from './ir/lowering.zena';
 import { StandInAbandon } from './ir/lowering-context.zena';
-import { TemplateFamilies } from './ir/template.zena';
 import { BuildVerifier, IrBody, IrScratch, LoweredBodySink } from './ir/ir.zena';
 import { runConcretize } from './ir/concretize.zena';
 import { OpenBody, verifyOpenIr } from './ir/open-ir.zena';
@@ -63,7 +61,7 @@ import {
   lowerConstructorToOpenIrResult, lowerFunctionToOpenIrResult,
   lowerMethodToOpenIrResult, lowerModuleAccessorToOpenIrResult,
 } from './ir/open-lower.zena';
-import { specializeOpenBody } from './ir/open-specialize.zena';
+import { specializeClassInvariantBody, specializeOpenBody } from './ir/open-specialize.zena';
 import { stripClauses } from './ir/strip-clauses.zena';
 import { verifyIr } from './ir/verifier.zena';
 import { runGvn } from './ir/gvn.zena';
@@ -231,23 +229,6 @@ export final class ModuleGenerator {
   var dispatch = Dispatch.FunctionReference;
 
   /**
-   * Make the bodies of a generic class's methods from one template per
-   * family (ir/template.zena, docs/design/template-zir.md). The emitted
-   * module is the same either way; `ZENA_TEMPLATES=0` turns it off to
-   * measure it.
-   */
-  var templates = true;
-
-  /**
-   * Lower every body made from a template directly as well, and fail
-   * the compile on any difference (`ZENA_TEMPLATE_CHECK=1`).
-   */
-  var templateCheck = false;
-
-  /** After `compile()`: the templates the module's bodies were made from, for tests. */
-  var templateFamilies: TemplateFamilies | null = null;
-
-  /**
    * Differential check for pre-reachability Open ZIR lowering
    * (`docs/design/open-zir.md`): when true, also lowers every eligible
    * function via `lowerFunctionToOpenIr` -> `verifyOpenIr` -> `specializeOpenBody`
@@ -258,8 +239,8 @@ export final class ModuleGenerator {
   /**
    * When true (the default), lowers eligible source functions via
    * pre-reachability Open ZIR (`lower*ToOpenIr` -> `verifyOpenIr` ->
-   * `specializeOpenBody`) instead of `lowerFunction` / `lowerWithTemplates`.
-   * Set `ZENA_USE_OPEN_LOWER=0` to fall back to concrete lowering.
+   * `specializeOpenBody`). Set `ZENA_USE_OPEN_LOWER=0` to fall back to
+   * direct lowering.
    */
   var useOpenLower = true;
 
@@ -616,7 +597,7 @@ export final class ModuleGenerator {
       this.customDescriptors = true;
     }
     wasm.debugContracts = this.debugContracts;
-    wasm.useOpenLower = this.useOpenLower && !this.templateCheck;
+    wasm.useOpenLower = this.useOpenLower;
     wasm.provedClauses = this.provedClauses;
     wasm.provedCasts = this.provedCasts;
     wasm.checksHostRefinements = this.checksHostRefinements;
@@ -945,16 +926,7 @@ export final class ModuleGenerator {
     // The libraries with a body lowering abandoned at a stand-in: code
     // of theirs runs in a program that the compile has no body for.
     let abandonedIn = new HashMap<String, String>();
-    let templateStats = if (this.zirStats) new TemplateStats() else null;
     let discovered = if (this.zirStats) new DiscoveryCounts(wasm) else null;
-    // A body made from a template has no `sources`, so the verifier's
-    // compile lowers every body directly.
-    let families = if (this.templates && sink == null) {
-      new TemplateFamilies(wasm, this.templateCheck)
-    } else {
-      null
-    };
-    this.templateFamilies = families;
     let runPerFunctionCleanup = (wasmFunc: WasmFunction, body: IrBody) => {
       // Cleanup order: simplify folds (and may strand blocks via
       // branch folding), block cleanup removes what it stranded,
@@ -987,7 +959,6 @@ export final class ModuleGenerator {
       }
     };
     for (let wasmFunc in wasm.functions) {
-      let tLowerStart = if (templateStats != null) nowMs() else 0.0;
       if (verifyOnly) {
         // Lowering hands the sink its copy, unless the body is lowered
         // at a stand-in and abandoned (`StandInAbandon`). The bodies are
@@ -1027,7 +998,7 @@ export final class ModuleGenerator {
       // Lowering failures throw: a bail is a compiler bug, not a
       // coverage gap.
       var body: IrBody | null = null;
-      if (this.useOpenLower && !this.templateCheck) {
+      if (this.useOpenLower) {
         let openSpecialized = this.#tryOpenLower(wasm, wasmFunc);
         if (openSpecialized != null) {
           body = openSpecialized;
@@ -1035,11 +1006,7 @@ export final class ModuleGenerator {
         }
       }
       if (body == null) {
-        body = if (families != null) {
-          lowerWithTemplates(wasm, families, wasmFunc)
-        } else {
-          lowerFunction(wasm, wasmFunc)
-        };
+        body = lowerFunction(wasm, wasmFunc);
         if (this.openLowerCheck) {
           let openSpecialized = this.#tryOpenLower(wasm, wasmFunc);
           if (openSpecialized != null) {
@@ -1048,17 +1015,8 @@ export final class ModuleGenerator {
           }
         }
       }
-      let tLowered = if (templateStats != null) nowMs() else 0.0;
-      if (templateStats != null) {
-        templateStats.compare(wasmFunc, body);
-      }
-      let tCleanupStart = if (templateStats != null) nowMs() else 0.0;
       runConcretize(wasm, wasmFunc, body, null);
       runPerFunctionCleanup(wasmFunc, body);
-      if (templateStats != null) {
-        templateStats.record(wasmFunc, tLowered - tLowerStart,
-            nowMs() - tCleanupStart, body.instCount());
-      }
       bodies.push(body);
       zirLowered += 1;
     }
@@ -1118,16 +1076,6 @@ export final class ModuleGenerator {
       for (var i = 0; i < wasm.functions.length; i += 1) {
         stripClauses(bodies[i], this.debugContracts, proved.clauses, proved.casts, scratch);
         runPerFunctionCleanup(wasm.functions[i], bodies[i]);
-      }
-    }
-    if (templateStats != null) {
-      for (let line in templateStats.report()) {
-        console.log(line);
-      }
-      if (families != null) {
-        for (let line in families.report()) {
-          console.log(line);
-        }
       }
     }
 
@@ -1999,8 +1947,13 @@ export final class ModuleGenerator {
     }
     let summaries = new ClassInvariantSummaries();
     for (let {key as struct, value as invFunc} in wasm.classInvariantFuncs) {
-      let invBody = lowerFunction(wasm, invFunc);
-      runConcretize(wasm, invFunc, invBody, null);
+      let invBody = if (this.useOpenLower) {
+        specializeClassInvariantBody(wasm, invFunc)
+      } else {
+        let b = lowerFunction(wasm, invFunc);
+        runConcretize(wasm, invFunc, b, null);
+        b
+      };
       runSimplify(invBody, scratch);
       runBlockCleanup(invBody, scratch);
       summaries.add(struct, invFunc, invBody);
@@ -2035,9 +1988,13 @@ export final class ModuleGenerator {
    * Open ZIR coverage slice.
    */
   #tryOpenLower(wasm: WasmModule, func: WasmFunction): IrBody | null {
+    if (func.isClassInvariant) {
+      return specializeClassInvariantBody(wasm, func);
+    }
+    let exp = func.explosion;
     if (func.isImport || func.intrinsic != null ||
-        func.explosion != null ||
-        func.isClauseOnly || func.isClassInvariant ||
+        (exp != null && exp.forwarder === func) ||
+        func.isClauseOnly ||
         func.isGeneratorRamp || func.isAsyncRamp ||
         func.interfaceTrampolineTarget != null ||
         func.importWrapperTarget != null ||
@@ -2135,7 +2092,7 @@ export final class ModuleGenerator {
       let methName = if (node.name is Identifier) (node.name as Identifier).name else '';
       let isCtor = node.isConstructor || methName == '<constructor>';
       if (isCtor) {
-        let fm = func.methodName ?? '';
+        let fm = func.methodName ?? (if (exp != null && exp.core === func) exp.forwarder.methodName else null) ?? '';
         let ctorPhase = if (fm == '<ctor-init>' || fm.startsWith('<ctor-init>.')) {
           1
         } else if (fm == '<ctor-body>' || fm.startsWith('<ctor-body>.')) {
