@@ -1,0 +1,39 @@
+// @mode: run
+// @result: 777
+// A `try` in a loop whose body never completes normally: only its handler
+// goes back to the loop's header, and a resumption enters the region again
+// (see async/await_in_try_loop_return.zena).
+
+/** Fails after its first `failures` values, then ends. */
+let attempts = gen (failures: i32): Iterator<i32> => {
+  var i = 0;
+  while (true) {
+    try {
+      i += 1;
+      yield i;
+      if (i <= failures) {
+        throw new Error('again');
+      }
+      return;
+    } catch (_e) {
+    }
+  }
+};
+
+let collect = (it: Iterator<i32>): i32 => {
+  var acc = 0;
+  for (let v in it) {
+    acc = acc * 10 + v;
+  }
+  return acc;
+};
+
+export let main = (): i32 => {
+  if (collect(attempts(0)) != 1) {
+    return -1;
+  }
+  if (collect(attempts(3)) != 1234) {
+    return -2;
+  }
+  return 777;
+};
