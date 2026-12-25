@@ -10,7 +10,7 @@ import { HashMap } from 'zena:collections';
 import { StringBuilder, f64ToString, i32ToString, i64ToString, growable } from 'zena:core';
 import {
   AsExpression, CallExpression, ContractClause, DecoratedExpression, Expression,
-  FunctionExpression, Node, NodeId, Parameter, TaggedTemplateExpression,
+  FunctionExpression, Node, NodeId, Parameter, SourceLocation, TaggedTemplateExpression,
 } from '../../ast.zena';
 import {
   BooleanTupleAdaptation, BoxAdaptation, FunctionAdaptation, RecordAdaptation,
@@ -369,6 +369,56 @@ export final class OpenOldValue {
   );
 }
 
+/** A second-class borrow birth (declaration/reassignment) or read event in an `OpenBody`. */
+export final class OpenBorrowEvent {
+  block: i32;
+  pos: i32;
+  symbolId: SymbolId;
+  name: String;
+  isBirth: boolean;
+  exprNodeId: i32;
+  loc: SourceLocation | null;
+  new(
+    this.block,
+    this.pos,
+    this.symbolId,
+    this.name,
+    this.isBirth,
+    this.exprNodeId = -1,
+    this.loc = null,
+  );
+}
+
+/** Kind of ownership lifecycle event recorded on `OpenSources.moveEvents`. */
+export enum OpenMoveKind {
+  /** Declaration or reassignment that makes the binding live. */
+  Birth,
+  /** Read of an owned, scoped, or affine binding. */
+  Use,
+  /** Consuming move that kills the binding on the current path. */
+  Move,
+}
+
+/** An owned/scoped/affine binding lifecycle event in an `OpenBody`. */
+export final class OpenMoveEvent {
+  block: i32;
+  pos: i32;
+  symbolId: SymbolId;
+  name: String;
+  kind: OpenMoveKind;
+  exprNodeId: i32;
+  loc: SourceLocation | null;
+  new(
+    this.block,
+    this.pos,
+    this.symbolId,
+    this.name,
+    this.kind,
+    this.exprNodeId = -1,
+    this.loc = null,
+  );
+}
+
 /** Source-level metadata attached to an `OpenBody` for flow checks and verification. */
 export final class OpenSources {
   nodes = new Array<Node | null>();
@@ -376,6 +426,36 @@ export final class OpenSources {
   variables = new HashMap<i32, Symbol>();
   clauses = new Array<OpenClauseCheck>();
   olds = new Array<OpenOldValue>();
+  borrowEvents = new Array<OpenBorrowEvent>();
+  moveEvents = new Array<OpenMoveEvent>();
+
+  noteBorrowBirth(block: i32, pos: i32, sym: Symbol): void {
+    this.borrowEvents.push(new OpenBorrowEvent(block, pos, sym.id, sym.name, true));
+  }
+
+  noteBorrowUse(block: i32, pos: i32, sym: Symbol, expr: Node): void {
+    this.borrowEvents.push(
+      new OpenBorrowEvent(block, pos, sym.id, sym.name, false, expr.id as i32, expr.loc),
+    );
+  }
+
+  noteMoveBirth(block: i32, pos: i32, sym: Symbol): void {
+    this.moveEvents.push(
+      new OpenMoveEvent(block, pos, sym.id, sym.name, OpenMoveKind.Birth),
+    );
+  }
+
+  noteMoveUse(block: i32, pos: i32, sym: Symbol, expr: Node): void {
+    this.moveEvents.push(
+      new OpenMoveEvent(block, pos, sym.id, sym.name, OpenMoveKind.Use, expr.id as i32, expr.loc),
+    );
+  }
+
+  noteMoveKill(block: i32, pos: i32, sym: Symbol, expr: Node): void {
+    this.moveEvents.push(
+      new OpenMoveEvent(block, pos, sym.id, sym.name, OpenMoveKind.Move, expr.id as i32, expr.loc),
+    );
+  }
 
   noteInstruction(inst: i32, node: Node | null): void {
     while (this.nodes.length < inst) {

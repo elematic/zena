@@ -25,7 +25,7 @@ import { Expression, Node, SourceLocation } from '../ast.zena';
  */
 export sealed class FlowNode {
   case FlowStart, FlowAssign, FlowMove, FlowNarrowings, FlowJoin,
-    FlowUnreachable, FlowSuspend, FlowPredicate, FlowMutation
+    FlowUnreachable, FlowPredicate, FlowMutation
 
   /** Unique within one CheckerContext; minted by the checker. */
   var id: i32 = 0;
@@ -149,17 +149,6 @@ export final class FlowJoin extends FlowNode {
 }
 
 /**
- * A suspension point: an `await` or a `yield`. Transparent to
- * narrowing and to move liveness; a second-class borrow read on a path
- * through one has outlived the extent it was borrowed from —
- * ownership.md §"Borrows and suspension".
- */
-export final class FlowSuspend extends FlowNode {
-  antecedent: FlowNode;
-  new(this.antecedent) : super();
-}
-
-/**
  * The kind of local predicate fact recorded on a `FlowPredicate` node for
  * Zena's specified flow rules (docs/design/value-analysis.md).
  */
@@ -205,21 +194,6 @@ export final class FlowMutation extends FlowNode {
   /** True when mutable heap/array/external state may have changed. */
   invalidatesHeap: boolean;
   new(this.antecedent, this.thisField, this.invalidatesHeap) : super();
-}
-
-/**
- * One read of a second-class borrow inside a suspending body, checked
- * when the body's flow graph is complete (loop back edges included):
- * a suspension on any backward path from the read to the binding's
- * birth is the error.
- */
-export final class BorrowUseRec {
-  symbolId: SymbolId;
-  name: String;
-  node: FlowNode;
-  exprNodeId: i32;
-  loc: SourceLocation | null;
-  new(this.symbolId, this.name, this.node, this.exprNodeId, this.loc);
 }
 
 /**
@@ -279,10 +253,8 @@ export final class FlowBodyState {
   loopHeads: GrowableArray<FlowJoin>;
   loopExits: GrowableArray<FlowJoin>;
   exceptionTargets: GrowableArray<FlowJoin>;
-  loopMoves: GrowableArray<GrowableArray<FlowMove>>;
   loopDeclared: GrowableArray<HashSet<i32>>;
   pendingEdgeIfs: GrowableArray<PendingEdgeIf>;
-  var borrowUses = new Array<BorrowUseRec>();
   var loopPlaceholders = new Array<GrowableArray<FlowAssign>>();
   var pendingEdgeMatches = new Array<PendingEdgeMatch>();
   var pendingExits = new Array<PendingExit>();
@@ -291,7 +263,7 @@ export final class FlowBodyState {
   var scopedBodyFloor: i32 = 0;
   var scopedLoopFloorCount: i32 = 0;
   new(this.current, this.start, this.loopHeads, this.loopExits,
-      this.exceptionTargets, this.loopMoves, this.loopDeclared,
+      this.exceptionTargets, this.loopDeclared,
       this.pendingEdgeIfs);
 }
 

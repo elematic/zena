@@ -320,21 +320,12 @@ function checkExpressionInner(
           }
         }
       }
-      // An owned binding is dead after a move on any path to here, and
-      // a scoped binding after the consumption that moved it.
-      if (ownershipHandleOf(resolved) == OwnershipHandle.Own || isScopedValueType(resolved) ||
-          isAffineValue(resolved)) {
-        let moveSym = ctx.model.resolve(expr);
-        if (moveSym != null) {
-          ctx.checkMoveUse(expr, moveSym);
-        }
-      }
-      // A second-class borrow read in a suspending body is decided at
-      // body exit: live across a suspension is the error.
+      // A second-class borrow read in a suspending body is decided via
+      // Open ZIR flow analysis at body exit: live across a suspension is the error.
       if (isSecondClass(resolved)) {
         let borrowSym = ctx.model.resolve(expr);
         if (borrowSym != null) {
-          ctx.recordBorrowUse(expr, borrowSym);
+          ctx.noteSecondClassBorrow();
         }
       }
       resolved
@@ -1037,11 +1028,6 @@ function checkExpressionInner(
   }
   case ThisExpression {loc}: {
     let cc = ctx.currentClass;
-    // A consuming method's `this` is dead once the body moves it on.
-    let receiver = ctx.receiverSymbol;
-    if (receiver != null) {
-      ctx.checkMoveUse(expr as Node, receiver);
-    }
     if (cc == null) {
       // The clauses of an interface's method speak of `this` as a
       // value of the interface (checkSignatureClauses).
@@ -3273,7 +3259,7 @@ function checkAwaitExpression(ctx: CheckerContext, aw: AwaitExpression): Type {
   if (isAffineValue(operandType) && aw.argument is Identifier) {
     let affineSym = ctx.model.resolve(aw.argument);
     if (affineSym != null) {
-      ctx.recordFlowMove(affineSym.id, affineSym.name, aw.argument.loc);
+      ctx.recordFlowMove(affineSym.id, affineSym.name, aw.argument.loc, aw.argument as Node);
     }
   }
   // Awaiting is a scoped future's consumption (ownership.md §"Required
@@ -3285,7 +3271,7 @@ function checkAwaitExpression(ctx: CheckerContext, aw: AwaitExpression): Type {
     if (aw.argument is Identifier) {
       let scopedTSym = ctx.model.resolve(aw.argument);
       if (scopedTSym != null) {
-        ctx.recordFlowMove(scopedTSym.id, scopedTSym.name, aw.argument.loc);
+        ctx.recordFlowMove(scopedTSym.id, scopedTSym.name, aw.argument.loc, aw.argument as Node);
       }
     }
   }
@@ -3295,7 +3281,7 @@ function checkAwaitExpression(ctx: CheckerContext, aw: AwaitExpression): Type {
       if (aw.argument is Identifier) {
         let scopedSym = ctx.model.resolve(aw.argument);
         if (scopedSym != null) {
-          ctx.recordFlowMove(scopedSym.id, scopedSym.name, aw.argument.loc);
+          ctx.recordFlowMove(scopedSym.id, scopedSym.name, aw.argument.loc, aw.argument as Node);
         }
       }
       // Awaiting parks this frame on the scoped chain until it
@@ -3326,9 +3312,6 @@ function checkAwaitExpression(ctx: CheckerContext, aw: AwaitExpression): Type {
     );
     return new ErrorType();
   }
-  // The operand evaluates before the suspension, so its own reads are
-  // on the safe side; everything after this point is post-suspend.
-  ctx.recordFlowSuspend();
   let direct = awaitedFutureValueType(ctx, operandType);
   if (direct != null) {
     return direct;

@@ -66,8 +66,8 @@ import {
   OwnershipHandle, RecordType,
   StringLiteralType, TemplateLiteralType, TupleType, Type, TypeAliasType,
   TypeParameterType, U16Type, U32Type, U64Type, U8Type, UnionType, UnknownType, V128Type,
-  VoidType, arrayElementType, baseType, instantiateInterfaceType, isFloatType, isIntegerType,
-  isVoidOrNeverType, isWithDefaultType, ownershipHandleOf, parseTupleIndexLiteral,
+  VoidType, arrayElementType, baseType, instantiateInterfaceType, isAffineValue, isFloatType, isIntegerType,
+  isScopedValueType, isSecondClass, isVoidOrNeverType, isWithDefaultType, ownershipHandleOf, parseTupleIndexLiteral,
   refinementConditions, sameNumericLiteralRaw, soleNonNullMember,
   typeContainsTypeParameter,
 } from '../../types.zena';
@@ -171,6 +171,7 @@ export function lowerFunctionToOpenIrResult(
   unitPath: String,
   model: SemanticModel,
   recordSources: boolean = true,
+  forFlowOnly: boolean = false,
 ): OpenLowerResult {
   try {
     if (funcExpr.isAsync && funcExpr.isGenerator) {
@@ -201,6 +202,7 @@ export function lowerFunctionToOpenIrResult(
       funcExpr.isGenerator,
       funcExpr.isAsync,
     );
+    lowerer.forFlowOnly = forFlowOnly;
     return new OpenLowerResult(lowerer.lower(), '');
   } catch (e) {
     if (e is OpenLowerUnsupported) {
@@ -240,6 +242,7 @@ export function lowerClosureToOpenIrResult(
   model: SemanticModel,
   recordSources: boolean = true,
   declaringClassType: ClassType | null = null,
+  forFlowOnly: boolean = false,
 ): OpenLowerResult {
   try {
     if (funcExpr.isAsync && funcExpr.isGenerator) {
@@ -292,6 +295,7 @@ export function lowerClosureToOpenIrResult(
       funcExpr.isGenerator,
       funcExpr.isAsync,
     );
+    lowerer.forFlowOnly = forFlowOnly;
     return new OpenLowerResult(lowerer.lower(), '');
   } catch (e) {
     if (e is OpenLowerUnsupported) {
@@ -478,6 +482,7 @@ export function lowerMethodToOpenIrResult(
   model: SemanticModel,
   recordSources: boolean = true,
   declaringClassType: ClassType | null = null,
+  forFlowOnly: boolean = false,
 ): OpenLowerResult {
   try {
     let methName = if (md.name is Identifier) (md.name as Identifier).name else '';
@@ -536,6 +541,7 @@ export function lowerMethodToOpenIrResult(
       md.isGenerator,
       md.isAsync,
     );
+    lowerer.forFlowOnly = forFlowOnly;
     return new OpenLowerResult(lowerer.lower(), '');
   } catch (e) {
     if (e is OpenLowerUnsupported) {
@@ -578,6 +584,7 @@ export function lowerConstructorToOpenIrResult(
   unitPath: String,
   model: SemanticModel,
   recordSources: boolean = true,
+  forFlowOnly: boolean = false,
 ): OpenLowerResult {
   try {
     let mdTypeParams = md.typeParameters;
@@ -627,6 +634,7 @@ export function lowerConstructorToOpenIrResult(
       classDecl,
       ctorPhase,
     );
+    lowerer.forFlowOnly = forFlowOnly;
     return new OpenLowerResult(lowerer.lower(), '');
   } catch (e) {
     if (e is OpenLowerUnsupported) {
@@ -1035,12 +1043,12 @@ function isNumericEnum(t: Type): boolean {
   return c is EnumType && isI32Like(c.backingType);
 }
 
-function isStringEnum(t: Type): boolean {
+function isStringEnum(t: Type) {
   let c = canonicalType(t);
   return c is EnumType && isStringClassType(c.backingType);
 }
 
-function isConcreteClass(t: Type): boolean {
+function isConcreteClass(t: Type) {
   let c = canonicalType(t);
   return c is ClassType && !c.isExtension;
 }
@@ -1050,7 +1058,7 @@ function isClassOrExtension(t: Type): boolean {
   return c is ClassType;
 }
 
-function isConcreteInterface(t: Type): boolean {
+function isConcreteInterface(t: Type) {
   let c = canonicalType(t);
   return c is InterfaceType;
 }
@@ -1571,6 +1579,8 @@ final class OpenFunctionLowerer {
   var returnSemType: Type = new VoidType();
   var reachable: boolean = true;
   var thisVal: i32 = -1;
+  var receiverSym: Symbol | null = null;
+  var forFlowOnly: boolean = false;
   var ctorFactoryThis: i32 = -1;
   var ctorLevelFields: HashMap<String, i32> | null = null;
   var inRefinementFact: boolean = false;
@@ -1710,10 +1720,19 @@ final class OpenFunctionLowerer {
 
   #bindEntryParam(sym: Symbol, pVal: i32, pt: Type): void {
     this.bindingTypes[sym.id] = pt;
-    this.rawBindingTypes[sym.id] = this.model.getBindingTypeById(sym.id) ?? pt;
+    let rawT = this.model.getBindingTypeById(sym.id) ?? pt;
+    this.rawBindingTypes[sym.id] = rawT;
     let sources = this.body.sources;
     if (sources != null) {
       sources.name(pVal, sym);
+      if (isSecondClass(rawT)) {
+        let cb = this.b.currentBlock();
+        sources.noteBorrowBirth(cb, this.b.body.blocks[cb].insts.length, sym);
+      }
+      if (ownershipHandleOf(rawT) == OwnershipHandle.Own || isScopedValueType(rawT) || isAffineValue(rawT)) {
+        let cb = this.b.currentBlock();
+        sources.noteMoveBirth(cb, this.b.body.blocks[cb].insts.length, sym);
+      }
     }
     if (this.#isCelled(sym.id)) {
       if (isInlineValueType(pt)) {
@@ -1940,6 +1959,14 @@ final class OpenFunctionLowerer {
     } else if (thisCt != null) {
       this.thisVal = this.b.blockParam(entry, this.#openTypeOf(thisCt));
       this.#recordValType(this.thisVal, thisCt);
+      let rs = this.model.receiverSymbolOf(this.sourceNode);
+      if (rs != null) {
+        this.receiverSym = rs;
+        let sources = this.body.sources;
+        if (sources != null) {
+          sources.noteMoveBirth(entry, 0, rs);
+        }
+      }
     }
 
     // Check whether this is a declared instance `operator ==(other: Class)`
@@ -3080,7 +3107,7 @@ final class OpenFunctionLowerer {
   }
 
   #lowerRefinementFact(subject: Parameter | Expression, clauses: GrowableArray<ContractClause>, value: i32): void {
-    if (this.inRefinementFact || !this.reachable) { return; }
+    if (this.forFlowOnly || this.inRefinementFact || !this.reachable) { return; }
     this.inRefinementFact = true;
     for (let clause in clauses) {
       if (!this.reachable) { break; }
@@ -3895,8 +3922,17 @@ final class OpenFunctionLowerer {
   #bindSymbol(sym: Symbol, valIn: i32, t: Type): void {
     let val = this.#coerceValue(valIn, t);
     this.bindingTypes[sym.id] = t;
-    this.rawBindingTypes[sym.id] = this.model.getBindingTypeById(sym.id) ?? t;
+    let rawT = this.model.getBindingTypeById(sym.id) ?? t;
+    this.rawBindingTypes[sym.id] = rawT;
     let sources = this.body.sources;
+    if (sources != null && isSecondClass(rawT)) {
+      let cb = this.b.currentBlock();
+      sources.noteBorrowBirth(cb, this.b.body.blocks[cb].insts.length, sym);
+    }
+    if (sources != null && (ownershipHandleOf(rawT) == OwnershipHandle.Own || isScopedValueType(rawT) || isAffineValue(rawT))) {
+      let cb = this.b.currentBlock();
+      sources.noteMoveBirth(cb, this.b.body.blocks[cb].insts.length, sym);
+    }
     if (this.#isCelled(sym.id)) {
       if (isInlineValueType(t)) {
         this.#bail('celled inline variable');
@@ -5243,6 +5279,16 @@ final class OpenFunctionLowerer {
     if (this.thisVal < 0) {
       this.#bail('this outside instance method');
     }
+    let sources = this.body.sources;
+    let rs = this.receiverSym;
+    if (sources != null && rs != null) {
+      let cb = this.b.currentBlock();
+      let pos = this.b.body.blocks[cb].insts.length;
+      sources.noteMoveUse(cb, pos, rs, te as Node);
+      if (this.model.movedSymbolOf(te as Node) != noSymbolId) {
+        sources.noteMoveKill(cb, pos, rs, te as Node);
+      }
+    }
     let asIface = this.thisAsInterface;
     if (asIface != null && this.thisClassType != null) {
       let pref = this.b.addRef(new OpenRefIfacePack(this.thisClassType, asIface, false));
@@ -5364,15 +5410,57 @@ final class OpenFunctionLowerer {
     let nodeOpt = this.model.getNodeType(id as Node);
     let wantT = if (nodeOpt != null && isSupportedValueType(nodeOpt)) canonicalType(nodeOpt) else null;
     if (let (true, v) = this.env.get(target.id)) {
+      let sources = this.body.sources;
+      if (sources != null) {
+        let cb = this.b.currentBlock();
+        let pos = this.b.body.blocks[cb].insts.length;
+        if (nodeOpt != null && isSecondClass(nodeOpt)) {
+          sources.noteBorrowUse(cb, pos, target, id as Node);
+        }
+        if (nodeOpt != null && (ownershipHandleOf(nodeOpt) == OwnershipHandle.Own || isScopedValueType(nodeOpt) || isAffineValue(nodeOpt))) {
+          sources.noteMoveUse(cb, pos, target, id as Node);
+        }
+        if (this.model.movedSymbolOf(id as Node) != noSymbolId) {
+          sources.noteMoveKill(cb, pos, target, id as Node);
+        }
+      }
       return if (wantT != null) this.#applyNarrowing(v, wantT) else v;
     }
     if (let (true, vi) = this.vars.get(target.id)) {
+      let sources = this.body.sources;
+      if (sources != null) {
+        let cb = this.b.currentBlock();
+        let pos = this.b.body.blocks[cb].insts.length;
+        if (nodeOpt != null && isSecondClass(nodeOpt)) {
+          sources.noteBorrowUse(cb, pos, target, id as Node);
+        }
+        if (nodeOpt != null && (ownershipHandleOf(nodeOpt) == OwnershipHandle.Own || isScopedValueType(nodeOpt) || isAffineValue(nodeOpt))) {
+          sources.noteMoveUse(cb, pos, target, id as Node);
+        }
+        if (this.model.movedSymbolOf(id as Node) != noSymbolId) {
+          sources.noteMoveKill(cb, pos, target, id as Node);
+        }
+      }
       let t = this.bindingTypes[target.id];
       let raw = this.#recordValType(this.b.varGet(vi, this.#openTypeOf(t)), t);
       return if (wantT != null) this.#applyNarrowing(raw, wantT) else raw;
     }
     let cellRef = this.#cellRefOf(target.id);
     if (cellRef >= 0) {
+      let sources = this.body.sources;
+      if (sources != null) {
+        let cb = this.b.currentBlock();
+        let pos = this.b.body.blocks[cb].insts.length;
+        if (nodeOpt != null && isSecondClass(nodeOpt)) {
+          sources.noteBorrowUse(cb, pos, target, id as Node);
+        }
+        if (nodeOpt != null && (ownershipHandleOf(nodeOpt) == OwnershipHandle.Own || isScopedValueType(nodeOpt) || isAffineValue(nodeOpt))) {
+          sources.noteMoveUse(cb, pos, target, id as Node);
+        }
+        if (this.model.movedSymbolOf(id as Node) != noSymbolId) {
+          sources.noteMoveKill(cb, pos, target, id as Node);
+        }
+      }
       let t = this.bindingTypes[target.id];
       let raw = this.#cellRead(cellRef, t);
       return if (wantT != null) this.#applyNarrowing(raw, wantT) else raw;
@@ -6053,6 +6141,18 @@ final class OpenFunctionLowerer {
         if (!this.reachable) { return -1; }
         val = this.#coerceValue(val, t);
         this.b.varSet(vi, val);
+        if (op == null) {
+          let sources = this.body.sources;
+          let rawT = if (let (true, rt) = this.rawBindingTypes.get(target.id)) rt else t;
+          if (sources != null && isSecondClass(rawT)) {
+            let cb = this.b.currentBlock();
+            sources.noteBorrowBirth(cb, this.b.body.blocks[cb].insts.length, target);
+          }
+          if (sources != null && (ownershipHandleOf(rawT) == OwnershipHandle.Own || isScopedValueType(rawT) || isAffineValue(rawT))) {
+            let cb = this.b.currentBlock();
+            sources.noteMoveBirth(cb, this.b.body.blocks[cb].insts.length, target);
+          }
+        }
         if (needsRelease && oldVal >= 0) {
           let rawT = if (let (true, rt) = this.rawBindingTypes.get(target.id)) rt else t;
           this.#emitDropVal(oldVal, rawT);
@@ -6897,6 +6997,10 @@ final class OpenFunctionLowerer {
       var v = -1;
       if (!hasDefaults || i < orig) {
         v = this.#lowerExpr(argExprs[i], pt);
+      } else if (this.forFlowOnly && this.model.getNodeType(argExprs[i] as Node) == null) {
+        // Cross-module spliced default argument checked in another module
+        // before `ModelIndex` is built: it cannot read or move caller locals.
+        v = this.#recordValType(this.b.refNull(this.#openTypeOf(pt)), pt);
       } else {
         let savedThis = this.thisVal;
         let savedLex = this.lexicalClassType;

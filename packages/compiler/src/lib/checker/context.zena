@@ -1,10 +1,14 @@
 import { HashMap, HashSet, OrderedHashSet, Set } from 'zena:collections';
 import { growable } from 'zena:core';
 import {
-  BorrowUseRec, FlowAssign, FlowBodyState, FlowFactKind, FlowJoin, FlowMove,
-  FlowMutation, FlowNarrowings, FlowNode, FlowPredicate, FlowStart, FlowSuspend,
+  FlowAssign, FlowBodyState, FlowFactKind, FlowJoin, FlowMove,
+  FlowMutation, FlowNarrowings, FlowNode, FlowPredicate, FlowStart,
   FlowUnreachable, PendingEdgeIf, PendingEdgeMatch, PendingExit
 } from '../analysis/flow.zena';
+import { OpenBody } from '../codegen/ir/open-ir.zena';
+import {
+  OpenMoveErrorKind, checkOpenBorrowSuspension, checkOpenMoveFlow,
+} from '../codegen/ir/open-flow.zena';
 import {
   ClassDeclaration, DeclareFunction, EnumDeclaration, Expression,
   FunctionExpression, Identifier, ImportSpecifier, InterfaceDeclaration, MixinDeclaration,
@@ -410,6 +414,10 @@ export final class BodyContext {
   var inferredYieldTypes: GrowableArray<Type> = new Array<Type>();
   /** The `yield` arguments those types came from, index for index. */
   var inferredYieldArguments: GrowableArray<Expression> = new Array<Expression>();
+  /** True when the body contains at least one read of a second-class borrow. */
+  var hasSecondClassBorrow: boolean = false;
+  /** True when the body contains at least one binding move (`Own`/`Scoped`/affine). */
+  var hasOwnershipMove: boolean = false;
   /** Depth of enclosing `try` blocks within the body. `yield`/`await`
    * inside `try` are rejected in v1 (generators.md §6, async.md §1). */
   var tryDepth: i32 = 0;
@@ -800,16 +808,8 @@ export final class CheckerContext {
   var #flowExceptionTargets = new Array<FlowJoin>();
 
   /**
-   * Moves recorded while each enclosing loop is open, innermost last. A
-   * move registers with every entry, because an outer loop's back edge
-   * re-runs an inner loop's body. Checked by exitFlowLoop.
-   */
-  var #flowLoopMoves = new Array<GrowableArray<FlowMove>>();
-
-  /**
-   * Symbols declared while each enclosing loop is open. A binding
-   * declared inside the loop is fresh every iteration, so its moves are
-   * exempt from the back-edge rule.
+   * Symbols declared while each enclosing loop is open. Used by refinement
+   * narrowing to reject closure-assigned outer variables.
    */
   var #flowLoopDeclared = new Array<HashSet<i32>>();
   /** Loop-header placeholder FlowAssign nodes per open loop, deactivated once the back edge is wired. */
@@ -829,11 +829,10 @@ export final class CheckerContext {
   #onceErrorSites = new Set<String>();
 
   /**
-   * Second-class borrow reads of the current suspending body, decided
-   * at exitBodyFlow; error dedup by expression node id, because
-   * re-check passes flush the same body again.
+   * Error dedup by expression node id for borrow-across-suspension checks
+   * (run on `OpenBody` via `open-flow.zena` at body exit), because
+   * re-check passes check the same body again.
    */
-  var #bodyBorrowUses = new Array<BorrowUseRec>();
   #borrowSuspendErrorNodes = new Set<i32>();
 
   /**
@@ -1136,21 +1135,16 @@ export final class CheckerContext {
   warnUnnecessaryCasts: boolean;
 
   new(
-      sharedState: SharedCheckerState,
+      this.#sharedState,
       file: String,
       scopeResult: ScopeResult,
-      depExports: HashMap<String, ModuleExports> | null,
-      depModels: HashMap<String, SemanticModel> | null,
-      emitLocations: boolean = false,
-      warnUnnecessaryCasts: boolean = false)
+      this.#depExports,
+      this.#depModels,
+      this.emitLocations = false,
+      this.warnUnnecessaryCasts = false)
     : diagnostics = new DiagnosticBag(file),
-      #sharedState = sharedState,
       #filePath = file,
-      #scopeResult = scopeResult,
-      #depExports = depExports,
-      #depModels = depModels,
-      emitLocations = emitLocations,
-      warnUnnecessaryCasts = warnUnnecessaryCasts {
+      #scopeResult = scopeResult {
     
     // Initialize with module-level scope.
     this.#typeScopes.push(new Map<String, Type>());
@@ -2505,10 +2499,7 @@ export final class CheckerContext {
    * `-1 as u32`), so the literal is measured against that width rather
    * than against i32's range. Set and restored around the operand.
    */
-  var #castLiteralTarget: Type | null = null;
-  castLiteralTarget: Type | null {
-    get { return this.#castLiteralTarget; }
-  }
+  var(#castLiteralTarget) castLiteralTarget: Type | null = null;
   setCastLiteralTarget(t: Type | null): void { this.#castLiteralTarget = t; }
 
   // --- Class stack ---
@@ -2718,7 +2709,6 @@ export final class CheckerContext {
     let exit = this.newFlowJoin();
     this.#flowLoopHeads.push(head);
     this.#flowLoopExits.push(exit);
-    this.#flowLoopMoves.push(new Array<FlowMove>());
     this.#flowLoopDeclared.push(new Set<i32>());
     this.#flowLoopPlaceholders.push(new GrowableArray<FlowAssign>());
     this.#flowLoopMemoMarks.push(this.#flowTypeMemoLog.length);
@@ -2736,30 +2726,8 @@ export final class CheckerContext {
     this.exitScopedLoop();
     let head = this.#flowLoopHeads.pop();
     let exit = this.#flowLoopExits.pop();
-    let moves = this.#flowLoopMoves.pop();
-    let declared = this.#flowLoopDeclared.pop();
+    let _declared = this.#flowLoopDeclared.pop();
     let placeholders = this.#flowLoopPlaceholders.pop();
-    // The back-edge rule (ownership.md §"Where the join rule does not
-    // reach"): a binding declared outside the loop and moved inside it
-    // must be reinitialized on every path to the back edge — the next
-    // iteration re-runs the move on a dead binding otherwise. Checked
-    // here, before the back edge is wired, by asking whether any move
-    // is still live at the body's end.
-    let reported = new Set<i32>();
-    for (let mv in moves) {
-      if (declared.has(mv.symbolId as i32)) { continue; }
-      if (reported.has(mv.symbolId as i32)) { continue; }
-      let live = this.findLiveMove(mv.symbolId, this.#currentFlow, head.id);
-      if (live != null) {
-        reported.add(mv.symbolId as i32);
-        this.error(
-          "'" + live.name +
-            "' is moved inside this loop and not reinitialized before the next iteration.",
-          DiagnosticCode.UseAfterMove,
-          live.loc
-        );
-      }
-    }
     head.add(this.#currentFlow);
     for (let ph in placeholders) {
       if (!this.model.mutablyCapturedSymbols.has(ph.symbolId)) {
@@ -2952,79 +2920,85 @@ export final class CheckerContext {
   }
 
   /**
-   * Record a suspension point (`await`, `yield`) at the current
-   * position. Transparent to every walk except the borrow-liveness
-   * check flushed at body exit.
+   * Note that the current non-relaxed suspending body read a second-class
+   * borrow, scheduling Open ZIR suspension-liveness checking (`open-flow.zena`)
+   * at body exit.
    */
-  recordFlowSuspend(): void {
-    let node = new FlowSuspend(this.#currentFlow);
-    node.id = this.newFlowId();
-    this.#currentFlow = node;
-  }
-
-  /**
-   * Record a read of a second-class borrow. Only suspending bodies
-   * collect these; the check runs at body exit (exitBodyFlow), when
-   * the flow graph is complete — loop back edges included — so a read
-   * at a loop's top still sees a suspension later in the body.
-   */
-  recordBorrowUse(expr: Node, si: Symbol): void {
+  noteSecondClassBorrow(): void {
     if (this.yieldType == null && this.asyncValueType == null) { return; }
     if (this.#body.suspensionRelaxed) { return; }
-    this.#bodyBorrowUses.push(new BorrowUseRec(
-      si.id, si.name, this.#currentFlow, expr.id as i32, expr.loc));
+    this.#body.hasSecondClassBorrow = true;
   }
 
-  /** Mark the current position as `id`'s declaration for the walk. */
+  /** Mark the current position as `id`'s declaration for the scoped-consumption walk. */
   recordBorrowBirth(id: SymbolId): void {
     this.#borrowBirthNodes[id as i32] = this.#currentFlow.id;
   }
 
   /**
-   * Whether a suspension lies on some backward path from `from` to the
-   * binding's birth. An assignment to the binding ends a path cleanly —
-   * the value read was produced after it — exactly as in findLiveMove.
+   * Run Open ZIR borrow-across-suspension flow analysis on `openBody` and
+   * emit diagnostics, skipping expressions already flagged as use-after-move.
    */
-  #findFlowSuspend(id: SymbolId, from: FlowNode, stopAtId: i32): boolean {
-    let found = this.#findBackward(from, stopAtId, (node) => match (node) {
-      case FlowSuspend: BackwardStep.Found
-      case FlowAssign as assign: {
-        if ((assign.symbolId as i32) == (id as i32)) BackwardStep.EndsPath else BackwardStep.Continue
-      }
-      case _: BackwardStep.Continue
-    });
-    return found != null;
-  }
-
-  /** Decide the collected borrow reads of the body being exited. */
-  #flushBorrowUses(): void {
-    for (let rec in this.#bodyBorrowUses) {
-      if (this.#borrowSuspendErrorNodes.has(rec.exprNodeId)) { continue; }
-      // A read that already got a use-after-move error is dead for a
-      // reason the move diagnosis names; the suspension one on top of
-      // it is noise.
-      if (this.#moveErrorNodes.has(rec.exprNodeId)) { continue; }
-      let birthId = if (let (true, b) =
-          this.#borrowBirthNodes.get(rec.symbolId as i32)) b else -1;
-      if (!this.#findFlowSuspend(rec.symbolId, rec.node, birthId)) { continue; }
-      this.#borrowSuspendErrorNodes.add(rec.exprNodeId);
+  reportOpenBorrowSuspension(openBody: OpenBody): void {
+    let violations = checkOpenBorrowSuspension(openBody, this.#moveErrorNodes);
+    for (let v in violations) {
+      if (this.#borrowSuspendErrorNodes.has(v.exprNodeId)) { continue; }
+      this.#borrowSuspendErrorNodes.add(v.exprNodeId);
       this.error(
-        "'" + rec.name + "' is a borrow read after a suspension point: the " +
+        "'" + v.name + "' is a borrow read after a suspension point: the " +
         "owner's scope may have ended and released the resource. A " +
         "'Borrow' may not be live across an 'await' or 'yield'.",
         DiagnosticCode.UseAfterMove,
-        rec.loc
+        v.loc
       );
+    }
+  }
+
+  /**
+   * Run Open ZIR use-after-move and loop-back-edge move analysis on `openBody`
+   * and emit diagnostics.
+   */
+  reportOpenMoveFlow(openBody: OpenBody): void {
+    let violations = checkOpenMoveFlow(openBody);
+    for (let v in violations) {
+      if (v.kind == OpenMoveErrorKind.UseAfterMove) {
+        if (this.#moveErrorNodes.has(v.exprNodeId)) { continue; }
+        this.#moveErrorNodes.add(v.exprNodeId);
+        this.error(
+          `'${v.name}' may have been moved: an owned value is dead after the move that consumes it.`,
+          DiagnosticCode.UseAfterMove,
+          v.loc
+        );
+      } else {
+        if (this.#moveErrorNodes.has(v.exprNodeId)) { continue; }
+        this.#moveErrorNodes.add(v.exprNodeId);
+        this.error(
+          "'" + v.name +
+            "' is moved inside this loop and not reinitialized before the next iteration.",
+          DiagnosticCode.UseAfterMove,
+          v.loc
+        );
+      }
     }
   }
 
   /**
    * Record a move of an owned binding at the current position. Like an
    * assignment, a move feeds the innermost catch entry (the body can
-   * throw right after it), and it registers with every open loop for
-   * the back-edge check in exitFlowLoop.
+   * throw right after it). Also records the moved AST expression on
+   * `SemanticModel` so `open-lower.zena` + `open-flow.zena` check
+   * use-after-move and loop back-edge moves over the `OpenBody` CFG.
    */
-  recordFlowMove(id: SymbolId, name: String, loc: SourceLocation | null): void {
+  recordFlowMove(
+    id: SymbolId,
+    name: String,
+    loc: SourceLocation | null,
+    exprNode: Node | null = null,
+  ): void {
+    this.#body.hasOwnershipMove = true;
+    if (exprNode != null) {
+      this.model.setMovedExpr(exprNode, id);
+    }
     this.#everMovedSymbols.add(id as i32);
     this.#moveCounts[id as i32] = this.#moveCount(id) + 1;
     let node = new FlowMove(this.#currentFlow, id, name, loc);
@@ -3032,9 +3006,6 @@ export final class CheckerContext {
     if (this.#flowExceptionTargets.length > 0) {
       this.#flowExceptionTargets[this.#flowExceptionTargets.length - 1]
         .add(node);
-    }
-    for (let loopMoves in this.#flowLoopMoves) {
-      loopMoves.push(node);
     }
     this.#currentFlow = node;
   }
@@ -3465,7 +3436,6 @@ export final class CheckerContext {
       case FlowNarrowings as nw: { pending.push(nw.antecedent); }
       case FlowMove as mv: { pending.push(mv.antecedent); }
       case FlowAssign as assign: { pending.push(assign.antecedent); }
-      case FlowSuspend as sp: { pending.push(sp.antecedent); }
       case FlowPredicate as pr: { pending.push(pr.antecedent); }
       case FlowMutation as mu: { pending.push(mu.antecedent); }
       case FlowJoin as join: {
@@ -3502,7 +3472,6 @@ export final class CheckerContext {
         case MustVerdict.Through: {
           match (cur) {
             case FlowNarrowings as nw: { cur = nw.antecedent; }
-            case FlowSuspend as sp: { cur = sp.antecedent; }
             case FlowPredicate as pr: { cur = pr.antecedent; }
             case FlowMutation as mu: { cur = mu.antecedent; }
             case FlowMove as mv: { cur = mv.antecedent; }
@@ -3529,24 +3498,6 @@ export final class CheckerContext {
       }
     }
     return true;
-  }
-
-  /**
-   * Report a use of `expr` (an identifier naming an owned binding) when
-   * a move may precede it. Deduplicated by node id: several call paths
-   * check an argument expression more than once.
-   */
-  checkMoveUse(expr: Node, si: Symbol): void {
-    if ((expr.id as i32) == this.#moveCheckSuppressedNode) { return; }
-    if (this.#moveErrorNodes.has(expr.id as i32)) { return; }
-    let mv = this.findLiveMove(si.id, this.#currentFlow, -1);
-    if (mv == null) { return; }
-    this.#moveErrorNodes.add(expr.id as i32);
-    this.error(
-      `'${si.name}' may have been moved: an owned value is dead after the move that consumes it.`,
-      DiagnosticCode.UseAfterMove,
-      expr.loc
-    );
   }
 
   setMoveCheckSuppressedNode(id: i32): void {
@@ -3581,7 +3532,7 @@ export final class CheckerContext {
     let saved = new FlowBodyState(
       this.#currentFlow, this.#currentFlowStart, this.#flowLoopHeads,
       this.#flowLoopExits, this.#flowExceptionTargets,
-      this.#flowLoopMoves, this.#flowLoopDeclared, this.#pendingEdgeIfs);
+      this.#flowLoopDeclared, this.#pendingEdgeIfs);
     let start = new FlowStart();
     start.id = this.newFlowId();
     // A nested body's walk may continue at its creation site: the
@@ -3595,13 +3546,10 @@ export final class CheckerContext {
     this.#flowLoopHeads = new Array<FlowJoin>();
     this.#flowLoopExits = new Array<FlowJoin>();
     this.#flowExceptionTargets = new Array<FlowJoin>();
-    this.#flowLoopMoves = new Array<GrowableArray<FlowMove>>();
     this.#flowLoopDeclared = new Array<HashSet<i32>>();
     saved.loopPlaceholders = this.#flowLoopPlaceholders;
     this.#flowLoopPlaceholders = new Array<GrowableArray<FlowAssign>>();
     this.#pendingEdgeIfs = new Array<PendingEdgeIf>();
-    saved.borrowUses = this.#bodyBorrowUses;
-    this.#bodyBorrowUses = new Array<BorrowUseRec>();
     saved.pendingEdgeMatches = this.#pendingEdgeMatches;
     this.#pendingEdgeMatches = new Array<PendingEdgeMatch>();
     saved.pendingExits = this.#pendingExits;
@@ -3619,14 +3567,10 @@ export final class CheckerContext {
   }
 
   exitBodyFlow(saved: FlowBodyState): void {
-    // The body's flow graph is complete here — loop back edges wired —
-    // so the borrow-liveness reads collected for it are decidable.
-    this.#flushBorrowUses();
     this.#scopedBodyFloor = saved.scopedBodyFloor;
     while (this.#scopedLoopFloors.length > saved.scopedLoopFloorCount) {
       this.#scopedLoopFloors.pop();
     }
-    this.#bodyBorrowUses = saved.borrowUses;
     this.#pendingEdgeMatches = saved.pendingEdgeMatches;
     this.#pendingExits = saved.pendingExits;
     this.#bodyExits = saved.bodyExits;
@@ -3636,7 +3580,6 @@ export final class CheckerContext {
     this.#flowLoopHeads = saved.loopHeads;
     this.#flowLoopExits = saved.loopExits;
     this.#flowExceptionTargets = saved.exceptionTargets;
-    this.#flowLoopMoves = saved.loopMoves;
     this.#flowLoopDeclared = saved.loopDeclared;
     this.#flowLoopPlaceholders = saved.loopPlaceholders;
     this.#pendingEdgeIfs = saved.pendingEdgeIfs;
@@ -4075,10 +4018,6 @@ export final class CheckerContext {
         }
         case FlowMove as mv: {
           n = mv.antecedent;
-        }
-        case FlowSuspend as sp: {
-          // A suspension does not change what holds for the subject.
-          n = sp.antecedent;
         }
         case FlowPredicate as pr: {
           n = pr.antecedent;

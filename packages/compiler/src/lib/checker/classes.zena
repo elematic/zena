@@ -9,6 +9,9 @@ import {
   BooleanType, ClassInvariantInfo, ClassType, ConditionalConformance, ConditionalConstraintInfo, DecoratedField, ErrorType, FieldInfo, FunctionDeclInfo, FunctionType, I32Type, InterfaceType, MemberInfo, MethodInfo, MixinType, OwnershipHandle, ReceiverKind, Type, TypeParameterType, VoidType, instantiateClassType, isNullableType, isScopedType, mentionsTypeParams, ownershipHandleInner, ownershipHandleOf, requiredParameterCount, scopedFieldNames, scopedInner, scopedTypeParamsOf, soleNonNullMember, typeCarriesOwner, typeToString
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
+import {
+  lowerConstructorToOpenIrResult, lowerMethodToOpenIrResult,
+} from '../codegen/ir/open-lower.zena';
 import { ReadOnlyObligation } from '../semantic-model.zena';
 import { SymbolId, noSymbolId } from '../scope/symbol.zena';
 import { WellKnown, isWellKnown } from '../well-known.zena';
@@ -3940,7 +3943,11 @@ export function checkMethodBody(
   body.owningReceiver = declaresOwningReceiver(md);
   let isDispose = getMemberName(ctx, md.name) == ":dispose";
   body.inDispose = isDispose;
-  body.receiverSymbol = owningReceiverSymbol(ctx, md, classType);
+  let recvSym = owningReceiverSymbol(ctx, md, classType);
+  body.receiverSymbol = recvSym;
+  if (recvSym != null) {
+    ctx.model.setReceiverSymbol(md as Node, recvSym);
+  }
   let prevBody = ctx.enterBody(body);
   let prevFlowState = ctx.enterBodyFlow(false);
 
@@ -4213,4 +4220,31 @@ export function checkMethodBody(
   ctx.exitBody(prevBody);
   ctx.exitBodyFlow(prevFlowState);
   ctx.exitScope();
+  let checkSuspend = (md.isAsync || md.isGenerator) && !body.suspensionRelaxed && body.hasSecondClassBorrow;
+  if (body.hasOwnershipMove || checkSuspend) {
+    var openCt = classType;
+    while (openCt.genericSource != null) {
+      openCt = openCt.genericSource as ClassType;
+    }
+    let parentDecl = ctx.model.getParent(md as Node);
+    let openRes = if (isCtor && parentDecl is ClassDeclaration) {
+      lowerConstructorToOpenIrResult(
+        md, parentDecl, openCt, 0, '<ctor>', ctx.model.sourcePath, ctx.model, true, true,
+      )
+    } else if (!isCtor) {
+      lowerMethodToOpenIrResult(
+        md, openCt, '<method>', ctx.model.sourcePath, ctx.model, true, null, true,
+      )
+    } else {
+      null
+    };
+    if (openRes != null && openRes.body != null) {
+      if (body.hasOwnershipMove) {
+        ctx.reportOpenMoveFlow(openRes.body);
+      }
+      if (checkSuspend) {
+        ctx.reportOpenBorrowSuspension(openRes.body);
+      }
+    }
+  }
 }

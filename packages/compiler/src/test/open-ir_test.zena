@@ -21,7 +21,10 @@ import {
   DecodedOpenZir, OPEN_ZIR_FORMAT_VERSION, OpenZirTypePool, computeOpenZirCacheKey,
   decodeOpenBody, encodeOpenBody,
 } from '../lib/codegen/ir/open-codec.zena';
-import { analyzeOpenFlow } from '../lib/codegen/ir/open-flow.zena';
+import {
+  OpenMoveErrorKind, analyzeOpenDropPlan, analyzeOpenFlow,
+  checkOpenBorrowSuspension, checkOpenMoveFlow,
+} from '../lib/codegen/ir/open-flow.zena';
 import { printOpenSummary, summarizeOpenBody } from '../lib/codegen/ir/open-summary.zena';
 import {
   lowerAccessorToOpenIrResult, lowerClosureToOpenIrResult,
@@ -1788,5 +1791,134 @@ export function guarded(x: i32): i32
     isTrue(watGen.rtaOpenSummaryHits > 0, 'RTA should hit cached OpenBodySummary across specializations');
     isTrue(watGen.openBodyLowerCount < watGen.rtaOpenBodyLowerCount,
         `codegen should reuse RTA OpenBody cache (codegen=${watGen.openBodyLowerCount}, rta=${watGen.rtaOpenBodyLowerCount})`);
+  });
+
+  test('open-flow checks borrow-across-suspension, use-after-move, loop back-edge moves, and drop plans', async () => {
+    let source = `
+import { Own, Borrow, Disposable } from 'zena:core';
+
+resource class File {
+  name: String;
+  new(this.name);
+  [Disposable.dispose](this: Own<this>): void {}
+}
+
+function tick(): Future<i32> {
+  return Future.of(1);
+}
+
+function consume(f: Own<File>): void {}
+
+function borrowClean(f: Borrow<File>): Future<i32> {
+  return (async (): Future<i32> => {
+    let n = f.name.length;
+    let x = await tick();
+    return n + x;
+  })();
+}
+
+async function borrowTryCatch(f: Borrow<File>): Future<i32> {
+  try {
+    let _ = await tick();
+    return 1;
+  } catch (e) {
+    return f.name.length;
+  }
+}
+
+function branchDropPlan(f: Own<File>, take: boolean): i32 {
+  if (take) {
+    consume(f);
+  }
+  return 0;
+}
+
+function liveExitPlan(f: Own<File>): i32 {
+  return f.name.length;
+}
+
+function movedTwice(f: Own<File>): i32 {
+  consume(f);
+  return f.name.length;
+}
+
+function movedInLoop(f: Own<File>, n: i32): void {
+  var i = 0;
+  while (i < n) {
+    consume(f);
+    i += 1;
+  }
+}
+`;
+    let host = new PlainHost();
+    host.addFile('test.zena', source);
+    let compiler = makeStdlibCompiler(host);
+    let comp = await compiler.compile({entry: 'test.zena', target: 'core'});
+    let checkRes = checkCompilation(comp);
+    let errs = errorDiagnostics(checkRes.diagnostics);
+    // `borrowTryCatch` must trigger the Open ZIR borrow-across-suspension check
+    // through the `try_br` catch edge!
+    var sawTryCatchSuspend = false;
+    for (let e in errs) {
+      if (e.message.contains('borrow read after a suspension point')) {
+        sawTryCatchSuspend = true;
+      }
+    }
+    isTrue(sawTryCatchSuspend, 'expected try { await ... } catch { use(f) } to report borrow suspension');
+
+    let entryAst = comp.entry.ast;
+    let entryRes = checkRes.results[entryAst.path];
+    isTrue(entryRes != null);
+    let entryModel = entryRes.model;
+    var tryCatchFn: FunctionExpression | null = null;
+    var branchDropFn: FunctionExpression | null = null;
+    var liveExitFn: FunctionExpression | null = null;
+    var movedTwiceFn: FunctionExpression | null = null;
+    var movedInLoopFn: FunctionExpression | null = null;
+    for (let stmt in entryAst.body) {
+      if (stmt is FunctionDeclaration) {
+        if (stmt.name.name == 'borrowTryCatch') { tryCatchFn = stmt.func; }
+        if (stmt.name.name == 'branchDropPlan') { branchDropFn = stmt.func; }
+        if (stmt.name.name == 'liveExitPlan') { liveExitFn = stmt.func; }
+        if (stmt.name.name == 'movedTwice') { movedTwiceFn = stmt.func; }
+        if (stmt.name.name == 'movedInLoop') { movedInLoopFn = stmt.func; }
+      }
+    }
+    isTrue(tryCatchFn != null && branchDropFn != null && liveExitFn != null &&
+        movedTwiceFn != null && movedInLoopFn != null);
+
+    let tcBody = lowerFunctionToOpenIr(tryCatchFn as FunctionExpression, 'borrowTryCatch', entryAst.path, entryModel, true);
+    isTrue(tcBody != null);
+    let tcViolations = checkOpenBorrowSuspension(tcBody as OpenBody);
+    equal(tcViolations.length, 1);
+    equal(tcViolations[0].name, 'f');
+
+    let bdBody = lowerFunctionToOpenIr(branchDropFn as FunctionExpression, 'branchDropPlan', entryAst.path, entryModel, true);
+    isTrue(bdBody != null);
+    equal(checkOpenMoveFlow(bdBody as OpenBody).length, 0);
+    let bdPlan = analyzeOpenDropPlan(bdBody as OpenBody);
+    equal(bdPlan.edgeDrops.length, 1);
+    equal(bdPlan.edgeDrops[0].name, 'f');
+
+    let leBody = lowerFunctionToOpenIr(liveExitFn as FunctionExpression, 'liveExitPlan', entryAst.path, entryModel, true);
+    isTrue(leBody != null);
+    let lePlan = analyzeOpenDropPlan(leBody as OpenBody);
+    equal(lePlan.edgeDrops.length, 0);
+    equal(lePlan.exitDrops.length, 1);
+    equal(lePlan.exitDrops[0].name, 'f');
+
+    let mtBody = lowerFunctionToOpenIr(movedTwiceFn as FunctionExpression, 'movedTwice', entryAst.path, entryModel, true);
+    isTrue(mtBody != null);
+    let mtErrs = checkOpenMoveFlow(mtBody as OpenBody);
+    equal(mtErrs.length, 1);
+    equal(mtErrs[0].kind, OpenMoveErrorKind.UseAfterMove);
+    equal(mtErrs[0].name, 'f');
+
+    let mlBody = lowerFunctionToOpenIr(movedInLoopFn as FunctionExpression, 'movedInLoop', entryAst.path, entryModel, true);
+    isTrue(mlBody != null);
+    let mlErrs = checkOpenMoveFlow(mlBody as OpenBody);
+    equal(mlErrs.length, 1);
+    equal(mlErrs[0].kind, OpenMoveErrorKind.MovedInLoop);
+    equal(mlErrs[0].name, 'f');
   });
 });
