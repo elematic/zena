@@ -1,0 +1,39 @@
+// @mode: run
+// @result: 7
+// A `shielded` block is a statement in the blocks of a `try` too: in
+// its body, in its `cancel` block and in its `finally` block. Each one
+// here starts with an `await`, which no node literal can.
+
+import {Future, TaskGroup} from 'zena:async';
+
+var said = 0;
+
+async function say(n: i32): Future<void> {
+  said += n;
+}
+
+async function work(never: Future<i32>): Future<void> {
+  try {
+    shielded {
+      await say(1);
+    }
+    await never;
+  } cancel {
+    shielded {
+      await say(2);
+    }
+  } finally {
+    shielded {
+      await say(4);
+    }
+  }
+}
+
+export async function main(): Future<i32> {
+  let group = new TaskGroup();
+  let never = new Future<i32>();
+  group.spawn(() => work(never));
+  group.cancel();
+  await group.join();
+  return said;
+}
