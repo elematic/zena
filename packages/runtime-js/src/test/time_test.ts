@@ -195,6 +195,10 @@ suite('Runtime - zena:time host integration', () => {
 
     // The whole point: JS work scheduled during the sleep must run. If
     // the host blocked instead of unwinding, this counter would stay 0.
+    // The 10ms interval is armed before main() arms the 80ms sleep, so
+    // Node's timer queue delivers at least one tick before the sleep
+    // resolves even if the OS pauses the process for >80ms (setInterval
+    // does not catch up missed ticks, so requiring >= 2 flakes under load).
     let ticks = 0;
     const interval = setInterval(() => {
       ticks += 1;
@@ -204,7 +208,7 @@ suite('Runtime - zena:time host integration', () => {
 
     assert.strictEqual(result, 7);
     assert.ok(
-      ticks >= 2,
+      ticks >= 1,
       `the event loop ticked ${ticks} times during an 80ms sleep — ` +
         'the host blocked instead of unwinding the drain',
     );
