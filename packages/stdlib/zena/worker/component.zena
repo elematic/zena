@@ -26,6 +26,15 @@
  * until the channel closes returns when the parent closes the input or
  * drops the worker. Nothing stops a worker that does not read.
  *
+ * `await worker.join()` waits for the worker to end, and throws if it
+ * failed. When the worker's entry threw an error, `join()` throws a
+ * copy of that error, with the worker's stack trace. When the worker
+ * trapped or could not start, `join()` throws a `WorkerError`.
+ * `await worker.wait()` waits too, and gives how the worker ended as a
+ * value (`Finished`) where `join()` throws. A worker that failed and is
+ * dropped before either call returned has its failure written to
+ * standard error, so that it is not lost.
+ *
  * A `Sender<T>` and a `Receiver<T>` are a channel of values of a
  * `Sendable` type, over a byte channel: `send` writes the value to a
  * message with code the compiler writes for `T` (`encode`), and
@@ -71,7 +80,7 @@
  *   for await (let sum in worker) {
  *     console.log(`${sum} parts`);
  *   }
- *   await worker.wait();
+ *   await worker.join(); // throws if the worker failed
  *   return 0;
  * }
  * ```
@@ -129,6 +138,7 @@ import {
   Worker as HostWorker,
   WorkerOutcome,
   connection as hostConnection,
+  fail as hostFail,
 } from 'zena:host/workers';
 import {
   awaitPacked,
@@ -810,17 +820,82 @@ export function channel<scoped T extends Sendable>(
 }
 
 /**
+ * What `join()` throws for a worker that failed and has no error of its
+ * own to throw: it trapped, it could not start, or it ended itself with
+ * an exit code that is not 0. A trap is a failure that no `catch` in
+ * the worker sees, such as a cast that fails.
+ */
+export class WorkerError extends Error {
+  /** How the worker ended. */
+  outcome: WorkerOutcome;
+  new(this.outcome, message: String) : super(message);
+}
+
+/**
+ * The error that the entry of a worker threw, made again from the bytes
+ * the worker reported it as (`reportThrown`). A worker that could not
+ * write its error as a message reports only the text.
+ */
+function thrownBy(finished: Finished): Error {
+  if (finished.error.length == 0) {
+    return new WorkerError(finished.outcome, finished.message);
+  }
+  using reader = new MessageReader();
+  reader.load(finished.error);
+  return decode<Error>(reader);
+}
+
+/** What `join()` throws for a worker that ended as `finished`, if anything. */
+function failureOf(finished: Finished): Error | null {
+  let outcome = finished.outcome;
+  return match (outcome) {
+    case WorkerOutcome.Returned: null
+    case WorkerOutcome.Exited:
+      if (finished.exitCode == 0) null
+      else new WorkerError(outcome, `the worker exited with code ${finished.exitCode}`)
+    case WorkerOutcome.Threw: thrownBy(finished)
+    case WorkerOutcome.Trapped: new WorkerError(outcome, finished.message)
+    case WorkerOutcome.Failed:
+      new WorkerError(outcome, `the worker did not start: ${finished.message}`)
+  };
+}
+
+/** `join()`, once the worker has ended as `finished`. */
+function joined(finished: Finished) {
+  let failure = failureOf(finished);
+  if (failure != null) {
+    throw failure;
+  }
+}
+
+/**
  * A worker this program started on channel ends it chose
- * (`startWorker`). Dropping it does not stop the worker.
+ * (`startWorker`). Dropping it does not stop the worker. If the worker
+ * failed and neither `wait()` nor `join()` gave the failure to the
+ * program, the host writes the failure to standard error: when the
+ * handle is dropped, or when the worker ends after that.
  */
 export resource class WorkerHandle {
   #host: Own<HostWorker>;
 
   new(this.#host) {}
 
-  /** Waits for the worker to end. Waiting again gives the same answer. */
+  /**
+   * Waits for the worker to end, and gives how it ended as a value.
+   * Waiting again gives the same answer.
+   */
   async wait(): Future<Finished> {
     return await this.#host.wait();
+  }
+
+  /**
+   * Waits for the worker to end, and throws if it failed: a copy of the
+   * error that its entry threw, or a `WorkerError` when it trapped,
+   * could not start, or ended itself with an exit code that is not 0.
+   * Joining again throws again.
+   */
+  async join(): Future<void> {
+    joined(await this.#host.wait());
   }
 }
 
@@ -865,7 +940,9 @@ export function startWorker(
 /**
  * A worker this program started with byte channels of its own
  * (`spawnWorker`): the sending end of its input and the receiving end
- * of its output. Dropping it closes both ends.
+ * of its output. Dropping it closes both ends. The failure of a worker
+ * that is dropped is written to standard error, unless `wait()` or
+ * `join()` gave it to the program (`WorkerHandle`).
  */
 export resource class ByteWorker {
   #host: Own<HostWorker>;
@@ -903,9 +980,20 @@ export resource class ByteWorker {
     this.#input.close();
   }
 
-  /** Waits for the worker to end. Waiting again gives the same answer. */
+  /**
+   * Waits for the worker to end, and gives how it ended as a value.
+   * Waiting again gives the same answer.
+   */
   async wait(): Future<Finished> {
     return await this.#host.wait();
+  }
+
+  /**
+   * Waits for the worker to end, and throws if it failed
+   * (`WorkerHandle.join`).
+   */
+  async join(): Future<void> {
+    joined(await this.#host.wait());
   }
 }
 
@@ -934,7 +1022,9 @@ export function spawnWorker(
 /**
  * A worker this program started with `spawn`: it takes values of type
  * `In` and gives values of type `Out`. Dropping it closes the worker's
- * input and stops reading its output.
+ * input and stops reading its output. The failure of a worker that is
+ * dropped is written to standard error, unless `wait()` or `join()`
+ * gave it to the program (`WorkerHandle`).
  */
 export resource class Worker<scoped In extends Sendable, scoped Out extends Sendable>
     implements AsyncIterable<Out> {
@@ -974,9 +1064,30 @@ export resource class Worker<scoped In extends Sendable, scoped Out extends Send
     this.#input.close();
   }
 
-  /** Waits for the worker to end. Waiting again gives the same answer. */
+  /**
+   * Waits for the worker to end, and gives how it ended as a value.
+   * Waiting again gives the same answer.
+   */
   async wait(): Future<Finished> {
     return await this.#host.wait();
+  }
+
+  /**
+   * Waits for the worker to end, and throws if it failed: a copy of the
+   * error that its entry threw, or a `WorkerError` when it trapped,
+   * could not start, or ended itself with an exit code that is not 0.
+   * The copy has the worker's stack trace. Joining again throws again.
+   *
+   * ```zena
+   * try {
+   *   await worker.join();
+   * } catch (e) {
+   *   console.error(`the worker failed: ${e.message}`);
+   * }
+   * ```
+   */
+  async join(): Future<void> {
+    joined(await this.#host.wait());
   }
 }
 
@@ -1074,8 +1185,8 @@ export function spawn<scoped In extends Sendable, scoped Out extends Sendable>(
  * entry's types.
  *
  * An error the function throws ends the worker as
- * `WorkerOutcome.Trapped`. A trap does not carry an error's message, so
- * the message is written to standard error first.
+ * `WorkerOutcome.Threw`: the worker tells the host the error and
+ * returns.
  */
 async function runWorkerEntry(): Future<void> {
   if (let (true, started) = hostConnection()) {
@@ -1089,12 +1200,31 @@ async function runWorkerEntry(): Future<void> {
         await run(numberOfBytes(message), new ByteReceiver(input), new ByteSender(output));
       }
     } catch (e) {
-      console.error(`worker: ${e.message}`);
-      throw e;
+      reportThrown(e);
     };
     return;
   }
   throw new Error('zena-worker was called in an instance that is not a worker');
+}
+
+/**
+ * Tells the host that this worker's entry threw `error`: the error as a
+ * message, which `join()` in the parent makes a copy from, and as text,
+ * which the host prints when nobody waits for the worker. An error that
+ * cannot be written as a message is reported as its text alone.
+ */
+function reportThrown(error: Error): void {
+  let stack = error.getStackTrace();
+  let text = if (stack == null) error.message else `${error.message}\n${stack}`;
+  using writer = new MessageWriter();
+  var bytes = noStartMessage();
+  try {
+    encode<Error>(writer, error);
+    bytes = writer.toBytes();
+  } catch (e) {
+    // The text is all the parent gets.
+  }
+  hostFail(bytes, text);
 }
 
 /**

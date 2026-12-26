@@ -5,6 +5,7 @@
 import {Future} from 'zena:async';
 import {exit, getArguments} from 'zena:cli';
 import {Own, fixed} from 'zena:core';
+import {Duration, sleep} from 'zena:time';
 import {
   ByteReceiver,
   ByteSender,
@@ -40,6 +41,9 @@ function outcomeName(outcome: WorkerOutcome) {
   if (outcome == WorkerOutcome.Exited) {
     return 'exited';
   }
+  if (outcome == WorkerOutcome.Threw) {
+    return 'threw';
+  }
   if (outcome == WorkerOutcome.Trapped) {
     return 'trapped';
   }
@@ -66,6 +70,16 @@ async function reportMarker(input: Own<ByteReceiver>, output: Own<ByteSender>): 
 /** Throws before it reads anything. */
 async function fails(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
   throw new Error('the worker failed on purpose');
+}
+
+/** Throws once its input has closed. */
+async function failsAtEndOfInput(
+  input: Own<ByteReceiver>,
+  output: Own<ByteSender>
+): Future<void> {
+  while (let (true, message) = await input.receive()) {
+  }
+  throw new Error('the worker failed after its parent dropped it');
 }
 
 /** Ends itself with a status. */
@@ -130,6 +144,47 @@ async function runEndings(): Future<i32> {
   return 0;
 }
 
+/**
+ * Long enough for a worker whose entry has thrown to end. Its output
+ * closes when the entry throws, which is a moment before the host has
+ * the worker's answer, and only `wait` says when it has.
+ */
+let settleTime = Duration { milliseconds: 250 };
+
+/**
+ * Three workers that fail. The program joins the first, and drops the
+ * other two without waiting for them: one that has ended, and one that
+ * fails after it was dropped.
+ */
+async function runUnseen(): Future<i32> {
+  let joined = spawnWorker(fails);
+  try {
+    await joined.join();
+  } catch (e) {
+    console.log(`joined: ${e.message}`);
+  }
+  await dropsEndedWorker();
+  dropsRunningWorker();
+  console.log('dropped');
+  // The host writes the second failure when that worker has ended, and
+  // a program has no way to wait for a worker it dropped.
+  await sleep(settleTime);
+  return 0;
+}
+
+async function dropsEndedWorker(): Future<void> {
+  let dropped = spawnWorker(fails);
+  if (let (true, reply) = await dropped.receive()) {
+    console.log('a message from a worker that failed');
+  }
+  await sleep(settleTime);
+}
+
+function dropsRunningWorker(): void {
+  // Dropping the worker closes its input, which is what makes it fail.
+  let dropped = spawnWorker(failsAtEndOfInput);
+}
+
 async function runPrints(): Future<i32> {
   let finished = await spawnWorker(prints).wait();
   console.log(outcomeName(finished.outcome));
@@ -192,6 +247,9 @@ export async function main(): Future<i32> {
   }
   if (which == 'endings') {
     return await runEndings();
+  }
+  if (which == 'unseen') {
+    return await runUnseen();
   }
   if (which == 'prints') {
     return await runPrints();

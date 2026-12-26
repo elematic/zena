@@ -417,6 +417,9 @@ interface workers {
     returned,
     /// It ended itself with `exit(code)`.
     exited,
+    /// Its entry threw an error and the worker reported it with `fail`.
+    /// `error` and `message` are what the worker passed.
+    threw,
     /// It trapped. `message` has the trap and its backtrace.
     trapped,
     /// It did not start: the program does not export `zena-worker`, or
@@ -429,10 +432,18 @@ interface workers {
     /// The code of `exited`; 0 otherwise.
     exit-code: s32,
     message: string,
+    /// The bytes of `threw`; empty otherwise.
+    error: list<u8>,
   }
 
   /// A worker: another instance of the calling program, on a thread of
   /// its own. Dropping the handle does not stop the worker.
+  ///
+  /// A worker that ended as `threw`, `trapped` or `failed` has a
+  /// failure, which the program sees when `wait` gives it. The host
+  /// writes a failure that the program has not seen when the handle is
+  /// gone to the program's standard error, as a line of text: when the
+  /// handle is dropped, or when the worker ends after that.
   resource worker {
     /// Starts a worker and calls its export `zena-worker`, an async
     /// function with no parameters and no result, which a program that
@@ -451,6 +462,14 @@ interface workers {
   /// passed to `start`. None in a program that is not a worker, and
   /// after the first call.
   connection: func() -> option<tuple<u32, list<u8>, receiver, sender>>;
+
+  /// In a worker: says that the worker's entry threw. When the worker's
+  /// export then returns, the worker ends as `threw` and not as
+  /// `returned`, and `wait` gives its parent `error` and `message`.
+  /// `error` is bytes that the program chose, which the host passes on
+  /// and does not read, and `message` is the error as text. Does
+  /// nothing in a program that is not a worker.
+  fail: func(error: list<u8>, message: string);
 }
 
 world command {
