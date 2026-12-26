@@ -26,8 +26,10 @@
  * until the channel closes returns when the parent closes the input.
  * `worker.stop()` asks a worker to stop, and so does dropping the
  * worker: the entry is cancelled at its next `await`, as a member of a
- * `TaskGroup` is when the group is cancelled. Nothing stops a worker
- * that does not await.
+ * `TaskGroup` is when the group is cancelled. An entry in a long loop
+ * that does not await calls `checkCancellation()` of `zena:async` in
+ * the loop, and is cancelled there. Nothing stops a worker that does
+ * neither.
  *
  * `await worker.join()` waits for the worker to end, and throws if it
  * failed. When the worker's entry threw an error, `join()` throws a
@@ -123,6 +125,7 @@ import {
   Completer,
   Future,
   TaskGroup,
+  pollAtCancellationCheck,
 } from 'zena:async';
 import {
   Disposable,
@@ -150,6 +153,7 @@ import {
   cancelled as hostCancelled,
   connection as hostConnection,
   fail as hostFail,
+  stopRequested as hostStopRequested,
   stopped as hostStopped,
 } from 'zena:host/workers';
 import {
@@ -926,7 +930,8 @@ export resource class WorkerHandle {
    * Asks the worker to stop: its entry is cancelled, as a member of a
    * `TaskGroup` is by `cancel()`. The entry unwinds at its next
    * `await`, its `try … cancel { }` blocks run, and the worker ends as
-   * `WorkerOutcome.Stopped`. A worker that does not await runs on.
+   * `WorkerOutcome.Stopped`. A worker that neither awaits nor calls
+   * `checkCancellation()` runs on.
    * `stop()` does not wait: `join()` does. Stopping a worker that has
    * ended, or stopping twice, does nothing.
    *
@@ -1304,6 +1309,16 @@ class Ending {
 async function runWorkerEntry(): Future<void> {
   let entry = new TaskGroup();
   let ending = new Ending();
+  // The task below hears of a request to stop only when the entry
+  // awaits. An entry that computes without awaiting hears of it where
+  // it calls `checkCancellation()`, which asks the host through this.
+  // It is set before the entry starts, since `spawn` runs the entry
+  // to its first `await`.
+  pollAtCancellationCheck(() => {
+    if (hostStopRequested()) {
+      entry.cancel();
+    }
+  });
   entry.spawn(() => runEntry(ending));
   // In a group of its own, so that it can be cancelled when the entry
   // has ended, which ends its call to the host.

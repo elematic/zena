@@ -86,13 +86,14 @@ Built, with the document that describes each:
   A worker that failed and is dropped before the program learned of the
   failure has it written to standard error. `worker.stop()`, dropping
   a worker, and cancelling the task group it was started in each cancel
-  the worker's entry at its next `await`
+  the worker's entry at its next `await` or `checkCancellation()`
   ([What is built of stage 3](#what-is-built-of-stage-3)).
 
 Not built: the last part of stage 2, an encoder that a class writes for
 itself, which waits for a program that needs one
 ([What a copy skips](#what-a-copy-skips)); the rest of stage 3, which is
-ending a worker that never awaits; stages 4 to
+ending by force a worker that neither awaits nor calls
+`checkCancellation()`; stages 4 to
 8 under [Design](#design); and starting a worker on a JavaScript host. The choices that are still open are listed under
 [Decisions](#decisions), each with a recommendation.
 
@@ -2244,8 +2245,12 @@ request from the parent cancels that group. The entry function then
 unwinds as any cancelled task does, and its `try … cancel { }` blocks
 run.
 
-Cancellation is delivered at an `await`. A worker in a loop that never
-awaits does not notice. For a worker that was spawned with the option
+Cancellation is delivered at an `await`, and at a call of
+`checkCancellation()`, which a long loop calls so that it can be
+cancelled. A worker in a loop that does neither does not notice. Zena
+cancels nothing at any other place, in a worker or outside one. What is
+left for such a worker is to end it by force, without running any of
+its code. For a worker that was spawned with the option
 `interruptible`, the host waits a short time after the request to stop
 and then ends the worker by force: the worker stops wherever it is, and
 the host discards the instance. Nothing is left half-done in memory
@@ -2272,7 +2277,11 @@ next loop iteration or call. It needs machine code that checks a
 counter in every loop, which is slower. `zena` compiles a program that
 way today only for a run with a time limit. So the first interruptible
 worker makes the host compile the program a second time, and
-interruptible workers run that slower code. A pool takes the option
+interruptible workers run that slower code. The 14 Are We Fast Yet
+benchmarks take 12.5% longer with the checks (the geometric mean; from
+nothing for Mandelbrot and Sieve to 41% for List), measured with
+[run-with-limit.zena](../../benchmarks/are-we-fast-yet/compare/run-with-limit.zena).
+A pool takes the option
 too, for all of its workers. Whether the option exists, and whether it
 is on by default, is [decision 6](#decisions).
 
@@ -2280,10 +2289,10 @@ is on by default, is [decision 6](#decisions).
 
 `join()` is built: it waits for a worker to end, and if the worker
 failed it throws the failure in the parent. Stopping a worker at its
-next `await` is built too: `worker.stop()` asks for it, and so do
-dropping the worker and cancelling the task group it was started in.
-One part is not built: nothing ends a worker that never awaits, which
-is [decision 6](#decisions).
+next `await` or `checkCancellation()` is built too: `worker.stop()`
+asks for it, and so do dropping the worker and cancelling the task
+group it was started in. One part is not built: nothing ends a worker
+that does neither, which is [decision 6](#decisions).
 
 ```zena
 let worker = spawn(parseFiles);
@@ -2416,11 +2425,73 @@ The parts, from the parent to the entry function:
    function of the host, `cancelled`, and the host gives the parent the
    outcome `Stopped`.
 
-The host does nothing to the worker's thread. A worker that is asked to
-stop and never awaits runs on, and so does one that waits inside a
-`shielded` block. Such a worker runs until `main` returns. The process
-ends there without waiting for workers, so a worker that is still
-unwinding then does not finish its `cancel` blocks.
+**A loop that does not await.** The second task of step 3 runs only
+when the entry function awaits, so a loop that never awaits would never
+hear of the request. The author of such a loop puts a call of
+`checkCancellation()`, from `zena:async`, in it. That is what the author
+of a long loop does in any Zena program that can be cancelled:
+
+```zena
+async function solve(formulas: Own<Receiver<Formula>>, answers: Own<Sender<Answer>>): Future<void> {
+  for await (let formula in formulas) {
+    let solver = new Solver(formula);
+    while (!solver.isDone) {
+      solver.step();
+      checkCancellation(); // the worker stops here when asked to
+    }
+    await answers.send(solver.answer);
+  }
+}
+```
+
+In an instance that is not a worker, `checkCancellation()` tests
+whether the task group it was called in has been cancelled, and if so
+it unwinds its caller as a cancelled `await` does. In a worker one
+thing happens before that test. `zena:async` has a function
+`pollAtCancellationCheck(poll)`, which keeps the function `poll` it is
+given, and every `checkCancellation()` after that calls `poll` first.
+`runWorkerEntry` of `zena:worker` registers a `poll` that way before it
+starts the entry function. Its `poll` calls `stop-requested`, a
+function of the host that answers whether the parent has asked this
+worker to stop. If the answer is yes, `poll` cancels the entry
+function's `TaskGroup` of step 3. The test that follows in
+`checkCancellation()` then finds that group cancelled, and
+`checkCancellation()` unwinds the loop.
+
+Only `checkCancellation()` calls `poll`. A loop that has no `await` and
+no `checkCancellation()` is therefore not stopped by either of these:
+
+- `currentScope().isCancelled` is true once the entry function's
+  `TaskGroup` has been cancelled. Reading it does not call `poll`, so
+  in such a loop it stays false after a request to stop.
+- In an async function, the compiler puts a test for cancellation
+  before the call of a `tail return`. That test is a call of
+  `$tailCheckpoint`, a function of `zena:async` that does not call
+  `poll` either. An async function that loops by `tail return` without
+  ever awaiting needs a `checkCancellation()` like any other loop.
+
+A `checkCancellation()` in a worker takes about 40 times as long as one
+in an instance that is not a worker: about 80 ns against 2 ns on the
+machine of
+[What a worker and a message cost](#what-a-worker-and-a-message-cost),
+of which 66 ns is the call of `stop-requested`
+([checkpoint.zena](../../examples/workers/checkpoint.zena)). A loop
+whose rounds are shorter than a microsecond should call it once in many
+rounds. `zena:worker` could count the calls itself and call
+`stop-requested` at every 64th, for example. It does not, because a
+loop that calls `checkCancellation()` once a second would then take up
+to a minute to stop, and the author of that loop did not choose that
+delay.
+
+When a worker is asked to stop, the host records the request and does
+nothing to the worker's thread. A worker that is asked to stop and
+neither awaits nor calls `checkCancellation()` runs on, and so does one
+that waits inside a `shielded` block. Unless it ends by itself, such a
+worker runs until the program's `main` returns, and a `main` that
+awaits the worker's `join()` does not return. The process ends when
+`main` returns, without waiting for workers. A worker that is still
+unwinding at that moment is cut off: its `cancel` and `finally` blocks
+do not finish.
 
 Stopping is cancellation, and cancellation has a bug that is not fixed
 (#1996). When a function throws an error while it is being cancelled,
@@ -3141,9 +3212,10 @@ stage it needs.
    type `Sendable`; an `Error` in a message.
    Left: an encoder that a class writes for itself
    ([decision 12](#decisions)), when a program needs one.
-3. `join()`, errors across, `stop()`, stop on drop and stop with the
-   spawner's task group: done. Left: interruption of a worker that does
-   not await ([decision 6](#decisions)).
+3. `join()`, errors across, `stop()`, stop on drop, stop with the
+   spawner's task group, and a stop that arrives at a
+   `checkCancellation()`: done. Left: ending by force a worker that
+   neither awaits nor checks ([decision 6](#decisions)).
 4. `WorkerPool`, `run` and `map` for top-level functions; then closures.
 5. `Remote` interfaces: the handle and dispatcher classes.
 6. The `zena-js` runtime.
@@ -3178,7 +3250,7 @@ of row 16 is built with stage 5.
 | 3   | Whether a message keeps object identity              | **Yes, for every class instance, with a per-class opt-out if it measures slow.** Needed for a symbol that points at a node. / Trees only: simpler and faster, and a cycle is an error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | 4   | What the compiler rejects in a closure that crosses  | **A captured `var` and a write through a captured value; module variables are allowed.** / Also any use of a module variable: rules out per-worker caches. / Only non-Sendable captures: lost writes compile.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | 5   | Which interfaces get handles                         | **Interfaces that extend `Remote`.** The declaration says the object stays where it is. / Any interface whose methods all return futures: less to write, and whether a value is copied or referenced follows from a rule the reader has to know.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| 6   | Ending a worker that never awaits                    | **An option at spawn and on a pool, off by default, and an error at spawn on a host that cannot interrupt.** On wasmtime, code that can be interrupted checks a counter in every loop, which slows it, and the program is compiled a second time with those checks. / Always on. / Never: such a worker runs until `main` returns.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| 6   | Ending a worker that neither awaits nor checks       | **An option at spawn and on a pool, off by default, and an error at spawn on a host that cannot interrupt.** The host ends such a worker by force, and none of the worker's code runs after that. On wasmtime, code that can be ended that way checks a counter in every loop, which makes it 12.5% slower on the Are We Fast Yet benchmarks, and the program is compiled a second time with those checks. / Every worker can be ended by force, and every worker runs the slower code. / Never: such a worker runs until `main` returns.                                                                                                                                                                                                                                                                                                                     |
 | 7   | What compiler workers exchange first                 | **A library's `.zir` bytes: a worker checks and lowers a library and sends back its open ZIR and outline.** One format for the cache and for workers, and byte messages are enough; it waits for open ZIR that is lowered before reachability. / Each worker runs today's compiler through reachability and takes a range of functions to lower and emit: possible now, shows how the per-function work scales, and is thrown away afterwards. / The parent runs reachability and sends what it decided to every worker as a frozen value: needs stages 2 and 7.                                                                                                                                                                                                                                                                                              |
 | 8   | Names                                                | **`zena:worker`, `Sendable`, `Remote`, `Frozen<T>`.** [isolated-functions.md](./isolated-functions.md) already uses `Sendable` and `Frozen<T>`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | 9   | What a channel is at the host boundary               | **A queue the host holds, with async `send` and `receive` on its ends.** Many senders, many receivers, and ends that move inside messages. / The same queue, with a receiver's messages read as a `stream<list<u8>>`: one read can take several messages; not measured yet. / A WIT stream as the channel: one writer and one reader, no buffer, and only the readable end can be passed on.                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |

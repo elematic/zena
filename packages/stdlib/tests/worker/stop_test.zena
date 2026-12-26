@@ -2,7 +2,7 @@
 // cancel the worker's entry at its next `await`.
 import { suite, test } from 'zena:test';
 import { equal, isFalse, isTrue } from 'zena:assert';
-import { Completer, TaskGroup } from 'zena:async';
+import { Completer, TaskGroup, checkCancellation } from 'zena:async';
 import { Own } from 'zena:core';
 import {
   ByteReceiver,
@@ -27,6 +27,25 @@ async function doubles(numbers: Own<Receiver<i32>>, replies: Own<Sender<i32>>): 
   try {
     for await (let number in numbers) {
       await replies.send(number * 2);
+    }
+  } cancel {
+    shielded {
+      await replies.send(goodbye);
+    }
+  }
+}
+
+/**
+ * Says that it runs, and then loops without awaiting until it is
+ * cancelled. Its only checkpoint is `checkCancellation()`.
+ */
+async function spins(numbers: Own<Receiver<i32>>, replies: Own<Sender<i32>>): Future<void> {
+  await replies.send(1);
+  try {
+    var rounds = 0;
+    while (true) {
+      rounds += 1;
+      checkCancellation();
     }
   } cancel {
     shielded {
@@ -120,6 +139,23 @@ export let tests = suite('worker stop', () => {
       isTrue(false, 'no echo');
     }
     worker.stop();
+    await worker.join();
+    equal((await worker.wait()).outcome, WorkerOutcome.Stopped);
+  });
+
+  test('stop reaches a worker that never awaits, at its checkCancellation()', async () => {
+    let worker = spawn(spins);
+    if (let (true, reply) = await worker.receive()) {
+      equal(reply, 1);
+    } else {
+      isTrue(false, 'the worker did not start');
+    }
+    worker.stop();
+    if (let (true, reply) = await worker.receive()) {
+      equal(reply, goodbye);
+    } else {
+      isTrue(false, 'the cancel block sent nothing');
+    }
     await worker.join();
     equal((await worker.wait()).outcome, WorkerOutcome.Stopped);
   });
