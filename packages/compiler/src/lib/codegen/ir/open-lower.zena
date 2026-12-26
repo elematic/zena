@@ -121,7 +121,13 @@ import {
 export final class OpenLowerResult {
   body: OpenBody | null;
   reason: String;
-  new(this.body, this.reason);
+  /**
+   * True when `forFlowOnly` skipped lowering a refinement fact or substituted
+   * a placeholder for an unchecked cross-module default argument, making the
+   * resulting body unsuitable for caching into codegen.
+   */
+  usedFlowOnlyFallback: boolean;
+  new(this.body, this.reason, this.usedFlowOnlyFallback = false);
 }
 
 /** Internal bail for constructs not yet covered by Open ZIR lowering. */
@@ -208,7 +214,7 @@ export function lowerFunctionToOpenIrResult(
       funcExpr.isAsync,
     );
     lowerer.forFlowOnly = forFlowOnly;
-    return new OpenLowerResult(lowerer.lower(), '');
+    return new OpenLowerResult(lowerer.lower(), '', lowerer.usedFlowOnlyFallback);
   } catch (e) {
     if (e is OpenLowerUnsupported) {
       return new OpenLowerResult(null, e.reason);
@@ -295,7 +301,7 @@ export function lowerClosureToOpenIrResult(
       funcExpr.isAsync,
     );
     lowerer.forFlowOnly = forFlowOnly;
-    return new OpenLowerResult(lowerer.lower(), '');
+    return new OpenLowerResult(lowerer.lower(), '', lowerer.usedFlowOnlyFallback);
   } catch (e) {
     if (e is OpenLowerUnsupported) {
       return new OpenLowerResult(null, e.reason);
@@ -707,7 +713,7 @@ export function lowerMethodToOpenIrResult(
       md.isAsync,
     );
     lowerer.forFlowOnly = forFlowOnly;
-    return new OpenLowerResult(lowerer.lower(), '');
+    return new OpenLowerResult(lowerer.lower(), '', lowerer.usedFlowOnlyFallback);
   } catch (e) {
     if (e is OpenLowerUnsupported) {
       return new OpenLowerResult(null, e.reason);
@@ -796,7 +802,7 @@ export function lowerConstructorToOpenIrResult(
       ctorPhase,
     );
     lowerer.forFlowOnly = forFlowOnly;
-    return new OpenLowerResult(lowerer.lower(), '');
+    return new OpenLowerResult(lowerer.lower(), '', lowerer.usedFlowOnlyFallback);
   } catch (e) {
     if (e is OpenLowerUnsupported) {
       return new OpenLowerResult(null, e.reason);
@@ -1795,6 +1801,7 @@ final class OpenFunctionLowerer {
   var thisVal: i32 = -1;
   var receiverSym: Symbol | null = null;
   var forFlowOnly: boolean = false;
+  var usedFlowOnlyFallback: boolean = false;
   var ctorFactoryThis: i32 = -1;
   var ctorLevelFields: HashMap<String, i32> | null = null;
   var inRefinementFact: boolean = false;
@@ -3510,7 +3517,13 @@ final class OpenFunctionLowerer {
   }
 
   #lowerRefinementFact(subject: Parameter | Expression | null, clauses: GrowableArray<ContractClause>, value: i32): void {
-    if (this.forFlowOnly || this.inRefinementFact || !this.reachable) { return; }
+    if (this.inRefinementFact || !this.reachable) { return; }
+    if (this.forFlowOnly) {
+      if (clauses.length > 0) {
+        this.usedFlowOnlyFallback = true;
+      }
+      return;
+    }
     this.inRefinementFact = true;
     for (let clause in clauses) {
       if (!this.reachable) { break; }
@@ -7625,6 +7638,7 @@ final class OpenFunctionLowerer {
       } else if (this.forFlowOnly && this.model.getNodeType(argExprs[i] as Node) == null) {
         // Cross-module spliced default argument checked in another module
         // before `ModelIndex` is built: it cannot read or move caller locals.
+        this.usedFlowOnlyFallback = true;
         v = this.#recordValType(this.b.refNull(this.#openTypeOf(pt)), pt);
       } else {
         let savedThis = this.thisVal;

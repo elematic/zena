@@ -1,0 +1,169 @@
+/**
+ * Per-module Open ZIR cache shared across check time, reachability, and
+ * codegen (docs/design/open-zir.md).
+ *
+ * Strictly free of `wasm.zena` and `wasm-module.zena` imports so the type
+ * checker, reachability analysis, and codegen all share the same cache and
+ * declaration key conventions.
+ */
+import { HashMap } from 'zena:collections';
+import { i32ToString } from 'zena:core';
+import { OpenZirStore, SemanticModel } from '../../semantic-model.zena';
+import { ClassType } from '../../types.zena';
+import { getClassKey } from '../codegen-utils.zena';
+import { OpenBody } from './open-ir.zena';
+import { OpenBodySummary } from './open-summary.zena';
+
+/**
+ * Per-module cache of pre-reachability `OpenBody`s and their `OpenBodySummary`s.
+ * Attached lazily to `SemanticModel.openZirCache` so a body lowered once (at
+ * check time or in reachability) is reused across reachability, codegen, and
+ * subsequent compiles sharing the same checked `SemanticModel`.
+ */
+export final class OpenZirCache implements OpenZirStore {
+  bodies = new HashMap<String, OpenBody>();
+  summaries = new HashMap<String, OpenBodySummary>();
+
+  /**
+   * Returns the cached `OpenBody` for `key`, or null on a miss or when
+   * `needSources` is true and the cached entry lacks full source metadata.
+   */
+  getBody(key: String, needSources: boolean): OpenBody | null {
+    if (let (true, cached) = this.bodies.get(key)) {
+      if (!needSources || cached.hasFullSources) {
+        return cached;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Stores `body` under `key`. Never downgrades an existing entry with full
+   * source metadata (`hasFullSources == true`) to one without.
+   */
+  putBody(key: String, body: OpenBody): void {
+    if (let (true, existing) = this.bodies.get(key)) {
+      if (existing.hasFullSources && !body.hasFullSources) {
+        return;
+      }
+    }
+    this.bodies[key] = body;
+  }
+
+  getSummary(summaryKey: String): OpenBodySummary | null {
+    if (let (true, cached) = this.summaries.get(summaryKey)) {
+      return cached;
+    }
+    return null;
+  }
+
+  putSummary(summaryKey: String, summary: OpenBodySummary): void {
+    this.summaries[summaryKey] = summary;
+  }
+
+  clearBodies(): void {
+    this.bodies.clear();
+  }
+
+  clearSummaries(): void {
+    this.summaries.clear();
+  }
+
+  clear(): void {
+    this.bodies.clear();
+    this.summaries.clear();
+  }
+}
+
+/** Returns (lazily attaching) the `OpenZirCache` owned by `model`. */
+export function openCacheOf(model: SemanticModel): OpenZirCache {
+  let existing = model.openZirCache;
+  if (existing is OpenZirCache) {
+    return existing;
+  }
+  let created = new OpenZirCache();
+  model.openZirCache = created;
+  return created;
+}
+
+/**
+ * Whether an Open ZIR entry for `(openCt, openDecl)` belongs solely to
+ * `model`'s own checked module and is safe to persist in `model.openZirCache`
+ * across compiles. Cross-module mixin/decorator specializations stay in the
+ * per-compile `WasmModule` cache so user classes never leak into stdlib models.
+ */
+export function isModelLocalOpenKey(
+  model: SemanticModel,
+  openCt: ClassType | null,
+  openDecl: ClassType | null,
+): boolean {
+  if (openDecl != null) {
+    return false;
+  }
+  if (openCt == null) {
+    return true;
+  }
+  return !openCt.isMixinIntermediate &&
+      model.sourcePath != '' &&
+      openCt.sourcePath == model.sourcePath;
+}
+
+export function openFnKey(nodeId: i32): String {
+  return 'fn:' + i32ToString(nodeId);
+}
+
+export function openClosureKey(
+  nodeId: i32,
+  openLex: ClassType | null,
+  openDecl: ClassType | null = null,
+): String {
+  let declSuffix = if (openDecl != null) `:${getClassKey(openDecl) as String}` else '';
+  return if (openLex != null) {
+    `cl:${i32ToString(nodeId)}:${getClassKey(openLex) as String}${declSuffix}`
+  } else {
+    `cl:${i32ToString(nodeId)}${declSuffix}`
+  };
+}
+
+export function openInterfaceCtorKey(nodeId: i32): String {
+  return 'ic:' + i32ToString(nodeId);
+}
+
+export function openCtorKey(nodeId: i32, ctorPhase: i32, openCt: ClassType): String {
+  return `c:${i32ToString(nodeId)}:${i32ToString(ctorPhase)}:${getClassKey(openCt) as String}`;
+}
+
+export function openMethodKey(
+  nodeId: i32,
+  openCt: ClassType,
+  openDecl: ClassType | null = null,
+): String {
+  let declSuffix = if (openDecl != null) `:${getClassKey(openDecl) as String}` else '';
+  return `m:${i32ToString(nodeId)}:${getClassKey(openCt) as String}${declSuffix}`;
+}
+
+export function openAccessorKey(
+  nodeId: i32,
+  isStatic: boolean,
+  openCt: ClassType,
+  openDecl: ClassType | null = null,
+): String {
+  let declSuffix = if (openDecl != null) `:${getClassKey(openDecl) as String}` else '';
+  return `a:${i32ToString(nodeId)}${if (isStatic) ':s' else ':i'}:${getClassKey(openCt) as String}${declSuffix}`;
+}
+
+export function openModuleAccessorKey(nodeId: i32, isSetter: boolean): String {
+  return `ma:${i32ToString(nodeId)}${if (isSetter) ':s' else ':g'}`;
+}
+
+export function openClauseOnlyKey(nodeId: i32): String {
+  return 'co:' + i32ToString(nodeId);
+}
+
+export function openSummaryKey(
+  bodyKey: String,
+  allClauses: boolean,
+  dbgClauses: boolean,
+): String {
+  return bodyKey + (if (allClauses) ':all' else if (dbgClauses) ':dbg' else ':run');
+}

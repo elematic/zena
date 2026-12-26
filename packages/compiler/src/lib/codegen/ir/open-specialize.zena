@@ -94,7 +94,10 @@ import { collectImmutableInvariants, ownMutableInvariants } from './invariant-an
 import { lowerIntrinsic } from './intrinsics.zena';
 import { MultiValues, isTupleTag, tupleTagTest, unboxTuples } from './lowering.zena';
 import {
-  lowerClosureToOpenIrResult, lowerExprToOpenIr, lowerFunctionToOpenIrResult,
+  isModelLocalOpenKey, openCacheOf, openClosureKey, openFnKey, openMethodKey,
+} from './open-cache.zena';
+import {
+  OpenLowerResult, lowerClosureToOpenIrResult, lowerExprToOpenIr, lowerFunctionToOpenIrResult,
   lowerInvariantClauseToOpenIr, lowerMethodToOpenIrResult,
   lowerRefinementClausesToOpenIr,
 } from './open-lower.zena';
@@ -176,6 +179,40 @@ export final class OpenPresplitContext {
   );
 }
 
+function getOrBuildPresplitOpenBody(
+  wasm: WasmModule,
+  model: SemanticModel,
+  modelLocal: boolean,
+  key: String,
+  needSources: boolean,
+  label: String,
+  build: () => OpenLowerResult,
+): OpenBody {
+  let modelCache = if (modelLocal) openCacheOf(model) else null;
+  if (modelCache != null) {
+    let cached = modelCache.getBody(key, needSources);
+    if (cached != null) {
+      return cached;
+    }
+  } else if (let (true, cached) = wasm.openBodyCache.get(key)) {
+    if (cached != null && (!needSources || cached.hasFullSources)) {
+      return cached;
+    }
+  }
+  let res = build();
+  let built = res.body;
+  if (built != null) {
+    verifyOpenIr(built);
+    if (modelCache != null) {
+      modelCache.putBody(key, built);
+    } else {
+      wasm.openBodyCache[key] = built;
+    }
+    return built;
+  }
+  throw new ZirUnsupported(`open-lower presplit ${label}: ${res.reason}`);
+}
+
 /**
  * Attempts to lower a presplit `gen` or `async` source function/method/closure
  * via Open ZIR and specialize it for the state-machine splitter.
@@ -192,6 +229,7 @@ export function tryOpenLowerPresplit(
   let node = func.node;
   let allowDeclaring = func.declaringType == null || func.declaringType === func.classType ||
       (func.declaringType as ClassType).isMixinIntermediate;
+  let needSources = wasm.loweredBodySink != null || wasm.lowersEveryClause || wasm.keepSourcesAfterSink;
   var openBody: OpenBody | null = null;
   if (func.isClosure) {
     if (node is FunctionExpression && func.contextStruct != null && allowDeclaring) {
@@ -204,48 +242,26 @@ export function tryOpenLowerPresplit(
       } else {
         null
       };
-      let declSuffix = if (openDecl != null) `:${getClassKey(openDecl) as String}` else '';
-      let key = if (openLex != null) {
-        `cl:${i32ToString(node.id as i32)}:${getClassKey(openLex) as String}${declSuffix}`
-      } else {
-        `cl:${i32ToString(node.id as i32)}${declSuffix}`
-      };
-      let cachedOpt = wasm.openBodyCache.get(key) ?? null;
-      if (cachedOpt != null) {
-        openBody = cachedOpt;
-      } else {
-        let res = lowerClosureToOpenIrResult(
-          node, openLex, func.name ?? '<closure>', func.model.sourcePath, func.model, true, openDecl,
-        );
-        let built = res.body;
-        if (built != null) {
-          verifyOpenIr(built);
-        } else {
-          throw new ZirUnsupported(`open-lower presplit closure ${func.name ?? '<closure>'}: ${res.reason}`);
-        }
-        wasm.openBodyCache[key] = built;
-        openBody = built;
-      }
+      let key = openClosureKey(node.id as i32, openLex, openDecl);
+      let modelLocal = isModelLocalOpenKey(func.model, openLex, openDecl);
+      openBody = getOrBuildPresplitOpenBody(
+        wasm, func.model, modelLocal, key, needSources,
+        `closure ${func.name ?? '<closure>'}`,
+        () => lowerClosureToOpenIrResult(
+          node, openLex, func.name ?? '<closure>', func.model.sourcePath, func.model, needSources, openDecl,
+        ),
+      );
     }
   } else if (node is FunctionExpression && !func.isStatic && func.classType == null && func.structType == null &&
       func.contextStruct == null && !func.capturesThis) {
-    let key = 'fn:' + i32ToString(node.id as i32);
-    let cachedOpt = wasm.openBodyCache.get(key) ?? null;
-    if (cachedOpt != null) {
-      openBody = cachedOpt;
-    } else {
-      let res = lowerFunctionToOpenIrResult(
-        node, func.name ?? '<anon>', func.model.sourcePath, func.model, true,
-      );
-      let built = res.body;
-      if (built != null) {
-        verifyOpenIr(built);
-      } else {
-        throw new ZirUnsupported(`open-lower presplit fn ${func.name ?? '<anon>'}: ${res.reason}`);
-      }
-      wasm.openBodyCache[key] = built;
-      openBody = built;
-    }
+    let key = openFnKey(node.id as i32);
+    openBody = getOrBuildPresplitOpenBody(
+      wasm, func.model, true, key, needSources,
+      `fn ${func.name ?? '<anon>'}`,
+      () => lowerFunctionToOpenIrResult(
+        node, func.name ?? '<anon>', func.model.sourcePath, func.model, needSources,
+      ),
+    );
   } else if (node is MethodDefinition && func.classType != null && allowDeclaring &&
       func.contextStruct == null && !func.capturesThis) {
     var openCt = func.classType as ClassType;
@@ -257,24 +273,15 @@ export function tryOpenLowerPresplit(
     } else {
       null
     };
-    let declSuffix = if (openDecl != null) `:${getClassKey(openDecl) as String}` else '';
-    let key = `m:${i32ToString(node.id as i32)}:${getClassKey(openCt) as String}${declSuffix}`;
-    let cachedOpt = wasm.openBodyCache.get(key) ?? null;
-    if (cachedOpt != null) {
-      openBody = cachedOpt;
-    } else {
-      let res = lowerMethodToOpenIrResult(
-        node, openCt, func.name ?? '<method>', func.model.sourcePath, func.model, true, openDecl,
-      );
-      let built = res.body;
-      if (built != null) {
-        verifyOpenIr(built);
-      } else {
-        throw new ZirUnsupported(`open-lower presplit method ${func.name ?? '<method>'}: ${res.reason}`);
-      }
-      wasm.openBodyCache[key] = built;
-      openBody = built;
-    }
+    let key = openMethodKey(node.id as i32, openCt, openDecl);
+    let modelLocal = isModelLocalOpenKey(func.model, openCt, openDecl);
+    openBody = getOrBuildPresplitOpenBody(
+      wasm, func.model, modelLocal, key, needSources,
+      `method ${func.name ?? '<method>'}`,
+      () => lowerMethodToOpenIrResult(
+        node, openCt, func.name ?? '<method>', func.model.sourcePath, func.model, needSources, openDecl,
+      ),
+    );
   }
   if (openBody == null) {
     return null;

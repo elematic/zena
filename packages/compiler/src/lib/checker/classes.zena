@@ -9,6 +9,11 @@ import {
   BooleanType, ClassInvariantInfo, ClassType, ConditionalConformance, ConditionalConstraintInfo, DecoratedField, ErrorType, FieldInfo, FunctionDeclInfo, FunctionType, I32Type, InterfaceType, MemberInfo, MethodInfo, MixinType, OwnershipHandle, ReceiverKind, Type, TypeParameterType, VoidType, instantiateClassType, isNullableType, isScopedType, mentionsTypeParams, ownershipHandleInner, ownershipHandleOf, requiredParameterCount, scopedFieldNames, scopedInner, scopedTypeParamsOf, soleNonNullMember, typeCarriesOwner, typeToString
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
+import { ownMutableInvariants } from '../codegen/ir/invariant-analysis.zena';
+import {
+  isModelLocalOpenKey, openCacheOf, openCtorKey, openMethodKey,
+} from '../codegen/ir/open-cache.zena';
+import { verifyOpenIr } from '../codegen/ir/open-ir.zena';
 import {
   lowerConstructorToOpenIrResult, lowerMethodToOpenIrResult,
 } from '../codegen/ir/open-lower.zena';
@@ -4244,6 +4249,20 @@ export function checkMethodBody(
       }
       if (checkSuspend) {
         ctx.reportOpenBorrowSuspension(openRes.body);
+      }
+      if (!openRes.usedFlowOnlyFallback && !ctx.diagnostics.hasErrors() &&
+          isModelLocalOpenKey(ctx.model, openCt, null) &&
+          ownMutableInvariants(openCt).length == 0 &&
+          (ctx.model.index != null ||
+            (ctx.model.inheritedContractsOf(md as Node) == null &&
+              (!isCtor || openCt.superType == null)))) {
+        let key = if (isCtor) {
+          openCtorKey(md.id as i32, 0, openCt)
+        } else {
+          openMethodKey(md.id as i32, openCt, null)
+        };
+        verifyOpenIr(openRes.body);
+        openCacheOf(ctx.model).putBody(key, openRes.body);
       }
     }
   }

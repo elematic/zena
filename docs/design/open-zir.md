@@ -1,6 +1,6 @@
 # Open ZIR and the Two-Phase Lowering Pipeline
 
-Status: **Implemented through pre-reachability Open ZIR lowering, specialization, RTA summaries, and borrow/move flow checks; legacy AST lowerer removed.** Direct Open ZIR verification, unified check-time caching, and `.zir` disk caching remain follow-up work. This document specifies how
+Status: **Implemented through pre-reachability Open ZIR lowering, specialization, RTA summaries, borrow/move flow checks, and unified per-`SemanticModel` check-time caching; legacy AST lowerer removed.** Direct Open ZIR verification and `.zir` disk caching remain follow-up work. This document specifies how
 Zena moves from reachability-first concrete ZIR lowering to pre-reachability
 **open ZIR** lowering and whole-program **concretization**, as outlined in
 [checks-and-proofs.md](./checks-and-proofs.md#compiler-pipeline-overview) and
@@ -285,7 +285,8 @@ direct concrete lowering:
 
 Status: **Partially implemented.** Open-ZIR borrow-across-suspension and
 use-after-move flow checks (`open-flow.zena`), Open-ZIR RTA dependency
-summaries (`open-summary.zena`), and the binary `.zir` codec (`open-codec.zena`)
+summaries (`open-summary.zena`), unified per-`SemanticModel` check-time/RTA/codegen
+caching (`open-cache.zena`), and the binary `.zir` codec (`open-codec.zena`)
 have shipped. Remaining work:
 
 1. **Drop-plan wiring on Open ZIR.** Wire `analyzeOpenDropPlan` into lowering
@@ -293,10 +294,9 @@ have shipped. Remaining work:
 2. **Pre-reachability verification and value analysis.** Run intra-package
    read/write summaries, `ValueAnalysis`, and `packages/verifier` directly on
    open ZIR without constructing a `WasmModule`.
-3. **Unified check-time cache and per-file `.zir` disk cache.** Share
-   check-time `OpenBody` instances into RTA/codegen and persist per-library
-   open ZIR artifacts keyed on `(source hash, ZIR format version, compiler
-version, dependency interface hashes)` per
+3. **Per-file `.zir` disk cache.** Persist per-library open ZIR artifacts
+   keyed on `(source hash, ZIR format version, compiler version, dependency
+interface hashes)` per
    [ir.md](./ir.md#13-zir-as-a-disk-format-for-incremental-compilation).
 
 ## Open questions
