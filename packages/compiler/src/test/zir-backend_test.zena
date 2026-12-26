@@ -2797,4 +2797,76 @@ export let tests = suite('zir backend', () => {
     isTrue(wat.contains('$g0~') && wat.contains('$g299~'),
       'lazy global getters for referenced globals were not emitted');
   });
+
+  test('folds negated integer loop comparisons and keeps float NaN semantics', async (ctx) => {
+    let result = await compileWithZirAt(dedentRaw`
+        export function intLoop(n: i32): i32 {
+          var s = 0;
+          var i = 0;
+          while (i < n) {
+            s += i;
+            i += 1;
+          }
+          return s;
+        }
+        export function floatLoop(limit: f64): i32 {
+          var c = 0;
+          var x = 0.0;
+          while (x < limit) {
+            c += 1;
+            x = x + 1.0;
+          }
+          return c;
+        }
+        `, 2);
+    let intWat = watFunction(result, '$intLoop');
+    isTrue(intWat.contains('i32.ge_s'),
+      'expected inverted i32.ge_s on int loop exit');
+    isTrue(!intWat.contains('i32.eqz'),
+      'expected no trailing i32.eqz on int loop exit');
+    let floatWat = watFunction(result, '$floatLoop');
+    isTrue(floatWat.contains('f64.lt') && floatWat.contains('i32.eqz'),
+      'float comparison must not invert across NaN');
+  });
+
+  test('threads multi-exit codeVar dispatch out of protocol for-in loops', async (ctx) => {
+    let result = await compileWithZirStdlibAt(dedentRaw`
+        import { Iterable, IterableUtils, Iterator, Step } from 'zena:core';
+        final class Counter implements Iterator<i32> {
+          var cur: i32 = 0;
+          limit: i32;
+          new(this.limit);
+          next(): Step<i32> {
+            if (this.cur >= this.limit) {
+              return (0, _, _);
+            }
+            let v = this.cur;
+            this.cur += 1;
+            return (1, v, _);
+          }
+        }
+        final class RangeIter with IterableUtils<i32> implements Iterable<i32> {
+          limit: i32;
+          new(this.limit);
+          [Iterable.iterator](): Iterator<i32> { return new Counter(this.limit); }
+        }
+        export function search(r: RangeIter, target: i32, stop: i32): i32 {
+          var last = -1;
+          for (let x in r) {
+            if (x == target) {
+              return x;
+            }
+            if (x == stop) {
+              break;
+            }
+            last = x;
+          }
+          return last;
+        }
+        `, 2);
+    let searchWat = watFunction(result, '$search');
+    // Only the two user comparisons (x == target, x == stop) should remain;
+    // no extra i32.eq from finally codeVar dispatch.
+    equal(searchWat.split('i32.eq').length - 1, 2);
+  });
 });

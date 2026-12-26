@@ -24,7 +24,7 @@ import { WasmModule, WasmFunction, WasmSignature, WasmArray } from '../wasm-modu
 import { WasmEmitter } from '../wasm-emitter.zena';
 import { refTargetOf } from '../wasm.zena';
 import {
-  IrBody, IrOp, IrSuccessor, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag, irOpName, isUnaryNumericOp, isBinaryNumericOp, isCommutativeOp, isIrTerminator, simdExtraOperandCount, isWideArithOp, isWideMulOp, wideArithOpcode, IrScratch } from './ir.zena';
+  IrBlock, IrBody, IrOp, IrSuccessor, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag, irOpName, isUnaryNumericOp, isBinaryNumericOp, isCommutativeOp, isIrTerminator, simdExtraOperandCount, isWideArithOp, isWideMulOp, wideArithOpcode, IrScratch } from './ir.zena';
 import { WasmStruct } from '../wasm-module.zena';
 import { IrCfg } from './cfg.zena';
 import { coalesceCopies } from './coalesce.zena';
@@ -126,6 +126,14 @@ export final class ZirFunctionEmitter {
    */
   #prePush = new Map<i32, GrowableArray<i32>>();
   #prePushFor = new Map<i32, GrowableArray<i32>>();
+  /**
+   * When a block ends in a negated fast-form `br_if` whose condition is a
+   * single-use streamed integer comparison or `i32_eqz` in the block's tail,
+   * the condition's instruction id: `#emitInst` emits the inverted comparison
+   * (or omits `i32.eqz`) directly so `#emitTerminator` skips `i32.eqz`.
+   */
+  var #negatedInst = -1;
+
   /**
    * Rematerialized constants: a numeric constant or ref.null gets no
    * local and emits NOTHING at its definition — every #pushValue of it
@@ -1316,12 +1324,51 @@ export final class ZirFunctionEmitter {
       work.push(new EmitWork(EmitWorkKind.CloseFrame, -1, null, true));
       mIdx -= 1;
     }
+    let term = blk.insts[blk.insts.length - 1];
+    this.#negatedInst = this.#findNegatedBranchCond(term, blk, tailStart);
     var tj = tailStart;
     while (tj < blk.insts.length - 1) {
       this.#emitInst(blk.insts[tj]);
       tj += 1;
     }
-    this.#emitTerminator(blk.insts[blk.insts.length - 1], x, work);
+    this.#emitTerminator(term, x, work);
+  }
+
+  /**
+   * Returns the streamed condition instruction id when `term` will emit as a
+   * negated fast-form `br_if` and its condition in `[tailStart .. len - 2]`
+   * can be inverted directly (integer comparison or `i32_eqz`), else -1.
+   */
+  #findNegatedBranchCond(term: i32, blk: IrBlock, tailStart: i32): i32 {
+    let {body} = this;
+    if (body.op(term) != IrOp.br_if) {
+      return -1;
+    }
+    let succs = body.successors(term);
+    let d0 = this.#findDepth(succs[0].target);
+    if (d0 >= 0 && this.#edgeHasNoMoves(succs[0])) {
+      return -1;
+    }
+    let d1 = this.#findDepth(succs[1].target);
+    if (d1 < 0 || !this.#edgeHasNoMoves(succs[1])) {
+      return -1;
+    }
+    let cond = body.a[term];
+    if (cond < 0 || !this.streamed[cond] || this.#streamedFor[cond] != term) {
+      return -1;
+    }
+    let cop = body.op(cond);
+    if (cop != IrOp.i32_eqz && invertIntComparison(cop) == IrOp.nop) {
+      return -1;
+    }
+    var k = tailStart;
+    while (k < blk.insts.length - 1) {
+      if (blk.insts[k] == cond) {
+        return cond;
+      }
+      k += 1;
+    }
+    return -1;
   }
 
   /** Writes a deferred outermost `return` because something follows it. */
@@ -1333,6 +1380,8 @@ export final class ZirFunctionEmitter {
   }
 
   #emitTerminator(inst: i32, from: i32, work: GrowableArray<EmitWork>): void {
+    let negatedCond = this.#negatedInst;
+    this.#negatedInst = -1;
     this.#flushPendingReturn();
     let {body} = this;
     let op = body.op(inst);
@@ -1507,8 +1556,11 @@ export final class ZirFunctionEmitter {
       }
       let d1 = this.#findDepth(succs[1].target);
       if (d1 >= 0 && this.#edgeHasNoMoves(succs[1])) {
-        this.#pushValue(body.a[inst]);
-        this.emitter.emitI32Eqz();
+        let cond = body.a[inst];
+        this.#pushValue(cond);
+        if (cond != negatedCond) {
+          this.emitter.emitI32Eqz();
+        }
         this.emitter.emitBrIf(d1);
         work.push(new EmitWork(EmitWorkKind.DoBranch, from, succs[0], false));
         return;
@@ -1803,12 +1855,19 @@ export final class ZirFunctionEmitter {
       case _: {
         if (isUnaryNumericOp(op)) {
           this.#pushValue(body.a[inst]);
-          this.#emitOp(op);
+          if (inst != this.#negatedInst) {
+            this.#emitOp(op);
+          }
         } else {
           // Binary numerics: two inline value operands.
           this.#pushValue(body.a[inst]);
           this.#pushValue(body.b[inst]);
-          this.#emitOp(op);
+          let emitOp = if (inst == this.#negatedInst) {
+            invertIntComparison(op)
+          } else {
+            op
+          };
+          this.#emitOp(emitOp);
         }
       }
     }
@@ -2444,6 +2503,33 @@ export final class ZirFunctionEmitter {
       }
     }
   }
+}
+
+/** Logical negation of an integer comparison opcode, or `IrOp.nop` if not one. */
+function invertIntComparison(op: IrOp): IrOp {
+  return match (op) {
+    case IrOp.i32_eq: IrOp.i32_ne
+    case IrOp.i32_ne: IrOp.i32_eq
+    case IrOp.i32_lt_s: IrOp.i32_ge_s
+    case IrOp.i32_ge_s: IrOp.i32_lt_s
+    case IrOp.i32_le_s: IrOp.i32_gt_s
+    case IrOp.i32_gt_s: IrOp.i32_le_s
+    case IrOp.i32_lt_u: IrOp.i32_ge_u
+    case IrOp.i32_ge_u: IrOp.i32_lt_u
+    case IrOp.i32_le_u: IrOp.i32_gt_u
+    case IrOp.i32_gt_u: IrOp.i32_le_u
+    case IrOp.i64_eq: IrOp.i64_ne
+    case IrOp.i64_ne: IrOp.i64_eq
+    case IrOp.i64_lt_s: IrOp.i64_ge_s
+    case IrOp.i64_ge_s: IrOp.i64_lt_s
+    case IrOp.i64_le_s: IrOp.i64_gt_s
+    case IrOp.i64_gt_s: IrOp.i64_le_s
+    case IrOp.i64_lt_u: IrOp.i64_ge_u
+    case IrOp.i64_ge_u: IrOp.i64_lt_u
+    case IrOp.i64_le_u: IrOp.i64_gt_u
+    case IrOp.i64_gt_u: IrOp.i64_le_u
+    case _: IrOp.nop
+  };
 }
 
 /** Emits one function; returns (graduated, kept-nullable) ref-local counts. */
