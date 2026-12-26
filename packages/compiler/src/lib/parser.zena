@@ -940,9 +940,7 @@ export final class Parser {
 
     // `shielded { ... }` — a contextual keyword, like `cancel`
     // (docs/design/cancellation.md §Shields).
-    if (this.#check(TokenType.Identifier) &&
-        this.#peek().value == 'shielded' &&
-        this.#peek2().kind == TokenType.LBrace) {
+    if (this.#isShieldedAhead()) {
       this.#advance();
       this.#consume(TokenType.LBrace, "Expected '{' after 'shielded'");
       let body = this.#parseBlockAsExpression(this.#previous());
@@ -1609,6 +1607,16 @@ export final class Parser {
         this.#peek2().kind == TokenType.Return;
   }
 
+  /**
+   * `shielded { ... }`. `shielded` is contextual: a name followed by
+   * `{` at the start of a statement would otherwise be a node literal
+   * that is written and dropped.
+   */
+  #isShieldedAhead(): boolean {
+    return this.#check(TokenType.Identifier) && this.#peek().value == 'shielded' &&
+        this.#peek2().kind == TokenType.LBrace;
+  }
+
   #parseBlockStatement(startToken: Token): BlockStatement {
     let prevNoNodeLiteral = this.#noNodeLiteral;
     this.#noNodeLiteral = false;
@@ -1648,7 +1656,7 @@ export final class Parser {
       let posBefore = this.#current;
       try {
         // Check for keywords that definitely start statements
-        if (this.#check(TokenType.Let) || this.#check(TokenType.Var) || this.#check(TokenType.Return) || this.#check(TokenType.Yield) || this.#check(TokenType.While) || this.#check(TokenType.For) || this.#check(TokenType.Break) || this.#check(TokenType.Continue) || this.#check(TokenType.Class) || this.#check(TokenType.Using) || this.#isTailReturnAhead()) {
+        if (this.#check(TokenType.Let) || this.#check(TokenType.Var) || this.#check(TokenType.Return) || this.#check(TokenType.Yield) || this.#check(TokenType.While) || this.#check(TokenType.For) || this.#check(TokenType.Break) || this.#check(TokenType.Continue) || this.#check(TokenType.Class) || this.#check(TokenType.Using) || this.#isTailReturnAhead() || this.#isShieldedAhead()) {
           body.push(this.#parseStatement());
         } else if (this.#check(TokenType.Semi)) {
           // If we're at a semicolon, skip it (e.g. empty statement or trailing ; after block-ended stmt)
