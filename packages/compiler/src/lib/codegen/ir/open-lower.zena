@@ -9479,15 +9479,24 @@ final class OpenFunctionLowerer {
         this.model.getBoxAdaptation(expr) != null;
   }
 
+  /**
+   * The type the arms of an `if`, `match` or `try` meet at: the one its use
+   * expects, or its own where an adaptation is recorded for the whole
+   * expression. `#lowerExpr` applies that to the value afterwards and reads
+   * it as the source type; arms at the expected type would be adapted twice.
+   */
+  #joinedType(expr: Expression, expected: Type | null): Type {
+    return if (expected != null && !isVoidOrNeverType(expected) && !this.#hasExprAdaptations(expr)) {
+      canonicalType(expected)
+    } else {
+      canonicalType(this.#nodeType(expr as Node))
+    };
+  }
+
   #lowerIfExpr(ife: IfExpression, expected: Type | null): i32 {
     let wantTailRet = this.returnTail;
     this.returnTail = false;
-    let rawRes = this.#nodeType(ife as Node);
-    let resT = if (expected != null && !isVoidOrNeverType(expected)) {
-      canonicalType(expected)
-    } else {
-      canonicalType(rawRes)
-    };
+    let resT = this.#joinedType(ife as Expression, expected);
     let isVoid = isVoidOrNeverType(resT);
     if (!isVoid && !isSupportedValueType(resT)) {
       this.#bail('unsupported if-expr result type');
@@ -9603,12 +9612,7 @@ final class OpenFunctionLowerer {
     if (!this.reachable) {
       return -1;
     }
-    let rawRes = this.#nodeType(me as Node);
-    let resT = if (expected != null && !isVoidOrNeverType(expected)) {
-      canonicalType(expected)
-    } else {
-      canonicalType(rawRes)
-    };
+    let resT = this.#joinedType(me as Expression, expected);
     let isVoid = isVoidOrNeverType(resT);
     if (!isVoid && !isSupportedValueType(resT)) {
       this.#bail('unsupported match result type');
@@ -11863,12 +11867,7 @@ final class OpenFunctionLowerer {
   }
 
   #lowerTry(tryE: TryExpression, expected: Type | null): i32 {
-    let rawRes = this.#nodeType(tryE as Node);
-    let resT = if (expected != null && !isVoidOrNeverType(expected)) {
-      canonicalType(expected)
-    } else {
-      canonicalType(rawRes)
-    };
+    let resT = this.#joinedType(tryE as Expression, expected);
     let isVoid = isVoidOrNeverType(resT);
     if (!isVoid && !isSupportedValueType(resT)) {
       this.#bail('unsupported try result type');
