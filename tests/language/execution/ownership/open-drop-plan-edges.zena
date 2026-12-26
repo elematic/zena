@@ -1,0 +1,123 @@
+// @mode: run
+// @result: 1
+// Verifies Open ZIR CFG drop-plan lowering across:
+// 1. `var` owner moved on one arm of `if`, compensated on the other, then revived.
+// 2. Outer `let` owner moved on a diverging `return` inside a nested `using`
+//    block, remaining live on normal exit for a subsequent branch-join move.
+// 3. `let` owner inside `try`/`catch` throwing before vs after a move (drop
+//    flag prevents both leaks on pre-move unwind and double drops on post-move).
+// 4. `let` owner moved on a `break` out of a `while` loop (compensated on normal
+//    loop exit).
+import { Own, Disposable, Error } from 'zena:core';
+
+var log = 0;
+
+resource class Res {
+  id: i32;
+  new(this.id);
+
+  [Disposable.dispose](this: Own<this>): void {
+    log = log * 10 + this.id;
+  }
+}
+
+function consume(r: Own<Res>): void {}
+
+function maybeThrow(shouldThrow: boolean): void {
+  if (shouldThrow) {
+    throw new Error('boom');
+  }
+}
+
+function consumeAndThrow(r: Own<Res>): void {
+  throw new Error('boom');
+}
+
+function varBranchRevive(take: boolean): i32 {
+  var r = new Res(1);
+  if (take) {
+    consume(r);
+  }
+  log = log * 10 + 9;
+  r = new Res(2);
+  return r.id;
+}
+
+function nestedUsingThenBranchJoin(early: boolean, take: boolean): i32 {
+  let r = new Res(1);
+  {
+    using u = new Res(2);
+    if (early) {
+      consume(r);
+      return u.id;
+    }
+  }
+  log = log * 10 + 8;
+  if (take) {
+    consume(r);
+  }
+  log = log * 10 + 9;
+  return 0;
+}
+
+function tryThrowBeforeOrAfterMove(throwBefore: boolean): void {
+  try {
+    let r = new Res(3);
+    maybeThrow(throwBefore);
+    consumeAndThrow(r);
+  } catch (e) {
+    log = log * 10 + 7;
+  }
+}
+
+function loopBreakMove(stopEarly: boolean): void {
+  let r = new Res(4);
+  var i = 0;
+  while (i < 3) {
+    if (stopEarly && i == 1) {
+      consume(r);
+      break;
+    }
+    i += 1;
+  }
+  log = log * 10 + 9;
+}
+
+export function main(): i32 {
+  // 1a. take=true: consume disposes 1, marker 9, revived 2 disposed at exit -> 192.
+  log = 0;
+  if (varBranchRevive(true) != 2 || log != 192) { return 10; }
+  // 1b. take=false: edge drop disposes 1 before marker 9, revived 2 at exit -> 192.
+  log = 0;
+  if (varBranchRevive(false) != 2 || log != 192) { return 11; }
+
+  // 2a. early=true: consume(r) disposes 1, then using u disposes 2 -> 12.
+  log = 0;
+  if (nestedUsingThenBranchJoin(true, false) != 2 || log != 12) { return 20; }
+  // 2b. early=false, take=true: using u disposes 2, marker 8, consume(r) disposes 1, marker 9 -> 2819.
+  log = 0;
+  if (nestedUsingThenBranchJoin(false, true) != 0 || log != 2819) { return 21; }
+  // 2c. early=false, take=false: using u disposes 2, marker 8, edge drop disposes 1, marker 9 -> 2819.
+  log = 0;
+  if (nestedUsingThenBranchJoin(false, false) != 0 || log != 2819) { return 22; }
+
+  // 3a. throwBefore=true: unwind drops 3 once, then catch logs 7 -> 37.
+  log = 0;
+  tryThrowBeforeOrAfterMove(true);
+  if (log != 37) { return 30; }
+  // 3b. throwBefore=false: consumeAndThrow drops 3 once, unwind skips 3, catch logs 7 -> 37.
+  log = 0;
+  tryThrowBeforeOrAfterMove(false);
+  if (log != 37) { return 31; }
+
+  // 4a. stopEarly=true: consume(r) disposes 4 before break, then marker 9 -> 49.
+  log = 0;
+  loopBreakMove(true);
+  if (log != 49) { return 40; }
+  // 4b. stopEarly=false: normal loop exit edge drop disposes 4 before marker 9 -> 49.
+  log = 0;
+  loopBreakMove(false);
+  if (log != 49) { return 41; }
+
+  return 1;
+}

@@ -339,6 +339,42 @@ function isOpenSuspendInst(body: OpenBody, inst: i32): boolean {
   return false;
 }
 
+final class FinallyRoutingMaps {
+  plumbingBlocks: HashSet<i32>;
+  routedArmTargets: HashSet<i32>;
+  predToRoutedArms: HashMap<i32, GrowableArray<i32>>;
+  new(this.plumbingBlocks, this.routedArmTargets, this.predToRoutedArms);
+}
+
+function buildFinallyRoutingMaps(body: OpenBody) {
+  let numBlocks = body.blocks.length;
+  let plumbingBlocks = new HashSet<i32>();
+  let routedArmTargets = new HashSet<i32>();
+  let predToRoutedArms = new HashMap<i32, GrowableArray<i32>>();
+  let routings = body.finallyRoutings;
+  if (routings != null) {
+    for (let rt in routings) {
+      for (let pb in rt.plumbingBlocks) {
+        plumbingBlocks.add(pb);
+      }
+      for (var ai = 0; ai < rt.armTargets.length; ai += 1) {
+        let armB = rt.armTargets[ai];
+        if (armB < 0 || armB >= numBlocks) { continue; }
+        routedArmTargets.add(armB);
+        for (let p in rt.armPreds[ai]) {
+          if (p < 0 || p >= numBlocks) { continue; }
+          if (let (true, list) = predToRoutedArms.get(p)) {
+            list.push(armB);
+          } else {
+            predToRoutedArms[p] = growable<i32>([armB]);
+          }
+        }
+      }
+    }
+  }
+  return new FinallyRoutingMaps(plumbingBlocks, routedArmTargets, predToRoutedArms);
+}
+
 /**
  * Checks whether any second-class borrow binding recorded on `body.sources`
  * is read after a suspension point (`await` or `yield`) on any path from its
@@ -479,6 +515,8 @@ export function checkOpenBorrowSuspension(
     pi -= 1;
   }
 
+  let fmaps = buildFinallyRoutingMaps(body);
+
   // Forward fixpoint: inState[b * numSyms + s] in {0, 1, 2}.
   let inState = new FixedArray<i32>(numBlocks * numSyms, 0);
   let curState = new FixedArray<i32>(numSyms, 0);
@@ -520,7 +558,19 @@ export function checkOpenBorrowSuspension(
           }
         }
       }
+      if (let (true, routedTargets) = fmaps.predToRoutedArms.get(b)) {
+        for (let nxt in routedTargets) {
+          let nBase = nxt * numSyms;
+          for (var s = 0; s < numSyms; s += 1) {
+            if (curState[s] > inState[nBase + s]) {
+              inState[nBase + s] = curState[s];
+              changed = true;
+            }
+          }
+        }
+      }
       for (let nxt in succs[b]) {
+        if (fmaps.routedArmTargets.has(nxt)) { continue; }
         let nBase = nxt * numSyms;
         for (var s = 0; s < numSyms; s += 1) {
           if (curState[s] > inState[nBase + s]) {
@@ -719,6 +769,8 @@ export function checkOpenMoveFlow(body: OpenBody): GrowableArray<OpenMoveError> 
     }
   }
 
+  let fmaps = buildFinallyRoutingMaps(body);
+
   // Forward may-be-moved propagation along non-back-edges and catch edges
   // (storing the index of a killing move event, or -1 when live).
   // Catch edges receive the state right after every Move in a try block.
@@ -752,7 +804,21 @@ export function checkOpenMoveFlow(body: OpenBody): GrowableArray<OpenMoveError> 
         }
       }
       let rb = rpoIndex[b];
+      if (let (true, routedTargets) = fmaps.predToRoutedArms.get(b)) {
+        for (let nxt in routedTargets) {
+          if (rpoIndex[nxt] > rb) {
+            let nBase = nxt * numSyms;
+            for (var s = 0; s < numSyms; s += 1) {
+              if (curMoved[s] >= 0 && inMoved[nBase + s] < 0) {
+                inMoved[nBase + s] = curMoved[s];
+                changed = true;
+              }
+            }
+          }
+        }
+      }
       for (let nxt in succs[b]) {
+        if (fmaps.routedArmTargets.has(nxt)) { continue; }
         // Propagate forward edges (including loop break edges); back-edges are
         // checked separately for `MovedInLoop` so a single move inside a loop
         // reports `MovedInLoop` rather than a spurious `UseAfterMove` on itself.
@@ -838,12 +904,15 @@ export function checkOpenMoveFlow(body: OpenBody): GrowableArray<OpenMoveError> 
  * requires a compensating drop of `s`. At every `ret` block, any born binding
  * still live on exit is recorded in `exitDrops`.
  */
-export function analyzeOpenDropPlan(body: OpenBody): OpenDropPlan {
+export function analyzeOpenDropPlan(
+  body: OpenBody,
+  overrideMoveEvents: GrowableArray<OpenMoveEvent> | null = null,
+): OpenDropPlan {
   let edgeDrops = new Array<OpenEdgeDropSite>();
   let exitDrops = new Array<OpenExitDropSite>();
-  let sources = body.sources;
+  let moveEvents = overrideMoveEvents ?? body.sources?.moveEvents;
   let numBlocks = body.blocks.length;
-  if (sources == null || numBlocks == 0 || sources.moveEvents.length == 0) {
+  if (moveEvents == null || numBlocks == 0 || moveEvents.length == 0) {
     return new OpenDropPlan(edgeDrops, exitDrops);
   }
 
@@ -854,7 +923,7 @@ export function analyzeOpenDropPlan(body: OpenBody): OpenDropPlan {
   for (var b = 0; b < numBlocks; b += 1) {
     blockEvents.push(new Array<OpenMoveEvent>());
   }
-  for (let ev in sources.moveEvents) {
+  for (let ev in moveEvents) {
     if (ev.block < 0 || ev.block >= numBlocks) { continue; }
     let sid = ev.symbolId as i32;
     if (!symToIdx.has(sid)) {
@@ -868,6 +937,11 @@ export function analyzeOpenDropPlan(body: OpenBody): OpenDropPlan {
   if (numSyms == 0) {
     return new OpenDropPlan(edgeDrops, exitDrops);
   }
+
+  let fmaps = buildFinallyRoutingMaps(body);
+  let plumbingBlocks = fmaps.plumbingBlocks;
+  let routedArmTargets = fmaps.routedArmTargets;
+  let predToRoutedArms = fmaps.predToRoutedArms;
 
   let succs = new Array<GrowableArray<i32>>(numBlocks);
   let preds = new Array<GrowableArray<i32>>(numBlocks);
@@ -941,7 +1015,21 @@ export function analyzeOpenDropPlan(body: OpenBody): OpenDropPlan {
         }
       }
       let rb = rpoIndex[b];
+      if (let (true, routedTargets) = predToRoutedArms.get(b)) {
+        for (let nxt in routedTargets) {
+          if (rpoIndex[nxt] > rb) {
+            let nBase = nxt * numSyms;
+            for (var s = 0; s < numSyms; s += 1) {
+              if (outState[base + s] > inState[nBase + s]) {
+                inState[nBase + s] = outState[base + s];
+                changed = true;
+              }
+            }
+          }
+        }
+      }
       for (let nxt in succs[b]) {
+        if (routedArmTargets.has(nxt)) { continue; }
         if (rpoIndex[nxt] > rb) {
           let nBase = nxt * numSyms;
           for (var s = 0; s < numSyms; s += 1) {
@@ -957,7 +1045,7 @@ export function analyzeOpenDropPlan(body: OpenBody): OpenDropPlan {
 
   // Identify compensating drops on merge edges and live bindings on return blocks.
   for (let b in rpo) {
-    if (preds[b].length >= 2) {
+    if (preds[b].length >= 2 && !plumbingBlocks.has(b) && !routedArmTargets.has(b)) {
       for (var s = 0; s < numSyms; s += 1) {
         var hasLivePred = false;
         var hasMovedPred = false;

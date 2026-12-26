@@ -83,9 +83,11 @@ import {
   ClassMutationInfo, isPrivateMemberName, ownMutableInvariants, watchedFieldsOf,
 } from './invariant-analysis.zena';
 import { IrOp } from './opcodes.zena';
+import { analyzeOpenDropPlan } from './open-flow.zena';
 import {
   OpenBody, OpenBuilder, OpenCell, OpenClauseCheck, OpenClosureEnv,
-  OpenExceptionPayload, OpenInlineSlots, OpenIter, OpenOldValue, OpenRef,
+  OpenExceptionPayload, OpenFinallyRouting, OpenInlineSlots, OpenIter,
+  OpenMoveEvent, OpenMoveKind, OpenOldValue, OpenRef,
   OpenRefArrayMethod, OpenRefArrayPatOp, OpenRefAwait, OpenRefBoolTupleAdapt, OpenRefBoxAdapt,
   OpenRefCellEmpty, OpenRefCellGet, OpenRefCellNew, OpenRefCellSet,
   OpenRefClass, OpenRefClosureCall, OpenRefClosureCtxGet, OpenRefClosureNew,
@@ -158,6 +160,10 @@ final class OpenFinallyScope {
   var exitsByReturn: boolean = false;
   var exitsByBreak: boolean = false;
   var exitsByContinue: boolean = false;
+  normalPreds = new Array<i32>();
+  returnPreds = new Array<i32>();
+  breakPreds = new Array<i32>();
+  continuePreds = new Array<i32>();
   new(this.dispatchB, this.codeVar, this.loopDepth);
 }
 
@@ -1829,6 +1835,14 @@ final class OpenFunctionLowerer {
   /** Active enclosing `finally` / `cancel` regions (innermost last). */
   finallyScopes = new Array<OpenFinallyScope>();
 
+  /** Conditional drop flags (`SymbolId -> boolean var index`) for `var` and moved owners. */
+  dropFlags = new HashMap<SymbolId, i32>();
+  /** Declaration sequence per conditional drop symbol (for reverse-order edge drops). */
+  dropFlagOrder = new HashMap<SymbolId, i32>();
+  var nextDropFlagOrder: i32 = 0;
+  /** Transient move events for conditional drop symbols (consumed by `analyzeOpenDropPlan`). */
+  dropMoveEvents = new Array<OpenMoveEvent>();
+
   /** Active pipeline LHS SSA values (`left |> right` with `$` placeholders). */
   pipelineValues = new Array<i32>();
   /** Unwrapped `FatPtrBase` subjects for active union `match` expressions. */
@@ -2433,6 +2447,7 @@ final class OpenFunctionLowerer {
       if (this.hasEnsures || this.hasMutableInvariants) {
         this.#emitEnsuresEpilogue(contracts);
       }
+      this.#applyOpenDropPlan();
       return this.body;
     }
 
@@ -2442,6 +2457,9 @@ final class OpenFunctionLowerer {
     if (receiverSym != null && this.sourceNode is MethodDefinition) {
       let recvNode = (this.sourceNode as MethodDefinition).receiver as Node;
       if (this.model.hasScopeExitDrop(recvNode)) {
+        if (this.model.isConditionalScopeExitDrop(recvNode)) {
+          this.#activateConditionalDrop(receiverSym, false);
+        }
         dropParamSyms.push(receiverSym.id);
       }
     }
@@ -2451,6 +2469,9 @@ final class OpenFunctionLowerer {
       } else if (this.model.hasScopeExitDrop(p as Node)) {
         let ps = this.model.resolveDeclaration(p as Node) ?? this.model.resolveDeclaration(p.name as Node);
         if (ps != null) {
+          if (this.model.isConditionalScopeExitDrop(p as Node)) {
+            this.#activateConditionalDrop(ps, false);
+          }
           dropParamSyms.push(ps.id);
         }
       }
@@ -2481,6 +2502,7 @@ final class OpenFunctionLowerer {
       this.#emitEnsuresEpilogue(contracts);
     }
 
+    this.#applyOpenDropPlan();
     return this.body;
   }
 
@@ -2690,7 +2712,6 @@ final class OpenFunctionLowerer {
     }
     let canTailRet = (this.bodyNode is IfExpression || this.bodyNode is MatchExpression) &&
         (this.returnSemType is RecordType || this.returnSemType is TupleType) &&
-        this.model.exitDropsOf(this.bodyNode) == null &&
         this.finallyScopes.length == 0 &&
         this.ensuresBlock < 0 &&
         !this.isPresplitGen &&
@@ -2701,9 +2722,6 @@ final class OpenFunctionLowerer {
     }
     let res = this.#lowerBranchNode(this.bodyNode, if (isVoidRet) null else this.returnSemType);
     this.returnTail = false;
-    if (!(this.bodyNode is BlockStatement)) {
-      this.#emitNodeExitDrops(this.bodyNode);
-    }
     return res;
   }
 
@@ -2766,58 +2784,160 @@ final class OpenFunctionLowerer {
     return if (rawT != null) this.#dropGuardForType(rawT) else null;
   }
 
+  #activateConditionalDrop(sym: Symbol, startsEmpty: boolean = false): void {
+    if (this.dropFlags.has(sym.id)) { return; }
+    let bOpen = this.#openTypeOf(new BooleanType());
+    let flagVar = this.b.newVar(bOpen);
+    this.dropFlags[sym.id] = flagVar;
+    this.dropFlagOrder[sym.id] = this.nextDropFlagOrder;
+    this.nextDropFlagOrder += 1;
+    this.b.varSet(flagVar, this.b.constI32(if (startsEmpty) 0 else 1, bOpen));
+    if (!startsEmpty) {
+      let cb = this.b.currentBlock();
+      this.dropMoveEvents.push(new OpenMoveEvent(
+        cb, this.b.body.blocks[cb].insts.length, sym.id, sym.name, OpenMoveKind.Birth,
+      ));
+    }
+  }
+
+  #noteConditionalMoveKill(sym: Symbol, expr: Node): void {
+    if (let (true, flagVar) = this.dropFlags.get(sym.id)) {
+      let bOpen = this.#openTypeOf(new BooleanType());
+      this.b.varSet(flagVar, this.b.constI32(0, bOpen));
+      let cb = this.b.currentBlock();
+      this.dropMoveEvents.push(new OpenMoveEvent(
+        cb, this.b.body.blocks[cb].insts.length, sym.id, sym.name,
+        OpenMoveKind.Move, expr.id as i32, expr.loc,
+      ));
+    }
+  }
+
   #emitSymbolDrop(symId: SymbolId): void {
     if (!this.reachable) { return; }
-    let val = this.#readSymbolCurrentVal(symId);
     let rawT = if (let (true, rt) = this.rawBindingTypes.get(symId)) rt
       else if (let (true, bt) = this.bindingTypes.get(symId)) bt
       else null;
-    if (val >= 0 && rawT != null) {
+    if (rawT == null) { return; }
+    if (let (true, flagVar) = this.dropFlags.get(symId)) {
+      let bOpen = this.#openTypeOf(new BooleanType());
+      let isLive = this.b.varGet(flagVar, bOpen);
+      let doDropB = this.b.newBlock();
+      let doneB = this.b.newBlock();
+      this.b.brIf(isLive, doDropB, emptyArgs(), doneB, emptyArgs());
+      this.b.switchTo(doDropB);
+      this.reachable = true;
+      this.b.varSet(flagVar, this.b.constI32(0, bOpen));
+      let val = this.#readSymbolCurrentVal(symId);
+      if (val >= 0) {
+        this.#emitDropVal(val, rawT);
+      }
+      if (this.reachable) {
+        this.b.br(doneB, emptyArgs());
+      }
+      this.b.switchTo(doneB);
+      this.reachable = true;
+      return;
+    }
+    let val = this.#readSymbolCurrentVal(symId);
+    if (val >= 0) {
       this.#emitDropVal(val, rawT);
     }
   }
 
-  #emitNodeExitDrops(node: Node): void {
-    if (!this.reachable) { return; }
-    let drops = this.model.exitDropsOf(node);
-    if (drops == null) { return; }
-    for (let symId in drops) {
-      this.#emitSymbolDrop(symId);
+  /**
+   * Runs `analyzeOpenDropPlan` over the lowered CFG and inserts guarded
+   * compensating drops on every branch-merge edge where an owned binding is
+   * live on one predecessor and moved on another.
+   */
+  #applyOpenDropPlan(): void {
+    if (this.dropFlags.size == 0 || this.dropMoveEvents.length == 0) {
+      return;
     }
-  }
-
-  #emitEdgeDrops(node: Node, onTrue: boolean): void {
-    if (!this.reachable) { return; }
-    let drops = this.model.edgeDropsOf(node);
-    if (drops == null) { return; }
-    for (let d in drops) {
-      if (d.onTrueArm == onTrue) {
-        this.#emitSymbolDrop(d.symbolId);
+    let plan = analyzeOpenDropPlan(this.body, this.dropMoveEvents);
+    if (plan.edgeDrops.length == 0) {
+      return;
+    }
+    let edgeKeys = new Array<String>();
+    let edgePreds = new Array<i32>();
+    let edgeMerges = new Array<i32>();
+    let edgeSyms = new Array<GrowableArray<SymbolId>>();
+    let keyToIdx = new HashMap<String, i32>();
+    for (let ed in plan.edgeDrops) {
+      let k = `${i32ToString(ed.fromBlock)}->${i32ToString(ed.toBlock)}`;
+      if (let (true, idx) = keyToIdx.get(k)) {
+        edgeSyms[idx].push(ed.symbolId);
+      } else {
+        let idx = edgeKeys.length;
+        keyToIdx[k] = idx;
+        edgeKeys.push(k);
+        edgePreds.push(ed.fromBlock);
+        edgeMerges.push(ed.toBlock);
+        edgeSyms.push(growable<SymbolId>([ed.symbolId]));
       }
     }
-  }
-
-  #emitMatchArmDrops(expr: MatchExpression, armIndex: i32): void {
-    if (!this.reachable) { return; }
-    let drops = this.model.edgeDropsOf(expr as Node);
-    if (drops == null) { return; }
-    for (let d in drops) {
-      if (d.armIndex == armIndex) {
-        this.#emitSymbolDrop(d.symbolId);
+    let prevSourceNode = this.b.sourceNode;
+    this.b.sourceNode = this.sourceNode;
+    for (var ei = 0; ei < edgeKeys.length; ei += 1) {
+      let predB = edgePreds[ei];
+      let mergeB = edgeMerges[ei];
+      let syms = edgeSyms[ei];
+      for (var i = 1; i < syms.length; i += 1) {
+        let cur = syms[i];
+        let curOrd = this.dropFlagOrder.get(cur) ?? 0;
+        var j = i - 1;
+        while (j >= 0 && (this.dropFlagOrder.get(syms[j]) ?? 0) < curOrd) {
+          syms[j + 1] = syms[j];
+          j -= 1;
+        }
+        syms[j + 1] = cur;
+      }
+      let predInsts = this.body.blocks[predB].insts;
+      if (predInsts.length == 0) { continue; }
+      let term = predInsts[predInsts.length - 1];
+      let succs = this.body.successors(term);
+      for (let s in succs) {
+        if (s.target != mergeB) { continue; }
+        let splitB = this.b.newBlock();
+        let fwdArgs = new Array<i32>(s.argCount);
+        let mergeParams = this.body.blocks[mergeB].params;
+        for (var ak = 0; ak < s.argCount; ak += 1) {
+          let mp = mergeParams[ak];
+          let ot = this.body.typeTable[this.body.typeId[mp]];
+          fwdArgs.push(this.b.blockParam(splitB, ot));
+        }
+        this.body.extra[s.argStart - 2] = splitB;
+        this.b.switchTo(splitB);
+        this.reachable = true;
+        for (let symId in syms) {
+          this.#emitSymbolDrop(symId);
+        }
+        if (this.reachable) {
+          this.b.br(mergeB, fwdArgs);
+        }
       }
     }
+    this.b.sourceNode = prevSourceNode;
   }
 
-  #collectPatternDrops(node: Node, out: GrowableArray<SymbolId>): void {
+  #collectPatternDrops(
+    node: Node,
+    out: GrowableArray<SymbolId>,
+    startsEmpty: boolean = false,
+  ): void {
     if (node is BindingPattern) {
-      this.#collectPatternDrops(node.pattern as Node, out);
+      this.#collectPatternDrops(node.pattern as Node, out, startsEmpty);
       return;
     }
     if (node is AsPattern) {
       this.#collectPatternDrops(node.pattern, out);
       if (this.model.hasScopeExitDrop(node.name as Node)) {
         let sym = this.model.resolveDeclaration(node.name as Node);
-        if (sym != null) { out.push(sym.id); }
+        if (sym != null) {
+          if (this.model.isConditionalScopeExitDrop(node.name as Node)) {
+            this.#activateConditionalDrop(sym, false);
+          }
+          out.push(sym.id);
+        }
       }
       return;
     }
@@ -2849,6 +2969,9 @@ final class OpenFunctionLowerer {
         this.model.hasScopeExitDrop(node)) {
       let sym = this.model.resolveDeclaration(node);
       if (sym != null) {
+        if (this.model.isConditionalScopeExitDrop(node)) {
+          this.#activateConditionalDrop(sym, startsEmpty);
+        }
         out.push(sym.id);
       }
     }
@@ -2861,9 +2984,6 @@ final class OpenFunctionLowerer {
     }
     if (syms.length == 0) {
       this.#lowerStmt(body);
-      if (!(body is BlockStatement)) {
-        this.#emitNodeExitDrops(body as Node);
-      }
       return;
     }
     this.#lowerStmtPatternDropsRec(syms, 0, body);
@@ -2872,9 +2992,6 @@ final class OpenFunctionLowerer {
   #lowerStmtPatternDropsRec(syms: GrowableArray<SymbolId>, idx: i32, body: Statement): void {
     if (idx >= syms.length) {
       this.#lowerStmt(body);
-      if (!(body is BlockStatement)) {
-        this.#emitNodeExitDrops(body as Node);
-      }
       return;
     }
     let symId = syms[idx];
@@ -2902,11 +3019,7 @@ final class OpenFunctionLowerer {
       this.#collectPatternDrops(pat, syms);
     }
     if (syms.length == 0) {
-      let v = this.#lowerBranchNode(body, expected);
-      if (!(body is BlockStatement)) {
-        this.#emitNodeExitDrops(body);
-      }
-      return v;
+      return this.#lowerBranchNode(body, expected);
     }
     return this.#lowerBranchPatternDropsRec(syms, 0, body, expected);
   }
@@ -2918,11 +3031,7 @@ final class OpenFunctionLowerer {
     expected: Type | null,
   ): i32 {
     if (idx >= syms.length) {
-      let v = this.#lowerBranchNode(body, expected);
-      if (!(body is BlockStatement)) {
-        this.#emitNodeExitDrops(body);
-      }
-      return v;
+      return this.#lowerBranchNode(body, expected);
     }
     let symId = syms[idx];
     let isVoid = expected == null || isVoidOrNeverType(expected);
@@ -3596,6 +3705,16 @@ final class OpenFunctionLowerer {
   }
 
   #parkFinallyExit(scope: OpenFinallyScope, code: i32): void {
+    let cb = this.b.currentBlock();
+    if (code == openFinallyExitNormal) {
+      scope.normalPreds.push(cb);
+    } else if (code == openFinallyExitReturn) {
+      scope.returnPreds.push(cb);
+    } else if (code == openFinallyExitBreak) {
+      scope.breakPreds.push(cb);
+    } else if (code == openFinallyExitContinue) {
+      scope.continuePreds.push(cb);
+    }
     let i32Open = this.#openTypeOf(new I32Type());
     this.b.varSet(scope.codeVar, this.b.constI32(code, i32Open));
     this.b.br(scope.dispatchB, emptyArgs());
@@ -3641,7 +3760,7 @@ final class OpenFunctionLowerer {
 
   #lowerBlock(block: BlockStatement): void {
     this.#precellBindings(block.body);
-    this.#lowerStmtList(block.body, 0, block.body.length, null, block as Node);
+    this.#lowerStmtList(block.body, 0, block.body.length, null);
   }
 
   #lowerStmtList(
@@ -3649,229 +3768,14 @@ final class OpenFunctionLowerer {
     start: i32,
     end: i32,
     tailExpected: Type | null,
-    exitNode: Node | null,
-  ): i32 {
-    // Collect `var` owner drop intervals for statements in this list.
-    let varSyms = new Array<SymbolId>();
-    let varIntervals = new Array<GrowableArray<i32>>();
-    for (let s in stmts) {
-      if (!(s is VariableDeclaration)) { continue; }
-      let ivs = this.model.ownDropIntervalsOf(s.pattern as Node);
-      if (ivs == null || ivs.length == 0) { continue; }
-      let sym = this.model.resolveDeclaration(s.pattern as Node);
-      if (sym != null) {
-        varSyms.push(sym.id);
-        varIntervals.push(ivs);
-      }
-    }
-    let openVars = new HashSet<i32>();
-    return this.#lowerStmtRange(stmts, start, end, tailExpected, exitNode, varSyms, varIntervals, openVars);
-  }
-
-  #lowerStmtRange(
-    stmts: GrowableArray<Statement>,
-    start: i32,
-    end: i32,
-    tailExpected: Type | null,
-    exitNode: Node | null,
-    varSyms: GrowableArray<SymbolId>,
-    varIntervals: GrowableArray<GrowableArray<i32>>,
-    openVars: HashSet<i32>,
   ): i32 {
     let isVoid = tailExpected == null || isVoidOrNeverType(tailExpected);
     let resT = if (tailExpected != null && !isVoid) canonicalType(tailExpected) else new VoidType() as Type;
     var i = start;
     while (i < end && this.reachable) {
-      // Check if any `var` owner drop interval starts at or covers `i` and isn't open yet.
-      var foundVarIdx = -1;
-      var foundRawEnd = -2;
-      for (var vi = 0; vi < varSyms.length; vi += 1) {
-        if (openVars.has(varSyms[vi] as i32)) { continue; }
-        let ivs = varIntervals[vi];
-        var p = 0;
-        while (p + 1 < ivs.length) {
-          let a = ivs[p];
-          let rawB = ivs[p + 1];
-          let effB = if (rawB < 0) end else rawB;
-          if (a <= i && i < effB) {
-            foundVarIdx = vi;
-            foundRawEnd = rawB;
-            break;
-          }
-          p += 2;
-        }
-        if (foundVarIdx >= 0) { break; }
-      }
-      if (foundVarIdx >= 0) {
-        let symId = varSyms[foundVarIdx];
-        let toBlockEnd = foundRawEnd < 0 && end >= stmts.length;
-        let regionEnd = if (foundRawEnd < 0 || foundRawEnd >= end) end else foundRawEnd;
-        var opener = -1;
-        if (!toBlockEnd) {
-          for (var ok = i; ok < regionEnd; ok += 1) {
-            let os = stmts[ok];
-            if (os is UsingStatement) {
-              opener = ok;
-              break;
-            }
-            if (os is VariableDeclaration) {
-              let probe = new Array<SymbolId>();
-              this.#collectPatternDrops(os.pattern as Node, probe);
-              if (probe.length > 0) {
-                opener = ok;
-                break;
-              }
-            }
-          }
-        }
-        let coveredEnd = if (opener >= 0) opener + 1 else regionEnd;
-        let declared = new Array<Symbol>();
-        if (!toBlockEnd) {
-          for (var dk = i; dk < coveredEnd; dk += 1) {
-            let ds = stmts[dk];
-            if (ds is VariableDeclaration) {
-              this.#collectDeclSyms(ds.pattern as Node, declared);
-            } else if (ds is UsingStatement && ds.pattern != null) {
-              this.#collectDeclSyms(ds.pattern as Node, declared);
-            }
-          }
-        }
-        let carriedSyms = new Array<Symbol>();
-        let carriedVars = new Array<i32>();
-        var usingCarryVar = -1;
-        var usingCarryRawT: Type | null = null;
-        let openerDropSyms = new Array<SymbolId>();
-        if (opener >= 0) {
-          let os = stmts[opener];
-          if (os is UsingStatement) {
-            let rawUT = this.#nodeType(os.init as Node);
-            usingCarryRawT = rawUT;
-            usingCarryVar = this.b.newVar(this.#openTypeOf(canonicalType(rawUT)));
-          } else if (os is VariableDeclaration) {
-            this.#collectPatternDrops(os.pattern as Node, openerDropSyms);
-          }
-        }
-        openVars.add(symId as i32);
-        let regionVal = this.#lowerFinallyRegion(
-          if (toBlockEnd) isVoid else true,
-          if (toBlockEnd) resT else new VoidType() as Type,
-          (scope, resultVar) => {
-            if (opener >= 0) {
-              this.#lowerStmtRange(stmts, i, opener, null, null, varSyms, varIntervals, openVars);
-              if (this.reachable) {
-                let os = stmts[opener];
-                if (os is UsingStatement) {
-                  let rawUT = usingCarryRawT as Type;
-                  let uT = canonicalType(rawUT);
-                  let uVal = this.#lowerExpr(os.init, uT);
-                  if (this.reachable) {
-                    this.b.varSet(usingCarryVar, uVal);
-                    if (os.pattern != null) {
-                      let upat = os.pattern as Node;
-                      if (!(upat is IdentifierPattern)) {
-                        this.#bail('using destructuring pattern');
-                      }
-                      let uSym = this.model.resolveDeclaration(upat);
-                      if (uSym == null) {
-                        this.#bail('unresolved using binding');
-                      }
-                      this.#bindSymbol(uSym, uVal, uT);
-                      this.rawBindingTypes[uSym.id] = rawUT;
-                    }
-                  }
-                } else if (os is VariableDeclaration) {
-                  this.#lowerVarDecl(os);
-                }
-              }
-            } else {
-              let inner = this.#lowerStmtRange(
-                stmts, i, regionEnd,
-                if (toBlockEnd) tailExpected else null,
-                if (toBlockEnd) exitNode else null,
-                varSyms, varIntervals, openVars,
-              );
-              if (this.reachable && toBlockEnd && resultVar >= 0 && inner >= 0) {
-                this.b.varSet(resultVar, this.#coerceValue(inner, resT));
-              }
-            }
-            if (this.reachable) {
-              if (!toBlockEnd) {
-                for (let dSym in declared) {
-                  if (let (true, ev) = this.env.get(dSym.id)) {
-                    let dt = this.bindingTypes[dSym.id];
-                    let cv = this.b.newVar(this.#openTypeOf(dt));
-                    this.b.varSet(cv, ev);
-                    carriedSyms.push(dSym);
-                    carriedVars.push(cv);
-                  }
-                }
-              }
-              scope.exitsNormally = true;
-              this.#parkFinallyExit(scope, openFinallyExitNormal);
-            }
-          },
-          (_) => {
-            this.#emitSymbolDrop(symId);
-          },
-          toBlockEnd,
-          this.#dropGuardForSym(symId),
-        );
-        openVars.delete(symId as i32);
-        if (!this.reachable) { return -1; }
-        if (toBlockEnd) {
-          return regionVal;
-        }
-        for (var ci = 0; ci < carriedSyms.length; ci += 1) {
-          let cSym = carriedSyms[ci];
-          let dt = this.bindingTypes[cSym.id];
-          this.env[cSym.id] = this.#recordValType(
-            this.b.varGet(carriedVars[ci], this.#openTypeOf(dt)),
-            dt,
-          );
-        }
-        if (opener >= 0) {
-          if (usingCarryVar >= 0 && usingCarryRawT != null) {
-            let rawUT = usingCarryRawT;
-            let uT = canonicalType(rawUT);
-            let carriedU = this.#recordValType(this.b.varGet(usingCarryVar, this.#openTypeOf(uT)), uT);
-            return this.#lowerFinallyRegion(
-              isVoid,
-              resT,
-              (scope, resultVar) => {
-                let inner = this.#lowerStmtRange(
-                  stmts, opener + 1, end, tailExpected, exitNode, varSyms, varIntervals, openVars,
-                );
-                if (this.reachable) {
-                  if (resultVar >= 0 && inner >= 0) {
-                    this.b.varSet(resultVar, this.#coerceValue(inner, resT));
-                  }
-                  scope.exitsNormally = true;
-                  this.#parkFinallyExit(scope, openFinallyExitNormal);
-                }
-              },
-              (_) => {
-                this.#emitDropVal(carriedU, rawUT, true);
-              },
-              true,
-            );
-          }
-          if (openerDropSyms.length > 0) {
-            return this.#lowerScopeDropTail(
-              openerDropSyms, 0, stmts, opener + 1, end, tailExpected, exitNode, varSyms, varIntervals, openVars,
-            );
-          }
-        }
-        i = regionEnd;
-        continue;
-      }
-
       let s = stmts[i];
       if (i == end - 1 && !isVoid && s is ExpressionStatement) {
-        let val = this.#lowerExpr(s.expression, tailExpected);
-        if (exitNode != null) {
-          this.#emitNodeExitDrops(exitNode);
-        }
-        return val;
+        return this.#lowerExpr(s.expression, tailExpected);
       }
       if (s is UsingStatement) {
         let rawInitT = this.#nodeType(s.init as Node);
@@ -3894,9 +3798,7 @@ final class OpenFunctionLowerer {
           isVoid,
           resT,
           (scope, resultVar) => {
-            let inner = this.#lowerStmtRange(
-              stmts, i + 1, end, tailExpected, exitNode, varSyms, varIntervals, openVars,
-            );
+            let inner = this.#lowerStmtList(stmts, i + 1, end, tailExpected);
             if (this.reachable) {
               if (resultVar >= 0 && inner >= 0) {
                 this.b.varSet(resultVar, this.#coerceValue(inner, resT));
@@ -3912,23 +3814,19 @@ final class OpenFunctionLowerer {
         );
       }
       if (s is VariableDeclaration) {
-        let dropSyms = new Array<SymbolId>();
-        this.#collectPatternDrops(s.pattern as Node, dropSyms);
         this.#lowerVarDecl(s);
         if (!this.reachable) { return -1; }
+        let dropSyms = new Array<SymbolId>();
+        let startsEmpty = s.pattern is IdentifierPattern && s.init is NullLiteral;
+        this.#collectPatternDrops(s.pattern as Node, dropSyms, startsEmpty);
         if (dropSyms.length > 0) {
-          return this.#lowerScopeDropTail(
-            dropSyms, 0, stmts, i + 1, end, tailExpected, exitNode, varSyms, varIntervals, openVars,
-          );
+          return this.#lowerScopeDropTail(dropSyms, 0, stmts, i + 1, end, tailExpected);
         }
         i += 1;
         continue;
       }
       this.#lowerStmt(s);
       i += 1;
-    }
-    if (this.reachable && exitNode != null) {
-      this.#emitNodeExitDrops(exitNode);
     }
     return -1;
   }
@@ -3940,13 +3838,9 @@ final class OpenFunctionLowerer {
     start: i32,
     end: i32,
     tailExpected: Type | null,
-    exitNode: Node | null,
-    varSyms: GrowableArray<SymbolId>,
-    varIntervals: GrowableArray<GrowableArray<i32>>,
-    openVars: HashSet<i32>,
   ): i32 {
     if (idx >= syms.length) {
-      return this.#lowerStmtRange(stmts, start, end, tailExpected, exitNode, varSyms, varIntervals, openVars);
+      return this.#lowerStmtList(stmts, start, end, tailExpected);
     }
     let symId = syms[idx];
     let isVoid = tailExpected == null || isVoidOrNeverType(tailExpected);
@@ -3955,9 +3849,7 @@ final class OpenFunctionLowerer {
       isVoid,
       resT,
       (scope, resultVar) => {
-        let inner = this.#lowerScopeDropTail(
-          syms, idx + 1, stmts, start, end, tailExpected, exitNode, varSyms, varIntervals, openVars,
-        );
+        let inner = this.#lowerScopeDropTail(syms, idx + 1, stmts, start, end, tailExpected);
         if (this.reachable) {
           if (resultVar >= 0 && inner >= 0) {
             this.b.varSet(resultVar, this.#coerceValue(inner, resT));
@@ -3972,37 +3864,6 @@ final class OpenFunctionLowerer {
       true,
       this.#dropGuardForSym(symId),
     );
-  }
-
-  #collectDeclSyms(pat: Node, out: GrowableArray<Symbol>): void {
-    if (pat is BindingPattern) {
-      this.#collectDeclSyms(pat.pattern as Node, out);
-      return;
-    }
-    if (pat is IdentifierPattern) {
-      if (pat.name != '_') {
-        let sym = this.model.resolveDeclaration(pat as Node);
-        if (sym != null) { out.push(sym); }
-      }
-      return;
-    }
-    if (pat is TuplePattern) {
-      for (let el in pat.elements) {
-        if (el != null) { this.#collectDeclSyms(el, out); }
-      }
-      return;
-    }
-    if (pat is RecordPattern) {
-      for (let p in pat.properties) {
-        this.#collectDeclSyms(p.value, out);
-      }
-      return;
-    }
-    if (pat is ClassPattern) {
-      for (let p in pat.properties) {
-        this.#collectDeclSyms(p.value, out);
-      }
-    }
   }
 
   #lowerStmt(stmt: Statement): void {
@@ -4037,40 +3898,34 @@ final class OpenFunctionLowerer {
       case ForInStatement as fis: {
         this.#lowerForIn(fis);
       }
-      case BreakStatement as bs: {
+      case BreakStatement: {
         if (this.loopStack.length == 0) {
           this.#bail('break outside loop');
         }
-        this.#emitNodeExitDrops(bs as Node);
-        if (this.reachable) {
-          if (this.finallyScopes.length > 0 &&
-              this.finallyScopes[this.finallyScopes.length - 1].loopDepth == this.loopStack.length) {
-            let scope = this.finallyScopes[this.finallyScopes.length - 1];
-            scope.exitsByBreak = true;
-            this.#parkFinallyExit(scope, openFinallyExitBreak);
-          } else {
-            let loop = this.loopStack[this.loopStack.length - 1];
-            this.b.br(loop.breakBlock, emptyArgs());
-            this.reachable = false;
-          }
+        if (this.finallyScopes.length > 0 &&
+            this.finallyScopes[this.finallyScopes.length - 1].loopDepth == this.loopStack.length) {
+          let scope = this.finallyScopes[this.finallyScopes.length - 1];
+          scope.exitsByBreak = true;
+          this.#parkFinallyExit(scope, openFinallyExitBreak);
+        } else {
+          let loop = this.loopStack[this.loopStack.length - 1];
+          this.b.br(loop.breakBlock, emptyArgs());
+          this.reachable = false;
         }
       }
-      case ContinueStatement as cs: {
+      case ContinueStatement: {
         if (this.loopStack.length == 0) {
           this.#bail('continue outside loop');
         }
-        this.#emitNodeExitDrops(cs as Node);
-        if (this.reachable) {
-          if (this.finallyScopes.length > 0 &&
-              this.finallyScopes[this.finallyScopes.length - 1].loopDepth == this.loopStack.length) {
-            let scope = this.finallyScopes[this.finallyScopes.length - 1];
-            scope.exitsByContinue = true;
-            this.#parkFinallyExit(scope, openFinallyExitContinue);
-          } else {
-            let loop = this.loopStack[this.loopStack.length - 1];
-            this.b.br(loop.continueBlock, emptyArgs());
-            this.reachable = false;
-          }
+        if (this.finallyScopes.length > 0 &&
+            this.finallyScopes[this.finallyScopes.length - 1].loopDepth == this.loopStack.length) {
+          let scope = this.finallyScopes[this.finallyScopes.length - 1];
+          scope.exitsByContinue = true;
+          this.#parkFinallyExit(scope, openFinallyExitContinue);
+        } else {
+          let loop = this.loopStack[this.loopStack.length - 1];
+          this.b.br(loop.continueBlock, emptyArgs());
+          this.reachable = false;
         }
       }
       case AssertStatement {clause}: {
@@ -4795,10 +4650,7 @@ final class OpenFunctionLowerer {
       if (this.finallyScopes.length > 0) {
         let v = this.#lowerDirectCall(arg, false);
         if (this.reachable) {
-          this.#emitNodeExitDrops(rs as Node);
-          if (this.reachable) {
-            this.#emitReturn(if (isVoidOrNeverType(this.returnSemType)) -1 else v);
-          }
+          this.#emitReturn(if (isVoidOrNeverType(this.returnSemType)) -1 else v);
         }
         return;
       }
@@ -4808,15 +4660,11 @@ final class OpenFunctionLowerer {
     }
     let arg = rs.argument;
     if (arg == null) {
-      this.#emitNodeExitDrops(rs as Node);
-      if (this.reachable) {
-        this.#emitReturn(-1);
-      }
+      this.#emitReturn(-1);
       return;
     }
     let canTailRet = (arg is IfExpression || arg is MatchExpression) &&
         (this.returnSemType is RecordType || this.returnSemType is TupleType) &&
-        this.model.exitDropsOf(rs as Node) == null &&
         this.finallyScopes.length == 0 &&
         this.ensuresBlock < 0 &&
         !this.isPresplitGen &&
@@ -4827,10 +4675,6 @@ final class OpenFunctionLowerer {
     }
     let v = this.#lowerExpr(arg, this.returnSemType);
     this.returnTail = false;
-    if (!this.reachable) {
-      return;
-    }
-    this.#emitNodeExitDrops(rs as Node);
     if (!this.reachable) {
       return;
     }
@@ -4862,7 +4706,6 @@ final class OpenFunctionLowerer {
       this.reachable = true;
       this.#emitPatternDrop(val, rawInitT, cond.pattern as Node, false);
       this.#lowerStmtWithPatternDrops(cond.pattern as Node, ifs.consequent);
-      this.#emitEdgeDrops(ifs as Node, true);
       let thenReaches = this.reachable;
       if (thenReaches) {
         this.b.br(mergeB, emptyArgs());
@@ -4874,7 +4717,6 @@ final class OpenFunctionLowerer {
       if (alt != null) {
         this.#lowerStmtWithPatternDrops(null, alt);
       }
-      this.#emitEdgeDrops(ifs as Node, false);
       let elseReaches = this.reachable;
       if (elseReaches) {
         this.b.br(mergeB, emptyArgs());
@@ -4904,7 +4746,6 @@ final class OpenFunctionLowerer {
     this.b.switchTo(thenB);
     this.reachable = true;
     this.#lowerStmtWithPatternDrops(null, ifs.consequent);
-    this.#emitEdgeDrops(ifs as Node, true);
     let thenReaches = this.reachable;
     if (thenReaches) {
       this.b.br(mergeB, emptyArgs());
@@ -4916,7 +4757,6 @@ final class OpenFunctionLowerer {
     if (alt != null) {
       this.#lowerStmtWithPatternDrops(null, alt);
     }
-    this.#emitEdgeDrops(ifs as Node, false);
     let elseReaches = this.reachable;
     if (elseReaches) {
       this.b.br(mergeB, emptyArgs());
@@ -5829,12 +5669,18 @@ final class OpenFunctionLowerer {
     }
     let sources = this.body.sources;
     let rs = this.receiverSym;
-    if (sources != null && rs != null) {
-      let cb = this.b.currentBlock();
-      let pos = this.b.body.blocks[cb].insts.length;
-      sources.noteMoveUse(cb, pos, rs, te as Node);
-      if (this.model.movedSymbolOf(te as Node) != noSymbolId) {
-        sources.noteMoveKill(cb, pos, rs, te as Node);
+    if (rs != null) {
+      let isMoved = this.model.movedSymbolOf(te as Node) != noSymbolId;
+      if (sources != null) {
+        let cb = this.b.currentBlock();
+        let pos = this.b.body.blocks[cb].insts.length;
+        sources.noteMoveUse(cb, pos, rs, te as Node);
+        if (isMoved) {
+          sources.noteMoveKill(cb, pos, rs, te as Node);
+        }
+      }
+      if (isMoved) {
+        this.#noteConditionalMoveKill(rs, te as Node);
       }
     }
     let asIface = this.thisAsInterface;
@@ -5974,6 +5820,7 @@ final class OpenFunctionLowerer {
       if (v < 0) {
         return -1;
       }
+      let isMoved = this.model.movedSymbolOf(id as Node) != noSymbolId;
       let sources = this.body.sources;
       if (sources != null) {
         let cb = this.b.currentBlock();
@@ -5984,13 +5831,17 @@ final class OpenFunctionLowerer {
         if (nodeOpt != null && (ownershipHandleOf(nodeOpt) == OwnershipHandle.Own || isScopedValueType(nodeOpt) || isAffineValue(nodeOpt))) {
           sources.noteMoveUse(cb, pos, target, id as Node);
         }
-        if (this.model.movedSymbolOf(id as Node) != noSymbolId) {
+        if (isMoved) {
           sources.noteMoveKill(cb, pos, target, id as Node);
         }
+      }
+      if (isMoved) {
+        this.#noteConditionalMoveKill(target, id as Node);
       }
       return if (wantT != null) this.#applyNarrowing(v, wantT) else v;
     }
     if (let (true, vi) = this.vars.get(target.id)) {
+      let isMoved = this.model.movedSymbolOf(id as Node) != noSymbolId;
       let sources = this.body.sources;
       if (sources != null) {
         let cb = this.b.currentBlock();
@@ -6001,12 +5852,15 @@ final class OpenFunctionLowerer {
         if (nodeOpt != null && (ownershipHandleOf(nodeOpt) == OwnershipHandle.Own || isScopedValueType(nodeOpt) || isAffineValue(nodeOpt))) {
           sources.noteMoveUse(cb, pos, target, id as Node);
         }
-        if (this.model.movedSymbolOf(id as Node) != noSymbolId) {
+        if (isMoved) {
           sources.noteMoveKill(cb, pos, target, id as Node);
         }
       }
       let t = this.bindingTypes[target.id];
       let raw = this.#recordValType(this.b.varGet(vi, this.#openTypeOf(t)), t);
+      if (isMoved) {
+        this.#noteConditionalMoveKill(target, id as Node);
+      }
       return if (wantT != null) this.#applyNarrowing(raw, wantT) else raw;
     }
     let cellRef = this.#cellRefOf(target.id);
@@ -6750,9 +6604,10 @@ final class OpenFunctionLowerer {
       if (let (true, vi) = this.vars.get(target.id)) {
         let t = this.bindingTypes[target.id];
         if (op == '??') {
-          return this.#lowerLocalNullishAssign(vi, t, ae.value);
+          return this.#lowerLocalNullishAssign(vi, t, ae.value, target);
         }
-        let oldVal = if (needsRelease) this.#recordValType(this.b.varGet(vi, this.#openTypeOf(t)), t) else -1;
+        let hasDropFlag = op == null && this.dropFlags.has(target.id);
+        let oldVal = if (needsRelease && !hasDropFlag) this.#recordValType(this.b.varGet(vi, this.#openTypeOf(t)), t) else -1;
         var val = -1;
         if (op == null) {
           val = this.#lowerExpr(ae.value, t);
@@ -6764,8 +6619,22 @@ final class OpenFunctionLowerer {
         }
         if (!this.reachable) { return -1; }
         val = this.#coerceValue(val, t);
+        if (hasDropFlag) {
+          this.#emitSymbolDrop(target.id);
+        }
         this.b.varSet(vi, val);
         if (op == null) {
+          if (let (true, flagVar) = this.dropFlags.get(target.id)) {
+            let bOpen = this.#openTypeOf(new BooleanType());
+            let isNullAssign = ae.value is NullLiteral;
+            this.b.varSet(flagVar, this.b.constI32(if (isNullAssign) 0 else 1, bOpen));
+            if (!isNullAssign) {
+              let cb = this.b.currentBlock();
+              this.dropMoveEvents.push(new OpenMoveEvent(
+                cb, this.b.body.blocks[cb].insts.length, target.id, target.name, OpenMoveKind.Birth,
+              ));
+            }
+          }
           let sources = this.body.sources;
           let rawT = if (let (true, rt) = this.rawBindingTypes.get(target.id)) rt else t;
           if (sources != null && isSecondClass(rawT)) {
@@ -6777,7 +6646,7 @@ final class OpenFunctionLowerer {
             sources.noteMoveBirth(cb, this.b.body.blocks[cb].insts.length, target);
           }
         }
-        if (needsRelease && oldVal >= 0) {
+        if (needsRelease && !hasDropFlag && oldVal >= 0) {
           let rawT = if (let (true, rt) = this.rawBindingTypes.get(target.id)) rt else t;
           this.#emitDropVal(oldVal, rawT);
         }
@@ -6999,7 +6868,7 @@ final class OpenFunctionLowerer {
     this.#bail('unsupported assignment target');
   }
 
-  #lowerLocalNullishAssign(vi: i32, t: Type, valueExpr: Expression): i32 {
+  #lowerLocalNullishAssign(vi: i32, t: Type, valueExpr: Expression, target: Symbol): i32 {
     let inner = nullableInner(t);
     if (inner == null) {
       this.#bail('nullish assign on non-nullable local');
@@ -7024,6 +6893,15 @@ final class OpenFunctionLowerer {
     if (this.reachable) {
       let cRhs = this.#coerceValue(rhs, t);
       this.b.varSet(vi, cRhs);
+      if (let (true, flagVar) = this.dropFlags.get(target.id)) {
+        if (!(valueExpr is NullLiteral)) {
+          this.b.varSet(flagVar, this.b.constI32(1, this.#openTypeOf(bt)));
+          let cb = this.b.currentBlock();
+          this.dropMoveEvents.push(new OpenMoveEvent(
+            cb, this.b.body.blocks[cb].insts.length, target.id, target.name, OpenMoveKind.Birth,
+          ));
+        }
+      }
       this.b.br(mergeB, oneArg(cRhs));
     }
 
@@ -8635,13 +8513,12 @@ final class OpenFunctionLowerer {
     if (ifLetPat != null && ifLetRawT != null && ifLetVal >= 0) {
       this.#emitPatternDrop(ifLetVal, ifLetRawT, ifLetPat, false);
     }
-    if (tailRet && ifLetPat == null && this.model.edgeDropsOf(ife as Node) == null &&
+    if (tailRet && ifLetPat == null &&
         (ife.consequent is IfExpression || ife.consequent is MatchExpression)) {
       this.returnTail = true;
     }
     let thenVal = this.#lowerBranchWithPatternDrops(ifLetPat, ife.consequent, if (isVoid) null else resT);
     this.returnTail = false;
-    this.#emitEdgeDrops(ife as Node, true);
     let thenReaches = this.reachable;
     if (thenReaches) {
       if (tailRet) {
@@ -8659,7 +8536,7 @@ final class OpenFunctionLowerer {
     let alt = ife.alternate;
     var elseVal = -1;
     if (alt != null) {
-      if (tailRet && ifLetPat == null && this.model.edgeDropsOf(ife as Node) == null &&
+      if (tailRet && ifLetPat == null &&
           (alt is IfExpression || alt is MatchExpression)) {
         this.returnTail = true;
       }
@@ -8668,7 +8545,6 @@ final class OpenFunctionLowerer {
     } else if (!isVoid) {
       this.#bail('value if-expr without else');
     }
-    this.#emitEdgeDrops(ife as Node, false);
     let elseReaches = this.reachable;
     if (elseReaches) {
       if (tailRet) {
@@ -8764,13 +8640,11 @@ final class OpenFunctionLowerer {
         }
         if (this.reachable) {
           this.#emitPatternDrop(discVal, rawDiscT, mc.pattern, false);
-          if (tailRet && this.model.edgeDropsOf(me as Node) == null &&
-              (mc.body is IfExpression || mc.body is MatchExpression)) {
+          if (tailRet && (mc.body is IfExpression || mc.body is MatchExpression)) {
             this.returnTail = true;
           }
           let armVal = this.#lowerBranchWithPatternDrops(mc.pattern, mc.body, if (isVoid) null else resT);
           this.returnTail = false;
-          this.#emitMatchArmDrops(me, caseIdx);
           if (this.reachable) {
             if (tailRet) {
               this.#emitReturn(armVal);
@@ -9574,7 +9448,7 @@ final class OpenFunctionLowerer {
     if (node is BlockStatement) {
       let stmts = node.body;
       this.#precellBindings(stmts);
-      return this.#lowerStmtList(stmts, 0, stmts.length, expected, node);
+      return this.#lowerStmtList(stmts, 0, stmts.length, expected);
     }
     if (node is Statement) {
       this.#lowerStmt(node);
@@ -10682,10 +10556,6 @@ final class OpenFunctionLowerer {
     if (!this.reachable) {
       return -1;
     }
-    this.#emitNodeExitDrops(te as Node);
-    if (!this.reachable) {
-      return -1;
-    }
     let valT = this.#typeOfVal(val);
     if (!(valT is ClassType)) {
       this.#bail('throw non-class payload');
@@ -10752,12 +10622,24 @@ final class OpenFunctionLowerer {
     this.b.br(dispatchB, emptyArgs());
 
     // Run finalizer once.
+    let plumbing = growable<i32>([ehB, ehCancelB, dispatchB]);
+    let armTargets = new Array<i32>();
+    let armPreds = new Array<GrowableArray<i32>>();
+    let recordRouting = () => {
+      var list = this.body.finallyRoutings;
+      if (list == null) {
+        list = new Array<OpenFinallyRouting>();
+        this.body.finallyRoutings = list;
+      }
+      list.push(new OpenFinallyRouting(plumbing, armTargets, armPreds));
+    };
     this.b.switchTo(dispatchB);
     this.reachable = true;
     var normalB = -1;
     if (!finalizeOnNormal && scope.exitsNormally) {
       normalB = this.b.newBlock();
       let finB = this.b.newBlock();
+      plumbing.push(finB);
       let isNorm = this.b.binary(
         IrOp.i32_eq, bOpen, this.b.varGet(codeVar, i32Open),
         this.b.constI32(openFinallyExitNormal, i32Open),
@@ -10765,11 +10647,19 @@ final class OpenFunctionLowerer {
       this.b.brIf(isNorm, normalB, emptyArgs(), finB, emptyArgs());
       this.b.switchTo(finB);
     }
+    let finStartB = this.body.blocks.length;
     lowerFinalizer(scope);
+    for (var fb = finStartB; fb < this.body.blocks.length; fb += 1) {
+      plumbing.push(fb);
+    }
     if (!this.reachable) {
       if (normalB < 0) {
+        recordRouting();
         return -1;
       }
+      armTargets.push(normalB);
+      armPreds.push(scope.normalPreds);
+      recordRouting();
       this.b.switchTo(normalB);
       this.reachable = true;
       return if (resultVar >= 0) {
@@ -10784,7 +10674,12 @@ final class OpenFunctionLowerer {
     let contB = if (normalB >= 0) normalB
       else if (scope.exitsNormally) this.b.newBlock()
       else -1;
+    if (contB >= 0) {
+      armTargets.push(contB);
+      armPreds.push(scope.normalPreds);
+    }
     var elseB = this.b.newBlock();
+    plumbing.push(elseB);
     if (contB >= 0 && normalB < 0) {
       let isNorm = this.b.binary(
         IrOp.i32_eq, bOpen, code, this.b.constI32(openFinallyExitNormal, i32Open),
@@ -10799,6 +10694,9 @@ final class OpenFunctionLowerer {
       this.reachable = true;
       let armB = this.b.newBlock();
       let nextB = this.b.newBlock();
+      plumbing.push(nextB);
+      armTargets.push(armB);
+      armPreds.push(scope.returnPreds);
       let isRet = this.b.binary(
         IrOp.i32_eq, bOpen, code, this.b.constI32(openFinallyExitReturn, i32Open),
       );
@@ -10822,6 +10720,9 @@ final class OpenFunctionLowerer {
       this.reachable = true;
       let armB = this.b.newBlock();
       let nextB = this.b.newBlock();
+      plumbing.push(nextB);
+      armTargets.push(armB);
+      armPreds.push(scope.breakPreds);
       let isBrk = this.b.binary(
         IrOp.i32_eq, bOpen, code, this.b.constI32(openFinallyExitBreak, i32Open),
       );
@@ -10846,6 +10747,9 @@ final class OpenFunctionLowerer {
       this.reachable = true;
       let armB = this.b.newBlock();
       let nextB = this.b.newBlock();
+      plumbing.push(nextB);
+      armTargets.push(armB);
+      armPreds.push(scope.continuePreds);
       let isCont = this.b.binary(
         IrOp.i32_eq, bOpen, code, this.b.constI32(openFinallyExitContinue, i32Open),
       );
@@ -10873,6 +10777,9 @@ final class OpenFunctionLowerer {
     this.reachable = true;
     let cancelArmB = this.b.newBlock();
     let rethrowB = this.b.newBlock();
+    plumbing.push(cancelArmB);
+    plumbing.push(rethrowB);
+    recordRouting();
     let isCancel = this.b.binary(
       IrOp.i32_eq, bOpen, code, this.b.constI32(openFinallyExitCancel, i32Open),
     );

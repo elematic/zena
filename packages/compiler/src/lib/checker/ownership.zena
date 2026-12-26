@@ -820,87 +820,8 @@ export final class OwnDropCandidate {
   sym: Symbol;
   node: Node;
   resources: GrowableArray<ClassType>;
-  /**
-   * A `var` binding: released over intervals of its block's statements
-   * rather than a region to the block's end, since a store may revive
-   * it after a move (ownership.md §Implicit drop).
-   */
   isVar: boolean;
-  /** The declaration statement, to place the binding in its block. */
-  declNode: Node | null;
-  /** The flow node of the declaration; move searches stop there. */
-  declFlowId: i32;
-  /** The binding's move count when its block's current statement began. */
-  var moveMark: i32 = 0;
-  /** How many early exits were recorded before the declaration: only
-   * the ones after it can leave with the binding held. */
-  var exitMark: i32 = 0;
-  /**
-   * One triple per top-level statement of the declaring block from the
-   * declaration on: the statement's index, whether it moved the
-   * binding, whether the binding is live after it.
-   */
-  events: GrowableArray<i32> = new Array<i32>();
-  /** Set once the declaration's own statement event was recorded. */
-  var placed: boolean = false;
-  /**
-   * The first statement event was not the declaration: registered from
-   * a nested list that opens no scope of its own (a match arm's block),
-   * so the indices would name the wrong statements. No regions then.
-   */
-  var misplaced: boolean = false;
-  /** Plain stores into the binding, and whether it was live before each. */
-  storeNodes: GrowableArray<Node> = new Array<Node>();
-  storeLive: GrowableArray<boolean> = new Array<boolean>();
-  new(this.sym, this.node, this.resources, this.isVar, this.declNode,
-      this.declFlowId);
-}
-
-/**
- * A `var` owner binding's release intervals from its statement events,
- * as [start, end) pairs of statement indices (end -1: the block's end).
- * The declaration's own event opens the first interval after it. A
- * statement that moves the binding sits outside every interval — until
- * a store revives the binding, it holds a value whoever took it will
- * release — so it closes the open one, and the binding's liveness after
- * it says whether a new one opens. A statement after which the binding
- * is dead without a move ended the path (a return, a throw), so the
- * interval closes after it, the region covering that exit.
- */
-export function computeOwnIntervals(c: OwnDropCandidate, out: GrowableArray<i32>): void {
-  var open = -1;
-  var n = 0;
-  var first = true;
-  let close = (end: i32) => {
-    if (open >= 0 && end > open) {
-      out.push(open);
-      out.push(end);
-    }
-    open = -1;
-  };
-  while (n + 2 < c.events.length) {
-    let index = c.events[n];
-    let movedIn = c.events[n + 1] == 1;
-    let liveAfter = c.events[n + 2] == 1;
-    n += 3;
-    if (first) {
-      first = false;
-      if (liveAfter) { open = index + 1; }
-      continue;
-    }
-    if (movedIn) {
-      close(index);
-      if (liveAfter) { open = index + 1; }
-    } else if (open < 0 && liveAfter) {
-      open = index + 1;
-    } else if (open >= 0 && !liveAfter) {
-      close(index + 1);
-    }
-  }
-  if (open >= 0) {
-    out.push(open);
-    out.push(-1);
-  }
+  new(this.sym, this.node, this.resources, this.isVar);
 }
 
 /**
@@ -1411,7 +1332,7 @@ function registerPatternOwner(ctx: CheckerContext, node: Node, declNode: Node | 
   }
   let resources = ownedResourcesIn(bindingType);
   if (resources != null) {
-    ctx.registerOwnCandidate(symOpt, node, resources, false, declNode);
+    ctx.registerOwnCandidate(symOpt, node, resources, false);
   }
 }
 

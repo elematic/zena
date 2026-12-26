@@ -2072,4 +2072,63 @@ export function run(n: i32): i32 {
     equal(gen3.openBodyLowerCount, 0);
     equal(wat3, wat1);
   });
+
+  test('wires analyzeOpenDropPlan compensating edge drops and drop flags into OpenBody lowering', async () => {
+    let source = `
+import { Own, Disposable } from 'zena:core';
+
+resource class Res {
+  id: i32;
+  new(this.id);
+  [Disposable.dispose](this: Own<this>): void {}
+}
+
+function consume(r: Own<Res>): void {}
+
+export function branchAndVar(c: boolean, early: boolean): i32 {
+  var r = new Res(1);
+  {
+    using u = new Res(2);
+    if (early) {
+      consume(r);
+      return u.id;
+    }
+  }
+  if (c) {
+    consume(r);
+  }
+  r = new Res(3);
+  return r.id;
+}
+`;
+    let (prog, interner) = await checkedProgram(source, true);
+    let entry = prog.entryPoint as CompilationUnit;
+    var targetFn: FunctionExpression | null = null;
+    for (let stmt in entry.ast.body) {
+      if (stmt is FunctionDeclaration && stmt.name.name == 'branchAndVar') {
+        targetFn = stmt.func;
+      }
+    }
+    isTrue(targetFn != null);
+    // Works with `recordSources = false` (non-verification builds): transient
+    // move events drive `analyzeOpenDropPlan`, path-sensitive finally routing
+    // keeps `r` live after the `using` block's normal exit, and the `if (c)`
+    // merge receives a materialized compensating `OpenRefDrop`.
+    let body = lowerFunctionToOpenIr(targetFn as FunctionExpression, 'branchAndVar', entry.ast.path, entry.model, false);
+    isTrue(body != null);
+    let openBody = body as OpenBody;
+    verifyOpenIr(openBody);
+    isTrue(openBody.finallyRoutings != null && (openBody.finallyRoutings?.length ?? 0) >= 2,
+        'expected finally-region routing metadata for both var r and using u');
+    let printed = printOpenBody(openBody);
+    // Expect at least 3 non-using drop sites for `r`: finalizer, store overwrite,
+    // and the compensating edge drop on the `if (c)` false edge.
+    let dropSites = printed.split('drop(Own<Res>)').length - 1;
+    isTrue(dropSites >= 3, `expected >= 3 drop(Own<Res>) sites (finalizer, store, edge), got ${dropSites}`);
+
+    let watGen = new WatGenerator('core', false, 2);
+    watGen.interner = interner;
+    let wat = watGen.generate(prog);
+    isTrue(wat.length > 0);
+  });
 });

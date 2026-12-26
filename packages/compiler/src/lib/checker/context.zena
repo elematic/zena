@@ -3,7 +3,7 @@ import { growable } from 'zena:core';
 import {
   FlowAssign, FlowBodyState, FlowFactKind, FlowJoin, FlowMove,
   FlowMutation, FlowNarrowings, FlowNode, FlowPredicate, FlowStart,
-  FlowUnreachable, PendingEdgeIf, PendingEdgeMatch, PendingExit
+  FlowUnreachable
 } from '../analysis/flow.zena';
 import { OpenBody } from '../codegen/ir/open-ir.zena';
 import {
@@ -26,7 +26,7 @@ import {
   mentionsTypeParams, castRefinementBase, releaseMemberOf, typeToString, unwrapAliases
 } from '../types.zena';
 import {
-  ClosureDependency, EdgeDrop, ModelIndex, SemanticModel, SymbolDependencies
+  ClosureDependency, ModelIndex, SemanticModel, SymbolDependencies
 } from '../semantic-model.zena';
 import { DiagnosticBag, DiagnosticCode } from '../diagnostics.zena';
 import { Symbol, SymbolId, noSymbolId, makeSymbolIdGenerator } from '../scope/symbol.zena';
@@ -41,8 +41,7 @@ import { typeOperatorTarget } from './declarations.zena';
 import { checkFunctionExpression } from './functions.zena';
 import { ConditionNarrowings, getMemberPathKey, pathRootSymbolId } from './narrowing.zena';
 import {
-  OwnDropCandidate, ScopedConsumeCandidate, classifyOwnUses,
-  computeOwnIntervals
+  OwnDropCandidate, ScopedConsumeCandidate, classifyOwnUses
 } from './ownership.zena';
 import { gainsRefinement, isAssignableTo, refinementIn, typesEqual } from './relations.zena';
 import { underlyingStringPattern } from './template-literals.zena';
@@ -627,14 +626,6 @@ export final class CheckerContext {
    */
   #everMovedSymbols = new Set<i32>();
 
-  /** Moves recorded per binding, so a statement's moves can be counted. */
-  #moveCounts = new Map<i32, i32>();
-
-  #moveCount(id: SymbolId): i32 {
-    if (let (true, c) = this.#moveCounts.get(id as i32)) { return c; }
-    return 0;
-  }
-
   /**
    * Bindings implicit drop must leave alone even though no move was
    * recorded: captured by a closure, or used in a position the
@@ -683,64 +674,6 @@ export final class CheckerContext {
 
   isParamDerivedSecondClass(id: SymbolId): boolean {
     return this.#paramDerivedSecondClass.has(id as i32);
-  }
-
-  /**
-   * If/else joins recorded while checking, awaiting the branch-join
-   * decision when a scope with candidates closes (the decision needs
-   * the complete capture and escape facts). Per body, swapped with the
-   * rest of the flow state.
-   */
-  var #pendingEdgeIfs = new Array<PendingEdgeIf>();
-
-  /** The matches recorded for the same decision — PendingEdgeIf's
-   * N-ary sibling; same lifecycle. */
-  var #pendingEdgeMatches = new Array<PendingEdgeMatch>();
-
-  /** The early exits recorded for the same decision; same lifecycle. */
-  var #pendingExits = new Array<PendingExit>();
-
-  /** Whether any open scope holds an implicit-drop candidate. */
-  #hasOwnCandidates(): boolean {
-    for (let frame in this.#ownScopeStack) {
-      if (frame.length > 0) { return true; }
-    }
-    return false;
-  }
-
-  /**
-   * Record an if/else for the branch-join decision. Skipped when no
-   * candidate is in scope — nothing could need a compensating drop.
-   */
-  recordPendingEdgeIf(ifNode: Node, preBranch: FlowNode,
-      trueEnd: FlowNode, falseEnd: FlowNode): void {
-    if (!this.#hasOwnCandidates()) { return; }
-    this.#pendingEdgeIfs.push(new PendingEdgeIf(
-      ifNode, preBranch, trueEnd, falseEnd,
-      !(trueEnd is FlowUnreachable), !(falseEnd is FlowUnreachable)));
-  }
-
-  /** Record a match's arm ends for the branch-join decision. */
-  recordPendingEdgeMatch(matchNode: Node, preBranch: FlowNode,
-      armEnds: GrowableArray<FlowNode>): void {
-    if (!this.#hasOwnCandidates()) { return; }
-    this.#pendingEdgeMatches.push(
-      new PendingEdgeMatch(matchNode, preBranch, armEnds));
-  }
-
-  /**
-   * Record an early exit at the current flow, leaving the own scopes at
-   * depth `start` and above: 0 for a `return`, which leaves every frame
-   * of the body, or `scopedLoopFloor()` for a `break` or `continue`.
-   * Called once the exit's own operand has been checked, so a `return f`
-   * that moves `f` is a move here.
-   */
-  recordPendingExit(exitNode: Node, start: i32): void {
-    if (!this.#hasOwnCandidates()) { return; }
-    if (this.#currentFlow is FlowUnreachable) { return; }
-    var from = start;
-    if (from < this.#scopedBodyFloor) { from = this.#scopedBodyFloor; }
-    this.#pendingExits.push(new PendingExit(exitNode, this.#currentFlow, from));
   }
 
   /**
@@ -3000,7 +2933,6 @@ export final class CheckerContext {
       this.model.setMovedExpr(exprNode, id);
     }
     this.#everMovedSymbols.add(id as i32);
-    this.#moveCounts[id as i32] = this.#moveCount(id) + 1;
     let node = new FlowMove(this.#currentFlow, id, name, loc);
     node.id = this.newFlowId();
     if (this.#flowExceptionTargets.length > 0) {
@@ -3132,80 +3064,22 @@ export final class CheckerContext {
     }
   }
 
-  /** A simple-`let` `Own<resource>` declaration in the current block. */
+  /** An `Own<resource>` declaration in the current block. */
   registerOwnCandidate(sym: Symbol, patternNode: Node, resources: GrowableArray<ClassType>,
-      isVar: boolean = false, declNode: Node | null = null): void {
+      isVar: boolean = false): void {
     if (this.#ownScopeStack.length == 0) { return; }
-    let c = new OwnDropCandidate(sym, patternNode, resources, isVar, declNode,
-        this.#currentFlow.id);
-    c.moveMark = this.#moveCount(sym.id);
-    c.exitMark = this.#pendingExits.length;
-    this.#ownScopeStack[this.#ownScopeStack.length - 1].push(c);
+    this.#ownScopeStack[this.#ownScopeStack.length - 1].push(
+      new OwnDropCandidate(sym, patternNode, resources, isVar),
+    );
   }
 
   /**
-   * Bracket one top-level statement of the innermost own scope's block,
-   * `index` in its statement list. The `var` owner candidates record,
-   * per statement, whether it moved the binding and whether the binding
-   * is live after it; exitOwnScope turns those into release intervals.
-   */
-  beginOwnStatement(): void {
-    if (this.#ownScopeStack.length == 0) { return; }
-    let frame = this.#ownScopeStack[this.#ownScopeStack.length - 1];
-    for (let c in frame) {
-      if (c.isVar) { c.moveMark = this.#moveCount(c.sym.id); }
-    }
-  }
-
-  endOwnStatement(index: i32, stmt: Node): void {
-    if (this.#ownScopeStack.length == 0) { return; }
-    let frame = this.#ownScopeStack[this.#ownScopeStack.length - 1];
-    for (let c in frame) {
-      if (!c.isVar || c.misplaced) { continue; }
-      if (!c.placed) {
-        let dn = c.declNode;
-        if (dn == null || dn.id != stmt.id) {
-          c.misplaced = true;
-          continue;
-        }
-        c.placed = true;
-      }
-      let movedIn = this.#moveCount(c.sym.id) != c.moveMark;
-      let liveAfter = !(this.#currentFlow is FlowUnreachable) &&
-        this.findLiveMove(c.sym.id, this.#currentFlow, c.declFlowId) == null;
-      c.events.push(index);
-      c.events.push(if (movedIn) 1 else 0);
-      c.events.push(if (liveAfter) 1 else 0);
-    }
-  }
-
-  /**
-   * A plain store into a `var` owner binding, noted before the store
-   * revives it: whether the binding held a live value decides whether
-   * the store releases one (exitOwnScope commits it with the verdict).
-   */
-  noteOwnerStore(id: SymbolId, assignNode: Node): boolean {
-    var k = this.#ownScopeStack.length - 1;
-    while (k >= 0) {
-      for (let c in this.#ownScopeStack[k]) {
-        if ((c.sym.id as i32) == (id as i32) && c.isVar) {
-          c.storeNodes.push(assignNode);
-          c.storeLive.push(
-              this.findLiveMove(id, this.#currentFlow, c.declFlowId) == null);
-          return true;
-        }
-      }
-      k -= 1;
-    }
-    return false;
-  }
-
-  /**
-   * Decide the closing block's candidates. A candidate is released at
-   * scope exit only when nothing moved it, nothing reassigned it,
-   * nothing captured it, and every use the block contains sits in a
-   * position the classifier affirms as a borrow — anything else leaves
-   * the binding alone. The verdict overwrites on a re-check.
+   * Decide the closing block's candidates. A candidate is released by
+   * lowering whenever nothing captured or escaped it (every use sits in a
+   * position `classifyOwnUses` affirms). Bindings that are never moved or
+   * reassigned get an unconditional scope-exit region; `var` owners and
+   * bindings moved on some path get a conditional drop flag + Open ZIR
+   * `analyzeOpenDropPlan` compensating edge drops.
    */
   exitOwnScope(scopeNode: Node): void {
     if (this.#scopedScopeStack.length > 0) {
@@ -3213,8 +3087,7 @@ export final class CheckerContext {
       this.#scopedScopeStack.pop();
     }
     if (this.#ownScopeStack.length == 0) { return; }
-    let depth = this.#ownScopeStack.length - 1;
-    let frame = this.#ownScopeStack[depth];
+    let frame = this.#ownScopeStack[this.#ownScopeStack.length - 1];
     this.#ownScopeStack.pop();
     if (frame.length == 0) { return; }
     let ids = new Set<i32>();
@@ -3222,160 +3095,15 @@ export final class CheckerContext {
     classifyOwnUses(this, scopeNode, ids);
     for (let c in frame) {
       let id = c.sym.id as i32;
-      // The branch-join rule: a candidate moved on exactly one arm of
-      // an if whose arms both complete gets a compensating drop at the
-      // end of the arm that kept it, making it uniformly dead at the
-      // merge. Decided here, where captures and escapes are complete.
-      if (this.#everMovedSymbols.has(id) &&
-          (c.isVar || !this.#everAssignedSymbols.has(id)) &&
-          !this.#undroppableSymbols.has(id)) {
-        for (let p in this.#pendingEdgeIfs) {
-          let movedTrue = p.trueReachable &&
-            this.findLiveMove(c.sym.id, p.trueEnd, p.preBranch.id) != null;
-          let movedFalse = p.falseReachable &&
-            this.findLiveMove(c.sym.id, p.falseEnd, p.preBranch.id) != null;
-          if (movedTrue && !movedFalse && p.falseReachable) {
-            this.#addEdgeDrop(p.ifNode, c.sym.id, false, -1, c.resources);
-          } else if (movedFalse && !movedTrue && p.trueReachable) {
-            this.#addEdgeDrop(p.ifNode, c.sym.id, true, -1, c.resources);
-          }
-        }
-        // The same rule over a match's N arms: some arm moved it, so
-        // every reachable arm that kept it compensates. A diverged
-        // arm's end is unreachable and needs no drop.
-        for (let pm in this.#pendingEdgeMatches) {
-          var movedCount = 0;
-          var keptCount = 0;
-          let armMoved = new Array<boolean>();
-          for (let end in pm.armEnds) {
-            if (end is FlowUnreachable) {
-              armMoved.push(true);
-            } else {
-              let mv = this.findLiveMove(c.sym.id, end, pm.preBranch.id) != null;
-              armMoved.push(mv);
-              if (mv) { movedCount += 1; } else { keptCount += 1; }
-            }
-          }
-          if (movedCount > 0 && keptCount > 0) {
-            for (var ai = 0; ai < pm.armEnds.length; ai += 1) {
-              if (!armMoved[ai]) {
-                this.#addEdgeDrop(pm.matchNode, c.sym.id, false, ai, c.resources);
-              }
-            }
-          }
-        }
-        // A path that leaves early with the binding still live reaches
-        // no join and no scope end that releases it, so the exit does:
-        // `if (!wanted) { return; } consume(f);`. A `var` is released
-        // over its intervals, whose regions cover such an exit already.
-        if (!c.isVar) {
-          for (var ei = c.exitMark; ei < this.#pendingExits.length; ei += 1) {
-            let e = this.#pendingExits[ei];
-            if (e.fromDepth <= depth &&
-                this.findLiveMove(c.sym.id, e.flow, c.declFlowId) == null) {
-              this.#addExitDrop(e.exitNode, c.sym.id, c.resources);
-            }
-          }
-        }
-      }
-      // A `let` is released by one region to the block's end, so any
-      // move anywhere (or a reassignment, which a let cannot have)
-      // withdraws it. A `var` is released over the intervals its
-      // statement events describe, and its stores release what they
-      // replace — both only when nothing captured or escaped it.
-      let drop = if (c.isVar) {
-        !c.misplaced && !this.#undroppableSymbols.has(id)
-      } else {
-        !this.#everMovedSymbols.has(id) &&
-          !this.#everAssignedSymbols.has(id) &&
-          !this.#undroppableSymbols.has(id)
-      };
-      this.model.setScopeExitDrop(c.node, drop && !c.isVar);
-      if (c.isVar) {
-        let intervals = new Array<i32>();
-        if (drop) { computeOwnIntervals(c, intervals); }
-        this.model.setOwnDropIntervals(c.node, intervals);
-        for (var si = 0; si < c.storeNodes.length; si += 1) {
-          if (drop && c.storeLive[si]) {
-            this.model.setAssignmentRelease(c.storeNodes[si]);
-          }
-        }
-      }
+      let drop = !this.#undroppableSymbols.has(id);
+      let conditional = c.isVar ||
+          this.#everMovedSymbols.has(id) ||
+          this.#everAssignedSymbols.has(id);
+      this.model.setScopeExitDrop(c.node, drop, conditional);
       if (drop) {
         this.rootReleases(c.resources, true);
       }
     }
-    let priorScopeExits = this.model.exitDropsOfDirect(scopeNode);
-    if (priorScopeExits != null) {
-      let keptScopeExits = new Array<SymbolId>();
-      for (let d in priorScopeExits) {
-        if (!ids.has(d as i32)) {
-          keptScopeExits.push(d);
-        }
-      }
-      this.model.setExitDrops(scopeNode, keptScopeExits);
-    }
-    // When a diverging branch moved the binding (`if (take) { consume(r);
-    // return; }`), its scope gets no release region, yet the path that
-    // reaches the scope's normal end still holds it: release it there, in
-    // reverse declaration order, like an early exit.
-    if (!(this.#currentFlow is FlowUnreachable)) {
-      var fi = frame.length - 1;
-      while (fi >= 0) {
-        let c = frame[fi];
-        let id = c.sym.id as i32;
-        if (!c.isVar &&
-            this.#everMovedSymbols.has(id) &&
-            !this.#everAssignedSymbols.has(id) &&
-            !this.#undroppableSymbols.has(id) &&
-            this.findLiveMove(c.sym.id, this.#currentFlow, c.declFlowId) == null) {
-          this.#addExitDrop(scopeNode, c.sym.id, c.resources);
-        }
-        fi -= 1;
-      }
-    }
-  }
-
-  /**
-   * Commit one compensating drop, replacing any stale entry for the
-   * same binding on the same if (the latest verdict wins; a fresh model
-   * on a full re-check clears the rest). Roots `:dispose` — the drop is
-   * a plain call at the arm's end, so no exception region is needed.
-   */
-  #addEdgeDrop(node: Node, symId: SymbolId, onTrue: boolean, armIndex: i32, resources: GrowableArray<ClassType>): void {
-    let existing = this.model.edgeDropsOfDirect(node);
-    let kept = new Array<EdgeDrop>();
-    if (existing != null) {
-      for (let d in existing) {
-        // A match needs one entry per keeping arm for the same
-        // binding, so staleness is per (binding, arm).
-        if ((d.symbolId as i32) != (symId as i32) || d.armIndex != armIndex) {
-          kept.push(d);
-        }
-      }
-    }
-    let drop = new EdgeDrop(symId, onTrue);
-    drop.armIndex = armIndex;
-    kept.push(drop);
-    this.model.setEdgeDrops(node, kept);
-    this.rootReleases(resources, false);
-  }
-
-  /** Commit one drop at an early exit, replacing a stale entry for the
-   * same binding there. Roots `:dispose` like an edge drop. */
-  #addExitDrop(node: Node, symId: SymbolId, resources: GrowableArray<ClassType>): void {
-    let existing = this.model.exitDropsOfDirect(node);
-    let kept = new Array<SymbolId>();
-    if (existing != null) {
-      for (let d in existing) {
-        if ((d as i32) != (symId as i32)) {
-          kept.push(d);
-        }
-      }
-    }
-    kept.push(symId);
-    this.model.setExitDrops(node, kept);
-    this.rootReleases(resources, false);
   }
 
   /**
@@ -3532,7 +3260,7 @@ export final class CheckerContext {
     let saved = new FlowBodyState(
       this.#currentFlow, this.#currentFlowStart, this.#flowLoopHeads,
       this.#flowLoopExits, this.#flowExceptionTargets,
-      this.#flowLoopDeclared, this.#pendingEdgeIfs);
+      this.#flowLoopDeclared);
     let start = new FlowStart();
     start.id = this.newFlowId();
     // A nested body's walk may continue at its creation site: the
@@ -3549,11 +3277,6 @@ export final class CheckerContext {
     this.#flowLoopDeclared = new Array<HashSet<i32>>();
     saved.loopPlaceholders = this.#flowLoopPlaceholders;
     this.#flowLoopPlaceholders = new Array<GrowableArray<FlowAssign>>();
-    this.#pendingEdgeIfs = new Array<PendingEdgeIf>();
-    saved.pendingEdgeMatches = this.#pendingEdgeMatches;
-    this.#pendingEdgeMatches = new Array<PendingEdgeMatch>();
-    saved.pendingExits = this.#pendingExits;
-    this.#pendingExits = new Array<PendingExit>();
     saved.bodyExits = this.#bodyExits;
     this.#bodyExits = new Array<FlowNode>();
     saved.bodyPathMoves = this.#bodyPathMoves;
@@ -3571,8 +3294,6 @@ export final class CheckerContext {
     while (this.#scopedLoopFloors.length > saved.scopedLoopFloorCount) {
       this.#scopedLoopFloors.pop();
     }
-    this.#pendingEdgeMatches = saved.pendingEdgeMatches;
-    this.#pendingExits = saved.pendingExits;
     this.#bodyExits = saved.bodyExits;
     this.#bodyPathMoves = saved.bodyPathMoves;
     this.#currentFlow = saved.current;
@@ -3582,7 +3303,6 @@ export final class CheckerContext {
     this.#flowExceptionTargets = saved.exceptionTargets;
     this.#flowLoopDeclared = saved.loopDeclared;
     this.#flowLoopPlaceholders = saved.loopPlaceholders;
-    this.#pendingEdgeIfs = saved.pendingEdgeIfs;
   }
 
   // --- Narrowing ---
