@@ -33,30 +33,30 @@ zena build <file.zena> -o <out.wasm|out.wat> [options]
 zena build [target] [options]
 ```
 
-| Flag                          | Description                                                                                                                                                                  |
-| :---------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `-o`, `--output <path>`       | Output path. A `.wat` extension emits WebAssembly text format directly.                                                                                                      |
-| `-t`, `--target <name>`       | Compilation target: `zena-component` (default), `component`, `core`, `js`, or `zena-js`.                                                                                     |
-| `--wit <path>`                | A `.wit` file or directory declaring a component's world.                                                                                                                    |
-| `--world <name>`              | Which world in `--wit` to compile against when the document declares several.                                                                                                |
-| `--extension-wit <path>`      | An extension's WIT; checks the world's views of its interfaces against it (repeatable).                                                                                      |
-| `--imported-string-constants` | Module name string literals are imported from on `js` or `zena-js` (default `_`).                                                                                            |
-| `--compact-imports`           | Group core-module imports by module and type (compact import section proposal).                                                                                              |
-| `--host-refinements <mode>`   | A refinement type in a signature the host sees: `refuse` (default), `check` or `trust`.                                                                                      |
-| `--dispatch <ref\|table>`     | How a method call that is resolved at run time reaches its function: `ref` (default, `call_ref`) or `table` (`call_indirect` through a function table).                      |
-| `--verify[=default\|strict]`  | Verify reached clauses and refinement casts, fail on faults, and omit proved checks; `--verify=strict` also fails on any unproved clause, refinement cast, or provable trap. |
-| `--report[=text\|json]`       | With `--verify`, print a verification coverage report (including runtime checks eliminated vs kept).                                                                         |
-| `--trust-spec`                | Skip the SMT solver on uncached `spec` clauses, assume them, and print skipped items.                                                                                        |
-| `--replay`                    | With `--verify`, ignore `zena-proofs.json` records and re-verify dependencies.                                                                                               |
-| `--time`                      | Print the compiler's phase timings.                                                                                                                                          |
-| `--no-cache`                  | Compile even if the cache has an answer.                                                                                                                                     |
-| `--batch`                     | Compile multiple `(entry, output)` pairs on one compiler session.                                                                                                            |
-| `-j`, `--jobs <n>`            | Maximum concurrent target scripts to run (zebra targets).                                                                                                                    |
-| `-w`, `--watch`               | Watch target inputs and rebuild incrementally (zebra targets).                                                                                                               |
-| `-f`, `--force`               | Rebuild target scripts even when fresh or cached (zebra targets).                                                                                                            |
-| `-v`, `--verbose`             | List fresh and skipped target steps and print step command output.                                                                                                           |
-| `--migrate`                   | Convert `package.json` wireit scripts into `zena-package.json` or `zebra.json`.                                                                                              |
-| `--dry-run`                   | Preview `--migrate` output without writing files.                                                                                                                            |
+| Flag                          | Description                                                                                                                                                                             |
+| :---------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-o`, `--output <path>`       | Output path. A `.wat` extension emits WebAssembly text format directly.                                                                                                                 |
+| `-t`, `--target <name>`       | Compilation target: `zena-component` (default), `component`, `core`, `js`, or `zena-js`.                                                                                                |
+| `--wit <path>`                | A `.wit` file or directory declaring a component's world.                                                                                                                               |
+| `--world <name>`              | Which world in `--wit` to compile against when the document declares several.                                                                                                           |
+| `--extension-wit <path>`      | An extension's WIT; checks the world's views of its interfaces against it (repeatable).                                                                                                 |
+| `--imported-string-constants` | Module name string literals are imported from on `js` or `zena-js` (default `_`).                                                                                                       |
+| `--compact-imports`           | Group core-module imports by module and type (compact import section proposal).                                                                                                         |
+| `--host-refinements <mode>`   | A refinement type in a signature the host sees: `refuse` (default), `check` or `trust`.                                                                                                 |
+| `--dispatch <ref\|table>`     | How a method call that is resolved at run time, or a call of a function value, reaches its function: `ref` (default, `call_ref`) or `table` (`call_indirect` through a function table). |
+| `--verify[=default\|strict]`  | Verify reached clauses and refinement casts, fail on faults, and omit proved checks; `--verify=strict` also fails on any unproved clause, refinement cast, or provable trap.            |
+| `--report[=text\|json]`       | With `--verify`, print a verification coverage report (including runtime checks eliminated vs kept).                                                                                    |
+| `--trust-spec`                | Skip the SMT solver on uncached `spec` clauses, assume them, and print skipped items.                                                                                                   |
+| `--replay`                    | With `--verify`, ignore `zena-proofs.json` records and re-verify dependencies.                                                                                                          |
+| `--time`                      | Print the compiler's phase timings.                                                                                                                                                     |
+| `--no-cache`                  | Compile even if the cache has an answer.                                                                                                                                                |
+| `--batch`                     | Compile multiple `(entry, output)` pairs on one compiler session.                                                                                                                       |
+| `-j`, `--jobs <n>`            | Maximum concurrent target scripts to run (zebra targets).                                                                                                                               |
+| `-w`, `--watch`               | Watch target inputs and rebuild incrementally (zebra targets).                                                                                                                          |
+| `-f`, `--force`               | Rebuild target scripts even when fresh or cached (zebra targets).                                                                                                                       |
+| `-v`, `--verbose`             | List fresh and skipped target steps and print step command output.                                                                                                                      |
+| `--migrate`                   | Convert `package.json` wireit scripts into `zena-package.json` or `zebra.json`.                                                                                                         |
+| `--dry-run`                   | Preview `--migrate` output without writing files.                                                                                                                                       |
 
 See [Compile Targets](/reference/compile-targets/) for target details.
 

@@ -1,11 +1,11 @@
 /**
- * `--dispatch table` (`Dispatch.Table`) turns a call through a class's
- * method table into a `call_indirect` (`docs/design/table-dispatch.md`).
- * Asserts the emitted WAT: the function table and its element segment,
- * `i32` method slots, the two call instructions, the interface call that
- * keeps its function reference, and that none of it appears by default.
- * What the calls do when run is the execution suite's to check
- * (`test:execution:table`).
+ * With `--dispatch table` (`Dispatch.Table`) a method table or a
+ * closure holds indices into a function table, and a call through one
+ * is a `call_indirect` (`docs/design/table-dispatch.md`). Asserts the
+ * emitted WAT: the function table and its element segment, `i32`
+ * method slots, the call in each exported function of the program, and
+ * that none of it appears by default. What the calls do when run is the
+ * execution suite's to check (`test:execution:table`).
  */
 
 import { suite, test, TestContext } from 'zena:test';
@@ -32,37 +32,78 @@ async function emitWat(name: String, dispatch: Dispatch, optLevel: i32): Future<
   return await readFile(outPath);
 }
 
-/** What a build with table dispatch has and a default build does not. */
-function expectTableDispatch(text: String) {
+/**
+ * What a build with table dispatch has and a default build does not.
+ * `hoists` says whether the build moves a read out of a loop.
+ */
+function expectTableDispatch(text: String, hoists: boolean) {
   // One table, filled by one active element segment.
   isTrue(text.contains('(table (;0;) '));
   isTrue(text.contains('(elem (table 0) (i32.const 0) func '));
 
   // A method table's slot is an index into it, and no struct of this
-  // program has another `funcref` field.
+  // program has a `funcref` field.
   isTrue(text.contains('$Shape_VTable'));
   isFalse(text.contains('(field funcref)'));
 
   // `shape.area(scale)`, and the `tail return` of it.
-  isTrue(text.contains('call_indirect 0 (type '));
-  isTrue(text.contains('return_call_indirect 0 (type '));
+  expectCallThroughTable(functionText(text, 'totalArea'), 'call_indirect 0 ');
+  expectCallThroughTable(functionText(text, 'areaAt'), 'return_call_indirect 0 ');
 
-  // `coded[index].code()` goes through an interface's table, which
-  // still holds function references.
-  isTrue(text.contains('call_ref '));
+  // A call through an interface's table, with and without a new table
+  // made from another one, and a read through a record's table.
+  expectCallThroughTable(functionText(text, 'codeAt'), 'call_indirect 0 ');
+  expectCallThroughTable(functionText(text, 'rankedCodeAt'), 'call_indirect 0 ');
+  expectCallThroughTable(functionText(text, 'widthAt'), 'call_indirect 0 ');
+
+  // A call of a closure.
+  expectCallThroughTable(functionText(text, 'stepAt'), 'call_indirect 0 ');
+
+  // A call in a loop of a slot read before the loop: the function
+  // reference is read from the table once, and the call is a `call_ref`.
+  let inLoop = functionText(text, 'codeSum');
+  if (hoists) {
+    isTrue(inLoop.contains('table.get 0'));
+    isTrue(inLoop.contains('call_ref '));
+    isFalse(inLoop.contains('call_indirect '));
+  } else {
+    expectCallThroughTable(inLoop, 'call_indirect 0 ');
+  }
+
+  // Every function that is called through a reference is in the table,
+  // so nothing makes a reference with `ref.func`: a method table and a
+  // closure are made with indices.
+  isFalse(text.contains('ref.func '));
+}
+
+/** `body` calls through the function table with `call`, and reads no reference from it. */
+function expectCallThroughTable(body: String, call: String) {
+  isTrue(body.contains(call));
+  isFalse(body.contains('call_ref '));
+  isFalse(body.contains('table.get '));
+}
+
+/** The text of the function `name` in a module's WAT. */
+function functionText(text: String, name: String): String {
+  for (let part in text.split('\n  (func ')) {
+    if (part.startsWith(`$${name} `)) {
+      return part;
+    }
+  }
+  throw new Error(`no function ${name}`);
 }
 
 export let tests = suite('table dispatch', () => {
-  test('a call through a class method table is a call_indirect', async (ctx) => {
-    expectTableDispatch(await emitWat('table', Dispatch.Table, 1));
+  test('calls go through the table', async (ctx) => {
+    expectTableDispatch(await emitWat('table', Dispatch.Table, 1), false);
   });
 
-  test('the optimizer leaves the calls for the table', async (ctx) => {
-    expectTableDispatch(await emitWat('table-O2', Dispatch.Table, 2));
+  test('with the optimizer too, which moves a read out of a loop', async (ctx) => {
+    expectTableDispatch(await emitWat('table-O2', Dispatch.Table, 2), true);
   });
 
-  test('without optimization too', async (ctx) => {
-    expectTableDispatch(await emitWat('table-O0', Dispatch.Table, 0));
+  test('and without optimization', async (ctx) => {
+    expectTableDispatch(await emitWat('table-O0', Dispatch.Table, 0), false);
   });
 
   test('by default there is no table', async (ctx) => {
@@ -72,6 +113,7 @@ export let tests = suite('table dispatch', () => {
     isFalse(text.contains('(table '));
     isFalse(text.contains('(elem (table '));
     isFalse(text.contains('call_indirect '));
+    isFalse(text.contains('table.get '));
     isTrue(text.contains('(field funcref)'));
     isTrue(text.contains('call_ref '));
     isTrue(text.contains('return_call_ref '));

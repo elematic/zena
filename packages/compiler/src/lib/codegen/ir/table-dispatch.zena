@@ -1,222 +1,580 @@
 /**
- * Table dispatch (docs/design/table-dispatch.md): a class's method table
- * holds, for each method, the function's index in the module's function
- * table where it would hold a reference to the function, and a call
- * through the method table is a `call_indirect` with that index.
+ * Table dispatch (docs/design/table-dispatch.md): a struct that would
+ * hold a reference to a function holds the function's index in the
+ * module's function table, and a call through the field is a
+ * `call_indirect` with that index.
  *
- * Lowering and the optimizing passes know one form of a virtual call:
- * a `struct_get` of the method table's slot, a `ref_cast` of the
- * `funcref` it holds to the method's signature, and a `call_ref`. This
- * pass runs in `ModuleGenerator.compile` after all of them, with dead
- * slots and dead fields gone, and rewrites that form:
+ * The structs are the method tables (a class's, the one a class has
+ * for each interface it implements, and the table of getters a record
+ * or tuple type is read through) and the closures. A field of one that
+ * holds a function is a slot.
  *
- *   - a `funcref` field of a class's method table struct becomes `i32`;
- *   - the globals that fill those structs store table indices
+ * Lowering and the optimizing passes know one form of a call through a
+ * slot: a `struct_get` of the slot, a `ref_cast` of its value where the
+ * slot is a `funcref`, and a `call_ref`. This pass runs in
+ * `ModuleGenerator.compile` after all of them, with dead slots and dead
+ * fields gone, and rewrites that form:
+ *
+ *   - a slot's type becomes `i32`;
+ *   - the globals that fill method tables store table indices
  *     (`VTableInit.storesTableIndices`), and the functions they name
  *     are listed in `WasmModule.dispatchTable`, each once;
- *   - `struct_get slot` then yields the index, the casts of it go, and
- *     the `call_ref` becomes a `call_indirect` naming the signature the
- *     cast named.
+ *   - a `call_ref` of a slot's value becomes a `call_indirect` of the
+ *     index, when the call runs no more often than the read of the
+ *     slot does;
+ *   - a call in a loop that the read is outside of stays a `call_ref`.
+ *     It and every other use of the value read get the function
+ *     reference: a `table_get` after the `struct_get`, and a `ref_cast`
+ *     to the slot's type where that was a signature's;
+ *   - a store into a slot stores an index: the value read from another
+ *     slot, or the constant index of a `ref_func`'s function.
  *
- * Interface method tables and closures keep their function references.
- *
- * Determinism: globals in module order, bodies and instructions in id
- * order; the hash containers are only queried.
+ * Determinism: types and globals in module order, bodies and
+ * instructions in id order; the hash containers are only queried.
  */
-import { HashSet } from 'zena:collections';
+import { HashMap } from 'zena:collections';
 import {
-  IrBody, IrOp, IrRefField, IrRefType, IrScratch, IrUseLists, buildUseLists,
-  irOpName,
+  IrBody, IrOp, IrRefField, IrRefFunc, IrRefType, IrScratch, IrUseLists,
+  buildUseLists, irOpName,
 } from './ir.zena';
+import { IrCfg } from './cfg.zena';
 import {
   WasmModule, WasmStruct, WasmFunction, WasmSignature, VTableInit,
 } from '../wasm-module.zena';
-import { ValType, ValTypeFuncRef, ValTypeI32, refTargetOf } from '../wasm.zena';
+import { ValTypeFuncRef, ValTypeI32, refTargetOf } from '../wasm.zena';
+
+/** What `lowerTableDispatch` made. */
+export final class TableDispatchCounts {
+  /** Calls that became a `call_indirect`. */
+  var calls = 0;
+  /** Reads of a function reference from the table. */
+  var reads = 0;
+}
 
 /**
- * Rewrites the class method tables of `wasm` and the calls through them
- * in `bodies`, which are parallel to `wasm.functions`. Returns the
- * number of calls rewritten.
+ * Rewrites the slots of `wasm`, and the reads of them, the calls
+ * through them and the stores into them in `bodies`, which are parallel
+ * to `wasm.functions`.
  */
 export function lowerTableDispatch(wasm: WasmModule, bodies: GrowableArray<IrBody>,
-    scratch: IrScratch): i32 {
-  // The method table structs: each class's, and any struct below one,
-  // since a wasm subtype repeats its supertype's fields.
-  let tables = new HashSet<WasmStruct>();
-  for (let entry in wasm.classInfos) {
-    let table = entry.value.vtableStructType;
-    if (table != null) {
-      tables.add(table);
+    scratch: IrScratch): TableDispatchCounts {
+  let counts = new TableDispatchCounts();
+  // Every slot is found before the type of any is changed: a struct
+  // shares the fields it inherits with its supertype.
+  let slots = new Slots();
+  for (let t in wasm.types) {
+    if (t is WasmStruct) {
+      slots.find(t);
     }
   }
-  for (let t in wasm.types) {
-    if (t is WasmStruct && extendsOneOf(t, tables)) {
-      tables.add(t);
-    }
+  if (slots.structCount == 0) {
+    return counts;
   }
-
-  // A slot is known afterwards by its type being this object, which no
-  // other field has.
-  let index: ValType = new ValTypeI32();
-  var slotCount = 0;
   for (let t in wasm.types) {
-    if (!(t is WasmStruct) || !tables.has(t)) {
-      continue;
-    }
-    for (let field in t.fields) {
-      if (field.type is ValTypeFuncRef) {
-        field.type = index;
-        slotCount += 1;
+    if (t is WasmStruct && slots.hasStruct(t)) {
+      for (var i = 0; i < t.fields.length; i += 1) {
+        if (slots.has(t, i)) {
+          t.fields[i].type = new ValTypeI32();
+        }
       }
     }
-  }
-  if (slotCount == 0) {
-    return 0;
   }
   wasm.hasDispatchTable = true;
 
   for (let g in wasm.globals) {
     let init = g.initVTable;
-    if (init == null || !tables.has(init.structType)) {
+    if (init == null || !slots.hasStruct(init.structType)) {
       continue;
     }
-    checkLayout(init, index, g.name);
+    checkLayout(init, slots, g.name);
     init.storesTableIndices = true;
     for (let f in init.funcs) {
-      if (f.tableIndex < 0) {
-        f.tableIndex = wasm.dispatchTable.length;
-        wasm.dispatchTable.push(f);
-      }
+      tableIndexOf(wasm, f);
     }
   }
 
-  var rewritten = 0;
   for (var bi = 0; bi < bodies.length; bi += 1) {
-    rewritten += rewriteBody(bodies[bi], tables, index, scratch, wasm.functions[bi]);
+    new BodyRewrite(wasm, slots, scratch, bodies[bi], wasm.functions[bi], counts).run();
   }
-  return rewritten;
+  return counts;
 }
 
-/** Whether a supertype of `s` is in `tables`. */
-function extendsOneOf(s: WasmStruct, tables: HashSet<WasmStruct>): boolean {
-  var parent = s.superStruct;
-  while (parent != null) {
-    if (tables.has(parent)) {
-      return true;
+/** The structs of a module that hold a function, and which fields of each are slots. */
+final class Slots {
+  #flags = new HashMap<WasmStruct, GrowableArray<boolean>>();
+
+  structCount: i32 {
+    get {
+      return this.#flags.size;
     }
-    parent = parent.superStruct;
   }
-  return false;
+
+  /** Records `s` if a field of it holds a function. */
+  find(s: WasmStruct): void {
+    let flags = new GrowableArray<boolean>();
+    var found = false;
+    for (let field in s.fields) {
+      let isSlot = field.type is ValTypeFuncRef || refTargetOf(field.type) is WasmSignature;
+      flags.push(isSlot);
+      found = found || isSlot;
+    }
+    if (found) {
+      this.#flags[s] = flags;
+    }
+  }
+
+  hasStruct(s: WasmStruct): boolean {
+    return this.#flags.has(s);
+  }
+
+  /** Whether the field of `s` at `fieldIndex` is a slot. */
+  has(s: WasmStruct, fieldIndex: i32): boolean {
+    if (let (true, flags) = this.#flags.get(s)) {
+      return fieldIndex >= 0 && fieldIndex < flags.length && flags[fieldIndex];
+    }
+    return false;
+  }
+}
+
+/** The index of `f` in the function table, which it is added to if it has none. */
+function tableIndexOf(wasm: WasmModule, f: WasmFunction): i32 {
+  if (f.tableIndex < 0) {
+    f.tableIndex = wasm.dispatchTable.length;
+    wasm.dispatchTable.push(f);
+  }
+  return f.tableIndex;
 }
 
 /**
  * Checks that `init` stores a function in each slot of its struct and
- * nowhere else: the leading fields, then one function per slot.
+ * nowhere else: the leading fields, then one function per slot, then a
+ * record table's shape tag.
  */
-function checkLayout(init: VTableInit, index: ValType, name: String): void {
+function checkLayout(init: VTableInit, slots: Slots, name: String): void {
   let leading = init.slotGlobals?.length ?? 0;
   let {fields} = init.structType;
-  if (init.shapeTag >= 0 || leading + init.funcs.length != fields.length) {
+  let end = leading + init.funcs.length;
+  let tagged = if (init.shapeTag >= 0) 1 else 0;
+  if (end + tagged != fields.length) {
     throw new Error(`table dispatch: the method table ${name} is not leading fields then functions`);
   }
   for (var i = 0; i < fields.length; i += 1) {
-    if ((fields[i].type === index) != (i >= leading)) {
+    if (slots.has(init.structType, i) != (i >= leading && i < end)) {
       throw new Error(`table dispatch: field ${i} of the method table ${name} ` +
           'is a function slot in the struct or in the initializer, and not in both');
     }
   }
 }
 
-/** Rewrites the reads of method slots in `body` and the calls through them. */
-function rewriteBody(body: IrBody, tables: HashSet<WasmStruct>, index: ValType,
-    scratch: IrScratch, func: WasmFunction): i32 {
-  let count = body.instCount();
-  var indexTypeId = -1;
-  var users: IrUseLists | null = null;
-  var rewritten = 0;
-  for (var inst = 0; inst < count; inst += 1) {
-    let op = body.op(inst);
-    if (op == IrOp.struct_new || op == IrOp.struct_new_default) {
-      let ref = body.refTable[body.b[inst]];
-      if (ref is IrRefType && ref.target is WasmStruct && tables.has(ref.target as WasmStruct)) {
-        throw new Error(`table dispatch: ${nameOf(func)} allocates a method table`);
-      }
-      continue;
-    }
-    if (op != IrOp.struct_get) {
-      continue;
-    }
-    let ref = body.refTable[body.b[inst]];
-    if (!(ref is IrRefField) || !tables.has(ref.owner)) {
-      continue;
-    }
-    let fieldIndex = ref.owner.fieldIndexByName(ref.fieldName);
-    if (fieldIndex < 0 || !(ref.owner.fields[fieldIndex].type === index)) {
-      continue;
-    }
-    if (users == null) {
-      scratch.enter();
-      users = buildUseLists(body, scratch);
-      body.typeTable.push(index);
-      indexTypeId = body.typeTable.length - 1;
-    }
-    let casts = new GrowableArray<i32>();
-    rewritten += rewriteUses(body, users, inst, inst, casts, func);
-    body.typeId[inst] = indexTypeId;
-    // A cast of a slot's value never fails: a slot only holds a
-    // function of its signature.
-    for (let cast in casts) {
-      body.opcode[cast] = IrOp.nop as i32;
-      body.typeId[cast] = -1;
-      body.a[cast] = -1;
-      body.b[cast] = -1;
-    }
-  }
-  if (users != null) {
-    scratch.exit();
-  }
-  return rewritten;
-}
+/** The rewrite of one function's body. */
+final class BodyRewrite {
+  #wasm: WasmModule;
+  #slots: Slots;
+  #scratch: IrScratch;
+  #body: IrBody;
+  #func: WasmFunction;
+  #counts: TableDispatchCounts;
 
-/**
- * Rewrites the calls whose callee is `value`, which is the slot load
- * `load` or a cast of it, and follows the casts of `value`, which are
- * added to `casts`. Returns the number of calls rewritten.
- */
-function rewriteUses(body: IrBody, users: IrUseLists, load: i32, value: i32,
-    casts: GrowableArray<i32>, func: WasmFunction): i32 {
-  var rewritten = 0;
-  for (var k = 0; k < users.count(value); k += 1) {
-    let user = users.at(value, k);
-    let op = body.op(user);
-    if ((op == IrOp.ref_cast || op == IrOp.ref_as_non_null) && body.a[user] == value) {
-      casts.push(user);
-      rewritten += rewriteUses(body, users, load, user, casts, func);
-      continue;
-    }
-    if ((op == IrOp.call_ref || op == IrOp.ret_call_ref) &&
-        isCalleeOnly(body, user, value)) {
-      let signatureTypeId = body.typeId[value];
-      if (signatureTypeId < 0 ||
-          !(refTargetOf(body.typeTable[signatureTypeId]) is WasmSignature)) {
-        throw new Error(`table dispatch: a call in ${nameOf(func)} reads a method ` +
-            'slot without a cast to a signature');
+  // Made when the body turns out to use a slot.
+  var #users: IrUseLists | null = null;
+  var #indexTypeId = -1;
+  var #functionTypeId = -1;
+  /** The block each instruction is in. `IrBody.instBlock` is not kept up by every pass. */
+  #blockOf = new GrowableArray<i32>();
+  /** For each block, the number of loops it is in. Made when a call is in another block than its read. */
+  var #loopDepths: GrowableArray<i32> | null = null;
+
+  /** The instructions this pass adds, as pairs: the one it goes after, and it. */
+  #added = new GrowableArray<i32>();
+
+  new(this.#wasm, this.#slots, this.#scratch, this.#body, this.#func, this.#counts);
+
+  /** Rewrites the body. */
+  run(): void {
+    let body = this.#body;
+    let count = body.instCount();
+    for (var inst = 0; inst < count; inst += 1) {
+      let op = body.op(inst);
+      if (op == IrOp.struct_get) {
+        if (this.#isSlot(body.b[inst])) {
+          this.#rewriteRead(inst);
+        }
+      } else if (op == IrOp.struct_new) {
+        let struct = this.#structOf(body.b[inst]);
+        if (struct != null) {
+          let start = body.a[inst];
+          for (var k = 0; k < body.extra[start]; k += 1) {
+            if (this.#slots.has(struct, k)) {
+              body.extra[start + 1 + k] = this.#indexFor(body.extra[start + 1 + k]);
+            }
+          }
+        }
+      } else if (op == IrOp.struct_set) {
+        if (this.#isSlot(body.b[inst])) {
+          let start = body.a[inst];
+          body.extra[start + 1] = this.#indexFor(body.extra[start + 1]);
+        }
+      } else if (op == IrOp.struct_new_default && this.#structOf(body.b[inst]) != null) {
+        throw new Error(`table dispatch: ${this.#name()} makes a struct with a ` +
+            'function slot of default values');
       }
-      body.opcode[user] = if (op == IrOp.call_ref) {
-        IrOp.call_indirect as i32
-      } else {
-        IrOp.ret_call_indirect as i32
-      };
-      body.extra[body.a[user]] = load;
-      body.b[user] = signatureTypeId;
-      rewritten += 1;
-      continue;
     }
-    // A slot's value that is stored, passed or compared would have to
-    // be a function reference, which a table index is not.
-    throw new Error(`table dispatch: a method slot is used by ${irOpName(op)} in ${nameOf(func)}`);
+    if (this.#users != null) {
+      this.#place();
+      this.#scratch.exit();
+    }
   }
-  return rewritten;
+
+  /** Makes the use lists, the block map and the two types, the first time a slot is met. */
+  #prepare(): IrUseLists {
+    var users = this.#users;
+    if (users == null) {
+      let body = this.#body;
+      this.#scratch.enter();
+      users = buildUseLists(body, this.#scratch);
+      this.#users = users;
+      body.typeTable.push(new ValTypeI32());
+      this.#indexTypeId = body.typeTable.length - 1;
+      body.typeTable.push(new ValTypeFuncRef());
+      this.#functionTypeId = body.typeTable.length - 1;
+      let blockOf = this.#blockOf;
+      for (var inst = 0; inst < body.instCount(); inst += 1) {
+        blockOf.push(-1);
+      }
+      for (var b = 0; b < body.blocks.length; b += 1) {
+        for (let inst in body.blocks[b].insts) {
+          blockOf[inst] = b;
+        }
+      }
+    }
+    return users;
+  }
+
+  /**
+   * Whether `call` runs no more often than `read`, which it follows:
+   * they are in one block, or the call is in no loop that the read is
+   * outside of.
+   */
+  #runsPerRead(call: i32, read: i32): boolean {
+    let callBlock = this.#blockOf[call];
+    let readBlock = this.#blockOf[read];
+    if (callBlock == readBlock) {
+      return true;
+    }
+    var depths = this.#loopDepths;
+    if (depths == null) {
+      depths = this.#findLoopDepths();
+      this.#loopDepths = depths;
+    }
+    return depths[callBlock] <= depths[readBlock];
+  }
+
+  /** For each block, the number of natural loops it is in. */
+  #findLoopDepths(): GrowableArray<i32> {
+    let body = this.#body;
+    let cfg = new IrCfg(body, this.#scratch);
+    let depths = new GrowableArray<i32>();
+    // The header of the loop a block was last found in.
+    let foundIn = new GrowableArray<i32>();
+    for (var b = 0; b < body.blocks.length; b += 1) {
+      depths.push(0);
+      foundIn.push(-1);
+    }
+    let work = new GrowableArray<i32>();
+    for (let header in cfg.rpo) {
+      for (var k = 0; k < cfg.predCount(header); k += 1) {
+        let end = cfg.pred(header, k);
+        if (!cfg.isReachable(end) || !cfg.dominates(header, end)) {
+          continue;
+        }
+        // A back edge: what reaches its source without passing the
+        // header is in the header's loop.
+        if (foundIn[header] != header) {
+          foundIn[header] = header;
+          depths[header] += 1;
+        }
+        if (foundIn[end] != header) {
+          foundIn[end] = header;
+          depths[end] += 1;
+          work.push(end);
+        }
+        while (work.length > 0) {
+          let block = work.pop();
+          for (var q = 0; q < cfg.predCount(block); q += 1) {
+            let before = cfg.pred(block, q);
+            if (cfg.isReachable(before) && foundIn[before] != header) {
+              foundIn[before] = header;
+              depths[before] += 1;
+              work.push(before);
+            }
+          }
+        }
+      }
+    }
+    return depths;
+  }
+
+  /** The struct with a slot that the type reference `ref` of the body names, if it names one. */
+  #structOf(ref: i32): WasmStruct | null {
+    let entry = this.#body.refTable[ref];
+    if (entry is IrRefType && entry.target is WasmStruct) {
+      let target = entry.target as WasmStruct;
+      if (this.#slots.hasStruct(target)) {
+        return target;
+      }
+    }
+    return null;
+  }
+
+  /** Whether the field reference `ref` of the body names a slot. */
+  #isSlot(ref: i32): boolean {
+    let entry = this.#body.refTable[ref];
+    if (!(entry is IrRefField) || !this.#slots.hasStruct(entry.owner)) {
+      return false;
+    }
+    return this.#slots.has(entry.owner, entry.owner.fieldIndexByName(entry.fieldName));
+  }
+
+  /** Whether `user` stores `value` in a slot, and uses it in no other way. */
+  #storesInSlot(user: i32, value: i32): boolean {
+    let body = this.#body;
+    let op = body.op(user);
+    let start = body.a[user];
+    if (op == IrOp.struct_set) {
+      return this.#isSlot(body.b[user]) && body.extra[start] != value;
+    }
+    if (op != IrOp.struct_new) {
+      return false;
+    }
+    let struct = this.#structOf(body.b[user]);
+    if (struct == null) {
+      return false;
+    }
+    for (var k = 0; k < body.extra[start]; k += 1) {
+      if (body.extra[start + 1 + k] == value && !this.#slots.has(struct, k)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * The read `read` of a slot now gives an index. A call of its value,
+   * or of a cast of its value, becomes a `call_indirect` of the index
+   * where `#callIndirectly` allows. What else used the value for
+   * anything but a store into a slot gets the function reference: a
+   * `table_get` after the read, cast to the slot's type where that was
+   * a signature's.
+   */
+  #rewriteRead(read: i32): void {
+    let body = this.#body;
+    let users = this.#prepare();
+    let slotTypeId = body.typeId[read];
+    body.typeId[read] = this.#indexTypeId;
+
+    var needsReference = false;
+    for (var k = 0; k < users.count(read); k += 1) {
+      let user = users.at(read, k);
+      if (this.#storesInSlot(user, read)) {
+        continue;
+      }
+      if (this.#isCastOf(user, read)) {
+        var kept = false;
+        for (var c = 0; c < users.count(user); c += 1) {
+          if (!this.#callIndirectly(users.at(user, c), user, read, body.typeId[user])) {
+            kept = true;
+          }
+        }
+        if (kept) {
+          needsReference = true;
+        } else {
+          // Every use of the cast was a call that now names the cast's
+          // signature itself.
+          body.opcode[user] = IrOp.nop as i32;
+          body.typeId[user] = -1;
+          body.a[user] = -1;
+          body.b[user] = -1;
+        }
+      } else if (!this.#callIndirectly(user, read, read, slotTypeId)) {
+        needsReference = true;
+      }
+    }
+    if (!needsReference) {
+      return;
+    }
+
+    var made = this.#add(read, IrOp.table_get, this.#functionTypeId, read, -1);
+    if (!(body.typeTable[slotTypeId] is ValTypeFuncRef)) {
+      made = this.#add(made, IrOp.ref_cast, slotTypeId, made, slotTypeId);
+    }
+    this.#counts.reads += 1;
+    let reference = made;
+    for (var k = 0; k < users.count(read); k += 1) {
+      let user = users.at(read, k);
+      let op = body.op(user);
+      if (op == IrOp.nop || this.#storesInSlot(user, read)) {
+        continue;
+      }
+      if ((op == IrOp.call_indirect || op == IrOp.ret_call_indirect) &&
+          body.extra[body.a[user]] == read) {
+        continue;
+      }
+      body.rewriteValueOperands(user, (v) => if (v == read) reference else v);
+    }
+  }
+
+  /** Whether `inst` is a cast of `value`. */
+  #isCastOf(inst: i32, value: i32): boolean {
+    let op = this.#body.op(inst);
+    return (op == IrOp.ref_cast || op == IrOp.ref_as_non_null) && this.#body.a[inst] == value;
+  }
+
+  /**
+   * Makes `user` a `call_indirect` of the index `read` gives, if it is
+   * a `call_ref` of `callee`, which is `read` or a cast of it and has
+   * the signature type `signatureTypeId`, and if it runs no more often
+   * than `read`. A call in a loop that `read` is outside of is left: a
+   * `call_indirect` reads the table at each call, and a `call_ref`
+   * calls what one read of the table before the loop gave.
+   */
+  #callIndirectly(user: i32, callee: i32, read: i32, signatureTypeId: i32): boolean {
+    let body = this.#body;
+    let op = body.op(user);
+    if (op != IrOp.call_ref && op != IrOp.ret_call_ref) {
+      return false;
+    }
+    if (!isCalleeOnly(body, user, callee)) {
+      return false;
+    }
+    if (signatureTypeId < 0 ||
+        !(refTargetOf(body.typeTable[signatureTypeId]) is WasmSignature)) {
+      return false;
+    }
+    if (!this.#runsPerRead(user, read)) {
+      return false;
+    }
+    body.opcode[user] = if (op == IrOp.call_ref) {
+      IrOp.call_indirect as i32
+    } else {
+      IrOp.ret_call_indirect as i32
+    };
+    body.extra[body.a[user]] = read;
+    body.b[user] = signatureTypeId;
+    this.#counts.calls += 1;
+    return true;
+  }
+
+  /**
+   * The index to store in a slot in place of `value`: `value` itself
+   * when it was read from a slot, and the index of its function when
+   * it is a `ref_func`. Casts of either are looked through.
+   */
+  #indexFor(value: i32): i32 {
+    let body = this.#body;
+    var origin = value;
+    while (body.op(origin) == IrOp.ref_cast || body.op(origin) == IrOp.ref_as_non_null) {
+      origin = body.a[origin];
+    }
+    let op = body.op(origin);
+    if (op == IrOp.struct_get && this.#isSlot(body.b[origin])) {
+      return origin;
+    }
+    if (op == IrOp.const_i32 && body.typeId[origin] == this.#indexTypeId) {
+      // A `ref_func` that an earlier store made the index.
+      return origin;
+    }
+    if (op != IrOp.ref_func) {
+      throw new Error(`table dispatch: ${this.#name()} stores the value of ` +
+          `${irOpName(op)} in a function slot`);
+    }
+    let ref = body.refTable[body.b[origin]];
+    if (!(ref is IrRefFunc)) {
+      throw new Error('table dispatch: ref_func ref kind');
+    }
+    let users = this.#prepare();
+    let index = tableIndexOf(this.#wasm, ref.target);
+    for (var k = 0; k < users.count(origin); k += 1) {
+      if (!this.#storesInSlot(users.at(origin, k), origin)) {
+        // Something else uses the reference: it stays, and the index
+        // is a constant of its own.
+        return this.#add(origin, IrOp.const_i32, this.#indexTypeId, index, -1);
+      }
+    }
+    body.opcode[origin] = IrOp.const_i32 as i32;
+    body.typeId[origin] = this.#indexTypeId;
+    body.a[origin] = index;
+    body.b[origin] = -1;
+    return origin;
+  }
+
+  /** Makes an instruction that goes after `anchor` in its block. */
+  #add(anchor: i32, op: IrOp, typeId: i32, a: i32, b: i32): i32 {
+    let body = this.#body;
+    let inst = body.opcode.length;
+    body.opcode.push(op as i32);
+    body.typeId.push(typeId);
+    body.a.push(a);
+    body.b.push(b);
+    body.instBlock.push(this.#blockOf[anchor]);
+    this.#blockOf.push(this.#blockOf[anchor]);
+    this.#added.push(anchor);
+    this.#added.push(inst);
+    return inst;
+  }
+
+  /** Puts the added instructions into their blocks, each after the one it follows. */
+  #place(): void {
+    let body = this.#body;
+    let added = this.#added;
+    if (added.length == 0) {
+      return;
+    }
+    // A cast follows its `table_get`, which follows a read: several
+    // can follow one instruction, in the order they were added.
+    let followers = new HashMap<i32, GrowableArray<i32>>();
+    for (var k = 0; k < added.length; k += 2) {
+      let anchor = added[k];
+      if (let (true, list) = followers.get(anchor)) {
+        list.push(added[k + 1]);
+      } else {
+        let list = new GrowableArray<i32>();
+        list.push(added[k + 1]);
+        followers[anchor] = list;
+      }
+    }
+    let rebuilt = this.#scratch.i32();
+    for (let block in body.blocks) {
+      let {insts} = block;
+      for (let inst in insts) {
+        this.#placeWithFollowers(inst, followers, rebuilt);
+      }
+      if (rebuilt.length > insts.length) {
+        while (insts.length > 0) {
+          insts.pop();
+        }
+        for (let inst in rebuilt) {
+          insts.push(inst);
+        }
+      }
+      while (rebuilt.length > 0) {
+        rebuilt.pop();
+      }
+    }
+  }
+
+  #placeWithFollowers(inst: i32, followers: HashMap<i32, GrowableArray<i32>>,
+      out: GrowableArray<i32>): void {
+    out.push(inst);
+    if (let (true, list) = followers.get(inst)) {
+      for (let follower in list) {
+        this.#placeWithFollowers(follower, followers, out);
+      }
+    }
+  }
+
+  #name(): String {
+    return this.#func.name ?? '<unnamed>';
+  }
 }
 
 /** Whether `value` is the callee of the `call_ref` at `call` and none of its arguments. */
@@ -232,8 +590,4 @@ function isCalleeOnly(body: IrBody, call: i32, value: i32): boolean {
     }
   }
   return true;
-}
-
-function nameOf(func: WasmFunction): String {
-  return func.name ?? '<unnamed>';
 }

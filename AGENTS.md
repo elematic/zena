@@ -442,8 +442,9 @@ Subcommands (`./target/release/zena <subcommand>`):
     value the host hands it, and is still an error for a refinement type
     inside another type; `trust` builds the program as written
     (`docs/design/refinement-types.md`, "The host").
-  - `--dispatch <ref|table>`: How a call through a class's method table
-    reaches its function. With `ref`, the default, the method table
+  - `--dispatch <ref|table>`: How a call through a method table (a
+    class's or an interface's) or of a function value reaches its
+    function. With `ref`, the default, the method table or closure
     holds function references and the call is a `call_ref`. With `table`
     it holds indices into one function table and the call is a
     `call_indirect`, which Wasmtime runs faster
