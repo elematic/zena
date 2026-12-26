@@ -1,88 +1,41 @@
 /**
- * String literal, template literal, and tagged-template lowering,
- * split out of lowering.zena. Each function takes the shared LoweringContext;
- * bodies are streaming's shapes exactly (see the per-function docs).
+ * String literal, BigInt literal, template joining, value-to-string
+ * conversion, and tagged-template `TemplateStringsArray` helpers used by
+ * Open ZIR specialization and intrinsics.
  */
 import {
-  Expression, Identifier, SourceLocation, StringLiteral, TaggedTemplateExpression,
-  TemplateLiteral,
+  SourceLocation, StringLiteral, TaggedTemplateExpression,
 } from '../../ast.zena';
 import {
-  AnyRefType, ArrayType, ClassType, EnumType, FunctionType, InlineTupleType, InterfaceType,
-  NullType, RecordType, StringLiteralType, TemplateLiteralType, TupleType, Type, UnionType, baseType,
+  ClassType, EnumType, InlineTupleType, InterfaceType, NullType, RecordType,
+  StringLiteralType, TemplateLiteralType, TupleType, Type, UnionType, baseType,
 } from '../../types.zena';
 import { isStringPatternType } from '../../checker/template-literals.zena';
-import { Symbol } from '../../scope/symbol.zena';
-import { BoxAdaptation } from '../../semantic-model.zena';
 import {
-  ValType, ValTypeAnyRef, ValTypeEqRef, ValTypeI32, ValTypeI64, ValTypeRef, ValTypeRefNull,
-  ValTypeStructRef,
+  ValType, ValTypeAnyRef, ValTypeEqRef, ValTypeI32, ValTypeI64, ValTypeRef,
+  ValTypeRefNull, ValTypeStructRef,
 } from '../wasm.zena';
+import { WasmFunction, isValSubtype } from '../wasm-module.zena';
 import {
-  ClassCodegenInfo, WasmFunction, WasmGlobal, WasmSignature, WasmStruct,
-  asWasmSignature, asWasmStruct, isValSubtype,
-} from '../wasm-module.zena';
-import { bigIntLiteralCacheKey, getClassKey, getClassMethodKey, parseBigIntLiteralLimbs, templateConvertHelperName } from '../codegen-utils.zena';
+  bigIntLiteralCacheKey, getClassKey, getClassMethodKey,
+  parseBigIntLiteralLimbs, templateConvertHelperName,
+} from '../codegen-utils.zena';
 import {
-  eraseTypeParameters, findExtendedWellKnownInterface, findImplementedWellKnownInterface,
-  getNonNullableType, substituteTypeParamsInFunctionContext, typeToValTypeWithSub,
+  findExtendedWellKnownInterface, findImplementedWellKnownInterface,
+  getNonNullableType,
 } from '../type-mapping.zena';
-import { IrOp, IrRefField, IrRefFunc, IrRefGlobal, IrRefOpenMethod, IrRefType } from './ir.zena';
+import { IrOp, IrRefFunc, IrRefGlobal, IrRefOpenMethod, IrRefType } from './ir.zena';
 import { resolveClassMethodIn } from './concretize.zena';
-import { lowerExpr } from './lowering.zena';
 import {
   LoweringContext, StandInAbandon, noValues, oneValue, twoValues, typeParameterNameOf,
 } from './lowering-context.zena';
 import { WellKnown, isWellKnown } from '../../well-known.zena';
-import { growable } from 'zena:core';
+import { growable, i32ToString } from 'zena:core';
 import { targetUsesJsStrings } from '../../targets.zena';
 
 /**
- * A primitive interpolation the checker boxed for its tag
- * (`SemanticModel.getBoxAdaptation`): the value, then the box class's
- * constructor around it — `new Box<P>(value)` with the class resolved
- * in this function's context.
- */
-function lowerBoxedTemplateValue(cx: LoweringContext, sub: Expression, ba: BoxAdaptation) {
-  let resolved = eraseTypeParameters(cx.wasm,
-      substituteTypeParamsInFunctionContext(cx.wasm, cx.func, ba.box));
-  if (!(resolved is ClassType)) {
-    cx.fail('boxed interpolation class');
-  }
-  let cKey = getClassKey(resolved);
-  let ctorKey = getClassMethodKey(cKey, '<constructor>');
-  let ctor = if (let (true, c) = cx.wasm.classMethodMap.get(ctorKey)) c else null;
-  if (ctor == null) {
-    cx.fail('boxed interpolation constructor');
-  }
-  let sig = ctor.signature;
-  if (sig.params.length != 1 || sig.returns.length != 1) {
-    cx.fail('boxed interpolation constructor shape');
-  }
-  let valueVt = sig.params[0];
-  let value = lowerExpr(cx, sub, valueVt);
-  if (!isValSubtype(cx.valueTypeOf(value), valueVt)) {
-    cx.failConformance(value, valueVt, 'boxed interpolation value');
-  }
-  let args = growable<i32>([value]);
-  let boxed = cx.b.callFunc(cx.b.addRef(new IrRefFunc(ctor)), args, sig.returns[0]);
-  if (ba.targetInterface != null) {
-    let resolvedIface = eraseTypeParameters(cx.wasm,
-        substituteTypeParamsInFunctionContext(cx.wasm, cx.func, ba.targetInterface as Type));
-    if (!(resolvedIface is InterfaceType)) {
-      cx.fail('boxed interpolation interface');
-    }
-    return cx.packInterface(boxed, resolved, resolvedIface);
-  }
-  return boxed;
-}
-
-/**
  * A string literal: id lookup in the shared registry, then the
- * get_string_literal helper call. Same contract as streaming: the
- * registry is complete by construction, so a miss is a discovery bug
- * — a plain Error (not ZirUnsupported) fails the compile loudly
- * rather than falling back to a second storage story.
+ * get_string_literal helper call.
  */
 export function lowerStringLiteral(cx: LoweringContext, lit: StringLiteral): i32 {
   if (targetUsesJsStrings(cx.wasm.target)) {
@@ -127,10 +80,6 @@ export function lowerStringLiteral(cx: LoweringContext, lit: StringLiteral): i32
   let id = cx.b.constI32(litId, new ValTypeI32());
   let funcRef = cx.b.addRef(new IrRefFunc(helper));
   let call = cx.b.callFunc(funcRef, oneValue(id), helper.signature.returns[0]);
-  // The literal is a non-null String; the helper returns nullable.
-  // Re-assert so merges and returns type-check. Synthesized quasi
-  // literals (template parts) carry no checker type — strip via the
-  // value's own type instead.
   if (cx.func.model.getNodeType(lit) == null) {
     let stripped = cx.stripNonNull(call);
     cx.b.body.noteStringConstant(stripped, lit.value);
@@ -210,32 +159,6 @@ export function lowerBigIntLiteral(cx: LoweringContext, raw: String,
       new ValTypeRef(bigIntStruct) as ValType, loaded, -1);
 }
 
-/**
- * Template literals: quasi/expression parts in order, primitives
- * converted through the zena:string-convert helpers, then joined —
- * __concatN for 2..5 parts, else array.new_fixed + String.fromRawParts
- * (streaming's shape exactly).
- */
-export function lowerTemplateLiteral(cx: LoweringContext, tpl: TemplateLiteral): i32 {
-  if (tpl.quasis.length + tpl.expressions.length == 0) {
-    return lowerStringLiteral(cx, new StringLiteral('', tpl.loc));
-  }
-  if (tpl.expressions.length == 0) {
-    return lowerStringLiteral(cx,
-        new StringLiteral(tpl.quasis[0].cooked, tpl.loc));
-  }
-  let parts = new Array<i32>(tpl.expressions.length);
-  for (var i = 0; i < tpl.expressions.length; i += 1) {
-    parts.push(lowerStringLiteral(cx,
-        new StringLiteral(tpl.quasis[i].cooked, tpl.quasis[i].loc)));
-    parts.push(templateOperandString(cx, tpl.expressions[i]));
-  }
-  parts.push(lowerStringLiteral(cx, new StringLiteral(
-      tpl.quasis[tpl.quasis.length - 1].cooked,
-      tpl.quasis[tpl.quasis.length - 1].loc)));
-  return joinTemplateParts(cx, parts, cx.exprVt(tpl as Expression));
-}
-
 /** Joins string parts into one String via `__concat2..5` or `String.fromRawParts`. */
 export function joinTemplateParts(
   cx: LoweringContext,
@@ -258,9 +181,6 @@ export function joinTemplateParts(
       return cx.reassertNonNull(call, resultVt);
     }
   }
-  // fromRawParts is the concrete raw-array entry; the public fromParts
-  // is generic over the array representation and has no single
-  // signature to call by name.
   let fromPartsOpt = if (cx.wasm.stringClass != null) {
     let key = getClassMethodKey(
         getClassKey(cx.wasm.stringClass as ClassType), 'fromRawParts');
@@ -307,15 +227,6 @@ function isNullableRef(vt: ValType): boolean {
   };
 }
 
-function callUnaryToString(cx: LoweringContext, fn: WasmFunction, v: i32) {
-  if (fn.signature.params.length != 1 || fn.signature.returns.length != 1) {
-    cx.fail('unary method shape');
-  }
-  let recv = cx.coerceTo(v, fn.signature.params[0]);
-  let funcRef = cx.b.addRef(new IrRefFunc(fn));
-  return cx.b.callFunc(funcRef, oneValue(recv), fn.signature.returns[0]);
-}
-
 function convertClassToString(cx: LoweringContext, value: i32, ct: ClassType, loc: SourceLocation | null) {
   if (isWellKnown(WellKnown.StringClass, ct.name, ct.sourcePath)) {
     return value;
@@ -337,8 +248,6 @@ function convertClassToString(cx: LoweringContext, value: i32, ct: ClassType, lo
     }
   }
   if (cx.isStandIn(ct)) {
-    // A class argument with a `:toString` converts through it, and one
-    // without converts to its own name.
     throw new StandInAbandon(cx.b.sourceNode,
         `converts a value of \`${typeParameterNameOf(ct)}\` to a string, which needs a ` +
             "'toString' the type parameter's bound does not declare");
@@ -368,9 +277,6 @@ function convertNonNullValueToString(cx: LoweringContext, value: i32, tOpt: Type
   if (bt is ClassType) {
     return convertClassToString(cx, value, bt, loc);
   }
-  // String-backed enums, string literal types, template literal types, and
-  // string-pattern unions all erase to String at run time (i32-backed enums
-  // are already handled above via `templateConvertHelperName`).
   if (bt is EnumType || bt is StringLiteralType || bt is TemplateLiteralType ||
       isStringPatternType(bt)) {
     return value;
@@ -445,18 +351,6 @@ export function convertValueToString(cx: LoweringContext, value: i32, tOpt: Type
 }
 
 /**
- * A template interpolation as a String value: delegates to convertValueToString.
- */
-function templateOperandString(cx: LoweringContext, expr: Expression): i32 {
-  let value = lowerExpr(cx, expr, null);
-  let tOpt = cx.substitutedNodeType(expr);
-  if (tOpt == null) {
-    cx.fail('untyped template operand');
-  }
-  return convertValueToString(cx, value, tOpt, expr.loc);
-}
-
-/**
  * Builds or loads the lazily-initialized `TemplateStringsArray` cached in
  * `expr`'s pre-registered global (`wasm.templateLiteralGlobals`).
  */
@@ -483,9 +377,6 @@ export function lowerTaggedTemplateTsa(cx: LoweringContext,
     cx.fail('string struct missing');
   }
   let stringStruct = strInfoOpt.structType;
-  // TemplateStringsArray's #strings/#raw are ImmutableArray<String>,
-  // so the constant tables build as `(array (ref null $String))` —
-  // the immutable form.
   let stringsArr = cx.wasm.getArray(
       new ValTypeRefNull(stringStruct) as ValType, false);
   let gOpt = if (cx.wasm.templateLiteralGlobals.has(expr)) {
@@ -498,7 +389,6 @@ export function lowerTaggedTemplateTsa(cx: LoweringContext,
   }
   let g = gOpt;
 
-  // Lazy init: build the TSA on first evaluation, cache it.
   let cached = cx.b.emit(IrOp.global_get, g.type, -1,
       cx.b.addRef(new IrRefGlobal(g)));
   let isNull = cx.b.emit(IrOp.ref_is_null, new ValTypeI32(), cached, -1);
@@ -567,108 +457,4 @@ export function lowerTaggedTemplateTsa(cx: LoweringContext,
       cx.b.addRef(new IrRefGlobal(g)));
   return cx.b.emit(IrOp.ref_as_non_null,
       new ValTypeRef(tsaStruct) as ValType, tsaLoaded, -1);
-}
-
-/**
- * Tagged templates: the TemplateStringsArray is built once and
- * cached in the expression's pre-registered global (discovery
- * created it); the interpolated values become a FixedArray typed by
- * the tag's second parameter; then the tag is called — directly for
- * top-level functions, through the closure pair for local values.
- * Streaming's shape throughout, including the lazy-init null check.
- */
-export function lowerTaggedTemplate(cx: LoweringContext,
-    expr: TaggedTemplateExpression): i32 {
-  let tsa = lowerTaggedTemplateTsa(cx, expr);
-
-  // Interpolated values, typed by the tag's second parameter.
-  let calleeType = cx.func.model.getNodeType(expr.tag);
-  var valueType: Type = new AnyRefType();
-  if (calleeType is FunctionType) {
-    if (calleeType.parameters.length >= 2) {
-      let vp = baseType(calleeType.parameters[1]);
-      if (vp is ClassType) {
-        let targs = vp.typeArguments;
-        if (targs != null && targs.length > 0) {
-          valueType = targs[0];
-        }
-      } else if (vp is ArrayType) {
-        valueType = vp.elementType;
-      }
-    }
-  }
-  let valVt = typeToValTypeWithSub(cx.wasm, valueType, cx.func);
-  cx.requireSupported(valVt, 'tagged template value type');
-  let valuesArr = cx.wasm.getArray(valVt, true);
-  let valueParts = new Array<i32>();
-  for (let sub in expr.quasi.expressions) {
-    let box = cx.func.model.getBoxAdaptation(sub);
-    let v = if (box != null) {
-      lowerBoxedTemplateValue(cx, sub, box)
-    } else {
-      lowerExpr(cx, sub, valVt)
-    };
-    if (!isValSubtype(cx.valueTypeOf(v), valVt)) {
-      cx.failConformance(v, valVt, 'tagged template value type');
-    }
-    valueParts.push(v);
-  }
-  let values = cx.b.emit(IrOp.array_new_fixed,
-      new ValTypeRef(valuesArr) as ValType,
-      cx.b.pushArgList(valueParts),
-      cx.b.addRef(new IrRefType(valuesArr)));
-
-  // Call the tag.
-  if (!(expr.tag is Identifier)) {
-    cx.fail('tagged template tag kind');
-  }
-  let symOpt = cx.func.model.resolve(expr.tag);
-  if (symOpt == null) {
-    cx.fail('tagged template tag unresolved');
-  }
-  let resolved = symOpt.resolveTarget();
-  let callArgs = twoValues(tsa, values);
-  if (let (true, target) = cx.wasm.functionMap.get(resolved.id)) {
-    let sig = target.signature;
-    if (sig.params.length != 2 || sig.returns.length > 1) {
-      cx.fail('tagged template tag shape');
-    }
-    let resultType = if (sig.returns.length == 1) sig.returns[0] else null;
-    return cx.b.callFunc(
-        cx.b.addRef(new IrRefFunc(target)), callArgs, resultType);
-  }
-  // A local value: call through its closure pair.
-  let callee = if (cx.env.has(resolved.id)) cx.env[resolved.id] else -1;
-  if (callee < 0) {
-    cx.fail('tagged template tag target');
-  }
-  let structOpt = asWasmStruct(cx.valueTypeOf(callee));
-  if (structOpt == null) {
-    cx.fail('tagged template tag kind');
-  }
-  let closureStruct = structOpt;
-  if (closureStruct.fields.length != 2) {
-    cx.fail('tagged template tag kind');
-  }
-  let sigOpt = asWasmSignature(closureStruct.fields[0].type);
-  if (sigOpt == null) {
-    cx.fail('tagged template tag kind');
-  }
-  let csig = sigOpt;
-  if (csig.params.length != 3 || csig.returns.length > 1) {
-    cx.fail('tagged template tag shape');
-  }
-  let ctxVal = cx.b.emit(IrOp.struct_get, closureStruct.fields[1].type,
-      callee, cx.b.addRef(new IrRefField(closureStruct, 'ctx')));
-  let funcVal = cx.b.emit(IrOp.struct_get, closureStruct.fields[0].type,
-      callee, cx.b.addRef(new IrRefField(closureStruct, 'func')));
-  let clArgs = growable<i32>([ctxVal, tsa, values]);
-  for (var i = 1; i < csig.params.length; i += 1) {
-    if (!isValSubtype(cx.valueTypeOf(clArgs[i]), csig.params[i])) {
-      cx.failConformance(clArgs[i], csig.params[i],
-          'tagged template argument type');
-    }
-  }
-  let resultType = if (csig.returns.length == 1) csig.returns[0] else null;
-  return cx.b.callRef(funcVal, clArgs, resultType);
 }

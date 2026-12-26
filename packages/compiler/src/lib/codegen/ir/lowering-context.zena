@@ -1,54 +1,45 @@
 /**
- * The single shared surface that split-out lowering modules see.
- * FunctionLowerer cannot be imported by them (import cycle with
- * lowering.zena), so the mutually-recursive core arrives as closures,
- * while the builder, module, and function are direct fields. Every
- * split module shares THIS type — a new module extends it with more
- * closures rather than minting its own context (ir/intrinsics.zena
- * predates this and keeps its narrower IntrinsicCx).
+ * Shared lowering context passed to IR emission/specialization helpers
+ * (`open-specialize.zena`, `equality.zena`, `operators.zena`, `templates.zena`,
+ * `control-flow.zena`, `intrinsics.zena`, `message-codec.zena`, `lowering.zena`).
  */
-import { Set, HashMap, HashSet } from 'zena:collections';
+import { HashMap, HashSet, Map, Set } from 'zena:collections';
+import { Expression, Node } from '../../ast.zena';
 import {
-  AssignmentExpression, BindingPattern, CallExpression, Expression, FunctionExpression, Identifier, IdentifierPattern, IndexExpression, MemberExpression, Node, Statement, VariableDeclaration,
-} from '../../ast.zena';
-import {
-  ClassInvariantInfo, ClassType, FunctionType, InterfaceType, MethodInfo, NullType, RecordType, ThisType, TupleType,
-  Type, UnionType, baseType, typeContainsTypeParameter, typeToString,
+  ClassType, FunctionType, InterfaceType, MethodInfo, NullType, RecordType,
+  ThisType, TupleType, Type, UnionType, baseType, typeContainsTypeParameter,
+  typeToString,
 } from '../../types.zena';
 import {
-  ValType, ValTypeAnyRef, ValTypeEqRef, ValTypeF32, ValTypeF64,
-  ValTypeI32, ValTypeI64, ValTypeV128, ValTypeRef, ValTypeRefNull,
-  ValTypeRefExtern, ValTypeExternRef,
-  ValTypeStructRef, ValTypeNullRef, ValTypeVoid, isRefValType, refTargetOf,
+  ValType, ValTypeAnyRef, ValTypeEqRef, ValTypeExternRef, ValTypeF32,
+  ValTypeF64, ValTypeI32, ValTypeI64, ValTypeNullRef, ValTypeRef,
+  ValTypeRefExtern, ValTypeRefNull, ValTypeStructRef, ValTypeV128,
+  ValTypeVoid, isRefValType, refTargetOf,
 } from '../wasm.zena';
 import {
-  substituteTypeParamsInFunctionContext, typeToValTypeWithSub,
-  recordWasmFields, sortedOptionalNames, InlineLayout, unwrapExtensionType,
-  classCanBeHeldIn, getNonNullableType, unionInterfaces,
+  classCanBeHeldIn, getNonNullableType, recordWasmFields, sortedOptionalNames,
+  substituteTypeParamsInFunctionContext, typeToValTypeWithSub, unionInterfaces,
+  unwrapExtensionType,
 } from '../type-mapping.zena';
-import { IrOp } from './ir.zena';
 import {
-  WasmModule, WasmFunction, WasmSignature, ClassCodegenInfo,
-  RecordDispatchInfo, WasmField, WasmGlobal, WasmStruct, asWasmSignature,
-  asWasmStruct, isValSubtype,
-  valTypeIdentical,
-  sortWasmFields, typeTestSlotName, rootStruct, TypeTestCandidate,
+  IrInterfaceCallSite, IrOp, IrRecordReadSite, IrRefField, IrRefFunc,
+  IrRefGlobal, IrRefOpenMethod, IrRefOpenTypeTest, IrRefType, IrSources,
+  IrTypeTestSite,
+} from './ir.zena';
+import {
+  ClassCodegenInfo, RecordDispatchInfo, TypeTestCandidate, WasmField,
+  WasmFunction, WasmGlobal, WasmModule, WasmSignature, WasmStruct,
+  asWasmSignature, asWasmStruct, isValSubtype, rootStruct, sortWasmFields,
+  typeTestSlotName, valTypeIdentical,
 } from '../wasm-module.zena';
-import { getCellKey, getCellStruct } from '../type-mapping.zena';
 import {
-  getClassInterfaceKey, getClassKey, getClassMethodKey, getInterfaceKey,
-  getSignatureKey, ClassKey, ClassMethodKey, InterfaceKey, unwrapAliases, mentionsClassIn,
+  ClassKey, ClassMethodKey, InterfaceKey, getClassInterfaceKey, getClassKey,
+  getClassMethodKey, getInterfaceKey, getSignatureKey, mentionsClassIn,
+  unwrapAliases,
 } from '../codegen-utils.zena';
-import { IrInterfaceCallSite, IrRecordReadSite, IrRefField, IrRefFunc, IrRefGlobal, IrRefOpenMethod, IrRefOpenTypeTest, IrRefType, IrSources, IrTypeTestSite } from './ir.zena';
 import { resolveClassMethodIn } from './concretize.zena';
 import { IrBuilder } from './builder.zena';
-import { ClassMutationInfo } from './invariants.zena';
 import { Symbol, SymbolId } from '../../scope/symbol.zena';
-import { walkEnter } from '../../visitor.zena';
-import { NodeMap } from '../../node-map.zena';
-// Imported back across the module cycle: lowering.zena imports this
-// module (docs/design/import-cycles.md).
-import { FunctionLowerer, lowerExpr, MultiValues, readClassMember } from './lowering.zena';
 import { growable } from 'zena:core';
 
 /**
@@ -102,127 +93,6 @@ function functionMentionsStandIn(wasm: WasmModule, func: WasmFunction): boolean 
   return ct != null && mentionsClassIn(ct, standIns);
 }
 
-/** One loop's break/continue targets and carried symbols. */
-export final class LoopCtx {
-  /** Where `continue` jumps: the header for while, the update block for for. */
-  continueTarget: i32;
-  exit: i32;
-  carried: GrowableArray<SymbolId>;
-  new(this.continueTarget, this.exit, this.carried);
-}
-
-/**
- * A `try` region with a finalizer, while its protected part lowers.
- *
- * The finalizer is emitted ONCE, in `dispatch`, which every way out of
- * the region reaches: normal completion, the region's handler edge,
- * and each `return`/`break`/`continue` that leaves it. `codeVar` says
- * which — the dispatch replays it after the finalizer has run (see
- * `lowerTryFinally`). Innermost scope last; an exit replayed at one
- * dispatch re-enters this list truncated, so nested finalizers run
- * inside-out with no duplicated code.
- */
-export final class FinallyScope {
-  /** The block holding the finalizer and the exit replay. */
-  dispatch: i32;
-  /** Holds a `finallyExit*` code: which exit the dispatch must replay. */
-  codeVar: i32;
-  /**
-   * `cx.loops.length` on entry. A `break`/`continue` whose target loop
-   * was opened before that leaves this region and owes the finalizer;
-   * one opened inside the region does not.
-   */
-  loopDepth: i32;
-  /** Holds the returned value; allocated by the first `return` out. */
-  var returnVar = -1;
-  /** One variable per result for a MULTI-VALUE return out — the same
-   * parking, one var per slot. Exclusive with returnVar: a function's
-   * signature is either single- or multi-result. */
-  var returnVars: GrowableArray<i32> | null = null;
-  /** False when nothing completes the protected part normally (every
-   * path threw or left) — then the try has no continuation at all. */
-  var exitsNormally = false;
-  var exitsByReturn = false;
-  var exitsByBreak = false;
-  var exitsByContinue = false;
-  new(this.dispatch, this.codeVar, this.loopDepth);
-}
-
-/**
- * The lazily-materialized join point of a value-producing control-flow
- * expression (if/try/match) or a merging statement. Arms br to it with
- * the tracked symbols' current values (plus the arm's result in value
- * position); it exists only once some arm actually reaches it.
- */
-export final class MergeState {
-  syms: GrowableArray<SymbolId>;
-  isVoid: boolean;
-  resultVt: ValType | null;
-  var block = -1;
-  var params: GrowableArray<i32> | null = null;
-  var resultParam = -1;
-  /**
-   * Set when the merged value is a record a core returns as its fields:
-   * the arms pass the fields (mergeArmFields), one parameter each, in
-   * place of the record.
-   */
-  var fields: RecordDispatchInfo | null = null;
-  var fieldParams: GrowableArray<i32> | null = null;
-  /**
-   * Set when the expression is a returned inline value: each arm
-   * returns its own value (`returnInlineTail`), so no arm reaches the
-   * merge with one.
-   */
-  var returnTail = false;
-  /**
-   * Set when the merged value is an inline value held in slots: the
-   * arms pass their slots (mergeArmSlots), one parameter each.
-   */
-  var slots: ResultSlots | null = null;
-  var slotParams: GrowableArray<i32> | null = null;
-  new(this.syms, this.isVoid, this.resultVt);
-}
-
-/**
- * The slots an inline `if` or `match` is lowered into, in a `let` or as
- * an argument (docs/design/inline-parameters.md): `slotVts` of the
- * inline layout `layout`, null for a positional multi-value.
- */
-export final class ResultSlots {
-  layout: InlineLayout | null;
-  slotVts: GrowableArray<ValType>;
-  new(this.layout, this.slotVts);
-}
-
-/** A lowered let-condition: the flag plus bindings to apply in the
- * SUCCESS block only — coercing an exhausted iterator's null payload
- * would trap if emitted before the flag branch. */
-export final class LetCondBinds {
-  cond: i32;
-  syms: GrowableArray<Symbol>;
-  values: GrowableArray<i32>;
-  vts: GrowableArray<ValType>;
-  /** Nested destructuring elements, tested/bound in the taken block. */
-  patterns: GrowableArray<Node>;
-  patternValues: GrowableArray<i32>;
-  /**
-   * The source when it holds an owner: the pattern consumes it, so the
-   * not-taken side releases it whole and the taken side releases the
-   * owners no name took (`ownerKept` holds the paths the pattern bound,
-   * for the members `ownerAllowed` keeps).
-   */
-  var ownerSource: MultiValues | null = null;
-  var ownerAllowed: GrowableArray<boolean> | null = null;
-  var ownerKept: HashSet<String> | null = null;
-  /**
-   * The type of the value a whole-value pattern tests (`if (let Note
-   * {length} = held)`), for `openPatternSubject`; null for the patterns
-   * of elements and fields.
-   */
-  var subjectType: Type | null = null;
-  new(this.cond, this.syms, this.values, this.vts, this.patterns,
-      this.patternValues);
-}
 
 /**
  * An exploded parameter's record, rebuilt on entry to the core, and the
@@ -234,49 +104,24 @@ export final class ExplodedRecord {
   new(this.dispatch, this.values);
 }
 
-/**
- * How an inline `var` crosses a join (#813, docs/design/inline-parameters.md):
- * as its slots, one block parameter of `slotTypes` each. `slotsOf` reads
- * the slots of the env entry the var has, `bind` makes an env entry from
- * slots, and `write` lowers a value written to the var (its initializer
- * or an assignment) to an env entry.
- */
-export final class InlineVar {
-  slotTypes: GrowableArray<ValType>;
-  slotsOf: (entry: i32) => GrowableArray<i32>;
-  bind: (slots: GrowableArray<i32>) => i32;
-  write: (value: Expression) => i32;
-  new(this.slotTypes, this.slotsOf, this.bind, this.write);
-}
 
 export final class LoweringContext {
   b: IrBuilder;
   wasm: WasmModule;
   func: WasmFunction;
-  // ---- Mutable per-function lowering state (single-homed HERE; the
-  // coordinator and every split module read and write the same
-  // instance). SSA construction is the structured-AST form: `env`
-  // maps each variable symbol to its current value.
-  var env = new Map<SymbolId, i32>();
   /** Pre-lowered expression values injected by Open ZIR specialization when delegating to `intrinsics.zena`. */
   var preloweredExprs: HashMap<i32, i32> | null = null;
   /**
    * While a host constructor lowers a field decorator's initializers:
-   * the application (the intermediate class) they belong to, which is
-   * what `context` in such an initializer refers to. A decorator's
-   * method or accessor body reads its application from
-   * `func.declaringType` instead.
+   * the application (the intermediate class) they belong to.
    */
   var decoratorApplication: ClassType | null = null;
-  /** Symbols behind env entries, for binding-type lookups at merges. */
-  symbols = new Map<SymbolId, Symbol>();
+  /** True while lowering an invariant condition itself (prevents re-entry). */
+  var inInvariantCheck: boolean = false;
   /**
    * In an exploded core (ExplosionSpec), the record rebuilt on entry
    * for each exploded parameter, keyed by that record's value id, to
    * the field values it was built from.
-   * `recordDispatchRead` answers a read off one of these records with
-   * the field value, so the rebuilt record has no uses and DCE deletes
-   * it.
    */
   explodedRecords = new Map<i32, ExplodedRecord>();
   /**
@@ -285,56 +130,9 @@ export final class LoweringContext {
    * hold a fat pointer of any interface (`openPatternSubject`).
    */
   patternInstances = new HashMap<i32, i32>();
-
-  /**
-   * An inline parameter or `let`'s slots, by its symbol
-   * (docs/design/inline-parameters.md). Its env entry is NO_VALUE: every
-   * reader that takes a multi-value source reads these, and a use that
-   * needs one value boxes them.
-   */
-  inlineBindings = new Map<SymbolId, MultiValues>();
-  /**
-   * How each inline `var` crosses a join (#813). Its env entry changes
-   * with every write, and the env is saved and restored around every
-   * branch, so the entry itself carries the current value: a record
-   * held as its fields, or, for slots, `holdSlots`'s handle on one of
-   * `#slotStates`.
-   */
-  inlineVars = new Map<SymbolId, InlineVar>();
-  #slotStates = new Array<MultiValues>();
-
-  /**
-   * An env entry for an inline var holding `slots`: a handle below -1
-   * (lowering.zena's NO_VALUE), so it is never taken for a value id. A
-   * state is never changed after it is recorded, so a restored env sees
-   * the slots it saw when it was saved.
-   */
-  holdSlots(slots: MultiValues): i32 {
-    this.#slotStates.push(slots);
-    return -1 - this.#slotStates.length;
-  }
-
-  /** The slots a `holdSlots` handle stands for. */
-  heldSlots(handle: i32): MultiValues {
-    let index = -2 - handle;
-    if (index < 0 || index >= this.#slotStates.length) {
-      this.fail('inline var handle');
-    }
-    return this.#slotStates[index];
-  }
-
-  loops = new Array<LoopCtx>();
-  /** Enclosing scopes whose normal-exit drops run before `returnInlineTail` returns. */
-  tailExitScopes = new Array<Node>();
-  /** Values piped by enclosing |> expressions; $ reads the top. */
-  pipelineValues = new Array<i32>();
   /**
    * Values known to be EXACTLY their class (freshly constructed by
-   * struct.new in this function, or a singleton global). A method
-   * call on an exact receiver never needs the vtable, even when
-   * subclasses override the slot — no subclass instance can be here.
-   * Merges, cells, and casts produce new ids, so exactness is
-   * conservatively local.
+   * struct.new in this function, or a singleton global).
    */
   exactValues = new Set<i32>();
   /**
@@ -343,47 +141,9 @@ export final class LoweringContext {
    * again.
    */
   var recordedSiteDepth = 0;
-  /**
-   * For each clause the function takes on from an interface's method,
-   * the interface as the function's class implements it. In that clause
-   * `this` is a value of the interface, so while it is lowered
-   * (`thisAsInterface`) `this` reads the receiver packed as one.
-   */
-  interfaceClauses = new NodeMap<InterfaceType>();
-  var thisAsInterface: InterfaceType | null = null;
-  /**
-   * True while the `where` condition of a value's refinement type is
-   * lowered as a fact (`lowerRefinementFact`). No fact is emitted for
-   * a value inside it: a condition can call a function that returns a
-   * value of its own type, and the fact for that value would lower the
-   * condition again without end.
-   */
-  var inRefinementFact = false;
   var reachable = true;
   /** The receiver value for instance methods; -1 elsewhere. */
   var thisValue = -1;
-  /**
-   * The owning FunctionLowerer (the coordinator in lowering.zena,
-   * named here across the import cycle's back edge). Assigned when
-   * the coordinator builds its context.
-   */
-  var host: FunctionLowerer | null = null;
-
-  /**
-   * Active mutable `#`-private invariants to enforce in the current
-   * constructor or mutating non-private method/accessor; null otherwise.
-   */
-  var activeMutableInvariants: GrowableArray<ClassInvariantInfo> | null = null;
-  var mutableInvariantsClass: ClassType | null = null;
-  var watchedFields: HashSet<String> | null = null;
-  var classMutationInfo: ClassMutationInfo | null = null;
-  /** True once a watched `#` field may have been modified (or in a ctor body). */
-  var watchedFieldDirty: boolean = false;
-  /** True while lowering an invariant condition itself (prevents re-entry). */
-  var inInvariantCheck: boolean = false;
-  /** Nesting depth of `try ... catch` bodies (uncaught throws have depth 0). */
-  var tryCatchDepth: i32 = 0;
-
   /**
    * Whether the function is lowered at a stand-in type argument, its
    * own or its class's (docs/design/library-proofs.md, "Stand-in type
@@ -726,38 +486,6 @@ export final class LoweringContext {
    * access node (it must be accessible to type the chain), but the
    * whole point of `?.` is that the runtime value may be null — the
    * re-assert would trap before the null test. Identifier and
-   * global receivers read raw; other expressions produce their own
-   * (nullable) values.
-   */
-  chainReceiver(obj: Expression): i32 {
-    if (obj is Identifier) {
-      let sym = this.func.model.resolve(obj);
-      if (sym != null) {
-        let resolved = sym.resolveTarget();
-        if (this.env.has(resolved.id)) {
-          var value = this.env[resolved.id];
-          if (this.isCelled(resolved.id)) {
-            value = this.cellRead(value);
-          }
-          return value;
-        }
-        if (let (true, getter) = this.wasm.moduleAccessorGetters.get(resolved.id)) {
-          return this.b.callFunc(this.b.addRef(new IrRefFunc(getter)),
-              noValues(), getter.signature.returns[0]);
-        }
-        if (let (true, g) = this.wasm.globalMap.get(resolved.id)) {
-          if (g.lazyGetter != null) {
-            let lg = g.lazyGetter as WasmFunction;
-            return this.b.callFunc(this.b.addRef(new IrRefFunc(lg)),
-                noValues(), lg.signature.returns[0]);
-          }
-          let globalRef = this.b.addRef(new IrRefGlobal(g));
-          return this.b.emit(IrOp.global_get, g.type, -1, globalRef);
-        }
-      }
-    }
-    return lowerExpr(this, obj, null);
-  }
 
   /**
    * The ClassType a lowered receiver value actually carries: struct
@@ -950,30 +678,6 @@ export final class LoweringContext {
     return this.b.callRef(getter, oneValue(instance), getterSig.returns[0]);
   }
 
-  /**
-   * A class field/getter read by name on an already-lowered receiver
-   * value: physical field first, else a registered non-static getter
-   * up the super chain.
-   */
-  /**
-   * The property `propName` of `receiver`, for an object pattern's
-   * property `access`: of a class value, read as `.` reads it, accessor
-   * or field; of any other struct, its field.
-   */
-  objectPropertyRead(access: Node, propName: String, receiver: i32): i32 {
-    let ctOpt = this.classTypeOfValue(receiver);
-    if (ctOpt != null) {
-      return readClassMember(this, access, propName, receiver, ctOpt);
-    }
-    let stOpt = asWasmStruct(this.valueTypeOf(receiver));
-    if (stOpt == null || stOpt.fieldIndexByName(propName) < 0) {
-      this.fail('destructuring source kind');
-    }
-    let st = stOpt;
-    let fieldRef = this.b.addRef(new IrRefField(st, propName));
-    return this.b.emit(IrOp.struct_get,
-        this.fieldValType(st, propName), receiver, fieldRef);
-  }
 
   /**
    * The instance behind `value`, when its wasm type IS an interface fat
@@ -1856,18 +1560,6 @@ export final class LoweringContext {
         growable<i32>([left, right]), 'operator');
   }
 
-  /**
-   * Direct or virtual call to a unary class operator member (`-a` as
-   * `a.-()`). Mirrors `operatorMemberOn` with a receiver-only signature.
-   */
-  unaryOperatorMemberOn(opMember: String, operand: i32,
-      operandCt: ClassType, chosenFt: FunctionType | null = null): i32 {
-    let slotName = if (chosenFt != null) opMember + getSignatureKey(chosenFt) else opMember;
-    let fromValue = if (operandCt.isExtension) null else this.classTypeOfValue(operand);
-    let recvCt = fromValue ?? operandCt;
-    return this.#callOperatorMember(opMember, slotName, recvCt,
-        oneValue(operand), 'unary operator');
-  }
 
   /**
    * A call of the class operator member `opMember` (`slotName` names an
@@ -1903,37 +1595,6 @@ export final class LoweringContext {
     );
   }
 
-  /** Symbols assigned anywhere inside `node` that are locals in scope. */
-  assignedEnvSyms(node: Node): GrowableArray<SymbolId> {
-    let result = new Array<SymbolId>();
-    this.appendAssignedEnvSyms(node, result);
-    return result;
-  }
-
-  appendAssignedEnvSyms(node: Node, out: GrowableArray<SymbolId>): void {
-    let seen = new Set<SymbolId>();
-    for (let existing in out) {
-      seen.add(existing);
-    }
-    walkEnter(node, (n) => {
-      if (n is AssignmentExpression) {
-        if (n.left is Identifier) {
-          let sym = this.func.model.resolve(n.left);
-          if (sym != null) {
-            let resolved = sym.resolveTarget();
-            // Celled bindings mutate their heap cell, not the env
-            // entry, so they never need merge parameters.
-            if (this.env.has(resolved.id) && !seen.has(resolved.id) &&
-                !this.isCelled(resolved.id)) {
-              seen.add(resolved.id);
-              out.push(resolved.id);
-              this.symbols[resolved.id] = resolved;
-            }
-          }
-        }
-      }
-    });
-  }
 
   coerceTo(value: i32, target: ValType): i32 {
     let vt = this.valueTypeOf(value);
@@ -2133,154 +1794,6 @@ export final class LoweringContext {
     return value;
   }
 
-  conformToBinding(value: i32, bindingVt: ValType): i32 {
-    let have = this.valueTypeOf(value);
-    if (this.refConforms(have, bindingVt)) {
-      return value;
-    }
-    if (have is ValTypeRefNull && bindingVt is ValTypeRef) {
-      // Nullable value into a non-null binding: the checker proved
-      // this init non-null; re-assert (same-target) or cast down.
-      let nn = new ValTypeRef(have.target) as ValType;
-      if (isValSubtype(nn, bindingVt)) {
-        return this.reassertNonNull(value, nn);
-      }
-    }
-    if (have is ValTypeExternRef && bindingVt is ValTypeRefExtern) {
-      let nn = new ValTypeRefExtern() as ValType;
-      return this.reassertNonNull(value, nn);
-    }
-    if (isRefValType(have)) {
-      // A binding declared at an interface some test reads type info
-      // for, initialized from a value the checker narrowed to it: pack
-      // through the class's type info.
-      let packed = this.typeTestPackForSlot(value, bindingVt);
-      if (packed >= 0) {
-        return packed;
-      }
-    }
-    let copied = this.copyTuple(value, have, bindingVt, 'binding value type');
-    if (copied >= 0) {
-      return copied;
-    }
-    if (isRefValType(have) && isValSubtype(bindingVt, have)) {
-      return this.b.emit(IrOp.ref_cast, bindingVt, value,
-          this.b.internType(bindingVt));
-    }
-    this.fail('binding value type');
-  }
-
-  bindPatternSym(sym: Symbol, value: i32): void {
-    let bindingType = this.func.model.getBindingType(sym);
-    if (bindingType == null) {
-      this.fail('untyped match binding');
-    }
-    let bindingVt = typeToValTypeWithSub(this.wasm, bindingType, this.func);
-    if (bindingVt is ValTypeVoid) {
-      // A zero-width binding (a void lane's) holds nothing; a celled
-      // one stays a loud miss, like every celled zero-width binding.
-      if (this.isCelled(sym.id)) {
-        this.fail('celled zero-width binding');
-      }
-      // -1 is lowering.zena's NO_VALUE; the value cannot cross this
-      // module cycle's back edge (module-level bindings may not).
-      this.env[sym.id] = -1;
-      this.symbols[sym.id] = sym;
-      return;
-    }
-    this.requireSupported(bindingVt, 'match binding type');
-    var bound = value;
-    let have = this.valueTypeOf(value);
-    if (!valTypeIdentical(have, bindingVt) && !this.refConforms(have, bindingVt)) {
-      let wantRef = bindingVt is ValTypeRef || bindingVt is ValTypeRefNull;
-      if (!isRefValType(have) || !wantRef) {
-        this.fail('match binding coercion');
-      }
-      // `case I as x` on a value that is not an `I` fat pointer: the
-      // test that got here read the class's type info, and the binding
-      // packs the same way.
-      let packed = this.typeTestPackForSlot(value, bindingVt);
-      bound = if (packed >= 0) packed else this.b.emit(IrOp.ref_cast,
-          bindingVt, value, this.b.internType(bindingVt));
-    }
-    this.nameValue(bound, sym);
-    if (this.isCelled(sym.id)) {
-      this.env[sym.id] = this.cellAlloc(bindingVt, bound);
-    } else {
-      this.env[sym.id] = bound;
-    }
-    this.symbols[sym.id] = sym;
-  }
-
-  /**
-   * Celled = captured by a closure and assigned after some closure
-   * captured it, on either side of the boundary (capturedInCell). The
-   * variable lives in a heap cell shared through closure contexts; the
-   * environment maps the symbol to the cell REFERENCE, so reads and
-   * writes go through the cell's `value` field. The reference is an
-   * invariant SSA value, so a celled binding is no merge parameter,
-   * with one exception: a `for` header's variable gets a fresh cell
-   * each iteration, and the loop carries it (lowerFor).
-   */
-  isCelled(symId: SymbolId): boolean {
-    return this.wasm.mutableCapturedSymbols.has(symId);
-  }
-
-  /**
-   * Cells pre-allocated (empty) by precellBindings, awaiting their
-   * declaration's write-through. Consumed there, so a re-lowered
-   * declaration (none today) or later shadowing allocates fresh.
-   */
-  precelledBindings = new Set<SymbolId>();
-
-  /**
-   * Enclosing locals assigned inside an ACTIVE `try` body, mapped to
-   * the mutable variable mirroring them (ir.md §5.1).
-   *
-   * The binding stays an ordinary SSA variable everywhere — reads,
-   * merges and loop carries are untouched, so there is no cost to
-   * reading one. The mirror exists for the handler alone, which no SSA
-   * edge can reach carrying the body's assignments: the protected edge
-   * leaves from anywhere in the region and can only carry values live
-   * at its entry. So every assignment ALSO writes the variable, and
-   * the handler seeds its environment by reading it back.
-   *
-   * Nested tries share one variable per symbol: the innermost handler
-   * wants the same "last value written" the outer one does.
-   */
-  tryVars = new Map<SymbolId, i32>();
-
-  /**
-   * The `finally` regions enclosing the statement being lowered,
-   * innermost last. Non-empty means an exit out of one of them —
-   * `return` always, `break`/`continue` when their loop was opened
-   * outside — must run finalizers instead of branching to its target,
-   * which `returnThroughFinally`/`breakThroughFinally`/
-   * `continueThroughFinally` (control-flow.zena) arrange.
-   */
-  finallyScopes = new Array<FinallyScope>();
-
-  /**
-   * `var` owner bindings whose release region is open around the
-   * statements being lowered, so a nested statement list — a `using`
-   * region's rest, a value block — opens no second region for one and
-   * releases its value twice on unwind (control-flow.zena
-   * `lowerStatementRange`).
-   */
-  openVarDrops = new Set<i32>();
-
-  /**
-   * Mirrors a newly stored value into the symbol's try variable, when
-   * it has one. Every site that stores an SSA value for a symbol into
-   * `env` must call this — a missed one leaves the handler reading a
-   * stale value.
-   */
-  noteVarWrite(symId: SymbolId, value: i32): void {
-    if (let (true, varId) = this.tryVars.get(symId)) {
-      this.b.varSet(varId,
-          this.conformToSlot(value, this.b.body.varTypes[varId], 'try var type'));
-    }
-  }
 
   /**
    * Records that `value` is the value of `variable`, when the body
@@ -2293,240 +1806,6 @@ export final class LoweringContext {
     }
   }
 
-  /** `nameValue` for the variable `symId` names, when it is known. */
-  nameValueOf(value: i32, symId: SymbolId): void {
-    let {sources} = this.b.body;
-    if (sources == null) { return; }
-    if (let (true, variable) = this.symbols.get(symId)) {
-      sources.name(value, variable);
-    }
-  }
-
-  /**
-   * Allocates the mutable variable mirroring `symId` in a protected
-   * region (`tryVars`), holding `symId`'s value now.
-   */
-  newTryVar(symId: SymbolId): i32 {
-    let vt = this.bindingValType(symId);
-    let varId = this.b.newVar(vt);
-    this.b.varSet(varId, this.conformToSlot(this.env[symId], vt, 'try var type'));
-    this.tryVars[symId] = varId;
-    let {sources} = this.b.body;
-    if (sources != null) {
-      sources.variables[varId] = this.symbols[symId];
-    }
-    return varId;
-  }
-
-  /** Reads `symId`'s mirror variable back into the environment. */
-  reloadTryVar(symId: SymbolId): void {
-    let value = this.b.varGet(this.tryVars[symId]);
-    this.env[symId] = value;
-    this.nameValueOf(value, symId);
-  }
-
-  /**
-   * Pre-allocates empty cells for celled `let f = (…) => …` bindings
-   * in a statement list, BEFORE any statement lowers. Self- and
-   * forward-referencing closures capture the binding before its
-   * declaration executes; the cell is the identity they share, and
-   * the declaration later writes the closure value through it. Only
-   * nullable-ref cells can start empty; celled bindings of other
-   * shapes keep the declaration-time allocation (and closures created
-   * before it keep failing loudly, as before).
-   */
-  precellBindings(body: GrowableArray<Statement>): void {
-    for (let stmt in body) {
-      if (!(stmt is VariableDeclaration)) { continue; }
-      var pat = stmt.pattern;
-      if (pat is BindingPattern) {
-        pat = pat.pattern;
-      }
-      if (!(pat is IdentifierPattern)) { continue; }
-      if (!(stmt.init is FunctionExpression)) { continue; }
-      let sym = this.func.model.resolveDeclaration(pat);
-      if (sym == null) { continue; }
-      if (!this.isCelled(sym.id) || this.env.has(sym.id)) { continue; }
-      let bindingType = this.func.model.getBindingType(sym);
-      if (bindingType == null) { continue; }
-      let bindingVt = typeToValTypeWithSub(this.wasm, bindingType, this.func);
-      // Same invariant as cellAlloc: post-layout, the cell shape must
-      // already be interned by discovery or its casts emit heap type -1.
-      if (this.wasm.isLayoutLocked &&
-          !this.wasm.cellStructs.has(getCellKey(bindingVt))) {
-        throw new Error('cell struct not laid out (discovery bug): ' +
-            (this.func.name ?? '<unnamed>'));
-      }
-      let cellStruct = getCellStruct(this.wasm, bindingVt);
-      let fieldVt = cellStruct.fields[0].type;
-      if (!(fieldVt is ValTypeRefNull)) { continue; }
-      let nullVal = this.b.emit(IrOp.ref_null, fieldVt, -1, -1);
-      let typeRef = this.b.addRef(new IrRefType(cellStruct));
-      this.env[sym.id] = this.b.emit(IrOp.struct_new,
-          new ValTypeRef(cellStruct) as ValType,
-          this.b.pushArgList(oneValue(nullVal)), typeRef);
-      this.symbols[sym.id] = sym;
-      this.precelledBindings.add(sym.id);
-    }
-  }
-
-  /** Allocates a fresh cell holding `value` for a celled binding. */
-  cellAlloc(bindingVt: ValType, value: i32): i32 {
-    // ZIR synthesis runs after layout: a getCellStruct MISS here would
-    // mint a Cell struct that can never receive a type index (its
-    // casts emit heap type -1 — invalid wasm). A miss means discovery
-    // failed to intern this cell shape pre-layout — an invariant
-    // violation, not a coverage gap — so fail the compile loudly
-    // rather than masking it behind a streaming fallback.
-    if (this.wasm.isLayoutLocked &&
-        !this.wasm.cellStructs.has(getCellKey(bindingVt))) {
-      throw new Error('cell struct not laid out (discovery bug): ' +
-          (this.func.name ?? '<unnamed>'));
-    }
-    if (!isValSubtype(this.valueTypeOf(value), bindingVt)) {
-      this.failConformance(value, bindingVt, 'cell init type');
-    }
-    let cellStruct = getCellStruct(this.wasm, bindingVt);
-    let typeRef = this.b.addRef(new IrRefType(cellStruct));
-    return this.b.emit(IrOp.struct_new,
-        new ValTypeRef(cellStruct) as ValType,
-        this.b.pushArgList(oneValue(value)), typeRef);
-  }
-
-  /** The cell struct behind a celled environment entry. */
-  cellStructOf(cell: i32): WasmStruct {
-    let st = asWasmStruct(this.valueTypeOf(cell));
-    if (st != null) {
-      return st;
-    }
-    throw new ZirUnsupported('celled binding shape');
-  }
-
-  cellRead(cell: i32): i32 {
-    let cs = this.cellStructOf(cell);
-    let fieldRef = this.b.addRef(new IrRefField(cs, 'value'));
-    return this.b.emit(IrOp.struct_get, cs.fields[0].type, cell, fieldRef);
-  }
-
-  cellWrite(cell: i32, value: i32): void {
-    let cs = this.cellStructOf(cell);
-    if (!isValSubtype(this.valueTypeOf(value), cs.fields[0].type)) {
-      this.failConformance(value, cs.fields[0].type, 'cell write type');
-    }
-    let fieldRef = this.b.addRef(new IrRefField(cs, 'value'));
-    let pairIdx = this.b.pushExtra(twoValues(cell, value));
-    this.b.emitVoid(IrOp.struct_set, pairIdx, fieldRef);
-  }
-
-  /**
-   * Conforms an arm's result and brs to the merge, materializing it on
-   * first use. Callers guard on reachability; `value` is ignored for
-   * void merges.
-   */
-  mergeArm(m: MergeState, value: i32, armKind: String = 'arm type'): void {
-    var v = value;
-    if (!m.isVoid) {
-      v = this.conformToSlot(v, m.resultVt as ValType, armKind);
-    }
-    if (m.block < 0) {
-      m.block = this.b.newBlock();
-      m.params = this.addParams(m.block, m.syms);
-      if (!m.isVoid) {
-        m.resultParam = this.b.blockParam(m.block, m.resultVt as ValType);
-      }
-    }
-    let args = this.envValues(m.syms);
-    if (!m.isVoid) {
-      args.push(v);
-    }
-    this.b.br(m.block, args);
-  }
-
-  /**
-   * Like mergeArm, for a merge in fields mode (MergeState.fields): the
-   * arm passes its record's fields, not the record.
-   */
-  mergeArmFields(m: MergeState, values: GrowableArray<i32>): void {
-    let d = m.fields as RecordDispatchInfo;
-    if (m.block < 0) {
-      m.block = this.b.newBlock();
-      m.params = this.addParams(m.block, m.syms);
-      let fieldParams = new Array<i32>();
-      for (let field in d.fields) {
-        fieldParams.push(this.b.blockParam(m.block, field.type));
-      }
-      m.fieldParams = fieldParams;
-    }
-    let args = this.envValues(m.syms);
-    for (var i = 0; i < values.length; i += 1) {
-      args.push(this.conformToSlot(values[i], d.fields[i].type, 'record arm field type'));
-    }
-    this.b.br(m.block, args);
-  }
-
-  /**
-   * Like mergeArm, for a merge in slots mode (MergeState.slots): the arm
-   * passes its inline value's slots.
-   */
-  mergeArmSlots(m: MergeState, values: GrowableArray<i32>): void {
-    let slots = m.slots as ResultSlots;
-    if (m.block < 0) {
-      m.block = this.b.newBlock();
-      m.params = this.addParams(m.block, m.syms);
-      let slotParams = new Array<i32>();
-      for (let vt in slots.slotVts) {
-        slotParams.push(this.b.blockParam(m.block, vt));
-      }
-      m.slotParams = slotParams;
-    }
-    let args = this.envValues(m.syms);
-    for (var i = 0; i < values.length; i += 1) {
-      args.push(this.conformToSlot(values[i], slots.slotVts[i], 'inline arm slot type'));
-    }
-    this.b.br(m.block, args);
-  }
-
-  /**
-   * Set just before lowering an inline `if` or `match` into slots, which
-   * takes it (takeResultSlots), merges its arms' slots, and leaves the
-   * merged slots in `mergedSlots`.
-   */
-  var resultSlots: ResultSlots | null = null;
-  var mergedSlots: GrowableArray<i32> | null = null;
-
-  takeResultSlots(): ResultSlots | null {
-    let slots = this.resultSlots;
-    this.resultSlots = null;
-    return slots;
-  }
-
-  /**
-   * Set by a core that returns its record as its fields just before it
-   * lowers the `if` or `match` whose value it returns, which takes it
-   * (takeResultFields) and merges its arms' fields instead of their
-   * records.
-   */
-  var resultFields: RecordDispatchInfo | null = null;
-
-  takeResultFields(): RecordDispatchInfo | null {
-    let d = this.resultFields;
-    this.resultFields = null;
-    return d;
-  }
-
-  /**
-   * Set by a function returning an inline value just before it lowers
-   * the `if` or `match` whose value it returns, which takes it
-   * (takeReturnTail) and returns from each arm instead of merging the
-   * arms' values (MergeState.returnTail).
-   */
-  var returnTail = false;
-
-  takeReturnTail(): boolean {
-    let t = this.returnTail;
-    this.returnTail = false;
-    return t;
-  }
 
   /**
    * `record`'s fields through `d`: the values it is held as, or each
@@ -2545,54 +1824,6 @@ export final class LoweringContext {
     return values;
   }
 
-  /**
-   * Lands at the merge: restores the saved env view, rebinds the
-   * tracked symbols to the merge params, and resumes there. Returns
-   * the result param, or -1 when no arm reached the merge (the
-   * expression is unreachable past this point).
-   */
-  finishMerge(m: MergeState, saved: HashMap<SymbolId, i32>): i32 {
-    if (m.block < 0) {
-      this.reachable = false;
-      return -1;
-    }
-    this.env = saved;
-    this.b.switchTo(m.block);
-    this.applyParams(m.syms, m.params as GrowableArray<i32>);
-    this.reachable = true;
-    return m.resultParam;
-  }
-
-  addParams(block: i32, syms: GrowableArray<SymbolId>): GrowableArray<i32> {
-    let params = new Array<i32>();
-    for (let symId in syms) {
-      // An inline var crosses the join as one parameter per slot.
-      if (let (true, iv) = this.inlineVars.get(symId)) {
-        for (let vt in iv.slotTypes) {
-          params.push(this.b.blockParam(block, vt));
-        }
-        continue;
-      }
-      // A var held as its fields (ir/explode.zena) crosses the join as
-      // one parameter per field.
-      if (let (true, d) = this.wasm.fieldHeldVars.get(symId)) {
-        for (let field in d.fields) {
-          params.push(this.b.blockParam(block, field.type));
-        }
-        continue;
-      }
-      // The binding's declared type is the stable merge type: incoming
-      // values may be wasm subtypes (non-null refs, subclass structs,
-      // typed nulls), which the verifier's subtype check admits.
-      var vt = this.bindingValType(symId);
-      if (this.isCelled(symId)) {
-        // Only a `for` header's variable carries its cell (lowerFor).
-        vt = new ValTypeRef(getCellStruct(this.wasm, vt));
-      }
-      params.push(this.b.blockParam(block, vt));
-    }
-    return params;
-  }
 
   /**
    * A record value: the struct built from `values`, packed with its
@@ -2643,91 +1874,7 @@ export final class LoweringContext {
     return values;
   }
 
-  bindingValType(symId: SymbolId): ValType {
-    if (!this.symbols.has(symId)) {
-      this.fail('unknown merge symbol');
-    }
-    let t = this.func.model.getBindingType(this.symbols[symId]);
-    if (t == null) {
-      this.fail('untyped merge binding');
-    }
-    let vt = typeToValTypeWithSub(this.wasm, t, this.func);
-    this.requireSupported(vt, 'merge binding type');
-    return vt;
-  }
 
-  applyParams(syms: GrowableArray<SymbolId>, params: GrowableArray<i32>): void {
-    // A held var's field parameters are rebuilt into a held record here,
-    // so this runs once the join block is current.
-    var p = 0;
-    for (let symId in syms) {
-      if (let (true, iv) = this.inlineVars.get(symId)) {
-        let slots = new Array<i32>();
-        for (var k = 0; k < iv.slotTypes.length; k += 1) {
-          slots.push(params[p + k]);
-        }
-        p += iv.slotTypes.length;
-        this.env[symId] = iv.bind(slots);
-        continue;
-      }
-      if (let (true, d) = this.wasm.fieldHeldVars.get(symId)) {
-        let values = new Array<i32>();
-        for (var k = 0; k < d.fields.length; k += 1) {
-          values.push(params[p + k]);
-        }
-        p += d.fields.length;
-        this.env[symId] = this.heldRecord(d, values);
-        continue;
-      }
-      this.env[symId] = params[p];
-      this.nameValueOf(params[p], symId);
-      p += 1;
-    }
-  }
-
-  envValues(syms: GrowableArray<SymbolId>): GrowableArray<i32> {
-    let values = new Array<i32>();
-    for (let symId in syms) {
-      if (this.isCelled(symId)) {
-        values.push(this.env[symId]);
-        continue;
-      }
-      // Branch arguments must conform to the params addParams typed
-      // from the DECLARED binding: env narrowing (a nullable value
-      // proven non-null and re-widened by a merge, or vice versa)
-      // can leave the current value at a different nullability than
-      // the binding. conformToBinding re-asserts or downcasts; exact
-      // matches pass through untouched.
-      if (let (true, iv) = this.inlineVars.get(symId)) {
-        let slots = iv.slotsOf(this.env[symId]);
-        for (var k = 0; k < slots.length; k += 1) {
-          values.push(this.conformToSlot(slots[k], iv.slotTypes[k], 'inline var slot'));
-        }
-        continue;
-      }
-      if (let (true, d) = this.wasm.fieldHeldVars.get(symId)) {
-        for (let v in this.heldFields(d, this.env[symId])) {
-          values.push(v);
-        }
-        continue;
-      }
-      values.push(this.conformToBinding(this.env[symId],
-          this.bindingValType(symId)));
-    }
-    return values;
-  }
-
-  copyEnv(): HashMap<SymbolId, i32> {
-    return this.copyOf(this.env);
-  }
-
-  copyOf(source: HashMap<SymbolId, i32>): HashMap<SymbolId, i32> {
-    let copy = new Map<SymbolId, i32>();
-    for (let pair in source) {
-      copy[pair.key] = pair.value;
-    }
-    return copy;
-  }
 }
 
 /** An empty argument list (branch with no args, nullary call). */

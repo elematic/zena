@@ -71,7 +71,7 @@ import {
 } from '../../checker/template-literals.zena';
 import {
   ClassCodegenInfo, ExplosionSpec, RecordDispatchInfo, WasmArray, WasmFunction,
-  WasmGlobal, WasmModule, WasmStruct, asWasmSignature, asWasmStruct,
+  WasmGlobal, WasmModule, WasmStruct, asWasmArray, asWasmSignature, asWasmStruct,
   isValSubtype,
 } from '../wasm-module.zena';
 import { runBlockCleanup } from './blockmerge.zena';
@@ -93,7 +93,6 @@ import { emitGeneratorDispose } from './generators.zena';
 import { collectImmutableInvariants, ownMutableInvariants } from './invariant-analysis.zena';
 import { lowerIntrinsic } from './intrinsics.zena';
 import { MultiValues, isTupleTag, tupleTagTest, unboxTuples } from './lowering.zena';
-import { arrayElementRead, arrayLengthRead, arraySliceRead } from './patterns.zena';
 import {
   lowerClosureToOpenIrResult, lowerExprToOpenIr, lowerFunctionToOpenIrResult,
   lowerInvariantClauseToOpenIr, lowerMethodToOpenIrResult,
@@ -6397,4 +6396,210 @@ function checkStandInBody(cx: LoweringContext, root: Node | null): void {
     }
     return true;
   }, (_) => {});
+}
+
+/** The length of an array (wasm array or struct with #length / get:length). */
+function arrayLengthRead(cx: LoweringContext, value: i32): i32 {
+  let arrOpt = asWasmArray(cx.valueTypeOf(value));
+  if (arrOpt != null) {
+    return cx.b.emit(IrOp.array_len, new ValTypeI32(), value, -1);
+  }
+  let stOpt = asWasmStruct(cx.valueTypeOf(value));
+  if (stOpt != null) {
+    let st = stOpt;
+    for (let field in st.fields) {
+      if (field.name != null && (field.name as String).endsWith('#length')) {
+        let name = field.name as String;
+        let fieldRef = cx.b.addRef(new IrRefField(st, name));
+        return cx.b.emit(IrOp.struct_get, field.type, value, fieldRef);
+      }
+    }
+    if (st.fields.length == 2) {
+      let vstOpt = asWasmStruct(st.fields[1].type);
+      if (vstOpt != null) {
+        let vst = vstOpt;
+        var slot = vst.fieldIndexByName('get#length');
+        var slotName = 'get#length';
+        if (slot < 0) {
+          slot = vst.fieldIndexByName('length');
+          slotName = 'length';
+        }
+        if (slot < 0) {
+          slot = vst.fieldIndexByName('get:length');
+          slotName = 'get:length';
+        }
+        if (slot >= 0) {
+          let sigOpt = asWasmSignature(vst.fields[slot].type);
+          if (sigOpt != null) {
+            let sig = sigOpt;
+            let inst = cx.b.emit(IrOp.iface_instance, st.fields[0].type, value, -1);
+            let vt = cx.b.emit(IrOp.iface_vtable, st.fields[1].type, value, -1);
+            let fieldRef = cx.b.addRef(new IrRefField(vst, slotName));
+            let callee = cx.b.emit(IrOp.struct_get, vst.fields[slot].type, vt, fieldRef);
+            let args = oneValue(inst);
+            let retType = if (sig.returns.length > 0) sig.returns[0] else null;
+            return cx.b.callRef(callee, args, retType);
+          }
+        }
+      }
+    }
+  }
+  cx.fail('array pattern length');
+}
+
+/** The array element value at `index` of an array or sliceable struct. */
+function arrayElementRead(cx: LoweringContext, value: i32, index: i32): i32 {
+  let arrOpt = asWasmArray(cx.valueTypeOf(value));
+  if (arrOpt != null) {
+    let arr = arrOpt;
+    let idxVal = cx.b.constI32(index, new ValTypeI32());
+    let op = if (arr.elementType is ValTypeI8 || arr.elementType is ValTypeI16) {
+      IrOp.array_get_u
+    } else {
+      IrOp.array_get
+    };
+    let vt = if (arr.elementType is ValTypeI8 || arr.elementType is ValTypeI16) {
+      new ValTypeI32() as ValType
+    } else {
+      arr.elementType
+    };
+    return cx.b.emit(op, vt, value, idxVal);
+  }
+  let stOpt = asWasmStruct(cx.valueTypeOf(value));
+  if (stOpt != null) {
+    let st = stOpt;
+    for (let field in st.fields) {
+      if (field.name != null && (field.name as String).endsWith('#buffer')) {
+        let name = field.name as String;
+        let fieldRef = cx.b.addRef(new IrRefField(st, name));
+        let bufVal = cx.b.emit(IrOp.struct_get, field.type, value, fieldRef);
+        return arrayElementRead(cx, bufVal, index);
+      }
+    }
+    if (st.fields.length == 2) {
+      let vstOpt = asWasmStruct(st.fields[1].type);
+      if (vstOpt != null) {
+        let vst = vstOpt;
+        let slotName = indexReadSlotName(vst);
+        if (slotName != null) {
+          let slot = vst.fieldIndexByName(slotName);
+          let sigOpt = asWasmSignature(vst.fields[slot].type);
+          if (sigOpt != null) {
+            let sig = sigOpt;
+            let inst = cx.b.emit(IrOp.iface_instance, st.fields[0].type, value, -1);
+            let vt = cx.b.emit(IrOp.iface_vtable, st.fields[1].type, value, -1);
+            let fieldRef = cx.b.addRef(new IrRefField(vst, slotName));
+            let callee = cx.b.emit(IrOp.struct_get, vst.fields[slot].type, vt, fieldRef);
+            let idxVal = cx.b.constI32(index, new ValTypeI32());
+            let args = twoValues(inst, idxVal);
+            let retType = if (sig.returns.length > 0) sig.returns[0] else null;
+            return cx.b.callRef(callee, args, retType);
+          }
+        }
+      }
+    }
+  }
+  cx.fail('array element read');
+}
+
+/**
+ * The name of the interface vtable slot that reads one element by index,
+ * or null when there is none. When `[]` is overloaded (`Array<T>` also
+ * slices by range), each overload has its own slot, named by its
+ * signature key, and this is the one whose parameter is an i32.
+ */
+function indexReadSlotName(vtable: WasmStruct): String | null {
+  if (vtable.fieldIndexByName('[]') >= 0) {
+    return '[]';
+  }
+  for (let field in vtable.fields) {
+    let {name} = field;
+    if (name != null && name.startsWith('[]$')) {
+      let signature = asWasmSignature(field.type);
+      if (signature != null && signature.params.length == 2 &&
+          signature.params[1] is ValTypeI32) {
+        return name;
+      }
+    }
+  }
+  return null;
+}
+
+/** Slices an array from `startIndex` to the end, returning a new FixedArray. */
+function arraySliceRead(cx: LoweringContext, value: i32, startIndex: i32): i32 {
+  let len = arrayLengthRead(cx, value);
+  let startVal = cx.b.constI32(startIndex, new ValTypeI32());
+  let sliceLen = cx.b.binary(IrOp.i32_sub, new ValTypeI32(), len, startVal);
+  let zero = cx.b.constI32(0, new ValTypeI32());
+
+  var buf = value;
+  var arrOpt = asWasmArray(cx.valueTypeOf(value));
+  if (arrOpt == null) {
+    let stOpt = asWasmStruct(cx.valueTypeOf(value));
+    if (stOpt != null) {
+      let st = stOpt;
+      for (let field in st.fields) {
+        if (field.name != null && (field.name as String).endsWith('#buffer')) {
+          let name = field.name as String;
+          let fieldRef = cx.b.addRef(new IrRefField(st, name));
+          buf = cx.b.emit(IrOp.struct_get, field.type, value, fieldRef);
+          arrOpt = asWasmArray(cx.valueTypeOf(buf));
+          break;
+        }
+      }
+      if (arrOpt == null && st.fields.length == 2) {
+        let vstOpt = asWasmStruct(st.fields[1].type);
+        if (vstOpt != null) {
+          let vst = vstOpt;
+          let slotName = indexReadSlotName(vst);
+          if (slotName != null) {
+            let slot = vst.fieldIndexByName(slotName);
+            let sig = asWasmSignature(vst.fields[slot].type);
+            if (sig != null && sig.returns.length > 0) {
+              let elemVt = sig.returns[0];
+              let mutArr = cx.wasm.getArray(elemVt, true);
+              let mutRefVt = new ValTypeRef(mutArr) as ValType;
+              let immArr = cx.wasm.getArray(elemVt, false);
+              let immRefVt = new ValTypeRef(immArr) as ValType;
+              let inst = cx.b.emit(IrOp.iface_instance, st.fields[0].type, value, -1);
+              let destPair = cx.b.pushExtra(twoValues(sliceLen, -1));
+              let dest = cx.b.emit(IrOp.array_new, mutRefVt, destPair, cx.b.addRef(new IrRefType(mutArr)));
+              let isMut = cx.b.emit(IrOp.ref_test, new ValTypeI32(), inst, cx.b.internType(mutRefVt));
+              let mutB = cx.b.newBlock();
+              let immB = cx.b.newBlock();
+              let doneB = cx.b.newBlock();
+              cx.b.brIf(isMut, mutB, noValues(), immB, noValues());
+
+              cx.b.switchTo(mutB);
+              let castMut = cx.b.emit(IrOp.ref_cast, mutRefVt, inst, cx.b.internType(mutRefVt));
+              let mutTuple = growable<i32>([dest, zero, castMut, startVal, sliceLen]);
+              cx.b.emitVoid(IrOp.array_copy, cx.b.pushExtra(mutTuple), -1);
+              cx.b.br(doneB, noValues());
+
+              cx.b.switchTo(immB);
+              let castImm = cx.b.emit(IrOp.ref_cast, immRefVt, inst, cx.b.internType(immRefVt));
+              let immTuple = growable<i32>([dest, zero, castImm, startVal, sliceLen]);
+              cx.b.emitVoid(IrOp.array_copy, cx.b.pushExtra(immTuple), -1);
+              cx.b.br(doneB, noValues());
+
+              cx.b.switchTo(doneB);
+              return dest;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (arrOpt != null) {
+    let arrType = cx.wasm.getArray(arrOpt.elementType, true);
+    let destPair = cx.b.pushExtra(twoValues(sliceLen, -1));
+    let dest = cx.b.emit(IrOp.array_new, new ValTypeRef(arrType) as ValType, destPair, cx.b.addRef(new IrRefType(arrType)));
+    let copyTuple = growable<i32>([dest, zero, buf, startVal, sliceLen]);
+    let copyTupleIdx = cx.b.pushExtra(copyTuple);
+    cx.b.emitVoid(IrOp.array_copy, copyTupleIdx, -1);
+    return dest;
+  }
+
+  cx.fail('array slice read');
 }
