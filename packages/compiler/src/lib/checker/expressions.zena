@@ -111,7 +111,6 @@ function checkIfBranchNode(ctx: CheckerContext, node: Node, expectedType: Type |
     while (i < node.body.length) {
       let statement = node.body[i];
       let isLast = i == node.body.length - 1;
-      ctx.beginOwnStatement();
       // In a void context the last statement is a statement like any
       // other, so an owner it discards is released (checkStatement).
       if (isLast && statement is ExpressionStatement && !(expectedType is VoidType)) {
@@ -121,7 +120,6 @@ function checkIfBranchNode(ctx: CheckerContext, node: Node, expectedType: Type |
       } else {
         checkStatement(ctx, statement);
       }
-      ctx.endOwnStatement(i, statement);
       i += 1;
     }
     ctx.exitOwnScope(node);
@@ -787,20 +785,16 @@ function checkExpressionInner(
           } else {
             leftType
           };
-          // A plain store into a `var` owner binding releases the value
-          // it held, when it held one: noted before the store revives it.
+          // Plain stores into a module-level `var` owner binding release the
+          // previous global value (local `var` owners are handled via Open
+          // ZIR drop flags).
           if (operator == null) {
-            if (!ctx.noteOwnerStore(info.id, expr)) {
-              // Module-level `var` bindings sit outside any local own-scope
-              // frame, so record the overwrite release and root `:dispose`
-              // directly on the assignment node.
-              let targetSym = info.resolveTarget();
-              if (targetSym.modulePath != "" && targetSym.isMutable) {
-                let resources = ownedResourcesIn(leftType);
-                if (resources != null) {
-                  ctx.model.setAssignmentRelease(expr);
-                  ctx.rootReleases(resources, false);
-                }
+            let targetSym = info.resolveTarget();
+            if (targetSym.modulePath != "" && targetSym.isMutable) {
+              let resources = ownedResourcesIn(leftType);
+              if (resources != null) {
+                ctx.model.setAssignmentRelease(expr);
+                ctx.rootReleases(resources, false);
               }
             }
           }

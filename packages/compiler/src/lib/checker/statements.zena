@@ -233,9 +233,7 @@ export function checkStatement(ctx: CheckerContext, stmt: Statement): void {
       var i = 0;
       while (i < body.length) {
         let stmtNode = body[i];
-        ctx.beginOwnStatement();
         checkStatement(ctx, stmtNode);
-        ctx.endOwnStatement(i, stmtNode);
         // TODO(#509): report code after a loop that never completes too.
         if (branchDefinitelyExits(stmtNode, ctx.model, false) &&
             i < body.length - 1) {
@@ -396,11 +394,6 @@ export function checkStatement(ctx: CheckerContext, stmt: Statement): void {
         }
       }
       ctx.requireScopedConsumed(loc, 0);
-      // A tail return's call takes the frame's place, so nothing can
-      // run after its operand: an owner live there is not released.
-      if (!isTail) {
-        ctx.recordPendingExit(stmt, 0);
-      }
       ctx.recordBodyExit();
       ctx.markFlowUnreachable();
     }
@@ -510,10 +503,6 @@ case _: {
             checkFirstClassBranch(ctx, alternate, firstClassElse);
             ctx.exitScope();
           }
-          // Held for the branch-join drop decision when the enclosing
-          // scope closes (ownership.md §"The branch-join rule").
-          ctx.recordPendingEdgeIf(stmt as Node, preBranchFlow, trueEnd,
-              ctx.currentFlow);
           ctx.mergeFlow(trueEnd, ctx.currentFlow);
         }
       }
@@ -644,7 +633,6 @@ case _: {
           DiagnosticCode.BreakOutsideLoop, loc);
       }
       ctx.requireScopedConsumed(loc, ctx.scopedLoopFloor());
-      ctx.recordPendingExit(stmt, ctx.scopedLoopFloor());
       ctx.recordFlowBreak();
     }
     case ContinueStatement {loc}: {
@@ -657,7 +645,6 @@ case _: {
           DiagnosticCode.ContinueOutsideLoop, loc);
       }
       ctx.requireScopedConsumed(loc, ctx.scopedLoopFloor());
-      ctx.recordPendingExit(stmt, ctx.scopedLoopFloor());
       ctx.recordFlowContinue();
     }
     // Declarations that are handled during pre-pass or skipped for now.
@@ -1167,8 +1154,7 @@ function checkVariableDeclaration(
     if (resources != null) {
       let symOpt = ctx.model.resolveDeclaration(pattern);
       if (symOpt != null) {
-        ctx.registerOwnCandidate(symOpt, pattern as Node, resources,
-            isVarOwner, ctx.model.getParent(pattern as Node));
+        ctx.registerOwnCandidate(symOpt, pattern as Node, resources, isVarOwner);
       }
     }
   }
