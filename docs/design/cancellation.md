@@ -138,6 +138,18 @@ would, or a context parameter once
 [context-parameters.md](context-parameters.md) lands — and its
 signature stays whatever it was.
 
+A request to cancel can also come from outside the program's own
+tasks: a worker's parent asks the worker to stop
+([concurrency.md](concurrency.md#what-is-built-of-stage-3)). A worker
+that is waiting at an `await` learns of it when the host wakes it. A
+worker in a loop that does not await is never woken, so
+`checkCancellation()` asks. `zena:worker` registers a function with
+`pollAtCancellationCheck`, and `checkCancellation()` calls it before it
+reads the current scope. That function asks the host whether a stop
+was requested and, if so, cancels the group the worker's entry runs
+in. `currentScope().isCancelled` does not call it: it reads the scope
+and nothing else.
+
 ## The cancel capability
 
 Suppose a function starts two fetches in a group and waits for both:

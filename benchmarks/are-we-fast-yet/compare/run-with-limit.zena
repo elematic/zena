@@ -1,0 +1,48 @@
+/**
+ * Runs a compiled program through `zena:wasm`, with or without a time
+ * limit, and prints what it printed. With a limit the host runs the
+ * program on the engine whose code checks Wasmtime's epoch at every
+ * function entry and loop back edge, which is the code that can be
+ * stopped from outside. So the two modes measure what those checks
+ * cost. From the repository's root:
+ *
+ *   ./target/release/zena -O2 build benchmarks/are-we-fast-yet/harness.zena -o harness.wasm
+ *   ./target/release/zena run --allow-spawn --dir .::. \
+ *     benchmarks/are-we-fast-yet/compare/run-with-limit.zena plain harness.wasm Richards 5 100
+ *   ./target/release/zena run --allow-spawn --dir .::. \
+ *     benchmarks/are-we-fast-yet/compare/run-with-limit.zena limit harness.wasm Richards 5 100
+ *
+ * The first argument is `plain` or `limit`, the second the program, and
+ * the rest are the program's own arguments.
+ */
+
+import {Future} from 'zena:async';
+import {exit, getArguments} from 'zena:cli';
+import {milliseconds} from 'zena:time';
+import {RunOutcome, runModule} from 'zena:wasm';
+
+/** Long enough that no benchmark reaches it. */
+let limit = milliseconds(3600000 as i64);
+
+export async function main(): Future<void> {
+  let args = getArguments();
+  if (args.length < 3 || (args[1] != 'plain' && args[1] != 'limit')) {
+    console.error('usage: run-with-limit.zena plain|limit <program.wasm> [arguments...]');
+    exit(2);
+  }
+  let program = args[2];
+  let programArguments = new Array<String>();
+  for (let i in 2..args.length) {
+    programArguments.push(args[i]);
+  }
+  let result = if (args[1] == 'limit') {
+    await runModule(program, {args: programArguments, timeout: limit})
+  } else {
+    await runModule(program, {args: programArguments})
+  };
+  console.log(result.stdout);
+  if (result.outcome != RunOutcome.Returned && result.outcome != RunOutcome.Exited) {
+    console.error(`the run did not end by itself: ${result.message}`);
+    exit(1);
+  }
+}

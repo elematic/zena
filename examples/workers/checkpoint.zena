@@ -1,0 +1,69 @@
+// What a `checkCancellation()` in a loop costs
+// (docs/design/concurrency.md, stage 3). A loop that never awaits calls
+// it so that it can be cancelled. In a worker the call also asks the
+// host whether the worker's parent has asked the worker to stop, so it
+// costs more there than in the program's first instance.
+//
+//   ./target/release/zena -O2 run examples/workers/checkpoint.zena
+import {Future, checkCancellation} from 'zena:async';
+import {Own} from 'zena:core';
+import {monotonic} from 'zena:time';
+import {Receiver, Sender, spawn} from 'zena:worker';
+
+let rounds = 20000000;
+
+/** One step of a xorshift generator: work the compiler cannot remove. */
+function step(x: u32) {
+  let a = x ^ (x << 13);
+  let b = a ^ (a >> 17);
+  return b ^ (b << 5);
+}
+
+/** Nanoseconds for a round of the loop, with or without a check in it. */
+function nanosecondsARound(check: boolean) {
+  var x = 2463534242 as u32;
+  let start = monotonic();
+  if (check) {
+    for (let i in 0..rounds) {
+      x = step(x);
+      checkCancellation();
+    }
+  } else {
+    for (let i in 0..rounds) {
+      x = step(x);
+    }
+  }
+  let nanoseconds = (monotonic() - start) as i64 as f64;
+  if (x == 0) {
+    // A xorshift generator never reaches 0. This keeps `x` in use.
+    console.log('the generator stopped');
+  }
+  return nanoseconds / (rounds as f64);
+}
+
+function report(place: String, plain: f64, checked: f64) {
+  console.log(`${place}: ${plain} ns a round, ${checked} ns with a check, so a check is ${checked - plain} ns`);
+}
+
+/** Measures in a worker: for each request, one loop. */
+async function measures(requests: Own<Receiver<boolean>>, results: Own<Sender<f64>>): Future<void> {
+  for await (let check in requests) {
+    await results.send(nanosecondsARound(check));
+  }
+}
+
+export async function main(): Future<void> {
+  report('first instance', nanosecondsARound(false), nanosecondsARound(true));
+  let worker = spawn(measures);
+  await worker.send(false);
+  let plain = await worker.receive();
+  await worker.send(true);
+  let checked = await worker.receive();
+  if (let (true, a) = plain) {
+    if (let (true, b) = checked) {
+      report('worker', a, b);
+    }
+  }
+  worker.close();
+  await worker.join();
+}
