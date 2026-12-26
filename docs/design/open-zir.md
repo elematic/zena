@@ -1,6 +1,6 @@
 # Open ZIR and the Two-Phase Lowering Pipeline
 
-Status: **In progress (pre-reachability Open ZIR lowering and specialization active by default; `template.zena` retired).** This document specifies how
+Status: **Implemented through pre-reachability Open ZIR lowering, specialization, RTA summaries, and borrow/move flow checks; legacy AST lowerer removed.** Direct Open ZIR verification, unified check-time caching, and `.zir` disk caching remain follow-up work. This document specifies how
 Zena moves from reachability-first concrete ZIR lowering to pre-reachability
 **open ZIR** lowering and whole-program **concretization**, as outlined in
 [checks-and-proofs.md](./checks-and-proofs.md#compiler-pipeline-overview) and
@@ -77,7 +77,7 @@ path.
 
 ## Stage 2: Explicit open operations and concretization
 
-Stage 2 removes whole-program hierarchy decisions from lowering while keeping
+Status: **Implemented.** Removes whole-program hierarchy decisions from lowering while keeping
 `WasmModule`-backed `typeTable` and `refTable` intact.
 
 ### Motivation
@@ -179,8 +179,17 @@ at `-O1` and `-O2` (expected overhead under 3%, recovered in Stages 3–4).
 
 ## Stage 3: Decoupling Open ZIR from `WasmModule` (Pre-reachability lowering)
 
-Stage 3 removes `WasmModule` and RTA from lowering so each function lowers to
-open ZIR immediately after type checking.
+Status: **Implemented.** Every user-written function, method, constructor,
+accessor, module accessor, closure, exploded core, clause-only stub,
+presplit `gen`/`async` body, stand-in generic, and class invariant lowers once
+per declaration to pre-reachability Open ZIR (`open-lower.zena`) and specializes
+per monomorphized `WasmFunction` (`open-specialize.zena`). Both `template.zena`
+and the legacy concrete AST lowerer (`patterns.zena`, `contracts.zena`,
+`invariants.zena`, and AST lowering in `lowering.zena`/`control-flow.zena`/
+`operators.zena`/`templates.zena`) have been deleted. `lowering.zena` now
+retains only compiler-synthesized function builders (trampolines, wrappers,
+adapters, structural eq/hash, message codecs, explosion forwarders, `__start`,
+lazy globals, and synthesized default/case-class constructors).
 
 ### Symbolic tables
 
@@ -274,25 +283,20 @@ direct concrete lowering:
 
 ## Stage 4: Open-ZIR flow checks, RTA from Open ZIR, and `.zir` caching
 
-Once every checked function lowers to open ZIR immediately after type checking:
+Status: **Partially implemented.** Open-ZIR borrow-across-suspension and
+use-after-move flow checks (`open-flow.zena`), Open-ZIR RTA dependency
+summaries (`open-summary.zena`), and the binary `.zir` codec (`open-codec.zena`)
+have shipped. Remaining work:
 
-1. **Move and `await` flow checks on open ZIR.** Move use-after-move,
-   required-consumption, branch-join compensating drop placement, and
-   second-class borrow-across-`await`/`yield` checks from
-   `packages/compiler/src/lib/analysis/flow.zena` and `checker/ownership.zena`
-   onto open ZIR's CFG. `flow.zena` retains only type narrowing (~150 lines),
-   matching [checks-and-proofs.md](./checks-and-proofs.md#compiler-pipeline-overview).
-2. **Pre-reachability verification and value analysis.** Intra-package
-   read/write summaries, `ValueAnalysis`, and `packages/verifier` run directly
-   on open ZIR right after checking, without running RTA or constructing a
-   `WasmModule`.
-3. **RTA from open ZIR.** Reachability scans each function's `OpenRef` and
-   `OpenType` tables (pushing them through the specialization substitution)
-   instead of re-walking AST nodes, eliminating the repeat-walk overhead
-   measured in [template-zir.md](./template-zir.md#discovery-summaries).
-4. **Per-file `.zir` disk cache.** Serialize per-library open ZIR bodies and
-   module hierarchy summaries to `.zir` artifacts keyed on `(source hash, ZIR
-format version, compiler version, dependency interface hashes)` per
+1. **Drop-plan wiring on Open ZIR.** Wire `analyzeOpenDropPlan` into lowering
+   and retire remaining AST-based drop interval tracking.
+2. **Pre-reachability verification and value analysis.** Run intra-package
+   read/write summaries, `ValueAnalysis`, and `packages/verifier` directly on
+   open ZIR without constructing a `WasmModule`.
+3. **Unified check-time cache and per-file `.zir` disk cache.** Share
+   check-time `OpenBody` instances into RTA/codegen and persist per-library
+   open ZIR artifacts keyed on `(source hash, ZIR format version, compiler
+version, dependency interface hashes)` per
    [ir.md](./ir.md#13-zir-as-a-disk-format-for-incremental-compilation).
 
 ## Open questions
