@@ -29,24 +29,26 @@ import {
 import { IrBlock, IrOp } from './opcodes.zena';
 import {
   OpenBody, OpenCell, OpenClosureEnv, OpenExceptionPayload, OpenInlineSlots,
-  OpenIter, OpenRef, OpenRefAdoptReturn, OpenRefArrayMethod, OpenRefAwait,
+  OpenIter, OpenRef, OpenRefAdoptReturn, OpenRefArrayMethod, OpenRefArrayPatOp, OpenRefAwait,
   OpenRefCellEmpty, OpenRefCellGet, OpenRefCellNew, OpenRefCellSet,
   OpenRefCheckCancel, OpenRefClass, OpenRefClosureCall, OpenRefClosureCtxGet,
-  OpenRefContractFail, OpenRefCtorAlloc, OpenRefCtorInitRet, OpenRefDrop,
-  OpenRefExactClassTest, OpenRefExceptionPayload, OpenRefFunc, OpenRefFuncValue,
-  OpenRefGenDispose, OpenRefGenericAs, OpenRefGenericEq, OpenRefGenericIs,
-  OpenRefGlobal, OpenRefIfacePack, OpenRefIfaceRepack, OpenRefIfaceUnwrap,
+  OpenRefContractFail, OpenRefCtorAlloc, OpenRefCtorInitRet,
+  OpenRefDecoratorContext, OpenRefDrop, OpenRefExactClassTest,
+  OpenRefExceptionPayload, OpenRefFunc, OpenRefFuncValue,
+  OpenRefGenDispose, OpenRefGenericAs, OpenRefGenericBinOp, OpenRefGenericEq,
+  OpenRefGenericIs, OpenRefGenericNumLit, OpenRefGenericUnaryOp,
+  OpenRefGlobal, OpenRefHostTemplateCheck, OpenRefIfacePack, OpenRefIfaceRepack, OpenRefIfaceUnwrap,
   OpenRefInlineBox, OpenRefInlineConvert, OpenRefInlineEq, OpenRefInlineGet,
   OpenRefInlineIs, OpenRefInlinePresent, OpenRefInlineRecordNew,
   OpenRefInlineTupleNew, OpenRefInlineUnbox, OpenRefInterfaceMethod,
   OpenRefInterfaceNew, OpenRefIterElem, OpenRefIterInit, OpenRefIterNext,
   OpenRefIterPendingFuture, OpenRefMarkDropped, OpenRefMember, OpenRefMethod,
   OpenRefNew, OpenRefPendingIsSome, OpenRefPendingUnwrap, OpenRefBigIntLit,
-  OpenRefRecordField, OpenRefRecordNew, OpenRefScopedFieldReplace,
+  OpenRefRecordField, OpenRefRecordNew, OpenRefRecordUnionField, OpenRefScopedFieldReplace,
   OpenRefShieldEnter, OpenRefShieldExit, OpenRefStaticField,
   OpenRefStaticFuncValue, OpenRefStaticMethod, OpenRefStringLit,
   OpenRefSuperMember, OpenRefSuperMethod, OpenRefTag, OpenRefTemplateCheck,
-  OpenRefTemplateLit, OpenRefTupleGet, OpenRefTupleNew, OpenRefType,
+  OpenRefTemplateLit, OpenRefTupleGet, OpenRefTupleNew, OpenRefTupleRest, OpenRefTupleSpread, OpenRefType,
   OpenRefTypeTest, OpenRefUnionCall, OpenRefUnwrapUnionPair, OpenSemantic, OpenShieldScope, OpenTagKind,
   OpenType, OpenVoid,
 } from './open-ir.zena';
@@ -236,6 +238,15 @@ let REF_PENDING_IS_SOME = 66;
 let REF_PENDING_UNWRAP = 67;
 let REF_BIGINT_LIT = 68;
 let REF_UNWRAP_UNION_PAIR = 69;
+let REF_DECORATOR_CONTEXT = 70;
+let REF_HOST_TEMPLATE_CHECK = 71;
+let REF_GENERIC_NUM_LIT = 72;
+let REF_GENERIC_BIN_OP = 73;
+let REF_GENERIC_UNARY_OP = 74;
+let REF_TUPLE_SPREAD = 75;
+let REF_TUPLE_REST = 76;
+let REF_RECORD_UNION_FIELD = 77;
+let REF_ARRAY_PAT_OP = 78;
 
 final class BinaryWriter {
   buf = new ByteBuffer();
@@ -906,6 +917,65 @@ function encodeOpenRef(w: BinaryWriter, ref: OpenRef, pool: OpenZirTypePool): bo
       w.str(message);
       return true;
     }
+    case OpenRefDecoratorContext {recordType}: {
+      w.u8(REF_DECORATOR_CONTEXT);
+      w.semType(recordType, pool);
+      return true;
+    }
+    case OpenRefHostTemplateCheck {targetType}: {
+      w.u8(REF_HOST_TEMPLATE_CHECK);
+      w.semType(targetType, pool);
+      return true;
+    }
+    case OpenRefGenericNumLit {raw, targetType}: {
+      w.u8(REF_GENERIC_NUM_LIT);
+      w.str(raw);
+      w.semType(targetType, pool);
+      return true;
+    }
+    case OpenRefGenericBinOp {op, leftType, rightType, resultType}: {
+      w.u8(REF_GENERIC_BIN_OP);
+      w.str(op);
+      w.semType(leftType, pool);
+      w.semType(rightType, pool);
+      w.semType(resultType, pool);
+      return true;
+    }
+    case OpenRefGenericUnaryOp {op, operandType}: {
+      w.u8(REF_GENERIC_UNARY_OP);
+      w.str(op);
+      w.semType(operandType, pool);
+      return true;
+    }
+    case OpenRefTupleSpread {tupleType, spreadIndices}: {
+      w.u8(REF_TUPLE_SPREAD);
+      w.semType(tupleType as Type, pool);
+      w.i32(spreadIndices.length);
+      for (let si in spreadIndices) {
+        w.i32(si);
+      }
+      return true;
+    }
+    case OpenRefTupleRest {srcType, resultType, beforeCount, afterCount}: {
+      w.u8(REF_TUPLE_REST);
+      w.semType(srcType as Type, pool);
+      w.semType(resultType as Type, pool);
+      w.i32(beforeCount);
+      w.i32(afterCount);
+      return true;
+    }
+    case OpenRefRecordUnionField {unionType, fieldName}: {
+      w.u8(REF_RECORD_UNION_FIELD);
+      w.semType(unionType as Type, pool);
+      w.str(fieldName);
+      return true;
+    }
+    case OpenRefArrayPatOp {kind, index}: {
+      w.u8(REF_ARRAY_PAT_OP);
+      w.i32(kind);
+      w.i32(index);
+      return true;
+    }
     case _: {
       // AST-node-bearing refs (closures, intrinsic calls, structural adaptations,
       // pattern drops) require a unit AST side-table; signal unserializable cleanly.
@@ -1192,6 +1262,56 @@ function decodeOpenRef(r: BinaryReader, pool: OpenZirTypePool): OpenRef | null {
   }
   if (tag == REF_EXC_PAYLOAD) { return new OpenRefExceptionPayload(); }
   if (tag == REF_CONTRACT_FAIL) { return new OpenRefContractFail(r.str()); }
+  if (tag == REF_DECORATOR_CONTEXT) {
+    let rt = r.semType(pool);
+    return if (rt is RecordType) new OpenRefDecoratorContext(rt) else null;
+  }
+  if (tag == REF_HOST_TEMPLATE_CHECK) {
+    return new OpenRefHostTemplateCheck(r.semType(pool));
+  }
+  if (tag == REF_GENERIC_NUM_LIT) {
+    let raw = r.str();
+    let targetType = r.semType(pool);
+    return new OpenRefGenericNumLit(raw, targetType);
+  }
+  if (tag == REF_GENERIC_BIN_OP) {
+    let op = r.str();
+    let lt = r.semType(pool);
+    let rt = r.semType(pool);
+    let res = r.semType(pool);
+    return new OpenRefGenericBinOp(op, lt, rt, res);
+  }
+  if (tag == REF_GENERIC_UNARY_OP) {
+    let op = r.str();
+    let opT = r.semType(pool);
+    return new OpenRefGenericUnaryOp(op, opT);
+  }
+  if (tag == REF_TUPLE_SPREAD) {
+    let tt = r.semType(pool);
+    let n = r.i32();
+    let idxs = new Array<i32>(n);
+    for (var i = 0; i < n; i += 1) {
+      idxs.push(r.i32());
+    }
+    return if (tt is TupleType) new OpenRefTupleSpread(tt, idxs) else null;
+  }
+  if (tag == REF_TUPLE_REST) {
+    let st = r.semType(pool);
+    let rt = r.semType(pool);
+    let bc = r.i32();
+    let ac = r.i32();
+    return if (st is TupleType && rt is TupleType) new OpenRefTupleRest(st, rt, bc, ac) else null;
+  }
+  if (tag == REF_RECORD_UNION_FIELD) {
+    let ut = r.semType(pool);
+    let fname = r.str();
+    return if (ut is UnionType) new OpenRefRecordUnionField(ut, fname) else null;
+  }
+  if (tag == REF_ARRAY_PAT_OP) {
+    let kind = r.i32();
+    let idx = r.i32();
+    return new OpenRefArrayPatOp(kind, idx);
+  }
   return null;
 }
 

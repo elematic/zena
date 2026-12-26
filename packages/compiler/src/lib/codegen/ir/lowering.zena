@@ -53,6 +53,14 @@ import {
   getClassKey, getClassMethodKey, getClassPrivateFieldKey, getMemberRootClass, getInterfaceKey, InterfaceKey, getInterfaceConstructorBaseName, getClosureSpecializationKey, getSignatureKey, ClassKey, getTypeKeyForSpecialization, getTypeUniqueKey, collectMixinFields, findMixinDeclaration, mixinScopeOfNode, MixinKey, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal, unwrapAliases, isPresentWordName, presentWordCount, presentWordName, declaringInterfaceOf,
 } from '../codegen-utils.zena';
 import { IrBuilder } from './builder.zena';
+import { runPromoteVars } from './promote-vars.zena';
+import {
+  lowerDestructuredGlobalToOpenIr, lowerExprToOpenIr, lowerHostClausesToOpenIr,
+} from './open-lower.zena';
+import {
+  emitImmutableInvariantsAtOpenCheckpoint, emitMutableInvariantsViaOpen,
+  fillMixinAndDecoratorCtorFields, specializeOpenBodyInto,
+} from './open-specialize.zena';
 import { synthesizeScaffold } from './scaffold.zena';
 import { lowerGeneratorRamp, lowerGeneratorNext } from './generators.zena';
 import {
@@ -1163,6 +1171,9 @@ function twoValuesOf(a: i32, bVal: i32): GrowableArray<i32> {
  * reads as changing nothing (`WasmFunction.isInertHelper`).
  */
 function handOverMade(wasm: WasmModule, func: WasmFunction, body: IrBody) {
+  if (body.varTypes.length > 0) {
+    runPromoteVars(body);
+  }
   let sink = wasm.loweredBodySink;
   if (sink == null) {
     return body;
@@ -1244,6 +1255,10 @@ function lowerFunctionOrThrow(wasm: WasmModule, func: WasmFunction): IrBody {
   // A phase function's core (explode.zena) has no method name of its
   // own; it runs the phase its forwarder runs.
   let explosion = func.explosion;
+  if (explosion != null && explosion.forwarder === func) {
+    let lowerer = new FunctionLowerer(wasm, func);
+    return handOverMade(wasm, func, lowerer.lowerExplosionForwarder(explosion));
+  }
   if (explosion != null && explosion.core === func) {
     let forwarderMeth = explosion.forwarder.methodName;
     if (forwarderMeth != null) {
@@ -1603,17 +1618,7 @@ export final class FunctionLowerer {
   }
 
   lower(): IrBody {
-    this.b.sourceNode = this.func.node;
-    this.#lowerBody();
-    this.#lowerPostconditions();
-    let body = this.b.finish();
-    let sink = this.wasm.loweredBodySink;
-    if (sink != null) {
-      runConcretize(this.wasm, this.func, body, this.wasm.openWorld);
-      // A copy, since the passes after lowering change the body in place.
-      sink.receive(this.func, body.clone(this.wasm.keepSourcesAfterSink));
-    }
-    return body;
+    throw new Error('legacy AST lowering retired: ' + (this.func.name ?? '<anon>'));
   }
 
   /**
@@ -1627,91 +1632,12 @@ export final class FunctionLowerer {
    * it.
    */
   lowerClauseOnly(): IrBody {
-    let node = this.func.node as Node;
-    this.b.sourceNode = node;
-    var params = new Array<Parameter>();
-    var contracts: GrowableArray<ContractClause> | null = null;
-    if (node is MethodDefinition) {
-      params = node.params;
-      contracts = node.contracts;
-    } else if (node is MethodSignature) {
-      params = node.params;
-      contracts = node.contracts;
-    }
-    let sig = this.func.signature;
-    let cx = this.#cx();
-    let model = this.func.model;
-    let entry = this.b.newBlock();
-    cx.thisValue = this.b.blockParam(entry, sig.params[0]);
-    let entryValues = new Array<i32>.fixed(params.length, NO_VALUE);
-    for (var i = 0; i < params.length; i += 1) {
-      let value = this.b.blockParam(entry, sig.params[i + 1]);
-      entryValues[i] = value;
-      let sym = model.resolveDeclaration(params[i].name);
-      if (sym != null) {
-        cx.env[sym.id] = value;
-        cx.symbols[sym.id] = sym;
-        cx.nameValue(value, sym);
-      }
-    }
-    this.b.switchTo(entry);
-    if (node is MethodDefinition) {
-      contracts = this.#withInheritedContracts(node, contracts, entryValues);
-    }
-    if (contracts != null) {
-      for (let clause in contracts) {
-        if (clause.kind == ContractKind.Requires) {
-          lowerContractClause(cx, clause);
-        }
-      }
-      this.#lowerOldValues(contracts);
-    }
-    if (cx.reachable) {
-      this.b.unreachable();
-    }
-
-    let returns = this.b.newBlock();
-    let results = new Array<i32>();
-    for (let vt in sig.returns) {
-      results.push(this.b.blockParam(returns, vt));
-    }
-    this.b.switchTo(returns);
-    cx.reachable = true;
-    if (contracts != null) {
-      for (let clause in contracts) {
-        if (clause.kind != ContractKind.Ensures) { continue; }
-        let result = model.resolveDeclaration(clause);
-        if (result != null && results.length == 1) {
-          cx.bindPatternSym(result, results[0]);
-        }
-        lowerContractClause(cx, clause);
-      }
-    }
-    if (cx.reachable) {
-      if (results.length == 0) {
-        this.b.retVoid();
-      } else {
-        this.b.ret(results[0]);
-      }
-    }
-    let body = this.b.finish();
-    let sink = this.wasm.loweredBodySink;
-    if (sink != null) {
-      runConcretize(this.wasm, this.func, body, this.wasm.openWorld);
-      sink.receive(this.func, body.clone(this.wasm.keepSourcesAfterSink));
-    }
-    return body;
+    throw new Error('legacy AST clause-only lowering retired: ' + (this.func.name ?? '<anon>'));
   }
 
   /** Lowers a per-class invariant ZIR body (`WasmFunction.isClassInvariant`). */
   lowerClassInvariants(): IrBody {
-    let body = lowerClassInvariantBody(this.#cx());
-    let sink = this.wasm.loweredBodySink;
-    if (sink != null) {
-      runConcretize(this.wasm, this.func, body, this.wasm.openWorld);
-      sink.receive(this.func, body.clone(this.wasm.keepSourcesAfterSink));
-    }
-    return body;
+    throw new Error('legacy AST class-invariant lowering retired: ' + (this.func.name ?? '<anon>'));
   }
 
   /**
@@ -1915,7 +1841,7 @@ export final class FunctionLowerer {
     }
     let explosion = this.func.explosion;
     if (explosion != null && explosion.forwarder === this.func) {
-      return this.#lowerExplosionForwarder(explosion);
+      return this.lowerExplosionForwarder(explosion);
     }
     // In an exploded core, the parameters taken as their fields.
     let exploded =
@@ -2876,7 +2802,7 @@ export final class FunctionLowerer {
       if (g.namespaceImport != null) {
         computed = this.#lowerNamespaceImportInit(g);
       } else {
-        computed = this.#lowerExpressionCtx(g.initExpr as Expression, retVt);
+        computed = this.#lowerExprViaOpen(g.initExpr as Expression, retVt, g.model, g.name + '.$init');
         if (this.#cx().reachable) {
           if (!isValSubtype(this.#valueType(computed), g.type)) {
             this.#failConformance(computed, g.type, 'lazy global init type');
@@ -2905,7 +2831,7 @@ export final class FunctionLowerer {
 
     this.b.switchTo(initBlock);
     this.#cx().reachable = true;
-    let computed = this.#lowerExpressionCtx(g.initExpr as Expression, g.type);
+    let computed = this.#lowerExprViaOpen(g.initExpr as Expression, g.type, g.model, g.name + '.$init');
     if (this.#cx().reachable) {
       if (!isValSubtype(this.#valueType(computed), g.type)) {
         this.#failConformance(computed, g.type, 'lazy global init type');
@@ -2960,8 +2886,11 @@ export final class FunctionLowerer {
     if (hostTemplateType != null) {
       lowerTemplatePatternCheck(this.#cx(), paramVal, hostTemplateType, templateFailureMessage(hostTemplateType));
     }
-    if (hostConditions != null) {
-      lowerHostRefinementChecks(this.#cx(), null, hostConditions, paramVal);
+    if (hostConditions != null && hostConditions.length > 0) {
+      this.#lowerHostClausesViaOpen(hostConditions, paramVal);
+    }
+    if (!this.#cx().reachable) {
+      return this.b.finish();
     }
     this.b.emitVoid(IrOp.global_set, paramVal,
         this.b.addRef(new IrRefGlobal(g)));
@@ -2994,7 +2923,9 @@ export final class FunctionLowerer {
     if (hostTemplateType != null) {
       lowerTemplatePatternCheck(this.#cx(), result, hostTemplateType, templateFailureMessage(hostTemplateType));
     }
-    lowerHostRefinementChecks(this.#cx(), null, conditions, result);
+    if (conditions.length > 0) {
+      this.#lowerHostClausesViaOpen(conditions, result);
+    }
     if (this.#cx().reachable) {
       this.b.ret(result);
     }
@@ -3003,39 +2934,7 @@ export final class FunctionLowerer {
 
   /** Top-level `ModuleAccessorDeclaration` getter or setter body. */
   lowerModuleAccessor(acc: ModuleAccessorDeclaration, isSetter: boolean): IrBody {
-    let entry = this.b.newBlock();
-    this.b.switchTo(entry);
-    if (!isSetter) {
-      let body = acc.getter as BlockStatement;
-      this.#lowerStatement(body as Statement);
-      if (this.#cx().reachable) {
-        this.b.unreachable();
-      }
-      return this.b.finish();
-    }
-    let si = acc.setter as SetterInfo;
-    let paramVal = this.b.blockParam(entry, this.func.signature.params[0]);
-    let paramSym = this.func.model.resolveDeclaration(si.param);
-    if (paramSym != null) {
-      this.#cx().env[paramSym.id] = paramVal;
-    }
-    // The setter of an exported accessor, in a build that checks the
-    // host: the host calls this function with any value of the base.
-    if (this.func.checksHostArguments) {
-      let accessor = this.func.model.resolveDeclaration(acc);
-      let declared = if (accessor != null) this.func.model.getBindingType(accessor) else null;
-      if (declared != null) {
-        if (isDirectTemplateCheckType(declared)) {
-          lowerTemplatePatternCheck(this.#cx(), paramVal, declared, templateFailureMessage(declared));
-        }
-        lowerHostRefinementChecks(this.#cx(), null, refinementConditions(declared), paramVal);
-      }
-    }
-    this.#lowerStatement(si.body as Statement);
-    if (this.#cx().reachable) {
-      this.b.retVoid();
-    }
-    return this.b.finish();
+    throw new Error('legacy AST module-accessor lowering retired: ' + (this.func.name ?? '<anon>'));
   }
 
   lowerStart(): IrBody {
@@ -3146,21 +3045,71 @@ export final class FunctionLowerer {
     return e is BooleanLiteral;
   }
 
+  #lowerExprViaOpen(
+    expr: Expression,
+    targetVt: ValType,
+    exprModel: SemanticModel,
+    label: String,
+  ): i32 {
+    let openBody = lowerExprToOpenIr(expr, null, exprModel, label, null, null, this.b.body.sources != null);
+    let saved = this.func.model;
+    let savedCache = this.func.codegenSubstCache;
+    this.func.model = exprModel;
+    this.func.codegenSubstCache = null;
+    let res = try {
+      specializeOpenBodyInto(openBody, noValues(), targetVt, this.b, this.#cx(), this.wasm, this.func)
+    } catch (e) {
+      this.func.model = saved;
+      this.func.codegenSubstCache = savedCache;
+      throw e
+    };
+    this.func.model = saved;
+    this.func.codegenSubstCache = savedCache;
+    return res;
+  }
+
+  #lowerHostClausesViaOpen(clauses: GrowableArray<ContractClause>, val: i32): void {
+    if (clauses.length == 0 || !this.#cx().reachable) { return; }
+    var clauseModel = this.func.model;
+    var selfSym = clauseModel.resolveDeclaration(clauses[0] as Node);
+    if (selfSym == null && this.wasm.program != null) {
+      for (let u in (this.wasm.program as Program).units) {
+        let s = u.model.resolveDeclaration(clauses[0] as Node);
+        if (s != null) {
+          clauseModel = u.model;
+          selfSym = s;
+          break;
+        }
+      }
+    }
+    let valT = (if (selfSym != null) clauseModel.getBindingType(selfSym) else null) ??
+        (new AnyRefType() as Type);
+    let openBody = lowerHostClausesToOpenIr(
+      clauses, valT, clauseModel, (this.func.name ?? '<host>') + '.$host_check', this.b.body.sources != null,
+    );
+    let saved = this.func.model;
+    let savedCache = this.func.codegenSubstCache;
+    this.func.model = clauseModel;
+    this.func.codegenSubstCache = null;
+    try {
+      specializeOpenBodyInto(openBody, oneValue(val), null, this.b, this.#cx(), this.wasm, this.func);
+    } catch (e) {
+      this.func.model = saved;
+      this.func.codegenSubstCache = savedCache;
+      throw e
+    }
+    this.func.model = saved;
+    this.func.codegenSubstCache = savedCache;
+  }
+
   /**
-   * Lowers one global's initializer under the global's OWN model —
+   * Lowers one global's initializer under the global's OWN model via Open ZIR —
    * restoring the swap even when the expression throws so no caller
    * ever observes a leaked swap.
    */
   #lowerGlobalInit(g: WasmGlobal): void {
-    let saved = this.func.model;
-    this.func.model = g.model;
-    let value = try {
-      this.#lowerExpressionCtx(g.initExpr as Expression, g.type)
-    } catch (e) {
-      this.func.model = saved;
-      throw e
-    };
-    this.func.model = saved;
+    let value = this.#lowerExprViaOpen(g.initExpr as Expression, g.type, g.model, g.name + '.$init');
+    if (!this.#cx().reachable) { return; }
     if (!isValSubtype(this.#valueType(value), g.type)) {
       this.#failConformance(value, g.type, 'global init type');
     }
@@ -3170,50 +3119,37 @@ export final class FunctionLowerer {
 
   /**
    * Lowers a destructured top-level `VariableDeclaration` once under its
-   * own model, stores each reached binding into its Wasm global, and
-   * clears the temporary local env entries so later globals read via
-   * `global_get`.
+   * own model via Open ZIR, storing each reached binding into its Wasm global.
    */
   #lowerDestructuredGlobalInit(vd: VariableDeclaration, model: SemanticModel): void {
     let saved = this.func.model;
     this.func.model = model;
     let syms = new Array<SymbolId>();
     this.#collectPatternBindSyms(vd.pattern as Node, syms);
-    var hasReachedGlobal = false;
+    let targetSyms = new Set<SymbolId>();
     for (let symId in syms) {
       if (this.wasm.globalMap.has(symId)) {
-        hasReachedGlobal = true;
-        break;
+        targetSyms.add(symId);
       }
     }
-    if (!hasReachedGlobal) {
+    if (targetSyms.size == 0) {
       this.func.model = saved;
       return;
     }
+    let openBody = lowerDestructuredGlobalToOpenIr(
+      vd, model, '<global-destruct>', targetSyms, this.b.body.sources != null,
+    );
+    let savedCache = this.func.codegenSubstCache;
+    this.func.codegenSubstCache = null;
     try {
-      this.#lowerVariableDeclaration(vd);
+      specializeOpenBodyInto(openBody, noValues(), null, this.b, this.#cx(), this.wasm, this.func);
     } catch (e) {
       this.func.model = saved;
+      this.func.codegenSubstCache = savedCache;
       throw e
     }
     this.func.model = saved;
-    for (let symId in syms) {
-      if (this.#cx().reachable) {
-        if (let (true, g) = this.wasm.globalMap.get(symId)) {
-          if (let (true, val) = this.#cx().env.get(symId)) {
-            if (val != NO_VALUE) {
-              if (!isValSubtype(this.#valueType(val), g.type)) {
-                this.#failConformance(val, g.type, 'global init type');
-              }
-              this.b.emitVoid(IrOp.global_set, val,
-                  this.b.addRef(new IrRefGlobal(g)));
-            }
-          }
-        }
-      }
-      this.#cx().env.delete(symId);
-      this.#cx().symbols.delete(symId);
-    }
+    this.func.codegenSubstCache = savedCache;
   }
 
   lowerSynthesizedConstructor(): IrBody {
@@ -3268,12 +3204,15 @@ export final class FunctionLowerer {
       this.#emitCtorInitReturn(level);
     } else {
       let inst = this.#allocateInstance(level);
-      lowerMutableInvariantsFor(this.#cx(), ct, inst);
+      emitMutableInvariantsViaOpen(ct, inst, this.b, this.#cx(), this.wasm, this.func);
       if (this.#cx().reachable) {
         this.b.ret(inst);
       }
     }
     let body = this.b.finish();
+    if (body.varTypes.length > 0) {
+      runPromoteVars(body);
+    }
     let sink = this.wasm.loweredBodySink;
     if (sink != null) {
       runConcretize(this.wasm, this.func, body, this.wasm.openWorld);
@@ -3325,6 +3264,9 @@ export final class FunctionLowerer {
   #synthDefaultLevel(ct: ClassType, structType: WasmStruct,
       cd: ClassDeclaration | null, params: GrowableArray<i32>): CtorLevel {
     let values = new Map<String, i32>();
+    let prevNames = new Array<String>();
+    let prevTypes = new Array<Type>();
+    let prevVals = new Array<i32>();
     if (cd != null) {
       for (let member in cd.body) {
         if (member is FieldDefinition) {
@@ -3332,17 +3274,14 @@ export final class FunctionLowerer {
             if (!(member.name is Identifier)) {
               this.#bail('field name shape');
             }
-            // Through the accessor rename: a `var(#x) x` field's
-            // struct slot carries the setter name, initializer or no
-            // constructor at all (issue #463 — the raw-name mirror of
-            // the retired streaming backend dropped the initializer).
-            this.#computeCtorField(values, ct, structType,
-                (member.name as Identifier).name,
-                member.value as Expression);
+            this.#evalSynthCtorField(
+              values, prevNames, prevTypes, prevVals, ct, structType,
+              (member.name as Identifier).name, member.value as Expression, true,
+            );
           }
         }
       }
-      this.#mixinFieldValues(values, ct, structType, cd, false);
+      fillMixinAndDecoratorCtorFields(values, ct, structType, false, this.b, this.#cx(), this.wasm, this.func);
     }
     let superArgs = new Array<i32>();
     var superWithCtor = ct.superType;
@@ -3478,6 +3417,74 @@ export final class FunctionLowerer {
     return null;
   }
 
+  #evalSynthCtorField(
+    values: HashMap<String, i32>,
+    prevNames: GrowableArray<String>,
+    prevTypes: GrowableArray<Type>,
+    prevVals: GrowableArray<i32>,
+    ct: ClassType,
+    structType: WasmStruct,
+    fieldName: String,
+    value: Expression,
+    mapSetterNames: boolean = true,
+  ): void {
+    var actualName = fieldName;
+    if (mapSetterNames && ct.fieldSetterNames != null) {
+      let mapping = ct.fieldSetterNames as HashMap<String, String>;
+      if (let (true, mapped) = mapping.get(fieldName)) {
+        actualName = mapped;
+      }
+    }
+    var lookupName = actualName;
+    let decorated = ct.decoratedFields;
+    if (decorated != null) {
+      if (let (true, df) = decorated.get(fieldName)) {
+        lookupName = df.storageKey;
+        actualName = df.storageKey;
+      }
+    }
+    if (actualName.length > 0 && actualName.sliceBytes(0, 1) == '#') {
+      lookupName = getClassPrivateFieldKey(getClassKey(ct), actualName);
+    }
+    let idx = structType.fieldIndexByName(lookupName);
+    let fieldVt: ValType | null = if (idx >= 0) this.#fieldValType(structType, lookupName) else null;
+    if (idx < 0 && !this.#isZeroWidthExpr(value)) {
+      return;
+    }
+    let canonCt = ct.canonical();
+    let expectedT = if (let (true, mi) = canonCt.members.get(actualName)) {
+      mi.type
+    } else if (let (true, mi) = canonCt.members.get(fieldName)) {
+      mi.type
+    } else {
+      null
+    };
+    let openBody = lowerExprToOpenIr(
+      value, expectedT, this.func.model, `${ct.name}.${fieldName}.$init`, canonCt, null,
+      this.b.body.sources != null, prevNames, prevTypes,
+    );
+    let lowered = specializeOpenBodyInto(
+      openBody, prevVals, fieldVt, this.b, this.#cx(), this.wasm, this.func,
+    );
+    if (idx >= 0 && lowered >= 0 && this.#cx().reachable) {
+      let conformed = this.#conformToSlot(lowered, fieldVt as ValType, 'constructor field type');
+      values[lookupName] = conformed;
+      var rawKey = fieldName;
+      if (canonCt.fieldSetterNames != null) {
+        let mapping = canonCt.fieldSetterNames as HashMap<String, String>;
+        if (let (true, mapped) = mapping.get(fieldName)) {
+          rawKey = mapped;
+        }
+      }
+      let fType = this.func.model.getNodeType(value as Node);
+      if (fType != null) {
+        prevNames.push(rawKey);
+        prevTypes.push(fType);
+        prevVals.push(conformed);
+      }
+    }
+  }
+
   #synthCaseLevel(ct: ClassType, structType: WasmStruct,
       cd: ClassDeclaration | null, params: GrowableArray<i32>): CtorLevel {
     var superWithCtor = ct.superType;
@@ -3537,14 +3544,19 @@ export final class FunctionLowerer {
         }
       }
     }
+    let prevNames = new Array<String>();
+    let prevTypes = new Array<Type>();
+    let prevVals = new Array<i32>();
     if (cd != null) {
       for (let member in cd.body) {
         if (member is FieldDefinition) {
           if (member.value != null && !member.isStatic) {
             // Streaming skips (not bails) non-identifier field parameterNames here.
             if (member.name is Identifier) {
-              this.#computeCtorField(values, ct, structType,
-                  (member.name as Identifier).name, member.value as Expression);
+              this.#evalSynthCtorField(
+                values, prevNames, prevTypes, prevVals, ct, structType,
+                (member.name as Identifier).name, member.value as Expression, true,
+              );
             }
           }
         }
@@ -4013,7 +4025,7 @@ export final class FunctionLowerer {
     // Check point: all fields of `ct` and its superclasses are initialized
     // and no constructor body has run. Evaluate immutable invariants
     // topmost-superclass first, in declaration order.
-    lowerImmutableInvariantsAtCheckpoint(this.#cx(), ct, inst);
+    emitImmutableInvariantsAtOpenCheckpoint(ct, inst, this.b, this.#cx(), this.wasm, this.func);
     var bi = bodyFns.length - 1;
     while (bi >= 0 && this.#cx().reachable) {
       let bf = bodyFns[bi];
@@ -4033,7 +4045,7 @@ export final class FunctionLowerer {
       } else {
         // Superclass constructor had no body phase: check its mutable
         // invariants directly before running subclass bodies.
-        lowerMutableInvariantsFor(this.#cx(), bodyAncs[bi], inst);
+        emitMutableInvariantsViaOpen(bodyAncs[bi], inst, this.b, this.#cx(), this.wasm, this.func);
       }
       bi -= 1;
     }
@@ -8362,7 +8374,7 @@ export final class FunctionLowerer {
    * each exploded record's fields and call the core with them. Every
    * caller that does not pass literals arrives here.
    */
-  #lowerExplosionForwarder(spec: ExplosionSpec): IrBody {
+  lowerExplosionForwarder(spec: ExplosionSpec): IrBody {
     let sig = this.func.signature;
     let entry = this.b.newBlock();
     let params = new Array<i32>();

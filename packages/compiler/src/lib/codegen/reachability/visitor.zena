@@ -69,7 +69,8 @@ import {
 } from '../ir/open-summary.zena';
 import {
   OpenLowerResult, lowerFunctionToOpenIrResult, lowerClosureToOpenIrResult,
-  lowerMethodToOpenIrResult, lowerAccessorToOpenIrResult,
+  lowerInterfaceConstructorToOpenIrResult, lowerMethodToOpenIrResult,
+  lowerAccessorToOpenIrResult,
   lowerConstructorToOpenIrResult, lowerModuleAccessorToOpenIrResult,
 } from '../ir/open-lower.zena';
 
@@ -3994,12 +3995,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     classType: ClassType | null,
     declaringType: ClassType | null = null,
   ): boolean {
-    if (!this.pass.wasm.useOpenLower) {
-      return false;
-    }
     let allowDeclaring = declaringType == null || declaringType === classType ||
-        (declaringType.isMixinIntermediate &&
-         declaringType.decoratorFieldName == null);
+        declaringType.isMixinIntermediate;
     if (!allowDeclaring) {
       return false;
     }
@@ -4012,6 +4009,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     } else {
       null
     };
+    let declSuffix = if (openDecl != null) `:${getClassKey(openDecl) as String}` else '';
     let bodyScope = mixinScopeOfNode(model, root);
     let wasm = this.pass.wasm;
     let needSources = wasm.loweredBodySink != null || wasm.lowersEveryClause || wasm.keepSourcesAfterSink;
@@ -4028,9 +4026,9 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         ))
       } else {
         let key = if (openCt != null) {
-          `cl:${i32ToString(root.id as i32)}:${getClassKey(openCt) as String}`
+          `cl:${i32ToString(root.id as i32)}:${getClassKey(openCt) as String}${declSuffix}`
         } else {
-          'cl:' + i32ToString(root.id as i32)
+          `cl:${i32ToString(root.id as i32)}${declSuffix}`
         };
         this.#getOrBuildOpenSummary(key, () => lowerClosureToOpenIrResult(
           root, openCt, '<closure>', model.sourcePath, model, needSources, openDecl,
@@ -4041,6 +4039,18 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
       this.registerAsyncNode(root, model, resolveType);
       this.#driveFromSummary(summary, model, resolveType, classType, bodyScope);
+      return true;
+    }
+
+    if (root is MethodDefinition && openCt == null && root.body != null) {
+      let key = 'ic:' + i32ToString(root.id as i32);
+      let summary = this.#getOrBuildOpenSummary(key, () => lowerInterfaceConstructorToOpenIrResult(
+        root, '<iface-ctor>', model.sourcePath, model, needSources,
+      ));
+      if (summary == null) {
+        return false;
+      }
+      this.#driveFromSummary(summary, model, resolveType, null, bodyScope);
       return true;
     }
 
@@ -4064,7 +4074,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         }
         return false;
       }
-      let key = `m:${i32ToString(root.id as i32)}:${getClassKey(openCt) as String}`;
+      let key = `m:${i32ToString(root.id as i32)}:${getClassKey(openCt) as String}${declSuffix}`;
       let summary = this.#getOrBuildOpenSummary(key, () => lowerMethodToOpenIrResult(
         root, openCt, methName, model.sourcePath, model, needSources, openDecl,
       ));
@@ -4080,7 +4090,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       let isStatic = root.isStatic;
       var getterSummary: OpenBodySummary | null = null;
       if (root.getter != null) {
-        let key = `a:${i32ToString(root.id as i32)}${if (isStatic) ':s' else ':i'}:${getClassKey(openCt) as String}`;
+        let key = `a:${i32ToString(root.id as i32)}${if (isStatic) ':s' else ':i'}:${getClassKey(openCt) as String}${declSuffix}`;
         getterSummary = this.#getOrBuildOpenSummary(key, () => lowerAccessorToOpenIrResult(
           root as Node, openCt, isStatic, '<accessor>', model.sourcePath, model, needSources, openDecl,
         ));
@@ -4091,7 +4101,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       var setterSummary: OpenBodySummary | null = null;
       let {setter} = root;
       if (setter != null) {
-        let sKey = `a:${i32ToString(setter.id as i32)}${if (isStatic) ':s' else ':i'}:${getClassKey(openCt) as String}`;
+        let sKey = `a:${i32ToString(setter.id as i32)}${if (isStatic) ':s' else ':i'}:${getClassKey(openCt) as String}${declSuffix}`;
         setterSummary = this.#getOrBuildOpenSummary(sKey, () => lowerAccessorToOpenIrResult(
           setter, openCt, isStatic, '<accessor>', model.sourcePath, model, needSources, openDecl,
         ));
@@ -4111,7 +4121,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     if (root is SetterInfo && openCt != null) {
       let parentAcc = model.getParent(root as Node);
       let isStatic = parentAcc is AccessorDeclaration && parentAcc.isStatic;
-      let key = `a:${i32ToString((root as Node).id as i32)}${if (isStatic) ':s' else ':i'}:${getClassKey(openCt) as String}`;
+      let key = `a:${i32ToString((root as Node).id as i32)}${if (isStatic) ':s' else ':i'}:${getClassKey(openCt) as String}${declSuffix}`;
       let summary = this.#getOrBuildOpenSummary(key, () => lowerAccessorToOpenIrResult(
         root as Node, openCt, isStatic, '<accessor>', model.sourcePath, model, needSources, openDecl,
       ));
@@ -4174,9 +4184,15 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       this.noteStringLiteral(s);
     }
 
-    // 2. Contract failure handler when any active clause or refinement check can fail.
+    // 2. Contract failure handler, array pattern vtables, and dynamic tuple OOB.
     if (summary.hasContractFail) {
       this.queueStdlibFunction('core', '$contractFailed');
+    }
+    if (summary.hasArrayPattern) {
+      this.pass.noteArrayPattern();
+    }
+    if (summary.hasIndexOob) {
+      this.queueStdlibFunction('core', '$indexOutOfBounds');
     }
 
     // 3. Value types referenced by active SSA values / locals / ref_test / ref_cast.
@@ -4226,6 +4242,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
       let tgtT = resolveType(ip.targetInterface);
       if (srcT is ClassType && tgtT is InterfaceType) {
+        typeLowerer.discoverType(srcT, model);
+        typeLowerer.discoverType(tgtT, model);
         this.pass.demandPackPair(srcT, tgtT);
       } else if (srcT is InterfaceType && tgtT is InterfaceType) {
         typeLowerer.discoverType(srcT, model);
@@ -4499,7 +4517,10 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         this.#demandPreludeMember(WellKnown.AsyncIterableInterface, ':asyncIterator');
         this.#demandPreludeMember(WellKnown.AsyncIteratorInterface, 'next');
       }
-      let baseIter = baseType(getNonNullableType(resolved));
+      var baseIter = baseType(getNonNullableType(resolved));
+      if (!(baseIter is ClassType) && isStringLikeType(baseIter) && this.pass.wasm.stringClass != null) {
+        baseIter = this.pass.wasm.stringClass as Type;
+      }
       if (baseIter is ClassType && isConcrete(baseIter) && !containsErasedType(baseIter as Type)) {
         var handled = false;
         if (iter.isAwait) {

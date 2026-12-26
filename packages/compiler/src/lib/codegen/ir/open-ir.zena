@@ -10,7 +10,8 @@ import { HashMap } from 'zena:collections';
 import { StringBuilder, f64ToString, i32ToString, i64ToString, growable } from 'zena:core';
 import {
   AsExpression, CallExpression, ContractClause, DecoratedExpression, Expression,
-  FunctionExpression, Node, NodeId, Parameter, SourceLocation, TaggedTemplateExpression,
+  FunctionExpression, Node, NodeId, Parameter, RecordLiteral, SourceLocation,
+  TaggedTemplateExpression,
 } from '../../ast.zena';
 import {
   BooleanTupleAdaptation, BoxAdaptation, FunctionAdaptation, RecordAdaptation,
@@ -115,12 +116,27 @@ export sealed class OpenRef {
   )
   /** Boxed tuple construction (`(a, b, ...)`). */
   case OpenRefTupleNew(tupleType: TupleType)
-  /** Boxed tuple element read (`t[index]`). */
+  /** Boxed tuple construction with spread (`(...a, b)`), args in source order. */
+  case OpenRefTupleSpread(tupleType: TupleType, spreadIndices: Array<i32>)
+  /** Boxed tuple rest slice (`(a, ...rest, z)`). */
+  case OpenRefTupleRest(
+    srcType: TupleType,
+    resultType: TupleType,
+    beforeCount: i32,
+    afterCount: i32,
+  )
+  /** Boxed tuple element read (`t[index]`; negative `index` counts from the end). */
   case OpenRefTupleGet(tupleType: TupleType, index: i32)
   /** Boxed record construction (`{ a: 1, b: 2 }`). */
   case OpenRefRecordNew(recordType: RecordType, propNames: Array<String>)
+  /** Record literal construction with spread (`{ ...base, a: 1 }`), args in property order. */
+  case OpenRefRecordSpread(recordType: RecordType, lit: RecordLiteral)
   /** Record field read target. */
   case OpenRefRecordField(recordType: RecordType, fieldName: String)
+  /** Field read dispatched across a union of boxed record shapes. */
+  case OpenRefRecordUnionField(unionType: UnionType, fieldName: String)
+  /** Array pattern operation (`kind`: 0 = length, 1 = elem at `index`, 2 = slice from `index`). */
+  case OpenRefArrayPatOp(kind: i32, index: i32)
   /** Inline tuple (or union of inline tuples) slot construction. */
   case OpenRefInlineTupleNew(targetType: Type, elemTypes: Array<Type>)
   /** Inline record (or union of inline records) slot construction. */
@@ -195,6 +211,12 @@ export sealed class OpenRef {
   case OpenRefGenericIs(sourceType: Type, targetType: Type)
   /** Type-directed conversion/cast (`as`) when source or target depends on type parameters. */
   case OpenRefGenericAs(sourceType: Type, targetType: Type)
+  /** Numeric literal whose target type involves a type parameter. */
+  case OpenRefGenericNumLit(raw: String, targetType: Type)
+  /** Binary operator whose operands involve a type parameter, or scalar `**` exponentiation. */
+  case OpenRefGenericBinOp(op: String, leftType: Type, rightType: Type, resultType: Type)
+  /** Unary operator (`-`, `~`) whose operand involves a type parameter. */
+  case OpenRefGenericUnaryOp(op: String, operandType: Type)
   /** Heap cell allocation initialized with a value. */
   case OpenRefCellNew(innerType: Type)
   /** Empty nullable-ref heap cell allocation for self/forward-referencing closures. */
@@ -250,6 +272,10 @@ export sealed class OpenRef {
   case OpenRefBoxAdapt(adaptation: BoxAdaptation)
   /** Runtime template literal type test (`is`) or checked cast (`as`). */
   case OpenRefTemplateCheck(target: Type, isCast: boolean, castNode: AsExpression | null = null)
+  /** Host-boundary template literal pattern check (active only when `func.checksHostArguments`). */
+  case OpenRefHostTemplateCheck(targetType: Type)
+  /** Decorator `context` record (`{name, get[, set]}`) for the enclosing decorator application. */
+  case OpenRefDecoratorContext(recordType: RecordType)
   /** Call to an `@intrinsic` function with pre-lowered arguments. */
   case OpenRefIntrinsic(
     name: String,
@@ -1027,9 +1053,15 @@ export function openRefName(r: OpenRef): String {
       `unwrap(${interfaceType.name}${if (nullable) '?' else ''})`
     case OpenRefInterfaceMethod {interfaceType, key}: `${interfaceType.name}.${key}`
     case OpenRefTupleNew {tupleType}: `tuple(${typeToString(tupleType)})`
+    case OpenRefTupleSpread {tupleType}: `tuple.spread(${typeToString(tupleType)})`
+    case OpenRefTupleRest {resultType}: `tuple.rest(${typeToString(resultType)})`
     case OpenRefTupleGet {index}: `tuple[${i32ToString(index)}]`
     case OpenRefRecordNew {recordType}: `record(${typeToString(recordType)})`
+    case OpenRefRecordSpread {recordType}: `record.spread(${typeToString(recordType)})`
     case OpenRefRecordField {fieldName}: `.${fieldName}`
+    case OpenRefRecordUnionField {fieldName}: `recunion.${fieldName}`
+    case OpenRefArrayPatOp {kind, index}:
+      if (kind == 0) 'arrpat.len' else if (kind == 1) `arrpat.get(${i32ToString(index)})` else `arrpat.slice(${i32ToString(index)})`
     case OpenRefInlineTupleNew {targetType}: `inline.tuple(${typeToString(targetType)})`
     case OpenRefInlineRecordNew {targetType}: `inline.record(${typeToString(targetType)})`
     case OpenRefInlineGet {path}: `inline.get(${path})`
@@ -1061,6 +1093,9 @@ export function openRefName(r: OpenRef): String {
       else (if (negated) 'generic.ne' else 'generic.eq')
     case OpenRefGenericIs {targetType}: `generic.is(${typeToString(targetType)})`
     case OpenRefGenericAs {targetType}: `generic.as(${typeToString(targetType)})`
+    case OpenRefGenericNumLit {raw, targetType}: `generic.num(${raw}: ${typeToString(targetType)})`
+    case OpenRefGenericBinOp {op}: `generic.bin(${op})`
+    case OpenRefGenericUnaryOp {op}: `generic.un(${op})`
     case OpenRefCellNew {innerType}: `cell.new<${typeToString(innerType)}>`
     case OpenRefCellEmpty {innerType}: `cell.empty<${typeToString(innerType)}>`
     case OpenRefCellGet {innerType}: `cell.get<${typeToString(innerType)}>`
@@ -1079,6 +1114,8 @@ export function openRefName(r: OpenRef): String {
     case OpenRefFuncAdapt {adaptation}: `adapt.func(${typeToString(adaptation.target)})`
     case OpenRefBoxAdapt {adaptation}: `adapt.box(${typeToString(adaptation.box)})`
     case OpenRefTemplateCheck {isCast}: if (isCast) 'template.as' else 'template.is'
+    case OpenRefHostTemplateCheck {targetType}: `host_template(${typeToString(targetType)})`
+    case OpenRefDecoratorContext {recordType}: `decorator.context(${typeToString(recordType)})`
     case OpenRefIntrinsic {name}: `intrinsic(${name})`
     case OpenRefExactClassTest {classType}: `exact_class(${classType.name})`
     case OpenRefDrop {type, isUsing}: `${if (isUsing) 'drop.using(' else 'drop('}${typeToString(type)})`

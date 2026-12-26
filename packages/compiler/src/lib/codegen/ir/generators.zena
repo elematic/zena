@@ -45,9 +45,8 @@ import { runConcretize } from './concretize.zena';
 import { stripClauses } from './strip-clauses.zena';
 import { IrBuilder, valTypesStrictlyEqual } from './builder.zena';
 import { IrCfg } from './cfg.zena';
-import { FunctionLowerer } from './lowering.zena';
 import { OpenPresplitContext, tryOpenLowerPresplit } from './open-specialize.zena';
-import { LoweringContext } from './lowering-context.zena';
+import { LoweringContext, ZirUnsupported } from './lowering-context.zena';
 import { ReachabilityAnalysis } from '../reachability/analysis.zena';
 import {
   getInterfaceMemberSignature, getClassTypeParameters,
@@ -924,19 +923,12 @@ function prepareOne(
   } else {
     slotSig.returns[1]
   };
-  var presplitOpt: IrBody | null = null;
-  if (wasm.useOpenLower) {
-    let ps = new OpenPresplitContext(true, yieldVt, yieldStruct, false, null);
-    presplitOpt = tryOpenLowerPresplit(wasm, func, ps);
+  let ps = new OpenPresplitContext(true, yieldVt, yieldStruct, false, null);
+  let presplitOpt = tryOpenLowerPresplit(wasm, func, ps);
+  if (presplitOpt == null) {
+    throw new ZirUnsupported(`generator lowering: open-lower failed for ${funcDisplayName(func)}`);
   }
-  let presplit = if (presplitOpt != null) {
-    presplitOpt
-  } else {
-    let fl = new FunctionLowerer(wasm, func);
-    fl.presplitGenerator = true;
-    fl.presplitYieldVt = yieldVt;
-    fl.lower()
-  };
+  let presplit = presplitOpt;
   if (wasm.lowersEveryClause && !wasm.isVerifyOnly) {
     stripClauses(presplit, wasm.debugContracts, null, null, new IrScratch());
   }

@@ -27,14 +27,15 @@ import { getClassKey, getInterfaceKey, getTypeUniqueKey } from '../codegen-utils
 import { IrOp } from './opcodes.zena';
 import {
   OpenBody, OpenCell, OpenIter, OpenInlineSlots, OpenRef, OpenRefAdoptReturn,
-  OpenRefArrayMethod, OpenRefAwait, OpenRefBoolTupleAdapt, OpenRefBoxAdapt,
+  OpenRefArrayMethod, OpenRefArrayPatOp, OpenRefAwait, OpenRefBoolTupleAdapt, OpenRefBoxAdapt,
   OpenRefCellEmpty, OpenRefCellGet, OpenRefCellNew, OpenRefCellSet,
   OpenRefCheckCancel, OpenRefClass, OpenRefClosureCall, OpenRefClosureCtxGet,
   OpenRefClosureNew, OpenRefContractFail, OpenRefCtorAlloc,
-  OpenRefCtorInitRet, OpenRefDrop, OpenRefExactClassTest, OpenRefExceptionPayload,
+  OpenRefCtorInitRet, OpenRefDecoratorContext, OpenRefDrop, OpenRefExactClassTest, OpenRefExceptionPayload,
   OpenRefFunc, OpenRefFuncAdapt, OpenRefFuncValue, OpenRefGenDispose,
-  OpenRefGenericAs, OpenRefGenericEq, OpenRefGenericIs, OpenRefGlobal,
-  OpenRefIfacePack, OpenRefIfaceRepack, OpenRefIfaceUnwrap, OpenRefInlineBox,
+  OpenRefGenericAs, OpenRefGenericBinOp, OpenRefGenericEq, OpenRefGenericIs,
+  OpenRefGenericNumLit, OpenRefGenericUnaryOp, OpenRefGlobal,
+  OpenRefHostTemplateCheck, OpenRefIfacePack, OpenRefIfaceRepack, OpenRefIfaceUnwrap, OpenRefInlineBox,
   OpenRefInlineConvert, OpenRefInlineEq, OpenRefInlineGet, OpenRefInlineIs,
   OpenRefInlinePresent, OpenRefInlineRecordNew, OpenRefInlineTupleNew,
   OpenRefInlineUnbox, OpenRefInterfaceMethod, OpenRefInterfaceNew,
@@ -43,11 +44,11 @@ import {
   OpenRefNew, OpenRefPendingIsSome, OpenRefPendingUnwrap, OpenRefBigIntLit,
   OpenRefTaggedTemplateTsa, OpenRefUiTemplateGlobal,
   OpenRefPatternDrop, OpenRefRecordAdapt, OpenRefRecordField, OpenRefRecordNew,
-  OpenRefRecordUnionAdapt, OpenRefScopedFieldReplace, OpenRefShieldEnter,
+  OpenRefRecordSpread, OpenRefRecordUnionAdapt, OpenRefRecordUnionField, OpenRefScopedFieldReplace, OpenRefShieldEnter,
   OpenRefShieldExit, OpenRefStaticField, OpenRefStaticFuncValue,
   OpenRefStaticMethod, OpenRefStringLit, OpenRefSuperMember,
   OpenRefSuperMethod, OpenRefTag, OpenRefTemplateCheck, OpenRefTemplateLit,
-  OpenRefTupleAdapt, OpenRefTupleGet, OpenRefTupleNew, OpenRefType,
+  OpenRefTupleAdapt, OpenRefTupleGet, OpenRefTupleNew, OpenRefTupleRest, OpenRefTupleSpread, OpenRefType,
   OpenRefTypeTest, OpenRefUnionCall, OpenRefUnwrapUnionPair, OpenSemantic, OpenTagKind, OpenType,
 } from './open-ir.zena';
 
@@ -275,6 +276,8 @@ export final class OpenBodySummary {
   var hasDrop = false;
   var hasClause = false;
   var hasContractFail = false;
+  var hasArrayPattern = false;
+  var hasIndexOob = false;
   var hasClosure = false;
   var hasGlobalWrite = false;
   var hasMemberWrite = false;
@@ -773,6 +776,12 @@ export function summarizeOpenBody(
           addString(templateFailureMessage(target));
         }
       }
+      case OpenRefHostTemplateCheck {targetType}: {
+        addType(targetType);
+      }
+      case OpenRefDecoratorContext {recordType}: {
+        addType(recordType);
+      }
       case OpenRefRecordAdapt {adaptation}: {
         summary.recordAdapts.push(adaptation);
       }
@@ -806,6 +815,17 @@ export function summarizeOpenBody(
         addType(targetType);
         summary.genericTests.push(new OpenGenericTestDep(sourceType, targetType, true));
       }
+      case OpenRefGenericNumLit {targetType}: {
+        addType(targetType);
+      }
+      case OpenRefGenericBinOp {leftType, rightType, resultType}: {
+        addType(leftType);
+        addType(rightType);
+        addType(resultType);
+      }
+      case OpenRefGenericUnaryOp {operandType}: {
+        addType(operandType);
+      }
       case OpenRefUnwrapUnionPair {sourceType, targetClasses}: {
         addType(sourceType);
         for (let ct in targetClasses) {
@@ -834,6 +854,27 @@ export function summarizeOpenBody(
       }
       case OpenRefRecordNew {recordType}: {
         addType(recordType);
+      }
+      case OpenRefRecordSpread {recordType}: {
+        addType(recordType);
+      }
+      case OpenRefRecordUnionField {unionType}: {
+        addType(unionType);
+      }
+      case OpenRefTupleSpread {tupleType}: {
+        addType(tupleType);
+      }
+      case OpenRefTupleRest {srcType, resultType}: {
+        addType(srcType);
+        addType(resultType);
+      }
+      case OpenRefArrayPatOp {kind}: {
+        if (kind == 3) {
+          summary.hasIndexOob = true;
+          summary.hasCall = true;
+        } else {
+          summary.hasArrayPattern = true;
+        }
       }
       case OpenRefRecordField {recordType}: {
         addType(recordType);

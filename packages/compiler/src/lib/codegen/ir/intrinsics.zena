@@ -29,7 +29,6 @@ import { LoweringContext } from './lowering-context.zena';
 import { lowerEqIntrinsic, lowerHashIntrinsic } from './equality.zena';
 import { lowerMessageDecodeIntrinsic, lowerMessageEncodeIntrinsic } from './message-codec.zena';
 import { convertValueToString } from './templates.zena';
-import { lowerExpr } from './lowering.zena';
 import { emitReleaseOwned } from './control-flow.zena';
 import { growable } from 'zena:core';
 
@@ -43,14 +42,14 @@ import { growable } from 'zena:core';
  */
 /** Memory load: addr operand; alignment hint matches streaming. */
 function lowerMemLoad(cx: LoweringContext, call: CallExpression, op: IrOp, resultVt: ValType, align: i32) {
-  let addr = lowerExpr(cx, call.args[0], null);
+  let addr = cx.requirePrelowered(call.args[0]);
   return cx.b.emit(op, resultVt, addr, align);
 }
 
 /** Memory store: addr + value operands; align matches streaming. */
 function lowerMemStore(cx: LoweringContext, call: CallExpression, op: IrOp, align: i32) {
-  let addr = lowerExpr(cx, call.args[0], null);
-  let value = lowerExpr(cx, call.args[1], null);
+  let addr = cx.requirePrelowered(call.args[0]);
+  let value = cx.requirePrelowered(call.args[1]);
   let pair = growable<i32>([addr, value]);
   return cx.b.emitVoid(op, cx.b.pushExtra(pair), align);
 }
@@ -60,12 +59,12 @@ function lowerMemStore(cx: LoweringContext, call: CallExpression, op: IrOp, alig
  * checker's (and finally the verifier's/validator's) problem. */
 function lowerInstr(cx: LoweringContext, call: CallExpression, op: IrOp, resultVt: ValType): i32 {
   if (call.args.length == 1) {
-    let a = lowerExpr(cx, call.args[0], null);
+    let a = cx.requirePrelowered(call.args[0]);
     return cx.b.emit(op, resultVt, a, -1);
   }
   if (call.args.length == 2) {
-    let a = lowerExpr(cx, call.args[0], null);
-    let c = lowerExpr(cx, call.args[1], null);
+    let a = cx.requirePrelowered(call.args[0]);
+    let c = cx.requirePrelowered(call.args[1]);
     return cx.b.binary(op, resultVt, a, c);
   }
   cx.fail('intrinsic arity');
@@ -94,7 +93,7 @@ function lowerCancelRaise(cx: LoweringContext, call: CallExpression): i32 {
 
 /** Lowers `e` and requires an array-typed value: (value, its array). */
 function arrayOperand(cx: LoweringContext, e: Expression): (i32, WasmArray) {
-  let value = lowerExpr(cx, e, null);
+  let value = cx.requirePrelowered(e);
   let arrOpt = asWasmArray(cx.valueTypeOf(value));
   if (arrOpt == null) {
     cx.fail('array builtin receiver');
@@ -104,7 +103,7 @@ function arrayOperand(cx: LoweringContext, e: Expression): (i32, WasmArray) {
 
 /** Lowers `e` and requires an i32 value (indexes, offsets, lengths). */
 function indexOperand(cx: LoweringContext, e: Expression) {
-  let value = lowerExpr(cx, e, null);
+  let value = cx.requirePrelowered(e);
   if (!(cx.valueTypeOf(value) is ValTypeI32)) {
     cx.fail('array builtin index type');
   }
@@ -194,10 +193,10 @@ function lowerArraySet(cx: LoweringContext, call: CallExpression) {
     // stored width, which is exactly the narrow value's canonical form.
     var packedValue = -1;
     if (zeroWidthArg(cx, call.args[2])) {
-      lowerExpr(cx, call.args[2], null);
+      cx.requirePrelowered(call.args[2]);
       packedValue = cx.b.constI32(0, new ValTypeI32());
     } else {
-      packedValue = lowerExpr(cx, call.args[2], new ValTypeI32());
+      packedValue = cx.requirePrelowered(call.args[2], new ValTypeI32());
       if (!(cx.valueTypeOf(packedValue) is ValTypeI32)) {
         cx.fail('array builtin write type');
       }
@@ -206,7 +205,7 @@ function lowerArraySet(cx: LoweringContext, call: CallExpression) {
     return cx.b.emitVoid(IrOp.array_set, packedIdx, -1);
   }
   cx.requireSupported(arrType.elementType, 'array element type');
-  let value = lowerExpr(cx, call.args[2], arrType.elementType);
+  let value = cx.requirePrelowered(call.args[2], arrType.elementType);
   if (!isValSubtype(cx.valueTypeOf(value), arrType.elementType)) {
     cx.fail('array builtin write type');
   }
@@ -221,7 +220,7 @@ function lowerByteArraySet(cx: LoweringContext, call: CallExpression) {
   if (!(arrType.elementType is ValTypeI8)) {
     cx.fail('byte builtin on non-byte array');
   }
-  let value = lowerExpr(cx, call.args[2], new ValTypeI32());
+  let value = cx.requirePrelowered(call.args[2], new ValTypeI32());
   if (!(cx.valueTypeOf(value) is ValTypeI32)) {
     cx.fail('array builtin write type');
   }
@@ -342,7 +341,7 @@ function lowerFunctionOfId(cx: LoweringContext, call: CallExpression, exact: boo
   if (!(type is FunctionType) || call.args.length != 1) {
     return cx.failValue('functionOf needs a function type and a function id');
   }
-  let number = lowerExpr(cx, call.args[0], null);
+  let number = cx.requirePrelowered(call.args[0]);
   let closure = getClosureStruct(cx.wasm, type);
   let entries = cx.wasm.numberedFunctions;
   let numbers = new GrowableArray<i32>();
@@ -399,7 +398,7 @@ function lowerReleaseOwned(cx: LoweringContext, call: CallExpression): i32 {
   if (args == null || args.length != 1 || call.args.length != 1) {
     return cx.failValue('releaseOwned arguments');
   }
-  let value = lowerExpr(cx, call.args[0], null);
+  let value = cx.requirePrelowered(call.args[0]);
   emitReleaseOwned(cx, value, args[0]);
   return -1;
 }
@@ -413,7 +412,7 @@ function lowerShareReference(cx: LoweringContext, call: CallExpression) {
   if (call.args.length != 1) {
     return cx.failValue('shareReference arguments');
   }
-  return lowerExpr(cx, call.args[0], null);
+  return cx.requirePrelowered(call.args[0]);
 }
 
 /** __array_new: array.new with an explicit init value. */
@@ -425,10 +424,10 @@ function lowerArrayNew(cx: LoweringContext, call: CallExpression) {
     // instruction truncates to the packed width.
     var packedInit = -1;
     if (zeroWidthArg(cx, call.args[1])) {
-      lowerExpr(cx, call.args[1], null);
+      cx.requirePrelowered(call.args[1]);
       packedInit = cx.b.constI32(0, new ValTypeI32());
     } else {
-      packedInit = lowerExpr(cx, call.args[1], new ValTypeI32());
+      packedInit = cx.requirePrelowered(call.args[1], new ValTypeI32());
       if (!(cx.valueTypeOf(packedInit) is ValTypeI32)) {
         cx.fail('array builtin init type');
       }
@@ -438,7 +437,7 @@ function lowerArrayNew(cx: LoweringContext, call: CallExpression) {
         cx.b.addRef(new IrRefType(arrType)));
   }
   cx.requireSupported(arrType.elementType, 'array element type');
-  let init = lowerExpr(cx, call.args[1], arrType.elementType);
+  let init = cx.requirePrelowered(call.args[1], arrType.elementType);
   if (!isValSubtype(cx.valueTypeOf(init), arrType.elementType)) {
     cx.fail('array builtin init type');
   }
@@ -487,7 +486,7 @@ function threeValues(a: i32, b: i32, c: i32): GrowableArray<i32> {
 
 /** memory.grow(pages) -> previous size in pages. */
 function lowerMemoryGrow(cx: LoweringContext, call: CallExpression) {
-  let pages = lowerExpr(cx, call.args[0], null);
+  let pages = cx.requirePrelowered(call.args[0]);
   return cx.b.emit(IrOp.memory_grow, new ValTypeI32(), pages, -1);
 }
 
@@ -653,7 +652,7 @@ function lowerWideArith(
   }
   let ops = new Array<i32>(arity);
   for (var i = 0; i < arity; i += 1) {
-    ops.push(lowerExpr(cx, call.args[i], null));
+    ops.push(cx.requirePrelowered(call.args[i]));
   }
   let results = if (cx.wasm.wideArithmetic) {
     cx.b.wideArith(op, ops, i64vt())
@@ -716,7 +715,7 @@ function simdOperands(
   let out = new Array<i32>(count);
   var i = 0;
   while (i < count) {
-    out.push(lowerExpr(cx, call.args[from + i], null));
+    out.push(cx.requirePrelowered(call.args[from + i]));
     i += 1;
   }
   return out;
@@ -777,7 +776,7 @@ function lowerSimd(
   let resultVt = simdResultVt(instr.result);
   return match (instr.shape) {
     case SimdShape.Unary: {
-      let a = lowerExpr(cx, call.args[0], null);
+      let a = cx.requirePrelowered(call.args[0]);
       cx.b.emit(IrOp.simd_unary, resultVt, a, instr.opcode)
     }
     case SimdShape.Binary: {
@@ -789,23 +788,23 @@ function lowerSimd(
       cx.b.emit(IrOp.simd_ternary, resultVt, cx.b.pushExtra(ops), instr.opcode)
     }
     case SimdShape.ExtractLane: {
-      let vec = lowerExpr(cx, call.args[0], null);
+      let vec = cx.requirePrelowered(call.args[0]);
       let lane = simdImmediate(cx, name, 'lane index', call.args[1],
           simdLaneCount(instr));
       cx.b.emit(IrOp.simd_extract_lane, resultVt, vec,
           cx.b.pushExtra(twoValues(instr.opcode, lane)))
     }
     case SimdShape.ReplaceLane: {
-      let vec = lowerExpr(cx, call.args[0], null);
+      let vec = cx.requirePrelowered(call.args[0]);
       let lane = simdImmediate(cx, name, 'lane index', call.args[1],
           simdLaneCount(instr));
-      let value = lowerExpr(cx, call.args[2], null);
+      let value = cx.requirePrelowered(call.args[2]);
       cx.b.emit(IrOp.simd_replace_lane, resultVt,
           cx.b.pushExtra(twoValues(vec, value)),
           cx.b.pushExtra(twoValues(instr.opcode, lane)))
     }
     case SimdShape.Load: {
-      let addr = lowerExpr(cx, call.args[0], null);
+      let addr = cx.requirePrelowered(call.args[0]);
       cx.b.emit(IrOp.simd_load, resultVt, addr,
           cx.b.pushExtra(twoValues(instr.opcode, instr.align)))
     }
@@ -879,7 +878,7 @@ function lowerToStringIntrinsic(cx: LoweringContext, call: CallExpression) {
   if (tOpt == null) {
     cx.fail('untyped to_string operand');
   }
-  let value = lowerExpr(cx, arg, null);
+  let value = cx.requirePrelowered(arg);
   let res = convertValueToString(cx, value, tOpt, arg.loc);
   return cx.reassertNonNull(res, cx.exprVt(call));
 }

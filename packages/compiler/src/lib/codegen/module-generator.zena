@@ -59,7 +59,8 @@ import { OpenBody, verifyOpenIr } from './ir/open-ir.zena';
 import {
   OpenLowerResult, lowerAccessorToOpenIrResult, lowerClauseOnlyToOpenIrResult,
   lowerClosureToOpenIrResult, lowerConstructorToOpenIrResult, lowerFunctionToOpenIrResult,
-  lowerMethodToOpenIrResult, lowerModuleAccessorToOpenIrResult,
+  lowerInterfaceConstructorToOpenIrResult, lowerMethodToOpenIrResult,
+  lowerModuleAccessorToOpenIrResult,
 } from './ir/open-lower.zena';
 import { specializeClassInvariantBody, specializeOpenBody } from './ir/open-specialize.zena';
 import { stripClauses } from './ir/strip-clauses.zena';
@@ -227,22 +228,6 @@ export final class ModuleGenerator {
    * been tried with it.
    */
   var dispatch = Dispatch.FunctionReference;
-
-  /**
-   * Differential check for pre-reachability Open ZIR lowering
-   * (`docs/design/open-zir.md`): when true, also lowers every eligible
-   * function via `lowerFunctionToOpenIr` -> `verifyOpenIr` -> `specializeOpenBody`
-   * and verifies the specialized `IrBody`.
-   */
-  var openLowerCheck = false;
-
-  /**
-   * When true (the default), lowers eligible source functions via
-   * pre-reachability Open ZIR (`lower*ToOpenIr` -> `verifyOpenIr` ->
-   * `specializeOpenBody`). Set `ZENA_USE_OPEN_LOWER=0` to fall back to
-   * direct lowering.
-   */
-  var useOpenLower = true;
 
   /** Number of functions lowered via pre-reachability Open ZIR in the last `compile()`. */
   var openLoweredCount: i32 = 0;
@@ -601,7 +586,6 @@ export final class ModuleGenerator {
       this.customDescriptors = true;
     }
     wasm.debugContracts = this.debugContracts;
-    wasm.useOpenLower = this.useOpenLower;
     wasm.provedClauses = this.provedClauses;
     wasm.provedCasts = this.provedCasts;
     wasm.checksHostRefinements = this.checksHostRefinements;
@@ -974,7 +958,7 @@ export final class ModuleGenerator {
         // kept for class flow, an abandoned one as a function with no
         // body, which the analysis reads as code it cannot see.
         try {
-          let openSpecialized = if (this.useOpenLower) this.#tryOpenLower(wasm, wasmFunc) else null;
+          let openSpecialized = this.#tryOpenLower(wasm, wasmFunc);
           if (openSpecialized != null) {
             this.openLoweredCount += 1;
           }
@@ -1003,7 +987,7 @@ export final class ModuleGenerator {
         // Single-lowering verification build: lower via Open ZIR with every
         // clause recorded, deferring check-stripping and cleanup until
         // `verifyHook.finish()` returns the proved checks.
-        let openSpecialized = if (this.useOpenLower) this.#tryOpenLower(wasm, wasmFunc) else null;
+        let openSpecialized = this.#tryOpenLower(wasm, wasmFunc);
         if (openSpecialized != null) {
           this.openLoweredCount += 1;
         }
@@ -1014,25 +998,15 @@ export final class ModuleGenerator {
       }
       // Lowering failures throw: a bail is a compiler bug, not a
       // coverage gap.
+      let openSpecialized = this.#tryOpenLower(wasm, wasmFunc, scratch, this.optLevel > 0);
       var body: IrBody | null = null;
       var alreadyConcretized = false;
-      if (this.useOpenLower) {
-        let openSpecialized = this.#tryOpenLower(wasm, wasmFunc, scratch, this.optLevel > 0);
-        if (openSpecialized != null) {
-          body = openSpecialized;
-          alreadyConcretized = true;
-          this.openLoweredCount += 1;
-        }
-      }
-      if (body == null) {
+      if (openSpecialized != null) {
+        body = openSpecialized;
+        alreadyConcretized = true;
+        this.openLoweredCount += 1;
+      } else {
         body = lowerFunction(wasm, wasmFunc);
-        if (this.openLowerCheck) {
-          let openSpecialized = this.#tryOpenLower(wasm, wasmFunc, scratch, true);
-          if (openSpecialized != null) {
-            runPerFunctionCleanup(wasmFunc, openSpecialized);
-            this.openLoweredCount += 1;
-          }
-        }
       }
       if (!alreadyConcretized) {
         runConcretize(wasm, wasmFunc, body, null);
@@ -1972,13 +1946,7 @@ export final class ModuleGenerator {
     }
     let summaries = new ClassInvariantSummaries();
     for (let {key as struct, value as invFunc} in wasm.classInvariantFuncs) {
-      let invBody = if (this.useOpenLower) {
-        specializeClassInvariantBody(wasm, invFunc)
-      } else {
-        let b = lowerFunction(wasm, invFunc);
-        runConcretize(wasm, invFunc, b, null);
-        b
-      };
+      let invBody = specializeClassInvariantBody(wasm, invFunc);
       runSimplify(invBody, scratch);
       runBlockCleanup(invBody, scratch);
       summaries.add(struct, invFunc, invBody);
@@ -1988,23 +1956,20 @@ export final class ModuleGenerator {
 
   #getOrBuildOpenBody(wasm: WasmModule, key: String, label: String, build: () => OpenLowerResult): OpenBody | null {
     if (let (true, cached) = wasm.openBodyCache.get(key)) {
-      return cached;
+      if (cached != null) {
+        return cached;
+      }
     }
     let res = build();
     let built = res.body;
     if (built != null) {
       verifyOpenIr(built);
       this.openBodyLowerCount += 1;
-    } else if (this.zirStats) {
-      let reason = if (res.reason != '') res.reason else 'unknown';
-      let prev = if (let (true, n) = this.#openBailCounts.get(reason)) n else 0;
-      this.#openBailCounts[reason] = prev + 1;
-      if (!this.#openBailExamples.has(reason)) {
-        this.#openBailExamples[reason] = label;
-      }
+      wasm.openBodyCache[key] = built;
+      return built;
     }
-    wasm.openBodyCache[key] = built;
-    return built;
+    let reason = if (res.reason != '') res.reason else 'unknown';
+    throw new Error(`open-lower failed for ${label}: ${reason}`);
   }
 
   /**
@@ -2057,7 +2022,7 @@ export final class ModuleGenerator {
         func.valueEqLeft != null || func.valueHashType != null ||
         func.messageEncodeType != null || func.messageDecodeType != null ||
         func.substitutionApplication != null ||
-        func.checksHostArguments || func.hostCheckedImport != null) {
+        func.hostCheckedImport != null) {
       return null;
     }
     let needSources = wasm.loweredBodySink != null || wasm.lowersEveryClause || wasm.keepSourcesAfterSink;
@@ -2079,8 +2044,7 @@ export final class ModuleGenerator {
     }
     let node = func.node;
     let allowDeclaring = func.declaringType == null || func.declaringType === func.classType ||
-        ((func.declaringType as ClassType).isMixinIntermediate &&
-         (func.declaringType as ClassType).decoratorFieldName == null);
+        (func.declaringType as ClassType).isMixinIntermediate;
     if (func.isClosure) {
       if (node is FunctionExpression && func.contextStruct != null && allowDeclaring) {
         var openLex = func.classType;
@@ -2092,10 +2056,11 @@ export final class ModuleGenerator {
         } else {
           null
         };
+        let declSuffix = if (openDecl != null) `:${getClassKey(openDecl) as String}` else '';
         let key = if (openLex != null) {
-          `cl:${i32ToString(node.id as i32)}:${getClassKey(openLex) as String}`
+          `cl:${i32ToString(node.id as i32)}:${getClassKey(openLex) as String}${declSuffix}`
         } else {
-          'cl:' + i32ToString(node.id as i32)
+          `cl:${i32ToString(node.id as i32)}${declSuffix}`
         };
         let openBody = this.#getOrBuildOpenBody(wasm, key, func.name ?? '<closure>', () => lowerClosureToOpenIrResult(
           node,
@@ -2131,6 +2096,20 @@ export final class ModuleGenerator {
       return specializeOpenBody(openBody, wasm, func, null, scratch, skipCleanup);
     }
     let ct = func.classType;
+    if (node is MethodDefinition && ct == null && node.body != null) {
+      let key = 'ic:' + i32ToString(node.id as i32);
+      let openBody = this.#getOrBuildOpenBody(wasm, key, func.name ?? '<iface-ctor>', () => lowerInterfaceConstructorToOpenIrResult(
+        node,
+        func.name ?? '<iface-ctor>',
+        func.model.sourcePath,
+        func.model,
+        needSources,
+      ));
+      if (openBody == null) {
+        return null;
+      }
+      return specializeOpenBody(openBody, wasm, func, null, scratch, skipCleanup);
+    }
     if (node is MethodDefinition && ct != null && allowDeclaring) {
       var openCt = ct;
       while (openCt.genericSource != null) {
@@ -2171,7 +2150,8 @@ export final class ModuleGenerator {
         }
         return null;
       }
-      let key = `m:${i32ToString(node.id as i32)}:${getClassKey(openCt) as String}`;
+      let declSuffix = if (openDecl != null) `:${getClassKey(openDecl) as String}` else '';
+      let key = `m:${i32ToString(node.id as i32)}:${getClassKey(openCt) as String}${declSuffix}`;
       let openBody = this.#getOrBuildOpenBody(wasm, key, func.name ?? '<method>', () => lowerMethodToOpenIrResult(
         node,
         openCt,
@@ -2196,7 +2176,8 @@ export final class ModuleGenerator {
       } else {
         null
       };
-      let key = `a:${i32ToString((node as Node).id as i32)}${if (func.isStatic) ':s' else ':i'}:${getClassKey(openCt) as String}`;
+      let declSuffix = if (openDecl != null) `:${getClassKey(openDecl) as String}` else '';
+      let key = `a:${i32ToString((node as Node).id as i32)}${if (func.isStatic) ':s' else ':i'}:${getClassKey(openCt) as String}${declSuffix}`;
       let openBody = this.#getOrBuildOpenBody(wasm, key, func.name ?? '<accessor>', () => lowerAccessorToOpenIrResult(
         node as Node,
         openCt,
