@@ -6495,9 +6495,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
               if (decoratorInts.length > 0) {
                 let ct = classType as ClassType;
                 let hasNodeDeps = model.nodeDependencies.has(nodeId);
-                if (hasNodeDeps) {
-                  visitor.registerLiterals(node);
-                }
+                var registeredDecLiterals = false;
                 getClassKey(ct);
                 let lookupId = (ct.genericSource ?? ct).symbolId;
                 let cd = if (let (true, decl) = this.classDecls.get(lookupId)) decl else null;
@@ -6519,7 +6517,11 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
                   };
                   if (!hasNodeDeps) {
                     visitor.discoverNodeTypes(node, model, decResolver);
-                  } else {
+                  } else if (!visitor.tryDriveFromOpenSummary(node, model, decResolver, ct, decInt)) {
+                    if (!registeredDecLiterals) {
+                      visitor.registerLiterals(node);
+                      registeredDecLiterals = true;
+                    }
                     visitor.registerInstantiations(node, model, decResolver, ct);
                   }
                   this.#walkInheritedContracts(node, model, classType, decResolver);
