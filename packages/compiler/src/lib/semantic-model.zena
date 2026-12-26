@@ -310,15 +310,6 @@ export final class ModelIndex {
     let sdKeys = model.scopeExitDrops.map.keys();
     for (let k in sdKeys) { this.#claim(model, k); }
 
-    let edKeys = model.edgeDrops.map.keys();
-    for (let k in edKeys) { this.#claim(model, k); }
-
-    let xdKeys = model.exitDrops.map.keys();
-    for (let k in xdKeys) { this.#claim(model, k); }
-
-    let odKeys = model.ownDropIntervals.map.keys();
-    for (let k in odKeys) { this.#claim(model, k); }
-
     let arKeys = model.assignmentReleases.map.keys();
     for (let k in arKeys) { this.#claim(model, k); }
 
@@ -350,20 +341,6 @@ export final class ModelIndex {
     let btKeys = model.bindingTypes.keys();
     for (let k in btKeys) { this.symbolToModel[k] = model; }
   }
-}
-
-/**
- * One compensating drop at a branch join: release `symbolId` at the end
- * of one arm, because another arm moved it. On an `if` (armIndex -1)
- * `onTrueArm` names the side; on a `match`, armIndex is the case index
- * and `onTrueArm` is unused.
- */
-export final class EdgeDrop {
-  symbolId: SymbolId;
-  onTrueArm: boolean;
-  var armIndex: i32 = -1;
-
-  new(this.symbolId, this.onTrueArm);
 }
 
 /**
@@ -1298,57 +1275,20 @@ export final class SemanticModel {
   }
 
   /**
-   * Declarations (keyed by their IdentifierPattern node) whose binding
-   * the compiler releases at scope exit: an `Own` of a resource class
-   * that is never moved, reassigned, captured or otherwise escaped.
-   * The checker decides (ownership.md §Implicit drop); ZIR lowering
-   * materializes the release through the shared finally region. The
-   * verdict is overwritten on a re-check, so stale trues cannot
-   * survive a pass that reached a different conclusion.
+   * Declarations (keyed by their pattern, parameter, receiver, or discarded
+   * expression-statement node) whose value the compiler releases implicitly:
+   *   0 = no implicit drop
+   *   1 = unconditional drop (never moved or reassigned; no drop flag needed)
+   *   2 = conditional drop (`var` owner or moved binding; tracked by a runtime
+   *       drop flag and Open ZIR CFG `analyzeOpenDropPlan` edge drops)
+   * The verdict is overwritten on a re-check, so stale entries cannot survive
+   * a pass that reached a different conclusion.
    */
-  #scopeExitDrops = new NodeMap<boolean>();
+  #scopeExitDrops = new NodeMap<i32>();
 
   /**
-   * The release regions of a `var` owner binding, keyed by its
-   * declaration's pattern node: pairs of statement indices [start, end)
-   * in the declaring block, end -1 standing for the block's end, over
-   * which the binding holds a value nothing has moved. A region's
-   * finalizer releases whatever the binding holds at its exit. Empty
-   * when the binding is not released at all (ownership.md §Implicit
-   * drop, "`var` owner bindings").
-   */
-  #ownDropIntervals = new NodeMap<GrowableArray<i32>>();
-
-  setOwnDropIntervals(node: Node, intervals: GrowableArray<i32>): void {
-    this.#ownDropIntervals[node] = intervals;
-  }
-
-  ownDropIntervalsOfDirect(node: Node): GrowableArray<i32> | null {
-    if (let (true, d) = this.#ownDropIntervals.get(node)) {
-      return d;
-    }
-    return null;
-  }
-
-  ownDropIntervalsOf(node: Node): GrowableArray<i32> | null {
-    let direct = this.ownDropIntervalsOfDirect(node);
-    if (direct != null) return direct;
-    let {index} = this;
-    if (index != null) {
-      let owner = index.ownerOfNode(node.id);
-      if (owner != null && owner != this) {
-        return owner.ownDropIntervalsOfDirect(node);
-      }
-    }
-    return null;
-  }
-
-  ownDropIntervals: NodeMap<GrowableArray<i32>> { get { return this.#ownDropIntervals; } }
-
-  /**
-   * Plain stores into a `var` owner binding that release the value the
-   * binding held before them: the checker found the binding live there.
-   * Keyed by the assignment node.
+   * Plain stores into a module-level `var` owner binding that release the
+   * value the global held before them. Keyed by the assignment node.
    */
   #assignmentReleases = new NodeMap<boolean>();
 
@@ -1476,13 +1416,13 @@ export final class SemanticModel {
 
   revivingStores: NodeMap<boolean> { get { return this.#revivingStores; } }
 
-  setScopeExitDrop(node: Node, drop: boolean): void {
-    this.#scopeExitDrops[node] = drop;
+  setScopeExitDrop(node: Node, drop: boolean, conditional: boolean = false): void {
+    this.#scopeExitDrops[node] = if (!drop) 0 else if (conditional) 2 else 1;
   }
 
   hasScopeExitDropDirect(node: Node): boolean {
     if (let (true, d) = this.#scopeExitDrops.get(node)) {
-      return d;
+      return d != 0;
     }
     return false;
   }
@@ -1498,66 +1438,22 @@ export final class SemanticModel {
     return false;
   }
 
-  /**
-   * Compensating drops, keyed by an IfStatement node: bindings a branch
-   * join must release at the end of one arm because the other arm moved
-   * them (ownership.md §"The branch-join rule"). Lowering emits the
-   * dispose at the flagged arm's end, before the merge.
-   */
-  #edgeDrops = new NodeMap<GrowableArray<EdgeDrop>>();
-
-  setEdgeDrops(node: Node, drops: GrowableArray<EdgeDrop>): void {
-    this.#edgeDrops[node] = drops;
-  }
-
-  edgeDropsOfDirect(node: Node): GrowableArray<EdgeDrop> | null {
-    if (let (true, d) = this.#edgeDrops.get(node)) {
-      return d;
+  isConditionalScopeExitDropDirect(node: Node): boolean {
+    if (let (true, d) = this.#scopeExitDrops.get(node)) {
+      return d == 2;
     }
-    return null;
+    return false;
   }
 
-  edgeDropsOf(node: Node): GrowableArray<EdgeDrop> | null {
-    let direct = this.edgeDropsOfDirect(node);
-    if (direct != null) { return direct; }
+  isConditionalScopeExitDrop(node: Node): boolean {
+    if (this.isConditionalScopeExitDropDirect(node)) return true;
     if (this.index != null) {
       let owner = (this.index as ModelIndex).ownerOfNode(node.id);
       if (owner != null && owner != this) {
-        return owner.edgeDropsOfDirect(node);
+        return owner.isConditionalScopeExitDropDirect(node);
       }
     }
-    return null;
-  }
-
-  /**
-   * Drops owed at an early exit, keyed by its `return`, `break` or
-   * `continue`: bindings still live there that a move elsewhere kept
-   * from being released at their scope's end. Lowering releases them
-   * after the exit's value is computed and before control leaves.
-   */
-  #exitDrops = new NodeMap<GrowableArray<SymbolId>>();
-
-  setExitDrops(node: Node, drops: GrowableArray<SymbolId>): void {
-    this.#exitDrops[node] = drops;
-  }
-
-  exitDropsOfDirect(node: Node): GrowableArray<SymbolId> | null {
-    if (let (true, d) = this.#exitDrops.get(node)) {
-      return d;
-    }
-    return null;
-  }
-
-  exitDropsOf(node: Node): GrowableArray<SymbolId> | null {
-    let direct = this.exitDropsOfDirect(node);
-    if (direct != null) { return direct; }
-    if (this.index != null) {
-      let owner = (this.index as ModelIndex).ownerOfNode(node.id);
-      if (owner != null && owner != this) {
-        return owner.exitDropsOfDirect(node);
-      }
-    }
-    return null;
+    return false;
   }
 
   /**
@@ -2176,9 +2072,7 @@ export final class SemanticModel {
   defaultArgParamNames: NodeMap<GrowableArray<String>> { get { return this.#defaultArgParamNames; } }
   staticAccesses: NodeMap<boolean> { get { return this.#staticAccesses; } }
   memberKeys: NodeMap<String> { get { return this.#memberKeys; } }
-  scopeExitDrops: NodeMap<boolean> { get { return this.#scopeExitDrops; } }
-  edgeDrops: NodeMap<GrowableArray<EdgeDrop>> { get { return this.#edgeDrops; } }
-  exitDrops: NodeMap<GrowableArray<SymbolId>> { get { return this.#exitDrops; } }
+  scopeExitDrops: NodeMap<i32> { get { return this.#scopeExitDrops; } }
   movedOutFields: NodeMap<GrowableArray<String>> { get { return this.#movedOutFields; } }
   movedExprs: NodeMap<SymbolId> { get { return this.#movedExprs; } }
   receiverSymbols: NodeMap<Symbol> { get { return this.#receiverSymbols; } }
