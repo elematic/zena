@@ -1,0 +1,158 @@
+// @mode: run
+// @result: 777
+// An `if`, `match` or `try` whose value is packed or repacked into an
+// interface is adapted once, as a whole: its arms keep the expression's own
+// type, and a null stays a null.
+import { TemplateStringsArray } from 'zena:core';
+
+interface Named {
+  name(): i32;
+}
+
+interface Titled extends Named {
+  title(): i32;
+}
+
+final class Person implements Titled {
+  name(): i32 {
+    return 1;
+  }
+
+  title(): i32 {
+    return 2;
+  }
+}
+
+final class Other {}
+
+/** The union a tagged template's hole takes, with an interface in it. */
+type Value = String | Other | Iterable<Value> | null;
+type NamedOr = String | Other | Named | null;
+
+function titled(): Titled {
+  return new Person();
+}
+
+function fails(): Titled {
+  throw new Error('no title');
+}
+
+function ofIf(on: boolean): Named {
+  return if (on) titled() else titled();
+}
+
+function ofNestedIf(on: boolean): Named {
+  return if (on) (if (on) titled() else fails()) else titled();
+}
+
+function ofMatch(on: boolean): Named {
+  return match (on) {
+    case true: titled()
+    case false: titled()
+  };
+}
+
+function ofTry(on: boolean): Named {
+  return try {
+    if (on) titled() else fails()
+  } catch (_e) {
+    titled()
+  };
+}
+
+function ofFunctions(on: boolean): Named {
+  let make: () => Named = if (on) () => titled() else () => titled();
+  return make();
+}
+
+function named(value: Named): i32 {
+  return value.name();
+}
+
+function titledOrNull(on: boolean): Named | null {
+  return if (on) titled() else null;
+}
+
+function matchedOrNull(on: boolean): Named | null {
+  return match (on) {
+    case true: titled()
+    case false: null
+  };
+}
+
+/** A class instance packed into the union's interface. */
+function packedInUnion(on: boolean): NamedOr {
+  return if (on) new Person() else null;
+}
+
+/** An interface value repacked into the union's interface. */
+function repackedInUnion(on: boolean): NamedOr {
+  return if (on) titled() else null;
+}
+
+function items(): GrowableArray<Value> {
+  let made = new GrowableArray<Value>();
+  made.push('x');
+  return made;
+}
+
+function listInUnion(on: boolean): Value {
+  return if (on) items() else null;
+}
+
+function kind(value: Value): i32 {
+  if (value == null) {
+    return 0;
+  }
+  return match (value) {
+    case String: 1
+    case Other: 2
+    case Iterable as each: {
+      var count = 0;
+      for (let _item in each) {
+        count += 1;
+      }
+      10 + count
+    }
+  };
+}
+
+function first(_strings: TemplateStringsArray, values: FixedArray<Value>): i32 {
+  return kind(values[0]);
+}
+
+function namedKind(value: NamedOr): i32 {
+  if (value == null) {
+    return 0;
+  }
+  return match (value) {
+    case String: 10
+    case Other: 20
+    case Named as held: held.name()
+  };
+}
+
+export function main(): i32 {
+  for (let on in [true, false]) {
+    if (ofIf(on).name() != 1 || ofNestedIf(on).name() != 1 || ofMatch(on).name() != 1) {
+      return -1;
+    }
+    if (ofTry(on).name() != 1 || ofFunctions(on).name() != 1) {
+      return -2;
+    }
+    if (named(if (on) titled() else titled()) != 1) {
+      return -3;
+    }
+    let want = if (on) 1 else 0;
+    if ((titledOrNull(on)?.name() ?? 0) != want || (matchedOrNull(on)?.name() ?? 0) != want) {
+      return -4;
+    }
+    if (namedKind(packedInUnion(on)) != want || namedKind(repackedInUnion(on)) != want) {
+      return -5;
+    }
+    if (kind(listInUnion(on)) != 11 * want || first`a${if (on) items() else null}b` != 11 * want) {
+      return -6;
+    }
+  }
+  return 777;
+}
