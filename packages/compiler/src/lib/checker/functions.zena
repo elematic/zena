@@ -3,7 +3,7 @@ import { analyzeCaptures } from '../analysis/capture.zena';
 import { walkEnter } from '../visitor.zena';
 import {
   BlockStatement, Expression, ExpressionStatement, FunctionDeclaration,
-  FunctionExpression, Identifier, Node, SourceLocation, TypeAnnotation,
+  FunctionExpression, Identifier, Module, Node, SourceLocation, TypeAnnotation,
   VariableDeclaration, hasEnsuresClause
 } from '../ast.zena';
 import {
@@ -12,6 +12,8 @@ import {
   typeContainsSecondClass, typeToString, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
+import { openCacheOf, openFnKey } from '../codegen/ir/open-cache.zena';
+import { verifyOpenIr } from '../codegen/ir/open-ir.zena';
 import {
   lowerClosureToOpenIrResult, lowerFunctionToOpenIrResult,
 } from '../codegen/ir/open-lower.zena';
@@ -748,6 +750,15 @@ export function checkFunctionExpression(
       }
       if (checkSuspend) {
         ctx.reportOpenBorrowSuspension(openRes.body);
+      }
+      if (!isClosure && !openRes.usedFlowOnlyFallback && !ctx.diagnostics.hasErrors() &&
+          ctx.currentClass == null) {
+        let parent = ctx.model.getParent(fe);
+        if (parent != null && (parent is FunctionDeclaration || parent is VariableDeclaration) &&
+            ctx.model.getParent(parent) is Module) {
+          verifyOpenIr(openRes.body);
+          openCacheOf(ctx.model).putBody(openFnKey(fe.id as i32), openRes.body);
+        }
       }
     }
   }

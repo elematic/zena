@@ -10,12 +10,16 @@ import { equal, isTrue } from 'zena:assert';
 import { ByteBuffer } from 'zena:core';
 import {
   AccessorDeclaration, ClassDeclaration, FunctionDeclaration, FunctionExpression,
-  MethodDefinition, ModuleAccessorDeclaration, Node, SetterInfo, VariableDeclaration,
+  Identifier, MethodDefinition, ModuleAccessorDeclaration, Node, SetterInfo, VariableDeclaration,
 } from '../lib/ast.zena';
 import { walkEnter } from '../lib/visitor.zena';
 import { checkCompilation } from '../lib/compiler.zena';
 import { BinaryGenerator } from '../lib/codegen/binary-generator.zena';
 import { WatGenerator } from '../lib/codegen/wat-generator.zena';
+import { compileForVerification } from '../lib/codegen/verification.zena';
+import { IrBody, LoweredBodySink } from '../lib/codegen/ir/ir.zena';
+import { WasmFunction } from '../lib/codegen/wasm-module.zena';
+import { openCacheOf, openFnKey, openMethodKey } from '../lib/codegen/ir/open-cache.zena';
 import { OpenBody, printOpenBody, verifyOpenIr } from '../lib/codegen/ir/open-ir.zena';
 import {
   DecodedOpenZir, OPEN_ZIR_FORMAT_VERSION, OpenZirTypePool, computeOpenZirCacheKey,
@@ -37,6 +41,16 @@ import { ClassType, TypeInterner } from '../lib/types.zena';
 import {
   MockHost, PlainHost, errorDiagnostics, makeCompiler, makeStdlibCompiler,
 } from './test-utils.zena';
+
+final class RecordingSink implements LoweredBodySink {
+  received = new Array<String>();
+  receive(func: WasmFunction, body: IrBody): void {
+    if (body.sources != null) {
+      this.received.push(func.name ?? '<unnamed>');
+    }
+  }
+  leftOut(_func: WasmFunction, _node: Node | null, _reason: String): void {}
+}
 
 async function checkedProgram(source: String, withStdlib: boolean = false): Future<(Program, TypeInterner)> {
   let comp = if (withStdlib) {
@@ -1948,5 +1962,114 @@ export function sumKeys(limit: i32): i32 {
     let watGen = new WatGenerator('core', false, 2);
     let wat = watGen.generate(prog);
     isTrue(!wat.contains('try_table'), 'expected inactive tryGuards to elide all try_table blocks');
+  });
+
+  test('shares check-time OpenBody cache across RTA, codegen, and repeated compiles with source upgrades', async () => {
+    let source = `
+import { Own, Disposable } from 'zena:core';
+
+resource class Handle {
+  id: i32;
+  new(this.id);
+  [Disposable.dispose](this: Own<this>): void {}
+}
+
+function consume(h: Own<Handle>): i32 {
+  return h.id;
+}
+
+class Holder {
+  take(h: Own<Handle>): i32 {
+    return consume(h);
+  }
+}
+
+export function run(n: i32): i32 {
+  let h = new Handle(n);
+  let holder = new Holder();
+  return holder.take(h);
+}
+`;
+    let (prog, interner) = await checkedProgram(source, true);
+    let entry = prog.entryPoint as CompilationUnit;
+    let model = entry.model;
+    let cache = openCacheOf(model);
+
+    // Check-time ownership flow lowering populated `OpenZirCache` for both the
+    // top-level `run` function and `Holder.take` with full source details.
+    var runFn: FunctionExpression | null = null;
+    var takeMethod: MethodDefinition | null = null;
+    var holderClass: ClassType | null = null;
+    for (let stmt in entry.ast.body) {
+      if (stmt is FunctionDeclaration && stmt.name.name == 'run') {
+        runFn = stmt.func;
+      } else if (stmt is ClassDeclaration && stmt.name.name == 'Holder') {
+        let ct = model.getNodeType(stmt as Node);
+        if (ct is ClassType) {
+          holderClass = ct;
+        }
+        for (let member in stmt.body) {
+          if (member is MethodDefinition && member.name is Identifier &&
+              (member.name as Identifier).name == 'take') {
+            takeMethod = member;
+          }
+        }
+      }
+    }
+    isTrue(runFn != null && takeMethod != null && holderClass != null);
+    let runKey = openFnKey((runFn as FunctionExpression).id as i32);
+    let takeKey = openMethodKey((takeMethod as MethodDefinition).id as i32, holderClass as ClassType, null);
+    let cachedRun = cache.getBody(runKey, true);
+    let cachedTake = cache.getBody(takeKey, true);
+    isTrue(cachedRun != null && cachedRun.hasFullSources, 'run should be cached with full sources at check time');
+    isTrue(cachedTake != null && cachedTake.hasFullSources, 'Holder.take should be cached with full sources at check time');
+
+    // First compile reuses check-time entries and caches the remaining bodies/summaries.
+    let gen1 = new WatGenerator('core', false, 1);
+    gen1.interner = interner;
+    let wat1 = gen1.generate(prog);
+    isTrue(wat1.length > 0);
+
+    // Second compile over the same checked SemanticModels reuses every cached
+    // OpenBodySummary and OpenBody with zero fresh AST lowers and identical WAT.
+    let gen2 = new WatGenerator('core', false, 1);
+    gen2.interner = interner;
+    let wat2 = gen2.generate(prog);
+    equal(gen2.rtaOpenBodyLowerCount, 0);
+    equal(gen2.openBodyLowerCount, 0);
+    isTrue(gen2.rtaOpenSummaryHits > 0, 'second compile should hit cached summaries');
+    equal(wat2, wat1);
+
+    // Verify `needSources` upgrade: `consume` had no move/suspend so it was
+    // first cached during gen1 with `hasFullSources == false`.
+    var consumeFn: FunctionExpression | null = null;
+    for (let stmt in entry.ast.body) {
+      if (stmt is FunctionDeclaration && stmt.name.name == 'consume') {
+        consumeFn = stmt.func;
+      }
+    }
+    isTrue(consumeFn != null);
+    let consumeKey = openFnKey((consumeFn as FunctionExpression).id as i32);
+    let consumeBefore = cache.getBody(consumeKey, false);
+    isTrue(consumeBefore != null, 'consume should be cached after first compile');
+    equal((consumeBefore as OpenBody).hasFullSources, false);
+    isTrue(cache.getBody(consumeKey, true) == null, 'consume should miss needSources=true before upgrade');
+
+    // Running verification upgrades cached entries to `hasFullSources == true`
+    // and delivers bodies with populated `IrSources`.
+    let sink = new RecordingSink();
+    compileForVerification(prog, 'core', interner, sink);
+    let consumeAfter = cache.getBody(consumeKey, true);
+    isTrue(consumeAfter != null && consumeAfter.hasFullSources, 'verification compile should upgrade cached body to hasFullSources=true');
+    isTrue(sink.received.length > 0, 'verification sink should receive bodies with IrSources');
+
+    // Subsequent normal compile still hits the upgraded cache with zero lowers
+    // and emits byte-identical WAT.
+    let gen3 = new WatGenerator('core', false, 1);
+    gen3.interner = interner;
+    let wat3 = gen3.generate(prog);
+    equal(gen3.rtaOpenBodyLowerCount, 0);
+    equal(gen3.openBodyLowerCount, 0);
+    equal(wat3, wat1);
   });
 });

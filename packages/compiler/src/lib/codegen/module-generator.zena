@@ -29,6 +29,7 @@ import {
   MethodDefinition, Node, SetterInfo,
 } from '../ast.zena';
 import { Program } from '../program.zena';
+import { SemanticModel } from '../semantic-model.zena';
 import {
   NodeId, NumberLiteral, StringLiteral, BooleanLiteral, NullLiteral, EnumDeclaration, ImportDeclaration, Module,
   VariableDeclaration, IdentifierPattern, FunctionDeclaration, ModuleAccessorDeclaration,
@@ -55,6 +56,11 @@ import { lowerFunction } from './ir/lowering.zena';
 import { StandInAbandon } from './ir/lowering-context.zena';
 import { BuildVerifier, IrBody, IrScratch, LoweredBodySink } from './ir/ir.zena';
 import { runConcretize } from './ir/concretize.zena';
+import {
+  isModelLocalOpenKey, openAccessorKey, openCacheOf, openClauseOnlyKey,
+  openClosureKey, openCtorKey, openFnKey, openInterfaceCtorKey, openMethodKey,
+  openModuleAccessorKey,
+} from './ir/open-cache.zena';
 import { OpenBody, verifyOpenIr } from './ir/open-ir.zena';
 import {
   OpenLowerResult, lowerAccessorToOpenIrResult, lowerClauseOnlyToOpenIrResult,
@@ -1943,9 +1949,23 @@ export final class ModuleGenerator {
     return if (summaries.hasAny) summaries else null;
   }
 
-  #getOrBuildOpenBody(wasm: WasmModule, key: String, label: String, build: () => OpenLowerResult): OpenBody | null {
-    if (let (true, cached) = wasm.openBodyCache.get(key)) {
+  #getOrBuildOpenBody(
+    wasm: WasmModule,
+    model: SemanticModel,
+    modelLocal: boolean,
+    key: String,
+    needSources: boolean,
+    label: String,
+    build: () => OpenLowerResult,
+  ): OpenBody | null {
+    let modelCache = if (modelLocal) openCacheOf(model) else null;
+    if (modelCache != null) {
+      let cached = modelCache.getBody(key, needSources);
       if (cached != null) {
+        return cached;
+      }
+    } else if (let (true, cached) = wasm.openBodyCache.get(key)) {
+      if (cached != null && (!needSources || cached.hasFullSources)) {
         return cached;
       }
     }
@@ -1954,7 +1974,11 @@ export final class ModuleGenerator {
     if (built != null) {
       verifyOpenIr(built);
       this.openBodyLowerCount += 1;
-      wasm.openBodyCache[key] = built;
+      if (modelCache != null) {
+        modelCache.putBody(key, built);
+      } else {
+        wasm.openBodyCache[key] = built;
+      }
       return built;
     }
     let reason = if (res.reason != '') res.reason else 'unknown';
@@ -1982,8 +2006,9 @@ export final class ModuleGenerator {
         while (openCt != null && openCt.genericSource != null) {
           openCt = openCt.genericSource;
         }
-        let key = 'co:' + i32ToString(node.id as i32);
-        let openBody = this.#getOrBuildOpenBody(wasm, key, func.name ?? '<clause-only>', () => lowerClauseOnlyToOpenIrResult(
+        let key = openClauseOnlyKey(node.id as i32);
+        let modelLocal = isModelLocalOpenKey(func.model, openCt, null);
+        let openBody = this.#getOrBuildOpenBody(wasm, func.model, modelLocal, key, true, func.name ?? '<clause-only>', () => lowerClauseOnlyToOpenIrResult(
           node,
           openCt,
           func.name ?? '<clause-only>',
@@ -2017,8 +2042,8 @@ export final class ModuleGenerator {
     let needSources = wasm.loweredBodySink != null || wasm.lowersEveryClause || wasm.keepSourcesAfterSink;
     let modAcc = func.moduleAccessorDecl;
     if (modAcc != null) {
-      let key = `ma:${i32ToString((modAcc as Node).id as i32)}${if (func.isModuleAccessorSetter) ':s' else ':g'}`;
-      let openBody = this.#getOrBuildOpenBody(wasm, key, func.name ?? '<module-accessor>', () => lowerModuleAccessorToOpenIrResult(
+      let key = openModuleAccessorKey((modAcc as Node).id as i32, func.isModuleAccessorSetter);
+      let openBody = this.#getOrBuildOpenBody(wasm, func.model, true, key, needSources, func.name ?? '<module-accessor>', () => lowerModuleAccessorToOpenIrResult(
         modAcc,
         func.isModuleAccessorSetter,
         func.name ?? '<module-accessor>',
@@ -2045,13 +2070,9 @@ export final class ModuleGenerator {
         } else {
           null
         };
-        let declSuffix = if (openDecl != null) `:${getClassKey(openDecl) as String}` else '';
-        let key = if (openLex != null) {
-          `cl:${i32ToString(node.id as i32)}:${getClassKey(openLex) as String}${declSuffix}`
-        } else {
-          `cl:${i32ToString(node.id as i32)}${declSuffix}`
-        };
-        let openBody = this.#getOrBuildOpenBody(wasm, key, func.name ?? '<closure>', () => lowerClosureToOpenIrResult(
+        let key = openClosureKey(node.id as i32, openLex, openDecl);
+        let modelLocal = isModelLocalOpenKey(func.model, openLex, openDecl);
+        let openBody = this.#getOrBuildOpenBody(wasm, func.model, modelLocal, key, needSources, func.name ?? '<closure>', () => lowerClosureToOpenIrResult(
           node,
           openLex,
           func.name ?? '<closure>',
@@ -2071,8 +2092,8 @@ export final class ModuleGenerator {
       return null;
     }
     if (node is FunctionExpression && !func.isStatic && func.classType == null && func.structType == null) {
-      let key = 'fn:' + i32ToString(node.id as i32);
-      let openBody = this.#getOrBuildOpenBody(wasm, key, func.name ?? '<anon>', () => lowerFunctionToOpenIrResult(
+      let key = openFnKey(node.id as i32);
+      let openBody = this.#getOrBuildOpenBody(wasm, func.model, true, key, needSources, func.name ?? '<anon>', () => lowerFunctionToOpenIrResult(
         node,
         func.name ?? '<anon>',
         func.model.sourcePath,
@@ -2086,8 +2107,8 @@ export final class ModuleGenerator {
     }
     let ct = func.classType;
     if (node is MethodDefinition && ct == null && node.body != null) {
-      let key = 'ic:' + i32ToString(node.id as i32);
-      let openBody = this.#getOrBuildOpenBody(wasm, key, func.name ?? '<iface-ctor>', () => lowerInterfaceConstructorToOpenIrResult(
+      let key = openInterfaceCtorKey(node.id as i32);
+      let openBody = this.#getOrBuildOpenBody(wasm, func.model, true, key, needSources, func.name ?? '<iface-ctor>', () => lowerInterfaceConstructorToOpenIrResult(
         node,
         func.name ?? '<iface-ctor>',
         func.model.sourcePath,
@@ -2121,8 +2142,9 @@ export final class ModuleGenerator {
           0
         };
         if (func.classDecl is ClassDeclaration) {
-          let key = `c:${i32ToString(node.id as i32)}:${i32ToString(ctorPhase)}:${getClassKey(openCt) as String}`;
-          let openBody = this.#getOrBuildOpenBody(wasm, key, func.name ?? '<ctor>', () => lowerConstructorToOpenIrResult(
+          let key = openCtorKey(node.id as i32, ctorPhase, openCt);
+          let ctorLocal = isModelLocalOpenKey(func.model, openCt, null);
+          let openBody = this.#getOrBuildOpenBody(wasm, func.model, ctorLocal, key, needSources, func.name ?? '<ctor>', () => lowerConstructorToOpenIrResult(
             node,
             func.classDecl as ClassDeclaration,
             openCt,
@@ -2139,9 +2161,9 @@ export final class ModuleGenerator {
         }
         return null;
       }
-      let declSuffix = if (openDecl != null) `:${getClassKey(openDecl) as String}` else '';
-      let key = `m:${i32ToString(node.id as i32)}:${getClassKey(openCt) as String}${declSuffix}`;
-      let openBody = this.#getOrBuildOpenBody(wasm, key, func.name ?? '<method>', () => lowerMethodToOpenIrResult(
+      let key = openMethodKey(node.id as i32, openCt, openDecl);
+      let modelLocal = isModelLocalOpenKey(func.model, openCt, openDecl);
+      let openBody = this.#getOrBuildOpenBody(wasm, func.model, modelLocal, key, needSources, func.name ?? '<method>', () => lowerMethodToOpenIrResult(
         node,
         openCt,
         func.name ?? '<method>',
@@ -2165,9 +2187,9 @@ export final class ModuleGenerator {
       } else {
         null
       };
-      let declSuffix = if (openDecl != null) `:${getClassKey(openDecl) as String}` else '';
-      let key = `a:${i32ToString((node as Node).id as i32)}${if (func.isStatic) ':s' else ':i'}:${getClassKey(openCt) as String}${declSuffix}`;
-      let openBody = this.#getOrBuildOpenBody(wasm, key, func.name ?? '<accessor>', () => lowerAccessorToOpenIrResult(
+      let key = openAccessorKey((node as Node).id as i32, func.isStatic, openCt, openDecl);
+      let modelLocal = isModelLocalOpenKey(func.model, openCt, openDecl);
+      let openBody = this.#getOrBuildOpenBody(wasm, func.model, modelLocal, key, needSources, func.name ?? '<accessor>', () => lowerAccessorToOpenIrResult(
         node as Node,
         openCt,
         func.isStatic,
