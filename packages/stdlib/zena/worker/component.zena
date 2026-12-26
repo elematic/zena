@@ -116,7 +116,14 @@
  * and `ByteSender.takeFrom(reader)` on the other.
  */
 
-import {AsyncIterable, AsyncIterator, AsyncStep, Future, TaskGroup} from 'zena:async';
+import {
+  AsyncIterable,
+  AsyncIterator,
+  AsyncStep,
+  Completer,
+  Future,
+  TaskGroup,
+} from 'zena:async';
 import {
   Disposable,
   Option,
@@ -884,16 +891,24 @@ function joined(finished: Finished) {
  * that.
  */
 export resource class WorkerHandle {
-  #host: Own<HostWorker>;
+  /**
+   * The host's worker. It is in a cell because `stopWithGroup` has to
+   * reach it too, wherever this handle has moved to.
+   */
+  #host: ResourceCell<HostWorker>;
+  /** Completed when this handle is dropped. */
+  #dropped = new Completer<void>();
 
-  new(this.#host) {}
+  new(host: Own<HostWorker>) : #host = new ResourceCell<HostWorker>(host) {
+    stopWithGroup(this.#host, this.#dropped.future);
+  }
 
   /**
    * Waits for the worker to end, and gives how it ended as a value.
    * Waiting again gives the same answer.
    */
   async wait(): Future<Finished> {
-    return await this.#host.wait();
+    return await this.#host.borrow((host) => host.wait());
   }
 
   /**
@@ -904,7 +919,7 @@ export resource class WorkerHandle {
    * asked to stop did not fail.
    */
   async join(): Future<void> {
-    joined(await this.#host.wait());
+    joined(await this.wait());
   }
 
   /**
@@ -914,9 +929,35 @@ export resource class WorkerHandle {
    * `WorkerOutcome.Stopped`. A worker that does not await runs on.
    * `stop()` does not wait: `join()` does. Stopping a worker that has
    * ended, or stopping twice, does nothing.
+   *
+   * Cancelling the task group that the worker was started in stops it
+   * the same way, wherever the handle is by then.
    */
   stop(): void {
-    this.#host.stop();
+    this.#host.borrow((host) => host.stop());
+  }
+
+  [Disposable.dispose](this: Own<this>): void {
+    // Dropping the host's worker asks the worker to stop.
+    this.#host.[Disposable.dispose]();
+    this.#dropped.complete();
+  }
+}
+
+/**
+ * Asks the worker that `host` holds to stop when the task group this
+ * function is called in is cancelled. An async function belongs to the
+ * group of the task that calls it, so cancelling that group cancels
+ * this one where it waits, and its `cancel` block makes the request.
+ * It returns when the worker's handle is dropped, which `dropped` says.
+ */
+async function stopWithGroup(host: ResourceCell<HostWorker>, dropped: Future<void>): Future<void> {
+  try {
+    await dropped;
+  } cancel {
+    if (host.hasValue) {
+      host.borrow((worker) => worker.stop());
+    }
   }
 }
 
@@ -967,11 +1008,11 @@ export function startWorker(
  * the program (`WorkerHandle`).
  */
 export resource class ByteWorker {
-  #host: Own<HostWorker>;
+  #handle: Own<WorkerHandle>;
   #input: Own<ByteSender>;
   #output: Own<ByteReceiver>;
 
-  new(this.#host, this.#input, this.#output) {}
+  new(this.#handle, this.#input, this.#output) {}
 
   /** Sends the worker a message. False when the worker no longer reads. */
   async send(bytes: FixedArray<u8>): Future<boolean> {
@@ -1007,7 +1048,7 @@ export resource class ByteWorker {
    * Waiting again gives the same answer.
    */
   async wait(): Future<Finished> {
-    return await this.#host.wait();
+    return await this.#handle.wait();
   }
 
   /**
@@ -1015,12 +1056,12 @@ export resource class ByteWorker {
    * (`WorkerHandle.join`).
    */
   async join(): Future<void> {
-    joined(await this.#host.wait());
+    await this.#handle.join();
   }
 
   /** Asks the worker to stop, without waiting for it (`WorkerHandle.stop`). */
   stop(): void {
-    this.#host.stop();
+    this.#handle.stop();
   }
 }
 
@@ -1040,7 +1081,7 @@ export function spawnWorker(
   let (workerOutput, fromWorker) = hostChannel(capacity as u32);
   let host = startHostWorker(entry as i32, noStartMessage(), workerInput, workerOutput);
   return new ByteWorker(
-    host,
+    new WorkerHandle(host),
     new ByteSender(toWorker),
     new ByteReceiver(fromWorker)
   );
@@ -1057,11 +1098,11 @@ export function spawnWorker(
  */
 export resource class Worker<scoped In extends Sendable, scoped Out extends Sendable>
     implements AsyncIterable<Out> {
-  #host: Own<HostWorker>;
+  #handle: Own<WorkerHandle>;
   #input: Own<Sender<In>>;
   #output: Own<Receiver<Out>>;
 
-  new(this.#host, this.#input, this.#output) {}
+  new(this.#handle, this.#input, this.#output) {}
 
   /**
    * Sends the worker a value, waiting while its input is full. False
@@ -1098,7 +1139,7 @@ export resource class Worker<scoped In extends Sendable, scoped Out extends Send
    * Waiting again gives the same answer.
    */
   async wait(): Future<Finished> {
-    return await this.#host.wait();
+    return await this.#handle.wait();
   }
 
   /**
@@ -1116,12 +1157,13 @@ export resource class Worker<scoped In extends Sendable, scoped Out extends Send
    * ```
    */
   async join(): Future<void> {
-    joined(await this.#host.wait());
+    await this.#handle.join();
   }
 
   /**
    * Asks the worker to stop, without waiting for it: its entry is
-   * cancelled at its next `await` (`WorkerHandle.stop`).
+   * cancelled at its next `await` (`WorkerHandle.stop`). Cancelling the
+   * task group that `spawn` was called in does the same.
    *
    * ```zena
    * worker.stop();
@@ -1129,7 +1171,7 @@ export resource class Worker<scoped In extends Sendable, scoped Out extends Send
    * ```
    */
   stop(): void {
-    this.#host.stop();
+    this.#handle.stop();
   }
 }
 
@@ -1212,7 +1254,7 @@ export function spawn<scoped In extends Sendable, scoped Out extends Sendable>(
   let runner = functionId<TypedRunner<In, Out>>(runTyped);
   let host = startHostWorker(runner as i32, bytesOfNumber(entry as i32), workerInput, workerOutput);
   return new Worker<In, Out>(
-    host,
+    new WorkerHandle(host),
     new Sender<In>(new ByteSender(toWorker)),
     new Receiver<Out>(new ByteReceiver(fromWorker))
   );

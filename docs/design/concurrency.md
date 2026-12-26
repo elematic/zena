@@ -84,15 +84,15 @@ Built, with the document that describes each:
   waits for a worker to end, and throws if the worker failed. When the
   worker's entry threw an error, `join()` throws a copy of that error.
   A worker that failed and is dropped before the program learned of the
-  failure has it written to standard error. `worker.stop()`, and
-  dropping a worker, cancel the worker's entry at its next `await`
+  failure has it written to standard error. `worker.stop()`, dropping
+  a worker, and cancelling the task group it was started in each cancel
+  the worker's entry at its next `await`
   ([What is built of stage 3](#what-is-built-of-stage-3)).
 
 Not built: the last part of stage 2, an encoder that a class writes for
 itself, which waits for a program that needs one
 ([What a copy skips](#what-a-copy-skips)); the rest of stage 3, which is
-stopping a worker when its task group is cancelled, and ending a worker
-that never awaits; stages 4 to
+ending a worker that never awaits; stages 4 to
 8 under [Design](#design); and starting a worker on a JavaScript host. The choices that are still open are listed under
 [Decisions](#decisions), each with a recommendation.
 
@@ -2280,11 +2280,10 @@ is on by default, is [decision 6](#decisions).
 
 `join()` is built: it waits for a worker to end, and if the worker
 failed it throws the failure in the parent. Stopping a worker at its
-next `await` is built too: `worker.stop()` asks for it, and so does
-dropping the worker. Two parts are not built. Cancelling a task group
-does nothing to the workers that its tasks started and still hold. And
-nothing ends a worker that never awaits, which is
-[decision 6](#decisions).
+next `await` is built too: `worker.stop()` asks for it, and so do
+dropping the worker and cancelling the task group it was started in.
+One part is not built: nothing ends a worker that never awaits, which
+is [decision 6](#decisions).
 
 ```zena
 let worker = spawn(parseFiles);
@@ -2430,6 +2429,44 @@ with. If another function called it, the error is lost and the task
 ends as cancelled. `runWorkerEntry`'s task calls the entry function, so
 an error that the entry function throws while the worker is being
 stopped does not reach `join()`. The worker ends as `Stopped`.
+
+**Stopping with a task group.** A worker belongs to the task group of
+the task that started it. Cancelling that group asks the worker to
+stop, as `stop()` does, wherever the worker's handle is by then.
+
+```zena
+let group = new TaskGroup();
+let (handed, started) = Completer.create<Own<Worker<String, Index>>>();
+group.spawn(async () => {
+  // Started in a task of `group`, then handed to the code outside it.
+  handed.complete(spawn(indexFiles));
+});
+let worker = await started;
+group.cancel(); // asks the worker to stop
+await worker.join();
+```
+
+A worker that is started outside every group, in `main` for example,
+belongs to none, and only `stop()` or a drop stops it. A group that a
+task of another group makes with `new TaskGroup()` is cancelled with
+that other group, so cancelling the outer group also stops the workers
+of the inner one.
+
+This needs nothing new in the host or in `zena:async`. The class
+`WorkerHandle` holds the host's worker, and `ByteWorker` and `Worker`
+each hold a `WorkerHandle`. The constructor of `WorkerHandle` calls an
+async function, `stopWithGroup`, and does not await it. An async
+function belongs to the group of the task that calls it, so cancelling
+the group cancels `stopWithGroup` where it waits, and its `cancel`
+block calls `stop` on the host's worker. `stopWithGroup` waits for the
+`WorkerHandle` to be dropped and returns then, so it does not outlive
+the worker's handle.
+
+The `WorkerHandle` and `stopWithGroup` both need the host's worker, so
+it is in a `ResourceCell` that both hold. When the `WorkerHandle` is
+dropped, it takes the host's worker out of the cell and drops it. If
+the group is cancelled after that, `stopWithGroup` finds the cell empty
+and does nothing.
 
 ### Stage 4: calls and pools
 
@@ -3104,9 +3141,9 @@ stage it needs.
    type `Sendable`; an `Error` in a message.
    Left: an encoder that a class writes for itself
    ([decision 12](#decisions)), when a program needs one.
-3. `join()`, errors across, `stop()` and stop on drop: done. Left: stop
-   when the spawner's task group is cancelled, and interruption of a
-   worker that does not await ([decision 6](#decisions)).
+3. `join()`, errors across, `stop()`, stop on drop and stop with the
+   spawner's task group: done. Left: interruption of a worker that does
+   not await ([decision 6](#decisions)).
 4. `WorkerPool`, `run` and `map` for top-level functions; then closures.
 5. `Remote` interfaces: the handle and dispatcher classes.
 6. The `zena-js` runtime.
