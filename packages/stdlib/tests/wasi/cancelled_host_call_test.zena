@@ -1,0 +1,64 @@
+// A frame that is cancelled while it awaits an async function of the
+// host ends the call (#640). The functions here are the compiler's own
+// declarations of `zena:host/channels`, made from the WIT.
+//
+// A call that waits on a resource borrows the resource's handle, and
+// the host refuses to drop a handle that a call still borrows. So a
+// frame that owns the resource can only unwind if its call has ended.
+import { suite, test } from 'zena:test';
+import { equal, isTrue } from 'zena:assert';
+import { Completer, TaskGroup } from 'zena:async';
+import { channel } from 'zena:host/channels';
+
+/**
+ * Waits for a message on a channel of its own, which never gets one.
+ * Tells `waiting` once it has the channel.
+ */
+async function receivesForever(waiting: Completer<void>): Future<void> {
+  let (sender, receiver) = channel(1 as u32);
+  waiting.complete();
+  await receiver.receive();
+}
+
+/**
+ * Fills a channel of its own and waits for room in it, which never
+ * comes: an async function with parameters in linear memory.
+ */
+async function sendsForever(waiting: Completer<void>): Future<void> {
+  let (sender, receiver) = channel(1 as u32);
+  isTrue(await sender.send(new FixedArray<u8>(3, 1 as u8), []));
+  waiting.complete();
+  await sender.send(new FixedArray<u8>(3, 2 as u8), []);
+}
+
+export let tests = suite('a cancelled host call', () => {
+  test('a frame cancelled while it receives drops its receiver', async () => {
+    for (let round in 0..3) {
+      let group = new TaskGroup();
+      let waiting = new Completer<void>();
+      group.spawn(() => receivesForever(waiting));
+      await waiting.future;
+      group.cancel();
+      await group.join();
+    }
+  });
+
+  test('a frame cancelled while it sends drops its sender', async () => {
+    let group = new TaskGroup();
+    let waiting = new Completer<void>();
+    group.spawn(() => sendsForever(waiting));
+    await waiting.future;
+    group.cancel();
+    await group.join();
+  });
+
+  test('a call that was not cancelled still gives its result', async () => {
+    let (sender, receiver) = channel(2 as u32);
+    isTrue(await sender.send(new FixedArray<u8>(4, 9 as u8), []));
+    if (let (true, message) = await receiver.receive()) {
+      equal(message.bytes.length, 4);
+    } else {
+      isTrue(false, 'no message');
+    }
+  });
+});
