@@ -222,10 +222,10 @@ export final class ModuleGenerator {
   var jsPrototypes = false;
 
   /**
-   * How a call through a class's method table reaches its function
+   * How a call through a method table or a closure reaches its function
    * (`docs/design/table-dispatch.md`). `Dispatch.Table` is refused with
-   * `customDescriptors`, which rewrites the same structs and has not
-   * been tried with it.
+   * `customDescriptors`, which rewrites class method tables as well and
+   * has not been tried with it.
    */
   var dispatch = Dispatch.FunctionReference;
 
@@ -1374,17 +1374,20 @@ export final class ModuleGenerator {
       }
     }
 
-    // Table dispatch (docs/design/table-dispatch.md): class method
-    // tables hold indices into a function table, and the calls through
-    // them become `call_indirect`. After every pass that reads the
-    // `call_ref` form of a virtual call, and after the slots and
+    // Table dispatch (docs/design/table-dispatch.md): method tables and
+    // closures hold indices into a function table, and the calls
+    // through them become `call_indirect`. After every pass that reads
+    // the `call_ref` form of such a call, and after the slots and
     // functions nothing reaches are gone.
     var zirTableCalls = 0;
+    var zirTableReads = 0;
     if (this.dispatch == Dispatch.Table) {
       if (this.customDescriptors) {
         throw new Error('table dispatch cannot be combined with custom descriptors');
       }
-      zirTableCalls = lowerTableDispatch(wasm, bodies, scratch);
+      let counts = lowerTableDispatch(wasm, bodies, scratch);
+      zirTableCalls = counts.calls;
+      zirTableReads = counts.reads;
     }
 
     // Custom descriptors lowering (docs/design/custom-descriptors.md):
@@ -1885,6 +1888,7 @@ export final class ModuleGenerator {
       console.log(`zir slots: ${i32ToString(zirSlotsRemoved)} vtable slots removed`);
       if (this.dispatch == Dispatch.Table) {
         console.log(`zir table dispatch: ${i32ToString(zirTableCalls)} calls through ` +
+            `and ${i32ToString(zirTableReads)} reads of ` +
             `a table of ${i32ToString(wasm.dispatchTable.length)} functions`);
       }
       console.log("zir fields: " + i32ToString(zirFieldsRemoved) + " removed, " +

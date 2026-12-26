@@ -1,6 +1,9 @@
 // Exercises table dispatch (docs/design/table-dispatch.md): calls
-// through a class's method table, one of them a tail call, and a call
-// through an interface, which keeps its function reference.
+// through a class's method table, one of them a tail call; calls
+// through an interface, one of them on a value converted to the
+// interface its own extends; a read of a record through a type that
+// names some of its fields; a call of a closure; and a call in a loop
+// of a method whose slot can be read before the loop.
 //
 // Each class has a subclass that overrides the method, and each
 // receiver comes out of an array at an index the caller gives, so no
@@ -73,4 +76,69 @@ export function areaAt(index: i32, side: i32, scale: i32): i32 {
 export function codeAt(index: i32, value: i32): i32 {
   let coded: FixedArray<Coded> = [new Label(value), new Tag(value)];
   return coded[index].code();
+}
+
+interface Ranked extends Coded {
+  rank(): i32;
+}
+
+class Medal implements Ranked {
+  value: i32;
+  new(this.value);
+
+  code(): i32 {
+    return this.value + 1;
+  }
+
+  rank(): i32 {
+    return 1;
+  }
+}
+
+class Ribbon implements Ranked {
+  value: i32;
+  new(this.value);
+
+  code(): i32 {
+    return this.value + 2;
+  }
+
+  rank(): i32 {
+    return 2;
+  }
+}
+
+// `coded` gets a new table for `Coded`, filled from the slots of the
+// table for `Ranked` that the value came with.
+export function rankedCodeAt(index: i32, value: i32): i32 {
+  let ranked: FixedArray<Ranked> = [new Medal(value), new Ribbon(value)];
+  let coded: Coded = ranked[index];
+  return coded.code();
+}
+
+// The two records have different fields, so `width` is read through a
+// table of getters.
+export function widthAt(index: i32, width: i32): i32 {
+  let boxes: FixedArray<{width: i32, ...}> = [
+    {width, height: 2},
+    {depth: 3, height: 1, width: width + 1},
+  ];
+  return boxes[index].width;
+}
+
+export function stepAt(index: i32, value: i32): i32 {
+  let steps: FixedArray<(n: i32) => i32> = [(n) => n + value, (n) => n * value];
+  return steps[index](value);
+}
+
+// The receiver is the same on every turn of the loop, so an optimized
+// build reads the method's slot once, before the loop.
+export function codeSum(index: i32, value: i32, count: i32): i32 {
+  let coded: FixedArray<Coded> = [new Label(value), new Tag(value)];
+  let one = coded[index];
+  var total = 0;
+  for (let turn in 0..count) {
+    total += one.code() + turn;
+  }
+  return total;
 }

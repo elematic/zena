@@ -1,0 +1,48 @@
+// @mode: run
+// @result: 999998
+// A `tail return` through an interface runs in constant stack: a
+// million frames deep is a stack overflow otherwise. Three classes
+// implement `walk`, and the next receiver comes out of an array at an
+// index that changes with every call, so the call stays a call through
+// the interface's method table (`return_call_ref`, or
+// `return_call_indirect` under `--dispatch table`).
+
+interface Walker {
+  walk(others: FixedArray<Walker>, remaining: i32, steps: i32): i32;
+}
+
+class Stroller implements Walker {
+  walk(others: FixedArray<Walker>, remaining: i32, steps: i32): i32 {
+    if (remaining == 0) {
+      return steps;
+    }
+    tail return others[remaining % others.length].walk(others, remaining - 1, steps + 1);
+  }
+}
+
+class Strider implements Walker {
+  walk(others: FixedArray<Walker>, remaining: i32, steps: i32): i32 {
+    if (remaining == 0) {
+      return steps;
+    }
+    tail return others[remaining % others.length].walk(others, remaining - 1, steps + 2);
+  }
+}
+
+class Idler implements Walker {
+  walk(others: FixedArray<Walker>, remaining: i32, steps: i32): i32 {
+    if (remaining == 0) {
+      return steps;
+    }
+    tail return others[remaining % others.length].walk(others, remaining - 1, steps);
+  }
+}
+
+export let main = (): i32 => {
+  let walkers: FixedArray<Walker> = [new Stroller(), new Strider(), new Idler()];
+  // The call with `remaining` r goes to the walker at (r + 1) % 3, but
+  // for the first, which goes to the `Stroller`. So of the 999,998
+  // calls after the first that add steps, 333,333 add one, 333,332 add
+  // two and 333,333 add none: 999,997, and the first call's one.
+  return walkers[0].walk(walkers, 999999, 0);
+};
