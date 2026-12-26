@@ -23,8 +23,11 @@
  * a `ByteWorker`.
  *
  * A worker ends when its entry returns. An entry that reads its input
- * until the channel closes returns when the parent closes the input or
- * drops the worker. Nothing stops a worker that does not read.
+ * until the channel closes returns when the parent closes the input.
+ * `worker.stop()` asks a worker to stop, and so does dropping the
+ * worker: the entry is cancelled at its next `await`, as a member of a
+ * `TaskGroup` is when the group is cancelled. Nothing stops a worker
+ * that does not await.
  *
  * `await worker.join()` waits for the worker to end, and throws if it
  * failed. When the worker's entry threw an error, `join()` throws a
@@ -113,7 +116,7 @@
  * and `ByteSender.takeFrom(reader)` on the other.
  */
 
-import {AsyncIterable, AsyncIterator, AsyncStep, Future} from 'zena:async';
+import {AsyncIterable, AsyncIterator, AsyncStep, Future, TaskGroup} from 'zena:async';
 import {
   Disposable,
   Option,
@@ -137,8 +140,10 @@ import {
   Finished,
   Worker as HostWorker,
   WorkerOutcome,
+  cancelled as hostCancelled,
   connection as hostConnection,
   fail as hostFail,
+  stopped as hostStopped,
 } from 'zena:host/workers';
 import {
   awaitPacked,
@@ -850,6 +855,8 @@ function failureOf(finished: Finished): Error | null {
   let outcome = finished.outcome;
   return match (outcome) {
     case WorkerOutcome.Returned: null
+    // The program asked for this ending, so it is no failure.
+    case WorkerOutcome.Stopped: null
     case WorkerOutcome.Exited:
       if (finished.exitCode == 0) null
       else new WorkerError(outcome, `the worker exited with code ${finished.exitCode}`)
@@ -870,10 +877,11 @@ function joined(finished: Finished) {
 
 /**
  * A worker this program started on channel ends it chose
- * (`startWorker`). Dropping it does not stop the worker. If the worker
- * failed and neither `wait()` nor `join()` gave the failure to the
- * program, the host writes the failure to standard error: when the
- * handle is dropped, or when the worker ends after that.
+ * (`startWorker`). Dropping it asks the worker to stop, as `stop()`
+ * does. If the worker failed and neither `wait()` nor `join()` gave the
+ * failure to the program, the host writes the failure to standard
+ * error: when the handle is dropped, or when the worker ends after
+ * that.
  */
 export resource class WorkerHandle {
   #host: Own<HostWorker>;
@@ -892,10 +900,23 @@ export resource class WorkerHandle {
    * Waits for the worker to end, and throws if it failed: a copy of the
    * error that its entry threw, or a `WorkerError` when it trapped,
    * could not start, or ended itself with an exit code that is not 0.
-   * Joining again throws again.
+   * Joining again throws again. A worker that ended because it was
+   * asked to stop did not fail.
    */
   async join(): Future<void> {
     joined(await this.#host.wait());
+  }
+
+  /**
+   * Asks the worker to stop: its entry is cancelled, as a member of a
+   * `TaskGroup` is by `cancel()`. The entry unwinds at its next
+   * `await`, its `try … cancel { }` blocks run, and the worker ends as
+   * `WorkerOutcome.Stopped`. A worker that does not await runs on.
+   * `stop()` does not wait: `join()` does. Stopping a worker that has
+   * ended, or stopping twice, does nothing.
+   */
+  stop(): void {
+    this.#host.stop();
   }
 }
 
@@ -940,9 +961,10 @@ export function startWorker(
 /**
  * A worker this program started with byte channels of its own
  * (`spawnWorker`): the sending end of its input and the receiving end
- * of its output. Dropping it closes both ends. The failure of a worker
- * that is dropped is written to standard error, unless `wait()` or
- * `join()` gave it to the program (`WorkerHandle`).
+ * of its output. Dropping it closes both ends and asks the worker to
+ * stop, as `stop()` does. The failure of a worker that is dropped is
+ * written to standard error, unless `wait()` or `join()` gave it to
+ * the program (`WorkerHandle`).
  */
 export resource class ByteWorker {
   #host: Own<HostWorker>;
@@ -995,6 +1017,11 @@ export resource class ByteWorker {
   async join(): Future<void> {
     joined(await this.#host.wait());
   }
+
+  /** Asks the worker to stop, without waiting for it (`WorkerHandle.stop`). */
+  stop(): void {
+    this.#host.stop();
+  }
 }
 
 /**
@@ -1022,9 +1049,11 @@ export function spawnWorker(
 /**
  * A worker this program started with `spawn`: it takes values of type
  * `In` and gives values of type `Out`. Dropping it closes the worker's
- * input and stops reading its output. The failure of a worker that is
- * dropped is written to standard error, unless `wait()` or `join()`
- * gave it to the program (`WorkerHandle`).
+ * input, stops reading its output, and asks the worker to stop, as
+ * `stop()` does. A program that wants the worker to finish its work
+ * calls `close()` and awaits `join()` before it drops the worker. The
+ * failure of a worker that is dropped is written to standard error,
+ * unless `wait()` or `join()` gave it to the program (`WorkerHandle`).
  */
 export resource class Worker<scoped In extends Sendable, scoped Out extends Sendable>
     implements AsyncIterable<Out> {
@@ -1088,6 +1117,19 @@ export resource class Worker<scoped In extends Sendable, scoped Out extends Send
    */
   async join(): Future<void> {
     joined(await this.#host.wait());
+  }
+
+  /**
+   * Asks the worker to stop, without waiting for it: its entry is
+   * cancelled at its next `await` (`WorkerHandle.stop`).
+   *
+   * ```zena
+   * worker.stop();
+   * await worker.join(); // returns once the entry has unwound
+   * ```
+   */
+  stop(): void {
+    this.#host.stop();
   }
 }
 
@@ -1184,27 +1226,60 @@ export function spawn<scoped In extends Sendable, scoped Out extends Sendable>(
  * start message, and its own number is that of the `runTyped` for the
  * entry's types.
  *
- * An error the function throws ends the worker as
- * `WorkerOutcome.Threw`: the worker tells the host the error and
- * returns.
+ * `ending.returned` is set when the function returns.
  */
-async function runWorkerEntry(): Future<void> {
+async function runEntry(ending: Ending): Future<void> {
   if (let (true, started) = hostConnection()) {
     let (number, message, input, output) = started;
-    try {
-      if (message.length == 0) {
-        let entry = functionOf(functionIdFromNumber<WorkerEntry>(number as i32));
-        await entry(new ByteReceiver(input), new ByteSender(output));
-      } else {
-        let run = functionHeldAs<HeldRunner>(number as i32);
-        await run(numberOfBytes(message), new ByteReceiver(input), new ByteSender(output));
-      }
-    } catch (e) {
-      reportThrown(e);
-    };
+    if (message.length == 0) {
+      let entry = functionOf(functionIdFromNumber<WorkerEntry>(number as i32));
+      await entry(new ByteReceiver(input), new ByteSender(output));
+    } else {
+      let run = functionHeldAs<HeldRunner>(number as i32);
+      await run(numberOfBytes(message), new ByteReceiver(input), new ByteSender(output));
+    }
+    ending.returned = true;
     return;
   }
   throw new Error('zena-worker was called in an instance that is not a worker');
+}
+
+/** Whether a worker's entry returned, for the function that started it. */
+class Ending {
+  var returned = false;
+}
+
+/**
+ * Runs a worker: its entry (`runEntry`), in a task group that is
+ * cancelled when the worker's parent asks the worker to stop. The entry
+ * then unwinds at its next `await`, and its `try … cancel { }` blocks
+ * run.
+ *
+ * The worker tells the host how the entry ended when it did not return.
+ * An error that it threw ends the worker as `WorkerOutcome.Threw`, and
+ * an entry that was cancelled ends it as `WorkerOutcome.Stopped`.
+ */
+async function runWorkerEntry(): Future<void> {
+  let entry = new TaskGroup();
+  let ending = new Ending();
+  entry.spawn(() => runEntry(ending));
+  // In a group of its own, so that it can be cancelled when the entry
+  // has ended, which ends its call to the host.
+  let watcher = new TaskGroup();
+  watcher.spawn(async () => {
+    await hostStopped();
+    entry.cancel();
+  });
+  try {
+    await entry.join();
+    if (!ending.returned) {
+      hostCancelled();
+    }
+  } catch (e) {
+    reportThrown(e);
+  }
+  watcher.cancel();
+  await watcher.join();
 }
 
 /**

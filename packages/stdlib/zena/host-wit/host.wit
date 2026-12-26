@@ -420,6 +420,9 @@ interface workers {
     /// Its entry threw an error and the worker reported it with `fail`.
     /// `error` and `message` are what the worker passed.
     threw,
+    /// Its parent asked it to stop, its entry ended for that reason, and
+    /// the worker reported it with `cancelled`.
+    stopped,
     /// It trapped. `message` has the trap and its backtrace.
     trapped,
     /// It did not start: the program does not export `zena-worker`, or
@@ -437,7 +440,8 @@ interface workers {
   }
 
   /// A worker: another instance of the calling program, on a thread of
-  /// its own. Dropping the handle does not stop the worker.
+  /// its own. Dropping the handle asks the worker to stop, as `stop`
+  /// does.
   ///
   /// A worker that ended as `threw`, `trapped` or `failed` has a
   /// failure, which the program sees when `wait` gives it. The host
@@ -456,6 +460,12 @@ interface workers {
 
     /// Waits for the worker to end. Waiting again gives the same answer.
     wait: async func() -> finished;
+
+    /// Asks the worker to stop: the worker's call of `stopped` returns.
+    /// The host does nothing else to the worker, so a worker that does
+    /// not call `stopped`, or does not act on it, runs on. Asking a
+    /// worker that has ended, or asking twice, does nothing.
+    stop: func();
   }
 
   /// In a worker: the number, the bytes and the two ends its parent
@@ -470,6 +480,17 @@ interface workers {
   /// and does not read, and `message` is the error as text. Does
   /// nothing in a program that is not a worker.
   fail: func(error: list<u8>, message: string);
+
+  /// In a worker: returns once the worker's parent has asked it to
+  /// stop, with `stop` or by dropping the worker's handle. Never
+  /// returns in a program that is not a worker.
+  stopped: async func();
+
+  /// In a worker: says that the worker's entry ended because the worker
+  /// was asked to stop. When the worker's export then returns, the
+  /// worker ends as `stopped` and not as `returned`. Does nothing in a
+  /// program that is not a worker, and nothing after `fail`.
+  cancelled: func();
 }
 
 world command {

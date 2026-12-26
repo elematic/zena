@@ -44,6 +44,9 @@ function outcomeName(outcome: WorkerOutcome) {
   if (outcome == WorkerOutcome.Threw) {
     return 'threw';
   }
+  if (outcome == WorkerOutcome.Stopped) {
+    return 'stopped';
+  }
   if (outcome == WorkerOutcome.Trapped) {
     return 'trapped';
   }
@@ -72,13 +75,14 @@ async function fails(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<
   throw new Error('the worker failed on purpose');
 }
 
-/** Throws once its input has closed. */
-async function failsAtEndOfInput(
+/**
+ * Throws without an `await` before it, so that being asked to stop does
+ * not end it first.
+ */
+async function failsWithoutWaiting(
   input: Own<ByteReceiver>,
   output: Own<ByteSender>
 ): Future<void> {
-  while (let (true, message) = await input.receive()) {
-  }
   throw new Error('the worker failed after its parent dropped it');
 }
 
@@ -181,8 +185,8 @@ async function dropsEndedWorker(): Future<void> {
 }
 
 function dropsRunningWorker(): void {
-  // Dropping the worker closes its input, which is what makes it fail.
-  let dropped = spawnWorker(failsAtEndOfInput);
+  // The worker is dropped while the host is still starting it.
+  let dropped = spawnWorker(failsWithoutWaiting);
 }
 
 async function runPrints(): Future<i32> {

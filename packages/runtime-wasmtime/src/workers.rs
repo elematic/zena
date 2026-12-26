@@ -19,9 +19,12 @@
 //! keeps the component it was instantiated from and a [`WorkerSeed`],
 //! which builds the store data of another instance like it.
 //!
-//! Nothing here stops a worker. A worker ends when its entry returns,
-//! which a worker that reads its input does when the last sender of
-//! that channel is dropped, as it is when its parent's store goes away.
+//! A worker ends when its entry returns. The host ends none by force.
+//! `stop` on a worker's handle, or dropping the handle, as happens when
+//! the parent's store goes away, makes the worker's call of `stopped`
+//! return. The program's library in the worker then cancels the entry,
+//! which unwinds at its next `await`. A worker that does not await runs
+//! on.
 //!
 //! A worker's parent learns how it ended from `wait`. A worker that
 //! failed, and whose parent dropped its handle without that answer, has
@@ -87,6 +90,9 @@ pub struct WorkerState {
     done: tokio::sync::watch::Receiver<Option<workers::Finished>>,
     seen: Arc<Mutex<Seen>>,
     report: Report,
+    /// Set to true to ask the worker to stop. The worker's store holds
+    /// the receiving side, which its `stopped` waits on.
+    stop: tokio::sync::watch::Sender<bool>,
 }
 
 /// Writes a line to the standard error of a program.
@@ -113,6 +119,8 @@ struct Seen {
 
 impl Drop for WorkerState {
     fn drop(&mut self) {
+        // A worker nobody holds is asked to stop.
+        self.stop.send_replace(true);
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         seen.dropped = true;
         if !seen.answered {
@@ -130,7 +138,9 @@ fn failure_text(finished: &workers::Finished) -> Option<String> {
         workers::WorkerOutcome::Threw => "threw",
         workers::WorkerOutcome::Trapped => "trapped",
         workers::WorkerOutcome::Failed => "did not start",
-        workers::WorkerOutcome::Returned | workers::WorkerOutcome::Exited => return None,
+        workers::WorkerOutcome::Returned
+        | workers::WorkerOutcome::Exited
+        | workers::WorkerOutcome::Stopped => return None,
     };
     Some(format!("a worker {how}: {}", finished.message))
 }
@@ -213,6 +223,7 @@ fn run_worker(
     message: Vec<u8>,
     input: ReceiverState,
     output: SenderState,
+    stop: tokio::sync::watch::Receiver<bool>,
 ) -> workers::Finished {
     if component.get_export_index(None, WORKER_EXPORT).is_none() {
         return failed(format!("the program has no export `{WORKER_EXPORT}`"));
@@ -224,6 +235,7 @@ fn run_worker(
     state.worker_connection = Some((entry, message, input, output));
     state.worker_seed = Some(seed.clone());
     state.is_worker = true;
+    state.worker_stop = Some(stop);
     let mut store = Store::new(engine, state);
     if crate::engine::is_interruptible(engine) {
         // A store on the interruptible engine traps at its first call
@@ -245,6 +257,9 @@ fn run_worker(
                 message,
                 error,
             },
+            None if store.data().worker_cancelled => {
+                finished(workers::WorkerOutcome::Stopped, 0, String::new())
+            }
             None => finished(workers::WorkerOutcome::Returned, 0, String::new()),
         },
         Err(e) => {
@@ -388,6 +403,28 @@ impl workers::Host for ComponentState {
         }
         Ok(())
     }
+
+    fn cancelled(&mut self) -> Result<()> {
+        if self.is_worker {
+            self.worker_cancelled = true;
+        }
+        Ok(())
+    }
+}
+
+impl workers::HostWithStore<ComponentState> for HasSelf<ComponentState> {
+    async fn stopped(accessor: &Accessor<ComponentState, Self>) -> Result<()> {
+        let stop = accessor.with(|mut access| access.get().worker_stop.clone());
+        match stop {
+            Some(mut stop) => {
+                // An error means that the sender is gone, which is the
+                // worker's handle, and dropping the handle asks too.
+                let _ = stop.wait_for(|asked| *asked).await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+        Ok(())
+    }
 }
 
 impl workers::HostWorker for ComponentState {
@@ -401,6 +438,7 @@ impl workers::HostWorker for ComponentState {
         let input = self.table.delete(input).context("receiver")?;
         let output = self.table.delete(output).context("sender")?;
         let (tx, done) = tokio::sync::watch::channel(None);
+        let (stop, stop_asked) = tokio::sync::watch::channel(false);
         let seen = Arc::new(Mutex::new(Seen::default()));
         let report = match &self.worker_seed {
             Some(seed) => seed.report.clone(),
@@ -415,8 +453,9 @@ impl workers::HostWorker for ComponentState {
                     .name(format!("zena-worker {entry}"))
                     .stack_size(crate::engine::DEFAULT_ASYNC_STACK_SIZE)
                     .spawn(move || {
-                        let finished =
-                            run_worker(&engine, &component, &seed, entry, message, input, output);
+                        let finished = run_worker(
+                            &engine, &component, &seed, entry, message, input, output, stop_asked,
+                        );
                         let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
                         if seen.dropped {
                             report_unseen(&finished, &report);
@@ -432,8 +471,19 @@ impl workers::HostWorker for ComponentState {
             }
         }
         self.table
-            .push(WorkerState { done, seen, report })
+            .push(WorkerState {
+                done,
+                seen,
+                report,
+                stop,
+            })
             .context("worker")
+    }
+
+    fn stop(&mut self, this: Resource<WorkerState>) -> Result<()> {
+        let worker = self.table.get(&this).context("worker")?;
+        worker.stop.send_replace(true);
+        Ok(())
     }
 
     fn drop(&mut self, rep: Resource<WorkerState>) -> Result<()> {
