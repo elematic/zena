@@ -99,7 +99,7 @@ function lowerAllEntryFunctionsToOpen(program: Program): Array<String> {
   return dumps;
 }
 
-/** Compiles `source` with both concrete lowering and `useOpenLower = true` at -O0 and -O2. */
+/** Compiles `source` through Open ZIR at -O0, -O1, and -O2. */
 async function compileWithOpenLower(source: String, expectedOpenCount: i32, withStdlib: boolean = false): Future<String> {
   let (prog, interner) = await checkedProgram(source, withStdlib);
 
@@ -107,27 +107,22 @@ async function compileWithOpenLower(source: String, expectedOpenCount: i32, with
   let dumps = lowerAllEntryFunctionsToOpen(prog);
   isTrue(dumps.length >= expectedOpenCount, `expected >= ${expectedOpenCount} open bodies, got ${dumps.length}`);
 
-  // Differential check mode (validates concrete + open side by side).
-  let checkGen = new WatGenerator('core', false, 1);
-  checkGen.interner = interner;
-  checkGen.useOpenLower = false;
-  checkGen.openLowerCheck = true;
-  let baselineWat = checkGen.generate(prog);
-  isTrue(baselineWat.length > 0);
-  isTrue(checkGen.openLoweredCount >= expectedOpenCount,
-      `openLowerCheck lowered ${checkGen.openLoweredCount}, expected >= ${expectedOpenCount}`);
-
-  // Direct open-lowered emission at -O0 and -O2 (both WAT and Binary).
+  // Direct open-lowered emission at -O0, -O1, and -O2 (both WAT and Binary).
   let openWatGen = new WatGenerator('core', false, 0);
   openWatGen.interner = interner;
-  openWatGen.useOpenLower = true;
   let openWat = openWatGen.generate(prog);
   isTrue(openWat.length > 0);
-  isTrue(openWatGen.openLoweredCount >= expectedOpenCount);
+  isTrue(openWatGen.openLoweredCount >= expectedOpenCount,
+      `openWatGen lowered ${openWatGen.openLoweredCount}, expected >= ${expectedOpenCount}`);
+
+  let openWatO1 = new WatGenerator('core', false, 1);
+  openWatO1.interner = interner;
+  let watO1 = openWatO1.generate(prog);
+  isTrue(watO1.length > 0);
+  isTrue(openWatO1.openLoweredCount >= expectedOpenCount);
 
   let openBinGen = new BinaryGenerator('core', false, false, 2);
   openBinGen.interner = interner;
-  openBinGen.useOpenLower = true;
   let bytes = openBinGen.generate(prog).toByteArray();
   isTrue(bytes.length > 0);
   isTrue(openBinGen.openLoweredCount >= expectedOpenCount);
@@ -269,7 +264,6 @@ export function boundedAdd(n: i32): i32
 
     let openWatGen = new WatGenerator('core', false, 1);
     openWatGen.interner = interner;
-    openWatGen.useOpenLower = true;
     let wat = openWatGen.generate(prog);
     isTrue(openWatGen.openLoweredCount >= 1);
     // Runtime `requires` and `ensures` survive; `spec requires` was stripped.
@@ -299,7 +293,7 @@ export function safeCall(flag: boolean, err: Error): i32 {
 `, 3, true);
   });
 
-  test('bails cleanly to null on unsupported constructs like async generators', async () => {
+  test('lowers async generators to Open ZIR', async () => {
     let (prog, _) = await checkedProgram(`
 import { AsyncIterator } from 'zena:async';
 
@@ -310,7 +304,7 @@ export async gen function count(): AsyncIterator<i32> {
     let entry = prog.entryPoint as CompilationUnit;
     let decl = entry.ast.body[1] as FunctionDeclaration;
     let body = lowerFunctionToOpenIr(decl.func, 'count', entry.ast.path, entry.model, true);
-    isTrue(body == null, 'async generator function bails cleanly when unsupported');
+    isTrue(body != null, 'async generator function lowers to Open ZIR');
   });
 
   test('lowers classes, new, named constructors, fields, static members, and instance methods', async () => {
@@ -584,7 +578,6 @@ export let runNestedRecEq = (): i32 => {
     let (prog, interner) = await checkedProgram(source, true);
     let openBinGen = new BinaryGenerator('core', false, false, 2);
     openBinGen.interner = interner;
-    openBinGen.useOpenLower = true;
     let bytes = openBinGen.generate(prog).toByteArray();
     isTrue(bytes.length > 0);
   });
@@ -1174,7 +1167,6 @@ export function runGenerics(): i32 {
 
     let openWatGen = new WatGenerator('core', false, 1);
     openWatGen.interner = interner;
-    openWatGen.useOpenLower = true;
     openWatGen.generate(prog);
     isTrue(openWatGen.openLoweredCount >= 12,
         `expected >= 12 specialized open functions, got ${openWatGen.openLoweredCount}`);
@@ -1320,7 +1312,6 @@ export function runClasses(n: i32): i32 {
 
     let openWatGen = new WatGenerator('core', false, 1);
     openWatGen.interner = interner;
-    openWatGen.useOpenLower = true;
     let wat = openWatGen.generate(prog);
     isTrue(wat.length > 0);
     isTrue(openWatGen.openLoweredCount >= 10,
@@ -1368,7 +1359,6 @@ export function runOwnership(n: i32): i32 {
 
     let openWatGen = new WatGenerator('core', false, 1);
     openWatGen.interner = interner;
-    openWatGen.useOpenLower = true;
     openWatGen.generate(prog);
     isTrue(openWatGen.openLoweredCount >= 4,
         `expected >= 4 open-lowered ownership functions, got ${openWatGen.openLoweredCount}`);
@@ -1408,7 +1398,6 @@ export let runGenAndAsync = async (): Future<i32> => {
     let (prog, interner) = await checkedProgram(source, true);
     let openBinGen = new BinaryGenerator('core', false, false, 1);
     openBinGen.interner = interner;
-    openBinGen.useOpenLower = true;
     let bytes = openBinGen.generate(prog).toByteArray();
     isTrue(bytes.length > 0);
   });
@@ -1782,7 +1771,6 @@ export function guarded(x: i32): i32
     // and codegen reuses the cached OpenBodies without re-lowering them.
     let watGen = new WatGenerator('core', false, 1);
     watGen.interner = interner;
-    watGen.useOpenLower = true;
     let wat = watGen.generate(prog);
     isTrue(wat.length > 0);
     isTrue(!wat.contains('specHelper'), 'spec-only helper should not be reached in a normal build');
@@ -1958,7 +1946,6 @@ export function sumKeys(limit: i32): i32 {
     // Specializing into a program without generators or runtime invariants must
     // leave zero `try_table` wrappers in the emitted WAT.
     let watGen = new WatGenerator('core', false, 2);
-    watGen.useOpenLower = true;
     let wat = watGen.generate(prog);
     isTrue(!wat.contains('try_table'), 'expected inactive tryGuards to elide all try_table blocks');
   });

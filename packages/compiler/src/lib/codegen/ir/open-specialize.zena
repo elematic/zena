@@ -15,21 +15,24 @@
  * 4. Runs `stripClauses` for non-runtime clauses when `!wasm.lowersEveryClause`,
  *    then runs `runConcretize` to expand any remaining open ops.
  */
-import { HashMap, HashSet } from 'zena:collections';
+import { HashMap, HashSet, Map } from 'zena:collections';
 import { growable, i32ToString } from 'zena:core';
 import {
   AccessorDeclaration, AsExpression, AsPattern, AssignmentExpression,
   BindingPattern, BooleanLiteral, CallExpression, ClassDeclaration,
-  ContractMode, DecoratedExpression, Expression, FunctionDeclaration,
+  ContractClause, ContractMode, DecoratedExpression, Expression, FieldDefinition, FunctionDeclaration,
   FunctionExpression, Identifier, IsExpression, LetPatternCondition,
   LiteralPattern, LogicalPattern, MatchExpression, MemberExpression,
-  MethodDefinition, Node, NodeLiteral, NumberLiteral, StringLiteral,
-  SuperInitializer, TaggedTemplateExpression, TemplateLiteral, ThisExpression,
+  MethodDefinition, Node, NodeLiteral, NumberLiteral, Parameter, PropertyAssignment,
+  RecordLiteral, SpreadElement, StringLiteral, SuperInitializer,
+  TaggedTemplateExpression, TemplateLiteral, ThisExpression, TypeAnnotation,
 } from '../../ast.zena';
+import { Program } from '../../program.zena';
+import { SemanticModel } from '../../semantic-model.zena';
 import { walk } from '../../visitor.zena';
 import { Symbol } from '../../scope/symbol.zena';
 import {
-  ArrayType, BooleanType, ClassType, EnumType, F32Type, F64Type, FieldInfo,
+  AnyRefType, ArrayType, BooleanType, ClassType, EnumType, EqRefType, F32Type, F64Type, FieldInfo,
   FunctionType, I16Type, I32Type, I64Type, I8Type, InlineTupleType,
   InterfaceType, NeverType, NullType, RecordType, TupleType, Type,
   TypeAliasType, TypeParameterType, U16Type, U32Type, U64Type, U8Type, UnionType, VoidType,
@@ -38,11 +41,14 @@ import {
 } from '../../types.zena';
 import { WellKnown, isWellKnown } from '../../well-known.zena';
 import {
-  ClassKey, getClassKey, getClassMethodKey, getClassPrivateFieldKey,
+  ClassKey, MixinKey, collectMixinFields, findMixinDeclaration,
+  getClassKey, getClassMethodKey, getClassPrivateFieldKey,
   getClosureSpecializationKey, getFunctionValueWrapperKey,
   getInterfaceConstructorBaseName, getInterfaceKey, getOverloadedFunctionKey,
   getSpecializedFunctionKey, getSpecializedName, getStaticMethodWrapperKeyName,
-  getTypeKeyForSpecialization, mentionsClassIn, mixinScopeOfNode, pendingSomeTuple, presentWordCount,
+  getTypeKeyForSpecialization, isPresentWordName, mentionsClassIn, mixinScopeOfNode,
+  parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal,
+  pendingSomeTuple, presentWordCount, presentWordName, unwrapAliases,
 } from '../codegen-utils.zena';
 import { findDeclaration, isArrayIntrinsic } from '../lookup.zena';
 import {
@@ -56,11 +62,13 @@ import {
 } from '../type-mapping.zena';
 import {
   ValType, ValTypeAnyRef, ValTypeExternRef, ValTypeF32, ValTypeF64, ValTypeI16,
-  ValTypeI32, ValTypeI64, ValTypeI8, ValTypeRef, ValTypeRefExtern,
+  ValTypeI32, ValTypeI64, ValTypeI8, ValTypeNullRef, ValTypeRef, ValTypeRefExtern,
   ValTypeRefNull, ValTypeStructRef, ValTypeV128, ValTypeVoid, WasmType,
-  isRefValType, refTargetOf,
+  isNullableAnyRef, isRefValType, refTargetOf,
 } from '../wasm.zena';
-import { underlyingStringPattern } from '../../checker/template-literals.zena';
+import {
+  isStringLikeType, templateFailureMessage, underlyingStringPattern,
+} from '../../checker/template-literals.zena';
 import {
   ClassCodegenInfo, ExplosionSpec, RecordDispatchInfo, WasmArray, WasmFunction,
   WasmGlobal, WasmModule, WasmStruct, asWasmSignature, asWasmStruct,
@@ -77,14 +85,19 @@ import {
   emitSlotsDrop,
 } from './control-flow.zena';
 import { exactClassTest, lowerTypedEq, lowerValueHash } from './equality.zena';
-import { lowerIdentityEq } from './operators.zena';
-import { emitGeneratorDispose } from './generators.zena';
-import { collectImmutableInvariants } from './invariant-analysis.zena';
-import { lowerIntrinsic } from './intrinsics.zena';
-import { MultiValues, tupleTagTest, unboxTuples } from './lowering.zena';
+import { existentialIs } from './existential.zena';
 import {
-  lowerClosureToOpenIr, lowerFunctionToOpenIr, lowerInvariantClauseToOpenIr,
-  lowerMethodToOpenIr,
+  checkTupleTagForTypes, lowerFloatPow, lowerIdentityEq, lowerIntPow,
+} from './operators.zena';
+import { emitGeneratorDispose } from './generators.zena';
+import { collectImmutableInvariants, ownMutableInvariants } from './invariant-analysis.zena';
+import { lowerIntrinsic } from './intrinsics.zena';
+import { MultiValues, isTupleTag, tupleTagTest, unboxTuples } from './lowering.zena';
+import { arrayElementRead, arrayLengthRead, arraySliceRead } from './patterns.zena';
+import {
+  lowerClosureToOpenIrResult, lowerExprToOpenIr, lowerFunctionToOpenIrResult,
+  lowerInvariantClauseToOpenIr, lowerMethodToOpenIrResult,
+  lowerRefinementClausesToOpenIr,
 } from './open-lower.zena';
 import {
   LoweringContext, StandInAbandon, ZirUnsupported, memberProvidedIn, noValues,
@@ -98,13 +111,14 @@ import {
 } from './ir.zena';
 import {
   OpenBody, OpenCell, OpenClosureEnv, OpenExceptionPayload, OpenInlineSlots,
-  OpenIter, OpenRef, OpenRefArrayMethod, OpenRefAwait, OpenRefBoolTupleAdapt,
+  OpenIter, OpenRef, OpenRefArrayMethod, OpenRefArrayPatOp, OpenRefAwait, OpenRefBoolTupleAdapt,
   OpenRefBoxAdapt, OpenRefCellEmpty, OpenRefCellGet, OpenRefCellNew,
   OpenRefCellSet, OpenRefClass, OpenRefClosureCall, OpenRefClosureCtxGet,
   OpenRefClosureNew, OpenRefContractFail, OpenRefCtorAlloc,
-  OpenRefCtorInitRet, OpenRefDrop, OpenRefExactClassTest, OpenRefExceptionPayload, OpenRefFunc, OpenRefFuncAdapt,
-  OpenRefFuncValue, OpenRefGenDispose, OpenRefGenericAs, OpenRefGenericEq, OpenRefGenericIs,
-  OpenRefGlobal, OpenRefIfacePack, OpenRefIfaceRepack, OpenRefIfaceUnwrap,
+  OpenRefCtorInitRet, OpenRefDecoratorContext, OpenRefDrop, OpenRefExactClassTest, OpenRefExceptionPayload, OpenRefFunc, OpenRefFuncAdapt,
+  OpenRefFuncValue, OpenRefGenDispose, OpenRefGenericAs, OpenRefGenericBinOp,
+  OpenRefGenericEq, OpenRefGenericIs, OpenRefGenericNumLit, OpenRefGenericUnaryOp,
+  OpenRefGlobal, OpenRefHostTemplateCheck, OpenRefIfacePack, OpenRefIfaceRepack, OpenRefIfaceUnwrap,
   OpenRefInlineBox, OpenRefInlineConvert, OpenRefInlineEq, OpenRefInlineGet,
   OpenRefInlineIs, OpenRefInlinePresent, OpenRefInlineRecordNew,
   OpenRefInlineTupleNew, OpenRefInlineUnbox, OpenRefInterfaceMethod,
@@ -112,12 +126,13 @@ import {
   OpenRefIterNext, OpenRefIterPendingFuture, OpenRefMarkDropped, OpenRefMember,
   OpenRefMethod, OpenRefNew, OpenRefPatternDrop, OpenRefPendingIsSome,
   OpenRefPendingUnwrap, OpenRefBigIntLit, OpenRefRecordAdapt,
-  OpenRefRecordField, OpenRefRecordNew, OpenRefRecordUnionAdapt,
+  OpenRefRecordField, OpenRefRecordNew, OpenRefRecordSpread, OpenRefRecordUnionAdapt,
+  OpenRefRecordUnionField,
   OpenRefScopedFieldReplace, OpenRefShieldEnter, OpenRefShieldExit,
   OpenRefCheckCancel, OpenRefAdoptReturn, OpenRefStaticField, OpenRefStaticFuncValue, OpenRefStaticMethod,
   OpenRefStringLit, OpenRefSuperMember, OpenRefSuperMethod, OpenRefTag,
   OpenRefTaggedTemplateTsa, OpenRefTemplateCheck, OpenRefTemplateLit,
-  OpenRefTupleAdapt, OpenRefTupleGet, OpenRefTupleNew, OpenRefType,
+  OpenRefTupleAdapt, OpenRefTupleGet, OpenRefTupleNew, OpenRefTupleRest, OpenRefTupleSpread, OpenRefType,
   OpenRefTypeTest, OpenRefUiTemplateGlobal, OpenRefUnionCall, OpenRefUnwrapUnionPair, OpenSemantic,
   OpenShieldScope, OpenTagKind, OpenTryGuard, OpenTryGuardDebugClauses,
   OpenTryGuardGeneratorDisposal, OpenTryGuardScopeCancellation,
@@ -134,9 +149,9 @@ import {
   specializeInlineIs, specializeInlinePresent, specializeInlineRecordNew,
   specializeInlineTupleNew, specializeInlineUnbox,
 } from './open-inline.zena';
-import { checkTupleTagForTypes } from './operators.zena';
 import { runPromoteVars } from './promote-vars.zena';
 import { stripClauses } from './strip-clauses.zena';
+import { lowerTemplatePatternCheck } from './template-types.zena';
 import {
   convertValueToString, joinTemplateParts, lowerBigIntLiteral,
   lowerStringLiteral, lowerTaggedTemplateTsa,
@@ -177,8 +192,7 @@ export function tryOpenLowerPresplit(
   }
   let node = func.node;
   let allowDeclaring = func.declaringType == null || func.declaringType === func.classType ||
-      ((func.declaringType as ClassType).isMixinIntermediate &&
-       (func.declaringType as ClassType).decoratorFieldName == null);
+      (func.declaringType as ClassType).isMixinIntermediate;
   var openBody: OpenBody | null = null;
   if (func.isClosure) {
     if (node is FunctionExpression && func.contextStruct != null && allowDeclaring) {
@@ -191,18 +205,25 @@ export function tryOpenLowerPresplit(
       } else {
         null
       };
+      let declSuffix = if (openDecl != null) `:${getClassKey(openDecl) as String}` else '';
       let key = if (openLex != null) {
-        `cl:${i32ToString(node.id as i32)}:${getClassKey(openLex) as String}`
+        `cl:${i32ToString(node.id as i32)}:${getClassKey(openLex) as String}${declSuffix}`
       } else {
-        'cl:' + i32ToString(node.id as i32)
+        `cl:${i32ToString(node.id as i32)}${declSuffix}`
       };
-      if (let (true, cached) = wasm.openBodyCache.get(key)) {
-        openBody = cached;
+      let cachedOpt = wasm.openBodyCache.get(key) ?? null;
+      if (cachedOpt != null) {
+        openBody = cachedOpt;
       } else {
-        let built = lowerClosureToOpenIr(
+        let res = lowerClosureToOpenIrResult(
           node, openLex, func.name ?? '<closure>', func.model.sourcePath, func.model, true, openDecl,
         );
-        if (built != null) { verifyOpenIr(built); }
+        let built = res.body;
+        if (built != null) {
+          verifyOpenIr(built);
+        } else {
+          throw new ZirUnsupported(`open-lower presplit closure ${func.name ?? '<closure>'}: ${res.reason}`);
+        }
         wasm.openBodyCache[key] = built;
         openBody = built;
       }
@@ -210,13 +231,19 @@ export function tryOpenLowerPresplit(
   } else if (node is FunctionExpression && !func.isStatic && func.classType == null && func.structType == null &&
       func.contextStruct == null && !func.capturesThis) {
     let key = 'fn:' + i32ToString(node.id as i32);
-    if (let (true, cached) = wasm.openBodyCache.get(key)) {
-      openBody = cached;
+    let cachedOpt = wasm.openBodyCache.get(key) ?? null;
+    if (cachedOpt != null) {
+      openBody = cachedOpt;
     } else {
-      let built = lowerFunctionToOpenIr(
+      let res = lowerFunctionToOpenIrResult(
         node, func.name ?? '<anon>', func.model.sourcePath, func.model, true,
       );
-      if (built != null) { verifyOpenIr(built); }
+      let built = res.body;
+      if (built != null) {
+        verifyOpenIr(built);
+      } else {
+        throw new ZirUnsupported(`open-lower presplit fn ${func.name ?? '<anon>'}: ${res.reason}`);
+      }
       wasm.openBodyCache[key] = built;
       openBody = built;
     }
@@ -231,14 +258,21 @@ export function tryOpenLowerPresplit(
     } else {
       null
     };
-    let key = `m:${i32ToString(node.id as i32)}:${getClassKey(openCt) as String}`;
-    if (let (true, cached) = wasm.openBodyCache.get(key)) {
-      openBody = cached;
+    let declSuffix = if (openDecl != null) `:${getClassKey(openDecl) as String}` else '';
+    let key = `m:${i32ToString(node.id as i32)}:${getClassKey(openCt) as String}${declSuffix}`;
+    let cachedOpt = wasm.openBodyCache.get(key) ?? null;
+    if (cachedOpt != null) {
+      openBody = cachedOpt;
     } else {
-      let built = lowerMethodToOpenIr(
+      let res = lowerMethodToOpenIrResult(
         node, openCt, func.name ?? '<method>', func.model.sourcePath, func.model, true, openDecl,
       );
-      if (built != null) { verifyOpenIr(built); }
+      let built = res.body;
+      if (built != null) {
+        verifyOpenIr(built);
+      } else {
+        throw new ZirUnsupported(`open-lower presplit method ${func.name ?? '<method>'}: ${res.reason}`);
+      }
       wasm.openBodyCache[key] = built;
       openBody = built;
     }
@@ -305,13 +339,16 @@ export function specializeOpenBody(
   let inactiveFailBlocks = new HashMap<i32, boolean>();
   if (openSources != null) {
     for (let rec in openSources.clauses) {
+      let effHostCheck = rec.isHostCheck ||
+          (func.checksHostArguments && rec.isFact &&
+           (rec.subject is Parameter || (rec.subject == null && func.moduleAccessorDecl != null)));
       let isInactive = if (rec.isRuntimeOnly) {
         rec.clause.mode == ContractMode.Spec ||
             (rec.clause.mode == ContractMode.Debug && !wasm.debugContracts)
       } else if (!wasm.lowersEveryClause) {
         let isProvedCast = rec.subject is AsExpression &&
             wasm.isRefinementCastProved(rec.subject as AsExpression, rec.clause);
-        (rec.isFact && !rec.isHostCheck) ||
+        (rec.isFact && !effHostCheck) ||
             !wasm.runsContractClause(rec.clause) ||
             isProvedCast
       } else {
@@ -662,10 +699,13 @@ export function specializeOpenBody(
       };
       let cEntryB = instEntryBlock.get(rec.first) ?? 0;
       let cEntryP = instEntryPos.get(rec.first) ?? 0;
+      let effHostCheck = rec.isHostCheck ||
+          (func.checksHostArguments && rec.isFact &&
+           (rec.subject is Parameter || (rec.subject == null && func.moduleAccessorDecl != null)));
       if (cCond >= 0 && cFirst >= 0 && cCheck >= 0 && cPasses >= 0) {
         irSrc.clauses.push(new IrClauseCheck(
           rec.clause, cFirst, cCond, cCheck, cPasses, cHeader, rec.subject,
-          cEntryB, cEntryP, rec.isHostCheck,
+          cEntryB, cEntryP, effHostCheck,
         ));
       }
     }
@@ -1796,6 +1836,67 @@ function emitConcreteInst(
           openBody, av, new OpenRefInlineEq(layoutT, ref.negated), valMap, multiValMap, b, cx, wasm, func,
         );
       }
+      let lBaseEq = unwrapAliasesOnly(getNonNullableType(lt));
+      let rBaseEq = unwrapAliasesOnly(getNonNullableType(rt));
+      let extEqCt: ClassType | null = if (lBaseEq is ClassType && lBaseEq.isExtension) {
+        lBaseEq
+      } else if (rBaseEq is ClassType && rBaseEq.isExtension) {
+        rBaseEq
+      } else {
+        null
+      };
+      if (extEqCt != null) {
+        let extEqFn = resolveClassMethodIn(wasm, extEqCt, '==');
+        if (extEqFn != null && extEqFn.intrinsic == null &&
+            extEqFn.signature.params.length == 2 && extEqFn.signature.returns.length == 1) {
+          let aVal = lLanes[0];
+          let bVal = rLanes[0];
+          let aVt = cx.valueTypeOf(aVal);
+          let bVt = cx.valueTypeOf(bVal);
+          var eqRes = -1;
+          if (aVt is ValTypeNullRef && bVt is ValTypeNullRef) {
+            eqRes = b.constI32(1, i32vt);
+          } else if (aVt is ValTypeNullRef) {
+            eqRes = if (isNullableAnyRef(bVt)) b.emit(IrOp.ref_is_null, i32vt, bVal, -1) else b.constI32(0, i32vt);
+          } else if (bVt is ValTypeNullRef) {
+            eqRes = if (isNullableAnyRef(aVt)) b.emit(IrOp.ref_is_null, i32vt, aVal, -1) else b.constI32(0, i32vt);
+          } else if (isNullableAnyRef(aVt) || isNullableAnyRef(bVt)) {
+            let aNull = if (isNullableAnyRef(aVt)) b.emit(IrOp.ref_is_null, i32vt, aVal, -1) else b.constI32(0, i32vt);
+            let bNull = if (isNullableAnyRef(bVt)) b.emit(IrOp.ref_is_null, i32vt, bVal, -1) else b.constI32(0, i32vt);
+            let anyNull = b.binary(IrOp.i32_or, i32vt, aNull, bNull);
+            let nullB = b.newBlock();
+            let valB = b.newBlock();
+            let mergeB = b.newBlock();
+            let merged = b.blockParam(mergeB, i32vt);
+            b.brIf(anyNull, nullB, noValues(), valB, noValues());
+            b.switchTo(nullB);
+            b.br(mergeB, oneValue(b.binary(IrOp.i32_and, i32vt, aNull, bNull)));
+            b.switchTo(valB);
+            let ca = cx.conformToSlot(
+              if (isNullableAnyRef(aVt)) cx.reassertNonNull(aVal, cx.nonNullOf(aVt)) else aVal,
+              extEqFn.signature.params[0],
+              'ext == lhs',
+            );
+            let cb = cx.conformToSlot(
+              if (isNullableAnyRef(bVt)) cx.reassertNonNull(bVal, cx.nonNullOf(bVt)) else bVal,
+              extEqFn.signature.params[1],
+              'ext == rhs',
+            );
+            let called = b.callFunc(b.addRef(new IrRefFunc(extEqFn)), twoValues(ca, cb), extEqFn.signature.returns[0]);
+            b.br(mergeB, oneValue(called));
+            b.switchTo(mergeB);
+            eqRes = merged;
+          } else {
+            let ca = cx.conformToSlot(aVal, extEqFn.signature.params[0], 'ext == lhs');
+            let cb = cx.conformToSlot(bVal, extEqFn.signature.params[1], 'ext == rhs');
+            eqRes = b.callFunc(b.addRef(new IrRefFunc(extEqFn)), twoValues(ca, cb), extEqFn.signature.returns[0]);
+          }
+          if (ref.negated) {
+            return b.emit(IrOp.i32_eqz, i32vt, eqRes, -1);
+          }
+          return eqRes;
+        }
+      }
       if (cx.valueTypeOf(lLanes[0]) is ValTypeV128 && cx.valueTypeOf(rLanes[0]) is ValTypeV128) {
         let eqVec = b.emit(IrOp.simd_binary, new ValTypeV128(), b.pushExtra(twoValues(lLanes[0], rLanes[0])), 0x23);
         let same = b.emit(IrOp.simd_unary, i32vt, eqVec, 0x63);
@@ -1815,6 +1916,103 @@ function emitConcreteInst(
     }
     if (ref is OpenRefGenericAs) {
       return specializeGenericAs(openBody, oi, av, vt, resIsMulti, ref, valMap, multiValMap, b, cx, wasm, func);
+    }
+    if (ref is OpenRefGenericNumLit) {
+      let targetT = unwrapExtensionType(wasm, baseType(subType(wasm, func, ref.targetType)));
+      if (targetT is F64Type) {
+        return b.constF64(parseFloatLiteral(ref.raw), new ValTypeF64());
+      }
+      if (targetT is F32Type) {
+        return b.constF32(parseFloatLiteral(ref.raw), new ValTypeF32());
+      }
+      if (targetT is I64Type || targetT is U64Type) {
+        let (ok, val) = parseI64OrU64Literal(ref.raw);
+        if (!ok) {
+          throw new ZirUnsupported('open-specialize: i64 literal parse failed: ' + ref.raw);
+        }
+        return b.constI64(val, new ValTypeI64());
+      }
+      let (ok, val) = parseI32WithHex(ref.raw);
+      if (!ok) {
+        throw new ZirUnsupported('open-specialize: i32 literal parse failed: ' + ref.raw);
+      }
+      return b.constI32(val, new ValTypeI32());
+    }
+    if (ref is OpenRefGenericUnaryOp) {
+      let opT = unwrapExtensionType(wasm, baseType(subType(wasm, func, ref.operandType)));
+      let arg = lookupVal(openBody.extra[av + 1], valMap);
+      if (ref.op == '-') {
+        if (opT is F64Type) { return b.emit(IrOp.f64_neg, new ValTypeF64(), arg, -1); }
+        if (opT is F32Type) { return b.emit(IrOp.f32_neg, new ValTypeF32(), arg, -1); }
+        if (opT is I64Type || opT is U64Type) {
+          return b.binary(IrOp.i64_sub, new ValTypeI64(), b.constI64(0 as i64, new ValTypeI64()), arg);
+        }
+        return b.binary(IrOp.i32_sub, new ValTypeI32(), b.constI32(0, new ValTypeI32()), arg);
+      }
+      if (ref.op == '~') {
+        if (opT is I64Type || opT is U64Type) {
+          return b.binary(IrOp.i64_xor, new ValTypeI64(), arg, b.constI64(-1 as i64, new ValTypeI64()));
+        }
+        return b.binary(IrOp.i32_xor, new ValTypeI32(), arg, b.constI32(-1, new ValTypeI32()));
+      }
+      throw new ZirUnsupported('open-specialize: unsupported generic unary op: ' + ref.op);
+    }
+    if (ref is OpenRefGenericBinOp) {
+      let lRaw = baseType(subType(wasm, func, ref.leftType));
+      let rRaw = baseType(subType(wasm, func, ref.rightType));
+      let resRaw = baseType(subType(wasm, func, ref.resultType));
+      let lVal = lookupVal(openBody.extra[av + 1], valMap);
+      let rVal = lookupVal(openBody.extra[av + 2], valMap);
+      let lT = unwrapExtensionType(wasm, lRaw);
+      let rT = unwrapExtensionType(wasm, rRaw);
+      let unsigned = lT is U32Type || lT is U64Type || lT is U8Type || lT is U16Type ||
+          rT is U32Type || rT is U64Type || rT is U8Type || rT is U16Type;
+      let isCmp = ref.op == '<' || ref.op == '<=' || ref.op == '>' || ref.op == '>=';
+      let lVt = cx.valueTypeOf(lVal);
+      if (ref.op == '**') {
+        if (lVt is ValTypeI32 || lVt is ValTypeI64) {
+          return lowerIntPow(cx, lVal, rVal, lVt, unsigned);
+        }
+        if (lVt is ValTypeF32 || lVt is ValTypeF64) {
+          return lowerFloatPow(cx, lVal, rVal, lVt);
+        }
+        throw new ZirUnsupported('open-specialize: pow on non-numeric scalar');
+      }
+      if (ref.op == '/' && (lVt is ValTypeI32 || lVt is ValTypeI64)) {
+        let resVt = vt ?? new ValTypeF32() as ValType;
+        let isF64 = resVt is ValTypeF64;
+        let convOp = if (lVt is ValTypeI64) {
+          if (isF64) (if (unsigned) IrOp.f64_convert_i64_u else IrOp.f64_convert_i64_s)
+          else (if (unsigned) IrOp.f32_convert_i64_u else IrOp.f32_convert_i64_s)
+        } else {
+          if (isF64) (if (unsigned) IrOp.f64_convert_i32_u else IrOp.f64_convert_i32_s)
+          else (if (unsigned) IrOp.f32_convert_i32_u else IrOp.f32_convert_i32_s)
+        };
+        let lc = b.emit(convOp, resVt, lVal, -1);
+        let rc = b.emit(convOp, resVt, rVal, -1);
+        return b.binary(if (isF64) IrOp.f64_div else IrOp.f32_div, resVt, lc, rc);
+      }
+      let irOp = specializeScalarBinOp(ref.op, lVt, unsigned);
+      if (irOp == IrOp.nop) {
+        throw new ZirUnsupported(`open-specialize: unsupported generic binary op '${ref.op}'`);
+      }
+      let resVt: ValType = if (isCmp) new ValTypeI32() else lVt;
+      let rawRes = b.binary(irOp, resVt, lVal, rVal);
+      if (!isCmp) {
+        let resU = unwrapExtensionType(wasm, resRaw);
+        let i32Vt = new ValTypeI32();
+        if (resU is I8Type) {
+          let s24 = b.constI32(24, i32Vt);
+          return b.binary(IrOp.i32_shr_s, i32Vt, b.binary(IrOp.i32_shl, i32Vt, rawRes, s24), s24);
+        }
+        if (resU is I16Type) {
+          let s16 = b.constI32(16, i32Vt);
+          return b.binary(IrOp.i32_shr_s, i32Vt, b.binary(IrOp.i32_shl, i32Vt, rawRes, s16), s16);
+        }
+        if (resU is U8Type) { return b.binary(IrOp.i32_and, i32Vt, rawRes, b.constI32(0xFF, i32Vt)); }
+        if (resU is U16Type) { return b.binary(IrOp.i32_and, i32Vt, rawRes, b.constI32(0xFFFF, i32Vt)); }
+      }
+      return rawRes;
     }
     if (ref is OpenRefUnwrapUnionPair) {
       let srcT = subType(wasm, func, ref.sourceType);
@@ -1973,6 +2171,10 @@ function emitConcreteInst(
         vtbl,
         b.addRef(new IrRefField(vst, slotName)),
       );
+      if (isTail) {
+        b.retCallRef(callee, args);
+        return -1;
+      }
       if (sig.returns.length > 1) {
         let projs = b.callRefMulti(callee, args, sig.returns);
         cx.noteInterfaceCall(first, iface, slotName, recv, args, projs);
@@ -2022,14 +2224,128 @@ function emitConcreteInst(
       explodedTuples[tupInst] = fields;
       return tupInst;
     }
+    if (ref is OpenRefTupleSpread) {
+      let tupVt = typeToValTypeWithSub(wasm, ref.tupleType, func);
+      let st = asWasmStruct(tupVt);
+      if (st == null) {
+        throw new ZirUnsupported('open-specialize: tuple spread struct missing');
+      }
+      let spreadSet = new HashSet<i32>();
+      for (let si in ref.spreadIndices) {
+        spreadSet.add(si);
+      }
+      let argc = openBody.extra[av];
+      let fields = new Array<i32>(st.fields.length);
+      var fi = 0;
+      for (var i = 0; i < argc; i += 1) {
+        let ov = openBody.extra[av + 1 + i];
+        if (!valMap.has(ov)) { continue; }
+        let cv = valMap[ov];
+        if (spreadSet.has(i)) {
+          if (let (true, srcElems) = explodedTuples.get(cv)) {
+            for (let se in srcElems) {
+              let conformed = if (fi < st.fields.length) {
+                cx.conformToSlot(se, st.fields[fi].type, 'tuple spread element')
+              } else {
+                se
+              };
+              fields.push(conformed);
+              fi += 1;
+            }
+          } else {
+            let srcSt = asWasmStruct(cx.valueTypeOf(cv));
+            if (srcSt == null) {
+              throw new ZirUnsupported('open-specialize: tuple spread operand struct missing');
+            }
+            for (var k = 0; k < srcSt.fields.length; k += 1) {
+              let fname = srcSt.fields[k].name ?? i32ToString(k);
+              let read = b.emit(IrOp.struct_get, srcSt.fields[k].type, cv, b.addRef(new IrRefField(srcSt, fname)));
+              let conformed = if (fi < st.fields.length) {
+                cx.conformToSlot(read, st.fields[fi].type, 'tuple spread element')
+              } else {
+                read
+              };
+              fields.push(conformed);
+              fi += 1;
+            }
+          }
+        } else {
+          let conformed = if (fi < st.fields.length) {
+            cx.conformToSlot(cv, st.fields[fi].type, 'tuple spread element')
+          } else {
+            cv
+          };
+          fields.push(conformed);
+          fi += 1;
+        }
+      }
+      let tupInst = b.emit(
+        IrOp.struct_new,
+        new ValTypeRef(st) as ValType,
+        b.pushArgList(fields),
+        b.addRef(new IrRefType(st)),
+      );
+      explodedTuples[tupInst] = fields;
+      return tupInst;
+    }
+    if (ref is OpenRefTupleRest) {
+      let resVt = typeToValTypeWithSub(wasm, ref.resultType, func);
+      let resSt = asWasmStruct(resVt);
+      if (resSt == null) {
+        throw new ZirUnsupported('open-specialize: tuple rest struct missing');
+      }
+      let tup = lookupVal(openBody.extra[av + 1], valMap);
+      let fields = new Array<i32>(resSt.fields.length);
+      if (let (true, elems) = explodedTuples.get(tup)) {
+        let end = elems.length - ref.afterCount;
+        var fi = 0;
+        for (var k = ref.beforeCount; k < end; k += 1) {
+          let conformed = if (fi < resSt.fields.length) {
+            cx.conformToSlot(elems[k], resSt.fields[fi].type, 'tuple rest element')
+          } else {
+            elems[k]
+          };
+          fields.push(conformed);
+          fi += 1;
+        }
+      } else {
+        let srcSt = asWasmStruct(cx.valueTypeOf(tup)) ??
+            asWasmStruct(typeToValTypeWithSub(wasm, ref.srcType, func));
+        if (srcSt == null) {
+          throw new ZirUnsupported('open-specialize: tuple rest source struct missing');
+        }
+        let end = srcSt.fields.length - ref.afterCount;
+        var fi = 0;
+        for (var k = ref.beforeCount; k < end; k += 1) {
+          let fname = srcSt.fields[k].name ?? i32ToString(k);
+          let read = b.emit(IrOp.struct_get, srcSt.fields[k].type, tup, b.addRef(new IrRefField(srcSt, fname)));
+          let conformed = if (fi < resSt.fields.length) {
+            cx.conformToSlot(read, resSt.fields[fi].type, 'tuple rest element')
+          } else {
+            read
+          };
+          fields.push(conformed);
+          fi += 1;
+        }
+      }
+      let restInst = b.emit(
+        IrOp.struct_new,
+        new ValTypeRef(resSt) as ValType,
+        b.pushArgList(fields),
+        b.addRef(new IrRefType(resSt)),
+      );
+      explodedTuples[restInst] = fields;
+      return restInst;
+    }
     if (ref is OpenRefTupleGet) {
       if (vt == null && !resIsMulti) {
         return -1;
       }
       let tup = lookupVal(openBody.extra[av + 1], valMap);
       if (let (true, elems) = explodedTuples.get(tup)) {
-        if (ref.index >= 0 && ref.index < elems.length) {
-          let fv = elems[ref.index];
+        let eIdx = if (ref.index < 0) elems.length + ref.index else ref.index;
+        if (eIdx >= 0 && eIdx < elems.length) {
+          let fv = elems[eIdx];
           return if (vt != null) coerceToExpectedRef(b, cx, fv, vt) else fv;
         }
       }
@@ -2038,7 +2354,8 @@ function emitConcreteInst(
       if (st == null) {
         throw new ZirUnsupported('open-specialize: tuple get struct missing');
       }
-      let fieldName = i32ToString(ref.index);
+      let idx = if (ref.index < 0) st.fields.length + ref.index else ref.index;
+      let fieldName = i32ToString(idx);
       let fieldVt = cx.fieldValType(st, fieldName);
       let read = b.emit(IrOp.struct_get, fieldVt, tup, b.addRef(new IrRefField(st, fieldName)));
       return if (vt != null) coerceToExpectedRef(b, cx, read, vt) else read;
@@ -2084,6 +2401,147 @@ function emitConcreteInst(
       }
       return cx.heldRecord(dispatch, ordered);
     }
+    if (ref is OpenRefRecordSpread) {
+      let recT = subType(wasm, func, ref.recordType) as RecordType;
+      let dispatch = cx.recordDispatchOf(recT);
+      let lit = ref.lit;
+      let argc = openBody.extra[av];
+      let propVals = new Array<i32>(argc);
+      for (var i = 0; i < argc; i += 1) {
+        let ov = openBody.extra[av + 1 + i];
+        propVals.push(valMap.get(ov) ?? -1);
+      }
+      let args = new Array<i32>(dispatch.fields.length);
+      let i64Vt: ValType = new ValTypeI64();
+      let wordCount = presentWordCount(dispatch.optionalNames.length);
+      let maskConstWords = new Array<i64>(wordCount);
+      let presentWordSlots = new Array<i32>(wordCount);
+      for (var w = 0; w < wordCount; w += 1) {
+        maskConstWords.push(0 as i64);
+        presentWordSlots.push(-1);
+      }
+      let maskDynWords = new Array<i32>();
+      let maskDynVals = new Array<i32>();
+      for (let f in dispatch.fields) {
+        let key = f.name ?? '';
+        if (isPresentWordName(key)) {
+          for (var w = 0; w < wordCount; w += 1) {
+            if (presentWordName(w) == key) { presentWordSlots[w] = args.length; }
+          }
+          args.push(-1);
+          continue;
+        }
+        let optBit = dispatch.optionalBitOf(key);
+        var v = -1;
+        var definite = false;
+        let optionalProps = new Array<i32>();
+        let optionalDispatches = new Array<RecordDispatchInfo>();
+        var pi = lit.properties.length - 1;
+        while (pi >= 0 && !definite) {
+          let prop = lit.properties[pi];
+          if (prop is PropertyAssignment) {
+            if (prop.name.name == key) {
+              v = propVals[pi];
+              definite = true;
+            }
+          } else if (prop is SpreadElement) {
+            let spT = cx.substitutedNodeType(prop.argument);
+            if (spT != null) {
+              let sv = propVals[pi];
+              let nn = unwrapAliases(getNonNullableType(spT));
+              if (nn is RecordType && nn.properties.has(key)) {
+                let srcDispatch = cx.recordDispatchOf(nn);
+                if (srcDispatch.optionalBitOf(key) >= 0) {
+                  optionalProps.push(pi);
+                  optionalDispatches.push(srcDispatch);
+                } else {
+                  v = cx.recordDispatchRead(srcDispatch, key, sv);
+                  definite = true;
+                }
+              } else if (nn is ClassType) {
+                let ct = eraseTypeParameters(wasm, nn as Type) as ClassType;
+                if (ct.members.has(key) && !key.startsWith('#')) {
+                  let infoOpt = if (let (true, info) = wasm.classInfos.get(getClassKey(ct))) info else null;
+                  if (infoOpt != null) {
+                    let st = infoOpt.structType;
+                    if (st.fieldIndexByName(key) >= 0) {
+                      v = b.emit(
+                        IrOp.struct_get,
+                        cx.fieldValType(st, key),
+                        cx.coerceTo(sv, new ValTypeRef(st) as ValType),
+                        b.addRef(new IrRefField(st, key)),
+                      );
+                      definite = true;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          pi -= 1;
+        }
+        if (v >= 0) {
+          v = cx.conformToSlot(v, f.type, 'open record spread field');
+        }
+        var anyPresent = -1;
+        for (var oIdx = optionalProps.length - 1; oIdx >= 0; oIdx -= 1) {
+          let srcDispatch = optionalDispatches[oIdx];
+          let sv = propVals[optionalProps[oIdx]];
+          let srcBit = srcDispatch.optionalBitOf(key);
+          let srcMask = cx.recordDispatchRead(srcDispatch, presentWordName(srcBit >> 6), sv);
+          let bitVal = b.binary(
+            IrOp.i64_and,
+            i64Vt,
+            b.binary(IrOp.i64_shr_u, i64Vt, srcMask, b.constI64((srcBit & 63) as i64, i64Vt)),
+            b.constI64(1 as i64, i64Vt),
+          );
+          if (v < 0) {
+            v = cx.conformToSlot(cx.recordDispatchRead(srcDispatch, key, sv), f.type, 'open record spread field');
+          } else {
+            let presentB = b.newBlock();
+            let absentB = b.newBlock();
+            let merge = b.newBlock();
+            let chosen = b.blockParam(merge, f.type);
+            let cond = b.emit(IrOp.i32_wrap_i64, new ValTypeI32() as ValType, bitVal, -1);
+            b.brIf(cond, presentB, noValues(), absentB, noValues());
+            b.switchTo(presentB);
+            let read = cx.conformToSlot(cx.recordDispatchRead(srcDispatch, key, sv), f.type, 'open record spread field');
+            b.br(merge, oneValue(read));
+            b.switchTo(absentB);
+            b.br(merge, oneValue(v));
+            b.switchTo(merge);
+            v = chosen;
+          }
+          anyPresent = if (anyPresent < 0) bitVal else b.binary(IrOp.i64_or, i64Vt, anyPresent, bitVal);
+        }
+        if (v < 0) {
+          if (optBit < 0) {
+            throw new ZirUnsupported('open-specialize: record spread field missing: ' + key);
+          }
+          v = defaultValueFor(b, f.type);
+        }
+        if (optBit >= 0) {
+          if (definite) {
+            maskConstWords[optBit >> 6] = maskConstWords[optBit >> 6] | ((1 as i64) << ((optBit & 63) as i64));
+          } else if (anyPresent >= 0) {
+            maskDynWords.push(optBit >> 6);
+            maskDynVals.push(b.binary(IrOp.i64_shl, i64Vt, anyPresent, b.constI64((optBit & 63) as i64, i64Vt)));
+          }
+        }
+        args.push(v);
+      }
+      for (var w = 0; w < wordCount; w += 1) {
+        if (presentWordSlots[w] < 0) { continue; }
+        var mask = b.constI64(maskConstWords[w], i64Vt);
+        for (var d = 0; d < maskDynWords.length; d += 1) {
+          if (maskDynWords[d] == w) {
+            mask = b.binary(IrOp.i64_or, i64Vt, mask, maskDynVals[d]);
+          }
+        }
+        args[presentWordSlots[w]] = mask;
+      }
+      return cx.heldRecord(dispatch, args);
+    }
     if (ref is OpenRefRecordField) {
       if (vt == null && !resIsMulti) {
         return -1;
@@ -2094,6 +2552,65 @@ function emitConcreteInst(
       let recv = cx.conformToSlot(rawRecv, new ValTypeRef(dispatch.fatPtrType) as ValType, 'record receiver');
       let read = cx.recordDispatchRead(dispatch, ref.fieldName, recv);
       return if (vt != null) coerceToExpectedRef(b, cx, read, vt) else read;
+    }
+    if (ref is OpenRefRecordUnionField) {
+      if (vt == null && !resIsMulti) {
+        return -1;
+      }
+      let subU = unwrapAliasesOnly(subType(wasm, func, ref.unionType));
+      let rawRecv = lookupVal(openBody.extra[av + 1], valMap);
+      if (subU is RecordType) {
+        let dispatch = cx.recordDispatchOf(subU);
+        let recv = cx.conformToSlot(rawRecv, new ValTypeRef(dispatch.fatPtrType) as ValType, 'record receiver');
+        let read = cx.recordDispatchRead(dispatch, ref.fieldName, recv);
+        return if (vt != null) coerceToExpectedRef(b, cx, read, vt) else read;
+      }
+      if (!(subU is UnionType)) {
+        throw new ZirUnsupported('open-specialize: record union field non-union');
+      }
+      let resVt = vt as ValType;
+      let mergeB = b.newBlock();
+      let resultParam = b.blockParam(mergeB, resVt);
+      let i32vt = new ValTypeI32() as ValType;
+      for (let m in subU.types) {
+        let mr = unwrapAliasesOnly(m);
+        if (!(mr is RecordType)) { continue; }
+        let dispatch = cx.recordDispatchOf(mr);
+        let fatVt = new ValTypeRef(dispatch.fatPtrType) as ValType;
+        let isMember = b.emit(IrOp.ref_test, i32vt, rawRecv, b.internType(fatVt));
+        let hitB = b.newBlock();
+        let nextB = b.newBlock();
+        b.brIf(isMember, hitB, noValues(), nextB, noValues());
+        b.switchTo(hitB);
+        let castRecv = b.emit(IrOp.ref_cast, fatVt, rawRecv, b.internType(fatVt));
+        let field = coerceToExpectedRef(b, cx, cx.recordDispatchRead(dispatch, ref.fieldName, castRecv), resVt);
+        b.br(mergeB, oneValue(field));
+        b.switchTo(nextB);
+      }
+      b.unreachable();
+      b.switchTo(mergeB);
+      cx.reachable = true;
+      return resultParam;
+    }
+    if (ref is OpenRefArrayPatOp) {
+      let arrVal = lookupVal(openBody.extra[av + 1], valMap);
+      if (ref.kind == 0) {
+        return arrayLengthRead(cx, arrVal);
+      }
+      if (ref.kind == 1) {
+        let el = arrayElementRead(cx, arrVal, ref.index);
+        return if (vt != null) coerceToExpectedRef(b, cx, el, vt) else el;
+      }
+      if (ref.kind == 3) {
+        let oobFn = wasm.getStdlibFunc('core', '$indexOutOfBounds');
+        if (oobFn == null) {
+          throw new ZirUnsupported('open-specialize: $indexOutOfBounds not reached');
+        }
+        b.callFunc(b.addRef(new IrRefFunc(oobFn)), twoValues(arrVal, b.constI32(ref.index, new ValTypeI32())), null);
+        return -1;
+      }
+      let sl = arraySliceRead(cx, arrVal, ref.index);
+      return if (vt != null) coerceToExpectedRef(b, cx, sl, vt) else sl;
     }
     if (ref is OpenRefInlineTupleNew) {
       multiValMap[oi] = specializeInlineTupleNew(
@@ -2175,7 +2692,10 @@ function emitConcreteInst(
     }
     if (ref is OpenRefIterInit) {
       let src = lookupVal(openBody.extra[av + 1], valMap);
-      let srcT = subType(wasm, func, ref.sourceType);
+      var srcT = subType(wasm, func, ref.sourceType);
+      if (!(srcT is ClassType) && isStringLikeType(srcT) && wasm.stringClass != null) {
+        srcT = wasm.stringClass as Type;
+      }
       if (srcT is ClassType) {
         let ct = eraseTypeParameters(wasm, srcT) as ClassType;
         if (ref.isAwait) {
@@ -2660,6 +3180,63 @@ function emitConcreteInst(
     if (ref is OpenRefTemplateCheck) {
       return specializeTemplateCheck(openBody, av, ref, valMap, cx, wasm, func);
     }
+    if (ref is OpenRefHostTemplateCheck) {
+      if (func.checksHostArguments) {
+        let targetT = subType(wasm, func, ref.targetType);
+        let val = lookupVal(openBody.extra[av + 1], valMap);
+        lowerTemplatePatternCheck(cx, val, targetT, templateFailureMessage(targetT));
+      }
+      return -1;
+    }
+    if (ref is OpenRefDecoratorContext) {
+      var appOpt = cx.decoratorApplication;
+      if (appOpt == null) {
+        appOpt = func.declaringType;
+      }
+      if (appOpt == null || appOpt.decoratorFieldName == null) {
+        throw new ZirUnsupported('open-specialize: decorator context outside an application');
+      }
+      let app = appOpt;
+      let fieldName = app.decoratorFieldName as String;
+      let bt = baseType(subType(wasm, func, ref.recordType));
+      if (!(bt is RecordType)) {
+        throw new ZirUnsupported('open-specialize: decorator context type');
+      }
+      let rt = bt;
+      let dispatch = cx.recordDispatchOf(rt);
+      let appKey = getClassKey(app) as String;
+      let args = new Array<i32>(dispatch.fields.length);
+      for (let f in dispatch.fields) {
+        let key = f.name ?? '';
+        if (key == 'name') {
+          args.push(lowerStringLiteral(cx, new StringLiteral(fieldName, b.sourceNode?.loc ?? null)));
+        } else if (key == 'get' || key == 'set') {
+          let wrapperKey = `${appKey}::${key}`;
+          let wrapper = if (let (true, w) = wasm.decoratorContextWrappers.get(wrapperKey)) w else null;
+          if (wrapper == null) {
+            throw new ZirUnsupported(`open-specialize: decorator context ${key} wrapper missing`);
+          }
+          let fieldT = if (rt.properties.has(key)) rt.properties[key] else null;
+          if (fieldT == null || !(fieldT is FunctionType)) {
+            throw new ZirUnsupported('open-specialize: decorator context accessor type');
+          }
+          let closureStruct = getClosureStruct(wasm, fieldT);
+          let funcVal = b.emit(
+            IrOp.ref_func, closureStruct.fields[0].type, -1, b.addRef(new IrRefFunc(wrapper)),
+          );
+          let nullCtx = b.emit(IrOp.ref_null, new ValTypeStructRef() as ValType, -1, -1);
+          args.push(b.emit(
+            IrOp.struct_new,
+            new ValTypeRef(closureStruct) as ValType,
+            b.pushArgList(twoValues(funcVal, nullCtx)),
+            b.addRef(new IrRefType(closureStruct)),
+          ));
+        } else {
+          throw new ZirUnsupported('open-specialize: decorator context field');
+        }
+      }
+      return cx.heldRecord(dispatch, args);
+    }
     if (ref is OpenRefExactClassTest) {
       let selfVal = lookupVal(openBody.extra[av + 1], valMap);
       let otherVal = lookupVal(openBody.extra[av + 2], valMap);
@@ -2723,8 +3300,11 @@ function emitConcreteInst(
         var fieldName = ref.key;
         if (ref.key.startsWith('#')) {
           let mScope = func.privateScopeKey;
+          let sharedScope = func.declaringType?.decoratorSharedScopeKey;
           if (mScope != null && st.fieldIndexByName(`${mScope}::${ref.key}`) >= 0) {
             fieldName = `${mScope}::${ref.key}`;
+          } else if (sharedScope != null && st.fieldIndexByName(`${sharedScope}::${ref.key}`) >= 0) {
+            fieldName = `${sharedScope}::${ref.key}`;
           } else {
             fieldName = getClassPrivateFieldKey(cKey, ref.key);
           }
@@ -2987,6 +3567,7 @@ function emitConcreteInst(
       let (fieldMap, superArgs) = unpackCtorArgs(
         openBody, av, ct, ref.fieldNames, ref.superArgCount, valMap, multiValMap,
       );
+      fillMixinAndDecoratorCtorFields(fieldMap, ct, structType, true, b, cx, wasm, func);
       let list = buildCtorOwnFieldValues(b, cx, structType, fieldMap);
       let exp = func.explosion;
       let tail = if (exp != null && exp.core === func) exp.tail else null;
@@ -3026,10 +3607,12 @@ function emitConcreteInst(
       let (fieldMap, initSuperArgs) = unpackCtorArgs(
         openBody, av, ct, ref.fieldNames, ref.superArgCount, valMap, multiValMap,
       );
+      fillMixinAndDecoratorCtorFields(fieldMap, ct, structType, true, b, cx, wasm, func);
       let levelValues = growable<GrowableArray<i32>>([
         buildCtorOwnFieldValues(b, cx, structType, fieldMap),
       ]);
       let bodyFns = new Array<WasmFunction | null>();
+      let bodyAncs = new Array<ClassType>();
       let bodyArgs = new Array<GrowableArray<i32>>();
       var args = initSuperArgs;
       var anc = ct.superType;
@@ -3117,6 +3700,7 @@ function emitConcreteInst(
         let bodyFn = if (let (true, f) = wasm.classMethodMap.get(
             getClassMethodKey(ancKey, bodyMethName))) f else null;
         bodyFns.push(bodyFn);
+        bodyAncs.push(ancCt);
         bodyArgs.push(args);
         args = nextArgs;
         nextSuffix = '';
@@ -3148,7 +3732,7 @@ function emitConcreteInst(
       cx.exactValues.add(inst);
       emitImmutableInvariantsAtOpenCheckpoint(ct, inst, b, cx, wasm, func);
       var bi = bodyFns.length - 1;
-      while (bi >= 0) {
+      while (bi >= 0 && cx.reachable) {
         let bf = bodyFns[bi];
         if (bf != null) {
           let bSpec = bf.explosion;
@@ -3168,6 +3752,8 @@ function emitConcreteInst(
             }
             b.callFunc(b.addRef(new IrRefFunc(bf)), bArgs, null);
           }
+        } else {
+          emitMutableInvariantsViaOpen(bodyAncs[bi], inst, b, cx, wasm, func);
         }
         bi -= 1;
       }
@@ -3450,6 +4036,74 @@ function ctorOwnStart(structType: WasmStruct): i32 {
   return 1;
 }
 
+function specializeScalarBinOp(op: String, vt: ValType, unsigned: boolean): IrOp {
+  if (vt is ValTypeF64) {
+    return match (op) {
+      case '+': IrOp.f64_add
+      case '-': IrOp.f64_sub
+      case '*': IrOp.f64_mul
+      case '/': IrOp.f64_div
+      case '<': IrOp.f64_lt
+      case '<=': IrOp.f64_le
+      case '>': IrOp.f64_gt
+      case '>=': IrOp.f64_ge
+      case _: IrOp.nop
+    };
+  }
+  if (vt is ValTypeF32) {
+    return match (op) {
+      case '+': IrOp.f32_add
+      case '-': IrOp.f32_sub
+      case '*': IrOp.f32_mul
+      case '/': IrOp.f32_div
+      case '<': IrOp.f32_lt
+      case '<=': IrOp.f32_le
+      case '>': IrOp.f32_gt
+      case '>=': IrOp.f32_ge
+      case _: IrOp.nop
+    };
+  }
+  if (vt is ValTypeI64) {
+    return match (op) {
+      case '+': IrOp.i64_add
+      case '-': IrOp.i64_sub
+      case '*': IrOp.i64_mul
+      case '%': if (unsigned) IrOp.i64_rem_u else IrOp.i64_rem_s
+      case '&': IrOp.i64_and
+      case '|': IrOp.i64_or
+      case '^': IrOp.i64_xor
+      case '<<': IrOp.i64_shl
+      case '>>': if (unsigned) IrOp.i64_shr_u else IrOp.i64_shr_s
+      case '>>>': IrOp.i64_shr_u
+      case '<': if (unsigned) IrOp.i64_lt_u else IrOp.i64_lt_s
+      case '<=': if (unsigned) IrOp.i64_le_u else IrOp.i64_le_s
+      case '>': if (unsigned) IrOp.i64_gt_u else IrOp.i64_gt_s
+      case '>=': if (unsigned) IrOp.i64_ge_u else IrOp.i64_ge_s
+      case _: IrOp.nop
+    };
+  }
+  if (vt is ValTypeI32) {
+    return match (op) {
+      case '+': IrOp.i32_add
+      case '-': IrOp.i32_sub
+      case '*': IrOp.i32_mul
+      case '%': if (unsigned) IrOp.i32_rem_u else IrOp.i32_rem_s
+      case '&': IrOp.i32_and
+      case '|': IrOp.i32_or
+      case '^': IrOp.i32_xor
+      case '<<': IrOp.i32_shl
+      case '>>': if (unsigned) IrOp.i32_shr_u else IrOp.i32_shr_s
+      case '>>>': IrOp.i32_shr_u
+      case '<': if (unsigned) IrOp.i32_lt_u else IrOp.i32_lt_s
+      case '<=': if (unsigned) IrOp.i32_le_u else IrOp.i32_le_s
+      case '>': if (unsigned) IrOp.i32_gt_u else IrOp.i32_gt_s
+      case '>=': if (unsigned) IrOp.i32_ge_u else IrOp.i32_ge_s
+      case _: IrOp.nop
+    };
+  }
+  return IrOp.nop;
+}
+
 function defaultValueFor(b: IrBuilder, vt: ValType): i32 {
   return match (vt) {
     case ValTypeI32: b.constI32(0, vt)
@@ -3480,14 +4134,19 @@ function unpackCtorArgs(
     throw new ZirUnsupported('open-specialize: constructor arg count mismatch');
   }
   let cKey = getClassKey(ct);
+  let decorated = ct.decoratedFields;
   let fieldMap = new HashMap<String, i32>();
   for (var i = 0; i < nFields; i += 1) {
     let rawName = fieldNames[i];
-    let lookupName = if (rawName.startsWith('#')) {
-      getClassPrivateFieldKey(cKey, rawName)
-    } else {
-      rawName
-    };
+    var lookupName = rawName;
+    if (decorated != null) {
+      if (let (true, df) = decorated.get(rawName)) {
+        lookupName = df.storageKey;
+      }
+    }
+    if (lookupName.startsWith('#')) {
+      lookupName = getClassPrivateFieldKey(cKey, lookupName);
+    }
     let ov = openBody.extra[av + 1 + i];
     if (let (true, cv) = valMap.get(ov)) {
       fieldMap[lookupName] = cv;
@@ -3605,6 +4264,131 @@ function unwrapEnumBase(t: Type) {
   return baseType(u);
 }
 
+function specializeIsValue(
+  val: i32,
+  srcT: Type,
+  tgtT: Type,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): i32 {
+  let i32vt = new ValTypeI32() as ValType;
+  let srcBase = unwrapAliasesOnly(srcT);
+  let tgtBase = unwrapAliasesOnly(tgtT);
+  if (srcBase is RecordType && srcBase.isExistential && tgtBase is RecordType && !tgtBase.isExistential) {
+    return existentialIs(cx, val, cx.recordDispatchOf(srcBase), cx.recordDispatchOf(tgtBase));
+  }
+  checkTupleTagForTypes(cx, srcBase, tgtBase, val);
+  let valVt = cx.valueTypeOf(val);
+  if (tgtBase is NullType) {
+    return if (isRefValType(valVt)) b.emit(IrOp.ref_is_null, i32vt, val, -1) else b.constI32(0, i32vt);
+  }
+  if (!isRefValType(valVt)) {
+    let same = getTypeKeyForSpecialization(unwrapEnumBase(srcBase)) ==
+        getTypeKeyForSpecialization(unwrapEnumBase(tgtBase)) ||
+        tgtBase is AnyRefType ||
+        tgtBase is EqRefType;
+    return b.constI32(if (same) 1 else 0, i32vt);
+  }
+  let tgtInner = if (tgtBase is UnionType) (soleNonNullMember(tgtBase) ?? tgtBase) else tgtBase;
+  if (tgtInner is InterfaceType) {
+    let iface = eraseTypeParameters(wasm, tgtInner) as InterfaceType;
+    return b.emit(
+      IrOp.open_type_test, i32vt, val, b.addRef(new IrRefOpenTypeTest(iface, false, false)),
+    );
+  }
+  if (tgtInner is TupleType && tgtInner.elementTypes.length > 0 && isTupleTag(tgtInner.elementTypes[0])) {
+    return tupleTagTest(cx, val, tgtInner);
+  }
+  if (tgtInner is TupleType) {
+    let srcTup = if (srcBase is TupleType) srcBase else null;
+    let elementwise = specializeTupleIsTest(val, srcTup, tgtInner, b, cx, wasm, func);
+    if (elementwise >= 0) {
+      return elementwise;
+    }
+  }
+  let tgtVt = typeToValTypeWithSub(wasm, tgtInner, func);
+  let targetWasm = refTargetOf(tgtVt);
+  if (targetWasm == null) {
+    return b.constI32(0, i32vt);
+  }
+  let subject = if (targetWasm is WasmStruct && cx.looksForPair(srcBase, tgtBase, true)) {
+    cx.instanceForClass(val, targetWasm)
+  } else {
+    cx.unwrapFatPointer(srcBase, val)
+  };
+  let targetCt = if (targetWasm is WasmStruct) targetWasm.classType else null;
+  let tested = if (cx.atStandIns && targetCt != null &&
+      (cx.standInHeldBy(subject) != null || mentionsClassIn(targetCt as Type, wasm.standIns))) {
+    targetCt
+  } else {
+    null
+  };
+  let first = if (tested != null) cx.typeTestSiteStart() else -1;
+  let ans = b.emit(IrOp.ref_test, i32vt, subject, b.internType(new ValTypeRef(targetWasm) as ValType));
+  if (tested != null) {
+    cx.noteTypeTestSite(first, tested, false, false, subject, ans);
+  }
+  return ans;
+}
+
+function specializeTupleIsTest(
+  value: i32,
+  source: TupleType | null,
+  target: TupleType,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): i32 {
+  let to = asWasmStruct(typeToValTypeWithSub(wasm, target, func));
+  if (to == null) {
+    return -1;
+  }
+  if (source != null) {
+    let from = asWasmStruct(typeToValTypeWithSub(wasm, source, func));
+    if (from != null && from !== to) {
+      if (source.elementTypes.length != target.elementTypes.length) {
+        return -1;
+      }
+      let i32vt = new ValTypeI32() as ValType;
+      var all = b.constI32(1, i32vt);
+      for (var i = 0; i < source.elementTypes.length; i += 1) {
+        let name = i32ToString(i);
+        let idx = from.fieldIndexByName(name);
+        if (idx < 0) { continue; }
+        let element = b.emit(IrOp.struct_get, from.fields[idx].type, value, b.addRef(new IrRefField(from, name)));
+        let test = specializeIsValue(element, source.elementTypes[i], target.elementTypes[i], b, cx, wasm, func);
+        all = b.binary(IrOp.i32_and, i32vt, all, test);
+      }
+      return all;
+    }
+  }
+  if (!cx.tupleNarrows(to, target)) {
+    return -1;
+  }
+  let toVt = new ValTypeRef(to) as ValType;
+  let have = cx.valueTypeOf(value);
+  if (have is ValTypeRef && isValSubtype(have, toVt)) {
+    return cx.tupleElementChecks(value, to, target, false);
+  }
+  let i32vt = new ValTypeI32() as ValType;
+  let join = b.newBlock();
+  let result = b.blockParam(join, i32vt);
+  let test = b.emit(IrOp.ref_test, i32vt, value, b.internType(toVt));
+  let hit = b.newBlock();
+  let miss = b.newBlock();
+  b.brIf(test, hit, noValues(), miss, noValues());
+  b.switchTo(hit);
+  let cast = b.emit(IrOp.ref_cast, toVt, value, b.internType(toVt));
+  b.br(join, oneValue(cx.tupleElementChecks(cast, to, target, false)));
+  b.switchTo(miss);
+  b.br(join, oneValue(b.constI32(0, i32vt)));
+  b.switchTo(join);
+  return result;
+}
+
 function specializeGenericIs(
   openBody: OpenBody,
   av: i32,
@@ -3628,47 +4412,7 @@ function specializeGenericIs(
   if (lanes.length == 0) {
     return b.constI32(if (baseType(tgtT) is VoidType) 1 else 0, i32vt);
   }
-  let val = lanes[0];
-  checkTupleTagForTypes(cx, srcT, tgtT, val);
-  let valVt = cx.valueTypeOf(val);
-  if (tgtT is NullType) {
-    return if (isRefValType(valVt)) b.emit(IrOp.ref_is_null, i32vt, val, -1) else b.constI32(0, i32vt);
-  }
-  if (!isRefValType(valVt)) {
-    let same = getTypeKeyForSpecialization(unwrapEnumBase(srcT)) ==
-        getTypeKeyForSpecialization(unwrapEnumBase(tgtT));
-    return b.constI32(if (same) 1 else 0, i32vt);
-  }
-  let tgtInner = if (tgtT is UnionType) (soleNonNullMember(tgtT) ?? tgtT) else tgtT;
-  if (tgtInner is InterfaceType) {
-    let iface = eraseTypeParameters(wasm, tgtInner) as InterfaceType;
-    return b.emit(
-      IrOp.open_type_test, i32vt, val, b.addRef(new IrRefOpenTypeTest(iface, false, false)),
-    );
-  }
-  let tgtVt = typeToValTypeWithSub(wasm, tgtInner, func);
-  let targetWasm = refTargetOf(tgtVt);
-  if (targetWasm == null) {
-    return b.constI32(0, i32vt);
-  }
-  let subject = if (targetWasm is WasmStruct && cx.looksForPair(srcT, tgtT, true)) {
-    cx.instanceForClass(val, targetWasm)
-  } else {
-    cx.unwrapFatPointer(srcT, val)
-  };
-  let targetCt = if (targetWasm is WasmStruct) targetWasm.classType else null;
-  let tested = if (cx.atStandIns && targetCt != null &&
-      (cx.standInHeldBy(subject) != null || mentionsClassIn(targetCt as Type, wasm.standIns))) {
-    targetCt
-  } else {
-    null
-  };
-  let first = if (tested != null) cx.typeTestSiteStart() else -1;
-  let ans = b.emit(IrOp.ref_test, i32vt, subject, b.internType(new ValTypeRef(targetWasm) as ValType));
-  if (tested != null) {
-    cx.noteTypeTestSite(first, tested, false, false, subject, ans);
-  }
-  return ans;
+  return specializeIsValue(lanes[0], srcT, tgtT, b, cx, wasm, func);
 }
 
 function specializeGenericAs(
@@ -3911,8 +4655,11 @@ function emitOpenOp(
   }
   if (op == IrOp.open_member_get && ref is OpenRefMember) {
     let recv = lookupVal(av, valMap);
-    let ct = cx.standInHeldBy(recv) ??
+    var ct = cx.standInHeldBy(recv) ??
         (if (ref.classType != null) subClass(wasm, func, ref.classType) else (wasm.stringClass as ClassType));
+    if (ct.isMixinIntermediate && func.classType != null) {
+      ct = func.classType as ClassType;
+    }
     if (ct.isExtension) {
       let slotName = 'get#' + ref.key;
       let getter = resolveClassMethodIn(wasm, ct, slotName);
@@ -3935,6 +4682,7 @@ function emitOpenOp(
     }
     let mScope = func.privateScopeKey;
     if (mScope != null && ref.key.startsWith('#')) {
+      let sharedScope = func.declaringType?.decoratorSharedScopeKey;
       let scopedField = `${mScope}::${ref.key}`;
       let cInfo = if (let (true, ci) = wasm.classInfos.get(getClassKey(ct))) ci else null;
       if (cInfo != null && cInfo.structType.fieldIndexByName(scopedField) >= 0) {
@@ -3942,7 +4690,18 @@ function emitOpenOp(
         let read = b.emit(IrOp.struct_get, cx.fieldValType(st, scopedField), recv, b.addRef(new IrRefField(st, scopedField)));
         return if (vt != null) coerceToExpectedRef(b, cx, read, vt) else read;
       }
-      let getter = resolveScopedClassMethod(wasm, ct, `${mScope}::get#${ref.key}`);
+      if (cInfo != null && sharedScope != null) {
+        let sharedField = `${sharedScope}::${ref.key}`;
+        if (cInfo.structType.fieldIndexByName(sharedField) >= 0) {
+          let st = cInfo.structType;
+          let read = b.emit(IrOp.struct_get, cx.fieldValType(st, sharedField), recv, b.addRef(new IrRefField(st, sharedField)));
+          return if (vt != null) coerceToExpectedRef(b, cx, read, vt) else read;
+        }
+      }
+      var getter = resolveScopedClassMethod(wasm, ct, `${mScope}::get#${ref.key}`);
+      if (getter == null && sharedScope != null) {
+        getter = resolveScopedClassMethod(wasm, ct, `${sharedScope}::get#${ref.key}`);
+      }
       if (getter != null) {
         let r = cx.conformToSlot(recv, getter.signature.params[0], 'open mixin getter recv');
         let fref = b.addRef(new IrRefFunc(getter));
@@ -3999,8 +4758,11 @@ function emitOpenOp(
   }
   if (op == IrOp.open_member_set && ref is OpenRefMember) {
     let recv = lookupVal(openBody.extra[av], valMap);
-    let ct = cx.standInHeldBy(recv) ??
+    var ct = cx.standInHeldBy(recv) ??
         (if (ref.classType != null) subClass(wasm, func, ref.classType) else (wasm.stringClass as ClassType));
+    if (ct.isMixinIntermediate && func.classType != null) {
+      ct = func.classType as ClassType;
+    }
     let valOv = openBody.extra[av + 1];
     if (ct.isExtension) {
       let slotName = 'set#' + ref.key;
@@ -4018,6 +4780,7 @@ function emitOpenOp(
     }
     let mScope = func.privateScopeKey;
     if (mScope != null && ref.key.startsWith('#')) {
+      let sharedScope = func.declaringType?.decoratorSharedScopeKey;
       let scopedField = `${mScope}::${ref.key}`;
       let cInfo = if (let (true, ci) = wasm.classInfos.get(getClassKey(ct))) ci else null;
       if (cInfo != null && cInfo.structType.fieldIndexByName(scopedField) >= 0) {
@@ -4027,7 +4790,20 @@ function emitOpenOp(
         b.emitVoid(IrOp.struct_set, b.pushExtra(growable<i32>([recv, cv])), b.addRef(new IrRefField(st, scopedField)));
         return -1;
       }
-      let setter = resolveScopedClassMethod(wasm, ct, `${mScope}::set#${ref.key}`);
+      if (cInfo != null && sharedScope != null) {
+        let sharedField = `${sharedScope}::${ref.key}`;
+        if (cInfo.structType.fieldIndexByName(sharedField) >= 0) {
+          let st = cInfo.structType;
+          if (!valMap.has(valOv)) { return -1; }
+          let cv = cx.conformToSlot(valMap[valOv], cx.fieldValType(st, sharedField), 'open decorator shared field write');
+          b.emitVoid(IrOp.struct_set, b.pushExtra(growable<i32>([recv, cv])), b.addRef(new IrRefField(st, sharedField)));
+          return -1;
+        }
+      }
+      var setter = resolveScopedClassMethod(wasm, ct, `${mScope}::set#${ref.key}`);
+      if (setter == null && sharedScope != null) {
+        setter = resolveScopedClassMethod(wasm, ct, `${sharedScope}::set#${ref.key}`);
+      }
       if (setter != null) {
         let args = growable<i32>([cx.conformToSlot(recv, setter.signature.params[0], 'open mixin setter recv')]);
         let lanes = lookupOpenLanes(valOv, valMap, multiValMap);
@@ -4085,23 +4861,30 @@ function emitOpenOp(
     } else {
       null
     };
-    let ct = recvStandIn ??
+    var ct = recvStandIn ??
         (if (ref.classType != null) subClass(wasm, func, ref.classType) else (wasm.stringClass as ClassType));
+    if (ct.isMixinIntermediate && func.classType != null) {
+      ct = func.classType as ClassType;
+    }
     let slotName = if (ref.typeArgs != null && ref.typeArgs.length > 0) {
       getSpecializedName(ref.key, subTypeArgs(wasm, func, ref.typeArgs))
     } else {
       ref.slotName
     };
     let mScope = func.privateScopeKey;
+    let sharedScope = func.declaringType?.decoratorSharedScopeKey;
     let isExactRecv = openBody.extra[av] > 0 &&
         cx.exactValues.has(lookupVal(openBody.extra[av + 1], valMap));
-    let directMethod = if (ct.isExtension || isExactRecv) {
+    var directMethod = if (ct.isExtension || isExactRecv) {
       resolveClassMethodIn(wasm, ct, slotName)
     } else if (mScope != null && ref.key.startsWith('#')) {
       resolveScopedClassMethod(wasm, ct, `${mScope}::${slotName}`)
     } else {
       null
     };
+    if (directMethod == null && mScope != null && sharedScope != null && ref.key.startsWith('#')) {
+      directMethod = resolveScopedClassMethod(wasm, ct, `${sharedScope}::${slotName}`);
+    }
     if (directMethod != null) {
       if (directMethod.intrinsic != null) {
         throw new ZirUnsupported(`open-specialize: intrinsic method '${ct.name}.${slotName}'`);
@@ -4410,7 +5193,7 @@ function resolveScopedClassMethod(
  * first, declaration order within each class) inline at the constructor
  * allocation checkpoint via pure Open ZIR.
  */
-function emitImmutableInvariantsAtOpenCheckpoint(
+export function emitImmutableInvariantsAtOpenCheckpoint(
   ct: ClassType,
   inst: i32,
   b: IrBuilder,
@@ -4446,6 +5229,216 @@ function emitImmutableInvariantsAtOpenCheckpoint(
   func.declaringType = savedDeclaring;
   func.model = savedModel;
   func.codegenSubstCache = savedCache;
+}
+
+/**
+ * Emits all mutable class invariants declared on `ct` inline at a constructor
+ * exit checkpoint via pure Open ZIR.
+ */
+export function emitMutableInvariantsViaOpen(
+  ct: ClassType,
+  inst: i32,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): void {
+  let invs = ownMutableInvariants(ct);
+  if (invs.length == 0) { return; }
+  let savedClass = func.classType;
+  let savedDeclaring = func.declaringType;
+  let savedModel = func.model;
+  let savedCache = func.codegenSubstCache;
+  let prog = wasm.program;
+  for (let info in invs) {
+    if (!cx.reachable) { break; }
+    if (!wasm.runsContractClause(info.clause)) { continue; }
+    let invUnit = if (prog != null) prog.unitFor(info.modelPath) else null;
+    let invModel = invUnit?.model ?? savedModel;
+    let invOpen = lowerInvariantClauseToOpenIr(
+      info.clause, ct.canonical(), invModel, b.body.sources != null,
+    );
+    if (invOpen == null) {
+      throw new ZirUnsupported('open-specialize: mutable invariant lowering failed');
+    }
+    func.classType = ct;
+    func.declaringType = ct;
+    func.model = invModel;
+    func.codegenSubstCache = null;
+    inlineVoidOpenBody(invOpen, inst, b, cx, wasm, func);
+  }
+  func.classType = savedClass;
+  func.declaringType = savedDeclaring;
+  func.model = savedModel;
+  func.codegenSubstCache = savedCache;
+}
+
+function decoratorIntermediateOf(ct: ClassType, scope: String): ClassType | null {
+  var chain = ct.superType;
+  while (chain != null && chain.isMixinIntermediate) {
+    let sc = chain;
+    if (sc.decoratorSubjectName != null && sc.privateScopeKey != null &&
+        (sc.privateScopeKey as String) == scope) {
+      return sc;
+    }
+    chain = sc.superType;
+  }
+  return null;
+}
+
+function modelContainingNode(prog: Program | null, fallback: SemanticModel, node: Node) {
+  if (fallback.getNodeType(node) != null) {
+    return fallback;
+  }
+  if (prog != null) {
+    for (let u in prog.units) {
+      if (u.model.getNodeType(node) != null) {
+        return u.model;
+      }
+    }
+  }
+  return fallback;
+}
+
+/**
+ * Evaluates mixin and field-decorator default initializers for `ct` into
+ * `fieldMap` via Open ZIR (`lowerExprToOpenIr` + `specializeOpenBodyInto`).
+ * Existing entries in `fieldMap` (from own defaults or constructor initializer
+ * lists) are preserved.
+ */
+export function fillMixinAndDecoratorCtorFields(
+  fieldMap: HashMap<String, i32>,
+  ct: ClassType,
+  structType: WasmStruct,
+  mapSetterNames: boolean,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): void {
+  let cdOpt = func.classDecl;
+  if (!(cdOpt is ClassDeclaration)) { return; }
+  let cd = cdOpt;
+  let prog = wasm.program;
+  if (prog == null) { return; }
+
+  let evalField = (
+    rawName: String,
+    valueExpr: Expression,
+    mixinScope: String,
+    exprModel: SemanticModel,
+    declCt: ClassType | null,
+  ) => {
+    var actualName = rawName;
+    if (mapSetterNames && ct.fieldSetterNames != null) {
+      let mapping = ct.fieldSetterNames as HashMap<String, String>;
+      if (let (true, mapped) = mapping.get(rawName)) {
+        actualName = mapped;
+      }
+    }
+    let lookupName = if (actualName.startsWith('#')) {
+      if (mixinScope != '') {
+        `${mixinScope}::${actualName}`
+      } else {
+        getClassPrivateFieldKey(getClassKey(ct), actualName)
+      }
+    } else {
+      actualName
+    };
+    if (fieldMap.has(lookupName)) {
+      return;
+    }
+    let idx = structType.fieldIndexByName(lookupName);
+    let fieldVt: ValType | null = if (idx >= 0) cx.fieldValType(structType, lookupName) else null;
+    if (idx < 0) {
+      let rawT = exprModel.getNodeType(valueExpr as Node);
+      if (rawT == null) { return; }
+      let subT = subType(wasm, func, rawT);
+      if (!(subT is VoidType || subT is NeverType)) {
+        return;
+      }
+    }
+    let openExpr = lowerExprToOpenIr(
+      valueExpr, null, exprModel, `${ct.name}.${rawName}.$init`, ct.canonical(), declCt, b.body.sources != null,
+    );
+    let savedModel = func.model;
+    let savedScope = func.privateScopeKey;
+    let savedScopeResolved = func.privateScopeResolved;
+    let savedCache = func.codegenSubstCache;
+    func.model = exprModel;
+    if (mixinScope != '') {
+      func.privateScopeKey = mixinScope;
+      func.privateScopeResolved = true;
+    }
+    func.codegenSubstCache = null;
+    let v = specializeOpenBodyInto(openExpr, noValues(), fieldVt, b, cx, wasm, func);
+    func.model = savedModel;
+    func.privateScopeKey = savedScope;
+    func.privateScopeResolved = savedScopeResolved;
+    func.codegenSubstCache = savedCache;
+    if (idx >= 0 && v >= 0 && cx.reachable) {
+      fieldMap[lookupName] = cx.conformToSlot(v, fieldVt as ValType, 'open ctor mixin/decorator field');
+    }
+  };
+
+  if (cd.mixins != null && (cd.mixins as GrowableArray<TypeAnnotation>).length > 0) {
+    let mixinFields = new Array<FieldDefinition>();
+    let mixinFieldScopes = new Array<String>();
+    let seenMixins = new Map<MixinKey, boolean>();
+    collectMixinFields(prog, func.model, cd.mixins, mixinFields, mixinFieldScopes, seenMixins);
+    for (var i = 0; i < mixinFields.length; i += 1) {
+      let fd = mixinFields[i];
+      if (fd.value != null && !fd.isStatic && fd.name is Identifier) {
+        let valExpr = fd.value as Expression;
+        let mModel = modelContainingNode(prog, func.model, valExpr as Node);
+        evalField((fd.name as Identifier).name, valExpr, mixinFieldScopes[i], mModel, null);
+      }
+    }
+  }
+
+  let decorated = ct.decoratedFields;
+  if (decorated == null) { return; }
+  for (let member in cd.body) {
+    if (!(member is FieldDefinition) || member.isStatic) { continue; }
+    if (!(member.name is Identifier)) { continue; }
+    let fieldName = (member.name as Identifier).name;
+    if (!decorated.has(fieldName)) { continue; }
+    let df = decorated[fieldName];
+    let decl = findMixinDeclaration(prog, df.decorator);
+    if (decl == null) {
+      throw new ZirUnsupported('open-specialize: decorator declaration not found');
+    }
+    let source = df.decorator.genericSource ?? df.decorator;
+    let storageName = '#' + (source.decoratorSubjectName as String);
+    let sharedScope = source.privateScopeKey ?? (source.name + '_This');
+    let decModel = prog.unitFor(df.decorator.sourcePath)?.model ??
+        modelContainingNode(prog, func.model, decl as Node);
+    for (let fd in decl.body) {
+      if (!(fd is FieldDefinition) || fd.isStatic || fd.value == null) { continue; }
+      if (!(fd.name is Identifier)) {
+        throw new ZirUnsupported('open-specialize: decorator field name shape');
+      }
+      let name = (fd.name as Identifier).name;
+      if (name == storageName && member.value != null) { continue; }
+      let app = decoratorIntermediateOf(ct, df.scope);
+      let savedApp = cx.decoratorApplication;
+      let savedSubst = func.substitutionApplication;
+      let savedCache = func.codegenSubstCache;
+      cx.decoratorApplication = app;
+      func.substitutionApplication = app;
+      func.codegenSubstCache = null;
+      if (fd.isShared) {
+        if (!fieldMap.has(`${sharedScope}::${name}`)) {
+          evalField(name, fd.value as Expression, sharedScope, decModel, app?.canonical() ?? null);
+        }
+      } else {
+        evalField(name, fd.value as Expression, df.scope, decModel, app?.canonical() ?? null);
+      }
+      cx.decoratorApplication = savedApp;
+      func.substitutionApplication = savedSubst;
+      func.codegenSubstCache = savedCache;
+    }
+  }
 }
 
 /**
@@ -4528,6 +5521,24 @@ function inlineVoidOpenBody(
   wasm: WasmModule,
   func: WasmFunction,
 ): void {
+  specializeOpenBodyInto(openBody, oneValue(thisArg), null, b, cx, wasm, func);
+}
+
+/**
+ * Specializes an `OpenBody` inline into `(b, cx)` at the current block, binding
+ * `entryArgs` to entry block 0's parameters and branching every `ret` to a
+ * fresh `doneB` exit block. When `resultVt` is non-null, returns `doneB`'s
+ * result parameter (or `-1` if no exit is reachable).
+ */
+export function specializeOpenBodyInto(
+  openBody: OpenBody,
+  entryArgs: GrowableArray<i32>,
+  resultVt: ValType | null,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): i32 {
   let mappedTypes = new Array<ValType | null>(openBody.typeTable.length);
   let mappedLanes = new Array<GrowableArray<ValType> | null>(openBody.typeTable.length);
   for (let ot in openBody.typeTable) {
@@ -4544,8 +5555,35 @@ function inlineVoidOpenBody(
   }
   let skipBlock = new HashMap<i32, i32>();
   let inactiveFailBlocks = new HashMap<i32, boolean>();
-  let rpo = computeRpo(openBody, skipBlock, wasm.cancellationTag != null, wasm.exceptionTag != null, wasm, func);
-  let fusedBlocks = computeFusedBlocks(openBody, rpo, skipBlock, wasm.cancellationTag != null, wasm.exceptionTag != null, wasm, func);
+  let openSources = openBody.sources;
+  if (openSources != null) {
+    for (let rec in openSources.clauses) {
+      let isInactive = if (rec.isRuntimeOnly) {
+        rec.clause.mode == ContractMode.Spec ||
+            (rec.clause.mode == ContractMode.Debug && !wasm.debugContracts)
+      } else if (!wasm.lowersEveryClause) {
+        let isProvedCast = rec.subject is AsExpression &&
+            wasm.isRefinementCastProved(rec.subject as AsExpression, rec.clause);
+        (rec.isFact && !rec.isHostCheck) ||
+            !wasm.runsContractClause(rec.clause) ||
+            isProvedCast
+      } else {
+        false
+      };
+      if (isInactive) {
+        if (rec.entryBlock >= 0 && rec.entryPos == 0) {
+          skipBlock[rec.entryBlock] = rec.passes;
+        }
+        let succs = openBody.successors(rec.check);
+        if (succs.length >= 2) {
+          inactiveFailBlocks[succs[1].target] = true;
+        }
+      }
+    }
+  }
+  let hasExceptionMachinery = wasm.exceptionTag != null && wasm.exceptionPayload != null;
+  let rpo = computeRpo(openBody, skipBlock, wasm.cancellationTag != null, hasExceptionMachinery, wasm, func);
+  let fusedBlocks = computeFusedBlocks(openBody, rpo, skipBlock, wasm.cancellationTag != null, hasExceptionMachinery, wasm, func);
   let blockMap = new HashMap<i32, i32>();
   let valMap = new HashMap<i32, i32>();
   let multiValMap = new HashMap<i32, GrowableArray<i32>>();
@@ -4553,6 +5591,7 @@ function inlineVoidOpenBody(
   let explodedTuples = new HashMap<i32, GrowableArray<i32>>();
 
   let doneB = b.newBlock();
+  let doneParam = if (resultVt != null) b.blockParam(doneB, resultVt) else -1;
   let startB = b.newBlock();
   b.br(startB, noValues());
 
@@ -4563,9 +5602,13 @@ function inlineVoidOpenBody(
     let cbi = if (obi == 0) startB else b.newBlock();
     blockMap[obi] = cbi;
     let ob = openBody.blocks[obi];
+    var ei = 0;
     for (let opId in ob.params) {
       if (obi == 0) {
-        valMap[opId] = thisArg;
+        if (ei < entryArgs.length) {
+          valMap[opId] = entryArgs[ei];
+        }
+        ei += 1;
         continue;
       }
       let tid = openBody.typeId[opId];
@@ -4604,7 +5647,6 @@ function inlineVoidOpenBody(
     }
   }
 
-  let openSources = openBody.sources;
   let irSources = b.body.sources;
   let instFirst = new HashMap<i32, i32>();
   let instLast = new HashMap<i32, i32>();
@@ -4639,7 +5681,17 @@ function inlineVoidOpenBody(
       instFirst[oi] = b.body.instCount();
       let op = openBody.op(oi);
       if (op == IrOp.ret) {
-        b.br(doneB, noValues());
+        if (resultVt != null) {
+          let av = openBody.a[oi];
+          var rawVal = if (av >= 0) lookupVal(av, valMap) else defaultValueFor(b, resultVt);
+          if (cx.valueTypeOf(rawVal) is ValTypeNullRef && isRefValType(resultVt)) {
+            rawVal = b.emit(IrOp.ref_null, resultVt, -1, -1);
+          }
+          let conformed = cx.conformToSlot(rawVal, resultVt, 'open inline ret');
+          b.br(doneB, oneValue(conformed));
+        } else {
+          b.br(doneB, noValues());
+        }
         anyExit = true;
         cx.reachable = false;
         break;
@@ -4683,7 +5735,9 @@ function inlineVoidOpenBody(
   cx.reachable = anyExit;
   if (!anyExit) {
     b.unreachable();
+    return -1;
   }
+  return doneParam;
 }
 
 /**
@@ -5275,6 +6329,32 @@ function describeStandInDependence(cx: LoweringContext, expr: Expression, reason
     return `calls the intrinsic \`${reason.sliceBytes(10, reason.length)}\` at a type parameter`;
   }
   return `uses a ${reason}`;
+}
+
+/**
+ * Evaluates a refinement type's `where` clauses against `selfVal` via Open ZIR,
+ * returning an `i32` boolean without requiring a legacy `FunctionLowerer` host.
+ */
+export function evalRefinementTestViaOpen(
+  cx: LoweringContext,
+  clauses: GrowableArray<ContractClause>,
+  selfVal: i32,
+  valueType: Type,
+): i32 {
+  if (clauses.length == 0) {
+    return cx.b.constI32(1, new ValTypeI32());
+  }
+  let openBody = lowerRefinementClausesToOpenIr(clauses, valueType, cx.func.model, '<refinement-test>');
+  let res = specializeOpenBodyInto(
+    openBody,
+    oneValue(selfVal),
+    new ValTypeI32() as ValType,
+    cx.b,
+    cx,
+    cx.wasm,
+    cx.func,
+  );
+  return if (res >= 0) res else cx.b.constI32(1, new ValTypeI32());
 }
 
 function checkStandInLiteralPattern(pat: Node, standIn: ClassType): void {

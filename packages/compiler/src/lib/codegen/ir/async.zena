@@ -70,7 +70,7 @@ import { runConcretize } from './concretize.zena';
 import { stripClauses } from './strip-clauses.zena';
 import { IrBuilder, valTypesStrictlyEqual } from './builder.zena';
 import { IrCfg } from './cfg.zena';
-import { FunctionLowerer } from './lowering.zena';
+import { ZirUnsupported } from './lowering-context.zena';
 import { OpenPresplitContext, tryOpenLowerPresplit } from './open-specialize.zena';
 import {
   truncate, replaceContents, internVt, addRawRef, rawInst, placeInst,
@@ -588,29 +588,16 @@ function prepareOne(
   // Presplit lowering: the body as an ordinary CFG with await_
   // terminators. A bail inside an async body is a hard error
   // (ZirUnsupported propagates; there is no fallback backend).
-  var presplitOpt: IrBody | null = null;
-  var openPs: OpenPresplitContext | null = null;
-  if (wasm.useOpenLower) {
-    let ps = new OpenPresplitContext(false, null, null, true, valueVt);
-    presplitOpt = tryOpenLowerPresplit(wasm, func, ps);
-    if (presplitOpt != null) {
-      openPs = ps;
-    }
+  let openPs = new OpenPresplitContext(false, null, null, true, valueVt);
+  let presplitOpt = tryOpenLowerPresplit(wasm, func, openPs);
+  if (presplitOpt == null) {
+    throw new ZirUnsupported(`async lowering: open-lower failed for ${name}`);
   }
-  var fallbackFl: FunctionLowerer | null = null;
-  let presplit = if (presplitOpt != null) {
-    presplitOpt
-  } else {
-    let fl = new FunctionLowerer(wasm, func);
-    fl.presplitAsync = true;
-    fl.presplitAsyncValueVt = valueVt;
-    fallbackFl = fl;
-    fl.lower()
-  };
-  let subscribeOf = openPs?.awaitSubscribeTargets ?? (fallbackFl as FunctionLowerer).awaitSubscribeTargets;
-  let subscribeCalleeOf = openPs?.awaitSubscribeCallees ?? (fallbackFl as FunctionLowerer).awaitSubscribeCallees;
-  let hopTerms = openPs?.awaitHopTerms ?? (fallbackFl as FunctionLowerer).awaitHopTerms;
-  let shieldedAwaits = openPs?.shieldedAwaits ?? (fallbackFl as FunctionLowerer).shieldedAwaits;
+  let presplit = presplitOpt;
+  let subscribeOf = openPs.awaitSubscribeTargets;
+  let subscribeCalleeOf = openPs.awaitSubscribeCallees;
+  let hopTerms = openPs.awaitHopTerms;
+  let shieldedAwaits = openPs.shieldedAwaits;
   if (wasm.lowersEveryClause && !wasm.isVerifyOnly) {
     stripClauses(presplit, wasm.debugContracts, null, null, new IrScratch());
   }
@@ -1789,20 +1776,20 @@ function prepareOneAsyncGen(
     null
   };
 
-  let fl = new FunctionLowerer(wasm, func);
-  fl.presplitGenerator = true;
-  fl.presplitYieldVt = yieldVt;
-  fl.presplitAsync = true;
-  fl.presplitAsyncValueVt = null;
-  let presplit = fl.lower();
+  let openPs = new OpenPresplitContext(true, yieldVt, null, true, null);
+  let presplitOpt = tryOpenLowerPresplit(wasm, func, openPs);
+  if (presplitOpt == null) {
+    throw new ZirUnsupported(`async generator lowering: open-lower failed for ${name}`);
+  }
+  let presplit = presplitOpt;
   if (wasm.lowersEveryClause && !wasm.isVerifyOnly) {
     stripClauses(presplit, wasm.debugContracts, null, null, new IrScratch());
   }
   runConcretize(wasm, func, presplit, null);
-  let subscribeOf = fl.awaitSubscribeTargets;
-  let subscribeCalleeOf = fl.awaitSubscribeCallees;
-  let hopTerms = fl.awaitHopTerms;
-  let shieldedAwaits = fl.shieldedAwaits;
+  let subscribeOf = openPs.awaitSubscribeTargets;
+  let subscribeCalleeOf = openPs.awaitSubscribeCallees;
+  let hopTerms = openPs.awaitHopTerms;
+  let shieldedAwaits = openPs.shieldedAwaits;
 
   var scheduleFn: WasmFunction | null = null;
   if (hopTerms.size > 0) {
