@@ -309,6 +309,9 @@ export function currentScope(): AsyncScope {
   return s ?? getRootScope();
 }
 
+/** What `checkCancellation` calls before it reads the current scope. */
+var cancellationPoll: (() => void) | null = null;
+
 /**
  * The opt-in checkpoint for CPU-bound work with no natural suspension
  * point — a parser's token loop, a long numeric pass. Raises on the
@@ -321,8 +324,48 @@ export function currentScope(): AsyncScope {
  * An observe site, not a cause: calling this never opens the
  * whole-program cancellation gate, and under a closed gate the check
  * is a branch never taken.
+ *
+ * A cancellation that is asked for from outside the program arrives
+ * here too (`pollAtCancellationCheck`): in a worker of `zena:worker`,
+ * this is where a loop that never awaits learns that its parent asked
+ * the worker to stop. Reading `currentScope().isCancelled` does not
+ * call the registered function, so a request from outside does not
+ * show there until a `checkCancellation()` has fetched it.
  */
 export function checkCancellation(): void {
+  let poll = cancellationPoll;
+  if (poll != null) {
+    poll();
+  }
+  if (currentScope().isCancelled) {
+    raiseCancellation();
+  }
+}
+
+/**
+ * Makes `checkCancellation` call `poll` before it reads the current
+ * scope. It is for a library that is told of a cancellation from
+ * outside the program and cancels a group of its own for it, as
+ * `zena:worker` does when a worker's parent asks the worker to stop.
+ *
+ * Such a library waits for the request in a task. A task runs only
+ * when the code that is running awaits, so a loop that never awaits
+ * keeps that task from running, and the request from arriving. In
+ * `poll` the library asks for the request without waiting and cancels
+ * its group, and the `checkCancellation` that called `poll` then
+ * raises. A program has one poll: a second call replaces the first.
+ */
+export function pollAtCancellationCheck(poll: () => void): void {
+  cancellationPoll = poll;
+}
+
+/**
+ * The checkpoint the compiler emits before the callee of an async
+ * `tail return`: it raises if the current scope has been cancelled.
+ * It is `checkCancellation` without the poll, as a checkpoint at an
+ * `await` is.
+ */
+export function $tailCheckpoint(): void {
   if (currentScope().isCancelled) {
     raiseCancellation();
   }

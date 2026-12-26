@@ -152,6 +152,18 @@ check.
 `currentScope().isCancelled` allows passive polling of cancellation status
 without unwinding.
 
+In a worker (`zena:worker`), `checkCancellation()` also calls the host to learn
+whether the worker's parent has asked the worker to stop. A worker that
+computes in a loop without awaiting therefore stops at its next
+`checkCancellation()`. A call to the host costs far more than the boolean check
+that `checkCancellation()` is outside a worker, so in a tight loop call it once
+in many rounds rather than in every round.
+
+Reading `currentScope().isCancelled` does not make that call to the host. In a
+worker's loop that never awaits, `isCancelled` stays false after the parent has
+asked the worker to stop, until a `checkCancellation()` has learned of the
+request.
+
 Cancellation is delivered at exactly three sites: entering an `await`, resuming
 from one, and `checkCancellation()`. Each raises only if the current scope has
 been cancelled through some group's `cancel()`. There is no way to raise a

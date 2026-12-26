@@ -410,6 +410,12 @@ impl workers::Host for ComponentState {
         }
         Ok(())
     }
+
+    fn stop_requested(&mut self) -> Result<bool> {
+        // Dropping the worker's handle sends `true` before the sender
+        // goes, so the last value answers for a dropped handle too.
+        Ok(self.worker_stop.as_ref().is_some_and(|stop| *stop.borrow()))
+    }
 }
 
 impl workers::HostWithStore<ComponentState> for HasSelf<ComponentState> {
