@@ -1207,13 +1207,16 @@ type HeldRunner = (entry: i32, input: Own<ByteReceiver>, output: Own<ByteSender>
  * ends as a receiver of `In` and a sender of `Out` and calls the entry.
  * The worker itself cannot do that, because it serves the workers of
  * every pair of types.
+ *
+ * It is not `async`: it returns the future of the entry's call, as
+ * `startEntry` needs.
  */
-async function runTyped<scoped In extends Sendable, scoped Out extends Sendable>(
+function runTyped<scoped In extends Sendable, scoped Out extends Sendable>(
   entry: FunctionId<TypedEntry<In, Out>>,
   input: Own<ByteReceiver>,
   output: Own<ByteSender>
-): Future<void> {
-  await functionOf(entry)(new Receiver<In>(input), new Sender<Out>(output));
+) {
+  return functionOf(entry)(new Receiver<In>(input), new Sender<Out>(output));
 }
 
 /** The four bytes of `number`, the lowest first. */
@@ -1266,41 +1269,66 @@ export function spawn<scoped In extends Sendable, scoped Out extends Sendable>(
 }
 
 /**
- * What a worker runs: the function its parent named, to its end, with
- * the channel ends its parent gave it. A worker that `spawnWorker` or
- * `startWorker` started has no start message, and its number is the
- * entry's. A worker that `spawn` started has the entry's number as its
- * start message, and its own number is that of the `runTyped` for the
- * entry's types.
+ * Calls what a worker runs, the function its parent named, with the
+ * channel ends its parent gave it, and returns the future of that call.
+ * A worker that `spawnWorker` or `startWorker` started has no start
+ * message, and its number is the entry's. A worker that `spawn` started
+ * has the entry's number as its start message, and its own number is
+ * that of the `runTyped` for the entry's types.
  *
- * `ending.returned` is set when the function returns.
+ * Neither this function nor `runTyped` is `async`, so the future is the
+ * entry's own. An `async` function here would await the entry, and when
+ * the worker is asked to stop, that function would end at its `await`
+ * while the entry was still in a `cancel` block that waits (#2015). The
+ * worker would then end with the block unfinished.
  */
-async function runEntry(ending: Ending): Future<void> {
+function startEntry(): Future<void> {
   if (let (true, started) = hostConnection()) {
     let (number, message, input, output) = started;
     if (message.length == 0) {
       let entry = functionOf(functionIdFromNumber<WorkerEntry>(number as i32));
-      await entry(new ByteReceiver(input), new ByteSender(output));
-    } else {
-      let run = functionHeldAs<HeldRunner>(number as i32);
-      await run(numberOfBytes(message), new ByteReceiver(input), new ByteSender(output));
+      return entry(new ByteReceiver(input), new ByteSender(output));
     }
-    ending.returned = true;
-    return;
+    let run = functionHeldAs<HeldRunner>(number as i32);
+    return run(numberOfBytes(message), new ByteReceiver(input), new ByteSender(output));
   }
   throw new Error('zena-worker was called in an instance that is not a worker');
 }
 
-/** Whether a worker's entry returned, for the function that started it. */
+/** How a worker's entry ended, for the function that started it. */
 class Ending {
+  /** The entry returned. */
   var returned = false;
+  /** What the entry threw, if it threw. */
+  var error: Error | null = null;
+  /** Completed when the entry has ended and the two fields say how. */
+  let known = new Completer<void>();
 }
 
 /**
- * Runs a worker: its entry (`runEntry`), in a task group that is
+ * Waits for `running`, the future of a worker's entry, and records in
+ * `ending` how the entry ended. An entry that was cancelled leaves both
+ * fields of `ending` as they were.
+ */
+async function noteEnding(running: Future<void>, ending: Ending): Future<void> {
+  try {
+    await running;
+    ending.returned = true;
+  } cancel {
+    // `running` completed as cancelled, and this function does too when
+    // this block ends, so the lines after the `try` do not run.
+    ending.known.complete();
+  } catch (e) {
+    ending.error = e;
+  }
+  ending.known.complete();
+}
+
+/**
+ * Runs a worker: its entry (`startEntry`), in a task group that is
  * cancelled when the worker's parent asks the worker to stop. The entry
  * then unwinds at its next `await`, and its `try … cancel { }` blocks
- * run.
+ * run to their ends before the worker ends.
  *
  * The worker tells the host how the entry ended when it did not return.
  * An error that it threw ends the worker as `WorkerOutcome.Threw`, and
@@ -1319,7 +1347,13 @@ async function runWorkerEntry(): Future<void> {
       entry.cancel();
     }
   });
-  entry.spawn(() => runEntry(ending));
+  try {
+    noteEnding(entry.spawn(() => startEntry()), ending);
+  } catch (e) {
+    // The entry could not be called.
+    reportThrown(e);
+    return;
+  }
   // In a group of its own, so that it can be cancelled when the entry
   // has ended, which ends its call to the host.
   let watcher = new TaskGroup();
@@ -1327,13 +1361,12 @@ async function runWorkerEntry(): Future<void> {
     await hostStopped();
     entry.cancel();
   });
-  try {
-    await entry.join();
-    if (!ending.returned) {
-      hostCancelled();
-    }
-  } catch (e) {
-    reportThrown(e);
+  await ending.known.future;
+  let error = ending.error;
+  if (error != null) {
+    reportThrown(error);
+  } else if (!ending.returned) {
+    hostCancelled();
   }
   watcher.cancel();
   await watcher.join();

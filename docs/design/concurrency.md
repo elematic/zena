@@ -2402,6 +2402,12 @@ outcome `Stopped`. `join()` returns for it without throwing, because
 the program asked for that ending. `TaskGroup.join()` likewise does not
 throw for a member that was cancelled.
 
+A `cancel` block of the entry function may wait, inside
+`shielded { }`, for a message or for a send to finish. The worker ends
+when the block has finished. That is not yet true of an async function
+that the entry function awaits (#2015): when a `cancel` block of such a
+function waits, the worker ends without running the rest of the block.
+
 A request to stop that comes before the entry function has started is
 not lost: the entry function is cancelled at its first `await`. A
 request does nothing to a worker that has ended, and a second request
@@ -2416,9 +2422,9 @@ The parts, from the parent to the entry function:
 2. In the worker, a new async function of the host, `stopped`, returns
    once the request is recorded.
 3. `runWorkerEntry`, the function of `zena:worker` that the host calls
-   in a worker, starts two tasks. One calls the entry function, in a
-   `TaskGroup` of its own. The other awaits `stopped` and then cancels
-   that group.
+   in a worker, starts two tasks. One is the call of the entry
+   function, which is the only member of a `TaskGroup`. The other
+   awaits `stopped` and then cancels that group.
 4. When the entry function has ended, `runWorkerEntry` cancels the
    second task, which ends its call of `stopped`. If the entry function
    ended because it was cancelled, `runWorkerEntry` calls one more new
@@ -2497,9 +2503,11 @@ Stopping is cancellation, and cancellation has a bug that is not fixed
 (#1996). When a function throws an error while it is being cancelled,
 the error is kept only if that function is the one its task was started
 with. If another function called it, the error is lost and the task
-ends as cancelled. `runWorkerEntry`'s task calls the entry function, so
-an error that the entry function throws while the worker is being
-stopped does not reach `join()`. The worker ends as `Stopped`.
+ends as cancelled. The entry function is the one its task was started
+with, so an error that it throws while the worker is being stopped
+reaches `join()`, and the worker ends as `Threw`. An error that an
+async function awaited by the entry function throws at that time is
+lost, and the worker ends as `Stopped`.
 
 **Stopping with a task group.** A worker belongs to the task group of
 the task that started it. Cancelling that group asks the worker to

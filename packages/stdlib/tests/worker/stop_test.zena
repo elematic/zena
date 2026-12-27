@@ -60,6 +60,37 @@ async function spins(numbers: Own<Receiver<i32>>, replies: Own<Sender<i32>>): Fu
   }
 }
 
+/**
+ * As `doubles`, but its `cancel` block has more to do after `goodbye`:
+ * it waits for one more number and answers it. That wait is a real one,
+ * for a message the parent has not sent yet.
+ */
+async function finishesItsWork(numbers: Own<Receiver<i32>>, replies: Own<Sender<i32>>): Future<void> {
+  try {
+    for await (let number in numbers) {
+      await replies.send(number * 2);
+    }
+  } cancel {
+    shielded {
+      await replies.send(goodbye);
+      if (let (true, number) = await numbers.receive()) {
+        await replies.send(number * 2);
+      }
+    }
+  }
+}
+
+/** Waits for numbers, and throws from its `cancel` block. */
+async function failsWhileStopping(numbers: Own<Receiver<i32>>, replies: Own<Sender<i32>>): Future<void> {
+  try {
+    for await (let number in numbers) {
+      await replies.send(number * 2);
+    }
+  } cancel {
+    throw new Error('the cleanup failed');
+  }
+}
+
 /** Returns at the first number. */
 async function returnsAtFirst(numbers: Own<Receiver<i32>>, replies: Own<Sender<i32>>): Future<void> {
   for await (let number in numbers) {
@@ -117,6 +148,50 @@ export let tests = suite('worker stop', () => {
     }
     let finished = await worker.wait();
     equal(finished.outcome, WorkerOutcome.Stopped);
+  });
+
+  test('a cancel block that waits finishes before the worker ends', async () => {
+    let worker = spawn(finishesItsWork);
+    isTrue(await worker.send(21));
+    if (let (true, reply) = await worker.receive()) {
+      equal(reply, 42);
+    } else {
+      isTrue(false, 'no reply to 21');
+    }
+    worker.stop();
+    if (let (true, reply) = await worker.receive()) {
+      equal(reply, goodbye);
+    } else {
+      isTrue(false, 'the cancel block sent nothing');
+    }
+    // The worker now waits in its cancel block for this number.
+    isTrue(await worker.send(5), 'the worker no longer reads');
+    if (let (true, reply) = await worker.receive()) {
+      equal(reply, 10);
+    } else {
+      isTrue(false, 'the worker ended before its cancel block did');
+    }
+    await worker.join();
+    equal((await worker.wait()).outcome, WorkerOutcome.Stopped);
+  });
+
+  test('an error thrown while the worker stops reaches join', async () => {
+    let worker = spawn(failsWhileStopping);
+    isTrue(await worker.send(21));
+    if (let (true, reply) = await worker.receive()) {
+      equal(reply, 42);
+    } else {
+      isTrue(false, 'no reply to 21');
+    }
+    worker.stop();
+    var message = '';
+    try {
+      await worker.join();
+    } catch (e) {
+      message = e.message;
+    }
+    isTrue(message.contains('the cleanup failed'), `join threw '${message}'`);
+    equal((await worker.wait()).outcome, WorkerOutcome.Threw);
   });
 
   test('join returns for a worker that was stopped', async () => {

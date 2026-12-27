@@ -1,0 +1,58 @@
+// @mode: run
+// @result: 42
+// @skip: a member that awaits another async function ends when the group is cancelled, without waiting for that function's cleanup (#2015)
+
+// A group's `join()` settles only when the cleanup of every async
+// function its members called has finished. `outer` is the member and
+// awaits `inner`, and `inner`'s `cancel` block waits, shielded, for
+// `release`. The join must not settle before `release` does.
+
+import {
+  Completer, Future, TaskGroup, drainMicrotasks,
+} from 'zena:async';
+
+var trace = '';
+
+async function inner(never: Future<i32>, release: Future<i32>): Future<void> {
+  try {
+    await never;
+  } cancel {
+    shielded {
+      trace += 'c';
+      await release;
+      trace += 'd';
+    }
+  }
+}
+
+async function outer(never: Future<i32>, release: Future<i32>): Future<void> {
+  await inner(never, release);
+}
+
+async function watch(group: TaskGroup): Future<void> {
+  await group.join();
+  trace += 'J';
+}
+
+export function main(): i32 {
+  let never = new Completer<i32>();
+  let release = new Completer<i32>();
+  let group = new TaskGroup();
+  group.spawn(() => outer(never.future, release.future));
+  watch(group);
+  drainMicrotasks();
+  group.cancel();
+  drainMicrotasks();
+  // The cleanup has started and waits. The join has not settled.
+  if (trace != 'c') {
+    console.log(`after cancel: ${trace}`);
+    return 2;
+  }
+  release.complete(1);
+  drainMicrotasks();
+  if (trace != 'cdJ') {
+    console.log(`after release: ${trace}`);
+    return 3;
+  }
+  return 42;
+}
