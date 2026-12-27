@@ -1,0 +1,63 @@
+// A worker pool: calls of a top-level function that run in the pool's
+// workers, each on a thread of its own. The same calls run on a pool of
+// one worker and on a pool with a worker for each thread of the
+// machine, and the program prints how much sooner the second finished.
+//
+//   zena run examples/workers/pool.zena
+
+import {Mark, monotonic} from 'zena:time';
+import {WorkerPool, parallelism} from 'zena:worker';
+
+/** How many primes are below `limit`, counted the slow way. */
+function primesBelow(limit: i32) {
+  var count = 0;
+  for (let candidate in 2..limit) {
+    var isPrime = true;
+    var divisor = 2;
+    while (divisor * divisor <= candidate) {
+      if (candidate % divisor == 0) {
+        isPrime = false;
+        break;
+      }
+      divisor += 1;
+    }
+    if (isPrime) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function millisecondsSince(start: Mark) {
+  return ((monotonic() - start) as i64 as f64) / 1000000.0;
+}
+
+/**
+ * Counts the primes below each limit on a pool of `size` workers, and
+ * gives the time that took in milliseconds, starting the workers
+ * included.
+ */
+async function countOn(size: i32, limits: Array<i32>, print: boolean): Future<f64> {
+  let start = monotonic();
+  using pool = WorkerPool.create(size);
+  let counts = await pool.map(limits, primesBelow);
+  let took = millisecondsSince(start);
+  if (print) {
+    for (let i in 0..limits.length) {
+      console.log(`${counts[i]} primes below ${limits[i]}`);
+    }
+  }
+  return took;
+}
+
+export async function main(): Future<i32> {
+  let limits = new GrowableArray<i32>();
+  for (let i in 0..32) {
+    limits.push(300000 + i * 10000);
+  }
+  let alone = await countOn(1, limits, false);
+  let together = await countOn(parallelism(), limits, true);
+  console.log(`1 worker: ${alone} ms`);
+  console.log(`${parallelism()} workers: ${together} ms, ${alone / together} times sooner`);
+  return 0;
+}
