@@ -1,0 +1,1625 @@
+/**
+ * Pre-reachability Open ZIR value analysis adapter (docs/design/open-zir.md,
+ * docs/design/value-analysis.md): wraps `OpenBody`, `OpenProgram`, and
+ * `OpenWriteBounds` behind `ValueIrView` / `ValueIrProgram` and delegates the
+ * abstract interpretation engine to `value-engine.zena`.
+ *
+ * Strictly free of `wasm.zena` and `wasm-module.zena` imports. Operates
+ * directly on pre-reachability Open ZIR (including unmonomorphized generic
+ * functions and classes) for `packages/verifier` and `check --verify`.
+ */
+import {HashMap, HashSet} from 'zena:collections';
+import {
+  AccessorDeclaration,
+  FieldDefinition,
+  Node,
+  NodeId,
+  VariableDeclaration,
+} from '../../ast.zena';
+import {
+  ArrayType,
+  BoolLiteralType,
+  BooleanType,
+  ClassType,
+  EnumType,
+  FieldInfo,
+  I16Type,
+  I32Type,
+  I64Type,
+  I8Type,
+  NumLiteralType,
+  StringLiteralType,
+  TemplateLiteralType,
+  Type,
+  TypeAliasType,
+  U16Type,
+  U32Type,
+  U64Type,
+  U8Type,
+  UnionType,
+  ownershipHandleInner,
+  soleNonNullMember,
+  unwrapAliases,
+} from '../../types.zena';
+import {WellKnown, isWellKnown} from '../../well-known.zena';
+import {getClassKey} from '../codegen-utils.zena';
+import {isPrivateMemberName} from './invariant-analysis.zena';
+import {IrOp} from './opcodes.zena';
+import {
+  OpenBody,
+  OpenClauseCheck,
+  OpenRef,
+  OpenRefArrayMethod,
+  OpenRefArrayPatOp,
+  OpenRefAwait,
+  OpenRefBigIntLit,
+  OpenRefBoolTupleAdapt,
+  OpenRefBoxAdapt,
+  OpenRefCellEmpty,
+  OpenRefCellGet,
+  OpenRefCellNew,
+  OpenRefClass,
+  OpenRefClosureCtxGet,
+  OpenRefClosureNew,
+  OpenRefCtorAlloc,
+  OpenRefCtorInitRet,
+  OpenRefDecoratorContext,
+  OpenRefExactClassTest,
+  OpenRefFunc,
+  OpenRefFuncAdapt,
+  OpenRefFuncValue,
+  OpenRefGenericAs,
+  OpenRefGenericBinOp,
+  OpenRefGenericEq,
+  OpenRefGenericIs,
+  OpenRefGenericNumLit,
+  OpenRefGenericUnaryOp,
+  OpenRefGlobal,
+  OpenRefHostTemplateCheck,
+  OpenRefIfacePack,
+  OpenRefIfaceRepack,
+  OpenRefIfaceUnwrap,
+  OpenRefInlineBox,
+  OpenRefInlineConvert,
+  OpenRefInlineEq,
+  OpenRefInlineGet,
+  OpenRefInlineIs,
+  OpenRefInlinePresent,
+  OpenRefInlineRecordNew,
+  OpenRefInlineTupleNew,
+  OpenRefInlineUnbox,
+  OpenRefInterfaceMethod,
+  OpenRefInterfaceNew,
+  OpenRefIntrinsic,
+  OpenRefMember,
+  OpenRefMethod,
+  OpenRefNew,
+  OpenRefPatternDrop,
+  OpenRefPendingIsSome,
+  OpenRefPendingUnwrap,
+  OpenRefRecordAdapt,
+  OpenRefRecordField,
+  OpenRefRecordNew,
+  OpenRefRecordSpread,
+  OpenRefRecordUnionAdapt,
+  OpenRefRecordUnionField,
+  OpenRefStaticField,
+  OpenRefStaticFuncValue,
+  OpenRefStaticMethod,
+  OpenRefStringLit,
+  OpenRefSuperMember,
+  OpenRefSuperMethod,
+  OpenRefTaggedTemplateTsa,
+  OpenRefTemplateCheck,
+  OpenRefTemplateLit,
+  OpenRefTupleAdapt,
+  OpenRefTupleGet,
+  OpenRefTupleNew,
+  OpenRefTupleRest,
+  OpenRefTupleSpread,
+  OpenRefUiTemplateGlobal,
+  OpenRefUnwrapUnionPair,
+  OpenSemantic,
+} from './open-ir.zena';
+import {lowerInvariantClauseToOpenIr} from './open-lower.zena';
+import {OpenFunction, OpenFunctionKind, OpenProgram} from './open-program.zena';
+import {
+  OpenFieldKey,
+  OpenWriteBound,
+  OpenWriteBounds,
+  canonicalFieldNameOf,
+  declaringClassOfField,
+  lookupFieldInfo,
+  openConstantOf,
+} from './open-writes.zena';
+import {
+  EntryGuard,
+  Facts,
+  Range,
+  ValueAnalysisCore,
+  ValueClauseRecord,
+  ValueFuncEffect,
+  ValueFuncOwnerInfo,
+  ValueInvariantSummaries,
+  ValueIrData,
+  ValueIrProgram,
+  ValueIrView,
+  ValueOldRange,
+  ValueStringOpKind,
+  ValueStructNewFields,
+} from './value-engine.zena';
+import { growable } from 'zena:core';
+
+export {EntryGuard, Range} from './value-engine.zena';
+
+/** What Open ZIR value analysis found for one contract clause check. */
+export final class OpenValueVerdict {
+  record: OpenClauseCheck;
+  /** The call instruction for a callee's `requires`, or -1 for a check of this body. */
+  call: i32;
+  /** The callee for a callee's `requires`, or null. */
+  callee: OpenFunction | null;
+  /** Whether the condition is proved true wherever the check is reached. */
+  isDecided: boolean;
+
+  new(this.record, this.call, this.callee, this.isDecided);
+}
+
+/** What Open ZIR value analysis found for one entry guard of a callee at one call. */
+export final class OpenGuardVerdict {
+  call: i32;
+  callee: OpenFunction;
+  /** Whether this call never takes the guard's throw edge. */
+  neverThrows: boolean;
+
+  new(this.call, this.callee, this.neverThrows);
+}
+
+// ---------------------------------------------------------------------------
+// Semantic helpers (strictly free of Wasm types)
+// ---------------------------------------------------------------------------
+
+function isStringClass(ct: ClassType) {
+  let canon = ct.canonical();
+  return isWellKnown(WellKnown.StringClass, canon.name, canon.sourcePath);
+}
+
+function isStringViewClass(ct: ClassType) {
+  let canon = ct.canonical();
+  return canon.sourcePath.startsWith('zena:') && (
+    canon.name == 'StringUtf8View' ||
+    canon.name == 'StringUtf16View' ||
+    canon.name == 'StringCodePoints' ||
+    canon.name == 'StringGraphemes' ||
+    canon.name == 'StringCodePointsView' ||
+    canon.name == 'StringGraphemesView'
+  );
+}
+
+function isBuiltinArrayAllocClass(ct: ClassType) {
+  let canon = ct.canonical();
+  return isWellKnown(WellKnown.FixedArrayClass, canon.name, canon.sourcePath) ||
+    isWellKnown(WellKnown.ImmutableArrayClass, canon.name, canon.sourcePath) ||
+    (canon.name == 'ByteArray' && canon.sourcePath.startsWith('zena:'));
+}
+
+function unwrapAllAliases(t: Type) {
+  var cur = unwrapAliases(t);
+  while (cur is TypeAliasType && !cur.resolving) {
+    cur = unwrapAliases(cur.target);
+  }
+  return cur;
+}
+
+function isPackedSemanticType(t: Type) {
+  let u = unwrapAllAliases(t);
+  return u is I8Type || u is U8Type || u is I16Type || u is U16Type;
+}
+
+function semanticIntWidth(t: Type): i32 {
+  let u = unwrapAllAliases(t);
+  return match (u) {
+    case I8Type | U8Type | I16Type | U16Type | I32Type | U32Type | BooleanType: 32
+    case BoolLiteralType {}: 32
+    case I64Type | U64Type: 64
+    case EnumType as et: semanticIntWidth(et.backingType)
+    case NumLiteralType {raw}: if (raw.contains('.')) 0 else 32
+    case _: 0
+  };
+}
+
+function openIntWidthOf(body: OpenBody, inst: i32): i32 {
+  let op = body.op(inst);
+  if (op == IrOp.const_i32 || op == IrOp.array_len || op == IrOp.open_eq ||
+      op == IrOp.open_type_test || op == IrOp.i32_eqz || op == IrOp.i64_eqz ||
+      op == IrOp.i32_eq || op == IrOp.i32_ne ||
+      op == IrOp.i32_lt_s || op == IrOp.i32_lt_u || op == IrOp.i32_le_s || op == IrOp.i32_le_u ||
+      op == IrOp.i32_gt_s || op == IrOp.i32_gt_u || op == IrOp.i32_ge_s || op == IrOp.i32_ge_u ||
+      op == IrOp.i64_eq || op == IrOp.i64_ne ||
+      op == IrOp.i64_lt_s || op == IrOp.i64_lt_u || op == IrOp.i64_le_s || op == IrOp.i64_le_u ||
+      op == IrOp.i64_gt_s || op == IrOp.i64_gt_u || op == IrOp.i64_ge_s || op == IrOp.i64_ge_u ||
+      op == IrOp.i32_add || op == IrOp.i32_sub || op == IrOp.i32_mul ||
+      op == IrOp.i32_div_s || op == IrOp.i32_div_u || op == IrOp.i32_rem_s || op == IrOp.i32_rem_u ||
+      op == IrOp.i32_and || op == IrOp.i32_or || op == IrOp.i32_xor ||
+      op == IrOp.i32_shl || op == IrOp.i32_shr_s || op == IrOp.i32_shr_u ||
+      op == IrOp.i32_wrap_i64) {
+    return 32;
+  }
+  if (op == IrOp.const_i64 ||
+      op == IrOp.i64_add || op == IrOp.i64_sub || op == IrOp.i64_mul ||
+      op == IrOp.i64_div_s || op == IrOp.i64_div_u || op == IrOp.i64_rem_s || op == IrOp.i64_rem_u ||
+      op == IrOp.i64_and || op == IrOp.i64_or || op == IrOp.i64_xor ||
+      op == IrOp.i64_shl || op == IrOp.i64_shr_s || op == IrOp.i64_shr_u ||
+      op == IrOp.i64_extend_i32_s || op == IrOp.i64_extend_i32_u) {
+    return 64;
+  }
+  let ot = body.resultType(inst);
+  if (ot is OpenSemantic) {
+    return semanticIntWidth(ot.type);
+  }
+  return 0;
+}
+
+function isStringPatternCandidate(t: Type): boolean {
+  let u = unwrapAliases(t);
+  if (u is StringLiteralType || u is TemplateLiteralType) {
+    return true;
+  }
+  if (u is UnionType) {
+    for (let m in u.types) {
+      if (!isStringPatternCandidate(m)) {
+        return false;
+      }
+    }
+    return u.types.length > 0;
+  }
+  return false;
+}
+
+function classTypeOfOpenValue(body: OpenBody, val: i32): ClassType | null {
+  if (val < 0 || val >= body.instCount()) {
+    return null;
+  }
+  let ot = body.resultType(val);
+  if (ot is OpenSemantic) {
+    var cur = unwrapAliases(ot.type);
+    cur = soleNonNullMember(cur) ?? cur;
+    cur = ownershipHandleInner(cur) ?? cur;
+    cur = unwrapAliases(cur);
+    cur = soleNonNullMember(cur) ?? cur;
+    if (cur is ClassType) {
+      return cur.canonical();
+    }
+  }
+  return null;
+}
+
+function isArrayReceiverType(body: OpenBody, val: i32): boolean {
+  if (val < 0 || val >= body.instCount()) {
+    return false;
+  }
+  let ot = body.resultType(val);
+  if (ot is OpenSemantic) {
+    var cur = unwrapAliases(ot.type);
+    cur = soleNonNullMember(cur) ?? cur;
+    if (cur is ArrayType) {
+      return true;
+    }
+    if (cur is ClassType && cur.isExtension && cur.onType != null) {
+      let inner = unwrapAliases(cur.onType as Type);
+      return inner is ArrayType;
+    }
+  }
+  return false;
+}
+
+function openRefAt(body: OpenBody, inst: i32): OpenRef | null {
+  let idx = body.b[inst];
+  if (idx < 0 || idx >= body.refTable.length) {
+    return null;
+  }
+  return body.refTable[idx];
+}
+
+function isOpenRefCastOp(op: IrOp) {
+  return op == IrOp.ref_as_non_null || op == IrOp.ref_cast || op == IrOp.open_type_cast;
+}
+
+function openFieldKeyString(ct: ClassType, rawKey: String): String {
+  let owner = declaringClassOfField(ct, rawKey) ?? ct.canonical();
+  let canonicalName = canonicalFieldNameOf(ct, rawKey);
+  return `${getClassKey(owner.canonical()) as String}.${canonicalName}`;
+}
+
+function isPureSymbolicCallRef(ref: OpenRef): boolean {
+  return match (ref) {
+    case OpenRefIfacePack {}
+      | OpenRefIfaceRepack {}
+      | OpenRefIfaceUnwrap {}
+      | OpenRefTupleNew {}
+      | OpenRefTupleSpread {}
+      | OpenRefTupleRest {}
+      | OpenRefTupleGet {}
+      | OpenRefRecordNew {}
+      | OpenRefRecordSpread {}
+      | OpenRefRecordField {}
+      | OpenRefRecordUnionField {}
+      | OpenRefInlineTupleNew {}
+      | OpenRefInlineRecordNew {}
+      | OpenRefInlineGet {}
+      | OpenRefInlinePresent {}
+      | OpenRefInlineConvert {}
+      | OpenRefInlineBox {}
+      | OpenRefInlineUnbox {}
+      | OpenRefInlineEq {}
+      | OpenRefInlineIs {}
+      | OpenRefBigIntLit {}
+      | OpenRefTaggedTemplateTsa {}
+      | OpenRefUiTemplateGlobal {}
+      | OpenRefFuncValue {}
+      | OpenRefStaticFuncValue {}
+      | OpenRefClosureNew {}
+      | OpenRefClosureCtxGet {}
+      | OpenRefCellNew {}
+      | OpenRefCellEmpty {}
+      | OpenRefRecordAdapt {}
+      | OpenRefRecordUnionAdapt {}
+      | OpenRefTupleAdapt {}
+      | OpenRefBoolTupleAdapt {}
+      | OpenRefFuncAdapt {}
+      | OpenRefBoxAdapt {}
+      | OpenRefTemplateCheck {}
+      | OpenRefHostTemplateCheck {}
+      | OpenRefDecoratorContext {}
+      | OpenRefExactClassTest {}
+      | OpenRefUnwrapUnionPair {}
+      | OpenRefGenericNumLit {}
+      | OpenRefGenericBinOp {}
+      | OpenRefGenericUnaryOp {}
+      | OpenRefGenericIs {}
+      | OpenRefGenericAs {}
+      | OpenRefPendingIsSome {}
+      | OpenRefPendingUnwrap {}
+      | OpenRefCtorInitRet {}: true
+    case OpenRefIntrinsic {name}:
+      name != '__array_get' && name != '__byte_array_get' && !name.startsWith('array.get') &&
+      name != '__array_set' && name != '__byte_array_set' && name != 'array.set' &&
+      name != 'array.fill' && !name.startsWith('array.init') &&
+      name != '__byte_array_copy' && name != 'array.copy' &&
+      name != 'memory.size' && !name.contains('.load') &&
+      !name.startsWith('memory.') && !name.contains('.store') &&
+      name != 'eq' && name != 'hash' &&
+      name != 'release_owned' && name != 'share_reference' && name != 'cancel.raise' &&
+      name != 'message.encode' && name != 'message.decode' && name != 'to_string'
+    case OpenRefArrayPatOp {kind}: kind == 0
+    case _: false
+  };
+}
+
+function blocksThatReturnOpenVa(body: OpenBody) {
+  let count = body.blocks.length;
+  let returns = new FixedArray<boolean>(count, false);
+  if (count == 1) {
+    let insts = body.blocks[0].insts;
+    if (insts.length > 0) {
+      let op = body.op(insts[insts.length - 1]);
+      if (op == IrOp.ret || op == IrOp.ret_multi || op == IrOp.ret_call ||
+          op == IrOp.ret_call_ref || op == IrOp.open_ret_method_call) {
+        returns[0] = true;
+      }
+    }
+    return returns;
+  }
+  let preds = new Array<GrowableArray<i32>>(count);
+  for (var b = 0; b < count; b += 1) {
+    preds.push(new Array<i32>());
+  }
+  let work = new Array<i32>();
+  for (var b = 0; b < count; b += 1) {
+    let insts = body.blocks[b].insts;
+    if (insts.length == 0) { continue; }
+    let term = insts[insts.length - 1];
+    let op = body.op(term);
+    if (op == IrOp.ret || op == IrOp.ret_multi || op == IrOp.ret_call ||
+        op == IrOp.ret_call_ref || op == IrOp.open_ret_method_call) {
+      returns[b] = true;
+      work.push(b);
+    }
+    for (let succ in body.successors(term)) {
+      preds[succ.target].push(b);
+    }
+  }
+  while (work.length > 0) {
+    let b = work.pop();
+    for (let pred in preds[b]) {
+      if (!returns[pred]) {
+        returns[pred] = true;
+        work.push(pred);
+      }
+    }
+  }
+  return returns;
+}
+
+/**
+ * If `view` only returns one direct field read of its sole parameter (`this`),
+ * returns `(fieldId, isMutable, isPacked)`; otherwise `(-1, false, false)`.
+ */
+function openGetterFieldOf(view: OpenIrView): inline (i32, boolean, boolean) {
+  let body = view.body;
+  if (body.blocks.length == 0 || body.blocks[0].params.length != 1) {
+    return (-1, false, false);
+  }
+  let param0 = body.blocks[0].params[0];
+  if (body.blocks.length == 1) {
+    let insts = body.blocks[0].insts;
+    if (insts.length < 2) {
+      return (-1, false, false);
+    }
+    var readInst = -1;
+    var rId = -1;
+    var rMut = false;
+    var rPacked = false;
+    var rObj = -1;
+    for (var i = 0; i < insts.length - 1; i += 1) {
+      let inst = insts[i];
+      let op = body.op(inst);
+      if (op == IrOp.param || op == IrOp.nop || isOpenRefCastOp(op)) {
+        continue;
+      }
+      let (fId, fMut, fPacked, fObj) = view.fieldReadOf(inst);
+      if (fId < 0 || readInst >= 0) {
+        return (-1, false, false);
+      }
+      readInst = inst;
+      rId = fId;
+      rMut = fMut;
+      rPacked = fPacked;
+      rObj = fObj;
+    }
+    let last = insts[insts.length - 1];
+    if (readInst < 0 || body.op(last) != IrOp.ret || body.a[last] != readInst) {
+      return (-1, false, false);
+    }
+    var obj = rObj;
+    while (obj >= 0 && isOpenRefCastOp(body.op(obj))) {
+      obj = body.a[obj];
+    }
+    return if (obj == param0) (rId, rMut, rPacked) else (-1, false, false);
+  }
+  let sources = body.sources;
+  if (sources == null || sources.clauses.length == 0) {
+    return (-1, false, false);
+  }
+  var hasFact = false;
+  for (let rec in sources.clauses) {
+    if (rec.isFact) {
+      hasFact = true;
+      break;
+    }
+  }
+  if (!hasFact) {
+    return (-1, false, false);
+  }
+  let returns = blocksThatReturnOpenVa(body);
+  var readInst = -1;
+  var rId = -1;
+  var rMut = false;
+  var rPacked = false;
+  for (var b = 0; b < body.blocks.length; b += 1) {
+    if (!returns[b]) { continue; }
+    let insts = body.blocks[b].insts;
+    if (insts.length == 0) { return (-1, false, false); }
+    for (var i = 0; i < insts.length - 1; i += 1) {
+      let inst = insts[i];
+      let (wfId, _, _, _, _) = view.fieldWriteOf(inst);
+      if (wfId != -1) { return (-1, false, false); }
+      let (arrA, _, arrW) = view.arrayAccessOf(inst);
+      if (arrA >= 0 && arrW) { return (-1, false, false); }
+      if (view.isArrayCopy(inst) || view.isGlobalWrite(inst) || view.isMemoryWrite(inst) ||
+          view.isSuspendCallInst(inst)) {
+        return (-1, false, false);
+      }
+      if (view.isCallInst(inst) && !view.isPureCallInst(inst)) {
+        return (-1, false, false);
+      }
+      let op = body.op(inst);
+      if (op == IrOp.await_ || op == IrOp.yield_) {
+        return (-1, false, false);
+      }
+    }
+    let last = insts[insts.length - 1];
+    let lastOp = body.op(last);
+    if (lastOp == IrOp.ret) {
+      if (readInst >= 0) { return (-1, false, false); }
+      let val = body.a[last];
+      if (val < 0) { return (-1, false, false); }
+      let (fId, fMut, fPacked, fObj) = view.fieldReadOf(val);
+      if (fId < 0) { return (-1, false, false); }
+      var obj = fObj;
+      while (obj >= 0 && isOpenRefCastOp(body.op(obj))) {
+        obj = body.a[obj];
+      }
+      if (obj != param0) { return (-1, false, false); }
+      readInst = val;
+      rId = fId;
+      rMut = fMut;
+      rPacked = fPacked;
+    } else if (lastOp == IrOp.ret_multi || lastOp == IrOp.ret_call ||
+        lastOp == IrOp.ret_call_ref || lastOp == IrOp.open_ret_method_call) {
+      return (-1, false, false);
+    }
+  }
+  return if (readInst >= 0) (rId, rMut, rPacked) else (-1, false, false);
+}
+
+// ---------------------------------------------------------------------------
+// OpenIrView
+// ---------------------------------------------------------------------------
+
+export final class OpenIrView implements ValueIrView {
+  body: OpenBody;
+  #program: OpenValueProgram;
+  #data: ValueIrData;
+  var #clausesCache: GrowableArray<ValueClauseRecord> | null = null;
+  var #clausesBuilt = false;
+  var #oldsCache: GrowableArray<ValueOldRange> | null = null;
+  var #oldsBuilt = false;
+
+  new(this.body, this.#program)
+    : #data = new ValueIrData(
+        body.blocks, body.opcode, body.a, body.b, body.extra, body.instBlock, body.constI64,
+      ) {}
+
+  data: ValueIrData { get { return this.#data; } }
+  hasSources: boolean { get { return this.body.sources != null; } }
+
+  intWidthOf(inst: i32): i32 {
+    return openIntWidthOf(this.body, inst);
+  }
+
+  isRefCast(op: IrOp, _inst: i32): boolean {
+    return isOpenRefCastOp(op);
+  }
+
+  openSiteKind(_inst: i32): i32 {
+    return 0;
+  }
+
+  constGlobalValue(inst: i32): inline (true, i64) | (false, _) {
+    let body = this.body;
+    if (body.op(inst) != IrOp.global_get) {
+      return (false, _);
+    }
+    let ref = openRefAt(body, inst);
+    if (ref is OpenRefGlobal) {
+      let unit = this.#program.openProgram.program.unitFor(ref.unitPath);
+      if (unit != null) {
+        if (let (true, decl) = unit.model.globalDeclarations.get(ref.symbolId)) {
+          if (decl is VariableDeclaration && decl.kind == 'let') {
+            let t = unit.model.getNodeType(decl.init as Node);
+            return openConstantOf(decl.init, t);
+          }
+        }
+      }
+      return (false, _);
+    }
+    if (ref is OpenRefStaticField) {
+      let found = this.#program.openProgram.hierarchy.lookupMember(ref.classType, ref.fieldName, true);
+      if (found != null && found.node is FieldDefinition) {
+        let fd = found.node as FieldDefinition;
+        if (fd.mutability == null && fd.value != null) {
+          let t = found.unit.model.getNodeType(fd.value as Node);
+          return openConstantOf(fd.value, t);
+        }
+      }
+    }
+    return (false, _);
+  }
+
+  constStringOf(val: i32): String | null {
+    let body = this.body;
+    if (val < 0 || val >= body.instCount()) {
+      return null;
+    }
+    if (body.op(val) == IrOp.str_lit) {
+      let ref = openRefAt(body, val);
+      if (ref is OpenRefStringLit) {
+        return ref.value;
+      }
+    }
+    let ot = body.resultType(val);
+    if (ot is OpenSemantic) {
+      let u = unwrapAliases(ot.type);
+      if (u is StringLiteralType) {
+        return u.value;
+      }
+    }
+    return null;
+  }
+
+  stringPatternTypeOf(val: i32): Type | null {
+    let body = this.body;
+    if (val < 0 || val >= body.instCount()) {
+      return null;
+    }
+    let ot = body.resultType(val);
+    if (ot is OpenSemantic && isStringPatternCandidate(ot.type)) {
+      return ot.type;
+    }
+    return null;
+  }
+
+  structIdOfValue(val: i32): i32 {
+    let ct = classTypeOfOpenValue(this.body, val);
+    return if (ct != null) this.#program.internClass(ct) else -1;
+  }
+
+  fieldReadOf(inst: i32): inline (i32, boolean, boolean, i32) {
+    let body = this.body;
+    let op = body.op(inst);
+    if (op == IrOp.open_member_get) {
+      let ref = openRefAt(body, inst);
+      if (ref is OpenRefMember && ref.classType != null) {
+        let ct = ref.classType as ClassType;
+        if (!isStringClass(ct) && !isStringViewClass(ct) &&
+            this.#program.isDirectFieldAccess(ct, ref.key, false)) {
+          let info = lookupFieldInfo(ct, ref.key);
+          if (info != null) {
+            let fId = this.#program.internField(openFieldKeyString(ct, ref.key));
+            return (fId, info.isMutable, isPackedSemanticType(info.type), body.a[inst]);
+          }
+        }
+      }
+      return (-1, false, false, -1);
+    }
+    if (op == IrOp.call) {
+      let ref = openRefAt(body, inst);
+      if (ref is OpenRefSuperMember && !ref.isWrite) {
+        let start = body.a[inst];
+        if (body.extra[start] >= 1 && this.#program.isDirectFieldAccess(ref.superClass, ref.key, false)) {
+          let info = lookupFieldInfo(ref.superClass, ref.key);
+          if (info != null) {
+            let fId = this.#program.internField(openFieldKeyString(ref.superClass, ref.key));
+            return (fId, info.isMutable, isPackedSemanticType(info.type), body.extra[start + 1]);
+          }
+        }
+      }
+    }
+    return (-1, false, false, -1);
+  }
+
+  fieldWriteOf(inst: i32): inline (i32, boolean, boolean, i32, i32) {
+    let body = this.body;
+    let op = body.op(inst);
+    if (op == IrOp.open_member_set) {
+      let ref = openRefAt(body, inst);
+      if (ref is OpenRefMember) {
+        let ct = ref.classType;
+        if (ct == null) {
+          return (-2, false, false, -1, -1);
+        }
+        if (this.#program.isDirectFieldAccess(ct, ref.key, true)) {
+          let info = lookupFieldInfo(ct, ref.key);
+          if (info != null) {
+            let fId = this.#program.internField(openFieldKeyString(ct, ref.key));
+            let start = body.a[inst];
+            return (
+              fId,
+              info.isMutable,
+              isPackedSemanticType(info.type),
+              body.extra[start],
+              body.extra[start + 1],
+            );
+          }
+        }
+        // Setter accessor call (or open-world virtual field/setter): fall through to `isCallInst`.
+        return (-1, false, false, -1, -1);
+      }
+      return (-2, false, false, -1, -1);
+    }
+    if (op == IrOp.call) {
+      let ref = openRefAt(body, inst);
+      if (ref is OpenRefSuperMember && ref.isWrite) {
+        let start = body.a[inst];
+        if (body.extra[start] >= 2 && this.#program.isDirectFieldAccess(ref.superClass, ref.key, true)) {
+          let info = lookupFieldInfo(ref.superClass, ref.key);
+          if (info != null) {
+            let fId = this.#program.internField(openFieldKeyString(ref.superClass, ref.key));
+            return (
+              fId,
+              info.isMutable,
+              isPackedSemanticType(info.type),
+              body.extra[start + 1],
+              body.extra[start + 2],
+            );
+          }
+        }
+      }
+    }
+    return (-1, false, false, -1, -1);
+  }
+
+  structNewFieldsOf(inst: i32): ValueStructNewFields | null {
+    let body = this.body;
+    if (body.op(inst) != IrOp.call) {
+      return null;
+    }
+    let ref = openRefAt(body, inst);
+    if (ref is OpenRefCtorAlloc) {
+      let start = body.a[inst];
+      let argc = body.extra[start];
+      let nFields = ref.fieldNames.length;
+      if (argc < nFields) {
+        return null;
+      }
+      let ct = ref.classType.canonical();
+      let ids = new Array<i32>(nFields);
+      let muts = new Array<boolean>(nFields);
+      let packeds = new Array<boolean>(nFields);
+      let args = new Array<i32>(nFields);
+      for (var i = 0; i < nFields; i += 1) {
+        let fname = ref.fieldNames[i];
+        let info = lookupFieldInfo(ct, fname);
+        if (info != null) {
+          ids.push(this.#program.internField(openFieldKeyString(ct, fname)));
+          muts.push(info.isMutable);
+          packeds.push(isPackedSemanticType(info.type));
+          args.push(body.extra[start + 1 + i]);
+        }
+      }
+      return if (ids.length > 0) new ValueStructNewFields(ids, muts, packeds, args) else null;
+    }
+    return null;
+  }
+
+  arrayLenOf(inst: i32): i32 {
+    let body = this.body;
+    let op = body.op(inst);
+    if (op == IrOp.array_len) {
+      return body.a[inst];
+    }
+    if (op == IrOp.call) {
+      let ref = openRefAt(body, inst);
+      if (ref is OpenRefArrayMethod && ref.key == 'length') {
+        let start = body.a[inst];
+        if (body.extra[start] >= 1) {
+          return body.extra[start + 1];
+        }
+      } else if (ref is OpenRefIntrinsic && (ref.name == '__array_len' || ref.name == '__byte_array_length' || ref.name == 'array.len')) {
+        let start = body.a[inst];
+        if (body.extra[start] >= 1) {
+          return body.extra[start + 1];
+        }
+      } else if (ref is OpenRefArrayPatOp && ref.kind == 0) {
+        let start = body.a[inst];
+        if (body.extra[start] >= 1) {
+          return body.extra[start + 1];
+        }
+      }
+    } else if (op == IrOp.open_member_get) {
+      let ref = openRefAt(body, inst);
+      if (ref is OpenRefMember && ref.key == 'length' && isArrayReceiverType(body, body.a[inst])) {
+        return body.a[inst];
+      }
+    }
+    return -1;
+  }
+
+  arrayAllocLenOf(inst: i32): i32 {
+    let body = this.body;
+    let op = body.op(inst);
+    if (op == IrOp.array_new) {
+      return body.extra[body.a[inst]];
+    }
+    if (op == IrOp.array_new_data) {
+      return body.extra[body.a[inst] + 1];
+    }
+    if (op == IrOp.call) {
+      let ref = openRefAt(body, inst);
+      if (ref is OpenRefIntrinsic &&
+          (ref.name == '__array_new' || ref.name == '__array_new_empty' || ref.name == '__byte_array_new')) {
+        let start = body.a[inst];
+        if (body.extra[start] >= 1) {
+          return body.extra[start + 1];
+        }
+      } else if (ref is OpenRefNew && isBuiltinArrayAllocClass(ref.classType) &&
+          (ref.ctorName == '' || ref.ctorName == '<constructor>')) {
+        let start = body.a[inst];
+        if (body.extra[start] >= 1 && openIntWidthOf(body, body.extra[start + 1]) == 32) {
+          return body.extra[start + 1];
+        }
+      }
+    }
+    return -1;
+  }
+
+  arrayAccessOf(inst: i32): inline (i32, i32, boolean) {
+    let body = this.body;
+    let op = body.op(inst);
+    if (op == IrOp.array_set) {
+      let start = body.a[inst];
+      return (body.extra[start], body.extra[start + 1], true);
+    }
+    if (op == IrOp.array_get || op == IrOp.array_get_u || op == IrOp.array_get_s) {
+      return (body.a[inst], body.b[inst], false);
+    }
+    if (op == IrOp.call) {
+      let ref = openRefAt(body, inst);
+      let start = body.a[inst];
+      let argc = body.extra[start];
+      if (ref is OpenRefIntrinsic) {
+        let name = ref.name;
+        if ((name == '__array_get' || name == '__byte_array_get' || name.startsWith('array.get')) && argc >= 2) {
+          return (body.extra[start + 1], body.extra[start + 2], false);
+        }
+        if ((name == '__array_set' || name == '__byte_array_set' || name == 'array.set') && argc >= 2) {
+          return (body.extra[start + 1], body.extra[start + 2], true);
+        }
+      } else if (ref is OpenRefArrayMethod) {
+        if ((ref.key == '[]' || ref.key == 'get') && argc >= 2) {
+          return (body.extra[start + 1], body.extra[start + 2], false);
+        }
+        if ((ref.key == '[]=' || ref.key == 'set') && argc >= 2) {
+          return (body.extra[start + 1], body.extra[start + 2], true);
+        }
+      }
+    }
+    return (-1, -1, false);
+  }
+
+  isArrayCopy(inst: i32): boolean {
+    let body = this.body;
+    let op = body.op(inst);
+    if (op == IrOp.array_copy) {
+      return true;
+    }
+    if (op == IrOp.call) {
+      let ref = openRefAt(body, inst);
+      if (ref is OpenRefIntrinsic) {
+        return ref.name == '__byte_array_copy' || ref.name == 'array.copy' ||
+          ref.name == 'array.fill' || ref.name.startsWith('array.init');
+      }
+      if (ref is OpenRefArrayMethod) {
+        return ref.key == 'fill' || ref.key == 'copyFrom' || ref.key == 'swap';
+      }
+    }
+    return false;
+  }
+
+  isGlobalWrite(inst: i32): boolean {
+    let body = this.body;
+    if (body.op(inst) != IrOp.global_set) {
+      return false;
+    }
+    let ref = openRefAt(body, inst);
+    if (ref is OpenRefGlobal) {
+      return this.#program.openProgram.resolveModuleAccessor(ref.unitPath, ref.symbolId, true) == null;
+    }
+    if (ref is OpenRefStaticField) {
+      return this.#program.openProgram.resolveClassAccessor(ref.classType, ref.fieldName, true, true) == null;
+    }
+    return true;
+  }
+
+  isMemoryWrite(inst: i32): boolean {
+    let body = this.body;
+    let op = body.op(inst);
+    if (op == IrOp.i32_store || op == IrOp.i32_store8 || op == IrOp.i64_store ||
+        op == IrOp.f32_store || op == IrOp.f64_store || op == IrOp.simd_store ||
+        op == IrOp.simd_store_lane || op == IrOp.memory_grow) {
+      return true;
+    }
+    if (op == IrOp.call) {
+      let ref = openRefAt(body, inst);
+      if (ref is OpenRefIntrinsic) {
+        return (ref.name.startsWith('memory.') && ref.name != 'memory.size') ||
+          ref.name.contains('.store');
+      }
+    }
+    return false;
+  }
+
+  isPureCallInst(inst: i32): boolean {
+    let body = this.body;
+    let op = body.op(inst);
+    if (op == IrOp.call) {
+      let ref = openRefAt(body, inst);
+      if (ref == null) { return false; }
+      if (ref is OpenRefPatternDrop) {
+        return true;
+      }
+      if (ref is OpenRefArrayMethod && (ref.key == 'isEmpty' || ref.key == 'slice' ||
+          ref.key == 'indexOf' || ref.key == 'contains')) {
+        return !ref.elemsMutable;
+      }
+      if (ref is OpenRefTemplateLit) {
+        return true;
+      }
+      return isPureSymbolicCallRef(ref);
+    }
+    if (op == IrOp.open_member_get) {
+      let ref = openRefAt(body, inst);
+      if (ref is OpenRefMember) {
+        let ct = ref.classType;
+        if (ct == null || isStringClass(ct) || isStringViewClass(ct)) {
+          return true;
+        }
+      }
+    }
+    if (op == IrOp.open_method_call) {
+      let ref = openRefAt(body, inst);
+      if (ref is OpenRefMethod) {
+        let ct = ref.classType;
+        if (ct == null || isStringClass(ct) || isStringViewClass(ct)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  isSuspendCallInst(inst: i32): boolean {
+    let body = this.body;
+    if (body.op(inst) == IrOp.call) {
+      let ref = openRefAt(body, inst);
+      return ref is OpenRefAwait;
+    }
+    return false;
+  }
+
+  isCallInst(inst: i32): boolean {
+    let body = this.body;
+    let op = body.op(inst);
+    if (op == IrOp.call || op == IrOp.call_ref || op == IrOp.open_method_call) {
+      return true;
+    }
+    if (op == IrOp.open_member_get || op == IrOp.open_member_set) {
+      // Direct field reads/writes are intercepted before `isCallInst` in `#step`;
+      // anything reaching here is an accessor getter/setter or open-world member access.
+      return true;
+    }
+    if (op == IrOp.global_get || op == IrOp.global_set) {
+      return this.#resolveGlobalAccessor(inst) != null;
+    }
+    return false;
+  }
+
+  #resolveGlobalAccessor(inst: i32): OpenFunction | null {
+    let body = this.body;
+    let isSet = body.op(inst) == IrOp.global_set;
+    let ref = openRefAt(body, inst);
+    if (ref is OpenRefGlobal) {
+      return this.#program.openProgram.resolveModuleAccessor(ref.unitPath, ref.symbolId, isSet);
+    }
+    if (ref is OpenRefStaticField) {
+      return this.#program.openProgram.resolveClassAccessor(ref.classType, ref.fieldName, true, isSet);
+    }
+    return null;
+  }
+
+  callTargetOf(inst: i32): i32 {
+    let body = this.body;
+    let op = body.op(inst);
+    let prog = this.#program;
+    if (op == IrOp.call) {
+      let ref = openRefAt(body, inst);
+      if (ref == null) { return -1; }
+      let target: OpenFunction | null = match (ref) {
+        case OpenRefFunc as fnRef: prog.openProgram.resolveFuncRef(fnRef)
+        case OpenRefStaticMethod as smRef: prog.openProgram.resolveStaticMethodRef(smRef)
+        case OpenRefSuperMethod as supRef: prog.openProgram.resolveSuperMethodRef(supRef)
+        case OpenRefNew as newRef: prog.openProgram.resolveNewRef(newRef)
+        case OpenRefInterfaceNew as inRef: prog.openProgram.resolveInterfaceNewRef(inRef)
+        case OpenRefSuperMember {superClass, key, isWrite}:
+          prog.openProgram.resolveClassAccessor(superClass, key, false, isWrite)
+        case OpenRefInterfaceMethod as imRef: prog.resolveSingleInterfaceTarget(imRef)
+        case _: null
+      };
+      return if (target != null) prog.internFunc(target) else -1;
+    }
+    if (op == IrOp.open_method_call) {
+      let ref = openRefAt(body, inst);
+      if (ref is OpenRefMethod && ref.classType != null) {
+        let target = prog.resolveSingleMethod(ref.classType as ClassType, ref.key, ref.slotName);
+        return if (target != null) prog.internFunc(target) else -1;
+      }
+      return -1;
+    }
+    if (op == IrOp.open_member_get || op == IrOp.open_member_set) {
+      let ref = openRefAt(body, inst);
+      if (ref is OpenRefMember && ref.classType != null) {
+        let target = prog.resolveSingleAccessor(
+          ref.classType as ClassType,
+          ref.key,
+          op == IrOp.open_member_set,
+        );
+        return if (target != null) prog.internFunc(target) else -1;
+      }
+      return -1;
+    }
+    if (op == IrOp.global_get || op == IrOp.global_set) {
+      let target = this.#resolveGlobalAccessor(inst);
+      return if (target != null) prog.internFunc(target) else -1;
+    }
+    return -1;
+  }
+
+  callArgsOf(inst: i32): GrowableArray<i32> {
+    let body = this.body;
+    let op = body.op(inst);
+    if (op == IrOp.open_member_get) {
+      let out = growable<i32>([body.a[inst]]);
+      return out;
+    }
+    if (op == IrOp.open_member_set) {
+      let start = body.a[inst];
+      let out = growable<i32>([body.extra[start], body.extra[start + 1]]);
+      return out;
+    }
+    if (op == IrOp.global_get) {
+      return new Array<i32>();
+    }
+    if (op == IrOp.global_set) {
+      let out = growable<i32>([body.a[inst]]);
+      return out;
+    }
+    let start = body.a[inst];
+    let argc = body.extra[start];
+    let out = new Array<i32>(argc);
+    for (var i = 0; i < argc; i += 1) {
+      out.push(body.extra[start + 1 + i]);
+    }
+    return out;
+  }
+
+  stringOpOf(inst: i32): inline (ValueStringOpKind, i32, i32, i32) {
+    let body = this.body;
+    let op = body.op(inst);
+    if (op == IrOp.open_member_get) {
+      let ref = openRefAt(body, inst);
+      if (ref is OpenRefMember) {
+        let ct = ref.classType;
+        let key = ref.key;
+        let recv = body.a[inst];
+        if (ct == null || isStringClass(ct)) {
+          if (key == 'utf8' || key == 'utf16' || key == 'codePoints' || key == 'graphemes') {
+            return (ValueStringOpKind.StringView, recv, -1, -1);
+          }
+          if (key == 'isEmpty') {
+            return (ValueStringOpKind.IsEmpty, recv, -1, -1);
+          }
+          if (key == 'length') {
+            return (ValueStringOpKind.Length, recv, -1, -1);
+          }
+        } else if (ct.name == 'StringUtf8View' && key == 'length') {
+          return (ValueStringOpKind.Utf8Length, recv, -1, -1);
+        } else if (ct.name == 'StringUtf16View' && key == 'length') {
+          return (ValueStringOpKind.Utf16Length, recv, -1, -1);
+        }
+      }
+      return (ValueStringOpKind.None, -1, -1, -1);
+    }
+    if (op == IrOp.open_method_call) {
+      let ref = openRefAt(body, inst);
+      if (ref is OpenRefMethod) {
+        let ct = ref.classType;
+        let key = ref.key;
+        let start = body.a[inst];
+        let argc = body.extra[start];
+        if ((ct == null || isStringClass(ct)) && argc == 2) {
+          let recv = body.extra[start + 1];
+          let arg = body.extra[start + 2];
+          if (key == 'startsWith') {
+            return (ValueStringOpKind.StartsWith, recv, arg, -1);
+          }
+          if (key == 'endsWith') {
+            return (ValueStringOpKind.EndsWith, recv, arg, -1);
+          }
+          if (key == 'contains') {
+            return (ValueStringOpKind.Contains, recv, arg, -1);
+          }
+          if (key == '==') {
+            return (ValueStringOpKind.Equals, recv, arg, -1);
+          }
+        } else if (ct != null && argc == 1) {
+          let recv = body.extra[start + 1];
+          if (ct.name == 'StringCodePoints' && key == 'count') {
+            return (ValueStringOpKind.CodePointsCount, recv, -1, -1);
+          }
+          if (ct.name == 'StringGraphemes' && key == 'count') {
+            return (ValueStringOpKind.GraphemesCount, recv, -1, -1);
+          }
+        }
+      }
+      return (ValueStringOpKind.None, -1, -1, -1);
+    }
+    if (op == IrOp.open_eq) {
+      let ref = openRefAt(body, inst);
+      if (ref is OpenRefClass && isStringClass(ref.classType)) {
+        let start = body.a[inst];
+        return (ValueStringOpKind.Equals, body.extra[start], body.extra[start + 1], -1);
+      }
+      return (ValueStringOpKind.None, -1, -1, -1);
+    }
+    if (op == IrOp.call) {
+      let ref = openRefAt(body, inst);
+      if (ref is OpenRefFunc && ref.name == '$templateMatchPrefixSuffix') {
+        let start = body.a[inst];
+        if (body.extra[start] == 3) {
+          return (
+            ValueStringOpKind.TemplateMatchPrefixSuffix,
+            body.extra[start + 1],
+            body.extra[start + 2],
+            body.extra[start + 3],
+          );
+        }
+      } else if (ref is OpenRefTemplateCheck && !ref.isCast) {
+        let start = body.a[inst];
+        if (body.extra[start] >= 1) {
+          return (ValueStringOpKind.TemplateCheck, body.extra[start + 1], -1, -1);
+        }
+      }
+    }
+    return (ValueStringOpKind.None, -1, -1, -1);
+  }
+
+  templateCheckTargetOf(inst: i32): Type | null {
+    let body = this.body;
+    if (body.op(inst) == IrOp.call) {
+      let ref = openRefAt(body, inst);
+      if (ref is OpenRefTemplateCheck && !ref.isCast) {
+        return ref.target;
+      }
+    }
+    return null;
+  }
+
+  clauses(): GrowableArray<ValueClauseRecord> | null {
+    if (!this.#clausesBuilt) {
+      this.#clausesBuilt = true;
+      let sources = this.body.sources;
+      if (sources != null && sources.clauses.length > 0) {
+        let out = new Array<ValueClauseRecord>(sources.clauses.length);
+        for (var i = 0; i < sources.clauses.length; i += 1) {
+          let r = sources.clauses[i];
+          out.push(new ValueClauseRecord(r.clause, r.check, r.first, r.passes, r.isFact, i));
+        }
+        this.#clausesCache = out;
+      }
+    }
+    return this.#clausesCache;
+  }
+
+  oldRanges(): GrowableArray<ValueOldRange> | null {
+    if (!this.#oldsBuilt) {
+      this.#oldsBuilt = true;
+      let sources = this.body.sources;
+      if (sources != null && sources.olds.length > 0) {
+        let out = new Array<ValueOldRange>(sources.olds.length);
+        for (let o in sources.olds) {
+          out.push(new ValueOldRange(o.first, o.last));
+        }
+        this.#oldsCache = out;
+      }
+    }
+    return this.#oldsCache;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// OpenValueProgram
+// ---------------------------------------------------------------------------
+
+/**
+ * Program-level Open ZIR value analysis context: interns canonical class,
+ * field, and function IDs, converts `OpenWriteBounds` to `ValueFuncEffect`s,
+ * detects simple Open ZIR getters, and extracts `ValueInvariantSummaries` from
+ * declared class invariants.
+ */
+export final class OpenValueProgram implements ValueIrProgram {
+  openProgram: OpenProgram;
+  writeBounds: OpenWriteBounds;
+  openWorld: boolean;
+  #invariants = new ValueInvariantSummaries();
+  #fieldIds = new HashMap<String, i32>();
+  #classIds = new HashMap<String, i32>();
+  #classes = new Array<ClassType>();
+  #funcIds = new HashMap<String, i32>();
+  #funcs = new Array<OpenFunction>();
+  #effectCache = new HashMap<i32, ValueFuncEffect>();
+  #viewCache = new HashMap<i32, OpenIrView>();
+  #directFieldCache = new HashMap<String, boolean>();
+
+  new(
+    this.openProgram,
+    this.writeBounds,
+  ) : openWorld = writeBounds.options.openWorld {
+    this.#buildInvariants();
+  }
+
+  hasCalleeBodies: boolean { get { return true; } }
+  invariants: ValueInvariantSummaries | null { get { return this.#invariants; } }
+
+  internField(fieldKey: String): i32 {
+    if (let (true, id) = this.#fieldIds.get(fieldKey)) {
+      return id;
+    }
+    let id = this.#fieldIds.size;
+    this.#fieldIds[fieldKey] = id;
+    return id;
+  }
+
+  internClass(ct: ClassType): i32 {
+    let canon = ct.canonical();
+    let ck = getClassKey(canon) as String;
+    if (let (true, id) = this.#classIds.get(ck)) {
+      return id;
+    }
+    let id = this.#classes.length;
+    this.#classes.push(canon);
+    this.#classIds[ck] = id;
+    return id;
+  }
+
+  internFunc(fn: OpenFunction): i32 {
+    if (let (true, id) = this.#funcIds.get(fn.key)) {
+      return id;
+    }
+    let id = this.#funcs.length;
+    this.#funcs.push(fn);
+    this.#funcIds[fn.key] = id;
+    return id;
+  }
+
+  funcOf(id: i32): OpenFunction | null {
+    return if (id >= 0 && id < this.#funcs.length) this.#funcs[id] else null;
+  }
+
+  /** Whether `(ct, key)` is guaranteed to be a direct field access (not an accessor). */
+  isDirectFieldAccess(ct: ClassType, key: String, isWrite: boolean): boolean {
+    let canon = ct.canonical();
+    let cacheKey = `${getClassKey(canon) as String}|${key}|${if (isWrite) 'w' else 'r'}`;
+    if (let (true, cached) = this.#directFieldCache.get(cacheKey)) {
+      return cached;
+    }
+    let info = lookupFieldInfo(canon, key);
+    if (info == null) {
+      this.#directFieldCache[cacheKey] = false;
+      return false;
+    }
+    let isPrivate = isPrivateMemberName(key);
+    if (!isPrivate && this.openProgram.hierarchy.canHaveExternalSubclasses(canon, this.openWorld)) {
+      this.#directFieldCache[cacheKey] = false;
+      return false;
+    }
+    if (this.openProgram.resolveClassAccessor(canon, key, false, isWrite) != null) {
+      this.#directFieldCache[cacheKey] = false;
+      return false;
+    }
+    if (!isPrivate) {
+      for (let sub in this.openProgram.hierarchy.allSubclasses(canon)) {
+        if (this.openProgram.resolveClassAccessor(sub, key, false, isWrite) != null) {
+          this.#directFieldCache[cacheKey] = false;
+          return false;
+        }
+      }
+    }
+    this.#directFieldCache[cacheKey] = true;
+    return true;
+  }
+
+  resolveSingleMethod(ct: ClassType, key: String, slotName: String): OpenFunction | null {
+    let canon = ct.canonical();
+    let isPrivate = isPrivateMemberName(key);
+    if (isPrivate) {
+      return this.openProgram.resolveClassMethod(canon, key, false, slotName);
+    }
+    if (this.openProgram.hierarchy.canHaveExternalSubclasses(canon, this.openWorld)) {
+      return null;
+    }
+    let overrides = this.openProgram.resolveMethodOverrides(canon, key, slotName);
+    return if (overrides.length == 1) overrides[0] else null;
+  }
+
+  resolveSingleAccessor(ct: ClassType, key: String, isSetter: boolean): OpenFunction | null {
+    let canon = ct.canonical();
+    let isPrivate = isPrivateMemberName(key);
+    if (isPrivate) {
+      return this.openProgram.resolveClassAccessor(canon, key, false, isSetter);
+    }
+    if (this.openProgram.hierarchy.canHaveExternalSubclasses(canon, this.openWorld)) {
+      return null;
+    }
+    var sole = this.openProgram.resolveClassAccessor(canon, key, false, isSetter);
+    for (let sub in this.openProgram.hierarchy.allSubclasses(canon)) {
+      let subAcc = this.openProgram.resolveClassAccessor(sub, key, false, isSetter);
+      if (subAcc == null) {
+        if (sole != null) {
+          return null;
+        }
+      } else if (sole == null) {
+        sole = subAcc;
+      } else if (sole.key != subAcc.key) {
+        return null;
+      }
+    }
+    return sole;
+  }
+
+  resolveSingleInterfaceTarget(ref: OpenRefInterfaceMethod): OpenFunction | null {
+    if (this.openWorld) {
+      return null;
+    }
+    let targets = this.openProgram.resolveInterfaceTargets(ref);
+    return if (targets.length == 1) targets[0] else null;
+  }
+
+  #buildInvariants(): void {
+    for (let {value as entry} in this.openProgram.hierarchy.classes) {
+      let ct = entry.classType;
+      let invs = ct.canonical().invariants;
+      if (invs == null || invs.length == 0) {
+        continue;
+      }
+      let structId = this.internClass(ct);
+      for (let info in invs) {
+        let invBody = lowerInvariantClauseToOpenIr(info.clause, ct, entry.unit.model, true);
+        if (invBody == null) {
+          continue;
+        }
+        let watchedIds = new Array<i32>();
+        let watchedMuts = new Array<boolean>();
+        if (info.isMutable) {
+          for (let wf in info.watchedFields) {
+            let fInfo = lookupFieldInfo(ct, wf);
+            if (fInfo != null) {
+              watchedIds.push(this.internField(openFieldKeyString(ct, wf)));
+              watchedMuts.push(fInfo.isMutable);
+            }
+          }
+        }
+        let invView = new OpenIrView(invBody, this);
+        this.#invariants.add(
+          structId,
+          invView,
+          -1,
+          !info.isMutable,
+          info.isMutable,
+          watchedIds,
+          watchedMuts,
+          this,
+        );
+      }
+    }
+  }
+
+  effectOf(funcId: i32): ValueFuncEffect | null {
+    if (let (true, cached) = this.#effectCache.get(funcId)) {
+      return cached;
+    }
+    let fn = this.funcOf(funcId);
+    if (fn == null) {
+      return null;
+    }
+    let bound = this.writeBounds.ensureBound(fn);
+    let eff = new ValueFuncEffect();
+    let written = bound.leaving;
+    if (written.isAll || bound.suspends != null) {
+      eff.writesUnknown = true;
+    } else {
+      eff.writesArrays = written.elementsCause != null;
+      eff.writesGlobals = written.globals.length > 0;
+      eff.writesMemory = written.hasMemory;
+      for (let fp in written.fields) {
+        let fId = this.internField(fp.field.key);
+        eff.addWrittenField(fId, fp.field.isMutable);
+      }
+    }
+    let read = bound.reads;
+    if (read.isAll || bound.suspends != null) {
+      eff.readsUnknown = true;
+    } else {
+      eff.readsArrays = read.elementsCause != null;
+      eff.readsGlobals = read.globals.length > 0;
+      eff.readsMemory = read.hasMemory;
+      for (let fp in read.fields) {
+        let fId = this.internField(fp.field.key);
+        eff.addReadField(fId);
+      }
+    }
+    if (fn.kind == OpenFunctionKind.Getter || fn.kind == OpenFunctionKind.Method) {
+      let view = this.viewOf(fn);
+      if (view != null) {
+        let (gfId, gfMut, gfPacked) = openGetterFieldOf(view);
+        if (gfId >= 0) {
+          eff.getterFieldId = gfId;
+          eff.getterFieldMutable = gfMut;
+          eff.getterFieldPacked = gfPacked;
+        }
+      }
+    }
+    this.#effectCache[funcId] = eff;
+    return eff;
+  }
+
+  viewOf(fn: OpenFunction): OpenIrView | null {
+    let id = this.internFunc(fn);
+    if (let (true, cached) = this.#viewCache.get(id)) {
+      return cached;
+    }
+    let body = this.openProgram.ensureLowered(fn);
+    if (body == null) {
+      return null;
+    }
+    let view = new OpenIrView(body, this);
+    this.#viewCache[id] = view;
+    return view;
+  }
+
+  bodyOf(funcId: i32): ValueIrView | null {
+    let fn = this.funcOf(funcId);
+    return if (fn != null) this.viewOf(fn) else null;
+  }
+
+  superStructId(structId: i32): i32 {
+    if (structId < 0 || structId >= this.#classes.length) {
+      return -1;
+    }
+    let sup = this.#classes[structId].superType;
+    return if (sup != null) this.internClass(sup) else -1;
+  }
+
+  funcOwnerOf(funcId: i32): ValueFuncOwnerInfo | null {
+    let fn = this.funcOf(funcId);
+    if (fn == null) {
+      return null;
+    }
+    let ct = fn.classType;
+    let mKey = fn.memberKey;
+    let stId = if (ct != null && mKey != null) this.internClass(ct) else -1;
+    return new ValueFuncOwnerInfo(
+      stId,
+      false,
+      fn.kind == OpenFunctionKind.Constructor,
+      mKey != null && isPrivateMemberName(mKey),
+      fn.isStatic,
+      fn.kind == OpenFunctionKind.Closure,
+      fn.kind == OpenFunctionKind.ClauseOnly,
+    );
+  }
+
+  isSameClassPrivateCall(callerFuncId: i32, calleeFuncId: i32): boolean {
+    let caller = this.funcOf(callerFuncId);
+    let callee = this.funcOf(calleeFuncId);
+    if (caller == null || callee == null || caller.classType == null || callee.classType == null) {
+      return false;
+    }
+    let mKey = callee.memberKey;
+    return mKey != null
+      && isPrivateMemberName(mKey)
+      && (callee.classType as ClassType).canonical() === (caller.classType as ClassType).canonical();
+  }
+
+  analyze(
+    fn: OpenFunction,
+    provedClauses: HashSet<NodeId> | null = null,
+    collectGuards: boolean = true,
+  ): OpenValueAnalysis | null {
+    let body = this.openProgram.ensureLowered(fn);
+    if (body == null) {
+      return null;
+    }
+    return new OpenValueAnalysis(this, body, fn, provedClauses, collectGuards);
+  }
+
+  analyzeBody(
+    body: OpenBody,
+    fn: OpenFunction | null = null,
+    provedClauses: HashSet<NodeId> | null = null,
+    collectGuards: boolean = true,
+  ): OpenValueAnalysis {
+    return new OpenValueAnalysis(this, body, fn, provedClauses, collectGuards);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// OpenValueAnalysis
+// ---------------------------------------------------------------------------
+
+/** Runs value analysis over a pre-reachability `OpenBody`. */
+export final class OpenValueAnalysis {
+  #core: ValueAnalysisCore;
+  /** Whether the analysis reached a fixpoint within `SWEEP_LIMIT`. */
+  var isSettled = false;
+  verdicts = new Array<OpenValueVerdict>();
+  guards = new Array<OpenGuardVerdict>();
+  var factCount = 0;
+  var accessCount = 0;
+  var accessesInBounds = 0;
+
+  new(
+    program: OpenValueProgram,
+    body: OpenBody,
+    func: OpenFunction | null = null,
+    provedClauses: HashSet<NodeId> | null = null,
+    collectGuards: boolean = true,
+  ) : #core = runOpenCoreInit(program, body, func, provedClauses, collectGuards) {
+    let core = this.#core;
+    this.isSettled = core.isSettled;
+    this.factCount = core.factCount;
+    this.accessCount = core.accessCount;
+    this.accessesInBounds = core.accessesInBounds;
+    let sources = body.sources;
+    for (let ev in core.verdicts) {
+      if (ev.call < 0) {
+        if (sources != null && ev.record.sourceIndex >= 0 && ev.record.sourceIndex < sources.clauses.length) {
+          this.verdicts.push(new OpenValueVerdict(sources.clauses[ev.record.sourceIndex], -1, null, ev.isDecided));
+        }
+      } else {
+        let callee = program.funcOf(ev.calleeId);
+        if (callee != null) {
+          let calleeBody = callee.body;
+          let cs = calleeBody?.sources ?? null;
+          if (cs != null && ev.record.sourceIndex >= 0 && ev.record.sourceIndex < cs.clauses.length) {
+            this.verdicts.push(new OpenValueVerdict(cs.clauses[ev.record.sourceIndex], ev.call, callee, ev.isDecided));
+          }
+        }
+      }
+    }
+    for (let eg in core.guards) {
+      let callee = program.funcOf(eg.calleeId);
+      if (callee != null) {
+        this.guards.push(new OpenGuardVerdict(eg.call, callee, eg.neverThrows));
+      }
+    }
+  }
+
+  isBlockReachable(b: i32): boolean {
+    return this.#core.isBlockReachable(b);
+  }
+
+  foldedSuccessorOf(b: i32): i32 {
+    return this.#core.foldedSuccessorOf(b);
+  }
+
+  ownRangeOf(inst: i32): Range | null {
+    return this.#core.ownRangeOf(inst);
+  }
+
+  canonicalOf(v: i32): i32 {
+    return this.#core.canonicalOf(v);
+  }
+
+  retFacts(): Facts | null {
+    return this.#core.retFacts();
+  }
+
+  neverTakes(guard: EntryGuard): boolean {
+    return this.#core.neverTakes(guard);
+  }
+
+  decides(record: OpenClauseCheck): boolean {
+    return this.#core.decidesCheck(record.check);
+  }
+
+  isTrapProvedSafe(inst: i32): boolean {
+    return this.#core.isTrapProvedSafe(inst);
+  }
+}
+
+function runOpenCoreInit(
+  program: OpenValueProgram,
+  body: OpenBody,
+  func: OpenFunction | null,
+  provedClauses: HashSet<NodeId> | null,
+  collectGuards: boolean,
+): ValueAnalysisCore {
+  let funcId = if (func != null) program.internFunc(func) else -1;
+  let view = if (func != null && func.body === body) {
+    program.viewOf(func) ?? new OpenIrView(body, program);
+  } else {
+    new OpenIrView(body, program);
+  };
+  return new ValueAnalysisCore(view, program, null, provedClauses, funcId, collectGuards, false);
+}

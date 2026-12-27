@@ -1,42 +1,23 @@
 /**
- * Value analysis over ZIR (docs/design/value-analysis.md): a sound,
- * deterministic abstract interpretation pass that tracks integer ranges,
- * Pentagons ordering (`a < b`, `a <= b`), non-zero facts, short-circuiting
- * boolean tests (`&&` / `||` with range/order joining across `||` paths),
- * field/array-length stability, and pure-call congruence.
+ * Concrete ZIR value analysis adapter (docs/design/value-analysis.md): wraps
+ * `IrBody`, `WasmFunction`, `WasmStruct`, `WasmField`, and `FunctionEffects`
+ * behind `ValueIrView` / `ValueIrProgram` and delegates the abstract
+ * interpretation engine to `value-engine.zena`.
  *
  * Used in two ways:
- *
- * 1. **Check-eliminating ZIR optimizer (`runValueAnalysis`)**: folds
- *    branches (`br_if`, `br_table`) whose outcome is proved and folds
- *    pure trap-free integer instructions whose result is proved to be a
- *    single constant. Eliminates proved `requires` checks, explicit `as`
- *    refinement checks, and unreachable bounds/entry guards (such as
- *    `GrowableArray` index checks after inlining). Never changes which
- *    programs compile.
+ * 1. **Check-eliminating ZIR optimizer (`runValueAnalysis`)** at `-O1`/`-O2`:
+ *    folds proved `br_if`/`br_table` branches to unconditional `br`, and folds
+ *    pure trap-free integer instructions whose range is a single constant.
  * 2. **Query/verification mode (`ValueAnalysis`)**: inspects `IrBody.sources`
- *    (open operations, refinement facts, contract clause checks) and
- *    reports verdicts for clause checks, entry guards, and array accesses.
- *
- * Determinism: blocks are visited in reverse postorder, rewrites apply in
- * block/instruction index order, and all joins/meets are commutative and
- * associative — independent of hash-container iteration order.
+ *    and reports verdicts for clause checks, entry guards, and array accesses.
  */
-
 import {HashMap, HashSet} from 'zena:collections';
-import {div} from 'zena:math';
 import {
   AccessorSignature,
-  BinaryExpression,
   BooleanLiteral,
-  ContractKind,
-  ContractMode,
-  Expression,
-  MemberExpression,
   MethodSignature,
   NodeId,
   NumberLiteral,
-  UnaryExpression,
 } from '../../ast.zena';
 import {
   IrBody,
@@ -47,7 +28,6 @@ import {
   IrRefFunc,
   IrRefGlobal,
   IrRefType,
-  IrScratch,
 } from './ir.zena';
 import {rewriteToBr} from './simplify.zena';
 import {parseI32WithHex, parseI64OrU64Literal} from '../codegen-utils.zena';
@@ -62,419 +42,37 @@ import {
   WasmField,
   WasmFunction,
   WasmGlobal,
-  WasmModule,
   WasmStruct,
   asWasmStruct,
   isWasmConstGlobalInit,
   unwrapConstGlobalExpr,
 } from '../wasm-module.zena';
+import {ClassType, Type} from '../../types.zena';
+import {WellKnown, isWellKnown} from '../../well-known.zena';
+import {isPrivateMemberName} from './invariant-analysis.zena';
 import {
-  ClassType, I16Type, I32Type, I64Type, I8Type, StringLiteralType,
-  TemplateLiteralType, Type, TypeAliasType, U16Type, U32Type, U64Type, U8Type,
-  UnionType, isIntegerType, refinementBase, refinementConditions, unwrapAliases
-} from '../../types.zena';
-import { WellKnown, isWellKnown } from '../../well-known.zena';
-import { isPrivateMemberName } from './invariant-analysis.zena';
+  EntryGuard,
+  Facts,
+  Range,
+  ValueAnalysisCore,
+  ValueClauseRecord,
+  ValueFuncEffect,
+  ValueFuncOwnerInfo,
+  ValueInvariantSummaries,
+  ValueIrData,
+  ValueIrProgram,
+  ValueIrView,
+  ValueOldRange,
+  ValueStringOpKind,
+  ValueStructNewFields,
+  hasCandidateForValueAnalysisData,
+  isFoldablePureIntOp,
+} from './value-engine.zena';
+
+export {EntryGuard, Range} from './value-engine.zena';
 
 let I32_MAX: i64 = 2147483647;
 let I32_MIN = -I32_MAX - 1;
-let U32_MAX: i64 = 4294967295;
-let I64_MAX: i64 = 9223372036854775807;
-let I64_MIN = -I64_MAX - 1;
-
-/** How many times a value's own range may grow before the growing bound widens to its type limit. */
-let GROWTH_LIMIT = 3;
-/** How many sweeps over a body the analysis makes before giving up safely. */
-let SWEEP_LIMIT = 60;
-/** Max nesting depth when looking through chained `&&`/`||` block parameters. */
-let PARAM_ASSUME_DEPTH = 4;
-
-/** Key in `Facts.fields` for array lengths, which never change. */
-let LENGTH_KEY = -2;
-/** Multiplier to pack two instruction ids into one `i64` order key. */
-let VALUE_SPAN: i64 = 4294967296;
-
-/** Closed integer interval `[lo, hi]`, both ends included. */
-export final class Range(lo: i64, hi: i64)
-
-/**
- * Sound string facts derived from a `TemplateLiteralType` / `StringLiteralType`
- * / string-pattern union or from `String` predicate guards (`startsWith`,
- * `endsWith`, `contains`, `!isEmpty`).
- */
-final class StringFacts {
-  minUtf8: i32;
-  maxUtf8: i32;
-  minUtf16: i32;
-  maxUtf16: i32;
-  minCodePoints: i32;
-  maxCodePoints: i32;
-  prefix: String;
-  suffix: String;
-  substrings: GrowableArray<String>;
-  exact: String | null;
-
-  new(
-    this.minUtf8,
-    this.maxUtf8,
-    this.minUtf16,
-    this.maxUtf16,
-    this.minCodePoints,
-    this.maxCodePoints,
-    this.prefix,
-    this.suffix,
-    this.substrings,
-    this.exact
-  );
-
-  same(other: StringFacts): boolean {
-    if (this.minUtf8 != other.minUtf8 || this.maxUtf8 != other.maxUtf8 ||
-        this.minUtf16 != other.minUtf16 || this.maxUtf16 != other.maxUtf16 ||
-        this.minCodePoints != other.minCodePoints || this.maxCodePoints != other.maxCodePoints ||
-        this.prefix != other.prefix || this.suffix != other.suffix ||
-        this.exact != other.exact || this.substrings.length != other.substrings.length) {
-      return false;
-    }
-    for (var i = 0; i < this.substrings.length; i += 1) {
-      if (this.substrings[i] != other.substrings[i]) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  joined(other: StringFacts): StringFacts {
-    let pref = commonPrefixStr(this.prefix, other.prefix);
-    let suff = commonSuffixStr(this.suffix, other.suffix);
-    let subs = new GrowableArray<String>();
-    for (let s in this.substrings) {
-      if (other.guaranteesContains(s) && !subs.contains(s)) {
-        subs.push(s);
-      }
-    }
-    let ex: String | null = if (this.exact != null && other.exact != null &&
-        (this.exact as String) == (other.exact as String)) {
-      this.exact
-    } else {
-      null
-    };
-    return new StringFacts(
-      if (this.minUtf8 < other.minUtf8) this.minUtf8 else other.minUtf8,
-      if (this.maxUtf8 > other.maxUtf8) this.maxUtf8 else other.maxUtf8,
-      if (this.minUtf16 < other.minUtf16) this.minUtf16 else other.minUtf16,
-      if (this.maxUtf16 > other.maxUtf16) this.maxUtf16 else other.maxUtf16,
-      if (this.minCodePoints < other.minCodePoints) this.minCodePoints else other.minCodePoints,
-      if (this.maxCodePoints > other.maxCodePoints) this.maxCodePoints else other.maxCodePoints,
-      pref,
-      suff,
-      subs,
-      ex
-    );
-  }
-
-  guaranteesContains(needle: String): boolean {
-    if (needle.length == 0) { return true; }
-    if (this.exact != null) { return (this.exact as String).contains(needle); }
-    if (this.prefix.contains(needle) || this.suffix.contains(needle)) { return true; }
-    for (let s in this.substrings) {
-      if (s.contains(needle)) { return true; }
-    }
-    return false;
-  }
-
-  /** Intersect with `s.startsWith(p)`; returns null if contradictory. */
-  withPrefix(p: String): StringFacts | null {
-    if (p.length == 0) { return this; }
-    if (this.exact != null) {
-      return if ((this.exact as String).startsWith(p)) this else null;
-    }
-    var newPref = this.prefix;
-    if (p.startsWith(this.prefix)) {
-      newPref = p;
-    } else if (!this.prefix.startsWith(p)) {
-      return null;
-    }
-    let (pU16, pCp) = utf16AndCpCount(p);
-    let min8 = if (p.length > this.minUtf8) p.length else this.minUtf8;
-    if (min8 > this.maxUtf8) { return null; }
-    let min16 = if (pU16 > this.minUtf16) pU16 else this.minUtf16;
-    let minCp = if (pCp > this.minCodePoints) pCp else this.minCodePoints;
-    let subs = new GrowableArray<String>();
-    for (let s in this.substrings) { subs.push(s); }
-    if (!subs.contains(newPref)) { subs.push(newPref); }
-    return new StringFacts(
-      min8, this.maxUtf8, min16, this.maxUtf16, minCp, this.maxCodePoints,
-      newPref, this.suffix, subs, this.exact
-    );
-  }
-
-  /** Intersect with `s.endsWith(q)`; returns null if contradictory. */
-  withSuffix(q: String): StringFacts | null {
-    if (q.length == 0) { return this; }
-    if (this.exact != null) {
-      return if ((this.exact as String).endsWith(q)) this else null;
-    }
-    var newSuff = this.suffix;
-    if (q.endsWith(this.suffix)) {
-      newSuff = q;
-    } else if (!this.suffix.endsWith(q)) {
-      return null;
-    }
-    let (qU16, qCp) = utf16AndCpCount(q);
-    let min8 = if (q.length > this.minUtf8) q.length else this.minUtf8;
-    if (min8 > this.maxUtf8) { return null; }
-    let min16 = if (qU16 > this.minUtf16) qU16 else this.minUtf16;
-    let minCp = if (qCp > this.minCodePoints) qCp else this.minCodePoints;
-    let subs = new GrowableArray<String>();
-    for (let s in this.substrings) { subs.push(s); }
-    if (!subs.contains(newSuff)) { subs.push(newSuff); }
-    return new StringFacts(
-      min8, this.maxUtf8, min16, this.maxUtf16, minCp, this.maxCodePoints,
-      this.prefix, newSuff, subs, this.exact
-    );
-  }
-
-  /** Intersect with `s.contains(m)`; returns null if contradictory. */
-  withContains(m: String): StringFacts | null {
-    if (m.length == 0) { return this; }
-    if (this.exact != null) {
-      return if ((this.exact as String).contains(m)) this else null;
-    }
-    let (mU16, mCp) = utf16AndCpCount(m);
-    let min8 = if (m.length > this.minUtf8) m.length else this.minUtf8;
-    if (min8 > this.maxUtf8) { return null; }
-    let min16 = if (mU16 > this.minUtf16) mU16 else this.minUtf16;
-    let minCp = if (mCp > this.minCodePoints) mCp else this.minCodePoints;
-    let subs = new GrowableArray<String>();
-    for (let s in this.substrings) { subs.push(s); }
-    if (!subs.contains(m)) { subs.push(m); }
-    return new StringFacts(
-      min8, this.maxUtf8, min16, this.maxUtf16, minCp, this.maxCodePoints,
-      this.prefix, this.suffix, subs, this.exact
-    );
-  }
-
-  /** Intersect with `!s.isEmpty`; returns null if contradictory. */
-  withNonEmpty(): StringFacts | null {
-    if (this.maxUtf8 == 0) { return null; }
-    if (this.minUtf8 >= 1) { return this; }
-    return new StringFacts(
-      1, this.maxUtf8,
-      if (this.minUtf16 < 1) 1 else this.minUtf16, this.maxUtf16,
-      if (this.minCodePoints < 1) 1 else this.minCodePoints, this.maxCodePoints,
-      this.prefix, this.suffix, this.substrings, this.exact
-    );
-  }
-}
-
-let UNKNOWN_STRING_FACTS = new StringFacts(
-  0, 2147483647, 0, 2147483647, 0, 2147483647, '', '', new GrowableArray<String>(), null
-);
-
-function commonPrefixStr(a: String, b: String): String {
-  let n = if (a.length < b.length) a.length else b.length;
-  var i = 0;
-  while (i < n && a.getByteAt(i) == b.getByteAt(i)) {
-    i += 1;
-  }
-  return if (i == 0) '' else a.sliceBytes(0, i);
-}
-
-function commonSuffixStr(a: String, b: String): String {
-  let n = if (a.length < b.length) a.length else b.length;
-  var i = 0;
-  while (i < n && a.getByteAt(a.length - 1 - i) == b.getByteAt(b.length - 1 - i)) {
-    i += 1;
-  }
-  return if (i == 0) '' else a.sliceBytes(a.length - i, a.length);
-}
-
-/** Exact `(utf16CodeUnits, unicodeScalars)` counts for a UTF-8 string. */
-function utf16AndCpCount(s: String): inline (i32, i32) {
-  let n = s.length;
-  var i = 0;
-  var u16 = 0;
-  var cp = 0;
-  while (i < n) {
-    let b = s.getByteAt(i);
-    if (b < 128) {
-      u16 += 1;
-      cp += 1;
-      i += 1;
-    } else if (b < 224) {
-      u16 += 1;
-      cp += 1;
-      i += 2;
-    } else if (b < 240) {
-      u16 += 1;
-      cp += 1;
-      i += 3;
-    } else {
-      u16 += 2;
-      cp += 1;
-      i += 4;
-    }
-  }
-  return (u16, cp);
-}
-
-function maxIntHoleBytes(t: Type): i32 {
-  return match (t) {
-    case U8Type: 3
-    case I8Type: 4
-    case U16Type: 5
-    case I16Type: 6
-    case U32Type: 10
-    case I32Type: 11
-    case U64Type: 20
-    case I64Type: 20
-    case _: 0
-  };
-}
-
-function exactStringFacts(s: String) {
-  let (u16, cp) = utf16AndCpCount(s);
-  let subs = new GrowableArray<String>();
-  if (s.length > 0) { subs.push(s); }
-  return new StringFacts(s.length, s.length, u16, u16, cp, cp, s, s, subs, s);
-}
-
-/**
- * Extracts a lower bound on UTF-8 byte length from a simple `where` condition
- * (`!self.isEmpty`, `self.utf8.length >= c`, `self.utf8.length > c`, `self.length >= c`).
- */
-function refinementHoleMinUtf8(alias: TypeAliasType) {
-  var best = 0;
-  for (let clause in refinementConditions(alias)) {
-    let c = clause.condition;
-    if (c is UnaryExpression && c.operator == '!') {
-      let arg = c.argument;
-      if (arg is MemberExpression && arg.property.name == 'isEmpty') {
-        if (best < 1) { best = 1; }
-      }
-    } else if (c is BinaryExpression && (c.operator == '>=' || c.operator == '>')) {
-      let lhs = c.left;
-      let rhs = c.right;
-      if (lhs is MemberExpression && lhs.property.name == 'length' && rhs is NumberLiteral) {
-        if (let (true, n) = parseI32(rhs.raw)) {
-          let minNeeded = if (c.operator == '>') n + 1 else n;
-          if (minNeeded > best) { best = minNeeded; }
-        }
-      }
-    }
-  }
-  return best;
-}
-
-function computeStringFacts(t: Type): StringFacts | null {
-  let u = unwrapAliases(t);
-  if (u is StringLiteralType) {
-    return exactStringFacts(u.value);
-  }
-  if (u is TemplateLiteralType) {
-    var min8 = 0;
-    var max8 = 0;
-    var min16 = 0;
-    var max16 = 0;
-    var minCp = 0;
-    var maxCp = 0;
-    var bounded = true;
-    let subs = new GrowableArray<String>();
-    for (let seg in u.texts) {
-      if (seg.length > 0) {
-        let (u16, cp) = utf16AndCpCount(seg);
-        min8 += seg.length;
-        max8 += seg.length;
-        min16 += u16;
-        max16 += u16;
-        minCp += cp;
-        maxCp += cp;
-        if (!subs.contains(seg)) { subs.push(seg); }
-      }
-    }
-    for (let h in u.types) {
-      let hu = unwrapAliases(h);
-      if (isIntegerType(hu)) {
-        let d = maxIntHoleBytes(hu);
-        min8 += 1;
-        min16 += 1;
-        minCp += 1;
-        max8 += d;
-        max16 += d;
-        maxCp += d;
-      } else if (h is TypeAliasType && h.isStructuralRefinement) {
-        let base = unwrapAliases(refinementBase(h));
-        if (isIntegerType(base)) {
-          let d = maxIntHoleBytes(base);
-          min8 += 1;
-          min16 += 1;
-          minCp += 1;
-          max8 += d;
-          max16 += d;
-          maxCp += d;
-        } else {
-          let sub = computeStringFacts(base);
-          let refMin = refinementHoleMinUtf8(h);
-          if (sub != null) {
-            min8 += if (refMin > sub.minUtf8) refMin else sub.minUtf8;
-            min16 += if (refMin > 0 && sub.minUtf16 == 0) 1 else sub.minUtf16;
-            minCp += if (refMin > 0 && sub.minCodePoints == 0) 1 else sub.minCodePoints;
-            if (sub.maxUtf8 < 2147483647) {
-              max8 += sub.maxUtf8;
-              max16 += sub.maxUtf16;
-              maxCp += sub.maxCodePoints;
-            } else {
-              bounded = false;
-            }
-          } else {
-            min8 += refMin;
-            if (refMin > 0) {
-              min16 += 1;
-              minCp += 1;
-            }
-            bounded = false;
-          }
-        }
-      } else {
-        bounded = false;
-      }
-    }
-    let pref = if (u.texts.length > 0) u.texts[0] else '';
-    let suff = if (u.texts.length > 0) u.texts[u.texts.length - 1] else '';
-    return new StringFacts(
-      min8,
-      if (bounded) max8 else 2147483647,
-      min16,
-      if (bounded) max16 else 2147483647,
-      minCp,
-      if (bounded) maxCp else 2147483647,
-      pref,
-      suff,
-      subs,
-      null
-    );
-  }
-  if (u is UnionType) {
-    var acc: StringFacts | null = null;
-    for (let m in u.types) {
-      let mf = computeStringFacts(m);
-      if (mf == null) { return null; }
-      acc = if (acc == null) mf else acc.joined(mf);
-    }
-    return acc;
-  }
-  return null;
-}
-
-/** `lower <= upper` between two SSA values, or `lower < upper` when `isStrict`. */
-final class Ordering(lower: i32, upper: i32, isStrict: boolean)
-
-function orderKey(lower: i32, upper: i32) {
-  return (lower as i64) * VALUE_SPAN + (upper as i64);
-}
-
-/** A test at the start of a function that throws before any state change. */
-export final class EntryGuard(check: i32, target: i32)
 
 /** What the analysis found for one clause check (query mode). */
 export final class ValueVerdict {
@@ -601,8 +199,7 @@ export final class FunctionEffect {
 
 /**
  * Blocks of `body` from which a returning terminator (`ret`, `ret_multi`,
- * `ret_call`, `ret_call_ref`) is reachable. Instructions in blocks that can
- * only reach `throw` or `unreachable` never execute on a returning call path.
+ * `ret_call`, `ret_call_ref`) is reachable.
  */
 function blocksThatReturn(body: IrBody) {
   let count = body.blocks.length;
@@ -677,7 +274,6 @@ export final class FunctionEffects {
       this.#indexByFunc[funcs[i]] = i;
       this.#byIndex.push(new FunctionEffect());
     }
-    // Reverse call edges (callee -> callers) for fast worklist propagation.
     let callersOf = new Array<GrowableArray<i32>>(n);
     for (var i = 0; i < n; i += 1) {
       callersOf.push(new Array<i32>());
@@ -705,8 +301,8 @@ export final class FunctionEffects {
         for (let inst in body.blocks[b].insts) {
           if (sites != null) {
             let sk = sites.kinds[inst];
-            if (sk != OpenSiteKind.None) {
-              if (sk == OpenSiteKind.Read) {
+            if (sk != 0) {
+              if (sk == 1) {
                 eff.readsUnknown = true;
               } else {
                 eff.writesUnknown = true;
@@ -778,7 +374,6 @@ export final class FunctionEffects {
                 callersOf[cIdx].push(i);
               }
             } else {
-              // Imported or external function without a ZIR body.
               eff.writesUnknown = true;
               eff.readsUnknown = true;
             }
@@ -787,7 +382,6 @@ export final class FunctionEffects {
       }
     }
 
-    // Propagate effects bottom-up via a deterministic worklist.
     let inQueue = new FixedArray<boolean>(n, true);
     let work = new Array<i32>(n);
     for (var i = 0; i < n; i += 1) {
@@ -880,48 +474,33 @@ export final class FunctionEffects {
 // Open-site markings (only populated when `body.sources != null`, i.e. verifier)
 // ---------------------------------------------------------------------------
 
-enum OpenSiteKind {
-  None,
-  Read,
-  Write,
-  Call
-}
-
 final class OpenSites {
-  kinds: FixedArray<OpenSiteKind>;
+  /** `0 = None`, `1 = Read`, `2 = Write`, `3 = Call`. */
+  kinds: FixedArray<i32>;
 
-  new(body: IrBody) : kinds = new FixedArray<OpenSiteKind>(
-    body.instCount(),
-    OpenSiteKind.None
-  ) {
+  new(body: IrBody) : kinds = new FixedArray<i32>(body.instCount(), 0) {
     let sources = body.sources;
     if (sources != null) {
       for (let site in sources.members) {
-        this.#mark(
-          site.first,
-          site.last,
-          if (site.isWrite) OpenSiteKind.Write else OpenSiteKind.Read
-        );
+        this.#mark(site.first, site.last, if (site.isWrite) 2 else 1);
       }
       for (let site in sources.calls) {
-        this.#mark(site.first, site.last, OpenSiteKind.Call);
+        this.#mark(site.first, site.last, 3);
       }
       for (let site in sources.recordReads) {
-        this.#mark(site.first, site.last, OpenSiteKind.Read);
+        this.#mark(site.first, site.last, 1);
       }
       for (let site in sources.equalities) {
-        this.#mark(site.first, site.last, OpenSiteKind.Read);
+        this.#mark(site.first, site.last, 1);
       }
       for (let site in sources.typeTests) {
-        this.#mark(site.first, site.last, OpenSiteKind.Read);
+        this.#mark(site.first, site.last, 1);
       }
       for (let site in sources.interfaceCalls) {
         this.#mark(
           site.first,
           site.last,
-          if (interfaceCallIsReadOnly(
-            site
-          )) OpenSiteKind.Read else OpenSiteKind.Call
+          if (interfaceCallIsReadOnly(site)) 1 else 3,
         );
       }
     }
@@ -930,16 +509,16 @@ final class OpenSites {
       let op = body.op(inst);
       if (op == IrOp.open_eq || op == IrOp.open_type_test || op == IrOp.open_type_cast ||
           op == IrOp.open_member_get) {
-        this.kinds[inst] = OpenSiteKind.Read;
+        this.kinds[inst] = 1;
       } else if (op == IrOp.open_member_set) {
-        this.kinds[inst] = OpenSiteKind.Write;
+        this.kinds[inst] = 2;
       } else if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
-        this.kinds[inst] = OpenSiteKind.Call;
+        this.kinds[inst] = 3;
       }
     }
   }
 
-  #mark(first: i32, last: i32, kind: OpenSiteKind): void {
+  #mark(first: i32, last: i32, kind: i32): void {
     let n = this.kinds.length;
     for (var inst = first; inst <= last && inst < n; inst += 1) {
       if (inst >= 0) {
@@ -961,10 +540,10 @@ function interfaceCallIsReadOnly(site: IrInterfaceCallSite): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Low-level ZIR / arithmetic helpers
+// Low-level concrete ZIR helpers
 // ---------------------------------------------------------------------------
 
-function isRefCast(op: IrOp) {
+function isRefCastOp(op: IrOp) {
   return op == IrOp.ref_as_non_null || op == IrOp.ref_cast;
 }
 
@@ -1016,7 +595,6 @@ function calleeIn(body: IrBody, inst: i32): WasmFunction | null {
   return if (r is IrRefFunc) r.target else null;
 }
 
-/** Compile-time constant value of an immutable module global, when statically initialized. */
 function constGlobalValue(global: WasmGlobal): inline (true, i64) | (false, _) {
   if (!global.isLetBinding || global.isMutable) {
     return (false, _);
@@ -1046,10 +624,29 @@ function constGlobalValue(global: WasmGlobal): inline (true, i64) | (false, _) {
   return (false, _);
 }
 
-/**
- * The `struct_get` of a body that only returns a field of its single
- * parameter, or -1 for any other body.
- */
+function widthOf(type: ValType | null): i32 {
+  if (type is ValTypeI32) {
+    return 32;
+  }
+  if (type is ValTypeI64) {
+    return 64;
+  }
+  return 0;
+}
+
+function isPackedField(field: WasmField) {
+  return field.type is ValTypeI8 || field.type is ValTypeI16;
+}
+
+function isConstructorMethodName(name: String) {
+  return name == '<constructor>'
+    || name.startsWith('<constructor>.')
+    || name == '<ctor-init>'
+    || name.startsWith('<ctor-init>.')
+    || name == '<ctor-body>'
+    || name.startsWith('<ctor-body>.');
+}
+
 function getterRead(body: IrBody): i32 {
   if (body.blocks.length == 0 || body.blocks[0].params.length != 1) {
     return -1;
@@ -1062,7 +659,7 @@ function getterRead(body: IrBody): i32 {
     var read = -1;
     for (var index = 0; index < insts.length - 1; index += 1) {
       let op = body.op(insts[index]);
-      if (op == IrOp.param || op == IrOp.nop || isRefCast(op)) {
+      if (op == IrOp.param || op == IrOp.nop || isRefCastOp(op)) {
         continue;
       }
       if (op != IrOp.struct_get || read >= 0) {
@@ -1075,14 +672,11 @@ function getterRead(body: IrBody): i32 {
       return -1;
     }
     var object = body.a[read];
-    while (isRefCast(body.op(object))) {
+    while (isRefCastOp(body.op(object))) {
       object = body.a[object];
     }
     return if (object == body.blocks[0].params[0]) read else -1;
   }
-  // In verification lowering, a getter on a class with declared invariants or a
-  // refinement return type (such as `NonNegative`) has `isFact` assumption
-  // blocks (including short-circuit branches) before or after `struct_get`.
   let sources = body.sources;
   if (sources == null || sources.clauses.length == 0) {
     return -1;
@@ -1139,7 +733,7 @@ function getterRead(body: IrBody): i32 {
         return -1;
       }
       var object = body.a[val];
-      while (object >= 0 && isRefCast(body.op(object))) {
+      while (object >= 0 && isRefCastOp(body.op(object))) {
         object = body.a[object];
       }
       if (object != body.blocks[0].params[0]) {
@@ -1156,1036 +750,531 @@ function getterRead(body: IrBody): i32 {
   return read;
 }
 
-/**
- * Whether `block` throws before returning or branching on non-fact conditions.
- * Follows unconditional `br` and `isFact` assumption `br_if`s (which
- * verification lowering inserts when evaluating refinement-typed operands of
- * the thrown error).
- */
-function throwsAtEnd(body: IrBody, block: i32, factPass: HashMap<i32, i32> | null): boolean {
-  var cur = block;
-  var steps = 0;
-  while (steps <= body.blocks.length) {
-    steps += 1;
-    let insts = body.blocks[cur].insts;
-    if (insts.length == 0) {
-      return false;
-    }
-    let last = insts[insts.length - 1];
-    let op = body.op(last);
-    if (op == IrOp.throw) {
-      return true;
-    }
-    if (op == IrOp.br) {
-      let succs = body.successors(last);
-      if (succs.length == 1) {
-        cur = succs[0].target;
-        continue;
-      }
-    } else if (op == IrOp.br_if && factPass != null) {
-      if (let (true, passes) = factPass.get(last)) {
-        cur = passes;
-        continue;
+// ---------------------------------------------------------------------------
+// Concrete IR adapter (`ConcreteIrRegistry`, `ConcreteIrView`, `ConcreteIrProgram`)
+// ---------------------------------------------------------------------------
+
+final class ConcreteIrRegistry {
+  #fields = new Array<WasmField>();
+  #structIds = new HashMap<WasmStruct, i32>();
+  #structs = new Array<WasmStruct>();
+  #funcIds = new HashMap<WasmFunction, i32>();
+  #funcs = new Array<WasmFunction>();
+
+  fieldId(field: WasmField): i32 {
+    for (var i = 0; i < this.#fields.length; i += 1) {
+      if (this.#fields[i] === field) {
+        return i;
       }
     }
+    let id = this.#fields.length;
+    this.#fields.push(field);
+    return id;
+  }
+
+  structId(struct: WasmStruct): i32 {
+    if (let (true, id) = this.#structIds.get(struct)) {
+      return id;
+    }
+    let id = this.#structs.length;
+    this.#structs.push(struct);
+    this.#structIds[struct] = id;
+    return id;
+  }
+
+  structOf(id: i32): WasmStruct | null {
+    return if (id >= 0 && id < this.#structs.length) this.#structs[id] else null;
+  }
+
+  funcId(func: WasmFunction): i32 {
+    if (let (true, id) = this.#funcIds.get(func)) {
+      return id;
+    }
+    let id = this.#funcs.length;
+    this.#funcs.push(func);
+    this.#funcIds[func] = id;
+    return id;
+  }
+
+  funcOf(id: i32): WasmFunction | null {
+    return if (id >= 0 && id < this.#funcs.length) this.#funcs[id] else null;
+  }
+}
+
+final class ConcreteIrView implements ValueIrView {
+  #body: IrBody;
+  #reg: ConcreteIrRegistry;
+  #data: ValueIrData;
+  #sites: OpenSites | null;
+  var #clausesCache: GrowableArray<ValueClauseRecord> | null = null;
+  var #clausesBuilt = false;
+  var #oldsCache: GrowableArray<ValueOldRange> | null = null;
+  var #oldsBuilt = false;
+
+  new(body: IrBody, this.#reg)
+    : #body = body,
+      #data = new ValueIrData(
+        body.blocks, body.opcode, body.a, body.b, body.extra, body.instBlock, body.constI64,
+      ),
+      #sites = if (body.sources != null) new OpenSites(body) else null {}
+
+  data: ValueIrData { get { return this.#data; } }
+  hasSources: boolean { get { return this.#body.sources != null; } }
+
+  intWidthOf(inst: i32): i32 {
+    return widthOf(this.#body.resultType(inst));
+  }
+
+  isRefCast(op: IrOp, _inst: i32): boolean {
+    return isRefCastOp(op);
+  }
+
+  openSiteKind(inst: i32): i32 {
+    let sites = this.#sites;
+    return if (sites != null) sites.kinds[inst] else 0;
+  }
+
+  constGlobalValue(inst: i32): inline (true, i64) | (false, _) {
+    let g = globalOf(this.#body, inst);
+    if (g != null) {
+      return constGlobalValue(g);
+    }
+    return (false, _);
+  }
+
+  constStringOf(val: i32): String | null {
+    let sc = this.#body.stringConstants;
+    if (sc != null) {
+      if (let (true, s) = sc.get(val)) {
+        return s;
+      }
+    }
+    return null;
+  }
+
+  stringPatternTypeOf(val: i32): Type | null {
+    let sp = this.#body.stringPatternTypes;
+    if (sp != null) {
+      if (let (true, t) = sp.get(val)) {
+        return t;
+      }
+    }
+    return null;
+  }
+
+  structIdOfValue(val: i32): i32 {
+    let t = this.#body.resultType(val);
+    let st = if (t != null) asWasmStruct(t) else null;
+    return if (st != null) this.#reg.structId(st) else -1;
+  }
+
+  fieldReadOf(inst: i32): inline (i32, boolean, boolean, i32) {
+    let body = this.#body;
+    if (body.op(inst) != IrOp.struct_get) {
+      return (-1, false, false, -1);
+    }
+    let field = fieldOf(body, inst);
+    if (field == null) {
+      return (-1, false, false, -1);
+    }
+    return (this.#reg.fieldId(field), field.isMutable, isPackedField(field), body.a[inst]);
+  }
+
+  fieldWriteOf(inst: i32): inline (i32, boolean, boolean, i32, i32) {
+    let body = this.#body;
+    if (body.op(inst) != IrOp.struct_set) {
+      return (-1, false, false, -1, -1);
+    }
+    let field = fieldOf(body, inst);
+    if (field == null) {
+      return (-2, false, false, -1, -1);
+    }
+    let start = body.a[inst];
+    return (
+      this.#reg.fieldId(field),
+      field.isMutable,
+      isPackedField(field),
+      body.extra[start],
+      body.extra[start + 1],
+    );
+  }
+
+  structNewFieldsOf(inst: i32): ValueStructNewFields | null {
+    let body = this.#body;
+    if (body.op(inst) != IrOp.struct_new) {
+      return null;
+    }
+    let st = structOf(body, inst);
+    if (st == null) {
+      return null;
+    }
+    let start = body.a[inst];
+    let argc = body.extra[start];
+    if (argc != st.fields.length) {
+      return null;
+    }
+    let ids = new Array<i32>(argc);
+    let muts = new Array<boolean>(argc);
+    let packeds = new Array<boolean>(argc);
+    let args = new Array<i32>(argc);
+    for (var i = 0; i < argc; i += 1) {
+      let f = st.fields[i];
+      ids.push(this.#reg.fieldId(f));
+      muts.push(f.isMutable);
+      packeds.push(isPackedField(f));
+      args.push(body.extra[start + 1 + i]);
+    }
+    return new ValueStructNewFields(ids, muts, packeds, args);
+  }
+
+  arrayLenOf(inst: i32): i32 {
+    let body = this.#body;
+    return if (body.op(inst) == IrOp.array_len) body.a[inst] else -1;
+  }
+
+  arrayAllocLenOf(inst: i32): i32 {
+    let body = this.#body;
+    let op = body.op(inst);
+    if (op == IrOp.array_new) {
+      return body.extra[body.a[inst]];
+    }
+    if (op == IrOp.array_new_data) {
+      return body.extra[body.a[inst] + 1];
+    }
+    return -1;
+  }
+
+  arrayAccessOf(inst: i32): inline (i32, i32, boolean) {
+    let body = this.#body;
+    let op = body.op(inst);
+    if (op == IrOp.array_set) {
+      let start = body.a[inst];
+      return (body.extra[start], body.extra[start + 1], true);
+    }
+    if (op == IrOp.array_get || op == IrOp.array_get_u || op == IrOp.array_get_s) {
+      return (body.a[inst], body.b[inst], false);
+    }
+    return (-1, -1, false);
+  }
+
+  isArrayCopy(inst: i32): boolean {
+    return this.#body.op(inst) == IrOp.array_copy;
+  }
+
+  isGlobalWrite(inst: i32): boolean {
+    return this.#body.op(inst) == IrOp.global_set;
+  }
+
+  isMemoryWrite(inst: i32): boolean {
+    let op = this.#body.op(inst);
+    return op == IrOp.i32_store
+      || op == IrOp.i32_store8
+      || op == IrOp.i64_store
+      || op == IrOp.f32_store
+      || op == IrOp.f64_store
+      || op == IrOp.simd_store
+      || op == IrOp.simd_store_lane
+      || op == IrOp.memory_grow;
+  }
+
+  isPureCallInst(_inst: i32): boolean {
     return false;
   }
-  return false;
-}
 
-/**
- * Entry tests of a body that throw before any state change.
- * `checks` has the `br_if`s that are contract clause checks (not plain guards).
- */
-function entryGuards(body: IrBody, checks: HashSet<i32>, effects: FunctionEffects | null) {
-  let guards = new Array<EntryGuard>();
-  let seen = new HashSet<i32>();
-  let pending = new Array<i32>();
-  if (body.blocks.length == 0) {
-    return guards;
-  }
-  var factPass: HashMap<i32, i32> | null = null;
-  let sources = body.sources;
-  if (sources != null && sources.clauses.length > 0) {
-    for (let rec in sources.clauses) {
-      if (rec.isFact) {
-        if (factPass == null) {
-          factPass = new HashMap<i32, i32>();
-        }
-        factPass[rec.check] = rec.passes;
-      }
-    }
-  }
-  pending.push(0);
-  seen.add(0);
-  while (pending.length > 0) {
-    let block = pending.pop();
-    let insts = body.blocks[block].insts;
-    if (insts.length == 0) {
-      continue;
-    }
-    var isQuiet = true;
-    for (var index = 0; index < insts.length - 1; index += 1) {
-      let inst = insts[index];
-      let op = body.op(inst);
-      if (op == IrOp.call) {
-        let callee = calleeIn(body, inst);
-        var changesNothing = false;
-        if (effects != null && callee != null) {
-          let eff = effects.of(callee);
-          if (eff != null) {
-            changesNothing = eff.isReadOnly;
-          }
-        }
-        if (!changesNothing) {
-          isQuiet = false;
-        }
-      } else if (op == IrOp.call_ref
-        || op == IrOp.struct_set
-        || op == IrOp.array_set
-        || op == IrOp.array_copy
-        || op == IrOp.global_set
-        || op == IrOp.i32_store
-        || op == IrOp.i32_store8
-        || op == IrOp.i64_store
-        || op == IrOp.f32_store
-        || op == IrOp.f64_store
-        || op == IrOp.simd_store
-        || op == IrOp.simd_store_lane
-        || op == IrOp.memory_grow
-        || op == IrOp.await_
-        || op == IrOp.yield_) {
-        isQuiet = false;
-      }
-    }
-    let last = insts[insts.length - 1];
-    let op = body.op(last);
-    if (!isQuiet || op != IrOp.br && op != IrOp.br_if) {
-      continue;
-    }
-    for (let successor in body.successors(last)) {
-      if (throwsAtEnd(body, successor.target, factPass)) {
-        if (op == IrOp.br_if && !checks.has(last)) {
-          guards.push(new EntryGuard(last, successor.target));
-        }
-      } else if (!seen.has(successor.target)) {
-        seen.add(successor.target);
-        pending.push(successor.target);
-      }
-    }
-  }
-  return guards;
-}
-
-function minOf(a: i64, b: i64) {
-  return if (a < b) a else b;
-}
-
-function maxOf(a: i64, b: i64) {
-  return if (a > b) a else b;
-}
-
-function widthOf(type: ValType | null): i32 {
-  if (type is ValTypeI32) {
-    return 32;
-  }
-  if (type is ValTypeI64) {
-    return 64;
-  }
-  return 0;
-}
-
-let FULL_I32 = new Range(I32_MIN, I32_MAX);
-let FULL_I64 = new Range(I64_MIN, I64_MAX);
-let BOOL_RANGE = new Range(0, 1);
-let ZERO_RANGE = new Range(0, 0);
-let ONE_RANGE = new Range(1, 1);
-
-function fullRange(width: i32) {
-  return if (width == 32) FULL_I32 else FULL_I64;
-}
-
-function sameRange(a: Range, b: Range) {
-  return a.lo == b.lo && a.hi == b.hi;
-}
-
-function joinRanges(a: Range, b: Range) {
-  return new Range(minOf(a.lo, b.lo), maxOf(a.hi, b.hi));
-}
-
-/** Values in both ranges, or null when empty. */
-function meetRanges(a: Range, b: Range): Range | null {
-  let lo = maxOf(a.lo, b.lo);
-  let hi = minOf(a.hi, b.hi);
-  return if (lo > hi) null else new Range(lo, hi);
-}
-
-/** `value - 1`, saturating at `I64_MIN`. */
-function below(value: i64) {
-  return if (value == I64_MIN) value else value - 1;
-}
-
-/** `value + 1`, saturating at `I64_MAX`. */
-function above(value: i64) {
-  return if (value == I64_MAX) value else value + 1;
-}
-
-/** Whether `a + b` does not overflow or underflow a signed 64-bit integer. */
-function addFitsI64(a: i64, b: i64): boolean {
-  if (b > 0) {
-    return a <= I64_MAX - b;
-  }
-  if (b < 0) {
-    return a >= I64_MIN - b;
-  }
-  return true;
-}
-
-/** Whether `a - b` does not overflow or underflow a signed 64-bit integer. */
-function subFitsI64(a: i64, b: i64): boolean {
-  if (b > 0) {
-    return a >= I64_MIN + b;
-  }
-  if (b < 0) {
-    return a <= I64_MAX + b;
-  }
-  return true;
-}
-
-/** Range fitted to `width` bits, or the full type range when wrapping occurs. */
-function fitted(lo: i64, hi: i64, width: i32) {
-  let full = fullRange(width);
-  return if (lo < full.lo || hi > full.hi) full else new Range(lo, hi);
-}
-
-/** Comparison order as written. */
-enum Order {
-  None,
-  Less,
-  LessOrEqual,
-  Greater,
-  GreaterOrEqual,
-  Equal,
-  NotEqual
-}
-
-function signedOrder(op: IrOp) {
-  if (op == IrOp.i32_lt_s || op == IrOp.i64_lt_s) {
-    return Order.Less;
-  }
-  if (op == IrOp.i32_le_s || op == IrOp.i64_le_s) {
-    return Order.LessOrEqual;
-  }
-  if (op == IrOp.i32_gt_s || op == IrOp.i64_gt_s) {
-    return Order.Greater;
-  }
-  if (op == IrOp.i32_ge_s || op == IrOp.i64_ge_s) {
-    return Order.GreaterOrEqual;
-  }
-  if (op == IrOp.i32_eq || op == IrOp.i64_eq) {
-    return Order.Equal;
-  }
-  if (op == IrOp.i32_ne || op == IrOp.i64_ne) {
-    return Order.NotEqual;
-  }
-  return Order.None;
-}
-
-function unsignedOrder(op: IrOp) {
-  if (op == IrOp.i32_lt_u || op == IrOp.i64_lt_u) {
-    return Order.Less;
-  }
-  if (op == IrOp.i32_le_u || op == IrOp.i64_le_u) {
-    return Order.LessOrEqual;
-  }
-  if (op == IrOp.i32_gt_u || op == IrOp.i64_gt_u) {
-    return Order.Greater;
-  }
-  if (op == IrOp.i32_ge_u || op == IrOp.i64_ge_u) {
-    return Order.GreaterOrEqual;
-  }
-  return Order.None;
-}
-
-function isBinaryRangeOp(op: IrOp) {
-  return signedOrder(op) != Order.None
-    || unsignedOrder(op) != Order.None
-    || op == IrOp.i32_add
-    || op == IrOp.i64_add
-    || op == IrOp.i32_sub
-    || op == IrOp.i64_sub
-    || op == IrOp.i32_mul
-    || op == IrOp.i64_mul
-    || op == IrOp.i32_and
-    || op == IrOp.i64_and
-    || op == IrOp.i32_or
-    || op == IrOp.i64_or
-    || op == IrOp.i32_xor
-    || op == IrOp.i64_xor
-    || op == IrOp.i32_rem_s
-    || op == IrOp.i64_rem_s
-    || op == IrOp.i32_rem_u
-    || op == IrOp.i64_rem_u
-    || op == IrOp.i32_div_s
-    || op == IrOp.i64_div_s
-    || op == IrOp.i32_div_u
-    || op == IrOp.i64_div_u
-    || op == IrOp.i32_shr_u
-    || op == IrOp.i64_shr_u
-    || op == IrOp.i32_shr_s
-    || op == IrOp.i64_shr_s;
-}
-
-function opposite(order: Order) {
-  if (order == Order.Less) {
-    return Order.GreaterOrEqual;
-  }
-  if (order == Order.LessOrEqual) {
-    return Order.Greater;
-  }
-  if (order == Order.Greater) {
-    return Order.LessOrEqual;
-  }
-  if (order == Order.GreaterOrEqual) {
-    return Order.Less;
-  }
-  if (order == Order.Equal) {
-    return Order.NotEqual;
-  }
-  if (order == Order.NotEqual) {
-    return Order.Equal;
-  }
-  return Order.None;
-}
-
-/** 1 when `order` holds for all pairs in `(x, y)`, 0 when for none, -1 otherwise. */
-function decide(order: Order, x: Range, y: Range): i32 {
-  if (order == Order.Less) {
-    return if (x.hi < y.lo) 1 else if (x.lo >= y.hi) 0 else -1;
-  }
-  if (order == Order.LessOrEqual) {
-    return if (x.hi <= y.lo) 1 else if (x.lo > y.hi) 0 else -1;
-  }
-  if (order == Order.Greater) {
-    return decide(Order.Less, y, x);
-  }
-  if (order == Order.GreaterOrEqual) {
-    return decide(Order.LessOrEqual, y, x);
-  }
-  if (order == Order.Equal) {
-    if (x.lo == x.hi && y.lo == y.hi && x.lo == y.lo) {
-      return 1;
-    }
-    return if (x.hi < y.lo || y.hi < x.lo) 0 else -1;
-  }
-  if (order == Order.NotEqual) {
-    let eq = decide(Order.Equal, x, y);
-    return if (eq < 0) -1 else 1 - eq;
-  }
-  return -1;
-}
-
-/**
- * Pure, trap-free integer instructions that can be folded in place to a
- * constant when their `#own` range settles to a singleton `[c, c]`.
- */
-function isFoldablePureIntOp(op: IrOp): boolean {
-  if (op == IrOp.i32_eqz || op == IrOp.i64_eqz) {
-    return true;
-  }
-  if (signedOrder(op) != Order.None || unsignedOrder(op) != Order.None) {
-    return true;
-  }
-  return op == IrOp.i32_add
-    || op == IrOp.i32_sub
-    || op == IrOp.i32_mul
-    || op == IrOp.i32_and
-    || op == IrOp.i32_or
-    || op == IrOp.i32_xor
-    || op == IrOp.i32_shl
-    || op == IrOp.i32_shr_s
-    || op == IrOp.i32_shr_u
-    || op == IrOp.i64_add
-    || op == IrOp.i64_sub
-    || op == IrOp.i64_mul
-    || op == IrOp.i64_and
-    || op == IrOp.i64_or
-    || op == IrOp.i64_xor
-    || op == IrOp.i64_shl
-    || op == IrOp.i64_shr_s
-    || op == IrOp.i64_shr_u
-    || op == IrOp.i64_extend_i32_s
-    || op == IrOp.i64_extend_i32_u
-    || op == IrOp.i32_wrap_i64;
-}
-
-// ---------------------------------------------------------------------------
-// Abstract state (`Facts`) with lazy sub-maps for low GC pressure
-// ---------------------------------------------------------------------------
-
-/** Cached result of a read-only call, with the callee's effect for selective invalidation. */
-final class CachedCall(value: i32, effect: FunctionEffect)
-
-/** Path-sensitive facts at a program point, beyond each value's own range. */
-final class Facts {
-  /** Narrowed ranges by canonical value id. */
-  var ranges: HashMap<i32, Range> | null = null;
-  /**
-   * By field key (`fieldNum * 2 + isMutable`, or `LENGTH_KEY` for array lengths),
-   * then by object value id -> held canonical value id.
-   */
-  var fields: HashMap<i32, HashMap<i32, i32>> | null = null;
-  /** Read-only call results keyed by `calleeNum,arg0,arg1,...`. */
-  var calls: HashMap<String, CachedCall> | null = null;
-  /** Values proved non-zero where an interval cannot express `!= 0`. */
-  var nonZero: HashSet<i32> | null = null;
-  /** Pentagons orders (`lower <= upper` / `lower < upper`), keyed by `orderKey`. */
-  var orders: HashMap<i64, Ordering> | null = null;
-  /** String bounds/content facts keyed by canonical string object id. */
-  var strings: HashMap<i32, StringFacts> | null = null;
-  /** Maps a String view (`utf8`/`utf16`/`codePoints`/`graphemes`) SSA id back to its String object id. */
-  var stringViews: HashMap<i32, i32> | null = null;
-  /** Whether no path to here has written mutable state. */
-  var atEntry = true;
-  /**
-   * Whether the enclosing class's mutable `#`-private invariants currently
-   * hold on `this` (true on entry to non-private methods and after re-entrant
-   * calls/`await`; false after writing a watched field or calling a mutating
-   * `#`-private helper).
-   */
-  var mutableInvariantsHold = false;
-
-  ensureRanges(): HashMap<i32, Range> {
-    var m = this.ranges;
-    if (m == null) {
-      m = new HashMap<i32, Range>();
-      this.ranges = m;
-    }
-    return m;
-  }
-
-  ensureFields(): HashMap<i32, HashMap<i32, i32>> {
-    var m = this.fields;
-    if (m == null) {
-      m = new HashMap<i32, HashMap<i32, i32>>();
-      this.fields = m;
-    }
-    return m;
-  }
-
-  ensureCalls(): HashMap<String, CachedCall> {
-    var m = this.calls;
-    if (m == null) {
-      m = new HashMap<String, CachedCall>();
-      this.calls = m;
-    }
-    return m;
-  }
-
-  ensureNonZero(): HashSet<i32> {
-    var s = this.nonZero;
-    if (s == null) {
-      s = new HashSet<i32>();
-      this.nonZero = s;
-    }
-    return s;
-  }
-
-  ensureOrders(): HashMap<i64, Ordering> {
-    var m = this.orders;
-    if (m == null) {
-      m = new HashMap<i64, Ordering>();
-      this.orders = m;
-    }
-    return m;
-  }
-
-  ensureStrings(): HashMap<i32, StringFacts> {
-    var m = this.strings;
-    if (m == null) {
-      m = new HashMap<i32, StringFacts>();
-      this.strings = m;
-    }
-    return m;
-  }
-
-  ensureStringViews(): HashMap<i32, i32> {
-    var m = this.stringViews;
-    if (m == null) {
-      m = new HashMap<i32, i32>();
-      this.stringViews = m;
-    }
-    return m;
-  }
-
-  hasNonZero(v: i32): boolean {
-    let s = this.nonZero;
-    return s != null && s.has(v);
-  }
-
-  addNonZero(v: i32): void {
-    this.ensureNonZero().add(v);
-  }
-
-  /** Records `lower <= upper` (or `lower < upper` when `isStrict`). */
-  order(lower: i32, upper: i32, isStrict: boolean): void {
-    if (lower == upper) {
-      return;
-    }
-    let map = this.ensureOrders();
-    let key = orderKey(lower, upper);
-    if (let (true, held) = map.get(key)) {
-      if (held.isStrict || !isStrict) {
-        return;
-      }
-    }
-    map[key] = new Ordering(lower, upper, isStrict);
-  }
-
-  copy(): Facts {
-    let copy = new Facts();
-    copy.atEntry = this.atEntry;
-    copy.mutableInvariantsHold = this.mutableInvariantsHold;
-    let nz = this.nonZero;
-    if (nz != null && nz.size > 0) {
-      let dst = copy.ensureNonZero();
-      for (let v in nz) {
-        dst.add(v);
-      }
-    }
-    let ord = this.orders;
-    if (ord != null && ord.size > 0) {
-      let dst = copy.ensureOrders();
-      for (let {key, value} in ord) {
-        dst[key] = value;
-      }
-    }
-    let rng = this.ranges;
-    if (rng != null && rng.size > 0) {
-      let dst = copy.ensureRanges();
-      for (let {key, value} in rng) {
-        dst[key] = value;
-      }
-    }
-    let cls = this.calls;
-    if (cls != null && cls.size > 0) {
-      let dst = copy.ensureCalls();
-      for (let {key, value} in cls) {
-        dst[key] = value;
-      }
-    }
-    let fld = this.fields;
-    if (fld != null && fld.size > 0) {
-      let dst = copy.ensureFields();
-      for (let {key, value} in fld) {
-        let held = new HashMap<i32, i32>();
-        for (let entry in value) {
-          held[entry.key] = entry.value;
-        }
-        dst[key] = held;
-      }
-    }
-    let strs = this.strings;
-    if (strs != null && strs.size > 0) {
-      let dst = copy.ensureStrings();
-      for (let {key, value} in strs) {
-        dst[key] = value;
-      }
-    }
-    let sv = this.stringViews;
-    if (sv != null && sv.size > 0) {
-      let dst = copy.ensureStringViews();
-      for (let {key, value} in sv) {
-        dst[key] = value;
-      }
-    }
-    return copy;
-  }
-
-  /** Join (least upper bound) of two abstract states. */
-  joined(other: Facts): Facts {
-    let joined = new Facts();
-    joined.atEntry = this.atEntry && other.atEntry;
-    joined.mutableInvariantsHold =
-      this.mutableInvariantsHold && other.mutableInvariantsHold;
-
-    let nzA = this.nonZero;
-    let nzB = other.nonZero;
-    if (nzA != null && nzB != null && nzA.size > 0 && nzB.size > 0) {
-      for (let v in nzA) {
-        if (nzB.has(v)) {
-          joined.ensureNonZero().add(v);
-        }
-      }
-    }
-
-    let ordA = this.orders;
-    let ordB = other.orders;
-    if (ordA != null && ordB != null && ordA.size > 0 && ordB.size > 0) {
-      for (let {key, value} in ordA) {
-        if (let (true, theirs) = ordB.get(key)) {
-          joined.ensureOrders()[key] = if (value.isStrict) theirs else value;
-        }
-      }
-    }
-
-    let rngA = this.ranges;
-    let rngB = other.ranges;
-    if (rngA != null && rngB != null && rngA.size > 0 && rngB.size > 0) {
-      for (let {key, value} in rngA) {
-        if (let (true, theirs) = rngB.get(key)) {
-          joined.ensureRanges()[key] = joinRanges(value, theirs);
-        }
-      }
-    }
-
-    let clsA = this.calls;
-    let clsB = other.calls;
-    if (clsA != null && clsB != null && clsA.size > 0 && clsB.size > 0) {
-      for (let {key, value} in clsA) {
-        if (let (true, theirs) = clsB.get(key)) {
-          if (theirs.value == value.value) {
-            joined.ensureCalls()[key] = value;
-          }
-        }
-      }
-    }
-
-    let fldA = this.fields;
-    let fldB = other.fields;
-    if (fldA != null && fldB != null && fldA.size > 0 && fldB.size > 0) {
-      for (let {key, value} in fldA) {
-        if (let (true, theirs) = fldB.get(key)) {
-          var held: HashMap<i32, i32> | null = null;
-          for (let entry in value) {
-            if (let (true, theirValue) = theirs.get(entry.key)) {
-              if (theirValue == entry.value) {
-                if (held == null) {
-                  held = new HashMap<i32, i32>();
-                }
-                held[entry.key] = entry.value;
-              }
-            }
-          }
-          if (held != null) {
-            joined.ensureFields()[key] = held;
-          }
-        }
-      }
-    }
-    let strA = this.strings;
-    let strB = other.strings;
-    if (strA != null && strB != null && strA.size > 0 && strB.size > 0) {
-      for (let {key, value} in strA) {
-        if (let (true, theirs) = strB.get(key)) {
-          joined.ensureStrings()[key] = value.joined(theirs);
-        }
-      }
-    }
-    let svA = this.stringViews;
-    let svB = other.stringViews;
-    if (svA != null && svB != null && svA.size > 0 && svB.size > 0) {
-      for (let {key, value} in svA) {
-        if (let (true, theirs) = svB.get(key)) {
-          if (theirs == value) {
-            joined.ensureStringViews()[key] = value;
-          }
-        }
-      }
-    }
-    return joined;
-  }
-
-  same(other: Facts): boolean {
-    if (this.atEntry != other.atEntry
-      || this.mutableInvariantsHold != other.mutableInvariantsHold) {
-      return false;
-    }
-    let rngSizeA = if (this.ranges
-      != null) (this.ranges as HashMap<i32, Range>).size else 0;
-    let rngSizeB = if (other.ranges
-      != null) (other.ranges as HashMap<i32, Range>).size else 0;
-    if (rngSizeA != rngSizeB) {
-      return false;
-    }
-    let fldSizeA = if (this.fields
-      != null) (this.fields as HashMap<i32, HashMap<i32, i32>>).size else 0;
-    let fldSizeB = if (other.fields
-      != null) (other.fields as HashMap<i32, HashMap<i32, i32>>).size else 0;
-    if (fldSizeA != fldSizeB) {
-      return false;
-    }
-    let clsSizeA = if (this.calls
-      != null) (this.calls as HashMap<String, CachedCall>).size else 0;
-    let clsSizeB = if (other.calls
-      != null) (other.calls as HashMap<String, CachedCall>).size else 0;
-    if (clsSizeA != clsSizeB) {
-      return false;
-    }
-    let nzSizeA = if (this.nonZero
-      != null) (this.nonZero as HashSet<i32>).size else 0;
-    let nzSizeB = if (other.nonZero
-      != null) (other.nonZero as HashSet<i32>).size else 0;
-    if (nzSizeA != nzSizeB) {
-      return false;
-    }
-    let ordSizeA = if (this.orders
-      != null) (this.orders as HashMap<i64, Ordering>).size else 0;
-    let ordSizeB = if (other.orders
-      != null) (other.orders as HashMap<i64, Ordering>).size else 0;
-    if (ordSizeA != ordSizeB) {
-      return false;
-    }
-    let strSizeA = if (this.strings
-      != null) (this.strings as HashMap<i32, StringFacts>).size else 0;
-    let strSizeB = if (other.strings
-      != null) (other.strings as HashMap<i32, StringFacts>).size else 0;
-    if (strSizeA != strSizeB) {
-      return false;
-    }
-    let svSizeA = if (this.stringViews
-      != null) (this.stringViews as HashMap<i32, i32>).size else 0;
-    let svSizeB = if (other.stringViews
-      != null) (other.stringViews as HashMap<i32, i32>).size else 0;
-    if (svSizeA != svSizeB) {
-      return false;
-    }
-
-    if (ordSizeA > 0) {
-      let ordA = this.orders as HashMap<i64, Ordering>;
-      let ordB = other.orders as HashMap<i64, Ordering>;
-      for (let {key, value} in ordA) {
-        if (let (true, theirs) = ordB.get(key)) {
-          if (theirs.isStrict != value.isStrict) {
-            return false;
-          }
-        } else {
-          return false;
-        }
-      }
-    }
-    if (nzSizeA > 0) {
-      let nzA = this.nonZero as HashSet<i32>;
-      let nzB = other.nonZero as HashSet<i32>;
-      for (let v in nzA) {
-        if (!nzB.has(v)) {
-          return false;
-        }
-      }
-    }
-    if (clsSizeA > 0) {
-      let clsA = this.calls as HashMap<String, CachedCall>;
-      let clsB = other.calls as HashMap<String, CachedCall>;
-      for (let {key, value} in clsA) {
-        if (let (true, theirs) = clsB.get(key)) {
-          if (theirs.value != value.value) {
-            return false;
-          }
-        } else {
-          return false;
-        }
-      }
-    }
-    if (rngSizeA > 0) {
-      let rngA = this.ranges as HashMap<i32, Range>;
-      let rngB = other.ranges as HashMap<i32, Range>;
-      for (let {key, value} in rngA) {
-        if (let (true, theirs) = rngB.get(key)) {
-          if (!sameRange(theirs, value)) {
-            return false;
-          }
-        } else {
-          return false;
-        }
-      }
-    }
-    if (fldSizeA > 0) {
-      let fldA = this.fields as HashMap<i32, HashMap<i32, i32>>;
-      let fldB = other.fields as HashMap<i32, HashMap<i32, i32>>;
-      for (let {key, value} in fldA) {
-        if (let (true, theirs) = fldB.get(key)) {
-          if (theirs.size != value.size) {
-            return false;
-          }
-          for (let entry in value) {
-            if ((theirs.get(entry.key) ?? -1) != entry.value) {
-              return false;
-            }
-          }
-        } else {
-          return false;
-        }
-      }
-    }
-    if (strSizeA > 0) {
-      let strA = this.strings as HashMap<i32, StringFacts>;
-      let strB = other.strings as HashMap<i32, StringFacts>;
-      for (let {key, value} in strA) {
-        if (let (true, theirs) = strB.get(key)) {
-          if (!value.same(theirs)) {
-            return false;
-          }
-        } else {
-          return false;
-        }
-      }
-    }
-    if (svSizeA > 0) {
-      let svA = this.stringViews as HashMap<i32, i32>;
-      let svB = other.stringViews as HashMap<i32, i32>;
-      for (let {key, value} in svA) {
-        if ((svB.get(key) ?? -1) != value) {
-          return false;
-        }
-      }
-    }
-    return true;
-  }
-
-  /** Forgets all mutable struct fields and all cached calls that read mutable state. */
-  forgetMutableFields(): void {
-    this.atEntry = false;
-    let cls = this.calls;
-    if (cls != null && cls.size > 0) {
-      let drop = new Array<String>();
-      for (let {key, value} in cls) {
-        if (!value.effect.isCompletelyPure) {
-          drop.push(key);
-        }
-      }
-      for (let k in drop) {
-        cls.delete(k);
-      }
-    }
-    let fld = this.fields;
-    if (fld != null && fld.size > 0) {
-      let mutable = new Array<i32>();
-      for (let {key} in fld) {
-        if (key >= 0 && (key & 1) == 1) {
-          mutable.push(key);
-        }
-      }
-      for (let k in mutable) {
-        fld.delete(k);
-      }
-    }
-  }
-
-  /** Drops cached calls whose read set includes `field`. */
-  invalidateCallsReadingField(field: WasmField): void {
-    this.atEntry = false;
-    let cls = this.calls;
-    if (cls == null || cls.size == 0) {
-      return;
-    }
-    let drop = new Array<String>();
-    for (let {key, value} in cls) {
-      if (value.effect.readsField(field)) {
-        drop.push(key);
-      }
-    }
-    for (let k in drop) {
-      cls.delete(k);
-    }
-  }
-
-  /** Drops cached calls that read array elements. */
-  invalidateCallsReadingArrays(): void {
-    this.atEntry = false;
-    let cls = this.calls;
-    if (cls == null || cls.size == 0) {
-      return;
-    }
-    let drop = new Array<String>();
-    for (let {key, value} in cls) {
-      if (value.effect.readsUnknown || value.effect.readsArrays) {
-        drop.push(key);
-      }
-    }
-    for (let k in drop) {
-      cls.delete(k);
-    }
-  }
-
-  /** Drops cached calls that read mutable globals. */
-  invalidateCallsReadingGlobals(): void {
-    this.atEntry = false;
-    let cls = this.calls;
-    if (cls == null || cls.size == 0) {
-      return;
-    }
-    let drop = new Array<String>();
-    for (let {key, value} in cls) {
-      if (value.effect.readsUnknown || value.effect.readsGlobals) {
-        drop.push(key);
-      }
-    }
-    for (let k in drop) {
-      cls.delete(k);
-    }
-  }
-
-  /** Drops cached calls that read linear memory. */
-  invalidateCallsReadingMemory(): void {
-    this.atEntry = false;
-    let cls = this.calls;
-    if (cls == null || cls.size == 0) {
-      return;
-    }
-    let drop = new Array<String>();
-    for (let {key, value} in cls) {
-      if (value.effect.readsUnknown || value.effect.readsMemory) {
-        drop.push(key);
-      }
-    }
-    for (let k in drop) {
-      cls.delete(k);
-    }
-  }
-
-  /** Drops cached calls invalidated by a callee with `writer` effects. */
-  invalidateCallsByEffect(writer: FunctionEffect): void {
-    this.atEntry = false;
-    let cls = this.calls;
-    if (cls == null || cls.size == 0) {
-      return;
-    }
-    let drop = new Array<String>();
-    for (let {key, value} in cls) {
-      if (value.effect.invalidatedBy(writer)) {
-        drop.push(key);
-      }
-    }
-    for (let k in drop) {
-      cls.delete(k);
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// CFG edge and interprocedural caller context
-// ---------------------------------------------------------------------------
-
-final class Edge {
-  source: i32;
-  target: i32;
-  /** Index in `body.extra` where this edge's branch arguments start. */
-  argStart: i32;
-  /** Index among the source terminator's successors (0 for then / 1 for else). */
-  succIndex: i32;
-  /** Facts flowing along this edge, or null while unreached. */
-  var facts: Facts | null = null;
-
-  new(this.source, this.target, this.argStart, this.succIndex) {}
-}
-
-/** Caller context when analyzing a callee's `requires` / entry guards at a call site. */
-final class Outer {
-  analysis: ValueAnalysis;
-  facts: Facts;
-  values: GrowableArray<i32>;
-
-  new(this.analysis, this.facts, this.values) {}
-}
-
-// ---------------------------------------------------------------------------
-// Class invariant summaries extracted from per-class invariant ZIR bodies
-// ---------------------------------------------------------------------------
-
-/** One step along a path from `this` (`struct_get` or `array_len`). */
-final class InvariantStep(field: WasmField | null, isArrayLen: boolean)
-
-/** Extracted range fact on a path from `this`. */
-final class PathRange(
-  steps: GrowableArray<InvariantStep>,
-  range: Range,
-  isMutable: boolean
-)
-
-/** Extracted non-zero fact on a path from `this`. */
-final class PathNonZero(
-  steps: GrowableArray<InvariantStep>,
-  isMutable: boolean
-)
-
-/** Extracted ordering fact `lower <= upper` (or `<` when `isStrict`) between paths from `this`. */
-final class PathOrder(
-  lower: GrowableArray<InvariantStep>,
-  upper: GrowableArray<InvariantStep>,
-  isStrict: boolean,
-  isMutable: boolean
-)
-
-/** Symbolic invariant facts for one class struct, extracted from its ZIR invariant body. */
-export final class ClassInvariantSummary {
-  struct: WasmStruct;
-  ranges = new Array<PathRange>();
-  nonZeros = new Array<PathNonZero>();
-  orders = new Array<PathOrder>();
-  referencedFields = new Array<WasmField>();
-  watchedFields = new Array<WasmField>();
-
-  new(this.struct);
-
-  noteField(field: WasmField): void {
-    for (let existing in this.referencedFields) {
-      if (existing === field) {
-        return;
-      }
-    }
-    this.referencedFields.push(field);
-  }
-
-  addWatchedField(field: WasmField): void {
-    for (let existing in this.watchedFields) {
-      if (existing === field) {
-        return;
-      }
-    }
-    this.watchedFields.push(field);
-  }
-
-  hasWatchedField(field: WasmField): boolean {
-    for (let existing in this.watchedFields) {
-      if (existing === field) {
-        return true;
-      }
-    }
+  isSuspendCallInst(_inst: i32): boolean {
     return false;
   }
-}
 
-function isConstructorMethodName(name: String) {
-  return name == '<constructor>'
-    || name.startsWith('<constructor>.')
-    || name == '<ctor-init>'
-    || name.startsWith('<ctor-init>.')
-    || name == '<ctor-body>'
-    || name.startsWith('<ctor-body>.');
-}
-
-function pathHasMutableField(steps: GrowableArray<InvariantStep>): boolean {
-  for (let step in steps) {
-    let f = step.field;
-    if (f != null && f.isMutable) {
-      return true;
-    }
+  isCallInst(inst: i32): boolean {
+    let op = this.#body.op(inst);
+    return op == IrOp.call || op == IrOp.call_ref;
   }
-  return false;
+
+  callTargetOf(inst: i32): i32 {
+    let body = this.#body;
+    if (body.op(inst) != IrOp.call) {
+      return -1;
+    }
+    let callee = calleeIn(body, inst);
+    return if (callee != null) this.#reg.funcId(callee) else -1;
+  }
+
+  callArgsOf(inst: i32): GrowableArray<i32> {
+    let body = this.#body;
+    let start = body.a[inst];
+    let argc = body.extra[start];
+    let out = new Array<i32>(argc);
+    for (var i = 0; i < argc; i += 1) {
+      out.push(body.extra[start + 1 + i]);
+    }
+    return out;
+  }
+
+  stringOpOf(inst: i32): inline (ValueStringOpKind, i32, i32, i32) {
+    let body = this.#body;
+    if (body.op(inst) != IrOp.call) {
+      return (ValueStringOpKind.None, -1, -1, -1);
+    }
+    let callee = calleeIn(body, inst);
+    if (callee == null) {
+      return (ValueStringOpKind.None, -1, -1, -1);
+    }
+    let start = body.a[inst];
+    let argc = body.extra[start];
+    let ct = callee.classType;
+    let mName = callee.methodName;
+    if (ct != null && mName != null) {
+      if (isWellKnown(WellKnown.StringClass, ct.name, ct.sourcePath)) {
+        if (argc == 1) {
+          let recv = body.extra[start + 1];
+          if (mName == 'get#utf8' || mName == 'get#utf16' ||
+              mName == 'get#codePoints' || mName == 'get#graphemes') {
+            return (ValueStringOpKind.StringView, recv, -1, -1);
+          }
+          if (mName == 'get#isEmpty') {
+            return (ValueStringOpKind.IsEmpty, recv, -1, -1);
+          }
+          if (mName == 'get#length') {
+            return (ValueStringOpKind.Length, recv, -1, -1);
+          }
+        } else if (argc == 2) {
+          let recv = body.extra[start + 1];
+          let arg = body.extra[start + 2];
+          if (mName == 'startsWith') {
+            return (ValueStringOpKind.StartsWith, recv, arg, -1);
+          }
+          if (mName == 'endsWith') {
+            return (ValueStringOpKind.EndsWith, recv, arg, -1);
+          }
+          if (mName == 'contains') {
+            return (ValueStringOpKind.Contains, recv, arg, -1);
+          }
+          if (mName == '==') {
+            return (ValueStringOpKind.Equals, recv, arg, -1);
+          }
+        }
+      } else if (argc == 1) {
+        let recv = body.extra[start + 1];
+        if (ct.name == 'StringUtf8View' && mName == 'get#length') {
+          return (ValueStringOpKind.Utf8Length, recv, -1, -1);
+        }
+        if (ct.name == 'StringUtf16View' && mName == 'get#length') {
+          return (ValueStringOpKind.Utf16Length, recv, -1, -1);
+        }
+        if (ct.name == 'StringCodePoints' && mName == 'count') {
+          return (ValueStringOpKind.CodePointsCount, recv, -1, -1);
+        }
+        if (ct.name == 'StringGraphemes' && mName == 'count') {
+          return (ValueStringOpKind.GraphemesCount, recv, -1, -1);
+        }
+      }
+    } else if (callee.name == '$templateMatchPrefixSuffix' && argc == 3) {
+      return (
+        ValueStringOpKind.TemplateMatchPrefixSuffix,
+        body.extra[start + 1],
+        body.extra[start + 2],
+        body.extra[start + 3],
+      );
+    }
+    return (ValueStringOpKind.None, -1, -1, -1);
+  }
+
+  templateCheckTargetOf(_inst: i32): Type | null {
+    return null;
+  }
+
+  clauses(): GrowableArray<ValueClauseRecord> | null {
+    if (!this.#clausesBuilt) {
+      this.#clausesBuilt = true;
+      let sources = this.#body.sources;
+      if (sources != null && sources.clauses.length > 0) {
+        let out = new Array<ValueClauseRecord>(sources.clauses.length);
+        for (var i = 0; i < sources.clauses.length; i += 1) {
+          let r = sources.clauses[i];
+          out.push(new ValueClauseRecord(r.clause, r.check, r.first, r.passes, r.isFact, i));
+        }
+        this.#clausesCache = out;
+      }
+    }
+    return this.#clausesCache;
+  }
+
+  oldRanges(): GrowableArray<ValueOldRange> | null {
+    if (!this.#oldsBuilt) {
+      this.#oldsBuilt = true;
+      let sources = this.#body.sources;
+      if (sources != null && sources.olds.length > 0) {
+        let out = new Array<ValueOldRange>(sources.olds.length);
+        for (let o in sources.olds) {
+          out.push(new ValueOldRange(o.first, o.last));
+        }
+        this.#oldsCache = out;
+      }
+    }
+    return this.#oldsCache;
+  }
 }
 
-/** Collection of `ClassInvariantSummary`s keyed by `WasmStruct`. */
+final class ConcreteIrProgram implements ValueIrProgram {
+  #reg: ConcreteIrRegistry;
+  #bodies: HashMap<WasmFunction, IrBody> | null;
+  #effects: FunctionEffects | null;
+  #invariants: ValueInvariantSummaries | null;
+  #effectCache = new HashMap<i32, ValueFuncEffect>();
+  #effectMissing = new HashSet<i32>();
+  #viewCache = new HashMap<i32, ConcreteIrView>();
+
+  new(
+    this.#reg,
+    this.#bodies,
+    this.#effects,
+    this.#invariants,
+  ) {}
+
+  hasCalleeBodies: boolean { get { return this.#bodies != null; } }
+  invariants: ValueInvariantSummaries | null { get { return this.#invariants; } }
+
+  effectOf(funcId: i32): ValueFuncEffect | null {
+    if (let (true, cached) = this.#effectCache.get(funcId)) {
+      return cached;
+    }
+    if (this.#effectMissing.has(funcId)) {
+      return null;
+    }
+    let fn = this.#reg.funcOf(funcId);
+    if (fn == null) {
+      this.#effectMissing.add(funcId);
+      return null;
+    }
+    let effects = this.#effects;
+    if (effects != null) {
+      let src = effects.of(fn);
+      if (src == null) {
+        this.#effectMissing.add(funcId);
+        return null;
+      }
+      let dst = new ValueFuncEffect();
+      dst.writesUnknown = src.writesUnknown;
+      dst.readsUnknown = src.readsUnknown;
+      dst.writesArrays = src.writesArrays;
+      dst.writesGlobals = src.writesGlobals;
+      dst.writesMemory = src.writesMemory;
+      dst.readsArrays = src.readsArrays;
+      dst.readsGlobals = src.readsGlobals;
+      dst.readsMemory = src.readsMemory;
+      for (let wf in src.writtenFields) {
+        dst.addWrittenField(this.#reg.fieldId(wf), wf.isMutable);
+      }
+      for (let rf in src.readFields) {
+        dst.addReadField(this.#reg.fieldId(rf));
+      }
+      let gf = src.getterField;
+      if (gf != null) {
+        dst.getterFieldId = this.#reg.fieldId(gf);
+        dst.getterFieldMutable = gf.isMutable;
+        dst.getterFieldPacked = isPackedField(gf);
+      }
+      this.#effectCache[funcId] = dst;
+      return dst;
+    }
+    // Fallback when `effects == null` but `bodies != null`: simple-getter detection only.
+    let bodies = this.#bodies;
+    if (bodies != null) {
+      if (let (true, calleeBody) = bodies.get(fn)) {
+        let gRead = getterRead(calleeBody);
+        if (gRead >= 0) {
+          let gf = fieldOf(calleeBody, gRead);
+          if (gf != null) {
+            let dst = new ValueFuncEffect();
+            dst.writesUnknown = true;
+            dst.readsUnknown = true;
+            dst.getterFieldId = this.#reg.fieldId(gf);
+            dst.getterFieldMutable = gf.isMutable;
+            dst.getterFieldPacked = isPackedField(gf);
+            this.#effectCache[funcId] = dst;
+            return dst;
+          }
+        }
+      }
+    }
+    this.#effectMissing.add(funcId);
+    return null;
+  }
+
+  bodyOf(funcId: i32): ValueIrView | null {
+    let bodies = this.#bodies;
+    if (bodies == null) {
+      return null;
+    }
+    if (let (true, cached) = this.#viewCache.get(funcId)) {
+      return cached;
+    }
+    let fn = this.#reg.funcOf(funcId);
+    if (fn == null) {
+      return null;
+    }
+    if (let (true, b) = bodies.get(fn)) {
+      let view = new ConcreteIrView(b, this.#reg);
+      this.#viewCache[funcId] = view;
+      return view;
+    }
+    return null;
+  }
+
+  superStructId(structId: i32): i32 {
+    let st = this.#reg.structOf(structId);
+    let sup = st?.superStruct;
+    return if (sup != null) this.#reg.structId(sup) else -1;
+  }
+
+  funcOwnerOf(funcId: i32): ValueFuncOwnerInfo | null {
+    let fn = this.#reg.funcOf(funcId);
+    if (fn == null) {
+      return null;
+    }
+    let mName = fn.methodName;
+    let stId = if (fn.structType != null && mName != null) {
+      this.#reg.structId(fn.structType as WasmStruct);
+    } else {
+      -1;
+    };
+    return new ValueFuncOwnerInfo(
+      stId,
+      fn.isClassInvariant,
+      mName != null && isConstructorMethodName(mName),
+      mName != null && isPrivateMemberName(mName),
+      fn.isStatic,
+      fn.isClosure,
+      fn.isClauseOnly,
+    );
+  }
+
+  isSameClassPrivateCall(callerFuncId: i32, calleeFuncId: i32): boolean {
+    let caller = this.#reg.funcOf(callerFuncId);
+    let callee = this.#reg.funcOf(calleeFuncId);
+    if (caller == null || callee == null || caller.classType == null || callee.classType == null) {
+      return false;
+    }
+    let mName = callee.methodName;
+    return mName != null
+      && isPrivateMemberName(mName)
+      && (callee.classType as ClassType).canonical() === (caller.classType as ClassType).canonical();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ClassInvariantSummaries
+// ---------------------------------------------------------------------------
+
+/** Collection of symbolic class invariant summaries keyed by `WasmStruct`. */
 export final class ClassInvariantSummaries {
-  #summaries = new HashMap<WasmStruct, ClassInvariantSummary>();
+  registry = new ConcreteIrRegistry();
+  core = new ValueInvariantSummaries();
 
   hasAny: boolean {
     get {
-      return this.#summaries.size > 0;
+      return this.core.hasAny;
     }
-  }
-
-  of(struct: WasmStruct): ClassInvariantSummary | null {
-    return this.#summaries.get(struct) ?? null;
   }
 
   /**
@@ -2196,14 +1285,9 @@ export final class ClassInvariantSummaries {
     if (invBody.blocks.length == 0 || invBody.blocks[0].params.length == 0) {
       return;
     }
-    let va = new ValueAnalysis(invBody, null, null, null, null, invFunc, null);
-    if (!va.isSettled) {
-      return;
-    }
-    let retFacts = va.retFacts();
-    if (retFacts == null) {
-      return;
-    }
+    let reg = this.registry;
+    let structId = reg.structId(struct);
+    let invFuncId = reg.funcId(invFunc);
     let ct = invFunc.classType;
     var hasAnyMutInv = false;
     var hasAnyImmInv = false;
@@ -2223,48 +1307,8 @@ export final class ClassInvariantSummaries {
         }
       }
     }
-    let thisVal = invBody.blocks[0].params[0];
-    let instCount = invBody.instCount();
-    let paths: HashMap<i32, GrowableArray<InvariantStep>> = {
-      thisVal => new Array<InvariantStep>(),
-    };
-    for (var inst = 0; inst < instCount; inst += 1) {
-      let op = invBody.op(inst);
-      if (op == IrOp.struct_get) {
-        let obj = va.canonicalOf(invBody.a[inst]);
-        let field = fieldOf(invBody, inst);
-        if (field != null) {
-          if (let (true, basePath) = paths.get(obj)) {
-            let next = new Array<InvariantStep>(basePath.length + 1);
-            for (let s in basePath) {
-              next.push(s);
-            }
-            next.push(new InvariantStep(field, false));
-            paths[inst] = next;
-            let canon = va.canonicalOf(inst);
-            if (!paths.has(canon)) {
-              paths[canon] = next;
-            }
-          }
-        }
-      } else if (op == IrOp.array_len) {
-        let arr = va.canonicalOf(invBody.a[inst]);
-        if (let (true, basePath) = paths.get(arr)) {
-          let next = new Array<InvariantStep>(basePath.length + 1);
-          for (let s in basePath) {
-            next.push(s);
-          }
-          next.push(new InvariantStep(null, true));
-          paths[inst] = next;
-          let canon = va.canonicalOf(inst);
-          if (!paths.has(canon)) {
-            paths[canon] = next;
-          }
-        }
-      }
-    }
-
-    let summary = new ClassInvariantSummary(struct);
+    let watchedIds = new Array<i32>();
+    let watchedMuts = new Array<boolean>();
     for (let f in struct.fields) {
       let fname = f.name;
       if (fname != null) {
@@ -2278,85 +1322,22 @@ export final class ClassInvariantSummaries {
           }
         }
         if (matched) {
-          summary.addWatchedField(f);
-          summary.noteField(f);
+          watchedIds.push(reg.fieldId(f));
+          watchedMuts.push(f.isMutable);
         }
       }
     }
-    let notePathFields = (steps: GrowableArray<InvariantStep>) => {
-      for (let step in steps) {
-        let f = step.field;
-        if (f != null) {
-          summary.noteField(f);
-          if (f.isMutable) {
-            summary.addWatchedField(f);
-          }
-        }
-      }
-    };
-    let classifyMutable = (p1: GrowableArray<InvariantStep>, p2: GrowableArray<InvariantStep> | null): boolean => {
-      if (!hasAnyMutInv) {
-        return false;
-      }
-      if (!hasAnyImmInv) {
-        return true;
-      }
-      if (pathHasMutableField(p1)) {
-        return true;
-      }
-      return p2 != null && pathHasMutableField(p2);
-    };
-
-    let rngs = retFacts.ranges;
-    if (rngs != null) {
-      for (let {key, value} in rngs) {
-        if (let (true, steps) = paths.get(key)) {
-          if (steps.length > 0) {
-            notePathFields(steps);
-            summary.ranges.push(new PathRange(steps, value, classifyMutable(steps, null)));
-          }
-        }
-      }
-    }
-    let nzs = retFacts.nonZero;
-    if (nzs != null) {
-      for (let v in nzs) {
-        if (let (true, steps) = paths.get(v)) {
-          if (steps.length > 0) {
-            notePathFields(steps);
-            summary.nonZeros.push(new PathNonZero(steps, classifyMutable(steps, null)));
-          }
-        }
-      }
-    }
-    let ords = retFacts.orders;
-    if (ords != null) {
-      for (let {value} in ords) {
-        if (let (true, pLo) = paths.get(value.lower)) {
-          if (let (true, pHi) = paths.get(value.upper)) {
-            if (pLo.length > 0 && pHi.length > 0) {
-              notePathFields(pLo);
-              notePathFields(pHi);
-              summary.orders.push(new PathOrder(pLo, pHi, value.isStrict, classifyMutable(pLo, pHi)));
-            }
-          }
-        }
-      }
-    }
-    if (summary.ranges.length > 0
-      || summary.nonZeros.length > 0
-      || summary.orders.length > 0) {
-      this.#summaries[struct] = summary;
-    }
+    let invView = new ConcreteIrView(invBody, reg);
+    this.core.add(structId, invView, invFuncId, hasAnyImmInv, hasAnyMutInv, watchedIds, watchedMuts, null);
   }
 }
 
 // ---------------------------------------------------------------------------
-// ValueAnalysis
+// ValueAnalysis (concrete ZIR facade over `ValueAnalysisCore`)
 // ---------------------------------------------------------------------------
 
 /**
- * Runs value analysis over `body`.
+ * Runs value analysis over concrete `IrBody`.
  *
  * - In optimizer mode (`bodies == null`, `body.sources == null`), `runValueAnalysis`
  *   creates an instance, checks `isSettled`, and applies proved branch and pure
@@ -2364,59 +1345,11 @@ export final class ClassInvariantSummaries {
  * - In query/verification mode (`body.sources != null`), it records `verdicts`,
  *   `guards`, `accessCount`, `accessesInBounds`, and `factCount`.
  */
+final class ReservedOuter {}
+var lastConcreteRegistry: ConcreteIrRegistry | null = null;
+
 export final class ValueAnalysis {
-  #body: IrBody;
-  #bodies: HashMap<WasmFunction, IrBody> | null;
-  #effects: FunctionEffects | null;
-  #outer: Outer | null;
-  #provedClauses: HashSet<NodeId> | null;
-  #func: WasmFunction | null;
-  var #invariants: ClassInvariantSummaries | null;
-  var #mutableInvStruct: WasmStruct | null = null;
-  var #skipConstructorStruct: WasmStruct | null = null;
-  var #thisParam: i32 = -1;
-  #isClassInvariantBody: boolean;
-  #collectGuards: boolean;
-  #outerValue: HashMap<i32, i32> | null;
-  var #retFacts: Facts | null = null;
-  #calleeNumbers = new HashMap<WasmFunction, i32>();
-  #sites: OpenSites | null;
-  #checks: HashMap<i32, IrClauseCheck> | null;
-  #isUnrun: FixedArray<boolean> | null;
-  #isFailure: FixedArray<boolean> | null;
-  /** Fields accessed at least twice in this body (when in optimizer mode, only these need tracking). */
-  var #trackedFields: HashSet<i32> | null = null;
-  /** Read-only callees called at least twice in this body (when in optimizer mode, only these need caching). */
-  var #trackedCallees: HashSet<WasmFunction> | null = null;
-  #order = new Array<i32>();
-  #position: FixedArray<i32>;
-  /**
-   * By RPO position: the smallest RPO position of any loop header whose
-   * back-edge spans this position (or the position itself if outside loops).
-   * When `#own` or `#same` changes in a block at `pos`, re-running from
-   * `#enclosingMinPos[pos]` guarantees every dominated use and every
-   * enclosing loop header sees the updated value.
-   */
-  #enclosingMinPos: FixedArray<i32>;
-  /** By block: whether any incoming edge is a back-edge in RPO (`pos[src] >= pos[block]`). */
-  #isLoopHeader: FixedArray<boolean>;
-  #edgesOut: FixedArray<GrowableArray<Edge>>;
-  #edgesIn: FixedArray<GrowableArray<Edge>>;
-  #own: FixedArray<Range | null>;
-  #same: FixedArray<i32>;
-  #grew: FixedArray<i32>;
-  #decided: HashMap<i32, boolean> | null;
-  #fieldList = new Array<WasmField>();
-  /** Per-block reachability at fixpoint (populated during reporting pass). */
-  #blockReachable: FixedArray<boolean>;
-  /** Per-terminator proved successor index (-1 if not proved), for optimizer rewrites. */
-  #foldedBranchTarget: FixedArray<i32>;
-  /** Potentially-trapping instructions proved safe in reporting mode (array bounds, div/rem). */
-  #provedSafeTraps: HashSet<i32> | null;
-  var #changed = false;
-  var #rerunFrom = 2147483647;
-  var #dirty: FixedArray<boolean>;
-  var #isReporting = false;
+  #core: ValueAnalysisCore;
   /** Whether the analysis reached a fixpoint within `SWEEP_LIMIT`. */
   var isSettled = false;
   verdicts = new Array<ValueVerdict>();
@@ -2427,2851 +1360,124 @@ export final class ValueAnalysis {
 
   new(
     body: IrBody,
-    this.#bodies = null,
-    this.#effects = null,
-    this.#outer = null,
-    this.#provedClauses = null,
-    this.#func = null,
-    this.#invariants = null,
-    this.#collectGuards = true,
-  ) : #body = body, #isClassInvariantBody = this.#func
-    != null
-    && (this.#func as WasmFunction).isClassInvariant, #outerValue = if (this.#outer
-    != null) new HashMap<i32, i32>() else null, #sites = if (body.sources
-    != null) new OpenSites(
-    body
-  ) else null, #checks = if (body.sources
-    != null) new HashMap<i32, IrClauseCheck>() else null, #isUnrun = if (body.sources
-    != null) new FixedArray<boolean>(
-    body.instCount(),
-    false
-  ) else null, #isFailure = if (body.sources
-    != null) new FixedArray<boolean>(
-    body.blocks.length,
-    false
-  ) else null, #position = new FixedArray<i32>(
-    body.blocks.length,
-    -1
-  ), #enclosingMinPos = new FixedArray<i32>(
-    body.blocks.length,
-    0
-  ), #isLoopHeader = new FixedArray<boolean>(
-    body.blocks.length,
-    false
-  ), #edgesOut = new FixedArray<GrowableArray<Edge>>(
-    body.blocks.length,
-    new Array<Edge>()
-  ), #edgesIn = new FixedArray<GrowableArray<Edge>>(
-    body.blocks.length,
-    new Array<Edge>()
-  ), #own = new FixedArray<Range | null>(
-    body.instCount(),
-    null
-  ), #same = new FixedArray<i32>(
-    body.instCount(),
-    0
-  ), #grew = new FixedArray<i32>(
-    body.instCount(),
-    0
-  ), #decided = if (body.sources
-    != null) new HashMap<i32, boolean>() else null, #blockReachable = new FixedArray<boolean>(
-    body.blocks.length,
-    false
-  ), #foldedBranchTarget = new FixedArray<i32>(
-    body.blocks.length,
-    -1
-  ), #provedSafeTraps = if (body.sources != null && this.#outer == null) new HashSet<i32>() else null, #dirty = new FixedArray<boolean>(body.blocks.length, false) {
-    if (this.#invariants == null && this.#bodies != null && !this.#isClassInvariantBody) {
-      var built: ClassInvariantSummaries | null = null;
-      for (let {key as f, value as b} in this.#bodies as HashMap<WasmFunction, IrBody>) {
-        if (f.isClassInvariant && f.structType != null) {
-          if (built == null) {
-            built = new ClassInvariantSummaries();
+    bodies: HashMap<WasmFunction, IrBody> | null = null,
+    effects: FunctionEffects | null = null,
+    _reservedOuter: ReservedOuter | null = null,
+    provedClauses: HashSet<NodeId> | null = null,
+    func: WasmFunction | null = null,
+    invariants: ClassInvariantSummaries | null = null,
+    collectGuards: boolean = true,
+  ) : #core = runConcreteCoreInit(
+        body, bodies, effects, provedClauses, func, invariants, collectGuards,
+      ) {
+    let core = this.#core;
+    this.isSettled = core.isSettled;
+    this.factCount = core.factCount;
+    this.accessCount = core.accessCount;
+    this.accessesInBounds = core.accessesInBounds;
+    if (core.verdicts.length > 0 || core.guards.length > 0) {
+      let reg = lastConcreteRegistry;
+      let sources = body.sources;
+      for (let ev in core.verdicts) {
+        if (ev.call < 0) {
+          if (sources != null && ev.record.sourceIndex >= 0 && ev.record.sourceIndex < sources.clauses.length) {
+            this.verdicts.push(new ValueVerdict(sources.clauses[ev.record.sourceIndex], -1, null, ev.isDecided));
           }
-          built.add(f.structType as WasmStruct, f, b);
-        }
-      }
-      this.#invariants = built;
-    }
-    let fn = this.#func;
-    if (fn != null && fn.structType != null && !fn.isStatic && !fn.isClosure && !fn.isClauseOnly) {
-      let mName = fn.methodName;
-      if (mName != null) {
-        if (isConstructorMethodName(mName)) {
-          this.#skipConstructorStruct = fn.structType;
-        } else if (!isPrivateMemberName(mName) && body.blocks.length > 0 && body.blocks[0].params.length > 0) {
-          this.#mutableInvStruct = fn.structType;
-          this.#thisParam = body.blocks[0].params[0];
-        }
-      }
-    }
-    let instCount = body.instCount();
-    for (var v = 0; v < instCount; v += 1) {
-      this.#same[v] = v;
-    }
-    if (body.blocks.length == 0) {
-      this.isSettled = true;
-    } else {
-      this.#readChecks();
-      if (this.#outer == null && (this.#bodies == null || !this.#collectGuards)) {
-        this.#scanTracked();
-      }
-      this.#orderBlocks();
-      this.#dirty[0] = true;
-      for (var sweep = 0; sweep < SWEEP_LIMIT; sweep += 1) {
-        this.#changed = false;
-        this.#rerunFrom = this.#order.length;
-        this.#sweep();
-        if (this.#rerunFrom < this.#order.length) {
-          for (var pos = this.#rerunFrom; pos < this.#order.length; pos += 1) {
-            this.#dirty[this.#order[pos]] = true;
-          }
-        }
-        var anyDirty = false;
-        for (let blk in this.#order) {
-          if (this.#dirty[blk]) {
-            anyDirty = true;
-            break;
-          }
-        }
-        if (!anyDirty && !this.#changed) {
-          this.isSettled = true;
-          break;
-        }
-      }
-      if (this.isSettled) {
-        this.#isReporting = true;
-        for (let blk in this.#order) {
-          this.#dirty[blk] = true;
-        }
-        this.#sweep();
-      }
-    }
-  }
-
-  /** Whether block `b` is reachable at fixpoint. */
-  isBlockReachable(b: i32): boolean {
-    return b >= 0 && b < this.#blockReachable.length && this.#blockReachable[b];
-  }
-
-  /** Proved successor index for block `b`'s terminator, or -1 if not proved. */
-  foldedSuccessorOf(b: i32): i32 {
-    return if (b >= 0
-      && b
-        < this.#foldedBranchTarget.length) this.#foldedBranchTarget[b] else -1;
-  }
-
-  /** The fixpoint `#own` range of instruction `inst`, or null. */
-  ownRangeOf(inst: i32): Range | null {
-    return if (inst >= 0 && inst < this.#own.length) this.#own[inst] else null;
-  }
-
-  /** Canonical SSA representative of `v` at fixpoint. */
-  canonicalOf(v: i32): i32 {
-    return this.#canonical(v);
-  }
-
-  /** Joined facts at reachable `ret` terminators (populated during reporting pass). */
-  retFacts(): Facts | null {
-    return this.#retFacts;
-  }
-
-  /** Whether no path the analysis found takes the guard's throw edge. */
-  neverTakes(guard: EntryGuard): boolean {
-    for (let edge in this.#edgesOut[this.#body.instBlock[guard.check]]) {
-      if (edge.target == guard.target && edge.facts != null) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  /** Whether the analysis proved the clause check `record`. */
-  decides(record: IrClauseCheck): boolean {
-    let dec = this.#decided;
-    return if (dec != null) dec.get(record.check) ?? false else false;
-  }
-
-  /** Whether the analysis proved a potentially-trapping instruction (`array_get`/`set`, `div`/`rem`) cannot trap. */
-  isTrapProvedSafe(inst: i32): boolean {
-    let safe = this.#provedSafeTraps;
-    return safe != null && safe.has(inst);
-  }
-
-  /**
-   * In intraprocedural optimizer mode (`bodies == null && outer == null`),
-   * pre-scans the body so we only track fields that are actually read at
-   * least once AND accessed at least twice (e.g. read+read, write+read, or
-   * alloc+read), and only cache read-only callees called at least twice.
-   * This is completely lossless and eliminates >90% of `Facts.fields` and
-   * `Facts.calls` allocations on large functions.
-   */
-  #scanTracked(): void {
-    let body = this.#body;
-    let count = body.instCount();
-    let fieldReads = new HashMap<i32, i32>();
-    let fieldWrites = new HashMap<i32, i32>();
-    let calleeCounts = new HashMap<WasmFunction, i32>();
-    let effects = this.#effects;
-    for (var inst = 0; inst < count; inst += 1) {
-      let op = body.op(inst);
-      if (op == IrOp.struct_get) {
-        let field = fieldOf(body, inst);
-        if (field != null) {
-          let k = this.#fieldKey(field);
-          fieldReads[k] = (fieldReads.get(k) ?? 0) + 1;
-        }
-      } else if (op == IrOp.struct_set) {
-        let field = fieldOf(body, inst);
-        if (field != null) {
-          let k = this.#fieldKey(field);
-          fieldWrites[k] = (fieldWrites.get(k) ?? 0) + 1;
-        }
-      } else if (op == IrOp.struct_new) {
-        let st = structOf(body, inst);
-        if (st != null) {
-          for (let field in st.fields) {
-            if (!(field.type is ValTypeI8 || field.type is ValTypeI16)) {
-              let k = this.#fieldKey(field);
-              fieldWrites[k] = (fieldWrites.get(k) ?? 0) + 1;
-            }
-          }
-        }
-      } else if (op == IrOp.call) {
-        let callee = calleeIn(body, inst);
-        if (callee != null) {
-          if (effects != null) {
-            let eff = effects.of(callee);
-            if (eff != null) {
-              let gf = eff.getterField;
-              if (gf != null) {
-                let k = this.#fieldKey(gf);
-                fieldReads[k] = (fieldReads.get(k) ?? 0) + 1;
-              } else if (eff.isReadOnly && widthOf(body.resultType(inst)) != 0) {
-                calleeCounts[callee] = (calleeCounts.get(callee) ?? 0) + 1;
-              }
-            }
-          }
-          // When checking callees' `requires` clauses (`#bodies != null`),
-          // include fields and read-only calls mentioned inside those
-          // `requires` clauses so caller-side facts needed by the callee
-          // stay tracked.
-          let bodies = this.#bodies;
-          if (bodies != null) {
+        } else if (reg != null && bodies != null) {
+          let callee = reg.funcOf(ev.calleeId);
+          if (callee != null) {
             if (let (true, calleeBody) = bodies.get(callee)) {
-              let cSources = calleeBody.sources;
-              if (cSources != null) {
-                let cCount = calleeBody.instCount();
-                for (let rec in cSources.clauses) {
-                  if (rec.isFact || rec.clause.kind != ContractKind.Requires) {
-                    continue;
-                  }
-                  let end = if (rec.check < cCount) rec.check else cCount - 1;
-                  for (var ci = rec.first; ci <= end; ci += 1) {
-                    let cop = calleeBody.op(ci);
-                    if (cop == IrOp.struct_get) {
-                      let field = fieldOf(calleeBody, ci);
-                      if (field != null) {
-                        let k = this.#fieldKey(field);
-                        fieldReads[k] = (fieldReads.get(k) ?? 0) + 1;
-                      }
-                    } else if (cop == IrOp.call && effects != null) {
-                      let nested = calleeIn(calleeBody, ci);
-                      if (nested != null) {
-                        let neff = effects.of(nested);
-                        if (neff != null) {
-                          let ngf = neff.getterField;
-                          if (ngf != null) {
-                            let k = this.#fieldKey(ngf);
-                            fieldReads[k] = (fieldReads.get(k) ?? 0) + 1;
-                          } else if (neff.isReadOnly && widthOf(calleeBody.resultType(ci)) != 0) {
-                            calleeCounts[nested] = (calleeCounts.get(nested) ?? 0) + 1;
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
+              let cs = calleeBody.sources;
+              if (cs != null && ev.record.sourceIndex >= 0 && ev.record.sourceIndex < cs.clauses.length) {
+                this.verdicts.push(new ValueVerdict(cs.clauses[ev.record.sourceIndex], ev.call, callee, ev.isDecided));
               }
             }
           }
         }
       }
-    }
-    let trackedF = new HashSet<i32>();
-    for (let {key, value} in fieldReads) {
-      let total = value + (fieldWrites.get(key) ?? 0);
-      if (total >= 2) {
-        trackedF.add(key);
-      }
-    }
-    let invs = this.#invariants;
-    if (invs != null && invs.hasAny) {
-      for (var inst = 0; inst < count; inst += 1) {
-        let op = body.op(inst);
-        if (op == IrOp.struct_get || op == IrOp.struct_set) {
-          let field = fieldOf(body, inst);
-          if (field != null) {
-            let objType = body.resultType(if (op == IrOp.struct_get) body.a[inst] else body.extra[body.a[inst]]);
-            let st = if (objType != null) asWasmStruct(objType) else null;
-            var walkSt = st;
-            while (walkSt != null) {
-              let summary = invs.of(walkSt);
-              if (summary != null) {
-                for (let rf in summary.referencedFields) {
-                  trackedF.add(this.#fieldKey(rf));
-                }
-              }
-              walkSt = walkSt.superStruct;
-            }
-          }
-        }
-      }
-    }
-    this.#trackedFields = trackedF;
-    let trackedC = new HashSet<WasmFunction>();
-    for (let {key, value} in calleeCounts) {
-      if (value >= 2) {
-        trackedC.add(key);
-      }
-    }
-    this.#trackedCallees = trackedC;
-  }
-
-  #isFieldTracked(fieldKey: i32): boolean {
-    let tf = this.#trackedFields;
-    return tf == null || tf.has(fieldKey);
-  }
-
-  #isCalleeTracked(callee: WasmFunction): boolean {
-    let tc = this.#trackedCallees;
-    return tc == null || tc.has(callee);
-  }
-
-  #siteKind(inst: i32): OpenSiteKind {
-    let s = this.#sites;
-    return if (s != null) s.kinds[inst] else OpenSiteKind.None;
-  }
-
-  #isInstUnrun(inst: i32): boolean {
-    let u = this.#isUnrun;
-    return u != null && u[inst];
-  }
-
-  #isBlockFailure(block: i32): boolean {
-    let f = this.#isFailure;
-    return f != null && f[block];
-  }
-
-  #fieldKey(field: WasmField): i32 {
-    let list = this.#fieldList;
-    var number = -1;
-    for (var i = 0; i < list.length; i += 1) {
-      if (list[i] === field) {
-        number = i;
-        break;
-      }
-    }
-    if (number < 0) {
-      number = list.length;
-      list.push(field);
-    }
-    return number * 2 + (if (field.isMutable) 1 else 0);
-  }
-
-  #readChecks(): void {
-    let body = this.#body;
-    let sources = body.sources;
-    let checks = this.#checks;
-    let isFailure = this.#isFailure;
-    let isUnrun = this.#isUnrun;
-    if (sources == null
-      || checks == null
-      || isFailure == null
-      || isUnrun == null) {
-      return;
-    }
-    for (let record in sources.clauses) {
-      checks[record.check] = record;
-      for (let successor in body.successors(record.check)) {
-        if (successor.target != record.passes) {
-          isFailure[successor.target] = true;
-        }
-      }
-      if (record.isFact) {
-        this.factCount += 1;
-      } else if (record.clause.mode != ContractMode.Checked) {
-        for (var inst = record.first; inst <= record.check; inst += 1) {
-          isUnrun[inst] = true;
-        }
-      }
-    }
-    // `old(...)` expressions of `spec`/`debug` `ensures` clauses are
-    // not computed in release builds; conservatively mark all `old`
-    // ranges unrun so a trapping op inside `old(...)` never narrows the
-    // body's path.
-    for (let old in sources.olds) {
-      if (old.value >= old.first) {
-        let end = if (old.value < isUnrun.length) old.value else isUnrun.length - 1;
-        for (var inst = old.first; inst <= end; inst += 1) {
-          isUnrun[inst] = true;
-        }
-      }
-    }
-  }
-
-  #orderBlocks(): void {
-    let body = this.#body;
-    let count = body.blocks.length;
-    for (var block = 0; block < count; block += 1) {
-      this.#edgesOut[block] = new Array<Edge>();
-      this.#edgesIn[block] = new Array<Edge>();
-    }
-    let state = new FixedArray<i32>(count, 0);
-    let stack = new Array<i32>();
-    let next = new Array<i32>();
-    let finished = new Array<i32>();
-    stack.push(0);
-    next.push(0);
-    state[0] = 1;
-    this.#addEdges(0);
-    while (stack.length > 0) {
-      let block = stack[stack.length - 1];
-      let edges = this.#edgesOut[block];
-      let index = next[next.length - 1];
-      if (index < edges.length) {
-        next[next.length - 1] = index + 1;
-        let target = edges[index].target;
-        if (state[target] == 0) {
-          state[target] = 1;
-          this.#addEdges(target);
-          stack.push(target);
-          next.push(0);
-        }
-      } else {
-        stack.pop();
-        next.pop();
-        finished.push(block);
-      }
-    }
-    for (var index = finished.length - 1; index >= 0; index -= 1) {
-      let pos = this.#order.length;
-      this.#position[finished[index]] = pos;
-      this.#enclosingMinPos[pos] = pos;
-      this.#order.push(finished[index]);
-    }
-    // For every back-edge `u -> h` (`pos[h] <= pos[u]`), every block at
-    // `pos` in `[pos[h], pos[u]]` has `enclosingMinPos[pos] <= pos[h]`.
-    let nOrd = this.#order.length;
-    for (var pos = 0; pos < nOrd; pos += 1) {
-      let blk = this.#order[pos];
-      for (let edge in this.#edgesOut[blk]) {
-        let targetPos = this.#position[edge.target];
-        if (targetPos >= 0 && targetPos <= pos) {
-          this.#isLoopHeader[edge.target] = true;
-          for (var p = targetPos; p <= pos; p += 1) {
-            if (targetPos < this.#enclosingMinPos[p]) {
-              this.#enclosingMinPos[p] = targetPos;
-            }
+      if (reg != null) {
+        for (let eg in core.guards) {
+          let callee = reg.funcOf(eg.calleeId);
+          if (callee != null) {
+            this.guards.push(new GuardVerdict(eg.call, callee, eg.neverThrows));
           }
         }
       }
     }
   }
 
-  #addEdges(block: i32): void {
-    let body = this.#body;
-    let insts = body.blocks[block].insts;
-    if (insts.length == 0) {
-      return;
-    }
-    let succs = body.successors(insts[insts.length - 1]);
-    for (var k = 0; k < succs.length; k += 1) {
-      let successor = succs[k];
-      if (this.#isBlockFailure(successor.target)) {
-        continue;
-      }
-      let edge = new Edge(block, successor.target, successor.argStart, k);
-      this.#edgesOut[block].push(edge);
-      this.#edgesIn[successor.target].push(edge);
-    }
+  isBlockReachable(b: i32): boolean {
+    return this.#core.isBlockReachable(b);
   }
 
-  #sweep(): void {
-    let body = this.#body;
-    for (let block in this.#order) {
-      if (!this.#dirty[block]) {
-        continue;
-      }
-      this.#dirty[block] = false;
-      var facts: Facts | null = null;
-      if (block == 0) {
-        facts = new Facts();
-        if (this.#mutableInvStruct != null) {
-          facts.mutableInvariantsHold = true;
-        }
-      } else {
-        for (let edge in this.#edgesIn[block]) {
-          let arriving = edge.facts;
-          if (arriving != null) {
-            let sofar = facts;
-            facts = if (sofar
-              == null) arriving.copy() else sofar.joined(arriving);
-          }
-        }
-      }
-      if (facts == null) {
-        continue;
-      }
-      if (this.#isReporting) {
-        this.#blockReachable[block] = true;
-      }
-      this.#bindParameters(block, facts);
-      let insts = body.blocks[block].insts;
-      for (var index = 0; index < insts.length - 1; index += 1) {
-        this.#step(insts[index], facts, block);
-      }
-      if (insts.length > 0) {
-        this.#leave(block, insts[insts.length - 1], facts);
-      }
-    }
+  foldedSuccessorOf(b: i32): i32 {
+    return this.#core.foldedSuccessorOf(b);
   }
 
-  #noteValueChanged(block: i32): void {
-    this.#changed = true;
-    let pos = this.#position[block];
-    if (pos >= 0) {
-      let start = this.#enclosingMinPos[pos];
-      if (start < this.#rerunFrom) {
-        this.#rerunFrom = start;
-      }
-    }
+  ownRangeOf(inst: i32): Range | null {
+    return this.#core.ownRangeOf(inst);
   }
 
-  #setSame(inst: i32, target: i32, block: i32): void {
-    let old = this.#same[inst];
-    if (old != target) {
-      this.#same[inst] = target;
-      if (!this.#isReporting) {
-        this.#noteValueChanged(block);
-      }
-    }
+  canonicalOf(v: i32): i32 {
+    return this.#core.canonicalOf(v);
   }
 
-  #bindParameters(block: i32, facts: Facts): void {
-    let body = this.#body;
-    let params = body.blocks[block].params;
-    for (var index = 0; index < params.length; index += 1) {
-      let param = params[index];
-      let outer = this.#outer;
-      let isArgument = block == 0
-        && outer != null
-        && index < outer.values.length;
-      if (isArgument && outer != null) {
-        let ov = this.#outerValue;
-        if (ov != null) {
-          ov[param] = outer.values[index];
-        }
-      }
-      if (block != 0 && this.#edgesIn[block].length == 1) {
-        let argument = this.#canonical(
-          body.extra[this.#edgesIn[block][0].argStart + index]
-        );
-        if (argument != param) {
-          this.#setSame(param, argument, block);
-          continue;
-        }
-      }
-      this.#setSame(param, param, block);
-      let width = widthOf(body.resultType(param));
-      if (width == 0) {
-        continue;
-      }
-      var range: Range | null = null;
-      if (block == 0) {
-        if (isArgument && outer != null) {
-          range = outer.analysis.rangeAt(outer.facts, outer.values[index]);
-        }
-        if (range == null) {
-          range = fullRange(width);
-        }
-      } else {
-        for (let edge in this.#edgesIn[block]) {
-          let arriving = edge.facts;
-          if (arriving != null) {
-            let argument = this.#rangeOf(
-              arriving,
-              body.extra[edge.argStart + index]
-            );
-            let sofar = range;
-            range = if (sofar == null
-              || argument == null) argument else joinRanges(sofar, argument);
-            if (range == null) {
-              range = fullRange(width);
-            }
-          }
-        }
-      }
-      if (range != null) {
-        this.#setOwn(param, range, block);
-      }
-      if (block != 0) {
-        this.#orderParameter(block, index, param, facts);
-      }
-    }
+  retFacts(): Facts | null {
+    return this.#core.retFacts();
   }
 
-  #orderParameter(block: i32, index: i32, param: i32, facts: Facts): void {
-    let body = this.#body;
-    let inEdges = this.#edgesIn[block];
-    var anyOrders = false;
-    var reachableCount = 0;
-    for (let edge in inEdges) {
-      let arriving = edge.facts;
-      if (arriving == null) {
-        continue;
-      }
-      reachableCount += 1;
-      let ord = arriving.orders;
-      if (ord != null && ord.size > 0) {
-        anyOrders = true;
-      }
-    }
-    if (reachableCount == 0) {
-      return;
-    }
-    if (!anyOrders) {
-      // Fast path: no incoming edge has Pentagons orderings; avoid HashSet allocation.
-      var firstArg = -1;
-      for (let edge in inEdges) {
-        if (edge.facts == null) {
-          continue;
-        }
-        let arg = this.#canonical(body.extra[edge.argStart + index]);
-        if (arg == firstArg || this.#isConstant(arg)) {
-          continue;
-        }
-        if (firstArg < 0) {
-          firstArg = arg;
-        }
-        this.#tryOrderParameterWith(block, index, param, arg, facts);
-      }
-      return;
-    }
-    let candidates = new HashSet<i32>();
-    for (let edge in inEdges) {
-      let arriving = edge.facts;
-      if (arriving == null) {
-        continue;
-      }
-      let argument = this.#canonical(body.extra[edge.argStart + index]);
-      if (!this.#isConstant(argument)) {
-        candidates.add(argument);
-      }
-      let ord = arriving.orders;
-      if (ord != null) {
-        for (let {value} in ord) {
-          if (value.lower == argument) {
-            candidates.add(value.upper);
-          } else if (value.upper == argument) {
-            candidates.add(value.lower);
-          }
-        }
-      }
-    }
-    for (let other in candidates) {
-      this.#tryOrderParameterWith(block, index, param, other, facts);
-    }
+  neverTakes(guard: EntryGuard): boolean {
+    return this.#core.neverTakes(guard);
   }
 
-  #tryOrderParameterWith(block: i32, index: i32, param: i32, other: i32, facts: Facts): void {
-    if (other == param || !this.#isStableAt(other, block)) {
-      return;
-    }
-    let body = this.#body;
-    var aboveOrd = 2;
-    var belowOrd = 2;
-    for (let edge in this.#edgesIn[block]) {
-      let arriving = edge.facts;
-      if (arriving == null) {
-        continue;
-      }
-      let argument = body.extra[edge.argStart + index];
-      let up = this.#orderBetween(arriving, argument, other);
-      let down = this.#orderBetween(arriving, other, argument);
-      if (up < aboveOrd) {
-        aboveOrd = up;
-      }
-      if (down < belowOrd) {
-        belowOrd = down;
-      }
-      if (aboveOrd == 0 && belowOrd == 0) {
-        return;
-      }
-    }
-    if (aboveOrd > 0) {
-      facts.order(param, other, aboveOrd == 2);
-    }
-    if (belowOrd > 0) {
-      facts.order(other, param, belowOrd == 2);
-    }
+  decides(record: IrClauseCheck): boolean {
+    return this.#core.decidesCheck(record.check);
   }
 
-  #isStableAt(value: i32, block: i32): boolean {
-    let body = this.#body;
-    var current = this.#canonical(value);
-    for (var depth = 0; depth < 8; depth += 1) {
-      let at = this.#position[body.instBlock[current]];
-      if (at >= 0 && at < this.#position[block]) {
-        return true;
-      }
-      if (this.#siteKind(current) != OpenSiteKind.None) {
-        return false;
-      }
-      let op = body.op(current);
-      if (op == IrOp.struct_get) {
-        let field = fieldOf(body, current);
-        if (field == null || field.isMutable) {
-          return false;
-        }
-      } else if (op != IrOp.array_len) {
-        return false;
-      }
-      current = this.#objectOf(body.a[current]);
-    }
-    return false;
+  isTrapProvedSafe(inst: i32): boolean {
+    return this.#core.isTrapProvedSafe(inst);
   }
+}
 
-  /**
-   * Known order between `x` and `y`: 2 for `x < y`, 1 for `x <= y`, 0 for unknown.
-   * Supports direct orders, range comparison, and up to 2-step transitive chains.
-   */
-  #orderBetween(facts: Facts, x: i32, y: i32): i32 {
-    if (x < 0 || y < 0) {
-      return 0;
-    }
-    let lower = this.#canonical(x);
-    let upper = this.#canonical(y);
-    var best = this.#orderDirect(facts, lower, upper);
-    if (best == 2) {
-      return 2;
-    }
-    let ord = facts.orders;
-    if (ord != null && ord.size > 0) {
-      for (let {value} in ord) {
-        if (value.lower == lower && value.upper != upper) {
-          let rest = this.#orderDirect(facts, value.upper, upper);
-          if (rest > 0) {
-            let found = if (value.isStrict || rest == 2) 2 else 1;
-            if (found > best) {
-              best = found;
-              if (best == 2) {
-                return 2;
-              }
-            }
-          } else if (ord.size <= 32) {
-            // Second hop: lower <(=) mid1 <(=) mid2 <(=) upper.
-            let mid1 = value.upper;
-            for (let entry2 in ord) {
-              let v2 = entry2.value;
-              if (v2.lower == mid1 && v2.upper != lower && v2.upper != upper) {
-                let rest2 = this.#orderDirect(facts, v2.upper, upper);
-                if (rest2 > 0) {
-                  let found = if (value.isStrict
-                    || v2.isStrict
-                    || rest2 == 2) 2 else 1;
-                  if (found > best) {
-                    best = found;
-                    if (best == 2) {
-                      return 2;
-                    }
-                  }
-                }
-              }
-            }
-          }
+function runConcreteCoreInit(
+  body: IrBody,
+  bodies: HashMap<WasmFunction, IrBody> | null,
+  effects: FunctionEffects | null,
+  provedClauses: HashSet<NodeId> | null,
+  func: WasmFunction | null,
+  invariants: ClassInvariantSummaries | null,
+  collectGuards: boolean,
+): ValueAnalysisCore {
+  var invs = invariants;
+  let isClassInv = func != null && func.isClassInvariant;
+  if (invs == null && bodies != null && !isClassInv) {
+    var built: ClassInvariantSummaries | null = null;
+    for (let {key as f, value as b} in bodies) {
+      if (f.isClassInvariant && f.structType != null) {
+        if (built == null) {
+          built = new ClassInvariantSummaries();
         }
+        built.add(f.structType as WasmStruct, f, b);
       }
     }
-    let outer = this.#outer;
-    let ov = this.#outerValue;
-    if (best < 2 && outer != null && ov != null) {
-      if (let (true, theirLower) = ov.get(lower)) {
-        if (let (true, theirUpper) = ov.get(upper)) {
-          let theirs = outer.analysis.orderAt(
-            outer.facts,
-            theirLower,
-            theirUpper
-          );
-          if (theirs > best) {
-            best = theirs;
-          }
-        }
-      }
-    }
-    return best;
+    invs = built;
   }
-
-  #orderDirect(facts: Facts, lower: i32, upper: i32): i32 {
-    if (lower == upper) {
-      return 1;
-    }
-    var best = 0;
-    let xs = this.#rangeOf(facts, lower);
-    let ys = this.#rangeOf(facts, upper);
-    if (xs != null && ys != null) {
-      if (xs.hi < ys.lo) {
-        return 2;
-      }
-      if (xs.hi <= ys.lo) {
-        best = 1;
-      }
-    }
-    let ord = facts.orders;
-    if (ord != null) {
-      if (let (true, held) = ord.get(orderKey(lower, upper))) {
-        return if (held.isStrict) 2 else 1;
-      }
-    }
-    return best;
-  }
-
-  orderAt(facts: Facts, x: i32, y: i32): i32 {
-    return this.#orderBetween(facts, x, y);
-  }
-
-  lengthAt(facts: Facts, array: i32): i32 {
-    let fld = facts.fields;
-    if (fld != null) {
-      if (let (true, held) = fld.get(LENGTH_KEY)) {
-        return held.get(array) ?? -1;
-      }
-    }
-    return -1;
-  }
-
-  #keepOrder(facts: Facts, lower: i32, upper: i32, isStrict: boolean): void {
-    let x = this.#canonical(lower);
-    let y = this.#canonical(upper);
-    if (this.#isConstant(x) || this.#isConstant(y)) {
-      return;
-    }
-    facts.order(x, y, isStrict);
-  }
-
-  #isConstant(value: i32): boolean {
-    let op = this.#body.op(value);
-    return op == IrOp.const_i32 || op == IrOp.const_i64;
-  }
-
-  #decideByOrder(facts: Facts, order: Order, x: i32, y: i32): i32 {
-    if (order == Order.Greater) {
-      return this.#decideByOrder(facts, Order.Less, y, x);
-    }
-    if (order == Order.GreaterOrEqual) {
-      return this.#decideByOrder(facts, Order.LessOrEqual, y, x);
-    }
-    if (order == Order.Equal || order == Order.NotEqual) {
-      let xs = this.#rangeOf(facts, x);
-      let ys = this.#rangeOf(facts, y);
-      if (ys != null && ys.lo == 0 && ys.hi == 0 && this.#isNonZero(facts, x)) {
-        return if (order == Order.Equal) 0 else 1;
-      }
-      if (xs != null && xs.lo == 0 && xs.hi == 0 && this.#isNonZero(facts, y)) {
-        return if (order == Order.Equal) 0 else 1;
-      }
-    }
-    let forward = this.#orderBetween(facts, x, y);
-    let backward = this.#orderBetween(facts, y, x);
-    let isEqual = forward == 1 && backward == 1;
-    let isApart = forward == 2 || backward == 2;
-    if (order == Order.Less) {
-      return if (forward == 2) 1 else if (backward > 0) 0 else -1;
-    }
-    if (order == Order.LessOrEqual) {
-      return if (forward > 0) 1 else if (backward == 2) 0 else -1;
-    }
-    if (order == Order.Equal) {
-      return if (isEqual) 1 else if (isApart) 0 else -1;
-    }
-    if (order == Order.NotEqual) {
-      return if (isApart) 1 else if (isEqual) 0 else -1;
-    }
-    return -1;
-  }
-
-  #supposeOrder(facts: Facts, order: Order, x: i32, y: i32): boolean {
-    let forward = this.#orderBetween(facts, x, y);
-    let backward = this.#orderBetween(facts, y, x);
-    if (order == Order.Less) {
-      if (backward > 0) {
-        return false;
-      }
-      this.#keepOrder(facts, x, y, true);
-    } else if (order == Order.LessOrEqual) {
-      if (backward == 2) {
-        return false;
-      }
-      this.#keepOrder(facts, x, y, false);
-    } else if (order == Order.Equal) {
-      if (forward == 2 || backward == 2) {
-        return false;
-      }
-      this.#keepOrder(facts, x, y, false);
-      this.#keepOrder(facts, y, x, false);
-    } else if (order == Order.NotEqual) {
-      if (forward == 1 && backward == 1) {
-        return false;
-      }
-      if (forward == 1) {
-        this.#keepOrder(facts, x, y, true);
-      }
-      if (backward == 1) {
-        this.#keepOrder(facts, y, x, true);
-      }
-    }
-    return true;
-  }
-
-  #setOwn(value: i32, found: Range, block: i32): void {
-    let old = this.#own[value];
-    if (old == null) {
-      this.#own[value] = found;
-      return;
-    }
-    var lo = minOf(old.lo, found.lo);
-    var hi = maxOf(old.hi, found.hi);
-    if (lo == old.lo && hi == old.hi) {
-      return;
-    }
-    this.#grew[value] += 1;
-    if (this.#grew[value] > GROWTH_LIMIT) {
-      let full = fullRange(widthOf(this.#body.resultType(value)));
-      if (lo < old.lo) {
-        lo = full.lo;
-      }
-      if (hi > old.hi) {
-        hi = full.hi;
-      }
-    }
-    this.#own[value] = new Range(lo, hi);
-    if (!this.#isReporting) {
-      this.#noteValueChanged(block);
-    }
-  }
-
-  #canonical(value: i32): i32 {
-    var current = value;
-    while (current >= 0
-      && current < this.#same.length
-      && this.#same[current] != current) {
-      current = this.#same[current];
-    }
-    return current;
-  }
-
-  #objectOf(value: i32): i32 {
-    let body = this.#body;
-    var current = this.#canonical(value);
-    if (current < 0 || current >= this.#same.length) {
-      return current;
-    }
-    var op = body.op(current);
-    while (op == IrOp.ref_as_non_null || op == IrOp.ref_cast) {
-      current = this.#canonical(body.a[current]);
-      if (current < 0 || current >= this.#same.length) {
-        return current;
-      }
-      op = body.op(current);
-    }
-    return current;
-  }
-
-  #rangeOf(facts: Facts, value: i32): Range | null {
-    if (value < 0 || value >= this.#same.length) {
-      return null;
-    }
-    let known = this.#canonical(value);
-    let rng = facts.ranges;
-    if (rng != null) {
-      if (let (true, narrowed) = rng.get(known)) {
-        return narrowed;
-      }
-    }
-    let own = this.#own[known];
-    if (own != null) {
-      return own;
-    }
-    let width = widthOf(this.#body.resultType(known));
-    return if (width == 0) null else fullRange(width);
-  }
-
-  #isNonZero(facts: Facts, value: i32): boolean {
-    if (value < 0 || value >= this.#same.length) {
-      return false;
-    }
-    let known = this.#canonical(value);
-    if (facts.hasNonZero(known)) {
-      return true;
-    }
-    let range = this.#rangeOf(facts, known);
-    if (range != null && (range.lo > 0 || range.hi < 0)) {
-      return true;
-    }
-    let outer = this.#outer;
-    let ov = this.#outerValue;
-    if (outer != null && ov != null) {
-      if (let (true, theirs) = ov.get(known)) {
-        return outer.analysis.isNonZeroAt(outer.facts, theirs);
-      }
-    }
-    return false;
-  }
-
-  isNonZeroAt(facts: Facts, value: i32): boolean {
-    return this.#isNonZero(facts, value);
-  }
-
-  /** Known constant string text for SSA instruction `val`, or null. */
-  #constStringOf(val: i32): String | null {
-    let sc = this.#body.stringConstants;
-    if (sc != null) {
-      if (let (true, s) = sc.get(val)) { return s; }
-      let obj = this.#objectOf(val);
-      if (obj != val) {
-        if (let (true, s2) = sc.get(obj)) { return s2; }
-      }
-    }
-    let outer = this.#outer;
-    let ov = this.#outerValue;
-    if (outer != null && ov != null) {
-      let obj = this.#objectOf(val);
-      if (let (true, theirs) = ov.get(obj)) {
-        return outer.analysis.constStringAt(theirs);
-      }
-    }
-    return null;
-  }
-
-  constStringAt(val: i32): String | null {
-    return this.#constStringOf(val);
-  }
-
-  /** Known `StringFacts` for SSA string value `val` under `facts`, or null. */
-  #stringFactsOf(facts: Facts, val: i32): StringFacts | null {
-    let obj = this.#objectOf(val);
-    let strs = facts.strings;
-    if (strs != null) {
-      if (let (true, sf) = strs.get(obj)) {
-        return sf;
-      }
-    }
-    let sc = this.#body.stringConstants;
-    if (sc != null) {
-      if (let (true, s) = sc.get(val)) { return exactStringFacts(s); }
-      if (obj != val) {
-        if (let (true, s2) = sc.get(obj)) { return exactStringFacts(s2); }
-      }
-    }
-    let sp = this.#body.stringPatternTypes;
-    if (sp != null) {
-      if (let (true, t) = sp.get(val)) { return computeStringFacts(t); }
-      if (obj != val) {
-        if (let (true, t2) = sp.get(obj)) { return computeStringFacts(t2); }
-      }
-    }
-    let outer = this.#outer;
-    let ov = this.#outerValue;
-    if (outer != null && ov != null) {
-      if (let (true, theirs) = ov.get(obj)) {
-        return outer.analysis.stringFactsAt(outer.facts, theirs);
-      }
-    }
-    return null;
-  }
-
-  stringFactsAt(facts: Facts, val: i32): StringFacts | null {
-    return this.#stringFactsOf(facts, val);
-  }
-
-  /**
-   * Evaluates known `String` / `String*View` / template-match helper calls
-   * against `StringFacts` so length bounds, `!isEmpty`, `startsWith`,
-   * `endsWith`, `contains`, and redundant template checks fold soundly.
-   * Returns a narrowed `Range` when known, or null.
-   */
-  #evalStringCall(inst: i32, facts: Facts): Range | null {
-    let body = this.#body;
-    let callee = calleeIn(body, inst);
-    if (callee == null) {
-      return null;
-    }
-    let start = body.a[inst];
-    let argc = body.extra[start];
-    let ct = callee.classType;
-    let mName = callee.methodName;
-    if (ct != null && mName != null) {
-      if (isWellKnown(WellKnown.StringClass, ct.name, ct.sourcePath)) {
-        if (argc == 1) {
-          let recv = body.extra[start + 1];
-          if (mName == 'get#utf8' || mName == 'get#utf16' ||
-              mName == 'get#codePoints' || mName == 'get#graphemes') {
-            facts.ensureStringViews()[inst] = this.#objectOf(recv);
-            return null;
-          }
-          let sf = this.#stringFactsOf(facts, recv);
-          if (sf == null) { return null; }
-          if (mName == 'get#isEmpty') {
-            if (sf.minUtf8 >= 1) { return ZERO_RANGE; }
-            if (sf.maxUtf8 == 0) { return ONE_RANGE; }
-            return BOOL_RANGE;
-          }
-          if (mName == 'get#length') {
-            let lo = if (sf.minUtf16 < sf.minUtf8) sf.minUtf16 else sf.minUtf8;
-            return new Range(lo as i64, sf.maxUtf8 as i64);
-          }
-        } else if (argc == 2) {
-          let recv = body.extra[start + 1];
-          let arg = body.extra[start + 2];
-          let sf = this.#stringFactsOf(facts, recv);
-          let argStr = this.#constStringOf(arg);
-          if (sf == null || argStr == null) { return null; }
-          if (mName == 'startsWith') {
-            if (argStr.length == 0 || sf.prefix.startsWith(argStr)) { return ONE_RANGE; }
-            if (sf.exact != null) {
-              return if ((sf.exact as String).startsWith(argStr)) ONE_RANGE else ZERO_RANGE;
-            }
-            if (sf.prefix.length > 0 && !argStr.startsWith(sf.prefix)) { return ZERO_RANGE; }
-            if (argStr.length > sf.maxUtf8) { return ZERO_RANGE; }
-            return BOOL_RANGE;
-          }
-          if (mName == 'endsWith') {
-            if (argStr.length == 0 || sf.suffix.endsWith(argStr)) { return ONE_RANGE; }
-            if (sf.exact != null) {
-              return if ((sf.exact as String).endsWith(argStr)) ONE_RANGE else ZERO_RANGE;
-            }
-            if (sf.suffix.length > 0 && !argStr.endsWith(sf.suffix)) { return ZERO_RANGE; }
-            if (argStr.length > sf.maxUtf8) { return ZERO_RANGE; }
-            return BOOL_RANGE;
-          }
-          if (mName == 'contains') {
-            if (sf.guaranteesContains(argStr)) { return ONE_RANGE; }
-            if (sf.exact != null) { return ZERO_RANGE; }
-            if (argStr.length > sf.maxUtf8) { return ZERO_RANGE; }
-            return BOOL_RANGE;
-          }
-          if (mName == '==') {
-            if (sf.exact != null) {
-              return if ((sf.exact as String) == argStr) ONE_RANGE else ZERO_RANGE;
-            }
-            if (argStr.length < sf.minUtf8 || argStr.length > sf.maxUtf8) { return ZERO_RANGE; }
-            if (sf.prefix.length > 0 && !argStr.startsWith(sf.prefix)) { return ZERO_RANGE; }
-            if (sf.suffix.length > 0 && !argStr.endsWith(sf.suffix)) { return ZERO_RANGE; }
-            return BOOL_RANGE;
-          }
-        }
-      } else if (argc == 1) {
-        let viewObj = this.#objectOf(body.extra[start + 1]);
-        let sv = facts.stringViews;
-        if (sv != null) {
-          if (let (true, strObj) = sv.get(viewObj)) {
-            let sf = this.#stringFactsOf(facts, strObj);
-            if (sf != null) {
-              if (ct.name == 'StringUtf8View' && mName == 'get#length') {
-                return new Range(sf.minUtf8 as i64, sf.maxUtf8 as i64);
-              }
-              if (ct.name == 'StringUtf16View' && mName == 'get#length') {
-                return new Range(sf.minUtf16 as i64, sf.maxUtf16 as i64);
-              }
-              if (ct.name == 'StringCodePoints' && mName == 'count') {
-                return new Range(sf.minCodePoints as i64, sf.maxCodePoints as i64);
-              }
-              if (ct.name == 'StringGraphemes' && mName == 'count') {
-                // Grapheme counts are not additive across concatenation:
-                // derive only `>= 1` whenever `minUtf8 >= 1`.
-                return if (sf.minUtf8 >= 1) new Range(1, I32_MAX) else new Range(0, I32_MAX);
-              }
-            }
-          }
-        }
-      }
-    } else if (callee.name == '$templateMatchPrefixSuffix' && argc == 3) {
-      let sVal = body.extra[start + 1];
-      let pStr = this.#constStringOf(body.extra[start + 2]);
-      let qStr = this.#constStringOf(body.extra[start + 3]);
-      let sf = this.#stringFactsOf(facts, sVal);
-      if (sf != null && pStr != null && qStr != null) {
-        if (sf.prefix.startsWith(pStr) && sf.suffix.endsWith(qStr) &&
-            sf.minUtf8 >= pStr.length + qStr.length) {
-          return ONE_RANGE;
-        }
-      }
-    }
-    return null;
-  }
-
-  #narrow(facts: Facts, value: i32, to: Range): boolean {
-    let range = this.#rangeOf(facts, value);
-    if (range == null) {
-      return true;
-    }
-    let met = meetRanges(range, to);
-    if (met == null) {
-      return false;
-    }
-    if (!sameRange(met, range)) {
-      facts.ensureRanges()[this.#canonical(value)] = met;
-    }
-    return true;
-  }
-
-  #suppose(facts: Facts, order: Order, x: i32, y: i32): boolean {
-    let xs = this.#rangeOf(facts, x);
-    let ys = this.#rangeOf(facts, y);
-    if (xs == null || ys == null) {
-      return true;
-    }
-    if (order == Order.Greater) {
-      return this.#suppose(facts, Order.Less, y, x);
-    }
-    if (order == Order.GreaterOrEqual) {
-      return this.#suppose(facts, Order.LessOrEqual, y, x);
-    }
-    if (!this.#supposeOrder(facts, order, x, y)) {
-      return false;
-    }
-    if (order == Order.Less) {
-      return ys.hi != I64_MIN
-        && xs.lo != I64_MAX
-        && this.#narrow(facts, x, new Range(I64_MIN, below(ys.hi)))
-        && this.#narrow(facts, y, new Range(above(xs.lo), I64_MAX));
-    }
-    if (order == Order.LessOrEqual) {
-      return this.#narrow(facts, x, new Range(I64_MIN, ys.hi))
-        && this.#narrow(facts, y, new Range(xs.lo, I64_MAX));
-    }
-    if (order == Order.Equal) {
-      if (ys.lo == 0 && ys.hi == 0 && this.#isNonZero(facts, x)) {
-        return false;
-      }
-      if (xs.lo == 0 && xs.hi == 0 && this.#isNonZero(facts, y)) {
-        return false;
-      }
-      return this.#narrow(facts, x, ys) && this.#narrow(facts, y, xs);
-    }
-    if (order == Order.NotEqual) {
-      if (ys.lo == 0 && ys.hi == 0) {
-        facts.addNonZero(this.#canonical(x));
-      } else if (xs.lo == 0 && xs.hi == 0) {
-        facts.addNonZero(this.#canonical(y));
-      }
-      return this.#exclude(facts, x, ys) && this.#exclude(facts, y, xs);
-    }
-    return true;
-  }
-
-  #exclude(facts: Facts, value: i32, other: Range): boolean {
-    if (other.lo != other.hi) {
-      return true;
-    }
-    let range = this.#rangeOf(facts, value);
-    if (range == null) {
-      return true;
-    }
-    if (range.lo == other.lo && range.hi == other.lo) {
-      return false;
-    }
-    if (range.lo == other.lo) {
-      return this.#narrow(facts, value, new Range(range.lo + 1, range.hi));
-    }
-    if (range.hi == other.lo) {
-      return this.#narrow(facts, value, new Range(range.lo, range.hi - 1));
-    }
-    return true;
-  }
-
-  /**
-   * Narrows `facts` by `value != 0` (`isTrue`) or `value == 0`.
-   * Returns false when the assumed condition contradicts `facts`.
-   */
-  #assume(facts: Facts, value: i32, isTrue: boolean, block: i32, depth: i32 = 0): boolean {
-    let body = this.#body;
-    let known = this.#canonical(value);
-    if (isTrue) {
-      if (!this.#exclude(facts, known, ZERO_RANGE)) {
-        return false;
-      }
-      facts.addNonZero(known);
-    } else if (this.#isNonZero(facts, known)
-      || !this.#narrow(facts, known, ZERO_RANGE)) {
-      return false;
-    }
-    if (this.#siteKind(known) != OpenSiteKind.None) {
-      return true;
-    }
-    let op = body.op(known);
-    if (op == IrOp.i32_eqz || op == IrOp.i64_eqz) {
-      return this.#assume(facts, body.a[known], !isTrue, block, depth);
-    }
-    var order = signedOrder(op);
-    if (order != Order.None) {
-      return this.#suppose(
-        facts,
-        if (isTrue) order else opposite(order),
-        body.a[known],
-        body.b[known]
-      );
-    }
-    order = unsignedOrder(op);
-    if (order != Order.None) {
-      let x = body.a[known];
-      let y = body.b[known];
-      let held = if (isTrue) order else opposite(order);
-      let upper = if (held == Order.Less || held == Order.LessOrEqual) y else x;
-      let lower = if (upper == y) x else y;
-      let upperBound = this.#rangeOf(facts, upper);
-      let lowerBound = this.#rangeOf(facts, lower);
-      if (upperBound != null && upperBound.lo >= 0) {
-        if (!this.#narrow(facts, lower, new Range(0, I64_MAX))) {
-          return false;
-        }
-        return this.#suppose(facts, held, x, y);
-      }
-      if (lowerBound != null && lowerBound.hi < 0) {
-        if (!this.#narrow(facts, upper, new Range(I64_MIN, -1))) {
-          return false;
-        }
-        return this.#suppose(facts, held, x, y);
-      }
-      return true;
-    }
-    if (op == IrOp.call) {
-      let callee = calleeIn(body, known);
-      if (callee != null && callee.classType != null && callee.methodName != null) {
-        let ct = callee.classType as ClassType;
-        let mName = callee.methodName as String;
-        if (isWellKnown(WellKnown.StringClass, ct.name, ct.sourcePath)) {
-          let start = body.a[known];
-          let argc = body.extra[start];
-          if (argc == 2 && isTrue &&
-              (mName == 'startsWith' || mName == 'endsWith' || mName == 'contains')) {
-            let sObj = this.#objectOf(body.extra[start + 1]);
-            let argStr = this.#constStringOf(body.extra[start + 2]);
-            if (argStr != null && argStr.length > 0) {
-              let cur = this.#stringFactsOf(facts, sObj) ?? UNKNOWN_STRING_FACTS;
-              let next = if (mName == 'startsWith') {
-                cur.withPrefix(argStr)
-              } else if (mName == 'endsWith') {
-                cur.withSuffix(argStr)
-              } else {
-                cur.withContains(argStr)
-              };
-              if (next == null) {
-                return false;
-              }
-              facts.ensureStrings()[sObj] = next;
-            }
-          } else if (argc == 1 && !isTrue && mName == 'get#isEmpty') {
-            let sObj = this.#objectOf(body.extra[start + 1]);
-            let cur = this.#stringFactsOf(facts, sObj) ?? UNKNOWN_STRING_FACTS;
-            let next = cur.withNonEmpty();
-            if (next == null) {
-              return false;
-            }
-            facts.ensureStrings()[sObj] = next;
-          }
-        }
-      }
-      return true;
-    }
-    if (op == IrOp.param
-      && block > 0
-      && body.instBlock[known] == block
-      && depth < PARAM_ASSUME_DEPTH) {
-      return this.#assumeOfParameter(facts, known, isTrue, block, depth);
-    }
-    return true;
-  }
-
-  /**
-   * Refines `facts` through a block parameter `param` of `block` by testing
-   * each reachable incoming edge against `isTrue`, keeping every feasible
-   * edge's narrowed facts and joining them.
-   *
-   * - For `a && b` (true branch): only the edge passing `b` is feasible,
-   *   so `facts` gains both `a` (from that edge) and `b`.
-   * - For `a || b` (false branch): only the edge passing `b` is feasible,
-   *   so `facts` gains both `!a` and `!b`.
-   * - For `i == 1 || i == 5` (true branch): both edges are feasible, with
-   *   `i in [1, 1]` on edge 1 and `i in [5, 5]` on edge 2; joining them
-   *   yields `i in [1, 5]`.
-   * - For `a < b || a == b` (true branch): joining `a < b` and `a == b`
-   *   yields `a <= b`.
-   */
-  #assumeOfParameter(facts: Facts, param: i32, isTrue: boolean, block: i32, depth: i32): boolean {
-    if (block == 0 || this.#isLoopHeader[block]) {
-      // Entry block parameters have no incoming CFG edges, and a loop header's
-      // back-edge carries facts about the *previous* iteration's SSA values,
-      // which share instruction ids with the current iteration's values.
-      return true;
-    }
-    let body = this.#body;
-    let params = body.blocks[block].params;
-    var index = -1;
-    for (var at = 0; at < params.length; at += 1) {
-      if (params[at] == param) {
-        index = at;
-        break;
-      }
-    }
-    if (index < 0) {
-      return true;
-    }
-    let blockPos = this.#position[block];
-    var combined: Facts | null = null;
-    var feasibleCount = 0;
-    for (let edge in this.#edgesIn[block]) {
-      let arriving = edge.facts;
-      if (arriving == null) {
-        continue;
-      }
-      let arg = body.extra[edge.argStart + index];
-      let edgeFacts = arriving.copy();
-      // Only recurse into `edge.source` when it precedes `block` in RPO (acyclic).
-      let nextBlock = if (edge.source != block
-        && this.#position[edge.source] < blockPos) {
-        edge.source;
-      } else {
-        -1;
-      };
-      if (!this.#assume(edgeFacts, arg, isTrue, nextBlock, depth + 1)) {
-        continue;
-      }
-      feasibleCount += 1;
-      let sofar = combined;
-      combined = if (sofar == null) edgeFacts else sofar.joined(edgeFacts);
-    }
-    if (feasibleCount == 0 || combined == null) {
-      return false;
-    }
-    // Ranges, nonZero, and orders are over immutable SSA values, so narrowing
-    // `facts` with the join of all feasible incoming edges is always sound.
-    let cRng = combined.ranges;
-    if (cRng != null) {
-      for (let {key, value} in cRng) {
-        if (!this.#narrow(facts, key, value)) {
-          return false;
-        }
-      }
-    }
-    let cNz = combined.nonZero;
-    if (cNz != null) {
-      for (let v in cNz) {
-        facts.addNonZero(v);
-      }
-    }
-    let cOrd = combined.orders;
-    if (cOrd != null) {
-      for (let {value} in cOrd) {
-        facts.order(value.lower, value.upper, value.isStrict);
-      }
-    }
-    // Mutable fields and call results hold at the terminator only when `block`
-    // has no instructions before the terminator that could mutate state.
-    if (this.#blockIsPureBeforeTerminator(block)) {
-      let cCls = combined.calls;
-      if (cCls != null) {
-        let dst = facts.ensureCalls();
-        for (let {key, value} in cCls) {
-          if (!dst.has(key)) {
-            dst[key] = value;
-          }
-        }
-      }
-      let cFld = combined.fields;
-      if (cFld != null) {
-        let dst = facts.ensureFields();
-        for (let {key, value} in cFld) {
-          if (let (true, held) = dst.get(key)) {
-            for (let entry in value) {
-              if (!held.has(entry.key)) {
-                held[entry.key] = entry.value;
-              }
-            }
-          } else {
-            let held = new HashMap<i32, i32>();
-            for (let entry in value) {
-              held[entry.key] = entry.value;
-            }
-            dst[key] = held;
-          }
-        }
-      }
-    }
-    return true;
-  }
-
-  #blockIsPureBeforeTerminator(block: i32): boolean {
-    let body = this.#body;
-    let insts = body.blocks[block].insts;
-    let effects = this.#effects;
-    for (var i = 0; i < insts.length - 1; i += 1) {
-      let inst = insts[i];
-      let kind = this.#siteKind(inst);
-      if (kind == OpenSiteKind.Write || kind == OpenSiteKind.Call) {
-        return false;
-      }
-      let op = body.op(inst);
-      if (op == IrOp.struct_set
-        || op == IrOp.array_set
-        || op == IrOp.array_copy
-        || op == IrOp.global_set
-        || op == IrOp.i32_store
-        || op == IrOp.i32_store8
-        || op == IrOp.i64_store
-        || op == IrOp.f32_store
-        || op == IrOp.f64_store
-        || op == IrOp.simd_store
-        || op == IrOp.simd_store_lane
-        || op == IrOp.memory_grow
-        || op == IrOp.call_ref
-        || op == IrOp.ret_call_ref
-        || op == IrOp.yield_
-        || op == IrOp.await_) {
-        return false;
-      }
-      if (op == IrOp.call || op == IrOp.ret_call) {
-        let callee = calleeIn(body, inst);
-        if (effects == null || callee == null) {
-          return false;
-        }
-        let eff = effects.of(callee);
-        if (eff == null || !eff.isReadOnly) {
-          return false;
-        }
-      }
-    }
-    return true;
-  }
-
-  #step(inst: i32, facts: Facts, block: i32): void {
-    let body = this.#body;
-    let op = body.op(inst);
-    if (op == IrOp.param || op == IrOp.nop) {
-      return;
-    }
-    let width = widthOf(body.resultType(inst));
-    let kind = this.#siteKind(inst);
-    if (kind != OpenSiteKind.None) {
-      this.#setSame(inst, inst, block);
-      if (kind != OpenSiteKind.Read) {
-        facts.forgetMutableFields();
-      }
-      if (width != 0) {
-        this.#setOwn(inst, fullRange(width), block);
-      }
-      return;
-    }
-    if (op == IrOp.struct_get) {
-      this.#readField(inst, facts, width, block);
-      return;
-    }
-    if (op == IrOp.array_len) {
-      this.#readLength(inst, facts, block);
-      return;
-    }
-    if (op == IrOp.struct_new) {
-      this.#setSame(inst, inst, block);
-      this.#stepStructNew(inst, facts);
-      return;
-    }
-    if (op == IrOp.array_new || op == IrOp.array_new_data) {
-      this.#setSame(inst, inst, block);
-      let lenIdx = if (op
-        == IrOp.array_new) body.extra[body.a[inst]] else body.extra[body.a[inst]
-        + 1];
-      let lenVal = this.#canonical(lenIdx);
-      let flds = facts.ensureFields();
-      if (let (true, held) = flds.get(LENGTH_KEY)) {
-        held[inst] = lenVal;
-      } else {
-        flds[LENGTH_KEY] = {inst => lenVal};
-      }
-      this.#narrow(facts, lenVal, new Range(0, I32_MAX));
-      return;
-    }
-    if (op == IrOp.struct_set) {
-      this.#setSame(inst, inst, block);
-      let field = fieldOf(body, inst);
-      if (field == null) {
-        facts.forgetMutableFields();
-        facts.mutableInvariantsHold = false;
-        return;
-      }
-      if (this.#mutableInvStruct != null) {
-        let invs = this.#invariants;
-        let summary = if (invs != null) invs.of(this.#mutableInvStruct as WasmStruct) else null;
-        if (summary != null && summary.hasWatchedField(field)) {
-          facts.mutableInvariantsHold = false;
-        }
-      }
-      let fKey = this.#fieldKey(field);
-      if (this.#isFieldTracked(fKey)) {
-        if (field.type is ValTypeI8 || field.type is ValTypeI16) {
-          let fld = facts.fields;
-          if (fld != null) {
-            fld.delete(fKey);
-          }
-        } else {
-          facts.ensureFields()[fKey] = {
-            this.#objectOf(
-              body.extra[body.a[inst]]
-            ) => this.#canonical(body.extra[body.a[inst] + 1])
-          };
-        }
-      }
-      facts.invalidateCallsReadingField(field);
-      return;
-    }
-    if (op == IrOp.array_set) {
-      this.#setSame(inst, inst, block);
-      this.#access(
-        inst,
-        facts,
-        body.extra[body.a[inst]],
-        body.extra[body.a[inst] + 1]
-      );
-      facts.invalidateCallsReadingArrays();
-      return;
-    }
-    if (op == IrOp.array_copy) {
-      this.#setSame(inst, inst, block);
-      facts.invalidateCallsReadingArrays();
-      return;
-    }
-    if (op == IrOp.global_set) {
-      this.#setSame(inst, inst, block);
-      facts.invalidateCallsReadingGlobals();
-      return;
-    }
-    if (op == IrOp.i32_store
-      || op == IrOp.i32_store8
-      || op == IrOp.i64_store
-      || op == IrOp.f32_store
-      || op == IrOp.f64_store
-      || op == IrOp.simd_store
-      || op == IrOp.simd_store_lane
-      || op == IrOp.memory_grow) {
-      this.#setSame(inst, inst, block);
-      facts.invalidateCallsReadingMemory();
-      return;
-    }
-    if (op == IrOp.call || op == IrOp.call_ref) {
-      if (op == IrOp.call && this.#isReporting) {
-        this.#askAtCall(inst, facts);
-      }
-      if (op == IrOp.call) {
-        let strRange = this.#evalStringCall(inst, facts);
-        if (strRange != null) {
-          this.#setSame(inst, inst, block);
-          this.#applyCallEffects(inst, facts);
-          if (width != 0) {
-            this.#setOwn(inst, strRange, block);
-          }
-          return;
-        }
-      }
-      if (op == IrOp.call
-        && this.#readsThroughGetter(inst, facts, width, block)) {
-        return;
-      }
-      if (op == IrOp.call && this.#sharesResult(inst, facts, width, block)) {
-        return;
-      }
-      this.#setSame(inst, inst, block);
-      if (op == IrOp.call) {
-        this.#applyCallEffects(inst, facts);
-      } else {
-        facts.forgetMutableFields();
-        if (this.#mutableInvStruct != null) {
-          facts.mutableInvariantsHold = true;
-        }
-      }
-      if (width != 0) {
-        this.#setOwn(inst, fullRange(width), block);
-      }
-      return;
-    }
-    this.#setSame(inst, inst, block);
-    if (op == IrOp.array_get
-      || op == IrOp.array_get_u
-      || op == IrOp.array_get_s) {
-      this.#access(inst, facts, body.a[inst], body.b[inst]);
-    }
-    if (width == 0) {
-      return;
-    }
-    this.#setOwn(inst, this.#compute(inst, op, width, facts), block);
-    if (op == IrOp.i32_add
-      || op == IrOp.i64_add
-      || op == IrOp.i32_sub
-      || op == IrOp.i64_sub) {
-      this.#orderStep(inst, op, width, facts);
-    } else if (op == IrOp.i32_div_s
-      || op == IrOp.i32_div_u
-      || op == IrOp.i32_rem_s
-      || op == IrOp.i32_rem_u
-      || op == IrOp.i64_div_s
-      || op == IrOp.i64_div_u
-      || op == IrOp.i64_rem_s
-      || op == IrOp.i64_rem_u) {
-      // Past an integer division or remainder that did not trap, the divisor is non-zero.
-      if (!this.#isInstUnrun(inst)) {
-        if (this.#isReporting && this.#outer == null) {
-          let safe = this.#provedSafeTraps;
-          if (safe != null && this.#isNonZero(facts, body.b[inst])) {
-            var ok = true;
-            if (op == IrOp.i32_div_s || op == IrOp.i64_div_s) {
-              let full = fullRange(width);
-              let aRange = this.#rangeOf(facts, body.a[inst]);
-              let bRange = this.#rangeOf(facts, body.b[inst]);
-              let aAvoidsMin = aRange != null && aRange.lo > full.lo;
-              let bAvoidsNegOne = bRange != null && (bRange.hi < -1 || bRange.lo > -1);
-              ok = aAvoidsMin || bAvoidsNegOne;
-            }
-            if (ok) {
-              safe.add(inst);
-            }
-          }
-        }
-        let divisor = this.#canonical(body.b[inst]);
-        facts.addNonZero(divisor);
-        this.#exclude(facts, divisor, ZERO_RANGE);
-      }
-    }
-  }
-
-  #stepStructNew(inst: i32, facts: Facts): void {
-    let body = this.#body;
-    let st = structOf(body, inst);
-    if (st == null) {
-      return;
-    }
-    let start = body.a[inst];
-    let argc = body.extra[start];
-    if (argc != st.fields.length) {
-      return;
-    }
-    var flds: HashMap<i32, HashMap<i32, i32>> | null = null;
-    for (var i = 0; i < argc; i += 1) {
-      let field = st.fields[i];
-      if (field.type is ValTypeI8 || field.type is ValTypeI16) {
-        continue;
-      }
-      let key = this.#fieldKey(field);
-      if (!this.#isFieldTracked(key)) {
-        continue;
-      }
-      if (flds == null) {
-        flds = facts.ensureFields();
-      }
-      let argVal = this.#canonical(body.extra[start + 1 + i]);
-      if (let (true, held) = flds.get(key)) {
-        held[inst] = argVal;
-      } else {
-        flds[key] = {inst => argVal};
-      }
-    }
-  }
-
-  #applyCallEffects(inst: i32, facts: Facts): void {
-    let effects = this.#effects;
-    let callee = calleeIn(this.#body, inst);
-    let mutStruct = this.#mutableInvStruct;
-    let fn = this.#func;
-    let isSelfPrivate = callee != null && fn != null && fn.classType != null &&
-      callee.classType != null &&
-      (callee.classType as ClassType).canonical() === (fn.classType as ClassType).canonical() &&
-      callee.methodName != null && isPrivateMemberName(callee.methodName as String);
-    if (effects == null || callee == null) {
-      facts.forgetMutableFields();
-      if (mutStruct != null) {
-        facts.mutableInvariantsHold = !isSelfPrivate;
-      }
-      return;
-    }
-    let eff = effects.of(callee);
-    if (eff == null || eff.writesUnknown) {
-      facts.forgetMutableFields();
-      if (mutStruct != null) {
-        facts.mutableInvariantsHold = !isSelfPrivate;
-      }
-      return;
-    }
-    let fld = facts.fields;
-    if (fld != null && fld.size > 0) {
-      for (let wf in eff.writtenFields) {
-        fld.delete(this.#fieldKey(wf));
-      }
-    }
-    if (mutStruct != null) {
-      let invs = this.#invariants;
-      let summary = if (invs != null) invs.of(mutStruct) else null;
-      if (isSelfPrivate) {
-        if (summary != null) {
-          for (let wf in eff.writtenFields) {
-            if (summary.hasWatchedField(wf)) {
-              facts.mutableInvariantsHold = false;
-              break;
-            }
-          }
-        }
-      } else if (eff.writtenFields.length > 0 || eff.writesUnknown) {
-        facts.mutableInvariantsHold = true;
-      }
-    }
-    facts.invalidateCallsByEffect(eff);
-  }
-
-  #orderStep(inst: i32, op: IrOp, width: i32, facts: Facts): void {
-    let body = this.#body;
-    let isAdd = op == IrOp.i32_add || op == IrOp.i64_add;
-    var operand = body.a[inst];
-    var amount = this.#rangeOf(facts, body.b[inst]);
-    if (isAdd && (amount == null || amount.lo != amount.hi)) {
-      operand = body.b[inst];
-      amount = this.#rangeOf(facts, body.a[inst]);
-    }
-    let from = this.#rangeOf(facts, operand);
-    if (amount == null
-      || from == null
-      || amount.lo != amount.hi
-      || amount.lo < -I32_MAX
-      || amount.lo > I32_MAX) {
-      return;
-    }
-    let by = if (isAdd) amount.lo else -amount.lo;
-    if (by == 0) {
-      return;
-    }
-    let base = this.#canonical(operand);
-    let full = fullRange(width);
-    let bounds = new Array<Ordering>();
-    let ord = facts.orders;
-    if (ord != null) {
-      for (let {value} in ord) {
-        if (value.lower == base || value.upper == base) {
-          bounds.push(value);
-        }
-      }
-    }
-    if (by > 0) {
-      var fits = addFitsI64(from.hi, by) && from.hi + by <= full.hi;
-      if (by == 1) {
-        for (let bound in bounds) {
-          if (bound.lower == base && bound.isStrict) {
-            fits = true;
-            break;
-          }
-        }
-      }
-      if (!fits) {
-        return;
-      }
-      if (addFitsI64(from.lo, by) && from.lo + by <= full.hi) {
-        this.#narrow(facts, inst, new Range(from.lo + by, I64_MAX));
-      }
-      facts.order(base, inst, true);
-      for (let bound in bounds) {
-        if (bound.upper == base) {
-          facts.order(bound.lower, inst, true);
-        } else if (by == 1 && bound.isStrict) {
-          facts.order(inst, bound.upper, false);
-        }
-      }
-      return;
-    }
-    var fits = addFitsI64(from.lo, by) && from.lo + by >= full.lo;
-    if (by == -1) {
-      for (let bound in bounds) {
-        if (bound.upper == base && bound.isStrict) {
-          fits = true;
-          break;
-        }
-      }
-    }
-    if (!fits) {
-      return;
-    }
-    if (addFitsI64(from.hi, by) && from.hi + by >= full.lo) {
-      this.#narrow(facts, inst, new Range(I64_MIN, from.hi + by));
-    }
-    facts.order(inst, base, true);
-    for (let bound in bounds) {
-      if (bound.lower == base) {
-        facts.order(inst, bound.upper, true);
-      } else if (by == -1 && bound.isStrict) {
-        facts.order(bound.lower, inst, false);
-      }
-    }
-  }
-
-  #readLength(inst: i32, facts: Facts, block: i32): void {
-    let object = this.#objectOf(this.#body.a[inst]);
-    let flds = facts.ensureFields();
-    if (let (true, held) = flds.get(LENGTH_KEY)) {
-      if (let (true, value) = held.get(object)) {
-        if (value != inst) {
-          this.#setSame(inst, value, block);
-          return;
-        }
-      } else {
-        held[object] = inst;
-      }
-    } else {
-      flds[LENGTH_KEY] = {object => inst};
-    }
-    this.#setSame(inst, inst, block);
-    let outer = this.#outer;
-    let ov = this.#outerValue;
-    if (outer != null && ov != null) {
-      if (let (true, theirObject) = ov.get(object)) {
-        let theirs = outer.analysis.lengthAt(outer.facts, theirObject);
-        if (theirs >= 0) {
-          ov[inst] = theirs;
-        }
-      }
-    }
-    this.#setOwn(inst, new Range(0, I32_MAX), block);
-    this.#applyClassInvariantsForArray(facts, object);
-  }
-
-  #readsThroughGetter(inst: i32, facts: Facts, width: i32, block: i32): boolean {
-    let body = this.#body;
-    let callee = calleeIn(body, inst);
-    if (callee == null) {
-      return false;
-    }
-    var field: WasmField | null = null;
-    let effects = this.#effects;
-    if (effects != null) {
-      let eff = effects.of(callee);
-      if (eff != null) {
-        field = eff.getterField;
-      }
-    }
-    if (field == null && effects == null) {
-      let bodies = this.#bodies;
-      if (bodies != null) {
-        if (let (true, calleeBody) = bodies.get(callee)) {
-          let read = getterRead(calleeBody);
-          if (read >= 0) {
-            field = fieldOf(calleeBody, read);
-          }
-        }
-      }
-    }
-    if (field == null) {
-      return false;
-    }
-    let start = body.a[inst];
-    if (body.extra[start] != 1) {
-      return false;
-    }
-    this.#readFieldOf(
-      inst,
-      facts,
-      width,
-      field,
-      this.#objectOf(body.extra[start + 1]),
-      block
-    );
-    return true;
-  }
-
-  #readField(inst: i32, facts: Facts, width: i32, block: i32): void {
-    let body = this.#body;
-    let field = fieldOf(body, inst);
-    if (field == null) {
-      this.#setSame(inst, inst, block);
-      if (width != 0) {
-        this.#setOwn(inst, fullRange(width), block);
-      }
-      return;
-    }
-    this.#readFieldOf(
-      inst,
-      facts,
-      width,
-      field,
-      this.#objectOf(body.a[inst]),
-      block
-    );
-  }
-
-  #readFieldOf(inst: i32, facts: Facts, width: i32, field: WasmField, object: i32, block: i32): void {
-    let fieldKey = this.#fieldKey(field);
-    if (this.#isFieldTracked(fieldKey)) {
-      let flds = facts.ensureFields();
-      if (let (true, held) = flds.get(fieldKey)) {
-        if (let (true, value) = held.get(object)) {
-          if (value != inst) {
-            this.#setSame(inst, value, block);
-            return;
-          }
-        } else {
-          held[object] = inst;
-        }
-      } else {
-        flds[fieldKey] = {object => inst};
-      }
-    }
-    this.#setSame(inst, inst, block);
-    let outer = this.#outer;
-    let ov = this.#outerValue;
-    if (outer != null && ov != null && facts.atEntry) {
-      if (let (true, theirObject) = ov.get(object)) {
-        let theirs = outer.analysis.fieldAt(outer.facts, field, theirObject);
-        if (theirs >= 0) {
-          ov[inst] = theirs;
-          let range = outer.analysis.rangeAt(outer.facts, theirs);
-          if (range != null && width != 0) {
-            this.#setOwn(inst, range, block);
-            return;
-          }
-        }
-      }
-    }
-    if (width != 0) {
-      this.#setOwn(inst, fullRange(width), block);
-    }
-    let objType = this.#body.resultType(object);
-    let objStruct = if (objType != null) asWasmStruct(objType) else null;
-    if (objStruct != null) {
-      this.#applyClassInvariants(facts, object, objStruct);
-    }
-  }
-
-  /** Resolves `steps` starting at `object` through `facts.fields`, or -1 if not currently held. */
-  #resolveInvariantPath(facts: Facts, object: i32, steps: GrowableArray<InvariantStep>): i32 {
-    let fld = facts.fields;
-    if (fld == null) {
-      return -1;
-    }
-    var cur = this.#objectOf(object);
-    for (let step in steps) {
-      let key = if (step.isArrayLen) LENGTH_KEY else this.#fieldKey(step.field as WasmField);
-      if (let (true, held) = fld.get(key)) {
-        if (let (true, next) = held.get(cur)) {
-          cur = this.#objectOf(next);
-          continue;
-        }
-      }
-      return -1;
-    }
-    return this.#canonical(cur);
-  }
-
-  /** Applies declared immutable (and, on `this`, active mutable) invariant facts for `object`. */
-  #applyClassInvariants(facts: Facts, object: i32, struct: WasmStruct): void {
-    let invs = this.#invariants;
-    if (invs == null || !invs.hasAny) {
-      return;
-    }
-    let obj = this.#objectOf(object);
-    var cur: WasmStruct | null = struct;
-    while (cur != null) {
-      let s = cur;
-      cur = s.superStruct;
-      let summary = invs.of(s);
-      if (summary == null) {
-        continue;
-      }
-      let allowImm = !(this.#skipConstructorStruct === s);
-      let allowMut = this.#mutableInvStruct === s && obj == this.#thisParam && facts.mutableInvariantsHold;
-      if (!allowImm && !allowMut) {
-        continue;
-      }
-      for (let pr in summary.ranges) {
-        if (if (pr.isMutable) allowMut else allowImm) {
-          let v = this.#resolveInvariantPath(facts, obj, pr.steps);
-          if (v >= 0) {
-            this.#narrow(facts, v, pr.range);
-          }
-        }
-      }
-      for (let pnz in summary.nonZeros) {
-        if (if (pnz.isMutable) allowMut else allowImm) {
-          let v = this.#resolveInvariantPath(facts, obj, pnz.steps);
-          if (v >= 0) {
-            facts.addNonZero(v);
-          }
-        }
-      }
-      for (let po in summary.orders) {
-        if (if (po.isMutable) allowMut else allowImm) {
-          let vLo = this.#resolveInvariantPath(facts, obj, po.lower);
-          let vHi = this.#resolveInvariantPath(facts, obj, po.upper);
-          if (vLo >= 0 && vHi >= 0) {
-            facts.order(vLo, vHi, po.isStrict);
-          }
-        }
-      }
-    }
-  }
-
-  /** Re-applies class invariants for any tracked object whose field holds `arrayVal`. */
-  #applyClassInvariantsForArray(facts: Facts, arrayVal: i32): void {
-    let invs = this.#invariants;
-    if (invs == null || !invs.hasAny) {
-      return;
-    }
-    let fld = facts.fields;
-    if (fld == null) {
-      return;
-    }
-    let arr = this.#objectOf(arrayVal);
-    for (let {key, value as held} in fld) {
-      if (key == LENGTH_KEY) {
-        continue;
-      }
-      for (let {key as obj, value as stored} in held) {
-        if (this.#objectOf(stored) == arr) {
-          let objType = this.#body.resultType(obj);
-          let st = if (objType != null) asWasmStruct(objType) else null;
-          if (st != null) {
-            this.#applyClassInvariants(facts, obj, st);
-          }
-        }
-      }
-    }
-  }
-
-  /**
-   * Checks whether `0 <= index < array.length` is proved by a class invariant
-   * on an object whose field holds `array` (e.g. `0 <= index < this.#length <= this.#buffer.length`),
-   * even when the body emitted no `array_len` instruction before `array_get`/`array_set`.
-   */
-  #isAccessInBoundsByInvariant(facts: Facts, arrayVal: i32, index: i32, indexRange: Range): boolean {
-    let invs = this.#invariants;
-    if (invs == null || !invs.hasAny) {
-      return false;
-    }
-    let fld = facts.fields;
-    if (fld == null) {
-      return false;
-    }
-    for (let {key, value as held} in fld) {
-      if (key == LENGTH_KEY) {
-        continue;
-      }
-      let fieldIdx = div(key, 2);
-      if (fieldIdx < 0 || fieldIdx >= this.#fieldList.length) {
-        continue;
-      }
-      let field = this.#fieldList[fieldIdx];
-      for (let {key as obj, value as stored} in held) {
-        if (this.#objectOf(stored) != arrayVal) {
-          continue;
-        }
-        let objType = this.#body.resultType(obj);
-        let st = if (objType != null) asWasmStruct(objType) else null;
-        var cur = st;
-        while (cur != null) {
-          let s = cur;
-          cur = s.superStruct;
-          let summary = invs.of(s);
-          if (summary == null) {
-            continue;
-          }
-          let allowImm = !(this.#skipConstructorStruct === s);
-          let allowMut = this.#mutableInvStruct === s && this.#objectOf(obj) == this.#thisParam && facts.mutableInvariantsHold;
-          for (let po in summary.orders) {
-            if (!(if (po.isMutable) allowMut else allowImm)) {
-              continue;
-            }
-            if (po.upper.length == 2
-              && po.upper[0].field === field
-              && po.upper[1].isArrayLen) {
-              let bound = this.#resolveInvariantPath(facts, obj, po.lower);
-              if (bound >= 0) {
-                let ord = this.#orderBetween(facts, index, bound);
-                if (ord == 2 || (ord >= 1 && po.isStrict)) {
-                  return true;
-                }
-              }
-            }
-          }
-          for (let pr in summary.ranges) {
-            if (!(if (pr.isMutable) allowMut else allowImm)) {
-              continue;
-            }
-            if (pr.steps.length == 2
-              && pr.steps[0].field === field
-              && pr.steps[1].isArrayLen) {
-              if (indexRange.hi < pr.range.lo) {
-                return true;
-              }
-            }
-          }
-        }
-      }
-    }
-    return false;
-  }
-
-  #callKey(callee: WasmFunction, values: GrowableArray<i32>): String {
-    var number = this.#calleeNumbers.get(callee) ?? -1;
-    if (number < 0) {
-      number = this.#calleeNumbers.size;
-      this.#calleeNumbers[callee] = number;
-    }
-    var key = `${number}`;
-    for (let v in values) {
-      key = `${key},${v}`;
-    }
-    return key;
-  }
-
-  #argumentsOf(inst: i32): GrowableArray<i32> {
-    let body = this.#body;
-    let start = body.a[inst];
-    let count = body.extra[start];
-    let values = new Array<i32>(count);
-    for (var i = 0; i < count; i += 1) {
-      values.push(this.#objectOf(body.extra[start + 1 + i]));
-    }
-    return values;
-  }
-
-  #sharesResult(inst: i32, facts: Facts, width: i32, block: i32): boolean {
-    let effects = this.#effects;
-    let callee = calleeIn(this.#body, inst);
-    if (effects == null || callee == null) {
-      return false;
-    }
-    let eff = effects.of(callee);
-    if (eff == null || !eff.isReadOnly) {
-      return false;
-    }
-    if (width == 0) {
-      this.#setSame(inst, inst, block);
-      return true;
-    }
-    if (!this.#isCalleeTracked(callee)) {
-      this.#setSame(inst, inst, block);
-      this.#setOwn(inst, fullRange(width), block);
-      return true;
-    }
-    let values = this.#argumentsOf(inst);
-    let key = this.#callKey(callee, values);
-    let cls = facts.ensureCalls();
-    if (let (true, earlier) = cls.get(key)) {
-      if (earlier.value != inst) {
-        this.#setSame(inst, earlier.value, block);
-        return true;
-      }
-    } else {
-      cls[key] = new CachedCall(inst, eff);
-    }
-    this.#setSame(inst, inst, block);
-    let outer = this.#outer;
-    let ov = this.#outerValue;
-    if (outer != null && ov != null && facts.atEntry) {
-      let theirValues = new Array<i32>();
-      for (let v in values) {
-        if (let (true, theirs) = ov.get(v)) {
-          theirValues.push(theirs);
-        }
-      }
-      if (theirValues.length == values.length) {
-        let theirs = outer.analysis.callAt(outer.facts, callee, theirValues);
-        if (theirs >= 0) {
-          ov[inst] = theirs;
-          let range = outer.analysis.rangeAt(outer.facts, theirs);
-          if (range != null) {
-            this.#setOwn(inst, range, block);
-            return true;
-          }
-        }
-      }
-    }
-    this.#setOwn(inst, fullRange(width), block);
-    return true;
-  }
-
-  rangeAt(facts: Facts, value: i32): Range | null {
-    return this.#rangeOf(facts, value);
-  }
-
-  callAt(facts: Facts, callee: WasmFunction, values: GrowableArray<i32>): i32 {
-    let cls = facts.calls;
-    if (cls != null) {
-      if (let (true, cached) = cls.get(this.#callKey(callee, values))) {
-        return cached.value;
-      }
-    }
-    return -1;
-  }
-
-  fieldAt(facts: Facts, field: WasmField, object: i32): i32 {
-    let fld = facts.fields;
-    if (fld != null) {
-      if (let (true, held) = fld.get(this.#fieldKey(field))) {
-        return held.get(object) ?? -1;
-      }
-    }
-    return -1;
-  }
-
-  #access(inst: i32, facts: Facts, array: i32, index: i32): void {
-    if (this.#isInstUnrun(inst)) {
-      return;
-    }
-    let length = this.lengthAt(facts, this.#objectOf(array));
-    let range = this.#rangeOf(facts, index);
-    if (this.#isReporting && this.#outer == null) {
-      this.accessCount += 1;
-      var inBounds = false;
-      if (range != null && range.lo >= 0) {
-        if (length >= 0 && this.#orderBetween(facts, index, length) == 2) {
-          inBounds = true;
-        } else if (length >= 0) {
-          let lenRange = this.#rangeOf(facts, length);
-          if (lenRange != null && range.hi < lenRange.lo) {
-            inBounds = true;
-          }
-        }
-        if (!inBounds && this.#isAccessInBoundsByInvariant(facts, this.#objectOf(array), index, range)) {
-          inBounds = true;
-        }
-      }
-      if (inBounds) {
-        this.accessesInBounds += 1;
-        let safe = this.#provedSafeTraps;
-        if (safe != null) {
-          safe.add(inst);
-        }
-      }
-    }
-    // Past a raw Wasm GC array access that did not trap, `0 <= index < length <= I32_MAX`.
-    this.#narrow(facts, index, new Range(0, I32_MAX - 1));
-    if (length >= 0) {
-      this.#keepOrder(facts, index, length, true);
-      let past = this.#rangeOf(facts, index);
-      if (past != null) {
-        this.#narrow(facts, length, new Range(above(past.lo), I64_MAX));
-      }
-    }
-  }
-
-  #compute(inst: i32, op: IrOp, width: i32, facts: Facts): Range {
-    let body = this.#body;
-    let full = fullRange(width);
-    if (op == IrOp.const_i32) {
-      let value = body.a[inst] as i64;
-      return new Range(value, value);
-    }
-    if (op == IrOp.const_i64) {
-      let value = body.constI64[body.a[inst]];
-      return new Range(value, value);
-    }
-    if (op == IrOp.array_len) {
-      return new Range(0, I32_MAX);
-    }
-    if (op == IrOp.global_get) {
-      let g = globalOf(body, inst);
-      if (g != null) {
-        if (let (true, value) = constGlobalValue(g)) {
-          return new Range(value, value);
-        }
-      }
-      return full;
-    }
-    if (op == IrOp.i32_eqz || op == IrOp.i64_eqz) {
-      if (this.#isNonZero(facts, body.a[inst])) {
-        return ZERO_RANGE;
-      }
-      let x = this.#rangeOf(facts, body.a[inst]);
-      return if (x != null && x.lo == 0 && x.hi == 0) ONE_RANGE else BOOL_RANGE;
-    }
-    if (op == IrOp.i64_extend_i32_s) {
-      return this.#rangeOf(facts, body.a[inst]) ?? full;
-    }
-    if (op == IrOp.i64_extend_i32_u) {
-      let x = this.#rangeOf(facts, body.a[inst]);
-      if (x != null) {
-        if (x.lo >= 0) {
-          return x;
-        }
-        if (x.hi < 0) {
-          return new Range(x.lo + VALUE_SPAN, x.hi + VALUE_SPAN);
-        }
-      }
-      return new Range(0, U32_MAX);
-    }
-    if (op == IrOp.i32_wrap_i64) {
-      let x = this.#rangeOf(facts, body.a[inst]);
-      return if (x != null && x.lo >= I32_MIN && x.hi <= I32_MAX) x else full;
-    }
-    if (!isBinaryRangeOp(op)) {
-      return full;
-    }
-    let x = this.#rangeOf(facts, body.a[inst]);
-    let y = this.#rangeOf(facts, body.b[inst]);
-    if (x == null || y == null) {
-      return this.#resultOfUnknown(op, full);
-    }
-    var order = signedOrder(op);
-    if (order != Order.None) {
-      var decided = decide(order, x, y);
-      if (decided < 0) {
-        decided = this.#decideByOrder(facts, order, body.a[inst], body.b[inst]);
-      }
-      return if (decided
-        < 0) BOOL_RANGE else if (decided == 0) ZERO_RANGE else ONE_RANGE;
-    }
-    order = unsignedOrder(op);
-    if (order != Order.None) {
-      if (x.lo >= 0 && y.lo >= 0 || x.hi < 0 && y.hi < 0) {
-        var decided = decide(order, x, y);
-        if (decided < 0) {
-          decided = this.#decideByOrder(
-            facts,
-            order,
-            body.a[inst],
-            body.b[inst]
-          );
-        }
-        return if (decided
-          < 0) BOOL_RANGE else if (decided == 0) ZERO_RANGE else ONE_RANGE;
-      }
-      if (x.lo >= 0 && y.hi < 0) {
-        // Every value of `x` is `< 2^(w-1) <= every value of y` (unsigned).
-        return if (order == Order.Less
-          || order == Order.LessOrEqual) ONE_RANGE else ZERO_RANGE;
-      }
-      if (x.hi < 0 && y.lo >= 0) {
-        // Every value of `x` is `>= 2^(w-1) > every value of y` (unsigned).
-        return if (order == Order.Greater
-          || order == Order.GreaterOrEqual) ONE_RANGE else ZERO_RANGE;
-      }
-      return BOOL_RANGE;
-    }
-    if (op == IrOp.i32_add || op == IrOp.i64_add) {
-      if (addFitsI64(x.lo, y.lo) && addFitsI64(x.hi, y.hi)) {
-        return fitted(x.lo + y.lo, x.hi + y.hi, width);
-      }
-      return full;
-    }
-    if (op == IrOp.i32_sub || op == IrOp.i64_sub) {
-      if (subFitsI64(x.lo, y.hi) && subFitsI64(x.hi, y.lo)) {
-        return fitted(x.lo - y.hi, x.hi - y.lo, width);
-      }
-      return full;
-    }
-    if (op == IrOp.i32_mul || op == IrOp.i64_mul) {
-      // Any two i32-bounded values have products strictly within `[-2^62, 2^62]`.
-      if (x.lo < I32_MIN
-        || x.hi > I32_MAX
-        || y.lo < I32_MIN
-        || y.hi > I32_MAX) {
-        return full;
-      }
-      let a = x.lo * y.lo;
-      let b = x.lo * y.hi;
-      let c = x.hi * y.lo;
-      let d = x.hi * y.hi;
-      return fitted(
-        minOf(minOf(a, b), minOf(c, d)),
-        maxOf(maxOf(a, b), maxOf(c, d)),
-        width
-      );
-    }
-    if (op == IrOp.i32_and || op == IrOp.i64_and) {
-      if (x.lo == x.hi && y.lo == y.hi) {
-        let res = if (width
-          == 32) (x.lo as i32 & y.lo as i32) as i64 else x.lo & y.lo;
-        return new Range(res, res);
-      }
-      if (x.lo >= 0 && y.lo >= 0) {
-        return new Range(0, minOf(x.hi, y.hi));
-      }
-      if (x.lo >= 0) {
-        return new Range(0, x.hi);
-      }
-      return if (y.lo >= 0) new Range(0, y.hi) else full;
-    }
-    if (op == IrOp.i32_or || op == IrOp.i64_or) {
-      if (x.lo == x.hi && y.lo == y.hi) {
-        let res = if (width
-          == 32) ((x.lo as i32) | y.lo as i32) as i64 else x.lo | y.lo;
-        return new Range(res, res);
-      }
-      if (x.lo >= 0 && y.lo >= 0) {
-        return new Range(maxOf(x.lo, y.lo), full.hi);
-      }
-      return full;
-    }
-    if (op == IrOp.i32_xor || op == IrOp.i64_xor) {
-      if (x.lo == x.hi && y.lo == y.hi) {
-        let res = if (width
-          == 32) (x.lo as i32 ^ y.lo as i32) as i64 else x.lo ^ y.lo;
-        return new Range(res, res);
-      }
-      if (x.lo >= 0 && y.lo >= 0) {
-        return new Range(0, full.hi);
-      }
-      return full;
-    }
-    if (op == IrOp.i32_rem_s || op == IrOp.i64_rem_s) {
-      return if (x.lo >= 0
-        && y.lo > 0) new Range(0, minOf(x.hi, y.hi - 1)) else full;
-    }
-    if (op == IrOp.i32_rem_u || op == IrOp.i64_rem_u) {
-      if (y.lo > 0) {
-        return if (x.lo
-          >= 0) new Range(0, minOf(x.hi, y.hi - 1)) else new Range(0, y.hi - 1);
-      }
-      return full;
-    }
-    if (op == IrOp.i32_div_s
-      || op == IrOp.i64_div_s
-      || op == IrOp.i32_div_u
-      || op == IrOp.i64_div_u) {
-      if (x.lo >= 0 && y.lo > 0) {
-        return new Range(div(x.lo, y.hi), div(x.hi, y.lo));
-      }
-      return full;
-    }
-    if (op == IrOp.i32_shr_u
-      || op == IrOp.i64_shr_u
-      || op == IrOp.i32_shr_s
-      || op == IrOp.i64_shr_s) {
-      let mask: i64 = if (width == 32) 31 else 63;
-      if (x.lo >= 0) {
-        if (y.lo == y.hi) {
-          let shift = y.lo & mask;
-          return new Range(x.lo >> shift, x.hi >> shift);
-        }
-        return new Range(0, x.hi);
-      }
-      if ((op == IrOp.i32_shr_u || op == IrOp.i64_shr_u)
-        && y.lo == y.hi
-        && (y.lo & mask) > 0) {
-        return new Range(0, full.hi);
-      }
-      return full;
-    }
-    return full;
-  }
-
-  #resultOfUnknown(op: IrOp, full: Range): Range {
-    if (signedOrder(op) != Order.None || unsignedOrder(op) != Order.None) {
-      return BOOL_RANGE;
-    }
-    return full;
-  }
-
-  #leave(block: i32, inst: i32, facts: Facts): void {
-    let body = this.#body;
-    let op = body.op(inst);
-    let edges = this.#edgesOut[block];
-    if (op == IrOp.br_if) {
-      let condition = body.a[inst];
-      let checks = this.#checks;
-      if (checks != null) {
-        if (let (true, record) = checks.get(inst)) {
-          let successors = body.successors(inst);
-          let passesWhenTrue = successors[0].target == record.passes;
-          let range = this.#rangeOf(facts, condition);
-          let isDecided = if (passesWhenTrue) this.#isNonZero(
-            facts,
-            condition
-          ) else range != null && range.lo == 0 && range.hi == 0;
-          let dec = this.#decided;
-          if (dec != null) {
-            dec[inst] = isDecided;
-          }
-          if (this.#isReporting
-            && !record.isFact
-            && this.#isAskedAbout(record)) {
-            this.verdicts.push(new ValueVerdict(record, -1, null, isDecided));
-          }
-          let proved = this.#provedClauses;
-          let isSupposed = record.isFact
-            || record.clause.mode == ContractMode.Checked
-            || isDecided
-            || (proved != null && proved.has(record.clause.id))
-            || record.clause.kind == ContractKind.Requires
-              && record.clause.mode == ContractMode.Spec
-            || this.#isClassInvariantBody
-              && record.clause.mode == ContractMode.Spec;
-          if (!this.#isReporting) {
-            for (let edge in edges) {
-              let past = facts.copy();
-              if (isSupposed
-                && !this.#assume(past, condition, passesWhenTrue, block)) {
-                continue;
-              }
-              this.#arrive(edge, past);
-            }
-          }
-          return;
-        }
-      }
-      if (this.#isReporting) {
-        var liveSucc = -1;
-        var liveCount = 0;
-        for (let edge in edges) {
-          if (edge.facts != null) {
-            liveSucc = edge.succIndex;
-            liveCount += 1;
-          }
-        }
-        if (liveCount == 1) {
-          this.#foldedBranchTarget[block] = liveSucc;
-        }
-        return;
-      }
-      let nEdges = edges.length;
-      for (var ei = 0; ei < nEdges; ei += 1) {
-        let edge = edges[ei];
-        let past = if (ei + 1 < nEdges) facts.copy() else facts;
-        if (this.#assume(past, condition, edge.succIndex == 0, block)) {
-          this.#arrive(edge, past);
-        }
-      }
-      return;
-    }
-    if (op == IrOp.br_table) {
-      let selector = body.a[inst];
-      let range = this.#rangeOf(facts, selector);
-      let n = body.successorCount(inst);
-      if (this.#isReporting) {
-        if (range != null && range.lo == range.hi) {
-          let c = range.lo;
-          this.#foldedBranchTarget[block] = if (c >= 0
-            && c < n - 1 as i64) c as i32 else n - 1;
-        }
-        return;
-      }
-      if (range != null && range.lo == range.hi) {
-        let c = range.lo;
-        let taken = if (c >= 0 && c < n - 1 as i64) c as i32 else n - 1;
-        for (let edge in edges) {
-          if (edge.succIndex == taken) {
-            this.#arrive(edge, facts.copy());
-          }
-        }
-        return;
-      }
-      for (let edge in edges) {
-        let past = facts.copy();
-        if (edge.succIndex < n - 1) {
-          let k = edge.succIndex as i64;
-          if (!this.#narrow(past, selector, new Range(k, k))) {
-            continue;
-          }
-        }
-        this.#arrive(edge, past);
-      }
-      return;
-    }
-    if (this.#isReporting) {
-      if (op == IrOp.ret || op == IrOp.ret_multi) {
-        let prev = this.#retFacts;
-        this.#retFacts = if (prev == null) facts.copy() else prev.joined(facts);
-      }
-      return;
-    }
-    let forgetsAll = op == IrOp.yield_ || op == IrOp.await_;
-    let isTry = op == IrOp.try_br;
-    if (edges.length == 1) {
-      let edge = edges[0];
-      if (forgetsAll) {
-        facts.forgetMutableFields();
-        if (this.#mutableInvStruct != null) {
-          facts.mutableInvariantsHold = true;
-        }
-      } else if (isTry && edge.succIndex != 0) {
-        facts.forgetMutableFields();
-        facts.mutableInvariantsHold = false;
-      }
-      this.#arrive(edge, facts);
-      return;
-    }
-    for (let edge in edges) {
-      let past = facts.copy();
-      // For `try_br`, successor 0 is the try body (entered before any code runs)
-      // and successor 1 is the catch handler (anything inside try may have run
-      // and left mutable `#`-private invariants temporarily broken).
-      if (forgetsAll) {
-        past.forgetMutableFields();
-        if (this.#mutableInvStruct != null) {
-          past.mutableInvariantsHold = true;
-        }
-      } else if (isTry && edge.succIndex != 0) {
-        past.forgetMutableFields();
-        past.mutableInvariantsHold = false;
-      }
-      this.#arrive(edge, past);
-    }
-  }
-
-  #isAskedAbout(record: IrClauseCheck): boolean {
-    return record.clause.kind != ContractKind.Requires;
-  }
-
-  #arrive(edge: Edge, arriving: Facts): void {
-    let old = edge.facts;
-    if (old == null) {
-      edge.facts = arriving;
-      this.#dirty[edge.target] = true;
-      if (this.#position[edge.target] <= this.#position[edge.source]) {
-        this.#changed = true;
-      }
-      return;
-    }
-    let joined = old.joined(arriving);
-    // Merge arriving ranges monotonically: keep newly narrowed keys that only
-    // differ from `#own` after `#own` widens in a later sweep, while joining
-    // with any range already on `old` so edge ranges never shrink and oscillate.
-    joined.ranges = null;
-    let aRng = arriving.ranges;
-    if (aRng != null && aRng.size > 0) {
-      let oRng = old.ranges;
-      let dst = joined.ensureRanges();
-      for (let {key, value} in aRng) {
-        if (oRng != null) {
-          if (let (true, prev) = oRng.get(key)) {
-            dst[key] = joinRanges(prev, value);
-            continue;
-          }
-        }
-        dst[key] = value;
-      }
-    }
-    if (!joined.same(old)) {
-      edge.facts = joined;
-      this.#dirty[edge.target] = true;
-      this.#changed = true;
-    }
-  }
-
-  #askAtCall(inst: i32, facts: Facts): void {
-    let body = this.#body;
-    let bodies = this.#bodies;
-    if (bodies == null || this.#isInstUnrun(inst)) {
-      return;
-    }
-    let callee = calleeIn(body, inst);
-    if (callee == null) {
-      return;
-    }
-    if (let (true, calleeBody) = bodies.get(callee)) {
-      let sources = calleeBody.sources;
-      if (sources == null) {
-        return;
-      }
-      var hasRequires = false;
-      for (let record in sources.clauses) {
-        if (record.clause.kind == ContractKind.Requires && !record.isFact) {
-          hasRequires = true;
-          break;
-        }
-      }
-      if (!this.#collectGuards) {
-        if (!hasRequires) {
-          return;
-        }
-        let outer = new Outer(this, facts, this.#argumentsOf(inst));
-        let inside = new ValueAnalysis(calleeBody, null, this.#effects, outer, this.#provedClauses, callee, this.#invariants, false);
-        for (let record in sources.clauses) {
-          if (record.clause.kind == ContractKind.Requires && !record.isFact) {
-            this.verdicts.push(
-              new ValueVerdict(
-                record,
-                inst,
-                callee,
-                inside.isSettled && inside.decides(record)
-              )
-            );
-          }
-        }
-        return;
-      }
-      let checks = new HashSet<i32>();
-      for (let record in sources.clauses) {
-        checks.add(record.check);
-      }
-      let guards = entryGuards(calleeBody, checks, this.#effects);
-      if (!hasRequires && guards.length == 0) {
-        return;
-      }
-      let outer = new Outer(this, facts, this.#argumentsOf(inst));
-      let inside = new ValueAnalysis(calleeBody, null, this.#effects, outer, this.#provedClauses, callee, this.#invariants, true);
-      for (let record in sources.clauses) {
-        if (record.clause.kind == ContractKind.Requires && !record.isFact) {
-          this.verdicts.push(
-            new ValueVerdict(
-              record,
-              inst,
-              callee,
-              inside.isSettled && inside.decides(record)
-            )
-          );
-        }
-      }
-      for (let guard in guards) {
-        this.guards.push(
-          new GuardVerdict(
-            inst,
-            callee,
-            inside.isSettled && inside.neverTakes(guard)
-          )
-        );
-      }
-    }
-  }
+  let reg = invs?.registry ?? new ConcreteIrRegistry();
+  lastConcreteRegistry = reg;
+  let funcId = if (func != null) reg.funcId(func) else -1;
+  let view = new ConcreteIrView(body, reg);
+  let hasProg = bodies != null || effects != null || invs != null || func != null;
+  let prog = if (hasProg) {
+    new ConcreteIrProgram(reg, bodies, effects, invs?.core);
+  } else {
+    null;
+  };
+  return new ValueAnalysisCore(view, prog, null, provedClauses, funcId, collectGuards, isClassInv);
 }
 
 // ---------------------------------------------------------------------------
 // Check-eliminating ZIR optimizer entry point
 // ---------------------------------------------------------------------------
-
-/** Quick filter: whether `body` has any branch or integer comparison worth analyzing. */
-function hasCandidateForValueAnalysis(body: IrBody): boolean {
-  let nb = body.blocks.length;
-  if (nb == 0) {
-    return false;
-  }
-  if (nb > 1) {
-    for (var b = 0; b < nb; b += 1) {
-      let insts = body.blocks[b].insts;
-      if (insts.length > 0) {
-        let op = body.op(insts[insts.length - 1]);
-        if (op == IrOp.br_if || op == IrOp.br_table) {
-          return true;
-        }
-      }
-    }
-  }
-  if (body.stringPatternTypes != null) {
-    return true;
-  }
-  let n = body.instCount();
-  for (var i = 0; i < n; i += 1) {
-    let op = body.op(i);
-    if (op == IrOp.i32_eqz
-      || op == IrOp.i64_eqz
-      || signedOrder(op) != Order.None
-      || unsignedOrder(op) != Order.None) {
-      return true;
-    }
-  }
-  return false;
-}
 
 /**
  * Runs value analysis on `body` and rewrites proved branches (`br_if`,
@@ -5286,9 +1492,12 @@ export function runValueAnalysis(
   body: IrBody,
   effects: FunctionEffects | null = null,
   func: WasmFunction | null = null,
-  invariants: ClassInvariantSummaries | null = null
+  invariants: ClassInvariantSummaries | null = null,
 ): i32 {
-  if (!hasCandidateForValueAnalysis(body)) {
+  let data = new ValueIrData(
+    body.blocks, body.opcode, body.a, body.b, body.extra, body.instBlock, body.constI64,
+  );
+  if (!hasCandidateForValueAnalysisData(data, body.stringPatternTypes != null)) {
     return 0;
   }
   let analysis = new ValueAnalysis(body, null, effects, null, null, func, invariants);
@@ -5296,9 +1505,6 @@ export function runValueAnalysis(
     return 0;
   }
 
-  // Same safety guard as SCCP: if folding branches would make a live
-  // `try_br`'s join block unreachable, leave the function untouched so
-  // `blockmerge` and `verifyIr` remain valid.
   let count = body.instCount();
   for (var i = 0; i < count; i += 1) {
     if (body.op(i) == IrOp.try_br
@@ -5314,7 +1520,6 @@ export function runValueAnalysis(
   var rewrites = 0;
   let nb = body.blocks.length;
 
-  // 1. Fold branches whose condition/selector is proved.
   for (var b = 0; b < nb; b += 1) {
     if (!analysis.isBlockReachable(b)) {
       continue;
@@ -5339,7 +1544,6 @@ export function runValueAnalysis(
     }
   }
 
-  // 2. Fold pure trap-free integer instructions whose fixpoint `#own` range is a single constant.
   for (var i = 0; i < count; i += 1) {
     let blk = body.instBlock[i];
     if (!analysis.isBlockReachable(blk)) {
