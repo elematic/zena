@@ -1,0 +1,106 @@
+// @mode: run
+// @result: 252299
+// A method that overrides one of a superclass, called on objects of
+// the classes that inherit it. `Binary` implements `weight`, `walk`
+// and `label`, which `Constraint` declares; `Equality` inherits all
+// three, `Scale` calls `Binary`'s `weight` with `super`, and
+// `DoubleScale` inherits `Scale`'s. The method reads and writes the
+// object's own fields, and `walk` returns with a tail call a hundred
+// thousand frames deep, so a function between the method table and the
+// method (`--receiver-thunks`) must pass the object on unchanged and
+// stay out of the stack.
+//
+// Each receiver comes out of an array at an index that changes, so no
+// call here can be resolved to one function.
+
+interface Weighted {
+  weight(scale: i32): i32;
+}
+
+abstract class Constraint {
+  strength: i32;
+  new(this.strength);
+
+  abstract weight(scale: i32): i32;
+  abstract walk(others: FixedArray<Constraint>, remaining: i32, total: i32): i32;
+
+  label(): i32 {
+    return 0;
+  }
+
+  isInput(): boolean {
+    return false;
+  }
+}
+
+class Binary extends Constraint implements Weighted {
+  var hits: i32 = 0;
+  new(strength: i32) : super(strength);
+
+  weight(scale: i32): i32 {
+    this.hits += 1;
+    return this.strength * scale + this.hits;
+  }
+
+  walk(others: FixedArray<Constraint>, remaining: i32, total: i32): i32 {
+    if (remaining == 0) {
+      return total;
+    }
+    tail return others[remaining % others.length].walk(others, remaining - 1,
+        total + this.strength);
+  }
+
+  label(): i32 {
+    return 10;
+  }
+}
+
+class Equality extends Binary {
+  new(strength: i32) : super(strength);
+}
+
+class Scale extends Binary {
+  factor: i32;
+  new(strength: i32, this.factor) : super(strength);
+
+  weight(scale: i32): i32 {
+    return super.weight(scale) * this.factor;
+  }
+
+  label(): i32 {
+    return 20;
+  }
+}
+
+class DoubleScale extends Scale {
+  new(strength: i32) : super(strength, 2);
+
+  isInput(): boolean {
+    return true;
+  }
+}
+
+export function main(): i32 {
+  let constraints: FixedArray<Constraint> = [
+    new Binary(1),
+    new Equality(2),
+    new Scale(3, 3),
+    new DoubleScale(4),
+  ];
+  var total = 0;
+  // Two rounds, so that `hits` is read after it was written.
+  for (var round = 0; round < 2; round += 1) {
+    for (var index = 0; index < constraints.length; index += 1) {
+      let constraint = constraints[index];
+      total += constraint.weight(index + 1) + constraint.label();
+      if (constraint.isInput()) {
+        total += 1000;
+      }
+    }
+  }
+  let weighted: FixedArray<Weighted> = [new Equality(5), new DoubleScale(6), new Binary(7)];
+  for (var index = 0; index < weighted.length; index += 1) {
+    total += weighted[index].weight(index);
+  }
+  return total + constraints[1].walk(constraints, 100000, 0);
+}

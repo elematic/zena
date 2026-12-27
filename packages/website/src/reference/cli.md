@@ -44,6 +44,7 @@ zena build [target] [options]
 | `--compact-imports`           | Group core-module imports by module and type (compact import section proposal).                                                                                                         |
 | `--host-refinements <mode>`   | A refinement type in a signature the host sees: `refuse` (default), `check` or `trust`.                                                                                                 |
 | `--dispatch <ref\|table>`     | How a method call that is resolved at run time, or a call of a function value, reaches its function: `ref` (default, `call_ref`) or `table` (`call_indirect` through a function table). |
+| `--receiver-thunks`           | Reach a method that a class inherits through a function that casts the receiver to the class, which is faster on Wasmtime. Off by default.                                              |
 | `--verify[=default\|strict]`  | Verify reached clauses and refinement casts, fail on faults, and omit proved checks; `--verify=strict` also fails on any unproved clause, refinement cast, or provable trap.            |
 | `--report[=text\|json]`       | With `--verify`, print a verification coverage report (including runtime checks eliminated vs kept).                                                                                    |
 | `--trust-spec`                | Skip the SMT solver on uncached `spec` clauses, assume them, and print skipped items.                                                                                                   |

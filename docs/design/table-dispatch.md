@@ -374,7 +374,8 @@ A profile of the Wasmtime runs (`perf record -e cycles:u`) shows which
 cost went. The share of samples in the libcall that reads a function
 reference from a struct (`get_interned_func_ref` and what it calls), and
 in the subtype check that Wasmtime calls for some casts (`is_subtype`
-and `is_subtype_cached`; "Possible extensions" says which casts):
+and `is_subtype_cached`; `docs/design/receiver-thunks.md` says which
+casts, and describes the option that removes most of them):
 
 | benchmark | dispatch | reading a function reference | subtype check |
 | :-------- | :------- | ---------------------------: | ------------: |
@@ -440,8 +441,11 @@ front of each call through a class's method table.
   checks that the option is refused with `--custom-descriptors`.
 - `test:execution:table` in `packages/compiler/zena-package.json` runs
   all the execution tests at `-O2` with `ZENA_DISPATCH=table`, and is
-  part of the compiler's `test` target. `ZENA_DISPATCH=table` with
-  `test:execution` runs them at `-O1`.
+  part of the compiler's `test` target. The run also sets
+  `ZENA_RECEIVER_THUNKS=1`, the other code generator option that is off
+  by default (`docs/design/receiver-thunks.md`). `ZENA_DISPATCH=table`
+  with `test:execution` runs the tests at `-O1` with table dispatch
+  alone.
 
 Two checks were made by hand and are not part of the tests. A default
 build of the benchmark harness is the same bytes as the compiler gave
@@ -496,21 +500,14 @@ Engine developers also optimize the code that compilers emit. If Zena
 emitted the table form by default, Wasmtime would have one program
 fewer that shows what reading a function reference from a struct costs.
 
-## Possible extensions
-
-Not built.
+## Related options
 
 - **Receiver casts.** Every override of a method takes its receiver at
   the type of the class that first declared the method, and starts by
-  casting it to its own class. Wasmtime compiles a cast to a comparison
-  of two type indices, and calls `is_subtype` when they differ, which
-  they do when the object is an instance of a subclass of the cast's
-  target
-  ([bytecodealliance/wasmtime#13484](https://github.com/bytecodealliance/wasmtime/issues/13484);
-  `docs/design/struct-finality.md` has the mechanism). Such casts are
-  among DeltaBlue's subtype checks above. A class without subclasses
-  could have, in its method table, a small function for each method it
-  inherits: the function casts the receiver to that class, which is the
-  comparison alone, and tail-calls a version of the method without the
-  cast at its start. This cost is separate from the one table dispatch
-  removes, and is there with either form of dispatch.
+  casting it to its own class. Wasmtime calls `is_subtype` for that
+  cast when the object is an instance of a subclass of the cast's
+  target. Such casts are most of DeltaBlue's subtype checks above. This
+  cost is separate from the one table dispatch removes, and is there
+  with either form of dispatch. `zena build --receiver-thunks` removes
+  it for calls through a class's method table
+  (`docs/design/receiver-thunks.md`).

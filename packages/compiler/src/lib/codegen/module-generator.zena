@@ -83,6 +83,7 @@ import { pruneTypes } from './ir/typeprune.zena';
 import { eliminateDeadFields, removeEmptyCalls } from './ir/deadfields.zena';
 import { lowerCustomDescriptors } from './ir/custom-descriptors.zena';
 import { lowerTableDispatch } from './ir/table-dispatch.zena';
+import { addReceiverThunks } from './ir/receiver-thunks.zena';
 import { Dispatch } from './dispatch.zena';
 import { addJsPrototypeHarvestRoots, lowerJsPrototypes } from './ir/js-prototypes.zena';
 import { eliminateDeadSlots } from './ir/deadslots.zena';
@@ -228,6 +229,13 @@ export final class ModuleGenerator {
    * has not been tried with it.
    */
   var dispatch = Dispatch.FunctionReference;
+
+  /**
+   * Whether a class's method table reaches a method the class inherits
+   * through a function that casts the receiver to the class
+   * (`docs/design/receiver-thunks.md`).
+   */
+  var receiverThunks = false;
 
   /** Number of functions lowered via pre-reachability Open ZIR in the last `compile()`. */
   var openLoweredCount: i32 = 0;
@@ -1214,6 +1222,27 @@ export final class ModuleGenerator {
       }
     }
 
+    // Receiver thunks (docs/design/receiver-thunks.md): a method that
+    // casts its receiver gets a copy without the cast, which the method
+    // tables of subclasses reach through a cast to the subclass. Before
+    // table dispatch, which gives the functions in method tables their
+    // table indices. The harvest removes a method that only the tables
+    // of subclasses named.
+    var zirReceiverBodies = 0;
+    var zirReceiverThunks = 0;
+    var zirReceiverCalls = 0;
+    if (this.receiverThunks) {
+      let made = addReceiverThunks(wasm, bodies, scratch);
+      zirReceiverBodies = made.bodies;
+      zirReceiverThunks = made.thunks;
+      zirReceiverCalls = made.calls;
+      if (made.bodies > 0 && this.optLevel >= 1) {
+        let harvested = pruneUnreached(wasm, bodies, roots);
+        zirHarvestedFunctions += harvested.functions;
+        zirHarvestedGlobals += harvested.globals;
+      }
+    }
+
     // Table dispatch (docs/design/table-dispatch.md): method tables and
     // closures hold indices into a function table, and the calls
     // through them become `call_indirect`. After every pass that reads
@@ -1726,8 +1755,13 @@ export final class ModuleGenerator {
           " unreachable functions and " + i32ToString(zirHarvestedGlobals) +
           " globals removed");
       console.log(`zir slots: ${i32ToString(zirSlotsRemoved)} vtable slots removed`);
+      if (this.receiverThunks) {
+        console.log(`zir receiver thunks: ${i32ToString(zirReceiverBodies)} methods copied ` +
+            `without their receiver cast, ${i32ToString(zirReceiverThunks)} thunks in method ` +
+            `tables, ${i32ToString(zirReceiverCalls)} direct calls of a copy`);
+      }
       if (this.dispatch == Dispatch.Table) {
-        console.log(`zir table dispatch: ${i32ToString(zirTableCalls)} calls through ` +
+        console.log(`zir table dispatch:${i32ToString(zirTableCalls)} calls through ` +
             `and ${i32ToString(zirTableReads)} reads of ` +
             `a table of ${i32ToString(wasm.dispatchTable.length)} functions`);
       }

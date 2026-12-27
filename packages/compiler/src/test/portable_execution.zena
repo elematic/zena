@@ -103,7 +103,8 @@ function testOptLevel(): i32 {
  * Under `out`, which is git-ignored and which no wireit `output`
  * glob claims — `build:tests` owns `out/test-self` alone. A level
  * other than 1 gets a directory of its own, and so does a run with
- * table dispatch, so the runs `npm test` makes can run at once.
+ * table dispatch or receiver thunks, so the runs `npm test` makes can
+ * run at once.
  */
 let outRoot = `packages/compiler/out/test-exec${configurationSuffix()}`;
 
@@ -124,12 +125,23 @@ function testDispatch() {
 }
 
 /**
- * What the run's level and dispatch add to the name of its output
- * directory: nothing for the default run, `-O2`, `-table`, `-O2-table`.
+ * Whether the suite is compiled with receiver thunks
+ * (docs/design/receiver-thunks.md): ZENA_RECEIVER_THUNKS, which
+ * `test:execution:table` sets.
+ */
+function testReceiverThunks() {
+  return getEnv('ZENA_RECEIVER_THUNKS') != null;
+}
+
+/**
+ * What the run's level, dispatch and receiver thunks add to the name
+ * of its output directory: nothing for the default run, `-O2`,
+ * `-table`, `-O2-table-thunks`.
  */
 function configurationSuffix(): String {
   let level = if (testOptLevel() == 1) '' else `-O${i32ToString(testOptLevel())}`;
-  return if (testDispatch() == Dispatch.Table) `${level}-table` else level;
+  let dispatch = if (testDispatch() == Dispatch.Table) `${level}-table` else level;
+  return if (testReceiverThunks()) `${dispatch}-thunks` else dispatch;
 }
 
 /** ANSI SGR sequence (string literals have no escape for ESC). */
@@ -474,7 +486,8 @@ async function compileOne(
   previous: ProgramCheckResult | null,
   settings: ComponentSettings,
   optLevel: i32,
-  dispatch: Dispatch
+  dispatch: Dispatch,
+  receiverThunks: boolean
 ) {
   return try {
     let compResult = await compiler.compile({entry: f.path, target: 'zena-component'});
@@ -527,6 +540,7 @@ async function compileOne(
       generator.checksHostRefinements = f.directive('hostRefinements') == 'check';
       generator.propagate = getEnv('ZENA_PROPAGATE') != '0';
       generator.dispatch = dispatch;
+      generator.receiverThunks = receiverThunks;
       // The component's second core module and the WIT-typed import
       // encoder, as the CLI sets them up; both are shared across the
       // slice, since they do not depend on the program.
@@ -572,6 +586,7 @@ async function compileSlice(args: Array<String>): Future<i32> {
   // run (ModuleGenerator.propagate).
   let optLevel = testOptLevel();
   let dispatch = testDispatch();
+  let receiverThunks = testReceiverThunks();
   let host = new FsHost();
   let packages = await loadWorkspace(host, '.');
   let options: CompilerOptions = {stdlibRoot, packages};
@@ -603,7 +618,8 @@ async function compileSlice(args: Array<String>): Future<i32> {
       // the module beside it usable.
       let statusPath = statusPathOf(f.relPath);
       if (await exists(statusPath)) { await unlink(statusPath); }
-      previous = await compileOne(compiler, f, previous, settings, optLevel, dispatch);
+      previous = await compileOne(compiler, f, previous, settings, optLevel, dispatch,
+          receiverThunks);
     }
     pos += 1;
   }
@@ -721,8 +737,10 @@ export async function runPortableExecution(args: Array<String>): Future<i32> {
   // still says what it was going to do.
   let level = testOptLevel();
   let levelLabel = if (level == 1) 'Execution' else `Execution at -O${i32ToString(level)}`;
+  let dispatchLabel =
+      if (testDispatch() == Dispatch.Table) `${levelLabel}, table dispatch` else levelLabel;
   discovery.report(
-      if (testDispatch() == Dispatch.Table) `${levelLabel}, table dispatch` else levelLabel,
+      if (testReceiverThunks()) `${dispatchLabel}, receiver thunks` else dispatchLabel,
       (s) => { console.log(s); });
   if (filter.length > 0) {
     console.log(`${dim}(filter '${filter}': ${files.length} of ${discovery.tests.length} run)${reset}`);
