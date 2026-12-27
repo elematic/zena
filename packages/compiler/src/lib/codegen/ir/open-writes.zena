@@ -922,7 +922,7 @@ export final class OpenWriteBounds {
         return;
       }
       let owner = declaringClassOfField(ct, ref.key) ?? ct;
-      let fieldKey = new OpenFieldKey(owner, ref.key, true);
+      let fieldKey = new OpenFieldKey(owner, canonicalFieldNameOf(ct, ref.key), true);
       let cause = new OpenCause(func, inst, null);
       for (let set in read) {
         addOpenField(set, fieldKey, recvOrigin, cause);
@@ -981,7 +981,7 @@ export final class OpenWriteBounds {
     }
     if (setters.length == 0 || lookupFieldInfo(ct, ref.key) != null) {
       let owner = declaringClassOfField(ct, ref.key) ?? ct;
-      let fieldKey = new OpenFieldKey(owner, ref.key, true);
+      let fieldKey = new OpenFieldKey(owner, canonicalFieldNameOf(ct, ref.key), true);
       let cause = new OpenCause(func, inst, null);
       for (let set in written) {
         addOpenField(set, fieldKey, recvOrigin, cause);
@@ -1892,7 +1892,30 @@ function openDisplayName(fn: OpenFunction): String {
   return raw;
 }
 
-function lookupFieldInfo(ct: ClassType, key: String): FieldInfo | null {
+export function canonicalFieldNameOf(ct: ClassType, key: String): String {
+  var cur: ClassType | null = ct;
+  while (cur != null) {
+    if (let (true, info) = cur.members.get(key)) {
+      if (info is FieldInfo) {
+        return key;
+      }
+    }
+    let setterNames = cur.fieldSetterNames;
+    if (setterNames != null) {
+      if (let (true, setterName) = setterNames.get(key)) {
+        if (let (true, info) = cur.members.get(setterName)) {
+          if (info is FieldInfo) {
+            return setterName;
+          }
+        }
+      }
+    }
+    cur = cur.superType;
+  }
+  return key;
+}
+
+export function lookupFieldInfo(ct: ClassType, key: String): FieldInfo | null {
   var cur: ClassType | null = ct;
   while (cur != null) {
     if (let (true, info) = cur.members.get(key)) {
@@ -1915,7 +1938,7 @@ function lookupFieldInfo(ct: ClassType, key: String): FieldInfo | null {
   return null;
 }
 
-function declaringClassOfField(ct: ClassType, key: String): ClassType | null {
+export function declaringClassOfField(ct: ClassType, key: String): ClassType | null {
   var cur: ClassType | null = ct;
   while (cur != null) {
     if (let (true, info) = cur.members.get(key)) {
