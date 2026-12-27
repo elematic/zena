@@ -1,0 +1,52 @@
+// @mode: run
+// @result: 42
+
+// A group's `join()` settles only when a cancelled member's cleanup
+// has finished: the member's `cancel` block waits, shielded, for
+// `release`, and the join does not settle before that.
+
+import {
+  Completer, Future, TaskGroup, drainMicrotasks,
+} from 'zena:async';
+
+var trace = '';
+
+async function member(never: Future<i32>, release: Future<i32>): Future<void> {
+  try {
+    await never;
+  } cancel {
+    shielded {
+      trace += 'c';
+      await release;
+      trace += 'd';
+    }
+  }
+}
+
+async function watch(group: TaskGroup): Future<void> {
+  await group.join();
+  trace += 'J';
+}
+
+export function main(): i32 {
+  let never = new Completer<i32>();
+  let release = new Completer<i32>();
+  let group = new TaskGroup();
+  group.spawn(() => member(never.future, release.future));
+  watch(group);
+  drainMicrotasks();
+  group.cancel();
+  drainMicrotasks();
+  // The cleanup has started and waits. The join has not settled.
+  if (trace != 'c') {
+    console.log(`after cancel: ${trace}`);
+    return 2;
+  }
+  release.complete(1);
+  drainMicrotasks();
+  if (trace != 'cdJ') {
+    console.log(`after release: ${trace}`);
+    return 3;
+  }
+  return 42;
+}
