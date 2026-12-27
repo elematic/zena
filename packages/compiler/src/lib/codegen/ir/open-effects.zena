@@ -1,0 +1,181 @@
+/**
+ * Pre-reachability Open ZIR effect projection and diagnostic cause formatting.
+ *
+ * Strictly free of `wasm.zena` and `wasm-module.zena` imports. Projects an
+ * `OpenWriteBound` (`open-writes.zena`) into the four purity facts
+ * (`effect`, `write`, `stateRead`, `mutableRead`) and renders human-readable
+ * call-chain explanations (`describeOpenCause`) and source locations
+ * (`openCauseLocation`).
+ */
+import { SourceLocation } from '../../ast.zena';
+import { IrOp } from './opcodes.zena';
+import {
+  OpenBody, OpenRefAwait, OpenRefClosureCall, OpenRefDrop, OpenRefFunc,
+  OpenRefGlobal, OpenRefInterfaceMethod, OpenRefMember, OpenRefMethod,
+  OpenRefStaticField, OpenRefStaticMethod, OpenRefSuperMember,
+  OpenRefSuperMethod, OpenRefUnionCall,
+} from './open-ir.zena';
+import { OpenFunction } from './open-program.zena';
+import { OpenCause, OpenWriteBound } from './open-writes.zena';
+
+/**
+ * The four purity/effect facts of one `OpenFunction`, each with the first
+ * `OpenCause` chain found or null when absent.
+ */
+export final class OpenEffects {
+  effect: OpenCause | null;
+  write: OpenCause | null;
+  stateRead: OpenCause | null;
+  mutableRead: OpenCause | null;
+
+  new(this.effect, this.write, this.stateRead, this.mutableRead);
+
+  isEffectFree: boolean {
+    get {
+      return this.effect == null && this.stateRead == null;
+    }
+  }
+
+  changesNothing: boolean {
+    get {
+      return this.effect == null && this.write == null;
+    }
+  }
+
+  isPure: boolean {
+    get {
+      return this.effect == null && this.write == null &&
+        this.stateRead == null && this.mutableRead == null;
+    }
+  }
+
+  notEffectFreeBecause: OpenCause | null {
+    get {
+      return this.effect ?? this.stateRead;
+    }
+  }
+
+  notPureBecause: OpenCause | null {
+    get {
+      return this.effect ?? this.write ?? this.stateRead ?? this.mutableRead;
+    }
+  }
+
+  changesBecause: OpenCause | null {
+    get {
+      return this.effect ?? this.write;
+    }
+  }
+
+  isRead(cause: OpenCause): boolean {
+    return cause === this.stateRead || cause === this.mutableRead;
+  }
+}
+
+/** Projects `bound` into the four purity facts. */
+export function openEffectsOf(bound: OpenWriteBound): OpenEffects {
+  let written = bound.leaving;
+  let read = bound.reads;
+  return new OpenEffects(
+    bound.suspends ?? written.allCause ?? written.globalCause ?? written.memoryCause,
+    written.fieldCause ?? written.elementsCause,
+    read.allCause ?? read.globalCause ?? read.memoryCause,
+    read.fieldCause ?? read.elementsCause,
+  );
+}
+
+/**
+ * Formats `cause` as a call-chain phrase:
+ * `"calls 'bump', which assigns the module variable 'count'"`.
+ */
+export function describeOpenCause(cause: OpenCause, isRead: boolean): String {
+  if (cause.detail != '') {
+    return cause.detail;
+  }
+  let {next} = cause;
+  if (next != null) {
+    return `calls '${next.func.name}', which ${describeOpenCause(next, isRead)}`;
+  }
+  let body = cause.func.body;
+  if (body != null && cause.inst >= 0 && cause.inst < body.instCount()) {
+    return describeOpenInstruction(body, cause.inst, isRead);
+  }
+  if (cause.func.isExternal && cause.func.importModule != null) {
+    return `calls the host function '${cause.func.importModule}.${cause.func.importName ?? cause.func.name}'`;
+  }
+  return `calls '${cause.func.name}', whose body is not available`;
+}
+
+/** Source location of the outermost instruction in `cause`, when recorded. */
+export function openCauseLocation(cause: OpenCause): SourceLocation | null {
+  let body = cause.func.body;
+  if (body != null && cause.inst >= 0) {
+    let sources = body.sources;
+    if (sources != null && cause.inst < sources.nodes.length) {
+      return sources.nodes[cause.inst]?.loc ?? null;
+    }
+  }
+  return cause.func.node?.loc ?? null;
+}
+
+function describeOpenInstruction(body: OpenBody, inst: i32, isRead: boolean): String {
+  let op = body.op(inst);
+  if (op == IrOp.open_member_get || op == IrOp.open_member_set) {
+    let ref = body.refTable[body.b[inst]];
+    if (ref is OpenRefMember) {
+      let verb = if (op == IrOp.open_member_set) 'writes' else 'reads';
+      return `${verb} the field '${ref.key}'`;
+    }
+  }
+  if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
+    let ref = body.refTable[body.b[inst]];
+    if (ref is OpenRefMethod) {
+      return `calls '${ref.key}', which a subclass can override`;
+    }
+  }
+  if (op == IrOp.global_set || op == IrOp.global_get) {
+    let ref = body.refTable[body.b[inst]];
+    let verb = if (op == IrOp.global_set) 'assigns' else 'reads';
+    if (ref is OpenRefGlobal) {
+      return `${verb} the module variable '${ref.name}'`;
+    }
+    if (ref is OpenRefStaticField) {
+      return `${verb} the static field '${ref.classType.name}.${ref.fieldName}'`;
+    }
+    return `${verb} a module variable`;
+  }
+  if (op == IrOp.array_set) {
+    return 'writes an element of an array';
+  }
+  if (op == IrOp.array_copy) {
+    return if (isRead) 'reads the elements of an array' else 'writes the elements of an array';
+  }
+  if (op == IrOp.array_get || op == IrOp.array_get_u || op == IrOp.array_get_s) {
+    return 'reads an element of an array';
+  }
+  if (op == IrOp.await_) {
+    return 'awaits';
+  }
+  if (op == IrOp.yield_) {
+    return 'yields';
+  }
+  if (op == IrOp.call_ref || op == IrOp.ret_call_ref) {
+    return 'calls a function value';
+  }
+  if (op == IrOp.call || op == IrOp.ret_call) {
+    let ref = body.refTable[body.b[inst]];
+    return match (ref) {
+      case OpenRefAwait: 'awaits'
+      case OpenRefInterfaceMethod {key}: `calls '${key}' through an interface`
+      case OpenRefClosureCall | OpenRefUnionCall: 'calls a function value'
+      case OpenRefFunc {name}: `calls '${name}'`
+      case OpenRefStaticMethod {classType, key}: `calls '${classType.name}.${key}'`
+      case OpenRefSuperMethod {key}: `calls 'super.${key}'`
+      case OpenRefSuperMember {key, isWrite}:
+        if (isWrite) `writes 'super.${key}'` else `reads 'super.${key}'`
+      case OpenRefDrop: 'disposes a resource'
+      case _: if (isRead) 'reads unknown state' else 'writes unknown state'
+    };
+  }
+  return if (isRead) 'reads linear memory' else 'writes linear memory';
+}

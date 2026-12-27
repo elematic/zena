@@ -1,0 +1,1677 @@
+/**
+ * Pre-reachability Open ZIR read/write bounds and escape-aware effect analysis.
+ *
+ * Strictly free of `wasm.zena` and `wasm-module.zena` imports. Computes for
+ * each `OpenFunction` in an `OpenProgram`:
+ * - Which class fields (`OpenFieldKey`), module/static globals (`OpenGlobalKey`),
+ *   array elements, and linear memory it may write (`returning` / `leaving`) or
+ *   read (`reads` / `readsReturning`), with per-parameter receiver provenance
+ *   (`OpenPlaces`) and fresh-allocation filtering (`NEW_OBJECT`).
+ * - Whether it may suspend (`await_`, `yield_`, `OpenRefAwait`).
+ * - First-cause call chains (`OpenCause`) for diagnostic reporting.
+ *
+ * Designed to be shared across the checker's purity obligations (`open-effects.zena`),
+ * Open ZIR `ValueAnalysis`, and `packages/verifier`.
+ */
+import { HashMap, HashSet } from 'zena:collections';
+import { growable, i32ToString } from 'zena:core';
+import {
+  AccessorDeclaration, AccessorSignature, BooleanLiteral, Expression,
+  FieldDefinition, MethodDefinition, MethodSignature, ModuleAccessorDeclaration,
+  Node, NumberLiteral, UnaryExpression, VariableDeclaration,
+} from '../../ast.zena';
+import { SymbolId } from '../../scope/symbol.zena';
+import {
+  ArrayType, BooleanType, ClassType, FieldInfo, I32Type, I64Type,
+  InterfaceType, Type, U32Type, U64Type, soleNonNullMember, typesEqual,
+  unwrapAliases,
+} from '../../types.zena';
+import { WellKnown, isWellKnown } from '../../well-known.zena';
+import {
+  getClassKey, getTypeUniqueKey, parseI32WithHex, parseI64OrU64Literal,
+} from '../codegen-utils.zena';
+import { IrOp } from './opcodes.zena';
+import {
+  OpenBody, OpenRef, OpenRefAdoptReturn, OpenRefArrayMethod,
+  OpenRefArrayPatOp, OpenRefAwait, OpenRefBigIntLit, OpenRefBoolTupleAdapt,
+  OpenRefBoxAdapt, OpenRefCellEmpty, OpenRefCellGet, OpenRefCellNew,
+  OpenRefCellSet, OpenRefCheckCancel, OpenRefClass, OpenRefClosureCall,
+  OpenRefClosureCtxGet, OpenRefClosureNew, OpenRefContractFail,
+  OpenRefCtorAlloc, OpenRefCtorInitRet, OpenRefDecoratorContext, OpenRefDrop,
+  OpenRefExactClassTest, OpenRefExceptionPayload, OpenRefFunc,
+  OpenRefFuncAdapt, OpenRefFuncValue, OpenRefGenDispose, OpenRefGenericAs,
+  OpenRefGenericBinOp, OpenRefGenericEq, OpenRefGenericIs,
+  OpenRefGenericNumLit, OpenRefGenericUnaryOp, OpenRefGlobal,
+  OpenRefHostTemplateCheck, OpenRefIfacePack, OpenRefIfaceRepack,
+  OpenRefIfaceUnwrap, OpenRefInlineBox, OpenRefInlineConvert, OpenRefInlineEq,
+  OpenRefInlineGet, OpenRefInlineIs, OpenRefInlinePresent,
+  OpenRefInlineRecordNew, OpenRefInlineTupleNew, OpenRefInlineUnbox,
+  OpenRefInterfaceMethod, OpenRefInterfaceNew, OpenRefIntrinsic,
+  OpenRefIterElem, OpenRefIterInit, OpenRefIterNext, OpenRefIterPendingFuture,
+  OpenRefMarkDropped, OpenRefMember, OpenRefMethod, OpenRefNew,
+  OpenRefPatternDrop, OpenRefPendingIsSome, OpenRefPendingUnwrap,
+  OpenRefRecordAdapt, OpenRefRecordField, OpenRefRecordNew,
+  OpenRefRecordSpread, OpenRefRecordUnionAdapt, OpenRefRecordUnionField,
+  OpenRefScopedFieldReplace, OpenRefShieldEnter, OpenRefShieldExit,
+  OpenRefStaticField, OpenRefStaticFuncValue, OpenRefStaticMethod,
+  OpenRefStringLit, OpenRefSuperMember, OpenRefSuperMethod, OpenRefTag,
+  OpenRefTaggedTemplateTsa, OpenRefTemplateCheck, OpenRefTemplateLit,
+  OpenRefTupleAdapt, OpenRefTupleGet, OpenRefTupleNew, OpenRefTupleRest,
+  OpenRefTupleSpread, OpenRefType, OpenRefTypeTest, OpenRefUiTemplateGlobal,
+  OpenRefUnionCall, OpenRefUnwrapUnionPair, OpenSemantic,
+} from './open-ir.zena';
+import {
+  OpenFunction, OpenFunctionKind, OpenProgram,
+} from './open-program.zena';
+
+/** Canonical semantic identity of a class field (replacing `WasmField`). */
+export final class OpenFieldKey {
+  key: String;
+  ownerClass: ClassType;
+  fieldName: String;
+  isMutable: boolean;
+
+  new(this.ownerClass, this.fieldName, this.isMutable)
+    : key = `${getClassKey(ownerClass.canonical()) as String}.${fieldName}`;
+}
+
+/** Canonical semantic identity of a module variable or static field (replacing `WasmGlobal`). */
+export final class OpenGlobalKey {
+  key: String;
+  unitPath: String;
+  symbolId: SymbolId;
+  name: String;
+  isStaticField: boolean;
+  ownerClass: ClassType | null;
+
+  new(
+    this.key,
+    this.unitPath,
+    this.symbolId,
+    this.name,
+    this.isStaticField = false,
+    this.ownerClass = null,
+  );
+}
+
+/**
+ * Why something is in a function's read/write set: the instruction of its
+ * `OpenBody` that puts it there, chained through `next` across calls.
+ */
+export final class OpenCause {
+  func: OpenFunction;
+  inst: i32;
+  next: OpenCause | null;
+  /** Optional override text when the instruction itself is a cross-package contract summary. */
+  detail: String;
+
+  new(this.func, this.inst, this.next, this.detail = '');
+}
+
+/** Of which objects a function may write or read one field or array elements. */
+export class OpenPlaces {
+  var(#anywhereCause) anywhereCause: OpenCause | null = null;
+  parameters = new GrowableArray<i32>();
+  causes = new GrowableArray<OpenCause>();
+
+  anywhere: boolean {
+    get {
+      return this.#anywhereCause != null;
+    }
+  }
+
+  has(parameter: i32): boolean {
+    return this.#anywhereCause != null || this.parameters.contains(parameter);
+  }
+
+  firstCause: OpenCause | null {
+    get {
+      return if (this.causes.length > 0) this.causes[0] else this.#anywhereCause;
+    }
+  }
+
+  addAnywhere(cause: OpenCause): boolean {
+    if (this.#anywhereCause != null) {
+      return false;
+    }
+    this.#anywhereCause = cause;
+    return true;
+  }
+
+  addAt(parameter: i32, cause: OpenCause): boolean {
+    if (this.has(parameter)) {
+      return false;
+    }
+    this.parameters.push(parameter);
+    this.causes.push(cause);
+    return true;
+  }
+}
+
+/** Of which objects a function may write or read one semantic class field. */
+export final class OpenFieldPlaces extends OpenPlaces {
+  field: OpenFieldKey;
+
+  new(this.field) : super();
+}
+
+/**
+ * A part of program state an `OpenFunction` may write or read: class fields,
+ * module/static globals, array elements (with semantic element types), linear
+ * memory, or everything.
+ */
+export final class OpenStateSet {
+  var(#allCause) allCause: OpenCause | null = null;
+  #fields = new GrowableArray<OpenFieldPlaces>();
+  #globals = new GrowableArray<OpenGlobalKey>();
+  #globalCauses = new GrowableArray<OpenCause>();
+  elements = new OpenPlaces();
+  #elementTypes = new GrowableArray<Type>();
+  var(#hasUnknownElementType) hasUnknownElementType = false;
+  var(#memoryCause) memoryCause: OpenCause | null = null;
+
+  isAll: boolean {
+    get {
+      return this.#allCause != null;
+    }
+  }
+
+  isEmpty: boolean {
+    get {
+      return this.#allCause == null && this.#fields.length == 0 && this.#globals.length == 0 &&
+        this.elements.firstCause == null && this.#memoryCause == null;
+    }
+  }
+
+  elementTypes: GrowableArray<Type> {
+    get {
+      return this.#elementTypes;
+    }
+  }
+
+  addElementType(type: Type | null): boolean {
+    if (type == null) {
+      let grew = !this.#hasUnknownElementType;
+      this.#hasUnknownElementType = true;
+      return grew;
+    }
+    let key = getTypeUniqueKey(type);
+    for (let known in this.#elementTypes) {
+      if (getTypeUniqueKey(known) == key) {
+        return false;
+      }
+    }
+    this.#elementTypes.push(type);
+    return true;
+  }
+
+  fields: GrowableArray<OpenFieldPlaces> {
+    get {
+      return this.#fields;
+    }
+  }
+
+  globals: GrowableArray<OpenGlobalKey> {
+    get {
+      return this.#globals;
+    }
+  }
+
+  globalCauses: GrowableArray<OpenCause> {
+    get {
+      return this.#globalCauses;
+    }
+  }
+
+  fieldCause: OpenCause | null {
+    get {
+      return if (this.#fields.length > 0) this.#fields[0].firstCause else null;
+    }
+  }
+
+  globalCause: OpenCause | null {
+    get {
+      return if (this.#globalCauses.length > 0) this.#globalCauses[0] else null;
+    }
+  }
+
+  hasGlobal(globalKey: String): boolean {
+    if (this.#allCause != null) {
+      return true;
+    }
+    for (let known in this.#globals) {
+      if (known.key == globalKey) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  addGlobal(global: OpenGlobalKey, cause: OpenCause): boolean {
+    if (this.hasGlobal(global.key)) {
+      return false;
+    }
+    this.#globals.push(global);
+    this.#globalCauses.push(cause);
+    return true;
+  }
+
+  of(fieldKey: String): OpenFieldPlaces | null {
+    for (let places in this.#fields) {
+      if (places.field.key == fieldKey) {
+        return places;
+      }
+    }
+    return null;
+  }
+
+  hasField(fieldKey: String): boolean {
+    return this.#allCause != null || this.of(fieldKey) != null;
+  }
+
+  hasAnywhere(fieldKey: String): boolean {
+    return this.#allCause != null || (this.of(fieldKey)?.anywhere ?? false);
+  }
+
+  hasAt(fieldKey: String, parameter: i32): boolean {
+    return this.#allCause != null || (this.of(fieldKey)?.has(parameter) ?? false);
+  }
+
+  addAnywhere(field: OpenFieldKey, cause: OpenCause): boolean {
+    if (this.#allCause != null) {
+      return false;
+    }
+    return this.#entry(field).addAnywhere(cause);
+  }
+
+  addAt(field: OpenFieldKey, parameter: i32, cause: OpenCause): boolean {
+    if (this.#allCause != null) {
+      return false;
+    }
+    return this.#entry(field).addAt(parameter, cause);
+  }
+
+  elementsCause: OpenCause | null {
+    get {
+      return this.elements.firstCause;
+    }
+  }
+
+  hasMemory: boolean {
+    get {
+      return this.#allCause != null || this.#memoryCause != null;
+    }
+  }
+
+  addMemory(cause: OpenCause): boolean {
+    if (this.hasMemory) {
+      return false;
+    }
+    this.#memoryCause = cause;
+    return true;
+  }
+
+  addAll(cause: OpenCause): boolean {
+    if (this.#allCause != null) {
+      return false;
+    }
+    this.#allCause = cause;
+    return true;
+  }
+
+  #entry(field: OpenFieldKey): OpenFieldPlaces {
+    let known = this.of(field.key);
+    if (known != null) {
+      return known;
+    }
+    let places = new OpenFieldPlaces(field);
+    this.#fields.push(places);
+    return places;
+  }
+}
+
+let NEW_OBJECT = -1;
+let ANY_OBJECT = -2;
+let COMPUTED = -3;
+
+final class OpenCallEdge {
+  inst: i32;
+  callee: OpenFunction;
+  origins: FixedArray<i32>;
+
+  new(this.inst, this.callee, this.origins);
+}
+
+/** What a call of one `OpenFunction` may write and read. */
+export final class OpenWriteBound {
+  returning = new OpenStateSet();
+  leaving = new OpenStateSet();
+  reads = new OpenStateSet();
+  readsReturning = new OpenStateSet();
+  var suspends: OpenCause | null = null;
+  callsReturning = new GrowableArray<OpenCallEdge>();
+  callsLeaving = new GrowableArray<OpenCallEdge>();
+  var catches = false;
+
+  resultDependsOn: OpenStateSet | null {
+    get {
+      let read = this.readsReturning;
+      if (!this.returning.isEmpty || this.suspends != null || read.isAll || read.hasMemory) {
+        return null;
+      }
+      return read;
+    }
+  }
+}
+
+/** Configuration for open-world assumptions and cross-package body visibility. */
+export final class OpenWriteOptions {
+  /**
+   * When true, non-final, non-sealed classes may have external subclasses and
+   * interfaces may have external implementors.
+   */
+  openWorld: boolean;
+  /**
+   * When false, calls across a package boundary (defined by `samePackage`) rely
+   * on declared `readonly` / `!isMutating` contracts instead of peeking into
+   * the foreign function's body (except `@transparent` functions).
+   */
+  peekCrossPackageBodies: boolean;
+  /** Optional predicate classifying whether two module paths share a package. */
+  samePackage: ((a: String, b: String) => boolean) | null;
+
+  new(
+    this.openWorld = false,
+    this.peekCrossPackageBodies = true,
+    this.samePackage = null,
+  );
+}
+
+/**
+ * Interprocedural read/write bounds computed over an `OpenProgram`'s promoted
+ * `OpenBody`s.
+ */
+export final class OpenWriteBounds {
+  openProgram: OpenProgram;
+  options: OpenWriteOptions;
+  #bounds = new HashMap<String, OpenWriteBound>();
+  #funcs = new HashMap<String, OpenFunction>();
+
+  new(this.openProgram, options: OpenWriteOptions | null = null)
+    : options = options ?? new OpenWriteOptions() {
+    // Seed with all functions currently in `openProgram`, and transitively
+    // discover lazily-loaded callees so fixed-point propagation has every
+    // reachable same-package (or cross-package when allowed) body.
+    var processed = 0;
+    while (processed < this.openProgram.functions.length) {
+      let fn = this.openProgram.functions[processed];
+      processed += 1;
+      if (this.#bounds.has(fn.key)) { continue; }
+      this.#funcs[fn.key] = fn;
+      let body = this.openProgram.ensureLowered(fn);
+      if (body != null) {
+        this.#bounds[fn.key] = this.#ownAccesses(fn, body);
+      } else {
+        this.#bounds[fn.key] = this.#bodylessBound(fn);
+      }
+    }
+
+    this.#converge();
+  }
+
+  of(func: OpenFunction): inline (true, OpenWriteBound) | (false, _) {
+    return this.#bounds.get(func.key);
+  }
+
+  get(func: OpenFunction): OpenWriteBound | null {
+    return this.#bounds.get(func.key) ?? null;
+  }
+
+  /**
+   * Computes a one-off `OpenWriteBound` for an ad-hoc `OpenBody` (such as a
+   * standalone purity obligation expression lowered by `lowerExprToOpenIr`),
+   * reusing the already-converged bounds of all called functions in `openProgram`.
+   */
+  analyzeStandalone(ownerFunc: OpenFunction, body: OpenBody): OpenWriteBound {
+    let bound = this.#ownAccesses(ownerFunc, body);
+    // Ensure any newly discovered callees are also converged if lazyLoad added them.
+    var needFixpoint = false;
+    var processed = 0;
+    while (processed < this.openProgram.functions.length) {
+      let fn = this.openProgram.functions[processed];
+      processed += 1;
+      if (!this.#bounds.has(fn.key)) {
+        this.#funcs[fn.key] = fn;
+        let b = this.openProgram.ensureLowered(fn);
+        this.#bounds[fn.key] = if (b != null) this.#ownAccesses(fn, b) else this.#bodylessBound(fn);
+        needFixpoint = true;
+      }
+    }
+    if (needFixpoint) {
+      this.#converge();
+    }
+    for (let call in bound.callsLeaving) {
+      let callee = this.#boundOf(call.callee);
+      this.#take(bound.leaving, callee?.leaving ?? null, call, ownerFunc);
+      this.#take(bound.reads, callee?.reads ?? null, call, ownerFunc);
+      let suspends = callee?.suspends ?? null;
+      if (bound.suspends == null && suspends != null) {
+        bound.suspends = new OpenCause(ownerFunc, call.inst, suspends);
+      }
+    }
+    for (let call in bound.callsReturning) {
+      let callee = this.#boundOf(call.callee);
+      let written = if (bound.catches) callee?.leaving ?? null else callee?.returning ?? null;
+      this.#take(bound.returning, written, call, ownerFunc);
+      let read = if (bound.catches) callee?.reads ?? null else callee?.readsReturning ?? null;
+      this.#take(bound.readsReturning, read, call, ownerFunc);
+    }
+    return bound;
+  }
+
+  #converge(): void {
+    var grew = true;
+    while (grew) {
+      grew = false;
+      for (let {key as fnKey, value as bound} in this.#bounds) {
+        let fn = this.#funcs[fnKey];
+        for (let call in bound.callsLeaving) {
+          let callee = this.#boundOf(call.callee);
+          if (this.#take(bound.leaving, callee?.leaving ?? null, call, fn)) {
+            grew = true;
+          }
+          if (this.#take(bound.reads, callee?.reads ?? null, call, fn)) {
+            grew = true;
+          }
+          let suspends = callee?.suspends ?? null;
+          if (bound.suspends == null && suspends != null) {
+            bound.suspends = new OpenCause(fn, call.inst, suspends);
+            grew = true;
+          }
+        }
+        for (let call in bound.callsReturning) {
+          let callee = this.#boundOf(call.callee);
+          let written = if (bound.catches) callee?.leaving ?? null else callee?.returning ?? null;
+          if (this.#take(bound.returning, written, call, fn)) {
+            grew = true;
+          }
+          let read = if (bound.catches) callee?.reads ?? null else callee?.readsReturning ?? null;
+          if (this.#take(bound.readsReturning, read, call, fn)) {
+            grew = true;
+          }
+        }
+      }
+    }
+  }
+
+  #boundOf(func: OpenFunction): OpenWriteBound | null {
+    return this.#bounds.get(func.key) ?? null;
+  }
+
+  #bodylessBound(func: OpenFunction): OpenWriteBound {
+    let bound = new OpenWriteBound();
+    let cause = new OpenCause(func, -1, null);
+    if (func.isReadonly) {
+      bound.reads.addAll(cause);
+      bound.readsReturning.addAll(cause);
+    } else {
+      bound.leaving.addAll(cause);
+      bound.returning.addAll(cause);
+      bound.reads.addAll(cause);
+      bound.readsReturning.addAll(cause);
+    }
+    return bound;
+  }
+
+  #canPeekCallee(caller: OpenFunction, callee: OpenFunction): boolean {
+    if (callee.isExternal || callee.kind == OpenFunctionKind.ClauseOnly) {
+      return false;
+    }
+    if (this.options.peekCrossPackageBodies || callee.isTransparent) {
+      return true;
+    }
+    let samePkg = this.options.samePackage;
+    if (samePkg != null) {
+      return samePkg(caller.unitPath, callee.unitPath);
+    }
+    return caller.unitPath == callee.unitPath;
+  }
+
+  #recordCallee(
+    caller: OpenFunction,
+    bound: OpenWriteBound,
+    inst: i32,
+    callee: OpenFunction,
+    origins: FixedArray<i32>,
+    returnsInBlock: boolean,
+    written: FixedArray<OpenStateSet>,
+    read: FixedArray<OpenStateSet>,
+  ): void {
+    if (!this.#canPeekCallee(caller, callee)) {
+      let cause = new OpenCause(caller, inst, null);
+      if (callee.isReadonly) {
+        for (let set in read) { set.addAll(cause); }
+      } else {
+        for (let set in written) { set.addAll(cause); }
+        for (let set in read) { set.addAll(cause); }
+      }
+      return;
+    }
+    let edge = new OpenCallEdge(inst, callee, origins);
+    bound.callsLeaving.push(edge);
+    if (returnsInBlock) {
+      bound.callsReturning.push(edge);
+    }
+  }
+
+  #ownAccesses(func: OpenFunction, body: OpenBody): OpenWriteBound {
+    let bound = new OpenWriteBound();
+    let returns = blocksThatReturnOpen(body);
+    let kinds = openValueKinds(body);
+    let always: FixedArray<OpenStateSet> = [bound.leaving];
+    let whenReturning: FixedArray<OpenStateSet> = [bound.leaving, bound.returning];
+    let readAlways: FixedArray<OpenStateSet> = [bound.reads];
+    let readWhenReturning: FixedArray<OpenStateSet> = [bound.reads, bound.readsReturning];
+
+    for (var block = 0; block < body.blocks.length; block += 1) {
+      let canRet = returns[block];
+      let written = if (canRet) whenReturning else always;
+      let read = if (canRet) readWhenReturning else readAlways;
+      for (let inst in body.blocks[block].insts) {
+        let op = body.op(inst);
+        if (op == IrOp.nop) { continue; }
+        if (op == IrOp.try_br) {
+          bound.catches = true;
+          continue;
+        }
+        if (op == IrOp.await_ || op == IrOp.yield_) {
+          if (bound.suspends == null) {
+            bound.suspends = new OpenCause(func, inst, null);
+          }
+          continue;
+        }
+        if (op == IrOp.open_member_get) {
+          this.#handleMemberGet(func, body, kinds, bound, inst, canRet, written, read);
+          continue;
+        }
+        if (op == IrOp.open_member_set) {
+          this.#handleMemberSet(func, body, kinds, bound, inst, canRet, written, read);
+          continue;
+        }
+        if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
+          this.#handleMethodCall(func, body, kinds, bound, inst, canRet, written, read);
+          continue;
+        }
+        if (op == IrOp.open_eq) {
+          // `operator ==` is always read-only; on open classes it may read state.
+          let ref = body.refTable[body.b[inst]];
+          if (ref is OpenRefClass && !isStringClass(ref.classType)) {
+            let ct = ref.classType;
+            let eqMethod = this.openProgram.resolveClassMethod(ct, '==', false);
+            let isOpen = this.openProgram.hierarchy.canHaveExternalSubclasses(ct, this.options.openWorld);
+            if (isOpen) {
+              let cause = new OpenCause(func, inst, null);
+              for (let set in read) { set.addAll(cause); }
+            } else if (eqMethod != null) {
+              let start = body.a[inst];
+              let origins: FixedArray<i32> = [
+                openOriginOf(body, kinds, body.extra[start]),
+                openOriginOf(body, kinds, body.extra[start + 1]),
+              ];
+              for (let target in this.openProgram.resolveMethodOverrides(ct, '==')) {
+                this.#recordCallee(func, bound, inst, target, origins, canRet, written, read);
+              }
+            }
+          }
+          continue;
+        }
+        if (op == IrOp.open_type_test || op == IrOp.open_type_cast) {
+          // Runtime type checks inspect only immutable object tags.
+          continue;
+        }
+        if (op == IrOp.global_set) {
+          this.#handleGlobalAccess(func, body, kinds, bound, inst, true, canRet, written, read);
+          continue;
+        }
+        if (op == IrOp.global_get) {
+          this.#handleGlobalAccess(func, body, kinds, bound, inst, false, canRet, written, read);
+          continue;
+        }
+        if (op == IrOp.array_set || op == IrOp.array_copy) {
+          let start = body.a[inst];
+          let cause = new OpenCause(func, inst, null);
+          for (let set in written) {
+            addOpenElements(set, body, kinds, body.extra[start], cause);
+          }
+          if (op == IrOp.array_copy) {
+            for (let set in read) {
+              addOpenElementRead(set, body, kinds, body.extra[start + 2], cause);
+            }
+          }
+          continue;
+        }
+        if (op == IrOp.array_get || op == IrOp.array_get_u || op == IrOp.array_get_s) {
+          let cause = new OpenCause(func, inst, null);
+          for (let set in read) {
+            addOpenElementRead(set, body, kinds, body.a[inst], cause);
+          }
+          continue;
+        }
+        if (writesMemoryOp(op)) {
+          let cause = new OpenCause(func, inst, null);
+          for (let set in written) { set.addMemory(cause); }
+          continue;
+        }
+        if (readsMemoryOp(op)) {
+          let cause = new OpenCause(func, inst, null);
+          for (let set in read) { set.addMemory(cause); }
+          continue;
+        }
+        if (op == IrOp.call_ref || op == IrOp.ret_call_ref) {
+          let cause = new OpenCause(func, inst, null);
+          for (let set in written) { set.addAll(cause); }
+          for (let set in read) { set.addAll(cause); }
+          continue;
+        }
+        if (op == IrOp.call || op == IrOp.ret_call) {
+          this.#handleOpenCall(func, body, kinds, bound, inst, canRet, written, read);
+          continue;
+        }
+      }
+    }
+    return bound;
+  }
+
+  #handleMemberGet(
+    func: OpenFunction,
+    body: OpenBody,
+    kinds: FixedArray<i32>,
+    bound: OpenWriteBound,
+    inst: i32,
+    canRet: boolean,
+    written: FixedArray<OpenStateSet>,
+    read: FixedArray<OpenStateSet>,
+  ): void {
+    let ref = body.refTable[body.b[inst]];
+    if (!(ref is OpenRefMember)) {
+      let cause = new OpenCause(func, inst, null);
+      for (let set in read) { set.addAll(cause); }
+      return;
+    }
+    let ct = ref.classType;
+    if (ct == null || isStringClass(ct)) {
+      // `String` properties (`length`, `utf8`, `utf16`) are immutable.
+      return;
+    }
+    let recvOrigin = openOriginOf(body, kinds, body.a[inst]);
+    let isPrivate = ref.key.startsWith('#');
+    let isOpen = !isPrivate && this.openProgram.hierarchy.canHaveExternalSubclasses(ct, this.options.openWorld);
+
+    // Check if any known subclass in the program overrides this member with an accessor.
+    let declared = this.openProgram.hierarchy.lookupMember(ct, ref.key, false);
+    if (isOpen) {
+      let cause = new OpenCause(func, inst, null);
+      if (declared != null && declared.node is AccessorDeclaration && (declared.node as AccessorDeclaration).isMutating) {
+        for (let set in written) { set.addAll(cause); }
+        for (let set in read) { set.addAll(cause); }
+      } else {
+        // Non-mutating open member read may run a subclass getter that reads state.
+        for (let set in read) { set.addAll(cause); }
+      }
+      return;
+    }
+
+    // Closed or final or private: check for getters on `ct` and known subclasses.
+    let getters = new Array<OpenFunction>();
+    let seen = new HashSet<String>();
+    let selfGetter = this.openProgram.resolveClassAccessor(ct, ref.key, false, false);
+    if (selfGetter != null) {
+      seen.add(selfGetter.key);
+      getters.push(selfGetter);
+    }
+    if (!isPrivate) {
+      for (let sub in this.openProgram.hierarchy.allSubclasses(ct)) {
+        let subGetter = this.openProgram.resolveClassAccessor(sub, ref.key, false, false);
+        if (subGetter != null && !seen.has(subGetter.key)) {
+          seen.add(subGetter.key);
+          getters.push(subGetter);
+        }
+      }
+    }
+    for (let g in getters) {
+      let origins: FixedArray<i32> = [recvOrigin];
+      this.#recordCallee(func, bound, inst, g, origins, canRet, written, read);
+    }
+    // Also record the direct field read if `ct` declares or inherits a mutable field.
+    let fieldInfo = lookupFieldInfo(ct, ref.key);
+    if (fieldInfo != null && fieldInfo.isMutable) {
+      let owner = declaringClassOfField(ct, ref.key) ?? ct;
+      let fieldKey = new OpenFieldKey(owner, ref.key, true);
+      let cause = new OpenCause(func, inst, null);
+      for (let set in read) {
+        addOpenField(set, fieldKey, recvOrigin, cause);
+      }
+    }
+  }
+
+  #handleMemberSet(
+    func: OpenFunction,
+    body: OpenBody,
+    kinds: FixedArray<i32>,
+    bound: OpenWriteBound,
+    inst: i32,
+    canRet: boolean,
+    written: FixedArray<OpenStateSet>,
+    read: FixedArray<OpenStateSet>,
+  ): void {
+    let ref = body.refTable[body.b[inst]];
+    if (!(ref is OpenRefMember) || ref.classType == null) {
+      let cause = new OpenCause(func, inst, null);
+      for (let set in written) { set.addAll(cause); }
+      for (let set in read) { set.addAll(cause); }
+      return;
+    }
+    let ct = ref.classType as ClassType;
+    let start = body.a[inst];
+    let recvOrigin = openOriginOf(body, kinds, body.extra[start]);
+    let valOrigin = openOriginOf(body, kinds, body.extra[start + 1]);
+    let isPrivate = ref.key.startsWith('#');
+    let isOpen = !isPrivate && this.openProgram.hierarchy.canHaveExternalSubclasses(ct, this.options.openWorld);
+    if (isOpen) {
+      let cause = new OpenCause(func, inst, null);
+      for (let set in written) { set.addAll(cause); }
+      for (let set in read) { set.addAll(cause); }
+      return;
+    }
+    let setters = new Array<OpenFunction>();
+    let seen = new HashSet<String>();
+    let selfSetter = this.openProgram.resolveClassAccessor(ct, ref.key, false, true);
+    if (selfSetter != null) {
+      seen.add(selfSetter.key);
+      setters.push(selfSetter);
+    }
+    if (!isPrivate) {
+      for (let sub in this.openProgram.hierarchy.allSubclasses(ct)) {
+        let subSetter = this.openProgram.resolveClassAccessor(sub, ref.key, false, true);
+        if (subSetter != null && !seen.has(subSetter.key)) {
+          seen.add(subSetter.key);
+          setters.push(subSetter);
+        }
+      }
+    }
+    for (let s in setters) {
+      let origins: FixedArray<i32> = [recvOrigin, valOrigin];
+      this.#recordCallee(func, bound, inst, s, origins, canRet, written, read);
+    }
+    if (setters.length == 0 || lookupFieldInfo(ct, ref.key) != null) {
+      let owner = declaringClassOfField(ct, ref.key) ?? ct;
+      let fieldKey = new OpenFieldKey(owner, ref.key, true);
+      let cause = new OpenCause(func, inst, null);
+      for (let set in written) {
+        addOpenField(set, fieldKey, recvOrigin, cause);
+      }
+    }
+  }
+
+  #handleMethodCall(
+    func: OpenFunction,
+    body: OpenBody,
+    kinds: FixedArray<i32>,
+    bound: OpenWriteBound,
+    inst: i32,
+    canRet: boolean,
+    written: FixedArray<OpenStateSet>,
+    read: FixedArray<OpenStateSet>,
+  ): void {
+    let ref = body.refTable[body.b[inst]];
+    if (!(ref is OpenRefMethod)) {
+      let cause = new OpenCause(func, inst, null);
+      for (let set in written) { set.addAll(cause); }
+      for (let set in read) { set.addAll(cause); }
+      return;
+    }
+    let ct = ref.classType;
+    if (ct == null || isStringClass(ct)) {
+      // Built-in `String` methods are pure on immutable receivers/args.
+      return;
+    }
+    let origins = collectCallArgOrigins(body, kinds, inst);
+    let isPrivate = ref.key.startsWith('#');
+    let isOpen = !isPrivate && this.openProgram.hierarchy.canHaveExternalSubclasses(ct, this.options.openWorld);
+    if (isOpen) {
+      let declared = this.openProgram.hierarchy.lookupMember(ct, ref.key, false, ref.slotName);
+      let isRo = declared != null && declared.node is MethodDefinition &&
+          (declared.node as MethodDefinition).isReadonly;
+      let cause = new OpenCause(func, inst, null);
+      if (isRo) {
+        for (let set in read) { set.addAll(cause); }
+      } else {
+        for (let set in written) { set.addAll(cause); }
+        for (let set in read) { set.addAll(cause); }
+      }
+      return;
+    }
+    let targets = if (isPrivate) {
+      let m = this.openProgram.resolveClassMethod(ct, ref.key, false, ref.slotName);
+      if (m != null) growable<OpenFunction>([m]) else new Array<OpenFunction>()
+    } else {
+      this.openProgram.resolveMethodOverrides(ct, ref.key, ref.slotName)
+    };
+    if (targets.length == 0) {
+      let cause = new OpenCause(func, inst, null);
+      let declared = this.openProgram.hierarchy.lookupMember(ct, ref.key, false, ref.slotName);
+      let isRo = declared != null && declared.node is MethodDefinition &&
+          (declared.node as MethodDefinition).isReadonly;
+      if (isRo) {
+        for (let set in read) { set.addAll(cause); }
+      } else {
+        for (let set in written) { set.addAll(cause); }
+        for (let set in read) { set.addAll(cause); }
+      }
+      return;
+    }
+    for (let target in targets) {
+      this.#recordCallee(func, bound, inst, target, origins, canRet, written, read);
+    }
+  }
+
+  #handleGlobalAccess(
+    func: OpenFunction,
+    body: OpenBody,
+    kinds: FixedArray<i32>,
+    bound: OpenWriteBound,
+    inst: i32,
+    isWrite: boolean,
+    canRet: boolean,
+    written: FixedArray<OpenStateSet>,
+    read: FixedArray<OpenStateSet>,
+  ): void {
+    let ref = body.refTable[body.b[inst]];
+    if (ref is OpenRefExceptionPayload) {
+      return;
+    }
+    if (ref is OpenRefGlobal) {
+      // Check if this is a module accessor getter/setter rather than a raw variable.
+      if (!ref.rawRead) {
+        let acc = this.openProgram.resolveModuleAccessor(ref.unitPath, ref.symbolId, isWrite);
+        if (acc != null) {
+          let origins = if (isWrite) {
+            let arr: FixedArray<i32> = [openOriginOf(body, kinds, body.a[inst])];
+            arr
+          } else {
+            new FixedArray<i32>(0, ANY_OBJECT)
+          };
+          this.#recordCallee(func, bound, inst, acc, origins, canRet, written, read);
+          return;
+        }
+      }
+      let gKey = new OpenGlobalKey(
+        `${ref.unitPath}::g:${i32ToString(ref.symbolId as i32)}`,
+        ref.unitPath,
+        ref.symbolId,
+        ref.name,
+      );
+      let cause = new OpenCause(func, inst, null);
+      if (isWrite) {
+        for (let set in written) { set.addGlobal(gKey, cause); }
+      } else if (this.#globalCanChange(ref.unitPath, ref.symbolId)) {
+        for (let set in read) { set.addGlobal(gKey, cause); }
+      }
+      return;
+    }
+    if (ref is OpenRefStaticField) {
+      let ct = ref.classType;
+      let acc = this.openProgram.resolveClassAccessor(ct, ref.fieldName, true, isWrite);
+      if (acc != null) {
+        let origins = if (isWrite) {
+          let arr: FixedArray<i32> = [openOriginOf(body, kinds, body.a[inst])];
+          arr
+        } else {
+          new FixedArray<i32>(0, ANY_OBJECT)
+        };
+        this.#recordCallee(func, bound, inst, acc, origins, canRet, written, read);
+        return;
+      }
+      let ck = getClassKey(ct.canonical()) as String;
+      let gKey = new OpenGlobalKey(
+        `${ck}::${ref.fieldName}`,
+        ct.sourcePath,
+        ct.symbolId,
+        `${ct.name}.${ref.fieldName}`,
+        true,
+        ct.canonical(),
+      );
+      let cause = new OpenCause(func, inst, null);
+      if (isWrite) {
+        for (let set in written) { set.addGlobal(gKey, cause); }
+      } else if (this.#staticFieldCanChange(ct, ref.fieldName)) {
+        for (let set in read) { set.addGlobal(gKey, cause); }
+      }
+      return;
+    }
+    let cause = new OpenCause(func, inst, null);
+    if (isWrite) {
+      for (let set in written) { set.addAll(cause); }
+    } else {
+      for (let set in read) { set.addAll(cause); }
+    }
+  }
+
+  #handleOpenCall(
+    func: OpenFunction,
+    body: OpenBody,
+    kinds: FixedArray<i32>,
+    bound: OpenWriteBound,
+    inst: i32,
+    canRet: boolean,
+    written: FixedArray<OpenStateSet>,
+    read: FixedArray<OpenStateSet>,
+  ): void {
+    let ref = body.refTable[body.b[inst]];
+    match (ref) {
+      case OpenRefFunc as fnRef: {
+        let callee = this.openProgram.resolveFuncRef(fnRef);
+        if (callee == null) {
+          let cause = new OpenCause(func, inst, null);
+          for (let set in written) { set.addAll(cause); }
+          for (let set in read) { set.addAll(cause); }
+          return;
+        }
+        let origins = collectCallArgOrigins(body, kinds, inst);
+        this.#recordCallee(func, bound, inst, callee, origins, canRet, written, read);
+      }
+      case OpenRefStaticMethod as smRef: {
+        if (isStringClass(smRef.classType)) {
+          return;
+        }
+        let callee = this.openProgram.resolveStaticMethodRef(smRef);
+        if (callee == null) {
+          let cause = new OpenCause(func, inst, null);
+          for (let set in written) { set.addAll(cause); }
+          for (let set in read) { set.addAll(cause); }
+          return;
+        }
+        let origins = collectCallArgOrigins(body, kinds, inst);
+        this.#recordCallee(func, bound, inst, callee, origins, canRet, written, read);
+      }
+      case OpenRefSuperMethod as supRef: {
+        let callee = this.openProgram.resolveSuperMethodRef(supRef);
+        if (callee == null) {
+          let cause = new OpenCause(func, inst, null);
+          for (let set in written) { set.addAll(cause); }
+          for (let set in read) { set.addAll(cause); }
+          return;
+        }
+        let origins = collectCallArgOrigins(body, kinds, inst);
+        this.#recordCallee(func, bound, inst, callee, origins, canRet, written, read);
+      }
+      case OpenRefSuperMember {superClass, key, isWrite}: {
+        let acc = this.openProgram.resolveClassAccessor(superClass, key, false, isWrite);
+        if (acc != null) {
+          let origins = collectCallArgOrigins(body, kinds, inst);
+          this.#recordCallee(func, bound, inst, acc, origins, canRet, written, read);
+        } else {
+          let start = body.a[inst];
+          let argc = body.extra[start];
+          let recvOrigin = if (argc > 0) openOriginOf(body, kinds, body.extra[start + 1]) else ANY_OBJECT;
+          let owner = declaringClassOfField(superClass, key) ?? superClass;
+          let fieldInfo = lookupFieldInfo(superClass, key);
+          let cause = new OpenCause(func, inst, null);
+          if (isWrite) {
+            let fk = new OpenFieldKey(owner, key, true);
+            for (let set in written) { addOpenField(set, fk, recvOrigin, cause); }
+          } else if (fieldInfo == null || fieldInfo.isMutable) {
+            let fk = new OpenFieldKey(owner, key, true);
+            for (let set in read) { addOpenField(set, fk, recvOrigin, cause); }
+          }
+        }
+      }
+      case OpenRefNew as newRef: {
+        let ctor = this.openProgram.resolveNewRef(newRef);
+        if (ctor != null) {
+          let origins = collectCallArgOrigins(body, kinds, inst);
+          this.#recordCallee(func, bound, inst, ctor, origins, canRet, written, read);
+        }
+        // Default/case constructors with no explicit `MethodDefinition` only
+        // initialize fields of the fresh object.
+      }
+      case OpenRefInterfaceMethod as imRef: {
+        let decl = this.openProgram.hierarchy.lookupInterfaceMember(imRef.interfaceType, imRef.key);
+        let promisesNoChange = if (decl != null) {
+          let n = decl.node;
+          if (n is MethodSignature) n.isReadonly
+          else if (n is AccessorSignature) imRef.key.startsWith('get#') && !n.isMutating
+          else false
+        } else {
+          false
+        };
+        if (!this.options.openWorld) {
+          let targets = this.openProgram.resolveInterfaceTargets(imRef);
+          if (targets.length > 0) {
+            let origins = collectCallArgOrigins(body, kinds, inst);
+            for (let t in targets) {
+              this.#recordCallee(func, bound, inst, t, origins, canRet, written, read);
+            }
+            return;
+          }
+        }
+        let cause = new OpenCause(func, inst, null);
+        if (promisesNoChange) {
+          for (let set in read) { set.addAll(cause); }
+        } else {
+          for (let set in written) { set.addAll(cause); }
+          for (let set in read) { set.addAll(cause); }
+        }
+      }
+      case OpenRefInterfaceNew: {
+        let cause = new OpenCause(func, inst, null);
+        for (let set in written) { set.addAll(cause); }
+        for (let set in read) { set.addAll(cause); }
+      }
+      case OpenRefAwait: {
+        if (bound.suspends == null) {
+          bound.suspends = new OpenCause(func, inst, null);
+        }
+      }
+      case OpenRefArrayMethod {elemType, elemsMutable, key}: {
+        let start = body.a[inst];
+        let argc = body.extra[start];
+        let recvOrigin = if (argc > 0) openOriginOf(body, kinds, body.extra[start + 1]) else ANY_OBJECT;
+        let cause = new OpenCause(func, inst, null);
+        if (key == 'length' || key == 'isEmpty') {
+          return;
+        }
+        if (key == '[]' || key == 'get' || key == 'slice' || key == 'indexOf' || key == 'contains') {
+          if (elemsMutable && recvOrigin != NEW_OBJECT) {
+            for (let set in read) {
+              addOpenPlace(set.elements, recvOrigin, cause);
+              set.addElementType(elemType);
+            }
+          }
+          return;
+        }
+        if (key == '[]=' || key == 'set' || key == 'fill' || key == 'copyFrom' || key == 'swap') {
+          if (recvOrigin != NEW_OBJECT) {
+            for (let set in written) {
+              addOpenPlace(set.elements, recvOrigin, cause);
+              set.addElementType(elemType);
+            }
+          }
+          if (key == 'copyFrom' || key == 'swap') {
+            for (let set in read) {
+              addOpenPlace(set.elements, if (key == 'swap') recvOrigin else ANY_OBJECT, cause);
+              set.addElementType(elemType);
+            }
+          }
+          return;
+        }
+        // Other array methods (e.g. `map`, `forEach`, `sort`) take callbacks or mutate.
+        for (let set in written) { set.addAll(cause); }
+        for (let set in read) { set.addAll(cause); }
+      }
+      case OpenRefArrayPatOp {kind}: {
+        if (kind != 0) {
+          let start = body.a[inst];
+          let argc = body.extra[start];
+          if (argc > 0) {
+            let cause = new OpenCause(func, inst, null);
+            for (let set in read) {
+              addOpenElementRead(set, body, kinds, body.extra[start + 1], cause);
+            }
+          }
+        }
+      }
+      case OpenRefIntrinsic {name}: {
+        this.#handleIntrinsic(func, body, kinds, inst, name, written, read);
+      }
+      case OpenRefCellGet: {
+        let start = body.a[inst];
+        let argc = body.extra[start];
+        let cellOrigin = if (argc > 0) openOriginOf(body, kinds, body.extra[start + 1]) else ANY_OBJECT;
+        if (cellOrigin != NEW_OBJECT) {
+          let cause = new OpenCause(func, inst, null);
+          for (let set in read) { set.addAll(cause); }
+        }
+      }
+      case OpenRefCellSet: {
+        let start = body.a[inst];
+        let argc = body.extra[start];
+        let cellOrigin = if (argc > 0) openOriginOf(body, kinds, body.extra[start + 1]) else ANY_OBJECT;
+        if (cellOrigin != NEW_OBJECT) {
+          let cause = new OpenCause(func, inst, null);
+          for (let set in written) { set.addAll(cause); }
+        }
+      }
+      case OpenRefClosureCall | OpenRefUnionCall: {
+        let cause = new OpenCause(func, inst, null);
+        for (let set in written) { set.addAll(cause); }
+        for (let set in read) { set.addAll(cause); }
+      }
+      case OpenRefDrop {type}: {
+        let inner = unwrapAliases(type);
+        let nonNull = soleNonNullMember(inner) ?? inner;
+        if (nonNull is ClassType) {
+          let disp = this.openProgram.resolveClassMethod(nonNull, ':dispose', false);
+          if (disp != null) {
+            let origins = collectCallArgOrigins(body, kinds, inst);
+            this.#recordCallee(func, bound, inst, disp, origins, canRet, written, read);
+            return;
+          }
+        }
+        let cause = new OpenCause(func, inst, null);
+        for (let set in written) { set.addAll(cause); }
+        for (let set in read) { set.addAll(cause); }
+      }
+      case OpenRefPatternDrop | OpenRefScopedFieldReplace | OpenRefGenDispose: {
+        let cause = new OpenCause(func, inst, null);
+        for (let set in written) { set.addAll(cause); }
+        for (let set in read) { set.addAll(cause); }
+      }
+      case OpenRefIterInit {sourceType}: {
+        let u = unwrapAliases(sourceType);
+        if (u is ArrayType || (u is ClassType && isStringClass(u))) {
+          return;
+        }
+        let cause = new OpenCause(func, inst, null);
+        for (let set in written) { set.addAll(cause); }
+        for (let set in read) { set.addAll(cause); }
+      }
+      case OpenRefIterNext {sourceType}: {
+        let u = unwrapAliases(sourceType);
+        if (u is ArrayType) {
+          if (u.elementsMutable) {
+            let cause = new OpenCause(func, inst, null);
+            for (let set in read) {
+              set.elements.addAnywhere(cause);
+              set.addElementType(u.elementType);
+            }
+          }
+          return;
+        }
+        if (u is ClassType && isStringClass(u)) {
+          return;
+        }
+        let cause = new OpenCause(func, inst, null);
+        for (let set in written) { set.addAll(cause); }
+        for (let set in read) { set.addAll(cause); }
+      }
+      case OpenRefGenericEq {leftType, rightType, isIdentity}: {
+        if (!isIdentity) {
+          let l = unwrapAliases(leftType);
+          let r = unwrapAliases(rightType);
+          if (!(l is ClassType && isStringClass(l)) &&
+              !(r is ClassType && isStringClass(r))) {
+            let cause = new OpenCause(func, inst, null);
+            for (let set in read) { set.addAll(cause); }
+          }
+        }
+      }
+      case _: {
+        // Pure value construction, projection, metadata, or non-mutating runtime plumbing.
+      }
+    }
+  }
+
+  #handleIntrinsic(
+    func: OpenFunction,
+    body: OpenBody,
+    kinds: FixedArray<i32>,
+    inst: i32,
+    name: String,
+    written: FixedArray<OpenStateSet>,
+    read: FixedArray<OpenStateSet>,
+  ): void {
+    let start = body.a[inst];
+    let argc = body.extra[start];
+    let cause = new OpenCause(func, inst, null);
+    if (name == '__array_get' || name == '__byte_array_get') {
+      if (argc > 0) {
+        for (let set in read) {
+          addOpenElementRead(set, body, kinds, body.extra[start + 1], cause);
+        }
+      }
+      return;
+    }
+    if (name == '__array_set' || name == '__byte_array_set') {
+      if (argc > 0) {
+        for (let set in written) {
+          addOpenElements(set, body, kinds, body.extra[start + 1], cause);
+        }
+      }
+      return;
+    }
+    if (name == '__byte_array_copy') {
+      if (argc >= 3) {
+        for (let set in written) {
+          addOpenElements(set, body, kinds, body.extra[start + 1], cause);
+        }
+        for (let set in read) {
+          addOpenElementRead(set, body, kinds, body.extra[start + 3], cause);
+        }
+      }
+      return;
+    }
+    if (isPureIntrinsicName(name)) {
+      return;
+    }
+    for (let set in written) { set.addAll(cause); }
+    for (let set in read) { set.addAll(cause); }
+  }
+
+  #globalCanChange(unitPath: String, symbolId: SymbolId): boolean {
+    let unit = this.openProgram.program.unitFor(unitPath);
+    if (unit == null) { return true; }
+    if (let (true, decl) = unit.model.globalDeclarations.get(symbolId)) {
+      if (decl is VariableDeclaration) {
+        if (decl.kind != 'let') {
+          return true;
+        }
+        let t = unit.model.getNodeType(decl.init as Node);
+        return !isOpenConstGlobalInit(decl.init, t);
+      }
+    }
+    return true;
+  }
+
+  #staticFieldCanChange(ct: ClassType, fieldName: String): boolean {
+    let decl = this.openProgram.hierarchy.lookupMember(ct, fieldName, true);
+    if (decl == null || !(decl.node is FieldDefinition)) {
+      return true;
+    }
+    let fd = decl.node as FieldDefinition;
+    if (fd.mutability == 'var' || fd.value == null) {
+      return true;
+    }
+    let val = fd.value as Expression;
+    let t = decl.unit.model.getNodeType(val as Node);
+    return !isOpenConstGlobalInit(val, t);
+  }
+
+  #take(into: OpenStateSet, from: OpenStateSet | null, call: OpenCallEdge, caller: OpenFunction): boolean {
+    if (into.isAll) {
+      return false;
+    }
+    if (from == null) {
+      return into.addAll(new OpenCause(caller, call.inst, null));
+    }
+    let all = from.allCause;
+    if (all != null) {
+      return into.addAll(new OpenCause(caller, call.inst, all));
+    }
+    var grew = takeOpenPlaces(into.elements, from.elements, call, caller);
+    if (from.hasUnknownElementType && into.addElementType(null)) {
+      grew = true;
+    }
+    for (let type in from.elementTypes) {
+      if (into.addElementType(type)) {
+        grew = true;
+      }
+    }
+    let memory = from.memoryCause;
+    if (memory != null && !into.hasMemory) {
+      into.addMemory(new OpenCause(caller, call.inst, memory));
+      grew = true;
+    }
+    for (var index = 0; index < from.globals.length; index += 1) {
+      let g = from.globals[index];
+      if (!into.hasGlobal(g.key)) {
+        into.addGlobal(g, new OpenCause(caller, call.inst, from.globalCauses[index]));
+        grew = true;
+      }
+    }
+    for (let places in from.fields) {
+      let {field} = places;
+      let anywhere = places.anywhereCause;
+      if (anywhere != null) {
+        if (!into.hasAnywhere(field.key)) {
+          into.addAnywhere(field, new OpenCause(caller, call.inst, anywhere));
+          grew = true;
+        }
+        continue;
+      }
+      for (var index = 0; index < places.parameters.length; index += 1) {
+        let parameter = places.parameters[index];
+        let origin = if (parameter < call.origins.length) call.origins[parameter] else ANY_OBJECT;
+        if (origin >= 0) {
+          if (!into.hasAt(field.key, origin)) {
+            into.addAt(field, origin, new OpenCause(caller, call.inst, places.causes[index]));
+            grew = true;
+          }
+        } else if (origin == ANY_OBJECT && !into.hasAnywhere(field.key)) {
+          into.addAnywhere(field, new OpenCause(caller, call.inst, places.causes[index]));
+          grew = true;
+        }
+      }
+    }
+    return grew;
+  }
+}
+
+/**
+ * Whether a module `let` or static `let` initializer is a compile-time
+ * constant primitive literal (matching `isWasmConstGlobalInit` / `constantOf`
+ * without requiring `ValType`).
+ */
+export function isOpenConstGlobalInit(expr: Expression, type: Type | null): boolean {
+  let (negated, inner) = unwrapOpenConstInit(expr);
+  if (inner is BooleanLiteral) {
+    return !negated && (type == null || unwrapAliases(type) is BooleanType);
+  }
+  if (inner is NumberLiteral) {
+    let text = if (negated) '-' + inner.raw else inner.raw;
+    let u = if (type != null) unwrapAliases(type) else null;
+    if (u is I64Type || u is U64Type) {
+      let (ok, _) = parseI64OrU64Literal(text);
+      return ok;
+    }
+    if (u == null || u is I32Type || u is U32Type) {
+      let (ok, _) = parseI32WithHex(text);
+      return ok;
+    }
+  }
+  return false;
+}
+
+/** Extracts the constant `i64` value of a compile-time constant global initializer. */
+export function openConstantOf(expr: Expression, type: Type | null): inline (true, i64) | (false, _) {
+  let (negated, inner) = unwrapOpenConstInit(expr);
+  if (inner is BooleanLiteral && !negated) {
+    return (true, if (inner.value) 1 as i64 else 0 as i64);
+  }
+  if (inner is NumberLiteral) {
+    let text = if (negated) '-' + inner.raw else inner.raw;
+    let u = if (type != null) unwrapAliases(type) else null;
+    if (u is I64Type || u is U64Type) {
+      let (ok, value) = parseI64OrU64Literal(text);
+      if (ok) { return (true, value); }
+    } else if (u == null || u is I32Type || u is U32Type) {
+      let (ok, value) = parseI32WithHex(text);
+      if (ok) { return (true, value as i64); }
+    }
+  }
+  return (false, _);
+}
+
+function unwrapOpenConstInit(expr: Expression): inline (boolean, Expression) {
+  if (expr is UnaryExpression && expr.operator == '-') {
+    return (true, expr.argument);
+  }
+  return (false, expr);
+}
+
+function isPureIntrinsicName(name: String): boolean {
+  return name == '__array_len' || name == '__byte_array_length' ||
+    name == '__array_new' || name == '__array_new_empty' || name == '__byte_array_new' ||
+    name == '__i32_clz' || name == '__i32_ctz' || name == '__i32_popcnt' ||
+    name == '__i64_clz' || name == '__i64_ctz' || name == '__i64_popcnt' ||
+    name == '__f32_abs' || name == '__f32_ceil' || name == '__f32_floor' ||
+    name == '__f32_trunc' || name == '__f32_nearest' || name == '__f32_sqrt' ||
+    name == '__f32_min' || name == '__f32_max' ||
+    name == '__f64_abs' || name == '__f64_ceil' || name == '__f64_floor' ||
+    name == '__f64_trunc' || name == '__f64_nearest' || name == '__f64_sqrt' ||
+    name == '__f64_min' || name == '__f64_max' ||
+    name == '__i32_reinterpret_f32' || name == '__f32_reinterpret_i32' ||
+    name == '__i64_reinterpret_f64' || name == '__f64_reinterpret_i64' ||
+    name == '__string_from_bytes' || name == '__string_slice_bytes' ||
+    name == '__string_concat' || name == '__string_equals';
+}
+
+function takeOpenPlaces(
+  into: OpenPlaces,
+  from: OpenPlaces,
+  call: OpenCallEdge,
+  caller: OpenFunction,
+): boolean {
+  if (into.anywhere) {
+    return false;
+  }
+  let anywhere = from.anywhereCause;
+  if (anywhere != null) {
+    return into.addAnywhere(new OpenCause(caller, call.inst, anywhere));
+  }
+  var grew = false;
+  for (var index = 0; index < from.parameters.length; index += 1) {
+    let parameter = from.parameters[index];
+    let origin = if (parameter < call.origins.length) call.origins[parameter] else ANY_OBJECT;
+    if (origin >= 0) {
+      if (!into.has(origin)) {
+        into.addAt(origin, new OpenCause(caller, call.inst, from.causes[index]));
+        grew = true;
+      }
+    } else if (origin == ANY_OBJECT && !into.anywhere) {
+      into.addAnywhere(new OpenCause(caller, call.inst, from.causes[index]));
+      grew = true;
+    }
+  }
+  return grew;
+}
+
+function addOpenPlace(into: OpenPlaces, origin: i32, cause: OpenCause): void {
+  if (origin >= 0) {
+    into.addAt(origin, cause);
+  } else if (origin == ANY_OBJECT) {
+    into.addAnywhere(cause);
+  }
+}
+
+function addOpenField(into: OpenStateSet, field: OpenFieldKey, origin: i32, cause: OpenCause): void {
+  if (origin >= 0) {
+    into.addAt(field, origin, cause);
+  } else if (origin == ANY_OBJECT) {
+    into.addAnywhere(field, cause);
+  }
+}
+
+function addOpenElementRead(
+  reads: OpenStateSet,
+  body: OpenBody,
+  kinds: FixedArray<i32>,
+  arrayVal: i32,
+  cause: OpenCause,
+): void {
+  let at = openArrayTypeOf(body, arrayVal);
+  if (at != null && !at.elementsMutable) {
+    return;
+  }
+  addOpenElements(reads, body, kinds, arrayVal, cause);
+}
+
+function addOpenElements(
+  into: OpenStateSet,
+  body: OpenBody,
+  kinds: FixedArray<i32>,
+  arrayVal: i32,
+  cause: OpenCause,
+): void {
+  let origin = openOriginOf(body, kinds, arrayVal);
+  if (origin == NEW_OBJECT) {
+    return;
+  }
+  addOpenPlace(into.elements, origin, cause);
+  let at = openArrayTypeOf(body, arrayVal);
+  into.addElementType(at?.elementType ?? null);
+}
+
+function openArrayTypeOf(body: OpenBody, value: i32): ArrayType | null {
+  if (value < 0 || value >= body.instCount()) { return null; }
+  let ot = body.resultType(value);
+  if (ot is OpenSemantic) {
+    var cur = unwrapAliases(ot.type);
+    cur = soleNonNullMember(cur) ?? cur;
+    while (cur is ClassType && cur.isExtension && cur.onType != null) {
+      cur = unwrapAliases(cur.onType as Type);
+      cur = soleNonNullMember(cur) ?? cur;
+    }
+    if (cur is ArrayType) {
+      return cur;
+    }
+  }
+  return null;
+}
+
+function isStringClass(ct: ClassType): boolean {
+  return isWellKnown(WellKnown.StringClass, ct.name, ct.sourcePath);
+}
+
+function lookupFieldInfo(ct: ClassType, key: String): FieldInfo | null {
+  var cur: ClassType | null = ct;
+  while (cur != null) {
+    if (let (true, info) = cur.members.get(key)) {
+      if (info is FieldInfo) {
+        return info;
+      }
+    }
+    cur = cur.superType;
+  }
+  return null;
+}
+
+function declaringClassOfField(ct: ClassType, key: String): ClassType | null {
+  var cur: ClassType | null = ct;
+  while (cur != null) {
+    if (let (true, info) = cur.members.get(key)) {
+      if (info is FieldInfo) {
+        return cur.canonical();
+      }
+    }
+    cur = cur.superType;
+  }
+  return null;
+}
+
+function writesMemoryOp(op: IrOp): boolean {
+  return op == IrOp.i32_store || op == IrOp.i32_store8 || op == IrOp.i64_store ||
+    op == IrOp.f32_store || op == IrOp.f64_store || op == IrOp.simd_store ||
+    op == IrOp.simd_store_lane || op == IrOp.memory_grow;
+}
+
+function readsMemoryOp(op: IrOp): boolean {
+  return op == IrOp.i32_load || op == IrOp.i32_load8_u || op == IrOp.i64_load ||
+    op == IrOp.f32_load || op == IrOp.f64_load || op == IrOp.simd_load ||
+    op == IrOp.simd_load_lane || op == IrOp.memory_size;
+}
+
+function openValueKinds(body: OpenBody): FixedArray<i32> {
+  let kinds = new FixedArray<i32>(body.instCount(), COMPUTED);
+  for (var block = 0; block < body.blocks.length; block += 1) {
+    let parameters = body.blocks[block].params;
+    for (var index = 0; index < parameters.length; index += 1) {
+      kinds[parameters[index]] = if (block == 0) index else ANY_OBJECT;
+    }
+  }
+  return kinds;
+}
+
+function openOriginOf(body: OpenBody, kinds: FixedArray<i32>, value: i32): i32 {
+  var current = value;
+  while (current >= 0 && current < kinds.length) {
+    let kind = kinds[current];
+    if (kind != COMPUTED) {
+      return kind;
+    }
+    let op = body.op(current);
+    if (op == IrOp.ref_cast || op == IrOp.ref_as_non_null || op == IrOp.open_type_cast) {
+      current = body.a[current];
+    } else if (
+      op == IrOp.struct_new || op == IrOp.struct_new_default || op == IrOp.array_new ||
+      op == IrOp.array_new_data || op == IrOp.array_new_fixed
+    ) {
+      return NEW_OBJECT;
+    } else if (op == IrOp.call) {
+      let refIdx = body.b[current];
+      if (refIdx >= 0 && refIdx < body.refTable.length) {
+        let ref = body.refTable[refIdx];
+        if (ref is OpenRefNew || ref is OpenRefCtorAlloc || ref is OpenRefTupleNew ||
+            ref is OpenRefTupleSpread || ref is OpenRefTupleRest || ref is OpenRefRecordNew ||
+            ref is OpenRefRecordSpread || ref is OpenRefCellNew || ref is OpenRefCellEmpty ||
+            ref is OpenRefClosureNew) {
+          return NEW_OBJECT;
+        }
+        if (ref is OpenRefIntrinsic && (ref.name == '__array_new' ||
+            ref.name == '__array_new_empty' || ref.name == '__byte_array_new')) {
+          return NEW_OBJECT;
+        }
+      }
+      return ANY_OBJECT;
+    } else {
+      return ANY_OBJECT;
+    }
+  }
+  return ANY_OBJECT;
+}
+
+function collectCallArgOrigins(body: OpenBody, kinds: FixedArray<i32>, inst: i32): FixedArray<i32> {
+  let start = body.a[inst];
+  let count = body.extra[start];
+  let origins = new FixedArray<i32>(count, ANY_OBJECT);
+  for (var i = 0; i < count; i += 1) {
+    origins[i] = openOriginOf(body, kinds, body.extra[start + 1 + i]);
+  }
+  return origins;
+}
+
+function blocksThatReturnOpen(body: OpenBody): FixedArray<boolean> {
+  let count = body.blocks.length;
+  let returns = new FixedArray<boolean>(count, false);
+  let predecessors = new GrowableArray<GrowableArray<i32>>();
+  for (var block = 0; block < count; block += 1) {
+    predecessors.push(new GrowableArray<i32>());
+  }
+  let waiting = new GrowableArray<i32>();
+  for (var block = 0; block < count; block += 1) {
+    let insts = body.blocks[block].insts;
+    if (insts.length == 0) { continue; }
+    let terminator = insts[insts.length - 1];
+    let op = body.op(terminator);
+    if (
+      op == IrOp.ret || op == IrOp.ret_call || op == IrOp.ret_call_ref ||
+      op == IrOp.open_ret_method_call || op == IrOp.ret_multi
+    ) {
+      returns[block] = true;
+      waiting.push(block);
+    }
+    let successors = body.successors(terminator);
+    for (let successor in successors) {
+      predecessors[successor.target].push(block);
+    }
+    if (op == IrOp.try_br) {
+      let catches = successors[1].target;
+      for (let inside in blocksOfOpenTry(body, terminator, successors[0].target)) {
+        predecessors[catches].push(inside);
+      }
+    }
+  }
+  while (waiting.length > 0) {
+    let block = waiting.pop();
+    for (let predecessor in predecessors[block]) {
+      if (!returns[predecessor]) {
+        returns[predecessor] = true;
+        waiting.push(predecessor);
+      }
+    }
+  }
+  return returns;
+}
+
+function blocksOfOpenTry(body: OpenBody, entry: i32, first: i32): GrowableArray<i32> {
+  let end = body.tryJoin.get(entry) ?? -1;
+  let inside = new GrowableArray<i32>();
+  if (first == end) {
+    return inside;
+  }
+  let seen = new FixedArray<boolean>(body.blocks.length, false);
+  seen[first] = true;
+  inside.push(first);
+  for (var next = 0; next < inside.length; next += 1) {
+    let insts = body.blocks[inside[next]].insts;
+    if (insts.length == 0) { continue; }
+    for (let successor in body.successors(insts[insts.length - 1])) {
+      let target = successor.target;
+      if (target != end && !seen[target]) {
+        seen[target] = true;
+        inside.push(target);
+      }
+    }
+  }
+  return inside;
+}

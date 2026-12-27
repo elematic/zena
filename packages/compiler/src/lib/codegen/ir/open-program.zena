@@ -1,0 +1,1435 @@
+/**
+ * Pre-reachability Open ZIR program collector and semantic class hierarchy.
+ *
+ * Strictly free of `wasm.zena` and `wasm-module.zena` imports. Provides:
+ * - `OpenFunction`: canonical per-declaration identity (replacing `WasmFunction`
+ *   for Open ZIR read/write bounds, `ValueAnalysis`, and verification), reusing
+ *   each module's `OpenZirCache` (`SemanticModel.openZirCache`).
+ * - `OpenClassHierarchy`: semantic CHA over `Program` (subclasses, interface
+ *   implementors, member/accessor/constructor declaration lookup).
+ * - `OpenProgram`: collects Open ZIR bodies either directly across target
+ *   units (`collectOpenProgramUnits`, for `check --verify` and purity checking)
+ *   or via lightweight `open-summary.zena` reachability from `entryPoint`
+ *   (`collectReachableOpenProgram`, for `build --verify`), lazily lowering
+ *   referenced dependency callees on demand.
+ */
+import { HashMap, HashSet } from 'zena:collections';
+import { growable, i32ToString } from 'zena:core';
+import {
+  AccessorDeclaration, AccessorSignature, ClassDeclaration, ContractClause,
+  DeclareFunction, Decorator, ExportAllDeclaration, ExportFromDeclaration,
+  Expression, FieldDefinition, FunctionDeclaration, FunctionExpression,
+  Identifier, IdentifierPattern, InterfaceDeclaration, MethodDefinition,
+  MethodSignature, ModuleAccessorDeclaration, Node, NodeId, SetterInfo,
+  Statement, VariableDeclaration, decoratorStringArg,
+} from '../../ast.zena';
+import { dirName, normalizePath } from '../../module-resolver.zena';
+import { CompilationUnit, Program } from '../../program.zena';
+import { SemanticModel, memberKeyOf } from '../../semantic-model.zena';
+import { Symbol, SymbolId } from '../../scope/symbol.zena';
+import {
+  ClassType, FieldInfo, FunctionType, InterfaceType, MethodInfo, Type,
+  TypeAliasType, unwrapAliases,
+} from '../../types.zena';
+import { walk } from '../../visitor.zena';
+import { getClassKey, getInterfaceKey } from '../codegen-utils.zena';
+import {
+  isModelLocalOpenKey, openAccessorKey, openCacheOf, openClauseOnlyKey,
+  openClosureKey, openCtorKey, openFnKey, openMethodKey, openModuleAccessorKey,
+  openSummaryKey,
+} from './open-cache.zena';
+import {
+  OpenBody, OpenRefClosureNew, OpenRefFunc, OpenRefInterfaceMethod,
+  OpenRefMember, OpenRefMethod, OpenRefNew, OpenRefStaticMethod,
+  OpenRefSuperMember, OpenRefSuperMethod,
+} from './open-ir.zena';
+import {
+  OpenLowerResult, lowerAccessorToOpenIrResult, lowerClauseOnlyToOpenIrResult,
+  lowerClosureToOpenIrResult, lowerConstructorToOpenIrResult,
+  lowerFunctionToOpenIrResult, lowerMethodToOpenIrResult,
+  lowerModuleAccessorToOpenIrResult,
+} from './open-lower.zena';
+import { OpenBodySummary, summarizeOpenBody } from './open-summary.zena';
+
+/** What kind of declaration an `OpenFunction` represents. */
+export enum OpenFunctionKind {
+  TopLevel,
+  Method,
+  Constructor,
+  Getter,
+  Setter,
+  Closure,
+  ClauseOnly,
+  External,
+}
+
+/**
+ * Canonical identity of one callable declaration in pre-reachability Open ZIR.
+ * Generic functions, classes, and methods have a single `OpenFunction` with
+ * their `TypeParameterType`s preserved.
+ */
+export final class OpenFunction {
+  key: String;
+  name: String;
+  kind: OpenFunctionKind;
+  unitPath: String;
+  model: SemanticModel;
+  node: Node | null;
+  classType: ClassType | null;
+  interfaceType: InterfaceType | null;
+  memberKey: String | null;
+  isStatic: boolean;
+  isReadonly: boolean;
+  isTransparent: boolean;
+  isExternal: boolean;
+  importModule: String | null;
+  importName: String | null;
+  /** Enclosing `ClassDeclaration` when `kind == Constructor`. */
+  classDecl: ClassDeclaration | null;
+  /** Enclosing lexical `ClassType` for nested closures. */
+  lexicalClass: ClassType | null;
+  var body: OpenBody | null = null;
+  var lowerReason: String = '';
+  var lowered: boolean = false;
+
+  new(
+    this.key,
+    this.name,
+    this.kind,
+    this.unitPath,
+    this.model,
+    this.node,
+    this.classType = null,
+    this.interfaceType = null,
+    this.memberKey = null,
+    this.isStatic = false,
+    this.isReadonly = false,
+    this.isTransparent = false,
+    this.isExternal = false,
+    this.importModule = null,
+    this.importName = null,
+    this.classDecl = null,
+    this.lexicalClass = null,
+  );
+}
+
+/** A class declaration indexed with its owning compilation unit and canonical type. */
+export final class OpenClassEntry {
+  unit: CompilationUnit;
+  decl: ClassDeclaration;
+  classType: ClassType;
+  new(this.unit, this.decl, this.classType);
+}
+
+/** An interface declaration indexed with its owning compilation unit and canonical type. */
+export final class OpenInterfaceEntry {
+  unit: CompilationUnit;
+  decl: InterfaceDeclaration;
+  interfaceType: InterfaceType;
+  new(this.unit, this.decl, this.interfaceType);
+}
+
+/** A resolved class member declaration along with its declaring class and unit. */
+export final class OpenMemberDecl {
+  unit: CompilationUnit;
+  ownerClass: ClassType;
+  ownerDecl: ClassDeclaration;
+  node: Node;
+  new(this.unit, this.ownerClass, this.ownerDecl, this.node);
+}
+
+/** A resolved interface member signature along with its declaring interface and unit. */
+export final class OpenInterfaceMemberDecl {
+  unit: CompilationUnit;
+  ownerInterface: InterfaceType;
+  node: Node;
+  new(this.unit, this.ownerInterface, this.node);
+}
+
+/**
+ * Semantic class and interface hierarchy indexed across a checked `Program`,
+ * without constructing any `WasmModule` or monomorphized types.
+ */
+export final class OpenClassHierarchy {
+  program: Program;
+  classes = new HashMap<String, OpenClassEntry>();
+  interfaces = new HashMap<String, OpenInterfaceEntry>();
+  directSubclasses = new HashMap<String, GrowableArray<ClassType>>();
+  directImplementors = new HashMap<String, GrowableArray<ClassType>>();
+
+  new(this.program) {
+    for (let unit in program.units) {
+      this.#indexUnit(unit);
+    }
+    // Wire direct superclass and interface implementation edges once all
+    // classes and interfaces are indexed.
+    for (let {value as entry} in this.classes) {
+      let ct = entry.classType;
+      let superCt = ct.superType;
+      if (superCt != null) {
+        let superKey = getClassKey(superCt.canonical()) as String;
+        if (let (true, list) = this.directSubclasses.get(superKey)) {
+          list.push(ct);
+        } else {
+          this.directSubclasses[superKey] = growable<ClassType>([ct]);
+        }
+      }
+      for (let implIt in ct.implementsList) {
+        this.#recordImplementor(canonicalInterface(implIt), ct);
+      }
+    }
+  }
+
+  #indexUnit(unit: CompilationUnit): void {
+    for (let stmt in unit.ast.body) {
+      if (stmt is ClassDeclaration) {
+        let t = unit.model.getNodeType(stmt as Node);
+        if (t is ClassType) {
+          let canon = t.canonical();
+          let ck = getClassKey(canon) as String;
+          if (!this.classes.has(ck)) {
+            this.classes[ck] = new OpenClassEntry(unit, stmt, canon);
+          }
+        }
+      } else if (stmt is InterfaceDeclaration) {
+        let t = unit.model.getNodeType(stmt as Node);
+        if (t is InterfaceType) {
+          let canon = canonicalInterface(t);
+          let ik = getInterfaceKey(canon) as String;
+          if (!this.interfaces.has(ik)) {
+            this.interfaces[ik] = new OpenInterfaceEntry(unit, stmt, canon);
+          }
+        }
+      }
+    }
+  }
+
+  #recordImplementor(it: InterfaceType, ct: ClassType): void {
+    let ik = getInterfaceKey(it) as String;
+    if (let (true, list) = this.directImplementors.get(ik)) {
+      for (let existing in list) {
+        if ((getClassKey(existing) as String) == (getClassKey(ct) as String)) {
+          return;
+        }
+      }
+      list.push(ct);
+    } else {
+      this.directImplementors[ik] = growable<ClassType>([ct]);
+    }
+    let superIfaces = it.extendsList;
+    if (superIfaces != null) {
+      for (let parent in superIfaces) {
+        this.#recordImplementor(canonicalInterface(parent), ct);
+      }
+    }
+  }
+
+  classEntry(ct: ClassType): OpenClassEntry | null {
+    return this.classes.get(getClassKey(ct.canonical()) as String) ?? null;
+  }
+
+  interfaceEntry(it: InterfaceType): OpenInterfaceEntry | null {
+    return this.interfaces.get(getInterfaceKey(canonicalInterface(it)) as String) ?? null;
+  }
+
+  /** All known transitive subclasses of `ct` in `program` (excluding `ct`). */
+  allSubclasses(ct: ClassType): GrowableArray<ClassType> {
+    let result = new Array<ClassType>();
+    let seen = new HashSet<String>();
+    let startKey = getClassKey(ct.canonical()) as String;
+    seen.add(startKey);
+    let queue = growable<String>([startKey]);
+    var qi = 0;
+    while (qi < queue.length) {
+      let cur = queue[qi];
+      qi += 1;
+      if (let (true, subs) = this.directSubclasses.get(cur)) {
+        for (let sub in subs) {
+          let sk = getClassKey(sub) as String;
+          if (!seen.has(sk)) {
+            seen.add(sk);
+            result.push(sub);
+            queue.push(sk);
+          }
+        }
+      }
+    }
+    return result;
+  }
+
+  /** All known concrete classes (including subclasses) implementing `it`. */
+  allImplementors(it: InterfaceType): GrowableArray<ClassType> {
+    let result = new Array<ClassType>();
+    let seen = new HashSet<String>();
+    let ik = getInterfaceKey(canonicalInterface(it)) as String;
+    if (let (true, direct) = this.directImplementors.get(ik)) {
+      for (let ct in direct) {
+        let ck = getClassKey(ct) as String;
+        if (!seen.has(ck)) {
+          seen.add(ck);
+          result.push(ct);
+        }
+        for (let sub in this.allSubclasses(ct)) {
+          let sk = getClassKey(sub) as String;
+          if (!seen.has(sk)) {
+            seen.add(sk);
+            result.push(sub);
+          }
+        }
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Finds the declaration of member `key` (field, method, or accessor) on `ct`
+   * or its nearest ancestor. For overloaded methods, matches `slotName` when
+   * given (e.g. `foo$0` or `foo`).
+   */
+  lookupMember(
+    ct: ClassType,
+    key: String,
+    isStatic: boolean = false,
+    slotName: String = '',
+  ): OpenMemberDecl | null {
+    var cur: ClassType | null = ct.canonical();
+    while (cur != null) {
+      let entry = this.classEntry(cur);
+      if (entry != null) {
+        let found = this.#findOwnMember(entry, key, isStatic, slotName);
+        if (found != null) {
+          return found;
+        }
+      }
+      cur = cur.superType?.canonical() ?? null;
+    }
+    return null;
+  }
+
+  /** Finds a member declared directly on `ct` (does not walk superclasses). */
+  lookupOwnMember(
+    ct: ClassType,
+    key: String,
+    isStatic: boolean = false,
+    slotName: String = '',
+  ): OpenMemberDecl | null {
+    let entry = this.classEntry(ct.canonical());
+    if (entry == null) {
+      return null;
+    }
+    return this.#findOwnMember(entry, key, isStatic, slotName);
+  }
+
+  #findOwnMember(
+    entry: OpenClassEntry,
+    key: String,
+    isStatic: boolean,
+    slotName: String,
+  ): OpenMemberDecl | null {
+    let model = entry.unit.model;
+    var firstMethodMatch: MethodDefinition | null = null;
+    var overloadIndex = 0;
+    let wantOverloadIdx = parseOverloadSuffix(slotName);
+    for (let member in entry.decl.body) {
+      if (member is MethodDefinition) {
+        if (member.isConstructor || member.isStatic != isStatic) {
+          continue;
+        }
+        let mKey = memberKeyOf(model, member.name);
+        if (mKey == key) {
+          if (wantOverloadIdx < 0) {
+            return new OpenMemberDecl(entry.unit, entry.classType, entry.decl, member as Node);
+          }
+          if (firstMethodMatch == null) {
+            firstMethodMatch = member;
+          }
+          if (overloadIndex == wantOverloadIdx) {
+            return new OpenMemberDecl(entry.unit, entry.classType, entry.decl, member as Node);
+          }
+          overloadIndex += 1;
+        }
+      } else if (member is AccessorDeclaration) {
+        if (member.isStatic != isStatic) {
+          continue;
+        }
+        let aKey = memberKeyOf(model, member.name);
+        if (aKey == key || `get#${aKey}` == key || `set#${aKey}` == key) {
+          return new OpenMemberDecl(entry.unit, entry.classType, entry.decl, member as Node);
+        }
+      } else if (member is FieldDefinition) {
+        if (member.isStatic != isStatic) {
+          continue;
+        }
+        let fKey = memberKeyOf(model, member.name);
+        if (fKey == key) {
+          return new OpenMemberDecl(entry.unit, entry.classType, entry.decl, member as Node);
+        }
+        if (member.setterName != null && memberKeyOf(model, member.setterName as Node) == key) {
+          return new OpenMemberDecl(entry.unit, entry.classType, entry.decl, member as Node);
+        }
+      }
+    }
+    if (firstMethodMatch != null) {
+      return new OpenMemberDecl(entry.unit, entry.classType, entry.decl, firstMethodMatch as Node);
+    }
+    return null;
+  }
+
+  /** Finds constructor `ctorName` (`<constructor>` or `<constructor>.name`) on `ct`. */
+  lookupConstructor(ct: ClassType, ctorName: String): OpenMemberDecl | null {
+    let entry = this.classEntry(ct.canonical());
+    if (entry == null) {
+      return null;
+    }
+    let wantNamed = if (ctorName.startsWith('<constructor>.')) {
+      ctorName.sliceBytes(14, ctorName.length)
+    } else {
+      ''
+    };
+    for (let member in entry.decl.body) {
+      if (member is MethodDefinition && member.isConstructor) {
+        let mName = if (member.name is Identifier) (member.name as Identifier).name else '';
+        if (wantNamed == '' && (mName == '<constructor>' || mName == 'new' || mName == '')) {
+          return new OpenMemberDecl(entry.unit, entry.classType, entry.decl, member as Node);
+        }
+        if (wantNamed != '' && (mName == wantNamed || mName == ctorName)) {
+          return new OpenMemberDecl(entry.unit, entry.classType, entry.decl, member as Node);
+        }
+      }
+    }
+    return null;
+  }
+
+  /** Finds member signature `key` on `it` or its super-interfaces. */
+  lookupInterfaceMember(it: InterfaceType, key: String): OpenInterfaceMemberDecl | null {
+    let visited = new HashSet<String>();
+    let queue = growable<InterfaceType>([canonicalInterface(it)]);
+    var qi = 0;
+    while (qi < queue.length) {
+      let cur = queue[qi];
+      qi += 1;
+      let ik = getInterfaceKey(cur) as String;
+      if (visited.has(ik)) { continue; }
+      visited.add(ik);
+      let entry = this.interfaceEntry(cur);
+      if (entry != null) {
+        let model = entry.unit.model;
+        for (let member in entry.decl.body) {
+          if (member is MethodSignature) {
+            let mKey = memberKeyOf(model, member.name);
+            if (mKey == key) {
+              return new OpenInterfaceMemberDecl(entry.unit, cur, member as Node);
+            }
+          } else if (member is AccessorSignature) {
+            let aKey = member.name.name;
+            if (aKey == key || `get#${aKey}` == key || `set#${aKey}` == key) {
+              return new OpenInterfaceMemberDecl(entry.unit, cur, member as Node);
+            }
+          }
+        }
+      }
+      let parents = cur.extendsList;
+      if (parents != null) {
+        for (let p in parents) {
+          queue.push(canonicalInterface(p));
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Whether a class `ct` may have subclasses outside `program` under open-world
+   * library assumptions.
+   */
+  canHaveExternalSubclasses(ct: ClassType, openWorld: boolean): boolean {
+    if (!openWorld) {
+      return false;
+    }
+    let canon = ct.canonical();
+    return !canon.isFinal && !canon.isSealed && !canon.isExtension;
+  }
+}
+
+/**
+ * Collection of pre-reachability `OpenFunction`s and their lowered `OpenBody`s
+ * for a checked `Program`.
+ */
+export final class OpenProgram {
+  program: Program;
+  recordSources: boolean;
+  hierarchy: OpenClassHierarchy;
+  /** Functions in deterministic discovery order. */
+  functions = new Array<OpenFunction>();
+  byKey = new HashMap<String, OpenFunction>();
+  byNodeId = new HashMap<NodeId, OpenFunction>();
+  bodies = new HashMap<String, OpenBody>();
+  /** When true, resolving a symbolic reference lazily registers and lowers its target. */
+  var lazyLoad: boolean = true;
+
+  new(this.program, this.recordSources = true)
+    : hierarchy = new OpenClassHierarchy(program);
+
+  /** Registers `fn` if not already present and returns the canonical `OpenFunction`. */
+  register(fn: OpenFunction): OpenFunction {
+    if (let (true, existing) = this.byKey.get(fn.key)) {
+      return existing;
+    }
+    this.byKey[fn.key] = fn;
+    this.functions.push(fn);
+    if (fn.node != null && !this.byNodeId.has((fn.node as Node).id)) {
+      this.byNodeId[(fn.node as Node).id] = fn;
+    }
+    return fn;
+  }
+
+  /** Ensures `fn.body` is lowered (reusing `OpenZirCache` when possible) and returns it. */
+  ensureLowered(fn: OpenFunction): OpenBody | null {
+    if (fn.lowered) {
+      return fn.body;
+    }
+    fn.lowered = true;
+    if (fn.isExternal || fn.node == null) {
+      return null;
+    }
+    let node = fn.node as Node;
+    let cache = openCacheOf(fn.model);
+    let cacheKey = this.#cacheKeyFor(fn);
+    let canUseModelCache = cacheKey != '' && isModelLocalOpenKey(fn.model, fn.classType, null);
+    if (canUseModelCache) {
+      let cached = cache.getBody(cacheKey, this.recordSources);
+      if (cached != null) {
+        fn.body = cached;
+        this.bodies[fn.key] = cached;
+        return cached;
+      }
+    }
+
+    let res = this.#lowerOne(fn, node);
+    if (res.body != null) {
+      let body = res.body as OpenBody;
+      fn.body = body;
+      this.bodies[fn.key] = body;
+      if (canUseModelCache) {
+        cache.putBody(cacheKey, body);
+      }
+      return body;
+    }
+    fn.lowerReason = res.reason;
+    return null;
+  }
+
+  #cacheKeyFor(fn: OpenFunction): String {
+    let node = fn.node;
+    if (node == null) { return ''; }
+    let nid = node.id as i32;
+    return match (fn.kind) {
+      case OpenFunctionKind.TopLevel: openFnKey(nid)
+      case OpenFunctionKind.Method:
+        if (fn.classType != null) openMethodKey(nid, fn.classType as ClassType) else ''
+      case OpenFunctionKind.Constructor:
+        if (fn.classType != null) openCtorKey(nid, 0, fn.classType as ClassType) else ''
+      case OpenFunctionKind.Getter:
+        if (node is ModuleAccessorDeclaration) openModuleAccessorKey(nid, false)
+        else if (fn.classType != null) openAccessorKey(nid, fn.isStatic, fn.classType as ClassType)
+        else ''
+      case OpenFunctionKind.Setter:
+        if (node is ModuleAccessorDeclaration) openModuleAccessorKey(nid, true)
+        else if (fn.classType != null) openAccessorKey(nid, fn.isStatic, fn.classType as ClassType)
+        else ''
+      case OpenFunctionKind.Closure: openClosureKey(nid, fn.lexicalClass)
+      case OpenFunctionKind.ClauseOnly: openClauseOnlyKey(nid)
+      case OpenFunctionKind.External: ''
+    };
+  }
+
+  #lowerOne(fn: OpenFunction, node: Node): OpenLowerResult {
+    return match (fn.kind) {
+      case OpenFunctionKind.TopLevel:
+        if (node is FunctionExpression) {
+          lowerFunctionToOpenIrResult(node, fn.name, fn.unitPath, fn.model, this.recordSources)
+        } else {
+          new OpenLowerResult(null, 'expected FunctionExpression')
+        }
+      case OpenFunctionKind.Method:
+        if (node is MethodDefinition && fn.classType != null) {
+          lowerMethodToOpenIrResult(
+            node, fn.classType as ClassType, fn.name, fn.unitPath, fn.model, this.recordSources,
+          )
+        } else {
+          new OpenLowerResult(null, 'expected MethodDefinition')
+        }
+      case OpenFunctionKind.Constructor:
+        if (node is MethodDefinition && fn.classType != null && fn.classDecl != null) {
+          lowerConstructorToOpenIrResult(
+            node, fn.classDecl as ClassDeclaration, fn.classType as ClassType,
+            0, fn.name, fn.unitPath, fn.model, this.recordSources,
+          )
+        } else {
+          new OpenLowerResult(null, 'expected explicit constructor MethodDefinition')
+        }
+      case OpenFunctionKind.Getter:
+        if (node is ModuleAccessorDeclaration) {
+          lowerModuleAccessorToOpenIrResult(node, false, fn.name, fn.unitPath, fn.model, this.recordSources)
+        } else if (fn.classType != null) {
+          lowerAccessorToOpenIrResult(
+            node, fn.classType as ClassType, fn.isStatic, fn.name, fn.unitPath, fn.model, this.recordSources,
+          )
+        } else {
+          new OpenLowerResult(null, 'expected getter declaration')
+        }
+      case OpenFunctionKind.Setter:
+        if (node is ModuleAccessorDeclaration) {
+          lowerModuleAccessorToOpenIrResult(node, true, fn.name, fn.unitPath, fn.model, this.recordSources)
+        } else if (fn.classType != null) {
+          lowerAccessorToOpenIrResult(
+            node, fn.classType as ClassType, fn.isStatic, fn.name, fn.unitPath, fn.model, this.recordSources,
+          )
+        } else {
+          new OpenLowerResult(null, 'expected setter declaration')
+        }
+      case OpenFunctionKind.Closure:
+        if (node is FunctionExpression) {
+          lowerClosureToOpenIrResult(
+            node, fn.lexicalClass, fn.name, fn.unitPath, fn.model, this.recordSources,
+          )
+        } else {
+          new OpenLowerResult(null, 'expected closure FunctionExpression')
+        }
+      case OpenFunctionKind.ClauseOnly:
+        lowerClauseOnlyToOpenIrResult(
+          node, fn.classType, fn.name, fn.unitPath, fn.model, this.recordSources,
+        )
+      case OpenFunctionKind.External:
+        new OpenLowerResult(null, 'external declaration has no body')
+    };
+  }
+
+  /** Collects and lowers all callable declarations in `unit`. */
+  collectUnit(unit: CompilationUnit): void {
+    for (let stmt in unit.ast.body) {
+      this.#collectTopStatement(unit, stmt);
+    }
+  }
+
+  #collectTopStatement(unit: CompilationUnit, stmt: Statement): void {
+    let path = unit.ast.path;
+    if (stmt is FunctionDeclaration) {
+      let fn = this.registerTopFunction(unit, stmt);
+      this.ensureLowered(fn);
+      this.#collectNestedClosures(unit, stmt.func as Node, null);
+      return;
+    }
+    if (stmt is DeclareFunction) {
+      this.registerExternal(unit, stmt);
+      return;
+    }
+    if (stmt is ModuleAccessorDeclaration) {
+      if (stmt.getter != null) {
+        let g = this.registerModuleAccessor(unit, stmt, false);
+        this.ensureLowered(g);
+        this.#collectNestedClosures(unit, stmt.getter as Node, null);
+      }
+      if (stmt.setter != null) {
+        let s = this.registerModuleAccessor(unit, stmt, true);
+        this.ensureLowered(s);
+        this.#collectNestedClosures(unit, (stmt.setter as SetterInfo).body as Node, null);
+      }
+      return;
+    }
+    if (stmt is VariableDeclaration) {
+      if (stmt.init is FunctionExpression && stmt.pattern is IdentifierPattern) {
+        let fexpr = stmt.init as FunctionExpression;
+        let name = (stmt.pattern as IdentifierPattern).name;
+        let key = `${path}::${openFnKey(fexpr.id as i32)}`;
+        let fn = this.register(new OpenFunction(
+          key, name, OpenFunctionKind.TopLevel, path, unit.model, fexpr as Node,
+          null, null, null, false, false, hasDecorator(stmt.decorators, 'transparent'),
+        ));
+        this.ensureLowered(fn);
+        this.#collectNestedClosures(unit, fexpr as Node, null);
+      } else {
+        this.#collectNestedClosures(unit, stmt.init as Node, null);
+      }
+      return;
+    }
+    if (stmt is ClassDeclaration) {
+      let rawT = unit.model.getNodeType(stmt as Node);
+      if (!(rawT is ClassType)) { return; }
+      let ct = rawT.canonical();
+      for (let member in stmt.body) {
+        if (member is MethodDefinition) {
+          if (member.isDeclare) { continue; }
+          if (member.isConstructor) {
+            let ctor = this.registerConstructor(unit, stmt, ct, member);
+            this.ensureLowered(ctor);
+            this.#collectNestedClosures(unit, member as Node, ct);
+          } else if (member.isAbstract || member.body == null) {
+            if (member.contracts != null && member.contracts.length > 0) {
+              let co = this.registerClauseOnly(unit, member as Node, ct, null, memberKeyOf(unit.model, member.name));
+              this.ensureLowered(co);
+            }
+          } else {
+            let m = this.registerMethod(unit, ct, member);
+            this.ensureLowered(m);
+            this.#collectNestedClosures(unit, member as Node, ct);
+          }
+        } else if (member is AccessorDeclaration) {
+          if (member.getter != null) {
+            let g = this.registerAccessor(unit, ct, member, false);
+            this.ensureLowered(g);
+            this.#collectNestedClosures(unit, member.getter as Node, ct);
+          }
+          if (member.setter != null) {
+            let s = this.registerAccessor(unit, ct, member, true);
+            this.ensureLowered(s);
+            this.#collectNestedClosures(unit, member.setter as Node, ct);
+          }
+        } else if (member is FieldDefinition) {
+          if (member.value != null) {
+            this.#collectNestedClosures(unit, member.value as Node, ct);
+          }
+        }
+      }
+      return;
+    }
+    if (stmt is InterfaceDeclaration) {
+      let rawT = unit.model.getNodeType(stmt as Node);
+      if (!(rawT is InterfaceType)) { return; }
+      let it = canonicalInterface(rawT);
+      for (let member in stmt.body) {
+        if (member is MethodSignature && member.contracts != null && member.contracts.length > 0) {
+          let co = this.registerClauseOnly(unit, member as Node, null, it, memberKeyOf(unit.model, member.name));
+          this.ensureLowered(co);
+        }
+      }
+    }
+  }
+
+  #collectNestedClosures(unit: CompilationUnit, root: Node, lexicalClass: ClassType | null): void {
+    walk(
+      root,
+      (node) => {
+        if (node === root) { return true; }
+        if (node is FunctionExpression) {
+          let cl = this.registerClosure(unit, node, lexicalClass);
+          this.ensureLowered(cl);
+        }
+        return true;
+      },
+      (_) => {},
+    );
+  }
+
+  registerTopFunction(unit: CompilationUnit, decl: FunctionDeclaration): OpenFunction {
+    let fexpr = decl.func;
+    let key = `${unit.ast.path}::${openFnKey(fexpr.id as i32)}`;
+    return this.register(new OpenFunction(
+      key,
+      decl.name.name,
+      OpenFunctionKind.TopLevel,
+      unit.ast.path,
+      unit.model,
+      fexpr as Node,
+      null,
+      null,
+      null,
+      false,
+      decl.isReadonly,
+      hasDecorator(decl.decorators, 'transparent'),
+    ));
+  }
+
+  registerExternal(unit: CompilationUnit, decl: DeclareFunction): OpenFunction {
+    let key = `${unit.ast.path}::ext:${i32ToString(decl.id as i32)}`;
+    return this.register(new OpenFunction(
+      key,
+      decl.name.name,
+      OpenFunctionKind.External,
+      unit.ast.path,
+      unit.model,
+      decl as Node,
+      null,
+      null,
+      null,
+      false,
+      false,
+      false,
+      true,
+      decl.externalModule,
+      decl.externalName,
+    ));
+  }
+
+  registerMethod(unit: CompilationUnit, ct: ClassType, md: MethodDefinition): OpenFunction {
+    let canon = ct.canonical();
+    let mKey = memberKeyOf(unit.model, md.name);
+    let key = `${unit.ast.path}::${openMethodKey(md.id as i32, canon)}`;
+    return this.register(new OpenFunction(
+      key,
+      `${canon.name}.${mKey}`,
+      OpenFunctionKind.Method,
+      unit.ast.path,
+      unit.model,
+      md as Node,
+      canon,
+      null,
+      mKey,
+      md.isStatic,
+      md.isReadonly,
+      hasDecorator(md.decorators, 'transparent'),
+    ));
+  }
+
+  registerConstructor(
+    unit: CompilationUnit,
+    classDecl: ClassDeclaration,
+    ct: ClassType,
+    md: MethodDefinition,
+  ): OpenFunction {
+    let canon = ct.canonical();
+    let rawName = if (md.name is Identifier) (md.name as Identifier).name else '';
+    let ctorKey = if (rawName == '' || rawName == 'new' || rawName == '<constructor>') {
+      '<constructor>'
+    } else if (rawName.startsWith('<constructor>.')) {
+      rawName
+    } else {
+      `<constructor>.${rawName}`
+    };
+    let key = `${unit.ast.path}::${openCtorKey(md.id as i32, 0, canon)}`;
+    return this.register(new OpenFunction(
+      key,
+      `${canon.name}.${ctorKey}`,
+      OpenFunctionKind.Constructor,
+      unit.ast.path,
+      unit.model,
+      md as Node,
+      canon,
+      null,
+      ctorKey,
+      false,
+      md.isReadonly,
+      hasDecorator(md.decorators, 'transparent'),
+      false,
+      null,
+      null,
+      classDecl,
+    ));
+  }
+
+  registerAccessor(
+    unit: CompilationUnit,
+    ct: ClassType,
+    acc: AccessorDeclaration,
+    isSetter: boolean,
+  ): OpenFunction {
+    let canon = ct.canonical();
+    let aKey = memberKeyOf(unit.model, acc.name);
+    let targetNode = if (isSetter && acc.setter != null) acc.setter as Node else acc as Node;
+    let key = `${unit.ast.path}::${openAccessorKey(targetNode.id as i32, acc.isStatic, canon)}`;
+    let memberKey = if (isSetter) `set#${aKey}` else `get#${aKey}`;
+    return this.register(new OpenFunction(
+      key,
+      `${canon.name}.${memberKey}`,
+      if (isSetter) OpenFunctionKind.Setter else OpenFunctionKind.Getter,
+      unit.ast.path,
+      unit.model,
+      targetNode,
+      canon,
+      null,
+      memberKey,
+      acc.isStatic,
+      !isSetter && !acc.isMutating,
+      hasDecorator(acc.decorators, 'transparent'),
+    ));
+  }
+
+  registerModuleAccessor(
+    unit: CompilationUnit,
+    acc: ModuleAccessorDeclaration,
+    isSetter: boolean,
+  ): OpenFunction {
+    let key = `${unit.ast.path}::${openModuleAccessorKey(acc.id as i32, isSetter)}`;
+    let memberKey = if (isSetter) `set#${acc.name.name}` else `get#${acc.name.name}`;
+    return this.register(new OpenFunction(
+      key,
+      memberKey,
+      if (isSetter) OpenFunctionKind.Setter else OpenFunctionKind.Getter,
+      unit.ast.path,
+      unit.model,
+      acc as Node,
+      null,
+      null,
+      memberKey,
+      false,
+      !isSetter && !acc.isMutating,
+      hasDecorator(acc.decorators, 'transparent'),
+    ));
+  }
+
+  registerClosure(
+    unit: CompilationUnit,
+    expr: FunctionExpression,
+    lexicalClass: ClassType | null,
+  ): OpenFunction {
+    let canonLex = lexicalClass?.canonical() ?? null;
+    let key = `${unit.ast.path}::${openClosureKey(expr.id as i32, canonLex)}`;
+    return this.register(new OpenFunction(
+      key,
+      `<closure#${i32ToString(expr.id as i32)}>`,
+      OpenFunctionKind.Closure,
+      unit.ast.path,
+      unit.model,
+      expr as Node,
+      null,
+      null,
+      null,
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      null,
+      canonLex,
+    ));
+  }
+
+  registerClauseOnly(
+    unit: CompilationUnit,
+    node: Node,
+    ct: ClassType | null,
+    it: InterfaceType | null,
+    memberKey: String,
+  ): OpenFunction {
+    let key = `${unit.ast.path}::${openClauseOnlyKey(node.id as i32)}`;
+    let ownerName = ct?.name ?? it?.name ?? '';
+    let isRo = if (node is MethodSignature) node.isReadonly
+      else if (node is MethodDefinition) node.isReadonly
+      else false;
+    return this.register(new OpenFunction(
+      key,
+      if (ownerName != '') `${ownerName}.${memberKey}` else memberKey,
+      OpenFunctionKind.ClauseOnly,
+      unit.ast.path,
+      unit.model,
+      node,
+      ct?.canonical() ?? null,
+      if (it != null) canonicalInterface(it) else null,
+      memberKey,
+      false,
+      isRo,
+    ));
+  }
+
+  /** Resolves an `OpenRefFunc` to its canonical `OpenFunction` (lazily lowering if enabled). */
+  resolveFuncRef(ref: OpenRefFunc): OpenFunction | null {
+    return this.resolveTopLevel(ref.unitPath, ref.symbolId, ref.name, ref.chosenOverload);
+  }
+
+  /** Resolves a top-level function/external/variable-initialized function by unit and symbol. */
+  resolveTopLevel(
+    unitPath: String,
+    symbolId: SymbolId,
+    name: String,
+    chosenOverload: FunctionType | null = null,
+  ): OpenFunction | null {
+    let unit = this.program.unitFor(unitPath);
+    if (unit == null) {
+      return null;
+    }
+    var decl: Node | null = chosenOverload?.info?.declaration ?? null;
+    if (decl == null) {
+      if (let (true, found) = unit.model.globalDeclarations.get(symbolId)) {
+        decl = found;
+      }
+    }
+    // Fall back to scanning top-level statements by name if symbol points to an
+    // overload group or re-exported function.
+    if (decl == null) {
+      for (let stmt in unit.ast.body) {
+        if (stmt is FunctionDeclaration && stmt.name.name == name) {
+          decl = stmt as Node;
+          break;
+        }
+        if (stmt is DeclareFunction && stmt.name.name == name) {
+          decl = stmt as Node;
+          break;
+        }
+      }
+    }
+    if (decl == null) {
+      return null;
+    }
+    if (decl is FunctionDeclaration) {
+      let fn = this.registerTopFunction(unit, decl);
+      if (this.lazyLoad) { this.ensureLowered(fn); }
+      return fn;
+    }
+    if (decl is FunctionExpression) {
+      // Overload declaration points directly to the `FunctionExpression`.
+      for (let stmt in unit.ast.body) {
+        if (stmt is FunctionDeclaration && stmt.func === decl) {
+          let fn = this.registerTopFunction(unit, stmt);
+          if (this.lazyLoad) { this.ensureLowered(fn); }
+          return fn;
+        }
+      }
+      let key = `${unit.ast.path}::${openFnKey(decl.id as i32)}`;
+      let fn = this.register(new OpenFunction(
+        key, name, OpenFunctionKind.TopLevel, unit.ast.path, unit.model, decl as Node,
+      ));
+      if (this.lazyLoad) { this.ensureLowered(fn); }
+      return fn;
+    }
+    if (decl is DeclareFunction) {
+      return this.registerExternal(unit, decl);
+    }
+    if (decl is VariableDeclaration && decl.init is FunctionExpression) {
+      let fexpr = decl.init as FunctionExpression;
+      let key = `${unit.ast.path}::${openFnKey(fexpr.id as i32)}`;
+      let fn = this.register(new OpenFunction(
+        key, name, OpenFunctionKind.TopLevel, unit.ast.path, unit.model, fexpr as Node,
+        null, null, null, false, false, hasDecorator(decl.decorators, 'transparent'),
+      ));
+      if (this.lazyLoad) { this.ensureLowered(fn); }
+      return fn;
+    }
+    return null;
+  }
+
+  /** Resolves a class method call (`OpenRefMethod`) to the statically declared target. */
+  resolveMethodRef(ref: OpenRefMethod): OpenFunction | null {
+    let ct = ref.classType;
+    if (ct == null) { return null; }
+    return this.resolveClassMethod(ct, ref.key, false, ref.slotName);
+  }
+
+  /** Resolves a static class method (`OpenRefStaticMethod`). */
+  resolveStaticMethodRef(ref: OpenRefStaticMethod): OpenFunction | null {
+    return this.resolveClassMethod(ref.classType, ref.key, true, ref.slotName);
+  }
+
+  /** Resolves a `super.m(...)` call (`OpenRefSuperMethod`). */
+  resolveSuperMethodRef(ref: OpenRefSuperMethod): OpenFunction | null {
+    return this.resolveClassMethod(ref.superClass, ref.key, false, ref.slotName);
+  }
+
+  /** Resolves a class method on `ct` (walking superclasses) and lazily lowers it. */
+  resolveClassMethod(
+    ct: ClassType,
+    key: String,
+    isStatic: boolean,
+    slotName: String = '',
+  ): OpenFunction | null {
+    let found = this.hierarchy.lookupMember(ct, key, isStatic, slotName);
+    if (found == null) {
+      return null;
+    }
+    let node = found.node;
+    if (node is MethodDefinition) {
+      if (node.isDeclare) { return null; }
+      if (node.isAbstract || node.body == null) {
+        let co = this.registerClauseOnly(found.unit, node as Node, found.ownerClass, null, key);
+        if (this.lazyLoad) { this.ensureLowered(co); }
+        return co;
+      }
+      let fn = this.registerMethod(found.unit, found.ownerClass, node);
+      if (this.lazyLoad) { this.ensureLowered(fn); }
+      return fn;
+    }
+    return null;
+  }
+
+  /** Resolves all known concrete overrides of `(ct, key)` across subclasses in `program`. */
+  resolveMethodOverrides(
+    ct: ClassType,
+    key: String,
+    slotName: String = '',
+  ): GrowableArray<OpenFunction> {
+    let out = new Array<OpenFunction>();
+    let seen = new HashSet<String>();
+    let addTarget = (targetCt: ClassType) => {
+      let fn = this.resolveClassMethod(targetCt, key, false, slotName);
+      if (fn != null && fn.kind == OpenFunctionKind.Method && !seen.has(fn.key)) {
+        seen.add(fn.key);
+        out.push(fn);
+      }
+    };
+    addTarget(ct);
+    for (let sub in this.hierarchy.allSubclasses(ct)) {
+      addTarget(sub);
+    }
+    return out;
+  }
+
+  /** Resolves an accessor getter/setter on `ct` (walking superclasses), or null if a plain field. */
+  resolveClassAccessor(
+    ct: ClassType,
+    key: String,
+    isStatic: boolean,
+    isSetter: boolean,
+  ): OpenFunction | null {
+    let found = this.hierarchy.lookupMember(ct, key, isStatic);
+    if (found == null) {
+      return null;
+    }
+    let node = found.node;
+    if (node is AccessorDeclaration) {
+      if (isSetter && node.setter == null) { return null; }
+      if (!isSetter && node.getter == null) { return null; }
+      let fn = this.registerAccessor(found.unit, found.ownerClass, node, isSetter);
+      if (this.lazyLoad) { this.ensureLowered(fn); }
+      return fn;
+    }
+    return null;
+  }
+
+  /** Resolves a `new C(...)` / `new C.named(...)` constructor when explicitly declared. */
+  resolveNewRef(ref: OpenRefNew): OpenFunction | null {
+    return this.resolveConstructor(ref.classType, ref.ctorName);
+  }
+
+  resolveConstructor(ct: ClassType, ctorName: String): OpenFunction | null {
+    let found = this.hierarchy.lookupConstructor(ct, ctorName);
+    if (found == null || !(found.node is MethodDefinition)) {
+      return null;
+    }
+    let md = found.node as MethodDefinition;
+    if (md.isDeclare || md.isAbstract) {
+      return null;
+    }
+    let fn = this.registerConstructor(found.unit, found.ownerDecl, found.ownerClass, md);
+    if (this.lazyLoad) { this.ensureLowered(fn); }
+    return fn;
+  }
+
+  /** Resolves a module-level accessor getter/setter by `(unitPath, symbolId)`. */
+  resolveModuleAccessor(
+    unitPath: String,
+    symbolId: SymbolId,
+    isSetter: boolean,
+  ): OpenFunction | null {
+    let unit = this.program.unitFor(unitPath);
+    if (unit == null) { return null; }
+    if (let (true, decl) = unit.model.globalDeclarations.get(symbolId)) {
+      if (decl is ModuleAccessorDeclaration) {
+        if (isSetter && decl.setter == null) { return null; }
+        if (!isSetter && decl.getter == null) { return null; }
+        let fn = this.registerModuleAccessor(unit, decl, isSetter);
+        if (this.lazyLoad) { this.ensureLowered(fn); }
+        return fn;
+      }
+    }
+    return null;
+  }
+
+  /** Resolves all known concrete implementations of an interface method/accessor in `program`. */
+  resolveInterfaceTargets(ref: OpenRefInterfaceMethod): GrowableArray<OpenFunction> {
+    let out = new Array<OpenFunction>();
+    let seen = new HashSet<String>();
+    let isGetter = ref.key.startsWith('get#');
+    let isSetter = ref.key.startsWith('set#');
+    let propKey = if (isGetter || isSetter) ref.key.sliceBytes(4, ref.key.length) else ref.key;
+    for (let ct in this.hierarchy.allImplementors(ref.interfaceType)) {
+      let fn = if (isGetter || isSetter) {
+        this.resolveClassAccessor(ct, propKey, false, isSetter)
+      } else {
+        this.resolveClassMethod(ct, ref.key, false)
+      };
+      if (fn != null && !seen.has(fn.key)) {
+        seen.add(fn.key);
+        out.push(fn);
+      }
+    }
+    return out;
+  }
+
+  /** Resolves a nested closure (`OpenRefClosureNew`) in `callerUnitPath`. */
+  resolveClosureRef(
+    callerUnitPath: String,
+    ref: OpenRefClosureNew,
+    lexicalClass: ClassType | null,
+  ): OpenFunction | null {
+    let unit = this.program.unitFor(callerUnitPath);
+    if (unit == null) { return null; }
+    let fn = this.registerClosure(unit, ref.closureNode, lexicalClass);
+    if (this.lazyLoad) { this.ensureLowered(fn); }
+    return fn;
+  }
+}
+
+/**
+ * Collects every callable declaration in `targetPaths` directly (for `check --verify`
+ * and purity checking), leaving `lazyLoad = true` so referenced dependency callees
+ * are lowered on demand via `OpenZirCache`.
+ */
+export function collectOpenProgramUnits(
+  program: Program,
+  targetPaths: GrowableArray<String>,
+  recordSources: boolean = true,
+): OpenProgram {
+  let openProg = new OpenProgram(program, recordSources);
+  for (let path in targetPaths) {
+    let unit = program.unitFor(path);
+    if (unit != null) {
+      openProg.collectUnit(unit);
+    }
+  }
+  return openProg;
+}
+
+/**
+ * Collects the `OpenFunction`s reachable from `program.entryPoint` using
+ * `summarizeOpenBody` (`open-summary.zena`), without constructing a `WasmModule`
+ * (for `build --verify`).
+ */
+export function collectReachableOpenProgram(
+  program: Program,
+  recordSources: boolean = true,
+  includeDebugClauses: boolean = false,
+): OpenProgram {
+  let openProg = new OpenProgram(program, recordSources);
+  let entry = program.entryPoint;
+  if (entry == null) {
+    return openProg;
+  }
+
+  let visitedKeys = new HashSet<String>();
+  let worklist = new Array<OpenFunction>();
+  let enqueue = (fn: OpenFunction | null) => {
+    if (fn == null || visitedKeys.has(fn.key)) { return; }
+    visitedKeys.add(fn.key);
+    worklist.push(fn);
+  };
+
+  // Seed from entry module's exported functions/classes/accessors and `main`.
+  let exports = new HashMap<String, Symbol>();
+  collectUnitValueExports(program, entry, exports);
+  for (let {key as exportName, value as sym} in exports) {
+    let target = sym.resolveTarget();
+    enqueue(openProg.resolveTopLevel(target.modulePath, target.id, exportName));
+    enqueue(openProg.resolveModuleAccessor(target.modulePath, target.id, false));
+    enqueue(openProg.resolveModuleAccessor(target.modulePath, target.id, true));
+  }
+  // Also seed every exported declaration and `main` directly in `entry`.
+  for (let stmt in entry.ast.body) {
+    if (stmt is FunctionDeclaration && (stmt.exported || stmt.name.name == 'main')) {
+      enqueue(openProg.registerTopFunction(entry, stmt));
+    } else if (stmt is ModuleAccessorDeclaration && stmt.exported) {
+      if (stmt.getter != null) { enqueue(openProg.registerModuleAccessor(entry, stmt, false)); }
+      if (stmt.setter != null) { enqueue(openProg.registerModuleAccessor(entry, stmt, true)); }
+    } else if (stmt is VariableDeclaration && (stmt.exported ||
+        (stmt.pattern is IdentifierPattern && (stmt.pattern as IdentifierPattern).name == 'main'))) {
+      if (stmt.init is FunctionExpression && stmt.pattern is IdentifierPattern) {
+        let fexpr = stmt.init as FunctionExpression;
+        let name = (stmt.pattern as IdentifierPattern).name;
+        let key = `${entry.ast.path}::${openFnKey(fexpr.id as i32)}`;
+        enqueue(openProg.register(new OpenFunction(
+          key, name, OpenFunctionKind.TopLevel, entry.ast.path, entry.model, fexpr as Node,
+        )));
+      }
+    } else if (stmt is ClassDeclaration && stmt.exported) {
+      let rawT = entry.model.getNodeType(stmt as Node);
+      if (rawT is ClassType) {
+        let ct = rawT.canonical();
+        for (let member in stmt.body) {
+          if (member is MethodDefinition && !member.isDeclare && !member.isAbstract && member.body != null) {
+            if (member.isConstructor) {
+              enqueue(openProg.registerConstructor(entry, stmt, ct, member));
+            } else {
+              enqueue(openProg.registerMethod(entry, ct, member));
+            }
+          } else if (member is AccessorDeclaration) {
+            if (member.getter != null) { enqueue(openProg.registerAccessor(entry, ct, member, false)); }
+            if (member.setter != null) { enqueue(openProg.registerAccessor(entry, ct, member, true)); }
+          }
+        }
+      }
+    }
+  }
+
+  // BFS over `OpenBodySummary` dependencies.
+  var wi = 0;
+  while (wi < worklist.length) {
+    let fn = worklist[wi];
+    wi += 1;
+    let body = openProg.ensureLowered(fn);
+    if (body == null) { continue; }
+    let summary = getOrComputeSummary(fn, body, includeDebugClauses);
+    for (let fd in summary.calledFunctions) {
+      enqueue(openProg.resolveTopLevel(fd.unitPath, fd.symbolId, fd.name, fd.chosenOverload));
+    }
+    for (let gd in summary.accessedGlobals) {
+      enqueue(openProg.resolveModuleAccessor(gd.unitPath, gd.symbolId, gd.isWritten));
+    }
+    for (let md in summary.memberAccesses) {
+      let ct = md.classType;
+      if (ct == null) { continue; }
+      if (md.isStatic) {
+        if (md.isMethod) {
+          enqueue(openProg.resolveClassMethod(ct, md.key, true, md.slotName));
+        } else {
+          enqueue(openProg.resolveClassAccessor(ct, md.key, true, md.isWrite));
+        }
+      } else if (md.isMethod) {
+        for (let target in openProg.resolveMethodOverrides(ct, md.key, md.slotName)) {
+          enqueue(target);
+        }
+      } else {
+        enqueue(openProg.resolveClassAccessor(ct, md.key, false, md.isWrite));
+        for (let sub in openProg.hierarchy.allSubclasses(ct)) {
+          enqueue(openProg.resolveClassAccessor(sub, md.key, false, md.isWrite));
+        }
+      }
+    }
+    for (let cd in summary.ctorCalls) {
+      enqueue(openProg.resolveConstructor(cd.classType, cd.ctorName));
+      // Follow superclass constructors too.
+      var sup = cd.classType.superType;
+      while (sup != null) {
+        enqueue(openProg.resolveConstructor(sup, '<constructor>'));
+        sup = sup.superType;
+      }
+    }
+    for (let ic in summary.ifaceCalls) {
+      let ref = new OpenRefInterfaceMethod(ic.interfaceType, ic.key, ic.typeArgs, ic.chosenOverload);
+      for (let target in openProg.resolveInterfaceTargets(ref)) {
+        enqueue(target);
+      }
+    }
+    for (let clNode in summary.closures) {
+      let cl = openProg.registerClosure(
+        openProg.program.unitFor(fn.unitPath) as CompilationUnit,
+        clNode,
+        fn.classType ?? fn.lexicalClass,
+      );
+      enqueue(cl);
+    }
+  }
+  return openProg;
+}
+
+function getOrComputeSummary(
+  fn: OpenFunction,
+  body: OpenBody,
+  includeDebugClauses: boolean,
+): OpenBodySummary {
+  let cache = openCacheOf(fn.model);
+  let sumKey = openSummaryKey(fn.key, true, includeDebugClauses);
+  let cached = cache.getSummary(sumKey);
+  if (cached != null) {
+    return cached;
+  }
+  let computed = summarizeOpenBody(body, true, includeDebugClauses);
+  cache.putSummary(sumKey, computed);
+  return computed;
+}
+
+/** Collects value exports of `unit` (including `export * from` and `export { ... } from`). */
+export function collectUnitValueExports(
+  program: Program,
+  unit: CompilationUnit,
+  out: HashMap<String, Symbol>,
+  visited: HashSet<String> | null = null,
+): void {
+  let seen = visited ?? new HashSet<String>();
+  if (seen.has(unit.ast.path)) { return; }
+  seen.add(unit.ast.path);
+  for (let stmt in unit.ast.body) {
+    if (stmt is FunctionDeclaration && stmt.exported) {
+      let sym = unit.model.resolveDeclaration(stmt.name as Node);
+      if (sym != null && !out.has(stmt.name.name)) {
+        out[stmt.name.name] = sym;
+      }
+    } else if (stmt is VariableDeclaration && stmt.exported) {
+      if (stmt.pattern is IdentifierPattern) {
+        let pat = stmt.pattern as IdentifierPattern;
+        let sym = unit.model.resolveDeclaration(pat as Node);
+        if (sym != null && !out.has(pat.name)) {
+          out[pat.name] = sym;
+        }
+      }
+    } else if (stmt is ModuleAccessorDeclaration && stmt.exported) {
+      let sym = unit.model.resolveDeclaration(stmt as Node);
+      if (sym != null && !out.has(stmt.name.name)) {
+        out[stmt.name.name] = sym;
+      }
+    } else if (stmt is ClassDeclaration && stmt.exported) {
+      let sym = unit.model.resolveDeclaration(stmt.name as Node);
+      if (sym != null && !out.has(stmt.name.name)) {
+        out[stmt.name.name] = sym;
+      }
+    } else if (stmt is DeclareFunction && stmt.exported) {
+      let sym = unit.model.resolveDeclaration(stmt.name as Node);
+      if (sym != null && !out.has(stmt.name.name)) {
+        out[stmt.name.name] = sym;
+      }
+    } else if (stmt is ExportAllDeclaration) {
+      let target = resolveModuleUnit(program, unit, stmt.moduleSpecifier.value);
+      if (target != null) {
+        collectUnitValueExports(program, target, out, seen);
+      }
+    } else if (stmt is ExportFromDeclaration) {
+      let target = resolveModuleUnit(program, unit, stmt.moduleSpecifier.value);
+      if (target != null) {
+        let sub = new HashMap<String, Symbol>();
+        collectUnitValueExports(program, target, sub, seen);
+        for (let spec in stmt.specifiers) {
+          if (let (true, sym) = sub.get(spec.imported.name)) {
+            if (!out.has(spec.local.name)) {
+              out[spec.local.name] = sym;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+function resolveModuleUnit(
+  program: Program,
+  fromUnit: CompilationUnit,
+  specifier: String,
+): CompilationUnit | null {
+  var canonicalPath = specifier;
+  if (specifier.startsWith('./') || specifier.startsWith('../')) {
+    let dir = dirName(fromUnit.ast.path);
+    canonicalPath = normalizePath(`${dir}/${specifier}`);
+  }
+  return program.unitFor(canonicalPath);
+}
+
+function canonicalInterface(it: InterfaceType): InterfaceType {
+  return it.genericSource ?? it;
+}
+
+function hasDecorator(decorators: GrowableArray<Decorator> | null, name: String): boolean {
+  if (decorators == null) { return false; }
+  for (let dec in decorators) {
+    if (dec.name == name) { return true; }
+  }
+  return false;
+}
+
+/** Parses an overload suffix like `foo$2` -> `2`, or returns `-1` if no numeric suffix. */
+function parseOverloadSuffix(slotName: String): i32 {
+  if (slotName.length == 0) { return -1; }
+  var dollar = -1;
+  for (var i = slotName.length - 1; i >= 0; i -= 1) {
+    if (slotName.getByteAt(i) == 36) { // '$'
+      dollar = i;
+      break;
+    }
+  }
+  if (dollar < 0 || dollar + 1 >= slotName.length) {
+    return -1;
+  }
+  var n = 0;
+  for (var i = dollar + 1; i < slotName.length; i += 1) {
+    let ch = slotName.getByteAt(i);
+    if (ch < 48 || ch > 57) { return -1; }
+    n = n * 10 + (ch - 48);
+  }
+  return n;
+}
