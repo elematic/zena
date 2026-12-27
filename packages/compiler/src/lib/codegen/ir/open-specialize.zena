@@ -361,8 +361,11 @@ export function specializeOpenBody(
         false
       };
       if (isInactive) {
-        if (rec.entryBlock >= 0 && rec.entryPos == 0) {
-          skipBlock[rec.entryBlock] = rec.passes;
+        if (rec.entryBlock > 0 && rec.entryPos == 0) {
+          let entryParams = openBody.blocks[rec.entryBlock].params;
+          if (entryParams.length == 0 || openBody.blocks[rec.passes].params.length == 0) {
+            skipBlock[rec.entryBlock] = rec.passes;
+          }
         }
         let succs = openBody.successors(rec.check);
         if (succs.length >= 2) {
@@ -372,23 +375,48 @@ export function specializeOpenBody(
     }
   }
 
+  // If any skipped block carried SSA block parameters, map its resolved target
+  // to inherit those parameter ids (when unique and target has none of its own).
+  let inheritedParams = collectSkippedParams(openBody, skipBlock);
+
   // Compute reachable blocks in RPO order from entry block 0, bypassing skipped clauses.
   // Clause-only stubs have an unreachable return block carrying `ensures` checks.
   let hasExceptionMachinery = wasm.exceptionTag != null && wasm.exceptionPayload != null;
   let rpo = computeRpo(openBody, skipBlock, wasm.cancellationTag != null, hasExceptionMachinery, wasm, func, func.isClauseOnly);
-  let fusedBlocks = computeFusedBlocks(openBody, rpo, skipBlock, wasm.cancellationTag != null, hasExceptionMachinery, wasm, func);
+  let fusedBlocks = computeFusedBlocks(openBody, rpo, skipBlock, inheritedParams, wasm.cancellationTag != null, hasExceptionMachinery, wasm, func);
   let blockMap = new HashMap<i32, i32>();
   let valMap = new HashMap<i32, i32>();
   let multiValMap = new HashMap<i32, GrowableArray<i32>>();
   let castedCtxMap = new HashMap<i32, i32>();
   let explodedTuples = new HashMap<i32, GrowableArray<i32>>();
 
+  var openHasTryBr = false;
+  for (let obi in rpo) {
+    let ob = openBody.blocks[obi];
+    if (ob.insts.length > 0) {
+      let term = ob.insts[ob.insts.length - 1];
+      if (openBody.op(term) == IrOp.try_br &&
+          !shouldSkipOpenTryHandler(openBody, term, wasm.cancellationTag != null, hasExceptionMachinery, wasm, func)) {
+        openHasTryBr = true;
+        break;
+      }
+    }
+  }
+
+  let canExplodeBlockParams = presplit == null && !openHasTryBr && wasm.openWorld == null;
+  let blockExplodedOpenIds = new HashMap<i32, GrowableArray<i32>>();
+  let blockExplodedRecords = new HashMap<i32, RecordDispatchInfo>();
+  let blockExplodedTuples = new HashMap<i32, WasmStruct>();
+  let blockExplodedFields = new HashMap<i32, GrowableArray<i32>>();
+
   // Pre-allocate concrete blocks and their parameters.
   // For entry block 0, use `func.signature.params` so overriding methods accept
   // their vtable's base receiver type and cast to `this`'s concrete subclass in
   // the entry prologue. Exploded cores receive their exploded record/tuple
   // parameters as individual field params and pack them as held records in the
-  // entry prologue (dead unless the record escapes).
+  // entry prologue (dead unless the record escapes). Non-entry block parameters
+  // holding small records/tuples are likewise exploded into per-field params so
+  // loop-carried and branch-merged record/tuple values stay unallocated.
   let explosion = func.explosion;
   let isExplodedCore = explosion != null && explosion.core === func;
   let explodedParams = if (isExplodedCore) (explosion as ExplosionSpec).params else null;
@@ -405,14 +433,15 @@ export function specializeOpenBody(
     let cbi = b.newBlock();
     blockMap[obi] = cbi;
     let ob = openBody.blocks[obi];
+    let effectiveParams = inheritedParams.get(obi) ?? ob.params;
     let expLeading = if (obi == 0 && explodedParams != null) {
-      ob.params.length - explodedParams.length
+      effectiveParams.length - explodedParams.length
     } else {
       0
     };
     var sigIdx = 0;
-    for (var opIdx = 0; opIdx < ob.params.length; opIdx += 1) {
-      let opId = ob.params[opIdx];
+    for (var opIdx = 0; opIdx < effectiveParams.length; opIdx += 1) {
+      let opId = effectiveParams[opIdx];
       let tid = openBody.typeId[opId];
       if (obi == 0 && explodedParams != null && opIdx >= expLeading &&
           opIdx - expLeading < explodedParams.length) {
@@ -451,6 +480,45 @@ export function specializeOpenBody(
       }
       let vt = mappedTypes[tid];
       if (vt != null) {
+        if (obi != 0 && canExplodeBlockParams) {
+          let ot = openBody.typeTable[tid];
+          if (ot is OpenSemantic) {
+            let subT = unwrapAliasesOnly(subType(wasm, func, ot.type));
+            if (subT is RecordType && !subT.isExistential && !holdsOwner(subT)) {
+              let d = cx.recordDispatchOf(subT);
+              if (d.fields.length > 0 && d.fields.length <= 8) {
+                let fieldParams = new Array<i32>(d.fields.length);
+                for (let f in d.fields) {
+                  fieldParams.push(b.blockParam(cbi, f.type));
+                }
+                if (let (true, list) = blockExplodedOpenIds.get(obi)) {
+                  list.push(opId);
+                } else {
+                  blockExplodedOpenIds[obi] = growable<i32>([opId]);
+                }
+                blockExplodedRecords[opId] = d;
+                blockExplodedFields[opId] = fieldParams;
+                continue;
+              }
+            } else if (subT is TupleType && !holdsOwner(subT)) {
+              let st = asWasmStruct(vt);
+              if (st != null && st.fields.length > 0 && st.fields.length <= 8) {
+                let fieldParams = new Array<i32>(st.fields.length);
+                for (let f in st.fields) {
+                  fieldParams.push(b.blockParam(cbi, f.type));
+                }
+                if (let (true, list) = blockExplodedOpenIds.get(obi)) {
+                  list.push(opId);
+                } else {
+                  blockExplodedOpenIds[obi] = growable<i32>([opId]);
+                }
+                blockExplodedTuples[opId] = st;
+                blockExplodedFields[opId] = fieldParams;
+                continue;
+              }
+            }
+          }
+        }
         let paramVt = if (obi == 0 && sigIdx < func.signature.params.length) {
           func.signature.params[sigIdx]
         } else {
@@ -481,18 +549,6 @@ export function specializeOpenBody(
   }
 
   // Pre-allocate concrete mutable variable slots.
-  var openHasTryBr = false;
-  for (let obi in rpo) {
-    let ob = openBody.blocks[obi];
-    if (ob.insts.length > 0) {
-      let term = ob.insts[ob.insts.length - 1];
-      if (openBody.op(term) == IrOp.try_br &&
-          !shouldSkipOpenTryHandler(openBody, term, wasm.cancellationTag != null, hasExceptionMachinery, wasm, func)) {
-        openHasTryBr = true;
-        break;
-      }
-    }
-  }
   let varMap = new HashMap<i32, i32>();
   let varMultiMap = new HashMap<i32, GrowableArray<i32>>();
   let explodedVarRecords = new HashMap<i32, RecordDispatchInfo>();
@@ -582,6 +638,24 @@ export function specializeOpenBody(
         valMap[entryExplodedOpenIds[ei]] = rec;
       }
     }
+    if (let (true, openIds) = blockExplodedOpenIds.get(obi)) {
+      b.sourceNode = null;
+      for (let opId in openIds) {
+        let fVals = blockExplodedFields[opId];
+        if (let (true, d) = blockExplodedRecords.get(opId)) {
+          valMap[opId] = cx.heldRecord(d, fVals);
+        } else if (let (true, st) = blockExplodedTuples.get(opId)) {
+          let tupInst = b.emit(
+            IrOp.struct_new,
+            new ValTypeRef(st) as ValType,
+            b.pushArgList(fVals),
+            b.addRef(new IrRefType(st)),
+          );
+          explodedTuples[tupInst] = fVals;
+          valMap[opId] = tupInst;
+        }
+      }
+    }
     if (isDeadFinallyEpilogue(openBody, obi, wasm, func)) {
       b.sourceNode = null;
       b.unreachable();
@@ -608,7 +682,8 @@ export function specializeOpenBody(
       let resVal = try {
         emitConcreteInst(
           openBody, oi, op, obi, mappedTypes, mappedLanes, blockMap, skipBlock, fusedBlocks, valMap, multiValMap,
-          castedCtxMap, explodedTuples, varMap, varMultiMap, explodedVarRecords, explodedVarTuples,
+          castedCtxMap, explodedTuples, inheritedParams, blockExplodedRecords, blockExplodedTuples,
+          varMap, varMultiMap, explodedVarRecords, explodedVarTuples,
           explodedVarSlots, inactiveFailBlocks, b, cx, wasm, func, presplit,
         )
       } catch (e) {
@@ -685,6 +760,12 @@ export function specializeOpenBody(
           cEndB = eb;
           cEndP = irBody.blocks[eb].insts.length;
         }
+      }
+      if (cFirst >= 0 && cLast < cFirst) {
+        irSrc.olds.push(new IrOldValue(
+          old.call, cVal, cVal, old.clause, -1, 0, -1, 0, -1,
+        ));
+        continue;
       }
       if (cFirst >= 0 && cLast >= 0 && cStartB >= 0 && cEndB >= 0) {
         irSrc.olds.push(new IrOldValue(
@@ -1001,10 +1082,36 @@ function computeRpo(
  * blocks created to isolate contract clauses, keeping entry `requires`, loop
  * `invariant`, and return `ensures` checks directly inside their owning blocks.
  */
+function collectSkippedParams(
+  openBody: OpenBody,
+  skipBlock: HashMap<i32, i32>,
+): HashMap<i32, GrowableArray<i32>> {
+  let inherited = new HashMap<i32, GrowableArray<i32>>();
+  if (skipBlock.size == 0) {
+    return inherited;
+  }
+  let dropFromSkip = new Array<i32>();
+  for (let {key as skippedBi} in skipBlock) {
+    let params = openBody.blocks[skippedBi].params;
+    if (params.length == 0) { continue; }
+    let finalTarget = resolveTarget(skippedBi, skipBlock);
+    if (openBody.blocks[finalTarget].params.length > 0 || inherited.has(finalTarget)) {
+      dropFromSkip.push(skippedBi);
+    } else {
+      inherited[finalTarget] = params;
+    }
+  }
+  for (let bi in dropFromSkip) {
+    skipBlock.delete(bi);
+  }
+  return inherited;
+}
+
 function computeFusedBlocks(
   body: OpenBody,
   rpo: GrowableArray<i32>,
   skipBlock: HashMap<i32, i32>,
+  inheritedParams: HashMap<i32, GrowableArray<i32>>,
   hasCancelTag: boolean,
   hasExceptionTag: boolean,
   wasm: WasmModule,
@@ -1044,7 +1151,8 @@ function computeFusedBlocks(
     if (s.argCount != 0) { continue; }
     let target = resolveTarget(s.target, skipBlock);
     if (target != src && target != 0 && !pinned.has(target) && target == rpo[i + 1] &&
-        predCount[target] == 1 && body.blocks[target].params.length == 0) {
+        predCount[target] == 1 && body.blocks[target].params.length == 0 &&
+        !inheritedParams.has(target)) {
       fused.add(target);
     }
   }
@@ -1065,17 +1173,78 @@ function mapEdgeArgs(
   body: OpenBody,
   argStart: i32,
   argCount: i32,
+  targetObi: i32,
   targetBlockId: i32,
   valMap: HashMap<i32, i32>,
   multiValMap: HashMap<i32, GrowableArray<i32>>,
+  explodedTuples: HashMap<i32, GrowableArray<i32>>,
+  inheritedParams: HashMap<i32, GrowableArray<i32>>,
+  blockExplodedRecords: HashMap<i32, RecordDispatchInfo>,
+  blockExplodedTuples: HashMap<i32, WasmStruct>,
   b: IrBuilder,
   cx: LoweringContext,
 ) {
   let targetParams = b.body.blocks[targetBlockId].params;
+  let targetOpenParams = if (blockExplodedRecords.size > 0 || blockExplodedTuples.size > 0) {
+    inheritedParams.get(targetObi) ?? body.blocks[targetObi].params
+  } else {
+    null
+  };
   let out = new Array<i32>(targetParams.length);
   var pIdx = 0;
   for (var i = 0; i < argCount; i += 1) {
     let ov = body.extra[argStart + i];
+    if (targetOpenParams != null && i < targetOpenParams.length) {
+      let targetOpenId = targetOpenParams[i];
+      if (let (true, d) = blockExplodedRecords.get(targetOpenId)) {
+        let rawVal = lookupVal(ov, valMap);
+        let recVal = cx.conformToSlot(rawVal, new ValTypeRef(d.fatPtrType) as ValType, 'exploded edge record');
+        let fvals = cx.heldFields(d, recVal);
+        for (var fi = 0; fi < d.fields.length && fi < fvals.length; fi += 1) {
+          let conformed = if (pIdx < targetParams.length) {
+            let wantVt = b.body.typeTable[b.body.typeId[targetParams[pIdx]]];
+            cx.conformToSlot(fvals[fi], wantVt, 'exploded edge record field')
+          } else {
+            fvals[fi]
+          };
+          out.push(conformed);
+          pIdx += 1;
+        }
+        continue;
+      }
+      if (let (true, st) = blockExplodedTuples.get(targetOpenId)) {
+        let rawVal = lookupVal(ov, valMap);
+        if (let (true, elems) = explodedTuples.get(rawVal)) {
+          if (elems.length == st.fields.length) {
+            for (var fi = 0; fi < elems.length; fi += 1) {
+              let conformed = if (pIdx < targetParams.length) {
+                let wantVt = b.body.typeTable[b.body.typeId[targetParams[pIdx]]];
+                cx.conformToSlot(elems[fi], wantVt, 'exploded edge tuple elem')
+              } else {
+                elems[fi]
+              };
+              out.push(conformed);
+              pIdx += 1;
+            }
+            continue;
+          }
+        }
+        let tupVal = cx.conformToSlot(rawVal, new ValTypeRef(st) as ValType, 'exploded edge tuple');
+        for (var fi = 0; fi < st.fields.length; fi += 1) {
+          let fn = st.fields[fi].name ?? i32ToString(fi);
+          let fv = b.emit(IrOp.struct_get, st.fields[fi].type, tupVal, b.addRef(new IrRefField(st, fn)));
+          let conformed = if (pIdx < targetParams.length) {
+            let wantVt = b.body.typeTable[b.body.typeId[targetParams[pIdx]]];
+            cx.conformToSlot(fv, wantVt, 'exploded edge tuple field')
+          } else {
+            fv
+          };
+          out.push(conformed);
+          pIdx += 1;
+        }
+        continue;
+      }
+    }
     for (let cv in lookupOpenLanes(ov, valMap, multiValMap)) {
       let conformed = if (pIdx < targetParams.length) {
         let wantVt = b.body.typeTable[b.body.typeId[targetParams[pIdx]]];
@@ -1133,6 +1302,9 @@ function emitConcreteInst(
   multiValMap: HashMap<i32, GrowableArray<i32>>,
   castedCtxMap: HashMap<i32, i32>,
   explodedTuples: HashMap<i32, GrowableArray<i32>>,
+  inheritedParams: HashMap<i32, GrowableArray<i32>>,
+  blockExplodedRecords: HashMap<i32, RecordDispatchInfo>,
+  blockExplodedTuples: HashMap<i32, WasmStruct>,
   varMap: HashMap<i32, i32>,
   varMultiMap: HashMap<i32, GrowableArray<i32>>,
   explodedVarRecords: HashMap<i32, RecordDispatchInfo>,
@@ -3774,20 +3946,34 @@ function emitConcreteInst(
       return -1;
     }
     let targetCbi = blockMap[targetObi];
-    b.br(targetCbi, mapEdgeArgs(openBody, s.argStart, s.argCount, targetCbi, valMap, multiValMap, b, cx));
+    b.br(
+      targetCbi,
+      mapEdgeArgs(
+        openBody, s.argStart, s.argCount, targetObi, targetCbi, valMap, multiValMap,
+        explodedTuples, inheritedParams, blockExplodedRecords, blockExplodedTuples, b, cx,
+      ),
+    );
     return -1;
   }
   if (op == IrOp.br_if) {
     let succs = openBody.successors(oi);
     let cond = lookupVal(av, valMap);
-    let thenCbi = blockMap[resolveTarget(succs[0].target, skipBlock)];
-    let elseCbi = blockMap[resolveTarget(succs[1].target, skipBlock)];
+    let thenObi = resolveTarget(succs[0].target, skipBlock);
+    let elseObi = resolveTarget(succs[1].target, skipBlock);
+    let thenCbi = blockMap[thenObi];
+    let elseCbi = blockMap[elseObi];
     b.brIf(
       cond,
       thenCbi,
-      mapEdgeArgs(openBody, succs[0].argStart, succs[0].argCount, thenCbi, valMap, multiValMap, b, cx),
+      mapEdgeArgs(
+        openBody, succs[0].argStart, succs[0].argCount, thenObi, thenCbi, valMap, multiValMap,
+        explodedTuples, inheritedParams, blockExplodedRecords, blockExplodedTuples, b, cx,
+      ),
       elseCbi,
-      mapEdgeArgs(openBody, succs[1].argStart, succs[1].argCount, elseCbi, valMap, multiValMap, b, cx),
+      mapEdgeArgs(
+        openBody, succs[1].argStart, succs[1].argCount, elseObi, elseCbi, valMap, multiValMap,
+        explodedTuples, inheritedParams, blockExplodedRecords, blockExplodedTuples, b, cx,
+      ),
     );
     return -1;
   }
@@ -3795,7 +3981,8 @@ function emitConcreteInst(
     let ref = openBody.refTable[av];
     let isCancel = ref is OpenRefTag && ref.kind == OpenTagKind.Cancellation;
     let succs = openBody.successors(oi);
-    let bodyCbi = blockMap[resolveTarget(succs[0].target, skipBlock)];
+    let bodyObi = resolveTarget(succs[0].target, skipBlock);
+    let bodyCbi = blockMap[bodyObi];
     let tag = if (isCancel) {
       wasm.cancellationTag
     } else if (wasm.exceptionPayload != null) {
@@ -3811,18 +3998,28 @@ function emitConcreteInst(
     if (tag == null || guardInactive) {
       b.br(
         bodyCbi,
-        mapEdgeArgs(openBody, succs[0].argStart, succs[0].argCount, bodyCbi, valMap, multiValMap, b, cx),
+        mapEdgeArgs(
+          openBody, succs[0].argStart, succs[0].argCount, bodyObi, bodyCbi, valMap, multiValMap,
+          explodedTuples, inheritedParams, blockExplodedRecords, blockExplodedTuples, b, cx,
+        ),
       );
       return -1;
     }
     let tagRef = b.addRef(new IrRefTag(tag));
-    let catchCbi = blockMap[resolveTarget(succs[1].target, skipBlock)];
+    let catchObi = resolveTarget(succs[1].target, skipBlock);
+    let catchCbi = blockMap[catchObi];
     let cTry = b.tryBr(
       tagRef,
       bodyCbi,
-      mapEdgeArgs(openBody, succs[0].argStart, succs[0].argCount, bodyCbi, valMap, multiValMap, b, cx),
+      mapEdgeArgs(
+        openBody, succs[0].argStart, succs[0].argCount, bodyObi, bodyCbi, valMap, multiValMap,
+        explodedTuples, inheritedParams, blockExplodedRecords, blockExplodedTuples, b, cx,
+      ),
       catchCbi,
-      mapEdgeArgs(openBody, succs[1].argStart, succs[1].argCount, catchCbi, valMap, multiValMap, b, cx),
+      mapEdgeArgs(
+        openBody, succs[1].argStart, succs[1].argCount, catchObi, catchCbi, valMap, multiValMap,
+        explodedTuples, inheritedParams, blockExplodedRecords, blockExplodedTuples, b, cx,
+      ),
     );
     if (let (true, oJoin) = openBody.tryJoin.get(oi)) {
       if (let (true, cJoin) = blockMap.get(resolveTarget(oJoin, skipBlock))) {
@@ -5577,8 +5774,11 @@ export function specializeOpenBodyInto(
         false
       };
       if (isInactive) {
-        if (rec.entryBlock >= 0 && rec.entryPos == 0) {
-          skipBlock[rec.entryBlock] = rec.passes;
+        if (rec.entryBlock > 0 && rec.entryPos == 0) {
+          let entryParams = openBody.blocks[rec.entryBlock].params;
+          if (entryParams.length == 0 || openBody.blocks[rec.passes].params.length == 0) {
+            skipBlock[rec.entryBlock] = rec.passes;
+          }
         }
         let succs = openBody.successors(rec.check);
         if (succs.length >= 2) {
@@ -5587,9 +5787,10 @@ export function specializeOpenBodyInto(
       }
     }
   }
+  let inheritedParams = collectSkippedParams(openBody, skipBlock);
   let hasExceptionMachinery = wasm.exceptionTag != null && wasm.exceptionPayload != null;
   let rpo = computeRpo(openBody, skipBlock, wasm.cancellationTag != null, hasExceptionMachinery, wasm, func);
-  let fusedBlocks = computeFusedBlocks(openBody, rpo, skipBlock, wasm.cancellationTag != null, hasExceptionMachinery, wasm, func);
+  let fusedBlocks = computeFusedBlocks(openBody, rpo, skipBlock, inheritedParams, wasm.cancellationTag != null, hasExceptionMachinery, wasm, func);
   let blockMap = new HashMap<i32, i32>();
   let valMap = new HashMap<i32, i32>();
   let multiValMap = new HashMap<i32, GrowableArray<i32>>();
@@ -5608,8 +5809,9 @@ export function specializeOpenBodyInto(
     let cbi = if (obi == 0) startB else b.newBlock();
     blockMap[obi] = cbi;
     let ob = openBody.blocks[obi];
+    let effectiveParams = inheritedParams.get(obi) ?? ob.params;
     var ei = 0;
-    for (let opId in ob.params) {
+    for (let opId in effectiveParams) {
       if (obi == 0) {
         if (ei < entryArgs.length) {
           valMap[opId] = entryArgs[ei];
@@ -5704,7 +5906,9 @@ export function specializeOpenBodyInto(
       }
       let cInst = emitConcreteInst(
         openBody, oi, op, obi, mappedTypes, mappedLanes, blockMap, skipBlock, fusedBlocks, valMap, multiValMap,
-        castedCtxMap, new HashMap<i32, GrowableArray<i32>>(), varMap, varMultiMap,
+        castedCtxMap, explodedTuples, inheritedParams,
+        new HashMap<i32, RecordDispatchInfo>(), new HashMap<i32, WasmStruct>(),
+        varMap, varMultiMap,
         new HashMap<i32, RecordDispatchInfo>(), new HashMap<i32, WasmStruct>(),
         new HashMap<i32, GrowableArray<i32>>(), inactiveFailBlocks, b, cx, wasm, func,
       );

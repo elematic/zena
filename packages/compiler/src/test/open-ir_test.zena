@@ -6,7 +6,7 @@
  * valid Wasm matching concrete lowering.
  */
 import { suite, test } from 'zena:test';
-import { equal, isTrue } from 'zena:assert';
+import { equal, isFalse, isTrue } from 'zena:assert';
 import { ByteBuffer } from 'zena:core';
 import {
   AccessorDeclaration, ClassDeclaration, FunctionDeclaration, FunctionExpression,
@@ -17,10 +17,10 @@ import { checkCompilation } from '../lib/compiler.zena';
 import { BinaryGenerator } from '../lib/codegen/binary-generator.zena';
 import { WatGenerator } from '../lib/codegen/wat-generator.zena';
 import { compileForVerification } from '../lib/codegen/verification.zena';
-import { IrBody, LoweredBodySink } from '../lib/codegen/ir/ir.zena';
+import { IrBody, IrOp, LoweredBodySink } from '../lib/codegen/ir/ir.zena';
 import { WasmFunction } from '../lib/codegen/wasm-module.zena';
 import { openCacheOf, openFnKey, openMethodKey } from '../lib/codegen/ir/open-cache.zena';
-import { OpenBody, printOpenBody, verifyOpenIr } from '../lib/codegen/ir/open-ir.zena';
+import { OpenBody, OpenSources, printOpenBody, verifyOpenIr } from '../lib/codegen/ir/open-ir.zena';
 import {
   DecodedOpenZir, OPEN_ZIR_FORMAT_VERSION, OpenZirTypePool, computeOpenZirCacheKey,
   decodeOpenBody, encodeOpenBody,
@@ -2130,5 +2130,145 @@ export function branchAndVar(c: boolean, early: boolean): i32 {
     watGen.interner = interner;
     let wat = watGen.generate(prog);
     isTrue(wat.length > 0);
+  });
+
+  test('promotes mutable locals to pruned SSA directly on OpenBody', async () => {
+    let source = `
+function mayThrow(x: i32): i32 {
+  if (x < 0) { throw new Error('neg'); }
+  return x;
+}
+
+export function sumLoop(n: i32): i32
+  requires (n >= 0)
+  ensures (result >= 0)
+{
+  var acc = 0;
+  var i = 0;
+  while (i < n)
+    spec invariant (i >= 0 && i <= n && acc >= 0)
+  {
+    acc += i;
+    i += 1;
+  }
+  return acc;
+}
+
+export function tryCatchVar(x: i32): i32 {
+  var caught = 0;
+  var localOnly = 1;
+  try {
+    caught = 10;
+    localOnly = mayThrow(x);
+    caught = 20;
+  } catch (e) {
+    return caught;
+  }
+  return caught + localOnly;
+}
+
+export function inlineTupleLoop(n: i32): i32 {
+  var pair: inline (i32, i32) = (0, 1);
+  var i = 0;
+  while (i < n) {
+    let (a, b) = pair;
+    pair = (b, a + b);
+    i += 1;
+  }
+  let (res, _) = pair;
+  return res;
+}
+
+export class Counter {
+  var count: i32;
+  new(this.count);
+  inc(step: i32): i32
+    requires (step > 0)
+    ensures (this.count == old(this.count) + step)
+  {
+    var next = this.count;
+    next += step;
+    this.count = next;
+    return next;
+  }
+}
+`;
+    let (prog, interner) = await checkedProgram(source, true);
+    let entry = prog.entryPoint as CompilationUnit;
+    let findFn = (name: String): FunctionExpression => {
+      for (let stmt in entry.ast.body) {
+        if (stmt is FunctionDeclaration && stmt.name.name == name) {
+          return stmt.func;
+        }
+      }
+      throw new Error(`missing function ${name}`);
+    };
+    var incMethod: MethodDefinition | null = null;
+    var counterClass: ClassType | null = null;
+    for (let stmt in entry.ast.body) {
+      if (stmt is ClassDeclaration && stmt.name.name == 'Counter') {
+        counterClass = entry.model.getNodeType(stmt as Node) as ClassType;
+        for (let m in stmt.body) {
+          if (m is MethodDefinition && m.name is Identifier && (m.name as Identifier).name == 'inc') {
+            incMethod = m;
+          }
+        }
+      }
+    }
+
+    // 1. Loop with spec invariant: `acc` and `i` are promoted directly to OpenBody SSA params.
+    let sumBody = lowerFunctionToOpenIr(findFn('sumLoop'), 'sumLoop', entry.ast.path, entry.model, true) as OpenBody;
+    verifyOpenIr(sumBody);
+    equal(sumBody.varTypes.length, 0, 'all loop vars should be promoted out of OpenBody.varTypes');
+    var hasLoopHeaderParams = false;
+    for (var bi = 1; bi < sumBody.blocks.length; bi += 1) {
+      if (sumBody.blocks[bi].params.length >= 2) {
+        hasLoopHeaderParams = true;
+      }
+    }
+    isTrue(hasLoopHeaderParams, 'loop header should carry promoted SSA block parameters');
+    let sumPrinted = printOpenBody(sumBody);
+    isFalse(sumPrinted.contains('var_get'), 'promoted OpenBody should contain no var_get');
+    isFalse(sumPrinted.contains('var_set'), 'promoted OpenBody should contain no var_set');
+
+    // Binary .zir codec round-trip preserves promoted SSA params and passes verifyOpenIr.
+    let pool = new OpenZirTypePool();
+    let encoded = encodeOpenBody(sumBody, pool);
+    isTrue(encoded != null, 'promoted OpenBody should encode to .zir');
+    let decoded = decodeOpenBody(encoded as ByteArray, pool);
+    isTrue(decoded != null, 'promoted OpenBody should decode from .zir');
+    verifyOpenIr((decoded as DecodedOpenZir).body);
+
+    // 2. Try/catch: `caught` (written in try, read in catch) stays in varTypes;
+    // `localOnly` (not read in catch) is promoted.
+    let tryBody = lowerFunctionToOpenIr(findFn('tryCatchVar'), 'tryCatchVar', entry.ast.path, entry.model, true) as OpenBody;
+    verifyOpenIr(tryBody);
+    equal(tryBody.varTypes.length, 1, 'only exception-visible try/catch var should remain in varTypes');
+
+    // 3. Inline tuple var promoted across loop header as OpenInlineSlots block param.
+    let tupBody = lowerFunctionToOpenIr(findFn('inlineTupleLoop'), 'inlineTupleLoop', entry.ast.path, entry.model, true) as OpenBody;
+    verifyOpenIr(tupBody);
+    equal(tupBody.varTypes.length, 0, 'inline tuple loop var should be promoted to SSA block param');
+
+    // 4. Method with `old(this.count)` and promoted local `var next` preserves `OpenOldValue` and names.
+    let incRes = lowerMethodToOpenIrResult(
+      incMethod as MethodDefinition, counterClass as ClassType, 'Counter.inc', entry.ast.path, entry.model, true,
+    );
+    isTrue(incRes.body != null, incRes.reason);
+    let incBody = incRes.body as OpenBody;
+    verifyOpenIr(incBody);
+    equal(incBody.varTypes.length, 0, 'method local var should be promoted');
+    let incSources = incBody.sources;
+    isTrue(incSources != null && incSources.olds.length == 1, 'expected one OpenOldValue');
+    isTrue((incSources as OpenSources).olds[0].value >= 0, 'old(this.count) value should be valid');
+
+    // 5. Full codegen (both normal build skipping spec invariant and verification compile) succeeds.
+    let watGen = new WatGenerator('core', false, 2);
+    watGen.interner = interner;
+    let wat = watGen.generate(prog);
+    isTrue(wat.length > 0);
+    let sink = new RecordingSink();
+    compileForVerification(prog, 'core', interner, sink);
+    isTrue(sink.received.length >= 4);
   });
 });
