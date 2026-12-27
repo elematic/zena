@@ -661,6 +661,23 @@ export final class OpenBody {
     throw new Error(`OpenBody.successorCount: not a terminator: ${irOpName(op)}`);
   }
 
+  successorRecord(inst: i32, k: i32): i32 {
+    let count = this.successorCount(inst);
+    if (k < 0 || k >= count) {
+      throw new Error(
+        `OpenBody.successorRecord: ${irOpName(this.op(inst))} has ${i32ToString(count)} successors, asked for ${i32ToString(k)}`,
+      );
+    }
+    var idx = this.#successorDataStart(inst);
+    var i = 0;
+    while (i < k) {
+      let argc = this.extra[idx + 1];
+      idx += 2 + argc;
+      i += 1;
+    }
+    return idx;
+  }
+
   successors(inst: i32): GrowableArray<IrSuccessor> {
     let result = new Array<IrSuccessor>();
     let count = this.successorCount(inst);
@@ -676,6 +693,97 @@ export final class OpenBody {
       i += 1;
     }
     return result;
+  }
+
+  #rewriteSuccessorArgs(inst: i32, map: (v: i32) => i32): void {
+    let count = this.successorCount(inst);
+    if (count == 0) {
+      return;
+    }
+    var idx = this.#successorDataStart(inst);
+    var s = 0;
+    while (s < count) {
+      let argc = this.extra[idx + 1];
+      var i = 0;
+      while (i < argc) {
+        let v = this.extra[idx + 2 + i];
+        if (v >= 0) {
+          this.extra[idx + 2 + i] = map(v);
+        }
+        i += 1;
+      }
+      idx += 2 + argc;
+      s += 1;
+    }
+  }
+
+  /**
+   * Mutating mirror of `appendValueOperands`: rewrites every value operand of
+   * `inst` through `map`, leaving refTable/typeTable indices and immediates untouched.
+   */
+  rewriteValueOperands(inst: i32, map: (v: i32) => i32): void {
+    let op = this.op(inst);
+    let shape = operandShapes[op as i32];
+    let a = this.a[inst];
+    if (shape == OperandShape.None) {
+      return;
+    }
+    if (shape == OperandShape.InA) {
+      if (a >= 0) { this.a[inst] = map(a); }
+      return;
+    }
+    if (shape == OperandShape.InAB) {
+      let b = this.b[inst];
+      if (a >= 0) { this.a[inst] = map(a); }
+      if (b >= 0) { this.b[inst] = map(b); }
+      return;
+    }
+    if (shape == OperandShape.InExtra) {
+      let n = extraOperandCounts[op as i32];
+      for (var i = 0; i < n; i += 1) {
+        let v = this.extra[a + i];
+        if (v >= 0) { this.extra[a + i] = map(v); }
+      }
+      return;
+    }
+    if (shape == OperandShape.ArrayNew) {
+      let len = this.extra[a];
+      let init = this.extra[a + 1];
+      if (len >= 0) { this.extra[a] = map(len); }
+      if (init >= 0) { this.extra[a + 1] = map(init); }
+      return;
+    }
+    if (shape == OperandShape.Counted) {
+      let argc = this.extra[a];
+      for (var i = 0; i < argc; i += 1) {
+        let v = this.extra[a + 1 + i];
+        if (v >= 0) { this.extra[a + 1 + i] = map(v); }
+      }
+      return;
+    }
+    if (shape == OperandShape.CalleeThenCounted) {
+      let callee = this.extra[a];
+      if (callee >= 0) { this.extra[a] = map(callee); }
+      let argc = this.extra[a + 1];
+      for (var i = 0; i < argc; i += 1) {
+        let v = this.extra[a + 2 + i];
+        if (v >= 0) { this.extra[a + 2 + i] = map(v); }
+      }
+      return;
+    }
+    if (shape == OperandShape.Ret) {
+      if (a >= 0) { this.a[inst] = map(a); }
+      return;
+    }
+    if (shape == OperandShape.InAThenSuccessors) {
+      if (a >= 0) { this.a[inst] = map(a); }
+      this.#rewriteSuccessorArgs(inst, map);
+      return;
+    }
+    if (shape == OperandShape.Successors) {
+      this.#rewriteSuccessorArgs(inst, map);
+      return;
+    }
   }
 
   appendValueOperands(inst: i32, out: GrowableArray<i32>): void {
