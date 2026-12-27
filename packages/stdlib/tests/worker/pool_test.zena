@@ -1,0 +1,251 @@
+// Worker pools of zena:worker: calls of top-level functions that run
+// in the workers of a `WorkerPool`.
+import { suite, test } from 'zena:test';
+import { equal, isTrue } from 'zena:assert';
+import { Completer, TaskGroup } from 'zena:async';
+import { Own } from 'zena:core';
+import { milliseconds, sleep } from 'zena:time';
+import {
+  Sendable,
+  WorkerError,
+  WorkerOutcome,
+  WorkerPool,
+  parallelism,
+} from 'zena:worker';
+
+function double(number: i32) {
+  return number * 2;
+}
+
+function lengthOf(text: String) {
+  return text.utf8.length;
+}
+
+/** A value of a class of this program, as an argument and as a result. */
+class Range(first: i32, last: i32) implements Sendable {}
+
+function sumOf(range: Range) {
+  var sum: i64 = 0;
+  for (let number in range.first..range.last + 1) {
+    sum += number as i64;
+  }
+  return sum;
+}
+
+function widen(range: Range) {
+  return new Range(range.first - 1, range.last + 1);
+}
+
+class TooSmall extends Error {
+  number: i32;
+
+  new(this.number) : super(`${number} is too small`);
+}
+
+function halve(number: i32) {
+  if (number < 2) {
+    throw new TooSmall(number);
+  }
+  return number >> 1;
+}
+
+/** Traps for a negative number: the index is out of the array's bounds. */
+function elementAt(index: i32) {
+  let numbers = [10, 20, 30];
+  return numbers[index];
+}
+
+/** How many calls this instance has answered, counting this one. */
+var answered = 0;
+
+function countCall(ignored: i32) {
+  answered += 1;
+  return answered;
+}
+
+/** An `async` function: it waits before it answers. */
+async function doubleLater(number: i32): Future<i32> {
+  await sleep(milliseconds(2));
+  return number * 2;
+}
+
+async function halveLater(number: i32): Future<i32> {
+  await sleep(milliseconds(2));
+  return halve(number);
+}
+
+/** Never returns, and neither awaits nor checks for cancellation. */
+function spin(rounds: i32) {
+  var count = rounds;
+  while (true) {
+    count += 1;
+  }
+  return count;
+}
+
+export let tests = suite('worker pool', () => {
+  test('this machine can run at least one worker', () => {
+    isTrue(parallelism() >= 1);
+  });
+
+  test('run calls a function in a worker and gives its result', async () => {
+    using pool = WorkerPool.create(2);
+    equal(pool.size, 2);
+    equal(await pool.run(double, 21), 42);
+    equal(await pool.run(lengthOf, 'worker'), 6);
+  });
+
+  test('an argument and a result can be objects', async () => {
+    using pool = WorkerPool.create(2);
+    equal(await pool.run(sumOf, new Range(1, 100)), 5050 as i64);
+    let wider = await pool.run(widen, new Range(3, 5));
+    equal(wider.first, 2);
+    equal(wider.last, 6);
+  });
+
+  test('more calls than workers wait for a worker', async () => {
+    using pool = WorkerPool.create(2);
+    let results = new GrowableArray<Future<i32>>();
+    for (let number in 0..20) {
+      results.push(pool.run(double, number));
+    }
+    for (let number in 0..20) {
+      equal(await results[number], number * 2);
+    }
+  });
+
+  test('map gives the results in the order of the items', async () => {
+    using pool = WorkerPool.create(3);
+    let numbers = new GrowableArray<i32>();
+    for (let number in 0..50) {
+      numbers.push(number);
+    }
+    let doubles = await pool.map(numbers, double);
+    equal(doubles.length, 50);
+    for (let number in 0..50) {
+      equal(doubles[number], number * 2);
+    }
+  });
+
+  test('a pool of one worker answers every call in that worker', async () => {
+    using pool = WorkerPool.create(1);
+    equal(await pool.run(countCall, 0), 1);
+    equal(await pool.run(countCall, 0), 2);
+    equal(await pool.run(countCall, 0), 3);
+    // The worker has its own copy of the variable.
+    equal(answered, 0);
+  });
+
+  test('an error the function throws fails the call with a copy of it', async () => {
+    using pool = WorkerPool.create(1);
+    var caught: Error | null = null;
+    try {
+      await pool.run(halve, 1);
+    } catch (e) {
+      caught = e;
+    }
+    if (caught is TooSmall) {
+      equal(caught.number, 1);
+      equal(caught.message, '1 is too small');
+    } else {
+      isTrue(false, 'the call did not fail with a TooSmall');
+    }
+    // The worker goes on.
+    equal(await pool.run(halve, 10), 5);
+  });
+
+  test('a call whose worker traps fails, and the pool replaces the worker', async () => {
+    using pool = WorkerPool.create(1);
+    equal(await pool.run(countCall, 0), 1);
+    var caught: Error | null = null;
+    try {
+      await pool.run(elementAt, -1);
+    } catch (e) {
+      caught = e;
+    }
+    if (caught is WorkerError) {
+      equal(caught.outcome, WorkerOutcome.Trapped);
+    } else {
+      isTrue(false, 'the call did not fail with a WorkerError');
+    }
+    // A new worker, with a new copy of the variable.
+    equal(await pool.run(countCall, 0), 1);
+  });
+
+  test('runAsync awaits the result of an async function', async () => {
+    using pool = WorkerPool.create(2);
+    equal(await pool.runAsync(doubleLater, 21), 42);
+    // The same workers take calls of both kinds.
+    equal(await pool.run(double, 5), 10);
+    equal(await pool.runAsync(doubleLater, 6), 12);
+  });
+
+  test('mapAsync maps an async function over the items', async () => {
+    using pool = WorkerPool.create(3);
+    let doubles = await pool.mapAsync([4, 5, 6, 7, 8], doubleLater);
+    equal(doubles.length, 5);
+    for (let index in 0..5) {
+      equal(doubles[index], (index + 4) * 2);
+    }
+  });
+
+  test('an error an async function throws after it waited fails the call', async () => {
+    using pool = WorkerPool.create(1);
+    var caught: Error | null = null;
+    try {
+      await pool.runAsync(halveLater, 1);
+    } catch (e) {
+      caught = e;
+    }
+    isTrue(caught is TooSmall, 'the call did not fail with a TooSmall');
+    equal(await pool.runAsync(halveLater, 10), 5);
+  });
+
+  test('a pool with killAfter answers calls', async () => {
+    using pool = WorkerPool.create(2, {killAfter: milliseconds(50)});
+    equal(await pool.run(double, 4), 8);
+    let doubles = await pool.map([1, 2, 3], double);
+    equal(doubles[2], 6);
+  });
+
+  test('dropping a pool fails the call that runs and the calls that wait', async () => {
+    let (running, waiting) = await dropsBusyPool();
+    isTrue((await messageOf(running)).contains('dropped'), 'the running call');
+    isTrue((await messageOf(waiting)).contains('dropped'), 'the waiting call');
+  });
+
+  test('cancelling the task group a pool was made in fails its calls', async () => {
+    let group = new TaskGroup();
+    let (handed, made) = Completer.create<Own<WorkerPool>>();
+    group.spawn(async () => {
+      handed.complete(WorkerPool.create(1));
+    });
+    using pool = await made;
+    equal(await pool.run(double, 1), 2);
+    group.cancel();
+    isTrue((await messageOf(pool.run(double, 2))).contains('dropped'));
+  });
+});
+
+/**
+ * Makes a pool of one worker, gives it a call that never returns and a
+ * second call, which waits for the worker, and drops the pool once the
+ * worker runs the first.
+ */
+async function dropsBusyPool(): Future<(Future<i32>, Future<i32>)> {
+  using pool = WorkerPool.create(1, {killAfter: milliseconds(50)});
+  let running = pool.run(spin, 0);
+  let waiting = pool.run(double, 1);
+  await sleep(milliseconds(30));
+  return (running, waiting);
+}
+
+/** The message of the error that `call` fails with, or nothing if it does not fail. */
+async function messageOf(call: Future<i32>): Future<String> {
+  try {
+    await call;
+  } catch (e) {
+    return e.message;
+  }
+  return '';
+}

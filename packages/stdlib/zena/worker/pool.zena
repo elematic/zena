@@ -1,0 +1,488 @@
+/**
+ * Worker pools (docs/design/concurrency.md, stage 4): a set of workers
+ * that run calls of the program's top-level functions.
+ *
+ * ```zena
+ * function hashFile(path: String): Hash { ... }
+ *
+ * using pool = WorkerPool.create(parallelism());
+ * let hash = await pool.run(hashFile, 'main.zena');
+ * let hashes = await pool.map(paths, hashFile);
+ * ```
+ *
+ * The pool is in the instance that made it, and so are the calls that
+ * wait for a worker. Each worker of the pool has a task in that
+ * instance, its driver (`driveWorker`), which takes a call from the
+ * pool's queue, sends it to the worker, and waits for the answer before
+ * it takes the next. A worker therefore runs one call at a time, and a
+ * call goes to whichever worker is free first.
+ *
+ * A call crosses as one message: the number of the `runCall` for the
+ * function's types (`runAsyncCall` for an `async` function), the number
+ * of the function, and the argument. The answer is one message too: the
+ * result, or the error the function threw. Both are written by the
+ * encoders of `./message.zena`, so the argument and the result are
+ * copies, as values on a channel are.
+ *
+ * This file is private to `zena:worker`, which exports `WorkerPool`,
+ * `PoolOptions` and `parallelism`.
+ */
+
+import {Completer, TaskGroup} from 'zena:async';
+import {Disposable, Own, Sendable} from 'zena:core';
+import {parallelism as hostParallelism} from 'zena:host/workers';
+import {TimeSpan} from 'zena:time';
+import {
+  ByteReceiver,
+  ByteSender,
+  ByteWorker,
+  SpawnOptions,
+  WorkerError,
+  WorkerOutcome,
+  spawnWorker,
+} from './component.zena';
+import {FunctionId, functionHeldAs, functionId, functionOf} from './function-id.zena';
+import {MessageReader, MessageWriter, decode, encode} from './message.zena';
+
+/**
+ * How many workers can run at the same moment on this machine, which
+ * is the size to give a pool whose calls compute:
+ * `WorkerPool.create(parallelism())`. At least 1.
+ */
+export function parallelism(): i32 {
+  return hostParallelism() as i32;
+}
+
+/** The first byte of an answer whose rest is the function's result. */
+let answerReturned = 0;
+
+/** The first byte of an answer whose rest is the error the function threw. */
+let answerThrew = 1;
+
+/**
+ * The first byte of an answer whose rest is text: the function threw an
+ * error that could not be written as a message, and the text is the
+ * error's.
+ */
+let answerThrewText = 2;
+
+/**
+ * `runCall<A, R>` as a function type. `A` and `R` are in it only as the
+ * type of the function's id, which is a number, so the values of every
+ * specialization are held the same way: as a `HeldRunner`'s.
+ */
+type Runner<A extends Sendable, R extends Sendable> = (
+  target: FunctionId<(argument: A) => R>,
+  call: MessageReader,
+  answer: MessageWriter
+) => Future<void>;
+
+/** `runAsyncCall<A, R>` as a function type, held as `Runner<A, R>` is. */
+type AsyncRunner<A extends Sendable, R extends Sendable> = (
+  target: FunctionId<(argument: A) => Future<R>>,
+  call: MessageReader,
+  answer: MessageWriter
+) => Future<void>;
+
+/**
+ * What a worker calls a `runCall<A, R>` or a `runAsyncCall<A, R>` as,
+ * whatever `A` and `R` are.
+ */
+type HeldRunner = (target: i32, call: MessageReader, answer: MessageWriter) => Future<void>;
+
+/**
+ * What a worker of a pool runs for one call of a function from `A` to
+ * `R`: it reads the argument from `call`, calls the function, and
+ * writes the result to `answer`. The worker's loop cannot do that
+ * itself, because it serves the calls of every pair of types.
+ *
+ * It is `async` only so that the worker's loop calls it as it calls
+ * `runAsyncCall`.
+ */
+async function runCall<A extends Sendable, R extends Sendable>(
+  target: FunctionId<(argument: A) => R>,
+  call: MessageReader,
+  answer: MessageWriter
+): Future<void> {
+  let result = functionOf(target)(decode<A>(call));
+  answer.writeU8(answerReturned);
+  encode(answer, result);
+}
+
+/** `runCall` for an `async` function: it awaits the function's result. */
+async function runAsyncCall<A extends Sendable, R extends Sendable>(
+  target: FunctionId<(argument: A) => Future<R>>,
+  call: MessageReader,
+  answer: MessageWriter
+): Future<void> {
+  let result = await functionOf(target)(decode<A>(call));
+  answer.writeU8(answerReturned);
+  encode(answer, result);
+}
+
+/** Writes `error` to `answer` as what a call threw. */
+function writeThrown(answer: MessageWriter, error: Error) {
+  try {
+    answer.writeU8(answerThrew);
+    encode<Error>(answer, error);
+  } catch (e) {
+    answer.clear();
+    answer.writeU8(answerThrewText);
+    answer.writeString(error.message);
+  }
+}
+
+/**
+ * What every worker of a pool runs: it answers each call it receives,
+ * one after the other, until its input closes.
+ */
+async function servePool(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  using call = new MessageReader();
+  using answer = new MessageWriter();
+  while (await input.receiveMessage(call)) {
+    let runner = call.readI32();
+    let target = call.readI32();
+    answer.clear();
+    try {
+      await functionHeldAs<HeldRunner>(runner)(target, call, answer);
+    } catch (e) {
+      answer.clear();
+      writeThrown(answer, e);
+    }
+    await output.sendMessage(answer);
+  }
+}
+
+/**
+ * A call that a pool was asked to run, without the types of its
+ * argument and result, which is how the pool's queue and a worker's
+ * driver hold it.
+ */
+abstract class PoolCall {
+  /** The call behind this one in the pool's queue. */
+  var next: PoolCall | null = null;
+
+  /** Writes the call to `message`, for a worker. */
+  abstract write(message: MessageWriter): void;
+
+  /** Reads a worker's answer from `message` and settles the call's future with it. */
+  abstract read(message: MessageReader): void;
+
+  /** Fails the call's future, when no answer will come. */
+  abstract fail(error: Error): void;
+}
+
+/** A call of a function from `A` to `R`, and the future of its result. */
+class Call<A extends Sendable, R extends Sendable> extends PoolCall {
+  #runner: i32;
+  #target: i32;
+  #argument: A;
+  #done = new Completer<R>();
+
+  new(this.#runner, this.#target, this.#argument) : super();
+
+  future: Future<R> {
+    get {
+      return this.#done.future;
+    }
+  }
+
+  write(message: MessageWriter): void {
+    message.writeI32(this.#runner);
+    message.writeI32(this.#target);
+    encode(message, this.#argument);
+  }
+
+  read(message: MessageReader): void {
+    let status = message.readU8();
+    if (status == answerReturned) {
+      this.#done.complete(decode<R>(message));
+    } else if (status == answerThrew) {
+      this.#done.fail(decode<Error>(message));
+    } else {
+      this.#done.fail(new WorkerError(WorkerOutcome.Threw, message.readString()));
+    }
+  }
+
+  fail(error: Error): void {
+    this.#done.tryFail(error);
+  }
+}
+
+/** The call of the function `target` names with `argument`. */
+function callOf<A extends Sendable, R extends Sendable>(
+  target: FunctionId<(argument: A) => R>,
+  argument: A
+) {
+  let runner = functionId<Runner<A, R>>(runCall);
+  return new Call<A, R>(runner as i32, target as i32, argument);
+}
+
+/** The call of the `async` function `target` names with `argument`. */
+function asyncCallOf<A extends Sendable, R extends Sendable>(
+  target: FunctionId<(argument: A) => Future<R>>,
+  argument: A
+) {
+  let runner = functionId<AsyncRunner<A, R>>(runAsyncCall);
+  return new Call<A, R>(runner as i32, target as i32, argument);
+}
+
+/**
+ * The calls of a pool that wait for a worker, oldest first, and the
+ * drivers that wait for a call.
+ */
+class CallQueue {
+  var #first: PoolCall | null = null;
+  var #last: PoolCall | null = null;
+  #waiting = new GrowableArray<Completer<void>>();
+  var #closed = false;
+
+  /**
+   * Adds a call to the end of the queue and wakes a driver that waits
+   * for one. The call stays in the queue until a driver takes it, so a
+   * driver that is cancelled after it was woken loses no call.
+   */
+  put(call: PoolCall): void {
+    if (this.#closed) {
+      call.fail(poolDropped());
+      return;
+    }
+    let last = this.#last;
+    if (last == null) {
+      this.#first = call;
+    } else {
+      last.next = call;
+    }
+    this.#last = call;
+    if (this.#waiting.length > 0) {
+      this.#waiting.pop().complete();
+    }
+  }
+
+  /** The oldest call, waiting until there is one. Null once the queue is closed. */
+  async take(): Future<PoolCall | null> {
+    while (true) {
+      let first = this.#first;
+      if (first != null) {
+        this.#first = first.next;
+        if (first.next == null) {
+          this.#last = null;
+        }
+        first.next = null;
+        return first;
+      }
+      if (this.#closed) {
+        return null;
+      }
+      // Woken by `put` or by `close`. Another driver may take the call
+      // first, and this one then waits again.
+      let waiter = new Completer<void>();
+      this.#waiting.push(waiter);
+      await waiter.future;
+    }
+  }
+
+  /** Fails the calls that wait, and wakes the drivers that wait, which then get nothing. */
+  close(): void {
+    this.#closed = true;
+    var call = this.#first;
+    this.#first = null;
+    this.#last = null;
+    while (call != null) {
+      let next = call.next;
+      call.fail(poolDropped());
+      call = next;
+    }
+    while (this.#waiting.length > 0) {
+      this.#waiting.pop().complete();
+    }
+  }
+}
+
+/** What a call fails with when its pool is dropped before the call is answered. */
+function poolDropped(): Error {
+  return new Error('the worker pool was dropped before the call was answered');
+}
+
+/**
+ * What a call fails with when its worker ended without answering it:
+ * what `join()` throws for the worker, or for a worker that `join()`
+ * does not throw for, such as one the host killed, a `WorkerError` with
+ * the worker's outcome.
+ */
+async function endedWithoutAnswer(worker: Own<ByteWorker>): Future<Error> {
+  try {
+    await worker.join();
+  } catch (e) {
+    return e;
+  }
+  let finished = await worker.wait();
+  return new WorkerError(finished.outcome, 'the worker ended before it answered the call');
+}
+
+/**
+ * Starts one worker of a pool and gives it calls from `queue`, one at a
+ * time, for as long as it answers. True when the worker ended without
+ * answering a call, and the pool needs another in its place. False when
+ * the queue was closed.
+ */
+async function driveWorker(queue: CallQueue, options: SpawnOptions): Future<boolean> {
+  let worker = spawnWorker(servePool, options);
+  using message = new MessageWriter();
+  using answer = new MessageReader();
+  while (true) {
+    let call = await queue.take();
+    if (call == null) {
+      return false;
+    }
+    message.clear();
+    try {
+      call.write(message);
+    } catch (e) {
+      // The argument could not be written. The worker has seen nothing.
+      call.fail(e);
+      continue;
+    }
+    var answered = false;
+    try {
+      answered = (await worker.sendMessage(message)) && (await worker.receiveMessage(answer));
+    } cancel {
+      call.fail(poolDropped());
+    }
+    if (!answered) {
+      call.fail(await endedWithoutAnswer(worker));
+      return true;
+    }
+    try {
+      call.read(answer);
+    } catch (e) {
+      call.fail(e);
+    }
+  }
+}
+
+/** Keeps one worker of a pool running: starts another when one ends without answering. */
+async function keepWorker(queue: CallQueue, options: SpawnOptions): Future<void> {
+  try {
+    while (await driveWorker(queue, options)) {}
+  } cancel {
+    // The pool was dropped, or the task group it was made in was
+    // cancelled. Either way no worker is left to answer a call.
+    queue.close();
+  }
+}
+
+/**
+ * How a pool is made. With `killAfter`, every worker of the pool is
+ * started with it (`SpawnOptions`), so that dropping the pool ends a
+ * worker whose call neither awaits nor calls `checkCancellation()`.
+ */
+export type PoolOptions = {
+  killAfter?: TimeSpan,
+};
+
+/**
+ * A set of workers that run calls of the program's top-level
+ * functions. `run` gives a call to the first worker that is free, and
+ * the call waits in the pool while none is.
+ *
+ * Dropping the pool stops its workers, as dropping a worker does, and
+ * fails the calls that have no answer yet. A program that wants every
+ * call answered awaits their futures before the pool goes out of scope.
+ */
+export resource class WorkerPool {
+  /** How many workers the pool has. */
+  size: i32;
+  #queue: CallQueue;
+  #drivers: TaskGroup;
+
+  new(this.size, this.#queue, this.#drivers);
+
+  /**
+   * A pool of `size` workers, all started now. `WorkerPool.create(parallelism())`
+   * has one for each thread of the machine.
+   */
+  static create(size: i32, options: PoolOptions = {}): Own<WorkerPool> requires (size > 0) {
+    var spawnOptions: SpawnOptions = {};
+    if (let {killAfter} = options) {
+      spawnOptions = {killAfter};
+    }
+    let queue = new CallQueue();
+    let drivers = new TaskGroup();
+    for (let i in 0..size) {
+      drivers.spawn(() => keepWorker(queue, spawnOptions));
+    }
+    return new WorkerPool(size, queue, drivers);
+  }
+
+  /**
+   * Calls the function `target` names with `argument` in a worker of
+   * the pool: `pool.run(hashFile, path)`. The worker gets a copy of
+   * `argument`, and the future gives a copy of what the function
+   * returned. If the function throws, the future fails with a copy of
+   * the error. If the worker ends before it answers, because it trapped
+   * or was killed, the future fails with a `WorkerError`, and the pool
+   * starts another worker in its place.
+   */
+  run<A extends Sendable, R extends Sendable>(
+    target: FunctionId<(argument: A) => R>,
+    argument: A
+  ): Future<R> {
+    let call = callOf(target, argument);
+    this.#queue.put(call);
+    return call.future;
+  }
+
+  /**
+   * `run` for an `async` function: the worker awaits the function's
+   * result and answers with it. The worker takes no other call while it
+   * waits.
+   *
+   * It has a name of its own because a call does not select between
+   * two generic overloads (#2024).
+   */
+  runAsync<A extends Sendable, R extends Sendable>(
+    target: FunctionId<(argument: A) => Future<R>>,
+    argument: A
+  ): Future<R> {
+    let call = asyncCallOf(target, argument);
+    this.#queue.put(call);
+    return call.future;
+  }
+
+  /**
+   * Calls the function `target` names once for each item, in the
+   * workers of the pool, and gives the results in the order of the
+   * items: `pool.map(paths, hashFile)`. If a call fails, the future
+   * fails with the first failure, and the other calls still run.
+   */
+  map<A extends Sendable, R extends Sendable>(
+    items: Array<A>,
+    target: FunctionId<(argument: A) => R>
+  ): Future<Array<R>> {
+    let results = new GrowableArray<Future<R>>();
+    for (let item in items) {
+      results.push(this.run(target, item));
+    }
+    return Future.all(results);
+  }
+
+  /** `map` for an `async` function, as `runAsync` is `run` for one. */
+  mapAsync<A extends Sendable, R extends Sendable>(
+    items: Array<A>,
+    target: FunctionId<(argument: A) => Future<R>>
+  ): Future<Array<R>> {
+    let results = new GrowableArray<Future<R>>();
+    for (let item in items) {
+      results.push(this.runAsync(target, item));
+    }
+    return Future.all(results);
+  }
+
+  [Disposable.dispose](this: Own<this>): void {
+    this.#queue.close();
+    // Cancels each driver where it waits. A driver's worker is dropped
+    // with the driver, which asks the worker to stop.
+    this.#drivers.cancel();
+  }
+}

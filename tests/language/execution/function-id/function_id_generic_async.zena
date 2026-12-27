@@ -1,0 +1,58 @@
+// @mode: run
+// @result: 42
+
+// The id of a generic `async` function, taken in a generic function:
+// the specialization follows the type arguments, as for a function
+// that is not `async`.
+
+import {FunctionId, functionId, functionOf} from 'zena:worker';
+
+async function later<T>(value: T): Future<T> {
+  return value;
+}
+
+function idOfLater<T>() {
+  return functionId<(value: T) => Future<T>>(later);
+}
+
+async function through<T>(value: T): Future<T> {
+  return await functionOf(idOfLater<T>())(value);
+}
+
+/** Where `store` puts what it is given. */
+var stored = 0;
+
+function keep(value: i32) {
+  stored += value;
+  return stored;
+}
+
+// A generic `async` function without a result, which takes an id whose
+// type has its type parameters.
+async function store<A, R>(target: FunctionId<(value: A) => R>, value: A): Future<void> {
+  functionOf(target)(value);
+}
+
+type Store<A, R> = (target: FunctionId<(value: A) => R>, value: A) => Future<void>;
+
+function idOfStore<A, R>(target: FunctionId<(value: A) => R>) {
+  return functionId<Store<A, R>>(store);
+}
+
+export async function main(): Future<i32> {
+  let numbers = [30, 12];
+  var sum = 0;
+  for (let number in numbers) {
+    sum += await through(number);
+  }
+  if ((await through('text')) != 'text') {
+    return 1;
+  }
+  for (let number in numbers) {
+    await functionOf(idOfStore(keep))(keep, number);
+  }
+  if (stored != 42) {
+    return 2;
+  }
+  return sum;
+}

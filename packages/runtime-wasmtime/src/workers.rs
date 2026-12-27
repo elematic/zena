@@ -547,6 +547,10 @@ impl workers::Host for ComponentState {
             None => false,
         })
     }
+
+    fn parallelism(&mut self) -> Result<u32> {
+        Ok(std::thread::available_parallelism().map_or(1, |n| n.get() as u32))
+    }
 }
 
 /// What a worker started with `kill-after` fails with when the host

@@ -90,10 +90,17 @@ Built, with the document that describes each:
   worker started with the option `killAfter` is ended by the host,
   wherever it is, when it has not stopped that long after it was asked
   to ([What is built of stage 3](#what-is-built-of-stage-3)).
+- The first part of [stage 4](#stage-4-calls-and-pools): a
+  `WorkerPool` runs calls of top-level functions in its workers.
+  `pool.run(hashFile, path)` gives a `Future` of the result, and
+  `pool.map(paths, hashFile)` gives the results in the order of the
+  items ([What is built of stage 4](#what-is-built-of-stage-4)).
 
 Not built: the last part of stage 2, an encoder that a class writes for
 itself, which waits for a program that needs one
-([What a copy skips](#what-a-copy-skips)); stages 4 to
+([What a copy skips](#what-a-copy-skips)); the rest of stage 4, which
+is cancelling one call, several calls in a worker at a time,
+`PoolHandle`, and closures that cross; stages 5 to
 8 under [Design](#design); and starting a worker on a JavaScript host. The choices that are still open are listed under
 [Decisions](#decisions), each with a recommendation.
 
@@ -307,6 +314,9 @@ follow from it and from nothing else about a host.
   a worker that never awaits needs a host that can kill running
   code, and not every host can. Stage 3 says what a program gets on a
   host that cannot.
+- **The host says how many workers can run at the same moment**, which
+  is at least one. A program asks with `parallelism()` to size a pool
+  (stage 4). A host without threads answers one.
 
 The interfaces use resources, async functions and plain data: records,
 a variant, options, tuples and lists. They use no `stream` and no
@@ -374,9 +384,9 @@ one. Stage 2's `spawn` starts the worker at a function of `zena:worker`,
 and the start message tells that function which function of the program
 to call ([How a typed worker starts](#how-a-typed-worker-starts)).
 
-A channel with several receivers hands each message to one of them;
-that is all a worker pool needs for a shared job queue. A receiver of a
-closed channel reads what is left and then gets `none`.
+A channel with several receivers hands each message to one of them, so
+several workers can take jobs from one channel. A receiver of a closed
+channel reads what is left and then gets `none`.
 
 A stage 1 program sends bytes, and the list of ends is empty. Stage 2
 uses the list: a message there also carries senders and receivers,
@@ -538,8 +548,9 @@ The component model has a type for values that arrive over time,
 binds both: a `stream<u8>` from WASI is a `Stream<u8>` in a program. A
 channel is something else, for three reasons.
 
-- A stream has one writer and one reader. A pool's job queue has many
-  readers, and many workers write results to one queue.
+- A stream has one writer and one reader. A queue of jobs that several
+  workers take from has many readers, and many workers write results to
+  one queue.
 - Only the readable end of a stream can be passed to another component,
   and only as an argument or a result of a call. A `PoolHandle`
   (stage 4) holds a sender and travels inside a message, which a
@@ -2643,7 +2654,10 @@ has a simpler shape: call a function somewhere else and await its result.
 ```zena
 using pool = WorkerPool.create(parallelism()); // one worker per core
 
-// A top-level function, called once for each path.
+// A top-level function and its argument.
+let hash = await pool.run(hashFile, 'main.zena');
+
+// The same function, called once for each path.
 let hashes = await pool.map(paths, hashFile);
 
 // A closure. `path` and `limit` are copied to the worker that runs it.
@@ -2651,7 +2665,9 @@ let limit = 4096;
 let size = await pool.run(() => countLinesOver(path, limit));
 ```
 
-The function that `map` or `run` is given crosses to a worker.
+The first two calls work today, and the closure does not yet
+([What is built of stage 4](#what-is-built-of-stage-4)). The function
+that `map` or `run` is given crosses to a worker.
 [Closures that cross](#closures-that-cross) says which functions can be
 passed to them.
 
@@ -2659,32 +2675,192 @@ passed to them.
 future throws a copy of the error, made by the rules of stage 2. If the
 awaiting task is cancelled, the call in the worker is cancelled too.
 
-A pool is a set of workers that read jobs from one channel. Each worker
-runs a loop that receives a job and starts it as a task. Tasks take
-turns only at an `await`, so the loop gets its turn when every job the
-worker holds is waiting, or when the worker holds none. A worker in the
-middle of a computation takes nothing, and a worker whose jobs all wait
-for files takes another job. A limit on the jobs one worker may hold
-keeps a worker from collecting jobs it cannot run soon. Work spreads
-without the pool assigning it.
+#### Where a call waits
 
-A job can start more jobs. `pool.handle()` gives a `PoolHandle`, which
-is Sendable, so a closure can capture one and call `run` on it from
-inside a worker. While the job awaits those results, its worker takes
-other jobs. That gives fork and join: split a problem, run the parts on
-the pool, combine the results, at any depth.
+A **call** in this section is one request to a pool: a function and the
+argument to call it with, which is what `run` is given.
 
-When a worker of a pool traps, or the host ends it by force (stage 3),
-the futures of its jobs fail with a `WorkerError` and the pool starts a
-replacement.
+The pool is an object in the instance that made it, which this section
+calls the pool's instance. A call that no worker has taken yet waits in
+a queue in that instance's heap. For each worker of the pool, the pool's
+instance runs a task, the worker's **driver**. A driver takes the oldest
+call from the queue, sends it to its worker as one message, and awaits
+the worker's answer, which is one message too. Then it takes the next
+call. A worker runs a loop that receives a call, runs it and sends the
+answer.
+
+So a call goes to whichever worker is free first. The pool's instance
+holds every call that waits, and knows which worker has each call that
+runs. Two things that are built rest on that, and a third will:
+
+- A worker traps. The channels between the worker and its driver close,
+  so the driver's wait for an answer ends with no answer. The driver
+  asks the host how the worker ended, as `join()` does, and fails that
+  one call with a `WorkerError` that has what the host said. Then the
+  driver starts a new worker and goes on with it.
+- The pool is dropped. Every driver is cancelled where it waits. The
+  future of each call that a worker was running fails, and so does the
+  future of each call still in the queue, which no worker ever
+  receives. The workers are asked to stop, as a worker is when it is
+  dropped (stage 3): a call that a worker is in the middle of stops at
+  its next `await` or `checkCancellation()`. A call that has neither
+  runs to its end, unless the pool was made with `killAfter`.
+- Cancelling one call, which is not built. A call still in the queue
+  will be taken out of it. For a call that a worker has, the worker's
+  driver will pass the cancellation on to that worker.
+
+A worker has one call at a time. That suits a call that computes. A
+call that awaits, such as one that reads a file, leaves its worker idle
+until the file arrives. The plan is that a driver takes another call
+from the queue while its worker has fewer than a fixed number of
+unanswered calls, and that the worker starts each call it receives as a
+task. Tasks take turns only at an `await`, so a worker in the middle of
+a computation starts nothing new, and a worker whose calls all wait for
+files starts the next one. Each call and each answer then carries a
+number, because answers can arrive in another order than the calls were
+sent. The fixed number has to be small: a call that was sent to a
+worker which then computes for a long time waits there, even when
+another worker becomes free.
+
+A call will also be able to start more calls. The plan is that
+`pool.handle()` gives a `PoolHandle`, which is Sendable, so a closure
+can capture one and call `run` on it from inside a worker. A call made
+through a handle is sent to the pool's instance and joins the same
+queue. While a call awaits the results of the calls it made, its worker
+runs other calls, which needs the plan of the paragraph above. That
+gives fork and join: split a problem, run the parts on the pool, combine
+the results, at any depth. One part of this is not designed yet. A call
+that waits for calls it made is unanswered, so it counts toward its
+worker's fixed number. When every worker is full of such calls, the
+calls they wait for stay in the queue, and nothing moves. Two ways out
+are known: a worker tells its driver when a call starts to wait for the
+pool, so that the call stops counting; or a call made through a handle
+runs in the worker that made it when no other worker is free.
 
 How finely to split is bounded by the cost of a message. Hashing one file
-per job is worthwhile. Adding two numbers per job is not, and never will
-be while each job is a copy. Stage 1's measurements say where the line
-is. Some pools give each worker a queue of its own and let an idle
-worker steal jobs from another's queue. That helps when jobs are many and
-small. For jobs the size of a file, one shared channel is enough, and
-the pool can change how it queues jobs later without changing its API.
+per call is worthwhile. Adding two numbers per call is not, and never
+will be while each call copies its argument and its result.
+[What a worker and a message cost](#what-a-worker-and-a-message-cost)
+has the measurements to judge a case in between by. Thread pools in
+other languages often give each thread a queue of its own and let an
+idle thread steal work from another's queue. That helps when calls are
+many and small. For calls as large as hashing one file, one queue is
+enough, and the pool can change how it queues calls later without
+changing its API.
+
+**The alternative: one channel that every worker receives from.** The
+pool would send each call into one channel, and the host would hand it
+to whichever worker receives next. The pool's instance would run no
+drivers. Two things are lost that way:
+
+- The pool's instance does not know which worker took a call. When a
+  worker traps, the pool cannot tell which future to fail, unless every
+  worker first reports each call it takes, which is a second message
+  for each call.
+- A call in the channel has left the pool's instance. When the pool is
+  dropped, a worker can still receive the call and run it. The same
+  goes for a call whose awaiting task is cancelled, once cancelling one
+  call is built, unless the pool also sends every worker the calls that
+  were cancelled.
+
+The channel has one advantage. Workers go on taking calls from it
+while the pool's instance computes without awaiting. A driver is a task
+of the pool's instance, so a worker that finishes a call gets its next
+one only when that instance next awaits. A program that hands out its
+calls and then awaits their results does not notice the difference.
+
+#### What is built of stage 4
+
+`WorkerPool` is built for top-level functions, in
+[pool.zena](../../packages/stdlib/zena/worker/pool.zena), with tests in
+[pool_test.zena](../../packages/stdlib/tests/worker/pool_test.zena).
+
+```zena
+using pool = WorkerPool.create(parallelism());
+let hash = await pool.run(hashFile, 'main.zena');
+let hashes = await pool.map(paths, hashFile);
+let page = await pool.runAsync(fetchPage, url); // fetchPage is async
+```
+
+- `WorkerPool.create(size, options)` starts `size` workers.
+  `parallelism()` asks the host how many workers can run at the same
+  moment. With the option `killAfter`, every worker of the pool is
+  started with it, so the host ends a worker that has not stopped that
+  long after the pool was dropped (stage 3).
+- `run(function, argument)` takes a top-level function with one
+  parameter, written as its name, and the argument for it. The compiler
+  converts the name to a function id at the call of `run`, as in stage 1. The types of the
+  parameter and of the result have to be Sendable. A function that
+  needs several values takes a tuple or a record. The worker gets a
+  copy of the argument. `run` returns a future, which gives a copy of
+  the result.
+- `map(items, function)` calls the function once for each item and
+  gives the results in the order of the items. If calls fail, the
+  future that `map` returns fails with the failure of the call that
+  fails first in time, and the other calls still run.
+- `runAsync` and `mapAsync` are `run` and `map` for an `async`
+  function: the worker awaits the function's result before it answers.
+  They have names of their own because the compiler cannot yet choose
+  between two generic overloads
+  ([#2024](https://github.com/elematic/zena/issues/2024)). With that
+  fixed they become overloads of `run` and `map`.
+- If the function throws, the future fails with a copy of the error,
+  made by the rules that copy the error `join()` throws (stage 3). The
+  worker goes on to its next call.
+- If the worker traps, the future of the call it was running fails
+  with a `WorkerError`. The worker that takes its place is a new
+  instance, so what the earlier worker kept in module variables is
+  gone.
+- Dropping the pool fails the future of every call that has no answer
+  yet, with an error that says the pool was dropped. A pool's drivers
+  belong to the task that made the pool. So cancelling that task's
+  group cancels the drivers, which fails those futures with the same
+  error, and every later `run` on the pool fails with it too.
+
+Not built:
+
+- Closures that cross, which wait for [decision 4](#decisions).
+- Cancelling one call. When the task that awaits a call's future is
+  cancelled, the call still runs, and its answer is discarded.
+- Several calls in a worker at a time. A `runAsync` call that waits
+  for a file keeps its worker until it answers.
+- `PoolHandle`, for calls made from inside a worker.
+- An owned end of a channel in an argument or a result. A type
+  parameter accepts a type with an `Own` value in it only when it is
+  declared `scoped` ([Sendable types](#sendable-types)). The pool keeps
+  an argument in a field of the queue until a worker is free, which the
+  rules for a `scoped` type parameter do not allow, so the type
+  parameter of `run` for the argument is not `scoped`. The one for the
+  result was left the same, and whether a result could carry an end
+  has not been tried. A program that has to hand a worker a channel end
+  starts that worker itself, with `spawn`.
+
+**How a call crosses.** A call is one message: two function ids, each
+of which is a number (stage 1), and the argument, written by the
+encoder for the argument's type. The second id is the function to call.
+The first is there because a worker's loop serves calls of every type,
+and so cannot itself decode an argument or encode a result.
+`zena:worker` has a generic function for that, `runCall<A, R>`, which
+decodes an `A`, calls the function and encodes the `R`. `run<A, R>`
+sends the id of `runCall<A, R>` first, and the worker's loop turns that
+id into a function and calls it with the rest of the message.
+`runAsync` sends the id of `runAsyncCall<A, R>`, which awaits the
+function's result before it encodes it. A worker that `spawn` starts
+gets the id of a generic function in its first message in the same way
+([How a typed worker starts](#how-a-typed-worker-starts)). The answer
+is one byte that says how the call ended, and then the result or the
+error.
+
+**How much faster.**
+[examples/workers/pool.zena](../../examples/workers/pool.zena) makes 32
+calls, first on a pool of one worker and then on a pool of
+`parallelism()` workers. Each call counts the primes below a limit of
+its own, and the largest limit is about twice the smallest. On a
+virtual machine with 16 threads, the pool of 16 workers is 8 to 9.5
+times as fast as the pool of one, with the time to start the workers
+counted for both. Why it is not closer to 16 times as fast has not been
+measured. That a call with a larger limit takes longer may be part of
+it.
 
 #### Closures that cross
 
@@ -3312,7 +3488,10 @@ stage it needs.
    spawner's task group, a stop that arrives at a
    `checkCancellation()`, and `killAfter`, which ends by force a worker
    that does not stop: built.
-4. `WorkerPool`, `run` and `map` for top-level functions; then closures.
+4. Built in part: `WorkerPool`, with `run` and `map` for top-level
+   functions, `async` ones included. Left: cancelling one call, several
+   calls in a worker at a time, `PoolHandle`, and closures that cross
+   ([decision 4](#decisions)).
 5. `Remote` interfaces: the handle and dispatcher classes.
 6. The `zena-js` runtime.
 7. Frozen values; `SharedBytes`.
