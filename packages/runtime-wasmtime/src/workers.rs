@@ -19,22 +19,32 @@
 //! keeps the component it was instantiated from and a [`WorkerSeed`],
 //! which builds the store data of another instance like it.
 //!
-//! A worker ends when its entry returns. The host ends none by force.
-//! `stop` on a worker's handle, or dropping the handle, as happens when
-//! the parent's store goes away, makes the worker's call of `stopped`
-//! return. The program's library in the worker then cancels the entry,
-//! which unwinds at its next `await`. A worker that does not await runs
-//! on.
+//! A worker ends when its entry returns. `stop` on a worker's handle,
+//! or dropping the handle, as happens when the parent's store goes
+//! away, makes the worker's call of `stopped` return. The program's
+//! library in the worker then cancels the entry, which unwinds at its
+//! next `await` or `checkCancellation()`. A worker that does neither
+//! runs on, unless it was started with `kill-after`.
+//!
+//! The host ends a worker started with `kill-after` by force when it is
+//! still running that long after it was asked to stop. Such a worker
+//! runs on [`crate::engine::interruptible_component_engine`], whose
+//! code checks the engine's epoch, so the program is compiled a second
+//! time for it ([`Killable`]). While the worker runs Wasm code, the
+//! store's epoch callback ends it; while it waits for the host, its
+//! call is dropped ([`crate::component::run_main_until`]).
 //!
 //! A worker's parent learns how it ended from `wait`. A worker that
 //! failed, and whose parent dropped its handle without that answer, has
 //! its failure written to the program's standard error ([`Seen`]).
 
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use wasmtime::component::{Accessor, Component, HasSelf, Resource};
 use wasmtime::error::Context as _;
-use wasmtime::{Engine, Result, Store};
+use wasmtime::{Engine, Result, Store, Trap, UpdateDeadline};
 
 use crate::component::ComponentState;
 use crate::component::bindings::zena::host::{channels, workers};
@@ -138,9 +148,12 @@ fn failure_text(finished: &workers::Finished) -> Option<String> {
         workers::WorkerOutcome::Threw => "threw",
         workers::WorkerOutcome::Trapped => "trapped",
         workers::WorkerOutcome::Failed => "did not start",
+        // The program asked for a worker that is killed, by starting
+        // it with `kill-after`, as it asked for one that stopped.
         workers::WorkerOutcome::Returned
         | workers::WorkerOutcome::Exited
-        | workers::WorkerOutcome::Stopped => return None,
+        | workers::WorkerOutcome::Stopped
+        | workers::WorkerOutcome::Killed => return None,
     };
     Some(format!("a worker {how}: {}", finished.message))
 }
@@ -167,6 +180,48 @@ pub struct WorkerSeed {
     /// Writes a line to the program's standard error: the failure of a
     /// worker that the program did not wait for.
     report: Report,
+    /// The program, for workers that the host can end by force. Without
+    /// it the host can end none, unless the program itself already runs
+    /// on the engine whose code can be interrupted.
+    killable: Option<Arc<Killable>>,
+}
+
+/// Where a program's bytes are.
+pub enum ProgramSource {
+    /// A file, whose compiled code is cached beside it.
+    Path(PathBuf),
+    Bytes(Arc<[u8]>),
+}
+
+/// A program as [`crate::engine::interruptible_component_engine`]
+/// compiles it, which is what a worker started with `kill-after` runs.
+/// It is compiled when the first such worker starts, on that worker's
+/// thread, and every later one shares the result.
+struct Killable {
+    source: ProgramSource,
+    debug: bool,
+    compiled: OnceLock<std::result::Result<(Engine, Component), String>>,
+}
+
+impl Killable {
+    fn compiled(&self) -> std::result::Result<(Engine, Component), String> {
+        self.compiled
+            .get_or_init(|| {
+                let engine = crate::engine::interruptible_component_engine(self.debug)
+                    .map_err(|e| format!("{e:#}"))?;
+                let component = match &self.source {
+                    ProgramSource::Path(path) => {
+                        crate::cache::load_component_variant(&engine, path, self.debug, true)
+                            .map_err(|e| format!("{e:#}"))
+                    }
+                    ProgramSource::Bytes(bytes) => {
+                        Component::new(&engine, bytes).map_err(|e| format!("{e:#}"))
+                    }
+                }?;
+                Ok((engine, component))
+            })
+            .clone()
+    }
 }
 
 impl WorkerSeed {
@@ -177,7 +232,20 @@ impl WorkerSeed {
             make_state: Arc::new(make_state),
             use_vfs: false,
             report: report_to_process(),
+            killable: None,
         }
+    }
+
+    /// Says where the program is, so that the host can compile it again
+    /// for workers started with `kill-after`. `debug` is the setting the
+    /// program runs with.
+    pub fn with_program(mut self, source: ProgramSource, debug: bool) -> WorkerSeed {
+        self.killable = Some(Arc::new(Killable {
+            source,
+            debug,
+            compiled: OnceLock::new(),
+        }));
+        self
     }
 
     /// For a program whose standard error is not the process's: what
@@ -211,10 +279,33 @@ fn failed(message: impl Into<String>) -> workers::Finished {
 /// `packages/stdlib/zena/worker/component.zena`.
 const WORKER_EXPORT: &str = "zena-worker";
 
+/// Whether `component` is a program that can start workers.
+pub(crate) fn can_start_workers(component: &Component) -> bool {
+    component.get_export_index(None, WORKER_EXPORT).is_some()
+}
+
+/// Completes when a worker started with `kill-after` is due to be
+/// ended: `kill_after` after it was asked to stop. `asked_at` is when
+/// the request was first seen, which this and the store's epoch
+/// callback share, so that both count from the same moment.
+async fn kill_is_due(
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    asked_at: Arc<OnceLock<Instant>>,
+    kill_after: Duration,
+) {
+    // An error means that the sender is gone, which is the worker's
+    // handle, and dropping the handle asks too.
+    let _ = stop.wait_for(|asked| *asked).await;
+    let due = *asked_at.get_or_init(Instant::now) + kill_after;
+    tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
+}
+
 /// Instantiates `component` again in a store of its own and calls its
 /// worker export, on the calling thread, and reports how that ended.
 /// `entry` is the program's own number for what the worker runs, and
-/// `message` is bytes the program sends along with it.
+/// `message` is bytes the program sends along with it. With
+/// `kill_after`, `engine` is one whose code can be interrupted, and the
+/// worker is ended by force that long after `stop` becomes true.
 fn run_worker(
     engine: &Engine,
     component: &Component,
@@ -224,8 +315,9 @@ fn run_worker(
     input: ReceiverState,
     output: SenderState,
     stop: tokio::sync::watch::Receiver<bool>,
+    kill_after: Option<Duration>,
 ) -> workers::Finished {
-    if component.get_export_index(None, WORKER_EXPORT).is_none() {
+    if !can_start_workers(component) {
         return failed(format!("the program has no export `{WORKER_EXPORT}`"));
     }
     let mut state = match (seed.make_state)(engine) {
@@ -235,22 +327,51 @@ fn run_worker(
     state.worker_connection = Some((entry, message, input, output));
     state.worker_seed = Some(seed.clone());
     state.is_worker = true;
-    state.worker_stop = Some(stop);
+    state.worker_stop = Some(stop.clone());
     let mut store = Store::new(engine, state);
-    if crate::engine::is_interruptible(engine) {
-        // A store on the interruptible engine traps at its first call
-        // unless it has a deadline. The caller's time limit, if it has
-        // one, does not reach its workers.
-        store.set_epoch_deadline(NO_DEADLINE);
-        store.epoch_deadline_trap();
+    let asked_at = Arc::new(OnceLock::new());
+    match kill_after {
+        Some(kill_after) => {
+            // Called at each tick of the engine's epoch while the worker
+            // runs Wasm code.
+            let stop = stop.clone();
+            let asked_at = Arc::clone(&asked_at);
+            store.set_epoch_deadline(1);
+            store.epoch_deadline_callback(move |_| {
+                if *stop.borrow() && asked_at.get_or_init(Instant::now).elapsed() >= kill_after {
+                    Ok(UpdateDeadline::Interrupt)
+                } else {
+                    Ok(UpdateDeadline::Continue(1))
+                }
+            });
+        }
+        None if crate::engine::is_interruptible(engine) => {
+            // A store on the interruptible engine traps at its first
+            // call unless it has a deadline. The caller's time limit, if
+            // it has one, does not reach its workers.
+            store.set_epoch_deadline(NO_DEADLINE);
+            store.epoch_deadline_trap();
+        }
+        None => {}
     }
     let linker = match crate::component::linker_for_worker(engine, component, seed.use_vfs) {
         Ok(linker) => linker,
         Err(e) => return failed(format!("{e:#}")),
     };
-    let called = crate::component::run_main(&mut store, &linker, component, WORKER_EXPORT);
+    let called = match kill_after {
+        Some(kill_after) => crate::component::run_main_until(
+            &mut store,
+            &linker,
+            component,
+            WORKER_EXPORT,
+            kill_is_due(stop, asked_at, kill_after),
+        ),
+        None => crate::component::run_main(&mut store, &linker, component, WORKER_EXPORT).map(Some),
+    };
     let finished = match called {
-        Ok(_) => match store.data_mut().worker_failure.take() {
+        // The call was dropped where it waited.
+        Ok(None) => finished(workers::WorkerOutcome::Killed, 0, String::new()),
+        Ok(Some(_)) => match store.data_mut().worker_failure.take() {
             Some((error, message)) => workers::Finished {
                 outcome: workers::WorkerOutcome::Threw,
                 exit_code: 0,
@@ -265,6 +386,9 @@ fn run_worker(
         Err(e) => {
             if let Some(code) = crate::exit_code(&e) {
                 finished(workers::WorkerOutcome::Exited, code, String::new())
+            } else if kill_after.is_some() && e.downcast_ref::<Trap>() == Some(&Trap::Interrupt) {
+                // The epoch callback ended it.
+                finished(workers::WorkerOutcome::Killed, 0, String::new())
             } else {
                 let mut message = format!("{e:?}");
                 if let Some(bt) = e.downcast_ref::<wasmtime::WasmBacktrace>() {
@@ -416,7 +540,18 @@ impl workers::Host for ComponentState {
         // goes, so the last value answers for a dropped handle too.
         Ok(self.worker_stop.as_ref().is_some_and(|stop| *stop.borrow()))
     }
+
+    fn can_kill(&mut self) -> Result<bool> {
+        Ok(match &self.worker_seed {
+            Some(seed) => seed.killable.is_some() || crate::engine::is_interruptible(&self.engine),
+            None => false,
+        })
+    }
 }
+
+/// What a worker started with `kill-after` fails with when the host
+/// cannot compile the program again.
+const CANNOT_KILL: &str = "this host cannot end this program's workers by force";
 
 impl workers::HostWithStore<ComponentState> for HasSelf<ComponentState> {
     async fn stopped(accessor: &Accessor<ComponentState, Self>) -> Result<()> {
@@ -440,9 +575,11 @@ impl workers::HostWorker for ComponentState {
         message: Vec<u8>,
         input: Resource<ReceiverState>,
         output: Resource<SenderState>,
+        kill_after: Option<u64>,
     ) -> Result<Resource<WorkerState>> {
         let input = self.table.delete(input).context("receiver")?;
         let output = self.table.delete(output).context("sender")?;
+        let kill_after = kill_after.map(Duration::from_nanos);
         let (tx, done) = tokio::sync::watch::channel(None);
         let (stop, stop_asked) = tokio::sync::watch::channel(false);
         let seen = Arc::new(Mutex::new(Seen::default()));
@@ -459,9 +596,27 @@ impl workers::HostWorker for ComponentState {
                     .name(format!("zena-worker {entry}"))
                     .stack_size(crate::engine::DEFAULT_ASYNC_STACK_SIZE)
                     .spawn(move || {
-                        let finished = run_worker(
-                            &engine, &component, &seed, entry, message, input, output, stop_asked,
-                        );
+                        // A worker that can be killed needs code that
+                        // can be interrupted: the caller's, when the
+                        // caller runs such code itself, and otherwise
+                        // the program compiled again, here, so that the
+                        // caller does not wait for the compiler.
+                        let code =
+                            if kill_after.is_none() || crate::engine::is_interruptible(&engine) {
+                                Ok((engine, component))
+                            } else {
+                                match &seed.killable {
+                                    Some(killable) => killable.compiled(),
+                                    None => Err(CANNOT_KILL.to_string()),
+                                }
+                            };
+                        let finished = match code {
+                            Ok((engine, component)) => run_worker(
+                                &engine, &component, &seed, entry, message, input, output,
+                                stop_asked, kill_after,
+                            ),
+                            Err(message) => failed(message),
+                        };
                         let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
                         if seen.dropped {
                             report_unseen(&finished, &report);

@@ -80,20 +80,20 @@ Built, with the document that describes each:
     field by field, `moveInto` puts an end in the `MessageWriter` and
     `takeFrom` takes it out of the `MessageReader` on the other side.
   - `for await` over a `Receiver<T>` and over a `Worker<In, Out>`.
-- The first parts of [stage 3](#stage-3-lifetime): `await worker.join()`
+- [Stage 3](#stage-3-lifetime): `await worker.join()`
   waits for a worker to end, and throws if the worker failed. When the
   worker's entry threw an error, `join()` throws a copy of that error.
   A worker that failed and is dropped before the program learned of the
   failure has it written to standard error. `worker.stop()`, dropping
   a worker, and cancelling the task group it was started in each cancel
-  the worker's entry at its next `await` or `checkCancellation()`
-  ([What is built of stage 3](#what-is-built-of-stage-3)).
+  the worker's entry at its next `await` or `checkCancellation()`. A
+  worker started with the option `killAfter` is ended by the host,
+  wherever it is, when it has not stopped that long after it was asked
+  to ([What is built of stage 3](#what-is-built-of-stage-3)).
 
 Not built: the last part of stage 2, an encoder that a class writes for
 itself, which waits for a program that needs one
-([What a copy skips](#what-a-copy-skips)); the rest of stage 3, which is
-ending by force a worker that neither awaits nor calls
-`checkCancellation()`; stages 4 to
+([What a copy skips](#what-a-copy-skips)); stages 4 to
 8 under [Design](#design); and starting a worker on a JavaScript host. The choices that are still open are listed under
 [Decisions](#decisions), each with a recommendation.
 
@@ -304,7 +304,7 @@ follow from it and from nothing else about a host.
 - **A worker can be asked to stop.** Stage 3 adds a function `stop` to
   the `worker` resource, and the worker sees a call of it as
   cancellation at its next `await`. Every host can do that much. Ending
-  a worker that never awaits needs a host that can interrupt running
+  a worker that never awaits needs a host that can kill running
   code, and not every host can. Stage 3 says what a program gets on a
   host that cannot.
 
@@ -438,7 +438,7 @@ export declare function functionOf<F>(id: FunctionId<F>): F;
 
 export function spawnWorker(
   entry: FunctionId<WorkerEntry>,
-  capacity: i32 = 16,
+  options: SpawnOptions = {}, // {capacity?: i32}: 16 messages if not given
 ): Own<Worker>
 ```
 
@@ -2250,40 +2250,48 @@ Cancellation is delivered at an `await`, and at a call of
 cancelled. A worker in a loop that does neither does not notice. Zena
 cancels nothing at any other place, in a worker or outside one. What is
 left for such a worker is to end it by force, without running any of
-its code. For a worker that was spawned with the option
-`interruptible`, the host waits a short time after the request to stop
-and then ends the worker by force: the worker stops wherever it is, and
-the host discards the instance. Nothing is left half-done in memory
-that another instance can see, because no other instance can see the
-worker's heap. A byte buffer the worker was writing (stage 7) is
-dropped with the worker's other handles, since the worker owned it. A
-file the worker was writing stays as far as it got, as when a process
-is killed.
+its code: to kill it. A program asks for that when it starts the
+worker, with the option `killAfter`:
 
-Not every host can interrupt running code. On a host that cannot,
-spawning with `interruptible` throws, so a program that depends on
-interruption finds out when it starts the worker and not when the
-worker fails to stop. A program asks first with
-`Worker.canInterrupt`.
+```zena
+let worker = spawn(solve, {killAfter: seconds(2)});
+// …
+worker.stop();
+await worker.join(); // `solve` has unwound, or was killed after two seconds
+```
+
+`killAfter` is a length of time. When a worker that was started with it
+has not ended that long after it was asked to stop, the host kills it:
+the worker stops wherever it is, and the host discards the instance. Nothing is left
+half-done in memory that another instance can see, because no other
+instance can see the worker's heap. A byte buffer the worker was
+writing (stage 7) is dropped with the worker's other handles, since the
+worker owned it. A file the worker was writing stays as far as it got,
+as when a process is killed.
+
+Not every host can kill running code. On a host that cannot, starting a
+worker with `killAfter` throws, so a program that depends on the kill
+finds out when it starts the worker and not when the worker fails to
+stop. A program can ask first, with `canKillWorkers()`.
 
 The host's part of this stage is small. The `worker` resource gets
-`stop`, `start` gets the `interruptible` flag, and one more function
-says whether the host can interrupt. In the worker, a future from the
-host settles when `stop` is called. The `outcome` enum gets one more
-case, for a worker the host ended by force.
+`stop`, `start` gets the time to wait, and one more function says
+whether the host can kill. In the worker, a future from the host
+settles when `stop` is called. The `outcome` enum gets one more case,
+for a worker that was killed.
 
-On wasmtime, interruption is epoch interruption: the worker traps at its
+On wasmtime, the kill is epoch interruption: the worker traps at its
 next loop iteration or call. It needs machine code that checks a
 counter in every loop, which is slower. `zena` compiles a program that
-way today only for a run with a time limit. So the first interruptible
-worker makes the host compile the program a second time, and
-interruptible workers run that slower code. The 14 Are We Fast Yet
-benchmarks take 12.5% longer with the checks (the geometric mean; from
-nothing for Mandelbrot and Sieve to 41% for List), measured with
+way otherwise only for a run with a time limit. So the first worker
+started with `killAfter` makes the host compile the program a second
+time, and workers started with `killAfter` run that slower code. The 14 Are
+We Fast Yet benchmarks take 12.5% longer with the checks (the geometric
+mean; from nothing for Mandelbrot and Sieve to 41% for List), measured
+with
 [run-with-limit.zena](../../benchmarks/are-we-fast-yet/compare/run-with-limit.zena).
-A pool takes the option
-too, for all of its workers. Whether the option exists, and whether it
-is on by default, is [decision 6](#decisions).
+A pool takes the option too, for all of its workers. The option is off
+by default, which is [decision 6](#decisions).
 
 #### What is built of stage 3
 
@@ -2291,8 +2299,9 @@ is on by default, is [decision 6](#decisions).
 failed it throws the failure in the parent. Stopping a worker at its
 next `await` or `checkCancellation()` is built too: `worker.stop()`
 asks for it, and so do dropping the worker and cancelling the task
-group it was started in. One part is not built: nothing ends a worker
-that does neither, which is [decision 6](#decisions).
+group it was started in. Killing is built as well: the host ends a
+worker that was started with `killAfter` when the worker has not ended
+that long after it was asked to stop.
 
 ```zena
 let worker = spawn(parseFiles);
@@ -2319,6 +2328,7 @@ how a worker ended:
 | It called `exit` of `zena:cli`, which ends only the worker | `Exited`        | Returns for code 0. For another code, throws a `WorkerError` whose text has the code |
 | The host could not start it                                | `Failed`        | Throws a `WorkerError` with the host's reason                                        |
 | It was asked to stop, and its entry function unwound       | `Stopped`       | Returns                                                                              |
+| It was asked to stop, did not, and the host killed it      | `Killed`        | Returns                                                                              |
 
 A `WorkerError` has a field `outcome` with the `WorkerOutcome`. A
 second `join()` of a worker throws again if the first one threw.
@@ -2489,15 +2499,93 @@ loop that calls `checkCancellation()` once a second would then take up
 to a minute to stop, and the author of that loop did not choose that
 delay.
 
-When a worker is asked to stop, the host records the request and does
-nothing to the worker's thread. A worker that is asked to stop and
-neither awaits nor calls `checkCancellation()` runs on, and so does one
-that waits inside a `shielded` block. Unless it ends by itself, such a
-worker runs until the program's `main` returns, and a `main` that
-awaits the worker's `join()` does not return. The process ends when
-`main` returns, without waiting for workers. A worker that is still
-unwinding at that moment is cut off: its `cancel` and `finally` blocks
-do not finish.
+**Killing.** When a worker is asked to stop, the host records the
+request and, for a worker started without `killAfter`, does nothing
+more. Such a worker that neither awaits nor calls `checkCancellation()`
+runs on, and so does one that waits inside a `shielded` block. Unless
+it ends by itself, it runs until the program's `main` returns, and a
+`main` that awaits the worker's `join()` does not return.
+
+A worker started with `killAfter` is killed when it has not ended that
+long after the request:
+
+```zena
+// `search` loops without awaiting and without checkCancellation().
+let worker = spawn(search, {killAfter: milliseconds(500)});
+await worker.send(position);
+// The player took the move back: this search is not needed.
+worker.stop();
+await worker.join(); // returns when the host has killed the worker
+```
+
+`killAfter` is a `TimeSpan` of `zena:time`, and it is a field of the
+options record that `spawn`, `spawnWorker` and `startWorker` take as
+their last parameter. `spawn` and `spawnWorker` make the worker's
+channels, and the `capacity` of those channels is a field of the same
+record. The time starts when the worker is asked to stop, whether by
+`stop()`, by the program dropping the worker or by the cancellation of
+the task group that the worker was started in. A worker that is never asked to stop is
+never killed, however long it runs, and `killAfter: milliseconds(0)`
+kills at the request. A worker that stops within the time ends as
+`Stopped`, as it would without the option.
+
+A killed worker ends with the outcome `Killed`. None of its code runs
+after the kill: no `cancel` block, no `finally` block, and no `dispose`
+of a `using` variable. The host discards the worker's instance, and
+with it the worker's ends of its channels, so whoever reads from the
+worker sees the end of the channel. `join()` returns for `Killed`
+without throwing, because the program asked for that ending when it
+gave the option. For the same reason the host writes nothing to
+standard error for a killed worker that the program dropped without
+calling `wait()` or `join()`, as it would for one that trapped.
+
+`canKillWorkers()` says whether the host can kill. On a host that
+cannot, starting a worker with `killAfter` throws a `WorkerError` whose
+outcome is `Failed`, before any channel is made. `zena run`,
+`zena test` and `zena-run` can.
+
+In the host's interface `zena:host/workers`, `start` has a parameter
+`kill-after`, which is the program's `killAfter` as a number of
+nanoseconds, or nothing. `canKillWorkers()` calls `can-kill` of that
+interface.
+
+A worker started with `kill-after` does not run the machine code that
+the rest of the program runs. Wasmtime can compile a program so that
+its machine code tests a counter at every loop and at every call, and
+calls a function of the host when the counter has moved. Wasmtime names
+this epoch interruption. A thread of the host moves the counter every
+10 ms. The host compiles the program that way when the first worker
+with `kill-after` starts. It does so on that worker's thread, so
+`spawn` returns without waiting for the compiler, and that first worker
+starts later by the time the compiler takes. The host caches on disk
+the machine code of a program that it runs from a file, and it caches
+this second machine code the same way, so a later run of the program
+compiles nothing. A program that starts no worker with `killAfter` is
+never compiled a second time, and its workers run the code the program
+itself runs.
+
+How the host kills depends on what the worker is doing when
+`kill-after` has passed since the request to stop:
+
+- The worker is running Wasm code. Its code calls the host's function
+  within 10 ms, at the next move of the counter. The function finds
+  that the time has passed and tells Wasmtime to trap. The host gives
+  the worker the outcome `killed`, which is `Killed` in Zena, where any
+  other trap gives `trapped`.
+- The worker is waiting, for a message or a timer, as it can in a
+  `shielded` block. No Wasm code runs, so nothing calls that function.
+  For this the host starts a timer of its own at the request to stop,
+  which ends `kill-after` later. If the worker is waiting then, the
+  host discards the instance, and the entry function, which was
+  suspended at an `await`, never runs again.
+- The worker is inside a synchronous function of the host, one that
+  keeps the worker's thread until it returns. The host cannot end that
+  call. When the call returns, the worker runs Wasm code again and is
+  killed as in the first case.
+
+The process ends when `main` returns, without waiting for workers,
+whatever their options. A worker that is still unwinding at that moment
+is cut off: its `cancel` and `finally` blocks do not finish.
 
 Stopping is cancellation, and cancellation has a bug that is not fixed
 (#1996). When a function throws an error while it is being cancelled,
@@ -3190,17 +3278,17 @@ sending a large tree of user classes more than a speedup.
 Smaller programs come first. Each one is a test and a benchmark for the
 stage it needs.
 
-| Workload                                                           | Stage | What it exercises                                                                         |
-| ------------------------------------------------------------------ | ----- | ----------------------------------------------------------------------------------------- |
-| Echo: send a buffer, get it back                                   | 1     | Start time, round-trip time, bytes per second                                             |
-| Mandelbrot rows: the parent sends row numbers, workers send pixels | 1     | Many small requests, large replies, scaling with cores                                    |
-| Hash every file in a directory                                     | 2     | A user class in a message, file I/O inside a worker                                       |
-| A tree of case classes, sent and compared                          | 2     | Encoder speed per object, with and without identity tracking                              |
-| `zena fmt --check` and `zena lint` over a workspace                | 4     | A pool, `map`, errors and diagnostics crossing; a real tool                               |
-| SAT portfolio: one formula, several solver settings, first wins    | 4     | An interruptible pool: the losers never await; a formula is integer arrays, cheap to send |
-| Parallel parse of the compiler's own sources                       | 4     | 110 node classes, tens of megabytes of tree                                               |
-| Check and lower the compiler's libraries, one library per worker   | 1     | `.zir` bytes back to the parent; needs open ZIR lowered before reachability               |
-| A search index served by one worker                                | 5     | A remote object, results over a channel, release on drop                                  |
+| Workload                                                           | Stage | What it exercises                                                                           |
+| ------------------------------------------------------------------ | ----- | ------------------------------------------------------------------------------------------- |
+| Echo: send a buffer, get it back                                   | 1     | Start time, round-trip time, bytes per second                                               |
+| Mandelbrot rows: the parent sends row numbers, workers send pixels | 1     | Many small requests, large replies, scaling with cores                                      |
+| Hash every file in a directory                                     | 2     | A user class in a message, file I/O inside a worker                                         |
+| A tree of case classes, sent and compared                          | 2     | Encoder speed per object, with and without identity tracking                                |
+| `zena fmt --check` and `zena lint` over a workspace                | 4     | A pool, `map`, errors and diagnostics crossing; a real tool                                 |
+| SAT portfolio: one formula, several solver settings, first wins    | 4     | A pool with `killAfter`: the losers never await; a formula is integer arrays, cheap to send |
+| Parallel parse of the compiler's own sources                       | 4     | 110 node classes, tens of megabytes of tree                                                 |
+| Check and lower the compiler's libraries, one library per worker   | 1     | `.zir` bytes back to the parent; needs open ZIR lowered before reachability                 |
+| A search index served by one worker                                | 5     | A remote object, results over a channel, release on drop                                    |
 
 ## Implementation order
 
@@ -3221,9 +3309,9 @@ stage it needs.
    Left: an encoder that a class writes for itself
    ([decision 12](#decisions)), when a program needs one.
 3. `join()`, errors across, `stop()`, stop on drop, stop with the
-   spawner's task group, and a stop that arrives at a
-   `checkCancellation()`: done. Left: ending by force a worker that
-   neither awaits nor checks ([decision 6](#decisions)).
+   spawner's task group, a stop that arrives at a
+   `checkCancellation()`, and `killAfter`, which ends by force a worker
+   that does not stop: built.
 4. `WorkerPool`, `run` and `map` for top-level functions; then closures.
 5. `Remote` interfaces: the handle and dispatcher classes.
 6. The `zena-js` runtime.
@@ -3240,8 +3328,8 @@ needs stage 4.
 ## Decisions
 
 Each row is a choice. The first option is the decision where a row is
-decided, and the recommendation where it is not. Rows 2, 3, 14, 15 and
-16 are decided. Row 14 changed what row 2 was first decided as, and row
+decided, and the recommendation where it is not. Rows 2, 3, 6, 14, 15
+and 16 are decided. Row 14 changed what row 2 was first decided as, and row
 2 now says the same as row 14. Row 12 waits until some class needs an
 encoder of its own. The others are still open. Rows 11 and 13 are not
 decided, and their first option is what is built. The reasons for rows
@@ -3258,7 +3346,7 @@ of row 16 is built with stage 5.
 | 3   | Whether a message keeps object identity              | **Yes, for every class instance, with a per-class opt-out if it measures slow.** Needed for a symbol that points at a node. / Trees only: simpler and faster, and a cycle is an error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | 4   | What the compiler rejects in a closure that crosses  | **A captured `var` and a write through a captured value; module variables are allowed.** / Also any use of a module variable: rules out per-worker caches. / Only non-Sendable captures: lost writes compile.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | 5   | Which interfaces get handles                         | **Interfaces that extend `Remote`.** The declaration says the object stays where it is. / Any interface whose methods all return futures: less to write, and whether a value is copied or referenced follows from a rule the reader has to know.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| 6   | Ending a worker that neither awaits nor checks       | **An option at spawn and on a pool, off by default, and an error at spawn on a host that cannot interrupt.** The host ends such a worker by force, and none of the worker's code runs after that. On wasmtime, code that can be ended that way checks a counter in every loop, which makes it 12.5% slower on the Are We Fast Yet benchmarks, and the program is compiled a second time with those checks. / Every worker can be ended by force, and every worker runs the slower code. / Never: such a worker runs until `main` returns.                                                                                                                                                                                                                                                                                                                     |
+| 6   | Ending a worker that neither awaits nor checks       | **An option at spawn and on a pool, off by default, and an error at spawn on a host that cannot kill.** The host ends such a worker by force, and none of the worker's code runs after that. On wasmtime, code that can be ended that way checks a counter in every loop, which makes it 12.5% slower on the Are We Fast Yet benchmarks, and the program is compiled a second time with those checks. / Every worker can be ended by force, and every worker runs the slower code. / Never: such a worker runs until `main` returns.                                                                                                                                                                                                                                                                                                                          |
 | 7   | What compiler workers exchange first                 | **A library's `.zir` bytes: a worker checks and lowers a library and sends back its open ZIR and outline.** One format for the cache and for workers, and byte messages are enough; it waits for open ZIR that is lowered before reachability. / Each worker runs today's compiler through reachability and takes a range of functions to lower and emit: possible now, shows how the per-function work scales, and is thrown away afterwards. / The parent runs reachability and sends what it decided to every worker as a frozen value: needs stages 2 and 7.                                                                                                                                                                                                                                                                                              |
 | 8   | Names                                                | **`zena:worker`, `Sendable`, `Remote`, `Frozen<T>`.** [isolated-functions.md](./isolated-functions.md) already uses `Sendable` and `Frozen<T>`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | 9   | What a channel is at the host boundary               | **A queue the host holds, with async `send` and `receive` on its ends.** Many senders, many receivers, and ends that move inside messages. / The same queue, with a receiver's messages read as a `stream<list<u8>>`: one read can take several messages; not measured yet. / A WIT stream as the channel: one writer and one reader, no buffer, and only the readable end can be passed on.                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |

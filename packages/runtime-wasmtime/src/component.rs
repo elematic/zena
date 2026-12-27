@@ -415,18 +415,53 @@ pub fn run_main(
         .map_err(|e| format_err!("failed to start a runtime: {e}"))?;
     // Headroom for the GC heap, as for a core module (ZENA_GC_RESERVE_MB).
     let _ = crate::engine::reserve_gc_heap(store);
+    runtime.block_on(call_export(store, linker, component, name))
+}
+
+/// [`run_main`], given up when `ended` completes: the call is dropped
+/// where it waits, and the answer is `None`. `ended` gets a turn only
+/// while the call waits for the host, since the two share one thread. A
+/// call that is running Wasm code is ended by the store's epoch
+/// deadline instead, and that arrives as an error.
+pub(crate) fn run_main_until(
+    store: &mut Store<ComponentState>,
+    linker: &Linker<ComponentState>,
+    component: &Component,
+    name: &str,
+    ended: impl Future<Output = ()>,
+) -> Result<Option<Vec<Val>>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format_err!("failed to start a runtime: {e}"))?;
+    let _ = crate::engine::reserve_gc_heap(store);
     runtime.block_on(async {
-        let instance: Instance = linker.instantiate_async(&mut *store, component).await?;
-        store.data_mut().component = Some(component.clone());
-        store.data_mut().instance = Some(instance);
-        let func = instance
-            .get_func(&mut *store, name)
-            .ok_or_else(|| format_err!("failed to find `{name}` export"))?;
-        let count = func.ty(&*store).results().len();
-        let mut results = vec![Val::Bool(false); count];
-        func.call_async(&mut *store, &[], &mut results).await?;
-        Ok(results)
+        tokio::select! {
+            biased;
+            _ = ended => Ok(None),
+            results = call_export(store, linker, component, name) => results.map(Some),
+        }
     })
+}
+
+/// Instantiates `component` in `store` and calls its nullary export
+/// `name`.
+async fn call_export(
+    store: &mut Store<ComponentState>,
+    linker: &Linker<ComponentState>,
+    component: &Component,
+    name: &str,
+) -> Result<Vec<Val>> {
+    let instance: Instance = linker.instantiate_async(&mut *store, component).await?;
+    store.data_mut().component = Some(component.clone());
+    store.data_mut().instance = Some(instance);
+    let func = instance
+        .get_func(&mut *store, name)
+        .ok_or_else(|| format_err!("failed to find `{name}` export"))?;
+    let count = func.ty(&*store).results().len();
+    let mut results = vec![Val::Bool(false); count];
+    func.call_async(&mut *store, &[], &mut results).await?;
+    Ok(results)
 }
 
 // ============================================================================
@@ -1884,6 +1919,17 @@ fn run(engine: &Engine, config: &RunConfig) -> RunFinished {
         move |line| recipe.write_stderr_line(line)
     })
     .with_vfs(use_vfs);
+    // A program that can start workers gets what the host needs to
+    // compile it again, for workers that the host can end by force.
+    let seed = if crate::workers::can_start_workers(&component) {
+        let source = match in_memory {
+            Some(bytes) => crate::workers::ProgramSource::Bytes(Arc::from(bytes)),
+            None => crate::workers::ProgramSource::Path(config.path.clone()),
+        };
+        seed.with_program(source, config.debug)
+    } else {
+        seed
+    };
     let mut store = Store::new(engine, state.with_worker_seed(seed));
     if interruptible {
         // A store on the interruptible engine traps at its first call
