@@ -4631,6 +4631,17 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     for (let intr in summary.intrinsics) {
       if (intr.name == 'to_string' && intr.call.args.length == 1) {
         this.registerToStringOperand(intr.call.args[0], model, resolveType);
+      } else if (intr.name == 'function_id' && intr.call.args.length == 1) {
+        // Lowering does not lower the argument, so no function value
+        // of the summary stands for it: the function it names gets its
+        // wrapper and its number here.
+        let named = intr.call.args[0];
+        if (named is Identifier && model.isFunctionValueRef(named)) {
+          let type = model.getNodeType(named);
+          if (type != null) {
+            this.discoverIdentifierReferenceAsValue(named, model, resolveType(type));
+          }
+        }
       } else {
         this.#noteIntrinsicEqTargets(intr.call, model, resolveType);
       }
