@@ -164,6 +164,12 @@ worker's loop that never awaits, `isCancelled` stays false after the parent has
 asked the worker to stop, until a `checkCancellation()` has learned of the
 request.
 
+A worker that neither awaits nor calls `checkCancellation()` never learns of
+the request. The host ends such a worker by force when it was started with the
+`killAfter` option, as in `spawn(search, {killAfter: seconds(1)})`: once that
+time has passed since the request, the worker stops wherever it is, and none
+of its `cancel` or `finally` blocks run.
+
 Cancellation is delivered at exactly three sites: entering an `await`, resuming
 from one, and `checkCancellation()`. Each raises only if the current scope has
 been cancelled through some group's `cancel()`. There is no way to raise a

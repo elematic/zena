@@ -428,6 +428,10 @@ interface workers {
     /// It did not start: the program does not export `zena-worker`, or
     /// could not be instantiated again. `message` says which.
     failed,
+    /// The host ended it by force, because it was started with
+    /// `kill-after` and was still running that long after its parent
+    /// asked it to stop. None of its code ran after that moment.
+    killed,
   }
 
   record finished {
@@ -456,18 +460,36 @@ interface workers {
     /// `connection` gives it `entry`, `message`, `input` and `output`.
     /// `entry` is a number and `message` is bytes that the program
     /// chose: the host passes both on and reads neither.
-    start: static func(entry: u32, message: list<u8>, input: receiver, output: sender) -> worker;
+    ///
+    /// With `kill-after`, a number of nanoseconds, the host ends the
+    /// worker by force when it is still running that long after it was
+    /// asked to stop: the worker stops wherever it is, none of its code
+    /// runs after that, and it ends as `killed`. Such a worker runs
+    /// code that the host can interrupt, which is slower. On a host
+    /// where `can-kill` answers false, a worker started with
+    /// `kill-after` ends as `failed` without running.
+    start: static func(
+      entry: u32,
+      message: list<u8>,
+      input: receiver,
+      output: sender,
+      kill-after: option<u64>,
+    ) -> worker;
 
     /// Waits for the worker to end. Waiting again gives the same answer.
     wait: async func() -> finished;
 
     /// Asks the worker to stop: the worker's call of `stopped` returns,
-    /// and `stop-requested` answers true. The host does nothing else to
-    /// the worker, so a worker that calls neither, or does not act on
-    /// the answer, runs on. Asking a worker that has ended, or asking
-    /// twice, does nothing.
+    /// and `stop-requested` answers true. To a worker started without
+    /// `kill-after` the host does nothing else, so a worker that calls
+    /// neither, or does not act on the answer, runs on. Asking a worker
+    /// that has ended, or asking twice, does nothing.
     stop: func();
   }
+
+  /// Whether this host can end a worker of the calling program by
+  /// force, which `start` with `kill-after` needs.
+  can-kill: func() -> bool;
 
   /// In a worker: the number, the bytes and the two ends its parent
   /// passed to `start`. None in a program that is not a worker, and

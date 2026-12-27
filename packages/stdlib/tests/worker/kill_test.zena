@@ -1,0 +1,172 @@
+// Ending a worker of zena:worker by force: the host kills a worker
+// that was started with `killAfter` when it is still running that long
+// after it was asked to stop.
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue } from 'zena:assert';
+import { Own } from 'zena:core';
+import { milliseconds, seconds } from 'zena:time';
+import {
+  ByteReceiver,
+  ByteSender,
+  Receiver,
+  Sender,
+  WorkerOutcome,
+  byteChannel,
+  canKillWorkers,
+  spawn,
+  startWorker,
+} from 'zena:worker';
+
+/** What a worker here sends from its `cancel` block. */
+let goodbye = -1;
+
+/**
+ * Says that it runs, and then loops without awaiting and without
+ * calling `checkCancellation()`, so no request to stop reaches it. It
+ * does not await the send, so that a parent which has received the 1
+ * knows that the loop is all this function has left.
+ */
+async function neverChecks(numbers: Own<Receiver<i32>>, replies: Own<Sender<i32>>): Future<void> {
+  replies.send(1);
+  var rounds = 0;
+  while (true) {
+    rounds += 1;
+  }
+}
+
+/** `neverChecks` for byte channels, without the message. */
+async function neverChecksBytes(input: Own<ByteReceiver>, output: Own<ByteSender>): Future<void> {
+  var rounds = 0;
+  while (true) {
+    rounds += 1;
+  }
+}
+
+/**
+ * Answers each number with its double. When it is cancelled it sends
+ * `goodbye` and returns.
+ */
+async function doubles(numbers: Own<Receiver<i32>>, replies: Own<Sender<i32>>): Future<void> {
+  try {
+    for await (let number in numbers) {
+      await replies.send(number * 2);
+    }
+  } cancel {
+    shielded {
+      await replies.send(goodbye);
+    }
+  }
+}
+
+/**
+ * As `doubles`, but after `goodbye` its `cancel` block waits for a
+ * number, shielded. The parent sends none, so the worker waits there
+ * for good: it is asked to stop, it is not running, and it does not
+ * end.
+ */
+async function waitsInCleanup(numbers: Own<Receiver<i32>>, replies: Own<Sender<i32>>): Future<void> {
+  try {
+    for await (let number in numbers) {
+      await replies.send(number * 2);
+    }
+  } cancel {
+    shielded {
+      await replies.send(goodbye);
+      await numbers.receive();
+    }
+  }
+}
+
+export let tests = suite('worker kill', () => {
+  test('this host can end a worker by force', () => {
+    isTrue(canKillWorkers());
+  });
+
+  test('a worker that never checks is killed after it is asked to stop', async () => {
+    let worker = spawn(neverChecks, {killAfter: milliseconds(50)});
+    if (let (true, reply) = await worker.receive()) {
+      equal(reply, 1);
+    } else {
+      isTrue(false, 'the worker did not start');
+    }
+    worker.stop();
+    // The worker's output closes when the host has ended the worker.
+    if (let (true, reply) = await worker.receive()) {
+      isTrue(false, `a reply from a worker that only loops: ${reply}`);
+    }
+    // No failure: the program asked for this ending.
+    await worker.join();
+    equal((await worker.wait()).outcome, WorkerOutcome.Killed);
+  });
+
+  test('a worker that waits in its cancel block is killed there', async () => {
+    let worker = spawn(waitsInCleanup, {killAfter: milliseconds(50)});
+    isTrue(await worker.send(21));
+    if (let (true, reply) = await worker.receive()) {
+      equal(reply, 42);
+    } else {
+      isTrue(false, 'no reply to 21');
+    }
+    worker.stop();
+    if (let (true, reply) = await worker.receive()) {
+      equal(reply, goodbye);
+    } else {
+      isTrue(false, 'the cancel block sent nothing');
+    }
+    // The worker's output closes when the host has ended the worker.
+    if (let (true, reply) = await worker.receive()) {
+      isTrue(false, `a reply after goodbye: ${reply}`);
+    }
+    await worker.join();
+    equal((await worker.wait()).outcome, WorkerOutcome.Killed);
+  });
+
+  test('a worker that stops in time is not killed', async () => {
+    let worker = spawn(doubles, {killAfter: seconds(60)});
+    isTrue(await worker.send(21));
+    if (let (true, reply) = await worker.receive()) {
+      equal(reply, 42);
+    } else {
+      isTrue(false, 'no reply to 21');
+    }
+    worker.stop();
+    if (let (true, reply) = await worker.receive()) {
+      equal(reply, goodbye);
+    } else {
+      isTrue(false, 'the cancel block sent nothing');
+    }
+    await worker.join();
+    equal((await worker.wait()).outcome, WorkerOutcome.Stopped);
+  });
+
+  test('a worker that is never asked to stop is not killed', async () => {
+    let worker = spawn(doubles, {killAfter: milliseconds(0)});
+    isTrue(await worker.send(4));
+    if (let (true, reply) = await worker.receive()) {
+      equal(reply, 8);
+    } else {
+      isTrue(false, 'no reply to 4');
+    }
+    worker.close();
+    await worker.join();
+    equal((await worker.wait()).outcome, WorkerOutcome.Returned);
+  });
+
+  test('dropping a worker that never checks kills it', async () => {
+    // The program keeps the sending end of the worker's input, so the
+    // input stays open and nothing but the host ends the worker.
+    let (input, inputEnd) = byteChannel();
+    let (outputEnd, output) = byteChannel();
+    dropsWorker(inputEnd, outputEnd);
+    // The worker's output closes when the host has ended the worker.
+    if (let (true, message) = await output.receive()) {
+      isTrue(false, `a message from a worker that only loops: ${message.length} bytes`);
+    }
+    isFalse(input.isClosed, 'the input closed');
+  });
+});
+
+/** Starts a worker that only loops on the two ends and drops its handle at once. */
+function dropsWorker(input: Own<ByteReceiver>, output: Own<ByteSender>): void {
+  let handle = startWorker(neverChecksBytes, input, output, {killAfter: milliseconds(50)});
+}

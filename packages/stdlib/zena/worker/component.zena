@@ -28,8 +28,16 @@
  * worker: the entry is cancelled at its next `await`, as a member of a
  * `TaskGroup` is when the group is cancelled. An entry in a long loop
  * that does not await calls `checkCancellation()` of `zena:async` in
- * the loop, and is cancelled there. Nothing stops a worker that does
- * neither.
+ * the loop, and is cancelled there.
+ *
+ * A worker that does neither runs on after it is asked to stop, unless
+ * it was started with `killAfter`: `spawn(solve, {killAfter:
+ * milliseconds(100)})`. The host ends such a worker by force when it is
+ * still running that long after it was asked to stop. The worker stops
+ * wherever it is, none of its `cancel` or `finally` blocks run after
+ * that, and it ends as `WorkerOutcome.Killed`. A worker started this
+ * way runs slower code, because the host can only interrupt code that
+ * checks for it at every loop and call.
  *
  * `await worker.join()` waits for the worker to end, and throws if it
  * failed. When the worker's entry threw an error, `join()` throws a
@@ -150,6 +158,7 @@ import {
   Finished,
   Worker as HostWorker,
   WorkerOutcome,
+  canKill as hostCanKill,
   cancelled as hostCancelled,
   connection as hostConnection,
   fail as hostFail,
@@ -186,6 +195,7 @@ import {
   messageEnds,
   messageStart,
 } from './message.zena';
+import {TimeSpan} from 'zena:time';
 
 export {Finished, WorkerOutcome} from 'zena:host/workers';
 export {MessageReader, MessageWriter, decode, encode} from './message.zena';
@@ -866,8 +876,9 @@ function failureOf(finished: Finished): Error | null {
   let outcome = finished.outcome;
   return match (outcome) {
     case WorkerOutcome.Returned: null
-    // The program asked for this ending, so it is no failure.
+    // The program asked for these two endings, so they are no failure.
     case WorkerOutcome.Stopped: null
+    case WorkerOutcome.Killed: null
     case WorkerOutcome.Exited:
       if (finished.exitCode == 0) null
       else new WorkerError(outcome, `the worker exited with code ${finished.exitCode}`)
@@ -931,7 +942,10 @@ export resource class WorkerHandle {
    * `TaskGroup` is by `cancel()`. The entry unwinds at its next
    * `await`, its `try … cancel { }` blocks run, and the worker ends as
    * `WorkerOutcome.Stopped`. A worker that neither awaits nor calls
-   * `checkCancellation()` runs on.
+   * `checkCancellation()` runs on, unless it was started with
+   * `killAfter`: the host ends that worker by force when it is still
+   * running that long after this call, and it ends as
+   * `WorkerOutcome.Killed`.
    * `stop()` does not wait: `join()` does. Stopping a worker that has
    * ended, or stopping twice, does nothing.
    *
@@ -975,9 +989,73 @@ function startHostWorker(
   entry: i32,
   message: FixedArray<u8>,
   input: Own<HostReceiver>,
-  output: Own<HostSender>
+  output: Own<HostSender>,
+  killAfter: Option<u64>
 ) {
-  return HostWorker.start(entry as u32, message, input, output);
+  return HostWorker.start(entry as u32, message, input, output, killAfter);
+}
+
+/**
+ * Whether this host can end a worker by force, which a worker started
+ * with `killAfter` needs. Starting one on a host that cannot throws.
+ */
+export function canKillWorkers(): boolean {
+  return hostCanKill();
+}
+
+/**
+ * How `startWorker` starts a worker.
+ */
+export type StartOptions = {
+  /**
+   * End the worker by force when it is still running this long after it
+   * was asked to stop: by `stop()`, by dropping it, or by cancelling the
+   * task group it was started in. The time is for the worker's `cancel`
+   * and `finally` blocks. With a span of zero or less the worker is
+   * ended as soon as the host notices the request.
+   *
+   * The worker stops wherever it is and none of its code runs after
+   * that. Its channel ends close, and it ends as `WorkerOutcome.Killed`.
+   * What it had written to a file stays as far as it got.
+   *
+   * A worker started with this option runs code that the host can
+   * interrupt, which is slower: on wasmtime the host compiles the
+   * program a second time, with a check in every loop and at every
+   * call. If absent, the host never ends the worker by force.
+   */
+  killAfter?: TimeSpan,
+};
+
+/**
+ * How `spawn` and `spawnWorker` start a worker.
+ */
+export type SpawnOptions = {
+  /**
+   * How many messages the worker's input holds, and how many its
+   * output holds. 16 if absent.
+   */
+  capacity?: i32,
+  /** As `StartOptions.killAfter`. */
+  killAfter?: TimeSpan,
+};
+
+/**
+ * `killAfter` of a worker's options as the host takes it, in
+ * nanoseconds. Throws on a host that cannot end a worker by force, so
+ * that a program which depends on that finds out when it starts the
+ * worker and not when the worker fails to stop.
+ */
+function hostKillAfter(killAfter: Option<TimeSpan>): Option<u64> {
+  if (let (true, span) = killAfter) {
+    if (!hostCanKill()) {
+      throw new WorkerError(
+        WorkerOutcome.Failed,
+        'this host cannot end a worker by force, which `killAfter` asks for'
+      );
+    }
+    return some((if (span.isPositive()) span as i64 else 0 as i64) as u64);
+  }
+  return none;
 }
 
 /** The start message of a worker whose entry takes byte ends: nothing. */
@@ -991,16 +1069,33 @@ function noStartMessage() {
  * `startWorker(count, input, output)`. Several
  * workers started on clones of one receiver share its messages: each
  * message goes to one of them.
+ *
+ * `startWorker(count, input, output, {killAfter: milliseconds(100)})`
+ * starts a worker that the host ends by force when it does not stop
+ * (`StartOptions`). It throws a `WorkerError` on a host that cannot do
+ * that (`canKillWorkers`).
  */
 export function startWorker(
   entry: FunctionId<WorkerEntry>,
   input: Own<ByteReceiver>,
-  output: Own<ByteSender>
+  output: Own<ByteSender>,
+  options: StartOptions = {}
 ): Own<WorkerHandle>
   requires (!input.isClosed && !output.isClosed)
 {
+  var killAfter: Option<TimeSpan> = none;
+  if (let {killAfter as span} = options) {
+    killAfter = some(span);
+  }
+  let hostKill = hostKillAfter(killAfter);
   return new WorkerHandle(
-    startHostWorker(entry as i32, noStartMessage(), input.[takeHost](), output.[takeHost]())
+    startHostWorker(
+      entry as i32,
+      noStartMessage(),
+      input.[takeHost](),
+      output.[takeHost](),
+      hostKill
+    )
   );
 }
 
@@ -1072,19 +1167,33 @@ export resource class ByteWorker {
 
 /**
  * Starts a worker that runs the function `entry` names, a top-level
- * function: `spawnWorker(echo)`. Its input and output channels each
- * hold up to `capacity` messages. A worker that could not start is
- * reported by `wait()`, as `WorkerOutcome.Failed`.
+ * function: `spawnWorker(echo)`. `options` says how many messages its
+ * input and output channels each hold, and whether the host ends it by
+ * force when it does not stop (`SpawnOptions`). A worker that could not
+ * start is reported by `wait()`, as `WorkerOutcome.Failed`.
  */
 export function spawnWorker(
   entry: FunctionId<WorkerEntry>,
-  capacity: i32 = defaultCapacity
-): Own<ByteWorker>
-  requires (capacity > 0)
-{
+  options: SpawnOptions = {}
+): Own<ByteWorker> {
+  let {capacity = defaultCapacity} = options;
+  if (capacity <= 0) {
+    throw new Error(`a worker's channels hold at least one message, not ${capacity}`);
+  }
+  var killAfter: Option<TimeSpan> = none;
+  if (let {killAfter as span} = options) {
+    killAfter = some(span);
+  }
+  let hostKill = hostKillAfter(killAfter);
   let (toWorker, workerInput) = hostChannel(capacity as u32);
   let (workerOutput, fromWorker) = hostChannel(capacity as u32);
-  let host = startHostWorker(entry as i32, noStartMessage(), workerInput, workerOutput);
+  let host = startHostWorker(
+    entry as i32,
+    noStartMessage(),
+    workerInput,
+    workerOutput,
+    hostKill
+  );
   return new ByteWorker(
     new WorkerHandle(host),
     new ByteSender(toWorker),
@@ -1245,22 +1354,39 @@ function numberOfBytes(bytes: FixedArray<u8>) requires (bytes.length == 4) {
  * `hashFiles(paths: Own<Receiver<String>>, hashes: Own<Sender<FileHash>>)`
  * the result is an `Own<Worker<String, FileHash>>`.
  *
- * The worker's input and output each hold up to `capacity` values. A
- * worker that could not start is reported by `wait()`, as
- * `WorkerOutcome.Failed`.
+ * `options` says how many values the worker's input and output each
+ * hold, and whether the host ends the worker by force when it does not
+ * stop (`SpawnOptions`):
+ * `spawn(solve, {killAfter: milliseconds(100)})`. With `killAfter`,
+ * `spawn` throws a `WorkerError` on a host that cannot end a worker by
+ * force (`canKillWorkers`). A worker that could not start is reported
+ * by `wait()`, as `WorkerOutcome.Failed`.
  */
 export function spawn<scoped In extends Sendable, scoped Out extends Sendable>(
   entry: FunctionId<(input: Own<Receiver<In>>, output: Own<Sender<Out>>) => Future<void>>,
-  capacity: i32 = defaultCapacity
-): Own<Worker<In, Out>>
-  requires (capacity > 0)
-{
+  options: SpawnOptions = {}
+): Own<Worker<In, Out>> {
+  let {capacity = defaultCapacity} = options;
+  if (capacity <= 0) {
+    throw new Error(`a worker's channels hold at least one value, not ${capacity}`);
+  }
+  var killAfter: Option<TimeSpan> = none;
+  if (let {killAfter as span} = options) {
+    killAfter = some(span);
+  }
+  let hostKill = hostKillAfter(killAfter);
   let (toWorker, workerInput) = hostChannel(capacity as u32);
   let (workerOutput, fromWorker) = hostChannel(capacity as u32);
   // The worker starts at the runner for these two types, and gets the
   // entry's number as its start message.
   let runner = functionId<TypedRunner<In, Out>>(runTyped);
-  let host = startHostWorker(runner as i32, bytesOfNumber(entry as i32), workerInput, workerOutput);
+  let host = startHostWorker(
+    runner as i32,
+    bytesOfNumber(entry as i32),
+    workerInput,
+    workerOutput,
+    hostKill
+  );
   return new Worker<In, Out>(
     new WorkerHandle(host),
     new Sender<In>(new ByteSender(toWorker)),

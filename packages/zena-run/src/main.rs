@@ -136,7 +136,12 @@ fn main() -> Result<()> {
     let state = make_state(&engine)?;
     let mut store = Store::new(
         &engine,
-        state.with_worker_seed(zena_runtime::workers::WorkerSeed::new(make_state)),
+        state.with_worker_seed(
+            zena_runtime::workers::WorkerSeed::new(make_state).with_program(
+                zena_runtime::workers::ProgramSource::Path(path.to_path_buf()),
+                cli.debug,
+            ),
+        ),
     );
     match zena_runtime::component::run_main(&mut store, &linker, &component, &cli.invoke) {
         Ok(results) => {
