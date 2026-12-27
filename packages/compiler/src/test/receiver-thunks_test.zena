@@ -1,0 +1,156 @@
+/**
+ * With `--receiver-thunks` a class's method table reaches a method the
+ * class inherits through a function that casts the receiver to the
+ * class (`docs/design/receiver-thunks.md`). Asserts the emitted WAT:
+ * the copy of a method without its receiver cast, the thunk of each
+ * class that inherits the method, the method tables that name the
+ * thunks, and that none of it appears by default. What the calls do
+ * when run is the execution suite's to check (`test:execution:table`).
+ */
+
+import { suite, test, TestContext } from 'zena:test';
+import { equal, isTrue, isFalse } from 'zena:assert';
+import { readFile } from 'zena:fs';
+import { Regex } from 'zena:regex';
+import { compileFile, Dispatch } from '../lib/compile-file.zena';
+import { stdlibRoot } from './test-utils.zena';
+
+let entry = 'packages/compiler/test-files/receiver-thunks.zena';
+
+async function emitWat(name: String, receiverThunks: boolean, optLevel: i32,
+    dispatch: Dispatch): Future<String> {
+  let outPath = `packages/compiler/out/receiver-thunks-test-${name}.wat`;
+  equal(
+    await compileFile({
+      entry,
+      outPath,
+      target: 'core',
+      stdlibRoot,
+      receiverThunks,
+      dispatch,
+      optLevel,
+    }),
+    0,
+  );
+  return await readFile(outPath);
+}
+
+/** What a build with receiver thunks has and a default build does not. */
+function expectReceiverThunks(text: String) {
+  // `Square.area` casts its receiver, and the copy of it does not.
+  isTrue(functionText(text, 'Square~.area').contains('ref.cast '));
+  let body = functionText(text, 'Square~.area$body');
+  isFalse(body.contains('ref.cast '));
+
+  // `Tile` inherits it: the thunk casts and tail-calls the copy.
+  let tileThunk = functionText(text, 'Square~.area$as$Tile~');
+  isTrue(tileThunk.contains('ref.cast '));
+  isTrue(tileThunk.contains(`return_call $${functionName(body)}`));
+
+  // `Plank` inherits `Strip.area`.
+  let plankThunk = functionText(text, 'Strip~.area$as$Plank~');
+  isTrue(plankThunk.contains('ref.cast '));
+  isTrue(plankThunk.contains(
+      `return_call $${functionName(functionText(text, 'Strip~.area$body'))}`));
+
+  // Those are the only two: `Shape.sides` takes its receiver as
+  // `Shape` and casts nothing, and no class inherits `Plank.sides`.
+  var thunks = 0;
+  for (let part in functions(text)) {
+    if (functionName(part).contains('$as$')) {
+      thunks += 1;
+    }
+  }
+  equal(thunks, 2);
+  isFalse(text.contains('.sides$body'));
+  isFalse(text.contains('.sides$as$'));
+  return [functionName(tileThunk), functionName(plankThunk)];
+}
+
+/** The text of each function of a module's WAT, from the function's name on. */
+function functions(text: String): Array<String> {
+  let parts = text.split('\n  (func $');
+  return parts.slice(1, parts.length);
+}
+
+/**
+ * The text of the function `name`. A class's name in a module is
+ * followed by `~` and a number counted in that module (`Square~2`),
+ * and `name` is written without the numbers: `Square~.area`.
+ */
+function functionText(text: String, name: String): String {
+  let number = new Regex('~[0-9]+');
+  for (let part in functions(text)) {
+    if (number.replaceAll(functionName(part), '~') == name) {
+      return part;
+    }
+  }
+  throw new Error(`no function ${name}`);
+}
+
+/** The index of the function `name` in a module that imports no function. */
+function functionIndex(text: String, name: String): i32 {
+  var index = 0;
+  for (let part in functions(text)) {
+    if (functionName(part) == name) {
+      return index;
+    }
+    index += 1;
+  }
+  throw new Error(`no function ${name}`);
+}
+
+/** The name at the start of a function's text. */
+function functionName(part: String): String {
+  return part.split(' ')[0];
+}
+
+export let tests = suite('receiver thunks', () => {
+  test('a subclass reaches an inherited method through a thunk', async (ctx) => {
+    let text = await emitWat('O1', true, 1, Dispatch.FunctionReference);
+    // The program imports no function, and a method table is the one
+    // thing that makes a reference to a thunk.
+    isFalse(text.contains('(import '));
+    for (let thunk in expectReceiverThunks(text)) {
+      isTrue(text.contains(`    ref.func ${functionIndex(text, thunk)}\n`));
+    }
+  });
+
+  test('with the optimizer too', async (ctx) => {
+    expectReceiverThunks(await emitWat('O2', true, 2, Dispatch.FunctionReference));
+  });
+
+  test('and without optimization', async (ctx) => {
+    expectReceiverThunks(await emitWat('O0', true, 0, Dispatch.FunctionReference));
+  });
+
+  test('a direct call with a receiver of the class calls the copy', async (ctx) => {
+    // `super.area(scale)` in `Strip.area`, which the optimizer leaves a call at -O1.
+    let text = await emitWat('O1', true, 1, Dispatch.FunctionReference);
+    let body = functionName(functionText(text, 'Square~.area$body'));
+    isTrue(functionText(text, 'Strip~.area').contains(`call $${body}`));
+    isTrue(functionText(text, 'Strip~.area$body').contains(`call $${body}`));
+  });
+
+  test('a function of the same form that is not a method has a copy too', async (ctx) => {
+    // `glazeOf` takes a `Shape` and casts it to a `Tile`, and its one
+    // call passes a `Tile`. Nothing calls the function itself any more,
+    // so only the copy is in the module.
+    let text = await emitWat('O1', true, 1, Dispatch.FunctionReference);
+    isFalse(functionText(text, 'glazeOf$body').contains('ref.cast '));
+    isTrue(functionText(text, 'glazeAt').contains('call $glazeOf$body'));
+    isFalse(text.contains('(func $glazeOf '));
+  });
+
+  test('with table dispatch the thunks are in the function table', async (ctx) => {
+    let text = await emitWat('table', true, 1, Dispatch.Table);
+    expectReceiverThunks(text);
+    isFalse(text.contains('ref.func '));
+  });
+
+  test('by default there are no thunks', async (ctx) => {
+    let text = await emitWat('default', false, 1, Dispatch.FunctionReference);
+    isFalse(text.contains('$body'));
+    isFalse(text.contains('$as$'));
+  });
+});

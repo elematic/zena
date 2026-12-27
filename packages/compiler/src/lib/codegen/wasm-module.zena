@@ -2892,19 +2892,25 @@ export final class WasmModule {
    * names is already laid out, so the new entry refers only to smaller
    * indices, which a later group may do. For the specialization pass,
    * which clones a function with a narrower parameter once the
-   * module's types are fixed.
+   * module's types are fixed, and for the receiver thunk pass. A
+   * signature that was made and left out of the layout, because no
+   * function or type used it then, is appended the same way.
    */
   getSignatureLate(params: GrowableArray<ValType>, returns: GrowableArray<ValType>): WasmSignature {
     let key = getSignatureKey(params, returns);
+    var sig: WasmSignature | null = null;
     if (let (true, cached) = this.#signatureCache.get(key)) {
-      return cached;
+      if (cached.index >= 0) {
+        return cached;
+      }
+      sig = cached;
     }
-    let sig = new WasmSignature(params, returns);
-    sig.index = this.types.length;
-    this.types.push(sig);
+    let late = sig ?? new WasmSignature(params, returns);
+    late.index = this.types.length;
+    this.types.push(late);
     this.typeRecGroupSizes.push(1);
-    this.#signatureCache[key] = sig;
-    return sig;
+    this.#signatureCache[key] = late;
+    return late;
   }
 
   /** The interned signature with these params and results, or null. Never creates one. */

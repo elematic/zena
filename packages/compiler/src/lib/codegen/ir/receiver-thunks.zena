@@ -1,0 +1,355 @@
+/**
+ * Receiver thunks (docs/design/receiver-thunks.md): a method that a
+ * subclass inherits is reached from the subclass's method table
+ * through a function that casts the receiver to the subclass.
+ *
+ * A method that overrides one of a superclass takes its receiver at
+ * the type of the class that declared the method first, and casts it
+ * to its own class before anything else. In Wasmtime that cast is one
+ * comparison when the object is of exactly that class, and a call into
+ * the runtime when it is of a subclass
+ * (docs/design/struct-finality.md).
+ *
+ * This pass runs in `ModuleGenerator.compile` after the optimizing
+ * passes, with dead slots and dead functions gone. A method here is a
+ * function whose first parameter has one use, a `ref_cast` to a
+ * subtype of the parameter's struct. For such a method:
+ *
+ *   - its body is a copy of it that takes the receiver at the type it
+ *     cast to, and has no cast. It is made when a table or a call
+ *     below needs it;
+ *   - in the method table of each class below the one it casts to, a
+ *     thunk takes its place: a function with the method's signature
+ *     that casts the receiver to that class and tail-calls the body.
+ *     Only objects of exactly that class hold the table, so the cast
+ *     is the comparison;
+ *   - a direct call of it whose receiver already has the type it casts
+ *     to, or a subtype, calls the body.
+ *
+ * The method itself is not changed. It stays in the table of its own
+ * class, and the harvest that follows this pass removes it when
+ * nothing names it any more.
+ *
+ * Determinism: classes in `WasmModule.classInfos` order and slots in
+ * table order, then bodies and instructions in id order; the hash
+ * containers are only queried.
+ */
+import { HashMap, HashSet } from 'zena:collections';
+import { growable } from 'zena:core';
+import { IrBody, IrOp, IrRefFunc, IrScratch, buildUseLists } from './ir.zena';
+import { IrBuilder } from './builder.zena';
+import { verifyIr } from './verifier.zena';
+import { WasmModule, WasmFunction, WasmStruct } from '../wasm-module.zena';
+import { ValType, ValTypeExactRef, ValTypeRef } from '../wasm.zena';
+
+/** What `addReceiverThunks` made. */
+export final class ReceiverThunkCounts {
+  /** Methods copied without their receiver cast. */
+  var bodies = 0;
+  /** Thunks put in method tables. */
+  var thunks = 0;
+  /** Direct calls of a method that now call its body. */
+  var calls = 0;
+}
+
+/**
+ * Adds the bodies and thunks to `wasm`, and their IR to `bodies`, which
+ * is parallel to `wasm.functions`.
+ */
+export function addReceiverThunks(wasm: WasmModule, bodies: GrowableArray<IrBody>,
+    scratch: IrScratch): ReceiverThunkCounts {
+  let pass = new ReceiverThunks(wasm, bodies, scratch);
+  pass.fillTables();
+  pass.retargetCalls();
+  return pass.counts;
+}
+
+/** A function that casts its receiver, and the copy of it that does not. */
+final class CastingMethod {
+  method: WasmFunction;
+  ir: IrBody;
+  /** The `ref_cast` of the receiver in `ir`. */
+  cast: i32;
+  /** The struct the method casts its receiver to. */
+  receiver: WasmStruct;
+  /** The method's body, once something needs it. */
+  var body: WasmFunction | null = null;
+  new(this.method, this.ir, this.cast, this.receiver);
+}
+
+final class ReceiverThunks {
+  counts = new ReceiverThunkCounts();
+  #wasm: WasmModule;
+  #bodies: GrowableArray<IrBody>;
+  #scratch: IrScratch;
+  /** Where each function's IR is in `#bodies`. */
+  #bodyIndex = new HashMap<WasmFunction, i32>();
+  #casting = new HashMap<WasmFunction, CastingMethod>();
+  /** The functions looked at that do not cast their receiver. */
+  #others = new HashSet<WasmFunction>();
+
+  new(this.#wasm, this.#bodies, this.#scratch) {
+    for (var i = 0; i < this.#wasm.functions.length; i += 1) {
+      this.#bodyIndex[this.#wasm.functions[i]] = i;
+    }
+  }
+
+  /** Puts a thunk in each class method table that holds an inherited method. */
+  fillTables(): void {
+    for (let {key, value as info} in this.#wasm.classInfos) {
+      let init = info.vtableGlobal?.initVTable;
+      if (init == null || !init.isClassVTable) {
+        continue;
+      }
+      let ownStruct = info.structType;
+      let thunks = new HashMap<WasmFunction, WasmFunction>();
+      for (var slot = 0; slot < init.funcs.length; slot += 1) {
+        let method = init.funcs[slot];
+        if (let (true, thunk) = thunks.get(method)) {
+          init.funcs[slot] = thunk;
+          continue;
+        }
+        let casting = this.#castingMethod(method);
+        if (casting == null || ownStruct.uid == casting.receiver.uid ||
+            !isSubstruct(ownStruct, casting.receiver)) {
+          continue;
+        }
+        let thunk = this.#makeThunk(casting, ownStruct, key as String);
+        thunks[method] = thunk;
+        init.funcs[slot] = thunk;
+      }
+    }
+  }
+
+  /**
+   * Makes each direct call of a method call the method's body, where
+   * the receiver passed has the type the method casts to. The bodies
+   * this makes are appended to the list it walks, so their calls are
+   * looked at too.
+   */
+  retargetCalls(): void {
+    var from = 0;
+    while (from < this.#bodies.length) {
+      let to = this.#bodies.length;
+      for (let index in from..to) {
+        this.#retargetCallsIn(this.#bodies[index]);
+      }
+      from = to;
+    }
+  }
+
+  #retargetCallsIn(body: IrBody): void {
+    let count = body.instCount();
+    for (var inst = 0; inst < count; inst += 1) {
+      let op = body.op(inst);
+      if (op != IrOp.call && op != IrOp.ret_call) {
+        continue;
+      }
+      let callee = body.refTable[body.b[inst]];
+      if (callee is IrRefFunc) {
+        let methodBody = this.#bodyFor(callee.target, body, body.a[inst]);
+        if (methodBody != null) {
+          body.refTable.push(new IrRefFunc(methodBody));
+          body.b[inst] = body.refTable.length - 1;
+          this.counts.calls += 1;
+        }
+      }
+    }
+  }
+
+  /**
+   * The body of `method` when a call in `caller` can call it: the
+   * call's arguments are at `argsAt` in `caller.extra`, and the first
+   * has the type that `method` casts its receiver to. Null otherwise.
+   */
+  #bodyFor(method: WasmFunction, caller: IrBody, argsAt: i32): WasmFunction | null {
+    if (method.isImport || caller.extra[argsAt] == 0) {
+      return null;
+    }
+    let passed = structOf(caller.resultType(caller.extra[argsAt + 1]));
+    let declared = structOf(method.signature.params[0]);
+    // A receiver passed at the type the method declares is the usual
+    // call, and says nothing the method's cast does not check.
+    if (passed == null || declared == null || passed.uid == declared.uid) {
+      return null;
+    }
+    let casting = this.#castingMethod(method);
+    if (casting != null && isSubstruct(passed, casting.receiver)) {
+      return this.#bodyOf(casting);
+    }
+    return null;
+  }
+
+  /** What is known of `method` if it casts its receiver, or null. */
+  #castingMethod(method: WasmFunction): CastingMethod | null {
+    if (let (true, found) = this.#casting.get(method)) {
+      return found;
+    }
+    if (this.#others.has(method)) {
+      return null;
+    }
+    if (let (true, index) = this.#bodyIndex.get(method)) {
+      let ir = this.#bodies[index];
+      let cast = receiverCastOf(ir, this.#scratch);
+      if (cast >= 0) {
+        let receiver = structOf(ir.resultType(cast));
+        if (receiver != null) {
+          let found = new CastingMethod(method, ir, cast, receiver);
+          this.#casting[method] = found;
+          return found;
+        }
+      }
+    }
+    this.#others.add(method);
+    return null;
+  }
+
+  /** The copy of a method without the cast of its receiver, made the first time. */
+  #bodyOf(casting: CastingMethod): WasmFunction {
+    let made = casting.body;
+    if (made != null) {
+      return made;
+    }
+    let {method, cast} = casting;
+    let copy = casting.ir.clone(true);
+    let receiver = copy.blocks[0].params[0];
+    let receiverType = copy.resultType(cast) as ValType;
+    copy.typeId[receiver] = copy.typeId[cast];
+    let count = copy.instCount();
+    for (var inst = 0; inst < count; inst += 1) {
+      if (copy.op(inst) != IrOp.nop) {
+        copy.rewriteValueOperands(inst, (value) => if (value == cast) receiver else value);
+      }
+    }
+    copy.opcode[cast] = IrOp.nop as i32;
+    copy.typeId[cast] = -1;
+    copy.a[cast] = -1;
+    copy.b[cast] = -1;
+
+    let params = new GrowableArray<ValType>();
+    for (let param in method.signature.params) {
+      params.push(param);
+    }
+    params[0] = receiverType;
+    let signature = this.#wasm.getSignatureLate(params, method.signature.returns);
+    let body = this.#add(new WasmFunction(signature, null, method.model),
+        `${nameOf(method)}$body`, copy);
+    casting.body = body;
+    this.counts.bodies += 1;
+    return body;
+  }
+
+  /**
+   * The function for a method in the method table of the class with
+   * the key `classKey`, whose struct is `ownStruct`: it casts the
+   * receiver to that struct and tail-calls the method's body.
+   */
+  #makeThunk(casting: CastingMethod, ownStruct: WasmStruct, classKey: String): WasmFunction {
+    let {method} = casting;
+    let body = this.#bodyOf(casting);
+    let b = new IrBuilder();
+    let entry = b.newBlock();
+    let params = new GrowableArray<i32>();
+    for (let param in method.signature.params) {
+      params.push(b.blockParam(entry, param));
+    }
+    b.switchTo(entry);
+    let ownType: ValType = new ValTypeRef(ownStruct);
+    let args = growable<i32>([b.emit(IrOp.ref_cast, ownType, params[0], b.internType(ownType))]);
+    for (var i = 1; i < params.length; i += 1) {
+      args.push(params[i]);
+    }
+    b.retCall(b.addRef(new IrRefFunc(body)), args);
+
+    let thunk = this.#add(new WasmFunction(method.signature, null, method.model),
+        `${nameOf(method)}$as$${classKey}`, b.finish());
+    // A method table names it, so the module has to declare it.
+    thunk.isReferenceTaken = true;
+    this.counts.thunks += 1;
+    return thunk;
+  }
+
+  /** Adds `made` to the module with the name `name` and the IR `ir`. */
+  #add(made: WasmFunction, name: String, ir: IrBody): WasmFunction {
+    let errors = verifyIr(ir, this.#scratch);
+    if (errors.length > 0) {
+      var message = `zir verify failed for the receiver thunk pass's ${name}:`;
+      for (let error in errors) {
+        message = `${message}\n  ${error}`;
+      }
+      throw new Error(message);
+    }
+    made.name = name;
+    made.index = this.#wasm.functionImports.length + this.#wasm.functions.length;
+    this.#wasm.addFunction(made);
+    this.#bodyIndex[made] = this.#bodies.length;
+    this.#bodies.push(ir);
+    return made;
+  }
+}
+
+/**
+ * The instruction that casts the first parameter of `body` to a
+ * subtype of its struct, when that cast is the parameter's one use.
+ * -1 otherwise.
+ */
+function receiverCastOf(body: IrBody, scratch: IrScratch): i32 {
+  if (body.blocks.length == 0 || body.blocks[0].params.length == 0) {
+    return -1;
+  }
+  let receiver = body.blocks[0].params[0];
+  let declared = body.resultType(receiver);
+  if (!(declared is ValTypeRef)) {
+    return -1;
+  }
+  scratch.enter();
+  let users = buildUseLists(body, scratch);
+  let cast = if (users.count(receiver) == 1) users.at(receiver, 0) else -1;
+  scratch.exit();
+  if (cast < 0 || body.op(cast) != IrOp.ref_cast || body.a[cast] != receiver) {
+    return -1;
+  }
+  let narrowed = body.resultType(cast);
+  if (!(narrowed is ValTypeRef)) {
+    return -1;
+  }
+  let from = structOf(declared);
+  let to = structOf(narrowed);
+  if (from == null || to == null || from.uid == to.uid || !isSubstruct(to, from)) {
+    return -1;
+  }
+  return cast;
+}
+
+/** The struct that a reference type which cannot be null names, or null. */
+function structOf(type: ValType | null): WasmStruct | null {
+  if (type is ValTypeRef) {
+    let {target} = type;
+    if (target is WasmStruct) {
+      return target;
+    }
+  } else if (type is ValTypeExactRef) {
+    let {target} = type;
+    if (target is WasmStruct) {
+      return target;
+    }
+  }
+  return null;
+}
+
+/** Whether `sub` is `ancestor`, or has it among its supertypes. */
+function isSubstruct(sub: WasmStruct, ancestor: WasmStruct): boolean {
+  var current: WasmStruct | null = sub;
+  while (current != null) {
+    let level = current;
+    if (level.uid == ancestor.uid) {
+      return true;
+    }
+    current = level.superStruct;
+  }
+  return false;
+}
+
+function nameOf(method: WasmFunction): String {
+  return method.name ?? 'anonymous';
+}

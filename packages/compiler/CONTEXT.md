@@ -546,9 +546,16 @@ put it in front of a small program: five tests failed there unnoticed
 (#526). The `-O2` run follows the `-O1` one rather than running beside
 it, to keep CI's peak memory where it was.
 
-A third run, `test:execution:table`, is the `-O2` run with
-`ZENA_DISPATCH=table`: calls through method tables and closures are
-`call_indirect`s (`docs/design/table-dispatch.md`). It writes to
-`out/test-exec-O2-table`. A code generator option that changes how
-every program is compiled needs a run like it, since no unit test sees
-what the option does to a program nobody thought of.
+A third run, `test:execution:table`, is the `-O2` run with the two code
+generator options that are off by default. With `ZENA_DISPATCH=table`,
+calls through method tables and closures are `call_indirect`s
+(`docs/design/table-dispatch.md`). With `ZENA_RECEIVER_THUNKS=1`, a
+class's method table reaches an inherited method through a function
+that casts the receiver to the class
+(`docs/design/receiver-thunks.md`). It writes to
+`out/test-exec-O2-table-thunks`. A code generator option that changes
+how every program is compiled needs a run like it, since no unit test
+sees what the option does to a program nobody thought of. The two
+options share the run, to keep the suite at three runs: when it fails
+and the other two pass, run `test:execution` with one variable set to
+find which option it is.

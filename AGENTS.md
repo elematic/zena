@@ -450,6 +450,13 @@ Subcommands (`./target/release/zena <subcommand>`):
     `call_indirect`, which Wasmtime runs faster
     (`docs/design/table-dispatch.md`). `ZENA_DISPATCH=table` does the
     same for a build that has no flag for it.
+  - `--receiver-thunks`: A class's method table reaches a method the
+    class inherits through a function that casts the receiver to the
+    class and calls a copy of the method without its own cast of the
+    receiver, which Wasmtime runs slowly for an object of a subclass
+    (`docs/design/receiver-thunks.md`). Off by default.
+    `ZENA_RECEIVER_THUNKS=1` does the same for a build that has no
+    flag for it.
   - `--verify[=default|strict]`: Run the static verifier on reached contract
     clauses and refinement casts, failing on broken clauses or unproved
     `spec` clauses and omitting proved runtime checks from codegen. Does

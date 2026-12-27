@@ -1,0 +1,98 @@
+// Exercises receiver thunks (docs/design/receiver-thunks.md): a method
+// that overrides one of a superclass and is inherited by subclasses.
+//
+// `Square.area` overrides `Shape.area`. `Tile` and `Plank` inherit an
+// `area` they do not declare, `Strip` declares its own and calls
+// `Square`'s with `super`, and `Shape.sides` is overridden by nothing
+// between `Shape` and the classes that inherit it.
+//
+// Each receiver comes out of an array at an index the caller gives, so
+// no call here can be resolved to one function.
+
+class Shape {
+  side: i32;
+  new(this.side);
+
+  area(scale: i32): i32 {
+    return this.side * scale;
+  }
+
+  sides(): i32 {
+    return 0;
+  }
+}
+
+class Square extends Shape {
+  new(side: i32) : super(side);
+
+  area(scale: i32): i32 {
+    return this.side * this.side * scale;
+  }
+}
+
+class Tile extends Square {
+  glaze: i32;
+  new(side: i32, this.glaze) : super(side);
+}
+
+class Strip extends Square {
+  length: i32;
+  new(side: i32, this.length) : super(side);
+
+  area(scale: i32): i32 {
+    return super.area(scale) + this.length;
+  }
+}
+
+class Plank extends Strip {
+  new(side: i32, length: i32) : super(side, length);
+
+  sides(): i32 {
+    return 6;
+  }
+}
+
+function shapes(side: i32): FixedArray<Shape> {
+  return [
+    new Shape(side),
+    new Square(side),
+    new Tile(side, 2),
+    new Strip(side, 3),
+    new Plank(side, 4),
+  ];
+}
+
+export function areaAt(index: i32, side: i32, scale: i32): i32 {
+  return shapes(side)[index].area(scale);
+}
+
+export function tailAreaAt(index: i32, side: i32, scale: i32): i32 {
+  tail return shapes(side)[index].area(scale);
+}
+
+export function sidesAt(index: i32, side: i32): i32 {
+  return shapes(side)[index].sides();
+}
+
+function tiles(side: i32): FixedArray<Tile> {
+  return [new Tile(side, 2), new Tile(side, 5)];
+}
+
+// Not a method, and of the same form as one that overrides: its first
+// parameter is cast and not used again.
+function glazeOf(shape: Shape) {
+  let tile = shape as Tile;
+  return tile.glaze + tile.side;
+}
+
+export function glazeAt(index: i32, side: i32): i32 {
+  return glazeOf(tiles(side)[index]);
+}
+
+export function main(): i32 {
+  var total = 0;
+  for (var index = 0; index < 5; index += 1) {
+    total += areaAt(index, 3, 2) + tailAreaAt(index, 2, 1) + sidesAt(index, 1);
+  }
+  return total;
+}
