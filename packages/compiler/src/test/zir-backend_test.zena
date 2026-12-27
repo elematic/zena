@@ -2427,6 +2427,31 @@ export let tests = suite('zir backend', () => {
         'the multiply is replaced, not kept alongside');
   });
 
+  test('simplify doubles a float with an add', async (ctx) => {
+    let result = await compileWithZir(dedentRaw`
+        let right = (x: f64): f64 => x * 2.0;
+        let left = (x: f64): f64 => 2.0 * x;
+        let single = (x: f32): f32 => x * (2.0 as f32);
+        let tripled = (x: f64): f64 => x * 3.0;
+        export let main = (x: f64): f64 =>
+          right(x) + left(x) + (single(x as f32) as f64) + tripled(x);
+        `);
+    let add = growable<String>(['f64.add']);
+    let multiply = growable<String>(['f64.mul', 'f64.const']);
+    assertFunctionUses(result, '$right', add, 'x * 2.0 becomes x + x');
+    assertFunctionOmits(result, '$right', multiply,
+        'neither the multiply nor its constant is left');
+    assertFunctionUses(result, '$left', add, '2.0 * x becomes x + x');
+    assertFunctionOmits(result, '$left', multiply,
+        'neither the multiply nor its constant is left');
+    assertFunctionUses(result, '$single', growable<String>(['f32.add']),
+        'an f32 is doubled the same way');
+    assertFunctionOmits(result, '$single', growable<String>(['f32.mul']),
+        'the f32 multiply is replaced');
+    assertFunctionUses(result, '$tripled', growable<String>(['f64.mul']),
+        'a factor other than two keeps its multiply');
+  });
+
   test('simplify folds self-cancelling xor', async (ctx) => {
     let result = await compileWithZir(dedentRaw`
         let f = (x: i32): i32 => x ^ x;

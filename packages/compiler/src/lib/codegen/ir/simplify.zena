@@ -295,6 +295,29 @@ function runSimplifyOn(body: IrBody, scratch: IrScratch): i32 {
       continue;
     }
 
+    // --- floats ---
+    // x * 2.0 => x + x. Doubling a float is exact, so the two give the
+    // same result for every x, zeros, infinities and NaN included, and
+    // processors add faster than they multiply. The constant is left
+    // for DCE.
+    if (op == IrOp.f64_mul || op == IrOp.f32_mul) {
+      let constOp = if (op == IrOp.f64_mul) IrOp.const_f64 else IrOp.const_f32;
+      let addOp = if (op == IrOp.f64_mul) IrOp.f64_add else IrOp.f32_add;
+      let aTwo = body.op(av) == constOp && body.constF64[body.a[av]] == 2.0;
+      let bTwo = body.op(bv) == constOp && body.constF64[body.a[bv]] == 2.0;
+      if (aTwo != bTwo) {
+        let doubled = if (aTwo) bv else av;
+        let two = if (aTwo) av else bv;
+        body.opcode[inst] = addOp as i32;
+        body.a[inst] = doubled;
+        body.b[inst] = doubled;
+        useCount[doubled] += 1;
+        useCount[two] -= 1;
+        rewrites += 1;
+        continue;
+      }
+    }
+
     // --- unary ---
     if (op == IrOp.i32_eqz) {
       // eqz(eqz(x)) normalizes an already-boolean x back to itself.
