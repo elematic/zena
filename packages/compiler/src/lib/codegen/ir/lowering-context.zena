@@ -1870,7 +1870,13 @@ export final class LoweringContext {
           this.recordDispatchRead(d, field.name as String, record),
           field.type));
     }
-    this.explodedRecords[record] = new ExplodedRecord(d, values);
+    // Only cache the read fields when emitted in `record`'s defining block;
+    // caching reads emitted in a descendant block would leak non-dominating
+    // SSA values into sibling blocks that also unpack `record`.
+    if (record >= 0 && record < this.b.body.instBlock.length &&
+        this.b.body.instBlock[record] == this.b.currentBlock()) {
+      this.explodedRecords[record] = new ExplodedRecord(d, values);
+    }
     return values;
   }
 
