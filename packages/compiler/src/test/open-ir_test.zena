@@ -2271,4 +2271,41 @@ export class Counter {
     compileForVerification(prog, 'core', interner, sink);
     isTrue(sink.received.length >= 4);
   });
+
+  test('exploding loop-carried generic record params preserves SSA dominance across sibling branches', async () => {
+    let source = `
+type Pair = { a: i32, b: i32 };
+
+class Box<T> {
+  items: FixedArray<T>;
+  new(this.items);
+
+  pick(flag: boolean, idx: i32): T {
+    let base = this.items[idx];
+    var cur = base;
+    var i = 0;
+    while (i < 2) {
+      if (flag) {
+        cur = base;
+      } else {
+        cur = this.items[i];
+      }
+      i += 1;
+    }
+    return cur;
+  }
+}
+
+export function run(flag: boolean): i32 {
+  let box = new Box<Pair>([{ a: 1, b: 2 }, { a: 3, b: 4 }]);
+  let p = box.pick(flag, 0);
+  return p.a + p.b;
+}
+`;
+    let (prog, interner) = await checkedProgram(source, true);
+    let watGen = new WatGenerator('core', false, 2);
+    watGen.interner = interner;
+    let wat = watGen.generate(prog);
+    isTrue(wat.length > 0);
+  });
 });
