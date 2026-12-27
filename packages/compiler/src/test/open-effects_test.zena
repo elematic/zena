@@ -1,0 +1,427 @@
+/**
+ * Pre-reachability Open ZIR program collection (`open-program.zena`),
+ * read/write bounds (`open-writes.zena`), and effect projection
+ * (`open-effects.zena`) tests, including parity checks against AST
+ * `PurityAnalysis`.
+ */
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue } from 'zena:assert';
+import { growable } from 'zena:core';
+import { HashMap } from 'zena:collections';
+import {
+  ClassDeclaration, FunctionDeclaration, FunctionExpression, MethodDefinition,
+  Node,
+} from '../lib/ast.zena';
+import { PurityAnalysis } from '../lib/analysis/purity.zena';
+import { checkCompilation } from '../lib/compiler.zena';
+import { CompilationUnit, Program } from '../lib/program.zena';
+import { ModelIndex } from '../lib/semantic-model.zena';
+import { ClassType } from '../lib/types.zena';
+import { getClassKey } from '../lib/codegen/codegen-utils.zena';
+import {
+  OpenFunction, OpenProgram, collectOpenProgramUnits,
+  collectReachableOpenProgram,
+} from '../lib/codegen/ir/open-program.zena';
+import {
+  OpenCause, OpenWriteBound, OpenWriteBounds, OpenWriteOptions,
+} from '../lib/codegen/ir/open-writes.zena';
+import {
+  describeOpenCause, openEffectsOf,
+} from '../lib/codegen/ir/open-effects.zena';
+import {
+  PlainHost, errorDiagnostics, makeStdlibCompiler,
+} from './test-utils.zena';
+
+async function checkSources(
+  files: HashMap<String, String>,
+  entryPath: String,
+): Future<(Program, ModelIndex, PurityAnalysis)> {
+  let host = new PlainHost();
+  for (let {key as path, value as content} in files) {
+    host.addFile(path, content);
+  }
+  let compiler = makeStdlibCompiler(host);
+  let compileRes = await compiler.compile({ entry: entryPath, target: 'core' });
+  let checked = checkCompilation(compileRes);
+  let errs = errorDiagnostics(checked.diagnostics);
+  if (errs.length > 0) {
+    throw new Error(`typecheck failed: ${errs[0].message}`);
+  }
+  let units = new Array<CompilationUnit>();
+  var entryUnit: CompilationUnit | null = null;
+  for (let file in compileRes.files) {
+    if (let (true, res) = checked.results.get(file.path)) {
+      let u: CompilationUnit = { ast: file.ast, model: res.model };
+      units.push(u);
+      if (file.path == entryPath) {
+        entryUnit = u;
+      }
+    }
+  }
+  let prog = new Program(units, entryUnit);
+  let purity = new PurityAnalysis(checked.sharedState.modelIndex, checked.sharedState.wellKnownTypes);
+  return (prog, checked.sharedState.modelIndex, purity);
+}
+
+function boundOf(bounds: OpenWriteBounds, openProg: OpenProgram, name: String) {
+  let b = bounds.get(findOpenFn(openProg, name));
+  if (b == null) {
+    throw new Error(`OpenWriteBound not found: ${name}`);
+  }
+  return b;
+}
+
+function findOpenFn(openProg: OpenProgram, name: String): OpenFunction {
+  for (let fn in openProg.functions) {
+    if (fn.name == name) {
+      return fn;
+    }
+  }
+  throw new Error(`OpenFunction not found: ${name}`);
+}
+
+export let tests = suite('open ZIR program and effect analysis', () => {
+  test('collects declarations directly and via entry reachability without WasmModule', async () => {
+    let files: HashMap<String, String> = {
+      '/dep.zena' => `
+  export function depHelper(x: i32): i32 {
+    return x + 1;
+  }
+
+  export function unusedDep(x: i32): i32 {
+    return x + 2;
+  }
+  `,
+      '/main.zena' => `
+  import { depHelper } from './dep.zena';
+
+  function reachedPrivate(x: i32): i32 {
+    return depHelper(x);
+  }
+
+  function deadPrivate(x: i32): i32 {
+    return x * 2;
+  }
+
+  export class Box<T> {
+    value: T;
+    new(this.value);
+    getValue(): T {
+      return this.value;
+    }
+  }
+
+  export function entry(): i32 {
+    let b = new Box<i32>(reachedPrivate(5));
+    return b.getValue();
+  }
+  `,
+    };
+    let (prog, _, _) = await checkSources(files, '/main.zena');
+
+    // Direct collection collects all declarations in `/main.zena` (including deadPrivate and generic Box<T>).
+    let direct = collectOpenProgramUnits(prog, growable<String>(['/main.zena']), true);
+    let directNames = new Array<String>();
+    for (let fn in direct.functions) {
+      directNames.push(fn.name);
+    }
+    isTrue(directNames.contains('entry'), 'direct should include entry');
+    isTrue(directNames.contains('reachedPrivate'), 'direct should include reachedPrivate');
+    isTrue(directNames.contains('deadPrivate'), 'direct should include deadPrivate');
+    isTrue(directNames.contains('Box.getValue'), 'direct should include generic class method');
+    isTrue(directNames.contains('Box.<constructor>'), 'direct should include generic constructor');
+    isFalse(directNames.contains('unusedDep'), 'direct should not eagerly collect unrelated dep functions');
+
+    // Reachability from entryPoint collects `entry` -> `reachedPrivate` -> `depHelper` and skips `deadPrivate` / `unusedDep`.
+    let reachable = collectReachableOpenProgram(prog, true);
+    let reachNames = new Array<String>();
+    for (let fn in reachable.functions) {
+      reachNames.push(fn.name);
+    }
+    isTrue(reachNames.contains('entry'), 'reachable should include entry');
+    isTrue(reachNames.contains('reachedPrivate'), 'reachable should include reachedPrivate');
+    isTrue(reachNames.contains('depHelper'), 'reachable should follow imports into depHelper');
+    isTrue(reachNames.contains('Box.getValue'), 'reachable should include Box.getValue');
+    isFalse(reachNames.contains('deadPrivate'), 'reachable should skip deadPrivate');
+    isFalse(reachNames.contains('unusedDep'), 'reachable should skip unusedDep');
+  });
+
+  test('computes per-parameter field write bounds, fresh allocation filtering, and cause chains', async () => {
+    let files: HashMap<String, String> = {
+      '/main.zena' => `
+  let LIMIT: i32 = 100;
+  var counter: i32 = 0;
+
+  export final class Acc {
+    var total: i32;
+    step: i32;
+    new(this.total, this.step);
+
+    bump(n: i32): void {
+      this.total += n;
+    }
+
+    readStep(): i32 {
+      return this.step;
+    }
+
+    readTotal(): i32 {
+      return this.total;
+    }
+  }
+
+  export function pureMath(x: i32): i32 {
+    return x + LIMIT;
+  }
+
+  export function freshLocal(x: i32): i32 {
+    let a = new Acc(0, x);
+    a.bump(x);
+    return a.readTotal();
+  }
+
+  export function mutateFirst(a: Acc, b: Acc): i32 {
+    a.bump(1);
+    return b.readStep();
+  }
+
+  export function readGlobal(): i32 {
+    return counter;
+  }
+
+  export function writeGlobal(x: i32): void {
+    counter = x;
+  }
+
+  export function readMutArr(xs: FixedArray<i32>): i32 {
+    return xs[0];
+  }
+
+  export function writeMutArr(xs: FixedArray<i32>, v: i32): void {
+    xs[0] = v;
+  }
+
+  export function readImmArr(xs: ImmutableArray<i32>): i32 {
+    return xs[0];
+  }
+  `,
+    };
+    let (prog, _, _) = await checkSources(files, '/main.zena');
+    let openProg = collectOpenProgramUnits(prog, growable<String>(['/main.zena']), true);
+    let bounds = new OpenWriteBounds(openProg);
+
+    // Pure math + constant `let` global.
+    let mathBound = boundOf(bounds, openProg, 'pureMath');
+    isTrue(openEffectsOf(mathBound).isPure, 'pureMath should be pure');
+    let mathDeps = mathBound.resultDependsOn;
+    isTrue(mathDeps != null && mathDeps.isEmpty);
+
+    // Immutable `let` field read is pure.
+    let stepBound = boundOf(bounds, openProg, 'Acc.readStep');
+    isTrue(openEffectsOf(stepBound).isPure, 'reading immutable field should be pure');
+
+    // Mutable `var` field read tracks parameter 0 (`this`).
+    let readTotBound = boundOf(bounds, openProg, 'Acc.readTotal');
+    let readTotEff = openEffectsOf(readTotBound);
+    isTrue(readTotEff.changesNothing, 'readTotal changes nothing');
+    isFalse(readTotEff.isPure, 'readTotal reads mutable field');
+    isTrue(readTotEff.mutableRead != null);
+
+    // Fresh local allocation mutation is invisible to callers.
+    let freshBound = boundOf(bounds, openProg, 'freshLocal');
+    isTrue(openEffectsOf(freshBound).isPure, 'mutating and reading fresh local Acc should be pure');
+
+    // `mutateFirst(a, b)` writes `Acc.total` at parameter 0 only (not parameter 1, not anywhere).
+    let mutBound = boundOf(bounds, openProg, 'mutateFirst');
+    let mutEff = openEffectsOf(mutBound);
+    isFalse(mutEff.changesNothing);
+    isTrue(mutEff.effect == null, 'field write on parameter is a write, not an effect');
+    isTrue(mutEff.write != null);
+    let entry = prog.entryPoint as CompilationUnit;
+    var accCt: ClassType | null = null;
+    for (let stmt in entry.ast.body) {
+      if (stmt is ClassDeclaration && stmt.name.name == 'Acc') {
+        accCt = entry.model.getNodeType(stmt as Node) as ClassType;
+      }
+    }
+    let totalKey = `${getClassKey((accCt as ClassType).canonical()) as String}.total`;
+    isTrue(mutBound.returning.hasAt(totalKey, 0), 'mutateFirst writes total on param 0');
+    isFalse(mutBound.returning.hasAt(totalKey, 1), 'mutateFirst does not write total on param 1');
+    isFalse(mutBound.returning.hasAnywhere(totalKey), 'mutateFirst write is parameter-scoped');
+    let causeDesc = describeOpenCause(mutEff.write as OpenCause, false);
+    isTrue(causeDesc.contains('Acc.bump'), `expected call chain to mention Acc.bump, got: ${causeDesc}`);
+    isTrue(causeDesc.contains('total'), `expected call chain to mention total, got: ${causeDesc}`);
+
+    // Module `var` read and write.
+    let rgBound = boundOf(bounds, openProg, 'readGlobal');
+    let rgEff = openEffectsOf(rgBound);
+    isTrue(rgEff.changesNothing);
+    isTrue(rgEff.stateRead != null);
+
+    let wgBound = boundOf(bounds, openProg, 'writeGlobal');
+    let wgEff = openEffectsOf(wgBound);
+    isFalse(wgEff.changesNothing);
+    isTrue(wgEff.effect != null);
+
+    // Mutable vs immutable arrays.
+    let rmaBound = boundOf(bounds, openProg, 'readMutArr');
+    isTrue(openEffectsOf(rmaBound).changesNothing);
+    isTrue(openEffectsOf(rmaBound).mutableRead != null);
+    isTrue(rmaBound.reads.elements.has(0));
+
+    let wmaBound = boundOf(bounds, openProg, 'writeMutArr');
+    isFalse(openEffectsOf(wmaBound).changesNothing);
+    isTrue(openEffectsOf(wmaBound).write != null);
+    isTrue(wmaBound.returning.elements.has(0));
+
+    let riaBound = boundOf(bounds, openProg, 'readImmArr');
+    isTrue(openEffectsOf(riaBound).isPure, 'ImmutableArray read should be pure');
+  });
+
+  test('respects open-world overrides, readonly contracts, and cross-package boundaries', async () => {
+    let files: HashMap<String, String> = {
+      '/dep/lib.zena' => `
+  var depState: i32 = 0;
+
+  export readonly function depReadonly(x: i32): i32 {
+    return x + depState;
+  }
+
+  export function depUnmarked(x: i32): i32 {
+    return x + 1;
+  }
+
+  @transparent
+  export readonly function depTransparent(x: i32): i32 {
+    return x * 2;
+  }
+  `,
+      '/app/main.zena' => `
+  import { depReadonly, depUnmarked, depTransparent } from '../dep/lib.zena';
+
+  export interface Reader {
+    readonly peek(): i32;
+    mutate(): void;
+  }
+
+  export class OpenBase {
+    readonly view(): i32 { return 1; }
+    change(): void {}
+  }
+
+  export function callDepReadonly(x: i32): i32 { return depReadonly(x); }
+  export function callDepUnmarked(x: i32): i32 { return depUnmarked(x); }
+  export function callDepTransparent(x: i32): i32 { return depTransparent(x); }
+  export function callIfaceReadonly(r: Reader): i32 { return r.peek(); }
+  export function callIfaceMutate(r: Reader): void { r.mutate(); }
+  export function callOpenReadonly(b: OpenBase): i32 { return b.view(); }
+  export function callOpenMutate(b: OpenBase): void { b.change(); }
+  `,
+    };
+    let (prog, _, _) = await checkSources(files, '/app/main.zena');
+    let openProg = collectOpenProgramUnits(prog, growable<String>(['/app/main.zena']), true);
+    let opts = new OpenWriteOptions(
+      true,
+      false,
+      (a: String, b: String) => a.startsWith('/app/') == b.startsWith('/app/'),
+    );
+    let bounds = new OpenWriteBounds(openProg, opts);
+
+    // Cross-package `readonly` changes nothing, may read state.
+    let roB = boundOf(bounds, openProg, 'callDepReadonly');
+    let roEff = openEffectsOf(roB);
+    isTrue(roEff.changesNothing, 'cross-package readonly changes nothing');
+    isFalse(roEff.isPure, 'cross-package readonly is not assumed pure');
+
+    // Cross-package unmarked is conservatively assumed to have an effect.
+    let unB = boundOf(bounds, openProg, 'callDepUnmarked');
+    isFalse(openEffectsOf(unB).changesNothing, 'cross-package unmarked may have effects');
+
+    // Cross-package `@transparent` allows peeking -> inferred pure.
+    let trB = boundOf(bounds, openProg, 'callDepTransparent');
+    isTrue(openEffectsOf(trB).isPure, 'cross-package @transparent pure body is inferred pure');
+
+    // Interface & open class readonly vs non-readonly in open world.
+    let irB = boundOf(bounds, openProg, 'callIfaceReadonly');
+    isTrue(openEffectsOf(irB).changesNothing);
+    let imB = boundOf(bounds, openProg, 'callIfaceMutate');
+    isFalse(openEffectsOf(imB).changesNothing);
+    let orB = boundOf(bounds, openProg, 'callOpenReadonly');
+    isTrue(openEffectsOf(orB).changesNothing);
+    let omB = boundOf(bounds, openProg, 'callOpenMutate');
+    isFalse(openEffectsOf(omB).changesNothing);
+  });
+
+  test('matches AST PurityAnalysis verdicts across pure, read-only, and mutating functions', async () => {
+    let files: HashMap<String, String> = {
+      '/main.zena' => `
+  let CONST_VAL: i32 = 7;
+  var globalCount: i32 = 0;
+
+  export final class Cell {
+    var value: i32;
+    id: i32;
+    new(this.value, this.id);
+
+    setValue(v: i32): void {
+      this.value = v;
+    }
+
+    getValue(): i32 {
+      return this.value;
+    }
+  }
+
+  export function fPure(a: i32, b: i32): i32 {
+    return a + b + CONST_VAL;
+  }
+
+  export function fFresh(x: i32): i32 {
+    let c = new Cell(x, 1);
+    c.setValue(x + 1);
+    return c.getValue();
+  }
+
+  export function fReadField(c: Cell): i32 {
+    return c.getValue();
+  }
+
+  export function fReadImmField(c: Cell): i32 {
+    return c.id;
+  }
+
+  export function fWriteField(c: Cell, v: i32): void {
+    c.setValue(v);
+  }
+
+  export function fReadGlobal(): i32 {
+    return globalCount;
+  }
+
+  export function fWriteGlobal(v: i32): void {
+    globalCount = v;
+  }
+
+  export function fGeneric<T>(x: T): T {
+    return x;
+  }
+  `,
+    };
+    let (prog, _, purity) = await checkSources(files, '/main.zena');
+    let openProg = collectOpenProgramUnits(prog, growable<String>(['/main.zena']), true);
+    let bounds = new OpenWriteBounds(openProg, new OpenWriteOptions(true, false));
+    let entry = prog.entryPoint as CompilationUnit;
+
+    for (let stmt in entry.ast.body) {
+      if (stmt is FunctionDeclaration) {
+        let name = stmt.name.name;
+        let astVerdict = purity.verdictOf(stmt.func as Node, entry.model);
+        let bound = boundOf(bounds, openProg, name);
+        let openEff = openEffectsOf(bound);
+        equal(openEff.isPure, astVerdict.isPure, `${name}: isPure parity`);
+        equal(openEff.changesNothing, astVerdict.changesNothing, `${name}: changesNothing parity`);
+        equal(openEff.isEffectFree, astVerdict.isEffectFree, `${name}: isEffectFree parity`);
+      }
+    }
+  });
+});
