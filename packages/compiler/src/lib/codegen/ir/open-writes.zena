@@ -16,15 +16,18 @@
 import { HashMap, HashSet } from 'zena:collections';
 import { growable, i32ToString } from 'zena:core';
 import {
-  AccessorDeclaration, AccessorSignature, BooleanLiteral, Expression,
+  AccessorDeclaration, AccessorSignature, BooleanLiteral, ContractMode, Expression,
   FieldDefinition, MethodDefinition, MethodSignature, ModuleAccessorDeclaration,
   Node, NumberLiteral, UnaryExpression, VariableDeclaration,
 } from '../../ast.zena';
 import { SymbolId } from '../../scope/symbol.zena';
 import {
-  ArrayType, BooleanType, ClassType, FieldInfo, I32Type, I64Type,
-  InterfaceType, Type, U32Type, U64Type, soleNonNullMember, typesEqual,
-  unwrapAliases,
+  ArrayType, BoolLiteralType, BooleanType, ClassType, EnumType, FieldInfo,
+  FunctionType, I32Type, I64Type, InlineTupleType, InterfaceType, NeverType,
+  NullType, NumLiteralType, RecordType, StringLiteralType, SymbolType,
+  TemplateLiteralType, TupleType, Type, TypeAliasType, U32Type, U64Type,
+  UnionType, VoidType, forInLowersToIndexLoop, holdsOwner, isNumericType, isOwnershipWrapper,
+  soleNonNullMember, typesEqual, unwrapAliases,
 } from '../../types.zena';
 import { WellKnown, isWellKnown } from '../../well-known.zena';
 import {
@@ -379,11 +382,18 @@ export final class OpenWriteOptions {
   peekCrossPackageBodies: boolean;
   /** Optional predicate classifying whether two module paths share a package. */
   samePackage: ((a: String, b: String) => boolean) | null;
+  /**
+   * When true, calls through an interface always trust only the interface's
+   * declared `readonly` / non-`mutating` signatures rather than inspecting
+   * known implementing classes in the compilation.
+   */
+  trustInterfaceSignatures: boolean;
 
   new(
     this.openWorld = false,
     this.peekCrossPackageBodies = true,
     this.samePackage = null,
+    this.trustInterfaceSignatures = false,
   );
 }
 
@@ -427,15 +437,58 @@ export final class OpenWriteBounds {
     return this.#bounds.get(func.key) ?? null;
   }
 
+  /** Ensures `func` (and any newly discovered callees) has a converged bound. */
+  ensureBound(func: OpenFunction): OpenWriteBound {
+    if (let (true, existing) = this.#bounds.get(func.key)) {
+      return existing;
+    }
+    this.#funcs[func.key] = func;
+    let body = this.openProgram.ensureLowered(func);
+    this.#bounds[func.key] = if (body != null) {
+      this.#ownAccesses(func, body)
+    } else {
+      this.#bodylessBound(func)
+    };
+    this.#processNewFunctions();
+    this.#converge();
+    return this.#bounds[func.key];
+  }
+
   /**
    * Computes a one-off `OpenWriteBound` for an ad-hoc `OpenBody` (such as a
-   * standalone purity obligation expression lowered by `lowerExprToOpenIr`),
-   * reusing the already-converged bounds of all called functions in `openProgram`.
+   * standalone `where` clause or class `invariant` call), reusing the
+   * already-converged bounds of all called functions in `openProgram`.
    */
-  analyzeStandalone(ownerFunc: OpenFunction, body: OpenBody): OpenWriteBound {
-    let bound = this.#ownAccesses(ownerFunc, body);
-    // Ensure any newly discovered callees are also converged if lazyLoad added them.
-    var needFixpoint = false;
+  analyzeStandalone(
+    ownerFunc: OpenFunction,
+    body: OpenBody,
+    allowThisMutableFields: boolean = false,
+  ): OpenWriteBound {
+    let bound = this.#ownAccesses(ownerFunc, body, -1, -1, allowThisMutableFields);
+    return this.#finishOneOff(ownerFunc, bound);
+  }
+
+  /**
+   * Computes a one-off `OpenWriteBound` for a specific instruction-ID range
+   * `[firstInst, lastInst]` within an already-lowered `OpenBody` (e.g. a
+   * `spec` contract clause or an `old(e)` argument).
+   */
+  analyzeInstRange(
+    ownerFunc: OpenFunction,
+    body: OpenBody,
+    firstInst: i32,
+    lastInst: i32,
+    allowThisMutableFields: boolean = false,
+  ): OpenWriteBound {
+    if (lastInst < firstInst) {
+      return new OpenWriteBound();
+    }
+    let bound = this.#ownAccesses(ownerFunc, body, firstInst, lastInst, allowThisMutableFields);
+    return this.#finishOneOff(ownerFunc, bound);
+  }
+
+  #processNewFunctions(): boolean {
+    var added = false;
     var processed = 0;
     while (processed < this.openProgram.functions.length) {
       let fn = this.openProgram.functions[processed];
@@ -444,10 +497,14 @@ export final class OpenWriteBounds {
         this.#funcs[fn.key] = fn;
         let b = this.openProgram.ensureLowered(fn);
         this.#bounds[fn.key] = if (b != null) this.#ownAccesses(fn, b) else this.#bodylessBound(fn);
-        needFixpoint = true;
+        added = true;
       }
     }
-    if (needFixpoint) {
+    return added;
+  }
+
+  #finishOneOff(ownerFunc: OpenFunction, bound: OpenWriteBound): OpenWriteBound {
+    if (this.#processNewFunctions()) {
       this.#converge();
     }
     for (let call in bound.callsLeaving) {
@@ -510,8 +567,19 @@ export final class OpenWriteBounds {
 
   #bodylessBound(func: OpenFunction): OpenWriteBound {
     let bound = new OpenWriteBound();
+    if (func.isExternal) {
+      if (isPureHostModule(func.importModule)) {
+        return bound;
+      }
+      let cause = new OpenCause(func, -1, null, 'is a host function');
+      bound.leaving.addAll(cause);
+      bound.returning.addAll(cause);
+      bound.reads.addAll(cause);
+      bound.readsReturning.addAll(cause);
+      return bound;
+    }
     let cause = new OpenCause(func, -1, null);
-    if (func.isReadonly) {
+    if (this.#calleePromisesReadOnly(func)) {
       bound.reads.addAll(cause);
       bound.readsReturning.addAll(cause);
     } else {
@@ -521,6 +589,27 @@ export final class OpenWriteBounds {
       bound.readsReturning.addAll(cause);
     }
     return bound;
+  }
+
+  #calleePromisesReadOnly(callee: OpenFunction): boolean {
+    if (callee.isReadonly) {
+      return true;
+    }
+    let mk = callee.memberKey;
+    if (mk == '==' || mk == 'hashCode') {
+      return true;
+    }
+    if (callee.kind == OpenFunctionKind.Getter) {
+      return callee.isReadonly;
+    }
+    if (callee.classType != null && mk != null) {
+      return this.openProgram.hierarchy.memberPromisesReadOnly(
+        callee.classType as ClassType,
+        mk,
+        callee.isStatic,
+      );
+    }
+    return false;
   }
 
   #canPeekCallee(caller: OpenFunction, callee: OpenFunction): boolean {
@@ -534,7 +623,7 @@ export final class OpenWriteBounds {
     if (samePkg != null) {
       return samePkg(caller.unitPath, callee.unitPath);
     }
-    return caller.unitPath == callee.unitPath;
+    return caller.model.packageName == callee.model.packageName;
   }
 
   #recordCallee(
@@ -547,14 +636,55 @@ export final class OpenWriteBounds {
     written: FixedArray<OpenStateSet>,
     read: FixedArray<OpenStateSet>,
   ): void {
-    if (!this.#canPeekCallee(caller, callee)) {
-      let cause = new OpenCause(caller, inst, null);
-      if (callee.isReadonly) {
-        for (let set in read) { set.addAll(cause); }
-      } else {
-        for (let set in written) { set.addAll(cause); }
-        for (let set in read) { set.addAll(cause); }
+    if (callee.isExternal) {
+      if (isPureHostModule(callee.importModule)) {
+        return;
       }
+      let cause = new OpenCause(caller, inst, new OpenCause(callee, -1, null, 'is a host function'));
+      for (let set in written) { set.addAll(cause); }
+      for (let set in read) { set.addAll(cause); }
+      return;
+    }
+    if (!this.#canPeekCallee(caller, callee)) {
+      let ct = callee.classType;
+      if (ct != null && isBuiltinImmutableClass(ct)) {
+        return;
+      }
+      if (callee.kind == OpenFunctionKind.Getter) {
+        if (callee.isReadonly) {
+          if (ct != null && isImmutableType(ct)) {
+            return;
+          }
+          let cause = new OpenCause(caller, inst, null);
+          for (let set in read) { set.addAll(cause); }
+        } else {
+          let pkg = callee.model.packageName;
+          let where = if (pkg != '') `in package '${pkg}'` else 'in another package';
+          let cause = new OpenCause(
+            caller, inst,
+            new OpenCause(callee, -1, null, `is a 'mutating' getter ${where}`),
+          );
+          for (let set in written) { set.addAll(cause); }
+          for (let set in read) { set.addAll(cause); }
+        }
+        return;
+      }
+      if (this.#calleePromisesReadOnly(callee)) {
+        if ((callee.memberKey == '==' || callee.memberKey == 'hashCode') &&
+            ct != null && isImmutableType(ct)) {
+          return;
+        }
+        let cause = new OpenCause(caller, inst, null);
+        for (let set in read) { set.addAll(cause); }
+        return;
+      }
+      let shortName = openDisplayName(callee);
+      let pkg = callee.model.packageName;
+      let where = if (pkg != '') `in package '${pkg}'` else 'in another package';
+      let detail = `is ${where} and is not declared 'readonly' (add 'readonly' to '${shortName}' in its signature)`;
+      let cause = new OpenCause(caller, inst, new OpenCause(callee, -1, null, detail));
+      for (let set in written) { set.addAll(cause); }
+      for (let set in read) { set.addAll(cause); }
       return;
     }
     let edge = new OpenCallEdge(inst, callee, origins);
@@ -564,7 +694,13 @@ export final class OpenWriteBounds {
     }
   }
 
-  #ownAccesses(func: OpenFunction, body: OpenBody): OpenWriteBound {
+  #ownAccesses(
+    func: OpenFunction,
+    body: OpenBody,
+    firstInst: i32 = -1,
+    lastInst: i32 = -1,
+    allowThisMutableFields: boolean = false,
+  ): OpenWriteBound {
     let bound = new OpenWriteBound();
     let returns = blocksThatReturnOpen(body);
     let kinds = openValueKinds(body);
@@ -572,12 +708,46 @@ export final class OpenWriteBounds {
     let whenReturning: FixedArray<OpenStateSet> = [bound.leaving, bound.returning];
     let readAlways: FixedArray<OpenStateSet> = [bound.reads];
     let readWhenReturning: FixedArray<OpenStateSet> = [bound.reads, bound.readsReturning];
+    let isSlice = firstInst >= 0;
+    var skipInst: FixedArray<boolean> | null = null;
+    if (!isSlice) {
+      let sources = body.sources;
+      if (sources != null && (sources.clauses.length > 0 || sources.olds.length > 0)) {
+        let skips = new FixedArray<boolean>(body.instCount(), false);
+        var anySkip = false;
+        for (let rec in sources.clauses) {
+          if (rec.clause.mode == ContractMode.Spec || rec.isFact) {
+            let lo = if (rec.first < 0) 0 else rec.first;
+            let hi = if (rec.check >= skips.length) skips.length - 1 else rec.check;
+            for (var i = lo; i <= hi; i += 1) {
+              skips[i] = true;
+              anySkip = true;
+            }
+          }
+        }
+        for (let old in sources.olds) {
+          if (old.clause.mode == ContractMode.Spec) {
+            let lo = if (old.first < 0) 0 else old.first;
+            let hi = if (old.last >= skips.length) skips.length - 1 else old.last;
+            for (var i = lo; i <= hi; i += 1) {
+              skips[i] = true;
+              anySkip = true;
+            }
+          }
+        }
+        if (anySkip) {
+          skipInst = skips;
+        }
+      }
+    }
 
     for (var block = 0; block < body.blocks.length; block += 1) {
       let canRet = returns[block];
       let written = if (canRet) whenReturning else always;
       let read = if (canRet) readWhenReturning else readAlways;
       for (let inst in body.blocks[block].insts) {
+        if (isSlice && (inst < firstInst || inst > lastInst)) { continue; }
+        if (skipInst != null && inst >= 0 && inst < skipInst.length && skipInst[inst]) { continue; }
         let op = body.op(inst);
         if (op == IrOp.nop) { continue; }
         if (op == IrOp.try_br) {
@@ -591,7 +761,9 @@ export final class OpenWriteBounds {
           continue;
         }
         if (op == IrOp.open_member_get) {
-          this.#handleMemberGet(func, body, kinds, bound, inst, canRet, written, read);
+          this.#handleMemberGet(
+            func, body, kinds, bound, inst, canRet, written, read, allowThisMutableFields,
+          );
           continue;
         }
         if (op == IrOp.open_member_set) {
@@ -605,7 +777,7 @@ export final class OpenWriteBounds {
         if (op == IrOp.open_eq) {
           // `operator ==` is always read-only; on open classes it may read state.
           let ref = body.refTable[body.b[inst]];
-          if (ref is OpenRefClass && !isStringClass(ref.classType)) {
+          if (ref is OpenRefClass && !isBuiltinImmutableClass(ref.classType)) {
             let ct = ref.classType;
             let eqMethod = this.openProgram.resolveClassMethod(ct, '==', false);
             let isOpen = this.openProgram.hierarchy.canHaveExternalSubclasses(ct, this.options.openWorld);
@@ -691,6 +863,7 @@ export final class OpenWriteBounds {
     canRet: boolean,
     written: FixedArray<OpenStateSet>,
     read: FixedArray<OpenStateSet>,
+    allowThisMutableFields: boolean = false,
   ): void {
     let ref = body.refTable[body.b[inst]];
     if (!(ref is OpenRefMember)) {
@@ -699,8 +872,8 @@ export final class OpenWriteBounds {
       return;
     }
     let ct = ref.classType;
-    if (ct == null || isStringClass(ct)) {
-      // `String` properties (`length`, `utf8`, `utf16`) are immutable.
+    if (ct == null || isBuiltinImmutableClass(ct)) {
+      // Built-in immutable properties (`String.length`, views, etc.) are immutable.
       return;
     }
     let recvOrigin = openOriginOf(body, kinds, body.a[inst]);
@@ -745,6 +918,9 @@ export final class OpenWriteBounds {
     // Also record the direct field read if `ct` declares or inherits a mutable field.
     let fieldInfo = lookupFieldInfo(ct, ref.key);
     if (fieldInfo != null && fieldInfo.isMutable) {
+      if (allowThisMutableFields && fieldInfo.isPrivate && recvOrigin == 0) {
+        return;
+      }
       let owner = declaringClassOfField(ct, ref.key) ?? ct;
       let fieldKey = new OpenFieldKey(owner, ref.key, true);
       let cause = new OpenCause(func, inst, null);
@@ -831,17 +1007,16 @@ export final class OpenWriteBounds {
       return;
     }
     let ct = ref.classType;
-    if (ct == null || isStringClass(ct)) {
-      // Built-in `String` methods are pure on immutable receivers/args.
+    if (ct == null || isBuiltinImmutableClass(ct)) {
+      // Built-in immutable methods (`String`, `BigInt`, views) are pure.
       return;
     }
     let origins = collectCallArgOrigins(body, kinds, inst);
     let isPrivate = ref.key.startsWith('#');
     let isOpen = !isPrivate && this.openProgram.hierarchy.canHaveExternalSubclasses(ct, this.options.openWorld);
     if (isOpen) {
-      let declared = this.openProgram.hierarchy.lookupMember(ct, ref.key, false, ref.slotName);
-      let isRo = declared != null && declared.node is MethodDefinition &&
-          (declared.node as MethodDefinition).isReadonly;
+      let isRo = ref.key == '==' || ref.key == 'hashCode' ||
+        this.openProgram.hierarchy.memberPromisesReadOnly(ct, ref.key, false, ref.slotName);
       let cause = new OpenCause(func, inst, null);
       if (isRo) {
         for (let set in read) { set.addAll(cause); }
@@ -859,9 +1034,8 @@ export final class OpenWriteBounds {
     };
     if (targets.length == 0) {
       let cause = new OpenCause(func, inst, null);
-      let declared = this.openProgram.hierarchy.lookupMember(ct, ref.key, false, ref.slotName);
-      let isRo = declared != null && declared.node is MethodDefinition &&
-          (declared.node as MethodDefinition).isReadonly;
+      let isRo = ref.key == '==' || ref.key == 'hashCode' ||
+        this.openProgram.hierarchy.memberPromisesReadOnly(ct, ref.key, false, ref.slotName);
       if (isRo) {
         for (let set in read) { set.addAll(cause); }
       } else {
@@ -977,11 +1151,17 @@ export final class OpenWriteBounds {
           for (let set in read) { set.addAll(cause); }
           return;
         }
+        if (this.options.trustInterfaceSignatures && callee.isArrowValue) {
+          let cause = new OpenCause(func, inst, null, `calls the function value '${callee.name}'`);
+          for (let set in written) { set.addAll(cause); }
+          for (let set in read) { set.addAll(cause); }
+          return;
+        }
         let origins = collectCallArgOrigins(body, kinds, inst);
         this.#recordCallee(func, bound, inst, callee, origins, canRet, written, read);
       }
       case OpenRefStaticMethod as smRef: {
-        if (isStringClass(smRef.classType)) {
+        if (isBuiltinImmutableClass(smRef.classType)) {
           return;
         }
         let callee = this.openProgram.resolveStaticMethodRef(smRef);
@@ -1027,6 +1207,11 @@ export final class OpenWriteBounds {
         }
       }
       case OpenRefNew as newRef: {
+        if (isErrorClass(newRef.classType) || isBuiltinArrayClass(newRef.classType) ||
+            isBuiltinRangeClass(newRef.classType)) {
+          // Constructing an `Error`, built-in array, or range literal is a pure allocation.
+          return;
+        }
         let ctor = this.openProgram.resolveNewRef(newRef);
         if (ctor != null) {
           let origins = collectCallArgOrigins(body, kinds, inst);
@@ -1036,16 +1221,11 @@ export final class OpenWriteBounds {
         // initialize fields of the fresh object.
       }
       case OpenRefInterfaceMethod as imRef: {
-        let decl = this.openProgram.hierarchy.lookupInterfaceMember(imRef.interfaceType, imRef.key);
-        let promisesNoChange = if (decl != null) {
-          let n = decl.node;
-          if (n is MethodSignature) n.isReadonly
-          else if (n is AccessorSignature) imRef.key.startsWith('get#') && !n.isMutating
-          else false
-        } else {
-          false
-        };
-        if (!this.options.openWorld) {
+        let promisesNoChange = imRef.key == '==' || imRef.key == 'hashCode' ||
+          this.openProgram.hierarchy.interfaceMemberPromisesReadOnly(
+            imRef.interfaceType, imRef.key, imRef.chosenOverload,
+          );
+        if (!this.options.openWorld && !this.options.trustInterfaceSignatures) {
           let targets = this.openProgram.resolveInterfaceTargets(imRef);
           if (targets.length > 0) {
             let origins = collectCallArgOrigins(body, kinds, inst);
@@ -1063,7 +1243,13 @@ export final class OpenWriteBounds {
           for (let set in read) { set.addAll(cause); }
         }
       }
-      case OpenRefInterfaceNew: {
+      case OpenRefInterfaceNew as inewRef: {
+        let ctor = this.openProgram.resolveInterfaceNewRef(inewRef);
+        if (ctor != null) {
+          let origins = collectCallArgOrigins(body, kinds, inst);
+          this.#recordCallee(func, bound, inst, ctor, origins, canRet, written, read);
+          return;
+        }
         let cause = new OpenCause(func, inst, null);
         for (let set in written) { set.addAll(cause); }
         for (let set in read) { set.addAll(cause); }
@@ -1162,14 +1348,32 @@ export final class OpenWriteBounds {
         for (let set in written) { set.addAll(cause); }
         for (let set in read) { set.addAll(cause); }
       }
-      case OpenRefPatternDrop | OpenRefScopedFieldReplace | OpenRefGenDispose: {
+      case OpenRefPatternDrop {sourceType}: {
+        if (!holdsOwner(sourceType)) {
+          return;
+        }
         let cause = new OpenCause(func, inst, null);
         for (let set in written) { set.addAll(cause); }
         for (let set in read) { set.addAll(cause); }
       }
+      case OpenRefScopedFieldReplace | OpenRefGenDispose: {
+        let cause = new OpenCause(func, inst, null);
+        for (let set in written) { set.addAll(cause); }
+        for (let set in read) { set.addAll(cause); }
+      }
+      case OpenRefTemplateLit {argTypes}: {
+        for (let argT in argTypes) {
+          if (!isPureTemplateArgType(argT)) {
+            let cause = new OpenCause(func, inst, null);
+            for (let set in written) { set.addAll(cause); }
+            for (let set in read) { set.addAll(cause); }
+            return;
+          }
+        }
+      }
       case OpenRefIterInit {sourceType}: {
         let u = unwrapAliases(sourceType);
-        if (u is ArrayType || (u is ClassType && isStringClass(u))) {
+        if (u is ArrayType || (u is ClassType && (isBuiltinImmutableClass(u) || forInLowersToIndexLoop(u)))) {
           return;
         }
         let cause = new OpenCause(func, inst, null);
@@ -1188,7 +1392,18 @@ export final class OpenWriteBounds {
           }
           return;
         }
-        if (u is ClassType && isStringClass(u)) {
+        if (u is ClassType && isBuiltinImmutableClass(u)) {
+          return;
+        }
+        if (u is ClassType && forInLowersToIndexLoop(u)) {
+          let canon = u.canonical();
+          if (isWellKnown(WellKnown.FixedArrayClass, canon.name, canon.sourcePath) ||
+              isWellKnown(WellKnown.GrowableArrayClass, canon.name, canon.sourcePath)) {
+            let cause = new OpenCause(func, inst, null);
+            for (let set in read) {
+              set.elements.addAnywhere(cause);
+            }
+          }
           return;
         }
         let cause = new OpenCause(func, inst, null);
@@ -1199,8 +1414,8 @@ export final class OpenWriteBounds {
         if (!isIdentity) {
           let l = unwrapAliases(leftType);
           let r = unwrapAliases(rightType);
-          if (!(l is ClassType && isStringClass(l)) &&
-              !(r is ClassType && isStringClass(r))) {
+          if (!(l is ClassType && isBuiltinImmutableClass(l)) &&
+              !(r is ClassType && isBuiltinImmutableClass(r))) {
             let cause = new OpenCause(func, inst, null);
             for (let set in read) { set.addAll(cause); }
           }
@@ -1224,23 +1439,28 @@ export final class OpenWriteBounds {
     let start = body.a[inst];
     let argc = body.extra[start];
     let cause = new OpenCause(func, inst, null);
-    if (name == '__array_get' || name == '__byte_array_get') {
+    if (name == '__array_get' || name == '__byte_array_get' || name.startsWith('array.get')) {
       if (argc > 0) {
         for (let set in read) {
           addOpenElementRead(set, body, kinds, body.extra[start + 1], cause);
         }
+      } else {
+        for (let set in read) { set.elements.addAnywhere(cause); }
       }
       return;
     }
-    if (name == '__array_set' || name == '__byte_array_set') {
+    if (name == '__array_set' || name == '__byte_array_set' || name == 'array.set' ||
+        name == 'array.fill' || name.startsWith('array.init')) {
       if (argc > 0) {
         for (let set in written) {
           addOpenElements(set, body, kinds, body.extra[start + 1], cause);
         }
+      } else {
+        for (let set in written) { set.elements.addAnywhere(cause); }
       }
       return;
     }
-    if (name == '__byte_array_copy') {
+    if (name == '__byte_array_copy' || name == 'array.copy') {
       if (argc >= 3) {
         for (let set in written) {
           addOpenElements(set, body, kinds, body.extra[start + 1], cause);
@@ -1248,14 +1468,32 @@ export final class OpenWriteBounds {
         for (let set in read) {
           addOpenElementRead(set, body, kinds, body.extra[start + 3], cause);
         }
+      } else {
+        for (let set in written) { set.elements.addAnywhere(cause); }
+        for (let set in read) { set.elements.addAnywhere(cause); }
       }
       return;
     }
-    if (isPureIntrinsicName(name)) {
+    if (name == 'memory.size' || name.contains('.load')) {
+      for (let set in read) { set.addMemory(cause); }
       return;
     }
-    for (let set in written) { set.addAll(cause); }
-    for (let set in read) { set.addAll(cause); }
+    if (name.startsWith('memory.') || name.contains('.store')) {
+      for (let set in written) { set.addMemory(cause); }
+      return;
+    }
+    if (name == 'eq' || name == 'hash') {
+      for (let set in read) { set.addAll(cause); }
+      return;
+    }
+    if (name == 'release_owned' || name == 'share_reference' || name == 'cancel.raise' ||
+        name == 'message.encode' || name == 'message.decode' || name == 'to_string') {
+      for (let set in written) { set.addAll(cause); }
+      for (let set in read) { set.addAll(cause); }
+      return;
+    }
+    // All other compiler/Wasm `@intrinsic` operations (math, bit ops, conversions,
+    // fresh array allocation, length queries) are pure value computations.
   }
 
   #globalCanChange(unitPath: String, symbolId: SymbolId): boolean {
@@ -1267,7 +1505,10 @@ export final class OpenWriteBounds {
           return true;
         }
         let t = unit.model.getNodeType(decl.init as Node);
-        return !isOpenConstGlobalInit(decl.init, t);
+        if (isOpenConstGlobalInit(decl.init, t)) {
+          return false;
+        }
+        return !(t != null && isImmutableType(t));
       }
     }
     return true;
@@ -1284,7 +1525,10 @@ export final class OpenWriteBounds {
     }
     let val = fd.value as Expression;
     let t = decl.unit.model.getNodeType(val as Node);
-    return !isOpenConstGlobalInit(val, t);
+    if (isOpenConstGlobalInit(val, t)) {
+      return false;
+    }
+    return !(t != null && isImmutableType(t));
   }
 
   #take(into: OpenStateSet, from: OpenStateSet | null, call: OpenCallEdge, caller: OpenFunction): boolean {
@@ -1399,23 +1643,6 @@ function unwrapOpenConstInit(expr: Expression): inline (boolean, Expression) {
   return (false, expr);
 }
 
-function isPureIntrinsicName(name: String): boolean {
-  return name == '__array_len' || name == '__byte_array_length' ||
-    name == '__array_new' || name == '__array_new_empty' || name == '__byte_array_new' ||
-    name == '__i32_clz' || name == '__i32_ctz' || name == '__i32_popcnt' ||
-    name == '__i64_clz' || name == '__i64_ctz' || name == '__i64_popcnt' ||
-    name == '__f32_abs' || name == '__f32_ceil' || name == '__f32_floor' ||
-    name == '__f32_trunc' || name == '__f32_nearest' || name == '__f32_sqrt' ||
-    name == '__f32_min' || name == '__f32_max' ||
-    name == '__f64_abs' || name == '__f64_ceil' || name == '__f64_floor' ||
-    name == '__f64_trunc' || name == '__f64_nearest' || name == '__f64_sqrt' ||
-    name == '__f64_min' || name == '__f64_max' ||
-    name == '__i32_reinterpret_f32' || name == '__f32_reinterpret_i32' ||
-    name == '__i64_reinterpret_f64' || name == '__f64_reinterpret_i64' ||
-    name == '__string_from_bytes' || name == '__string_slice_bytes' ||
-    name == '__string_concat' || name == '__string_equals';
-}
-
 function takeOpenPlaces(
   into: OpenPlaces,
   from: OpenPlaces,
@@ -1509,8 +1736,160 @@ function openArrayTypeOf(body: OpenBody, value: i32): ArrayType | null {
   return null;
 }
 
-function isStringClass(ct: ClassType): boolean {
-  return isWellKnown(WellKnown.StringClass, ct.name, ct.sourcePath);
+function isPureHostModule(hostModule: String | null): boolean {
+  if (hostModule == null) { return false; }
+  return hostModule == 'wasm:js-string' || hostModule == 'zena:host:string' ||
+    hostModule == 'zena:host:number';
+}
+
+function isErrorClass(ct: ClassType): boolean {
+  var cur: ClassType | null = ct.canonical();
+  while (cur != null) {
+    if (isWellKnown(WellKnown.ErrorClass, cur.name, cur.sourcePath)) {
+      return true;
+    }
+    cur = cur.superType?.canonical() ?? null;
+  }
+  return false;
+}
+
+function isBuiltinArrayClass(ct: ClassType): boolean {
+  let canon = ct.canonical();
+  return isWellKnown(WellKnown.FixedArrayClass, canon.name, canon.sourcePath) ||
+    isWellKnown(WellKnown.ImmutableArrayClass, canon.name, canon.sourcePath) ||
+    isWellKnown(WellKnown.GrowableArrayClass, canon.name, canon.sourcePath) ||
+    (canon.name == 'ByteArray' && canon.sourcePath.startsWith('zena:'));
+}
+
+function isBuiltinRangeClass(ct: ClassType): boolean {
+  let canon = ct.canonical();
+  return isWellKnown(WellKnown.BoundedRangeClass, canon.name, canon.sourcePath) ||
+    isWellKnown(WellKnown.FromRangeClass, canon.name, canon.sourcePath) ||
+    isWellKnown(WellKnown.ToRangeClass, canon.name, canon.sourcePath) ||
+    isWellKnown(WellKnown.FullRangeClass, canon.name, canon.sourcePath);
+}
+
+function isBuiltinImmutableClass(ct: ClassType): boolean {
+  let canon = ct.canonical();
+  if (isWellKnown(WellKnown.StringClass, canon.name, canon.sourcePath) ||
+      isWellKnown(WellKnown.BigIntClass, canon.name, canon.sourcePath)) {
+    return true;
+  }
+  return canon.sourcePath.startsWith('zena:') &&
+    (canon.name == 'StringUtf8View' || canon.name == 'StringUtf16View' ||
+     canon.name == 'StringCodePointsView' || canon.name == 'StringGraphemesView');
+}
+
+function isPureTemplateArgType(t: Type): boolean {
+  let bare = unwrapAliases(t);
+  if (isNumericType(bare)) { return true; }
+  return match (bare) {
+    case BooleanType | NullType | VoidType | NeverType | EnumType: true
+    case BoolLiteralType {} | StringLiteralType {} | TemplateLiteralType {} | NumLiteralType {}: true
+    case ClassType as ct: isBuiltinImmutableClass(ct)
+    case UnionType {types}: {
+      for (let m in types) {
+        if (!isPureTemplateArgType(m)) { return false; }
+      }
+      true
+    }
+    case _: false
+  };
+}
+
+/**
+ * Whether no value of type `t` can change, nor anything such a value reaches:
+ * primitives, strings, enums, immutable arrays, records/tuples of immutable
+ * types, or final/sealed classes with only immutable `let` fields.
+ */
+export function isImmutableType(t: Type): boolean {
+  return isImmutableTypeWalk(t, new HashSet<Type>());
+}
+
+function isImmutableTypeWalk(t: Type, judging: HashSet<Type>): boolean {
+  let bare = unwrapAliases(t);
+  if (isNumericType(bare)) { return true; }
+  return match (bare) {
+    case BooleanType | NullType | VoidType | NeverType | EnumType | SymbolType: true
+    case BoolLiteralType {} | StringLiteralType {} | TemplateLiteralType {} | NumLiteralType {}: true
+    case FunctionType {}: true
+    case ArrayType {elementType, elementsMutable}:
+      !elementsMutable && isImmutableTypeWalk(elementType, judging)
+    case TupleType {elementTypes, row}:
+      row == null && allImmutableTypes(elementTypes, judging)
+    case InlineTupleType {elementTypes}: allImmutableTypes(elementTypes, judging)
+    case UnionType {types}: allImmutableTypes(types, judging)
+    case RecordType as rec: isImmutableRecord(rec, judging)
+    case ClassType as ct: isImmutableClass(ct, judging)
+    case TypeAliasType as alias:
+      alias.isDistinct && alias.intrinsicName == null && !alias.resolving &&
+        !isOwnershipWrapper(alias) && isImmutableTypeWalk(alias.target, judging)
+    case _: false
+  };
+}
+
+function allImmutableTypes(types: Array<Type>, judging: HashSet<Type>): boolean {
+  for (let t in types) {
+    if (!isImmutableTypeWalk(t, judging)) { return false; }
+  }
+  return true;
+}
+
+function isImmutableRecord(rec: RecordType, judging: HashSet<Type>): boolean {
+  if (rec.row != null) { return false; }
+  for (let name in rec.properties.keys()) {
+    if (!isImmutableTypeWalk(rec.properties[name], judging)) { return false; }
+  }
+  return true;
+}
+
+function isImmutableClass(ct: ClassType, judging: HashSet<Type>): boolean {
+  if (isBuiltinImmutableClass(ct)) { return true; }
+  let canon = ct.canonical();
+  if (isWellKnown(WellKnown.ImmutableArrayClass, canon.name, canon.sourcePath)) {
+    let targs = ct.typeArguments;
+    return targs != null && allImmutableTypes(targs, judging);
+  }
+  if (ct.isExtension) {
+    let onType = ct.onType;
+    return onType != null && isImmutableTypeWalk(onType, judging);
+  }
+  if (!ct.isFinal && !ct.isSealed) {
+    return false;
+  }
+  if (judging.has(ct)) { return true; }
+  judging.add(ct);
+  var ok = true;
+  for (let entry in ct.members) {
+    let member = entry.value;
+    if (member is FieldInfo) {
+      if (member.isMutable || !isImmutableTypeWalk(member.type, judging)) {
+        ok = false;
+        break;
+      }
+    }
+  }
+  if (ok) {
+    let variants = ct.sealedVariants;
+    if (variants != null) {
+      for (let v in variants) {
+        if (!isImmutableClass(v, judging)) {
+          ok = false;
+          break;
+        }
+      }
+    }
+  }
+  judging.delete(ct);
+  return ok;
+}
+
+function openDisplayName(fn: OpenFunction): String {
+  let raw = fn.memberKey ?? fn.name;
+  if (raw.startsWith('get#') || raw.startsWith('set#')) {
+    return raw.sliceBytes(4, raw.length);
+  }
+  return raw;
 }
 
 function lookupFieldInfo(ct: ClassType, key: String): FieldInfo | null {
@@ -1519,6 +1898,16 @@ function lookupFieldInfo(ct: ClassType, key: String): FieldInfo | null {
     if (let (true, info) = cur.members.get(key)) {
       if (info is FieldInfo) {
         return info;
+      }
+    }
+    let setterNames = cur.fieldSetterNames;
+    if (setterNames != null) {
+      if (let (true, setterName) = setterNames.get(key)) {
+        if (let (true, info) = cur.members.get(setterName)) {
+          if (info is FieldInfo) {
+            return info;
+          }
+        }
       }
     }
     cur = cur.superType;
@@ -1532,6 +1921,16 @@ function declaringClassOfField(ct: ClassType, key: String): ClassType | null {
     if (let (true, info) = cur.members.get(key)) {
       if (info is FieldInfo) {
         return cur.canonical();
+      }
+    }
+    let setterNames = cur.fieldSetterNames;
+    if (setterNames != null) {
+      if (let (true, setterName) = setterNames.get(key)) {
+        if (let (true, info) = cur.members.get(setterName)) {
+          if (info is FieldInfo) {
+            return cur.canonical();
+          }
+        }
       }
     }
     cur = cur.superType;
@@ -1581,6 +1980,13 @@ function openOriginOf(body: OpenBody, kinds: FixedArray<i32>, value: i32): i32 {
       let refIdx = body.b[current];
       if (refIdx >= 0 && refIdx < body.refTable.length) {
         let ref = body.refTable[refIdx];
+        if (ref is OpenRefGenericAs) {
+          let start = body.a[current];
+          if (start >= 0 && start + 1 < body.extra.length && body.extra[start] >= 1) {
+            current = body.extra[start + 1];
+            continue;
+          }
+        }
         if (ref is OpenRefNew || ref is OpenRefCtorAlloc || ref is OpenRefTupleNew ||
             ref is OpenRefTupleSpread || ref is OpenRefTupleRest || ref is OpenRefRecordNew ||
             ref is OpenRefRecordSpread || ref is OpenRefCellNew || ref is OpenRefCellEmpty ||

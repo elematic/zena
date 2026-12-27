@@ -1,13 +1,17 @@
 /**
- * Purity inference (lib/analysis/purity.zena): the verdict of each
- * function of a small program, asked for directly. The `static` clauses
+ * Purity inference (`lib/codegen/ir/open-effects.zena`): the effect verdict
+ * of each function of a small program, asked for directly. The `spec` clauses
  * that rest on these verdicts are tested as programs in
  * tests/language/semantics/contracts/static-*.zena.
  */
 import { suite, test } from 'zena:test';
 import { equal, isTrue, isFalse } from 'zena:assert';
+import { growable } from 'zena:core';
 import { FunctionDeclaration, Statement } from '../lib/ast.zena';
-import { PurityAnalysis, PurityVerdict, PurityReason } from '../lib/analysis/purity.zena';
+import {
+  OpenEffects, OpenPurityChecker, describeOpenCause,
+} from '../lib/codegen/ir/open-effects.zena';
+import { CompilationUnit, Program } from '../lib/program.zena';
 import { SemanticModel } from '../lib/semantic-model.zena';
 import { PackageConfig } from '../lib/module-resolver.zena';
 import { checkCompilation } from '../lib/compiler.zena';
@@ -15,12 +19,11 @@ import { makeStdlibCompiler, PlainHost, errorDiagnostics } from './test-utils.ze
 
 /** A checked program and the analysis that answers for its functions. */
 class Fixture {
-  #analysis: PurityAnalysis;
+  #checker: OpenPurityChecker;
   #model: SemanticModel;
   #functions = new HashMap<String, FunctionDeclaration>();
 
-  new(analysis: PurityAnalysis, model: SemanticModel, statements: GrowableArray<Statement>)
-      : #analysis = analysis, #model = model {
+  new(this.#checker, this.#model, statements: GrowableArray<Statement>) {
     for (let statement in statements) {
       if (statement is FunctionDeclaration) {
         let declaration = statement;
@@ -29,8 +32,8 @@ class Fixture {
     }
   }
 
-  verdictOf(name: String): PurityVerdict {
-    return this.#analysis.verdictOf(this.#functions[name], this.#model);
+  verdictOf(name: String): OpenEffects {
+    return this.#checker.effectsOfDeclaration(this.#functions[name], this.#model);
   }
 
   /** The facts the verdict of `name` holds, in the order the class declares them. */
@@ -46,11 +49,12 @@ class Fixture {
 
   /** Why `name` is not pure, as the chain of calls an error would print. */
   because(name: String): String {
-    let reason = this.verdictOf(name).notPureBecause;
-    if (reason == null) {
+    let verdict = this.verdictOf(name);
+    let cause = verdict.notPureBecause;
+    if (cause == null) {
       return '';
     }
-    return reason.render();
+    return describeOpenCause(cause, verdict.isRead(cause));
   }
 }
 
@@ -65,8 +69,16 @@ async function analyze(source: String): Future<Fixture> {
   if (errors.length > 0) {
     throw new Error(`the fixture does not compile: ${errors[0].message}`);
   }
+  let units = new Array<CompilationUnit>();
+  for (let file in compResult.files) {
+    if (let (true, res) = checkRes.results.get(file.path)) {
+      units.push({ ast: file.ast, model: res.model });
+    }
+  }
+  let program = new Program(units, null);
+  let checker = new OpenPurityChecker(program, growable<String>(['test.zena']));
   return new Fixture(
-    new PurityAnalysis(checkRes.sharedState.modelIndex),
+    checker,
     checkRes.results["test.zena"].model,
     compResult.entry.ast.body
   );
@@ -216,7 +228,9 @@ export let tests = suite('Purity inference', () => {
     let fixture = await analyze(source);
     equal(fixture.facts('readTable'), 'stateRead mutableRead');
     equal(fixture.facts('setTable'), 'stateRead write');
-    equal(fixture.facts('callSetTable'), 'effect stateRead');
+    equal(fixture.facts('callSetTable'), 'stateRead write');
+    isFalse(fixture.verdictOf('callSetTable').changesNothing);
+    isFalse(fixture.verdictOf('callSetTable').isEffectFree);
   });
 
   test('an assignment to a module variable is an effect, with the calls that lead to it', async () => {
@@ -229,7 +243,7 @@ export let tests = suite('Purity inference', () => {
 
   test('a call of the host is an effect', async () => {
     let fixture = await analyze(source);
-    equal(fixture.facts('clock'), 'effect');
+    equal(fixture.facts('clock'), 'effect stateRead');
     equal(fixture.because('clock'), "calls 'now', which is a host function");
   });
 

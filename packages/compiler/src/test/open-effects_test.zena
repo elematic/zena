@@ -1,21 +1,17 @@
 /**
  * Pre-reachability Open ZIR program collection (`open-program.zena`),
  * read/write bounds (`open-writes.zena`), and effect projection
- * (`open-effects.zena`) tests, including parity checks against AST
- * `PurityAnalysis`.
+ * (`open-effects.zena`) tests.
  */
 import { suite, test } from 'zena:test';
 import { equal, isFalse, isTrue } from 'zena:assert';
 import { growable } from 'zena:core';
 import { HashMap } from 'zena:collections';
 import {
-  ClassDeclaration, FunctionDeclaration, FunctionExpression, MethodDefinition,
-  Node,
+  ClassDeclaration, FunctionDeclaration, Node,
 } from '../lib/ast.zena';
-import { PurityAnalysis } from '../lib/analysis/purity.zena';
 import { checkCompilation } from '../lib/compiler.zena';
 import { CompilationUnit, Program } from '../lib/program.zena';
-import { ModelIndex } from '../lib/semantic-model.zena';
 import { ClassType } from '../lib/types.zena';
 import { getClassKey } from '../lib/codegen/codegen-utils.zena';
 import {
@@ -35,7 +31,7 @@ import {
 async function checkSources(
   files: HashMap<String, String>,
   entryPath: String,
-): Future<(Program, ModelIndex, PurityAnalysis)> {
+): Future<Program> {
   let host = new PlainHost();
   for (let {key as path, value as content} in files) {
     host.addFile(path, content);
@@ -58,9 +54,7 @@ async function checkSources(
       }
     }
   }
-  let prog = new Program(units, entryUnit);
-  let purity = new PurityAnalysis(checked.sharedState.modelIndex, checked.sharedState.wellKnownTypes);
-  return (prog, checked.sharedState.modelIndex, purity);
+  return new Program(units, entryUnit);
 }
 
 function boundOf(bounds: OpenWriteBounds, openProg: OpenProgram, name: String) {
@@ -117,7 +111,7 @@ export let tests = suite('open ZIR program and effect analysis', () => {
   }
   `,
     };
-    let (prog, _, _) = await checkSources(files, '/main.zena');
+    let prog = await checkSources(files, '/main.zena');
 
     // Direct collection collects all declarations in `/main.zena` (including deadPrivate and generic Box<T>).
     let direct = collectOpenProgramUnits(prog, growable<String>(['/main.zena']), true);
@@ -206,7 +200,7 @@ export let tests = suite('open ZIR program and effect analysis', () => {
   }
   `,
     };
-    let (prog, _, _) = await checkSources(files, '/main.zena');
+    let prog = await checkSources(files, '/main.zena');
     let openProg = collectOpenProgramUnits(prog, growable<String>(['/main.zena']), true);
     let bounds = new OpenWriteBounds(openProg);
 
@@ -249,7 +243,7 @@ export let tests = suite('open ZIR program and effect analysis', () => {
     isFalse(mutBound.returning.hasAt(totalKey, 1), 'mutateFirst does not write total on param 1');
     isFalse(mutBound.returning.hasAnywhere(totalKey), 'mutateFirst write is parameter-scoped');
     let causeDesc = describeOpenCause(mutEff.write as OpenCause, false);
-    isTrue(causeDesc.contains('Acc.bump'), `expected call chain to mention Acc.bump, got: ${causeDesc}`);
+    isTrue(causeDesc.contains("'bump'"), `expected call chain to mention 'bump', got: ${causeDesc}`);
     isTrue(causeDesc.contains('total'), `expected call chain to mention total, got: ${causeDesc}`);
 
     // Module `var` read and write.
@@ -318,7 +312,7 @@ export let tests = suite('open ZIR program and effect analysis', () => {
   export function callOpenMutate(b: OpenBase): void { b.change(); }
   `,
     };
-    let (prog, _, _) = await checkSources(files, '/app/main.zena');
+    let prog = await checkSources(files, '/app/main.zena');
     let openProg = collectOpenProgramUnits(prog, growable<String>(['/app/main.zena']), true);
     let opts = new OpenWriteOptions(
       true,
@@ -352,7 +346,7 @@ export let tests = suite('open ZIR program and effect analysis', () => {
     isFalse(openEffectsOf(omB).changesNothing);
   });
 
-  test('matches AST PurityAnalysis verdicts across pure, read-only, and mutating functions', async () => {
+  test('classifies pure, read-only, mutating, and generic functions accurately', async () => {
     let files: HashMap<String, String> = {
       '/main.zena' => `
   let CONST_VAL: i32 = 7;
@@ -407,21 +401,23 @@ export let tests = suite('open ZIR program and effect analysis', () => {
   }
   `,
     };
-    let (prog, _, purity) = await checkSources(files, '/main.zena');
+    let prog = await checkSources(files, '/main.zena');
     let openProg = collectOpenProgramUnits(prog, growable<String>(['/main.zena']), true);
     let bounds = new OpenWriteBounds(openProg, new OpenWriteOptions(true, false));
-    let entry = prog.entryPoint as CompilationUnit;
 
-    for (let stmt in entry.ast.body) {
-      if (stmt is FunctionDeclaration) {
-        let name = stmt.name.name;
-        let astVerdict = purity.verdictOf(stmt.func as Node, entry.model);
-        let bound = boundOf(bounds, openProg, name);
-        let openEff = openEffectsOf(bound);
-        equal(openEff.isPure, astVerdict.isPure, `${name}: isPure parity`);
-        equal(openEff.changesNothing, astVerdict.changesNothing, `${name}: changesNothing parity`);
-        equal(openEff.isEffectFree, astVerdict.isEffectFree, `${name}: isEffectFree parity`);
-      }
-    }
+    let check = (name: String, pure: boolean, changesNothing: boolean, effectFree: boolean) => {
+      let eff = openEffectsOf(boundOf(bounds, openProg, name));
+      equal(eff.isPure, pure, `${name}: isPure`);
+      equal(eff.changesNothing, changesNothing, `${name}: changesNothing`);
+      equal(eff.isEffectFree, effectFree, `${name}: isEffectFree`);
+    };
+    check('fPure', true, true, true);
+    check('fFresh', true, true, true);
+    check('fReadField', false, true, true);
+    check('fReadImmField', true, true, true);
+    check('fWriteField', false, false, true);
+    check('fReadGlobal', false, true, false);
+    check('fWriteGlobal', false, false, false);
+    check('fGeneric', true, true, true);
   });
 });
