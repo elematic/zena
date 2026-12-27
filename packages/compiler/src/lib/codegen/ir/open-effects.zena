@@ -1,26 +1,47 @@
 /**
- * Pre-reachability Open ZIR effect projection and diagnostic cause formatting.
+ * Pre-reachability Open ZIR effect projection, diagnostic cause formatting,
+ * and checker purity obligation analysis.
  *
  * Strictly free of `wasm.zena` and `wasm-module.zena` imports. Projects an
  * `OpenWriteBound` (`open-writes.zena`) into the four purity facts
- * (`effect`, `write`, `stateRead`, `mutableRead`) and renders human-readable
+ * (`effect`, `write`, `stateRead`, `mutableRead`), renders human-readable
  * call-chain explanations (`describeOpenCause`) and source locations
- * (`openCauseLocation`).
+ * (`openCauseLocation`), and evaluates `ReadOnlyObligation` / `PurityObligation`
+ * checks via `OpenPurityChecker`.
  */
-import { SourceLocation } from '../../ast.zena';
+import { HashMap } from 'zena:collections';
+import { growable } from 'zena:core';
+import {
+  CallExpression, ContractClause, ContractKind, Expression, Identifier, Node,
+  NodeId, SourceLocation,
+} from '../../ast.zena';
+import { Program } from '../../program.zena';
+import { PurityObligation, SemanticModel } from '../../semantic-model.zena';
+import { ClassType, Type } from '../../types.zena';
+import { getClassKey } from '../codegen-utils.zena';
 import { IrOp } from './opcodes.zena';
 import {
-  OpenBody, OpenRefAwait, OpenRefClosureCall, OpenRefDrop, OpenRefFunc,
-  OpenRefGlobal, OpenRefInterfaceMethod, OpenRefMember, OpenRefMethod,
-  OpenRefStaticField, OpenRefStaticMethod, OpenRefSuperMember,
-  OpenRefSuperMethod, OpenRefUnionCall,
+  OpenBody, OpenClauseCheck, OpenOldValue, OpenRefArrayMethod, OpenRefAwait,
+  OpenRefClosureCall, OpenRefDrop, OpenRefFunc, OpenRefGlobal,
+  OpenRefInterfaceMethod, OpenRefIntrinsic, OpenRefIterInit, OpenRefIterNext,
+  OpenRefMember, OpenRefMethod, OpenRefNew, OpenRefStaticField,
+  OpenRefStaticMethod, OpenRefSuperMember, OpenRefSuperMethod,
+  OpenRefTemplateLit, OpenRefUnionCall,
 } from './open-ir.zena';
-import { OpenFunction } from './open-program.zena';
-import { OpenCause, OpenWriteBound } from './open-writes.zena';
+import {
+  lowerExprWithThisToOpenIr, lowerPurityExprToOpenIr, lowerRefinementClausesToOpenIr,
+} from './open-lower.zena';
+import {
+  OpenFunction, OpenFunctionKind, OpenProgram, collectOpenProgramUnits,
+} from './open-program.zena';
+import {
+  OpenCause, OpenWriteBound, OpenWriteBounds, OpenWriteOptions,
+} from './open-writes.zena';
+export { OpenCause } from './open-writes.zena';
 
 /**
- * The four purity/effect facts of one `OpenFunction`, each with the first
- * `OpenCause` chain found or null when absent.
+ * The four purity/effect facts of one `OpenFunction` or expression slice, each
+ * with the first `OpenCause` chain found or null when absent.
  */
 export final class OpenEffects {
   effect: OpenCause | null;
@@ -68,9 +89,12 @@ export final class OpenEffects {
   }
 
   isRead(cause: OpenCause): boolean {
-    return cause === this.stateRead || cause === this.mutableRead;
+    return cause !== this.effect && cause !== this.write &&
+      (cause === this.stateRead || cause === this.mutableRead);
   }
 }
+
+let cleanEffects = new OpenEffects(null, null, null, null);
 
 /** Projects `bound` into the four purity facts. */
 export function openEffectsOf(bound: OpenWriteBound): OpenEffects {
@@ -93,17 +117,18 @@ export function describeOpenCause(cause: OpenCause, isRead: boolean): String {
     return cause.detail;
   }
   let {next} = cause;
-  if (next != null) {
-    return `calls '${next.func.name}', which ${describeOpenCause(next, isRead)}`;
-  }
   let body = cause.func.body;
+  if (next != null) {
+    let step = describeOpenCallStep(body, cause.inst, next, isRead);
+    return `${step}, which ${describeOpenCause(next, isRead)}`;
+  }
   if (body != null && cause.inst >= 0 && cause.inst < body.instCount()) {
     return describeOpenInstruction(body, cause.inst, isRead);
   }
-  if (cause.func.isExternal && cause.func.importModule != null) {
-    return `calls the host function '${cause.func.importModule}.${cause.func.importName ?? cause.func.name}'`;
+  if (cause.func.isExternal) {
+    return 'is a host function';
   }
-  return `calls '${cause.func.name}', whose body is not available`;
+  return `calls '${displayOpenFuncName(cause.func)}', whose body is not available`;
 }
 
 /** Source location of the outermost instruction in `cause`, when recorded. */
@@ -118,19 +143,288 @@ export function openCauseLocation(cause: OpenCause): SourceLocation | null {
   return cause.func.node?.loc ?? null;
 }
 
+final class OpenClauseHit(func: OpenFunction, body: OpenBody, check: OpenClauseCheck)
+final class OpenOldHit(func: OpenFunction, body: OpenBody, old: OpenOldValue)
+
+/**
+ * Evaluates `ReadOnlyObligation` and `PurityObligation` checks directly on
+ * pre-reachability Open ZIR, replacing AST `PurityAnalysis`.
+ */
+export final class OpenPurityChecker {
+  openProgram: OpenProgram;
+  bounds: OpenWriteBounds;
+  #clauseIndex = new HashMap<NodeId, OpenClauseHit>();
+  #oldIndex = new HashMap<NodeId, OpenOldHit>();
+  #effectsCache = new HashMap<String, OpenEffects>();
+
+  new(program: Program, targetPaths: GrowableArray<String>)
+    : openProgram = collectOpenProgramUnits(program, targetPaths, true),
+      bounds = new OpenWriteBounds(
+        this.openProgram,
+        new OpenWriteOptions(false, false, null, true),
+      ) {
+    for (let fn in this.openProgram.functions) {
+      let body = fn.body;
+      if (body == null) { continue; }
+      this.#indexBody(fn, body);
+    }
+  }
+
+  #indexBody(fn: OpenFunction, body: OpenBody): void {
+    let sources = body.sources;
+    if (sources == null) { return; }
+    for (let check in sources.clauses) {
+      let cid = check.clause.condition.id;
+      if (!this.#clauseIndex.has(cid)) {
+        this.#clauseIndex[cid] = new OpenClauseHit(fn, body, check);
+      }
+    }
+    for (let old in sources.olds) {
+      if (old.call.args.length > 0) {
+        let aid = old.call.args[0].id;
+        if (!this.#oldIndex.has(aid)) {
+          this.#oldIndex[aid] = new OpenOldHit(fn, body, old);
+        }
+      }
+    }
+  }
+
+  /**
+   * Computes and caches the `OpenEffects` for a declaration (`FunctionDeclaration`,
+   * `MethodDefinition`, `AccessorDeclaration`, `ModuleAccessorDeclaration`, or
+   * `DeclareFunction`).
+   */
+  effectsOfDeclaration(declaration: Node, model: SemanticModel): OpenEffects {
+    let fn = this.openProgram.findOrRegisterDeclaration(declaration, model);
+    if (fn == null) {
+      return cleanEffects;
+    }
+    if (let (true, cached) = this.#effectsCache.get(fn.key)) {
+      return cached;
+    }
+    let bound = this.bounds.ensureBound(fn);
+    let eff = openEffectsOf(bound);
+    this.#effectsCache[fn.key] = eff;
+    return eff;
+  }
+
+  /** Evaluates one `PurityObligation` recorded by the type checker. */
+  effectsOfObligation(obligation: PurityObligation, model: SemanticModel): OpenEffects {
+    let expr = obligation.expression;
+    let ownerClause = obligation.ownerClause;
+
+    // 1. Refinement `where` predicate (`self` bound to refined base type).
+    if (ownerClause != null && ownerClause.kind == ContractKind.Where) {
+      let selfSym = model.resolveDeclaration(ownerClause as Node);
+      let selfType = if (selfSym != null) model.getBindingType(selfSym) else null;
+      if (selfType != null) {
+        let ownerFn = new OpenFunction(
+          `${model.sourcePath}::<where#${ownerClause.id as i32}>`,
+          '<where>',
+          OpenFunctionKind.ClauseOnly,
+          model.sourcePath,
+          model,
+          ownerClause as Node,
+        );
+        let body = lowerRefinementClausesToOpenIr(
+          growable<ContractClause>([ownerClause]),
+          selfType,
+          model,
+          '<where>',
+          true,
+        );
+        ownerFn.body = body;
+        ownerFn.lowered = true;
+        return openEffectsOf(this.bounds.analyzeStandalone(ownerFn, body, false));
+      }
+    }
+
+    // 2. Class `invariant` call (`this` bound to `ownerClass`, `#`-private mutable reads allowed).
+    if (obligation.allowThisMutableFields && obligation.ownerClass != null) {
+      let body = lowerExprWithThisToOpenIr(
+        expr,
+        obligation.ownerClass as ClassType,
+        model,
+        '<invariant-call>',
+        true,
+      );
+      if (body != null) {
+        let ownerFn = new OpenFunction(
+          `${model.sourcePath}::<inv#${expr.id as i32}>`,
+          '<invariant>',
+          OpenFunctionKind.ClauseOnly,
+          model.sourcePath,
+          model,
+          expr as Node,
+          obligation.ownerClass,
+        );
+        ownerFn.body = body;
+        ownerFn.lowered = true;
+        return openEffectsOf(this.bounds.analyzeStandalone(ownerFn, body, true));
+      }
+    }
+
+    // 3. `spec` clause (`requires`, `ensures`, `invariant`, `assert`) in an enclosing body.
+    if (let (true, hit) = this.#clauseIndex.get(expr.id)) {
+      let bound = this.bounds.analyzeInstRange(
+        hit.func, hit.body, hit.check.first, hit.check.check - 1, obligation.allowThisMutableFields,
+      );
+      return openEffectsOf(bound);
+    }
+
+    // 4. `old(argument)` in an enclosing body's `ensures` clause.
+    if (let (true, hit) = this.#oldIndex.get(expr.id)) {
+      let bound = this.bounds.analyzeInstRange(
+        hit.func, hit.body, hit.old.first, hit.old.last, obligation.allowThisMutableFields,
+      );
+      return openEffectsOf(bound);
+    }
+
+    // 5. Fallback: lower standalone expression directly (allowing free params / `result` / `this`
+    // for clauses inside mixins or uninstantiated declarations).
+    let body = lowerPurityExprToOpenIr(
+      expr, model, '<purity-expr>', obligation.ownerClass, obligation.inEnsures, true,
+    );
+    if (body == null) {
+      return cleanEffects;
+    }
+    let ownerFn = new OpenFunction(
+      `${model.sourcePath}::<expr#${expr.id as i32}>`,
+      '<expr>',
+      OpenFunctionKind.ClauseOnly,
+      model.sourcePath,
+      model,
+      expr as Node,
+      obligation.ownerClass,
+    );
+    ownerFn.body = body;
+    ownerFn.lowered = true;
+    return openEffectsOf(
+      this.bounds.analyzeStandalone(ownerFn, body, obligation.allowThisMutableFields),
+    );
+  }
+}
+
+function displayMemberKey(key: String) {
+  if (key.startsWith('get#') || key.startsWith('set#')) {
+    return key.sliceBytes(4, key.length);
+  }
+  return key;
+}
+
+function displayOpenFuncName(fn: OpenFunction): String {
+  let raw = fn.memberKey ?? fn.name;
+  return displayMemberKey(raw);
+}
+
+function isProperSubclass(sub: ClassType, base: ClassType): boolean {
+  let baseKey = getClassKey(base.canonical()) as String;
+  var cur = sub.canonical().superType;
+  var steps = 0;
+  while (cur != null && steps < 10000) {
+    if ((getClassKey(cur.canonical()) as String) == baseKey) {
+      return true;
+    }
+    cur = cur.canonical().superType;
+    steps += 1;
+  }
+  return false;
+}
+
+function describeOpenCallStep(
+  body: OpenBody | null,
+  inst: i32,
+  next: OpenCause,
+  isRead: boolean,
+): String {
+  if (body != null && inst >= 0 && inst < body.instCount()) {
+    let op = body.op(inst);
+    if (op == IrOp.open_eq) {
+      return "calls the operator '=='";
+    }
+    if (op == IrOp.open_member_set) {
+      let ref = body.refTable[body.b[inst]];
+      if (ref is OpenRefMember) {
+        return `assigns the property '${displayMemberKey(ref.key)}'`;
+      }
+    }
+    if (op == IrOp.open_member_get) {
+      let ref = body.refTable[body.b[inst]];
+      if (ref is OpenRefMember) {
+        return `reads the property '${displayMemberKey(ref.key)}'`;
+      }
+    }
+    if (op == IrOp.global_get || op == IrOp.global_set) {
+      let ref = body.refTable[body.b[inst]];
+      let verb = if (op == IrOp.global_set) 'assigns' else 'reads';
+      if (ref is OpenRefGlobal) {
+        return `${verb} '${ref.name}'`;
+      }
+      if (ref is OpenRefStaticField) {
+        return `${verb} '${ref.fieldName}'`;
+      }
+    }
+    if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
+      let ref = body.refTable[body.b[inst]];
+      if (ref is OpenRefMethod) {
+        let display = displayMemberKey(ref.key);
+        let staticCt = ref.classType;
+        let targetCt = next.func.classType;
+        if (staticCt != null && targetCt != null && isProperSubclass(targetCt, staticCt)) {
+          return `calls '${display}', which may run the override in '${targetCt.name}'`;
+        }
+        return `calls '${display}'`;
+      }
+    }
+    if (op == IrOp.call || op == IrOp.ret_call) {
+      let ref = body.refTable[body.b[inst]];
+      if (ref is OpenRefNew) {
+        return `constructs '${ref.classType.name}'`;
+      }
+      if (ref is OpenRefStaticMethod) {
+        return `calls '${displayMemberKey(ref.key)}'`;
+      }
+      if (ref is OpenRefSuperMethod) {
+        return `calls 'super.${displayMemberKey(ref.key)}'`;
+      }
+      if (ref is OpenRefSuperMember) {
+        let verb = if (ref.isWrite) 'assigns' else 'reads';
+        return `${verb} 'super.${displayMemberKey(ref.key)}'`;
+      }
+      if (ref is OpenRefFunc) {
+        return `calls '${next.func.name}'`;
+      }
+    }
+  }
+  return `calls '${displayOpenFuncName(next.func)}'`;
+}
+
+function closureCalleeName(body: OpenBody, inst: i32): String | null {
+  let sources = body.sources;
+  if (sources != null && inst >= 0 && inst < sources.nodes.length) {
+    let node = sources.nodes[inst];
+    if (node is CallExpression && node.callee is Identifier) {
+      return (node.callee as Identifier).name;
+    }
+  }
+  return null;
+}
+
 function describeOpenInstruction(body: OpenBody, inst: i32, isRead: boolean): String {
   let op = body.op(inst);
   if (op == IrOp.open_member_get || op == IrOp.open_member_set) {
     let ref = body.refTable[body.b[inst]];
     if (ref is OpenRefMember) {
-      let verb = if (op == IrOp.open_member_set) 'writes' else 'reads';
-      return `${verb} the field '${ref.key}'`;
+      if (op == IrOp.open_member_set) {
+        return `assigns the field '${displayMemberKey(ref.key)}'`;
+      }
+      return `reads the mutable field '${displayMemberKey(ref.key)}'`;
     }
   }
   if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
     let ref = body.refTable[body.b[inst]];
     if (ref is OpenRefMethod) {
-      return `calls '${ref.key}', which a subclass can override`;
+      return `calls '${displayMemberKey(ref.key)}', which a subclass can override`;
     }
   }
   if (op == IrOp.global_set || op == IrOp.global_get) {
@@ -140,7 +434,7 @@ function describeOpenInstruction(body: OpenBody, inst: i32, isRead: boolean): St
       return `${verb} the module variable '${ref.name}'`;
     }
     if (ref is OpenRefStaticField) {
-      return `${verb} the static field '${ref.classType.name}.${ref.fieldName}'`;
+      return `${verb} the static variable '${ref.fieldName}'`;
     }
     return `${verb} a module variable`;
   }
@@ -160,19 +454,66 @@ function describeOpenInstruction(body: OpenBody, inst: i32, isRead: boolean): St
     return 'yields';
   }
   if (op == IrOp.call_ref || op == IrOp.ret_call_ref) {
+    let name = closureCalleeName(body, inst);
+    if (name != null) {
+      return `calls the function value '${name}'`;
+    }
     return 'calls a function value';
   }
   if (op == IrOp.call || op == IrOp.ret_call) {
     let ref = body.refTable[body.b[inst]];
     return match (ref) {
       case OpenRefAwait: 'awaits'
-      case OpenRefInterfaceMethod {key}: `calls '${key}' through an interface`
-      case OpenRefClosureCall | OpenRefUnionCall: 'calls a function value'
+      case OpenRefInterfaceMethod {interfaceType, key}: {
+        let display = displayMemberKey(key);
+        if (key.startsWith('get#')) {
+          `reads '${display}' through the interface '${interfaceType.name}'`
+        } else if (key.startsWith('set#')) {
+          `assigns '${display}' through the interface '${interfaceType.name}'`
+        } else if (isRead) {
+          `calls '${display}' through the interface '${interfaceType.name}'`
+        } else {
+          `calls '${display}' through the interface '${interfaceType.name}', which does not declare '${display}' 'readonly'`
+        }
+      }
+      case OpenRefClosureCall | OpenRefUnionCall: {
+        let name = closureCalleeName(body, inst);
+        if (name != null) `calls the function value '${name}'` else 'calls a function value'
+      }
+      case OpenRefTemplateLit: "formats a value with its 'toString'"
+      case OpenRefIterInit | OpenRefIterNext: 'iterates over a value through its iterator'
+      case OpenRefArrayMethod {key}: {
+        if (key == '[]=' || key == 'set' || key == 'fill' || key == 'copyFrom' || key == 'swap') {
+          'writes an element of an array'
+        } else if (key == '[]' || key == 'get' || key == 'slice' || key == 'indexOf' || key == 'contains') {
+          'reads an element of an array'
+        } else {
+          `calls '${key}' on an array`
+        }
+      }
+      case OpenRefIntrinsic {name}: {
+        if (name == '__array_get' || name == '__byte_array_get' || name.startsWith('array.get')) {
+          'reads an element of an array'
+        } else if (name == '__array_set' || name == '__byte_array_set' || name == '__byte_array_copy' ||
+            name == 'array.set' || name == 'array.copy' || name == 'array.fill' || name.startsWith('array.init')) {
+          'writes an element of an array'
+        } else if (name == 'memory.size' || name.contains('.load')) {
+          'reads linear memory'
+        } else if (name.startsWith('memory.') || name.contains('.store')) {
+          'writes or grows linear memory'
+        } else if (name == 'eq' || name == 'hash') {
+          'compares or hashes a value of a type parameter'
+        } else if (name == 'to_string') {
+          "formats a value with its 'toString'"
+        } else {
+          `calls intrinsic '${name}'`
+        }
+      }
       case OpenRefFunc {name}: `calls '${name}'`
-      case OpenRefStaticMethod {classType, key}: `calls '${classType.name}.${key}'`
-      case OpenRefSuperMethod {key}: `calls 'super.${key}'`
+      case OpenRefStaticMethod {key}: `calls '${displayMemberKey(key)}'`
+      case OpenRefSuperMethod {key}: `calls 'super.${displayMemberKey(key)}'`
       case OpenRefSuperMember {key, isWrite}:
-        if (isWrite) `writes 'super.${key}'` else `reads 'super.${key}'`
+        if (isWrite) `assigns 'super.${displayMemberKey(key)}'` else `reads 'super.${displayMemberKey(key)}'`
       case OpenRefDrop: 'disposes a resource'
       case _: if (isRead) 'reads unknown state' else 'writes unknown state'
     };

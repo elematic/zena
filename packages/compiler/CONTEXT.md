@@ -31,33 +31,32 @@ bug, and the way to see diagnostics in standard library source.
 
 ## Purity Is Decided After the Check
 
-`src/lib/analysis/purity.zena` (`PurityAnalysis`) answers what a
-function's body does to the program's state: four facts (effect, state
-read, write, mutable read), each with the place it was found and, for a
-call, the callee's own reason, so an error prints the chain of calls.
-The rule and its limits are in
-[pure-functions.md](../../docs/design/pure-functions.md). It reads
-checked models and writes nothing into them, and it asks for a deferred
-body before walking it, so asking about a standard library function
-checks that function's body.
+`src/lib/codegen/ir/open-writes.zena` (`OpenWriteBounds`) and
+`src/lib/codegen/ir/open-effects.zena` (`OpenPurityChecker`, `OpenEffects`)
+answer what a function's body or contract expression does to the program's
+state directly on pre-reachability Open ZIR: four facts (effect, state read,
+write, mutable read), each with the instruction and call chain (`OpenCause`)
+that caused it. The rule and its limits are in
+[pure-functions.md](../../docs/design/pure-functions.md). `OpenProgram` reuses
+each module's `OpenZirCache` and triggers deferred body checking on demand
+before lowering referenced callees.
 
-The checker does not call it. A `static` clause's condition and the
-argument of `old` must change nothing, and whether they do depends on
-bodies that may be in a library checked later. So the checker records a
-`PurityObligation` on the `SemanticModel` (`checker/contracts.zena`),
-and `checkPurityObligations` in `compiler.zena` settles them after the
-check loop, adding its diagnostics to the library's result. A library
-that already has errors is passed over.
+The checker does not call it. A `spec` clause's condition, a `where` predicate,
+a class invariant call, and the argument of `old` must be pure or effect-free,
+and whether they are depends on bodies that may be in a library checked later.
+So the checker records a `PurityObligation` on the `SemanticModel`
+(`checker/contracts.zena`), and `checkPurityObligations` in `compiler.zena`
+settles them after the check loop, adding its diagnostics to the library's
+result. A library that already has errors is passed over.
 
 A body that must change nothing is recorded the same way, as a
 `ReadOnlyObligation`: a function or method declared `readonly`
-(`checker/statements.zena`, `checkMethodBody`), and a method that
-overrides a `readonly` method or implements one of an interface
-(`readOnlyPromiseOf` in `checker/classes.zena`, which reads
-`MethodInfo.isReadonly` up the superclasses and through the interfaces
-each implements). The checker has to be the one to record it, and not
-the analysis to find it afterwards, for the reason in the next
-paragraph.
+(`checker/statements.zena`, `checkMethodBody`), a `@transparent` or module
+getter, and a method that overrides a `readonly` method or implements one of an
+interface (`readOnlyPromiseOf` in `checker/classes.zena`, which reads
+`MethodInfo.isReadonly` up the superclasses and through the interfaces each
+implements). The checker has to be the one to record it, and not the analysis
+to find it afterwards, for the reason in the next paragraph.
 
 A verdict depends on bodies, and an export signature says nothing about
 a body. So every check settles the obligations of every library, the
@@ -68,24 +67,20 @@ again for that: its obligations are on its model, and
 reported (`DiagnosticCode.ImpureExpression`, which nothing else
 reports). Checking such a library again would cost a check of each one
 whenever anything changed, the standard library's collections among
-them, and would check a member of an import cycle by itself. A new
-analysis is made per check; nothing of it is carried from one to the
-next.
+them, and would check a member of an import cycle by itself.
 
-Where a member is used through an interface there is no body, and the
-analysis takes the interface's declaration for it
-(`#interfacePromisesReadOnly`): a `readonly` method, a getter that is
-not `mutating`, a field. `eq` and `hash` on a value of a type parameter
-change nothing, and neither does `==` on values whose class is not
-known. A member used on a value of a type parameter is looked up on the
-parameter's bound (`#receiverType`). A method called on an array is
-looked up on the class that backs it (`#methodReceiver`), which the
-analysis finds in the checker's table of well-known types, handed to
-its constructor. Without the table such a call is an effect.
+Where a member is used through an interface, `OpenPurityChecker` sets
+`OpenWriteOptions.trustInterfaceSignatures = true` so interface calls rely only
+on the interface's declaration (`interfaceMemberPromisesReadOnly`): a `readonly`
+method, a non-`mutating` getter, or a field. Across package boundaries
+(`peekCrossPackageBodies = false`), non-`@transparent` calls rely on declared
+`readonly` / non-`mutating` contracts, built-in read-only rules (`operator ==`,
+`hashCode`, built-in immutable `String`/`BigInt` types), and `@intrinsic`
+semantics without peeking into foreign bodies.
 
-`src/test/purity_test.zena` asks for verdicts directly, and
-`tests/language/semantics/contracts/static-*.zena` and `readonly.zena`
-are the programs.
+`src/test/purity_test.zena` and `src/test/open-effects_test.zena` ask for
+verdicts directly, and `tests/language/semantics/contracts/static-*.zena` and
+`readonly.zena` are the programs.
 
 ## A Rule Only a Build Asks
 

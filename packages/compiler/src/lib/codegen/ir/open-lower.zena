@@ -52,7 +52,7 @@ import {
   ThisExpression, ThrowExpression, TryExpression, TupleLiteral, TuplePattern,
   UnaryExpression, UsingStatement, VariableDeclaration, WhileStatement,
   YieldStatement, contractFailureMessage,
-  hasOptionalChainStep, isMethodCallStep, isOldCallee, isOptionalPostfixStep,
+  hasOptionalChainStep, isBuiltinDecoratorName, isMethodCallStep, isOldCallee, isOptionalPostfixStep,
   postfixStepTarget, samePostfixChain,
 } from '../../ast.zena';
 import { InterfaceAdaptation, SemanticModel, accessKeyOf, memberKeyOf } from '../../semantic-model.zena';
@@ -561,14 +561,91 @@ export function lowerHostClausesToOpenIr(
 }
 
 /**
+ * Lowers a standalone expression with `this: ownerClass` bound as entry
+ * parameter 0 (e.g. a class `invariant` call checked for purity).
+ */
+export function lowerExprWithThisToOpenIr(
+  expr: Expression,
+  ownerClass: ClassType,
+  model: SemanticModel,
+  name: String,
+  recordSources: boolean = true,
+): OpenBody | null {
+  try {
+    let canonOwner = ownerClass.canonical();
+    let rawT = model.getNodeType(expr as Node) ?? (new VoidType() as Type);
+    let fnType = new FunctionType(new Array<Type>(), rawT);
+    let lowerer = new OpenFunctionLowerer(
+      expr as Node,
+      new Array<Parameter>(),
+      expr as Node,
+      null,
+      fnType,
+      name,
+      model.sourcePath,
+      model,
+      recordSources,
+      canonOwner,
+      canonOwner,
+      null,
+    );
+    return lowerer.lowerExprBody(expr, null, null, null, true);
+  } catch (e) {
+    if (e is OpenLowerUnsupported) {
+      return null;
+    }
+    throw e;
+  }
+}
+
+export function lowerPurityExprToOpenIr(
+  expr: Expression,
+  model: SemanticModel,
+  name: String,
+  ownerClass: ClassType | null = null,
+  inEnsures: boolean = false,
+  recordSources: boolean = true,
+): OpenBody | null {
+  try {
+    let rawT = model.getNodeType(expr as Node) ?? (new VoidType() as Type);
+    let fnType = new FunctionType(new Array<Type>(), rawT);
+    let canonOwner = ownerClass?.canonical() ?? null;
+    let lowerer = new OpenFunctionLowerer(
+      expr as Node,
+      new Array<Parameter>(),
+      expr as Node,
+      null,
+      fnType,
+      name,
+      model.sourcePath,
+      model,
+      recordSources,
+      canonOwner,
+      canonOwner,
+      null,
+    );
+    lowerer.allowFreeParams = true;
+    lowerer.inEnsures = inEnsures;
+    return lowerer.lowerExprBody(expr, null, null, null, canonOwner != null);
+  } catch (e) {
+    if (e is OpenLowerUnsupported) {
+      return null;
+    }
+    throw e;
+  }
+}
+
+/**
  * Lowers a list of refinement `where` clauses as a boolean-returning `OpenBody`
- * taking one `self` parameter (used by template literal refinement holes).
+ * taking one `self` parameter (used by template literal refinement holes and
+ * purity checking).
  */
 export function lowerRefinementClausesToOpenIr(
   clauses: GrowableArray<ContractClause>,
   valueType: Type,
   model: SemanticModel,
   name: String,
+  recordSources: boolean = false,
 ): OpenBody {
   let fnType = new FunctionType(growable<Type>([valueType]), new BooleanType());
   let anchor = if (clauses.length > 0) clauses[0] as Node else new BooleanLiteral(true, null) as Node;
@@ -581,7 +658,7 @@ export function lowerRefinementClausesToOpenIr(
     name,
     model.sourcePath,
     model,
-    false,
+    recordSources,
     null,
     null,
     null,
@@ -766,7 +843,7 @@ export function lowerConstructorToOpenIrResult(
 ): OpenLowerResult {
   try {
     let mdTypeParams = md.typeParameters;
-    if (md.isDeclare || md.isAbstract || md.decorators.length > 0 ||
+    if (md.isDeclare || md.isAbstract || hasCustomDecorator(md.decorators) ||
         md.isAsync || md.isGenerator || md.receiver != null ||
         (mdTypeParams != null && mdTypeParams.length > 0)) {
       return new OpenLowerResult(null, 'unsupported constructor kind');
@@ -1058,6 +1135,15 @@ export function lowerModuleAccessorToOpenIrResult(
     }
     throw e;
   }
+}
+
+function hasCustomDecorator(decorators: GrowableArray<Decorator>): boolean {
+  for (let d in decorators) {
+    if (!isBuiltinDecoratorName(d.name)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function extractIntrinsicName(decorators: GrowableArray<Decorator>): String | null {
@@ -1812,6 +1898,7 @@ final class OpenFunctionLowerer {
   var ctorFactoryThis: i32 = -1;
   var ctorLevelFields: HashMap<String, i32> | null = null;
   var inRefinementFact: boolean = false;
+  var allowFreeParams: boolean = false;
 
   /** Immutable locals and entry parameters (SymbolId -> SSA value id). */
   env = new HashMap<SymbolId, i32>();
@@ -3181,12 +3268,14 @@ final class OpenFunctionLowerer {
     expectedType: Type | null,
     ctorFieldNames: GrowableArray<String> | null,
     ctorFieldTypes: GrowableArray<Type> | null,
+    bindThis: boolean = false,
   ): OpenBody {
     let rawT = expectedType ?? this.model.getNodeType(expr as Node) ?? (new VoidType() as Type);
     let retT = canonicalType(rawT);
     let isVoidRet = isVoidOrNeverType(retT);
     this.returnSemType = retT;
-    let nParams = ctorFieldNames?.length ?? 0;
+    let hasThis = bindThis && this.thisClassType != null;
+    let nParams = (if (hasThis) 1 else 0) + (ctorFieldNames?.length ?? 0);
     this.body = new OpenBody(
       this.name,
       this.unitPath,
@@ -3202,6 +3291,10 @@ final class OpenFunctionLowerer {
     let entry = this.b.newBlock();
     this.b.switchTo(entry);
     this.reachable = true;
+    if (hasThis) {
+      let ct = this.thisClassType as ClassType;
+      this.thisVal = this.#recordValType(this.b.blockParam(entry, this.#openTypeOf(ct)), ct);
+    }
     if (ctorFieldNames != null && ctorFieldTypes != null) {
       let fMap = new HashMap<String, i32>();
       for (var i = 0; i < ctorFieldNames.length; i += 1) {
@@ -3266,6 +3359,9 @@ final class OpenFunctionLowerer {
     let bt = new BooleanType();
     this.returnSemType = bt;
     this.body = new OpenBody(this.name, this.unitPath, 1, this.#openTypeOf(bt), null);
+    if (this.recordSources) {
+      this.body.sources = new OpenSources();
+    }
     this.b = new OpenBuilder(this.body);
     let entry = this.b.newBlock();
     this.b.switchTo(entry);
@@ -5674,6 +5770,13 @@ final class OpenFunctionLowerer {
 
   #lowerThis(te: ThisExpression): i32 {
     if (this.thisVal < 0) {
+      if (this.allowFreeParams) {
+        let rawT = this.model.getNodeType(te as Node) ?? (new AnyRefType() as Type);
+        let t = canonicalType(rawT);
+        let pv = this.#recordValType(this.b.blockParam(0, this.#openTypeOf(t)), t);
+        this.thisVal = pv;
+        return pv;
+      }
       this.#bail('this outside instance method');
     }
     let sources = this.body.sources;
@@ -5799,12 +5902,18 @@ final class OpenFunctionLowerer {
   }
 
   #lowerIdentifier(id: Identifier): i32 {
-    if (this.inEnsures && id.name == 'result' && this.ensuresResultVal >= 0) {
+    if (this.inEnsures && id.name == 'result') {
       let sym = this.model.resolve(id as Node);
       if (sym == null || (!this.env.has(sym.id) && !this.vars.has(sym.id))) {
         let nodeOpt = this.model.getNodeType(id as Node);
-        let wantT = if (nodeOpt != null && isSupportedValueType(nodeOpt)) canonicalType(nodeOpt) else null;
-        return if (wantT != null) this.#applyNarrowing(this.ensuresResultVal, wantT) else this.ensuresResultVal;
+        if (this.ensuresResultVal < 0 && this.allowFreeParams) {
+          let t = if (nodeOpt != null && isSupportedValueType(nodeOpt)) canonicalType(nodeOpt) else new I32Type() as Type;
+          this.ensuresResultVal = this.#recordValType(this.b.blockParam(0, this.#openTypeOf(t)), t);
+        }
+        if (this.ensuresResultVal >= 0) {
+          let wantT = if (nodeOpt != null && isSupportedValueType(nodeOpt)) canonicalType(nodeOpt) else null;
+          return if (wantT != null) this.#applyNarrowing(this.ensuresResultVal, wantT) else this.ensuresResultVal;
+        }
       }
     }
     let sym = this.model.resolve(id as Node);
@@ -5927,6 +6036,13 @@ final class OpenFunctionLowerer {
       let gref = this.b.addRef(new OpenRefGlobal(target.modulePath, target.id, target.name));
       let raw = this.#recordValType(this.b.globalGet(gref, this.#openTypeOf(t)), t);
       return if (wantT != null) this.#applyNarrowing(raw, wantT) else raw;
+    }
+    if (this.allowFreeParams) {
+      let t = wantT ?? new I32Type() as Type;
+      let pv = this.#recordValType(this.b.blockParam(0, this.#openTypeOf(t)), t);
+      this.bindingTypes[target.id] = t;
+      this.env[target.id] = pv;
+      return pv;
     }
     this.#bail('unsupported identifier target: ' + id.name);
   }
@@ -7857,7 +7973,7 @@ final class OpenFunctionLowerer {
     } else if (!target.isFunctionBinding) {
       this.#bail('closure value callee');
     }
-    if (decl is FunctionDeclaration && decl.decorators.length > 0) {
+    if (decl is FunctionDeclaration && hasCustomDecorator(decl.decorators)) {
       this.#bail('decorated function callee');
     }
     let fnType = chosenFt ?? this.#bail('non-function callee type');

@@ -42,7 +42,9 @@ import { parse } from './parser.zena';
 import { checkModule, beginModule, finishModule, ModuleCheck, CheckResult, SharedCheckerState } from './checker.zena';
 import { walk } from './visitor.zena';
 import { Diagnostic, DiagnosticCode, DiagnosticSeverity, SourceSpan, spanOf } from './diagnostics.zena';
-import { PurityAnalysis } from './analysis/purity.zena';
+import {
+  OpenPurityChecker, describeOpenCause, openCauseLocation,
+} from './codegen/ir/open-effects.zena';
 import { SemanticModel } from './semantic-model.zena';
 import { nowMs, performance } from './time.zena';
 import {
@@ -1608,48 +1610,71 @@ function dropDiagnostics(diagnostics: GrowableArray<Diagnostic>, code: Diagnosti
  * hold nodes without types, which the analysis would report as effects
  * it cannot follow, a second error for one mistake.
  */
-function checkPurityObligations(checked: GrowableArray<CheckResult>, state: SharedCheckerState) {
-  let analysis = new PurityAnalysis(state.modelIndex, state.wellKnownTypes);
-  for (let checkResult in checked) {
-    let {model, diagnostics} = checkResult;
-    if (!model.hasPurityObligations) { continue; }
-    dropDiagnostics(diagnostics, DiagnosticCode.ImpureExpression);
-    dropDiagnostics(model.diagnostics, DiagnosticCode.ImpureExpression);
-    var hasErrors = false;
-    for (let reported in diagnostics) {
-      if (reported.severity == DiagnosticSeverity.Error) { hasErrors = true; }
+function checkPurityObligations(
+  files: GrowableArray<SourceFile>,
+  allResults: HashMap<String, CheckResult>,
+) {
+  let activeResults = new Array<CheckResult>();
+  let targetPaths = new Array<String>();
+  for (let file in files) {
+    if (let (true, checkResult) = allResults.get(file.path)) {
+      let {model, diagnostics} = checkResult;
+      if (!model.hasPurityObligations) { continue; }
+      dropDiagnostics(diagnostics, DiagnosticCode.ImpureExpression);
+      dropDiagnostics(model.diagnostics, DiagnosticCode.ImpureExpression);
+      var hasErrors = false;
+      for (let reported in diagnostics) {
+        if (reported.severity == DiagnosticSeverity.Error) { hasErrors = true; }
+      }
+      if (hasErrors) { continue; }
+      activeResults.push(checkResult);
+      targetPaths.push(file.path);
     }
-    if (hasErrors) { continue; }
+  }
+  if (targetPaths.length == 0) {
+    return;
+  }
+
+  let units = new Array<CompilationUnit>();
+  for (let file in files) {
+    if (let (true, checkResult) = allResults.get(file.path)) {
+      units.push({ ast: file.ast, model: checkResult.model });
+    }
+  }
+  let program = new Program(units, null);
+  let checker = new OpenPurityChecker(program, targetPaths);
+
+  for (let checkResult in activeResults) {
+    let {model, diagnostics} = checkResult;
     for (let obligation in model.readOnlyObligations) {
-      let verdict = analysis.verdictOf(obligation.declaration, model);
-      let reason = verdict.changesBecause;
-      if (reason == null) { continue; }
-      let loc = reason.loc ?? obligation.declaration.loc;
+      let eff = checker.effectsOfDeclaration(obligation.declaration, model);
+      let cause = eff.changesBecause;
+      if (cause == null) { continue; }
+      let loc = openCauseLocation(cause) ?? obligation.declaration.loc;
       let span: SourceSpan | null = if (loc != null) { spanOf(loc, model.sourcePath) } else { null };
       let diagnostic = new Diagnostic(
         DiagnosticCode.ImpureExpression,
-        `${obligation.subject} cannot change anything: it ${reason.render()}.`,
+        `${obligation.subject} cannot change anything: it ${describeOpenCause(cause, false)}.`,
         DiagnosticSeverity.Error, span
       );
       diagnostics.push(diagnostic);
       model.addDiagnostic(diagnostic);
     }
     for (let obligation in model.purityObligations) {
-      let verdict = analysis.verdictOfExpression(
-        obligation.expression, model, obligation.inEnsures, obligation.allowThisMutableFields
-      );
-      let reason = if (obligation.mustBePure) verdict.notPureBecause else verdict.changesBecause;
-      if (reason == null) { continue; }
-      let loc = reason.loc ?? obligation.expression.loc;
+      let eff = checker.effectsOfObligation(obligation, model);
+      let cause = if (obligation.mustBePure) eff.notPureBecause else eff.changesBecause;
+      if (cause == null) { continue; }
+      let loc = openCauseLocation(cause) ?? obligation.expression.loc;
       let span: SourceSpan | null = if (loc != null) { spanOf(loc, model.sourcePath) } else { null };
       let rule = if (obligation.mustBePure) {
         'can change nothing and read nothing that can change'
       } else {
         'cannot have effects'
       };
+      let isRead = eff.isRead(cause);
       let diagnostic = new Diagnostic(
         DiagnosticCode.ImpureExpression,
-        `${obligation.subject} ${rule}: it ${reason.render()}.`,
+        `${obligation.subject} ${rule}: it ${describeOpenCause(cause, isRead)}.`,
         DiagnosticSeverity.Error, span
       );
       diagnostics.push(diagnostic);
@@ -2143,11 +2168,7 @@ function checkFiles(
       cr.model.packageName = file.packageName;
     }
   }
-  let settled = new Array<CheckResult>();
-  for (let entry in allResults) {
-    settled.push(entry.value);
-  }
-  checkPurityObligations(settled, sharedState);
+  checkPurityObligations(result.files, allResults);
   performance.add("check-purity", nowMs() - tPurity);
 
   // The entry module's result is always the last in topo order. A check
