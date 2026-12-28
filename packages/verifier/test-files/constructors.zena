@@ -271,8 +271,8 @@ export function linkIsAnother(link: Link): boolean
   return !(link.next === link);
 }
 
-// A generic class is not read: two classes made from it can share a
-// struct, and their constructors need not agree. True, and not proved.
+// A generic class's constructor is read on Open ZIR, keyed by its
+// canonical declaration. True and proved.
 final class Tagged<T> {
   n: i32;
   tag: T;
@@ -415,6 +415,52 @@ export function presetN(preset: Preset): i32
   return preset.n;
 }
 
+// A subclass that declares no constructor over a default-constructor
+// superclass gets field facts from both its own and its superclass's
+// synthesized constructors.
+class DefaultBase {
+  base: i32 = 3;
+}
+
+final class DefaultSub extends DefaultBase {
+  tag: i32 = 7;
+}
+
+export function defaultSubSum(sub: DefaultSub): i32
+  ensures (result == 10)
+{
+  return sub.base + sub.tag;
+}
+
+// What a subclass passes to `super(...)` propagates into superclass
+// fields: `BaseCount` itself has no `requires`, yet every `OffsetCount`
+// has `base == delta + 1` and `base > 0`.
+class BaseCount {
+  base: i32;
+
+  new(this.base);
+}
+
+final class OffsetCount extends BaseCount {
+  delta: i32;
+
+  new(delta: i32)
+    requires (delta >= 0 && delta < 1000)
+    : delta = delta, super(delta + 1);
+}
+
+export function offsetRelation(o: OffsetCount): boolean
+  ensures (result)
+{
+  return o.base == o.delta + 1;
+}
+
+export function offsetBasePositive(o: OffsetCount): i32
+  ensures (result > 0)
+{
+  return o.base;
+}
+
 // A sealed class with a field: each case's object is made through the
 // sealed class's constructor, as a subclass's is.
 sealed class Level {
@@ -482,7 +528,9 @@ export function main(): i32 {
     taggedN(new Tagged<i32>(1, 2)) + wideWidth(Wide.of(span)) + wideWidth(new Wide(new Span(0, 20))) +
     sizedSize(new Crate(1)) + marks() + cellRow(new Cell(1, 2)) + cellRow(new Cell.origin()) +
     positiveN(new Forwarded(0 - 1)) + positiveN(new Positive(1)) + strictN(new Strict(1)) +
-    presetN(new Preset()) + levelRank(new High(3)) + levelRank(new Low()) + dotSize(new Dot(1));
+    presetN(new Preset()) + defaultSubSum(new DefaultSub()) +
+    (if (offsetRelation(new OffsetCount(5))) 1 else 0) + offsetBasePositive(new OffsetCount(5)) +
+    levelRank(new High(3)) + levelRank(new Low()) + dotSize(new Dot(1));
 }
 
 function marks(): i32 {
