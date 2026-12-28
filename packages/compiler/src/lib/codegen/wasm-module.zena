@@ -3230,7 +3230,45 @@ export final class WasmModule {
     
     return this.getStruct(null, fields);
   }
-  
+
+  /**
+   * The closures of one function, as a type of their own: a subtype of
+   * the closure struct the function's closures are otherwise made as,
+   * with the same fields. A call that few functions can reach tests for
+   * it to call the function directly (ir/closure-dispatch.zena). By the
+   * function, in the order the types were asked for.
+   */
+  closureSubtypes = new Map<WasmFunction, WasmStruct>.ordered();
+
+  /**
+   * The subtype of `closure` for the closures of `func`, made when there
+   * is none. It may be asked for after layout: the type section is
+   * appended an entry, as `getSignatureLate` appends one. Every such
+   * subtype of one closure struct has the same fields and the same
+   * supertype, and `layoutTypes`, which the module pass runs again
+   * before it writes the types, puts them in one recursion group, where
+   * their places tell them apart.
+   */
+  closureSubtype(closure: WasmStruct, func: WasmFunction): WasmStruct {
+    if (let (true, existing) = this.closureSubtypes.get(func)) {
+      if (existing.superStruct !== closure) {
+        throw new Error('closure subtype: one function in two closure structs');
+      }
+      return existing;
+    }
+    let fields = new Array<WasmField>(closure.fields.length);
+    for (let field in closure.fields) {
+      fields.push(field);
+    }
+    let subtype = new WasmStruct(null, fields);
+    subtype.superStruct = closure;
+    subtype.index = this.types.length;
+    this.types.push(subtype);
+    this.typeRecGroupSizes.push(1);
+    this.closureSubtypes[func] = subtype;
+    return subtype;
+  }
+
   getRecordDispatch(model: SemanticModel, fields: GrowableArray<WasmField>, optionalNames: GrowableArray<String>): RecordDispatchInfo {
     sortWasmFields(fields);
 

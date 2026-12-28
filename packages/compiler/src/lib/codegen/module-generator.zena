@@ -71,6 +71,7 @@ import { runBlockCleanup } from './ir/blockmerge.zena';
 import { runDce } from './ir/dce.zena';
 import { runInline } from './ir/inline.zena';
 import { DevirtContext, runDevirt } from './ir/devirt.zena';
+import { retypeClosureAllocations } from './ir/closure-dispatch.zena';
 import { EscapeSummaries } from './ir/escape.zena';
 import { pruneUnreached } from './ir/harvest.zena';
 import { runLicm } from './ir/licm.zena';
@@ -248,6 +249,15 @@ export final class ModuleGenerator {
    * to measure it.
    */
   var propagate = true;
+
+  /**
+   * With `propagate`, also make a call of a closure that a few
+   * functions' closures can reach a test of the closure's type for each
+   * function, with a direct call behind it (ir/closure-dispatch.zena,
+   * docs/design/closure-dispatch.md). `ZENA_CLOSURE_DISPATCH=0` turns it
+   * off, to measure it.
+   */
+  var closureDispatch = true;
 
   /**
    * The checker's interned types, for the module to build unions
@@ -921,6 +931,8 @@ export final class ModuleGenerator {
     var zirInlined = 0;
     var zirDevirtualized = 0;
     var zirPropagationDevirtualized = 0;
+    var zirClosureDispatched = 0;
+    var zirClosuresRetyped = 0;
     var zirHarvestedFunctions = 0;
     var zirHarvestedGlobals = 0;
     var zirHoisted = 0;
@@ -1049,9 +1061,12 @@ export final class ModuleGenerator {
       // inline through them.
       if (this.propagate) {
         let tProp = performance.start("codegen-propagate");
-        zirPropagationDevirtualized = runPropagationDevirt(wasm, bodies, roots, changed);
+        let (direct, dispatched) = runPropagationDevirt(wasm, bodies, roots, changed,
+            this.closureDispatch);
+        zirPropagationDevirtualized = direct;
+        zirClosureDispatched = dispatched;
         performance.end(tProp);
-        if (zirPropagationDevirtualized > 0) {
+        if (direct > 0 || dispatched > 0) {
           cleanupChanged("propagation");
           runRounds(2, devirtCx);
         }
@@ -1083,6 +1098,9 @@ export final class ModuleGenerator {
         runRounds(2, new DevirtContext(wasm, bodies));
         pass += 1;
       }
+      // The closures a dispatch tests for are made as their subtype,
+      // wherever a round copied their allocation to.
+      zirClosuresRetyped = retypeClosureAllocations(wasm, bodies);
       // Value analysis (ir/value-analysis.zena): runs over the surviving
       // live bodies after inlining, devirtualization, SROA, SCCP, LICM,
       // and harvest have settled, removing proved `requires` checks,
@@ -1710,6 +1728,9 @@ export final class ModuleGenerator {
       console.log("zir devirt: " + i32ToString(zirDevirtualized) +
           " call_ref sites made direct, " + i32ToString(zirPropagationDevirtualized) +
           " more by type propagation");
+      console.log(`zir closure dispatch: ${i32ToString(zirClosureDispatched)} calls made ` +
+          `tests and direct calls, ${i32ToString(zirClosuresRetyped)} allocations of ` +
+          `${i32ToString(wasm.closureSubtypes.size)} closure subtypes`);
       console.log("zir licm: " + i32ToString(zirHoisted) +
           " loop-invariant instructions hoisted");
       console.log("zir sccp: " + i32ToString(zirPropagated) +

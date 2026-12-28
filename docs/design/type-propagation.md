@@ -88,6 +88,17 @@ rather than through a field node:
 - Unpacking a fat pointer yields the class-interface vtable global or
   the instance it was packed from.
 
+A closure has an atom per function it can be made with, where the
+other structs have one per type. All closures with one signature share
+a struct type, so the struct's atom would not tell two lambdas apart. A
+`struct_new` of a closure struct whose function operand is a `ref_func`
+makes the atom of that function's closures, and a fourth load is
+resolved through atoms: the function of a closure yields the function
+of each such atom that reaches the closure. A closure made with a
+function no `ref_func` names keeps the struct's atom, and the load then
+reads the field's node. `docs/design/closure-dispatch.md` describes
+what is built on this.
+
 When a `call_ref`'s callee set gains a function, the analysis adds that
 function's argument and result edges and marks the function reached, so
 the call graph and the sets reach a fixpoint together. A function only
@@ -232,6 +243,12 @@ closure, which inlining already provides for the small ones. The
 emitter measurement bounds a speculative dispatch, a `br_on_cast`
 ladder over a site's few targets (docs/design/optimization-pipeline.md):
 making all 306 emitter sites direct with no test at all saved under 1%.
+
+For closure calls that two to four functions reach, such a dispatch is
+built (`docs/design/closure-dispatch.md`). The counts above are from
+before closures were told apart by their function: they give a closure
+call every function with its signature that the program makes a closure
+of.
 
 ### Functions nothing reaches
 

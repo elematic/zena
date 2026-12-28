@@ -1,0 +1,58 @@
+// @mode: run
+// @result: 282102
+
+// The tests a call of one of a few lambdas is compiled as at -O2
+// (docs/design/closure-dispatch.md) end in one place, which takes the
+// call's results. These calls have two results, and none.
+
+import { fixed } from 'zena:core';
+
+type Split = (value: i32) => inline (i32, i32);
+type Note = (value: i32) => void;
+
+class Log {
+  var total = 0;
+  var count = 0;
+}
+
+function splitsFor(base: i32) {
+  return fixed<Split>([
+    (value) => (value + base, value - base),
+    (value) => (value * 2, 1),
+    (value) => (base, value),
+  ]);
+}
+
+function sumSplits(splits: FixedArray<Split>, seed: i32) {
+  var total = 0;
+  for (let split in splits) {
+    let (high, low) = split(seed);
+    total += high * 10 + low;
+  }
+  return total;
+}
+
+function notesFor(log: Log) {
+  return fixed<Note>([
+    (value) => {
+      log.total += value;
+    },
+    (value) => {
+      log.count += 1;
+    },
+  ]);
+}
+
+function tell(notes: FixedArray<Note>, value: i32) {
+  for (let note in notes) {
+    note(value);
+  }
+}
+
+export function main(): i32 {
+  let log = new Log();
+  let notes = notesFor(log);
+  tell(notes, 4);
+  tell(notes, 6);
+  return sumSplits(splitsFor(3), 7) * 1000 + log.total * 10 + log.count;
+}
