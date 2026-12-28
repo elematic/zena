@@ -2061,12 +2061,25 @@ export final class WasmModule {
     if (let (true, gw) = this.importedStringWrappers.get(value)) {
       return gw;
     }
-    this.getImportedStringGlobal(value, model);
+    let rawG = this.getImportedStringGlobal(value, model);
     let sKey = getClassKey(this.stringClass as ClassType);
     let info = this.classInfos[sKey];
     let stringStruct = info.structType;
     let name = "_str_wrap_" + i32ToString(this.importedStringWrappers.size);
-    let gw = new WasmGlobal(name, name, new ValTypeRefNull(stringStruct), true, null, null, model);
+    var hasVtableField = false;
+    for (let f in stringStruct.fields) {
+      if (f.name != null && (f.name as String) == '<vtable>') {
+        hasVtableField = true;
+        break;
+      }
+    }
+    let gw = new WasmGlobal(name, name, new ValTypeRef(stringStruct), false, null, null, model);
+    gw.type = new ValTypeRef(stringStruct);
+    gw.initConst = new ConstStruct(
+      stringStruct,
+      if (hasVtableField) info.vtableGlobal else null,
+      growable<ConstGlobalValue>([new ConstGlobalAlias(rawG)]),
+    );
     this.globals.push(gw);
     this.importedStringWrappers[value] = gw;
     return gw;
