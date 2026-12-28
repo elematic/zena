@@ -12,7 +12,7 @@ import {
   MethodInfo, countTypeKey, countCodegenFunctionType, internFunctionType, mergeRow, mergeTupleRow,
   recursiveAliasKey, integerLiteralMagnitude, integerLiteralRadix, stripNumericUnderscores,
   OwnershipHandle, ownershipHandleOf, ownershipHandleInner, representsRestricted, isScopedType,
-  scopedInner, sortedFieldNames, sortKeys, normalizeUnionType } from '../types.zena';
+  scopedInner, sortedFieldNames, sortKeys, normalizeUnionType, foldRefinementsIntoBases } from '../types.zena';
 import { SemanticModel } from '../semantic-model.zena';
 import { Symbol, SymbolId, noSymbolId } from '../scope/symbol.zena';
 import { symbolIdPart, typeIdPart } from '../name-ids.zena';
@@ -532,11 +532,12 @@ function getTypeKeyForSpecializationRaw(type: Type): String {
     case TypeParameterType as tp: "erased"
     case ErasedType: "erased"
     case UnionType {types}: {
-      // Deduplicate member keys so string-pattern unions (`Route`) and
-      // nullable string-pattern unions (`Route?`) share the exact
-      // specialization key of `String` and `String?`.
+      // Fold refinements into their base members and deduplicate member keys
+      // so `String | NonEmpty` and string-pattern unions (`Route`) share the
+      // exact specialization key of `String` (and `Route?` of `String?`).
+      let folded = foldUnionMembers(types);
       let unique = new Array<String>();
-      for (let m in types) {
+      for (let m in folded) {
         let mk = getTypeKeyForSpecialization(m);
         if (!unique.contains(mk)) {
           unique.push(mk);
@@ -589,6 +590,24 @@ function getTypeKeyForSpecializationRaw(type: Type): String {
   };
 }
 
+function foldUnionMembers(types: Array<Type>): Array<Type> {
+  var hasAlias = false;
+  for (let m in types) {
+    if (m is TypeAliasType) {
+      hasAlias = true;
+      break;
+    }
+  }
+  if (!hasAlias) {
+    return types;
+  }
+  let copy = new GrowableArray<Type>(types.length);
+  for (let m in types) {
+    copy.push(m);
+  }
+  return foldRefinementsIntoBases(copy);
+}
+
 /**
  * Whether a specialization keeps the alias `ta` apart from what it
  * wraps, as the key of its type argument (aliasKeyForSpecialization)
@@ -597,9 +616,14 @@ function getTypeKeyForSpecializationRaw(type: Type): String {
  * release or replace a value, so a `Borrow<R>` and an `Unmanaged<R>`
  * stay apart from `Own<R>`, which is `R`. A handle on an unrestricted
  * type is that type (`Borrow<String>` is `String`). A `Scoped<T>` must
- * be consumed, so it stays apart from `T`.
+ * be consumed, so it stays apart from `T`. A refinement type carries a
+ * `where` condition that casts (`as T`) and tests (`is T`) against a
+ * type parameter must evaluate (#1734), so it stays apart from its base.
  */
 export function specializesApart(ta: TypeAliasType): boolean {
+  if (ta.predicate != null) {
+    return true;
+  }
   let handle = ownershipHandleOf(ta);
   if (handle != OwnershipHandle.None) {
     let inner = ownershipHandleInner(ta);
@@ -610,10 +634,49 @@ export function specializesApart(ta: TypeAliasType): boolean {
 
 /** An alias's key: its target's, or its own kind's (specializesApart). */
 function aliasKeyForSpecialization(ta: TypeAliasType): String {
+  if (ta.predicate != null) {
+    return refinementAliasSpecKey(ta);
+  }
   if (!specializesApart(ta)) {
     return getTypeKeyForSpecialization(instantiatedAliasTarget(ta));
   }
   return `${apartKind(ta)}_${getTypeKeyForSpecialization(apartInner(ta))}`;
+}
+
+function refinementAliasSpecKey(ta: TypeAliasType): String {
+  let decl = ta.declaration ?? ta;
+  let base = `ref_${decl.name}_${i32ToString(decl.uid)}`;
+  let {typeArguments} = ta;
+  if (typeArguments != null && typeArguments.length > 0) {
+    let parts = new Array<String>.fixed(1 + 2 * typeArguments.length, "");
+    parts[0] = base;
+    var i = 0;
+    while (i < typeArguments.length) {
+      parts[1 + 2 * i] = "_";
+      parts[2 + 2 * i] = getTypeKeyForSpecialization(typeArguments[i]);
+      i += 1;
+    }
+    return String.fromParts(parts);
+  }
+  return base;
+}
+
+function refinementAliasUniqueKey(ta: TypeAliasType): String {
+  let decl = ta.declaration ?? ta;
+  let base = `alias_ref_${decl.name}_${i32ToString(decl.uid)}`;
+  let {typeArguments} = ta;
+  if (typeArguments != null && typeArguments.length > 0) {
+    let parts = new Array<String>.fixed(1 + 2 * typeArguments.length, "");
+    parts[0] = base;
+    var i = 0;
+    while (i < typeArguments.length) {
+      parts[1 + 2 * i] = "_";
+      parts[2 + 2 * i] = getTypeUniqueKey(typeArguments[i]);
+      i += 1;
+    }
+    return String.fromParts(parts);
+  }
+  return base;
 }
 
 /** The kind an alias kept apart (specializesApart) is keyed with. */
@@ -1583,12 +1646,15 @@ function getTypeUniqueKeyRaw(t: Type): String {
     }
   }
   case UnionType {types}: {
-    let len = types.length;
-    if (len > 0) {
+    let folded = foldUnionMembers(types);
+    let len = folded.length;
+    if (len == 1) {
+      getTypeUniqueKey(folded[0])
+    } else if (len > 0) {
       // Sorted: the order a union's members are written in is not part
       // of the type (`typesEqual`).
       let keys = new GrowableArray<String>();
-      for (let member in types) {
+      for (let member in folded) {
         keys.push(getTypeUniqueKey(member));
       }
       sortKeys(keys);
@@ -1680,7 +1746,9 @@ function getTypeUniqueKeyRaw(t: Type): String {
   }
   // An alias instance keeps its declaration's unsubstituted target, so
   // the target alone keys every handle alike (`alias_T`).
-  case TypeAliasType as a: if (specializesApart(a)) {
+  case TypeAliasType as a: if (a.predicate != null) {
+    refinementAliasUniqueKey(a)
+  } else if (specializesApart(a)) {
     `alias_${apartKind(a)}_${getTypeUniqueKey(apartInner(a))}`
   } else {
     `alias_${getTypeUniqueKey(a.target)}`

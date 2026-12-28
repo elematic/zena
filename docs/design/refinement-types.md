@@ -221,11 +221,11 @@ own library.
 ### Representation
 
 A refinement has its base's representation. No box, no tag, no field.
-Specializations of generic classes are keyed by representation, and an
-alias by its target (the ownership handles and `Scoped<T>` aside,
-owner-futures.md §"Specialization"), so `Array<Positive>` is the same
-specialization as `Array<i32>`. Nothing is duplicated and nothing is
-boxed.
+Generic specializations keep refinement type arguments apart from their
+base (`specializesApart`), so a cast (`as T`) or test (`is T`) against a
+type parameter evaluates the refinement's `where` condition when `T` is
+instantiated with a refinement type. Nothing is boxed, and a union with
+the base (`String | NonEmpty`) still folds to the base.
 
 Generic classes are invariant, so an `Array<Positive>` is not an
 `Array<i32>` and the other way around, as today for any two types. An
@@ -825,10 +825,10 @@ returns at a refined instantiation (`ports[i]` is a `Positive` where `ports`
 is a `FixedArray<Positive>`).
 
 The facts rest on every value of the type having passed the predicate.
-Two things can break that today. An argument from outside the program
-has not passed it: a host can call an exported function with any value
-of the base type (#1727). And a cast to a type parameter, `x as T`,
-runs no predicate when `T` is a refinement (#1734).
+An argument from outside the program is checked at the boundary under
+`--host-refinements check` (#1727), and a cast (`as T`) or test (`is T`)
+against a type parameter instantiated with a refinement type evaluates
+its `where` conditions at the specialization (#1734).
 
 The theory is wasm's: `i32` arithmetic wraps, so the solver reasons in
 bit-vectors, and answers questions about the code that runs.

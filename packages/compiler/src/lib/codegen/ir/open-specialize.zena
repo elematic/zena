@@ -34,7 +34,7 @@ import {
   FunctionType, I16Type, I32Type, I64Type, I8Type, InlineTupleType,
   InterfaceType, NeverType, NullType, RecordType, TupleType, Type,
   TypeAliasType, TypeParameterType, U16Type, U32Type, U64Type, U8Type, UnionType, VoidType,
-  arrayElementType, baseType, holdsOwner, representsRestricted,
+  arrayElementType, baseType, holdsOwner, refinementConditions, representsRestricted,
   soleNonNullMember, typeToString, typesEqual,
 } from '../../types.zena';
 import { WellKnown, isWellKnown } from '../../well-known.zena';
@@ -66,7 +66,7 @@ import {
   isNullableAnyRef, isRefValType, refTargetOf,
 } from '../wasm.zena';
 import {
-  isStringLikeType, templateFailureMessage, underlyingStringPattern,
+  isDirectTemplateCheckType, isStringLikeType, templateFailureMessage, underlyingStringPattern,
 } from '../../checker/template-literals.zena';
 import {
   ClassCodegenInfo, ExplosionSpec, RecordDispatchInfo, WasmArray, WasmFunction,
@@ -97,7 +97,7 @@ import {
 } from './open-cache.zena';
 import {
   OpenLowerResult, lowerClosureToOpenIrResult, lowerExprToOpenIr, lowerFunctionToOpenIrResult,
-  lowerInvariantClauseToOpenIr, lowerMethodToOpenIrResult,
+  lowerHostClausesToOpenIr, lowerInvariantClauseToOpenIr, lowerMethodToOpenIrResult,
   lowerRefinementClausesToOpenIr,
 } from './open-lower.zena';
 import {
@@ -152,7 +152,7 @@ import {
 } from './open-inline.zena';
 import { runPromoteVars } from './promote-vars.zena';
 import { stripClauses } from './strip-clauses.zena';
-import { lowerTemplatePatternCheck } from './template-types.zena';
+import { lowerTemplatePatternCheck, lowerTemplatePatternTest } from './template-types.zena';
 import {
   convertValueToString, joinTemplateParts, lowerBigIntLiteral,
   lowerStringLiteral, lowerTaggedTemplateTsa,
@@ -4482,11 +4482,16 @@ function specializeIsValue(
     }
   }
   let tgtVt = typeToValTypeWithSub(wasm, tgtInner, func);
+  if (isStrictValSubtype(valVt, tgtVt)) {
+    return b.constI32(1, i32vt);
+  }
   let targetWasm = refTargetOf(tgtVt);
   if (targetWasm == null) {
     return b.constI32(0, i32vt);
   }
-  let subject = if (targetWasm is WasmStruct && cx.looksForPair(srcBase, tgtBase, true)) {
+  let subject = if (tgtInner is RecordType) {
+    val
+  } else if (targetWasm is WasmStruct && cx.looksForPair(srcBase, tgtBase, true)) {
     cx.instanceForClass(val, targetWasm)
   } else {
     cx.unwrapFatPointer(srcBase, val)
@@ -4562,18 +4567,64 @@ function specializeGenericIs(
   func: WasmFunction,
 ): i32 {
   let i32vt = new ValTypeI32() as ValType;
+  let rawTgt = subType(wasm, func, ref.targetType);
   let srcT = unwrapAliasesOnly(subType(wasm, func, ref.sourceType));
-  let tgtT = unwrapAliasesOnly(subType(wasm, func, ref.targetType));
-  if (isConcreteInlineAfterSub(wasm, func, srcT)) {
-    return specializeInlineIs(
+  let tgtT = unwrapAliasesOnly(rawTgt);
+  let refClauses = refinementConditions(rawTgt);
+  let tplCheck = isDirectTemplateCheckType(rawTgt);
+  let srcInline = isConcreteInlineAfterSub(wasm, func, srcT);
+  let baseOk = if (srcInline) {
+    specializeInlineIs(
       openBody, av, new OpenRefInlineIs(srcT, tgtT), valMap, multiValMap, b, cx, wasm, func,
+    )
+  } else {
+    let lanes = lookupOpenLanes(openBody.extra[av + 1], valMap, multiValMap);
+    if (lanes.length == 0) {
+      return b.constI32(if (baseType(tgtT) is VoidType) 1 else 0, i32vt);
+    }
+    specializeIsValue(lanes[0], srcT, tgtT, b, cx, wasm, func)
+  };
+  if (refClauses.length == 0 && !tplCheck) {
+    return baseOk;
+  }
+  let hitB = b.newBlock();
+  let missB = b.newBlock();
+  let joinB = b.newBlock();
+  let resParam = b.blockParam(joinB, i32vt);
+  b.brIf(baseOk, hitB, noValues(), missB, noValues());
+  b.switchTo(hitB);
+  let tgtVt = typeToValTypeWithSub(wasm, tgtT, func);
+  let castVal = if (srcInline) {
+    let unboxed = specializeInlineUnbox(
+      openBody, av, new OpenRefInlineUnbox(srcT, tgtT), valMap, b, cx, wasm, func,
     );
+    if (unboxed.length > 0) unboxed[0] else -1
+  } else {
+    let lanes = lookupOpenLanes(openBody.extra[av + 1], valMap, multiValMap);
+    specializeGenericAsBase(lanes[0], srcT, tgtT, tgtVt, b, cx, wasm, func)
+  };
+  if (castVal < 0) {
+    b.br(missB, noValues());
+  } else {
+    var ok = if (tplCheck) {
+      lowerTemplatePatternTest(cx, castVal, rawTgt)
+    } else {
+      b.constI32(1, i32vt)
+    };
+    if (refClauses.length > 0) {
+      if (tplCheck) {
+        let refB = b.newBlock();
+        b.brIf(ok, refB, noValues(), missB, noValues());
+        b.switchTo(refB);
+      }
+      ok = evalRefinementTestViaOpen(cx, refClauses, castVal, rawTgt);
+    }
+    b.br(joinB, oneValue(ok));
   }
-  let lanes = lookupOpenLanes(openBody.extra[av + 1], valMap, multiValMap);
-  if (lanes.length == 0) {
-    return b.constI32(if (baseType(tgtT) is VoidType) 1 else 0, i32vt);
-  }
-  return specializeIsValue(lanes[0], srcT, tgtT, b, cx, wasm, func);
+  b.switchTo(missB);
+  b.br(joinB, oneValue(b.constI32(0, i32vt)));
+  b.switchTo(joinB);
+  return resParam;
 }
 
 function specializeGenericAs(
@@ -4590,8 +4641,15 @@ function specializeGenericAs(
   wasm: WasmModule,
   func: WasmFunction,
 ): i32 {
+  let rawTgt = subType(wasm, func, ref.targetType);
   let srcT = unwrapAliasesOnly(subType(wasm, func, ref.sourceType));
-  let tgtT = unwrapAliasesOnly(subType(wasm, func, ref.targetType));
+  let tgtT = unwrapAliasesOnly(rawTgt);
+  let refClauses = if (ref.checkRefinement) {
+    refinementConditions(rawTgt)
+  } else {
+    new GrowableArray<ContractClause>()
+  };
+  let tplCheck = ref.checkRefinement && isDirectTemplateCheckType(rawTgt);
   let srcInline = isConcreteInlineAfterSub(wasm, func, srcT);
   let tgtInline = isConcreteInlineAfterSub(wasm, func, tgtT);
   if (srcInline && tgtInline) {
@@ -4601,9 +4659,18 @@ function specializeGenericAs(
     return -1;
   }
   if (srcInline && !tgtInline) {
-    return specializeInlineBox(
+    let boxed = specializeInlineBox(
       openBody, av, vt, new OpenRefInlineBox(srcT, tgtT), valMap, multiValMap, b, cx, wasm, func,
     );
+    if (boxed >= 0) {
+      if (tplCheck) {
+        lowerTemplatePatternCheck(cx, boxed, rawTgt, templateFailureMessage(rawTgt));
+      }
+      if (refClauses.length > 0) {
+        emitRefinementChecksViaOpen(cx, refClauses, boxed, rawTgt);
+      }
+    }
+    return boxed;
   }
   if (!srcInline && tgtInline) {
     multiValMap[oi] = specializeInlineUnbox(
@@ -4623,7 +4690,28 @@ function specializeGenericAs(
     }
     return -1;
   }
-  let val = lanes[0];
+  let castVal = specializeGenericAsBase(lanes[0], srcT, tgtT, vt, b, cx, wasm, func);
+  if (castVal >= 0) {
+    if (tplCheck) {
+      lowerTemplatePatternCheck(cx, castVal, rawTgt, templateFailureMessage(rawTgt));
+    }
+    if (refClauses.length > 0) {
+      emitRefinementChecksViaOpen(cx, refClauses, castVal, rawTgt);
+    }
+  }
+  return castVal;
+}
+
+function specializeGenericAsBase(
+  val: i32,
+  srcT: Type,
+  tgtT: Type,
+  vt: ValType,
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+): i32 {
   checkTupleTagForTypes(cx, srcT, tgtT, val);
   let valVt = cx.valueTypeOf(val);
   if (isStrictValSubtype(valVt, vt)) {
@@ -6331,6 +6419,58 @@ function specializeBoundedInterfaceCall(
   return if (retVt != null && vt != null) coerceToExpectedRef(b, cx, res, vt) else if (retVt != null) res else -1;
 }
 
+function withRefinementAliasTypeArgs(
+  func: WasmFunction,
+  valueType: Type,
+  action: () => i32,
+) {
+  let extraParams = new GrowableArray<TypeParameterType>();
+  let extraArgs = new GrowableArray<Type>();
+  var cur = valueType;
+  var hops = 0;
+  while (cur is TypeAliasType && hops < 32) {
+    let ta = cur;
+    hops += 1;
+    let tps = ta.typeParameters;
+    let tas = ta.typeArguments;
+    if (tps != null && tas != null) {
+      let n = if (tps.length < tas.length) tps.length else tas.length;
+      for (var i = 0; i < n; i += 1) {
+        extraParams.push(tps[i]);
+        extraArgs.push(tas[i]);
+      }
+    }
+    cur = ta.target;
+  }
+  if (extraParams.length == 0) {
+    return action();
+  }
+  let prevParams = func.typeParameters;
+  let prevArgs = func.typeArguments;
+  let prevCache = func.codegenSubstCache;
+  let mergedParams = new Array<TypeParameterType>();
+  let mergedArgs = new Array<Type>();
+  if (prevParams != null && prevArgs != null) {
+    let n = if (prevParams.length < prevArgs.length) prevParams.length else prevArgs.length;
+    for (var i = 0; i < n; i += 1) {
+      mergedParams.push(prevParams[i]);
+      mergedArgs.push(prevArgs[i]);
+    }
+  }
+  for (var i = 0; i < extraParams.length; i += 1) {
+    mergedParams.push(extraParams[i]);
+    mergedArgs.push(extraArgs[i]);
+  }
+  func.typeParameters = mergedParams;
+  func.typeArguments = mergedArgs;
+  func.codegenSubstCache = null;
+  let result = action();
+  func.typeParameters = prevParams;
+  func.typeArguments = prevArgs;
+  func.codegenSubstCache = prevCache;
+  return result;
+}
+
 /**
  * Evaluates a refinement type's `where` clauses against `selfVal` via Open ZIR,
  * returning an `i32` boolean without requiring a legacy `FunctionLowerer` host.
@@ -6345,16 +6485,55 @@ export function evalRefinementTestViaOpen(
     return cx.b.constI32(1, new ValTypeI32());
   }
   let openBody = lowerRefinementClausesToOpenIr(clauses, valueType, cx.func.model, '<refinement-test>');
-  let res = specializeOpenBodyInto(
-    openBody,
-    oneValue(selfVal),
-    new ValTypeI32() as ValType,
-    cx.b,
-    cx,
-    cx.wasm,
-    cx.func,
+  let res = withRefinementAliasTypeArgs(cx.func, valueType, () =>
+    specializeOpenBodyInto(
+      openBody,
+      oneValue(selfVal),
+      new ValTypeI32() as ValType,
+      cx.b,
+      cx,
+      cx.wasm,
+      cx.func,
+    )
   );
   return if (res >= 0) res else cx.b.constI32(1, new ValTypeI32());
+}
+
+/**
+ * Runs a refinement type's `where` clauses against `selfVal` via Open ZIR,
+ * calling `$contractFailed` when a runtime-checked clause fails.
+ */
+export function emitRefinementChecksViaOpen(
+  cx: LoweringContext,
+  clauses: GrowableArray<ContractClause>,
+  selfVal: i32,
+  valueType: Type,
+): void {
+  if (clauses.length == 0) {
+    return;
+  }
+  let active = new GrowableArray<ContractClause>();
+  for (let clause in clauses) {
+    if (cx.wasm.runsContractClause(clause)) {
+      active.push(clause);
+    }
+  }
+  if (active.length == 0) {
+    return;
+  }
+  let openBody = lowerHostClausesToOpenIr(active, valueType, cx.func.model, '<refinement-check>');
+  withRefinementAliasTypeArgs(cx.func, valueType, () => {
+    specializeOpenBodyInto(
+      openBody,
+      oneValue(selfVal),
+      null,
+      cx.b,
+      cx,
+      cx.wasm,
+      cx.func,
+    );
+    return 0;
+  });
 }
 
 /** The length of an array (wasm array or struct with #length / get:length). */

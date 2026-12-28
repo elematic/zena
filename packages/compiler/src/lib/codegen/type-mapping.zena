@@ -19,7 +19,7 @@ import {
 import {
   ValType, ValTypeVoid, ValTypeI32, ValTypeI64, ValTypeF32, ValTypeF64, ValTypeI8, ValTypeI16, ValTypeV128, ValTypeAnyRef, ValTypeStructRef, ValTypeEqRef, ValTypeRefNull, ValTypeRef, ValTypeRefExtern, ValTypeExternRef, ValTypeNullRef, isNullableAnyRef, valTypeToOpcode, valTypeEquals, WasmType,
 } from './wasm.zena';
-import { compareStrings, containsErasedType, presentWordCount, presentWordName, getSignatureKey, specializesApart } from './codegen-utils.zena';
+import { compareStrings, containsErasedType, presentWordCount, presentWordName, getSignatureKey, instantiatedAliasTarget, specializesApart } from './codegen-utils.zena';
 import {
   getMemberRootClass, getClassKey, getClassMethodKey, getInterfaceKey, InterfaceKey, CellKey, ClosureKey,
   unwrapAliases,
@@ -2496,8 +2496,8 @@ function eraseTypeArgumentAt(wasm: WasmModule, t: Type, depth: i32): Type {
   let erased = match (t) {
     case TypeAliasType as ta: {
       let args = ta.typeArguments;
-      if (specializesApart(ta) && args != null) {
-        instantiateTypeAliasType(ta, each(args)) as Type
+      if (specializesApart(ta)) {
+        if (args != null) instantiateTypeAliasType(ta, each(args)) as Type else ta as Type
       } else {
         // A transparent alias over one, `type Pair = (Unmanaged<R>, i32)`.
         let tps = ta.typeParameters;
@@ -2509,7 +2509,7 @@ function eraseTypeArgumentAt(wasm: WasmModule, t: Type, depth: i32): Type {
         eraseTypeArgumentAt(wasm, target, next)
       }
     }
-    case UnionType {types}: wasm.interner.union(each(types))
+    case UnionType {types}: normalizeUnionType(each(types), wasm.interner)
     case TupleType {elementTypes}: new TupleType(each(elementTypes), null, 0) as Type
     case InlineTupleType {elementTypes}: new InlineTupleType(each(elementTypes)) as Type
     case ArrayType {elementType, elementsMutable}:
@@ -2562,9 +2562,17 @@ function holdsApartAlias(t: Type, depth: i32): boolean {
         let args = ta.typeArguments;
         if (args != null && any(args)) {
           true
-        } else if (ta.isDistinct || ta.intrinsicName != null || ta.resolving ||
-            ta.typeParameters != null) {
+        } else if (ta.isDistinct || ta.intrinsicName != null || ta.resolving) {
           false
+        } else if (ta.typeParameters != null) {
+          if (args != null) {
+            ta.resolving = true;
+            let res = holdsApartAlias(instantiatedAliasTarget(ta), next);
+            ta.resolving = false;
+            res
+          } else {
+            false
+          }
         } else {
           ta.resolving = true;
           let res = holdsApartAlias(ta.target, next);

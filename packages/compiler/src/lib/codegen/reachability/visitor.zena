@@ -833,10 +833,26 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           for (let clause in clauses) {
             this.#reachRefinementCondition(clause, model, resolveType);
           }
+        } else {
+          let patType = model.getNodeType(p);
+          if (patType != null) {
+            let resolvedPat = resolveType(patType);
+            for (let clause in refinementConditions(resolvedPat)) {
+              this.#reachRefinementCondition(clause, model, this.#resolveForRefinement(resolvedPat, resolveType));
+            }
+          }
         }
         let tplCheck = model.templateCheckOf(p);
         if (tplCheck != null) {
           this.#reachTemplatePattern(resolveType(tplCheck), model, resolveType, false);
+        } else {
+          let patType = model.getNodeType(p);
+          if (patType != null) {
+            let resolvedPat = resolveType(patType);
+            if (isDirectTemplateCheckType(resolvedPat)) {
+              this.#reachTemplatePattern(resolvedPat, model, resolveType, false);
+            }
+          }
         }
       }
     } else if (p is TemplateLiteralTypeAnnotation) {
@@ -1848,24 +1864,79 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
   noteRefinementChecks(n: Node, model: SemanticModel,
       resolveType: (t: Type) => Type): void {
     if (!(n is AsExpression) && !(n is IsExpression)) { return; }
+    let isCast = n is AsExpression;
+    let rawTarget = if (n is AsExpression) {
+      model.getNodeType(n)
+    } else {
+      model.getNodeType(n.typeAnnotation as Node)
+    };
+    let resolvedTarget = if (rawTarget != null) resolveType(rawTarget) else null;
     let tplCheck = model.templateCheckOf(n);
     if (tplCheck != null) {
-      let resolvedTarget = resolveType(tplCheck);
-      let isCast = n is AsExpression;
+      let resolvedTpl = resolveType(tplCheck);
+      this.#reachTemplatePattern(resolvedTpl, model, resolveType, isCast);
+      if (isCast) {
+        this.pass.wasm.registerStringLiteral(templateFailureMessage(resolvedTpl));
+      }
+    } else if (resolvedTarget != null && isDirectTemplateCheckType(resolvedTarget)) {
       this.#reachTemplatePattern(resolvedTarget, model, resolveType, isCast);
       if (isCast) {
         this.pass.wasm.registerStringLiteral(templateFailureMessage(resolvedTarget));
       }
     }
     let clauses = model.refinementChecksOf(n);
-    if (clauses == null) { return; }
-    for (let clause in clauses) {
-      if (n is AsExpression) {
-        if (this.pass.wasm.isRefinementCastProved(n, clause)) { continue; }
-        this.noteContractClause(clause);
+    if (clauses != null) {
+      for (let clause in clauses) {
+        if (n is AsExpression) {
+          if (this.pass.wasm.isRefinementCastProved(n, clause)) { continue; }
+          this.noteContractClause(clause);
+        }
+        this.#reachRefinementCondition(clause, model, resolveType);
       }
-      this.#reachRefinementCondition(clause, model, resolveType);
+      return;
     }
+    if (resolvedTarget != null) {
+      let dynamicClauses = refinementConditions(resolvedTarget);
+      if (dynamicClauses.length > 0) {
+        let refResolve = this.#resolveForRefinement(resolvedTarget, resolveType);
+        for (let clause in dynamicClauses) {
+          if (isCast) {
+            this.noteContractClause(clause);
+          }
+          this.#reachRefinementCondition(clause, model, refResolve);
+        }
+      }
+    }
+  }
+
+  #resolveForRefinement(
+    target: Type,
+    outerResolve: (t: Type) => Type,
+  ): (t: Type) => Type {
+    let extraParams = new Array<TypeParameterType>();
+    let extraArgs = new Array<Type>();
+    var cur = target;
+    var hops = 0;
+    while (cur is TypeAliasType && hops < 32) {
+      let ta = cur;
+      hops += 1;
+      let tps = ta.typeParameters;
+      let tas = ta.typeArguments;
+      if (tps != null && tas != null) {
+        let n = if (tps.length < tas.length) tps.length else tas.length;
+        for (var i = 0; i < n; i += 1) {
+          extraParams.push(tps[i]);
+          extraArgs.push(tas[i]);
+        }
+      }
+      cur = ta.target;
+    }
+    if (extraParams.length == 0) {
+      return outerResolve;
+    }
+    return (t: Type) => substituteTypeParamsInCodegen(
+      this.pass.wasm, extraParams, extraArgs, outerResolve(t),
+    );
   }
 
   #reachFactConditions(declared: Type, model: SemanticModel,
