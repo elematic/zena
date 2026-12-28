@@ -35,9 +35,12 @@
  * bodies in instruction order; the maps are used for lookups only.
  */
 import { IrBody, IrOp, IrRefFunc, IrRefGlobal } from './ir.zena';
-import { WasmModule, WasmFunction, WasmGlobal } from '../wasm-module.zena';
+import {
+  WasmModule, WasmFunction, WasmGlobal, ConstGlobalValue, ConstGlobalAlias,
+  ConstStruct, ConstRecord, ConstArray, ConstFuncRef,
+} from '../wasm-module.zena';
 import { getClassKey } from '../codegen-utils.zena';
-import { HashSet } from 'zena:collections';
+import { HashSet, growable } from 'zena:collections';
 
 /** What one harvest removed. */
 export final class HarvestResult {
@@ -136,6 +139,29 @@ export function pruneUnreached(wasm: WasmModule,
           let vt = info.vtableGlobal;
           if (vt != null) {
             markGlobal(vt);
+          }
+        }
+      }
+      let ic = g.initConst;
+      if (ic != null) {
+        let stack = growable<ConstGlobalValue>([ic]);
+        while (stack.length > 0) {
+          let cur = stack.pop();
+          match (cur) {
+            case ConstGlobalAlias {target}: { markGlobal(target); }
+            case ConstStruct {vtableGlobal, fields}: {
+              if (vtableGlobal != null) { markGlobal(vtableGlobal); }
+              for (let f in fields) { stack.push(f); }
+            }
+            case ConstRecord {dispatch, fields}: {
+              markGlobal(dispatch.vtableGlobal);
+              for (let f in fields) { stack.push(f); }
+            }
+            case ConstArray {elements}: {
+              for (let e in elements) { stack.push(e); }
+            }
+            case ConstFuncRef {target}: { markFunction(target); }
+            case _: {}
           }
         }
       }

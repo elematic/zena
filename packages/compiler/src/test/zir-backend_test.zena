@@ -2894,4 +2894,35 @@ export let tests = suite('zir backend', () => {
     // no extra i32.eq from finally codeVar dispatch.
     equal(searchWat.split('i32.eq').length - 1, 2);
   });
+
+  test('promotes Wasm-const globals without lazy getters or init flags', async (ctx) => {
+    let result = await compileWithZirStdlibAt(dedentRaw`
+        enum Kind { A = 1, B = 2 }
+        class Pt(x: i32, y: i32)
+        function inc(x: i32): i32 { return x + 1; }
+        let arith = (10 + 20) * 3;
+        let alias = arith;
+        let kind = Kind.B;
+        let pt = new Pt(3, 4);
+        let tup: (i32, i32) = (5, 6);
+        let rec: {a: i32} = {a: 7};
+        let arr = [8, 9];
+        let fnRef = inc;
+        export function main(): i32 {
+          return arith + alias + (kind as i32) + pt.x + pt.y + tup[0] + tup[1] + rec.a + arr[0] + arr[1] + fnRef(1);
+        }
+        `, 0);
+    isTrue(!result.contains('$init'),
+      'const globals should not synthesize lazy init flags');
+    isTrue(!result.contains('~$get'),
+      'const globals should not synthesize lazy getters');
+    isTrue(result.contains('(global i32') && result.contains('i32.const 90'),
+      'folded scalar global should be an immutable i32.const global');
+    isTrue(!result.contains('(global (mut i32)'),
+      'const let globals should not be mutable');
+    isTrue(result.contains('struct.new'),
+      'constant struct/tuple/record globals should emit struct.new in global section');
+    isTrue(result.contains('array.new_fixed'),
+      'constant small immutable array global should emit array.new_fixed');
+  });
 });

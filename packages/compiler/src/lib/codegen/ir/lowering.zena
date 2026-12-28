@@ -1136,6 +1136,14 @@ function lowerFunctionOrThrow(wasm: WasmModule, func: WasmFunction): IrBody {
       let lowerer = new FunctionLowerer(wasm, func);
       return handOverMade(wasm, func, lowerer.lowerGlobalExportSetter(func.globalExportSetterTarget as WasmGlobal));
     }
+    if (func.nsLiveGetterFunc != null) {
+      let lowerer = new FunctionLowerer(wasm, func);
+      return handOverMade(wasm, func, lowerer.lowerNsLiveGetterFunc(func.nsLiveGetterFunc as WasmFunction));
+    }
+    if (func.nsLiveGetterGlobal != null) {
+      let lowerer = new FunctionLowerer(wasm, func);
+      return handOverMade(wasm, func, lowerer.lowerNsLiveGetterGlobal(func.nsLiveGetterGlobal as WasmGlobal));
+    }
     if (func.hostCheckedImport != null) {
       let lowerer = new FunctionLowerer(wasm, func);
       return handOverMade(wasm, func, lowerer.lowerCheckedImport(
@@ -1336,10 +1344,16 @@ final class FunctionLowerer {
               this.b.pushArgList(this.#twoValues(funcVal, nullCtx)),
               this.b.addRef(new IrRefType(closureStruct)));
         } else if (let (true, getter) = this.wasm.moduleAccessorGetters.get(sym.id)) {
-          value = this.b.callFunc(this.b.addRef(new IrRefFunc(getter)),
-              this.#noArgs(), getter.signature.returns[0]);
+          if (g.namespaceVtableGlobal != null) {
+            value = this.b.constI32(0, new ValTypeI32());
+          } else {
+            value = this.b.callFunc(this.b.addRef(new IrRefFunc(getter)),
+                this.#noArgs(), getter.signature.returns[0]);
+          }
         } else if (let (true, tg) = this.wasm.globalMap.get(sym.id)) {
-          if (tg.lazyGetter != null) {
+          if (g.namespaceVtableGlobal != null && (!tg.isLetBinding || tg.lazyGetter != null)) {
+            value = this.b.constI32(0, new ValTypeI32());
+          } else if (tg.lazyGetter != null) {
             let lg = tg.lazyGetter as WasmFunction;
             value = this.b.callFunc(this.b.addRef(new IrRefFunc(lg)),
                 this.#noArgs(), lg.signature.returns[0]);
@@ -1355,16 +1369,48 @@ final class FunctionLowerer {
       }
       args.push(value);
     }
+    let concreteType = g.namespaceConcreteType ?? dispatch.concreteType;
     let instance = this.b.emit(IrOp.struct_new,
-        new ValTypeRef(dispatch.concreteType) as ValType,
+        new ValTypeRef(concreteType) as ValType,
         this.b.pushArgList(args),
-        this.b.addRef(new IrRefType(dispatch.concreteType)));
+        this.b.addRef(new IrRefType(concreteType)));
+    let vtableGlobal = g.namespaceVtableGlobal ?? dispatch.vtableGlobal;
     let packed = this.b.emit(IrOp.iface_pack,
         new ValTypeRef(dispatch.fatPtrType) as ValType, instance,
-        this.b.addRef(new IrRefGlobal(dispatch.vtableGlobal)));
+        this.b.addRef(new IrRefGlobal(vtableGlobal)));
     this.b.emitVoid(IrOp.global_set, packed,
         this.b.addRef(new IrRefGlobal(g)));
     return packed;
+  }
+
+  /** Record-vtable getter thunk delegating to a live module accessor getter. */
+  lowerNsLiveGetterFunc(target: WasmFunction): IrBody {
+    let entry = this.b.newBlock();
+    this.b.switchTo(entry);
+    this.b.blockParam(entry, this.func.signature.params[0]);
+    let retVt = this.func.signature.returns[0];
+    let call = this.b.callFunc(this.b.addRef(new IrRefFunc(target)),
+        this.#noArgs(), target.signature.returns[0]);
+    this.b.ret(this.#reassertNonNull(call, retVt));
+    return this.b.finish();
+  }
+
+  /** Record-vtable getter thunk reading a live (mutable or lazy) module global. */
+  lowerNsLiveGetterGlobal(target: WasmGlobal): IrBody {
+    let entry = this.b.newBlock();
+    this.b.switchTo(entry);
+    this.b.blockParam(entry, this.func.signature.params[0]);
+    let retVt = this.func.signature.returns[0];
+    let val = if (target.lazyGetter != null) {
+      let lg = target.lazyGetter as WasmFunction;
+      this.b.callFunc(this.b.addRef(new IrRefFunc(lg)),
+          this.#noArgs(), lg.signature.returns[0])
+    } else {
+      this.b.emit(IrOp.global_get, target.type, -1,
+          this.b.addRef(new IrRefGlobal(target)))
+    };
+    this.b.ret(this.#reassertNonNull(val, retVt));
+    return this.b.finish();
   }
 
   /**

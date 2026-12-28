@@ -1,4 +1,5 @@
 import { collectValueExports } from './lookup.zena';
+import { promoteConstGlobals, emitConstGlobalValue } from './const-global.zena';
 import {
   ValTypeI32, ValTypeI64, ValTypeF32, ValTypeF64, ValTypeV128, ValTypeRefNull, ValTypeStructRef,
   ValTypeRef, ValTypeI8, ValTypeI16, ValTypeFuncRef, ValTypeExternRef, ValTypeAnyRef,
@@ -8,7 +9,7 @@ import {
 import { simdInstruction } from '../simd.zena';
 import { ModuleNames } from '../name-ids.zena';
 import {
-  WasmModule, WasmFunction, WasmSignature, WasmExport, WasmGlobal, WasmStruct, VTableInit, WasmArray, StringLiteralLocation, unwrapConstGlobalExpr, isWasmConstGlobalInit,
+  WasmModule, WasmFunction, WasmSignature, WasmExport, WasmGlobal, WasmStruct, WasmField, VTableInit, WasmArray, StringLiteralLocation, ConstGlobalValue, unwrapConstGlobalExpr, isWasmConstGlobalInit,
 } from './wasm-module.zena';
 import { ByteBuffer, growable } from 'zena:core';
 import { HashMap, HashSet } from 'zena:collections';
@@ -22,7 +23,8 @@ import {
   prepareResourceDestructors
 } from './ir/component-adapters.zena';
 import { getClassKey, getInterfaceKey, sortStringsByLengthDescending, parseFloatLiteral, parseI64OrU64Literal, parseI32WithHex } from './codegen-utils.zena';
-import { ClassType, TypeInterner, holdsOwner, markTypes } from '../types.zena';
+import { ClassType, RecordType, TypeInterner, holdsOwner, markTypes } from '../types.zena';
+import { recordWasmFields, sortedOptionalNames } from './type-mapping.zena';
 import {
   AccessorDeclaration, ClassDeclaration, FunctionExpression, Identifier,
   MethodDefinition, Node, SetterInfo,
@@ -764,8 +766,16 @@ export final class ModuleGenerator {
     if (wasm.stringClassIsInstantiated && !targetUsesJsStrings(this.target)) {
       wasm.ensureStringHelpers(this.program.units[0].model);
     }
-    // Pre-discover functions whose references are taken by namespace imports
-    for (let g in wasm.globals) {
+    // Promote Wasm-compatible constant global initializers before namespace
+    // import vtable synthesis and layout() so immutable const globals drop
+    // their lazy getters and init flags.
+    promoteConstGlobals(wasm);
+
+    // Pre-discover functions whose references are taken by namespace imports,
+    // and synthesize live record-vtable getters for mutable/accessor/lazy exports.
+    let gCount = wasm.globals.length;
+    for (var gi = 0; gi < gCount; gi += 1) {
+      let g = wasm.globals[gi];
       let {namespaceImport} = g;
       if (namespaceImport != null) {
         let spec = namespaceImport;
@@ -808,7 +818,108 @@ export final class ModuleGenerator {
                 }
               }
             }
+            let rt = moduleModel.getNodeType(spec as Node);
+            if (rt is RecordType) {
+              let fields = recordWasmFields(wasm, rt, null);
+              let dispatch = wasm.getRecordDispatch(
+                  moduleModel, fields, sortedOptionalNames(rt));
+              var hasLiveField = false;
+              for (let field in dispatch.fields) {
+                let fieldName = if (field.name != null) field.name as String else '';
+                if (let (true, sym) = exports.get(fieldName)) {
+                  if (wasm.moduleAccessorGetters.has(sym.id)) {
+                    hasLiveField = true;
+                  } else if (let (true, tg) = wasm.globalMap.get(sym.id)) {
+                    if (!tg.isLetBinding || tg.lazyGetter != null) {
+                      hasLiveField = true;
+                    }
+                  }
+                }
+              }
+              if (hasLiveField) {
+                let nsFields = new Array<WasmField>();
+                for (let field in dispatch.fields) {
+                  let fieldName = if (field.name != null) field.name as String else '';
+                  var isLive = false;
+                  if (let (true, sym) = exports.get(fieldName)) {
+                    if (wasm.moduleAccessorGetters.has(sym.id)) {
+                      isLive = true;
+                    } else if (let (true, tg) = wasm.globalMap.get(sym.id)) {
+                      if (!tg.isLetBinding || tg.lazyGetter != null) {
+                        isLive = true;
+                      }
+                    }
+                  }
+                  if (isLive) {
+                    nsFields.push(new WasmField(field.name, new ValTypeI32(), false));
+                  } else {
+                    nsFields.push(new WasmField(field.name, field.type, false));
+                  }
+                }
+                let nsConcrete = wasm.getStruct(null, nsFields);
+                let liveFuncs = new Array<WasmFunction>();
+                for (var fi = 0; fi < dispatch.fields.length; fi += 1) {
+                  let field = dispatch.fields[fi];
+                  let fieldName = if (field.name != null) field.name as String else '';
+                  var getterFunc: WasmFunction | null = null;
+                  if (let (true, sym) = exports.get(fieldName)) {
+                    if (let (true, gf) = wasm.moduleAccessorGetters.get(sym.id)) {
+                      let thunk = new WasmFunction(dispatch.getterTypes[fi], null, moduleModel);
+                      thunk.name = `${g.name}$live$${fieldName}`;
+                      thunk.nsLiveGetterFunc = gf;
+                      thunk.isReferenceTaken = true;
+                      thunk.isReached = true;
+                      wasm.addFunction(thunk);
+                      getterFunc = thunk;
+                    } else if (let (true, tg) = wasm.globalMap.get(sym.id)) {
+                      if (!tg.isLetBinding || tg.lazyGetter != null) {
+                        let thunk = new WasmFunction(dispatch.getterTypes[fi], null, moduleModel);
+                        thunk.name = `${g.name}$live$${fieldName}`;
+                        thunk.nsLiveGetterGlobal = tg;
+                        thunk.isReferenceTaken = true;
+                        thunk.isReached = true;
+                        wasm.addFunction(thunk);
+                        getterFunc = thunk;
+                      }
+                    }
+                  }
+                  if (getterFunc == null) {
+                    let gf = new WasmFunction(dispatch.getterTypes[fi], null, moduleModel);
+                    gf.getterStruct = nsConcrete;
+                    gf.getterFieldIndex = fi;
+                    gf.isReferenceTaken = true;
+                    gf.isReached = true;
+                    wasm.addFunction(gf);
+                    getterFunc = gf;
+                  }
+                  liveFuncs.push(getterFunc);
+                }
+                let nsVtableInit = new VTableInit(dispatch.vtableType, liveFuncs);
+                nsVtableInit.shapeTag = dispatch.shapeId;
+                let nsVtableGlobal = new WasmGlobal(
+                    g.name + '$vtable', g.zenaName + '$vtable',
+                    new ValTypeRef(dispatch.vtableType), false, null, nsVtableInit, moduleModel);
+                wasm.globals.push(nsVtableGlobal);
+                g.namespaceConcreteType = nsConcrete;
+                g.namespaceVtableGlobal = nsVtableGlobal;
+                dispatch.hasLiveNamespace = true;
+              }
+            }
           }
+        }
+      }
+    }
+
+    // Any sub-record widening from a shape that has a live namespace import
+    // must forward through the source fat pointer's vtable rather than
+    // unpacking its concrete struct. Register the forwarding tables before
+    // layout().
+    for (let rd in wasm.adaptedDispatchInfos) {
+      if (rd.optionalNames.length == 0) {
+        let src = wasm.findRecordDispatch(rd.concreteType.fields, rd.inOptionalNames);
+        let target = wasm.findRecordDispatch(rd.fields, rd.optionalNames);
+        if (src != null && src.hasLiveNamespace && target != null) {
+          wasm.getForwardDispatch(rd.vtableGlobal.model, src, target);
         }
       }
     }
@@ -1527,7 +1638,10 @@ export final class ModuleGenerator {
       
       var emitted = false;
       let {initExpr} = g;
-      if (initExpr != null && isWasmConstGlobalInit(initExpr, g.type)) {
+      if (g.initConst != null) {
+        emitConstGlobalValue(this.emitter, g.initConst as ConstGlobalValue, g.type);
+        emitted = true;
+      } else if (initExpr != null && isWasmConstGlobalInit(initExpr, g.type)) {
         let (negated, inner) = unwrapConstGlobalExpr(initExpr);
         match (inner) {
           case NumberLiteral {raw}: {
