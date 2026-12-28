@@ -6143,10 +6143,14 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
                   if (!visitor.tryDriveFromOpenSummary(decl.func, model, resolver, null, null)) {
                     visitor.discoverNodeTypes(decl, model, resolver);
                   }
-                } else if (decl is VariableDeclaration && decl.init is FunctionExpression && model.symbolDependencies.has(symId)) {
+                } else if (decl is VariableDeclaration && model.symbolDependencies.has(symId)) {
                   visitor.discoverVariableDeclaration(symId, decl, model);
-                  funcExpr = decl.init;
-                  if (!visitor.tryDriveFromOpenSummary(decl.init, model, resolver, null, null)) {
+                  if (decl.init is FunctionExpression) {
+                    funcExpr = decl.init;
+                    if (!visitor.tryDriveFromOpenSummary(decl.init, model, resolver, null, null)) {
+                      visitor.discoverNodeTypes(decl, model, resolver);
+                    }
+                  } else if (!visitor.tryDriveFromOpenSummary(decl, model, resolver, null, null)) {
                     visitor.discoverNodeTypes(decl, model, resolver);
                   }
                 } else if (decl is ModuleAccessorDeclaration && model.symbolDependencies.has(symId)) {
@@ -6268,11 +6272,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
                   if (!hasNodeDeps) {
                     visitor.discoverNodeTypes(node, model, decResolver);
                   } else if (!visitor.tryDriveFromOpenSummary(node, model, decResolver, ct, decInt)) {
-                    if (!registeredDecLiterals) {
-                      visitor.registerLiterals(node);
-                      registeredDecLiterals = true;
-                    }
-                    visitor.registerInstantiations(node, model, decResolver, ct);
+                    throw new Error(`Open ZIR summary missing for decorated member node ${node.id as i32} at ${model.sourcePath}:${node.loc?.start ?? 0} (${visitor.lastOpenSummaryMissReason})`);
                   }
                   this.#walkInheritedContracts(node, model, classType, decResolver);
                   if (let (true, deps) = model.nodeDependencies.get(nodeId)) {
@@ -6376,8 +6376,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
                     null
                   };
                   if (!visitor.tryDriveFromOpenSummary(node, model, resolver, classType, declaring)) {
-                    visitor.registerLiterals(node);
-                    visitor.registerInstantiations(node, model, resolver, classType);
+                    throw new Error(`Open ZIR summary missing for member node ${node.id as i32} at ${model.sourcePath}:${node.loc?.start ?? 0} (${visitor.lastOpenSummaryMissReason})`);
                   }
                 }
                 this.#walkInheritedContracts(node, model, classType, resolver);

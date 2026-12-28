@@ -35,7 +35,7 @@ import {
 } from '../../checker/template-literals.zena';
 import { canonicalIntSliceHelperName } from '../ir/template-types.zena';
 import {
-  Node, Parameter, decoratorStringArg, hasTransparentDecorator, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, AssignmentPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, SetterInfo, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, StringLiteral, SuperInitializer, TemplateLiteral, TemplateLiteralTypeAnnotation, UnaryExpression,
+  Node, Parameter, decoratorStringArg, hasTransparentDecorator, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, AssignmentPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, AccessorSignature, FieldDefinition, MethodSignature, SetterInfo, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, StringLiteral, SuperInitializer, TemplateLiteral, TemplateLiteralTypeAnnotation, UnaryExpression,
 } from '../../ast.zena';
 import {
   WasmStruct, WasmField, WasmGlobal, WasmFunction, WasmSignature, RecordDispatchInfo, TypeTestSite, isWasmConstGlobalInit, singletonClassOfConstNew, MessageOpenUse, MessageRole, asWasmSignature,
@@ -61,9 +61,9 @@ import { stdlibLibraryOf, stdlibLibraryAnswers } from '../../stdlib-manifest.zen
 import { growable, i32ToString } from 'zena:core';
 import { targetEmitsComponent, targetUsesJsStrings } from '../../targets.zena';
 import {
-  isModelLocalOpenKey, openAccessorKey, openCacheOf, openClosureKey,
-  openCtorKey, openFnKey, openInterfaceCtorKey, openMethodKey,
-  openModuleAccessorKey, openSummaryKey,
+  isModelLocalOpenKey, openAccessorKey, openCacheOf, openClauseOnlyKey,
+  openClosureKey, openCtorKey, openFieldInitKey, openFnKey, openGlobalInitKey,
+  openInterfaceCtorKey, openMethodKey, openModuleAccessorKey, openSummaryKey,
 } from '../ir/open-cache.zena';
 import { OpenBody, verifyOpenIr } from '../ir/open-ir.zena';
 import {
@@ -72,8 +72,9 @@ import {
 import {
   OpenLowerResult, lowerFunctionToOpenIrResult, lowerClosureToOpenIrResult,
   lowerInterfaceConstructorToOpenIrResult, lowerMethodToOpenIrResult,
-  lowerAccessorToOpenIrResult,
-  lowerConstructorToOpenIrResult, lowerModuleAccessorToOpenIrResult,
+  lowerAccessorToOpenIrResult, lowerClauseOnlyToOpenIrResult,
+  lowerConstructorToOpenIrResult, lowerDestructuredGlobalToOpenIrResult,
+  lowerExprToOpenIrResult, lowerModuleAccessorToOpenIrResult,
 } from '../ir/open-lower.zena';
 
 final class DeferredClassDiscovery {
@@ -736,77 +737,6 @@ function isInterfaceOperand(t: Type): boolean {
   return false;
 }
 
-/**
- * The nodes of one body that `registerInstantiations` acts on, in the
- * order a walk enters them, and the model they were found under.
- */
-final class InstantiationSites {
-  model: SemanticModel;
-  nodes: GrowableArray<Node>;
-  new(this.model, this.nodes);
-}
-
-/**
- * Whether `registerInstantiations` does anything at `n`: a node of a
- * kind one of its arms tests for, or one the checker recorded an
- * interface or record adaptation on. About two nodes in three of a body
- * are neither.
- *
- * The answer depends on the node and the model alone, never on the
- * specialization being walked, which is what lets a body's sites be
- * found once and replayed. The walk visits only the nodes this accepts,
- * the first time as well, so **an arm added to `registerInstantiations`
- * for another kind of node needs that kind added here**, and does
- * nothing until it is.
- */
-function isInstantiationSite(n: Node, model: SemanticModel): boolean {
-  if (n is Identifier) {
-    if (model.isFunctionValueRef(n)) {
-      return true;
-    }
-  } else if (n is MemberExpression || n is CallExpression || n is NumberLiteral ||
-      n is VariableDeclaration || n is AssignmentExpression || n is NewExpression ||
-      n is IndexExpression || n is AsExpression || n is IsExpression ||
-      n is TemplateLiteral || n is TaggedTemplateExpression ||
-      (n is DecoratedExpression && model.getUiLowering(n) != null) ||
-      (n is NodeLiteral && model.getNodeLowering(n) != null) ||
-      n is ArrayLiteral || n is TupleLiteral || n is RecordLiteral ||
-      n is MapLiteral || n is RangeExpression || n is MatchExpression ||
-      n is MatchCase || n is LetPatternCondition || n is ForInStatement ||
-      n is ArrayPattern || n is AwaitExpression || n is ContractClause ||
-      n is SuperInitializer) {
-    return true;
-  } else if (n is BinaryExpression) {
-    // Only an equality or an identity compare has operands to note
-    // (noteEqualityUse).
-    if (n.operator == "==" || n.operator == "!=" ||
-        n.operator == "===" || n.operator == "!==") {
-      return true;
-    }
-  } else if (n is UnaryExpression) {
-    // A negated literal may be a BigInt (maybeRegisterBigIntNode).
-    if (n.operator == "-" && n.argument is NumberLiteral) {
-      return true;
-    }
-  } else if (n is FunctionExpression) {
-    // An async function's frame future (registerAsyncNode).
-    if (n.isAsync) {
-      return true;
-    }
-  } else if (n is MethodDefinition) {
-    if (n.isAsync) {
-      return true;
-    }
-  }
-  if (n is Expression && (model.getInterfaceAdaptation(n) != null ||
-      model.getTupleAdaptation(n) != null)) {
-    return true;
-  }
-  return model.getRecordAdaptation(n) != null ||
-      model.getRecordUnionAdaptation(n) != null ||
-      model.getBooleanTupleAdaptation(n) != null;
-}
-
 export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
   pass: ReachabilityContext;
   #discoveringOnDemand = new Set<SymbolId>();
@@ -827,15 +757,6 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
    * reaches is the same from every body and specialization.
    */
   #factConditions = new NodeMap<boolean>();
-  /**
-   * The bodies `registerLiterals` has walked, by the id of their root
-   * node, and whether each holds a string literal. (By id because a
-   * node is a case class, and a map keyed by nodes would hash each by
-   * value.)
-   */
-  #bodiesWithLiterals = new HashMap<i32, boolean>();
-  /** The sites of the bodies `registerInstantiations` has walked. */
-  #instantiationSites = new HashMap<i32, InstantiationSites>();
 
   new(this.pass);
 
@@ -2198,33 +2119,6 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     }
   }
 
-  registerLiterals(root: Node): void {
-    // A body is walked once for each specialization that reaches it,
-    // and its literals are the same every time. The payloads are
-    // registered by value, so only the first walk has any to add; what
-    // a later walk still owes is the evidence that a String exists,
-    // which depends on the walk (whether it is of reached code).
-    let rootId = root.id as i32;
-    if (let (true, hasLiterals) = this.#bodiesWithLiterals.get(rootId)) {
-      if (hasLiterals) {
-        this.#noteStringValue();
-      }
-      return;
-    }
-    var hasLiterals = false;
-    walkEnter(root, (n) => {
-      if (n is StringLiteral) {
-        hasLiterals = true;
-        this.noteStringLiteral(n.value);
-      }
-      if (n is TemplateElement) {
-        hasLiterals = true;
-        this.noteStringLiteral(n.cooked);
-      }
-    });
-    this.#bodiesWithLiterals[rootId] = hasLiterals;
-  }
-
   /**
    * Registers a string-literal payload AND instantiates `String`. A
    * literal is the evidence that a String value exists in this program
@@ -2254,423 +2148,6 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     if (targetUsesJsStrings(this.pass.wasm.target)) {
       this.queueExplicitCtor(sc, "<constructor>.#fromHandle");
     }
-  }
-
-  /**
-   * Discovers the generic INSTANTIATIONS under `root` — new
-   * expressions (plus their explicit constructors), array literals,
-   * and range expressions — without the full node-type walk. The
-   * checker's dependency records let node-referrer processing skip
-   * discoverNodeTypes, but those records are symbol-level: they carry
-   * no monomorphic instantiations, exactly as they carry no string
-   * literals (see registerLiterals above). Skipping the walk used to
-   * silently lose `new Box<boolean>(...)` inside dependency-carrying
-   * method bodies: the specialization surfaced only through type
-   * annotations (constructor queued as merely checkable) and its
-   * constructor was never registered.
-   */
-  registerInstantiations(root: Node, model: SemanticModel, resolveType: (t: Type) => Type,
-      classType: ClassType | null): void {
-    let specializer = this.pass.specializer;
-    // The body's own mixin scope, if it was written in a mixin: it
-    // decides which member a private name in this body refers to.
-    let bodyScope = mixinScopeOfNode(model, root);
-    // What this walk does at one node. It is called for the body's
-    // instantiation sites only (isInstantiationSite): an arm for a kind
-    // of node that function does not accept never runs.
-    let visit = (n: Node) => {
-      // Private-method calls are lexically bound and never virtual, so
-      // the dependency records are their ONLY discovery edge when the
-      // body walk is skipped — and the records miss them for
-      // specialized generics (the third organ of this disease, after
-      // string literals and generic instantiations). Queue the
-      // declaration node against the walking specialization, exactly
-      // like the explicit-constructor promotion.
-      if (n is TaggedTemplateExpression) {
-        this.registerTaggedTemplate(n, model);
-      }
-      if (n is DecoratedExpression) {
-        let ui = model.getUiLowering(n);
-        if (ui != null) {
-          this.registerUiTemplate(n, ui.templateType, model, resolveType);
-          this.registerLiterals(ui.templateBlock);
-          this.registerLiterals(ui.templateResult);
-          this.registerLiterals(ui.instanceBlock);
-          this.registerLiterals(ui.instanceResult);
-          this.registerInstantiations(ui.templateBlock, model, resolveType, classType);
-          this.registerInstantiations(ui.templateResult, model, resolveType, classType);
-          this.registerInstantiations(ui.instanceBlock, model, resolveType, classType);
-          this.registerInstantiations(ui.instanceResult, model, resolveType, classType);
-        }
-      }
-      if (n is NodeLiteral) {
-        let nl = model.getNodeLowering(n);
-        if (nl != null) {
-          this.registerLiterals(nl.block);
-          this.registerLiterals(nl.result);
-          this.registerInstantiations(nl.block, model, resolveType, classType);
-          this.registerInstantiations(nl.result, model, resolveType, classType);
-        }
-      }
-      if (n is TemplateLiteral) {
-        this.registerTemplateLiteral(n, model, resolveType);
-      }
-      this.maybeRegisterBigIntNode(n, model, resolveType);
-      if (n is ContractClause) {
-        this.noteContractClause(n);
-      }
-      if (n is AssignmentExpression) {
-        this.noteScopedFieldStore(n, model, resolveType);
-      }
-      if (n is Identifier && model.isFunctionValueRef(n)) {
-        let type = model.getNodeType(n);
-        if (type != null) {
-          this.discoverIdentifierReferenceAsValue(n, model, resolveType(type));
-        }
-      }
-      if (n is IndexExpression) {
-        this.noteDynamicTupleIndex(n, model, resolveType);
-      }
-      // A `for await`'s Pending arm is a node-level fact too: the
-      // records say a body iterates, and nothing about what future
-      // the loop suspends on.
-      if (n is ForInStatement) {
-        this.registerForInPendingArm(n, model, resolveType);
-      }
-      // So are the interface members the body dispatches through.
-      this.noteInterfaceDispatch(n, model, resolveType);
-      // Interface adaptations (a class value packed at an interface
-      // slot) are node-level facts the dependency records never carry
-      // — the fourth organ. Without this, a generic class packed into
-      // an interface from a specialized body has a struct and no
-      // class-interface vtable, and lowering's iface_pack fails.
-      if (n is Expression) {
-        let ifaceAdaptation = model.getInterfaceAdaptation(n);
-        if (ifaceAdaptation != null) {
-          var srcT = resolveType(ifaceAdaptation.source);
-          if (!(srcT is ClassType) && isStringLikeType(srcT)) {
-            let sc = this.pass.wasm.stringClass;
-            if (sc != null) { srcT = sc; }
-          }
-          let tgtT = resolveType(ifaceAdaptation.target);
-          if (srcT is ClassType && tgtT is InterfaceType) {
-            this.pass.demandPackPair(srcT, tgtT);
-          } else if (srcT is InterfaceType && tgtT is InterfaceType) {
-            this.pass.typeLowerer.discoverType(srcT, model);
-            this.pass.typeLowerer.discoverType(tgtT, model);
-          }
-        }
-      }
-      this.#registerRecordAdaptations(n, model, resolveType);
-      this.#registerTupleAdaptation(n, model, resolveType);
-      // Cast/test targets and local binding types are the types a
-      // BODY names without any signature or dependency record naming
-      // them — a lowered `as` is a ref.cast to the target's struct,
-      // and a local is declared with its binding's valtype. The
-      // records are symbol-level (organ seven, after literals and
-      // instantiations); while every classInfos struct was emitted
-      // wholesale this was invisible, and pruning to evidence surfaced
-      // it as `Invalid WasmType index < 0` at emit.
-      if (n is AsExpression) {
-        let t = model.getNodeType(n);
-        if (t != null) {
-          this.pass.typeLowerer.discoverType(resolveType(t), model);
-        }
-      }
-      if (n is BinaryExpression) {
-        this.noteEqualityUse(n, model, resolveType);
-      }
-      if (n is IsExpression) {
-        let t = model.getNodeType(n.typeAnnotation);
-        if (t != null) {
-          this.pass.typeLowerer.discoverType(resolveType(t), model);
-        }
-      }
-      this.noteTypeTestSites(n, model, resolveType);
-      this.noteRefinementChecks(n, model, resolveType);
-      if (n is VariableDeclaration) {
-        let t = model.getNodeType(n.pattern);
-        if (t != null) {
-          this.pass.typeLowerer.discoverType(resolveType(t), model);
-        }
-      }
-      // A boxed tuple or record literal in expression position names
-      // its struct the same way a local does — organ seven, continued.
-      if (n is TupleLiteral || n is RecordLiteral) {
-        let t = model.getNodeType(n);
-        if (t != null) {
-          this.pass.typeLowerer.discoverType(resolveType(t), model);
-        }
-      }
-      // Patterns test classes: `case Foo {..}:` and the bare
-      // `case Foo:` both lower to a ref.test/cast against Foo's
-      // struct (ir/patterns.zena) — body-named types with no record
-      // naming them.
-      if (n is MatchCase) {
-        this.discoverPatternTypes(n.pattern, model, resolveType);
-      }
-      if (n is LetPatternCondition) {
-        this.discoverPatternTypes(n.pattern, model, resolveType);
-      }
-      if (n is CallExpression) {
-        this.#noteIntrinsicEqTargets(n, model, resolveType);
-        this.#noteValueHashCall(n, model, resolveType);
-        // Plain identifier calls (module-level `let` functions,
-        // including non-exported ones) are also absent from the
-        // dependency records when the callee is private to its
-        // module — organ five. Symbol referrers dedup, so
-        // re-queueing exported ones is free.
-        let calleeExpr = n.callee;
-        if (calleeExpr is Identifier) {
-          let calleeSym = model.resolve(calleeExpr);
-          if (calleeSym != null) {
-            let calleeTarget = calleeSym.resolveTarget();
-            let calleeDecl = calleeTarget.declaration;
-            var isToString = false;
-            if (calleeDecl != null) {
-              if (this.pass.wasm.intrinsics.has(calleeDecl.id)) {
-                if (this.pass.wasm.intrinsics[calleeDecl.id] == "to_string") {
-                  isToString = true;
-                }
-              }
-              if (!isToString && calleeDecl is DeclareFunction) {
-                for (let dec in calleeDecl.decorators) {
-                  if (dec.name == "intrinsic" && dec.args.length == 1 && (decoratorStringArg(dec, 0) ?? "") == "to_string") {
-                    isToString = true;
-                    break;
-                  }
-                }
-              }
-            }
-            if (isToString && n.args.length == 1) {
-              this.registerToStringOperand(n.args[0], model, resolveType);
-            }
-            if (model.globalDeclarations.has(calleeTarget.id)) {
-              this.pass.queueReferrer(new Referrer(true,
-                  calleeTarget.id, -1, model, null, true));
-            }
-          }
-        }
-      }
-      if (classType != null && n is CallExpression) {
-        let callee = n.callee;
-        if (callee is MemberExpression) {
-          let pName = callee.property.name;
-          if (pName.length > 0 && pName.sliceBytes(0, 1) == "#") {
-            // Generic private methods monomorphize per solved
-            // type-argument list; thread the checker-solved arguments
-            // (substituted into the walking specialization's context)
-            // so the declaration registers its specialized copy under
-            // the mangled slot name the call site will look up — not
-            // just the shared template.
-            var targs: Array<Type> | null = null;
-            let calleeType = model.getNodeType(callee);
-            if (calleeType is FunctionType) {
-              let cTargs = calleeType.typeArguments;
-              if (cTargs != null && cTargs.length > 0) {
-                let resolved = new Array<Type>();
-                for (let a in (cTargs)) {
-                  resolved.push(resolveType(a));
-                }
-                targs = resolved;
-              }
-            }
-            if (bodyScope != null) {
-              this.queueMixinPrivateMember(classType,
-                  bodyScope, pName);
-            } else {
-              this.queuePrivateMethod(classType, pName, targs);
-            }
-          }
-        }
-      }
-      // A private name READ in a mixin body reaches that mixin's
-      // private ACCESSOR — the arm above only covers call position,
-      // and on this walk (dependency records present) nothing else
-      // looks at member expressions at all.
-      if (classType != null && bodyScope != null && n is MemberExpression) {
-        let pName = n.property.name;
-        if (pName.length > 0 && pName.sliceBytes(0, 1) == "#") {
-          this.queueMixinPrivateMember(classType,
-              bodyScope, pName);
-        }
-      }
-      // PUBLIC generic methods monomorphize per solved type-argument
-      // list, exactly like the private ones handled above — and the
-      // dependency records name the method without its arguments, so
-      // on this walk the specialized slot the call site will look up
-      // (`map_spec_i32`) is never registered. Organ six. It went
-      // unnoticed for as long as an instantiated class registered
-      // every method it had.
-      if (n is MemberExpression) {
-        this.registerGenericMethodUse(n, model, resolveType);
-        this.#noteMemberStaticTarget(n, model, resolveType);
-        this.#discoverStaticMethodAsValue(n, model, resolveType);
-        this.#reachStaticField(n, model, resolveType);
-      }
-      // A primitive interpolation the checker boxed for its tag
-      // (`setBoxAdaptation`): the box class appears on no expression
-      // node, so the adaptation is its one mention here.
-      if (n is TaggedTemplateExpression) {
-        for (let sub in n.quasi.expressions) {
-          let ba = model.getBoxAdaptation(sub);
-          if (ba != null) {
-            let resolvedBox = resolveType(ba.box) as ClassType;
-            if (isConcrete(resolvedBox) && !containsErasedType(resolvedBox as Type)) {
-              specializer.instantiateClassType(resolvedBox, model);
-            }
-            this.queueExplicitCtor(resolvedBox, "<constructor>");
-            if (ba.targetInterface != null) {
-              let resolvedIface = resolveType(ba.targetInterface as Type);
-              if (resolvedIface is InterfaceType) {
-                this.pass.demandPackPair(resolvedBox, resolvedIface);
-              }
-            }
-          }
-        }
-      }
-      if (n is SuperInitializer) {
-        this.#noteSplicedDefaultGlobals(n, n.args, model, resolveType);
-      }
-      if (n is NewExpression) {
-        this.#noteSplicedDefaultGlobals(n, n.args, model, resolveType);
-        let neType = model.getNodeType(n);
-        let ctorName = if (n.constructorName != null) {
-          getNodeMemberName(model, n.constructorName as Node)
-        } else {
-          "<constructor>"
-        };
-        let ctorMethodKey = if (ctorName == "<constructor>") "<constructor>" else "<constructor>." + ctorName;
-        // A `new` on an interface (callee typed as the interface, below)
-        // may be typed as the class its constructor declares; it
-        // constructs nothing itself — the factory's body does — so the
-        // class arm must not run for it.
-        let calleeNodeT = model.getNodeType(n.callee);
-        if (neType is ClassType && !(calleeNodeT is InterfaceType)) {
-          let resolved = resolveType(neType) as ClassType;
-          if (isConcrete(resolved) && !containsErasedType(resolved as Type)) {
-            specializer.instantiateClassType(resolved, model);
-          }
-          this.queueExplicitCtor(resolved, ctorMethodKey);
-        }
-        // `new I<args>.name(...)` on an interface: the constructor is a
-        // factory function specialized per type-argument list. The
-        // checker types the CALLEE as the instantiated interface (the
-        // expression itself may be typed as the class the constructor
-        // declares); resolve it under the walk's arguments first, as the
-        // class arm does. A mention with open parameters is a
-        // template's — the specialization walk names the real
-        // arguments — and nothing is emitted at an erasure, so neither
-        // mints a copy.
-        if (calleeNodeT is InterfaceType) {
-          let resolvedI = resolveType(calleeNodeT);
-          if (resolvedI is InterfaceType) {
-            if (isConcrete(resolvedI) && !containsErasedType(resolvedI)) {
-              this.registerInterfaceConstructorUse(resolvedI, ctorMethodKey);
-            }
-          }
-        }
-        // A resource `new` TYPES as its wrapper — `Own<C>` is an
-        // OPAQUE type, so the arm above skips entirely — but it
-        // CONSTRUCTS the resource class the CALLEE names. The callee
-        // is the honest "constructed class" for every `new`. An
-        // imported class is bound in its own module's model, which
-        // `getBindingType` reaches through the binding index; a lookup
-        // by id in this model alone missed it, and the constructor of
-        // an imported resource class was never rooted.
-        let calleeSym = model.resolve(n.callee);
-        if (calleeSym != null) {
-          let calleeT = model.getBindingType(calleeSym.resolveTarget());
-          if (calleeT is ClassType) {
-            this.queueExplicitCtor(resolveType(calleeT) as ClassType, ctorMethodKey);
-          }
-        }
-      }
-      if (n is MapLiteral) {
-        this.registerMapLiteral(n, model, resolveType);
-      }
-      this.registerAsyncNode(n, model, resolveType);
-      if (n is CallExpression) {
-        this.#noteSplicedDefaultGlobals(n, n.args, model, resolveType);
-        this.#noteIntrinsicEqTargets(n, model, resolveType);
-        this.#noteValueHashCall(n, model, resolveType);
-        // Plain identifier calls: the dependency records omit
-        // module-private symbols, so the call edge here is the only
-        // discovery for non-exported top-level functions. Symbol
-        // referrers dedup, so re-queueing exported callees is free.
-        let calleeExpr = n.callee;
-        if (calleeExpr is Identifier) {
-          let calleeSym = model.resolve(calleeExpr);
-          if (calleeSym != null) {
-            let calleeTarget = calleeSym.resolveTarget();
-            // Module-level declarations only: queueing LOCAL closure
-            // variables preempts their proper function-expression
-            // discovery (the reached-key blocks the real referrer).
-            if (model.globalDeclarations.has(calleeTarget.id)) {
-              this.pass.queueReferrer(new Referrer(true,
-                  calleeTarget.id, -1, model, null,
-                  this.pass.currentReachable));
-            }
-          }
-        }
-      }
-      if (n is ArrayLiteral) {
-        let alType = model.getNodeType(n);
-        if (alType != null) {
-          let resolved = resolveType(alType);
-          // Discover the array type structurally too: dependency records
-          // are symbol-level, so on this walk (bodies with records skip
-          // discoverNodeTypes) a structural ELEMENT type — an array of
-          // tuple literals — would otherwise first materialize during
-          // lowering, after layout locked the type section.
-          this.pass.typeLowerer.discoverType(resolved, model);
-          // No unconditional ImmutableArray<elem> instantiation here:
-          // a literal LOWERS to array.new_fixed of the raw array —
-          // there is no constructor call — and a program that names
-          // ImmutableArray (an `as` cast, a `from` call) discovers it
-          // through that mention like any other class.
-        }
-      }
-      if (n is TupleLiteral) {
-        // Boxed tuple literals need their struct before layout, for the
-        // same records-are-symbol-level reason as the ArrayLiteral arm.
-        let tlType = model.getNodeType(n);
-        if (tlType != null) {
-          this.pass.typeLowerer.discoverType(resolveType(tlType), model);
-        }
-      }
-      if (n is RangeExpression && !isForInRangeLiteral(model, n)) {
-        let reType = model.getNodeType(n);
-        if (reType is ClassType) {
-          let rangeCt = resolveType(reType) as ClassType;
-          specializer.instantiateClassType(rangeCt, model);
-          // A range literal CONSTRUCTS its range class — same tail as
-          // `new` (lowering's #constructInstance) with no NewExpression.
-          this.queueExplicitCtor(rangeCt);
-        }
-      }
-    };
-    // A body is walked once for each specialization that reaches it.
-    // Which of its nodes are sites does not depend on the
-    // specialization, so the first walk finds them and the later ones
-    // visit that list, in the same order, without walking the tree.
-    let rootId = root.id as i32;
-    if (let (true, known) = this.#instantiationSites.get(rootId)) {
-      if (known.model === model) {
-        for (let n in known.nodes) {
-          visit(n);
-        }
-        return;
-      }
-    }
-    let nodes = new Array<Node>();
-    walkEnter(root, (n) => {
-      if (isInstantiationSite(n, model)) {
-        nodes.push(n);
-        visit(n);
-      }
-    });
-    this.#instantiationSites[rootId] = new InstantiationSites(model, nodes);
   }
 
   /**
@@ -2961,7 +2438,12 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         demandCt = dc.superType;
         continue;
       }
-      this.pass.ctorDemandedGenerics.add((dc.genericSource ?? dc).symbolId);
+      let genId = (dc.genericSource ?? dc).symbolId;
+      let isNewDemand = !this.pass.ctorDemandedGenerics.has(genId);
+      this.pass.ctorDemandedGenerics.add(genId);
+      if (isNewDemand) {
+        this.pass.specializer.promoteDemandedConstructors(genId);
+      }
       demandCt = dc.superType;
     }
     if (isConcrete(resolved) && !containsErasedType(resolved as Type)) {
@@ -3772,6 +3254,9 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     }
   }
 
+  /** Diagnostic reason recorded when `tryDriveFromOpenSummary` returns false. */
+  var lastOpenSummaryMissReason = '';
+
   #getOrBuildOpenSummary(
     model: SemanticModel,
     modelLocal: boolean,
@@ -3820,8 +3305,11 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         } else {
           wasm.openBodyCache[key] = built;
         }
-      } else if (modelCache == null) {
-        wasm.openBodyCache[key] = null;
+      } else {
+        this.lastOpenSummaryMissReason = `lower failed (${key}): ${res.reason}`;
+        if (modelCache == null) {
+          wasm.openBodyCache[key] = null;
+        }
       }
       openBody = built;
     }
@@ -3854,6 +3342,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     let allowDeclaring = declaringType == null || declaringType === classType ||
         declaringType.isMixinIntermediate;
     if (!allowDeclaring) {
+      this.lastOpenSummaryMissReason = 'disallowed declaringType';
       return false;
     }
     var openCt = classType;
@@ -3865,6 +3354,22 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     } else {
       null
     };
+    // Inherited methods/constructors/accessors/fields belong to their declaring
+    // ClassDeclaration (not the subclass currently being walked), matching
+    // `module-generator.zena` so `#private` members and `super(...)` resolve on
+    // the declaring class and share one cached `OpenBody` across subclasses.
+    if (openDecl == null && (root is MethodDefinition || root is AccessorDeclaration ||
+        root is SetterInfo || root is FieldDefinition)) {
+      let memberNode = if (root is SetterInfo) (model.getParent(root as Node) ?? root as Node) else root as Node;
+      let ownerModel = model.index?.ownerOfNode(memberNode.id) ?? model;
+      let parentDecl = ownerModel.getParent(memberNode);
+      if (parentDecl is ClassDeclaration) {
+        let rawParentT = this.pass.getClassDeclType(parentDecl as Node, ownerModel);
+        if (rawParentT != null) {
+          openCt = rawParentT.canonical();
+        }
+      }
+    }
     let modelLocal = isModelLocalOpenKey(model, openCt, openDecl);
     let bodyScope = mixinScopeOfNode(model, root);
     let needSources = false;
@@ -3893,7 +3398,10 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       return true;
     }
 
-    if (root is MethodDefinition && openCt == null && root.body != null) {
+    if (root is MethodDefinition && openCt == null) {
+      if (root.body == null) {
+        return true;
+      }
       let key = openInterfaceCtorKey(root.id as i32);
       let summary = this.#getOrBuildOpenSummary(model, true, key, needSources, () => lowerInterfaceConstructorToOpenIrResult(
         root, '<iface-ctor>', model.sourcePath, model, needSources,
@@ -3909,22 +3417,52 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       let methName = if (root.name is Identifier) (root.name as Identifier).name else '<method>';
       let isCtor = root.isConstructor || methName == '<constructor>';
       if (isCtor) {
-        let lookupId = (openCt.genericSource ?? openCt).symbolId;
-        if (let (true, declNode) = this.pass.classDecls.get(lookupId)) {
-          if (declNode is ClassDeclaration) {
-            let key = openCtorKey(root.id as i32, 0, openCt);
-            let ctorLocal = isModelLocalOpenKey(model, openCt, null);
-            let summary = this.#getOrBuildOpenSummary(model, ctorLocal, key, needSources, () => lowerConstructorToOpenIrResult(
-              root, declNode, openCt, 0, '<ctor>', model.sourcePath, model, needSources,
-            ));
-            if (summary == null) {
-              return false;
+        var ctorDecl: ClassDeclaration | null = null;
+        var ctorCt = openCt;
+        let ownerModel = model.index?.ownerOfNode((root as Node).id) ?? model;
+        let parentDecl = ownerModel.getParent(root as Node);
+        if (parentDecl is ClassDeclaration) {
+          ctorDecl = parentDecl;
+          let rawParentT = this.pass.getClassDeclType(parentDecl as Node, ownerModel);
+          if (rawParentT != null) {
+            ctorCt = rawParentT.canonical();
+          }
+        } else {
+          let lookupId = (openCt.genericSource ?? openCt).symbolId;
+          if (let (true, declNode) = this.pass.classDecls.get(lookupId)) {
+            if (declNode is ClassDeclaration) {
+              ctorDecl = declNode;
             }
-            this.#driveFromSummary(summary, model, resolveType, classType, bodyScope);
-            return true;
           }
         }
+        if (ctorDecl != null) {
+          let declNode = ctorDecl;
+          let key = openCtorKey(root.id as i32, 0, ctorCt);
+          let ctorLocal = isModelLocalOpenKey(model, ctorCt, null);
+          let summary = this.#getOrBuildOpenSummary(model, ctorLocal, key, needSources, () => lowerConstructorToOpenIrResult(
+            root, declNode, ctorCt, 0, '<ctor>', model.sourcePath, model, needSources,
+          ));
+          if (summary == null) {
+            return false;
+          }
+          this.#driveFromSummary(summary, model, resolveType, classType, bodyScope);
+          return true;
+        }
         return false;
+      }
+      if (root.body == null) {
+        if (root.contracts == null || root.contracts.length == 0) {
+          return true;
+        }
+        let key = openClauseOnlyKey(root.id as i32);
+        let summary = this.#getOrBuildOpenSummary(model, modelLocal, key, needSources, () =>
+          lowerClauseOnlyToOpenIrResult(root as Node, openCt, methName, model.sourcePath, model, needSources),
+        );
+        if (summary == null) {
+          return false;
+        }
+        this.#driveFromSummary(summary, model, resolveType, classType, bodyScope);
+        return true;
       }
       let key = openMethodKey(root.id as i32, openCt, openDecl);
       let summary = this.#getOrBuildOpenSummary(model, modelLocal, key, needSources, () => lowerMethodToOpenIrResult(
@@ -4014,6 +3552,66 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       return true;
     }
 
+    if (root is VariableDeclaration) {
+      let key = openGlobalInitKey(root.id as i32);
+      let summary = if (root.pattern is IdentifierPattern) {
+        let expectedType = model.getNodeType(root.pattern as Node) ?? model.getNodeType(root.init as Node);
+        this.#getOrBuildOpenSummary(model, true, key, needSources, () => lowerExprToOpenIrResult(
+          root.init, expectedType, model, '<global-init>', null, null, needSources,
+        ))
+      } else {
+        let targetSyms = new HashSet<SymbolId>();
+        walkEnter(root.pattern as Node, (pn) => {
+          let sym = model.resolveDeclaration(pn);
+          if (sym != null) { targetSyms.add(sym.id); }
+        });
+        this.#getOrBuildOpenSummary(model, true, key, needSources, () => lowerDestructuredGlobalToOpenIrResult(
+          root, model, '<global-init>', targetSyms, needSources,
+        ))
+      };
+      if (summary == null) {
+        return false;
+      }
+      this.#driveFromSummary(summary, model, resolveType, null, bodyScope);
+      return true;
+    }
+
+    if (root is FieldDefinition) {
+      let val = root.value;
+      if (val == null) {
+        return true;
+      }
+      let fieldCt = if (root.isStatic) null else openCt;
+      let fieldDecl = if (root.isStatic) null else openDecl;
+      let fieldLocal = isModelLocalOpenKey(model, fieldCt, fieldDecl);
+      let fieldType = model.getNodeType(root as Node) ?? model.getNodeType(val as Node);
+      let key = openFieldInitKey(root.id as i32, root.isStatic, fieldCt, fieldDecl);
+      let summary = this.#getOrBuildOpenSummary(model, fieldLocal, key, needSources, () => lowerExprToOpenIrResult(
+        val, fieldType, model, '<field-init>', fieldCt, fieldDecl, needSources, !root.isStatic,
+      ));
+      if (summary == null) {
+        return false;
+      }
+      this.#driveFromSummary(summary, model, resolveType, classType, bodyScope);
+      return true;
+    }
+
+    if (root is ClassDeclaration) {
+      for (let member in root.body) {
+        if (member is FieldDefinition && !member.isStatic && member.value != null) {
+          if (!this.tryDriveFromOpenSummary(member, model, resolveType, classType, declaringType)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+
+    if (root is MethodSignature || root is AccessorSignature) {
+      return true;
+    }
+
+    this.lastOpenSummaryMissReason = `unhandled node kind (openCt=${openCt?.name ?? 'null'})`;
     return false;
   }
 
@@ -4327,10 +3925,45 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           this.queuePrivateMethod(classType, md.key, resolvedTargs);
         }
       }
+      if (!md.isMethod && resolvedBase is ClassType &&
+          isConcrete(resolvedBase) && !containsErasedType(resolvedBase as Type)) {
+        let targetModel = this.pass.getClassModel(resolvedBase);
+        for (let acc in this.pass.cha.findImplementingAccessors(resolvedBase, 'get#' + md.key)) {
+          if (!acc.isStatic) {
+            this.pass.queueReferrer(new Referrer(false, noSymbolId, (acc as Node).id as i32,
+                this.pass.getNodeModel(acc as Node, targetModel), resolvedBase,
+                this.pass.currentReachable));
+          }
+        }
+        if (md.isWrite) {
+          for (let acc in this.pass.cha.findImplementingAccessors(resolvedBase, 'set#' + md.key)) {
+            if (!acc.isStatic) {
+              this.pass.queueReferrer(new Referrer(false, noSymbolId, (acc as Node).id as i32,
+                  this.pass.getNodeModel(acc as Node, targetModel), resolvedBase,
+                  this.pass.currentReachable));
+            }
+          }
+        }
+      }
       if (md.isMethod && resolvedBase is ClassType) {
         let rawArgs = md.typeArgs;
         if (rawArgs != null && rawArgs.length > 0) {
           this.#registerGenericClassMethod(resolvedBase, md.key, md.slotName, false, rawArgs, model, resolveType);
+        } else if (isConcrete(resolvedBase) && !containsErasedType(resolvedBase as Type)) {
+          // Cross-module inlined method calls (e.g. a `where` refinement
+          // predicate defined in another module and inlined into this body)
+          // are not present in this module's `nodeDependencies`.
+          let accessNode = md.accessNode;
+          if (accessNode != null && model.index?.ownerOfNode(accessNode.id) !== model) {
+            let targetModel = this.pass.getClassModel(resolvedBase);
+            for (let m in this.pass.cha.findImplementingMethods(resolvedBase, md.key)) {
+              if (!m.isStatic) {
+                this.pass.queueReferrer(new Referrer(false, noSymbolId, (m as Node).id as i32,
+                    this.pass.getNodeModel(m as Node, targetModel), resolvedBase,
+                    this.pass.currentReachable));
+              }
+            }
+          }
         }
         // Synthetic calls emitted by Open ZIR lowering without a source
         // MemberExpression (e.g. MapLiteral `[]=`, literal-pattern `String.==` /

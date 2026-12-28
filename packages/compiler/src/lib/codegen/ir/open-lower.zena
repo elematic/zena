@@ -507,6 +507,59 @@ export function lowerExprToOpenIr(
 }
 
 /**
+ * Result-returning wrapper around `lowerExprToOpenIr` for reachability
+ * summary caching (`OpenLowerResult`).
+ */
+export function lowerExprToOpenIrResult(
+  expr: Expression,
+  expectedType: Type | null,
+  model: SemanticModel,
+  name: String,
+  classType: ClassType | null = null,
+  declaringClassType: ClassType | null = null,
+  recordSources: boolean = false,
+  withThis: boolean = false,
+): OpenLowerResult {
+  try {
+    let body = if (withThis && classType != null) {
+      lowerExprWithThisToOpenIr(expr, classType, model, name, recordSources)
+    } else {
+      lowerExprToOpenIr(
+        expr, expectedType, model, name, classType, declaringClassType, recordSources,
+      )
+    };
+    return new OpenLowerResult(body, if (body == null) 'lowerExprWithThisToOpenIr failed' else '');
+  } catch (e) {
+    if (e is OpenLowerUnsupported) {
+      return new OpenLowerResult(null, e.reason);
+    }
+    throw e;
+  }
+}
+
+/**
+ * Result-returning wrapper around `lowerDestructuredGlobalToOpenIr` for
+ * reachability summary caching.
+ */
+export function lowerDestructuredGlobalToOpenIrResult(
+  vd: VariableDeclaration,
+  model: SemanticModel,
+  name: String,
+  targetSyms: Set<SymbolId>,
+  recordSources: boolean = false,
+): OpenLowerResult {
+  try {
+    let body = lowerDestructuredGlobalToOpenIr(vd, model, name, targetSyms, recordSources);
+    return new OpenLowerResult(body, '');
+  } catch (e) {
+    if (e is OpenLowerUnsupported) {
+      return new OpenLowerResult(null, e.reason);
+    }
+    throw e;
+  }
+}
+
+/**
  * Lowers a top-level destructured `VariableDeclaration` to pre-reachability
  * Open ZIR, storing each binding present in `targetSyms` into its global.
  */
@@ -3298,6 +3351,11 @@ final class OpenFunctionLowerer {
       for (let clause in own) { all.push(clause); }
     }
     for (let source in sources) {
+      let sourceModel = this.model.index?.ownerOfNode(source.id) ?? this.model;
+      let deferredSource = sourceModel.deferredBodies;
+      if (deferredSource != null) {
+        deferredSource.checkBodyOfNode(source.id as i32);
+      }
       var sourceParams: GrowableArray<Parameter> | null = null;
       var clauses: GrowableArray<ContractClause> | null = null;
       var asInterface: InterfaceType | null = null;

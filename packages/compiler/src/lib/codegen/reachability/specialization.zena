@@ -1736,6 +1736,36 @@ export final class Specializer implements SpecializerInterface {
   }
 
   /**
+   * Promote constructors already registered on instantiated specializations
+   * of `genId` when a `new` site first records demand for `genId`.
+   *
+   * `instantiateClassType` promotes constructors registered before
+   * instantiation, and `registerClassMethod` promotes ones registered after
+   * instantiation — both gated on `ctorDemandedGenerics`. When a class is
+   * instantiated and its constructor registered before a generic `new` site
+   * is visited, neither hook fires; this closes that graph-order gap.
+   */
+  promoteDemandedConstructors(genId: SymbolId): void {
+    if (let (true, specList) = this.pass.specializedClassTypes.get(genId)) {
+      for (let specCt in specList) {
+        let sKey = getClassKey(specCt) as String;
+        if (!this.pass.instantiatedSpecializedClasses.has(sKey)) {
+          continue;
+        }
+        if (let (true, funcs) = this.pass.wasm.classMethods.get(sKey)) {
+          for (let func in funcs) {
+            if (func.methodName != null &&
+                isConstructorMethodName(func.methodName as String) &&
+                !this.pass.reachedFunctionsSet.has(func)) {
+              this.#reachRegisteredMethod(func);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * A constructor drags its super chain's constructors with it: a
    * `: super(...)` lowers to a DIRECT call of the superclass's ctor,
    * resolved through `classMethodMap` — which `layout()` rebuilds from
