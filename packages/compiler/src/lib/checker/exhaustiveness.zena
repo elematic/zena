@@ -1,0 +1,890 @@
+/**
+ * Composite pattern exhaustiveness via Maranget's usefulness algorithm
+ * (docs/design/pattern-exhaustiveness-composite.md, #1841, #1467).
+ */
+import { HashMap, HashSet, Set } from 'zena:collections';
+import { growable } from 'zena:core';
+import {
+  AbsencePattern, AsPattern, AssignmentPattern, BindingPattern, BooleanLiteral,
+  ClassPattern, Identifier, IdentifierPattern, LiteralPattern, LogicalPattern,
+  MemberExpression, Node, NullLiteral, NumberLiteral, RecordPattern,
+  RestPattern, StringLiteral, TuplePattern,
+} from '../ast.zena';
+import {
+  BoolLiteralType, BooleanType, ClassType, EnumType, FieldInfo, FunctionType,
+  InlineTupleType, InterfaceType, NeverType, NullType, NumLiteralType,
+  RecordType as RecordT, StringLiteralType, TupleType, Type,
+  UnionType as UnionT, sameInterfaceDeclaration,
+  sameNumericLiteralRaw, unwrapAliases,
+} from '../types.zena';
+import { CheckerContext } from './context.zena';
+import { sameTypeArguments, substituteTypeParams } from './generics.zena';
+import { collectPatternInstantiations } from './patterns.zena';
+
+/** A normalized pattern cell in the exhaustiveness matrix. */
+abstract class ExPat {}
+final class ExWild extends ExPat {}
+final class ExOr extends ExPat {
+  left: ExPat;
+  right: ExPat;
+  new(this.left, this.right) : super();
+}
+final class ExBoolLit extends ExPat {
+  value: boolean;
+  new(this.value) : super();
+}
+final class ExNullLit extends ExPat {}
+final class ExStringLit extends ExPat {
+  value: String;
+  new(this.value) : super();
+}
+final class ExNumLit extends ExPat {
+  raw: String;
+  new(this.raw) : super();
+}
+final class ExEnumLit extends ExPat {
+  enumId: i32;
+  memberName: String;
+  new(this.enumId, this.memberName) : super();
+}
+final class ExClassPat extends ExPat {
+  target: ClassType;
+  fields: HashMap<String, ExPat>;
+  new(this.target, this.fields) : super();
+}
+final class ExIfacePat extends ExPat {
+  target: InterfaceType;
+  new(this.target) : super();
+}
+final class ExRecordPat extends ExPat {
+  fields: HashMap<String, ExPat>;
+  absent: HashSet<String>;
+  new(this.fields, this.absent) : super();
+}
+final class ExTuplePat extends ExPat {
+  elements: GrowableArray<ExPat>;
+  restIndex: i32;
+  restPat: ExPat | null;
+  new(this.elements, this.restIndex = -1, this.restPat = null) : super();
+}
+final class ExOptPresent extends ExPat {
+  inner: ExPat;
+  new(this.inner) : super();
+}
+final class ExOptAbsent extends ExPat {}
+final class ExRefutable extends ExPat {}
+
+/** A column type in the exhaustiveness matrix. */
+abstract class ExCol {}
+final class ExNormalCol extends ExCol {
+  t: Type;
+  new(this.t) : super();
+}
+final class ExOptFieldCol extends ExCol {
+  t: Type;
+  new(this.t) : super();
+}
+
+/** Looks up the declared type of field or getter `name` on `ct` or its superclasses. */
+export function classFieldTypeOf(ct: ClassType, name: String): Type | null {
+  var cur: ClassType | null = ct;
+  while (cur != null) {
+    let c = cur;
+    if (let (true, member) = c.members.get(name)) {
+      if (member is FieldInfo) {
+        return substituteTypeParams(c.typeParameters, c.typeArguments, member.type);
+      }
+    }
+    let getterName = 'get#' + name;
+    if (let (true, getterInfo) = c.members.get(getterName)) {
+      if (getterInfo.type is FunctionType) {
+        return substituteTypeParams(
+          c.typeParameters,
+          c.typeArguments,
+          (getterInfo.type as FunctionType).returnType,
+        );
+      }
+    }
+    cur = c.superType;
+  }
+  return null;
+}
+
+/**
+ * Whether `patterns` (all unguarded arms of a `match` on `scrutineeType`)
+ * cover every possible value of `scrutineeType`.
+ */
+export function isPatternMatrixExhaustive(
+  ctx: CheckerContext,
+  scrutineeType: Type,
+  patterns: GrowableArray<Node>,
+): boolean {
+  let rows = new Array<GrowableArray<ExPat>>();
+  for (let p in patterns) {
+    let row = growable<ExPat>([normalizeExPat(ctx, p)]);
+    rows.push(row);
+  }
+  let cols = growable<ExCol>([new ExNormalCol(scrutineeType)]);
+  let wildRow = growable<ExPat>([new ExWild()]);
+  return !isUseful(rows, cols, wildRow);
+}
+
+/** Whether `scrutineeType` benefits from composite matrix exhaustiveness. */
+export function isCompositeExhaustiveTarget(t: Type): boolean {
+  let u = unwrapAliases(t);
+  return match (u) {
+    case RecordT: true
+    case TupleType: true
+    case InlineTupleType: true
+    case UnionT {types}: {
+      var hasComposite = false;
+      for (let m in types) {
+        if (isCompositeExhaustiveTarget(m)) {
+          hasComposite = true;
+          break;
+        }
+      }
+      hasComposite
+    }
+    case _: false
+  };
+}
+
+function normalizeExPat(ctx: CheckerContext, node: Node): ExPat {
+  return match (node) {
+    case BindingPattern {pattern}: normalizeExPat(ctx, pattern as Node)
+    case AsPattern {pattern}: normalizeExPat(ctx, pattern)
+    case AssignmentPattern {left}: normalizeExPat(ctx, left)
+    case LogicalPattern {operator, left, right}: {
+      if (operator == '||' || operator == '|') {
+        new ExOr(normalizeExPat(ctx, left), normalizeExPat(ctx, right))
+      } else {
+        new ExRefutable()
+      }
+    }
+    case IdentifierPattern {name}: {
+      if (name == '_') {
+        new ExWild()
+      } else {
+        let sym = ctx.model.resolveDeclaration(node);
+        if (sym != null && sym.isType()) {
+          normalizeNamedTypeExPat(ctx, node, name)
+        } else {
+          new ExWild()
+        }
+      }
+    }
+    case Identifier {name}: {
+      if (name == '_') {
+        new ExWild()
+      } else {
+        normalizeNamedTypeExPat(ctx, node, name)
+      }
+    }
+    case ClassPattern as cp: {
+      let resolved = ctx.model.getNodeType(cp) ?? ctx.resolveTypeName(cp.name.name);
+      if (resolved is ClassType) {
+        let fields = new HashMap<String, ExPat>();
+        for (let prop in cp.properties) {
+          fields[prop.name.name] = normalizeExPat(ctx, prop.value);
+        }
+        new ExClassPat(resolved, fields)
+      } else if (resolved is InterfaceType && cp.properties.length == 0) {
+        new ExIfacePat(resolved)
+      } else {
+        new ExRefutable()
+      }
+    }
+    case RecordPattern as rp: {
+      let fields = new HashMap<String, ExPat>();
+      let absent = new Set<String>();
+      for (let prop in rp.properties) {
+        let name = prop.name.name;
+        if (prop.value is AbsencePattern) {
+          absent.add(name);
+        } else if (prop.value is AssignmentPattern) {
+          // `{a = default}` matches both present and absent; treat as
+          // constraining only if the left sub-pattern itself is refutable.
+          let leftPat = normalizeExPat(ctx, (prop.value as AssignmentPattern).left);
+          if (!(leftPat is ExWild)) {
+            fields[name] = leftPat;
+          }
+        } else {
+          fields[name] = normalizeExPat(ctx, prop.value);
+        }
+      }
+      new ExRecordPat(fields, absent)
+    }
+    case TuplePattern {elements}: {
+      let elems = new Array<ExPat>();
+      var restIdx = -1;
+      var restPat: ExPat | null = null;
+      var idx = 0;
+      for (let el in elements) {
+        if (el == null) {
+          elems.push(new ExWild());
+        } else if (el is RestPattern) {
+          restIdx = idx;
+          restPat = normalizeExPat(ctx, el.pattern);
+          elems.push(new ExWild());
+        } else {
+          elems.push(normalizeExPat(ctx, el));
+        }
+        idx += 1;
+      }
+      new ExTuplePat(elems, restIdx, restPat)
+    }
+    case LiteralPattern {value}: normalizeExPat(ctx, value as Node)
+    case BooleanLiteral {value}: new ExBoolLit(value)
+    case NullLiteral: new ExNullLit()
+    case StringLiteral {value}: new ExStringLit(value)
+    case NumberLiteral {raw}: new ExNumLit(raw)
+    case MemberExpression as me: {
+      if (!me.isSymbolAccess) {
+        let objT = ctx.model.getNodeType(me.object);
+        if (objT is EnumType) {
+          return new ExEnumLit(objT.declaration.id as i32, me.property.name);
+        }
+      }
+      new ExRefutable()
+    }
+    case _: new ExRefutable()
+  };
+}
+
+function normalizeNamedTypeExPat(ctx: CheckerContext, node: Node, name: String): ExPat {
+  let recorded = ctx.model.getNodeType(node);
+  let resolved = if (recorded is ClassType || recorded is InterfaceType) {
+    recorded
+  } else {
+    ctx.resolveTypeName(name)
+  };
+  if (resolved is ClassType) {
+    return new ExClassPat(resolved, new HashMap<String, ExPat>());
+  }
+  if (resolved is InterfaceType) {
+    return new ExIfacePat(resolved);
+  }
+  return new ExRefutable();
+}
+
+/** Flattens top-level `Or` patterns in column 0 of `rows` into separate rows. */
+function expandOrCol0(rows: GrowableArray<GrowableArray<ExPat>>) {
+  let out = new Array<GrowableArray<ExPat>>();
+  for (let row in rows) {
+    pushExpandedRow(row, out);
+  }
+  return out;
+}
+
+function pushExpandedRow(row: GrowableArray<ExPat>, out: GrowableArray<GrowableArray<ExPat>>): void {
+  if (row.length == 0) {
+    out.push(row);
+    return;
+  }
+  if (let ExOr {left, right} = row[0]) {
+    let r1 = growable<ExPat>([left]);
+    let r2 = growable<ExPat>([right]);
+    for (var i = 1; i < row.length; i += 1) {
+      r1.push(row[i]);
+      r2.push(row[i]);
+    }
+    pushExpandedRow(r1, out);
+    pushExpandedRow(r2, out);
+    return;
+  }
+  out.push(row);
+}
+
+function tailCols(cols: GrowableArray<ExCol>) {
+  let out = new Array<ExCol>();
+  for (var i = 1; i < cols.length; i += 1) {
+    out.push(cols[i]);
+  }
+  return out;
+}
+
+function tailRow(row: GrowableArray<ExPat>) {
+  let out = new Array<ExPat>();
+  for (var i = 1; i < row.length; i += 1) {
+    out.push(row[i]);
+  }
+  return out;
+}
+
+function prependRow(prefix: GrowableArray<ExPat>, row: GrowableArray<ExPat>) {
+  let out = new Array<ExPat>();
+  for (let p in prefix) { out.push(p); }
+  for (var i = 1; i < row.length; i += 1) { out.push(row[i]); }
+  return out;
+}
+
+function prependCols(prefix: GrowableArray<ExCol>, cols: GrowableArray<ExCol>) {
+  let out = new Array<ExCol>();
+  for (let c in prefix) { out.push(c); }
+  for (var i = 1; i < cols.length; i += 1) { out.push(cols[i]); }
+  return out;
+}
+
+function wilds(n: i32) {
+  let out = new Array<ExPat>();
+  for (var i = 0; i < n; i += 1) { out.push(new ExWild()); }
+  return out;
+}
+
+function replaceCol0(cols: GrowableArray<ExCol>, col0: ExCol) {
+  let out = growable<ExCol>([col0]);
+  for (var i = 1; i < cols.length; i += 1) { out.push(cols[i]); }
+  return out;
+}
+
+function isAllWildRow(row: GrowableArray<ExPat>): boolean {
+  for (let p in row) {
+    if (!(p is ExWild)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Maranget's `U(rows, patRow)`: returns `true` iff there exists a value
+ * matching `patRow` that is not covered by any row in `rows`.
+ */
+function isUseful(
+  rawRows: GrowableArray<GrowableArray<ExPat>>,
+  cols: GrowableArray<ExCol>,
+  patRow: GrowableArray<ExPat>,
+): boolean {
+  if (rawRows.length == 0) {
+    return true;
+  }
+  if (cols.length == 0) {
+    return false;
+  }
+  if (let ExOr {left, right} = patRow[0]) {
+    let r1 = prependRow(growable<ExPat>([left]), patRow);
+    let r2 = prependRow(growable<ExPat>([right]), patRow);
+    return isUseful(rawRows, cols, r1) || isUseful(rawRows, cols, r2);
+  }
+  let rows = expandOrCol0(rawRows);
+  for (let row in rows) {
+    if (isAllWildRow(row)) {
+      return false;
+    }
+  }
+  let col0 = cols[0];
+
+  if (let ExOptFieldCol {t} = col0) {
+    let presentUseful = specializeOptPresent(rows, cols, patRow, t);
+    if (presentUseful) { return true; }
+    return specializeOptAbsent(rows, cols, patRow);
+  }
+
+  let t = unwrapAliases((col0 as ExNormalCol).t);
+  if (t is NeverType) {
+    return false;
+  }
+
+  if (patRow[0] is ExWild) {
+    var allWildCol0 = true;
+    for (let row in rows) {
+      if (!(row[0] is ExWild)) {
+        allWildCol0 = false;
+        break;
+      }
+    }
+    if (allWildCol0) {
+      let subRows = new Array<GrowableArray<ExPat>>();
+      for (let row in rows) {
+        subRows.push(tailRow(row));
+      }
+      return isUseful(subRows, tailCols(cols), tailRow(patRow));
+    }
+  }
+
+  // Split union types into their member types.
+  if (t is UnionT) {
+    for (let member in t.types) {
+      if (isUseful(rows, replaceCol0(cols, new ExNormalCol(member)), patRow)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (t is BooleanType) {
+    return specializeBool(rows, cols, patRow, true) ||
+      specializeBool(rows, cols, patRow, false);
+  }
+
+  if (t is BoolLiteralType) {
+    return specializeBool(rows, cols, patRow, t.value);
+  }
+
+  if (t is NullType) {
+    return specializeNull(rows, cols, patRow);
+  }
+
+  if (t is StringLiteralType) {
+    return specializeStringLit(rows, cols, patRow, t.value);
+  }
+
+  if (t is NumLiteralType) {
+    return specializeNumLit(rows, cols, patRow, t.raw);
+  }
+
+  if (t is EnumType) {
+    let enumId = t.declaration.id as i32;
+    for (let member in t.declaration.members) {
+      if (specializeEnum(rows, cols, patRow, enumId, member.name.name)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (t is RecordT) {
+    return specializeRecord(rows, cols, patRow, t);
+  }
+
+  if (t is TupleType) {
+    return specializeTuple(rows, cols, patRow, t.elementTypes);
+  }
+
+  if (t is InlineTupleType) {
+    return specializeTuple(rows, cols, patRow, t.elementTypes);
+  }
+
+  if (t is ClassType) {
+    if (t.isSealed && t.sealedVariants != null) {
+      let leaves = collectSealedLeaves(t);
+      for (let leaf in leaves) {
+        if (isUseful(rows, replaceCol0(cols, new ExNormalCol(leaf)), patRow)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    return specializeConcreteClass(rows, cols, patRow, t);
+  }
+
+  if (t is InterfaceType) {
+    // An interface is open; a row matches all values of `t` if it is Wild
+    // or an IfacePat for the same interface.
+    let subRows = new Array<GrowableArray<ExPat>>();
+    for (let row in rows) {
+      let p0 = row[0];
+      if (p0 is ExWild || (p0 is ExIfacePat && sameInterfaceDeclaration(t, p0.target))) {
+        subRows.push(tailRow(row));
+      }
+    }
+    return isUseful(subRows, tailCols(cols), tailRow(patRow));
+  }
+
+  // Infinite / opaque type (i32, f64, String, Array, etc.): default matrix.
+  let defRows = new Array<GrowableArray<ExPat>>();
+  for (let row in rows) {
+    if (row[0] is ExWild) {
+      defRows.push(tailRow(row));
+    }
+  }
+  return isUseful(defRows, tailCols(cols), tailRow(patRow));
+}
+
+function specializeOptPresent(
+  rows: GrowableArray<GrowableArray<ExPat>>,
+  cols: GrowableArray<ExCol>,
+  patRow: GrowableArray<ExPat>,
+  innerT: Type,
+): boolean {
+  let p0 = patRow[0];
+  let patInner: ExPat | null = match (p0) {
+    case ExWild: new ExWild()
+    case ExOptPresent {inner}: inner
+    case _: null
+  };
+  if (patInner == null) { return false; }
+  let subRows = new Array<GrowableArray<ExPat>>();
+  for (let row in rows) {
+    match (row[0]) {
+      case ExWild: {
+        subRows.push(prependRow(growable<ExPat>([new ExWild()]), row));
+      }
+      case ExOptPresent {inner}: {
+        subRows.push(prependRow(growable<ExPat>([inner]), row));
+      }
+      case _: {}
+    }
+  }
+  return isUseful(
+    subRows,
+    replaceCol0(cols, new ExNormalCol(innerT)),
+    prependRow(growable<ExPat>([patInner]), patRow),
+  );
+}
+
+function specializeOptAbsent(
+  rows: GrowableArray<GrowableArray<ExPat>>,
+  cols: GrowableArray<ExCol>,
+  patRow: GrowableArray<ExPat>,
+): boolean {
+  let p0 = patRow[0];
+  if (!(p0 is ExWild || p0 is ExOptAbsent)) {
+    return false;
+  }
+  let subRows = new Array<GrowableArray<ExPat>>();
+  for (let row in rows) {
+    if (row[0] is ExWild || row[0] is ExOptAbsent) {
+      subRows.push(tailRow(row));
+    }
+  }
+  return isUseful(subRows, tailCols(cols), tailRow(patRow));
+}
+
+function specializeBool(
+  rows: GrowableArray<GrowableArray<ExPat>>,
+  cols: GrowableArray<ExCol>,
+  patRow: GrowableArray<ExPat>,
+  value: boolean,
+): boolean {
+  let p0 = patRow[0];
+  if (!(p0 is ExWild || (p0 is ExBoolLit && p0.value == value))) {
+    return false;
+  }
+  let subRows = new Array<GrowableArray<ExPat>>();
+  for (let row in rows) {
+    let r0 = row[0];
+    if (r0 is ExWild || (r0 is ExBoolLit && r0.value == value)) {
+      subRows.push(tailRow(row));
+    }
+  }
+  return isUseful(subRows, tailCols(cols), tailRow(patRow));
+}
+
+function specializeNull(
+  rows: GrowableArray<GrowableArray<ExPat>>,
+  cols: GrowableArray<ExCol>,
+  patRow: GrowableArray<ExPat>,
+): boolean {
+  let p0 = patRow[0];
+  if (!(p0 is ExWild || p0 is ExNullLit)) {
+    return false;
+  }
+  let subRows = new Array<GrowableArray<ExPat>>();
+  for (let row in rows) {
+    if (row[0] is ExWild || row[0] is ExNullLit) {
+      subRows.push(tailRow(row));
+    }
+  }
+  return isUseful(subRows, tailCols(cols), tailRow(patRow));
+}
+
+function specializeStringLit(
+  rows: GrowableArray<GrowableArray<ExPat>>,
+  cols: GrowableArray<ExCol>,
+  patRow: GrowableArray<ExPat>,
+  value: String,
+): boolean {
+  let p0 = patRow[0];
+  if (!(p0 is ExWild || (p0 is ExStringLit && p0.value == value))) {
+    return false;
+  }
+  let subRows = new Array<GrowableArray<ExPat>>();
+  for (let row in rows) {
+    let r0 = row[0];
+    if (r0 is ExWild || (r0 is ExStringLit && r0.value == value)) {
+      subRows.push(tailRow(row));
+    }
+  }
+  return isUseful(subRows, tailCols(cols), tailRow(patRow));
+}
+
+function specializeNumLit(
+  rows: GrowableArray<GrowableArray<ExPat>>,
+  cols: GrowableArray<ExCol>,
+  patRow: GrowableArray<ExPat>,
+  raw: String,
+): boolean {
+  let p0 = patRow[0];
+  if (!(p0 is ExWild || (p0 is ExNumLit && sameNumericLiteralRaw(p0.raw, raw)))) {
+    return false;
+  }
+  let subRows = new Array<GrowableArray<ExPat>>();
+  for (let row in rows) {
+    let r0 = row[0];
+    if (r0 is ExWild || (r0 is ExNumLit && sameNumericLiteralRaw(r0.raw, raw))) {
+      subRows.push(tailRow(row));
+    }
+  }
+  return isUseful(subRows, tailCols(cols), tailRow(patRow));
+}
+
+function specializeEnum(
+  rows: GrowableArray<GrowableArray<ExPat>>,
+  cols: GrowableArray<ExCol>,
+  patRow: GrowableArray<ExPat>,
+  enumId: i32,
+  memberName: String,
+): boolean {
+  let p0 = patRow[0];
+  if (!(p0 is ExWild || (p0 is ExEnumLit && p0.enumId == enumId && p0.memberName == memberName))) {
+    return false;
+  }
+  let subRows = new Array<GrowableArray<ExPat>>();
+  for (let row in rows) {
+    let r0 = row[0];
+    if (r0 is ExWild || (r0 is ExEnumLit && r0.enumId == enumId && r0.memberName == memberName)) {
+      subRows.push(tailRow(row));
+    }
+  }
+  return isUseful(subRows, tailCols(cols), tailRow(patRow));
+}
+
+function specializeRecord(
+  rows: GrowableArray<GrowableArray<ExPat>>,
+  cols: GrowableArray<ExCol>,
+  patRow: GrowableArray<ExPat>,
+  rec: RecordT,
+): boolean {
+  // Collect all valid fields of `rec` referenced by any RecordPat in col 0.
+  let fieldOrder = new Array<String>();
+  let fieldSeen = new Set<String>();
+  let addFields = (p: ExPat) => {
+    if (p is ExRecordPat) {
+      for (let name in p.fields.keys()) {
+        if (rec.properties.has(name) && fieldSeen.add(name)) {
+          fieldOrder.push(name);
+        }
+      }
+      for (let name in p.absent) {
+        if (rec.properties.has(name) && fieldSeen.add(name)) {
+          fieldOrder.push(name);
+        }
+      }
+    }
+  };
+  for (let row in rows) { addFields(row[0]); }
+  addFields(patRow[0]);
+
+  let expandRecPat = (p: ExPat): GrowableArray<ExPat> | null => {
+    if (p is ExWild) {
+      return wilds(fieldOrder.length);
+    }
+    if (p is ExRecordPat) {
+      // A RecordPat naming a field not present on `rec` cannot match `rec`.
+      for (let name in p.fields.keys()) {
+        if (!rec.properties.has(name)) { return null; }
+      }
+      let out = new Array<ExPat>();
+      for (let name in fieldOrder) {
+        let isOpt = rec.isOptional(name);
+        if (p.absent.has(name)) {
+          if (!isOpt) { return null; }
+          out.push(new ExOptAbsent());
+        } else if (let (true, sub) = p.fields.get(name)) {
+          if (isOpt) {
+            out.push(new ExOptPresent(sub));
+          } else {
+            out.push(sub);
+          }
+        } else {
+          out.push(new ExWild());
+        }
+      }
+      return out;
+    }
+    return null;
+  };
+
+  let patPrefix = expandRecPat(patRow[0]);
+  if (patPrefix == null) { return false; }
+
+  let subCols = new Array<ExCol>();
+  for (let name in fieldOrder) {
+    let ft = rec.properties[name];
+    if (rec.isOptional(name)) {
+      subCols.push(new ExOptFieldCol(ft));
+    } else {
+      subCols.push(new ExNormalCol(ft));
+    }
+  }
+  let subRows = new Array<GrowableArray<ExPat>>();
+  for (let row in rows) {
+    let prefix = expandRecPat(row[0]);
+    if (prefix != null) {
+      subRows.push(prependRow(prefix, row));
+    }
+  }
+  return isUseful(subRows, prependCols(subCols, cols), prependRow(patPrefix, patRow));
+}
+
+function specializeTuple(
+  rows: GrowableArray<GrowableArray<ExPat>>,
+  cols: GrowableArray<ExCol>,
+  patRow: GrowableArray<ExPat>,
+  elemTypes: Array<Type>,
+): boolean {
+  let arity = elemTypes.length;
+  var hasTuplePat = patRow[0] is ExTuplePat;
+  if (!hasTuplePat) {
+    for (let row in rows) {
+      if (row[0] is ExTuplePat) {
+        hasTuplePat = true;
+        break;
+      }
+    }
+  }
+  if (!hasTuplePat) {
+    if (!(patRow[0] is ExWild)) { return false; }
+    let subRows = new Array<GrowableArray<ExPat>>();
+    for (let row in rows) {
+      if (row[0] is ExWild) {
+        subRows.push(tailRow(row));
+      }
+    }
+    return isUseful(subRows, tailCols(cols), tailRow(patRow));
+  }
+  let expandTuple = (p: ExPat): GrowableArray<ExPat> | null => {
+    if (p is ExWild) {
+      return wilds(arity);
+    }
+    if (p is ExTuplePat) {
+      if (p.restIndex < 0) {
+        return if (p.elements.length == arity) p.elements else null;
+      }
+      let prefixCount = p.restIndex;
+      let suffixCount = p.elements.length - 1 - p.restIndex;
+      if (arity < prefixCount + suffixCount) {
+        return null;
+      }
+      let fillCount = arity - prefixCount - suffixCount;
+      let fillPat: ExPat = if (p.restPat is ExWild) new ExWild() else new ExRefutable();
+      let out = new Array<ExPat>();
+      for (var i = 0; i < prefixCount; i += 1) {
+        out.push(p.elements[i]);
+      }
+      for (var i = 0; i < fillCount; i += 1) {
+        out.push(fillPat);
+      }
+      for (var i = p.restIndex + 1; i < p.elements.length; i += 1) {
+        out.push(p.elements[i]);
+      }
+      return out;
+    }
+    return null;
+  };
+  let patPrefix = expandTuple(patRow[0]);
+  if (patPrefix == null) { return false; }
+
+  let subCols = new Array<ExCol>();
+  for (let et in elemTypes) {
+    subCols.push(new ExNormalCol(et));
+  }
+  let subRows = new Array<GrowableArray<ExPat>>();
+  for (let row in rows) {
+    let prefix = expandTuple(row[0]);
+    if (prefix != null) {
+      subRows.push(prependRow(prefix, row));
+    }
+  }
+  return isUseful(subRows, prependCols(subCols, cols), prependRow(patPrefix, patRow));
+}
+
+function classPatternMatchesClass(patClass: ClassType, targetClass: ClassType): boolean {
+  var cur: ClassType | null = targetClass;
+  while (cur != null) {
+    let c = cur;
+    if ((c.genericSource ?? c).id == (patClass.genericSource ?? patClass).id) {
+      if (patClass.typeArguments == null) {
+        return true;
+      }
+      return c.typeArguments != null && sameTypeArguments(patClass, c);
+    }
+    cur = c.superType;
+  }
+  return false;
+}
+
+function specializeConcreteClass(
+  rows: GrowableArray<GrowableArray<ExPat>>,
+  cols: GrowableArray<ExCol>,
+  patRow: GrowableArray<ExPat>,
+  ct: ClassType,
+): boolean {
+  let fieldOrder = new Array<String>();
+  let fieldSeen = new Set<String>();
+  let addFields = (p: ExPat) => {
+    if (p is ExClassPat && classPatternMatchesClass(p.target, ct)) {
+      for (let name in p.fields.keys()) {
+        if (classFieldTypeOf(ct, name) != null && fieldSeen.add(name)) {
+          fieldOrder.push(name);
+        }
+      }
+    }
+  };
+  for (let row in rows) { addFields(row[0]); }
+  addFields(patRow[0]);
+
+  let expandClass = (p: ExPat): GrowableArray<ExPat> | null => {
+    if (p is ExWild) {
+      return wilds(fieldOrder.length);
+    }
+    if (p is ExClassPat && classPatternMatchesClass(p.target, ct)) {
+      let out = new Array<ExPat>();
+      for (let name in fieldOrder) {
+        if (let (true, sub) = p.fields.get(name)) {
+          out.push(sub);
+        } else {
+          out.push(new ExWild());
+        }
+      }
+      return out;
+    }
+    return null;
+  };
+
+  let patPrefix = expandClass(patRow[0]);
+  if (patPrefix == null) { return false; }
+
+  let subCols = new Array<ExCol>();
+  for (let name in fieldOrder) {
+    let ft = classFieldTypeOf(ct, name);
+    if (ft != null) {
+      subCols.push(new ExNormalCol(ft));
+    }
+  }
+  let subRows = new Array<GrowableArray<ExPat>>();
+  for (let row in rows) {
+    let prefix = expandClass(row[0]);
+    if (prefix != null) {
+      subRows.push(prependRow(prefix, row));
+    }
+  }
+  return isUseful(subRows, prependCols(subCols, cols), prependRow(patPrefix, patRow));
+}
+
+function collectSealedLeaves(ct: ClassType): GrowableArray<ClassType> {
+  let out = new Array<ClassType>();
+  if (ct.sealedVariants == null) { return out; }
+  for (let v in ct.sealedVariants as GrowableArray<ClassType>) {
+    let inst = instantiateVariantForScrut(v, ct);
+    if (v.isSealed && v.sealedVariants != null) {
+      for (let leaf in collectSealedLeaves(inst)) {
+        out.push(leaf);
+      }
+    } else {
+      out.push(inst);
+    }
+  }
+  return out;
+}
+
+function instantiateVariantForScrut(v: ClassType, scrut: ClassType): ClassType {
+  if (v.typeParameters == null || v.typeArguments != null) {
+    return v;
+  }
+  let candidates = new Array<ClassType>();
+  collectPatternInstantiations(v, scrut, candidates);
+  return if (candidates.length == 1) candidates[0] else v;
+}
