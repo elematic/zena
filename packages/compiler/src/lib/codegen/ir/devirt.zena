@@ -139,18 +139,7 @@ export function runDevirt(cx: DevirtContext, body: IrBody): i32 {
  */
 export function rewriteToCall(body: IrBody, inst: i32, target: WasmFunction): boolean {
   let extraIdx = body.a[inst];
-  let calleeType = body.resultType(body.extra[extraIdx]);
-  if (calleeType == null) {
-    return false;
-  }
-  let slotSig = asWasmSignature(calleeType);
-  if (slotSig == null) {
-    return false;
-  }
-  let targetSig = target.signature;
-  let slotKey = new SignatureKey(slotSig.params, slotSig.returns);
-  let targetKey = new SignatureKey(targetSig.params, targetSig.returns);
-  if (!(slotKey == targetKey)) {
+  if (!hasCalleeSignature(body, inst, target)) {
     return false;
   }
   // call_ref [callee, argc, args…] becomes call [argc, args…] with
@@ -171,8 +160,27 @@ export function rewriteToCall(body: IrBody, inst: i32, target: WasmFunction): bo
   return true;
 }
 
+/**
+ * Whether `target`'s signature equals the type of the callee of the
+ * `call_ref` at `inst` exactly, which a direct call in its place needs.
+ */
+export function hasCalleeSignature(body: IrBody, inst: i32, target: WasmFunction): boolean {
+  let calleeType = body.resultType(body.extra[body.a[inst]]);
+  if (calleeType == null) {
+    return false;
+  }
+  let slotSig = asWasmSignature(calleeType);
+  if (slotSig == null) {
+    return false;
+  }
+  let targetSig = target.signature;
+  let slotKey = new SignatureKey(slotSig.params, slotSig.returns);
+  let targetKey = new SignatureKey(targetSig.params, targetSig.returns);
+  return slotKey == targetKey;
+}
+
 /** Steps over the casts lowering wraps around vtable and slot loads. */
-function throughCasts(body: IrBody, v: i32) {
+export function throughCasts(body: IrBody, v: i32) {
   var c = v;
   while (c >= 0) {
     let op = body.op(c);
@@ -355,7 +363,7 @@ function knownVTable(body: IrBody, vt: i32): VTableInit | null {
 }
 
 /** `s` is `base` or transitively extends it (by identity). */
-function extendsStruct(s: WasmStruct, base: WasmStruct): boolean {
+export function extendsStruct(s: WasmStruct, base: WasmStruct): boolean {
   var cur: WasmStruct | null = s;
   while (cur != null) {
     if (cur.uid == base.uid) {

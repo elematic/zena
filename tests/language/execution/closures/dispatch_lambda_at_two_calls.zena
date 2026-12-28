@@ -1,0 +1,54 @@
+// @mode: run
+// @result: 24119
+
+// One lambda reaches two calls. Two lambdas can reach the first call,
+// which -O2 compiles as a test of which one the closure is
+// (docs/design/closure-dispatch.md). Five can reach the second, which
+// is more than a call is tested for, so it stays a call of the function
+// the closure holds. The lambda's closures are of a type of their own
+// for the first call, and the second has to take them as it takes the
+// others.
+
+import { fixed } from 'zena:core';
+
+type Step = (value: i32) => i32;
+
+class Holder {
+  step: Step;
+  new(this.step);
+}
+
+class WideHolder {
+  step: Step;
+  new(this.step);
+}
+
+function applyHeld(holders: FixedArray<Holder>, seed: i32) {
+  var value = seed;
+  for (let holder in holders) {
+    value = holder.step(value);
+  }
+  return value;
+}
+
+function applyWide(holders: FixedArray<WideHolder>, seed: i32) {
+  var value = seed;
+  for (let holder in holders) {
+    value = holder.step(value);
+  }
+  return value;
+}
+
+export function main(): i32 {
+  let add: Step = (value) => value + 7;
+  let triple: Step = (value) => value * 3;
+  let few = fixed([new Holder(add), new Holder(triple)]);
+  let wide = fixed([
+    new WideHolder(add),
+    new WideHolder((value) => value - 1),
+    new WideHolder((value) => value * 2),
+    new WideHolder((value) => value + 100),
+    new WideHolder((value) => value ^ 5),
+  ]);
+  return applyHeld(few, 1) * 1000 + applyWide(wide, 1);
+}

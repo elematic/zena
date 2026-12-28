@@ -1,0 +1,39 @@
+// @mode: run
+// @result: 73
+
+// A field that is null, then a function declared at the top level, then
+// a lambda. Two functions can reach the call of the field's value, so
+// -O2 compiles it as a test of which one the closure is
+// (docs/design/closure-dispatch.md). The closure's type can be null
+// there, and one of the two closures is made for a function that is no
+// lambda.
+
+type Step = (value: i32) => i32;
+
+function negate(value: i32) {
+  return 0 - value;
+}
+
+class Counter {
+  var hits = 0;
+  var onHit: Step? = null;
+
+  hit(value: i32): i32 {
+    this.hits += 1;
+    let handler = this.onHit;
+    if (handler == null) {
+      return value;
+    }
+    return handler(value);
+  }
+}
+
+export function main(): i32 {
+  let counter = new Counter();
+  var total = counter.hit(4);
+  counter.onHit = negate;
+  total += counter.hit(4);
+  counter.onHit = (value) => value + counter.hits;
+  total += counter.hit(4);
+  return total * 10 + counter.hits;
+}
