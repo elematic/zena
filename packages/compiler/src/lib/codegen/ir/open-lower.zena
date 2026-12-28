@@ -1400,6 +1400,16 @@ function isI64Like(t: Type) {
   return c is I64Type || c is U64Type;
 }
 
+function effectiveRefinementConditions(t: Type) {
+  var cur = t;
+  var hops = 0;
+  while (cur is TypeParameterType && cur.constraint != null && hops < 16) {
+    cur = cur.constraint as Type;
+    hops += 1;
+  }
+  return refinementConditions(cur);
+}
+
 function isI32Like(t: Type) {
   var c = canonicalType(t);
   while (c is ClassType && c.isExtension && c.onType != null) {
@@ -2469,7 +2479,7 @@ final class OpenFunctionLowerer {
             let href = this.b.addRef(new OpenRefHostTemplateCheck(declared));
             this.b.callFunc(href, oneArg(pVal), null);
           }
-          let conds = refinementConditions(declared);
+          let conds = effectiveRefinementConditions(declared);
           if (conds.length > 0) {
             this.#lowerRefinementFact(p, conds, pVal);
           }
@@ -2494,7 +2504,7 @@ final class OpenFunctionLowerer {
             let href = this.b.addRef(new OpenRefHostTemplateCheck(declared));
             this.b.callFunc(href, oneArg(sVal), null);
           }
-          let conds = refinementConditions(declared);
+          let conds = effectiveRefinementConditions(declared);
           if (conds.length > 0) {
             this.#lowerRefinementFact(null, conds, sVal);
           }
@@ -4002,8 +4012,8 @@ final class OpenFunctionLowerer {
       }
     }
     let written = this.model.valueTypeOf(expr);
-    if (!(written is TypeAliasType)) { return; }
-    let conds = refinementConditions(written);
+    if (!(written is TypeAliasType) && !(written is TypeParameterType)) { return; }
+    let conds = effectiveRefinementConditions(written);
     if (conds.length > 0) {
       this.#lowerRefinementFact(expr, conds, value);
     }
