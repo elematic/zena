@@ -23,8 +23,10 @@ import { OpenWriteBounds } from '../lib/codegen/ir/open-writes.zena';
 import { openCacheOf, openFnKey, openMethodKey } from '../lib/codegen/ir/open-cache.zena';
 import { OpenBody, OpenSources, printOpenBody, verifyOpenIr } from '../lib/codegen/ir/open-ir.zena';
 import {
-  DecodedOpenZir, OPEN_ZIR_FORMAT_VERSION, OpenZirTypePool, computeOpenZirCacheKey,
-  decodeOpenBody, encodeOpenBody,
+  DecodedOpenZir, DecodedOpenZirModule, OPEN_ZIR_FORMAT_VERSION, OpenZirNodeTable,
+  OpenZirSymbolTable, OpenZirTypePool, OpenZirTypeResolver, computeOpenZirCacheKey,
+  decodeOpenBody, decodeOpenZirModuleBundle, encodeOpenBody,
+  encodeOpenZirModuleBundle, extractOpenZirModuleSummary,
 } from '../lib/codegen/ir/open-codec.zena';
 import {
   OpenMoveErrorKind, analyzeOpenDropPlan, analyzeOpenFlow,
@@ -2441,5 +2443,105 @@ export function makeClosures(box: Box): () => i32 {
     }
     isTrue(reachedBump, 'collectReachableFrom should reach bumpBox through closure');
     isTrue(reachedLeaf, 'collectReachableFrom should reach helperLeaf through closure');
+  });
+
+  test('module-level .zir bundle round-trips closures, adaptations, sources, summaries, and produces byte-identical Wasm', async () => {
+    let source = `
+type Point = { x: i32, y: i32 };
+type SmallPoint = { x: i32 };
+
+export class Acc {
+  var total: i32;
+  new(this.total);
+  add(n: i32): i32
+    requires (n >= 0)
+    ensures (this.total == old(this.total) + n)
+  {
+    this.total += n;
+    return this.total;
+  }
+}
+
+function readX(p: SmallPoint): i32 {
+  return p.x;
+}
+
+export function run(n: i32): i32 {
+  let base: Point = { x: n, y: 10 };
+  let moved: Point = { ...base, y: 20 };
+  let x = readX(moved);
+  let acc = new Acc(x);
+  let bump = (d: i32): i32 => acc.add(d);
+  return bump(5) + moved.y;
+}
+`;
+    // 1. Cold compile: generates Wasm and populates model.openZirCache (bodies + summaries).
+    let (progCold, internerCold) = await checkedProgram(source, true);
+    let genCold = new BinaryGenerator('core', false, false);
+    genCold.interner = internerCold;
+    let wasmCold = genCold.generate(progCold).toByteArray();
+    isTrue(wasmCold.length > 0);
+
+    let entryCold = progCold.entryPoint as CompilationUnit;
+    let cacheCold = openCacheOf(entryCold.model);
+    isTrue(cacheCold.bodies.size > 0, 'cold compile should populate OpenZirCache bodies');
+    isTrue(cacheCold.summaries.size > 0, 'cold compile should populate OpenZirCache summaries');
+
+    // 2. Encode full module-level .zir bundle twice and check byte determinism.
+    let modSum = extractOpenZirModuleSummary(entryCold.ast, entryCold.model);
+    isTrue(modSum.exports.length >= 2, 'module summary should record exports');
+    isTrue(modSum.classes.length >= 1, 'module summary should record Acc class');
+    let bundle1 = encodeOpenZirModuleBundle(cacheCold, modSum, 'src-hash-1', 'dep-hash-1', '0.1.0', true);
+    let bundle2 = encodeOpenZirModuleBundle(cacheCold, modSum, 'src-hash-1', 'dep-hash-1', '0.1.0', true);
+    isTrue(bundle1 != null && bundle2 != null, 'module bundle should encode cleanly');
+    let b1 = bundle1 as ByteArray;
+    let b2 = bundle2 as ByteArray;
+    equal(b1.length, b2.length, 'module bundle encoding must be deterministic in length');
+    for (var i = 0; i < b1.length; i += 1) {
+      equal(b1[i], b2[i], 'module bundle encoding must be byte-deterministic');
+    }
+
+    // 3. Decode into a fresh checked program (simulating cross-process warm reload).
+    let (progWarm, internerWarm) = await checkedProgram(source, true);
+    let entryWarm = progWarm.entryPoint as CompilationUnit;
+    let resolver = new OpenZirTypeResolver();
+    for (let u in progWarm.units) {
+      resolver.addModule(u.ast, u.model);
+    }
+    let nodeTable = OpenZirNodeTable.fromModule(entryWarm.ast, entryWarm.model);
+    let symTable = OpenZirSymbolTable.fromModule(entryWarm.ast, entryWarm.model);
+
+    // Mismatched cache key returns null cleanly.
+    let badKey = decodeOpenZirModuleBundle(b1, resolver, nodeTable, symTable, 'wrong-key');
+    isTrue(badKey == null, 'cache key mismatch should return null');
+
+    let expectedKey = computeOpenZirCacheKey('src-hash-1', 'dep-hash-1', '0.1.0', OPEN_ZIR_FORMAT_VERSION);
+    let decodedOpt = decodeOpenZirModuleBundle(b1, resolver, nodeTable, symTable, expectedKey);
+    isTrue(decodedOpt != null, 'module bundle should decode cleanly against fresh SemanticModel');
+    let decoded = decodedOpt as DecodedOpenZirModule;
+    equal(decoded.bodies.size, cacheCold.bodies.size, 'decoded body count should match');
+    equal(decoded.summaries.size, cacheCold.summaries.size, 'decoded summary count should match');
+    equal(decoded.moduleSummary.exports.length, modSum.exports.length);
+    equal(decoded.moduleSummary.classes.length, modSum.classes.length);
+
+    // Every decoded body passes verifyOpenIr and matches printOpenBody.
+    let cacheWarm = openCacheOf(entryWarm.model);
+    for (let {key as k, value as body} in decoded.bodies) {
+      verifyOpenIr(body);
+      equal(printOpenBody(body), printOpenBody(cacheCold.bodies[k]), `printed IR mismatch for ${k}`);
+      cacheWarm.putBody(k, body);
+    }
+    for (let {key as k, value as sum} in decoded.summaries) {
+      cacheWarm.putSummary(k, sum);
+    }
+
+    // 4. Warm compile using the decoded OpenZirCache produces byte-identical Wasm!
+    let genWarm = new BinaryGenerator('core', false, false);
+    genWarm.interner = internerWarm;
+    let wasmWarm = genWarm.generate(progWarm).toByteArray();
+    equal(wasmWarm.length, wasmCold.length, 'warm .zir compile Wasm length must match cold compile');
+    for (var i = 0; i < wasmCold.length; i += 1) {
+      equal(wasmWarm[i], wasmCold[i], 'warm .zir compile Wasm must be byte-identical to cold compile');
+    }
   });
 });
