@@ -23,10 +23,8 @@ import {
 import { Program, CompilationUnit } from '../program.zena';
 import { stdlibLibraryOf, stdlibLibraryAnswers } from '../stdlib-manifest.zena';
 import { defaultImportedStringConstants, targetEmitsComponent, targetUsesJsStrings } from '../targets.zena';
-import { LoweredBodySink } from './ir/ir.zena';
 import { OpenBody } from './ir/open-ir.zena';
 import { OpenBodySummary } from './ir/open-summary.zena';
-import { OpenWorld } from './open-world.zena';
 
 import {
   compareStrings, ClassKey, InterfaceKey, ClassInterfaceKey, CellKey, ClosureKey, ExportKey, ExportGlobalKey, getClassKey, getClassPrivateFieldKey, getTypeKeyForSpecialization, isPresentWordName, presentWordCount, presentWordName, FunctionAdaptationKey, getFunctionAdaptationKey, ClassMethodKey, getClassMethodKey, SpecializedFunctionKey, ClosureSpecializationKey, FunctionValueWrapperKey,
@@ -849,11 +847,10 @@ export final class WasmFunction implements Hashable {
    * exposing its body as its specification across package boundaries.
    */
   var isTransparent: boolean = false;
-  var isClauseOnly: boolean = false;
   /**
-   * True when this clause-only function holds a class's declared invariants
+   * True when this function holds a class's declared invariants
    * (`this: (ref structType) -> ()`), consumed by value analysis and
-   * `packages/verifier` and never emitted to Wasm bytes.
+   * never emitted to Wasm bytes.
    */
   var isClassInvariant: boolean = false;
   /**
@@ -1855,32 +1852,11 @@ export final class WasmModule {
   var checksHostRefinements: boolean = false;
 
   /**
-   * Receives each body lowering makes from source, with its `sources`,
-   * in a compile for the verifier (`compileForVerification`); null in
-   * every other compile.
-   */
-  var loweredBodySink: LoweredBodySink | null = null;
-
-  /**
    * Per-class invariant ZIR functions (`WasmFunction.isClassInvariant`),
    * keyed by the class's struct. Registered for every reached class that
    * declares at least one class invariant.
    */
   classInvariantFuncs = new HashMap<WasmStruct, WasmFunction>();
-
-  /**
-   * Lower every contract clause as a check, `spec` and `debug` ones
-   * included, so the verifier reads each where it is
-   * (`IrSources.clauses`). Set in the verifier's compile and in a
-   * single-lowering `build --verify` compile.
-   */
-  var lowersEveryClause: boolean = false;
-
-  /**
-   * True in a verify-only compile (`compileForVerification`, no emission),
-   * false in builds (including single-lowering `build --verify`).
-   */
-  var isVerifyOnly: boolean = false;
 
   /**
    * Shared per-compile cache of declaration key -> pre-reachability `OpenBody`,
@@ -1899,29 +1875,6 @@ export final class WasmModule {
   var rtaOpenSummaryHits: i32 = 0;
 
   /**
-   * Keep `body.sources` on the lowered body after handing a clone to
-   * `loweredBodySink`, so `stripClauses` can strip non-runtime and proved
-   * checks before optimization.
-   */
-  var keepSourcesAfterSink: boolean = false;
-
-  /**
-   * In a compile of libraries for the verifier, which classes and
-   * members a client could extend, so that lowering records each access
-   * whose resolution a client's subclass could change
-   * (`IrSources.members`); null in every other compile.
-   */
-  var openWorld: OpenWorld | null = null;
-
-  /**
-   * In a compile of libraries for the verifier, the stand-in classes
-   * the public API's generics are specialized with
-   * (docs/design/library-proofs.md, "Stand-in type arguments"); empty in
-   * every other compile.
-   */
-  standIns = new HashSet<ClassType>();
-
-  /**
    * Contract clauses proved by the static verifier (`zena build --verify`),
    * keyed by `ContractClause.id`, whose runtime checks can be omitted
    * (`runsContractClause`). Excludes `where` clauses (which are shared
@@ -1938,11 +1891,9 @@ export final class WasmModule {
   /**
    * Whether `clause` is checked at run time in this build. A `spec`
    * clause never is: it is a specification for a verifier, type-checked
-   * and emitted nowhere. In the verifier's compile every clause is
-   * lowered (`lowersEveryClause`).
+   * and emitted nowhere.
    */
   runsContractClause(clause: ContractClause): boolean {
-    if (this.lowersEveryClause) { return true; }
     let proved = this.provedClauses;
     if (proved != null && clause.kind != ContractKind.Where && proved.has(clause.id)) {
       return false;
@@ -1956,7 +1907,6 @@ export final class WasmModule {
 
   /** Whether the `where` `clause` on refinement `cast` was proved by `--verify` and can be omitted. */
   isRefinementCastProved(cast: AsExpression, clause: ContractClause): boolean {
-    if (this.lowersEveryClause) { return false; }
     let casts = this.provedCasts;
     if (casts == null) { return false; }
     if (let (true, clauses) = casts.get(cast.id)) {

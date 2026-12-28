@@ -1015,19 +1015,10 @@ function twoValuesOf(a: i32, bVal: i32): GrowableArray<i32> {
  * other is never called; and `get_string_literal`, which the verifier
  * reads as changing nothing (`WasmFunction.isInertHelper`).
  */
-function handOverMade(wasm: WasmModule, func: WasmFunction, body: IrBody) {
+function handOverMade(_wasm: WasmModule, _func: WasmFunction, body: IrBody) {
   if (body.varTypes.length > 0) {
     runPromoteVars(body);
   }
-  let sink = wasm.loweredBodySink;
-  if (sink == null) {
-    return body;
-  }
-  runConcretize(wasm, func, body, wasm.openWorld);
-  let sources = body.sources ?? new IrSources();
-  body.sources = sources;
-  sources.coverInstructions(body.instCount());
-  sink.receive(func, body.clone(wasm.keepSourcesAfterSink));
   return body;
 }
 
@@ -1186,11 +1177,7 @@ final class FunctionLowerer {
   var #cxCache: LoweringContext | null = null;
   var ctorPhase = 0;
 
-  new(this.wasm, this.func) {
-    if (this.wasm.loweredBodySink != null) {
-      this.b.body.sources = new IrSources();
-    }
-  }
+  new(this.wasm, this.func);
 
   /** Synthesized case-class operator== (see ir/equality.zena). */
   lowerErasedEqDispatch(): IrBody {
@@ -1782,12 +1769,6 @@ final class FunctionLowerer {
     let body = this.b.finish();
     if (body.varTypes.length > 0) {
       runPromoteVars(body);
-    }
-    let sink = this.wasm.loweredBodySink;
-    if (sink != null) {
-      runConcretize(this.wasm, this.func, body, this.wasm.openWorld);
-      // As `lower` hands over a declared constructor's (#1627).
-      sink.receive(this.func, body.clone(this.wasm.keepSourcesAfterSink));
     }
     return body;
   }
