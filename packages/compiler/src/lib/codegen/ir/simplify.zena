@@ -25,12 +25,91 @@
  */
 import {
   IrBody, IrOp, IrRefField, IrRefGlobal, IrRefType, IrSuccessor, IrScratch } from './ir.zena';
-import { WasmStruct, isValSubtype } from '../wasm-module.zena';
-import { ValTypeRef } from '../wasm.zena';
+import { BooleanLiteral, NullLiteral, NumberLiteral } from '../../ast.zena';
 import {
-  castIsIdentity, castOutcome, constOf, evalBinary, evalUnary, foldInstTo,
+  WasmGlobal, WasmStruct, isValSubtype, isWasmConstGlobalInit, unwrapConstGlobalExpr,
+} from '../wasm-module.zena';
+import {
+  ValTypeF32, ValTypeF64, ValTypeI32, ValTypeI64, ValTypeRef,
+} from '../wasm.zena';
+import {
+  parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal,
+} from '../codegen-utils.zena';
+import {
+  IrConst, castIsIdentity, castOutcome, constOf, evalBinary, evalUnary, foldInstTo,
   isFoldableBinary, isFoldableUnary,
 } from './fold.zena';
+
+/**
+ * Folds a `global_get` of an immutable constant `WasmGlobal` into its
+ * immediate constant in place, returning whether `inst` was rewritten.
+ */
+function foldConstGlobalGet(body: IrBody, inst: i32, g: WasmGlobal): boolean {
+  if (!g.isLetBinding || g.isMutable || g.isImport) {
+    return false;
+  }
+  let {initExpr, type} = g;
+  if (initExpr == null || !isWasmConstGlobalInit(initExpr, type)) {
+    return false;
+  }
+  let (negated, inner) = unwrapConstGlobalExpr(initExpr);
+  if (inner is BooleanLiteral && type is ValTypeI32) {
+    body.opcode[inst] = IrOp.const_i32 as i32;
+    body.a[inst] = if (inner.value) 1 else 0;
+    body.b[inst] = -1;
+    return true;
+  }
+  if (inner is NumberLiteral) {
+    let text = if (negated) '-' + inner.raw else inner.raw;
+    if (type is ValTypeI32) {
+      let (ok, val) = parseI32WithHex(text);
+      if (ok) {
+        body.opcode[inst] = IrOp.const_i32 as i32;
+        body.a[inst] = val;
+        body.b[inst] = -1;
+        return true;
+      }
+      return false;
+    }
+    if (type is ValTypeI64) {
+      let (ok, val) = parseI64OrU64Literal(text);
+      if (ok) {
+        foldInstTo(body, inst, IrConst.ofI64(val));
+        return true;
+      }
+      return false;
+    }
+    if (type is ValTypeF64) {
+      let f = parseFloatLiteral(inner.raw);
+      let v = if (negated) -f else f;
+      if (v == v) {
+        foldInstTo(body, inst, IrConst.ofF64(v));
+        return true;
+      }
+      return false;
+    }
+    if (type is ValTypeF32) {
+      let f = parseFloatLiteral(inner.raw);
+      let v = if (negated) -f else f;
+      if (v == v) {
+        body.constF64.push(v);
+        body.opcode[inst] = IrOp.const_f32 as i32;
+        body.a[inst] = body.constF64.length - 1;
+        body.b[inst] = -1;
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+  if (inner is NullLiteral) {
+    body.opcode[inst] = IrOp.ref_null as i32;
+    body.a[inst] = -1;
+    body.b[inst] = -1;
+    return true;
+  }
+  return false;
+}
 
 /** Runs the pass; returns the number of instructions rewritten. */
 export function runSimplify(body: IrBody, scratch: IrScratch): i32 {
@@ -460,6 +539,19 @@ function runSimplifyOn(body: IrBody, scratch: IrScratch): i32 {
       let to = body.resultType(inst);
       if (from != null && to != null && castIsIdentity(from, to)) {
         replaceWithValue(inst, av);
+        continue;
+      }
+      continue;
+    }
+
+    // --- immutable constant globals (#1362) ---
+    // A `global_get` of an immutable module-level `let` initialized to a
+    // Wasm constant folds to the constant itself, exposing it to arithmetic
+    // folding, strength reduction, SCCP, and branch folding.
+    if (op == IrOp.global_get && bv >= 0) {
+      let r = body.refTable[bv];
+      if (r is IrRefGlobal && foldConstGlobalGet(body, inst, r.target)) {
+        rewrites += 1;
         continue;
       }
       continue;
