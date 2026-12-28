@@ -2093,6 +2093,54 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(open[0].canFail);
   });
 
+  test('an abstract method implementing an interface with clauses carries them at calls', async () => {
+    let verifier = await verifiedAsLibrary('dispatch.zena');
+    isTrue(resultFor(verifier, 'throughAbstractGauge').verdict == Verdict.Proved);
+    let absOpen = callResults(verifier, 'abstractGaugeAnything');
+    equal(absOpen.length, 1);
+    isTrue(absOpen[0].verdict == Verdict.NotProved);
+    isTrue(absOpen[0].canFail);
+    isTrue(resultFor(verifier, 'abstractGaugePeek').verdict == Verdict.Proved);
+  });
+
+  test('generic interfaces and generic interface methods carry their clauses', async () => {
+    let verifier = await verifiedAsLibrary('dispatch.zena');
+    isTrue(resultFor(verifier, 'boxCount').verdict == Verdict.Proved);
+    let boxOpen = callResults(verifier, 'boxGetUnchecked');
+    equal(boxOpen.length, 1);
+    isTrue(boxOpen[0].verdict == Verdict.NotProved);
+    isTrue(boxOpen[0].canFail);
+    isTrue(resultFor(verifier, 'mapPositive').verdict == Verdict.Proved);
+    let mapOpen = callResults(verifier, 'mapUnchecked');
+    equal(mapOpen.length, 1);
+    isTrue(mapOpen[0].verdict == Verdict.NotProved);
+    isTrue(mapOpen[0].canFail);
+  });
+
+  test('a declare method with spec clauses is read at calls', async () => {
+    let verifier = await verifiedAsLibrary('dispatch.zena');
+    isTrue(resultFor(verifier, 'measureHost').verdict == Verdict.Proved);
+    let instOpen = callResults(verifier, 'measureHostUnchecked');
+    equal(instOpen.length, 1);
+    isTrue(instOpen[0].verdict == Verdict.NotProved);
+    isTrue(instOpen[0].canFail);
+    isTrue(resultFor(verifier, 'boundedHost').verdict == Verdict.Proved);
+    let staticOpen = callResults(verifier, 'boundedHostUnchecked');
+    equal(staticOpen.length, 1);
+    isTrue(staticOpen[0].verdict == Verdict.NotProved);
+    isTrue(staticOpen[0].canFail);
+  });
+
+  test('a call of an overridden method in a program uses its clauses, not its body', async () => {
+    let verifier = await verified('dispatch.zena');
+    isTrue(resultFor(verifier, 'stepBase').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'stepBaseExact').verdict == Verdict.NotProved);
+    let open = callResults(verifier, 'stepBaseUnchecked');
+    equal(open.length, 1);
+    isTrue(open[0].verdict == Verdict.NotProved);
+    isTrue(open[0].canFail);
+  });
+
   test('a generic is verified at a stand-in, under the name the source gives it', async () => {
     let verifier = await verifiedAsLibrary('generic.zena');
     for (let skipped in verifier.skipped) {

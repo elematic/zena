@@ -348,7 +348,7 @@ export function lowerClauseOnlyToOpenIrResult(
         fnType = rawT;
       } else if (ownerClass != null) {
         let key = memberKeyOf(model, node.name);
-        let mi = lookupClassMember(ownerClass, key);
+        let mi = if (node.isStatic) lookupStaticMember(ownerClass, key) else lookupClassMember(ownerClass, key);
         if (mi is MethodInfo && mi.type is FunctionType) {
           let miFt = mi.type as FunctionType;
           let ovs = miFt.overloads;
@@ -2721,8 +2721,9 @@ final class OpenFunctionLowerer {
     if (fnType.parameters.length != params.length) {
       this.#bail('clause-only parameter count mismatch');
     }
+    let isStatic = this.sourceNode is MethodDefinition && (this.sourceNode as MethodDefinition).isStatic;
     let ownerCanon = canonicalType(ownerType);
-    if (!isSupportedValueType(ownerCanon)) {
+    if (!isStatic && !isSupportedValueType(ownerCanon)) {
       this.#bail('unsupported clause-only receiver type');
     }
     for (let pt in fnType.parameters) {
@@ -2740,7 +2741,7 @@ final class OpenFunctionLowerer {
     this.body = new OpenBody(
       this.name,
       this.unitPath,
-      1 + params.length,
+      (if (isStatic) 0 else 1) + params.length,
       if (isVoidRet) new OpenVoid() as OpenType else this.#openTypeOf(retT),
       fnType.typeParameters,
     );
@@ -2750,8 +2751,10 @@ final class OpenFunctionLowerer {
     this.b = new OpenBuilder(this.body);
     this.b.sourceNode = this.sourceNode;
     let entry = this.b.newBlock();
-    this.thisVal = this.b.blockParam(entry, this.#openTypeOf(ownerCanon));
-    this.#recordValType(this.thisVal, ownerCanon);
+    if (!isStatic) {
+      this.thisVal = this.b.blockParam(entry, this.#openTypeOf(ownerCanon));
+      this.#recordValType(this.thisVal, ownerCanon);
+    }
     let paramVals = new Array<i32>(params.length);
     for (var i = 0; i < params.length; i += 1) {
       let pt = canonicalType(fnType.parameters[i]);
@@ -8488,9 +8491,6 @@ final class OpenFunctionLowerer {
         }
         let decl = checkFt.info?.declaration ?? miFt.info?.declaration ?? null;
         if (decl is MethodDefinition) {
-          if (decl.isDeclare) {
-            this.#bail('declare static method');
-          }
           for (let d in decl.decorators) {
             if (d.name == 'intrinsic') {
               this.#bail('intrinsic static method');
@@ -8752,9 +8752,6 @@ final class OpenFunctionLowerer {
             return -1;
           }
           return this.#recordValType(this.b.callFunc(iref, intrArgs, this.#openTypeOf(retT)), retT);
-        }
-        if (decl.isDeclare) {
-          this.#bail('declare instance method');
         }
       }
     }

@@ -3018,15 +3018,15 @@ rules were considered:
   ([Overrides](#overrides)). It has it now (contracts.md, "Methods
   without a body"), the model says which clauses a method takes on,
   and lowering checks them in each override's body with its own,
-  recorded in `IrSources.clauses`. Lowering hands over such a
-  declaration's clauses as a body made only of them
-  (`WasmFunction.isClauseOnly`; library-proofs.md, "Clauses without a
-  body"), for non-generic ones, and the verifier reads it at a call
-  through an interface and at a call of a method a client's subclass
-  could override. Still to do: a generic declaration, an abstract
-  method that implements an interface's method with clauses, and, in
-  a program, a call of a method that a subclass in the program
-  overrides, which lowering does not record.
+  recorded in `OpenSources.clauses`. Lowering hands over such a
+  declaration's clauses as a clause-only Open ZIR body
+  (`OpenFunctionKind.ClauseOnly`; library-proofs.md, "Clauses without a
+  body") — covering interface methods (including generic interfaces and
+  generic methods), abstract methods (including those inheriting clauses
+  from an implemented interface), and `declare` methods with `spec`
+  clauses — and the verifier reads it at calls through an interface, at
+  calls of an abstract or `declare` method, and at calls of a method
+  that a subclass overrides in a program or in a library.
 - **Functions with a `spec requires` as values.** The obligation is
   at each call, and a call through a function value does not know what
   it calls. Either such a function cannot be used as a value, or
