@@ -1064,18 +1064,10 @@ for each rule about any other call.
   is proved that way: its proof reads the constructor's function and
   the body of `isLow`.
 
-  A read of an inherited field on a subclass is a call too, of an
-  accessor that the compiler makes (`Scored.get#count`), and
-  `zena check --verify` does not read that accessor's body. The compiler
-  records the accessor as a function of `zena:core/stringable.zena`
-  and not of the file `Scored` is in (#1610; `dev/dump.zena` prints
-  the file of each function), so `#isVerified` refuses it.
-  `scoredCount` needs no body: the accessor call in the constructor's
-  `ensures (this.count >= 0)` and the accessor call in `scoredCount`
-  have one result ("Calls with the same result"). `lowestStep` has no
-  clause that names the accessor `Lowest.get#step`, so it reads
-  `step` through `Lower.stepped()`, a method of the class that
-  declares the field.
+  An inherited field read on a subclass lowers directly to
+  `OpenRefMember` in Open ZIR (`openFieldReadAt`), resolving to the
+  declaring class's field slot with no synthesized accessor call
+  (`scoredCount`, `lowestStepDirect`, `raisedLevelDirect`).
 
 - **The statements of a constructor's body are in its function.**
   `Doubled`'s body doubles a field with `var`, and the function has
