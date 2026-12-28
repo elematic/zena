@@ -103,16 +103,26 @@ let splicesPerCallee = 4;
 
 /**
  * The callee's real instruction count when eligible, or -1.
+ *
+ * A block that ends in `throw` or `unreachable` is not counted. It runs
+ * at most once per call that fails, so the budgets, which weigh the
+ * code a copy adds to the path that runs, would keep out a small
+ * function for the size of its error message. A function whose first
+ * block ends that way always throws, and is counted in full: a copy of
+ * it makes nothing faster. What the rule costs in bytes and gains in
+ * time is in docs/design/closure-dispatch.md, "Measurements".
  */
 function inlinableSize(body: IrBody): i32 {
   if (body.blocks.length == 0) {
     return -1;
   }
+  let alwaysThrows = endsInThrow(body, body.blocks[0].insts);
   var count = 0;
   for (let blk in body.blocks) {
     if (blk.insts.length == 0) {
       return -1;
     }
+    let counted = if (!alwaysThrows && endsInThrow(body, blk.insts)) 0 else 1;
     for (let inst in blk.insts) {
       let op = body.op(inst);
       if (op == IrOp.nop || op == IrOp.ret || op == IrOp.ret_multi) {
@@ -127,13 +137,13 @@ function inlinableSize(body: IrBody): i32 {
         if (tailCallSignature(body, inst) == null) {
           return -1;
         }
-        count += 1;
+        count += counted;
         continue;
       }
       if (op == IrOp.try_br || op == IrOp.yield_ || op == IrOp.await_) {
         return -1;
       }
-      count += 1;
+      count += counted;
     }
   }
   return count;

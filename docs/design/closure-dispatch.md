@@ -332,6 +332,47 @@ The harness built for Wasmtime is 107,074 bytes with the option on and
 bytes as the compiler emitted before this change: the harness has no
 call that the per-function atoms alone make direct.
 
+### Blocks that throw, in the inliner's size limit
+
+The inliner compares the number of instructions in a function with a
+limit (`inlinableSize` in `ir/inline.zena`). Richards's `findTask`
+looks a task up in an array and throws when there is none:
+
+```zena
+findTask(identity: i32): TaskControlBlock {
+  let t = this.#taskTable[identity];
+  if (t == null) {
+    throw new Error('findTask failed');
+  }
+  return t;
+}
+```
+
+`queuePacket` calls it on most scheduling steps, and the block that
+makes the error put it over the limit. The inliner now leaves out of
+the count a block that ends in `throw`, which runs at most once per
+call that fails. A function that always throws is still counted in
+full.
+
+Without closure dispatch this rule made Richards 2% faster on Wasmtime.
+With closure dispatch it gains more. Why was not looked into. The
+harness was built with closure dispatch, with and without the rule, and
+the builds ran as above:
+
+| benchmark | Wasmtime, all blocks counted | Wasmtime, without blocks that throw | V8, all | V8, without |
+| :-------- | ---------------------------: | ----------------------------------: | ------: | ----------: |
+| Richards  |                         58.5 |                                51.2 |    33.9 |        33.5 |
+
+Three more runs of 20 iterations each on Wasmtime gave 54.7 to 57.2 ms
+with all blocks counted and 51.4 to 51.6 ms without the blocks that
+throw. That is less than the 54.0 ms of the JavaScript version on V8.
+The other thirteen benchmarks did not change by more than two runs of
+one build differ.
+
+The copies cost bytes. The harness is 107,983 bytes with the rule and
+107,074 without, 0.85% more. The compiler's module is 1.17% larger, and
+compiles itself in the same time.
+
 ### The compiler
 
 Built at `-O2`, the compiler's module has 178 rewritten calls, 16
@@ -411,16 +452,6 @@ Not built.
   table with each class's global and need no new type.
   `docs/design/type-propagation.md`, "The sites with several targets",
   counts those calls in the compiler.
-- **Blocks that throw, in the inliner's size limit.** The inliner
-  counts every instruction of a function towards its size limit,
-  including blocks that end in `throw`, which seldom run. An inliner
-  that did not count them made Richards 2% faster on Wasmtime without
-  this change. With this change, where the lambdas are called directly
-  and can be inlined, it took Richards on Wasmtime from 58.5 ms to
-  51.2 ms in one run of the two builds and from 55.7 ms to 51.5 ms in
-  another, which is less than the JavaScript version takes on V8. The
-  time on V8 and the other benchmarks did not change, and the harness
-  was 0.85% larger.
 - **Removing the `func` field.** When every call of a closure struct is
   direct or rewritten, nothing reads `func`, and the field and the
   `ref_func` at each allocation could go.

@@ -1,0 +1,47 @@
+// @mode: run
+// @result: 3507
+
+// `checked` is a comparison, an addition and a block that throws. The
+// inliner does not count a block that ends in `throw` towards a
+// function's size, so at -O2 `checked` is inlined at both of its calls
+// (packages/compiler/src/lib/codegen/ir/inline.zena). The error has to
+// leave an inlined copy as it would leave the call, and the handler has
+// to see which of the two copies threw.
+
+function describe(value: i32, limit: i32): String {
+  return `${value} is over ${limit}`;
+}
+
+function checked(value: i32, limit: i32) {
+  if (value > limit) {
+    throw new Error(describe(value, limit) + '!');
+  }
+  return value + 1;
+}
+
+function pair(first: i32, second: i32, limit: i32) {
+  return checked(first, limit) * 100 + checked(second, limit);
+}
+
+function attempt(first: i32, second: i32, limit: i32): i32 {
+  try {
+    return pair(first, second, limit);
+  } catch (e) {
+    if (e.message == describe(second, limit) + '!') {
+      return 1000;
+    }
+    return 2000;
+  }
+}
+
+export function main(): i32 {
+  let values = [4, 6, 30, 9, 20];
+  let limit = values[4];
+  // 507: neither call throws.
+  let both = attempt(values[0], values[1], limit);
+  // 1000: the second call throws.
+  let second = attempt(values[0], values[2], limit);
+  // 2000: the first call throws.
+  let first = attempt(values[2], values[3], limit);
+  return both + second + first;
+}

@@ -1910,6 +1910,53 @@ export let tests = suite('zir backend', () => {
         'a protected region is not spliced into another body');
   });
 
+  test('-O2 does not count a block that throws towards a callee\'s size', async (ctx) => {
+    // `checked` has a branch and two call sites, so it is inlined only
+    // when it is tiny. Without the block that throws it is a
+    // comparison, a branch and an addition. With it, it is over the
+    // limit.
+    let result = await compileWithZirStdlibAt(dedentRaw`
+        function describe(value: i32, limit: i32): String {
+          return 'over the limit: ' + limitName(value) + limitName(limit);
+        }
+        function limitName(limit: i32): String {
+          return if (limit > 9) 'large' else 'small';
+        }
+        function checked(value: i32, limit: i32): i32 {
+          if (value > limit) {
+            throw new Error(describe(value, limit) + '!');
+          }
+          return value + 1;
+        }
+        export function pair(first: i32, second: i32, limit: i32): i32 {
+          return checked(first, limit) * 100 + checked(second, limit);
+        }
+        `, 2);
+    assertFunctionOmits(result, '$pair', growable<String>(['call $checked']),
+        'both calls of the check are inlined');
+  });
+
+  test('-O2 does not inline a function that always throws', async (ctx) => {
+    // `fail` is one block that ends in `throw`. A copy of it makes
+    // nothing faster, so its instructions count, and they are over the
+    // limit for a function with two call sites.
+    let result = await compileWithZirStdlibAt(dedentRaw`
+        function limitName(limit: i32): String {
+          return if (limit > 9) 'large' else 'small';
+        }
+        function fail(value: i32, limit: i32): i32 {
+          throw new Error('over the limit: ' + limitName(value) + limitName(limit) + '!');
+        }
+        export function pair(first: i32, second: i32, limit: i32): i32 {
+          let high = if (first > limit) fail(first, limit) else first;
+          let low = if (second > limit) fail(second, limit) else second;
+          return high * 100 + low;
+        }
+        `, 2);
+    assertFunctionUsesTimes(result, '$pair', 'call $fail', 2,
+        'both calls of the function that throws stay calls');
+  });
+
   test('-O2 deletes a function once every call to it is inlined', async (ctx) => {
     let result = await compileWithZirAt(dedentRaw`
         let inc = (x: i32): i32 => x + 1;

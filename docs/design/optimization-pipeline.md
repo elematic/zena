@@ -149,7 +149,10 @@ Two tiers of heuristic:
   deletes the original.
 - **Budgeted:** everything else by callee instruction count against a
   budget scaled by `-O2`/`-Os`, with a per-caller growth cap and an SCC
-  cutoff so recursion terminates.
+  cutoff so recursion terminates. The count leaves out a block that
+  ends in `throw`, unless the callee always throws
+  (`docs/design/closure-dispatch.md`, "Blocks that throw, in the
+  inliner's size limit").
 
 Mechanics are pure IR surgery: splice the callee's blocks with ids
 remapped, merge `refTable`/`typeTable` entries by interning, rewrite
