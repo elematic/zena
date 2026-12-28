@@ -21,9 +21,6 @@ import {
 } from '../message-codec.zena';
 import {
   Referrer, ReachabilityContext, TypeLowererInterface, ReachabilityVisitorInterface,
-  recordLiteralArgKey, recordLiteralCtorArgKey, recordLiteralMethodArgKey,
-  recordLiteralSpecArgKey, RecordResultCall,
-  declaringInstantiation, methodTargetKey, specMethodTargetKey,
 } from './context.zena';
 import { SemanticModel, memberKeyOf, accessKeyOf } from '../../semantic-model.zena';
 import { NodeMap } from '../../node-map.zena';
@@ -2416,7 +2413,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
       if (n is CallExpression) {
         this.#noteIntrinsicEqTargets(n, model, resolveType);
-        this.#noteMethodCall(n, model, resolveType);
+        this.#noteValueHashCall(n, model, resolveType);
         // Plain identifier calls (module-level `let` functions,
         // including non-exported ones) are also absent from the
         // dependency records when the callee is private to its
@@ -2450,8 +2447,6 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
             if (model.globalDeclarations.has(calleeTarget.id)) {
               this.pass.queueReferrer(new Referrer(true,
                   calleeTarget.id, -1, model, null, true));
-              this.#noteRecordLiteralArgs(n, calleeTarget.id);
-              this.#noteRecordResultCall(n, model, calleeTarget.id);
             }
           }
         }
@@ -2556,7 +2551,6 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
             specializer.instantiateClassType(resolved, model);
           }
           this.queueExplicitCtor(resolved, ctorMethodKey);
-          this.#noteRecordLiteralCtorArgs(n, resolved, ctorMethodKey);
         }
         // `new I<args>.name(...)` on an interface: the constructor is a
         // factory function specialized per type-argument list. The
@@ -2598,7 +2592,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       if (n is CallExpression) {
         this.#noteSplicedDefaultGlobals(n, n.args, model, resolveType);
         this.#noteIntrinsicEqTargets(n, model, resolveType);
-        this.#noteMethodCall(n, model, resolveType);
+        this.#noteValueHashCall(n, model, resolveType);
         // Plain identifier calls: the dependency records omit
         // module-private symbols, so the call edge here is the only
         // discovery for non-exported top-level functions. Symbol
@@ -2615,8 +2609,6 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
               this.pass.queueReferrer(new Referrer(true,
                   calleeTarget.id, -1, model, null,
                   this.pass.currentReachable));
-              this.#noteRecordLiteralArgs(n, calleeTarget.id);
-              this.#noteRecordResultCall(n, model, calleeTarget.id);
             }
           }
         }
@@ -2733,8 +2725,6 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
                   targetModel, null, this.pass.currentReachable));
               let parentNode = targetModel.getParent(n);
               if (parentNode is CallExpression && parentNode.callee === n) {
-                this.#noteRecordLiteralArgs(parentNode, target.id);
-                this.#noteRecordResultCall(parentNode, targetModel, target.id);
                 let rawCalleeType = targetModel.getNodeType(n);
                 if (rawCalleeType != null) {
                   let calleeType = resolveType(rawCalleeType);
@@ -2750,7 +2740,6 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
                         this.pass.specializer.instantiateGenericFunction(
                             target.id, resolvedArgs,
                             this.pass.wasm.genericOverloadOf(target.id, calleeType));
-                        this.#noteSpecializedCall(parentNode, targetModel, target.id, resolvedArgs);
                       }
                     }
                   }
@@ -2771,37 +2760,10 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
   }
 
   /**
-   * `eq(a, b)` and `hash(v)` lower inline to their operand class's `==`
-   * or `hashCode` (ir/equality.zena), so the call reaches that method the
-   * way a written `a == b` would. The intrinsic is recognized by its
-   * decorator, since the call may be visited before the declaration is.
+   * `hashCode()` on a record or tuple hashes it through its type's value-hash
+   * function (`ir/equality.zena`).
    */
-  /** Records a direct call whose result is a record or a tuple. */
-  #noteRecordResultCall(n: CallExpression, model: SemanticModel,
-      callee: SymbolId): void {
-    let t = model.getNodeType(n);
-    if (t == null) {
-      return;
-    }
-    let rt = unwrapAliases(t);
-    if (!(rt is RecordType || rt is TupleType)) {
-      return;
-    }
-    let id = (n as Node).id as i32;
-    if (!this.pass.recordResultCallIds.has(id)) {
-      this.pass.recordResultCallIds.add(id);
-      this.pass.recordResultCalls.push(new RecordResultCall(n, model, callee));
-    }
-  }
-
-  /**
-   * Records a call of a method of a class, keyed by the method's
-   * declaration: its record and tuple literal arguments, and the call
-   * itself when its result is a record or a tuple (argument explosion,
-   * ir/explode.zena). Only the lowering knows whether a call is direct;
-   * these are the evidence that some call could pass or take the fields.
-   */
-  #noteMethodCall(n: CallExpression, model: SemanticModel,
+  #noteValueHashCall(n: CallExpression, model: SemanticModel,
       resolveType: (t: Type) => Type): void {
     let callee = n.callee;
     if (!(callee is MemberExpression) || callee.optional || callee.isSymbolAccess) {
@@ -2811,130 +2773,18 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     if (objType == null) {
       return;
     }
-    // `hashCode()` on a record or tuple hashes it through its type's
-    // function (ir/equality.zena).
-    if (isValueHashCodeCall(n, callee, resolveType(objType), model)) {
-      this.noteValueHash(resolveType(objType), model);
-      return;
-    }
-    let resolved = baseType(resolveType(objType));
-    if (!(resolved is ClassType)) {
-      return;
-    }
-    let name = memberKeyOf(model, callee.property as Node);
-    if (name == "") {
-      return;
-    }
-    if (!isConcrete(resolved)) {
-      return;
-    }
-    let md = this.pass.cha.findImplementingMethod(resolved, name, model.isStaticAccess(callee));
-    if (md == null) {
-      return;
-    }
-    let declaring = declaringInstantiation(this.pass.classDecls, resolved,
-        md as Node);
-    if (declaring == null) {
-      return;
-    }
-    var target = methodTargetKey((md as Node).id as i32, declaring);
-    // A generic method's call names the specialization for its solved
-    // type arguments, as this walk sees them.
-    if (md.typeParameters != null) {
-      let ft = model.getNodeType(callee);
-      if (!(ft is FunctionType)) {
-        return;
-      }
-      let typeArgs = ft.typeArguments;
-      if (typeArgs == null) {
-        return;
-      }
-      let args = new Array<Type>();
-      for (let a in typeArgs) {
-        args.push(resolveType(a));
-      }
-      if (!noOpenTypeParameters(args)) {
-        return;
-      }
-      target = specMethodTargetKey(target, getSpecializedName(name, args));
-    }
-    for (var i = 0; i < n.args.length; i += 1) {
-      if (n.args[i] is RecordLiteral || n.args[i] is TupleLiteral) {
-        this.pass.recordLiteralMethodArgs.add(recordLiteralMethodArgKey(target, i));
-      }
-    }
-    let t = model.getNodeType(n);
-    if (t == null) {
-      return;
-    }
-    let rt = unwrapAliases(t);
-    if (!(rt is RecordType || rt is TupleType)) {
-      return;
-    }
-    // A call in a generic body resolves per instantiation, so it is
-    // recorded once per target.
-    let callKey = `${(n as Node).id as i32}|${target}`;
-    if (!this.pass.recordResultMethodCalls.has(callKey)) {
-      this.pass.recordResultMethodCalls.add(callKey);
-      let rc = new RecordResultCall(n, model, noSymbolId);
-      rc.methodTarget = target;
-      this.pass.recordResultCalls.push(rc);
-    }
-  }
-
-  /** Records the arguments of a `new` that are record or tuple literals. */
-  #noteRecordLiteralCtorArgs(n: NewExpression, ct: ClassType,
-      ctorMethodKey: String): void {
-    let classKey = getClassKey(ct) as String;
-    for (var i = 0; i < n.args.length; i += 1) {
-      if (n.args[i] is RecordLiteral || n.args[i] is TupleLiteral) {
-        this.pass.recordLiteralCtorArgs.add(
-            recordLiteralCtorArgKey(classKey, ctorMethodKey, i));
-      }
+    let resolvedObj = resolveType(objType);
+    if (isValueHashCodeCall(n, callee, resolvedObj, model)) {
+      this.noteValueHash(resolvedObj, model);
     }
   }
 
   /**
-   * Records a call of the specialization of the generic function
-   * `symbolId` for `typeArgs`: its record and tuple literal arguments,
-   * and the call itself when its result is a record or a tuple (argument
-   * explosion, ir/explode.zena). A call in a generic body names a
-   * specialization per walk, so each is recorded once per target.
+   * `eq(a, b)` and `hash(v)` lower inline to their operand class's `==`
+   * or `hashCode` (ir/equality.zena), so the call reaches that method the
+   * way a written `a == b` would. The intrinsic is recognized by its
+   * decorator, since the call may be visited before the declaration is.
    */
-  #noteSpecializedCall(n: CallExpression, model: SemanticModel,
-      symbolId: SymbolId, typeArgs: Array<Type>): void {
-    let specName = getSpecializedFunctionKeyName(symbolId, typeArgs);
-    for (var i = 0; i < n.args.length; i += 1) {
-      if (n.args[i] is RecordLiteral || n.args[i] is TupleLiteral) {
-        this.pass.recordLiteralSpecArgs.add(recordLiteralSpecArgKey(specName, i));
-      }
-    }
-    let t = model.getNodeType(n);
-    if (t == null) {
-      return;
-    }
-    let rt = unwrapAliases(t);
-    if (!(rt is RecordType || rt is TupleType)) {
-      return;
-    }
-    let callKey = `${(n as Node).id as i32}|${specName}`;
-    if (!this.pass.recordResultMethodCalls.has(callKey)) {
-      this.pass.recordResultMethodCalls.add(callKey);
-      let rc = new RecordResultCall(n, model, noSymbolId);
-      rc.specTarget = specName;
-      this.pass.recordResultCalls.push(rc);
-    }
-  }
-
-  /** Records the arguments of a direct call that are record or tuple literals. */
-  #noteRecordLiteralArgs(n: CallExpression, callee: SymbolId): void {
-    for (var i = 0; i < n.args.length; i += 1) {
-      if (n.args[i] is RecordLiteral || n.args[i] is TupleLiteral) {
-        this.pass.recordLiteralArgs.add(recordLiteralArgKey(callee, i));
-      }
-    }
-  }
-
   #noteIntrinsicEqTargets(n: CallExpression, model: SemanticModel,
       resolveType: (t: Type) => Type): void {
     if (!this.pass.currentReachable) {
@@ -4662,19 +4512,14 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
     }
 
-    // 17. Argument/result explosion hints and call/new metadata (O(|calls|), no tree walk).
+    // 17. Value hashCode() calls and generic function call specializations (O(|calls|)).
     for (let callNode in summary.callSiteNodes) {
-      this.#noteMethodCall(callNode, model, resolveType);
+      this.#noteValueHashCall(callNode, model, resolveType);
       let calleeExpr = callNode.callee;
       if (calleeExpr is Identifier) {
         let calleeSym = model.resolve(calleeExpr);
         if (calleeSym != null) {
           let calleeTarget = calleeSym.resolveTarget();
-          let targetModel = if (let (true, m) = this.pass.symbolIdToModel.get(calleeTarget.id)) m else model;
-          if (targetModel.globalDeclarations.has(calleeTarget.id)) {
-            this.#noteRecordLiteralArgs(callNode, calleeTarget.id);
-            this.#noteRecordResultCall(callNode, model, calleeTarget.id);
-          }
           let rawCalleeType = model.getNodeType(calleeExpr);
           if (rawCalleeType != null) {
             let resolvedCallee = resolveType(rawCalleeType);
@@ -4684,26 +4529,9 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
                   this.pass.wasm.genericFunctions.has(calleeTarget.id)) {
                 specializer.instantiateGenericFunction(calleeTarget.id, targs,
                     this.pass.wasm.genericOverloadOf(calleeTarget.id, resolvedCallee));
-                this.#noteSpecializedCall(callNode, model, calleeTarget.id, targs);
               }
             }
           }
-        }
-      }
-    }
-    for (let newNode in summary.newSiteNodes) {
-      let neType = model.getNodeType(newNode);
-      let calleeNodeT = model.getNodeType(newNode.callee);
-      if (neType is ClassType && !(calleeNodeT is InterfaceType)) {
-        let resolved = resolveType(neType);
-        if (resolved is ClassType) {
-          let ctorName = if (newNode.constructorName != null) {
-            getNodeMemberName(model, newNode.constructorName as Node)
-          } else {
-            '<constructor>'
-          };
-          let ctorMethodKey = if (ctorName == '<constructor>') '<constructor>' else '<constructor>.' + ctorName;
-          this.#noteRecordLiteralCtorArgs(newNode, resolved, ctorMethodKey);
         }
       }
     }
@@ -5371,7 +5199,6 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
             specializer.instantiateClassType(resolved, model);
           }
           this.queueExplicitCtor(resolved, ctorMethodKey);
-          this.#noteRecordLiteralCtorArgs(n, resolved, ctorMethodKey);
         }
         // `new I<args>.name(...)` on an interface: the constructor is a
         // factory function specialized per type-argument list. The
@@ -5413,7 +5240,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       if (n is CallExpression) {
         this.#noteSplicedDefaultGlobals(n, n.args, model, resolveType);
         this.#noteIntrinsicEqTargets(n, model, resolveType);
-        this.#noteMethodCall(n, model, resolveType);
+        this.#noteValueHashCall(n, model, resolveType);
         // Plain identifier calls: the dependency records omit
         // module-private symbols, so the call edge here is the only
         // discovery for non-exported top-level functions. Symbol
@@ -5450,8 +5277,6 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
               this.pass.queueReferrer(new Referrer(true,
                   calleeTarget.id, -1, model, null,
                   this.pass.currentReachable));
-              this.#noteRecordLiteralArgs(n, calleeTarget.id);
-              this.#noteRecordResultCall(n, model, calleeTarget.id);
             }
           }
         }
@@ -5889,7 +5714,6 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
             if (isSpecialized && targetSymId != noSymbolId && this.pass.wasm.genericFunctions.has(targetSymId)) {
               this.pass.specializer.instantiateGenericFunction(targetSymId, resolvedArgs,
                   this.pass.wasm.genericOverloadOf(targetSymId, calleeType));
-              this.#noteSpecializedCall(parentNode as CallExpression, model, targetSymId, resolvedArgs);
             } else if (targetSymId != noSymbolId) {
               let resolvedOv = model.getResolvedOverload(parentNode as CallExpression);
               var targetFunc: WasmFunction | null = null;

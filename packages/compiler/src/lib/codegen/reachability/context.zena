@@ -3,13 +3,12 @@ import { RecordDispatchInfo, WasmModule, WasmFunction, WasmStruct } from '../was
 import { SemanticModel, SymbolDependencies } from '../../semantic-model.zena';
 import { Type, ClassType, InterfaceType, FunctionType } from '../../types.zena';
 import { WellKnown } from '../../well-known.zena';
-import { Node, CallExpression, ClassDeclaration, InterfaceDeclaration, ImportDeclaration, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, DeclareFunction } from '../../ast.zena';
+import { Node, ClassDeclaration, InterfaceDeclaration, ImportDeclaration, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, DeclareFunction } from '../../ast.zena';
 import { Set, HashMap, HashSet } from 'zena:collections';
 
 import { SymbolId } from '../../scope/symbol.zena';
 import { WasmType } from '../wasm.zena';
-import { MixinKey, ClassMethodKey, ClassKey, getClassKey } from '../codegen-utils.zena';
-import { allClassMembers } from '../type-mapping.zena';
+import { MixinKey, ClassMethodKey, ClassKey } from '../codegen-utils.zena';
 import { ClassHierarchyAnalysis } from './hierarchy.zena';
 
 /**
@@ -204,108 +203,6 @@ export interface ReachabilityVisitorInterface {
  * allowing child visitors and specializers to query and update the work queues without
  * introducing circular module imports.
  */
-/**
- * The `recordLiteralArgs` key for argument `index` of a call to the
- * function `callee`.
- */
-/**
- * The `recordLiteralCtorArgs` key for argument `index` of a `new` of
- * constructor `method` (`<constructor>` or `<constructor>.name`) of the
- * class whose key is `classKey`.
- */
-export function recordLiteralCtorArgKey(classKey: String, method: String,
-    index: i32): String {
-  return `${classKey}.${method}#${index}`;
-}
-
-export function recordLiteralArgKey(callee: SymbolId, index: i32): i64 {
-  return ((callee as i32) as i64) * 65536 + (index as i64);
-}
-
-/**
- * A direct call to a module-level function whose result is a record,
- * for argument explosion's result analysis (ir/explode.zena).
- */
-export final class RecordResultCall {
-  call: CallExpression;
-  model: SemanticModel;
-  callee: SymbolId;
-  /**
-   * For a method call, the method it resolves to (`methodTargetKey`;
-   * `callee` is then `noSymbolId`); null for a function call.
-   */
-  var methodTarget: String | null = null;
-  /**
-   * For a call to a generic function, what stands for the specialization
-   * it calls (`getSpecializedFunctionKeyName`); null otherwise.
-   */
-  var specTarget: String | null = null;
-  new(this.call, this.model, this.callee);
-}
-
-/**
- * A specialization of a generic method: the method's `methodTargetKey`
- * with the specialized slot name (`getSpecializedName`, `map_spec_i32`)
- * its solved type arguments name. One declaration is one function per
- * class instantiation and per method instantiation.
- */
-export function specMethodTargetKey(target: String, specMethodName: String): String {
-  return `${target}#${specMethodName}`;
-}
-
-/**
- * The key of a record literal passed as argument `index` of a call to
- * the specialization of a generic function that `specName` stands for
- * (`getSpecializedFunctionKeyName`).
- */
-export function recordLiteralSpecArgKey(specName: String, index: i32): String {
-  return `${specName}|${index}`;
-}
-
-/**
- * A method as compiled: its declaration node in the instantiation of the
- * class that declares it. One declaration in a generic class is one
- * function per instantiation, so the node alone does not name it.
- */
-export function methodTargetKey(methodNode: i32, declaring: ClassType): String {
-  return `${methodNode}@${getClassKey(declaring) as String}`;
-}
-
-/**
- * The class in `ct`'s superclass chain whose declaration contains the
- * method `md`, as instantiated along that chain: the class the method's
- * function is registered under.
- */
-export function declaringInstantiation(classDecls: HashMap<SymbolId, Node>,
-    ct: ClassType, md: Node): ClassType | null {
-  var c: ClassType | null = ct;
-  while (c != null) {
-    let cc = c;
-    if (!cc.isMixinIntermediate) {
-      let lookupId = (cc.genericSource ?? cc).symbolId;
-      if (let (true, decl) = classDecls.get(lookupId)) {
-        if (decl is ClassDeclaration) {
-          for (let member in allClassMembers(decl.body)) {
-            if ((member as Node) === md) {
-              return cc;
-            }
-          }
-        }
-      }
-    }
-    c = cc.superType;
-  }
-  return null;
-}
-
-/**
- * The `recordLiteralMethodArgs` key for argument `index` of a direct call
- * of the method `target` (`methodTargetKey`).
- */
-export function recordLiteralMethodArgKey(target: String, index: i32): String {
-  return `${target}#${index}`;
-}
-
 export interface ReachabilityContext {
   isRtaActive: boolean;
   var instantiationClosed: boolean;
@@ -437,25 +334,6 @@ export interface ReachabilityContext {
   visitor: ReachabilityVisitorInterface;
   discoveredTypes: HashSet<String>;
   reachedSemanticTypes: HashSet<String>;
-  /**
-   * The parameters some reached direct call passes a record literal,
-   * keyed by `recordLiteralArgKey`. Argument explosion
-   * (ir/explode.zena) splits only these.
-   */
-  recordLiteralArgs: HashSet<i64>;
-  /** The same for constructors, keyed by `recordLiteralCtorArgKey`. */
-  recordLiteralCtorArgs: HashSet<String>;
-  recordLiteralMethodArgs: HashSet<String>;
-  /**
-   * The same for calls to generic functions, per specialization, keyed
-   * by `recordLiteralSpecArgKey`.
-   */
-  recordLiteralSpecArgs: HashSet<String>;
-  /** Reached direct calls whose result is a record, once each. */
-  recordResultCalls: GrowableArray<RecordResultCall>;
-  /** The node ids of `recordResultCalls`, to keep it to one entry per call. */
-  recordResultCallIds: HashSet<i32>;
-  recordResultMethodCalls: HashSet<String>;
 
   queueReferrer(ref: Referrer): void;
   noteSpecialization(ct: ClassType, model: SemanticModel): void;

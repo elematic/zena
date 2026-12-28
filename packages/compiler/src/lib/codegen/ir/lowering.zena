@@ -1662,7 +1662,18 @@ final class FunctionLowerer {
     exprModel: SemanticModel,
     label: String,
   ): i32 {
-    let openBody = lowerExprToOpenIr(expr, null, exprModel, label, null, null, this.b.body.sources != null);
+    let needSources = this.b.body.sources != null;
+    let cacheKey = 'expr:' + i32ToString((expr as Node).id as i32);
+    var openBody = if (let (true, cached) = this.wasm.openBodyCache.get(cacheKey)) {
+      if (cached != null && (!needSources || cached.hasFullSources)) cached else null
+    } else {
+      null
+    };
+    if (openBody == null) {
+      let built = lowerExprToOpenIr(expr, null, exprModel, label, null, null, needSources);
+      this.wasm.openBodyCache[cacheKey] = built;
+      openBody = built;
+    }
     let saved = this.func.model;
     let savedCache = this.func.codegenSubstCache;
     this.func.model = exprModel;

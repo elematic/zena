@@ -286,20 +286,18 @@ direct concrete lowering:
 Status: **Mostly implemented.** Open-ZIR SSA variable promotion
 (`open-promote-vars.zena`), borrow-across-suspension and use-after-move flow
 checks (`open-flow.zena`), drop-plan lowering (`analyzeOpenDropPlan` +
-conditional drop flags in `open-lower.zena`), RTA dependency summaries
-(`open-summary.zena`), unified per-`SemanticModel` check-time/RTA/codegen
+conditional drop flags in `open-lower.zena`), RTA dependency and explosion
+summaries (`open-summary.zena`), unified per-`SemanticModel` check-time/RTA/codegen
 caching (`open-cache.zena`), pre-reachability program collection and read/write
 effect & purity analysis (`open-program.zena`, `open-writes.zena`,
 `open-effects.zena`), Open-ZIR value analysis (`open-value-analysis.zena`),
 direct Open-ZIR verification (`packages/verifier`, `zena check --verify`,
 `zena build --verify`, retiring `verification.zena`, `open-world.zena`
-stand-ins, `client-edge.zena`, and `ClassFlow`), and the binary `.zir` codec
+stand-ins, `client-edge.zena`, and `ClassFlow`), argument/result explosion on
+Open ZIR summaries (`explode.zena`), and the binary `.zir` codec
 (`open-codec.zena`) have shipped. Remaining work:
 
-1. **Argument explosion on Open ZIR.** Move `explodeRecordParameters`
-   (`explode.zena`) off AST inspection onto Open ZIR summaries (removing the
-   last pre-lowering AST pass).
-2. **Per-file `.zir` disk cache.** Persist per-library open ZIR artifacts
+1. **Per-file `.zir` disk cache.** Persist per-library open ZIR artifacts
    keyed on `(source hash, ZIR format version, compiler version, dependency
 interface hashes)` per
    [ir.md](./ir.md#13-zir-as-a-disk-format-for-incremental-compilation).
@@ -311,10 +309,6 @@ interface hashes)` per
   dropping zero-width operands during concretization is the simplest model.
   Confirm that multi-value inline tuples containing a `void` lane map cleanly
   to concrete lanes during concretization.
-- **Argument explosion (`explode.zena`).** Today `explode.zena` inspects ASTs
-  before lowering to decide which record parameters to unpack into `.core`
-  functions. Running explosion on concrete ZIR after concretization (or from
-  open ZIR field-use summaries) removes the last pre-lowering AST pass.
 - **Per-function diagnostic fidelity for Stage 4 flow checks.** When move and
   `await` checks move onto open ZIR, `IrSources.nodes` must remain enabled
   during open-ZIR lowering (at least until flow checks finish) so error spans
