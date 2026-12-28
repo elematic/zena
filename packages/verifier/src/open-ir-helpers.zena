@@ -443,6 +443,44 @@ function bindTypeParamsFromTypes(
       cur = cur.superType;
       depth += 1;
     }
+  } else if (pt is InterfaceType) {
+    let pCanon = pt.genericSource ?? pt;
+    let queue = new GrowableArray<InterfaceType>();
+    if (at is InterfaceType) {
+      queue.push(at);
+    } else if (at is ClassType) {
+      var cur: ClassType | null = at;
+      var depth = 0;
+      while (cur != null && depth < 16) {
+        for (let iface in cur.implementsList) {
+          queue.push(iface);
+        }
+        cur = cur.superType;
+        depth += 1;
+      }
+    }
+    var qi = 0;
+    while (qi < queue.length && qi < 64) {
+      let curI = queue[qi];
+      qi += 1;
+      let curCanon = curI.genericSource ?? curI;
+      if (curCanon === pCanon) {
+        let tps = pCanon.typeParameters;
+        let tas = curI.typeArguments;
+        if (tps != null && tas != null) {
+          let n = if (tps.length < tas.length) tps.length else tas.length;
+          for (var i = 0; i < n; i += 1) {
+            if (!out.has(tps[i])) {
+              out[tps[i]] = tas[i];
+            }
+          }
+        }
+        return;
+      }
+      for (let ext in curI.extendsList) {
+        queue.push(ext);
+      }
+    }
   } else if (pt is ArrayType && at is ArrayType) {
     bindTypeParamsFromTypes(pt.elementType, at.elementType, out);
   }

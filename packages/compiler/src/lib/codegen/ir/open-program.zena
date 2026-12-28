@@ -818,14 +818,21 @@ export final class OpenProgram {
       var hasExplicitCtor = false;
       for (let member in stmt.body) {
         if (member is MethodDefinition) {
-          if (member.isDeclare) { continue; }
+          if (member.isDeclare) {
+            if (!member.isConstructor && member.contracts != null && member.contracts.length > 0) {
+              let co = this.registerClauseOnly(unit, member as Node, ct, null, memberKeyOf(unit.model, member.name));
+              this.ensureLowered(co);
+            }
+            continue;
+          }
           if (member.isConstructor) {
             hasExplicitCtor = true;
             let ctor = this.registerConstructor(unit, stmt, ct, member);
             this.ensureLowered(ctor);
             this.#collectNestedClosures(unit, member as Node, ct);
           } else if (member.isAbstract || member.body == null) {
-            if (member.contracts != null && member.contracts.length > 0) {
+            let hasInherited = unit.model.inheritedContractsOf(member as Node) != null;
+            if ((member.contracts != null && member.contracts.length > 0) || hasInherited) {
               let co = this.registerClauseOnly(unit, member as Node, ct, null, memberKeyOf(unit.model, member.name));
               this.ensureLowered(co);
             }
@@ -1162,6 +1169,7 @@ export final class OpenProgram {
     let isRo = if (node is MethodSignature) node.isReadonly
       else if (node is MethodDefinition) node.isReadonly
       else false;
+    let isStatic = if (node is MethodDefinition) node.isStatic else false;
     return this.register(new OpenFunction(
       key,
       if (ownerName != '') `${ownerName}.${memberKey}` else memberKey,
@@ -1172,7 +1180,7 @@ export final class OpenProgram {
       ct?.canonical() ?? null,
       if (it != null) canonicalInterface(it) else null,
       memberKey,
-      false,
+      isStatic,
       isRo,
     ));
   }
@@ -1280,11 +1288,21 @@ export final class OpenProgram {
   ): OpenFunction | null {
     let found = this.hierarchy.lookupMember(ct, key, isStatic, slotName);
     if (found == null) {
+      if (!isStatic) {
+        return this.#resolveInheritedInterfaceClauseOnly(ct, key);
+      }
       return null;
     }
     let node = found.node;
     if (node is MethodDefinition) {
-      if (node.isDeclare) { return null; }
+      if (node.isDeclare) {
+        if (!node.isConstructor && node.contracts != null && node.contracts.length > 0) {
+          let co = this.registerClauseOnly(found.unit, node as Node, found.ownerClass, null, key);
+          if (this.lazyLoad) { this.ensureLowered(co); }
+          return co;
+        }
+        return null;
+      }
       if (node.isAbstract || node.body == null) {
         let co = this.registerClauseOnly(found.unit, node as Node, found.ownerClass, null, key);
         if (this.lazyLoad) { this.ensureLowered(co); }
@@ -1293,6 +1311,27 @@ export final class OpenProgram {
       let fn = this.registerMethod(found.unit, found.ownerClass, node);
       if (this.lazyLoad) { this.ensureLowered(fn); }
       return fn;
+    }
+    return null;
+  }
+
+  #resolveInheritedInterfaceClauseOnly(ct: ClassType, key: String): OpenFunction | null {
+    var cur: ClassType | null = ct.canonical();
+    var steps = 0;
+    while (cur != null && steps < 10000) {
+      for (let iface in cur.implementsList) {
+        let decl = this.hierarchy.lookupInterfaceMember(iface, key);
+        if (decl != null) {
+          let member = decl.node;
+          if (member is MethodSignature && member.contracts != null && member.contracts.length > 0) {
+            let co = this.registerClauseOnly(decl.unit, member as Node, null, decl.ownerInterface, key);
+            if (this.lazyLoad) { this.ensureLowered(co); }
+            return co;
+          }
+        }
+      }
+      cur = cur.superType?.canonical() ?? null;
+      steps += 1;
     }
     return null;
   }
@@ -1605,7 +1644,14 @@ export function collectReachableOpenProgramFrom(
     var hasDeclaredCtor = false;
     for (let member in cd.body) {
       if (member is MethodDefinition) {
-        if (member.isDeclare) { continue; }
+        if (member.isDeclare) {
+          if (!member.isConstructor && member.contracts != null && member.contracts.length > 0) {
+            enqueue(openProg.registerClauseOnly(
+              unit, member as Node, ct, null, memberKeyOf(unit.model, member.name),
+            ));
+          }
+          continue;
+        }
         if (member.isConstructor) {
           hasDeclaredCtor = true;
           if (!member.isAbstract) {

@@ -176,3 +176,116 @@ export function indexKeeps(values: Array<i32>, holder: Holder): i32
 {
   return values[0];
 }
+
+// An abstract method that implements an interface method with clauses
+// inherits those clauses even when it declares none of its own.
+export abstract class BaseGauge implements Gauge {
+  abstract level(scale: i32): i32;
+  abstract readonly peek(): i32;
+  abstract raw(): i32;
+}
+
+export function throughAbstractGauge(gauge: BaseGauge): i32 ensures (result >= 0) {
+  return gauge.level(2);
+}
+
+export function abstractGaugeAnything(gauge: BaseGauge, scale: i32): i32 {
+  return gauge.level(scale);
+}
+
+export function abstractGaugePeek(gauge: BaseGauge): i32 ensures (result < 100) {
+  return gauge.peek();
+}
+
+// Generic interfaces and generic interface methods carry their clauses.
+export interface Box<T> {
+  get(index: i32): T requires (index >= 0);
+
+  count(n: i32): i32
+    requires (n > 0)
+    ensures (result >= 0);
+}
+
+export interface Mapper {
+  map<T>(n: i32, value: T): i32
+    requires (n > 0)
+    ensures (result >= 0);
+}
+
+export function boxCount(box: Box<i32>): i32 ensures (result >= 0) {
+  return box.count(3);
+}
+
+export function boxGetUnchecked(box: Box<i32>, idx: i32): i32 {
+  return box.get(idx);
+}
+
+export function mapPositive(mapper: Mapper, text: String): i32 ensures (result >= 0) {
+  return mapper.map<String>(2, text);
+}
+
+export function mapUnchecked(mapper: Mapper, n: i32, text: String): i32 {
+  return mapper.map<String>(n, text);
+}
+
+// `declare` methods with `spec` clauses are read at calls.
+export final class HostBuffer {
+  declare measure(scale: i32): i32
+    spec requires (scale > 0)
+    spec ensures (result >= 0);
+
+  declare static bounded(n: i32): i32
+    spec requires (n >= 0)
+    spec ensures (result >= 0);
+}
+
+export function measureHost(buf: HostBuffer): i32 ensures (result >= 0) {
+  return buf.measure(4);
+}
+
+export function measureHostUnchecked(buf: HostBuffer, scale: i32): i32 {
+  return buf.measure(scale);
+}
+
+export function boundedHost(n: i32): i32 requires (n >= 0) ensures (result >= 0) {
+  return HostBuffer.bounded(n);
+}
+
+export function boundedHostUnchecked(n: i32): i32 {
+  return HostBuffer.bounded(n);
+}
+
+// A method overridden by a subclass in a program is known by its clauses,
+// not its body, in program mode as well as library mode.
+export class BaseCounter {
+  step(n: i32): i32
+    requires (n > 0)
+    ensures (result >= 0)
+  {
+    return n;
+  }
+}
+
+export final class ZeroCounter extends BaseCounter {
+  step(n: i32): i32 {
+    return 0;
+  }
+}
+
+export function stepBase(counter: BaseCounter, n: i32): i32
+  requires (n > 0)
+  ensures (result >= 0)
+{
+  return counter.step(n);
+}
+
+export function stepBaseExact(counter: BaseCounter, n: i32): i32
+  requires (n > 0)
+  ensures (result == n)
+{
+  return counter.step(n);
+}
+
+export function stepBaseUnchecked(counter: BaseCounter, n: i32): i32 {
+  return counter.step(n);
+}
