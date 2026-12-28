@@ -8214,7 +8214,15 @@ final class OpenFunctionLowerer {
     }
     let calleeFt = this.model.getNodeType(calleeId as Node);
     let resolvedOv = this.model.getResolvedOverload(ce as Node);
-    let chosenFt = resolvedOv ?? (if (calleeFt is FunctionType) calleeFt else null);
+    // The overload the checker chose is recorded as declared. For a
+    // generic one, the callee's own type is that signature with the
+    // call's type arguments, and names the declared one as its source.
+    let chosenFt = if (resolvedOv != null && resolvedOv.typeParameters != null &&
+        calleeFt is FunctionType && calleeFt.typeArguments != null) {
+      calleeFt
+    } else {
+      resolvedOv ?? (if (calleeFt is FunctionType) calleeFt else null)
+    };
     let decl = chosenFt?.info?.declaration ?? target.declaration;
     if (decl == null) {
       this.#bail('builtin/intrinsic callee');
@@ -8442,11 +8450,14 @@ final class OpenFunctionLowerer {
       var isGenericMethod = false;
       if (mi.type is FunctionType) {
         let miFt = mi.type as FunctionType;
-        let miTps = miFt.typeParameters;
+        // The signature the call selected: an overloaded method can have
+        // generic signatures and others.
+        let checkFt = resolvedOv ?? miFt;
+        let miTps = checkFt.typeParameters;
         if (miTps != null && miTps.length > 0) {
           isGenericMethod = true;
         }
-        let decl = miFt.info?.declaration ?? null;
+        let decl = checkFt.info?.declaration ?? miFt.info?.declaration ?? null;
         if (decl is MethodDefinition) {
           if (decl.isDeclare) {
             this.#bail('declare static method');
@@ -8600,7 +8611,9 @@ final class OpenFunctionLowerer {
       var isGenericMethod = false;
       if (let (true, declInfo) = it.members.get(propName)) {
         if (declInfo.type is FunctionType) {
-          let declTps = (declInfo.type as FunctionType).typeParameters;
+          // The signature the call selected: an overloaded method can
+          // have generic signatures and others.
+          let declTps = (resolvedOv ?? (declInfo.type as FunctionType)).typeParameters;
           if (declTps != null && declTps.length > 0) {
             isGenericMethod = true;
           }
@@ -8680,14 +8693,16 @@ final class OpenFunctionLowerer {
     var isGenericMethod = false;
     if (mi != null && mi.type is FunctionType) {
       let miFt = mi.type as FunctionType;
-      let miTps = miFt.typeParameters;
-      if (miTps != null && miTps.length > 0) {
-        isGenericMethod = true;
-      }
       if (resolvedOv == null && miFt.overloads != null) {
         this.#bail('unresolved overloaded instance method');
       }
+      // The signature the call selected: an overloaded method can have
+      // generic signatures and others.
       let checkFt = resolvedOv ?? miFt;
+      let miTps = checkFt.typeParameters;
+      if (miTps != null && miTps.length > 0) {
+        isGenericMethod = true;
+      }
       let decl = checkFt.info?.declaration ?? miFt.info?.declaration ?? null;
       if (decl is MethodDefinition) {
         let intrName = extractIntrinsicName(decl.decorators);

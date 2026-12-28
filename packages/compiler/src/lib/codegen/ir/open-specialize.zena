@@ -1746,7 +1746,8 @@ function emitConcreteInst(
       var target: WasmFunction | null = null;
       if (ref.typeArgs != null && ref.typeArgs.length > 0) {
         let subTargs = subTypeArgs(wasm, func, ref.typeArgs);
-        let specKey = getSpecializedFunctionKey(ref.symbolId, subTargs);
+        let specKey = getSpecializedFunctionKey(ref.symbolId, subTargs,
+            wasm.genericOverloadOf(ref.symbolId, ref.chosenOverload));
         target = if (let (true, f) = wasm.specializedFunctions.get(specKey)) f else null;
       } else {
         if (ref.chosenOverload != null) {
@@ -1847,7 +1848,7 @@ function emitConcreteInst(
     if (ref is OpenRefStaticMethod) {
       let ct = subClass(wasm, func, ref.classType);
       let slotName = if (ref.typeArgs != null && ref.typeArgs.length > 0) {
-        getSpecializedName(ref.key, subTypeArgs(wasm, func, ref.typeArgs))
+        getSpecializedName(ref.slotName, subTypeArgs(wasm, func, ref.typeArgs))
       } else {
         ref.slotName
       };
@@ -1892,7 +1893,7 @@ function emitConcreteInst(
     if (ref is OpenRefArrayMethod) {
       let elemSub = subType(wasm, func, ref.elemType);
       let lookupName = if (ref.typeArgs != null && ref.typeArgs.length > 0) {
-        getSpecializedName(ref.key, subTypeArgs(wasm, func, ref.typeArgs))
+        getSpecializedName(ref.slotName, subTypeArgs(wasm, func, ref.typeArgs))
       } else {
         ref.slotName
       };
@@ -2243,10 +2244,13 @@ function emitConcreteInst(
       if (vst == null || fatPtr == null) {
         throw new ZirUnsupported(`open-specialize: interface '${iface.name}' not discovered`);
       }
+      // A use of a generic method has a slot of its own for its type
+      // arguments.
+      let slotBase = interfaceCallSlotName(wasm, iface, ref.key, ref.chosenOverload);
       let slotName = if (ref.typeArgs != null && ref.typeArgs.length > 0) {
-        getSpecializedName(ref.key, subTypeArgs(wasm, func, ref.typeArgs))
+        getSpecializedName(slotBase, subTypeArgs(wasm, func, ref.typeArgs))
       } else {
-        interfaceCallSlotName(wasm, iface, ref.key, ref.chosenOverload)
+        slotBase
       };
       let slot = vst.fieldIndexByName(slotName);
       if (slot < 0) {
@@ -3036,7 +3040,8 @@ function emitConcreteInst(
     if (ref is OpenRefFuncValue) {
       let fnT = subType(wasm, func, ref.fnType) as FunctionType;
       let keyName = if (ref.typeArgs != null && ref.typeArgs.length > 0) {
-        getSpecializedFunctionKeyName(ref.symbolId, subTypeArgs(wasm, func, ref.typeArgs))
+        getSpecializedFunctionKeyName(ref.symbolId, subTypeArgs(wasm, func, ref.typeArgs),
+            wasm.genericOverloadOf(ref.symbolId, ref.fnType))
       } else {
         i32ToString(ref.symbolId as i32)
       };
@@ -3557,7 +3562,7 @@ function emitConcreteInst(
     if (ref is OpenRefSuperMethod) {
       let superCt = subClass(wasm, func, ref.superClass);
       let slotName = if (ref.typeArgs != null && ref.typeArgs.length > 0) {
-        getSpecializedName(ref.key, subTypeArgs(wasm, func, ref.typeArgs))
+        getSpecializedName(ref.slotName, subTypeArgs(wasm, func, ref.typeArgs))
       } else {
         ref.slotName
       };
@@ -4962,8 +4967,10 @@ function emitOpenOp(
     if (ct.isMixinIntermediate && func.classType != null) {
       ct = func.classType as ClassType;
     }
+    // A specialization of a generic method is named after the method's
+    // slot, which has the signature key of the selected overload.
     let slotName = if (ref.typeArgs != null && ref.typeArgs.length > 0) {
-      getSpecializedName(ref.key, subTypeArgs(wasm, func, ref.typeArgs))
+      getSpecializedName(ref.slotName, subTypeArgs(wasm, func, ref.typeArgs))
     } else {
       ref.slotName
     };
@@ -6216,10 +6223,12 @@ function specializeBoundedInterfaceCall(
     b.emitVoid(IrOp.open_member_set, b.pushExtra(twoValues(recv, val)), b.addRef(new IrRefOpenMember(ct, prop, false)));
     return -1;
   }
+  let slotBase = interfaceCallSlotName(
+      wasm, subInterface(wasm, func, ref.interfaceType), ref.key, ref.chosenOverload);
   let slotName = if (ref.typeArgs != null && ref.typeArgs.length > 0) {
-    getSpecializedName(ref.key, subTypeArgs(wasm, func, ref.typeArgs))
+    getSpecializedName(slotBase, subTypeArgs(wasm, func, ref.typeArgs))
   } else {
-    interfaceCallSlotName(wasm, subInterface(wasm, func, ref.interfaceType), ref.key, ref.chosenOverload)
+    slotBase
   };
   let method = resolveClassMethodIn(wasm, ct, slotName);
   if (ct.isExtension) {

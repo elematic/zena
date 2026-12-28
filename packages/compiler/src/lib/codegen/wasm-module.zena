@@ -2727,15 +2727,40 @@ export final class WasmModule {
   #functionNumbers = new Map<WasmFunction, i32>();
   templateLiteralGlobals = new NodeMap<WasmGlobal>();
   uiTemplateGlobals = new NodeMap<WasmGlobal>();
+  /**
+   * A generic function's declaration, by its symbol. For a function
+   * with several declarations (`overloadedGenericFunctions`) this is
+   * the first generic one.
+   */
   genericFunctions = new Map<SymbolId, FunctionExpression>();
   genericFunctionModels = new Map<SymbolId, SemanticModel>();
+  /**
+   * The functions that have several declarations of which at least one
+   * is generic. A specialization of one is registered by the signature
+   * of the declaration it is made from as well (`genericOverloadOf`).
+   */
+  overloadedGenericFunctions = new HashSet<SymbolId>();
   genericMethods = new Map<ClassMethodKey, MethodDefinition>();
   genericMethodModels = new Map<ClassMethodKey, SemanticModel>();
   specializedFunctions = new Map<SpecializedFunctionKey, WasmFunction>.ordered();
   
   functionAdaptationWrappers = new NodeMap<WasmFunction>();
   symbolNames = new Map<SymbolId, String>();
-  
+
+  /**
+   * The declared signature that a specialization of the function
+   * `symbolId` is registered by, for a use of the function whose type is
+   * `use`: the signature `use` was instantiated from. Null for a
+   * function with one declaration, whose specializations the symbol and
+   * the type arguments tell apart.
+   */
+  genericOverloadOf(symbolId: SymbolId, use: FunctionType | null): FunctionType | null {
+    if (use == null || !this.overloadedGenericFunctions.has(symbolId)) {
+      return null;
+    }
+    return use.genericSource ?? use;
+  }
+
   /** A record dispatch whose fat pointer is `st`, or null when `st` is not one. */
   recordDispatchOfFatPointer(st: WasmStruct): RecordDispatchInfo | null {
     for (let info in this.recordDispatchInfos) {

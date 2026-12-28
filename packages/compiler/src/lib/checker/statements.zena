@@ -42,6 +42,7 @@ import { checkExpression, checkOperand, validateConditionType } from './expressi
 import { hasTemplateOrStringLiteral } from './template-literals.zena';
 import { findImplementedInterfaceTransitiveInChecker } from './generics.zena';
 import { checkCyclicImportRules, prescanPendingFunctions } from './module.zena';
+import { rejectRepeatedSignature } from './overloads.zena';
 import {
   branchDefinitelyExits, conditionNarrowings, isTrueLiteral,
   recordLoopAssignments
@@ -151,9 +152,16 @@ export function checkStatement(ctx: CheckerContext, stmt: Statement): void {
             if (ovIdx >= 0 && ovIdx < ovs.length) {
               ovs[ovIdx] = funcType;
             } else {
+              ovIdx = ovs.length;
               ovs.push(funcType);
             }
             funcType.overloads = ovs;
+            for (var earlier = 0; earlier < ovIdx; earlier += 1) {
+              if (rejectRepeatedSignature(
+                  ctx, namePat.name, funcType, ovs[earlier], namePat.loc)) {
+                break;
+              }
+            }
           } else {
             ctx.declareBinding(sym, funcType);
           }

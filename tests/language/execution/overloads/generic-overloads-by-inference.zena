@@ -1,0 +1,70 @@
+// @mode: run
+// @result: 121221
+
+// A generic overload is applicable when its type arguments can be
+// inferred from the call's arguments and satisfy their constraints. Each
+// call below fits one overload only, and runs that one, whichever was
+// declared first.
+
+class Box<T>(value: T)
+
+class Pair<A, B>(first: A, second: B)
+
+// Told apart by the generic class of the parameter.
+function slots<T>(holder: Box<T>): i32 {
+  return 1;
+}
+
+function slots<A, B>(holder: Pair<A, B>): i32 {
+  return 2;
+}
+
+interface Named {
+  name: String;
+}
+
+class Label(name: String) implements Named
+
+// The first is not applicable to a function that returns a `Future`:
+// `R` would be `Future<Label>`, which is not `Named`.
+function kindOf<R extends Named>(make: () => R): i32 {
+  return 1;
+}
+
+function kindOf<R>(make: () => Future<R>): i32 {
+  return 2;
+}
+
+function makeLabel(): Label {
+  return new Label('a');
+}
+
+async function makeLabelLater(): Future<Label> {
+  return new Label('b');
+}
+
+// A generic overload and one that is not: where both fit, the one that
+// is not generic is selected.
+function show<T>(value: T): i32 {
+  return 2;
+}
+
+function show(value: i32): i32 {
+  return 1;
+}
+
+export function main(): i32 {
+  return select([7, 8]);
+}
+
+function select(numbers: Array<i32>): i32 {
+  let box = new Box(numbers[0]);
+  let pair = new Pair(numbers[0], 'x');
+  var digits = slots(box);
+  digits = digits * 10 + slots(pair);
+  digits = digits * 10 + kindOf(makeLabel);
+  digits = digits * 10 + kindOf(makeLabelLater);
+  digits = digits * 10 + show('text');
+  digits = digits * 10 + show(numbers[1]);
+  return digits;
+}

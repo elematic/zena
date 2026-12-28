@@ -2359,6 +2359,40 @@ c.process(3.14); // Overload f32 selected at compile time
 // Calls Base.process(f32) → 100
 ```
 
+Top-level functions can be overloaded the same way. Two overloads must differ
+in their parameter types or counts: a second declaration with the same
+parameter types is an error, also when it returns another type.
+
+### Generic Overloads
+
+An overload can have type parameters. It fits a call when its type arguments
+can be inferred from the arguments and satisfy their constraints:
+
+```zena
+class Box<T>(value: T)
+class Pair<A, B>(first: A, second: B)
+
+function slots<T>(holder: Box<T>): i32 {
+  return 1;
+}
+
+function slots<A, B>(holder: Pair<A, B>): i32 {
+  return 2;
+}
+
+slots(new Box(7)); // 1
+slots(new Pair(7, 'x')); // 2
+slots<i32, String>(new Pair(7, 'x')); // 2: the overload with two type parameters
+```
+
+When an overload with type parameters and one without both fit, the one without
+is selected. When two overloads with type parameters fit with the same
+parameter types, the call is an error; write the type arguments to select one.
+
+A type parameter counts as one type whatever its name and constraint are, so
+`tag<T extends Named>(value: T)` and `tag<U extends Sized>(value: U)` are the
+same declaration twice.
+
 ## Interfaces
 
 Interfaces define contracts that classes must fulfill. A class can implement

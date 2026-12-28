@@ -156,6 +156,26 @@ and each signature has its own implementation body.
   `Array` declaring both `[](i: i32)` and `[](r: Range)`.
   Conformance and dispatch are per-signature (§5.4).
 
+**The signatures of a set differ in their parameter types.** A second
+declaration with the parameter types of an earlier one is an error
+where it is declared, whatever its result type is: no call could choose
+between the two. A class that declares a signature it inherits
+overrides it (§5.3), which is not a second declaration.
+
+A type parameter counts as one type here, whatever its name and its
+constraint are. So these two are the same signature, and the second is
+an error:
+
+```zena
+function tag<T extends Named>(value: T): i32 { ... }
+function tag<U extends Sized>(value: U): i32 { ... }
+```
+
+`tag<T>(value: Box<T>)` is a third signature, because `Box<T>` is
+another type than `T`. The rule is this strict because of how overloads
+are compiled (§5.3): each signature is a function named by its
+parameter types, and the name has no place for a constraint.
+
 > **Status.** The implementation represents an overload set as a
 > "primary" `FunctionType` (the first declaration) carrying the later
 > signatures in an `.overloads` array. Since the most-specific
@@ -217,6 +237,50 @@ default. Neither does the value operand of `[]=`: under a compound
 assignment that expression is the right side of the `+=` rather than
 the value being stored, and its type is already settled by the read
 half.
+
+**A generic candidate is judged as the call would instantiate it.**
+A parameter that mentions the candidate's own type parameter, such as
+`holder: Box<T>`, accepts no argument type as it is written. So for a
+call that does not write type arguments, the checker first infers each
+generic candidate's type arguments from the call's arguments. A
+candidate whose type arguments cannot be inferred, or do not satisfy
+their constraints, is not applicable. The others are judged by rules 1
+to 3 with their type arguments filled in:
+
+```zena
+function slots<T>(holder: Box<T>): i32 { ... }
+function slots<A, B>(holder: Pair<A, B>): i32 { ... }
+
+function kindOf<R extends Named>(make: () => R): i32 { ... }
+function kindOf<R>(make: () => Future<R>): i32 { ... }
+
+slots(new Pair(1, 'x'));  // only the second fits
+kindOf(makeLabelLater);   // a function that returns Future<Label>:
+                          // the first would need R = Future<Label>,
+                          // which is not Named, so only the second fits
+```
+
+Where a generic candidate and one that is not generic both fit and
+their parameters are then the same types, the one that is not generic
+is selected. Where two generic candidates fit with the same parameter
+types, the call is an ambiguity error. Without the constraint on the
+first `kindOf`, `kindOf(makeLabelLater)` is one: both overloads then
+take a `() => Future<Label>`, the first with `R` as `Future<Label>` and
+the second with `R` as `Label`.
+
+A call that writes its type arguments is judged with those. A candidate
+is applicable only when it takes that many type arguments (counting
+defaults) and they satisfy its constraints, and a candidate that is not
+generic is not applicable at all. So `slots<i32, String>(pair)` can
+only be the second `slots`, and writing the type argument settles the
+ambiguous call above: `kindOf<Label>(makeLabelLater)` is the second
+overload, since only `() => Future<R>` takes that function when `R` is
+`Label`.
+
+> **Status.** There is no rule that compares two generic signatures as
+> they are declared, by which `() => Future<R>` would be more specific
+> than `() => R` and the ambiguous call above would select it
+> ([#2024](https://github.com/elematic/zena/issues/2024)).
 
 **Union-typed arguments don't blur selection.** Assignability of a
 union requires _every_ arm to be assignable, so an argument of type
@@ -311,6 +375,16 @@ class Child extends Base {
   foo(x: i32): i32 { ... }   // replaces slot foo$i32 only
 }                            // foo$f64 inherited unchanged
 ```
+
+A generic overload is one function for each set of type arguments it
+is called with, as any generic function is, and its name has both
+parts: `slots<T>(holder: Box<T>)` called with a `Box<i32>` is
+`slots$Box<erased>_spec_i32`. The signature key writes a type parameter
+as `erased`, which is why two overloads may not differ in their type
+parameters alone (§4). A top-level function's specializations are kept
+by the function's symbol, the signature key and the type arguments, so
+`slots<T>(holder: Box<T>)` and `slots<T>(holder: Shelf<T>)` called with
+the same type argument are two functions.
 
 **Why dynamic dispatch never picks a signature.** Every virtual call
 makes two decisions at different times:
@@ -593,6 +667,16 @@ Every **Status** block above, in one place, each with its issue:
    [#95](https://github.com/elematic/zena/issues/95).
 5. Index writes are typed by the `[]` read selection rather than by
    `[]=` (§5.1) — [#121](https://github.com/elematic/zena/issues/121).
+6. Two generic candidates that fit a call with the same parameter types
+   are an ambiguity error, for want of a rule that compares them as
+   declared (§5.1) —
+   [#2024](https://github.com/elematic/zena/issues/2024).
+7. An overloaded top-level function used as a value is its
+   first-declared signature, as a method is (§7) —
+   [#2036](https://github.com/elematic/zena/issues/2036).
+8. Overloads in a generic class whose parameters have the class's type
+   parameter are not told apart (§5.3) —
+   [#2034](https://github.com/elematic/zena/issues/2034).
 
 ## 10. Deferred designs
 

@@ -71,7 +71,8 @@ import {
 } from '../reachability/context.zena';
 import {
   containsErasedType, getClassKey, getClassMethodKey, getSpecializedFunctionKey,
-  getSpecializedFunctionKeyName, getSpecializedName, isConcrete, unwrapAliases,
+  getSpecializedFunctionKeyName, getSpecializedName, isConcrete, overloadDeclaredBy,
+  unwrapAliases,
 } from '../codegen-utils.zena';
 import { growable } from 'zena:core';
 
@@ -1537,7 +1538,13 @@ function methodCandidateFor(wasm: WasmModule, pass: ReachabilityAnalysis,
   let declaredName = if (spec) memberKeyOf(f.model, md.name as Node) else methodName;
   var ft: Type | null = null;
   if (let (true, info) = ct.memberTable(f.isStatic).get(declaredName)) {
-    ft = info.type;
+    let member = info.type;
+    // Of an overloaded member, the signature this method declares.
+    ft = if (member is FunctionType && member.overloads != null) {
+      overloadDeclaredBy(member, md as Node)
+    } else {
+      member
+    };
   }
   // As for functions, a generator or async method's result is its
   // iterator or future, and a method with postconditions returns its

@@ -1,0 +1,60 @@
+// @mode: run
+// @result: 4263
+
+// Two generic overloads that take a function's id: one for a function
+// that returns its result, one for an `async` function. `R` has to be
+// `Sendable`, and a `Future` is not, so an `async` function fits only
+// the second. Each overload calls the function its id names.
+
+import {FunctionId, Sendable, functionOf} from 'zena:worker';
+
+function double(n: i32): i32 {
+  return n * 2;
+}
+
+async function doubleLater(n: i32): Future<i32> {
+  return n * 3;
+}
+
+async function run<A extends Sendable, R extends Sendable>(
+  target: FunctionId<(argument: A) => R>,
+  argument: A
+): Future<R> {
+  return functionOf(target)(argument);
+}
+
+async function run<A extends Sendable, R extends Sendable>(
+  target: FunctionId<(argument: A) => Future<R>>,
+  argument: A
+): Future<R> {
+  return await functionOf(target)(argument);
+}
+
+class Pool {
+  async run<A extends Sendable, R extends Sendable>(
+    target: FunctionId<(argument: A) => R>,
+    argument: A
+  ): Future<R> {
+    return functionOf(target)(argument);
+  }
+
+  async run<A extends Sendable, R extends Sendable>(
+    target: FunctionId<(argument: A) => Future<R>>,
+    argument: A
+  ): Future<R> {
+    return await functionOf(target)(argument);
+  }
+}
+
+export async function main(): Future<i32> {
+  return await select([1, 2]);
+}
+
+async function select(numbers: Array<i32>): Future<i32> {
+  let pool = new Pool();
+  var digits = await run(double, numbers[1]);
+  digits = digits * 10 + await run(doubleLater, numbers[0]) - 1;
+  digits = digits * 10 + await pool.run(double, numbers[0] + numbers[1]);
+  digits = digits * 10 + await pool.run(doubleLater, numbers[0]);
+  return digits;
+}

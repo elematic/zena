@@ -49,7 +49,7 @@ import {
 import { SymbolId, Symbol, noSymbolId } from '../../scope/symbol.zena';
 import { symbolIdPart, nodeIdPart } from '../../name-ids.zena';
 import {
-  getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedFunctionKeyName, getSpecializedName, getFunctionValueWrapperKey, functionIdWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeTuple, pendingNoneTuple, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases, setStringClassSpecializationKey, holdsAnyInterfaceValue,
+  getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedFunctionKeyName, getSpecializedName, overloadSlotName, getFunctionValueWrapperKey, functionIdWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeTuple, pendingNoneTuple, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases, setStringClassSpecializationKey, holdsAnyInterfaceValue,
 } from '../codegen-utils.zena';
 import {
   allClassMembers, typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, recordsShareLayout, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf, boxedTupleUnionLayout, isTupleOrTupleUnion, unwrapExtensionForEq, unwrapExtensionType, classCanBeHeldIn,
@@ -336,15 +336,16 @@ export final class TypeLowerer implements TypeLowererInterface {
           }
         }
         let isSpecialized = resolvedArgs.length > 0 && noOpenTypeParameters(resolvedArgs);
+        let overload = this.pass.wasm.genericOverloadOf(targetSymId, t);
         if (isSpecialized && this.pass.wasm.genericFunctions.has(targetSymId)) {
-          specializer.instantiateGenericFunction(targetSymId, resolvedArgs);
+          specializer.instantiateGenericFunction(targetSymId, resolvedArgs, overload);
         }
-        
+
         var targetWasmFunc: WasmFunction | null = null;
         var keyName = "";
         if (isSpecialized) {
-          let specKey = getSpecializedFunctionKey(targetSymId, resolvedArgs);
-          keyName = getSpecializedFunctionKeyName(targetSymId, resolvedArgs);
+          let specKey = getSpecializedFunctionKey(targetSymId, resolvedArgs, overload);
+          keyName = getSpecializedFunctionKeyName(targetSymId, resolvedArgs, overload);
           if (let (true, f) = this.pass.wasm.specializedFunctions.get(specKey)) {
             targetWasmFunc = f;
           }
@@ -367,17 +368,17 @@ export final class TypeLowerer implements TypeLowererInterface {
               erasedArgs.push(eraseType(arg));
             }
             let erasedFt = eraseType(t) as FunctionType;
-            let erasedSpecKey = getSpecializedFunctionKey(targetSymId, erasedArgs);
-            
+            let erasedSpecKey = getSpecializedFunctionKey(targetSymId, erasedArgs, overload);
+
             var erasedTargetWasmFunc: WasmFunction | null = null;
             if (let (true, f) = this.pass.wasm.specializedFunctions.get(erasedSpecKey)) {
               erasedTargetWasmFunc = f;
             } else if (this.pass.wasm.genericFunctions.has(targetSymId)) {
-              erasedTargetWasmFunc = specializer.instantiateGenericFunction(targetSymId, erasedArgs);
+              erasedTargetWasmFunc = specializer.instantiateGenericFunction(targetSymId, erasedArgs, overload);
             }
-            
+
             if (erasedTargetWasmFunc != null) {
-              visitor.registerWrapper(getSpecializedFunctionKeyName(targetSymId, erasedArgs), erasedFt, erasedTargetWasmFunc, model);
+              visitor.registerWrapper(getSpecializedFunctionKeyName(targetSymId, erasedArgs, overload), erasedFt, erasedTargetWasmFunc, model);
             }
           }
         }
@@ -1563,7 +1564,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       throw new Error(`No file of standard library '${messageLibrary}' declares '${name}'`);
     }
     let (generic, _) = declared;
-    functions[key] = this.pass.specializer.instantiateGenericFunction(generic.id, carried);
+    functions[key] = this.pass.specializer.instantiateGenericFunction(generic.id, carried, null);
   }
 
   /**
@@ -2747,7 +2748,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
                       if (noOpenTypeParameters(resolvedArgs) &&
                           this.pass.wasm.genericFunctions.has(target.id)) {
                         this.pass.specializer.instantiateGenericFunction(
-                            target.id, resolvedArgs);
+                            target.id, resolvedArgs,
+                            this.pass.wasm.genericOverloadOf(target.id, calleeType));
                         this.#noteSpecializedCall(parentNode, targetModel, target.id, resolvedArgs);
                       }
                     }
@@ -3695,8 +3697,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     }
     let miType = mi.type;
     if (!(miType is FunctionType)) { return; }
-    let {typeParameters} = miType;
-    if (typeParameters == null || typeParameters.length == 0) {
+    if (!hasGenericSignature(miType)) {
       return;
     }
     // The checker solved the arguments onto the member's node type;
@@ -3704,6 +3705,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     // the private-method arm does.
     let useType = model.getNodeType(mem);
     if (useType == null || !(useType is FunctionType)) { return; }
+    let slotName = slotNameOfUse(propName, miType, useType);
     let rawArgs = useType.typeArguments;
     if (rawArgs == null || rawArgs.length == 0) { return; }
     let typeArgs = new Array<Type>();
@@ -3722,19 +3724,22 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     if (!mi.isStatic && !targetClass.isExtension && !isPrivate &&
         !containsErasedType(targetClass) &&
         !typeArgs.some((typeArg) => containsErasedType(typeArg))) {
-      this.pass.demandGenericClassMethod(targetClass, propName, typeArgs, model);
+      this.pass.demandGenericClassMethod(targetClass, propName, slotName, typeArgs, model);
       if (this.pass.currentReachable) {
         this.pass.notePendingStaticTargets(
-            targetClass, getSpecializedName(propName, typeArgs));
+            targetClass, getSpecializedName(slotName, typeArgs));
       }
     }
     let unspecId = (targetClass.genericSource ?? targetClass).symbolId;
     let cd = if (let (true, decl) = this.pass.classDecls.get(unspecId)) decl else null;
     let targetModel = this.pass.getClassModel(targetClass);
-            for (let md in this.pass.cha.findImplementingMethods(targetClass, propName)) {
+    for (let md in this.pass.cha.findImplementingMethods(targetClass, propName)) {
       if (md.isStatic != isStatic) { continue; }
+      let mdModel = this.pass.getNodeModel(md as Node, targetModel);
+      // Of an overloaded method, only the overload the use selected.
+      if (overloadSlotName(mdModel, targetClass, propName, md) != slotName) { continue; }
       let fn = this.pass.specializer.instantiateGenericMethod(targetClass, cd, propName, md as Node,
-          typeArgs, this.pass.getNodeModel(md as Node, targetModel));
+          typeArgs, mdModel);
       // Registering is not enough. `WasmModule.layout()` REBUILDS
       // classMethodMap from `wasm.functions`, which RTA has already
       // pruned to reached functions — so a registered-but-unreached
@@ -3768,8 +3773,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     if (!(mi is MethodInfo)) { return; }
     let miType = mi.type;
     if (!(miType is FunctionType)) { return; }
-    let {typeParameters} = miType;
-    if (typeParameters == null || typeParameters.length == 0) {
+    if (!hasGenericSignature(miType)) {
       return;
     }
     let useType = model.getNodeType(mem);
@@ -3784,7 +3788,10 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     for (let a in typeArgs) {
       if (containsErasedType(a)) { return; }
     }
-    this.pass.demandGenericInterfaceMethod(resolvedObj, propName, typeArgs, model);
+    // The use's type names the signature it was instantiated from, which
+    // tells the overloads of an overloaded method apart.
+    this.pass.demandGenericInterfaceMethod(resolvedObj, propName, typeArgs, model,
+        if (miType.overloads != null) useType else null);
   }
 
 
@@ -4263,7 +4270,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
             resolvedArgs.push(ra);
           }
           if (!hasErased && noOpenTypeParameters(resolvedArgs)) {
-            this.pass.demandGenericInterfaceMethod(resolvedI, ic.key, resolvedArgs, model);
+            this.pass.demandGenericInterfaceMethod(resolvedI, ic.key, resolvedArgs, model,
+                ic.chosenOverload);
           }
         }
       }
@@ -4278,7 +4286,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         }
         let recvBase = baseType(getNonNullableType(resolvedRecv));
         if (recvBase is ClassType && ic.typeArgs != null && ic.typeArgs.length > 0) {
-          this.#registerGenericClassMethod(recvBase, ic.key, false, ic.typeArgs, model, resolveType);
+          this.#registerGenericClassMethod(recvBase, ic.key, ic.key, false, ic.typeArgs, model, resolveType);
         }
       }
     }
@@ -4401,7 +4409,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
             resolvedArgs.push(resolveType(a));
           }
           if (noOpenTypeParameters(resolvedArgs)) {
-            specializer.instantiateGenericFunction(fnDep.symbolId, resolvedArgs);
+            specializer.instantiateGenericFunction(fnDep.symbolId, resolvedArgs,
+                this.pass.wasm.genericOverloadOf(fnDep.symbolId, fnDep.chosenOverload));
           }
         }
       }
@@ -4447,7 +4456,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           } else if (md.asValue && md.fnType != null) {
             this.#registerStaticMethodAsValue(resolvedBase, md.key, md.fnType as FunctionType, md.typeArgs, model, resolveType);
           } else if (md.typeArgs != null && (md.typeArgs as Array<Type>).length > 0) {
-            this.#registerGenericClassMethod(resolvedBase, md.key, true, md.typeArgs as Array<Type>, model, resolveType);
+            this.#registerGenericClassMethod(resolvedBase, md.key, md.slotName, true, md.typeArgs as Array<Type>, model, resolveType);
           }
         }
         continue;
@@ -4470,7 +4479,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       if (md.isMethod && resolvedBase is ClassType) {
         let rawArgs = md.typeArgs;
         if (rawArgs != null && rawArgs.length > 0) {
-          this.#registerGenericClassMethod(resolvedBase, md.key, false, rawArgs, model, resolveType);
+          this.#registerGenericClassMethod(resolvedBase, md.key, md.slotName, false, rawArgs, model, resolveType);
         }
         // Synthetic calls emitted by Open ZIR lowering without a source
         // MemberExpression (e.g. MapLiteral `[]=`, literal-pattern `String.==` /
@@ -4651,7 +4660,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
               let targs = resolvedCallee.typeArguments as Array<Type>;
               if (targs.length > 0 && noOpenTypeParameters(targs) &&
                   this.pass.wasm.genericFunctions.has(calleeTarget.id)) {
-                specializer.instantiateGenericFunction(calleeTarget.id, targs);
+                specializer.instantiateGenericFunction(calleeTarget.id, targs,
+                    this.pass.wasm.genericOverloadOf(calleeTarget.id, resolvedCallee));
                 this.#noteSpecializedCall(callNode, model, calleeTarget.id, targs);
               }
             }
@@ -4677,9 +4687,17 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     }
   }
 
+  /**
+   * Registers the specialization of a generic method that a body's
+   * summary names: the method `propName` of `resolvedObj`, with the type
+   * arguments `rawArgs`. `slotName` is the slot name lowering wrote at
+   * the call, which has the signature key of the selected overload when
+   * the method is overloaded.
+   */
   #registerGenericClassMethod(
     resolvedObj: ClassType,
     propName: String,
+    slotName: String,
     isStatic: boolean,
     rawArgs: Array<Type>,
     model: SemanticModel,
@@ -4698,8 +4716,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     }
     let miType = mi.type;
     if (!(miType is FunctionType)) { return; }
-    let {typeParameters} = miType;
-    if (typeParameters == null || typeParameters.length == 0) {
+    if (!hasGenericSignature(miType)) {
       return;
     }
     let typeArgs = new Array<Type>();
@@ -4711,10 +4728,10 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     if (!mi.isStatic && !targetClass.isExtension && !isPrivate &&
         !containsErasedType(targetClass) &&
         !typeArgs.some((typeArg) => containsErasedType(typeArg))) {
-      this.pass.demandGenericClassMethod(targetClass, propName, typeArgs, model);
+      this.pass.demandGenericClassMethod(targetClass, propName, slotName, typeArgs, model);
       if (this.pass.currentReachable) {
         this.pass.notePendingStaticTargets(
-            targetClass, getSpecializedName(propName, typeArgs));
+            targetClass, getSpecializedName(slotName, typeArgs));
       }
     }
     let unspecId = (targetClass.genericSource ?? targetClass).symbolId;
@@ -4722,8 +4739,11 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     let targetModel = this.pass.getClassModel(targetClass);
     for (let md in this.pass.cha.findImplementingMethods(targetClass, propName)) {
       if (md.isStatic != isStatic) { continue; }
+      let mdModel = this.pass.getNodeModel(md as Node, targetModel);
+      // Of an overloaded method, only the overload the call selected.
+      if (overloadSlotName(mdModel, targetClass, propName, md) != slotName) { continue; }
       let fn = this.pass.specializer.instantiateGenericMethod(targetClass, cd, propName, md as Node,
-          typeArgs, this.pass.getNodeModel(md as Node, targetModel));
+          typeArgs, mdModel);
       this.pass.markFunctionReached(fn);
       this.pass.queueReferrer(new Referrer(false, noSymbolId, (md as Node).id as i32,
           this.pass.getNodeModel(md as Node, targetModel), targetClass,
@@ -4752,15 +4772,16 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
     }
     let isSpecialized = resolvedArgs.length > 0 && noOpenTypeParameters(resolvedArgs);
+    let overload = this.pass.wasm.genericOverloadOf(targetSymId, nodeType);
     if (isSpecialized && this.pass.wasm.genericFunctions.has(targetSymId)) {
-      this.pass.specializer.instantiateGenericFunction(targetSymId, resolvedArgs);
+      this.pass.specializer.instantiateGenericFunction(targetSymId, resolvedArgs, overload);
     }
 
     var targetWasmFunc: WasmFunction | null = null;
     var keyName = '';
     if (isSpecialized) {
-      let specKey = getSpecializedFunctionKey(targetSymId, resolvedArgs);
-      keyName = getSpecializedFunctionKeyName(targetSymId, resolvedArgs);
+      let specKey = getSpecializedFunctionKey(targetSymId, resolvedArgs, overload);
+      keyName = getSpecializedFunctionKeyName(targetSymId, resolvedArgs, overload);
       if (let (true, f) = this.pass.wasm.specializedFunctions.get(specKey)) {
         targetWasmFunc = f;
       }
@@ -4806,15 +4827,15 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           erasedArgs.push(eraseType(arg));
         }
         let erasedFt = eraseType(nodeType) as FunctionType;
-        let erasedSpecKey = getSpecializedFunctionKey(targetSymId, erasedArgs);
+        let erasedSpecKey = getSpecializedFunctionKey(targetSymId, erasedArgs, overload);
         var erasedTargetWasmFunc: WasmFunction | null = null;
         if (let (true, f) = this.pass.wasm.specializedFunctions.get(erasedSpecKey)) {
           erasedTargetWasmFunc = f;
         } else if (this.pass.wasm.genericFunctions.has(targetSymId)) {
-          erasedTargetWasmFunc = this.pass.specializer.instantiateGenericFunction(targetSymId, erasedArgs);
+          erasedTargetWasmFunc = this.pass.specializer.instantiateGenericFunction(targetSymId, erasedArgs, overload);
         }
         if (erasedTargetWasmFunc != null) {
-          this.registerWrapper(getSpecializedFunctionKeyName(targetSymId, erasedArgs), erasedFt, erasedTargetWasmFunc, model);
+          this.registerWrapper(getSpecializedFunctionKeyName(targetSymId, erasedArgs, overload), erasedFt, erasedTargetWasmFunc, model);
         }
       }
     }
@@ -5666,6 +5687,9 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
             var isStaticMethod = false;
             var isGenericMethod = false;
             var methodTypeArgs: Array<Type> | null = null;
+            // The slot the use selects: of an overloaded method, the
+            // selected overload's.
+            var slotName = propName;
             var currClassWalk: ClassType | null = resolvedObj;
             while (currClassWalk != null && !isMethod) {
               let cc = currClassWalk;
@@ -5677,11 +5701,19 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
                   isStaticMethod = mi.isStatic;
                   if (mi.type is FunctionType) {
                     let ft = mi.type as FunctionType;
-                    let {typeParameters} = ft;
+                    let nodeTypeRaw = model.getNodeType(n);
+                    // Generic when the signature the use selected is: an
+                    // overloaded method can have signatures of both kinds.
+                    let selected = if (nodeTypeRaw is FunctionType) {
+                      nodeTypeRaw.genericSource ?? (if (ft.overloads == null) ft else nodeTypeRaw)
+                    } else {
+                      ft
+                    };
+                    let {typeParameters} = selected;
                     if (typeParameters != null && typeParameters.length > 0) {
                       isGenericMethod = true;
-                      let nodeTypeRaw = model.getNodeType(n);
                       if (nodeTypeRaw is FunctionType) {
+                        slotName = slotNameOfUse(propName, ft, nodeTypeRaw);
                         let {typeArguments} = nodeTypeRaw;
                         if (typeArguments != null) {
                           // Through the walk's resolver: on a
@@ -5715,10 +5747,10 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
               if (!isStaticMethod && !resolvedObj.isExtension && !isPrivate &&
                   !containsErasedType(resolvedObj) &&
                   !methodTypeArgs.some((typeArg) => containsErasedType(typeArg))) {
-                this.pass.demandGenericClassMethod(resolvedObj, propName, methodTypeArgs, model);
+                this.pass.demandGenericClassMethod(resolvedObj, propName, slotName, methodTypeArgs, model);
                 if (this.pass.currentReachable) {
                   this.pass.notePendingStaticTargets(
-                      resolvedObj, getSpecializedName(propName, methodTypeArgs));
+                      resolvedObj, getSpecializedName(slotName, methodTypeArgs));
                 }
               }
             }
@@ -5743,13 +5775,19 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
                   if (!(erased is ClassType)) { continue; }
                   targetClass = erased;
                 }
+                let mdModel = this.pass.getNodeModel(md as Node, targetModel);
+                // Of an overloaded method, only the overload the use
+                // selected.
+                if (overloadSlotName(mdModel, targetClass, propName, md) != slotName) {
+                  continue;
+                }
                 let unspecCdId = (targetClass.genericSource ?? targetClass).symbolId;
                 let cd = if (let (true, decl) = this.pass.classDecls.get(unspecCdId)) decl else null;
                 // Reach it, not merely register it — layout() rebuilds
                 // classMethodMap from the pruned function list. See
                 // registerGenericMethodUse.
                 this.pass.markFunctionReached(
-                  specializer.instantiateGenericMethod(targetClass, cd, propName, md as Node, methodTypeArgs, this.pass.getNodeModel(md as Node, targetModel)));
+                  specializer.instantiateGenericMethod(targetClass, cd, propName, md as Node, methodTypeArgs, mdModel));
                 this.pass.queueReferrer(new Referrer(false, noSymbolId, (md as Node).id as i32,
                     this.pass.getNodeModel(md as Node, targetModel), targetClass,
                     this.pass.currentReachable, methodTypeArgs));
@@ -5811,10 +5849,12 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
               targetSymId = resolveImportedSymbolId(this.pass.program, model, declaration, null);
             }
             let resolvedArgs = new Array<Type>();
+            var calleeType: FunctionType | null = null;
             let rawNodeType = model.getNodeType(n);
             if (rawNodeType != null) {
               let nodeType = resolveType(rawNodeType);
               if (nodeType is FunctionType) {
+                calleeType = nodeType;
                 let {typeArguments} = nodeType;
                 if (typeArguments != null) {
                   for (let arg in typeArguments) {
@@ -5825,7 +5865,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
             }
             let isSpecialized = resolvedArgs.length > 0 && noOpenTypeParameters(resolvedArgs);
             if (isSpecialized && targetSymId != noSymbolId && this.pass.wasm.genericFunctions.has(targetSymId)) {
-              this.pass.specializer.instantiateGenericFunction(targetSymId, resolvedArgs);
+              this.pass.specializer.instantiateGenericFunction(targetSymId, resolvedArgs,
+                  this.pass.wasm.genericOverloadOf(targetSymId, calleeType));
               this.#noteSpecializedCall(parentNode as CallExpression, model, targetSymId, resolvedArgs);
             } else if (targetSymId != noSymbolId) {
               let resolvedOv = model.getResolvedOverload(parentNode as CallExpression);
@@ -5888,15 +5929,16 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
     }
     let isSpecialized = resolvedArgs.length > 0 && noOpenTypeParameters(resolvedArgs);
+    let overload = this.pass.wasm.genericOverloadOf(targetSymId, nodeType);
     if (isSpecialized && targetSymId != noSymbolId && this.pass.wasm.genericFunctions.has(targetSymId)) {
-      this.pass.specializer.instantiateGenericFunction(targetSymId, resolvedArgs);
+      this.pass.specializer.instantiateGenericFunction(targetSymId, resolvedArgs, overload);
     }
-    
+
     var targetWasmFunc: WasmFunction | null = null;
     var keyName = "";
     if (isSpecialized) {
-      let specKey = getSpecializedFunctionKey(targetSymId, resolvedArgs);
-      keyName = getSpecializedFunctionKeyName(targetSymId, resolvedArgs);
+      let specKey = getSpecializedFunctionKey(targetSymId, resolvedArgs, overload);
+      keyName = getSpecializedFunctionKeyName(targetSymId, resolvedArgs, overload);
       if (let (true, f) = this.pass.wasm.specializedFunctions.get(specKey)) {
         targetWasmFunc = f;
       }
@@ -5947,17 +5989,17 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           erasedArgs.push(eraseType(arg));
         }
         let erasedFt = eraseType(nodeType) as FunctionType;
-        let erasedSpecKey = getSpecializedFunctionKey(targetSymId, erasedArgs);
-        
+        let erasedSpecKey = getSpecializedFunctionKey(targetSymId, erasedArgs, overload);
+
         var erasedTargetWasmFunc: WasmFunction | null = null;
         if (let (true, f) = this.pass.wasm.specializedFunctions.get(erasedSpecKey)) {
           erasedTargetWasmFunc = f;
         } else if (targetSymId != noSymbolId && this.pass.wasm.genericFunctions.has(targetSymId)) {
-          erasedTargetWasmFunc = this.pass.specializer.instantiateGenericFunction(targetSymId, erasedArgs);
+          erasedTargetWasmFunc = this.pass.specializer.instantiateGenericFunction(targetSymId, erasedArgs, overload);
         }
-        
+
         if (erasedTargetWasmFunc != null) {
-          this.registerWrapper(getSpecializedFunctionKeyName(targetSymId, erasedArgs), erasedFt, erasedTargetWasmFunc, model);
+          this.registerWrapper(getSpecializedFunctionKeyName(targetSymId, erasedArgs, overload), erasedFt, erasedTargetWasmFunc, model);
         }
       }
     }
@@ -6173,15 +6215,16 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
     }
     let isSpecialized = resolvedArgs.length > 0 && noOpenTypeParameters(resolvedArgs);
+    let overload = this.pass.wasm.genericOverloadOf(targetSymId, ft);
     if (isSpecialized && targetSymId != noSymbolId && this.pass.wasm.genericFunctions.has(targetSymId)) {
-      this.pass.specializer.instantiateGenericFunction(targetSymId, resolvedArgs);
+      this.pass.specializer.instantiateGenericFunction(targetSymId, resolvedArgs, overload);
     }
-    
+
     var targetWasmFunc: WasmFunction | null = null;
     var keyName = "";
     if (isSpecialized) {
-      let specKey = getSpecializedFunctionKey(targetSymId, resolvedArgs);
-      keyName = getSpecializedFunctionKeyName(targetSymId, resolvedArgs);
+      let specKey = getSpecializedFunctionKey(targetSymId, resolvedArgs, overload);
+      keyName = getSpecializedFunctionKeyName(targetSymId, resolvedArgs, overload);
       if (let (true, f) = this.pass.wasm.specializedFunctions.get(specKey)) {
         targetWasmFunc = f;
       }
@@ -6229,17 +6272,17 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           erasedArgs.push(eraseType(arg));
         }
         let erasedFt = eraseType(ft) as FunctionType;
-        let erasedSpecKey = getSpecializedFunctionKey(targetSymId, erasedArgs);
+        let erasedSpecKey = getSpecializedFunctionKey(targetSymId, erasedArgs, overload);
         
         var erasedTargetWasmFunc: WasmFunction | null = null;
         if (let (true, f) = this.pass.wasm.specializedFunctions.get(erasedSpecKey)) {
           erasedTargetWasmFunc = f;
         } else if (targetSymId != noSymbolId && this.pass.wasm.genericFunctions.has(targetSymId)) {
-          erasedTargetWasmFunc = this.pass.specializer.instantiateGenericFunction(targetSymId, erasedArgs);
+          erasedTargetWasmFunc = this.pass.specializer.instantiateGenericFunction(targetSymId, erasedArgs, overload);
         }
         
         if (erasedTargetWasmFunc != null) {
-          this.registerWrapper(getSpecializedFunctionKeyName(targetSymId, erasedArgs), erasedFt, erasedTargetWasmFunc, model);
+          this.registerWrapper(getSpecializedFunctionKeyName(targetSymId, erasedArgs, overload), erasedFt, erasedTargetWasmFunc, model);
         }
       }
     }
@@ -6529,7 +6572,9 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     if (isGeneric) {
       if (pattern is IdentifierPattern) {
         let sym = moduleModel.resolveDeclaration(pattern);
-        if (sym != null) {
+        // The first generic declaration of a function with overloads
+        // stays (`WasmModule.genericFunctions`).
+        if (sym != null && !this.pass.wasm.genericFunctions.has(sym.id)) {
           this.pass.wasm.genericFunctions[sym.id] = funcExpr;
           this.pass.wasm.genericFunctionModels[sym.id] = moduleModel;
         }
@@ -7018,6 +7063,42 @@ function noOpenTypeParameters(args: Array<Type>): boolean {
     if (a is TypeParameterType) { return false; }
   }
   return true;
+}
+
+/**
+ * Whether a method has a generic signature: its own, or with an
+ * overloaded method one of its overloads'.
+ */
+function hasGenericSignature(member: FunctionType): boolean {
+  let {typeParameters} = member;
+  if (typeParameters != null && typeParameters.length > 0) {
+    return true;
+  }
+  let overloads = member.overloads;
+  if (overloads != null) {
+    for (let overload in overloads) {
+      let overloadParameters = overload.typeParameters;
+      if (overloadParameters != null && overloadParameters.length > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * The slot name that a use of the method `name` selects: `name`, and for
+ * an overloaded method the signature key of the selected overload after
+ * it, as lowering writes it at the call and `overloadSlotName` for the
+ * declaration. `use` is the type the checker gave the use. For a generic
+ * signature that is an instantiation, whose `genericSource` is the
+ * signature as declared.
+ */
+function slotNameOfUse(name: String, member: FunctionType, use: FunctionType): String {
+  if (member.overloads == null) {
+    return name;
+  }
+  return name + getSignatureKey(use.genericSource ?? use);
 }
 
 function eraseType(t: Type): Type {
