@@ -574,6 +574,23 @@ export final class ReadOnlyObligation(
   subject: String
 )
 
+/**
+ * A function written as the argument for a `SendableFunction<F>`
+ * parameter of `zena:worker` (checker/sendable-function.zena).
+ */
+export final class SendableFunctionSite(
+  /** The function's type, `F`. */
+  functionType: FunctionType,
+  /**
+   * The type the captured values cross as: the type of the one captured
+   * variable, a tuple of the types of several in the order of the
+   * closure's captures, or null when nothing is captured.
+   */
+  environment: Type | null,
+  /** The `SendableFunction<F>` the function is converted to. */
+  converted: Type
+)
+
 export final class SemanticModel {
   var typeIdGenerator: IdGenerator<TypeId> | null = null;
 
@@ -1023,6 +1040,32 @@ export final class SemanticModel {
 
   hasFunctionIdReferences(): boolean {
     return this.#functionIdReferences != null;
+  }
+
+  /**
+   * Each function written as the argument for a `SendableFunction<F>`
+   * parameter: a closure or the name of a top-level function
+   * (checker/sendable-function.zena). Reachability registers the
+   * function that builds it again in another instance, and lowering
+   * puts a call of the standard library's `$sendableClosure` or
+   * `$sendableFunction` where the function is written.
+   */
+  var #sendableFunctions: NodeMap<SendableFunctionSite> | null = null;
+
+  setSendableFunction(node: Node, site: SendableFunctionSite): void {
+    var sites = this.#sendableFunctions;
+    if (sites == null) {
+      sites = new NodeMap<SendableFunctionSite>();
+      this.#sendableFunctions = sites;
+    }
+    sites[node] = site;
+  }
+
+  /** The site recorded by `setSendableFunction`, or null. */
+  getSendableFunction(node: Node): SendableFunctionSite | null {
+    let sites = this.#sendableFunctions;
+    if (sites == null) { return null; }
+    return sites.get(node) ?? null;
   }
 
   getFunctionIdReferenceDirect(node: Node): FunctionType | null {

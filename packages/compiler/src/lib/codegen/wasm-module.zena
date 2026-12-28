@@ -976,6 +976,18 @@ export final class WasmFunction implements Hashable {
   var isClosureWrapper: boolean = false;
   var closureWrapperTarget: WasmFunction | null = null;
   /**
+   * On the function of a closure with captures that is handed to
+   * another instance (`SemanticModel.getSendableFunction`): its maker,
+   * a function with a number that makes the closure from its captured
+   * values. The maker has the closure's function in
+   * `sendableMakerFor`, and takes the values as one value: the one
+   * captured variable's, or a tuple of several in the order of the
+   * closure's context struct. Registered by reachability
+   * (`noteSendableClosure`), lowered by `synthesizeSendableMaker`.
+   */
+  var sendableMaker: WasmFunction | null = null;
+  var sendableMakerFor: WasmFunction | null = null;
+  /**
    * A field decorator's `context.get`/`context.set` function: the
    * closure-ABI wrapper around the decorated field's accessor on one
    * application (docs/design/decorators.md). Synthesized by RTA,
@@ -2557,6 +2569,14 @@ export final class WasmModule {
    */
   messageOpenClasses = new Map<String, GrowableArray<ClassType>>();
   messageOpenClassPairs = new HashSet<String>();
+  /**
+   * The specializations of the standard library's `$sendableClosure`
+   * and `$sendableFunction`, which make the `SendableFunction<F>` of a
+   * function handed to another instance, by `sendableConverterKey`.
+   * Reachability adds one for each such function it reaches, and
+   * lowering calls it where the function is written.
+   */
+  sendableConverters = new Map<String, WasmFunction>();
 
   // -1 until asked, then 0 or 1.
   var #holdsMessageNumbers = -1;

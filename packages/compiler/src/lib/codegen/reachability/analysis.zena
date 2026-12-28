@@ -5695,6 +5695,24 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
 
         this.wasm.addFunction(wasmFunc);
         this.markFunctionReached(wasmFunc);
+
+        // A closure handed to another instance.
+        let sendableSite = model.getSendableFunction(funcExpr);
+        if (sendableSite != null) {
+          // The type it crosses as, which can differ from the closure's
+          // own in a return type that is held the same way.
+          let inClass = (type: Type) => if (classType != null) {
+            substituteTypeParamsInClassContext(this.wasm, classType, type)
+          } else {
+            type
+          };
+          let crossesAs = inClass(sendableSite.functionType);
+          let captured = sendableSite.environment;
+          if (crossesAs is FunctionType) {
+            this.visitor.noteSendableClosure(wasmFunc, crossesAs,
+                if (captured != null) inClass(captured) else null, model);
+          }
+        }
       }
       if (!closureKey.specializesFunction()) {
         // The by-node fallback stays the per-node template; a

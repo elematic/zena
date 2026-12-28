@@ -1,0 +1,55 @@
+// @mode: run
+// @result: 42
+
+// A function written as the argument for a `SendableFunction<F>`
+// parameter is written to a message and built again from it, as
+// another instance of the program would build it: a closure with the
+// values it captured, a closure that captured nothing, and a top-level
+// function by its name.
+
+import {MessageReader, MessageWriter, SendableFunction, readSendableFunction} from 'zena:worker';
+
+function rebuilt<F>(sent: SendableFunction<F>): F {
+  using writer = new MessageWriter();
+  sent.writeTo(writer);
+  using reader = new MessageReader();
+  reader.load(writer.toBytes());
+  return readSendableFunction<F>(reader);
+}
+
+function scaled(value: i32, factor: i32): i32 {
+  return value * factor;
+}
+
+function five(): i32 {
+  return 5;
+}
+
+/** A closure in a method, which captures a parameter and a local. */
+class Shelf {
+  width: i32;
+
+  new(this.width);
+
+  rowsFor(count: i32): () => i32 {
+    let width = this.width;
+    return rebuilt<() => i32>(() => count * width);
+  }
+}
+
+export function main(): i32 {
+  let numbers = [3, 4, 25, 2];
+  let value = numbers[0];
+  let factor = numbers[1];
+  let offset = numbers[2];
+  let both = rebuilt<() => i32>(() => scaled(value, factor));
+  let one = rebuilt<(number: i32) => i32>((number) => number + offset);
+  let none = rebuilt<() => i32>(() => 1);
+  let named = rebuilt<() => i32>(five);
+  let rows = new Shelf(numbers[3]).rowsFor(numbers[3]);
+  if (both() != 12 || one(0) != 25 || none() != 1 || named() != 5 || rows() != 4) {
+    return 0;
+  }
+  // 12 + 25 + 1 + 5 - 1
+  return both() + one(0) + none() + named() - 1;
+}

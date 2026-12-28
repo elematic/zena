@@ -1,0 +1,144 @@
+// Functions written as the argument for a `SendableFunction<F>`
+// parameter: each is written to a message and built again from it, as
+// another instance of the program would build it. Here both ends are
+// one instance. `pool_test.zena` sends such functions to workers.
+import { suite, test } from 'zena:test';
+import { equal } from 'zena:assert';
+import {
+  MessageReader, MessageWriter, Sendable, SendableFunction, byteChannel, readSendableFunction
+} from 'zena:worker';
+
+type Count = () => i32;
+type Scale = (value: i32) => i32;
+type Describe = () => String;
+
+function countOver(text: String, limit: i32) {
+  return if (text.utf8.length > limit) 1 else 0;
+}
+
+function seven() {
+  return 7;
+}
+
+function double(value: i32) {
+  return value * 2;
+}
+
+final class Limits implements Sendable {
+  low: i32;
+  high: i32;
+  new(this.low, this.high);
+}
+
+/** Writes `sent`, sends the message through a channel, and reads the function back. */
+async function crossing<F>(sent: SendableFunction<F>): Future<F> {
+  let (sender, receiver) = byteChannel(1);
+  using writer = new MessageWriter();
+  sent.writeTo(writer);
+  await sender.sendMessage(writer);
+  using reader = new MessageReader();
+  await receiver.receiveMessage(reader);
+  let result = readSendableFunction<F>(reader);
+  equal(reader.remaining, 0);
+  return result;
+}
+
+/** Gives back the function it is handed, which the call converted. */
+function held(work: SendableFunction<Count>) {
+  return work;
+}
+
+/** Passes on a function that the caller's call converted. */
+async function relayed(work: SendableFunction<Count>): Future<Count> {
+  return await crossing<Count>(work);
+}
+
+/** A closure written in a method, which uses the method's parameters. */
+final class Counter {
+  limit: i32;
+  new(this.limit);
+
+  async over(text: String): Future<i32> {
+    let limit = this.limit;
+    let count = await crossing<Count>(() => countOver(text, limit));
+    return count();
+  }
+}
+
+export let tests = suite('sendable functions', () => {
+  test('a closure crosses with the two values it captured', async () => {
+    let texts = ['short', 'a longer text'];
+    let limits = [6, 6];
+    let results = new GrowableArray<i32>();
+    for (let i in 0..texts.length) {
+      let text = texts[i];
+      let limit = limits[i];
+      let count = await crossing<Count>(() => countOver(text, limit));
+      results.push(count());
+    }
+    equal(results[0], 0);
+    equal(results[1], 1);
+  });
+
+  test('a closure crosses with the one value it captured', async () => {
+    let factors = [3, 5];
+    var total = 0;
+    for (let factor in factors) {
+      let scale = await crossing<Scale>((value) => value * factor);
+      total += scale(10);
+    }
+    equal(total, 80);
+  });
+
+  test('captured values of one type keep their places', async () => {
+    let numbers = [3, 1];
+    let factor = numbers[0];
+    let offset = numbers[1];
+    let scale = await crossing<Scale>((value) => value * factor + offset);
+    equal(scale(10), 31);
+  });
+
+  test('a closure that captured nothing crosses without values', async () => {
+    let count = await crossing<Count>(() => seven() + 1);
+    equal(count(), 8);
+  });
+
+  test('the name of a top-level function crosses', async () => {
+    let count = await crossing<Count>(seven);
+    equal(count(), 7);
+    let scale = await crossing<Scale>(double);
+    equal(scale(21), 42);
+  });
+
+  test('a captured instance and a captured record cross as copies', async () => {
+    let bounds = [2, 9];
+    let limits = new Limits(bounds[0], bounds[1]);
+    let named = {name: 'range', width: bounds[1] - bounds[0]};
+    let describe = await crossing<Describe>(
+        () => `${named.name}: ${limits.low}..${limits.high} (${named.width})`);
+    equal(describe(), 'range: 2..9 (7)');
+  });
+
+  test('captured values are copied when the function is written', async () => {
+    let list = new GrowableArray<i32>();
+    list.push(1);
+    let sent = held(() => list.length);
+    list.push(2);
+    let count = await crossing<Count>(sent);
+    list.push(3);
+    equal(count(), 2);
+  });
+
+  test('a function that was converted is passed on as it is', async () => {
+    let words = ['one', 'three'];
+    let word = words[1];
+    let count = await relayed(() => word.utf8.length);
+    equal(count(), 5);
+  });
+
+  test('a closure in a method crosses', async () => {
+    let counter = new Counter(6);
+    equal(await counter.over('short'), 0);
+    equal(await counter.over('a longer text'), 1);
+  });
+});

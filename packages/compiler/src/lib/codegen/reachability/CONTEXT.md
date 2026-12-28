@@ -416,6 +416,40 @@ takes that one's `WasmFunction` (`#declaredImport`). Declarations that
 differ in any of those stay two imports; `buildComponentShape` reports
 them on the component targets.
 
+## A Function That Crosses Is Numbered Where It Is Written
+
+A closure or a function's name written as the argument for a
+`SendableFunction<F>` parameter of `zena:worker` is a site the checker
+recorded (`SemanticModel.getSendableFunction`), and lowering puts an
+`OpenRefSendableFunction` there (docs/design/concurrency.md, "How a
+closure crosses"). Three things have to exist for it, and nothing in
+the source names them:
+
+- **The standard library function the site calls**: `$sendableClosure<E, F>`
+  for a closure that captured values of type `E`, `$sendableFunction<F>`
+  otherwise. `noteSendableConverter` specializes it and stores it in
+  `WasmModule.sendableConverters` under `sendableConverterKey`, which
+  `ir/open-specialize.zena` looks it up by. It is called from the
+  body's Open ZIR summary (`summary.sendableFunctions`), and for a name
+  from `discoverIdentifierReferenceAsValue`.
+- **A number for the function.** A name is numbered as a function id
+  is. A closure is numbered where `analysis.zena` registers its
+  function ("3. Record reached closures"), which calls
+  `noteSendableClosure`: a closure that captured nothing is numbered
+  itself, with the type `F`.
+- **The maker of a closure that captured values**: a `WasmFunction`
+  with no AST node (`sendableMakerFor` is the closure), which takes the
+  captured values and gives the closure. `noteSendableClosure` makes it
+  and numbers it with the type `(captured: E) => F`.
+  `FunctionLowerer.lowerSendableMaker` in `ir/lowering.zena` writes its
+  body.
+
+A closure is compiled as an `F`, which can differ from the closure's
+own type in the result (`sendableFunctionAccepts` in the checker).
+`noteSendableClosure` throws when the closure's function does not have
+the signature that a value of type `F` is called with, since the
+other instance calls what it rebuilds as an `F`.
+
 ## A Message's Encoders Are Reached From Calls
 
 `encode<T>` and `decode<T>` of `zena:worker` are intrinsics, and

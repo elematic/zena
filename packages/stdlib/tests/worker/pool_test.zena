@@ -1,9 +1,9 @@
-// Worker pools of zena:worker: calls of top-level functions that run
-// in the workers of a `WorkerPool`.
+// Worker pools of zena:worker: closures and top-level functions that
+// run in the workers of a `WorkerPool`.
 import { suite, test } from 'zena:test';
 import { equal, isTrue } from 'zena:assert';
 import { Completer, TaskGroup } from 'zena:async';
-import { Own } from 'zena:core';
+import { Own, growable } from 'zena:core';
 import { milliseconds, sleep } from 'zena:time';
 import {
   Sendable,
@@ -58,9 +58,16 @@ function elementAt(index: i32) {
 /** How many calls this instance has answered, counting this one. */
 var answered = 0;
 
-function countCall(ignored: i32) {
+function countCall() {
   answered += 1;
   return answered;
+}
+
+/** What a worker reads from a variable of its own instance. */
+var greeting = 'hello';
+
+function greet(name: String) {
+  return `${greeting}, ${name}`;
 }
 
 /** An `async` function: it waits before it answers. */
@@ -88,26 +95,60 @@ export let tests = suite('worker pool', () => {
     isTrue(parallelism() >= 1);
   });
 
-  test('run calls a function in a worker and gives its result', async () => {
+  test('run runs a closure in a worker and gives its result', async () => {
     using pool = WorkerPool.create(2);
     equal(pool.size, 2);
-    equal(await pool.run(double, 21), 42);
-    equal(await pool.run(lengthOf, 'worker'), 6);
+    let numbers = [21, 4];
+    let number = numbers[0];
+    equal(await pool.run(() => double(number)), 42);
+    let text = 'worker';
+    equal(await pool.run(() => lengthOf(text)), 6);
+    // Two captured values, and a closure that captured nothing.
+    let other = numbers[1];
+    equal(await pool.run(() => double(number) + other), 46);
+    equal(await pool.run(() => double(8)), 16);
   });
 
-  test('an argument and a result can be objects', async () => {
+  test('run runs a top-level function that takes no arguments', async () => {
+    using pool = WorkerPool.create(1);
+    equal(await pool.run(countCall), 1);
+  });
+
+  test('a captured value and a result can be objects', async () => {
     using pool = WorkerPool.create(2);
-    equal(await pool.run(sumOf, new Range(1, 100)), 5050 as i64);
-    let wider = await pool.run(widen, new Range(3, 5));
+    let range = new Range(1, 100);
+    equal(await pool.run(() => sumOf(range)), 5050 as i64);
+    let narrow = new Range(3, 5);
+    let wider = await pool.run(() => widen(narrow));
     equal(wider.first, 2);
     equal(wider.last, 6);
+    // A record and an array.
+    let point = {x: 3, y: 4};
+    let names = growable(['a', 'bc', 'def']);
+    equal(await pool.run(() => point.x * point.y + names.length), 15);
+  });
+
+  test('a worker gets a copy of what a closure captured', async () => {
+    using pool = WorkerPool.create(1);
+    let range = new Range(1, 3);
+    // The worker's `widen` gives a new object, and this instance's
+    // range is as it was.
+    let wider = await pool.run(() => widen(range));
+    equal(wider.first, 0);
+    equal(range.first, 1);
+    // The closure reads `greeting` in the worker, where nothing changed it.
+    greeting = 'goodbye';
+    let name = 'worker';
+    equal(await pool.run(() => greet(name)), 'hello, worker');
+    equal(greet(name), 'goodbye, worker');
+    greeting = 'hello';
   });
 
   test('more calls than workers wait for a worker', async () => {
     using pool = WorkerPool.create(2);
     let results = new GrowableArray<Future<i32>>();
     for (let number in 0..20) {
-      results.push(pool.run(double, number));
+      results.push(pool.run(() => double(number)));
     }
     for (let number in 0..20) {
       equal(await results[number], number * 2);
@@ -127,20 +168,36 @@ export let tests = suite('worker pool', () => {
     }
   });
 
+  test('map calls a closure with each item', async () => {
+    using pool = WorkerPool.create(3);
+    let factors = [3, 100];
+    let factor = factors[0];
+    let offset = factors[1];
+    let scaled = await pool.map([1, 2, 3, 4], (number) => number * factor + offset);
+    equal(scaled.length, 4);
+    for (let index in 0..4) {
+      equal(scaled[index], (index + 1) * 3 + 100);
+    }
+    let lengths = await pool.map(['a', 'bc', 'def'], (text) => lengthOf(text));
+    equal(lengths[2], 3);
+  });
+
   test('a pool of one worker answers every call in that worker', async () => {
     using pool = WorkerPool.create(1);
-    equal(await pool.run(countCall, 0), 1);
-    equal(await pool.run(countCall, 0), 2);
-    equal(await pool.run(countCall, 0), 3);
+    equal(await pool.run(countCall), 1);
+    equal(await pool.run(countCall), 2);
+    equal(await pool.run(() => countCall()), 3);
     // The worker has its own copy of the variable.
     equal(answered, 0);
   });
 
   test('an error the function throws fails the call with a copy of it', async () => {
     using pool = WorkerPool.create(1);
+    let numbers = [1, 10];
+    let small = numbers[0];
     var caught: Error | null = null;
     try {
-      await pool.run(halve, 1);
+      await pool.run(() => halve(small));
     } catch (e) {
       caught = e;
     }
@@ -151,15 +208,18 @@ export let tests = suite('worker pool', () => {
       isTrue(false, 'the call did not fail with a TooSmall');
     }
     // The worker goes on.
-    equal(await pool.run(halve, 10), 5);
+    let large = numbers[1];
+    equal(await pool.run(() => halve(large)), 5);
   });
 
   test('a call whose worker traps fails, and the pool replaces the worker', async () => {
     using pool = WorkerPool.create(1);
-    equal(await pool.run(countCall, 0), 1);
+    equal(await pool.run(countCall), 1);
+    let indexes = [-1];
+    let index = indexes[0];
     var caught: Error | null = null;
     try {
-      await pool.run(elementAt, -1);
+      await pool.run(() => elementAt(index));
     } catch (e) {
       caught = e;
     }
@@ -169,15 +229,24 @@ export let tests = suite('worker pool', () => {
       isTrue(false, 'the call did not fail with a WorkerError');
     }
     // A new worker, with a new copy of the variable.
-    equal(await pool.run(countCall, 0), 1);
+    equal(await pool.run(countCall), 1);
   });
 
   test('run awaits the result of an async function', async () => {
     using pool = WorkerPool.create(2);
-    equal(await pool.run(doubleLater, 21), 42);
+    let numbers = [21, 5, 6];
+    let first = numbers[0];
+    equal(await pool.run(() => doubleLater(first)), 42);
     // The same workers take calls of both kinds.
-    equal(await pool.run(double, 5), 10);
-    equal(await pool.run(doubleLater, 6), 12);
+    let second = numbers[1];
+    equal(await pool.run(() => double(second)), 10);
+    // An `async` closure.
+    let third = numbers[2];
+    let later = pool.run(async () => {
+      await sleep(milliseconds(1));
+      return third * 2;
+    });
+    equal(await later, 12);
   });
 
   test('map maps an async function over the items', async () => {
@@ -191,19 +260,22 @@ export let tests = suite('worker pool', () => {
 
   test('an error an async function throws after it waited fails the call', async () => {
     using pool = WorkerPool.create(1);
+    let numbers = [1, 10];
+    let small = numbers[0];
     var caught: Error | null = null;
     try {
-      await pool.run(halveLater, 1);
+      await pool.run(() => halveLater(small));
     } catch (e) {
       caught = e;
     }
     isTrue(caught is TooSmall, 'the call did not fail with a TooSmall');
-    equal(await pool.run(halveLater, 10), 5);
+    let large = numbers[1];
+    equal(await pool.run(() => halveLater(large)), 5);
   });
 
   test('a pool with killAfter answers calls', async () => {
     using pool = WorkerPool.create(2, {killAfter: milliseconds(50)});
-    equal(await pool.run(double, 4), 8);
+    equal(await pool.run(() => double(4)), 8);
     let doubles = await pool.map([1, 2, 3], double);
     equal(doubles[2], 6);
   });
@@ -221,9 +293,9 @@ export let tests = suite('worker pool', () => {
       handed.complete(WorkerPool.create(1));
     });
     using pool = await made;
-    equal(await pool.run(double, 1), 2);
+    equal(await pool.run(() => double(1)), 2);
     group.cancel();
-    isTrue((await messageOf(pool.run(double, 2))).contains('dropped'));
+    isTrue((await messageOf(pool.run(() => double(2)))).contains('dropped'));
   });
 });
 
@@ -234,8 +306,8 @@ export let tests = suite('worker pool', () => {
  */
 async function dropsBusyPool(): Future<(Future<i32>, Future<i32>)> {
   using pool = WorkerPool.create(1, {killAfter: milliseconds(50)});
-  let running = pool.run(spin, 0);
-  let waiting = pool.run(double, 1);
+  let running = pool.run(() => spin(0));
+  let waiting = pool.run(() => double(1));
   await sleep(milliseconds(30));
   return (running, waiting);
 }
