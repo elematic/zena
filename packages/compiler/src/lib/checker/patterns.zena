@@ -966,7 +966,7 @@ function collectPatternNameCandidates(t: Type, out: GrowableArray<String>): void
  */
 function checkRefinementPattern(
   ctx: CheckerContext,
-  ident: Identifier,
+  ident: Node,
   named: Type,
   matched: Type
 ): boolean {
@@ -1247,6 +1247,77 @@ function classPatternType(ctx: CheckerContext, cp: ClassPattern, expectedType: T
  *   catch-all binding (`case let b:`) gets the narrowed type automatically. For nested
  *   patterns (class fields, tuple elements, etc.) it is the field/element type.
  */
+function checkNamedTypePattern(
+  ctx: CheckerContext,
+  node: Node,
+  name: String,
+  loc: SourceLocation | null,
+  expectedType: Type,
+) {
+  let rawResolvedType = ctx.resolveTypeName(name);
+  let resolvedType = if (rawResolvedType != null) {
+    specializePatternTypeFromExpected(ctx, rawResolvedType, expectedType, loc)
+  } else {
+    null
+  };
+  if (resolvedType != null) {
+    ctx.setNodeType(node, resolvedType);
+  }
+  var isVariant = false;
+  if (resolvedType != null) {
+    match (resolvedType) {
+      case ClassType: { isVariant = true; }
+      case InterfaceType: {
+        isVariant = true;
+        rejectSendableTest(ctx, expectedType, resolvedType, loc);
+      }
+      // Reported already: a generic class whose type arguments the
+      // matched type leaves open.
+      case ErrorType: { isVariant = true; }
+      case _: {}
+    }
+  }
+  if (resolvedType != null && !isVariant) {
+    let tplTarget = underlyingStringPattern(resolvedType);
+    if (tplTarget != null) {
+      let foreignOpaque = findForeignOpaqueAlias(resolvedType, ctx.filePath);
+      if (foreignOpaque != null && !isAssignableTo(ctx, subtractNullFromType(expectedType), resolvedType)) {
+        ctx.error(
+          "Cannot test for opaque type '" + foreignOpaque.name + "'. Values of an opaque "
+            + "type can only be created in the file that declares it ('"
+            + foreignOpaque.declaringModule + "').",
+          DiagnosticCode.OpaqueTypeCast,
+          loc
+        );
+      } else {
+        ctx.model.setTemplateCheck(node, resolvedType);
+        let refChecks = refinementChecksFor(ctx, expectedType, resolvedType);
+        if (refChecks != null) {
+          ctx.model.setRefinementChecks(node, refChecks);
+        }
+      }
+      isVariant = true;
+    } else {
+      isVariant = checkRefinementPattern(ctx, node, resolvedType, expectedType);
+    }
+  }
+  if (!isVariant) {
+    ctx.error(
+      unresolvedPatternNameMessage(name, expectedType, resolvedType != null),
+      DiagnosticCode.InvalidPattern,
+      loc
+    );
+    // Bind it anyway so the case body reports its own errors rather than
+    // a cascade of "Variable not found" on top of the real diagnostic.
+    let info = ctx.model.resolveDeclaration(node);
+    if (info != null) {
+      ctx.declareBinding(info, expectedType);
+    } else {
+      ctx.declareTypeName(name, expectedType);
+    }
+  }
+}
+
 export function checkPattern(ctx: CheckerContext, pattern: Node, expectedType: Type): void {
   match (pattern) {
     case BindingPattern as bp: {
@@ -1254,9 +1325,13 @@ export function checkPattern(ctx: CheckerContext, pattern: Node, expectedType: T
     }
     case IdentifierPattern as pat: {
       if (pat.name != "_") {
-        // Use the same binding mechanism as variable declarations.
+        // Use the same binding mechanism as variable declarations, unless
+        // the scope pass resolved this name in a let-condition to a type
+        // (e.g. `if (let Ok = maybe)`), in which case it is a type test (#1659).
         let info = ctx.model.resolveDeclaration(pat);
-        if (info != null) {
+        if (info != null && info.isType()) {
+          checkNamedTypePattern(ctx, pat as Node, pat.name, pat.loc, expectedType);
+        } else if (info != null) {
           ctx.declareBinding(info, expectedType);
         } else {
           // Fallback: register in type scope.
@@ -1466,6 +1541,15 @@ export function checkPattern(ctx: CheckerContext, pattern: Node, expectedType: T
         if (cls != null) {
           narrowedType = cls;
         }
+      } else if (ap.pattern is IdentifierPattern) {
+        let ip = ap.pattern as IdentifierPattern;
+        let sym = ctx.model.resolveDeclaration(ip);
+        if (sym != null && sym.isType()) {
+          let cls = ctx.model.getNodeType(ip) ?? ctx.resolveTypeName(ip.name);
+          if (cls != null) {
+            narrowedType = cls;
+          }
+        }
       } else if (ap.pattern is TemplateLiteralTypeAnnotation) {
         let patType = ctx.model.getNodeType(ap.pattern);
         if (patType != null) {
@@ -1491,68 +1575,7 @@ export function checkPattern(ctx: CheckerContext, pattern: Node, expectedType: T
       // treating it as a fresh binding turns a mistyped variant name into a
       // catch-all that swallows every remaining case.
       if (ident.name != "_") {
-        let rawResolvedType = ctx.resolveTypeName(ident.name);
-        let resolvedType = if (rawResolvedType != null) {
-          specializePatternTypeFromExpected(ctx, rawResolvedType, expectedType, ident.loc)
-        } else {
-          null
-        };
-        if (resolvedType != null) {
-          ctx.setNodeType(ident, resolvedType);
-        }
-        var isVariant = false;
-        if (resolvedType != null) {
-          match (resolvedType) {
-            case ClassType: { isVariant = true; }
-            case InterfaceType: {
-              isVariant = true;
-              rejectSendableTest(ctx, expectedType, resolvedType, ident.loc);
-            }
-            // Reported already: a generic class whose type arguments the
-            // matched type leaves open.
-            case ErrorType: { isVariant = true; }
-            case _: {}
-          }
-        }
-        if (resolvedType != null && !isVariant) {
-          let tplTarget = underlyingStringPattern(resolvedType);
-          if (tplTarget != null) {
-            let foreignOpaque = findForeignOpaqueAlias(resolvedType, ctx.filePath);
-            if (foreignOpaque != null && !isAssignableTo(ctx, subtractNullFromType(expectedType), resolvedType)) {
-              ctx.error(
-                "Cannot test for opaque type '" + foreignOpaque.name + "'. Values of an opaque "
-                  + "type can only be created in the file that declares it ('"
-                  + foreignOpaque.declaringModule + "').",
-                DiagnosticCode.OpaqueTypeCast,
-                ident.loc
-              );
-            } else {
-              ctx.model.setTemplateCheck(ident, resolvedType);
-              let refChecks = refinementChecksFor(ctx, expectedType, resolvedType);
-              if (refChecks != null) {
-                ctx.model.setRefinementChecks(ident, refChecks);
-              }
-            }
-            isVariant = true;
-          } else {
-            isVariant = checkRefinementPattern(ctx, ident, resolvedType, expectedType);
-          }
-        }
-        if (!isVariant) {
-          ctx.error(
-            unresolvedPatternNameMessage(ident.name, expectedType, resolvedType != null),
-            DiagnosticCode.InvalidPattern,
-            ident.loc
-          );
-          // Bind it anyway so the case body reports its own errors rather than
-          // a cascade of "Variable not found" on top of the real diagnostic.
-          let info = ctx.model.resolveDeclaration(ident);
-          if (info != null) {
-            ctx.declareBinding(info, expectedType);
-          } else {
-            ctx.declareTypeName(ident.name, expectedType);
-          }
-        }
+        checkNamedTypePattern(ctx, ident as Node, ident.name, ident.loc, expectedType);
       }
     }
     // A literal pattern compares the matched value with the literal,

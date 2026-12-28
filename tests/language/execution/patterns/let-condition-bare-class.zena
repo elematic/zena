@@ -1,0 +1,78 @@
+// @mode: run
+// @result: 1
+// @invoke: main
+
+// A bare class name in a let-condition tests the class instead of
+// binding a shadowing variable (#1659).
+
+import { some, none } from 'zena:core';
+
+sealed class Result {
+  case Ok(value: i32)
+  case Err
+}
+
+var steps = 0;
+function nextResult(): Result {
+  steps += 1;
+  if (steps <= 2) { return new Ok(steps * 10); }
+  return new Err();
+}
+
+export function main(): i32 {
+  let err: Result = new Err();
+  let ok: Result = new Ok(42);
+
+  // Bare class name must NOT match Err.
+  if (let Ok = err) {
+    return 10;
+  }
+
+  // Bare class name MUST match Ok.
+  var matched = false;
+  if (let Ok = ok) {
+    matched = true;
+  }
+  if (!matched) { return 11; }
+
+  // `as` binding narrows to Ok.
+  var bound = 0;
+  if (let Ok as o = ok) {
+    bound = o.value;
+  }
+  if (bound != 42) { return 12; }
+
+  // `if (let Err = ...)` as an expression.
+  let isErr = if (let Err = err) 1 else 0;
+  let isOkErr = if (let Err = ok) 1 else 0;
+  if (isErr != 1 || isOkErr != 0) { return 13; }
+
+  // `while (let Ok = ...)` loops until Err.
+  var count = 0;
+  while (let Ok = nextResult()) {
+    count += 1;
+  }
+  if (count != 2) { return 14; }
+
+  // Nested inside a tuple let-condition.
+  let pair: (Result, i32) = (ok, 7);
+  let badPair: (Result, i32) = (err, 7);
+  var nested = 0;
+  if (let (Ok, v) = pair) { nested += v; }
+  if (let (Ok, v) = badPair) { nested += 100; }
+  if (nested != 7) { return 15; }
+
+  // Shorthand record binding and lowercase tuple binding must NOT be
+  // hijacked by imported values of the same name.
+  let rec: {some?: i32} = {some: 9};
+  let fromRec = if (let {some} = rec) some else 0;
+  if (fromRec != 9) { return 16; }
+
+  let opt = some(12);
+  let fromOpt = if (let (true, none) = opt) none else 0;
+  if (fromOpt != 12) { return 17; }
+  let empty: Option<i32> = none;
+  if (let (true, _) = empty) { return 18; }
+
+  return 1;
+}
