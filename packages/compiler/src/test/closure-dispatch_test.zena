@@ -1,0 +1,151 @@
+/**
+ * Closure dispatch (lib/codegen/ir/closure-dispatch.zena): at -O2, a
+ * call of a closure that the closures of a few functions can reach is a
+ * test of the closure's type for each function, with a direct call
+ * behind it. In each fixture the lambdas reach the call through an
+ * array, so nothing but type propagation knows which ones they are.
+ * tests/language/execution/closures/dispatch_*.zena run such programs.
+ */
+import { suite, test } from 'zena:test';
+import { WatGenerator } from '../lib/codegen/wat-generator.zena';
+import { Program, CompilationUnit } from '../lib/program.zena';
+import { makeStdlibCompiler, PlainHost, errorDiagnostics } from './test-utils.zena';
+import { checkCompilation } from '../lib/compiler.zena';
+import {
+  assertFunctionUses, assertFunctionUsesTimes, assertFunctionOmits,
+} from './wat-invariants.zena';
+import { growable } from 'zena:core';
+
+async function compileToWat(source: String, closureDispatch: boolean) {
+  let host = new PlainHost();
+  host.addFile('test.zena', source);
+
+  let compiler = makeStdlibCompiler(host);
+  let compResult = await compiler.compile({entry: 'test.zena', target: 'core'});
+  let checkRes = checkCompilation(compResult);
+  let errors = errorDiagnostics(checkRes.diagnostics);
+  if (errors.length > 0) {
+    throw new Error(`the fixture does not compile: ${errors[0].message}`);
+  }
+
+  let entryAst = compResult.entry.ast;
+  let units = new Array<CompilationUnit>();
+  var entryUnit: CompilationUnit | null = null;
+  for (let file in compResult.files) {
+    let res = checkRes.results[file.path];
+    if (res != null) {
+      let unit = {ast: file.ast, model: res.model};
+      units.push(unit);
+      if (file.ast.path == entryAst.path) {
+        entryUnit = unit;
+      }
+    }
+  }
+
+  let generator = new WatGenerator('core', false, 2);
+  generator.closureDispatch = closureDispatch;
+  return generator.generate(new Program(units, entryUnit));
+}
+
+/** `runAll` calls one of three lambdas, twice over so that it is not inlined. */
+let threeLambdas = `
+  import { fixed } from 'zena:core';
+  type Step = (value: i32) => i32;
+  function stepsFor(offset: i32): FixedArray<Step> {
+    return fixed<Step>([
+      (value) => value + offset,
+      (value) => value * 3,
+      (value) => value - offset,
+    ]);
+  }
+  function runAll(steps: FixedArray<Step>, seed: i32): i32 {
+    var value = seed;
+    for (var i = 0; i < steps.length; i += 1) {
+      let step = steps[i];
+      value = step(value);
+    }
+    return value;
+  }
+  export let run = (offset: i32): i32 =>
+    runAll(stepsFor(offset), 1) * 1000 + runAll(stepsFor(offset + 1), 2);
+`;
+
+/** The same with five lambdas, one more than a call is tested for. */
+let fiveLambdas = `
+  import { fixed } from 'zena:core';
+  type Step = (value: i32) => i32;
+  function stepsFor(offset: i32): FixedArray<Step> {
+    return fixed<Step>([
+      (value) => value + offset,
+      (value) => value * 3,
+      (value) => value - offset,
+      (value) => value ^ offset,
+      (value) => value * offset,
+    ]);
+  }
+  function runAll(steps: FixedArray<Step>, seed: i32): i32 {
+    var value = seed;
+    for (var i = 0; i < steps.length; i += 1) {
+      let step = steps[i];
+      value = step(value);
+    }
+    return value;
+  }
+  export let run = (offset: i32): i32 =>
+    runAll(stepsFor(offset), 1) * 1000 + runAll(stepsFor(offset + 1), 2);
+`;
+
+/** Lambdas with two results, which a call hands on as two values. */
+let twoResults = `
+  import { fixed } from 'zena:core';
+  type Split = (value: i32) => inline (i32, i32);
+  function splitsFor(base: i32): FixedArray<Split> {
+    return fixed<Split>([
+      (value) => (value + base, value - base),
+      (value) => (base, value),
+    ]);
+  }
+  function sumSplits(splits: FixedArray<Split>, seed: i32): i32 {
+    var total = 0;
+    for (var i = 0; i < splits.length; i += 1) {
+      let split = splits[i];
+      let (high, low) = split(seed);
+      total += high * 10 + low;
+    }
+    return total;
+  }
+  export let run = (base: i32): i32 =>
+    sumSplits(splitsFor(base), 1) * 1000 + sumSplits(splitsFor(base + 1), 2);
+`;
+
+export let tests = suite('closure dispatch', () => {
+  test('the fixture needs the dispatch to call its lambdas directly', async () => {
+    assertFunctionUses(await compileToWat(threeLambdas, false), '$runAll',
+        growable<String>(['call_ref']),
+        'without the dispatch, the call of a lambda out of the array stays indirect');
+  });
+
+  test('a call three lambdas reach tests for two and calls each directly', async () => {
+    let wat = await compileToWat(threeLambdas, true);
+    assertFunctionOmits(wat, '$runAll', growable<String>(['call_ref']),
+        'each of the three lambdas has a direct call');
+    assertFunctionUsesTimes(wat, '$runAll', 'ref.test', 2,
+        'the third lambda is what is left when two tests fail');
+  });
+
+  test('a call more lambdas reach than the limit stays indirect', async () => {
+    let wat = await compileToWat(fiveLambdas, true);
+    assertFunctionUses(wat, '$runAll', growable<String>(['call_ref']),
+        'five lambdas are more than a call is tested for');
+    assertFunctionOmits(wat, '$runAll', growable<String>(['ref.test']),
+        'no test is made for a call that stays indirect');
+  });
+
+  test('a call with two results is dispatched too', async () => {
+    let wat = await compileToWat(twoResults, true);
+    assertFunctionOmits(wat, '$sumSplits', growable<String>(['call_ref']),
+        'both lambdas have a direct call');
+    assertFunctionUsesTimes(wat, '$sumSplits', 'ref.test', 1,
+        'one test tells two lambdas apart');
+  });
+});

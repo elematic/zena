@@ -56,7 +56,31 @@ import {
 import { ValType, isRefValType, refTargetOf } from '../wasm.zena';
 import { getClassKey } from '../codegen-utils.zena';
 import { CallKinds } from './census.zena';
-import { rewriteToCall } from './devirt.zena';
+import { extendsStruct, rewriteToCall, throughCasts } from './devirt.zena';
+import { dispatchByClosure, maxClosureTargets } from './closure-dispatch.zena';
+
+/**
+ * A call of a closure, and the functions that the closures reaching it
+ * were made with (`Propagation.closureCall`).
+ */
+export final class ClosureCall {
+  /** The closure's value: the object the call's callee was loaded from. */
+  closure: i32;
+  /** The closure struct the callee was loaded as a field of. */
+  closureStruct: WasmStruct;
+  targets: GrowableArray<WasmFunction>;
+  new(this.closure, this.closureStruct, this.targets);
+}
+
+/** The function `v` is a reference to, through casts, or null. */
+function namedFunction(body: IrBody, v: i32): WasmFunction | null {
+  let source = throughCasts(body, v);
+  if (source < 0 || body.op(source) != IrOp.ref_func) {
+    return null;
+  }
+  let r = body.refTable[body.b[source]];
+  return if (r is IrRefFunc) r.target else null;
+}
 
 /** What an atom stands for. */
 enum AtomKind {
@@ -188,7 +212,7 @@ final class ArrayNode {
 final class Constraint {
   /**
    * 0 `<vtable>` load, 1 vtable slot load, 2 fat pointer vtable, 3 fat
-   * pointer instance, 4 call_ref.
+   * pointer instance, 4 call_ref, 6 the load of a closure's function.
    */
   kind: i32;
   dst: i32;
@@ -233,6 +257,18 @@ final class Propagation {
   #vtableStructs = new HashSet<i32>();
   /** Uids of the interfaces' fat pointer structs. */
   #fatPointers = new HashSet<i32>();
+  /** Uids of the closure structs. */
+  #closureStructs = new HashSet<i32>();
+  /**
+   * By atom: the function, when the atom is the closures of one
+   * function. Such an atom is a struct atom of the closure struct, and
+   * there is one per function: the load of a closure's function reads
+   * the function off the atom, where the field's node would give every
+   * function some closure of that struct holds.
+   */
+  atomClosure = new GrowableArray<WasmFunction | null>();
+  /** Function uid → the atom of its closures. */
+  #closureAtoms = new HashMap<i32, i32>();
   /** The node values reach when they leave for the host. */
   var hostNode: i32 = -1;
   /** Per body: whether something reaches it, and so whether its instructions are in the graph. */
@@ -260,6 +296,24 @@ final class Propagation {
     for (let entry in this.wasm.interfaceStructs) {
       this.#fatPointers.add(entry.value.uid);
     }
+    for (let entry in this.wasm.closureStructs) {
+      this.#closureStructs.add(entry.value.uid);
+    }
+  }
+
+  /**
+   * The atom of the closures of `f`, which are made as `closure`, or -1
+   * when closures of `f` are also made as another struct.
+   */
+  closureAtom(closure: WasmStruct, f: WasmFunction): i32 {
+    if (let (true, a) = this.#closureAtoms.get(f.uid)) {
+      return if (this.atomStruct[a] === closure) a else -1;
+    }
+    let a = this.#newAtom(AtomKind.Struct);
+    this.atomStruct[a] = closure;
+    this.atomClosure[a] = f;
+    this.#closureAtoms[f.uid] = a;
+    return a;
   }
 
   structAtom(s: WasmStruct): i32 {
@@ -297,6 +351,7 @@ final class Propagation {
     this.atomStruct.push(null);
     this.atomGlobal.push(null);
     this.atomFunc.push(null);
+    this.atomClosure.push(null);
     return this.atomKind.length - 1;
   }
 
@@ -531,7 +586,20 @@ final class Propagation {
       let rt = if (r is IrRefType) (r as IrRefType).target else null;
       if (rt != null && rt is WasmStruct) {
         let st = rt as WasmStruct;
-        this.g.add(v, this.structAtom(st));
+        var atom = -1;
+        if (op == IrOp.struct_new && this.#closureStructs.has(st.uid)) {
+          // A closure of a function the allocation names. Its function
+          // goes into the field's node all the same, which is what a
+          // load reads when it cannot tell which closure it has.
+          let slot = st.fieldIndexByName('func');
+          if (slot >= 0 && slot < body.extra[a]) {
+            let made = namedFunction(body, body.extra[a + 1 + slot]);
+            if (made != null) {
+              atom = this.closureAtom(st, made);
+            }
+          }
+        }
+        this.g.add(v, if (atom >= 0) atom else this.structAtom(st));
         if (op == IrOp.struct_new) {
           let argc = body.extra[a];
           for (var k = 0; k < argc && k < st.fields.length; k += 1) {
@@ -561,6 +629,8 @@ final class Propagation {
         this.#constrain(this.value(b, a), new Constraint(0, v, '', b, inst));
       } else if (this.#isVTableStruct(f.owner)) {
         this.#constrain(this.value(b, a), new Constraint(1, v, f.fieldName, b, inst));
+      } else if (f.fieldName == 'func' && this.#closureStructs.has(f.owner.uid)) {
+        this.#constrain(this.value(b, a), new Constraint(6, v, '', b, inst));
       } else {
         this.g.edge(this.fieldNode(f.owner, f.fieldName), v);
       }
@@ -922,7 +992,11 @@ final class Propagation {
     let g = this.g;
     if (isTop && !c.sawTop) {
       c.sawTop = true;
-      if (c.kind == 4) {
+      if (c.kind == 6) {
+        // A closure the analysis lost track of still holds a function
+        // some closure of its struct was made with.
+        g.edge(this.#closureFunctions(c), c.dst);
+      } else if (c.kind == 4) {
         for (let r in this.#callResults(c)) {
           g.setTop(r);
         }
@@ -986,6 +1060,18 @@ final class Propagation {
         } else if (kind == AtomKind.Struct) {
           g.add(c.dst, atom);
         }
+      } else if (c.kind == 6) {
+        // The function of a closure: the one its atom names, or for a
+        // closure made with a function no instruction names, any that
+        // the field holds. An atom that is no closure of this struct
+        // came through a cast it does not pass.
+        let made = this.atomClosure[atom];
+        let st = this.atomStruct[atom];
+        if (made != null) {
+          g.add(c.dst, this.funcAtom(made));
+        } else if (st != null && extendsStruct(st, this.#closureOf(c))) {
+          g.edge(this.#closureFunctions(c), c.dst);
+        }
       } else {
         let f = this.atomFunc[atom];
         if (f == null) {
@@ -1000,6 +1086,63 @@ final class Propagation {
             this.#callResults(c));
       }
     }
+  }
+
+  /** The closure struct that the load of constraint `c`, of kind 6, reads the function of. */
+  #closureOf(c: Constraint): WasmStruct {
+    let body = this.bodies[c.body];
+    return (body.refTable[body.b[c.inst]] as IrRefField).owner;
+  }
+
+  /** The node of the functions that closures of that struct hold. */
+  #closureFunctions(c: Constraint): i32 {
+    return this.fieldNode(this.#closureOf(c), 'func');
+  }
+
+  /**
+   * The closures that reach the callee of the `call_ref` at `inst` in
+   * body `b`, when the callee is the function of a closure, loaded with
+   * no cast after it, and the analysis knows which function each closure
+   * that reaches the call was made with. Null otherwise: the callee is
+   * another kind of value, or the closure comes from outside the program
+   * or was made with a function no instruction names.
+   */
+  closureCall(b: i32, inst: i32): ClosureCall | null {
+    let body = this.bodies[b];
+    let load = body.extra[body.a[inst]];
+    if (load < 0 || body.op(load) != IrOp.struct_get) {
+      return null;
+    }
+    let field = body.refTable[body.b[load]];
+    if (!(field is IrRefField) || field.fieldName != 'func' ||
+        !this.#closureStructs.has(field.owner.uid)) {
+      return null;
+    }
+    let closure = body.a[load];
+    let node = this.value(b, closure);
+    let set = this.g.sets[node];
+    if (this.g.top[node] || set == null) {
+      return null;
+    }
+    let targets = new GrowableArray<WasmFunction>();
+    for (let atom in set) {
+      let made = this.atomClosure[atom];
+      let st = this.atomStruct[atom];
+      if (made != null) {
+        if (st !== field.owner) {
+          return null;
+        }
+        targets.push(made);
+      } else if (st != null && extendsStruct(st, field.owner)) {
+        return null;
+      }
+    }
+    // The call's own set says the same, unless something else reaches
+    // the callee past the load.
+    if (targets.length == 0 || this.calleeCount(b, inst) != targets.length) {
+      return null;
+    }
+    return new ClosureCall(closure, field.owner, targets);
   }
 
   /** Whether `atom` is a fat pointer struct, which a `struct_new` made in place of an `iface_pack`. */
@@ -1058,33 +1201,60 @@ final class Propagation {
 /**
  * Runs the analysis and rewrites every reached `call_ref` whose callee
  * can only be one function into a direct call of it, flagging the
- * bodies it changes. Returns the number of sites rewritten.
+ * bodies it changes. With `dispatchClosures`, a call of a closure that a
+ * few functions' closures can reach becomes a test of the closure's type
+ * for each, with a direct call behind it (closure-dispatch.zena).
+ * Returns the number of sites made direct, and the number made tests.
  */
 export function runPropagationDevirt(wasm: WasmModule, bodies: GrowableArray<IrBody>,
-    roots: GrowableArray<WasmFunction>, changed: GrowableArray<boolean>): i32 {
+    roots: GrowableArray<WasmFunction>, changed: GrowableArray<boolean>,
+    dispatchClosures: boolean): inline (i32, i32) {
   let p = new Propagation(wasm, bodies);
   p.build(roots);
   p.solveWhole();
   var count = 0;
+  var dispatched = 0;
   for (var b = 0; b < bodies.length; b += 1) {
     if (!p.reached[b]) {
       continue;
     }
     let body = bodies[b];
+    // A dispatch splits its block, so the sites are found first. The
+    // analysis knows the body's instructions as they are now.
+    let sites = new GrowableArray<i32>();
+    let calls = new GrowableArray<ClosureCall>();
     for (let blk in body.blocks) {
       for (let inst in blk.insts) {
         if (body.op(inst) != IrOp.call_ref) {
           continue;
         }
         let f = p.onlyCallee(b, inst);
-        if (f != null && rewriteToCall(body, inst, f as WasmFunction)) {
-          changed[b] = true;
-          count += 1;
+        if (f != null) {
+          if (rewriteToCall(body, inst, f)) {
+            changed[b] = true;
+            count += 1;
+          }
+          continue;
+        }
+        if (!dispatchClosures) {
+          continue;
+        }
+        let call = p.closureCall(b, inst);
+        if (call != null && call.targets.length <= maxClosureTargets) {
+          sites.push(inst);
+          calls.push(call);
         }
       }
     }
+    for (var k = 0; k < sites.length; k += 1) {
+      if (dispatchByClosure(wasm, body, sites[k], calls[k].closure,
+          calls[k].closureStruct, calls[k].targets)) {
+        changed[b] = true;
+        dispatched += 1;
+      }
+    }
   }
-  return count;
+  return (count, dispatched);
 }
 
 /**

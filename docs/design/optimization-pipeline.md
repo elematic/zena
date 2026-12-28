@@ -241,7 +241,9 @@ food, and their disappearance is what later lets harvest shrink vtables.
 The speculative variant — a `br_on_cast` ladder over ≤N live
 implementations — is deliberately not in v1. It trades size for speed
 and needs the `-O2`/`-Os` split plus evidence from the surviving
-`call_ref` census (below) before it earns its complexity.
+`call_ref` census (below) before it earns its complexity. For calls of
+closures it is built, as tests of the closure's type
+(`docs/design/closure-dispatch.md`).
 
 ### Escape analysis and SROA
 

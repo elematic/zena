@@ -1,0 +1,251 @@
+/**
+ * Direct calls for a closure call that few functions can reach
+ * (docs/design/closure-dispatch.md).
+ *
+ * A call of a function value is a `call_ref` of the function the
+ * closure holds. Type propagation (propagate.zena) finds, for some of
+ * these calls, every function whose closures can reach the call. With
+ * one such function the call is already made direct. With a few, this
+ * pass makes it a chain of tests, each followed by a direct call:
+ *
+ *     closure is a closure of f?  ->  call f
+ *     closure is a closure of g?  ->  call g
+ *     otherwise                   ->  call h
+ *
+ * The last function needs no test: the analysis has shown that nothing
+ * else arrives. Every branch ends in a jump to one block, which takes
+ * the call's results as its parameters and holds what followed the call.
+ *
+ * A closure says which function it was made with by its type. The
+ * closures of a function a chain tests for are made as a subtype of
+ * their closure struct (`WasmModule.closureSubtype`), one subtype per
+ * function, and the test is a `ref_test` against it. Every allocation
+ * of such a closure has to be of the subtype, including one that a
+ * later pass copies or makes, so `retypeClosureAllocations` goes over
+ * all bodies once, after the passes that could.
+ *
+ * Determinism: the sites of a body in block order, a site's functions
+ * in the order of the analysis's atoms, the subtypes in the order they
+ * are first asked for.
+ */
+import { growable } from 'zena:core';
+import { IrBody, IrOp, IrRefFunc, IrRefType } from './ir.zena';
+import { IrBuilder } from './builder.zena';
+import { hasCalleeSignature, throughCasts } from './devirt.zena';
+import { WasmModule, WasmFunction, WasmStruct } from '../wasm-module.zena';
+import { ValType, ValTypeI32, ValTypeRef } from '../wasm.zena';
+
+/**
+ * The most functions a call is tested for. Each one costs a test and a
+ * copy of the call at every site.
+ */
+export let maxClosureTargets = 4;
+
+/**
+ * Rewrites the `call_ref` at `inst`, whose callee is the function of the
+ * closure `closure`, into a chain of tests of the closure's type and
+ * direct calls of `targets`. `closureStruct` is the struct the closure
+ * is read as. Returns whether it did: not when a target's signature is
+ * not the callee's, or the call's results are not in a form the pass
+ * knows.
+ */
+export function dispatchByClosure(wasm: WasmModule, body: IrBody, inst: i32,
+    closure: i32, closureStruct: WasmStruct,
+    targets: GrowableArray<WasmFunction>): boolean {
+  if (targets.length < 2) {
+    return false;
+  }
+  for (let target in targets) {
+    if (!hasCalleeSignature(body, inst, target)) {
+      return false;
+    }
+  }
+  let signature = targets[0].signature;
+
+  // The call's block and place in it.
+  var blockIndex = -1;
+  var pos = -1;
+  for (var bi = 0; bi < body.blocks.length && blockIndex < 0; bi += 1) {
+    let insts = body.blocks[bi].insts;
+    for (var k = 0; k < insts.length; k += 1) {
+      if (insts[k] == inst) {
+        blockIndex = bi;
+        pos = k;
+        break;
+      }
+    }
+  }
+  if (blockIndex < 0) {
+    return false;
+  }
+  let block = body.blocks[blockIndex];
+
+  // The results: the call's own value, or one `mv_get` per result right
+  // after the call, in order.
+  let valueType = body.resultType(inst);
+  let projections = new GrowableArray<i32>();
+  if (valueType == null) {
+    var next = pos + 1;
+    while (next < block.insts.length && body.op(block.insts[next]) == IrOp.mv_get &&
+        body.a[block.insts[next]] == inst) {
+      if (body.b[block.insts[next]] != projections.length) {
+        return false;
+      }
+      projections.push(block.insts[next]);
+      next += 1;
+    }
+    if (projections.length != signature.returns.length) {
+      return false;
+    }
+  } else if (signature.returns.length != 1) {
+    return false;
+  }
+
+  let at = body.a[inst];
+  let callee = body.extra[at];
+  let argc = body.extra[at + 1];
+  let args = new GrowableArray<i32>(argc);
+  for (var k = 0; k < argc; k += 1) {
+    args.push(body.extra[at + 2 + k]);
+  }
+
+  // The block ends before the call. What followed it moves to the join.
+  let suffix = new GrowableArray<i32>();
+  for (var k = pos + 1 + projections.length; k < block.insts.length; k += 1) {
+    suffix.push(block.insts[k]);
+  }
+  while (block.insts.length > pos) {
+    block.insts.pop();
+  }
+
+  let b = new IrBuilder(body);
+  b.switchTo(blockIndex);
+  let join = b.newBlock();
+  let none = new GrowableArray<i32>();
+  let callTarget = (target: WasmFunction) => {
+    let func = b.addRef(new IrRefFunc(target));
+    if (valueType != null) {
+      b.br(join, growable<i32>([b.callFunc(func, args, valueType)]));
+    } else if (projections.length == 0) {
+      b.callFunc(func, args, null);
+      b.br(join, none);
+    } else {
+      b.br(join, b.callFuncMulti(func, args, signature.returns));
+    }
+  };
+  let last = targets.length - 1;
+  for (var k = 0; k < last; k += 1) {
+    let subtype = wasm.closureSubtype(closureStruct, targets[k]);
+    let isClosureOf = b.emit(IrOp.ref_test, new ValTypeI32() as ValType, closure,
+        b.internType(new ValTypeRef(subtype) as ValType));
+    let hit = b.newBlock();
+    let miss = b.newBlock();
+    b.brIf(isClosureOf, hit, none, miss, none);
+    b.switchTo(hit);
+    callTarget(targets[k]);
+    b.switchTo(miss);
+  }
+  callTarget(targets[last]);
+
+  // The join's parameters are the instructions the results were, so
+  // every use of a result stays as it is.
+  let joinBlock = body.blocks[join];
+  let asParameter = (result: i32) => {
+    body.opcode[result] = IrOp.param as i32;
+    body.a[result] = joinBlock.params.length;
+    body.b[result] = -1;
+    body.instBlock[result] = join;
+    joinBlock.params.push(result);
+  };
+  if (valueType != null) {
+    asParameter(inst);
+  } else {
+    body.opcode[inst] = IrOp.nop as i32;
+    body.typeId[inst] = -1;
+    body.a[inst] = -1;
+    body.b[inst] = -1;
+    for (let projection in projections) {
+      asParameter(projection);
+    }
+  }
+  for (let moved in suffix) {
+    joinBlock.insts.push(moved);
+    body.instBlock[moved] = join;
+  }
+
+  dropFunctionLoad(body, callee, closure, closureStruct);
+  return true;
+}
+
+/**
+ * The load of the closure's function, `load`, has lost the call that
+ * read it. When nothing else reads it, it becomes a null check of the
+ * closure, which is all it still does: the load itself is what costs,
+ * and dead code elimination keeps a load from a reference that can be
+ * null.
+ */
+function dropFunctionLoad(body: IrBody, load: i32, closure: i32,
+    closureStruct: WasmStruct): void {
+  let operands = new GrowableArray<i32>();
+  for (let block in body.blocks) {
+    for (let inst in block.insts) {
+      body.appendValueOperands(inst, operands);
+    }
+  }
+  for (let operand in operands) {
+    if (operand == load) {
+      return;
+    }
+  }
+  let nonNull = new ValTypeRef(closureStruct) as ValType;
+  body.opcode[load] = IrOp.ref_as_non_null as i32;
+  body.typeId[load] = new IrBuilder(body).internType(nonNull);
+  body.a[load] = closure;
+  body.b[load] = -1;
+}
+
+/**
+ * Makes every allocation of a closure of a function that has a closure
+ * subtype an allocation of the subtype. Returns the number changed.
+ */
+export function retypeClosureAllocations(wasm: WasmModule,
+    bodies: GrowableArray<IrBody>): i32 {
+  if (wasm.closureSubtypes.size == 0) {
+    return 0;
+  }
+  var count = 0;
+  for (let body in bodies) {
+    let total = body.instCount();
+    for (var inst = 0; inst < total; inst += 1) {
+      if (body.op(inst) != IrOp.struct_new) {
+        continue;
+      }
+      let allocated = body.refTable[body.b[inst]];
+      if (!(allocated is IrRefType) || !(allocated.target is WasmStruct)) {
+        continue;
+      }
+      let closureStruct = allocated.target as WasmStruct;
+      let slot = closureStruct.fieldIndexByName('func');
+      let at = body.a[inst];
+      if (slot < 0 || slot >= body.extra[at]) {
+        continue;
+      }
+      let made = throughCasts(body, body.extra[at + 1 + slot]);
+      if (made < 0 || body.op(made) != IrOp.ref_func) {
+        continue;
+      }
+      let named = body.refTable[body.b[made]];
+      if (!(named is IrRefFunc)) {
+        continue;
+      }
+      if (let (true, subtype) = wasm.closureSubtypes.get(named.target)) {
+        if (subtype.superStruct === closureStruct) {
+          body.refTable.push(new IrRefType(subtype));
+          body.b[inst] = body.refTable.length - 1;
+          count += 1;
+        }
+      }
+    }
+  }
+  return count;
+}
