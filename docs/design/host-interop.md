@@ -314,17 +314,15 @@ shorter:
 It is experimental and off by default. V8 reads it only behind
 `--experimental-wasm-compact-imports`, and no shipping engine reads it.
 
-In the module start function (`__start`), each unique literal is wrapped once into a `String` instance and stored in an immutable global:
+Each unique literal is wrapped once into an immutable `String` global initialized directly from the imported `externref`:
 
 ```wat
-(global $str_0 (mut (ref null $String)) (ref.null $String))
-;; In __start:
-global.get $raw_str_0
-call $String.<constructor>
-global.set $str_0
+(global $str_0 (ref $String)
+  global.get $raw_str_0
+  struct.new $String)
 ```
 
-Referencing `"hello"` in Zena code compiles to `global.get $str_0`, returning `(ref $String)` in $O(1)$ time with no per-occurrence allocation.
+Referencing `"hello"` in Zena code compiles to `global.get $str_0`, returning `(ref $String)` in $O(1)$ time with no per-occurrence allocation and no start function.
 
 #### Automatic boundary wrapping
 

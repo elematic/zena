@@ -4,7 +4,7 @@
  * User-written AST bodies lower through Open ZIR (`open-lower.zena` ->
  * `open-specialize.zena`). This module handles compiler-synthesized
  * functions (trampolines, closure wrappers, adapters, field accessors,
- * explosion forwarders, synthesized constructors, `__start`, lazy global
+ * explosion forwarders, synthesized constructors, lazy global
  * getters, checked host imports, structural equality/hash, message codecs,
  * synthetic releases, intrinsics, scaffolds) and exports inline-tuple
  * boxing/unboxing and tuple-tag helpers.
@@ -1114,10 +1114,6 @@ function lowerFunctionOrThrow(wasm: WasmModule, func: WasmFunction): IrBody {
     if (func.isFunctionAdaptation) {
       return handOverMade(wasm, func, lowerFunctionAdaptation(wasm, func));
     }
-    if (func.name == '__start') {
-      let lowerer = new FunctionLowerer(wasm, func);
-      return handOverMade(wasm, func, lowerer.lowerStart());
-    }
     if (func.lazyGlobal != null) {
       let lowerer = new FunctionLowerer(wasm, func);
       return handOverMade(wasm, func, lowerer.lowerLazyGlobalGetter(func.lazyGlobal as WasmGlobal));
@@ -1594,111 +1590,6 @@ final class FunctionLowerer {
   }
 
 
-  lowerStart(): IrBody {
-    let entry = this.b.newBlock();
-    this.b.switchTo(entry);
-    let {sharedStringsGlobal} = this.wasm;
-    if (sharedStringsGlobal != null) {
-      let byteArr = this.wasm.getByteArrayType();
-      let zero = this.b.constI32(0, new ValTypeI32());
-      let len = this.b.constI32(this.wasm.sharedStringsLength, new ValTypeI32());
-      let bytes = this.b.arrayNewData(zero, len, this.wasm.sharedStringsDataIdx,
-          this.b.addRef(new IrRefType(byteArr)),
-          new ValTypeRef(byteArr) as ValType);
-      let g = sharedStringsGlobal;
-      this.b.emitVoid(IrOp.global_set, bytes,
-          this.b.addRef(new IrRefGlobal(g)));
-    }
-    if (targetUsesJsStrings(this.wasm.target)) {
-      let sc = this.wasm.stringClass;
-      if (sc != null) {
-        let sKey = getClassKey(sc);
-        let ctorKey = getClassMethodKey(sKey, "<constructor>.#fromHandle");
-        let ctor = if (let (true, c) = this.wasm.classMethodMap.get(ctorKey)) c else null;
-        if (ctor != null) {
-          let funcRef = this.b.addRef(new IrRefFunc(ctor));
-          for (let strVal in this.wasm.importedStringGlobals.keys()) {
-            let g = this.wasm.importedStringGlobals[strVal];
-            let gw = this.wasm.getImportedStringWrapperGlobal(strVal, g.model);
-            let rawExt = this.b.emit(IrOp.global_get, g.type, -1, this.b.addRef(new IrRefGlobal(g)));
-            let strInst = this.b.callFunc(funcRef, oneValue(rawExt), ctor.signature.returns[0]);
-            this.b.emitVoid(IrOp.global_set, strInst, this.b.addRef(new IrRefGlobal(gw)));
-          }
-        }
-      }
-    }
-    let prog = this.wasm.program;
-    if (prog != null) {
-      for (let unit in prog.units) {
-        if (unit.model.sourcePath.contains('memory.zena')) {
-          this.#lowerUnitGlobalInits(unit);
-        }
-      }
-      for (let unit in prog.units) {
-        if (!unit.model.sourcePath.contains('memory.zena')) {
-          this.#lowerUnitGlobalInits(unit);
-        }
-      }
-    }
-    if (this.#cx().reachable) {
-      this.b.retVoid();
-    }
-    return this.b.finish();
-  }
-
-  /** One unit's namespace imports and non-literal global initializers, streaming's order. */
-  #lowerUnitGlobalInits(unit: CompilationUnit): void {
-    let {model} = unit;
-    // Build this unit's namespace-import objects after its dependencies'
-    // globals have initialized and before this unit's own globals run.
-    for (let g in this.wasm.globals) {
-      if (g.namespaceImport != null && g.model === model) {
-        this.#lowerNamespaceImportInit(g);
-      }
-    }
-    for (let stmt in unit.ast.body) {
-      if (!this.#cx().reachable) {
-        return;
-      }
-      if (stmt is VariableDeclaration) {
-        if (stmt.pattern is IdentifierPattern) {
-          let sym = model.resolveDeclaration(stmt.pattern);
-          if (sym != null) {
-            if (let (true, g) = this.wasm.globalMap.get(sym.id)) {
-              if (g.initExpr != null &&
-                  !this.#isLiteralInit(g.initExpr as Expression, g.type)) {
-                this.#lowerGlobalInit(g);
-              }
-            }
-          }
-        } else {
-          this.#lowerDestructuredGlobalInit(stmt, model);
-        }
-      } else if (stmt is ClassDeclaration) {
-        for (let member in stmt.body) {
-          if (member is FieldDefinition) {
-            if (member.isStatic && member.value != null) {
-              if (member.name is Identifier) {
-                let expected = `${stmt.name.name}_${(member.name as Identifier).name}`;
-                for (let g in this.wasm.globals) {
-                  if (g.name == expected &&
-                      !this.#isLiteralInit(member.value as Expression, g.type)) {
-                    this.#lowerGlobalInit(g);
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  /** Numeric/boolean/null constant initializers emit directly in the global section. */
-  #isLiteralInit(e: Expression, globalType: ValType): boolean {
-    return isWasmConstGlobalInit(e, globalType);
-  }
-
   #lowerExprViaOpen(
     expr: Expression,
     targetVt: ValType,
@@ -1765,21 +1656,6 @@ final class FunctionLowerer {
     }
     this.func.model = saved;
     this.func.codegenSubstCache = savedCache;
-  }
-
-  /**
-   * Lowers one global's initializer under the global's OWN model via Open ZIR —
-   * restoring the swap even when the expression throws so no caller
-   * ever observes a leaked swap.
-   */
-  #lowerGlobalInit(g: WasmGlobal): void {
-    let value = this.#lowerExprViaOpen(g.initExpr as Expression, g.type, g.model, g.name + '.$init');
-    if (!this.#cx().reachable) { return; }
-    if (!isValSubtype(this.#valueType(value), g.type)) {
-      this.#failConformance(value, g.type, 'global init type');
-    }
-    this.b.emitVoid(IrOp.global_set, value,
-        this.b.addRef(new IrRefGlobal(g)));
   }
 
   /**

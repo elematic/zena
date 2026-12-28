@@ -10,21 +10,24 @@
  * global section, dropping its lazy getter and init flag.
  */
 
-import { Set } from 'zena:collections';
+import { HashMap, Set } from 'zena:collections';
 import { growable } from 'zena:core';
 import {
-  ArrayLiteral, AsExpression, BinaryExpression, BooleanLiteral, Expression,
-  Identifier, MemberExpression, NewExpression, Node, NullLiteral,
-  NumberLiteral, PropertyAssignment, RecordLiteral, SpreadElement,
-  TupleLiteral, UnaryExpression,
+  ArrayLiteral, AsExpression, BinaryExpression, BlockStatement, BooleanLiteral,
+  ClassDeclaration, Expression, FieldDefinition, FieldInitializer, Identifier,
+  IfExpression, MemberExpression, MethodDefinition, NewExpression, Node,
+  NullLiteral, NumberLiteral, PropertyAssignment, RecordLiteral, SpreadElement,
+  StringLiteral, TupleLiteral, UnaryExpression,
 } from '../ast.zena';
 import { SemanticModel } from '../semantic-model.zena';
+import { targetUsesJsStrings } from '../targets.zena';
 import {
-  ClassType, EnumType, FieldInfo, FunctionType, I32Type, I64Type,
+  BooleanType, ClassType, EnumType, FieldInfo, FunctionType, I32Type, I64Type,
   RecordType, Type, U32Type, U64Type, isSignedNarrowIntType,
 } from '../types.zena';
 import {
-  getClassKey, parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal,
+  getClassKey, getClassMethodKey, parseFloatLiteral, parseI32WithHex,
+  parseI64OrU64Literal,
 } from './codegen-utils.zena';
 import { recordWasmFields, sortedOptionalNames, typeToValType } from './type-mapping.zena';
 import {
@@ -206,6 +209,36 @@ function evalConstGlobal(
 
     case NewExpression {}: {
       evalConstNew(wasm, expr, expectedVt, expectedType, model, depth + 1)
+    }
+
+    case StringLiteral {value}: {
+      if (targetUsesJsStrings(wasm.target) && wasm.stringClass != null) {
+        let gw = wasm.getImportedStringWrapperGlobal(value, model);
+        if (isValSubtype(gw.type, expectedVt)) {
+          new ConstGlobalAlias(gw)
+        } else {
+          null
+        }
+      } else {
+        null
+      }
+    }
+
+    case IfExpression {test, consequent, alternate}: {
+      if (alternate == null || !(test is Expression) ||
+          !(consequent is Expression) || !(alternate is Expression)) {
+        null
+      } else {
+        let condVal = evalConstGlobal(
+          wasm, test, new ValTypeI32(), new BooleanType(), model, depth + 1,
+        );
+        if (condVal is ConstBool) {
+          let branch = if (condVal.value) consequent else alternate;
+          evalConstGlobal(wasm, branch, expectedVt, expectedType, model, depth + 1)
+        } else {
+          null
+        }
+      }
     }
 
     case _: null
@@ -670,13 +703,7 @@ function evalConstNew(
   }
   let ct = exprType;
   if (ct.isAbstract || ct.isSealed || ct.superType != null ||
-      ct.mixins.length > 0 || ct.invariants != null) {
-    return null;
-  }
-  // Only promote case classes (which have pure field-assignment constructors)
-  // or fieldless default-constructor classes.
-  let isFieldlessDefault = ne.args.length == 0 && ct.constructorType == null;
-  if (!isFieldlessDefault && !ct.isCaseClass) {
+      ct.mixins.length > 0 || ct.invariants != null || ct.decoratedFields != null) {
     return null;
   }
   let cKey = getClassKey(ct);
@@ -689,32 +716,143 @@ function evalConstNew(
     return null;
   }
   let vtableGlobal = info.vtableGlobal;
+  let isFieldlessDefault = ne.args.length == 0 && ct.constructorType == null;
+  if (isFieldlessDefault || ct.isCaseClass) {
+    let fieldVals = new Array<ConstGlobalValue>();
+    var usedVtable: WasmGlobal | null = null;
+    var argIdx = 0;
+    for (let field in st.fields) {
+      let fname = if (field.name != null) field.name as String else '';
+      if (fname == '<vtable>') {
+        if (vtableGlobal == null) {
+          return null;
+        }
+        usedVtable = vtableGlobal;
+        continue;
+      }
+      if (argIdx >= ne.args.length) {
+        return null;
+      }
+      let argExpr = ne.args[argIdx];
+      let argType = model.getNodeType(argExpr);
+      let v = evalConstGlobal(wasm, argExpr, field.type, argType, model, depth);
+      if (v == null) {
+        return null;
+      }
+      fieldVals.push(v);
+      argIdx += 1;
+    }
+    if (argIdx != ne.args.length) {
+      return null;
+    }
+    return new ConstStruct(st, usedVtable, fieldVals);
+  }
+
+  // Simple user-written unnamed constructor with no body statements, no super
+  // call, and no contracts: `new(this.x, this.y)` or `new(x: i32) : x = x, y = 0;`.
+  let ctorKey = getClassMethodKey(cKey, '<constructor>');
+  let ctorFunc = if (let (true, f) = wasm.classMethodMap.get(ctorKey)) f else null;
+  if (ctorFunc == null || !(ctorFunc.node is MethodDefinition)) {
+    return null;
+  }
+  let ctor = ctorFunc.node as MethodDefinition;
+  if (!ctor.isConstructor || ctor.superInitializer != null) {
+    return null;
+  }
+  if (ctor.contracts != null && (ctor.contracts as GrowableArray<Node>).length > 0) {
+    return null;
+  }
+  if (ctor.body != null) {
+    if (ctor.body is BlockStatement) {
+      if ((ctor.body as BlockStatement).body.length > 0) {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+  if (ctor.params.length != ne.args.length) {
+    return null;
+  }
+  let paramIndices = new HashMap<String, i32>();
+  for (var pi = 0; pi < ctor.params.length; pi += 1) {
+    let p = ctor.params[pi];
+    if (p.pattern != null) {
+      return null;
+    }
+    paramIndices[p.name.name] = pi;
+  }
+
+  // Map each field name to its initializer expression and the model to evaluate
+  // it in (caller's `model` when forwarding a constructor argument, or
+  // `ctorFunc.model` for a constant initializer/default on the class itself).
+  let classModel = ctorFunc.model;
+  let fieldExprs = new HashMap<String, Expression>();
+  let fieldModels = new HashMap<String, SemanticModel>();
+
+  let classDecl = classModel.getParent(ctor as Node);
+  if (classDecl is ClassDeclaration) {
+    for (let member in classDecl.body) {
+      if (member is FieldDefinition && !member.isStatic && member.value != null) {
+        if (member.name is Identifier) {
+          let fname = (member.name as Identifier).name;
+          fieldExprs[fname] = member.value as Expression;
+          fieldModels[fname] = classModel;
+        }
+      }
+    }
+  }
+
+  let initList = ctor.initializerList;
+  let usedParams = new Set<i32>();
+  if (initList != null) {
+    for (let initNode in initList) {
+      if (!(initNode is FieldInitializer)) {
+        return null;
+      }
+      let fi = initNode;
+      let fname = fi.field.name;
+      if (fi.value is Identifier) {
+        let idName = (fi.value as Identifier).name;
+        if (let (true, pi) = paramIndices.get(idName)) {
+          usedParams.add(pi);
+          fieldExprs[fname] = ne.args[pi];
+          fieldModels[fname] = model;
+          continue;
+        }
+      }
+      fieldExprs[fname] = fi.value;
+      fieldModels[fname] = classModel;
+    }
+  }
+  if (usedParams.size != ne.args.length) {
+    return null;
+  }
+
   let fieldVals = new Array<ConstGlobalValue>();
-  var argIdx = 0;
+  var usedVtable: WasmGlobal | null = null;
   for (let field in st.fields) {
     let fname = if (field.name != null) field.name as String else '';
     if (fname == '<vtable>') {
       if (vtableGlobal == null) {
         return null;
       }
+      usedVtable = vtableGlobal;
       continue;
     }
-    if (argIdx >= ne.args.length) {
+    if (!fieldExprs.has(fname)) {
       return null;
     }
-    let argExpr = ne.args[argIdx];
-    let argType = model.getNodeType(argExpr);
-    let v = evalConstGlobal(wasm, argExpr, field.type, argType, model, depth);
+    let fExpr = fieldExprs[fname];
+    let fModel = fieldModels[fname];
+    let fType = if (fModel === model) fModel.getNodeType(fExpr) else null;
+    let v = evalConstGlobal(wasm, fExpr, field.type, fType, fModel, depth);
     if (v == null) {
       return null;
     }
     fieldVals.push(v);
-    argIdx += 1;
   }
-  if (argIdx != ne.args.length) {
-    return null;
-  }
-  return new ConstStruct(st, vtableGlobal, fieldVals);
+  return new ConstStruct(st, usedVtable, fieldVals);
 }
 
 /**

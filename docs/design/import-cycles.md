@@ -193,9 +193,9 @@ compile time. The component computation is what remains of it.
   off), so no pass ever mints a second type object for one declaration. Class and mixin registration reset what they
   rebuild (own members, implements, mixins, constructor) instead of
   layering over the previous pass's state.
-- **Codegen**: unchanged. `__start` already emits per-unit initializers
-  in `Program.units` order (= evaluation order); cross-module calls
-  resolve by symbol, not by unit order.
+- **Codegen**: module-level bindings initialize either as Wasm constant
+  expressions or lazily on first read; cross-module calls resolve by symbol,
+  not by unit order.
 
 ### Bootstrap compiler
 
