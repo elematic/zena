@@ -41,7 +41,7 @@ import {
   WasmGlobal,
   WasmStruct,
   asWasmStruct,
-  isWasmConstGlobalInit,
+  isWasmConstGlobalInit, ConstI32, ConstI64, ConstBool,
   unwrapConstGlobalExpr,
 } from '../wasm-module.zena';
 import {ClassType, Type} from '../../types.zena';
@@ -513,6 +513,15 @@ function calleeIn(body: IrBody, inst: i32): WasmFunction | null {
 function constGlobalValue(global: WasmGlobal): inline (true, i64) | (false, _) {
   if (!global.isLetBinding || global.isMutable) {
     return (false, _);
+  }
+  let {initConst} = global;
+  if (initConst != null) {
+    return match (initConst) {
+      case ConstI32 {value}: (true, value as i64)
+      case ConstI64 {value}: (true, value)
+      case ConstBool {value}: (true, if (value) 1 as i64 else 0 as i64)
+      case _: (false, _)
+    };
   }
   let {initExpr, type} = global;
   if (initExpr == null || !isWasmConstGlobalInit(initExpr, type)) {

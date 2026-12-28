@@ -36,9 +36,10 @@
 import {
   IrBody, IrOp, IrRefClassInterface, IrRefField, IrRefType,
 } from './ir.zena';
-import { Map } from 'zena:collections';
+import { Map, growable } from 'zena:collections';
 import {
-  WasmModule, WasmStruct, WasmArray, WasmSignature,
+  WasmModule, WasmStruct, WasmArray, WasmSignature, ConstGlobalValue,
+  ConstStruct, ConstRecord, ConstArray, ConstFuncRef,
 } from '../wasm-module.zena';
 import { ValType, WasmType, refTargetOf } from '../wasm.zena';
 import { getClassKey } from '../codegen-utils.zena';
@@ -89,6 +90,33 @@ export function pruneTypes(wasm: WasmModule, bodies: GrowableArray<IrBody>): i32
     if (singleton != null) {
       if (let (true, info) = wasm.classInfos.get(getClassKey(singleton))) {
         mark(info.structType);
+      }
+    }
+    let ic = g.initConst;
+    if (ic != null) {
+      let stack = growable<ConstGlobalValue>([ic]);
+      while (stack.length > 0) {
+        let cur = stack.pop();
+        match (cur) {
+          case ConstStruct {structType, fields}: {
+            mark(structType);
+            for (let f in fields) { stack.push(f); }
+          }
+          case ConstRecord {dispatch, fields}: {
+            mark(dispatch.concreteType);
+            mark(dispatch.vtableType);
+            mark(dispatch.fatPtrType);
+            for (let f in fields) { stack.push(f); }
+          }
+          case ConstArray {arrayType, elements}: {
+            mark(arrayType);
+            for (let e in elements) { stack.push(e); }
+          }
+          case ConstFuncRef {closureStruct}: {
+            mark(closureStruct);
+          }
+          case _: {}
+        }
       }
     }
   }

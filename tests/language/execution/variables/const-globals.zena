@@ -1,0 +1,81 @@
+// @mode: run
+// @invoke: main
+// @result: 1
+
+// Scalar constant folding (unary, binary, casts, booleans)
+let negI32 = -42;
+let foldedArith = (10 + 20) * 3 - 5;
+let foldedBits = (1 << 8) | (0x0f & 0x33) ^ 1;
+let foldedU32: u32 = (100 as u32) % (7 as u32) + (10 as u32) * (3 as u32);
+let foldedI64: i64 = (1000000000 as i64) * (3 as i64) + (7 as i64);
+let foldedF64 = (1.5 + 2.5) * 3.0;
+let foldedF32: f32 = (1.5 as f32) + (2.5 as f32);
+let foldedBool = (10 < 20) && !(3 == 4);
+
+// Chained immutable global aliases
+let alias1 = foldedArith;
+let alias2 = alias1 + 15;
+
+// Static field aliases
+class Limits {
+  static let MAX: i32 = 1024;
+  static let DOUBLE_MAX: i32 = Limits.MAX * 2;
+}
+let maxCopy = Limits.DOUBLE_MAX;
+
+// Enum members
+enum Color {
+  Red = 1,
+  Green = 2,
+  Blue = 4,
+}
+let defaultColor = Color.Blue;
+
+// Constant case-class struct constructor
+class Point(x: i32, y: i32)
+let origin = new Point(0, 0);
+let shifted = new Point(10 + 2, -3);
+
+// Constant tuple, record, and small immutable array
+let pair: (i32, i32) = (7, 8);
+let cfg: {a: i32, b: boolean} = {a: 99, b: true};
+let primes = [2, 3, 5, 7];
+
+// Top-level function reference
+function addTen(x: i32): i32 {
+  return x + 10;
+}
+let fnRef = addTen;
+
+// Mutable var initialized to folded scalar
+var mutableFolded = 4 * 5;
+
+export function main(): i32 {
+  if (negI32 != -42) return -1;
+  if (foldedArith != 85) return -2;
+  if (foldedBits != ((1 << 8) | (0x0f & 0x33) ^ 1)) return -3;
+  if (foldedU32 != (32 as u32)) return -4;
+  if (foldedI64 != (3000000007 as i64)) return -5;
+  if (foldedF64 != 12.0) return -6;
+  if (foldedF32 != (4.0 as f32)) return -7;
+  if (!foldedBool) return -8;
+
+  if (alias1 != 85 || alias2 != 100) return -9;
+  if (maxCopy != 2048) return -10;
+  if (defaultColor != Color.Blue) return -11;
+
+  if (origin.x != 0 || origin.y != 0) return -12;
+  if (shifted.x != 12 || shifted.y != -3) return -13;
+
+  if (pair[0] != 7 || pair[1] != 8) return -14;
+  if (cfg.a != 99 || !cfg.b) return -15;
+  if (primes.length != 4 || primes[0] != 2 || primes[3] != 7) return -16;
+
+  if (fnRef(32) != 42) return -17;
+
+  if (mutableFolded != 20) return -18;
+  mutableFolded += 5;
+  if (mutableFolded != 25) return -19;
+
+  return 1;
+}

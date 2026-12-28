@@ -1,0 +1,970 @@
+/**
+ * Compile-time evaluation and WebAssembly global-section emission for
+ * Wasm-compatible constant global initializers (#1708).
+ *
+ * Runs as a post-reachability fixpoint pass before layout(): any module-level
+ * or static-field global whose initializer evaluates to a Wasm constant
+ * expression (folded scalar arithmetic/casts, immutable global aliases,
+ * constant case-class/struct constructors, tuples, records, small immutable
+ * arrays, or top-level function references) is promoted directly to the Wasm
+ * global section, dropping its lazy getter and init flag.
+ */
+
+import { Set } from 'zena:collections';
+import { growable } from 'zena:core';
+import {
+  ArrayLiteral, AsExpression, BinaryExpression, BooleanLiteral, Expression,
+  Identifier, MemberExpression, NewExpression, Node, NullLiteral,
+  NumberLiteral, PropertyAssignment, RecordLiteral, SpreadElement,
+  TupleLiteral, UnaryExpression,
+} from '../ast.zena';
+import { SemanticModel } from '../semantic-model.zena';
+import {
+  ClassType, EnumType, FieldInfo, FunctionType, I32Type, I64Type,
+  RecordType, Type, U32Type, U64Type, isSignedNarrowIntType,
+} from '../types.zena';
+import {
+  getClassKey, parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal,
+} from './codegen-utils.zena';
+import { recordWasmFields, sortedOptionalNames, typeToValType } from './type-mapping.zena';
+import {
+  HeapType, ValType, ValTypeAnyRef, ValTypeEqRef, ValTypeExternRef,
+  ValTypeF32, ValTypeF64, ValTypeFuncRef, ValTypeI32, ValTypeI64,
+  ValTypeNullRef, ValTypeRef, ValTypeRefExtern, ValTypeRefNull,
+  ValTypeStructRef, heapTypeToSigned, isRefValType, valTypeEquals,
+} from './wasm.zena';
+import { WasmEmitter } from './wasm-emitter.zena';
+import {
+  ConstGlobalValue, ConstI32, ConstI64, ConstF32, ConstF64, ConstBool,
+  ConstNull, ConstGlobalAlias, ConstStruct, ConstRecord, ConstArray, ConstFuncRef,
+  RecordDispatchInfo, VTableInit, WasmArray, WasmFunction,
+  WasmGlobal, WasmModule, WasmStruct, isValSubtype, isWasmConstGlobalInit,
+} from './wasm-module.zena';
+
+let MAX_CONST_ARRAY_ELEMENTS = 64;
+
+function isUnsignedIntZenaType(t: Type | null): boolean {
+  if (t == null) {
+    return false;
+  }
+  return t is U32Type || t is U64Type;
+}
+
+/**
+ * Evaluate `expr` to a Wasm-compatible `ConstGlobalValue`, or return `null`
+ * if the expression must remain lazily initialized.
+ */
+function evalConstGlobal(
+  wasm: WasmModule,
+  expr: Expression,
+  expectedVt: ValType,
+  expectedType: Type | null,
+  model: SemanticModel,
+  depth: i32
+): ConstGlobalValue | null {
+  if (depth > 32) {
+    return null;
+  }
+
+  // Handle negated numeric literals directly so i32.MIN / i64.MIN don't overflow.
+  if (expr is UnaryExpression && expr.operator == '-') {
+    let arg = expr.argument;
+    if (arg is NumberLiteral) {
+      let text = '-' + arg.raw;
+      if (expectedVt is ValTypeI32) {
+        let isHex = arg.raw.startsWith('0x') || arg.raw.startsWith('0X');
+        if (!isHex && (arg.raw.contains('.') || arg.raw.contains('e') || arg.raw.contains('E'))) {
+          return null;
+        }
+        let (ok, val) = parseI32WithHex(text);
+        return if (ok) new ConstI32(val) else null;
+      }
+      if (expectedVt is ValTypeI64) {
+        let isHex = arg.raw.startsWith('0x') || arg.raw.startsWith('0X');
+        if (!isHex && (arg.raw.contains('.') || arg.raw.contains('e') || arg.raw.contains('E'))) {
+          return null;
+        }
+        let (ok, val) = parseI64OrU64Literal(text);
+        return if (ok) new ConstI64(val) else null;
+      }
+      if (expectedVt is ValTypeF64) {
+        return new ConstF64(-parseFloatLiteral(arg.raw));
+      }
+      if (expectedVt is ValTypeF32) {
+        return new ConstF32((-parseFloatLiteral(arg.raw)) as f32);
+      }
+      return null;
+    }
+  }
+
+  return match (expr) {
+    case NumberLiteral {raw}: {
+      if (isRefValType(expectedVt)) {
+        null
+      } else if (expectedVt is ValTypeI32) {
+        let isHex = raw.startsWith('0x') || raw.startsWith('0X');
+        if (!isHex && (raw.contains('.') || raw.contains('e') || raw.contains('E'))) {
+          null
+        } else {
+          let (ok, val) = parseI32WithHex(raw);
+          if (ok) new ConstI32(val) else null
+        }
+      } else if (expectedVt is ValTypeI64) {
+        let isHex = raw.startsWith('0x') || raw.startsWith('0X');
+        if (!isHex && (raw.contains('.') || raw.contains('e') || raw.contains('E'))) {
+          null
+        } else {
+          let (ok, val) = parseI64OrU64Literal(raw);
+          if (ok) new ConstI64(val) else null
+        }
+      } else if (expectedVt is ValTypeF64) {
+        new ConstF64(parseFloatLiteral(raw))
+      } else if (expectedVt is ValTypeF32) {
+        new ConstF32(parseFloatLiteral(raw) as f32)
+      } else {
+        null
+      }
+    }
+
+    case BooleanLiteral {value}: {
+      if (expectedVt is ValTypeI32) new ConstBool(value) else null
+    }
+
+    case NullLiteral {}: {
+      if (isRefValType(expectedVt)) new ConstNull() else null
+    }
+
+    case UnaryExpression {operator, argument}: {
+      let inner = evalConstGlobal(wasm, argument, expectedVt, expectedType, model, depth + 1);
+      if (inner == null) {
+        null
+      } else if (operator == '+') {
+        inner
+      } else if (operator == '-') {
+        match (inner) {
+          case ConstI32 {value}: new ConstI32(0 - value)
+          case ConstI64 {value}: new ConstI64((0 as i64) - value)
+          case ConstF32 {value}: new ConstF32(-value)
+          case ConstF64 {value}: new ConstF64(-value)
+          case _: null
+        }
+      } else if (operator == '~') {
+        match (inner) {
+          case ConstI32 {value}: new ConstI32(value ^ -1)
+          case ConstI64 {value}: new ConstI64(value ^ (-1 as i64))
+          case _: null
+        }
+      } else if (operator == '!') {
+        if (inner is ConstBool) new ConstBool(!inner.value) else null
+      } else {
+        null
+      }
+    }
+
+    case AsExpression {expression as innerExpr}: {
+      if (isRefValType(expectedVt)) {
+        null
+      } else {
+        let srcType = model.getNodeType(innerExpr);
+        let srcVt = if (srcType != null) typeToValType(wasm, srcType) else expectedVt;
+        if (valTypeEquals(srcVt, expectedVt)) {
+          evalConstGlobal(wasm, innerExpr, expectedVt, srcType, model, depth + 1)
+        } else {
+          let srcVal = evalConstGlobal(wasm, innerExpr, srcVt, srcType, model, depth + 1);
+          if (srcVal == null) {
+            null
+          } else {
+            castConstScalar(srcVal, srcType, expectedVt)
+          }
+        }
+      }
+    }
+
+    case BinaryExpression {operator, left, right}: {
+      evalConstBinary(wasm, operator, left, right, expectedVt, expectedType, model, depth + 1)
+    }
+
+    case Identifier {}: {
+      evalConstIdentifier(wasm, expr, expectedVt, expectedType, model)
+    }
+
+    case MemberExpression {object, property}: {
+      evalConstMember(wasm, expr, object, property.name, expectedVt, model)
+    }
+
+    case TupleLiteral {elements}: {
+      evalConstTuple(wasm, elements, expectedVt, model, depth + 1)
+    }
+
+    case RecordLiteral {properties}: {
+      evalConstRecord(wasm, properties, expectedVt, expectedType, model, depth + 1)
+    }
+
+    case ArrayLiteral {elements}: {
+      evalConstArray(wasm, elements, expectedVt, model, depth + 1)
+    }
+
+    case NewExpression {}: {
+      evalConstNew(wasm, expr, expectedVt, expectedType, model, depth + 1)
+    }
+
+    case _: null
+  };
+}
+
+function castConstScalar(
+  srcVal: ConstGlobalValue,
+  srcType: Type | null,
+  dstVt: ValType
+): ConstGlobalValue | null {
+  let unsigned = isUnsignedIntZenaType(srcType);
+  return match (srcVal) {
+    case ConstI32 {value}: {
+      if (dstVt is ValTypeI32) {
+        srcVal
+      } else if (dstVt is ValTypeI64) {
+        let v = if (unsigned) ((value as u32) as i64) else (value as i64);
+        new ConstI64(v)
+      } else if (dstVt is ValTypeF64) {
+        let v = if (unsigned) ((value as u32) as f64) else (value as f64);
+        new ConstF64(v)
+      } else if (dstVt is ValTypeF32) {
+        let v = if (unsigned) ((value as u32) as f32) else (value as f32);
+        new ConstF32(v)
+      } else {
+        null
+      }
+    }
+    case ConstI64 {value}: {
+      if (dstVt is ValTypeI64) {
+        srcVal
+      } else if (dstVt is ValTypeI32) {
+        new ConstI32(value as i32)
+      } else if (dstVt is ValTypeF64) {
+        let v = if (unsigned) ((value as u64) as f64) else (value as f64);
+        new ConstF64(v)
+      } else if (dstVt is ValTypeF32) {
+        let v = if (unsigned) ((value as u64) as f32) else (value as f32);
+        new ConstF32(v)
+      } else {
+        null
+      }
+    }
+    case ConstF32 {value}: {
+      if (dstVt is ValTypeF32) {
+        srcVal
+      } else if (dstVt is ValTypeF64) {
+        new ConstF64(value as f64)
+      } else {
+        null
+      }
+    }
+    case ConstF64 {value}: {
+      if (dstVt is ValTypeF64) {
+        srcVal
+      } else if (dstVt is ValTypeF32) {
+        new ConstF32(value as f32)
+      } else {
+        null
+      }
+    }
+    case _: null
+  };
+}
+
+function evalConstBinary(
+  wasm: WasmModule,
+  op: String,
+  left: Expression,
+  right: Expression,
+  expectedVt: ValType,
+  expectedType: Type | null,
+  model: SemanticModel,
+  depth: i32
+): ConstGlobalValue | null {
+  let lt = model.getNodeType(left);
+  let rt = model.getNodeType(right);
+  if (lt == null || rt == null) {
+    return null;
+  }
+  let lvt = typeToValType(wasm, lt);
+  let rvt = typeToValType(wasm, rt);
+  if (!valTypeEquals(lvt, rvt)) {
+    return null;
+  }
+  let lv = evalConstGlobal(wasm, left, lvt, lt, model, depth);
+  if (lv == null) {
+    return null;
+  }
+  let rv = evalConstGlobal(wasm, right, rvt, rt, model, depth);
+  if (rv == null) {
+    return null;
+  }
+  let unsigned = isUnsignedIntZenaType(lt);
+
+  if (lv is ConstI32 && rv is ConstI32) {
+    let a = lv.value;
+    let b = rv.value;
+    if (op == '+') { return new ConstI32(a + b); }
+    if (op == '-') { return new ConstI32(a - b); }
+    if (op == '*') { return new ConstI32(a * b); }
+    if (op == '&') { return new ConstI32(a & b); }
+    if (op == '|') { return new ConstI32(a | b); }
+    if (op == '^') { return new ConstI32(a ^ b); }
+    if (op == '<<') { return new ConstI32(a << b); }
+    if (op == '>>') {
+      return new ConstI32(if (unsigned) (((a as u32) >> (b as u32)) as i32) else (a >> b));
+    }
+    if (op == '>>>') {
+      return new ConstI32(((a as u32) >> (b as u32)) as i32);
+    }
+    if (op == '==') { return new ConstBool(a == b); }
+    if (op == '!=') { return new ConstBool(a != b); }
+    if (op == '<') { return new ConstBool(if (unsigned) (a as u32) < (b as u32) else a < b); }
+    if (op == '<=') { return new ConstBool(if (unsigned) (a as u32) <= (b as u32) else a <= b); }
+    if (op == '>') { return new ConstBool(if (unsigned) (a as u32) > (b as u32) else a > b); }
+    if (op == '>=') { return new ConstBool(if (unsigned) (a as u32) >= (b as u32) else a >= b); }
+    return null;
+  }
+
+  if (lv is ConstI64 && rv is ConstI64) {
+    let a = lv.value;
+    let b = rv.value;
+    if (op == '+') { return new ConstI64(a + b); }
+    if (op == '-') { return new ConstI64(a - b); }
+    if (op == '*') { return new ConstI64(a * b); }
+    if (op == '&') { return new ConstI64(a & b); }
+    if (op == '|') { return new ConstI64(a | b); }
+    if (op == '^') { return new ConstI64(a ^ b); }
+    if (op == '<<') { return new ConstI64(a << b); }
+    if (op == '>>') {
+      return new ConstI64(if (unsigned) (((a as u64) >> (b as u64)) as i64) else (a >> b));
+    }
+    if (op == '>>>') {
+      return new ConstI64(((a as u64) >> (b as u64)) as i64);
+    }
+    if (op == '==') { return new ConstBool(a == b); }
+    if (op == '!=') { return new ConstBool(a != b); }
+    if (op == '<') { return new ConstBool(if (unsigned) (a as u64) < (b as u64) else a < b); }
+    if (op == '<=') { return new ConstBool(if (unsigned) (a as u64) <= (b as u64) else a <= b); }
+    if (op == '>') { return new ConstBool(if (unsigned) (a as u64) > (b as u64) else a > b); }
+    if (op == '>=') { return new ConstBool(if (unsigned) (a as u64) >= (b as u64) else a >= b); }
+    return null;
+  }
+
+  if (lv is ConstF64 && rv is ConstF64) {
+    let a = lv.value;
+    let b = rv.value;
+    if (op == '+') { let r = a + b; return if (r == r) new ConstF64(r) else null; }
+    if (op == '-') { let r = a - b; return if (r == r) new ConstF64(r) else null; }
+    if (op == '*') { let r = a * b; return if (r == r) new ConstF64(r) else null; }
+    if (op == '/') { let r = a / b; return if (r == r) new ConstF64(r) else null; }
+    if (op == '==') { return new ConstBool(a == b); }
+    if (op == '!=') { return new ConstBool(a != b); }
+    if (op == '<') { return new ConstBool(a < b); }
+    if (op == '<=') { return new ConstBool(a <= b); }
+    if (op == '>') { return new ConstBool(a > b); }
+    if (op == '>=') { return new ConstBool(a >= b); }
+    return null;
+  }
+
+  if (lv is ConstF32 && rv is ConstF32) {
+    let a = lv.value;
+    let b = rv.value;
+    if (op == '+') { let r = a + b; return if (r == r) new ConstF32(r) else null; }
+    if (op == '-') { let r = a - b; return if (r == r) new ConstF32(r) else null; }
+    if (op == '*') { let r = a * b; return if (r == r) new ConstF32(r) else null; }
+    if (op == '/') { let r = a / b; return if (r == r) new ConstF32(r) else null; }
+    if (op == '==') { return new ConstBool(a == b); }
+    if (op == '!=') { return new ConstBool(a != b); }
+    if (op == '<') { return new ConstBool(a < b); }
+    if (op == '<=') { return new ConstBool(a <= b); }
+    if (op == '>') { return new ConstBool(a > b); }
+    if (op == '>=') { return new ConstBool(a >= b); }
+    return null;
+  }
+
+  if (lv is ConstBool && rv is ConstBool) {
+    let a = lv.value;
+    let b = rv.value;
+    if (op == '&&') { return new ConstBool(a && b); }
+    if (op == '||') { return new ConstBool(a || b); }
+    if (op == '==') { return new ConstBool(a == b); }
+    if (op == '!=') { return new ConstBool(a != b); }
+    return null;
+  }
+
+  return null;
+}
+
+function scalarConstOfGlobal(wasm: WasmModule, tg: WasmGlobal): ConstGlobalValue | null {
+  let ic = tg.initConst;
+  if (ic != null) {
+    return match (ic) {
+      case ConstI32 {}: ic
+      case ConstI64 {}: ic
+      case ConstF32 {}: ic
+      case ConstF64 {}: ic
+      case ConstBool {}: ic
+      case _: null
+    };
+  }
+  if (tg.initExpr != null && isWasmConstGlobalInit(tg.initExpr, tg.type)) {
+    return evalConstGlobal(wasm, tg.initExpr as Expression, tg.type, tg.zenaType, tg.model, 0);
+  }
+  return null;
+}
+
+function evalConstIdentifier(
+  wasm: WasmModule,
+  ident: Identifier,
+  expectedVt: ValType,
+  expectedType: Type | null,
+  model: SemanticModel
+): ConstGlobalValue | null {
+  let sym = model.resolve(ident);
+  if (sym == null) {
+    return null;
+  }
+  let target = sym.resolveTarget();
+
+  // 1. Alias of an immutable Wasm-const global.
+  if (let (true, tg) = wasm.globalMap.get(target.id)) {
+    if (tg.isLetBinding && !tg.isMutable && tg.lazyGetter == null &&
+        isValSubtype(tg.type, expectedVt)) {
+      let sc = scalarConstOfGlobal(wasm, tg);
+      if (sc != null && valTypeEquals(tg.type, expectedVt)) {
+        return sc;
+      }
+      return new ConstGlobalAlias(tg);
+    }
+    return null;
+  }
+
+  // 2. Reference to a non-generic top-level function.
+  if (expectedType is FunctionType) {
+    let ft = expectedType;
+    if (ft.typeArguments != null && (ft.typeArguments as GrowableArray<Type>).length > 0) {
+      return null;
+    }
+    if (let (true, f) = wasm.functionMap.get(target.id)) {
+      if (f.isReached && !f.isImport) {
+        let closureStruct = wasm.getClosureStruct(f.signature.params, f.signature.returns);
+        let closureVt = new ValTypeRef(closureStruct) as ValType;
+        if (isValSubtype(closureVt, expectedVt)) {
+          var refTarget = f;
+          if (f.closureTrampoline != null) {
+            refTarget = f.closureTrampoline as WasmFunction;
+          } else {
+            let tParams = growable<ValType>([new ValTypeStructRef()]);
+            for (let p in f.signature.params) {
+              tParams.push(p);
+            }
+            let tSig = wasm.getSignature(tParams, f.signature.returns);
+            let trampoline = new WasmFunction(tSig, null, f.model);
+            let fName = if (f.name != null) (f.name as String) else 'anonymous';
+            trampoline.name = fName + '$trampoline';
+            trampoline.isClosureTrampoline = true;
+            trampoline.closureTrampolineTarget = f;
+            trampoline.isReferenceTaken = true;
+            trampoline.isReached = true;
+            f.closureTrampoline = trampoline;
+            wasm.addFunction(trampoline);
+            refTarget = trampoline;
+          }
+          refTarget.isReferenceTaken = true;
+          refTarget.isReached = true;
+          return new ConstFuncRef(closureStruct, refTarget);
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function evalConstMember(
+  wasm: WasmModule,
+  me: MemberExpression,
+  object: Expression,
+  propName: String,
+  expectedVt: ValType,
+  model: SemanticModel
+): ConstGlobalValue | null {
+  let objType = model.getNodeType(object);
+  if (objType == null) {
+    return null;
+  }
+  // 1. Numeric enum member: `Color.Red`
+  if (objType is EnumType && expectedVt is ValTypeI32) {
+    var nextVal = 0;
+    for (let m in objType.declaration.members) {
+      var mVal = nextVal;
+      let init = m.initializer;
+      if (init != null) {
+        if (init is NumberLiteral) {
+          let (ok, parsed) = parseI32WithHex(init.raw);
+          if (!ok) { return null; }
+          mVal = parsed;
+        } else if (init is UnaryExpression && init.operator == '-' && init.argument is NumberLiteral) {
+          let (ok, parsed) = parseI32WithHex('-' + (init.argument as NumberLiteral).raw);
+          if (!ok) { return null; }
+          mVal = parsed;
+        } else {
+          return null;
+        }
+      }
+      if (m.name.name == propName) {
+        return new ConstI32(mVal);
+      }
+      nextVal = mVal + 1;
+    }
+    return null;
+  }
+  // 2. Immutable static field alias: `Memory.default`
+  if (objType is ClassType && object is Identifier) {
+    let expectedName = `${objType.name}_${propName}`;
+    for (let g in wasm.globals) {
+      if (g.name == expectedName && g.isLetBinding && !g.isMutable &&
+          g.lazyGetter == null && isValSubtype(g.type, expectedVt)) {
+        let sc = scalarConstOfGlobal(wasm, g);
+        if (sc != null && valTypeEquals(g.type, expectedVt)) {
+          return sc;
+        }
+        return new ConstGlobalAlias(g);
+      }
+    }
+  }
+  return null;
+}
+
+function evalConstTuple(
+  wasm: WasmModule,
+  elements: GrowableArray<Expression>,
+  expectedVt: ValType,
+  model: SemanticModel,
+  depth: i32
+): ConstGlobalValue | null {
+  let st = match (expectedVt) {
+    case ValTypeRef {target}: if (target is WasmStruct) target else null
+    case ValTypeRefNull {target}: if (target is WasmStruct) target else null
+    case _: null
+  };
+  if (st == null || st.fields.length != elements.length) {
+    return null;
+  }
+  let vals = new Array<ConstGlobalValue>();
+  for (var i = 0; i < elements.length; i += 1) {
+    let fVt = st.fields[i].type;
+    let elType = model.getNodeType(elements[i]);
+    let v = evalConstGlobal(wasm, elements[i], fVt, elType, model, depth);
+    if (v == null) {
+      return null;
+    }
+    vals.push(v);
+  }
+  return new ConstStruct(st, null, vals);
+}
+
+function evalConstRecord(
+  wasm: WasmModule,
+  properties: GrowableArray<Node>,
+  expectedVt: ValType,
+  expectedType: Type | null,
+  model: SemanticModel,
+  depth: i32
+): ConstGlobalValue | null {
+  if (expectedType == null || !(expectedType is RecordType)) {
+    return null;
+  }
+  let rt = expectedType;
+  if (rt.optionalProperties != null && (rt.optionalProperties as Set<String>).size > 0) {
+    return null;
+  }
+  let propValues = new Map<String, Expression>();
+  for (let p in properties) {
+    if (p is PropertyAssignment) {
+      propValues[p.name.name] = p.value;
+    } else {
+      return null;
+    }
+  }
+  let fields = recordWasmFields(wasm, rt, null);
+  let dispatch = wasm.findRecordDispatch(fields, sortedOptionalNames(rt));
+  if (dispatch == null) {
+    return null;
+  }
+  if (!isValSubtype(new ValTypeRef(dispatch.fatPtrType) as ValType, expectedVt)) {
+    return null;
+  }
+  let vals = new Array<ConstGlobalValue>();
+  for (let f in dispatch.fields) {
+    let fname = if (f.name != null) f.name as String else '';
+    if (let (true, valExpr) = propValues.get(fname)) {
+      let valType = model.getNodeType(valExpr);
+      let v = evalConstGlobal(wasm, valExpr, f.type, valType, model, depth);
+      if (v == null) {
+        return null;
+      }
+      vals.push(v);
+    } else {
+      return null;
+    }
+  }
+  return new ConstRecord(dispatch, vals);
+}
+
+function evalConstArray(
+  wasm: WasmModule,
+  elements: GrowableArray<Expression>,
+  expectedVt: ValType,
+  model: SemanticModel,
+  depth: i32
+): ConstGlobalValue | null {
+  if (elements.length > MAX_CONST_ARRAY_ELEMENTS) {
+    return null;
+  }
+  let arrType = match (expectedVt) {
+    case ValTypeRef {target}: if (target is WasmArray) target else null
+    case ValTypeRefNull {target}: if (target is WasmArray) target else null
+    case _: null
+  };
+  if (arrType == null) {
+    return null;
+  }
+  let elemVt = arrType.elementType;
+  let vals = new Array<ConstGlobalValue>();
+  for (let el in elements) {
+    if (el is SpreadElement) {
+      return null;
+    }
+    let elType = model.getNodeType(el);
+    let v = evalConstGlobal(wasm, el, elemVt, elType, model, depth);
+    if (v == null) {
+      return null;
+    }
+    vals.push(v);
+  }
+  return new ConstArray(arrType, vals);
+}
+
+function evalConstNew(
+  wasm: WasmModule,
+  ne: NewExpression,
+  expectedVt: ValType,
+  expectedType: Type | null,
+  model: SemanticModel,
+  depth: i32
+): ConstGlobalValue | null {
+  if (!(ne.callee is Identifier)) {
+    return null;
+  }
+  let exprType = model.getNodeType(ne);
+  if (exprType == null || !(exprType is ClassType)) {
+    return null;
+  }
+  // Only promote when the constructed class matches the declared type (no
+  // interface packing or superclass widening).
+  if (expectedType != null && expectedType !== exprType) {
+    return null;
+  }
+  let ct = exprType;
+  if (ct.isAbstract || ct.isSealed || ct.superType != null ||
+      ct.mixins.length > 0 || ct.invariants != null) {
+    return null;
+  }
+  // Only promote case classes (which have pure field-assignment constructors)
+  // or fieldless default-constructor classes.
+  let isFieldlessDefault = ne.args.length == 0 && ct.constructorType == null;
+  if (!isFieldlessDefault && !ct.isCaseClass) {
+    return null;
+  }
+  let cKey = getClassKey(ct);
+  if (!wasm.classInfos.has(cKey)) {
+    return null;
+  }
+  let info = wasm.classInfos[cKey];
+  let st = info.structType;
+  if (!isValSubtype(new ValTypeRef(st) as ValType, expectedVt)) {
+    return null;
+  }
+  let vtableGlobal = info.vtableGlobal;
+  let fieldVals = new Array<ConstGlobalValue>();
+  var argIdx = 0;
+  for (let field in st.fields) {
+    let fname = if (field.name != null) field.name as String else '';
+    if (fname == '<vtable>') {
+      if (vtableGlobal == null) {
+        return null;
+      }
+      continue;
+    }
+    if (argIdx >= ne.args.length) {
+      return null;
+    }
+    let argExpr = ne.args[argIdx];
+    let argType = model.getNodeType(argExpr);
+    let v = evalConstGlobal(wasm, argExpr, field.type, argType, model, depth);
+    if (v == null) {
+      return null;
+    }
+    fieldVals.push(v);
+    argIdx += 1;
+  }
+  if (argIdx != ne.args.length) {
+    return null;
+  }
+  return new ConstStruct(st, vtableGlobal, fieldVals);
+}
+
+/**
+ * Post-reachability fixpoint pass: promotes eligible module-level and
+ * static-field globals from lazy initialization to direct Wasm constant
+ * expressions, drops their dead lazy getters/flags, and topologically orders
+ * `wasm.globals` so every constant dependency is declared before its user.
+ */
+export function promoteConstGlobals(wasm: WasmModule): void {
+  let droppedFuncs = new Set<WasmFunction>();
+  let droppedFlagNames = new Set<String>();
+
+  var changed = true;
+  var rounds = 0;
+  let maxRounds = wasm.globals.length + 1;
+  while (changed && rounds < maxRounds) {
+    changed = false;
+    rounds += 1;
+    for (let g in wasm.globals) {
+      if (g.isImport || g.initVTable != null || g.initSingletonStruct != null ||
+          g.initArraySize >= 0 || g.initConst != null || g.isDestructuredInit ||
+          g.namespaceImport != null || g.initExpr == null) {
+        continue;
+      }
+      let expr = g.initExpr as Expression;
+      let cv = evalConstGlobal(wasm, expr, g.zenaValType, g.zenaType, g.model, 0);
+      if (cv == null) {
+        continue;
+      }
+      g.initConst = cv;
+      if (g.isLetBinding) {
+        g.isMutable = false;
+        g.type = g.zenaValType;
+      }
+      let lg = g.lazyGetter;
+      if (lg != null) {
+        if (lg.isGlobalAccessorExport) {
+          lg.lazyGlobal = null;
+          lg.globalExportGetterTarget = g;
+        } else {
+          droppedFuncs.add(lg);
+        }
+        g.lazyGetter = null;
+      }
+      let flag = g.lazyInitFlag;
+      if (flag != null) {
+        droppedFlagNames.add(flag.name);
+        g.lazyInitFlag = null;
+      }
+      changed = true;
+    }
+  }
+
+  if (droppedFuncs.size > 0) {
+    let keptFuncs = new Array<WasmFunction>();
+    for (let f in wasm.functions) {
+      if (!droppedFuncs.has(f)) {
+        keptFuncs.push(f);
+      }
+    }
+    wasm.functions = keptFuncs;
+    wasm.invalidateFunctionIndex();
+  }
+
+  if (droppedFlagNames.size > 0) {
+    let keptGlobals = new Array<WasmGlobal>();
+    for (let g in wasm.globals) {
+      if (!droppedFlagNames.has(g.name)) {
+        keptGlobals.push(g);
+      }
+    }
+    while (wasm.globals.length > 0) {
+      wasm.globals.pop();
+    }
+    for (let g in keptGlobals) {
+      wasm.globals.push(g);
+    }
+  }
+
+  orderConstGlobals(wasm);
+}
+
+function collectConstGlobalDeps(cv: ConstGlobalValue, deps: GrowableArray<WasmGlobal>): void {
+  match (cv) {
+    case ConstGlobalAlias {target}: {
+      deps.push(target);
+    }
+    case ConstStruct {vtableGlobal, fields}: {
+      if (vtableGlobal != null) {
+        deps.push(vtableGlobal);
+      }
+      for (let f in fields) {
+        collectConstGlobalDeps(f, deps);
+      }
+    }
+    case ConstRecord {dispatch, fields}: {
+      deps.push(dispatch.vtableGlobal);
+      for (let f in fields) {
+        collectConstGlobalDeps(f, deps);
+      }
+    }
+    case ConstArray {elements}: {
+      for (let e in elements) {
+        collectConstGlobalDeps(e, deps);
+      }
+    }
+    case _: {}
+  }
+}
+
+function placeGlobalForConst(
+  g: WasmGlobal,
+  wasm: WasmModule,
+  ordered: GrowableArray<WasmGlobal>,
+  placed: GrowableArray<boolean>
+): void {
+  if (g.index < 0 || placed[g.index]) {
+    return;
+  }
+  placed[g.index] = true;
+  let init = g.initVTable;
+  if (init != null) {
+    let slots = init.slotGlobals;
+    if (slots != null) {
+      for (let s in slots) {
+        if (s != null) {
+          placeGlobalForConst(s, wasm, ordered, placed);
+        }
+      }
+    }
+  }
+  let singleton = g.initSingletonStruct;
+  if (singleton != null) {
+    if (let (true, info) = wasm.classInfos.get(getClassKey(singleton))) {
+      let vg = info.vtableGlobal;
+      if (vg != null) {
+        placeGlobalForConst(vg, wasm, ordered, placed);
+      }
+    }
+  }
+  let ic = g.initConst;
+  if (ic != null) {
+    let deps = new Array<WasmGlobal>();
+    collectConstGlobalDeps(ic, deps);
+    for (let d in deps) {
+      placeGlobalForConst(d, wasm, ordered, placed);
+    }
+  }
+  ordered.push(g);
+}
+
+function orderConstGlobals(wasm: WasmModule): void {
+  for (var i = 0; i < wasm.globals.length; i += 1) {
+    wasm.globals[i].index = i;
+  }
+  let placed = new Array<boolean>();
+  for (let g in wasm.globals) {
+    placed.push(false);
+  }
+  let ordered = new Array<WasmGlobal>();
+  for (let g in wasm.globals) {
+    placeGlobalForConst(g, wasm, ordered, placed);
+  }
+  while (wasm.globals.length > 0) {
+    wasm.globals.pop();
+  }
+  for (let g in ordered) {
+    wasm.globals.push(g);
+  }
+}
+
+function emitNullForType(emitter: WasmEmitter, vt: ValType) {
+  match (vt) {
+    case ValTypeRefNull {target}: { emitter.emitRefNull(target.index); }
+    case ValTypeRef {target}: { emitter.emitRefNull(target.index); }
+    case ValTypeAnyRef: { emitter.emitRefNull(heapTypeToSigned(HeapType.any)); }
+    case ValTypeEqRef: { emitter.emitRefNull(heapTypeToSigned(HeapType.eq)); }
+    case ValTypeStructRef: { emitter.emitRefNull(heapTypeToSigned(HeapType.struct)); }
+    case ValTypeFuncRef: { emitter.emitRefNull(heapTypeToSigned(HeapType.func)); }
+    case ValTypeExternRef: { emitter.emitRefNull(heapTypeToSigned(HeapType.extern)); }
+    case ValTypeRefExtern: { emitter.emitRefNull(heapTypeToSigned(HeapType.extern)); }
+    case ValTypeNullRef: { emitter.emitRefNull(heapTypeToSigned(HeapType.none)); }
+    case _: { emitter.emitRefNull(heapTypeToSigned(HeapType.any)); }
+  }
+}
+
+/** Emit the Wasm constant expression instructions for `cv`. */
+export function emitConstGlobalValue(
+  emitter: WasmEmitter,
+  cv: ConstGlobalValue,
+  targetType: ValType
+): void {
+  match (cv) {
+    case ConstI32 {value}: {
+      emitter.emitI32Const(value);
+    }
+    case ConstI64 {value}: {
+      emitter.emitI64Const(value);
+    }
+    case ConstF32 {value}: {
+      emitter.emitF32Const(value as f64);
+    }
+    case ConstF64 {value}: {
+      emitter.emitF64Const(value);
+    }
+    case ConstBool {value}: {
+      emitter.emitBooleanConst(value);
+    }
+    case ConstNull {}: {
+      emitNullForType(emitter, targetType);
+    }
+    case ConstGlobalAlias {target}: {
+      emitter.emitGlobalGet(target.index);
+    }
+    case ConstStruct {structType, vtableGlobal, fields}: {
+      var fi = 0;
+      for (let sf in structType.fields) {
+        let fname = if (sf.name != null) sf.name as String else '';
+        if (fname == '<vtable>') {
+          let vg = vtableGlobal as WasmGlobal;
+          emitter.emitGlobalGet(vg.index);
+        } else {
+          emitConstGlobalValue(emitter, fields[fi], sf.type);
+          fi += 1;
+        }
+      }
+      emitter.emitStructNew(structType.index);
+    }
+    case ConstRecord {dispatch, fields}: {
+      for (var i = 0; i < fields.length; i += 1) {
+        emitConstGlobalValue(emitter, fields[i], dispatch.fields[i].type);
+      }
+      emitter.emitStructNew(dispatch.concreteType.index);
+      emitter.emitGlobalGet(dispatch.vtableGlobal.index);
+      emitter.emitStructNew(dispatch.fatPtrType.index);
+    }
+    case ConstArray {arrayType, elements}: {
+      for (let el in elements) {
+        emitConstGlobalValue(emitter, el, arrayType.elementType);
+      }
+      emitter.emitArrayNewFixed(arrayType.index, elements.length);
+    }
+    case ConstFuncRef {closureStruct, target}: {
+      if (closureStruct.fields.length > 0 && closureStruct.fields[0].type is ValTypeI32) {
+        emitter.emitI32Const(target.tableIndex);
+      } else {
+        emitter.emitRefFunc(target.index);
+      }
+      emitter.emitRefNull(heapTypeToSigned(HeapType.struct));
+      emitter.emitStructNew(closureStruct.index);
+    }
+  }
+}

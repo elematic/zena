@@ -1,0 +1,45 @@
+// @mode: run
+// @invoke: main
+// @result: 1
+
+import * as ns from './ns_live_reads_helper.zena';
+
+function readCount(r: {count: i32, constant: i32}): i32 {
+  return r.count + r.constant;
+}
+
+export function main(): i32 {
+  // Reading count and constant must not eagerly evaluate lazyVal.
+  if (ns.count != 10) return -1;
+  if (ns.constant != 5) return -2;
+  if (ns.lazyInitCount != 0) return -3;
+  if (ns.dynamic != 201) return -4;
+
+  // Mutating exported var through a helper function is reflected live on ns.count.
+  ns.bump(7);
+  if (ns.count != 17) return -5;
+
+  // Destructuring and passing ns as a record value both read live values.
+  let {count} = ns;
+  if (count != 17) return -6;
+  if (readCount(ns) != 22) return -7;
+
+  // Mutating again after passing ns still reflects live updates.
+  ns.bump(3);
+  if (readCount(ns) != 25) return -8;
+
+  // Top-level getter is called live on every read, not snapshotted.
+  // backing is now 100 + 70 + 30 = 200; dynamic returns 200 * 2 + 1 = 401.
+  let d1 = ns.dynamic;
+  ns.bump(5);
+  let d2 = ns.dynamic;
+  if (d1 != 401 || d2 != 501) return -9;
+
+  // lazyVal is still uninitialized until read through ns.lazyVal.
+  if (ns.lazyInitCount != 0) return -10;
+  let l1 = ns.lazyVal;
+  let l2 = ns.lazyVal;
+  if (l1 != 77 || l2 != 77 || ns.lazyInitCount != 1) return -11;
+
+  return 1;
+}

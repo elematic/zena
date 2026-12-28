@@ -824,6 +824,10 @@ export final class WasmFunction implements Hashable {
   var isModuleAccessorSetter: boolean = false;
   /** Exported as `get:<name>` / `set:<name>` at the core Wasm boundary (skipped by WIT component export lifting). */
   var isGlobalAccessorExport: boolean = false;
+  /** Live record-vtable getter thunk for a namespace import's module accessor. */
+  var nsLiveGetterFunc: WasmFunction | null = null;
+  /** Live record-vtable getter thunk for a namespace import's mutable or lazy global. */
+  var nsLiveGetterGlobal: WasmGlobal | null = null;
   /**
    * Set on body-less functions that exist only to occupy a vtable
    * slot. A class's vtable struct declares one exactly-typed funcref
@@ -1267,15 +1271,21 @@ export final class WasmGlobal {
    * nullifies ref types it cannot prove initialized in place.
    */
   var type: ValType;
-  isMutable: boolean;
+  var isMutable: boolean;
   var isImport: boolean = false;
   var importModule: String | null = null;
   var importName: String | null = null;
   var initExpr: Expression | null = null;
+  var initConst: ConstGlobalValue | null = null;
+  var zenaType: Type | null = null;
   var initVTable: VTableInit | null = null;
   var initSingletonStruct: ClassType | null = null;
   var initArraySize: i32 = -1;
   var namespaceImport: ImportSpecifier | null = null;
+  /** Dedicated record vtable global when a namespace import has live (mutable/accessor/lazy) fields. */
+  var namespaceVtableGlobal: WasmGlobal | null = null;
+  /** Dedicated concrete struct for a live namespace import (live fields use dummy i32 slots). */
+  var namespaceConcreteType: WasmStruct | null = null;
   /**
    * Whether this global is initialized by a destructured top-level
    * declaration in `__start`, so it has no standalone `initExpr` yet
@@ -1315,6 +1325,20 @@ export final class WasmGlobal {
       } else {
         type
       } {}
+}
+
+export sealed class ConstGlobalValue {
+  case ConstI32(value: i32)
+  case ConstI64(value: i64)
+  case ConstF32(value: f32)
+  case ConstF64(value: f64)
+  case ConstBool(value: boolean)
+  case ConstNull
+  case ConstGlobalAlias(target: WasmGlobal)
+  case ConstStruct(structType: WasmStruct, vtableGlobal: WasmGlobal | null, fields: GrowableArray<ConstGlobalValue>)
+  case ConstRecord(dispatch: RecordDispatchInfo, fields: GrowableArray<ConstGlobalValue>)
+  case ConstArray(arrayType: WasmArray, elements: GrowableArray<ConstGlobalValue>)
+  case ConstFuncRef(closureStruct: WasmStruct, target: WasmFunction)
 }
 
 /**
@@ -1425,6 +1449,13 @@ export final class RecordDispatchInfo {
    * never emitted.
    */
   var isExistential: boolean = false;
+  /**
+   * True when at least one live namespace import (`import * as ns`) uses this
+   * dispatch's fat pointer type with a custom vtable. Sub-record widening from
+   * this shape must forward through the fat pointer's vtable instead of
+   * unpacking its concrete struct.
+   */
+  var hasLiveNamespace: boolean = false;
   /**
    * A boxed tuple's stand-in (`getTupleDispatch`), so that argument
    * explosion carries tuples as it does records: `fields` are the tuple

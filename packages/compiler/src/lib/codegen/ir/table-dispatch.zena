@@ -39,6 +39,7 @@ import {
 } from './ir.zena';
 import { IrCfg } from './cfg.zena';
 import {
+  ConstArray, ConstFuncRef, ConstGlobalValue, ConstRecord, ConstStruct,
   WasmModule, WasmStruct, WasmFunction, WasmSignature, VTableInit,
 } from '../wasm-module.zena';
 import { ValTypeFuncRef, ValTypeI32, refTargetOf } from '../wasm.zena';
@@ -83,13 +84,16 @@ export function lowerTableDispatch(wasm: WasmModule, bodies: GrowableArray<IrBod
 
   for (let g in wasm.globals) {
     let init = g.initVTable;
-    if (init == null || !slots.hasStruct(init.structType)) {
-      continue;
+    if (init != null && slots.hasStruct(init.structType)) {
+      checkLayout(init, slots, g.name);
+      init.storesTableIndices = true;
+      for (let f in init.funcs) {
+        tableIndexOf(wasm, f);
+      }
     }
-    checkLayout(init, slots, g.name);
-    init.storesTableIndices = true;
-    for (let f in init.funcs) {
-      tableIndexOf(wasm, f);
+    let ic = g.initConst;
+    if (ic != null) {
+      registerConstFuncSlots(wasm, slots, ic);
     }
   }
 
@@ -137,6 +141,32 @@ final class Slots {
 }
 
 /** The index of `f` in the function table, which it is added to if it has none. */
+function registerConstFuncSlots(wasm: WasmModule, slots: Slots, cv: ConstGlobalValue): void {
+  match (cv) {
+    case ConstFuncRef {closureStruct, target}: {
+      if (slots.hasStruct(closureStruct)) {
+        tableIndexOf(wasm, target);
+      }
+    }
+    case ConstStruct {fields}: {
+      for (let f in fields) {
+        registerConstFuncSlots(wasm, slots, f);
+      }
+    }
+    case ConstRecord {fields}: {
+      for (let f in fields) {
+        registerConstFuncSlots(wasm, slots, f);
+      }
+    }
+    case ConstArray {elements}: {
+      for (let el in elements) {
+        registerConstFuncSlots(wasm, slots, el);
+      }
+    }
+    case _: {}
+  }
+}
+
 function tableIndexOf(wasm: WasmModule, f: WasmFunction): i32 {
   if (f.tableIndex < 0) {
     f.tableIndex = wasm.dispatchTable.length;

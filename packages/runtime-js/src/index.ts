@@ -1422,69 +1422,117 @@ export function createImports(userImports: ZenaImports = {}): ZenaImportObject {
  * exports, or has imports of its own to merge, uses `createImports` and
  * `WebAssembly.instantiate` directly.
  */
+/**
+ * Wrap raw WebAssembly exports for ergonomic JS consumption:
+ * - Converts JS string arguments to Zena strings and Zena string results to JS strings.
+ * - Converts Wasm traps/exceptions to JS `Error`s with stack traces.
+ * - Defines JS getter/setter properties (`Object.defineProperty`) for every
+ *   `get:<name>` / `set:<name>` module variable or top-level accessor export,
+ *   while keeping the raw `get:<name>` and `set:<name>` functions accessible.
+ */
+export function wrapExports(
+  rawExports: WebAssembly.Exports,
+  getLastError?: () => Error | null,
+  constructors?: Record<string, unknown>,
+): WebAssembly.Exports {
+  const wrapped: Record<string, unknown> = {};
+  let writer: ((s: string) => unknown) | null = null;
+  const getWriter = () => {
+    if (!writer && (rawExports.$stringCreate || rawExports.$stringSetByte)) {
+      try {
+        writer = createStringWriter(rawExports);
+      } catch {}
+    }
+    return writer;
+  };
+
+  const accessors = new Map<
+    string,
+    {get?: () => unknown; set?: (v: unknown) => void}
+  >();
+
+  for (const [key, value] of Object.entries(rawExports)) {
+    if (typeof value === 'function') {
+      if (key.startsWith('$string')) {
+        wrapped[key] = value;
+        continue;
+      }
+      const wrappedFn = (...args: unknown[]) => {
+        try {
+          const w = getWriter();
+          const convertedArgs = w
+            ? args.map((arg) => (typeof arg === 'string' ? w(arg) : arg))
+            : args;
+          const result = (value as Function)(...convertedArgs);
+          if (
+            result != null &&
+            typeof result === 'object' &&
+            rawExports.$stringGetHandle
+          ) {
+            try {
+              return (rawExports.$stringGetHandle as Function)(result);
+            } catch {
+              return result;
+            }
+          }
+          return result;
+        } catch (err) {
+          throw toError(err, rawExports, getLastError?.());
+        }
+      };
+      wrapped[key] = wrappedFn;
+
+      if (key.startsWith('get:') && key.length > 4) {
+        const prop = key.slice(4);
+        const entry = accessors.get(prop) ?? {};
+        entry.get = () => wrappedFn();
+        accessors.set(prop, entry);
+      } else if (key.startsWith('set:') && key.length > 4) {
+        const prop = key.slice(4);
+        const entry = accessors.get(prop) ?? {};
+        entry.set = (v: unknown) => {
+          wrappedFn(v);
+        };
+        accessors.set(prop, entry);
+      }
+    } else {
+      wrapped[key] = value;
+    }
+  }
+
+  for (const [prop, {get, set}] of accessors) {
+    if (!(prop in wrapped)) {
+      Object.defineProperty(wrapped, prop, {
+        get,
+        set,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+
+  if (constructors) {
+    for (const [key, value] of Object.entries(constructors)) {
+      if (!(key in wrapped)) {
+        wrapped[key] = value;
+      }
+    }
+  }
+  return wrapped as WebAssembly.Exports;
+}
+
 export async function instantiate(
   wasm: BufferSource | WebAssembly.Module,
   userImports: ZenaImports = {},
 ): Promise<WebAssembly.WebAssemblyInstantiatedSource | WebAssembly.Instance> {
   const zena = createImports(userImports);
 
-  const wrapExports = (
-    rawExports: WebAssembly.Exports,
-  ): WebAssembly.Exports => {
-    const wrapped: Record<string, unknown> = {};
-    let writer: ((s: string) => unknown) | null = null;
-    const getWriter = () => {
-      if (!writer && (rawExports.$stringCreate || rawExports.$stringSetByte)) {
-        try {
-          writer = createStringWriter(rawExports);
-        } catch {}
-      }
-      return writer;
-    };
-
-    for (const [key, value] of Object.entries(rawExports)) {
-      if (typeof value === 'function') {
-        if (key.startsWith('$string')) {
-          wrapped[key] = value;
-          continue;
-        }
-        wrapped[key] = (...args: unknown[]) => {
-          try {
-            const w = getWriter();
-            const convertedArgs = w
-              ? args.map((arg) => (typeof arg === 'string' ? w(arg) : arg))
-              : args;
-            const result = (value as Function)(...convertedArgs);
-            if (
-              result != null &&
-              typeof result === 'object' &&
-              rawExports.$stringGetHandle
-            ) {
-              try {
-                return (rawExports.$stringGetHandle as Function)(result);
-              } catch {
-                return result;
-              }
-            }
-            return result;
-          } catch (err) {
-            throw toError(err, rawExports, zena.lastError);
-          }
-        };
-      } else {
-        wrapped[key] = value;
-      }
-    }
-    for (const [key, value] of Object.entries(zena.constructors)) {
-      if (!(key in wrapped)) {
-        wrapped[key] = value;
-      }
-    }
-    return wrapped as WebAssembly.Exports;
-  };
-
   const attach = (instance: WebAssembly.Instance): void => {
-    const exports = wrapExports(instance.exports);
+    const exports = wrapExports(
+      instance.exports,
+      () => zena.lastError,
+      zena.constructors,
+    );
     zena.attach(exports);
     Object.defineProperty(instance, 'exports', {
       value: exports,
