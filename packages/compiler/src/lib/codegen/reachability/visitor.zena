@@ -902,12 +902,17 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       // A test for a class on an operand of a type such as
       // `Marker | String` looks for the instance behind a fat pointer
       // when one can be there (`classCanBeHeldIn`), through
-      // `FatPtrBase` (#layoutTypeTests). Lowering asks the same
-      // question (`LoweringContext.looksForPair`). A nested pattern is
-      // not counted: lowering does not know its operand's type either.
-      if (sourceOpt != null &&
-          classCanBeHeldIn(this.pass.wasm, resolveType(sourceOpt), target)) {
-        this.pass.wasm.classTestOpenSite = true;
+      // `FatPtrBase` (#layoutTypeTests). An `anyref` operand defers
+      // the check until reachability knows every packed interface pair
+      // (#1928).
+      if (sourceOpt != null) {
+        let resolvedSrc = resolveType(sourceOpt);
+        let srcBase = unwrapAliases(getNonNullableType(baseType(resolvedSrc)));
+        if (srcBase is AnyRefType) {
+          this.pass.wasm.anyrefClassTestTargets.push(target);
+        } else if (classCanBeHeldIn(this.pass.wasm, resolvedSrc, target)) {
+          this.pass.wasm.classTestOpenSite = true;
+        }
       }
       return;
     }
@@ -3817,10 +3822,15 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     }
     for (let uw in summary.unwrapUnionPairs) {
       let resolvedSrc = resolveType(uw.sourceType);
+      let srcBase = unwrapAliases(getNonNullableType(baseType(resolvedSrc)));
       for (let ct in uw.targetClasses) {
         let resolvedCt = resolveType(ct);
-        if (resolvedCt is ClassType && classCanBeHeldIn(this.pass.wasm, resolvedSrc, resolvedCt)) {
-          this.pass.wasm.classTestOpenSite = true;
+        if (resolvedCt is ClassType) {
+          if (srcBase is AnyRefType) {
+            this.pass.wasm.anyrefClassTestTargets.push(resolvedCt);
+          } else if (classCanBeHeldIn(this.pass.wasm, resolvedSrc, resolvedCt)) {
+            this.pass.wasm.classTestOpenSite = true;
+          }
         }
       }
     }

@@ -1943,6 +1943,33 @@ function lookupClassMember(ct: ClassType, propName: String) {
   return null;
 }
 
+/**
+ * Looks up the declared type of field or getter `propName` on `ct` or its
+ * superclasses, substituting type arguments at the declaring class.
+ */
+function lookupClassFieldType(ct: ClassType, propName: String): Type | null {
+  var curr: ClassType | null = ct;
+  while (curr != null) {
+    let c = curr;
+    if (let (true, info) = c.members.get(propName)) {
+      if (info is FieldInfo) {
+        return substituteTypeParams(c.typeParameters, c.typeArguments, info.type);
+      }
+    }
+    if (let (true, getter) = c.members.get('get#' + propName)) {
+      if (getter.type is FunctionType) {
+        return substituteTypeParams(
+          c.typeParameters,
+          c.typeArguments,
+          (getter.type as FunctionType).returnType,
+        );
+      }
+    }
+    curr = c.superType;
+  }
+  return null;
+}
+
 /** Looks up a static member on `ct` or its superclass chain. */
 function lookupStaticMember(ct: ClassType, propName: String) {
   var curr: ClassType | null = ct;
@@ -9476,8 +9503,10 @@ final class OpenFunctionLowerer {
           if (mi is MethodInfo) {
             this.#bail('unsupported class pattern property');
           }
-          let propNodeT = this.model.getNodeType(prop.value) ?? this.model.getNodeType(prop.name as Node);
-          let rawFieldT = propNodeT ?? mi?.type;
+          let declFieldT = lookupClassFieldType(targetC as ClassType, pname);
+          let rawFieldT = declFieldT ??
+            this.model.getNodeType(prop.name as Node) ??
+            this.model.getNodeType(prop.value);
           if (rawFieldT == null) {
             this.#bail('unsupported class pattern property');
           }

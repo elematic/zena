@@ -2378,6 +2378,35 @@ export final class WasmModule {
    */
   var classTestOpenSite = false;
   /**
+   * Classes tested or cast from an `anyref` operand. Checked against
+   * `classInterfaceVTables` in `#layoutTypeTests` once reachability has
+   * finished, so `FatPtrBase` is only laid out when a tested class (or
+   * a subclass of it) is actually packed into an interface (#1928).
+   */
+  anyrefClassTestTargets = new GrowableArray<ClassType>();
+
+  /**
+   * Whether reachability packed `target` (or a subclass of `target`) into
+   * any interface fat pointer (`classInterfaceVTables`).
+   */
+  classHasPackedInterface(target: ClassType): boolean {
+    if (let (true, targetInfo) = this.classInfos.get(getClassKey(target))) {
+      let targetStruct = targetInfo.structType;
+      for (let pairKey in this.classInterfaceVTables.keys()) {
+        if (let (true, info) = this.classInfos.get(pairKey.classKey)) {
+          var s: WasmStruct | null = info.structType;
+          while (s != null) {
+            if (s === targetStruct) {
+              return true;
+            }
+            s = s.superStruct;
+          }
+        }
+      }
+    }
+    return false;
+  }
+  /**
    * The struct with one slot per tested interface, holding the
    * class-interface vtable for a class that implements it and null
    * for one that does not; null until a test exists.

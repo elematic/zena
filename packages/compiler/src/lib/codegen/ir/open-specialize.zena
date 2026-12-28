@@ -1455,7 +1455,15 @@ function emitConcreteInst(
       throw new ZirUnsupported('open-specialize: ref_test target not a ref');
     }
     var subject = val;
-    if (target is WasmStruct) {
+    var alreadyUnwrapped = false;
+    if (av >= 0 && av < openBody.b.length && openBody.op(av) == IrOp.call) {
+      let uIdx = openBody.b[av];
+      if (uIdx >= 0 && uIdx < openBody.refTable.length) {
+        let uRef = openBody.refTable[uIdx];
+        alreadyUnwrapped = uRef is OpenRefUnwrapUnionPair || uRef is OpenRefIfaceUnwrap;
+      }
+    }
+    if (target is WasmStruct && !alreadyUnwrapped) {
       let srcOpen = openBody.resultType(av);
       let tgtOpen = openBody.typeTable[bv];
       if (srcOpen is OpenSemantic && tgtOpen is OpenSemantic) {
@@ -1484,8 +1492,16 @@ function emitConcreteInst(
       return val;
     }
     var subject = val;
+    var alreadyUnwrapped = false;
+    if (av >= 0 && av < openBody.b.length && openBody.op(av) == IrOp.call) {
+      let uIdx = openBody.b[av];
+      if (uIdx >= 0 && uIdx < openBody.refTable.length) {
+        let uRef = openBody.refTable[uIdx];
+        alreadyUnwrapped = uRef is OpenRefUnwrapUnionPair || uRef is OpenRefIfaceUnwrap;
+      }
+    }
     let targetStruct = asWasmStruct(targetVt);
-    if (targetStruct != null) {
+    if (targetStruct != null && !alreadyUnwrapped) {
       let srcOpen = openBody.resultType(av);
       let tgtOpen = openBody.typeTable[bv];
       if (srcOpen is OpenSemantic && tgtOpen is OpenSemantic) {

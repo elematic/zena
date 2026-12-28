@@ -589,6 +589,24 @@ export function summarizeOpenBody(
       } else if (op == IrOp.ref_test || op == IrOp.ref_cast) {
         let tIdx = body.b[i];
         if (tIdx >= 0) { activeTypeIds.add(tIdx); }
+        let srcVal = body.a[i];
+        var alreadyUnwrapped = false;
+        if (srcVal >= 0 && srcVal < body.b.length && body.op(srcVal) == IrOp.call) {
+          let uIdx = body.b[srcVal];
+          if (uIdx >= 0 && uIdx < body.refTable.length) {
+            let uRef = body.refTable[uIdx];
+            alreadyUnwrapped = uRef is OpenRefUnwrapUnionPair || uRef is OpenRefIfaceUnwrap;
+          }
+        }
+        if (!alreadyUnwrapped) {
+          let srcOpen = body.resultType(srcVal);
+          let tgtOpen = if (tIdx >= 0 && tIdx < body.typeTable.length) body.typeTable[tIdx] else null;
+          if (srcOpen is OpenSemantic && tgtOpen is OpenSemantic) {
+            summary.genericTests.push(
+              new OpenGenericTestDep(srcOpen.type, tgtOpen.type, op == IrOp.ref_cast),
+            );
+          }
+        }
       }
       if (sources != null && i < sources.nodes.length) {
         let n = sources.nodes[i];
