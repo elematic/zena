@@ -740,7 +740,10 @@ it means.
   value. `readonly (x: i32) => boolean` as a type would let a read-only
   higher-order function (`all`, `any` over an array) exist, and let a
   clause pass an arrow. The cost is the promise on every function type
-  and arrow.
+  and arrow. [sendable-functions.md](./sendable-functions.md),
+  "`readonly` function types", proposes the syntax and the conversion
+  rules, shared with `sendable` function types, and leaves open what a
+  function like `map` should promise.
 - **Finding a measure.** The verifier requires a `decreases` clause
   where it needs termination ([Totality](#totality)). Whether the
   checker can supply one for a structurally decreasing argument, which

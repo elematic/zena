@@ -1,0 +1,711 @@
+# Sendable Functions
+
+## Status
+
+Proposal. None of it is built.
+
+What is built is the design it would replace: a function crosses to a
+worker when it is written as the argument for a parameter of the
+library type `SendableFunction<F>`
+([concurrency.md](./concurrency.md#closures-that-cross)). That design
+checks what a closure captures. It does not check the module variables
+a function uses, so the first example below compiles today.
+
+Two rules in this document are decided, and
+[decision 4 of concurrency.md](./concurrency.md#decisions) records
+both. A function that runs in a worker may not use a module variable
+whose value can change, in its own body or in a function it calls,
+unless the variable is declared as one that each instance has for
+itself. And a closure that runs in a worker may not write to an object
+it captured. The rest is proposed: the syntax, the word for such a
+declaration, the type, and the way the compiler finds the functions a
+worker calls. [Decisions](#decisions) lists each choice with a
+recommendation.
+
+## Overview
+
+A worker is a second instance of the program, with its own copy of
+every module variable ([concurrency.md](./concurrency.md#model)). This
+program counts the files it hashes:
+
+```zena
+var hashed = 0;
+
+function hashFile(path: String): Hash {
+  hashed += 1;
+  return hash(readFile(path));
+}
+
+let hashes = await pool.map(paths, hashFile);
+console.log(`hashed ${hashed} files`); // prints 0
+```
+
+`pool` is a `WorkerPool` of `zena:worker`, and `map` runs `hashFile` in
+the pool's workers. Each worker adds to its own `hashed`. The `hashed`
+of the instance that called `map` stays 0, and nothing in the source
+says why. The same happens when a worker reads a module variable that
+the calling instance has set: the worker sees its own, which still has
+the initial value.
+
+A closure that captures a `var` has the same fault, and the compiler
+already rejects it. This document proposes three things:
+
+1. **A function that runs in a worker may not use an ordinary module
+   `var`.** That covers a read and an assignment, in the function's
+   own body and in every function it calls. `hashFile` above becomes
+   an error at `pool.map`, and the error names `hashed`. Only the
+   first instance of the program can then use `hashed`, so `hashed`
+   has one value in the program. [Terms](#terms) says which `let`s the
+   rule covers too.
+2. **A module variable can be declared as one that each instance has
+   for itself.** The task queue of `zena:async` and a table that a
+   function fills on first use are meant to exist once in each
+   instance. The declaration says so, here with the word `local`, and
+   a function that runs in a worker may use such a variable.
+3. **`sendable` is a modifier of a function type.** A function value
+   has the type `sendable () => R` when the compiler has made the
+   checks of this document on it, and an instance can then send it to
+   another. `pool.run` takes one:
+
+   ```zena
+   run<R extends Sendable>(work: sendable () => R): Future<R>;
+   ```
+
+   A value of this type can be kept in a variable or a field, returned
+   from a function, and called like any function. The library type
+   `SendableFunction<F>` goes away.
+
+`sendable` is written only in a function type and before an arrow
+function. The check of the first rule follows calls into function
+declarations, methods and members of interfaces, and none of those
+takes a modifier. [Reach](#reach) says how the compiler follows the
+calls.
+
+## Terms
+
+- **Instance.** One running copy of the program's Wasm module. The
+  program starts as one instance, the **first instance**, and each
+  worker is another.
+- **Module variable.** A variable declared at the top level of a
+  library.
+- **Module state.** A module variable, or a `static` field of a
+  class, whose value can be different at two moments. That is every
+  `var`, and a `let` whose type has something in it that can be
+  assigned: a `HashMap`, a growable array, an object of a class with a
+  `var` field. A `let` of a type with nothing to assign, such as a
+  number, a `String` or a record of them, is a **constant** and is not
+  module state. The compiler decides this from the type, and it
+  already does so for the purity rules
+  ([pure-functions.md](./pure-functions.md#the-rule), "state read").
+  The rules of this document are about module state. Where an example
+  says "module variable", the variable is a `var`.
+- **Local** and **ordinary.** Module state is local when its
+  declaration says that each instance has its own, and ordinary
+  otherwise.
+- **Sendable**, with a capital. The interface of `zena:worker` for a
+  value that can be copied into a message
+  ([concurrency.md](./concurrency.md#sendable-types)). A number, a
+  `String` and a class that declares it are Sendable. A function is
+  not.
+- **A function that crosses.** A function value that one instance
+  sends, so that another instance runs its code. The closure in
+  `pool.run(() => hashFile(path))` crosses.
+- **Function id.** A number that the compiler gives a function. Every
+  instance runs the same module, so the number names the same function
+  in each. `FunctionId<F>` is the type of the id of a function of type
+  `F`
+  ([concurrency.md](./concurrency.md#how-a-function-reference-reaches-the-worker)).
+- **Entry function.** The function that a new worker runs first. The
+  program names it when it starts the worker, with a `FunctionId<F>`.
+- **Crossing point.** A place in the source where a function gets a
+  type that lets it run in another instance: a `sendable` function
+  type, or `FunctionId<F>`. The compiler makes its checks there,
+  whether or not the program sends the function later.
+- **Reach.** All the code that can run in a worker.
+  [Reach](#reach) says how the compiler collects it.
+
+## The `sendable` function type
+
+`sendable` is written before a function type:
+
+```zena
+sendable () => Hash
+sendable (item: String) => Future<Hash>
+```
+
+A value of the type `sendable F` is a function that an instance can
+send. Where the value was made, the compiler knew which code the
+function runs and which values it captured, and it checked the
+function against [the rules](#what-the-compiler-checks).
+
+### Where a value of the type comes from
+
+There are four ways to get one. Each of the first three is a crossing
+point.
+
+- **An arrow function written where the type is expected.** The
+  argument of `pool.run` is the common case. An annotated variable, a
+  field and a `return` work the same way:
+
+  ```zena
+  function hashTask(path: String): sendable () => Hash {
+    return () => hashFile(path);
+  }
+  ```
+
+- **An arrow function with `sendable` before it**, as `async` is
+  written before one. Its type is `sendable () => Hash` here, without
+  an annotation:
+
+  ```zena
+  let work = sendable () => hashFile(path);
+  let hash = await pool.run(work);
+  ```
+
+- **The name of a top-level function, where the type is expected.**
+  `pool.map(paths, hashFile)` passes `hashFile` for a parameter of type
+  `sendable (item: String) => Hash`.
+- **A value that already has the type.** A function with a `sendable`
+  parameter can pass its argument on, store it, or put it in an array
+  of type `Array<sendable () => Hash>`.
+
+A value of an ordinary function type never becomes `sendable`. In
+`let f = () => hashFile(path); pool.run(f)`, the type of `f` is
+`() => Hash`, which does not say what `f` captured. That is an error
+today too. Today the author has to move the closure into the call. With
+this design the author can also write `sendable` before the arrow.
+
+Starting a worker does not change. The function that starts one keeps
+taking a `FunctionId<F>` for the entry function, and the place where a
+function's name becomes a `FunctionId<F>` is a crossing point with the
+same checks.
+
+### How a value of the type is used
+
+`sendable F` is a subtype of `F`. A `sendable () => Hash` can be
+called, and it can be passed to any function that takes a
+`() => Hash`. A call runs it in the calling instance, as for any
+function value.
+
+When the type is first built, only `zena:worker` sends a value of it.
+`run` and `map` write the function to a message, and the other
+instance reads it back as a function
+([Representation](#representation)). `serve`, which is planned
+([concurrency.md](./concurrency.md#stage-5-worker-apis)), will do the
+same. A `sendable` function is not Sendable then, so a channel cannot
+carry one and a closure that crosses cannot capture one.
+[Decision 5](#decisions) is whether that changes later.
+
+A value of one `sendable` type cannot be used as a value of another
+`sendable` type at first: a `sendable () => Dog` is not a
+`sendable () => Animal`. The message holds a function id. The
+receiving instance looks the function up by the id and checks that it
+has the type the receiving code names, and that check passes only for
+the function's exact type.
+
+concurrency.md has two rules for an argument whose type differs from
+the parameter's, and both stay:
+
+- An arrow function written for a `sendable () => i32` may return a
+  value of a refinement type of `i32`, such as the length of a string,
+  which is a `NonNegative`. The closure is compiled as a `() => i32`,
+  so no subtype rule is involved.
+- The name of a generic function `same<T>(value: T): T`, written for a
+  `sendable (value: i32) => i32`, stands for `same<i32>`.
+
+### What the compiler checks
+
+The compiler checks three things.
+
+**What the function captures.** This is checked at the crossing point,
+and these rules are built today:
+
+- Each captured variable is a `let` of a Sendable type. The other
+  instance gets a copy of its value.
+- A captured `var` is an error.
+- A captured function value is an error, because a function is not
+  Sendable. So a closure that crosses cannot call a second closure
+  that captured a `var`.
+- Three kinds of closure are errors today, and each waits for more
+  work in the compiler: one that captures `this`, one that captures an
+  `Own<T>`, and one written in a generic function.
+
+**Which module state a worker can use.** No body in the
+[reach](#reach) reads or assigns ordinary module state. This is new.
+[Module state](#module-state) and [Reach](#reach) describe it.
+
+**What the function writes.** A closure that crosses may not write to
+an object that it reaches from a captured variable, through any number
+of fields, in its body or in a function it calls. The worker would
+change its copy, and the object in the instance that sent the closure
+would stay as it was. This rule is decided and not built
+([concurrency.md](./concurrency.md#closures-that-cross)). It is
+checked for each closure by itself: the compiler follows the objects
+that the closure's captured variables hold through the calls the body
+makes. The compiler's analysis of writes follows the objects that a
+function's parameters hold, and it cannot follow a closure's captured
+variables yet. One cost is known: a closure that sorts the array it
+captured and returns it is an error, and the author has to call a
+function that returns a sorted copy.
+
+A write through a parameter is proposed to be allowed
+([decision 6](#decisions)). In
+`pool.map(buffers, (buffer) => fill(buffer))`, each worker fills its
+own copy of a buffer, and the arrays in `buffers` stay as they were.
+That write is lost as a write through a captured variable is. The
+recommendation rests on how the two read. A captured variable has the
+name of a variable a few lines above the closure, and a reader expects
+a write to it to show there. A parameter is a new name for a value
+that the function was handed. Forbidding the write would also make a
+top-level function an error at `pool.map` whenever it writes to its
+parameter.
+
+## Module state
+
+### Local and ordinary
+
+Module state is ordinary unless its declaration says `local`:
+
+```zena
+var hashed = 0; // ordinary
+
+local var queue: TaskQueue | null = null; // each instance has its own
+local let interned = new HashMap<String, Symbol>();
+```
+
+Both kinds are compiled the same way, and at run time every instance
+has its own copy of both. The word changes what the compiler accepts:
+
+- Code that runs in a worker can use a variable declared `local`. It
+  uses the variable of the instance it runs in.
+- Code that runs in a worker cannot use ordinary module state. So only
+  the first instance uses it, and it has one value in the program.
+
+`local` is for state that belongs to an instance by design:
+
+- The state of a library that every instance runs for itself. The task
+  queue of `zena:async` is one case. Every `await` uses it, and each
+  instance schedules its own tasks.
+- A value that a function computes on first use and keeps. The case
+  mapping tables of `zena:core` are filled that way. Each instance
+  fills its own, with the same contents.
+- A cache for each worker. A parser that runs on a pool can keep a
+  table of interned names in each worker.
+
+A `static` field of a class takes the word in the same way:
+`static local var`.
+
+A program with no crossing point is not checked, and its module
+variables need no word. Nothing makes the author of a package write
+the word either, when the package has no crossing point of its own. A
+program that calls the package from a worker then gets the error, so a
+package that is meant to be used from workers marks the state that
+each instance should have.
+
+A constant can still differ between instances in one case. A module
+`let` is initialized in each instance, when the instance first reads
+it. `let started = now()` holds a number, so it is a constant, and
+each instance has its own time in it. The proposed rule: a `let` whose
+initializer calls a host function or reads local state counts as
+module state, so code that runs in a worker can read it only when it
+is declared `local`.
+
+Kotlin/Native's first memory model had the same two kinds. A top-level
+variable could be used only from the main thread unless it was
+annotated `@ThreadLocal`, and a use from another thread failed when
+the program ran.
+
+### The error
+
+The error is reported at a crossing point. It names the variable, and
+the calls that lead to it when there are any. For the overview's
+program, and for the same program with a closure:
+
+```
+main.zena:8:35: 'hashFile' crosses to another instance, and it assigns
+the module variable 'hashed'. Each instance has its own 'hashed'.
+Declare it 'local var' if that is meant.
+
+main.zena:8:32: This closure crosses to another instance, and it calls
+'hashFile', which assigns the module variable 'hashed'. Each instance
+has its own 'hashed'. Declare it 'local var' if that is meant.
+```
+
+The compiler already writes such a chain of calls in another error:
+the one for a `spec` clause that calls a function which changes
+something
+([open-effects.zena](../../packages/compiler/src/lib/codegen/ir/open-effects.zena)).
+
+When the variable is in a package that the author cannot change, the
+function cannot run in a worker. That is the right answer when the
+package relies on one value for the whole program. When the package
+means the variable as a cache, the fix is the word `local` in the
+package.
+
+### The standard library and the compiler
+
+The standard library declares 45 module `var`s in 19 files, and eight
+module `let`s that hold a map or an array. Most are in libraries that
+a worker's code uses: the task queue and the current scope of
+`zena:async`, the stream state of the WASI layer, the output streams
+of `console`, the preopened directories of `zena:fs`, the case mapping
+tables, the step counter of `zena:regex`. Going by their declarations,
+each of the 53 is state that an instance keeps for itself, and each
+gets the word `local`. Their uses have not been read one by one, and
+that is part of the work.
+
+The compiler's library sources declare 61 module `var`s in 15 files.
+Its `let`s have not been counted. The compiler is planned to run its
+front end on workers
+([concurrency.md](./concurrency.md#the-compiler-as-a-client)). When it
+does, each variable that the workers' code uses has to be read, to
+decide whether it gets the word or the code changes.
+
+The bootstrap compiler has to accept the word before the standard
+library can use it, so the word is added in one change and used in the
+next ([bootstrapping.md](./bootstrapping.md)).
+
+## Reach
+
+The **reach** is all the code that can run in a worker. The compiler
+collects one reach for the program. It starts with the body of every
+function at a crossing point and adds, until nothing new is found:
+
+1. the body that a call in the reach names. A call of a function by
+   its name names one body, and so does a call of a method that no
+   subclass can override. A constructor, a field's initializer, a
+   getter, a setter and an operator are bodies that a call names in
+   the same way;
+2. the body of each closure that a body in the reach creates, and of
+   each function that a body in the reach uses as a value;
+3. for a call through an interface, or of a method that a subclass can
+   override: that method in each class that a worker can have an
+   object of;
+4. the initializer of each module variable that a body in the reach
+   reads.
+
+For rule 3, a worker can have an object of a class in two cases:
+
+- A body in the reach constructs one.
+- One can arrive in a message. Code in a worker reads a message as a
+  value of a type that the source states: the type of a variable that
+  a closure captured, a parameter type of a function that crosses, or
+  the item type of a channel. The classes that can arrive are the
+  classes that a value of that type can hold: the type's own class,
+  the classes of its fields, and so on through their fields. For an
+  interface that extends `Sendable` they are the classes of the
+  program that implement it.
+
+A read or an assignment of ordinary module state in any of these
+bodies is the error. The compiler reports it at the first crossing
+point from which it found a chain of calls to the body. For a body
+that rule 3 added, the chain ends with the call through the interface.
+
+### Calls through function values and interfaces
+
+A call of a function value adds nothing to the reach by itself. Take a
+closure that crosses and maps over an array:
+
+```zena
+pool.run(() => lines.map((line) => line.trim()));
+```
+
+`map` calls its parameter, and the body of `map` does not say which
+function that is. The reach still has the function's body. Every
+function value in a worker got there in one of two ways. Either code
+that ran in the worker created it, and then rule 2 added its body:
+here the outer closure creates `(line) => line.trim()`. Or it arrived
+in a message as a `sendable` function, and then its body was a
+starting point of the reach. A function value cannot arrive in any
+other way, because an ordinary function is not Sendable.
+
+The same holds for objects. An object in a worker was constructed by
+code that ran in the worker, or it was built from a message, and rule
+3 counts the class in both cases. So a `for` loop over a `HashMap`
+calls the iterator of `HashMap`, and the reach has that method.
+
+The reach is one for the program because a worker runs many functions
+that crossed, one after another, and they can share objects. Suppose
+one call stores an object in a `local` variable, and a later call
+reads the variable and calls a method of the object through an
+interface. The class was constructed by the first call's code, and the
+method is called by the second's. With one reach, both are in it.
+
+One reach costs two things. An iterator class that only one pool's
+code constructs counts for every loop through an interface in every
+worker's code, so an error can name a method that the worker in
+question never calls. And a function at a crossing point is checked
+even when the program never sends it.
+
+The argument of this section is why the design has no `sendable`
+modifier for a function declaration, a method or an interface member.
+[pure-functions.md](./pure-functions.md) needs `readonly` on an
+interface member for a similar check, because a function that promises
+to change nothing can be handed any object by its caller. A worker has
+only the objects and functions that code in the reach made or that a
+message brought, and the reach accounts for both.
+
+A function that crosses can call a host function, which is a function
+that the program imports from the runtime, such as the one that reads
+a file. A host function has no body in the program, and it acts on the
+instance that calls it: a worker that reads a file uses its own
+descriptors.
+
+### Where the check runs
+
+The check needs the bodies of every library that the reach touches. It
+runs after every library of the compilation has been type-checked, as
+the check of `spec` clauses does. Both work on the form that the
+compiler turns a checked body into before it generates code. For each
+function in that form the compiler already records which module
+variables the function and the functions it calls read and assign,
+with the call that explains each one
+([open-writes.zena](../../packages/compiler/src/lib/codegen/ir/open-writes.zena)).
+
+`zena check` on a library collects the reach with the classes that the
+library and its imports have. A build of a program collects it again
+with the whole program. So a program can get an error at a crossing
+point inside a package it depends on. Suppose the package sends a
+value of a Sendable interface to a worker and calls a method on it
+there, and the program has a class that implements the interface with
+a method that uses ordinary module state. The error then names the
+program's method and variable. A design with a declared promise would
+report this at the program's class
+([A promise in signatures](#a-promise-in-signatures)).
+
+A closure written in a generic function is not supported yet. When it
+is, the closure has a body for each set of type arguments that the
+program uses, and each of those bodies is a starting point of the
+reach.
+
+## Representation
+
+This section is a sketch, and none of it is measured.
+
+A function value is a closure: a struct with a function reference and
+a context that holds the captured values
+([closure-dispatch.md](./closure-dispatch.md)). A `sendable` function
+value can be a subtype of that struct with a third field. The third
+field refers to a description that the compiler makes once for each
+crossing point. The description has two parts:
+
+- the function id of the closure's maker. The maker is the function
+  that builds the closure again in the other instance from the
+  captured values. The compiler makes one for each closure that
+  crosses today
+  ([concurrency.md](./concurrency.md#closures-that-cross));
+- a function that writes the captured values from the context to a
+  message.
+
+A call reads the function reference and the context, as for any
+closure. Code that holds the value as an ordinary function type does
+not know about the third field. `zena:worker` writes a `sendable`
+function to a message through the third field, and reads one from a
+message as a `sendable F`, with two operations that the compiler
+provides only to it.
+
+A top-level function passed by name becomes a closure with an empty
+context. Its description holds the function's own id in place of a
+maker's, and writes no values.
+
+Today a `SendableFunction<F>` holds a tuple of the captured values
+beside the closure's context. With this representation the values are
+stored once. They are still copied when the function is written to a
+message, and not when the closure is created.
+
+## `readonly` function types
+
+A function type cannot say that a function is read-only, as it cannot
+say today that a function can be sent. A function declaration and a
+member can be declared `readonly`, which promises that a call changes
+nothing that existed before it. For a call that can run only one body,
+the compiler works the answer out from the body without a declaration.
+An ordinary function type makes no promise, so a read-only function
+cannot call a function value
+([pure-functions.md](./pure-functions.md#open-questions), "Function
+types").
+
+The syntax and the conversions proposed above for `sendable` work for
+`readonly` too:
+
+- `readonly (item: T) => boolean` is a function type.
+- An arrow function written where that type is expected is checked as
+  a read-only body and has the type. So is an arrow with `readonly`
+  before it.
+- The name of a function that is read-only converts where the type is
+  expected.
+- `readonly F` is a subtype of `F`, and a value of an ordinary function
+  type never becomes `readonly`.
+- A type can have both modifiers: `readonly sendable (item: T) => R`.
+
+The check differs. A read-only function runs in the same instance as
+its caller, and the caller can hand it any function value. So the
+argument of [Reach](#reach) does not hold for it, and a read-only
+function that calls its parameter needs the promise in the parameter's
+type:
+
+```zena
+readonly function all<T>(items: Array<T>, test: readonly (item: T) => boolean): boolean
+```
+
+`all` cannot be given an arrow that writes. That suits a function
+that contract clauses call. It does not suit `map` and `filter`, which
+take any function. The compiler has the body of `map`, so at each call
+of `map` it could treat the call as read-only when the function passed
+to it is. pure-functions.md has not decided that, and this document
+does not either.
+
+Recommendation: build `sendable` first, because workers need it now.
+Add `readonly` function types with the same parser and conversion code
+when a contract clause has to pass an arrow function to a read-only
+function.
+
+## Isolated functions
+
+[isolated-functions.md](./isolated-functions.md) proposes a type
+`Isolated<Target, Fn>` for a function that runs somewhere else: on a
+worker, on the ZenaFX window thread, as a shader or as a macro. Its
+open questions ask whether the type is written as a generic type or as
+a modifier of a function type, and they give `sendable (x: T) => R` as
+an example.
+
+This document is the worker case of that proposal, written as a
+modifier. If the general type is built too, `sendable F` is another
+way to write `Isolated<Worker, F>`, and the rules here are the rules
+of the `Worker` target: a captured variable is a `let` of a Sendable
+type, a module variable is local or a constant, and host functions are
+allowed. That proposal left open whether a worker function may use
+module variables. This document answers it.
+
+## Alternatives considered
+
+### A promise in signatures
+
+`sendable` would also be written on function declarations, on methods
+and on interface members, as `readonly` is. There it would mean that
+the function uses no ordinary module state. A call through an
+interface would be allowed in a worker only when the member says
+`sendable`, and every class that implements the member would be held
+to it.
+
+This reports an error at the class that breaks the promise, and a
+package's public promise is in its source.
+
+It costs a modifier on almost every member of the standard library's
+interfaces, starting with `Iterator.next`, since a `for` loop over
+anything but an array calls it. A function that calls its parameter
+needs more. `map` would have to take a `sendable (item: T) => U` to be
+callable in a worker, and then `map` could no longer take an ordinary
+closure. So the signature of `map` would have to say that `map` keeps
+the promise when its argument does, and so would the signature of
+every interface member that takes a function. pure-functions.md
+considered signatures that track what a function does, and turned them
+down because they change every function type and most of the standard
+library's signatures.
+
+[Reach](#reach) gives the same guarantee without the modifier. The
+promise can be added later for the boundary of a package, if errors
+reported inside a dependency turn out to be a problem.
+
+### The rule on the variable alone
+
+Under this alternative every module variable that a program with
+workers uses would have to carry a word, and the compiler would not
+check which functions use it.
+
+Rust works this way. It checks what a closure captured before a thread
+runs it, and it has no rule for the functions that the closure calls.
+Its rule for a global is on the variable: a `static` has to be safe to
+share between threads, and a variable for each thread is declared with
+`thread_local!`. Swift 6 also puts its rule on the variable.
+
+In Rust a `static` is one variable that every thread sees, so the rule
+on it has something to protect. Zena has no shared variable. Every
+module variable is one per instance, and a word on it could only
+repeat that. `hashFile` in the overview would still compile and still
+count in each worker. In this design the check of the reach is what
+makes an ordinary variable different: no worker can use it.
+
+### Module variables allowed
+
+Each instance has its own module variables and the compiler says
+nothing. Dart's isolates and JavaScript's workers do this, and it is
+what concurrency.md recommended before. A cache for each worker needs
+no word. It was decided against because the overview's program
+compiles and prints 0.
+
+### A check of the body only
+
+The compiler would reject a function that crosses when its own body
+names an ordinary module variable, and would not follow calls. That is
+a small change to the capture check. One helper function defeats it:
+`() => bump()` compiles when `bump` assigns the variable. An author
+who passes the check by accident is told that the code is safe when it
+is not.
+
+### A decorator
+
+`@sendable` before an arrow function could mark a crossing point. A
+decorator cannot be written in a type, so a parameter, a field and a
+result would still need a type for a function that can be sent. The
+other promises that a caller sees, `async` and `readonly`, are
+keywords, and `sendable` follows them.
+
+### A generic type
+
+`SendableFunction<F>` could stay as the surface, with the check of
+module state added at its conversions. It is a type, so a signature
+can already say that a parameter takes a function that can be sent.
+What it lacks is the subtype relation: a `SendableFunction<F>` cannot
+be called, and it cannot be passed where an `F` is expected. A value
+of it can only be made by writing a closure or a function's name as an
+argument.
+
+### Every closure sendable when it can be
+
+Rust infers `Send` for every closure from what it captures. The
+compiler could give every arrow function that passes the checks a
+`sendable` type without being asked. Each such closure needs a maker
+and a function that writes its captured values, which is code that
+most closures would never use. The checks would also run for every
+closure in every program.
+
+## Decisions
+
+The first option of each row is the decision where the row is decided,
+and the recommendation where it is not. Row 1 is decided. The others
+are open, and the sections above describe the first option of each.
+The decided rule for a write through a captured value has no row here:
+it is part of decision 4 of concurrency.md.
+
+| #   | Question                                                        | Options                                                                                                                                                                                                                                                                                                                                      |
+| --- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | What code that runs in a worker may do with module state        | **It may not read or assign ordinary module state, in the body of a function that crosses or in anything that body calls.** / Only the body is checked: one helper function defeats it. / Module variables are allowed: lost writes compile.                                                                                                 |
+| 2   | How the check treats a call whose target the body does not name | **By reach: every function value and object in a worker was made by code in the reach or came in a message.** No modifier on declarations or interface members. / A declared promise, `sendable` on interface members and on the types of function parameters: errors at the class that breaks it, and a modifier on most interface members. |
+| 3   | How a program writes the type of a function that can be sent    | **A modifier of a function type, `sendable (item: A) => R`,** a subtype of the ordinary type, with `sendable` before an arrow for a value that has no annotation. / The library type `SendableFunction<F>`, as built. / Only the generic type `Isolated<Worker, F>` of isolated-functions.md, with no modifier.                              |
+| 4   | The word for module state that each instance has its own of     | **`local`**, after "thread-local": `local var`, `local let`, `static local var`. It can be misread as a variable inside a function. / `worker var`: the first instance has one too, and it is not called a worker. / A decorator, `@local`.                                                                                                  |
+| 5   | Whether a `sendable` function is a Sendable value               | **Yes, in a later step.** A channel could then carry one, a record could hold one, and a closure that crosses could capture one. / No: a function crosses only through `zena:worker`'s own functions, as today.                                                                                                                              |
+| 6   | A write through a parameter of a function that crosses          | **Allowed.** A parameter is a new name for a value the function was handed, and a top-level function that writes to its parameter can be passed by name. / An error, as a write through a captured value is: the write is lost in the same way.                                                                                              |
+| 7   | A module `let` whose initializer calls a host function          | **It counts as module state,** so worker code reads it only when it is `local`. / It is a constant when its type is: `let started = now()` then has a different value in each instance and nothing says so.                                                                                                                                  |
+| 8   | When `readonly` function types are built                        | **After `sendable`, when a contract clause has to pass an arrow function,** with the same syntax and conversion rules. / Together with `sendable`. / Not at all: a read-only function stays unable to call a function value.                                                                                                                 |
+
+## Implementation order
+
+1. Parse `local` on a module variable and on a `static` field, and
+   record it on the declaration. Nothing is checked yet. Then the
+   checked-in bootstrap compiler is replaced by one that knows the
+   word ([bootstrapping.md](./bootstrapping.md)).
+2. Write `local` on the module state of the standard library.
+3. The check of the reach, at the places that are crossing points
+   today: an argument for a `SendableFunction<F>` parameter and an
+   argument for a `FunctionId<F>` parameter. The error has the chain
+   of calls. This step gives the overview's program its error, and it
+   does not depend on the steps after it.
+4. The `sendable` function type: the parser, the type and its subtype
+   rule, the conversions, and the representation. `run` and `map` take
+   it, and `SendableFunction<F>` is removed.
+5. The error for a write through a captured value.
+6. A `sendable` function as a Sendable value, if decision 5 is yes.
+
+Each step lands with tests under `tests/language/`, and steps 3 and 4
+with changes to the language reference and the website.
