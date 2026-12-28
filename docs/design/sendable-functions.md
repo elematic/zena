@@ -2,25 +2,29 @@
 
 ## Status
 
-Proposal. None of it is built.
+Proposal. Its first step is built: a module variable and a `static`
+field can be declared `local`, and the compiler records the word on the
+declaration ([Module state](#module-state)). Nothing checks the word
+yet.
 
-What is built is the design it would replace: a function crosses to a
-worker when it is written as the argument for a parameter of the
-library type `SendableFunction<F>`
+A program still sends a function with the design this document would
+replace: a function crosses to a worker when it is written as the
+argument for a parameter of the library type `SendableFunction<F>`
 ([concurrency.md](./concurrency.md#closures-that-cross)). That design
 checks what a closure captures. It does not check the module variables
 a function uses, so the first example below compiles today.
 
-Two rules in this document are decided, and
-[decision 4 of concurrency.md](./concurrency.md#decisions) records
-both. A function that runs in a worker may not use a module variable
+Four things in this document are decided.
+[Decision 4 of concurrency.md](./concurrency.md#decisions) records two
+rules. A function that runs in a worker may not use a module variable
 whose value can change, in its own body or in a function it calls,
 unless the variable is declared as one that each instance has for
 itself. And a closure that runs in a worker may not write to an object
-it captured. The rest is proposed: the syntax, the word for such a
-declaration, the type, and the way the compiler finds the functions a
-worker calls. [Decisions](#decisions) lists each choice with a
-recommendation.
+it captured. The word for such a declaration is `local`, and the
+compiler finds the functions a worker calls by [reach](#reach). The
+rest is proposed: the syntax of the function type, what a function may
+do with its parameters, and which `let`s count as module state.
+[Decisions](#decisions) lists each choice with a recommendation.
 
 ## Overview
 
@@ -673,8 +677,9 @@ closure in every program.
 ## Decisions
 
 The first option of each row is the decision where the row is decided,
-and the recommendation where it is not. Row 1 is decided. The others
-are open, and the sections above describe the first option of each.
+and the recommendation where it is not. Rows 1, 2 and 4 are decided.
+The others are open, and the sections above describe the first option
+of each.
 The decided rule for a write through a captured value has no row here:
 it is part of decision 4 of concurrency.md.
 
@@ -694,7 +699,7 @@ it is part of decision 4 of concurrency.md.
 1. Parse `local` on a module variable and on a `static` field, and
    record it on the declaration. Nothing is checked yet. Then the
    checked-in bootstrap compiler is replaced by one that knows the
-   word ([bootstrapping.md](./bootstrapping.md)).
+   word ([bootstrapping.md](./bootstrapping.md)). This step is built.
 2. Write `local` on the module state of the standard library.
 3. The check of the reach, at the places that are crossing points
    today: an argument for a `SendableFunction<F>` parameter and an

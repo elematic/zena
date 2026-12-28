@@ -189,6 +189,24 @@ lazily on first read rather than at module startup:
 - Constant literals and fieldless zero-arg `new C()` singletons compile directly
   to WebAssembly constant globals.
 
+### `local` Variables
+
+`local` marks a library variable or a `static` field that each instance of the
+program (the first one and each worker) is meant to have for itself:
+
+```zena
+local var requests = 0;
+
+class Registry {
+  static local var count: i32 = 0;
+}
+```
+
+It goes after `export` and `static`, and is an error on a variable inside a
+function or a field that is not `static`. The word is recorded and changes
+nothing yet; it is for a rule that refuses other library variables in code that
+runs in a worker.
+
 ### Library-Level Accessors
 
 Top-level getters and setters use the same syntax as class accessors:
