@@ -1,0 +1,154 @@
+// @mode: run
+// @result: 0
+// A cast (`as T`) or test (`is T`) against a type parameter evaluates
+// the `where` conditions when `T` is instantiated with a refinement type (#1734).
+
+import {ContractError} from 'zena:core';
+
+type NonEmpty = String where (self != '');
+type Positive = i32 where (self > 0);
+type Even = Positive where (self % 2 == 0);
+
+// Only the refinement condition calls this helper (reachability check).
+function isPort(n: i32): boolean {
+  return n > 0 && n <= 65535;
+}
+type Port = i32 where (isPort(self));
+
+type OrderedPair = (i32, i32) where (self[0] <= self[1]);
+type AliasNonEmpty = NonEmpty;
+type Ordered = {lo: i32, hi: i32} where (self.lo <= self.hi);
+
+function pick<T extends String>(value: String): T {
+  return value as T;
+}
+
+function holds<T extends String>(value: String): boolean {
+  return value is T;
+}
+
+function outerPick<T extends String>(value: String): T {
+  return pick<T>(value);
+}
+
+function castInt<T extends i32>(n: i32): T {
+  return n as T;
+}
+
+function testInt<T extends i32>(n: i32): boolean {
+  return n is T;
+}
+
+function castPair<T extends (i32, i32)>(pair: (i32, i32)): T {
+  return pair as T;
+}
+
+function testPair<T extends (i32, i32)>(pair: (i32, i32)): boolean {
+  return pair is T;
+}
+
+function castOrdered<T extends {lo: i32, hi: i32}>(r: {lo: i32, hi: i32}): T {
+  return r as T;
+}
+
+function testOrdered<T extends {lo: i32, hi: i32}>(r: {lo: i32, hi: i32}): boolean {
+  return r is T;
+}
+
+function testAny<T extends String>(value: anyref): boolean {
+  return value is T;
+}
+
+final class Box {}
+
+final class Caster<T extends String> {
+  cast(s: String): T {
+    return s as T;
+  }
+
+  test(s: String): boolean {
+    return s is T;
+  }
+}
+
+function failsContract(action: () => void, expected: String): boolean {
+  try {
+    action();
+    return false;
+  } catch (e) {
+    return e is ContractError && e.message == expected;
+  }
+}
+
+export function main(): i32 {
+  // 1. String refinement vs plain String specializations coexist.
+  if (pick<String>('') != '') { return 1; }
+  if (!holds<String>('')) { return 2; }
+  if (pick<NonEmpty>('ok') != 'ok') { return 3; }
+  if (!holds<NonEmpty>('ok')) { return 4; }
+  if (holds<NonEmpty>('')) { return 5; }
+  if (!failsContract(() => { pick<NonEmpty>(''); }, "NonEmpty requires (self != '') does not hold")) {
+    return 6;
+  }
+
+  // 2. Forwarded generic parameter preserves refinement specialization.
+  if (outerPick<NonEmpty>('hi') != 'hi') { return 7; }
+  if (!failsContract(() => { outerPick<NonEmpty>(''); }, "NonEmpty requires (self != '') does not hold")) {
+    return 8;
+  }
+
+  // 3. Nested integer refinements check outer then inner conditions.
+  if (castInt<Even>(4) != 4) { return 9; }
+  if (testInt<Even>(0) || testInt<Even>(3) || !testInt<Even>(4)) { return 10; }
+  if (!failsContract(() => { castInt<Even>(0); }, 'Positive requires (self > 0) does not hold')) {
+    return 11;
+  }
+  if (!failsContract(() => { castInt<Even>(3); }, 'Even requires (self % 2 == 0) does not hold')) {
+    return 12;
+  }
+
+  // 4. Refinement calling a helper function (reachability).
+  if (castInt<Port>(80) != 80) { return 13; }
+  if (!testInt<Port>(80) || testInt<Port>(0) || testInt<Port>(70000)) { return 14; }
+  if (!failsContract(() => { castInt<Port>(0); }, 'Port requires (isPort(self)) does not hold')) {
+    return 15;
+  }
+
+  // 5. Generic class methods casting/testing against class type parameter.
+  let cStr = new Caster<String>();
+  let cNe = new Caster<NonEmpty>();
+  if (cStr.cast('') != '' || !cStr.test('')) { return 16; }
+  if (cNe.cast('yes') != 'yes' || !cNe.test('yes') || cNe.test('')) { return 17; }
+  if (!failsContract(() => { cNe.cast(''); }, "NonEmpty requires (self != '') does not hold")) {
+    return 18;
+  }
+
+  // 6. Tuple refinement, record refinement, and transparent alias over refinement.
+  let goodPair = (1, 5);
+  let badPair = (5, 1);
+  if (castPair<OrderedPair>(goodPair)[1] != 5) { return 19; }
+  if (testPair<OrderedPair>(badPair) || !testPair<OrderedPair>(goodPair)) {
+    return 20;
+  }
+  if (!failsContract(() => { castPair<OrderedPair>(badPair); }, 'OrderedPair requires (self[0] <= self[1]) does not hold')) {
+    return 21;
+  }
+  if (pick<AliasNonEmpty>('alias') != 'alias' || holds<AliasNonEmpty>('')) { return 25; }
+  if (!failsContract(() => { pick<AliasNonEmpty>(''); }, "NonEmpty requires (self != '') does not hold")) {
+    return 26;
+  }
+  let goodRec = {lo: 1, hi: 5};
+  let badRec = {lo: 5, hi: 1};
+  if (castOrdered<Ordered>(goodRec).hi != 5) { return 27; }
+  if (!testOrdered<Ordered>(goodRec) || testOrdered<Ordered>(badRec)) { return 28; }
+  if (!failsContract(() => { castOrdered<Ordered>(badRec); }, 'Ordered requires (self.lo <= self.hi) does not hold')) {
+    return 29;
+  }
+
+  // 7. Widened anyref tested against refined type parameter.
+  if (testAny<NonEmpty>(new Box() as anyref)) { return 22; }
+  if (testAny<NonEmpty>('' as anyref)) { return 23; }
+  if (!testAny<NonEmpty>('hi' as anyref)) { return 24; }
+
+  return 0;
+}

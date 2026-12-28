@@ -132,7 +132,9 @@ a bare type parameter too.
 enum by its backing type, except for the aliases that decide what a
 body may do with a value (`specializesApart`): `Borrow<R>` and
 `Unmanaged<R>` on a restricted type, which key apart from `Own<R>` (that
-is, `R`), and `Scoped<T>`, which keys apart from `T`. So `C<Own<R>>`,
+is, `R`), `Scoped<T>`, which keys apart from `T`, and refinement types
+(`ta.predicate != null`), which key apart from their base so `as T` and
+`is T` evaluate their `where` conditions (#1734). So `C<Own<R>>`,
 `C<Borrow<R>>` and `C<Unmanaged<R>>` are three specializations of `C`
 with one layout, and a body's `T` names its instantiation's own handle.
 See owner-futures.md §"Specialization".

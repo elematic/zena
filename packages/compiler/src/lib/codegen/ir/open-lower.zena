@@ -7793,7 +7793,15 @@ final class OpenFunctionLowerer {
         dst is TypeParameterType || dst is InlineParamType ||
         typeContainsTypeParameter(src) || typeContainsTypeParameter(dst) ||
         isWithDefaultType(src) || isWithDefaultType(dst)) {
-      let aref = this.b.addRef(new OpenRefGenericAs(src, dst));
+      let checkRef = this.model.refinementChecksOf(asExpr) == null &&
+          (dst is TypeParameterType || dst is InlineParamType || typeContainsTypeParameter(dst));
+      if (checkRef && this.watchedFieldDirty && this.tryCatchDepth == 0) {
+        this.#lowerActiveMutableInvariants(false);
+        if (!this.reachable) {
+          return -1;
+        }
+      }
+      let aref = this.b.addRef(new OpenRefGenericAs(src, dst, checkRef));
       return this.#recordValType(this.b.callFunc(aref, oneArg(val), this.#openTypeOf(dst)), dst);
     }
     // Numeric, numeric-enum, and extension-class casts.
