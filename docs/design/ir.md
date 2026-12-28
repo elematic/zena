@@ -1,9 +1,12 @@
 # ZIR: An Optimizing IR for the Self-Hosted Compiler
 
-Status: **Implemented** through milestone M4 of §14: ZIR is the
-compiler's only backend, and the optimization loop of §9 and §10 runs at
-`-O2`. Milestone M5 (template ZIR, #410) is in progress, and M6 (`.zir`
-on disk) is not started. Each milestone in §14 has its own status line.
+Status: **Implemented** through milestone M5 of §14: ZIR is the
+compiler's only backend, the optimization loop of §9 and §10 runs at
+`-O2`, and pre-reachability Open ZIR lowering, specialization, flow
+checks, purity/effect analysis, value analysis, and verification are
+shipped (`docs/design/open-zir.md`). Milestone M6 (`.zir` on disk) is
+next (codec implemented in `open-codec.zena`, disk cache wiring
+remaining). Each milestone in §14 has its own status line.
 
 This document designs a mid-level intermediate representation — **ZIR** (Zena
 IR) — for the self-hosted compiler (`packages/compiler`). It supersedes
@@ -1431,17 +1434,18 @@ until M4.
   deleted and ZIR is the only backend; lowering gaps are hard compile
   errors by construction. The non-null-fields / single-shot
   `struct.new` flip (§12.1) is now unblocked._
-- **M5 — template ZIR (v2 generics).** Per-source-function lowering +
-  table-substitution specialization. Success metric: cold-compile of
-  `assert_test.zena` and `zena:test`-heavy files (the 47s case) drops by
-  an order of magnitude class, not percent.
-  _Status: in progress, tracked in #410. The 47s case is gone (0.46s
-  today), and repeated lowering is about 6.5% of a self-compile, so the
-  success metric no longer applies; the reasons left are §13 and IR
-  discovery. Methods of generic classes are copied from templates
-  ([template-zir.md](template-zir.md))._
-- **M6 — `.zir` on disk.** Serialization, cache directory, phase-1/phase-2
-  CLI split per §13.
+- **M5 — Open ZIR (per-declaration lowering & specialization).** Per-declaration
+  pre-reachability lowering (`open-lower.zena`) + table-substitution
+  specialization (`open-specialize.zena`), superseding representative-based
+  template ZIR.
+  _Status: complete — every user-written function, method, constructor,
+  accessor, closure, generic, and invariant lowers once per declaration to
+  `OpenBody` (cached on `SemanticModel.openZirCache`), driving RTA summaries,
+  flow checks, purity/effect analysis, value analysis, and verification
+  directly before reachability (`docs/design/open-zir.md`). The legacy AST
+  lowerer and representative-based `template.zena` are deleted._
+- **M6 — `.zir` on disk.** Serialization (`open-codec.zena` implemented),
+  cache directory, and phase-1/phase-2 CLI persistence per §13.
 
 ## 15. Risks and open questions
 

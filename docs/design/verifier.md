@@ -1,13 +1,13 @@
 # The verifier
 
-Status: **Partly implemented.** The solver for bit-vectors exists
-(`packages/sat`, `packages/smt`), and so does a first verifier
-(`packages/verifier`), which proves `ensures` and `invariant` clauses,
-`spec` ones included, of functions over integers, and whose README
-lists what it does not do yet. `zena check --verify` runs it on files and
-prints what it finds. No build runs it, so a `spec` condition still
-affects nothing the compiler generates. Everything else in this
-document is still to build.
+Status: **Implemented core verifier on pre-reachability Open ZIR; proof caching and bounded quantifiers remain.** The bit-vector/array SMT solver
+(`packages/sat`, `packages/smt`) and verifier (`packages/verifier`) run directly
+on pre-reachability Open ZIR (`OpenProgram`, `OpenWriteBounds`,
+`OpenValueAnalysis`) for both `zena check --verify` (files, libraries, and
+packages) and `zena build --verify` (which strips proved runtime clauses and
+casts via `ProvedChecks` and `stripClauses`). `packages/verifier/README.md`
+lists current capabilities and limits. Per-function proof caching, published
+package proof records, and bounded quantifiers remain to be built.
 
 The verifier proves, before a program runs, that conditions written in
 it hold on every execution:
