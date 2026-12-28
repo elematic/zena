@@ -7,7 +7,7 @@
  */
 import { suite, test } from 'zena:test';
 import { equal, isFalse, isTrue } from 'zena:assert';
-import { ByteBuffer } from 'zena:core';
+import { ByteBuffer, growable } from 'zena:core';
 import {
   AccessorDeclaration, ClassDeclaration, FunctionDeclaration, FunctionExpression,
   Identifier, MethodDefinition, ModuleAccessorDeclaration, Node, SetterInfo, VariableDeclaration,
@@ -17,7 +17,9 @@ import { checkCompilation } from '../lib/compiler.zena';
 import { BinaryGenerator } from '../lib/codegen/binary-generator.zena';
 import { WatGenerator } from '../lib/codegen/wat-generator.zena';
 import { IrOp } from '../lib/codegen/ir/ir.zena';
-import { collectReachableOpenProgram } from '../lib/codegen/ir/open-program.zena';
+import { OpenAnalysisSession, OpenPurityChecker } from '../lib/codegen/ir/open-effects.zena';
+import { OpenFunction, OpenFunctionKind, collectReachableOpenProgram } from '../lib/codegen/ir/open-program.zena';
+import { OpenWriteBounds } from '../lib/codegen/ir/open-writes.zena';
 import { openCacheOf, openFnKey, openMethodKey } from '../lib/codegen/ir/open-cache.zena';
 import { OpenBody, OpenSources, printOpenBody, verifyOpenIr } from '../lib/codegen/ir/open-ir.zena';
 import {
@@ -2313,5 +2315,131 @@ export function run(flag: boolean): i32 {
     watGen.interner = interner;
     let wat = watGen.generate(prog);
     isTrue(wat.length > 0);
+  });
+
+  test('OpenAnalysisSession shares OpenProgram/OpenWriteBounds and tracks closure captures + instance-dependent globals', async () => {
+    let source = `
+@external("env", "clock")
+declare function clock(): i32;
+
+let constNum = 42;
+let startedAt = clock();
+var mutableCount = 0;
+
+class Box {
+  var value: i32;
+  new(this.value);
+}
+
+function bumpBox(b: Box): void {
+  b.value += 1;
+}
+
+function helperLeaf(): i32 {
+  return constNum;
+}
+
+export function makeClosures(box: Box): () => i32 {
+  let directMut = (): i32 => {
+    box.value += 1;
+    return box.value;
+  };
+  let indirectMut = (): i32 => {
+    bumpBox(box);
+    return helperLeaf();
+  };
+  let readOnlyCl = (): i32 => {
+    return box.value + helperLeaf();
+  };
+  let _ = directMut();
+  let _2 = indirectMut();
+  return readOnlyCl;
+}
+`;
+    let (prog, _) = await checkedProgram(source, false);
+    let entry = prog.entryPoint as CompilationUnit;
+    let paths = growable<String>([entry.ast.path]);
+
+    // 1. OpenAnalysisSession shares one OpenProgram and caches OpenWriteBounds.
+    let session = new OpenAnalysisSession(prog, paths, true);
+    let b1 = session.purityBounds();
+    let b2 = session.purityBounds();
+    isTrue(b1 === b2, 'OpenAnalysisSession should reuse cached OpenWriteBounds for the same profile');
+    let checker = new OpenPurityChecker(prog, paths, session);
+    isTrue(checker.openProgram === session.openProgram, 'OpenPurityChecker should reuse session OpenProgram');
+    isTrue(checker.bounds === b1, 'OpenPurityChecker should reuse session purity OpenWriteBounds');
+
+    // 2. OpenPlaces tracks closure capture writes (direct and via helper call) separately from parameters.
+    let bounds = session.writeBounds();
+    var directWritesCapture = false;
+    var indirectWritesCapture = false;
+    var readOnlyWritesCapture = false;
+    var foundClosures = 0;
+    for (let fn in session.openProgram.functions) {
+      if (fn.kind != OpenFunctionKind.Closure) { continue; }
+      foundClosures += 1;
+      let bound = bounds.ensureBound(fn);
+      let capWrite = bound.leaving.firstCaptureCause;
+      let capRead = bound.reads.firstCaptureCause;
+      if (capWrite != null) {
+        if (capWrite.next != null) {
+          indirectWritesCapture = true;
+        } else {
+          directWritesCapture = true;
+        }
+      } else if (capRead != null) {
+        readOnlyWritesCapture = true;
+      }
+    }
+    equal(foundClosures, 3, 'expected 3 closures in OpenProgram');
+    isTrue(directWritesCapture, 'direct write to captured object field should record a capture write cause');
+    isTrue(indirectWritesCapture, 'indirect write to captured object via helper call should propagate capture write cause');
+    isTrue(readOnlyWritesCapture, 'read-only closure should record a capture read without a capture write');
+
+    // 3. isInstanceDependentGlobalInit distinguishes compile-time constant lets from host-calling lets and vars.
+    let findGlobalSym = (name: String) => {
+      for (let stmt in entry.ast.body) {
+        if (stmt is VariableDeclaration) {
+          let sym = entry.model.resolveDeclaration(stmt.pattern as Node);
+          if (sym != null && sym.name == name) {
+            return sym.id;
+          }
+        }
+      }
+      throw new Error(`missing global ${name}`);
+    };
+    isFalse(
+      bounds.isInstanceDependentGlobalInit(entry.ast.path, findGlobalSym('constNum')),
+      'constant let should not be instance-dependent',
+    );
+    isTrue(
+      bounds.isInstanceDependentGlobalInit(entry.ast.path, findGlobalSym('startedAt')),
+      'host-calling let initializer should be instance-dependent',
+    );
+    isTrue(
+      bounds.isInstanceDependentGlobalInit(entry.ast.path, findGlobalSym('mutableCount')),
+      'module var should be instance-dependent',
+    );
+
+    // 4. OpenProgram.collectReachableFrom traverses OpenBodySummary from arbitrary roots.
+    var makeClosuresFn: OpenFunction | null = null;
+    for (let fn in session.openProgram.functions) {
+      if (fn.name == 'makeClosures') {
+        makeClosuresFn = fn;
+      }
+    }
+    isTrue(makeClosuresFn != null);
+    let reached = session.openProgram.collectReachableFrom(
+      growable<OpenFunction>([makeClosuresFn as OpenFunction]),
+      false,
+    );
+    var reachedBump = false;
+    var reachedLeaf = false;
+    for (let fn in reached) {
+      if (fn.name == 'bumpBox') { reachedBump = true; }
+      if (fn.name == 'helperLeaf') { reachedLeaf = true; }
+    }
+    isTrue(reachedBump, 'collectReachableFrom should reach bumpBox through closure');
+    isTrue(reachedLeaf, 'collectReachableFrom should reach helperLeaf through closure');
   });
 });
