@@ -2671,6 +2671,13 @@ that `map` or `run` is given crosses to a worker.
 [Closures that cross](#closures-that-cross) says which functions can be
 passed to them.
 
+A task group, which runs work in the same instance, is handed the work
+as a closure: `group.spawn(() => hashFile('main.zena'))`. Next to that,
+`pool.run(hashFile, 'main.zena')` is a second way to hand work over. Once
+a closure can cross, `run` can be given `() => hashFile('main.zena')`
+as well. [Decision 17](#decisions) is whether `run` then takes only a
+closure, and the form with a function and its argument is removed.
+
 `pool.run` returns a `Future`. If the function throws, awaiting the
 future throws a copy of the error, made by the rules of stage 2. If the
 awaiting task is cancelled, the call in the worker is cancelled too.
@@ -2865,8 +2872,9 @@ it.
 #### Closures that cross
 
 A closure can run on a worker when the compiler can send what it
-captured. What crosses is the closure's function number and its captured
-values. The rules, checked where the closure is written:
+captured. What crosses is a function id and the captured values ("How
+a closure crosses", below, says which function). The rules, checked
+where the closure is written:
 
 - Every captured variable is a `let`, and its type is Sendable. A
   captured `var` is an error, because the two sides would each have their
@@ -2876,22 +2884,25 @@ values. The rules, checked where the closure is written:
 - `this` is captured only if its class is Sendable, and the worker gets a
   copy.
 
+The first version is narrower: a captured `this` and a captured
+`Own<T>` are errors in it (the list at the end of this section).
+
 The compiler already computes a closure's captures
 ([capture.zena](../../packages/compiler/src/lib/analysis/capture.zena)).
 
 A closure is converted where it is written, as a function's name is in
 stage 1. `zena:worker` gets a second type for this,
 `SendableFunction<F>`, where `F` is the function's type. A value of it
-holds a number and the captured values. The number is the place of the
-closure's code in the table that function ids use. The parameters of
+holds what `run` needs to send the function: a function id, and a
+function that writes the captured values. The parameters of
 `run` and `map`, and of stage 5's `serve`, have this type, and a
 closure written as the argument for such a parameter is checked against
 the rules above and converted at that call.
 
 A function passed for such a parameter has to be a closure written as
 the argument, or the name of a top-level function. A top-level function
-captures nothing, so `pool.map(paths, hashFile)` passes the number of
-`hashFile` and no values. A closure that was first stored in a variable
+captures nothing, so `pool.map(paths, hashFile)` sends no captured
+values. A closure that was first stored in a variable
 is an ordinary closure value, whose captures the compiler can no longer
 see, so `let f = () => …; pool.run(f)` is an error. A value that is
 already a `SendableFunction<F>` can be passed on, as an id can in stage
@@ -2899,9 +2910,9 @@ already a `SendableFunction<F>` can be passed on, as an id can in stage
 
 A `SendableFunction<F>` is not a Sendable type, and neither is an
 ordinary closure: neither can be put in a message or captured by a
-closure that crosses. `run`, `map` and `serve` send the number and the
-captured values themselves, so their arguments stay the one place a
-closure crosses.
+closure that crosses. `run`, `map` and `serve` put the function id and
+the captured values in their own messages, so their arguments stay the
+one place a closure crosses.
 
 The capture rules leave two more things to decide:
 
@@ -2919,6 +2930,87 @@ The capture rules leave two more things to decide:
   useful. The recommendation is to allow it.
 
 Both are [decision 4](#decisions).
+
+**How a closure crosses.** Not built. Take the closure of stage 4's
+first example:
+
+```zena
+let limit = 4096;
+let size = await pool.run(() => countLinesOver(path, limit));
+```
+
+It captures `path` and `limit`. For this call the compiler makes a
+top-level function from the closure, which reads the captured values
+from a message and builds the closure again. Written by hand it would
+be:
+
+```zena
+function make(message: MessageReader): () => i32 {
+  let (path, limit) = decode<(String, i32)>(message);
+  return () => countLinesOver(path, limit);
+}
+```
+
+In place of the closure, the compiler passes `run` a
+`SendableFunction<() => i32>` that holds two things:
+
+- the function id of `make` (stage 1), and
+- a function that writes the captured values to a message. By hand:
+  `(message) => encode<(String, i32)>(message, (path, limit))`.
+
+`run` knows the closure only as a `() => i32`, so it cannot encode or
+decode a `(String, i32)` itself. That is why the two functions do it:
+both are made where the closure is written, which is where the
+compiler knows what was captured.
+
+A call's message has the shape it has today
+([What is built of stage 4](#what-is-built-of-stage-4), "How a call
+crosses"): two function ids, and then the values. The second id is now
+the id of `make`, and the values are the captured values. The first id
+names a new generic function of `zena:worker`, which takes the place of
+`runCall<A, R>`. On the worker it turns the second id into `make`, calls
+`make` with the message, calls the closure that `make` returns, and
+encodes the result. The answer comes back as it does today.
+
+The pool calls the function that writes the captured values when it
+writes the call's message, which is when a worker is free. So a
+captured object is copied then, as an argument is today, and not when
+`run` is called.
+
+`map` takes a closure of one parameter, such as
+`pool.map(paths, (path) => countLinesOver(path, limit))`. Each item is
+a call of its own, whose message holds the captured values and then the
+item. So the captured values are written once for each item.
+
+A closure needs no new encoder. The captured values cross as one tuple,
+which `encode` can already write when every element's type is Sendable.
+The check of the capture rules reports a captured variable of another
+type, at the closure. Two captures of the same object arrive as one
+object, as two elements of any tuple do.
+
+The body of the closure is compiled as it is for any closure, since
+`make` only builds the closure again. So the body can hold another
+closure or a `try` with no more work in the compiler. A closure that
+awaits has the type `() => Future<R>`, and is passed as an `async`
+top-level function is, which today means to `runAsync`. For a top-level
+function passed by name the compiler makes a `make` too. It reads
+nothing and returns the function.
+
+The first version leaves out three cases, and reports each as an error
+at the closure:
+
+- A closure that captures `this`. By the rules above the worker would
+  get a copy of the whole object, which is seldom wanted for a closure
+  that reads one field. The author copies what the closure needs to
+  `let` variables instead, and the closure captures those.
+- A closure written in a generic function, or in a method of a generic
+  class. The compiler would have to make one `make` for each
+  specialization of the function around it. That is more work, with
+  the same design.
+- A captured `Own<T>`. A call waits in the pool's queue until a worker
+  is free, and the queue cannot hold an owned value. An argument cannot
+  carry one today for the same reason
+  ([What is built of stage 4](#what-is-built-of-stage-4)).
 
 ### Stage 5: worker APIs
 
@@ -3536,6 +3628,7 @@ of row 16 is built with stage 5.
 | 14  | Whether a `final` class has to declare `Sendable`    | **Yes: a class is Sendable only when it, or a class or an interface above it, declares it.** Records, tuples, arrays, enums, sealed classes and case classes without a `var` field need no declaration, and an error class is Sendable by its fields. A class is then copied only when its author said that a copy works, which is the rule the standard library's classes already follow. / No, as row 2 first had it: nothing to write, and a class can be copied because another class has a field of it. / Only a class that its package exports has to declare it, as in Swift: what a library promises is written down, and inside a package nothing changes.                                                                                                                                                                                           |
 | 15  | Whether a `var` field in a Sendable class warns      | **Only in a lint rule that is off by default** ([#1980](https://github.com/elematic/zena/issues/1980)). Under row 14 the author has said that a copy works, and a tree whose nodes point to their parent has such a field, so most reports would be for code that is right. A program that wants them turns the rule on. / No report at all. / A lint rule that is on by default. / An error for using a value after it was sent, as in Rust and Swift: it reports the mistake itself, and the compiler would have to know that nothing else refers to the value.                                                                                                                                                                                                                                                                                             |
 | 16  | Whether a handle to a remote object has fields       | **Only fields that are set once: a getter of a `Remote` interface is a field without `var`, of a Sendable type, in each class that implements it, and a handle holds a copy.** A handle offers what its interface lists, so nothing else has to be kept off it. / None: every member is a method that returns a `Future`. / A handle type that the compiler works out from a class, `Handle<T>`, as a builtin type operator: no interface to write, and what a handle offers changes with the class. / The same as a mapped type that a program writes: more language, and the compiler still writes the class behind a handle. / Every field, read without `await`: two instances can wait for each other for good, and a browser forbids the wait on its main thread. ([What a handle offers](#what-a-handle-offers))                                       |
+| 17  | Whether `run` takes an argument beside the function  | **No: `run` takes only a function of no parameters, `pool.run(() => hashFile(path))`, once a closure can cross.** A call is then written as it is for a task group, and the argument is a captured value like any other. `map(items, function)` keeps its two parameters, since each item is the function's argument. / Both forms: `pool.run(hashFile, path)`, which is what is built, stays beside the closure. A call can then be written in two ways.                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 ## Alternatives considered
 
