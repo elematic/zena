@@ -1,6 +1,7 @@
 import {suite, test} from 'zena:test';
 import {equal, isFalse, isTrue} from 'zena:assert';
 import {openCompileSession} from 'compiler/compile-file';
+import {collectReachableOpenProgramFrom} from 'compiler/codegen/ir/open-program';
 import {Boundary, Verdict, Verifier} from 'zena-lang:verifier';
 
 async function verifyTargets(
@@ -17,15 +18,18 @@ async function verifyTargets(
   if (session == null) {
     throw new Error('the compile session did not open');
   }
-  let verifier = new Verifier(5000);
-  verifier.includes = matchPath;
   let libraries = new GrowableArray<String>();
   libraries.push(path);
-  let check = await session.compileLibrariesForVerification(libraries, verifier);
+  let check = await session.checkLibrariesProgram(libraries);
   if (check == null) {
     throw new Error(`${entryFile} did not compile for verification`);
   }
-  verifier.boundary = new Boundary(check.program(), check.libraries);
+  let program = check.program();
+  let openProgram = collectReachableOpenProgramFrom(program, libraries, true, true);
+  let verifier = new Verifier(5000);
+  verifier.includes = matchPath;
+  verifier.boundary = new Boundary(program, check.libraries);
+  verifier.verifyProgram(openProgram, false);
   return verifier;
 }
 

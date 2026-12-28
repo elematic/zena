@@ -1,17 +1,19 @@
 import {suite, test} from 'zena:test';
 import {HashMap} from 'zena:collections';
 import {equal, isFalse, isTrue} from 'zena:assert';
-import {openCompileSession} from 'compiler/compile-file';
-import {IrBody} from 'compiler/codegen/ir/ir';
+import {HostRefinements, openCompileSession} from 'compiler/compile-file';
 import {
-  FunctionEffects,
-  ValueAnalysis,
-} from 'compiler/codegen/ir/value-analysis';
-import {WasmFunction} from 'compiler/codegen/wasm-module';
+  OpenFunctionKind,
+  OpenProgram,
+  collectOpenProgramUnits,
+  collectReachableOpenProgram,
+} from 'compiler/codegen/ir/open-program';
+import {OpenValueAnalysis, OpenValueProgram} from 'compiler/codegen/ir/open-value-analysis';
+import {OpenWriteBounds} from 'compiler/codegen/ir/open-writes';
 import {Verdict, Verifier, displayName} from 'zena-lang:verifier';
 
-/** Compiles `file` as a library for verification and runs `ValueAnalysis` on every function in it. */
-async function analyzeLibrary(file: String): Future<(Verifier, HashMap<String, ValueAnalysis>)> {
+/** Checks `file` as a library and runs `OpenValueAnalysis` on every function in it. */
+async function analyzeLibrary(file: String): Future<(Verifier, HashMap<String, OpenValueAnalysis>)> {
   let path = `packages/verifier/test-files/${file}`;
   let session = await openCompileSession(
     {
@@ -24,78 +26,77 @@ async function analyzeLibrary(file: String): Future<(Verifier, HashMap<String, V
   if (session == null) {
     throw new Error('the compile session did not open');
   }
-  let verifier = new Verifier(3000);
-  verifier.includes = (compiled) => compiled == path;
   let libraries = new GrowableArray<String>();
   libraries.push(path);
-  let check = await session.compileLibrariesForVerification(
-    libraries,
-    verifier
-  );
+  let check = await session.checkLibrariesProgram(libraries);
   if (check == null) {
     throw new Error(`${file} did not compile as a library`);
   }
-  let bodies = verifier.bodies;
-  let funcs = new GrowableArray<WasmFunction>();
-  let bodyList = new GrowableArray<IrBody>();
-  for (let {key, value} in bodies) {
-    funcs.push(key);
-    bodyList.push(value);
-  }
-  let effects = new FunctionEffects(funcs, bodyList);
-  let analyses = new HashMap<String, ValueAnalysis>();
-  for (let {key, value} in bodies) {
-    if (key.node == null || key.isClauseOnly || key.model.sourcePath != path) {
+  let openProgram = collectOpenProgramUnits(check.program(), libraries, true);
+  let verifier = new Verifier(3000);
+  verifier.includes = (compiled) => compiled == path;
+  verifier.verifyProgram(openProgram, false);
+  let bounds = new OpenWriteBounds(openProgram);
+  let vaProg = new OpenValueProgram(openProgram, bounds);
+  let analyses = new HashMap<String, OpenValueAnalysis>();
+  for (let fn in openProgram.functions) {
+    if (fn.kind == OpenFunctionKind.ClauseOnly || fn.unitPath != path) {
       continue;
     }
-    analyses[displayName(key)] = new ValueAnalysis(value, bodies, effects, null, null, key);
+    let a = vaProg.analyze(fn);
+    if (a != null) {
+      analyses[displayName(fn)] = a;
+    }
   }
   return (verifier, analyses);
 }
 
-/** Compiles `file` as an entry program for verification and runs `ValueAnalysis` on every function in it. */
-async function analyzeEntry(file: String): Future<(Verifier, HashMap<String, ValueAnalysis>)> {
+/** Checks `file` as an entry program and runs `OpenValueAnalysis` on every function in it. */
+async function analyzeEntry(file: String): Future<(Verifier, HashMap<String, OpenValueAnalysis>)> {
   let entry = `packages/verifier/test-files/${file}`;
   let session = await openCompileSession(
     {
       entry: entry,
       outPath: '',
       target: 'core',
-      stdlibRoot: 'packages/stdlib/zena'
+      stdlibRoot: 'packages/stdlib/zena',
+      hostRefinements: HostRefinements.Trust,
     }
   );
   if (session == null) {
     throw new Error('the compile session did not open');
   }
+  let checked = await session.checkForBuild(entry);
+  if (checked == null) {
+    throw new Error(`${file} did not compile`);
+  }
+  let openProgram = collectReachableOpenProgram(checked.program, true, true);
   let verifier = new Verifier(3000);
   verifier.includes = (compiled) => compiled == entry;
-  equal(await session.compileForVerification(entry, verifier), 0);
-  let bodies = verifier.bodies;
-  let funcs = new GrowableArray<WasmFunction>();
-  let bodyList = new GrowableArray<IrBody>();
-  for (let {key, value} in bodies) {
-    funcs.push(key);
-    bodyList.push(value);
-  }
-  let effects = new FunctionEffects(funcs, bodyList);
-  let analyses = new HashMap<String, ValueAnalysis>();
-  for (let {key, value} in bodies) {
-    if (key.node == null || key.isClauseOnly || key.model.sourcePath != entry) {
+  verifier.verifyProgram(openProgram, false);
+  let bounds = new OpenWriteBounds(openProgram);
+  let vaProg = new OpenValueProgram(openProgram, bounds);
+  let analyses = new HashMap<String, OpenValueAnalysis>();
+  for (let fn in openProgram.functions) {
+    if (fn.kind == OpenFunctionKind.ClauseOnly || fn.unitPath != entry) {
       continue;
     }
-    analyses[displayName(key)] = new ValueAnalysis(value, bodies, effects, null, null, key);
+    let a = vaProg.analyze(fn);
+    if (a != null) {
+      analyses[displayName(fn)] = a;
+    }
   }
   return (verifier, analyses);
 }
 
-function getAnalysis(analyses: HashMap<String, ValueAnalysis>, name: String): ValueAnalysis {
+function getAnalysis(analyses: HashMap<String, OpenValueAnalysis>, name: String): OpenValueAnalysis {
   if (let (true, a) = analyses.get(name)) {
     return a;
   }
-  throw new Error(`missing ValueAnalysis for ${name}`);
+  throw new Error(`missing OpenValueAnalysis for ${name}`);
 }
 
-function allVerdictsDecided(a: ValueAnalysis): boolean {
+function allVerdictsDecided(a: OpenValueAnalysis): boolean {
   if (!a.isSettled || a.verdicts.length == 0) {
     return false;
   }
@@ -107,7 +108,7 @@ function allVerdictsDecided(a: ValueAnalysis): boolean {
   return true;
 }
 
-function anyGuardNeverThrows(a: ValueAnalysis): boolean {
+function anyGuardNeverThrows(a: OpenValueAnalysis): boolean {
   for (let g in a.guards) {
     if (g.neverThrows) {
       return true;
@@ -341,22 +342,17 @@ export let tests = suite(
         // Once the SMT verifier proves `spec assert (0 <= mid && mid < items.length)`,
         // passing `verifier.provedClauseIds()` bridges the proved fact into ValueAnalysis.
         let provedIds = verifier.provedClauseIds();
-        let bodies = verifier.bodies;
-        let funcs = new GrowableArray<WasmFunction>();
-        let bodyList = new GrowableArray<IrBody>();
-        for (let {key, value} in bodies) {
-          funcs.push(key);
-          bodyList.push(value);
-        }
-        let effects = new FunctionEffects(funcs, bodyList);
-        var midAfter: ValueAnalysis | null = null;
-        for (let {key, value} in bodies) {
-          if (displayName(key) == 'midpointInBounds') {
-            midAfter = new ValueAnalysis(value, bodies, effects, null, provedIds, key);
+        let openProgram = verifier.openProgram as OpenProgram;
+        let bounds = new OpenWriteBounds(openProgram);
+        let vaProg = new OpenValueProgram(openProgram, bounds);
+        var midAfter: OpenValueAnalysis | null = null;
+        for (let fn in openProgram.functions) {
+          if (displayName(fn) == 'midpointInBounds') {
+            midAfter = vaProg.analyze(fn, provedIds);
           }
         }
         isTrue(midAfter != null, 'found midpointInBounds body');
-        let bridged = midAfter as ValueAnalysis;
+        let bridged = midAfter as OpenValueAnalysis;
         isTrue(bridged.isSettled);
         equal(bridged.accessCount, 1);
         equal(bridged.accessesInBounds, 1);

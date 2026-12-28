@@ -974,10 +974,13 @@ export final class OpenIrView implements ValueIrView {
     if (op == IrOp.call || op == IrOp.call_ref || op == IrOp.open_method_call) {
       return true;
     }
-    if (op == IrOp.open_member_get || op == IrOp.open_member_set) {
-      // Direct field reads/writes are intercepted before `isCallInst` in `#step`;
-      // anything reaching here is an accessor getter/setter or open-world member access.
-      return true;
+    if (op == IrOp.open_member_get) {
+      let (fId, _, _, _) = this.fieldReadOf(inst);
+      return fId < 0;
+    }
+    if (op == IrOp.open_member_set) {
+      let (fId, _, _, _, _) = this.fieldWriteOf(inst);
+      return fId == -1;
     }
     if (op == IrOp.global_get || op == IrOp.global_set) {
       return this.#resolveGlobalAccessor(inst) != null;
@@ -1013,7 +1016,6 @@ export final class OpenIrView implements ValueIrView {
         case OpenRefInterfaceNew as inRef: prog.openProgram.resolveInterfaceNewRef(inRef)
         case OpenRefSuperMember {superClass, key, isWrite}:
           prog.openProgram.resolveClassAccessor(superClass, key, false, isWrite)
-        case OpenRefInterfaceMethod as imRef: prog.resolveSingleInterfaceTarget(imRef)
         case _: null
       };
       return if (target != null) prog.internFunc(target) else -1;
@@ -1183,6 +1185,7 @@ export final class OpenIrView implements ValueIrView {
         let out = new Array<ValueClauseRecord>(sources.clauses.length);
         for (var i = 0; i < sources.clauses.length; i += 1) {
           let r = sources.clauses[i];
+          if (r.isRuntimeOnly) { continue; }
           out.push(new ValueClauseRecord(r.clause, r.check, r.first, r.passes, r.isFact, i));
         }
         this.#clausesCache = out;
@@ -1221,6 +1224,7 @@ export final class OpenValueProgram implements ValueIrProgram {
   openProgram: OpenProgram;
   writeBounds: OpenWriteBounds;
   openWorld: boolean;
+  #allowGetter: ((fn: OpenFunction) => boolean) | null;
   #invariants = new ValueInvariantSummaries();
   #fieldIds = new HashMap<String, i32>();
   #classIds = new HashMap<String, i32>();
@@ -1234,6 +1238,7 @@ export final class OpenValueProgram implements ValueIrProgram {
   new(
     this.openProgram,
     this.writeBounds,
+    this.#allowGetter = null,
   ) : openWorld = writeBounds.options.openWorld {
     this.#buildInvariants();
   }
@@ -1428,7 +1433,9 @@ export final class OpenValueProgram implements ValueIrProgram {
         eff.addReadField(fId);
       }
     }
-    if (fn.kind == OpenFunctionKind.Getter || fn.kind == OpenFunctionKind.Method) {
+    let allowGetter = this.#allowGetter;
+    if ((fn.kind == OpenFunctionKind.Getter || fn.kind == OpenFunctionKind.Method) &&
+        (allowGetter == null || allowGetter(fn))) {
       let view = this.viewOf(fn);
       if (view != null) {
         let (gfId, gfMut, gfPacked) = openGetterFieldOf(view);

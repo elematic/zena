@@ -169,12 +169,13 @@ the last line and printed only with `--verbose`, as the proved ones
 are. `ClauseResult.canFail`, `isObligation` and `isFault` are the same
 distinctions for a caller of `Verifier`.
 
-From Zena, `Verifier` is a sink for the compiler's
-`compileForVerification`:
+From Zena, `Verifier` runs directly over a pre-reachability `OpenProgram`:
 
 ```zena
+let checked = await session.checkForBuild('main.zena');
+let openProgram = collectReachableOpenProgram(checked.program, true, true);
 let verifier = new Verifier();
-await session.compileForVerification('main.zena', verifier);
+verifier.verifyProgram(openProgram, false);
 for (let result in verifier.results) {
   console.log(result.describe());
 }

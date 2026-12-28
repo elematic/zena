@@ -1,341 +1,204 @@
 /**
- * Which functions make the objects of each class, for the facts every
- * object of a class has because a constructor made it
- * (docs/design/class-invariants.md, "Facts from constructors").
+ * Which Open ZIR constructor functions make the objects of each class, for the
+ * facts every object of a class has because a constructor made it
+ * (docs/design/class-invariants.md, "Facts from constructors"), plus lazily
+ * lowered per-class invariant bodies (`lowerInvariantClauseToOpenIr`).
  *
- * A class's constructor is lowered to a function that takes the
- * constructor's arguments, checks its `requires` clauses, computes each
- * field's value and makes the object with one `struct_new`. Every
- * object of the class was made by a run of one of those functions that
- * got to its `struct_new`. A subclass's function makes its own objects,
- * and runs the superclass's checks and initializers through another
- * function lowered from the same declaration, so what the superclass's
- * function shows of the superclass's fields holds for a subclass's
- * object too.
- *
- * `Constructors` holds, by a class's struct, the functions of all its
- * constructors, for the classes where that reading is sound and
- * allowed:
- *
- * - every constructor of the class has a body at hand. With one
- *   missing, an object may have been made in a way nothing here shows.
- *   That takes in the constructors the compiler makes: a case class's
- *   own, the one of a class that declares none, and the one a subclass
- *   that declares none gets from its superclass. The compiler hands
- *   over a function for each, as for a declared one;
- * - no other function makes an object of the struct or of a struct
- *   under it, and no function whose body is not at hand returns one,
- *   as the compiler's helper for a string literal returns a `String`
- *   it made with no constructor;
- * - the class has a field. The compiler makes the one object of a
- *   sealed class's case without parameters itself, with no constructor
- *   run, when no class above the case has a field;
- * - the class is not generic. Two classes made from one generic class
- *   can share a struct, and their constructors need not agree;
- * - the class is no extension class, whose values no constructor of it
- *   need have made;
- * - the class is in a file being verified. A fact read from a
- *   constructor is used only in the package the class is in. Of a
- *   class of another package the verifier uses only the contract:
- *   types, clauses and invariants (docs/design/verifier.md, "Facts
- *   across a package boundary").
- *
- * ```zena
- * let constructors = new Constructors(bodies, null);
- * if (let (true, makers) = constructors.of(struct)) {
- *   // An object of `struct` got past `maker.allocation` in one of them.
- * }
- * ```
- *
- * A superclass's function is read for a subclass's object, and gives
- * one thing that is not true of one: its `struct_new` stores the
- * superclass's own vtable (`VTABLE_FIELD`). The translation leaves
- * that out.
- *
- * A constructor's `spec requires` is supposed of every object, as
- * its unmarked `requires` is. Every caller has to prove it, and every
- * caller is asked: a subclass's constructor calls its superclass's in
- * a body the verifier is handed, whether the subclass declares the
- * constructor or the compiler makes it.
+ * Strictly free of `wasm.zena` and `wasm-module.zena` imports.
  */
-
 import {HashMap, HashSet} from 'zena:collections';
-import {IrBody, IrOp, IrRefField, IrRefFunc, IrRefType} from 'compiler/codegen/ir/ir';
-import {WasmFunction, WasmStruct, asWasmStruct} from 'compiler/codegen/wasm-module';
+import {IrOp} from 'compiler/codegen/ir/opcodes';
+import {OpenBody, OpenRefCtorAlloc} from 'compiler/codegen/ir/open-ir';
+import {lowerInvariantClauseToOpenIr} from 'compiler/codegen/ir/open-lower';
+import {OpenFunction, OpenFunctionKind, OpenProgram} from 'compiler/codegen/ir/open-program';
+import {ClassInvariantInfo, ClassType, FieldInfo} from 'compiler/types';
 
-/**
- * The name of the field of a class's struct that holds the object's
- * vtable, which says which class the object is of.
- */
-export let VTABLE_FIELD = '<vtable>';
-
-/** The struct a `struct_new` or a `struct_new_default` makes, or null when it is not known. */
-export function structOf(body: IrBody, inst: i32): WasmStruct | null {
-  let reference = body.refTable[body.b[inst]];
-  if (reference is IrRefType) {
-    let target = reference.target;
-    if (target is WasmStruct) {
-      return target;
-    }
-  }
-  return null;
-}
-
-/** The struct a `struct_get` or a `struct_set` reads its field by, or null when it is not known. */
-export function ownerOf(body: IrBody, inst: i32): WasmStruct | null {
-  let reference = body.refTable[body.b[inst]];
-  return if (reference is IrRefField) reference.owner else null;
-}
-
-/** A constructor of a class, as the function that makes an object. */
+/** One constructor of a class, as the Open ZIR function that makes an object. */
 export final class Maker {
-  func: WasmFunction;
-  body: IrBody;
-  /** The function's one `struct_new` of the class's struct. */
+  func: OpenFunction;
+  body: OpenBody;
+  /** The constructor's `OpenRefCtorAlloc` instruction. */
   allocation: i32;
 
   new(this.func, this.body, this.allocation);
 }
 
-/** Whether `func` is the function a constructor of a class is lowered to. */
-export function isConstructorFunction(func: WasmFunction): boolean {
-  let name = func.methodName;
-  let type = func.classType;
-  if (name == null || func.isClauseOnly || type == null || func.structType == null) {
-    return false;
-  }
-  // An extension class's constructor makes no object of its own: it
-  // hands back the value of its `super(...)`.
-  if (type.isExtension) {
-    return false;
-  }
-  return name == '<constructor>' || name.startsWith('<constructor>.');
+/** One lowered declared class invariant clause paired with its metadata. */
+export final class LoweredInvariant {
+  info: ClassInvariantInfo;
+  ownerClass: ClassType;
+  body: OpenBody;
+
+  new(this.info, this.ownerClass, this.body);
 }
 
-/** The name of the function the constructor `name` of a class is lowered to. */
-function functionNameOf(name: String) {
-  return if (name == '<constructor>') name else `<constructor>.${name}`;
+/** Canonical string key for a class type. */
+export function classKeyOf(ct: ClassType): String {
+  let canon = ct.canonical();
+  return `${canon.sourcePath}::${canon.name}#${canon.symbolId}`;
 }
 
-/**
- * Whether `makers` are the functions of every constructor of one class
- * that may be read for facts.
- *
- * The constructors are the checker's (`ClassType.constructors`), which
- * has the ones the compiler makes too: a case class's own, and the one
- * a subclass that declares none gets from its superclass. Counting the
- * declaration's would miss those: `Cell` in the fixture declares one
- * constructor and has two.
- *
- * A class with no superclass that declares no constructor has none in
- * the checker's table. It has the one the compiler makes, which takes
- * no argument and is named as an unnamed constructor is.
- */
+/** Whether `func` is a non-extension class constructor. */
+export function isConstructorFunction(func: OpenFunction): boolean {
+  let ct = func.classType;
+  return !(func.kind != OpenFunctionKind.Constructor || ct == null || ct.isExtension);
+}
+
+function functionNameOf(name: String): String {
+  return if (name == '' || name == '<constructor>') '<constructor>' else `<constructor>.${name}`;
+}
+
 function coversItsClass(makers: GrowableArray<Maker>): boolean {
-  let type = makers[0].func.classType;
-  if (type == null) {
-    return false;
-  }
-  if (type.typeArguments != null || type.typeParameters != null) {
+  let ct = makers[0].func.classType?.canonical();
+  if (ct == null) {
     return false;
   }
   for (let maker in makers) {
-    if (!(maker.func.classType === type)) {
+    if (!(maker.func.classType?.canonical() === ct)) {
       return false;
     }
   }
-  if (type.constructors.size == 0) {
-    return type.superType == null && makers.length == 1 &&
-      makers[0].func.methodName == '<constructor>';
+  if (ct.constructors.size == 0) {
+    return ct.superType == null && makers.length == 1 &&
+      makers[0].func.memberKey == '<constructor>';
   }
-  if (makers.length != type.constructors.size) {
+  if (makers.length != ct.constructors.size) {
     return false;
   }
-  for (let {key as name} in type.constructors) {
-    let functionName = functionNameOf(name);
-    var isMade = false;
+  for (let {key as name} in ct.constructors) {
+    let expected = functionNameOf(name);
+    var found = false;
     for (let maker in makers) {
-      if (maker.func.methodName == functionName) {
-        isMade = true;
+      if (maker.func.memberKey == expected) {
+        found = true;
+        break;
       }
     }
-    if (!isMade) {
+    if (!found) {
       return false;
     }
   }
   return true;
 }
 
-/**
- * Whether an object of `struct` has a field a class declares. Every
- * class's struct has the hidden field for its vtable.
- */
-function hasDeclaredField(struct: WasmStruct): boolean {
-  for (let field in struct.fields) {
-    if (field.name != VTABLE_FIELD) {
-      return true;
+function hasDeclaredField(ct: ClassType): boolean {
+  var cur: ClassType | null = ct.canonical();
+  while (cur != null) {
+    for (let entry in cur.members) {
+      if (entry.value is FieldInfo) {
+        return true;
+      }
     }
+    cur = cur.superType?.canonical() ?? null;
   }
   return false;
 }
 
-/**
- * The class structs a call of `callee` may hand back an object of that
- * no constructor made: the ones in the results of a function whose body
- * is not at hand and that is no constructor. The compiler's helper for
- * a string literal is one, and makes a `String` with a `struct_new` of
- * its own.
- */
-function structsReturnedBy(callee: WasmFunction, into: HashSet<WasmStruct>) {
-  let name = callee.methodName;
-  if (
-    callee.classType != null && name != null &&
-    (name == '<constructor>' || name.startsWith('<constructor>.') ||
-      name.startsWith('<ctor-init>') || name.startsWith('<ctor-body>'))
-  ) {
-    // A constructor, or one of the two functions a subclass's
-    // constructor runs its superclass's through. With no body at hand
-    // its class is not read (`coversItsClass`). What it hands back
-    // besides the object it made, it was handed.
-    return;
-  }
-  for (let type in callee.signature.returns) {
-    let struct = asWasmStruct(type);
-    if (struct != null && struct.classType != null) {
-      into.add(struct);
+function findSingleCtorAlloc(body: OpenBody, ct: ClassType): i32 {
+  let target = ct.canonical();
+  var alloc = -1;
+  for (let block in body.blocks) {
+    for (let inst in block.insts) {
+      if (body.op(inst) == IrOp.call) {
+        let refIdx = body.b[inst];
+        if (refIdx >= 0 && refIdx < body.refTable.length) {
+          let ref = body.refTable[refIdx];
+          if (ref is OpenRefCtorAlloc && ref.classType.canonical() === target) {
+            if (alloc >= 0) {
+              return -1;
+            }
+            alloc = inst;
+          }
+        }
+      }
     }
   }
+  return alloc;
 }
 
-/** The functions that make each class's objects, for the classes they may be read for. */
+/**
+ * Constructors and lazily lowered class-invariant bodies over an `OpenProgram`.
+ */
 export final class Constructors {
-  #makers = new HashMap<WasmStruct, GrowableArray<Maker>>();
-  #invariants = new HashMap<WasmStruct, WasmFunction>();
-  /** The bodies of the compile, by function: a constructor's function is read with its callees. */
-  bodies: HashMap<WasmFunction, IrBody>;
+  openProgram: OpenProgram;
+  #makers = new HashMap<String, GrowableArray<Maker>>();
+  #invariants = new HashMap<String, GrowableArray<LoweredInvariant>>();
+  #invariantsBuilt = new HashSet<String>();
   #includes: ((path: String) => boolean)?;
 
-  /**
-   * `bodies` are the bodies of the compile, by function. `includes`
-   * says which files are being verified, by the path the compiler read
-   * the file by, and null takes every file.
-   */
-  new(this.bodies, this.#includes)
-  {
-    let found = new HashMap<WasmStruct, GrowableArray<Maker>>();
-    // The structs something makes in a way that is no reading of a
-    // constructor: twice in a constructor's function, or in another
-    // function. And every struct above one of those: an object of a
-    // struct is an object of the structs above it.
-    let unread = new HashSet<WasmStruct>();
-    // The structs a function with no body here may have made an object
-    // of (`structsReturnedBy`).
-    let handedBack = new HashSet<WasmStruct>();
-    for (let {key as func, value as body} in bodies) {
-      if (func.isClassInvariant) {
-        let st = func.structType;
-        if (st != null) {
-          this.#invariants[st] = func;
-        }
+  new(this.openProgram, this.#includes) {
+    let found = new HashMap<String, GrowableArray<Maker>>();
+    let unread = new HashSet<String>();
+    for (let func in openProgram.functions) {
+      if (!isConstructorFunction(func)) {
         continue;
       }
-      let made = if (isConstructorFunction(func)) func.structType else null;
-      var allocation = -1;
-      for (let block in body.blocks) {
-        for (let inst in block.insts) {
-          let op = body.op(inst);
-          if (op == IrOp.call) {
-            let reference = body.refTable[body.b[inst]];
-            if (reference is IrRefFunc && !bodies.has(reference.target)) {
-              structsReturnedBy(reference.target, handedBack);
-            }
-            continue;
-          }
-          if (op != IrOp.struct_new && op != IrOp.struct_new_default) {
-            continue;
-          }
-          let struct = structOf(body, inst);
-          if (struct == null || struct.classType == null) {
-            continue;
-          }
-          if (struct === made && op == IrOp.struct_new && allocation < 0) {
-            allocation = inst;
-            continue;
-          }
-          var above: WasmStruct | null = struct;
-          while (above != null) {
-            unread.add(above);
-            above = above.superStruct;
-          }
-        }
-      }
-      if (made != null && allocation >= 0 && body.sources != null) {
-        let maker = new Maker(func, body, allocation);
-        if (let (true, makers) = found.get(made)) {
-          makers.push(maker);
-        } else {
-          let makers = new GrowableArray<Maker>();
-          makers.push(maker);
-          found[made] = makers;
-        }
-      } else if (made != null) {
-        // A constructor's function that cannot be read.
-        unread.add(made);
-      }
-    }
-    // An object handed back as a class's may be a subclass's, and is an
-    // object of each class above it.
-    for (let struct in handedBack) {
-      var above = struct.superStruct;
-      while (above != null) {
-        unread.add(above);
-        above = above.superStruct;
-      }
-    }
-    for (let {key as struct, value as makers} in found) {
-      if (unread.has(struct) || !hasDeclaredField(struct) || !coversItsClass(makers)) {
+      let ct = (func.classType as ClassType).canonical();
+      let ck = classKeyOf(ct);
+      let body = openProgram.ensureLowered(func);
+      if (body == null || body.sources == null) {
+        unread.add(ck);
         continue;
       }
-      var isHandedBack = false;
-      var at: WasmStruct | null = struct;
-      while (at != null) {
-        if (handedBack.has(at)) {
-          isHandedBack = true;
-        }
-        at = at.superStruct;
+      let alloc = findSingleCtorAlloc(body, ct);
+      if (alloc < 0) {
+        unread.add(ck);
+        continue;
       }
-      if (isHandedBack) {
+      let maker = new Maker(func, body, alloc);
+      if (let (true, list) = found.get(ck)) {
+        list.push(maker);
+      } else {
+        let list = new GrowableArray<Maker>();
+        list.push(maker);
+        found[ck] = list;
+      }
+    }
+    for (let {key as ck, value as makers} in found) {
+      let ct = (makers[0].func.classType as ClassType).canonical();
+      if (unread.has(ck) || !hasDeclaredField(ct) || !coversItsClass(makers)) {
         continue;
       }
       if (!this.isVerified(makers[0].func)) {
         continue;
       }
-      this.#makers[struct] = makers;
+      this.#makers[ck] = makers;
     }
   }
 
-  /**
-   * Whether `func` is in a file being verified. Of a class or a function
-   * of any other file, the verifier uses only the contract: types,
-   * clauses and invariants.
-   */
-  isVerified(func: WasmFunction): boolean {
+  /** Whether `func` is in a file being verified. */
+  isVerified(func: OpenFunction): boolean {
     let includes = this.#includes;
-    return includes == null || includes(func.model.sourcePath);
+    return includes == null || includes(func.unitPath);
   }
 
-  /** The functions of every constructor of the class whose struct is `struct`, when they may be read. */
-  of(struct: WasmStruct): inline (true, GrowableArray<Maker>) | (false, _) {
-    return this.#makers.get(struct);
+  /** The constructors of `ct`, when they may be read for object facts. */
+  of(ct: ClassType): inline (true, GrowableArray<Maker>) | (false, _) {
+    return this.#makers.get(classKeyOf(ct));
   }
 
-  /** The per-class invariant body of `struct`, when the class declares invariants. */
-  invariantsOf(struct: WasmStruct): inline (true, WasmFunction, IrBody) | (false, _, _) {
-    if (let (true, func) = this.#invariants.get(struct)) {
-      if (let (true, body) = this.bodies.get(func)) {
-        return (true, func, body);
+  /** Lazily lowered declared invariant clauses of `ct` (own invariants only). */
+  invariantsOf(ct: ClassType): GrowableArray<LoweredInvariant> {
+    let canon = ct.canonical();
+    let ck = classKeyOf(canon);
+    if (this.#invariantsBuilt.has(ck)) {
+      return this.#invariants.get(ck) ?? new GrowableArray<LoweredInvariant>();
+    }
+    this.#invariantsBuilt.add(ck);
+    let out = new GrowableArray<LoweredInvariant>();
+    let invs = canon.invariants;
+    if (invs != null && invs.length > 0) {
+      let entry = this.openProgram.hierarchy.classEntry(canon);
+      if (entry != null) {
+        for (let info in invs) {
+          let body = lowerInvariantClauseToOpenIr(info.clause, canon, entry.unit.model, true);
+          if (body != null) {
+            out.push(new LoweredInvariant(info, canon, body));
+          }
+        }
       }
     }
-    return (false, _, _);
+    this.#invariants[ck] = out;
+    return out;
   }
 }

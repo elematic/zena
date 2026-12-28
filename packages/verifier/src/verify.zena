@@ -1,20 +1,9 @@
 /**
- * Proving the clauses a function checks.
+ * Proving the clauses a function checks directly on pre-reachability Open ZIR.
  *
- * `Verifier` is a `LoweredBodySink`: give it to the compiler's
- * `compileForVerification` and it is handed each function's ZIR. It turns
- * the body into formulas (`translate.zena`) and asks the solver, for each
- * clause the body checks, whether execution can reach the check with the
- * clause's condition false. If no values do that, the clause is proved.
- * If some do, they are the counterexample.
- *
- * ```zena
- * let verifier = new Verifier();
- * await session.compileForVerification('main.zena', verifier);
- * for (let result in verifier.results) {
- *   console.log(result.describe());
- * }
- * ```
+ * Give an `OpenProgram` to `Verifier.verifyProgram`: it turns each body into
+ * formulas (`translate.zena`), pre-filters with `OpenValueAnalysis`, and asks
+ * the SMT solver whether execution can reach a check with its condition false.
  */
 
 import {HashMap, HashSet} from 'zena:collections';
@@ -22,12 +11,21 @@ import {
   AsExpression, ContractClause, ContractKind, ContractMode, FunctionExpression,
   MethodDefinition, MethodSignature, Node, NodeId, SourceLocation,
 } from 'compiler/ast';
-import {IrBody, IrClauseCheck, IrOp, IrRefOpenMethod, LoweredBodySink} from 'compiler/codegen/ir/ir';
-import {ClassInvariantSummaries, FunctionEffects, ValueAnalysis, ValueVerdict} from 'compiler/codegen/ir/value-analysis';
-import {ValTypeRefNull} from 'compiler/codegen/wasm';
-import {WasmFunction, WasmStruct} from 'compiler/codegen/wasm-module';
+import {ClassType} from 'compiler/types';
+import {collectImmutableInvariants} from 'compiler/codegen/ir/invariant-analysis';
+import {IrOp} from 'compiler/codegen/ir/opcodes';
+import {
+  OpenBody,
+  OpenClauseCheck,
+  OpenRefCtorAlloc,
+  OpenRefFuncValue,
+  OpenRefStaticFuncValue,
+} from 'compiler/codegen/ir/open-ir';
+import {OpenFunction, OpenFunctionKind, OpenProgram} from 'compiler/codegen/ir/open-program';
+import {OpenValueAnalysis, OpenValueProgram} from 'compiler/codegen/ir/open-value-analysis';
+import {OpenWriteBounds, OpenWriteOptions} from 'compiler/codegen/ir/open-writes';
 import {columnAt, lineAt} from 'compiler/line-index';
-import {Answer, SmtSolver, signed} from 'zena-lang:smt';
+import {Answer, SmtSolver, Term, TermKind, Terms, signed} from 'zena-lang:smt';
 import {
   CallStep,
   ClauseCheck,
@@ -40,16 +38,26 @@ import {
   Translation,
   TrapCheck,
   TrapKind,
-  calleeIn,
   displayName,
   isInClauses,
   levelOf,
-  translate
+  translate,
 } from './translate.zena';
-import {Term, TermKind, Terms} from 'zena-lang:smt';
 import {Boundary} from './boundary.zena';
-import {Constructors} from './constructors.zena';
-import {WriteBounds} from './writes.zena';
+import {Constructors, isConstructorFunction} from './constructors.zena';
+import {
+  DirectCall,
+  InterfaceCall,
+  NotACall,
+  OpenMethodCall,
+  UnknownCall,
+  isOpenNonNullReference,
+  openArrayLenAt,
+  openFieldReadAt,
+  openGlobalSlotAt,
+  openRefAt,
+  resolveOpenCall,
+} from './open-ir-helpers.zena';
 
 /** What the verifier found out about a clause. */
 export enum Verdict {
@@ -157,9 +165,9 @@ export final class ClauseResult {
    */
   var isReachedFromPrivate = false;
   /** The function this check belongs to. */
-  var func: WasmFunction | null = null;
+  var func: OpenFunction | null = null;
   /** For a callee's `requires` at a call: the callee function, or null. */
-  var calleeFunc: WasmFunction | null = null;
+  var calleeFunc: OpenFunction | null = null;
   /** For a refinement cast check: the `AsExpression` node, or null. */
   var castNode: AsExpression | null = null;
   /** Whether this clause was proved by the `ValueAnalysis` pre-filter without calling the SMT solver. */
@@ -502,9 +510,9 @@ function assumptionsOf(list: GrowableArray<Term>) {
 
 /** A body handed over and not yet verified. */
 final class Waiting {
-  func: WasmFunction;
+  func: OpenFunction;
   name: String;
-  body: IrBody;
+  body: OpenBody;
   /** Whether the body is a method's, with `this` as its first parameter. */
   hasReceiver: boolean;
 
@@ -557,7 +565,7 @@ function isSameWay(a: GrowableArray<CallStep>, b: GrowableArray<CallStep>): bool
 
 /** A direct call of a function: the function the call is written in, the call's instruction, and where it is. */
 final class CallerSite {
-  caller: WasmFunction;
+  caller: OpenFunction;
   inst: i32;
   at: SourceLocation | null;
 
@@ -565,61 +573,76 @@ final class CallerSite {
 }
 
 /**
- * The direct calls in the bodies handed over, by the function called,
- * and the functions that a body names some other way: as a value, or
- * in a tail call. Every call of a function that is in the first list
- * alone is a `call` instruction of one of the bodies.
+ * The direct calls in `openProgram`, by the function called, and the
+ * functions named indirectly (as a function value, tail call, or dynamic dispatch).
  */
 final class Calls {
-  #sites = new HashMap<WasmFunction, GrowableArray<CallerSite>>();
-  #namedOtherwise = new HashSet<WasmFunction>();
+  #sites = new HashMap<String, GrowableArray<CallerSite>>();
+  #namedOtherwise = new HashSet<String>();
 
-  /** `order` has the functions of `bodies` in the order they were handed over. */
-  new(order: GrowableArray<WasmFunction>, bodies: HashMap<WasmFunction, IrBody>) {
-    for (let caller in order) {
-      if (let (true, body) = bodies.get(caller)) {
-        let nodes = body.sources?.nodes;
-        for (let block in body.blocks) {
-          for (let inst in block.insts) {
-            let op = body.op(inst);
-            if (op != IrOp.call && op != IrOp.ret_call && op != IrOp.ref_func) {
-              continue;
-            }
-            let target = calleeIn(body, inst);
-            if (target == null) {
-              continue;
-            }
-            if (op != IrOp.call) {
-              this.#namedOtherwise.add(target);
-              // A function is used as a value through its trampoline,
-              // where it has one.
-              let wrapped = target.closureTrampolineTarget;
-              if (wrapped != null) {
-                this.#namedOtherwise.add(wrapped);
+  new(openProgram: OpenProgram, openWorld: boolean) {
+    for (let caller in openProgram.functions) {
+      let body = caller.body;
+      if (body == null) {
+        continue;
+      }
+      let nodes = body.sources?.nodes;
+      for (let block in body.blocks) {
+        for (let inst in block.insts) {
+          let op = body.op(inst);
+          if (op == IrOp.call) {
+            let ref = openRefAt(body, inst);
+            if (ref is OpenRefFuncValue) {
+              let target = openProgram.resolveTopLevel(ref.unitPath, ref.symbolId, ref.name);
+              if (target != null) {
+                this.#namedOtherwise.add(target.key);
               }
               continue;
             }
-            let at = if (nodes == null || inst >= nodes.length) null else nodes[inst]?.loc ?? null;
-            let site = new CallerSite(caller, inst, at);
-            if (let (true, known) = this.#sites.get(target)) {
-              known.push(site);
-            } else {
-              let known = new GrowableArray<CallerSite>();
-              known.push(site);
-              this.#sites[target] = known;
+            if (ref is OpenRefStaticFuncValue) {
+              let target = openProgram.resolveClassMethod(ref.classType, ref.key, true, ref.slotName);
+              if (target != null) {
+                this.#namedOtherwise.add(target.key);
+              }
+              continue;
             }
+          }
+          if (op == IrOp.ret_call || op == IrOp.open_ret_method_call || op == IrOp.ref_func) {
+            if (let DirectCall {callee} = resolveOpenCall(openProgram, openWorld, body, inst)) {
+              this.#namedOtherwise.add(callee.key);
+            }
+            continue;
+          }
+          match (resolveOpenCall(openProgram, openWorld, body, inst)) {
+            case DirectCall {callee}: {
+              let at = if (nodes == null || inst >= nodes.length) null else nodes[inst]?.loc ?? null;
+              let site = new CallerSite(caller, inst, at);
+              if (let (true, known) = this.#sites.get(callee.key)) {
+                known.push(site);
+              } else {
+                let known = new GrowableArray<CallerSite>();
+                known.push(site);
+                this.#sites[callee.key] = known;
+              }
+            }
+            case OpenMethodCall {declared}: {
+              if (declared != null) {
+                this.#namedOtherwise.add(declared.key);
+              }
+            }
+            case _: {}
           }
         }
       }
     }
   }
 
-  /** The calls of `func`, or null when not every call of it is a `call` instruction of a body. */
-  of(func: WasmFunction): GrowableArray<CallerSite> | null {
-    if (this.#namedOtherwise.has(func)) {
+  /** The calls of `func`, or null when not every call of it is a direct call of a body. */
+  of(func: OpenFunction): GrowableArray<CallerSite> | null {
+    if (this.#namedOtherwise.has(func.key)) {
       return null;
     }
-    return this.#sites.get(func) ?? new GrowableArray<CallerSite>();
+    return this.#sites.get(func.key) ?? new GrowableArray<CallerSite>();
   }
 }
 
@@ -859,13 +882,9 @@ export final class Skipped {
   new(this.functionName, this.reason);
 }
 
-/**
- * A function lowering left out of the compile, and why: its body is at a
- * stand-in type argument and does something there that depends on the
- * class a client passes (`LoweredBodySink.leftOut`).
- */
+/** A function left out during lowering, and why (retained for report/coverage compatibility). */
 export final class LeftOut {
-  func: WasmFunction;
+  func: OpenFunction;
   /** The construct, where there is one. */
   node: Node | null;
   /** What the body does, as a phrase that follows "the body". */
@@ -876,17 +895,15 @@ export final class LeftOut {
 
 /**
  * Whether an instruction in `[from, to]` of `body` is guaranteed never
- * to write observable state, throw, or trap. Used to check whether a
- * `spec`/`debug` clause's condition always evaluates to a value (for
- * `ValueAnalysis` pre-filter soundness) and whether a proved runtime
- * check is side-effect-free (safe to elide in `zena build --verify`).
+ * to write observable state, throw, or trap.
  */
 function rangeIsPureAndTrapFree(
-  body: IrBody,
+  openProgram: OpenProgram,
+  openWorld: boolean,
+  body: OpenBody,
   from: i32,
   to: i32,
-  effects: FunctionEffects,
-  bodies: HashMap<WasmFunction, IrBody>,
+  bounds: OpenWriteBounds,
   depth: i32 = 0,
 ): boolean {
   let count = body.instCount();
@@ -911,27 +928,38 @@ function rangeIsPureAndTrapFree(
       op == IrOp.i64_extend_i32_s || op == IrOp.i64_extend_i32_u || op == IrOp.i32_wrap_i64 ||
       op == IrOp.i32_clz || op == IrOp.i64_clz ||
       op == IrOp.ref_is_null || op == IrOp.ref_eq || op == IrOp.ref_test ||
-      op == IrOp.global_get || op == IrOp.var_get ||
+      op == IrOp.var_get ||
       op == IrOp.br || op == IrOp.br_if || op == IrOp.br_table || op == IrOp.ret || op == IrOp.ret_multi
     ) {
       continue;
     }
-    if (op == IrOp.struct_get || op == IrOp.array_len) {
-      if (body.resultType(body.a[inst]) is ValTypeRefNull) {
+    let lenArr = openArrayLenAt(body, inst);
+    if (lenArr >= 0) {
+      if (!isOpenNonNullReference(body.resultType(lenArr))) {
         return false;
       }
       continue;
     }
-    if (op == IrOp.call && depth < 1) {
-      let target = calleeIn(body, inst);
-      if (target != null) {
-        let eff = effects.of(target);
-        if (eff != null && eff.isReadOnly) {
-          if (let (true, calleeBody) = bodies.get(target)) {
-            if (calleeBody.blocks.length > 0 &&
-                rangeIsPureAndTrapFree(calleeBody, 0, calleeBody.instCount() - 1, effects, bodies, depth + 1)) {
-              continue;
-            }
+    let (readSlot, readRecv, _) = openFieldReadAt(openProgram, openWorld, body, inst);
+    if (readSlot != null && readRecv >= 0) {
+      if (!isOpenNonNullReference(body.resultType(readRecv))) {
+        return false;
+      }
+      continue;
+    }
+    if (op == IrOp.global_get && openGlobalSlotAt(openProgram, body, inst) != null) {
+      continue;
+    }
+    if (depth < 1) {
+      if (let DirectCall {callee} = resolveOpenCall(openProgram, openWorld, body, inst)) {
+        let b = bounds.ensureBound(callee);
+        if (b.leaving.isEmpty && b.suspends == null && !callee.isExternal) {
+          let calleeBody = openProgram.ensureLowered(callee);
+          if (calleeBody != null && calleeBody.blocks.length > 0 &&
+              rangeIsPureAndTrapFree(
+                openProgram, openWorld, calleeBody, 0, calleeBody.instCount() - 1, bounds, depth + 1
+              )) {
+            continue;
           }
         }
       }
@@ -946,12 +974,13 @@ function rangeIsPureAndTrapFree(
  * pure, trap-free `old(...)` expressions for `ensures`).
  */
 function isCheckConditionPureAndTrapFree(
-  checkBody: IrBody,
-  record: IrClauseCheck,
-  effects: FunctionEffects,
-  bodies: HashMap<WasmFunction, IrBody>,
+  openProgram: OpenProgram,
+  openWorld: boolean,
+  checkBody: OpenBody,
+  record: OpenClauseCheck,
+  bounds: OpenWriteBounds,
 ): boolean {
-  if (!rangeIsPureAndTrapFree(checkBody, record.first, record.check, effects, bodies)) {
+  if (!rangeIsPureAndTrapFree(openProgram, openWorld, checkBody, record.first, record.check, bounds)) {
     return false;
   }
   if (record.clause.kind == ContractKind.Ensures) {
@@ -959,7 +988,7 @@ function isCheckConditionPureAndTrapFree(
     if (sources != null) {
       for (let old in sources.olds) {
         if (old.value >= old.first &&
-            !rangeIsPureAndTrapFree(checkBody, old.first, old.value, effects, bodies)) {
+            !rangeIsPureAndTrapFree(openProgram, openWorld, checkBody, old.first, old.value, bounds)) {
           return false;
         }
       }
@@ -968,26 +997,19 @@ function isCheckConditionPureAndTrapFree(
   return true;
 }
 
-/** Verifies each body it is handed, and keeps what it found. */
-export final class Verifier implements LoweredBodySink {
+/** Verifies each function of an `OpenProgram`, and keeps what it found. */
+export final class Verifier {
   #results = new GrowableArray<ClauseResult>();
   #trapResults = new GrowableArray<TrapResult>();
   #skipped = new GrowableArray<Skipped>();
-  /** The functions lowering left out, in the order it left them out. */
+  /** Functions left out (empty on Open ZIR; retained for coverage API compatibility). */
   leftOutBodies = new GrowableArray<LeftOut>();
-  /** Every body handed over, by its function: a call is known by its callee's clauses. */
-  #bodies = new HashMap<WasmFunction, IrBody>();
-  /**
-   * By declaration: the function made only of the clauses of a method
-   * without a body, which a call that names the declaration is read by.
-   */
-  #declared = new HashMap<NodeId, WasmFunction>();
-  /** The functions of `#bodies`, in the order they were handed over. */
-  #order = new GrowableArray<WasmFunction>();
+  var #openProgram: OpenProgram | null = null;
+  var #openWorld = false;
   /** The bodies still to verify. */
   #waiting = new GrowableArray<Waiting>();
   /** What was found out about each body verified so far that checks a clause. */
-  #verified = new HashMap<WasmFunction, Verified>();
+  #verified = new HashMap<String, Verified>();
   /**
    * Which functions are private to the code being verified. With it, a
    * failure in a private function is a fault only when a call leads to
@@ -1004,7 +1026,7 @@ export final class Verifier implements LoweredBodySink {
    */
   var includes: ((path: String) => boolean)? = null;
   /**
-   * Whether to run `ValueAnalysis` as a fast pre-filter before calling
+   * Whether to run `OpenValueAnalysis` as a fast pre-filter before calling
    * the SMT solver. Enabled by default.
    */
   var useValueAnalysis = true;
@@ -1036,29 +1058,33 @@ export final class Verifier implements LoweredBodySink {
    * true trusts the recorded proof and marks `isFromProofRecord`.
    */
   var recordedSpecLookup: ((
-    func: WasmFunction,
+    func: OpenFunction,
     clause: ContractClause,
-    calleeFunc: WasmFunction | null,
+    calleeFunc: OpenFunction | null,
     occurrence: i32,
   ) => boolean)? = null;
-  /** Number of clause obligations proved by `ValueAnalysis` without invoking the SMT solver. */
+  /** Number of clause obligations proved by `OpenValueAnalysis` without invoking the SMT solver. */
   var valueAnalysisProved = 0;
   /** Number of SMT solver queries made during verification. */
   var solverQueries = 0;
   /**
-   * The clauses of the bodies it was handed and did not leave out, by
-   * node id. A clause that is in the source and not here was in no body
-   * of the compile (`coverage.zena`).
+   * The clauses of the bodies verified or queued, by node id. A clause
+   * that is in the source and not here was in no body (`coverage.zena`).
    */
   clausesSeen = new HashSet<NodeId>();
 
   new(this.conflictBudget = 100000);
 
+  /** The `OpenProgram` handed to `verifyProgram`, if any. */
+  openProgram: OpenProgram | null {
+    get {
+      return this.#openProgram;
+    }
+  }
+
   /**
    * What was found, a result for each place a clause is checked. Asking
-   * verifies the bodies handed over so far, so ask when the compile has
-   * returned: a call is verified against its callee's clauses, and the
-   * callee's body may arrive after the caller's.
+   * verifies the bodies queued by `verifyProgram`.
    */
   results: GrowableArray<ClauseResult> {
     get {
@@ -1086,7 +1112,7 @@ export final class Verifier implements LoweredBodySink {
   /**
    * Node IDs of clauses proved by the verifier (and not failed at any
    * checked site), suitable for bridging proved `spec assert` / `debug assert`
-   * facts back into `ValueAnalysis`.
+   * facts back into value analysis.
    */
   provedClauseIds(): HashSet<NodeId> {
     this.#verifyWaiting();
@@ -1108,78 +1134,69 @@ export final class Verifier implements LoweredBodySink {
     return proved;
   }
 
-  leftOut(func: WasmFunction, node: Node | null, reason: String): void {
-    this.leftOutBodies.push(new LeftOut(func, node, reason));
-  }
-
-  /** Every body handed over so far, by its function. */
-  bodies: HashMap<WasmFunction, IrBody> {
-    get {
-      return this.#bodies;
-    }
-  }
-
-  receive(func: WasmFunction, body: IrBody): void {
-    // Kept whether or not its own clauses are verified: a function that
-    // is verified may call it.
-    if (!this.#bodies.has(func)) {
-      this.#order.push(func);
-    }
-    this.#bodies[func] = body;
-    // A body made only of a declaration's clauses is read at the calls
-    // that name the declaration, and has nothing of its own to prove:
-    // its return block is reached by no edge.
-    if (func.isClauseOnly) {
-      let declaration = func.node;
-      if (declaration != null) {
-        this.#declared[declaration.id] = func;
-      }
-      return;
-    }
+  /**
+   * Queues all in-scope functions of `openProgram` for verification.
+   * Set `includes`, `boundary`, `specOnly`, `onlySpecFor`, `checkTraps`,
+   * `trustSpec`, and `recordedSpecLookup` before reading `results`.
+   */
+  verifyProgram(openProgram: OpenProgram, openWorld: boolean = false): void {
+    this.#openProgram = openProgram;
+    this.#openWorld = openWorld;
     let includes = this.includes;
-    if (includes != null && !includes(func.model.sourcePath)) {
-      return;
-    }
-    // A phase-2 `<ctor-body>` of a concrete class is only called by a
-    // subclass constructor after `<ctor-init>` has populated `this`'s fields.
-    // Verifying it standalone without `<ctor-init>` sees arbitrary unknown
-    // field values; the class's own `<constructor>` already verifies the same
-    // body, mutable invariants, and `ensures` clauses end-to-end.
-    let ct = func.classType;
-    let mName = func.methodName;
-    if (
-      ct != null && !ct.isAbstract &&
-      mName != null && (mName == '<ctor-body>' || mName.startsWith('<ctor-body>.'))
-    ) {
-      return;
-    }
-    let sources = body.sources;
-    if (sources != null) {
-      for (let record in sources.clauses) {
-        this.clausesSeen.add(record.clause.id);
+    let queued = new HashSet<String>();
+    var idx = 0;
+    while (idx < openProgram.functions.length) {
+      let func = openProgram.functions[idx];
+      idx += 1;
+      if (queued.has(func.key)) {
+        continue;
       }
+      queued.add(func.key);
+      let body = openProgram.ensureLowered(func);
+      if (body == null) {
+        continue;
+      }
+      if (func.kind == OpenFunctionKind.ClauseOnly || func.isExternal) {
+        continue;
+      }
+      if (includes != null && !includes(func.unitPath)) {
+        continue;
+      }
+      let sources = body.sources;
+      if (sources != null) {
+        for (let record in sources.clauses) {
+          if (!record.isRuntimeOnly) {
+            this.clausesSeen.add(record.clause.id);
+          }
+        }
+      }
+      if (isConstructorFunction(func) && func.classType != null) {
+        for (let inv in collectImmutableInvariants(func.classType as ClassType)) {
+          this.clausesSeen.add(inv.info.clause.id);
+        }
+      }
+      let hasReceiver = func.classType != null && !func.isStatic && !isConstructorFunction(func);
+      this.#waiting.push(new Waiting(func, displayName(func), body, hasReceiver));
     }
-    this.#waiting.push(
-      new Waiting(func, displayName(func), body, func.classType != null && !func.isStatic)
-    );
   }
 
   #verifyWaiting(): void {
     let waiting = this.#waiting;
-    if (waiting.length == 0) {
+    let openProgram = this.#openProgram;
+    if (waiting.length == 0 || openProgram == null) {
       return;
     }
-    let funcs = this.#order;
-    let funcsWithRequires = new HashSet<WasmFunction>();
-    let funcsWithSpecRequires = new HashSet<WasmFunction>();
-    for (let f in funcs) {
-      let sources = this.#bodies[f].sources;
+    let funcsWithRequires = new HashSet<String>();
+    let funcsWithSpecRequires = new HashSet<String>();
+    for (let f in openProgram.functions) {
+      let body = openProgram.ensureLowered(f);
+      let sources = body?.sources ?? null;
       if (sources != null) {
         for (let rec in sources.clauses) {
-          if (!rec.isFact && rec.clause.kind == ContractKind.Requires) {
-            funcsWithRequires.add(f);
+          if (!rec.isFact && !rec.isRuntimeOnly && rec.clause.kind == ContractKind.Requires) {
+            funcsWithRequires.add(f.key);
             if (rec.clause.mode == ContractMode.Spec) {
-              funcsWithSpecRequires.add(f);
+              funcsWithSpecRequires.add(f.key);
             }
           }
         }
@@ -1189,8 +1206,8 @@ export final class Verifier implements LoweredBodySink {
     let activeWaiting = new GrowableArray<Waiting>();
     for (let subject in waiting) {
       let isSpecOnly = this.specOnly ||
-        (onlySpecFor != null && onlySpecFor(subject.func.model.sourcePath));
-      if (this.#mayHaveChecks(subject.body, funcsWithRequires, funcsWithSpecRequires, isSpecOnly)) {
+        (onlySpecFor != null && onlySpecFor(subject.func.unitPath));
+      if (this.#mayHaveChecks(openProgram, subject, funcsWithRequires, funcsWithSpecRequires, isSpecOnly)) {
         activeWaiting.push(subject);
       }
     }
@@ -1198,12 +1215,7 @@ export final class Verifier implements LoweredBodySink {
       waiting.clear();
       return;
     }
-    // Every body of the compile is at hand by now, which a function's
-    // bound needs: it takes in the bounds of the functions it calls.
-    let bounds = new WriteBounds(this.#bodies);
-    // And which functions make each class's objects, which takes every
-    // constructor of the class within the verified package scope (never
-    // peering into dependencies only checked for `spec` clauses).
+    let bounds = new OpenWriteBounds(openProgram, new OpenWriteOptions(this.#openWorld, true, null, false));
     let includes = this.includes;
     let ownScope: ((path: String) => boolean) | null = if (includes != null || onlySpecFor != null) {
       (path: String) =>
@@ -1212,82 +1224,47 @@ export final class Verifier implements LoweredBodySink {
     } else {
       null
     };
-    let constructors = new Constructors(this.#bodies, ownScope);
-    // Build `FunctionEffects` once for `ValueAnalysis` pre-filtering and
-    // purity checks. Never read a getter's body across a package boundary.
-    let bodyList = new GrowableArray<IrBody>(funcs.length);
-    for (let f in funcs) {
-      bodyList.push(this.#bodies[f]);
-    }
+    let constructors = new Constructors(openProgram, ownScope);
     let allowGetter = if (ownScope != null) {
-      (f: WasmFunction) => ownScope(f.model.sourcePath) || f.isTransparent
+      (f: OpenFunction) => ownScope(f.unitPath) || f.isTransparent
     } else {
       null
     };
-    let effects = new FunctionEffects(funcs, bodyList, allowGetter);
-    var invariants: ClassInvariantSummaries | null = null;
-    for (let f in funcs) {
-      if (f.isClassInvariant && f.structType != null) {
-        if (invariants == null) {
-          invariants = new ClassInvariantSummaries();
-        }
-        invariants.add(f.structType as WasmStruct, f, this.#bodies[f]);
-      }
-    }
+    let vaProgram = new OpenValueProgram(openProgram, bounds, allowGetter);
     for (let subject in activeWaiting) {
       try {
-        this.#verify(subject, bounds, constructors, effects, invariants, funcsWithRequires);
+        this.#verify(openProgram, subject, bounds, constructors, vaProgram, funcsWithRequires);
       } catch (error) {
         this.#skipped.push(new Skipped(subject.name, error.message));
       }
     }
     let boundary = this.boundary;
     if (boundary != null && !this.specOnly) {
-      this.#settlePrivate(waiting, boundary, bounds, constructors);
+      this.#settlePrivate(openProgram, waiting, boundary, bounds, constructors);
     }
     waiting.clear();
   }
 
-  /**
-   * Decides, for each failure that is certain in a private function of
-   * `waiting`, whether a call leads to it
-   * (docs/design/verifier.md, "Failures in a private function").
-   *
-   * A private function has no `requires` for the arguments it fails
-   * with, and code outside cannot call it. So the failure is a fault
-   * only when a call that the verifier can see leads to it: the
-   * failure is certain in the function that has the call too, once the
-   * private function's body is read at the call (`#askAt`). When
-   * that function is private as well, its calls are looked at in the
-   * same way, with both bodies read. That is as far up as it goes: a
-   * failure that is still certain in a private function two calls up
-   * is a fault, and the function needs a `requires`.
-   *
-   * Only an unmarked or `debug` clause is looked at. A `spec` clause
-   * has to be proved for every argument the function's `requires`
-   * allows.
-   */
   #settlePrivate(
+    openProgram: OpenProgram,
     waiting: GrowableArray<Waiting>,
     boundary: Boundary,
-    bounds: WriteBounds,
+    bounds: OpenWriteBounds,
     constructors: Constructors,
   ): void {
-    let subjects = new HashMap<WasmFunction, Waiting>();
+    let subjects = new HashMap<String, Waiting>();
     for (let subject in waiting) {
-      subjects[subject.func] = subject;
+      subjects[subject.func.key] = subject;
     }
-    let calls = new Calls(this.#order, this.#bodies);
-    // The calls of `func` when it is private and each of them is in a
-    // body that is verified here, and null otherwise.
-    let callsOf = (func: WasmFunction): GrowableArray<CallerSite> | null => {
+    let calls = new Calls(openProgram, this.#openWorld);
+    let callsOf = (func: OpenFunction): GrowableArray<CallerSite> | null => {
       if (!boundary.isPrivate(func)) {
         return null;
       }
       let sites = calls.of(func);
       if (sites != null) {
         for (let site in sites) {
-          if (!subjects.has(site.caller)) {
+          if (!subjects.has(site.caller.key)) {
             return null;
           }
         }
@@ -1295,7 +1272,7 @@ export final class Verifier implements LoweredBodySink {
       return sites;
     };
     for (let subject in waiting) {
-      let found = this.#verified.get(subject.func) ?? null;
+      let found = this.#verified.get(subject.func.key) ?? null;
       let sites = callsOf(subject.func);
       if (found == null || sites == null) {
         continue;
@@ -1307,7 +1284,7 @@ export final class Verifier implements LoweredBodySink {
         }
         try {
           this.#settle(
-            result, subject.func, index, sites, callsOf, subjects, bounds, constructors
+            openProgram, result, subject.func, index, sites, callsOf, subjects, bounds, constructors
           );
         } catch (error) {
           this.#skipped.push(new Skipped(subject.name, error.message));
@@ -1316,28 +1293,22 @@ export final class Verifier implements LoweredBodySink {
     }
   }
 
-  /**
-   * Says of `result`, a failure that is certain of check number `index`
-   * of the private function `func`, whether one of `sites`, the calls
-   * of `func`, leads to it.
-   */
   #settle(
+    openProgram: OpenProgram,
     result: ClauseResult,
-    func: WasmFunction,
+    func: OpenFunction,
     index: i32,
     sites: GrowableArray<CallerSite>,
-    callsOf: (func: WasmFunction) => GrowableArray<CallerSite> | null,
-    subjects: HashMap<WasmFunction, Waiting>,
-    bounds: WriteBounds,
+    callsOf: (func: OpenFunction) => GrowableArray<CallerSite> | null,
+    subjects: HashMap<String, Waiting>,
+    bounds: OpenWriteBounds,
     constructors: Constructors,
   ): void {
     for (let site in sites) {
       let way = new GrowableArray<CallerSite>();
       way.push(site);
-      let here = this.#askAt(way, index, result.clause, subjects, bounds, constructors);
+      let here = this.#askAt(openProgram, way, index, result.clause, subjects, bounds, constructors);
       if (here == null) {
-        // The failure stays the fault it is for a function that is not
-        // private.
         return;
       }
       if (!here.canFail) {
@@ -1350,12 +1321,11 @@ export final class Verifier implements LoweredBodySink {
         result.reachedWith = here.example;
         return;
       }
-      // The caller is private too, so the calls of it are looked at.
       for (let outer in above) {
         let longer = new GrowableArray<CallerSite>();
         longer.push(outer);
         longer.push(site);
-        let there = this.#askAt(longer, index, result.clause, subjects, bounds, constructors);
+        let there = this.#askAt(openProgram, longer, index, result.clause, subjects, bounds, constructors);
         if (there == null) {
           return;
         }
@@ -1371,31 +1341,16 @@ export final class Verifier implements LoweredBodySink {
     result.isUnreached = true;
   }
 
-  /**
-   * What is found about a check when it is asked about in the function
-   * that the first call of `way` is written in: the failure is certain
-   * there too when the result's `canFail` is true. Null when the
-   * question cannot be asked. `way` is a call of that
-   * function's body, then a call of that call's callee, and so on to
-   * the call of the function whose body has the check. The check is
-   * number `index` of that body's, and is of `clause`.
-   *
-   * The caller's body is translated with the callee's body read at
-   * each call of `way`, and the check is asked about as a check of the
-   * caller (`InnerCheck`): can a run of the caller get to the check
-   * with the clause false? An answer is asked about again as a clause
-   * of the caller's own is (`#verify`), with the bodies read of the
-   * calls it depends on, and for one that is certain, of every call.
-   */
   #askAt(
+    openProgram: OpenProgram,
     way: GrowableArray<CallerSite>,
     index: i32,
     clause: ContractClause,
-    subjects: HashMap<WasmFunction, Waiting>,
-    bounds: WriteBounds,
+    subjects: HashMap<String, Waiting>,
+    bounds: OpenWriteBounds,
     constructors: Constructors,
   ): ClauseResult | null {
-    let subject = subjects.get(way[0].caller) ?? null;
+    let subject = subjects.get(way[0].caller.key) ?? null;
     if (subject == null) {
       return null;
     }
@@ -1406,13 +1361,12 @@ export final class Verifier implements LoweredBodySink {
     let place = new CheckPlace(path, index);
     let reading = new Reading();
     reading.add(path);
-    let start = new Asked(this.#translate(subject, bounds, constructors, reading), reading);
+    let start = new Asked(this.#translate(openProgram, subject, bounds, constructors, reading), reading);
     let readings = new GrowableArray<Asked>();
     readings.push(start);
-    let known = this.#verified.get(subject.func) ?? null;
+    let known = this.#verified.get(subject.func.key) ?? null;
     let proved = known?.proved ?? new Proved(start.translation);
     let check = place.checkIn(start.translation);
-    // An invariant of a body that is read has no question.
     if (check == null || check.clause !== clause || check.questions.length == 0) {
       return null;
     }
@@ -1421,7 +1375,7 @@ export final class Verifier implements LoweredBodySink {
     var asked = start;
     for (var level = 1; level <= LEVELS && before.verdict == Verdict.NotProved; level += 1) {
       let next = this.#reading(
-        asked, place, level, before.isExact, readings, start, proved, subject, bounds, constructors
+        openProgram, asked, place, level, before.isExact, readings, start, proved, subject, bounds, constructors
       );
       if (next == null) {
         break;
@@ -1440,96 +1394,71 @@ export final class Verifier implements LoweredBodySink {
     return result;
   }
 
-  /**
-   * Asks about each clause the body of `subject` checks.
-   *
-   * A clause is first asked about with every call known by its callee's
-   * clauses alone. A proof can need a clause that comes after it in the
-   * body: a loop's invariant, one that a later statement of the same
-   * loop keeps. So the clauses not yet proved are asked about again
-   * while a round proves one.
-   *
-   * When a round proves none, each clause still not proved gets a
-   * second question, from a translation that reads the bodies of the
-   * calls its questions depend on (`#reading`;
-   * docs/design/verifier.md, "Reading a callee's body"). When that
-   * does not prove the clause either, the clause gets a third
-   * question, from a translation that also reads the bodies of the
-   * calls inside those bodies, where the question depends on them:
-   * one more question for each level, up to `LEVELS`. A question is
-   * asked only when its translation reads a body that the one before
-   * did not.
-   *
-   * A clause gets no further question when the solver reached its
-   * limit on the last one, or when it is a callee's `requires` whose
-   * condition has a value that no body read here makes known
-   * (`ClauseCheck.hasUnknownOfItsOwn`). A clause whose failure is
-   * certain depends on no call, and its next question reads every
-   * call of the level that may be read: a body says for which
-   * arguments its call returns, and the last answer may have
-   * arguments for which a call before the clause throws. A clause
-   * that a later question proves may be what another clause's first
-   * question needs, so the rounds start again.
-   *
-   * Each question, of whichever translation, also takes in the facts
-   * that the translation proposed for the body's loops (`#askIn`).
-   */
-  /** Quick filter: whether `body` has any clause check, call to a callee with `requires`, or open/interface call. */
+  /** Quick filter: whether `subject` has any clause check, call to a callee with `requires`, or open/interface call. */
   #mayHaveChecks(
-    body: IrBody,
-    funcsWithRequires: HashSet<WasmFunction>,
-    funcsWithSpecRequires: HashSet<WasmFunction>,
+    openProgram: OpenProgram,
+    subject: Waiting,
+    funcsWithRequires: HashSet<String>,
+    funcsWithSpecRequires: HashSet<String>,
     isSpecOnly: boolean,
   ): boolean {
     if (this.checkTraps && !isSpecOnly) {
       return true;
     }
+    let body = subject.body;
     let sources = body.sources;
     if (sources != null) {
       for (let rec in sources.clauses) {
-        if (!rec.isFact && rec.clause.kind != ContractKind.Requires) {
+        if (!rec.isFact && !rec.isRuntimeOnly && rec.clause.kind != ContractKind.Requires) {
           if (!isSpecOnly || rec.clause.mode == ContractMode.Spec) {
             return true;
           }
         }
       }
-      if (!isSpecOnly) {
-        if (sources.calls.length > 0 || sources.interfaceCalls.length > 0) {
+    }
+    if (isConstructorFunction(subject.func) && subject.func.classType != null) {
+      let ct = subject.func.classType as ClassType;
+      for (let inv in collectImmutableInvariants(ct)) {
+        if (!isSpecOnly || inv.info.clause.mode == ContractMode.Spec) {
           return true;
         }
-      } else {
-        for (let call in sources.calls) {
-          let decl = call.declaration;
-          if (decl != null && hasSpecRequiresOnNode(decl)) {
-            return true;
-          }
-        }
-        for (let icall in sources.interfaceCalls) {
-          let decl = icall.declaration;
-          if (decl != null && hasSpecRequiresOnNode(decl)) {
-            return true;
-          }
-        }
+      }
+      if (ct.superType != null) {
+        return true;
       }
     }
     let targetSet = if (isSpecOnly) funcsWithSpecRequires else funcsWithRequires;
     for (let block in body.blocks) {
       for (let inst in block.insts) {
-        let op = body.op(inst);
-        if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
-          if (!isSpecOnly) {
-            return true;
-          }
-          if (let IrRefOpenMethod {declaration} = body.refTable[body.b[inst]]) {
-            if (declaration != null && hasSpecRequiresOnNode(declaration)) {
+        match (resolveOpenCall(openProgram, this.#openWorld, body, inst)) {
+          case DirectCall {callee}: {
+            if (targetSet.has(callee.key)) {
               return true;
             }
           }
-        } else if (op == IrOp.call && targetSet.size > 0) {
-          let target = calleeIn(body, inst);
-          if (target != null && targetSet.has(target)) {
-            return true;
+          case OpenMethodCall {declared}: {
+            if (declared != null) {
+              if (!isSpecOnly) {
+                return true;
+              }
+              if (targetSet.has(declared.key) ||
+                  (declared.node != null && hasSpecRequiresOnNode(declared.node as Node))) {
+                return true;
+              }
+            }
           }
+          case InterfaceCall {declared}: {
+            if (declared != null) {
+              if (!isSpecOnly) {
+                return true;
+              }
+              if (targetSet.has(declared.key) ||
+                  (declared.node != null && hasSpecRequiresOnNode(declared.node as Node))) {
+                return true;
+              }
+            }
+          }
+          case _: {}
         }
       }
     }
@@ -1538,10 +1467,11 @@ export final class Verifier implements LoweredBodySink {
 
   /** Whether `va` proved `check` (and for `spec`/`debug`, the condition is trap-free). */
   #provedByValueAnalysis(
-    va: ValueAnalysis | null,
+    openProgram: OpenProgram,
+    va: OpenValueAnalysis | null,
     subject: Waiting,
     check: ClauseCheck,
-    effects: FunctionEffects,
+    bounds: OpenWriteBounds,
   ): boolean {
     if (va == null || !va.isSettled) {
       return false;
@@ -1563,28 +1493,24 @@ export final class Verifier implements LoweredBodySink {
     if (check.clause.mode != ContractMode.Checked) {
       let callee = check.calleeFunc;
       let checkBody = if (callee != null) {
-        this.#bodies.get(callee) ?? null
+        openProgram.ensureLowered(callee)
       } else {
         subject.body
       };
-      if (checkBody == null || !isCheckConditionPureAndTrapFree(checkBody, record, effects, this.#bodies)) {
+      if (checkBody == null ||
+          !isCheckConditionPureAndTrapFree(openProgram, this.#openWorld, checkBody, record, bounds)) {
         return false;
       }
     }
     return true;
   }
 
-  /**
-   * When `subject.body` has no open/interface calls and every clause
-   * check (own and direct callee `requires`) was proved by `va` (and is
-   * trap-safe for `spec`/`debug`), records the `ClauseResult`s directly
-   * and returns true so `translate(...)` and `SmtSolver` are skipped.
-   */
   #tryFastPathFromValueAnalysis(
+    openProgram: OpenProgram,
     subject: Waiting,
-    va: ValueAnalysis,
-    effects: FunctionEffects,
-    funcsWithRequires: HashSet<WasmFunction>,
+    va: OpenValueAnalysis,
+    bounds: OpenWriteBounds,
+    funcsWithRequires: HashSet<String>,
     isSpecOnly: boolean,
   ): boolean {
     let body = subject.body;
@@ -1592,36 +1518,37 @@ export final class Verifier implements LoweredBodySink {
     if (sources == null) {
       return false;
     }
-    if (sources.calls.length > 0 || sources.interfaceCalls.length > 0) {
+    if (isConstructorFunction(subject.func)) {
       return false;
     }
-    // Count expected checks: every own non-fact non-requires clause, plus
-    // every direct call to a callee with `requires`. Bail if any surviving
-    // `open_method_call` exists (handled by the full translator).
     var expected = 0;
     for (let rec in sources.clauses) {
-      if (!rec.isFact && rec.clause.kind != ContractKind.Requires) {
+      if (!rec.isFact && !rec.isRuntimeOnly && rec.clause.kind != ContractKind.Requires) {
         expected += 1;
       }
     }
     for (let block in body.blocks) {
       for (let inst in block.insts) {
-        let op = body.op(inst);
-        if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
+        if (body.op(inst) == IrOp.call && openRefAt(body, inst) is OpenRefCtorAlloc) {
           return false;
         }
-        if (op == IrOp.call) {
-          let target = calleeIn(body, inst);
-          if (target != null && funcsWithRequires.has(target)) {
-            let cSources = this.#bodies[target].sources;
-            if (cSources != null) {
-              for (let rec in cSources.clauses) {
-                if (!rec.isFact && rec.clause.kind == ContractKind.Requires) {
-                  expected += 1;
+        match (resolveOpenCall(openProgram, this.#openWorld, body, inst)) {
+          case OpenMethodCall {} | InterfaceCall {}: {
+            return false;
+          }
+          case DirectCall {callee}: {
+            if (funcsWithRequires.has(callee.key)) {
+              let cSources = openProgram.ensureLowered(callee)?.sources ?? null;
+              if (cSources != null) {
+                for (let rec in cSources.clauses) {
+                  if (!rec.isFact && !rec.isRuntimeOnly && rec.clause.kind == ContractKind.Requires) {
+                    expected += 1;
+                  }
                 }
               }
             }
           }
+          case _: {}
         }
       }
     }
@@ -1637,9 +1564,9 @@ export final class Verifier implements LoweredBodySink {
       }
       if (v.record.clause.mode != ContractMode.Checked) {
         let callee = v.callee;
-        let checkBody = if (callee != null) this.#bodies.get(callee) ?? null else body;
+        let checkBody = if (callee != null) openProgram.ensureLowered(callee) else body;
         if (checkBody == null ||
-            !isCheckConditionPureAndTrapFree(checkBody, v.record, effects, this.#bodies)) {
+            !isCheckConditionPureAndTrapFree(openProgram, this.#openWorld, checkBody, v.record, bounds)) {
           return false;
         }
       }
@@ -1658,19 +1585,22 @@ export final class Verifier implements LoweredBodySink {
       let res = new ClauseResult(
         subject.name, v.record.clause, Verdict.Proved, new GrowableArray<ExampleValue>(), true
       );
+      let castNode = if (v.record.subject is AsExpression) v.record.subject as AsExpression else null;
       res.callee = calleeName;
       res.calleeFunc = callee;
       res.func = subject.func;
-      res.castNode = v.record.cast;
+      res.castNode = castNode;
       res.occurrence = occ;
       if (v.call >= 0) {
         res.site = if (v.call < nodes.length) nodes[v.call]?.loc ?? null else null;
       } else {
-        res.site = v.record.cast?.loc ?? null;
+        res.site = castNode?.loc ?? null;
       }
-      let checkBody = if (callee != null) this.#bodies.get(callee) ?? null else body;
+      let checkBody = if (callee != null) openProgram.ensureLowered(callee) else body;
       if (checkBody != null) {
-        res.isPureCheck = isCheckConditionPureAndTrapFree(checkBody, v.record, effects, this.#bodies);
+        res.isPureCheck = isCheckConditionPureAndTrapFree(
+          openProgram, this.#openWorld, checkBody, v.record, bounds
+        );
       }
       res.provedByValueAnalysis = true;
       this.valueAnalysisProved += 1;
@@ -1680,30 +1610,27 @@ export final class Verifier implements LoweredBodySink {
   }
 
   #verify(
+    openProgram: OpenProgram,
     subject: Waiting,
-    bounds: WriteBounds,
+    bounds: OpenWriteBounds,
     constructors: Constructors,
-    effects: FunctionEffects,
-    invariants: ClassInvariantSummaries | null,
-    funcsWithRequires: HashSet<WasmFunction>,
+    vaProgram: OpenValueProgram,
+    funcsWithRequires: HashSet<String>,
   ): void {
     let onlySpecFor = this.onlySpecFor;
     let isSpecOnly = this.specOnly ||
-      (onlySpecFor != null && onlySpecFor(subject.func.model.sourcePath));
-    var va: ValueAnalysis | null = if (this.useValueAnalysis) {
-      new ValueAnalysis(subject.body, this.#bodies, effects, null, null, subject.func, invariants, false)
+      (onlySpecFor != null && onlySpecFor(subject.func.unitPath));
+    var va: OpenValueAnalysis | null = if (this.useValueAnalysis) {
+      vaProgram.analyzeBody(subject.body, subject.func, null, false)
     } else {
       null
     };
-    // Fast path: when `ValueAnalysis` settled and proved EVERY check of
-    // `subject` (with no open/interface calls and no traps to check),
-    // skip translating to SMT terms entirely.
     if (va != null && va.isSettled && !(this.checkTraps && !isSpecOnly) &&
-        this.#tryFastPathFromValueAnalysis(subject, va, effects, funcsWithRequires, isSpecOnly)) {
+        this.#tryFastPathFromValueAnalysis(openProgram, subject, va, bounds, funcsWithRequires, isSpecOnly)) {
       return;
     }
     let first = new Asked(
-      this.#translate(subject, bounds, constructors, null, this.checkTraps && !isSpecOnly),
+      this.#translate(openProgram, subject, bounds, constructors, null, this.checkTraps && !isSpecOnly),
       new Reading(),
     );
     let checks = first.translation.checks;
@@ -1711,8 +1638,6 @@ export final class Verifier implements LoweredBodySink {
     if (checks.length == 0 && traps.length == 0) {
       return;
     }
-    // Extract safe trap indices from `va` before clearing `va` so Wasm GC
-    // can reclaim abstract-interpretation state before SMT solving runs.
     let vaSafeTraps = new HashSet<i32>();
     if (this.checkTraps && !isSpecOnly && va != null && va.isSettled) {
       for (let trap in traps) {
@@ -1739,7 +1664,6 @@ export final class Verifier implements LoweredBodySink {
       occurrences.push(occ);
     }
 
-    // Helper to stamp common metadata on a `ClauseResult`.
     let annotate = (result: ClauseResult, check: ClauseCheck, occ: i32) => {
       result.callee = check.callee;
       result.site = check.site;
@@ -1750,14 +1674,15 @@ export final class Verifier implements LoweredBodySink {
       let rec = check.record;
       if (rec != null) {
         let callee = check.calleeFunc;
-        let checkBody = if (callee != null) this.#bodies.get(callee) ?? null else subject.body;
+        let checkBody = if (callee != null) openProgram.ensureLowered(callee) else subject.body;
         if (checkBody != null) {
-          result.isPureCheck = isCheckConditionPureAndTrapFree(checkBody, rec, effects, this.#bodies);
+          result.isPureCheck = isCheckConditionPureAndTrapFree(
+            openProgram, this.#openWorld, checkBody, rec, bounds
+          );
         }
       }
     };
 
-    // Fast pre-filter: `ValueAnalysis`, recorded `spec` proof records, and `--trust-spec`.
     let active = new FixedArray<boolean>(checks.length, true);
     let recordedLookup = this.recordedSpecLookup;
     for (var index = 0; index < checks.length; index += 1) {
@@ -1766,7 +1691,7 @@ export final class Verifier implements LoweredBodySink {
         active[index] = false;
         continue;
       }
-      if (this.#provedByValueAnalysis(va, subject, check, effects)) {
+      if (this.#provedByValueAnalysis(openProgram, va, subject, check, bounds)) {
         proved.checks[index] = true;
         let res = new ClauseResult(
           subject.name, check.clause, Verdict.Proved, new GrowableArray<ExampleValue>(), true
@@ -1800,11 +1725,8 @@ export final class Verifier implements LoweredBodySink {
         }
       }
     }
-    // Release `ValueAnalysis` before SMT queries so GC can reclaim it.
     va = null;
 
-    // The translations that read bodies. Clauses that depend on the
-    // same calls share one (`#readingOf`).
     let readings = new GrowableArray<Asked>();
     var hasNews = true;
     while (hasNews) {
@@ -1830,21 +1752,15 @@ export final class Verifier implements LoweredBodySink {
           continue;
         }
         let place = new CheckPlace(null, index);
-        // The last question about the clause: its answer, and the
-        // translation it was asked of.
         var before = start;
         var asked = first;
         for (var level = 1; level <= LEVELS && before.verdict == Verdict.NotProved; level += 1) {
-          // A failure that is certain depends on no unknown, so on no
-          // call. A body can still undo it: the translation follows a
-          // call as if it returns, and a body says for which arguments
-          // it does. So the question is asked with every call read.
           let isCertain = before.isExact;
           if (!isCertain && checks[index].hasUnknownOfItsOwn) {
             break;
           }
           let next = this.#reading(
-            asked, place, level, isCertain, readings, first, proved, subject, bounds, constructors
+            openProgram, asked, place, level, isCertain, readings, first, proved, subject, bounds, constructors
           );
           if (next == null) {
             break;
@@ -1859,9 +1775,6 @@ export final class Verifier implements LoweredBodySink {
             hasNews = true;
           }
           if (result.verdict != Verdict.GaveUp) {
-            // The proof, or the failure as it is with the bodies read.
-            // When the solver reaches its limit here, the answer of the
-            // question before stays.
             found[index] = result;
           }
           before = result;
@@ -1878,7 +1791,7 @@ export final class Verifier implements LoweredBodySink {
       this.#verifyTraps(subject, first, proved, vaSafeTraps);
     }
     if (!isSpecOnly && this.boundary != null) {
-      this.#verified[subject.func] = new Verified(subject, proved, found);
+      this.#verified[subject.func.key] = new Verified(subject, proved, found);
     }
   }
 
@@ -1951,22 +1864,23 @@ export final class Verifier implements LoweredBodySink {
   }
 
   #translate(
+    openProgram: OpenProgram,
     subject: Waiting,
-    bounds: WriteBounds,
+    bounds: OpenWriteBounds,
     constructors: Constructors,
     reading: Reading | null,
     checkTraps: boolean = false,
   ): Translation {
     return translate(
       subject.body,
-      this.#bodies,
+      openProgram,
       bounds,
       subject.hasReceiver,
-      this.#declared,
       constructors,
       reading,
       subject.func,
       checkTraps,
+      this.#openWorld,
     );
   }
 
@@ -2092,6 +2006,7 @@ export final class Verifier implements LoweredBodySink {
    * translation.
    */
   #reading(
+    openProgram: OpenProgram,
     from: Asked,
     place: CheckPlace,
     level: i32,
@@ -2100,7 +2015,7 @@ export final class Verifier implements LoweredBodySink {
     first: Asked,
     proved: Proved,
     subject: Waiting,
-    bounds: WriteBounds,
+    bounds: OpenWriteBounds,
     constructors: Constructors,
   ): Asked | null {
     let reading = from.reading.copy();
@@ -2117,12 +2032,6 @@ export final class Verifier implements LoweredBodySink {
       };
       var isMore = false;
       for (let call in more) {
-        // A failure that is certain is asked about again with the
-        // calls read that the failing run makes on its way to the
-        // check. A call in a callee's `requires` is left as it was:
-        // what its body says is not granted past the call
-        // (`Translator.#readClauses`), so reading it could only make
-        // the failure one that the body's unknowns avoid.
         if (readsAll && isInClauses(call.path)) {
           continue;
         }
@@ -2132,17 +2041,9 @@ export final class Verifier implements LoweredBodySink {
         if (readsAll || !isInClauses(call.path)) {
           continue;
         }
-        // The body of a function that a callee's `requires` calls is
-        // read for every such call of the function at once. Many calls
-        // of a function have clauses that call the same few functions:
-        // `requires (this.sort(a) == this.sort(b))`, at each call in a
-        // body. Each of those clauses depends on its own call of
-        // `sort`. Read one at a time, each clause would get a
-        // translation and a solver of its own. Read together, the
-        // clauses that depend on the same functions share one.
         for (let other in asked.translation.readable) {
           if (
-            other.callee === call.callee && isInClauses(other.path) &&
+            other.callee.key == call.callee.key && isInClauses(other.path) &&
             levelOf(other.path) <= level && reading.add(other.path)
           ) {
             isMore = true;
@@ -2152,23 +2053,19 @@ export final class Verifier implements LoweredBodySink {
       if (!isMore) {
         break;
       }
-      asked = this.#readingOf(reading, first, place, readings, subject, bounds, constructors);
+      asked = this.#readingOf(openProgram, reading, first, place, readings, subject, bounds, constructors);
     }
     return if (asked === from) null else asked;
   }
 
-  /**
-   * The translation of `subject`'s body that reads the callees' bodies
-   * that `reading` names, from `readings` when an earlier clause asked
-   * for the same ones.
-   */
   #readingOf(
+    openProgram: OpenProgram,
     reading: Reading,
     first: Asked,
     place: CheckPlace,
     readings: GrowableArray<Asked>,
     subject: Waiting,
-    bounds: WriteBounds,
+    bounds: OpenWriteBounds,
     constructors: Constructors,
   ): Asked {
     var asked = first;
@@ -2180,9 +2077,8 @@ export final class Verifier implements LoweredBodySink {
       }
     }
     if (!isKnown) {
-      // The caller goes on adding to `reading`.
       let kept = reading.copy();
-      asked = new Asked(this.#translate(subject, bounds, constructors, kept), kept);
+      asked = new Asked(this.#translate(openProgram, subject, bounds, constructors, kept), kept);
       readings.push(asked);
     }
     let theirs = asked.translation.checks;

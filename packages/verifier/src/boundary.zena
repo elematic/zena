@@ -15,8 +15,8 @@ import {
   ClassDeclaration, FieldDefinition, FunctionDeclaration, FunctionExpression, Identifier,
   MemberExpression, Node, NodeId, VariableDeclaration,
 } from 'compiler/ast';
-import {collectValueExports, isPrivateMember} from 'compiler/codegen/verification';
-import {WasmFunction} from 'compiler/codegen/wasm-module';
+import {isPrivateMemberName} from 'compiler/codegen/ir/invariant-analysis';
+import {OpenFunction, collectUnitValueExports} from 'compiler/codegen/ir/open-program';
 import {Program} from 'compiler/program';
 import {Symbol} from 'compiler/scope/symbol';
 import {walk} from 'compiler/visitor';
@@ -63,14 +63,12 @@ export final class Boundary {
     for (let path in roots) {
       if (let (true, unit) = program.unitsByPath.get(path)) {
         let exports = new HashMap<String, Symbol>();
-        collectValueExports(program, unit, exports);
+        collectUnitValueExports(program, unit, exports);
         for (let {value} in exports) {
           let target = value.resolveTarget();
           if (let (true, declaring) = program.unitsByPath.get(target.modulePath)) {
             if (let (true, declaration) = declaring.model.globalDeclarations.get(target.id)) {
               if (declaration is FunctionDeclaration) {
-                // The model keeps one declaration of an overloaded
-                // function. The others have its name.
                 for (let statement in declaring.ast.body) {
                   if (
                     statement is FunctionDeclaration &&
@@ -93,15 +91,11 @@ export final class Boundary {
       initializer,
       (node) => {
         if (node is FunctionExpression) {
-          // A function's body runs when the function is called, and the
-          // verifier is handed it.
           return false;
         }
         if (node is Identifier) {
           this.#inStartCode.add(node.name);
         } else if (node is MemberExpression) {
-          // A method by its name, and an accessor by the names the
-          // compiler gives its functions.
           let name = node.property.name;
           this.#inStartCode.add(name);
           this.#inStartCode.add(`get#${name}`);
@@ -118,16 +112,11 @@ export final class Boundary {
    * start code mentions: a top-level `function` that no library at the
    * edge exports, or a method, getter or setter whose name starts with
    * `#`.
-   *
-   * A method without `#` of a class that no library exports is not
-   * private here. Code outside can hold an object of the class, through
-   * an interface, a superclass or a type it infers, and call the
-   * method on it. A constructor is not private either.
    */
-  isPrivate(func: WasmFunction): boolean {
+  isPrivate(func: OpenFunction): boolean {
     if (func.classType != null) {
-      let name = func.methodName;
-      return name != null && isPrivateMember(name) && !this.#inStartCode.has(name);
+      let name = func.memberKey;
+      return name != null && isPrivateMemberName(name) && !this.#inStartCode.has(name);
     }
     let node = func.node;
     if (node == null || this.#named.has(node.id)) {

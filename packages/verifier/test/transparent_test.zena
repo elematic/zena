@@ -5,12 +5,11 @@ import {growable} from 'zena:core';
 import {readFile} from 'zena:fs';
 import {openCompileSession} from 'compiler/compile-file';
 import {LibraryCheck, checkLibraryCompilation, createCompiler} from 'compiler/compiler';
-import {LibraryRoots, compileForVerification} from 'compiler/codegen/verification';
+import {OpenFunction, OpenProgram, collectOpenProgramUnits} from 'compiler/codegen/ir/open-program';
 import {DiagnosticSeverity} from 'compiler/diagnostics';
 import {CompilerHost} from 'compiler/library-loader';
 import {PackageConfig, stdlibIdToRelativeFile} from 'compiler/module-resolver';
 import {Program} from 'compiler/program';
-import {WasmFunction} from 'compiler/codegen/wasm-module';
 import {
   ClauseResult,
   ProofStore,
@@ -40,7 +39,7 @@ class MemoryHost implements CompilerHost {
   }
 }
 
-final class CompiledRun(verifier: Verifier, program: Program)
+final class CompiledRun(verifier: Verifier, program: Program, openProgram: OpenProgram)
 
 async function verifyMemoryPair(depSource: String, callerSource: String): Future<CompiledRun> {
   let files = {
@@ -60,18 +59,13 @@ async function verifyMemoryPair(depSource: String, callerSource: String): Future
   }
   let check = new LibraryCheck('core', compilation, checked);
   let program = check.program();
+  let openProgram = collectOpenProgramUnits(program, check.libraries, true);
   let verifier = new Verifier(3000);
   verifier.includes = (path) => path == '/mem/pkg-b/caller.zena';
-  compileForVerification(
-    program,
-    'core',
-    checked.sharedState.interner,
-    verifier,
-    new LibraryRoots(check.libraries, true),
-  );
+  verifier.verifyProgram(openProgram, false);
   // Trigger verification.
   verifier.results;
-  return new CompiledRun(verifier, program);
+  return new CompiledRun(verifier, program, openProgram);
 }
 
 function resultFor(verifier: Verifier, fnName: String): ClauseResult {
@@ -95,15 +89,17 @@ export let tests = suite('@transparent cross-package unfolding and proof soundne
     if (session == null) {
       throw new Error('session did not open');
     }
+    let libs = growable([callerPath]);
+    let check = await session.checkLibrariesProgram(libs);
+    if (check == null) {
+      throw new Error('transparent-caller.zena did not compile');
+    }
+    let openProgram = collectOpenProgramUnits(check.program(), libs, true);
     let verifier = new Verifier(5000);
     // Only callerPath is in `ownScope`; `transparent-dep.zena` and `zena:core/range.zena`
     // are outside `ownScope` (cross-package / dependency boundary).
     verifier.includes = (path) => path == callerPath;
-    let libs = growable([callerPath]);
-    let check = await session.compileLibrariesForVerification(libs, verifier);
-    if (check == null) {
-      throw new Error('transparent-caller.zena did not compile');
-    }
+    verifier.verifyProgram(openProgram, false);
 
     // Transparent forms prove across the boundary.
     let provedFns = [
@@ -215,14 +211,14 @@ export function checkClamped(n: i32): i32
     // Against unchanged v1, both verdicts match the recorded proof hashes.
     isTrue(
       store.matchClause(
-        runV1.program, runV1.verifier.bodies, checkValidV1.func as WasmFunction, checkValidV1.clause,
+        runV1.program, runV1.openProgram, checkValidV1.func as OpenFunction, checkValidV1.clause,
         checkValidV1.calleeFunc, checkValidV1.occurrence, true,
       ) != null,
       'v1 checkValid should match its own proof record',
     );
     isTrue(
       store.matchClause(
-        runV1.program, runV1.verifier.bodies, checkClampedV1.func as WasmFunction, checkClampedV1.clause,
+        runV1.program, runV1.openProgram, checkClampedV1.func as OpenFunction, checkClampedV1.clause,
         checkClampedV1.calleeFunc, checkClampedV1.occurrence, true,
       ) != null,
       'v1 checkClamped should match its own proof record',
@@ -233,7 +229,7 @@ export function checkClamped(n: i32): i32
     let checkValidV2 = resultFor(runV2.verifier, 'checkValid');
     equal(
       store.matchClause(
-        runV2.program, runV2.verifier.bodies, checkValidV2.func as WasmFunction, checkValidV2.clause,
+        runV2.program, runV2.openProgram, checkValidV2.func as OpenFunction, checkValidV2.clause,
         checkValidV2.calleeFunc, checkValidV2.occurrence, true,
       ),
       null,
@@ -245,7 +241,7 @@ export function checkClamped(n: i32): i32
     let checkClampedV3 = resultFor(runV3.verifier, 'checkClamped');
     isTrue(
       store.matchClause(
-        runV3.program, runV3.verifier.bodies, checkClampedV3.func as WasmFunction, checkClampedV3.clause,
+        runV3.program, runV3.openProgram, checkClampedV3.func as OpenFunction, checkClampedV3.clause,
         checkClampedV3.calleeFunc, checkClampedV3.occurrence, true,
       ) != null,
       'editing opaque callee body without changing signature/contract should keep proof hash valid',

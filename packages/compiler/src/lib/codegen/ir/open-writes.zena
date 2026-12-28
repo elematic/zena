@@ -78,6 +78,17 @@ export final class OpenFieldKey {
     : key = `${getClassKey(ownerClass.canonical()) as String}.${fieldName}`;
 }
 
+/** Canonical key string for a module-level variable global. */
+export function openModuleGlobalKey(unitPath: String, symbolId: SymbolId): String {
+  return `${unitPath}::g:${i32ToString(symbolId as i32)}`;
+}
+
+/** Canonical key string for a class static field global. */
+export function openStaticFieldKey(ct: ClassType, fieldName: String): String {
+  let ck = getClassKey(ct.canonical()) as String;
+  return `${ck}::${fieldName}`;
+}
+
 /** Canonical semantic identity of a module variable or static field (replacing `WasmGlobal`). */
 export final class OpenGlobalKey {
   key: String;
@@ -1080,7 +1091,7 @@ export final class OpenWriteBounds {
         }
       }
       let gKey = new OpenGlobalKey(
-        `${ref.unitPath}::g:${i32ToString(ref.symbolId as i32)}`,
+        openModuleGlobalKey(ref.unitPath, ref.symbolId),
         ref.unitPath,
         ref.symbolId,
         ref.name,
@@ -1106,9 +1117,8 @@ export final class OpenWriteBounds {
         this.#recordCallee(func, bound, inst, acc, origins, canRet, written, read);
         return;
       }
-      let ck = getClassKey(ct.canonical()) as String;
       let gKey = new OpenGlobalKey(
-        `${ck}::${ref.fieldName}`,
+        openStaticFieldKey(ct, ref.fieldName),
         ct.sourcePath,
         ct.symbolId,
         `${ct.name}.${ref.fieldName}`,
@@ -1719,7 +1729,7 @@ function addOpenElements(
   into.addElementType(at?.elementType ?? null);
 }
 
-function openArrayTypeOf(body: OpenBody, value: i32): ArrayType | null {
+export function openArrayTypeOf(body: OpenBody, value: i32): ArrayType | null {
   if (value < 0 || value >= body.instCount()) { return null; }
   let ot = body.resultType(value);
   if (ot is OpenSemantic) {
@@ -1769,7 +1779,7 @@ function isBuiltinRangeClass(ct: ClassType): boolean {
     isWellKnown(WellKnown.FullRangeClass, canon.name, canon.sourcePath);
 }
 
-function isBuiltinImmutableClass(ct: ClassType): boolean {
+export function isBuiltinImmutableClass(ct: ClassType): boolean {
   let canon = ct.canonical();
   if (isWellKnown(WellKnown.StringClass, canon.name, canon.sourcePath) ||
       isWellKnown(WellKnown.BigIntClass, canon.name, canon.sourcePath)) {
@@ -1939,26 +1949,37 @@ export function lookupFieldInfo(ct: ClassType, key: String): FieldInfo | null {
 }
 
 export function declaringClassOfField(ct: ClassType, key: String): ClassType | null {
+  let isPrivate = key.startsWith('#');
+  var declaring: ClassType | null = null;
   var cur: ClassType | null = ct;
   while (cur != null) {
+    var hasField = false;
     if (let (true, info) = cur.members.get(key)) {
       if (info is FieldInfo) {
-        return cur.canonical();
+        hasField = true;
       }
     }
-    let setterNames = cur.fieldSetterNames;
-    if (setterNames != null) {
-      if (let (true, setterName) = setterNames.get(key)) {
-        if (let (true, info) = cur.members.get(setterName)) {
-          if (info is FieldInfo) {
-            return cur.canonical();
+    if (!hasField) {
+      let setterNames = cur.fieldSetterNames;
+      if (setterNames != null) {
+        if (let (true, setterName) = setterNames.get(key)) {
+          if (let (true, info) = cur.members.get(setterName)) {
+            if (info is FieldInfo) {
+              hasField = true;
+            }
           }
         }
       }
     }
+    if (hasField) {
+      declaring = cur.canonical();
+      if (isPrivate) {
+        return declaring;
+      }
+    }
     cur = cur.superType;
   }
-  return null;
+  return declaring;
 }
 
 function writesMemoryOp(op: IrOp): boolean {
