@@ -239,6 +239,30 @@ export function unwrapAllAliases(t: Type): Type {
   return cur;
 }
 
+export function sameIntegerBaseType(a: Type, b: Type): boolean {
+  var ca = unwrapAllAliases(a);
+  var hopsA = 0;
+  while (ca is TypeParameterType && ca.constraint != null && hopsA < 16) {
+    ca = unwrapAllAliases(ca.constraint as Type);
+    hopsA += 1;
+  }
+  var cb = unwrapAllAliases(b);
+  var hopsB = 0;
+  while (cb is TypeParameterType && cb.constraint != null && hopsB < 16) {
+    cb = unwrapAllAliases(cb.constraint as Type);
+    hopsB += 1;
+  }
+  return (ca is I32Type && cb is I32Type) ||
+    (ca is U32Type && cb is U32Type) ||
+    (ca is I64Type && cb is I64Type) ||
+    (ca is U64Type && cb is U64Type) ||
+    (ca is I8Type && cb is I8Type) ||
+    (ca is U8Type && cb is U8Type) ||
+    (ca is I16Type && cb is I16Type) ||
+    (ca is U16Type && cb is U16Type) ||
+    (ca is BooleanType && cb is BooleanType);
+}
+
 export function semanticIntegerWidth(t: Type): i32 {
   let u = unwrapAllAliases(t);
   if (u is ClassType && u.isExtension && u.onType != null) {
@@ -250,6 +274,8 @@ export function semanticIntegerWidth(t: Type): i32 {
     case I64Type | U64Type: 64
     case EnumType as et: semanticIntegerWidth(et.backingType)
     case NumLiteralType {raw}: if (raw.contains('.')) 0 else 32
+    case TypeParameterType {constraint}:
+      if (constraint != null) semanticIntegerWidth(constraint) else 0
     case _: 0
   };
 }
@@ -345,6 +371,8 @@ export function isSemanticUnsignedInteger(t: Type): boolean {
   return match (u) {
     case U8Type | U16Type | U32Type | U64Type: true
     case EnumType as et: isSemanticUnsignedInteger(et.backingType)
+    case TypeParameterType {constraint}:
+      constraint != null && isSemanticUnsignedInteger(constraint)
     case _: false
   };
 }

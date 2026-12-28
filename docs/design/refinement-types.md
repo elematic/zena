@@ -817,12 +817,12 @@ returned. The checker refuses `this.port = n` and `return n` for an
 element or a `return` of the type came from a cast, a test, a literal
 or another value of the type. That rule is what the facts rest on.
 
-Not built: a value declared with a type parameter, `value: T`, is not
-known to pass a predicate when a caller's `T` is a refinement. A
-generic body is lowered once for every `T` with the same
-representation, and its `T` is no refinement type. The caller has the
-fact for what a generic function returns to it: `ports[i]` is a
-`Positive` where `ports` is a `FixedArray<Positive>`.
+A value whose declared type is a type parameter bounded by a refinement
+(`T extends Positive`) gets its bound's predicate(s) as facts in the generic
+body. An unconstrained type parameter `T` has no predicate of its own when the
+generic is verified once: the caller still gets the fact for what the generic
+returns at a refined instantiation (`ports[i]` is a `Positive` where `ports`
+is a `FixedArray<Positive>`).
 
 The facts rest on every value of the type having passed the predicate.
 Two things can break that today. An argument from outside the program

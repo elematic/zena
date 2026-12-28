@@ -3431,9 +3431,11 @@ rules were considered:
 6. Casts to refinements as obligations, and predicates as assumptions.
    Built: a cast is a clause check of the function it is in, and the
    predicate of a refinement type is a fact in a function's body, for
-   each parameter of the type and for each value of it that the body
-   reads: a call's result, a field, an element, a variable. Not built:
-   the predicate for a value declared with a type parameter
+   each parameter of the type (including type parameters bounded by a
+   refinement) and for each value of it that the body reads: a call's
+   result, a field, an element, a variable. An unconstrained type
+   parameter `T` has no predicate inside the generic body; callers
+   still receive the predicate at refined instantiations
    (refinement-types.md, "The verifier's obligations").
 7. Mutable state: arrays and unknown functions in the solver; field
    maps, module variables, the set of fields and module variables a
