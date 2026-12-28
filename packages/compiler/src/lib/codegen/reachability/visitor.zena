@@ -49,7 +49,7 @@ import {
 import { SymbolId, Symbol, noSymbolId } from '../../scope/symbol.zena';
 import { symbolIdPart, nodeIdPart } from '../../name-ids.zena';
 import {
-  getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, functionIdWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeTuple, pendingNoneTuple, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases, setStringClassSpecializationKey, holdsAnyInterfaceValue,
+  getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedFunctionKeyName, getSpecializedName, getFunctionValueWrapperKey, functionIdWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeTuple, pendingNoneTuple, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases, setStringClassSpecializationKey, holdsAnyInterfaceValue,
 } from '../codegen-utils.zena';
 import {
   allClassMembers, typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, recordsShareLayout, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf, boxedTupleUnionLayout, isTupleOrTupleUnion, unwrapExtensionForEq, unwrapExtensionType, classCanBeHeldIn,
@@ -343,8 +343,8 @@ export final class TypeLowerer implements TypeLowererInterface {
         var targetWasmFunc: WasmFunction | null = null;
         var keyName = "";
         if (isSpecialized) {
-          let specKey = getSpecializedFunctionKey(t.functionSymbolName, resolvedArgs);
-          keyName = getSpecializedName(t.functionSymbolName, resolvedArgs);
+          let specKey = getSpecializedFunctionKey(targetSymId, resolvedArgs);
+          keyName = getSpecializedFunctionKeyName(targetSymId, resolvedArgs);
           if (let (true, f) = this.pass.wasm.specializedFunctions.get(specKey)) {
             targetWasmFunc = f;
           }
@@ -367,7 +367,7 @@ export final class TypeLowerer implements TypeLowererInterface {
               erasedArgs.push(eraseType(arg));
             }
             let erasedFt = eraseType(t) as FunctionType;
-            let erasedSpecKey = getSpecializedFunctionKey(t.functionSymbolName, erasedArgs);
+            let erasedSpecKey = getSpecializedFunctionKey(targetSymId, erasedArgs);
             
             var erasedTargetWasmFunc: WasmFunction | null = null;
             if (let (true, f) = this.pass.wasm.specializedFunctions.get(erasedSpecKey)) {
@@ -377,7 +377,7 @@ export final class TypeLowerer implements TypeLowererInterface {
             }
             
             if (erasedTargetWasmFunc != null) {
-              visitor.registerWrapper(getSpecializedName(t.functionSymbolName, erasedArgs), erasedFt, erasedTargetWasmFunc, model);
+              visitor.registerWrapper(getSpecializedFunctionKeyName(targetSymId, erasedArgs), erasedFt, erasedTargetWasmFunc, model);
             }
           }
         }
@@ -2746,9 +2746,9 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
                       }
                       if (noOpenTypeParameters(resolvedArgs) &&
                           this.pass.wasm.genericFunctions.has(target.id)) {
-                        let spec = this.pass.specializer.instantiateGenericFunction(
+                        this.pass.specializer.instantiateGenericFunction(
                             target.id, resolvedArgs);
-                        this.#noteSpecializedCall(parentNode, targetModel, spec);
+                        this.#noteSpecializedCall(parentNode, targetModel, target.id, resolvedArgs);
                       }
                     }
                   }
@@ -2893,20 +2893,15 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
   }
 
   /**
-   * Records a call of the specialization `spec` of a generic function:
-   * its record and tuple literal arguments, and the call itself when its
-   * result is a record or a tuple (argument explosion, ir/explode.zena).
-   * A call in a
-   * generic body names a specialization per walk, so each is recorded
-   * once per target.
+   * Records a call of the specialization of the generic function
+   * `symbolId` for `typeArgs`: its record and tuple literal arguments,
+   * and the call itself when its result is a record or a tuple (argument
+   * explosion, ir/explode.zena). A call in a generic body names a
+   * specialization per walk, so each is recorded once per target.
    */
   #noteSpecializedCall(n: CallExpression, model: SemanticModel,
-      spec: WasmFunction): void {
-    let name = spec.name;
-    if (name == null) {
-      return;
-    }
-    let specName = name;
+      symbolId: SymbolId, typeArgs: Array<Type>): void {
+    let specName = getSpecializedFunctionKeyName(symbolId, typeArgs);
     for (var i = 0; i < n.args.length; i += 1) {
       if (n.args[i] is RecordLiteral || n.args[i] is TupleLiteral) {
         this.pass.recordLiteralSpecArgs.add(recordLiteralSpecArgKey(specName, i));
@@ -4656,8 +4651,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
               let targs = resolvedCallee.typeArguments as Array<Type>;
               if (targs.length > 0 && noOpenTypeParameters(targs) &&
                   this.pass.wasm.genericFunctions.has(calleeTarget.id)) {
-                let spec = specializer.instantiateGenericFunction(calleeTarget.id, targs);
-                this.#noteSpecializedCall(callNode, model, spec);
+                specializer.instantiateGenericFunction(calleeTarget.id, targs);
+                this.#noteSpecializedCall(callNode, model, calleeTarget.id, targs);
               }
             }
           }
@@ -4764,8 +4759,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     var targetWasmFunc: WasmFunction | null = null;
     var keyName = '';
     if (isSpecialized) {
-      let specKey = getSpecializedFunctionKey(dep.name, resolvedArgs);
-      keyName = getSpecializedName(dep.name, resolvedArgs);
+      let specKey = getSpecializedFunctionKey(targetSymId, resolvedArgs);
+      keyName = getSpecializedFunctionKeyName(targetSymId, resolvedArgs);
       if (let (true, f) = this.pass.wasm.specializedFunctions.get(specKey)) {
         targetWasmFunc = f;
       }
@@ -4811,7 +4806,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           erasedArgs.push(eraseType(arg));
         }
         let erasedFt = eraseType(nodeType) as FunctionType;
-        let erasedSpecKey = getSpecializedFunctionKey(dep.name, erasedArgs);
+        let erasedSpecKey = getSpecializedFunctionKey(targetSymId, erasedArgs);
         var erasedTargetWasmFunc: WasmFunction | null = null;
         if (let (true, f) = this.pass.wasm.specializedFunctions.get(erasedSpecKey)) {
           erasedTargetWasmFunc = f;
@@ -4819,7 +4814,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           erasedTargetWasmFunc = this.pass.specializer.instantiateGenericFunction(targetSymId, erasedArgs);
         }
         if (erasedTargetWasmFunc != null) {
-          this.registerWrapper(getSpecializedName(dep.name, erasedArgs), erasedFt, erasedTargetWasmFunc, model);
+          this.registerWrapper(getSpecializedFunctionKeyName(targetSymId, erasedArgs), erasedFt, erasedTargetWasmFunc, model);
         }
       }
     }
@@ -5830,8 +5825,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
             }
             let isSpecialized = resolvedArgs.length > 0 && noOpenTypeParameters(resolvedArgs);
             if (isSpecialized && targetSymId != noSymbolId && this.pass.wasm.genericFunctions.has(targetSymId)) {
-              let spec = this.pass.specializer.instantiateGenericFunction(targetSymId, resolvedArgs);
-              this.#noteSpecializedCall(parentNode as CallExpression, model, spec);
+              this.pass.specializer.instantiateGenericFunction(targetSymId, resolvedArgs);
+              this.#noteSpecializedCall(parentNode as CallExpression, model, targetSymId, resolvedArgs);
             } else if (targetSymId != noSymbolId) {
               let resolvedOv = model.getResolvedOverload(parentNode as CallExpression);
               var targetFunc: WasmFunction | null = null;
@@ -5900,8 +5895,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     var targetWasmFunc: WasmFunction | null = null;
     var keyName = "";
     if (isSpecialized) {
-      let specKey = getSpecializedFunctionKey(ident.name, resolvedArgs);
-      keyName = getSpecializedName(ident.name, resolvedArgs);
+      let specKey = getSpecializedFunctionKey(targetSymId, resolvedArgs);
+      keyName = getSpecializedFunctionKeyName(targetSymId, resolvedArgs);
       if (let (true, f) = this.pass.wasm.specializedFunctions.get(specKey)) {
         targetWasmFunc = f;
       }
@@ -5952,7 +5947,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           erasedArgs.push(eraseType(arg));
         }
         let erasedFt = eraseType(nodeType) as FunctionType;
-        let erasedSpecKey = getSpecializedFunctionKey(ident.name, erasedArgs);
+        let erasedSpecKey = getSpecializedFunctionKey(targetSymId, erasedArgs);
         
         var erasedTargetWasmFunc: WasmFunction | null = null;
         if (let (true, f) = this.pass.wasm.specializedFunctions.get(erasedSpecKey)) {
@@ -5962,7 +5957,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         }
         
         if (erasedTargetWasmFunc != null) {
-          this.registerWrapper(getSpecializedName(ident.name, erasedArgs), erasedFt, erasedTargetWasmFunc, model);
+          this.registerWrapper(getSpecializedFunctionKeyName(targetSymId, erasedArgs), erasedFt, erasedTargetWasmFunc, model);
         }
       }
     }
@@ -6185,8 +6180,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     var targetWasmFunc: WasmFunction | null = null;
     var keyName = "";
     if (isSpecialized) {
-      let specKey = getSpecializedFunctionKey(ft.functionSymbolName, resolvedArgs);
-      keyName = getSpecializedName(ft.functionSymbolName, resolvedArgs);
+      let specKey = getSpecializedFunctionKey(targetSymId, resolvedArgs);
+      keyName = getSpecializedFunctionKeyName(targetSymId, resolvedArgs);
       if (let (true, f) = this.pass.wasm.specializedFunctions.get(specKey)) {
         targetWasmFunc = f;
       }
@@ -6234,7 +6229,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           erasedArgs.push(eraseType(arg));
         }
         let erasedFt = eraseType(ft) as FunctionType;
-        let erasedSpecKey = getSpecializedFunctionKey(ft.functionSymbolName, erasedArgs);
+        let erasedSpecKey = getSpecializedFunctionKey(targetSymId, erasedArgs);
         
         var erasedTargetWasmFunc: WasmFunction | null = null;
         if (let (true, f) = this.pass.wasm.specializedFunctions.get(erasedSpecKey)) {
@@ -6244,7 +6239,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         }
         
         if (erasedTargetWasmFunc != null) {
-          this.registerWrapper(getSpecializedName(ft.functionSymbolName, erasedArgs), erasedFt, erasedTargetWasmFunc, model);
+          this.registerWrapper(getSpecializedFunctionKeyName(targetSymId, erasedArgs), erasedFt, erasedTargetWasmFunc, model);
         }
       }
     }

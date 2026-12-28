@@ -204,13 +204,21 @@ export final class FunctionValueWrapperKey implements Hashable {
   }
 }
 
+/**
+ * The key of a specialization in `WasmModule.specializedFunctions`. A
+ * generic function is keyed by its symbol and the type arguments: two
+ * libraries can each declare a function of one name. An interface
+ * constructor has no symbol, and is keyed by `baseName`
+ * (`getInterfaceConstructorBaseName`) and the type arguments.
+ */
 export final class SpecializedFunctionKey implements Hashable {
+  symbolId: SymbolId;
   baseName: String;
   typeArgs: Array<Type>;
-  new(this.baseName, this.typeArgs);
+  new(this.symbolId, this.baseName, this.typeArgs);
 
   hashCode(): i32 {
-    var h = hash(this.baseName);
+    var h = hash(this.baseName) ^ (this.symbolId as i32);
     for (let arg in this.typeArgs) {
       h = h ^ hash(getTypeKeyForSpecialization(arg));
     }
@@ -218,7 +226,8 @@ export final class SpecializedFunctionKey implements Hashable {
   }
 
   operator ==(other: SpecializedFunctionKey): boolean {
-    if (this.baseName != other.baseName || this.typeArgs.length != other.typeArgs.length) {
+    if (this.symbolId != other.symbolId || this.baseName != other.baseName ||
+        this.typeArgs.length != other.typeArgs.length) {
       return false;
     }
     for (var i = 0; i < this.typeArgs.length; i += 1) {
@@ -1614,8 +1623,28 @@ export function getClassMethodKey(classKey: ClassKey, methodName: String): Class
   return new ClassMethodKey(classKey, methodName);
 }
 
-export function getSpecializedFunctionKey(baseName: String, typeArgs: Array<Type>): SpecializedFunctionKey {
-  return new SpecializedFunctionKey(baseName, typeArgs);
+/** The key of the specialization of the generic function `symbolId` for `typeArgs`. */
+export function getSpecializedFunctionKey(symbolId: SymbolId, typeArgs: Array<Type>): SpecializedFunctionKey {
+  return new SpecializedFunctionKey(symbolId, "", typeArgs);
+}
+
+/**
+ * The key of the specialization for `typeArgs` of the interface
+ * constructor that `baseName` names (`getInterfaceConstructorBaseName`).
+ */
+export function getSpecializedConstructorKey(baseName: String, typeArgs: Array<Type>): SpecializedFunctionKey {
+  return new SpecializedFunctionKey(noSymbolId, baseName, typeArgs);
+}
+
+/**
+ * What stands for the specialization of the generic function `symbolId`
+ * for `typeArgs` in a key that is a string: the key of a function value's
+ * wrapper, and the keys of the explosion pass. It has the symbol's id and
+ * not the function's name, which another library's function can have too,
+ * and it is never written to a module.
+ */
+export function getSpecializedFunctionKeyName(symbolId: SymbolId, typeArgs: Array<Type>): String {
+  return getSpecializedName(i32ToString(symbolId as i32), typeArgs);
 }
 
 /**
@@ -1659,15 +1688,16 @@ export function getFunctionValueWrapperKey(keyName: String, ft: FunctionType): F
  */
 export function functionIdWrapperKey(model: SemanticModel, ident: Identifier,
     type: FunctionType): FunctionValueWrapperKey | null {
-  let {typeArguments} = type;
-  if (typeArguments != null && typeArguments.length > 0) {
-    return getFunctionValueWrapperKey(getSpecializedName(ident.name, typeArguments), type);
-  }
   let sym = model.resolve(ident);
   if (sym == null) {
     return null;
   }
-  return getFunctionValueWrapperKey(i32ToString(sym.resolveTarget().id as i32), type);
+  let target = sym.resolveTarget().id;
+  let {typeArguments} = type;
+  if (typeArguments != null && typeArguments.length > 0) {
+    return getFunctionValueWrapperKey(getSpecializedFunctionKeyName(target, typeArguments), type);
+  }
+  return getFunctionValueWrapperKey(i32ToString(target as i32), type);
 }
 
 export function getStaticMethodWrapperKeyName(ct: ClassType, methodName: String): String {
