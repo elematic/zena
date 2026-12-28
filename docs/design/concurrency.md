@@ -103,7 +103,9 @@ Not built: the last part of stage 2, an encoder that a class writes for
 itself, which waits for a program that needs one
 ([What a copy skips](#what-a-copy-skips)); the rest of stage 4, which
 is cancelling one call, several calls in a worker at a time and
-`PoolHandle`; stages 5 to
+`PoolHandle`; the errors for a function that crosses and writes
+through a captured value or uses a module variable
+([sendable-functions.md](./sendable-functions.md)); stages 5 to
 8 under [Design](#design); and starting a worker on a JavaScript host. The choices that are still open are listed under
 [Decisions](#decisions), each with a recommendation.
 
@@ -2850,8 +2852,8 @@ Not built:
   end in it is an error too. Whether the pool's code would compile with
   a `scoped` type parameter for the result has not been tried. A program that has to hand a
   worker a channel end starts that worker itself, with `spawn`.
-- The error for a write through a captured value, and the kinds of
-  closure listed at the end of
+- The error for a write through a captured value, the error for a use
+  of a module variable, and the kinds of closure listed at the end of
   [Closures that cross](#closures-that-cross).
 
 **How a call crosses.** A call is one message. It starts with the
@@ -2962,8 +2964,13 @@ another instance in one way: it is passed for a `SendableFunction<F>`
 parameter, and the code that has the parameter writes it to a message
 with the method described below, as `run` and `map` do.
 
-Two more questions about what a closure may do are decided
-([decision 4](#decisions)):
+[sendable-functions.md](./sendable-functions.md) proposes to replace
+`SendableFunction<F>` with a modifier of a function type,
+`sendable () => R`. A value of that type could be kept in a variable
+and called, which a `SendableFunction<F>` cannot.
+
+Two more questions about what a function that crosses may do are
+decided ([decision 4](#decisions)). Neither rule is built:
 
 - **A write through a captured value will be an error.** Suppose the
   closure captures `let results = new HashMap<String, Hash>()` and sets
@@ -2976,11 +2983,17 @@ Two more questions about what a closure may do are decided
   ([open-writes.zena](../../packages/compiler/src/lib/codegen/ir/open-writes.zena)),
   which cannot yet tell that a written object came from a captured
   variable.
-- **A use of a module variable is allowed.** The closure sees the
-  worker's copy. The compiler could reject a closure that reads or
-  writes a module variable, or calls a function that does. That would
-  also reject a correct and useful program: a parser that keeps a
-  string table for each worker.
+- **A use of a module variable will be an error**, unless the
+  variable's declaration says that each instance has its own. Suppose
+  `hashFile` adds one to a module variable `hashed`, and the program
+  calls `pool.map(paths, hashFile)`. Each worker adds to its own
+  `hashed`, and the parent's stays 0. The rule covers a read or an
+  assignment in the function's body and in any function the body
+  calls, for a closure and for a top-level function passed by name.
+  Today such a function compiles. A parser that keeps a string table
+  for each worker declares the table as one per instance.
+  [sendable-functions.md](./sendable-functions.md) has the rule, the
+  declaration and how the compiler follows the calls.
 
 **How a closure crosses.** Take the closure of stage 4's first example:
 
@@ -3696,9 +3709,9 @@ class needs an encoder of its own. The others are still open. Rows 11
 and 13 are not decided, and their first option is what is built. The
 reasons for rows 14 to 16 are in
 [sendable-survey.md](./sendable-survey.md). Rows 14 and 17 are built.
-Of row 4, the error for a captured `var` is built and the error for a
-write through a captured value is not
-([Closures that cross](#closures-that-cross)). The lint rule of row 15
+Of row 4, the error for a captured `var` is built, and the errors for
+a write through a captured value and for a use of a module variable
+are not ([Closures that cross](#closures-that-cross)). The lint rule of row 15
 is not written yet
 ([#1980](https://github.com/elematic/zena/issues/1980)), and the getter
 of row 16 is built with stage 5.
@@ -3708,7 +3721,7 @@ of row 16 is built with stage 5.
 | 1   | What code a worker runs                              | **A second instance of the program.** One build, and types agree by construction. / A module emitted per entry from the start: smaller, which matters in browsers, and nothing works until the compiler can do it (stage 8 adds it later). / A separately compiled program: that is an extension.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | 2   | How a type becomes Sendable                          | **Declared by classes and interfaces; inferred for records, tuples, arrays, enums, sealed classes and case classes without a `var` field.** Row 14 has the reason. / Inferred for `final` classes too, which was built first: a class is then copied because another class has a field of it. / Always inferred from the whole program: errors appear far from their cause.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | 3   | Whether a message keeps object identity              | **Yes, for every class instance, with a per-class opt-out if it measures slow.** Needed for a symbol that points at a node. / Trees only: simpler and faster, and a cycle is an error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| 4   | What the compiler rejects in a closure that crosses  | **A captured `var` and a write through a captured value; module variables are allowed.** / Also any use of a module variable: rules out per-worker caches. / Only non-Sendable captures: lost writes compile.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| 4   | What the compiler rejects in a function that crosses | **A captured `var`, a write through a captured value, and a use of a module variable that is not declared as one per instance** ([sendable-functions.md](./sendable-functions.md)). / Module variables are allowed: a write to one is lost and a read gives the worker's own value. / Only non-Sendable captures: lost writes compile.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | 5   | Which interfaces get handles                         | **Interfaces that extend `Remote`.** The declaration says the object stays where it is. / Any interface whose methods all return futures: less to write, and whether a value is copied or referenced follows from a rule the reader has to know.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | 6   | Ending a worker that neither awaits nor checks       | **An option at spawn and on a pool, off by default, and an error at spawn on a host that cannot kill.** The host ends such a worker by force, and none of the worker's code runs after that. On wasmtime, code that can be ended that way checks a counter in every loop, which makes it 12.5% slower on the Are We Fast Yet benchmarks, and the program is compiled a second time with those checks. / Every worker can be ended by force, and every worker runs the slower code. / Never: such a worker runs until `main` returns.                                                                                                                                                                                                                                                                                                                          |
 | 7   | What compiler workers exchange first                 | **A library's `.zir` bytes: a worker checks and lowers a library and sends back its open ZIR and outline.** One format for the cache and for workers, and byte messages are enough; it waits for open ZIR that is lowered before reachability. / Each worker runs today's compiler through reachability and takes a range of functions to lower and emit: possible now, shows how the per-function work scales, and is thrown away afterwards. / The parent runs reachability and sends what it decided to every worker as a frozen value: needs stages 2 and 7.                                                                                                                                                                                                                                                                                              |

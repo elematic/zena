@@ -242,9 +242,12 @@ function number, encodes `config` and `items`, and sends
 `(function number, captures, argument)` to a worker. When WebAssembly
 shared-everything threads arrive, the same capture rules hold while the
 compiler can switch from encoded transfer to direct sharing of `Frozen<T>`
-values. That document recommends letting a worker function use module
-variables, each worker having its own copy, which is looser than the
-`effect-free` grade in the table above; the choice is open there.
+values. A worker function may use a module variable only when the variable is
+declared as one per instance, and it may call host functions, which is looser
+than the `effect-free` grade in the table above.
+[sendable-functions.md](./sendable-functions.md) has that rule, and proposes
+`sendable (x: T) => R` as the way to write the worker case of an isolated
+function type.
 
 ### Compile-time macros
 
