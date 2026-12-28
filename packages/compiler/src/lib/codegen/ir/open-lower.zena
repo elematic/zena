@@ -3651,6 +3651,7 @@ final class OpenFunctionLowerer {
       if (!this.reachable) { return; }
       let coerced = this.#coerceValue(val, onT);
       this.thisVal = this.#recordValType(coerced, ct);
+      this.ctorFactoryThis = this.thisVal;
       if (md.body != null) {
         this.#lowerStmt(md.body as Statement);
       }
@@ -10530,6 +10531,12 @@ final class OpenFunctionLowerer {
         let decl = (ov ?? (mi.type as FunctionType)).info?.declaration ?? null;
         if (decl is MethodDefinition) {
           let intrName = extractIntrinsicName(decl.decorators);
+          if (intrName == 'array.get' && elemT != null && idxIsI32) {
+            return this.#recordValType(
+              this.b.emit(IrOp.array_get, this.#openTypeOf(resT), obj, idxVal),
+              resT,
+            );
+          }
           if (intrName == 'i32.load8_u') {
             return this.#recordValType(
               this.b.emit(IrOp.i32_load8_u, this.#openTypeOf(resT), idxVal, 0),

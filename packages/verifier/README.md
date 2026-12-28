@@ -902,9 +902,7 @@ report says when that may be the case.
 - **What a constructor of a class of another package leaves in a
   field**, beyond what the constructor's `ensures` clauses say. The
   author of that package says what a caller should know of such a
-  field with an `ensures` on the constructor. One kind of constructor
-  cannot have an `ensures` yet: the constructor of an extension class
-  (#933).
+  field with an `ensures` on the constructor.
 
 - **What a superclass's constructor is given by a subclass's.** An
   object of a subclass has what the superclass's constructor requires

@@ -291,3 +291,46 @@ export function loopWrites(values: FixedArray<i32>): void
     values[i] = 0;
   }
 }
+
+// Extension class constructors with `ensures` clauses (#933, #1607).
+export final extension class NonNeg on i32 {
+  new(value: i32)
+    ensures ((this as i32) >= 0)
+    : super(if (value < 0) 0 else value) {}
+}
+
+export final extension class BadNonNeg on i32 {
+  new(value: i32)
+    ensures ((this as i32) >= 0)
+    : super(value) {}
+}
+
+export function nonNegValue(v: i32): i32
+  ensures (result >= 0)
+{
+  return (new NonNeg(v)) as i32;
+}
+
+export final extension class Triple on array<var i32> {
+  @intrinsic('array.len')
+  declare length: i32;
+
+  @intrinsic('array.get')
+  declare operator [](index: i32): i32;
+
+  new(value: i32)
+    spec ensures (this.length == 3)
+    : super(__array_new(3, value));
+}
+
+export function tripleLength(v: i32): i32
+  ensures (result == 3)
+{
+  return new Triple(v).length;
+}
+
+export function tripleElement(v: i32): i32
+  ensures (result == v)
+{
+  return new Triple(v)[2];
+}

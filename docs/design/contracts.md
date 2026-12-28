@@ -309,7 +309,6 @@ The checker reports each of these:
   (#932). An inline tuple result is bound as the lanes it is returned
   in; these have no such binding yet. `old` of an inline value is not
   supported either: the value is kept from entry as one value.
-- An `ensures` clause on an extension class's constructor (#933).
 - `old` in a constructor's `ensures` condition (#934).
 
 ### Methods without a body
