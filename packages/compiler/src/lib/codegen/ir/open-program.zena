@@ -48,6 +48,7 @@ import {
   lowerClosureToOpenIrResult, lowerConstructorToOpenIrResult,
   lowerFunctionToOpenIrResult, lowerInterfaceConstructorToOpenIrResult,
   lowerMethodToOpenIrResult, lowerModuleAccessorToOpenIrResult,
+  lowerSyntheticConstructorToOpenIrResult,
 } from './open-lower.zena';
 import { OpenBodySummary, summarizeOpenBody } from './open-summary.zena';
 
@@ -159,10 +160,33 @@ export final class OpenClassHierarchy {
   interfaces = new HashMap<String, OpenInterfaceEntry>();
   directSubclasses = new HashMap<String, GrowableArray<ClassType>>();
   directImplementors = new HashMap<String, GrowableArray<ClassType>>();
+  nameableClasses = new HashSet<String>();
 
-  new(this.program) {
+  new(this.program, rootPaths: GrowableArray<String> | null = null) {
+    var rootSet: HashSet<String> | null = null;
+    if (rootPaths != null) {
+      let s = new HashSet<String>();
+      for (let p in rootPaths) { s.add(p); }
+      rootSet = s;
+    }
     for (let unit in program.units) {
       this.#indexUnit(unit);
+      if (rootSet == null || rootSet.has(unit.ast.path)) {
+        for (let {value} in unit.model.exportTypes) {
+          let unwrapped = unwrapAliases(value);
+          if (unwrapped is ClassType) {
+            this.nameableClasses.add(getClassKey(unwrapped.canonical()) as String);
+          }
+        }
+        for (let stmt in unit.ast.body) {
+          if (stmt is ClassDeclaration && stmt.exported) {
+            let ct = classDeclTypeOf(unit.model, stmt);
+            if (ct != null) {
+              this.nameableClasses.add(getClassKey(ct.canonical()) as String);
+            }
+          }
+        }
+      }
     }
     // Wire direct superclass and interface implementation edges once all
     // classes and interfaces are indexed.
@@ -384,8 +408,10 @@ export final class OpenClassHierarchy {
     }
     let wantNamed = if (ctorName.startsWith('<constructor>.')) {
       ctorName.sliceBytes(14, ctorName.length)
-    } else {
+    } else if (ctorName == '' || ctorName == '<constructor>') {
       ''
+    } else {
+      ctorName
     };
     for (let member in entry.decl.body) {
       if (member is MethodDefinition && member.isConstructor) {
@@ -410,8 +436,10 @@ export final class OpenClassHierarchy {
     }
     let wantNamed = if (ctorName.startsWith('<constructor>.')) {
       ctorName.sliceBytes(14, ctorName.length)
-    } else {
+    } else if (ctorName == '' || ctorName == '<constructor>') {
       ''
+    } else {
+      ctorName
     };
     for (let member in entry.decl.body) {
       if (member is MethodDefinition && member.isConstructor) {
@@ -542,7 +570,20 @@ export final class OpenClassHierarchy {
       return false;
     }
     let canon = ct.canonical();
-    return !canon.isFinal && !canon.isSealed && !canon.isExtension;
+    if (canon.isFinal || canon.isSealed || canon.isExtension) {
+      return false;
+    }
+    let ck = getClassKey(canon) as String;
+    if (this.nameableClasses.has(ck)) {
+      return true;
+    }
+    for (let sub in this.allSubclasses(canon)) {
+      if (!sub.isFinal && !sub.isSealed && !sub.isExtension &&
+          this.nameableClasses.has(getClassKey(sub) as String)) {
+        return true;
+      }
+    }
+    return false;
   }
 }
 
@@ -562,8 +603,8 @@ export final class OpenProgram {
   /** When true, resolving a symbolic reference lazily registers and lowers its target. */
   var lazyLoad: boolean = true;
 
-  new(this.program, this.recordSources = true)
-    : hierarchy = new OpenClassHierarchy(program);
+  new(this.program, this.recordSources = true, rootPaths: GrowableArray<String> | null = null)
+    : hierarchy = new OpenClassHierarchy(program, rootPaths);
 
   /** Registers `fn` if not already present and returns the canonical `OpenFunction`. */
   register(fn: OpenFunction): OpenFunction {
@@ -668,6 +709,11 @@ export final class OpenProgram {
             node, fn.classDecl as ClassDeclaration, fn.classType as ClassType,
             0, fn.name, fn.unitPath, fn.model, this.recordSources,
           )
+        } else if (node is ClassDeclaration && fn.classType != null && fn.classDecl != null) {
+          lowerSyntheticConstructorToOpenIrResult(
+            fn.classDecl as ClassDeclaration, fn.classType as ClassType,
+            fn.memberKey ?? '<constructor>', fn.name, fn.unitPath, fn.model, this.recordSources,
+          )
         } else if (node is MethodDefinition && fn.interfaceType != null) {
           lowerInterfaceConstructorToOpenIrResult(
             node, fn.name, fn.unitPath, fn.model, this.recordSources,
@@ -764,10 +810,12 @@ export final class OpenProgram {
     if (stmt is ClassDeclaration) {
       let ct = classDeclTypeOf(unit.model, stmt);
       if (ct == null) { return; }
+      var hasExplicitCtor = false;
       for (let member in stmt.body) {
         if (member is MethodDefinition) {
           if (member.isDeclare) { continue; }
           if (member.isConstructor) {
+            hasExplicitCtor = true;
             let ctor = this.registerConstructor(unit, stmt, ct, member);
             this.ensureLowered(ctor);
             this.#collectNestedClosures(unit, member as Node, ct);
@@ -795,6 +843,18 @@ export final class OpenProgram {
         } else if (member is FieldDefinition) {
           if (member.value != null) {
             this.#collectNestedClosures(unit, member.value as Node, ct);
+          }
+        }
+      }
+      if (!hasExplicitCtor && !ct.isAbstract && !ct.isExtension) {
+        if (ct.constructors.size == 0) {
+          let syn = this.registerSyntheticConstructor(unit, stmt, ct, '<constructor>');
+          this.ensureLowered(syn);
+        } else {
+          for (let {key as cName} in ct.constructors) {
+            let ctorKey = if (cName == '' || cName == '<constructor>') '<constructor>' else `<constructor>.${cName}`;
+            let syn = this.registerSyntheticConstructor(unit, stmt, ct, ctorKey);
+            this.ensureLowered(syn);
           }
         }
       }
@@ -972,6 +1032,34 @@ export final class OpenProgram {
       false,
       md.isReadonly,
       hasDecorator(md.decorators, 'transparent'),
+      false,
+      null,
+      null,
+      classDecl,
+    ));
+  }
+
+  registerSyntheticConstructor(
+    unit: CompilationUnit,
+    classDecl: ClassDeclaration,
+    ct: ClassType,
+    ctorKey: String,
+  ): OpenFunction {
+    let canon = ct.canonical();
+    let key = `${unit.ast.path}::synctor:${getClassKey(canon) as String}:${ctorKey}`;
+    return this.register(new OpenFunction(
+      key,
+      `${canon.name}.${ctorKey}`,
+      OpenFunctionKind.Constructor,
+      unit.ast.path,
+      unit.model,
+      classDecl as Node,
+      canon,
+      null,
+      ctorKey,
+      false,
+      false,
+      false,
       false,
       null,
       null,
@@ -1255,16 +1343,29 @@ export final class OpenProgram {
 
   resolveConstructor(ct: ClassType, ctorName: String): OpenFunction | null {
     let found = this.hierarchy.lookupConstructor(ct, ctorName);
-    if (found == null || !(found.node is MethodDefinition)) {
-      return null;
+    if (found != null && found.node is MethodDefinition) {
+      let md = found.node as MethodDefinition;
+      if (md.isDeclare || md.isAbstract) {
+        return null;
+      }
+      let fn = this.registerConstructor(found.unit, found.ownerDecl, found.ownerClass, md);
+      if (this.lazyLoad) { this.ensureLowered(fn); }
+      return fn;
     }
-    let md = found.node as MethodDefinition;
-    if (md.isDeclare || md.isAbstract) {
-      return null;
+    let entry = this.hierarchy.classEntry(ct);
+    if (entry != null && !entry.classType.isAbstract && !entry.classType.isExtension) {
+      let ctorKey = if (ctorName == '' || ctorName == '<constructor>') {
+        '<constructor>'
+      } else if (ctorName.startsWith('<constructor>.')) {
+        ctorName
+      } else {
+        `<constructor>.${ctorName}`
+      };
+      let fn = this.registerSyntheticConstructor(entry.unit, entry.decl, entry.classType, ctorKey);
+      if (this.lazyLoad) { this.ensureLowered(fn); }
+      return fn;
     }
-    let fn = this.registerConstructor(found.unit, found.ownerDecl, found.ownerClass, md);
-    if (this.lazyLoad) { this.ensureLowered(fn); }
-    return fn;
+    return null;
   }
 
   /** Resolves a `new I.name(...)` interface constructor factory. */
@@ -1362,7 +1463,7 @@ export function collectOpenProgramUnits(
   targetPaths: GrowableArray<String>,
   recordSources: boolean = true,
 ): OpenProgram {
-  let openProg = new OpenProgram(program, recordSources);
+  let openProg = new OpenProgram(program, recordSources, targetPaths);
   for (let path in targetPaths) {
     let unit = program.unitFor(path);
     if (unit != null) {
@@ -1382,12 +1483,27 @@ export function collectReachableOpenProgram(
   recordSources: boolean = true,
   includeDebugClauses: boolean = false,
 ): OpenProgram {
-  let openProg = new OpenProgram(program, recordSources);
   let entry = program.entryPoint;
   if (entry == null) {
-    return openProg;
+    return new OpenProgram(program, recordSources);
   }
+  return collectReachableOpenProgramFrom(
+    program, growable<String>([entry.ast.path]), recordSources, includeDebugClauses, true,
+  );
+}
 
+/**
+ * Collects the `OpenFunction`s reachable from the exported API of `rootPaths`
+ * (plus `main` when `includeMain` is true) using `summarizeOpenBody`.
+ */
+export function collectReachableOpenProgramFrom(
+  program: Program,
+  rootPaths: GrowableArray<String>,
+  recordSources: boolean = true,
+  includeDebugClauses: boolean = false,
+  includeMain: boolean = false,
+): OpenProgram {
+  let openProg = new OpenProgram(program, recordSources, rootPaths);
   let visitedKeys = new HashSet<String>();
   let worklist = new Array<OpenFunction>();
   let enqueue = (fn: OpenFunction | null) => {
@@ -1395,47 +1511,75 @@ export function collectReachableOpenProgram(
     visitedKeys.add(fn.key);
     worklist.push(fn);
   };
-
-  // Seed from entry module's exported functions/classes/accessors and `main`.
-  let exports = new HashMap<String, Symbol>();
-  collectUnitValueExports(program, entry, exports);
-  for (let {key as exportName, value as sym} in exports) {
-    let target = sym.resolveTarget();
-    enqueue(openProg.resolveTopLevel(target.modulePath, target.id, exportName));
-    enqueue(openProg.resolveModuleAccessor(target.modulePath, target.id, false));
-    enqueue(openProg.resolveModuleAccessor(target.modulePath, target.id, true));
-  }
-  // Also seed every exported declaration and `main` directly in `entry`.
-  for (let stmt in entry.ast.body) {
-    if (stmt is FunctionDeclaration && (stmt.exported || stmt.name.name == 'main')) {
-      enqueue(openProg.registerTopFunction(entry, stmt));
-    } else if (stmt is ModuleAccessorDeclaration && stmt.exported) {
-      if (stmt.getter != null) { enqueue(openProg.registerModuleAccessor(entry, stmt, false)); }
-      if (stmt.setter != null) { enqueue(openProg.registerModuleAccessor(entry, stmt, true)); }
-    } else if (stmt is VariableDeclaration && (stmt.exported ||
-        (stmt.pattern is IdentifierPattern && (stmt.pattern as IdentifierPattern).name == 'main'))) {
-      if (stmt.init is FunctionExpression && stmt.pattern is IdentifierPattern) {
-        let fexpr = stmt.init as FunctionExpression;
-        let name = (stmt.pattern as IdentifierPattern).name;
-        let key = `${entry.ast.path}::${openFnKey(fexpr.id as i32)}`;
-        enqueue(openProg.register(new OpenFunction(
-          key, name, OpenFunctionKind.TopLevel, entry.ast.path, entry.model, fexpr as Node,
-        )));
-      }
-    } else if (stmt is ClassDeclaration && stmt.exported) {
-      let ct = classDeclTypeOf(entry.model, stmt);
-      if (ct != null) {
-        for (let member in stmt.body) {
-          if (member is MethodDefinition && !member.isDeclare && !member.isAbstract && member.body != null) {
-            if (member.isConstructor) {
-              enqueue(openProg.registerConstructor(entry, stmt, ct, member));
-            } else {
-              enqueue(openProg.registerMethod(entry, ct, member));
-            }
-          } else if (member is AccessorDeclaration) {
-            if (member.getter != null) { enqueue(openProg.registerAccessor(entry, ct, member, false)); }
-            if (member.setter != null) { enqueue(openProg.registerAccessor(entry, ct, member, true)); }
+  let enqueueClass = (unit: CompilationUnit, cd: ClassDeclaration, ct: ClassType) => {
+    var hasDeclaredCtor = false;
+    for (let member in cd.body) {
+      if (member is MethodDefinition) {
+        if (member.isDeclare) { continue; }
+        if (member.isConstructor) {
+          hasDeclaredCtor = true;
+          if (!member.isAbstract) {
+            enqueue(openProg.registerConstructor(unit, cd, ct, member));
           }
+        } else if (member.isAbstract || member.body == null) {
+          enqueue(openProg.registerClauseOnly(
+            unit, member as Node, ct, null, memberKeyOf(unit.model, member.name),
+          ));
+        } else {
+          enqueue(openProg.registerMethod(unit, ct, member));
+        }
+      } else if (member is AccessorDeclaration) {
+        if (member.getter != null) { enqueue(openProg.registerAccessor(unit, ct, member, false)); }
+        if (member.setter != null) { enqueue(openProg.registerAccessor(unit, ct, member, true)); }
+      }
+    }
+    if (!hasDeclaredCtor && !ct.isAbstract && !ct.isExtension) {
+      enqueue(openProg.registerSyntheticConstructor(unit, cd, ct, '<constructor>'));
+    }
+  };
+
+  for (let rootPath in rootPaths) {
+    let unit = program.unitFor(rootPath);
+    if (unit == null) { continue; }
+    let exports = new HashMap<String, Symbol>();
+    collectUnitValueExports(program, unit, exports);
+    for (let {key as exportName, value as sym} in exports) {
+      let target = sym.resolveTarget();
+      enqueue(openProg.resolveTopLevel(target.modulePath, target.id, exportName));
+      enqueue(openProg.resolveModuleAccessor(target.modulePath, target.id, false));
+      enqueue(openProg.resolveModuleAccessor(target.modulePath, target.id, true));
+      let targetUnit = program.unitFor(target.modulePath);
+      if (targetUnit != null) {
+        if (let (true, decl) = targetUnit.model.globalDeclarations.get(target.id)) {
+          if (decl is ClassDeclaration) {
+            let ct = classDeclTypeOf(targetUnit.model, decl);
+            if (ct != null) {
+              enqueueClass(targetUnit, decl, ct);
+            }
+          }
+        }
+      }
+    }
+    for (let stmt in unit.ast.body) {
+      if (stmt is FunctionDeclaration && (stmt.exported || (includeMain && stmt.name.name == 'main'))) {
+        enqueue(openProg.registerTopFunction(unit, stmt));
+      } else if (stmt is ModuleAccessorDeclaration && stmt.exported) {
+        if (stmt.getter != null) { enqueue(openProg.registerModuleAccessor(unit, stmt, false)); }
+        if (stmt.setter != null) { enqueue(openProg.registerModuleAccessor(unit, stmt, true)); }
+      } else if (stmt is VariableDeclaration && (stmt.exported ||
+          (includeMain && stmt.pattern is IdentifierPattern && (stmt.pattern as IdentifierPattern).name == 'main'))) {
+        if (stmt.init is FunctionExpression && stmt.pattern is IdentifierPattern) {
+          let fexpr = stmt.init as FunctionExpression;
+          let name = (stmt.pattern as IdentifierPattern).name;
+          let key = `${unit.ast.path}::${openFnKey(fexpr.id as i32)}`;
+          enqueue(openProg.register(new OpenFunction(
+            key, name, OpenFunctionKind.TopLevel, unit.ast.path, unit.model, fexpr as Node,
+          )));
+        }
+      } else if (stmt is ClassDeclaration && stmt.exported) {
+        let ct = classDeclTypeOf(unit.model, stmt);
+        if (ct != null) {
+          enqueueClass(unit, stmt, ct);
         }
       }
     }
@@ -1483,6 +1627,9 @@ export function collectReachableOpenProgram(
         enqueue(openProg.resolveConstructor(sup, '<constructor>'));
         sup = sup.superType;
       }
+    }
+    for (let icd in summary.ifaceCtors) {
+      enqueue(openProg.resolveInterfaceNewRef(new OpenRefInterfaceNew(icd.interfaceType, icd.ctorName)));
     }
     for (let ic in summary.ifaceCalls) {
       let ref = new OpenRefInterfaceMethod(ic.interfaceType, ic.key, ic.typeArgs, ic.chosenOverload);

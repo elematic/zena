@@ -40,6 +40,7 @@ import {
   VariableDeclaration,
   hasEnsuresClause,
 } from 'compiler/ast';
+import {OpenFunctionKind} from 'compiler/codegen/ir/open-program';
 import {Program} from 'compiler/program';
 import {SemanticModel} from 'compiler/semantic-model';
 import {
@@ -321,20 +322,15 @@ export function computeReport(
 
   // Own-scope non-clause-only function bodies analyzed.
   var functionsAnalyzed = 0;
-  for (let {key} in verifier.bodies) {
-    if (key.isClauseOnly || key.isClassInvariant) {
-      continue;
-    }
-    let ct = key.classType;
-    let mName = key.methodName;
-    if (
-      ct != null && !ct.isAbstract &&
-      mName != null && (mName == '<ctor-body>' || mName.startsWith('<ctor-body>.'))
-    ) {
-      continue;
-    }
-    if (inOwnScope(key.model.sourcePath)) {
-      functionsAnalyzed += 1;
+  let openProgram = verifier.openProgram;
+  if (openProgram != null) {
+    for (let fn in openProgram.functions) {
+      if (fn.kind == OpenFunctionKind.ClauseOnly || fn.body == null) {
+        continue;
+      }
+      if (inOwnScope(fn.unitPath)) {
+        functionsAnalyzed += 1;
+      }
     }
   }
 

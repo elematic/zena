@@ -1,12 +1,12 @@
 import {suite, test} from 'zena:test';
 import {equal, isTrue} from 'zena:assert';
-import {openCompileSession} from 'compiler/compile-file';
-import {IrBody} from 'compiler/codegen/ir/ir';
+import {HostRefinements, openCompileSession} from 'compiler/compile-file';
 import {
-  FunctionEffects,
-  ValueAnalysis,
-} from 'compiler/codegen/ir/value-analysis';
-import {WasmFunction} from 'compiler/codegen/wasm-module';
+  OpenFunctionKind,
+  collectReachableOpenProgram,
+} from 'compiler/codegen/ir/open-program';
+import {OpenValueProgram} from 'compiler/codegen/ir/open-value-analysis';
+import {OpenWriteBounds} from 'compiler/codegen/ir/open-writes';
 import {Verdict, Verifier, displayName} from 'zena-lang:verifier';
 
 let stdlibTargets = [
@@ -41,13 +41,19 @@ export let tests = suite('stdlib collections verification', () => {
       outPath: '',
       target: 'core',
       stdlibRoot: 'packages/stdlib/zena',
+      hostRefinements: HostRefinements.Trust,
     });
     if (session == null) {
       throw new Error('the compile session did not open');
     }
+    let checked = await session.checkForBuild(entry);
+    if (checked == null) {
+      throw new Error('stdlib-collections.zena did not compile');
+    }
+    let openProgram = collectReachableOpenProgram(checked.program, true, true);
     let verifier = new Verifier(8000);
     verifier.includes = isTargetPath;
-    equal(await session.compileForVerification(entry, verifier), 0);
+    verifier.verifyProgram(openProgram, false);
 
     var provedCount = 0;
     var faultDetails = '';
@@ -62,42 +68,42 @@ export let tests = suite('stdlib collections verification', () => {
     isTrue(provedCount >= 20, `expected >= 20 proved stdlib collection clauses, got ${provedCount}`);
     equal(faultDetails, '', `unexpected verification faults:${faultDetails}`);
 
-    // Verify ValueAnalysis proves raw buffer accesses in GrowableArray in bounds.
-    let bodies = verifier.bodies;
-    let funcs = new GrowableArray<WasmFunction>();
-    let bodyList = new GrowableArray<IrBody>();
-    for (let {key, value} in bodies) {
-      funcs.push(key);
-      bodyList.push(value);
-    }
-    let effects = new FunctionEffects(funcs, bodyList);
+    // Verify OpenValueAnalysis proves raw buffer accesses in GrowableArray in bounds.
+    let bounds = new OpenWriteBounds(openProgram);
+    let vaProg = new OpenValueProgram(openProgram, bounds);
     var checkedGet = false;
     var checkedSet = false;
     var checkedPop = false;
-    for (let {key, value} in bodies) {
-      if (key.node == null || key.isClauseOnly || key.model.sourcePath != 'zena:core/growable-array.zena') {
+    for (let fn in openProgram.functions) {
+      if (fn.kind == OpenFunctionKind.ClauseOnly || fn.unitPath != 'zena:core/growable-array.zena') {
         continue;
       }
-      let dn = displayName(key);
+      let dn = displayName(fn);
       if (dn.startsWith('GrowableArray.[]') && !dn.startsWith('GrowableArray.[]=')) {
-        let a = new ValueAnalysis(value, bodies, effects, null, null, key);
-        if (a.accessCount > 0) {
+        let a = vaProg.analyze(fn);
+        if (a != null && a.accessCount > 0) {
           isTrue(a.isSettled, 'GrowableArray.[] settled');
           equal(a.accessesInBounds, a.accessCount, 'GrowableArray.[] accesses in bounds');
           checkedGet = true;
         }
       } else if (dn == 'GrowableArray.[]=') {
-        let a = new ValueAnalysis(value, bodies, effects, null, null, key);
-        isTrue(a.isSettled, 'GrowableArray.[]= settled');
-        equal(a.accessCount, 1, 'GrowableArray.[]= accessCount');
-        equal(a.accessesInBounds, 1, 'GrowableArray.[]= accesses in bounds');
-        checkedSet = true;
+        let a = vaProg.analyze(fn);
+        isTrue(a != null, 'GrowableArray.[]= analyzed');
+        if (a != null) {
+          isTrue(a.isSettled, 'GrowableArray.[]= settled');
+          equal(a.accessCount, 1, 'GrowableArray.[]= accessCount');
+          equal(a.accessesInBounds, 1, 'GrowableArray.[]= accesses in bounds');
+          checkedSet = true;
+        }
       } else if (dn == 'GrowableArray.pop') {
-        let a = new ValueAnalysis(value, bodies, effects, null, null, key);
-        isTrue(a.isSettled, 'GrowableArray.pop settled');
-        equal(a.accessCount, 1, 'GrowableArray.pop accessCount');
-        equal(a.accessesInBounds, 1, 'GrowableArray.pop accesses in bounds');
-        checkedPop = true;
+        let a = vaProg.analyze(fn);
+        isTrue(a != null, 'GrowableArray.pop analyzed');
+        if (a != null) {
+          isTrue(a.isSettled, 'GrowableArray.pop settled');
+          equal(a.accessCount, 1, 'GrowableArray.pop accessCount');
+          equal(a.accessesInBounds, 1, 'GrowableArray.pop accesses in bounds');
+          checkedPop = true;
+        }
       }
     }
     isTrue(checkedGet, 'checked GrowableArray.[]');

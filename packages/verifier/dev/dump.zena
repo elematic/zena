@@ -1,53 +1,16 @@
 /**
- * Prints the ZIR the verifier receives for the functions of a file, as
- * lowering made it, with the source node and variable names of each
- * instruction. For working on `src/translate.zena`.
+ * Prints the Open ZIR the verifier receives for the functions of a file, as
+ * lowering made it, with the variable names of each instruction. For working
+ * on `src/translate.zena`.
  *
  *   zena run --dir . packages/verifier/dev/dump.zena packages/verifier/test-files/ensures.zena [function]
  */
 
 import {getArguments} from 'zena:cli';
-import {defaultTarget, openCompileSession} from 'compiler/compile-file';
-import {Node} from 'compiler/ast';
-import {IrBody, LoweredBodySink} from 'compiler/codegen/ir/ir';
-import {printIr} from 'compiler/codegen/ir/printer';
-import {WasmFunction} from 'compiler/codegen/wasm-module';
-
-/** Prints each body it is handed, or the one of the function wanted. */
-final class Printer implements LoweredBodySink {
-  #wanted: String | null;
-
-  new(this.#wanted);
-
-  leftOut(func: WasmFunction, node: Node | null, reason: String): void {
-    let name = func.name ?? '<unnamed>';
-    let wanted = this.#wanted;
-    if (wanted == null || name == wanted) {
-      console.log(`// ${name}: not handed over, since the body ${reason}`);
-    }
-  }
-
-  receive(func: WasmFunction, body: IrBody): void {
-    let name = func.name ?? '<unnamed>';
-    let wanted = this.#wanted;
-    if (wanted != null && name != wanted) {
-      return;
-    }
-    // The file decides whether `zena check --verify` verifies the function and
-    // whether a call of it may be read.
-    console.log(`// ${name}: in '${func.model.sourcePath}'`);
-    console.log(printIr(body, name));
-    let sources = body.sources;
-    if (sources == null) {
-      return;
-    }
-    for (let {key, value} in sources.names) {
-      for (let variable in value) {
-        console.log(`  ; %${key} is ${variable.name}`);
-      }
-    }
-  }
-}
+import {HostRefinements, defaultTarget, openCompileSession} from 'compiler/compile-file';
+import {printOpenBody} from 'compiler/codegen/ir/open-ir';
+import {collectReachableOpenProgram} from 'compiler/codegen/ir/open-program';
+import {displayName} from 'zena-lang:verifier';
 
 export async function main(): Future<void> {
   let args = getArguments();
@@ -56,15 +19,43 @@ export async function main(): Future<void> {
     return;
   }
   let entry = args[1];
+  let wanted = if (args.length > 2) args[2] else null;
   let session = await openCompileSession({
     entry: entry,
     outPath: '',
     target: defaultTarget,
     stdlibRoot: 'packages/stdlib/zena',
+    hostRefinements: HostRefinements.Trust,
   });
   if (session == null) {
     console.error('the compile session did not open');
     return;
   }
-  await session.compileForVerification(entry, new Printer(if (args.length > 2) args[2] else null));
+  let checked = await session.checkForBuild(entry);
+  if (checked == null) {
+    return;
+  }
+  let openProgram = collectReachableOpenProgram(checked.program, true, true);
+  for (let fn in openProgram.functions) {
+    let name = displayName(fn);
+    if (wanted != null && name != wanted && fn.name != wanted) {
+      continue;
+    }
+    let body = openProgram.ensureLowered(fn);
+    if (body == null) {
+      console.log(`// ${name}: not lowered (${fn.lowerReason})`);
+      continue;
+    }
+    console.log(`// ${name}: in '${fn.unitPath}'`);
+    console.log(printOpenBody(body));
+    let sources = body.sources;
+    if (sources == null) {
+      continue;
+    }
+    for (let {key, value} in sources.names) {
+      for (let variable in value) {
+        console.log(`  ; %${key} is ${variable.name}`);
+      }
+    }
+  }
 }

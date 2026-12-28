@@ -70,10 +70,12 @@ import {
   isScopedType, isScopedValueType, isSecondClass, isVoidOrNeverType, isWithDefaultType,
   ownershipHandleOf, parseTupleIndexLiteral,
   refinementConditions, sameNumericLiteralRaw, scopedInner, soleNonNullMember,
-  typeContainsTypeParameter,
+  typeContainsTypeParameter, unwrapAliases,
 } from '../../types.zena';
 import { walk } from '../../visitor.zena';
-import { isDirectTemplateCheckType } from '../../checker/template-literals.zena';
+import {
+  isDirectTemplateCheckType, isPlainStringType, templateFailureMessage, underlyingStringPattern,
+} from '../../checker/template-literals.zena';
 import { WellKnown, isWellKnown } from '../../well-known.zena';
 import {
   declaringInterfaceOf, getInterfaceKey, getSignatureKey, getTypeUniqueKey,
@@ -887,6 +889,106 @@ export function lowerConstructorToOpenIrResult(
     );
     lowerer.forFlowOnly = forFlowOnly;
     return new OpenLowerResult(lowerer.lower(), '', lowerer.usedFlowOnlyFallback);
+  } catch (e) {
+    if (e is OpenLowerUnsupported) {
+      return new OpenLowerResult(null, e.reason);
+    }
+    throw e;
+  }
+}
+
+/**
+ * Lowers a synthesized constructor (case class, default no-arg, or inherited
+ * superclass constructor) on `classDecl` / `classType` to pre-reachability
+ * Open ZIR.
+ */
+export function lowerSyntheticConstructorToOpenIrResult(
+  classDecl: ClassDeclaration,
+  classType: ClassType,
+  ctorName: String,
+  name: String,
+  unitPath: String,
+  model: SemanticModel,
+  recordSources: boolean = true,
+): OpenLowerResult {
+  try {
+    if (!isClassOrExtension(classType) || classType.isAbstract) {
+      return new OpenLowerResult(null, 'unsupported synthetic constructor owner class');
+    }
+    let canon = classType.canonical();
+    let caseParams = classDecl.caseParams;
+    let isCase = caseParams != null && caseParams.length > 0;
+    let paramTypes = new Array<Type>();
+    let paramNames = new Array<String>();
+    var inheritedSuperCtor: String | null = null;
+    if (isCase && caseParams != null) {
+      let ctorFt = canon.constructorType;
+      for (var i = 0; i < caseParams.length; i += 1) {
+        let cp = caseParams[i];
+        let pt = if (ctorFt != null && i < ctorFt.parameters.length) {
+          ctorFt.parameters[i]
+        } else {
+          model.getNodeType(cp as Node)
+        };
+        if (pt == null) {
+          return new OpenLowerResult(null, 'missing case parameter type');
+        }
+        paramTypes.push(pt);
+        paramNames.push(cp.name.name);
+      }
+    } else if (canon.superType != null) {
+      let lookupName = if (ctorName == '<constructor>' || ctorName == '') {
+        '<constructor>'
+      } else if (ctorName.startsWith('<constructor>.')) {
+        ctorName.sliceBytes(14, ctorName.length)
+      } else {
+        ctorName
+      };
+      var ctorFt: FunctionType | null = null;
+      if (lookupName == '<constructor>') {
+        ctorFt = canon.constructorType;
+        if (ctorFt == null) {
+          if (let (true, found) = canon.constructors.get('<constructor>')) {
+            ctorFt = found;
+          }
+        }
+      } else {
+        if (let (true, found) = canon.constructors.get(lookupName)) {
+          ctorFt = found;
+        }
+      }
+      if (ctorFt != null) {
+        let ft = ctorFt;
+        for (var i = 0; i < ft.parameters.length; i += 1) {
+          paramTypes.push(ft.parameters[i]);
+          paramNames.push(`$p${i32ToString(i)}`);
+        }
+      }
+      inheritedSuperCtor = if (lookupName == '<constructor>') null else lookupName;
+    }
+    let fnType = new FunctionType(paramTypes, canon as Type);
+    let lowerer = new OpenFunctionLowerer(
+      classDecl as Node,
+      new Array<Parameter>(),
+      classDecl as Node,
+      null,
+      fnType,
+      name,
+      unitPath,
+      model,
+      recordSources,
+      null,
+      canon,
+      null,
+      null,
+      null,
+      classDecl,
+      0,
+    );
+    return new OpenLowerResult(
+      lowerer.lowerSyntheticConstructor(classDecl, canon, paramTypes, paramNames, isCase, inheritedSuperCtor),
+      '',
+    );
   } catch (e) {
     if (e is OpenLowerUnsupported) {
       return new OpenLowerResult(null, e.reason);
@@ -3436,6 +3538,99 @@ final class OpenFunctionLowerer {
     }
   }
 
+  /** Lowers a synthesized constructor (case class, default no-arg, or inherited). */
+  lowerSyntheticConstructor(
+    classDecl: ClassDeclaration,
+    ct: ClassType,
+    paramTypes: GrowableArray<Type>,
+    paramNames: GrowableArray<String>,
+    isCase: boolean,
+    inheritedSuperCtor: String | null,
+  ): OpenBody {
+    this.returnSemType = ct as Type;
+    this.body = new OpenBody(
+      this.name,
+      this.unitPath,
+      paramTypes.length,
+      this.#openTypeOf(ct as Type),
+      ct.typeParameters,
+    );
+    if (this.recordSources) {
+      this.body.sources = new OpenSources();
+    }
+    this.b = new OpenBuilder(this.body);
+    let entry = this.b.newBlock();
+    this.b.switchTo(entry);
+    this.reachable = true;
+    this.b.sourceNode = classDecl as Node;
+    let paramVals = new Array<i32>(paramTypes.length);
+    for (var i = 0; i < paramTypes.length; i += 1) {
+      let pt = canonicalType(paramTypes[i]);
+      if (!isSupportedValueType(pt)) {
+        this.#bail('unsupported synthetic constructor param type');
+      }
+      let pVal = this.b.blockParam(entry, this.#openTypeOf(pt));
+      this.#recordValType(pVal, pt);
+      paramVals.push(pVal);
+    }
+    let fieldOrder = new Array<String>();
+    let fieldMap = new HashMap<String, i32>();
+    this.ctorLevelFields = fieldMap;
+    for (let member in classDecl.body) {
+      if (member is FieldDefinition && member.value != null && !member.isStatic) {
+        if (!(member.name is Identifier)) {
+          this.#bail('non-identifier field default name');
+        }
+        let fname = (member.name as Identifier).name;
+        this.#evalCtorField(ct, fname, member.value as Expression, fieldOrder, fieldMap);
+        if (!this.reachable) {
+          this.ctorLevelFields = null;
+          return this.body;
+        }
+      }
+    }
+    if (isCase) {
+      for (var i = 0; i < paramNames.length; i += 1) {
+        let fname = paramNames[i];
+        if (!fieldMap.has(fname)) {
+          fieldOrder.push(fname);
+        }
+        fieldMap[fname] = paramVals[i];
+      }
+    }
+    this.ctorLevelFields = null;
+    let superArgs = new Array<i32>();
+    if (!isCase && ct.superType != null) {
+      for (let pv in paramVals) {
+        superArgs.push(pv);
+      }
+    }
+    let allArgs = new Array<i32>(fieldOrder.length + superArgs.length);
+    for (let fname in fieldOrder) {
+      allArgs.push(fieldMap[fname]);
+    }
+    for (let sa in superArgs) {
+      allArgs.push(sa);
+    }
+    let aref = this.b.addRef(new OpenRefCtorAlloc(ct, fieldOrder, inheritedSuperCtor, superArgs.length));
+    let inst = this.#recordValType(this.b.callFunc(aref, allArgs, this.#openTypeOf(ct)), ct);
+    this.thisVal = inst;
+    this.ctorFactoryThis = inst;
+    let mutInvs = ownMutableInvariants(ct);
+    if (mutInvs.length > 0) {
+      this.activeMutableInvariants = mutInvs;
+      this.watchedFields = watchedFieldsOf(ct);
+      this.watchedFieldDirty = true;
+      this.hasMutableInvariants = true;
+      this.#lowerActiveMutableInvariants(false);
+    }
+    if (this.reachable) {
+      this.#emitReturn(inst);
+    }
+    promoteOpenVars(this.body);
+    return this.body;
+  }
+
   #lowerConstructorBody(md: MethodDefinition): void {
     let ct = this.lexicalClassType as ClassType;
     if (ct.isExtension) {
@@ -3629,11 +3824,13 @@ final class OpenFunctionLowerer {
             let arg = n.args[0];
             let startBlock = this.b.currentBlock();
             let startPos = this.body.blocks[startBlock].insts.length;
-            let first = this.body.instCount();
+            let firstBefore = this.body.instCount();
             let val = this.#lowerExpr(arg, null);
             let last = this.body.instCount() - 1;
             let endBlock = this.b.currentBlock();
             let endPos = this.body.blocks[endBlock].insts.length;
+            let startInsts = this.body.blocks[startBlock].insts;
+            let first = if (startPos < startInsts.length) startInsts[startPos] else firstBefore;
             this.oldValues[nid] = val;
             var sources = this.body.sources;
             if (sources == null) {
@@ -7383,14 +7580,59 @@ final class OpenFunctionLowerer {
     return val;
   }
 
+  #lowerTemplateCheckTest(operand: i32, tc: Type): i32 {
+    let bt = new BooleanType();
+    let opT = this.#typeOfVal(operand);
+    if (isStringClassType(opT)) {
+      let u = underlyingStringPattern(tc) ?? unwrapAliases(tc);
+      if (u is TemplateLiteralType) {
+        let {texts, types as holes} = u;
+        var allPlain = true;
+        for (let h in holes) {
+          if (!isPlainStringType(h)) {
+            allPlain = false;
+            break;
+          }
+        }
+        if (allPlain) {
+          let k = holes.length;
+          if (k == 1 && texts.length == 2) {
+            let p = texts[0];
+            let q = texts[1];
+            if (p.length == 0 && q.length == 0) {
+              return this.#recordValType(this.b.constI32(1, this.#openTypeOf(bt)), bt);
+            }
+            if (q.length == 0) {
+              let sref = this.b.addRef(new OpenRefStringLit(p));
+              let lit = this.#recordValType(this.b.strLit(sref, this.#openTypeOf(opT)), opT);
+              let mref = this.b.addRef(new OpenRefMethod(null, 'startsWith', 'startsWith', null, null));
+              return this.#recordValType(this.b.openMethodCall(mref, twoArgs(operand, lit), this.#openTypeOf(bt)), bt);
+            }
+            if (p.length == 0) {
+              let sref = this.b.addRef(new OpenRefStringLit(q));
+              let lit = this.#recordValType(this.b.strLit(sref, this.#openTypeOf(opT)), opT);
+              let mref = this.b.addRef(new OpenRefMethod(null, 'endsWith', 'endsWith', null, null));
+              return this.#recordValType(this.b.openMethodCall(mref, twoArgs(operand, lit), this.#openTypeOf(bt)), bt);
+            }
+          } else if (k == 2 && texts.length == 3 && texts[0].length == 0 && texts[2].length == 0) {
+            let sref = this.b.addRef(new OpenRefStringLit(texts[1]));
+            let lit = this.#recordValType(this.b.strLit(sref, this.#openTypeOf(opT)), opT);
+            let mref = this.b.addRef(new OpenRefMethod(null, 'contains', 'contains', null, null));
+            return this.#recordValType(this.b.openMethodCall(mref, twoArgs(operand, lit), this.#openTypeOf(bt)), bt);
+          }
+        }
+      }
+    }
+    let tref = this.b.addRef(new OpenRefTemplateCheck(tc, false));
+    return this.#recordValType(this.b.callFunc(tref, oneArg(operand), this.#openTypeOf(bt)), bt);
+  }
+
   #lowerIs(isExpr: IsExpression): i32 {
     let tc = this.model.templateCheckOf(isExpr);
     if (tc != null) {
       let operand = this.#lowerExpr(isExpr.expression, null);
       if (!this.reachable) { return -1; }
-      let bt = new BooleanType();
-      let tref = this.b.addRef(new OpenRefTemplateCheck(tc, false));
-      return this.#recordValType(this.b.callFunc(tref, oneArg(operand), this.#openTypeOf(bt)), bt);
+      return this.#lowerTemplateCheckTest(operand, tc);
     }
     let refClauses = this.model.refinementChecksOf(isExpr);
     if (refClauses != null) {
@@ -7446,8 +7688,48 @@ final class OpenFunctionLowerer {
       let operand = this.#lowerExpr(asExpr.expression, null);
       if (!this.reachable) { return -1; }
       let dst = canonicalType(this.#nodeType(asExpr as Node));
-      let tref = this.b.addRef(new OpenRefTemplateCheck(tc, true, asExpr));
-      let checked = this.#recordValType(this.b.callFunc(tref, oneArg(operand), this.#openTypeOf(dst)), dst);
+      if (this.watchedFieldDirty && this.tryCatchDepth == 0) {
+        this.#lowerActiveMutableInvariants(false);
+        if (!this.reachable) { return -1; }
+      }
+      let message = templateFailureMessage(tc);
+      let clauseB = this.b.newBlock();
+      this.b.br(clauseB, emptyArgs());
+      this.b.switchTo(clauseB);
+      this.reachable = true;
+      let cond = this.#lowerTemplateCheckTest(operand, tc);
+      if (!this.reachable) { return -1; }
+      let passB = this.b.newBlock();
+      let failB = this.b.newBlock();
+      let checkInst = this.b.brIf(cond, passB, emptyArgs(), failB, emptyArgs());
+      let first = if (this.body.blocks[clauseB].insts.length > 0) {
+        this.body.blocks[clauseB].insts[0]
+      } else {
+        checkInst
+      };
+      this.b.switchTo(failB);
+      let failRef = this.b.addRef(new OpenRefContractFail(message));
+      this.b.callFunc(failRef, emptyArgs(), null);
+      this.b.unreachable();
+      var sources = this.body.sources;
+      if (sources == null) {
+        sources = new OpenSources(false);
+        this.body.sources = sources;
+      }
+      let synth = new ContractClause(
+        ContractKind.Where,
+        asExpr as Expression,
+        ContractMode.Checked,
+        message,
+        asExpr.loc,
+      );
+      sources.clauses.push(new OpenClauseCheck(
+        synth, cond, first, checkInst, passB, clauseB, 0,
+        -1, asExpr as Expression, false, false, false,
+      ));
+      this.b.switchTo(passB);
+      this.reachable = true;
+      let checked = this.#recordValType(operand, dst);
       let refClauses = this.model.refinementChecksOf(asExpr);
       if (refClauses != null && this.reachable && checked >= 0) {
         this.#lowerRefinementChecks(asExpr, refClauses, checked);
@@ -7958,6 +8240,46 @@ final class OpenFunctionLowerer {
         let isVoid = isVoidOrNeverType(retT);
         if (!isVoid && !isSupportedValueType(retT)) {
           this.#bail('unsupported intrinsic return type');
+        }
+        let directBinOp = if (intrName == 'i32.div_s' || intrName == 'i32.div_u' ||
+            intrName == 'i64.div_s' || intrName == 'i64.div_u') {
+          match (retT) {
+            case I32Type: IrOp.i32_div_s
+            case U32Type: IrOp.i32_div_u
+            case I64Type: IrOp.i64_div_s
+            case U64Type: IrOp.i64_div_u
+            case _: IrOp.nop
+          }
+        } else if (intrName == 'i32.rem_s' || intrName == 'i32.rem_u' ||
+            intrName == 'i64.rem_s' || intrName == 'i64.rem_u') {
+          match (retT) {
+            case I32Type: IrOp.i32_rem_s
+            case U32Type: IrOp.i32_rem_u
+            case I64Type: IrOp.i64_rem_s
+            case U64Type: IrOp.i64_rem_u
+            case _: IrOp.nop
+          }
+        } else {
+          IrOp.nop
+        };
+        if (directBinOp != IrOp.nop && args.length == 2 && !isVoid) {
+          return this.#recordValType(
+            this.b.binary(directBinOp, this.#openTypeOf(retT), args[0], args[1]),
+            retT,
+          );
+        }
+        if ((intrName == 'i32.clz' || intrName == 'i64.clz') && args.length == 1 && !isVoid) {
+          let directUnaryOp = match (retT) {
+            case I32Type | U32Type: IrOp.i32_clz
+            case I64Type | U64Type: IrOp.i64_clz
+            case _: IrOp.nop
+          };
+          if (directUnaryOp != IrOp.nop) {
+            return this.#recordValType(
+              this.b.unary(directUnaryOp, this.#openTypeOf(retT), args[0]),
+              retT,
+            );
+          }
         }
         let iref = this.b.addRef(new OpenRefIntrinsic(intrName, ce, target, fnType));
         if (isVoid) {
@@ -8745,8 +9067,7 @@ final class OpenFunctionLowerer {
         installedUnwrap = true;
       }
     }
-    for (var caseIdx = 0; caseIdx < me.cases.length; caseIdx += 1) {
-      let mc = me.cases[caseIdx];
+    for (let mc in me.cases) {
       if (!this.reachable) {
         break;
       }

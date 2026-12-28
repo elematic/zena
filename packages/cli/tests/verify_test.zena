@@ -321,7 +321,7 @@ class Counter {
     }
   });
 
-  test('verifies a generic function at a stand-in for its type parameter', async (ctx) => {
+  test('verifies generic functions directly on Open ZIR without monomorphization', async (ctx) => {
     let scratch = await Scratch.create('verify');
     try {
       await workspace(scratch);
@@ -375,13 +375,9 @@ export function sixth<T>(value: T, n: i32): i32
       let zena = zenaIn(scratch, 'ws');
 
       let result = await zena.run(['check', '--verify', '--verbose', 'src/generic.zena']);
-      // The first five are proved for every class a client passes: what
-      // `third`'s test answers is not known, and it returns `n` either
-      // way; `fourth`'s cast passes every `Shape` on, and `fifth`'s gives
-      // the value or traps. Which arm of a `match` runs is not recorded
-      // yet, so `sixth` is not verified, and its `spec` clause is a
-      // fault.
-      equal(result.exitCode, 1, described(result));
+      // All six generic functions (including `match` on a type-parameter value)
+      // verify directly on Open ZIR for every type argument a client may pass.
+      equal(result.exitCode, 0, described(result));
       // A generic is named as the source names it.
       isTrue(
         result.stdout.contains("src/generic.zena:5:3: first: 'ensures (result >= 0)' is proved."),
@@ -393,7 +389,11 @@ export function sixth<T>(value: T, n: i32): i32
         ),
         described(result),
       );
-      for (let {line, name} in [{line: 26, name: 'fourth'}, {line: 33, name: 'fifth'}]) {
+      for (let {line, name} in [
+        {line: 26, name: 'fourth'},
+        {line: 33, name: 'fifth'},
+        {line: 40, name: 'sixth'},
+      ]) {
         isTrue(
           result.stdout.contains(
             `src/generic.zena:${line}:3: ${name}: 'spec ensures (result == n)' is proved.`
@@ -401,16 +401,8 @@ export function sixth<T>(value: T, n: i32): i32
           described(result),
         );
       }
-      // The report says what in the body depends on the class.
       isTrue(
-        result.stdout.contains(
-          "src/generic.zena:40:3: 'spec ensures (result == n)' is not verified: its function's " +
-            'body matches on `value`'
-        ),
-        described(result),
-      );
-      isTrue(
-        result.stdout.contains('6 clauses in 1 file: 5 proved, 1 fault'),
+        result.stdout.contains('6 clauses in 1 file: 6 proved, 0 faults'),
         described(result),
       );
     } finally {

@@ -39,11 +39,16 @@ import {
   Node,
   SourceLocation,
 } from 'compiler/ast';
-import {IrBody, IrOp, IrRefOpenMethod} from 'compiler/codegen/ir/ir';
-import {WasmFunction} from 'compiler/codegen/wasm-module';
+import {OpenFunction, OpenFunctionKind, OpenProgram} from 'compiler/codegen/ir/open-program';
 import {Program} from 'compiler/program';
 import {walk} from 'compiler/visitor';
-import {calleeIn, displayName} from './translate.zena';
+import {
+  DirectCall,
+  InterfaceCall,
+  OpenMethodCall,
+  displayName,
+  resolveOpenCall,
+} from './open-ir-helpers.zena';
 import {ClauseResult, Verdict, Verifier} from './verify.zena';
 
 /** The file name of a package's published proof record. */
@@ -170,10 +175,10 @@ export final class ProofStore {
    */
   matchClause(
     program: Program,
-    bodies: HashMap<WasmFunction, IrBody>,
-    func: WasmFunction,
+    openProgram: OpenProgram,
+    func: OpenFunction,
     clause: ContractClause,
-    calleeFunc: WasmFunction | null,
+    calleeFunc: OpenFunction | null,
     occurrence: i32,
     dependenciesOnly: boolean = false,
   ): ProofEntry | null {
@@ -199,14 +204,14 @@ export final class ProofStore {
           cached
         } else {
           let computed = proofHashFor(
-            program, bodies, func, clause, calleeFunc, occurrence, emptyBodies
+            program, openProgram, func, clause, calleeFunc, occurrence, emptyBodies
           );
           baseHash = computed;
           computed
         }
       } else {
         proofHashFor(
-          program, bodies, func, clause, calleeFunc, occurrence, entry.bodiesRead
+          program, openProgram, func, clause, calleeFunc, occurrence, entry.bodiesRead
         )
       };
       if (expectedHash == entry.hash) {
@@ -222,10 +227,10 @@ export final class ProofStore {
    */
   matchPackage(
     program: Program,
-    bodies: HashMap<WasmFunction, IrBody>,
-    func: WasmFunction,
+    openProgram: OpenProgram,
+    func: OpenFunction,
     clause: ContractClause,
-    calleeFunc: WasmFunction | null,
+    calleeFunc: OpenFunction | null,
     occurrence: i32,
     dependenciesOnly: boolean = false,
   ): String | null {
@@ -244,7 +249,7 @@ export final class ProofStore {
       }
       let entry = stored.entry;
       let computed = proofHashFor(
-        program, bodies, func, clause, calleeFunc, occurrence, entry.bodiesRead
+        program, openProgram, func, clause, calleeFunc, occurrence, entry.bodiesRead
       );
       if (computed == entry.hash) {
         return stored.packageName;
@@ -348,10 +353,10 @@ export function normalizeSource(text: String): String {
  */
 export function proofHashFor(
   program: Program,
-  bodies: HashMap<WasmFunction, IrBody>,
-  func: WasmFunction,
+  openProgram: OpenProgram,
+  func: OpenFunction,
   clause: ContractClause,
-  calleeFunc: WasmFunction | null,
+  calleeFunc: OpenFunction | null,
   occurrence: i32,
   bodiesRead: GrowableArray<String>,
 ): String {
@@ -380,17 +385,17 @@ export function proofHashFor(
     sb.append(ownerSig);
   }
 
-  // Refinement predicates and callee contracts referenced in `func`'s body.
   let refinements = new GrowableArray<String>();
   let seenRefinements = new HashSet<String>();
   let contracts = new GrowableArray<String>();
   let seenContracts = new HashSet<String>();
 
-  if (let (true, body) = bodies.get(func)) {
+  let body = openProgram.ensureLowered(func);
+  if (body != null) {
     let sources = body.sources;
     if (sources != null) {
       for (let rec in sources.clauses) {
-        if (rec.isFact || rec.clause.kind == ContractKind.Where) {
+        if (!rec.isRuntimeOnly && (rec.isFact || rec.clause.kind == ContractKind.Where)) {
           let norm = normalizeSource(rec.clause.text);
           if (!seenRefinements.has(norm)) {
             seenRefinements.add(norm);
@@ -398,53 +403,42 @@ export function proofHashFor(
           }
         }
       }
-      for (let openCall in sources.calls) {
-        let decl = openCall.declaration;
-        if (decl != null) {
-          let entry = signatureOfNode(program, func.model.sourcePath, decl);
-          if (!entry.isEmpty && !seenContracts.has(entry)) {
-            seenContracts.add(entry);
-            contracts.push(entry);
-          }
-        }
-      }
-      for (let ifaceCall in sources.interfaceCalls) {
-        let decl = ifaceCall.declaration;
-        if (decl != null) {
-          let entry = signatureOfNode(program, decl.loc?.path ?? '', decl);
-          if (!entry.isEmpty && !seenContracts.has(entry)) {
-            seenContracts.add(entry);
-            contracts.push(entry);
-          }
-        }
-      }
     }
     for (let block in body.blocks) {
       for (let inst in block.insts) {
-        let op = body.op(inst);
-        if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
-          if (let IrRefOpenMethod {declaration} = body.refTable[body.b[inst]]) {
-            if (declaration != null) {
-              let entry = signatureOfNode(program, func.model.sourcePath, declaration);
+        match (resolveOpenCall(openProgram, false, body, inst)) {
+          case DirectCall {callee}: {
+            if (callee.key != func.key) {
+              let entry = if (callee.isTransparent) {
+                `${displayName(callee)}=${fullSourceOf(program, callee)}`
+              } else {
+                `${displayName(callee)}=${signatureOfFunction(program, callee)}`
+              };
+              if (!seenContracts.has(entry)) {
+                seenContracts.add(entry);
+                contracts.push(entry);
+              }
+            }
+          }
+          case OpenMethodCall {declared}: {
+            if (declared != null && declared.node != null) {
+              let entry = signatureOfNode(program, declared.unitPath, declared.node as Node);
               if (!entry.isEmpty && !seenContracts.has(entry)) {
                 seenContracts.add(entry);
                 contracts.push(entry);
               }
             }
           }
-        } else if (op == IrOp.call) {
-          let target = calleeIn(body, inst);
-          if (target != null && target !== func) {
-            let entry = if (target.isTransparent) {
-              `${displayName(target)}=${fullSourceOf(program, target)}`
-            } else {
-              `${displayName(target)}=${signatureOfFunction(program, target)}`
-            };
-            if (!seenContracts.has(entry)) {
-              seenContracts.add(entry);
-              contracts.push(entry);
+          case InterfaceCall {declared}: {
+            if (declared != null && declared.node != null) {
+              let entry = signatureOfNode(program, declared.unitPath, declared.node as Node);
+              if (!entry.isEmpty && !seenContracts.has(entry)) {
+                seenContracts.add(entry);
+                contracts.push(entry);
+              }
             }
           }
+          case _: {}
         }
       }
     }
@@ -475,24 +469,21 @@ export function proofHashFor(
     sb.append('\n');
   }
 
-  // Bodies explicitly read by proofs (intra-package or cross-package `@transparent`),
-  // sorted by name. Collect every non-clause-only function matching each name so
-  // same-named functions in different packages cannot shadow each other.
   if (bodiesRead.length > 0) {
     let sortedNames = new GrowableArray<String>();
     for (let name in bodiesRead) {
       sortedNames.push(name);
     }
     sortedNames.sort((a, b) => a.compareTo(b));
-    let byName = new HashMap<String, GrowableArray<WasmFunction>>();
-    for (let {key} in bodies) {
-      if (!key.isClauseOnly) {
-        let name = displayName(key);
+    let byName = new HashMap<String, GrowableArray<OpenFunction>>();
+    for (let fn in openProgram.functions) {
+      if (fn.kind != OpenFunctionKind.ClauseOnly) {
+        let name = displayName(fn);
         if (let (true, list) = byName.get(name)) {
-          list.push(key);
+          list.push(fn);
         } else {
-          let list = new GrowableArray<WasmFunction>();
-          list.push(key);
+          let list = new GrowableArray<OpenFunction>();
+          list.push(fn);
           byName[name] = list;
         }
       }
@@ -532,6 +523,10 @@ export function buildProofRecord(
 ): ProofRecord {
   let metadata = new ProofMetadata(compilerVersion, verifier.conflictBudget);
   let verdicts = new GrowableArray<ProofEntry>();
+  let openProgram = verifier.openProgram;
+  if (openProgram == null) {
+    return new ProofRecord(PROOF_SCHEMA_VERSION, packageName, target, metadata, verdicts);
+  }
   let seenHashes = new HashSet<String>();
   for (let result in verifier.results) {
     if (result.verdict != Verdict.Proved || result.isTrustedSpec || result.isFromProofRecord) {
@@ -541,12 +536,12 @@ export function buildProofRecord(
     if (func == null) {
       continue;
     }
-    if (includes != null && !includes(func.model.sourcePath)) {
+    if (includes != null && !includes(func.unitPath)) {
       continue;
     }
     let hash = proofHashFor(
       program,
-      verifier.bodies,
+      openProgram,
       func,
       result.clause,
       result.calleeFunc,
@@ -824,8 +819,8 @@ function sliceOf(program: Program, fallbackPath: String, loc: SourceLocation | n
   return src.sliceBytes(loc.start, loc.end);
 }
 
-function fullSourceOf(program: Program, func: WasmFunction): String {
-  let node = func.node ?? func.moduleAccessorDecl;
+function fullSourceOf(program: Program, func: OpenFunction): String {
+  let node = func.node;
   if (node == null) {
     return displayName(func);
   }
@@ -833,7 +828,7 @@ function fullSourceOf(program: Program, func: WasmFunction): String {
   if (loc == null) {
     return displayName(func);
   }
-  return normalizeSource(sliceOf(program, func.model.sourcePath, loc));
+  return normalizeSource(sliceOf(program, func.unitPath, loc));
 }
 
 /**
@@ -911,12 +906,12 @@ function signatureOfNode(program: Program, fallbackPath: String, node: Node): St
   return normalizeSource(src.sliceBytes(loc.start, end));
 }
 
-function signatureOfFunction(program: Program, func: WasmFunction): String {
-  let node = func.node ?? func.moduleAccessorDecl;
+function signatureOfFunction(program: Program, func: OpenFunction): String {
+  let node = func.node;
   if (node == null) {
     return displayName(func);
   }
-  let sig = signatureOfNode(program, func.model.sourcePath, node);
+  let sig = signatureOfNode(program, func.unitPath, node);
   return if (sig.isEmpty) displayName(func) else sig;
 }
 
@@ -925,7 +920,7 @@ function signatureOfFunction(program: Program, func: WasmFunction): String {
  * fields, case parameters, and constructors (since constructor facts
  * and field types affect proofs of methods).
  */
-function ownerClassSummary(program: Program, func: WasmFunction): String {
+function ownerClassSummary(program: Program, func: OpenFunction): String {
   if (func.classType == null) {
     return '';
   }
@@ -948,7 +943,7 @@ function ownerClassSummary(program: Program, func: WasmFunction): String {
   if (caseParams != null) {
     sb.append('(');
     for (let cp in caseParams) {
-      sb.append(normalizeSource(sliceOf(program, func.model.sourcePath, cp.loc)));
+      sb.append(normalizeSource(sliceOf(program, func.unitPath, cp.loc)));
       sb.append(',');
     }
     sb.append(')');
@@ -956,10 +951,10 @@ function ownerClassSummary(program: Program, func: WasmFunction): String {
   for (let member in cls.body) {
     if (member is FieldDefinition) {
       sb.append(';');
-      sb.append(normalizeSource(sliceOf(program, func.model.sourcePath, member.loc)));
+      sb.append(normalizeSource(sliceOf(program, func.unitPath, member.loc)));
     } else if (member is MethodDefinition && member.isConstructor) {
       sb.append(';');
-      sb.append(normalizeSource(sliceOf(program, func.model.sourcePath, member.loc)));
+      sb.append(normalizeSource(sliceOf(program, func.unitPath, member.loc)));
     }
   }
   return sb.toString();

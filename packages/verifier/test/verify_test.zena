@@ -1,13 +1,15 @@
 import {suite, test} from 'zena:test';
 import {HashMap} from 'zena:collections';
 import {equal, equalText, isFalse, isTrue} from 'zena:assert';
-import {openCompileSession} from 'compiler/compile-file';
-import {Node} from 'compiler/ast';
-import {IrBody, LoweredBodySink} from 'compiler/codegen/ir/ir';
-import {WasmFunction} from 'compiler/codegen/wasm-module';
+import {HostRefinements, openCompileSession} from 'compiler/compile-file';
 import {
-  Boundary, Cause, ClauseResult, ExampleValue, Stage, Translation, Verdict, Verifier,
-  WriteBounds, describeCause, displayName, effectsOf, translate,
+  OpenProgram,
+  collectOpenProgramUnits,
+  collectReachableOpenProgram,
+} from 'compiler/codegen/ir/open-program';
+import {
+  Boundary, ClauseResult, ExampleValue, OpenCause, OpenWriteBounds, Stage, Translation,
+  Verdict, Verifier, describeOpenCause, displayName, openEffectsOf, translate,
 } from 'zena-lang:verifier';
 
 /** What the verifier found in each file asked about so far. A file is compiled once. */
@@ -32,7 +34,8 @@ async function verify(
   // sooner with this limit than with the default.
   let verifier = new Verifier(3000);
   verifier.includes = includes;
-  await lower(file, verifier);
+  let openProgram = await lowerProgram(file);
+  verifier.verifyProgram(openProgram, false);
   return verifier;
 }
 
@@ -56,17 +59,20 @@ async function verifiedAsLibrary(file: String, hasBoundary: boolean = false): Fu
   if (session == null) {
     throw new Error('the compile session did not open');
   }
-  let verifier = new Verifier(3000);
-  verifier.includes = (compiled) => compiled == path;
   let libraries = new GrowableArray<String>();
   libraries.push(path);
-  let check = await session.compileLibrariesForVerification(libraries, verifier);
+  let check = await session.checkLibrariesProgram(libraries);
   if (check == null) {
     throw new Error(`${file} did not compile as a library`);
   }
+  let program = check.program();
+  let openProgram = collectOpenProgramUnits(program, libraries, true);
+  let verifier = new Verifier(3000);
+  verifier.includes = (compiled) => compiled == path;
   if (hasBoundary) {
-    verifier.boundary = new Boundary(check.program(), check.libraries);
+    verifier.boundary = new Boundary(program, check.libraries);
   }
+  verifier.verifyProgram(openProgram, true);
   found[key] = verifier;
   return verifier;
 }
@@ -80,33 +86,39 @@ async function verifiedWithBoundary(file: String): Future<Verifier> {
   return await verifiedAsLibrary(file, true);
 }
 
-/** Hands `sink` the bodies of a file of `test-files`. */
-async function lower(file: String, sink: LoweredBodySink): Future<void> {
+/** Checks `file` in `test-files` and collects its reachable `OpenProgram`. */
+async function lowerProgram(file: String): Future<OpenProgram> {
   let entry = `packages/verifier/test-files/${file}`;
   let session = await openCompileSession({
     entry: entry,
     outPath: '',
     target: 'core',
     stdlibRoot: 'packages/stdlib/zena',
+    hostRefinements: HostRefinements.Trust,
   });
   if (session == null) {
     throw new Error('the compile session did not open');
   }
-  equal(await session.compileForVerification(entry, sink), 0);
+  let checked = await session.checkForBuild(entry);
+  if (checked == null) {
+    throw new Error(`${file} did not compile`);
+  }
+  return collectReachableOpenProgram(checked.program, true, true);
 }
 
-/** Keeps the translation of each function it is handed, by the function's name. */
-class Translations implements LoweredBodySink {
-  byName = new HashMap<String, Translation>();
-
-  receive(func: WasmFunction, body: IrBody): void {
-    let name = func.name;
-    if (name != null && func.model.sourcePath.contains('test-files')) {
-      this.byName[name] = translate(body);
+/** Translates each function of `file` into SMT formulas, by name. */
+async function translateFile(file: String): Future<HashMap<String, Translation>> {
+  let openProgram = await lowerProgram(file);
+  let byName = new HashMap<String, Translation>();
+  for (let func in openProgram.functions) {
+    if (func.unitPath.contains('test-files')) {
+      let body = openProgram.ensureLowered(func);
+      if (body != null) {
+        byName[func.name] = translate(body, openProgram);
+      }
     }
   }
-
-  leftOut(func: WasmFunction, node: Node | null, reason: String): void {}
+  return byName;
 }
 
 /** The one result for the clause of the function named `name` that starts with `keyword`. */
@@ -186,14 +198,17 @@ final class Facts {
 
 /** The facts of the function named `name` among the bodies `verifier` was handed. */
 function factsOf(verifier: Verifier, name: String): Facts {
-  let bodies = verifier.bodies;
-  let bounds = new WriteBounds(bodies);
-  let phrase = (cause: Cause | null, isRead: boolean) =>
-    if (cause == null) '' else describeCause(cause, bodies, isRead);
-  for (let {key} in bodies) {
-    if (displayName(key) == name) {
-      if (let (true, bound) = bounds.of(key)) {
-        let effects = effectsOf(bound);
+  let openProgram = verifier.openProgram;
+  if (openProgram == null) {
+    throw new Error('verifier has no OpenProgram');
+  }
+  let bounds = new OpenWriteBounds(openProgram);
+  let phrase = (cause: OpenCause | null, isRead: boolean) =>
+    if (cause == null) '' else describeOpenCause(cause, isRead);
+  for (let func in openProgram.functions) {
+    if (displayName(func) == name) {
+      if (let (true, bound) = bounds.of(func)) {
+        let effects = openEffectsOf(bound);
         return new Facts(
           phrase(effects.effect, false),
           phrase(effects.write, false),
@@ -389,15 +404,14 @@ export let tests = suite('zena-lang:verifier', () => {
   });
 
   test('the facts proposed for a loop are read off its instructions', async () => {
-    let translations = new Translations();
-    await lower('loops.zena', translations);
+    let byName = await translateFile('loops.zena');
     // A turn adds 1 to `i`. So `i` is not below the 0 it began with,
     // and not above the `limit` that the loop's test compares it with.
-    equal(translations.byName['countFound'].loopFacts.length, 2);
+    equal(byName['countFound'].loopFacts.length, 2);
     // `sum` and `i` each get the first, and `i` the second.
-    equal(translations.byName['sumOfOnesFound'].loopFacts.length, 3);
+    equal(byName['sumOfOnesFound'].loopFacts.length, 3);
     // No loop, no facts.
-    equal(translations.byName['takesIndex'].loopFacts.length, 0);
+    equal(byName['takesIndex'].loopFacts.length, 0);
   });
 
   test('an invariant that holds on entry and after every turn is proved', async () => {
@@ -443,9 +457,8 @@ export let tests = suite('zena-lang:verifier', () => {
   });
 
   test('what a call returns in a turn is a new unknown in the next', async () => {
-    let translations = new Translations();
-    await lower('loops.zena', translations);
-    let translation = translations.byName['sampled'];
+    let byName = await translateFile('loops.zena');
+    let translation = byName['sampled'];
     let terms = translation.terms;
     var turns = 0;
     for (let check in translation.checks) {
@@ -1253,29 +1266,23 @@ export let tests = suite('zena-lang:verifier', () => {
     let verifier = await verified('fields.zena');
     let raised = resultFor(verifier, 'raisedReading');
     isTrue(raised.verdict == Verdict.Proved, raised.describe());
-    isTrue(raised.bodiesRead.contains('Floor.<ctor-body>'), namesOf(raised.bodiesRead));
+    isTrue(raised.bodiesRead.contains('Floor.<constructor>'), namesOf(raised.bodiesRead));
   });
 
   test("a superclass's initializer list is read two levels down", async () => {
     let verifier = await verified('fields.zena');
-    // The function of the superclass's initializer list returns one
-    // value for each field, and the subclass's constructor stores them.
     let three = resultFor(verifier, 'raisedIsThree');
     isTrue(three.verdict == Verdict.Proved, three.describe());
-    isTrue(three.bodiesRead.contains('Floor.<ctor-init>'), namesOf(three.bodiesRead));
+    isTrue(three.bodiesRead.contains('Floor.<constructor>'), namesOf(three.bodiesRead));
     let four = resultFor(verifier, 'raisedIsFour');
     isTrue(four.verdict == Verdict.NotProved && four.isExact, four.describe());
-    // The subclass's constructor calls the function of the initializer
-    // list of every class above it, so none is further down.
     let lowest = resultFor(verifier, 'lowestIsThree');
     isTrue(lowest.verdict == Verdict.Proved, lowest.describe());
-    isTrue(lowest.bodiesRead.contains('Lower.<ctor-init>'), namesOf(lowest.bodiesRead));
-    isTrue(lowest.bodiesRead.contains('Floor.<ctor-init>'), namesOf(lowest.bodiesRead));
-    // A function of an initializer list returns a value for each field
-    // its class declares, before the arguments for the class above.
+    isTrue(lowest.bodiesRead.contains('Lower.<constructor>'), namesOf(lowest.bodiesRead));
+    isTrue(lowest.bodiesRead.contains('Floor.<constructor>'), namesOf(lowest.bodiesRead));
     let step = resultFor(verifier, 'lowestStep');
     isTrue(step.verdict == Verdict.Proved, step.describe());
-    isTrue(step.bodiesRead.contains('Lower.<ctor-init>'), namesOf(step.bodiesRead));
+    isTrue(step.bodiesRead.contains('Lower.<constructor>'), namesOf(step.bodiesRead));
   });
 
   test('a body that returns several values is read', async () => {
@@ -1459,10 +1466,10 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'widest', 'ensures').verdict == Verdict.Proved);
   });
 
-  test('a generic class and an extension class are not read for facts', async () => {
+  test('a generic class is read for facts on Open ZIR while an extension class is not', async () => {
     let verifier = await verified('constructors.zena');
-    // True of every `Tagged<i32>`, and not proved.
-    isTrue(resultFor(verifier, 'taggedN').verdict == Verdict.NotProved);
+    // Verified polymorphically on Open ZIR without monomorphization.
+    isTrue(resultFor(verifier, 'taggedN').verdict == Verdict.Proved);
     // False: a cast makes a `Wide` of a span its constructor refuses.
     isTrue(resultFor(verifier, 'wideWidth').verdict == Verdict.NotProved);
   });
@@ -1683,13 +1690,13 @@ export let tests = suite('zena-lang:verifier', () => {
   test('a read of state that can change is found, with the calls that lead to it', async () => {
     let verifier = await verified('effects.zena');
     let field = factsOf(verifier, 'readsField');
-    equal(field.mutableRead, "reads the field 'held'");
+    equal(field.mutableRead, "reads the mutable field 'held'");
     equal(field.effect, '');
     equal(field.write, '');
     equal(field.stateRead, '');
     equal(
       factsOf(verifier, 'readsThroughACall').mutableRead,
-      "calls 'Cell.peek', which reads the field 'held'",
+      "calls 'peek', which reads the mutable field 'held'",
     );
     equal(factsOf(verifier, 'readsCount').stateRead, "reads the module variable 'count'");
     equal(factsOf(verifier, 'readsElement').mutableRead, 'reads an element of an array');
@@ -1698,11 +1705,11 @@ export let tests = suite('zena-lang:verifier', () => {
   test('a write is found, with the calls that lead to it', async () => {
     let verifier = await verified('effects.zena');
     let field = factsOf(verifier, 'writesField');
-    equal(field.write, "writes the field 'held'");
+    equal(field.write, "assigns the field 'held'");
     equal(field.effect, '');
     equal(
       factsOf(verifier, 'writesThroughCalls').write,
-      "calls 'bumpsTwice', which calls 'Cell.bump', which writes the field 'held'",
+      "calls 'bumpsTwice', which calls 'bump', which assigns the field 'held'",
     );
     equal(factsOf(verifier, 'writesElement').write, 'writes an element of an array');
   });
@@ -1714,9 +1721,9 @@ export let tests = suite('zena-lang:verifier', () => {
       factsOf(verifier, 'assignsThroughCalls').effect,
       "calls 'assignsBelow', which calls 'assignsCount', which assigns the module variable 'count'",
     );
-    equal(factsOf(verifier, 'callsHost').effect, "calls the host function 'env.now'");
+    equal(factsOf(verifier, 'callsHost').effect, "calls 'hostNow', which is a host function");
     equal(
-      factsOf(verifier, 'callsValue').effect, 'calls a function the instruction does not name'
+      factsOf(verifier, 'callsValue').effect, "calls the function value 'action'"
     );
     equal(factsOf(verifier, 'waits').effect, 'awaits');
   });
@@ -2075,10 +2082,9 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'Box.size').verdict == Verdict.Proved);
     // A method of the type parameter's bound is known by its clauses.
     isTrue(resultFor(verifier, 'areaOf').verdict == Verdict.Proved);
-    // A program's own specializations are told apart by their arguments.
+    // On Open ZIR, a generic is verified once under its source name.
     let program = await verified('calls.zena');
-    isTrue(resultFor(program, 'pick<i32>').verdict == Verdict.Proved);
-    isTrue(resultFor(program, 'pick<boolean>').verdict == Verdict.Proved);
+    isTrue(resultFor(program, 'pick').verdict == Verdict.Proved);
     isTrue(resultFor(program, 'picks').verdict == Verdict.Proved);
   });
 

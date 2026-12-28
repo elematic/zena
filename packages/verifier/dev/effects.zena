@@ -1,75 +1,32 @@
 /**
  * Prints what each function written in the named files does to the
- * program's state, as the verifier's bounds have it (`src/effects.zena`),
- * beside what the checker's purity analysis says of the same function,
- * and counts where the two differ. For working on `src/writes.zena`, and
- * for seeing what stands between the two analyses
- * (docs/design/unit-analysis.md, "Read-only bodies").
+ * program's state, as Open ZIR read/write bounds have it (`open-effects.zena`).
  *
- *   zena run --dir . packages/verifier/dev/effects.zena <file.zena>... [--differences]
- *
- * With `--differences`, only the functions the two disagree about are
- * printed.
+ *   zena run --dir . packages/verifier/dev/effects.zena <file.zena>...
  */
 
 import {getArguments} from 'zena:cli';
 import {HashSet} from 'zena:collections';
 import {
-  OpenCause, OpenPurityChecker, describeOpenCause,
+  OpenCause, describeOpenCause, openEffectsOf,
 } from 'compiler/codegen/ir/open-effects';
+import {
+  OpenFunctionKind, collectOpenProgramUnits,
+} from 'compiler/codegen/ir/open-program';
+import {OpenWriteBounds} from 'compiler/codegen/ir/open-writes';
 import {defaultTarget, openCompileSession} from 'compiler/compile-file';
-import {CompilationUnit, Program} from 'compiler/program';
-import {describeCause, effectsOf} from '../src/effects.zena';
 import {displayName} from '../src/translate.zena';
-import {Verifier} from '../src/verify.zena';
-import {Cause, WriteBounds} from '../src/writes.zena';
-
-/** How many functions the two analyses agree and disagree about, for one question. */
-final class Tally {
-  question: String;
-  var agree = 0;
-  /** The verifier's bound says yes and the checker no. */
-  var onlyBound = 0;
-  /** The checker says yes and the verifier's bound no. */
-  var onlyChecker = 0;
-
-  new(this.question);
-
-  /** Counts one function. Returns whether the two differ. */
-  count(bound: boolean, checker: boolean): boolean {
-    if (bound == checker) {
-      this.agree += 1;
-      return false;
-    }
-    if (bound) {
-      this.onlyBound += 1;
-    } else {
-      this.onlyChecker += 1;
-    }
-    return true;
-  }
-
-  print(): void {
-    console.log(
-      `${this.question}: ${this.agree} agree, ${this.onlyBound} only by the bound, ` +
-        `${this.onlyChecker} only by the checker`
-    );
-  }
-}
 
 export async function main(): Future<void> {
   let files = new GrowableArray<String>();
-  var onlyDifferences = false;
   let args = getArguments();
   for (var index = 1; index < args.length; index += 1) {
-    if (args[index] == '--differences') {
-      onlyDifferences = true;
-    } else {
+    if (args[index] != '--differences') {
       files.push(args[index]);
     }
   }
   if (files.length == 0) {
-    console.error('usage: effects.zena <file.zena>... [--differences]');
+    console.error('usage: effects.zena <file.zena>...');
     return;
   }
   let session = await openCompileSession({
@@ -82,8 +39,7 @@ export async function main(): Future<void> {
     console.error('the compile session did not open');
     return;
   }
-  let verifier = new Verifier();
-  let check = await session.compileLibrariesForVerification(files, verifier);
+  let check = await session.checkLibrariesProgram(files);
   if (check == null) {
     return;
   }
@@ -91,60 +47,26 @@ export async function main(): Future<void> {
   for (let file in files) {
     named.add(file);
   }
-  let bodies = verifier.bodies;
-  let bounds = new WriteBounds(bodies);
-  let units = new Array<CompilationUnit>();
-  for (let {key, value} in check.checked.results) {
-    if (let (true, ast) = check.checked.asts.get(key)) {
-      units.push({ ast: ast, model: value.model });
-    }
-  }
-  let program = new Program(units, null);
-  let analysis = new OpenPurityChecker(program, files);
-  let changes = new Tally('changes something');
-  let impure = new Tally('is not pure');
-  var skipped = 0;
-  for (let {key} in bodies) {
-    let func = key;
-    let declaration = func.node;
-    if (declaration == null || func.isClauseOnly || !named.has(func.model.sourcePath)) {
+  let program = check.program();
+  let openProgram = collectOpenProgramUnits(program, files, true);
+  let bounds = new OpenWriteBounds(openProgram);
+  for (let func in openProgram.functions) {
+    if (func.kind == OpenFunctionKind.ClauseOnly || !named.has(func.unitPath)) {
       continue;
     }
     if (let (true, bound) = bounds.of(func)) {
-      let ours = effectsOf(bound);
-      let theirs = try {
-        analysis.effectsOfDeclaration(declaration, func.model)
-      } catch (error) {
-        skipped += 1;
-        continue;
-      };
-      let changeDiffers = changes.count(!ours.changesNothing, !theirs.changesNothing);
-      let pureDiffers = impure.count(!ours.isPure, !theirs.isPure);
-      if (onlyDifferences && !changeDiffers && !pureDiffers) {
-        continue;
-      }
-      let mark = if (changeDiffers || pureDiffers) ' (differs)' else '';
-      console.log(`${displayName(func)}${mark}`);
-      let line = (fact: String, cause: Cause | null, isRead: boolean, openText: String | null) => {
-        if (cause == null && openText == null) {
+      let effects = openEffectsOf(bound);
+      console.log(displayName(func));
+      let line = (fact: String, cause: OpenCause | null, isRead: boolean) => {
+        if (cause == null) {
           return;
         }
-        let bound = if (cause == null) 'no' else describeCause(cause, bodies, isRead);
-        let checker = openText ?? 'no';
-        console.log(`  ${fact}: ${bound}`);
-        console.log(`    checker: ${checker}`);
+        console.log(`  ${fact}: ${describeOpenCause(cause, isRead)}`);
       };
-      let textOf = (c: OpenCause | null, isRead: boolean): String | null =>
-        if (c == null) null else describeOpenCause(c, isRead);
-      line('effect', ours.effect, false, textOf(theirs.effect, false));
-      line('write', ours.write, false, textOf(theirs.write, false));
-      line('state read', ours.stateRead, true, textOf(theirs.stateRead, true));
-      line('mutable read', ours.mutableRead, true, textOf(theirs.mutableRead, true));
+      line('effect', effects.effect, false);
+      line('write', effects.write, false);
+      line('state read', effects.stateRead, true);
+      line('mutable read', effects.mutableRead, true);
     }
-  }
-  changes.print();
-  impure.print();
-  if (skipped > 0) {
-    console.log(`${skipped} functions the checker's analysis could not be asked about`);
   }
 }

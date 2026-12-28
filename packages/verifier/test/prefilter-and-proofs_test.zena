@@ -3,6 +3,7 @@ import {equal, isFalse, isTrue} from 'zena:assert';
 import {now} from 'wasi:clocks/system-clock';
 import {ContractMode} from 'compiler/ast';
 import {openCompileSession} from 'compiler/compile-file';
+import {OpenProgram, collectOpenProgramUnits} from 'compiler/codegen/ir/open-program';
 import {
   PROOFS_FILE,
   ProofMetadata,
@@ -39,16 +40,18 @@ async function verifyFixture(
   if (session == null) {
     throw new Error('the compile session did not open');
   }
+  let libraries = new GrowableArray<String>();
+  libraries.push(path);
+  let check = await session.checkLibrariesProgram(libraries);
+  if (check == null) {
+    throw new Error(`${file} did not compile`);
+  }
+  let openProgram = collectOpenProgramUnits(check.program(), libraries, true);
   let verifier = new Verifier(3000);
   verifier.useValueAnalysis = useValueAnalysis;
   verifier.checkTraps = checkTraps;
   verifier.includes = (compiled) => compiled == path;
-  let libraries = new GrowableArray<String>();
-  libraries.push(path);
-  let check = await session.compileLibrariesForVerification(libraries, verifier);
-  if (check == null) {
-    throw new Error(`${file} did not compile`);
-  }
+  verifier.verifyProgram(openProgram, false);
   // Measure verification only (excluding parse/check/lower).
   let t0 = nowMs();
   verifier.results;
@@ -135,15 +138,17 @@ export function clamp(n: i32, hi: i32): i32 /* block */ {
     if (session == null) {
       throw new Error('session did not open');
     }
-    let verifier = new Verifier(3000);
-    verifier.includes = (compiled) => compiled == path;
     let libs = new GrowableArray<String>();
     libs.push(path);
-    let check = await session.compileLibrariesForVerification(libs, verifier);
+    let check = await session.checkLibrariesProgram(libs);
     if (check == null) {
       throw new Error('ensures.zena did not compile');
     }
     let program = check.program();
+    let openProgram = collectOpenProgramUnits(program, libs, true);
+    let verifier = new Verifier(3000);
+    verifier.includes = (compiled) => compiled == path;
+    verifier.verifyProgram(openProgram, false);
     let record = buildProofRecord('test-pkg', 'core', '0.1.0', verifier, program);
     isTrue(record.verdicts.length > 0, 'expected proved verdicts in ProofRecord');
 
@@ -172,7 +177,7 @@ export function clamp(n: i32, hi: i32): i32 /* block */ {
       let fn = res.func;
       if (res.verdict == Verdict.Proved && fn != null) {
         let hit = store.matchClause(
-          program, verifier.bodies, fn, res.clause, res.calleeFunc, res.occurrence, true,
+          program, openProgram, fn, res.clause, res.calleeFunc, res.occurrence, true,
         );
         isTrue(hit != null, `expected proof match for ${res.functionName}: ${res.clause.text}`);
         matched += 1;

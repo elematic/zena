@@ -2475,13 +2475,26 @@ export final class ValueAnalysisCore {
     }
     if (reachableCount == 0) { return; }
     if (!anyOrders) {
-      var firstArg = -1;
+      let candidates = new HashSet<i32>();
       for (let edge in inEdges) {
-        if (edge.facts == null) { continue; }
+        let arriving = edge.facts;
+        if (arriving == null) { continue; }
         let arg = this.#canonical(data.extra[edge.argStart + index]);
-        if (arg == firstArg || this.#isConstant(arg)) { continue; }
-        if (firstArg < 0) { firstArg = arg; }
-        this.#tryOrderParameterWith(block, index, param, arg, facts);
+        if (!this.#isConstant(arg)) {
+          candidates.add(arg);
+        } else {
+          let rng = arriving.ranges;
+          if (rng != null) {
+            for (let {key} in rng) {
+              if (!this.#isConstant(key)) {
+                candidates.add(key);
+              }
+            }
+          }
+        }
+      }
+      for (let other in candidates) {
+        this.#tryOrderParameterWith(block, index, param, other, facts);
       }
       return;
     }

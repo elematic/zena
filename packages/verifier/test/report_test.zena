@@ -2,6 +2,7 @@ import {suite, test} from 'zena:test';
 import {equal, isFalse, isTrue} from 'zena:assert';
 import {JsonObject, parseJson} from 'zena:json';
 import {openCompileSession} from 'compiler/compile-file';
+import {collectOpenProgramUnits} from 'compiler/codegen/ir/open-program';
 import {Program} from 'compiler/program';
 import {
   BuildCheckElimination,
@@ -35,17 +36,20 @@ async function runFixture(
   if (session == null) {
     throw new Error('the compile session did not open');
   }
+  let files = new GrowableArray<String>();
+  files.push(path);
+  let check = await session.checkLibrariesProgram(files);
+  if (check == null) {
+    throw new Error(`${file} did not compile`);
+  }
+  let program = check.program();
+  let openProgram = collectOpenProgramUnits(program, files, true);
   let verifier = new Verifier(3000);
   verifier.checkTraps = checkTraps;
   verifier.trustSpec = trustSpec;
   verifier.includes = (compiled) => compiled == path;
-  let files = new GrowableArray<String>();
-  files.push(path);
-  let check = await session.compileLibrariesForVerification(files, verifier);
-  if (check == null) {
-    throw new Error(`${file} did not compile`);
-  }
-  return new VerifiedFixture(verifier, check.program(), files);
+  verifier.verifyProgram(openProgram, false);
+  return new VerifiedFixture(verifier, program, files);
 }
 
 function assertProverAccounting(report: VerificationReport, label: String) {

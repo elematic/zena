@@ -1,0 +1,1268 @@
+/**
+ * Pre-reachability Open ZIR helpers for `packages/verifier` (`translate.zena`,
+ * `verify.zena`, `proofs.zena`).
+ *
+ * Strictly free of `wasm.zena` and `wasm-module.zena` imports. Provides
+ * semantic type width classification, canonical field/global/array keys, and
+ * uniform Open ZIR instruction resolution.
+ */
+import {HashMap} from 'zena:collections';
+import {growable} from 'zena:core';
+import {
+  AccessorDeclaration,
+  AccessorSignature,
+  FieldDefinition,
+  FunctionExpression,
+  MethodDefinition,
+  MethodSignature,
+  Node,
+  SourceLocation,
+  VariableDeclaration,
+} from 'compiler/ast';
+import {SymbolId} from 'compiler/scope/symbol';
+import {memberKeyOf} from 'compiler/semantic-model';
+import {isPrivateMemberName} from 'compiler/codegen/ir/invariant-analysis';
+import {IrOp} from 'compiler/codegen/ir/opcodes';
+import {
+  OpenBody,
+  OpenCell,
+  OpenClosureEnv,
+  OpenIter,
+  OpenRef,
+  OpenRefArrayMethod,
+  OpenRefArrayPatOp,
+  OpenRefAwait,
+  OpenRefBigIntLit,
+  OpenRefBoolTupleAdapt,
+  OpenRefBoxAdapt,
+  OpenRefCellEmpty,
+  OpenRefCellGet,
+  OpenRefCellNew,
+  OpenRefCellSet,
+  OpenRefClosureCall,
+  OpenRefClosureCtxGet,
+  OpenRefClosureNew,
+  OpenRefCtorAlloc,
+  OpenRefCtorInitRet,
+  OpenRefDecoratorContext,
+  OpenRefDrop,
+  OpenRefExactClassTest,
+  OpenRefFunc,
+  OpenRefFuncAdapt,
+  OpenRefFuncValue,
+  OpenRefGenericAs,
+  OpenRefGenericBinOp,
+  OpenRefGenericEq,
+  OpenRefGenericIs,
+  OpenRefGenericNumLit,
+  OpenRefGenericUnaryOp,
+  OpenRefGlobal,
+  OpenRefHostTemplateCheck,
+  OpenRefIfacePack,
+  OpenRefIfaceRepack,
+  OpenRefIfaceUnwrap,
+  OpenRefInlineBox,
+  OpenRefInlineConvert,
+  OpenRefInlineEq,
+  OpenRefInlineGet,
+  OpenRefInlineIs,
+  OpenRefInlinePresent,
+  OpenRefInlineRecordNew,
+  OpenRefInlineTupleNew,
+  OpenRefInlineUnbox,
+  OpenRefInterfaceMethod,
+  OpenRefInterfaceNew,
+  OpenRefIntrinsic,
+  OpenRefMember,
+  OpenRefMethod,
+  OpenRefNew,
+  OpenRefPatternDrop,
+  OpenRefPendingIsSome,
+  OpenRefPendingUnwrap,
+  OpenRefRecordAdapt,
+  OpenRefRecordField,
+  OpenRefRecordNew,
+  OpenRefRecordSpread,
+  OpenRefRecordUnionAdapt,
+  OpenRefRecordUnionField,
+  OpenRefStaticField,
+  OpenRefStaticFuncValue,
+  OpenRefStaticMethod,
+  OpenRefStringLit,
+  OpenRefSuperMember,
+  OpenRefSuperMethod,
+  OpenRefTaggedTemplateTsa,
+  OpenRefTemplateCheck,
+  OpenRefTemplateLit,
+  OpenRefTupleAdapt,
+  OpenRefTupleGet,
+  OpenRefTupleNew,
+  OpenRefTupleRest,
+  OpenRefTupleSpread,
+  OpenRefUiTemplateGlobal,
+  OpenRefUnionCall,
+  OpenRefUnwrapUnionPair,
+  OpenSemantic,
+  OpenType,
+} from 'compiler/codegen/ir/open-ir';
+import {OpenFunction, OpenFunctionKind, OpenProgram} from 'compiler/codegen/ir/open-program';
+import {
+  OpenFieldKey,
+  OpenGlobalKey,
+  canonicalFieldNameOf,
+  declaringClassOfField,
+  isBuiltinImmutableClass,
+  isOpenConstGlobalInit,
+  lookupFieldInfo,
+  openArrayTypeOf,
+  openConstantOf,
+  openModuleGlobalKey,
+  openStaticFieldKey,
+} from 'compiler/codegen/ir/open-writes';
+import {
+  ArrayType,
+  BoolLiteralType,
+  BooleanType,
+  ClassType,
+  EnumType,
+  FunctionType,
+  I16Type,
+  I32Type,
+  I64Type,
+  I8Type,
+  InterfaceType,
+  NullType,
+  NumLiteralType,
+  RecordType,
+  StringLiteralType,
+  TemplateLiteralType,
+  TupleType,
+  Type,
+  TypeAliasType,
+  TypeParameterType,
+  U16Type,
+  U32Type,
+  U64Type,
+  U8Type,
+  UnionType,
+  ownershipHandleInner,
+  soleNonNullMember,
+  unwrapAliases,
+} from 'compiler/types';
+import {WellKnown, isWellKnown} from 'compiler/well-known';
+import {Width} from 'zena-lang:smt';
+
+/** Reference bit-vector width used by the SMT translator. */
+export let REFERENCE_WIDTH: Width = 32;
+
+/** Semantic field slot with its canonical key, mutability, and semantic type. */
+export final class OpenFieldSlot {
+  key: String;
+  name: String;
+  ownerClass: ClassType;
+  isMutable: boolean;
+  type: Type;
+
+  new(this.key, this.name, this.ownerClass, this.isMutable, this.type);
+}
+
+/** Semantic module-global or static-field slot. */
+export final class OpenGlobalSlot {
+  key: String;
+  name: String;
+  type: Type;
+  canChange: boolean;
+  hasConst: boolean;
+  constValue: i64;
+
+  new(
+    this.key,
+    this.name,
+    this.type,
+    this.canChange,
+    this.hasConst = false,
+    this.constValue = 0,
+  );
+}
+
+/** Semantic array type key (replacing `WasmArray`). */
+export final class OpenArrayKey {
+  key: String;
+  elementType: Type;
+  isMutable: boolean;
+
+  new(this.key, this.elementType, this.isMutable);
+}
+
+/** Classification of a call-like Open ZIR instruction for `Translator`. */
+export sealed class OpenCallKind {
+  case DirectCall(callee: OpenFunction, args: GrowableArray<i32>)
+  case OpenMethodCall(
+    declared: OpenFunction | null,
+    args: GrowableArray<i32>,
+    isReadOnly: boolean,
+    site: SourceLocation | null,
+  )
+  case InterfaceCall(
+    declared: OpenFunction | null,
+    args: GrowableArray<i32>,
+    isReadOnly: boolean,
+    site: SourceLocation | null,
+  )
+  case UnknownCall(forgetsHeap: boolean, isSuspend: boolean)
+  case NotACall
+}
+
+/** Human-readable name for an `OpenFunction` in verification reports. */
+export function displayName(func: OpenFunction): String {
+  let owner = func.classType;
+  let member = func.memberKey;
+  if (owner != null && member != null) {
+    return `${owner.name}.${member}`;
+  }
+  let iface = func.interfaceType;
+  if (iface != null && member != null) {
+    return `${iface.name}.${member}`;
+  }
+  if (func.kind == OpenFunctionKind.Getter && func.classType == null && func.name.startsWith('get#')) {
+    return func.name.sliceBytes(4, func.name.length);
+  }
+  return func.name;
+}
+
+export function unwrapAllAliases(t: Type): Type {
+  var cur = unwrapAliases(t);
+  while (cur is TypeAliasType && !cur.resolving) {
+    cur = unwrapAliases(cur.target);
+  }
+  return cur;
+}
+
+export function semanticIntegerWidth(t: Type): i32 {
+  let u = unwrapAllAliases(t);
+  if (u is ClassType && u.isExtension && u.onType != null) {
+    return semanticIntegerWidth(u.onType as Type);
+  }
+  return match (u) {
+    case I8Type | U8Type | I16Type | U16Type | I32Type | U32Type | BooleanType: 32
+    case BoolLiteralType {}: 32
+    case I64Type | U64Type: 64
+    case EnumType as et: semanticIntegerWidth(et.backingType)
+    case NumLiteralType {raw}: if (raw.contains('.')) 0 else 32
+    case _: 0
+  };
+}
+
+export function isSemanticReferenceType(t: Type): boolean {
+  let u = unwrapAllAliases(t);
+  if (u is ClassType && u.isExtension && u.onType != null) {
+    return isSemanticReferenceType(u.onType as Type);
+  }
+  return match (u) {
+    case ClassType {}
+      | InterfaceType {}
+      | ArrayType {}
+      | RecordType {}
+      | TupleType {}
+      | FunctionType {}
+      | NullType
+      | StringLiteralType {}
+      | TemplateLiteralType {}: true
+    case EnumType as et: isSemanticReferenceType(et.backingType)
+    case TypeParameterType {constraint}:
+      constraint != null && isSemanticReferenceType(constraint)
+    case UnionType {types}: {
+      var anyRef = false;
+      for (let m in types) {
+        let mu = unwrapAllAliases(m);
+        if (mu is NullType) {
+          anyRef = true;
+          continue;
+        }
+        if (isSemanticReferenceType(mu)) {
+          anyRef = true;
+        } else {
+          return false;
+        }
+      }
+      anyRef
+    }
+    case _: false
+  };
+}
+
+export function isSemanticNonNullRef(t: Type): boolean {
+  let u = unwrapAllAliases(t);
+  if (u is ClassType && u.isExtension && u.onType != null) {
+    return isSemanticNonNullRef(u.onType as Type);
+  }
+  return match (u) {
+    case ClassType {}
+      | InterfaceType {}
+      | ArrayType {}
+      | RecordType {}
+      | TupleType {}
+      | FunctionType {}
+      | StringLiteralType {}
+      | TemplateLiteralType {}: true
+    case EnumType as et: isSemanticNonNullRef(et.backingType)
+    case TypeParameterType {constraint}:
+      constraint != null && isSemanticNonNullRef(constraint)
+    case UnionType {types}: {
+      if (types.length == 0) { return false; }
+      for (let m in types) {
+        if (!isSemanticNonNullRef(m)) {
+          return false;
+        }
+      }
+      true
+    }
+    case _: false
+  };
+}
+
+export function semanticTermWidth(t: Type): i32 {
+  if (isSemanticReferenceType(t)) {
+    return REFERENCE_WIDTH;
+  }
+  let w = semanticIntegerWidth(t);
+  if (w != 0) {
+    return w;
+  }
+  let u = unwrapAllAliases(t);
+  if (u is TypeParameterType) {
+    return REFERENCE_WIDTH;
+  }
+  return 0;
+}
+
+export function isSemanticUnsignedInteger(t: Type): boolean {
+  let u = unwrapAllAliases(t);
+  if (u is ClassType && u.isExtension && u.onType != null) {
+    return isSemanticUnsignedInteger(u.onType as Type);
+  }
+  return match (u) {
+    case U8Type | U16Type | U32Type | U64Type: true
+    case EnumType as et: isSemanticUnsignedInteger(et.backingType)
+    case _: false
+  };
+}
+
+export function substituteTypeParams(
+  t: Type,
+  subst: HashMap<TypeParameterType, Type> | null,
+): Type {
+  if (subst == null || subst.size == 0) {
+    return t;
+  }
+  let u = unwrapAllAliases(t);
+  if (u is TypeParameterType) {
+    if (let (true, mapped) = subst.get(u)) {
+      return mapped;
+    }
+  }
+  return t;
+}
+
+export function substituteOpenType(
+  ot: OpenType | null,
+  subst: HashMap<TypeParameterType, Type> | null,
+): OpenType | null {
+  if (subst == null || subst.size == 0 || ot == null) {
+    return ot;
+  }
+  if (ot is OpenSemantic) {
+    let mapped = substituteTypeParams(ot.type, subst);
+    if (mapped !== ot.type) {
+      return new OpenSemantic(mapped);
+    }
+  }
+  return ot;
+}
+
+function bindTypeParamsFromTypes(
+  paramType: Type,
+  argType: Type,
+  out: HashMap<TypeParameterType, Type>,
+): void {
+  let pt = unwrapAllAliases(paramType);
+  let at = unwrapAllAliases(argType);
+  if (pt is TypeParameterType) {
+    if (!out.has(pt)) {
+      out[pt] = at;
+    }
+    return;
+  }
+  if (pt is ClassType && at is ClassType) {
+    let pCanon = pt.canonical();
+    var cur: ClassType | null = at;
+    var depth = 0;
+    while (cur != null && depth < 16) {
+      if (cur.canonical() === pCanon) {
+        let tps = pCanon.typeParameters;
+        let tas = cur.typeArguments;
+        if (tps != null && tas != null) {
+          let n = if (tps.length < tas.length) tps.length else tas.length;
+          for (var i = 0; i < n; i += 1) {
+            if (!out.has(tps[i])) {
+              out[tps[i]] = tas[i];
+            }
+          }
+        }
+        return;
+      }
+      cur = cur.superType;
+      depth += 1;
+    }
+  } else if (pt is ArrayType && at is ArrayType) {
+    bindTypeParamsFromTypes(pt.elementType, at.elementType, out);
+  }
+}
+
+export function collectCallTypeSubst(
+  calleeBody: OpenBody,
+  callerBody: OpenBody,
+  args: GrowableArray<i32>,
+  callerSubst: HashMap<TypeParameterType, Type> | null,
+): HashMap<TypeParameterType, Type> | null {
+  let params = calleeBody.blocks[0].params;
+  if (params.length != args.length) {
+    return null;
+  }
+  var out: HashMap<TypeParameterType, Type> | null = null;
+  for (var i = 0; i < args.length; i += 1) {
+    let pOt = calleeBody.resultType(params[i]);
+    let aOt = substituteOpenType(callerBody.resultType(args[i]), callerSubst);
+    if (pOt is OpenSemantic && aOt is OpenSemantic) {
+      let tmp = out ?? new HashMap<TypeParameterType, Type>();
+      let before = tmp.size;
+      bindTypeParamsFromTypes(pOt.type, aOt.type, tmp);
+      if (tmp.size > before) {
+        out = tmp;
+      }
+    }
+  }
+  return out;
+}
+
+export function semanticStorageWidth(t: Type): i32 {
+  let u = unwrapAllAliases(t);
+  if (u is I8Type || u is U8Type) {
+    return 8;
+  }
+  if (u is I16Type || u is U16Type) {
+    return 16;
+  }
+  return semanticTermWidth(t);
+}
+
+export function openIntegerWidth(ot: OpenType | null): i32 {
+  if (ot is OpenSemantic) {
+    return semanticIntegerWidth(ot.type);
+  }
+  return 0;
+}
+
+export function isOpenReferenceType(ot: OpenType | null): boolean {
+  return match (ot) {
+    case OpenSemantic {type}: isSemanticReferenceType(type)
+    case OpenCell {} | OpenClosureEnv {} | OpenIter {}: true
+    case _: false
+  };
+}
+
+export function isOpenNonNullReference(ot: OpenType | null): boolean {
+  return match (ot) {
+    case OpenSemantic {type}: isSemanticNonNullRef(type)
+    case OpenCell {} | OpenClosureEnv {} | OpenIter {}: true
+    case _: false
+  };
+}
+
+export function openTermWidth(ot: OpenType | null): i32 {
+  if (ot is OpenSemantic) {
+    return semanticTermWidth(ot.type);
+  }
+  return if (isOpenReferenceType(ot)) REFERENCE_WIDTH else 0;
+}
+
+export function openWidthOfTerm(ot: OpenType | null): Width {
+  return openTermWidth(ot) as Width;
+}
+
+export function widthInOpen(body: OpenBody, inst: i32): i32 {
+  let op = body.op(inst);
+  if (op == IrOp.const_i32 || op == IrOp.array_len || op == IrOp.open_eq ||
+      op == IrOp.open_type_test || op == IrOp.i32_eqz || op == IrOp.i64_eqz ||
+      op == IrOp.i32_eq || op == IrOp.i32_ne ||
+      op == IrOp.i32_lt_s || op == IrOp.i32_lt_u || op == IrOp.i32_le_s || op == IrOp.i32_le_u ||
+      op == IrOp.i32_gt_s || op == IrOp.i32_gt_u || op == IrOp.i32_ge_s || op == IrOp.i32_ge_u ||
+      op == IrOp.i64_eq || op == IrOp.i64_ne ||
+      op == IrOp.i64_lt_s || op == IrOp.i64_lt_u || op == IrOp.i64_le_s || op == IrOp.i64_le_u ||
+      op == IrOp.i64_gt_s || op == IrOp.i64_gt_u || op == IrOp.i64_ge_s || op == IrOp.i64_ge_u ||
+      op == IrOp.i32_add || op == IrOp.i32_sub || op == IrOp.i32_mul ||
+      op == IrOp.i32_div_s || op == IrOp.i32_div_u || op == IrOp.i32_rem_s || op == IrOp.i32_rem_u ||
+      op == IrOp.i32_and || op == IrOp.i32_or || op == IrOp.i32_xor ||
+      op == IrOp.i32_shl || op == IrOp.i32_shr_s || op == IrOp.i32_shr_u ||
+      op == IrOp.i32_clz || op == IrOp.i32_wrap_i64) {
+    return 32;
+  }
+  if (op == IrOp.const_i64 ||
+      op == IrOp.i64_add || op == IrOp.i64_sub || op == IrOp.i64_mul ||
+      op == IrOp.i64_div_s || op == IrOp.i64_div_u || op == IrOp.i64_rem_s || op == IrOp.i64_rem_u ||
+      op == IrOp.i64_and || op == IrOp.i64_or || op == IrOp.i64_xor ||
+      op == IrOp.i64_shl || op == IrOp.i64_shr_s || op == IrOp.i64_shr_u ||
+      op == IrOp.i64_clz || op == IrOp.i64_extend_i32_s || op == IrOp.i64_extend_i32_u) {
+    return 64;
+  }
+  return openIntegerWidth(body.resultType(inst));
+}
+
+export function openRefAt(body: OpenBody, inst: i32): OpenRef | null {
+  let idx = body.b[inst];
+  if (idx < 0 || idx >= body.refTable.length) {
+    return null;
+  }
+  return body.refTable[idx];
+}
+
+export function openArrayElemKey(t: Type): String {
+  let elem = unwrapAllAliases(t);
+  return if (elem is I8Type) {
+    'i8'
+  } else if (elem is U8Type) {
+    'u8'
+  } else if (elem is I16Type) {
+    'i16'
+  } else if (elem is U16Type) {
+    'u16'
+  } else if (elem is I32Type || elem is U32Type || elem is BooleanType) {
+    'i32'
+  } else if (elem is I64Type || elem is U64Type) {
+    'i64'
+  } else if (elem is ClassType) {
+    `cls:${elem.canonical().sourcePath}::${elem.canonical().name}#${elem.canonical().symbolId}`
+  } else if (elem is InterfaceType) {
+    `ifc:${elem.sourcePath}::${elem.name}#${elem.symbolId}`
+  } else if (elem is TypeParameterType) {
+    `tp:${elem.name}`
+  } else if (isSemanticReferenceType(elem)) {
+    'ref'
+  } else {
+    'other'
+  };
+}
+
+export function openArrayKeyFromType(at: ArrayType): OpenArrayKey {
+  let elemKey = openArrayElemKey(at.elementType);
+  let mutTag = if (at.elementsMutable) 'mut' else 'imm';
+  return new OpenArrayKey(`${mutTag}:${elemKey}`, at.elementType, at.elementsMutable);
+}
+
+export function openArrayKeyOfValue(body: OpenBody, value: i32): OpenArrayKey | null {
+  let at = openArrayTypeOf(body, value);
+  return if (at != null) openArrayKeyFromType(at) else null;
+}
+
+export function openFieldSlotOf(ct: ClassType, rawKey: String): OpenFieldSlot | null {
+  let info = lookupFieldInfo(ct, rawKey);
+  if (info == null) {
+    return null;
+  }
+  let owner = (declaringClassOfField(ct, rawKey) ?? ct).canonical();
+  let canonName = canonicalFieldNameOf(ct, rawKey);
+  let fk = new OpenFieldKey(owner, canonName, info.isMutable);
+  return new OpenFieldSlot(fk.key, canonName, owner, info.isMutable, info.type);
+}
+
+export function openFieldSlotFromKey(fk: OpenFieldKey): OpenFieldSlot | null {
+  let info = lookupFieldInfo(fk.ownerClass, fk.fieldName);
+  if (info == null) {
+    return null;
+  }
+  return new OpenFieldSlot(fk.key, fk.fieldName, fk.ownerClass.canonical(), fk.isMutable, info.type);
+}
+
+/** Whether `(ct, key)` is guaranteed to be a direct field access (never an accessor). */
+export function isDirectOpenField(
+  openProg: OpenProgram,
+  openWorld: boolean,
+  ct: ClassType,
+  key: String,
+  isWrite: boolean,
+): boolean {
+  let canon = ct.canonical();
+  let info = lookupFieldInfo(canon, key);
+  if (info == null) {
+    return false;
+  }
+  let isPrivate = isPrivateMemberName(key);
+  let canOverride = !isPrivate && !info.isFinal;
+  if (canOverride && openProg.hierarchy.canHaveExternalSubclasses(canon, openWorld)) {
+    return false;
+  }
+  if (openProg.resolveClassAccessor(canon, key, false, isWrite) != null) {
+    return false;
+  }
+  if (canOverride) {
+    for (let sub in openProg.hierarchy.allSubclasses(canon)) {
+      if (openProg.resolveClassAccessor(sub, key, false, isWrite) != null) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+export function openFieldReadAt(
+  openProg: OpenProgram,
+  openWorld: boolean,
+  body: OpenBody,
+  inst: i32,
+): inline (OpenFieldSlot | null, i32, ClassType | null) {
+  let op = body.op(inst);
+  if (op == IrOp.open_member_get) {
+    let ref = openRefAt(body, inst);
+    if (ref is OpenRefMember && ref.classType != null) {
+      let ct = ref.classType as ClassType;
+      if (isDirectOpenField(openProg, openWorld, ct, ref.key, false)) {
+        let slot = openFieldSlotOf(ct, ref.key);
+        if (slot != null) {
+          return (slot, body.a[inst], ct.canonical());
+        }
+      }
+    }
+    return (null, -1, null);
+  }
+  if (op == IrOp.call) {
+    let ref = openRefAt(body, inst);
+    if (ref is OpenRefSuperMember && !ref.isWrite) {
+      let start = body.a[inst];
+      if (body.extra[start] >= 1 && isDirectOpenField(openProg, openWorld, ref.superClass, ref.key, false)) {
+        let slot = openFieldSlotOf(ref.superClass, ref.key);
+        if (slot != null) {
+          return (slot, body.extra[start + 1], ref.superClass.canonical());
+        }
+      }
+    }
+  }
+  return (null, -1, null);
+}
+
+export function openFieldWriteAt(
+  openProg: OpenProgram,
+  openWorld: boolean,
+  body: OpenBody,
+  inst: i32,
+): inline (OpenFieldSlot | null, i32, i32, boolean) {
+  let op = body.op(inst);
+  if (op == IrOp.open_member_set) {
+    let ref = openRefAt(body, inst);
+    if (ref is OpenRefMember && ref.classType != null) {
+      let ct = ref.classType as ClassType;
+      if (isDirectOpenField(openProg, openWorld, ct, ref.key, true)) {
+        let slot = openFieldSlotOf(ct, ref.key);
+        if (slot != null) {
+          let start = body.a[inst];
+          return (slot, body.extra[start], body.extra[start + 1], false);
+        }
+      }
+      return (null, -1, -1, false);
+    }
+    return (null, -1, -1, true);
+  }
+  if (op == IrOp.call) {
+    let ref = openRefAt(body, inst);
+    if (ref is OpenRefSuperMember && ref.isWrite) {
+      let start = body.a[inst];
+      if (body.extra[start] >= 2 && isDirectOpenField(openProg, openWorld, ref.superClass, ref.key, true)) {
+        let slot = openFieldSlotOf(ref.superClass, ref.key);
+        if (slot != null) {
+          return (slot, body.extra[start + 1], body.extra[start + 2], false);
+        }
+      }
+    }
+  }
+  return (null, -1, -1, false);
+}
+
+export function openGlobalSlotAt(
+  openProg: OpenProgram,
+  body: OpenBody,
+  inst: i32,
+): OpenGlobalSlot | null {
+  let op = body.op(inst);
+  if (op != IrOp.global_get && op != IrOp.global_set) {
+    return null;
+  }
+  let isSet = op == IrOp.global_set;
+  let ref = openRefAt(body, inst);
+  if (ref is OpenRefGlobal) {
+    if (openProg.resolveModuleAccessor(ref.unitPath, ref.symbolId, isSet) != null) {
+      return null;
+    }
+    return resolveModuleGlobalSlot(openProg, ref.unitPath, ref.symbolId, ref.name);
+  }
+  if (ref is OpenRefStaticField) {
+    if (openProg.resolveClassAccessor(ref.classType, ref.fieldName, true, isSet) != null) {
+      return null;
+    }
+    return resolveStaticFieldSlot(openProg, ref.classType, ref.fieldName);
+  }
+  return null;
+}
+
+export function openGlobalSlotFromKey(
+  openProg: OpenProgram,
+  gk: OpenGlobalKey,
+): OpenGlobalSlot | null {
+  if (gk.isStaticField && gk.ownerClass != null) {
+    return resolveStaticFieldSlot(openProg, gk.ownerClass as ClassType, gk.name);
+  }
+  return resolveModuleGlobalSlot(openProg, gk.unitPath, gk.symbolId, gk.name);
+}
+
+function resolveModuleGlobalSlot(
+  openProg: OpenProgram,
+  unitPath: String,
+  symbolId: SymbolId,
+  name: String,
+): OpenGlobalSlot | null {
+  let unit = openProg.program.unitFor(unitPath);
+  if (unit == null) {
+    return null;
+  }
+  if (let (true, decl) = unit.model.globalDeclarations.get(symbolId)) {
+    if (decl is VariableDeclaration) {
+      let t = unit.model.getNodeType(decl.init as Node);
+      if (t == null) {
+        return null;
+      }
+      let key = openModuleGlobalKey(unitPath, symbolId);
+      if (decl.kind != 'let') {
+        return new OpenGlobalSlot(key, name, t, true);
+      }
+      if (let (true, cv) = openConstantOf(decl.init, t)) {
+        return new OpenGlobalSlot(key, name, t, false, true, cv);
+      }
+      let canChange = !isOpenConstGlobalInit(decl.init, t);
+      return new OpenGlobalSlot(key, name, t, canChange);
+    }
+  }
+  return null;
+}
+
+function resolveStaticFieldSlot(
+  openProg: OpenProgram,
+  ct: ClassType,
+  fieldName: String,
+): OpenGlobalSlot | null {
+  let canon = ct.canonical();
+  let found = openProg.hierarchy.lookupMember(canon, fieldName, true);
+  if (found != null && found.node is FieldDefinition) {
+    let fd = found.node as FieldDefinition;
+    let info = found.ownerClass.staticMembers.get(fieldName) ?? null;
+    let t = info?.type ?? if (fd.value != null) {
+      found.unit.model.getNodeType(fd.value as Node)
+    } else {
+      null
+    };
+    if (t == null) {
+      return null;
+    }
+    let key = openStaticFieldKey(found.ownerClass, fieldName);
+    let mutable = fd.mutability != null;
+    if (!mutable && fd.value != null) {
+      if (let (true, cv) = openConstantOf(fd.value, t)) {
+        return new OpenGlobalSlot(key, `${found.ownerClass.name}.${fieldName}`, t, false, true, cv);
+      }
+      let canChange = !isOpenConstGlobalInit(fd.value, t);
+      return new OpenGlobalSlot(key, `${found.ownerClass.name}.${fieldName}`, t, canChange);
+    }
+    return new OpenGlobalSlot(key, `${found.ownerClass.name}.${fieldName}`, t, true);
+  }
+  return null;
+}
+
+export function openArrayLenAt(body: OpenBody, inst: i32): i32 {
+  let op = body.op(inst);
+  if (op == IrOp.array_len) {
+    return body.a[inst];
+  }
+  if (op == IrOp.call) {
+    let ref = openRefAt(body, inst);
+    if (ref is OpenRefArrayMethod && ref.key == 'length') {
+      let start = body.a[inst];
+      if (body.extra[start] >= 1) {
+        return body.extra[start + 1];
+      }
+    } else if (ref is OpenRefIntrinsic && (ref.name == '__array_len' || ref.name == '__byte_array_length' || ref.name == 'array.len')) {
+      let start = body.a[inst];
+      if (body.extra[start] >= 1) {
+        return body.extra[start + 1];
+      }
+    } else if (ref is OpenRefArrayPatOp && ref.kind == 0) {
+      let start = body.a[inst];
+      if (body.extra[start] >= 1) {
+        return body.extra[start + 1];
+      }
+    }
+  } else if (op == IrOp.open_member_get) {
+    let ref = openRefAt(body, inst);
+    if (ref is OpenRefMember && ref.key == 'length' && openArrayTypeOf(body, body.a[inst]) != null) {
+      return body.a[inst];
+    }
+  }
+  return -1;
+}
+
+export function openArrayAccessAt(body: OpenBody, inst: i32): inline (i32, i32, i32, boolean) {
+  let op = body.op(inst);
+  if (op == IrOp.array_set) {
+    let s = body.a[inst];
+    return (body.extra[s], body.extra[s + 1], body.extra[s + 2], true);
+  }
+  if (op == IrOp.array_get || op == IrOp.array_get_u || op == IrOp.array_get_s) {
+    return (body.a[inst], body.b[inst], -1, false);
+  }
+  if (op == IrOp.call) {
+    let ref = openRefAt(body, inst);
+    let s = body.a[inst];
+    let argc = body.extra[s];
+    if (ref is OpenRefIntrinsic) {
+      let name = ref.name;
+      if ((name == '__array_get' || name == '__byte_array_get' || name.startsWith('array.get')) && argc >= 2) {
+        return (body.extra[s + 1], body.extra[s + 2], -1, false);
+      }
+      if ((name == '__array_set' || name == '__byte_array_set' || name == 'array.set') && argc >= 3) {
+        return (body.extra[s + 1], body.extra[s + 2], body.extra[s + 3], true);
+      }
+    } else if (ref is OpenRefArrayMethod) {
+      if ((ref.key == '[]' || ref.key == 'get') && argc >= 2) {
+        return (body.extra[s + 1], body.extra[s + 2], -1, false);
+      }
+      if ((ref.key == '[]=' || ref.key == 'set') && argc >= 3) {
+        return (body.extra[s + 1], body.extra[s + 2], body.extra[s + 3], true);
+      }
+    }
+  }
+  return (-1, -1, -1, false);
+}
+
+/**
+ * Classifies array allocation instructions:
+ * - `kind == 0`: not an array allocation
+ * - `kind == 1`: fill (`arg0 = length`, `arg1 = initVal` or -1)
+ * - `kind == 2`: fixed literal (`arg0 = extra start` of `[count, elem...]`)
+ * - `kind == 3`: data (`arg0 = length`)
+ */
+export function openArrayAllocAt(body: OpenBody, inst: i32): inline (i32, i32, i32, OpenArrayKey | null) {
+  let op = body.op(inst);
+  if (op == IrOp.array_new) {
+    let s = body.a[inst];
+    return (1, body.extra[s], body.extra[s + 1], openArrayKeyOfValue(body, inst));
+  }
+  if (op == IrOp.array_new_fixed) {
+    return (2, body.a[inst], -1, openArrayKeyOfValue(body, inst));
+  }
+  if (op == IrOp.array_new_data) {
+    let s = body.a[inst];
+    return (3, body.extra[s + 1], -1, openArrayKeyOfValue(body, inst));
+  }
+  if (op == IrOp.call) {
+    let ref = openRefAt(body, inst);
+    let s = body.a[inst];
+    let argc = body.extra[s];
+    if (ref is OpenRefIntrinsic) {
+      if (ref.name == '__array_new' && argc >= 2) {
+        return (1, body.extra[s + 1], body.extra[s + 2], openArrayKeyOfValue(body, inst));
+      }
+      if ((ref.name == '__array_new_empty' || ref.name == '__byte_array_new') && argc >= 1) {
+        return (1, body.extra[s + 1], -1, openArrayKeyOfValue(body, inst));
+      }
+    } else if (ref is OpenRefNew && isBuiltinArrayClass(ref.classType) &&
+        (ref.ctorName == '' || ref.ctorName == '<constructor>') && argc >= 1) {
+      let initVal = if (argc >= 2) body.extra[s + 2] else -1;
+      return (1, body.extra[s + 1], initVal, openArrayKeyOfValue(body, inst));
+    }
+  }
+  return (0, -1, -1, null);
+}
+
+export function isBuiltinArrayClass(ct: ClassType): boolean {
+  let canon = ct.canonical();
+  return isWellKnown(WellKnown.FixedArrayClass, canon.name, canon.sourcePath) ||
+    isWellKnown(WellKnown.ImmutableArrayClass, canon.name, canon.sourcePath) ||
+    (canon.name == 'ByteArray' && canon.sourcePath.startsWith('zena:'));
+}
+
+export function openArrayCopyDestAt(body: OpenBody, inst: i32): i32 {
+  let op = body.op(inst);
+  if (op == IrOp.array_copy) {
+    return body.extra[body.a[inst]];
+  }
+  if (op == IrOp.call) {
+    let ref = openRefAt(body, inst);
+    let s = body.a[inst];
+    let argc = body.extra[s];
+    if (ref is OpenRefIntrinsic && (ref.name == '__byte_array_copy' || ref.name == 'array.copy' ||
+        ref.name == 'array.fill' || ref.name.startsWith('array.init'))) {
+      return if (argc >= 1) body.extra[s + 1] else -2;
+    }
+  }
+  return -1;
+}
+
+export function isPureOpenSymbolicCall(ref: OpenRef): boolean {
+  return match (ref) {
+    case OpenRefIfacePack {}
+      | OpenRefIfaceRepack {}
+      | OpenRefIfaceUnwrap {}
+      | OpenRefTupleNew {}
+      | OpenRefTupleSpread {}
+      | OpenRefTupleRest {}
+      | OpenRefTupleGet {}
+      | OpenRefRecordNew {}
+      | OpenRefRecordSpread {}
+      | OpenRefRecordField {}
+      | OpenRefRecordUnionField {}
+      | OpenRefInlineTupleNew {}
+      | OpenRefInlineRecordNew {}
+      | OpenRefInlineGet {}
+      | OpenRefInlinePresent {}
+      | OpenRefInlineConvert {}
+      | OpenRefInlineBox {}
+      | OpenRefInlineUnbox {}
+      | OpenRefInlineEq {}
+      | OpenRefInlineIs {}
+      | OpenRefBigIntLit {}
+      | OpenRefTaggedTemplateTsa {}
+      | OpenRefUiTemplateGlobal {}
+      | OpenRefFuncValue {}
+      | OpenRefStaticFuncValue {}
+      | OpenRefClosureNew {}
+      | OpenRefClosureCtxGet {}
+      | OpenRefCellNew {}
+      | OpenRefCellEmpty {}
+      | OpenRefCellGet {}
+      | OpenRefCellSet {}
+      | OpenRefRecordAdapt {}
+      | OpenRefRecordUnionAdapt {}
+      | OpenRefTupleAdapt {}
+      | OpenRefBoolTupleAdapt {}
+      | OpenRefFuncAdapt {}
+      | OpenRefBoxAdapt {}
+      | OpenRefTemplateCheck {}
+      | OpenRefHostTemplateCheck {}
+      | OpenRefDecoratorContext {}
+      | OpenRefExactClassTest {}
+      | OpenRefUnwrapUnionPair {}
+      | OpenRefGenericNumLit {}
+      | OpenRefGenericBinOp {}
+      | OpenRefGenericUnaryOp {}
+      | OpenRefGenericIs {}
+      | OpenRefGenericAs {}
+      | OpenRefGenericEq {}
+      | OpenRefTemplateLit {}
+      | OpenRefPendingIsSome {}
+      | OpenRefPendingUnwrap {}
+      | OpenRefPatternDrop {}
+      | OpenRefCtorInitRet {}: true
+    case OpenRefIntrinsic {name}:
+      name != '__array_get' && name != '__byte_array_get' && !name.startsWith('array.get') &&
+      name != '__array_set' && name != '__byte_array_set' && name != 'array.set' &&
+      name != 'array.fill' && !name.startsWith('array.init') &&
+      name != '__byte_array_copy' && name != 'array.copy' &&
+      name != 'memory.size' && !name.contains('.load') &&
+      !name.startsWith('memory.') && !name.contains('.store') &&
+      name != 'eq' && name != 'hash' &&
+      name != 'release_owned' && name != 'share_reference' && name != 'cancel.raise' &&
+      name != 'message.encode' && name != 'message.decode' && name != 'to_string'
+    case OpenRefArrayPatOp {kind}: kind == 0
+    case _: false
+  };
+}
+
+function callArgList(body: OpenBody, inst: i32) {
+  let start = body.a[inst];
+  let argc = body.extra[start];
+  let out = new GrowableArray<i32>(argc);
+  for (var i = 0; i < argc; i += 1) {
+    out.push(body.extra[start + 1 + i]);
+  }
+  return out;
+}
+
+function siteOfInst(body: OpenBody, inst: i32): SourceLocation | null {
+  let sources = body.sources;
+  if (sources != null && inst >= 0 && inst < sources.nodes.length) {
+    return sources.nodes[inst]?.loc ?? null;
+  }
+  return null;
+}
+
+function findStdlibClass(openProg: OpenProgram, name: String): ClassType | null {
+  for (let {value as entry} in openProg.hierarchy.classes) {
+    let ct = entry.classType;
+    if (ct.name == name && ct.sourcePath.startsWith('zena:')) {
+      return ct;
+    }
+  }
+  return null;
+}
+
+/**
+ * Uniformly classifies any call-like instruction in `body` (direct calls,
+ * virtual/open method calls, accessor getter/setter calls, interface calls,
+ * and indirect/unknown calls).
+ */
+export function resolveOpenCall(
+  openProg: OpenProgram,
+  openWorld: boolean,
+  body: OpenBody,
+  inst: i32,
+): OpenCallKind {
+  let op = body.op(inst);
+  if (op == IrOp.call_ref) {
+    return new UnknownCall(true, false);
+  }
+  if (op == IrOp.call) {
+    let ref = openRefAt(body, inst);
+    if (ref == null) {
+      return new UnknownCall(true, false);
+    }
+    if (ref is OpenRefAwait) {
+      return new UnknownCall(true, true);
+    }
+    if (ref is OpenRefCtorAlloc || isPureOpenSymbolicCall(ref)) {
+      return new NotACall();
+    }
+    if (ref is OpenRefArrayMethod) {
+      if (ref.key == 'length' || ref.key == '[]' || ref.key == 'get' ||
+          ref.key == '[]=' || ref.key == 'set') {
+        return new NotACall();
+      }
+      let arrayCt = findStdlibClass(openProg, if (ref.elemsMutable) 'FixedArray' else 'ImmutableArray');
+      if (arrayCt != null) {
+        let m = openProg.resolveClassMethod(arrayCt, ref.key, false, ref.slotName) ??
+          openProg.resolveClassAccessor(arrayCt, ref.key, false, false);
+        if (m != null) {
+          return new DirectCall(m, callArgList(body, inst));
+        }
+      }
+      if (ref.key == 'isEmpty' || ref.key == 'slice' || ref.key == 'indexOf' || ref.key == 'contains') {
+        return new UnknownCall(false, false);
+      }
+      return new UnknownCall(true, false);
+    }
+    if (ref is OpenRefIntrinsic) {
+      let name = ref.name;
+      if (name == '__array_len' || name == '__byte_array_length' || name == 'array.len' ||
+          name == '__array_get' || name == '__byte_array_get' || name.startsWith('array.get') ||
+          name == '__array_set' || name == '__byte_array_set' || name == 'array.set' ||
+          name == '__array_new' || name == '__array_new_empty' || name == '__byte_array_new' ||
+          name == '__byte_array_copy' || name == 'array.copy' ||
+          name == 'array.fill' || name.startsWith('array.init')) {
+        return new NotACall();
+      }
+      let writes = name != 'memory.size' && !name.contains('.load') && name != 'eq' && name != 'hash';
+      return new UnknownCall(writes, false);
+    }
+    if (ref is OpenRefFunc) {
+      let target = openProg.resolveFuncRef(ref);
+      return if (target != null) {
+        new DirectCall(target, callArgList(body, inst))
+      } else {
+        new UnknownCall(true, false)
+      };
+    }
+    if (ref is OpenRefStaticMethod) {
+      let target = openProg.resolveStaticMethodRef(ref);
+      if (target != null) {
+        return new DirectCall(target, callArgList(body, inst));
+      }
+      return new UnknownCall(!isBuiltinImmutableClass(ref.classType), false);
+    }
+    if (ref is OpenRefSuperMethod) {
+      let target = openProg.resolveSuperMethodRef(ref);
+      return if (target != null) {
+        new DirectCall(target, callArgList(body, inst))
+      } else {
+        new UnknownCall(true, false)
+      };
+    }
+    if (ref is OpenRefNew) {
+      if (isBuiltinArrayClass(ref.classType) && (ref.ctorName == '' || ref.ctorName == '<constructor>')) {
+        return new NotACall();
+      }
+      let target = openProg.resolveNewRef(ref);
+      return if (target != null) {
+        new DirectCall(target, callArgList(body, inst))
+      } else {
+        new UnknownCall(true, false)
+      };
+    }
+    if (ref is OpenRefInterfaceNew) {
+      let target = openProg.resolveInterfaceNewRef(ref);
+      return if (target != null) {
+        new DirectCall(target, callArgList(body, inst))
+      } else {
+        new UnknownCall(true, false)
+      };
+    }
+    if (ref is OpenRefSuperMember) {
+      let acc = openProg.resolveClassAccessor(ref.superClass, ref.key, false, ref.isWrite);
+      if (acc != null) {
+        return new DirectCall(acc, callArgList(body, inst));
+      }
+      return new NotACall();
+    }
+    if (ref is OpenRefInterfaceMethod) {
+      let isRo = openProg.hierarchy.interfaceMemberPromisesReadOnly(
+        ref.interfaceType, ref.key, ref.chosenOverload,
+      );
+      let args = callArgList(body, inst);
+      let declared = resolveInterfaceClauseOnly(openProg, ref.interfaceType, ref.key, ref.chosenOverload);
+      return new InterfaceCall(declared, args, isRo, siteOfInst(body, inst));
+    }
+    if (ref is OpenRefClosureCall || ref is OpenRefUnionCall || ref is OpenRefDrop) {
+      return new UnknownCall(true, false);
+    }
+    return new UnknownCall(true, false);
+  }
+  if (op == IrOp.open_method_call) {
+    let ref = openRefAt(body, inst);
+    if (!(ref is OpenRefMethod)) {
+      return new UnknownCall(true, false);
+    }
+    let ct = ref.classType ?? findStdlibClass(openProg, 'String');
+    if (ct == null) {
+      return new UnknownCall(false, false);
+    }
+    let args = callArgList(body, inst);
+    let isPrivate = isPrivateMemberName(ref.key);
+    let isOpen = !isPrivate && openProg.hierarchy.canHaveExternalSubclasses(ct, openWorld);
+    if (!isOpen) {
+      let targets = if (isPrivate) {
+        let m = openProg.resolveClassMethod(ct, ref.key, false, ref.slotName);
+        if (m != null) growable<OpenFunction>([m]) else new GrowableArray<OpenFunction>()
+      } else {
+        openProg.resolveMethodOverrides(ct, ref.key, ref.slotName)
+      };
+      if (targets.length == 1 && targets[0].kind == OpenFunctionKind.Method) {
+        return new DirectCall(targets[0], args);
+      }
+      if (targets.length == 0 && isBuiltinImmutableClass(ct)) {
+        return new UnknownCall(false, false);
+      }
+    }
+    let declared = openProg.resolveClassMethod(ct, ref.key, false, ref.slotName);
+    let isRo = ref.key == '==' || ref.key == 'hashCode' || isBuiltinImmutableClass(ct) ||
+      openProg.hierarchy.memberPromisesReadOnly(ct, ref.key, false, ref.slotName);
+    return new OpenMethodCall(declared, args, isRo, ref.access?.loc ?? siteOfInst(body, inst));
+  }
+  if (op == IrOp.open_member_get || op == IrOp.open_member_set) {
+    let isWrite = op == IrOp.open_member_set;
+    let ref = openRefAt(body, inst);
+    if (!(ref is OpenRefMember)) {
+      return new UnknownCall(isWrite, false);
+    }
+    let ct = ref.classType ?? findStdlibClass(openProg, 'String');
+    if (ct == null) {
+      return new UnknownCall(false, false);
+    }
+    if (isDirectOpenField(openProg, openWorld, ct, ref.key, isWrite)) {
+      return new NotACall();
+    }
+    if (!isWrite && openArrayTypeOf(body, body.a[inst]) != null && ref.key == 'length') {
+      return new NotACall();
+    }
+    let args = new GrowableArray<i32>();
+    if (isWrite) {
+      let s = body.a[inst];
+      args.push(body.extra[s]);
+      args.push(body.extra[s + 1]);
+    } else {
+      args.push(body.a[inst]);
+    }
+    let isPrivate = isPrivateMemberName(ref.key);
+    let isOpen = !isPrivate && openProg.hierarchy.canHaveExternalSubclasses(ct, openWorld);
+    if (!isOpen) {
+      let sole = openProg.resolveClassAccessor(ct, ref.key, false, isWrite);
+      var single = sole != null;
+      if (single && !isPrivate) {
+        for (let sub in openProg.hierarchy.allSubclasses(ct)) {
+          let subAcc = openProg.resolveClassAccessor(sub, ref.key, false, isWrite);
+          if (subAcc == null || subAcc.key != (sole as OpenFunction).key) {
+            single = false;
+            break;
+          }
+        }
+      }
+      if (single && sole != null) {
+        return new DirectCall(sole, args);
+      }
+      if (isBuiltinImmutableClass(ct)) {
+        return new UnknownCall(false, false);
+      }
+    }
+    let declared = openProg.resolveClassAccessor(ct, ref.key, false, isWrite);
+    let isRo = !isWrite;
+    return new OpenMethodCall(declared, args, isRo, siteOfInst(body, inst));
+  }
+  if (op == IrOp.global_get || op == IrOp.global_set) {
+    let isSet = op == IrOp.global_set;
+    let ref = openRefAt(body, inst);
+    let acc: OpenFunction | null = if (ref is OpenRefGlobal) {
+      openProg.resolveModuleAccessor(ref.unitPath, ref.symbolId, isSet)
+    } else if (ref is OpenRefStaticField) {
+      openProg.resolveClassAccessor(ref.classType, ref.fieldName, true, isSet)
+    } else {
+      null
+    };
+    if (acc != null) {
+      let args = new GrowableArray<i32>();
+      if (isSet) {
+        args.push(body.a[inst]);
+      }
+      return new DirectCall(acc, args);
+    }
+  }
+  return new NotACall();
+}
+
+function resolveInterfaceClauseOnly(
+  openProg: OpenProgram,
+  it: InterfaceType,
+  key: String,
+  chosenOverload: FunctionType | null = null,
+): OpenFunction | null {
+  let decl = openProg.hierarchy.lookupInterfaceMember(it, key, chosenOverload);
+  if (decl == null) {
+    return null;
+  }
+  let member = decl.node;
+  if (member is MethodSignature && member.contracts != null && member.contracts.length > 0) {
+    let co = openProg.registerClauseOnly(decl.unit, member as Node, null, decl.ownerInterface, key);
+    if (openProg.lazyLoad) {
+      openProg.ensureLowered(co);
+    }
+    return co;
+  }
+  return null;
+}
+
+/**
+ * Whether `callee` returns what its body's `ret` hands back at once (not an
+ * `async` function returning a `Future` or a generator returning an iterator).
+ */
+export function openReturnsAtOnce(func: OpenFunction): boolean {
+  let node = func.node;
+  if (node is MethodDefinition) {
+    return !node.isAsync && !node.isGenerator;
+  }
+  if (node is FunctionExpression) {
+    return !node.isAsync && !node.isGenerator;
+  }
+  return true;
+}

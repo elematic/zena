@@ -11,19 +11,19 @@ use the language as it is now.
 
 ## Layout
 
-- `src/translate.zena`: `translate`, a body as formulas. A formula per
-  block for "execution reaches here", a term per integer value, and the
-  list of clause checks found.
-- `src/verify.zena`: `Verifier`, the `LoweredBodySink` that translates
-  each body it is handed and asks the solver about each check, and
-  `ClauseResult`, what it found.
-- `src/writes.zena`: `WriteBounds`, which fields and module variables
-  a call of each function may write, what it may read, and why.
-- `src/constructors.zena`: `Constructors`, the functions that make
-  each class's objects, for the classes whose constructors may be read
-  for what every object of the class has.
-- `src/effects.zena`: `effectsOf`, a function's bound as the four
-  facts of the checker's purity analysis, and `describeCause`.
+- `src/translate.zena`: `translate`, an `OpenBody` as formulas. A formula per
+  block for "execution reaches here", a term per integer or reference value,
+  and the list of clause checks found.
+- `src/open-ir-helpers.zena`: pre-reachability Open ZIR helpers (semantic
+  type width classification, canonical field/global/array keys, and uniform
+  Open ZIR instruction and call resolution), strictly free of `wasm.zena`
+  and `wasm-module.zena` imports.
+- `src/verify.zena`: `Verifier`, which runs directly over an `OpenProgram`
+  (`verifyProgram`), runs `OpenValueAnalysis` pre-filtering, translates each
+  `OpenBody`, asks the solver about each check, and produces `ClauseResult`s.
+- `src/constructors.zena`: `Constructors`, the Open ZIR constructor functions
+  that make each class's objects (for facts every object of a class has) and
+  lazily lowered per-class invariant bodies (`lowerInvariantClauseToOpenIr`).
 - `src/coverage.zena`: `clausesWithoutBody`, the clauses that are in the
   source of the files verified and in no body the verifier was handed.
 - `src/boundary.zena`: `Boundary`, which functions code outside the
@@ -36,25 +36,31 @@ use the language as it is now.
   `computeReport`, `emptyReport`, `formatReportText`, `formatReportJson`)
   reporting SPARK Silver safety obligations, prover breakdown, analysis
   reach, and informational public API specification coverage.
-- `src/main.zena`: the main library, which re-exports the others.
+- `src/main.zena`: the main library, which re-exports the others (including
+  `OpenWriteBounds`, `openEffectsOf`, and `describeOpenCause` from the
+  compiler's `codegen/ir/open-writes` and `codegen/ir/open-effects`).
 - `test-files/`: Zena programs the tests verify.
 - `packages/cli/zena/verify.zena`, outside this package: the
-  `zena check --verify` command, which runs a `Verifier` over the files it is
-  given and prints the results.
-- `dev/dump.zena`: prints the ZIR the verifier receives for a file,
-  with the variable names of its values and the file the compiler
-  records each function in. Start here when the translation
+  `zena check --verify` command and `zena build --verify` pre-reachability
+  verifier hook, which run a `Verifier` directly over an `OpenProgram` and
+  print the results.
+- `dev/dump.zena`: prints the Open ZIR (`printOpenBody`) the verifier
+  receives for a file, with the variable names of its values and the file
+  the compiler records each function in. Start here when the translation
   of a function looks wrong.
 - `dev/effects.zena`: prints what each function of the files it is
-  given does to the program's state, beside the checker's answer.
+  given does to the program's state (`OpenWriteBounds` / `openEffectsOf`).
 
 ## How a body becomes formulas
 
-The compiler's `compileForVerification`
-(`packages/compiler/src/lib/codegen/verification.zena`, ir.md §4.2)
-hands over each function's ZIR before any pass has run, with
-`IrBody.sources`: the source node each instruction came from, and the
-variables each value belongs to.
+`OpenProgram` (`packages/compiler/src/lib/codegen/ir/open-program.zena`)
+collects declarations (`collectOpenProgramUnits` for `check --verify`,
+`collectReachableOpenProgram` for `build --verify`) and lowers each function
+once to pre-reachability Open ZIR (`OpenBody` with `OpenSources`: the source
+node each instruction came from and the variables each value belongs to).
+Read/write bounds come from `OpenWriteBounds` (`open-writes.zena`), effect
+summaries from `openEffectsOf` (`open-effects.zena`), and abstract-interpretation
+pre-filtering from `OpenValueAnalysis` (`open-value-analysis.zena`).
 
 - **Blocks are walked from the entry**, each after every block with an
   edge to it. A block's formula is the "or" of its incoming edges'
@@ -1502,10 +1508,9 @@ whose bound names it. `test-files/globals.zena` has a clause for each.
 
 ## What a call may write
 
-`src/writes.zena` gives each function of the compile a `WriteBound`,
-from the bodies `Verifier` kept. It is computed once, when the results
-are first asked for, since a bound takes in the bounds of the functions
-its function calls and every body has to be at hand.
+`compiler/codegen/ir/open-writes` (`OpenWriteBounds`) gives each function of
+the `OpenProgram` an `OpenWriteBound`. It is computed once when `Verifier.verifyProgram`
+runs, since a bound takes in the bounds of the functions its function calls.
 
 - **A body's own writes are its `struct_set`s and its `global_set`s.**
   An allocation is no write to an object that was there. A module
@@ -1556,9 +1561,8 @@ its function calls and every body has to be at hand.
 ## What a function does to the state
 
 A bound holds more than the verifier's formulas use, for
-`src/effects.zena`, which reads a bound as the four facts the
-checker's purity analysis keeps (docs/design/unit-analysis.md,
-"Effects on ZIR beside the checker's"). One of them is used in
+`compiler/codegen/ir/open-effects` (`openEffectsOf`), which reads a bound as
+the four facts the checker's purity analysis keeps. One of them is used in
 proofs: `readsReturning`, for calls with the same result.
 
 - **A set also holds the elements of arrays and linear memory**
