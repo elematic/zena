@@ -6,6 +6,7 @@ import {
   FlowUnreachable
 } from '../analysis/flow.zena';
 import { OpenBody } from '../codegen/ir/open-ir.zena';
+import { OpenCfg } from '../codegen/ir/open-cfg.zena';
 import {
   OpenMoveErrorKind, checkOpenBorrowSuspension, checkOpenMoveFlow,
 } from '../codegen/ir/open-flow.zena';
@@ -2952,8 +2953,8 @@ export final class CheckerContext {
    * Run Open ZIR borrow-across-suspension flow analysis on `openBody` and
    * emit diagnostics, skipping expressions already flagged as use-after-move.
    */
-  reportOpenBorrowSuspension(openBody: OpenBody): void {
-    let violations = checkOpenBorrowSuspension(openBody, this.#moveErrorNodes);
+  reportOpenBorrowSuspension(openBody: OpenBody, cfg: OpenCfg | null = null): void {
+    let violations = checkOpenBorrowSuspension(openBody, this.#moveErrorNodes, cfg);
     for (let v in violations) {
       if (this.#borrowSuspendErrorNodes.has(v.exprNodeId)) { continue; }
       this.#borrowSuspendErrorNodes.add(v.exprNodeId);
@@ -2971,8 +2972,8 @@ export final class CheckerContext {
    * Run Open ZIR use-after-move and loop-back-edge move analysis on `openBody`
    * and emit diagnostics.
    */
-  reportOpenMoveFlow(openBody: OpenBody): void {
-    let violations = checkOpenMoveFlow(openBody);
+  reportOpenMoveFlow(openBody: OpenBody, cfg: OpenCfg | null = null): void {
+    let violations = checkOpenMoveFlow(openBody, cfg);
     for (let v in violations) {
       if (v.kind == OpenMoveErrorKind.UseAfterMove) {
         if (this.#moveErrorNodes.has(v.exprNodeId)) { continue; }

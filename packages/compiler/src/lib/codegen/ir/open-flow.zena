@@ -17,6 +17,7 @@ import {
   Type, holdsOwner, isOwnershipWrapper, isScopedType,
 } from '../../types.zena';
 import { IrOp } from './opcodes.zena';
+import { OpenCfg } from './open-cfg.zena';
 import {
   OpenBody, OpenBorrowEvent, OpenInlineSlots, OpenMoveEvent, OpenMoveKind,
   OpenRefAwait, OpenRefDrop, OpenRefPatternDrop, OpenSemantic, OpenType,
@@ -117,7 +118,10 @@ function isRestrictedSuspendType(t: Type) {
  * Runs CFG, loop-header, liveness, and suspend/drop flow analysis directly on
  * a pre-reachability `OpenBody`.
  */
-export function analyzeOpenFlow(body: OpenBody): OpenFlowReport {
+export function analyzeOpenFlow(
+  body: OpenBody,
+  prebuiltCfg: OpenCfg | null = null,
+): OpenFlowReport {
   let numBlocks = body.blocks.length;
   if (numBlocks == 0) {
     return new OpenFlowReport(
@@ -126,72 +130,14 @@ export function analyzeOpenFlow(body: OpenBody): OpenFlowReport {
     );
   }
 
-  // Compute successors per block.
-  let succs = new Array<GrowableArray<i32>>(numBlocks);
-  let preds = new Array<GrowableArray<i32>>(numBlocks);
-  for (var b = 0; b < numBlocks; b += 1) {
-    succs.push(new Array<i32>());
-    preds.push(new Array<i32>());
-  }
-  for (var b = 0; b < numBlocks; b += 1) {
-    let insts = body.blocks[b].insts;
-    if (insts.length == 0) { continue; }
-    let term = insts[insts.length - 1];
-    for (let s in body.successors(term)) {
-      if (s.target >= 0 && s.target < numBlocks) {
-        succs[b].push(s.target);
-        preds[s.target].push(b);
-      }
-    }
-  }
-
-  // Iterative DFS postorder -> RPO from entry block 0.
-  let visited = new FixedArray<boolean>(numBlocks, false);
-  let post = new Array<i32>();
-  let stkB = growable<i32>([0]);
-  let stkI = growable<i32>([0]);
-  visited[0] = true;
-  while (stkB.length > 0) {
-    let top = stkB.length - 1;
-    let b = stkB[top];
-    let si = stkI[top];
-    if (si < succs[b].length) {
-      stkI[top] = si + 1;
-      let nxt = succs[b][si];
-      if (!visited[nxt]) {
-        visited[nxt] = true;
-        stkB.push(nxt);
-        stkI.push(0);
-      }
-    } else {
-      post.push(b);
-      stkB.pop();
-      stkI.pop();
-    }
-  }
-  let rpo = new Array<i32>(post.length);
-  let rpoIndex = new FixedArray<i32>(numBlocks, -1);
-  var pi = post.length - 1;
-  while (pi >= 0) {
-    let b = post[pi];
-    rpoIndex[b] = rpo.length;
-    rpo.push(b);
-    pi -= 1;
-  }
-
+  let cfg = prebuiltCfg ?? new OpenCfg(body);
+  let rpo = cfg.rpo;
   let unreachableCount = numBlocks - rpo.length;
 
   // Detect loop headers (any reachable block with a back-edge predecessor).
   let loopHeaders = new Array<i32>();
   for (let b in rpo) {
-    var isHeader = false;
-    for (let p in preds[b]) {
-      if (rpoIndex[p] >= rpoIndex[b] && rpoIndex[p] >= 0) {
-        isHeader = true;
-        break;
-      }
-    }
-    if (isHeader) {
+    if (cfg.isLoopHeader(b)) {
       loopHeaders.push(b);
     }
   }
@@ -263,7 +209,8 @@ export function analyzeOpenFlow(body: OpenBody): OpenFlowReport {
         let lo = liveOut[b];
         let li = liveIn[b];
         let dib = defInBlock[b];
-        for (let s in succs[b]) {
+        for (var sk = 0; sk < cfg.succCount(b); sk += 1) {
+          let s = cfg.succ(b, sk);
           for (let v in liveIn[s]) {
             if (!lo.has(v)) {
               lo.add(v);
@@ -375,6 +322,46 @@ function buildFinallyRoutingMaps(body: OpenBody) {
   return new FinallyRoutingMaps(plumbingBlocks, routedArmTargets, predToRoutedArms);
 }
 
+function computeTryCatchTargets(
+  body: OpenBody,
+  cfg: OpenCfg,
+) {
+  let numBlocks = body.blocks.length;
+  let catchTargets = new Array<GrowableArray<i32>>(numBlocks);
+  for (var b = 0; b < numBlocks; b += 1) {
+    catchTargets.push(new Array<i32>());
+  }
+  for (var b = 0; b < numBlocks; b += 1) {
+    let insts = body.blocks[b].insts;
+    if (insts.length == 0) { continue; }
+    let term = insts[insts.length - 1];
+    if (body.op(term) != IrOp.try_br || cfg.succCount(b) < 2) { continue; }
+    if (let (true, joinB) = body.tryJoin.get(term)) {
+      let entryB = cfg.succ(b, 0);
+      let catchB = cfg.succ(b, 1);
+      if (entryB < 0 || entryB >= numBlocks || catchB < 0 || catchB >= numBlocks) {
+        continue;
+      }
+      let seen = new FixedArray<boolean>(numBlocks, false);
+      let work = growable<i32>([entryB]);
+      seen[entryB] = true;
+      while (work.length > 0) {
+        let cur = work.pop();
+        if (cur == catchB || cur == joinB) { continue; }
+        catchTargets[cur].push(catchB);
+        for (var sk = 0; sk < cfg.succCount(cur); sk += 1) {
+          let nxt = cfg.succ(cur, sk);
+          if (!seen[nxt] && nxt != catchB && nxt != joinB) {
+            seen[nxt] = true;
+            work.push(nxt);
+          }
+        }
+      }
+    }
+  }
+  return catchTargets;
+}
+
 /**
  * Checks whether any second-class borrow binding recorded on `body.sources`
  * is read after a suspension point (`await` or `yield`) on any path from its
@@ -390,6 +377,7 @@ function buildFinallyRoutingMaps(body: OpenBody) {
 export function checkOpenBorrowSuspension(
   body: OpenBody,
   skipExprIds: HashSet<i32> | null = null,
+  prebuiltCfg: OpenCfg | null = null,
 ): GrowableArray<OpenBorrowSuspendError> {
   let errors = new Array<OpenBorrowSuspendError>();
   let sources = body.sources;
@@ -421,100 +409,23 @@ export function checkOpenBorrowSuspension(
     return errors;
   }
 
-  // Build CFG successors, RPO, and try-region -> catch-block edges.
-  let succs = new Array<GrowableArray<i32>>(numBlocks);
-  let catchTargets = new Array<GrowableArray<i32>>(numBlocks);
   var hasAnySuspend = false;
   for (var b = 0; b < numBlocks; b += 1) {
-    succs.push(new Array<i32>());
-    catchTargets.push(new Array<i32>());
-  }
-  let tryEntries = new Array<i32>();
-  let tryCatches = new Array<i32>();
-  let tryJoins = new Array<i32>();
-  for (var b = 0; b < numBlocks; b += 1) {
-    let insts = body.blocks[b].insts;
-    for (let inst in insts) {
+    for (let inst in body.blocks[b].insts) {
       if (isOpenSuspendInst(body, inst)) {
         hasAnySuspend = true;
+        break;
       }
     }
-    if (insts.length == 0) { continue; }
-    let term = insts[insts.length - 1];
-    let sList = body.successors(term);
-    for (let s in sList) {
-      if (s.target >= 0 && s.target < numBlocks) {
-        succs[b].push(s.target);
-      }
-    }
-    if (body.op(term) == IrOp.try_br && sList.length >= 2) {
-      if (let (true, joinB) = body.tryJoin.get(term)) {
-        tryEntries.push(sList[0].target);
-        tryCatches.push(sList[1].target);
-        tryJoins.push(joinB);
-      }
-    }
+    if (hasAnySuspend) { break; }
   }
   if (!hasAnySuspend) {
     return errors;
   }
 
-  // For every try_br region, record its catch block on every block reachable
-  // from the try body without passing through the catch block or try join.
-  for (var ti = 0; ti < tryEntries.length; ti += 1) {
-    let entryB = tryEntries[ti];
-    let catchB = tryCatches[ti];
-    let joinB = tryJoins[ti];
-    if (entryB < 0 || entryB >= numBlocks || catchB < 0 || catchB >= numBlocks) {
-      continue;
-    }
-    let seen = new FixedArray<boolean>(numBlocks, false);
-    let work = growable<i32>([entryB]);
-    seen[entryB] = true;
-    while (work.length > 0) {
-      let cur = work.pop();
-      if (cur == catchB || cur == joinB) { continue; }
-      catchTargets[cur].push(catchB);
-      for (let nxt in succs[cur]) {
-        if (!seen[nxt] && nxt != catchB && nxt != joinB) {
-          seen[nxt] = true;
-          work.push(nxt);
-        }
-      }
-    }
-  }
-
-  // Compute RPO from entry block 0.
-  let visited = new FixedArray<boolean>(numBlocks, false);
-  let post = new Array<i32>();
-  let stkB = growable<i32>([0]);
-  let stkI = growable<i32>([0]);
-  visited[0] = true;
-  while (stkB.length > 0) {
-    let top = stkB.length - 1;
-    let b = stkB[top];
-    let si = stkI[top];
-    if (si < succs[b].length) {
-      stkI[top] = si + 1;
-      let nxt = succs[b][si];
-      if (!visited[nxt]) {
-        visited[nxt] = true;
-        stkB.push(nxt);
-        stkI.push(0);
-      }
-    } else {
-      post.push(b);
-      stkB.pop();
-      stkI.pop();
-    }
-  }
-  let rpo = new Array<i32>(post.length);
-  var pi = post.length - 1;
-  while (pi >= 0) {
-    rpo.push(post[pi]);
-    pi -= 1;
-  }
-
+  let cfg = prebuiltCfg ?? new OpenCfg(body);
+  let rpo = cfg.rpo;
+  let catchTargets = computeTryCatchTargets(body, cfg);
   let fmaps = buildFinallyRoutingMaps(body);
 
   // Forward fixpoint: inState[b * numSyms + s] in {0, 1, 2}.
@@ -569,7 +480,8 @@ export function checkOpenBorrowSuspension(
           }
         }
       }
-      for (let nxt in succs[b]) {
+      for (var sk = 0; sk < cfg.succCount(b); sk += 1) {
+        let nxt = cfg.succ(b, sk);
         if (fmaps.routedArmTargets.has(nxt)) { continue; }
         let nBase = nxt * numSyms;
         for (var s = 0; s < numSyms; s += 1) {
@@ -638,7 +550,10 @@ export function checkOpenBorrowSuspension(
  * - **Loop back-edge move**: any binding born before a loop header `h` that is
  *   still moved on a path reaching a back-edge `b -> h`.
  */
-export function checkOpenMoveFlow(body: OpenBody): GrowableArray<OpenMoveError> {
+export function checkOpenMoveFlow(
+  body: OpenBody,
+  prebuiltCfg: OpenCfg | null = null,
+): GrowableArray<OpenMoveError> {
   let errors = new Array<OpenMoveError>();
   let sources = body.sources;
   let numBlocks = body.blocks.length;
@@ -669,90 +584,10 @@ export function checkOpenMoveFlow(body: OpenBody): GrowableArray<OpenMoveError> 
     return errors;
   }
 
-  // Build CFG successors and try-region -> catch-block edges.
-  let succs = new Array<GrowableArray<i32>>(numBlocks);
-  let catchTargets = new Array<GrowableArray<i32>>(numBlocks);
-  for (var b = 0; b < numBlocks; b += 1) {
-    succs.push(new Array<i32>());
-    catchTargets.push(new Array<i32>());
-  }
-  let tryEntries = new Array<i32>();
-  let tryCatches = new Array<i32>();
-  let tryJoins = new Array<i32>();
-  for (var b = 0; b < numBlocks; b += 1) {
-    let insts = body.blocks[b].insts;
-    if (insts.length == 0) { continue; }
-    let term = insts[insts.length - 1];
-    let sList = body.successors(term);
-    for (let s in sList) {
-      if (s.target >= 0 && s.target < numBlocks) {
-        succs[b].push(s.target);
-      }
-    }
-    if (body.op(term) == IrOp.try_br && sList.length >= 2) {
-      if (let (true, joinB) = body.tryJoin.get(term)) {
-        tryEntries.push(sList[0].target);
-        tryCatches.push(sList[1].target);
-        tryJoins.push(joinB);
-      }
-    }
-  }
-  for (var ti = 0; ti < tryEntries.length; ti += 1) {
-    let entryB = tryEntries[ti];
-    let catchB = tryCatches[ti];
-    let joinB = tryJoins[ti];
-    if (entryB < 0 || entryB >= numBlocks || catchB < 0 || catchB >= numBlocks) {
-      continue;
-    }
-    let seen = new FixedArray<boolean>(numBlocks, false);
-    let work = growable<i32>([entryB]);
-    seen[entryB] = true;
-    while (work.length > 0) {
-      let cur = work.pop();
-      if (cur == catchB || cur == joinB) { continue; }
-      catchTargets[cur].push(catchB);
-      for (let nxt in succs[cur]) {
-        if (!seen[nxt] && nxt != catchB && nxt != joinB) {
-          seen[nxt] = true;
-          work.push(nxt);
-        }
-      }
-    }
-  }
-
-  // Compute RPO and rpoIndex from entry block 0.
-  let visited = new FixedArray<boolean>(numBlocks, false);
-  let post = new Array<i32>();
-  let stkB = growable<i32>([0]);
-  let stkI = growable<i32>([0]);
-  visited[0] = true;
-  while (stkB.length > 0) {
-    let top = stkB.length - 1;
-    let b = stkB[top];
-    let si = stkI[top];
-    if (si < succs[b].length) {
-      stkI[top] = si + 1;
-      let nxt = succs[b][si];
-      if (!visited[nxt]) {
-        visited[nxt] = true;
-        stkB.push(nxt);
-        stkI.push(0);
-      }
-    } else {
-      post.push(b);
-      stkB.pop();
-      stkI.pop();
-    }
-  }
-  let rpo = new Array<i32>(post.length);
-  let rpoIndex = new FixedArray<i32>(numBlocks, -1);
-  var pi = post.length - 1;
-  while (pi >= 0) {
-    let b = post[pi];
-    rpoIndex[b] = rpo.length;
-    rpo.push(b);
-    pi -= 1;
-  }
+  let cfg = prebuiltCfg ?? new OpenCfg(body);
+  let rpo = cfg.rpo;
+  let rpoIndex = cfg.rpoIndex;
+  let catchTargets = computeTryCatchTargets(body, cfg);
 
   // Earliest RPO index where each symbol has a Birth event (identifies
   // loop-outer vs loop-local bindings at back-edges).
@@ -817,7 +652,8 @@ export function checkOpenMoveFlow(body: OpenBody): GrowableArray<OpenMoveError> 
           }
         }
       }
-      for (let nxt in succs[b]) {
+      for (var sk = 0; sk < cfg.succCount(b); sk += 1) {
+        let nxt = cfg.succ(b, sk);
         if (fmaps.routedArmTargets.has(nxt)) { continue; }
         // Propagate forward edges (including loop break edges); back-edges are
         // checked separately for `MovedInLoop` so a single move inside a loop
@@ -870,7 +706,8 @@ export function checkOpenMoveFlow(body: OpenBody): GrowableArray<OpenMoveError> 
       }
     }
     let rb = rpoIndex[b];
-    for (let nxt in succs[b]) {
+    for (var sk = 0; sk < cfg.succCount(b); sk += 1) {
+      let nxt = cfg.succ(b, sk);
       if (rpoIndex[nxt] >= 0 && rpoIndex[nxt] <= rb) {
         let rh = rpoIndex[nxt];
         for (var s = 0; s < numSyms; s += 1) {
@@ -907,6 +744,7 @@ export function checkOpenMoveFlow(body: OpenBody): GrowableArray<OpenMoveError> 
 export function analyzeOpenDropPlan(
   body: OpenBody,
   overrideMoveEvents: GrowableArray<OpenMoveEvent> | null = null,
+  prebuiltCfg: OpenCfg | null = null,
 ): OpenDropPlan {
   let edgeDrops = new Array<OpenEdgeDropSite>();
   let exitDrops = new Array<OpenExitDropSite>();
@@ -943,57 +781,9 @@ export function analyzeOpenDropPlan(
   let routedArmTargets = fmaps.routedArmTargets;
   let predToRoutedArms = fmaps.predToRoutedArms;
 
-  let succs = new Array<GrowableArray<i32>>(numBlocks);
-  let preds = new Array<GrowableArray<i32>>(numBlocks);
-  for (var b = 0; b < numBlocks; b += 1) {
-    succs.push(new Array<i32>());
-    preds.push(new Array<i32>());
-  }
-  for (var b = 0; b < numBlocks; b += 1) {
-    let insts = body.blocks[b].insts;
-    if (insts.length == 0) { continue; }
-    let term = insts[insts.length - 1];
-    for (let s in body.successors(term)) {
-      if (s.target >= 0 && s.target < numBlocks) {
-        succs[b].push(s.target);
-        preds[s.target].push(b);
-      }
-    }
-  }
-
-  // RPO from entry block 0.
-  let visited = new FixedArray<boolean>(numBlocks, false);
-  let post = new Array<i32>();
-  let stkB = growable<i32>([0]);
-  let stkI = growable<i32>([0]);
-  visited[0] = true;
-  while (stkB.length > 0) {
-    let top = stkB.length - 1;
-    let b = stkB[top];
-    let si = stkI[top];
-    if (si < succs[b].length) {
-      stkI[top] = si + 1;
-      let nxt = succs[b][si];
-      if (!visited[nxt]) {
-        visited[nxt] = true;
-        stkB.push(nxt);
-        stkI.push(0);
-      }
-    } else {
-      post.push(b);
-      stkB.pop();
-      stkI.pop();
-    }
-  }
-  let rpo = new Array<i32>(post.length);
-  let rpoIndex = new FixedArray<i32>(numBlocks, -1);
-  var pi = post.length - 1;
-  while (pi >= 0) {
-    let b = post[pi];
-    rpoIndex[b] = rpo.length;
-    rpo.push(b);
-    pi -= 1;
-  }
+  let cfg = prebuiltCfg ?? new OpenCfg(body);
+  let rpo = cfg.rpo;
+  let rpoIndex = cfg.rpoIndex;
 
   // State lattice per symbol: 0 = unborn, 1 = live, 2 = moved (join = max).
   let inState = new FixedArray<i32>(numBlocks * numSyms, 0);
@@ -1028,7 +818,8 @@ export function analyzeOpenDropPlan(
           }
         }
       }
-      for (let nxt in succs[b]) {
+      for (var sk = 0; sk < cfg.succCount(b); sk += 1) {
+        let nxt = cfg.succ(b, sk);
         if (routedArmTargets.has(nxt)) { continue; }
         if (rpoIndex[nxt] > rb) {
           let nBase = nxt * numSyms;
@@ -1045,18 +836,20 @@ export function analyzeOpenDropPlan(
 
   // Identify compensating drops on merge edges and live bindings on return blocks.
   for (let b in rpo) {
-    if (preds[b].length >= 2 && !plumbingBlocks.has(b) && !routedArmTargets.has(b)) {
+    if (cfg.predCount(b) >= 2 && !plumbingBlocks.has(b) && !routedArmTargets.has(b)) {
       for (var s = 0; s < numSyms; s += 1) {
         var hasLivePred = false;
         var hasMovedPred = false;
-        for (let p in preds[b]) {
+        for (var pk = 0; pk < cfg.predCount(b); pk += 1) {
+          let p = cfg.pred(b, pk);
           if (rpoIndex[p] < 0 || rpoIndex[p] >= rpoIndex[b]) { continue; }
           let st = outState[p * numSyms + s];
           if (st == 1) { hasLivePred = true; }
           else if (st == 2) { hasMovedPred = true; }
         }
         if (hasLivePred && hasMovedPred) {
-          for (let p in preds[b]) {
+          for (var pk = 0; pk < cfg.predCount(b); pk += 1) {
+            let p = cfg.pred(b, pk);
             if (rpoIndex[p] < 0 || rpoIndex[p] >= rpoIndex[b]) { continue; }
             if (outState[p * numSyms + s] == 1) {
               edgeDrops.push(new OpenEdgeDropSite(p, b, symIds[s], symNames[s]));
