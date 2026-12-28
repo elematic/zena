@@ -1,0 +1,286 @@
+/**
+ * Per-file `.zir` disk cache for pre-reachability Open ZIR module bundles
+ * (`docs/design/ir.md` §13, `docs/design/open-zir.md`).
+ *
+ * Pure build accelerator: every read/write is guarded against I/O errors,
+ * version mismatches, and decode failures so a corrupt or stale cache entry
+ * silently falls back to normal Open ZIR lowering. Writes are atomic
+ * (write to a unique `.tmp` file in the same directory, then rename) so
+ * parallel compilations never observe partial `.zir` artifacts.
+ *
+ * Strictly free of `wasm.zena` and `wasm-module.zena` imports.
+ */
+import { HashMap } from 'zena:collections';
+import { StringBuilder, i32ToString } from 'zena:core';
+import {
+  exists, isDirectory, mkdir, readFileBytes, rename, unlink, writeFileBytes,
+} from 'zena:fs';
+import { ProgramCheckResult } from '../../compiler.zena';
+import { Program } from '../../program.zena';
+import { Type } from '../../types.zena';
+import { nowMs } from '../../time.zena';
+import { getTypeUniqueKey } from '../codegen-utils.zena';
+import { openCacheOf } from './open-cache.zena';
+import {
+  OPEN_ZIR_FORMAT_VERSION, OpenZirNodeTable, OpenZirSymbolTable,
+  OpenZirTypeResolver, computeOpenZirCacheKey, decodeOpenZirModuleBundle,
+  encodeOpenZirModuleBundle, extractOpenZirModuleSummary,
+} from './open-codec.zena';
+
+var tmpCounter = 0;
+
+/** Computes a deterministic 64-bit FNV-1a hex digest of `text`. */
+function fnv1aHex(text: String) {
+  var h = 14695981039346656037 as u64;
+  let prime = 1099511628211 as u64;
+  for (var i = 0; i < text.length; i += 1) {
+    h = (h ^ ((text.getByteAt(i) & 0xFF) as u64)) * prime;
+  }
+  let hexChars = '0123456789abcdef';
+  let sb = new StringBuilder();
+  var shift = 60;
+  while (shift >= 0) {
+    let nibble = ((h >> (shift as u64)) & (15 as u64)) as i32;
+    sb.append(hexChars.sliceBytes(nibble, nibble + 1));
+    shift -= 4;
+  }
+  return sb.toString();
+}
+
+function sortStrings(list: GrowableArray<String>) {
+  for (var i = 1; i < list.length; i += 1) {
+    let cur = list[i];
+    var j = i - 1;
+    while (j >= 0 && list[j] > cur) {
+      list[j + 1] = list[j];
+      j -= 1;
+    }
+    list[j + 1] = cur;
+  }
+}
+
+/**
+ * Computes a deterministic hash over all export signatures in `checkResults`
+ * other than `unitPath` itself, capturing the dependency interface boundary.
+ */
+function computeDepInterfaceHash(
+  unitPath: String,
+  exportSignatures: HashMap<String, HashMap<String, Type>>,
+) {
+  let paths = new Array<String>();
+  for (let {key as p} in exportSignatures) {
+    if (p != unitPath) {
+      paths.push(p);
+    }
+  }
+  sortStrings(paths);
+  let sb = new StringBuilder();
+  for (let p in paths) {
+    sb.append(p);
+    sb.append('\0');
+    let sig = exportSignatures[p];
+    let names = new Array<String>();
+    for (let {key as n} in sig) { names.push(n); }
+    sortStrings(names);
+    for (let n in names) {
+      sb.append(n);
+      sb.append('=');
+      sb.append(getTypeUniqueKey(sig[n]));
+      sb.append('\n');
+    }
+  }
+  return fnv1aHex(sb.toString());
+}
+
+/** Per-unit cache key metadata computed once per compilation. */
+export final class OpenZirDiskState {
+  cacheDir: String;
+  compilerVersion: String;
+  sourceHashes = new HashMap<String, String>();
+  depHashes = new HashMap<String, String>();
+  cacheKeys = new HashMap<String, String>();
+  initialBodyCounts = new HashMap<String, i32>();
+  initialSummaryCounts = new HashMap<String, i32>();
+  var hits: i32 = 0;
+  var misses: i32 = 0;
+
+  new(this.cacheDir, this.compilerVersion);
+}
+
+/**
+ * Loads cached per-file `.zir` module bundles from `cacheDir` into each
+ * unit's `SemanticModel.openZirCache` before reachability and codegen run.
+ *
+ * Returns an `OpenZirDiskState` to pass to `saveOpenZirDiskCache` after
+ * codegen finishes.
+ */
+export async function loadOpenZirDiskCache(
+  program: Program,
+  checkResults: ProgramCheckResult,
+  cacheDir: String,
+  compilerVersion: String,
+): Future<OpenZirDiskState> {
+  let state = new OpenZirDiskState(cacheDir, compilerVersion);
+  if (cacheDir == '') {
+    return state;
+  }
+
+  // Compute deterministic keys for every unit that has source text.
+  let candidatePaths = new Array<String>();
+  var dirReady = false;
+  try {
+    dirReady = await isDirectory(cacheDir);
+  } catch (e) {
+    dirReady = false;
+  }
+
+  for (let u in program.units) {
+    let unitPath = u.ast.path;
+    let src = checkResults.sources.get(unitPath) ?? '';
+    if (!checkResults.sources.has(unitPath)) { continue; }
+    let sHash = fnv1aHex(src);
+    let dHash = computeDepInterfaceHash(unitPath, checkResults.exportSignatures);
+    let cKey = computeOpenZirCacheKey(sHash, dHash, compilerVersion, OPEN_ZIR_FORMAT_VERSION);
+    state.sourceHashes[unitPath] = sHash;
+    state.depHashes[unitPath] = dHash;
+    state.cacheKeys[unitPath] = cKey;
+    if (dirReady) {
+      let filePath = `${cacheDir}/${cKey}.zir`;
+      var hasFile = false;
+      try {
+        hasFile = await exists(filePath);
+      } catch (e) {
+        hasFile = false;
+      }
+      if (hasFile) {
+        candidatePaths.push(unitPath);
+      }
+    }
+  }
+
+  // Only build the shared type resolver if at least one `.zir` file exists.
+  if (candidatePaths.length > 0) {
+    let resolver = new OpenZirTypeResolver();
+    for (let u in program.units) {
+      resolver.addModule(u.ast, u.model);
+    }
+    for (let unitPath in candidatePaths) {
+      let u = program.unitFor(unitPath);
+      if (u == null) { continue; }
+      let cKey = state.cacheKeys[unitPath];
+      let filePath = `${cacheDir}/${cKey}.zir`;
+      var loaded = false;
+      try {
+        let raw = await readFileBytes(filePath);
+        let nodeTable = OpenZirNodeTable.fromModule(u.ast, u.model);
+        let symTable = OpenZirSymbolTable.fromModule(u.ast, u.model);
+        let decoded = decodeOpenZirModuleBundle(raw as ByteArray, resolver, nodeTable, symTable, cKey);
+        if (decoded != null && decoded.unitPath == unitPath) {
+          let cache = openCacheOf(u.model);
+          for (let {key as k, value as body} in decoded.bodies) {
+            cache.putBody(k, body);
+          }
+          for (let {key as k, value as sum} in decoded.summaries) {
+            cache.putSummary(k, sum);
+          }
+          loaded = true;
+        }
+      } catch (e) {
+        // Pure accelerator: fall back silently on any read/decode error.
+      }
+      if (loaded) {
+        state.hits += 1;
+      } else {
+        state.misses += 1;
+      }
+    }
+  }
+
+  // Snapshot cache sizes after loading so `saveOpenZirDiskCache` writes only
+  // units that missed or accumulated new bodies/summaries during codegen.
+  for (let u in program.units) {
+    let unitPath = u.ast.path;
+    if (!state.cacheKeys.has(unitPath)) { continue; }
+    let cache = openCacheOf(u.model);
+    state.initialBodyCounts[unitPath] = cache.bodies.size;
+    state.initialSummaryCounts[unitPath] = cache.summaries.size;
+  }
+
+  return state;
+}
+
+async function ensureCacheDir(dir: String): Future<boolean> {
+  try {
+    if (await isDirectory(dir)) {
+      return true;
+    }
+    await mkdir(dir);
+    return true;
+  } catch (e) {
+    try {
+      return await isDirectory(dir);
+    } catch (e2) {
+      return false;
+    }
+  }
+}
+
+/**
+ * Persists newly lowered or expanded per-file `.zir` module bundles atomically
+ * to `state.cacheDir`.
+ */
+export async function saveOpenZirDiskCache(
+  program: Program,
+  state: OpenZirDiskState,
+): Future<void> {
+  if (state.cacheDir == '') {
+    return;
+  }
+  var dirCreated = false;
+  var resolver: OpenZirTypeResolver | null = null;
+  for (let u in program.units) {
+    let unitPath = u.ast.path;
+    if (!state.cacheKeys.has(unitPath)) { continue; }
+    let cache = openCacheOf(u.model);
+    if (cache.bodies.size == 0) { continue; }
+    let prevBodies = state.initialBodyCounts.get(unitPath) ?? 0;
+    let prevSummaries = state.initialSummaryCounts.get(unitPath) ?? 0;
+    if (cache.bodies.size <= prevBodies && cache.summaries.size <= prevSummaries) {
+      continue;
+    }
+
+    if (!dirCreated) {
+      if (!(await ensureCacheDir(state.cacheDir))) {
+        return;
+      }
+      dirCreated = true;
+    }
+    if (resolver == null) {
+      let r = new OpenZirTypeResolver();
+      for (let pu in program.units) {
+        r.addModule(pu.ast, pu.model);
+      }
+      resolver = r;
+    }
+
+    let cKey = state.cacheKeys[unitPath];
+    let sHash = state.sourceHashes[unitPath];
+    let dHash = state.depHashes[unitPath];
+    let modSum = extractOpenZirModuleSummary(u.ast, u.model);
+    let encoded = encodeOpenZirModuleBundle(
+      cache, modSum, sHash, dHash, state.compilerVersion, true, resolver,
+    );
+    if (encoded == null) { continue; }
+
+    tmpCounter += 1;
+    let stamp = i32ToString((nowMs() as i32) & 0x7FFFFFFF);
+    let tmpPath = `${state.cacheDir}/${cKey}.${stamp}_${i32ToString(tmpCounter)}.tmp`;
+    let finalPath = `${state.cacheDir}/${cKey}.zir`;
+    try {
+      await writeFileBytes(tmpPath, encoded as FixedArray<u8>);
+      await rename(tmpPath, finalPath);
+    } catch (e) {
+      try { await unlink(tmpPath); } catch (e2) {}
+    }
+  }
+}
