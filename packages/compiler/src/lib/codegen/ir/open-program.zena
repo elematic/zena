@@ -600,6 +600,7 @@ export final class OpenProgram {
   byKey = new HashMap<String, OpenFunction>();
   byNodeId = new HashMap<NodeId, OpenFunction>();
   bodies = new HashMap<String, OpenBody>();
+  #collectedUnits = new HashSet<String>();
   /** When true, resolving a symbolic reference lazily registers and lowers its target. */
   var lazyLoad: boolean = true;
 
@@ -758,8 +759,12 @@ export final class OpenProgram {
     };
   }
 
-  /** Collects and lowers all callable declarations in `unit`. */
+  /** Collects and lowers all callable declarations in `unit` (idempotent per unit path). */
   collectUnit(unit: CompilationUnit): void {
+    if (this.#collectedUnits.has(unit.ast.path)) {
+      return;
+    }
+    this.#collectedUnits.add(unit.ast.path);
     for (let stmt in unit.ast.body) {
       this.#collectTopStatement(unit, stmt);
     }
@@ -1451,6 +1456,91 @@ export final class OpenProgram {
     if (this.lazyLoad) { this.ensureLowered(fn); }
     return fn;
   }
+
+  /**
+   * Collects every `OpenFunction` reachable from `roots` by traversing
+   * `OpenBodySummary` dependencies (direct calls, module accessors, class
+   * methods/overrides/accessors, constructors + super constructors, interface
+   * calls/constructors, and nested closures).
+   *
+   * Shared by `collectReachableOpenProgramFrom` (`build --verify`) and future
+   * reachability-driven analyses such as `sendable` worker reach.
+   */
+  collectReachableFrom(
+    roots: GrowableArray<OpenFunction>,
+    includeDebugClauses: boolean = false,
+  ): GrowableArray<OpenFunction> {
+    let visitedKeys = new HashSet<String>();
+    let worklist = new Array<OpenFunction>();
+    let enqueue = (fn: OpenFunction | null) => {
+      if (fn == null || visitedKeys.has(fn.key)) { return; }
+      visitedKeys.add(fn.key);
+      worklist.push(fn);
+    };
+    for (let root in roots) {
+      enqueue(root);
+    }
+    var wi = 0;
+    while (wi < worklist.length) {
+      let fn = worklist[wi];
+      wi += 1;
+      let body = this.ensureLowered(fn);
+      if (body == null) { continue; }
+      let summary = getOrComputeSummary(fn, body, includeDebugClauses);
+      for (let fd in summary.calledFunctions) {
+        enqueue(this.resolveTopLevel(fd.unitPath, fd.symbolId, fd.name, fd.chosenOverload));
+      }
+      for (let gd in summary.accessedGlobals) {
+        enqueue(this.resolveModuleAccessor(gd.unitPath, gd.symbolId, gd.isWritten));
+      }
+      for (let md in summary.memberAccesses) {
+        let ct = md.classType;
+        if (ct == null) { continue; }
+        if (md.isStatic) {
+          if (md.isMethod) {
+            enqueue(this.resolveClassMethod(ct, md.key, true, md.slotName));
+          } else {
+            enqueue(this.resolveClassAccessor(ct, md.key, true, md.isWrite));
+          }
+        } else if (md.isMethod) {
+          for (let target in this.resolveMethodOverrides(ct, md.key, md.slotName)) {
+            enqueue(target);
+          }
+        } else {
+          enqueue(this.resolveClassAccessor(ct, md.key, false, md.isWrite));
+          for (let sub in this.hierarchy.allSubclasses(ct)) {
+            enqueue(this.resolveClassAccessor(sub, md.key, false, md.isWrite));
+          }
+        }
+      }
+      for (let cd in summary.ctorCalls) {
+        enqueue(this.resolveConstructor(cd.classType, cd.ctorName));
+        var sup = cd.classType.superType;
+        while (sup != null) {
+          enqueue(this.resolveConstructor(sup, '<constructor>'));
+          sup = sup.superType;
+        }
+      }
+      for (let icd in summary.ifaceCtors) {
+        enqueue(this.resolveInterfaceNewRef(new OpenRefInterfaceNew(icd.interfaceType, icd.ctorName)));
+      }
+      for (let ic in summary.ifaceCalls) {
+        let ref = new OpenRefInterfaceMethod(ic.interfaceType, ic.key, ic.typeArgs, ic.chosenOverload);
+        for (let target in this.resolveInterfaceTargets(ref)) {
+          enqueue(target);
+        }
+      }
+      for (let clNode in summary.closures) {
+        let cl = this.registerClosure(
+          this.program.unitFor(fn.unitPath) as CompilationUnit,
+          clNode,
+          fn.classType ?? fn.lexicalClass,
+        );
+        enqueue(cl);
+      }
+    }
+    return worklist;
+  }
 }
 
 /**
@@ -1585,67 +1675,8 @@ export function collectReachableOpenProgramFrom(
     }
   }
 
-  // BFS over `OpenBodySummary` dependencies.
-  var wi = 0;
-  while (wi < worklist.length) {
-    let fn = worklist[wi];
-    wi += 1;
-    let body = openProg.ensureLowered(fn);
-    if (body == null) { continue; }
-    let summary = getOrComputeSummary(fn, body, includeDebugClauses);
-    for (let fd in summary.calledFunctions) {
-      enqueue(openProg.resolveTopLevel(fd.unitPath, fd.symbolId, fd.name, fd.chosenOverload));
-    }
-    for (let gd in summary.accessedGlobals) {
-      enqueue(openProg.resolveModuleAccessor(gd.unitPath, gd.symbolId, gd.isWritten));
-    }
-    for (let md in summary.memberAccesses) {
-      let ct = md.classType;
-      if (ct == null) { continue; }
-      if (md.isStatic) {
-        if (md.isMethod) {
-          enqueue(openProg.resolveClassMethod(ct, md.key, true, md.slotName));
-        } else {
-          enqueue(openProg.resolveClassAccessor(ct, md.key, true, md.isWrite));
-        }
-      } else if (md.isMethod) {
-        for (let target in openProg.resolveMethodOverrides(ct, md.key, md.slotName)) {
-          enqueue(target);
-        }
-      } else {
-        enqueue(openProg.resolveClassAccessor(ct, md.key, false, md.isWrite));
-        for (let sub in openProg.hierarchy.allSubclasses(ct)) {
-          enqueue(openProg.resolveClassAccessor(sub, md.key, false, md.isWrite));
-        }
-      }
-    }
-    for (let cd in summary.ctorCalls) {
-      enqueue(openProg.resolveConstructor(cd.classType, cd.ctorName));
-      // Follow superclass constructors too.
-      var sup = cd.classType.superType;
-      while (sup != null) {
-        enqueue(openProg.resolveConstructor(sup, '<constructor>'));
-        sup = sup.superType;
-      }
-    }
-    for (let icd in summary.ifaceCtors) {
-      enqueue(openProg.resolveInterfaceNewRef(new OpenRefInterfaceNew(icd.interfaceType, icd.ctorName)));
-    }
-    for (let ic in summary.ifaceCalls) {
-      let ref = new OpenRefInterfaceMethod(ic.interfaceType, ic.key, ic.typeArgs, ic.chosenOverload);
-      for (let target in openProg.resolveInterfaceTargets(ref)) {
-        enqueue(target);
-      }
-    }
-    for (let clNode in summary.closures) {
-      let cl = openProg.registerClosure(
-        openProg.program.unitFor(fn.unitPath) as CompilationUnit,
-        clNode,
-        fn.classType ?? fn.lexicalClass,
-      );
-      enqueue(cl);
-    }
-  }
+  // BFS over `OpenBodySummary` dependencies from the collected roots.
+  openProg.collectReachableFrom(worklist, includeDebugClauses);
   return openProg;
 }
 

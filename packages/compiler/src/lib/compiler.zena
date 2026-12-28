@@ -43,7 +43,7 @@ import { checkModule, beginModule, finishModule, ModuleCheck, CheckResult, Share
 import { walk } from './visitor.zena';
 import { Diagnostic, DiagnosticCode, DiagnosticSeverity, SourceSpan, spanOf } from './diagnostics.zena';
 import {
-  OpenPurityChecker, describeOpenCause, openCauseLocation,
+  OpenAnalysisSession, OpenPurityChecker, describeOpenCause, openCauseLocation,
 } from './codegen/ir/open-effects.zena';
 import { SemanticModel } from './semantic-model.zena';
 import { nowMs, performance } from './time.zena';
@@ -172,6 +172,13 @@ export final class ProgramCheckResult {
    */
   var resting = new Map<String, RestingCheck>();
 
+  /**
+   * Shared per-compilation Open ZIR analysis session (`OpenProgram` +
+   * option-keyed `OpenWriteBounds`), lazily populated when purity checking
+   * or downstream pre-codegen analyses (e.g. `sendable`, `--verify`) run.
+   */
+  var openAnalysis: OpenAnalysisSession | null = null;
+
   new(
     this.settings: CheckSettings,
     this.results: HashMap<String, CheckResult>,
@@ -298,6 +305,22 @@ export final class LibraryCheck {
       }
     }
     return new Program(units, null);
+  }
+
+  /**
+   * Returns the shared `OpenAnalysisSession` for this check, creating it
+   * lazily if purity checking did not already populate `checked.openAnalysis`
+   * and ensuring this check's target libraries are collected.
+   */
+  openAnalysis(): OpenAnalysisSession {
+    let existing = this.checked.openAnalysis;
+    if (existing != null) {
+      existing.ensureUnits(this.libraries);
+      return existing;
+    }
+    let session = new OpenAnalysisSession(this.program(), this.libraries, true);
+    this.checked.openAnalysis = session;
+    return session;
   }
 }
 
@@ -1613,7 +1636,7 @@ function dropDiagnostics(diagnostics: GrowableArray<Diagnostic>, code: Diagnosti
 function checkPurityObligations(
   files: GrowableArray<SourceFile>,
   allResults: HashMap<String, CheckResult>,
-) {
+): OpenAnalysisSession | null {
   let activeResults = new Array<CheckResult>();
   let targetPaths = new Array<String>();
   for (let file in files) {
@@ -1632,7 +1655,7 @@ function checkPurityObligations(
     }
   }
   if (targetPaths.length == 0) {
-    return;
+    return null;
   }
 
   let units = new Array<CompilationUnit>();
@@ -1642,7 +1665,8 @@ function checkPurityObligations(
     }
   }
   let program = new Program(units, null);
-  let checker = new OpenPurityChecker(program, targetPaths);
+  let session = new OpenAnalysisSession(program, targetPaths, true);
+  let checker = new OpenPurityChecker(program, targetPaths, session);
 
   for (let checkResult in activeResults) {
     let {model, diagnostics} = checkResult;
@@ -1681,6 +1705,7 @@ function checkPurityObligations(
       model.addDiagnostic(diagnostic);
     }
   }
+  return session;
 }
 
 /**
@@ -2168,7 +2193,7 @@ function checkFiles(
       cr.model.packageName = file.packageName;
     }
   }
-  checkPurityObligations(result.files, allResults);
+  let openAnalysis = checkPurityObligations(result.files, allResults);
   performance.add("check-purity", nowMs() - tPurity);
 
   // The entry module's result is always the last in topo order. A check
@@ -2177,6 +2202,7 @@ function checkFiles(
   let checked = new ProgramCheckResult(settings, allResults, allSources,
       allAsts, allSignatures, entryResult, sharedState);
   checked.scopes = allScopes;
+  checked.openAnalysis = openAnalysis;
 
   // The libraries this program does not load rest, the ones that were
   // resting already and the ones the program before loaded. A resting

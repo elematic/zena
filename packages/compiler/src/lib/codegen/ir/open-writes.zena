@@ -63,6 +63,7 @@ import {
   OpenRefTupleSpread, OpenRefType, OpenRefTypeTest, OpenRefUiTemplateGlobal,
   OpenRefUnionCall, OpenRefUnwrapUnionPair, OpenSemantic,
 } from './open-ir.zena';
+import { lowerPurityExprToOpenIr } from './open-lower.zena';
 import {
   OpenFunction, OpenFunctionKind, OpenProgram,
 } from './open-program.zena';
@@ -97,6 +98,12 @@ export final class OpenGlobalKey {
   name: String;
   isStaticField: boolean;
   ownerClass: ClassType | null;
+  /**
+   * Whether the declaration is marked `local` (per-instance module state for
+   * workers, per `docs/design/sendable-functions.md`). Defaults to false until
+   * `local` declarations are parsed.
+   */
+  isLocal: boolean;
 
   new(
     this.key,
@@ -105,6 +112,7 @@ export final class OpenGlobalKey {
     this.name,
     this.isStaticField = false,
     this.ownerClass = null,
+    this.isLocal = false,
   );
 }
 
@@ -127,6 +135,9 @@ export class OpenPlaces {
   var(#anywhereCause) anywhereCause: OpenCause | null = null;
   parameters = new GrowableArray<i32>();
   causes = new GrowableArray<OpenCause>();
+  /** Closure capture env slot indices (`OpenRefClosureCtxGet.fieldIndex`) written or read. */
+  captures = new GrowableArray<i32>();
+  captureCauses = new GrowableArray<OpenCause>();
 
   anywhere: boolean {
     get {
@@ -138,9 +149,27 @@ export class OpenPlaces {
     return this.#anywhereCause != null || this.parameters.contains(parameter);
   }
 
+  hasCapture(slot: i32): boolean {
+    return this.#anywhereCause != null || this.captures.contains(slot);
+  }
+
+  hasAnyCapture: boolean {
+    get {
+      return this.captures.length > 0;
+    }
+  }
+
+  firstCaptureCause: OpenCause | null {
+    get {
+      return if (this.captureCauses.length > 0) this.captureCauses[0] else null;
+    }
+  }
+
   firstCause: OpenCause | null {
     get {
-      return if (this.causes.length > 0) this.causes[0] else this.#anywhereCause;
+      if (this.causes.length > 0) { return this.causes[0]; }
+      if (this.captureCauses.length > 0) { return this.captureCauses[0]; }
+      return this.#anywhereCause;
     }
   }
 
@@ -158,6 +187,15 @@ export class OpenPlaces {
     }
     this.parameters.push(parameter);
     this.causes.push(cause);
+    return true;
+  }
+
+  addCapture(slot: i32, cause: OpenCause): boolean {
+    if (this.hasCapture(slot)) {
+      return false;
+    }
+    this.captures.push(slot);
+    this.captureCauses.push(cause);
     return true;
   }
 }
@@ -291,6 +329,21 @@ export final class OpenStateSet {
     return this.#allCause != null || (this.of(fieldKey)?.has(parameter) ?? false);
   }
 
+  hasCapture(fieldKey: String, slot: i32): boolean {
+    return this.#allCause != null || (this.of(fieldKey)?.hasCapture(slot) ?? false);
+  }
+
+  /** First field or array-element cause attributed to a closure capture slot, if any. */
+  firstCaptureCause: OpenCause | null {
+    get {
+      for (let places in this.#fields) {
+        let c = places.firstCaptureCause;
+        if (c != null) { return c; }
+      }
+      return this.elements.firstCaptureCause;
+    }
+  }
+
   addAnywhere(field: OpenFieldKey, cause: OpenCause): boolean {
     if (this.#allCause != null) {
       return false;
@@ -303,6 +356,13 @@ export final class OpenStateSet {
       return false;
     }
     return this.#entry(field).addAt(parameter, cause);
+  }
+
+  addCapture(field: OpenFieldKey, slot: i32, cause: OpenCause): boolean {
+    if (this.#allCause != null) {
+      return false;
+    }
+    return this.#entry(field).addCapture(slot, cause);
   }
 
   elementsCause: OpenCause | null {
@@ -347,6 +407,19 @@ export final class OpenStateSet {
 let NEW_OBJECT = -1;
 let ANY_OBJECT = -2;
 let COMPUTED = -3;
+let CAPTURE_ORIGIN_BASE = -1000;
+
+function captureOriginOf(slot: i32) {
+  return CAPTURE_ORIGIN_BASE - slot;
+}
+
+function isCaptureOrigin(origin: i32) {
+  return origin <= CAPTURE_ORIGIN_BASE;
+}
+
+function captureSlotOf(origin: i32) {
+  return CAPTURE_ORIGIN_BASE - origin;
+}
 
 final class OpenCallEdge {
   inst: i32;
@@ -417,6 +490,7 @@ export final class OpenWriteBounds {
   options: OpenWriteOptions;
   #bounds = new HashMap<String, OpenWriteBound>();
   #funcs = new HashMap<String, OpenFunction>();
+  #instanceDepGlobalInit = new HashMap<String, boolean>();
 
   new(this.openProgram, options: OpenWriteOptions | null = null)
     : options = options ?? new OpenWriteOptions() {
@@ -446,6 +520,77 @@ export final class OpenWriteBounds {
 
   get(func: OpenFunction): OpenWriteBound | null {
     return this.#bounds.get(func.key) ?? null;
+  }
+
+  /**
+   * Absorbs any functions added to `openProgram` since the last fixpoint run
+   * and re-converges incrementally. Used by `OpenAnalysisSession` when new
+   * units are collected into a shared `OpenProgram`.
+   */
+  sync(): void {
+    let before = this.#bounds.size;
+    this.#processNewFunctions();
+    if (this.#bounds.size > before) {
+      this.#converge();
+    }
+  }
+
+  /**
+   * Whether the module `let` variable `(unitPath, symbolId)` has an
+   * initializer that calls a host function or reads mutable/local module
+   * state (`docs/design/sendable-functions.md` §Module state).
+   *
+   * Compile-time constant `let` initializers return false; ordinary `var`s
+   * and mutable-typed `let`s return true. Memoized per global key.
+   */
+  isInstanceDependentGlobalInit(unitPath: String, symbolId: SymbolId): boolean {
+    let gKey = openModuleGlobalKey(unitPath, symbolId);
+    if (let (true, cached) = this.#instanceDepGlobalInit.get(gKey)) {
+      return cached;
+    }
+    let unit = this.openProgram.program.unitFor(unitPath);
+    if (unit == null) {
+      this.#instanceDepGlobalInit[gKey] = true;
+      return true;
+    }
+    var result = true;
+    if (let (true, decl) = unit.model.globalDeclarations.get(symbolId)) {
+      if (decl is VariableDeclaration) {
+        if (decl.kind == 'let') {
+          let t = unit.model.getNodeType(decl.init as Node);
+          if (isOpenConstGlobalInit(decl.init, t)) {
+            result = false;
+          } else if (t != null && isImmutableType(t)) {
+            let initBody = lowerPurityExprToOpenIr(
+              decl.init,
+              unit.model,
+              `<global-init:${gKey}>`,
+              null,
+              false,
+              false,
+            );
+            if (initBody != null) {
+              let ownerFn = new OpenFunction(
+                `<global-init:${gKey}>`,
+                '<global-init>',
+                OpenFunctionKind.TopLevel,
+                unitPath,
+                unit.model,
+                decl as Node,
+              );
+              ownerFn.body = initBody;
+              ownerFn.lowered = true;
+              let b = this.analyzeStandalone(ownerFn, initBody, false);
+              result = b.suspends != null ||
+                b.leaving.isAll || b.leaving.hasMemory || b.leaving.globals.length > 0 ||
+                b.reads.isAll || b.reads.hasMemory || b.reads.globals.length > 0;
+            }
+          }
+        }
+      }
+    }
+    this.#instanceDepGlobalInit[gKey] = result;
+    return result;
   }
 
   /** Ensures `func` (and any newly discovered callees) has a converged bound. */
@@ -1095,6 +1240,9 @@ export final class OpenWriteBounds {
         ref.unitPath,
         ref.symbolId,
         ref.name,
+        false,
+        null,
+        this.#isLocalModuleVar(ref.unitPath, ref.symbolId),
       );
       let cause = new OpenCause(func, inst, null);
       if (isWrite) {
@@ -1124,6 +1272,7 @@ export final class OpenWriteBounds {
         `${ct.name}.${ref.fieldName}`,
         true,
         ct.canonical(),
+        this.#isLocalStaticField(ct, ref.fieldName),
       );
       let cause = new OpenCause(func, inst, null);
       if (isWrite) {
@@ -1506,6 +1655,22 @@ export final class OpenWriteBounds {
     // fresh array allocation, length queries) are pure value computations.
   }
 
+  /**
+   * Hook for `local` module variables (`docs/design/sendable-functions.md`).
+   * Returns false until `VariableDeclaration` carries a `local` flag.
+   */
+  #isLocalModuleVar(unitPath: String, symbolId: SymbolId): boolean {
+    return false;
+  }
+
+  /**
+   * Hook for `static local` class fields (`docs/design/sendable-functions.md`).
+   * Returns false until `FieldDefinition` carries a `local` flag.
+   */
+  #isLocalStaticField(ct: ClassType, fieldName: String): boolean {
+    return false;
+  }
+
   #globalCanChange(unitPath: String, symbolId: SymbolId): boolean {
     let unit = this.openProgram.program.unitFor(unitPath);
     if (unit == null) { return true; }
@@ -1583,12 +1748,26 @@ export final class OpenWriteBounds {
         }
         continue;
       }
+      if (places.hasAnyCapture) {
+        let capCause = places.firstCaptureCause as OpenCause;
+        if (!into.hasAnywhere(field.key)) {
+          into.addAnywhere(field, new OpenCause(caller, call.inst, capCause));
+          grew = true;
+        }
+        continue;
+      }
       for (var index = 0; index < places.parameters.length; index += 1) {
         let parameter = places.parameters[index];
         let origin = if (parameter < call.origins.length) call.origins[parameter] else ANY_OBJECT;
         if (origin >= 0) {
           if (!into.hasAt(field.key, origin)) {
             into.addAt(field, origin, new OpenCause(caller, call.inst, places.causes[index]));
+            grew = true;
+          }
+        } else if (isCaptureOrigin(origin)) {
+          let slot = captureSlotOf(origin);
+          if (!into.hasCapture(field.key, slot)) {
+            into.addCapture(field, slot, new OpenCause(caller, call.inst, places.causes[index]));
             grew = true;
           }
         } else if (origin == ANY_OBJECT && !into.hasAnywhere(field.key)) {
@@ -1666,6 +1845,10 @@ function takeOpenPlaces(
   if (anywhere != null) {
     return into.addAnywhere(new OpenCause(caller, call.inst, anywhere));
   }
+  if (from.hasAnyCapture) {
+    let capCause = from.firstCaptureCause as OpenCause;
+    return into.addAnywhere(new OpenCause(caller, call.inst, capCause));
+  }
   var grew = false;
   for (var index = 0; index < from.parameters.length; index += 1) {
     let parameter = from.parameters[index];
@@ -1673,6 +1856,12 @@ function takeOpenPlaces(
     if (origin >= 0) {
       if (!into.has(origin)) {
         into.addAt(origin, new OpenCause(caller, call.inst, from.causes[index]));
+        grew = true;
+      }
+    } else if (isCaptureOrigin(origin)) {
+      let slot = captureSlotOf(origin);
+      if (!into.hasCapture(slot)) {
+        into.addCapture(slot, new OpenCause(caller, call.inst, from.causes[index]));
         grew = true;
       }
     } else if (origin == ANY_OBJECT && !into.anywhere) {
@@ -1686,6 +1875,8 @@ function takeOpenPlaces(
 function addOpenPlace(into: OpenPlaces, origin: i32, cause: OpenCause): void {
   if (origin >= 0) {
     into.addAt(origin, cause);
+  } else if (isCaptureOrigin(origin)) {
+    into.addCapture(captureSlotOf(origin), cause);
   } else if (origin == ANY_OBJECT) {
     into.addAnywhere(cause);
   }
@@ -1694,6 +1885,8 @@ function addOpenPlace(into: OpenPlaces, origin: i32, cause: OpenCause): void {
 function addOpenField(into: OpenStateSet, field: OpenFieldKey, origin: i32, cause: OpenCause): void {
   if (origin >= 0) {
     into.addAt(field, origin, cause);
+  } else if (isCaptureOrigin(origin)) {
+    into.addCapture(field, captureSlotOf(origin), cause);
   } else if (origin == ANY_OBJECT) {
     into.addAnywhere(field, cause);
   }
@@ -2030,6 +2223,9 @@ function openOriginOf(body: OpenBody, kinds: FixedArray<i32>, value: i32): i32 {
             current = body.extra[start + 1];
             continue;
           }
+        }
+        if (ref is OpenRefClosureCtxGet) {
+          return captureOriginOf(ref.fieldIndex);
         }
         if (ref is OpenRefNew || ref is OpenRefCtorAlloc || ref is OpenRefTupleNew ||
             ref is OpenRefTupleSpread || ref is OpenRefTupleRest || ref is OpenRefRecordNew ||

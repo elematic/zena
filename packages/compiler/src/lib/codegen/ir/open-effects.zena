@@ -147,6 +147,67 @@ final class OpenClauseHit(func: OpenFunction, body: OpenBody, check: OpenClauseC
 final class OpenOldHit(func: OpenFunction, body: OpenBody, old: OpenOldValue)
 
 /**
+ * Lazily populated, shared per-compilation Open ZIR analysis session.
+ *
+ * Holds one `OpenProgram` (including its `OpenClassHierarchy`) and caches
+ * `OpenWriteBounds` instances keyed by option profile (`openWorld`,
+ * `peekCrossPackageBodies`, `trustInterfaceSignatures`) so purity checking,
+ * future `sendable` checks, and `--verify` share hierarchy construction,
+ * lowered `OpenBody`s, and write-bound fixpoints when multiple checks run in
+ * the same compilation.
+ */
+export final class OpenAnalysisSession {
+  program: Program;
+  openProgram: OpenProgram;
+  #boundsByProfile = new HashMap<String, OpenWriteBounds>();
+
+  new(
+    this.program,
+    targetPaths: GrowableArray<String> | null = null,
+    recordSources: boolean = true,
+  ) : openProgram = new OpenProgram(program, recordSources, targetPaths) {
+    if (targetPaths != null) {
+      this.ensureUnits(targetPaths);
+    }
+  }
+
+  /** Ensures every compilation unit in `paths` has been collected into `openProgram`. */
+  ensureUnits(paths: GrowableArray<String>): void {
+    for (let path in paths) {
+      let unit = this.program.unitFor(path);
+      if (unit != null) {
+        this.openProgram.collectUnit(unit);
+      }
+    }
+  }
+
+  /**
+   * Returns a cached `OpenWriteBounds` for `options`, computing it lazily on
+   * first request and incrementally syncing any units added since the last
+   * query. When `samePackage` is non-null, returns a fresh instance.
+   */
+  writeBounds(options: OpenWriteOptions | null = null): OpenWriteBounds {
+    let opts = options ?? new OpenWriteOptions();
+    if (opts.samePackage != null) {
+      return new OpenWriteBounds(this.openProgram, opts);
+    }
+    let key = `${if (opts.openWorld) '1' else '0'}:${if (opts.peekCrossPackageBodies) '1' else '0'}:${if (opts.trustInterfaceSignatures) '1' else '0'}`;
+    if (let (true, cached) = this.#boundsByProfile.get(key)) {
+      cached.sync();
+      return cached;
+    }
+    let computed = new OpenWriteBounds(this.openProgram, opts);
+    this.#boundsByProfile[key] = computed;
+    return computed;
+  }
+
+  /** Returns the purity/read-only `OpenWriteBounds` profile. */
+  purityBounds(): OpenWriteBounds {
+    return this.writeBounds(new OpenWriteOptions(false, false, null, true));
+  }
+}
+
+/**
  * Evaluates `ReadOnlyObligation` and `PurityObligation` checks directly on
  * pre-reachability Open ZIR, replacing AST `PurityAnalysis`.
  */
@@ -157,12 +218,24 @@ export final class OpenPurityChecker {
   #oldIndex = new HashMap<NodeId, OpenOldHit>();
   #effectsCache = new HashMap<String, OpenEffects>();
 
-  new(program: Program, targetPaths: GrowableArray<String>)
-    : openProgram = collectOpenProgramUnits(program, targetPaths, true),
-      bounds = new OpenWriteBounds(
-        this.openProgram,
-        new OpenWriteOptions(false, false, null, true),
-      ) {
+  new(
+    program: Program,
+    targetPaths: GrowableArray<String>,
+    session: OpenAnalysisSession | null = null,
+  ) : openProgram = if (session != null) {
+        session.ensureUnits(targetPaths);
+        session.openProgram
+      } else {
+        collectOpenProgramUnits(program, targetPaths, true)
+      },
+      bounds = if (session != null) {
+        session.purityBounds()
+      } else {
+        new OpenWriteBounds(
+          this.openProgram,
+          new OpenWriteOptions(false, false, null, true),
+        )
+      } {
     for (let fn in this.openProgram.functions) {
       let body = fn.body;
       if (body == null) { continue; }
