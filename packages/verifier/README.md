@@ -905,16 +905,6 @@ report says when that may be the case.
   field with an `ensures` on the constructor. One kind of constructor
   cannot have an `ensures` yet: the constructor of an extension class
   (#933).
-- **An inherited field read through the subclass.** Suppose `Raised`
-  extends `Floor`, and `Floor` declares the field `level` and a
-  method `reading()` that returns `this.level`. For a `Raised`, the
-  read `raised.level` is a call of an accessor that the compiler
-  makes for `Raised`, and `zena check --verify` does not read that accessor's
-  body yet (#1610). So the value of such a read is not known. That is
-  also so when `Raised`'s constructor has
-  `ensures (this.level >= 0)`, because that condition calls the
-  accessor too. Until that is fixed, read the field in a method of
-  the class that declares it, as `reading()` does.
 
 - **What a superclass's constructor is given by a subclass's.** An
   object of a subclass has what the superclass's constructor requires

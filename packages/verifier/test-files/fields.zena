@@ -390,11 +390,9 @@ export function emptyCount(): i32
   return new Tally.empty().count;
 }
 
-// True. A read of an inherited `var` field on the subclass is a call
-// of an accessor the compiler makes, here and in the constructor's
-// clause. The accessor changes nothing, and nothing is written between
-// the constructor's return and the read here, so the two calls have
-// one result and no body is read.
+// True. On Open ZIR, reading an inherited field on a subclass is a direct
+// member read (`OpenRefMember`), matching the constructor's `ensures` without
+// reading any body.
 export function scoredCount(start: i32, bonus: i32): i32
   ensures (result >= 0)
 {
@@ -717,13 +715,24 @@ export function lowestIsThree(): i32
   return new Lowest(1).reading();
 }
 
-// The same for a field that `Lower` declares. The field is read in a
-// method of `Lower`: a read through `Lowest` is a call of an accessor
-// that `zena check --verify` does not read yet (#1610).
+// The same for a field that `Lower` declares, both through `Lower.stepped()`
+// and read directly on `Lowest` (#1610).
 export function lowestStep(): i32
   ensures (result == 2)
 {
   return new Lowest(1).stepped();
+}
+
+export function lowestStepDirect(): i32
+  ensures (result == 2)
+{
+  return new Lowest(1).step;
+}
+
+export function raisedLevelDirect(): i32
+  ensures (result == 3)
+{
+  return new Raised(3).level;
 }
 
 export function main(): i32 {
@@ -743,5 +752,5 @@ export function main(): i32 {
     scaledWidth() + twiceFirst() + twiceSecond() + boxedN() + probeCount() + doubledIsSix() +
     lastDoubled(2) + scaledIsSix() + wrappedWidth() + madeAndWrong(1) + secondOfTwo() +
     labelledN() + raisedReading(1) + raisedIsThree() + raisedIsFour() + lowestIsThree() +
-    lowestStep() + new Offset(1).shifted(2) + shiftedBy(new Offset(1), 2) + shiftedOr(null, 2);
+    lowestStep() + lowestStepDirect() + raisedLevelDirect() + new Offset(1).shifted(2) + shiftedBy(new Offset(1), 2) + shiftedOr(null, 2);
 }

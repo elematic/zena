@@ -1283,6 +1283,11 @@ export let tests = suite('zena-lang:verifier', () => {
     let step = resultFor(verifier, 'lowestStep');
     isTrue(step.verdict == Verdict.Proved, step.describe());
     isTrue(step.bodiesRead.contains('Lower.<constructor>'), namesOf(step.bodiesRead));
+    // Direct reads of inherited fields on subclasses (`#1610`).
+    let stepDirect = resultFor(verifier, 'lowestStepDirect');
+    isTrue(stepDirect.verdict == Verdict.Proved, stepDirect.describe());
+    let raisedDirect = resultFor(verifier, 'raisedLevelDirect');
+    isTrue(raisedDirect.verdict == Verdict.Proved, raisedDirect.describe());
   });
 
   test('a body that returns several values is read', async () => {
@@ -1369,22 +1374,18 @@ export let tests = suite('zena-lang:verifier', () => {
     for (let name in ['talliedCount', 'emptyCount', 'scoredBonus']) {
       isTrue(resultFor(verifier, name).verdict == Verdict.Proved, name);
     }
-    // An inherited `var` field read on the subclass is a call of an
-    // accessor the compiler makes (#1610). The condition of `Scored`'s
-    // `ensures (this.count >= 0)` calls the accessor, and so does the
-    // read in `scoredCount`: two calls with one result, and no body
-    // read.
+    // Reading an inherited `var` field on a subclass lowers directly to
+    // `OpenRefMember` on Open ZIR (`#1610`), matching `Scored`'s `ensures`
+    // with no body read, both in full-program and single-file verification.
     let scored = resultFor(verifier, 'scoredCount');
     isTrue(scored.verdict == Verdict.Proved, scored.describe());
     equal(scored.bodiesRead.length, 0);
-    // So it is when fields.zena alone is verified, as `zena check --verify`
-    // does. The accessor is then no function of a file being verified:
-    // the compiler records it in a file of the standard library
-    // (#1610). Its body may not be read, and is not needed.
     let alone = await verify('fields.zena', (path) => path.endsWith('fields.zena'));
     let scoredAlone = resultFor(alone, 'scoredCount');
     isTrue(scoredAlone.verdict == Verdict.Proved, scoredAlone.describe());
     equal(scoredAlone.bodiesRead.length, 0);
+    isTrue(resultFor(alone, 'lowestStepDirect').verdict == Verdict.Proved, 'lowestStepDirect alone');
+    isTrue(resultFor(alone, 'raisedLevelDirect').verdict == Verdict.Proved, 'raisedLevelDirect alone');
     // A clause that calls a function says nothing of the number it is
     // about. The constructor's function checks the clause before it
     // returns, so the proof reads that function, and the body of
@@ -2112,10 +2113,13 @@ export let tests = suite('zena-lang:verifier', () => {
     // The body is verified, and a clause that holds whichever way the
     // test goes is proved for every class a client passes.
     isTrue(resultFor(verifier, 'eitherWay').verdict == Verdict.Proved);
-    // The stand-in is no `Shape`, and a client can pass one.
-    let never = resultFor(verifier, 'neverShape');
-    isTrue(never.verdict == Verdict.NotProved);
-    isFalse(never.canFail);
+    // A client can pass `Shape` for `T`, so `is Shape`, `if (let Shape ...)`,
+    // and `match` against `Shape` all stay unknown (`#1609`).
+    for (let name in ['neverShape', 'notShape', 'matchedShape']) {
+      let r = resultFor(verifier, name);
+      isTrue(r.verdict == Verdict.NotProved, name);
+      isFalse(r.canFail, name);
+    }
   });
 
   test('an implementation is verified against the clauses it takes on', async () => {
