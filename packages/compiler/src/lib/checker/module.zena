@@ -396,39 +396,7 @@ function checkTopLevelStatement(
     }
     // Everything else: variable declarations, expression statements, etc.
     case VariableDeclaration as vd: {
-      let syms = new Array<Symbol>();
-      collectPatternSymbols(ctx, vd.pattern, syms);
-      let {init} = vd;
-      // Only a `let` holding a function waits. Anything else is a
-      // value an importer reads the type of, and checking the
-      // expression that gives it that type is not what this is trying
-      // to avoid.
-      if (deferred != null && init is FunctionExpression) {
-        let d = deferred;
-        for (let s in syms) { d.addGlobal(s.id, stmt); }
-        d.addGlobalNode(init as Node, stmt);
-        resolveDeferredSignature(ctx, init,
-            if (syms.length > 0) syms[0] else null);
-        return;
-      }
-      if (syms.length > 0) {
-        let primarySymId = syms[0].id;
-        ctx.enterSymbolReferrer(primarySymId);
-        checkStatement(ctx, vd);
-        ctx.exitSymbolReferrer(primarySymId);
-        // Every binding of a destructured declaration shares the
-        // initializer's dependencies, so reaching a non-first binding
-        // alone still reaches everything the initializer needs.
-        if (syms.length > 1) {
-          if (let (true, deps) = ctx.model.symbolDependencies.get(primarySymId)) {
-            for (var i = 1; i < syms.length; i += 1) {
-              ctx.model.setSymbolDependencies(syms[i].id, deps);
-            }
-          }
-        }
-      } else {
-        checkStatement(ctx, vd);
-      }
+      checkTopLevelVariableDeclaration(ctx, vd, deferred);
     }
     // Anything that is not a declaration. The parser rejects these, so
     // only a recovering parse — the language service, on source still
@@ -439,6 +407,77 @@ function checkTopLevelStatement(
       checkStatement(ctx, stmt);
       ctx.exitNodeReferrer(stmt.id as i32);
     }
+  }
+}
+
+function checkTopLevelVariableDeclaration(
+    ctx: CheckerContext,
+    vd: VariableDeclaration,
+    deferred: DeferredModule | null): void {
+  let syms = new Array<Symbol>();
+  collectPatternSymbols(ctx, vd.pattern, syms);
+  let {init} = vd;
+  // Only a `let` holding a function waits. Anything else is a
+  // value an importer reads the type of, and checking the
+  // expression that gives it that type is not what this is trying
+  // to avoid.
+  if (deferred != null && init is FunctionExpression) {
+    let d = deferred;
+    for (let s in syms) { d.addGlobal(s.id, vd as Statement); }
+    d.addGlobalNode(init as Node, vd as Statement);
+    resolveDeferredSignature(ctx, init,
+        if (syms.length > 0) syms[0] else null);
+    return;
+  }
+  if (!(init is FunctionExpression)) {
+    if (ctx.isGlobalVarChecked(vd.id)) {
+      return;
+    }
+    ctx.markGlobalVarChecked(vd.id);
+    ctx.enterCheckingGlobal(vd.id);
+  }
+  if (syms.length > 0) {
+    let primarySymId = syms[0].id;
+    ctx.enterSymbolReferrer(primarySymId);
+    checkStatement(ctx, vd as Statement);
+    ctx.exitSymbolReferrer(primarySymId);
+    // Every binding of a destructured declaration shares the
+    // initializer's dependencies, so reaching a non-first binding
+    // alone still reaches everything the initializer needs.
+    if (syms.length > 1) {
+      if (let (true, deps) = ctx.model.symbolDependencies.get(primarySymId)) {
+        for (var i = 1; i < syms.length; i += 1) {
+          ctx.model.setSymbolDependencies(syms[i].id, deps);
+        }
+      }
+    }
+  } else {
+    checkStatement(ctx, vd as Statement);
+  }
+  if (!(init is FunctionExpression)) {
+    ctx.exitCheckingGlobal(vd.id);
+  }
+}
+
+function checkTopLevelVariableDeclarationFromLazy(
+    ctx: CheckerContext,
+    vd: VariableDeclaration) {
+  let syms = new Array<Symbol>();
+  collectPatternSymbols(ctx, vd.pattern, syms);
+  if (syms.length > 0) {
+    let primarySymId = syms[0].id;
+    ctx.enterSymbolReferrer(primarySymId);
+    checkStatement(ctx, vd as Statement);
+    ctx.exitSymbolReferrer(primarySymId);
+    if (syms.length > 1) {
+      if (let (true, deps) = ctx.model.symbolDependencies.get(primarySymId)) {
+        for (var i = 1; i < syms.length; i += 1) {
+          ctx.model.setSymbolDependencies(syms[i].id, deps);
+        }
+      }
+    }
+  } else {
+    checkStatement(ctx, vd as Statement);
   }
 }
 
@@ -627,6 +666,18 @@ export function beginModule(
   // Phase 1 below, but are also materialized on demand by resolveTypeName when
   // first referenced (e.g. during Phase 1 superclass resolution).
   prescanPendingFunctions(ctx, ast.body);
+  for (let stmt in ast.body) {
+    if (stmt is VariableDeclaration && !(stmt.init is FunctionExpression)) {
+      let syms = new Array<Symbol>();
+      collectPatternSymbols(ctx, stmt.pattern, syms);
+      for (let s in syms) {
+        ctx.registerPendingGlobal(s.id, stmt);
+      }
+    }
+  }
+  ctx.checkPendingGlobal = (vd) => {
+    checkTopLevelVariableDeclarationFromLazy(ctx, vd);
+  };
 
   // Emit errors for same-scope redeclarations detected by the scope builder.
   for (let dup in scopeResult.duplicateDeclarations) {

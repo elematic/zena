@@ -645,7 +645,10 @@ export final class ScopeBuilder {
         }
       }
       case VariableDeclaration {kind, pattern, typeAnnotation, init, exported}: {
-        // Pre-declare all function bindings for forward references / mutual recursion.
+        // Pre-declare function bindings in any scope (for forward references
+        // and mutual recursion) and all module-level variables in module scope
+        // (so functions, closures, and methods declared above a module-level
+        // `let`/`var` can resolve it, #1106).
         match (pattern) {
           case IdentifierPattern {name} as pat: {
             match (init) {
@@ -669,10 +672,32 @@ export final class ScopeBuilder {
                   this.#exports[name] = sym;
                 }
               }
-              case _: {}
+              case _: {
+                if (this.#current.scopeKind == ScopeKind.Module) {
+                  if (!this.#current.has(name)) {
+                    this.#current.declare(name, kind == "var", pat, this.#modulePath);
+                    let sym = this.#current.getLocal(name) as Symbol;
+                    sym.hasFullSignature = typeAnnotation != null;
+                    this.#symbols.record(pat, sym);
+                    if (exported) {
+                      this.#exports[name] = sym;
+                    }
+                    if (kind == "let" && typeAnnotation == null && isLiteralInitializer(init)) {
+                      this.#symbols.recordLiteralInitializer(sym, init);
+                    }
+                  } else {
+                    let sym = this.#current.getLocal(name) as Symbol;
+                    this.#symbols.record(pat, sym);
+                  }
+                }
+              }
             }
           }
-          case _: {}
+          case _: {
+            if (this.#current.scopeKind == ScopeKind.Module) {
+              this.#declarePattern(pattern, kind, stmt, exported);
+            }
+          }
         }
       }
       case FunctionDeclaration {name as namePat, func, exported}: {
@@ -782,7 +807,9 @@ export final class ScopeBuilder {
             }
           }
           case _: {
-            this.#declarePattern(pattern, kind, stmt, exported);
+            if (this.#current.scopeKind != ScopeKind.Module) {
+              this.#declarePattern(pattern, kind, stmt, exported);
+            }
           }
         }
       }

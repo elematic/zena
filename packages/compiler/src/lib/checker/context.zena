@@ -13,7 +13,7 @@ import {
   ClassDeclaration, DeclareFunction, EnumDeclaration, Expression,
   FunctionExpression, Identifier, ImportSpecifier, InterfaceDeclaration, MixinDeclaration,
   Module, Node, NodeId, Parameter, SealedVariant, SourceLocation, StringLiteral,
-  TypeAliasDeclaration, TypeAnnotation, TypeParameter, decoratorStringArg,
+  TypeAliasDeclaration, TypeAnnotation, TypeParameter, VariableDeclaration, decoratorStringArg,
   makeNodeIdGenerator
 } from '../ast.zena';
 import {
@@ -806,7 +806,7 @@ export final class CheckerContext {
    * Stack of class types being checked. The top is the innermost class.
    * Used by ThisExpression, super resolution, and member access validation.
    */
-  #classStack = new Array<ClassType>();
+  var #classStack = new Array<ClassType>();
 
   /** Whether we are currently checking an interface declaration body. */
   var #inInterface = false;
@@ -824,6 +824,17 @@ export final class CheckerContext {
    */
   #pendingFunctions = new Map<SymbolId, Node>();
   #pendingFunctionOverloads = new Map<SymbolId, GrowableArray<Node>>();
+
+  /**
+   * Pending non-function module-level variable declarations indexed by Symbol.id.
+   * Populated by `beginModule` so forward references from functions, closures,
+   * and class methods declared above a module-level `let`/`var` can lazily check
+   * the declaration (#1106).
+   */
+  #pendingGlobals = new Map<SymbolId, VariableDeclaration>();
+  #checkingGlobals = new Set<NodeId>();
+  #checkedGlobals = new Set<NodeId>();
+  var checkPendingGlobal: ((vd: VariableDeclaration) => void) | null = null;
 
   /**
    * Symbol IDs currently being lazily resolved.
@@ -1292,6 +1303,11 @@ export final class CheckerContext {
       return this.lazyResolveFunction(info, pendingFunc);
     }
 
+    // Attempt lazy resolution for forward-referenced module-level variables.
+    if (let (true, pendingVar) = this.#pendingGlobals.get(info.id)) {
+      return this.lazyResolveGlobal(info, pendingVar, node.loc);
+    }
+
     // On-demand: if the declaration is a type (class, interface, mixin,
     // sealed variant), materialize it from the symbol so forward
     // references work. The canonical type is keyed by the declaring
@@ -1376,6 +1392,70 @@ export final class CheckerContext {
     this.#referrerStack = referrers;
     this.#dependencyStack = dependencies;
     return type;
+  }
+
+  registerPendingGlobal(id: SymbolId, vd: VariableDeclaration): void {
+    if (!this.#pendingGlobals.has(id)) {
+      this.#pendingGlobals[id] = vd;
+    }
+  }
+
+  isGlobalVarChecked(id: NodeId): boolean {
+    return this.#checkedGlobals.has(id);
+  }
+
+  markGlobalVarChecked(id: NodeId): void {
+    this.#checkedGlobals.add(id);
+  }
+
+  enterCheckingGlobal(id: NodeId): void {
+    this.#checkingGlobals.add(id);
+  }
+
+  exitCheckingGlobal(id: NodeId): void {
+    this.#checkingGlobals.delete(id);
+  }
+
+  /**
+   * Lazily checks a module-level `VariableDeclaration` when referenced from a
+   * function, closure, or class member declared above it (#1106).
+   */
+  lazyResolveGlobal(si: Symbol, vd: VariableDeclaration, useLoc: SourceLocation | null = null): Type | null {
+    if (this.#checkingGlobals.has(vd.id)) {
+      this.error(
+        `Variable '${si.name}' cannot be read in its own initializer.`,
+        DiagnosticCode.TypeMismatch,
+        useLoc ?? vd.loc
+      );
+      return new ErrorType();
+    }
+    if (this.#checkedGlobals.has(vd.id)) {
+      return this.model.getBindingType(si);
+    }
+    let checker = this.checkPendingGlobal;
+    if (checker == null) {
+      return null;
+    }
+    this.#checkingGlobals.add(vd.id);
+    this.#checkedGlobals.add(vd.id);
+    this.checkApart(() => {
+      let savedBody = this.enterBody(new BodyContext());
+      let savedFlow = this.enterBodyFlow(false);
+      let savedClassStack = this.#classStack;
+      this.#classStack = new Array<ClassType>();
+      let savedLoopDepth = this.#loopDepth;
+      this.#loopDepth = 0;
+      let savedInInterface = this.#inInterface;
+      this.#inInterface = false;
+      checker(vd);
+      this.#inInterface = savedInInterface;
+      this.#loopDepth = savedLoopDepth;
+      this.#classStack = savedClassStack;
+      this.exitBodyFlow(savedFlow);
+      this.exitBody(savedBody);
+    });
+    this.#checkingGlobals.delete(vd.id);
+    return this.model.getBindingType(si);
   }
 
   /**
