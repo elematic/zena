@@ -16,7 +16,7 @@
  *   current compilation unit without pointer fixups inside the instruction stream.
  */
 import { HashMap } from 'zena:collections';
-import { ByteBuffer, StringBuilder } from 'zena:core';
+import { ByteBuffer, StringBuilder, growable } from 'zena:core';
 import { f64_reinterpret_i64, i64_reinterpret_f64 } from 'zena:math';
 import {
   AsExpression, CallExpression, ClassDeclaration, ContractClause,
@@ -35,7 +35,8 @@ import {
   I64Type, I8Type, InlineTupleType, InterfaceType, NeverType, NullType,
   NumLiteralType, RecordType, StringLiteralType, TupleType, Type,
   TypeAliasType, TypeParameterType, U16Type, U32Type, U64Type, U8Type,
-  UnionType, V128Type, VoidType,
+  UnionType, V128Type, VoidType, instantiateClassType, instantiateInterfaceType,
+  typeContainsTypeParameter,
 } from '../../types.zena';
 import { getTypeUniqueKey } from '../codegen-utils.zena';
 import { IrBlock, IrOp } from './opcodes.zena';
@@ -235,91 +236,125 @@ export final class OpenZirSymbolTable {
  */
 export final class OpenZirTypeResolver {
   #byKey = new HashMap<String, Type>();
+  #tpKeyByType = new HashMap<Type, String>();
+  #tpByKey = new HashMap<String, TypeParameterType>();
 
-  register(t: Type): void {
+  #registerTypeParam(tp: TypeParameterType, unitPath: String, tpNext: GrowableArray<i32>): void {
+    if (this.#tpKeyByType.has(tp)) { return; }
+    let ord = tpNext[0];
+    tpNext[0] = ord + 1;
+    let key = `${unitPath}#tp:${ord}`;
+    this.#tpKeyByType[tp] = key;
+    this.#tpByKey[key] = tp;
+  }
+
+  register(t: Type, unitPath: String = '', tpNext: GrowableArray<i32> | null = null): void {
+    if (t is TypeParameterType && tpNext != null) {
+      this.#registerTypeParam(t, unitPath, tpNext);
+    }
     let key = getTypeUniqueKey(t);
-    if (this.#byKey.has(key)) { return; }
-    this.#byKey[key] = t;
+    let hasTp = typeContainsTypeParameter(t);
+    if (!hasTp) {
+      if (this.#byKey.has(key)) { return; }
+      this.#byKey[key] = t;
+    } else if (this.#tpKeyByType.has(t)) {
+      return;
+    }
     match (t) {
-      case ArrayType {elementType}: this.register(elementType)
+      case ArrayType {elementType}: this.register(elementType, unitPath, tpNext)
       case TupleType {elementTypes, row}: {
-        for (let et in elementTypes) { this.register(et); }
-        if (row != null) { this.register(row); }
+        for (let et in elementTypes) { this.register(et, unitPath, tpNext); }
+        if (row != null) { this.register(row, unitPath, tpNext); }
       }
       case InlineTupleType {elementTypes}: {
-        for (let et in elementTypes) { this.register(et); }
+        for (let et in elementTypes) { this.register(et, unitPath, tpNext); }
       }
       case UnionType {types}: {
-        for (let ut in types) { this.register(ut); }
+        for (let ut in types) { this.register(ut, unitPath, tpNext); }
       }
       case RecordType {properties}: {
-        for (let {value as pt} in properties) { this.register(pt); }
+        for (let {value as pt} in properties) { this.register(pt, unitPath, tpNext); }
       }
       case FunctionType {parameters, returnType, typeParameters}: {
-        for (let pt in parameters) { this.register(pt); }
-        this.register(returnType);
+        for (let pt in parameters) { this.register(pt, unitPath, tpNext); }
+        this.register(returnType, unitPath, tpNext);
         if (typeParameters != null) {
-          for (let tp in typeParameters) { this.register(tp); }
+          for (let tp in typeParameters) { this.register(tp, unitPath, tpNext); }
         }
       }
       case ClassType as ct: {
         let gs = ct.genericSource;
-        if (gs != null) { this.register(gs as Type); }
+        if (gs != null) { this.register(gs as Type, unitPath, tpNext); }
         let tas = ct.typeArguments;
         if (tas != null) {
-          for (let ta in tas) { this.register(ta); }
+          for (let ta in tas) { this.register(ta, unitPath, tpNext); }
         }
         let tps = ct.typeParameters;
         if (tps != null) {
-          for (let tp in tps) { this.register(tp); }
+          for (let tp in tps) { this.register(tp, unitPath, tpNext); }
         }
         let st = ct.superType;
-        if (st != null) { this.register(st as Type); }
-        for (let it in ct.implementsList) { this.register(it); }
+        if (st != null) { this.register(st as Type, unitPath, tpNext); }
+        for (let it in ct.implementsList) { this.register(it, unitPath, tpNext); }
       }
       case InterfaceType as it: {
         let gs = it.genericSource;
-        if (gs != null) { this.register(gs as Type); }
+        if (gs != null) { this.register(gs as Type, unitPath, tpNext); }
         let tas = it.typeArguments;
         if (tas != null) {
-          for (let ta in tas) { this.register(ta); }
+          for (let ta in tas) { this.register(ta, unitPath, tpNext); }
         }
         let tps = it.typeParameters;
         if (tps != null) {
-          for (let tp in tps) { this.register(tp); }
+          for (let tp in tps) { this.register(tp, unitPath, tpNext); }
         }
       }
       case TypeAliasType as ta: {
         let tas = ta.typeArguments;
         if (tas != null) {
-          for (let a in tas) { this.register(a); }
+          for (let a in tas) { this.register(a, unitPath, tpNext); }
         }
-        this.register(ta.target);
+        this.register(ta.target, unitPath, tpNext);
       }
       case TypeParameterType as tp: {
-        if (tp.constraint != null) { this.register(tp.constraint as Type); }
-        if (tp.defaultType != null) { this.register(tp.defaultType as Type); }
+        if (tp.constraint != null) { this.register(tp.constraint as Type, unitPath, tpNext); }
+        if (tp.defaultType != null) { this.register(tp.defaultType as Type, unitPath, tpNext); }
       }
       case _: {}
     }
   }
 
-  /** Indexes all types visible in `(ast, model)`. */
+  /** Indexes all types visible in `(ast, model)` in deterministic AST order. */
   addModule(ast: Module, model: SemanticModel): void {
-    for (let {value as bt} in model.bindingTypes) {
-      this.register(bt);
-    }
-    for (let {value as et} in model.exportTypes) {
-      this.register(et);
-    }
+    let tpNext = growable<i32>([0]);
+    let unitPath = ast.path;
     walkEnter(ast as Node, (n) => {
       let nt = model.getNodeType(n);
-      if (nt != null) { this.register(nt); }
+      if (nt != null) { this.register(nt, unitPath, tpNext); }
+      let d = model.resolveDeclaration(n);
+      if (d != null) {
+        let bt = model.getBindingType(d);
+        if (bt != null) { this.register(bt, unitPath, tpNext); }
+      }
     });
+    for (let {value as et} in model.exportTypes) {
+      this.register(et, unitPath, tpNext);
+    }
+    for (let {value as bt} in model.bindingTypes) {
+      this.register(bt, unitPath, tpNext);
+    }
   }
 
   lookup(key: String): Type | null {
     return this.#byKey.get(key) ?? null;
+  }
+
+  typeParamKey(tp: TypeParameterType): String | null {
+    return this.#tpKeyByType.get(tp) ?? null;
+  }
+
+  lookupTypeParam(key: String): TypeParameterType | null {
+    return this.#tpByKey.get(key) ?? null;
   }
 }
 
@@ -387,6 +422,9 @@ let TP_UNION = 5;
 let TP_BOOL_LIT = 6;
 let TP_STR_LIT = 7;
 let TP_NUM_LIT = 8;
+let TP_TYPE_PARAM = 9;
+let TP_CLASS_INST = 10;
+let TP_IFACE_INST = 11;
 
 // Wire tags for symbolic OpenRef variants.
 let REF_FUNC = 1;
@@ -3134,59 +3172,122 @@ export final class DecodedOpenZirModule {
   );
 }
 
-function writeSelfContainedType(w: BinaryWriter, t: Type, depth: i32): void {
+function writeSelfContainedType(
+  w: BinaryWriter,
+  t: Type,
+  resolver: OpenZirTypeResolver | null,
+  depth: i32,
+): boolean {
+  let hasTp = typeContainsTypeParameter(t);
   let key = getTypeUniqueKey(t);
   if (depth <= 0) {
+    if (hasTp) { return false; }
     w.u8(TP_NOMINAL_KEY);
     w.str(key);
-    return;
+    return true;
   }
   match (t) {
+    case TypeParameterType as tp: {
+      let tpKey = if (resolver != null) resolver.typeParamKey(tp) else null;
+      if (tpKey == null) { return false; }
+      w.u8(TP_TYPE_PARAM);
+      w.str(tpKey);
+      return true;
+    }
+    case ClassType as ct: {
+      let gs = ct.genericSource;
+      let tas = ct.typeArguments;
+      if (hasTp && gs != null && tas != null) {
+        w.u8(TP_CLASS_INST);
+        w.str(getTypeUniqueKey(gs as Type));
+        w.i32(tas.length);
+        for (let ta in tas) {
+          if (!writeSelfContainedType(w, ta, resolver, depth - 1)) { return false; }
+        }
+        return true;
+      }
+      if (hasTp) { return false; }
+      w.u8(TP_NOMINAL_KEY);
+      w.str(key);
+      return true;
+    }
+    case InterfaceType as it: {
+      let gs = it.genericSource;
+      let tas = it.typeArguments;
+      if (hasTp && gs != null && tas != null) {
+        w.u8(TP_IFACE_INST);
+        w.str(getTypeUniqueKey(gs as Type));
+        w.i32(tas.length);
+        for (let ta in tas) {
+          if (!writeSelfContainedType(w, ta, resolver, depth - 1)) { return false; }
+        }
+        return true;
+      }
+      if (hasTp) { return false; }
+      w.u8(TP_NOMINAL_KEY);
+      w.str(key);
+      return true;
+    }
     case ArrayType {elementType, elementsMutable}: {
       w.u8(TP_ARRAY);
-      w.str(key);
+      w.str(if (hasTp) '' else key);
       w.bool(elementsMutable);
-      writeSelfContainedType(w, elementType, depth - 1);
+      return writeSelfContainedType(w, elementType, resolver, depth - 1);
     }
     case TupleType {elementTypes, row, rowIndex}: {
       if (row != null) {
+        if (hasTp) { return false; }
         w.u8(TP_NOMINAL_KEY);
         w.str(key);
-      } else {
-        w.u8(TP_TUPLE);
-        w.str(key);
-        w.i32(elementTypes.length);
-        for (let et in elementTypes) { writeSelfContainedType(w, et, depth - 1); }
-        w.i32(rowIndex);
+        return true;
       }
+      w.u8(TP_TUPLE);
+      w.str(if (hasTp) '' else key);
+      w.i32(elementTypes.length);
+      for (let et in elementTypes) {
+        if (!writeSelfContainedType(w, et, resolver, depth - 1)) { return false; }
+      }
+      w.i32(rowIndex);
+      return true;
     }
     case InlineTupleType {elementTypes}: {
       w.u8(TP_INLINE_TUPLE);
-      w.str(key);
+      w.str(if (hasTp) '' else key);
       w.i32(elementTypes.length);
-      for (let et in elementTypes) { writeSelfContainedType(w, et, depth - 1); }
+      for (let et in elementTypes) {
+        if (!writeSelfContainedType(w, et, resolver, depth - 1)) { return false; }
+      }
+      return true;
     }
     case UnionType {types}: {
       w.u8(TP_UNION);
-      w.str(key);
+      w.str(if (hasTp) '' else key);
       w.i32(types.length);
-      for (let ut in types) { writeSelfContainedType(w, ut, depth - 1); }
+      for (let ut in types) {
+        if (!writeSelfContainedType(w, ut, resolver, depth - 1)) { return false; }
+      }
+      return true;
     }
     case BoolLiteralType {value}: {
       w.u8(TP_BOOL_LIT);
       w.bool(value);
+      return true;
     }
     case StringLiteralType {value}: {
       w.u8(TP_STR_LIT);
       w.str(value);
+      return true;
     }
     case NumLiteralType {raw}: {
       w.u8(TP_NUM_LIT);
       w.str(raw);
+      return true;
     }
     case _: {
+      if (hasTp) { return false; }
       w.u8(TP_NOMINAL_KEY);
       w.str(key);
+      return true;
     }
   }
 }
@@ -3200,11 +3301,43 @@ function readSelfContainedType(
     let key = r.str();
     return resolver.lookup(key);
   }
+  if (tag == TP_TYPE_PARAM) {
+    let tpKey = r.str();
+    return resolver.lookupTypeParam(tpKey);
+  }
+  if (tag == TP_CLASS_INST) {
+    let gsKey = r.str();
+    let len = r.i32();
+    if (len < 0) { r.ok = false; return null; }
+    let tas = new Array<Type>(len);
+    for (var i = 0; i < len; i += 1) {
+      let ta = readSelfContainedType(r, resolver);
+      if (ta == null) { return null; }
+      tas.push(ta);
+    }
+    let gs = resolver.lookup(gsKey);
+    return if (gs is ClassType) instantiateClassType(gs, tas) else null;
+  }
+  if (tag == TP_IFACE_INST) {
+    let gsKey = r.str();
+    let len = r.i32();
+    if (len < 0) { r.ok = false; return null; }
+    let tas = new Array<Type>(len);
+    for (var i = 0; i < len; i += 1) {
+      let ta = readSelfContainedType(r, resolver);
+      if (ta == null) { return null; }
+      tas.push(ta);
+    }
+    let gs = resolver.lookup(gsKey);
+    return if (gs is InterfaceType) instantiateInterfaceType(gs, tas) else null;
+  }
   if (tag == TP_ARRAY) {
     let key = r.str();
     let mut = r.bool();
     let elem = readSelfContainedType(r, resolver);
-    if (let found = resolver.lookup(key)) { return found; }
+    if (key != '') {
+      if (let found = resolver.lookup(key)) { return found; }
+    }
     return if (elem != null) new ArrayType(elem, mut) else null;
   }
   if (tag == TP_TUPLE) {
@@ -3218,7 +3351,9 @@ function readSelfContainedType(
       elems.push(et);
     }
     let rowIdx = r.i32();
-    if (let found = resolver.lookup(key)) { return found; }
+    if (key != '') {
+      if (let found = resolver.lookup(key)) { return found; }
+    }
     return new TupleType(elems, null, rowIdx);
   }
   if (tag == TP_INLINE_TUPLE) {
@@ -3231,7 +3366,9 @@ function readSelfContainedType(
       if (et == null) { return null; }
       elems.push(et);
     }
-    if (let found = resolver.lookup(key)) { return found; }
+    if (key != '') {
+      if (let found = resolver.lookup(key)) { return found; }
+    }
     return new InlineTupleType(elems);
   }
   if (tag == TP_UNION) {
@@ -3244,7 +3381,9 @@ function readSelfContainedType(
       if (ut == null) { return null; }
       members.push(ut);
     }
-    if (let found = resolver.lookup(key)) { return found; }
+    if (key != '') {
+      if (let found = resolver.lookup(key)) { return found; }
+    }
     return new UnionType(members);
   }
   if (tag == TP_BOOL_LIT) { return new BoolLiteralType(r.bool()); }
@@ -3267,6 +3406,7 @@ export function encodeOpenZirModuleBundle(
   depInterfaceHash: String,
   compilerVersion: String,
   includeSources: boolean = true,
+  resolver: OpenZirTypeResolver | null = null,
 ): ByteArray | null {
   let pool = new OpenZirTypePool();
   let payload = new BinaryWriter();
@@ -3330,7 +3470,9 @@ export function encodeOpenZirModuleBundle(
   // Self-contained type pool section.
   w.i32(pool.types.length);
   for (let t in pool.types) {
-    writeSelfContainedType(w, t, 8);
+    if (!writeSelfContainedType(w, t, resolver, 8)) {
+      return null;
+    }
   }
 
   // Append encoded bodies & summaries payload.

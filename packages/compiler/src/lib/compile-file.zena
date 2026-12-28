@@ -39,6 +39,9 @@ import { compileComponentRuntimeModule } from './codegen/component-runtime.zena'
 import { reportCensus } from './census.zena';
 import { markTypes, setCensusEnabled, TypeInterner } from './types.zena';
 import { ProvedChecks } from './codegen/ir/ir.zena';
+import {
+  OpenZirDiskState, loadOpenZirDiskCache, saveOpenZirDiskCache,
+} from './codegen/ir/open-disk-cache.zena';
 import { makeImportEncoder } from './codegen/wit-imports.zena';
 import {
   isWitModulePath, synthesizeWitModule, synthesizeExportWrapper,
@@ -170,6 +173,14 @@ export type CompileFileOptions = {
   packageCache?: String,
   /** Print "Compiling ..." and "Success: wrote ..." lines. */
   progress?: boolean,
+  /**
+   * Optional directory for persisting per-file `.zir` module bundles across
+   * compilations (`docs/design/ir.md` §13). Empty or absent disables disk
+   * caching; `ZENA_ZIR_CACHE=0` also bypasses it.
+   */
+  zirCacheDir?: String,
+  /** Compiler fingerprint folded into `.zir` cache keys. */
+  zirCompilerVersion?: String,
   /**
    * Called with each source file's path just before the compiler reads
    * it, as the compiler names it: relative to the working directory, or
@@ -1136,6 +1147,8 @@ export final class CompileSession {
       progress = false,
       witPath = "",
       worldName = "",
+      zirCacheDir = "",
+      zirCompilerVersion = "",
     } = options;
     let target = options.target ?? defaultTarget;
     let runtimeMemoryPath = options.runtimeMemoryPath ?? "";
@@ -1170,6 +1183,18 @@ export final class CompileSession {
       } else {
         makeImportEncoder(null, "", host.packagesWit)
       };
+
+      let useZirDiskCache = zirCacheDir != "" && getEnv("ZENA_ZIR_CACHE") != "0";
+      var zirDiskState: OpenZirDiskState | null = null;
+      if (useZirDiskCache && this.#previous != null) {
+        let tZirLoad = nowMs();
+        performance.suspend();
+        zirDiskState = await loadOpenZirDiskCache(
+          program, this.#previous as ProgramCheckResult, zirCacheDir, zirCompilerVersion,
+        );
+        performance.resume();
+        performance.add("zir-cache-load", nowMs() - tZirLoad);
+      }
 
       if (outPath.endsWith(".wat")) {
         let watOnly = new WatGenerator(target, zirStats, optLevel);
@@ -1223,6 +1248,14 @@ export final class CompileSession {
       let wasmBytes = wasmBuf.toByteArray();
       markTypes("emit");
       await writeFileBytes(outPath, wasmBytes as FixedArray<u8>);
+
+      if (zirDiskState != null) {
+        let tZirSave = nowMs();
+        performance.suspend();
+        await saveOpenZirDiskCache(program, zirDiskState);
+        performance.resume();
+        performance.add("zir-cache-save", nowMs() - tZirSave);
+      }
 
       if (getEnv("ZENA_EMIT_WAT") != null) {
         let watGenerator = new WatGenerator(target, false, optLevel);
